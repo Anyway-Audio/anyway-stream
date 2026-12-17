@@ -45,6 +45,7 @@ pub mod clock;
 pub mod delivery;
 pub mod discovery;
 pub mod follower;
+mod leg_watch;
 pub mod link;
 pub mod media_clock;
 mod merge;

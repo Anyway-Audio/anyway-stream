@@ -81,8 +81,10 @@ static AWAY_FOR_TEST: AtomicU32 = AtomicU32::new(0);
 
 /// Whether `interface` is the address of an interface of this machine
 /// now (loopback included). An unspecified address (any interface) is
-/// always present. Reads the system's list of addresses: not for a
-/// real-time thread.
+/// always present, and so is a loopback address within a loopback
+/// interface's network (on Linux the whole of 127.0.0.0/8 is the loopback
+/// interface's, though only 127.0.0.1 is listed). Reads the system's list
+/// of addresses: not for a real-time thread.
 pub fn interface_present(interface: Ipv4Addr) -> bool {
     if away_for_test(interface) {
         return false;
@@ -91,12 +93,28 @@ pub fn interface_present(interface: Ipv4Addr) -> bool {
         return true;
     }
     match if_addrs::get_if_addrs() {
-        Ok(all) => all
-            .iter()
-            .any(|i| i.ip() == std::net::IpAddr::V4(interface)),
+        Ok(all) => all.iter().any(|i| match &i.addr {
+            if_addrs::IfAddr::V4(v4) => {
+                // On Linux the whole loopback network is the loopback
+                // interface's (127.0.0.2 answers with no alias); macOS
+                // answers only for the addresses it lists.
+                v4.ip == interface
+                    || (cfg!(target_os = "linux")
+                        && interface.is_loopback()
+                        && on_loopback(v4, interface))
+            }
+            _ => false,
+        }),
         // Cannot be told: taken to be there, as before this was watched.
         Err(_) => true,
     }
+}
+
+/// Whether `address` lies in the network of `listed`, a loopback
+/// interface's address.
+fn on_loopback(listed: &if_addrs::Ifv4Addr, address: Ipv4Addr) -> bool {
+    let mask = u32::from(listed.netmask);
+    listed.ip.is_loopback() && u32::from(listed.ip) & mask == u32::from(address) & mask
 }
 
 /// Whether a test has taken `interface` away. A few atomic loads: safe
@@ -622,6 +640,30 @@ pub fn join_error_text(group: Ipv4Addr, kind: io::ErrorKind, code: Option<i32>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_loopback_address_in_the_loopback_network_is_present() {
+        let lo = if_addrs::Ifv4Addr {
+            ip: Ipv4Addr::LOCALHOST,
+            netmask: Ipv4Addr::new(255, 0, 0, 0),
+            prefixlen: 8,
+            broadcast: None,
+        };
+        assert!(on_loopback(&lo, Ipv4Addr::new(127, 0, 0, 2)));
+        assert!(!on_loopback(&lo, Ipv4Addr::new(128, 0, 0, 2)));
+        let host = if_addrs::Ifv4Addr {
+            ip: Ipv4Addr::LOCALHOST,
+            netmask: Ipv4Addr::BROADCAST,
+            prefixlen: 32,
+            broadcast: None,
+        };
+        assert!(!on_loopback(&host, Ipv4Addr::new(127, 0, 0, 2)));
+        if cfg!(target_os = "linux") {
+            assert!(interface_present(Ipv4Addr::new(127, 0, 0, 2)));
+        }
+        // A documentation address is no address of this machine.
+        assert!(!interface_present(Ipv4Addr::new(192, 0, 2, 1)));
+    }
 
     #[test]
     fn a_watch_says_each_change_once() {

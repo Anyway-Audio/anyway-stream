@@ -130,6 +130,31 @@ test-support constructor `Silence::rate` takes it.
   byte may be half used) and Paradiso's 32-bit float, `x.paradiso-F32`,
   whose descriptions `paradiso-proto` now reads.
 
+- `paradiso`: on two or more legs, another SSRC (or a jump beyond the
+  ring) is followed only after a run of at least 50 packets and 50 ms of
+  media with no leg bringing the stream between them, on any leg; and
+  the stream's SSRC with another timestamp base needs the same run on a
+  leg that never brought the stream or was since said to disagree (1 s
+  held), went away or was joined again. Before, the run went on counting
+  while the other leg delivered, and a timestamp base needed no run, so
+  a 10 ms pause of the leg played was enough to move the stream to a
+  misconfigured or unpaired sender. A new stream that two legs both
+  bring is still taken as soon as no leg delivers the old one. With 1 ms
+  packets, a switch to a sender only one leg brings now takes about
+  100 ms (it was about 60 ms); with 125 us packets, about 56 ms. Two legs
+  each on one of two streams under one SSRC no longer hand the stream
+  back and forth on every packet: a return to the old stream on another
+  leg is not followed back within the down time.
+
+- `paradiso`: `link::interface_present`, on Linux only, takes a loopback
+  address inside the loopback interface's network as present (127.0.0.2
+  and the rest of 127.0.0.0/8), as Linux does when binding or joining on
+  it. macOS answers only for the loopback addresses it lists, and is
+  unchanged.
+- `paradiso`, one-leg receive: unchanged. A stream on two or more legs is
+  held for its interface only when every leg's interface is gone, and
+  fails (`health`) only when every leg fails.
+
 ### Added
 
 - `paradiso`: `send_session::check_destination(destination, interface)` and
@@ -243,6 +268,38 @@ test-support constructor `Silence::rate` takes it.
   streams record 24-bit PCM as before.
 - `paradiso-cli`: `paradiso card` labels an F32 or L20 stream on its
   "Receiving ... onto inputs" line, as `discover` does.
+
+- `paradiso` (additions; the library is not frozen): receiving one stream
+  sent on two to four legs (SMPTE ST 2022-7), in the library only; the
+  command does not take a second leg for `receive` yet.
+  `ReceiveSession::start_redundant` takes the legs (`receive_session::Leg`,
+  each with its own interface, address, port and sources:
+  `Leg::new`, `Leg::from_sdp`, `Leg::sources`, `Leg::only_from`) and
+  `RedundancyOptions` (`ReceiverClass::A`, the default, or `B`; Class C is
+  refused for now), and plays each packet from whichever leg brings it
+  first. New on `ReceiveSession`: `leg_count`, `leg_counts` and
+  `leg_counts_reader` (`LegCounts`, `LegCountsReader`), `leg_state`
+  (`LegState`), `leg_health`, `protected`, `take_leg_transit`,
+  `leg_foreign_packets` and `leg_source_warning`. New `ReceiveEvent`
+  variants: `ProtectionLost` (with `anchor::ProtectionLoss`),
+  `ProtectionRestored`, `LegSilent`, `LegBack`, `LegTooLate`,
+  `LegsDisagree` (with `anchor::LegDisagreement`; it names the leg that
+  disagrees and the leg played, which is the first stream heard),
+  `LegPayloadDiffers`, `LegInterfaceGone`, `LegInterfaceBack` and
+  `NetworkAllowanceCapped` (the slower leg's measured transit, plus 5 ms,
+  needs more than the class's allowance, which is kept; said once).
+  `RedundancyOptions::network_allowance_ms` and
+  `playout::LinkOffset::redundant` give a player an offset fixed at the
+  start, which late audio does not raise. Each leg's sources are its own
+  media section's (`Leg::from_sdp`, and again when the description is read
+  again, by the section's `a=mid`), so one stream sent twice to one group
+  from two sources (RFC 7104 section 4.1) is two legs. A unicast leg's
+  socket is bound to its own address, so two unicast legs on one port each
+  get their own packets (two unicast legs to one address and port are
+  refused, whatever their sources, as is a leg sent to 0.0.0.0 on
+  another leg's port); where the system says where a packet was sent
+  (Linux, macOS), a leg also leaves out packets sent to another leg's
+  address or group. Tested on loopback only.
 
 Behaviour that changed without a signature change, `paradiso-audio`: a
 card's output is clamped to its full scale, and a float card's to

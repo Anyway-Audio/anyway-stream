@@ -26,7 +26,7 @@ use crate::link::Membership;
 use crate::media_clock::MediaClockKind;
 use crate::net;
 use crate::ravenna;
-use crate::receive_session::{source_filter_addresses, MAX_SOURCES};
+use crate::receive_session::{leg_section, section_sources, source_filter_addresses, MAX_SOURCES};
 
 /// How long a request to a device over RTSP may take.
 const DESCRIBE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -250,6 +250,38 @@ pub(crate) fn sources_offered(
         .and_then(|found| include_sources_in(text, found, refused))
 }
 
+/// Where a leg of a stream received on two or more (ST 2022-7) is
+/// described in a description read again: the media section whose
+/// `a=mid` is `mid`, when the leg was read from one; else the only
+/// section sent to `group`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LegSection {
+    pub(crate) mid: Option<String>,
+    pub(crate) group: Ipv4Addr,
+}
+
+/// The sources a description read again offers one leg of a stream
+/// received on two or more: those of the include filter of the leg's own
+/// media section (else the session's), not of every section sent to its
+/// group (RFC 7104 section 4.1 sends two to one group, each from its own
+/// source); and only when the description gave the stream to go on with
+/// and the leg's section is found in it. One naming more than
+/// [`MAX_SOURCES`] addresses gives none, counted in `refused`.
+pub(crate) fn leg_sources_offered(
+    sdp: &Sdp,
+    described: &Result<StreamInfo, Unreadable>,
+    leg: &LegSection,
+    refused: &AtomicU64,
+) -> Option<Vec<Ipv4Addr>> {
+    described.as_ref().ok()?;
+    if source_filter_addresses(sdp) > MAX_SOURCES {
+        refused.fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    let media = leg_section(sdp, leg.mid.as_deref(), leg.group)?;
+    section_sources(sdp, media, leg.group)
+}
+
 /// The media clock the description `text` gives the stream read from it
 /// ([`MediaClockKind::of`]); [`MediaClockKind::Unstated`] when none was.
 fn media_clock_in(text: &str, described: &Result<StreamInfo, Unreadable>) -> MediaClockKind {
@@ -314,9 +346,9 @@ pub(crate) struct DescriptionWatch {
     /// Whether PTP could be trusted when the newest description was read
     /// (see [`DescriptionWatch::start_trusting`]).
     trusted: Arc<AtomicBool>,
-    /// The sources an include filter allows, from the descriptions read
-    /// (see [`DescriptionWatch::take_sources`]).
-    sources: Receiver<Offered>,
+    /// The sources an include filter allows, from the descriptions read,
+    /// one queue for each leg (see [`DescriptionWatch::take_sources`]).
+    sources: Box<[Receiver<Offered>]>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     kind: SourceKind,
@@ -334,7 +366,7 @@ impl DescriptionWatch {
         source: &DescriptionSource,
         stream: &StreamInfo,
     ) -> io::Result<DescriptionWatch> {
-        Self::start_trusting(interface, source, stream, None)
+        Self::start_trusting(interface, source, stream, None, &[])
     }
 
     /// [`DescriptionWatch::start`], also asking `trust`, on the watch's
@@ -342,11 +374,18 @@ impl DescriptionWatch {
     /// to time the stream by: an answer that may take a lock, so not
     /// asked on the receiving thread, which reads it in
     /// [`DescriptionWatch::ptp_trusted`].
+    ///
+    /// `legs`: where each leg of a stream received on two or more (ST
+    /// 2022-7) is described, its sources offered each in its own queue
+    /// from its own section (see [`DescriptionWatch::take_sources`]);
+    /// none for a stream on one leg, whose sources are those its stream's
+    /// group is given.
     pub(crate) fn start_trusting(
         interface: Ipv4Addr,
         source: &DescriptionSource,
         stream: &StreamInfo,
         trust: Option<Trust>,
+        legs: &[LegSection],
     ) -> io::Result<DescriptionWatch> {
         let found = Arc::new(Mutex::new(Mailbox::default()));
         let give = found.clone();
@@ -360,7 +399,10 @@ impl DescriptionWatch {
                 }
             }
         };
-        let (give_sources, sources) = mpsc::sync_channel(1);
+        let (give_sources, sources): (Vec<_>, Vec<_>) = (0..legs.len().max(1))
+            .map(|_| mpsc::sync_channel::<Offered>(1))
+            .unzip();
+        let legs = legs.to_vec();
         let stop = Arc::new(AtomicBool::new(false));
         let wanted = Arc::new(AtomicBool::new(false));
         let dropped = Arc::new(AtomicU64::new(0));
@@ -371,7 +413,7 @@ impl DescriptionWatch {
             dropped: dropped.clone(),
             refused: refused.clone(),
             trusted,
-            sources,
+            sources: sources.into_boxed_slice(),
             stop: stop.clone(),
             thread: None,
             kind: source.kind(),
@@ -397,7 +439,8 @@ impl DescriptionWatch {
                             // taken by the session: apart from `last`, so
                             // one dropped for a full queue is offered
                             // again at its next repeat.
-                            let mut offered = last.clone();
+                            // One for each leg.
+                            let mut offered = vec![last.clone(); give_sources.len()];
                             while !stop.load(Ordering::Relaxed) {
                                 membership.poll(&socket, net::local_now_ns());
                                 let (length, from) = match socket.recv_from(&mut buf) {
@@ -421,18 +464,41 @@ impl DescriptionWatch {
                                 };
                                 let news = last.as_deref() != Some(text.as_str());
                                 let asked = !news && wanted.swap(false, Ordering::Relaxed);
-                                if news || asked || offered.as_deref() != Some(text.as_str()) {
-                                    let refused_now = AtomicU64::new(0);
-                                    let offered_now =
-                                        sources_offered(&text, &described, &refused_now);
-                                    refusing.note(&text, refused_now.load(Ordering::Relaxed) > 0);
+                                let refused_now = AtomicU64::new(0);
+                                let mut looked = false;
+                                let mut parsed = None;
+                                for (leg, give) in give_sources.iter().enumerate() {
+                                    if !(news
+                                        || asked
+                                        || offered[leg].as_deref() != Some(text.as_str()))
+                                    {
+                                        continue;
+                                    }
+                                    looked = true;
+                                    let offered_now = match legs.get(leg) {
+                                        None => sources_offered(&text, &described, &refused_now),
+                                        Some(section) => parsed
+                                            .get_or_insert_with(|| Sdp::parse(&text).ok())
+                                            .as_ref()
+                                            .and_then(|sdp| {
+                                                leg_sources_offered(
+                                                    sdp,
+                                                    &described,
+                                                    section,
+                                                    &refused_now,
+                                                )
+                                            }),
+                                    };
                                     if let Some(sources) = offered_now {
-                                        if offer_sources(&give_sources, Some(from), sources) {
-                                            offered = Some(text.clone());
+                                        if offer_sources(give, Some(from), sources) {
+                                            offered[leg] = Some(text.clone());
                                         }
                                     } else {
-                                        offered = Some(text.clone());
+                                        offered[leg] = Some(text.clone());
                                     }
+                                }
+                                if looked {
+                                    refusing.note(&text, refused_now.load(Ordering::Relaxed) > 0);
                                 }
                                 if news || asked {
                                     let kind = media_clock_in(&text, &described);
@@ -480,10 +546,23 @@ impl DescriptionWatch {
                                     })
                                     .and_then(|sdp| {
                                         let found = read(&sdp, &stream)?;
-                                        if let Some(sources) =
-                                            included_sources(&sdp, found.destination, &refused_now)
-                                        {
-                                            let _ = offer_sources(&give_sources, None, sources);
+                                        for (leg, give) in give_sources.iter().enumerate() {
+                                            let offered = match legs.get(leg) {
+                                                None => included_sources(
+                                                    &sdp,
+                                                    found.destination,
+                                                    &refused_now,
+                                                ),
+                                                Some(section) => leg_sources_offered(
+                                                    &sdp,
+                                                    &Ok(found.clone()),
+                                                    section,
+                                                    &refused_now,
+                                                ),
+                                            };
+                                            if let Some(sources) = offered {
+                                                let _ = offer_sources(give, None, sources);
+                                            }
                                         }
                                         kind = MediaClockKind::of(&sdp, &found);
                                         Ok(found)
@@ -521,12 +600,13 @@ impl DescriptionWatch {
     }
 
     /// The sources the include filter of a description read since the
-    /// last call allows for the stream's group (see
-    /// [`Sdp::include_sources`]), with the address it was announced from
-    /// (SAP; `None` for RTSP). Nothing for a description without one.
-    /// Never waits.
-    pub(crate) fn take_sources(&self) -> Option<(Option<IpAddr>, Vec<Ipv4Addr>)> {
-        self.sources.try_recv().ok()
+    /// last call allows for leg `leg`'s group (see
+    /// [`Sdp::include_sources`]; leg 0 is the stream's own), with the
+    /// address it was announced from (SAP; `None` for RTSP). Nothing for a
+    /// description without one, or for a leg the watch was not started
+    /// with. Never waits.
+    pub(crate) fn take_sources(&self, leg: usize) -> Option<(Option<IpAddr>, Vec<Ipv4Addr>)> {
+        self.sources.get(leg)?.try_recv().ok()
     }
 
     /// Descriptions read again and dropped or replaced unread (see
@@ -710,6 +790,40 @@ mod tests {
             Some(vec![sender])
         );
         assert_eq!(include_sources_in("junk", &described, &refused), None);
+    }
+
+    /// A description read again of a stream sent twice to one group from
+    /// two sources (RFC 7104 section 4.1): each leg is offered its own
+    /// section's source, found by its mid, not both.
+    #[test]
+    fn each_leg_is_offered_its_own_sections_sources_when_read_again() {
+        use crate::receive_session::tests::one_group_two_sources_sdp;
+        let (s1, s3) = (Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::new(192, 0, 2, 3));
+        let sdp = Sdp::parse(&one_group_two_sources_sdp([s1, s3])).unwrap();
+        let found = Ok(sdp.streams().remove(0));
+        let group = Ipv4Addr::new(239, 69, 252, 40);
+        let refused = AtomicU64::new(0);
+        let leg = |mid: &str| LegSection {
+            mid: Some(mid.to_string()),
+            group,
+        };
+        assert_eq!(
+            leg_sources_offered(&sdp, &found, &leg("A"), &refused),
+            Some(vec![s1])
+        );
+        assert_eq!(
+            leg_sources_offered(&sdp, &found, &leg("B"), &refused),
+            Some(vec![s3])
+        );
+        // A mid the description no longer has, or no stream to go on
+        // with: nothing offered.
+        assert_eq!(leg_sources_offered(&sdp, &found, &leg("C"), &refused), None);
+        let unreadable = Err(Unreadable::Failed("gone".into()));
+        assert_eq!(
+            leg_sources_offered(&sdp, &unreadable, &leg("A"), &refused),
+            None
+        );
+        assert_eq!(refused.load(Ordering::Relaxed), 0);
     }
 
     #[test]

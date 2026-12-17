@@ -87,8 +87,9 @@ and [docs/linux-sound-card.md](docs/linux-sound-card.md).
 
 **Versions.** The path was alpha.N, now `0.1.0-beta.2`, then release
 candidates, then 1.0. 1.0 needs ST 2110-30, ST 2022-7 and Windows support.
-Of these, only the sending side of ST 2022-7 is built so far, tested on
-loopback only (see "Sending on two networks" below). What is frozen at beta 1:
+Of these, ST 2022-7 is built so far for sending and, in the library only,
+for receiving, tested on loopback only (see "Sending on two networks"
+below). What is frozen at beta 1:
 [docs/stability.md](docs/stability.md). Severity of defects: [docs/SEVERITY.md](docs/SEVERITY.md). Every command and flag: [docs/COMMAND.md](docs/COMMAND.md).
 
 ## Help wanted: hardware and setups we could not test
@@ -937,9 +938,93 @@ Limits, plainly:
   second leg, free-running at this machine's crystal's error until PTP
   returns (tested on loopback with the master stopped and the first leg's
   sends failing).
-- Receiving both legs and merging them is not built yet; a receiver that
-  reads only the first section of the description takes the first leg.
+- Receiving both legs and merging them is built in the library
+  (`ReceiveSession::start_redundant`, Classes A and B of ST 2022-7
+  clause 7), tested on loopback only; `paradiso receive` does not take a
+  second leg yet, and reads only the first section of the description, so
+  it takes the first leg. See "Receiving on two networks" below.
 - `paradiso card` and the sound-card bridges send on one leg only.
+
+## Receiving on two networks (ST 2022-7), library only
+
+`ReceiveSession::start_redundant` receives one stream on two to four legs
+and plays each packet from whichever leg brings it first (ST 2022-7
+Annex A: copies are matched by sequence number and timestamp). A loss on
+one leg is filled from another; a leg that stops, or whose interface goes
+away, costs nothing while another brings the stream within the receiver
+class's bound on the difference between the legs (clause 7, Table 1:
+10 ms for Class A, the default, 50 ms for Class B). Each leg has its own
+counts (`leg_counts`; ST 2022-7 Annex B), state and failure, and the
+session says when a leg falls silent, comes back, is later than its class
+allows, carries another stream, or when the stream is no longer protected.
+A player should allow `RedundancyOptions::network_allowance_ms` (20 ms for
+Class A, 60 ms for Class B) with `LinkOffset::redundant`, fixed at the
+start: raising it once a leg fails would be the gap the second leg is
+there to prevent.
+
+Limits, plainly:
+
+- Library only; the command and the sound cards do not receive two legs
+  yet. Class C (450 ms) is refused, and the stream clock (`--stream-clock`
+  in the command) is not yet tuned for a slower leg taking over.
+- Tested on loopback only: two groups on the loopback interface, and two
+  loopback addresses on Linux for one leg's interface going away. No
+  hardware, no second network and no other maker's ST 2022-7 sender has
+  been tried.
+- The description is read again (SAP) on the first leg's interface only.
+- Two legs at the same group and port must name sources that tell them
+  apart (each leg's are read from its own media section, as RFC 7104
+  section 4.1 writes them); the same group from the same source on two
+  networks is refused.
+- Two unicast legs on one port must each be sent to one of this machine's
+  addresses, and not to the same one: each leg's socket is bound to its
+  own. Two unicast legs to one address and port are refused even with
+  different sources, as the system, not the source, picks which socket
+  gets a packet. A leg described as sent to 0.0.0.0 is refused when another
+  leg uses its port. On Windows a leg does
+  not check the address each packet was sent to (the system does not say
+  it there). Two multicast legs on one port are UNVERIFIED on Windows:
+  whether it hands one group's packets to a socket that joined another
+  on the same port is not yet checked.
+- The network allowance is fixed by the class and is not raised: when
+  the slower leg's transit, measured while both legs are first heard,
+  needs more, the session says so once
+  (`ReceiveEvent::NetworkAllowanceCapped`) and keeps the class's
+  allowance, so that leg's copies may come too late to fill in. Measured
+  only when the stream is timed by PTP.
+- At the start the first stream heard is played, whichever leg brings
+  it. A misconfigured leg heard first is the one played;
+  `ReceiveEvent::LegsDisagree` names the leg played and the leg that
+  disagrees with it.
+- A leg that has never brought the stream (a misconfigured or unpaired
+  sender: another SSRC, or the stream's SSRC with another timestamp
+  base) is taken only after a run of at least 50 of its packets and
+  50 ms of media with no leg bringing the stream between them. A pause
+  or burst loss of the leg played shorter than that, at any packet time,
+  does not move the stream to it. The limit, plainly: a foreign sender
+  that both legs bring, or one leg bringing both streams while the other
+  brings the foreign one, is taken once the leg played has been silent
+  for the down time (10 ms, or 8 packet times if longer). A leg that
+  brought the stream and then alone takes another timestamp base under
+  its SSRC (re-patched to another sender) is taken as its sender
+  restarting, as one leg alone would, once the leg played has been silent
+  for the down time: this lasts until that leg is said to disagree (1 s
+  held with nothing agreeing), or its interface goes away or its group
+  is joined again (or joins for new sources); after that it needs the
+  run. The same holds for one leg carrying two senders under one SSRC.
+  After a degrade to such a leg, with the other leg back on the old
+  stream, the stream moves between the two legs once per pause of the
+  leg played (10 ms or longer), for as long as such pauses come less
+  than a second apart. Another SSRC always needs the
+  run, on any leg.
+- Switch times, for 1 ms packets: a sender restart that both legs bring
+  is taken by the merger as soon as no leg delivers the old stream (a
+  new SSRC then still needs the receiver's 50 packets, as on one leg).
+  A switch to a sender that only one leg brings, as when the other leg
+  is cut, leaves a gap of about 100 ms: 50 ms of the merger's run and 50
+  packets of the receiver's (96 ms measured on loopback). At 125 us
+  packets the run is 50 ms (400 packets), then the receiver's 50 packets
+  (6.25 ms): about 56 ms, where one leg alone would take about 6 ms.
 
 ## On a fresh Linux machine
 
@@ -1324,8 +1409,9 @@ Not built yet: encodings other than L16, L24, L20 and Paradiso's F32
 is none), ST 2110-31's AM824 (AES3 carried transparently), sending at 352.8 or 384 kHz, the Mac sound card
 at a rate other than 48 kHz, listing its own streams the RAVENNA way, unicast stream
 setup and unicast PTP, following PTP over Wi-Fi, kernel or hardware
-transmit timestamps, receiving redundant streams (ST 2022-7; sending is
-built, see "Sending on two networks"), control (AES70, NMOS),
+transmit timestamps, receiving redundant streams from the command
+(ST 2022-7; sending is built, and receiving in the library: see "Sending
+on two networks"), control (AES70, NMOS),
 and Windows support, which is planned and in flight (see Windows below).
 
 ## Windows

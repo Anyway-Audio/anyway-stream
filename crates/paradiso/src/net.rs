@@ -1192,6 +1192,25 @@ pub fn open_receiver_from(
     Ok((socket.into(), joined))
 }
 
+/// A socket for a unicast stream sent to `address`, one of this machine's,
+/// on `port`, bound to that address rather than to any: so that two
+/// streams sent to two of its addresses on one port each reach their own
+/// socket. Bound to any address, as [`open_receiver`] binds one, the
+/// system may hand either stream to either socket (Linux spreads them by
+/// a hash of their addresses and ports, `SO_REUSEPORT`; Windows says the
+/// socket a datagram reaches is then not determined, `SO_REUSEADDR`). Fails
+/// when `address` is not this machine's.
+pub(crate) fn open_unicast_receiver_at(address: Ipv4Addr, port: u16) -> io::Result<UdpSocket> {
+    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    socket.set_reuse_address(true)?;
+    #[cfg(unix)]
+    socket.set_reuse_port(true)?;
+    socket.bind(&SockAddr::from(SocketAddrV4::new(address, port)))?;
+    let _ = socket.set_recv_buffer_size(1 << 20);
+    socket.set_read_timeout(Some(Duration::from_millis(50)))?;
+    Ok(socket.into())
+}
+
 /// Joins `group` on `interface`. With `sources`, for those sources only
 /// (`IP_ADD_SOURCE_MEMBERSHIP`: IGMPv3 include mode, so the network can
 /// deliver by source and the system drops other sources' packets before
@@ -1540,7 +1559,6 @@ const MAX_WAITED: usize = crate::merge::MAX_LEGS;
 /// signal is made again for what is left of the time. No allocation, so
 /// a receiving thread can wait on its legs' sockets together; more than
 /// [`MAX_WAITED`] sockets, or none, is InvalidInput.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn wait_readable(
     sockets: &[&UdpSocket],
     timeout: Duration,
