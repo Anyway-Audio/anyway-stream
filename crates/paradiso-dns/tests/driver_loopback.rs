@@ -20,14 +20,14 @@
 //! time to live of 0 (looped back to this machine's sockets, never
 //! transmitted) and unicast to loopback addresses only.
 
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
 use std::time::{Duration, Instant};
 
 use paradiso_dns::browser::{BrowseEvent, ServiceInfo};
 use paradiso_dns::driver::{list_interfaces, BrowseHandle, Mdns, MdnsConfig, TestNetwork};
-use paradiso_dns::responder::{ResponderEvent, ServiceSpec};
+use paradiso_dns::responder::{Responder, ResponderEvent, ResponderLimits, ServiceSpec};
 use paradiso_dns::sd::{IfIndex, ServiceType};
-use paradiso_dns::{Name, Txt};
+use paradiso_dns::{Message, Name, Txt};
 
 fn enabled() -> bool {
     let on = std::env::var("PARADISO_MDNS_TESTS").is_ok_and(|v| v == "1");
@@ -424,4 +424,90 @@ fn a_slow_consumer_does_not_stall_the_thread() {
         start.elapsed().as_millis()
     );
     assert_eq!(late, found);
+}
+
+/// The announcements a responder for `instance` on the address `at`
+/// sends (state machine only, time simulated, nothing on a socket).
+fn announcements(instance: &str, at: Ipv4Addr) -> Vec<Vec<u8>> {
+    let mut responder = Responder::new(
+        Name::new("gamma-test.local").unwrap(),
+        8,
+        ResponderLimits::default(),
+    )
+    .unwrap();
+    assert!(responder.interface_up(IfIndex(1), &[at], 0));
+    responder
+        .register(spec(instance, 9000, &["txtvers=1"]), 0)
+        .unwrap();
+    let mut sent = Vec::new();
+    for _ in 0..10_000 {
+        let Some(due) = responder.next_deadline().filter(|due| *due <= 5_000) else {
+            break;
+        };
+        while let Some(transmit) = responder.poll_transmit(due) {
+            let message = Message::parse(&transmit.bytes).unwrap();
+            if message.response && !message.answers.is_empty() {
+                sent.push(transmit.bytes);
+            }
+        }
+    }
+    assert!(!sent.is_empty(), "the responder announced");
+    sent
+}
+
+/// F-21 of the second security review: a response sent by unicast to the
+/// browsing driver's port, from an address on its subnet and from the
+/// multicast DNS port (as a spoofer off the link could), is not taken by
+/// the browsers; the same response sent to the group is. On Linux the
+/// unicast one does not reach the socket at all (it is bound to the
+/// group); on Windows it does, and its destination, read with
+/// `IP_PKTINFO`, keeps it from the browsers. Not on macOS: the sender is
+/// 127.0.0.2, which macOS's lo0 does not hold unless it is given it.
+#[test]
+#[ignore]
+#[cfg(not(target_os = "macos"))]
+fn a_response_sent_by_unicast_is_not_browsed() {
+    if !enabled() {
+        return;
+    }
+    use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+    let network = network(8);
+    let browser = driver(8, "beta-test.local", 8);
+    let browse = browser.browse(vec![service_type()]).unwrap();
+    let spoofer = Ipv4Addr::new(127, 0, 0, 2);
+    let sent = announcements("Spoofed", spoofer);
+
+    // From 127.0.0.2 and the test's port (the driver shows it to the
+    // state machines as 5353), to 127.0.0.1, the driver's own address.
+    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
+    socket.set_reuse_address(true).unwrap();
+    socket
+        .bind(&SockAddr::from(SocketAddrV4::new(spoofer, network.port)))
+        .unwrap();
+    socket.set_multicast_if_v4(&Ipv4Addr::LOCALHOST).unwrap();
+    socket.set_multicast_ttl_v4(0).unwrap();
+    socket.set_ttl(1).unwrap();
+    let received_before = browser.stats().unwrap().received;
+    let direct = SockAddr::from(SocketAddrV4::new(Ipv4Addr::LOCALHOST, network.port));
+    for bytes in &sent {
+        socket.send_to(bytes, &direct).unwrap();
+    }
+    assert!(
+        wait_for(&browse, Duration::from_millis(1500), found_named("Spoofed")).is_none(),
+        "a unicast response was browsed"
+    );
+    let stats = browser.stats().unwrap();
+    println!("after the unicast responses: {stats:?}");
+    if cfg!(windows) {
+        // It did arrive: kept out by its destination, not by chance.
+        assert!(stats.received > received_before, "{stats:?}");
+    }
+
+    let group = SockAddr::from(SocketAddrV4::new(network.group, network.port));
+    for bytes in &sent {
+        socket.send_to(bytes, &group).unwrap();
+    }
+    let (event, _) = wait_for(&browse, RESOLVE_BOUND, found_named("Spoofed"))
+        .expect("the same response sent to the group is browsed");
+    assert_eq!(info(event).port, 9000);
 }

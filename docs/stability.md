@@ -44,7 +44,7 @@ needs a new minor version (`0.2.0`), and there is none between betas.
 | `paradiso-cli` (the `paradiso` command) | See "The command" below. |
 | `paradiso-card`, `paradiso-card-layout`, `paradiso-card-bridge`, and the PipeWire card | Alpha, on the sound cards' own track. They change on their own schedule. The version number of `paradiso-card-bridge` is the workspace's, and does not make it beta. |
 | `paradiso-bench` | Not published, not covered. |
-| Windows | Planned, not yet supported. CI builds, lints and unit-tests part of the workspace there. Nothing has run on a real Windows machine. |
+| Windows | Planned, not yet supported. CI builds, lints and tests the workspace there. Its tests pass on one real Windows 11 machine, on loopback only (2026-12-16); nothing has run there on a real network. |
 
 Not covered at any stage:
 

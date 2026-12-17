@@ -2339,9 +2339,12 @@ pub(crate) mod tests {
 
     /// A session's own socket sends on loopback to a group a socket of
     /// this machine has joined, and, except on Windows, to one nobody
-    /// joined. Windows refuses that one with `WSAENETUNREACH` (10051), seen
-    /// on CI's runner (run 49231406983); only on loopback is that known.
-    /// CI prints both answers with --nocapture.
+    /// joined. Windows may refuse that one with `WSAENETUNREACH` (10051),
+    /// seen on CI's runner (run 49231406983) and on a real Windows 11
+    /// machine; the same machine later sent to any group on loopback,
+    /// joined or not, with no change but what other programs had joined
+    /// there meanwhile (2026-12-16). So on Windows either answer passes,
+    /// and any other error fails. CI prints both answers with --nocapture.
     #[test]
     fn a_session_sends_on_loopback_to_a_heard_and_an_unheard_group() {
         let (heard, unheard) = (
@@ -2362,8 +2365,9 @@ pub(crate) mod tests {
         eprintln!("to a heard group: {to_heard:?}; to an unheard group: {to_unheard:?}");
         to_heard.expect("a send to a heard group on loopback");
         if cfg!(windows) {
-            let error = to_unheard.expect_err("Windows sent to an unheard group on loopback");
-            assert_eq!(error.raw_os_error(), Some(10051), "{error:?}");
+            if let Err(error) = to_unheard {
+                assert_eq!(error.raw_os_error(), Some(10051), "{error:?}");
+            }
         } else {
             to_unheard.expect("a send to an unheard group on loopback");
         }

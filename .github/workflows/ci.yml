@@ -5,7 +5,7 @@
 # What CONTRIBUTING.md asks for, run on both systems, so the half a
 # contributor's own machine cannot build is still checked: the PipeWire
 # sound card on Linux, and the Mac sound card and `paradiso card` on macOS.
-# A third job builds and lints for Windows, where support is in flight.
+# A third job builds, lints and tests for Windows.
 name: CI
 
 on:
@@ -215,25 +215,25 @@ jobs:
       - name: Installer sandbox tests
         run: sh macos-driver/tests/install_sandbox.sh
 
-  # Windows support is planned and in flight (#25); this job is its first
-  # step and not yet a required check. It builds and lints, for Windows,
-  # every package of this workspace that Windows can build: paradiso-proto,
-  # paradiso-dns (with and without `std`), paradiso, paradiso-audio (cpal's
-  # WASAPI host), paradiso-card-bridge (a dependency of the command; its
-  # card is macOS only and compiles away), the `paradiso` command without
-  # its PipeWire card (a Linux feature) and without the Mac card (a macOS
-  # dependency, which Cargo leaves out here), and paradiso-bench. Left out:
+  # Windows (#25). It builds and lints, for Windows, every package of this
+  # workspace that Windows can build: paradiso-proto, paradiso-dns (with
+  # and without `std`), paradiso, paradiso-audio (cpal's WASAPI host),
+  # paradiso-card-bridge (a dependency of the command; its card is macOS
+  # only and compiles away), the `paradiso` command without its PipeWire
+  # card (a Linux feature) and without the Mac card (a macOS dependency,
+  # which Cargo leaves out here), and paradiso-bench. Left out:
   # macos-driver/, a workspace of its own (paradiso-card and the Core Audio
   # plug-in), which needs macOS's frameworks.
-  # Then the unit tests that need no network: paradiso-proto's and
-  # paradiso-dns's (without `std`, so no driver), and paradiso's own (its
-  # library's tests, which use loopback only), not its integration tests,
-  # and paradiso-bench's Windows versions of its Unix calls.
-  # Nothing has been run on a Windows machine beyond this job.
+  # Then the workspace's tests, as the Linux job runs them, and the
+  # loopback tests behind the `test-hooks` feature. The same steps passed
+  # on a real Windows 11 machine (x86-64, MSVC toolchain) on 2026-12-16.
+  # Meant to become a required check.
   windows:
-    name: Windows (build and lint)
+    name: Windows
     runs-on: windows-latest
-    timeout-minutes: 30
+    # Each test step has its own limit too, so that a hung loopback test
+    # fails its step and not the whole job's time.
+    timeout-minutes: 90
     # Every step in bash, which GitHub runs as `bash --noprofile --norc -e
     # -o pipefail`, so a command that fails fails its step. Not the
     # Windows default, PowerShell, whose step takes only the last
@@ -254,28 +254,28 @@ jobs:
       # On its own, so that `std` is not switched on by paradiso's use of it.
       - name: Lints, paradiso-dns without the standard library
         run: cargo clippy -p paradiso-dns --all-targets -- -D warnings
+      - name: Lints, with the test hooks
+        run: |
+          cargo clippy -p paradiso --all-targets --features test-hooks -- -D warnings
+          cargo clippy -p paradiso-dns --all-targets --features test-hooks -- -D warnings
+          cargo clippy -p paradiso-audio --all-targets --features test-hooks -- -D warnings
+          cargo clippy -p paradiso-bench --all-targets --features test-hooks -- -D warnings
       - name: Build
         run: cargo build -p paradiso-proto -p paradiso-dns -p paradiso -p paradiso-audio -p paradiso-card-bridge -p paradiso-cli -p paradiso-bench
       - name: paradiso-dns builds without the standard library
         run: cargo build -p paradiso-dns
       # Each test step runs even after another failed (the job still
       # fails), so one run shows every failure.
-      - name: Tests, paradiso-proto
-        if: ${{ !cancelled() }}
-        run: cargo test -p paradiso-proto
-      # Without worst_case_memory_at_large_configurations, which takes
-      # some 14 minutes here in a debug build and is platform-free
-      # arithmetic: the Linux and macOS jobs run it.
-      - name: Tests, paradiso-dns
-        if: ${{ !cancelled() }}
-        run: cargo test -p paradiso-dns -- --skip worst_case_memory_at_large_configurations
       # The three tests whose answers on Windows are worth reading, with
       # what they print shown: whether MMCSS granted "Pro Audio", how long
       # 1 ms waits took, and a session's sends on loopback. Left out of
       # the next step, so nothing runs twice; so this step fails unless
       # all three ran (a renamed one would match nothing and pass).
+      # Limits: each about three times what the step took on the real
+      # machine (20 threads), its test build included, for a runner of 4.
       - name: Tests, printed (MMCSS, waits, sends on loopback)
         if: ${{ !cancelled() }}
+        timeout-minutes: 10
         run: |
           cargo test -p paradiso --lib -- --exact --nocapture \
             windows::mmcss::tests::a_thread_is_told_the_same_each_time_it_asks \
@@ -283,20 +283,72 @@ jobs:
             send_session::tests::a_session_sends_on_loopback_to_a_heard_and_an_unheard_group \
             2>&1 | tee "$RUNNER_TEMP/printed.log"
           grep -q '^test result: ok\. 3 passed;' "$RUNNER_TEMP/printed.log"
-      # Set, as on Linux, so that a test that sends multicast on loopback
-      # fails here if loopback multicast does not work, and does not skip.
-      - name: Tests, paradiso's library
+      # The workspace, as the Linux job tests it (without the PipeWire
+      # card), with the interface set so that a test that sends multicast
+      # on loopback fails here if loopback multicast does not work, and
+      # does not skip. Left out:
+      # - worst_case_memory_at_large_configurations: some 14 minutes here
+      #   in a debug build, platform-free arithmetic; the Linux and macOS
+      #   jobs run it.
+      # - a_sent_stream_is_found_and_lost: its browser starts the RAVENNA
+      #   browser on multicast DNS's own port 5353, which on Windows is
+      #   bound on every interface (Windows cannot bind the group address)
+      #   beside the system's own multicast DNS. Never run on a Windows
+      #   machine for that reason; the Linux job runs it, and the RAVENNA
+      #   browser is tested on loopback on a port of its own below
+      #   (ravenna_loopback).
+      # About 4 min of tests there (paradiso's library 136 s, silence
+      # accounting 63 s), after the workspace's test build.
+      - name: Tests, the workspace
         if: ${{ !cancelled() }}
+        timeout-minutes: 30
         env:
           PARADISO_TEST_INTERFACE: 127.0.0.1
         run: >
-          cargo test -p paradiso --lib --
+          cargo test --workspace --no-fail-fast --
+          --skip worst_case_memory_at_large_configurations
+          --skip a_sent_stream_is_found_and_lost
           --skip windows::mmcss::tests::a_thread_is_told_the_same_each_time_it_asks
           --skip windows::timer::tests::a_millisecond_wait_takes_about_a_millisecond
           --skip send_session::tests::a_session_sends_on_loopback_to_a_heard_and_an_unheard_group
-      - name: Tests, paradiso-bench's Windows versions of its Unix calls
+      # As in the Linux job: a sleep faked in paradiso's record of sleeps,
+      # the interface faked away and back, a stream on two legs with one
+      # made to fail; loopback only.
+      # About 50 s of tests there.
+      - name: Tests, with a faked sleep
         if: ${{ !cancelled() }}
-        run: cargo test -p paradiso-bench --lib 'portable::'
+        timeout-minutes: 15
+        env:
+          PARADISO_TEST_INTERFACE: 127.0.0.1
+        run: |
+          cargo test -p paradiso-audio --features test-hooks --test restart --test no_alloc
+          cargo test -p paradiso --features test-hooks --test interface_away
+          cargo test -p paradiso --features test-hooks --test send_two_legs
+      # As in the Linux job: PTP served and followed between two processes
+      # on loopback (high ports, a group of their own, multicast time to
+      # live 0; on Windows the sockets are bound to 127.0.0.1), multicast
+      # DNS drivers on loopback (239.255.83.x, ports 47300 and up, never
+      # 224.0.0.251 or 5353), and paradiso-bench's two roles in one
+      # process. Without PARADISO_EXPECT_REALTIME: whether MMCSS is
+      # granted on the runner is printed above, not required.
+      # About 3 min of tests there (ptp_master 35 s, the bench's loopback
+      # 107 s).
+      - name: PTP between two processes, on loopback
+        if: ${{ !cancelled() }}
+        timeout-minutes: 20
+        env:
+          PARADISO_PTP_TESTS: "1"
+          PARADISO_MDNS_TESTS: "1"
+        run: |
+          cargo test -p paradiso --features test-hooks --lib a_test_clock_refuses_an_interface_other_than_loopback
+          cargo test -p paradiso --features test-hooks --lib a_packet_dropped_for_a_test_is_counted_as_sent_and_never_arrives
+          cargo test -p paradiso --features test-hooks --lib a_session_started_from_one_source_ignores_every_other_and_counts_them
+          cargo test -p paradiso --features test-hooks --test ptp_master -- --ignored --nocapture
+          cargo test -p paradiso --features test-hooks --test send_no_alloc_clock -- --ignored --nocapture
+          cargo test -p paradiso --features test-hooks --test send_two_legs -- --ignored --nocapture
+          cargo test -p paradiso-dns --features test-hooks --test driver_loopback -- --include-ignored --nocapture
+          cargo test -p paradiso --features test-hooks --test ravenna_loopback -- --ignored --nocapture
+          cargo test -p paradiso-bench --features test-hooks --test loopback -- --ignored --nocapture --test-threads=1
 
   # A cargo-fuzz target for each parser of network input (fuzz/README.md),
   # built and run 60 s each on the seed corpus. Nightly Rust and cargo-fuzz

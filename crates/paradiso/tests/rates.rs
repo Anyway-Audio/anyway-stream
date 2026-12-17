@@ -146,6 +146,62 @@ fn a_long_datagram_is_taken_whole_or_refused_never_cut() {
     assert_eq!(receiver.stats().rejected, 1);
 }
 
+/// A run of datagrams too long to take does not hold up the packet
+/// after it (F-20 of the second security review). Windows reports each
+/// as an error of the read (WSAEMSGSIZE) where Linux and macOS cut it
+/// short; the receive thread used to take that error for a broken socket
+/// and pause 50 ms, so 20 of them held the next packet up for 1 s. Each
+/// is now refused at once. They are sent 1 ms apart, so that none is
+/// lost to a full socket buffer where the system caps it low (Linux).
+#[test]
+fn a_run_of_long_datagrams_does_not_hold_up_the_next_packet() {
+    let Some(interface) = interface() else { return };
+    let group = Ipv4Addr::new(239, 69, 241, 2);
+    let mut info = stream(interface, group);
+    info.encoding = Encoding::L16;
+    let receiver =
+        ReceiveSession::start(interface, &info, None, stream_timed()).expect("the receiver starts");
+    let socket = net::open_sender(interface, 1, 0).expect("a sender socket");
+    let packet = |sequence: u16, timestamp: u32, frames: usize| {
+        let mut packet = vec![0u8; 12 + frames * 4];
+        paradiso::proto::rtp::RtpHeader {
+            marker: false,
+            payload_type: 97,
+            sequence,
+            timestamp,
+            ssrc: 0x1234_5678,
+        }
+        .write(&mut packet);
+        packet
+    };
+    socket
+        .send_to(&packet(1, 10_000, 48), (group, info.port))
+        .expect("sent");
+    let reader = receiver.reader();
+    wait_for(|| reader.head().is_some());
+    assert_eq!(reader.head(), Some(10_048));
+    // 20 past the extended size (9,212 bytes each), then one to take.
+    let long = packet(2, 10_048, 2_300);
+    for _ in 0..20 {
+        socket.send_to(&long, (group, info.port)).expect("sent");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let sent = Instant::now();
+    socket
+        .send_to(&packet(3, 10_048, 48), (group, info.port))
+        .expect("sent");
+    wait_for(|| reader.head() == Some(10_096));
+    let after = sent.elapsed();
+    assert_eq!(
+        reader.head(),
+        Some(10_096),
+        "the packet after them is taken"
+    );
+    assert_eq!(receiver.stats().rejected, 20);
+    // About 1 s with the old pause (less the 20 ms or so the sends took).
+    assert!(after < Duration::from_millis(500), "{after:?}");
+}
+
 /// The sample of channel `c` at frame `n` of a pattern that tells every
 /// frame of every channel from all others, as an integer of the encoding.
 fn pattern(encoding: Encoding, n: u32, c: usize) -> i32 {

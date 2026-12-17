@@ -27,7 +27,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::clock::{self, Clock, PtpStarter};
-use crate::control::{Channel, ReadError, HELLO_TIMEOUT, IDLE_TIMEOUT};
+use crate::control::{Channel, ReadError, FINISH_LINGER, HELLO_TIMEOUT, IDLE_TIMEOUT};
 use crate::figures::{EventFigures, PtpFigures, RecvFigures, SendFigures};
 use crate::heard::{self, Heard, PeerHeard};
 use crate::stream::{self, PreparedSend, RecvJob, SendJob};
@@ -429,7 +429,13 @@ fn serve(stream: TcpStream, config: &ListenConfig, accepted: Instant) -> Session
         }
     }
     end.ptp = session.own_ptp();
-    channel.shutdown();
+    // Ended by this side (an ABORT, an ERROR): the peer may be sending
+    // still, and should read why. After a BYE it has nothing more to say.
+    if end.error.is_some() {
+        channel.finish(FINISH_LINGER);
+    } else {
+        channel.shutdown();
+    }
     session.shutdown();
     end.report = std::mem::take(&mut session.report);
     end.own_pass = session.own_pass();

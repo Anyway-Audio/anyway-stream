@@ -146,7 +146,40 @@ impl Channel {
     pub fn shutdown(&self) {
         let _ = self.stream.shutdown(std::net::Shutdown::Both);
     }
+
+    /// Ends the connection so that the peer still reads what was written
+    /// last (an ABORT, an ERROR): this side's end of the stream is sent,
+    /// then whatever the peer still sends is read and dropped until it
+    /// closes, for at most `linger`, and only then is the connection shut
+    /// both ways. Shut both ways at once, data arriving after it makes the
+    /// system reset the connection; on Windows (measured, 2026-12-16) the
+    /// peer's next send then failed with WSAECONNABORTED before it read
+    /// the last line.
+    pub fn finish(&mut self, linger: Duration) {
+        let _ = self.stream.shutdown(std::net::Shutdown::Write);
+        let began = Instant::now();
+        let mut chunk = [0u8; 1024];
+        while began.elapsed() < linger {
+            match self.stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut
+                            | io::ErrorKind::Interrupted
+                    ) => {}
+                Err(_) => break,
+            }
+        }
+        self.shutdown();
+    }
 }
+
+/// How long [`Channel::finish`] waits for the peer to close, when the
+/// listener ends a session itself.
+pub const FINISH_LINGER: Duration = Duration::from_secs(1);
 
 #[cfg(test)]
 mod tests {

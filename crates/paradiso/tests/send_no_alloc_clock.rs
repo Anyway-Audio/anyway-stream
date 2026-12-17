@@ -99,6 +99,26 @@ fn sending_a_stream_with_a_clock_service_allocates_nothing_and_starts_no_thread(
 
     let mut config = SendConfig::new("no alloc clock test", 2);
     config.destination = Some(Ipv4Addr::new(239, 69, 250, 78));
+    // Members of the stream's group and SAP's: on Windows a send on
+    // loopback to a group no socket of the machine has joined fails
+    // (WSAENETUNREACH; see send_session's
+    // a_session_sends_on_loopback_to_a_heard_and_an_unheard_group).
+    let _members = [
+        paradiso::net::open_receiver(
+            Ipv4Addr::new(239, 69, 250, 78),
+            5004,
+            Ipv4Addr::LOCALHOST,
+            true,
+        )
+        .expect("a member on loopback"),
+        paradiso::net::open_receiver(
+            paradiso::proto::sap::MULTICAST,
+            paradiso::proto::sap::PORT,
+            Ipv4Addr::LOCALHOST,
+            true,
+        )
+        .expect("a member of SAP's group on loopback"),
+    ];
     let model = service.clock().expect("locked");
     let before = thread_names();
     let mut session = SendSession::open(Ipv4Addr::LOCALHOST, config, Some(service.clone()), model)
@@ -218,6 +238,16 @@ fn two_legs_allocate_nothing(service: &std::sync::Arc<PtpService>) {
     });
     secondary.destination = Some(Ipv4Addr::new(239, 69, 253, 23));
     config.secondary = Some(secondary);
+    // Members of both legs' groups (Windows; see the session above).
+    let _members = [22, 23].map(|last| {
+        paradiso::net::open_receiver(
+            Ipv4Addr::new(239, 69, 253, last),
+            5004,
+            Ipv4Addr::LOCALHOST,
+            true,
+        )
+        .expect("a member on loopback")
+    });
     let model = service.clock().expect("locked");
     let mut session = SendSession::open(Ipv4Addr::LOCALHOST, config, Some(service.clone()), model)
         .expect("a two-leg session opens with the clock service");

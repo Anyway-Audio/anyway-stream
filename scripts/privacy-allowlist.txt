@@ -91,9 +91,9 @@ match amp-1.local crates/paradiso-dns/tests/browser_limits.rs 14 -- synthetic ho
 match fake.local crates/paradiso-dns/tests/browser_limits.rs 2 -- synthetic host name in a loopback or in-memory test
 match amp-1.local crates/paradiso-dns/tests/browser.rs 44 -- synthetic host name in a loopback or in-memory test
 match alpha-test.local crates/paradiso-dns/tests/driver_loopback.rs 7 -- synthetic host name in a loopback or in-memory test
-match beta-test.local crates/paradiso-dns/tests/driver_loopback.rs 6 -- synthetic host name in a loopback or in-memory test
+match beta-test.local crates/paradiso-dns/tests/driver_loopback.rs 7 -- synthetic host name in a loopback or in-memory test
 match delta-test.local crates/paradiso-dns/tests/driver_loopback.rs 1 -- synthetic host name in a loopback or in-memory test
-match gamma-test.local crates/paradiso-dns/tests/driver_loopback.rs 1 -- synthetic host name in a loopback or in-memory test
+match gamma-test.local crates/paradiso-dns/tests/driver_loopback.rs 2 -- synthetic host name in a loopback or in-memory test
 match paradiso-system-test-a.local crates/paradiso-dns/tests/driver_system.rs 1 -- a host name the by-hand system test registers on loopback
 match paradiso-system-test-b.local crates/paradiso-dns/tests/driver_system.rs 1 -- a host name the by-hand system test registers on loopback
 match paradiso-system-test-c.local crates/paradiso-dns/tests/driver_system.rs 1 -- a host name the by-hand system test registers on loopback

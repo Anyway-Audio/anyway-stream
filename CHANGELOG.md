@@ -89,6 +89,18 @@ and `SendError::NotMulticast` no longer refuses every unicast address.
 
 ### Fixes
 
+- Windows (planned, not yet supported; run on loopback on one Windows 11
+  machine): a datagram too long for the buffer, or an ICMP report of an
+  earlier send, no longer pauses a PTP, RTP, SAP or multicast DNS receive
+  thread (`SIO_UDP_CONNRESET` is also turned off, best effort). Loopback
+  receivers of `paradiso` bind 127.0.0.1.
+- `paradiso-dns` (Windows): the driver reads each packet's interface and
+  destination (`WSARecvMsg` with `IP_PKTINFO`; the driver fails to start
+  without it), and its browsers, on every system, take only packets whose
+  destination is known to be the group. New Windows-only dependency:
+  `windows-sys` 0.59, under `std`.
+- `paradiso-bench`: a listener that ends a session itself lets the peer
+  read why before the connection closes.
 - `paradiso`: PTP hardening from security review 2, part 3 (F-24, F-25,
   F-26, F-31). One public item added (`PtpService::on_link_warning`).
   - The bound on Syncs from the master followed is now a token bucket

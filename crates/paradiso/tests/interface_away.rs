@@ -371,6 +371,11 @@ fn opening_the_sockets_again_allocates_nothing() {
         return;
     }
     let (group, port) = (Ipv4Addr::new(239, 69, 250, 85), 47385);
+    // A member of the group: on Windows a send on loopback to a group no
+    // socket of the machine has joined fails with WSAENETUNREACH, which
+    // is read as the interface gone, and the session would open its
+    // sockets again for that, not only for the reopens counted here.
+    let _heard = Heard::start(group, port);
     let mut sender = breaking_sender("reopen no alloc", group, port);
     sender.set_reopen_time_scale_for_test(100);
     let mut tone = Tone::new(1000.0, -20.0, 48_000, 2);
