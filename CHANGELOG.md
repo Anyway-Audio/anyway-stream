@@ -16,12 +16,98 @@ marked **Breaking**. From beta 1 see "What beta means" below.
   flag, default and exit code); `docs/RELEASING.md` has the release order,
   the branch and tag rules, the hardware checks and a list of steps still
   to confirm.
+
+### Changed
+
+- `paradiso`, `paradiso-bench` and the `paradiso` command: PTP version 2.1
+  (IEEE 1588-2019, minorVersionPTP 1) is now the default. It was an option,
+  off by default, since the entry under "Changes" below that adds it.
+  `PtpConfig::ptp_minor_version` and `ClockConfig::ptp_minor_version`
+  (and so `PtpConfig::follow`, `serve_if_alone` and `prefer`, and
+  `ClockConfig::last_resort`, `preferred` and `follow_only`) default to 1
+  (they were 0), and `--ptp-minor-version` defaults to 1 for `ptp`,
+  `receive` and `send`: every PTP message sent now has 0x12 as the
+  header's second octet. `paradiso-bench` follows and serves at 2.1 too,
+  so its reports are not like-for-like with earlier ones in this respect.
+  Tried on hardware at 2.1: on Linux, Paradiso sent for 600 s and a
+  Raspberry Pi (also Paradiso) received it with nothing lost, and
+  Paradiso received a Dante AVIO adapter's stream for 600 s with nothing
+  lost or late, following the AVIO's grandmaster, which answered its 2.1
+  Delay_Reqs (path delay measured); on macOS 27.3, a 600 s receive of the
+  AVIO and a 600 s send (received on the same Mac) each lost nothing and
+  locked once, and also measured path delay at 2.1; and Dante AVIOs
+  followed Paradiso serving at 2.1. Other makers' gear at 2.1 is untested.
+  To get PTP 2.0 back, give `--ptp-minor-version 0` or set
+  `ptp_minor_version = 0`; do so for older gear that ignores or drops
+  2.1 messages. Receiving is unchanged: 2.0 and 2.1 messages are both
+  accepted. `PtpService::start` (the older start from `PtpOptions`, used
+  by `card` and the card bridge) still writes 2.0, unlike
+  `PtpService::start_with`, and `card` still refuses
+  `--ptp-minor-version 1`. `paradiso-proto` is untouched.
+
 ### Added
 
 - `fuzz/`: a `cargo fuzz` target for each parser of network input (RTP, SDP, SAP, PTP, RTSP, DNS), with a seed corpus and a CI job that runs each for 60 s. No crate's API changed.
 
 ### Fixes
 
+- `paradiso`: PTP hardening from security review 2, part 3 (F-24, F-25,
+  F-26, F-31). One public item added (`PtpService::on_link_warning`).
+  - The bound on Syncs from the master followed is now a token bucket
+    refilled steadily (512 a second, a second's worth at once; another
+    for exact copies), spent when a measurement is made: a one-step Sync,
+    or a two-step one once its Follow_Up pairs with it. Before, a fixed
+    window of 256 a second counted from its first Sync, so 256 forged
+    Syncs in a burst at the start of each second refused every real one
+    and the lock was lost. Now a forger at 256 a second, in a burst or
+    spread out, leaves every real Sync of a master at up to 128 a second
+    measured, and two-step forgeries with no Follow_Up spend nothing.
+    Up to 64 two-step Syncs wait for their Follow_Ups at once, and 64
+    Follow_Ups for their Syncs (4 before), paired by sequenceId, in
+    lists made once at that size, so forgeries read between the
+    master's Sync and its Follow_Up lose that measurement only if 64
+    of them land in that gap. Which Syncs are
+    measured is otherwise unchanged; `MasterContested` is still said.
+    `syncs_refused` now counts measurements dropped past the bucket.
+  - Serving, Delay_Req rates are kept per requester, a port identity
+    from one address (per identity before), for 256 requesters (64
+    before). A requester already answered (twice, over at least 500 ms)
+    has 2 Delay_Reqs a second of its own beside the shared 1024, which
+    needs no token of its address (so spoofing its address under other
+    identities cannot starve it; at most 8 requesters are recorded for
+    one address, its idle and not-established records giving way to a
+    new one), and its record is never pushed out by new requesters,
+    only forgotten 64 s after its last answered request (refused
+    requests do not count, so 64 s of refusals lose it). During a
+    flood, a forger sending new identities from a newcomer's address at
+    about 16 a second can keep that newcomer from ever being
+    established; see `docs/robustness.md`. Before, requests each from a new
+    spoofed address and identity drained the one shared total and every
+    real follower went unanswered, and requests under a follower's
+    identity from any address spent that follower's own bucket. At most
+    1536 a second are answered in all (1024 before). The table of 64
+    addresses no longer pushes out an address whose bucket is being
+    spent, so requests from other addresses between bursts can no
+    longer lift one address past its 256 a second. Beyond 256
+    established requesters, a new one is answered from the shared total
+    alone.
+  - Under ST 2059-2, the announce interval the master followed is timed
+    out by lengthens at once but shortens only once every Announce from
+    it has stated the shorter interval for a whole time-out; a master
+    newly followed is timed by no less than the profile's default (1 s,
+    so 3 to 4 s) until then. Before, one forged Announce a second
+    stating log -3 under the master's identity dropped a master
+    announcing every 1 s or 2 s before its next Announce, every time.
+    A master that states 8 Announces a second is now lost 3 to 4 s, not
+    375 to 500 ms, after its last Announce during its first 3 s
+    followed.
+  - `--ptp-on-link-only` (`PtpConfig::on_link_only`): an interface
+    address with netmask 0.0.0.0 no longer matches every source; it is
+    passed over, and an interface with only such addresses hears
+    link-local sources alone, as one with no address does; new
+    `PtpService::on_link_warning` says so, and the command prints it. The
+    destination and interface read from `IP_PKTINFO` are taken only from
+    a control message long enough to hold them.
 - Bounded work per packet on the receiving thread. A packet whose
   timestamp is far ahead of the stream no longer makes the receive ring
   clear the frames it skips: each slot now records which frame it holds

@@ -536,6 +536,112 @@ struct SourceCheck {
     join: bool,
 }
 
+/// One path a stream comes in on (a "leg", as SMPTE ST 2022-7 calls it):
+/// the interface, the address and port the stream is sent to there, and
+/// the sources taken from it. A session receives on one leg for now.
+#[derive(Debug, Clone)]
+pub(crate) struct Leg {
+    interface: Ipv4Addr,
+    destination: Ipv4Addr,
+    port: u16,
+    check: SourceCheck,
+}
+
+impl Leg {
+    /// `stream`, received on `interface` from the sources `check` allows.
+    fn of(interface: Ipv4Addr, stream: &StreamInfo, check: SourceCheck) -> Leg {
+        Leg {
+            interface,
+            destination: stream.destination,
+            port: stream.port,
+            check,
+        }
+    }
+}
+
+/// A leg as the receiving thread holds it: its socket, its membership of
+/// the group, the sources it takes packets from, and what it last said of
+/// its own failures and of its interface going away.
+struct LegSocket {
+    socket: std::net::UdpSocket,
+    /// The stream's group, joined again when the interface comes back
+    /// after going away (see `crate::link`).
+    membership: Membership,
+    /// The addresses packets are taken from; none: from any.
+    allowed: Vec<Ipv4Addr>,
+    /// Whether the group is joined for those sources.
+    ssm: bool,
+    /// When the interface went away, while it is away.
+    away_since: Option<i64>,
+    /// Whether the failure is set for a read, so that its lock is taken
+    /// only when that changes, not for every packet.
+    failing: bool,
+    /// Whether a join again failed, told as the session's failure while
+    /// it does.
+    join_failing: bool,
+}
+
+impl LegSocket {
+    /// Opens `leg`'s socket and joins its group; with what to say of the
+    /// sources joined for, if anything.
+    fn open(leg: &Leg) -> io::Result<(LegSocket, Option<String>)> {
+        let SourceCheck { allowed, join: ssm } = leg.check.clone();
+        let joined_for: &[Ipv4Addr] = if ssm { &allowed } else { &[] };
+        let (socket, how) =
+            net::open_receiver_from(leg.destination, leg.port, leg.interface, true, joined_for)?;
+        net::enable_rx_timestamps(&socket);
+        let membership = if ssm {
+            Membership::joined_from(leg.destination, leg.interface, &allowed, &how)
+        } else {
+            Membership::joined(leg.destination, leg.interface)
+        };
+        Ok((
+            LegSocket {
+                socket,
+                membership,
+                allowed,
+                ssm,
+                away_since: None,
+                failing: false,
+                join_failing: false,
+            },
+            how.warning,
+        ))
+    }
+
+    /// Whether a packet from `addressing` is left out for its source (see
+    /// [`ReceiveSession::start_from`]).
+    fn foreign(&self, addressing: &net::Addressing) -> bool {
+        !self.allowed.is_empty()
+            && addressing
+                .source
+                .is_none_or(|source| self.allowed.binary_search(source.ip()).is_err())
+    }
+
+    /// Tells `failure` when a join again starts or stops failing.
+    fn note_join(&mut self, failure: &Mutex<Option<String>>) {
+        if self.membership.join_failed() != self.join_failing {
+            self.join_failing = self.membership.join_failed();
+            if self.join_failing || !self.failing {
+                *recover(failure) = self.membership.join_failure();
+            }
+        }
+    }
+
+    /// Tells `failure` when reads start or stop failing: `failed`, the
+    /// error of a read that failed other than by timing out.
+    fn note_read(&mut self, failed: Option<String>, failure: &Mutex<Option<String>>) {
+        if failed.is_some() || self.failing {
+            self.failing = failed.is_some();
+            *recover(failure) = failed.or_else(|| {
+                self.join_failing
+                    .then(|| self.membership.join_failure())
+                    .flatten()
+            });
+        }
+    }
+}
+
 /// One stream being received. It stops when dropped; audio already
 /// received stays readable through any reader taken from it.
 ///
@@ -617,17 +723,17 @@ impl ReceiveSession {
         options: ReceiveOptions,
         only_from: Ipv4Addr,
     ) -> io::Result<ReceiveSession> {
+        let check = SourceCheck {
+            allowed: vec![only_from],
+            join: false,
+        };
         Self::start_checked(
-            interface,
+            &[Leg::of(interface, stream, check)],
             stream,
             &MediaClockKind::from_stream(stream),
             ptp,
             options,
             DescriptionSource::Fixed,
-            SourceCheck {
-                allowed: vec![only_from],
-                join: false,
-            },
         )
     }
 
@@ -762,9 +868,10 @@ impl ReceiveSession {
             join: !sources.is_empty(),
             allowed: sources,
         };
+        let legs = [Leg::of(interface, stream, check)];
         match clock {
             ReceiveClock::Ptp(ptp) => {
-                Self::start_checked(interface, stream, &media_clock, ptp, options, source, check)
+                Self::start_checked(&legs, stream, &media_clock, ptp, options, source)
             }
             ReceiveClock::Host(clock) => {
                 Self::refuse_wide(stream)?;
@@ -781,27 +888,25 @@ impl ReceiveSession {
                     (Timing::Ptp, Some((clock, None)))
                 };
                 Self::launch(
-                    interface,
+                    &legs,
                     stream,
                     &media_clock,
                     timed_by,
                     timing,
                     options,
                     source,
-                    check,
                 )
             }
         }
     }
 
     fn start_checked(
-        interface: Ipv4Addr,
+        legs: &[Leg],
         stream: &StreamInfo,
         media_clock: &MediaClockKind,
         ptp: Option<Arc<PtpService>>,
         options: ReceiveOptions,
         source: DescriptionSource,
-        check: SourceCheck,
     ) -> io::Result<ReceiveSession> {
         Self::refuse_wide(stream)?;
         // The stream's timestamps mean something only against the clock it
@@ -839,16 +944,7 @@ impl ReceiveSession {
             }
             _ => None,
         };
-        Self::launch(
-            interface,
-            stream,
-            media_clock,
-            timed_by,
-            timing,
-            options,
-            source,
-            check,
-        )
+        Self::launch(legs, stream, media_clock, timed_by, timing, options, source)
     }
 
     fn refuse_wide(stream: &StreamInfo) -> io::Result<()> {
@@ -879,17 +975,24 @@ impl ReceiveSession {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Starts receiving `stream` on `legs`: one, until a session merges
+    /// the copies that come over two (see [`crate::merge`]).
     fn launch(
-        interface: Ipv4Addr,
+        legs: &[Leg],
         stream: &StreamInfo,
         media_clock: &MediaClockKind,
         timed_by: Option<TimedBy>,
         timing: Timing,
         options: ReceiveOptions,
         source: DescriptionSource,
-        check: SourceCheck,
     ) -> io::Result<ReceiveSession> {
+        let [first] = legs else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} legs given; a stream is received on one", legs.len()),
+            ));
+        };
+        let interface = first.interface;
         let rate = stream.sample_rate;
         let ms_to_frames = |ms: f64| (ms * rate as f64 / 1000.0).round() as u32;
         let stream_timed = matches!(timing, Timing::Stream { .. });
@@ -958,12 +1061,18 @@ impl ReceiveSession {
         let counts = receiver.counts_reader();
         let receiver = Arc::new(Mutex::new(receiver));
 
-        let SourceCheck { allowed, join: ssm } = check;
-        let joined_for: &[Ipv4Addr] = if ssm { &allowed } else { &[] };
-        let (socket, how) =
-            net::open_receiver_from(stream.destination, stream.port, interface, true, joined_for)?;
-        let source_warning = Arc::new(Mutex::new(how.warning.clone()));
-        net::enable_rx_timestamps(&socket);
+        // Each leg's socket, opened and its group joined; the sources
+        // warned of are the first leg's.
+        let mut leg_sockets = Vec::with_capacity(legs.len());
+        let mut warning = None;
+        for leg in legs {
+            let (leg_socket, said) = LegSocket::open(leg)?;
+            if leg_sockets.is_empty() {
+                warning = said;
+            }
+            leg_sockets.push(leg_socket);
+        }
+        let source_warning = Arc::new(Mutex::new(warning));
         let stop = Arc::new(AtomicBool::new(false));
         let failure = Arc::new(Mutex::new(None));
         let last_packet = Arc::new(AtomicI64::new(NO_PACKET));
@@ -1036,7 +1145,7 @@ impl ReceiveSession {
             let refused_sources = refused_sources.clone();
             let foreign = foreign.clone();
             let source_warning = source_warning.clone();
-            let mut allowed = allowed;
+            let mut legs = leg_sockets;
             let realtime = realtime.clone();
             let events = events.clone();
             let ended = ended.clone();
@@ -1053,7 +1162,6 @@ impl ReceiveSession {
             // thread does not allocate when a stream is retimed.
             // One of the two always holds a clock.
             let mut spare = (!stream_timed).then(|| StreamClock::new(rate, options.hold_delay));
-            let destination = stream.destination;
             std::thread::Builder::new()
                 .name("rtp-receive".into())
                 .spawn(move || {
@@ -1063,22 +1171,8 @@ impl ReceiveSession {
                     realtime.store(promoted as u32, Ordering::Relaxed);
                     let mut buf = [0u8; RECEIVE_BUFFER_BYTES];
                     let mut media = media;
-                    // Whether the failure is set, so that its lock is
-                    // taken only when that changes, not for every packet.
-                    let mut failing = false;
                     let mut generation = 0;
                     let mut noticed = Vec::new();
-                    // The stream's group, joined again when the interface
-                    // comes back after going away (see `crate::link`).
-                    let mut membership = if ssm {
-                        Membership::joined_from(destination, interface, &allowed, &how)
-                    } else {
-                        Membership::joined(destination, interface)
-                    };
-                    let mut away_since: Option<i64> = None;
-                    // Whether a join again failed, told as the session's
-                    // failure while it does.
-                    let mut join_failing = false;
                     // What the session's anchor is told to do; whether to
                     // end the session.
                     let mut act = |actions: Vec<Action>,
@@ -1201,16 +1295,18 @@ impl ReceiveSession {
                             }
                         }
                         // A description read again that names other
-                        // sources: the group is joined for them.
-                        if ssm {
+                        // sources: the group is joined for them, on the
+                        // leg the description is watched on.
+                        let watched_leg = &mut legs[0];
+                        if watched_leg.ssm {
                             while let Some((from, sources)) =
                                 watch.as_ref().and_then(|w| w.take_sources())
                             {
                                 follow_sources(
                                     reanchoring.as_ref(),
-                                    &mut membership,
-                                    &socket,
-                                    &mut allowed,
+                                    &mut watched_leg.membership,
+                                    &watched_leg.socket,
+                                    &mut watched_leg.allowed,
                                     &source_warning,
                                     &events,
                                     &refused_sources,
@@ -1223,27 +1319,26 @@ impl ReceiveSession {
                         // there? Gone, the playout holds and the gap is
                         // not loss; back, the group is joined again.
                         let now = net::local_now_ns();
-                        if let Some(change) = membership.poll(&socket, now) {
-                            let away = change == LinkChange::Gone;
-                            recover(&receiver).note_away(now);
-                            recover(&events).push(match change {
-                                LinkChange::Gone => ReceiveEvent::InterfaceGone,
-                                LinkChange::Back => ReceiveEvent::InterfaceBack {
-                                    away_ns: away_since.map_or(0, |since| now - since),
-                                },
-                            });
-                            away_since = away.then_some(now);
-                            act(vec![Action::Away(away)], &mut media, &mut recovering);
-                        }
-                        if membership.join_failed() != join_failing {
-                            join_failing = membership.join_failed();
-                            if join_failing || !failing {
-                                *recover(&failure) = membership.join_failure();
+                        for leg in &mut legs {
+                            if let Some(change) = leg.membership.poll(&leg.socket, now) {
+                                let away = change == LinkChange::Gone;
+                                recover(&receiver).note_away(now);
+                                recover(&events).push(match change {
+                                    LinkChange::Gone => ReceiveEvent::InterfaceGone,
+                                    LinkChange::Back => ReceiveEvent::InterfaceBack {
+                                        away_ns: leg.away_since.map_or(0, |since| now - since),
+                                    },
+                                });
+                                leg.away_since = away.then_some(now);
+                                act(vec![Action::Away(away)], &mut media, &mut recovering);
                             }
+                            leg.note_join(&failure);
                         }
+                        // The leg read from: the only one.
+                        let leg = &mut legs[0];
                         // With where it came from: an announcement of the
                         // stream is acted on only from its sender's address.
-                        let result = net::recv_addressed(&socket, &mut buf);
+                        let result = net::recv_addressed(&leg.socket, &mut buf);
                         // The machine slept: told before the first packet
                         // after it is counted (the gap is the sleep's, not
                         // loss), and the stream checked again once the
@@ -1283,20 +1378,10 @@ impl ReceiveSession {
                             Err(error) if !net::is_timeout(error) => Some(error.to_string()),
                             _ => None,
                         };
-                        if failed.is_some() || failing {
-                            failing = failed.is_some();
-                            *recover(&failure) = failed.or_else(|| {
-                                join_failing.then(|| membership.join_failure()).flatten()
-                            });
-                        }
+                        leg.note_read(failed, &failure);
                         let (received, addressing) = match result {
                             // Left out for its source (see `start_from`).
-                            Ok((_, addressing))
-                                if !allowed.is_empty()
-                                    && addressing.source.is_none_or(|source| {
-                                        allowed.binary_search(source.ip()).is_err()
-                                    }) =>
-                            {
+                            Ok((_, addressing)) if leg.foreign(&addressing) => {
                                 foreign.fetch_add(1, Ordering::Relaxed);
                                 continue;
                             }

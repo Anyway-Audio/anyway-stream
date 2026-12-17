@@ -9,7 +9,9 @@
 //! clock may serve ([`Serve`]): by default a host follows the best master
 //! it hears and, on a wired link, serves time itself when it hears none
 //! ([`PtpConfig::serve_if_alone`]). [`PtpService::start`] takes the older
-//! [`PtpOptions`] and behaves exactly as it always has.
+//! [`PtpOptions`] and behaves exactly as it always has, which includes
+//! writing PTP 2.0 (minorVersionPTP 0); [`PtpConfig`] writes PTP 2.1 by
+//! default.
 //!
 //! When serving, it sends Announce (once a second) and two-step Sync and
 //! Follow_Up (eight a second) to the PTP group, and answers each Delay_Req
@@ -98,7 +100,9 @@ const POLL_INTERVAL: Duration = Duration::from_millis(2);
 
 /// How this machine takes part in PTP, for [`PtpService::start`]. Newer
 /// hosts use [`PtpConfig`] and [`PtpService::start_with`], which can serve
-/// as a clock of last resort and refuse to serve on Wi-Fi.
+/// as a clock of last resort and refuse to serve on Wi-Fi. A clock started
+/// from these options writes PTP 2.0 (minorVersionPTP 0), as it always
+/// has; [`PtpConfig`] writes 2.1 by default.
 #[derive(Debug, Clone, Copy)]
 pub struct PtpOptions {
     pub domain: u8,
@@ -189,9 +193,9 @@ pub struct PtpConfig {
     /// kept by a time service (on Linux with glibc and on macOS, the
     /// kernel's NTP state); never for a time given here.
     pub own_time: Option<ClockModel>,
-    /// minorVersionPTP to write in every message sent: 0 (IEEE 1588-2008,
-    /// the default) or 1 (IEEE 1588-2019). 1 is not yet tried against
-    /// hardware; see [`ClockConfig::ptp_minor_version`]. Messages of PTP
+    /// minorVersionPTP to write in every message sent: 1 (IEEE 1588-2019,
+    /// PTP 2.1, the default) or 0 (IEEE 1588-2008, PTP 2.0, for older gear
+    /// that refuses 2.1); see [`ClockConfig::ptp_minor_version`]. Messages of PTP
     /// version 2 are accepted whatever their minor version either way.
     pub ptp_minor_version: u8,
     /// The profile to follow by: [`PtpProfile::Aes67Media`] by default.
@@ -218,7 +222,7 @@ impl PtpConfig {
             serve: Serve::Never,
             identity: None,
             own_time: None,
-            ptp_minor_version: 0,
+            ptp_minor_version: 1,
             profile: PtpProfile::Aes67Media,
             on_link_only: false,
         }
@@ -273,6 +277,9 @@ impl Plan {
         // As this has always announced it; whether the system clock is
         // kept to UTC is not asked.
         clock.utc_offset_valid = true;
+        // As this has always written it: PTP 2.0. Only `PtpConfig` (and
+        // so `start_with`) writes 2.1 by default.
+        clock.ptp_minor_version = 0;
         Plan {
             clock,
             refused: None,
@@ -689,6 +696,8 @@ pub struct PtpService {
     identity_this_run_only: bool,
     /// See [`PtpService::dscp_warning`].
     dscp_warning: Option<String>,
+    /// See [`PtpService::on_link_warning`].
+    on_link_warning: Option<String>,
 }
 
 /// This clock's identity on the network: the one `given`, else, when
@@ -853,6 +862,24 @@ impl Arrivals {
         self.read_at_ns = Some(now_ns);
     }
 
+    /// A warning when on-link checking is on and every address the
+    /// interface holds has netmask 0.0.0.0: such an address gives no
+    /// subnet, so only link-local sources are heard (see `check`).
+    fn unmasked_warning(&self) -> Option<String> {
+        let unmasked = self.on_link_only
+            && self.index.is_some()
+            && !self.subnets.is_empty()
+            && self.subnets.iter().all(|(_, mask)| mask.is_unspecified());
+        unmasked.then(|| {
+            format!(
+                "on-link only: every address of the interface at {} has netmask \
+                 0.0.0.0, which says nothing of the link; only link-local sources \
+                 (169.254/16) are heard",
+                self.interface
+            )
+        })
+    }
+
     /// Whether a message that came in on interface `on`, as `addressing`
     /// says, is heard.
     #[cfg(test)]
@@ -872,13 +899,22 @@ impl Arrivals {
         let on_link = match addressing.source {
             // With no address on the interface (as during DHCP), only
             // link-local sources.
+            // An address whose netmask is 0.0.0.0 says nothing of the link
+            // (every address would match it): it is passed over, as the
+            // mDNS subnet check does. An interface holding only such
+            // addresses is treated as holding none: link-local sources
+            // alone (security review 2 part 3, F-31).
             Some(source) if self.on_link_only && self.index.is_some() => {
                 let source = *source.ip();
                 source.is_link_local()
-                    || self.subnets.iter().any(|&(address, mask)| {
-                        let mask = u32::from(mask);
-                        u32::from(address) & mask == u32::from(source) & mask
-                    })
+                    || self
+                        .subnets
+                        .iter()
+                        .filter(|(_, mask)| !mask.is_unspecified())
+                        .any(|&(address, mask)| {
+                            let mask = u32::from(mask);
+                            u32::from(address) & mask == u32::from(source) & mask
+                        })
             }
             _ => true,
         };
@@ -1055,7 +1091,8 @@ impl PtpService {
     /// links of unknown kind included. This path is deliberately not gated
     /// by the link, so its existing callers behave as before. For serving
     /// when alone, and refusing Wi-Fi and unknown links, use
-    /// [`PtpService::start_with`].
+    /// [`PtpService::start_with`]. It writes PTP 2.0 (minorVersionPTP 0),
+    /// whereas a [`PtpConfig`] writes 2.1 by default.
     pub fn start(interface: Ipv4Addr, options: PtpOptions) -> io::Result<Self> {
         let (identity, stands_in) = identity_for(options.identity, options.grandmaster, || {
             net::clock_card_address(interface)
@@ -1173,6 +1210,7 @@ impl PtpService {
             net::set_multicast_all(socket, false);
         }
         let arrivals = Arrivals::on(interface, plan.on_link_only);
+        let on_link_warning = arrivals.unmasked_warning();
         // Only event messages are timed, but stamping both costs nothing.
         let kernel_timestamps = net::enable_rx_timestamps(&event);
         net::enable_rx_timestamps(&general);
@@ -1290,6 +1328,7 @@ impl PtpService {
             resets,
             identity_this_run_only: false,
             dscp_warning,
+            on_link_warning,
         })
     }
 
@@ -1474,6 +1513,14 @@ impl PtpService {
         self.dscp_warning.as_deref()
     }
 
+    /// Why, with [`PtpConfig::on_link_only`], only link-local sources are
+    /// heard, if so when the service started: every address of its
+    /// interface has netmask 0.0.0.0, which says nothing of the link (as
+    /// some tunnel and VPN set-ups give). A host should show it once.
+    pub fn on_link_warning(&self) -> Option<&str> {
+        self.on_link_warning.as_deref()
+    }
+
     /// The PTP domain this clock follows (or serves), as it was started.
     pub fn domain(&self) -> u8 {
         self.domain
@@ -1505,6 +1552,7 @@ impl PtpService {
             resets: Arc::default(),
             identity_this_run_only: false,
             dscp_warning: None,
+            on_link_warning: None,
         }
     }
 }
@@ -1686,6 +1734,39 @@ mod tests {
         };
         assert!(bare.admit(from(169, 254, 10, 20), Some(3)));
         assert!(!bare.admit(from(192, 0, 2, 9), Some(3)));
+        // F-31: a netmask of 0.0.0.0 matched every source, voiding the
+        // option. It is passed over: alone, as no address; beside a real
+        // one, that one's subnet.
+        let unmasked = Arrivals {
+            subnets: vec![(Ipv4Addr::new(192, 0, 2, 3), Ipv4Addr::UNSPECIFIED)],
+            ..strict.clone()
+        };
+        assert!(!unmasked.admit(from(203, 0, 113, 1), Some(3)));
+        // Said (review round 1, M-8), and only then.
+        assert!(unmasked
+            .unmasked_warning()
+            .is_some_and(|w| w.contains("0.0.0.0") && w.contains("link-local")));
+        assert_eq!(strict.unmasked_warning(), None);
+        assert_eq!(bare.unmasked_warning(), None);
+        assert_eq!(
+            Arrivals {
+                on_link_only: false,
+                ..unmasked.clone()
+            }
+            .unmasked_warning(),
+            None
+        );
+        assert!(!unmasked.admit(from(192, 0, 2, 9), Some(3)));
+        assert!(unmasked.admit(from(169, 254, 10, 20), Some(3)));
+        let mixed = Arrivals {
+            subnets: vec![
+                (Ipv4Addr::new(198, 51, 100, 1), Ipv4Addr::UNSPECIFIED),
+                (Ipv4Addr::new(192, 0, 2, 3), Ipv4Addr::new(255, 255, 255, 0)),
+            ],
+            ..strict.clone()
+        };
+        assert!(mixed.admit(from(192, 0, 2, 9), Some(3)));
+        assert!(!mixed.admit(from(203, 0, 113, 1), Some(3)));
 
         // Loopback, as the tests run: its index, and 127/8 when opted in.
         #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1810,6 +1891,7 @@ mod tests {
             resets: Arc::default(),
             identity_this_run_only: false,
             dscp_warning: None,
+            on_link_warning: None,
         };
         let _ = service.status();
         // Updates through the lock carry on too.
@@ -1855,18 +1937,19 @@ mod tests {
             PtpConfig::serve_if_alone(0),
             PtpConfig::prefer(0, 100),
         ] {
-            // IEEE 1588-2008 unless asked.
-            assert_eq!(config.ptp_minor_version, 0);
+            // IEEE 1588-2019 (PTP 2.1) unless asked otherwise.
+            assert_eq!(config.ptp_minor_version, 1);
             for link in [LinkKind::Wired, LinkKind::Wireless] {
                 let plan = Plan::new(&config, link, port_identity(3), true);
-                assert_eq!(plan.clock.ptp_minor_version, 0);
+                assert_eq!(plan.clock.ptp_minor_version, 1);
                 let mut asked = config;
-                asked.ptp_minor_version = 1;
+                asked.ptp_minor_version = 0;
                 let plan = Plan::new(&asked, link, port_identity(3), true);
-                assert_eq!(plan.clock.ptp_minor_version, 1, "{config:?} {link:?}");
+                assert_eq!(plan.clock.ptp_minor_version, 0, "{config:?} {link:?}");
             }
         }
-        // The older start, from `PtpOptions`, has no such setting.
+        // The older start, from `PtpOptions`, has no such setting and
+        // keeps writing PTP 2.0.
         let legacy = Plan::legacy(&PtpOptions::follow(0), port_identity(3));
         assert_eq!(legacy.clock.ptp_minor_version, 0);
     }
@@ -2039,6 +2122,7 @@ mod tests {
             resets: Arc::default(),
             identity_this_run_only: false,
             dscp_warning: None,
+            on_link_warning: None,
         }
     }
 

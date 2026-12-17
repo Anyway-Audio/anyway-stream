@@ -1466,6 +1466,103 @@ fn retrying<T>(socket: &UdpSocket, mut read: impl FnMut() -> io::Result<T>) -> i
     result
 }
 
+/// The most sockets [`wait_readable`] waits on at once: as many as a
+/// stream has legs ([`crate::merge::MAX_LEGS`]).
+const MAX_WAITED: usize = crate::merge::MAX_LEGS;
+
+/// Waits for at most `timeout` until one of `sockets` has something to
+/// read (a datagram, or an error a read would return): the index of the
+/// first that has, or `None` when the time ran out. A wait cut short by a
+/// signal is made again for what is left of the time. No allocation, so
+/// a receiving thread can wait on its legs' sockets together; more than
+/// [`MAX_WAITED`] sockets, or none, is InvalidInput.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn wait_readable(
+    sockets: &[&UdpSocket],
+    timeout: Duration,
+) -> io::Result<Option<usize>> {
+    if sockets.is_empty() || sockets.len() > MAX_WAITED {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "{} sockets to wait on; from 1 to {MAX_WAITED} are",
+                sockets.len()
+            ),
+        ));
+    }
+    let began = std::time::Instant::now();
+    loop {
+        let left = timeout.saturating_sub(began.elapsed());
+        // Rounded up, so that a wait shorter than a millisecond waits.
+        let left_ms = left.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32;
+        match poll_readable(sockets, left_ms) {
+            Err(error) if is_interrupted(&error) => {
+                if began.elapsed() >= timeout {
+                    return Ok(None);
+                }
+            }
+            other => return other,
+        }
+    }
+}
+
+/// One `poll` of `sockets` for reading, for at most `timeout_ms`.
+#[cfg(unix)]
+fn poll_readable(sockets: &[&UdpSocket], timeout_ms: i32) -> io::Result<Option<usize>> {
+    use std::os::fd::AsRawFd;
+    let mut fds = [libc::pollfd {
+        fd: -1,
+        events: 0,
+        revents: 0,
+    }; MAX_WAITED];
+    for (fd, socket) in fds.iter_mut().zip(sockets) {
+        fd.fd = socket.as_raw_fd();
+        fd.events = libc::POLLIN;
+    }
+    let fds = &mut fds[..sockets.len()];
+    // SAFETY: `fds` is a valid array of `fds.len()` pollfd structures,
+    // each naming a socket held open by the borrow of `sockets`.
+    let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
+    if ready < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(fds.iter().position(|fd| fd.revents != 0))
+}
+
+/// One `WSAPoll` of `sockets` for reading, for at most `timeout_ms`.
+#[cfg(windows)]
+fn poll_readable(sockets: &[&UdpSocket], timeout_ms: i32) -> io::Result<Option<usize>> {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{
+        WSAGetLastError, WSAPoll, POLLRDNORM, SOCKET_ERROR, WSAPOLLFD,
+    };
+    let mut fds = [const {
+        WSAPOLLFD {
+            fd: 0,
+            events: 0,
+            revents: 0,
+        }
+    }; MAX_WAITED];
+    for (fd, socket) in fds.iter_mut().zip(sockets) {
+        fd.fd = socket.as_raw_socket() as usize;
+        fd.events = POLLRDNORM;
+    }
+    let fds = &mut fds[..sockets.len()];
+    // SAFETY: `fds` is a valid array of `fds.len()` WSAPOLLFD structures,
+    // each naming a socket held open by the borrow of `sockets`.
+    let ready = unsafe { WSAPoll(fds.as_mut_ptr(), fds.len() as u32, timeout_ms) };
+    if ready == SOCKET_ERROR {
+        // SAFETY: no arguments; reads this thread's last socket error.
+        return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
+    }
+    Ok(fds.iter().position(|fd| fd.revents != 0))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn poll_readable(_sockets: &[&UdpSocket], _timeout_ms: i32) -> io::Result<Option<usize>> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
+}
+
 /// A received datagram and when it arrived.
 #[derive(Debug, Clone, Copy)]
 pub struct Received {
@@ -1619,6 +1716,36 @@ mod stamps {
 
     /// A stamp older than this, or from the future, is not believed.
     const MAX_AGE_NS: i64 = 1_000_000_000;
+
+    /// The destination address and interface index (when above 0) an
+    /// `IP_PKTINFO` control message carries; `None` for any other control
+    /// message, or one whose length does not hold a whole `in_pktinfo`
+    /// (security review 2 part 3, F-31; the kernel writes these, so this
+    /// is hardening).
+    ///
+    /// # Safety
+    /// `header` must point at a control message header within a control
+    /// buffer, as `CMSG_FIRSTHDR` and `CMSG_NXTHDR` give it.
+    pub(super) unsafe fn pktinfo(header: *const libc::cmsghdr) -> Option<(Ipv4Addr, Option<u32>)> {
+        let (level, kind) = ((*header).cmsg_level, (*header).cmsg_type);
+        if level != libc::IPPROTO_IP || kind != libc::IP_PKTINFO {
+            return None;
+        }
+        let whole = libc::CMSG_LEN(std::mem::size_of::<libc::in_pktinfo>() as _) as usize;
+        // usize on Linux, a socklen_t on macOS.
+        #[allow(clippy::unnecessary_cast)]
+        let stated = (*header).cmsg_len as usize;
+        if stated < whole {
+            return None;
+        }
+        let info = std::ptr::read_unaligned(libc::CMSG_DATA(header) as *const libc::in_pktinfo);
+        // c_int on Linux, c_uint on macOS.
+        let index = info.ipi_ifindex as i64;
+        Some((
+            Ipv4Addr::from(u32::from_be(info.ipi_addr.s_addr)),
+            u32::try_from(index).ok().filter(|&i| i > 0),
+        ))
+    }
 
     #[cfg(target_os = "macos")]
     mod platform {
@@ -1880,12 +2007,9 @@ mod stamps {
             while !header.is_null() {
                 let (level, kind) = ((*header).cmsg_level, (*header).cmsg_type);
                 let data = libc::CMSG_DATA(header);
-                if level == libc::IPPROTO_IP && kind == libc::IP_PKTINFO {
-                    let info = std::ptr::read_unaligned(data as *const libc::in_pktinfo);
-                    destination = Some(Ipv4Addr::from(u32::from_be(info.ipi_addr.s_addr)));
-                    // c_int on Linux, c_uint on macOS.
-                    let index = info.ipi_ifindex as i64;
-                    interface = u32::try_from(index).ok().filter(|&i| i > 0);
+                if let Some((to, on)) = pktinfo(header) {
+                    destination = Some(to);
+                    interface = on;
                 }
                 stamp = stamp.or(platform::decode(level, kind, data, &reading));
                 header = libc::CMSG_NXTHDR(&message, header);
@@ -1965,6 +2089,38 @@ mod stamps {
 
 #[cfg(test)]
 mod tests {
+
+    /// F-31: an `IP_PKTINFO` control message whose stated length is too
+    /// short for an `in_pktinfo` is not read past.
+    #[cfg(unix)]
+    #[test]
+    fn a_pktinfo_control_message_too_short_for_its_payload_is_not_read() {
+        let mut control = [0u64; 16];
+        // SAFETY: an all-zero msghdr is valid; it only points at `control`.
+        let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
+        message.msg_control = control.as_mut_ptr() as *mut libc::c_void;
+        message.msg_controllen = std::mem::size_of_val(&control) as _;
+        // SAFETY: the header and its payload lie within `control` (128
+        // bytes), which outlives every use; each is written before read.
+        unsafe {
+            let header = libc::CMSG_FIRSTHDR(&message);
+            assert!(!header.is_null());
+            (*header).cmsg_level = libc::IPPROTO_IP;
+            (*header).cmsg_type = libc::IP_PKTINFO;
+            let mut info: libc::in_pktinfo = std::mem::zeroed();
+            info.ipi_ifindex = 7;
+            info.ipi_addr.s_addr = u32::from(Ipv4Addr::new(224, 0, 1, 129)).to_be();
+            std::ptr::write_unaligned(libc::CMSG_DATA(header) as *mut libc::in_pktinfo, info);
+            let whole = std::mem::size_of::<libc::in_pktinfo>();
+            (*header).cmsg_len = libc::CMSG_LEN(whole as _) as _;
+            assert_eq!(
+                stamps::pktinfo(header),
+                Some((Ipv4Addr::new(224, 0, 1, 129), Some(7)))
+            );
+            (*header).cmsg_len = libc::CMSG_LEN(4) as _;
+            assert_eq!(stamps::pktinfo(header), None);
+        }
+    }
     #[test]
     fn a_refused_dscp_marking_is_reported_not_swallowed() {
         let refused = |_: u32| Err(io::Error::from(io::ErrorKind::PermissionDenied));
@@ -3193,5 +3349,38 @@ mod tests {
         assert_eq!(&buf[..received.length], b"here");
         assert_eq!(addressing.destination, Some(group));
         assert_eq!(on, Some(index));
+    }
+
+    #[test]
+    fn a_wait_on_sockets_says_which_has_a_datagram_or_that_none_came() {
+        let bind = || UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let (first, second, sender) = (bind(), bind(), bind());
+        let sockets = [&first, &second];
+        // Nothing sent: the time runs out.
+        let began = std::time::Instant::now();
+        assert_eq!(
+            wait_readable(&sockets, Duration::from_millis(20)).unwrap(),
+            None
+        );
+        // With margin: a poll can wake a little early on a coarse system timer.
+        assert!(began.elapsed() >= Duration::from_millis(10));
+        // A datagram on the second: that one is said, and left to read.
+        sender
+            .send_to(b"leg", second.local_addr().unwrap())
+            .unwrap();
+        assert_eq!(
+            wait_readable(&sockets, Duration::from_secs(5)).unwrap(),
+            Some(1)
+        );
+        let mut buf = [0u8; 8];
+        assert_eq!(second.recv(&mut buf).unwrap(), 3);
+        // None, or more than a stream has legs, is refused.
+        let refused =
+            |sockets: &[&UdpSocket]| wait_readable(sockets, Duration::ZERO).unwrap_err().kind();
+        assert_eq!(refused(&[]), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            refused(&[&first; MAX_WAITED + 1]),
+            io::ErrorKind::InvalidInput
+        );
     }
 }

@@ -798,7 +798,10 @@ profile: domain 127 unless `--domain` says otherwise (0 to 127 only), a
 master qualified by two Announces within four of its intervals before it
 is followed, and dropped three to four of its stated Announce intervals
 after its last Announce (three, and a random part of up to one, as IEEE
-1588-2019 9.2.6.12 asks; log -3 to +1 taken as stated, no 6 s floor). It only
+1588-2019 9.2.6.12 asks; log -3 to +1 taken as stated, no 6 s floor; a
+shorter interval than the one held, or than the 1 s default for a master
+just followed, only once stated in every Announce for a whole time-out).
+It only
 follows: `--grandmaster` is refused, and it never serves when alone.
 Delay_Req goes, on average, no faster than the master allows and at most
 8 a second, as under AES67. Its limits: tried only in simulation and on loopback
@@ -1290,8 +1293,9 @@ What Paradiso bounds:
 - A master that announces but sends no Sync is dropped and barred.
 - PTP is heard only from the interface it runs on (Linux and macOS; not
   checked on Windows), and with `--ptp-on-link-only` only from that
-  interface's subnets or link-local addresses; at most 256 new Syncs
-  and 256 exact copies a second from the master are processed; a path delay is bounded, and
+  interface's subnets or link-local addresses; at most 512 Syncs and 512
+  exact copies a second from the master are measured, from a steadily
+  refilled bucket; a path delay is bounded, and
   a large change of it is said and relocked on; a grandmaster change is
   taken at most once in 10 s; Delay_Reqs are answered at a bounded rate.
   PTP is unauthenticated: a host on the network that sends Syncs under
