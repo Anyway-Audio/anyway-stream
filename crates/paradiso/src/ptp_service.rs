@@ -414,6 +414,9 @@ struct Shared {
     /// [`PtpService::try_grandmaster_quality`]: 0 for none, else the
     /// quality's word with the top bit set.
     quality: Snapshot<1>,
+    /// The follower's jitter ([`crate::follower::Status::jitter_ns`]), as
+    /// an `f64`'s bits: read by a receiving thread without the lock.
+    jitter: AtomicU64,
     domain: u8,
     /// This service's place in the process's record of sleeps; looked at,
     /// under the clock's lock, at the start of every pass of its threads.
@@ -771,6 +774,7 @@ impl Shared {
             model: Snapshot::new([0; 4]),
             status: Snapshot::new(status),
             quality: Snapshot::new([0]),
+            jitter: AtomicU64::new(0),
             domain,
             sleeps: Mutex::new(sleeps),
             acked: AtomicU64::new(acked),
@@ -854,6 +858,8 @@ impl Shared {
         self.model.write(ClockModel::to_words(clock.clock()));
         let mut status = clock.status();
         status.resumes = self.acked.load(Ordering::SeqCst);
+        self.jitter
+            .store(status.follower.jitter_ns.to_bits(), Ordering::Relaxed);
         let status = StatusSnapshot::of(&status, self.domain).to_words();
         // Written only when it changes, so that a reader finds it being
         // written as seldom as can be. Nothing else writes it, and the
@@ -1647,6 +1653,13 @@ impl PtpService {
         self.clock.quality.try_read().map(|[word]| quality_of(word))
     }
 
+    /// The lock's jitter as [`PtpService::status`] gives it
+    /// (`follower.jitter_ns`), as of the end of the service's last pass,
+    /// read without the clock's lock: safe on a real-time thread.
+    pub(crate) fn jitter_ns_now(&self) -> f64 {
+        f64::from_bits(self.clock.jitter.load(Ordering::Relaxed))
+    }
+
     /// Whether arrivals are stamped by the kernel rather than read by this
     /// program after it wakes.
     pub fn kernel_timestamps(&self) -> bool {
@@ -2059,6 +2072,27 @@ mod tests {
                 Arrivals::on(Ipv4Addr::LOCALHOST, false).admit(from(192, 0, 2, 9), loopback.index)
             );
         }
+    }
+
+    #[test]
+    fn the_jitter_is_read_without_the_lock_as_the_status_gives_it() {
+        let own = PortIdentity {
+            clock: ClockIdentity([1; 8]),
+            port: 1,
+        };
+        let shared = Shared::new(
+            OrdinaryClock::new(ClockConfig::follow_only(0, own), ClockModel::fixed(0, 0)),
+            0,
+        );
+        shared.jitter.store(1.5f64.to_bits(), Ordering::Relaxed);
+        shared.with_message(Port::General, |clock| {
+            clock.handle_message(&[0; 4], local_now_ns())
+        });
+        let said = f64::from_bits(shared.jitter.load(Ordering::Relaxed));
+        assert_eq!(
+            said,
+            shared.clock.lock().unwrap().status().follower.jitter_ns
+        );
     }
 
     #[test]

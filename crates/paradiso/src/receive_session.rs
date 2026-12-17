@@ -31,6 +31,7 @@ use crate::redescribe::{DescriptionSource, DescriptionWatch, LegSection, Trust, 
 use crate::ring::{RingReader, Snapshot};
 use crate::sleep;
 use crate::stream_clock::{SharedStreamClock, StreamClock};
+use crate::sync_watch::{PtpState, SyncWatch, NOISY_LOCK_NS};
 
 /// What a link offset leaves for the audio's trip across the network, on
 /// top of whatever the sound card itself needs.
@@ -120,6 +121,14 @@ pub enum Why {
     /// (see [`MediaClockKind::Other`]): no offset can be trusted to turn
     /// PTP time into its timestamps.
     OtherMediaClock,
+    /// Timed by PTP until its sender's clock was seen to run at another
+    /// rate than this network's PTP time: a synchronisation failure (see
+    /// [`crate::sync_watch`] and [`ReceiveEvent::SyncFailure`]).
+    SyncFailure {
+        /// The sender's clock against PTP, in parts per million: positive
+        /// when it runs fast.
+        ppm: f64,
+    },
 }
 
 impl Why {
@@ -153,6 +162,10 @@ impl fmt::Display for Why {
                 "its description gives a media clock (mediaclk) this receiver does not know, \
                  so none it can derive from PTP",
             ),
+            Why::SyncFailure { ppm } => write!(
+                f,
+                "its clock drifted {ppm:+.1} ppm from this network's PTP: sync failure"
+            ),
         }
     }
 }
@@ -164,6 +177,7 @@ const RETIMED_NOT: u8 = 0;
 const RETIMED_PTP: u8 = 1;
 const RETIMED_SENDER: u8 = 2;
 const RETIMED_OTHER: u8 = 3;
+const RETIMED_SYNC: u8 = 4;
 
 /// What a received stream is timed by.
 #[derive(Clone, Debug, PartialEq)]
@@ -234,12 +248,70 @@ pub fn choose_timing(forced: bool, names_ptp: bool, locked: bool, jitter_ns: f64
         Why::NoPtpNamed
     } else if !locked {
         Why::NoLock
-    } else if jitter_ns > 1_000_000.0 {
+    } else if jitter_ns > NOISY_LOCK_NS {
         Why::NoisyLock { jitter_ns }
     } else {
         return Timing::Ptp;
     };
     Timing::Stream { why }
+}
+
+/// The clocks a receiving thread keeps of a stream's own: the one played
+/// by when it is timed from its packets, and the one that follows it
+/// beside PTP otherwise. One of the two always holds a clock.
+struct Clocks {
+    recovering: Option<StreamClock>,
+    spare: Option<StreamClock>,
+}
+
+impl Clocks {
+    /// The stream is retimed: from its packets' arrival (`arrival`), with
+    /// the clock that followed it as it is (`kept`, the sender's clock
+    /// being the same) or started again; or by PTP, the clock kept
+    /// following beside it.
+    fn retime(&mut self, arrival: bool, kept: bool, rate: u32, hold_delay: bool) {
+        if !arrival {
+            if let Some(clock) = self.recovering.take() {
+                self.spare = Some(clock);
+            }
+            return;
+        }
+        if self.recovering.is_none() {
+            self.recovering = self.spare.take();
+        }
+        match &mut self.recovering {
+            Some(clock) if !kept => clock.reset(),
+            Some(_) => {}
+            None => self.recovering = Some(StreamClock::new(rate, hold_delay)),
+        }
+    }
+}
+
+/// A packet's transit by PTP, in nanoseconds: its arrival, `ptp_now`,
+/// less the PTP time its `timestamp` stands for at `media`'s offset.
+fn transit_ns(media: &MediaClock, ptp_now: i64, timestamp: u32) -> i64 {
+    let frame = media.frame(ptp_now);
+    let behind = media.timestamp(frame).wrapping_sub(timestamp) as i32 as i64;
+    ptp_now - media.ptp_ns(frame - behind)
+}
+
+/// The PTP clock's state for the sync watch, read without waiting: from
+/// the service's snapshot when there is one (the `last` state when it is
+/// being written; none before one was read), else a host's clock, locked
+/// when it has a time.
+fn sync_state(ptp: Option<&PtpService>, locked: bool, last: Option<PtpState>) -> Option<PtpState> {
+    let Some(ptp) = ptp else {
+        return Some(PtpState::host(locked));
+    };
+    match ptp.try_status_snapshot() {
+        Some(snapshot) => Some(PtpState {
+            generation: snapshot.generation,
+            locked: locked && snapshot.locked,
+            jitter_ns: ptp.jitter_ns_now(),
+            grandmaster: snapshot.grandmaster.map(|id| u64::from_be_bytes(id.0)),
+        }),
+        None => last.map(|last| PtpState { locked, ..last }),
+    }
 }
 
 /// Whether a session would time a stream by `clock` now, as
@@ -376,6 +448,31 @@ pub struct ReceiveOptions {
     /// How far behind the clock a recording reads the stream, in frames.
     /// By default 10 ms, or 250 ms when timed from the stream's packets.
     pub read_behind_frames: Option<u32>,
+    /// What is done when a stream timed by PTP is seen to have a sender
+    /// whose clock is not this network's PTP time (see
+    /// [`crate::sync_watch`]): by default it is retimed from its own
+    /// packets.
+    pub on_sync_failure: OnSyncFailure,
+}
+
+/// What a session does on a synchronisation failure
+/// ([`ReceiveEvent::SyncFailure`]), for [`ReceiveOptions::on_sync_failure`].
+/// Either way it is said, and counted ([`ReceiveSession::sync_failures`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum OnSyncFailure {
+    /// Time the stream from its own packets from then on
+    /// ([`Why::SyncFailure`]), with the stream clock that has been
+    /// following it all along: one discontinuity, and no wait for a clock
+    /// to settle. It is timed by PTP again only on a changed description or
+    /// by [`ReceiveSession::return_to_ptp`], never because the clocks seem
+    /// to agree again.
+    #[default]
+    Retime,
+    /// Only say it: the stream stays timed by PTP. For a player that must
+    /// not change how it is timed (the virtual sound card, where timing
+    /// from packets is silence until it resamples each feed).
+    Report,
 }
 
 /// The clock a stream is timed by, and the PTP service it comes from, if
@@ -1248,6 +1345,14 @@ pub struct ReceiveSession {
     /// What it is timed by now, if retimed since the start (`RETIMED_*`;
     /// see [`ReceiveSession::timing_now`]).
     timing_now: Arc<AtomicU8>,
+    /// See [`ReceiveSession::sync_failures`].
+    sync_failures: Arc<AtomicU32>,
+    /// The last sync failure's rate, as an `f64`'s bits, for
+    /// [`Why::SyncFailure`].
+    sync_ppm: Arc<AtomicU64>,
+    /// Set by [`ReceiveSession::return_to_ptp`], taken by the receiving
+    /// thread.
+    return_asked: Arc<AtomicBool>,
     clock: Arc<dyn ClockSource>,
     media: MediaClock,
     anchor: MediaAnchor,
@@ -2005,6 +2110,9 @@ impl ReceiveSession {
                 watch,
             )
         };
+        let sync_failures = Arc::new(AtomicU32::new(0));
+        let sync_ppm = Arc::new(AtomicU64::new(0));
+        let return_asked = Arc::new(AtomicBool::new(false));
         let dropped_descriptions = watch
             .as_ref()
             .map_or_else(|| Arc::new(AtomicU64::new(0)), |w| w.dropped());
@@ -2040,11 +2148,22 @@ impl ReceiveSession {
             let settled = settled.clone();
             let running_late = running_late.clone();
             let stop = stop.clone();
-            let mut recovering = stream_timed.then(|| StreamClock::new(rate, options.hold_delay));
-            // Made here, reset when it is needed again: the receiving
-            // thread does not allocate when a stream is retimed.
-            // One of the two always holds a clock.
-            let mut spare = (!stream_timed).then(|| StreamClock::new(rate, options.hold_delay));
+            // The clock played by when the stream is timed from its
+            // packets (`recovering`), and the one kept running beside PTP
+            // (`spare`). Made here, so the receiving thread does not
+            // allocate when a stream is retimed. One of the two always
+            // holds a clock.
+            let mut clocks = Clocks {
+                recovering: stream_timed.then(|| StreamClock::new(rate, options.hold_delay)),
+                spare: (!stream_timed).then(|| StreamClock::new(rate, options.hold_delay)),
+            };
+            // Whether the sender's clock is this network's PTP time, while
+            // the stream is timed by PTP (see `sync_watch`).
+            let mut sync = SyncWatch::new();
+            let sync_failures = sync_failures.clone();
+            let sync_ppm = sync_ppm.clone();
+            let return_asked = return_asked.clone();
+            let retime_on_failure = options.on_sync_failure == OnSyncFailure::Retime;
             std::thread::Builder::new()
                 .name("rtp-receive".into())
                 .spawn(move || {
@@ -2060,7 +2179,7 @@ impl ReceiveSession {
                     // end the session.
                     let mut act = |actions: Vec<Action>,
                                    media: &mut MediaClock,
-                                   recovering: &mut Option<StreamClock>|
+                                   clocks: &mut Clocks|
                      -> bool {
                         for action in actions {
                             match action {
@@ -2092,28 +2211,35 @@ impl ReceiveSession {
                                         Retime::Arrival(_) => (true, 0),
                                         Retime::Ptp(offset) => (false, offset),
                                     };
-                                    if arrival {
-                                        recovered.publish(None);
-                                        if recovering.is_none() {
-                                            *recovering = spare.take();
-                                        }
-                                        match recovering {
-                                            Some(clock) => clock.reset(),
-                                            None => {
-                                                *recovering =
-                                                    Some(StreamClock::new(rate, options.hold_delay))
-                                            }
-                                        }
-                                    } else if let Some(clock) = recovering.take() {
-                                        spare = Some(clock);
-                                    }
-                                    running_late.store(0, Ordering::Relaxed);
-                                    settled.store(false, Ordering::Relaxed);
+                                    // On a sync failure the sender's clock
+                                    // is the same: the one that has followed
+                                    // it beside PTP is played by as it is.
+                                    let kept =
+                                        matches!(retime, Retime::Arrival(Why::SyncFailure { .. }));
+                                    clocks.retime(arrival, kept, rate, options.hold_delay);
+                                    let followed = clocks.recovering.as_ref().filter(|_| kept);
+                                    recovered.publish(followed.and_then(StreamClock::model));
+                                    running_late.store(
+                                        followed.map_or(0, |c| {
+                                            (c.lateness_ns() * rate as i64 / 1_000_000_000) as u32
+                                        }),
+                                        Ordering::Relaxed,
+                                    );
+                                    settled.store(
+                                        followed.is_some_and(StreamClock::settled),
+                                        Ordering::Relaxed,
+                                    );
                                     clock.arrival.store(arrival, Ordering::Release);
+                                    if let Retime::Arrival(Why::SyncFailure { ppm }) = retime {
+                                        sync_ppm.store(ppm.to_bits(), Ordering::Release);
+                                    }
                                     timing_now.store(
                                         match retime {
                                             Retime::Arrival(Why::SenderMediaClock) => {
                                                 RETIMED_SENDER
+                                            }
+                                            Retime::Arrival(Why::SyncFailure { .. }) => {
+                                                RETIMED_SYNC
                                             }
                                             Retime::Arrival(_) => RETIMED_OTHER,
                                             Retime::Ptp(_) => RETIMED_PTP,
@@ -2128,6 +2254,10 @@ impl ReceiveSession {
                         false
                     };
                     let mut told_sender = None;
+                    // The offset the sync watch's transits were read at,
+                    // and the PTP clock's state as last read.
+                    let mut sync_offset = None;
+                    let mut ptp_state = None;
                     'receiving: while !stop.load(Ordering::Relaxed) {
                         if let Some(reanchoring) = &mut reanchoring {
                             let now = net::local_now_ns();
@@ -2168,7 +2298,7 @@ impl ReceiveSession {
                                 });
                             }
                             {
-                                let end = act(actions, &mut media, &mut recovering);
+                                let end = act(actions, &mut media, &mut clocks);
                                 for event in noticed.drain(..) {
                                     recover(&events).push(event);
                                 }
@@ -2227,7 +2357,7 @@ impl ReceiveSession {
                                                 ReceiveEvent::InterfaceBack { away_ns }
                                             }
                                         });
-                                        act(vec![Action::Away(away)], &mut media, &mut recovering);
+                                        act(vec![Action::Away(away)], &mut media, &mut clocks);
                                     }
                                     Some(merging) => {
                                         if away {
@@ -2256,7 +2386,7 @@ impl ReceiveSession {
                                     },
                                 });
                                 merging.all_away_since = all_away.then_some(now);
-                                act(vec![Action::Away(all_away)], &mut media, &mut recovering);
+                                act(vec![Action::Away(all_away)], &mut media, &mut clocks);
                             }
                             merging.look(now, &events);
                         }
@@ -2424,8 +2554,22 @@ impl ReceiveSession {
                         }
                         if let Some(reanchoring) = &mut reanchoring {
                             let mut actions = Vec::new();
+                            // A restart, a new offset, a hold or a retime:
+                            // the sync watch's history starts again.
+                            let offset_changed =
+                                sync_offset.replace(media.offset) != Some(media.offset);
+                            if !restarted.is_empty()
+                                || offset_changed
+                                || arrival_timed
+                                || reanchoring.holding()
+                            {
+                                sync.reset();
+                            }
                             for kind in restarted {
                                 actions.extend(reanchoring.restarted(arrival, kind, &mut noticed));
+                            }
+                            if return_asked.swap(false, Ordering::Relaxed) {
+                                actions.extend(reanchoring.return_to_ptp(&mut noticed));
                             }
                             if let Ok(Some(timestamp)) = taken {
                                 // A sleep is told above, from the record the
@@ -2455,8 +2599,32 @@ impl ReceiveSession {
                                     addressing.source.map(|source| IpAddr::V4(*source.ip())),
                                     &mut noticed,
                                 ));
+                                // Timed by PTP: is the sender's clock its
+                                // time? A packet read while a sleep was
+                                // being recorded is left out.
+                                if !arrival_timed && !doubtful {
+                                    let model = ptp_clock
+                                        .as_ref()
+                                        .and_then(|c| c.clock())
+                                        .filter(|_| clocked);
+                                    ptp_state =
+                                        sync_state(status.as_deref(), model.is_some(), ptp_state);
+                                    let transit = model.map(|model| {
+                                        transit_ns(&media, model.ptp_ns(arrival), timestamp)
+                                    });
+                                    let found = ptp_state
+                                        .and_then(|state| sync.packet(arrival, transit, state));
+                                    if let Some(ppm) = found {
+                                        sync_failures.fetch_add(1, Ordering::Relaxed);
+                                        actions.extend(reanchoring.sync_failed(
+                                            ppm,
+                                            retime_on_failure,
+                                            &mut noticed,
+                                        ));
+                                    }
+                                }
                             }
-                            let end = act(actions, &mut media, &mut recovering);
+                            let end = act(actions, &mut media, &mut clocks);
                             for event in noticed.drain(..) {
                                 recover(&events).push(event);
                             }
@@ -2464,13 +2632,21 @@ impl ReceiveSession {
                                 break 'receiving;
                             }
                         }
-                        if let (Some(recovering), Ok(Some(timestamp))) = (&mut recovering, taken) {
+                        if let (Some(recovering), Ok(Some(timestamp))) =
+                            (&mut clocks.recovering, taken)
+                        {
                             if recovering.packet(arrival, timestamp) {
                                 recovered.publish(recovering.model());
                                 settled.store(recovering.settled(), Ordering::Relaxed);
                                 let late = recovering.lateness_ns() * rate as i64 / 1_000_000_000;
                                 running_late.store(late as u32, Ordering::Relaxed);
                             }
+                        }
+                        // Timed by PTP, the stream's own clock is kept
+                        // following it all the same, not published: should
+                        // a sync failure retime it, it is settled already.
+                        if let (Some(spare), Ok(Some(timestamp))) = (&mut clocks.spare, taken) {
+                            spare.packet(arrival, timestamp);
                         }
                     }
                 })?
@@ -2479,6 +2655,9 @@ impl ReceiveSession {
         Ok(ReceiveSession {
             timing,
             timing_now,
+            sync_failures,
+            sync_ppm,
+            return_asked,
             clock,
             media,
             anchor,
@@ -2522,8 +2701,30 @@ impl ReceiveSession {
             RETIMED_OTHER => Timing::Stream {
                 why: Why::OtherMediaClock,
             },
+            RETIMED_SYNC => Timing::Stream {
+                why: Why::SyncFailure {
+                    ppm: f64::from_bits(self.sync_ppm.load(Ordering::Acquire)),
+                },
+            },
             _ => self.timing.clone(),
         }
+    }
+
+    /// How many synchronisation failures were found while the stream was
+    /// timed by PTP ([`ReceiveEvent::SyncFailure`]): kept for the whole
+    /// session, a return to PTP included.
+    pub fn sync_failures(&self) -> u32 {
+        self.sync_failures.load(Ordering::Relaxed)
+    }
+
+    /// The operator's way back: a stream retimed from its packets for a
+    /// synchronisation failure ([`Why::SyncFailure`]) is played by PTP
+    /// again, at the offset it was played by, with the next packet
+    /// ([`ReceiveEvent::RetimedByPtp`]). Nothing for a stream retimed for
+    /// any other reason, or not retimed. Should its clock still not be PTP
+    /// time, it is found again after a full history (about two minutes).
+    pub fn return_to_ptp(&self) {
+        self.return_asked.store(true, Ordering::Relaxed);
     }
 
     /// Whether it was timed from its own packets when the session started.
@@ -3428,6 +3629,105 @@ pub(crate) mod tests {
         assert_eq!(transit, Some((192, 192)));
         assert!(reanchoring.vouched(sources[0].unwrap()).is_ok());
         assert!(reanchoring.vouched(sources[1].unwrap()).is_ok());
+    }
+
+    #[test]
+    fn a_transit_by_ptp_is_read_to_the_nanosecond_across_a_wrap() {
+        let media = MediaClock {
+            sample_rate: 48_000,
+            offset: 0xffff_ff00,
+        };
+        // Frame f begins at f / 48 kHz; a packet stamped for frame f
+        // arriving 1.25 ms after it began has that transit, wrap or not.
+        for frame in [10_000i64, 89_478_485 * 48, (1i64 << 32) + 5] {
+            let stamped = media.timestamp(frame);
+            let arrival = media.ptp_ns(frame) + 1_250_000;
+            assert_eq!(transit_ns(&media, arrival, stamped), 1_250_000);
+            // Early (a sender clock ahead): negative.
+            assert_eq!(
+                transit_ns(&media, media.ptp_ns(frame) - 30_000, stamped),
+                -30_000
+            );
+        }
+    }
+
+    #[test]
+    fn a_sync_failure_keeps_the_clock_that_followed_the_stream_and_other_retimes_start_again() {
+        let fed = || {
+            let mut clock = StreamClock::new(48_000, false);
+            for k in 0..20_000i64 {
+                clock.packet(k * 1_000_000, (k * 48) as u32);
+            }
+            assert!(clock.settled());
+            clock
+        };
+        let mut clocks = Clocks {
+            recovering: None,
+            spare: Some(fed()),
+        };
+        clocks.retime(true, true, 48_000, false);
+        assert!(clocks.spare.is_none());
+        assert!(clocks.recovering.as_ref().is_some_and(StreamClock::settled));
+        // Back to PTP: kept following beside it.
+        clocks.retime(false, false, 48_000, false);
+        assert!(clocks.recovering.is_none());
+        assert!(clocks.spare.as_ref().is_some_and(StreamClock::settled));
+        // For a media clock of the sender's own: started again.
+        clocks.retime(true, false, 48_000, false);
+        assert!(clocks.recovering.as_ref().is_some_and(|c| !c.settled()));
+    }
+
+    #[test]
+    fn the_sync_failure_reason_reads_as_the_status_line_says_it() {
+        assert_eq!(
+            Why::SyncFailure { ppm: 50.04 }.to_string(),
+            "its clock drifted +50.0 ppm from this network's PTP: sync failure"
+        );
+        assert_eq!(
+            ReceiveOptions::default().on_sync_failure,
+            OnSyncFailure::Retime
+        );
+    }
+
+    /// The work for each packet while timed by PTP that the sync watch
+    /// adds (the stream's own clock followed beside it, the transit by
+    /// PTP, the PTP state read and the watch fed) allocates nothing,
+    /// through a failure found.
+    #[test]
+    fn watching_the_sync_of_each_packet_allocates_nothing() {
+        use crate::send_session::tests::counting::{COUNTING, EVENTS};
+        use std::cell::Cell;
+        let media = MediaClock {
+            sample_rate: 48_000,
+            offset: 12_345,
+        };
+        // PTP runs 100 ppm fast of the sender's clock, which is local time.
+        let model = ClockModel {
+            local_ref: 0,
+            ptp_ref: 0,
+            drift: 100e-6,
+        };
+        let mut spare = StreamClock::new(48_000, false);
+        let mut sync = SyncWatch::new();
+        let mut state = None;
+        let mut found = None;
+        let before = EVENTS.with(Cell::get);
+        COUNTING.with(|c| c.set(true));
+        for k in 0..130_000i64 {
+            let arrival = k * 1_000_000 + 500_000;
+            let timestamp = media.timestamp(k * 48);
+            spare.packet(arrival, timestamp);
+            state = sync_state(None, true, state);
+            let transit = Some(transit_ns(&media, model.ptp_ns(arrival), timestamp));
+            if let Some(ppm) = state.and_then(|s| sync.packet(arrival, transit, s)) {
+                found = Some(ppm);
+            }
+        }
+        COUNTING.with(|c| c.set(false));
+        assert_eq!(EVENTS.with(Cell::get) - before, 0, "allocated");
+        let ppm = found.expect("found");
+        assert!((ppm + 100.0).abs() < 2.0, "{ppm}");
+        assert!(spare.settled());
     }
 
     /// Legs are read in turn, and a leg resting after a failed read is

@@ -68,6 +68,7 @@ pub mod sleep;
 #[cfg(feature = "srtp")]
 mod srtp;
 pub mod stream_clock;
+pub mod sync_watch;
 #[cfg(windows)]
 mod windows;
 
