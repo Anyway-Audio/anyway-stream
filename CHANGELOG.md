@@ -28,7 +28,7 @@ and a version 1 region is refused. `OpenError` gains `Geometry` and
 (the header without its mark, then the mark), and the host clock, timing
 and flags fields. Without the default `std` feature the crate now needs
 its new `libm` feature; with `std`, `libm` is no longer a dependency.
-`paradiso-card` and the Mac plug-in pin 0.2.0-alpha.1.
+`paradiso-card` 0.1.0-alpha.6 and the Mac plug-in pin 0.2.0-alpha.1.
 
 ### Fixed: safety, what reaches a sound card
 

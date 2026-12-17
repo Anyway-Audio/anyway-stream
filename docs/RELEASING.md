@@ -57,8 +57,8 @@ commit that `main` does not hold.
 | `paradiso-proto` | `crates/paradiso-proto` | its own: held at the last published version until it changes | 0.1.0-beta.1 |
 | `paradiso` | `crates/paradiso` | the workspace's (`[workspace.package] version`) | 0.1.0-beta.1 |
 | `paradiso-audio` | `crates/paradiso-audio` | the workspace's | 0.1.0-beta.1 |
-| `paradiso-card-layout` | `macos-driver/layout` | its own (macos-driver/ is a workspace of its own) | 0.1.0-alpha.4 |
-| `paradiso-card` | `macos-driver/card` | its own, kept equal to the workspace's when it is released (the sound cards stay alpha on their own track, so it went to 0.1.0-alpha.5 while the workspace went to 0.1.0-beta.1) | 0.1.0-alpha.5 |
+| `paradiso-card-layout` | `macos-driver/layout` | its own (macos-driver/ is a workspace of its own) | 0.1.0-alpha.4 (next: 0.2.0-alpha.1, unreleased: layout v2, breaking) |
+| `paradiso-card` | `macos-driver/card` | its own, kept equal to the workspace's when it is released (the sound cards stay alpha on their own track, so it went to 0.1.0-alpha.5 while the workspace went to 0.1.0-beta.1) | 0.1.0-alpha.5 (next: 0.1.0-alpha.6, unreleased: pins layout 0.2.0-alpha.1) |
 | `paradiso-card-bridge` | `crates/paradiso-card-bridge` | the workspace's | 0.1.0-beta.1 (the sound cards stay alpha whatever this number says) |
 | `paradiso-cli` (the `paradiso` command) | `tools/paradiso-cli` | the workspace's | 0.1.0-beta.1 |
 
