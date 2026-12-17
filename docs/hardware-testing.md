@@ -291,6 +291,22 @@ redundant streams, a second real grandmaster. Paradiso against Paradiso
 through the switch, unicast included, needs a wired adapter on each
 machine; no such run is recorded here yet.
 
+## L20 and F32 against other gear
+
+Neither has been tried against hardware; both are tested on loopback
+only (`crates/paradiso/tests/rates.rs`).
+
+- **L20** (RFC 3190) is not an AES67 encoding. Gear that takes RFC 3190
+  L20 should read a Paradiso L20 stream (payload type 120 by default);
+  AES67 and ST 2110-30 gear may refuse it. None on this bench has been
+  tried.
+- **F32** (`x.paradiso-F32`) is Paradiso's own 32-bit float and is not
+  AES67. It is for Paradiso to Paradiso only: other makers' gear has no
+  way to know the name and will refuse the stream (or, given its payload
+  type alone, misread it). The Dante device here should not be
+  subscribed to one. Paradiso's own sound card paths take it once
+  batch 1 is merged, after the card-output guard (see `docs/STATUS.md`).
+
 ## Working conventions
 
 - Fix what the tests find on a branch, with a test that fails first where

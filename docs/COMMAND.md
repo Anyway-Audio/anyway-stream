@@ -81,7 +81,8 @@ command stops with an error.
 |---|---|---|
 | `--sdp <FILE>` | none | Read the stream's description from an SDP file. |
 | `--rtsp <URL>` | none | Fetch the description from the device, with no searching: `rtsp://DEVICE/by-name/SESSION`. |
-| `--wav <FILE>` | none | Record to this 24-bit WAV file. |
+| `--wav <FILE>` | none | Record to this WAV file: 24-bit PCM, or 32-bit float for an F32 stream. |
+| `--record-format <pcm24\|f32>` | f32 for an F32 stream, else pcm24 | What `--wav` holds. pcm24 is clipped at full scale; f32 keeps every sample as received. Float WAV: format tag 3 for 1 or 2 channels, `WAVE_FORMAT_EXTENSIBLE` above. Needs `--wav`. |
 | `--seconds <N>` | until Ctrl-C | Stop after this many seconds of real time. |
 | `--link-offset-ms <MS>` | 10; when playing, the sound card's own measured delay plus 10 | Delay from a sample's timestamp to its playout. 0 to 2000. Raised when playing if the card cannot meet it. |
 | `--play` | off | Play the stream on the default sound card output. |
@@ -103,7 +104,8 @@ or a sound card input, or what programs play to a PipeWire card.
 | `--port <N>` | 5004 | UDP port. |
 | `--channels <N>` | 2 | Number of channels. |
 | `--rate <HZ>` | 48000 | One of 44100, 48000, 88200, 96000, 176400, 192000. Rates other than 48000 are tested on loopback only, not against hardware. |
-| `--encoding <L16\|L24>` | L24 | Sample encoding (also `l16`, `l24`). |
+| `--encoding <L16\|L24\|L20\|F32>` | L24 | Sample encoding, in either case. L20 is RFC 3190, not AES67: AES67 and ST 2110-30 receivers may refuse it. F32 is Paradiso's 32-bit float (`x.paradiso-F32`), Paradiso to Paradiso only, not AES67: other makers' gear will refuse it. F32 fits 7 channels at 48 kHz in 1 ms packets. |
+| `--payload-type <PT>` | 97 for L16 and L24, 120 for L20, 122 for F32 | RTP payload type, 96 to 127. |
 | `--packet-time <US>` | 1000 | Packet time in microseconds: 125, 250, 333, 1000 or 4000. |
 | `--tone <HZ>` | 1000 | Tone frequency. |
 | `--level <DBFS>` | -20 | Tone level in dBFS. |
@@ -153,7 +155,8 @@ program with bad arguments:
 Errors that give exit 1 include: no interface with an IPv4 address; a bad
 `--clock-id` or `--dns-server`; `--dns-server` without `--dns-domain`;
 `--no-serve` or `--ptp-minor-version` 1 with `card`; `receive` with no
-stream, `--sdp` or `--rtsp`; a description with no L16 or L24 audio stream,
+stream, `--sdp` or `--rtsp`; a description with no audio stream this build
+can read (L16, L24, L20 or F32),
 or a protected one; a name that fits several streams; no PTP master within
 15 s on `send` without `--free-run`; every packet failing to send; a
 receive that ends because its stream stopped ("stopped receiving: ...");

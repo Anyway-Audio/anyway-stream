@@ -53,6 +53,7 @@ batches #69 `batch-2026-12-16`, #70 `batch-2026-12-16b`, #71
 | Paradiso | issue #25 | Windows support (tracking) | open; planned, not yet supported |
 | Paradiso | issue #26 | card bridge: the first pass after a clock relock is slow with many sends | open |
 | Paradiso | `linux-card` (local worktree) | `paradiso card` on Linux | not on the remote; 2 commits (the pure parts) |
+| Paradiso | `more-encodings` (local worktree) | Encodings batch 1: L20 (RFC 3190, not AES67) and Paradiso's 32-bit float `x.paradiso-F32` (Paradiso to Paradiso only, not AES67) in `paradiso-proto` (additions only), `paradiso` and the command | not on the remote; tasks 1 to 4 done, whole-batch review next; merges only after `card-output-guard`. The Mac card bridge will then receive L20 and F32 through the shared `Receiver` and `pcm` (the Mac session to be told before the merge) |
 | Cielo | unknown | | not read from this repository |
 | Primo Mobile | unknown | | not read from this repository |
 

@@ -802,7 +802,7 @@ counts a packet as sent and does not hand it to the network.
 
 | Crate | What it is |
 |---|---|
-| `crates/paradiso-proto` | Wire formats with no I/O: RTP, L16/L24 PCM, SDP (with the RFC 7273 clock attributes), SAP, PTPv2 messages, RTSP DESCRIBE, and multicast DNS (`dns`, re-exported from `paradiso-dns`) |
+| `crates/paradiso-proto` | Wire formats with no I/O: RTP, L16/L24/L20 and Paradiso's F32 PCM, SDP (with the RFC 7273 clock attributes), SAP, PTPv2 messages, RTSP DESCRIBE, and multicast DNS (`dns`, re-exported from `paradiso-dns`) |
 | `crates/paradiso-dns` | DNS and multicast DNS messages for DNS-SD discovery (sections apart; A, AAAA, PTR, SRV, binary TXT, NSEC, other types kept as bytes; compression; the probe tiebreak), with no I/O, no dependencies, `no_std` with `alloc`; a DNS-SD browser and a multicast DNS responder as state machines; and, with the `std` feature, a thread that drives them on sockets; its own version line, 0.1.0-alpha.2. Shared by RAVENNA discovery here and AES70 discovery in Primo Mobile |
 | `crates/paradiso` | The engine: PTP ordinary clock (follower and grandmaster), clock model, receiver, packetizer, SAP directory, RAVENNA session browser, discovery of both as one library type (`browse`), clock-locked sound card playout and capture, plus sockets and real-time threads, and a session each for receiving and for sending a whole stream whose health can be read (`receive_session`, `send_session`) |
 | `crates/paradiso-audio` | Sound devices through the system's audio API (cpal): lists them, plays a received stream on one, captures one for sending. `Output` runs a `Mixer` on a device (several feeds, each on chosen channels; `start_playback` is one feed on one) |
@@ -1180,14 +1180,39 @@ only, so only 48 kHz L24 1 ms has been tried against hardware.
 | 48 kHz, L24, 1 ms, up to 8 channels | tried against hardware | tried against hardware |
 | 44.1, 48, 96 kHz, L16 or L24, 125, 250, 333 µs, 1 ms, 4 ms | loopback, bit for bit | loopback, bit for bit |
 | 88.2, 176.4, 192 kHz, the same packet times | loopback, bit for bit | loopback, bit for bit (4 ms only where one channel fits 1,440 bytes) |
+| L20 (RFC 3190, not AES67), the same rates and packet times | loopback, bit for bit (20-bit values; an odd sample count leaves the last byte half used) | loopback, bit for bit; `--payload-type` 120 by default |
+| F32, Paradiso's 32-bit float (`x.paradiso-F32`): Paradiso to Paradiso only | loopback, bit for bit at 48, 96 and 192 kHz, 125 µs and 1 ms | loopback, bit for bit; payload type 122 by default |
 | 125 µs, more than 8 channels (ST 2110-30 levels C, CX) | taken up to 1,440 bytes of audio a packet; tested at 9, 32 and 64 channels at 48 kHz and 9, 16 and 32 at 96 kHz | the same; pacing measured by hand (an ignored test): lateness about 39 µs on average, up to 0.2 to 1.8 ms without real-time priority |
 | 352.8, 384 kHz | taken, untested | refused |
 | more than 1,440 bytes of audio a packet | taken up to 8,952 bytes of UDP payload, untested | refused (AES67 clause 6.3) |
 
 Up to 8 channels at every packet time, and more only in packets shorter
 than 1 ms, as far as 1,440 bytes of audio a packet allows (80 channels of
-L24 at 48 kHz in 125 µs packets); above 64 at 48 kHz and 32 at 96 kHz is
-untested. `a=ptime` is written in microseconds ("1.088" for 48 frames at
+L24, 96 of L20 and 60 of F32 at 48 kHz in 125 µs packets); above 64 at
+48 kHz and 32 at 96 kHz is untested. F32 takes 4 bytes a sample, so at
+48 kHz in 1 ms packets it fits 7 channels, not 8, and fewer at higher
+rates (3 at 96 kHz, 1 at 192 kHz). L20 packs two samples in 5 bytes
+(RFC 3190 clause 4).
+
+L20 and F32 are not AES67 encodings. AES67 and ST 2110-30 receivers may
+refuse an L20 stream. **F32 is Paradiso's own and is not AES67**: its
+name, `x.paradiso-F32`, is in the RFC 6838 `x.` tree, whose names are not
+registers, so other makers' gear will refuse it; send L24 to them.
+`paradiso send` and `receive` say so when used with either, and
+`discover` labels them `[F32 (Paradiso only)]` and `[L20 (not AES67)]`.
+A description of an encoding this build does not read is left out with
+its name ("encoding \"L32\" is one this build cannot read").
+
+A float stream carries every normal finite sample, and ±0.0, bit for bit
+from sender to receiver ring, and into a float WAV recording (`receive
+--wav`, which records an F32 stream as 32-bit float unless
+`--record-format pcm24` is given). That includes values above full scale
+(to about ±3.4 × 10^38). NaN, infinities and subnormals arrive as zero
+and are counted: at the sender (`SendCounts`, on `send`'s status line)
+and, for a sender that does not flush them, at the receiver
+(`ReceiveCounts`, on `receive`'s). Not claimed: more dynamic range at a
+converter. A 24-bit recording of a float stream is clipped at full scale
+and rounded to 24 bits, as L24 is. `a=ptime` is written in microseconds ("1.088" for 48 frames at
 44.1 kHz, where AES67's Table 4 example shows "1.09"; both are within half
 a frame, as its clause 8.1 asks, and both are read).
 
@@ -1223,10 +1248,9 @@ cover the group, the media-level one is read alone (RFC 4570, section 3.1). This
 no routed network with IGMPv3 snooping has been tried, and macOS and Windows
 have been built for but not run.
 
-Not built yet: L20 and other encodings than L16 and L24 (no standard
-Paradiso follows asks a receiver for them), 32-bit or floating-point
-samples (no registered RTP payload carries them), ST 2110-31's AM824
-(AES3 carried transparently), sending at 352.8 or 384 kHz, sending from a
+Not built yet: encodings other than L16, L24, L20 and Paradiso's F32
+(32-bit integer samples, and a registered float payload, of which there
+is none), ST 2110-31's AM824 (AES3 carried transparently), sending at 352.8 or 384 kHz, sending from a
 sound card at a rate other than 48 kHz, listing its own streams the RAVENNA way, unicast stream
 setup and unicast PTP, following PTP over Wi-Fi, kernel or hardware
 transmit timestamps, receiving redundant streams (ST 2022-7; sending is

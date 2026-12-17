@@ -39,6 +39,26 @@ Batch 1 of the encodings work (L20 and 32-bit float): see
   them once a packet time with no allocation, lock or wait. Also
   `SendSession::non_finite()`, `subnormal()` and `counts()`, and
   `sender::Packetizer::packet_counted`.
+- `paradiso-cli`: `send --encoding` takes L20 and F32 (either case) as
+  well as L16 and L24, and the new `send --payload-type` (96 to 127) sets
+  the payload type, which otherwise follows the encoding. F32 is
+  Paradiso's own (`x.paradiso-F32`), Paradiso to Paradiso only and not
+  AES67; `send` and `receive` say so, and L20's "not AES67", once at the
+  start, and `discover` labels such streams. The send and receive status
+  lines add the float samples made zero once there are any.
+- `paradiso-cli`: `receive --wav` records an F32 stream as 32-bit float
+  (tag 3, or `WAVE_FORMAT_EXTENSIBLE` above 2 channels), every sample as
+  received; the new `--record-format pcm24|f32` picks either. Other
+  streams record 24-bit PCM as before.
+
+### Fixed
+
+- `paradiso-cli`: `receive --sdp` on a description with no stream this
+  build reads said "no L16 or L24 audio stream"; it now says "no audio
+  stream this build can read".
+- `paradiso`: a float sample replaced in a packet from before a sender
+  restart that arrived twice was counted twice in `ReceiveCounts`.
+  (Unreleased code; never in a release.)
 
 ## `paradiso` 0.1.0-beta.2 and the crates released with it (2026-12-17)
 
