@@ -126,12 +126,13 @@ pub struct PtpOptions {
 
 impl Default for PtpOptions {
     /// Domain 0 (AES67's default), not preferring to be grandmaster,
-    /// priority1 128, the identity the library picks.
+    /// priority1 255 (a clock of last resort: it cannot outrank real
+    /// equipment), the identity the library picks.
     fn default() -> Self {
         PtpOptions {
             domain: 0,
             grandmaster: false,
-            priority1: 128,
+            priority1: 255,
             identity: None,
         }
     }

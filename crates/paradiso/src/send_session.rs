@@ -1365,9 +1365,9 @@ pub fn check_destination(destination: Ipv4Addr, interface: Ipv4Addr) -> Result<(
 /// The text names what the group is kept for, to be put in a message after
 /// "which is kept for". It is a different check from [`check_destination`],
 /// which refuses the control blocks (all of 224.0.1.0/24, where this names
-/// only PTP's four groups) and what is no destination, and not SAP's groups: a
-/// host that lets a user pick a group, a sound card's bridge for one, uses
-/// both. [`SendSession::open`] uses only [`check_destination`]. It looks
+/// only PTP's four groups) and what is no destination, while this also names
+/// SAP's groups, which that does not. A host that lets a user pick a group
+/// (a sound card's bridge, for one) uses both. [`SendSession::open`] uses only [`check_destination`]. It looks
 /// at the address alone: no system call, no allocation.
 ///
 /// # Examples

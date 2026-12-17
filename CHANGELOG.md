@@ -41,7 +41,7 @@ marked **Breaking**. From beta 1 see "What beta means" below.
   - Added: `ReceiverConfig::new(payload_type, encoding, channels,
     sample_rate, capacity_frames)`.
   - Also non_exhaustive, each with a way to build it: `ptp_service::PtpOptions`
-    (now with `Default`: domain 0, not grandmaster, priority1 128; or
+    (now with `Default`: domain 0, not grandmaster, priority1 255; or
     `PtpOptions::follow`; then set fields) and `paradiso_audio::FeedConfig`
     (new `FeedConfig::new(reader, clock, media, link_offset,
     stream_channels, map)`, with `running_late` a fresh counter to replace
