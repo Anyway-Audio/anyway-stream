@@ -80,10 +80,13 @@ const DELAY_REQ_ESTABLISHED_NS: i64 = 500_000_000;
 /// not: twice the slowest Delay_Req interval a master may allow (32 s).
 /// Requests refused do not count, so a record cannot be kept alive by
 /// requests that are not answered: an established follower refused for
-/// this long (its own bucket emptied by a forger sending as it from its
-/// address, say) loses its record and reserve, and is established afresh
-/// by two answers over 500 ms once answered again. Swept at most once a
-/// second, when the table is full.
+/// this long loses its record and reserve, and is established afresh by
+/// two answers over 500 ms once answered again. A forger sending as it
+/// (its identity and its address) can cause that: during a flood its
+/// requests are answered from the follower's reserve (2 a second), and
+/// otherwise from the follower's own bucket (128 a second), emptying
+/// either. Swept at most once a second when the table is full, and from
+/// one address whenever that address is at [`DELAY_REQ_PER_SOURCE`].
 const DELAY_REQ_IDLE_NS: i64 = 64_000_000_000;
 /// Requesters (a port identity from one address) whose rate is kept, in a
 /// table made once at this size (about 30 KB) and scanned once at each
@@ -101,15 +104,21 @@ const DELAY_REQ_REQUESTERS: usize = 256;
 /// total.
 const DELAY_REQ_RATE_SOURCE: i64 = 256;
 const DELAY_REQ_BURST_SOURCE: i64 = 64;
-/// Requester records kept for one source address, at most: more port
-/// identities from one address are answered untracked, from the shared
-/// total and the address's bucket alone. A record's reserve pays without
-/// the address's bucket, so answers paid from reserves towards one
-/// address are at most 8 x 2 a second (and 8 x 4 at once), beside the
-/// address's 256 a second.
+/// Requester records kept for one source address, at most. A new identity
+/// from an address at the cap takes the place of that address's records
+/// idle past [`DELAY_REQ_IDLE_NS`], else of its record not established
+/// that was answered longest ago; only with all 8 established and live
+/// is it answered untracked, from the shared total and the address's
+/// bucket alone. A record's reserve pays without the address's bucket,
+/// so answers paid from reserves towards one address are at most 8 x 2 a
+/// second (and 8 x 4 at once), beside the address's 256 a second (and 64
+/// at once).
 const DELAY_REQ_PER_SOURCE: usize = 8;
-/// Addresses whose rate is kept; past this the one used longest ago gives
-/// way (it starts afresh, full).
+/// Addresses whose rate is kept. Past this only an address whose bucket
+/// is full again gives way (forgetting it loses nothing), so the 256 a
+/// second of an address being answered holds however many others come
+/// between; with none to give way a new address has no token (only a
+/// reserve can answer it) until one is full again, within 250 ms.
 const DELAY_REQ_SOURCES: usize = 64;
 
 /// A token bucket: up to `burst` at once, `rate` a second after.
@@ -139,6 +148,13 @@ impl Bucket {
 
     fn take(&mut self) {
         self.tokens -= 1_000_000_000;
+    }
+
+    /// Whether it would be full at `now_ns`: forgetting it then loses
+    /// nothing, as it would be made again full.
+    fn full_at(&self, rate: i64, burst: i64, now_ns: i64) -> bool {
+        let gap = i128::from(now_ns.saturating_sub(self.at_ns).max(0));
+        self.tokens + gap * i128::from(rate) >= i128::from(burst) * 1_000_000_000
     }
 }
 
@@ -199,26 +215,33 @@ impl Default for DelayReqLimit {
     }
 }
 
-/// The bucket of `key` in `table`, made full if new, the one used longest
-/// ago giving way when the table holds `most`.
-fn bucket_of<K: PartialEq>(
-    table: &mut Vec<(K, Bucket)>,
-    key: K,
-    burst: i64,
-    most: usize,
+/// The bucket of `address`, made full if new. When the table is full,
+/// only an address whose bucket would be full now gives way (the one used
+/// longest ago among them): forgetting it loses nothing. So requests from
+/// other addresses, answered or not, can never reset a bucket that is
+/// being spent, and an address is held to its 256 a second (and 64 at
+/// once) however many others come between. With none to give way, `None`:
+/// the address has no token (security review 2 part 3, round 2 R2-3).
+fn source_bucket(
+    table: &mut Vec<(Ipv4Addr, Bucket)>,
+    address: Ipv4Addr,
     now_ns: i64,
-) -> usize {
-    if let Some(index) = table.iter().position(|(k, _)| *k == key) {
-        return index;
+) -> Option<usize> {
+    if let Some(index) = table.iter().position(|(a, _)| *a == address) {
+        return Some(index);
     }
-    if table.len() >= most {
-        let oldest = (0..table.len())
-            .min_by_key(|&i| table[i].1.at_ns)
-            .unwrap_or(0);
-        table.swap_remove(oldest);
+    if table.len() >= DELAY_REQ_SOURCES {
+        let victim = (0..table.len())
+            .filter(|&i| {
+                table[i]
+                    .1
+                    .full_at(DELAY_REQ_RATE_SOURCE, DELAY_REQ_BURST_SOURCE, now_ns)
+            })
+            .min_by_key(|&i| table[i].1.at_ns)?;
+        table.swap_remove(victim);
     }
-    table.push((key, Bucket::full(burst, now_ns)));
-    table.len() - 1
+    table.push((address, Bucket::full(DELAY_REQ_BURST_SOURCE, now_ns)));
+    Some(table.len() - 1)
 }
 
 impl DelayReqLimit {
@@ -240,10 +263,25 @@ impl DelayReqLimit {
                 from_source += 1;
             }
         }
-        // A known address has at most so many records: more identities
-        // from it are untracked (see [`DELAY_REQ_PER_SOURCE`]).
+        // A known address has at most so many records (see
+        // [`DELAY_REQ_PER_SOURCE`]). At the cap a place is made at that
+        // address: its records idle past DELAY_REQ_IDLE_NS go, else the
+        // one not established answered longest ago. Only with all of
+        // them established and live is a new identity untracked.
         if source.is_some() && from_source >= DELAY_REQ_PER_SOURCE {
-            return None;
+            let before = self.requesters.len();
+            self.requesters.retain(|r| {
+                r.source != source || now_ns.saturating_sub(r.answered_ns) <= DELAY_REQ_IDLE_NS
+            });
+            if self.requesters.len() == before {
+                let victim = (0..self.requesters.len())
+                    .filter(|&i| {
+                        let r = &self.requesters[i];
+                        r.source == source && !r.established(now_ns)
+                    })
+                    .min_by_key(|&i| self.requesters[i].answered_ns)?;
+                self.requesters.swap_remove(victim);
+            }
         }
         // The idle are swept out at most once a second, so that a flood
         // of new keys costs one scan each, not three.
@@ -277,20 +315,17 @@ impl DelayReqLimit {
     fn admit(&mut self, requester: PortIdentity, source: Option<Ipv4Addr>, now_ns: i64) -> bool {
         // The address's bucket: one over its rate takes nothing from the
         // requester's or the total's, unless the requester's reserve pays.
-        let source_index = source.map(|address| {
-            bucket_of(
-                &mut self.sources,
-                address,
-                DELAY_REQ_BURST_SOURCE,
-                DELAY_REQ_SOURCES,
-                now_ns,
-            )
-        });
-        let source_ready = source_index.is_none_or(|i| {
-            self.sources[i]
-                .1
-                .ready(DELAY_REQ_RATE_SOURCE, DELAY_REQ_BURST_SOURCE, now_ns)
-        });
+        let source_index =
+            source.and_then(|address| source_bucket(&mut self.sources, address, now_ns));
+        let source_ready = match (source, source_index) {
+            (None, _) => true,
+            (Some(_), None) => false,
+            (Some(_), Some(i)) => {
+                self.sources[i]
+                    .1
+                    .ready(DELAY_REQ_RATE_SOURCE, DELAY_REQ_BURST_SOURCE, now_ns)
+            }
+        };
         let all = self
             .all
             .get_or_insert_with(|| Bucket::full(DELAY_REQ_BURST_ALL, now_ns));
@@ -4041,29 +4076,149 @@ mod tests {
         assert!(master.status().delay_reqs_refused > 0);
     }
 
-    /// At most 8 requesters are recorded for one address; more identities
-    /// from it are answered untracked, from the shared total and the
-    /// address's bucket, and never establish a reserve.
+    /// At most 8 requesters are recorded for one address; with all 8
+    /// established and live, more identities from it are answered
+    /// untracked, from the shared total and the address's bucket, and
+    /// never establish a reserve.
     #[test]
     fn requester_records_for_one_address_are_capped() {
         let mut limit = DelayReqLimit::default();
         let one = Some(Ipv4Addr::new(192, 0, 2, 66));
+        let cap = DELAY_REQ_PER_SOURCE as u16;
         for round in 0..3i64 {
-            for k in 0..20u16 {
+            for k in 0..cap {
                 let at = round * 500_000_000 + i64::from(k);
                 assert!(limit.admit(limit_identity(k), one, at), "{round} {k}");
             }
         }
+        for k in cap..20 {
+            for round in 0..3i64 {
+                let at = 1_100_000_000 + round * 500_000_000 + i64::from(k);
+                limit.admit(limit_identity(k), one, at);
+            }
+        }
         let held = limit.requesters.iter().filter(|r| r.source == one).count();
         assert_eq!(held, DELAY_REQ_PER_SOURCE);
+        assert!(limit.requesters.iter().all(|r| r.identity.port < cap));
+        // Another address is not held back by it.
+        let other = Some(Ipv4Addr::new(192, 0, 2, 67));
+        assert!(limit.admit(limit_identity(0), other, 2_200_000_000));
+        assert_eq!(limit.requesters.len(), DELAY_REQ_PER_SOURCE + 1);
+    }
+
+    /// Empties the shared total and `address`'s bucket at `at`, so that
+    /// only a reserve can pay.
+    fn drain(limit: &mut DelayReqLimit, address: Ipv4Addr, at: i64) {
+        limit.all = Some(Bucket {
+            tokens: 0,
+            at_ns: at,
+        });
+        for (a, bucket) in &mut limit.sources {
+            if *a == address {
+                *bucket = Bucket {
+                    tokens: 0,
+                    at_ns: at,
+                };
+            }
+        }
+    }
+
+    /// Whether `identity` from `address` is answered at `at` from its
+    /// reserve alone: what a flood leaves it.
+    fn reserve_pays(limit: &mut DelayReqLimit, identity: u16, address: Ipv4Addr, at: i64) -> bool {
+        drain(limit, address, at);
+        limit.admit(limit_identity(identity), Some(address), at)
+    }
+
+    /// Round 2 re-review, R2-1: a host whose identity changes at each
+    /// start (as one made for the run only) left a record each time, and
+    /// after 8 starts its address was capped for good while the table was
+    /// not full. Records idle past 64 s at the address now give way.
+    #[test]
+    fn a_host_restarting_with_new_identities_keeps_getting_a_reserve() {
+        let mut limit = DelayReqLimit::default();
+        let host = Ipv4Addr::new(192, 0, 2, 7);
+        for start in 0..12u16 {
+            let t0 = i64::from(start) * 70_000_000_000;
+            // Asks once a second for 5 s, then stops (restarts).
+            for k in 0..4i64 {
+                assert!(limit.admit(limit_identity(start), Some(host), t0 + k * 1_000_000_000));
+            }
+            assert!(
+                reserve_pays(&mut limit, start, host, t0 + 4_000_000_000),
+                "start {start}"
+            );
+            let held = limit
+                .requesters
+                .iter()
+                .filter(|r| r.source == Some(host))
+                .count();
+            assert!(held <= DELAY_REQ_PER_SOURCE);
+        }
+    }
+
+    /// Round 2 re-review, R2-1: 8 requests under 8 new identities spoofing
+    /// an address, never answered, filled its 8 places, and the real host
+    /// there was untracked for good. Records not established give way.
+    #[test]
+    fn eight_spoofed_records_never_answered_do_not_lock_out_a_real_follower() {
+        let mut limit = DelayReqLimit::default();
+        let host = Ipv4Addr::new(192, 0, 2, 7);
+        for k in 0..DELAY_REQ_PER_SOURCE as u16 {
+            let at = i64::from(k);
+            drain(&mut limit, host, at);
+            assert!(!limit.admit(limit_identity(100 + k), Some(host), at));
+        }
+        assert_eq!(limit.requesters.len(), DELAY_REQ_PER_SOURCE);
+        // The real follower: answered once a second, then through a flood.
+        let mut at = 1_000_000_000;
+        for _ in 0..3 {
+            assert!(limit.admit(limit_identity(7), Some(host), at));
+            at += 1_000_000_000;
+        }
+        assert!(reserve_pays(&mut limit, 7, host, at));
         assert!(limit
             .requesters
             .iter()
-            .all(|r| r.identity.port < DELAY_REQ_PER_SOURCE as u16));
-        // Another address is not held back by it.
-        let other = Some(Ipv4Addr::new(192, 0, 2, 67));
-        assert!(limit.admit(limit_identity(0), other, 1_100_000_000));
-        assert_eq!(limit.requesters.len(), DELAY_REQ_PER_SOURCE + 1);
+            .any(|r| r.identity.port == 7 && r.established(at)));
+    }
+
+    /// Round 2 re-review, R2-3: requests from 64 junk addresses between
+    /// bursts from one address pushed that address out of the table of
+    /// 64, and it came back full: answers towards it reached the shared
+    /// total. An address being spent is never pushed out now, so it is
+    /// held to its 256 a second and 64 at once.
+    #[test]
+    fn junk_addresses_between_bursts_do_not_lift_an_addresses_bound() {
+        let mut limit = DelayReqLimit::default();
+        let victim = Ipv4Addr::new(192, 0, 2, 7);
+        let mut identity = 1000u16;
+        let mut junk = 0u32;
+        let mut answered = 0;
+        // 40 cycles of 50 ms over 2 s: 64 requests from the victim's
+        // address (new identities), then 64 from new junk addresses.
+        for cycle in 0..40i64 {
+            let t0 = cycle * 50_000_000;
+            for k in 0..64i64 {
+                identity = identity.wrapping_add(1);
+                if limit.admit(limit_identity(identity), Some(victim), t0 + k * 10_000) {
+                    answered += 1;
+                }
+            }
+            for k in 0..64i64 {
+                junk += 1;
+                identity = identity.wrapping_add(1);
+                let address = Ipv4Addr::from(0x0a00_0000 | junk);
+                limit.admit(
+                    limit_identity(identity),
+                    Some(address),
+                    t0 + 1_000_000 + k * 10_000,
+                );
+            }
+        }
+        // 2 s at 256 a second, and 64 at once.
+        assert!(answered <= 2 * 256 + 64, "{answered}");
+        assert!(answered >= 2 * 256 - 64, "{answered}");
     }
 
     #[test]

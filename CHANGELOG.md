@@ -46,13 +46,17 @@ marked **Breaking**. From beta 1 see "What beta means" below.
     has 2 Delay_Reqs a second of its own beside the shared 1024, which
     needs no token of its address (so spoofing its address under other
     identities cannot starve it; at most 8 requesters are recorded for
-    one address), and its record is never pushed out by new requesters,
+    one address, its idle and not-established records giving way to a
+    new one), and its record is never pushed out by new requesters,
     only forgotten 64 s after its last answered request (refused
     requests do not count, so 64 s of refusals lose it). Before, requests each from a new
     spoofed address and identity drained the one shared total and every
     real follower went unanswered, and requests under a follower's
     identity from any address spent that follower's own bucket. At most
-    1536 a second are answered in all (1024 before). Beyond 256
+    1536 a second are answered in all (1024 before). The table of 64
+    addresses no longer pushes out an address whose bucket is being
+    spent, so requests from other addresses between bursts can no
+    longer lift one address past its 256 a second. Beyond 256
     established requesters, a new one is answered from the shared total
     alone.
   - Under ST 2059-2, the announce interval the master followed is timed
