@@ -409,7 +409,7 @@ jobs:
       - name: Run each target for 60 s
         working-directory: fuzz
         run: |
-          for target in rtp sdp sap ptp rtsp dns_wire dns_message pcm_decode; do
+          for target in rtp sdp sap ptp rtsp dns_wire dns_message pcm_decode am824_reader receiver; do
             mkdir -p "$RUNNER_TEMP/corpus/$target"
             cargo +nightly-2026-12-01 fuzz run "$target" "$RUNNER_TEMP/corpus/$target" "corpus/$target" -- -max_total_time=60
           done

@@ -15,6 +15,9 @@ headers); the build says so plainly when pkg-config finds an older one.
 Batch 1 of the encodings work (L20 and 32-bit float): see
 `paradiso-proto`'s `pcm` for the wire formats.
 
+Batch 2 of the encodings work: SMPTE ST 2110-31 (AM824, AES3), sent and
+received, each AES3 signal muted unless its channel status says PCM.
+
 **Breaking**, `paradiso-card-bridge` (on the sound cards' alpha track):
 `Silence::Rate` gains `card`, the rate the card runs at, and the
 test-support constructor `Silence::rate` takes it.
@@ -490,6 +493,33 @@ it does not. See "Fixed: the 44.1 kHz top octave" below.
   streams record 24-bit PCM as before.
 - `paradiso-cli`: `paradiso card` labels an F32 or L20 stream on its
   "Receiving ... onto inputs" line, as `discover` does.
+
+- `paradiso-proto` (additions only): `pcm::Encoding::Am824` (`AM824`,
+  SMPTE ST 2110-31; 4 bytes a subframe, payload type 121 by default, not
+  AES67; `pcm` neither decodes nor encodes it), `am824::Subframe` (the
+  word layout of ST 2110-31 5.4, no meanings), and SDP `a=ptime` for AM824
+  as ST 2110-31 Table 1 writes it. Behaviour: `Encoding::from_name("AM824")`
+  is now `Some`, so `Sdp::streams()` returns AM824 sections that were
+  left out before (dropped at beta.2); `pcm::decode_f32` and `encode_f32` give 0
+  samples for it.
+- `paradiso` (additions): `paradiso::am824`: `ChannelStatus` (AES3-2
+  channel status, with `crcc` and `parity_ok`), `Am824Writer`,
+  `Am824Reader` (fail-closed muting per AES3 signal: channel status,
+  validity and ST 337 preambles), `Am824Counts`, `StatusBoard`,
+  `StatusReader`, `PairState`, `PairReason`, `FallbackReason` and
+  `SequenceStatus`. `ReceiveCounts::am824` (its publication grows from
+  20 to 32 words), `Receiver::status_reader` and
+  `ReceiveSession::status_reader` (retired when the session ends or
+  stops), `Packetizer::packet_at` and `Packetizer::with_channel_status`.
+  `SendSession` sends AM824 at 44.1, 48 or 96 kHz, in 1 ms or 125 µs
+  packets, with an even channel count; anything else is a
+  `SendError::Format`.
+- `paradiso-cli`: `send --encoding AM824` (either case; payload type 121
+  unless `--payload-type` is given), `discover` labels `[AM824 n×AES3]`,
+  and `receive` shows each AES3 signal's state and channel status as they
+  change, a fallback as a warning, and the AES3 counts on its status
+  line.
+- Fuzzing: `am824_reader` and `receiver` targets.
 
 - `paradiso` (additions; the library is not frozen): receiving one stream
   sent on two to four legs (SMPTE ST 2022-7), in the library only; the

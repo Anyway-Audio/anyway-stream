@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use crate::am824::ChannelStatus;
 use crate::clock::{ClockModel, MediaClock};
 use crate::net::{self, local_now_ns};
 use crate::proto::pcm::Encoding;
@@ -92,6 +93,11 @@ pub fn frames_for_packet_time(sample_rate: u32, packet_time_us: u32) -> Option<u
 /// of 0 or more than 8 channels is refused as [`check_channels`] refuses
 /// it ([`SendError::Channels`]); more than 8 at another 1 ms or longer
 /// format is a [`SendError::Format`] that says shorter packets allow more.
+///
+/// AM824 (SMPTE ST 2110-31) is sent only as whole AES3 signals (an even
+/// channel count, 6.1), at 44.1, 48 or 96 kHz (5.5), in packets of 1 ms or
+/// 125 µs (Table 1's values that Paradiso sends); anything else is a
+/// [`SendError::Format`].
 pub fn check_format(
     sample_rate: u32,
     encoding: Encoding,
@@ -108,6 +114,25 @@ pub fn check_format(
         return Err(SendError::Channels);
     }
     let (shortest, one_ms, longest) = (6 * multiple, 48 * multiple, 192 * multiple);
+    if encoding == Encoding::Am824 {
+        if !matches!(sample_rate, 44_100 | 48_000 | 96_000) {
+            return Err(SendError::Format(format!(
+                "AM824 is not sent at {sample_rate} Hz: SMPTE ST 2110-31 carries 44100, 48000 \
+                 and 96000 Hz"
+            )));
+        }
+        if !channels.is_multiple_of(2) {
+            return Err(SendError::Format(format!(
+                "AM824 is sent as whole AES3 signals, two subframes each: {channels} is odd"
+            )));
+        }
+        if frames_per_packet != one_ms && frames_per_packet != shortest {
+            return Err(SendError::Format(format!(
+                "AM824 is sent in packets of 1 ms ({one_ms} frames) or 125 µs ({shortest} \
+                 frames) at {sample_rate} Hz, not {frames_per_packet} frames"
+            )));
+        }
+    }
     if frames_per_packet < shortest || frames_per_packet > longest {
         return Err(SendError::Format(format!(
             "a packet of {frames_per_packet} frames at {sample_rate} Hz is not sent: packet \
@@ -1619,13 +1644,17 @@ impl SendSession {
             }
         }
         let seed = local_now_ns() as u64 ^ stream.session_version;
-        let packetizer = Packetizer::new(
+        let mut packetizer = Packetizer::new(
             stream.payload_type,
             stream.encoding,
             config.channels as usize,
             seed as u32,
             (seed >> 32) as u16,
         );
+        if let Some(status) = ChannelStatus::professional_pcm(config.sample_rate) {
+            // AM824 only: linear PCM at the stream's rate (AES3-2).
+            packetizer = packetizer.with_channel_status(status);
+        }
         let frames = i64::from(config.frames_per_packet);
         let packet_ns = frames * 1_000_000_000 / i64::from(config.sample_rate);
         let packet_bytes = RTP_HEADER_LEN
@@ -2219,7 +2248,10 @@ impl SendSession {
         let late_ns = local_now_ns() - due;
 
         let first_frame = source.fill(frame, &self.model, &self.media, &mut self.samples);
-        let encoded = self.packetizer.packet_counted(
+        // The media frame count, not the timestamp, sets AM824's AES3
+        // block phase: it is continuous, and the same on both legs.
+        let encoded = self.packetizer.packet_at(
+            first_frame,
             self.media.timestamp(first_frame),
             &self.samples,
             &mut self.packet,

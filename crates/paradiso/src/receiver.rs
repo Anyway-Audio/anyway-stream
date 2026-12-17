@@ -27,6 +27,7 @@ use std::sync::Arc;
 use paradiso_proto::pcm::{self, Encoding};
 use paradiso_proto::rtp::{RtpError, RtpPacket};
 
+use crate::am824::{Am824Counts, Am824Reader, StatusBoard, StatusReader};
 use crate::ring::{self, RingReader, RingWriter, Snapshot};
 
 /// Consecutive packets too old to store before the stream is taken to have
@@ -206,6 +207,9 @@ pub struct ReceiveCounts {
     /// F32 streams only: samples that came subnormal, stored as 0.0 of the
     /// same sign. A duplicate's are not counted again.
     pub subnormal: u64,
+    /// AM824 streams only: what the AES3 reading counted
+    /// ([`crate::am824::Am824Reader`]); `None` for another encoding.
+    pub am824: Option<Am824Counts>,
 }
 
 impl ReceiveCounts {
@@ -218,7 +222,8 @@ impl ReceiveCounts {
     }
 
     fn words(&self) -> [u64; COUNT_WORDS] {
-        [
+        let mut words = [0; COUNT_WORDS];
+        words[..AM824_WORD].copy_from_slice(&[
             self.packets,
             self.lost,
             self.late,
@@ -239,7 +244,12 @@ impl ReceiveCounts {
             self.sender_away,
             self.non_finite,
             self.subnormal,
-        ]
+        ]);
+        if let Some(am824) = self.am824 {
+            words[AM824_WORD] = 1;
+            words[AM824_WORD + 1..].copy_from_slice(&am824.words());
+        }
+        words
     }
 
     fn from_words(w: [u64; COUNT_WORDS]) -> Self {
@@ -264,11 +274,14 @@ impl ReceiveCounts {
             sender_away: w[17],
             non_finite: w[18],
             subnormal: w[19],
+            am824: (w[AM824_WORD] != 0).then(|| Am824Counts::from_words(&w[AM824_WORD + 1..])),
         }
     }
 }
 
-const COUNT_WORDS: usize = 20;
+/// Where the AM824 words start: a flag, then [`Am824Counts`].
+const AM824_WORD: usize = 20;
+const COUNT_WORDS: usize = AM824_WORD + 1 + Am824Counts::WORDS;
 
 /// Reads a receiver's [`ReceiveCounts`] from any thread, without the
 /// receiver and without a lock: the receiver publishes them after each
@@ -485,6 +498,8 @@ pub struct Receiver {
     tracker: Tracker,
     counts: ReceiveCounts,
     published: Arc<Snapshot<COUNT_WORDS>>,
+    /// AM824 streams only: what reads AES3 in place of `pcm`.
+    am824: Option<Am824Reader>,
 }
 
 impl Receiver {
@@ -492,6 +507,12 @@ impl Receiver {
     /// up to a power of two, at least 64) and nothing counted.
     pub fn new(config: ReceiverConfig) -> Self {
         let (ring, _) = ring::ring(config.channels, config.capacity_frames);
+        let am824 = (config.encoding == Encoding::Am824).then(|| {
+            let channels = config.channels.clamp(1, u16::MAX as usize) as u16;
+            Am824Reader::new(channels, Arc::new(StatusBoard::new(channels)))
+        });
+        let mut counts = ReceiveCounts::default();
+        counts.am824 = am824.as_ref().map(Am824Reader::counts);
         Receiver {
             config,
             ring,
@@ -508,9 +529,18 @@ impl Receiver {
             stats: ReceiverStats::default(),
             scratch: Vec::new(),
             tracker: Tracker::new(),
-            counts: ReceiveCounts::default(),
-            published: Arc::new(Snapshot::new([0; COUNT_WORDS])),
+            published: Arc::new(Snapshot::new(counts.words())),
+            counts,
+            am824,
         }
+    }
+
+    /// AM824 streams only: a reader of each AES3 signal's channel status
+    /// and mute state, for any thread. `None` for another encoding.
+    pub fn status_reader(&self) -> Option<StatusReader> {
+        self.am824
+            .as_ref()
+            .map(|reader| StatusReader::new(reader.board().clone()))
     }
 
     /// What has arrived, counted exactly (see [`ReceiveCounts`]).
@@ -688,6 +718,9 @@ impl Receiver {
         if arrival == Arrival::Restart {
             self.ring.note_restart();
             self.restart_unstored = true;
+            if let Some(am824) = &mut self.am824 {
+                am824.reset();
+            }
         }
 
         // Arrival statistics.
@@ -747,6 +780,20 @@ impl Receiver {
         }
 
         self.scratch.resize(frames * self.config.channels, 0.0);
+        if let Some(am824) = &mut self.am824 {
+            // AES3 decides what is audio: muted samples come as silence.
+            if arrival == Arrival::OldStream {
+                // Not the stream being followed: it must not move or
+                // re-time the reading, whatever its timestamp, and is
+                // stored as silence (the mute in force is not its own).
+                am824.read_stale(packet.payload, &mut self.scratch);
+            } else {
+                am824.read(timestamp, packet.payload, &mut self.scratch);
+            }
+            self.counts.am824 = Some(am824.counts());
+            self.ring.put(timestamp, &self.scratch);
+            return Ok(Some(timestamp));
+        }
         let decoded =
             pcm::decode_f32_counted(self.config.encoding, packet.payload, &mut self.scratch);
         // Each sample that came is counted once: not again for a
@@ -802,9 +849,11 @@ impl Receiver {
     /// [`crate::delivery::SilenceCause::SenderRestart`].
     pub fn reset(&mut self) {
         self.counts.resets += 1;
-        self.published.write(self.counts.words());
         self.ring.note_restart();
+        // Published after forgetting: an AM824 stream's signals are
+        // waiting again.
         self.forget();
+        self.published.write(self.counts.words());
     }
 
     /// A cause noticed within [`SLEEP_GAP_WITHIN_NS`] after a return was
@@ -830,6 +879,10 @@ impl Receiver {
     }
 
     fn forget(&mut self) {
+        if let Some(am824) = &mut self.am824 {
+            am824.reset();
+            self.counts.am824 = Some(am824.counts());
+        }
         self.ring.reset();
         self.tracker.forget();
         self.next_sequence = None;
@@ -954,10 +1007,13 @@ mod tests {
         assert_eq!(r.counts(), c);
     }
 
-    /// Receiving L16, L24, L20 and F32 (with NaN and subnormal samples in
-    /// every packet) allocates nothing once the first packet has been
-    /// taken, with a counts reader polling on another thread all along.
-    /// (The count is per thread: the receiving thread is the one measured.)
+    /// Receiving L16, L24, L20, F32 (with NaN and subnormal samples in
+    /// every packet) and AM824 allocates nothing once the first packet has
+    /// been taken, with a counts reader polling on another thread all
+    /// along. (The count is per thread: the receiving thread is the one
+    /// measured.) For AM824 a status reader polls too, and every status
+    /// reader is dropped mid-stream, one of them on the receiving thread:
+    /// the board is the receiver's, so nothing is freed there.
     #[test]
     fn receiving_every_encoding_allocates_nothing() {
         use crate::send_session::tests::counting::{COUNTING, EVENTS};
@@ -968,22 +1024,28 @@ mod tests {
             (Encoding::L24, 97),
             (Encoding::L20, 120),
             (Encoding::F32, 122),
+            (Encoding::Am824, 121),
         ] {
+            // AM824 is sent as whole AES3 signals: two of them here.
+            let channels = if encoding == Encoding::Am824 { 4 } else { 3 };
             let mut r = Receiver::new(ReceiverConfig {
                 payload_type: pt,
                 encoding,
-                channels: 3,
+                channels,
                 sample_rate: 48_000,
                 capacity_frames: 4096,
             });
-            let mut packetizer = Packetizer::new(pt, encoding, 3, 0x77, 10);
-            let mut audio = vec![0.25f32; FRAMES * 3];
+            let mut packetizer = Packetizer::new(pt, encoding, channels, 0x77, 10);
+            let mut audio = vec![0.25f32; FRAMES * channels];
             audio[0] = f32::NAN;
             audio[1] = f32::from_bits(1);
             let mut packet = Vec::with_capacity(12 + 4 * audio.len());
             packetizer.packet(0, &audio, &mut packet);
             r.push(&packet, 0, None).unwrap();
             let reader = r.counts_reader();
+            let status = r.status_reader();
+            assert_eq!(status.is_some(), encoding == Encoding::Am824);
+            let mut held = status.clone();
             let stop = Arc::new(AtomicBool::new(false));
             let started = Arc::new(AtomicBool::new(false));
             let poller = {
@@ -993,6 +1055,18 @@ mod tests {
                     let mut reads = 0u64;
                     loop {
                         let _ = reader.try_read();
+                        if let Some(status) = &status {
+                            for k in 0..status.sequences() {
+                                let _ = status.try_read(k);
+                            }
+                            for k in 0..status.pairs() {
+                                let _ = status.pair(k);
+                            }
+                            // Dropped mid-stream, on this thread.
+                            if reads == 10_000 {
+                                break;
+                            }
+                        }
                         reads += 1;
                         started.store(true, Ordering::Release);
                         if stop.load(Ordering::Relaxed) {
@@ -1010,6 +1084,11 @@ mod tests {
             let before = EVENTS.with(Cell::get);
             COUNTING.with(|c| c.set(true));
             for n in 1..2_000u32 {
+                if n == 1_000 {
+                    // The last status reader dropped on the receiving
+                    // thread: a count goes down, nothing is freed.
+                    held = None;
+                }
                 // Sent raw (no flush), as another implementation might.
                 packetizer.packet(n * FRAMES as u32, &audio, &mut packet);
                 if encoding == Encoding::F32 {
@@ -1030,7 +1109,197 @@ mod tests {
             assert_eq!(counts.packets, 2_000, "{encoding:?}");
             let spoiled = if encoding == Encoding::F32 { 1_999 } else { 0 };
             assert_eq!((counts.non_finite, counts.subnormal), (spoiled, spoiled));
+            assert!(held.is_none());
+            if encoding == Encoding::Am824 {
+                // Two signals, both playing: what was sent is heard.
+                let am824 = counts.am824.expect("AM824 counts");
+                assert!(am824.blocks > 0, "{am824:?}");
+                assert_eq!(
+                    (am824.muted_pairs, am824.parity_errors, am824.fallbacks),
+                    (0, 0, 0),
+                    "{am824:?}"
+                );
+            } else {
+                assert!(counts.am824.is_none());
+            }
         }
+    }
+
+    /// An AM824 stream from the packetizer: muted until both sequences of
+    /// each signal have shown a good PCM block, then L24 bit for bit; the
+    /// AES3 counts are published with the rest; after a reset every
+    /// signal waits again.
+    #[test]
+    fn an_am824_stream_plays_once_its_channel_status_is_read() {
+        use crate::am824::PairReason;
+        let mut r = Receiver::new(ReceiverConfig {
+            payload_type: 121,
+            encoding: Encoding::Am824,
+            channels: 2,
+            sample_rate: 48_000,
+            capacity_frames: 4096,
+        });
+        let status = r.status_reader().expect("AM824");
+        assert_eq!((status.sequences(), status.pairs()), (2, 1));
+        assert_eq!(status.pair(0).reason, PairReason::Waiting);
+        let counts = r.counts_reader();
+        assert_eq!(counts.read().am824.map(|c| c.muted_pairs), Some(1));
+        let mut packetizer = Packetizer::new(121, Encoding::Am824, 2, 0x77, 10);
+        let audio: Vec<f32> = (0..FRAMES * 2)
+            .map(|i| (i as f32 - 40.0) / 8_388_608.0)
+            .collect();
+        let mut packet = Vec::new();
+        for n in 0..20u32 {
+            packetizer.packet(n * FRAMES as u32, &audio, &mut packet);
+            r.push(&packet, i64::from(n) * 1_000_000, None).unwrap();
+        }
+        assert_eq!(status.pair(0).reason, PairReason::Audio);
+        assert!(status.read(0).expect("a block").valid());
+        let am824 = counts.read().am824.expect("AM824 counts");
+        assert_eq!(counts.read(), r.counts());
+        assert_eq!((am824.muted_pairs, am824.fallbacks), (0, 0), "{am824:?}");
+        assert!(am824.blocks >= 8, "{am824:?}");
+        // The first block starts at frame 0: by the end of the second
+        // packet's block it plays, and the last packet is exact.
+        let mut out = vec![9f32; FRAMES * 2];
+        r.reader().read(19 * FRAMES as u32, &mut out);
+        assert_eq!(out, audio);
+        r.reset();
+        assert_eq!(status.pair(0).reason, PairReason::Waiting);
+        let after = counts.read().am824.expect("AM824 counts");
+        assert_eq!((after.muted_pairs, after.blocks), (1, am824.blocks));
+        assert!(!status.is_retired());
+    }
+
+    /// C-1: a sender restarts (same SSRC) to lower timestamps; a
+    /// straggler of the old stream, ahead of the new one, then arrives; the
+    /// new stream carries ST 337 data. The straggler must not re-time the
+    /// AES3 reading: none of the new stream reaches the ring as PCM, and no
+    /// fallback is counted.
+    #[test]
+    fn an_am824_old_stream_straggler_lets_no_data_through() {
+        use paradiso_proto::am824::Subframe;
+        let mut r = Receiver::new(ReceiverConfig::new(121, Encoding::Am824, 2, 48_000, 4096));
+        let audio = vec![0.5f32; FRAMES * 2];
+        let mut packet = Vec::new();
+        let mut old = Packetizer::new(121, Encoding::Am824, 2, 0x77, 1_000);
+        let mut straggler = Vec::new();
+        for n in 0..31i64 {
+            let frame = 100_000 + n * FRAMES as i64;
+            let _ = old.packet_at(frame, frame as u32, &audio, &mut packet);
+            if n == 30 {
+                straggler = packet.clone();
+            } else {
+                r.push(&packet, n * 1_000_000, None).unwrap();
+            }
+        }
+        assert_eq!(
+            r.counts().am824.unwrap().muted_pairs,
+            0,
+            "the old stream plays"
+        );
+        // The same sender, restarted: lower timestamps, ST 337 frame-mode
+        // bursts at frame 10 of every block.
+        let mut new = Packetizer::new(121, Encoding::Am824, 2, 0x77, 5_000);
+        let set = |word: &mut [u8], data: u32| {
+            let mut w = Subframe::from_bytes(word.try_into().unwrap());
+            w.data = data;
+            w.parity = (data.count_ones()
+                + u32::from(w.validity)
+                + u32::from(w.user)
+                + u32::from(w.channel_status))
+                % 2
+                == 1;
+            word.copy_from_slice(&w.to_bytes());
+        };
+        let start = 99_000i64;
+        let packets = 40i64;
+        for n in 0..packets {
+            let frame = start + n * FRAMES as i64;
+            let _ = new.packet_at(frame, frame as u32, &audio, &mut packet);
+            for f in 0..FRAMES {
+                let word = |s: usize| 12 + (f * 2 + s) * 4;
+                match (frame + f as i64).rem_euclid(192) {
+                    10 => {
+                        set(&mut packet[word(0)..word(0) + 4], 0x96_f872);
+                        set(&mut packet[word(1)..word(1) + 4], 0xa5_4e1f);
+                    }
+                    11 => {
+                        set(&mut packet[word(0)..word(0) + 4], 2 << 13 | 0x1f);
+                        set(&mut packet[word(1)..word(1) + 4], 0x400);
+                    }
+                    _ => {}
+                }
+            }
+            r.push(&packet, (40 + n) * 1_000_000, None).unwrap();
+            if n == 0 {
+                assert_eq!(r.counts().sequence_restarts, 1);
+                // The old stream's straggler, ahead of the new stream.
+                r.push(&straggler, (40 + n) * 1_000_000, None).unwrap();
+                assert_eq!(r.counts().old_stream, 1);
+            }
+        }
+        let mut heard = vec![9f32; packets as usize * FRAMES * 2];
+        r.reader().read(start as u32, &mut heard);
+        assert!(heard.iter().all(|s| *s == 0.0), "data reached the ring");
+        let am824 = r.counts().am824.unwrap();
+        assert_eq!(am824.fallbacks, 0, "{am824:?}");
+        assert!(am824.st337_bursts > 0, "{am824:?}");
+    }
+
+    /// A straggler of the old stream arrives while the restarted stream
+    /// already plays PCM: it is stored as exact +0.0, never decoded, as
+    /// the mute in force is the new stream's.
+    #[test]
+    fn an_am824_old_stream_straggler_is_stored_as_silence() {
+        use crate::am824::PairReason;
+        let mut r = Receiver::new(ReceiverConfig::new(121, Encoding::Am824, 2, 48_000, 4096));
+        let audio = vec![0.5f32; FRAMES * 2];
+        let mut packet = Vec::new();
+        let mut old = Packetizer::new(121, Encoding::Am824, 2, 0x77, 1_000);
+        let mut straggler = Vec::new();
+        for n in 0..21i64 {
+            let frame = 100_000 + n * FRAMES as i64;
+            let _ = old.packet_at(frame, frame as u32, &audio, &mut packet);
+            if n == 20 {
+                straggler = packet.clone();
+            } else {
+                r.push(&packet, n * 1_000_000, None).unwrap();
+            }
+        }
+        // Restarted to lower timestamps, and playing again.
+        let mut new = Packetizer::new(121, Encoding::Am824, 2, 0x77, 5_000);
+        for n in 0..20i64 {
+            let frame = 98_000 + n * FRAMES as i64;
+            let _ = new.packet_at(frame, frame as u32, &audio, &mut packet);
+            r.push(&packet, (30 + n) * 1_000_000, None).unwrap();
+        }
+        let status = r.status_reader().unwrap();
+        assert_eq!(status.pair(0).reason, PairReason::Audio);
+        let before = r.counts().am824;
+        let at = r
+            .push(&straggler, 60_000_000, None)
+            .unwrap()
+            .expect("stored");
+        assert_eq!(r.counts().old_stream, 1);
+        let mut stored = vec![9f32; FRAMES * 2];
+        r.reader().read(at, &mut stored);
+        assert!(stored.iter().all(|s| s.to_bits() == 0), "{stored:?}");
+        assert_eq!(r.counts().am824, before, "nothing counted");
+        assert_eq!(status.pair(0).reason, PairReason::Audio);
+    }
+
+    #[test]
+    fn other_encodings_have_no_aes3_state() {
+        let r = Receiver::new(ReceiverConfig {
+            payload_type: 97,
+            encoding: Encoding::L24,
+            channels: 2,
+            sample_rate: 48_000,
+            capacity_frames: 4096,
+        });
+        assert!(r.status_reader().is_none());
+        assert!(r.counts().am824.is_none());
     }
 
     /// A straggler from before a restart that arrives twice: stored both

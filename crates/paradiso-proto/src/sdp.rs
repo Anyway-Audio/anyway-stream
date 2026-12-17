@@ -723,8 +723,25 @@ impl StreamInfo {
     }
 
     /// Writes the packet time in milliseconds as `a=ptime:` gives it: "1",
-    /// or "0.25", with no trailing zeros.
+    /// or "0.25", with no trailing zeros. For AM824, a packet time in SMPTE
+    /// ST 2110-31 Table 1 is written as that table writes it ("1.09" for
+    /// 48 frames at 44.1 kHz, "0.12" for 6 frames at 48 kHz), which reads
+    /// back to the same frames.
     fn write_ptime(&self, out: &mut dyn fmt::Write) -> fmt::Result {
+        if self.encoding == Encoding::Am824 {
+            let table_1 = match (self.sample_rate, self.frames_per_packet) {
+                (48_000, 48) | (96_000, 96) => Some("1"),
+                (48_000, 6) | (96_000, 12) => Some("0.12"),
+                (48_000, 4) | (96_000, 8) => Some("0.08"),
+                (44_100, 48) => Some("1.09"),
+                (44_100, 6) => Some("0.14"),
+                (44_100, 4) => Some("0.09"),
+                _ => None,
+            };
+            if let Some(text) = table_1 {
+                return out.write_str(text);
+            }
+        }
         let us = self.packet_time_us();
         if us.is_multiple_of(1000) {
             return write!(out, "{}", us / 1000);
@@ -1952,6 +1969,78 @@ mod tests {
             assert_eq!(back[0].channels, stream.channels);
         }
         assert!(streams[2].to_sdp().contains(" x.paradiso-F32/48000/7\r\n"));
+    }
+
+    /// AM824 sections are read in any case, and written with the packet
+    /// times of SMPTE ST 2110-31 Table 1 ("1.09", "0.12", ...), which read
+    /// back to the same frames; another packet time is written as for any
+    /// other encoding.
+    #[test]
+    fn am824_sections_are_read_and_written_with_table_1_packet_times() {
+        let text = "v=0\no=- 7 1 IN IP4 192.0.2.1\ns=AES3\nc=IN IP4 239.69.0.1/32\nt=0 0\n\
+                    m=audio 5004 RTP/AVP 121\na=rtpmap:121 AM824/48000/6\na=ptime:1\n\
+                    m=audio 5006 RTP/AVP 121\na=rtpmap:121 am824/44100/2\na=ptime:1.09\n\
+                    m=audio 5008 RTP/AVP 121\na=rtpmap:121 Am824/96000/30\na=ptime:0.12\n\
+                    m=audio 5010 RTP/AVP 121\na=rtpmap:121 AM824/44100/60\na=ptime:0.14\n\
+                    m=audio 5012 RTP/AVP 121\na=rtpmap:121 AM824/48000/90\na=ptime:0.08\n";
+        let sdp = Sdp::parse(text).unwrap();
+        assert!(sdp.left_out().is_empty(), "{:?}", sdp.left_out());
+        let read: Vec<(Encoding, u32, u16, u32)> = sdp
+            .streams()
+            .iter()
+            .map(|s| (s.encoding, s.sample_rate, s.channels, s.frames_per_packet))
+            .collect();
+        assert_eq!(
+            read,
+            [
+                (Encoding::Am824, 48_000, 6, 48),
+                (Encoding::Am824, 44_100, 2, 48),
+                (Encoding::Am824, 96_000, 30, 12),
+                (Encoding::Am824, 44_100, 60, 6),
+                (Encoding::Am824, 48_000, 90, 4),
+            ]
+        );
+
+        let mut s = sdp.streams().remove(0);
+        for (rate, frames, ptime) in [
+            (48_000, 48, "1"),
+            (48_000, 6, "0.12"),
+            (48_000, 4, "0.08"),
+            (96_000, 96, "1"),
+            (96_000, 12, "0.12"),
+            (96_000, 8, "0.08"),
+            (44_100, 48, "1.09"),
+            (44_100, 6, "0.14"),
+            (44_100, 4, "0.09"),
+            // Outside Table 1: written as for any encoding.
+            (48_000, 12, "0.25"),
+            (192_000, 192, "1"),
+            (44_100, 441, "10"),
+        ] {
+            s.sample_rate = rate;
+            s.frames_per_packet = frames;
+            assert_eq!(s.ptime(), ptime, "{rate} Hz, {frames} frames");
+            let written = s.to_sdp();
+            assert!(
+                written.contains(&format!("a=rtpmap:121 AM824/{rate}/6\r\n")),
+                "{written}"
+            );
+            assert!(
+                written.contains(&format!("a=ptime:{ptime}\r\n")),
+                "{written}"
+            );
+            let back = Sdp::parse(&written).unwrap().streams().remove(0);
+            assert_eq!(back.encoding, Encoding::Am824);
+            assert_eq!(back.frames_per_packet, frames, "{rate} Hz, {ptime}");
+        }
+
+        // The same packet times for L24 keep their exact text.
+        s.encoding = Encoding::L24;
+        for (rate, frames, ptime) in [(48_000, 6, "0.125"), (44_100, 48, "1.088")] {
+            s.sample_rate = rate;
+            s.frames_per_packet = frames;
+            assert_eq!(s.ptime(), ptime);
+        }
     }
 
     fn description(media_line: &str, extra: &str) -> String {

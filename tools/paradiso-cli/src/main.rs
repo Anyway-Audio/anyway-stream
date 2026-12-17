@@ -27,6 +27,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
+use paradiso::am824::{Am824Counts, FallbackReason, PairReason, PairState, SequenceStatus};
 use paradiso::anchor::ReceiveEvent;
 use paradiso::browse::{Browser, Lookup, SessionKey, StreamEvent, Via};
 use paradiso::capture::{CaptureSource, DEFAULT_CAPTURE_DELAY_MS};
@@ -305,15 +306,17 @@ enum Command {
         /// on loopback only, not against hardware
         #[arg(long, default_value_t = 48_000)]
         rate: u32,
-        /// Sample encoding: L16, L24, L20 or F32 (either case). L20 is RFC
-        /// 3190, not AES67: AES67 and ST 2110-30 receivers may refuse it.
-        /// F32 is Paradiso's 32-bit float (`x.paradiso-F32`), Paradiso to
-        /// Paradiso only; other makers' gear will refuse it. Each has its
-        /// own payload type unless --payload-type is given
-        #[arg(long, default_value = "L24", value_parser = ["L16", "L24", "L20", "F32", "l16", "l24", "l20", "f32", "x.paradiso-F32"])]
+        /// Sample encoding: L16, L24, L20, AM824 or F32 (either case). L20
+        /// is RFC 3190, not AES67: AES67 and ST 2110-30 receivers may
+        /// refuse it. AM824 is ST 2110-31 (AES3): whole AES3 signals (an
+        /// even --channels), at 44.1, 48 or 96 kHz, in 1 ms or 125 µs
+        /// packets. F32 is Paradiso's 32-bit float (`x.paradiso-F32`),
+        /// Paradiso to Paradiso only; other makers' gear will refuse it.
+        /// Each has its own payload type unless --payload-type is given
+        #[arg(long, default_value = "L24", value_parser = ["L16", "L24", "L20", "AM824", "F32", "l16", "l24", "l20", "am824", "f32", "x.paradiso-F32"])]
         encoding: String,
         /// RTP payload type, 96 to 127 (default: 97 for L16 and L24, 120
-        /// for L20, 122 for F32)
+        /// for L20, 121 for AM824, 122 for F32)
         #[arg(long, value_name = "PT", value_parser = clap::value_parser!(u8).range(96..=127))]
         payload_type: Option<u8>,
         /// Packet time as AES67 names it, in µs: 125, 250, 333, 1000 or
@@ -1161,7 +1164,7 @@ fn discovery_line(event: &StreamEvent) -> String {
             from,
             via: Via::Sap,
             ..
-        } => format!("+ {stream}  from {from}{}", encoding_label(stream.encoding)),
+        } => format!("+ {stream}  from {from}{}", encoding_label(stream)),
         StreamEvent::Found {
             stream,
             from,
@@ -1170,7 +1173,7 @@ fn discovery_line(event: &StreamEvent) -> String {
         } => format!(
             "+ {stream}  from {from} (RAVENNA session \"{}\"){}",
             shown(session),
-            encoding_label(stream.encoding)
+            encoding_label(stream)
         ),
         StreamEvent::Lost {
             name,
@@ -2034,6 +2037,8 @@ fn receive(
     let mut last_gaps = 0u64;
     let mut last_faded = 0u64;
     let mut last_raises = 0u64;
+    // An AM824 stream's AES3 signals: each said as it changes.
+    let mut am824 = session.status_reader().map(Am824Display::new);
     let mut quiet = Quiet::default();
     let mut offset_advice = OffsetAdvice::default();
     let mut interface_away = false;
@@ -2389,9 +2394,15 @@ fn receive(
             let now_totals = totals(&player);
             let delivered = delivery_report::interval_text(&last_totals, &now_totals, played_rate);
             let float = float_status(counts.non_finite, counts.subnormal);
+            let aes3 = am824_status(counts.am824.as_ref());
+            if let Some(display) = &mut am824 {
+                for line in display.changes() {
+                    eprintln!("{line}");
+                }
+            }
             println!(
                 "{timed} | {} pkt/s  lost {}  late {}  reordered {} | arrival jitter {:.3} ms | \
-                 transit {transit} | gaps {:.1} ms | peak {level}{card}{others}{fades}{recording}{float}{delivered}",
+                 transit {transit} | gaps {:.1} ms | peak {level}{card}{others}{fades}{recording}{float}{aes3}{delivered}",
                 stats.packets - last.packets,
                 stats.lost,
                 stats.too_late,
@@ -2474,6 +2485,18 @@ fn receive(
         for line in rate_match::closing(watch) {
             eprintln!("{line}");
         }
+    }
+    if let Some(c) = &counts.am824 {
+        eprintln!(
+            "AES3: {} blocks, {} data frames, {} ST 337 bursts ({} unconfirmed matches), {} \
+             fallbacks;{}.",
+            c.blocks,
+            c.data_frames,
+            c.st337_bursts,
+            c.st337_unconfirmed,
+            c.fallbacks,
+            am824_status(Some(c)).trim_start_matches(" | AES3:")
+        );
     }
     if let Some(wav) = wav {
         wav.finish()?;
@@ -2661,7 +2684,7 @@ fn send_format(
     channels: u16,
 ) -> std::result::Result<SendFormat, String> {
     let encoding =
-        cli_encoding(encoding).ok_or(format!("{encoding:?} is not L16, L24, L20 or F32"))?;
+        cli_encoding(encoding).ok_or(format!("{encoding:?} is not L16, L24, L20, AM824 or F32"))?;
     if !send_session::SEND_RATES.contains(&rate) {
         return Err(format!(
             "--rate {rate}: the rates sent are 44100, 48000, 88200, 96000, 176400 and 192000"
@@ -2689,8 +2712,9 @@ fn record_format(asked: Option<&str>, encoding: Encoding) -> wav::WavFormat {
     }
 }
 
-/// The encoding `--encoding` names: L16, L24, L20 or F32 (Paradiso's
-/// `x.paradiso-F32`, which is also taken by that name), in either case.
+/// The encoding `--encoding` names: L16, L24, L20, AM824 or F32
+/// (Paradiso's `x.paradiso-F32`, which is also taken by that name), in
+/// either case.
 fn cli_encoding(name: &str) -> Option<Encoding> {
     if name.eq_ignore_ascii_case("F32") {
         return Some(Encoding::F32);
@@ -2710,17 +2734,199 @@ fn encoding_note(encoding: Encoding) -> Option<&'static str> {
         Encoding::L20 => {
             Some("L20 is RFC 3190, not AES67: AES67 and ST 2110-30 receivers may refuse it")
         }
+        Encoding::Am824 => Some(
+            "AM824 is SMPTE ST 2110-31 (AES3), not AES67: ST 2110-31 receivers take it, \
+             AES67 and ST 2110-30 ones may refuse it. Each AES3 signal plays only while its \
+             channel status says linear PCM",
+        ),
         _ => None,
     }
 }
 
 /// The label `discover` puts after a stream of an encoding that is not one
-/// of AES67's.
-fn encoding_label(encoding: Encoding) -> &'static str {
-    match encoding {
-        Encoding::F32 => "  [F32 (Paradiso only)]",
-        Encoding::L20 => "  [L20 (not AES67)]",
-        _ => "",
+/// of AES67's: for AM824, how many AES3 signals it carries.
+fn encoding_label(stream: &StreamInfo) -> String {
+    match stream.encoding {
+        Encoding::F32 => "  [F32 (Paradiso only)]".to_string(),
+        Encoding::L20 => "  [L20 (not AES67)]".to_string(),
+        Encoding::Am824 => match stream.channels {
+            n if n % 2 == 1 => format!("  [AM824 {}×AES3 + 1 unpaired subframe]", n / 2),
+            n => format!("  [AM824 {}×AES3]", n / 2),
+        },
+        _ => String::new(),
+    }
+}
+
+/// What a status line adds for an AM824 stream: how many AES3 signals are
+/// muted, and the validity (V), parity (P), misalignment and CRCC counts.
+/// Nothing for another encoding.
+fn am824_status(am824: Option<&Am824Counts>) -> String {
+    match am824 {
+        None => String::new(),
+        Some(c) => format!(
+            " | AES3: {} muted, V {}, P {}, misaligned {} blocks {} packets, CRC errors {}",
+            c.muted_pairs,
+            c.invalid_samples,
+            c.parity_errors,
+            c.block_misaligned,
+            c.frame_misaligned,
+            c.crc_errors
+        ),
+    }
+}
+
+/// Why an AES3 signal plays or not, in words.
+fn pair_reason_words(state: &PairState) -> String {
+    let words = match state.reason {
+        PairReason::Audio => "playing".to_string(),
+        PairReason::Waiting => "muted: waiting for channel status".to_string(),
+        PairReason::NonAudio => "muted: data (non-audio)".to_string(),
+        PairReason::NonAudioUnverified => {
+            "muted: data (non-audio, in a block not yet verified)".to_string()
+        }
+        PairReason::NonAudioValidity => "muted: data (validity bits)".to_string(),
+        PairReason::St337 => "muted: ST 337 data".to_string(),
+        PairReason::PartnerCarriesData => format!(
+            "muted: data in subframe {}{}",
+            state.data_sequence.map_or(1, |s| s + 1),
+            if state.subframe_mode {
+                " (subframe mode)"
+            } else {
+                ""
+            }
+        ),
+        PairReason::Fallback(reason) => format!(
+            "playing without channel status: {}",
+            match reason {
+                FallbackReason::NoBlockStart => "no block start seen",
+                FallbackReason::BlocksMisaligned => "every block misaligned",
+                FallbackReason::BlocksIncomplete => "every block cut by lost packets",
+                FallbackReason::CrcFailing => "blocks' CRCC failing",
+                FallbackReason::BlocksUnusable => "no block could be trusted",
+                _ => "no usable block",
+            }
+        ),
+        _ => "muted".to_string(),
+    };
+    if state.unconfirmed_st337 {
+        format!("{words} (an unconfirmed ST 337 match)")
+    } else {
+        words
+    }
+}
+
+/// A subframe sequence's last channel-status block, in words: the
+/// professional meanings (AES3-2 5.5.0, 5.5.4, 5.5.11); a consumer block
+/// (IEC 60958-3) is not interpreted past its audio bit.
+fn block_words(block: Option<&SequenceStatus>) -> String {
+    let Some(block) = block else {
+        return "no block yet".to_string();
+    };
+    let status = &block.status;
+    let kind = if status.non_audio() {
+        "non-audio"
+    } else {
+        "audio"
+    };
+    if !status.professional() {
+        return format!("consumer, {kind}");
+    }
+    let rate = match status.sample_rate() {
+        Some(rate) => format!("{} kHz", rate as f64 / 1000.0),
+        None => "rate not stated".to_string(),
+    };
+    let crc = match block.crc_ok {
+        Some(false) => "CRC failed",
+        _ => "CRC ok",
+    };
+    format!("professional, {kind}, {rate}, {crc}")
+}
+
+/// The line `receive` prints for AES3 signal `pair` (from 0) of an AM824
+/// stream of `channels` subframes when its state or channel status
+/// changes; a fallback is a warning.
+fn pair_line(
+    pair: usize,
+    channels: usize,
+    state: &PairState,
+    first: Option<&SequenceStatus>,
+    second: Option<&SequenceStatus>,
+) -> String {
+    let warning = if matches!(state.reason, PairReason::Fallback(_)) {
+        "warning: "
+    } else {
+        ""
+    };
+    let (a, b) = (2 * pair + 1, 2 * pair + 2);
+    if b > channels {
+        return format!(
+            "{warning}AES3 {} (channel {a}, unpaired): {} | {}",
+            pair + 1,
+            pair_reason_words(state),
+            block_words(first)
+        );
+    }
+    format!(
+        "{warning}AES3 {} (channels {a}-{b}): {} | subframe 1: {}; subframe 2: {}",
+        pair + 1,
+        pair_reason_words(state),
+        block_words(first),
+        block_words(second)
+    )
+}
+
+/// What was said of an AES3 signal: its state, and each subframe's last
+/// block and CRCC result.
+type Shown = (
+    PairState,
+    [Option<(paradiso::am824::ChannelStatus, Option<bool>)>; 2],
+);
+
+/// What `receive` last said of each AES3 signal of an AM824 stream, to
+/// say it again only when it changes.
+struct Am824Display {
+    reader: paradiso::am824::StatusReader,
+    shown: Vec<Option<Shown>>,
+}
+
+impl Am824Display {
+    fn new(reader: paradiso::am824::StatusReader) -> Self {
+        let pairs = reader.pairs();
+        Am824Display {
+            reader,
+            shown: vec![None; pairs],
+        }
+    }
+
+    /// The lines for the signals whose state or channel status changed
+    /// since last asked. A retired reader (the session ended) says
+    /// nothing more.
+    fn changes(&mut self) -> Vec<String> {
+        let mut lines = Vec::new();
+        if self.reader.is_retired() {
+            return lines;
+        }
+        let channels = self.reader.sequences();
+        for pair in 0..self.reader.pairs() {
+            let mut state = self.reader.pair(pair);
+            let blocks = [2 * pair, 2 * pair + 1]
+                .map(|k| (k < channels).then(|| self.reader.read(k)).flatten());
+            let key = blocks.map(|b| b.map(|b| (b.status, b.crc_ok)));
+            // The frame it changed at is not shown, so not compared.
+            state.changed_at = 0;
+            if self.shown[pair] == Some((state, key)) {
+                continue;
+            }
+            self.shown[pair] = Some((state, key));
+            lines.push(pair_line(
+                pair,
+                channels,
+                &state,
+                blocks[0].as_ref(),
+                blocks[1].as_ref(),
+            ));
+        }
+        lines
     }
 }
 
@@ -4769,7 +4975,26 @@ mod tests {
         ] {
             assert_eq!(cli_encoding(name), Some(encoding), "{name}");
         }
-        assert_eq!(cli_encoding("AM824"), None);
+        assert_eq!(cli_encoding("AM824"), Some(Encoding::Am824));
+        assert_eq!(cli_encoding("am824"), Some(Encoding::Am824));
+        // AM824: whole AES3 signals, up to 6 subframes at 48 kHz in 1 ms
+        // (the card paths' rule), 1 ms or 125 µs only.
+        assert_eq!(
+            send_format(48_000, "AM824", 1000, 6).unwrap().encoding,
+            Encoding::Am824
+        );
+        assert!(send_format(48_000, "AM824", 1000, 8)
+            .unwrap_err()
+            .contains("1536 bytes"));
+        assert!(send_format(48_000, "AM824", 1000, 3)
+            .unwrap_err()
+            .contains("odd"));
+        assert!(send_format(48_000, "AM824", 250, 2)
+            .unwrap_err()
+            .contains("125 µs"));
+        assert!(send_format(192_000, "AM824", 1000, 2)
+            .unwrap_err()
+            .contains("192000 Hz"));
         assert_eq!(
             format(48_000, "F32", 1000, 7).unwrap().encoding,
             Encoding::F32
@@ -4783,14 +5008,21 @@ mod tests {
         assert!(refused.contains("1536 bytes"), "{refused}");
         // A card or an input: float up to 7 channels at 48 kHz in 1 ms.
         assert!(send_format(48_000, "F32", 1000, 7).is_ok());
-        for name in ["L20", "F32", "l20", "f32", "x.paradiso-F32"] {
+        for name in [
+            "L20",
+            "F32",
+            "l20",
+            "f32",
+            "x.paradiso-F32",
+            "AM824",
+            "am824",
+        ] {
             let cli = Cli::try_parse_from(["paradiso", "send", "--encoding", name]).unwrap();
             let Command::Send { encoding, .. } = cli.command else {
                 panic!("not send");
             };
             assert_eq!(encoding, name);
         }
-        assert!(Cli::try_parse_from(["paradiso", "send", "--encoding", "AM824"]).is_err());
         assert!(Cli::try_parse_from(["paradiso", "send", "--encoding", "L32"]).is_err());
         // The payload type: 96 to 127, or none (the encoding's own).
         let pt = |args: &[&str]| {
@@ -4846,9 +5078,27 @@ mod tests {
             "{f32}"
         );
         assert!(encoding_note(Encoding::L20).unwrap().contains("not AES67"));
-        assert_eq!(encoding_label(Encoding::L24), "");
-        assert_eq!(encoding_label(Encoding::F32), "  [F32 (Paradiso only)]");
-        assert_eq!(encoding_label(Encoding::L20), "  [L20 (not AES67)]");
+        let labelled = |encoding, channels| {
+            let sdp = format!(
+                "v=0\no=- 1 1 IN IP4 192.0.2.1\ns=S\nc=IN IP4 239.69.0.1\n\
+                 m=audio 5004 RTP/AVP 96\na=rtpmap:96 {}/48000/{channels}\n",
+                Encoding::name(encoding)
+            );
+            encoding_label(&Sdp::parse(&sdp).unwrap().streams().remove(0))
+        };
+        assert_eq!(labelled(Encoding::L24, 2), "");
+        assert_eq!(labelled(Encoding::F32, 2), "  [F32 (Paradiso only)]");
+        assert_eq!(labelled(Encoding::L20, 2), "  [L20 (not AES67)]");
+        assert_eq!(labelled(Encoding::Am824, 6), "  [AM824 3×AES3]");
+        assert_eq!(
+            labelled(Encoding::Am824, 3),
+            "  [AM824 1×AES3 + 1 unpaired subframe]"
+        );
+        let am824 = encoding_note(Encoding::Am824).unwrap();
+        assert!(
+            am824.contains("ST 2110-31 (AES3)") && am824.contains("not AES67"),
+            "{am824}"
+        );
         assert_eq!(float_status(0, 0), "");
         assert_eq!(
             float_status(3, 1),
@@ -4872,6 +5122,85 @@ mod tests {
             line.starts_with("+ \"Float\"")
                 && line.ends_with("from 192.0.2.1  [F32 (Paradiso only)]"),
             "{line}"
+        );
+    }
+
+    /// `receive` for AM824: each AES3 signal's line when it changes (its
+    /// state, and each subframe's channel status), a fallback said as a
+    /// warning, and the counts on the status line.
+    #[test]
+    fn am824_signals_are_shown_as_they_change() {
+        use paradiso::receiver::{Receiver, ReceiverConfig};
+        use paradiso::sender::Packetizer;
+        assert_eq!(am824_status(None), "");
+        let receiver = Receiver::new(ReceiverConfig::new(121, Encoding::Am824, 3, 48_000, 4096));
+        let mut display = Am824Display::new(receiver.status_reader().unwrap());
+        let lines = display.changes();
+        assert_eq!(
+            lines,
+            [
+                "AES3 1 (channels 1-2): muted: waiting for channel status | subframe 1: no \
+                 block yet; subframe 2: no block yet",
+                "AES3 2 (channel 3, unpaired): muted: waiting for channel status | no block yet",
+            ]
+        );
+        assert!(display.changes().is_empty(), "said once");
+        // With every block start (B) cleared, no block is read: after 576
+        // frames the signal plays by fallback, said as a warning.
+        let mut receiver =
+            Receiver::new(ReceiverConfig::new(121, Encoding::Am824, 2, 48_000, 4096));
+        let mut display = Am824Display::new(receiver.status_reader().unwrap());
+        display.changes();
+        let mut packetizer = Packetizer::new(121, Encoding::Am824, 2, 1, 0);
+        let mut packet = Vec::new();
+        for n in 0..20u32 {
+            let _ = packetizer.packet_at(i64::from(n) * 48, n * 48, &[0.0; 96], &mut packet);
+            for word in packet[12..].chunks_mut(4) {
+                word[0] &= !0x20;
+            }
+            receiver
+                .push(&packet, i64::from(n) * 1_000_000, None)
+                .unwrap();
+        }
+        assert_eq!(
+            display.changes(),
+            [
+                "warning: AES3 1 (channels 1-2): playing without channel status: no block start \
+              seen | subframe 1: no block yet; subframe 2: no block yet"
+            ]
+        );
+        // From the packetizer as it is: both subframes' blocks, audio.
+        let mut receiver =
+            Receiver::new(ReceiverConfig::new(121, Encoding::Am824, 2, 96_000, 4096));
+        let mut display = Am824Display::new(receiver.status_reader().unwrap());
+        let status = paradiso::am824::ChannelStatus::professional_pcm(96_000).unwrap();
+        let mut packetizer =
+            Packetizer::new(121, Encoding::Am824, 2, 1, 0).with_channel_status(status);
+        for n in 0..20u32 {
+            let _ = packetizer.packet_at(i64::from(n) * 48, n * 48, &[0.0; 96], &mut packet);
+            receiver
+                .push(&packet, i64::from(n) * 1_000_000, None)
+                .unwrap();
+        }
+        display.changes();
+        assert!(display.changes().is_empty());
+        let counts = receiver.counts();
+        let line = am824_status(counts.am824.as_ref());
+        assert_eq!(
+            line,
+            " | AES3: 0 muted, V 0, P 0, misaligned 0 blocks 0 packets, CRC errors 0"
+        );
+        let reader = receiver.status_reader().unwrap();
+        assert_eq!(
+            pair_line(
+                0,
+                2,
+                &reader.pair(0),
+                reader.read(0).as_ref(),
+                reader.read(1).as_ref()
+            ),
+            "AES3 1 (channels 1-2): playing | subframe 1: professional, audio, 96 kHz, CRC ok; \
+             subframe 2: professional, audio, 96 kHz, CRC ok"
         );
     }
 
