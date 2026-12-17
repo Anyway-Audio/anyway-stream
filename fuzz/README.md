@@ -20,7 +20,7 @@ cargo +nightly fuzz run sdp -- -max_total_time=60
 checked-in seeds as they are, name a scratch directory first:
 `cargo +nightly fuzz run sdp /some/scratch/sdp corpus/sdp`. Nothing here
 touches the network: inputs are bytes in memory. CI runs each target for
-60 s (job "Fuzz targets").
+60 s (job "Fuzz targets"), and the workflow "Fuzz nightly" (`.github/workflows/fuzz-nightly.yml`) runs each for 5 minutes every night. Its results are in that workflow's run log, one job per target; the corpus is carried between nights in the Actions cache (`fuzz-corpus-<target>-*`); a crash fails the job, is printed as a hex dump in the log, and is kept as the artifact `fuzz-crash-<target>` for 14 days.
 
 ## Targets
 
