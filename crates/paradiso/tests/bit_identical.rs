@@ -11,9 +11,11 @@
 //! The two 44.1 kHz rows with 512-frame blocks were made again when the
 //! 44.1 kHz kernel went from 64 taps to 96 (`resample::TAPS` 64 to 96);
 //! every 48 and 96 kHz row kept its hash through that change, so the
-//! wider reach changes nothing played at those rates. (The 8-channel
-//! 44.1 kHz row with 4096-frame blocks hashes silence only: its blocks
-//! are longer than the offset, so it shows nothing about the kernel.)
+//! wider reach changes nothing played at those rates. The 8-channel
+//! 44.1 kHz row with 4096-frame blocks hashed silence only until then
+//! (its blocks were longer than the offset); it now plays further behind
+//! (see `hash_of`) and was pinned again, and every row must play at least
+//! a quarter of its samples as audio, not zero.
 //!
 //! Set `PARADISO_PRINT_HASHES` to print the hashes instead of checking
 //! them. Linux only: the playout's arithmetic calls the platform's maths
@@ -39,7 +41,7 @@ const PINNED: [(usize, u32, usize, u64); 7] = [
     (2, 48_000, 1, 0x00b3_67c4_d488_12e8),
     (2, 48_000, 32, 0xda74_2ce7_a71a_6271),
     (2, 44_100, 512, 0x0773_1845_b83e_81a2),
-    (8, 44_100, 4096, 0x6744_9653_5632_2325),
+    (8, 44_100, 4096, 0xd806_e151_3365_2023),
     (1, 96_000, 333, 0x6e21_b604_2aa8_5ccb),
     (64, 48_000, 512, 0x254a_07e1_cacb_1046),
     (2, 96_000, 64, 0x00b6_e01e_47b3_c175),
@@ -147,7 +149,7 @@ fn hash_of(
     channels: usize,
     device_rate: u32,
     block: usize,
-) -> (u64, u64) {
+) -> (u64, u64, f64) {
     let mut receiver = Receiver::new(ReceiverConfig::new(
         97,
         Encoding::L24,
@@ -162,10 +164,23 @@ fn hash_of(
     let mut bytes = Vec::new();
     let mut next = 0;
     let lead_s = block as f64 / device_rate as f64 + 0.001;
+    // Packets reach the receiver a block's length (`lead_s`) before they
+    // play, so an offset shorter than that reads only silence. A row whose
+    // lead is longer than OFFSET is played that lead plus 110 ms behind
+    // (room for the 100 ms step, and 10 ms), so that most of what it plays
+    // is audio as in the other rows; every other row keeps OFFSET (and its
+    // hash).
+    let lead_frames = (lead_s * RATE as f64).ceil();
+    let offset = if lead_frames < OFFSET {
+        OFFSET
+    } else {
+        lead_frames + 5280.0
+    };
     let blocks = (SECONDS * device_rate as f64) as u64 / block as u64;
     let mut out = vec![0f32; block * channels];
     // FNV-1a, 64-bit.
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut sounding = 0u64;
     for n in 0..blocks {
         let play_s = 0.25 + (n * block as u64) as f64 / device_rate as f64;
         while next < packets.len() && packets[next].arrival_s <= play_s - lead_s {
@@ -182,7 +197,7 @@ fn hash_of(
             next += 1;
         }
         let step = if steps { step_frames(play_s) } else { 0.0 };
-        let target = play_s * RATE as f64 + PHASE - OFFSET + step;
+        let target = play_s * RATE as f64 + PHASE - offset + step;
         let whole = target.floor();
         playout.render(
             &mut reader,
@@ -190,23 +205,38 @@ fn hash_of(
             &mut out,
         );
         for value in &out {
+            sounding += u64::from(*value != 0.0);
             for byte in value.to_bits().to_le_bytes() {
                 hash ^= byte as u64;
                 hash = hash.wrapping_mul(0x0100_0000_01b3);
             }
         }
     }
-    (hash, playout.stats().resyncs)
+    let share = sounding as f64 / (blocks as f64 * (block * channels) as f64);
+    (hash, playout.stats().resyncs, share)
 }
 
 #[test]
 fn what_is_played_is_what_was_played_before_it_was_counted() {
     let print = std::env::var_os("PARADISO_PRINT_HASHES").is_some();
     for (channels, device_rate, block, pinned) in PINNED {
-        let (hash, resyncs) = hash_of(holes_and_a_stall(), true, channels, device_rate, block);
+        let (hash, resyncs, share) =
+            hash_of(holes_and_a_stall(), true, channels, device_rate, block);
         let at = format!("{channels} ch at {device_rate} Hz, {block}-frame blocks");
         if print {
-            println!("({channels}, {device_rate}, {block}, {hash:#018x}), // {resyncs} resyncs");
+            println!(
+                "({channels}, {device_rate}, {block}, {hash:#018x}), // {resyncs} resyncs, {:.1}% not zero",
+                share * 100.0
+            );
+        }
+        // A hash of silence pins nothing about what is played. Each row
+        // plays 57 to 80% of its samples as audio.
+        assert!(
+            share >= 0.25,
+            "{at}: only {:.1}% of samples not zero",
+            share * 100.0
+        );
+        if print {
             continue;
         }
         // The steps were jumped, not steered out.
@@ -219,12 +249,22 @@ fn what_is_played_is_what_was_played_before_it_was_counted() {
 fn what_is_played_across_restarts_is_what_was_played_before() {
     let print = std::env::var_os("PARADISO_PRINT_HASHES").is_some();
     for (channels, device_rate, block, pinned) in PINNED_RESTARTS {
-        let (hash, _) = hash_of(restarts(), false, channels, device_rate, block);
+        let (hash, _, share) = hash_of(restarts(), false, channels, device_rate, block);
+        let at = format!("{channels} ch at {device_rate} Hz, {block}-frame blocks");
         if print {
-            println!("restarts: ({channels}, {device_rate}, {block}, {hash:#018x}),");
+            println!(
+                "restarts: ({channels}, {device_rate}, {block}, {hash:#018x}), // {:.1}% not zero",
+                share * 100.0
+            );
+        }
+        assert!(
+            share >= 0.25,
+            "{at}: only {:.1}% of samples not zero",
+            share * 100.0
+        );
+        if print {
             continue;
         }
-        let at = format!("{channels} ch at {device_rate} Hz, {block}-frame blocks");
         assert_eq!(hash, pinned, "{at}: {hash:#018x}");
     }
 }
