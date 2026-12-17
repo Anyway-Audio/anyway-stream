@@ -22,6 +22,7 @@
 use std::sync::Arc;
 
 use crate::delivery::{Accountant, DeliveryLog, FrameState};
+use crate::receive_session::{NETWORK_ALLOWANCE_MS, STREAM_ALLOWANCE_MS};
 use crate::resample::{SincKernel, TAPS};
 
 /// Audio that can be read by frame number: a received stream by RTP
@@ -588,6 +589,8 @@ pub struct LinkOffset {
     beyond_ceiling: u32,
     /// Windows of late audio in a row that were beyond the ceiling.
     beyond_streak: u32,
+    /// The sample rate it was built for, in frames per second.
+    sample_rate: u32,
 }
 
 /// The run of late blocks being weighed by [`LinkOffset::after_block`].
@@ -677,6 +680,7 @@ impl LinkOffset {
             hold_window: ms(HOLD_MS),
             beyond_ceiling: 0,
             beyond_streak: 0,
+            sample_rate,
         }
     }
 
@@ -850,6 +854,43 @@ impl LinkOffset {
         self.settle_left == 0 && self.raise_to(self.settle_need + needed)
     }
 
+    /// Told how the stream is timed now (see
+    /// [`crate::clock::ClockSource::stream_timed`]), so that an offset
+    /// made for one timing plays a stream retimed to the other as one
+    /// made for it would. Timed from its own packets, an automatic offset
+    /// becomes a told one ([`LinkOffset::told`]): it allows the network at
+    /// least [`STREAM_ALLOWANCE_MS`] (60 ms), late audio no longer raises
+    /// it, and its ceiling is [`MAX_TOLD_OFFSET_MS`]. Timed by PTP again, a
+    /// told one weighs late audio again, under [`MAX_OFFSET_MS`], and asks
+    /// the network at least [`NETWORK_ALLOWANCE_MS`] (10 ms); it is not
+    /// lowered, as no offset is. A fixed offset ([`LinkOffset::fixed`]) and
+    /// a redundant one ([`LinkOffset::redundant`]) are left alone, as is
+    /// one told what it is already. Returns whether the offset was raised:
+    /// the caller restarts the playout.
+    pub fn follow_timing(&mut self, stream_timed: bool) -> bool {
+        let Some(network) = self.network.filter(|_| !self.fixed_network) else {
+            return false;
+        };
+        if self.told == stream_timed {
+            return false;
+        }
+        self.told = stream_timed;
+        self.late = Late::default();
+        self.beyond_streak = 0;
+        let rate = self.sample_rate;
+        let (ceiling, allowance) = if stream_timed {
+            (MAX_TOLD_OFFSET_MS, STREAM_ALLOWANCE_MS)
+        } else {
+            (MAX_OFFSET_MS, NETWORK_ALLOWANCE_MS)
+        };
+        self.ceiling = ms_frames(ceiling, rate);
+        let needed = network.max(ms_frames(allowance as u32, rate));
+        self.network = Some(needed);
+        // While the card is still being learned, the offset is yet to be
+        // set and will take this into account.
+        self.settle_left == 0 && self.raise_to(self.settle_need + needed)
+    }
+
     fn raise_to(&mut self, frames: u32) -> bool {
         // Any raise but one from late audio is kept for good.
         self.last_late_raise = None;
@@ -900,6 +941,64 @@ mod tests {
         // measured), so its ceiling is twice as high.
         assert!(told.cover_network(48_000));
         assert_eq!(told.frames(), 24_000);
+    }
+
+    #[test]
+    fn an_offset_follows_the_stream_retimed_from_ptp_to_its_own_packets_and_back() {
+        let late_run = |offset: &mut LinkOffset| {
+            for _ in 0..25 {
+                offset.before_block(752, 480);
+            }
+            (0..10).any(|_| offset.after_block(-4800, 480, 480))
+        };
+        // Begun by PTP: 10 ms (480 frames) for the network.
+        let mut offset = LinkOffset::automatic(48_000, 480);
+        for _ in 0..25 {
+            offset.before_block(752, 480);
+        }
+        assert_eq!(offset.frames(), 752 + 480);
+        // Retimed from its packets: 60 ms, as if begun so, and told.
+        assert!(offset.follow_timing(true));
+        assert_eq!(offset.frames(), 752 + 2880);
+        assert!(!offset.follow_timing(true), "told twice: no change");
+        assert!(!late_run(&mut offset), "late audio raises a told one");
+        assert!(offset.cover_network(48_000));
+        assert_eq!(offset.frames(), 24_000, "the told ceiling");
+        // By PTP again: not lowered, but late audio weighs again.
+        assert!(!offset.follow_timing(false));
+        assert_eq!(offset.frames(), 24_000);
+        let mut back = LinkOffset::automatic(48_000, 480);
+        back.follow_timing(true);
+        back.follow_timing(false);
+        assert!(late_run(&mut back));
+
+        // Retimed before the card is learned: allowed for from the first
+        // block played.
+        let mut early = LinkOffset::automatic(48_000, 480);
+        assert!(!early.follow_timing(true));
+        for _ in 0..25 {
+            early.before_block(752, 480);
+        }
+        assert_eq!(early.frames(), 752 + 2880);
+        // Already allowing more: kept.
+        let mut more = LinkOffset::automatic(48_000, 4800);
+        for _ in 0..25 {
+            more.before_block(752, 480);
+        }
+        assert!(!more.follow_timing(true));
+        assert_eq!(more.frames(), 752 + 4800);
+
+        // A given offset, and a redundant one, are left alone.
+        let mut fixed = LinkOffset::fixed(48_000, 2000);
+        let mut redundant = LinkOffset::redundant(48_000, 960, 48_000);
+        for offset in [&mut fixed, &mut redundant] {
+            for _ in 0..25 {
+                offset.before_block(752, 480);
+            }
+            let before = offset.frames();
+            assert!(!offset.follow_timing(true));
+            assert_eq!(offset.frames(), before);
+        }
     }
 
     #[test]

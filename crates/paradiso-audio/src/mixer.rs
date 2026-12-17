@@ -322,6 +322,13 @@ impl FeedState {
                 }
             }
         }
+        // Retimed (by PTP, or from the stream's own packets): the offset
+        // allows the network what one made for that timing would.
+        if let Some(stream_timed) = self.clock.stream_timed() {
+            if self.link_offset.follow_timing(stream_timed) {
+                self.playout.restart();
+            }
+        }
         // Packets that come in bunches need more than the card does.
         if self
             .link_offset
@@ -703,6 +710,7 @@ impl Mixer {
 mod tests {
     use super::*;
     use std::f64::consts::TAU;
+    use std::sync::atomic::AtomicBool;
     use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 
     use paradiso::clock::ClockModel;
@@ -1318,6 +1326,62 @@ mod tests {
             late_frames + open > 150 * 480,
             "{late_frames} late, {open} under way: {counts:?}"
         );
+    }
+
+    /// The bench's clock, saying it is timed from the stream's packets
+    /// when told to, as a receive's does once retimed.
+    struct Retimable {
+        clock: Arc<SharedStreamClock>,
+        stream_timed: AtomicBool,
+    }
+
+    impl ClockSource for Retimable {
+        fn clock(&self) -> Option<ClockModel> {
+            self.clock.clock()
+        }
+
+        fn try_clock(&self) -> Option<Option<ClockModel>> {
+            self.clock.try_clock()
+        }
+
+        fn stream_timed(&self) -> Option<bool> {
+            Some(self.stream_timed.load(Ordering::Relaxed))
+        }
+    }
+
+    #[test]
+    fn a_feed_retimed_from_its_packets_plays_with_the_allowance_of_one() {
+        let mut bench = Bench::new(1);
+        let config = bench.config(1000.0, 0.5, 1, vec![Some(0)]);
+        let clock = Arc::new(Retimable {
+            clock: bench.clock.clone(),
+            stream_timed: AtomicBool::new(false),
+        });
+        let config = FeedConfig {
+            clock: clock.clone(),
+            link_offset: LinkOffset::automatic(RATE, 480),
+            ..config
+        };
+        let feed = feed_state(config, RATE, 1).unwrap();
+        let stats = feed.stats();
+        bench
+            .commands
+            .try_send(MixerCommand::Add(FeedId(1), feed))
+            .unwrap();
+        bench.run(SETTLED + 20);
+        let (by_ptp, raises) = stats.offset().expect("playing");
+        clock.stream_timed.store(true, Ordering::Relaxed);
+        bench.run(20);
+        let (retimed, raised) = stats.offset().expect("playing");
+        assert!(
+            (retimed - by_ptp - 50.0).abs() < 0.1,
+            "{by_ptp} ms by PTP, {retimed} ms retimed"
+        );
+        assert_eq!(raised, raises + 1);
+        // Back by PTP: not lowered.
+        clock.stream_timed.store(false, Ordering::Relaxed);
+        bench.run(20);
+        assert_eq!(stats.offset(), Some((retimed, raised)));
     }
 
     #[test]

@@ -110,6 +110,14 @@ reports go through the issue forms; security reports privately (see
 
 Since 0.1.0-beta.2 (unreleased; see [CHANGELOG.md](CHANGELOG.md)):
 
+- Added: a stream timed by PTP whose sender's clock is not this
+  network's PTP time is detected (AES67 PICS 8.2-6), said
+  (`ReceiveEvent::SyncFailure`) and counted, and by default timed from
+  its own packets from then on; `receive --sync-failure report` only says
+  it. On the card bridge the session records it, but the bridge does not
+  yet surface it, nor act on it. Thresholds provisional (10 ppm, 2
+  ms over a full 120 s history). See "State", after the Wi-Fi paragraph.
+
 - Fixed, safety: on a 24-bit integer sound card any sample outside -1.0
   to just under +1.0 wrapped, its sign possibly flipped: +1.0 played as
   full-scale negative, and just below -1.0 as full-scale positive.
@@ -1143,6 +1151,43 @@ real Wi-Fi from one device to one laptop's speakers: five minutes on
 6 GHz band and an access point that sends multicast to each client
 separately; see [docs/hardware-testing.md](docs/hardware-testing.md).
 Runs of an hour, and measurement through it, are untried.
+
+A stream timed by PTP is watched for a synchronisation failure: a sender
+whose clock is not this network's PTP time, as when it follows another
+grandmaster in the same domain (AES67 clause 8.2 lets a receiver take
+such a stream; its PICS row 8.2-6 asks it to be ready for this). Each
+packet's transit by PTP is taken (arrival on the PTP clock less its
+timestamp's PTP time), and the smallest of each second kept. With a
+common clock that floor is flat but for route changes; with a wrong one
+it ramps. A failure is declared when, over a full history of 120 s, the
+median of the slopes between seconds 30 apart is over 10 ppm and the
+floor has moved more than 2 ms since the history began, the same way,
+three seconds in a row. Slopes across a change of route (the floor
+jumping more than 1 ms for three seconds) are left out, and nothing is
+decided with fewer than 60 left. The history starts again when the PTP
+time steps or relocks, the lock is lost or the grandmaster changes (then
+nothing is counted for 60 s), when the sender restarts and when the
+stream is re-anchored; a second during which the lock's jitter is over
+1 ms is left out. At 50 ppm that is about 122 s, before audio is late at
+a 10 ms allowance (about 200 s); a drift under 10 ppm is not reported.
+These thresholds are provisional, chosen for a LAN and not yet measured
+on wide-area paths (`paradiso::sync_watch`). On a failure, `receive`
+says `Sync failure: the sender's clock runs -50.0 ppm from this network's
+PTP time; played from its own packets from here, until its description
+changes`, and plays or records the stream from its own packets with the
+stream clock that has followed it beside PTP all along: one jump, no
+silence while a clock settles. `--sync-failure report` says it and stays
+on PTP. Back to PTP only when the sender gives a changed description, or
+in the library when asked (`ReceiveSession::return_to_ptp`); never
+because the clocks seem to agree again (and the call is refused while
+the stream is held, without a trusted PTP lock, or when its packets do not
+fit the offset). On the card bridge the receive session records the
+failure, but the bridge does not yet surface it to its host, and does not
+retime (`BridgeConfig::retime_on_sync_failure` is off by default), since
+timed from its packets a receive is silent on the card until W7a. Tested by simulation
+and on loopback with a host clock run 200 ppm fast; not yet with two real
+grandmasters. A stream naming only traceable time (`ptp=…:traceable`) is
+still accepted whatever the grandmaster followed announces.
 
 RAVENNA sessions are found over multicast DNS and their descriptions
 fetched over RTSP, so `discover` and `receive` see devices that do not

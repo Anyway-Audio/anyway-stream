@@ -115,6 +115,79 @@ it does not. See "Fixed: the 44.1 kHz top octave" below.
   waits for detection of a synchronisation failure, since on its own it
   would silence streams that play correctly during a GNSS loss.
 
+### Added: synchronisation failure detected (AES67 PICS 8.2-6)
+
+- **A stream timed by PTP whose sender's clock is not this network's PTP
+  time is now detected** (AES67-2023 clause 8.2; PICS 8.2-6 asks a
+  receiver that connects on a grandmaster or traceability mismatch to be
+  ready for this). Until now nothing was noticed until the timestamps were
+  a second out and playback held. What is measured: each packet's transit
+  by PTP (arrival on the PTP clock, less its timestamp's PTP time); the
+  smallest of each second; the median of the slopes between seconds 30
+  apart, over a full history of 120 seconds, leaving out slopes across a
+  change of route (a jump of the floor of more than 1 ms, three seconds in
+  a row) and deciding only with at least 60 left. A failure is declared
+  when the median slope is over **10 ppm** and the floor has moved more
+  than **2 ms** since the history began, the same way, three seconds in a
+  row. The history starts again on a PTP step or relock, a loss of lock or
+  a new grandmaster (then nothing is counted for 60 s while the servo
+  settles), a sender restart or a re-anchor; seconds while the lock's
+  jitter is over 1 ms (the `NoisyLock` limit) are left out. At 50 ppm it
+  is found about 122 s after the history began, before the first late
+  audio at a 10 ms allowance (about 200 s); at 11 ppm about 184 s; under
+  10 ppm never. **The thresholds (10 ppm, 2 ms, the 1 ms step band and
+  the 60 s hold) are provisional**, set for a LAN, to be measured on wide
+  area paths (constants in `paradiso::sync_watch`). Tested by simulation
+  (50, 200, 11 and 8 ppm; 3 ms route steps at 60 to 150 s; two steps the
+  same way; relock, loss of lock, a new grandmaster, a noisy lock) and
+  end to end on loopback with a host clock run 200 ppm fast; not on a
+  network with two grandmasters.
+- What happens: `ReceiveEvent::SyncFailure { ppm, retimed }` is said
+  (`Sync failure: the sender's clock runs +x.x ppm from this network's
+  PTP time; ...`) and counted for the session
+  (`ReceiveSession::sync_failures`). By default
+  (`ReceiveOptions::on_sync_failure`, `OnSyncFailure::Retime`) the
+  stream is then timed from its own packets (`Why::SyncFailure { ppm }`)
+  with the stream clock that has followed it beside PTP all along, so
+  there is one discontinuity and no wait for a clock to settle. This is
+  what `paradiso receive` (`--play`, `--wav`, `--card`) and a
+  `paradiso-audio` mixer fed by the session's clock get.
+  `OnSyncFailure::Report` (`receive --sync-failure report`) only says it.
+  It is timed by PTP again only on a changed description from its sender
+  (any field of it: a new version after a grandmaster change, say) or
+  when asked (`ReceiveSession::return_to_ptp`), never because the
+  clocks seem to agree again.
+- `paradiso-card-bridge`: a receive's sync failure is not acted on; the
+  stream stays timed by PTP (`BridgeConfig::retime_on_sync_failure`, off
+  by default), because a receive timed from its packets is silent on the
+  card until the card resamples each feed (stage W7a), so a false alarm
+  would silence a stream that played correctly. The receive session
+  records the failure (its event and count); the bridge does not yet
+  surface it to its host, so a bridge user sees no sign of it. Surfacing
+  it (a bridge event) is left to W7a.
+- The way back by hand, `ReceiveSession::return_to_ptp`, returns false
+  for a stream not retimed for a sync failure; asked, the session still
+  refuses while the stream is held or silent for a protected
+  description, without a PTP lock it trusts, or when the packets do not
+  follow PTP at the offset, and says why
+  (`ReceiveEvent::ReturnToPtpRefused`). The same guards apply to the way
+  back on a changed description.
+- A sound card's automatic link offset follows a retime: a stream
+  retimed from its own packets (for a sync failure, or for any other
+  reason) is played with the allowance of one begun so, 60 ms for the
+  network and told how late packets run (`LinkOffset::follow_timing`,
+  read through `ClockSource::stream_timed`), where before the card kept
+  the 10 ms it began with. Back by PTP, late audio is weighed again; the
+  offset is not lowered. A given (`--link-offset-ms`) or redundant offset is
+  left alone.
+- A PTP service's lock starts the 60 s settling hold too, so a stream
+  received just after a lock is not judged on the servo's settling.
+- Not in this change: the `traceable` rule (a stream naming only
+  traceable time is still accepted whatever the grandmaster followed
+  announces); a second, signal-only trigger for drift under 10 ppm; an
+  operator command in `paradiso receive` for the way back (the library
+  call exists).
+
 ### Changes
 
 - `paradiso send --input` and `--card` take `--rate` and `--packet-time`

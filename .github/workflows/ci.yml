@@ -116,6 +116,8 @@ jobs:
       # Then paradiso-bench's two roles in one process on loopback, PTP
       # through the same hook, one test at a time (each is timed to the
       # millisecond), about 110 s.
+      # Then a receive's sync-failure detection end to end on loopback
+      # (unicast to 127.0.0.1, a host clock run 200 ppm fast), about 125 s.
       - name: PTP between two processes, on loopback
         env:
           PARADISO_PTP_TESTS: "1"
@@ -134,6 +136,7 @@ jobs:
           cargo test -p paradiso-dns --features test-hooks --test driver_loopback -- --include-ignored --nocapture
           cargo test -p paradiso --features test-hooks --test ravenna_loopback -- --ignored --nocapture
           cargo test -p paradiso-bench --features test-hooks --test loopback -- --ignored --nocapture --test-threads=1
+          cargo test -p paradiso --test sync_failure -- --ignored --nocapture
       - name: paradiso-dns builds without the standard library
         run: cargo build -p paradiso-dns --target thumbv7em-none-eabihf
       # Every published crate that builds here, each with the features it

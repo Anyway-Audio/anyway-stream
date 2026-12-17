@@ -85,6 +85,15 @@ pub trait ClockSource: Send + Sync {
     /// means the clock was being updated at that instant; carry on with
     /// the last answer.
     fn try_clock(&self) -> Option<Option<ClockModel>>;
+    /// Whether the time it gives now is the stream's own, recovered from
+    /// its packets' arrival, rather than the network's PTP time; `None`
+    /// when it does not say (the default). A receive's clock says, and its
+    /// answer changes when the receive is retimed (see
+    /// [`crate::playout::LinkOffset::follow_timing`]). Never waits: for a
+    /// real-time thread.
+    fn stream_timed(&self) -> Option<bool> {
+        None
+    }
 }
 
 /// Converts between PTP time and a stream's frame count.

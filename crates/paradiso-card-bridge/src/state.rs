@@ -114,6 +114,16 @@ pub struct BridgeConfig {
     /// Mac's clock times the card (so they stay silent then, with the
     /// reason); always so under [`ClockPolicy::StreamClock`].
     pub stream_timed_receives: bool,
+    /// A receive timed by PTP whose sender's clock is found not to be PTP
+    /// time (a sync failure: `paradiso`'s `sync_watch`) is retimed from
+    /// its own packets, as `receive --play` does. Off by default: the
+    /// failure is only said by the receive session
+    /// (`ReceiveEvent::SyncFailure`, `ReceiveSession::sync_failures`) and
+    /// the stream stays timed by PTP, because a receive timed from its
+    /// packets is silent on the card (`Silence::OffClock`) until the card
+    /// resamples each feed: a false alarm would silence a stream that
+    /// played correctly.
+    pub retime_on_sync_failure: bool,
     /// Let samples beyond full scale through to the card's inputs
     /// unclamped, for a card that takes floats and has headroom (the Mac's
     /// does). Off by default: every sample written to the card is clamped
@@ -154,6 +164,7 @@ impl BridgeConfig {
             hold_delay: false,
             lock_wait_secs: BridgeConfig::LOCK_WAIT_SECS,
             stream_timed_receives: false,
+            retime_on_sync_failure: false,
             card_headroom: false,
             rate: CARD_RATE,
             packet_time_us: 1000,

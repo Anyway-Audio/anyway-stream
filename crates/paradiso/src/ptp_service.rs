@@ -78,7 +78,7 @@ use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -414,6 +414,12 @@ struct Shared {
     /// [`PtpService::try_grandmaster_quality`]: 0 for none, else the
     /// quality's word with the top bit set.
     quality: Snapshot<1>,
+    /// The follower's jitter ([`crate::follower::Status::jitter_ns`]), as
+    /// an `f64`'s bits: read by a receiving thread without the lock.
+    jitter: AtomicU64,
+    /// When (local time) the clock last locked or relocked (a new
+    /// generation), or [`NOT_LOCKED`]: see [`PtpService::locked_since_ns`].
+    locked_since: AtomicI64,
     domain: u8,
     /// This service's place in the process's record of sleeps; looked at,
     /// under the clock's lock, at the start of every pass of its threads.
@@ -738,6 +744,30 @@ impl StatusSnapshot {
     }
 }
 
+/// No lock, in [`Shared`]'s `locked_since`.
+const NOT_LOCKED: i64 = i64::MIN;
+
+/// When the clock last locked, from how it was (`old`, `None` if not
+/// known) and is (`new`): `now` on a lock or a relock (locked again, or a
+/// new generation: the time stepped), `since` while it stays so, and
+/// [`NOT_LOCKED`] while it is not locked.
+fn locked_since(
+    old: Option<StatusSnapshot>,
+    new: StatusSnapshot,
+    since: i64,
+    now: impl FnOnce() -> i64,
+) -> i64 {
+    if !new.locked {
+        return NOT_LOCKED;
+    }
+    let kept = old.is_some_and(|old| old.locked && old.generation == new.generation);
+    if kept && since != NOT_LOCKED {
+        since
+    } else {
+        now()
+    }
+}
+
 /// A grandmaster's quality as one snapshot word: 0 for none.
 fn quality_word(quality: Option<GrandmasterQuality>) -> u64 {
     quality.map_or(0, |q| q.to_word() | 1 << 63)
@@ -771,6 +801,8 @@ impl Shared {
             model: Snapshot::new([0; 4]),
             status: Snapshot::new(status),
             quality: Snapshot::new([0]),
+            jitter: AtomicU64::new(0),
+            locked_since: AtomicI64::new(NOT_LOCKED),
             domain,
             sleeps: Mutex::new(sleeps),
             acked: AtomicU64::new(acked),
@@ -854,7 +886,17 @@ impl Shared {
         self.model.write(ClockModel::to_words(clock.clock()));
         let mut status = clock.status();
         status.resumes = self.acked.load(Ordering::SeqCst);
-        let status = StatusSnapshot::of(&status, self.domain).to_words();
+        self.jitter
+            .store(status.follower.jitter_ns.to_bits(), Ordering::Relaxed);
+        let snapshot = StatusSnapshot::of(&status, self.domain);
+        let since = locked_since(
+            self.status.try_read().map(StatusSnapshot::from_words),
+            snapshot,
+            self.locked_since.load(Ordering::Relaxed),
+            local_now_ns,
+        );
+        self.locked_since.store(since, Ordering::Relaxed);
+        let status = snapshot.to_words();
         // Written only when it changes, so that a reader finds it being
         // written as seldom as can be. Nothing else writes it, and the
         // lock is held, so a read here finds no write under way.
@@ -1647,6 +1689,21 @@ impl PtpService {
         self.clock.quality.try_read().map(|[word]| quality_of(word))
     }
 
+    /// The lock's jitter as [`PtpService::status`] gives it
+    /// (`follower.jitter_ns`), as of the end of the service's last pass,
+    /// read without the clock's lock: safe on a real-time thread.
+    pub(crate) fn jitter_ns_now(&self) -> f64 {
+        f64::from_bits(self.clock.jitter.load(Ordering::Relaxed))
+    }
+
+    /// When (local time, as [`crate::net::local_now_ns`]) the clock last
+    /// locked or relocked, its time stepping included; `None` while it is
+    /// not locked. Read without the clock's lock: safe on a real-time
+    /// thread.
+    pub(crate) fn locked_since_ns(&self) -> Option<i64> {
+        Some(self.clock.locked_since.load(Ordering::Relaxed)).filter(|&at| at != NOT_LOCKED)
+    }
+
     /// Whether arrivals are stamped by the kernel rather than read by this
     /// program after it wakes.
     pub fn kernel_timestamps(&self) -> bool {
@@ -2059,6 +2116,61 @@ mod tests {
                 Arrivals::on(Ipv4Addr::LOCALHOST, false).admit(from(192, 0, 2, 9), loopback.index)
             );
         }
+    }
+
+    #[test]
+    fn a_lock_is_timed_from_when_it_was_taken_and_again_from_a_relock() {
+        let snapshot = |locked: bool, generation: u64| StatusSnapshot {
+            grandmaster: None,
+            domain: 0,
+            locked,
+            serving: false,
+            generation,
+            resumes: 0,
+        };
+        let now = || 500;
+        // Locked now, from unlocked or from nothing known.
+        assert_eq!(
+            locked_since(Some(snapshot(false, 1)), snapshot(true, 1), NOT_LOCKED, now),
+            500
+        );
+        assert_eq!(locked_since(None, snapshot(true, 1), 100, now), 500);
+        // Kept.
+        assert_eq!(
+            locked_since(Some(snapshot(true, 1)), snapshot(true, 1), 100, now),
+            100
+        );
+        // A step or relock: a new generation.
+        assert_eq!(
+            locked_since(Some(snapshot(true, 1)), snapshot(true, 2), 100, now),
+            500
+        );
+        // Unlocked.
+        assert_eq!(
+            locked_since(Some(snapshot(true, 1)), snapshot(false, 1), 100, now),
+            NOT_LOCKED
+        );
+    }
+
+    #[test]
+    fn the_jitter_is_read_without_the_lock_as_the_status_gives_it() {
+        let own = PortIdentity {
+            clock: ClockIdentity([1; 8]),
+            port: 1,
+        };
+        let shared = Shared::new(
+            OrdinaryClock::new(ClockConfig::follow_only(0, own), ClockModel::fixed(0, 0)),
+            0,
+        );
+        shared.jitter.store(1.5f64.to_bits(), Ordering::Relaxed);
+        shared.with_message(Port::General, |clock| {
+            clock.handle_message(&[0; 4], local_now_ns())
+        });
+        let said = f64::from_bits(shared.jitter.load(Ordering::Relaxed));
+        assert_eq!(
+            said,
+            shared.clock.lock().unwrap().status().follower.jitter_ns
+        );
     }
 
     #[test]
