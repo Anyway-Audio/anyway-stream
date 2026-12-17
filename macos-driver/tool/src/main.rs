@@ -11,9 +11,10 @@ use paradiso_card::control::{
 use paradiso_card::names::parse_line;
 use paradiso_card::{AttachError, Card, Reconfigured, DEFAULT_INPUT_LEAD, DEFAULT_OUTPUT_LAG};
 use paradiso_card_tool::{
-    db, make_thread_real_time, make_thread_standard, peak, tone_block, Peaks, MAX_CHANNELS,
+    db, guard_block, make_thread_real_time, make_thread_standard, peak, tone_block, Peaks,
+    MAX_CHANNELS,
 };
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -305,6 +306,10 @@ struct Shared {
     /// A message to print, set only off the real-time policy.
     note: Mutex<Option<String>>,
     done: AtomicBool,
+    /// Loop mode: samples clamped to full scale, and samples that were not
+    /// numbers made silence, on their way back to the inputs.
+    clamped: AtomicU64,
+    non_finite: AtomicU64,
 }
 
 impl Shared {
@@ -366,6 +371,13 @@ fn step(card: &Card, mode: &Mode, st: &mut State, sh: &Shared) -> Result<(), Rec
                         for i in 0..n {
                             back[i * ins + c] = buf[i * outs + c];
                         }
+                    }
+                    let (clamped, non_finite) = guard_block(back);
+                    if clamped > 0 {
+                        sh.clamped.fetch_add(clamped, Ordering::Relaxed);
+                    }
+                    if non_finite > 0 {
+                        sh.non_finite.fetch_add(non_finite, Ordering::Relaxed);
                     }
                     card.write_input(from + DEFAULT_INPUT_LEAD + DEFAULT_OUTPUT_LAG, back)?;
                 }
@@ -496,6 +508,13 @@ fn watch(worker: std::thread::JoinHandle<i32>, sh: &Shared, meter: bool) -> i32 
     };
     if let Some(text) = sh.take_note() {
         eprintln!("{text}");
+    }
+    let (clamped, non_finite) = (
+        sh.clamped.load(Ordering::Relaxed),
+        sh.non_finite.load(Ordering::Relaxed),
+    );
+    if clamped > 0 || non_finite > 0 {
+        eprintln!("looped back: {clamped} samples clamped, {non_finite} non-finite");
     }
     code
 }

@@ -339,7 +339,9 @@ pub enum FeedState {
         /// Packets that came too late to be played, in all.
         late: u64,
         /// The loudest sample put on the card since the state was last
-        /// taken.
+        /// taken, measured before the guard that clamps what reaches the
+        /// card: above 1.0 when it was clamped
+        /// ([`BridgeState::inputs_clamped`]).
         peak: f32,
         /// The network interface it comes in on is away: the feed is kept
         /// (silent meanwhile), and the stream's group is joined again when

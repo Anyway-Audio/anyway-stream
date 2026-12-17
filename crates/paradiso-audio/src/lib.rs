@@ -1052,6 +1052,32 @@ pub fn start_playback_anchored(
     )
 }
 
+/// [`start_playback`], with the output's `options` (see
+/// [`Output::open_with`]).
+#[allow(clippy::too_many_arguments)]
+pub fn start_playback_with(
+    device_name_part: Option<&str>,
+    receiver: RingReader,
+    clock: Arc<dyn ClockSource>,
+    running_late: Arc<AtomicU32>,
+    media: MediaClock,
+    link_offset: LinkOffset,
+    stream_channels: usize,
+    options: OutputOptions,
+) -> Result<Player> {
+    start(
+        device_name_part,
+        receiver,
+        clock,
+        running_late,
+        media,
+        link_offset,
+        stream_channels,
+        None,
+        options,
+    )
+}
+
 /// [`start_playback_anchored`], with the output's `options` (see
 /// [`Output::open_with`]).
 #[allow(clippy::too_many_arguments)]
@@ -1524,6 +1550,12 @@ mod tests {
         f32::from_bits(value.to_bits() + 1)
     }
 
+    /// The float just below `value`, a negative one (one more in its bits).
+    fn below(value: f32) -> f32 {
+        assert!(value < 0.0);
+        f32::from_bits(value.to_bits() + 1)
+    }
+
     /// Every edge the guard has to hold, for a card of `T`, through the
     /// real conversion (`cpal`'s, which is `dasp_sample`'s): the samples
     /// that come out, and what the guard counted.
@@ -1543,6 +1575,8 @@ mod tests {
             SUBNORMAL,
             -SUBNORMAL,
             0.5,
+            below(-1.0),
+            -1.5,
         ];
         let mut out = vec![T::default(); floats.len()];
         let counters = GuardCounters::new();
@@ -1559,7 +1593,7 @@ mod tests {
             inner,
             [
                 8_388_607, -8_388_608, 8_388_607, 8_388_607, 8_388_607, -8_388_608, 0, 0, 0, 0, 0,
-                4_194_304
+                4_194_304, -8_388_608, -8_388_608
             ]
         );
         for sample in &out {
@@ -1567,8 +1601,9 @@ mod tests {
             // The card hears what was meant: nothing wrapped.
             assert_eq!(heard_24(*sample), sample.inner());
         }
-        // +1.0, the float above the largest value, f32::MAX and f32::MIN.
-        assert_eq!(counts, GuardCounts::new(4, 3));
+        // +1.0, the float above the largest value, f32::MAX, f32::MIN, the
+        // float below -1.0 and -1.5.
+        assert_eq!(counts, GuardCounts::new(6, 3));
     }
 
     #[test]
@@ -1588,11 +1623,13 @@ mod tests {
                 0,
                 0,
                 0,
-                16_384
+                16_384,
+                i16::MIN,
+                i16::MIN
             ]
         );
         // I24_MAX is above 16-bit full scale too.
-        assert_eq!(counts, GuardCounts::new(5, 3));
+        assert_eq!(counts, GuardCounts::new(7, 3));
     }
 
     #[test]
@@ -1614,11 +1651,13 @@ mod tests {
                 0,
                 0,
                 0,
-                1 << 30
+                1 << 30,
+                i32::MIN,
+                i32::MIN
             ]
         );
-        // +1.0, f32::MAX and f32::MIN.
-        assert_eq!(counts, GuardCounts::new(3, 3));
+        // +1.0, f32::MAX, f32::MIN, the float below -1.0 and -1.5.
+        assert_eq!(counts, GuardCounts::new(5, 3));
     }
 
     #[test]
@@ -1664,26 +1703,27 @@ mod tests {
 
     /// The bug this guard is for, through cpal's own conversion: a sample
     /// at full scale, +1.0, wrapped to the most negative value a 24-bit
-    /// card has, and one above it to another negative one. Guarded, both
-    /// are the largest positive value.
+    /// card has, and one above it to another negative one; the float just
+    /// below -1.0 wrapped to the most positive value, and -1.5 to another
+    /// positive one. Guarded, each is the full scale of its own sign.
     #[test]
-    fn a_full_scale_sample_wrapped_negative_on_a_24_bit_card_and_no_longer_does() {
-        let loud = [1.0f32, 1.5];
-        let mut unguarded = [I24::new_unchecked(0); 2];
+    fn samples_beyond_full_scale_wrapped_on_a_24_bit_card_and_no_longer_do() {
+        let loud = [1.0f32, 1.5, below(-1.0), -1.5];
+        let mut unguarded = [I24::new_unchecked(0); 4];
         to_device(&loud, &mut unguarded);
-        assert_eq!(heard_24(unguarded[0]), -8_388_608);
-        assert_eq!(heard_24(unguarded[1]), -4_194_304);
+        let heard: Vec<i32> = unguarded.iter().map(|s| heard_24(*s)).collect();
+        assert_eq!(heard, [-8_388_608, -4_194_304, 8_388_607, 4_194_304]);
 
         let mut floats = loud;
-        let mut guarded = [I24::new_unchecked(0); 2];
+        let mut guarded = [I24::new_unchecked(0); 4];
         to_card(
             &mut floats,
             &mut guarded,
             OutputLimit::integer(24),
             &GuardCounters::new(),
         );
-        assert_eq!(heard_24(guarded[0]), 8_388_607);
-        assert_eq!(heard_24(guarded[1]), 8_388_607);
+        let heard: Vec<i32> = guarded.iter().map(|s| heard_24(*s)).collect();
+        assert_eq!(heard, [8_388_607, 8_388_607, -8_388_608, -8_388_608]);
     }
 
     #[test]

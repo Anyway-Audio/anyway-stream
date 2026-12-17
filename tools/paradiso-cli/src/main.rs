@@ -500,6 +500,7 @@ fn run(cli: Cli) -> Result<()> {
             card_cycle_ms,
             card_headroom,
         } => {
+            headroom_has_a_card(card_headroom, play || device.is_some() || card.is_some())?;
             let output = match (play, device) {
                 (_, Some(name)) => Output::Named(name),
                 (true, None) => Output::Default,
@@ -1616,6 +1617,17 @@ enum StreamSource {
     /// Fetched from its device, whose address is known.
     Rtsp(String),
     SdpFile(PathBuf),
+}
+
+/// `receive --card-headroom` is refused when there is no card to play to
+/// (`has_card`: `--play`, `--device` or `--card`), rather than ignored.
+fn headroom_has_a_card(card_headroom: bool, has_card: bool) -> Result<()> {
+    if card_headroom && !has_card {
+        return Err(
+            "--card-headroom needs a sound card to play to: give --play, --device or --card".into(),
+        );
+    }
+    Ok(())
 }
 
 /// The guard's words for a status line, after `before`, when it changed
@@ -4462,6 +4474,11 @@ mod tests {
         ]));
         assert!(!parsed(&["paradiso", "card"]));
         assert!(parsed(&["paradiso", "card", "--card-headroom"]));
+        // With nothing to play to, refused rather than ignored.
+        let refused = headroom_has_a_card(true, false).unwrap_err().to_string();
+        assert!(refused.contains("needs a sound card"), "{refused}");
+        assert!(headroom_has_a_card(true, true).is_ok());
+        assert!(headroom_has_a_card(false, false).is_ok());
         assert_eq!(guard_note(GuardCounts::default(), ", "), "");
         assert_eq!(
             guard_note(GuardCounts::new(7, 1), ", "),

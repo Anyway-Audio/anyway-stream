@@ -9,17 +9,20 @@ marked **Breaking**. From beta 1 see "What beta means" below.
 
 ### Fixed: safety, what reaches a sound card
 
-- **A full-scale sample played on a 24-bit integer sound card came out at
-  full scale with the wrong sign.** `paradiso-audio` converted floats to a
-  card's integers with `cpal`'s conversion (`dasp_sample` 0.11), which has
-  no range check for 24 bits: a sample at exactly +1.0 became -8388608, the
-  most negative value the card has, a full-scale click of the wrong
-  polarity; anything above +1.0 wrapped to another negative value (1.5 to
-  -4194304), and +infinity or a huge value to -1. That is loud, and
-  harmful to speakers. Samples at or past full scale do reach the card:
-  feeds sharing an output add up, and the resampler overshoots on a
-  full-scale signal. 16- and 32-bit cards saturated instead (no wrap),
-  but +infinity and -infinity played as full scale there.
+- **On a 24-bit integer sound card, any sample outside -1.0 to just under
+  +1.0 wrapped, and its sign could flip.** `paradiso-audio` converted
+  floats to a card's integers with `cpal`'s conversion (`dasp_sample`
+  0.11), which has no range check for 24 bits: the card keeps the low 24
+  bits of the scaled value. A sample at exactly +1.0 became -8388608, a
+  full-scale click of the wrong polarity; 1.5 became -4194304. Below -1.0
+  it mirrored: -1 - 2^-23 became +8388607 (full scale, wrong polarity) and
+  -1.5 became +4194304. Further out the result depended on the value
+  (2.5 played as +4194304; +infinity or anything from 256 up as -1). That
+  is loud, and harmful to speakers. Samples at or past full scale do reach
+  the card: feeds sharing an output add up, and (from reading the code,
+  not measured) the resampler's 64-tap sum can overshoot on a full-scale
+  signal. 16- and 32-bit cards saturated instead (no wrap), but +infinity
+  and -infinity played as full scale there.
 - Now every card output passes through a guard first, on by default:
   samples that are not numbers (NaN, infinities) become silence and are
   counted; samples beyond the card's full scale are clamped to it and
@@ -29,11 +32,15 @@ marked **Breaking**. From beta 1 see "What beta means" below.
   become zero. The guard takes no lock and asks for no memory in the
   audio callback. It covers the `cpal` output (`receive --play` and
   `--device`, `Output`), the PipeWire card programs record from
-  (`receive --card`), and the card bridge's writes to the Mac card's
-  inputs (`paradiso card`).
+  (`receive --card`), the card bridge's writes to the Mac card's inputs
+  (`paradiso card`), and the Mac card bench tool's `paradiso-card loop`,
+  which writes the card's outputs back to its inputs (it prints its
+  counts at exit).
 - A float card is clamped to -1.0..=1.0 by default. `--card-headroom`
   (`receive` and `card`) lets samples beyond full scale through to a float
-  card; it is refused for an integer card, which is always clamped.
+  card; it is refused for an integer card, which is always clamped, and
+  on `receive` without a card to play to (`--play`, `--device` or
+  `--card`).
 - The status line says `N samples clamped, M non-finite` (since the card
   opened) when either is not nought: on `receive` in the card's part, and
   on `paradiso card` in the card's part.
@@ -45,7 +52,7 @@ marked **Breaking**. From beta 1 see "What beta means" below.
   `GuardCounters`, `guard_words`).
 - `paradiso-audio`: `OutputOptions` (`card_headroom`,
   `with_card_headroom`), `Output::open_with`, `Output::guarded`,
-  `Player::guarded`, `start_playback_anchored_with`.
+  `Player::guarded`, `start_playback_with`, `start_playback_anchored_with`.
 - `paradiso-card-bridge`: `BridgeConfig::card_headroom`,
   `BridgeState::inputs_clamped` and `BridgeState::inputs_non_finite` (both
   types are non-exhaustive: not breaking).

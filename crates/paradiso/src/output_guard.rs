@@ -8,12 +8,14 @@
 //!
 //! A sum of feeds, or a resampler's overshoot on a full-scale signal, can
 //! go past full scale, and an absurdly large sample can become infinite or
-//! not a number on the way. A float sample at or beyond full scale does
-//! not clip on every path to a card: the conversion to 24-bit integers
-//! that `cpal` uses (`dasp_sample` 0.11, `f32` to `I24`) has no range
-//! check, so +1.0 comes out as the most negative 24-bit value, at full
-//! scale, of the wrong sign. [`OutputLimit::integer`] is the clamp that
-//! keeps such a conversion in range.
+//! not a number on the way. A float sample outside full scale does not
+//! clip on every path to a card: the conversion to 24-bit integers that
+//! `cpal` uses (`dasp_sample` 0.11, `f32` to `I24`) has no range check,
+//! and the card keeps the low 24 bits, so any sample outside -1.0 to just
+//! under +1.0 wraps, its sign possibly flipped: +1.0 comes out as the most
+//! negative 24-bit value, and -1 - 2^-23 as the most positive, each a
+//! full-scale click of the wrong polarity. [`OutputLimit::integer`] is the
+//! clamp that keeps such a conversion in range.
 //!
 //! [`guard`] runs in a sound card's callback: it asks for no memory, takes
 //! no lock, and [`GuardCounters`] counts with relaxed atomics.

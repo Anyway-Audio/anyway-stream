@@ -90,7 +90,7 @@ command stops with an error.
 | `--hold-delay` | off | With `--stream-clock`, follow changes in the network's delay ten times more slowly. |
 | `--card [NAME]` | off; `Paradiso in` if given with no name | Make a PipeWire sound card that programs can record the stream from, clocked by the stream. Linux, in builds with the `pipewire` feature. Conflicts with `--play` and `--device`. |
 | `--card-cycle-ms <MS>` | 5 | With `--card`, the length of each cycle. 1 to 20. |
-| `--card-headroom` | off | Let samples beyond full scale through to a float sound card (`--play`, `--device`, `--card`) unclamped. Refused for a card of integer samples, which is always clamped to its full scale. By default every card output is clamped to full scale, and samples that are not numbers are made silence; the status line says `N samples clamped, M non-finite` when either happened. |
+| `--card-headroom` | off | Let samples beyond full scale through to a float sound card (`--play`, `--device`, `--card`) unclamped. Refused for a card of integer samples, which is always clamped to its full scale, and refused without `--play`, `--device` or `--card`. By default every card output is clamped to full scale, and samples that are not numbers are made silence; the status line says `N samples clamped, M non-finite` when either happened. |
 
 ## `paradiso send`
 

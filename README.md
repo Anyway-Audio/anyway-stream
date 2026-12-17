@@ -109,10 +109,12 @@ reports go through the issue forms; security reports privately (see
 
 Since 0.1.0-beta.2 (unreleased; see [CHANGELOG.md](CHANGELOG.md)):
 
-- Fixed, safety: a full-scale sample (+1.0) played on a 24-bit integer
-  sound card came out as full-scale negative, and anything louder wrapped
-  too; `cpal`'s 24-bit conversion has no range check. Every card output
-  (`receive --play`/`--device`, `receive --card`, `paradiso card`) is now
+- Fixed, safety: on a 24-bit integer sound card any sample outside -1.0
+  to just under +1.0 wrapped, its sign possibly flipped: +1.0 played as
+  full-scale negative, and just below -1.0 as full-scale positive.
+  `cpal`'s 24-bit conversion has no range check. Every card output
+  (`receive --play`/`--device`, `receive --card`, `paradiso card`, the
+  bench tool's `paradiso-card loop`) is now
   clamped to the card's full scale first, with samples that are not
   numbers made silence, and the status line counts both
   (`N samples clamped, M non-finite`). `--card-headroom` lets a float
