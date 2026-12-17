@@ -7,7 +7,12 @@ marked **Breaking**. From beta 1 see "What beta means" below.
 
 ## Unreleased
 
-Nothing yet.
+- `paradiso`: `PtpService::receive_counts` (a `ReceiveCounts`: datagrams
+  received, discarded off-link, arrivals unchecked, discarded after a sleep,
+  malformed, for another domain, not for this kind of clock, Announces
+  heard, and the last `Refusal`) and `PtpService::interface_index`, for
+  telling a PTP clock that heard nothing from one that heard and refused.
+  Additions only.
 
 ## `paradiso` 0.1.0-beta.2 and the crates released with it (2026-12-17)
 

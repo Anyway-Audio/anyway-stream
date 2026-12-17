@@ -289,6 +289,30 @@ fn a_quick_plan_on_loopback_passes_with_every_sample_exact() {
     assert!(figure(ptp, "b_ptp_events").contains("took over"));
     assert!(figure(ptp, "a_ptp_events").contains("followed a master"));
     assert!(figure(ptp, "a_ptp_events").contains("locked"));
+    // Each side's receiver counters are in the report: A followed B, so it
+    // received and heard announces; B received A's delay requests (and its
+    // own messages, looped back). On loopback nothing is off-link or of
+    // another domain, and nothing was refused.
+    for side in ["a", "b"] {
+        assert!(number(ptp, &format!("{side}_ptp_received")) > 0, "{side}");
+        assert_eq!(number(ptp, &format!("{side}_ptp_off_link")), 0, "{side}");
+        assert_eq!(
+            number(ptp, &format!("{side}_ptp_other_discards")),
+            0,
+            "{side}"
+        );
+        assert_eq!(
+            figure(ptp, &format!("{side}_ptp_last_refusal")),
+            "none",
+            "{side}"
+        );
+        figure(ptp, &format!("{side}_ptp_unchecked"));
+    }
+    assert!(number(ptp, "a_ptp_announces") > 0);
+    // The listener's own PTP figures carry the same counters.
+    let own = end.ptp.as_ref().expect("the listener's own PTP figures");
+    assert!(own.rx_received > 0 && own.rx_announces > 0, "{own:?}");
+    assert_eq!(own.rx_off_link, 0, "{own:?}");
     // The listener printed the same report, and its own view passed.
     assert!(end.passed(), "{end:?}");
     assert_eq!(end.report.join("\n") + "\n", report.text());

@@ -78,7 +78,7 @@ use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -414,6 +414,130 @@ struct Shared {
     /// Times the interface came back: each receiving thread looks it up
     /// again ([`Arrivals::link_back`]).
     link_backs: AtomicU64,
+    /// The counts of [`PtpService::receive_counts`] not held above.
+    received: AtomicU64,
+    malformed: AtomicU64,
+    other_domain: AtomicU64,
+    not_for_us: AtomicU64,
+    announces: AtomicU64,
+    /// [`Refusal`] of the last message refused, as its code; 0 for none.
+    last_refusal: AtomicU8,
+    /// The interface's index as found at start, 0 when not found.
+    interface_index: AtomicU32,
+}
+
+/// Why a `PtpService` last refused a message it received
+/// ([`ReceiveCounts::last_refusal`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Refusal {
+    /// It came in on another interface than the service's.
+    OtherInterface,
+    /// With `PtpConfig::on_link_only`, from an address off the interface's
+    /// subnets.
+    OffLink,
+    /// Discarded unread, queued from before a sleep.
+    Stale,
+    /// Not a PTP message this library can read.
+    Malformed,
+    /// For another PTP domain than the service's.
+    OtherDomain,
+    /// Not for a clock like this one (another transportSpecific, or from an
+    /// alternate master).
+    NotForUs,
+}
+
+impl Refusal {
+    fn code(self) -> u8 {
+        match self {
+            Refusal::OtherInterface => 1,
+            Refusal::OffLink => 2,
+            Refusal::Stale => 3,
+            Refusal::Malformed => 4,
+            Refusal::OtherDomain => 5,
+            Refusal::NotForUs => 6,
+        }
+    }
+
+    fn from_code(code: u8) -> Option<Refusal> {
+        Some(match code {
+            1 => Refusal::OtherInterface,
+            2 => Refusal::OffLink,
+            3 => Refusal::Stale,
+            4 => Refusal::Malformed,
+            5 => Refusal::OtherDomain,
+            6 => Refusal::NotForUs,
+            _ => return None,
+        })
+    }
+
+    /// A short phrase for it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Refusal::OtherInterface => "came in on another interface",
+            Refusal::OffLink => "from an address off the interface's subnets",
+            Refusal::Stale => "queued from before a sleep",
+            Refusal::Malformed => "not a readable PTP message",
+            Refusal::OtherDomain => "for another PTP domain",
+            Refusal::NotForUs => "not for this kind of clock",
+        }
+    }
+}
+
+/// What a `PtpService`'s receiving threads did with what came in, for
+/// telling "nothing arrived" from "arrived and was refused". More fields
+/// may come.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ReceiveCounts {
+    /// Datagrams read on the two PTP ports, before any check.
+    pub received: u64,
+    /// As [`ClockStatus::off_link_discarded`].
+    pub off_link_discarded: u64,
+    /// As [`ClockStatus::arrivals_unchecked`].
+    pub arrivals_unchecked: u64,
+    /// As [`ClockStatus::stale_discarded`] (also counts those refused
+    /// after a sleep).
+    pub stale_discarded: u64,
+    /// Heard, but not a message this library can read.
+    pub malformed: u64,
+    /// Heard, for another domain than the service's.
+    pub other_domain: u64,
+    /// Heard, but not for this kind of clock ([`Refusal::NotForUs`]).
+    pub not_for_us: u64,
+    /// Announce messages heard that passed those checks (before the clock
+    /// decides whether to follow the sender).
+    pub announces_heard: u64,
+    /// The reason for the last refusal of any kind above; `None` if none.
+    pub last_refusal: Option<Refusal>,
+}
+
+impl Shared {
+    fn refuse(&self, why: Refusal) {
+        self.last_refusal.store(why.code(), Ordering::Relaxed);
+    }
+
+    /// Counts what a message heard is, by the checks the clock makes first.
+    fn classify(&self, message: &[u8]) {
+        match ptp::parse(message) {
+            Err(_) => {
+                self.malformed.fetch_add(1, Ordering::Relaxed);
+                self.refuse(Refusal::Malformed);
+            }
+            Ok((header, _)) if header.domain != self.domain => {
+                self.other_domain.fetch_add(1, Ordering::Relaxed);
+                self.refuse(Refusal::OtherDomain);
+            }
+            Ok((header, _)) if crate::follower::not_for_us(message, &header) => {
+                self.not_for_us.fetch_add(1, Ordering::Relaxed);
+                self.refuse(Refusal::NotForUs);
+            }
+            Ok((_, ptp::Message::Announce(_))) => {
+                self.announces.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(_) => {}
+        }
+    }
 }
 
 /// Messages a receiving thread discards, at most, when it drains its
@@ -583,6 +707,13 @@ impl Shared {
             off_link: AtomicU64::new(0),
             unchecked: AtomicU64::new(0),
             link_backs: AtomicU64::new(0),
+            received: AtomicU64::new(0),
+            malformed: AtomicU64::new(0),
+            other_domain: AtomicU64::new(0),
+            not_for_us: AtomicU64::new(0),
+            announces: AtomicU64::new(0),
+            last_refusal: AtomicU8::new(0),
+            interface_index: AtomicU32::new(0),
         }
     }
 
@@ -1224,6 +1355,9 @@ impl PtpService {
             config.domain,
             monitor,
         ));
+        clock
+            .interface_index
+            .store(arrivals.index.unwrap_or(0), Ordering::Relaxed);
         let stop = Arc::new(AtomicBool::new(false));
         let sockets = Arc::new(Sockets {
             event: event.try_clone()?,
@@ -1452,6 +1586,31 @@ impl PtpService {
         status
     }
 
+    /// What the receiving threads did with what came in: how much, and how
+    /// much was refused and why. Reads atomics; it does not take the
+    /// clock's lock.
+    pub fn receive_counts(&self) -> ReceiveCounts {
+        let c = &self.clock;
+        ReceiveCounts {
+            received: c.received.load(Ordering::Relaxed),
+            off_link_discarded: c.off_link.load(Ordering::Relaxed),
+            arrivals_unchecked: c.unchecked.load(Ordering::Relaxed),
+            stale_discarded: c.discarded.load(Ordering::Relaxed),
+            malformed: c.malformed.load(Ordering::Relaxed),
+            other_domain: c.other_domain.load(Ordering::Relaxed),
+            not_for_us: c.not_for_us.load(Ordering::Relaxed),
+            announces_heard: c.announces.load(Ordering::Relaxed),
+            last_refusal: Refusal::from_code(c.last_refusal.load(Ordering::Relaxed)),
+        }
+    }
+
+    /// The index of the interface the service runs on, as found from its
+    /// address when it started; `None` when the system did not say. (The
+    /// arrival check looks it up again if the interface comes back.)
+    pub fn interface_index(&self) -> Option<u32> {
+        Some(self.clock.interface_index.load(Ordering::Relaxed)).filter(|i| *i != 0)
+    }
+
     /// The record of sleeps this service reads, for a send session timed
     /// by it to read the same one.
     pub(crate) fn sleep_monitor(&self) -> &'static SleepMonitor {
@@ -1592,20 +1751,27 @@ fn spawn_receiver(
                 }
                 let heard = match net::recv_addressed_on(&socket, &mut buf) {
                     Ok((received, addressing, on)) => {
+                        clock.received.fetch_add(1, Ordering::Relaxed);
                         let heard = arrivals.hear(addressing, on, local_now_ns());
                         Ok((received, addressing, heard))
                     }
                     Err(error) => Err(error),
                 };
                 match heard {
-                    Ok((_, _, Heard::OtherInterface | Heard::OffLink)) => {
+                    Ok((_, _, heard @ (Heard::OtherInterface | Heard::OffLink))) => {
                         clock.off_link.fetch_add(1, Ordering::Relaxed);
+                        clock.refuse(if heard == Heard::OffLink {
+                            Refusal::OffLink
+                        } else {
+                            Refusal::OtherInterface
+                        });
                     }
                     Ok((received, addressing, heard)) => {
                         if heard == Heard::Unchecked {
                             clock.unchecked.fetch_add(1, Ordering::Relaxed);
                         }
                         let message = &buf[..received.length];
+                        clock.classify(message);
                         match clock.with_message(port, |clock| {
                             clock.handle_message_from(
                                 message,
@@ -1618,6 +1784,7 @@ fn spawn_receiver(
                             }
                             None => {
                                 clock.discarded.fetch_add(1, Ordering::Relaxed);
+                                clock.refuse(Refusal::Stale);
                             }
                         }
                     }
@@ -2175,6 +2342,54 @@ mod tests {
         // Asked once: a second look drains nothing more.
         service.clock.drain_if_asked(Port::Event, &socket);
         assert_eq!(service.status().stale_discarded, 5);
+    }
+
+    #[test]
+    fn what_came_in_is_counted_by_why_it_was_refused() {
+        let plan = Plan::new(
+            &PtpConfig::follow(0),
+            LinkKind::Wired,
+            port_identity(5),
+            false,
+        );
+        let service = by_hand(plan);
+        let delay_req = |domain: u8, first_octet: u8| {
+            let mut bytes = ptp::write(
+                &ptp::Header {
+                    message_type: ptp::DELAY_REQ,
+                    domain,
+                    flags: 0,
+                    correction: 0,
+                    source: port_identity(8),
+                    sequence_id: 1,
+                    log_interval: 0x7f,
+                },
+                &ptp::Message::DelayReq { origin_ns: 0 },
+            )
+            .unwrap();
+            bytes[0] = first_octet;
+            bytes
+        };
+        let counts = service.receive_counts();
+        assert_eq!(counts, ReceiveCounts::default());
+        service.clock.classify(&[1, 2, 3]);
+        assert_eq!(
+            service.receive_counts().last_refusal,
+            Some(Refusal::Malformed)
+        );
+        service.clock.classify(&delay_req(9, ptp::DELAY_REQ));
+        assert_eq!(
+            service.receive_counts().last_refusal,
+            Some(Refusal::OtherDomain)
+        );
+        service.clock.classify(&delay_req(0, 0x10 | ptp::DELAY_REQ));
+        let counts = service.receive_counts();
+        assert_eq!(counts.last_refusal, Some(Refusal::NotForUs));
+        assert_eq!(
+            (counts.malformed, counts.other_domain, counts.not_for_us),
+            (1, 1, 1)
+        );
+        assert_eq!(counts.announces_heard, 0);
     }
 
     #[test]

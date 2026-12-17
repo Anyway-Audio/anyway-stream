@@ -24,7 +24,7 @@ use std::net::Ipv4Addr;
 use crate::figures::{EventFigures, PtpFigures, RecvFigures, SendFigures};
 
 /// The version of these messages. A peer with another is refused.
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 /// The longest line, newline included.
 pub const MAX_LINE: usize = 4096;
 /// The most fields a line may have.
@@ -1186,8 +1186,8 @@ pub(crate) mod tests {
         let mut lines: Vec<Vec<u8>> = vec![
             vec![b'A'; MAX_LINE],
             vec![b'A'; MAX_LINE * 4],
-            b"HELLO version=4 os=\xff\xfe crate=x link=wired serve=0".to_vec(),
-            "HELLO version=4 os=caf\u{e9} crate=x link=wired serve=0"
+            b"HELLO version=5 os=\xff\xfe crate=x link=wired serve=0".to_vec(),
+            "HELLO version=5 os=caf\u{e9} crate=x link=wired serve=0"
                 .as_bytes()
                 .to_vec(),
             b"".to_vec(),
@@ -1228,23 +1228,23 @@ pub(crate) mod tests {
                 .to_vec(),
             b"SEND id=1 channels=2 seconds=5 group=239.69.1.1".to_vec(),
             b"SEND id=1 channels=2 seconds=5 dest=192.0.2.1".to_vec(),
-            b"HELLO version=5 os=x crate=x link=wired serve=0".to_vec(),
+            b"HELLO version=6 os=x crate=x link=wired serve=0".to_vec(),
             b"HELLO version=0 os=x crate=x link=wired serve=0".to_vec(),
             b"HELLO os=x crate=x link=wired serve=0".to_vec(),
-            b"HELLO version=4 os=x crate=x link=fibre serve=0".to_vec(),
-            b"HELLO version=4 os=x crate=x link=wired serve=2".to_vec(),
-            b"HELLO version=4 os=x%zz crate=x link=wired serve=0".to_vec(),
-            b"HELLO version=4 os=x%0A crate=x link=wired serve=0".to_vec(),
+            b"HELLO version=5 os=x crate=x link=fibre serve=0".to_vec(),
+            b"HELLO version=5 os=x crate=x link=wired serve=2".to_vec(),
+            b"HELLO version=5 os=x%zz crate=x link=wired serve=0".to_vec(),
+            b"HELLO version=5 os=x%0A crate=x link=wired serve=0".to_vec(),
             // Escapes a peer could have the terminal act on: ESC, 8-bit
             // CSI, OSC 52, a carriage return, a bidirectional override.
             // Text on the wire is printable ASCII only.
-            b"HELLO version=4 os=x%1B%5B2J crate=x link=wired serve=0".to_vec(),
-            b"HELLO version=4 os=x%C2%9B crate=x link=wired serve=0".to_vec(),
+            b"HELLO version=5 os=x%1B%5B2J crate=x link=wired serve=0".to_vec(),
+            b"HELLO version=5 os=x%C2%9B crate=x link=wired serve=0".to_vec(),
             b"BYE reason=x%1B%5D52%3Bc%3BeA%3D%3D%07".to_vec(),
             b"BYE reason=x%0D".to_vec(),
             b"BYE reason=x%E2%80%AE".to_vec(),
             b"BYE reason=x\x1b[2J".to_vec(),
-            b"HELLO version=4 os=x crate=x link=wired serve=0 grandmaster=1".to_vec(),
+            b"HELLO version=5 os=x crate=x link=wired serve=0 grandmaster=1".to_vec(),
             b"TIME t1=-0".to_vec(),
             b"TIME t1=9223372036854775808".to_vec(),
             b"TIME t1=1.5".to_vec(),
@@ -1278,7 +1278,7 @@ pub(crate) mod tests {
         );
         lines.push(too_many.into_bytes());
         let token = format!(
-            "HELLO version=4 os=x crate=x link=wired serve=0 token={}",
+            "HELLO version=5 os=x crate=x link=wired serve=0 token={}",
             "a".repeat(MAX_TOKEN + 1)
         );
         lines.push(token.into_bytes());
@@ -1309,8 +1309,8 @@ pub(crate) mod tests {
         let error = Request::parse(b"HELLO version=1 os=x crate=x link=wired serve=0").unwrap_err();
         assert_eq!(error, WireError::Version(1));
         assert!(error.to_string().contains("same version"), "{error}");
-        let error = Reply::parse(b"WELCOME version=5").unwrap_err();
-        assert_eq!(error, WireError::Version(5));
+        let error = Reply::parse(b"WELCOME version=6").unwrap_err();
+        assert_eq!(error, WireError::Version(6));
     }
 
     #[test]
