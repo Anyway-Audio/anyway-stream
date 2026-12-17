@@ -1986,15 +1986,15 @@ mod tests {
             self.clock.clone()
         }
         fn feed(&self, map: &[u16]) -> InputFeed {
-            InputFeed {
-                map: map.into(),
-                reader: ring(map.len(), 4_800).1,
-                media: MediaClock {
+            InputFeed::new(
+                map.into(),
+                ring(map.len(), 4_800).1,
+                MediaClock {
                     sample_rate: 48_000,
                     offset: 0,
                 },
-                delay_frames: 480,
-            }
+                480,
+            )
         }
     }
 

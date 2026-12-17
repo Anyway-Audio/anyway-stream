@@ -453,9 +453,33 @@ pub(crate) struct InputFeed {
     pub(crate) media: MediaClock,
     /// How far behind the media clock the stream is read, in frames.
     pub(crate) delay_frames: u32,
+    /// The stream's restarts when the feed was made
+    /// ([`RingReader::restarts`]): after another, the feed is read at the
+    /// old stream's positions until it is made again, and those reads are
+    /// not said ([`RingReader::mark_played`]), so that the new stream's
+    /// packets are not counted late against them.
+    restarts: u64,
 }
 
 impl InputFeed {
+    /// A feed of `map`, read from `reader` by `media` and `delay_frames`.
+    /// Off the real-time thread (the map is allocated by the caller).
+    pub(crate) fn new(
+        map: Box<[u16]>,
+        mut reader: RingReader,
+        media: MediaClock,
+        delay_frames: u32,
+    ) -> InputFeed {
+        let restarts = reader.restarts().0;
+        InputFeed {
+            map,
+            reader,
+            media,
+            delay_frames,
+            restarts,
+        }
+    }
+
     /// A feed whose `channels` stream channels land on the card's inputs
     /// from `first_channel` (from 0) on, in order. Off the real-time thread:
     /// it allocates the map. An input past what a map entry can name is
@@ -474,12 +498,7 @@ impl InputFeed {
                 _ => NO_INPUT - 1,
             })
             .collect();
-        InputFeed {
-            map,
-            reader,
-            media,
-            delay_frames,
-        }
+        InputFeed::new(map, reader, media, delay_frames)
     }
 
     /// Whether every input it names is on a card of `card_inputs` inputs.
@@ -570,8 +589,13 @@ pub(crate) fn assemble_inputs(
         // Said before the frames are read, as a playout says it: a packet
         // stored behind this, its frames already gone to the card as
         // silence, is then counted late (`ReceiveCounts::late`) instead of
-        // being kept without a word.
-        feed.reader.mark_played(start.wrapping_add(frames as u32));
+        // being kept without a word. Lock-free (a compare-exchange that
+        // retries only if another reader marks at the same moment; a
+        // feed's ring has one), allocating nothing. Not after the stream
+        // restarted: these are the old stream's positions.
+        if feed.reader.restarts().0 == feed.restarts {
+            feed.reader.mark_played(start.wrapping_add(frames as u32));
+        }
         let mut done = 0;
         while done < frames {
             let n = piece.min(frames - done);
@@ -1498,8 +1522,8 @@ mod tests {
     /// present, so a packet's last frame had 57 frames (1.3 ms) to be late
     /// by; a packet 1.5 ms late was read before it came, its frames silent.
     /// At 48 kHz the same delay left 2 ms, and the same lateness was
-    /// heard. The least delay now leaves 2 ms after a packet's own length
-    /// at every rate.
+    /// heard. The least delay now leaves 2 ms after a packet of the card's
+    /// packet time, at every rate.
     #[test]
     fn a_packet_late_by_1_5_ms_is_heard_at_44_1_khz_as_at_48_khz() {
         for rate in [44_100, 48_000] {
@@ -1511,6 +1535,44 @@ mod tests {
                 silent.len(),
                 silent.first()
             );
+            // The control: the model does make silence of a packet later
+            // than the room (3 ms, past the 2 ms after the packet).
+            let late = u64::from(rate) * 3 / 1_000;
+            let (silent, _) = feed_read_by_passes(rate, 336, late);
+            assert!(
+                !silent.is_empty(),
+                "{rate} Hz: a packet 3 ms late was heard"
+            );
         }
+    }
+
+    /// After the stream restarts, the feed (still read by the old stream's
+    /// media clock until it is made again) says nothing of how far it read,
+    /// so that the new stream's packets are not counted late against the
+    /// old stream's positions; a feed made after the restart says again.
+    #[test]
+    fn a_feed_says_nothing_of_its_reads_after_the_stream_restarted() {
+        let (mut writer, reader) = ring(2, 4096);
+        writer.put(0, &[0.5; 2 * 480]);
+        let media = MediaClock {
+            sample_rate: 48_000,
+            offset: 0,
+        };
+        let mut feeds = [InputFeed::span(0, 2, reader.clone(), media, 480)];
+        let mut block = vec![0.0f32; 48 * 2];
+        let mut scratch = vec![0.0f32; 48 * 2];
+        let line = locked(0);
+        let mut read = |feeds: &mut [InputFeed], first: u64| {
+            assemble_inputs(&line, feeds, 2, first, 48, &mut block, &mut scratch, 0);
+        };
+        read(&mut feeds, 480);
+        assert_eq!(writer.played(), Some(48));
+        writer.note_restart();
+        writer.reset();
+        read(&mut feeds, 528);
+        assert_eq!(writer.played(), None);
+        let mut feeds = [InputFeed::span(0, 2, reader, media, 480)];
+        read(&mut feeds, 576);
+        assert_eq!(writer.played(), Some(144));
     }
 }

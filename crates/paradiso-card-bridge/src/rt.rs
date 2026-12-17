@@ -81,9 +81,11 @@ pub(crate) fn send_behind(output_lag: u32, format: CardFormat) -> i64 {
 
 /// The least delay, in frames, a receive is read at on a card of
 /// `input_lead` ([`crate::line::CardIo::input_lead`]) running at
-/// `format`: the input lead, a packet (a packet's first frame cannot
-/// arrive before its last has been sent, a packet later), and 2 ms beyond
-/// that for the packet to be late by. 288 on the Mac's card (6 ms); 480
+/// `format`: the input lead, a packet of the card's packet time (a
+/// packet's first frame cannot arrive before its last has been sent, a
+/// packet later), and 2 ms beyond that for the packet to be late by. A
+/// feed sent in longer packets than the card's has less room than that,
+/// by the difference. 288 on the Mac's card (6 ms); 480
 /// on PipeWire's at 48 kHz, 473 at 44.1 kHz.
 ///
 /// Counting the packet inside the 2 ms, as the engine's margin does for
@@ -1635,14 +1637,14 @@ impl Session for HostReceive {
     /// Its width is the stream's, which equals the map's (checked before
     /// it started).
     fn feed(&self, map: &[u16]) -> InputFeed {
-        InputFeed {
-            map: map.into(),
-            reader: self.session.reader(),
-            media: self.session.media(),
+        InputFeed::new(
+            map.into(),
+            self.session.reader(),
+            self.session.media(),
             // Never read nearer than the card's least delay: the engine
             // sees to that ([`least_delay`]).
-            delay_frames: self.session.read_behind_frames(),
-        }
+            self.session.read_behind_frames(),
+        )
     }
 }
 

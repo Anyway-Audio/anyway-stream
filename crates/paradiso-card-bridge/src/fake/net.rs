@@ -296,12 +296,12 @@ impl Session for FakeSession {
         self.clock.clone()
     }
     fn feed(&self, map: &[u16]) -> InputFeed {
-        InputFeed {
-            map: map.into(),
-            reader: ring(self.channels, 4_800).1,
-            media: self.media,
-            delay_frames: self.media.sample_rate / 100,
-        }
+        InputFeed::new(
+            map.into(),
+            ring(self.channels, 4_800).1,
+            self.media,
+            self.media.sample_rate / 100,
+        )
     }
 }
 
