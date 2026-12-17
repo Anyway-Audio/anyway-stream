@@ -3,7 +3,7 @@
 # The CLA versions, each with the SHA-256 of CLA.md as published on the
 # main branch for that version (scripts/check-cla.sh reads these lines):
 #
-# CLA version 0.1: SHA-256 ade037d187a744541e5440bc893a493ef4230b76e6e7b648b7e32713f838699d
+# CLA version 0.1: SHA-256 5da74ea2484592207afdd637d0b56f6a244f576da06d114542947a0ef2c690a0
 #
 # To sign: add a line at the end of this file, in a commit you author
 # yourself in your first pull request. The line gives your GitHub login,

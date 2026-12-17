@@ -29,8 +29,19 @@
 #   "LOGIN VERSION [DATE]".
 # - CLA_BASE_SIGNATURES (optional): the base branch's CLA-SIGNATURES. Then
 #   every signature line there must still be in CLA_SIGNATURES (lines are
-#   only added), and the CLA versions that exist are taken from it.
+#   only added), every "# CLA version" line there must be in it unchanged
+#   (a changed CLA.md is a new version line, never a new hash for an old
+#   one), and the CLA versions that exist are taken from it.
 #
+# sha256 FILE: its SHA-256 (sha256sum, or shasum on macOS).
+sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | cut -d' ' -f1
+  else
+    shasum -a 256 "$1" | cut -d' ' -f1
+  fi
+}
+
 # The CLA versions that exist are the header lines
 # "# CLA version V: SHA-256 HASH" (HASH: of CLA.md, as published).
 #
@@ -88,6 +99,12 @@ check() {
   fi
 
   if [ -n "$base" ]; then
+    while IFS= read -r line; do
+      if ! grep -qxF -- "$line" "$signatures"; then
+        echo "::error::the line \"$line\" of the base branch's CLA-SIGNATURES is changed or missing: a recorded CLA version is never edited; a changed CLA.md gets a new version line"
+        bad=1
+      fi
+    done < <(grep '^# CLA version ' "$base" || true)
     while IFS= read -r line; do
       if ! signature_lines "$signatures" | grep -qxF -- "$line"; then
         echo "::error::the signature line \"$line\" of the base branch is missing: lines in CLA-SIGNATURES are only ever added"
@@ -170,6 +187,10 @@ self_test() {
   printf '%s\nalice 0.1 2027-01-01\nBob 0.1\n' "$h" >"$t/pr"
   printf '%s\nbob 0.1\n' "$h" >"$t/dropped"
   printf '%s\nalice 0.1 2027-01-01\nbob 9.9\n' "$h" >"$t/badver"
+  printf '%s\nalice 0.1 2027-01-01\nbob 0.1\n' "${h%0}1" >"$t/edited"
+  printf 'alice 0.1 2027-01-01\nbob 0.1\n' >"$t/unversioned"
+  printf '%s\n# CLA version 0.2: SHA-256 %s\nalice 0.1 2027-01-01\nbob 0.1\n' "$h" \
+    1111111111111111111111111111111111111111111111111111111111111111 >"$t/newver"
   # expect WANT NAME OPENER COMMITS [SIGNATURES]: runs the check, WANT pass or fail.
   expect() {
     local want=$1 name=$2 opener=$3 commits=$4 sigs=${5:-$t/pr} got
@@ -198,11 +219,15 @@ self_test() {
   expect fail "no commits" bob ''
   expect fail "a base signature removed" bob 'a\tbob\n' "$t/dropped"
   expect fail "a version that does not exist" bob 'a\tbob\n' "$t/badver"
+  expect fail "the recorded hash of a version edited" bob 'a\tbob\n' "$t/edited"
+  expect fail "the recorded hash of a version edited, maintainer's pull request" TheChaseFiore 'a\tTheChaseFiore\n' "$t/edited"
+  expect fail "a version line removed" bob 'a\tbob\n' "$t/unversioned"
+  expect pass "a new version line beside the old one" bob 'a\tbob\n' "$t/newver"
   expect fail "250 commits" TheChaseFiore "$(for i in $(seq 250); do printf 'c%s\\tTheChaseFiore\\n' "$i"; done)"
 
   latest=$(versions CLA-SIGNATURES | tail -n 1)
   recorded=$(sed -n "s/^# CLA version $latest: SHA-256 \([0-9a-f]\{64\}\)$/\1/p" CLA-SIGNATURES)
-  hash=$(sha256sum CLA.md | cut -d' ' -f1)
+  hash=$(sha256 CLA.md)
   if [ -n "$latest" ] && [ "$hash" = "$recorded" ]; then
     echo "ok: CLA.md is CLA version $latest as CLA-SIGNATURES records it"
   else

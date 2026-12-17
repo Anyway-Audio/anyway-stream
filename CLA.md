@@ -1,6 +1,8 @@
 # Individual Contributor Licence Agreement
 
-> **Draft, pending legal review.** Until this agreement is final, outside code contributions are on hold (see CONTRIBUTING.md); issues and discussions are welcome. Nothing here is legal advice.
+> **Draft, pending legal review.** Until this agreement is final, outside
+> code contributions are on hold (see CONTRIBUTING.md); issues and
+> discussions are welcome. Nothing here is legal advice.
 
 CLA version 0.1, for Paradiso (https://github.com/TheChaseFiore/paradiso).
 The text you sign is this version as published on the main branch,
@@ -36,9 +38,12 @@ any other purpose.
   legal entity to whom the copyright in all or part of Paradiso, or an
   exclusive licence of it, is later transferred, by whatever form of
   transfer. This agreement, the promise in section 3 included, binds them
-  as it binds him.
-- **"Project"**: Paradiso, AES67 audio over IP, as published in https://github.com/TheChaseFiore/paradiso and in the packages
-  made from it.
+  as it binds him, and the Maintainer will make such a transfer, or grant
+  such an exclusive licence, only to someone who accepts section 3 in
+  writing.
+- **"Project"**: Paradiso, AES67 audio over IP, as published in
+  https://github.com/TheChaseFiore/paradiso and in the packages made from
+  it.
 - **"Contribution"**: any original work of authorship, including any
   change or addition to an existing work, that You intentionally submit to
   the Maintainer for inclusion in the Project: a commit in a pull request
@@ -126,18 +131,18 @@ on behalf of a third party: [named here]".
 
 ## 8. Signing, and changes
 
-You sign this agreement by adding a line to the file `CLA-SIGNATURES` in
-the repository above, in a commit that You author with an email address
-linked to Your GitHub account, as part of a pull request. The line gives
-Your GitHub login, the version of this agreement You sign and the date, for
+You sign this agreement by adding a line to the file `CLA-SIGNATURES` in the
+repository above, in a commit that You author with an email address linked
+to Your GitHub account, as part of a pull request. The line gives Your
+GitHub login, the version of this agreement You sign and the date, for
 example `octocat 0.1 2027-01-15`. Your signature applies to that version of
 this agreement as published on the main branch, the text whose SHA-256 the
 header of CLA-SIGNATURES on the main branch records for it (version 0.1 is
-also to be tagged `cla-v0.1`), not to any text a pull request proposes,
-and to all Your Contributions to the Project, past and future. A later
-version binds You only if You sign it too. The Developer Certificate of Origin sign-off
-that every commit also carries (`git commit -s`; see CONTRIBUTING.md) is in
-addition to this agreement.
+also to be tagged `cla-v0.1`), not to any text a pull request proposes, and
+to all Your Contributions to the Project, past and future. A later version
+binds You only if You sign it too. The Developer Certificate of Origin
+sign-off that every commit also carries (`git commit -s`; see
+CONTRIBUTING.md) is in addition to this agreement.
 
 You agree to notify the Maintainer of any facts or circumstances of which
 You become aware that would make these representations inaccurate in any

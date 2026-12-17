@@ -27,8 +27,9 @@ Two things go with every contribution:
    GitHub login, the CLA version (it is at the top of CLA.md) and the date,
    e.g. `octocat 0.1 2027-01-15`. You sign the text of that version as
    published on the main branch, identified by the SHA-256 that
-   CLA-SIGNATURES records for it, not any text a pull request proposes. Author your commits with an email address linked to your
-   GitHub account (the `users.noreply.github.com` address will do).
+   CLA-SIGNATURES records for it, not any text a pull request proposes.
+   Author your commits with an email address linked to your GitHub account
+   (the `users.noreply.github.com` address will do).
 
    CI's "CLA signatures" job is a reminder and a record, not proof of
    identity. A pull request opened by the maintainer or by Dependabot is

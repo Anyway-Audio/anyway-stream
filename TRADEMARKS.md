@@ -1,6 +1,7 @@
 # Trademark policy
 
-> **Draft, pending legal review.** Nothing here is legal advice; where this page and a signed agreement or the licence differ, those govern.
+> **Draft, pending legal review.** Nothing here is legal advice; where this
+> page and a signed agreement or the licence differ, those govern.
 
 The code of Paradiso is free software under its licence (see
 [LICENSE](LICENSE)). That licence covers copyright; it gives no right to the
@@ -15,7 +16,8 @@ These names, and names confusingly like them, are used by Chase Fiore for
 three projects that fit together:
 
 - **Paradiso**: AES67 audio over IP (this project);
-- **Primo Mobile**: AES70 device control (https://github.com/TheChaseFiore/primo-mobile);
+- **Primo Mobile**: AES70 device control
+  (https://github.com/TheChaseFiore/primo-mobile);
 - **Cielo**: patching, built on both (https://github.com/TheChaseFiore/cielo).
 
 None is a registered trademark at the time of writing, and none has yet

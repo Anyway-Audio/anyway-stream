@@ -1,6 +1,7 @@
 # Commercial licences
 
-> **Draft, pending legal review.** Nothing here is legal advice; where this page and a signed agreement or the licence differ, those govern.
+> **Draft, pending legal review.** Nothing here is legal advice; where this
+> page and a signed agreement or the licence differ, those govern.
 
 Paradiso is licensed under the GNU Affero General Public License, version 3 or
 later (AGPL-3.0-or-later; see [LICENSE](LICENSE) and the README's
@@ -11,9 +12,9 @@ licence.
 For a product that cannot meet the AGPL's terms (for example, firmware whose
 source cannot be published), the copyright holder, Chase Fiore, may grant a
 **commercial exception**: a separate licence, normally for a fee, to use
-Paradiso on other terms. Because every contribution comes in under the project's Contributor
-Licence Agreement ([CLA.md](CLA.md)), all of Paradiso's own code can be offered
-this way.
+Paradiso on other terms. Because every contribution comes in under the
+project's Contributor Licence Agreement ([CLA.md](CLA.md)), all of
+Paradiso's own code can be offered this way.
 
 **A commercial licence for Paradiso covers Paradiso's own code only.** It
 does not cover Primo Mobile, Cielo, or any other code Paradiso uses: each of
@@ -25,21 +26,24 @@ offered, agreed separately.
 The conditions of each commercial licence are the copyright holder's to set,
 case by case. They exist so that a closed product still keeps the network
 open. As an example, and not a promise of what any agreement will say, a
-licence may require that the product:
+licence may require that the product, where each applies to it:
 
 - **gives back its changes to Paradiso's own code:** changes the product
-  makes to Paradiso itself are published as source, or offered to the
-  project, under the project's licence; only the product's own code stays
-  closed;
+  makes to Paradiso itself are published openly as source under
+  AGPL-3.0-or-later, and offered to the project under its Contributor
+  Licence Agreement (not only offered privately); only the product's own
+  code stays closed;
 - **keeps its media open:** its AES67 and SMPTE ST 2110-30 streams can be
   found and received by any standard receiver, through standard discovery
   (SAP, SDP over RTSP or DNS-SD), with no encryption or pairing that only
   its maker's gear can meet;
-- **keeps all its control open:** every function that its maker's own
-  controllers or software can reach can also be found and controlled over
-  AES70 by any AES70 controller, from any maker, without a key, account,
-  approved-controller list or fee; access control that the product's owner
-  sets (passwords, AES70 secure sessions) is fine;
+- **keeps all its control open:** the product's audio, routing, monitoring
+  and control functions in normal operation can be found and controlled
+  over AES70 by any AES70 controller, from any maker, without a key,
+  account, approved-controller list or fee; access control that the
+  product's owner sets (passwords, AES70 secure sessions) is fine; firmware
+  updating and factory service tools may stay the maker's own, as long as
+  they cannot turn the open control off;
 - **does not wall in a controller:** a controller or patching product
   built on Primo Mobile or Cielo controls any conforming AES70 device, not
   only its maker's;
@@ -61,11 +65,13 @@ the product's maker a contributor or give it any say over the project.
 Through GitHub only; there is no email address for this.
 
 - **Open a discussion** in the **Commercial Licensing** category of this
-  repository's [Discussions](https://github.com/TheChaseFiore/paradiso/discussions), saying who you are and that
-  you would like to talk. Put no confidential detail there: it is public. The
-  maintainer answers there and arranges a private conversation.
+  repository's
+  [Discussions](https://github.com/TheChaseFiore/paradiso/discussions),
+  saying who you are and that you would like to talk. Put no confidential
+  detail there: it is public. The maintainer answers there and arranges a
+  private conversation.
 - **If even first contact must be confidential,** use the private report
-  form on this repository's Security tab (https://github.com/TheChaseFiore/paradiso/security/advisories/new),
-  with a title starting "Commercial Licensing (not a vulnerability)". It
-  reaches only the maintainer, who closes it once a private channel is
-  agreed.
+  form on this repository's Security tab
+  (https://github.com/TheChaseFiore/paradiso/security/advisories/new), with
+  a title starting "Commercial Licensing (not a vulnerability)". It reaches
+  only the maintainer, who closes it once a private channel is agreed.
