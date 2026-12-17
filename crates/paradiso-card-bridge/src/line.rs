@@ -8,7 +8,8 @@
 // The bridge between the network's clock and the card's frame count.
 //
 // The card has one clock, its frame count. `Line` keeps the network's
-// media clock (frames since the PTP epoch, at 48 kHz) a fixed whole number
+// media clock (frames since the PTP epoch, at the card's rate: 48 kHz
+// unless the bridge runs at another) a fixed whole number
 // of frames from that count once the card has settled on the network's
 // rate, and publishes the line the card should follow. `assemble_inputs`
 // puts received streams on the card's input by card frame, and
@@ -21,6 +22,8 @@
 
 use paradiso::clock::{ClockModel, MediaClock};
 use paradiso::ring::RingReader;
+
+use crate::rules::CardFormat;
 
 /// What the bridge needs of the card: the Mac's card implements it inside
 /// this crate (on `paradiso_card::Card`), tests use a fake.
@@ -57,8 +60,10 @@ use paradiso::ring::RingReader;
 /// graph (a PipeWire driver whose cycles the card starts), it may be the
 /// only thing that does: such a card keeps its own deadline and runs its
 /// graph itself when no tick came for a while (a stall, a reattach), and
-/// should run a cycle that is a whole number of the engine's 48-frame
-/// packets, so that each cycle starts on a pass, not up to a pass late.
+/// should run a cycle that is a whole number of the engine's packets (48
+/// frames at the default 48 kHz in 1 ms; see
+/// [`CardFormat`](crate::CardFormat)), so that each cycle starts on a
+/// pass, not up to a pass late.
 ///
 /// **Handles.** A card whose system objects can be made again while the
 /// bridge runs (a node remade for a resize, or after its server restarted)
@@ -71,6 +76,10 @@ pub trait CardIo {
     fn channels(&self) -> (usize, usize);
     /// How far ahead of the card's present frame its inputs must be
     /// written, in frames. A plain load (see [`CardIo::timing_epoch`]).
+    /// It must be longer than the time between two passes (a millisecond,
+    /// or a send's packet time), in the card's frames at its rate: a card
+    /// whose lead a pass outruns finds every pass behind it, and is
+    /// written nothing.
     fn input_lead(&self) -> u32;
     /// How far behind the card's present frame its outputs are read, in
     /// frames. A plain load (see [`CardIo::timing_epoch`]).
@@ -210,21 +219,13 @@ pub enum Reattached {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Stale;
 
-/// The rate the line rises at: one card frame per media frame, at 48 kHz.
-pub(crate) const RATE: f64 = 48_000.0;
-/// The media clock the line counts in: frames since the PTP epoch.
-const MEDIA: MediaClock = MediaClock {
-    sample_rate: 48_000,
-    offset: 0,
-};
-
 /// How close, in ppm, the card's measured rate must stay to the model's.
 pub(crate) const SETTLED_PPM: f64 = 1.0;
 /// How long, in seconds, it must stay that close before the offset is fixed.
 pub(crate) const SETTLED_SECS: f64 = 1.0;
-/// How far, in frames, the card may stray from the locked line before the
-/// offset is chosen again.
-pub(crate) const RESYNC_FRAMES: f64 = 48.0;
+/// How far, in milliseconds, the card may stray from the locked line
+/// before the offset is chosen again (48 frames at 48 kHz).
+pub(crate) const RESYNC_MS: f64 = 1.0;
 
 /// The card's rate is measured over at least this long a window of local
 /// time: 1 ppm over a second is 0.048 frames, well above what reading the
@@ -266,6 +267,12 @@ pub(crate) struct Line {
     /// Since when the card's measured rate has stayed within
     /// [`SETTLED_PPM`] of the model's.
     calm_since: Option<i64>,
+    /// The media clock the line counts in: frames since the PTP epoch, at
+    /// the card's rate, which the line rises at (one card frame per media
+    /// frame).
+    media: MediaClock,
+    /// [`RESYNC_MS`] in frames.
+    resync_frames: f64,
 }
 
 impl Default for Line {
@@ -275,7 +282,13 @@ impl Default for Line {
 }
 
 impl Line {
+    /// A line at 48 kHz ([`CardFormat::DEFAULT`]).
     pub(crate) fn new() -> Line {
+        Line::at(CardFormat::DEFAULT)
+    }
+
+    /// A line for a card running at `format`'s rate.
+    pub(crate) fn at(format: CardFormat) -> Line {
         Line {
             offset: None,
             resyncs: 0,
@@ -283,7 +296,14 @@ impl Line {
             held: 0,
             newest: 0,
             calm_since: None,
+            media: format.media(),
+            resync_frames: RESYNC_MS * format.rate() as f64 / 1000.0,
         }
+    }
+
+    /// The rate the line rises at, in frames a second.
+    fn rate(&self) -> f64 {
+        self.media.sample_rate as f64
     }
 
     /// Call every tick. While settling it publishes a line through the
@@ -291,7 +311,7 @@ impl Line {
     /// rate; when the card has run within [`SETTLED_PPM`] of the model for
     /// [`SETTLED_SECS`] it fixes the offset and returns `Locked`. Once
     /// locked it publishes the fixed line; if the card is more than
-    /// [`RESYNC_FRAMES`] from the line it drops back to settling and counts
+    /// [`RESYNC_MS`] from the line it drops back to settling and counts
     /// a resync.
     ///
     /// The card's frame is taken at `now_local_ns` itself, so the rate is
@@ -317,11 +337,11 @@ impl Line {
             }
             return LineState::Settling;
         }
-        let (media, fraction) = MEDIA.position(model.ptp_ns(now_local_ns));
+        let (media, fraction) = self.media.position(model.ptp_ns(now_local_ns));
 
         if let Some(offset) = self.offset {
             let on_line = (media - offset) as f64 + fraction;
-            if (card_now - on_line).abs() <= RESYNC_FRAMES {
+            if (card_now - on_line).abs() <= self.resync_frames {
                 card.publish_line(now_local_ns, on_line, ratio);
                 return LineState::Locked;
             }
@@ -350,7 +370,7 @@ impl Line {
     }
 
     /// Notes a reading of the card and gives the card's rate (as a ratio to
-    /// 48 kHz on the local clock) since the newest reading at least
+    /// the line's rate on the local clock) since the newest reading at least
     /// [`MEASURE_NS`] old, if there is one.
     fn measure(&mut self, now: i64, frame: f64) -> Option<f64> {
         let mut since: Option<(i64, f64)> = None;
@@ -368,7 +388,8 @@ impl Line {
             self.readings[self.newest] = (now, frame);
             self.held = (self.held + 1).min(READINGS);
         }
-        since.map(|(at, at_frame)| (frame - at_frame) / ((now - at) as f64 * RATE / 1e9))
+        let rate = self.rate();
+        since.map(|(at, at_frame)| (frame - at_frame) / ((now - at) as f64 * rate / 1e9))
     }
 
     /// The clock source changed: settle again. Counts a resync.
@@ -856,7 +877,7 @@ mod tests {
 
     /// The card's distance from the locked line now, in frames.
     fn off_line(line: &Line, card: &FakeCard, model: &ClockModel, now: i64) -> f64 {
-        let (frame, fraction) = MEDIA.position(model.ptp_ns(now));
+        let (frame, fraction) = line.media.position(model.ptp_ns(now));
         let on_line = line.card_frame(frame).unwrap() as f64 + fraction;
         card.frame_now() - on_line
     }

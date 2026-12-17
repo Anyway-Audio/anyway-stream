@@ -57,6 +57,8 @@ struct State {
     epoch: u32,
     health: CardHealth,
     trouble: Option<CardError>,
+    /// The rate its frame count runs at, in Hz.
+    rate: u32,
 }
 
 struct Shared {
@@ -103,8 +105,9 @@ pub struct FakeHost {
     shared: Arc<Shared>,
 }
 
-/// The real-time side of a [`FakeHost`]. Its frame count runs at 48 kHz
-/// on the library's local clock, and follows each line published to it at
+/// The real-time side of a [`FakeHost`]. Its frame count runs at its rate
+/// (48 kHz, or any rate a stream is sent at, asked before start through
+/// [`CardHost::set_rate`]) on the library's local clock, and follows each line published to it at
 /// once and exactly. It records what is written to its inputs and plays
 /// what [`FakeCardHandle::play_outputs`] says (silence by default).
 ///
@@ -187,6 +190,7 @@ impl FakeCardHandle {
                 epoch: 0,
                 health: CardHealth::default(),
                 trouble: None,
+                rate: 48_000,
             }),
             host_dropped: AtomicBool::new(false),
             io_dropped: AtomicBool::new(false),
@@ -270,6 +274,35 @@ impl CardHost for FakeHost {
         Ok(())
     }
 
+    fn rate(&self) -> u32 {
+        self.shared.state().rate
+    }
+
+    /// Any rate a stream is sent at, before start; refused after it. Its
+    /// input lead and output lag stay 3 ms and 1 ms (144 and 48 frames at
+    /// 48 kHz), unless [`FakeCardHandle::set_timing`] set them.
+    fn set_rate(&mut self, rate: u32) -> Result<(), CardError> {
+        let mut state = self.shared.state();
+        if state.started {
+            return Err(CardError::refused(
+                "the fake card's rate is set before start",
+            ));
+        }
+        if !paradiso::send_session::SEND_RATES.contains(&rate) {
+            return Err(CardError::refused(format!(
+                "the fake card does not run at {rate} Hz"
+            )));
+        }
+        // Its lead and lag are times (3 ms and 1 ms), kept as such at the
+        // new rate unless a test set its own.
+        if state.epoch == 0 {
+            let at = |frames: u64| (frames * rate as u64 / 48_000) as u32;
+            state.timing = (at(144), at(48));
+        }
+        state.rate = rate;
+        Ok(())
+    }
+
     /// What [`FakeCardHandle::set_trouble`] set last.
     fn trouble(&mut self) -> Option<CardError> {
         self.shared.state().trouble.clone()
@@ -311,12 +344,14 @@ impl CardIo for FakeIo {
         self.shared.state().attached
     }
 
-    /// 144 frames, until [`FakeCardHandle::set_timing`].
+    /// 144 frames (3 ms at 48 kHz, kept 3 ms at another rate), until
+    /// [`FakeCardHandle::set_timing`].
     fn input_lead(&self) -> u32 {
         self.shared.state().timing.0
     }
 
-    /// 48 frames, until [`FakeCardHandle::set_timing`].
+    /// 48 frames (1 ms at 48 kHz, kept 1 ms at another rate), until
+    /// [`FakeCardHandle::set_timing`].
     fn output_lag(&self) -> u32 {
         self.shared.state().timing.1
     }
@@ -334,9 +369,10 @@ impl CardIo for FakeIo {
 
     fn frame_at(&self, local_ns: i64) -> f64 {
         let state = self.shared.state();
+        let per_ns = state.rate as f64 * 1e-9;
         match state.line {
-            Some((at, frame, ratio)) => frame + (local_ns - at) as f64 * 48e-6 * ratio,
-            None => 1_000_000.0 + (local_ns - state.origin) as f64 * 48e-6,
+            Some((at, frame, ratio)) => frame + (local_ns - at) as f64 * per_ns * ratio,
+            None => 1_000_000.0 + (local_ns - state.origin) as f64 * per_ns,
         }
     }
 
@@ -417,6 +453,11 @@ impl FakeCardHandle {
     /// the counts it was last attached with).
     pub fn channels(&self) -> (usize, usize) {
         self.state().size
+    }
+
+    /// The rate its frame count runs at, in Hz.
+    pub fn rate(&self) -> u32 {
+        self.state().rate
     }
 
     /// Another program (or the system) resizes the card: it has `inputs`

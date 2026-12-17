@@ -9,6 +9,7 @@
 use std::fmt;
 
 use crate::line::{CardIo, Reattach};
+use crate::rules::CARD_RATE;
 use crate::state::BridgeError;
 
 /// A system's sound card, as the bridge's threads that are not real time use it.
@@ -67,6 +68,28 @@ pub trait CardHost: Sized + Send + 'static {
     ) -> Result<(), CardError>;
     /// Clears every channel's name.
     fn clear_names(&mut self) -> Result<(), CardError>;
+    /// The rate the card runs at now, in Hz. By default [`CARD_RATE`]
+    /// (48 kHz).
+    fn rate(&self) -> u32 {
+        CARD_RATE
+    }
+    /// Asks the card to run at `rate` Hz (one of the rates a stream is
+    /// sent at), before start only: the bridge asks it, on the host's
+    /// thread, when [`BridgeConfig::rate`](crate::BridgeConfig::rate) is
+    /// not [`CardHost::rate`], and does not start if it is refused (the
+    /// bridge converts no rate). It returns when the card runs at `rate`
+    /// (from then on [`CardHost::rate`] gives it, and the real-time side's
+    /// frames count at it), or with why not. By default only the rate the
+    /// card has is taken ([`CardError::Refused`] otherwise).
+    fn set_rate(&mut self, rate: u32) -> Result<(), CardError> {
+        match rate == self.rate() {
+            true => Ok(()),
+            false => Err(CardError::refused(format!(
+                "this card runs at {} Hz only, not {rate} Hz",
+                self.rate()
+            ))),
+        }
+    }
     /// Called by the bridge between its calls and during its waits before
     /// start (every 100 ms today), for cards whose claim can go stale. Once
     /// started, the real-time side keeps the claim alive. By default nothing.

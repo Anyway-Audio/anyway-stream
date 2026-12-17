@@ -30,8 +30,8 @@ use paradiso::sleep::{self, SleepCursor};
 use crate::line::{InputFeed, NO_INPUT};
 use crate::rt::{Capacity, Clock, LetGo, Outbox, Returned, ToEngine};
 use crate::rules::{
-    may_hear, names_our_ptp, noisy, predict_timing, CardClock, Hearing, LateLock, LatePtp, Offer,
-    Silence,
+    may_hear, names_our_ptp, noisy, predict_timing, CardClock, CardFormat, Hearing, LateLock,
+    LatePtp, Offer, Silence,
 };
 use crate::state::{
     check_send, feed_map, send_outputs, BridgeError, ClockPolicy, FeedId, FeedSpec, SendId,
@@ -567,6 +567,9 @@ pub(crate) struct Main<N: Network> {
     /// The card's (inputs, outputs) now, which a host's feeds and sends
     /// must fit.
     pub(crate) card_channels: (usize, usize),
+    /// The rate and packet the card and its streams run at
+    /// ([`Main::set_format`]; by default 48 kHz in 1 ms packets).
+    pub(crate) format: CardFormat,
     /// The model of this Mac's clock, while the card follows it
     /// ([`CardClock::Mac`]): the host's sends are opened on it. It moves on
     /// by each sleep of the machine, as the real-time thread's does.
@@ -625,16 +628,24 @@ impl<N: Network> Main<N> {
             to_tell: Vec::new(),
             capacity,
             card_channels: (0, 0),
+            format: CardFormat::DEFAULT,
             mac_model: None,
             sleeps: sleep::monitor().cursor(),
             #[cfg(test)]
             slept_for_test: None,
-            send_behind: crate::rt::send_behind(0),
+            send_behind: crate::rt::send_behind(0, CardFormat::DEFAULT),
             sends: Vec::new(),
             withdrawing: Vec::new(),
             next_feed,
             next_send: 0,
         }
+    }
+
+    /// Runs the card and its streams at `format`: streams at another rate
+    /// are not heard, and a send's first packet is stamped by its margin.
+    pub(crate) fn set_format(&mut self, format: CardFormat) {
+        self.format = format;
+        self.send_behind = crate::rt::send_behind(0, format);
     }
 
     /// What there was to tell since last taken, in order; the program words
@@ -1332,7 +1343,8 @@ impl<N: Network> Main<N> {
         let offer = Offer::new(stream.channels, stream.sample_rate, &stream.ref_clock);
         let range = self.receives[slot].range;
         let width = self.receives[slot].map.len() as u32;
-        let as_clock = match may_hear(width, offer, self.domain, card, &timing) {
+        let as_clock = match may_hear(width, self.format.rate(), offer, self.domain, card, &timing)
+        {
             Hearing::Yes => false,
             Hearing::AsClock => true,
             Hearing::Later => return,

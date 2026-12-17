@@ -62,7 +62,7 @@ use crate::line::{
     assemble_inputs, CardIo, InputFeed, Line, LineState, OutputHistory, Reattach, Stale, NO_INPUT,
 };
 use crate::main_thread::{Prime, Session, Superseded};
-use crate::rules::{after_reattach, AfterStale, Stopped};
+use crate::rules::{after_reattach, AfterStale, CardFormat, Stopped};
 use crate::state::BridgeError;
 
 #[cfg(target_os = "macos")]
@@ -70,26 +70,26 @@ use crate::mac::leave_real_time;
 
 /// How far, in frames, a packet carries card output behind the card frame
 /// of its timestamp, on a card of `output_lag`
-/// ([`crate::line::CardIo::output_lag`]):
-/// the output lag and two packets, so the history was read that far a tick
-/// before. 144 on the Mac's card.
-pub(crate) const fn send_behind(output_lag: u32) -> i64 {
-    output_lag as i64 + 96
+/// ([`crate::line::CardIo::output_lag`]) running at `format`:
+/// the output lag and the engine's margin (two packets, at least 2 ms:
+/// [`CardFormat::margin_frames`]), so the history was read that far a tick
+/// before. 144 on the Mac's card (at 48 kHz in 1 ms packets).
+pub(crate) fn send_behind(output_lag: u32, format: CardFormat) -> i64 {
+    output_lag as i64 + format.margin_frames() as i64
 }
 
 /// The least delay, in frames, a receive is read at on a card of
-/// `input_lead` ([`crate::line::CardIo::input_lead`]):
-/// the input lead and two packets.
+/// `input_lead` ([`crate::line::CardIo::input_lead`]) running at
+/// `format`: the input lead and the engine's margin.
 /// 240 on the Mac's card.
-pub(crate) const fn least_delay(input_lead: u32) -> u32 {
-    input_lead.saturating_add(96)
+pub(crate) fn least_delay(input_lead: u32, format: CardFormat) -> u32 {
+    input_lead.saturating_add(format.margin_frames())
 }
 /// How often the real-time thread runs when no send times it.
 const TICK_NS: i64 = 1_000_000;
-/// Most frames one write to or read from the card covers.
+/// Most frames one write to or read from the card covers (a longer
+/// stretch is written or read in blocks of it).
 const MAX_BLOCK: usize = 960;
-/// A stretch longer than this (a second) is skipped, not caught up.
-const SKIP_GAP: u64 = 48_000;
 
 /// The slots the real-time thread has room for, fixed at start: `feeds`
 /// receive slots (a feed each) and `sends` send slots.
@@ -560,6 +560,8 @@ pub(crate) struct Engine<C: CardIo, S = SendSlot> {
     /// The send slot a pass begins at: 0, but for the pass after one in
     /// which a send held (then the slot after it; see [`Engine::send_all`]).
     first_send: usize,
+    /// The rate and packet the card and its streams run at.
+    format: CardFormat,
     block: Vec<f32>,
     scratch: Vec<f32>,
     out: Vec<f32>,
@@ -622,11 +624,27 @@ impl<C: CardIo, S> Engine<C, S> {
             timing_epoch,
             most_channels,
             first_send: 0,
+            format: CardFormat::DEFAULT,
             block: vec![0.0; MAX_BLOCK * most_channels],
             scratch: vec![0.0; MAX_BLOCK * most_channels],
             out: vec![0.0; MAX_BLOCK * most_channels],
             shared,
         })
+    }
+
+    /// The engine, run at `format` instead of 48 kHz in 1 ms packets: its
+    /// line counts at the rate, and the sends' packets are cut at it.
+    /// Before it runs (it sets the line afresh).
+    pub(crate) fn at(mut self, format: CardFormat) -> Self {
+        self.format = format;
+        self.line = Line::at(format);
+        self
+    }
+
+    /// A stretch longer than this (a second of the card's frames) is
+    /// skipped, not caught up.
+    fn skip_gap(&self) -> u64 {
+        self.format.rate() as u64
     }
 
     /// Carries out one command from the main thread. It hands back at most
@@ -889,7 +907,7 @@ impl<C: CardIo, S> Engine<C, S> {
         };
         let to = present + self.input_lead as u64;
         let mut from = self.next_in.unwrap_or(to);
-        if from <= present || to.saturating_sub(from) > SKIP_GAP {
+        if from <= present || to.saturating_sub(from) > self.skip_gap() {
             // Fell behind the card (a stall, or settling): what is past
             // cannot be delivered; begin again a lead ahead.
             from = from.max(to);
@@ -918,7 +936,7 @@ impl<C: CardIo, S> Engine<C, S> {
                 n,
                 block,
                 &mut self.scratch,
-                least_delay(self.input_lead),
+                least_delay(self.input_lead, self.format),
             );
             if too_wide > 0 {
                 self.shared
@@ -943,7 +961,7 @@ impl<C: CardIo, S> Engine<C, S> {
         };
         let to = present.saturating_sub(self.output_lag as u64);
         let mut from = self.next_out.unwrap_or(to);
-        if from > to || to - from > SKIP_GAP {
+        if from > to || to - from > self.skip_gap() {
             from = to;
         }
         let outputs = self.card.channels().1;
@@ -992,7 +1010,7 @@ impl<C: CardIo, S> Engine<C, S> {
         Cutter {
             line: &self.line,
             history: &self.history,
-            send_behind: send_behind(self.output_lag),
+            send_behind: send_behind(self.output_lag, self.format),
             counters,
         }
     }
@@ -1070,10 +1088,6 @@ impl PacketSource for Cut<'_> {
     }
 }
 
-/// A packet's frames.
-const PACKET: i64 = paradiso::send_session::FRAMES_PER_PACKET as i64;
-/// A packet's time (1 ms).
-const PACKET_NS: i64 = PACKET * 1_000_000_000 / paradiso::send_session::SAMPLE_RATE as i64;
 /// The most packets a send a whole packet or more behind sends in one pass
 /// beyond its own: it catches up a few at a time, each one already due and
 /// within the output the last tick read. Four: a send handed over up to
@@ -1083,11 +1097,18 @@ const PACKET_NS: i64 = PACKET * 1_000_000_000 / paradiso::send_session::SAMPLE_R
 pub(crate) const MOST_CATCH_UP: usize = 4;
 
 /// Whether the card's output history (read up to card frame `next_out`,
-/// exclusive, by the last tick) holds the whole packet from media frame
-/// `frame`, whose output was taken `send_behind` frames before it.
-fn history_holds(line: &Line, next_out: Option<u64>, frame: i64, send_behind: i64) -> bool {
+/// exclusive, by the last tick) holds the whole packet of `packet` frames
+/// from media frame `frame`, whose output was taken `send_behind` frames
+/// before it.
+fn history_holds(
+    line: &Line,
+    next_out: Option<u64>,
+    frame: i64,
+    send_behind: i64,
+    packet: i64,
+) -> bool {
     match (line.card_frame(frame - send_behind), next_out) {
-        (Some(card), Some(end)) => card + PACKET <= end as i64,
+        (Some(card), Some(end)) => card + packet <= end as i64,
         _ => false,
     }
 }
@@ -1170,7 +1191,7 @@ impl<C: CardIo, S: Sending> Engine<C, S> {
             let cutter = Cutter {
                 line: &self.line,
                 history: &self.history,
-                send_behind: send_behind(self.output_lag),
+                send_behind: send_behind(self.output_lag, self.format),
                 counters,
             };
             let mut progress = send.send_next(&cutter);
@@ -1181,11 +1202,12 @@ impl<C: CardIo, S: Sending> Engine<C, S> {
                 break;
             }
             let mut more = 0;
-            let behind = send_behind(self.output_lag);
-            let next = || counters.last_cut.load(Ordering::Relaxed) + PACKET;
-            while progress.late_ns >= PACKET_NS
+            let behind = send_behind(self.output_lag, self.format);
+            let packet = self.format.packet_frames() as i64;
+            let next = || counters.last_cut.load(Ordering::Relaxed) + packet;
+            while progress.late_ns >= self.format.packet_ns()
                 && more < MOST_CATCH_UP
-                && history_holds(&self.line, self.next_out, next(), behind)
+                && history_holds(&self.line, self.next_out, next(), behind, packet)
             {
                 progress = send.send_next(&cutter);
                 more += 1;
@@ -1604,6 +1626,8 @@ mod tests {
     const PTP_NOW: i64 = 1_797_000_000_000_000_000;
     const START: i64 = 6_000_000_000;
     const MS: i64 = 1_000_000;
+    /// A packet's time at the default format (1 ms).
+    const PACKET_NS: i64 = 1_000_000;
     const MEDIA: MediaClock = MediaClock {
         sample_rate: 48_000,
         offset: 0,
@@ -3903,7 +3927,7 @@ mod tests {
         /// `passes_after` passes after its first packet has gone (0: at
         /// once, before the next pass begins).
         fn add_primed(&mut self, slot: usize, send: TimedSend, passes_after: usize) {
-            let behind = send_behind(self.bench.engine.output_lag);
+            let behind = send_behind(self.bench.engine.output_lag, CardFormat::DEFAULT);
             let (send, done) = send.primed(behind);
             self.until(done);
             self.passes(passes_after);
@@ -4166,7 +4190,7 @@ mod tests {
         )
         .unwrap();
         let mut slot = SendSlot::new(session, vec![0, 1].into());
-        let behind = send_behind(48);
+        let behind = send_behind(48, CardFormat::DEFAULT);
         // (sequence, timestamp) of the next packet; none within 10 ms.
         let read = |socket: &UdpSocket| {
             let mut buf = [0u8; 1500];
