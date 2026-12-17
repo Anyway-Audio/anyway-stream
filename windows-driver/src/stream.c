@@ -46,7 +46,7 @@ static EVT_ACX_STREAM_GET_CURRENT_PACKET ParadisoEvtStreamGetCurrentPacket;
 static EVT_ACX_STREAM_GET_CAPTURE_PACKET ParadisoEvtStreamGetCapturePacket;
 static EVT_ACX_STREAM_GET_PRESENTATION_POSITION ParadisoEvtStreamGetPresentationPosition;
 static EVT_WDF_TIMER ParadisoEvtStreamTimer;
-static EVT_WDF_OBJECT_CONTEXT_CLEANUP ParadisoEvtStreamCleanup;
+static EVT_WDF_OBJECT_CONTEXT_DESTROY ParadisoEvtStreamDestroy;
 static EVT_WDF_OBJECT_CONTEXT_CLEANUP ParadisoEvtTimerCleanup;
 
 static ULONG
@@ -72,6 +72,7 @@ ParadisoEvtCircuitCreateStream(_In_ WDFDEVICE Device,
     ACX_RT_STREAM_CALLBACKS rtCallbacks;
     WDF_OBJECT_ATTRIBUTES attributes;
     WDF_TIMER_CONFIG timerConfig;
+    WDFTIMER timer;
     ACXSTREAM stream;
     ULONG format;
 
@@ -130,7 +131,7 @@ ParadisoEvtCircuitCreateStream(_In_ WDFDEVICE Device,
     AcxStreamInitSetAcxRtStreamSupportsNotifications(StreamInit);
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, PARADISO_STREAM_CONTEXT);
-    attributes.EvtCleanupCallback = ParadisoEvtStreamCleanup;
+    attributes.EvtDestroyCallback = ParadisoEvtStreamDestroy;
     status = AcxRtStreamCreate(Device, Circuit, &attributes, &StreamInit, &stream);
     if (!NT_SUCCESS(status)) {
         return status;
@@ -152,14 +153,20 @@ ParadisoEvtCircuitCreateStream(_In_ WDFDEVICE Device,
     timerConfig.AutomaticSerialization = FALSE;
     timerConfig.TolerableDelay = 0;
     timerConfig.UseHighResolutionTimer = WdfTrue;
-    WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
+    // The timer carries its stream in its own context (PARADISO_TIMER_CONTEXT):
+    // its cleanup cannot reach the stream through its parent.
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, PARADISO_TIMER_CONTEXT);
     attributes.ParentObject = stream;
     attributes.EvtCleanupCallback = ParadisoEvtTimerCleanup;
-    status = WdfTimerCreate(&timerConfig, &attributes, &streamContext->Timer);
+    status = WdfTimerCreate(&timerConfig, &attributes, &timer);
     if (!NT_SUCCESS(status)) {
         streamContext->Timer = NULL;
         return status; // ACX deletes the stream it could not finish creating
     }
+    // Set before anything can start the timer (Run needs streamContext->Timer).
+    ParadisoGetTimerContext(timer)->StreamHandle = stream;
+    ParadisoGetTimerContext(timer)->Stream = streamContext;
+    streamContext->Timer = timer;
 
     return STATUS_SUCCESS;
 }
@@ -235,8 +242,9 @@ ParadisoFillCapture(_In_ PPARADISO_STREAM_CONTEXT Context,
 static VOID
 ParadisoEvtStreamTimer(_In_ WDFTIMER Timer)
 {
-    ACXSTREAM stream = (ACXSTREAM)WdfTimerGetParentObject(Timer);
-    PPARADISO_STREAM_CONTEXT context = ParadisoGetStreamContext(stream);
+    PPARADISO_TIMER_CONTEXT timerContext = ParadisoGetTimerContext(Timer);
+    ACXSTREAM stream = timerContext->StreamHandle;
+    PPARADISO_STREAM_CONTEXT context = timerContext->Stream;
     ULONGLONG notifyPacket[PARADISO_MAX_NOTIFY_PER_TICK];
     LONGLONG notifyQpc[PARADISO_MAX_NOTIFY_PER_TICK];
     ULONG notifyCount = 0;
@@ -342,9 +350,10 @@ ParadisoStopTimer(_In_ PPARADISO_STREAM_CONTEXT Context)
 static VOID
 ParadisoEvtTimerCleanup(_In_ WDFOBJECT Object)
 {
-    WDFTIMER timer = (WDFTIMER)Object;
-    PPARADISO_STREAM_CONTEXT context =
-        ParadisoGetStreamContext((ACXSTREAM)WdfTimerGetParentObject(timer));
+    // Not WdfTimerGetParentObject: it returns NULL here while the stream is
+    // being deleted (gate 1, bug check 0x10D/4). The stream context is still
+    // valid: a child's cleanup runs before its parent's.
+    PPARADISO_STREAM_CONTEXT context = ParadisoGetTimerContext((WDFTIMER)Object)->Stream;
 
     ParadisoLockTimer(context);
     context->TimerArmed = FALSE;
@@ -621,16 +630,19 @@ ParadisoEvtStreamFreeRtPackets(_In_ ACXSTREAM Stream,
     ParadisoReleasePackets(context);
 }
 
-// "The driver should clean up system memory resources associated with the
-// ACXSTREAM object in EvtCleanupCallback if the resources aren't already
-// cleaned up" (ACX streaming page, "Stream close process"). No mutex here:
-// an ACXSTREAM's cleanup is only guaranteed to run at IRQL <= DISPATCH_LEVEL
-// (cleanup page), where waiting on a mutex is not allowed. None is needed:
-// the timer child's cleanup ran first, after the framework had stopped the
-// timer and waited for its callback (see ParadisoEvtTimerCleanup), and the
-// spin lock alone keeps any tick off the memory being freed.
+// The last resort for packet memory ACX did not hand back through
+// EvtAcxStreamFreeRtPackets. Not the stream's EvtCleanupCallback: ACX's own
+// cleanup of the stream runs after the driver's and still reads the
+// ACX_RTPACKET array (gate 1: freeing it in the driver's cleanup gave bug
+// check 0x50 in Acx01000 on the freed array, under Verifier special pool).
+// EvtDestroyCallback runs only "after the object's reference count has been
+// decremented to zero" (Framework Object Life Cycle), so after every cleanup,
+// and the context is still valid in it. By then the timer child is deleted
+// (its EvtTimerFunc waited for), so no tick can touch the memory. No mutex:
+// the destroy callback may run at up to DISPATCH_LEVEL
+// (EVT_WDF_OBJECT_CONTEXT_DESTROY); the clear and free are spin-lock only.
 static VOID
-ParadisoEvtStreamCleanup(_In_ WDFOBJECT Object)
+ParadisoEvtStreamDestroy(_In_ WDFOBJECT Object)
 {
     PPARADISO_STREAM_CONTEXT context = ParadisoGetStreamContext((ACXSTREAM)Object);
 

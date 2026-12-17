@@ -8,7 +8,10 @@ rem an EWDK build environment (LaunchBuildEnv.cmd, or
 rem BuildEnv\SetupBuildEnv.cmd amd64), with cargo on PATH. The EWDK prompt
 rem sets LIB to the MSVC libraries only (it is set up with no Windows SDK),
 rem so the SDK's um and ucrt import libraries, which are on the EWDK, are
-rem added here. The binary is target\release\paradiso-wincapture.exe.
+rem added here. The C runtime is linked statically (+crt-static), so the
+rem binary runs on a Windows install with no Visual C++ runtime (the gate 1
+rem VM has no VCRUNTIME140.dll; the dynamic build exits with 0xC0000135).
+rem The binary is target\release\paradiso-wincapture.exe.
 
 setlocal
 cd /d "%~dp0..\.."
@@ -30,6 +33,7 @@ if errorlevel 1 (
     exit /b 1
 )
 
+set "RUSTFLAGS=%RUSTFLAGS% -C target-feature=+crt-static"
 cargo build --release -p paradiso-wincapture
 if errorlevel 1 (
     echo build-ewdk.cmd: the build failed.

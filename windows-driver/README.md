@@ -1,11 +1,14 @@
 # The Paradiso sound card for Windows (stage 1)
 
-> **Stage 1: builds, not yet loaded.** Every file here was written on Linux
-> from Microsoft's documentation only. It now builds cleanly with the EWDK
+> **Stage 1: loaded and gate-tested.** Every file here was written on Linux
+> from Microsoft's documentation only. It builds cleanly with the EWDK
 > (10.0.28000, `/W4 /WX`, Release and Debug), and the INF passes InfVerif
-> `/w`; "Build" lists what the first build changed. Nothing has been loaded
-> or tested: "Unverified" lists what only loading the driver can settle, and
-> the "References" table gives the page each API was taken from.
+> `/w`; "Build" lists what the first build changed. Gate 1 (2026-12-16, in
+> the Hyper-V test VM under Driver Verifier with memory integrity on) found
+> and fixed two stream-teardown bugs ("How it works", Lifetime); its results
+> are in the coordination notes' gate 1 report. "Unverified" lists what is
+> still open, and the "References" table gives the page each API was taken
+> from.
 
 A kernel-mode ACX 1.1 (KMDF) driver that shows Windows a sound card named
 "Paradiso": one render endpoint and one capture endpoint, 48 kHz, stereo,
@@ -95,9 +98,15 @@ This directory is not a Cargo crate and is not part of the Rust workspace.
   mutex). On deletion WDF itself stops the timer ("Using Timers") and waits
   for its callback before the timer's cleanup callback, which runs before
   the stream's (`EVT_WDF_OBJECT_CONTEXT_CLEANUP`); the timer's cleanup only
-  forgets the handle. The stream's cleanup, which WDF may call at up to
-  DISPATCH_LEVEL, takes no mutex: it clears the packet fields under the spin
-  lock and frees the memory. The order of FreeRtPackets, ReleaseHardware,
+  forgets the handle. The timer finds its stream through its own context
+  (`PARADISO_TIMER_CONTEXT`), not `WdfTimerGetParentObject`, which returns
+  NULL in the timer's cleanup while the stream is being deleted (gate 1, bug
+  check 0x10D). Packet memory that ACX did not hand back through
+  FreeRtPackets is freed in the stream's `EvtDestroyCallback`, not its
+  cleanup: ACX's own stream cleanup runs after the driver's and still reads
+  the `ACX_RTPACKET` array (gate 1, bug check 0x50 in Acx01000). The destroy
+  callback, which WDF may call at up to DISPATCH_LEVEL, takes no mutex: it
+  clears the packet fields under the spin lock and frees the memory. The order of FreeRtPackets, ReleaseHardware,
   Pause and cleanup does not matter ("This ordering isn't guaranteed", ACX
   streaming page).
 
@@ -247,6 +256,12 @@ PowerShell, elevated:
         -NotAfter (Get-Date).AddYears(2)
     Export-Certificate -Cert $cert -FilePath ParadisoTest.cer
 
+Alternative that leaves the build machine's certificate stores untouched
+(used for gate 1): make the certificate with .NET's `CertificateRequest`
+over an ephemeral `RSACng` key (code-signing EKU), export it as a PFX file
+and a `.cer`, and sign with `signtool sign /fd sha256 /f ParadisoTest.pfx /p
+<password>` in place of `/sm /s My /n "Paradiso Test"` below.
+
 Older alternative, from the EWDK prompt (`makecert` is on its PATH, in
 `%WDKBinRoot%x64`): `makecert -r -pe -ss PrivateCertStore -n "CN=Paradiso
 Test" ParadisoTest.cer` (then sign with `/s PrivateCertStore`).
@@ -269,6 +284,14 @@ Copy `ParadisoTest.cer` into the VM. Elevated PowerShell:
 
     Import-Certificate -FilePath ParadisoTest.cer -CertStoreLocation Cert:\LocalMachine\Root
     Import-Certificate -FilePath ParadisoTest.cer -CertStoreLocation Cert:\LocalMachine\TrustedPublisher
+
+On the gate 1 VM (Windows 11 Enterprise evaluation, build 26300) the
+machine's TrustedPublisher store did not exist: the second
+`Import-Certificate` failed with "Access is denied" and `certutil -addstore
+TrustedPublisher` with `0x80070002`. Opening the store for writing creates it:
+
+    $st = [System.Security.Cryptography.X509Certificates.X509Store]::new('TrustedPublisher','LocalMachine')
+    $st.Open('ReadWrite'); $st.Add([System.Security.Cryptography.X509Certificates.X509Certificate2]::new('ParadisoTest.cer')); $st.Close()
 
 ### 5. Install
 
@@ -296,9 +319,12 @@ the standard set first, then add the code-integrity bit:
     verifier /querysettings                       (note the flags value, S)
     verifier /flags <S + 0x02000000> /driver ParadisoCard.sys
 
-**UNVERIFIED**: the standard set is believed to be `0x209BB`, which would
-make the last line `verifier /flags 0x020209BB /driver ParadisoCard.sys`;
-use the value `/querysettings` shows. Restart the VM after each change.
+On the gate 1 VM (build 26300) `/querysettings` after `/standard` showed
+`0x001209bb`: the nine standard flags (`0x209BB`) plus the internal flag
+`0x00100000` ("Extended Verifier flags"), which brings in rule classes 21
+and 34 (WDF verification). So the line used was
+`verifier /flags 0x021209BB /driver ParadisoCard.sys`; `0x020209BB` would
+drop the internal flag. Use the value `/querysettings` shows. Restart the VM after each change.
 `verifier /query` shows the active flags and the pool counters (for the
 leak check in the gate).
 
@@ -393,9 +419,16 @@ ramp is coarser than one step and fails the ramp check; that is a setup
 error, not a card fault). Set the capture endpoint's volume (Sound settings
 > the Paradiso input > Volume) to 100 %. Options: `--device <text>`,
 `--tone-hz`, `--max-ppm`, `--tolerance`, `--ramp-tolerance`,
-`--max-leading-silence-ms`. **UNVERIFIED** until the driver loads: the WASAPI path has
-only been built (and its analysis unit-tested); it has not yet captured
-from a live stream.
+`--max-leading-silence-ms`.
+
+**Run it in an interactive session.** At gate 1 the tool run from a
+non-interactive session 0 (PowerShell Direct, WinRM, a service) got every
+packet flagged `SILENT` with peak 0, although the card's buffer held the
+signal (seen in a live kernel dump) and microphone access was "Allow": the
+shared-mode engine gives session 0 silence. Run from a logged-on user's
+desktop session (for example a scheduled task with an interactive
+principal) it measures the card. It needs no Visual C++ runtime: the build
+links the C runtime statically.
 
 Also worth recording at this stage (not gates): which formats Windows picks
 in shared mode for each endpoint, whether event-driven (2 packets) or
@@ -418,7 +451,15 @@ its syntax and rules, not whether ACX finds the endpoints.
 
 What remains can only be settled by loading the driver, most likely first:
 
-1. **INF interface registration.** That an ACX driver registers its
+Settled by gate 1 (2026-12-16): items 1 and 3 (both endpoints appear,
+"Line (Paradiso)" for output and input, so the INF interface registration
+and the explicit bridge pins as written are accepted), item 4 for shared
+mode (a timer-driven capture stream got one page-rounded packet of 0x5000
+bytes and measured correctly), item 8 (wrong in two places, fixed: see
+below) and item 10 (`devcon install` works). The remaining items are kept
+below with what gate 1 did not show.
+
+1. *(Settled by gate 1.)* **INF interface registration.** That an ACX driver registers its
    endpoints through INF `AddInterface` lines whose reference strings are the
    circuit names (`ParadisoRender`, `ParadisoCapture`), with
    `KSCATEGORY_AUDIO` + `RENDER`/`CAPTURE` + `REALTIME`. Learn says only that
@@ -427,7 +468,7 @@ What remains can only be settled by loading the driver, most likely first:
    Whether ACX needs anything else in the INF (for example a class-extension
    entry in the `.Wdf` section) is not stated on the pages read.
 2. *(Settled by the first build: the ACX include and library paths.)*
-3. **Pins.** Streaming pin `Category = KSCATEGORY_AUDIO`,
+3. *(Settled by gate 1.)* **Pins.** Streaming pin `Category = KSCATEGORY_AUDIO`,
    `Communication = AcxPinCommunicationSink`, `Type` Sink (render) / Source
    (capture); bridge pin `Category = KSNODETYPE_LINE_CONNECTOR`,
    `Communication = AcxPinCommunicationNone`. Pins are added in data-flow
@@ -444,11 +485,14 @@ What remains can only be settled by loading the driver, most likely first:
 4. **Timer-driven packet size.** For `PacketCount = 1` the packet is reported
    as the page-rounded size (larger than asked), following the ACX streaming
    page's 21.333 ms example. ACX may want `RtPacketSize` equal to the request.
+   *(Gate 1: accepted in shared mode; exclusive mode not tried.)*
 5. **Packet numbering.** `AcxRtStreamNotifyPacketComplete`,
    `EvtAcxStreamGetCurrentPacket` and `EvtAcxStreamGetCapturePacket` are given
    the running packet count, not the count modulo the packet count.
    `EvtAcxStreamGetCapturePacket` returns `STATUS_DEVICE_NOT_READY` before
    the first packet completes; the page defines no status for that case.
+   *(Gate 1 saw only timer-driven streams; event-driven (2-packet)
+   streaming, where these numbers matter most, was not exercised.)*
 6. **DEFAULT mode list.** A second format list for
    `AUDIO_SIGNALPROCESSINGMODE_DEFAULT` holds the same three ACXDATAFORMAT
    objects as the RAW list. Whether one format object may be in two lists is
@@ -457,18 +501,20 @@ What remains can only be settled by loading the driver, most likely first:
    calls the driver's EvtDeviceReleaseHardware callback function if the
    driver's EvtDevicePrepareHardware callback function has been called, even
    if EvtDevicePrepareHardware returned a failure code".)*
-8. **Stream teardown and the timer.** The teardown does not depend on the
-   order of Pause, ReleaseHardware, FreeRtPackets and cleanup ("How it
-   works", Lifetime). It relies on two Learn statements, not yet seen at
-   run time: that WDF stops a timer when deleting it and waits for its
-   EvtTimerFunc before the timer's cleanup ("Using Timers";
-   `EVT_WDF_OBJECT_CONTEXT_CLEANUP`), and that a child's cleanup runs
-   before its parent's (same page; its one exception is for I/O requests
-   completed at DISPATCH_LEVEL, not streams). Even if the stream's cleanup
-   ran first, a late tick would find the buffer cleared under the spin lock.
+8. *(Settled by gate 1, after two fixes.)* **Stream teardown and the
+   timer.** At first load the timer's cleanup called
+   `WdfTimerGetParentObject`, which returned NULL while the stream was
+   being deleted: bug check 0x10D (WDF_VIOLATION, parameter 1 = 4, NULL
+   handle) on the first stream close. The timer now carries its stream in
+   its own context. Then the stream's cleanup freed the packet array, and
+   ACX's own stream cleanup, which runs after the driver's, read it: bug
+   check 0x50 in Acx01000 on the freed `ACX_RTPACKET` array (Verifier
+   special pool). That free now happens in the stream's
+   `EvtDestroyCallback`. With both fixes, streams open, run and close
+   under Verifier with no stop and no pool left behind.
 9. *(Settled by the first build: every macro and function exists and
    compiles with the types used.)*
-10. **Install tool**: `devcon install` is the primary route; `devgen` +
+10. **Install tool**: `devcon install` works (gate 1); `devgen` +
     `pnputil` is untested.
 
 ## References

@@ -129,6 +129,20 @@ typedef struct _PARADISO_STREAM_CONTEXT {
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(PARADISO_STREAM_CONTEXT, ParadisoGetStreamContext)
 
+// The stream timer's own context: the stream it ticks for. The timer must not
+// find its stream through WdfTimerGetParentObject in its cleanup callback:
+// while the stream is being deleted that returns NULL (seen at first load,
+// gate 1: bug check 0x10D, parameter 1 = 4, NULL handle). The stream context
+// itself is still valid then: children are deleted before their parent
+// (Framework Object Life Cycle) and their cleanups run first
+// (EVT_WDF_OBJECT_CONTEXT_CLEANUP).
+typedef struct _PARADISO_TIMER_CONTEXT {
+    ACXSTREAM StreamHandle;            // for the tick's packet notifications
+    PPARADISO_STREAM_CONTEXT Stream;
+} PARADISO_TIMER_CONTEXT, *PPARADISO_TIMER_CONTEXT;
+
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(PARADISO_TIMER_CONTEXT, ParadisoGetTimerContext)
+
 // The tone tables (tone.c). The extern keeps them external if compiled as C++.
 extern const ULONG ParadisoToneFloatBits[PARADISO_TONE_PERIOD];
 extern const LONG ParadisoTonePcm24In32[PARADISO_TONE_PERIOD];
