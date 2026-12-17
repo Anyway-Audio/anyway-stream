@@ -715,7 +715,11 @@ impl CardHost for PwCard {
             }
             Err(error) => {
                 self.watch.remake_failed();
-                let how = if force.is_some() { "" } else { " without the force" };
+                let how = if force.is_some() {
+                    ""
+                } else {
+                    " without the force"
+                };
                 self.shared.set_trouble_unless_dead(format!(
                     "the card could not be made again{how}: {error}"
                 ));
