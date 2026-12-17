@@ -57,6 +57,10 @@
 
   <PropertyGroup>
     <TargetName>ParadisoCard</TargetName>
+    <!-- The Rust core (core\, paradiso-card-kcore), built by build.cmd with
+         cargo before msbuild runs. Override on the msbuild command line to
+         link a core built elsewhere. -->
+    <ParadisoKcoreLib Condition="'$(ParadisoKcoreLib)' == ''">$(MSBuildThisFileDirectory)core\target\x86_64-pc-windows-msvc\release\paradiso_card_kcore.lib</ParadisoKcoreLib>
   </PropertyGroup>
 
   <ItemDefinitionGroup>
@@ -67,7 +71,7 @@
       <TreatWarningAsError>true</TreatWarningAsError>
     </ClCompile>
     <Link>
-      <AdditionalDependencies>$(DDK_LIB_PATH)\acx\km\$(ACX_VERSION_MAJOR).$(ACX_VERSION_MINOR)\acxstub.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>$(DDK_LIB_PATH)\acx\km\$(ACX_VERSION_MAJOR).$(ACX_VERSION_MINOR)\acxstub.lib;$(ParadisoKcoreLib);%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
 
@@ -75,11 +79,13 @@
     <ClCompile Include="src\driver.c" />
     <ClCompile Include="src\circuit.c" />
     <ClCompile Include="src\stream.c" />
-    <ClCompile Include="src\clock.c" />
-    <ClCompile Include="src\tone.c" />
+    <ClCompile Include="src\card.c" />
+    <ClCompile Include="src\control.c" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="src\paradiso.h" />
+    <ClInclude Include="src\layout.h" />
+    <ClInclude Include="src\ioctl.h" />
   </ItemGroup>
   <ItemGroup>
     <Inf Include="ParadisoCard.inf" />

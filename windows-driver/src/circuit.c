@@ -2,13 +2,15 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-// Paradiso Windows sound card, STAGE 1: builds with the EWDK; not yet loaded.
+// Paradiso Windows sound card, STAGE 2.
 //
 // The two ACX circuits. Each is a whole single-circuit endpoint and the
 // streaming circuit for it (ACX streaming page): a streaming pin, which
 // takes the RT packet stream, and a bridge pin, which describes the
-// endpoint (a line connector). Both endpoints offer 48 kHz stereo in three
-// formats, for the RAW and DEFAULT signal processing modes.
+// endpoint (a line connector). Both endpoints offer 48 kHz in three
+// formats, for the RAW and DEFAULT signal processing modes, at the card's
+// channel counts (render: the output ring's, capture: the input ring's),
+// read from the registry at each start (card.c).
 
 #include "paradiso.h"
 
@@ -35,17 +37,34 @@ static const GUID ParadisoSpecifierWaveFormatEx = {STATIC_KSDATAFORMAT_SPECIFIER
 
 #define PARADISO_WAVE_FORMAT_EXTENSIBLE 0xFFFEu
 
-// The KS descriptions of the three formats. Static storage, so they outlive
-// the ACXDATAFORMAT objects made from them whether or not ACX copies them.
-static KSDATAFORMAT_WAVEFORMATEXTENSIBLE ParadisoKsFormats[ParadisoFormatCount];
+// Speaker positions for the usual layouts (ksmedia.h's KSAUDIO_SPEAKER_*,
+// written out): stereo, quad, 5.1 and 7.1. Any other count has no positions
+// (mask 0: "direct out", design note §3).
+static ULONG
+ParadisoChannelMask(_In_ ULONG Channels)
+{
+    switch (Channels) {
+    case 2:
+        return 0x3u;   // front left, front right
+    case 4:
+        return 0x33u;  // front left/right, back left/right
+    case 6:
+        return 0x3Fu;  // 5.1
+    case 8:
+        return 0x63Fu; // 7.1 (side left/right)
+    default:
+        return 0;
+    }
+}
 
 static VOID
 ParadisoFillKsFormat(_Out_ KSDATAFORMAT_WAVEFORMATEXTENSIBLE *Format,
+                     _In_ ULONG Channels,
                      _In_ USHORT ContainerBits,
                      _In_ USHORT ValidBits,
                      _In_ BOOLEAN IsFloat)
 {
-    USHORT blockAlign = (USHORT)(PARADISO_CHANNELS * (ContainerBits / 8u));
+    USHORT blockAlign = (USHORT)(Channels * (ContainerBits / 8u)); // at most 256 * 4
 
     RtlZeroMemory(Format, sizeof(*Format));
 
@@ -58,7 +77,7 @@ ParadisoFillKsFormat(_Out_ KSDATAFORMAT_WAVEFORMATEXTENSIBLE *Format,
     Format->DataFormat.Specifier = ParadisoSpecifierWaveFormatEx;
 
     Format->WaveFormatExt.Format.wFormatTag = PARADISO_WAVE_FORMAT_EXTENSIBLE;
-    Format->WaveFormatExt.Format.nChannels = (USHORT)PARADISO_CHANNELS;
+    Format->WaveFormatExt.Format.nChannels = (USHORT)Channels;
     Format->WaveFormatExt.Format.nSamplesPerSec = PARADISO_SAMPLE_RATE;
     Format->WaveFormatExt.Format.nAvgBytesPerSec = PARADISO_SAMPLE_RATE * blockAlign;
     Format->WaveFormatExt.Format.nBlockAlign = blockAlign;
@@ -66,16 +85,17 @@ ParadisoFillKsFormat(_Out_ KSDATAFORMAT_WAVEFORMATEXTENSIBLE *Format,
     Format->WaveFormatExt.Format.cbSize =
         (USHORT)(sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX));
     Format->WaveFormatExt.Samples.wValidBitsPerSample = ValidBits;
-    Format->WaveFormatExt.dwChannelMask = PARADISO_CHANNEL_MASK_STEREO;
+    Format->WaveFormatExt.dwChannelMask = ParadisoChannelMask(Channels);
     Format->WaveFormatExt.SubFormat = IsFloat ? ParadisoSubtypeFloat : ParadisoSubtypePcm;
 }
 
 static VOID
-ParadisoFillKsFormats(VOID)
+ParadisoFillKsFormats(_Inout_ PPARADISO_CIRCUIT_CONTEXT Context)
 {
-    ParadisoFillKsFormat(&ParadisoKsFormats[ParadisoFormatFloat32], 32, 32, TRUE);
-    ParadisoFillKsFormat(&ParadisoKsFormats[ParadisoFormatPcm24In32], 32, 24, FALSE);
-    ParadisoFillKsFormat(&ParadisoKsFormats[ParadisoFormatPcm16], 16, 16, FALSE);
+    ParadisoFillKsFormat(&Context->KsFormats[ParadisoFormatFloat32], Context->Channels, 32, 32, TRUE);
+    ParadisoFillKsFormat(&Context->KsFormats[ParadisoFormatPcm24In32], Context->Channels, 32, 24,
+                         FALSE);
+    ParadisoFillKsFormat(&Context->KsFormats[ParadisoFormatPcm16], Context->Channels, 16, 16, FALSE);
 }
 
 // Creates the circuit's three ACXDATAFORMAT objects and adds them to the
@@ -92,8 +112,9 @@ ParadisoAddFormats(_In_ WDFDEVICE Device, _In_ ACXCIRCUIT Circuit, _In_ ACXPIN S
     ACXDATAFORMATLIST defaultList;
     ULONG i;
 
+    ParadisoFillKsFormats(circuitContext);
     for (i = 0; i < ParadisoFormatCount; i++) {
-        ACX_DATAFORMAT_CONFIG_INIT_KS(&formatConfig, &ParadisoKsFormats[i]);
+        ACX_DATAFORMAT_CONFIG_INIT_KS(&formatConfig, &circuitContext->KsFormats[i]);
         WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
         attributes.ParentObject = Circuit;
         status = AcxDataFormatCreate(Device, &attributes, &formatConfig,
@@ -229,7 +250,9 @@ ParadisoCreateCircuit(_In_ WDFDEVICE Device, _In_ BOOLEAN IsCapture, _Out_ ACXCI
     }
 
     circuitContext = ParadisoGetCircuitContext(circuit);
+    RtlZeroMemory(circuitContext, sizeof(*circuitContext));
     circuitContext->IsCapture = IsCapture;
+    circuitContext->Channels = IsCapture ? ParadisoCard.Inputs : ParadisoCard.Outputs;
 
     status = ParadisoAddPins(Device, circuit, IsCapture);
     if (!NT_SUCCESS(status)) {
@@ -247,15 +270,6 @@ ParadisoCreateCircuits(_In_ WDFDEVICE Device)
     NTSTATUS status;
     PPARADISO_DEVICE_CONTEXT deviceContext = ParadisoGetDeviceContext(Device);
     ACXCIRCUIT circuit;
-
-    // Filled once: later prepares (rebalance) must not rewrite the formats
-    // that existing ACXDATAFORMAT objects were made from.
-    static BOOLEAN ksFormatsFilled = FALSE;
-
-    if (!ksFormatsFilled) {
-        ParadisoFillKsFormats();
-        ksFormatsFilled = TRUE;
-    }
 
     if (deviceContext->Render == NULL) {
         status = ParadisoCreateCircuit(Device, FALSE, &circuit);

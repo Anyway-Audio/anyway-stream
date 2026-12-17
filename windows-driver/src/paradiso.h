@@ -2,18 +2,19 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-// Paradiso Windows sound card, STAGE 1: builds with the EWDK; not yet loaded.
+// Paradiso Windows sound card, STAGE 2: the data path.
 //
 // Shared declarations for the ACX (KMDF) driver: one render and one capture
-// endpoint, 48 kHz stereo, three formats. Capture carries, from the card
-// frame count, a 1 kHz tone on the left and a frame ramp on the right;
-// render is discarded. There is no data path to
-// user mode in this stage.
+// endpoint at 48 kHz, 2..256 channels each (from the registry), three
+// formats; a control device through which one owner program attaches the
+// shared region (ioctl.h); the card clock and the rings in the Rust core
+// (layout.h, windows-driver/core). Render goes to the output ring and
+// capture comes from the input ring; with no owner attached, render is
+// discarded and capture is silence.
 //
 // Written from Microsoft Learn reference pages only (see ../README.md,
 // "References"). The sources are kept valid as both C and C++: every
-// conversion from a void pointer is explicit, so renaming the .c files to
-// .cpp is enough if the ACX headers turn out to need C++.
+// conversion from a void pointer is explicit.
 
 #ifndef PARADISO_H
 #define PARADISO_H
@@ -34,52 +35,103 @@
 #include <ksmedia.h>
 #include <acx.h> // needs ACX_VERSION_MAJOR / ACX_VERSION_MINOR defined (ParadisoCard.vcxproj)
 
+#include "layout.h"
+#include "ioctl.h"
+
 // Pool tag "Prds", as it reads in a pool dump.
 #define PARADISO_POOL_TAG 'sdrP'
 
-// The card's fixed shape in stage 1.
 #define PARADISO_SAMPLE_RATE 48000u
-#define PARADISO_CHANNELS 2u
-#define PARADISO_TONE_PERIOD 48u // frames in one period of 1 kHz at 48 kHz
-// The right channel of the capture: a ramp of the card frame counter, one
-// period per second, so that a dropped, repeated or skipped tick or packet
-// breaks its fixed per-frame step (the 48-frame tone repeats too often to
-// show whole-period splices). Peak 0.4978 (-6 dBFS, like the tone): the
-// 24-bit value runs from -24000 * 174 to 23999 * 174 and steps by 174.
-#define PARADISO_RAMP_PERIOD 48000u
-#define PARADISO_RAMP_STEP_24 174u
 
-// SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT, written out so the driver does
-// not depend on which header defines KSAUDIO_SPEAKER_STEREO.
-#define PARADISO_CHANNEL_MASK_STEREO 0x3u
+// Channel counts when the registry gives none or a bad one.
+#define PARADISO_DEFAULT_CHANNELS 2u
+
+// The input lead and output lag published in the region, in frames, when
+// the registry gives none (each 0..PK_MAX_TIMING_FRAMES). With a 1 ms tick
+// that can run late, the output lag must cover a tick plus its lateness.
+#define PARADISO_DEFAULT_INPUT_LEAD 144u
+#define PARADISO_DEFAULT_OUTPUT_LAG 144u
 
 // The stream timer period, in milliseconds (a KMDF high-resolution timer).
 #define PARADISO_TICK_MS 1
+
+// The FIFO the streams report (frames): see ParadisoEvtStreamGetHwLatency.
+#define PARADISO_FIFO_FRAMES 480u
+
+// The idle timer, which keeps the card clock stepped and its time
+// published while no stream runs: about a quarter of the clock's 16,384-
+// frame period (design note §2).
+#define PARADISO_IDLE_MS 80
 
 // At most this many packet completions are reported from one timer tick
 // (and never more than the stream's packet count, so no completion names a
 // packet the ring has already overwritten). A later tick just moves on.
 #define PARADISO_MAX_NOTIFY_PER_TICK 2u
 
-// The sample formats both endpoints offer, in the order they are added to the
-// pin's format lists (the first is the default).
+// The engine service whose SID may open the control device, besides SYSTEM
+// and Administrators (owner ruling 2026-12-17). The SID is the service SID
+// of the service name "Paradiso" (S-1-5-80- and the SHA-1 of the upper-case
+// name in UTF-16LE, as `sc showsid Paradiso` prints it). Change both if
+// stage 3 names the service differently.
+#define PARADISO_CONTROL_SDDL                                                                      \
+    L"D:P(A;;GA;;;SY)(A;;GA;;;BA)"                                                                 \
+    L"(A;;GA;;;S-1-5-80-4201075241-3795041250-3828931132-3340842931-1856630978)"
+
+// The sample formats both endpoints offer, in the order they are added to
+// the pin's format lists (the first is the default). The values are the
+// Rust core's PK_FORMAT_*.
 typedef enum _PARADISO_FORMAT {
-    ParadisoFormatFloat32 = 0,   // IEEE float, 32 bits
-    ParadisoFormatPcm24In32 = 1, // PCM, 24 valid bits in a 32-bit container
-    ParadisoFormatPcm16 = 2,     // PCM, 16 bits
+    ParadisoFormatFloat32 = PK_FORMAT_FLOAT32,     // IEEE float, 32 bits
+    ParadisoFormatPcm24In32 = PK_FORMAT_PCM24_IN_32, // PCM, 24 valid bits in a 32-bit container
+    ParadisoFormatPcm16 = PK_FORMAT_PCM16,         // PCM, 16 bits
     ParadisoFormatCount = 3
 } PARADISO_FORMAT;
 
-// The card clock: QPC-nominal in stage 1 (no steering yet). Card frame f at
-// QPC value q is floor((q - OriginQpc) * 48000 / QpcFrequency). It starts
-// when the device object is created and never restarts while it exists.
-typedef struct _PARADISO_CLOCK {
-    LONGLONG OriginQpc;
-    LONGLONG QpcFrequency;
-} PARADISO_CLOCK, *PPARADISO_CLOCK;
+// The card: one per driver (the device is root-enumerated, Root\ParadisoCard;
+// a second device fails to start). Global, so that the control device, the
+// FDO and the streams share it without one object's context outliving
+// another's. Fields marked [lock] are touched only under Lock, a spin lock
+// taken at DISPATCH_LEVEL; a stream's own lock, when also held, is taken
+// first. Fields marked [passive] are set at PASSIVE_LEVEL by device add,
+// prepare and release only.
+typedef struct _PARADISO_CARD {
+    KSPIN_LOCK Lock;
+
+    WDFDEVICE Fdo;           // [passive] the PnP device, NULL when none
+    WDFDEVICE Control;       // [passive] the control device, NULL when none
+    WDFTIMER IdleTimer;      // [passive] child of Fdo
+    ULONG Inputs;            // [passive] capture channels, read at prepare
+    ULONG Outputs;           // [passive] render channels
+    ULONG InputLead;         // [passive]
+    ULONG OutputLag;         // [passive]
+    LONGLONG QpcFrequency;   // [passive] fixed at boot
+
+    BOOLEAN Started;         // [lock] between prepare and release hardware
+    PK_CLOCK Clock;          // [lock] the card clock (Rust CardClock)
+    PK_CARD_TIME Time;       // [lock] its latest zero timestamp
+
+    // The attachment ([lock]). Attached is TRUE exactly while
+    // AttachRequest is set; the region is used only under Lock while
+    // Attached, and a detach clears it under Lock before completing the
+    // request (which unlocks the pages).
+    BOOLEAN Attached;
+    PK_VIEW View;
+    WDFREQUEST AttachRequest;
+    WDFFILEOBJECT AttachFile;
+    ULONG OwnerPid;
+    ULONGLONG Instance;
+
+    ULONG RenderState;       // [lock] PARADISO_STREAM_*
+    ULONG CaptureState;      // [lock]
+    ULONGLONG LateTicks;     // [lock] since start
+    ULONGLONG Ticks;         // [lock] since start
+    ULONGLONG MaxTickQpc;    // [lock] since start
+    ULONGLONG Attaches;      // [lock] since start
+} PARADISO_CARD;
+
+extern PARADISO_CARD ParadisoCard;
 
 typedef struct _PARADISO_DEVICE_CONTEXT {
-    PARADISO_CLOCK Clock;
     ACXCIRCUIT Render;
     ACXCIRCUIT Capture;
 } PARADISO_DEVICE_CONTEXT, *PPARADISO_DEVICE_CONTEXT;
@@ -88,7 +140,11 @@ WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(PARADISO_DEVICE_CONTEXT, ParadisoGetDeviceCon
 
 typedef struct _PARADISO_CIRCUIT_CONTEXT {
     BOOLEAN IsCapture;
+    ULONG Channels;
     ACXDATAFORMAT Formats[ParadisoFormatCount];
+    // The KS descriptions the ACXDATAFORMAT objects were made from; kept
+    // for the circuit's life whether or not ACX copies them.
+    KSDATAFORMAT_WAVEFORMATEXTENSIBLE KsFormats[ParadisoFormatCount];
 } PARADISO_CIRCUIT_CONTEXT, *PPARADISO_CIRCUIT_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(PARADISO_CIRCUIT_CONTEXT, ParadisoGetCircuitContext)
@@ -102,8 +158,8 @@ WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(PARADISO_CIRCUIT_CONTEXT, ParadisoGetCircuitC
 typedef struct _PARADISO_STREAM_CONTEXT {
     BOOLEAN IsCapture;
     PARADISO_FORMAT Format;
+    ULONG Channels;
     ULONG BlockAlign;          // bytes per frame
-    PARADISO_CLOCK Clock;      // a copy of the device's clock
     KMUTEX TimerMutex;         // a dispatcher mutex: holding it keeps IRQL at PASSIVE_LEVEL
     WDFTIMER Timer;            // [mutex] NULL once the timer's own cleanup has run
     BOOLEAN TimerArmed;        // [mutex] started and not yet stopped with wait
@@ -124,6 +180,7 @@ typedef struct _PARADISO_STREAM_CONTEXT {
     ULONGLONG Position;        // [lock] frames rendered or captured so far
     ULONGLONG PacketsDone;     // [lock] packets completed so far
     LONGLONG LastPacketStartQpc; // [lock] QPC at the start of the last completed packet
+    LONGLONG LastTickQpc;      // [lock] QPC of the previous tick of this run (0: none)
     BOOLEAN EndOfStream;       // [lock] render: the client marked the last packet
 } PARADISO_STREAM_CONTEXT, *PPARADISO_STREAM_CONTEXT;
 
@@ -143,15 +200,24 @@ typedef struct _PARADISO_TIMER_CONTEXT {
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(PARADISO_TIMER_CONTEXT, ParadisoGetTimerContext)
 
-// The tone tables (tone.c). The extern keeps them external if compiled as C++.
-extern const ULONG ParadisoToneFloatBits[PARADISO_TONE_PERIOD];
-extern const LONG ParadisoTonePcm24In32[PARADISO_TONE_PERIOD];
-extern const SHORT ParadisoTonePcm16[PARADISO_TONE_PERIOD];
+// card.c
+VOID ParadisoCardInitialize(VOID);
+NTSTATUS ParadisoCardDeviceAdd(_In_ WDFDEVICE Fdo);
+NTSTATUS ParadisoCardStart(_In_ WDFDEVICE Fdo);
+VOID ParadisoCardStop(VOID);
+VOID ParadisoCardDeviceCleanup(_In_ WDFDEVICE Fdo);
+_Requires_lock_held_(ParadisoCard.Lock)
+VOID ParadisoCardAdvanceLocked(_In_ LONGLONG Now);
+_Requires_lock_held_(ParadisoCard.Lock)
+LONGLONG ParadisoCardFrameAtLocked(_In_ LONGLONG Qpc);
+_Requires_lock_held_(ParadisoCard.Lock)
+LONGLONG ParadisoCardQpcAtLocked(_In_ LONGLONG Frame);
+LONGLONG ParadisoCardFrameNow(_Out_opt_ PLONGLONG Qpc);
+VOID ParadisoCardSetStreamState(_In_ BOOLEAN IsCapture, _In_ ULONG State);
 
-// clock.c
-VOID ParadisoClockInit(_Out_ PPARADISO_CLOCK Clock);
-LONGLONG ParadisoClockFrameAt(_In_ const PARADISO_CLOCK *Clock, _In_ LONGLONG Qpc);
-LONGLONG ParadisoClockQpcAt(_In_ const PARADISO_CLOCK *Clock, _In_ LONGLONG Frame);
+// control.c
+NTSTATUS ParadisoControlCreate(_In_ WDFDRIVER Driver, _Out_ WDFDEVICE *Control);
+BOOLEAN ParadisoDetach(_In_ NTSTATUS Status, _In_opt_ WDFFILEOBJECT OnlyFile);
 
 // circuit.c
 NTSTATUS ParadisoCreateCircuits(_In_ WDFDEVICE Device);

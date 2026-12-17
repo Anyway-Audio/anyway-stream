@@ -1,25 +1,28 @@
-# The Paradiso sound card for Windows (stage 1)
+# The Paradiso sound card for Windows (stage 2)
 
-> **Stage 1: loaded and gate-tested.** Every file here was written on Linux
-> from Microsoft's documentation only. It builds cleanly with the EWDK
-> (10.0.28000, `/W4 /WX`, Release and Debug), and the INF passes InfVerif
-> `/w`; "Build" lists what the first build changed. Gate 1 (2026-12-16, in
-> the Hyper-V test VM under Driver Verifier with memory integrity on) found
-> and fixed two stream-teardown bugs ("How it works", Lifetime); its results
-> are in the coordination notes' gate 1 report. "Unverified" lists what is
-> still open, and the "References" table gives the page each API was taken
-> from.
+> **Stage 2: the data path, gate-tested in the VM.** Every file here was
+> written on Linux from Microsoft's documentation only, and builds with the
+> EWDK (10.0.28000, `/W4 /WX`). Stage 1 (loaded and gate-tested 2026-12-16)
+> gave the endpoints; stage 2 adds the control device, the shared region
+> (layout version 2, shared with the Mac card), and the kernel copy loop
+> with the Rust core (`core/`). Gate results are in the coordination notes'
+> gate reports. "Unverified" lists what is still open, and the "References"
+> table gives the page each API was taken from.
 
 A kernel-mode ACX 1.1 (KMDF) driver that shows Windows a sound card named
-"Paradiso": one render endpoint and one capture endpoint, 48 kHz, stereo,
-in three sample formats. In this stage the capture endpoint records, from
-the card's frame count, a 1 kHz sine on the left channel and a frame ramp on
-the right (PM ruling, 2026-12-16), and whatever is played to the
-render endpoint is discarded. There is no data path to user mode yet; that
-is stage 2 (control device, shared region, the engine). The design is in
-the coordination notes (`windows-card-design.md`, "Stage 1").
+"Paradiso": one render endpoint and one capture endpoint, 48 kHz, 2 to 256
+channels each (from the registry), in three sample formats. One program,
+the owner (stage 3: `paradiso card`; until then the test owner
+`tools/paradiso-card-win`), attaches the card's shared region through a
+control device: what applications play to the render endpoint goes to the
+region's output ring, what the owner writes to the input ring is what
+applications record, and the owner steers the card clock. With no owner,
+render is discarded and capture is silence. The design is in the
+coordination notes (`windows-card-design.md`).
 
-This directory is not a Cargo crate and is not part of the Rust workspace.
+This directory is not a Cargo crate and is not part of the Rust workspace;
+`core/` is a crate with a workspace of its own (a `no_std` static library
+linked into the driver).
 
 | | |
 |---|---|
@@ -29,7 +32,8 @@ This directory is not a Cargo crate and is not part of the Rust workspace.
 | Driver file / service | `ParadisoCard.sys` / `ParadisoCard` |
 | Device class | MEDIA `{4d36e96c-e325-11ce-bfc1-08002be10318}` |
 | Endpoints | render circuit `ParadisoRender`, capture circuit `ParadisoCapture`; bridge pins are line connectors |
-| Rate, channels | 48,000 Hz, 2 (front left, front right) |
+| Rate, channels | 48,000 Hz; render = the region's outputs, capture = its inputs, each 2..256 (registry, below); speaker positions for 2, 4, 6 and 8 channels, none ("direct out") otherwise |
+| Control device | `\\.\ParadisoCard` (`\DosDevices\ParadisoCard`); SYSTEM, Administrators and the engine service's SID only |
 | Formats | IEEE float 32; PCM 24 valid bits in 32; PCM 16 (WAVEFORMATEXTENSIBLE), for the RAW and DEFAULT modes |
 | Streams | one per endpoint; event-driven (2 packets) or timer-driven (1 packet) |
 | Minimum OS | Windows 10 version 2004 (build 19041) x64; the gates run on Windows 11 x64 |
@@ -39,38 +43,67 @@ This directory is not a Cargo crate and is not part of the Rust workspace.
 
 | File | What it is |
 |---|---|
-| `src/paradiso.h` | Shared types: device, circuit and stream contexts, constants |
-| `src/driver.c` | `DriverEntry`, device add, prepare/release hardware |
+| `src/paradiso.h` | Shared types: the card, device, circuit and stream contexts, constants, the SDDL |
+| `src/layout.h` | The shared region's layout (version 2) and the Rust core's C functions, mirrored from the layout crate; `core/`'s tests check every number |
+| `src/ioctl.h` | The control device's ABI (version 1); `tools/paradiso-card-win` mirrors it and its tests check every number |
+| `src/driver.c` | `DriverEntry`, device add, prepare/release hardware, device cleanup |
+| `src/card.c` | The card: the clock, the registry configuration, the idle timer |
+| `src/control.c` | The control device and its I/O controls: QUERY, ATTACH, DETACH |
 | `src/circuit.c` | The two circuits, their pins and formats |
-| `src/stream.c` | RT packet stream callbacks, packet buffers, the 1 ms timer |
-| `src/clock.c` | The card clock: QPC at nominal rate (stage 2 makes it steerable) |
-| `src/tone.c` | One period (48 frames) of the 1 kHz tone in each format, precomputed |
+| `src/stream.c` | RT packet stream callbacks, packet buffers, the 1 ms timer and the copy loop |
+| `core/` | `paradiso-card-kcore`: the layout crate's clock and rings, `no_std`, as a static library with a C surface (`pk_*`) |
+| `core/check-panic-free.sh` | Fails if the release core still has a panic path |
 | `ParadisoCard.inf` | Installs `Root\ParadisoCard` |
-| `ParadisoCard.vcxproj` | The msbuild project (WDK `WindowsKernelModeDriver10.0` toolset) |
-| `build.cmd` | Builds inside the EWDK and gathers the driver package |
+| `ParadisoCard.vcxproj` | The msbuild project (WDK `WindowsKernelModeDriver10.0` toolset), linking the core |
+| `build.cmd` | Builds the core with cargo, then the driver, inside the EWDK, and gathers the driver package |
 
 ## How it works
 
-- **Clock.** The device's card clock starts when the device object is
-  created and never restarts while it exists: card frame =
-  `floor((QPC − origin) × 48000 / QPC frequency)`, in integer arithmetic.
-  Stage 2 swaps in the layout crate's steered `CardClock`.
+- **Clock.** The layout crate's `CardClock` (Rust, `core/`), on QPC: it
+  starts at frame 0 when the device starts and runs, never restarting, until
+  it stops (design §2). Every user steps it under the card's spin lock
+  first: each stream tick, the idle timer (every 80 ms while the device is
+  started, so the clock and its published time move with no stream), and
+  QUERY. With an owner attached, each step reads the owner's clock target
+  from the region, which the core validates (stale, out-of-range or
+  non-finite targets are ignored; the rate stays within ±1,000 ppm and
+  slews at most `SLEW_PPM` per period), and publishes the card time.
 - **Streams.** Each running stream has a periodic 1 ms KMDF high-resolution
-  timer. Each tick moves the stream position to "card frame now − card frame
-  at which this run started". Capture writes the tone for the frames it moved
-  over; render reads nothing. A late tick adds latency, never rate error.
-- **Tone.** 1 kHz at 48 kHz is exactly 48 frames. Frame *f* of the card clock
-  carries sample *f* mod 48 of a precomputed table, so the tone's phase
-  follows the card clock exactly. Amplitude −6 dBFS. Left channel.
-- **Frame ramp** (right channel). A sawtooth of the card frame counter, one
-  period per 48 000 frames (1 s): the 24-bit value `(f mod 48000 − 24000) ×
-  174`, peak 0.4978 (−6 dBFS, like the tone), rising by exactly 174/2²³ per
-  frame. The tone repeats every 48 frames, which is one timer tick, so a
-  dropped or repeated tick or packet can splice it seamlessly; the ramp
-  shows any splice from one frame up to just under a second. In float the
-  bit pattern is built with integer operations (exact: every value fits a
-  float's 24-bit significand); in PCM16 the ramp is the 24-bit value / 256,
-  coarser than one step. The driver does no floating-point arithmetic.
+  timer. Each tick steps the clock and moves the stream position to "card
+  frame now − card frame at which this run started". A late tick adds
+  latency, never rate error.
+- **Copy loop.** The frames a tick moves over are copied between the packet
+  buffer and the region by the Rust core, at their card frame (start frame
+  + position), in the stream's format and channel count: render into the
+  output ring, capture from the input ring (frames the owner did not write
+  in time read as exact zeros and are counted as missing). Samples are
+  converted from and to the rings' float32 (PCM: round half away from zero,
+  clamped; NaN and ±Inf from the owner become 0). With no owner the same
+  path discards render and writes silence.
+- **The region and the owner.** The owner allocates the region (exactly
+  `PK_REGION_BYTES`, page aligned) and sends it as the output buffer of
+  ATTACH (`METHOD_OUT_DIRECT`), which the driver keeps pending: the I/O
+  manager has locked the pages, and the driver maps them into system space
+  no-execute. The pending request is the claim: a second ATTACH fails with
+  `STATUS_DEVICE_BUSY`. The attachment ends when the request completes:
+  DETACH, the handle's cleanup, cancellation (also when the owner's thread
+  or process ends), or the device stopping (`STATUS_DEVICE_REMOVED`: attach
+  again). Every path first clears the attachment under the card lock, which
+  every user of the region holds, and only then completes the request,
+  which unlocks the pages. The kernel never reads back what it wrote to the
+  region; every field the owner can write is read once and validated
+  (design §4).
+- **Control device.** A KMDF control device made at device add and deleted
+  in the device's cleanup callback (Learn, "Using Control Device Objects").
+  Its kernel name has a serial number (`\Device\ParadisoCard<n>`), since an
+  owner can still hold a handle to the previous one across a device
+  restart; the symbolic link is always `\DosDevices\ParadisoCard`.
+- **Registry.** `HKLM\SYSTEM\CurrentControlSet\Services\ParadisoCard\Parameters`:
+  `Inputs` and `Outputs` (DWORD, 2..256, default 2), `InputLead` and
+  `OutputLag` (DWORD frames, 0..4096, default 144 each), read at each device
+  start. A missing or out-of-range value takes its default. A change takes
+  effect at the next device restart (`pnputil /restart-device`), which ends
+  the attachment; the owner attaches again and finds the new counts.
 - **Packet notifications.** Each packet boundary crossed is reported with
   `AcxRtStreamNotifyPacketComplete`, stamped with the QPC at which the card
   clock reached the boundary (the clock inverted), not the QPC of the tick.
@@ -83,7 +116,9 @@ This directory is not a Cargo crate and is not part of the Rust workspace.
   `IoAllocateMdl` + `MmBuildMdlForNonPagedPool`. Two packets share one
   allocation of two whole-page halves: packet 0 ends on the middle page
   boundary and packet 1 starts there. One packet (timer-driven) is the whole
-  page-rounded buffer at offset 0.
+  page-rounded buffer at offset 0; that needs a frame size that divides a
+  page, so channel counts that are not a power of two stream with two
+  packets only.
 - **Lifetime.** Circuits are created and added in
   `EvtDevicePrepareHardware`, and removed in `EvtDeviceReleaseHardware`
   (the only callbacks those two calls are allowed in). Each stream's timer
@@ -128,6 +163,16 @@ This directory is not a Cargo crate and is not part of the Rust workspace.
 
 - Pool: only `ExAllocatePool2` with `POOL_FLAG_NON_PAGED` (non-executable).
   WDF object contexts are allocated by the framework.
+- The owner's region is mapped with `MmGetSystemAddressForMdlSafe(...,
+  NormalPagePriority | MdlMappingNoExecute)`.
+- The Rust core is built without `-C control-flow-guard`: with it the
+  static library pulls in `__CxxFrameHandler3`, which a driver cannot link.
+  The C code calls the core directly, never through a pointer, and the
+  driver itself is still built with `/guard:cf`. The core uses SSE floating
+  point, which x64 kernel code may use without saving state (Learn,
+  "Floating-point support for 64-bit drivers"); the driver defines
+  `_fltused`, the marker symbol MSVC-ABI compilers reference from objects
+  that use floating point, since no C runtime is linked.
 - No writable-and-executable sections, no code generation, no self-modifying
   code, no function pointers built at run time.
 - The WDK's driver linker settings are kept (they set NX compatibility and

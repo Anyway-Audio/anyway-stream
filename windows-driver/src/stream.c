@@ -2,34 +2,33 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-// Paradiso Windows sound card, STAGE 1: builds with the EWDK; not yet loaded.
-//
-// The RT packet stream of either endpoint (ACX streaming page).
+// Paradiso Windows sound card, STAGE 2: the RT packet stream of either
+// endpoint (ACX streaming page), and the copy loop.
 //
 // One periodic 1 ms high-resolution KMDF timer per running stream. Each tick
-// reads QPC, converts it to a card frame, and moves the stream position to
-// "card frame now minus the frame the run started at". Frames come from the
-// clock, not from counting ticks, so a late tick adds latency, never rate
-// error (design §2). Capture fills the frames it moved over, chosen by card
-// frame: the 1 kHz tone on the left, the frame ramp on the right; render
-// reads nothing (the audio is discarded).
+// reads QPC, steps the card clock (card.c) and converts QPC to a card frame
+// on the clock's line, and moves the stream position to "card frame now
+// minus the frame the run started at". Frames come from the clock, not from
+// counting ticks, so a late tick adds latency, never rate error (design §2).
+// The frames moved over are copied between the packet buffer and the rings
+// by the Rust core: render into the output ring, capture from the input
+// ring, each at its card frame (stream position + start frame). With no
+// owner attached, render is discarded and capture is silence.
 // Each packet boundary crossed is reported with AcxRtStreamNotifyPacketComplete,
-// stamped with the QPC of the boundary itself (the clock inverted), not the
-// QPC of the tick.
+// stamped with the QPC of the boundary itself (the clock's line inverted),
+// not the QPC of the tick.
 //
 // Locking: the timer callback runs at DISPATCH_LEVEL; the ACX callbacks run
-// at PASSIVE_LEVEL (their reference pages). Shared fields are guarded by a
-// spin lock; ACX is called back (packet complete) only after it is released.
+// at PASSIVE_LEVEL (their reference pages). A stream's fields are guarded
+// by its spin lock; the card's (clock, attachment) by the card lock, always
+// taken after a stream's. ACX is called back (packet complete) only after
+// both are released.
 
 #include "paradiso.h"
 
 // KSSTREAM_HEADER_OPTIONSF_ENDOFSTREAM, as the EVT_ACX_STREAM_SET_RENDER_PACKET
 // page gives it.
 #define PARADISO_EOS_FLAG 0x200u
-
-// Upper bound on a packet: one second of the largest format. Larger requests
-// are refused rather than allocated.
-#define PARADISO_MAX_PACKET_BYTES (PARADISO_SAMPLE_RATE * PARADISO_CHANNELS * 4u)
 
 static const GUID ParadisoModeRaw = {STATIC_AUDIO_SIGNALPROCESSINGMODE_RAW};
 static const GUID ParadisoModeDefaultStream = {STATIC_AUDIO_SIGNALPROCESSINGMODE_DEFAULT};
@@ -50,9 +49,17 @@ static EVT_WDF_OBJECT_CONTEXT_DESTROY ParadisoEvtStreamDestroy;
 static EVT_WDF_OBJECT_CONTEXT_CLEANUP ParadisoEvtTimerCleanup;
 
 static ULONG
-ParadisoBlockAlignOf(_In_ PARADISO_FORMAT Format)
+ParadisoBlockAlignOf(_In_ PARADISO_FORMAT Format, _In_ ULONG Channels)
 {
-    return Format == ParadisoFormatPcm16 ? PARADISO_CHANNELS * 2u : PARADISO_CHANNELS * 4u;
+    return Format == ParadisoFormatPcm16 ? Channels * 2u : Channels * 4u;
+}
+
+// Upper bound on a packet: one second of the largest format. Larger requests
+// are refused rather than allocated.
+static ULONG
+ParadisoMaxPacketBytes(_In_ ULONG Channels)
+{
+    return PARADISO_SAMPLE_RATE * Channels * 4u; // at most 48,000 * 256 * 4
 }
 
 NTSTATUS
@@ -66,7 +73,6 @@ ParadisoEvtCircuitCreateStream(_In_ WDFDEVICE Device,
 {
     NTSTATUS status;
     PPARADISO_CIRCUIT_CONTEXT circuitContext = ParadisoGetCircuitContext(Circuit);
-    PPARADISO_DEVICE_CONTEXT deviceContext = ParadisoGetDeviceContext(Device);
     PPARADISO_STREAM_CONTEXT streamContext;
     ACX_STREAM_CALLBACKS streamCallbacks;
     ACX_RT_STREAM_CALLBACKS rtCallbacks;
@@ -78,6 +84,7 @@ ParadisoEvtCircuitCreateStream(_In_ WDFDEVICE Device,
 
     UNREFERENCED_PARAMETER(Pin); // one streaming pin per circuit, MaxStreams = 1
     UNREFERENCED_PARAMETER(VarArguments);
+    UNREFERENCED_PARAMETER(Device);
 
     // RtlEqualMemory, not IsEqualGUID: guiddef.h's IsEqualGUID takes
     // pointers in C and references in C++, and these files stay valid as both.
@@ -97,7 +104,8 @@ ParadisoEvtCircuitCreateStream(_In_ WDFDEVICE Device,
     if (format == ParadisoFormatCount) {
         return STATUS_NOT_SUPPORTED;
     }
-    if (AcxDataFormatGetBlockAlign(StreamFormat) != ParadisoBlockAlignOf((PARADISO_FORMAT)format)) {
+    if (AcxDataFormatGetBlockAlign(StreamFormat) !=
+        ParadisoBlockAlignOf((PARADISO_FORMAT)format, circuitContext->Channels)) {
         return STATUS_NOT_SUPPORTED;
     }
 
@@ -141,8 +149,9 @@ ParadisoEvtCircuitCreateStream(_In_ WDFDEVICE Device,
     RtlZeroMemory(streamContext, sizeof(*streamContext));
     streamContext->IsCapture = circuitContext->IsCapture;
     streamContext->Format = (PARADISO_FORMAT)format;
-    streamContext->BlockAlign = ParadisoBlockAlignOf((PARADISO_FORMAT)format);
-    streamContext->Clock = deviceContext->Clock;
+    streamContext->Channels = circuitContext->Channels;
+    streamContext->BlockAlign =
+        ParadisoBlockAlignOf((PARADISO_FORMAT)format, circuitContext->Channels);
     KeInitializeSpinLock(&streamContext->Lock);
     KeInitializeMutex(&streamContext->TimerMutex, 0);
 
@@ -168,74 +177,37 @@ ParadisoEvtCircuitCreateStream(_In_ WDFDEVICE Device,
     ParadisoGetTimerContext(timer)->Stream = streamContext;
     streamContext->Timer = timer;
 
+    ParadisoCardSetStreamState(streamContext->IsCapture, PARADISO_STREAM_STOPPED);
     return STATUS_SUCCESS;
 }
 
-// The right channel's ramp value for ramp index 0..PARADISO_RAMP_PERIOD-1, as
-// a signed 24-bit sample: (index - period/2) * step. It rises by exactly
-// PARADISO_RAMP_STEP_24 per card frame and falls back once a period.
-static LONG
-ParadisoRamp24(_In_ ULONG RampIndex)
-{
-    return ((LONG)RampIndex - (LONG)(PARADISO_RAMP_PERIOD / 2u)) * (LONG)PARADISO_RAMP_STEP_24;
-}
-
-// The IEEE 754 single-precision bit pattern of Value / 2^23, for |Value| <
-// 2^24, with integer operations only (the driver does no floating point).
-// Such values are exact in a float's 24-bit significand.
-static ULONG
-ParadisoFloatBitsOf24(_In_ LONG Value)
-{
-    ULONG sign = Value < 0 ? 0x80000000u : 0u;
-    ULONG magnitude = (ULONG)(Value < 0 ? -Value : Value);
-    LONG top = 23; // bit index of the leading one
-
-    if (magnitude == 0) {
-        return 0;
-    }
-    while ((magnitude & (1u << top)) == 0) {
-        top--;
-    }
-    // value = 1.f * 2^(top - 23); exponent field = 127 + top - 23.
-    return sign | ((ULONG)(127 + top - 23) << 23) | ((magnitude << (23 - top)) & 0x007FFFFFu);
-}
-
-// Writes the capture signal for stream positions [From, To) into the packet buffer.
-// Called with the lock held, at DISPATCH_LEVEL. Integer stores only.
+// Copies stream positions [From, To) between the packet buffer and the
+// rings, in pieces that do not cross the buffer's end. Called with the
+// stream's lock and the card lock held, at DISPATCH_LEVEL.
 static VOID
-ParadisoFillCapture(_In_ PPARADISO_STREAM_CONTEXT Context,
-                    _In_ ULONGLONG From,
-                    _In_ ULONGLONG To)
+ParadisoCopy(_In_ PPARADISO_STREAM_CONTEXT Context, _In_ ULONGLONG From, _In_ ULONGLONG To)
 {
-    ULONGLONG position;
+    ULONGLONG bufferFrames = Context->PacketFrames * Context->PacketCount;
+    PPK_VIEW view = ParadisoCard.Attached ? &ParadisoCard.View : NULL;
+    ULONGLONG position = From;
 
-    for (position = From; position < To; position++) {
-        ULONGLONG inBuffer = position % (Context->PacketFrames * Context->PacketCount);
-        PUCHAR frame = Context->Buffer + Context->FirstPacketOffset + inBuffer * Context->BlockAlign;
-        LONGLONG cardFrame = Context->StartFrame + (LONGLONG)position;
-        ULONG phase = (ULONG)(((cardFrame % (LONGLONG)PARADISO_TONE_PERIOD) +
-                               (LONGLONG)PARADISO_TONE_PERIOD) %
-                              (LONGLONG)PARADISO_TONE_PERIOD);
-        ULONG rampIndex = (ULONG)(((cardFrame % (LONGLONG)PARADISO_RAMP_PERIOD) +
-                                   (LONGLONG)PARADISO_RAMP_PERIOD) %
-                                  (LONGLONG)PARADISO_RAMP_PERIOD);
-        LONG ramp24 = ParadisoRamp24(rampIndex);
+    while (position < To) {
+        ULONGLONG inBuffer = position % bufferFrames;
+        ULONGLONG count = To - position;
+        PUCHAR at = Context->Buffer + Context->FirstPacketOffset + inBuffer * Context->BlockAlign;
+        ULONGLONG cardFrame = (ULONGLONG)(Context->StartFrame + (LONGLONG)position);
 
-        // Left: the 1 kHz tone. Right: the frame ramp.
-        switch (Context->Format) {
-        case ParadisoFormatFloat32:
-            ((ULONG *)frame)[0] = ParadisoToneFloatBits[phase];
-            ((ULONG *)frame)[1] = ParadisoFloatBitsOf24(ramp24);
-            break;
-        case ParadisoFormatPcm24In32:
-            ((LONG *)frame)[0] = ParadisoTonePcm24In32[phase];
-            ((LONG *)frame)[1] = ramp24 * 256; // 24 valid bits in the top three bytes
-            break;
-        default:
-            ((SHORT *)frame)[0] = ParadisoTonePcm16[phase];
-            ((SHORT *)frame)[1] = (SHORT)(ramp24 / 256); // 16-bit: coarser than one step
-            break;
+        if (count > bufferFrames - inBuffer) {
+            count = bufferFrames - inBuffer;
         }
+        if (Context->IsCapture) {
+            (VOID)pk_capture(view, cardFrame, at, (ULONG)count, (ULONG)Context->Format,
+                             Context->Channels);
+        } else {
+            pk_render(view, cardFrame, at, (ULONG)count, (ULONG)Context->Format,
+                      Context->Channels);
+        }
+        position += count;
     }
 }
 
@@ -250,11 +222,22 @@ ParadisoEvtStreamTimer(_In_ WDFTIMER Timer)
     ULONG notifyCount = 0;
     ULONG i;
     LONGLONG now = KeQueryPerformanceCounter(NULL).QuadPart;
+    LONGLONG done;
 
     KeAcquireSpinLockAtDpcLevel(&context->Lock);
+    KeAcquireSpinLockAtDpcLevel(&ParadisoCard.Lock);
+
+    ParadisoCardAdvanceLocked(now);
+    ParadisoCard.Ticks++;
+    // A tick more than one period late (2 ms after the last one).
+    if (context->LastTickQpc != 0 &&
+        now - context->LastTickQpc > 2 * ParadisoCard.QpcFrequency * PARADISO_TICK_MS / 1000) {
+        ParadisoCard.LateTicks++;
+    }
+    context->LastTickQpc = now;
 
     if (context->Running && context->Buffer != NULL && context->PacketFrames != 0) {
-        LONGLONG elapsed = ParadisoClockFrameAt(&context->Clock, now) - context->StartFrame;
+        LONGLONG elapsed = ParadisoCardFrameAtLocked(now) - context->StartFrame;
         ULONGLONG target = elapsed > 0 ? (ULONGLONG)elapsed : 0;
 
         if (target > context->Position) {
@@ -269,9 +252,7 @@ ParadisoEvtStreamTimer(_In_ WDFTIMER Timer)
             if (target - from > bufferFrames) {
                 from = target - bufferFrames;
             }
-            if (context->IsCapture) {
-                ParadisoFillCapture(context, from, target);
-            }
+            ParadisoCopy(context, from, target);
             context->Position = target;
 
             packetsNow = target / context->PacketFrames;
@@ -281,16 +262,22 @@ ParadisoEvtStreamTimer(_In_ WDFTIMER Timer)
             while (context->PacketsDone < packetsNow && notifyCount < maxNotify) {
                 LONGLONG packetStart =
                     context->StartFrame + (LONGLONG)(context->PacketsDone * context->PacketFrames);
-                context->LastPacketStartQpc = ParadisoClockQpcAt(&context->Clock, packetStart);
+                context->LastPacketStartQpc = ParadisoCardQpcAtLocked(packetStart);
                 notifyPacket[notifyCount] = context->PacketsDone;
-                notifyQpc[notifyCount] = ParadisoClockQpcAt(
-                    &context->Clock, packetStart + (LONGLONG)context->PacketFrames);
+                notifyQpc[notifyCount] =
+                    ParadisoCardQpcAtLocked(packetStart + (LONGLONG)context->PacketFrames);
                 notifyCount++;
                 context->PacketsDone++;
             }
         }
     }
 
+    done = KeQueryPerformanceCounter(NULL).QuadPart - now;
+    if (done > 0 && (ULONGLONG)done > ParadisoCard.MaxTickQpc) {
+        ParadisoCard.MaxTickQpc = (ULONGLONG)done;
+    }
+
+    KeReleaseSpinLockFromDpcLevel(&ParadisoCard.Lock);
     KeReleaseSpinLockFromDpcLevel(&context->Lock);
 
     // Allowed at DISPATCH_LEVEL (AcxRtStreamNotifyPacketComplete page).
@@ -393,7 +380,6 @@ ParadisoEvtStreamRun(_In_ ACXSTREAM Stream)
 {
     PPARADISO_STREAM_CONTEXT context = ParadisoGetStreamContext(Stream);
     KIRQL irql;
-    LONGLONG now;
 
     ParadisoLockTimer(context);
     if (context->Timer == NULL || context->Buffer == NULL) {
@@ -404,10 +390,11 @@ ParadisoEvtStreamRun(_In_ ACXSTREAM Stream)
     // Position continues from where a pause froze it: the run is re-based on
     // the card frame now (design §2, "Stream position vs card frame").
     KeAcquireSpinLock(&context->Lock, &irql);
-    now = KeQueryPerformanceCounter(NULL).QuadPart;
-    context->StartFrame = ParadisoClockFrameAt(&context->Clock, now) - (LONGLONG)context->Position;
+    context->StartFrame = ParadisoCardFrameNow(NULL) - (LONGLONG)context->Position;
+    context->LastTickQpc = 0;
     context->Running = TRUE;
     KeReleaseSpinLock(&context->Lock, irql);
+    ParadisoCardSetStreamState(context->IsCapture, PARADISO_STREAM_RUNNING);
 
     // Negative due time = relative; required for a high-resolution timer.
     // Started under TimerMutex, so no stop can run between the flag and the start.
@@ -428,17 +415,24 @@ ParadisoEvtStreamPause(_In_ ACXSTREAM Stream)
     KeAcquireSpinLock(&context->Lock, &irql);
     context->Running = FALSE;
     KeReleaseSpinLock(&context->Lock, irql);
+    ParadisoCardSetStreamState(context->IsCapture, PARADISO_STREAM_STOPPED);
     return STATUS_SUCCESS;
 }
 
 static NTSTATUS
 ParadisoEvtStreamGetHwLatency(_In_ ACXSTREAM Stream, _Out_ ULONG *FifoSize, _Out_ ULONG *Delay)
 {
-    UNREFERENCED_PARAMETER(Stream);
+    PPARADISO_STREAM_CONTEXT context = ParadisoGetStreamContext(Stream);
 
-    // No FIFO; the delay is one timer tick, the time a frame can wait before
-    // the timer moves the position past it. In 100 ns units.
-    *FifoSize = 0;
+    // A FIFO of PARADISO_FIFO_FRAMES: the amount of data the engine should
+    // keep written beyond the position (KSRTAUDIO_HWLATENCY: "the device
+    // reads data from memory and holds the data in the FIFO"). The timer
+    // reads at the position itself, so this is slack against a late audio
+    // engine: without it, gate 2 saw a timer-driven render stream read up
+    // to 45 frames the engine had not written yet (stale data, a frame
+    // shift) twice in 2 minutes. The delay is one timer tick, the time a
+    // frame can wait before the timer moves the position past it. In 100 ns.
+    *FifoSize = context->BlockAlign * PARADISO_FIFO_FRAMES;
     *Delay = PARADISO_TICK_MS * 10000u;
     return STATUS_SUCCESS;
 }
@@ -493,7 +487,8 @@ ParadisoEvtStreamAllocateRtPackets(_In_ ACXSTREAM Stream,
         return STATUS_INVALID_DEVICE_STATE; // already allocated for this stream
     }
     if (PacketCount < 1 || PacketCount > 2 || PacketSize == 0 ||
-        PacketSize > PARADISO_MAX_PACKET_BYTES || PacketSize % context->BlockAlign != 0) {
+        PacketSize > ParadisoMaxPacketBytes(context->Channels) ||
+        PacketSize % context->BlockAlign != 0) {
         return STATUS_INVALID_PARAMETER;
     }
 
@@ -502,8 +497,10 @@ ParadisoEvtStreamAllocateRtPackets(_In_ ACXSTREAM Stream,
         bufferBytes = halfBytes;
         packetBytes = halfBytes;
         firstOffset = 0;
-        // Every offered format's frame (4 or 8 bytes) divides a page, so the
-        // rounded-up packet is still a whole number of frames.
+        // The buffer is used as one cyclic packet, so it must hold whole
+        // frames: true when the frame size divides a page (any power-of-two
+        // channel count). Other counts are refused here; they can still
+        // stream with two packets.
         if (packetBytes % context->BlockAlign != 0) {
             return STATUS_INVALID_PARAMETER;
         }
@@ -655,6 +652,7 @@ ParadisoEvtStreamDestroy(_In_ WDFOBJECT Object)
     PPARADISO_STREAM_CONTEXT context = ParadisoGetStreamContext((ACXSTREAM)Object);
 
     ParadisoClearAndFreePackets(context);
+    ParadisoCardSetStreamState(context->IsCapture, PARADISO_STREAM_NONE);
 }
 
 static NTSTATUS
@@ -678,7 +676,7 @@ ParadisoEvtStreamSetRenderPacket(_In_ ACXSTREAM Stream,
     } else if (context->PacketFrames == 0) {
         status = STATUS_INVALID_DEVICE_STATE;
     } else {
-        // The packet being played now (stage 1 reads nothing from it). While
+        // The packet being played now (the timer reads it as it goes). While
         // paused, the current packet itself may still be written (preroll).
         // Bounds as in the EVT_ACX_STREAM_SET_RENDER_PACKET page: at most one
         // packet ahead of the one playing.
@@ -753,8 +751,9 @@ ParadisoEvtStreamGetPresentationPosition(_In_ ACXSTREAM Stream,
     KeAcquireSpinLock(&context->Lock, &irql);
     *PositionInBlocks = context->Position;
     if (context->Running) {
-        qpc = ParadisoClockQpcAt(&context->Clock,
-                                 context->StartFrame + (LONGLONG)context->Position);
+        KeAcquireSpinLockAtDpcLevel(&ParadisoCard.Lock);
+        qpc = ParadisoCardQpcAtLocked(context->StartFrame + (LONGLONG)context->Position);
+        KeReleaseSpinLockFromDpcLevel(&ParadisoCard.Lock);
     } else {
         qpc = KeQueryPerformanceCounter(NULL).QuadPart;
     }
