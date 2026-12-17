@@ -17,7 +17,7 @@ use paradiso::send_session::check_channels;
 use crate::line::NO_INPUT;
 use crate::main_thread::Told;
 use crate::rt::Capacity;
-use crate::rules::{CardClock, SettleWhy, Silence, Stopped};
+use crate::rules::{CardClock, CardFormat, SettleWhy, Silence, Stopped, CARD_RATE};
 
 /// The card settling longer than this (10 s) is worth saying why
 /// ([`ClockState::Settling`]).
@@ -122,6 +122,18 @@ pub struct BridgeConfig {
     /// integers must not be given headroom: see
     /// [`CardIo::write_input`](crate::line::CardIo::write_input).
     pub card_headroom: bool,
+    /// The rate the card and every stream on it run at, in Hz (default
+    /// [`CARD_RATE`], 48 kHz): asked of the card at start
+    /// ([`CardHost::set_rate`](crate::CardHost::set_rate)), which may
+    /// refuse it. Streams at another rate are not heard
+    /// ([`Silence::Rate`](crate::Silence::Rate)): nothing is converted.
+    /// A send's packet holds at most 1,440 bytes of audio (AES67 clause
+    /// 6.3), so in 1 ms packets of L24 a send carries at most 5 channels
+    /// at 96 kHz and 2 at 192 kHz; a wider one is refused when added.
+    pub rate: u32,
+    /// The sends' packet time, in µs, as AES67 counts it (default 1000):
+    /// one of [`CardFormat::PACKET_TIMES_US`].
+    pub packet_time_us: u32,
 }
 
 impl BridgeConfig {
@@ -143,7 +155,16 @@ impl BridgeConfig {
             lock_wait_secs: BridgeConfig::LOCK_WAIT_SECS,
             stream_timed_receives: false,
             card_headroom: false,
+            rate: CARD_RATE,
+            packet_time_us: 1000,
         }
+    }
+
+    /// The card's format this asks for ([`CardFormat::new`] of
+    /// [`BridgeConfig::rate`] and [`BridgeConfig::packet_time_us`]), or
+    /// [`BridgeError::Spec`] saying why there is none.
+    pub fn format(&self) -> Result<CardFormat, BridgeError> {
+        CardFormat::new(self.rate, self.packet_time_us)
     }
 
     /// The wait for a PTP lock [`BridgeConfig::new`] sets: 15 s.
@@ -159,8 +180,10 @@ impl BridgeConfig {
     /// no network, as [`Owned::start`](crate::Owned::start) would refuse
     /// it ([`BridgeError::Spec`]): a capacity past
     /// [`Capacity::MOST_EACH`] (its fields set past it after
-    /// [`Capacity::new`]), or a link offset that is not a number of
-    /// milliseconds from 0 to [`BridgeConfig::MOST_LINK_OFFSET_MS`]. Not
+    /// [`Capacity::new`]), a link offset that is not a number of
+    /// milliseconds from 0 to [`BridgeConfig::MOST_LINK_OFFSET_MS`], or a
+    /// rate or packet time a bridge does not run at
+    /// ([`BridgeConfig::format`]). Not
     /// known here: whether the interface is this machine's (looked for at
     /// start).
     pub fn check(&self) -> Result<(), BridgeError> {
@@ -777,6 +800,7 @@ fn kept_port(port: u16) -> Option<&'static str> {
 /// where the bridge starts on a real network.)
 pub(crate) fn check_config(config: &BridgeConfig) -> Result<(), BridgeError> {
     config.capacity.checked()?;
+    config.format()?;
     if let Some(ms) = config.link_offset_ms {
         if !(0.0..=BridgeConfig::MOST_LINK_OFFSET_MS).contains(&ms) {
             return Err(BridgeError::Spec(format!(

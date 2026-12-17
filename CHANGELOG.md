@@ -7,6 +7,15 @@ marked **Breaking**. From beta 1 see "What beta means" below.
 
 ## Unreleased
 
+Sound cards at the stream's own rate (F-1). Rates other than 48 kHz are
+tested on loopback, and with PipeWire 1.6.12 on one machine, only. The
+`pipewire` build feature now needs PipeWire 0.3.50 or later (its development
+headers); the build says so plainly when pkg-config finds an older one.
+
+**Breaking**, `paradiso-card-bridge` (on the sound cards' alpha track):
+`Silence::Rate` gains `card`, the rate the card runs at, and the
+test-support constructor `Silence::rate` takes it.
+
 ### Fixed: safety, what reaches a sound card
 
 - **On a 24-bit integer sound card, any sample outside -1.0 to just under
@@ -44,6 +53,64 @@ marked **Breaking**. From beta 1 see "What beta means" below.
 - The status line says `N samples clamped, M non-finite` (since the card
   opened) when either is not nought: on `receive` in the card's part, and
   on `paradiso card` in the card's part.
+
+### Changes
+
+- `paradiso send --input` and `--card` take `--rate` and `--packet-time`
+  as a tone does (the same values and checks; defaults 48 kHz and 1 ms).
+  `send --input` opens the input at the stream's rate when it offers it,
+  else at its own rate and resamples, and says which at start. Even at
+  the same rate the input's drift is steered out, so it is not bit for
+  bit. Only an ALSA `hw:` input is said to convert nothing; for any other
+  (PipeWire's or PulseAudio's plug-in) the line says a sound server may
+  convert. At the defaults, an input whose own rate is 44.1 kHz but that
+  offers 48 kHz is now opened at 48 kHz.
+  `Input::is_hardware`, `Input::listed_its_rates` and `known_hardware`
+  are new in `paradiso-audio`.
+- The PipeWire card (`send --card`, `receive --card`) asks the graph for
+  the stream's rate (`node.rate`). When the graph runs at another rate
+  (PipeWire moves it only to a rate in `default.clock.allowed-rates`,
+  with nothing else playing) PipeWire resamples: the status line ends
+  "resampled by PipeWire" or "native rate", and says once why and what
+  would change it. Its cycle is the whole number of packets nearest
+  `--card-cycle-ms`; in a graph at another rate the cycle forced is the
+  nearest in the graph's frames, and is set again whenever the graph's
+  rate changes. Where the two rates do not divide evenly (44.1 kHz in a
+  48 kHz graph) the words say what is lost and how often: for `send
+  --card` at 44.1 kHz in 1 ms packets and 5 ms cycles, a cycle (5
+  packets) sent silent about every 6.3 s (computed).
+- Fixed, `receive --card`: a card whose rate PipeWire's graph did not run
+  at handed the converter a whole cycle each time, whatever it asked
+  for. With a stream at 44.1 kHz in a 48 kHz graph the converter asks for
+  a little less; PipeWire kept the rest, skipped the card's next callback
+  and played that cycle short. Measured with PipeWire 1.6.12, a program
+  recording the card heard about half of the time as silence: 51.5%, in
+  526 runs of 217 to 231 frames in about 5.1 s, with 0.1.0-beta.2's own
+  command; 54% with the development code before this fix. (Other pairs
+  failed in other ways in 0.1.0-beta.2, which also forced the card's
+  cycle in the graph's frames: a 96 kHz card in a 48 kHz graph ran
+  10 ms graph cycles for each 5 ms of stream, inferred from the code,
+  not measured.) The card now hands on exactly what is asked
+  (`pw_buffer.requested`), from where the last cycle ended, half a cycle
+  behind the newest frame. A mismatch of rates shows as a whole block
+  now and then, never as lone frames: the stream giving more than is
+  taken drops a cycle, and less makes one block of silence. The status
+  line counts both, and frames asked for beyond the card's buffer.
+- `paradiso-card-bridge`: the card and its streams run at one rate,
+  44.1, 48, 88.2, 96, 176.4 or 192 kHz, in 125, 250, 333 µs or 1 ms
+  packets: `BridgeConfig::rate` and `packet_time_us` (defaults 48 kHz,
+  1 ms), `CardFormat`, `Bridge::format`. `CardHost` gains `rate` and
+  `set_rate`, with defaults (48 kHz only) so existing cards build
+  unchanged. The bridge converts no rate: a card that will not run at
+  the rate fails the start (`BridgeError::Card`), and a stream at another
+  rate is not heard (`Silence::Rate`). The Mac card stays at 48 kHz.
+  This is 0.1.0-beta.2's behaviour too (a stream not at 48 kHz was
+  silent); the README of 0.1.0-beta.2 said it was resampled, which was
+  wrong, and is corrected.
+- `paradiso`: `CaptureSource::for_stream` reads a card into a stream at
+  any rate and packet a stream is sent in (`new` stays 48 kHz, 1 ms).
+- `paradiso-audio`: `Input::open_at_rate`, and `choose_input_config` with
+  `Offered`, which picks the input configuration at a rate.
 
 ### Added
 

@@ -10,7 +10,7 @@ use std::fmt;
 
 use paradiso_card_bridge::{
     BridgeState, CardClock, ClockPolicy, ClockState, FeedId, FeedState, SendId, SettleWhy, Silence,
-    Stopped, Told, CARD_RATE,
+    Stopped, Told,
 };
 
 use crate::mapping::Range;
@@ -132,7 +132,9 @@ pub fn silence_words(silence: &Silence) -> String {
             "the stream has {stream} channel{}, its range {range}; it is not squeezed in or cut",
             if *stream == 1 { "" } else { "s" }
         ),
-        Silence::Rate { rate, .. } => format!("the stream runs at {rate} Hz; the card at {CARD_RATE} Hz"),
+        Silence::Rate { rate, card, .. } => {
+            format!("the stream runs at {rate} Hz; the card at {card} Hz")
+        }
         Silence::OtherDomain { stream, ours, .. } => format!(
             "the stream names PTP domain {stream}; the card follows domain {ours}"
         ),
@@ -1374,7 +1376,7 @@ mod tests {
     fn every_reason_for_silence_has_words() {
         for silence in [
             Silence::NotFound,
-            Silence::rate(44_100),
+            Silence::rate(44_100, 48_000),
             Silence::other_domain(1, 0),
             Silence::off_clock(Why::NoisyLock { jitter_ns: 2e6 }),
             Silence::MacClock,
@@ -1385,7 +1387,11 @@ mod tests {
         ] {
             assert!(!silence_words(&silence).is_empty());
         }
-        assert!(silence_words(&Silence::rate(44_100)).contains("44100"));
+        let words = silence_words(&Silence::rate(44_100, 96_000));
+        assert!(
+            words.contains("44100") && words.contains("96000"),
+            "{words}"
+        );
         assert!(silence_words(&Silence::Failed("address in use".into())).contains("address in use"));
     }
 }

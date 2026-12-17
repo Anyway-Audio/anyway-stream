@@ -170,10 +170,10 @@ impl SettleWhy {
 }
 
 impl Silence {
-    /// [`Silence::Rate`]: feature `test-support`,
-    /// outside the crate's stability promise.
-    pub fn rate(rate: u32) -> Silence {
-        Silence::Rate { rate }
+    /// [`Silence::Rate`] (a stream at `rate` on a card at `card`): feature
+    /// `test-support`, outside the crate's stability promise.
+    pub fn rate(rate: u32, card: u32) -> Silence {
+        Silence::Rate { rate, card }
     }
 
     /// [`Silence::Channels`]: feature `test-support`,

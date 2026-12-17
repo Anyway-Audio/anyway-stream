@@ -134,7 +134,7 @@ pub use host::{CardError, CardHost, OwnError};
 pub use mac::MacCard;
 pub use main_thread::Told;
 pub use rt::Capacity;
-pub use rules::{CardClock, SettleWhy, Silence, Stopped, CARD_RATE};
+pub use rules::{CardClock, CardFormat, SettleWhy, Silence, Stopped, CARD_RATE};
 pub use state::{
     BridgeConfig, BridgeError, BridgeState, BridgeThread, ClockPolicy, ClockState, Event, FeedId,
     FeedSpec, FeedState, SendId, SendSpec, SendState, Waiting,

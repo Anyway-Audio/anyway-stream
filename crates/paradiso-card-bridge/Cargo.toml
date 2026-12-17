@@ -23,6 +23,10 @@ test-support = []
 name = "in_memory"
 required-features = ["test-support"]
 
+[[test]]
+name = "native_rates"
+required-features = ["test-support"]
+
 [dependencies]
 paradiso = { path = "../paradiso", version = "=0.1.0-beta.2" }
 

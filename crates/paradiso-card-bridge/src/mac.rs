@@ -78,8 +78,18 @@ impl MacCard {
     }
 }
 
+/// The rate the Paradiso sound card runs at: its plug-in's only rate
+/// (`SAMPLE_RATE` of `macos-driver/layout`), and so the only one
+/// [`CardHost::set_rate`] takes of it (the trait's default refusal). A
+/// card at other rates needs the plug-in to offer them first.
+pub(crate) const MAC_RATE: u32 = crate::rules::CARD_RATE;
+
 impl CardHost for MacCard {
     type Io = RtCard;
+
+    fn rate(&self) -> u32 {
+        MAC_RATE
+    }
 
     /// [`OwnError::Missing`] when the driver is not installed.
     fn own() -> Result<MacCard, OwnError> {
@@ -384,7 +394,10 @@ mod tests {
         // --link-offset-ms note: the card's default input lead and two
         // packets, 240 frames (5 ms).
         assert_eq!(
-            crate::rt::least_delay(paradiso_card::DEFAULT_INPUT_LEAD as u32),
+            crate::rt::least_delay(
+                paradiso_card::DEFAULT_INPUT_LEAD as u32,
+                crate::CardFormat::DEFAULT
+            ),
             240
         );
     }
@@ -471,7 +484,7 @@ mod tests {
             CardTime {
                 host_ticks: ns_to_ticks(START, (numer, denom)),
                 frame: 2_000_000,
-                ticks_per_frame: 1e9 * denom as f64 / numer as f64 / 48_000.0,
+                ticks_per_frame: 1e9 * denom as f64 / numer as f64 / MAC_RATE as f64,
             }
         }
     }
