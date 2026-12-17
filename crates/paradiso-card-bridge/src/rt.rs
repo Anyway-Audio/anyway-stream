@@ -1380,6 +1380,8 @@ fn run_engine_on<C: CardIo + Reattach, S: Sending>(
     mut back: HandBack<S>,
     time: &impl Pace,
 ) -> Engine<C, S> {
+    #[cfg(any(test, feature = "test-support"))]
+    crate::for_tests::real_time_thread_began();
     let shared = engine.shared.clone();
     engine.command(ToEngine::Sends(sends), &mut back);
     enter_real_time(&shared);
