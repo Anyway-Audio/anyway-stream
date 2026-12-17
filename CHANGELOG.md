@@ -143,11 +143,18 @@ it does not. See "Fixed: the 44.1 kHz top octave" below.
   and 1,024. On a busier machine p99 reached 21% (768 to 44.1 kHz, 32
   frames). The kernel alone at those rates took 3 to 5%.
 - New, `paradiso`: `FrameSource::newest` (one past the newest frame a
-  source holds, by default `None`) and `FrameSource::read_marks` (the
-  marks of `read_frames_marked` without the audio, by default every
-  frame audio); `RingReader` gives both, `CaptureReader` gives `newest`,
-  and `RingReader::marks` is new. A source that does not say `newest` is
-  halved afresh every block, as before.
+  source holds), `FrameSource::generation` (a count that moves whenever
+  audio the source held changes), both `None` by default, and
+  `FrameSource::read_marks` (the marks of `read_frames_marked` without
+  the audio, by default every frame audio). `RingReader` gives all three,
+  `CaptureReader` the first two; `RingReader::marks` and
+  `RingReader::generation` are new. The ring's generation moves on
+  `RingWriter::reset` and when a put brings other audio for a frame it
+  held (not for a duplicate of the same audio). Kept halved audio is
+  dropped when the generation moves or the newest frame goes back, and a
+  block during whose reads it moved halves afresh. A source without
+  `newest` and `generation` is halved afresh every block, as before, at
+  about three times the cost for 768 to 44.1 kHz in 32-frame blocks.
 - Fixed in passing: after a jump, a lost run just behind the new read
   position that only the halfbands read (not the kernel) was counted in
   `PlayoutStats::gaps` though never played; counting starts where the

@@ -143,9 +143,11 @@ Since 0.1.0-beta.2 (unreleased; see [CHANGELOG.md](CHANGELOG.md)):
   from a 768 kHz card (tone 1 dB below full scale). The playout now halves
   such a source with halfband filters before the resampler, as often as
   leaves it at least 44.1/48 of the output's rate; measured at 100 ppm
-  fast and 1,000 ppm slow, every pair of rates from 44.1 to 768 kHz in and
-  44.1 to 192 kHz out is flat (0.0000 dB) to 20 kHz with nothing that
-  folds below 20 kHz above -116 dBFS. A 44.1 kHz family source on a 48 kHz
+  fast and 1,000 ppm slow, a source from 44.1 to 768 kHz on any output
+  from 44.1 to 192 kHz no faster than the source is flat to 20 kHz
+  within 0.01 dB and folds nothing below 20 kHz above -110 dBFS (tested);
+  in the 36 pairs where the source is at least 1.5 times the output, the
+  measured figures are 0.0000 dB and -116 dBFS or less. A 44.1 kHz family source on a 48 kHz
   output is halved to 44.1 kHz and keeps that pair's -0.0136 dB at 20 kHz
   (the 64-tap 44.1 to 48 kHz kernel, kept so that pair plays exactly what
   it did; the library's test allows 0.0137 dB for these paths, 0.01 dB
@@ -171,9 +173,11 @@ Since 0.1.0-beta.2 (unreleased; see [CHANGELOG.md](CHANGELOG.md)):
 - New, `paradiso`: `Playout::reach_ahead`, the stream frames past the read
   position a block needs (`TAPS / 2`, 48, with no halving). Code that
   added `TAPS / 2` for the look-ahead should use it.
-  `FrameSource::newest` and `FrameSource::read_marks` let a playout keep
-  halved audio between blocks (`RingReader` gives both); a source without
-  them is halved afresh every block.
+  `FrameSource::newest`, `FrameSource::generation` and
+  `FrameSource::read_marks` let a playout keep halved audio between
+  blocks (`RingReader` gives all three, and `RingReader::generation`
+  counts the times audio it held changed); a source without them is
+  halved afresh every block.
 - Breaking, `paradiso` (and so `paradiso-audio` callers that size
   buffers by it): `resample::TAPS`, the resampler's reach and the number of
   frames `SincKernel::interpolate` must be given, is 96, not 64; the frame
