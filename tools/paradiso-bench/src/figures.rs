@@ -132,7 +132,7 @@ fn number(item: &str) -> Option<u64> {
 }
 
 /// One side's PTP clock, as it reports it.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PtpFigures {
     /// Whether the clock has a time to give.
     pub locked: bool,
@@ -151,11 +151,104 @@ pub struct PtpFigures {
     pub kernel_stamps: bool,
     /// The clock could not be started: why.
     pub error: Option<String>,
+    // Adding a key here, in `fields` and in `read` changes the wire:
+    // bump `wire::PROTOCOL_VERSION` with it.
+    /// What the library's receiving threads did with what came in
+    /// (`PtpService::receive_counts`): datagrams read before any check.
+    /// At rest it is the sum of `rx_off_link`, `rx_stale`, `rx_malformed`,
+    /// `rx_other_domain`, `rx_not_for_us` and `rx_accepted` (a live
+    /// snapshot may be ahead by the messages in flight).
+    pub rx_received: u64,
+    /// Passed the checks made by the receiving threads.
+    pub rx_accepted: u64,
+    /// Accepted Syncs, Follow_Ups and Delay_Resps from other clocks.
+    pub rx_syncs: u64,
+    pub rx_follow_ups: u64,
+    pub rx_delay_resps: u64,
+    /// Announces carrying this clock's own identity (not in `rx_announces`).
+    pub rx_own_announces: u64,
+    /// The interface index the last message came in on, and the one
+    /// expected (from the interface's address).
+    pub arrival_ifindex: Option<u32>,
+    pub expected_ifindex: Option<u32>,
+    /// The follower's view: Syncs measured, its lock state in words, and
+    /// whether it holds a master and that master's Announce.
+    pub sync_count: u64,
+    pub lock_state: String,
+    pub has_master: bool,
+    pub has_announce: bool,
+    /// Discarded for coming in on another interface, or off the link.
+    pub rx_off_link: u64,
+    /// Heard with the arrival-interface check unmade (interface not found).
+    pub rx_unchecked: u64,
+    /// Read, then set aside unhandled during a sleep.
+    pub rx_stale: u64,
+    /// Not readable as PTP.
+    pub rx_malformed: u64,
+    /// For another PTP domain.
+    pub rx_other_domain: u64,
+    /// Not for this kind of clock.
+    pub rx_not_for_us: u64,
+    /// Announces of other clocks that passed those checks.
+    pub rx_announces: u64,
+    /// The last refusal's reason, in words, when there was one.
+    pub last_refusal: Option<String>,
 }
 
 pub const ROLES: [&str; 3] = ["master", "follower", "listening"];
 
 impl PtpFigures {
+    /// Discards other than off-link ones, in all.
+    pub fn rx_other_discards(&self) -> u64 {
+        self.rx_stale + self.rx_malformed + self.rx_other_domain + self.rx_not_for_us
+    }
+
+    /// The other discards by reason, as words (`none` when none).
+    pub fn rx_other_by_reason(&self) -> String {
+        let parts: Vec<String> = [
+            ("after a sleep", self.rx_stale),
+            ("unreadable", self.rx_malformed),
+            ("other domain", self.rx_other_domain),
+            ("not for this kind of clock", self.rx_not_for_us),
+        ]
+        .iter()
+        .filter(|(_, n)| *n > 0)
+        .map(|(why, n)| format!("{n} {why}"))
+        .collect();
+        if parts.is_empty() {
+            "none".into()
+        } else {
+            parts.join(", ")
+        }
+    }
+
+    /// One line of what the library's receivers did with what came in.
+    pub fn rx_summary(&self) -> String {
+        format!(
+            "{} received ({} accepted), {} discarded off-link, {} unchecked, other discards: {}, \
+             {} announces heard ({} own), {} syncs, {} follow-ups, {} delay responses; last \
+             arrival on interface {}, expected {}; follower {} with {} syncs measured, master {}, \
+             announce {}; last refusal: {}",
+            self.rx_received,
+            self.rx_accepted,
+            self.rx_off_link,
+            self.rx_unchecked,
+            self.rx_other_by_reason(),
+            self.rx_announces,
+            self.rx_own_announces,
+            self.rx_syncs,
+            self.rx_follow_ups,
+            self.rx_delay_resps,
+            self.arrival_ifindex.map_or("?".into(), |i| i.to_string()),
+            self.expected_ifindex.map_or("?".into(), |i| i.to_string()),
+            self.lock_state,
+            self.sync_count,
+            if self.has_master { "held" } else { "none" },
+            if self.has_announce { "held" } else { "none" },
+            self.last_refusal.as_deref().unwrap_or("none")
+        )
+    }
+
     pub fn fields(&self) -> Vec<(&'static str, String)> {
         vec![
             ("locked", (self.locked as u8).to_string()),
@@ -183,6 +276,31 @@ impl PtpFigures {
             (
                 "error",
                 self.error.as_deref().map_or("-".into(), wire::encode_text),
+            ),
+            ("rx", self.rx_received.to_string()),
+            ("rx_off_link", self.rx_off_link.to_string()),
+            ("rx_unchecked", self.rx_unchecked.to_string()),
+            ("rx_stale", self.rx_stale.to_string()),
+            ("rx_malformed", self.rx_malformed.to_string()),
+            ("rx_domain", self.rx_other_domain.to_string()),
+            ("rx_not_for_us", self.rx_not_for_us.to_string()),
+            ("rx_announces", self.rx_announces.to_string()),
+            ("rx_accepted", self.rx_accepted.to_string()),
+            ("rx_syncs", self.rx_syncs.to_string()),
+            ("rx_follow_ups", self.rx_follow_ups.to_string()),
+            ("rx_delay_resps", self.rx_delay_resps.to_string()),
+            ("rx_own_announces", self.rx_own_announces.to_string()),
+            ("arrival_ifindex", wire::opt(self.arrival_ifindex)),
+            ("expected_ifindex", wire::opt(self.expected_ifindex)),
+            ("sync_count", self.sync_count.to_string()),
+            ("lock_state", wire::encode_text(&self.lock_state)),
+            ("has_master", (self.has_master as u8).to_string()),
+            ("has_announce", (self.has_announce as u8).to_string()),
+            (
+                "last_refusal",
+                self.last_refusal
+                    .as_deref()
+                    .map_or("-".into(), wire::encode_text),
             ),
         ]
     }
@@ -212,10 +330,31 @@ impl PtpFigures {
             not_serving: None,
             kernel_stamps: false,
             error: None,
+            ..PtpFigures::default()
         };
         figures.not_serving = text_or_none(f, "not_serving")?;
         figures.kernel_stamps = f.flag("kernel_stamps")?;
         figures.error = text_or_none(f, "error")?;
+        figures.rx_received = f.u64("rx")?;
+        figures.rx_off_link = f.u64("rx_off_link")?;
+        figures.rx_unchecked = f.u64("rx_unchecked")?;
+        figures.rx_stale = f.u64("rx_stale")?;
+        figures.rx_malformed = f.u64("rx_malformed")?;
+        figures.rx_other_domain = f.u64("rx_domain")?;
+        figures.rx_not_for_us = f.u64("rx_not_for_us")?;
+        figures.rx_announces = f.u64("rx_announces")?;
+        figures.rx_accepted = f.u64("rx_accepted")?;
+        figures.rx_syncs = f.u64("rx_syncs")?;
+        figures.rx_follow_ups = f.u64("rx_follow_ups")?;
+        figures.rx_delay_resps = f.u64("rx_delay_resps")?;
+        figures.rx_own_announces = f.u64("rx_own_announces")?;
+        figures.arrival_ifindex = f.opt_u32("arrival_ifindex")?;
+        figures.expected_ifindex = f.opt_u32("expected_ifindex")?;
+        figures.sync_count = f.u64("sync_count")?;
+        figures.lock_state = f.text("lock_state")?;
+        figures.has_master = f.flag("has_master")?;
+        figures.has_announce = f.flag("has_announce")?;
+        figures.last_refusal = text_or_none(f, "last_refusal")?;
         Ok(figures)
     }
 
@@ -233,6 +372,26 @@ impl PtpFigures {
             not_serving: Some("follow only".into()),
             kernel_stamps: true,
             error: None,
+            rx_received: 120,
+            rx_off_link: 7,
+            rx_unchecked: 1,
+            rx_stale: 2,
+            rx_malformed: 3,
+            rx_other_domain: 4,
+            rx_not_for_us: 5,
+            rx_announces: 9,
+            rx_accepted: 100,
+            rx_syncs: 50,
+            rx_follow_ups: 40,
+            rx_delay_resps: 8,
+            rx_own_announces: 2,
+            arrival_ifindex: Some(7),
+            expected_ifindex: Some(12),
+            sync_count: 33,
+            lock_state: "locking".into(),
+            has_master: true,
+            has_announce: true,
+            last_refusal: Some("came in on another interface".into()),
         }
     }
 }

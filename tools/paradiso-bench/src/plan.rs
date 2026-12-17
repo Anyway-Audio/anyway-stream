@@ -444,6 +444,8 @@ pub fn ptp_step(a: &PtpFigures, b: &PtpFigures, agreement: Option<Agreement>) ->
                     (None, _) => String::new(),
                 }
             ));
+            step.reasons
+                .push(format!("{who}'s PTP receiver: {}", side.rx_summary()));
         }
     }
     if step.outcome == Outcome::Pass {
@@ -535,6 +537,115 @@ pub fn ptp_step(a: &PtpFigures, b: &PtpFigures, agreement: Option<Agreement>) ->
                 &f("kernel_stamps"),
                 &format!("{who}'s arrivals stamped by the kernel"),
                 yes(side.kernel_stamps),
+                "",
+            ),
+            Figure::new(
+                &f("ptp_received"),
+                &format!("{who}'s PTP messages received"),
+                side.rx_received,
+                "",
+            ),
+            Figure::new(
+                &f("ptp_off_link"),
+                &format!("{who}'s PTP messages discarded off-link (arrival interface)"),
+                side.rx_off_link,
+                "",
+            ),
+            Figure::new(
+                &f("ptp_unchecked"),
+                &format!("{who}'s PTP arrivals not checked for interface"),
+                side.rx_unchecked,
+                "",
+            ),
+            Figure::new(
+                &f("ptp_other_discards"),
+                &format!("{who}'s other PTP discards"),
+                side.rx_other_discards(),
+                "",
+            ),
+            Figure::new(
+                &f("ptp_other_discards_by_reason"),
+                "  by reason",
+                side.rx_other_by_reason(),
+                "",
+            ),
+            Figure::new(
+                &f("ptp_announces"),
+                &format!("{who}'s PTP announces heard"),
+                side.rx_announces,
+                "",
+            ),
+            Figure::new(
+                &f("ptp_accepted"),
+                &format!("{who}'s PTP messages accepted by the receivers"),
+                side.rx_accepted,
+                "",
+            ),
+            Figure::new(
+                &f("ptp_syncs"),
+                &format!("{who}'s PTP syncs heard"),
+                side.rx_syncs,
+                "",
+            ),
+            Figure::new(
+                &f("ptp_follow_ups"),
+                &format!("{who}'s PTP follow-ups heard"),
+                side.rx_follow_ups,
+                "",
+            ),
+            Figure::new(
+                &f("ptp_delay_resps"),
+                &format!("{who}'s PTP delay responses heard"),
+                side.rx_delay_resps,
+                "",
+            ),
+            Figure::new(
+                &f("ptp_own_announces"),
+                &format!("{who}'s own announces heard back"),
+                side.rx_own_announces,
+                "",
+            ),
+            Figure::new(
+                &f("ptp_arrival_ifindex"),
+                &format!("{who}'s last PTP arrival interface index"),
+                side.arrival_ifindex.map_or("n/a".into(), |i| i.to_string()),
+                "",
+            ),
+            Figure::new(
+                &f("ptp_expected_ifindex"),
+                &format!("{who}'s expected interface index"),
+                side.expected_ifindex
+                    .map_or("n/a".into(), |i| i.to_string()),
+                "",
+            ),
+            Figure::new(
+                &f("ptp_follower_state"),
+                &format!("{who}'s follower state"),
+                &side.lock_state,
+                "",
+            ),
+            Figure::new(
+                &f("ptp_follower_syncs"),
+                &format!("{who}'s follower's syncs measured"),
+                side.sync_count,
+                "",
+            ),
+            Figure::new(
+                &f("ptp_follower_master"),
+                &format!("{who}'s follower holds a master"),
+                yes(side.has_master),
+                "",
+            ),
+            Figure::new(
+                &f("ptp_follower_announce"),
+                &format!("{who}'s follower holds a master's announce"),
+                yes(side.has_announce),
+                "",
+            ),
+            Figure::new(
+                &f("ptp_last_refusal"),
+                &format!("{who}'s last PTP refusal"),
+                side.last_refusal.as_deref().unwrap_or("none"),
                 "",
             ),
         ]);
