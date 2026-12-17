@@ -63,6 +63,32 @@ fn wait_until(what: &str, seconds: u64, mut done: impl FnMut() -> bool) {
     }
 }
 
+/// Reads packets from `socket` as fast as they come, handing each to
+/// `done`, until it says so, for up to `seconds`. No sleep between reads:
+/// the read itself waits (up to the socket's timeout) when nothing has
+/// come. A reader that slept after each packet would read fewer packets
+/// a second than the bridge sends at high packet rates (about 460 against
+/// 1,000 or 4,000, measured with a 2 ms sleep on Linux), and the socket's
+/// buffer would fill and drop them: on Windows, where its megabyte holds
+/// more packets, the reader then saw gaps in every packet or never got
+/// past the settling silence in 10 s.
+fn read_until(
+    socket: &UdpSocket,
+    what: &str,
+    seconds: u64,
+    mut done: impl FnMut((u16, u32, Vec<f32>)) -> bool,
+) {
+    let give_up = Instant::now() + Duration::from_secs(seconds);
+    loop {
+        if let Some(packet) = read_packet(socket) {
+            if done(packet) {
+                return;
+            }
+        }
+        assert!(Instant::now() < give_up, "waited {seconds} s for {what}");
+    }
+}
+
 /// A port no socket on the interface has now.
 fn free_port(interface: Ipv4Addr) -> u16 {
     UdpSocket::bind((interface, 0))
@@ -134,23 +160,22 @@ fn a_send_carries_the_cards_outputs_bit_for_bit(rate: u32, packet_time_us: u32, 
     // Silence while the card settles on the clock (a second or so), then
     // the card's audio.
     let mut heard = None;
-    wait_until("the card's audio in a packet", 10, || {
-        heard = read_packet(&socket).filter(|(_, _, samples)| samples[0] != 0.0);
+    read_until(&socket, "the card's audio in a packet", 10, |packet| {
+        heard = Some(packet).filter(|(_, _, samples)| samples[0] != 0.0);
         heard.is_some()
     });
     let (first_sequence, first_stamp, samples) = heard.unwrap();
     // Card frame = timestamp + this, for every packet (modulo 2^21).
     let card_less_stamp = frame_of(samples[0]).wrapping_sub(first_stamp as u64) % (1 << 21);
     let packet = format.packet_frames() as usize;
-    // (sequence, timestamp, samples). Loopback may drop a packet while
-    // this test is slow to read (a debug build, other tests at once): each
+    // (sequence, timestamp, samples). Loopback may still drop a packet
+    // while this test is slow to read (a debug build, other tests at
+    // once): each
     // packet received is checked whole, and packets one after another are
     // stamped a packet apart.
     let mut packets = vec![(first_sequence, first_stamp, samples)];
-    wait_until("300 packets of the card's audio", 10, || {
-        if let Some(next) = read_packet(&socket) {
-            packets.push(next);
-        }
+    read_until(&socket, "300 packets of the card's audio", 10, |next| {
+        packets.push(next);
         packets.len() >= 300
     });
     for (_, stamp, samples) in &packets {
