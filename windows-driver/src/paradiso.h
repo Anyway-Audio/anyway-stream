@@ -1,0 +1,124 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+// Paradiso Windows sound card, STAGE 1, NOT YET BUILT.
+//
+// Shared declarations for the ACX (KMDF) driver: one render and one capture
+// endpoint, 48 kHz stereo, three formats. Capture carries a 1 kHz tone made
+// from the card frame count; render is discarded. There is no data path to
+// user mode in this stage.
+//
+// Written from Microsoft Learn reference pages only (see ../README.md,
+// "References"). The sources are kept valid as both C and C++: every
+// conversion from a void pointer is explicit, so renaming the .c files to
+// .cpp is enough if the ACX headers turn out to need C++.
+
+#ifndef PARADISO_H
+#define PARADISO_H
+
+#include <ntddk.h>
+#include <wdf.h>
+#include <ks.h>
+#include <ksmedia.h>
+#include <acx.h> // needs ACX_VERSION_MAJOR / ACX_VERSION_MINOR defined (ParadisoCard.vcxproj)
+
+// Pool tag "Prds", as it reads in a pool dump.
+#define PARADISO_POOL_TAG 'sdrP'
+
+// The card's fixed shape in stage 1.
+#define PARADISO_SAMPLE_RATE 48000u
+#define PARADISO_CHANNELS 2u
+#define PARADISO_TONE_PERIOD 48u // frames in one period of 1 kHz at 48 kHz
+
+// SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT, written out so the driver does
+// not depend on which header defines KSAUDIO_SPEAKER_STEREO.
+#define PARADISO_CHANNEL_MASK_STEREO 0x3u
+
+// The stream timer period, in milliseconds (a KMDF high-resolution timer).
+#define PARADISO_TICK_MS 1
+
+// At most this many packet completions are reported from one timer tick.
+// A tick that comes later than this many packets just moves the position on.
+#define PARADISO_MAX_NOTIFY_PER_TICK 4u
+
+// The sample formats both endpoints offer, in the order they are added to the
+// pin's format lists (the first is the default).
+typedef enum _PARADISO_FORMAT {
+    ParadisoFormatFloat32 = 0,   // IEEE float, 32 bits
+    ParadisoFormatPcm24In32 = 1, // PCM, 24 valid bits in a 32-bit container
+    ParadisoFormatPcm16 = 2,     // PCM, 16 bits
+    ParadisoFormatCount = 3
+} PARADISO_FORMAT;
+
+// The card clock: QPC-nominal in stage 1 (no steering yet). Card frame f at
+// QPC value q is floor((q - OriginQpc) * 48000 / QpcFrequency). It starts
+// when the device object is created and never restarts while it exists.
+typedef struct _PARADISO_CLOCK {
+    LONGLONG OriginQpc;
+    LONGLONG QpcFrequency;
+} PARADISO_CLOCK, *PPARADISO_CLOCK;
+
+typedef struct _PARADISO_DEVICE_CONTEXT {
+    PARADISO_CLOCK Clock;
+    ACXCIRCUIT Render;
+    ACXCIRCUIT Capture;
+} PARADISO_DEVICE_CONTEXT, *PPARADISO_DEVICE_CONTEXT;
+
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(PARADISO_DEVICE_CONTEXT, ParadisoGetDeviceContext)
+
+typedef struct _PARADISO_CIRCUIT_CONTEXT {
+    BOOLEAN IsCapture;
+    ACXDATAFORMAT Formats[ParadisoFormatCount];
+} PARADISO_CIRCUIT_CONTEXT, *PPARADISO_CIRCUIT_CONTEXT;
+
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(PARADISO_CIRCUIT_CONTEXT, ParadisoGetCircuitContext)
+
+// One stream. Fields marked [lock] are shared between the timer DPC and the
+// PASSIVE_LEVEL ACX callbacks and are touched only under Lock.
+typedef struct _PARADISO_STREAM_CONTEXT {
+    BOOLEAN IsCapture;
+    PARADISO_FORMAT Format;
+    ULONG BlockAlign;          // bytes per frame
+    PARADISO_CLOCK Clock;      // a copy of the device's clock
+    WDFTIMER Timer;
+    KSPIN_LOCK Lock;
+
+    // Set by EvtAcxStreamAllocateRtPackets, cleared by EvtAcxStreamFreeRtPackets.
+    PACX_RTPACKET Packets;     // the array handed to ACX
+    PUCHAR Buffer;             // one page-aligned allocation holding every packet
+    PMDL Mdl;                  // describes Buffer
+    ULONG BufferBytes;         // whole pages
+    ULONG PacketCount;         // 1 or 2
+    ULONG PacketBytes;         // RtPacketSize
+    ULONG FirstPacketOffset;   // offset of packet 0 in Buffer
+    ULONGLONG PacketFrames;    // PacketBytes / BlockAlign
+
+    BOOLEAN Running;           // [lock]
+    LONGLONG StartFrame;       // [lock] card frame of stream position 0 for this run
+    ULONGLONG Position;        // [lock] frames rendered or captured so far
+    ULONGLONG PacketsDone;     // [lock] packets completed so far
+    LONGLONG LastPacketStartQpc; // [lock] QPC at the start of the last completed packet
+    BOOLEAN EndOfStream;       // [lock] render: the client marked the last packet
+} PARADISO_STREAM_CONTEXT, *PPARADISO_STREAM_CONTEXT;
+
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(PARADISO_STREAM_CONTEXT, ParadisoGetStreamContext)
+
+// The tone tables (tone.c). The extern keeps them external if compiled as C++.
+extern const ULONG ParadisoToneFloatBits[PARADISO_TONE_PERIOD];
+extern const LONG ParadisoTonePcm24In32[PARADISO_TONE_PERIOD];
+extern const SHORT ParadisoTonePcm16[PARADISO_TONE_PERIOD];
+
+// clock.c
+VOID ParadisoClockInit(_Out_ PPARADISO_CLOCK Clock);
+LONGLONG ParadisoClockFrameAt(_In_ const PARADISO_CLOCK *Clock, _In_ LONGLONG Qpc);
+LONGLONG ParadisoClockQpcAt(_In_ const PARADISO_CLOCK *Clock, _In_ LONGLONG Frame);
+
+// circuit.c
+NTSTATUS ParadisoCreateCircuits(_In_ WDFDEVICE Device);
+VOID ParadisoRemoveCircuits(_In_ WDFDEVICE Device);
+
+// stream.c
+EVT_ACX_CIRCUIT_CREATE_STREAM ParadisoEvtCircuitCreateStream;
+
+#endif // PARADISO_H

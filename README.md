@@ -66,7 +66,7 @@ then, for example, `paradiso card --send "Mac Out@1-2"`. More in
 |---|---|---|---|
 | Linux | In beta 1. Run on real hardware on one machine, an x86-64 laptop with a USB network adapter, kernel 7.3, PipeWire 1.6: on Fedora 44 for the checks of 2026-12-12, on Fedora 45 from 2026-12-13 (the 8-hour receive included). CI: the container image `fedora:latest`, on x86-64. A Raspberry Pi 5 (Debian 13, aarch64, kernel 6.18) has received a hardware sender's stream for ten minutes and a Paradiso stream for five with nothing lost (receive only so far). | In beta 1, as the library. | The PipeWire card (`send --card`, `receive --card`, build feature `pipewire`): on its own track, first version, tried on that one machine. |
 | macOS | In beta 1. Run on real hardware on one Mac, on macOS 27.2.1 and 27.3, Apple silicon. Intel Macs never run. CI: GitHub's macOS runner. | In beta 1, as the library. | The Core Audio card (`paradiso card`, plug-in in `macos-driver/`): on its own track, single-user Macs only for now. |
-| Windows | Planned, not yet supported. CI builds, lints and unit-tests it; it has never run on a real Windows machine (#25). | Planned, not yet supported. Builds in CI; never run. | Planned, not started. |
+| Windows | Planned, not yet supported. CI builds, lints and unit-tests it; it has never run on a real Windows machine (#25). | Planned, not yet supported. Builds in CI; never run. | Planned. Stage 1 of the kernel driver (`windows-driver/`) is written but not yet built. |
 
 Other Linux distributions: the code builds there in principle, but none has
 been tried. Windows is planned and not yet supported. Intel Macs have never
@@ -779,6 +779,7 @@ counts a packet as sent and does not hand it to the network.
 | `crates/paradiso-audio` | Sound devices through the system's audio API (cpal): lists them, plays a received stream on one, captures one for sending. `Output` runs a `Mixer` on a device (several feeds, each on chosen channels; `start_playback` is one feed on one) |
 | `macos-driver/layout` (`paradiso-card-layout`) | The layout of the Mac sound card's shared memory, shared by the plug-in and the program that owns it |
 | `macos-driver/card` (`paradiso-card`) | The library of the program that owns the Mac sound card: puts streams on the card's inputs and outputs and follows the network's clock (see [macos-driver/docs/sound-card.md](macos-driver/docs/sound-card.md)) |
+| `windows-driver` | The Windows sound card's kernel driver (C, ACX/KMDF; not a crate). Stage 1, not yet built: one render and one capture endpoint, a test tone, no link to the engine yet (see [windows-driver/README.md](windows-driver/README.md)) |
 | `tools/paradiso-cli` | The `paradiso` command: `interfaces`, `devices`, `discover`, `ptp`, `receive`, `send`, `card` |
 | `tools/paradiso-bench` | `paradiso-bench` (not published): two machines on one network test each other's PTP, sending and receiving, and print one report (see [its README](tools/paradiso-bench/README.md)) |
 

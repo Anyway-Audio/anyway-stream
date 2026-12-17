@@ -4,3 +4,6 @@ target/
 *.wav
 # paradiso-bench reports hold addresses and clock identities.
 paradiso-bench-report*.txt
+# The Windows card's build output (windows-driver/build.cmd, msbuild).
+windows-driver/build/
+windows-driver/x64/

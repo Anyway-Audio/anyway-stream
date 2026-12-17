@@ -1,0 +1,4 @@
+# Windows tools read these with CRLF line ends.
+*.cmd text eol=crlf
+*.inf text eol=crlf
+*.vcxproj text eol=crlf

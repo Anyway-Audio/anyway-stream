@@ -1,0 +1,402 @@
+# The Paradiso sound card for Windows (stage 1)
+
+> **Stage 1, not yet built.** Every file here was written on Linux from
+> Microsoft's documentation only, without a compiler or the WDK. Nothing has
+> been compiled, loaded or tested. Expect build errors on the first EWDK
+> run; the "References" table below gives the page each API was taken from,
+> and "Unverified" lists what is most likely to be wrong.
+
+A kernel-mode ACX 1.1 (KMDF) driver that shows Windows a sound card named
+"Paradiso": one render endpoint and one capture endpoint, 48 kHz, stereo,
+in three sample formats. In this stage the capture endpoint records a 1 kHz
+sine generated from the card's frame count, and whatever is played to the
+render endpoint is discarded. There is no data path to user mode yet; that
+is stage 2 (control device, shared region, the engine). The design is in
+the coordination notes (`windows-card-design.md`, "Stage 1").
+
+This directory is not a Cargo crate and is not part of the Rust workspace.
+
+| | |
+|---|---|
+| Device name shown to users | Paradiso |
+| Manufacturer / provider | Paradiso |
+| Hardware ID | `Root\ParadisoCard` (root-enumerated; no bus, no hardware) |
+| Driver file / service | `ParadisoCard.sys` / `ParadisoCard` |
+| Device class | MEDIA `{4d36e96c-e325-11ce-bfc1-08002be10318}` |
+| Endpoints | render circuit `ParadisoRender`, capture circuit `ParadisoCapture`; bridge pins are line connectors |
+| Rate, channels | 48,000 Hz, 2 (front left, front right) |
+| Formats | IEEE float 32; PCM 24 valid bits in 32; PCM 16 (WAVEFORMATEXTENSIBLE), for the RAW and DEFAULT modes |
+| Streams | one per endpoint; event-driven (2 packets) or timer-driven (1 packet) |
+| Minimum OS | Windows 10 version 2004 (build 19041) x64; the gates run on Windows 11 x64 |
+| Architectures | x64 only |
+
+## Files
+
+| File | What it is |
+|---|---|
+| `src/paradiso.h` | Shared types: device, circuit and stream contexts, constants |
+| `src/driver.c` | `DriverEntry`, device add, prepare/release hardware |
+| `src/circuit.c` | The two circuits, their pins and formats |
+| `src/stream.c` | RT packet stream callbacks, packet buffers, the 1 ms timer |
+| `src/clock.c` | The card clock: QPC at nominal rate (stage 2 makes it steerable) |
+| `src/tone.c` | One period (48 frames) of the 1 kHz tone in each format, precomputed |
+| `ParadisoCard.inf` | Installs `Root\ParadisoCard` |
+| `ParadisoCard.vcxproj` | The msbuild project (WDK `WindowsKernelModeDriver10.0` toolset) |
+| `build.cmd` | Builds inside the EWDK and gathers the driver package |
+
+## How it works
+
+- **Clock.** The device's card clock starts when the device object is
+  created and never restarts while it exists: card frame =
+  `floor((QPC − origin) × 48000 / QPC frequency)`, in integer arithmetic.
+  Stage 2 swaps in the layout crate's steered `CardClock`.
+- **Streams.** Each running stream has a periodic 1 ms KMDF high-resolution
+  timer. Each tick moves the stream position to "card frame now − card frame
+  at which this run started". Capture writes the tone for the frames it moved
+  over; render reads nothing. A late tick adds latency, never rate error.
+- **Tone.** 1 kHz at 48 kHz is exactly 48 frames. Frame *f* of the card clock
+  carries sample *f* mod 48 of a precomputed table, so the tone's phase
+  follows the card clock exactly. Amplitude −6 dBFS. The driver does no
+  floating-point arithmetic.
+- **Packet notifications.** Each packet boundary crossed is reported with
+  `AcxRtStreamNotifyPacketComplete`, stamped with the QPC at which the card
+  clock reached the boundary (the clock inverted), not the QPC of the tick.
+  The packet number passed is the running count (0, 1, 2, …), as in the
+  reference page's example.
+- **Presentation position** is the position at the last tick, stamped with
+  the QPC of that frame, so position and time always agree.
+- **Buffers.** `ExAllocatePool2(POOL_FLAG_NON_PAGED)` (no-execute, zeroed,
+  page aligned at a page or more), described by an MDL from
+  `IoAllocateMdl` + `MmBuildMdlForNonPagedPool`. Two packets share one
+  allocation of two whole-page halves: packet 0 ends on the middle page
+  boundary and packet 1 starts there. One packet (timer-driven) is the whole
+  page-rounded buffer at offset 0.
+- **Lifetime.** Circuits are created and added in
+  `EvtDevicePrepareHardware`, and removed in `EvtDeviceReleaseHardware`
+  (the only callbacks those two calls are allowed in). The timer is stopped
+  (with wait) on pause and on release hardware; packet memory is freed in
+  `EvtAcxStreamFreeRtPackets`, or in the stream's cleanup callback if ACX
+  did not call that.
+
+### HVCI (memory integrity)
+
+- Pool: only `ExAllocatePool2` with `POOL_FLAG_NON_PAGED` (non-executable).
+  WDF object contexts are allocated by the framework.
+- No writable-and-executable sections, no code generation, no self-modifying
+  code, no function pointers built at run time.
+- The WDK's driver linker settings are kept (they set NX compatibility and
+  page-aligned sections). Check with `dumpbin /headers ParadisoCard.sys`:
+  "NX compatible" must be listed under DLL characteristics.
+
+## Build
+
+Needs the Enterprise WDK (EWDK) ISO (accepting its licence is the owner's
+step). On the Windows machine or in the VM:
+
+1. Mount the EWDK ISO and run `LaunchBuildEnv.cmd` from its root. This opens
+   a command prompt with msbuild, the WDK headers and the tools on PATH.
+2. In that prompt: `windows-driver\build.cmd` (Release) or
+   `windows-driver\build.cmd debug`.
+3. The package (`ParadisoCard.sys`, `ParadisoCard.inf`, and `ParadisoCard.cat`
+   if Inf2Cat was found) is in `windows-driver\build\<Configuration>\package`.
+
+Build notes, all **UNVERIFIED** until the first build:
+
+- ACX needs `ACX_VERSION_MAJOR` and `ACX_VERSION_MINOR` defined before
+  `acx.h`. The project sets them as msbuild properties and as preprocessor
+  definitions.
+- The project also adds `$(DDK_INC_PATH)\acx\km\1.1` to the include path and
+  `$(DDK_LIB_PATH)\acx\km\1.1\acxstub.lib` to the linker. These paths come
+  from a forum thread, not from Microsoft Learn. If the build cannot find
+  `acx.h` or `acxstub.lib`, search the EWDK's `Program Files\Windows Kits\10`
+  tree for them and correct the two paths in the `.vcxproj`.
+- Warnings are errors at level 4. If an ACX header itself trips a warning,
+  disable that one warning number in the `.vcxproj` rather than lowering the
+  level.
+- If the ACX headers turn out to need C++, rename the five `.c` files to
+  `.cpp` (and in the `.vcxproj`). The sources are kept valid as C++ for this:
+  no implicit `void *` conversions, `extern "C"` on `DriverEntry`, `extern`
+  on the shared tables.
+- Include order in `paradiso.h` is `ntddk.h`, `wdf.h`, `ks.h`, `ksmedia.h`,
+  `acx.h`. If `ks.h` complains about missing Windows types, add `windef.h`
+  after `ntddk.h`.
+- `build.cmd` runs `inf2cat /os:10_X64`. If Inf2Cat rejects that OS string
+  against the INF's `NTamd64.10.0...19041` decoration, try `/os:10_VB_X64`.
+
+## Test signing and install (Hyper-V VM)
+
+The VM is a Hyper-V Generation 2 VM with Secure Boot **off** and Test Mode
+on. Commands are run in an elevated prompt. Names in angle brackets are
+placeholders.
+
+### 1. The VM, once
+
+On the host (PowerShell, elevated):
+
+    Set-VMFirmware -VMName <vm> -EnableSecureBoot Off
+
+In the VM (elevated), then restart:
+
+    bcdedit /set testsigning on
+
+"Test Mode" then shows on the desktop. If `bcdedit` says the value is
+protected by Secure Boot policy, Secure Boot is still on.
+
+### 2. A test certificate, once (on the build machine)
+
+PowerShell, elevated:
+
+    $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=Paradiso Test" `
+        -CertStoreLocation Cert:\LocalMachine\My -KeyAlgorithm RSA -KeyLength 3072 `
+        -NotAfter (Get-Date).AddYears(2)
+    Export-Certificate -Cert $cert -FilePath ParadisoTest.cer
+
+Older alternative, from the WDK tools: `makecert -r -pe -ss PrivateCertStore
+-n "CN=Paradiso Test" ParadisoTest.cer` (then sign with `/s PrivateCertStore`).
+
+### 3. Sign the package (in the EWDK prompt)
+
+Sign the driver, make the catalog over the signed driver, sign the catalog:
+
+    cd windows-driver\build\Release\package
+    signtool sign /v /fd sha256 /sm /s My /n "Paradiso Test" ParadisoCard.sys
+    inf2cat /driver:. /os:10_X64
+    signtool sign /v /fd sha256 /sm /s My /n "Paradiso Test" ParadisoCard.cat
+
+(`build.cmd` already ran Inf2Cat once, over the unsigned `.sys`; run it again
+after signing the `.sys`, as above.) No timestamp is needed for test signing.
+
+### 4. Trust the certificate in the VM, once
+
+Copy `ParadisoTest.cer` into the VM. Elevated PowerShell:
+
+    Import-Certificate -FilePath ParadisoTest.cer -CertStoreLocation Cert:\LocalMachine\Root
+    Import-Certificate -FilePath ParadisoTest.cer -CertStoreLocation Cert:\LocalMachine\TrustedPublisher
+
+### 5. Install
+
+Copy the package folder into the VM. A root-enumerated device must be
+created as well as the driver added, so `pnputil /add-driver` alone is not
+enough. With `devcon` from the WDK tools (`Tools\x64\devcon.exe` in the
+EWDK):
+
+    devcon install ParadisoCard.inf Root\ParadisoCard
+
+Alternative, **UNVERIFIED**: `devgen /add /bus ROOT /hardwareid Root\ParadisoCard`,
+then `pnputil /add-driver ParadisoCard.inf /install`.
+
+Check: Device Manager shows "Paradiso" under "Sound, video and game
+controllers"; Settings > System > Sound lists a Paradiso output and input.
+
+### 6. Driver Verifier
+
+Standard checks plus the HVCI code-integrity check (`0x02000000`).
+`/standard` and `/flags` cannot be given together, so take the number of
+the standard set first, then add the code-integrity bit:
+
+    verifier /standard /driver ParadisoCard.sys
+    verifier /querysettings                       (note the flags value, S)
+    verifier /flags <S + 0x02000000> /driver ParadisoCard.sys
+
+**UNVERIFIED**: the standard set is believed to be `0x209BB`, which would
+make the last line `verifier /flags 0x020209BB /driver ParadisoCard.sys`;
+use the value `/querysettings` shows. Restart the VM after each change.
+`verifier /query` shows the active flags and the pool counters (for the
+leak check in the gate).
+
+### 7. Disable, enable, uninstall
+
+    devcon disable Root\ParadisoCard
+    devcon enable Root\ParadisoCard
+    devcon remove Root\ParadisoCard
+    pnputil /enum-drivers                       (find the oemNN.inf of ParadisoCard)
+    pnputil /delete-driver oem<NN>.inf /uninstall
+
+To turn Verifier off afterwards: `verifier /reset` and restart.
+
+## Stage 1 gate checklist
+
+From the design note, "Gate 1". All in the Hyper-V Gen 2 VM, Test Mode on,
+Secure Boot off, memory integrity on, Driver Verifier on the driver with
+the standard flags plus `0x02000000` (step 6). Each item is a measured pass/fail written up in a report next
+to the design note.
+
+- [ ] Builds from the EWDK command line (`build.cmd`, no errors, no warnings).
+- [ ] `dumpbin /headers ParadisoCard.sys` shows "NX compatible".
+- [ ] Loads; both endpoints appear in Sound settings (output and input, "Paradiso").
+- [ ] 10 min of playback to the render endpoint with no Verifier stop.
+- [ ] A 10 min capture recording from the capture endpoint: 1 kHz ± 0.01 %
+      measured against QPC, 0 discontinuities.
+- [ ] Disable/enable the device 20 times, then uninstall: no Verifier stop,
+      no leaked pool (Verifier pool tracking, `verifier /query`).
+
+Also worth recording at this stage (not gates): which formats Windows picks
+in shared mode for each endpoint, whether event-driven (2 packets) or
+timer-driven (1 packet) streams are created, how Windows names the two
+endpoints, and the capture tone with each of the three formats forced in
+exclusive mode.
+
+## Unverified
+
+The riskiest points, most likely first:
+
+1. **INF interface registration.** That an ACX driver registers its
+   endpoints through INF `AddInterface` lines whose reference strings are the
+   circuit names (`ParadisoRender`, `ParadisoCapture`), with
+   `KSCATEGORY_AUDIO` + `RENDER`/`CAPTURE` + `REALTIME`. Learn says only that
+   the circuit name "must match the INF string that identifies the audio
+   interface"; the INF shape is taken from the port class audio pages.
+   Whether ACX needs anything else in the INF (for example a class-extension
+   entry in the `.Wdf` section) is not stated on the pages read.
+2. **Build settings for ACX** (include path, `acxstub.lib` path, whether the
+   msbuild properties add them): from a forum thread, not Learn.
+3. **Pins.** Streaming pin `Category = KSCATEGORY_AUDIO`,
+   `Communication = AcxPinCommunicationSink`, `Type` Sink (render) / Source
+   (capture); bridge pin `Category = KSNODETYPE_LINE_CONNECTOR`,
+   `Communication = AcxPinCommunicationNone`. Pins are added in data-flow
+   order (capture: bridge first). The ACX pages say ACX makes the missing
+   bridge pin itself if the driver adds none; if the explicit bridge pins are
+   refused, delete them and let ACX make them.
+4. **Timer-driven packet size.** For `PacketCount = 1` the packet is reported
+   as the page-rounded size (larger than asked), following the ACX streaming
+   page's 21.333 ms example. ACX may want `RtPacketSize` equal to the request.
+5. **Packet numbering.** `AcxRtStreamNotifyPacketComplete`,
+   `EvtAcxStreamGetCurrentPacket` and `EvtAcxStreamGetCapturePacket` are given
+   the running packet count, not the count modulo the packet count.
+   `EvtAcxStreamGetCapturePacket` returns `STATUS_DEVICE_NOT_READY` before
+   the first packet completes; the page defines no status for that case.
+6. **DEFAULT mode list.** A second format list for
+   `AUDIO_SIGNALPROCESSINGMODE_DEFAULT` holds the same three ACXDATAFORMAT
+   objects as the RAW list. Whether one format object may be in two lists is
+   not stated.
+7. **Release hardware after a failed prepare hardware** (circuit.c): the
+   render circuit stays registered if the capture circuit fails, on the
+   assumption that WDF then calls release hardware.
+8. **Stream cleanup and the timer.** The cleanup callback frees packet
+   memory without stopping the timer (the timer is a child of the stream and
+   may already be deleted); the buffer pointer is cleared under the lock
+   first, so a queued tick cannot touch freed memory. Whether a tick can
+   still call `AcxRtStreamNotifyPacketComplete` on a stream being deleted is
+   not settled (it only does so when the stream is running, and the stream
+   is paused before it is deleted).
+9. **Macros assumed from the headers**: `STATIC_KSCATEGORY_AUDIO`,
+   `STATIC_KSNODETYPE_LINE_CONNECTOR`, `STATIC_KSDATAFORMAT_*`,
+   `STATIC_AUDIO_SIGNALPROCESSINGMODE_*` (the `STATIC_` form is used on the
+   ACX streaming page for the modes),
+   `ACX_STREAM_CALLBACKS_INIT`, `ACX_RT_STREAM_CALLBACKS_INIT`,
+   `ACX_DRIVER_CONFIG_INIT`, `ACX_DEVICEINIT_CONFIG_INIT`,
+   `ACX_DEVICE_CONFIG_INIT`, `AcxStreamInitAssignAcxStreamCallbacks` (their
+   own reference pages were not opened; they are used as the example code on
+   the pages in "References" uses them).
+10. **Install tool**: `devcon install` is the primary route; `devgen` +
+    `pnputil` is untested.
+
+## References
+
+Every API, structure and callback used, with the Microsoft Learn page it was
+taken from (read 2026-12-16). The `ddi` pages are under
+`https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/`; concept
+pages under `https://learn.microsoft.com/en-us/windows-hardware/drivers/`.
+
+### ACX concepts
+
+| Topic | Page |
+|---|---|
+| ACX overview | `audio/acx-audio-class-extensions-overview` |
+| ACX objects, element order | `audio/acx-summary-of-objects` |
+| ACX 1.1, KMDF 1.31, Windows 10 2004 | `audio/acx-version-overview` |
+| Startup order, rebalance, AcxDeviceRemoveCircuit deletes | `audio/acx-device-enumeration` |
+| Streaming: packets, states, notifications, close, cleanup | `audio/acx-streaming` |
+| Object lifetime | `audio/acx-wdf-driver-lifetime-management` |
+
+### ACX functions, structures, callbacks
+
+| Used | Page (under `ddi/`) |
+|---|---|
+| `AcxDriverInitialize`, `ACX_DRIVER_CONFIG_INIT` | `acxdriver/nf-acxdriver-acxdriverinitialize` |
+| `AcxDeviceInitInitialize`, `ACX_DEVICEINIT_CONFIG_INIT` | `acxdevice/nf-acxdevice-acxdeviceinitinitialize` |
+| `AcxDeviceInitialize`, `ACX_DEVICE_CONFIG_INIT` | `acxdevice/nf-acxdevice-acxdeviceinitialize` |
+| `AcxDeviceAddCircuit` (prepare hardware only) | `acxdevice/nf-acxdevice-acxdeviceaddcircuit` |
+| `AcxDeviceRemoveCircuit` (release hardware only) | `acxdevice/nf-acxdevice-acxdeviceremovecircuit` |
+| `AcxCircuitInitAllocate` | `acxcircuit/nf-acxcircuit-acxcircuitinitallocate` |
+| `AcxCircuitInitFree` (when `AcxCircuitCreate` is not called or fails) | `acxcircuit/nf-acxcircuit-acxcircuitinitfree` |
+| `AcxCircuitInitSetComponentId` | `acxcircuit/nf-acxcircuit-acxcircuitinitsetcomponentid` |
+| `AcxCircuitInitAssignName` (must match INF) | `acxcircuit/nf-acxcircuit-acxcircuitinitassignname` |
+| `AcxCircuitInitSetCircuitType`, `ACX_CIRCUIT_TYPE` | `acxcircuit/nf-acxcircuit-acxcircuitinitsetcircuittype` |
+| `AcxCircuitInitAssignAcxCreateStreamCallback` | `acxcircuit/nf-acxcircuit-acxcircuitinitassignacxcreatestreamcallback` |
+| `AcxCircuitCreate` | `acxcircuit/nf-acxcircuit-acxcircuitcreate` |
+| `EVT_ACX_CIRCUIT_CREATE_STREAM` | `acxcircuit/nc-acxcircuit-evt_acx_circuit_create_stream` |
+| `AcxCircuitAddPins` | `acxcircuit/nf-acxcircuit-acxcircuitaddpins` |
+| Header index (names of the above) | `acxcircuit/` |
+| `ACX_PIN_CONFIG` | `acxpin/ns-acxpin-acx_pin_config` |
+| `ACX_PIN_CONFIG_INIT` | `acxpin/nf-acxpin-acx_pin_config_init` |
+| `ACX_PIN_TYPE` | `acxpin/ne-acxpin-acx_pin_type` |
+| `ACX_PIN_COMMUNICATION` | `acxpin/ne-acxpin-acx_pin_communication` |
+| `ACX_PIN_QUALIFIER` (left at default) | `acxpin/ne-acxpin-acx_pin_qualifier` |
+| `AcxPinCreate` | `acxpin/nf-acxpin-acxpincreate` |
+| `AcxPinGetRawDataFormatList` | `acxpin/nf-acxpin-acxpingetrawdataformatlist` |
+| `AcxPinAssignModeDataFormatList` | `acxpin/nf-acxpin-acxpinassignmodedataformatlist` |
+| `ACX_DATAFORMAT_CONFIG` | `acxdataformat/ns-acxdataformat-acx_dataformat_config` |
+| `ACX_DATAFORMAT_CONFIG_INIT_KS` | `acxdataformat/nf-acxdataformat-acx_dataformat_config_init_ks` |
+| `AcxDataFormatCreate` | `acxdataformat/nf-acxdataformat-acxdataformatcreate` |
+| `ACX_DATAFORMAT_LIST_CONFIG_INIT` | `acxdataformat/nf-acxdataformat-acx_dataformat_list_config_init` |
+| `AcxDataFormatListCreate` | `acxdataformat/nf-acxdataformat-acxdataformatlistcreate` |
+| `AcxDataFormatListAddDataFormat` (first added = default) | `acxdataformat/nf-acxdataformat-acxdataformatlistadddataformat` |
+| `AcxDataFormatIsEqual` | `acxdataformat/nf-acxdataformat-acxdataformatisequal` |
+| `AcxDataFormatGetBlockAlign` | `acxdataformat/nf-acxdataformat-acxdataformatgetblockalign` |
+| `ACX_STREAM_CALLBACKS`, `ACX_STREAM_CALLBACKS_INIT` | `acxstreams/ns-acxstreams-acx_stream_callbacks` |
+| `ACX_RT_STREAM_CALLBACKS`, `ACX_RT_STREAM_CALLBACKS_INIT` | `acxstreams/ns-acxstreams-acx_rt_stream_callbacks` |
+| `AcxStreamInitAssignAcxStreamCallbacks` (as used in that page's example) | `acxstreams/nf-acxstreams-acxrtstreamcreate` |
+| `AcxStreamInitAssignAcxRtStreamCallbacks` | `acxstreams/nf-acxstreams-acxstreaminitassignacxrtstreamcallbacks` |
+| `AcxStreamInitSetAcxRtStreamSupportsNotifications` | `acxstreams/nf-acxstreams-acxstreaminitsetacxrtstreamsupportsnotifications` |
+| `AcxRtStreamCreate` | `acxstreams/nf-acxstreams-acxrtstreamcreate` |
+| `AcxRtStreamNotifyPacketComplete` (≤ DISPATCH_LEVEL) | `acxstreams/nf-acxstreams-acxrtstreamnotifypacketcomplete` |
+| `EVT_ACX_STREAM_PREPARE_HARDWARE` / `RELEASE_HARDWARE` | `acxstreams/nc-acxstreams-evt_acx_stream_release_hardware` |
+| `EVT_ACX_STREAM_RUN` / `PAUSE`, state table | `acxstreams/nc-acxstreams-evt_acx_stream_run` |
+| `EVT_ACX_STREAM_ALLOCATE_RTPACKETS` | `acxstreams/nc-acxstreams-evt_acx_stream_allocate_rtpackets` |
+| `EVT_ACX_STREAM_FREE_RTPACKETS` | `acxstreams/nc-acxstreams-evt_acx_stream_free_rtpackets` |
+| `ACX_RTPACKET` (MDL buffers only, page aligned) | `acxstreams/ns-acxstreams-acx_rtpacket` |
+| `ACX_RTPACKET_INIT` | `acxstreams/nf-acxstreams-acx_rtpacket_init` |
+| `EVT_ACX_STREAM_GET_HW_LATENCY` | `acxstreams/nc-acxstreams-evt_acx_stream_get_hw_latency` |
+| `EVT_ACX_STREAM_SET_RENDER_PACKET` (status codes, EOS flag 0x200) | `acxstreams/nc-acxstreams-evt_acx_stream_set_render_packet` |
+| `EVT_ACX_STREAM_GET_CURRENT_PACKET` | `acxstreams/nc-acxstreams-evt_acx_stream_get_current_packet` |
+| `EVT_ACX_STREAM_GET_CAPTURE_PACKET` (resets on release hardware) | `acxstreams/nc-acxstreams-evt_acx_stream_get_capture_packet` |
+| `EVT_ACX_STREAM_GET_PRESENTATION_POSITION` | `acxstreams/nc-acxstreams-evt_acx_stream_get_presentation_position` |
+
+### WDF, kernel, KS
+
+| Used | Page |
+|---|---|
+| `WDF_TIMER_CONFIG` (`UseHighResolutionTimer`, `TolerableDelay` = 0, negative due time) | `ddi/wdftimer/ns-wdftimer-_wdf_timer_config` |
+| `WdfTimerCreate` (parent chain to a device) | `ddi/wdftimer/nf-wdftimer-wdftimercreate` |
+| `WdfTimerStop` (Wait = TRUE at PASSIVE_LEVEL, not from the callback) | `ddi/wdftimer/nf-wdftimer-wdftimerstop` |
+| `ExAllocatePool2` (`POOL_FLAG_NON_PAGED`, zeroed, page aligned ≥ a page) | `ddi/wdm/nf-wdm-exallocatepool2` |
+| `KSDATAFORMAT` | `ddi/ks/ns-ks-ksdataformat` |
+| `KSDATAFORMAT_WAVEFORMATEXTENSIBLE` | `ddi/ksmedia/ns-ksmedia-ksdataformat_waveformatextensible` |
+| INF: `KmdfService`, `KmdfLibraryVersion = $KMDFVERSION$` | `wdf/specifying-wdf-directives-in-inf-files` |
+| INF: `Include`/`Needs` ks.inf, wdmaudio.inf | `audio/installing-a-port-class-audio-adapter`, `audio/installing-core-system-components-for-an-audio-adapter` |
+| INF: `AddInterface`, `FriendlyName`, `CLSID`, KSCATEGORY GUIDs | `audio/installing-device-interfaces-for-an-audio-adapter` |
+| INF: `AddService` | `audio/installing-an-audio-adapter-service-in-windows` |
+| `KSCATEGORY_REALTIME` GUID | `install/kscategory-realtime` |
+| HVCI requirements, Verifier flag `0x02000000` | `driversecurity/implement-hvci-compatible-code` |
+| Floating point in x64 drivers (not used) | `kernel/floating-point-support-for-64-bit-drivers` |
+| High-resolution timers | `kernel/high-resolution-timers` |
+| Test signing (`bcdedit /set testsigning on`) | `install/the-testsigning-boot-configuration-option` |
+| `Set-VMFirmware -EnableSecureBoot Off` | `https://learn.microsoft.com/en-us/powershell/module/hyper-v/set-vmfirmware` |
+
+Used as in the WDK headers without a page opened in this pass:
+`WdfDriverCreate`, `WDF_DRIVER_CONFIG_INIT`, `WdfDeviceCreate`,
+`WdfDeviceInitSetPnpPowerEventCallbacks`, `WDF_PNPPOWER_EVENT_CALLBACKS_INIT`,
+`EVT_WDF_DEVICE_PREPARE_HARDWARE`, `EVT_WDF_DEVICE_RELEASE_HARDWARE`,
+`WDF_OBJECT_ATTRIBUTES_INIT(_CONTEXT_TYPE)`, `WDF_DECLARE_CONTEXT_TYPE_WITH_NAME`,
+`WdfObjectDelete`, `WDF_TIMER_CONFIG_INIT_PERIODIC`, `WdfTimerStart`,
+`WdfTimerGetParentObject`, `WDF_REL_TIMEOUT_IN_MS`,
+`WDF_MEMORY_DESCRIPTOR_INIT_MDL`, `KeQueryPerformanceCounter`,
+`KeInitializeSpinLock`, `KeAcquireSpinLock`/`KeReleaseSpinLock`,
+`KeAcquireSpinLockAtDpcLevel`/`KeReleaseSpinLockFromDpcLevel`,
+`IoAllocateMdl`, `MmBuildMdlForNonPagedPool`, `IoFreeMdl`,
+`ExFreePoolWithTag`, `ROUND_TO_PAGES`, `BYTE_OFFSET`, `RtlZeroMemory`,
+`IsEqualGUID`, `DECLARE_CONST_UNICODE_STRING`. These are long-standing
+WDF/WDM calls; check them first only if the compiler complains.
+
+No code was taken from Windows-driver-samples or any other sample.
