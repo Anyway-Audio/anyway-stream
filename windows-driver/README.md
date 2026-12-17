@@ -1,10 +1,11 @@
 # The Paradiso sound card for Windows (stage 1)
 
-> **Stage 1, not yet built.** Every file here was written on Linux from
-> Microsoft's documentation only, without a compiler or the WDK. Nothing has
-> been compiled, loaded or tested. Expect build errors on the first EWDK
-> run; the "References" table below gives the page each API was taken from,
-> and "Unverified" lists what is most likely to be wrong.
+> **Stage 1: builds, not yet loaded.** Every file here was written on Linux
+> from Microsoft's documentation only. It now builds cleanly with the EWDK
+> (10.0.28000, `/W4 /WX`, Release and Debug), and the INF passes InfVerif
+> `/w`; "Build" lists what the first build changed. Nothing has been loaded
+> or tested: "Unverified" lists what only loading the driver can settle, and
+> the "References" table gives the page each API was taken from.
 
 A kernel-mode ACX 1.1 (KMDF) driver that shows Windows a sound card named
 "Paradiso": one render endpoint and one capture endpoint, 48 kHz, stereo,
@@ -93,35 +94,64 @@ This directory is not a Cargo crate and is not part of the Rust workspace.
 Needs the Enterprise WDK (EWDK) ISO (accepting its licence is the owner's
 step). On the Windows machine or in the VM:
 
-1. Mount the EWDK ISO and run `LaunchBuildEnv.cmd` from its root. This opens
-   a command prompt with msbuild, the WDK headers and the tools on PATH.
+1. Mount the EWDK ISO and run `LaunchBuildEnv.cmd` from its root (or call
+   `BuildEnv\SetupBuildEnv.cmd amd64` from a script). This gives a command
+   prompt with msbuild, the WDK headers and the tools.
 2. In that prompt: `windows-driver\build.cmd` (Release) or
    `windows-driver\build.cmd debug`.
-3. The package (`ParadisoCard.sys`, `ParadisoCard.inf`, and `ParadisoCard.cat`
-   if Inf2Cat was found) is in `windows-driver\build\<Configuration>\package`.
+3. msbuild compiles and links, stamps the INF, packages the driver and runs
+   Inf2Cat (`/os:10_x64`) itself. `build.cmd` then runs InfVerif `/w` on the
+   stamped INF and copies the package (`ParadisoCard.sys`, `ParadisoCard.inf`,
+   unsigned `ParadisoCard.cat`) to `windows-driver\build\<Configuration>\package`.
 
-Build notes, all **UNVERIFIED** until the first build:
+First build, 2026-12-16, EWDK `br_release_svc_prod1.28000` (headers and
+tools 10.0.28000.0, MSVC 14.51, KMDF 1.31): `Build succeeded. 0 Warning(s)
+0 Error(s)` for Release and Debug; InfVerif `/w`: `INF is VALID`; Inf2Cat:
+`Signability test complete`, no errors or warnings; ApiValidator: `Driver is
+'Universal'`. `dumpbin /headers` shows "NX compatible" and "Control Flow
+Guard". The Release `.sys` is 24,576 bytes and imports only from
+`ntoskrnl.exe`, `HAL.dll` and `WDFLDR.SYS` (ACX is bound through WDF's
+class-extension loader via `acxstub.lib`).
 
-- ACX needs `ACX_VERSION_MAJOR` and `ACX_VERSION_MINOR` defined before
-  `acx.h`. The project sets them as msbuild properties and as preprocessor
-  definitions.
-- The project also adds `$(DDK_INC_PATH)\acx\km\1.1` to the include path and
-  `$(DDK_LIB_PATH)\acx\km\1.1\acxstub.lib` to the linker. These paths come
-  from a forum thread, not from Microsoft Learn. If the build cannot find
-  `acx.h` or `acxstub.lib`, search the EWDK's `Program Files\Windows Kits\10`
-  tree for them and correct the two paths in the `.vcxproj`.
-- Warnings are errors at level 4. If an ACX header itself trips a warning,
-  disable that one warning number in the `.vcxproj` rather than lowering the
-  level.
-- If the ACX headers turn out to need C++, rename the five `.c` files to
-  `.cpp` (and in the `.vcxproj`). The sources are kept valid as C++ for this:
-  no implicit `void *` conversions, `extern "C"` on `DriverEntry`, `extern`
-  on the shared tables.
-- Include order in `paradiso.h` is `ntddk.h`, `wdf.h`, `ks.h`, `ksmedia.h`,
-  `acx.h`. If `ks.h` complains about missing Windows types, add `windef.h`
-  after `ntddk.h`.
-- `build.cmd` runs `inf2cat /os:10_X64`. If Inf2Cat rejects that OS string
-  against the INF's `NTamd64.10.0...19041` decoration, try `/os:10_VB_X64`.
+What the first build changed (all settled by the EWDK headers and targets):
+
+- **Includes** (`src/paradiso.h`): `ntddk.h`, `windef.h`, `wdf.h`, `ks.h`,
+  `mmreg.h` (with `NOBITMAP`), `ksmedia.h`, `acx.h`. `ks.h` and `mmreg.h`
+  use `CDECL` in `DEFINE_GUIDEX`, which only `minwindef.h` defines;
+  `windef.h` brings it in and skips `winnt.h` because `ntddk.h` defined
+  `NT_INCLUDED`. `ksmedia.h` defines `KSDATAFORMAT_WAVEFORMATEXTENSIBLE` and
+  `STATIC_KSDATAFORMAT_SUBTYPE_IEEE_FLOAT` only after `mmreg.h`
+  (`_INC_MMREG`), and its PCM subtype needs `WAVE_FORMAT_PCM` from there.
+  `NOBITMAP` is `mmreg.h`'s own switch to leave out its bitmap-header types,
+  which would need `wingdi.h`. No `INITGUID` is needed: every system GUID is
+  built from its `STATIC_` form.
+- **GUID comparison** (`src/stream.c`): `RtlEqualMemory` in place of
+  `IsEqualGUID`, which `guiddef.h` defines on pointers in C and on
+  references in C++.
+- **Packaging** (`ParadisoCard.vcxproj`): `<FilesToPackage
+  Include="$(TargetPath)" />`. The WDK's `GetPackageFiles` adds only the
+  stamped INF by itself, and its Inf2Cat then failed with 22.9.1
+  (`ParadisoCard.sys` missing from the package).
+- **DrvCat off** (`DriverCatalog_Enable=false`): the WDK's DrvCat task (it
+  adds a WdkVersion attribute to the catalog) cannot load
+  `Microsoft.Kits.Logger` in this EWDK and fails the build. The catalog is
+  remade after signing anyway ("Test signing", step 3).
+- **`build.cmd`** takes the package from the WDK's own package folder
+  (`x64\<Configuration>\ParadisoCard`) instead of running Inf2Cat again
+  (Inf2Cat is in `bin\10.0.28000.0\x86`, not on the EWDK's PATH), and runs
+  InfVerif from `%WDKToolRoot%x64`.
+
+Build facts the first build confirmed:
+
+- `ACX_VERSION_MAJOR`/`ACX_VERSION_MINOR` must come from the project: the
+  WDK's props and targets do not mention them. The include path
+  `$(DDK_INC_PATH)\acx\km\1.1` and `$(DDK_LIB_PATH)\acx\km\1.1\acxstub.lib`
+  are right (the EWDK has `Include\10.0.28000.0\km\acx\km\1.1\acx.h` and
+  `Lib\10.0.28000.0\km\x64\acx\km\1.1\acxstub.lib`; 1.0 is beside them).
+- `acx.h` compiles as C (it wraps itself in `WDF_EXTERN_C_START`), and no
+  header warning needed disabling at `/W4 /WX`. The sources stay `.c`.
+- Inf2Cat accepts `/os:10_x64` with the INF's `NTamd64.10.0...19041`
+  decoration.
 
 ## Test signing and install (Hyper-V VM)
 
@@ -163,7 +193,7 @@ Sign the driver, make the catalog over the signed driver, sign the catalog:
     inf2cat /driver:. /os:10_X64
     signtool sign /v /fd sha256 /sm /s My /n "Paradiso Test" ParadisoCard.cat
 
-(`build.cmd` already ran Inf2Cat once, over the unsigned `.sys`; run it again
+(The build already ran Inf2Cat once, over the unsigned `.sys`; run it again
 after signing the `.sys`, as above.) No timestamp is needed for test signing.
 
 ### 4. Trust the certificate in the VM, once
@@ -238,7 +268,18 @@ exclusive mode.
 
 ## Unverified
 
-The riskiest points, most likely first:
+Settled by the first build (2026-12-16; "Build" has the detail): the ACX
+build settings (earlier item 2), every macro and function assumed from the
+headers (earlier item 9: all exist and compile with the types used), the
+include order, `acx.h` as C, Inf2Cat's `/os:10_x64`, the EOS flag value
+(`KSSTREAM_HEADER_OPTIONSF_ENDOFSTREAM` is `0x00000200` in `ks.h`), and the
+INF's KS category and proxy GUIDs (each matches its `DEFINE_GUIDSTRUCT` in
+`ks.h`/`ksmedia.h`). Every callback is declared with its `EVT_ACX_*` /
+`EVT_WDF_*` role type before its definition, so the compiler checked each
+signature against the headers. InfVerif `/w` accepts the INF, which checks
+its syntax and rules, not whether ACX finds the endpoints.
+
+What remains can only be settled by loading the driver, most likely first:
 
 1. **INF interface registration.** That an ACX driver registers its
    endpoints through INF `AddInterface` lines whose reference strings are the
@@ -248,8 +289,7 @@ The riskiest points, most likely first:
    interface"; the INF shape is taken from the port class audio pages.
    Whether ACX needs anything else in the INF (for example a class-extension
    entry in the `.Wdf` section) is not stated on the pages read.
-2. **Build settings for ACX** (include path, `acxstub.lib` path, whether the
-   msbuild properties add them): from a forum thread, not Learn.
+2. *(Settled by the first build: the ACX include and library paths.)*
 3. **Pins.** Streaming pin `Category = KSCATEGORY_AUDIO`,
    `Communication = AcxPinCommunicationSink`, `Type` Sink (render) / Source
    (capture); bridge pin `Category = KSNODETYPE_LINE_CONNECTOR`,
@@ -279,15 +319,8 @@ The riskiest points, most likely first:
    still call `AcxRtStreamNotifyPacketComplete` on a stream being deleted is
    not settled (it only does so when the stream is running, and the stream
    is paused before it is deleted).
-9. **Macros assumed from the headers**: `STATIC_KSCATEGORY_AUDIO`,
-   `STATIC_KSNODETYPE_LINE_CONNECTOR`, `STATIC_KSDATAFORMAT_*`,
-   `STATIC_AUDIO_SIGNALPROCESSINGMODE_*` (the `STATIC_` form is used on the
-   ACX streaming page for the modes),
-   `ACX_STREAM_CALLBACKS_INIT`, `ACX_RT_STREAM_CALLBACKS_INIT`,
-   `ACX_DRIVER_CONFIG_INIT`, `ACX_DEVICEINIT_CONFIG_INIT`,
-   `ACX_DEVICE_CONFIG_INIT`, `AcxStreamInitAssignAcxStreamCallbacks` (their
-   own reference pages were not opened; they are used as the example code on
-   the pages in "References" uses them).
+9. *(Settled by the first build: every macro and function exists and
+   compiles with the types used.)*
 10. **Install tool**: `devcon install` is the primary route; `devgen` +
     `pnputil` is untested.
 

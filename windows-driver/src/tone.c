@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-// Paradiso Windows sound card, STAGE 1, NOT YET BUILT.
+// Paradiso Windows sound card, STAGE 1: builds with the EWDK; not yet loaded.
 //
 // One period of the capture test tone: 1 kHz at 48 kHz is exactly 48
 // frames, so frame f of the card clock carries sample (f mod 48) and the

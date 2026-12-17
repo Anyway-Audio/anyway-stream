@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-// Paradiso Windows sound card, STAGE 1, NOT YET BUILT.
+// Paradiso Windows sound card, STAGE 1: builds with the EWDK; not yet loaded.
 //
 // Shared declarations for the ACX (KMDF) driver: one render and one capture
 // endpoint, 48 kHz stereo, three formats. Capture carries a 1 kHz tone made
@@ -18,8 +18,18 @@
 #define PARADISO_H
 
 #include <ntddk.h>
+// ks.h and mmreg.h use CDECL (in DEFINE_GUIDEX), which only minwindef.h
+// defines; windef.h brings it in and skips winnt.h because ntddk.h has
+// defined NT_INCLUDED (both checked in the EWDK 10.0.28000 headers).
+#include <windef.h>
 #include <wdf.h>
 #include <ks.h>
+// mmreg.h before ksmedia.h: ksmedia.h defines KSDATAFORMAT_WAVEFORMATEXTENSIBLE
+// and the IEEE float subtype only if _INC_MMREG is defined, and its PCM
+// subtype uses WAVE_FORMAT_PCM from mmreg.h. NOBITMAP (mmreg.h's own switch)
+// leaves out its bitmap-header types, which need wingdi.h.
+#define NOBITMAP
+#include <mmreg.h>
 #include <ksmedia.h>
 #include <acx.h> // needs ACX_VERSION_MAJOR / ACX_VERSION_MINOR defined (ParadisoCard.vcxproj)
 

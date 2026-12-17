@@ -3,10 +3,10 @@ rem This Source Code Form is subject to the terms of the Mozilla Public
 rem License, v. 2.0. If a copy of the MPL was not distributed with this
 rem file, You can obtain one at https://mozilla.org/MPL/2.0/.
 rem
-rem Paradiso Windows sound card, STAGE 1, NOT YET BUILT.
+rem Paradiso Windows sound card, STAGE 1 (builds with the EWDK; not yet loaded).
 rem
-rem Builds ParadisoCard.sys (x64) and gathers the driver package (the .sys,
-rem the stamped .inf and, if Inf2Cat is found, the unsigned .cat) in
+rem Builds ParadisoCard.sys (x64), checks the INF with InfVerif /w and gathers
+rem the driver package (the .sys, the stamped .inf and the unsigned .cat) in
 rem build\<Configuration>\package. Run it inside an EWDK build environment
 rem (the ISO's LaunchBuildEnv.cmd), from any folder:
 rem
@@ -33,37 +33,33 @@ if errorlevel 1 (
     exit /b 1
 )
 
+rem The WDK's own packaging step (ParadisoCard.vcxproj) leaves the package in
+rem %OUT%\ParadisoCard: the .sys, the stamped .inf and the unsigned .cat it
+rem made with Inf2Cat (/os:10_x64). build.cmd checks the INF and copies them.
 set "OUT=x64\%CONFIG%"
+set "WDKPKG=%OUT%\ParadisoCard"
 set "PKG=build\%CONFIG%\package"
 if exist "build\%CONFIG%" rmdir /s /q "build\%CONFIG%"
 mkdir "%PKG%"
 
-if not exist "%OUT%\ParadisoCard.sys" (
-    echo build.cmd: %OUT%\ParadisoCard.sys was not produced.
-    exit /b 1
-)
-copy /y "%OUT%\ParadisoCard.sys" "%PKG%\" >nul
-
-rem The stamped INF: in the output folder, or in its package subfolder
-rem (which of the two depends on the WDK's packaging settings).
-if exist "%OUT%\ParadisoCard.inf" (
-    copy /y "%OUT%\ParadisoCard.inf" "%PKG%\" >nul
-) else if exist "%OUT%\ParadisoCard\ParadisoCard.inf" (
-    copy /y "%OUT%\ParadisoCard\ParadisoCard.inf" "%PKG%\" >nul
-) else (
-    echo build.cmd: no stamped ParadisoCard.inf under %OUT%.
-    exit /b 1
-)
-
-where inf2cat >nul 2>nul
-if errorlevel 1 (
-    echo build.cmd: Inf2Cat is not on PATH; the package has no catalog yet. README.md, "Test signing", step 3.
-) else (
-    inf2cat /driver:"%PKG%" /os:10_X64
-    if errorlevel 1 (
-        echo build.cmd: Inf2Cat failed.
+for %%F in (ParadisoCard.sys ParadisoCard.inf ParadisoCard.cat) do (
+    if not exist "%WDKPKG%\%%F" (
+        echo build.cmd: %WDKPKG%\%%F was not produced.
         exit /b 1
     )
+    copy /y "%WDKPKG%\%%F" "%PKG%\%%F" >nul
+)
+
+rem InfVerif in Windows Driver mode (/w), from the EWDK's tools folder.
+set "INFVERIF=%WDKToolRoot%x64\infverif.exe"
+if not exist "%INFVERIF%" (
+    echo build.cmd: InfVerif not found at "%INFVERIF%".
+    exit /b 1
+)
+"%INFVERIF%" /v /w "%PKG%\ParadisoCard.inf"
+if errorlevel 1 (
+    echo build.cmd: InfVerif failed.
+    exit /b 1
 )
 
 echo build.cmd: package in %CD%\%PKG%

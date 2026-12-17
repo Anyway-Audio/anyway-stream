@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-// Paradiso Windows sound card, STAGE 1, NOT YET BUILT.
+// Paradiso Windows sound card, STAGE 1: builds with the EWDK; not yet loaded.
 //
 // Driver and device: DriverEntry, EvtDriverDeviceAdd, and the device's
 // prepare/release hardware callbacks, which add and remove the two ACX

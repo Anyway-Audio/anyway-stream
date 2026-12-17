@@ -4,13 +4,12 @@
   License, v. 2.0. If a copy of the MPL was not distributed with this
   file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-  Paradiso Windows sound card, STAGE 1, NOT YET BUILT.
+  Paradiso Windows sound card, STAGE 1: builds with the EWDK; not yet loaded.
 
   The KMDF/ACX driver project, built with the EWDK's msbuild (build.cmd).
   x64 only. Signing is off here: README.md has the test-signing steps.
-  The ACX include and library paths below are UNVERIFIED (README, "Build");
-  if the WDK's own ACX_VERSION_* properties already add them, the explicit
-  entries are harmless duplicates.
+  The ACX include and library paths below were checked against the EWDK
+  10.0.28000 tree (km\acx\km\1.1\acx.h, km\x64\acx\km\1.1\acxstub.lib).
 -->
 <Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup Label="ProjectConfigurations">
@@ -48,6 +47,10 @@
     <UseDebugLibraries Condition="'$(Configuration)' == 'Release'">false</UseDebugLibraries>
     <!-- Signed by hand (README.md), not by the WDK's automatic test certificate. -->
     <SignMode>Off</SignMode>
+    <!-- DrvCat (adds a WdkVersion attribute to the catalog) fails in this EWDK
+         (10.0.28000): its task cannot load Microsoft.Kits.Logger. The catalog
+         is remade after signing anyway (README.md, "Test signing"). -->
+    <DriverCatalog_Enable>false</DriverCatalog_Enable>
   </PropertyGroup>
 
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
@@ -80,6 +83,12 @@
   </ItemGroup>
   <ItemGroup>
     <Inf Include="ParadisoCard.inf" />
+  </ItemGroup>
+  <!-- The WDK's packaging step (WindowsDriver.common.targets, GetPackageFiles)
+       adds only the stamped INF by itself; the driver binary has to be listed,
+       or its Inf2Cat step fails with 22.9.1 (ParadisoCard.sys missing). -->
+  <ItemGroup>
+    <FilesToPackage Include="$(TargetPath)" />
   </ItemGroup>
 
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />

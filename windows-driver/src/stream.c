@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-// Paradiso Windows sound card, STAGE 1, NOT YET BUILT.
+// Paradiso Windows sound card, STAGE 1: builds with the EWDK; not yet loaded.
 //
 // The RT packet stream of either endpoint (ACX streaming page).
 //
@@ -76,8 +76,11 @@ ParadisoEvtCircuitCreateStream(_In_ WDFDEVICE Device,
     UNREFERENCED_PARAMETER(Pin); // one streaming pin per circuit, MaxStreams = 1
     UNREFERENCED_PARAMETER(VarArguments);
 
-    if (SignalProcessingMode != NULL && !IsEqualGUID(*SignalProcessingMode, ParadisoModeRaw) &&
-        !IsEqualGUID(*SignalProcessingMode, ParadisoModeDefaultStream)) {
+    // RtlEqualMemory, not IsEqualGUID: guiddef.h's IsEqualGUID takes
+    // pointers in C and references in C++, and these files stay valid as both.
+    if (SignalProcessingMode != NULL &&
+        !RtlEqualMemory(SignalProcessingMode, &ParadisoModeRaw, sizeof(GUID)) &&
+        !RtlEqualMemory(SignalProcessingMode, &ParadisoModeDefaultStream, sizeof(GUID))) {
         return STATUS_NOT_SUPPORTED;
     }
 
