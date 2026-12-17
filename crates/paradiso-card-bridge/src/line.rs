@@ -1491,4 +1491,26 @@ mod tests {
             assert!(marked, "{rate} Hz: a read did not say how far it read");
         }
     }
+
+    /// The bench's silent runs: on a card of PipeWire's input lead (a cycle
+    /// of 5 packets and two more, 336 frames) at 44.1 kHz, a feed at the
+    /// default 10 ms (441 frames) was read 105 frames behind the card's
+    /// present, so a packet's last frame had 57 frames (1.3 ms) to be late
+    /// by; a packet 1.5 ms late was read before it came, its frames silent.
+    /// At 48 kHz the same delay left 2 ms, and the same lateness was
+    /// heard. The least delay now leaves 2 ms after a packet's own length
+    /// at every rate.
+    #[test]
+    fn a_packet_late_by_1_5_ms_is_heard_at_44_1_khz_as_at_48_khz() {
+        for rate in [44_100, 48_000] {
+            let late = u64::from(rate) * 15 / 10_000;
+            let (silent, _) = feed_read_by_passes(rate, 336, late);
+            assert!(
+                silent.is_empty(),
+                "{rate} Hz: {} card frames silent, first {:?}",
+                silent.len(),
+                silent.first()
+            );
+        }
+    }
 }

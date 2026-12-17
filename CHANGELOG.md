@@ -66,6 +66,15 @@ test-support constructor `Silence::rate` takes it.
   runs of silence. Each read now marks what it has read, and
   `FeedState::Receiving`'s `late` counts those packets as well as the ones
   too old to store.
+- **A card bridge's receives are read 2 ms after a packet's own length,
+  at least.** The least delay was the card's input lead and two packets,
+  which leaves 1 ms for a 1 ms packet to be late by. On PipeWire's card
+  (a lead of 336 frames) a feed at 44.1 kHz and the default 10 ms was read
+  1.3 ms after its packets' last frames, and short runs of silence were
+  heard; 48 kHz (2 ms) heard none. The least delay is now the input lead,
+  a packet and 2 ms: 473 frames at 44.1 kHz on PipeWire's card (10.7 ms,
+  above the default), 480 at 48 kHz (unchanged), and 288 frames (6 ms) on
+  the Mac's card, whose `--link-offset-ms` is now raised to 6 (was 5).
 
 ### Fixed: the PTP domain a received stream names
 

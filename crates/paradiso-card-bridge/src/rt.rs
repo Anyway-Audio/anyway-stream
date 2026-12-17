@@ -81,10 +81,20 @@ pub(crate) fn send_behind(output_lag: u32, format: CardFormat) -> i64 {
 
 /// The least delay, in frames, a receive is read at on a card of
 /// `input_lead` ([`crate::line::CardIo::input_lead`]) running at
-/// `format`: the input lead and the engine's margin.
-/// 240 on the Mac's card.
+/// `format`: the input lead, a packet (a packet's first frame cannot
+/// arrive before its last has been sent, a packet later), and 2 ms beyond
+/// that for the packet to be late by. 288 on the Mac's card (6 ms); 480
+/// on PipeWire's at 48 kHz, 473 at 44.1 kHz.
+///
+/// Counting the packet inside the 2 ms, as the engine's margin does for
+/// sends ([`CardFormat::margin_frames`]), left 1 ms for lateness in 1 ms
+/// packets; a feed read at 44.1 kHz at its default 10 ms on PipeWire's
+/// card (441 frames, a lead of 336) had 57 frames (1.3 ms) and heard short
+/// silences where 48 kHz (2 ms) heard none.
 pub(crate) fn least_delay(input_lead: u32, format: CardFormat) -> u32 {
-    input_lead.saturating_add(format.margin_frames())
+    input_lead
+        .saturating_add(format.packet_frames())
+        .saturating_add(format.rate().div_ceil(500))
 }
 /// How often the real-time thread runs when no send times it.
 const TICK_NS: i64 = 1_000_000;
@@ -3348,7 +3358,7 @@ mod tests {
             for (i, row) in samples.as_chunks::<6>().0.iter().enumerate() {
                 let card_frame = *first + i as u64;
                 let media_frame = bench.engine.line.media_frame(card_frame as i64).unwrap();
-                let ts = MEDIA.timestamp(media_frame).wrapping_sub(576);
+                let ts = MEDIA.timestamp(media_frame).wrapping_sub(624);
                 let want = [value(ts, 0), value(ts, 1), 0.0, 0.0, 0.0, 0.0];
                 assert_eq!(*row, want, "card frame {card_frame}");
             }
@@ -3678,7 +3688,7 @@ mod tests {
         let (writer, reader) = ring(2, 48_000);
         let mut sender = Sender::new(writer, MEDIA);
         // A feed that asks to be read nearer than the card allows: it is
-        // read at the card's least delay, its lead and two packets.
+        // read at the card's least delay: its lead, a packet and 2 ms.
         bench.command(ToEngine::Feed {
             slot: 0,
             feed: InputFeed::span(0, 2, reader, MEDIA, 0),
@@ -3719,13 +3729,13 @@ mod tests {
         let writes = bench.engine.card.take_writes();
         assert_forward(&writes, 6, Some(written));
         assert_eq!(edges(&mut bench, &mut sender), (480, 240));
-        // Heard at the new least delay, 480 + 96 frames behind.
+        // Heard at the new least delay, 480 + 48 + 96 frames behind.
         bench.run(20, Some((&mut sender, &model)));
         for (first, samples) in &bench.engine.card.take_writes() {
             for (i, row) in samples.as_chunks::<6>().0.iter().enumerate() {
                 let card_frame = *first + i as u64;
                 let media_frame = bench.engine.line.media_frame(card_frame as i64).unwrap();
-                let ts = MEDIA.timestamp(media_frame).wrapping_sub(576);
+                let ts = MEDIA.timestamp(media_frame).wrapping_sub(624);
                 let want = [value(ts, 0), value(ts, 1), 0.0, 0.0, 0.0, 0.0];
                 assert_eq!(*row, want, "card frame {card_frame}");
             }

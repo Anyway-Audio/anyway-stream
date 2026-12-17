@@ -65,15 +65,16 @@ fn ptp_unless_free_run(error: Option<&str>, free_run: bool) -> Result<Option<Str
 }
 
 /// What to say when `--link-offset-ms` asks for less than the Mac card's
-/// least delay (its input lead and two packets: 240 frames, 5 ms), which
+/// least delay (its input lead, a packet and 2 ms: 288 frames, 6 ms), which
 /// receives are then read at.
 fn link_offset_raised(ms: f64) -> Option<String> {
     // A copy of the bridge's own least delay (`least_delay` in
     // paradiso-card-bridge's rt.rs, not public): the card's input lead,
-    // which only the card's real-time side knows, plus two packets. The
-    // bridge's test `the_macs_card_reads_receives_at_least_240_frames_behind`
-    // (its mac.rs) pins the same 240 frames as this file's test.
-    let least = (DEFAULT_INPUT_LEAD as u32).saturating_add(96);
+    // which only the card's real-time side knows, plus a packet (48) and
+    // 2 ms (96). The bridge's test
+    // `the_macs_card_reads_receives_at_least_288_frames_behind` (its
+    // mac.rs) pins the same 288 frames as this file's test.
+    let least = (DEFAULT_INPUT_LEAD as u32).saturating_add(48 + 96);
     let frames = (ms * 48.0).round() as u32;
     (frames < least).then(|| {
         format!(
@@ -523,10 +524,10 @@ mod tests {
     #[test]
     fn a_link_offset_below_the_least_delay_is_said_to_be_raised() {
         let note = super::link_offset_raised(1.0).expect("1 ms is raised");
-        assert!(note.contains("5 ms (240 frames)"), "{note}");
+        assert!(note.contains("6 ms (288 frames)"), "{note}");
         assert!(super::link_offset_raised(0.0).is_some());
-        assert!(super::link_offset_raised(4.9).is_some());
-        assert_eq!(super::link_offset_raised(5.0), None);
+        assert!(super::link_offset_raised(5.9).is_some());
+        assert_eq!(super::link_offset_raised(6.0), None);
         assert_eq!(super::link_offset_raised(10.0), None);
     }
     #[test]
