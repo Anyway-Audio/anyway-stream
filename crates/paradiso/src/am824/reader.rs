@@ -64,6 +64,45 @@ pub struct Am824Counts {
     pub muted_pairs: u64,
 }
 
+impl Am824Counts {
+    /// Words in [`Am824Counts::words`].
+    pub(crate) const WORDS: usize = 11;
+
+    /// The counts as words, for publishing.
+    pub(crate) fn words(&self) -> [u64; Self::WORDS] {
+        [
+            self.blocks,
+            self.block_misaligned,
+            self.frame_misaligned,
+            self.parity_errors,
+            self.invalid_samples,
+            self.crc_errors,
+            self.data_frames,
+            self.st337_bursts,
+            self.st337_unconfirmed,
+            self.fallbacks,
+            self.muted_pairs,
+        ]
+    }
+
+    /// The counts from [`Am824Counts::words`].
+    pub(crate) fn from_words(w: &[u64]) -> Am824Counts {
+        Am824Counts {
+            blocks: w[0],
+            block_misaligned: w[1],
+            frame_misaligned: w[2],
+            parity_errors: w[3],
+            invalid_samples: w[4],
+            crc_errors: w[5],
+            data_frames: w[6],
+            st337_bursts: w[7],
+            st337_unconfirmed: w[8],
+            fallbacks: w[9],
+            muted_pairs: w[10],
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Collection {
     bytes: [u8; 24],

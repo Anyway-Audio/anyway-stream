@@ -304,10 +304,15 @@ impl StatusReader {
         PairState::from_word(self.0.pairs[pair].load(ORDER))
     }
 
-    /// Whether the stream was described again, with a new receiver and a
-    /// new board: fetch a new reader from the session.
+    /// Whether the board is no longer written: its session ended or
+    /// stopped (a stream described again gets a new session, with a new
+    /// receiver and board). Fetch a new reader from the new session.
     pub fn is_retired(&self) -> bool {
         self.0.is_retired()
+    }
+
+    pub(crate) fn retire(&self) {
+        self.0.retire();
     }
 }
 

@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use crate::am824::StatusReader;
 use crate::anchor::{
     Action, AnchorWriter, MediaAnchor, Reanchoring, ReceiveEvent, RestartKind, Retime, SourceKind,
 };
@@ -1257,6 +1258,8 @@ pub struct ReceiveSession {
     reader: RingReader,
     receiver: Arc<Mutex<Receiver>>,
     counts: CountsReader,
+    /// AM824 streams only: the AES3 signals' state.
+    status: Option<StatusReader>,
     running_late: Arc<AtomicU32>,
     settled: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
@@ -1914,6 +1917,7 @@ impl ReceiveSession {
         // guards only the old counters.
         let reader = receiver.reader();
         let counts = receiver.counts_reader();
+        let am824_status = receiver.status_reader();
         let receiver = Arc::new(Mutex::new(receiver));
 
         // Each leg's socket, opened and its group joined, with what it
@@ -2032,6 +2036,7 @@ impl ReceiveSession {
             let realtime = realtime.clone();
             let events = events.clone();
             let ended = ended.clone();
+            let retire = am824_status.clone();
             let failures = failures.clone();
             let last_packet = last_packet.clone();
             let receiver = receiver.clone();
@@ -2079,6 +2084,11 @@ impl ReceiveSession {
                                 }
                                 Action::End(reason) => {
                                     *recover(&ended) = Some(reason);
+                                    // Its AES3 state is no longer written:
+                                    // a new session has the stream's.
+                                    if let Some(status) = &retire {
+                                        status.retire();
+                                    }
                                     return true;
                                 }
                                 Action::Checked(sleeps) => writer.checked(sleeps),
@@ -2488,6 +2498,7 @@ impl ReceiveSession {
             reader,
             receiver,
             counts,
+            status: am824_status,
             running_late,
             settled,
             stop,
@@ -2612,6 +2623,16 @@ impl ReceiveSession {
     /// stay as they were).
     pub fn counts_reader(&self) -> CountsReader {
         self.counts.clone()
+    }
+
+    /// AM824 streams only: a reader of each AES3 signal's channel status
+    /// and mute state, for any thread, the card's included
+    /// ([`StatusReader::try_read`] never waits). `None` for another
+    /// encoding. Once the session has ended or stopped,
+    /// [`StatusReader::is_retired`] says so: a new session (for a stream
+    /// described again, say) has a reader of its own.
+    pub fn status_reader(&self) -> Option<StatusReader> {
+        self.status.clone()
     }
 
     /// The earliest and latest packets since last asked, in frames.
@@ -2807,6 +2828,9 @@ impl ReceiveSession {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
+        }
+        if let Some(status) = &self.status {
+            status.retire();
         }
     }
 }
