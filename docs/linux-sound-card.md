@@ -568,9 +568,37 @@ How it is made:
   frames at 48 kHz);
 - the cycle is forced (`node.force-quantum`) in the graph's frames, kept
   in step every 20 ms when the graph runs at another rate, as on `receive
-  --card`.
+  --card`;
+- each card's two nodes have a `node.group` of their own
+  (`paradiso-bridge-<pid>-<n>`), so no two cards share a driver.
 
-Under `--rate-mismatch match` (resampler-design §4.2, §5):
+When the bridge is off the card (its real-time thread stopped for a move,
+parked for a remake, attaching the card again, stopped by itself, or not
+started yet), nothing ticks. The card's thread then starts the cycles
+itself, from a timer of a cycle's period, once no tick has come for two
+cycles (`PwCard::fallback_cycles` counts them). So while its driving
+stream streams, the group (and any device PipeWire put under it, since
+this card's driver priority is the highest) is never without cycles for
+more than about three cycles, 15 ms, plus the card's thread's own
+lateness (it is not a real-time thread). Those cycles hand the programs
+recording silence (counted as missing input) and drop what programs play.
+The other way, stopping being the driver while the bridge is off, was not
+taken: a stream's driving is set when it connects, so it would mean making
+the node again, which disconnects its programs. The streams are absent
+only while the card's thread makes them again (a move, a remake, a
+resize), when their programs are disconnected anyway. **UNVERIFIED**:
+that `pw_stream_trigger_process` may be called from the card's thread and
+the bridge's real-time thread, in the moment one hands over to the other.
+
+When the card's thread does not answer within 5 s (making the card,
+making it again, resizing it), the card is given up: the thread is asked
+to stop, which takes down anything it made, and the card's trouble says
+why from then on; every later ask fails at once. `PwCard::new` that gives
+up (no answer, or PipeWire could not make the card) stops the thread the
+same way, so nothing of the card stays in PipeWire, and it waits up to 2 s
+for the thread to end before leaving it to end on its own.
+
+Under `--rate-mismatch match`:
 
 - the card offers every rate a stream is sent at; whether PipeWire takes
   one is probed after the move;
@@ -580,7 +608,10 @@ Under `--rate-mismatch match` (resampler-design §4.2, §5):
   asks again each pass until it answers (up to 2 s): its passes never
   wait. A program recording from or playing to the card is a running
   stream, so the survey refuses whenever the card is in use, unless
-  forced;
+  forced. Forced, what was running is told after the move
+  (`Told::SharedGraphOverridden`; `paradiso` says `--force-shared-rate:
+  PipeWire's graph was moved to 44100 Hz although other programs were
+  using it (mpv).`);
 - the move itself stops the bridge's real-time thread, makes the streams
   again at the new rate with `node.force-rate`, and starts it again: **every
   program recording from or playing to the card is disconnected**. A
@@ -595,7 +626,11 @@ Under `--rate-mismatch match` (resampler-design §4.2, §5):
   pass), not once a second. A force not taken asks for the card to be
   made again without it, which the bridge does with its real-time thread
   **parked** (it stops calling the card, keeps its sends and feeds, and
-  goes on after it: to them it is a stall). The card keeps the new rate,
+  goes on after it: to them it is a stall, as long as making the streams
+  again takes, up to 5 s, after which the card is given up; receivers of
+  the sends see that gap too). If the real-time thread cannot park within
+  200 ms (it is attaching the card again), the remake is asked again a
+  second later. The card keeps the new rate,
   and PipeWire converts between it and the graph: `The card moved from
   48000 Hz to 44100 Hz to match "Stage", but PipeWire's graph stayed at
   48000 Hz: PipeWire converts between them. The card was made again
@@ -607,7 +642,7 @@ Under `--rate-mismatch match` (resampler-design §4.2, §5):
   could not be moved (...)`; a survey that could not be made likewise.
 
 Taking a stream down (a move, a remake, a resize, the end) is done on the
-card's thread in this order: the 20 ms timer; then the real-time side's
+card's thread in this order: the two timers; then the real-time side's
 pointer to the driving stream is cleared and the thread waits until that
 side is out of any use of it; then each stream is disconnected, its
 listener dropped, and the stream dropped.
@@ -635,6 +670,19 @@ Bench steps owed (none run; each uses the real PipeWire graph):
   shows 44.1 kHz; with a program connected first, `SharedGraph` names it;
   with `default.clock.allowed-rates = [ 48000 ]`, `GraphStayed` after 2 to
   3 s, one remake, and the feed still heard.
+- **L3**, the probe's reading: the card made forced at 44.1 kHz under
+  `default.clock.allowed-rates = [ 48000 ]`, nothing else running.
+  `pw-top` shows the graph's real rate. **Pass**: the bridge tells
+  `GraphStayed` (graph 48000 Hz) within 3 s. **Fail**: it tells nothing,
+  or the graph rate it reads (`pw_time.rate` in the driving stream's
+  `process`) is 44100 while `pw-top` shows 48000: the reading is the
+  node's own rate, not the graph's, because the card writes no driver
+  clock, and the probe needs another source (the follower sink's
+  reading, or the driver's `clock.target_rate`) before match can be used.
+- **L4**, the bridge off the card: during a remake and during a reattach,
+  `pw-top` keeps showing cycles on the card's group, and a program playing
+  to both the card and a hardware sink does not stall for more than about
+  15 ms (`pw-top`'s ERR column does not climb); `fallback_cycles` counts.
 - **B4 on the host**: the remake while a send runs: the send's packets
   stall for the remake and go on (no withdrawal).
 

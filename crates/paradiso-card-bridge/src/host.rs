@@ -145,7 +145,7 @@ pub trait CardHost: Sized + Send + 'static {
     /// pass after start, before [`CardHost::news`], so it must return at
     /// once. For a card whose sound server did not take a move (a
     /// PipeWire node made with a forced rate the graph did not take, made
-    /// again without the force: resampler-design §5.4). By default no.
+    /// again without the force). By default no.
     fn remake_due(&mut self) -> bool {
         false
     }
@@ -247,6 +247,14 @@ pub enum CardNews {
     /// (counted in [`CardHost::remakes`]), and the server converts
     /// between them if their rates differ.
     NotStarted,
+    /// The card moved although other programs were using its sound server,
+    /// because the host was told to go ahead regardless (`paradiso`'s
+    /// `--force-shared-rate`): `programs` names what was running, as the
+    /// host's survey found it. Told after the move.
+    SharedGraphOverridden {
+        /// What was running, in the survey's words.
+        programs: Vec<String>,
+    },
 }
 
 /// Why [`CardHost::own`] could not take the card.

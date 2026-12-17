@@ -67,6 +67,10 @@ const NEWS_A_PASS: usize = 8;
 /// again (100 ms a try) or stalled.
 const PARK_WAIT_NS: i64 = 200_000_000;
 
+/// After a park that did not come (the real-time thread attaching the card
+/// again, say), how long before the next is asked.
+const PARK_AGAIN_NS: i64 = 1_000_000_000;
+
 /// How long the card may take to change its size, once started (kept in
 /// [`Shared::resize_wait_ns`], where a test that wants the time-out sets
 /// it shorter).
@@ -622,6 +626,7 @@ impl<H: CardHost> Owned<H> {
             card_trouble: None,
             engine: engine.clone(),
             packet_time_us: config.packet_time_us,
+            park_again_at: 0,
         };
         // Handed over once the thread is there, so that a thread that could
         // not start leaves it here, to be dropped after the real-time side.
@@ -1112,6 +1117,9 @@ struct MainThread<H: CardHost, N: Network = HostNet> {
     /// The sends' packet time, in µs ([`BridgeConfig::packet_time_us`]):
     /// kept when the card moves to another rate.
     packet_time_us: u32,
+    /// After a park that did not come, no other is asked before this local
+    /// time: the passes are not each held [`PARK_WAIT_NS`].
+    park_again_at: i64,
 }
 
 impl<H: CardHost, N: Network> MainThread<H, N>
@@ -1244,7 +1252,7 @@ where
         self.host.beat();
         let remakes = self.host.remakes();
         // A refusal is the card not running at the rate; any other error
-        // is said in its words (review M7).
+        // is said in its words.
         let moved = match self.host.set_rate(rate) {
             Ok(()) => Ok(format),
             Err(CardError::Refused(_)) => Err(MatchRefusal::NotOffered),
@@ -1281,9 +1289,16 @@ where
     /// with the real-time thread parked off the card meanwhile
     /// ([`CardHost::remake`]): stop using the card, make it again, go on.
     /// A thread that does not park within [`PARK_WAIT_NS`] (attaching the
-    /// card again, say) is let go, and the host asked again next pass.
+    /// card again, say) is let go, and the host asked again after
+    /// [`PARK_AGAIN_NS`]. Nothing is remade once the real-time thread has
+    /// stopped by itself: the host program, told
+    /// [`Event::Stopped`], drops the bridge and its
+    /// host.
     fn remake_if_due(&mut self) {
-        if self.shared.stopped().is_some() || !self.host.remake_due() {
+        if self.shared.stopped().is_some()
+            || local_now_ns() < self.park_again_at
+            || !self.host.remake_due()
+        {
             return;
         }
         let running = lock_engine(&self.engine)
@@ -1307,6 +1322,8 @@ where
             // An error is the host's to show (`trouble`).
             let _ = self.host.remake();
             self.host.beat();
+        } else {
+            self.park_again_at = local_now_ns() + PARK_AGAIN_NS;
         }
         self.shared.park.store(false, Ordering::SeqCst);
         // Gone on before the next park is asked, so that a stale "parked"
@@ -1813,6 +1830,7 @@ mod tests {
             card_trouble: None,
             engine: Arc::new(Mutex::new(None)),
             packet_time_us: 1000,
+            park_again_at: 0,
         };
         (thread, requests)
     }

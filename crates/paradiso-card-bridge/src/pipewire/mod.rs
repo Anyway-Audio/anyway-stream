@@ -3,9 +3,9 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! PipeWire, for the cards that live in its graph: the survey of the
-//! graph before a card moves it to its rate ([`evaluate`], [`judge`];
-//! resampler-design §5.2), and the probe of the move and the watch that
-//! follows it ([`MatchProbe`], [`NotDriving`]; §5.3 to §5.5).
+//! graph before a card moves it to its rate ([`evaluate`], [`judge`]),
+//! and the probe of the move and the watch that follows it
+//! ([`MatchProbe`], [`NotDriving`]).
 //!
 //! What is pure here (the rules, the readers' state machines, the probe)
 //! is built on every system, so that its tests run everywhere. What talks

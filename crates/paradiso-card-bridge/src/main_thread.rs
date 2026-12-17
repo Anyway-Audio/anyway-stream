@@ -427,6 +427,17 @@ pub enum Told {
         /// The card's rate, in Hz.
         rate: u32,
     },
+    /// The card moved to `rate` Hz although other programs were using its
+    /// sound server, as the host was told to
+    /// ([`CardNews::SharedGraphOverridden`](crate::CardNews::SharedGraphOverridden)):
+    /// `programs` names what was running.
+    #[non_exhaustive]
+    SharedGraphOverridden {
+        /// What was running, in the host's words.
+        programs: Vec<String>,
+        /// The card's rate, in Hz.
+        rate: u32,
+    },
     /// The card's sound server moved its graph off the card's rate
     /// ([`CardNews::MatchLost`](crate::CardNews::MatchLost)), to `graph`
     /// Hz: it converts. The card keeps its rate, `card` Hz.
@@ -1562,6 +1573,10 @@ impl<N: Network> Main<N> {
             CardNews::MatchLost { graph } => Told::MatchLost { graph, card },
             CardNews::MatchRegained => Told::MatchRegained { rate: card },
             CardNews::NotStarted => Told::NotStarted { rate: card },
+            CardNews::SharedGraphOverridden { programs } => Told::SharedGraphOverridden {
+                programs,
+                rate: card,
+            },
             CardNews::NotDriving => {
                 self.not_driving += 1;
                 Told::NotDriving

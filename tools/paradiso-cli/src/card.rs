@@ -1003,7 +1003,7 @@ mod pw {
         });
         let mut force = force;
         loop {
-            // Review M11: the last stream's reading is not the new one's.
+            // The last stream's reading is not the new one's.
             // Cleared here, on the node's thread, before the new stream is
             // made, so that its first reading is never wiped.
             graph_rate.store(0, Ordering::Relaxed);

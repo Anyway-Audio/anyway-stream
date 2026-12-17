@@ -12,7 +12,7 @@
 //! one), finds the stream `NAME` and puts it on inputs 1-2, and with
 //! `--send` sends outputs 1-2 as a stream of that name. Under `--match`
 //! the card moves to the first stream's rate if PipeWire allows it
-//! (resampler-design §4, §5), which makes its nodes again. Prints every
+//! which makes its nodes again. Prints every
 //! event the bridge tells, and once a second the card's rate, the moves,
 //! remakes and refusals and each feed's state. Stops after `--seconds`
 //! (60 by default). Linux with the crate's `pipewire` feature; it uses

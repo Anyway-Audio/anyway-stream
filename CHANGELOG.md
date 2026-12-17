@@ -231,7 +231,13 @@ test-support constructor `Silence::rate` takes it.
   card: `pipewire::MATCH_DISCONNECTS` is the start line's words), probes
   the force (2 s; 5 s to start) and is made again without it when it was
   not taken, and tells a match lost and regained and a card not driving
-  its graph. It shows no channel names yet, does not come back after
+  its graph, and what `force_shared_rate` went ahead over
+  (`CardNews::SharedGraphOverridden`, told as
+  `Told::SharedGraphOverridden`). While the bridge's real-time thread is
+  off the card it starts the cycles itself, so its group is never left
+  without; a card whose thread does not answer within 5 s is given up and
+  taken down, and `PwCard::new` that gives up leaves nothing in PipeWire.
+  It shows no channel names yet, does not come back after
   PipeWire restarts, and writes no driver clock. **Not run against
   PipeWire**: one test that makes nodes is ignored, and
   `examples/linux_bridge.rs` runs the bridge on it for the bench (see
@@ -252,7 +258,7 @@ test-support constructor `Silence::rate` takes it.
   going on with its sends and feeds. `MatchRefusal::Failed` (with
   `MatchRefusal::failed`): a `set_rate` that fails other than by refusing
   the rate, or a survey that could not be made, is refused in its own
-  words (review M7), said `the card could not be moved (...)`;
+  words, said `the card could not be moved (...)`;
   `CardError::Refused` still gives `NotOffered`. `CardNews::NotStarted`
   and `Told::NotStarted`: the card made with a forced rate did not start
   within 5 s and was made again without the force. The fake card's
@@ -262,7 +268,7 @@ test-support constructor `Silence::rate` takes it.
   remakes made while its real-time side was in use.
 - `paradiso receive --card` and `send --card`: the graph's rate is
   cleared on the card's own thread before a stream is made again, so the
-  new stream's first reading is never wiped (review M11).
+  new stream's first reading is never wiped.
 - `paradiso`: `CaptureSource::for_stream` reads a card into a stream at
   any rate and packet a stream is sent in (`new` stays 48 kHz, 1 ms).
 - `paradiso-audio`: `Input::open_at_rate`, and `choose_input_config` with

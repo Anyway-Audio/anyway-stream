@@ -90,6 +90,8 @@ struct State {
     survey_passes: u32,
     /// The pending answers left of the survey under way, if one is.
     survey_left: Option<u32>,
+    /// Times [`CardHost::may_move`] was asked, pending or not.
+    may_move_asked: u64,
     /// What [`CardHost::set_rate`] answers in place of a move
     /// ([`FakeCardHandle::fail_rates`]).
     fail_rates: Option<CardError>,
@@ -243,6 +245,7 @@ impl FakeCardHandle {
                 news: VecDeque::new(),
                 survey_passes: 0,
                 survey_left: None,
+                may_move_asked: 0,
                 fail_rates: None,
                 remake_due: false,
                 io_calls: 0,
@@ -405,6 +408,7 @@ impl CardHost for FakeHost {
     /// [`FakeCardHandle::survey_takes`] set (none by default).
     fn may_move(&mut self, rate: u32) -> Poll<Result<(), MatchRefusal>> {
         let mut state = self.shared.state();
+        state.may_move_asked += 1;
         let passes = state.survey_passes;
         let left = *state.survey_left.get_or_insert(passes);
         if left > 0 {
@@ -688,6 +692,12 @@ impl FakeCardHandle {
     /// none does (`None`, the default).
     pub fn connect_program(&self, name: Option<&str>) {
         self.state().program = name.map(str::to_owned);
+    }
+
+    /// Times the bridge asked whether the card may move
+    /// ([`CardHost::may_move`]), the pending answers counted.
+    pub fn may_move_asked(&self) -> u64 {
+        self.state().may_move_asked
     }
 
     /// Each rate the card's sound server was surveyed for, in order.

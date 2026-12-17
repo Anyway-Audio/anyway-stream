@@ -26,7 +26,7 @@ pub(crate) struct CardTiming {
     /// and how far behind it its outputs are read
     /// ([`CardIo::input_lead`](crate::line::CardIo::input_lead),
     /// [`CardIo::output_lag`](crate::line::CardIo::output_lag)): a cycle
-    /// and two packets each way (Linux sketch §2). A cycle hands programs
+    /// and two packets each way. A cycle hands programs
     /// recording frames `[c, c + cycle)` when it starts at frame `c`, up to
     /// a pass late, written by the pass before; programs playing hand over
     /// the same frames when the cycle ends, read a pass after.

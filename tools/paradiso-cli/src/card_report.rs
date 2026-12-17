@@ -147,6 +147,11 @@ pub fn told_words(told: &Told) -> String {
              was made again without the force, at {rate} Hz (a short gap).",
             paradiso_card_bridge::pipewire::START_DEADLINE_NS / 1_000_000_000
         ),
+        Told::SharedGraphOverridden { programs, rate, .. } => format!(
+            "--force-shared-rate: PipeWire's graph was moved to {rate} Hz although other \
+             programs were using it ({}).",
+            programs.join(", ")
+        ),
         Told::MatchLost { graph, .. } => format!(
             "match lost: PipeWire's graph moved to {graph} Hz (another program forced it); \
              PipeWire converts."
@@ -1596,6 +1601,14 @@ mod tests {
             "PipeWire did not start the card within 5 s, so the force was not taken; the card \
              was made again without the force, at 44100 Hz (a short gap)."
         );
+        assert_eq!(
+            told_words(&Told::shared_graph_overridden(
+                vec!["Firefox".into(), "pw-cat".into()],
+                44_100
+            )),
+            "--force-shared-rate: PipeWire's graph was moved to 44100 Hz although other \
+             programs were using it (Firefox, pw-cat)."
+        );
     }
 
     /// What a feed refused a match for `why` says (the stream at 44100 Hz,
@@ -1675,7 +1688,7 @@ mod tests {
         );
     }
 
-    /// Review M7: a move that failed says why, in the card's words.
+    /// A move that failed says why, in the card's words.
     #[test]
     fn a_match_that_failed_says_why_in_the_cards_words() {
         assert_eq!(

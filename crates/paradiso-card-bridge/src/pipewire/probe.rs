@@ -18,7 +18,7 @@ pub const MATCH_PROBE_NS: i64 = 2_000_000_000;
 pub const NOT_DRIVING_RUN: u32 = 50;
 
 /// How long a node made with the force has to start streaming before the
-/// force is taken as not taken (PM ruling on review I3): a forced node
+/// force is taken as not taken: a forced node
 /// that has not run must not move the graph later, with no survey.
 pub const START_DEADLINE_NS: i64 = 5_000_000_000;
 

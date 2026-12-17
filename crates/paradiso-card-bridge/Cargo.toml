@@ -18,9 +18,11 @@ targets = ["aarch64-apple-darwin", "x86_64-apple-darwin"]
 # Constructors of the values the bridge gives a host, for a host's tests.
 # Not covered by the crate's stability promise (see src/for_tests.rs).
 test-support = []
-# The PipeWire survey's reader (`pipewire::read`, `pipewire::judge`), on
-# Linux only: needs PipeWire's development files and libclang to build.
-# Everything else in `pipewire` builds without it.
+# On Linux only: the Linux bridge host (`pipewire::PwCard`, `PwIo`,
+# `MATCH_DISCONNECTS`) and the PipeWire survey's reader (`pipewire::read`,
+# `pipewire::judge`). Needs PipeWire 0.3.50 or later (its development
+# files) and libclang to build. The rest of `pipewire` (the survey's
+# rules, the probe) builds without it.
 pipewire = ["dep:pipewire"]
 
 [[test]]

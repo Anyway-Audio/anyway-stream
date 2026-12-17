@@ -8,11 +8,12 @@
 //! and tested everywhere; the host itself needs PipeWire.
 
 use std::collections::VecDeque;
-use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::task::Poll;
+use std::time::Duration;
 
 use super::probe::{MatchProbe, ProbeEvent};
-use crate::host::CardNews;
+use crate::host::{CardNews, OwnError};
 use crate::rules::MatchRefusal;
 
 /// What a survey of PipeWire judged ([`super::judge`]): yes, with what
@@ -37,7 +38,8 @@ pub(crate) struct SurveyAsk {
 impl SurveyAsk {
     /// Whether the card may move to `rate`, asked at local time `now`: the
     /// answer of the survey asked for that rate, once it has come (used
-    /// once); pending while it has not. A survey is started (`start`, which
+    /// once), yes with what `--force-shared-rate` overrode (empty when
+    /// nothing); pending while it has not. A survey is started (`start`, which
     /// gives where its answer will come) when none is under way for that
     /// rate, or the one under way is older than [`SURVEY_FRESH_NS`]. A
     /// survey that failed, or whose thread ended with no answer, refuses
@@ -47,7 +49,7 @@ impl SurveyAsk {
         rate: u32,
         now: i64,
         start: impl FnOnce() -> Receiver<Judged>,
-    ) -> Poll<Result<(), MatchRefusal>> {
+    ) -> Poll<Result<Vec<String>, MatchRefusal>> {
         let under_way = self
             .asked
             .as_ref()
@@ -66,7 +68,7 @@ impl SurveyAsk {
         };
         self.asked = None;
         Poll::Ready(match judged {
-            Ok(Ok(_overridden)) => Ok(()),
+            Ok(Ok(overridden)) => Ok(overridden),
             Ok(Err(why)) => Err(why),
             Err(words) => Err(MatchRefusal::failed(format!(
                 "PipeWire could not be surveyed: {words}"
@@ -75,8 +77,8 @@ impl SurveyAsk {
     }
 }
 
-/// The probe of the card made with a forced rate (§5.4) and the match
-/// that follows (§5.3), as the host's news ([`CardHost::news`](crate::CardHost::news))
+/// The probe of the card made with a forced rate and the match that
+/// follows, as the host's news ([`CardHost::news`](crate::CardHost::news))
 /// and remakes ([`CardHost::remake_due`](crate::CardHost::remake_due)).
 #[derive(Debug, Default)]
 pub(crate) struct HostWatch {
@@ -140,6 +142,15 @@ impl HostWatch {
         self.remake = None;
     }
 
+    /// The card moved although `programs` were using PipeWire, as
+    /// `--force-shared-rate` allows: told, when there were any.
+    pub(crate) fn overridden(&mut self, programs: Vec<String>) {
+        if !programs.is_empty() {
+            self.news
+                .push_back(CardNews::SharedGraphOverridden { programs });
+        }
+    }
+
     /// The card did not drive its graph for a run of cycles.
     pub(crate) fn not_driving(&mut self) {
         self.news.push_back(CardNews::NotDriving);
@@ -149,6 +160,57 @@ impl HostWatch {
     pub(crate) fn news(&mut self) -> Option<CardNews> {
         self.news.pop_front()
     }
+}
+
+/// Runs `judge` (the survey) on a thread of its own: where its answer
+/// will come. The caller never waits for it ([`SurveyAsk::poll`]). A
+/// thread that cannot be started drops the answer's sender, so the
+/// survey fails closed.
+pub(crate) fn survey_on_a_thread(
+    judge: impl FnOnce() -> Judged + Send + 'static,
+) -> Receiver<Judged> {
+    let (answer, answers) = mpsc::channel();
+    let _ = std::thread::Builder::new()
+        .name("paradiso-pw-survey".into())
+        .spawn(move || {
+            let _ = answer.send(judge());
+        });
+    answers
+}
+
+/// Why the card's thread could not make the card at first.
+#[derive(Debug)]
+pub(crate) enum Unmade {
+    /// PipeWire could not be reached.
+    NoServer,
+    /// It could not make the card, with why.
+    Failed(String),
+}
+
+/// The card's thread's first answer, waited for up to `wait`: the card,
+/// or why not. On every way of not getting it (a failure, no server, a
+/// time-out, a thread gone) `stop` is called first, so that the thread
+/// takes down anything it made, now or once it gets there, and nothing
+/// of a card that `own` gave up on stays in PipeWire.
+pub(crate) fn first_answer<T>(
+    made: &Receiver<Result<T, Unmade>>,
+    wait: Duration,
+    stop: impl FnOnce(),
+) -> Result<T, OwnError> {
+    let error = match made.recv_timeout(wait) {
+        Ok(Ok(made)) => return Ok(made),
+        Ok(Err(Unmade::NoServer)) => OwnError::Missing,
+        Ok(Err(Unmade::Failed(words))) => OwnError::Other(words),
+        Err(RecvTimeoutError::Timeout) => OwnError::Other(format!(
+            "PipeWire did not make the card within {} s",
+            wait.as_secs()
+        )),
+        Err(RecvTimeoutError::Disconnected) => {
+            OwnError::Other("the card's thread ended before it made the card".into())
+        }
+    };
+    stop();
+    Err(error)
 }
 
 #[cfg(test)]
@@ -175,7 +237,7 @@ mod tests {
         assert_eq!(ask.poll(96_000, 0, start), Poll::Pending);
         assert_eq!(ask.poll(96_000, S / 20, start), Poll::Pending);
         answer.send(Ok(Ok(Vec::new()))).unwrap();
-        assert_eq!(ask.poll(96_000, S / 10, start), Poll::Ready(Ok(())));
+        assert_eq!(ask.poll(96_000, S / 10, start), Poll::Ready(Ok(Vec::new())));
         assert_eq!(started.get(), 1);
         // Asked again: surveyed again.
         assert_eq!(ask.poll(96_000, S, start), Poll::Pending);
@@ -201,8 +263,11 @@ mod tests {
                 "PipeWire could not be surveyed: PipeWire did not answer within 2 s"
             )))
         );
-        // Overridden by the flag: yes.
-        assert_eq!(refuse(Ok(Ok(vec!["mpv".into()]))), Poll::Ready(Ok(())));
+        // Overridden by the flag: yes, with what it overrode.
+        assert_eq!(
+            refuse(Ok(Ok(vec!["mpv".into()]))),
+            Poll::Ready(Ok(vec!["mpv".to_string()]))
+        );
         // A survey whose thread ended with no answer.
         let mut ask = SurveyAsk::default();
         assert_eq!(ask.poll(44_100, 0, || mpsc::channel().1), Poll::Pending);
@@ -234,7 +299,7 @@ mod tests {
         // Within its time: used.
         assert_eq!(
             ask.poll(44_100, 1 + SURVEY_FRESH_NS, &mut start),
-            Poll::Ready(Ok(()))
+            Poll::Ready(Ok(Vec::new()))
         );
         // Too old: asked again.
         assert_eq!(ask.poll(48_000, 10, &mut start), Poll::Pending);
@@ -313,5 +378,84 @@ mod tests {
         watch.unforced();
         watch.see(9 * S, 0);
         assert!(!watch.remake_due());
+    }
+
+    /// The survey's thread answers later; asking never waits for it.
+    #[test]
+    fn a_slow_survey_on_its_thread_does_not_hold_the_asker() {
+        let mut ask = SurveyAsk::default();
+        let asked = std::time::Instant::now();
+        let slow = || {
+            std::thread::sleep(Duration::from_millis(300));
+            Ok(Ok(vec!["mpv".to_string()]))
+        };
+        assert_eq!(
+            ask.poll(44_100, 0, || survey_on_a_thread(slow)),
+            Poll::Pending
+        );
+        assert_eq!(ask.poll(44_100, 1, || unreachable!()), Poll::Pending);
+        assert!(asked.elapsed() < Duration::from_millis(150));
+        let answer = loop {
+            if let Poll::Ready(answer) = ask.poll(44_100, 2, || unreachable!()) {
+                break answer;
+            }
+            assert!(asked.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(answer, Ok(vec!["mpv".to_string()]));
+    }
+
+    /// `own` stops the card's thread on every way of failing, and not when
+    /// the card was made.
+    #[test]
+    fn the_cards_thread_is_stopped_whenever_the_card_is_not_had() {
+        let stops = std::cell::Cell::new(0);
+        let stop = || stops.set(stops.get() + 1);
+        let wait = Duration::from_millis(20);
+
+        let (made, answer) = mpsc::channel::<Result<u8, Unmade>>();
+        made.send(Ok(7)).unwrap();
+        assert_eq!(first_answer(&answer, wait, stop), Ok(7));
+        assert_eq!(stops.get(), 0);
+
+        made.send(Err(Unmade::Failed("no".into()))).unwrap();
+        assert_eq!(
+            first_answer(&answer, wait, stop),
+            Err(OwnError::Other("no".into()))
+        );
+        assert_eq!(stops.get(), 1);
+
+        made.send(Err(Unmade::NoServer)).unwrap();
+        assert_eq!(first_answer(&answer, wait, stop), Err(OwnError::Missing));
+        assert_eq!(stops.get(), 2);
+
+        // A time-out: nothing came.
+        assert!(matches!(
+            first_answer(&answer, wait, stop),
+            Err(OwnError::Other(_))
+        ));
+        assert_eq!(stops.get(), 3);
+
+        // The thread gone.
+        drop(made);
+        assert!(matches!(
+            first_answer(&answer, wait, stop),
+            Err(OwnError::Other(_))
+        ));
+        assert_eq!(stops.get(), 4);
+    }
+
+    #[test]
+    fn programs_overridden_are_news_and_none_is_not() {
+        let mut watch = HostWatch::default();
+        watch.overridden(Vec::new());
+        assert_eq!(watch.news(), None);
+        watch.overridden(vec!["mpv".into()]);
+        assert_eq!(
+            watch.news(),
+            Some(CardNews::SharedGraphOverridden {
+                programs: vec!["mpv".into()]
+            })
+        );
     }
 }
