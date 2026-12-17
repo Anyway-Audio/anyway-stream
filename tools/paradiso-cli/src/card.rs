@@ -15,6 +15,14 @@
 //! A cycle hands over a few packets' worth of audio: one packet's worth
 //! would leave a program no time to be late in. [`Feed`] is the sender's
 //! side of that hand-over.
+//!
+//! The card runs at the stream's rate. PipeWire's graph decides the rate
+//! it processes at: the card asks for the stream's (`node.rate`), and the
+//! graph takes it only if the rate is among the server's allowed rates
+//! (`default.clock.allowed-rates`, `[ 48000 ]` unless configured) and
+//! nothing else holds the graph at another. When the graph runs at
+//! another rate, PipeWire converts between it and the card; the card says
+//! so ([`GraphRate`]) and the command reports it.
 
 use paradiso::ring::RingReader;
 
@@ -163,6 +171,100 @@ impl Tap {
     }
 }
 
+/// How the card meets PipeWire's graph: at the card's own rate, or at
+/// another, with PipeWire converting between them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+// Only a running card is known to meet a graph, and not every build has one.
+#[cfg_attr(not(all(target_os = "linux", feature = "pipewire")), allow(dead_code))]
+pub enum GraphRate {
+    /// The graph's rate is not known yet (the card is not running).
+    Unknown,
+    /// The graph runs at the card's rate: nothing is converted between
+    /// the card and the stream.
+    Native,
+    /// The graph runs at `graph` Hz: PipeWire converts between it and the
+    /// card, and the card's cycle is forced to `quantum` of the graph's
+    /// frames, so that a cycle still lasts the card's cycle.
+    Converted { graph: u32, quantum: u32 },
+}
+
+impl GraphRate {
+    /// The plan for a card at `card_rate` whose cycle is `cycle_frames`
+    /// of its own frames, in a graph at `graph_rate` (0: not known).
+    #[cfg_attr(not(all(target_os = "linux", feature = "pipewire")), allow(dead_code))]
+    pub fn plan(card_rate: u32, cycle_frames: u32, graph_rate: u32) -> GraphRate {
+        match graph_rate {
+            0 => GraphRate::Unknown,
+            graph if graph == card_rate => GraphRate::Native,
+            graph => GraphRate::Converted {
+                graph,
+                quantum: (cycle_frames as u64 * graph as u64)
+                    .div_ceil(card_rate.max(1) as u64)
+                    .max(1) as u32,
+            },
+        }
+    }
+
+    /// Whether a cycle of `quantum` graph frames lasts exactly the card's
+    /// cycle: true unless converted at a ratio the cycle does not divide
+    /// (44.1 kHz against 48 kHz, say), where the card falls behind or
+    /// ahead of the stream by part of a frame a cycle, and a packet is
+    /// passed over or sent silent now and then.
+    pub fn exact(self, card_rate: u32, cycle_frames: u32) -> bool {
+        match self {
+            GraphRate::Converted { graph, quantum } => {
+                quantum as u64 * card_rate as u64 == cycle_frames as u64 * graph as u64
+            }
+            _ => true,
+        }
+    }
+
+    /// What the command says of it, once known: for a card at `card_rate`
+    /// whose cycle is `cycle_frames`.
+    pub fn words(self, card_rate: u32, cycle_frames: u32) -> Option<String> {
+        match self {
+            GraphRate::Unknown => None,
+            GraphRate::Native => Some(format!(
+                "PipeWire's graph runs at the card's {card_rate} Hz: nothing is resampled \
+                 between the card and the stream."
+            )),
+            GraphRate::Converted { graph, .. } => {
+                let mut words = format!(
+                    "PipeWire's graph runs at {graph} Hz, not the card's {card_rate} Hz: \
+                     PipeWire resamples between them. To run the card at its own rate, add \
+                     {card_rate} to default.clock.allowed-rates with nothing else playing, or \
+                     force it (pw-metadata -n settings 0 clock.force-rate {card_rate})."
+                );
+                if !self.exact(card_rate, cycle_frames) {
+                    words.push_str(
+                        " The card's cycle is not a whole number of the graph's frames, so a \
+                         packet is passed over or sent silent now and then.",
+                    );
+                }
+                Some(words)
+            }
+        }
+    }
+
+    /// The word for the status line.
+    pub fn short(self) -> &'static str {
+        match self {
+            GraphRate::Unknown => "graph rate not known yet",
+            GraphRate::Native => "native rate",
+            GraphRate::Converted { .. } => "resampled by PipeWire",
+        }
+    }
+}
+
+/// The card's cycle for a stream at `rate` in packets of `packet_frames`:
+/// the whole number of packets nearest `cycle_ms` (at least one), and its
+/// frames.
+pub fn cycle_for(rate: u32, packet_frames: u32, cycle_ms: u32) -> (u32, u32) {
+    let wanted = cycle_ms as f64 * rate as f64 / 1000.0;
+    let packets = ((wanted / packet_frames.max(1) as f64).round() as u32).max(1);
+    (packets, packets * packet_frames)
+}
+
 #[cfg(all(target_os = "linux", feature = "pipewire"))]
 pub use self::pw::{start, start_source, Card};
 
@@ -182,6 +284,10 @@ impl Card {
     pub fn start_cycle(&self) -> bool {
         false
     }
+
+    pub fn graph(&self) -> GraphRate {
+        GraphRate::Unknown
+    }
 }
 
 /// The recording card where there is no PipeWire: it cannot be started.
@@ -200,6 +306,10 @@ impl Source {
 
     pub fn empty(&self) -> u64 {
         0
+    }
+
+    pub fn graph(&self) -> GraphRate {
+        GraphRate::Unknown
     }
 }
 
@@ -226,16 +336,18 @@ pub fn start_source(
 
 #[cfg(all(target_os = "linux", feature = "pipewire"))]
 mod pw {
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
     use std::sync::{mpsc, Arc};
     use std::thread::JoinHandle;
+    use std::time::Duration;
 
     use paradiso::ring::{ring, RingWriter};
     use pipewire as pw;
     use pipewire::properties::properties;
     use pipewire::spa;
 
-    use super::{Feed, Tap};
+    use super::{Feed, GraphRate, Tap};
 
     /// Above any real sound card's, so this node is the one that starts
     /// the cycles of every graph it is part of.
@@ -246,6 +358,10 @@ mod pw {
     struct Node {
         stream: *mut pw::sys::pw_stream,
         streaming: Arc<AtomicBool>,
+        /// The graph's rate as the node last saw it (0 until it runs).
+        graph_rate: Arc<AtomicU32>,
+        rate: u32,
+        cycle: u32,
         stop: Option<pw::channel::Sender<()>>,
         thread: Option<JoinHandle<()>>,
     }
@@ -267,6 +383,15 @@ mod pw {
                 pw::sys::pw_stream_is_driving(self.stream)
                     && pw::sys::pw_stream_trigger_process(self.stream) >= 0
             }
+        }
+
+        /// How the card meets the graph, as far as is known.
+        fn graph(&self) -> GraphRate {
+            GraphRate::plan(
+                self.rate,
+                self.cycle,
+                self.graph_rate.load(Ordering::Relaxed),
+            )
         }
     }
 
@@ -293,6 +418,11 @@ mod pw {
         /// its next block.
         pub fn start_cycle(&self) -> bool {
             self.node.start_cycle()
+        }
+
+        /// How the card meets PipeWire's graph, as far as is known.
+        pub fn graph(&self) -> GraphRate {
+            self.node.graph()
         }
     }
 
@@ -323,6 +453,11 @@ mod pw {
         /// Cycles that ran with nothing new written for them.
         pub fn empty(&self) -> u64 {
             self.empty.load(Ordering::Relaxed)
+        }
+
+        /// How the card meets PipeWire's graph, as far as is known.
+        pub fn graph(&self) -> GraphRate {
+            self.node.graph()
         }
     }
 
@@ -400,6 +535,8 @@ mod pw {
         let (stop, stopped) = pw::channel::channel::<()>();
         let streaming = Arc::new(AtomicBool::new(false));
         let is_streaming = streaming.clone();
+        let graph_rate = Arc::new(AtomicU32::new(0));
+        let seen_rate = graph_rate.clone();
         let node_name = name.to_owned();
         let thread = std::thread::Builder::new()
             .name("paradiso-card".into())
@@ -411,6 +548,7 @@ mod pw {
                     cycle,
                     side,
                     is_streaming,
+                    seen_rate,
                     &ready,
                     stopped,
                 ) {
@@ -424,6 +562,9 @@ mod pw {
         Ok(Node {
             stream: stream as *mut pw::sys::pw_stream,
             streaming,
+            graph_rate,
+            rate,
+            cycle,
             stop: Some(stop),
             thread: Some(thread),
         })
@@ -437,6 +578,7 @@ mod pw {
         cycle: u32,
         mut side: Side,
         streaming: Arc<AtomicBool>,
+        graph_rate: Arc<AtomicU32>,
         ready: &mpsc::Sender<Result<usize, String>>,
         stopped: pw::channel::Receiver<()>,
     ) -> Result<(), pw::Error> {
@@ -457,6 +599,11 @@ mod pw {
             *pw::keys::NODE_DRIVER => "true",
             *pw::keys::PRIORITY_DRIVER => PRIORITY,
             *pw::keys::NODE_LATENCY => format!("{cycle}/{rate}"),
+            // Asked, not forced: the graph takes the card's rate only if
+            // the server allows it (see the module's notes).
+            "node.rate" => format!("1/{rate}"),
+            // In the graph's frames: right while the graph runs at the
+            // card's rate, and set again below if it runs at another.
             "node.force-quantum" => cycle.to_string(),
             *pw::keys::NODE_ALWAYS_PROCESS => "true",
         };
@@ -465,6 +612,7 @@ mod pw {
         // Runs on PipeWire's real-time thread: no locks, no memory asked for.
         let mut scratch: Vec<f32> = vec![0.0; 8192 * channels];
         let stride = 4 * channels;
+        let seen_rate = graph_rate.clone();
         let _listener = stream
             .add_local_listener_with_user_data(())
             .state_changed(move |_, _, _, state| {
@@ -472,6 +620,25 @@ mod pw {
                 streaming.store(running, Ordering::SeqCst);
             })
             .process(move |stream, _| {
+                // The graph's rate this cycle: a read of the stream's own
+                // copy of the graph's position, real-time safe.
+                let mut time = std::mem::MaybeUninit::<pw::sys::pw_time>::zeroed();
+                // SAFETY: the stream is the one this callback runs for, and
+                // the size given is the struct's own.
+                let read = unsafe {
+                    pw::sys::pw_stream_get_time_n(
+                        stream.as_raw_ptr(),
+                        time.as_mut_ptr(),
+                        std::mem::size_of::<pw::sys::pw_time>(),
+                    )
+                };
+                if read >= 0 {
+                    // SAFETY: zeroed, then filled by PipeWire.
+                    let rate = unsafe { time.assume_init() }.rate;
+                    if rate.num == 1 && rate.denom > 0 {
+                        seen_rate.store(rate.denom, Ordering::Relaxed);
+                    }
+                }
                 let Some(mut buffer) = stream.dequeue_buffer() else {
                     return;
                 };
@@ -564,6 +731,32 @@ mod pw {
         )?;
 
         let _ = ready.send(Ok(stream.as_raw_ptr() as usize));
+
+        // Once the graph's rate is known: if it is not the card's, the
+        // cycle forced must be counted in the graph's frames, so that a
+        // cycle still lasts as long as the packets it carries. Looked at
+        // every 20 ms, on this (not real-time) thread, and set once.
+        let raw = stream.as_raw_ptr();
+        let set = Cell::new(false);
+        let timer = mainloop.loop_().add_timer(move |_| {
+            if set.get() {
+                return;
+            }
+            let plan = GraphRate::plan(rate, cycle, graph_rate.load(Ordering::Relaxed));
+            if let GraphRate::Converted { quantum, .. } = plan {
+                let props = properties! { "node.force-quantum" => quantum.to_string() };
+                // SAFETY: the stream outlives the timer (dropped first, at
+                // the end of this function), and this runs on the loop's
+                // own thread, where the stream is used.
+                unsafe {
+                    pw::sys::pw_stream_update_properties(raw, props.dict().as_raw_ptr());
+                }
+            }
+            set.set(!matches!(plan, GraphRate::Unknown));
+        });
+        let tick = Duration::from_millis(20);
+        let _ = timer.update_timer(Some(tick), Some(tick));
+
         let _stop = stopped.attach(mainloop.loop_(), {
             let mainloop = mainloop.clone();
             move |()| mainloop.quit()
@@ -713,6 +906,116 @@ mod tests {
         let tail = sent.len() - 30 * BLOCK as usize;
         assert!(sent[tail..].windows(2).all(|pair| pair[1] == pair[0] + 1.0));
         assert_eq!(sent[tail..], clean[tail..]);
+    }
+
+    #[test]
+    fn a_card_in_a_graph_at_its_rate_is_native_and_at_another_is_converted() {
+        assert_eq!(GraphRate::plan(96_000, 480, 0), GraphRate::Unknown);
+        assert_eq!(GraphRate::plan(96_000, 480, 96_000), GraphRate::Native);
+        // The cycle forced in the graph's frames, lasting as long.
+        let converted = GraphRate::plan(96_000, 480, 48_000);
+        assert_eq!(
+            converted,
+            GraphRate::Converted {
+                graph: 48_000,
+                quantum: 240
+            }
+        );
+        assert!(converted.exact(96_000, 480));
+        let converted = GraphRate::plan(192_000, 960, 48_000);
+        assert_eq!(
+            converted,
+            GraphRate::Converted {
+                graph: 48_000,
+                quantum: 240
+            }
+        );
+        assert!(converted.exact(192_000, 960));
+        // 44.1 kHz in a 48 kHz graph: four 48-frame packets are 208.98
+        // graph frames, so not exact; rounded up.
+        let converted = GraphRate::plan(44_100, 192, 48_000);
+        assert_eq!(
+            converted,
+            GraphRate::Converted {
+                graph: 48_000,
+                quantum: 209
+            }
+        );
+        assert!(!converted.exact(44_100, 192));
+        assert!(GraphRate::Native.exact(44_100, 192));
+        // Never a cycle of nothing.
+        assert_eq!(
+            GraphRate::plan(192_000, 1, 44_100),
+            GraphRate::Converted {
+                graph: 44_100,
+                quantum: 1
+            }
+        );
+    }
+
+    #[test]
+    fn the_card_says_whether_it_runs_natively_and_how_to_make_it() {
+        assert_eq!(GraphRate::Unknown.words(96_000, 480), None);
+        let native = GraphRate::Native.words(96_000, 480).unwrap();
+        assert!(native.contains("nothing is resampled"), "{native}");
+        let converted = GraphRate::plan(96_000, 480, 48_000)
+            .words(96_000, 480)
+            .unwrap();
+        assert!(converted.contains("runs at 48000 Hz"), "{converted}");
+        assert!(converted.contains("PipeWire resamples"), "{converted}");
+        assert!(converted.contains("allowed-rates"), "{converted}");
+        assert!(!converted.contains("now and then"), "{converted}");
+        let inexact = GraphRate::plan(44_100, 192, 48_000)
+            .words(44_100, 192)
+            .unwrap();
+        assert!(inexact.contains("now and then"), "{inexact}");
+        assert_eq!(GraphRate::Native.short(), "native rate");
+        assert_eq!(
+            GraphRate::plan(96_000, 480, 48_000).short(),
+            "resampled by PipeWire"
+        );
+    }
+
+    #[test]
+    fn a_cycle_is_the_whole_number_of_packets_nearest_the_time_asked() {
+        // 48 kHz, 1 ms packets: as before, one packet a millisecond.
+        assert_eq!(cycle_for(48_000, 48, 5), (5, 240));
+        assert_eq!(cycle_for(96_000, 96, 5), (5, 480));
+        assert_eq!(cycle_for(192_000, 24, 5), (40, 960));
+        // 44.1 kHz's "1 ms" packet is 48 frames (1.088 ms): 5 ms is 4.6.
+        assert_eq!(cycle_for(44_100, 48, 5), (5, 240));
+        assert_eq!(cycle_for(44_100, 48, 1), (1, 48));
+        // 4 ms packets: never less than one.
+        assert_eq!(cycle_for(48_000, 192, 1), (1, 192));
+        assert_eq!(cycle_for(48_000, 192, 20), (5, 960));
+        // The longest: 20 ms at 192 kHz in 125 µs packets, within the
+        // card's 8,192 frames of room a cycle.
+        assert_eq!(cycle_for(192_000, 24, 20), (160, 3840));
+    }
+
+    /// A card at 96 kHz in the running PipeWire: it starts, and once it
+    /// runs it knows the graph's rate (native only if the server allows
+    /// 96 kHz). Not on the network: no packet is sent.
+    #[cfg(all(target_os = "linux", feature = "pipewire"))]
+    #[test]
+    #[ignore = "needs a running PipeWire, and makes a sound card in it for a second"]
+    fn a_card_at_96_khz_learns_the_graphs_rate() {
+        let (_, cycle) = cycle_for(96_000, 96, 5);
+        let card = start("Paradiso rate check", 2, 96_000, 96, cycle).unwrap();
+        let give_up = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while card.graph() == GraphRate::Unknown {
+            assert!(
+                std::time::Instant::now() < give_up,
+                "the graph's rate never came"
+            );
+            card.start_cycle();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        eprintln!(
+            "{:?}: {:?}",
+            card.graph(),
+            card.graph().words(96_000, cycle)
+        );
     }
 
     /// Writes one cycle for a recording card: frames numbered from

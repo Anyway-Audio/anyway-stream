@@ -46,9 +46,7 @@ use paradiso::receive_session::{
 };
 use paradiso::receiver::ReceiverStats;
 use paradiso::redescribe::DescriptionSource;
-use paradiso::send_session::{
-    self, PacketSource, SecondaryLeg, SendConfig, SendSession, Tone, FRAMES_PER_PACKET, SAMPLE_RATE,
-};
+use paradiso::send_session::{self, PacketSource, SecondaryLeg, SendConfig, SendSession, Tone};
 use paradiso::sleep::through_sleep_ns;
 use paradiso_audio as audio;
 
@@ -542,8 +540,7 @@ fn run(cli: Cli) -> Result<()> {
                 secondary_dest,
                 secondary_port,
             );
-            let tone_only = card.is_none() && !input && input_device.is_none();
-            let format = send_format(rate, &encoding, packet_time, channels, tone_only)?;
+            let format = send_format(rate, &encoding, packet_time, channels)?;
             let source = if let Some(name) = card {
                 Source::Card {
                     name,
@@ -1838,6 +1835,8 @@ fn receive(
         }
         None => None,
     };
+    // How the card meets PipeWire's graph, as last told.
+    let mut card_told = card::GraphRate::Unknown;
     // The frame, by the stream's clock, at which the card's next cycle
     // is due.
     let mut cycle_due: Option<i64> = None;
@@ -2035,7 +2034,20 @@ fn receive(
                 "silent".to_string()
             };
             let recording = match &card {
-                Some(card) => format!(" | card: {} cycles with nothing new", card.empty()),
+                Some(card) => {
+                    let graph = card.graph();
+                    if graph != card_told {
+                        if let Some(words) = graph.words(rate, cycle) {
+                            eprintln!("{words}");
+                        }
+                        card_told = graph;
+                    }
+                    format!(
+                        " | card: {} cycles with nothing new, {}",
+                        card.empty(),
+                        graph.short()
+                    )
+                }
                 None => String::new(),
             };
             let card = match &player {
@@ -2196,7 +2208,8 @@ enum Source {
     /// What programs play to a card this sender clocks (see [`card`]).
     Card {
         name: String,
-        /// The length of the card's cycle, in packets of one millisecond.
+        /// The length of the card's cycle asked for, in ms: a whole number
+        /// of packets as near it as fits ([`card::cycle_for`]).
         cycle_ms: u32,
     },
 }
@@ -2227,10 +2240,32 @@ fn input_pick(channels: u16, device_channels: usize) -> Vec<u16> {
         .collect()
 }
 
+/// What `send --input` says of the rate it captures at, for a stream at
+/// `stream_rate` from a device opened at `device_rate`.
+fn input_rate_line(device_rate: u32, stream_rate: u32) -> String {
+    if device_rate == stream_rate {
+        format!(
+            "The input runs at the stream's {stream_rate} Hz: nothing is converted, but the \
+             card's clock is not the network's, so its drift is steered out (the samples are \
+             not the card's own, bit for bit)."
+        )
+    } else {
+        format!(
+            "The input does not offer {stream_rate} Hz: it is captured at {device_rate} Hz and \
+             resampled to the stream's {stream_rate} Hz."
+        )
+    }
+}
+
 /// A card in the sound server that runs when the sender says so: one
 /// cycle, and so a few packets of audio, every few packets.
 struct CardSource {
     card: card::Card,
+    /// The card's rate and cycle, in frames, and how it meets PipeWire's
+    /// graph as last told.
+    rate: u32,
+    cycle: u32,
+    told: card::GraphRate,
     /// The length of a cycle, in packets.
     cycle_packets: u32,
     /// Packets still to go before the next cycle starts.
@@ -2267,14 +2302,14 @@ struct SendFormat {
 }
 
 /// The format `--rate`, `--encoding` and `--packet-time` ask for, checked
-/// as the session will check it, or why it is refused. A sound card input
-/// or `--card` is sent at 48 kHz in 1 ms packets only (`tone_only` false).
+/// as the session will check it, or why it is refused: the same for a
+/// tone, a sound card input and `--card`, each of which runs at the rate
+/// and packet asked.
 fn send_format(
     rate: u32,
     encoding: &str,
     packet_time_us: u32,
     channels: u16,
-    tone_only: bool,
 ) -> std::result::Result<SendFormat, String> {
     let encoding =
         Encoding::from_name(encoding).ok_or(format!("{encoding:?} is not L16 or L24"))?;
@@ -2286,13 +2321,6 @@ fn send_format(
     let frames = send_session::frames_for_packet_time(rate, packet_time_us).ok_or(format!(
         "--packet-time {packet_time_us}: the packet times sent are 125, 250, 333, 1000 and 4000 µs"
     ))?;
-    if !tone_only && (rate != send_session::SAMPLE_RATE || packet_time_us != 1000) {
-        return Err(format!(
-            "a sound card input or --card is sent at {} Hz in 1 ms packets only; \
-             {rate} Hz at {packet_time_us} µs can be sent as a tone only",
-            send_session::SAMPLE_RATE
-        ));
-    }
     send_session::check_format(rate, encoding, channels, frames).map_err(|e| e.to_string())?;
     Ok(SendFormat {
         rate,
@@ -2669,16 +2697,19 @@ fn send(
         )),
         Source::Input { device, delay_ms } => {
             // Printed as the device reports them, fatal or passing.
-            let input = audio::Input::open_reporting(device.as_deref(), |error| {
+            let input = audio::Input::open_at_rate(device.as_deref(), format.rate, |error| {
                 print_input_error(&mut std::io::stderr().lock(), error)
             })?;
             eprintln!("Capturing from {}", input.description);
-            let source = CaptureSource::new(
+            eprintln!("{}", input_rate_line(input.rate(), format.rate));
+            let source = CaptureSource::for_stream(
                 input.reader(),
                 input.channels(),
                 input.rate(),
                 &input_pick(channels, input.channels()),
                 delay_ms,
+                format.rate,
+                format.frames,
             )?;
             Feeding::Input(Box::new(InputSource {
                 _input: input,
@@ -2686,12 +2717,15 @@ fn send(
             }))
         }
         Source::Card { name, cycle_ms } => {
-            let (packet, cycle) = (FRAMES_PER_PACKET, FRAMES_PER_PACKET * cycle_ms);
-            let card = card::start(&name, channels as usize, SAMPLE_RATE, packet, cycle)?;
+            let (cycle_packets, cycle) = card::cycle_for(format.rate, format.frames, cycle_ms);
+            let card = card::start(&name, channels as usize, format.rate, format.frames, cycle)?;
             eprintln!("Programs can play to {}", card.description);
             Feeding::Card(CardSource {
                 card,
-                cycle_packets: cycle_ms,
+                rate: format.rate,
+                cycle,
+                told: card::GraphRate::Unknown,
+                cycle_packets,
                 cycle_due: 0,
                 peak: 0.0,
             })
@@ -2825,10 +2859,18 @@ fn send(
                 Feeding::Card(source) => {
                     let level = level(source.peak);
                     source.peak = 0.0;
+                    let graph = source.card.graph();
+                    if graph != source.told {
+                        if let Some(words) = graph.words(source.rate, source.cycle) {
+                            eprintln!("{words}");
+                        }
+                        source.told = graph;
+                    }
                     format!(
-                        " | card: {} packets without audio in time, {} passed over, peak {level}",
+                        " | card: {} packets without audio in time, {} passed over, peak {level}, {}",
                         source.card.feed.missed(),
-                        source.card.feed.skipped()
+                        source.card.feed.skipped(),
+                        graph.short()
                     )
                 }
                 Feeding::Tone(_) => String::new(),
@@ -4052,7 +4094,7 @@ mod tests {
 
     #[test]
     fn send_takes_the_rates_encodings_and_packet_times_it_sends() {
-        let format = |rate, encoding, us, channels| send_format(rate, encoding, us, channels, true);
+        let format = send_format;
         // The default, as before.
         assert_eq!(
             format(48_000, "L24", 1000, 2),
@@ -4083,14 +4125,6 @@ mod tests {
         assert!(format(48_000, "L24", 125, 81)
             .unwrap_err()
             .contains("1458 bytes"));
-        // A card or an input: 48 kHz, 1 ms only.
-        assert!(send_format(48_000, "L24", 1000, 2, false).is_ok());
-        let refused = send_format(96_000, "L24", 1000, 2, false).unwrap_err();
-        assert!(refused.contains("1 ms packets only"), "{refused}");
-        assert!(send_format(48_000, "L24", 125, 2, false).is_err());
-        // A rate never sent is said to be so, card or not.
-        let refused = send_format(32_000, "L24", 1000, 2, false).unwrap_err();
-        assert!(refused.contains("--rate 32000"), "{refused}");
         // The flags parse, and their defaults are the old stream's.
         let cli = Cli::try_parse_from([
             "paradiso",
@@ -4127,6 +4161,51 @@ mod tests {
             (48_000, "L24", 1000)
         );
         assert!(Cli::try_parse_from(["paradiso", "send", "--encoding", "L20"]).is_err());
+    }
+
+    #[test]
+    fn a_card_or_an_input_is_sent_at_every_rate_and_packet_time_a_tone_is() {
+        // One check for all three: what a tone takes, `--input` and
+        // `--card` take, and refuse what it refuses.
+        for rate in send_session::SEND_RATES {
+            for us in [125, 250, 333, 1000] {
+                let format = send_format(rate, "L24", us, 2).unwrap();
+                assert_eq!(format.rate, rate);
+                assert_eq!(
+                    Some(format.frames),
+                    send_session::frames_for_packet_time(rate, us)
+                );
+            }
+        }
+        // Parsed with --card and --input as with a tone.
+        for source in [&["--card"][..], &["--input"], &["--card", "Mine"]] {
+            let mut args = vec![
+                "paradiso",
+                "send",
+                "--rate",
+                "192000",
+                "--packet-time",
+                "125",
+            ];
+            args.extend_from_slice(source);
+            let Command::Send {
+                rate, packet_time, ..
+            } = Cli::try_parse_from(args).unwrap().command
+            else {
+                panic!("not send");
+            };
+            assert_eq!((rate, packet_time), (192_000, 125));
+        }
+    }
+
+    #[test]
+    fn an_input_says_whether_it_runs_at_the_streams_rate() {
+        let native = input_rate_line(96_000, 96_000);
+        assert!(native.contains("runs at the stream's 96000 Hz"), "{native}");
+        assert!(native.contains("drift is steered out"), "{native}");
+        let converted = input_rate_line(48_000, 96_000);
+        assert!(converted.contains("does not offer 96000 Hz"), "{converted}");
+        assert!(converted.contains("resampled"), "{converted}");
     }
 
     #[test]

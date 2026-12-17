@@ -142,3 +142,34 @@ fn a_capture_source_allocates_nothing_at_the_extremes() {
         assert_eq!(source.mismatched_packets(), 1);
     }
 }
+
+#[test]
+fn a_capture_source_for_a_stream_allocates_nothing_at_its_widest_packet() {
+    let model = ClockModel::fixed(0, 0);
+    // The fastest card taken feeding a 44.1 kHz stream in 4 ms packets
+    // (192 frames): the most card audio one packet reads (about 3,350
+    // frames, with the resampler's reach); and a 96 kHz card feeding a
+    // 96 kHz stream, where only the clocks' difference is steered out.
+    for (card, stream, packet) in [(768_000, 44_100, 192), (96_000, 96_000, 96)] {
+        let media = MediaClock {
+            sample_rate: stream,
+            offset: 0,
+        };
+        let (mut writer, reader) = capture::buffer(2, card, card as usize);
+        let block = vec![0.5f32; card as usize / 100 * 2];
+        writer.write(&block, 0);
+        let mut source =
+            CaptureSource::for_stream(reader, 2, card, &[0, 1], 0.0, stream, packet).unwrap();
+        let mut samples = vec![0f32; packet as usize * 2];
+        let frames: Vec<i64> = (0..100)
+            .map(|p| p * packet as i64)
+            .chain([stream as i64 * 10, 48, -1_000_000])
+            .collect();
+        let (allocations, frees) = counted(|| {
+            for &frame in &frames {
+                source.fill(frame, &model, &media, &mut samples);
+            }
+        });
+        assert_eq!((allocations, frees), (0, 0), "{card} -> {stream}");
+    }
+}

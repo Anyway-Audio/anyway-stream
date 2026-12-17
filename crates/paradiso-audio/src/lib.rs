@@ -1052,6 +1052,77 @@ fn captured_at(info: &InputCallbackInfo) -> i64 {
     local_now_ns() - behind
 }
 
+/// One configuration a device offers, as [`choose_input_config`] weighs
+/// it: its channels, its rates (`min_rate` to `max_rate`) and its sample
+/// type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Offered {
+    /// Channels.
+    pub channels: u16,
+    /// The lowest rate, in Hz.
+    pub min_rate: u32,
+    /// The highest rate, in Hz.
+    pub max_rate: u32,
+    /// The sample type.
+    pub format: SampleFormat,
+}
+
+impl Offered {
+    fn of(range: &cpal::SupportedStreamConfigRange) -> Offered {
+        Offered {
+            channels: range.channels(),
+            min_rate: range.min_sample_rate(),
+            max_rate: range.max_sample_rate(),
+            format: range.sample_format(),
+        }
+    }
+
+    fn of_default(config: &cpal::SupportedStreamConfig) -> Offered {
+        Offered {
+            channels: config.channels(),
+            min_rate: config.sample_rate(),
+            max_rate: config.sample_rate(),
+            format: config.sample_format(),
+        }
+    }
+}
+
+/// Which of the configurations a device `offered` to open it with so that
+/// it runs at `rate`, given its `default` (whose `min_rate` is its rate):
+/// none when its default already runs at `rate` (open that), or when none
+/// offered takes `rate` in a sample type an input is read in (float, or
+/// 16-, 24- or 32-bit integer): then the device is opened at its default
+/// and the stream converted from its rate. Of those that do, the one most
+/// like the default: its channel count first, then its sample type, then
+/// float samples, then the most channels.
+pub fn choose_input_config(default: &Offered, offered: &[Offered], rate: u32) -> Option<usize> {
+    if default.min_rate == rate {
+        return None;
+    }
+    let readable = |format: SampleFormat| {
+        matches!(
+            format,
+            SampleFormat::F32 | SampleFormat::I32 | SampleFormat::I24 | SampleFormat::I16
+        )
+    };
+    offered
+        .iter()
+        .enumerate()
+        .filter(|(_, o)| o.min_rate <= rate && rate <= o.max_rate && o.channels > 0)
+        .filter(|(_, o)| readable(o.format))
+        .max_by_key(|(index, o)| {
+            (
+                o.channels == default.channels,
+                o.format == default.format,
+                o.format == SampleFormat::F32,
+                o.channels,
+                // The first offered of equals.
+                usize::MAX - index,
+            )
+        })
+        .map(|(index, _)| index)
+}
+
 /// A sound device's input, every channel of it, captured into a buffer
 /// that senders read through [`Input::reader`] (see
 /// [`paradiso::capture::CaptureSource`], which picks the channels to
@@ -1095,6 +1166,33 @@ impl Input {
     where
         R: FnMut(&DeviceError) + Send + 'static,
     {
+        Input::open_with(part, None, report)
+    }
+
+    /// [`Input::open_reporting`], opening the device at `rate` when it
+    /// offers that rate (see [`choose_input_config`]): then a stream at
+    /// `rate` reads it with no rate conversion, only the two clocks'
+    /// difference steered out. When it does not offer it, or will not list
+    /// what it offers, it is opened at its default configuration, as
+    /// [`Input::open_reporting`] opens it; [`Input::rate`] says which.
+    ///
+    /// The device decides what "offers" means: on Linux the default device
+    /// is often PipeWire's (or PulseAudio's) ALSA plug-in, which offers
+    /// every rate and converts to its own graph's rate itself, so opening
+    /// it at `rate` moves the conversion into the sound server rather than
+    /// removing it. A hardware device (`hw:` ids) offers only what the card
+    /// runs at.
+    pub fn open_at_rate<R>(part: Option<&str>, rate: u32, report: R) -> Result<Input>
+    where
+        R: FnMut(&DeviceError) + Send + 'static,
+    {
+        Input::open_with(part, Some(rate), report)
+    }
+
+    fn open_with<R>(part: Option<&str>, rate: Option<u32>, report: R) -> Result<Input>
+    where
+        R: FnMut(&DeviceError) + Send + 'static,
+    {
         let host = cpal::default_host();
         let device = match part {
             Some(part) => find_device(host.input_devices()?, part, "input")?,
@@ -1102,7 +1200,21 @@ impl Input {
                 .default_input_device()
                 .ok_or("no default input device")?,
         };
-        let supported = device.default_input_config()?;
+        let default = device.default_input_config()?;
+        let supported = match rate {
+            Some(rate) if rate != default.sample_rate() => {
+                let ranges: Vec<cpal::SupportedStreamConfigRange> = device
+                    .supported_input_configs()
+                    .map(|configs| configs.collect())
+                    .unwrap_or_default();
+                let offered: Vec<Offered> = ranges.iter().map(Offered::of).collect();
+                match choose_input_config(&Offered::of_default(&default), &offered, rate) {
+                    Some(index) => ranges[index].with_sample_rate(rate),
+                    None => default,
+                }
+            }
+            _ => default,
+        };
         let format = supported.sample_format();
         let config = stream_config(supported);
         let channels = config.channels as usize;
@@ -1164,6 +1276,62 @@ impl Input {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn offered(channels: u16, min_rate: u32, max_rate: u32, format: SampleFormat) -> Offered {
+        Offered {
+            channels,
+            min_rate,
+            max_rate,
+            format,
+        }
+    }
+
+    #[test]
+    fn an_input_is_opened_at_the_streams_rate_when_the_device_offers_it() {
+        let default = offered(2, 48_000, 48_000, SampleFormat::I32);
+        let offered = [
+            offered(2, 44_100, 48_000, SampleFormat::I32),
+            offered(8, 44_100, 192_000, SampleFormat::I32),
+            offered(2, 44_100, 192_000, SampleFormat::I16),
+            offered(2, 44_100, 192_000, SampleFormat::I32),
+            offered(2, 8_000, 384_000, SampleFormat::U8),
+        ];
+        // At the default's rate: the default, nothing chosen.
+        assert_eq!(choose_input_config(&default, &offered, 48_000), None);
+        // The default's channels and type, at the rate.
+        assert_eq!(choose_input_config(&default, &offered, 96_000), Some(3));
+        assert_eq!(choose_input_config(&default, &offered, 44_100), Some(0));
+        // Not offered in a type an input is read in: none, so the default
+        // (converted from its rate).
+        assert_eq!(choose_input_config(&default, &offered, 384_000), None);
+        // Not offered at all.
+        assert_eq!(choose_input_config(&default, &offered[..1], 96_000), None);
+        assert_eq!(choose_input_config(&default, &[], 96_000), None);
+    }
+
+    #[test]
+    fn of_configurations_at_the_rate_the_one_most_like_the_default_is_chosen() {
+        let default = offered(2, 44_100, 44_100, SampleFormat::F32);
+        // Only other channel counts: the most channels, float first.
+        let wide = [
+            offered(4, 8_000, 192_000, SampleFormat::I16),
+            offered(8, 8_000, 192_000, SampleFormat::I16),
+            offered(1, 8_000, 192_000, SampleFormat::F32),
+        ];
+        assert_eq!(choose_input_config(&default, &wide, 96_000), Some(2));
+        // The default's channels in another type beat other channels in its own.
+        let mixed = [
+            offered(8, 8_000, 192_000, SampleFormat::F32),
+            offered(2, 8_000, 192_000, SampleFormat::I24),
+        ];
+        assert_eq!(choose_input_config(&default, &mixed, 192_000), Some(1));
+        // Of equals, the first.
+        let same = [
+            offered(2, 8_000, 192_000, SampleFormat::F32),
+            offered(2, 8_000, 192_000, SampleFormat::F32),
+        ];
+        assert_eq!(choose_input_config(&default, &same, 88_200), Some(0));
+    }
 
     #[test]
     fn a_resync_says_what_the_callback_and_the_clock_did() {
