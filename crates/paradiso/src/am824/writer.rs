@@ -82,7 +82,7 @@ impl Am824Writer {
             for channel in 0..channels {
                 let at = frame * channels + channel;
                 let data = l24(samples[at]);
-                let first = channel % 2 == 0;
+                let first = channel.is_multiple_of(2);
                 let c = self.status[channel / 2].bit(phase);
                 let p = parity_bit(data, false, false, c);
                 let word = u32::from(first && phase == 0) << 29
@@ -213,7 +213,7 @@ mod tests {
             let ws = words(&out);
             assert!(ws[0].frame_start, "first word of the packet");
             for (i, s) in ws.iter().enumerate() {
-                assert_eq!(s.frame_start, i % 2 == 0, "word {i}");
+                assert_eq!(s.frame_start, i.is_multiple_of(2), "word {i}");
             }
         }
     }
