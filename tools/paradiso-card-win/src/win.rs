@@ -18,14 +18,15 @@ use std::time::{Duration, Instant};
 use windows::core::w;
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_IO_INCOMPLETE, ERROR_IO_PENDING, GENERIC_READ,
-    GENERIC_WRITE, HANDLE,
+    GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows::Win32::System::Memory::{
-    VirtualAlloc, VirtualFree, VirtualProtect, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE,
-    PAGE_PROTECTION_FLAGS, PAGE_READONLY, PAGE_READWRITE,
+    CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, VirtualAlloc, VirtualFree, VirtualProtect,
+    FILE_MAP_ALL_ACCESS, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_PROTECTION_FLAGS,
+    PAGE_READONLY, PAGE_READWRITE,
 };
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Threading::{
@@ -858,7 +859,7 @@ fn ioctl_fuzzer(seed: u64, stop: &AtomicBool) -> Tally {
             continue;
         };
         let wait = Some(Duration::from_millis(20));
-        match rng.below(12) {
+        match rng.below(13) {
             0 => {
                 // QUERY: right only with no input and exactly the struct.
                 let in_len = if rng.below(2) == 0 {
@@ -1235,6 +1236,124 @@ fn ioctl_fuzzer(seed: u64, stop: &AtomicBool) -> Tally {
                 drop(ov);
                 drop(pages);
                 drop(c3);
+            }
+            12 => {
+                // A section view as the region: backed by the paging file
+                // or by a file, unmapped while the ATTACH may hold it (the
+                // I/O manager's lock keeps the pages; the driver must not
+                // care), then cancelled. Never a success.
+                let file_backed = rng.below(2) == 0;
+                let case = if file_backed {
+                    "ATTACH file-backed view"
+                } else {
+                    "ATTACH pagefile-backed view"
+                };
+                let Ok(c5) = Card::open() else {
+                    continue;
+                };
+                let path =
+                    std::env::temp_dir().join(format!("paradiso-fuzz-{}.bin", std::process::id()));
+                let file = if file_backed {
+                    match std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .create(true)
+                        .truncate(true)
+                        .open(&path)
+                    {
+                        Ok(f) => Some(f),
+                        Err(_) => continue,
+                    }
+                } else {
+                    None
+                };
+                let source = match &file {
+                    Some(f) => {
+                        use std::os::windows::io::AsRawHandle;
+                        HANDLE(f.as_raw_handle())
+                    }
+                    None => INVALID_HANDLE_VALUE,
+                };
+                // SAFETY: a valid file handle or INVALID_HANDLE_VALUE (paging
+                // file); unnamed; the mapping is REGION_BYTES (it grows the file).
+                let Ok(mapping) = (unsafe {
+                    CreateFileMappingW(
+                        source,
+                        None,
+                        PAGE_READWRITE,
+                        0,
+                        REGION_BYTES as u32,
+                        windows::core::PCWSTR::null(),
+                    )
+                }) else {
+                    continue;
+                };
+                let mapping = Owned(mapping);
+                // SAFETY: the mapping just made, REGION_BYTES from offset 0.
+                let view =
+                    unsafe { MapViewOfFile(mapping.0, FILE_MAP_ALL_ACCESS, 0, 0, REGION_BYTES) };
+                if view.Value.is_null() {
+                    continue;
+                }
+                // SAFETY: no security attributes, unnamed.
+                let Ok(event) = (unsafe { CreateEventW(None, true, false, None) }) else {
+                    // SAFETY: the view mapped above.
+                    let _ = unsafe { UnmapViewOfFile(view) };
+                    continue;
+                };
+                let event = Owned(event);
+                let mut ov = Box::new(OVERLAPPED {
+                    hEvent: event.0,
+                    ..Default::default()
+                });
+                let input = AttachIn {
+                    abi: abi::ABI,
+                    flags: 0,
+                };
+                // SAFETY: input is copied (buffered); the OVERLAPPED lives
+                // until the request has ended below; the view's pages are
+                // locked by the I/O manager while the request is pending.
+                let r = unsafe {
+                    DeviceIoControl(
+                        c5.handle(),
+                        abi::IOCTL_ATTACH,
+                        Some((&input as *const AttachIn).cast()),
+                        abi::ATTACH_IN_BYTES as u32,
+                        Some(view.Value),
+                        REGION_BYTES as u32,
+                        None,
+                        Some(&mut *ov),
+                    )
+                };
+                let sent = match r {
+                    Ok(()) => ERROR_SUCCESS,
+                    Err(e) => win32(&e),
+                };
+                // SAFETY: the view mapped above; unmapped once.
+                let _ = unsafe { UnmapViewOfFile(view) };
+                let mut bytes = 0u32;
+                let s = if sent == ERROR_IO_PENDING.0 {
+                    std::thread::sleep(Duration::from_millis(rng.below(20)));
+                    // SAFETY: the request sent above on this handle.
+                    let _ = unsafe { CancelIoEx(c5.handle(), Some(&*ov)) };
+                    match unsafe { GetOverlappedResult(c5.handle(), &*ov, &mut bytes, true) } {
+                        Ok(()) => ERROR_SUCCESS,
+                        Err(e) => win32(&e),
+                    }
+                } else {
+                    sent
+                };
+                tally.add(case, s);
+                if s == ERROR_SUCCESS {
+                    tally.wrong.push(format!("{case}: success"));
+                }
+                drop(ov);
+                drop(c5);
+                drop(mapping);
+                drop(file);
+                if file_backed {
+                    let _ = std::fs::remove_file(&path);
+                }
             }
             _ => {
                 // A second owner while one may be attached: well-formed,
