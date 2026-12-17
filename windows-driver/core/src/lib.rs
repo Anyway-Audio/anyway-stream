@@ -140,7 +140,10 @@ pub unsafe extern "C" fn pk_qpc_at(t: *const CardTime, frame: i64) -> i64 {
     (t.host_ticks as i64).saturating_add(ceil_i64(frames * t.ticks_per_frame))
 }
 
-/// Writes a fresh header into the attached region and fills in `view`.
+/// Writes a fresh header into the attached region and fills in `view`,
+/// but not the region's mark: an owner's open still refuses the region
+/// (`NotACard`) until `pk_attach_publish`, which the driver calls only once
+/// the ATTACH is kept. A refused ATTACH therefore never looks like a card.
 /// Returns 0, or 1 (length), 2 (alignment), 3 (channels), 4 (timing).
 ///
 /// # Safety
@@ -157,7 +160,7 @@ pub unsafe extern "C" fn pk_attach_init(
     let (Some(init), false) = (init.as_ref(), view.is_null()) else {
         return 1;
     };
-    match KernelView::init(base, len, init) {
+    match KernelView::init_unpublished(base, len, init) {
         Ok(v) => {
             ptr::write(view, v);
             0
@@ -166,6 +169,19 @@ pub unsafe extern "C" fn pk_attach_init(
         Err(InitError::Alignment) => 2,
         Err(InitError::Channels) => 3,
         Err(InitError::Timing) => 4,
+    }
+}
+
+/// Stores the region's mark (release): the owner's open now sees the
+/// header `pk_attach_init` wrote.
+///
+/// # Safety
+/// `view` is null or a view `pk_attach_init` filled in, whose region is
+/// still mapped.
+#[no_mangle]
+pub unsafe extern "C" fn pk_attach_publish(view: *const KernelView) {
+    if let Some(v) = view.as_ref() {
+        v.publish();
     }
 }
 

@@ -36,6 +36,12 @@ fn attach(b: &Buf, inputs: u32, outputs: u32) -> (Box<KernelView>, Region) {
         unsafe { pk_attach_init(view.as_mut_ptr(), b.0, REGION_BYTES, &init) },
         0
     );
+    // Not a card until published: what a refused ATTACH leaves.
+    assert_eq!(
+        unsafe { Region::open_with_clock(b.0, HOST_CLOCK_QPC) }.err(),
+        Some(paradiso_card_layout::OpenError::NotACard)
+    );
+    unsafe { pk_attach_publish(view.as_ptr()) };
     let owner = unsafe { Region::open_with_clock(b.0, HOST_CLOCK_QPC) }.unwrap();
     (Box::new(unsafe { view.assume_init() }), owner)
 }

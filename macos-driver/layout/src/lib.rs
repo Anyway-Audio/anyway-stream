@@ -12,9 +12,11 @@
 
 #![cfg_attr(not(any(feature = "std", test)), no_std)]
 
-// With `std` the clock's floor and sqrt are std's; libm stays a dependency
-// so that both builds resolve the same crates.
-#[cfg(feature = "std")]
+// With `std` the clock's floor and sqrt are std's; without it they are
+// libm's, behind the `libm` feature.
+#[cfg(not(any(feature = "std", feature = "libm")))]
+compile_error!("paradiso-card-layout needs the `std` feature or, without it, `libm`");
+#[cfg(all(feature = "std", feature = "libm"))]
 use libm as _;
 
 mod clock;

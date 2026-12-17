@@ -50,7 +50,23 @@ impl KernelView {
     /// `ptr` must point to `len` bytes of writable memory that stays mapped
     /// for as long as the returned view is used.
     pub unsafe fn init(ptr: *mut u8, len: usize, init: &Init) -> Result<KernelView, InitError> {
-        Region::init_with(ptr, len, init)?;
+        let v = KernelView::init_unpublished(ptr, len, init)?;
+        v.publish();
+        Ok(v)
+    }
+
+    /// As [`KernelView::init`] but without the mark
+    /// ([`Region::init_unpublished`]): an owner's [`Region::open`] refuses
+    /// the region until [`KernelView::publish`].
+    ///
+    /// # Safety
+    /// As [`KernelView::init`].
+    pub unsafe fn init_unpublished(
+        ptr: *mut u8,
+        len: usize,
+        init: &Init,
+    ) -> Result<KernelView, InitError> {
+        Region::init_unpublished(ptr, len, init)?;
         Ok(KernelView {
             base: ptr,
             gen: 2,
@@ -62,6 +78,11 @@ impl KernelView {
             timing_epoch: 0,
             _reserved: 0,
         })
+    }
+
+    /// Stores the region's mark ([`Region::publish`]).
+    pub fn publish(&self) {
+        self.region().publish();
     }
 
     fn region(&self) -> Region {
@@ -184,6 +205,21 @@ mod tests {
 
     fn word(b: &Buf, offset: usize) -> &AtomicU64 {
         unsafe { &*(b.0.add(offset) as *const AtomicU64) }
+    }
+
+    #[test]
+    fn an_unpublished_region_is_not_a_card_until_published() {
+        let b = Buf::new();
+        let k = unsafe { KernelView::init_unpublished(b.0, REGION_BYTES, &init(2, 2)) }.unwrap();
+        // A refused ATTACH stops here: the owner must see no card.
+        assert_eq!(
+            unsafe { Region::open_with_clock(b.0, HOST_CLOCK_QPC) }.err(),
+            Some(crate::OpenError::NotACard)
+        );
+        k.publish();
+        let owner = unsafe { Region::open_with_clock(b.0, HOST_CLOCK_QPC) }.unwrap();
+        assert_eq!(owner.channels(), Some((2, 2)));
+        assert_eq!(owner.instance(), 5);
     }
 
     #[test]

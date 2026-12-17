@@ -20,7 +20,7 @@ crate-type = ["staticlib"]
 path = "src/lib.rs"
 
 [dependencies]
-paradiso-card-layout = { path = "../../macos-driver/layout", default-features = false }
+paradiso-card-layout = { path = "../../macos-driver/layout", default-features = false, features = ["libm"] }
 
 [profile.dev]
 panic = "abort"

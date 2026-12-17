@@ -279,6 +279,26 @@ impl Region {
     /// `ptr` must point to `len` bytes of writable memory that stays mapped
     /// for as long as the returned value or any copy of it is used.
     pub unsafe fn init_with(ptr: *mut u8, len: usize, init: &Init) -> Result<Region, InitError> {
+        let r = Region::init_unpublished(ptr, len, init)?;
+        r.publish();
+        Ok(r)
+    }
+
+    /// [`Region::init_with`] without its last store: the header is written
+    /// but the mark stays 0, so [`Region::open`] still refuses the memory
+    /// (`NotACard`) until [`Region::publish`]. A writer that may still
+    /// refuse the region after writing it (the Windows driver's ATTACH,
+    /// which decides its claim after the header is written) publishes only
+    /// once the region is really in use, so a refused owner never sees a
+    /// card.
+    ///
+    /// # Safety
+    /// As [`Region::init_with`].
+    pub unsafe fn init_unpublished(
+        ptr: *mut u8,
+        len: usize,
+        init: &Init,
+    ) -> Result<Region, InitError> {
         if len != REGION_BYTES {
             return Err(InitError::Length);
         }
@@ -317,8 +337,13 @@ impl Region {
         h.late_ticks.store(0, Ordering::Relaxed);
         r.clear_clock();
         r.clear_rings();
-        h.mark.store(MARK, Ordering::Release);
         Ok(r)
+    }
+
+    /// Stores the mark (release): every store [`Region::init_unpublished`]
+    /// made is visible to an owner whose [`Region::open`] sees it.
+    pub fn publish(&self) {
+        self.header().mark.store(MARK, Ordering::Release);
     }
 
     /// Checks the mark, version and geometry of memory that `init` filled
@@ -629,6 +654,19 @@ mod v2_tests {
             flags: FLAG_KERNEL_CLAIM,
             owner: 1234,
         }
+    }
+
+    #[test]
+    fn init_unpublished_writes_everything_but_the_mark() {
+        let b = Buf::new();
+        let r = unsafe { Region::init_unpublished(b.0, REGION_BYTES, &qpc_init()) }.unwrap();
+        assert_eq!(
+            unsafe { Region::open(b.0) }.err(),
+            Some(OpenError::NotACard)
+        );
+        r.publish();
+        let o = unsafe { Region::open(b.0) }.unwrap();
+        assert_eq!(o.channels(), Some((8, 16)));
     }
 
     #[test]

@@ -283,7 +283,7 @@ fn correction(error: f64) -> f64 {
 fn floor(x: f64) -> f64 {
     x.floor()
 }
-#[cfg(not(feature = "std"))]
+#[cfg(all(not(feature = "std"), feature = "libm"))]
 fn floor(x: f64) -> f64 {
     libm::floor(x)
 }
@@ -294,7 +294,7 @@ fn floor(x: f64) -> f64 {
 fn sqrt(x: f64) -> f64 {
     x.sqrt()
 }
-#[cfg(not(feature = "std"))]
+#[cfg(all(not(feature = "std"), feature = "libm"))]
 fn sqrt(x: f64) -> f64 {
     libm::sqrt(x)
 }

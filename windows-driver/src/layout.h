@@ -183,7 +183,13 @@ PK_STATIC_ASSERT(FIELD_OFFSET(PK_REGION_HEADER, Flags) == PK_OFF_FLAGS, "Flags")
 PK_STATIC_ASSERT(FIELD_OFFSET(PK_REGION_HEADER, LateTicks) == PK_OFF_LATE_TICKS, "LateTicks");
 PK_STATIC_ASSERT(FIELD_OFFSET(PK_INIT, Instance) == 8, "PK_INIT.Instance");
 PK_STATIC_ASSERT(FIELD_OFFSET(PK_INIT, TicksPerSecond) == 24, "PK_INIT.TicksPerSecond");
+PK_STATIC_ASSERT(FIELD_OFFSET(PK_INIT, HostClock) == 16, "PK_INIT.HostClock");
+PK_STATIC_ASSERT(FIELD_OFFSET(PK_INIT, InputLead) == 20, "PK_INIT.InputLead");
+PK_STATIC_ASSERT(FIELD_OFFSET(PK_INIT, OutputLag) == 32, "PK_INIT.OutputLag");
+PK_STATIC_ASSERT(FIELD_OFFSET(PK_INIT, Flags) == 36, "PK_INIT.Flags");
 PK_STATIC_ASSERT(FIELD_OFFSET(PK_INIT, Owner) == 40, "PK_INIT.Owner");
+PK_STATIC_ASSERT(FIELD_OFFSET(PK_CARD_TIME, Frame) == 8, "PK_CARD_TIME.Frame");
+PK_STATIC_ASSERT(FIELD_OFFSET(PK_CARD_TIME, TicksPerFrame) == 16, "PK_CARD_TIME.TicksPerFrame");
 PK_STATIC_ASSERT(PK_OFF_INPUT_RING == PK_OFF_OUTPUT_RING + PK_RING_BYTES, "rings");
 PK_STATIC_ASSERT(PK_REGION_BYTES == PK_HEADER_BYTES + 2 * PK_RING_BYTES, "region");
 
@@ -199,7 +205,10 @@ void pk_clock_advance(PPK_CLOCK Clock, ULONGLONG Now, const PK_VIEW *View,
                       ULONGLONG TicksPerSecond, PPK_CARD_TIME Out);
 LONGLONG pk_frame_at(const PK_CARD_TIME *Time, ULONGLONG Qpc);
 LONGLONG pk_qpc_at(const PK_CARD_TIME *Time, LONGLONG Frame);
+// Writes the header but not the mark; pk_attach_publish stores the mark
+// once the ATTACH is kept, so a refused ATTACH never looks like a card.
 int pk_attach_init(PPK_VIEW View, PUCHAR Base, SIZE_T Length, const PK_INIT *Init);
+void pk_attach_publish(const PK_VIEW *View);
 void pk_publish_card_time(PPK_VIEW View, const PK_CARD_TIME *Time);
 void pk_publish_status(const PK_VIEW *View, ULONGLONG LateTicks, ULONGLONG Owner);
 void pk_publish_timing(PPK_VIEW View, ULONG InputLead, ULONG OutputLag);

@@ -225,7 +225,8 @@ jobs:
   # golden clock trace that holds the two builds to the same numbers, the
   # no_std build for the Windows target, the core's tests (including its
   # check of windows-driver/src/layout.h) and its check that the release
-  # build has no panic path left.
+  # build has no panic path left, here and in the msvc object the driver
+  # links (binutils reads COFF).
   card-core:
     name: Card layout and the Windows card's core
     runs-on: ubuntu-latest
@@ -246,15 +247,15 @@ jobs:
         run: cargo test -p paradiso-card-layout
       - name: Layout tests, without std
         working-directory: macos-driver
-        run: cargo test -p paradiso-card-layout --no-default-features
+        run: cargo test -p paradiso-card-layout --no-default-features --features libm
       - name: Layout lints, with and without std
         working-directory: macos-driver
         run: |
           cargo clippy -p paradiso-card-layout --all-targets -- -D warnings
-          cargo clippy -p paradiso-card-layout --all-targets --no-default-features -- -D warnings
+          cargo clippy -p paradiso-card-layout --all-targets --no-default-features --features libm -- -D warnings
       - name: Layout builds without std for Windows
         working-directory: macos-driver
-        run: cargo build -p paradiso-card-layout --no-default-features --target x86_64-pc-windows-msvc
+        run: cargo build -p paradiso-card-layout --no-default-features --features libm --target x86_64-pc-windows-msvc
       - name: Kernel core format and lints
         working-directory: windows-driver/core
         run: |
@@ -263,7 +264,7 @@ jobs:
       - name: Kernel core tests
         working-directory: windows-driver/core
         run: cargo test --lib
-      - name: Kernel core has no panic path
+      - name: Kernel core has no panic path, indirect branch or AVX (host and msvc)
         working-directory: windows-driver/core
         run: sh check-panic-free.sh
 

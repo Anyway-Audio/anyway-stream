@@ -1,6 +1,6 @@
 [package]
 name = "paradiso-card-layout"
-version = "0.1.0-alpha.4"
+version = "0.2.0-alpha.1"
 edition = "2021"
 license = "MPL-2.0"
 description = "Shared-memory layout of the Paradiso virtual sound card"
@@ -14,8 +14,10 @@ targets = ["aarch64-apple-darwin", "x86_64-apple-darwin"]
 
 [features]
 default = ["std"]
-# Without it the crate is no_std (the Windows driver's Rust core).
+# Without it the crate is no_std (the Windows driver's Rust core), which
+# then needs `libm` for the clock's floor and sqrt.
 std = []
+libm = ["dep:libm"]
 
 [dependencies]
-libm = "0.2"
+libm = { version = "0.2", optional = true }
