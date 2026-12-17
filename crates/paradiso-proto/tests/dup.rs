@@ -211,6 +211,13 @@ fn a_section_that_is_not_audio_paradiso_decodes_is_refused() {
 }
 
 #[test]
+fn a_leg_of_an_unknown_encoding_is_still_not_decodable() {
+    let odd = secondary().replace("L24/48000/2", "L32/48000/2");
+    let text = head("a=group:DUP primary secondary\r\n") + &primary() + &odd;
+    assert_eq!(only(&text), Err(DupError::NotDecodable("secondary".into())));
+}
+
+#[test]
 fn three_legs_are_accepted_and_other_groups_are_not_duplicates() {
     let third = leg("tertiary", "239.69.3.1", 5008, "203.0.113.50", "", GM_A);
     let text =

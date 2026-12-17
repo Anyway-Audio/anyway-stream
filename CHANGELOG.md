@@ -12,6 +12,9 @@ tested on loopback, and with PipeWire 1.6.12 on one machine, only. The
 `pipewire` build feature now needs PipeWire 0.3.50 or later (its development
 headers); the build says so plainly when pkg-config finds an older one.
 
+Batch 1 of the encodings work (L20 and 32-bit float): see
+`paradiso-proto`'s `pcm` for the wire formats.
+
 **Breaking**, `paradiso-card-bridge` (on the sound cards' alpha track):
 `Silence::Rate` gains `card`, the rate the card runs at, and the
 test-support constructor `Silence::rate` takes it.
@@ -112,6 +115,21 @@ test-support constructor `Silence::rate` takes it.
 - `paradiso-audio`: `Input::open_at_rate`, and `choose_input_config` with
   `Offered`, which picks the input configuration at a rate.
 
+- `paradiso-proto` (behaviour, no signature changed): `Encoding::from_name`
+  now knows `L20` and `x.paradiso-F32`, so `Sdp::streams()` returns L20 and
+  F32 sections that beta.2 left out without a word. A section in an
+  encoding this build does not read is now in `Sdp::left_out()`, with
+  `Limit::Encoding` and its name as written; beta.2 dropped it silently.
+- `paradiso` (behaviour): for the same reason `paradiso::browse` now
+  sends a `StreamEvent::LeftOut` for a stream in an unknown encoding, and
+  reports L20 and F32 streams as found.
+- `paradiso`: frames are sized by `Encoding::payload_bytes` and counted by
+  `Encoding::whole_frames` (the sender, the receiver, `check_format` and
+  the 2022-7 merger), not by `bytes_per_sample()` times channels. Nothing
+  changes for L16 and L24. A receiver now takes L20 (RFC 3190; its last
+  byte may be half used) and Paradiso's 32-bit float, `x.paradiso-F32`,
+  whose descriptions `paradiso-proto` now reads.
+
 ### Added
 
 - `paradiso`: `PtpService::receive_counts` (a `ReceiveCounts`: datagrams
@@ -134,6 +152,48 @@ test-support constructor `Silence::rate` takes it.
   `BridgeState::inputs_clamped` and `BridgeState::inputs_non_finite` (both
   types are non-exhaustive: not breaking).
 
+- `paradiso-proto` (additions only: nothing existing in it changed):
+  `pcm::Encoding::L20` (RFC 3190) and `Encoding::F32` (Paradiso's 32-bit
+  float, `x.paradiso-F32`, Paradiso to Paradiso only, not AES67), with
+  `pcm::F32_NAME`; `Encoding::bits_per_sample`, `payload_bytes`,
+  `whole_frames`, `is_extension`, `is_aes67` and `default_payload_type`;
+  `pcm::Decoded`, `pcm::Encoded`, `decode_f32_counted` and
+  `encode_f32_counted` (NaN and infinities become +0.0 and subnormals a
+  zero of their sign, counted); `sdp::Limit::Encoding` and
+  `LeftOut::encoding`. `Encoding`, `Limit` and `LeftOut` were
+  `#[non_exhaustive]` at beta.2.
+- `paradiso`: `SendConfig::payload_type: Option<u8>`. `None`, the default,
+  is the encoding's own (`Encoding::default_payload_type`: 97 for L16 and
+  L24, unchanged; 120 for L20; 122 for F32). A value outside 96 to 127 is
+  refused with the new `SendError::PayloadType`. Both types are
+  `#[non_exhaustive]`, so neither addition breaks a caller.
+- `paradiso`: `ReceiveCounts::non_finite` and `ReceiveCounts::subnormal`,
+  for float streams: samples that came as NaN or ±infinity (stored as
+  +0.0) or subnormal (stored as a zero of the same sign). A duplicate's
+  are not counted again. `ReceiveCounts` is `#[non_exhaustive]`; its
+  lock-free publication grows from 18 to 20 words.
+- `paradiso`: `SendCounts` (`packets`, the same number as
+  `SendSession::sent()`; `non_finite` and `subnormal`, float samples
+  written as zero, counted at encoding; `copy_packets`, 0 until a standard
+  copy is sent), read from any thread by `SendCountsReader` (`read`,
+  `try_read`) from `SendSession::counts_reader()`. The send loop publishes
+  them once a packet time with no allocation, lock or wait. Also
+  `SendSession::non_finite()`, `subnormal()` and `counts()`, and
+  `sender::Packetizer::packet_counted`.
+- `paradiso-cli`: `send --encoding` takes L20 and F32 (either case) as
+  well as L16 and L24, and the new `send --payload-type` (96 to 127) sets
+  the payload type, which otherwise follows the encoding. F32 is
+  Paradiso's own (`x.paradiso-F32`), Paradiso to Paradiso only and not
+  AES67; `send` and `receive` say so, and L20's "not AES67", once at the
+  start, and `discover` labels such streams. The send and receive status
+  lines add the float samples made zero once there are any.
+- `paradiso-cli`: `receive --wav` records an F32 stream as 32-bit float
+  (tag 3, or `WAVE_FORMAT_EXTENSIBLE` above 2 channels), every sample as
+  received; the new `--record-format pcm24|f32` picks either. Other
+  streams record 24-bit PCM as before.
+- `paradiso-cli`: `paradiso card` labels an F32 or L20 stream on its
+  "Receiving ... onto inputs" line, as `discover` does.
+
 Behaviour that changed without a signature change, `paradiso-audio`: a
 card's output is clamped to its full scale, and a float card's to
 -1.0..=1.0 unless headroom is asked for; on a 32-bit integer card +1.0
@@ -141,6 +201,23 @@ now plays as 2147483520 rather than `i32::MAX`. `paradiso-card-bridge`:
 what the bridge writes to a card's inputs (`CardIo::write_input`) is
 within -1.0..=1.0 and a number unless `BridgeConfig::card_headroom`.
 No signature changed: nothing here is breaking.
+
+### Fixed (encodings)
+
+- `paradiso-cli`: a WAV recording past 4 GiB went on writing under a
+  header that no longer described it; it now stops at the last whole
+  frame that fits and says so. A recording cut short by an error, or
+  killed, has true lengths (written with each status line, and on the way
+  out). A data chunk of odd length gets its pad byte, a 24-bit recording
+  of more than 2 channels is written as `WAVE_FORMAT_EXTENSIBLE`, and a
+  channel count the header cannot hold is refused rather than panicking.
+
+- `paradiso-cli`: `receive --sdp` on a description with no stream this
+  build reads said "no L16 or L24 audio stream"; it now says "no audio
+  stream this build can read".
+- `paradiso`: a float sample replaced in a packet from before a sender
+  restart that arrived twice was counted twice in `ReceiveCounts`.
+  (Unreleased code; never in a release.)
 
 ## `paradiso` 0.1.0-beta.2 and the crates released with it (2026-12-17)
 

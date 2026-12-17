@@ -191,9 +191,14 @@ enum Command {
         /// no searching: `rtsp://DEVICE/by-name/SESSION`
         #[arg(long)]
         rtsp: Option<String>,
-        /// Record to this 24-bit WAV file
+        /// Record to this WAV file: 24-bit PCM, or 32-bit float for an F32
+        /// stream (see --record-format)
         #[arg(long)]
         wav: Option<PathBuf>,
+        /// What --wav holds: pcm24 (clipped at full scale) or f32 (every
+        /// sample as received). Default: f32 for an F32 stream, else pcm24
+        #[arg(long, value_name = "FORMAT", value_parser = ["pcm24", "f32"], requires = "wav")]
+        record_format: Option<String>,
         /// Stop after this many seconds of real time, any time the machine
         /// sleeps included (default: until Ctrl-C)
         #[arg(long)]
@@ -254,9 +259,17 @@ enum Command {
         /// on loopback only, not against hardware
         #[arg(long, default_value_t = 48_000)]
         rate: u32,
-        /// Sample encoding: L16 or L24
-        #[arg(long, default_value = "L24", value_parser = ["L16", "L24", "l16", "l24"])]
+        /// Sample encoding: L16, L24, L20 or F32 (either case). L20 is RFC
+        /// 3190, not AES67: AES67 and ST 2110-30 receivers may refuse it.
+        /// F32 is Paradiso's 32-bit float (`x.paradiso-F32`), Paradiso to
+        /// Paradiso only; other makers' gear will refuse it. Each has its
+        /// own payload type unless --payload-type is given
+        #[arg(long, default_value = "L24", value_parser = ["L16", "L24", "L20", "F32", "l16", "l24", "l20", "f32", "x.paradiso-F32"])]
         encoding: String,
+        /// RTP payload type, 96 to 127 (default: 97 for L16 and L24, 120
+        /// for L20, 122 for F32)
+        #[arg(long, value_name = "PT", value_parser = clap::value_parser!(u8).range(96..=127))]
+        payload_type: Option<u8>,
         /// Packet time as AES67 names it, in µs: 125, 250, 333, 1000 or
         /// 4000 (at 44.1 kHz, 1000 is 48 frames, about 1.088 ms)
         #[arg(long, value_name = "US", default_value_t = 1000)]
@@ -496,6 +509,7 @@ fn run(cli: Cli) -> Result<()> {
             sdp,
             rtsp,
             wav,
+            record_format,
             seconds,
             link_offset_ms,
             play,
@@ -524,7 +538,7 @@ fn run(cli: Cli) -> Result<()> {
                 interface,
                 options,
                 source,
-                wav,
+                wav.map(|path| (path, record_format)),
                 seconds,
                 link_offset_ms,
                 output,
@@ -541,6 +555,7 @@ fn run(cli: Cli) -> Result<()> {
             channels,
             rate,
             encoding,
+            payload_type,
             packet_time,
             tone,
             level,
@@ -580,8 +595,19 @@ fn run(cli: Cli) -> Result<()> {
                 }
             };
             send(
-                interface, options, name, dest, port, channels, format, source, free_run, seconds,
-                secondary, sdp_out,
+                interface,
+                options,
+                name,
+                dest,
+                port,
+                channels,
+                format,
+                payload_type,
+                source,
+                free_run,
+                seconds,
+                secondary,
+                sdp_out,
             )
         }
         #[cfg(target_os = "macos")]
@@ -940,7 +966,7 @@ fn discover(interface: Ipv4Addr, seconds: u64, lookup: &Lookup) -> Result<()> {
     );
     if browser.left_out() > 0 {
         eprintln!(
-            "{} stream(s) left out (marked !): over a limit, protected (SRTP) or in a profile it cannot read, not offered.",
+            "{} stream(s) left out (marked !): over a limit, protected (SRTP), or in a profile or an encoding it cannot read, not offered.",
             browser.left_out()
         );
     }
@@ -990,15 +1016,16 @@ fn discovery_line(event: &StreamEvent) -> String {
             from,
             via: Via::Sap,
             ..
-        } => format!("+ {stream}  from {from}"),
+        } => format!("+ {stream}  from {from}{}", encoding_label(stream.encoding)),
         StreamEvent::Found {
             stream,
             from,
             via: Via::Ravenna { session },
             ..
         } => format!(
-            "+ {stream}  from {from} (RAVENNA session \"{}\")",
-            shown(session)
+            "+ {stream}  from {from} (RAVENNA session \"{}\"){}",
+            shown(session),
+            encoding_label(stream.encoding)
         ),
         StreamEvent::Lost {
             name,
@@ -1022,14 +1049,17 @@ fn left_out_refusal(left_out: &LeftOut) -> String {
             "the stream {left_out}; refusing to receive it: its audio is encrypted and would \
              play as noise"
         ),
-        Limit::Profile => format!("the stream {left_out}; refusing to receive it"),
+        Limit::Profile | Limit::Encoding => {
+            format!("the stream {left_out}; refusing to receive it")
+        }
         _ => format!("the stream {left_out}"),
     }
 }
 
 /// The first stream a description (an `--sdp` file, an RTSP answer) offers
-/// to be received. One that is protected or over a limit is refused, with
-/// the reason, rather than said to hold no stream.
+/// to be received. One that is protected, over a limit, or in a profile or
+/// an encoding this build cannot read is refused, with the reason, rather
+/// than said to hold no stream.
 fn description_stream(sdp: &str) -> Result<StreamInfo> {
     let sdp = Sdp::parse(sdp)?;
     if let Some(stream) = sdp.streams().into_iter().next() {
@@ -1037,7 +1067,7 @@ fn description_stream(sdp: &str) -> Result<StreamInfo> {
     }
     match sdp.left_out().first() {
         Some(left_out) => Err(left_out_refusal(left_out).into()),
-        None => Err("the description holds no L16 or L24 audio stream".into()),
+        None => Err("the description holds no audio stream this build can read".into()),
     }
 }
 
@@ -1648,7 +1678,7 @@ fn receive(
     interface: Ipv4Addr,
     options: PtpOptions,
     source: StreamSource,
-    wav_path: Option<PathBuf>,
+    wav_path: Option<(PathBuf, Option<String>)>,
     seconds: Option<u64>,
     link_offset_ms: Option<f64>,
     output: Output,
@@ -1686,6 +1716,9 @@ fn receive(
         StreamSource::Named(name, lookup) => find_stream(interface, &name, &lookup)?,
     };
     eprintln!("Receiving {stream}");
+    if let Some(note) = encoding_note(stream.encoding) {
+        eprintln!("receive: {note}.");
+    }
 
     let rate = stream.sample_rate;
     let channels = stream.channels as usize;
@@ -1778,7 +1811,12 @@ fn receive(
     let mut reader = session.reader();
 
     let mut wav = match &wav_path {
-        Some(path) => Some(wav::WavWriter::create(path, stream.channels, rate)?),
+        Some((path, format)) => Some(wav::WavWriter::create(
+            path,
+            stream.channels,
+            rate,
+            record_format(format.as_deref(), stream.encoding),
+        )?),
         None => None,
     };
 
@@ -2015,7 +2053,13 @@ fn receive(
                 card.start_cycle();
             }
             if let Some(wav) = &mut wav {
-                wav.write(&audio)?;
+                if wav.write(&audio)? {
+                    eprintln!(
+                        "receive: the recording stopped after {:.1} s: a WAV file holds at \
+                         most 4 GiB. The stream is still received.",
+                        wav.seconds(rate)
+                    );
+                }
             }
             frames_written += frames as u64;
         }
@@ -2164,9 +2208,10 @@ fn receive(
             // Appended after everything the line always said.
             let now_totals = totals(&player);
             let delivered = delivery_report::interval_text(&last_totals, &now_totals, played_rate);
+            let float = float_status(counts.non_finite, counts.subnormal);
             println!(
                 "{timed} | {} pkt/s  lost {}  late {}  reordered {} | arrival jitter {:.3} ms | \
-                 transit {transit} | gaps {:.1} ms | peak {level}{card}{others}{fades}{recording}{delivered}",
+                 transit {transit} | gaps {:.1} ms | peak {level}{card}{others}{fades}{recording}{float}{delivered}",
                 stats.packets - last.packets,
                 stats.lost,
                 stats.too_late,
@@ -2175,6 +2220,11 @@ fn receive(
                 frames_to_ms((gaps - last_gaps) as f64),
             );
             last_totals = now_totals;
+            // The recording's lengths, so it reads whole up to here if
+            // the program is killed.
+            if let Some(wav) = &mut wav {
+                wav.sync()?;
+            }
             last_report_ns = now;
             let interface_away = interface_away || !paradiso::link::interface_present(interface);
             if let Some(line) = quiet.second(stats.packets - last.packets, interface_away) {
@@ -2210,7 +2260,7 @@ fn receive(
             frames_written,
             held_frames,
             rate,
-            wav_path.as_deref(),
+            wav_path.as_ref().map(|(path, _)| path.as_path()),
         )
     );
     if last_faded > 0 {
@@ -2235,6 +2285,11 @@ fn receive(
         "{}",
         delivery_report::summary_text(&final_totals, played_rate)
     );
+    let counts = session.counts();
+    let float = float_status(counts.non_finite, counts.subnormal);
+    if !float.is_empty() {
+        eprintln!("{}.", float.trim_start_matches(" | "));
+    }
     if let Some(wav) = wav {
         wav.finish()?;
     }
@@ -2403,7 +2458,7 @@ fn send_format(
     channels: u16,
 ) -> std::result::Result<SendFormat, String> {
     let encoding =
-        Encoding::from_name(encoding).ok_or(format!("{encoding:?} is not L16 or L24"))?;
+        cli_encoding(encoding).ok_or(format!("{encoding:?} is not L16, L24, L20 or F32"))?;
     if !send_session::SEND_RATES.contains(&rate) {
         return Err(format!(
             "--rate {rate}: the rates sent are 44100, 48000, 88200, 96000, 176400 and 192000"
@@ -2418,6 +2473,64 @@ fn send_format(
         encoding,
         frames,
     })
+}
+
+/// What `receive --wav` records: as `--record-format` says, or by default
+/// float for a float stream and 24-bit PCM for the rest.
+fn record_format(asked: Option<&str>, encoding: Encoding) -> wav::WavFormat {
+    match asked {
+        Some("f32") => wav::WavFormat::F32,
+        Some(_) => wav::WavFormat::Pcm24,
+        None if encoding == Encoding::F32 => wav::WavFormat::F32,
+        None => wav::WavFormat::Pcm24,
+    }
+}
+
+/// The encoding `--encoding` names: L16, L24, L20 or F32 (Paradiso's
+/// `x.paradiso-F32`, which is also taken by that name), in either case.
+fn cli_encoding(name: &str) -> Option<Encoding> {
+    if name.eq_ignore_ascii_case("F32") {
+        return Some(Encoding::F32);
+    }
+    Encoding::from_name(name)
+}
+
+/// What to say once of an encoding that is not one of AES67's: who can
+/// receive it. `None` for L16 and L24.
+fn encoding_note(encoding: Encoding) -> Option<&'static str> {
+    match encoding {
+        Encoding::F32 => Some(
+            "F32 (x.paradiso-F32) is Paradiso's own 32-bit float, Paradiso to Paradiso only: \
+             it is not AES67, and other makers' gear will refuse it. Send L24 (the default) \
+             for them",
+        ),
+        Encoding::L20 => {
+            Some("L20 is RFC 3190, not AES67: AES67 and ST 2110-30 receivers may refuse it")
+        }
+        _ => None,
+    }
+}
+
+/// The label `discover` puts after a stream of an encoding that is not one
+/// of AES67's.
+fn encoding_label(encoding: Encoding) -> &'static str {
+    match encoding {
+        Encoding::F32 => "  [F32 (Paradiso only)]",
+        Encoding::L20 => "  [L20 (not AES67)]",
+        _ => "",
+    }
+}
+
+/// What a status line adds for a float stream's samples that came, or
+/// were given, as NaN or ±infinity, or subnormal: each written as zero.
+/// Nothing while there are none.
+fn float_status(non_finite: u64, subnormal: u64) -> String {
+    match (non_finite, subnormal) {
+        (0, 0) => String::new(),
+        (n, s) => format!(
+            " | float: {n} NaN or infinite samples made +0.0, {s} subnormal made 0.0 of their sign"
+        ),
+    }
 }
 
 /// Writes a sent stream's description to `path`, whole, replacing what was
@@ -2721,6 +2834,7 @@ fn send(
     port: u16,
     channels: u16,
     format: SendFormat,
+    payload_type: Option<u8>,
     source: Source,
     free_run: bool,
     seconds: Option<u64>,
@@ -2752,12 +2866,16 @@ fn send(
     config.encoding = format.encoding;
     config.frames_per_packet = format.frames;
     config.secondary = secondary;
+    config.payload_type = payload_type;
     let packet_ns = i64::from(format.frames) * 1_000_000_000 / i64::from(format.rate);
     let mut session = SendSession::open(interface, config, ptp.clone(), model)?;
     if let Some(warning) = session.dscp_warning() {
         eprintln!("send: {warning}");
     }
     eprintln!("Sending {}", session.stream());
+    if let Some(note) = encoding_note(format.encoding) {
+        eprintln!("send: {note}.");
+    }
     if let Some(line) = legs_line(&session, ptp.is_some()) {
         eprintln!("{line}");
     }
@@ -2991,7 +3109,7 @@ fn send(
                 )
             };
             let line = format!(
-                "{clock} | {} packets sent | send lateness {:.3} ms typical, {:.2} ms worst, {over_quarter} over {} ms | resyncs {resyncs}{}{}{}{input}{}{}",
+                "{clock} | {} packets sent | send lateness {:.3} ms typical, {:.2} ms worst, {over_quarter} over {} ms | resyncs {resyncs}{}{}{}{input}{}{}{}",
                 session.sent(),
                 late_sum as f64 / late_count.max(1) as f64 / 1e6,
                 worst_late as f64 / 1e6,
@@ -3000,7 +3118,8 @@ fn send(
                 held_status(session.held()),
                 away_status(away),
                 failed_status(failed),
-                legs_status(&legs_of(&session))
+                legs_status(&legs_of(&session)),
+                float_status(session.non_finite(), session.subnormal())
             );
             if status_to_stderr {
                 eprintln!("{line}");
@@ -3028,6 +3147,10 @@ fn send(
             "{}.",
             stalled_status(session.stalled_packets()).trim_start_matches(" | ")
         );
+    }
+    let float = float_status(session.non_finite(), session.subnormal());
+    if !float.is_empty() {
+        eprintln!("{}.", float.trim_start_matches(" | "));
     }
     if two_legs {
         eprintln!(
@@ -3485,6 +3608,32 @@ mod tests {
             line.ends_with(
                 "left out: over the limit: 384000 Hz and 64 channels need a 128.0 MiB \
                  receive buffer, over 64 MiB  from 192.0.2.1"
+            ),
+            "{line}"
+        );
+
+        // A stream of an encoding this build cannot read is said, with the
+        // name escaped, and refused.
+        let odd = sdp.replace("L24/48000/2", "L32\u{1b}[2J/48000/2");
+        let left_out = Sdp::parse(&odd).unwrap().left_out().remove(0);
+        assert_eq!(
+            left_out_refusal(&left_out),
+            format!("the stream {left_out}; refusing to receive it")
+        );
+        let line = discovery_line(&StreamEvent::LeftOut {
+            left_out,
+            from,
+            via: Via::Sap,
+            key: SessionKey::Sap {
+                origin: from,
+                session_id: 1,
+            },
+        });
+        assert!(!line.chars().any(is_hidden), "{line:?}");
+        assert!(line.starts_with("! \"Mix\\u{1b}[2J"), "{line}");
+        assert!(
+            line.ends_with(
+                "left out: encoding \"L32\\u{1b}[2J\" is one this build cannot read  from 192.0.2.1"
             ),
             "{line}"
         );
@@ -4289,7 +4438,121 @@ mod tests {
             (rate, encoding.as_str(), packet_time),
             (48_000, "L24", 1000)
         );
-        assert!(Cli::try_parse_from(["paradiso", "send", "--encoding", "L20"]).is_err());
+        // L20 and F32 (Paradiso's float) are taken, in either case and by
+        // F32's SDP name; others are not.
+        for (name, encoding) in [
+            ("L20", Encoding::L20),
+            ("l20", Encoding::L20),
+            ("F32", Encoding::F32),
+            ("f32", Encoding::F32),
+            ("x.paradiso-F32", Encoding::F32),
+        ] {
+            assert_eq!(cli_encoding(name), Some(encoding), "{name}");
+        }
+        assert_eq!(cli_encoding("AM824"), None);
+        assert_eq!(
+            format(48_000, "F32", 1000, 7).unwrap().encoding,
+            Encoding::F32
+        );
+        assert_eq!(
+            format(48_000, "L20", 1000, 8).unwrap().encoding,
+            Encoding::L20
+        );
+        // Eight float channels in 1 ms packets are 1,536 bytes: refused.
+        let refused = format(48_000, "F32", 1000, 8).unwrap_err();
+        assert!(refused.contains("1536 bytes"), "{refused}");
+        // A card or an input: float up to 7 channels at 48 kHz in 1 ms.
+        assert!(send_format(48_000, "F32", 1000, 7, false).is_ok());
+        for name in ["L20", "F32", "l20", "f32", "x.paradiso-F32"] {
+            let cli = Cli::try_parse_from(["paradiso", "send", "--encoding", name]).unwrap();
+            let Command::Send { encoding, .. } = cli.command else {
+                panic!("not send");
+            };
+            assert_eq!(encoding, name);
+        }
+        assert!(Cli::try_parse_from(["paradiso", "send", "--encoding", "AM824"]).is_err());
+        assert!(Cli::try_parse_from(["paradiso", "send", "--encoding", "L32"]).is_err());
+        // The payload type: 96 to 127, or none (the encoding's own).
+        let pt = |args: &[&str]| {
+            let mut all = vec!["paradiso", "send"];
+            all.extend_from_slice(args);
+            Cli::try_parse_from(all).map(|cli| match cli.command {
+                Command::Send { payload_type, .. } => payload_type,
+                _ => panic!("not send"),
+            })
+        };
+        assert_eq!(pt(&[]).unwrap(), None);
+        assert_eq!(pt(&["--payload-type", "96"]).unwrap(), Some(96));
+        assert_eq!(pt(&["--payload-type", "127"]).unwrap(), Some(127));
+        for bad in ["95", "128", "0", "300"] {
+            assert!(pt(&["--payload-type", bad]).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_recording_follows_the_stream_unless_told() {
+        use wav::WavFormat::{Pcm24, F32};
+        assert_eq!(record_format(None, Encoding::F32), F32);
+        assert_eq!(record_format(None, Encoding::L24), Pcm24);
+        assert_eq!(record_format(None, Encoding::L20), Pcm24);
+        assert_eq!(record_format(Some("pcm24"), Encoding::F32), Pcm24);
+        assert_eq!(record_format(Some("f32"), Encoding::L16), F32);
+        let parsed = |args: &[&str]| {
+            let mut all = vec!["paradiso", "receive", "x"];
+            all.extend_from_slice(args);
+            Cli::try_parse_from(all).map(|cli| match cli.command {
+                Command::Receive { record_format, .. } => record_format,
+                _ => panic!("not receive"),
+            })
+        };
+        assert_eq!(parsed(&["--wav", "a.wav"]).unwrap(), None);
+        assert_eq!(
+            parsed(&["--wav", "a.wav", "--record-format", "f32"]).unwrap(),
+            Some("f32".to_string())
+        );
+        assert!(parsed(&["--record-format", "f32"]).is_err(), "needs --wav");
+        assert!(parsed(&["--wav", "a.wav", "--record-format", "f64"]).is_err());
+    }
+
+    #[test]
+    fn encodings_outside_aes67_are_said_and_labelled() {
+        assert_eq!(encoding_note(Encoding::L24), None);
+        assert_eq!(encoding_note(Encoding::L16), None);
+        let f32 = encoding_note(Encoding::F32).unwrap();
+        assert!(
+            f32.contains("x.paradiso-F32")
+                && f32.contains("Paradiso to Paradiso only")
+                && f32.contains("not AES67"),
+            "{f32}"
+        );
+        assert!(encoding_note(Encoding::L20).unwrap().contains("not AES67"));
+        assert_eq!(encoding_label(Encoding::L24), "");
+        assert_eq!(encoding_label(Encoding::F32), "  [F32 (Paradiso only)]");
+        assert_eq!(encoding_label(Encoding::L20), "  [L20 (not AES67)]");
+        assert_eq!(float_status(0, 0), "");
+        assert_eq!(
+            float_status(3, 1),
+            " | float: 3 NaN or infinite samples made +0.0, 1 subnormal made 0.0 of their sign"
+        );
+        // Discovery: a float stream is labelled after where it is from.
+        let sdp = "v=0\no=- 1 1 IN IP4 192.0.2.1\ns=Float\nc=IN IP4 239.69.0.1\n\
+                   m=audio 5004 RTP/AVP 122\na=rtpmap:122 x.paradiso-F32/48000/2\n";
+        let stream = Sdp::parse(sdp).unwrap().streams().remove(0);
+        let from = std::net::IpAddr::from(Ipv4Addr::new(192, 0, 2, 1));
+        let line = discovery_line(&StreamEvent::Found {
+            stream,
+            from,
+            via: Via::Sap,
+            key: SessionKey::Sap {
+                origin: from,
+                session_id: 1,
+            },
+        });
+        assert!(
+            line.starts_with("+ \"Float\"")
+                && line.ends_with("from 192.0.2.1  [F32 (Paradiso only)]"),
+            "{line}"
+        );
     }
 
     #[test]
@@ -4685,11 +4948,19 @@ mod tests {
         );
         let plain = PROTECTED_SDP.replace("RTP/SAVP", "RTP/AVP");
         assert_eq!(description_stream(&plain).unwrap().name, "Secret");
+        let odd = plain.replace("L24/48000/2", "L32/48000/2");
+        let said = description_stream(&odd).unwrap_err().to_string();
+        assert!(
+            said.ends_with(
+                "left out: encoding \"L32\" is one this build cannot read; refusing to receive it"
+            ),
+            "{said}"
+        );
         let none = "v=0\r\no=- 3 1 IN IP4 127.0.0.1\r\ns=x\r\nt=0 0\r\n";
         assert!(description_stream(none)
             .unwrap_err()
             .to_string()
-            .contains("no L16"));
+            .contains("no audio stream this build can read"));
     }
 
     /// `receive --sdp` on a protected description stops before it starts a

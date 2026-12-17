@@ -55,6 +55,9 @@ pub const MAX_RING_BYTES: u64 = 64 << 20;
 /// The most characters of a transport profile [`LeftOut::profile`] keeps.
 pub const MAX_PROFILE_LEN: usize = 48;
 
+/// The most characters of an encoding name [`LeftOut::encoding`] keeps.
+const MAX_ENCODING_LEN: usize = 48;
+
 /// The bytes of samples a receive buffer holding one second of a stream
 /// takes: the rate rounded up to a power of two frames (at least 64), a
 /// 32-bit word per channel each. (Each frame also has a flag byte, a
@@ -83,10 +86,17 @@ pub enum Limit {
     /// is not a secure one (`RTP/AVPF`, say): not one this crate reads.
     /// [`LeftOut::profile`] names it.
     Profile,
+    /// The `rtpmap` encoding name is not one this crate reads
+    /// ([`Encoding::from_name`]): `L32`, say, or another maker's own.
+    /// [`LeftOut::encoding`] names it. Its rate and channels are as stated,
+    /// and no other limit is checked.
+    Encoding,
 }
 
 /// An audio stream a description offers that is not taken ([`Sdp::left_out`]):
-/// it is over a limit, or it is protected ([`Limit::Protected`]).
+/// it is over a limit, it is protected ([`Limit::Protected`]), or its
+/// profile or encoding is not one this crate reads ([`Limit::Profile`],
+/// [`Limit::Encoding`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct LeftOut {
@@ -100,18 +110,32 @@ pub struct LeftOut {
     pub sample_rate: u32,
     /// The stream's channel count.
     pub channels: u16,
-    /// The limit it passed, or [`Limit::Protected`] or [`Limit::Profile`].
+    /// The limit it passed, or [`Limit::Protected`], [`Limit::Profile`] or
+    /// [`Limit::Encoding`].
     pub limit: Limit,
     /// The media line's transport profile as written, cut to
     /// [`MAX_PROFILE_LEN`] characters.
     pub profile: String,
+    /// The `rtpmap` encoding name as written (`L24`, `L32`), whether or not
+    /// it is one this crate reads, cut to 48 characters.
+    pub encoding: String,
 }
 
 impl fmt::Display for LeftOut {
     /// `"name" (port P) left out: over the limit: ...` (or `left out:
-    /// protected (SRTP): this build cannot read it`), the name shown
+    /// protected (SRTP): this build cannot read it`, or `left out:
+    /// encoding "L32" is one this build cannot read`), the name shown
     /// escaped.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.limit == Limit::Encoding {
+            return write!(
+                f,
+                "\"{}\" (port {}) left out: encoding \"{}\" is one this build cannot read",
+                shown(&self.name),
+                self.port,
+                shown(&self.encoding)
+            );
+        }
         if self.limit == Limit::Profile {
             return write!(
                 f,
@@ -136,7 +160,7 @@ impl fmt::Display for LeftOut {
             self.port
         )?;
         match self.limit {
-            Limit::Protected | Limit::Profile => Ok(()),
+            Limit::Protected | Limit::Profile | Limit::Encoding => Ok(()),
             Limit::SampleRate => write!(f, "{} Hz, over {MAX_SAMPLE_RATE} Hz", self.sample_rate),
             Limit::RingBytes => write!(
                 f,
@@ -377,8 +401,10 @@ impl Sdp {
     }
 
     /// The audio streams this description offers that are left out of
-    /// [`Sdp::streams`] for being over a limit or protected, to be said rather than
-    /// dropped without a word.
+    /// [`Sdp::streams`] for being over a limit or protected, or for a
+    /// profile or an encoding this crate does not read, to be said rather
+    /// than dropped without a word. (A section whose `rtpmap` cannot be
+    /// read at all, or states no channels or a rate of 0, is in neither.)
     pub fn left_out(&self) -> Vec<LeftOut> {
         self.media
             .iter()
@@ -477,7 +503,7 @@ impl Sdp {
             (pt.parse::<u8>().ok()? == payload_type).then_some(format.trim())
         })?;
         let mut parts = rtpmap.split('/');
-        let encoding = Encoding::from_name(parts.next()?)?;
+        let encoding_name = parts.next()?;
         let sample_rate: u32 = parts.next()?.parse().ok()?;
         let channels: u16 = match parts.next() {
             Some(c) => c.parse().ok()?,
@@ -486,6 +512,22 @@ impl Sdp {
         if sample_rate == 0 || channels == 0 {
             return None;
         }
+        let left_out = |limit| LeftOut {
+            name: self.name.clone(),
+            session_id: self.origin.session_id,
+            port: media.port,
+            sample_rate,
+            channels,
+            limit,
+            profile: media.protocol.chars().take(MAX_PROFILE_LEN).collect(),
+            encoding: encoding_name.chars().take(MAX_ENCODING_LEN).collect(),
+        };
+        // An encoding this crate does not read is said first, whatever else
+        // holds: no key and no profile would make its samples readable, and
+        // the reason is then the same however the section is looked at.
+        let Some(encoding) = Encoding::from_name(encoding_name) else {
+            return Some(Err(left_out(Limit::Encoding)));
+        };
         // Protected: encrypted payloads this crate cannot read: a secure
         // profile (`...SAVP...`), or crypto lines on any profile, as RFC
         // 4568 says an endpoint that does not understand `a=crypto` "will
@@ -519,15 +561,7 @@ impl Sdp {
             None
         };
         if let Some(limit) = limit {
-            return Some(Err(LeftOut {
-                name: self.name.clone(),
-                session_id: self.origin.session_id,
-                port: media.port,
-                sample_rate,
-                channels,
-                limit,
-                profile: media.protocol.chars().take(MAX_PROFILE_LEN).collect(),
-            }));
+            return Some(Err(left_out(limit)));
         }
 
         // A packet time of no frames, or of more than a second, is not
@@ -1165,8 +1199,14 @@ impl Sdp {
             }
             match &built[section] {
                 Some(Ok(stream)) => streams.push(stream.clone()),
+                // An encoding this crate does not read is not decodable, as
+                // it was before `Limit::Encoding` said it.
+                Some(Err(LeftOut {
+                    limit: Limit::Encoding,
+                    ..
+                }))
+                | None => return Err(DupError::NotDecodable(mid.clone())),
                 Some(Err(_)) => return Err(DupError::OverLimit(mid.clone())),
-                None => return Err(DupError::NotDecodable(mid.clone())),
             }
         }
         Duplicates::new(group.mids, streams)
@@ -1767,6 +1807,151 @@ mod tests {
             .to_string()
             .ends_with("over the limit: 768000 Hz, over 384000 Hz"));
         assert_eq!(ring_bytes(48_000, 2), 65_536 * 8);
+    }
+
+    #[test]
+    fn unknown_encodings_are_left_out_with_their_name() {
+        let long = "X".repeat(60);
+        let text = format!(
+            "v=0\no=- 7 1 IN IP4 192.0.2.1\ns=Odd\u{1b}[2J\nc=IN IP4 239.69.0.1\n\
+             m=audio 5004 RTP/AVP 96\na=rtpmap:96 L32/48000/2\n\
+             m=audio 5006 RTP/AVP 96\na=rtpmap:96 x.other-F32/96000/4\n\
+             m=audio 5008 RTP/SAVP 96\na=rtpmap:96 L32/48000/2\n\
+             m=audio 5010 RTP/AVP 96\na=rtpmap:96 {long}/48000\n\
+             m=audio 5012 RTP/AVP 96\na=rtpmap:96 L32/fast/2\n\
+             m=audio 5014 RTP/AVP 96\na=rtpmap:96 L32/48000/0\n\
+             m=audio 5016 RTP/AVP 96\na=rtpmap:96 AM824\u{1b}/48000/2\n\
+             m=video 5018 RTP/AVP 96\na=rtpmap:96 raw/90000\n\
+             m=audio 5020 RTP/AVP 97\na=rtpmap:97 L24/48000/2\n"
+        );
+        let sdp = Sdp::parse(&text).unwrap();
+        assert_eq!(sdp.streams().len(), 1);
+        assert_eq!(sdp.streams()[0].port, 5020);
+        let left_out = sdp.left_out();
+        let said: Vec<(u16, u32, u16, Limit, &str)> = left_out
+            .iter()
+            .map(|l| {
+                (
+                    l.port,
+                    l.sample_rate,
+                    l.channels,
+                    l.limit,
+                    l.encoding.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            said,
+            [
+                (5004, 48_000, 2, Limit::Encoding, "L32"),
+                (5006, 96_000, 4, Limit::Encoding, "x.other-F32"),
+                // Protected and of an unknown encoding: the encoding is said.
+                (5008, 48_000, 2, Limit::Encoding, "L32"),
+                (5010, 48_000, 1, Limit::Encoding, &long[..MAX_ENCODING_LEN]),
+                (5016, 48_000, 2, Limit::Encoding, "AM824\u{1b}"),
+            ]
+        );
+        assert_eq!(
+            left_out[0].to_string(),
+            "\"Odd\\u{1b}[2J\" (port 5004) left out: encoding \"L32\" is one this build cannot read"
+        );
+        assert!(left_out[4]
+            .to_string()
+            .ends_with("left out: encoding \"AM824\\u{1b}\" is one this build cannot read"));
+        assert_eq!(left_out[2].profile, "RTP/SAVP");
+        // Not offered to a key holder, and read from no section.
+        assert!(sdp.protected_streams().is_empty());
+    }
+
+    #[test]
+    fn a_left_out_known_encoding_keeps_its_name_as_written() {
+        let text = "v=0\no=- 7 1 IN IP4 192.0.2.1\ns=Big\nc=IN IP4 239.69.0.1\n\
+                    m=audio 5004 RTP/AVP 96\na=rtpmap:96 l24/768000/2\n\
+                    m=audio 5006 RTP/SAVP 96\na=rtpmap:96 L16/48000/2\n";
+        let left_out = Sdp::parse(text).unwrap().left_out();
+        let said: Vec<(Limit, &str)> = left_out
+            .iter()
+            .map(|l| (l.limit, l.encoding.as_str()))
+            .collect();
+        assert_eq!(
+            said,
+            [(Limit::SampleRate, "l24"), (Limit::Protected, "L16")]
+        );
+    }
+
+    #[test]
+    fn l16_and_l24_writer_text_is_unchanged() {
+        for (encoding, rtpmap) in [
+            ("L24", "a=rtpmap:97 L24/48000/2\r\n"),
+            ("L16", "a=rtpmap:97 L16/48000/2\r\n"),
+        ] {
+            let text = format!(
+                "v=0\no=- 7 3 IN IP4 192.0.2.1\ns=Mix\nc=IN IP4 239.69.0.1/32\nt=0 0\n\
+                 m=audio 5004 RTP/AVP 97\na=rtpmap:97 {encoding}/48000/2\na=ptime:1\n\
+                 a=ts-refclk:ptp=IEEE1588-2008:00-1D-C1-FF-FE-12-34-56:0\n\
+                 a=mediaclk:direct=0\n"
+            );
+            let stream = Sdp::parse(&text).unwrap().streams().remove(0);
+            assert_eq!(
+                stream.to_sdp(),
+                format!(
+                    "v=0\r\no=- 7 3 IN IP4 192.0.2.1\r\ns=Mix\r\nc=IN IP4 239.69.0.1/32\r\n\
+                     t=0 0\r\nm=audio 5004 RTP/AVP 97\r\n{rtpmap}a=recvonly\r\na=ptime:1\r\n\
+                     a=ts-refclk:ptp=IEEE1588-2008:00-1D-C1-FF-FE-12-34-56:0\r\n\
+                     a=mediaclk:direct=0\r\n"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn l20_and_f32_sections_are_read_in_any_case_and_written_back() {
+        let text = "v=0\no=- 7 1 IN IP4 192.0.2.1\ns=New\nc=IN IP4 239.69.0.1/32\nt=0 0\n\
+                    m=audio 5004 RTP/AVP 120\na=rtpmap:120 L20/48000/2\na=ptime:1\n\
+                    m=audio 5006 RTP/AVP 120\na=rtpmap:120 l20/96000/3\na=ptime:0.125\n\
+                    m=audio 5008 RTP/AVP 122\na=rtpmap:122 x.paradiso-F32/48000/7\na=ptime:1\n\
+                    m=audio 5010 RTP/AVP 122\na=rtpmap:122 X.Paradiso-f32/192000/1\n";
+        let sdp = Sdp::parse(text).unwrap();
+        assert!(sdp.left_out().is_empty(), "{:?}", sdp.left_out());
+        let streams = sdp.streams();
+        let read: Vec<(u16, u8, Encoding, u32, u16, u32)> = streams
+            .iter()
+            .map(|s| {
+                (
+                    s.port,
+                    s.payload_type,
+                    s.encoding,
+                    s.sample_rate,
+                    s.channels,
+                    s.frames_per_packet,
+                )
+            })
+            .collect();
+        assert_eq!(
+            read,
+            [
+                (5004, 120, Encoding::L20, 48_000, 2, 48),
+                (5006, 120, Encoding::L20, 96_000, 3, 12),
+                (5008, 122, Encoding::F32, 48_000, 7, 48),
+                (5010, 122, Encoding::F32, 192_000, 1, 192),
+            ]
+        );
+        for stream in &streams {
+            let written = stream.to_sdp();
+            let name = stream.encoding.name();
+            assert!(
+                written.contains(&format!(
+                    "a=rtpmap:{} {name}/{}/{}\r\n",
+                    stream.payload_type, stream.sample_rate, stream.channels
+                )),
+                "{written}"
+            );
+            let back = Sdp::parse(&written).unwrap().streams();
+            assert_eq!(back.len(), 1, "{written}");
+            assert_eq!(back[0].encoding, stream.encoding);
+            assert_eq!(back[0].channels, stream.channels);
+        }
+        assert!(streams[2].to_sdp().contains(" x.paradiso-F32/48000/7\r\n"));
     }
 
     fn description(media_line: &str, extra: &str) -> String {

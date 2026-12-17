@@ -140,7 +140,7 @@ impl Sender {
             let socket = net::open_sender(Ipv4Addr::LOCALHOST, 1, 0).unwrap();
             std::thread::spawn(move || {
                 let mut next = media.frame(local_now_ns());
-                let mut packet = [0u8; 12 + 48 * 3];
+                let mut packet = [0u8; 12 + 48 * 4]; // room for any encoding
                 let mut samples = [0f32; 48];
                 while !stop.load(Ordering::Relaxed) {
                     let now = local_now_ns();
@@ -163,7 +163,7 @@ impl Sender {
                         }
                         .write(&mut packet);
                         let encoding = sending.encoding;
-                        let length = 12 + 48 * encoding.bytes_per_sample();
+                        let length = 12 + encoding.payload_bytes(samples.len());
                         pcm::encode_f32(encoding, &samples, &mut packet[12..length]);
                         if now >= sending.unheard_until {
                             let _ = socket.send_to(&packet[..length], to);
