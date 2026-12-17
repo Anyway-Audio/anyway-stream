@@ -61,10 +61,10 @@ const CARD_RESYNC_NS: i64 = 100_000_000;
 static STOP: AtomicBool = AtomicBool::new(false);
 /// Set from `--no-serve` once, before any PTP service starts.
 static NO_SERVE: AtomicBool = AtomicBool::new(false);
-/// Set from `--ptp-minor-version` once, before any PTP service starts.
 /// The minorVersionPTP written when `--ptp-minor-version` is not given:
 /// PTP 2.1.
 const DEFAULT_PTP_MINOR_VERSION: u8 = 1;
+/// Set from `--ptp-minor-version` once, before any PTP service starts.
 static PTP_MINOR_VERSION: AtomicU8 = AtomicU8::new(DEFAULT_PTP_MINOR_VERSION);
 /// Set from `--ptp-profile st2059-2` once, before any PTP service starts.
 static PTP_PROFILE_ST2059_2: AtomicBool = AtomicBool::new(false);

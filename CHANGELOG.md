@@ -29,11 +29,13 @@ marked **Breaking**. From beta 1 see "What beta means" below.
   `receive` and `send`: every PTP message sent now has 0x12 as the
   header's second octet. `paradiso-bench` follows and serves at 2.1 too,
   so its reports are not like-for-like with earlier ones in this respect.
-  Tried on hardware at 2.1: on Linux, a Raspberry Pi sent for 600 s and
-  received a Dante AVIO adapter's stream for 600 s (following the AVIO's
-  grandmaster, which answered 2.1 Delay_Reqs), nothing lost or late; on
-  macOS 27.3, a 600 s receive of the AVIO and a 600 s send (received on
-  the same Mac) each lost nothing and locked once; and Dante AVIOs
+  Tried on hardware at 2.1: on Linux, Paradiso sent for 600 s and a
+  Raspberry Pi (also Paradiso) received it with nothing lost, and
+  Paradiso received a Dante AVIO adapter's stream for 600 s with nothing
+  lost or late, following the AVIO's grandmaster, which answered its 2.1
+  Delay_Reqs (path delay measured); on macOS 27.3, a 600 s receive of the
+  AVIO and a 600 s send (received on the same Mac) each lost nothing and
+  locked once, and also measured path delay at 2.1; and Dante AVIOs
   followed Paradiso serving at 2.1. Other makers' gear at 2.1 is untested.
   To get PTP 2.0 back, give `--ptp-minor-version 0` or set
   `ptp_minor_version = 0`; do so for older gear that ignores or drops
