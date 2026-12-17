@@ -847,10 +847,12 @@ impl LegSocket {
                 match net::open_unicast_receiver_at(leg.destination, leg.port) {
                     Ok(socket) => Some(socket),
                     Err(error) if tell.port_shared => {
-                        let why = if error.kind() == io::ErrorKind::AddrInUse {
-                            "that address and port are in use"
-                        } else {
-                            "that address is not one of this machine's"
+                        let why = match error.kind() {
+                            io::ErrorKind::AddrInUse => "that address and port are in use",
+                            io::ErrorKind::AddrNotAvailable => {
+                                "that address is not one of this machine's"
+                            }
+                            _ => "the system refused it",
                         };
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidInput,
@@ -1546,6 +1548,22 @@ impl ReceiveSession {
                 return refuse(format!(
                     "leg {} differs from the first in its {what}",
                     n + 1
+                ));
+            }
+        }
+        for (n, a) in legs.iter().enumerate() {
+            let shared = legs
+                .iter()
+                .enumerate()
+                .any(|(other, l)| other != n && l.stream.port == a.stream.port);
+            if a.stream.destination.is_unspecified() && shared {
+                // Bound to every address, its socket would take any
+                // other leg's packets on that port.
+                return refuse(format!(
+                    "a leg is sent to 0.0.0.0:{}, which takes every address on that port, and \
+                     another leg uses that port, so their packets cannot be told apart: give \
+                     the leg its own address or port",
+                    a.stream.port
                 ));
             }
         }

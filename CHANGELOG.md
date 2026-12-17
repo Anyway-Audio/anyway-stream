@@ -36,7 +36,8 @@ marked **Breaking**. From beta 1 see "What beta means" below.
   from two sources (RFC 7104 section 4.1) is two legs. A unicast leg's
   socket is bound to its own address, so two unicast legs on one port each
   get their own packets (two unicast legs to one address and port are
-  refused, whatever their sources); where the system says where a packet was sent
+  refused, whatever their sources, as is a leg sent to 0.0.0.0 on
+  another leg's port); where the system says where a packet was sent
   (Linux, macOS), a leg also leaves out packets sent to another leg's
   address or group. Tested on loopback only.
 

@@ -176,6 +176,12 @@ struct Script {
     /// silent where no copy came in time; else only what is played is
     /// checked, and the gaps returned.
     exact: bool,
+    /// Each millisecond, leg B's copy goes before leg A's. Where leg B
+    /// brings the stream, this thread catching up after a stall then does
+    /// not send leg A's packet while leg B's last is more than the
+    /// merger's 10 ms down time old (which, with leg A on another SSRC,
+    /// is followed: the design's rule).
+    b_first: bool,
 }
 
 impl Script {
@@ -190,6 +196,7 @@ impl Script {
             b_from: 0,
             swap_b: HashSet::new(),
             exact: true,
+            b_first: false,
         }
     }
 
@@ -284,10 +291,15 @@ impl Pair {
             while Instant::now() < due {
                 std::thread::sleep(Duration::from_micros(200));
             }
-            if tick < script.n && !script.drop_a.contains(&tick) {
-                let (socket, to) = &self.sends[0];
-                let _ = socket.send_to(&a[tick as usize], to);
-                sent[tick as usize][0] = Some(Instant::now());
+            let send_a = |sent: &mut Vec<[Option<Instant>; 2]>| {
+                if tick < script.n && !script.drop_a.contains(&tick) {
+                    let (socket, to) = &self.sends[0];
+                    let _ = socket.send_to(&a[tick as usize], to);
+                    sent[tick as usize][0] = Some(Instant::now());
+                }
+            };
+            if !script.b_first {
+                send_a(&mut sent);
             }
             if let Some(slot) = tick.checked_sub(script.b_behind_ms) {
                 // Packet `slot` goes here, or its neighbour where they
@@ -304,6 +316,9 @@ impl Pair {
                     let _ = socket.send_to(&b[i as usize], to);
                     sent[i as usize][1] = Some(Instant::now());
                 }
+            }
+            if script.b_first {
+                send_a(&mut sent);
             }
             while played < script.n && played + PLAY_BEHIND_MS <= tick {
                 // Its copy due in time went at most the allowance (less
@@ -813,7 +828,11 @@ fn a_misconfigured_leg_heard_first_is_played_and_the_other_is_said_once() {
     script.b_ssrc = SSRC + 1;
     script.drop_a = (0..100).collect();
     script.exact = false;
-    assert_eq!(pair.send(&script), [], "leg B's stream plays throughout");
+    // Leg B, the leg played, sends first each millisecond (see
+    // `Script::b_first`).
+    script.b_first = true;
+    let gaps = pair.send(&script);
+    assert_eq!(gaps, [], "leg B's stream plays throughout");
     let events = pair.leg_events();
     assert_eq!(
         events,
@@ -880,19 +899,28 @@ fn with_its_leg_cut_a_leg_on_another_ssrc_is_taken_as_a_restart() {
         gaps.len()
     );
     let [_, b] = pair.legs();
-    // The gap counted: leg B's packets after the cut were held back in
-    // the merger for their SSRC until it followed leg B, then taken by
-    // the receiver as another sender's until the restart (the packet
-    // that confirmed it counted in both). Every other packet was played.
+    // The gap counted. Exact, as it is counting alone: every packet of
+    // leg B was held back for its SSRC or handed on; the receiver takes
+    // a new sender on the 50th packet in a row from it (its
+    // `RESTART_AFTER`), so 50 are counted as another sender's and 49 of
+    // them not stored; every other packet was stored.
     let counts = pair.session.counts();
     println!("measured: {b:?} {counts:?}");
+    let held = b.ssrc_differs - 1500;
     assert_eq!(b.ssrc_differs + b.first, n as u64, "{b:?}");
-    assert_eq!(
-        (b.ssrc_differs - 1500) + counts.other_senders,
-        gaps.len() as u64 + 1,
-        "{b:?} {counts:?}"
+    assert_eq!(counts.other_senders, 50, "{counts:?}");
+    assert_eq!(counts.packets, n as u64 - held - 49, "{counts:?}");
+    // Timed, so bounded: how many leg B packets the merger held back
+    // after the cut depends on when it judged leg A silent (50 ms; seen
+    // 9 and 10), and the gap the player saw may also take in a packet
+    // stored late (at most the 5 `send` allows).
+    assert!((1..=60).contains(&held), "{b:?}");
+    let gap = held + 49;
+    assert!(
+        (gap..=gap + 5).contains(&(gaps.len() as u64)),
+        "gap {} for {gap} not stored: {b:?} {counts:?}",
+        gaps.len()
     );
-    assert_eq!(counts.packets + gaps.len() as u64, n as u64, "{counts:?}");
 }
 
 /// Design test 7b timed by "PTP" (this machine's clock), as design
@@ -1608,4 +1636,19 @@ fn legs_that_do_not_agree_or_cannot_be_told_apart_are_refused() {
         ReceiverClass::A,
         "cannot be told apart, even by their sources",
     );
+    // A unicast leg described as sent to 0.0.0.0 binds every address:
+    // with another leg on its port, refused, either way round.
+    let any = stream_on("unicast", Ipv4Addr::UNSPECIFIED, 5017);
+    for legs in [
+        [
+            Leg::new(LO, &any),
+            Leg::new(LO, &stream_on("unicast", LO, 5017)),
+        ],
+        [
+            Leg::new(LO, &stream("pair", group(40))),
+            Leg::new(LO, &stream_on("unicast", Ipv4Addr::UNSPECIFIED, PORT)),
+        ],
+    ] {
+        refused(&legs, ReceiverClass::A, "0.0.0.0");
+    }
 }
