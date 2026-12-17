@@ -1566,6 +1566,7 @@ fn poll_readable(_sockets: &[&UdpSocket], _timeout_ms: i32) -> io::Result<Option
 /// A received datagram and when it arrived.
 #[derive(Debug, Clone, Copy)]
 pub struct Received {
+    /// The datagram's length, in bytes.
     pub length: usize,
     /// Arrival on the [`local_now_ns`] clock.
     pub arrival_ns: i64,

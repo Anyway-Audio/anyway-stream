@@ -101,7 +101,10 @@ pub enum Why {
     /// The PTP service had no lock when the stream was started.
     NoLock,
     /// The lock had more jitter than a wire gives.
-    NoisyLock { jitter_ns: f64 },
+    NoisyLock {
+        /// The lock's jitter, in nanoseconds.
+        jitter_ns: f64,
+    },
     /// The description says the stream's media clock is the sender's own
     /// (`mediaclk:sender`): no offset turns PTP time into its timestamps,
     /// whatever reference clock it names.
@@ -161,7 +164,10 @@ pub enum Timing {
     /// The PTP clock the stream names.
     Ptp,
     /// The stream's own packets (see [`crate::stream_clock`]).
-    Stream { why: Why },
+    Stream {
+        /// Why it is not timed by PTP.
+        why: Why,
+    },
 }
 
 /// How a receiving session is doing.
@@ -170,7 +176,10 @@ pub enum Health {
     /// Receiving, or waiting for packets.
     Running,
     /// The last read from the network failed, other than by timing out.
-    Failing { error: String },
+    Failing {
+        /// The error, as a sentence.
+        error: String,
+    },
     /// The receiving thread has ended, for whatever reason.
     Stopped,
 }

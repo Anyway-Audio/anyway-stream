@@ -7,7 +7,7 @@ file, You can obtain one at https://mozilla.org/MPL/2.0/.
 # The `paradiso` command
 
 A reference for every subcommand, flag, default and exit code of the
-`paradiso` command (crate `paradiso-cli`), version 0.1.0-beta.1.
+`paradiso` command (crate `paradiso-cli`), version 0.1.0-beta.2.
 
 **The flags are not frozen during beta.** By the owner's ruling of
 2026-12-16 they may change in any beta, each time with a note in the
@@ -19,6 +19,34 @@ This page was written from the program's argument definitions
 (`tools/paradiso-cli/src/main.rs`) and its `--help`. Nothing in CI checks
 that the two agree. If they differ, `paradiso --help` is right.
 
+## What goes on the network, and PTP in particular
+
+Marked **PTP** below are the flags that change what the command sends or
+serves as PTP (IEEE 1588), which other machines on the network will act on.
+Read them before running the command on a network that carries live audio.
+
+* PTP is sent to multicast group 224.0.1.129, UDP ports 319 (event:
+  Sync, Delay_Req) and 320 (general: Announce, Follow_Up).
+* A command that follows PTP (`ptp`, `receive` of a stream that names a
+  PTP clock, `send` without `--free-run`, `card`) **sends Delay_Req** to
+  the master it follows.
+* **By default these commands can also serve time.** With no PTP master
+  heard, `ptp`, `receive` and `send` take the role of a clock of last
+  resort (priority 255), on a wired link only, and send Announce, Sync and
+  Follow_Up. `--no-serve` turns that off. `--grandmaster` serves at
+  `--priority1` (default 254) whenever no better clock is heard, so it can
+  take over a network that has no other clock set above it. Neither serves
+  on a wifi link or one of unknown kind.
+* `receive` starts PTP only when the stream's description names a PTP
+  reference clock and `--stream-clock` is not given. `discover`,
+  `interfaces` and `devices` never send PTP. `send --free-run` sends none
+  either.
+* Other traffic: `send` sends the stream's RTP to its group (UDP, `--port`)
+  and announces it over SAP to 239.255.255.255 port 9875 (not for a
+  unicast `--dest`). `discover` and `receive` by name send multicast DNS
+  queries to 224.0.0.251 port 5353, or, with `--dns-domain`, unicast DNS
+  and RTSP to the addresses the DNS server gives.
+
 Usage: `paradiso [OPTIONS] <COMMAND>`. The options of the next section may
 come before or after the subcommand.
 
@@ -27,19 +55,22 @@ come before or after the subcommand.
 | Flag | Default | Meaning |
 |---|---|---|
 | `--interface <ADDR>` | the first interface with an IPv4 address; the command says which | IPv4 address of the interface to use. `paradiso interfaces` lists them. |
-| `--domain <N>` | 0 | PTP domain (0 to 255). |
-| `--grandmaster` | off | Serve as PTP grandmaster at `--priority1` when no better clock is on the network, on a wired link only. Without it, the command still serves when it hears no master at all, as a clock of last resort (priority 255), on a wired link only. Conflicts with `--no-serve`. |
-| `--no-serve` | off | Follow PTP only; never serve time, even when no master is heard. For `ptp`, `receive` and `send`; `card` refuses it. Conflicts with `--grandmaster`. |
-| `--priority1 <N>` | 254 | Election priority when `--grandmaster` is given. Lower wins; devices default to 128, so the default yields to any of them. |
-| `--ptp-minor-version <0\|1>` | 1 | Minor version written in every PTP message sent. 1 is IEEE 1588-2019 (PTP 2.1). 0 is IEEE 1588-2008 (PTP 2.0), for older gear that refuses 2.1. Messages of either are accepted. For `ptp`, `receive` and `send`; `card` writes 2.0 and refuses 1. |
-| `--clock-id <ID>` | from the network card when `--grandmaster` is given; otherwise made up for the run | This machine's PTP clock identity as eight hex bytes, for example `02-00-00-FF-FE-00-00-01`. Set it to run two such clocks on one machine. |
+| `--domain <N>` | 0; 127 with `--ptp-profile st2059-2` | **PTP.** PTP domain (0 to 255; 0 to 127 with `st2059-2`). Domain 0 is where AES67 devices usually are: never serve on a domain you have not chosen on purpose. |
+| `--grandmaster` | off | **PTP, serves time.** Serve as PTP grandmaster at `--priority1` when no better clock is on the network, on a wired link only. Without it, the command still serves when it hears no master at all, as a clock of last resort (priority 255), on a wired link only. Conflicts with `--no-serve`. |
+| `--no-serve` | off | **PTP.** Follow PTP only; never serve time, even when no master is heard. For `ptp`, `receive` and `send`; `card` refuses it. Conflicts with `--grandmaster`. |
+| `--priority1 <N>` | 254 | **PTP.** Election priority when `--grandmaster` is given. Lower wins; devices default to 128, so the default yields to any of them. |
+| `--ptp-minor-version <0\|1>` | 1 | **PTP.** Minor version written in every PTP message sent. 1 is IEEE 1588-2019 (PTP 2.1). 0 is IEEE 1588-2008 (PTP 2.0), for older gear that refuses 2.1. Messages of either are accepted. For `ptp`, `receive` and `send`; `card` writes 2.0 and refuses 1. |
+| `--clock-id <ID>` | from the network card when `--grandmaster` is given; otherwise made up for the run | **PTP.** This machine's PTP clock identity as eight hex bytes, for example `02-00-00-FF-FE-00-00-01`. Set it to run two such clocks on one machine. |
+| `--ptp-profile <aes67\|st2059-2>` | `aes67` | **PTP.** The profile to follow by, for `ptp`, `receive` and `send` (`card` refuses `st2059-2`). `st2059-2` is SMPTE ST 2059-2: follow only (`--grandmaster` is refused), domain 127 by default, and the master is dropped 3 of its stated Announce intervals after its last Announce. It has been tried on loopback only, not against an ST 2059-2 grandmaster. |
+| `--ptp-on-link-only` | off | **PTP, receive side.** For `ptp`, `receive` and `send`: hear PTP only from addresses on the subnets of the interface's own addresses, or link-local ones. By default a master routed from another subnet is heard. PTP that came in on another interface is never heard, with or without this. |
 | `--dns-domain <DOMAIN>` | off (multicast discovery) | Find streams by asking a DNS server for the RAVENNA sessions of this domain. SAP and multicast DNS are then not used. |
 | `--dns-server <ADDR[:PORT]>` | the server this machine uses | The DNS server to ask. Needs `--dns-domain`. |
 | `-h`, `--help` | | Print help. |
 | `-V`, `--version` | | Print the version (top level only). |
 
 The global options mean nothing to `interfaces` and `devices`, which
-read none of them.
+read none of them. `discover` reads `--interface`, `--dns-domain` and
+`--dns-server` only.
 
 ## `paradiso interfaces`
 
@@ -93,13 +124,13 @@ command stops with an error.
 
 ## `paradiso send`
 
-Sends a stream as an announced multicast stream: a test tone by default,
+Sends a stream, announced over SAP when its destination is multicast: a test tone by default,
 or a sound card input, or what programs play to a PipeWire card.
 
 | Flag | Default | Meaning |
 |---|---|---|
 | `--name <NAME>` | `Paradiso tone` | Announced stream name. |
-| `--dest <ADDR>` | `239.69.x.y`, from this machine's address | Multicast group. |
+| `--dest <ADDR>` | `239.69.x.y`, from this machine's address | Multicast group, or a unicast address (ST 2110-10 clause 6.5). A stream to a unicast address is not announced over SAP: use `--sdp-out` to give the receiver its description. |
 | `--port <N>` | 5004 | UDP port. |
 | `--channels <N>` | 2 | Number of channels. |
 | `--rate <HZ>` | 48000 | One of 44100, 48000, 88200, 96000, 176400, 192000. Rates other than 48000 are tested on loopback only, not against hardware. |
@@ -113,6 +144,10 @@ or a sound card input, or what programs play to a PipeWire card.
 | `--capture-delay-ms <MS>` | 25 | How long after capture a sample is sent. Must cover the sound card's block size. |
 | `--card [NAME]` | off; `Paradiso` if given with no name | Send what programs play to a PipeWire sound card clocked by the network. Linux, in builds with the `pipewire` feature. |
 | `--card-cycle-ms <MS>` | 5 | With `--card`, the length of each cycle, which is also the delay added. 1 to 20. 1 leaves a program no room to wake late. |
+| `--secondary-interface <ADDR>` | none | Send every packet a second time, on a second leg from this interface address (SMPTE ST 2022-7), announced as one duplicated stream. PTP runs on `--interface` only. Tested on loopback, Paradiso to Paradiso only. |
+| `--secondary-dest <GROUP>` | `239.69.x.y` from the second leg's address | The second leg's destination: a multicast group, or a unicast address when `--dest` is one too (one leg multicast and the other unicast is refused). Without `--secondary-interface` the second leg is sent from `--interface` and needs a destination of its own: another port is not enough (ST 2110-10 clause 8.5). |
+| `--secondary-port <N>` | the value of `--port` | The second leg's UDP port. |
+| `--sdp-out <FILE>` | none | Write the stream's SDP description to this file, or to standard output for `-`, when the stream starts and again at each new version (a new grandmaster). A file is replaced whole (written beside it, then renamed over it). With `-`, standard output carries the description only and the status lines go to standard error. |
 | `--seconds <N>` | until Ctrl-C | Stop after this many seconds of real time. |
 
 Without a PTP master the command waits up to 15 s, then stops with an
@@ -152,7 +187,7 @@ program with bad arguments:
 
 Errors that give exit 1 include: no interface with an IPv4 address; a bad
 `--clock-id` or `--dns-server`; `--dns-server` without `--dns-domain`;
-`--no-serve` or `--ptp-minor-version` 1 with `card`; `receive` with no
+`--no-serve`, `--ptp-minor-version` 1 or `--ptp-profile st2059-2` with `card`; `--grandmaster` or a domain over 127 with `--ptp-profile st2059-2`; `receive` with no
 stream, `--sdp` or `--rtsp`; a description with no L16 or L24 audio stream,
 or a protected one; a name that fits several streams; no PTP master within
 15 s on `send` without `--free-run`; every packet failing to send; a
@@ -165,3 +200,38 @@ error only for the reasons above.
 
 Only SIGINT is handled. SIGTERM and SIGHUP end the process the usual way
 for the shell (a status above 128), without the final summary.
+
+## Examples
+
+All use documentation addresses (192.0.2.x, 198.51.100.x, 239.255.x); replace
+them with your own. `interfaces` and `devices` touch no network. `ptp`,
+`receive` and `send` follow PTP and send Delay_Req, and `send` puts a stream
+on the network: run them on a test network first.
+
+```sh
+# The interfaces, the sound card, and what is announced for 10 s
+paradiso interfaces
+paradiso devices
+paradiso discover --interface 192.0.2.10 --seconds 10
+
+# Follow PTP for a minute and never serve time
+paradiso ptp --interface 192.0.2.10 --no-serve --seconds 60
+
+# Receive a stream by part of its name and record it to a WAV file
+paradiso receive --interface 192.0.2.10 --no-serve "Mixer" --wav out.wav
+
+# Receive from a description file, with no discovery
+paradiso receive --interface 192.0.2.10 --sdp stream.sdp --play
+
+# Find streams through a DNS server instead of multicast
+paradiso discover --interface 192.0.2.10 \
+    --dns-domain audio.example.com --dns-server 198.51.100.53
+
+# Send a tone to a unicast address, write its description for the receiver
+# (this follows PTP; without a master it waits 15 s, then stops)
+paradiso send --interface 192.0.2.10 --no-serve --dest 198.51.100.20 \
+    --sdp-out tone.sdp --seconds 30
+
+# Send a tone with no PTP at all, to a multicast group
+paradiso send --interface 192.0.2.10 --free-run --dest 239.255.1.1 --seconds 30
+```

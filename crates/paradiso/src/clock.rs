@@ -32,6 +32,8 @@ impl ClockModel {
         }
     }
 
+    /// The PTP time, in nanoseconds, at local time `local_ns` (nanoseconds).
+    /// Saturates at the `i64` limits rather than panicking.
     pub fn ptp_ns(&self, local_ns: i64) -> i64 {
         // Saturating: a model built from a hostile master's times must not
         // panic, and is wrong whatever it gives.
@@ -41,6 +43,8 @@ impl ClockModel {
             .saturating_add((elapsed as f64 * self.drift).round() as i64)
     }
 
+    /// The local time, in nanoseconds, at PTP time `ptp_ns` (nanoseconds): the
+    /// inverse of [`ClockModel::ptp_ns`]. Saturates at the `i64` limits.
     pub fn local_ns(&self, ptp_ns: i64) -> i64 {
         let elapsed = ptp_ns.saturating_sub(self.ptp_ref);
         self.local_ref
@@ -86,6 +90,7 @@ pub trait ClockSource: Send + Sync {
 /// Converts between PTP time and a stream's frame count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MediaClock {
+    /// The stream's sample rate, in frames per second.
     pub sample_rate: u32,
     /// RTP timestamp at the PTP epoch (`mediaclk:direct=` in the SDP).
     pub offset: u32,

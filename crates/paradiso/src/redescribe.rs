@@ -39,10 +39,18 @@ pub enum DescriptionSource {
     /// Announced over SAP by `origin` (the announcing host), as the
     /// session `session_id` of its description's origin line: read again
     /// from its next announcement.
-    Sap { origin: IpAddr, session_id: u64 },
+    Sap {
+        /// The address of the announcing host.
+        origin: IpAddr,
+        /// The session id of the description's origin (`o=`) line.
+        session_id: u64,
+    },
     /// Fetched by RTSP DESCRIBE from this URL (a session a RAVENNA device
     /// lists, or one named by hand): fetched again.
-    Rtsp { url: String },
+    Rtsp {
+        /// The `rtsp://` URL.
+        url: String,
+    },
     /// Given once, from a file or by the caller: it cannot be read again.
     Fixed,
 }

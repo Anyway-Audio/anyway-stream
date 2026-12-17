@@ -116,6 +116,7 @@ pub struct RingWriter {
 }
 
 impl RingWriter {
+    /// The ring's size in frames: a power of two, at least 64.
     pub fn capacity_frames(&self) -> usize {
         self.shared.capacity()
     }
@@ -593,6 +594,7 @@ pub struct Snapshot<const N: usize> {
 }
 
 impl<const N: usize> Snapshot<N> {
+    /// A snapshot holding `words`.
     pub fn new(words: [u64; N]) -> Self {
         Snapshot {
             sequence: AtomicU64::new(0),
@@ -600,6 +602,8 @@ impl<const N: usize> Snapshot<N> {
         }
     }
 
+    /// Replaces the words. Takes no lock and never waits, but there must be one
+    /// writer at a time.
     pub fn write(&self, words: [u64; N]) {
         self.sequence.fetch_add(1, ORDER);
         for (cell, word) in self.words.iter().zip(words) {

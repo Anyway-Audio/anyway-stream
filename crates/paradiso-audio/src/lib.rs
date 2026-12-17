@@ -4,6 +4,8 @@
 
 //! Sound card input and output through the system's audio API.
 
+#![deny(missing_docs)]
+
 use std::error::Error;
 use std::fmt::Display;
 use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, AtomicU8, Ordering};
@@ -120,6 +122,15 @@ fn find_device(
     Ok(devices.swap_remove(index))
 }
 
+/// Prints the host's sound devices to standard output, outputs then inputs,
+/// one per line: direction, id, name, the device's default sample rate and
+/// channel count (or `unavailable`), and `(default)` on the default of each
+/// direction. A device whose name does not tell it from another gets a hint
+/// from the system's longer description.
+///
+/// # Errors
+///
+/// The system's error if it cannot list the devices.
 pub fn list_devices() -> Result<()> {
     let host = cpal::default_host();
     let show = |direction: &str, device: &cpal::Device, config, default: &Option<String>| {
@@ -344,7 +355,10 @@ impl PlayerStats {
 /// dropped.
 pub struct Player {
     output: Output,
+    /// The playout loop's counters, readable while it runs.
     pub stats: Arc<PlayerStats>,
+    /// The device and its format, as a line to show: name, sample rate,
+    /// channels and sample format.
     pub description: String,
 }
 
@@ -749,6 +763,8 @@ pub struct Output {
     _stream: cpal::Stream,
     control: Control,
     failure: DeviceFailure,
+    /// The device and its format, as a line to show: name, sample rate,
+    /// channels and sample format.
     pub description: String,
     channels: usize,
     rate: u32,
@@ -985,8 +1001,12 @@ fn start(
 /// A running input stream. Capture stops when this is dropped.
 pub struct Recorder {
     _stream: cpal::Stream,
+    /// Where the captured audio is read from, at `device_rate`.
     pub buffer: CaptureReader,
+    /// The device's sample rate, in frames per second.
     pub device_rate: u32,
+    /// The device and its format, as a line to show: name, sample rate,
+    /// channels and sample format.
     pub description: String,
 }
 
@@ -1062,6 +1082,8 @@ pub struct Input {
     _stream: cpal::Stream,
     reader: CaptureReader,
     failure: DeviceFailure,
+    /// The device and its format, as a line to show: name, sample rate,
+    /// channels and sample format.
     pub description: String,
     channels: usize,
     rate: u32,

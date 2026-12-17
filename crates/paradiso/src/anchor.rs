@@ -559,106 +559,191 @@ pub enum SourceKind {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ReceiveEvent {
     /// The sender restarted, told this way.
-    SenderRestarted { kind: RestartKind },
+    SenderRestarted {
+        /// How the restart was told.
+        kind: RestartKind,
+    },
     /// Every packet's transit has been beyond the limit for 1 s with the
     /// clock locked: the timestamps do not agree with the offset they are
     /// read with. Playback is held from here.
-    TimestampsImpossible { transit_ns: i64 },
+    TimestampsImpossible {
+        /// The last packet's transit (arrival less timestamp), in nanoseconds; negative if the packet arrived before its timestamp.
+        transit_ns: i64,
+    },
     /// The description is being read again from where it came from.
-    WaitingForDescription { from: SourceKind },
+    WaitingForDescription {
+        /// Where the description is being read from.
+        from: SourceKind,
+    },
     /// Still held after `waited_ns`: said once a minute.
-    StillWaiting { waited_ns: i64, from: SourceKind },
+    StillWaiting {
+        /// How long playback has been held, in nanoseconds.
+        waited_ns: i64,
+        /// Where the description is awaited from.
+        from: SourceKind,
+    },
     /// The description's source filter named other sources than the stream
     /// was joined for: the group was joined again for these.
-    SourcesFollowed { sources: Vec<Ipv4Addr> },
+    SourcesFollowed {
+        /// The sender addresses the description now names, which packets are taken from.
+        sources: Vec<Ipv4Addr>,
+    },
     /// Held for 5 minutes (the longest RFC 2974 lets announcements be
     /// apart) with no description that fits: said once. Still held.
-    GaveUpWaiting { from: SourceKind },
+    GaveUpWaiting {
+        /// Where the description was awaited from.
+        from: SourceKind,
+    },
     /// It cannot be read again; playback stays held until the timestamps
     /// agree with it again by themselves.
     NoFreshDescription,
     /// Read again, it says what it said: the timestamps still disagree.
     DescriptionUnchanged,
     /// Reading it again failed.
-    DescriptionFailed { error: String },
+    DescriptionFailed {
+        /// Why reading it failed, as a sentence.
+        error: String,
+    },
     /// Its media clock offset changed.
-    DescriptionChanged { from: u32, to: u32 },
+    DescriptionChanged {
+        /// The offset the stream was played with, in RTP timestamp units.
+        from: u32,
+        /// The offset the new description gives, in RTP timestamp units.
+        to: u32,
+    },
     /// The offset changed, but the stream's timestamps still follow the
     /// old one: kept, to be taken if the timestamps move to it soon.
-    ChangeNotYetFollowed { to: u32 },
+    ChangeNotYetFollowed {
+        /// The offset the new description gives, in RTP timestamp units.
+        to: u32,
+    },
     /// It names another grandmaster in the same domain.
-    GrandmasterNamed { grandmaster: ClockIdentity },
+    GrandmasterNamed {
+        /// The clock identity the description names.
+        grandmaster: ClockIdentity,
+    },
     /// It names a reference clock of another kind than the one the stream
     /// was played by: waited out.
-    ClockReferenceChanged { now: String },
+    ClockReferenceChanged {
+        /// The new reference clock, as the description writes it.
+        now: String,
+    },
     /// A description that changed (`what`), heard while the stream plays
     /// well and with no sender restart in the last minute: not acted on.
     /// Said at most once a minute.
-    ChangeIgnored { what: String },
+    ChangeIgnored {
+        /// What changed, as a short phrase.
+        what: String,
+    },
     /// A description with media clock offset `to` (played by: `from`),
     /// heard from the stream's sender while the stream is stopped: kept,
     /// the newest only, for at most [`STOPPED_DESCRIPTION_KEPT_NS`], and
     /// taken if the stream's packets return following it and not the
     /// offset played by.
-    DescriptionKeptWhileStopped { from: u32, to: u32 },
+    DescriptionKeptWhileStopped {
+        /// The offset the stream was played with, in RTP timestamp units.
+        from: u32,
+        /// The offset of the description kept, in RTP timestamp units.
+        to: u32,
+    },
     /// Announcements of the session came from another address than the
     /// stream's packets (`count` of them since this was last said): not
     /// acted on. Said at most once a minute.
     AnnouncementFromElsewhere {
+        /// The address the announcements came from.
         from: IpAddr,
+        /// The address the stream's packets came from.
         sender: IpAddr,
+        /// How many announcements came from `from` since this was last said.
         count: u64,
     },
     /// Playing again at this offset after `held_ns` held.
-    Reanchored { offset: u32, held_ns: i64 },
+    Reanchored {
+        /// The media clock offset now played with, in RTP timestamp units.
+        offset: u32,
+        /// How long playback was held, in nanoseconds.
+        held_ns: i64,
+    },
     /// The stream's packets returned following the description kept while
     /// it was stopped (see [`ReceiveEvent::DescriptionKeptWhileStopped`]):
     /// re-anchored on its `offset` at once, with no wait for another.
-    ReanchoredOnReturn { offset: u32 },
+    ReanchoredOnReturn {
+        /// The media clock offset now played with, in RTP timestamp units.
+        offset: u32,
+    },
     /// The timestamps agree with the offset again by themselves.
-    TimestampsAgreeAgain { held_ns: i64 },
+    TimestampsAgreeAgain {
+        /// How long playback was held, in nanoseconds.
+        held_ns: i64,
+    },
     /// The machine slept this long: playback is held until the stream's
     /// timestamps are checked against the clock again, once it has a time
     /// again after the sleep.
-    Slept { slept_ns: i64 },
+    Slept {
+        /// How long the machine slept, in nanoseconds.
+        slept_ns: i64,
+    },
     /// After the sleep, the stream's timestamps agree with the clock (the
     /// sender carried on as it was), or no packet came to check them by:
     /// playing again after `held_ns`.
-    CheckedAfterSleep { held_ns: i64 },
+    CheckedAfterSleep {
+        /// How long playback was held, in nanoseconds.
+        held_ns: i64,
+    },
     /// The fresh description cannot be played as the stream was: the
     /// session has ended.
-    DescriptionRefused { reason: String },
+    DescriptionRefused {
+        /// Why, as a sentence.
+        reason: String,
+    },
     /// The network interface the stream is received on went away (its
     /// address is no longer the machine's): playback is held until it is
     /// back (see [`crate::link`]).
     InterfaceGone,
     /// It is back, and the stream's group joined again after `away_ns`.
-    InterfaceBack { away_ns: i64 },
+    InterfaceBack {
+        /// How long the interface was gone, in nanoseconds.
+        away_ns: i64,
+    },
     /// The description, read again and taken (from the stream's sender,
     /// while its playback is held or in the minute after a sender
     /// restart), changed what it says the media clock is, from `from` to
     /// `to`, in a way that changes how the stream is timed.
     MediaClockChanged {
+        /// The kind of media clock the stream was timed by.
         from: MediaClockKind,
+        /// The kind it is timed by now.
         to: MediaClockKind,
     },
     /// Its media clock is now one not derived from PTP (`kind`: the
     /// sender's own, or a form not known): played from its packets'
     /// arrival from here (see [`crate::stream_clock`]), not by PTP.
-    RetimedFromPackets { kind: MediaClockKind },
+    RetimedFromPackets {
+        /// The media clock's kind.
+        kind: MediaClockKind,
+    },
     /// Its media clock is now derived from PTP again: played by the PTP
     /// clock at this media clock offset from here.
-    RetimedByPtp { offset: u32 },
+    RetimedByPtp {
+        /// The media clock offset played with, in RTP timestamp units.
+        offset: u32,
+    },
     /// The description says the media clock is derived from PTP again,
     /// but the session cannot play it by PTP (`why`): still played from
     /// its packets' arrival.
-    KeptOnArrival { why: String },
+    KeptOnArrival {
+        /// Why PTP cannot be used, as a sentence.
+        why: String,
+    },
     /// The description gives a unicast destination that is not one of this
     /// machine's addresses (said at the start). The stream's port is bound
     /// on every address of the machine, so it is received if it is sent
     /// here all the same; a description that names its sender's address
     /// as the destination looks so.
-    NotThisMachinesAddress { address: Ipv4Addr },
+    NotThisMachinesAddress {
+        /// The destination address the description gives.
+        address: Ipv4Addr,
+    },
 }
 
 fn seconds(ns: i64) -> f64 {
