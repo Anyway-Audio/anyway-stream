@@ -43,9 +43,12 @@ marked **Breaking**. From beta 1 see "What beta means" below.
   - Serving, Delay_Req rates are kept per requester, a port identity
     from one address (per identity before), for 256 requesters (64
     before). A requester already answered (twice, over at least 500 ms)
-    has 2 Delay_Reqs a second of its own beside the shared 1024, and its
-    record is never pushed out by new requesters, only forgotten 64 s
-    after its last answered request. Before, requests each from a new
+    has 2 Delay_Reqs a second of its own beside the shared 1024, which
+    needs no token of its address (so spoofing its address under other
+    identities cannot starve it; at most 8 requesters are recorded for
+    one address), and its record is never pushed out by new requesters,
+    only forgotten 64 s after its last answered request (refused
+    requests do not count, so 64 s of refusals lose it). Before, requests each from a new
     spoofed address and identity drained the one shared total and every
     real follower went unanswered, and requests under a follower's
     identity from any address spent that follower's own bucket. At most

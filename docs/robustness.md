@@ -62,7 +62,7 @@ allocator), and is stated per message in `paradiso-dns`'s README for DNS.
 | PTP path delay | -1 ms to 10 ms, answer within 1 s of its request | not used, counted (`delay_resps_refused`) | one way across a LAN is under a ms to a few; 10 ms is the widest lock bound |
 | PTP path delay change | the lock bound (1 ms by default) from the delay the lock stands on; at most one in 10 s | lock withdrawn, `PtpEvent::PathDelayChanged`, relocked; within 10 s of one, the delay the lock stands on is kept | the time given never moves by it unannounced |
 | PTP grandmaster changes of one master | reported when named in 2 Announces in a row, at most once in 10 s | the report waits: the old grandmaster is reported one announce interval more, and a second change within 10 s up to 10 s late; the master's Syncs are measured all along, so its time is followed at once | each report is a new session version of every stream sent |
-| PTP Delay_Reqs answered when serving | 128 a second and 32 at once per requester (a port identity from one address); 256 a second and 64 at once per address; then either 2 a second and 4 at once reserved to each established requester (answered twice, the first at least 500 ms before) or 1024 a second and 256 at once shared by all; at most 1536 a second in all; 256 requesters' and 64 addresses' rates kept, in tables made once; an established requester is never pushed out by a new one, only forgotten 64 s after its last answered request (a refused one does not count); a new requester while all 256 are established is answered from the shared total alone, untracked | unanswered, counted (`delay_reqs_refused`) | ST 2059-2's fastest Delay_Req rate is 128 a second; the reserve keeps a follower already answered answered through a flood from spoofed addresses and identities |
+| PTP Delay_Reqs answered when serving | 128 a second and 32 at once per requester (a port identity from one address); 256 a second and 64 at once per address; then either 2 a second and 4 at once reserved to each established requester (answered twice, the first at least 500 ms before), which needs no token of the address, or 1024 a second and 256 at once shared by all (with the address's token); at most 1536 a second in all; 256 requesters' (at most 8 from one address, so at most 8 x 2 a second paid from reserves towards one address beside its 256) and 64 addresses' rates kept, in tables made once; an established requester is never pushed out by a new one, only forgotten 64 s after its last answered request (a refused one does not count); a new requester while all 256 are established is answered from the shared total alone, untracked | unanswered, counted (`delay_reqs_refused`) | ST 2059-2's fastest Delay_Req rate is 128 a second; the reserve keeps a follower already answered answered through a flood from spoofed addresses and identities |
 | PTP arrivals | the service's interface, by index (Linux and macOS; Windows does not say, and there it is not checked), with `IP_MULTICAST_ALL` off on Linux; with `PtpConfig::on_link_only` (`--ptp-on-link-only`, off by default) also a source on a subnet of the interface's addresses as they are now, or link-local (only link-local while the interface holds no address; not checked where the system does not list the interface); the interface looked up again by its address when it comes back and, at most once a second, when a message comes in on another index (an adapter plugged in again, a bridge rebuilt), and a new index taken | not heard, counted (`off_link_discarded`); while the interface cannot be found, heard unchecked and counted (`arrivals_unchecked`) | off by default because AES67 lets a master be routed from another subnet, and a device on a link-local address beside a host with a DHCP one is common |
 | RTP sequence numbers remembered | 1024 | overwritten | duplicate or late |
 | Bench control line | 4096 bytes, 96 fields, 400-byte texts | line refused | stated in `wire.rs` |
@@ -218,12 +218,19 @@ known:
   address the sender chooses. A flood of them, each from a new address
   and identity, drains only that shared total: a follower already
   established (answered twice over at least 500 ms) is answered from its
-  own reserve of 2 a second. A requester is a port identity from one
-  address, so requests under a follower's identity from another address
-  spend nothing of that follower's. Not protected: a follower that first
-  asks during such a flood (it may not be answered until the flood
-  stops); a forger that spoofs both an established follower's address
-  and its identity; followers beyond the first 256 established (a
+  own reserve of 2 a second, which needs no token of its address. A
+  requester is a port identity from one address, so requests under a
+  follower's identity from another address spend nothing of that
+  follower's, and requests spoofing its address under other identities
+  spend only the address's bucket, which its reserve does not need. At
+  most 8 requesters are recorded for one address; more identities from
+  it are answered untracked. Not protected: a follower that first asks
+  during such a flood (it may not be answered until the flood stops); a
+  newcomer at an address whose 8 records a forger has filled; a forger
+  that spoofs both an established follower's address and its identity,
+  emptying its own bucket (after 64 s of refusals the follower's record
+  and reserve are forgotten, and it must be answered twice over 500 ms
+  again to regain them); followers beyond the first 256 established (a
   master with more than 256 followers, or records a forger has
   established and keeps answered at any time), which are answered from
   the shared total alone and starve in such a flood; and an established
