@@ -1542,6 +1542,11 @@ What Paradiso bounds:
   does on Linux.
 - What was dropped or left out is counted.
 
+ST 2022-7 receive (`ReceiveSession::start_redundant`, library only): the
+check that a leg takes only what was sent to its own address or group
+exists on Linux and macOS only; on Windows it is off, so a host on one
+network can feed what is counted as the other leg.
+
 What it does not stop: a forged Announce of a better master will be
 followed, and forged audio sent to a stream's address will be played. Do
 not run it on an untrusted or public network. The readers, the limits and

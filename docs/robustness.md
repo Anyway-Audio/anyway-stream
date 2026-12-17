@@ -29,6 +29,15 @@ What reading one message sets aside is at most 64 bytes per input byte
 plus 8 KiB for the readers in `paradiso-proto` (counted by a test
 allocator), and is stated per message in `paradiso-dns`'s README for DNS.
 
+## Two-leg receive (ST 2022-7)
+
+Each leg also takes only packets sent to its own address or group where
+the system says where a datagram was sent: on Linux and macOS. On
+Windows that check is off. A leg is bound to `0.0.0.0` and takes a
+unicast datagram to its port arriving on any interface, so a host on one
+network can feed what is counted as another leg. The per-leg counts and
+states are not evidence of which network a packet came from there.
+
 ## The limits
 
 | What | Bound | At the bound | Why this number |

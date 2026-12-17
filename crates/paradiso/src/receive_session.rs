@@ -1511,6 +1511,16 @@ impl ReceiveSession {
     ///   be one of this machine's when another leg uses its port), and
     ///   where the system says where each packet was sent (Linux, macOS)
     ///   a leg takes only what was sent to its own address or group.
+    ///
+    /// # Trust
+    ///
+    /// The check that a leg takes only what was sent to its own address
+    /// or group exists on Linux and macOS only. On Windows it is off: a
+    /// leg's socket is bound to `0.0.0.0` and a unicast datagram to its
+    /// port, arriving on any interface, can be counted as that leg's. A
+    /// host on one network can then feed what is counted as the other
+    /// leg, so the per-leg counts and states are not evidence of which
+    /// network a packet came from.
     pub fn start_redundant(
         legs: &[Leg],
         clock: ReceiveClock,
