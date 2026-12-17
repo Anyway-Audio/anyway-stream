@@ -1514,6 +1514,22 @@ impl ReceiveSession {
     ///
     /// # Trust
     ///
+    /// Both networks must be trusted, and a leg is not a defence against
+    /// the other. A host that can send to one leg can lie on it, and one
+    /// lying leg can:
+    /// - carry the stream ahead (up to the ring in one step, or further
+    ///   in chained steps), so that the honest leg's packets come behind
+    ///   the stream and, past the ring, are stale: the honest leg then no
+    ///   longer delivers the stream, and the liar may take it anywhere,
+    ///   for the rest of the session, while the honest leg is healthy;
+    /// - substitute audio with copies that come first;
+    /// - take the stream elsewhere while the honest leg is down.
+    ///
+    /// `Disagreement::Stop` turns byte disagreements between legs into
+    /// a stop; only authenticated audio defends fully. So a second leg on
+    /// a less trusted network (a shared or contractor VLAN) does not leave
+    /// the trusted leg in charge: either leg can take over the stream.
+    ///
     /// The check that a leg takes only what was sent to its own address
     /// or group exists on Linux and macOS only. On Windows it is off: a
     /// leg's socket is bound to `0.0.0.0` and a unicast datagram to its
