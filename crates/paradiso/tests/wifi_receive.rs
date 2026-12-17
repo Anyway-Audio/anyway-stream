@@ -11,7 +11,6 @@ use paradiso::clock::MediaClock;
 use paradiso::playout::{LinkOffset, OffsetStep, Playout};
 use paradiso::proto::pcm::Encoding;
 use paradiso::receiver::{Receiver, ReceiverConfig};
-use paradiso::resample::TAPS;
 use paradiso::ring::RingReader;
 use paradiso::sender::Packetizer;
 use paradiso::stream_clock::StreamClock;
@@ -236,7 +235,7 @@ impl Bench {
         };
         let block = BLOCK as u32;
         let delay = (AHEAD_NS * RATE as i64 / SECOND) as u32;
-        let card = delay + block + (TAPS / 2) as u32;
+        let card = delay + block + self.playout.reach_ahead();
         match self.offset.before_block(card, block) {
             OffsetStep::Settling => return,
             OffsetStep::Play { raised } => {
@@ -258,7 +257,7 @@ impl Bench {
         );
         self.playout.render(&mut self.reader, target, &mut self.out);
         if let (Some(newest), Some((next, part))) = (self.reader.head(), self.playout.position()) {
-            let needed = next.wrapping_add((TAPS / 2) as u32);
+            let needed = next.wrapping_add(self.playout.reach_ahead());
             let margin = newest.wrapping_sub(needed) as i32;
             let arrived = newest.wrapping_sub(self.last_newest.unwrap_or(newest));
             self.last_newest = Some(newest);

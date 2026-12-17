@@ -26,7 +26,6 @@ use std::sync::Arc;
 use crate::clock::{ClockModel, MediaClock};
 use crate::playout::{FrameSource, Playout};
 use crate::proto::pcm::Encoding;
-use crate::resample::TAPS;
 use crate::ring::{self, RingReader, RingWriter, Snapshot};
 use crate::send_session::{
     check_channels, check_format, PacketSource, SendError, FRAMES_PER_PACKET, SAMPLE_RATE,
@@ -85,8 +84,9 @@ impl CaptureWriter {
 /// The sender's side of a capture buffer. A clone reads the same audio
 /// from its own position, and counts its own underruns from zero.
 ///
-/// As a [`FrameSource`] it gives only `read_frames` and keeps the trait's
-/// other defaults: a [`crate::playout::Playout`] over it counts every
+/// As a [`FrameSource`] it gives only `read_frames`, `newest` and
+/// `generation`, and
+/// keeps the trait's other defaults: a [`crate::playout::Playout`] over it counts every
 /// frame as audio, so its delivery log (see [`crate::delivery`]) says
 /// nothing about frames read before they were captured, which come out
 /// as silence.
@@ -124,6 +124,16 @@ impl CaptureReader {
 impl FrameSource for CaptureReader {
     fn read_frames(&mut self, position: u32, out: &mut [f32]) {
         self.ring.read(position, out);
+    }
+
+    // The card's audio is written in order with no gaps, so every frame
+    // before the head is audio for good.
+    fn newest(&mut self) -> Option<u32> {
+        self.ring.head()
+    }
+
+    fn generation(&mut self) -> Option<u64> {
+        Some(self.ring.generation())
     }
 }
 
@@ -177,8 +187,9 @@ pub struct CaptureSource {
 
 /// The fastest card a capture source takes. A packet's audio (4 ms at
 /// most, from a card up to 768 kHz feeding a 44.1 kHz stream: about 3,400
-/// frames), with the resampler's reach, stays within what [`Playout`] sets
-/// aside, so that rendering never asks for memory.
+/// frames), with the resampler's reach, is what its [`Playout`] sets aside
+/// (see [`Playout::with_max_block`]), so that rendering never asks for
+/// memory.
 const MAX_DEVICE_RATE: u32 = 768_000;
 
 impl CaptureSource {
@@ -248,7 +259,13 @@ impl CaptureSource {
         }
         Ok(CaptureSource {
             reader,
-            playout: Playout::new(device_channels, device_rate, stream_rate),
+            // A packet at a time: no more need be set aside.
+            playout: Playout::with_max_block(
+                device_channels,
+                device_rate,
+                stream_rate,
+                packet_frames as usize,
+            ),
             device_channels,
             device_rate,
             stream_rate,
@@ -323,7 +340,7 @@ impl PacketSource for CaptureSource {
             Some(target) => {
                 self.playout.render(&mut self.reader, target, block);
                 if let Some((next, _)) = self.playout.position() {
-                    let needed = next.wrapping_add((TAPS / 2) as u32);
+                    let needed = next.wrapping_add(self.playout.reach_ahead());
                     let margin = self.reader.head().wrapping_sub(needed) as i32;
                     self.margin_frames = self.margin_frames.min(margin);
                 }

@@ -60,6 +60,11 @@ struct Shared {
     /// Frames the writer stored behind `played`: see
     /// [`RingWriter::note_late`].
     arrived_late: AtomicU64,
+    /// Twice the times audio already held was changed (by a reset, or by
+    /// a store of other audio over a frame already written), plus one
+    /// while a change is under way: a sequence lock's count. See
+    /// [`RingReader::generation`].
+    generation: AtomicU64,
 }
 
 impl Shared {
@@ -84,6 +89,7 @@ pub fn ring(channels: usize, capacity_frames: usize) -> (RingWriter, RingReader)
         played: AtomicU64::new(NO_HEAD),
         restarts: Snapshot::new([0, NO_HEAD]),
         arrived_late: AtomicU64::new(0),
+        generation: AtomicU64::new(0),
     });
     (
         RingWriter {
@@ -162,11 +168,15 @@ impl RingWriter {
     /// A playout that says how far it has played just after may set it
     /// from the old stream again, until it reads the new one.
     pub fn reset(&mut self) {
+        // Odd while it is under way, even again once done: a reader that
+        // sees anything of it sees the generation odd or moved.
+        self.shared.generation.fetch_add(1, ORDER);
         // Every number written is below `head_number`, which stays as the
         // least the next stream's frames are numbered from.
         self.head = None;
         self.shared.head.store(NO_HEAD, ORDER);
         self.shared.played.store(NO_HEAD, ORDER);
+        self.shared.generation.fetch_add(1, ORDER);
     }
 
     /// Whether the ring holds every one of the `frames` frames from
@@ -286,6 +296,7 @@ impl RingWriter {
     fn store(&self, position: u32, samples: &[f32]) {
         let shared = &*self.shared;
         let first = self.number(position);
+        let mut changed = false;
         for (index, frame) in samples.chunks_exact(shared.channels).enumerate() {
             let frame_slot = position.wrapping_add(index as u32) as usize & shared.mask;
             // A reader looks at the mark before the samples: marked last,
@@ -293,16 +304,34 @@ impl RingWriter {
             // (A slot about to hold another frame is below the floor
             // first: see `put`.)
             let slot = frame_slot * shared.channels;
+            let number = first + index as u64 + 1;
+            // A frame already held, brought again with other audio (an old
+            // stream's packet over a new one's): the generation goes odd
+            // before any of it is stored, and even again after the put's
+            // last store. The same audio again (a duplicate, a second leg)
+            // changes nothing read, and moves nothing.
+            if !changed && shared.written[frame_slot].load(ORDER) == number {
+                changed = shared.samples[slot..slot + shared.channels]
+                    .iter()
+                    .zip(frame)
+                    .any(|(cell, sample)| cell.load(ORDER) != sample.to_bits());
+                if changed {
+                    shared.generation.fetch_add(1, ORDER);
+                }
+            }
             for (cell, sample) in shared.samples[slot..slot + shared.channels]
                 .iter()
                 .zip(frame)
             {
                 cell.store(sample.to_bits(), ORDER);
             }
-            shared.written[frame_slot].store(first + index as u64 + 1, ORDER);
+            shared.written[frame_slot].store(number, ORDER);
             #[cfg(test)]
             self.slot_stores
                 .set(self.slot_stores.get() + 1 + shared.channels as u64);
+        }
+        if changed {
+            shared.generation.fetch_add(1, ORDER);
         }
     }
 }
@@ -357,7 +386,8 @@ impl RingReader {
     /// `out.len()` a multiple of the channel count). Frames that have not
     /// been written, or that the ring no longer holds, come out as silence.
     pub fn read(&mut self, position: u32, out: &mut [f32]) {
-        self.read_into(position, out, None);
+        let frames = out.len() / self.shared.channels;
+        self.read_into(position, frames, out, None);
     }
 
     /// [`RingReader::read`], also saying in `marks` what each frame was
@@ -368,13 +398,27 @@ impl RingReader {
     /// frame being written at the very moment it is read may be marked as
     /// it was just before or just after.
     pub fn read_marked(&mut self, position: u32, out: &mut [f32], marks: &mut [FrameState]) {
-        self.read_into(position, out, Some(marks));
+        let frames = out.len() / self.shared.channels;
+        self.read_into(position, frames, out, Some(marks));
     }
 
-    fn read_into(&mut self, position: u32, out: &mut [f32], mut marks: Option<&mut [FrameState]>) {
+    /// [`RingReader::read_marked`] without the audio: only what each frame
+    /// is, one entry of `marks` each. Counts underruns as a read does.
+    pub fn marks(&mut self, position: u32, marks: &mut [FrameState]) {
+        let frames = marks.len();
+        self.read_into(position, frames, &mut [], Some(marks));
+    }
+
+    /// Reads `frames` frames into `out`, or none if `out` is empty.
+    fn read_into(
+        &mut self,
+        position: u32,
+        frames: usize,
+        out: &mut [f32],
+        mut marks: Option<&mut [FrameState]>,
+    ) {
         let shared = &*self.shared;
         let channels = shared.channels;
-        let frames = out.len() / channels;
         let mut mark = |index: usize, state: FrameState| {
             if let Some(slot) = marks.as_deref_mut().and_then(|m| m.get_mut(index)) {
                 *slot = state;
@@ -389,7 +433,12 @@ impl RingReader {
             return;
         };
         let head = head_number as u32;
-        for (index, frame) in out.chunks_exact_mut(channels).enumerate() {
+        let audio = !out.is_empty();
+        for index in 0..frames {
+            let frame = match audio {
+                true => &mut out[index * channels..(index + 1) * channels],
+                false => &mut [][..],
+            };
             let at = position.wrapping_add(index as u32);
             let age = head.wrapping_sub(at) as i32;
             if age > 0 && age as usize <= shared.capacity() {
@@ -399,7 +448,7 @@ impl RingReader {
                 // jump skipped, or older) is silence, whatever it holds.
                 let written =
                     shared.written[frame_slot].load(ORDER) == head_number - age as u64 + 1;
-                if written {
+                if written && audio {
                     for (sample, cell) in
                         frame.iter_mut().zip(&shared.samples[slot..slot + channels])
                     {
@@ -433,7 +482,9 @@ impl RingReader {
         let stale = floor.wrapping_sub(position) as i32;
         if stale > 0 {
             let stale = (stale as usize).min(frames);
-            out[..stale * channels].fill(0.0);
+            if audio {
+                out[..stale * channels].fill(0.0);
+            }
             for index in 0..stale {
                 mark(index, FrameState::NotHeld);
             }
@@ -511,6 +562,16 @@ impl RingReader {
         self.shared.arrived_late.load(ORDER)
     }
 
+    /// A sequence lock's count over changes to audio the ring held: odd
+    /// while one is under way, and moved by two for each (a
+    /// [`RingWriter::reset`], or a [`RingWriter::put`] of other audio over
+    /// a frame it held; a duplicate of the same audio is no change). A
+    /// reader that finds it even before a read and the same after read
+    /// nothing changed. One load.
+    pub fn generation(&self) -> u64 {
+        self.shared.generation.load(ORDER)
+    }
+
     /// How many times the writer has said the stream restarted (see
     /// [`RingWriter::note_restart`]), and where the old stream ended when it
     /// last did. Never waits: while the writer is saying it, the last
@@ -580,6 +641,18 @@ impl FrameSource for RingReader {
 
     fn arrived_late_frames(&mut self) -> u64 {
         RingReader::arrived_late_frames(self)
+    }
+
+    fn read_marks(&mut self, position: u32, marks: &mut [FrameState]) {
+        self.marks(position, marks);
+    }
+
+    fn generation(&mut self) -> Option<u64> {
+        Some(RingReader::generation(self))
+    }
+
+    fn newest(&mut self) -> Option<u32> {
+        self.head()
     }
 }
 
@@ -840,11 +913,40 @@ mod tests {
         reader.read(96, &mut plain);
         assert_eq!(marked, plain);
         assert_eq!(reader.underrun_frames(), 12);
+        // Marks alone: the same, and the same underruns.
+        let mut alone = [Audio; 32];
+        reader.marks(96, &mut alone);
+        assert_eq!(alone, marks);
+        assert_eq!(reader.underrun_frames(), 16);
         // Beyond what the ring holds.
         writer.put(300, &block(300, 8));
         let mut marks = [Audio; 8];
         reader.read_marked(200, &mut [0.0; 16], &mut marks);
         assert_eq!(marks, [NotHeld; 8]);
+    }
+
+    #[test]
+    fn the_generation_moves_when_audio_held_changes_and_only_then() {
+        let (mut writer, reader) = ring(2, 64);
+        assert_eq!(reader.generation(), 0);
+        writer.put(100, &block(100, 8));
+        writer.put(116, &block(116, 8));
+        assert_eq!(reader.generation(), 0, "new frames, and a gap");
+        writer.put(108, &block(108, 8));
+        assert_eq!(reader.generation(), 0, "the gap filled");
+        writer.put(100, &block(100, 8));
+        assert_eq!(reader.generation(), 0, "the same audio again");
+        let mut other = block(104, 8);
+        other[5] += 0.25;
+        writer.put(104, &other);
+        assert_eq!(reader.generation(), 2, "a held frame given other audio");
+        let mut out = [0.0f32; 16];
+        reader.clone().read(104, &mut out);
+        assert_eq!(out, other[..16]);
+        writer.reset();
+        assert_eq!(reader.generation(), 4, "forgotten");
+        writer.put(104, &block(104, 8));
+        assert_eq!(reader.generation(), 4, "a new stream's first frames");
     }
 
     #[test]

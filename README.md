@@ -140,7 +140,54 @@ Since 0.1.0-beta.2 (unreleased; see [CHANGELOG.md](CHANGELOG.md)):
   capture margin shrinks by as much); and a 44.1 kHz output takes 1.5
   times the resampler's arithmetic. A 44.1 kHz source played at 48 kHz
   keeps 64 taps: -0.0136 dB at 20 kHz, and the image of a 20 kHz tone
-  lands at 23.9 kHz, above the audible band, at -57.1 dBFS.
+  (tone 1 dB below full scale) lands at 23.9 kHz, above the audible band,
+  at -57.1 dBFS.
+- Fixed, sound: a source at about 1.84 times the output's rate or more (a 96 or
+  192 kHz stream on a 44.1 or 48 kHz card, or a capture card at up to
+  768 kHz sent as a slower stream) lost up to 1.7 dB at 20 kHz for a
+  192 kHz stream (4.5 dB for a 768 kHz card), and let what was above the
+  output's band fold into the top of the audible band: -48 dBFS from a
+  96 kHz stream on a 48 kHz card, -20 dBFS from a 192 kHz one, -8.8 dBFS
+  from a 768 kHz card (tone 1 dB below full scale). The playout now halves
+  such a source with halfband filters before the resampler, as often as
+  leaves it at least 44.1/48 of the output's rate; measured at 100 ppm
+  fast and 1,000 ppm slow, a source from 44.1 to 768 kHz on any output
+  from 44.1 to 192 kHz no faster than the source is flat to 20 kHz
+  within 0.01 dB and folds nothing below 20 kHz above -110 dBFS (tested);
+  in the 36 pairs where the source is at least 1.5 times the output, the
+  measured figures are 0.0000 dB and -116 dBFS or less. A 44.1 kHz family source on a 48 kHz
+  output is halved to 44.1 kHz and keeps that pair's -0.0136 dB at 20 kHz
+  (the 64-tap 44.1 to 48 kHz kernel, kept so that pair plays exactly what
+  it did; the library's test allows 0.0137 dB for these paths, 0.01 dB
+  for every other).
+  The cost: such a source is read further ahead, 141 frames at 96 kHz
+  (1.47 ms, was 0.50 ms), 295 at 192 kHz (1.54 ms, was 0.25 ms), 177 at
+  88.2 kHz (2.01 ms) and 367 at 176.4 kHz (2.08 ms), and the delay to a
+  card grows by as much; and it costs more arithmetic, kept down because
+  halved audio is kept from one block to the next where final (late audio
+  filling a gap is always used): measured, 64 channels on
+  one core, a 192 kHz stream on a 48 kHz card takes 3 to 5% of the block's
+  time (the kernel alone took 3 to 5%), a 768 kHz capture card for a
+  44.1 kHz stream 8 to 12% (p99 14 to 15% at 32-frame blocks, 21% on a
+  busier machine). Streams
+  at the card's rate, and a 44.1 kHz stream on a 48 kHz card, play exactly
+  what they did.
+- Fixed, real-time: a playout set aside 16,384 frames of source, which a
+  4,096-frame block of a 192 kHz stream on a 48 kHz card (or 176.4 or
+  192 kHz on 44.1 kHz) outgrew, so the sound card's thread allocated.
+  `playout::Playout::with_max_block` sets aside room for the largest block
+  at the given pair of rates; `Playout::new` covers blocks up to
+  `playout::MAX_BLOCK_FRAMES` (8,192).
+- New, `paradiso`: `Playout::reach_ahead`, the stream frames past the read
+  position a block needs (`TAPS / 2`, 48, with no halving). Code that
+  added `TAPS / 2` for the look-ahead should use it.
+  `FrameSource::newest`, `FrameSource::generation` and
+  `FrameSource::read_marks` let a playout keep halved audio between
+  blocks (`RingReader` gives all three; `RingReader::generation` is a
+  sequence lock's count over changes to audio it held, odd while one is
+  under way); a source without them is halved afresh every block. A
+  playout writes its buffers once when made, up to
+  `playout::MAX_TOUCHED_BYTES` (32 MiB).
 - Breaking, `paradiso` (and so `paradiso-audio` callers that size
   buffers by it): `resample::TAPS`, the resampler's reach and the number of
   frames `SincKernel::interpolate` must be given, is 96, not 64; the frame
@@ -1085,8 +1132,14 @@ by reading at a steered fractional rate through a windowed sinc (96 taps
 for a 44.1 kHz output, 64 for the others; flat within 0.01 dB to 20 kHz,
 and what is left of a tone up to 20 kHz read at a drifting position below
 -120 dBFS at 44.1 and 48 kHz), so no sample is ever skipped or repeated.
+A source at about 1.84 times the card's rate or more (twice, or 44.1/48
+of that) is first halved by halfband
+filters (flat to 20 kHz, folding nothing below 20 kHz above -116 dBFS).
 It reads 48 frames ahead of the play position (1.09 ms at 44.1 kHz,
-1.00 ms at 48 kHz), which the delay to the card includes.
+1.00 ms at 48 kHz); a halved source more (`Playout::reach_ahead`: 1.47 ms
+for a 96 kHz stream on a 48 or 44.1 kHz card, 1.54 ms for a 192 kHz one,
+2.01 ms for 88.2 kHz, 2.08 ms for 176.4 kHz), which the delay to the card
+includes.
 The sound card's callback takes no lock: it shares the audio and the clock
 with the network threads through atomics, so it never waits on them.
 Sound cards with 16-, 24- or 32-bit integer samples work as well as float

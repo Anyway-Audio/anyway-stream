@@ -15,9 +15,11 @@
 /// the middle [`SHORT_TAPS`] and leave the rest out (see
 /// [`SincKernel::for_rates`]).
 ///
-/// 96 after 0.1.0-beta.2 (64 up to it): what is read ahead of the read
-/// position is `TAPS / 2` frames, 1.09 ms at 44.1 kHz and 1.00 ms at
-/// 48 kHz.
+/// 96 after 0.1.0-beta.2 (64 up to it): the kernel reads `TAPS / 2`
+/// of its own frames ahead of its read position. What a playout reads
+/// ahead of a stream's, which a caller must cover, is
+/// [`crate::playout::Playout::reach_ahead`]: the same 48 frames (1.09 ms
+/// at 44.1 kHz, 1.00 ms at 48 kHz) unless the source is halved first.
 pub const TAPS: usize = 96;
 /// Non-zero taps of every kernel but the 44.1 kHz output's: centred in
 /// the [`TAPS`]-frame reach, 16 frames in from either end.
@@ -76,7 +78,13 @@ impl SincKernel {
     /// longer kernel keeps 44.1 kHz flat to 20 kHz with the image of a
     /// tone there below -120 dBFS, at 1.5 times the arithmetic.
     pub fn for_rates(source_rate: u32, output_rate: u32) -> Self {
-        let cutoff = (output_rate as f64 / source_rate as f64).min(1.0);
+        Self::for_source(source_rate as f64, output_rate)
+    }
+
+    /// [`SincKernel::for_rates`] for a source rate that need not be whole
+    /// (a rate halved by [`Halfband`]s).
+    pub(crate) fn for_source(source_rate: f64, output_rate: u32) -> Self {
+        let cutoff = (output_rate as f64 / source_rate).min(1.0);
         let taps = if output_rate == LONG_KERNEL_RATE {
             TAPS
         } else {
@@ -147,6 +155,133 @@ impl SincKernel {
             let frame = &source[tap * channels..(tap + 1) * channels];
             for (sum, sample) in out[..channels].iter_mut().zip(frame) {
                 *sum += weight * sample;
+            }
+        }
+    }
+}
+
+/// A halfband low-pass that halves a rate: a Kaiser-windowed sinc whose
+/// even taps (but the centre) are zero. For an input at R of 88.2 kHz or
+/// more it passes 0 to 20 kHz within 0.001 dB and stops, by at least
+/// 115 dB, everything from R/2 less 20 kHz to R/2: what would otherwise
+/// fold below 20 kHz when every other frame is dropped. Below about
+/// 89 kHz (a 44.1 or 48 kHz source for a card under 44.1 kHz) its
+/// transition is 5% of R wide, centred on R/4: a 48 kHz input passes to
+/// 10.8 kHz and stops from 13.2 kHz. [`crate::playout::Playout`] puts one
+/// or more ahead of its [`SincKernel`] when the source is at least twice
+/// the output's rate, or 44.1/48 of that, so that the kernel works near
+/// 1:1.
+pub(crate) struct Halfband {
+    /// Frames each output frame reaches either side of its centre: the
+    /// filter is `2 * half + 1` frames long, and `half` is odd.
+    half: usize,
+    /// The centre tap.
+    centre: f32,
+    /// The taps at 1, 3, 5, ... `half` frames from the centre (the same
+    /// either side).
+    odd: Vec<f32>,
+}
+
+impl Halfband {
+    /// The design for halving `rate` (the input's rate, in Hz). The rates
+    /// a stream or a capture card runs at from 88.2 kHz up have designs
+    /// found by search (the shortest on a grid of Kaiser shapes that
+    /// measured within the passband and stopband above); any other rate
+    /// gets Kaiser's formula for 120 dB, which is never shorter.
+    pub(crate) fn for_rate(rate: f64) -> Self {
+        let (half, beta) = match rate as u32 {
+            _ if rate.fract() != 0.0 => Self::kaiser(rate),
+            88_200 => (81, 11.75),
+            96_000 => (45, 12.0),
+            176_400 => (13, 12.0),
+            192_000 => (13, 12.75),
+            352_800 | 384_000 => (9, 11.0),
+            705_600 | 768_000 => (9, 13.5),
+            _ => Self::kaiser(rate),
+        };
+        Self::design(half, beta)
+    }
+
+    /// Kaiser's estimate for a 120 dB stopband from R/2 less 20 kHz (R the
+    /// input's rate), passing to 20 kHz; with a transition never narrower
+    /// than 5% of R, which below about 89 kHz moves the passband's edge
+    /// under 20 kHz.
+    fn kaiser(rate: f64) -> (usize, f64) {
+        let attenuation = 120.0;
+        let beta = 0.1102 * (attenuation - 8.7);
+        let transition = std::f64::consts::TAU * (rate / 2.0 - 40_000.0).max(rate * 0.05) / rate;
+        let length = ((attenuation - 7.95) / (2.285 * transition)).ceil() as usize + 1;
+        let half = length.div_ceil(2) | 1;
+        (half, beta)
+    }
+
+    fn design(half: usize, beta: f64) -> Self {
+        let i0_beta = bessel_i0(beta);
+        let tap = |n: usize| {
+            let x = n as f64;
+            let ideal = if n == 0 {
+                0.5
+            } else {
+                (std::f64::consts::FRAC_PI_2 * x).sin() / (std::f64::consts::PI * x)
+            };
+            let u = x / (half as f64 + 1.0);
+            ideal * bessel_i0(beta * (1.0 - u * u).sqrt()) / i0_beta
+        };
+        // Unity gain at DC.
+        let sum = tap(0) + 2.0 * (1..=half).step_by(2).map(tap).sum::<f64>();
+        Halfband {
+            half,
+            centre: (tap(0) / sum) as f32,
+            odd: (1..=half)
+                .step_by(2)
+                .map(|n| (tap(n) / sum) as f32)
+                .collect(),
+        }
+    }
+
+    /// Input frames each output frame reaches either side of its centre:
+    /// the filter's delay, in input frames.
+    pub(crate) fn half(&self) -> usize {
+        self.half
+    }
+
+    /// Output frames from `input_frames` input frames.
+    pub(crate) fn output_frames(&self, input_frames: usize) -> usize {
+        (input_frames - (2 * self.half + 1)) / 2 + 1
+    }
+
+    /// Halves the rate of `input` (interleaved, `channels`): output frame
+    /// `j` is centred on input frame `2 * j + half`. `output` holds
+    /// [`Halfband::output_frames`] frames.
+    #[cfg(test)]
+    pub(crate) fn decimate(&self, input: &[f32], channels: usize, output: &mut [f32]) {
+        self.decimate_from(input, channels, output, 0);
+    }
+
+    /// [`Halfband::decimate`] for output frames `from` on, leaving those
+    /// before it as they are.
+    pub(crate) fn decimate_from(
+        &self,
+        input: &[f32],
+        channels: usize,
+        output: &mut [f32],
+        from: usize,
+    ) {
+        let output = &mut output[from * channels..];
+        for (index, frame) in output.chunks_exact_mut(channels).enumerate() {
+            let j = from + index;
+            let centre = (2 * j + self.half) * channels;
+            let middle = &input[centre..centre + channels];
+            for (sample, x) in frame.iter_mut().zip(middle) {
+                *sample = self.centre * x;
+            }
+            for (i, tap) in self.odd.iter().enumerate() {
+                let distance = (2 * i + 1) * channels;
+                let before = &input[centre - distance..centre - distance + channels];
+                let after = &input[centre + distance..centre + distance + channels];
+                for ((sample, a), b) in frame.iter_mut().zip(before).zip(after) {
+                    *sample += tap * (a + b);
+                }
             }
         }
     }
@@ -288,8 +423,11 @@ mod tests {
 
     #[test]
     fn the_48_and_96_khz_kernels_compute_exactly_what_they_did() {
-        // Every cutoff Playout makes for a 48 or 96 kHz output, and the
+        // Every cutoff `for_rates` makes for a 48 or 96 kHz output, and the
         // plain constructor, against the frozen 64-tap kernel, bit for bit.
+        // A playout no longer reads a source it halves first (see
+        // `Halfband`) with these kernels at a low cutoff; the kernels
+        // themselves are unchanged.
         let cases: [(u32, u32); 7] = [
             (48_000, 48_000),
             (96_000, 96_000),
@@ -431,6 +569,75 @@ mod tests {
             assert!(gain.abs() <= 0.01, "{rate}: gain off by {gain:.4} dB");
             assert!(residual <= -110.0, "{rate}: image at {residual:.1} dBFS");
         }
+    }
+
+    /// A halfband's gain at `frequency` (Hz) for input at `rate`, in dB.
+    fn halfband_db(band: &Halfband, rate: f64, frequency: f64) -> f64 {
+        let w = std::f64::consts::TAU * frequency / rate;
+        let mut sum = band.centre as f64;
+        for (i, tap) in band.odd.iter().enumerate() {
+            sum += 2.0 * *tap as f64 * (w * (2 * i + 1) as f64).cos();
+        }
+        20.0 * sum.abs().max(1e-15).log10()
+    }
+
+    #[test]
+    fn every_halfband_passes_to_20_khz_and_stops_what_would_fold_below_it() {
+        // The rates designed by search, and others that take Kaiser's
+        // formula (a capture card at an unusual rate).
+        for rate in [
+            88_200.0, 96_000.0, 176_400.0, 192_000.0, 352_800.0, 384_000.0, 705_600.0, 768_000.0,
+            100_000.0, 250_000.0, 500_000.0, 96_000.5,
+        ] {
+            let band = Halfband::for_rate(rate);
+            assert_eq!(band.half() % 2, 1, "{rate}: the end taps are zero");
+            let mut f = 0.0;
+            while f <= 20_000.0 {
+                let gain = halfband_db(&band, rate, f);
+                assert!(gain.abs() <= 0.001, "{rate} Hz: {gain:+.5} dB at {f} Hz");
+                f += 50.0;
+            }
+            let mut f = rate / 2.0 - 20_000.0;
+            while f <= rate / 2.0 {
+                let gain = halfband_db(&band, rate, f);
+                assert!(gain <= -115.0, "{rate} Hz: {gain:.1} dB at {f} Hz");
+                f += 50.0;
+            }
+        }
+    }
+
+    #[test]
+    fn a_halfband_under_89_khz_has_a_transition_5_percent_wide_at_its_middle() {
+        // A 44.1 or 48 kHz source for a card under 44.1 kHz: Kaiser's
+        // formula with the transition at 5% of the rate.
+        for rate in [44_100.0, 48_000.0, 64_000.0] {
+            let band = Halfband::for_rate(rate);
+            assert_eq!(band.half() % 2, 1, "{rate}: the end taps are zero");
+            let (pass, stop) = (rate * 0.225, rate * 0.275);
+            let mut f = 0.0;
+            while f <= pass {
+                let gain = halfband_db(&band, rate, f);
+                assert!(gain.abs() <= 0.001, "{rate} Hz: {gain:+.5} dB at {f} Hz");
+                f += 25.0;
+            }
+            let mut f = stop;
+            while f <= rate / 2.0 {
+                let gain = halfband_db(&band, rate, f);
+                assert!(gain <= -115.0, "{rate} Hz: {gain:.1} dB at {f} Hz");
+                f += 25.0;
+            }
+        }
+    }
+
+    #[test]
+    fn a_halfband_keeps_dc_and_drops_every_other_frame() {
+        let band = Halfband::for_rate(96_000.0);
+        let input = vec![0.5f32; 2 * (2 * band.half() + 1 + 2 * 9)];
+        let frames = band.output_frames(input.len() / 2);
+        assert_eq!(frames, 10);
+        let mut output = vec![0f32; frames * 2];
+        band.decimate(&input, 2, &mut output);
+        assert!(output.iter().all(|&s| (s - 0.5).abs() < 1e-6), "{output:?}");
     }
 
     #[test]
