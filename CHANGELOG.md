@@ -49,7 +49,10 @@ marked **Breaking**. From beta 1 see "What beta means" below.
     one address, its idle and not-established records giving way to a
     new one), and its record is never pushed out by new requesters,
     only forgotten 64 s after its last answered request (refused
-    requests do not count, so 64 s of refusals lose it). Before, requests each from a new
+    requests do not count, so 64 s of refusals lose it). During a
+    flood, a forger sending new identities from a newcomer's address at
+    about 16 a second can keep that newcomer from ever being
+    established; see `docs/robustness.md`. Before, requests each from a new
     spoofed address and identity drained the one shared total and every
     real follower went unanswered, and requests under a follower's
     identity from any address spent that follower's own bucket. At most

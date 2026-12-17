@@ -112,7 +112,11 @@ const DELAY_REQ_BURST_SOURCE: i64 = 64;
 /// bucket alone. A record's reserve pays without the address's bucket,
 /// so answers paid from reserves towards one address are at most 8 x 2 a
 /// second (and 8 x 4 at once), beside the address's 256 a second (and 64
-/// at once).
+/// at once). Not protected: during a flood, a forger sending new
+/// identities from one address at about 16 a second keeps a newcomer
+/// there the oldest record not established, so it is pushed out before
+/// its second answer and never becomes established. Keeping 8 forged
+/// records established costs 16 answers over 500 ms, then 8 every 64 s.
 const DELAY_REQ_PER_SOURCE: usize = 8;
 /// Addresses whose rate is kept. Past this only an address whose bucket
 /// is full again gives way (forgetting it loses nothing), so the 256 a

@@ -235,9 +235,16 @@ known:
   new one has no token until one refills, within 250 ms), plus 8 x 2 a
   second (and 8 x 4 at once) from reserves. Not protected: a follower
   that first asks during such a flood (it may not be answered until the
-  flood stops); a newcomer at an address where a forger has established
-  8 records and keeps them answered (16 answers over 500 ms, then about
-  16 a second); a host restarting with a new identity more than 8 times
+  flood stops); during a flood, a newcomer at an address from which a
+  forger sends requests under new identities at about 16 a second (8 in
+  each 500 ms, with no record of its own established): each new record
+  takes the place of the oldest not established, which is the
+  newcomer's, so it is pushed out before its second answer and never
+  becomes established (it is still answered from the shared total when
+  there is no flood); a newcomer at an address where a forger has
+  established 8 records and keeps them answered (16 answers over 500 ms
+  to establish them, then one answer for each every 64 s, 8 in all, to
+  keep them); a host restarting with a new identity more than 8 times
   in 64 s, each one established; a forger that spoofs both an
   established follower's address and its identity, which spends its
   reserve (2 a second) during a flood, or its own bucket (128 a second)
