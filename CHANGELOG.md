@@ -294,7 +294,10 @@ test-support constructor `Silence::rate` takes it.
   SMPTE ST 2110-31; 4 bytes a subframe, payload type 121 by default, not
   AES67; `pcm` neither decodes nor encodes it), `am824::Subframe` (the
   word layout of ST 2110-31 5.4, no meanings), and SDP `a=ptime` for AM824
-  as ST 2110-31 Table 1 writes it.
+  as ST 2110-31 Table 1 writes it. Behaviour: `Encoding::from_name("AM824")`
+  is now `Some`, so `Sdp::streams()` returns AM824 sections that were
+  left out before (dropped at beta.2); `pcm::decode_f32` and `encode_f32` give 0
+  samples for it.
 - `paradiso` (additions): `paradiso::am824`: `ChannelStatus` (AES3-2
   channel status, with `crcc` and `parity_ok`), `Am824Writer`,
   `Am824Reader` (fail-closed muting per AES3 signal: channel status,

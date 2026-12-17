@@ -1316,9 +1316,9 @@ signal. It is not AES67, and AES67 and ST 2110-30 receivers may refuse
 it; `discover` labels such a stream `[AM824 n×AES3]`. Paradiso sends PCM
 in it, each signal's channel status saying professional use, linear PCM,
 24-bit words and the rate (AES3-2 5.5.0 to 5.5.4, with the CRCC of
-5.5.11). A receiver plays an AES3 signal only once both its subframes have
-delivered a block saying linear PCM, and mutes it, as silence, while
-anything says it carries data. Not tried against other makers' gear.
+5.5.11). A receiver starts each AES3 signal muted, plays it once both its
+subframes have delivered a block saying linear PCM (or by the fallback
+below), and mutes it, as silence, while anything says it carries data. Not tried against other makers' gear.
 
 What the receiver reads of channel status (AES3-2 5.4 asks for it to be
 stated): byte 0 bits 0 and 1 (professional use; linear PCM or not), the
@@ -1326,7 +1326,10 @@ sampling frequency in byte 0 and byte 4, and the byte 23 CRCC. The rest
 of each block is kept as received (`paradiso::am824::StatusReader`) and
 not interpreted; consumer-mode blocks are not interpreted past bit 1.
 It also mutes a signal on 192 frames running with the validity bit set,
-and on an SMPTE ST 337 data-burst preamble. A signal whose channel
+and on an SMPTE ST 337 data-burst preamble. A preamble of the 16-bit
+class mutes only once confirmed (an extended sync, or a second match
+within 4096 frames), so 16-bit data in a signal whose status says audio
+can be heard for up to 4096 frames. A signal whose channel
 status keeps saying non-audio stays muted even when its CRCC fails; one
 whose status says audio is never held muted by CRCC errors alone. A
 signal that never delivers a usable block plays after 576 frames
@@ -1337,7 +1340,9 @@ on its status line.
 Known limitation: muting is per AES3 signal, so when one subframe of a
 signal carries data (ST 337 subframe mode) and the other PCM, the PCM is
 muted too, for as long as that lasts (`receive` says "data in subframe
-n"). The ST 337 preamble check's false-match rate has been measured only
+n"). A burst is detected on its third word (Pc), so with 125 µs packets
+the two words before it may already have been played. The ST 337
+preamble check's false-match rate has been measured only
 on synthetic signals (none in 600 s of 16-bit and 24-bit material), not
 on recordings.
 
