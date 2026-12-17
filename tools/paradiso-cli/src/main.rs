@@ -219,14 +219,17 @@ enum Command {
         hold_delay: bool,
         /// Make a sound card in PipeWire that programs can record the
         /// stream from, clocked by the stream; the card takes this name
-        /// (Linux, in builds with the `pipewire` feature)
+        /// (Linux, in builds with the `pipewire` feature). It asks for the
+        /// stream's rate; when PipeWire's graph runs at another rate
+        /// PipeWire resamples, and the status line says so
         #[arg(long, value_name = "NAME", num_args = 0..=1, default_missing_value = "Paradiso in", conflicts_with_all = ["play", "device"])]
         card: Option<String>,
         /// With --card, how long each of the card's cycles is
         #[arg(long, value_name = "MS", default_value_t = 5, value_parser = clap::value_parser!(u32).range(1..=20))]
         card_cycle_ms: u32,
     },
-    /// Send a test tone as an announced stream (by default L24, 48 kHz, 1 ms packets)
+    /// Send a test tone, a sound card input or a PipeWire card as an
+    /// announced stream (by default L24, 48 kHz, 1 ms packets)
     Send {
         /// Announced stream name
         #[arg(long, default_value = "Paradiso tone")]
@@ -240,8 +243,9 @@ enum Command {
         port: u16,
         #[arg(long, default_value_t = 2)]
         channels: u16,
-        /// Sample rate in Hz: 44100, 48000, 88200, 96000, 176400 or 192000.
-        /// Other than 48000 tested on loopback only, not against hardware
+        /// Sample rate in Hz: 44100, 48000, 88200, 96000, 176400 or 192000,
+        /// for a tone, --input and --card alike. Other than 48000 tested
+        /// on loopback only, not against hardware
         #[arg(long, default_value_t = 48_000)]
         rate: u32,
         /// Sample encoding: L16 or L24
@@ -260,7 +264,9 @@ enum Command {
         /// Send without a PTP master, timed by this machine's clock
         #[arg(long)]
         free_run: bool,
-        /// Send the default sound card input instead of a tone
+        /// Send the default sound card input instead of a tone. It is
+        /// opened at --rate when it offers it; else at its own rate, and
+        /// resampled (said at start)
         #[arg(long)]
         input: bool,
         /// Send this input: an id, or part of a name that fits one device (see `paradiso devices`)
@@ -272,7 +278,9 @@ enum Command {
         capture_delay_ms: f64,
         /// Send what programs play to a sound card made in PipeWire and
         /// clocked by the network; the card takes this name (Linux, in
-        /// builds with the `pipewire` feature)
+        /// builds with the `pipewire` feature). It asks for --rate; when
+        /// PipeWire's graph runs at another rate PipeWire resamples, and
+        /// the status line says so
         #[arg(long, value_name = "NAME", num_args = 0..=1, default_missing_value = "Paradiso")]
         card: Option<String>,
         /// With --card, how long each of the card's cycles is: the time

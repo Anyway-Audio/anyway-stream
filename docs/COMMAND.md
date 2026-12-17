@@ -88,7 +88,7 @@ command stops with an error.
 | `--device <ID\|NAME>` | none | Play on this output: an id, or part of a name that fits one device (see `devices`). Implies playing. |
 | `--stream-clock` | off | Time the stream from its own packets and ignore PTP. For Wi-Fi. The delay is steady but not tied to the network's clock. |
 | `--hold-delay` | off | With `--stream-clock`, follow changes in the network's delay ten times more slowly. |
-| `--card [NAME]` | off; `Paradiso in` if given with no name | Make a PipeWire sound card that programs can record the stream from, clocked by the stream. Linux, in builds with the `pipewire` feature. Conflicts with `--play` and `--device`. |
+| `--card [NAME]` | off; `Paradiso in` if given with no name | Make a PipeWire sound card that programs can record the stream from, clocked by the stream. Linux, in builds with the `pipewire` feature. Conflicts with `--play` and `--device`. The card asks for the stream's rate; when PipeWire's graph runs at another rate PipeWire resamples, and the status line says so. |
 | `--card-cycle-ms <MS>` | 5 | With `--card`, the length of each cycle. 1 to 20. |
 
 ## `paradiso send`
@@ -102,17 +102,17 @@ or a sound card input, or what programs play to a PipeWire card.
 | `--dest <ADDR>` | `239.69.x.y`, from this machine's address | Multicast group. |
 | `--port <N>` | 5004 | UDP port. |
 | `--channels <N>` | 2 | Number of channels. |
-| `--rate <HZ>` | 48000 | One of 44100, 48000, 88200, 96000, 176400, 192000. Rates other than 48000 are tested on loopback only, not against hardware. |
+| `--rate <HZ>` | 48000 | One of 44100, 48000, 88200, 96000, 176400, 192000, for a tone, `--input` and `--card` alike. Rates other than 48000 are tested on loopback only, not against hardware. |
 | `--encoding <L16\|L24>` | L24 | Sample encoding (also `l16`, `l24`). |
 | `--packet-time <US>` | 1000 | Packet time in microseconds: 125, 250, 333, 1000 or 4000. |
 | `--tone <HZ>` | 1000 | Tone frequency. |
 | `--level <DBFS>` | -20 | Tone level in dBFS. |
 | `--free-run` | off | Send without a PTP master, timed by this machine's clock. |
-| `--input` | off | Send the default sound card input instead of a tone. |
+| `--input` | off | Send the default sound card input instead of a tone. Opened at `--rate` when the input offers it, else at its own rate and resampled; it says which at start. Even at the same rate the card's drift is steered out, so the samples are not the card's own bit for bit. |
 | `--input-device <ID\|NAME>` | none | Send this input: an id, or part of a name that fits one device. |
 | `--capture-delay-ms <MS>` | 25 | How long after capture a sample is sent. Must cover the sound card's block size. |
-| `--card [NAME]` | off; `Paradiso` if given with no name | Send what programs play to a PipeWire sound card clocked by the network. Linux, in builds with the `pipewire` feature. |
-| `--card-cycle-ms <MS>` | 5 | With `--card`, the length of each cycle, which is also the delay added. 1 to 20. 1 leaves a program no room to wake late. |
+| `--card [NAME]` | off; `Paradiso` if given with no name | Send what programs play to a PipeWire sound card clocked by the network. Linux, in builds with the `pipewire` feature. The card asks PipeWire's graph for `--rate`; when the graph runs at another rate (it moves only to a rate in `default.clock.allowed-rates`, with nothing else playing) PipeWire resamples, and the status line ends "resampled by PipeWire" rather than "native rate", with what would make it native said once. |
+| `--card-cycle-ms <MS>` | 5 | With `--card`, the length of each cycle, which is also the delay added: the whole number of packets nearest it. 1 to 20. 1 leaves a program no room to wake late. |
 | `--seconds <N>` | until Ctrl-C | Stop after this many seconds of real time. |
 
 Without a PTP master the command waits up to 15 s, then stops with an

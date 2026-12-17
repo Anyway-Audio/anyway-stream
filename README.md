@@ -959,7 +959,8 @@ ones (tried on one 32-bit card on Linux; 16- and 24-bit by test only).
 
 On Linux, `paradiso send --card` makes a sound card in PipeWire that
 programs can play to and that runs at the network's rate, so nothing is
-resampled, and `paradiso receive --card` makes one that programs can
+resampled while PipeWire's graph runs at the stream's rate (see the
+formats below for another rate), and `paradiso receive --card` makes one that programs can
 record a stream from. Both are a first version behind the `pipewire`
 build feature, tried on one machine. Capture into a stream
 has been measured through the `send --card` card; a hardware input
@@ -1192,10 +1193,43 @@ untested. `a=ptime` is written in microseconds ("1.088" for 48 frames at
 a frame, as its clause 8.1 asks, and both are read).
 
 At 44.1 kHz AES67's "1 ms" is 48 frames (about 1.088 ms), and its other
-packet times likewise count the frames of the 48 kHz packet. A sound card
-input (`send --input`), the PipeWire `--card`, and the Mac and card-bridge
-paths send and receive at 48 kHz in 1 ms packets only; a received stream at
-another rate is resampled to the card's.
+packet times likewise count the frames of the 48 kHz packet.
+
+Sound cards run at the stream's own rate where the card and the system
+let them; where they do not, the audio is resampled, and the command says
+so. Defaults stay 48 kHz and 1 ms. Tested on loopback and with
+PipeWire's default 48 kHz graph only; no card at another rate has been
+tried.
+
+- `send --input` takes `--rate` and `--packet-time` as a tone does. The
+  input is opened at the stream's rate when it offers it, and the
+  stream's packets are read from it as they are; else it is opened at its
+  own rate and resampled. Even at the same rate the card's clock is not
+  the network's, so its drift is steered out through the same filter: the
+  samples sent are not the card's own, bit for bit. On Linux the default
+  device is often PipeWire's ALSA plug-in, which takes any rate and
+  converts in PipeWire.
+- `send --card` (and `receive --card`, at the stream's rate) makes a
+  PipeWire card that asks the graph for the stream's rate (`node.rate`,
+  not forced). PipeWire moves its graph only to a rate in
+  `default.clock.allowed-rates` with nothing else playing; otherwise it
+  resamples between the card and the graph. The status line says which
+  ("native rate" or "resampled by PipeWire"), and once the reason and
+  what would change it. At 44.1 kHz in a 48 kHz graph the card's cycles
+  are not a whole number of graph cycles, so now and then a packet is
+  passed over or sent silent.
+- The card bridge (`paradiso-card-bridge`) runs its card and every stream
+  on it at one rate, 44.1 to 192 kHz, in 125, 250, 333 µs or 1 ms packets
+  (`BridgeConfig::rate`, `packet_time_us`); it converts no rate: a card
+  that will not run at the rate fails the start, and a stream at another
+  rate is not heard (`Silence::Rate`). On loopback over the test card,
+  sends at 44.1, 96 and 192 kHz carry the card's outputs bit for bit, and
+  streams at those rates land on its inputs bit for bit
+  (`crates/paradiso-card-bridge/tests/native_rates.rs`).
+- The Mac card (`paradiso card`) stays at 48 kHz and 1 ms, the plug-in's
+  only rate.
+- `receive --play` is unchanged: a stream at another rate than the
+  output's is resampled to it.
 
 A stream whose description has an include-mode source filter naming IPv4
 addresses is joined for those sources only (IGMPv3
@@ -1226,8 +1260,8 @@ have been built for but not run.
 Not built yet: L20 and other encodings than L16 and L24 (no standard
 Paradiso follows asks a receiver for them), 32-bit or floating-point
 samples (no registered RTP payload carries them), ST 2110-31's AM824
-(AES3 carried transparently), sending at 352.8 or 384 kHz, sending from a
-sound card at a rate other than 48 kHz, listing its own streams the RAVENNA way, unicast stream
+(AES3 carried transparently), sending at 352.8 or 384 kHz, the Mac sound card
+at a rate other than 48 kHz, listing its own streams the RAVENNA way, unicast stream
 setup and unicast PTP, following PTP over Wi-Fi, kernel or hardware
 transmit timestamps, receiving redundant streams (ST 2022-7; sending is
 built, see "Sending on two networks"), control (AES70, NMOS),

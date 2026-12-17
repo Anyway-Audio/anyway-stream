@@ -7,7 +7,40 @@ marked **Breaking**. From beta 1 see "What beta means" below.
 
 ## Unreleased
 
-Nothing yet.
+Sound cards at the stream's own rate (F-1). Rates other than 48 kHz are
+tested on loopback, and with PipeWire's default 48 kHz graph, only.
+
+**Breaking**, `paradiso-card-bridge` (on the sound cards' alpha track):
+`Silence::Rate` gains `card`, the rate the card runs at, and the
+test-support constructor `Silence::rate` takes it.
+
+### Changes
+
+- `paradiso send --input` and `--card` take `--rate` and `--packet-time`
+  as a tone does (the same values and checks; defaults 48 kHz and 1 ms).
+  `send --input` opens the input at the stream's rate when it offers it,
+  else at its own rate and resamples, and says which at start. Even at
+  the same rate the input's drift is steered out, so it is not bit for
+  bit.
+- The PipeWire card (`send --card`, `receive --card`) asks the graph for
+  the stream's rate (`node.rate`). When the graph runs at another rate
+  (PipeWire moves it only to a rate in `default.clock.allowed-rates`,
+  with nothing else playing) PipeWire resamples: the status line ends
+  "resampled by PipeWire" or "native rate", and says once why and what
+  would change it. Its cycle is the whole number of packets nearest
+  `--card-cycle-ms`.
+- `paradiso-card-bridge`: the card and its streams run at one rate,
+  44.1, 48, 88.2, 96, 176.4 or 192 kHz, in 125, 250, 333 µs or 1 ms
+  packets: `BridgeConfig::rate` and `packet_time_us` (defaults 48 kHz,
+  1 ms), `CardFormat`, `Bridge::format`. `CardHost` gains `rate` and
+  `set_rate`, with defaults (48 kHz only) so existing cards build
+  unchanged. The bridge converts no rate: a card that will not run at
+  the rate fails the start (`BridgeError::Card`), and a stream at another
+  rate is not heard (`Silence::Rate`). The Mac card stays at 48 kHz.
+- `paradiso`: `CaptureSource::for_stream` reads a card into a stream at
+  any rate and packet a stream is sent in (`new` stays 48 kHz, 1 ms).
+- `paradiso-audio`: `Input::open_at_rate`, and `choose_input_config` with
+  `Offered`, which picks the input configuration at a rate.
 
 ## `paradiso` 0.1.0-beta.2 and the crates released with it (2026-12-17)
 

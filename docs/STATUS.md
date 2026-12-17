@@ -53,6 +53,7 @@ batches #69 `batch-2026-12-16`, #70 `batch-2026-12-16b`, #71
 | Paradiso | issue #25 | Windows support (tracking) | open; planned, not yet supported |
 | Paradiso | issue #26 | card bridge: the first pass after a clock relock is slow with many sends | open |
 | Paradiso | `linux-card` (local worktree) | `paradiso card` on Linux | not on the remote; 2 commits (the pure parts) |
+| Paradiso | `card-native-rates` (local worktree) | sound cards at the stream's own rate (F-1) | not on the remote; see below |
 | Cielo | unknown | | not read from this repository |
 | Primo Mobile | unknown | | not read from this repository |
 
@@ -75,6 +76,32 @@ The virtual sound cards, the macOS Core Audio card (`macos-driver/`,
 `paradiso-card-bridge`, are on their own track, ruled by the maintainer:
 they are not part of the first beta of the library and the command, and
 stay alpha. Their build and use are documented as before.
+
+## Sound cards at the stream's own rate (`card-native-rates`, F-1)
+
+From `v0.1.0-beta.2`, not pushed. `send --input` and `send --card` take
+`--rate` and `--packet-time` as a tone does (defaults 48 kHz, 1 ms);
+`receive --card` runs at the stream's rate. The card bridge runs at
+44.1 to 192 kHz in packets up to 1 ms (`BridgeConfig::rate`,
+`packet_time_us`). Tested:
+
+- unit tests of the rate and packet choices and of the fallback, in
+  `paradiso` (capture), `paradiso-audio` (choosing an input's
+  configuration), the command (PipeWire graph rate, cycle) and the
+  bridge (`CardFormat`, margins, a card that refuses a rate);
+- on loopback over the bridge's test card, bit for bit at 44.1, 96 and
+  192 kHz both ways (`crates/paradiso-card-bridge/tests/native_rates.rs`);
+- with PipeWire on this machine, one ignored test: a 96 kHz card in a
+  graph whose `default.clock.allowed-rates` is `[ 48000 ]` learns the
+  graph runs at 48 kHz and reports itself resampled. A graph that moves to
+  the card's rate has not been seen; the cycle set again in the graph's
+  frames when it does not move is untried beyond that test.
+
+Not covered: any hardware card at another rate; the Mac card, which
+stays at 48 kHz (its rate is a constant, `MAC_RATE`, and the bridge asks
+the card for the rate, so the Mac work is the plug-in and `MacCard`'s
+`set_rate`). Breaking in `paradiso-card-bridge`: `Silence::Rate` gains
+`card`.
 
 ## `paradiso card` on Linux
 
