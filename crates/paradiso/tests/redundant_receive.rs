@@ -859,6 +859,40 @@ fn a_misconfigured_leg_heard_first_is_played_and_the_other_is_said_once() {
     assert_eq!((counts.restarts(), counts.lost), (0, 0), "{counts:?}");
 }
 
+/// The PM's ruling on the merger's follow rule: leg A, the stream
+/// played, pauses for 10, 20 and 30 ms (its packets lost) while leg B,
+/// on another SSRC, keeps sending. Leg B's run of packets starts over
+/// each time leg A brings the stream, so it never reaches the 50 a
+/// switch needs: the stream stays leg A's, and only the paused packets
+/// are missing.
+#[test]
+fn a_pause_of_the_leg_played_does_not_move_the_stream_to_a_disagreeing_leg() {
+    let _turn = one_at_a_time();
+    if !can_run(false) {
+        return;
+    }
+    let Some(mut pair) = Pair::groups([group(41), group(42)], [LO, LO]) else {
+        return;
+    };
+    let n = 2000;
+    let mut script = Script::new(n, 1);
+    script.b_ssrc = SSRC + 1;
+    script.exact = false;
+    let paused: Vec<u32> = (500..510).chain(1000..1020).chain(1500..1530).collect();
+    script.drop_a = paused.iter().copied().collect();
+    let gaps = pair.send(&script);
+    assert_eq!(gaps, paused, "only the paused packets are missing");
+    let [a, b] = pair.legs();
+    assert_eq!((a.first, b.first), (n as u64 - 60, 0), "{a:?} {b:?}");
+    assert_eq!(b.ssrc_differs, n as u64, "{b:?}");
+    let counts = pair.session.counts();
+    assert_eq!(
+        (counts.ssrc_changes, counts.other_senders, counts.restarts()),
+        (0, 0, 0),
+        "{counts:?}"
+    );
+}
+
 /// Design test 7, second half, the degrade ruled in the design (Q3):
 /// with the stream's own leg cut, the other leg's stream is taken, as a
 /// sender restart, after a gap.
@@ -910,11 +944,14 @@ fn with_its_leg_cut_a_leg_on_another_ssrc_is_taken_as_a_restart() {
     assert_eq!(b.ssrc_differs + b.first, n as u64, "{b:?}");
     assert_eq!(counts.other_senders, 50, "{counts:?}");
     assert_eq!(counts.packets, n as u64 - held - 49, "{counts:?}");
-    // Timed, so bounded: how many leg B packets the merger held back
-    // after the cut depends on when it judged leg A silent (50 ms; seen
-    // 9 and 10), and the gap the player saw may also take in a packet
-    // stored late (at most the 5 `send` allows).
-    assert!((1..=60).contains(&held), "{b:?}");
+    // Bounded, as it depends on the order the two legs' packets are
+    // read in: the merger follows leg B at the 50th of its packets in a
+    // row with leg A not bringing the stream (the run starts over each
+    // time leg A does). Leg A's last packet, 1499, goes a tick before leg
+    // B's copy of it, so the run is leg B's 1498 to 1547 and 47 are held
+    // after the cut (seen: 47). The gap the player saw may also take in a
+    // packet stored late (at most the 5 `send` allows).
+    assert!((45..=55).contains(&held), "{b:?}");
     let gap = held + 49;
     assert!(
         (gap..=gap + 5).contains(&(gaps.len() as u64)),
@@ -992,7 +1029,9 @@ fn timed_by_ptp_a_leg_on_another_ssrc_taken_after_a_cut_is_one_restart() {
     let b_counts = session.leg_counts(1).unwrap();
     let gap = b_counts.ssrc_differs - held_at_cut;
     println!("measured: {gap} of leg B's packets held back after leg A was cut");
-    assert!((1..1000).contains(&gap), "{b_counts:?}");
+    // About the 50 packets in a row a switch needs (the count at the cut
+    // is read while packets come, so a few either way).
+    assert!((30..=70).contains(&gap), "{b_counts:?}");
     assert!(b_counts.first > 400, "{b_counts:?}");
     assert_eq!(session.counts().ssrc_changes, 1);
 }
@@ -1462,8 +1501,11 @@ fn a_measured_need_beyond_the_allowance_is_capped_and_said_once() {
     let (needed_ns, allowance_ns) = capped[0];
     println!("measured: the slower leg needs {needed_ns} ns; allowance {allowance_ns} ns");
     assert_eq!(allowance_ns, 20 * MS);
-    // About 20 ms of delay and 1 ms of packet, and the 5 ms spare.
-    assert!((25 * MS..30 * MS).contains(&needed_ns), "{needed_ns}");
+    // At least 20 ms of delay, the 5 ms spare, and part of the 1 ms
+    // packet. Above, this machine's own delays in sending and reading,
+    // which a loaded machine adds to the high-water (seen: 26 ms idle,
+    // up to 39 ms with every core busy), so bounded loosely.
+    assert!((25 * MS..100 * MS).contains(&needed_ns), "{needed_ns}");
     assert!(
         (session.read_behind_frames() as i64) * 1000 / RATE as i64 == 20,
         "not raised: {}",
@@ -1544,14 +1586,11 @@ fn timed_by_ptp_a_restart_is_reanchored_from_leg_as_announcement() {
         .filter(|e| matches!(e, ReceiveEvent::Reanchored { .. }))
         .count();
     assert_eq!(reanchors, 1, "{seen:?}");
-    // Leg A 6 ms after its packets are made, with the spare: within the
-    // allowance, nothing to say.
-    assert!(
-        !seen
-            .iter()
-            .any(|e| matches!(e, ReceiveEvent::NetworkAllowanceCapped { .. })),
-        "{seen:?}"
-    );
+    // Whether the allowance is said to be capped is not asserted here:
+    // leg A is 5 ms late, and a loaded machine's own delays reach the
+    // high-water (seen: 33 ms with every core busy). The unit test
+    // `the_allowance_is_judged_again_once_timed_by_ptp_again` covers a
+    // need within the allowance.
     // The sender's pause at its restart is no leg's silence.
     assert!(
         !seen

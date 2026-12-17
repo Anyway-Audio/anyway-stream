@@ -981,6 +981,14 @@ Limits, plainly:
   it. A misconfigured leg heard first is the one played;
   `ReceiveEvent::LegsDisagree` names the leg played and the leg that
   disagrees with it.
+- Another sender on a leg (another SSRC) is taken only after 50 of its
+  packets in a row with no leg bringing the stream between them. A
+  pause or burst loss of the leg played shorter than that does not move
+  the stream to a misconfigured or unpaired sender. When both legs bring
+  the same new SSRC (a sender restart both paths carry), it is taken at
+  once. A switch to another sender that only one leg brings, as when the
+  other leg is cut, leaves a gap of about 100 ms (96 ms measured on
+  loopback).
 
 ## On a fresh Linux machine
 

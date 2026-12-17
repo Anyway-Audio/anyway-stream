@@ -3414,6 +3414,14 @@ pub(crate) mod tests {
             said.extend(fresh.judge(t * MS));
         }
         assert_eq!(said.len(), 1, "{said:?}");
+        // Within the allowance (10 ms late, 15 ms with the spare):
+        // nothing said.
+        let mut within = AllowanceCheck::new(20.0, 48_000);
+        for t in 0..400 {
+            within.note((t % 2) as usize, 480, t * MS);
+            assert_eq!(within.judge(t * MS), None);
+        }
+        assert!(within.judged);
         check.timed_by_ptp(false);
         check.timed_by_ptp(true);
         for t in 1000..1400 {

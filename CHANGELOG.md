@@ -43,6 +43,14 @@ marked **Breaking**. From beta 1 see "What beta means" below.
 
 ### Changed
 
+- `paradiso`: on two or more legs, a leg's packets of another SSRC (or
+  jumping beyond the ring) are followed only after 50 in a row with no
+  leg bringing the stream between them. Before, the run went on counting
+  while the other leg delivered, so a 10 ms pause of the leg played was
+  enough to move the stream to a misconfigured or unpaired sender. A new
+  SSRC that two legs both bring is still taken at once. A switch to a
+  sender only one leg brings now takes about 100 ms (it was about 60 ms).
+
 - `paradiso`: `link::interface_present`, on Linux only, takes a loopback
   address inside the loopback interface's network as present (127.0.0.2
   and the rest of 127.0.0.0/8), as Linux does when binding or joining on
