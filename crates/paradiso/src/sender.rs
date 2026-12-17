@@ -36,7 +36,7 @@ impl Packetizer {
     /// from interleaved `samples`, replacing the contents of `out`.
     pub fn packet(&mut self, timestamp: u32, samples: &[f32], out: &mut Vec<u8>) {
         debug_assert_eq!(samples.len() % self.channels, 0);
-        let payload_len = samples.len() * self.encoding.bytes_per_sample();
+        let payload_len = self.encoding.payload_bytes(samples.len());
         out.clear();
         out.resize(HEADER_LEN + payload_len, 0);
         RtpHeader {

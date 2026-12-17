@@ -163,7 +163,7 @@ impl Sender {
                         }
                         .write(&mut packet);
                         let encoding = sending.encoding;
-                        let length = 12 + 48 * encoding.bytes_per_sample();
+                        let length = 12 + encoding.payload_bytes(samples.len());
                         pcm::encode_f32(encoding, &samples, &mut packet[12..length]);
                         if now >= sending.unheard_until {
                             let _ = socket.send_to(&packet[..length], to);

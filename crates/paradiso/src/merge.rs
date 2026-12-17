@@ -151,6 +151,7 @@
 // work); until then nothing outside the tests calls it.
 #![cfg_attr(not(test), allow(dead_code))]
 
+use paradiso_proto::pcm::Encoding;
 use paradiso_proto::rtp::RtpPacket;
 
 /// The most legs one merger takes.
@@ -248,8 +249,10 @@ pub(crate) struct MergeConfig {
     pub(crate) hbr: bool,
     pub(crate) sample_rate: u32,
     pub(crate) payload_type: u8,
-    /// Bytes of one frame: bytes per sample times channels.
-    pub(crate) frame_bytes: usize,
+    /// The stream's encoding and channels: a payload is usable when it
+    /// holds a whole number of frames ([`Encoding::whole_frames`]).
+    pub(crate) encoding: Encoding,
+    pub(crate) channels: usize,
     /// Frames in a packet, as described.
     pub(crate) packet_frames: u32,
     /// The receiver's ring, in frames: a packet further behind the stream
@@ -726,7 +729,7 @@ impl Merger {
             config.legs
         );
         assert!(
-            config.frame_bytes > 0
+            config.channels > 0
                 && config.packet_frames > 0
                 && config.sample_rate > 0
                 && config.ring_frames > 0
@@ -953,13 +956,11 @@ impl Merger {
     /// The packet's identity, if the receiver could use it.
     fn usable(&self, packet: &[u8]) -> Option<Head> {
         let p = RtpPacket::parse(packet).ok()?;
-        let frame_bytes = self.config.frame_bytes;
-        let frames = p.payload.len() / frame_bytes;
-        if p.header.payload_type != self.config.payload_type
-            || frames == 0
-            || p.payload.len() % frame_bytes != 0
-            || frames > u32::MAX as usize
-        {
+        let frames = self
+            .config
+            .encoding
+            .whole_frames(p.payload.len(), self.config.channels)?;
+        if p.header.payload_type != self.config.payload_type || frames > u32::MAX as usize {
             return None;
         }
         Some(Head {
@@ -1236,7 +1237,6 @@ mod tests {
     use crate::receiver::{Receiver, ReceiverConfig};
     use crate::send_session::tests::counting::{COUNTING, EVENTS};
     use crate::sender::Packetizer;
-    use paradiso_proto::pcm::Encoding;
     use paradiso_proto::rtp::{RtpHeader, HEADER_LEN};
     use std::cell::Cell;
     use std::collections::HashMap;
@@ -1256,10 +1256,53 @@ mod tests {
             hbr,
             sample_rate: RATE,
             payload_type: PT,
-            frame_bytes: FRAME_BYTES,
+            encoding: Encoding::L24,
+            channels: CH,
             packet_frames: frames,
             ring_frames: RING,
             on_disagreement: Disagreement::FirstWins,
+        }
+    }
+
+    /// L20 with 3 channels is 60 bits a frame: an odd number of frames
+    /// leaves the last byte half used (RFC 3190 clause 4). The merger takes
+    /// exactly the lengths the receiver takes ([`Encoding::whole_frames`]),
+    /// and refuses a stray byte.
+    #[test]
+    fn l20_with_three_channels_and_odd_frame_counts_is_usable() {
+        let m = Merger::new(MergeConfig {
+            encoding: Encoding::L20,
+            channels: 3,
+            ..config(ReceiverClass::A, false, 48)
+        });
+        let packet = |payload: usize| {
+            let mut buf = vec![0u8; HEADER_LEN + payload];
+            RtpHeader {
+                marker: false,
+                payload_type: PT,
+                sequence: 1,
+                timestamp: 2,
+                ssrc: 3,
+            }
+            .write(&mut buf);
+            buf
+        };
+        let frames = |payload| m.usable(&packet(payload)).map(|h| h.frames);
+        // 1, 3 and 47 frames: 8, 23 and 353 bytes, the last half used.
+        assert_eq!(frames(8), Some(1));
+        assert_eq!(frames(23), Some(3));
+        assert_eq!(frames(353), Some(47));
+        assert_eq!(frames(15), Some(2));
+        assert_eq!(frames(360), Some(48));
+        for stray in [7, 9, 16, 24, 354, 361, 0] {
+            assert_eq!(frames(stray), None, "{stray} bytes");
+        }
+        for payload in 0..1_440 {
+            assert_eq!(
+                frames(payload).map(|f| f as usize),
+                Encoding::L20.whole_frames(payload, 3),
+                "{payload} bytes"
+            );
         }
     }
 
@@ -3358,7 +3401,8 @@ mod tests {
             hbr: false,
             sample_rate: RATE,
             payload_type: PT,
-            frame_bytes: 2,
+            encoding: Encoding::L16,
+            channels: 1,
             packet_frames: XF,
             ring_frames: X_RING as usize,
             on_disagreement: policy,

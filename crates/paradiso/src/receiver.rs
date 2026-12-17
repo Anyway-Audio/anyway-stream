@@ -523,11 +523,15 @@ impl Receiver {
         arrival_timestamp: Option<u32>,
     ) -> Result<Option<u32>, RtpError> {
         let packet = RtpPacket::parse(packet)?;
-        let frame_bytes = self.config.encoding.bytes_per_sample() * self.config.channels;
-        let frames = packet.payload.len() / frame_bytes;
+        // A whole number of frames (L20 packs two samples in five bytes,
+        // so its last byte may be half used: RFC 3190 clause 4).
+        let frames = self
+            .config
+            .encoding
+            .whole_frames(packet.payload.len(), self.config.channels)
+            .unwrap_or(0);
         if packet.header.payload_type != self.config.payload_type
             || frames == 0
-            || packet.payload.len() % frame_bytes != 0
             || frames > self.capacity_frames()
         {
             self.stats.rejected += 1;

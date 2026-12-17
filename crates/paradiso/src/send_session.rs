@@ -126,7 +126,7 @@ pub fn check_format(
              as ST 2110-30 levels C and CX send them; 1 to 8 at this packet time"
         )));
     }
-    let bytes = frames_per_packet as usize * channels as usize * encoding.bytes_per_sample();
+    let bytes = encoding.payload_bytes(frames_per_packet as usize * channels as usize);
     if bytes > MAX_PAYLOAD_BYTES {
         return Err(SendError::Format(format!(
             "{channels} channels of {} in packets of {frames_per_packet} frames is {bytes} bytes \
@@ -1425,7 +1425,9 @@ impl SendSession {
         let frames = i64::from(config.frames_per_packet);
         let packet_ns = frames * 1_000_000_000 / i64::from(config.sample_rate);
         let packet_bytes = RTP_HEADER_LEN
-            + frames as usize * config.channels as usize * stream.encoding.bytes_per_sample();
+            + stream
+                .encoding
+                .payload_bytes(frames as usize * config.channels as usize);
         let sleeps = ptp
             .as_ref()
             .map_or_else(sleep::monitor, |ptp| ptp.sleep_monitor())

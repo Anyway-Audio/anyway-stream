@@ -7,7 +7,17 @@ marked **Breaking**. From beta 1 see "What beta means" below.
 
 ## Unreleased
 
-Nothing yet.
+Batch 1 of the encodings work (L20 and 32-bit float): see
+`paradiso-proto`'s `pcm` for the wire formats.
+
+### Changed
+
+- `paradiso`: frames are sized by `Encoding::payload_bytes` and counted by
+  `Encoding::whole_frames` (the sender, the receiver, `check_format` and
+  the 2022-7 merger), not by `bytes_per_sample()` times channels. Nothing
+  changes for L16 and L24. A receiver now takes L20 (RFC 3190; its last
+  byte may be half used) and Paradiso's 32-bit float, `x.paradiso-F32`,
+  whose descriptions `paradiso-proto` now reads.
 
 ## `paradiso` 0.1.0-beta.2 and the crates released with it (2026-12-17)
 

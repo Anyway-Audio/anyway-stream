@@ -148,17 +148,38 @@ fn a_long_datagram_is_taken_whole_or_refused_never_cut() {
 
 /// The sample of channel `c` at frame `n` of a pattern that tells every
 /// frame of every channel from all others, as an integer of the encoding.
+/// For F32 the pattern is scaled so that it goes past full scale (to about
+/// ±3.8), which a float stream carries bit for bit.
 fn pattern(encoding: Encoding, n: u32, c: usize) -> i32 {
+    ((n as u64 + c as u64 * spread(encoding)) % (2 * offset(encoding) as u64)) as i32
+        - offset(encoding)
+}
+
+/// The pattern's half range: it runs from `-offset` to `offset - 1`.
+fn offset(encoding: Encoding) -> i32 {
     match encoding {
-        Encoding::L24 => ((n as u64 + c as u64 * 1_000_003) % 8_000_000) as i32 - 4_000_000,
-        _ => ((n as u64 + c as u64 * 1_009) % 60_000) as i32 - 30_000,
+        Encoding::L24 | Encoding::F32 => 4_000_000,
+        Encoding::L20 => 500_000,
+        _ => 30_000,
     }
 }
 
-/// Full scale of the encoding, as a divisor.
+/// How far apart the channels' patterns are.
+fn spread(encoding: Encoding) -> u64 {
+    match encoding {
+        Encoding::L24 | Encoding::F32 => 1_000_003,
+        Encoding::L20 => 100_003,
+        _ => 1_009,
+    }
+}
+
+/// Full scale of the encoding, as a divisor (for F32, 2^20: see
+/// [`pattern`]).
 fn scale(encoding: Encoding) -> f32 {
     match encoding {
         Encoding::L24 => 8_388_608.0,
+        Encoding::L20 => 524_288.0,
+        Encoding::F32 => 1_048_576.0,
         _ => 32_768.0,
     }
 }
@@ -268,16 +289,13 @@ fn loop_back(group: Ipv4Addr, mode: Mode, seconds: f64) -> (i64, i64, u64) {
     let head = reader.head().expect("audio arrived");
     let mut audio = vec![0f32; window * channels];
     reader.read(head.wrapping_sub(window as u32), &mut audio);
-    let offset = match mode.encoding {
-        Encoding::L24 => 4_000_000,
-        _ => 30_000,
-    };
+    let offset = offset(mode.encoding);
     let (k, first) = audio
         .chunks_exact(channels)
         .enumerate()
         .find(|(_, frame)| frame[0] != 0.0)
         .expect("audio in the window");
-    let n0 = ((first[0] * scale(mode.encoding)).round() as i64 + offset - k as i64) as u32;
+    let n0 = ((first[0] * scale(mode.encoding)).round() as i64 + offset as i64 - k as i64) as u32;
     let mut silent = 0u64;
     for (i, frame) in audio.chunks_exact(channels).enumerate() {
         let want: Vec<f32> = (0..channels)
@@ -304,14 +322,24 @@ fn loop_back(group: Ipv4Addr, mode: Mode, seconds: f64) -> (i64, i64, u64) {
 /// rate, each encoding at each of the packet times the standard names, sent
 /// and received bit for bit, at 1 and 2 channels and at the most channels
 /// that fit 1,440 bytes (up to 8). 4 ms at 96 kHz fits one channel
-/// (Table 2's note).
+/// (Table 2's note). L20 (RFC 3190, not AES67) too, by the same counting
+/// (T-L20): its packets are sized by [`Encoding::payload_bytes`] (two
+/// samples in five bytes).
 fn every_packet_time_at(rate: u32, first_group: u8) {
-    let mut group = first_group;
-    for encoding in [Encoding::L16, Encoding::L24] {
+    // L16 and L24 in 239.69.242.x as before; L20 in groups of its own
+    // (239.69.247.x), so that no two tests running at once share one.
+    let (mut group, mut l20_group) = (first_group, first_group);
+    for encoding in [Encoding::L16, Encoding::L24, Encoding::L20] {
         for packet_us in [125, 250, 333, 1000, 4000] {
             let frames = send_session::frames_for_packet_time(rate, packet_us).unwrap() as usize;
-            let most = (1440 / (frames * encoding.bytes_per_sample())).min(8) as u16;
+            let most = most_channels(encoding, frames, 8);
             let mut counts = vec![1, 2, most];
+            if encoding == Encoding::L20 {
+                // Three channels too: 60 bits a frame, not whole bytes
+                // (every packet time here is an even number of frames, so
+                // a packet still is).
+                counts.insert(2, 3);
+            }
             counts.retain(|c| (1..=most).contains(c));
             counts.dedup();
             for channels in counts {
@@ -321,11 +349,26 @@ fn every_packet_time_at(rate: u32, first_group: u8) {
                     channels,
                     packet_us,
                 };
-                loop_back(Ipv4Addr::new(239, 69, 242, group), mode, 0.3);
-                group = group.wrapping_add(1);
+                let at = if encoding == Encoding::L20 {
+                    l20_group = l20_group.wrapping_add(1);
+                    Ipv4Addr::new(239, 69, 247, l20_group.wrapping_sub(1))
+                } else {
+                    group = group.wrapping_add(1);
+                    Ipv4Addr::new(239, 69, 242, group.wrapping_sub(1))
+                };
+                loop_back(at, mode, 0.3);
             }
         }
     }
+}
+
+/// The most channels, up to `cap`, whose packets of `frames` frames fit
+/// 1,440 bytes of audio.
+fn most_channels(encoding: Encoding, frames: usize, cap: u16) -> u16 {
+    (1..=cap)
+        .take_while(|&c| encoding.payload_bytes(frames * c as usize) <= 1440)
+        .last()
+        .unwrap_or(0)
 }
 
 #[test]
