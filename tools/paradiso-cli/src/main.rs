@@ -193,9 +193,14 @@ enum Command {
         /// no searching: `rtsp://DEVICE/by-name/SESSION`
         #[arg(long)]
         rtsp: Option<String>,
-        /// Record to this 24-bit WAV file
+        /// Record to this WAV file: 24-bit PCM, or 32-bit float for an F32
+        /// stream (see --record-format)
         #[arg(long)]
         wav: Option<PathBuf>,
+        /// What --wav holds: pcm24 (clipped at full scale) or f32 (every
+        /// sample as received). Default: f32 for an F32 stream, else pcm24
+        #[arg(long, value_name = "FORMAT", value_parser = ["pcm24", "f32"], requires = "wav")]
+        record_format: Option<String>,
         /// Stop after this many seconds of real time, any time the machine
         /// sleeps included (default: until Ctrl-C)
         #[arg(long)]
@@ -487,6 +492,7 @@ fn run(cli: Cli) -> Result<()> {
             sdp,
             rtsp,
             wav,
+            record_format,
             seconds,
             link_offset_ms,
             play,
@@ -513,7 +519,7 @@ fn run(cli: Cli) -> Result<()> {
                 interface,
                 options,
                 source,
-                wav,
+                wav.map(|path| (path, record_format)),
                 seconds,
                 link_offset_ms,
                 output,
@@ -1632,7 +1638,7 @@ fn receive(
     interface: Ipv4Addr,
     options: PtpOptions,
     source: StreamSource,
-    wav_path: Option<PathBuf>,
+    wav_path: Option<(PathBuf, Option<String>)>,
     seconds: Option<u64>,
     link_offset_ms: Option<f64>,
     output: Output,
@@ -1764,7 +1770,12 @@ fn receive(
     let mut reader = session.reader();
 
     let mut wav = match &wav_path {
-        Some(path) => Some(wav::WavWriter::create(path, stream.channels, rate)?),
+        Some((path, format)) => Some(wav::WavWriter::create(
+            path,
+            stream.channels,
+            rate,
+            record_format(format.as_deref(), stream.encoding),
+        )?),
         None => None,
     };
 
@@ -2175,7 +2186,7 @@ fn receive(
             frames_written,
             held_frames,
             rate,
-            wav_path.as_deref(),
+            wav_path.as_ref().map(|(path, _)| path.as_path()),
         )
     );
     if last_faded > 0 {
@@ -2332,6 +2343,17 @@ fn send_format(
         encoding,
         frames,
     })
+}
+
+/// What `receive --wav` records: as `--record-format` says, or by default
+/// float for a float stream and 24-bit PCM for the rest.
+fn record_format(asked: Option<&str>, encoding: Encoding) -> wav::WavFormat {
+    match asked {
+        Some("f32") => wav::WavFormat::F32,
+        Some(_) => wav::WavFormat::Pcm24,
+        None if encoding == Encoding::F32 => wav::WavFormat::F32,
+        None => wav::WavFormat::Pcm24,
+    }
 }
 
 /// The encoding `--encoding` names: L16, L24, L20 or F32 (Paradiso's
@@ -4289,6 +4311,31 @@ mod tests {
         for bad in ["95", "128", "0", "300"] {
             assert!(pt(&["--payload-type", bad]).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_recording_follows_the_stream_unless_told() {
+        use wav::WavFormat::{Pcm24, F32};
+        assert_eq!(record_format(None, Encoding::F32), F32);
+        assert_eq!(record_format(None, Encoding::L24), Pcm24);
+        assert_eq!(record_format(None, Encoding::L20), Pcm24);
+        assert_eq!(record_format(Some("pcm24"), Encoding::F32), Pcm24);
+        assert_eq!(record_format(Some("f32"), Encoding::L16), F32);
+        let parsed = |args: &[&str]| {
+            let mut all = vec!["paradiso", "receive", "x"];
+            all.extend_from_slice(args);
+            Cli::try_parse_from(all).map(|cli| match cli.command {
+                Command::Receive { record_format, .. } => record_format,
+                _ => panic!("not receive"),
+            })
+        };
+        assert_eq!(parsed(&["--wav", "a.wav"]).unwrap(), None);
+        assert_eq!(
+            parsed(&["--wav", "a.wav", "--record-format", "f32"]).unwrap(),
+            Some("f32".to_string())
+        );
+        assert!(parsed(&["--record-format", "f32"]).is_err(), "needs --wav");
+        assert!(parsed(&["--wav", "a.wav", "--record-format", "f64"]).is_err());
     }
 
     #[test]
