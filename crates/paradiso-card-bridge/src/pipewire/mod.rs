@@ -9,7 +9,7 @@
 //!
 //! What is pure here (the rules, the readers' state machines, the probe)
 //! is built on every system, so that its tests run everywhere. What talks
-//! to PipeWire ([`read`], [`judge`]'s survey) needs Linux and the crate's
+//! to PipeWire (`read`, [`judge`]'s survey) needs Linux and the crate's
 //! `pipewire` feature (PipeWire's development files and libclang to
 //! build); elsewhere [`judge`] says there is no PipeWire.
 //!
@@ -17,8 +17,8 @@
 //! --card`) use the same code.
 //!
 //! With the feature, on Linux, it also has the Linux bridge host:
-//! [`PwCard`] (a [`CardHost`](crate::CardHost)) and its real-time side
-//! [`PwIo`], a sound card that exists only in PipeWire, timed by the
+//! `PwCard` (a [`CardHost`](crate::CardHost)) and its real-time side
+//! `PwIo`, a sound card that exists only in PipeWire, timed by the
 //! bridge.
 
 #[cfg(all(target_os = "linux", feature = "pipewire"))]
