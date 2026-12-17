@@ -309,6 +309,7 @@ fn sync_state(ptp: Option<&PtpService>, locked: bool, last: Option<PtpState>) ->
             locked: locked && snapshot.locked,
             jitter_ns: ptp.jitter_ns_now(),
             grandmaster: snapshot.grandmaster.map(|id| u64::from_be_bytes(id.0)),
+            locked_since_ns: ptp.locked_since_ns(),
         }),
         None => last.map(|last| PtpState { locked, ..last }),
     }

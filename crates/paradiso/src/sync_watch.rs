@@ -27,7 +27,11 @@
 //!
 //! The history starts again on any step or relock of the PTP time (its
 //! generation), a loss of lock and a change of grandmaster, and then no
-//! second is counted for [`SETTLE_HOLD_NS`] while the servo settles. A
+//! second is counted for [`SETTLE_HOLD_NS`] while the servo settles. The
+//! same hold runs from the lock itself where its time is known (a PTP
+//! service's), so a stream started just after a lock is not judged on the
+//! servo's settling either; a host's clock gives no lock time and is
+//! judged from its first second. A
 //! second during which the lock's jitter was over [`NOISY_LOCK_NS`] (the
 //! limit under which a stream is timed by PTP at all) is left out.
 //!
@@ -102,6 +106,11 @@ pub(crate) struct PtpState {
     pub(crate) jitter_ns: f64,
     /// The grandmaster followed, as its identity's eight bytes.
     pub(crate) grandmaster: Option<u64>,
+    /// When (local time) the clock last locked or relocked, where that is
+    /// known: no second is counted until [`SETTLE_HOLD_NS`] after it, so a
+    /// stream started just after a lock is not judged on the servo's
+    /// settling.
+    pub(crate) locked_since_ns: Option<i64>,
 }
 
 impl PtpState {
@@ -113,6 +122,7 @@ impl PtpState {
             locked,
             jitter_ns: 0.0,
             grandmaster: None,
+            locked_since_ns: None,
         }
     }
 }
@@ -252,7 +262,11 @@ impl SyncWatch {
     fn close_window(&mut self, start_ns: i64) -> Option<f64> {
         let least = self.window_min.take();
         let noisy = std::mem::take(&mut self.window_noisy);
-        let held = self.hold_until.is_some_and(|until| start_ns < until);
+        let settling = self
+            .last
+            .and_then(|ptp| ptp.locked_since_ns)
+            .is_some_and(|since| start_ns < since.saturating_add(SETTLE_HOLD_NS));
+        let held = settling || self.hold_until.is_some_and(|until| start_ns < until);
         let floor_ns = least?;
         if noisy || held {
             return None;
@@ -447,6 +461,7 @@ mod tests {
         locked: true,
         jitter_ns: 20_000.0,
         grandmaster: Some(7),
+        locked_since_ns: None,
     };
 
     /// Runs packets from..to, the PTP state given by `ptp` for each
@@ -633,6 +648,43 @@ mod tests {
         let mut watch = SyncWatch::new();
         let (at, _) = run(&mut watch, &mut Sim::new(50.0, LAN), 0, 400, ptp).expect("caught");
         assert!(at > 100 * S + SETTLE_HOLD_NS + 120 * S, "caught at {at}");
+    }
+
+    /// A servo just locked: its frequency is still off and the transit by
+    /// PTP ramps (here 200 ppm for 50 s, 10 ms in all) before it settles.
+    fn settling(locked_since_ns: Option<i64>) -> Option<(i64, f64)> {
+        let mut sim = Sim::new(0.0, LAN);
+        let mut watch = SyncWatch::new();
+        let ptp = PtpState {
+            locked_since_ns,
+            ..LOCKED
+        };
+        let mut found = None;
+        for k in 0..600_000 {
+            let (arrival, transit) = sim.packet(k);
+            let ramp = (arrival.min(50 * S) as f64 * 200e-6) as i64;
+            if let Some(ppm) = watch.packet(arrival, Some(transit + ramp), ptp) {
+                found = found.or(Some((arrival, ppm)));
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn a_stream_started_just_after_a_lock_is_not_judged_on_the_servos_settling() {
+        // Locked a second before the first packet: held to 59 s.
+        assert_eq!(settling(Some(-S)), None);
+        // With no lock time known (a host's clock), the ramp is taken for
+        // a sender's drift: what the hold is for.
+        assert!(settling(None).is_some());
+        // A lock long before: nothing held, the stream judged at once.
+        let mut watch = SyncWatch::new();
+        let ptp = |_| PtpState {
+            locked_since_ns: Some(-3600 * S),
+            ..LOCKED
+        };
+        let (at, _) = run(&mut watch, &mut Sim::new(50.0, LAN), 0, 200, ptp).expect("caught");
+        assert!(at < 126 * S, "caught at {at}");
     }
 
     #[test]
