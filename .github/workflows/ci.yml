@@ -432,9 +432,16 @@ jobs:
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
+          OPENER: ${{ github.event.pull_request.user.login }}
         run: |
           missing=0
           for commit in $(git rev-list --no-merges "$BASE..$HEAD"); do
+            # Dependabot cannot sign off. Its commits are exempt only in a
+            # pull request Dependabot itself opened, and only when the
+            # commit's author is Dependabot.
+            if [ "$OPENER" = "dependabot[bot]" ] && [ "$(git show -s --format=%ae "$commit")" = "49699333+dependabot[bot]@users.noreply.github.com" ]; then
+              continue
+            fi
             if ! git show -s --format=%B "$commit" | grep -q '^Signed-off-by: .\+ <.\+>$'; then
               echo "::error::no Signed-off-by line: $(git show -s --format='%h %s' "$commit")"
               missing=1
@@ -513,23 +520,6 @@ jobs:
           cargo +1.85 check -p paradiso-dns --all-targets --all-features
           cargo +1.85 check -p paradiso-dns --all-targets
           cargo +1.85 check -p paradiso-dns --target thumbv7em-none-eabihf
-
-  # The same workspace on 1.88 on macOS, where paradiso-card-bridge and
-  # paradiso-cli build against the Mac card (paradiso-card and
-  # paradiso-card-layout, which state no rust-version of their own).
-  msrv-macos:
-    name: MSRV, macOS (1.88, with the Mac card)
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
-        with:
-          toolchain: "1.88"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: The workspace on 1.88, every target
-        run: cargo +1.88 check --workspace --all-targets
 
   # cargo-deny against deny.toml, for both workspaces: advisories
   # (RustSec: a vulnerability, an unmaintained or unsound crate, a yanked

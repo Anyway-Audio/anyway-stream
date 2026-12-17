@@ -1,0 +1,45 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+# The MSRV build on macOS, moved out of ci.yml so that a pull request does
+# not queue a second macOS job (GitHub's hosted macOS arm64 runners are
+# short on capacity). It runs on every push to main and every night, so a
+# raise of the MSRV that breaks macOS is found within a day of the merge.
+# The Linux MSRV job still runs on every pull request.
+name: MSRV, macOS
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "41 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: msrv-macos-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # The same workspace on 1.88 on macOS, where paradiso-card-bridge and
+  # paradiso-cli build against the Mac card (paradiso-card and
+  # paradiso-card-layout, which state no rust-version of their own).
+  msrv-macos:
+    name: MSRV, macOS (1.88, with the Mac card)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+        with:
+          toolchain: "1.88"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: The workspace on 1.88, every target
+        run: cargo +1.88 check --workspace --all-targets

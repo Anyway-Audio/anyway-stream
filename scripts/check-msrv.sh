@@ -12,7 +12,8 @@
 # 2. The CI jobs build on those versions: the job msrv-linux of
 #    .github/workflows/ci.yml has a `cargo +<workspace version> check
 #    --workspace` and a `cargo +<paradiso-dns version> check -p
-#    paradiso-dns` line, and the job msrv-macos the first, so a raise in a
+#    paradiso-dns` line, and the job msrv-macos of
+#    .github/workflows/msrv-macos.yml the first, so a raise in a
 #    manifest that leaves a job behind fails here.
 # 3. Their age: the commit date `rustc +<version> -V -v` reports is no
 #    later than 183 days (six months) before today. The commit date is
@@ -40,20 +41,20 @@ for v in "$workspace" "$dns"; do
   fi
 done
 
-# The text of one job of ci.yml: from its key (two spaces, then the name)
-# to the next job's key.
-job() { # $1 = job key
-  awk -v key="  $1:" '$0 == key { on = 1; next } on && /^  [A-Za-z0-9_-]+:/ { exit } on' .github/workflows/ci.yml
+# The text of one job of a workflow file: from its key (two spaces, then
+# the name) to the next job's key.
+job() { # $1 = workflow file, $2 = job key
+  awk -v key="  $2:" '$0 == key { on = 1; next } on && /^  [A-Za-z0-9_-]+:/ { exit } on' ".github/workflows/$1"
 }
-needs() { # $1 = job key, $2 = the command text it must hold (fixed string)
-  if ! job "$1" | grep -qF -- "$2"; then
-    echo "check-msrv: job $1 of ci.yml has no '$2'"
+needs() { # $1 = workflow file, $2 = job key, $3 = the command text it must hold (fixed string)
+  if ! job "$1" "$2" | grep -qF -- "$3"; then
+    echo "check-msrv: job $2 of $1 has no '$3'"
     fail=1
   fi
 }
-needs msrv-linux "cargo +$workspace check --workspace"
-needs msrv-linux "cargo +$dns check -p paradiso-dns"
-needs msrv-macos "cargo +$workspace check --workspace"
+needs ci.yml msrv-linux "cargo +$workspace check --workspace"
+needs ci.yml msrv-linux "cargo +$dns check -p paradiso-dns"
+needs msrv-macos.yml msrv-macos "cargo +$workspace check --workspace"
 
 # GNU date, else BSD date (macOS).
 cutoff=$(date -u -d '183 days ago' +%F 2>/dev/null || date -u -v-183d +%F)

@@ -1,0 +1,86 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+# Re-runs a CI run whose jobs failed only because GitHub could not give
+# them a runner ("The job was not acquired by Runner of type hosted even
+# after multiple attempts": the hosted macOS arm64 pool is short on
+# capacity). Nothing else is re-run: a run with any job that failed or was
+# cancelled for another reason (a test, a timeout, a concurrency cancel, a
+# person) is left alone.
+#
+# A job counts as a capacity failure when all of these hold:
+#   - its conclusion is `cancelled` or `failure`;
+#   - `runner_name` is null or empty (a runner never picked it up; REST
+#     "List jobs for a workflow run" documents runner_name as string or null);
+#   - its check run has an annotation saying it was "not acquired by Runner"
+#     (REST "List check run annotations"; a job's id is its check run's id).
+# A job cancelled while queued by `concurrency` or by a person has no
+# runner either but no such annotation, so it is not re-run.
+#
+# At most two automatic re-runs per run: `run_attempt` is 1 for the first
+# execution, and a re-run makes it 2, then 3.
+#
+# Safe with pull requests from forks: `workflow_run` runs in the context of
+# the base repository, with its token, but this workflow checks out and runs
+# no code from the pull request. It reads job metadata and calls the re-run
+# API on the run that triggered it, and nothing else. Values from the event
+# reach the shell only through environment variables.
+name: Retry CI after runner-capacity cancellations
+
+on:
+  workflow_run:
+    workflows: ["CI", "MSRV, macOS"]
+    types: [completed]
+
+permissions:
+  actions: write
+  checks: read
+
+concurrency:
+  group: ci-retry-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  retry:
+    name: Re-run failed jobs when no runner was acquired
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: >-
+      github.event.workflow_run.run_attempt < 3 &&
+      (github.event.workflow_run.conclusion == 'cancelled' ||
+       github.event.workflow_run.conclusion == 'failure')
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN_ID: ${{ github.event.workflow_run.id }}
+      RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+    steps:
+      - name: Re-run if every failed job lacked a runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Only the latest attempt's jobs (the default of `filter=latest`).
+          rows=$(gh api --paginate "repos/${GH_REPO}/actions/runs/${RUN_ID}/jobs?filter=latest&per_page=100" \
+            --jq '.jobs[] | select(.conclusion != "success" and .conclusion != "skipped" and .conclusion != "neutral") | [.id, (.conclusion // ""), (.runner_name // "")] | @tsv')
+          capacity=0
+          while IFS=$'\t' read -r job_id conclusion runner; do
+            [ -n "${job_id}" ] || continue
+            if { [ "${conclusion}" != "cancelled" ] && [ "${conclusion}" != "failure" ]; } || [ -n "${runner}" ]; then
+              echo "Job ${job_id} ended '${conclusion}' on runner '${runner}': not a capacity failure; no re-run."
+              exit 0
+            fi
+            hit=$(gh api --paginate "repos/${GH_REPO}/check-runs/${job_id}/annotations?per_page=100" \
+              --jq '.[] | select(((.message // "") + " " + (.title // "")) | test("not acquired by Runner")) | 1' | wc -l)
+            if [ "${hit}" -eq 0 ]; then
+              echo "Job ${job_id} ended '${conclusion}' with no runner and no capacity annotation: no re-run."
+              exit 0
+            fi
+            capacity=$((capacity + 1))
+          done <<< "${rows}"
+          if [ "${capacity}" -eq 0 ]; then
+            echo "No job failed for lack of a runner."
+            exit 0
+          fi
+          echo "${capacity} job(s) were not given a runner; re-running failed jobs of run ${RUN_ID} (attempt ${RUN_ATTEMPT})."
+          gh run rerun "${RUN_ID}" --failed
