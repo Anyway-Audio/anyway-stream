@@ -62,7 +62,7 @@ use crate::rules::CardFormat;
 /// graph itself when no tick came for a while (a stall, a reattach), and
 /// should run a cycle that is a whole number of the engine's packets (48
 /// frames at the default 48 kHz in 1 ms; see
-/// [`CardFormat`](crate::CardFormat)), so that each cycle starts on a
+/// [`CardFormat`]), so that each cycle starts on a
 /// pass, not up to a pass late.
 ///
 /// **Handles.** A card whose system objects can be made again while the
