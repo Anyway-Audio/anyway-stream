@@ -8,6 +8,12 @@
 //! and block sizes, hashed. The hashes were
 //! made with the code before playout counted what it played (commit
 //! 1370410), so the counting is shown to change nothing that is played.
+//! The two 44.1 kHz rows with 512-frame blocks were made again when the
+//! 44.1 kHz kernel went from 64 taps to 96 (`resample::TAPS` 64 to 96);
+//! every 48 and 96 kHz row kept its hash through that change, so the
+//! wider reach changes nothing played at those rates. (The 8-channel
+//! 44.1 kHz row with 4096-frame blocks hashes silence only: its blocks
+//! are longer than the offset, so it shows nothing about the kernel.)
 //!
 //! Set `PARADISO_PRINT_HASHES` to print the hashes instead of checking
 //! them. Linux only: the playout's arithmetic calls the platform's maths
@@ -32,7 +38,7 @@ const FIRST: u32 = u32::MAX - 30_000;
 const PINNED: [(usize, u32, usize, u64); 7] = [
     (2, 48_000, 1, 0x00b3_67c4_d488_12e8),
     (2, 48_000, 32, 0xda74_2ce7_a71a_6271),
-    (2, 44_100, 512, 0x2d9b_11cf_c721_0b7e),
+    (2, 44_100, 512, 0x0773_1845_b83e_81a2),
     (8, 44_100, 4096, 0x6744_9653_5632_2325),
     (1, 96_000, 333, 0x6e21_b604_2aa8_5ccb),
     (64, 48_000, 512, 0x254a_07e1_cacb_1046),
@@ -42,7 +48,7 @@ const PINNED: [(usize, u32, usize, u64); 7] = [
 /// The same, for [`restarts`].
 const PINNED_RESTARTS: [(usize, u32, usize, u64); 2] = [
     (2, 48_000, 32, 0x4ae6_52af_70e2_77aa),
-    (2, 44_100, 512, 0x7f4a_7188_2a62_895d),
+    (2, 44_100, 512, 0x34dd_0b31_9844_f780),
 ];
 
 /// A value for each sample that is unlike its neighbours.

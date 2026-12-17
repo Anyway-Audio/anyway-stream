@@ -44,7 +44,9 @@ Measured, with `pw-play` as the program:
 Where the 58 ms goes, from the settings in use: 25 ms is the sender's
 capture delay (a sample is sent 25 ms after PipeWire says it was
 captured), 22 ms is the receiver's link offset when there is no PTP clock
-(one 512-frame block, the resampler's reach, and 10 ms for the network),
+(one 512-frame block, the resampler's reach of 32 frames, and 10 ms for
+the network; the reach is 48 frames after 0.1.0-beta.2, 0.33 ms more at
+48 kHz),
 and the rest, about 11 ms, is PipeWire at the far end. The split of that
 last part was not measured separately.
 
