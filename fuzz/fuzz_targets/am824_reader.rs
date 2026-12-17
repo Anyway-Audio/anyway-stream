@@ -13,9 +13,10 @@
 //! silence); the counters never go down (`muted_pairs`, a gauge, aside);
 //! nothing is allocated or freed by `read`, `read_stale` or `reset` once
 //! the reader is made. And it fails closed: every sample of a signal
-//! muted before or after a packet is exactly 0.0, and no fallback is
-//! counted in a packet across which a signal stayed muted for data with
-//! its state unchanged.
+//! muted before or after a packet, and every sample of a stale packet, is
+//! exactly +0.0; a packet behind or stale changes no state and counts no
+//! fallback; and a fallback while a signal's data state is unchanged
+//! comes only after 576 frames heard in it (release (ii)).
 
 #![no_main]
 
@@ -108,7 +109,8 @@ const PREAMBLES: [(u32, u32, u32); 4] = [
     (0x96_f872, 0xa5_4e1f, 2),
     (0x6f_8720, 0x54_e1f0, 1),
     (0xf8_7200, 0x4e_1f00, 0),
-    (0x96_f800, 0xa5_4e00, 0),
+    // 24-bit cut to 16: Pc gives the length sent, 24 bits.
+    (0x96_f800, 0xa5_4e00, 2),
 ];
 
 fuzz_target!(|data: &[u8]| {
@@ -280,8 +282,8 @@ fuzz_target!(|data: &[u8]| {
                     states_after[k]
                 );
             }
-            if stale && states_before[k].muted() {
-                assert_eq!(sample.to_bits(), 0, "stale packet under the mute");
+            if stale {
+                assert_eq!(sample.to_bits(), 0, "a stale packet is silence");
             }
         }
         // A packet behind the stream (or a stale one) changes no state

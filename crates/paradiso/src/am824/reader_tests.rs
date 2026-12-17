@@ -280,8 +280,10 @@ fn the_worst_start_phase_unmutes_without_a_fallback() {
     assert_eq!(rig.counts().fallbacks, 0);
 }
 
-/// Duplicates, reordered, old and late packets among in-sequence ones
-/// change no state and no counter, and are decoded under the current mute.
+/// Duplicates, reordered, older and late packets of the same stream among
+/// in-sequence ones change no state and no counter, and are decoded under
+/// the current mute (an old stream's stragglers are silence: see
+/// `read_stale`).
 #[test]
 fn packets_out_of_sequence_change_nothing_and_play_under_the_current_mute() {
     let g = Gen::conforming(2);
@@ -1122,7 +1124,7 @@ fn an_old_stream_straggler_ahead_changes_nothing() {
     let payload = old.payload(101_200, 48);
     let mut out = vec![9.0; 96];
     assert_eq!(rig.r.read_stale(&payload, &mut out), 96);
-    assert!(out.iter().all(|s| *s == 0.0), "decoded under the mute");
+    assert!(out.iter().all(|s| s.to_bits() == 0), "silence");
     assert_eq!((rig.counts(), rig.pair(0)), before, "nothing changed");
     // The new stream goes on, in sequence, and its data stays muted.
     let frames = rig.play(&new, 48, 20 * B, 48, |_| false);
@@ -1132,4 +1134,23 @@ fn an_old_stream_straggler_ahead_changes_nothing() {
     );
     assert_eq!(rig.counts().fallbacks, 0);
     assert!(rig.pair(0).muted());
+}
+
+/// An old-stream straggler is silence whatever the new stream's state:
+/// the mute in force is the new stream's, so with the new stream playing
+/// PCM an old packet of data would otherwise play. Nothing changes.
+#[test]
+fn an_old_stream_straggler_is_silence_while_the_new_stream_plays() {
+    let new = Gen::conforming(2);
+    let mut old = Gen::conforming(2);
+    old.frame_burst(5, 0, 0x96_f872, 0xa5_4e1f, 2);
+    let mut rig = Rig::new(2);
+    rig.play(&new, 0, 1_200, 48, |_| false);
+    assert_eq!(rig.pair(0).reason, PairReason::Audio);
+    let before = (rig.counts(), rig.pair(0));
+    let payload = old.payload(0, 48);
+    let mut out = vec![9.0; 96];
+    assert_eq!(rig.r.read_stale(&payload, &mut out), 96);
+    assert!(out.iter().all(|s| s.to_bits() == 0), "{out:?}");
+    assert_eq!((rig.counts(), rig.pair(0)), before, "nothing changed");
 }

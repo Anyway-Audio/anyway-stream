@@ -784,7 +784,8 @@ impl Receiver {
             // AES3 decides what is audio: muted samples come as silence.
             if arrival == Arrival::OldStream {
                 // Not the stream being followed: it must not move or
-                // re-time the reading, whatever its timestamp.
+                // re-time the reading, whatever its timestamp, and is
+                // stored as silence (the mute in force is not its own).
                 am824.read_stale(packet.payload, &mut self.scratch);
             } else {
                 am824.read(timestamp, packet.payload, &mut self.scratch);
@@ -1233,6 +1234,48 @@ mod tests {
         let am824 = r.counts().am824.unwrap();
         assert_eq!(am824.fallbacks, 0, "{am824:?}");
         assert!(am824.st337_bursts > 0, "{am824:?}");
+    }
+
+    /// A straggler of the old stream arrives while the restarted stream
+    /// already plays PCM: it is stored as exact +0.0, never decoded, as
+    /// the mute in force is the new stream's.
+    #[test]
+    fn an_am824_old_stream_straggler_is_stored_as_silence() {
+        use crate::am824::PairReason;
+        let mut r = Receiver::new(ReceiverConfig::new(121, Encoding::Am824, 2, 48_000, 4096));
+        let audio = vec![0.5f32; FRAMES * 2];
+        let mut packet = Vec::new();
+        let mut old = Packetizer::new(121, Encoding::Am824, 2, 0x77, 1_000);
+        let mut straggler = Vec::new();
+        for n in 0..21i64 {
+            let frame = 100_000 + n * FRAMES as i64;
+            let _ = old.packet_at(frame, frame as u32, &audio, &mut packet);
+            if n == 20 {
+                straggler = packet.clone();
+            } else {
+                r.push(&packet, n * 1_000_000, None).unwrap();
+            }
+        }
+        // Restarted to lower timestamps, and playing again.
+        let mut new = Packetizer::new(121, Encoding::Am824, 2, 0x77, 5_000);
+        for n in 0..20i64 {
+            let frame = 98_000 + n * FRAMES as i64;
+            let _ = new.packet_at(frame, frame as u32, &audio, &mut packet);
+            r.push(&packet, (30 + n) * 1_000_000, None).unwrap();
+        }
+        let status = r.status_reader().unwrap();
+        assert_eq!(status.pair(0).reason, PairReason::Audio);
+        let before = r.counts().am824;
+        let at = r
+            .push(&straggler, 60_000_000, None)
+            .unwrap()
+            .expect("stored");
+        assert_eq!(r.counts().old_stream, 1);
+        let mut stored = vec![9f32; FRAMES * 2];
+        r.reader().read(at, &mut stored);
+        assert!(stored.iter().all(|s| s.to_bits() == 0), "{stored:?}");
+        assert_eq!(r.counts().am824, before, "nothing counted");
+        assert_eq!(status.pair(0).reason, PairReason::Audio);
     }
 
     #[test]

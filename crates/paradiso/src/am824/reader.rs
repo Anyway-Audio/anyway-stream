@@ -383,15 +383,15 @@ impl Am824Reader {
 
     /// Reads a packet that is not part of the stream being followed: a
     /// straggler from before a sender's restart, whatever its timestamp.
-    /// Its samples are decoded under the current mute (a muted signal's as
-    /// silence), and nothing else changes: no position, block, channel
-    /// status, ST 337 hold, mute or counter. Returns the samples written.
+    /// Every sample is written as +0.0, never decoded: the mute in force
+    /// is the followed stream's and says nothing of what the old one
+    /// carried. Nothing else changes: no position, block, channel status,
+    /// ST 337 hold, mute or counter. Returns the samples written.
     pub fn read_stale(&mut self, payload: &[u8], out: &mut [f32]) -> usize {
         let channels = self.channels;
         let frames = (payload.len() / (4 * channels)).min(out.len() / channels);
-        let words = &payload.as_chunks::<4>().0[..frames * channels];
         let out = &mut out[..frames * channels];
-        self.decode_under_mute(words, out);
+        out.fill(0.0);
         out.len()
     }
 

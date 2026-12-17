@@ -9,8 +9,8 @@
 //! panics; what the ring holds is finite, and for F32 never subnormal;
 //! the packet count never goes down; every pair state and block read is
 //! one the reader can make. AM824 fails closed: a packet that was stored
-//! holds exactly 0.0 in the ring for every AES3 signal muted before or
-//! after it.
+//! holds exactly +0.0 in the ring for every AES3 signal muted before or
+//! after it, and for every signal if it was from the old stream.
 
 #![no_main]
 
@@ -67,14 +67,16 @@ fuzz_target!(|data: &[u8]| {
             .iter()
             .flat_map(|s| (0..s.pairs()).map(|k| s.pair(k).muted()))
             .collect();
+        let old_before = receiver.counts().old_stream;
         let taken = receiver.push(&packet, i64::from(timestamp) * 20_833, None);
+        let old = receiver.counts().old_stream > old_before;
         if let (Some(status), Ok(Some(at))) = (&status, taken) {
             let frames = (payload.len() / (4 * channels)).min(64);
             let stored = &mut audio[..frames * channels];
             ring.read(at, stored);
             for (i, sample) in stored.iter().enumerate() {
                 let k = i % channels / 2;
-                if muted_before[k] || status.pair(k).muted() {
+                if old || muted_before[k] || status.pair(k).muted() {
                     assert_eq!(
                         sample.to_bits(),
                         0,
