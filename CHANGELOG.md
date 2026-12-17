@@ -31,6 +31,14 @@ Batch 1 of the encodings work (L20 and 32-bit float): see
   +0.0) or subnormal (stored as a zero of the same sign). A duplicate's
   are not counted again. `ReceiveCounts` is `#[non_exhaustive]`; its
   lock-free publication grows from 18 to 20 words.
+- `paradiso`: `SendCounts` (`packets`, the same number as
+  `SendSession::sent()`; `non_finite` and `subnormal`, float samples
+  written as zero, counted at encoding; `copy_packets`, 0 until a standard
+  copy is sent), read from any thread by `SendCountsReader` (`read`,
+  `try_read`) from `SendSession::counts_reader()`. The send loop publishes
+  them once a packet time with no allocation, lock or wait. Also
+  `SendSession::non_finite()`, `subnormal()` and `counts()`, and
+  `sender::Packetizer::packet_counted`.
 
 ## `paradiso` 0.1.0-beta.2 and the crates released with it (2026-12-17)
 

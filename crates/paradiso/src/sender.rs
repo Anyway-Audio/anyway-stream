@@ -35,6 +35,19 @@ impl Packetizer {
     /// Builds the packet whose first frame has RTP timestamp `timestamp`
     /// from interleaved `samples`, replacing the contents of `out`.
     pub fn packet(&mut self, timestamp: u32, samples: &[f32], out: &mut Vec<u8>) {
+        self.packet_counted(timestamp, samples, out);
+    }
+
+    /// [`Packetizer::packet`], saying what the encoding did: for F32 how
+    /// many samples were NaN or ±infinity, or subnormal, and written as
+    /// zero ([`pcm::encode_f32_counted`]). No allocation once `out` has
+    /// room for the packet.
+    pub fn packet_counted(
+        &mut self,
+        timestamp: u32,
+        samples: &[f32],
+        out: &mut Vec<u8>,
+    ) -> pcm::Encoded {
         debug_assert_eq!(samples.len() % self.channels, 0);
         let payload_len = self.encoding.payload_bytes(samples.len());
         out.clear();
@@ -47,8 +60,9 @@ impl Packetizer {
             ssrc: self.ssrc,
         }
         .write(out);
-        pcm::encode_f32(self.encoding, samples, &mut out[HEADER_LEN..]);
+        let encoded = pcm::encode_f32_counted(self.encoding, samples, &mut out[HEADER_LEN..]);
         self.sequence = self.sequence.wrapping_add(1);
+        encoded
     }
 
     /// Skips `packets` sequence numbers, for packets not sent, so that the

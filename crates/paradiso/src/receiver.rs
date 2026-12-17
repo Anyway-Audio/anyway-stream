@@ -903,6 +903,73 @@ mod tests {
         assert_eq!(r.counts(), c);
     }
 
+    /// Receiving L16, L24, L20 and F32 (with NaN and subnormal samples in
+    /// every packet) allocates nothing once the first packet has been
+    /// taken, with a counts reader polling on another thread all along.
+    #[test]
+    fn receiving_every_encoding_allocates_nothing() {
+        use crate::send_session::tests::counting::{COUNTING, EVENTS};
+        use std::cell::Cell;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        for (encoding, pt) in [
+            (Encoding::L16, 97),
+            (Encoding::L24, 97),
+            (Encoding::L20, 120),
+            (Encoding::F32, 122),
+        ] {
+            let mut r = Receiver::new(ReceiverConfig {
+                payload_type: pt,
+                encoding,
+                channels: 3,
+                sample_rate: 48_000,
+                capacity_frames: 4096,
+            });
+            let mut packetizer = Packetizer::new(pt, encoding, 3, 0x77, 10);
+            let mut audio = vec![0.25f32; FRAMES * 3];
+            audio[0] = f32::NAN;
+            audio[1] = f32::from_bits(1);
+            let mut packet = Vec::with_capacity(12 + 4 * audio.len());
+            packetizer.packet(0, &audio, &mut packet);
+            r.push(&packet, 0, None).unwrap();
+            let reader = r.counts_reader();
+            let stop = Arc::new(AtomicBool::new(false));
+            let poller = {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    let mut reads = 0u64;
+                    while !stop.load(Ordering::Relaxed) {
+                        let _ = reader.try_read();
+                        reads += 1;
+                    }
+                    reads
+                })
+            };
+            let before = EVENTS.with(Cell::get);
+            COUNTING.with(|c| c.set(true));
+            for n in 1..2_000u32 {
+                // Sent raw (no flush), as another implementation might.
+                packetizer.packet(n * FRAMES as u32, &audio, &mut packet);
+                if encoding == Encoding::F32 {
+                    packet[12..16].copy_from_slice(&f32::NAN.to_bits().to_be_bytes());
+                    packet[16..20].copy_from_slice(&1u32.to_be_bytes());
+                }
+                r.push(&packet, i64::from(n) * 1_000_000, None).unwrap();
+            }
+            COUNTING.with(|c| c.set(false));
+            stop.store(true, Ordering::Relaxed);
+            assert!(poller.join().unwrap() > 0);
+            assert_eq!(
+                EVENTS.with(Cell::get) - before,
+                0,
+                "{encoding:?}: push allocated"
+            );
+            let counts = r.counts();
+            assert_eq!(counts.packets, 2_000, "{encoding:?}");
+            let spoiled = if encoding == Encoding::F32 { 1_999 } else { 0 };
+            assert_eq!((counts.non_finite, counts.subnormal), (spoiled, spoiled));
+        }
+    }
+
     /// L20 at 3 channels and an odd frame count: the last byte half used
     /// (RFC 3190 clause 4), taken; a stray byte, refused.
     #[test]

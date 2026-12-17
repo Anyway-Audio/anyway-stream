@@ -21,6 +21,7 @@ use crate::proto::rtp::HEADER_LEN as RTP_HEADER_LEN;
 use crate::proto::sap;
 use crate::proto::sdp::{DupError, Duplicates, RefClock, StreamInfo};
 use crate::ptp_service::{PtpService, StatusSnapshot};
+use crate::ring::Snapshot;
 use crate::sender::Packetizer;
 use crate::sleep::{self, SleepCursor};
 
@@ -568,6 +569,82 @@ fn chosen_session_id(
         Some(id) if id == 0 || id > u32::MAX as u64 => Err(SendError::SessionId(id)),
         Some(id) => Ok(id),
         None => Ok(session_id(interface, name)),
+    }
+}
+
+/// A sending stream's counts, read from any thread through a
+/// [`SendCountsReader`] ([`SendSession::counts_reader`]). The send loop
+/// publishes them once a packet time, after the packet is sent, with no
+/// allocation, lock or wait; on the session's own thread the getters
+/// ([`SendSession::sent`], [`SendSession::non_finite`],
+/// [`SendSession::subnormal`]) say the same at once.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SendCounts {
+    /// Packets sent: the same number as [`SendSession::sent`], so a packet
+    /// counts once if it left on at least one leg.
+    pub packets: u64,
+    /// F32 streams only: samples given as NaN or ±infinity and written as
+    /// +0.0, counted when encoded, whether or not the packet then left.
+    pub non_finite: u64,
+    /// F32 streams only: subnormal samples written as 0.0 of the same sign,
+    /// counted as `non_finite` is.
+    pub subnormal: u64,
+    /// As `packets`, for a standard copy of the stream sent beside it: 0,
+    /// as no copy is sent yet.
+    pub copy_packets: u64,
+}
+
+const SEND_COUNT_WORDS: usize = 4;
+
+impl SendCounts {
+    fn words(&self) -> [u64; SEND_COUNT_WORDS] {
+        [
+            self.packets,
+            self.non_finite,
+            self.subnormal,
+            self.copy_packets,
+        ]
+    }
+
+    fn from_words(w: [u64; SEND_COUNT_WORDS]) -> Self {
+        SendCounts {
+            packets: w[0],
+            non_finite: w[1],
+            subnormal: w[2],
+            copy_packets: w[3],
+        }
+    }
+}
+
+/// Reads a sending stream's [`SendCounts`] from any thread, without the
+/// session and without a lock, as [`crate::receiver::CountsReader`] reads
+/// a receiver's.
+#[derive(Clone)]
+pub struct SendCountsReader(Arc<Snapshot<SEND_COUNT_WORDS>>);
+
+impl SendCountsReader {
+    /// The counts as of the last packet time. Waits out a publication
+    /// under way this instant: it loops, yielding, until the send loop is
+    /// done, which on a real-time thread of higher priority than the send
+    /// loop's can take as long as that loop is kept from running. Use
+    /// [`SendCountsReader::try_read`] on such a thread.
+    pub fn read(&self) -> SendCounts {
+        SendCounts::from_words(self.0.read())
+    }
+
+    /// [`SendCountsReader::read`], or `None` if the counts are being
+    /// published this instant. Never waits.
+    pub fn try_read(&self) -> Option<SendCounts> {
+        self.0.try_read().map(SendCounts::from_words)
+    }
+}
+
+impl fmt::Debug for SendCountsReader {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("SendCountsReader")
+            .field(&self.read())
+            .finish()
     }
 }
 
@@ -1256,6 +1333,11 @@ pub struct SendSession {
     announcements: usize,
     /// Packets that left on at least one leg.
     sent: u64,
+    /// F32 samples written as zero ([`SendCounts`]).
+    non_finite: u64,
+    subnormal: u64,
+    /// Where [`SendCounts`] are published, once a packet time.
+    counts: Arc<Snapshot<SEND_COUNT_WORDS>>,
     samples: Vec<f32>,
     packet: Vec<u8>,
     /// Frames in a packet, and one packet's time in nanoseconds (which a
@@ -1477,6 +1559,9 @@ impl SendSession {
             next_sap: 0,
             announcements: 0,
             sent: 0,
+            non_finite: 0,
+            subnormal: 0,
+            counts: Arc::new(Snapshot::new([0; SEND_COUNT_WORDS])),
             samples: vec![0f32; frames as usize * config.channels as usize],
             packet: Vec::with_capacity(packet_bytes),
             frames,
@@ -1516,6 +1601,35 @@ impl SendSession {
     /// at least one ([`SendSession::leg_sent`] counts each leg's).
     pub fn sent(&self) -> u64 {
         self.sent
+    }
+
+    /// F32 streams: how many samples were NaN or ±infinity and were
+    /// written as +0.0 ([`SendCounts::non_finite`]).
+    pub fn non_finite(&self) -> u64 {
+        self.non_finite
+    }
+
+    /// F32 streams: how many samples were subnormal and were written as
+    /// 0.0 of the same sign ([`SendCounts::subnormal`]).
+    pub fn subnormal(&self) -> u64 {
+        self.subnormal
+    }
+
+    /// The counts as the getters give them now.
+    pub fn counts(&self) -> SendCounts {
+        SendCounts {
+            packets: self.sent,
+            non_finite: self.non_finite,
+            subnormal: self.subnormal,
+            copy_packets: 0,
+        }
+    }
+
+    /// A reader of this stream's [`SendCounts`] for other threads, published
+    /// once a packet time by [`SendSession::send_next`]. Readers may be
+    /// made and dropped at any time; the publication is the session's own.
+    pub fn counts_reader(&self) -> SendCountsReader {
+        SendCountsReader(self.counts.clone())
     }
 
     /// The stream's description (SDP) as it is announced, or would be: what
@@ -2007,11 +2121,14 @@ impl SendSession {
         let late_ns = local_now_ns() - due;
 
         let first_frame = source.fill(frame, &self.model, &self.media, &mut self.samples);
-        self.packetizer.packet(
+        let encoded = self.packetizer.packet_counted(
             self.media.timestamp(first_frame),
             &self.samples,
             &mut self.packet,
         );
+        // Counted at encoding, whether or not the packet then leaves.
+        self.non_finite += encoded.non_finite as u64;
+        self.subnormal += encoded.subnormal as u64;
         // The last thing before the packet leaves: a sleep almost always
         // falls in the wait above (its clock stopped), or in the source's
         // fill, and then this packet is stamped from before it.
@@ -2020,13 +2137,18 @@ impl SendSession {
                 Gate::Reseed(slept) => self.reseed(slept),
                 _ => self.frame = None,
             }
+            self.publish_counts();
             return resynced;
         }
         if self.sleeps.recording() {
             // As above: this packet waits for the sleep to be told.
+            self.publish_counts();
             return resynced;
         }
         let failed = !self.send_on_every_leg();
+        // Once a packet time, after the packet is sent: no allocation, lock
+        // or wait.
+        self.publish_counts();
         self.frame = Some(frame + self.frames);
 
         let now = local_now_ns();
@@ -2139,6 +2261,11 @@ impl SendSession {
         }
         self.sent += u64::from(left);
         left
+    }
+
+    /// Publishes the counts for [`SendCountsReader`]s.
+    fn publish_counts(&self) {
+        self.counts.write(self.counts().words());
     }
 
     /// As [`LegOut::recover`] for the first leg, for a unit test.

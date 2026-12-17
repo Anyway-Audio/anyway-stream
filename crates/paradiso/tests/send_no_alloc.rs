@@ -18,12 +18,21 @@
 //!
 //! A session with a clock service is proved in `send_no_alloc_clock.rs`,
 //! which needs the `test-hooks` feature.
+//!
+//! L20 and F32 streams are proved the same way, with a
+//! [`SendCountsReader`] polling the counts from another thread all along:
+//! the send loop's publication of them allocates nothing either.
 
 use std::net::Ipv4Addr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
-use paradiso::clock::ClockModel;
+use paradiso::clock::{ClockModel, MediaClock};
 use paradiso::net;
-use paradiso::send_session::{SecondaryLeg, SendConfig, SendSession, Tone};
+use paradiso::proto::pcm::Encoding;
+use paradiso::send_session::{
+    PacketSource, SecondaryLeg, SendConfig, SendCounts, SendCountsReader, SendSession, Tone,
+};
 
 mod common;
 use common::counted;
@@ -125,4 +134,101 @@ fn sending_a_stream_on_two_legs_allocates_nothing() {
     assert_eq!(session.leg_sent(0), session.sent());
     assert!(announcements >= 25, "{announcements} announcements");
     assert_eq!((allocations, frees), (0, 0));
+}
+
+/// A tone with, in every packet, one NaN and one subnormal sample: two
+/// samples an F32 stream writes as zero and counts.
+struct Spoiled(Tone);
+
+impl PacketSource for Spoiled {
+    fn fill(&mut self, frame: i64, model: &ClockModel, media: &MediaClock, s: &mut [f32]) -> i64 {
+        let first = self.0.fill(frame, model, media, s);
+        s[0] = f32::NAN;
+        s[1] = f32::from_bits(1);
+        first
+    }
+}
+
+#[test]
+fn sending_l20_and_f32_allocates_nothing_with_a_counts_reader_polling() {
+    for (encoding, group) in [(Encoding::L20, 78), (Encoding::F32, 79)] {
+        let mut config = SendConfig::new("no alloc encodings", 2);
+        config.destination = Some(Ipv4Addr::new(239, 69, 250, group));
+        config.encoding = encoding;
+        let model = ClockModel::fixed(net::local_now_ns(), net::system_tai_ns());
+        let mut session = match SendSession::open(Ipv4Addr::LOCALHOST, config, None, model) {
+            Ok(session) => session,
+            Err(error) => {
+                eprintln!("skipped: no multicast on the loopback interface here: {error}");
+                return;
+            }
+        };
+        session.set_time_scale_for_tests(1000);
+        let mut source = Spoiled(Tone::new(1000.0, -20.0, 48_000, 2));
+        for _ in 0..20 {
+            session.send_next(&mut source);
+        }
+        // Spoiled samples per packet: two in F32 (one of each kind), none
+        // in L20 (a NaN encodes as 0, a subnormal as 0, uncounted).
+        let per_packet = u64::from(encoding == Encoding::F32);
+
+        // A reader polling on its own thread all along, and readers made
+        // and dropped there: each set it reads is one packet time's.
+        let reader = session.counts_reader();
+        let stop = Arc::new(AtomicBool::new(false));
+        let poller = {
+            let stop = stop.clone();
+            std::thread::spawn(move || poll(reader, &stop, per_packet))
+        };
+        let (allocations, frees) = counted(|| {
+            for _ in 0..1_500 {
+                let sent = session.send_next(&mut source);
+                assert!(!sent.failed && !sent.resynced);
+            }
+        });
+        stop.store(true, Ordering::Relaxed);
+        let (reads, last) = poller.join().unwrap();
+        let now = session.counts_reader().read();
+        eprintln!(
+            "{encoding:?}: {} packets, {reads} reads of the counts: {allocations} allocations, \
+             {frees} frees",
+            now.packets
+        );
+        assert_eq!(now, session.counts());
+        assert_eq!(now.packets, session.sent());
+        assert_eq!(
+            (now.non_finite, now.subnormal),
+            (session.non_finite(), session.subnormal())
+        );
+        assert_eq!(now.non_finite, per_packet * now.packets);
+        assert_eq!(now.subnormal, per_packet * now.packets);
+        assert_eq!(now.copy_packets, 0);
+        assert!(last.packets <= now.packets);
+        assert!(reads > 0, "the reader read");
+        assert_eq!((allocations, frees), (0, 0));
+    }
+}
+
+/// Reads the counts until told to stop, checking each set is consistent
+/// (every packet sent on loopback carries `per_packet` of each kind, so a
+/// set from one packet time has them in step with the packets) and that
+/// they never go back. Returns the reads and the last set.
+fn poll(reader: SendCountsReader, stop: &AtomicBool, per_packet: u64) -> (u64, SendCounts) {
+    let (mut reads, mut last) = (0u64, SendCounts::default());
+    while !stop.load(Ordering::Relaxed) {
+        let counts = if reads % 2 == 0 {
+            match reader.try_read() {
+                Some(counts) => counts,
+                None => continue,
+            }
+        } else {
+            reader.clone().read()
+        };
+        assert_eq!(counts.non_finite, per_packet * counts.packets, "{counts:?}");
+        assert_eq!(counts.subnormal, per_packet * counts.packets, "{counts:?}");
+        assert!(counts.packets >= last.packets, "{counts:?} after {last:?}");
+        (reads, last) = (reads + 1, counts);
+        std::thread::yield_now();
+    }
+    (reads, last)
 }
