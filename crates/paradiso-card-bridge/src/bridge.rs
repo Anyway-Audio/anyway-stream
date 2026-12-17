@@ -48,7 +48,7 @@ use paradiso::ordinary_clock::ClockStatus;
 use paradiso::proto::ptp::ClockIdentity;
 use paradiso::proto::sdp::StreamInfo;
 use paradiso::ptp_service::{PtpOptions, PtpService};
-use paradiso::receive_session::{ReceiveOptions, ReceiveSession};
+use paradiso::receive_session::{OnSyncFailure, ReceiveOptions, ReceiveSession};
 use paradiso::send_session::{SendConfig, SendSession};
 
 /// How often the main thread makes a pass.
@@ -230,6 +230,18 @@ impl Published {
             self.events.drain(..over);
             self.state.events_dropped += over as u64;
         }
+    }
+}
+
+/// What the bridge's receives do on a sync failure: only say it, unless
+/// [`BridgeConfig::retime_on_sync_failure`] asks for a retime. Until the
+/// card resamples each feed, a receive timed from its packets is silent
+/// there.
+fn on_sync_failure(config: &BridgeConfig) -> OnSyncFailure {
+    if config.retime_on_sync_failure {
+        OnSyncFailure::Retime
+    } else {
+        OnSyncFailure::Report
     }
 }
 
@@ -536,6 +548,7 @@ impl<H: CardHost> Owned<H> {
                 options.hold_delay = config.hold_delay;
                 options.read_behind_frames =
                     config.link_offset_ms.map(|ms| format.frames_in_ms(ms));
+                options.on_sync_failure = on_sync_failure(&config);
                 options
             },
             clock,
@@ -1469,6 +1482,19 @@ impl<H: CardHost, N: Network> MainThread<H, N> {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn a_sync_failure_is_only_said_unless_a_retime_is_asked_for() {
+        let mut config = BridgeConfig::new(
+            Ipv4Addr::LOCALHOST,
+            ClockPolicy::ptp(None),
+            Capacity::default(),
+        );
+        assert!(!config.retime_on_sync_failure);
+        assert_eq!(on_sync_failure(&config), OnSyncFailure::Report);
+        config.retime_on_sync_failure = true;
+        assert_eq!(on_sync_failure(&config), OnSyncFailure::Retime);
+    }
 
     use crate::fake::{stream, FakeCardHandle, FakeHost, FakeNet, FakeSend};
     use crate::host::{CardError, OwnError};
