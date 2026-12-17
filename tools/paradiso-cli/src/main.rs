@@ -919,7 +919,7 @@ fn discover(interface: Ipv4Addr, seconds: u64, lookup: &Lookup) -> Result<()> {
     );
     if browser.left_out() > 0 {
         eprintln!(
-            "{} stream(s) left out (marked !): over a limit, protected (SRTP) or in a profile it cannot read, not offered.",
+            "{} stream(s) left out (marked !): over a limit, protected (SRTP), or in a profile or an encoding it cannot read, not offered.",
             browser.left_out()
         );
     }
@@ -1001,14 +1001,17 @@ fn left_out_refusal(left_out: &LeftOut) -> String {
             "the stream {left_out}; refusing to receive it: its audio is encrypted and would \
              play as noise"
         ),
-        Limit::Profile => format!("the stream {left_out}; refusing to receive it"),
+        Limit::Profile | Limit::Encoding => {
+            format!("the stream {left_out}; refusing to receive it")
+        }
         _ => format!("the stream {left_out}"),
     }
 }
 
 /// The first stream a description (an `--sdp` file, an RTSP answer) offers
-/// to be received. One that is protected or over a limit is refused, with
-/// the reason, rather than said to hold no stream.
+/// to be received. One that is protected, over a limit, or in a profile or
+/// an encoding this build cannot read is refused, with the reason, rather
+/// than said to hold no stream.
 fn description_stream(sdp: &str) -> Result<StreamInfo> {
     let sdp = Sdp::parse(sdp)?;
     if let Some(stream) = sdp.streams().into_iter().next() {
@@ -3317,6 +3320,32 @@ mod tests {
             ),
             "{line}"
         );
+
+        // A stream of an encoding this build cannot read is said, with the
+        // name escaped, and refused.
+        let odd = sdp.replace("L24/48000/2", "L32\u{1b}[2J/48000/2");
+        let left_out = Sdp::parse(&odd).unwrap().left_out().remove(0);
+        assert_eq!(
+            left_out_refusal(&left_out),
+            format!("the stream {left_out}; refusing to receive it")
+        );
+        let line = discovery_line(&StreamEvent::LeftOut {
+            left_out,
+            from,
+            via: Via::Sap,
+            key: SessionKey::Sap {
+                origin: from,
+                session_id: 1,
+            },
+        });
+        assert!(!line.chars().any(is_hidden), "{line:?}");
+        assert!(line.starts_with("! \"Mix\\u{1b}[2J"), "{line}");
+        assert!(
+            line.ends_with(
+                "left out: encoding \"L32\\u{1b}[2J\" is one this build cannot read  from 192.0.2.1"
+            ),
+            "{line}"
+        );
     }
 
     /// During an outage the card keeps playing on and the margin, measured
@@ -4438,6 +4467,14 @@ mod tests {
         );
         let plain = PROTECTED_SDP.replace("RTP/SAVP", "RTP/AVP");
         assert_eq!(description_stream(&plain).unwrap().name, "Secret");
+        let odd = plain.replace("L24/48000/2", "L32/48000/2");
+        let said = description_stream(&odd).unwrap_err().to_string();
+        assert!(
+            said.ends_with(
+                "left out: encoding \"L32\" is one this build cannot read; refusing to receive it"
+            ),
+            "{said}"
+        );
         let none = "v=0\r\no=- 3 1 IN IP4 127.0.0.1\r\ns=x\r\nt=0 0\r\n";
         assert!(description_stream(none)
             .unwrap_err()
