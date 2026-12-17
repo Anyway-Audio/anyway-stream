@@ -213,7 +213,7 @@ fn pattern(encoding: Encoding, n: u32, c: usize) -> i32 {
 /// The pattern's half range: it runs from `-offset` to `offset - 1`.
 fn offset(encoding: Encoding) -> i32 {
     match encoding {
-        Encoding::L24 | Encoding::F32 => 4_000_000,
+        Encoding::L24 | Encoding::F32 | Encoding::Am824 => 4_000_000,
         Encoding::L20 => 500_000,
         _ => 30_000,
     }
@@ -222,7 +222,7 @@ fn offset(encoding: Encoding) -> i32 {
 /// How far apart the channels' patterns are.
 fn spread(encoding: Encoding) -> u64 {
     match encoding {
-        Encoding::L24 | Encoding::F32 => 1_000_003,
+        Encoding::L24 | Encoding::F32 | Encoding::Am824 => 1_000_003,
         Encoding::L20 => 100_003,
         _ => 1_009,
     }
@@ -232,7 +232,7 @@ fn spread(encoding: Encoding) -> u64 {
 /// [`pattern`]).
 fn scale(encoding: Encoding) -> f32 {
     match encoding {
-        Encoding::L24 => 8_388_608.0,
+        Encoding::L24 | Encoding::Am824 => 8_388_608.0,
         Encoding::L20 => 524_288.0,
         Encoding::F32 => 1_048_576.0,
         _ => 32_768.0,
@@ -273,6 +273,16 @@ struct Mode {
 /// pattern sent, bit for bit. Returns the sender's lateness, worst and
 /// mean, in nanoseconds, and the packets sent.
 fn loop_back(group: Ipv4Addr, mode: Mode, seconds: f64) -> (i64, i64, u64) {
+    loop_back_checking(group, mode, seconds, |_| {})
+}
+
+/// [`loop_back`], with `check` then run on the receiving session.
+fn loop_back_checking(
+    group: Ipv4Addr,
+    mode: Mode,
+    seconds: f64,
+    check: impl FnOnce(&ReceiveSession),
+) -> (i64, i64, u64) {
     let interface = interface().expect("checked by the caller");
     let frames = send_session::frames_for_packet_time(mode.rate, mode.packet_us)
         .unwrap_or_else(|| panic!("{mode:?}: no packet time"));
@@ -370,6 +380,7 @@ fn loop_back(group: Ipv4Addr, mode: Mode, seconds: f64) -> (i64, i64, u64) {
         "{mode:?}: {silent} frames silent, {} packets lost",
         counts.lost
     );
+    check(&receiver);
     (worst, total / timed.max(1), sent)
 }
 
@@ -569,6 +580,28 @@ fn formats_that_are_not_sent_are_refused_with_a_reason() {
         c.channels = 1;
     });
     assert!(text.contains("1920 bytes"), "{text}");
+    // AM824 (ST 2110-31): whole AES3 signals, at 44.1, 48 or 96 kHz, in
+    // 1 ms or 125 µs packets.
+    let am824 = |rate: u32, channels: u16, frames: u32| {
+        refused(&|c| {
+            c.encoding = Encoding::Am824;
+            c.sample_rate = rate;
+            c.channels = channels;
+            c.frames_per_packet = frames;
+        })
+    };
+    let text = am824(192_000, 2, 24);
+    assert!(
+        text.contains("AM824") && text.contains("192000 Hz"),
+        "{text}"
+    );
+    let text = am824(48_000, 3, 48);
+    assert!(text.contains("AES3") && text.contains("3 is odd"), "{text}");
+    let text = am824(48_000, 2, 12);
+    assert!(
+        text.contains("125 µs") && text.contains("not 12 frames"),
+        "{text}"
+    );
     // 48 kHz L24 at 1 ms: refused as before, word for word.
     for channels in [0, 9] {
         assert_eq!(
@@ -596,6 +629,7 @@ fn payload_types_follow_the_encoding_unless_given() {
         (Encoding::L16, None, 97),
         (Encoding::L20, None, 120),
         (Encoding::F32, None, 122),
+        (Encoding::Am824, None, 121),
         (Encoding::L24, Some(96), 96),
         (Encoding::F32, Some(97), 97),
         (Encoding::L20, Some(127), 127),
@@ -658,6 +692,178 @@ fn float_streams_are_sent_and_received_exact() {
         };
         loop_back(Ipv4Addr::new(239, 69, 248, n as u8), mode, 0.3);
     }
+}
+
+/// T-AM824: SMPTE ST 2110-31, sent and received: at 48 kHz in 1 ms
+/// packets with 6 subframes and in 125 µs packets with 60, and at 44.1
+/// and 96 kHz. Once its signals play, the PCM is bit for bit (the
+/// pattern's 24-bit values); every signal plays with no fallback, no
+/// misaligned block and no parity, CRCC or frame error, and each
+/// sequence's channel status is the sender's (professional, linear PCM,
+/// the stream's rate, a good CRCC). In groups of its own (239.69.249.x).
+#[test]
+fn am824_streams_are_sent_and_received_exact() {
+    use paradiso::am824::PairReason;
+    if interface().is_none() {
+        return;
+    }
+    for (n, (rate, packet_us, channels)) in [
+        (48_000, 1000, 6),
+        (48_000, 125, 60),
+        (48_000, 1000, 2),
+        (44_100, 1000, 6),
+        (44_100, 125, 60),
+        (96_000, 1000, 2),
+        (96_000, 125, 30),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mode = Mode {
+            rate,
+            encoding: Encoding::Am824,
+            channels,
+            packet_us,
+        };
+        loop_back_checking(
+            Ipv4Addr::new(239, 69, 249, n as u8),
+            mode,
+            0.3,
+            |receiver| {
+                let am824 = receiver.counts().am824.expect("AM824 counts");
+                assert!(am824.blocks > 0, "{mode:?}: {am824:?}");
+                assert_eq!(
+                    (
+                        am824.fallbacks,
+                        am824.block_misaligned,
+                        am824.frame_misaligned,
+                        am824.parity_errors,
+                        am824.crc_errors,
+                        am824.muted_pairs
+                    ),
+                    (0, 0, 0, 0, 0, 0),
+                    "{mode:?}: {am824:?}"
+                );
+                let status = receiver.status_reader().expect("AM824");
+                assert_eq!(status.sequences(), channels as usize);
+                for k in 0..status.sequences() {
+                    let block = status.read(k).expect("a block");
+                    assert!(block.valid(), "{mode:?}: sequence {k}: {block:?}");
+                    assert!(block.status.professional() && !block.status.non_audio());
+                    assert_eq!(block.status.sample_rate(), Some(rate), "{mode:?}");
+                }
+                for k in 0..status.pairs() {
+                    assert_eq!(status.pair(k).reason, PairReason::Audio, "{mode:?}");
+                }
+                assert!(!status.is_retired());
+            },
+        );
+    }
+}
+
+/// T-AM824's start: a receiver that joins at the worst phase (the second
+/// packet of a block, so 144 frames at 1 ms before the next block start)
+/// plays from fewer than two blocks and a packet after it joined, with
+/// no fallback counted. Through the packetizer and the receiver, without
+/// sockets, so that the phase is exact.
+#[test]
+fn an_am824_stream_plays_within_two_blocks_and_a_packet_of_joining() {
+    use paradiso::proto::pcm::Encoding as E;
+    use paradiso::receiver::{Receiver, ReceiverConfig};
+    use paradiso::sender::Packetizer;
+    for (rate, frames) in [
+        (48_000, 48),
+        (48_000, 6),
+        (44_100, 48),
+        (96_000, 96),
+        (96_000, 12),
+    ] {
+        let mut receiver = Receiver::new(ReceiverConfig::new(121, E::Am824, 2, rate, 4096));
+        let mut packetizer = Packetizer::new(121, E::Am824, 2, 0x51, 0);
+        let audio = vec![0.5f32; frames * 2];
+        let mut packet = Vec::new();
+        // Joined at the second packet of a block.
+        let joined = frames as i64;
+        let mut first_heard = None;
+        for p in 0..(4 * 192 / frames as i64) {
+            let frame = joined + p * frames as i64;
+            let _ = packetizer.packet_at(frame, frame as u32, &audio, &mut packet);
+            receiver.push(&packet, p * 1_000_000, None).unwrap();
+            let mut out = vec![0f32; frames * 2];
+            receiver.reader().read(frame as u32, &mut out);
+            if first_heard.is_none() && out.iter().all(|s| *s == 0.5) {
+                first_heard = Some(frame);
+            }
+        }
+        let muted = first_heard.expect("it plays") - joined;
+        assert!(
+            muted < 2 * 192 + frames as i64,
+            "{rate} Hz, {frames}-frame packets: muted for {muted} frames"
+        );
+        let am824 = receiver.counts().am824.expect("AM824 counts");
+        assert_eq!((am824.fallbacks, am824.muted_pairs), (0, 0), "{am824:?}");
+    }
+}
+
+/// T-AM824 over a sender's restart (another SSRC, sequence and timestamp
+/// offset): the receiver starts the AES3 reading afresh, and counts no
+/// misaligned block, no fallback and no parity or CRCC error.
+#[test]
+fn an_am824_sender_restart_misaligns_no_block() {
+    let Some(interface) = interface() else { return };
+    let group = Ipv4Addr::new(239, 69, 249, 20);
+    let open = || {
+        let mut config = SendConfig::new("am824 restart", 2);
+        config.destination = Some(group);
+        config.encoding = Encoding::Am824;
+        SendSession::open(interface, config, None, free_running()).expect("sent")
+    };
+    let mut sender = open();
+    let described = paradiso::proto::sdp::Sdp::parse(&sender.stream().to_sdp())
+        .expect("the SDP parses")
+        .streams()
+        .remove(0);
+    let receiver = ReceiveSession::start(interface, &described, None, stream_timed()).unwrap();
+    let mut source = Pattern {
+        encoding: Encoding::Am824,
+        channels: 2,
+        next: 0,
+    };
+    let mut sent = 0;
+    for _ in 0..2 {
+        let began = Instant::now();
+        while began.elapsed() < Duration::from_millis(300) {
+            sender.send_next(&mut source);
+        }
+        sent += sender.sent();
+        // A new sender's first packets are another's to the receiver
+        // until it follows it: counted apart, not in `packets`.
+        wait_for(|| {
+            let counts = receiver.counts();
+            counts.packets + counts.other_senders >= sent
+        });
+        sender = open();
+    }
+    let counts = receiver.counts();
+    assert!(counts.ssrc_changes >= 1, "{counts:?}");
+    let am824 = counts.am824.expect("AM824 counts");
+    assert!(am824.blocks > 0, "{am824:?}");
+    assert_eq!(
+        (
+            am824.block_misaligned,
+            am824.fallbacks,
+            am824.parity_errors,
+            am824.crc_errors,
+            am824.muted_pairs
+        ),
+        (0, 0, 0, 0, 0),
+        "{am824:?}"
+    );
+    // Its AES3 state is no longer written once the session stops.
+    let status = receiver.status_reader().expect("AM824");
+    assert!(!status.is_retired());
+    drop(receiver);
+    assert!(status.is_retired());
 }
 
 /// The values T-F3 sends on its seven channels, the same in every frame,

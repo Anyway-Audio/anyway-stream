@@ -16,7 +16,7 @@ use paradiso::proto::sdp::StreamInfo;
 use paradiso::receive_session::Why;
 
 use crate::main_thread::Told;
-use crate::rules::{CardClock, SettleWhy, Silence, Stopped};
+use crate::rules::{CardClock, MatchRefusal, SettleWhy, Silence, Stopped};
 use crate::state::{BridgeError, BridgeThread, ClockState, FeedId, FeedState, SendId, Waiting};
 use crate::Span;
 
@@ -53,6 +53,73 @@ impl Told {
         Told::TookPtp {
             grandmaster,
             has_sends,
+        }
+    }
+
+    /// [`Told::Matched`]: feature `test-support`,
+    /// outside the crate's stability promise.
+    pub fn matched(feed: FeedId, name: impl Into<String>, rate: u32, was: u32) -> Told {
+        let name = name.into();
+        Told::Matched {
+            feed,
+            name,
+            rate,
+            was,
+            remade: false,
+        }
+    }
+
+    /// [`Told::Matched`], the card made again to move it: feature
+    /// `test-support`, outside the crate's stability promise.
+    pub fn matched_remade(feed: FeedId, name: impl Into<String>, rate: u32, was: u32) -> Told {
+        Told::Matched {
+            feed,
+            name: name.into(),
+            rate,
+            was,
+            remade: true,
+        }
+    }
+
+    /// [`Told::GraphStayed`]: feature `test-support`, outside the crate's
+    /// stability promise.
+    pub fn graph_stayed(rate: u32, was: Option<u32>, by: Option<String>, graph: u32) -> Told {
+        Told::GraphStayed {
+            rate,
+            was,
+            by,
+            graph,
+        }
+    }
+
+    /// [`Told::MatchLost`]: feature `test-support`, outside the crate's
+    /// stability promise.
+    pub fn match_lost(graph: u32, card: u32) -> Told {
+        Told::MatchLost { graph, card }
+    }
+
+    /// [`Told::MatchRegained`]: feature `test-support`, outside the
+    /// crate's stability promise.
+    pub fn match_regained(rate: u32) -> Told {
+        Told::MatchRegained { rate }
+    }
+
+    /// [`Told::MatchRefused`]: feature `test-support`,
+    /// outside the crate's stability promise.
+    pub fn match_refused(
+        feed: FeedId,
+        name: impl Into<String>,
+        rate: u32,
+        card: u32,
+        why: MatchRefusal,
+    ) -> Told {
+        let name = name.into();
+        Told::MatchRefused {
+            feed,
+            name,
+            rate,
+            card,
+            why,
         }
     }
 
@@ -175,7 +242,21 @@ impl Silence {
     /// [`Silence::Rate`] (a stream at `rate` on a card at `card`): feature
     /// `test-support`, outside the crate's stability promise.
     pub fn rate(rate: u32, card: u32) -> Silence {
-        Silence::Rate { rate, card }
+        Silence::Rate {
+            rate,
+            card,
+            refused: None,
+        }
+    }
+
+    /// [`Silence::Rate`] under match, refused for `refused`: feature
+    /// `test-support`, outside the crate's stability promise.
+    pub fn rate_refused(rate: u32, card: u32, refused: MatchRefusal) -> Silence {
+        Silence::Rate {
+            rate,
+            card,
+            refused: Some(refused),
+        }
     }
 
     /// [`Silence::Channels`]: feature `test-support`,
@@ -194,6 +275,20 @@ impl Silence {
     /// outside the crate's stability promise.
     pub fn off_clock(why: Why) -> Silence {
         Silence::OffClock { why }
+    }
+}
+
+impl MatchRefusal {
+    /// [`MatchRefusal::Fixed`]: feature `test-support`,
+    /// outside the crate's stability promise.
+    pub fn fixed(rate: u32, by: Option<String>) -> MatchRefusal {
+        MatchRefusal::Fixed { rate, by }
+    }
+
+    /// [`MatchRefusal::Sends`]: feature `test-support`,
+    /// outside the crate's stability promise.
+    pub fn sends(names: Vec<String>) -> MatchRefusal {
+        MatchRefusal::Sends { names }
     }
 }
 

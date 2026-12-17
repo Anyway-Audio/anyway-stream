@@ -19,6 +19,7 @@
 //! describes each feed's stream ([`Bridge::describe_feed`]). Nothing here
 //! prints.
 
+use std::any::Any;
 use std::marker::PhantomData;
 use std::net::Ipv4Addr;
 use std::sync::atomic::Ordering;
@@ -36,7 +37,9 @@ use crate::rt::{
     queue_sizes, run_engine, send_behind, take_peak, Clock, Engine, HandBack, HostReceive,
     Returned, SendSlot, Sending, Shared,
 };
-use crate::rules::{noisy_jitter, settle_why, CardClock, CardFormat, SettleTimer, Stopped};
+use crate::rules::{
+    noisy_jitter, settle_why, CardClock, CardFormat, MatchRefusal, SettleTimer, Stopped,
+};
 use crate::state::{
     check_config, clock_state, grow_for_feed, grow_for_send, holds_needs, send_outputs,
     BridgeConfig, BridgeError, BridgeState, BridgeThread, ClockPolicy, Event, FeedId, FeedSpec,
@@ -48,11 +51,15 @@ use paradiso::ordinary_clock::ClockStatus;
 use paradiso::proto::ptp::ClockIdentity;
 use paradiso::proto::sdp::StreamInfo;
 use paradiso::ptp_service::{PtpOptions, PtpService};
-use paradiso::receive_session::{ReceiveOptions, ReceiveSession};
+use paradiso::receive_session::{OnSyncFailure, ReceiveOptions, ReceiveSession};
 use paradiso::send_session::{SendConfig, SendSession};
 
 /// How often the main thread makes a pass.
 const PASS_NS: i64 = 50_000_000;
+
+/// The most pieces of [`CardHost::news`] taken in one pass: more wait for
+/// the next.
+const NEWS_A_PASS: usize = 8;
 
 /// How long the card may take to change its size, once started (kept in
 /// [`Shared::resize_wait_ns`], where a test that wants the time-out sets
@@ -171,6 +178,10 @@ impl Network for HostNet {
             .map_err(|e| e.to_string())
     }
 
+    fn set_format(&mut self, format: CardFormat) {
+        self.format = format;
+    }
+
     fn open_send(
         &mut self,
         spec: &SendSpec,
@@ -220,6 +231,8 @@ struct Published {
     sends: Vec<(SendId, StreamInfo)>,
     /// The thread of the bridge that failed, once one has.
     failed: Option<BridgeThread>,
+    /// The card's format now: as started, or as moved to under match.
+    format: CardFormat,
 }
 
 impl Published {
@@ -233,8 +246,40 @@ impl Published {
     }
 }
 
+/// What the bridge's receives do on a sync failure: only say it, unless
+/// [`BridgeConfig::retime_on_sync_failure`] asks for a retime. Until the
+/// card resamples each feed, a receive timed from its packets is silent
+/// there.
+fn on_sync_failure(config: &BridgeConfig) -> OnSyncFailure {
+    if config.retime_on_sync_failure {
+        OnSyncFailure::Retime
+    } else {
+        OnSyncFailure::Report
+    }
+}
+
 fn lock(published: &Mutex<Published>) -> MutexGuard<'_, Published> {
     published.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests only: the next real-time thread started again after a re-rate
+    /// on this thread cannot be started.
+    static SPAWN_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Starts the card's real-time thread again, after a re-rate.
+fn spawn_real_time<T: Send + 'static>(
+    run: impl FnOnce() -> T + Send + 'static,
+) -> std::io::Result<JoinHandle<T>> {
+    #[cfg(test)]
+    if SPAWN_FAILS.with(|fails| fails.replace(false)) {
+        return Err(std::io::Error::other("a test said so"));
+    }
+    std::thread::Builder::new()
+        .name("paradiso-card".into())
+        .spawn(run)
 }
 
 fn lock_engine(engine: &EngineThread) -> MutexGuard<'_, Option<Box<dyn RealTime>>> {
@@ -283,8 +328,6 @@ pub struct Bridge<H: CardHost> {
     /// The PTP service, if there is one: for [`Bridge::ptp_status`].
     ptp: Option<Arc<PtpService>>,
     started_on: CardClock,
-    /// The rate and packet the card and its streams run at.
-    format: CardFormat,
     /// The card: its owner side is held by the main thread, its real-time
     /// side by the real-time thread (in `engine`).
     card: PhantomData<fn() -> H>,
@@ -297,6 +340,9 @@ trait RealTime: Send {
     /// Joins it, dropping here what it handed back (its engine, and with
     /// it the card's real-time side): whether it had failed (unwound).
     fn join(self: Box<Self>) -> bool;
+    /// Joins it and gives what it handed back (its engine), to run again;
+    /// none if it had failed.
+    fn join_back(self: Box<Self>) -> Option<Box<dyn Any + Send>>;
 }
 
 impl<T: Send + 'static> RealTime for JoinHandle<T> {
@@ -312,6 +358,12 @@ impl<T: Send + 'static> RealTime for JoinHandle<T> {
             }
             Err(_) => true,
         }
+    }
+
+    fn join_back(self: Box<Self>) -> Option<Box<dyn Any + Send>> {
+        JoinHandle::join(*self)
+            .ok()
+            .map(|engine| Box::new(engine) as Box<dyn Any + Send>)
     }
 }
 
@@ -434,25 +486,30 @@ impl<H: CardHost> Owned<H> {
         let (interface, domain) = (config.interface, config.domain);
         on_this_machine(interface)?;
         let format = config.format()?;
-        self.start_on(config, watch, None, |ptp, most_channels| HostNet {
+        let net = |ptp, most_channels| HostNet {
             interface,
             domain,
             ptp,
             described: Vec::new(),
             most_channels,
             format,
-        })
+        };
+        self.start_on(config, watch, None, net, true)
     }
 
     /// [`Owned::start_watching`] on the network `net` makes of the PTP
     /// service (if there is one) and the most channels a side of the card
-    /// ([`HostNet`], or a test's own network).
+    /// ([`HostNet`], or a test's own network). With `start_ptp` false no
+    /// PTP service is started: the network's own, if it has one (a
+    /// network in memory), is the card's. A service in `ptp` (a test's)
+    /// takes the place of the one the policy would start.
     fn start_on<N>(
         self,
         config: BridgeConfig,
         watch: impl FnMut() -> bool,
         ptp: Option<Arc<PtpService>>,
         net: impl FnOnce(Option<Arc<PtpService>>, usize) -> N,
+        start_ptp_service: bool,
     ) -> Result<Bridge<H>, BridgeError>
     where
         N: Network + Send + 'static,
@@ -476,13 +533,15 @@ impl<H: CardHost> Owned<H> {
         }
         // A service a test hands over takes the place of the one the policy
         // would start ([`Owned::start_with_ptp_service`]).
-        let (ptp, ptp_error) = match ptp {
-            Some(service) => (Some(service), None),
-            None => start_ptp(&config)?,
+        let (ptp, ptp_error) = match (ptp, start_ptp_service) {
+            (Some(service), _) => (Some(service), None),
+            (None, true) => start_ptp(&config)?,
+            (None, false) => (None, None),
         };
         host.beat();
         let most = host.most_channels();
-        let net = net(ptp.clone(), most);
+        let mut net = net(ptp.clone(), most);
+        net.set_format(format);
         let pause = || {
             std::thread::sleep(Duration::from_millis(100));
             host.beat();
@@ -496,8 +555,8 @@ impl<H: CardHost> Owned<H> {
             None => false,
         };
         let clock = start_clock(config.policy, locked)?;
-        let (engine_clock, mac_model) = match (clock, &ptp) {
-            (CardClock::Ptp, Some(ptp)) => (Clock::Source(ptp.clone()), None),
+        let (engine_clock, mac_model) = match (clock, net.ptp_clock()) {
+            (CardClock::Ptp, Some(ptp)) => (Clock::Source(ptp), None),
             (CardClock::Mac, _) => {
                 let model = ClockModel::fixed(local_now_ns(), net::system_tai_ns());
                 (Clock::Fixed(model), Some(model))
@@ -542,6 +601,7 @@ impl<H: CardHost> Owned<H> {
                 options.hold_delay = config.hold_delay;
                 options.read_behind_frames =
                     config.link_offset_ms.map(|ms| format.frames_in_ms(ms));
+                options.on_sync_failure = on_sync_failure(&config);
                 options
             },
             clock,
@@ -550,9 +610,14 @@ impl<H: CardHost> Owned<H> {
         );
         main.capacity = capacity;
         main.card_channels = channels;
+        main.link_offset_ms = config.link_offset_ms;
         main.set_format(format);
+        main.rate_mismatch = config.rate_mismatch;
         main.mac_model = mac_model;
-        let mut first = Published::default();
+        let mut first = Published {
+            format,
+            ..Published::default()
+        };
         first.state.ptp_error = ptp_error;
         let published = Arc::new(Mutex::new(first));
         let (requests, from_host) = mpsc::channel();
@@ -568,6 +633,7 @@ impl<H: CardHost> Owned<H> {
             reattaches: 0,
             card_trouble: None,
             engine: engine.clone(),
+            packet_time_us: config.packet_time_us,
         };
         // Handed over once the thread is there, so that a thread that could
         // not start leaves it here, to be dropped after the real-time side.
@@ -586,7 +652,6 @@ impl<H: CardHost> Owned<H> {
                         main: Some(main),
                         ptp,
                         started_on: clock,
-                        format,
                         card: PhantomData,
                     })
                 }
@@ -610,18 +675,19 @@ impl<H: CardHost> Owned<H> {
     /// `test-support`, outside the crate's stability promise; mostly with
     /// a [`FakeHost`](crate::fake::FakeHost)). The network reports
     /// `config.interface` as its own, and no address is looked for on this
-    /// machine. There is no PTP service in memory: a policy that would
-    /// start one is refused ([`BridgeError::Ptp`]). Only
-    /// [`ClockPolicy::Mac`] gives working sends (opened at once);
-    /// under [`ClockPolicy::StreamClock`] a send waits for ever
-    /// ([`Waiting::NoClock`](crate::Waiting::NoClock)), since no stream
-    /// is ever found in memory.
+    /// machine. No PTP service is started: a policy that would start one
+    /// is refused ([`BridgeError::Ptp`]) unless the network has one in
+    /// memory ([`FakeNet::serve_ptp`](crate::fake::FakeNet::serve_ptp)),
+    /// which is then the card's (locked at once). With none,
+    /// [`ClockPolicy::Mac`] gives working sends (opened at once); under
+    /// [`ClockPolicy::StreamClock`] a send waits for ever
+    /// ([`Waiting::NoClock`](crate::Waiting::NoClock)).
     pub fn start_in_memory(
         self,
         config: BridgeConfig,
         net: crate::fake::FakeNet,
     ) -> Result<Bridge<H>, BridgeError> {
-        if ptp_to_start(config.policy).is_some() {
+        if ptp_to_start(config.policy).is_some() && !net.has_ptp_in_memory() {
             return Err(BridgeError::Ptp(
                 "a network in memory has no PTP service: start on ClockPolicy::Mac, the only policy \
                  whose sends open in memory (or on ClockPolicy::StreamClock, with no sends)"
@@ -629,7 +695,7 @@ impl<H: CardHost> Owned<H> {
             ));
         }
         net.set_interface(config.interface);
-        self.start_on(config, || true, None, |_, _| net)
+        self.start_on(config, || true, None, |_, _| net, false)
     }
 
     /// [`Owned::start`] with `ptp` as the PTP service instead of the one
@@ -658,6 +724,7 @@ impl<H: CardHost> Owned<H> {
                 most_channels,
                 format,
             },
+            false,
         )
     }
 }
@@ -734,10 +801,13 @@ impl<H: CardHost> Bridge<H> {
         Bridge::own()?.start(config)
     }
 
-    /// The rate and packet the card and every stream on it run at, as
-    /// started ([`BridgeConfig::rate`], [`BridgeConfig::packet_time_us`]).
+    /// The rate and packet the card and every stream on it run at: as
+    /// started ([`BridgeConfig::rate`], [`BridgeConfig::packet_time_us`]),
+    /// or, under [`RateMismatch::Match`](crate::RateMismatch::Match), the
+    /// rate the card was moved to ([`Told::Matched`]), in the same packet
+    /// time.
     pub fn format(&self) -> CardFormat {
-        self.format
+        lock(&self.published).format
     }
 
     /// The PTP service's status now; none with no service. (Read under the
@@ -1081,9 +1151,15 @@ struct MainThread<H: CardHost, N: Network = HostNet> {
     /// What the card said last was wrong with it ([`CardHost::trouble`]).
     card_trouble: Option<String>,
     engine: EngineThread,
+    /// The sends' packet time, in µs ([`BridgeConfig::packet_time_us`]):
+    /// kept when the card moves to another rate.
+    packet_time_us: u32,
 }
 
-impl<H: CardHost, N: Network> MainThread<H, N> {
+impl<H: CardHost, N: Network> MainThread<H, N>
+where
+    N::Send: Sending + Send + 'static,
+{
     /// Passes every 50 ms, the host's requests between them, until told
     /// to stop (or the host is gone, or the real-time thread ended); then
     /// stops the real-time thread, lets go of the old sends, leaves the
@@ -1130,9 +1206,13 @@ impl<H: CardHost, N: Network> MainThread<H, N> {
     fn pass(&mut self, now: i64) -> bool {
         self.read_card();
         self.ask_trouble();
+        self.ask_news();
         self.main.housekeeping(&self.returned, now);
         for slot in 0..self.main.receives.len() {
             self.main.look_after(slot, now);
+        }
+        if let Some(rate) = self.main.rerate_asked() {
+            self.rerate(rate);
         }
         self.publish(now);
         if let Some(stopped) = self.shared.stopped() {
@@ -1147,6 +1227,96 @@ impl<H: CardHost, N: Network> MainThread<H, N> {
         lock_engine(&self.engine)
             .as_ref()
             .is_none_or(|engine| engine.is_finished())
+    }
+
+    /// Moves the card to `rate` for a stream under match (no send is
+    /// running: [`Main::look_after`] asked only then): stops the real-time
+    /// thread and takes its engine back, asks the card for the rate
+    /// ([`CardHost::set_rate`], while nothing reads or writes it), and
+    /// starts the thread again with the engine at the rate the card then
+    /// has. The card settles again from there (one settle's gap: no feed
+    /// was on it). A real-time thread that had failed, or that cannot be
+    /// started again, stops the bridge ([`Stopped::Failed`]).
+    fn rerate(&mut self, rate: u32) {
+        if self.shared.stopped().is_some() {
+            return;
+        }
+        // A refusal known before asking (a rate the card does not offer,
+        // or one the sends' packet time does not divide): the real-time
+        // thread runs on untouched. The Mac's card never gets further.
+        let format = CardFormat::new(rate, self.packet_time_us)
+            .ok()
+            .filter(|_| self.host.offers(rate));
+        let Some(format) = format else {
+            self.main
+                .rerated(Err(MatchRefusal::NotOffered), false, None);
+            return;
+        };
+        // The card's sound server, surveyed again now (a graph shared with
+        // other programs): its refusal also leaves the thread running.
+        if let Err(why) = self.host.may_move(rate) {
+            self.main.rerated(Err(why), false, None);
+            return;
+        }
+        self.shared.stop.store(true, Ordering::Relaxed);
+        let thread = lock_engine(&self.engine).take();
+        let engine = thread
+            .and_then(RealTime::join_back)
+            .and_then(|engine| engine.downcast::<Engine<H::Io, N::Send>>().ok());
+        let Some(engine) = engine else {
+            self.shared.note_stopped(Stopped::Failed);
+            record_failure(&mut lock(&self.published), BridgeThread::RealTime);
+            return;
+        };
+        self.shared.stop.store(false, Ordering::Relaxed);
+        // What the old thread handed back, before its queue goes.
+        while let Ok(item) = self.returned.try_recv() {
+            self.main.take_back(item);
+        }
+        self.host.beat();
+        let remakes = self.host.remakes();
+        let moved = match self.host.set_rate(rate) {
+            Ok(()) => Ok(format),
+            Err(_) => Err(MatchRefusal::NotOffered),
+        };
+        let remade = self.host.remakes() > remakes;
+        self.host.beat();
+        let engine = match moved {
+            Ok(format) => engine.rerated(format),
+            Err(_) => *engine,
+        };
+        let capacity = self.main.capacity;
+        let (commands_room, back_room) = queue_sizes(capacity);
+        let (to_engine, commands) = sync_channel(commands_room);
+        let (back, returned) = sync_channel(back_room);
+        let back = HandBack::new(back, capacity);
+        let spawned = spawn_real_time(move || run_engine(engine, Vec::new(), commands, back));
+        match spawned {
+            Ok(thread) => *lock_engine(&self.engine) = Some(Box::new(thread)),
+            Err(_) => {
+                // The engine, and the card's real-time side with it, went
+                // with the closure: the bridge stops.
+                self.shared.note_stopped(Stopped::Failed);
+                record_failure(&mut lock(&self.published), BridgeThread::RealTime);
+                return;
+            }
+        }
+        self.returned = returned;
+        self.main.rerated(moved, remade, Some(to_engine));
+        lock(&self.published).format = self.main.format;
+    }
+
+    /// Asks the card what its sound server did ([`CardHost::news`]), a
+    /// few pieces a pass at most, each told; and how many times it was
+    /// made again.
+    fn ask_news(&mut self) {
+        for _ in 0..NEWS_A_PASS {
+            let Some(news) = self.host.news() else {
+                break;
+            };
+            self.main.card_news(news);
+        }
+        self.main.remakes = self.host.remakes();
     }
 
     /// Asks the card what is wrong with it: shown until it says nothing is,
@@ -1464,6 +1634,10 @@ impl<H: CardHost, N: Network> MainThread<H, N> {
             inputs_clamped: guarded.clamped,
             inputs_non_finite: guarded.non_finite,
             realtime_refused: shared.realtime_refused.load(Ordering::Relaxed),
+            match_refusals: main.match_refusals,
+            rerates: main.rerates,
+            remakes: main.remakes,
+            not_driving: main.not_driving,
             stopped: published.state.stopped,
             ptp_error: published.state.ptp_error.clone(),
             events_dropped: published.state.events_dropped,
@@ -1505,10 +1679,24 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
 
-    use crate::fake::{stream, FakeCardHandle, FakeHost, FakeNet, FakeSend};
+    #[test]
+    fn a_sync_failure_is_only_said_unless_a_retime_is_asked_for() {
+        let mut config = BridgeConfig::new(
+            Ipv4Addr::LOCALHOST,
+            ClockPolicy::ptp(None),
+            Capacity::default(),
+        );
+        assert!(!config.retime_on_sync_failure);
+        assert_eq!(on_sync_failure(&config), OnSyncFailure::Report);
+        config.retime_on_sync_failure = true;
+        assert_eq!(on_sync_failure(&config), OnSyncFailure::Retime);
+    }
+
+    use crate::fake::{stream, FakeCardHandle, FakeHost, FakeIo, FakeNet, FakeSend};
     use crate::host::{CardError, OwnError};
     use crate::line::{CardHealth, Reattached};
     use crate::rt::{Capacity, ToEngine};
+    use crate::rules::{MatchRefusal, RateMismatch};
     use crate::state::{ClockState, Waiting};
 
     /// A fake card of `channels`, at most `most` a side, and the handle on
@@ -1588,7 +1776,6 @@ mod tests {
             main: Some(main),
             ptp: None,
             started_on: CardClock::Mac,
-            format: CardFormat::DEFAULT,
             card: PhantomData,
         }
     }
@@ -1627,6 +1814,7 @@ mod tests {
             reattaches: 0,
             card_trouble: None,
             engine: Arc::new(Mutex::new(None)),
+            packet_time_us: 1000,
         };
         (thread, requests)
     }
@@ -1674,7 +1862,6 @@ mod tests {
             main: Some(main),
             ptp: None,
             started_on: CardClock::Mac,
-            format: CardFormat::DEFAULT,
             card: PhantomData,
         };
         let (done, answered) = mpsc::channel();
@@ -2241,6 +2428,101 @@ mod tests {
         assert_eq!(bridge.stop(), Ok(()));
     }
 
+    /// A stand-in for the real-time thread, running until the bridge's
+    /// stop is set.
+    fn stand_in(shared: &Arc<Shared>) -> Box<dyn RealTime> {
+        let shared = shared.clone();
+        Box::new(std::thread::spawn(move || {
+            while !shared.stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }))
+    }
+
+    /// M2: a rate the card does not offer (one no stream is sent at, or
+    /// any rate once the card runs, from a card that offers only its own,
+    /// as the Mac's) is refused without stopping the real-time thread.
+    #[test]
+    fn a_rate_the_card_does_not_offer_is_refused_with_the_real_time_thread_left_running() {
+        for (rate, started) in [(32_000, false), (96_000, true)] {
+            let (mut host, card) = fake_card((16, 16), 256);
+            let io = started.then(|| host.io().unwrap());
+            let (mut thread, _requests) = main_thread_on(FakeNet::new(&card), host);
+            thread.main.rate_mismatch = RateMismatch::Match;
+            *lock_engine(&thread.engine) = Some(stand_in(&thread.shared));
+            thread.main.ask_rerate(rate, stream("A"));
+            thread.rerate(rate);
+            assert!(!thread.shared.stop.load(Ordering::Relaxed), "{rate} Hz");
+            let running = lock_engine(&thread.engine)
+                .as_ref()
+                .is_some_and(|real_time| !real_time.is_finished());
+            assert!(running, "{rate} Hz: the real-time thread was stopped");
+            assert_eq!(thread.shared.stopped(), None);
+            assert!(card.rates_asked().is_empty(), "{rate} Hz");
+            assert_eq!(thread.main.rerate_asked(), None);
+            assert_eq!(
+                thread
+                    .main
+                    .rate_fixed
+                    .as_ref()
+                    .and_then(|fixed| fixed.first.clone()),
+                Some((FeedId::for_tests(0), MatchRefusal::NotOffered))
+            );
+            thread.shared.stop.store(true, Ordering::Relaxed);
+            let real_time = lock_engine(&thread.engine).take().unwrap();
+            assert!(!real_time.join());
+            drop(io);
+        }
+    }
+
+    /// M8: a real-time thread that does not hand its engine back (it
+    /// unwound) stops the bridge, the card not asked.
+    #[test]
+    fn a_re_rate_whose_engine_does_not_come_back_stops_the_bridge() {
+        let (mut host, card) = fake_card((16, 16), 256);
+        let _io = host.io().unwrap();
+        card.allow_rerates(true);
+        let (mut thread, _requests) = main_thread_on(FakeNet::new(&card), host);
+        thread.main.rate_mismatch = RateMismatch::Match;
+        let failed = std::thread::spawn(|| std::panic::resume_unwind(Box::new(())));
+        *lock_engine(&thread.engine) = Some(Box::new(failed));
+        thread.main.ask_rerate(96_000, stream("A"));
+        thread.rerate(96_000);
+        assert_eq!(thread.shared.stopped(), Some(Stopped::Failed));
+        assert_eq!(lock(&thread.published).failed, Some(BridgeThread::RealTime));
+        assert!(card.rates_asked().is_empty());
+        assert!(lock_engine(&thread.engine).is_none());
+    }
+
+    /// M8: a real-time thread that cannot be started again after the card
+    /// moved stops the bridge.
+    #[test]
+    fn a_re_rate_whose_thread_cannot_start_again_stops_the_bridge() {
+        let (mut host, card) = fake_card((16, 16), 256);
+        let io = host.io().unwrap();
+        card.allow_rerates(true);
+        let (mut thread, _requests) = main_thread_on(FakeNet::new(&card), host);
+        thread.main.rate_mismatch = RateMismatch::Match;
+        let capacity = thread.main.capacity;
+        let engine: Engine<FakeIo, FakeSend> =
+            Engine::new(io, Clock::None, capacity, thread.shared.clone(), 256)
+                .unwrap()
+                .at(CardFormat::DEFAULT);
+        let (_to_engine, commands) = sync_channel(8);
+        let (back, _returned) = sync_channel(8);
+        let back = HandBack::new(back, capacity);
+        let running = std::thread::spawn(move || run_engine(engine, Vec::new(), commands, back));
+        *lock_engine(&thread.engine) = Some(Box::new(running));
+        thread.main.ask_rerate(96_000, stream("A"));
+        SPAWN_FAILS.with(|fails| fails.set(true));
+        thread.rerate(96_000);
+        assert_eq!(card.rates_asked(), [96_000]);
+        assert_eq!(thread.shared.stopped(), Some(Stopped::Failed));
+        assert_eq!(lock(&thread.published).failed, Some(BridgeThread::RealTime));
+        assert!(lock_engine(&thread.engine).is_none());
+        assert!(card.dropped().1, "the card's real-time side was let go");
+    }
+
     #[test]
     fn a_real_time_thread_found_failed_as_the_bridge_ends_is_named_not_the_main_thread() {
         // A main thread that ended cleanly, and a real-time thread that
@@ -2260,7 +2542,6 @@ mod tests {
             main: Some(main),
             ptp: None,
             started_on: CardClock::Mac,
-            format: CardFormat::DEFAULT,
             card: PhantomData,
         };
         assert_eq!(

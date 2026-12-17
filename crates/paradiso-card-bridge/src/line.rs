@@ -412,6 +412,12 @@ impl Line {
         self.resyncs
     }
 
+    /// Counts on from `resyncs`: a line made again for a card at another
+    /// rate keeps the count since the start.
+    pub(crate) fn carry_resyncs(&mut self, resyncs: u64) {
+        self.resyncs = resyncs;
+    }
+
     /// The card frame of a media frame; None while settling.
     pub(crate) fn card_frame(&self, media_frame: i64) -> Option<i64> {
         self.offset.map(|offset| media_frame - offset)

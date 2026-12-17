@@ -9,10 +9,11 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::sync_channel;
 use std::sync::Arc;
 
-use paradiso::clock::{ClockModel, MediaClock};
+use paradiso::clock::{ClockModel, ClockSource, MediaClock};
 use paradiso::delivery::SilenceCause;
 use paradiso::output_guard::{GuardCounters, OutputLimit};
 use paradiso::playout::LinkOffset;
@@ -126,6 +127,84 @@ fn render_allocates_nothing() {
     assert_eq!(made, (0, 0), "render allocated or freed memory");
     // The removal really happened inside the counted blocks.
     assert!(retired.try_recv().is_ok(), "no feed was retired");
+}
+
+/// A clock that says it is timed from the stream's packets when told, as
+/// a receive's does once retimed.
+struct Retimable {
+    clock: SharedStreamClock,
+    stream_timed: AtomicBool,
+}
+
+impl ClockSource for Retimable {
+    fn clock(&self) -> Option<ClockModel> {
+        self.clock.clock()
+    }
+
+    fn try_clock(&self) -> Option<Option<ClockModel>> {
+        self.clock.try_clock()
+    }
+
+    fn stream_timed(&self) -> Option<bool> {
+        Some(self.stream_timed.load(Ordering::Relaxed))
+    }
+}
+
+/// A feed retimed from PTP to its own packets and back, its offset
+/// following each time (and the playout restarted for the raise), asks
+/// for no memory.
+#[test]
+fn following_a_retime_allocates_nothing() {
+    let clock = Arc::new(Retimable {
+        clock: SharedStreamClock::new(),
+        stream_timed: AtomicBool::new(false),
+    });
+    clock
+        .clock
+        .publish(Some(ClockModel::fixed(0, 1_797_000_000_000_000_000)));
+    let (_writer, reader) = ring(1, 48_000);
+    let config = FeedConfig::new(
+        reader,
+        clock.clone(),
+        MediaClock {
+            sample_rate: 48_000,
+            offset: 0,
+        },
+        LinkOffset::automatic(48_000, 480),
+        1,
+        vec![Some(0), Some(0)],
+    );
+    let (commands, command_rx) = sync_channel(4);
+    let (retired_tx, _retired) = sync_channel(4);
+    let mut mixer = Mixer::new(2, 48_000, command_rx, retired_tx);
+    let state = feed_state(config, 48_000, 2).unwrap();
+    let stats = state.stats();
+    commands
+        .try_send(MixerCommand::Add(FeedId(0), state))
+        .unwrap();
+    let mut data = vec![0.0f32; 480 * 2];
+    let mut block = 0i64;
+    let mut render = |blocks: i64| {
+        for _ in 0..blocks {
+            mixer.render(&mut data, 5_000_000 + block * 10_000_000, 5_000_000);
+            block += 1;
+        }
+    };
+    // Past the card's learning.
+    render(40);
+    let (_, raises) = stats.offset().expect("playing");
+    let made = counted(|| {
+        clock.stream_timed.store(true, Ordering::Relaxed);
+        render(20);
+        clock.stream_timed.store(false, Ordering::Relaxed);
+        render(20);
+    });
+    assert_eq!(made, (0, 0), "following a retime allocated or freed memory");
+    assert_eq!(
+        stats.offset().expect("playing").1,
+        raises + 1,
+        "not followed"
+    );
 }
 
 /// A stream at 48 kHz played on a card at 44.1 kHz (the resampler's path)

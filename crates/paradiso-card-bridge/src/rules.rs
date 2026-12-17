@@ -325,6 +325,110 @@ pub(crate) fn predict_timing(
     choose_timing(stream_clock, ours, ours && locked, jitter_ns)
 }
 
+/// What the bridge does with a stream at another rate than the card's
+/// ([`BridgeConfig::rate_mismatch`](crate::BridgeConfig::rate_mismatch)).
+/// The bridge converts no rate under either.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RateMismatch {
+    /// The card keeps its rate: a stream at another rate is silent, with
+    /// both rates said ([`Silence::Rate`]).
+    #[default]
+    Keep,
+    /// Move the card to the first hearable stream's rate, unless it is
+    /// sending; keep it, with the reason, when it cannot
+    /// ([`MatchRefusal`]). The rate is chosen once a run: by the first
+    /// feed the card's clock could carry, whatever its rate.
+    Match,
+}
+
+/// Why the card was not moved to a stream's rate under
+/// [`RateMismatch::Match`]: the stream is silent
+/// ([`Silence::Rate`], its `refused`), and the card keeps its rate.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MatchRefusal {
+    /// The card does not run at that rate: it refused it
+    /// ([`CardHost::set_rate`](crate::CardHost::set_rate); the Mac's card
+    /// runs at 48 kHz only), or does not offer it
+    /// ([`CardHost::offers`](crate::CardHost::offers)), or no packet of the
+    /// sends' time holds a whole number of its frames.
+    NotOffered,
+    /// The card's rate was already chosen for the run.
+    #[non_exhaustive]
+    Fixed {
+        /// The rate chosen, in Hz.
+        rate: u32,
+        /// The feed whose stream chose it (heard at it, or moved to it);
+        /// none when it was kept because a match was refused.
+        by: Option<String>,
+    },
+    /// The card is sending: match never moves a card that has a send
+    /// (added and not removed, whether or not it has sent yet), since
+    /// receivers elsewhere may be fixed at its rate.
+    #[non_exhaustive]
+    Sends {
+        /// The names of the sends that hold the rate.
+        names: Vec<String>,
+    },
+    /// Other programs use the sound server's shared graph (a PipeWire
+    /// card), and moving it was not forced.
+    #[non_exhaustive]
+    SharedGraph {
+        /// The programs (or nodes) running, as the server names them.
+        running: Vec<String>,
+    },
+    /// The sound server's own settings force a rate (PipeWire's
+    /// `clock.force-rate`).
+    #[non_exhaustive]
+    ForcedByUser {
+        /// The rate they force, in Hz.
+        rate: u32,
+    },
+    /// The move was asked of the sound server, which did not take it in
+    /// time.
+    #[non_exhaustive]
+    NotTaken {
+        /// The rate the server's graph stayed at, in Hz.
+        graph: u32,
+    },
+}
+
+/// The refusals a host's sound server gives, for a host (or a command)
+/// that surveys the server itself before it moves a rate.
+impl MatchRefusal {
+    /// [`MatchRefusal::SharedGraph`]: other programs, named as the
+    /// server names them, use the server's graph.
+    pub fn shared_graph(running: Vec<String>) -> MatchRefusal {
+        MatchRefusal::SharedGraph { running }
+    }
+
+    /// [`MatchRefusal::ForcedByUser`]: the server's own settings force
+    /// `rate` Hz.
+    pub fn forced_by_user(rate: u32) -> MatchRefusal {
+        MatchRefusal::ForcedByUser { rate }
+    }
+
+    /// [`MatchRefusal::NotTaken`]: the server's graph stayed at `graph`
+    /// Hz.
+    pub fn not_taken(graph: u32) -> MatchRefusal {
+        MatchRefusal::NotTaken { graph }
+    }
+}
+
+/// What [`may_hear`] may do about a stream at another rate than the
+/// card's.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum RateChoice {
+    /// [`RateMismatch::Keep`]: silent, no match asked.
+    Keep,
+    /// [`RateMismatch::Match`], the card's rate not yet chosen: ask to
+    /// move it.
+    Open,
+    /// [`RateMismatch::Match`], refused for this reason: silent with it.
+    Refused(MatchRefusal),
+}
+
 /// What to do with a stream that has been found.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Hearing {
@@ -334,15 +438,30 @@ pub(crate) enum Hearing {
     AsClock,
     /// The card's clock is about to change (PTP has locked): ask again then.
     Later,
+    /// The card's clock could carry it, at another rate: move the card to
+    /// `rate` (under [`RateMismatch::Match`], the rate not yet chosen),
+    /// then ask again.
+    Match {
+        /// The stream's rate, in Hz.
+        rate: u32,
+    },
     /// Leave its channels silent, for this reason.
     No(Silence),
 }
 
 /// May this stream be heard on its channels? Only if it has exactly as
-/// many channels as its range, runs at the card's rate (`card_rate`), and
-/// the library would time it by the clock the card follows: anything else
-/// would need squeezing, truncating or resampling, which the bridge does
-/// not do.
+/// many channels as its range, the library would time it by the clock the
+/// card follows, and it runs at the card's rate (`card_rate`): anything
+/// else would need squeezing, truncating or resampling, which the bridge
+/// does not do.
+///
+/// Asked in that order: the channels, then every clock decision, then the
+/// rate, and the rate only of a stream the card's clock could carry. A
+/// stream the card's clock cannot carry would not be heard at any rate,
+/// and its clock reason is what to change first; nor does match move the
+/// card for it. At another rate, `rate` says what may be done:
+/// [`Hearing::Match`] while the card's rate is open under match, else
+/// silence ([`Silence::Rate`], with the refusal under match).
 pub(crate) fn may_hear(
     range_size: u32,
     card_rate: u32,
@@ -350,6 +469,7 @@ pub(crate) fn may_hear(
     domain: u8,
     card: CardClock,
     timing: &Timing,
+    rate: &RateChoice,
 ) -> Hearing {
     if offer.channels as u32 != range_size {
         return Hearing::No(Silence::Channels {
@@ -357,12 +477,26 @@ pub(crate) fn may_hear(
             range: range_size,
         });
     }
-    if offer.sample_rate != card_rate {
-        return Hearing::No(Silence::Rate {
-            rate: offer.sample_rate,
-            card: card_rate,
-        });
+    match clock_hearing(offer, domain, card, timing) {
+        Hearing::Yes | Hearing::AsClock if offer.sample_rate != card_rate => match rate {
+            RateChoice::Open => Hearing::Match {
+                rate: offer.sample_rate,
+            },
+            RateChoice::Keep | RateChoice::Refused(_) => Hearing::No(Silence::Rate {
+                rate: offer.sample_rate,
+                card: card_rate,
+                refused: match rate {
+                    RateChoice::Refused(why) => Some(why.clone()),
+                    _ => None,
+                },
+            }),
+        },
+        hearing => hearing,
     }
+}
+
+/// The clock decisions of [`may_hear`], before the rate is asked.
+fn clock_hearing(offer: Offer, domain: u8, card: CardClock, timing: &Timing) -> Hearing {
     match (card, timing) {
         (CardClock::Ptp, _) if offer.ptp_domain.is_some_and(|d| d != domain) => {
             Hearing::No(Silence::OtherDomain {
@@ -407,6 +541,9 @@ pub enum Silence {
         rate: u32,
         /// The card's rate, in Hz.
         card: u32,
+        /// Under [`RateMismatch::Match`], why the card was not moved to
+        /// the stream's rate; none under [`RateMismatch::Keep`].
+        refused: Option<MatchRefusal>,
     },
     /// It names PTP in another domain than the one followed.
     #[non_exhaustive]
@@ -518,6 +655,138 @@ mod tests {
         Timing::Stream { why }
     }
 
+    /// [`super::may_hear`] under [`RateMismatch::Keep`], as every test
+    /// before the policy asked it.
+    fn may_hear(
+        range_size: u32,
+        card_rate: u32,
+        offer: Offer,
+        domain: u8,
+        card: CardClock,
+        timing: &Timing,
+    ) -> Hearing {
+        super::may_hear(
+            range_size,
+            card_rate,
+            offer,
+            domain,
+            card,
+            timing,
+            &RateChoice::Keep,
+        )
+    }
+
+    /// T3: under match, a stream at another rate the card's clock can
+    /// carry asks for the card to move while its rate is open, and is
+    /// silent with the reason once the rate is fixed.
+    #[test]
+    fn match_moves_an_open_rate_and_refuses_once_it_is_fixed() {
+        let at_96 = Offer {
+            sample_rate: 96_000,
+            ..PTP_HERE
+        };
+        let hear = |offer, choice: &RateChoice| {
+            super::may_hear(8, 48_000, offer, 0, CardClock::Ptp, &Timing::Ptp, choice)
+        };
+        assert_eq!(
+            hear(at_96, &RateChoice::Open),
+            Hearing::Match { rate: 96_000 }
+        );
+        let fixed = MatchRefusal::Fixed {
+            rate: 48_000,
+            by: Some("Other".into()),
+        };
+        assert_eq!(
+            hear(at_96, &RateChoice::Refused(fixed.clone())),
+            Hearing::No(Silence::Rate {
+                rate: 96_000,
+                card: 48_000,
+                refused: Some(fixed.clone()),
+            })
+        );
+        // A stream at the card's rate is heard, open or fixed.
+        assert_eq!(hear(PTP_HERE, &RateChoice::Open), Hearing::Yes);
+        assert_eq!(hear(PTP_HERE, &RateChoice::Refused(fixed)), Hearing::Yes);
+        // Under keep: silent, with no refusal (match was not asked).
+        assert_eq!(
+            hear(at_96, &RateChoice::Keep),
+            Hearing::No(Silence::Rate {
+                rate: 96_000,
+                card: 48_000,
+                refused: None,
+            })
+        );
+        // A clock reason still comes first: match never moves the card for
+        // a stream its clock could not carry.
+        assert_eq!(
+            super::may_hear(
+                8,
+                48_000,
+                at_96,
+                0,
+                CardClock::Mac,
+                &stream_timed(Why::NoLock),
+                &RateChoice::Open
+            ),
+            Hearing::No(Silence::MacClock)
+        );
+    }
+
+    /// T4: a stream that is to time the card (`AsClock`) at another rate:
+    /// silent under keep, moves an open rate under match, and silent with
+    /// the reason once the rate is fixed.
+    #[test]
+    fn a_first_stream_clock_at_another_rate_under_each_value() {
+        let at_44 = Offer {
+            sample_rate: 44_100,
+            ..PTP_HERE
+        };
+        let hear = |choice: &RateChoice| {
+            super::may_hear(
+                8,
+                48_000,
+                at_44,
+                0,
+                CardClock::Waiting,
+                &stream_timed(Why::NoLock),
+                choice,
+            )
+        };
+        assert_eq!(
+            hear(&RateChoice::Keep),
+            Hearing::No(Silence::Rate {
+                rate: 44_100,
+                card: 48_000,
+                refused: None,
+            })
+        );
+        assert_eq!(hear(&RateChoice::Open), Hearing::Match { rate: 44_100 });
+        let fixed = MatchRefusal::NotOffered;
+        assert_eq!(
+            hear(&RateChoice::Refused(fixed.clone())),
+            Hearing::No(Silence::Rate {
+                rate: 44_100,
+                card: 48_000,
+                refused: Some(fixed),
+            })
+        );
+        // At the card's rate it times the card, whatever the value.
+        for choice in [RateChoice::Keep, RateChoice::Open] {
+            assert_eq!(
+                super::may_hear(
+                    8,
+                    48_000,
+                    PTP_HERE,
+                    0,
+                    CardClock::Waiting,
+                    &stream_timed(Why::NoLock),
+                    &choice,
+                ),
+                Hearing::AsClock
+            );
+        }
+    }
+
     #[test]
     fn a_settle_is_too_noisy_and_a_ptp_jitter_noisy_only_past_the_threshold() {
         let unsteady = |jitter_ns| SettleWhy::Unsteady { jitter_ns };
@@ -549,7 +818,85 @@ mod tests {
             may_hear(8, 48_000, offer, 0, CardClock::Ptp, &Timing::Ptp),
             Hearing::No(Silence::Rate {
                 rate: 96_000,
-                card: 48_000
+                card: 48_000,
+                refused: None,
+            })
+        );
+    }
+
+    /// T1: every clock decision comes before the rate, so a stream the
+    /// card's clock could not carry says the clock reason (what to change
+    /// first), whatever its rate.
+    #[test]
+    fn a_clock_reason_comes_before_the_rate() {
+        let at = |rate, domain| Offer {
+            sample_rate: rate,
+            ptp_domain: domain,
+            ..PTP_HERE
+        };
+        // Off the card's PTP clock, at another rate.
+        assert_eq!(
+            may_hear(
+                8,
+                48_000,
+                at(44_100, None),
+                0,
+                CardClock::Ptp,
+                &stream_timed(Why::NoPtpNamed)
+            ),
+            Hearing::No(Silence::OffClock {
+                why: Why::NoPtpNamed
+            })
+        );
+        // On this Mac's clock, at another rate.
+        assert_eq!(
+            may_hear(
+                8,
+                48_000,
+                at(96_000, Some(0)),
+                0,
+                CardClock::Mac,
+                &stream_timed(Why::NoLock)
+            ),
+            Hearing::No(Silence::MacClock)
+        );
+        // PTP in another domain, at another rate.
+        assert_eq!(
+            may_hear(
+                8,
+                48_000,
+                at(96_000, Some(3)),
+                0,
+                CardClock::Ptp,
+                &Timing::Ptp
+            ),
+            Hearing::No(Silence::OtherDomain { stream: 3, ours: 0 })
+        );
+        // A second stream-timed stream, at another rate.
+        assert_eq!(
+            may_hear(
+                8,
+                48_000,
+                at(88_200, Some(0)),
+                0,
+                CardClock::Stream,
+                &stream_timed(Why::NoLock)
+            ),
+            Hearing::No(Silence::SecondStreamClock)
+        );
+        // PTP has just locked: wait for it, then judge the rate.
+        for card in [CardClock::Waiting, CardClock::Stream] {
+            assert_eq!(
+                may_hear(8, 48_000, at(44_100, Some(0)), 0, card, &Timing::Ptp),
+                Hearing::Later
+            );
+        }
+        // The channel count still comes first of all.
+        assert_eq!(
+            may_hear(2, 48_000, at(44_100, None), 0, CardClock::Mac, &Timing::Ptp),
+            Hearing::No(Silence::Channels {
+                stream: 8,
+                range: 2
             })
         );
     }
@@ -571,7 +918,8 @@ mod tests {
                     may_hear(8, rate, PTP_HERE, 0, CardClock::Ptp, &Timing::Ptp),
                     Hearing::No(Silence::Rate {
                         rate: 48_000,
-                        card: rate
+                        card: rate,
+                        refused: None,
                     })
                 );
             }

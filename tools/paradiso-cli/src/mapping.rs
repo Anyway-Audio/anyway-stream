@@ -12,7 +12,7 @@ use std::net::Ipv4Addr;
 
 use paradiso::proto::text::is_hidden;
 use paradiso::send_session::check_channels;
-use paradiso_card_bridge::Span;
+use paradiso_card_bridge::{RateMismatch, Span};
 use serde::Deserialize;
 
 /// The most channels a card has.
@@ -146,6 +146,27 @@ pub struct Mapping {
     pub receives: Vec<ReceiveMap>,
     #[serde(default, rename = "send")]
     pub sends: Vec<SendMap>,
+    /// What the card does about a stream at another rate: for the whole
+    /// card (it has one rate), so not a receive's own.
+    #[serde(default)]
+    pub rate_mismatch: Option<MismatchText>,
+}
+
+/// `rate_mismatch` in a mapping file: "keep" or "match".
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MismatchText {
+    Keep,
+    Match,
+}
+
+impl From<MismatchText> for RateMismatch {
+    fn from(text: MismatchText) -> RateMismatch {
+        match text {
+            MismatchText::Keep => RateMismatch::Keep,
+            MismatchText::Match => RateMismatch::Match,
+        }
+    }
 }
 
 /// A rule the mapping breaks. Its text is what the user reads.
@@ -340,6 +361,13 @@ pub fn from_toml(text: &str) -> Result<Mapping, MappingError> {
 }
 
 impl Mapping {
+    /// What the card does about a stream at another rate: the flag's
+    /// (`--rate-mismatch`) if given, else the file's, else keep.
+    pub fn rate_mismatch_with(&self, flag: Option<RateMismatch>) -> RateMismatch {
+        flag.or(self.rate_mismatch.map(RateMismatch::from))
+            .unwrap_or_default()
+    }
+
     /// Adds the streams and sizes given as flags to what the file said; a
     /// size given as a flag replaces the file's.
     pub fn merge_flags(
@@ -855,6 +883,41 @@ port = 5004
     }
 
     #[test]
+    fn the_rate_mismatch_is_keep_unless_the_file_or_the_flag_says_match() {
+        assert_eq!(
+            Mapping::default().rate_mismatch_with(None),
+            RateMismatch::Keep
+        );
+        let file = from_toml("rate_mismatch = \"match\"\n").unwrap();
+        assert_eq!(file.rate_mismatch_with(None), RateMismatch::Match);
+        // The flag replaces the file's, as a size flag does.
+        assert_eq!(
+            file.rate_mismatch_with(Some(RateMismatch::Keep)),
+            RateMismatch::Keep
+        );
+        let keep = from_toml("rate_mismatch = \"keep\"\n").unwrap();
+        assert_eq!(
+            keep.rate_mismatch_with(Some(RateMismatch::Match)),
+            RateMismatch::Match
+        );
+    }
+
+    #[test]
+    fn the_rate_mismatch_is_for_the_whole_card_only() {
+        // Neither another value nor a receive's own.
+        for text in [
+            "rate_mismatch = \"resample\"\n",
+            "rate_mismatch = true\n",
+            "[[receive]]\nstream = \"A\"\nchannels = \"1-2\"\nrate_mismatch = \"match\"\n",
+        ] {
+            assert!(
+                matches!(from_toml(text), Err(MappingError::Toml(_))),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
     fn a_bad_flag_changes_nothing() {
         let mut mapping = Mapping::default();
         assert!(mapping
@@ -875,6 +938,7 @@ port = 5004
             outputs: Some(8),
             receives: vec![receive("A", 1, 8), receive("B", 9, 16)],
             sends: vec![send("X", 1, 8)],
+            rate_mismatch: None,
         };
         mapping.check().unwrap();
     }

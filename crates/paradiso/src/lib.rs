@@ -12,6 +12,8 @@
 //! * [`clock`]: maps local time to PTP time, and PTP time to RTP timestamps
 //! * [`receiver`]: reorders packets and plays them out against the media clock
 //! * [`sender`]: turns audio into RTP packets
+//! * [`am824`]: SMPTE ST 2110-31 AM824, AES3 carried transparently: its
+//!   channel status, framing and parity
 //! * [`playout`], [`capture`] and [`resample`]: connect a sound card whose clock is
 //!   not the network's
 //! * [`delivery`]: counts what a playout handed to the sound card, frame by
@@ -38,6 +40,7 @@
 
 #![deny(missing_docs)]
 
+pub mod am824;
 pub mod anchor;
 pub mod browse;
 pub mod capture;
@@ -68,6 +71,7 @@ pub mod sleep;
 #[cfg(feature = "srtp")]
 mod srtp;
 pub mod stream_clock;
+pub mod sync_watch;
 #[cfg(windows)]
 mod windows;
 

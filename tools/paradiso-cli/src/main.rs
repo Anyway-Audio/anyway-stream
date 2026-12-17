@@ -15,6 +15,8 @@ mod delivery_report;
 mod mac_card;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod mapping;
+mod rate_match;
+mod survey;
 mod wav;
 
 use std::error::Error;
@@ -25,6 +27,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
+use paradiso::am824::{Am824Counts, FallbackReason, PairReason, PairState, SequenceStatus};
 use paradiso::anchor::ReceiveEvent;
 use paradiso::browse::{Browser, Lookup, SessionKey, StreamEvent, Via};
 use paradiso::capture::{CaptureSource, DEFAULT_CAPTURE_DELAY_MS};
@@ -40,7 +43,7 @@ use paradiso::proto::sdp::{LeftOut, Limit, RefClock, Sdp, StreamInfo};
 use paradiso::proto::text::shown;
 use paradiso::ptp_service::{GrandmasterQuality, PtpConfig, PtpOptions, PtpProfile, PtpService};
 use paradiso::receive_session::{
-    Health, ReadCursor, ReceiveClock, ReceiveOptions, ReceiveSession, ReceiveTarget,
+    Health, OnSyncFailure, ReadCursor, ReceiveClock, ReceiveOptions, ReceiveSession, ReceiveTarget,
     StreamDescription, Timing, Why, NETWORK_ALLOWANCE_MS, STREAM_ALLOWANCE_MS,
     STREAM_RECORD_BEHIND_MS,
 };
@@ -49,6 +52,7 @@ use paradiso::redescribe::DescriptionSource;
 use paradiso::send_session::{self, PacketSource, SecondaryLeg, SendConfig, SendSession, Tone};
 use paradiso::sleep::through_sleep_ns;
 use paradiso_audio as audio;
+use paradiso_card_bridge::RateMismatch;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -88,6 +92,30 @@ impl ProfileArg {
         match self {
             ProfileArg::Aes67 => PtpProfile::Aes67Media,
             ProfileArg::St2059_2 => PtpProfile::St2059_2,
+        }
+    }
+}
+
+/// What `--rate-mismatch` takes: what the card does about a stream at
+/// another rate than its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum RateMismatchArg {
+    /// keep: the card keeps its rate. On the bridge a stream at another
+    /// rate is silent, with both rates. On the PipeWire cards PipeWire
+    /// converts as today
+    Keep,
+    /// match: the first stream the card's clock can carry chooses the
+    /// card's rate, once a run, if the card is not sending and offers that
+    /// rate; a stream it cannot match is silent and says why. The Mac's
+    /// card runs at 48000 Hz only
+    Match,
+}
+
+impl From<RateMismatchArg> for RateMismatch {
+    fn from(arg: RateMismatchArg) -> RateMismatch {
+        match arg {
+            RateMismatchArg::Keep => RateMismatch::Keep,
+            RateMismatchArg::Match => RateMismatch::Match,
         }
     }
 }
@@ -222,6 +250,13 @@ enum Command {
         /// times more slowly
         #[arg(long)]
         hold_delay: bool,
+        /// What to do when a stream timed by PTP turns out to have a sender
+        /// whose clock is not this network's PTP time (its packets drift
+        /// against it by more than 10 ppm, the floor moved more than 2 ms,
+        /// over two minutes): "retime" times it from its own packets from
+        /// then on, until its description changes; "report" only says so
+        #[arg(long, value_name = "WHAT", default_value = "retime", value_parser = ["retime", "report"])]
+        sync_failure: String,
         /// Make a sound card in PipeWire that programs can record the
         /// stream from, clocked by the stream; the card takes this name
         /// (Linux, in builds with the `pipewire` feature). It asks for the
@@ -238,6 +273,18 @@ enum Command {
         /// to its full scale
         #[arg(long)]
         card_headroom: bool,
+        /// With --card: what the card does when PipeWire's graph runs at
+        /// another rate. keep (the default): PipeWire converts. match: the
+        /// card is made with node.force-rate at the stream's rate when nothing else
+        /// uses PipeWire, and PipeWire converts as under keep when it
+        /// cannot (said why)
+        #[arg(long, value_enum)]
+        rate_mismatch: Option<RateMismatchArg>,
+        /// With --card and --rate-mismatch match: move PipeWire's graph
+        /// even though other programs use it (they are named at start).
+        /// PipeWire's own clock.force-rate setting still wins
+        #[arg(long)]
+        force_shared_rate: bool,
     },
     /// Send a test tone, a sound card input or a PipeWire card as an
     /// announced stream (by default L24, 48 kHz, 1 ms packets)
@@ -259,15 +306,17 @@ enum Command {
         /// on loopback only, not against hardware
         #[arg(long, default_value_t = 48_000)]
         rate: u32,
-        /// Sample encoding: L16, L24, L20 or F32 (either case). L20 is RFC
-        /// 3190, not AES67: AES67 and ST 2110-30 receivers may refuse it.
-        /// F32 is Paradiso's 32-bit float (`x.paradiso-F32`), Paradiso to
-        /// Paradiso only; other makers' gear will refuse it. Each has its
-        /// own payload type unless --payload-type is given
-        #[arg(long, default_value = "L24", value_parser = ["L16", "L24", "L20", "F32", "l16", "l24", "l20", "f32", "x.paradiso-F32"])]
+        /// Sample encoding: L16, L24, L20, AM824 or F32 (either case). L20
+        /// is RFC 3190, not AES67: AES67 and ST 2110-30 receivers may
+        /// refuse it. AM824 is ST 2110-31 (AES3): whole AES3 signals (an
+        /// even --channels), at 44.1, 48 or 96 kHz, in 1 ms or 125 µs
+        /// packets. F32 is Paradiso's 32-bit float (`x.paradiso-F32`),
+        /// Paradiso to Paradiso only; other makers' gear will refuse it.
+        /// Each has its own payload type unless --payload-type is given
+        #[arg(long, default_value = "L24", value_parser = ["L16", "L24", "L20", "AM824", "F32", "l16", "l24", "l20", "am824", "f32", "x.paradiso-F32"])]
         encoding: String,
         /// RTP payload type, 96 to 127 (default: 97 for L16 and L24, 120
-        /// for L20, 122 for F32)
+        /// for L20, 121 for AM824, 122 for F32)
         #[arg(long, value_name = "PT", value_parser = clap::value_parser!(u8).range(96..=127))]
         payload_type: Option<u8>,
         /// Packet time as AES67 names it, in µs: 125, 250, 333, 1000 or
@@ -307,6 +356,18 @@ enum Command {
         /// added to it. 1 leaves a program no room to wake late
         #[arg(long, value_name = "MS", default_value_t = 5, value_parser = clap::value_parser!(u32).range(1..=20))]
         card_cycle_ms: u32,
+        /// With --card: what the card does when PipeWire's graph runs at
+        /// another rate. keep (the default): PipeWire converts. match: the
+        /// card is made with node.force-rate at --rate when nothing else
+        /// uses PipeWire, and PipeWire converts as under keep when it
+        /// cannot (said why)
+        #[arg(long, value_enum)]
+        rate_mismatch: Option<RateMismatchArg>,
+        /// With --card and --rate-mismatch match: move PipeWire's graph
+        /// even though other programs use it (they are named at start).
+        /// PipeWire's own clock.force-rate setting still wins
+        #[arg(long)]
+        force_shared_rate: bool,
         /// Stop after this many seconds of real time, any time the machine
         /// sleeps included (default: until Ctrl-C)
         #[arg(long)]
@@ -391,6 +452,13 @@ enum Command {
         /// to full scale)
         #[arg(long)]
         card_headroom: bool,
+        /// What the card does about a stream at another rate than its own
+        /// [default: keep; or the mapping file's rate_mismatch]
+        #[arg(long, value_enum)]
+        rate_mismatch: Option<RateMismatchArg>,
+        /// For the PipeWire cards only: refused here
+        #[arg(long)]
+        force_shared_rate: bool,
     },
 }
 
@@ -469,6 +537,12 @@ fn run(cli: Cli) -> Result<()> {
     if let Some(refusal) = card_minor_version_refused(&cli) {
         return Err(refusal.into());
     }
+    if let Some(refusal) = card_force_shared_rate_refused(&cli) {
+        return Err(refusal.into());
+    }
+    if let Some(refusal) = card_rate_flags_refused(&cli) {
+        return Err(refusal.into());
+    }
     NO_SERVE.store(cli.no_serve, Ordering::Relaxed);
     PTP_MINOR_VERSION.store(
         cli.ptp_minor_version.unwrap_or(DEFAULT_PTP_MINOR_VERSION),
@@ -515,9 +589,12 @@ fn run(cli: Cli) -> Result<()> {
             device,
             stream_clock,
             hold_delay,
+            sync_failure,
             card,
             card_cycle_ms,
             card_headroom,
+            rate_mismatch,
+            force_shared_rate,
         } => {
             headroom_has_a_card(card_headroom, play || device.is_some() || card.is_some())?;
             let output = match (play, device) {
@@ -543,7 +620,13 @@ fn run(cli: Cli) -> Result<()> {
                 output,
                 stream_clock,
                 hold_delay,
-                card.map(|name| (name, card_cycle_ms)),
+                on_sync_failure(&sync_failure),
+                card.map(|name| CardAsk {
+                    name,
+                    cycle_ms: card_cycle_ms,
+                    mismatch: rate_mismatch.map_or(RateMismatch::Keep, RateMismatch::from),
+                    force_shared: force_shared_rate,
+                }),
                 card_headroom,
             )
         }
@@ -564,6 +647,8 @@ fn run(cli: Cli) -> Result<()> {
             capture_delay_ms,
             card,
             card_cycle_ms,
+            rate_mismatch,
+            force_shared_rate,
             seconds,
             secondary_interface,
             secondary_dest,
@@ -578,10 +663,12 @@ fn run(cli: Cli) -> Result<()> {
             );
             let format = send_format(rate, &encoding, packet_time, channels)?;
             let source = if let Some(name) = card {
-                Source::Card {
+                Source::Card(CardAsk {
                     name,
                     cycle_ms: card_cycle_ms,
-                }
+                    mismatch: rate_mismatch.map_or(RateMismatch::Keep, RateMismatch::from),
+                    force_shared: force_shared_rate,
+                })
             } else if input || input_device.is_some() {
                 Source::Input {
                     device: input_device,
@@ -622,6 +709,8 @@ fn run(cli: Cli) -> Result<()> {
             link_offset_ms,
             seconds,
             card_headroom,
+            rate_mismatch,
+            ..
         } => mac_card::run(
             interface,
             options,
@@ -638,6 +727,7 @@ fn run(cli: Cli) -> Result<()> {
                 link_offset_ms,
                 seconds,
                 card_headroom,
+                rate_mismatch: rate_mismatch.map(RateMismatch::from),
             },
         ),
         #[cfg(not(target_os = "macos"))]
@@ -738,6 +828,53 @@ fn card_minor_version_refused(cli: &Cli) -> Option<&'static str> {
          take it: its PTP is started by its own session, which writes \
          IEEE 1588-2008 (minor version 0)",
     )
+}
+
+/// Why `card` refuses `--force-shared-rate`: the Mac's card has no graph
+/// shared with other programs (resampler-design §6.1).
+fn card_force_shared_rate_refused(cli: &Cli) -> Option<&'static str> {
+    matches!(
+        cli.command,
+        Command::Card {
+            force_shared_rate: true,
+            ..
+        }
+    )
+    .then_some("--force-shared-rate: there is no shared graph on this card")
+}
+
+/// Why `receive` or `send` refuses `--rate-mismatch` or
+/// `--force-shared-rate` as given (resampler-design §6.1).
+fn card_rate_flags_refused(cli: &Cli) -> Option<String> {
+    match &cli.command {
+        Command::Receive {
+            rate_mismatch,
+            force_shared_rate,
+            card,
+            play,
+            device,
+            ..
+        } => rate_match::flags_refused(
+            rate_mismatch.map(RateMismatch::from),
+            *force_shared_rate,
+            card.is_some(),
+            *play || device.is_some(),
+        ),
+        Command::Send {
+            rate_mismatch,
+            force_shared_rate,
+            card,
+            input,
+            input_device,
+            ..
+        } => rate_match::flags_refused(
+            rate_mismatch.map(RateMismatch::from),
+            *force_shared_rate,
+            card.is_some(),
+            *input || input_device.is_some(),
+        ),
+        _ => None,
+    }
 }
 
 /// Why the PTP flags cannot be taken together under `profile`, with
@@ -864,6 +1001,14 @@ fn ptp_serve_line(status: &ClockStatus, link: LinkKind) -> String {
         (_, _, Some(why)) => format!("not serving: {}", why_not_serving(why, link)),
     };
     format!("{}  ({serving})", ptp_line(status))
+}
+
+/// `--sync-failure`'s word as the library's choice.
+fn on_sync_failure(word: &str) -> OnSyncFailure {
+    match word {
+        "report" => OnSyncFailure::Report,
+        _ => OnSyncFailure::Retime,
+    }
 }
 
 /// The tool's words for why a stream is timed from its own packets.
@@ -1019,7 +1164,7 @@ fn discovery_line(event: &StreamEvent) -> String {
             from,
             via: Via::Sap,
             ..
-        } => format!("+ {stream}  from {from}{}", encoding_label(stream.encoding)),
+        } => format!("+ {stream}  from {from}{}", encoding_label(stream)),
         StreamEvent::Found {
             stream,
             from,
@@ -1028,7 +1173,7 @@ fn discovery_line(event: &StreamEvent) -> String {
         } => format!(
             "+ {stream}  from {from} (RAVENNA session \"{}\"){}",
             shown(session),
-            encoding_label(stream.encoding)
+            encoding_label(stream)
         ),
         StreamEvent::Lost {
             name,
@@ -1691,7 +1836,8 @@ fn receive(
     output: Output,
     stream_clock: bool,
     hold_delay: bool,
-    card: Option<(String, u32)>,
+    sync_failure: OnSyncFailure,
+    card: Option<CardAsk>,
     card_headroom: bool,
 ) -> Result<()> {
     // The first stream (a description that offers none readable is refused
@@ -1763,6 +1909,7 @@ fn receive(
             options.stream_clock = stream_clock;
             options.hold_delay = hold_delay;
             options.read_behind_frames = link_offset_ms.map(ms_to_frames);
+            options.on_sync_failure = sync_failure;
             options
         },
         described,
@@ -1890,6 +2037,8 @@ fn receive(
     let mut last_gaps = 0u64;
     let mut last_faded = 0u64;
     let mut last_raises = 0u64;
+    // An AM824 stream's AES3 signals: each said as it changes.
+    let mut am824 = session.status_reader().map(Am824Display::new);
     let mut quiet = Quiet::default();
     let mut offset_advice = OffsetAdvice::default();
     let mut interface_away = false;
@@ -1914,10 +2063,24 @@ fn receive(
     // this loop says so: one cycle each time a cycle's worth of the
     // stream is due by the stream's clock, so programs record at the
     // network's rate and hear the samples that were sent.
-    let cycle = card.as_ref().map_or(0, |(_, ms)| ms_to_frames(*ms as f64));
+    let cycle = card
+        .as_ref()
+        .map_or(0, |ask| ms_to_frames(ask.cycle_ms as f64));
+    // Under --rate-mismatch match, what PipeWire's survey allows, and the
+    // probe of the force that follows (resampler-design §5).
+    let mut card_watch = None;
     let mut card = match &card {
-        Some((name, _)) => {
-            let card = card::start_source(name, channels, rate, cycle)?;
+        Some(ask) => {
+            let (force, said) = ask.plan(rate);
+            for line in said {
+                eprintln!("{line}");
+            }
+            let card = card::start_source(&ask.name, channels, rate, cycle, force)?;
+            card_watch = Some(rate_match::Watch::new(
+                rate,
+                force.is_some(),
+                local_now_ns(),
+            ));
             if card_headroom {
                 card.allow_headroom();
             }
@@ -1955,11 +2118,13 @@ fn receive(
             match event {
                 ReceiveEvent::InterfaceGone => interface_away = true,
                 ReceiveEvent::InterfaceBack { .. } => interface_away = false,
-                ReceiveEvent::RetimedFromPackets { .. } | ReceiveEvent::RetimedByPtp { .. } => {
+                ReceiveEvent::RetimedFromPackets { .. }
+                | ReceiveEvent::RetimedByPtp { .. }
+                | ReceiveEvent::SyncFailure { retimed: true, .. } => {
                     // Read as the stream would have been read had it
-                    // started so; the sound card keeps the mode it began
-                    // with (an automatic offset raises itself on late
-                    // audio; a told one is told how late packets run).
+                    // started so; the sound card's offset follows by
+                    // itself (`LinkOffset::follow_timing`: 60 ms and told
+                    // how late packets run when timed from them).
                     stream_timed = matches!(session.timing_now(), Timing::Stream { .. });
                     link_offset = retimed_offset(
                         stream_timed,
@@ -2137,8 +2302,8 @@ fn receive(
             } else {
                 "silent".to_string()
             };
-            let recording = match &card {
-                Some(card) => {
+            let recording = match (&mut card, &mut card_watch) {
+                (Some(card), Some(watch)) => {
                     let graph = card.graph();
                     if graph != card_told {
                         if let Some(words) = graph.words(rate, cycle, card::Way::Record) {
@@ -2146,15 +2311,23 @@ fn receive(
                         }
                         card_told = graph;
                     }
+                    let state = rate_match::tick(
+                        watch,
+                        now,
+                        card.graph_rate(),
+                        card.not_driving(),
+                        graph.short(),
+                        || card.remake_unforced(),
+                    )?;
                     format!(
                         " | card: {} cycles with nothing new, {}{}{}",
                         card.empty(),
-                        graph.short(),
+                        state,
                         tap_words(card.tap_counts()),
                         guard_note(card.guarded(), ", ")
                     )
                 }
-                None => String::new(),
+                _ => String::new(),
             };
             let card = match &player {
                 Some(player) => {
@@ -2221,9 +2394,15 @@ fn receive(
             let now_totals = totals(&player);
             let delivered = delivery_report::interval_text(&last_totals, &now_totals, played_rate);
             let float = float_status(counts.non_finite, counts.subnormal);
+            let aes3 = am824_status(counts.am824.as_ref());
+            if let Some(display) = &mut am824 {
+                for line in display.changes() {
+                    eprintln!("{line}");
+                }
+            }
             println!(
                 "{timed} | {} pkt/s  lost {}  late {}  reordered {} | arrival jitter {:.3} ms | \
-                 transit {transit} | gaps {:.1} ms | peak {level}{card}{others}{fades}{recording}{float}{delivered}",
+                 transit {transit} | gaps {:.1} ms | peak {level}{card}{others}{fades}{recording}{float}{aes3}{delivered}",
                 stats.packets - last.packets,
                 stats.lost,
                 stats.too_late,
@@ -2302,6 +2481,23 @@ fn receive(
     if !float.is_empty() {
         eprintln!("{}.", float.trim_start_matches(" | "));
     }
+    if let Some(watch) = &card_watch {
+        for line in rate_match::closing(watch) {
+            eprintln!("{line}");
+        }
+    }
+    if let Some(c) = &counts.am824 {
+        eprintln!(
+            "AES3: {} blocks, {} data frames, {} ST 337 bursts ({} unconfirmed matches), {} \
+             fallbacks;{}.",
+            c.blocks,
+            c.data_frames,
+            c.st337_bursts,
+            c.st337_unconfirmed,
+            c.fallbacks,
+            am824_status(Some(c)).trim_start_matches(" | AES3:")
+        );
+    }
     if let Some(wav) = wav {
         wav.finish()?;
     }
@@ -2324,12 +2520,28 @@ enum Source {
         delay_ms: f64,
     },
     /// What programs play to a card this sender clocks (see [`card`]).
-    Card {
-        name: String,
-        /// The length of the card's cycle asked for, in ms: a whole number
-        /// of packets as near it as fits ([`card::cycle_for`]).
-        cycle_ms: u32,
-    },
+    Card(CardAsk),
+}
+
+/// A PipeWire card asked for with `--card`, by `receive` or `send`.
+struct CardAsk {
+    name: String,
+    /// The length of the card's cycle asked for, in ms: for `send`, a
+    /// whole number of packets as near it as fits ([`card::cycle_for`]).
+    cycle_ms: u32,
+    /// `--rate-mismatch`, and `--force-shared-rate`.
+    mismatch: RateMismatch,
+    force_shared: bool,
+}
+
+impl CardAsk {
+    /// The rate to force at `rate`, if any, and what to say first
+    /// (resampler-design §5.2): the survey runs only under match.
+    fn plan(&self, rate: u32) -> (Option<u32>, Vec<String>) {
+        let judged =
+            (self.mismatch == RateMismatch::Match).then(|| rate_match::judge(self.force_shared));
+        rate_match::start_plan(self.mismatch, rate, judged)
+    }
 }
 
 /// A sound card input, read at the network's rate.
@@ -2424,6 +2636,8 @@ struct CardSource {
     rate: u32,
     cycle: u32,
     told: card::GraphRate,
+    /// The match's probe, under --rate-mismatch match.
+    watch: rate_match::Watch,
     /// The length of a cycle, in packets.
     cycle_packets: u32,
     /// Packets still to go before the next cycle starts.
@@ -2448,7 +2662,7 @@ impl PacketSource for CardSource {
 enum Feeding {
     Tone(Tone),
     Input(Box<InputSource>),
-    Card(CardSource),
+    Card(Box<CardSource>),
 }
 
 /// What `send` sends: rate, encoding, and frames in a packet.
@@ -2470,7 +2684,7 @@ fn send_format(
     channels: u16,
 ) -> std::result::Result<SendFormat, String> {
     let encoding =
-        cli_encoding(encoding).ok_or(format!("{encoding:?} is not L16, L24, L20 or F32"))?;
+        cli_encoding(encoding).ok_or(format!("{encoding:?} is not L16, L24, L20, AM824 or F32"))?;
     if !send_session::SEND_RATES.contains(&rate) {
         return Err(format!(
             "--rate {rate}: the rates sent are 44100, 48000, 88200, 96000, 176400 and 192000"
@@ -2498,8 +2712,9 @@ fn record_format(asked: Option<&str>, encoding: Encoding) -> wav::WavFormat {
     }
 }
 
-/// The encoding `--encoding` names: L16, L24, L20 or F32 (Paradiso's
-/// `x.paradiso-F32`, which is also taken by that name), in either case.
+/// The encoding `--encoding` names: L16, L24, L20, AM824 or F32
+/// (Paradiso's `x.paradiso-F32`, which is also taken by that name), in
+/// either case.
 fn cli_encoding(name: &str) -> Option<Encoding> {
     if name.eq_ignore_ascii_case("F32") {
         return Some(Encoding::F32);
@@ -2519,17 +2734,199 @@ fn encoding_note(encoding: Encoding) -> Option<&'static str> {
         Encoding::L20 => {
             Some("L20 is RFC 3190, not AES67: AES67 and ST 2110-30 receivers may refuse it")
         }
+        Encoding::Am824 => Some(
+            "AM824 is SMPTE ST 2110-31 (AES3), not AES67: ST 2110-31 receivers take it, \
+             AES67 and ST 2110-30 ones may refuse it. Each AES3 signal plays only while its \
+             channel status says linear PCM",
+        ),
         _ => None,
     }
 }
 
 /// The label `discover` puts after a stream of an encoding that is not one
-/// of AES67's.
-fn encoding_label(encoding: Encoding) -> &'static str {
-    match encoding {
-        Encoding::F32 => "  [F32 (Paradiso only)]",
-        Encoding::L20 => "  [L20 (not AES67)]",
-        _ => "",
+/// of AES67's: for AM824, how many AES3 signals it carries.
+fn encoding_label(stream: &StreamInfo) -> String {
+    match stream.encoding {
+        Encoding::F32 => "  [F32 (Paradiso only)]".to_string(),
+        Encoding::L20 => "  [L20 (not AES67)]".to_string(),
+        Encoding::Am824 => match stream.channels {
+            n if n % 2 == 1 => format!("  [AM824 {}×AES3 + 1 unpaired subframe]", n / 2),
+            n => format!("  [AM824 {}×AES3]", n / 2),
+        },
+        _ => String::new(),
+    }
+}
+
+/// What a status line adds for an AM824 stream: how many AES3 signals are
+/// muted, and the validity (V), parity (P), misalignment and CRCC counts.
+/// Nothing for another encoding.
+fn am824_status(am824: Option<&Am824Counts>) -> String {
+    match am824 {
+        None => String::new(),
+        Some(c) => format!(
+            " | AES3: {} muted, V {}, P {}, misaligned {} blocks {} packets, CRC errors {}",
+            c.muted_pairs,
+            c.invalid_samples,
+            c.parity_errors,
+            c.block_misaligned,
+            c.frame_misaligned,
+            c.crc_errors
+        ),
+    }
+}
+
+/// Why an AES3 signal plays or not, in words.
+fn pair_reason_words(state: &PairState) -> String {
+    let words = match state.reason {
+        PairReason::Audio => "playing".to_string(),
+        PairReason::Waiting => "muted: waiting for channel status".to_string(),
+        PairReason::NonAudio => "muted: data (non-audio)".to_string(),
+        PairReason::NonAudioUnverified => {
+            "muted: data (non-audio, in a block not yet verified)".to_string()
+        }
+        PairReason::NonAudioValidity => "muted: data (validity bits)".to_string(),
+        PairReason::St337 => "muted: ST 337 data".to_string(),
+        PairReason::PartnerCarriesData => format!(
+            "muted: data in subframe {}{}",
+            state.data_sequence.map_or(1, |s| s + 1),
+            if state.subframe_mode {
+                " (subframe mode)"
+            } else {
+                ""
+            }
+        ),
+        PairReason::Fallback(reason) => format!(
+            "playing without channel status: {}",
+            match reason {
+                FallbackReason::NoBlockStart => "no block start seen",
+                FallbackReason::BlocksMisaligned => "every block misaligned",
+                FallbackReason::BlocksIncomplete => "every block cut by lost packets",
+                FallbackReason::CrcFailing => "blocks' CRCC failing",
+                FallbackReason::BlocksUnusable => "no block could be trusted",
+                _ => "no usable block",
+            }
+        ),
+        _ => "muted".to_string(),
+    };
+    if state.unconfirmed_st337 {
+        format!("{words} (an unconfirmed ST 337 match)")
+    } else {
+        words
+    }
+}
+
+/// A subframe sequence's last channel-status block, in words: the
+/// professional meanings (AES3-2 5.5.0, 5.5.4, 5.5.11); a consumer block
+/// (IEC 60958-3) is not interpreted past its audio bit.
+fn block_words(block: Option<&SequenceStatus>) -> String {
+    let Some(block) = block else {
+        return "no block yet".to_string();
+    };
+    let status = &block.status;
+    let kind = if status.non_audio() {
+        "non-audio"
+    } else {
+        "audio"
+    };
+    if !status.professional() {
+        return format!("consumer, {kind}");
+    }
+    let rate = match status.sample_rate() {
+        Some(rate) => format!("{} kHz", rate as f64 / 1000.0),
+        None => "rate not stated".to_string(),
+    };
+    let crc = match block.crc_ok {
+        Some(false) => "CRC failed",
+        _ => "CRC ok",
+    };
+    format!("professional, {kind}, {rate}, {crc}")
+}
+
+/// The line `receive` prints for AES3 signal `pair` (from 0) of an AM824
+/// stream of `channels` subframes when its state or channel status
+/// changes; a fallback is a warning.
+fn pair_line(
+    pair: usize,
+    channels: usize,
+    state: &PairState,
+    first: Option<&SequenceStatus>,
+    second: Option<&SequenceStatus>,
+) -> String {
+    let warning = if matches!(state.reason, PairReason::Fallback(_)) {
+        "warning: "
+    } else {
+        ""
+    };
+    let (a, b) = (2 * pair + 1, 2 * pair + 2);
+    if b > channels {
+        return format!(
+            "{warning}AES3 {} (channel {a}, unpaired): {} | {}",
+            pair + 1,
+            pair_reason_words(state),
+            block_words(first)
+        );
+    }
+    format!(
+        "{warning}AES3 {} (channels {a}-{b}): {} | subframe 1: {}; subframe 2: {}",
+        pair + 1,
+        pair_reason_words(state),
+        block_words(first),
+        block_words(second)
+    )
+}
+
+/// What was said of an AES3 signal: its state, and each subframe's last
+/// block and CRCC result.
+type Shown = (
+    PairState,
+    [Option<(paradiso::am824::ChannelStatus, Option<bool>)>; 2],
+);
+
+/// What `receive` last said of each AES3 signal of an AM824 stream, to
+/// say it again only when it changes.
+struct Am824Display {
+    reader: paradiso::am824::StatusReader,
+    shown: Vec<Option<Shown>>,
+}
+
+impl Am824Display {
+    fn new(reader: paradiso::am824::StatusReader) -> Self {
+        let pairs = reader.pairs();
+        Am824Display {
+            reader,
+            shown: vec![None; pairs],
+        }
+    }
+
+    /// The lines for the signals whose state or channel status changed
+    /// since last asked. A retired reader (the session ended) says
+    /// nothing more.
+    fn changes(&mut self) -> Vec<String> {
+        let mut lines = Vec::new();
+        if self.reader.is_retired() {
+            return lines;
+        }
+        let channels = self.reader.sequences();
+        for pair in 0..self.reader.pairs() {
+            let mut state = self.reader.pair(pair);
+            let blocks = [2 * pair, 2 * pair + 1]
+                .map(|k| (k < channels).then(|| self.reader.read(k)).flatten());
+            let key = blocks.map(|b| b.map(|b| (b.status, b.crc_ok)));
+            // The frame it changed at is not shown, so not compared.
+            state.changed_at = 0;
+            if self.shown[pair] == Some((state, key)) {
+                continue;
+            }
+            self.shown[pair] = Some((state, key));
+            lines.push(pair_line(
+                pair,
+                channels,
+                &state,
+                blocks[0].as_ref(),
+                blocks[1].as_ref(),
+            ));
+        }
+        lines
     }
 }
 
@@ -2945,19 +3342,31 @@ fn send(
                 source,
             }))
         }
-        Source::Card { name, cycle_ms } => {
-            let (cycle_packets, cycle) = card::cycle_for(format.rate, format.frames, cycle_ms);
-            let card = card::start(&name, channels as usize, format.rate, format.frames, cycle)?;
+        Source::Card(ask) => {
+            let (cycle_packets, cycle) = card::cycle_for(format.rate, format.frames, ask.cycle_ms);
+            let (force, said) = ask.plan(format.rate);
+            for line in said {
+                eprintln!("{line}");
+            }
+            let card = card::start(
+                &ask.name,
+                channels as usize,
+                format.rate,
+                format.frames,
+                cycle,
+                force,
+            )?;
             eprintln!("Programs can play to {}", card.description);
-            Feeding::Card(CardSource {
+            Feeding::Card(Box::new(CardSource {
                 card,
+                watch: rate_match::Watch::new(format.rate, force.is_some(), local_now_ns()),
                 rate: format.rate,
                 cycle,
                 told: card::GraphRate::Unknown,
                 cycle_packets,
                 cycle_due: 0,
                 peak: 0.0,
-            })
+            }))
         }
     };
 
@@ -2976,7 +3385,7 @@ fn send(
         let source: &mut dyn PacketSource = match &mut feeding {
             Feeding::Tone(tone) => tone,
             Feeding::Input(input) => &mut input.source,
-            Feeding::Card(card) => card,
+            Feeding::Card(card) => &mut **card,
         };
         let held_before = session.held();
         let away_before = session.interface_away();
@@ -3101,11 +3510,18 @@ fn send(
                         }
                         source.told = graph;
                     }
+                    let state = rate_match::tick(
+                        &mut source.watch,
+                        local_now_ns(),
+                        source.card.graph_rate(),
+                        source.card.not_driving(),
+                        graph.short(),
+                        || source.card.remake_unforced(),
+                    )?;
                     format!(
-                        " | card: {} packets without audio in time, {} passed over, peak {level}, {}",
+                        " | card: {} packets without audio in time, {} passed over, peak {level}, {state}",
                         source.card.feed.missed(),
                         source.card.feed.skipped(),
-                        graph.short()
                     )
                 }
                 Feeding::Tone(_) => String::new(),
@@ -3887,6 +4303,106 @@ mod tests {
     }
 
     #[test]
+    fn receive_and_send_take_the_rate_flags_with_a_card_only() {
+        let refused = |args: &[&str]| {
+            card_rate_flags_refused(&Cli::try_parse_from([&["paradiso"], args].concat()).unwrap())
+        };
+        let resamples = Some(
+            "this command resamples (its card runs on its own clock); --rate-mismatch is for \
+             the card commands."
+                .to_owned(),
+        );
+        assert_eq!(
+            refused(&["receive", "x", "--play", "--rate-mismatch", "match"]),
+            resamples
+        );
+        assert_eq!(
+            refused(&["receive", "x", "--device", "d", "--force-shared-rate"]),
+            resamples
+        );
+        assert_eq!(
+            refused(&["send", "--input", "--rate-mismatch", "keep"]),
+            resamples
+        );
+        assert_eq!(
+            refused(&["send", "--input-device", "d", "--force-shared-rate"]),
+            resamples
+        );
+        assert_eq!(
+            refused(&["send", "--rate-mismatch", "match"]).as_deref(),
+            Some("--rate-mismatch and --force-shared-rate are for --card.")
+        );
+        assert_eq!(
+            refused(&["receive", "x", "--card", "--force-shared-rate"]).as_deref(),
+            Some("--force-shared-rate is for --rate-mismatch match.")
+        );
+        for args in [
+            &[
+                "receive",
+                "x",
+                "--card",
+                "--rate-mismatch",
+                "match",
+                "--force-shared-rate",
+            ][..],
+            &["send", "--card", "C", "--rate-mismatch", "match"],
+            &["send", "--card", "C", "--rate-mismatch", "keep"],
+            &["receive", "x", "--play"],
+            &["send", "--input"],
+        ] {
+            assert_eq!(refused(args), None, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn card_takes_a_rate_mismatch_and_refuses_to_force_a_shared_graph() {
+        let card = |args: &[&str]| {
+            let cli = Cli::try_parse_from([&["paradiso", "card"], args].concat())?;
+            match cli.command {
+                Command::Card {
+                    rate_mismatch,
+                    force_shared_rate,
+                    ..
+                } => {
+                    Ok::<_, clap::Error>((rate_mismatch.map(RateMismatch::from), force_shared_rate))
+                }
+                _ => unreachable!(),
+            }
+        };
+        assert_eq!(card(&[]).unwrap(), (None, false));
+        assert_eq!(
+            card(&["--rate-mismatch", "match"]).unwrap(),
+            (Some(RateMismatch::Match), false)
+        );
+        assert_eq!(
+            card(&["--rate-mismatch", "keep"]).unwrap(),
+            (Some(RateMismatch::Keep), false)
+        );
+        assert!(card(&["--rate-mismatch", "resample"]).is_err());
+        let cli = Cli::try_parse_from(["paradiso", "card", "--force-shared-rate"]).unwrap();
+        assert_eq!(
+            card_force_shared_rate_refused(&cli),
+            Some("--force-shared-rate: there is no shared graph on this card")
+        );
+        let cli = Cli::try_parse_from(["paradiso", "card"]).unwrap();
+        assert_eq!(card_force_shared_rate_refused(&cli), None);
+        // The help gives the PM's words for keep.
+        let help = <Cli as clap::CommandFactory>::command()
+            .find_subcommand_mut("card")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            flat.contains(
+                "keep: the card keeps its rate. On the bridge a stream at another rate is \
+                 silent, with both rates. On the PipeWire cards PipeWire converts as today"
+            ),
+            "{help}"
+        );
+    }
+
+    #[test]
     fn the_ptp_profile_is_aes67_unless_asked_and_st2059_2_follows_in_domain_127() {
         let parsed = |args: &[&str]| Cli::try_parse_from([&["paradiso"], args].concat());
         let resolve = |args: &[&str]| {
@@ -4459,7 +4975,26 @@ mod tests {
         ] {
             assert_eq!(cli_encoding(name), Some(encoding), "{name}");
         }
-        assert_eq!(cli_encoding("AM824"), None);
+        assert_eq!(cli_encoding("AM824"), Some(Encoding::Am824));
+        assert_eq!(cli_encoding("am824"), Some(Encoding::Am824));
+        // AM824: whole AES3 signals, up to 6 subframes at 48 kHz in 1 ms
+        // (the card paths' rule), 1 ms or 125 µs only.
+        assert_eq!(
+            send_format(48_000, "AM824", 1000, 6).unwrap().encoding,
+            Encoding::Am824
+        );
+        assert!(send_format(48_000, "AM824", 1000, 8)
+            .unwrap_err()
+            .contains("1536 bytes"));
+        assert!(send_format(48_000, "AM824", 1000, 3)
+            .unwrap_err()
+            .contains("odd"));
+        assert!(send_format(48_000, "AM824", 250, 2)
+            .unwrap_err()
+            .contains("125 µs"));
+        assert!(send_format(192_000, "AM824", 1000, 2)
+            .unwrap_err()
+            .contains("192000 Hz"));
         assert_eq!(
             format(48_000, "F32", 1000, 7).unwrap().encoding,
             Encoding::F32
@@ -4473,14 +5008,21 @@ mod tests {
         assert!(refused.contains("1536 bytes"), "{refused}");
         // A card or an input: float up to 7 channels at 48 kHz in 1 ms.
         assert!(send_format(48_000, "F32", 1000, 7).is_ok());
-        for name in ["L20", "F32", "l20", "f32", "x.paradiso-F32"] {
+        for name in [
+            "L20",
+            "F32",
+            "l20",
+            "f32",
+            "x.paradiso-F32",
+            "AM824",
+            "am824",
+        ] {
             let cli = Cli::try_parse_from(["paradiso", "send", "--encoding", name]).unwrap();
             let Command::Send { encoding, .. } = cli.command else {
                 panic!("not send");
             };
             assert_eq!(encoding, name);
         }
-        assert!(Cli::try_parse_from(["paradiso", "send", "--encoding", "AM824"]).is_err());
         assert!(Cli::try_parse_from(["paradiso", "send", "--encoding", "L32"]).is_err());
         // The payload type: 96 to 127, or none (the encoding's own).
         let pt = |args: &[&str]| {
@@ -4536,9 +5078,27 @@ mod tests {
             "{f32}"
         );
         assert!(encoding_note(Encoding::L20).unwrap().contains("not AES67"));
-        assert_eq!(encoding_label(Encoding::L24), "");
-        assert_eq!(encoding_label(Encoding::F32), "  [F32 (Paradiso only)]");
-        assert_eq!(encoding_label(Encoding::L20), "  [L20 (not AES67)]");
+        let labelled = |encoding, channels| {
+            let sdp = format!(
+                "v=0\no=- 1 1 IN IP4 192.0.2.1\ns=S\nc=IN IP4 239.69.0.1\n\
+                 m=audio 5004 RTP/AVP 96\na=rtpmap:96 {}/48000/{channels}\n",
+                Encoding::name(encoding)
+            );
+            encoding_label(&Sdp::parse(&sdp).unwrap().streams().remove(0))
+        };
+        assert_eq!(labelled(Encoding::L24, 2), "");
+        assert_eq!(labelled(Encoding::F32, 2), "  [F32 (Paradiso only)]");
+        assert_eq!(labelled(Encoding::L20, 2), "  [L20 (not AES67)]");
+        assert_eq!(labelled(Encoding::Am824, 6), "  [AM824 3×AES3]");
+        assert_eq!(
+            labelled(Encoding::Am824, 3),
+            "  [AM824 1×AES3 + 1 unpaired subframe]"
+        );
+        let am824 = encoding_note(Encoding::Am824).unwrap();
+        assert!(
+            am824.contains("ST 2110-31 (AES3)") && am824.contains("not AES67"),
+            "{am824}"
+        );
         assert_eq!(float_status(0, 0), "");
         assert_eq!(
             float_status(3, 1),
@@ -4562,6 +5122,85 @@ mod tests {
             line.starts_with("+ \"Float\"")
                 && line.ends_with("from 192.0.2.1  [F32 (Paradiso only)]"),
             "{line}"
+        );
+    }
+
+    /// `receive` for AM824: each AES3 signal's line when it changes (its
+    /// state, and each subframe's channel status), a fallback said as a
+    /// warning, and the counts on the status line.
+    #[test]
+    fn am824_signals_are_shown_as_they_change() {
+        use paradiso::receiver::{Receiver, ReceiverConfig};
+        use paradiso::sender::Packetizer;
+        assert_eq!(am824_status(None), "");
+        let receiver = Receiver::new(ReceiverConfig::new(121, Encoding::Am824, 3, 48_000, 4096));
+        let mut display = Am824Display::new(receiver.status_reader().unwrap());
+        let lines = display.changes();
+        assert_eq!(
+            lines,
+            [
+                "AES3 1 (channels 1-2): muted: waiting for channel status | subframe 1: no \
+                 block yet; subframe 2: no block yet",
+                "AES3 2 (channel 3, unpaired): muted: waiting for channel status | no block yet",
+            ]
+        );
+        assert!(display.changes().is_empty(), "said once");
+        // With every block start (B) cleared, no block is read: after 576
+        // frames the signal plays by fallback, said as a warning.
+        let mut receiver =
+            Receiver::new(ReceiverConfig::new(121, Encoding::Am824, 2, 48_000, 4096));
+        let mut display = Am824Display::new(receiver.status_reader().unwrap());
+        display.changes();
+        let mut packetizer = Packetizer::new(121, Encoding::Am824, 2, 1, 0);
+        let mut packet = Vec::new();
+        for n in 0..20u32 {
+            let _ = packetizer.packet_at(i64::from(n) * 48, n * 48, &[0.0; 96], &mut packet);
+            for word in packet[12..].chunks_mut(4) {
+                word[0] &= !0x20;
+            }
+            receiver
+                .push(&packet, i64::from(n) * 1_000_000, None)
+                .unwrap();
+        }
+        assert_eq!(
+            display.changes(),
+            [
+                "warning: AES3 1 (channels 1-2): playing without channel status: no block start \
+              seen | subframe 1: no block yet; subframe 2: no block yet"
+            ]
+        );
+        // From the packetizer as it is: both subframes' blocks, audio.
+        let mut receiver =
+            Receiver::new(ReceiverConfig::new(121, Encoding::Am824, 2, 96_000, 4096));
+        let mut display = Am824Display::new(receiver.status_reader().unwrap());
+        let status = paradiso::am824::ChannelStatus::professional_pcm(96_000).unwrap();
+        let mut packetizer =
+            Packetizer::new(121, Encoding::Am824, 2, 1, 0).with_channel_status(status);
+        for n in 0..20u32 {
+            let _ = packetizer.packet_at(i64::from(n) * 48, n * 48, &[0.0; 96], &mut packet);
+            receiver
+                .push(&packet, i64::from(n) * 1_000_000, None)
+                .unwrap();
+        }
+        display.changes();
+        assert!(display.changes().is_empty());
+        let counts = receiver.counts();
+        let line = am824_status(counts.am824.as_ref());
+        assert_eq!(
+            line,
+            " | AES3: 0 muted, V 0, P 0, misaligned 0 blocks 0 packets, CRC errors 0"
+        );
+        let reader = receiver.status_reader().unwrap();
+        assert_eq!(
+            pair_line(
+                0,
+                2,
+                &reader.pair(0),
+                reader.read(0).as_ref(),
+                reader.read(1).as_ref()
+            ),
+            "AES3 1 (channels 1-2): playing | subframe 1: professional, audio, 96 kHz, CRC ok; \
+             subframe 2: professional, audio, 96 kHz, CRC ok"
         );
     }
 
@@ -4903,6 +5542,30 @@ mod tests {
     }
 
     #[test]
+    fn receive_retimes_on_a_sync_failure_unless_asked_only_to_report() {
+        let parsed = |args: &[&str]| match Cli::try_parse_from(args).map(|cli| cli.command) {
+            Ok(Command::Receive { sync_failure, .. }) => on_sync_failure(&sync_failure),
+            _ => panic!("not parsed as receive"),
+        };
+        assert_eq!(parsed(&["paradiso", "receive", "x"]), OnSyncFailure::Retime);
+        assert_eq!(
+            parsed(&["paradiso", "receive", "x", "--sync-failure", "report"]),
+            OnSyncFailure::Report
+        );
+        assert_eq!(
+            parsed(&["paradiso", "receive", "x", "--sync-failure", "retime"]),
+            OnSyncFailure::Retime
+        );
+        assert!(
+            Cli::try_parse_from(["paradiso", "receive", "x", "--sync-failure", "off"]).is_err()
+        );
+        assert_eq!(
+            why_words(&Why::SyncFailure { ppm: -50.0 }),
+            "its clock drifted -50.0 ppm from this network's PTP: sync failure"
+        );
+    }
+
+    #[test]
     fn the_card_is_guarded_unless_headroom_is_asked_for() {
         let parsed = |args: &[&str]| match Cli::try_parse_from(args).map(|cli| cli.command) {
             Ok(Command::Receive { card_headroom, .. }) => card_headroom,
@@ -4993,6 +5656,7 @@ mod tests {
             Output::None,
             false,
             false,
+            OnSyncFailure::Retime,
             None,
             false,
         );

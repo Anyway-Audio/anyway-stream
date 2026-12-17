@@ -15,6 +15,9 @@ headers); the build says so plainly when pkg-config finds an older one.
 Batch 1 of the encodings work (L20 and 32-bit float): see
 `paradiso-proto`'s `pcm` for the wire formats.
 
+Batch 2 of the encodings work: SMPTE ST 2110-31 (AM824, AES3), sent and
+received, each AES3 signal muted unless its channel status says PCM.
+
 **Breaking**, `paradiso-card-bridge` (on the sound cards' alpha track):
 `Silence::Rate` gains `card`, the rate the card runs at, and the
 test-support constructor `Silence::rate` takes it.
@@ -115,6 +118,79 @@ it does not. See "Fixed: the 44.1 kHz top octave" below.
   waits for detection of a synchronisation failure, since on its own it
   would silence streams that play correctly during a GNSS loss.
 
+### Added: synchronisation failure detected (AES67 PICS 8.2-6)
+
+- **A stream timed by PTP whose sender's clock is not this network's PTP
+  time is now detected** (AES67-2023 clause 8.2; PICS 8.2-6 asks a
+  receiver that connects on a grandmaster or traceability mismatch to be
+  ready for this). Until now nothing was noticed until the timestamps were
+  a second out and playback held. What is measured: each packet's transit
+  by PTP (arrival on the PTP clock, less its timestamp's PTP time); the
+  smallest of each second; the median of the slopes between seconds 30
+  apart, over a full history of 120 seconds, leaving out slopes across a
+  change of route (a jump of the floor of more than 1 ms, three seconds in
+  a row) and deciding only with at least 60 left. A failure is declared
+  when the median slope is over **10 ppm** and the floor has moved more
+  than **2 ms** since the history began, the same way, three seconds in a
+  row. The history starts again on a PTP step or relock, a loss of lock or
+  a new grandmaster (then nothing is counted for 60 s while the servo
+  settles), a sender restart or a re-anchor; seconds while the lock's
+  jitter is over 1 ms (the `NoisyLock` limit) are left out. At 50 ppm it
+  is found about 122 s after the history began, before the first late
+  audio at a 10 ms allowance (about 200 s); at 11 ppm about 184 s; under
+  10 ppm never. **The thresholds (10 ppm, 2 ms, the 1 ms step band and
+  the 60 s hold) are provisional**, set for a LAN, to be measured on wide
+  area paths (constants in `paradiso::sync_watch`). Tested by simulation
+  (50, 200, 11 and 8 ppm; 3 ms route steps at 60 to 150 s; two steps the
+  same way; relock, loss of lock, a new grandmaster, a noisy lock) and
+  end to end on loopback with a host clock run 200 ppm fast; not on a
+  network with two grandmasters.
+- What happens: `ReceiveEvent::SyncFailure { ppm, retimed }` is said
+  (`Sync failure: the sender's clock runs +x.x ppm from this network's
+  PTP time; ...`) and counted for the session
+  (`ReceiveSession::sync_failures`). By default
+  (`ReceiveOptions::on_sync_failure`, `OnSyncFailure::Retime`) the
+  stream is then timed from its own packets (`Why::SyncFailure { ppm }`)
+  with the stream clock that has followed it beside PTP all along, so
+  there is one discontinuity and no wait for a clock to settle. This is
+  what `paradiso receive` (`--play`, `--wav`, `--card`) and a
+  `paradiso-audio` mixer fed by the session's clock get.
+  `OnSyncFailure::Report` (`receive --sync-failure report`) only says it.
+  It is timed by PTP again only on a changed description from its sender
+  (any field of it: a new version after a grandmaster change, say) or
+  when asked (`ReceiveSession::return_to_ptp`), never because the
+  clocks seem to agree again.
+- `paradiso-card-bridge`: a receive's sync failure is not acted on; the
+  stream stays timed by PTP (`BridgeConfig::retime_on_sync_failure`, off
+  by default), because a receive timed from its packets is silent on the
+  card until the card resamples each feed (stage W7a), so a false alarm
+  would silence a stream that played correctly. The receive session
+  records the failure (its event and count); the bridge does not yet
+  surface it to its host, so a bridge user sees no sign of it. Surfacing
+  it (a bridge event) is left to W7a.
+- The way back by hand, `ReceiveSession::return_to_ptp`, returns false
+  for a stream not retimed for a sync failure; asked, the session still
+  refuses while the stream is held or silent for a protected
+  description, without a PTP lock it trusts, or when the packets do not
+  follow PTP at the offset, and says why
+  (`ReceiveEvent::ReturnToPtpRefused`). The same guards apply to the way
+  back on a changed description.
+- A sound card's automatic link offset follows a retime: a stream
+  retimed from its own packets (for a sync failure, or for any other
+  reason) is played with the allowance of one begun so, 60 ms for the
+  network and told how late packets run (`LinkOffset::follow_timing`,
+  read through `ClockSource::stream_timed`), where before the card kept
+  the 10 ms it began with. Back by PTP, late audio is weighed again; the
+  offset is not lowered. A given (`--link-offset-ms`) or redundant offset is
+  left alone.
+- A PTP service's lock starts the 60 s settling hold too, so a stream
+  received just after a lock is not judged on the servo's settling.
+- Not in this change: the `traceable` rule (a stream naming only
+  traceable time is still accepted whatever the grandmaster followed
+  announces); a second, signal-only trigger for drift under 10 ppm; an
+  operator command in `paradiso receive` for the way back (the library
+  call exists).
+
 ### Changes
 
 - `paradiso send --input` and `--card` take `--rate` and `--packet-time`
@@ -168,6 +244,97 @@ it does not. See "Fixed: the 44.1 kHz top octave" below.
   This is 0.1.0-beta.2's behaviour too (a stream not at 48 kHz was
   silent); the README of 0.1.0-beta.2 said it was resampled, which was
   wrong, and is corrected.
+- `paradiso-card-bridge` (`paradiso card`): a feed's clock is judged
+  before its rate. A feed that is both off the card's clock and at
+  another rate now says the clock reason (what to change first), not the
+  rate. A feed at another rate that met PTP not yet locked used to be
+  silent at once with the rate reason. It now waits for PTP to lock, then
+  is silent with the rate reason.
+- `paradiso-card-bridge`: `BridgeConfig::rate_mismatch` (`RateMismatch`:
+  `Keep`, the default and the behaviour so far, or `Match`), and
+  `MatchRefusal`. Under `Match` the card's rate is chosen once a run, by
+  the first feed the card's clock can carry; a feed whose rate the card
+  will not take is silent with the reason (`Silence::Rate` gains
+  `refused`), told as `Told::MatchRefused` and counted in
+  `BridgeState::match_refusals`.
+- `paradiso-card-bridge`, under `Match`: when the first feed the card's
+  clock can carry is at another rate and no send is running, the bridge
+  stops the card's real-time thread, asks the card for the rate
+  (`CardHost::set_rate`, now also called while the bridge is stopped for
+  this re-rate), and starts again at it: `Told::Matched`,
+  `BridgeState::rerates`, and `Bridge::format` gives the new rate; the
+  resync count carries on, and `--link-offset-ms` is counted again in
+  the new rate's frames. The gap is one settle of the card. A card with a
+  running send (added and not removed) is never moved:
+  `MatchRefusal::Sends`, naming them. A rate the card does not offer
+  (`CardHost::offers`, new, by default only its own rate) is refused at
+  once, `MatchRefusal::NotOffered`, without stopping the real-time
+  thread; a card that offers the rate and then refuses it gives the same.
+  The Mac's card offers 48 kHz only, so on the Mac match always refuses,
+  and never stops its thread for it. Either way the rate is then fixed
+  for the run. The fake card (`test-support`) takes a rate after start
+  only when a test allows it (`FakeCardHandle::allow_rerates`), never
+  while its real-time side runs, and can refuse rates it offers
+  (`FakeCardHandle::refuse_rates`, `rates_asked`); the network in memory
+  can have a PTP service and streams (`FakeNet::serve_ptp`,
+  `FakeNet::with_streams`).
+- `paradiso card`: `--rate-mismatch <keep|match>` (default `keep`), and
+  `rate_mismatch = "keep" | "match"` in the mapping file, for the whole
+  card (the flag replaces the file's). Under `match` a stream that cannot
+  be matched says why, once: `"Stage": silent: the stream runs at 44100
+  Hz; the card at 48000 Hz, and could not be matched: the card does not
+  offer 44100 Hz.` (the Mac's card), or that the card is sending, naming
+  the sends; a card moved says `The card moved from 48000 Hz to 96000 Hz
+  to match "Stage".` `--force-shared-rate` is refused on `card`: there is
+  no shared graph on this card. `Told::MatchRefused` carries the card's
+  rate (`card`).
+- `paradiso-card-bridge`: `MatchRefusal::shared_graph`, `forced_by_user`
+  and `not_taken` are public (they were test-support only), for a host or
+  command that surveys its sound server. `CardHost::offers` says that a
+  host overriding `set_rate` must override it too.
+- `paradiso` (the command), Linux with `pipewire`: the PipeWire survey
+  behind `--rate-mismatch match` (resampler-design §5.2): it binds every
+  node and the `settings` metadata, waits for two round trips, and
+  judges whether anything else uses the graph. Pure rules: a running
+  stream, a running node of no or unknown class, a node whose state never
+  came, and any other node with `node.force-rate` (0 included, in any
+  state) count; Paradiso's own nodes, driver-only nodes and devices
+  running alone do not; the settings' `clock.force-rate` refuses even
+  with `--force-shared-rate`. It writes nothing to PipeWire.
+- `paradiso receive --card` and `send --card`: `--rate-mismatch
+  <keep|match>` (default `keep`: PipeWire converts, as before) and
+  `--force-shared-rate`. Under `match`, when the survey allows, the card
+  is made with `node.force-rate` at the stream's rate (`send`: `--rate`);
+  if PipeWire's graph is not there within 2 s, the card is made again
+  without the force, said and counted (`made again` on the status line,
+  and at the end); a match lost and regained is said; the status line
+  says `matched`, `match lost` or `not driving` (50 cycles in a row on
+  which the card did not drive PipeWire's graph). When it cannot match it
+  says why and PipeWire converts. The survey leaves out this process's
+  own nodes by process id only (another card of the same name counts),
+  and settings it cannot read fail closed. A forced node that has not
+  streamed within 5 s is made again without the force. The card's stream
+  is taken down as disconnect, listener, stream, so the real-time
+  callback never runs on what is freed. `receive --play`, `--device` and `send
+  --input`, `--input-device` refuse both options: `this command resamples
+  (its card runs on its own clock); --rate-mismatch is for the card
+  commands.`; without `--card` they are refused, and
+  `--force-shared-rate` needs `match`. Not yet run on a bench; see
+  `docs/linux-sound-card.md`.
+- `paradiso-card-bridge`: what a host whose card sits in a shared sound
+  server needs under match (resampler-design §4.2, §5.3 to §5.5), with no
+  such host yet: `CardHost::may_move` (the server surveyed again at each
+  re-rate; its refusal, `SharedGraph` or `ForcedByUser`, keeps the rate
+  with the real-time thread running), `CardHost::remakes` (shown as
+  `BridgeState::remakes`; `Told::Matched::remade` when the move made the
+  card again, said as `Programs using the card were disconnected.`), and
+  `CardHost::news` with `CardNews` (`NotTaken`, `MatchLost`,
+  `MatchRegained`, `NotDriving`), told as `Told::GraphStayed`,
+  `Told::MatchLost`, `Told::MatchRegained` and `Told::NotDriving`
+  (counted as `BridgeState::not_driving`). The
+  fake card can make itself again on a move, have a program connected,
+  and tell news (`FakeCardHandle::remake_on_rerate`, `connect_program`,
+  `surveys`, `tell`, `remakes`).
 - `paradiso`: `CaptureSource::for_stream` reads a card into a stream at
   any rate and packet a stream is sent in (`new` stays 48 kHz, 1 ms).
 - `paradiso-audio`: `Input::open_at_rate`, and `choose_input_config` with
@@ -326,6 +493,33 @@ it does not. See "Fixed: the 44.1 kHz top octave" below.
   streams record 24-bit PCM as before.
 - `paradiso-cli`: `paradiso card` labels an F32 or L20 stream on its
   "Receiving ... onto inputs" line, as `discover` does.
+
+- `paradiso-proto` (additions only): `pcm::Encoding::Am824` (`AM824`,
+  SMPTE ST 2110-31; 4 bytes a subframe, payload type 121 by default, not
+  AES67; `pcm` neither decodes nor encodes it), `am824::Subframe` (the
+  word layout of ST 2110-31 5.4, no meanings), and SDP `a=ptime` for AM824
+  as ST 2110-31 Table 1 writes it. Behaviour: `Encoding::from_name("AM824")`
+  is now `Some`, so `Sdp::streams()` returns AM824 sections that were
+  left out before (dropped at beta.2); `pcm::decode_f32` and `encode_f32` give 0
+  samples for it.
+- `paradiso` (additions): `paradiso::am824`: `ChannelStatus` (AES3-2
+  channel status, with `crcc` and `parity_ok`), `Am824Writer`,
+  `Am824Reader` (fail-closed muting per AES3 signal: channel status,
+  validity and ST 337 preambles), `Am824Counts`, `StatusBoard`,
+  `StatusReader`, `PairState`, `PairReason`, `FallbackReason` and
+  `SequenceStatus`. `ReceiveCounts::am824` (its publication grows from
+  20 to 32 words), `Receiver::status_reader` and
+  `ReceiveSession::status_reader` (retired when the session ends or
+  stops), `Packetizer::packet_at` and `Packetizer::with_channel_status`.
+  `SendSession` sends AM824 at 44.1, 48 or 96 kHz, in 1 ms or 125 µs
+  packets, with an even channel count; anything else is a
+  `SendError::Format`.
+- `paradiso-cli`: `send --encoding AM824` (either case; payload type 121
+  unless `--payload-type` is given), `discover` labels `[AM824 n×AES3]`,
+  and `receive` shows each AES3 signal's state and channel status as they
+  change, a fallback as a warning, and the AES3 counts on its status
+  line.
+- Fuzzing: `am824_reader` and `receiver` targets.
 
 - `paradiso` (additions; the library is not frozen): receiving one stream
   sent on two to four legs (SMPTE ST 2022-7), in the library only; the

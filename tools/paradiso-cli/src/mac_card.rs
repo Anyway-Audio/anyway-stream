@@ -23,12 +23,12 @@ use paradiso::ptp_service::PtpOptions;
 use paradiso_card::{AttachError, DEFAULT_INPUT_LEAD};
 
 use crate::card_report::{
-    chosen_feed, clocking, noisy_sends_note, stopped_words, told_words, Named, Streams,
+    chosen_feed, clocking, noisy_sends_note, stopped_words, told_line, Named, Streams,
 };
 use crate::mapping::{self, Mapping, ReceiveMap, SendMap};
 use paradiso_card_bridge::{
     BridgeConfig, BridgeError, Capacity, CardClock, ClockPolicy, Event, FeedSpec, MacBridge,
-    SendId, SendSpec, Told,
+    RateMismatch, SendId, SendSpec, Told,
 };
 
 /// What the command was given.
@@ -45,6 +45,8 @@ pub struct CardArgs {
     pub seconds: Option<u64>,
     /// Let samples beyond full scale through to the card's inputs.
     pub card_headroom: bool,
+    /// `--rate-mismatch`, if given (else the mapping file's, else keep).
+    pub rate_mismatch: Option<RateMismatch>,
 }
 
 /// What to say about a PTP service that could not start (`error`, from
@@ -221,6 +223,7 @@ pub fn run(
     config.link_offset_ms = args.link_offset_ms;
     config.hold_delay = args.hold_delay;
     config.card_headroom = args.card_headroom;
+    config.rate_mismatch = mapping.rate_mismatch_with(args.rate_mismatch);
     config.lock_wait_secs = clocked.lock_wait_secs;
     config.stream_timed_receives = clocked.stream_timed_receives;
     // Said once, after the first look that found no lock; Ctrl-C gives the
@@ -374,7 +377,9 @@ fn say_events(bridge: &MacBridge, streams: &Streams, said: &mut HashSet<SendId>)
             }
             _ => {}
         }
-        eprintln!("{}", told_words(&told));
+        if let Some(line) = told_line(&told) {
+            eprintln!("{line}");
+        }
     }
     None
 }
@@ -465,6 +470,7 @@ mod tests {
             link_offset_ms: None,
             seconds: None,
             card_headroom: false,
+            rate_mismatch: None,
         };
         let mapping = |send: &str| {
             format!(
@@ -499,6 +505,7 @@ mod tests {
             link_offset_ms: Some(ms),
             seconds: None,
             card_headroom: false,
+            rate_mismatch: None,
         };
         for ms in [500.5, 1000.0, -1.0, f64::NAN] {
             let refused = checked_mapping(None, &args(ms)).unwrap_err();

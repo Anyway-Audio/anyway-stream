@@ -4,7 +4,8 @@
 for every parser of network input. A workspace of its own, not published;
 it uses only the public API of `paradiso-proto` and `paradiso-dns`, which
 hold every parser (nothing in `paradiso` parses bytes from a socket
-except by calling them).
+except by calling them), and of `paradiso` for what interprets them
+statefully (the AM824 reader and the receiver).
 
 ## Run
 
@@ -37,6 +38,8 @@ the two values must be equal.
 | `rtsp` | `rtsp::Response::parse` | none (no writer) |
 | `dns_wire` | `dns::Message::parse_counting_skipped` (paradiso-dns `wire`) | `Message::write` |
 | `dns_message` | `paradiso_dns::Message::parse` | `Message::write` |
+| `am824_reader` | `paradiso::am824::Am824Reader::read`, with resets, at any timestamps | none; counters never go down, samples are finite PCM, nothing allocates |
+| `receiver` | `paradiso::receiver::Receiver::push` of AM824 and F32 packets, any sequence numbers, timestamps and SSRCs, with a `StatusReader` read between them | none; the ring holds finite samples (F32 never subnormal, AM824 in -1.0..1.0), the packet count never goes down |
 
 ## Seeds
 

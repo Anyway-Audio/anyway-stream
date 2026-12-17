@@ -24,7 +24,7 @@
 //! no socket of the machine has joined fails (WSAENETUNREACH; see
 //! send_session's a_session_sends_on_loopback_to_a_heard_and_an_unheard_group).
 //!
-//! L20 and F32 streams are proved the same way, with a
+//! L20, F32 and AM824 streams are proved the same way, with a
 //! [`SendCountsReader`] polling the counts from another thread all along:
 //! the send loop's publication of them allocates nothing either. (The
 //! count is per thread: the send loop's thread is the one measured; the
@@ -236,8 +236,12 @@ impl PacketSource for Spoiled {
 }
 
 #[test]
-fn sending_l20_and_f32_allocates_nothing_with_a_counts_reader_polling() {
-    for (encoding, group) in [(Encoding::L20, 80), (Encoding::F32, 81)] {
+fn sending_l20_f32_and_am824_allocates_nothing_with_a_counts_reader_polling() {
+    for (encoding, group) in [
+        (Encoding::L20, 80),
+        (Encoding::F32, 81),
+        (Encoding::Am824, 82),
+    ] {
         let mut config = SendConfig::new("no alloc encodings", 2);
         config.destination = Some(Ipv4Addr::new(239, 69, 250, group));
         config.encoding = encoding;
@@ -256,7 +260,8 @@ fn sending_l20_and_f32_allocates_nothing_with_a_counts_reader_polling() {
             session.send_next(&mut source);
         }
         // Spoiled samples per packet: two in F32 (one of each kind), none
-        // in L20 (a NaN encodes as 0, a subnormal as 0, uncounted).
+        // in L20 or AM824 (a NaN encodes as 0, a subnormal as 0,
+        // uncounted).
         let per_packet = u64::from(encoding == Encoding::F32);
 
         // A reader polling on its own thread all along, and readers made

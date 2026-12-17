@@ -9,7 +9,7 @@
 use std::fmt;
 
 use crate::line::{CardIo, Reattach};
-use crate::rules::CARD_RATE;
+use crate::rules::{MatchRefusal, CARD_RATE};
 use crate::state::BridgeError;
 
 /// A system's sound card, as the bridge's threads that are not real time use it.
@@ -74,13 +74,21 @@ pub trait CardHost: Sized + Send + 'static {
         CARD_RATE
     }
     /// Asks the card to run at `rate` Hz (one of the rates a stream is
-    /// sent at), before start only: the bridge asks it, on the host's
+    /// sent at). Called before start: the bridge asks it, on the host's
     /// thread, when [`BridgeConfig::rate`](crate::BridgeConfig::rate) is
     /// not [`CardHost::rate`], and does not start if it is refused (the
-    /// bridge converts no rate). It returns when the card runs at `rate`
-    /// (from then on [`CardHost::rate`] gives it, and the real-time side's
-    /// frames count at it), or with why not. By default only the rate the
-    /// card has is taken ([`CardError::Refused`] otherwise).
+    /// bridge converts no rate). `set_rate` is also called while the
+    /// bridge is stopped for a re-rate: under
+    /// [`RateMismatch::Match`](crate::RateMismatch::Match), on the
+    /// bridge's main thread, with the real-time thread stopped (nothing
+    /// reads or writes the real-time side meanwhile) and no send running;
+    /// the real-time side, handed over at start, is run again afterwards,
+    /// and a refusal keeps the card at its rate
+    /// ([`MatchRefusal::NotOffered`](crate::MatchRefusal::NotOffered)).
+    /// It returns when the card runs at `rate` (from then on
+    /// [`CardHost::rate`] gives it, and the real-time side's frames count
+    /// at it), or with why not. By default only the rate the card has is
+    /// taken ([`CardError::Refused`] otherwise).
     fn set_rate(&mut self, rate: u32) -> Result<(), CardError> {
         match rate == self.rate() {
             true => Ok(()),
@@ -89,6 +97,57 @@ pub trait CardHost: Sized + Send + 'static {
                 self.rate()
             ))),
         }
+    }
+
+    /// Whether the card offers `rate` Hz: asked, under
+    /// [`RateMismatch::Match`](crate::RateMismatch::Match), before the
+    /// bridge stops its real-time thread to ask [`CardHost::set_rate`]. A
+    /// rate it does not offer is refused
+    /// ([`MatchRefusal::NotOffered`](crate::MatchRefusal::NotOffered))
+    /// with the real-time thread left running. Saying yes is not a
+    /// promise: `set_rate` may still refuse. By default only the rate the
+    /// card has, as `set_rate`'s default takes. A host that overrides
+    /// `set_rate` must override `offers` too, with the rates its card
+    /// really takes: by default match never moves it.
+    fn offers(&self, rate: u32) -> bool {
+        rate == self.rate()
+    }
+    /// Whether the card's sound server lets the card move to `rate` now:
+    /// asked under [`RateMismatch::Match`](crate::RateMismatch::Match)
+    /// once [`CardHost::offers`] said yes, before the bridge stops its
+    /// real-time thread. A host whose card shares a graph with other
+    /// programs (a PipeWire node) surveys it here, at each re-rate
+    /// (resampler-design §4.2, §5.2), and refuses with why
+    /// ([`MatchRefusal::shared_graph`], [`MatchRefusal::forced_by_user`]):
+    /// the card keeps its rate, the real-time thread left running. Must
+    /// not take long: the bridge's passes wait. By default yes.
+    fn may_move(&mut self, rate: u32) -> Result<(), MatchRefusal> {
+        let _ = rate;
+        Ok(())
+    }
+    /// Times the host made its card again since it was owned: to move it
+    /// ([`CardHost::set_rate`] on a host whose card is made again at
+    /// another rate, which disconnects the programs using it), or after a
+    /// move its sound server did not take ([`CardNews::NotTaken`]). Read
+    /// by the bridge once a pass after start, into
+    /// [`BridgeState::remakes`](crate::BridgeState::remakes); a count
+    /// higher after `set_rate` than before says the move made the card
+    /// again ([`Told::Matched`](crate::Told::Matched)`::remade`). By
+    /// default 0.
+    fn remakes(&self) -> u64 {
+        0
+    }
+    /// What the card's sound server did since this was last asked, one
+    /// piece at a time, oldest first: asked by the bridge's main thread
+    /// after start, once a pass and up to a few times in it, so it must
+    /// return at once. Each is told
+    /// ([`Told::GraphStayed`](crate::Told::GraphStayed),
+    /// [`Told::MatchLost`](crate::Told::MatchLost),
+    /// [`Told::MatchRegained`](crate::Told::MatchRegained),
+    /// [`Told::NotDriving`](crate::Told::NotDriving)); the bridge runs on.
+    /// By default nothing.
+    fn news(&mut self) -> Option<CardNews> {
+        None
     }
     /// Called by the bridge between its calls and during its waits before
     /// start (every 100 ms today), for cards whose claim can go stale. Once
@@ -113,6 +172,36 @@ pub trait CardHost: Sized + Send + 'static {
     fn trouble(&mut self) -> Option<CardError> {
         None
     }
+}
+
+/// What a card's sound server did, as the host saw it
+/// ([`CardHost::news`]): for a card in a graph shared with other programs
+/// (a PipeWire node), whose rate the server, not the card, chooses
+/// (resampler-design §5.3 to §5.5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CardNews {
+    /// After a move, the server's graph did not come to the card's rate
+    /// within the host's probe and stays at `graph` Hz: the host made the
+    /// card again at its new rate without forcing the graph (counted in
+    /// [`CardHost::remakes`]), and the server converts between them.
+    NotTaken {
+        /// The graph's rate, in Hz.
+        graph: u32,
+    },
+    /// After the graph came to the card's rate, something moved it to
+    /// `graph` Hz (another program's force, or the user's): the server
+    /// converts. The card keeps its rate.
+    MatchLost {
+        /// The graph's rate now, in Hz.
+        graph: u32,
+    },
+    /// The graph is back at the card's rate.
+    MatchRegained,
+    /// The card has not driven its graph for a run of cycles: another
+    /// device's clock times it, and its drift against the network shows
+    /// as dropped and padded blocks.
+    NotDriving,
 }
 
 /// Why [`CardHost::own`] could not take the card.
