@@ -510,11 +510,14 @@ the repository.
 - [x] Hostile owner: `fuzz --seconds 1800` with a capture stream running:
       `RESULT PASS`, no bug check, no Verifier stop.
 - [ ] DPC time at 64 channels: `Inputs` = `Outputs` = 64, `loop` and
-      `rate --exclusive 64` running, QUERY's longest tick after a device
-      restart. Measured for capture only, at the 100 µs guideline: render
-      could not be opened at 64 channels (item 11), and WPR's DPC events do
-      not show the stream timer's callback as a routine of its own, so the
-      tick is measured by the driver.
+      `roundtrip --exclusive 64` (render and capture) running, QUERY after
+      a fresh start. Since fix round 1 the timer callback only wakes the
+      copy thread and QUERY reports the callback's longest time, how many
+      callbacks ran and how many took over 100 µs, all the driver's own QPC
+      measure: WPR's DPC events do not show the high-resolution timer
+      callbacks, so WPR cannot isolate them. In the VM a small share of
+      callbacks still exceed 100 µs (not explained; see the private gate
+      figures); open until measured on real hardware.
 - [x] Channel change: `loop` running, change `Inputs`/`Outputs`, `pnputil
       /restart-device`: the owner logs the attachment ended (device
       removed) and attaches again with the new counts.
@@ -727,9 +730,12 @@ below with what gate 1 did not show.
     neither `pnputil /restart-device`, restarting the audio services nor
     re-creating the endpoint devices was enough. With the device format
     written as 64-channel float and a reboot, 64-channel exclusive render
-    and capture both open and a 64-channel exclusive round trip is
-    sample-exact (so the stage 2 render failure is not seen any more; which
-    of the two steps cured it was not separated). Shared mode at 64
+    and capture both opened and a 64-channel exclusive round trip was
+    sample-exact (so the stage 2 render failure is not a driver limit).
+    That did not reproduce later from a fresh 2-channel start (channel
+    change, format written, two reboots, endpoint re-creation: still
+    0x80070032), so the condition that makes exclusive mode work after a
+    channel change is not known. Shared mode at 64
     channels then reports a 64-channel mix format, but `Initialize` fails
     with `E_INVALIDARG` (0x80070057); not explained. (f) WPR DPC events (kernel `DPC` keyword)
     did not show the stream timer's callback as a routine of its own (stage 2); since
