@@ -762,6 +762,9 @@ fn start_ptp(interface: Ipv4Addr, options: PtpOptions) -> std::io::Result<PtpSer
     if let Some(warning) = ptp.dscp_warning() {
         eprintln!("PTP: {warning}");
     }
+    if let Some(warning) = ptp.on_link_warning() {
+        eprintln!("PTP: {warning}");
+    }
     Ok(ptp)
 }
 
@@ -1419,7 +1422,7 @@ fn quality_line(quality: GrandmasterQuality) -> String {
 /// started, when any: the counts in [`ClockStatus`] that the bounds keep.
 fn ptp_counted_line(status: &ClockStatus) -> Option<String> {
     let counts = [
-        (status.syncs_refused, "Syncs dropped (over 256 a second)"),
+        (status.syncs_refused, "Syncs dropped (over 512 a second)"),
         (status.duplicate_syncs, "duplicate Syncs"),
         (status.delay_resps_refused, "Delay_Resps refused"),
         (

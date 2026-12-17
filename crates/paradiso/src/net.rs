@@ -1717,6 +1717,36 @@ mod stamps {
     /// A stamp older than this, or from the future, is not believed.
     const MAX_AGE_NS: i64 = 1_000_000_000;
 
+    /// The destination address and interface index (when above 0) an
+    /// `IP_PKTINFO` control message carries; `None` for any other control
+    /// message, or one whose length does not hold a whole `in_pktinfo`
+    /// (security review 2 part 3, F-31; the kernel writes these, so this
+    /// is hardening).
+    ///
+    /// # Safety
+    /// `header` must point at a control message header within a control
+    /// buffer, as `CMSG_FIRSTHDR` and `CMSG_NXTHDR` give it.
+    pub(super) unsafe fn pktinfo(header: *const libc::cmsghdr) -> Option<(Ipv4Addr, Option<u32>)> {
+        let (level, kind) = ((*header).cmsg_level, (*header).cmsg_type);
+        if level != libc::IPPROTO_IP || kind != libc::IP_PKTINFO {
+            return None;
+        }
+        let whole = libc::CMSG_LEN(std::mem::size_of::<libc::in_pktinfo>() as _) as usize;
+        // usize on Linux, a socklen_t on macOS.
+        #[allow(clippy::unnecessary_cast)]
+        let stated = (*header).cmsg_len as usize;
+        if stated < whole {
+            return None;
+        }
+        let info = std::ptr::read_unaligned(libc::CMSG_DATA(header) as *const libc::in_pktinfo);
+        // c_int on Linux, c_uint on macOS.
+        let index = info.ipi_ifindex as i64;
+        Some((
+            Ipv4Addr::from(u32::from_be(info.ipi_addr.s_addr)),
+            u32::try_from(index).ok().filter(|&i| i > 0),
+        ))
+    }
+
     #[cfg(target_os = "macos")]
     mod platform {
         use crate::net::ClockReading;
@@ -1977,12 +2007,9 @@ mod stamps {
             while !header.is_null() {
                 let (level, kind) = ((*header).cmsg_level, (*header).cmsg_type);
                 let data = libc::CMSG_DATA(header);
-                if level == libc::IPPROTO_IP && kind == libc::IP_PKTINFO {
-                    let info = std::ptr::read_unaligned(data as *const libc::in_pktinfo);
-                    destination = Some(Ipv4Addr::from(u32::from_be(info.ipi_addr.s_addr)));
-                    // c_int on Linux, c_uint on macOS.
-                    let index = info.ipi_ifindex as i64;
-                    interface = u32::try_from(index).ok().filter(|&i| i > 0);
+                if let Some((to, on)) = pktinfo(header) {
+                    destination = Some(to);
+                    interface = on;
                 }
                 stamp = stamp.or(platform::decode(level, kind, data, &reading));
                 header = libc::CMSG_NXTHDR(&message, header);
@@ -2062,6 +2089,38 @@ mod stamps {
 
 #[cfg(test)]
 mod tests {
+
+    /// F-31: an `IP_PKTINFO` control message whose stated length is too
+    /// short for an `in_pktinfo` is not read past.
+    #[cfg(unix)]
+    #[test]
+    fn a_pktinfo_control_message_too_short_for_its_payload_is_not_read() {
+        let mut control = [0u64; 16];
+        // SAFETY: an all-zero msghdr is valid; it only points at `control`.
+        let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
+        message.msg_control = control.as_mut_ptr() as *mut libc::c_void;
+        message.msg_controllen = std::mem::size_of_val(&control) as _;
+        // SAFETY: the header and its payload lie within `control` (128
+        // bytes), which outlives every use; each is written before read.
+        unsafe {
+            let header = libc::CMSG_FIRSTHDR(&message);
+            assert!(!header.is_null());
+            (*header).cmsg_level = libc::IPPROTO_IP;
+            (*header).cmsg_type = libc::IP_PKTINFO;
+            let mut info: libc::in_pktinfo = std::mem::zeroed();
+            info.ipi_ifindex = 7;
+            info.ipi_addr.s_addr = u32::from(Ipv4Addr::new(224, 0, 1, 129)).to_be();
+            std::ptr::write_unaligned(libc::CMSG_DATA(header) as *mut libc::in_pktinfo, info);
+            let whole = std::mem::size_of::<libc::in_pktinfo>();
+            (*header).cmsg_len = libc::CMSG_LEN(whole as _) as _;
+            assert_eq!(
+                stamps::pktinfo(header),
+                Some((Ipv4Addr::new(224, 0, 1, 129), Some(7)))
+            );
+            (*header).cmsg_len = libc::CMSG_LEN(4) as _;
+            assert_eq!(stamps::pktinfo(header), None);
+        }
+    }
     #[test]
     fn a_refused_dscp_marking_is_reported_not_swallowed() {
         let refused = |_: u32| Err(io::Error::from(io::ErrorKind::PermissionDenied));
