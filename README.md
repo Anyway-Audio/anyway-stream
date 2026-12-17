@@ -132,6 +132,11 @@ legs (SMPTE ST 2022-7): `SendConfig::secondary` with
 `--secondary-interface`, `--secondary-dest` and `--secondary-port`. A
 stream sent once is sent as before. See "Sending on two networks" below.
 
+Not yet released (`paradiso` and the command): an ST 2059-2 follower
+profile (`--ptp-profile st2059-2`, `PtpProfile`), follow only and tried
+on loopback only; and the PTP election now weighs two Announces naming
+one grandmaster by topology alone, as IEEE 1588-2019 9.3.4 asks.
+
 What changed in 0.1.0-beta.1 (`paradiso-proto` and `paradiso-dns` are
 released with it, as 0.1.0-beta.1; crate by crate in
 [CHANGELOG.md](CHANGELOG.md)):
@@ -787,6 +792,24 @@ Since 0.1.0-alpha.5, `ptp`, `receive` and `send` serve PTP as a clock of
 last resort on a wired link when no master is heard, unless given
 `--no-serve`; 0.1.0-alpha.4 served only with `--grandmaster`.
 
+Under an SMPTE ST 2059-2 grandmaster, `--ptp-profile st2059-2` (for
+`ptp`, `receive` and `send`; the default is `aes67`) follows by that
+profile: domain 127 unless `--domain` says otherwise (0 to 127 only), a
+master qualified by two Announces within four of its intervals before it
+is followed, and dropped three to four of its stated Announce intervals
+after its last Announce (three, and a random part of up to one, as IEEE
+1588-2019 9.2.6.12 asks; log -3 to +1 taken as stated, no 6 s floor). It only
+follows: `--grandmaster` is refused, and it never serves when alone.
+Delay_Req goes, on average, no faster than the master allows and at most
+8 a second, as under AES67. Its limits: tried only in simulation and on loopback
+against this program's own clock; no ST 2059-2 grandmaster has been
+tried, and the profile's management messages and its synchronization
+metadata TLV are not read.
+
+```
+target/release/paradiso ptp --ptp-profile st2059-2     # follow an ST 2059-2 grandmaster in domain 127
+```
+
 ```
 cargo build --release
 target/release/paradiso discover                      # streams announced over SAP or listed by RAVENNA devices
@@ -1265,6 +1288,15 @@ What Paradiso bounds:
   capped at 64 MiB; every table the network fills is bounded.
 - Names from the network are escaped before they are printed.
 - A master that announces but sends no Sync is dropped and barred.
+- PTP is heard only from the interface it runs on (Linux and macOS; not
+  checked on Windows), and with `--ptp-on-link-only` only from that
+  interface's subnets or link-local addresses; at most 256 new Syncs
+  and 256 exact copies a second from the master are processed; a path delay is bounded, and
+  a large change of it is said and relocked on; a grandmaster change is
+  taken at most once in 10 s; Delay_Reqs are answered at a bounded rate.
+  PTP is unauthenticated: a host on the network that sends Syncs under
+  the grandmaster's identity can pull the time given. Paradiso does not
+  prevent this; it says when the master looks contested.
 - PTP serving is refused on Wi-Fi and on a link not known to be wired.
   Otherwise it serves only as a clock of last resort (priority 255/255)
   unless asked. Known gap: on macOS an Android phone tethering over USB

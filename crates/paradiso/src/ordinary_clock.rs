@@ -26,11 +26,12 @@
 //! return, and report departures with [`OrdinaryClock::sent`].
 
 use std::collections::VecDeque;
+use std::net::Ipv4Addr;
 
 use paradiso_proto::ptp::{self, Announce, ClockIdentity, Header, Message, PortIdentity};
 
 use crate::clock::ClockModel;
-use crate::follower::{Follower, LockState, ServeGuard, Status, ANNOUNCE_INTERVAL_NS};
+use crate::follower::{Follower, LockState, PtpProfile, ServeGuard, Status, ANNOUNCE_INTERVAL_NS};
 
 /// The AES67 media profile's default announce interval, 2 s (log 1;
 /// AES67-2018 Annex A, TO VERIFY). A real master may announce this slowly.
@@ -51,6 +52,135 @@ const SYNC_INTERVAL_NS: i64 = 125_000_000;
 const SYNC_LOG_INTERVAL: i8 = -3;
 /// Followers may measure delay once a second.
 const DELAY_LOG_INTERVAL: i8 = 0;
+
+/// Delay_Reqs answered while serving, for each requester (port identity):
+/// 128 a second, ST 2059-2's fastest (logMinDelayReqInterval -7; AES67's
+/// is slower), with 32 more at once, so that a follower asking at either
+/// profile's fastest is always answered.
+const DELAY_REQ_RATE: i64 = 128;
+const DELAY_REQ_BURST: i64 = 32;
+/// And in all: 1024 a second and 256 at once (eight followers at the
+/// fastest, or a thousand at AES67's once a second).
+const DELAY_REQ_RATE_ALL: i64 = 1024;
+const DELAY_REQ_BURST_ALL: i64 = 256;
+/// Requesters whose rate is kept; past this, the one heard longest ago
+/// gives way (its next request starts afresh, within the total).
+const DELAY_REQ_REQUESTERS: usize = 64;
+/// And for each address requests come from, when known: 256 a second and
+/// 64 at once (two followers at the fastest on one host), so that a host
+/// giving a new port identity at each request takes at most this of the
+/// total. The rates of 64 addresses are kept, as for requesters.
+const DELAY_REQ_RATE_SOURCE: i64 = 256;
+const DELAY_REQ_BURST_SOURCE: i64 = 64;
+
+/// A token bucket: up to `burst` at once, `rate` a second after.
+#[derive(Debug, Clone, Copy)]
+struct Bucket {
+    /// Tokens, in billionths of one (one token is 1e9).
+    tokens: i128,
+    at_ns: i64,
+}
+
+impl Bucket {
+    fn full(burst: i64, at_ns: i64) -> Self {
+        Bucket {
+            tokens: i128::from(burst) * 1_000_000_000,
+            at_ns,
+        }
+    }
+
+    /// Refills to `now_ns`; whether one token was there to take (not
+    /// taken).
+    fn ready(&mut self, rate: i64, burst: i64, now_ns: i64) -> bool {
+        let gap = i128::from(now_ns.saturating_sub(self.at_ns).max(0));
+        self.tokens = (self.tokens + gap * i128::from(rate)).min(i128::from(burst) * 1_000_000_000);
+        self.at_ns = self.at_ns.max(now_ns);
+        self.tokens >= 1_000_000_000
+    }
+
+    fn take(&mut self) {
+        self.tokens -= 1_000_000_000;
+    }
+}
+
+/// The rate Delay_Reqs are answered at while serving.
+#[derive(Debug, Clone, Default)]
+struct DelayReqLimit {
+    all: Option<Bucket>,
+    requesters: Vec<(PortIdentity, Bucket)>,
+    sources: Vec<(Ipv4Addr, Bucket)>,
+    refused: u64,
+}
+
+/// The bucket of `key` in `table`, made full if new, the one used longest
+/// ago giving way when the table holds `most`.
+fn bucket_of<K: PartialEq>(
+    table: &mut Vec<(K, Bucket)>,
+    key: K,
+    burst: i64,
+    most: usize,
+    now_ns: i64,
+) -> usize {
+    if let Some(index) = table.iter().position(|(k, _)| *k == key) {
+        return index;
+    }
+    if table.len() >= most {
+        let oldest = (0..table.len())
+            .min_by_key(|&i| table[i].1.at_ns)
+            .unwrap_or(0);
+        table.swap_remove(oldest);
+    }
+    table.push((key, Bucket::full(burst, now_ns)));
+    table.len() - 1
+}
+
+impl DelayReqLimit {
+    /// Whether to answer a request from `requester` at `now_ns`.
+    fn admit(&mut self, requester: PortIdentity, source: Option<Ipv4Addr>, now_ns: i64) -> bool {
+        // The address first: one over its rate takes nothing from the
+        // requester's or the total's.
+        let source_index = source.map(|address| {
+            bucket_of(
+                &mut self.sources,
+                address,
+                DELAY_REQ_BURST_SOURCE,
+                DELAY_REQ_REQUESTERS,
+                now_ns,
+            )
+        });
+        let source_ready = source_index.is_none_or(|i| {
+            self.sources[i]
+                .1
+                .ready(DELAY_REQ_RATE_SOURCE, DELAY_REQ_BURST_SOURCE, now_ns)
+        });
+        let all = self
+            .all
+            .get_or_insert_with(|| Bucket::full(DELAY_REQ_BURST_ALL, now_ns));
+        let all_ready = all.ready(DELAY_REQ_RATE_ALL, DELAY_REQ_BURST_ALL, now_ns);
+        let index = bucket_of(
+            &mut self.requesters,
+            requester,
+            DELAY_REQ_BURST,
+            DELAY_REQ_REQUESTERS,
+            now_ns,
+        );
+        let own = &mut self.requesters[index].1;
+        let own_ready = own.ready(DELAY_REQ_RATE, DELAY_REQ_BURST, now_ns);
+        if source_ready && all_ready && own_ready {
+            own.take();
+            if let Some(all) = self.all.as_mut() {
+                all.take();
+            }
+            if let Some(i) = source_index {
+                self.sources[i].1.take();
+            }
+            true
+        } else {
+            self.refused += 1;
+            false
+        }
+    }
+}
 
 /// Announce flag: the time is on the PTP timescale (TAI). Second octet of
 /// flagField, bit 3 (1588-2008 Table 20; TO VERIFY).
@@ -208,6 +338,25 @@ pub enum PtpEvent {
         grandmaster: ClockIdentity,
         off_by_ns: i64,
     },
+    /// The path delay to the master followed moved from `from_ns` to
+    /// `to_ns`, by more than the lock bound. The lock is withdrawn with it
+    /// ([`OrdinaryClock::clock`] gives none) and claimed again on the next
+    /// Syncs, joined to the time given before by the usual rule, so the
+    /// time given never moves by it unannounced. Said once for each.
+    PathDelayChanged {
+        grandmaster: ClockIdentity,
+        from_ns: i64,
+        to_ns: i64,
+    },
+    /// Messages came under the port identity of the master followed that
+    /// no single master sends (one sequenceId with two contents, two
+    /// numberings advancing at once, or many numberings begun), so another
+    /// host is likely sending in its name. Detection only: PTP is
+    /// unauthenticated, which is the master's cannot be told, and the
+    /// time given may be pulled by the other (`docs/robustness.md`). Said
+    /// at most once a minute; [`ClockStatus::master_contested`] counts
+    /// each.
+    MasterContested { master: PortIdentity },
     /// The master followed went on announcing itself, but its Syncs (or
     /// the Follow_Ups that give their times) did not come for 8 of its Sync
     /// intervals: its stated one (held to 62.5 ms to 2 s), or the longest
@@ -377,6 +526,13 @@ pub struct ClockConfig {
     /// Only the low four bits are used. Messages received are accepted
     /// whatever their minor version, as long as versionPTP is 2.
     pub ptp_minor_version: u8,
+    /// The profile it follows by ([`PtpProfile::Aes67Media`] by default).
+    /// A profile that is follow-only ([`PtpProfile::follow_only`], as
+    /// ST 2059-2 is here) makes the clock follow only, as if
+    /// [`ClockConfig::master_capable`] were false, and its status says
+    /// [`NotServing::FollowOnly`]; [`crate::ptp_service::PtpService`]
+    /// refuses to be asked to serve under it, rather than not serving.
+    pub profile: PtpProfile,
 }
 
 impl ClockConfig {
@@ -506,6 +662,7 @@ impl ClockConfig {
             utc_offset_valid,
             sequence_seed: 0,
             ptp_minor_version: 0,
+            profile: PtpProfile::Aes67Media,
         }
     }
 
@@ -526,6 +683,7 @@ impl ClockConfig {
             utc_offset_valid: false,
             sequence_seed: 0,
             ptp_minor_version: 0,
+            profile: PtpProfile::Aes67Media,
         }
     }
 
@@ -541,6 +699,7 @@ impl ClockConfig {
             utc_offset_valid: false,
             sequence_seed: 0,
             ptp_minor_version: 0,
+            profile: PtpProfile::Aes67Media,
         }
     }
 
@@ -655,6 +814,17 @@ pub struct ClockStatus {
     /// queued on its sockets from before it, and any that arrived with
     /// it. Counted by `PtpService`; 0 from an [`OrdinaryClock`] itself.
     pub stale_discarded: u64,
+    /// Messages a `PtpService` did not hear because they came in on
+    /// another interface than its own (where the system says which), or,
+    /// with `PtpConfig::on_link_only`, from an address off that
+    /// interface's subnets and not link-local. Counted by
+    /// `PtpService`; 0 from an [`OrdinaryClock`] itself.
+    pub off_link_discarded: u64,
+    /// PTP messages heard without the interface check, because the
+    /// service's interface could not be found by its address when one
+    /// came in on another index (the check fails open). Counted by
+    /// `PtpService`; 0 from an [`OrdinaryClock`] itself.
+    pub arrivals_unchecked: u64,
     /// Masters this clock stopped following because they announced but
     /// their Syncs did not come ([`PtpEvent::NoSync`]); starts at 0.
     pub no_sync: u64,
@@ -669,6 +839,37 @@ pub struct ClockStatus {
     /// for IEEE 1588-2008, 1 for 1588-2019. `None` when not following, or
     /// until a newly followed master's first Announce after it is followed.
     pub master_minor_version: Option<u8>,
+    /// Syncs from the master followed dropped unprocessed since the start:
+    /// beyond 256 new Syncs and 256 exact copies in a second, a bound on
+    /// the work only
+    /// ([`crate::follower::Follower::syncs_refused`]).
+    pub syncs_refused: u64,
+    /// Exact copies of a Sync from the master followed (the same
+    /// sequenceId and content), processed and counted
+    /// ([`crate::follower::Follower::duplicate_syncs`]).
+    pub duplicate_syncs: u64,
+    /// Delay_Resps from the master followed not used: a path delay over
+    /// 10 ms or under -1 ms, or an answer over 1 s after its request
+    /// ([`crate::follower::Follower::delay_resps_refused`]).
+    pub delay_resps_refused: u64,
+    /// Times the master followed was found contested: Syncs under its
+    /// one port identity that no single master sends
+    /// ([`PtpEvent::MasterContested`]).
+    pub master_contested: u64,
+    /// Changes of the path delay beyond the lock bound, each withdrawing
+    /// the lock ([`PtpEvent::PathDelayChanged`], at most one in 10 s): a
+    /// climbing count means a path delay that wanders (some Wi-Fi).
+    pub path_delay_changes: u64,
+    /// What the Announce of the master followed says of its grandmaster's
+    /// time (traceability, timescale, UTC offset, class, accuracy, time
+    /// source); `None` when not following one.
+    pub grandmaster_quality: Option<crate::follower::GrandmasterQuality>,
+    /// Delay_Reqs not answered while serving, as beyond the rate
+    /// answered: 32 at once and 128 a second for each requester (port
+    /// identity), 64 at once and 256 a second for each address they come
+    /// from, 256 at once and 1024 a second in all (`DELAY_REQ_RATE` and those after it,
+    /// in this module).
+    pub delay_reqs_refused: u64,
 }
 
 impl ClockStatus {
@@ -699,6 +900,11 @@ impl ClockStatus {
 
 pub struct OrdinaryClock {
     config: ClockConfig,
+    /// The address of the message being handled, when given
+    /// ([`OrdinaryClock::handle_message_from`]).
+    message_source: Option<Ipv4Addr>,
+    /// The rate Delay_Reqs are answered at while serving.
+    delay_reqs: DelayReqLimit,
     follower: Follower,
     role: Role,
     /// This clock's own time, used when master.
@@ -730,6 +936,8 @@ pub struct OrdinaryClock {
     announces_sent: u64,
     /// See [`ClockStatus::no_sync`].
     no_sync: u64,
+    /// Path delay changes said ([`PtpEvent::PathDelayChanged`]).
+    path_delay_changes: u64,
     /// See [`ClockStatus::lesser_heard`], and when it was heard.
     lesser_heard: Option<(Announce, i64)>,
     /// When Announces with this clock's identity that it did not send
@@ -811,9 +1019,13 @@ impl OrdinaryClock {
     /// it becomes master with nothing to carry on from; normally the system
     /// clock.
     pub fn new(config: ClockConfig, own_time: ClockModel) -> Self {
+        let config = ClockConfig {
+            master_capable: config.master_capable && !config.profile.follow_only(),
+            ..config
+        };
         OrdinaryClock {
             config,
-            follower: Follower::new(config.domain, config.identity),
+            follower: Follower::with_profile(config.domain, config.identity, config.profile),
             role: Role::Listening,
             own_time,
             followed_time: None,
@@ -824,12 +1036,15 @@ impl OrdinaryClock {
             resumes: 0,
             step_on_lock: false,
             rejoining: false,
+            delay_reqs: DelayReqLimit::default(),
+            message_source: None,
             seen_master: None,
             events: VecDeque::new(),
             event_sequence: 0,
             announced: VecDeque::new(),
             announces_sent: 0,
             no_sync: 0,
+            path_delay_changes: 0,
             lesser_heard: None,
             twin_heard: VecDeque::new(),
             clash: false,
@@ -944,6 +1159,22 @@ impl OrdinaryClock {
             .map(|bytes| with_minor_version(bytes, self.config.ptp_minor_version))
     }
 
+    /// As [`OrdinaryClock::handle_message`], with the address the message
+    /// came from when known: Delay_Reqs answered while serving are then
+    /// limited by that address too, not only by the port identity the
+    /// message gives.
+    pub fn handle_message_from(
+        &mut self,
+        buf: &[u8],
+        rx_local_ns: i64,
+        source: Option<Ipv4Addr>,
+    ) -> Vec<Transmit> {
+        self.message_source = source;
+        let out = self.handle_message(buf, rx_local_ns);
+        self.message_source = None;
+        out
+    }
+
     /// Feeds one message from either port, with its arrival time. Returns
     /// anything to send in reply.
     pub fn handle_message(&mut self, buf: &[u8], rx_local_ns: i64) -> Vec<Transmit> {
@@ -987,6 +1218,11 @@ impl OrdinaryClock {
                     self.follower.handle_message(buf, rx_local_ns);
                 }
             }
+            Message::DelayReq { .. }
+                if self.role == Role::Master
+                    && !self
+                        .delay_reqs
+                        .admit(header.source, self.message_source, rx_local_ns) => {}
             Message::DelayReq { .. } if self.role == Role::Master => {
                 let mut reply =
                     self.header(ptp::DELAY_RESP, 0, header.sequence_id, DELAY_LOG_INTERVAL);
@@ -1101,6 +1337,22 @@ impl OrdinaryClock {
                     off_by_ns,
                 },
             );
+        }
+        if let Some(master) = self.follower.take_contested() {
+            self.push(now_ns, PtpEvent::MasterContested { master });
+        }
+        if let Some((from_ns, to_ns)) = self.follower.take_path_delay_change() {
+            self.path_delay_changes += 1;
+            if let Some(grandmaster) = status.grandmaster {
+                self.push(
+                    now_ns,
+                    PtpEvent::PathDelayChanged {
+                        grandmaster,
+                        from_ns,
+                        to_ns,
+                    },
+                );
+            }
         }
         if let Some(no_sync) = self.follower.take_no_sync() {
             if no_sync.barred_ns.is_some() {
@@ -1422,6 +1674,18 @@ impl OrdinaryClock {
                 Role::Follower => self.follower.master_minor_version(),
                 _ => None,
             },
+            syncs_refused: self.follower.syncs_refused(),
+            duplicate_syncs: self.follower.duplicate_syncs(),
+            delay_resps_refused: self.follower.delay_resps_refused(),
+            master_contested: self.follower.master_contested(),
+            path_delay_changes: self.path_delay_changes,
+            grandmaster_quality: match self.role {
+                Role::Follower => self.follower.grandmaster_quality(),
+                _ => None,
+            },
+            delay_reqs_refused: self.delay_reqs.refused,
+            off_link_discarded: 0,
+            arrivals_unchecked: 0,
             not_serving: if self.clash {
                 Some(NotServing::IdentityClash)
             } else if !self.config.master_capable {
@@ -1459,6 +1723,24 @@ mod tests {
 
     fn identity(last: u8) -> PortIdentity {
         config(last, true, 128).identity
+    }
+
+    #[test]
+    fn a_clock_under_the_st_2059_2_profile_only_follows_and_says_so() {
+        let mut asked = config(1, true, 1);
+        asked.profile = PtpProfile::St2059_2;
+        let mut clock = OrdinaryClock::new(asked, ClockModel::fixed(0, 0));
+        // Never serves, however long it hears nothing.
+        for at in [0, LISTEN_NS, 10 * LISTEN_NS] {
+            assert!(clock.poll(at).is_empty(), "{at}");
+        }
+        let status = clock.status();
+        assert_eq!(status.role, Role::Listening);
+        assert_eq!(status.not_serving, Some(NotServing::FollowOnly));
+        // The same clock under AES67 serves once it has listened.
+        let mut aes67 = OrdinaryClock::new(config(1, true, 1), ClockModel::fixed(0, 0));
+        assert!(aes67.poll(0).is_empty());
+        assert!(!aes67.poll(LISTEN_NS).is_empty());
     }
 
     /// What a master sends first: its Announce, header and body.
@@ -3240,6 +3522,104 @@ mod tests {
         network.run(20.0);
         assert_eq!(network.role(0), Role::Listening);
         assert!(network.clocks[0].poll(network.now).is_empty());
+    }
+
+    /// A Delay_Req from `last`'s port 1, numbered `sequence`.
+    fn delay_req(last: u8, sequence: u16) -> Vec<u8> {
+        ptp::write(
+            &Header {
+                message_type: ptp::DELAY_REQ,
+                domain: 0,
+                flags: 0,
+                correction: 0,
+                source: config(last, false, 128).identity,
+                sequence_id: sequence,
+                log_interval: 0x7f,
+            },
+            &Message::DelayReq { origin_ns: 0 },
+        )
+        .unwrap()
+    }
+
+    /// A clock serving, from `LISTEN_NS`.
+    fn serving() -> OrdinaryClock {
+        let mut master = clock(1, true, 128, 1_000);
+        master.poll(0);
+        master.poll(LISTEN_NS);
+        assert_eq!(master.status().role, Role::Master);
+        master
+    }
+
+    #[test]
+    fn delay_reqs_at_128_a_second_are_all_answered() {
+        // The fastest either profile lets a follower ask (ST 2059-2's
+        // logMinDelayReqInterval at its least, -7), for 10 s.
+        let mut master = serving();
+        let step = 1_000_000_000 / 128;
+        let mut answered = 0;
+        for n in 0..1280u16 {
+            let at = LISTEN_NS + i64::from(n) * step;
+            master.poll(at);
+            answered += master.handle_message(&delay_req(7, n), at).len();
+        }
+        assert_eq!(answered, 1280);
+        assert_eq!(master.status().delay_reqs_refused, 0);
+    }
+
+    #[test]
+    fn delay_reqs_beyond_the_rate_are_not_answered() {
+        // One requester asking 10 000 times in a second.
+        let mut master = serving();
+        let mut answered = 0;
+        for n in 0..10_000u16 {
+            let at = LISTEN_NS + i64::from(n) * 100_000;
+            master.poll(at);
+            answered += master.handle_message(&delay_req(7, n), at).len();
+        }
+        assert!(answered <= 128 + 32, "{answered} answered");
+        assert_eq!(master.status().delay_reqs_refused, 10_000 - answered as u64);
+
+        // 200 requesters asking 50 times a second each, for 2 s: 20 000
+        // in all, at most 1024 a second (and 256 at once) answered.
+        let mut master = serving();
+        let mut answered = 0;
+        for n in 0..100u16 {
+            for requester in 0..200u16 {
+                let at = LISTEN_NS + i64::from(n) * 20_000_000 + i64::from(requester) * 1_000;
+                let last = (requester % 250) as u8;
+                let mut bytes = delay_req(last, n);
+                // A distinct port number for each requester.
+                bytes[28..30].copy_from_slice(&(requester + 1).to_be_bytes());
+                master.poll(at);
+                answered += master.handle_message(&bytes, at).len();
+            }
+        }
+        assert!(answered <= 2 * 1024 + 256, "{answered} answered");
+        assert!(answered >= 2 * 1024 - 64, "{answered} answered");
+    }
+
+    #[test]
+    fn a_host_changing_identity_at_each_request_cannot_starve_another() {
+        // From one address, 10 000 requests a second, each from a new port
+        // identity; beside it a follower at 128 a second from another.
+        let mut master = serving();
+        let forger = Some(Ipv4Addr::new(192, 0, 2, 66));
+        let follower = Some(Ipv4Addr::new(192, 0, 2, 7));
+        let mut answered = 0;
+        for n in 0..10_000u32 {
+            let at = LISTEN_NS + i64::from(n) * 100_000;
+            master.poll(at);
+            let mut bytes = delay_req(9, n as u16);
+            bytes[28..30].copy_from_slice(&(n as u16).to_be_bytes());
+            bytes[27] = (n >> 16) as u8;
+            master.handle_message_from(&bytes, at, forger);
+            if n % 78 == 0 {
+                answered += master
+                    .handle_message_from(&delay_req(7, n as u16), at, follower)
+                    .len();
+            }
+        }
+        assert_eq!(answered, 10_000usize.div_ceil(78));
     }
 
     #[test]

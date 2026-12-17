@@ -1525,6 +1525,71 @@ pub(crate) fn recv_addressed(
     retrying(socket, || stamps::recv_addressed(socket, buf))
 }
 
+/// Asks Linux to give a socket bound to the wildcard address only the
+/// multicast of groups joined on that socket (`IP_MULTICAST_ALL` off),
+/// not that of every group any socket of this machine joined on its port.
+/// Returns whether the system agreed; false elsewhere, where there is no
+/// such option (the socket hears the groups joined on its port).
+pub(crate) fn set_multicast_all(socket: &UdpSocket, on: bool) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let value = libc::c_int::from(on);
+        // SAFETY: sets one integer option on a socket this process owns.
+        let result = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::IPPROTO_IP,
+                libc::IP_MULTICAST_ALL,
+                &value as *const _ as *const libc::c_void,
+                std::mem::size_of_val(&value) as libc::socklen_t,
+            )
+        };
+        result == 0
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (socket, on);
+        false
+    }
+}
+
+/// The system's index of the interface holding `address`, and that
+/// address's netmask, when the system lists them.
+pub(crate) fn interface_index_and_netmask(address: Ipv4Addr) -> Option<(u32, Ipv4Addr)> {
+    if_addrs::get_if_addrs()
+        .ok()?
+        .into_iter()
+        .find_map(|interface| match interface.addr {
+            if_addrs::IfAddr::V4(v4) if v4.ip == address => Some((interface.index?, v4.netmask)),
+            _ => None,
+        })
+}
+
+/// The IPv4 addresses the interface with the system's index `index` holds
+/// now, each with its netmask; none when the system does not list them.
+pub(crate) fn interface_addresses(index: u32) -> Vec<(Ipv4Addr, Ipv4Addr)> {
+    if_addrs::get_if_addrs()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|interface| interface.index == Some(index))
+        .filter_map(|interface| match interface.addr {
+            if_addrs::IfAddr::V4(v4) => Some((v4.ip, v4.netmask)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// As [`recv_addressed`], and the index of the interface the datagram
+/// came in on, where the system says (`IP_PKTINFO`'s `ipi_ifindex` on
+/// Linux and macOS, once [`enable_destination_address`] is agreed to).
+pub(crate) fn recv_addressed_on(
+    socket: &UdpSocket,
+    buf: &mut [u8],
+) -> io::Result<(Received, Addressing, Option<u32>)> {
+    retrying(socket, || stamps::recv_addressed_on(socket, buf))
+}
+
 /// Whether the system clock says it is kept to UTC by a time service (the
 /// kernel's NTP state is neither unsynchronised nor in error), so that the
 /// TAI − UTC offset can be announced as valid. False when the system does
@@ -1766,6 +1831,13 @@ mod stamps {
         socket: &UdpSocket,
         buf: &mut [u8],
     ) -> io::Result<(Received, Addressing)> {
+        recv_addressed_on(socket, buf).map(|(received, addressing, _)| (received, addressing))
+    }
+
+    pub fn recv_addressed_on(
+        socket: &UdpSocket,
+        buf: &mut [u8],
+    ) -> io::Result<(Received, Addressing, Option<u32>)> {
         // Room for the stamp's and the destination's control messages,
         // aligned for their headers.
         let mut control = [0u64; 16];
@@ -1799,6 +1871,7 @@ mod stamps {
 
         let mut stamp = None;
         let mut destination = None;
+        let mut interface = None;
         // SAFETY: walks the control messages the kernel just wrote into
         // `control`, using the libc macros made for that, and reads each
         // payload as the type its level and type say.
@@ -1810,6 +1883,9 @@ mod stamps {
                 if level == libc::IPPROTO_IP && kind == libc::IP_PKTINFO {
                     let info = std::ptr::read_unaligned(data as *const libc::in_pktinfo);
                     destination = Some(Ipv4Addr::from(u32::from_be(info.ipi_addr.s_addr)));
+                    // c_int on Linux, c_uint on macOS.
+                    let index = info.ipi_ifindex as i64;
+                    interface = u32::try_from(index).ok().filter(|&i| i > 0);
                 }
                 stamp = stamp.or(platform::decode(level, kind, data, &reading));
                 header = libc::CMSG_NXTHDR(&message, header);
@@ -1834,6 +1910,7 @@ mod stamps {
                 source,
                 destination,
             },
+            interface,
         ))
     }
 }
@@ -1854,6 +1931,13 @@ mod stamps {
 
     pub fn recv(socket: &UdpSocket, buf: &mut [u8]) -> io::Result<Received> {
         recv_addressed(socket, buf).map(|(received, _)| received)
+    }
+
+    pub fn recv_addressed_on(
+        socket: &UdpSocket,
+        buf: &mut [u8],
+    ) -> io::Result<(Received, Addressing, Option<u32>)> {
+        recv_addressed(socket, buf).map(|(received, addressing)| (received, addressing, None))
     }
 
     pub fn recv_addressed(
@@ -3059,5 +3143,55 @@ mod tests {
         };
         assert_eq!(done, 0, "{}", io::Error::last_os_error());
         assert_eq!(u32::from_be(value as u32), index);
+    }
+
+    // ---- arrivals told apart by interface (loopback only)
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_socket_with_multicast_all_off_hears_only_the_groups_it_joined() {
+        // Two sockets on one port, each joining its own group: with
+        // IP_MULTICAST_ALL on (the default), the system gives each what
+        // was sent to either group.
+        let (joined, other) = (
+            Ipv4Addr::new(239, 255, 83, 220),
+            Ipv4Addr::new(239, 255, 83, 221),
+        );
+        let first = open_receiver(joined, 0, Ipv4Addr::LOCALHOST, false).expect("a socket");
+        let port = first.local_addr().unwrap().port();
+        let _second = open_receiver(other, port, Ipv4Addr::LOCALHOST, false).expect("a socket");
+        assert!(set_multicast_all(&first, false));
+        let sender = loopback_sender(Ipv4Addr::LOCALHOST).expect("a loopback sender");
+        sender.send_to(b"other", (other, port)).unwrap();
+        sender.send_to(b"joined", (joined, port)).unwrap();
+        let mut buf = [0u8; 16];
+        let (received, _) = recv_addressed(&first, &mut buf).expect("the joined group's");
+        assert_eq!(&buf[..received.length], b"joined");
+        first
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        assert!(
+            recv_addressed(&first, &mut buf).is_err(),
+            "heard another group's"
+        );
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn an_arrival_says_the_interface_it_came_in_on() {
+        let group = Ipv4Addr::new(239, 255, 83, 222);
+        let socket = open_receiver(group, 0, Ipv4Addr::LOCALHOST, false).expect("a socket");
+        assert!(enable_destination_address(&socket));
+        let port = socket.local_addr().unwrap().port();
+        let (index, mask) = interface_index_and_netmask(Ipv4Addr::LOCALHOST).expect("loopback");
+        assert!(index > 0);
+        assert_eq!(mask, Ipv4Addr::new(255, 0, 0, 0));
+        let sender = loopback_sender(Ipv4Addr::LOCALHOST).expect("a loopback sender");
+        sender.send_to(b"here", (group, port)).unwrap();
+        let mut buf = [0u8; 16];
+        let (received, addressing, on) = recv_addressed_on(&socket, &mut buf).expect("it");
+        assert_eq!(&buf[..received.length], b"here");
+        assert_eq!(addressing.destination, Some(group));
+        assert_eq!(on, Some(index));
     }
 }

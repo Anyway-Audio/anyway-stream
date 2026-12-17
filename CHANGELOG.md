@@ -79,6 +79,14 @@ marked **Breaking**. From beta 1 see "What beta means" below.
   is now only taken (`link::Membership::change_sources`). Unicast receive
   is now tested end to end on loopback, from a description file and over
   RTSP, bit for bit.
+- `paradiso`: two Announces naming the same grandmaster are compared by
+  topology alone (steps removed, then the senders' port identities), as
+  IEEE 1588-2019 9.3.4 (Figure 34) asks; the follower compared what each
+  said of that grandmaster (priority1 and the rest) first, so a longer
+  path carrying a better priority1 won. The data set comparison now
+  follows Figures 34 and 35 step by step, with a table test per branch in
+  both orderings; the best of several qualified masters is found
+  pairwise.
 
 - A protected (encrypted) stream is no longer taken for plain audio.
   A media line naming a profile other than `RTP/AVP` (`RTP/SAVP`,
@@ -229,6 +237,61 @@ marked **Breaking**. From beta 1 see "What beta means" below.
   legs'. `paradiso send` takes `--secondary-interface`, `--secondary-dest`
   and `--secondary-port`. PTP runs on the first leg's interface only.
   Tested on loopback only, Paradiso to Paradiso only; no hardware tried.
+- `paradiso` (additions): what the followed grandmaster's Announce says
+  of its time, for a sender's ST 2110-10 traceability signalling:
+  `GrandmasterQuality` (timeTraceable, frequencyTraceable, ptpTimescale,
+  currentUtcOffsetValid and currentUtcOffset, clockClass, clockAccuracy,
+  timeSource), in `ClockStatus::grandmaster_quality`,
+  `Follower::grandmaster_quality`, and lock-free in
+  `PtpService::try_grandmaster_quality`; `paradiso ptp` prints it.
+- `paradiso`: a master followed that looks contested is said (detection
+  only; what is measured does not change): one sequenceId with two
+  contents, two numberings advancing at once, or many numberings begun.
+  New `PtpEvent::MasterContested` (once a minute),
+  `ClockStatus::master_contested`, and `ClockStatus::duplicate_syncs`
+  (exact copies, counted, not a contest). PTP is unauthenticated: a host
+  on the network that sends Syncs under the grandmaster's identity can
+  pull the time given, and Paradiso does not prevent it
+  (`docs/robustness.md`).
+- `paradiso`: PTP bounds (stated in `docs/robustness.md`). Heard only
+  from the service's interface (Linux and macOS), with `IP_MULTICAST_ALL`
+  off on Linux; with the new `PtpConfig::on_link_only` (the command's
+  `--ptp-on-link-only`, off by default) only from the interface's subnets
+  or link-local addresses (`ClockStatus::off_link_discarded`); the
+  interface is looked up again when it comes back or a message comes in
+  on another index, so an adapter plugged in again is heard without a
+  restart, and while it cannot be found the check fails open
+  (`ClockStatus::arrivals_unchecked`). At most 256 new Syncs and 256
+  exact copies a second from the master followed are processed, a bound
+  on the work only (`syncs_refused`); which are measured is as in
+  0.1.0-beta.1. A path delay over 10 ms or under
+  -1 ms, or an answer over 1 s after its request, is not used
+  (`delay_resps_refused`); a change of path delay beyond the lock bound
+  withdraws the lock and is said, at most once in 10 s: new
+  `PtpEvent::PathDelayChanged` and `ClockStatus::path_delay_changes` (on
+  a link whose path delay wanders, as some Wi-Fi, this is new). A
+  grandmaster change named by the master followed is taken once named
+  twice in a row, at most once in 10 s. Serving, Delay_Reqs are answered
+  at most 128 a second per requester, 256 per address and 1024 in all
+  (`delay_reqs_refused`). The fit's first line comes from running sums:
+  each Sync costs about half as much with the window full.
+- `paradiso` and the `paradiso` command: an SMPTE ST 2059-2 follower
+  profile. `PtpProfile` (`Aes67Media`, the default, or `St2059_2`), in
+  `PtpConfig::profile` and `ClockConfig::profile`, with
+  `Follower::with_profile`; `--ptp-profile <aes67|st2059-2>` for `ptp`,
+  `receive` and `send` (`card` refuses it). Under ST 2059-2: domain 127
+  unless given (`--domain` becomes optional; its default stays 0 under
+  AES67), 0 to 127 only; a master is dropped three of the announce
+  intervals it states after its last Announce (log -3 to +1 as stated,
+  no 6 s floor), plus the random part of up to one interval of IEEE
+  1588-2019 9.2.6.12 (AES67 keeps its fixed four intervals and 6 s
+  floor); the first master is followed only once it has
+  qualified (two Announces within four of its intervals, no 4 s floor).
+  It follows only: `PtpService::start_with` refuses to serve under it,
+  or a domain over 127, with `InvalidInput`, and the command refuses
+  `--grandmaster` with it. The AES67 profile is unchanged. Tried in
+  simulation and on loopback against this program's own clock only; no
+  ST 2059-2 grandmaster has been tried.
 - DSCP marking (AES67: AF41 for the stream, EF for PTP) that the system
   refuses is no longer swallowed: `SendSession::dscp_warning` and
   `PtpService::dscp_warning` say so, and the command line prints it once.

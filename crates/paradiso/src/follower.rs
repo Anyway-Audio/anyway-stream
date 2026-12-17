@@ -120,6 +120,88 @@ const MAX_FOREIGN: usize = 16;
 /// not considered at all (1588-2008 9.3.2.5; TO VERIFY).
 const MAX_STEPS_REMOVED: u16 = 255;
 
+/// SMPTE ST 2059-2:2021 6.5.2: announceReceiptTimeout defaults to 3.
+const ST2059_2_RECEIPT_TIMEOUT: i64 = 3;
+/// SMPTE ST 2059-2:2021 6.5.2: logAnnounceInterval ranges from -3 to +1
+/// (125 ms to 2 s).
+const ST2059_2_LOG_ANNOUNCE: std::ops::RangeInclusive<i8> = -3..=1;
+
+/// The PTP profile a clock follows by: which defaults and ranges its
+/// election and Announce receipt time-out use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum PtpProfile {
+    /// The AES67 media profile, as this program has always followed it:
+    /// domain 0 by default; a master is dropped four of its intervals
+    /// (stated, held to log 0 to 4, or measured, whichever is longer) and
+    /// at least 6 s after its last Announce; the first master heard is
+    /// followed on its first Announce. May serve.
+    #[default]
+    Aes67Media,
+    /// SMPTE ST 2059-2:2021, as a follower only (slaveOnly; 6.5.2): domain
+    /// 127 by default and 0 to 127 accepted; a master is dropped three of
+    /// the announce intervals it states (log -3 to +1 honoured as stated)
+    /// after its last Announce, and a random part of up to one interval
+    /// more (IEEE 1588-2019 9.2.6.12), with no floor; a master is followed only
+    /// once qualified (two Announces within four of its intervals, IEEE
+    /// 1588-2019 9.3.2.5), the first one too. Serving under it is not
+    /// offered: [`crate::ptp_service::PtpService::start_with`] refuses it.
+    /// Only tried on loopback against this program's own clock; no ST
+    /// 2059-2 grandmaster has been tried.
+    St2059_2,
+}
+
+impl PtpProfile {
+    /// The domain a clock takes when none is given: 0 for AES67, 127 for
+    /// ST 2059-2 (6.5.2).
+    pub fn default_domain(self) -> u8 {
+        match self {
+            PtpProfile::Aes67Media => 0,
+            PtpProfile::St2059_2 => 127,
+        }
+    }
+
+    /// Whether `domain` is one this profile allows: any for AES67 as this
+    /// program has always taken it, 0 to 127 for ST 2059-2 (6.5.2).
+    pub fn allows_domain(self, domain: u8) -> bool {
+        match self {
+            PtpProfile::Aes67Media => true,
+            PtpProfile::St2059_2 => domain <= 127,
+        }
+    }
+
+    /// The profile's name, for messages: "AES67 media" or "ST 2059-2".
+    pub fn name(self) -> &'static str {
+        match self {
+            PtpProfile::Aes67Media => "AES67 media",
+            PtpProfile::St2059_2 => "ST 2059-2",
+        }
+    }
+
+    /// Whether a clock under this profile only follows (slaveOnly).
+    pub fn follow_only(self) -> bool {
+        self == PtpProfile::St2059_2
+    }
+
+    /// Announce intervals without an Announce before the master followed
+    /// is dropped: 4 for AES67 (with a 6 s floor), 3 for ST 2059-2.
+    pub fn announce_receipt_timeout(self) -> u8 {
+        match self {
+            PtpProfile::Aes67Media => ANNOUNCE_RECEIPT_TIMEOUT as u8,
+            PtpProfile::St2059_2 => ST2059_2_RECEIPT_TIMEOUT as u8,
+        }
+    }
+
+    /// The shortest window a foreign master qualifies within: 4 s for
+    /// AES67, as ever; none beyond four intervals for ST 2059-2.
+    fn min_foreign_window_ns(self) -> i64 {
+        match self {
+            PtpProfile::Aes67Media => MIN_FOREIGN_WINDOW_NS,
+            PtpProfile::St2059_2 => 0,
+        }
+    }
+}
+
 /// The Delay_Req interval kept, log seconds: never faster than 8 a
 /// second, and never faster than the master states. A path delay changes
 /// rarely, and the first request after a fresh lock goes out at once
@@ -135,6 +217,36 @@ const STATED_LOG_DELAY_REQ: std::ops::RangeInclusive<i8> = -7..=5;
 /// held, so that a lost first response cannot hold the lock back.
 const DELAY_REQ_START_NS: i64 = 1_000_000_000;
 
+/// A change of grandmaster named by the master followed (the same port)
+/// is taken once named in this many Announces in a row, and at most once
+/// in [`GRANDMASTER_CHANGE_NS`]: each taken is a new description of every
+/// stream sent (a new session version, announced again), so a master that
+/// names another grandmaster at each Announce costs one such change in
+/// 10 s at most, not one an Announce. What waits is the report only
+/// ([`Status::grandmaster`], and so the streams' descriptions): the
+/// master's Syncs are measured all along, so its time is followed at once.
+/// The old grandmaster is reported one announce interval more after a
+/// change; a second change within 10 s of the one before is reported up
+/// to 10 s late. A change of master (another port) is bounded by
+/// qualification and the receipt time-out instead.
+const GRANDMASTER_NAMED: u32 = 2;
+const GRANDMASTER_CHANGE_NS: i64 = 10_000_000_000;
+
+/// The largest path delay taken from a Delay_Resp: 10 ms, the widest lock
+/// bound. One way across a LAN, through several switches and a busy
+/// host's software timestamps, is well under a millisecond to a few; a
+/// larger figure is not a LAN's, and would move the time given by as
+/// much. One under -[`LOCK_BOUND_NS`] is refused too; one between that
+/// and 0 is timestamp noise on a short path and taken as 0, as ever.
+const MAX_PATH_DELAY_NS: i64 = MAX_LOCK_BOUND_NS;
+/// A Delay_Resp is used only if it arrives within this long of its
+/// request.
+const DELAY_RESP_WINDOW_NS: i64 = 1_000_000_000;
+/// A change of path delay beyond the lock bound is taken (said, and the
+/// lock withdrawn) at most once in this long; a delay swinging across the
+/// bound meanwhile is not used, the one the lock stands on kept.
+const PATH_CHANGE_GAP_NS: i64 = 10_000_000_000;
+
 /// How long a Delay_Req waits for the previous one's Delay_Resp before it is
 /// sent regardless: 100 ms.
 const DELAY_RESP_PATIENCE_NS: i64 = 100_000_000;
@@ -149,19 +261,116 @@ fn delay_req_interval_ns(stated_log: i8) -> i64 {
     }
 }
 
-/// How a master stands among others, lower is better: the data set
-/// comparison of [`Announce::rank`], then, for two Announces naming the same
-/// grandmaster, the fewer `stepsRemoved`, then the lower sender port
-/// identity (IEEE 1588-2019 9.3.4, Figure 35, simplified: a hop's slack and
-/// the receiver's identity are not weighed). [`Announce::rank`] ends in the
-/// grandmaster, so these only decide between equals.
-fn standing(announce: &Announce, sender: PortIdentity) -> impl Ord {
-    (
-        announce.rank(),
-        announce.steps_removed,
-        sender.clock,
-        sender.port,
+/// What the data set comparison of IEEE 1588-2019 9.3.4 (Figures 34 and
+/// 35) returns for data sets A and B.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Comparison {
+    ABetter,
+    ABetterByTopology,
+    BBetter,
+    BBetterByTopology,
+    /// Figure 35's error-1: a message sent and received on one port.
+    SamePort,
+    /// Figure 35's error-2: the same message twice, or two messages of
+    /// one sender. Never returned for two different senders.
+    Duplicate,
+}
+
+impl Comparison {
+    /// Whether A is better, or better by topology, than B.
+    pub(crate) fn a_wins(self) -> bool {
+        matches!(self, Comparison::ABetter | Comparison::ABetterByTopology)
+    }
+}
+
+/// One side of a data set comparison: an Announce as received, its
+/// sender (sourcePortIdentity) and the port that received it
+/// (1588-2019 Table 29).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DataSet<'a> {
+    pub announce: &'a Announce,
+    pub sender: PortIdentity,
+    pub receiver: PortIdentity,
+}
+
+/// The data set comparison of IEEE 1588-2019 9.3.4, step by step.
+///
+/// Figure 34: two different grandmasters are compared by priority1,
+/// clockClass, clockAccuracy, offsetScaledLogVariance, priority2 and
+/// finally their identities, lower better at each step
+/// ([`Announce::rank`] is that order). Two Announces naming the same
+/// grandmaster go straight to Figure 35, whatever else they say of it:
+/// stepsRemoved first (more than one apart, the fewer is better; one
+/// apart, the fewer is better, or better by topology when the receiver's
+/// identity is above the sender's of the longer path; error-1 when they
+/// are equal), then, at equal steps, the lower sender port identity is
+/// better by topology, then the lower receiving port number; error-2 if
+/// both are the same.
+pub(crate) fn compare_data_sets(a: DataSet, b: DataSet) -> Comparison {
+    use std::cmp::Ordering::{Equal, Greater, Less};
+    let key = |p: PortIdentity| (p.clock, p.port);
+    if a.announce.grandmaster != b.announce.grandmaster {
+        return if a.announce.rank() < b.announce.rank() {
+            Comparison::ABetter
+        } else {
+            Comparison::BBetter
+        };
+    }
+    let (steps_a, steps_b) = (
+        u32::from(a.announce.steps_removed),
+        u32::from(b.announce.steps_removed),
+    );
+    if steps_a > steps_b + 1 {
+        return Comparison::BBetter;
+    }
+    if steps_a + 1 < steps_b {
+        return Comparison::ABetter;
+    }
+    match steps_a.cmp(&steps_b) {
+        // A is one step further: B wins, by topology if A's receiver is
+        // above A's sender.
+        Greater => match key(a.receiver).cmp(&key(a.sender)) {
+            Less => Comparison::BBetter,
+            Greater => Comparison::BBetterByTopology,
+            Equal => Comparison::SamePort,
+        },
+        Less => match key(b.receiver).cmp(&key(b.sender)) {
+            Less => Comparison::ABetter,
+            Greater => Comparison::ABetterByTopology,
+            Equal => Comparison::SamePort,
+        },
+        Equal => match key(a.sender).cmp(&key(b.sender)) {
+            Greater => Comparison::BBetterByTopology,
+            Less => Comparison::ABetterByTopology,
+            Equal => match a.receiver.port.cmp(&b.receiver.port) {
+                Greater => Comparison::BBetterByTopology,
+                Less => Comparison::ABetterByTopology,
+                Equal => Comparison::Duplicate,
+            },
+        },
+    }
+}
+
+/// Whether `a`, sent by `a_sender`, is better than `b`, sent by
+/// `b_sender`, both received on `receiver` ([`compare_data_sets`]).
+fn better(
+    (a, a_sender): (&Announce, PortIdentity),
+    (b, b_sender): (&Announce, PortIdentity),
+    receiver: PortIdentity,
+) -> bool {
+    compare_data_sets(
+        DataSet {
+            announce: a,
+            sender: a_sender,
+            receiver,
+        },
+        DataSet {
+            announce: b,
+            sender: b_sender,
+            receiver,
+        },
     )
+    .a_wins()
 }
 
 /// Whether a message is none of this instance's business: its majorSdoId
@@ -260,6 +469,176 @@ const BAR_MEMORY_NS: i64 = 600_000_000_000;
 /// bar ended (or ends) first gives way to a new one.
 const MAX_BARRED: usize = 16;
 
+/// Syncs from the master followed processed in a second (counted from the
+/// first of the second): at most 256 new Syncs and 256 exact copies of
+/// Syncs already heard ([`Follower::duplicate_syncs`]); the rest are
+/// dropped and counted ([`Follower::syncs_refused`]). Only a bound on the
+/// work a flood can cause: twice ST 2059-2's fastest rate (128 a second),
+/// so no honest master reaches it, nor a network delivering every Sync
+/// twice. In a flood above it, the master's own Syncs can be among those
+/// dropped.
+const MAX_SYNCS_PER_SECOND: u32 = 256;
+
+/// A contested master ([`Follower::take_contested`]) is said at most
+/// once in this long.
+const CONTEST_SAID_NS: i64 = 60_000_000_000;
+/// Two messages of one type and sequenceId with other content are a
+/// conflict when they come within this long of each other: no master sends
+/// that, while a restart of its numbering re-uses a number only after
+/// as many intervals as it went back.
+const CONFLICT_NS: i64 = 100_000_000;
+/// Conflicts, or new numberings begun, within [`CONTEST_WINDOW_NS`] that
+/// make the master contested.
+const CONFLICTS_CONTESTED: u32 = 4;
+const NUMBERINGS_CONTESTED: u32 = 16;
+/// Advances of each of two numberings, both since the later began, that
+/// make the master contested.
+const ADVANCES_CONTESTED: u32 = 8;
+const CONTEST_WINDOW_NS: i64 = 2_000_000_000;
+/// A sequenceId up to this far ahead of a numbering's last continues it
+/// (Syncs lost), as does one up to this far behind (out of order, or a
+/// copy).
+const NUMBERING_REACH: u16 = 64;
+/// Messages and numberings remembered for [`ContestWatch`].
+const CONTEST_HEARD: usize = 64;
+const CONTEST_NUMBERINGS: usize = 4;
+
+/// A numbering of Syncs ([`ContestWatch`]).
+#[derive(Debug, Clone, Copy)]
+struct Numbering {
+    last: u16,
+    last_at: i64,
+    /// Advances since the newest numbering began.
+    advances: u32,
+}
+
+/// Detection only: Syncs under the master's port identity that no single
+/// master sends. Two messages of one type and sequenceId with other
+/// content ([`CONFLICT_NS`] apart at most), two numberings both advancing
+/// at once, or many numberings begun. Exact copies, loss, reordering, a
+/// wrap and a restart of the numbering are none of these. It never
+/// changes what is measured.
+#[derive(Debug, Clone, Default)]
+struct ContestWatch {
+    /// (message type, sequenceId, content, arrival) of the last messages.
+    heard: VecDeque<(u8, u16, u64, i64)>,
+    numberings: Vec<Numbering>,
+    conflicts: VecDeque<i64>,
+    begun: VecDeque<i64>,
+    /// When the master was last found contested.
+    contested_at: Option<i64>,
+}
+
+/// What [`ContestWatch::hear`] found of a message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Arrival {
+    New,
+    /// An exact copy of one heard.
+    Copy,
+}
+
+impl ContestWatch {
+    /// Notes a message of `kind` numbered `sequence` with `content`.
+    fn hear(&mut self, kind: u8, sequence: u16, content: u64, at: i64) -> Arrival {
+        let mut heard = Arrival::New;
+        for &(k, seq, c, then) in &self.heard {
+            if k != kind || seq != sequence {
+                continue;
+            }
+            if c == content {
+                heard = Arrival::Copy;
+            } else if at.saturating_sub(then).abs() <= CONFLICT_NS {
+                Self::push(&mut self.conflicts, at);
+            }
+        }
+        if heard == Arrival::New {
+            self.heard.push_back((kind, sequence, content, at));
+            if self.heard.len() > CONTEST_HEARD {
+                self.heard.pop_front();
+            }
+        }
+        if kind == ptp::SYNC && heard == Arrival::New {
+            self.number(sequence, at);
+        }
+        let conflicts = Self::recent(&mut self.conflicts, at);
+        let begun = Self::recent(&mut self.begun, at);
+        if conflicts >= CONFLICTS_CONTESTED || begun >= NUMBERINGS_CONTESTED {
+            self.contested_at = Some(at);
+        }
+        heard
+    }
+
+    fn number(&mut self, sequence: u16, at: i64) {
+        let reach = |n: &Numbering| {
+            sequence.wrapping_sub(n.last) <= NUMBERING_REACH
+                || n.last.wrapping_sub(sequence) <= NUMBERING_REACH
+        };
+        let Some(index) = self.numberings.iter().position(reach) else {
+            if self.numberings.len() >= CONTEST_NUMBERINGS {
+                let oldest = (0..self.numberings.len())
+                    .min_by_key(|&i| self.numberings[i].last_at)
+                    .unwrap_or(0);
+                self.numberings.swap_remove(oldest);
+            }
+            // Each other numbering's advances count from now: a restart's
+            // old numbering advances no more.
+            for other in &mut self.numberings {
+                other.advances = 0;
+            }
+            self.numberings.push(Numbering {
+                last: sequence,
+                last_at: at,
+                advances: 0,
+            });
+            Self::push(&mut self.begun, at);
+            return;
+        };
+        let numbering = &mut self.numberings[index];
+        let ahead = sequence.wrapping_sub(numbering.last);
+        if ahead == 0 || ahead > NUMBERING_REACH {
+            // Behind: out of order, not an advance.
+            return;
+        }
+        numbering.last = sequence;
+        numbering.last_at = at;
+        numbering.advances += 1;
+        let advancing = self
+            .numberings
+            .iter()
+            .filter(|n| {
+                n.advances >= ADVANCES_CONTESTED
+                    && at.saturating_sub(n.last_at) <= CONTEST_WINDOW_NS
+            })
+            .count();
+        if advancing >= 2 {
+            self.contested_at = Some(at);
+        }
+    }
+
+    fn push(times: &mut VecDeque<i64>, at: i64) {
+        times.push_back(at);
+        if times.len() > CONTEST_HEARD {
+            times.pop_front();
+        }
+    }
+
+    fn recent(times: &mut VecDeque<i64>, at: i64) -> u32 {
+        while times
+            .front()
+            .is_some_and(|&then| at.saturating_sub(then) > CONTEST_WINDOW_NS)
+        {
+            times.pop_front();
+        }
+        times.len() as u32
+    }
+
+    /// Whether the master was found contested within the last window.
+    fn contested(&self, at: i64) -> bool {
+        self.contested_at
+            .is_some_and(|then| at.saturating_sub(then) <= CONTEST_WINDOW_NS)
+    }
+}
+
 /// A two-step Sync waiting for its Follow_Up: its sequence number, when it
 /// arrived (local time), and its correction.
 type PendingSync = (u16, i64, i64);
@@ -309,11 +688,34 @@ struct Bar {
 /// mistake or not; trusting that would drop it between two Announces, and
 /// never let two of them qualify it. Overstating only makes this slower to
 /// notice it gone.
-fn announce_interval_ns(stated_log: i8, measured_gap_ns: Option<i64>) -> i64 {
-    let log = stated_log.clamp(MIN_LOG_ANNOUNCE, MAX_LOG_ANNOUNCE);
-    let stated = 1_000_000_000i64 << log;
+///
+/// Under [`PtpProfile::St2059_2`] an interval stated within the profile's
+/// range (log -3 to +1) is taken as stated, so that the time-out is three
+/// of the master's own intervals; one stated outside it is held to the
+/// range and, as for AES67, lengthened by the gaps measured.
+fn announce_interval_ns(profile: PtpProfile, stated_log: i8, measured_gap_ns: Option<i64>) -> i64 {
     let measured = measured_gap_ns.map_or(0, |gap| gap.clamp(0, MAX_ANNOUNCE_INTERVAL_NS));
-    stated.max(ANNOUNCE_INTERVAL_NS).max(measured)
+    match profile {
+        PtpProfile::Aes67Media => {
+            let log = stated_log.clamp(MIN_LOG_ANNOUNCE, MAX_LOG_ANNOUNCE);
+            let stated = 1_000_000_000i64 << log;
+            stated.max(ANNOUNCE_INTERVAL_NS).max(measured)
+        }
+        PtpProfile::St2059_2 => {
+            let range = ST2059_2_LOG_ANNOUNCE;
+            let log = stated_log.clamp(*range.start(), *range.end());
+            let stated = if log >= 0 {
+                1_000_000_000i64 << log
+            } else {
+                1_000_000_000i64 >> -log
+            };
+            if range.contains(&stated_log) {
+                stated
+            } else {
+                stated.max(measured)
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -325,10 +727,88 @@ pub enum LockState {
     Locked,
 }
 
+/// What a grandmaster's Announce says of its time (IEEE 1588-2019 7.6 and
+/// 13.5): what a sender needs to say whether its stream's clock is
+/// traceable (SMPTE ST 2110-10). Read from the Announce of the master
+/// followed; more fields may come.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct GrandmasterQuality {
+    /// flagField timeTraceable.
+    pub time_traceable: bool,
+    /// flagField frequencyTraceable.
+    pub frequency_traceable: bool,
+    /// flagField ptpTimescale.
+    pub ptp_timescale: bool,
+    /// flagField currentUtcOffsetValid, and currentUtcOffset.
+    pub utc_offset_valid: bool,
+    pub utc_offset: i16,
+    /// clockQuality.clockClass.
+    pub clock_class: u8,
+    /// clockQuality.clockAccuracy.
+    pub clock_accuracy: u8,
+    /// timeSource.
+    pub time_source: u8,
+}
+
+/// flagField bits (octet 1 of the two, as this program holds the field
+/// big-endian in a `u16`).
+const FLAG_UTC_OFFSET_VALID: u16 = 0x0004;
+const FLAG_PTP_TIMESCALE: u16 = 0x0008;
+const FLAG_TIME_TRACEABLE: u16 = 0x0010;
+const FLAG_FREQUENCY_TRACEABLE: u16 = 0x0020;
+
+impl GrandmasterQuality {
+    /// From an Announce and the flagField of its header.
+    pub fn of(announce: &Announce, flags: u16) -> Self {
+        GrandmasterQuality {
+            time_traceable: flags & FLAG_TIME_TRACEABLE != 0,
+            frequency_traceable: flags & FLAG_FREQUENCY_TRACEABLE != 0,
+            ptp_timescale: flags & FLAG_PTP_TIMESCALE != 0,
+            utc_offset_valid: flags & FLAG_UTC_OFFSET_VALID != 0,
+            utc_offset: announce.utc_offset,
+            clock_class: announce.clock_class,
+            clock_accuracy: announce.clock_accuracy,
+            time_source: announce.time_source,
+        }
+    }
+
+    /// Packed into one word, for a snapshot read without a lock.
+    pub(crate) fn to_word(self) -> u64 {
+        let flags = u64::from(self.time_traceable)
+            | u64::from(self.frequency_traceable) << 1
+            | u64::from(self.ptp_timescale) << 2
+            | u64::from(self.utc_offset_valid) << 3;
+        flags
+            | u64::from(self.utc_offset as u16) << 8
+            | u64::from(self.clock_class) << 24
+            | u64::from(self.clock_accuracy) << 32
+            | u64::from(self.time_source) << 40
+    }
+
+    pub(crate) fn from_word(word: u64) -> Self {
+        GrandmasterQuality {
+            time_traceable: word & 1 != 0,
+            frequency_traceable: word & 2 != 0,
+            ptp_timescale: word & 4 != 0,
+            utc_offset_valid: word & 8 != 0,
+            utc_offset: (word >> 8) as u16 as i16,
+            clock_class: (word >> 24) as u8,
+            clock_accuracy: (word >> 32) as u8,
+            time_source: (word >> 40) as u8,
+        }
+    }
+}
+
 /// A snapshot for display and logging.
 #[derive(Debug, Clone, Copy)]
 pub struct Status {
     pub state: LockState,
+    /// The grandmaster the master followed names. A change it names is
+    /// reported once named in two Announces in a row (one announce
+    /// interval late), and at most once in 10 s (a second change within
+    /// 10 s is reported up to 10 s late); the master's Syncs are measured
+    /// all the while, so its time is followed at once.
     pub grandmaster: Option<ClockIdentity>,
     pub master: Option<PortIdentity>,
     pub announce: Option<Announce>,
@@ -364,13 +844,20 @@ impl Gaps {
         self.0.iter().copied().max()
     }
 
-    /// The receipt time-out for a clock stating `stated_log`: four of its
-    /// intervals (see [`announce_interval_ns`]) and at least 6 s, so as in
-    /// 0.1.0-alpha.4 while no gap is measured; a measured gap can only
-    /// lengthen it.
-    fn timeout_ns(&self, stated_log: i8) -> i64 {
-        (ANNOUNCE_RECEIPT_TIMEOUT * announce_interval_ns(stated_log, self.largest()))
-            .max(MIN_RECEIPT_TIMEOUT_NS)
+    /// The receipt time-out for a clock stating `stated_log`. AES67: four
+    /// of its intervals (see [`announce_interval_ns`]) and at least 6 s,
+    /// so as in 0.1.0-alpha.4 while no gap is measured; a measured gap can
+    /// only lengthen it. ST 2059-2: three of its intervals, no floor; the
+    /// master followed is given a random part of up to one interval more
+    /// (IEEE 1588-2019 9.2.6.12, [`Follower::receipt_extra_ns`]).
+    fn timeout_ns(&self, profile: PtpProfile, stated_log: i8) -> i64 {
+        let interval = announce_interval_ns(profile, stated_log, self.largest());
+        match profile {
+            PtpProfile::Aes67Media => {
+                (ANNOUNCE_RECEIPT_TIMEOUT * interval).max(MIN_RECEIPT_TIMEOUT_NS)
+            }
+            PtpProfile::St2059_2 => ST2059_2_RECEIPT_TIMEOUT * interval,
+        }
     }
 }
 
@@ -394,7 +881,10 @@ impl Heard {
     /// How long after its last Announce it may still be there: never less
     /// than a [`Follower`] that knew the same gaps would hold it.
     fn wait_ns(&self) -> i64 {
-        let follower = self.gaps.timeout_ns(self.stated_log);
+        // Only a clock that may serve has a guard, and only under AES67.
+        let follower = self
+            .gaps
+            .timeout_ns(PtpProfile::Aes67Media, self.stated_log);
         if self.gaps.0.len() < GAPS_TO_TRUST {
             follower.max(CAUTIOUS_WAIT_NS)
         } else {
@@ -489,13 +979,23 @@ impl ServeGuard {
 struct Master {
     port: PortIdentity,
     announce: Announce,
+    /// The flagField of the Announce `announce` came in.
+    flags: u16,
     last_seen_ns: i64,
     timeout_ns: i64,
+    /// The random part of the receipt time-out drawn at its last
+    /// Announce (see [`Follower::receipt_extra_ns`]); 0 under AES67.
+    receipt_extra_ns: i64,
     gaps: Gaps,
     /// Its Syncs: when the last was measured (or, before the first, when
     /// it was followed), the gaps between them, and the log interval its
     /// last Sync stated.
     sync: SyncWatch,
+    /// What its Syncs show of another host sending as it.
+    watch: ContestWatch,
+    /// Another grandmaster its last Announces named, and how many in a
+    /// row, until it is taken ([`GRANDMASTER_CHANGE_NS`]).
+    named: Option<(ClockIdentity, u32)>,
 }
 
 /// What is known of a master's Syncs, for [`SYNC_RECEIPT_TIMEOUT`].
@@ -593,6 +1093,8 @@ impl SyncWatch {
 struct Foreign {
     port: PortIdentity,
     announce: Announce,
+    /// The flagField of the Announce `announce` came in.
+    flags: u16,
     /// Arrivals of its recent Announces, oldest first.
     arrivals: VecDeque<i64>,
     /// The `sequenceId` of each of those (`None` if not known), so that an
@@ -627,8 +1129,98 @@ impl Foreign {
     }
 }
 
+/// How old the reference of [`Sums`] may grow before the sums are made
+/// afresh: four windows.
+const SUMS_REBASE_NS: i64 = 4 * WINDOW_NS;
+
+/// Running sums over the samples held, exact (integers), so that adding or
+/// dropping one costs the same whatever the window holds: each sample is
+/// taken as (x − x_ref, y − y_ref) from a reference set by the first
+/// sample after the sums were last empty.
+#[derive(Clone, Copy, Debug, Default)]
+struct Sums {
+    reference: Option<(i64, i64)>,
+    n: i128,
+    sx: i128,
+    sy: i128,
+    sxx: i128,
+    sxy: i128,
+    syy: i128,
+}
+
+impl Sums {
+    fn offsets(&mut self, (x, y): (i64, i64)) -> (i128, i128) {
+        let (xr, yr) = *self.reference.get_or_insert((x, y));
+        (
+            i128::from(x) - i128::from(xr),
+            i128::from(y) - i128::from(yr),
+        )
+    }
+
+    fn add(&mut self, sample: (i64, i64)) {
+        let (x, y) = self.offsets(sample);
+        self.n += 1;
+        self.sx += x;
+        self.sy += y;
+        self.sxx += x * x;
+        self.sxy += x * y;
+        self.syy += y * y;
+    }
+
+    fn remove(&mut self, sample: (i64, i64)) {
+        let (x, y) = self.offsets(sample);
+        self.n -= 1;
+        self.sx -= x;
+        self.sy -= y;
+        self.sxx -= x * x;
+        self.sxy -= x * y;
+        self.syy -= y * y;
+        if self.n == 0 {
+            *self = Sums::default();
+        }
+    }
+
+    fn of<'a>(samples: impl Iterator<Item = &'a (i64, i64)>) -> Sums {
+        let mut sums = Sums::default();
+        for &sample in samples {
+            sums.add(sample);
+        }
+        sums
+    }
+
+    /// The line through the points summed, as (slope, value at local time
+    /// `at` less `base`), and the RMS of the points about it. The slope is
+    /// 0 unless `with_drift`, and held to [`DRIFT_LIMIT`]. Values are near
+    /// 1.8e18 ns, beyond what an f64 holds to the nanosecond, so they are
+    /// given from `base`.
+    fn line(&self, with_drift: bool, at: i64, base: i64) -> (f64, f64, f64) {
+        let (xr, yr) = self.reference.unwrap_or((at, 0));
+        let n = self.n.max(1);
+        // Centred sums times n, exact: n·Σ(x−x̄)² and so on.
+        let cxx = n * self.sxx - self.sx * self.sx;
+        let cxy = n * self.sxy - self.sx * self.sy;
+        let cyy = n * self.syy - self.sy * self.sy;
+        let slope = if with_drift && cxx > 0 {
+            (cxy as f64 / cxx as f64).clamp(-DRIFT_LIMIT, DRIFT_LIMIT)
+        } else {
+            0.0
+        };
+        let (nf, mean_x, mean_y) = (
+            n as f64,
+            self.sx as f64 / n as f64,
+            self.sy as f64 / n as f64,
+        );
+        // Σ(y − ȳ − s(x − x̄))² = Cyy − 2s·Cxy + s²·Cxx, all over n.
+        let residual = (cyy as f64 - 2.0 * slope * cxy as f64 + slope * slope * cxx as f64) / nf;
+        let rms = (residual.max(0.0) / nf).sqrt();
+        let x_at = (i128::from(at) - i128::from(xr)) as f64;
+        let value = (i128::from(yr) - i128::from(base)) as f64 + mean_y + slope * (x_at - mean_x);
+        (slope, value, rms)
+    }
+}
+
 /// A least-squares line through (arrival time, origin time − arrival time).
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct Fit {
     x0: i64,
     y0: i64,
@@ -646,6 +1238,7 @@ impl Fit {
 pub struct Follower {
     domain: u8,
     identity: PortIdentity,
+    profile: PtpProfile,
     master: Option<Master>,
     /// minorVersionPTP (the high four bits of header octet 1) of the last
     /// Announce of the master followed, and that master. Shown only; no
@@ -678,6 +1271,8 @@ pub struct Follower {
     /// (arrival, origin − arrival) for each Sync. Not corrected for path
     /// delay, so the fit through them reads low by exactly that delay.
     samples: VecDeque<(i64, i64)>,
+    /// Running sums over `samples`, kept with them.
+    sums: Sums,
     fit: Option<Fit>,
     step_strikes: u32,
     delays: DelayFilter,
@@ -689,6 +1284,9 @@ pub struct Follower {
     delay_interval_ns: i64,
     /// State of the generator for the waits between Delay_Reqs.
     delay_req_rng: u64,
+    /// State of the generator for the random part of the Announce receipt
+    /// time-out.
+    receipt_rng: u64,
     sync_count: u64,
     /// When (local time) the lock was last claimed: [`LOCK_AGREEING`] of
     /// the last [`LOCK_SAMPLES`] measurements agreeing; `None` while not,
@@ -718,13 +1316,46 @@ pub struct Follower {
     /// How far off the fit the measurement was that showed a lock false
     /// (see [`LOCK_TRIAL_NS`]), until [`Follower::take_failed_lock`] reads it.
     failed_lock: Option<i64>,
+    /// Syncs of the master dropped beyond [`MAX_SYNCS_PER_SECOND`].
+    syncs_refused: u64,
+    /// Exact copies of a Sync of the master already heard.
+    duplicate_syncs: u64,
+    /// The second Syncs (and copies) are counted from, and how many in it.
+    sync_second: (i64, u32, u32),
+    /// Delay_Resps of the master not used: a path delay out of bounds, or
+    /// late for their request ([`MAX_PATH_DELAY_NS`]).
+    delay_resps_refused: u64,
+    /// The path delay a lock was last claimed or kept with, and a change
+    /// beyond the lock bound from it, until
+    /// [`Follower::take_path_delay_change`] reads it.
+    delay_reference: Option<i64>,
+    delay_change: Option<(i64, i64)>,
+    /// When the master followed last had its grandmaster change taken.
+    grandmaster_taken_at: Option<i64>,
+    /// When the path delay last changed beyond the lock bound.
+    delay_changed_at: Option<i64>,
+    /// Times the master followed was found contested, whether that is
+    /// still to be said, and when it last was.
+    contested_count: u64,
+    contested_said: Option<PortIdentity>,
+    contested_said_at: Option<i64>,
+    /// Whether the master was contested at its last Sync.
+    was_contested: bool,
 }
 
 impl Follower {
+    /// A follower under the AES67 media profile ([`PtpProfile::Aes67Media`]).
     pub fn new(domain: u8, identity: PortIdentity) -> Self {
+        Follower::with_profile(domain, identity, PtpProfile::Aes67Media)
+    }
+
+    /// A follower under `profile`. The domain is taken as given, whether
+    /// or not the profile allows it ([`PtpProfile::allows_domain`]).
+    pub fn with_profile(domain: u8, identity: PortIdentity, profile: PtpProfile) -> Self {
         Follower {
             domain,
             identity,
+            profile,
             master: None,
             master_minor: None,
             foreign: Vec::new(),
@@ -736,6 +1367,7 @@ impl Follower {
             pending_sync: None,
             early_follow_ups: VecDeque::new(),
             samples: VecDeque::new(),
+            sums: Sums::default(),
             fit: None,
             step_strikes: 0,
             delays: DelayFilter::default(),
@@ -745,6 +1377,7 @@ impl Follower {
             next_delay_req_ns: 0,
             delay_interval_ns: DELAY_REQ_START_NS,
             delay_req_rng: seed_from(&identity),
+            receipt_rng: seed_from(&identity) ^ 0x5bd1_e995_7f4a_7c15,
             sync_count: 0,
             agreed_at: None,
             ever_agreed: false,
@@ -758,6 +1391,18 @@ impl Follower {
             narrow_windows: 0,
             far_windows: 0,
             failed_lock: None,
+            syncs_refused: 0,
+            duplicate_syncs: 0,
+            sync_second: (i64::MIN, 0, 0),
+            delay_resps_refused: 0,
+            delay_reference: None,
+            delay_change: None,
+            grandmaster_taken_at: None,
+            delay_changed_at: None,
+            contested_count: 0,
+            contested_said: None,
+            contested_said_at: None,
+            was_contested: false,
         }
     }
 
@@ -791,6 +1436,9 @@ impl Follower {
         }
         match message {
             Message::Sync { origin_ns } => {
+                if !self.sync_heard(&header, origin_ns, rx_local_ns) {
+                    return;
+                }
                 if let Some(master) = self.master.as_mut() {
                     master.sync.stated_log = Some(header.log_interval);
                 }
@@ -811,18 +1459,21 @@ impl Follower {
                     );
                 }
             }
-            Message::FollowUp { precise_origin_ns } => match self.pending_sync {
-                Some((sequence, rx, correction)) if sequence == header.sequence_id => {
-                    self.pending_sync = None;
-                    self.forget_early_follow_ups(header.source);
-                    let origin = precise_origin_ns
-                        .saturating_add(correction)
-                        .saturating_add(header.correction_ns());
-                    self.add_sample(origin, rx);
+            Message::FollowUp { precise_origin_ns } => {
+                self.watch(&header, precise_origin_ns, rx_local_ns);
+                match self.pending_sync {
+                    Some((sequence, rx, correction)) if sequence == header.sequence_id => {
+                        self.pending_sync = None;
+                        self.forget_early_follow_ups(header.source);
+                        let origin = precise_origin_ns
+                            .saturating_add(correction)
+                            .saturating_add(header.correction_ns());
+                        self.add_sample(origin, rx);
+                    }
+                    // Read before its Sync: kept for it.
+                    _ => self.keep_early_follow_up(&header, precise_origin_ns, rx_local_ns),
                 }
-                // Read before its Sync: kept for it.
-                _ => self.keep_early_follow_up(&header, precise_origin_ns, rx_local_ns),
-            },
+            }
             Message::DelayResp {
                 receive_ns,
                 requesting,
@@ -834,6 +1485,12 @@ impl Follower {
                     return;
                 };
                 if sequence != header.sequence_id {
+                    return;
+                }
+                // An answer must come within a window of its request.
+                let after = rx_local_ns.saturating_sub(tx);
+                if !(0..=DELAY_RESP_WINDOW_NS).contains(&after) {
+                    self.delay_resps_refused += 1;
                     return;
                 }
                 self.pending_delay = None;
@@ -891,6 +1548,7 @@ impl Follower {
                 self.foreign.push(Foreign {
                     port: source,
                     announce,
+                    flags: header.flags,
                     arrivals: VecDeque::new(),
                     sequences: VecDeque::new(),
                     window_ns: MIN_FOREIGN_WINDOW_NS,
@@ -907,8 +1565,8 @@ impl Follower {
         // before it can: so a master that announces less often than it
         // says qualifies on its third Announce.
         let window_ns = (FOREIGN_MASTER_WINDOW
-            * announce_interval_ns(header.log_interval, record.gaps.largest()))
-        .max(MIN_FOREIGN_WINDOW_NS);
+            * announce_interval_ns(self.profile, header.log_interval, record.gaps.largest()))
+        .max(self.profile.min_foreign_window_ns());
         // The same Announce again (a copy by another path, a replay) is not
         // a second one: qualifying counts distinct sequenceIds (9.3.2.5).
         let again = record
@@ -927,8 +1585,9 @@ impl Follower {
             }
         }
         record.dropped = false;
-        record.timeout_ns = record.gaps.timeout_ns(header.log_interval);
+        record.timeout_ns = record.gaps.timeout_ns(self.profile, header.log_interval);
         record.announce = announce;
+        record.flags = header.flags;
         record.stated_log = header.log_interval;
         record.window_ns = window_ns;
         record.arrivals.push_back(now_ns);
@@ -1033,8 +1692,15 @@ impl Follower {
             candidate
                 .gaps
                 .push(now_ns.saturating_sub(candidate.last_seen_ns));
-            candidate.timeout_ns = candidate.gaps.timeout_ns(header.log_interval);
+            candidate.timeout_ns = candidate.gaps.timeout_ns(self.profile, header.log_interval);
+            let gaps = candidate.gaps.clone();
+            let extra = self.receipt_extra_ns(header.log_interval, &gaps);
+            let Some((candidate, _)) = self.candidate.as_mut() else {
+                return;
+            };
+            candidate.receipt_extra_ns = extra;
             candidate.announce = announce;
+            candidate.flags = header.flags;
             candidate.last_seen_ns = now_ns;
             candidate.sync.announced(now_ns);
             return;
@@ -1047,40 +1713,49 @@ impl Follower {
             // Counted even when no better than the master followed, so that
             // if that master goes, this one is ready to take its place.
             let qualified = self.qualify(header, announce, now_ns);
-            let better = self
-                .master
-                .as_ref()
-                .is_none_or(|m| standing(&announce, header.source) < standing(&m.announce, m.port));
-            if !better {
+            let receiver = self.identity;
+            let is_better = self.master.as_ref().is_none_or(|m| {
+                better((&announce, header.source), (&m.announce, m.port), receiver)
+            });
+            if !is_better {
                 return;
             }
             // A clock must qualify before it displaces the master followed
             // (or, for a clock that is serving, before it is followed at
             // all): so that a better identity heard once, as from a sender
             // that changes its identity at each Announce, unseats nobody.
-            // Known departure from 9.3.2.5: with no master yet, the first Announce heard is followed, for lock time.
-            if (self.master.is_some() || self.qualify_first) && !qualified {
+            // Known departure from 9.3.2.5 under the AES67 profile: with no
+            // master yet, the first Announce heard is followed, for lock
+            // time. Under ST 2059-2 the first master qualifies too.
+            let must_qualify =
+                self.master.is_some() || self.qualify_first || self.profile.follow_only();
+            if must_qualify && !qualified {
                 return;
             }
             // What the record measured carries over; with only this one
             // Announce heard, its stated interval is all there is.
             let record = self.foreign.iter().find(|f| f.port == header.source);
             let gaps = record.map(|f| f.gaps.clone()).unwrap_or_default();
-            let timeout_ns = gaps.timeout_ns(header.log_interval);
+            let timeout_ns = gaps.timeout_ns(self.profile, header.log_interval);
+            let receipt_extra_ns = self.receipt_extra_ns(header.log_interval, &gaps);
             let next = Master {
                 port: header.source,
                 announce,
+                flags: header.flags,
                 last_seen_ns: now_ns,
                 timeout_ns,
+                receipt_extra_ns,
                 gaps,
                 sync: SyncWatch::new(now_ns),
+                watch: ContestWatch::default(),
+                named: None,
             };
             // Make before break: while the master followed is healthy, the
             // better one waits for its first Sync, the lock kept meanwhile
             // (only one waits: the best).
             if self.healthy(now_ns) {
                 let best_waiting = self.candidate.as_ref().is_none_or(|(c, _)| {
-                    standing(&announce, header.source) < standing(&c.announce, c.port)
+                    better((&announce, header.source), (&c.announce, c.port), receiver)
                 });
                 if best_waiting {
                     self.foreign.retain(|f| f.port != header.source);
@@ -1098,10 +1773,38 @@ impl Follower {
             return;
         };
         master.gaps.push(now_ns.saturating_sub(master.last_seen_ns));
-        master.timeout_ns = master.gaps.timeout_ns(header.log_interval);
-        master.announce = announce;
+        master.timeout_ns = master.gaps.timeout_ns(self.profile, header.log_interval);
+        let gaps = master.gaps.clone();
+        let extra = self.receipt_extra_ns(header.log_interval, &gaps);
+        let Some(master) = self.master.as_mut() else {
+            return;
+        };
+        master.receipt_extra_ns = extra;
         master.last_seen_ns = now_ns;
         master.sync.announced(now_ns);
+        if announce.grandmaster == master.announce.grandmaster {
+            master.named = None;
+            master.announce = announce;
+            master.flags = header.flags;
+            return;
+        }
+        // Another grandmaster named: taken (with the rest of the Announce)
+        // once named twice in a row, and at most once in
+        // GRANDMASTER_CHANGE_NS; until then the Announces naming it wait.
+        let count = match master.named {
+            Some((named, count)) if named == announce.grandmaster => count + 1,
+            _ => 1,
+        };
+        master.named = Some((announce.grandmaster, count));
+        let spaced = self
+            .grandmaster_taken_at
+            .is_none_or(|at| now_ns.saturating_sub(at) >= GRANDMASTER_CHANGE_NS);
+        if count >= GRANDMASTER_NAMED && spaced {
+            master.named = None;
+            master.announce = announce;
+            master.flags = header.flags;
+            self.grandmaster_taken_at = Some(now_ns);
+        }
     }
 
     /// After the machine slept: everything measured is on a local clock
@@ -1216,10 +1919,12 @@ impl Follower {
         self.early_follow_ups.clear();
         self.pending_delay = None;
         self.samples.clear();
+        self.sums = Sums::default();
         self.fit = None;
         self.step_strikes = 0;
         self.delays.clear();
         self.delay_ns = None;
+        self.delay_reference = None;
         // A master followed afresh states its own interval.
         self.delay_interval_ns = DELAY_REQ_START_NS;
         self.agreed_at = None;
@@ -1387,10 +2092,12 @@ impl Follower {
             index += 1;
             keep
         });
+        self.sums = Sums::of(self.samples.iter());
         self.fit = Some(self.compute_fit());
         if fresh {
             self.delays.clear();
             self.delay_ns = None;
+            self.delay_reference = None;
             self.next_delay_req_ns = self.next_delay_req_ns.min(rx_ns);
         }
         self.agreed_at = Some(rx_ns);
@@ -1403,6 +2110,60 @@ impl Follower {
         self.window_offs.clear();
         self.narrow_windows = 0;
         self.far_windows = 0;
+    }
+
+    /// A Sync of the master followed: whether to process it. Only
+    /// [`MAX_SYNCS_PER_SECOND`] are, and as many exact copies; the rest are
+    /// dropped and counted. Watched for another host sending as the master
+    /// ([`ContestWatch`]), which changes nothing processed.
+    fn sync_heard(&mut self, header: &Header, origin_ns: i64, at: i64) -> bool {
+        let copy = self.watch(header, origin_ns, at) == Arrival::Copy;
+        let (since, syncs, copies) = &mut self.sync_second;
+        if at.saturating_sub(*since) >= 1_000_000_000 || at < *since {
+            (*since, *syncs, *copies) = (at, 0, 0);
+        }
+        let count = if copy { copies } else { syncs };
+        if *count >= MAX_SYNCS_PER_SECOND {
+            self.syncs_refused += 1;
+            return false;
+        }
+        *count += 1;
+        if copy {
+            self.duplicate_syncs += 1;
+        }
+        true
+    }
+
+    /// Notes a Sync or Follow_Up of the master followed for
+    /// [`ContestWatch`], and counts each time the master becomes contested,
+    /// said at most once in [`CONTEST_SAID_NS`].
+    fn watch(&mut self, header: &Header, origin_ns: i64, at: i64) -> Arrival {
+        let Some(master) = self.master.as_mut() else {
+            return Arrival::New;
+        };
+        // The content: what an exact copy repeats and another sender's
+        // message would not.
+        let content = (origin_ns as u64)
+            ^ (header.correction_ns() as u64).rotate_left(21)
+            ^ u64::from(header.flags).rotate_left(42)
+            ^ u64::from(header.log_interval as u8).rotate_left(58);
+        let heard = master
+            .watch
+            .hear(header.message_type, header.sequence_id, content, at);
+        let contested = master.watch.contested(at);
+        let port = master.port;
+        if contested && !self.was_contested {
+            self.contested_count += 1;
+            let quiet = self
+                .contested_said_at
+                .is_none_or(|then| at.saturating_sub(then) >= CONTEST_SAID_NS);
+            if quiet {
+                self.contested_said = Some(port);
+                self.contested_said_at = Some(at);
+            }
+        }
+        self.was_contested = contested;
+        heard
     }
 
     /// Records a Sync that left the master at `origin_ns` (PTP time) and
@@ -1448,19 +2209,69 @@ impl Follower {
         }
         self.sync_count += 1;
         self.samples.push_back((rx_ns, y));
+        self.sums.add((rx_ns, y));
+        // Summed from a reference over a minute old: summed afresh from
+        // the oldest held (a pass every minute), so the sums stay small.
+        if self
+            .sums
+            .reference
+            .is_some_and(|(xr, _)| rx_ns.saturating_sub(xr) > SUMS_REBASE_NS)
+        {
+            self.sums = Sums::of(self.samples.iter());
+        }
         while self.samples.len() > MAX_SAMPLES
             || self
                 .samples
                 .front()
                 .is_some_and(|&(x, _)| rx_ns - x > WINDOW_NS)
         {
-            self.samples.pop_front();
+            if let Some(old) = self.samples.pop_front() {
+                self.sums.remove(old);
+            }
         }
         self.fit = Some(self.compute_fit());
         self.judge_agreement(rx_ns);
     }
 
+    /// The least-squares line through the samples held, then again
+    /// without those more than twice the scatter from it (a packet delayed
+    /// in a switch or in this machine's network stack lands far from the
+    /// line). The first line comes from the running sums, at no cost that
+    /// grows with the window; only the second reads the samples, once.
     fn compute_fit(&self) -> Fit {
+        let &(x0, y_last) = self.samples.back().expect("at least one sample");
+        let span_ns = x0 - self.samples.front().map_or(x0, |&(x, _)| x);
+        let with_drift = self.samples.len() >= 4 && span_ns >= DRIFT_MIN_SPAN_NS;
+
+        let (mut slope, mut value, mut scatter) = self.sums.line(with_drift, x0, y_last);
+        if scatter > 0.0 {
+            // One pass: the points within twice the scatter, summed.
+            let mut kept = Sums {
+                reference: self.sums.reference,
+                ..Sums::default()
+            };
+            for &(x, y) in &self.samples {
+                let off = y.saturating_sub(y_last) as f64 - value - slope * (x - x0) as f64;
+                if off.abs() <= 2.0 * scatter {
+                    kept.add((x, y));
+                }
+            }
+            if kept.n >= 4 && (kept.n as usize) < self.samples.len() {
+                (slope, value, scatter) = kept.line(with_drift, x0, y_last);
+            }
+        }
+        Fit {
+            x0,
+            y0: y_last.saturating_add(value.round() as i64),
+            drift: slope,
+            rms_ns: scatter,
+        }
+    }
+
+    /// The fit as it was made before the running sums (0.1.0-beta.1):
+    /// passes over the samples, kept to check the sums against.
+    #[cfg(test)]
+    fn compute_fit_by_passes(&self) -> Fit {
         let &(x0, y_base) = self.samples.back().expect("at least one sample");
         let points: Vec<(f64, f64)> = self
             .samples
@@ -1527,7 +2338,40 @@ impl Follower {
             .saturating_sub(tx_ns)
             .saturating_sub(fit.at(tx_ns))
             / 2;
-        self.delay_ns = Some(self.delays.push(tx_ns, delay.max(0)));
+        if !(-LOCK_BOUND_NS..=MAX_PATH_DELAY_NS).contains(&delay) {
+            self.delay_resps_refused += 1;
+            return;
+        }
+        let delay = self.delays.push(tx_ns, delay.max(0));
+        self.delay_ns = Some(delay);
+        // The delay the lock stands on: a move beyond the lock bound from
+        // it withdraws the lock, which is claimed again on the next Syncs
+        // with the new delay, and is said, so that the time given never
+        // moves by it unannounced.
+        // At most one such change in PATH_CHANGE_GAP_NS: within it, the
+        // delay the lock stands on is kept (not the new one used).
+        match self.delay_reference {
+            Some(reference)
+                if (delay - reference).abs() > self.lock_bound_ns
+                    && self
+                        .delay_changed_at
+                        .is_some_and(|at| tx_ns.saturating_sub(at) < PATH_CHANGE_GAP_NS) =>
+            {
+                self.delay_ns = Some(reference);
+            }
+            Some(reference) if (delay - reference).abs() > self.lock_bound_ns => {
+                self.delay_change = Some((reference, delay));
+                self.delay_changed_at = Some(tx_ns);
+                self.delay_reference = Some(delay);
+                if self.agreed_at.is_some() {
+                    self.agreed_at = None;
+                    self.unlocked_samples = 0;
+                    self.far_windows = 0;
+                }
+            }
+            Some(_) => {}
+            None => self.delay_reference = Some(delay),
+        }
     }
 
     /// Returns a Delay_Req to send to the master's event port when one is
@@ -1539,7 +2383,7 @@ impl Follower {
         if self
             .candidate
             .as_ref()
-            .is_some_and(|(c, _)| now_local_ns - c.last_seen_ns > c.timeout_ns)
+            .is_some_and(|(c, _)| now_local_ns - c.last_seen_ns > c.timeout_ns + c.receipt_extra_ns)
         {
             self.candidate = None;
         }
@@ -1559,7 +2403,7 @@ impl Follower {
         if self
             .master
             .as_ref()
-            .is_some_and(|m| now_local_ns - m.last_seen_ns > m.timeout_ns)
+            .is_some_and(|m| now_local_ns - m.last_seen_ns > m.timeout_ns + m.receipt_extra_ns)
         {
             let dropped = self.master.take().expect("checked above");
             self.lost = Some(dropped.announce.grandmaster);
@@ -1571,6 +2415,7 @@ impl Follower {
             self.foreign.push(Foreign {
                 port: dropped.port,
                 announce: dropped.announce,
+                flags: dropped.flags,
                 arrivals: VecDeque::from([dropped.last_seen_ns]),
                 sequences: VecDeque::from([None]),
                 window_ns: MIN_FOREIGN_WINDOW_NS,
@@ -1661,6 +2506,33 @@ impl Follower {
         ((x as u128 * span) >> 64) as i64
     }
 
+    /// The random part of the Announce receipt time-out, drawn afresh each
+    /// time the time-out restarts (IEEE 1588-2019 9.2.6.12: uniform from 0
+    /// to one announce interval). Under ST 2059-2 only: the AES67 follower
+    /// keeps its fixed four intervals and 6 s floor, whose figures the
+    /// bench and its tests rely on, and already waits longer than the
+    /// standard's three to four intervals.
+    fn receipt_extra_ns(&mut self, stated_log: i8, gaps: &Gaps) -> i64 {
+        if self.profile != PtpProfile::St2059_2 {
+            return 0;
+        }
+        let interval = announce_interval_ns(self.profile, stated_log, gaps.largest());
+        self.receipt_rng = self.receipt_rng.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut x = self.receipt_rng;
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^= x >> 31;
+        // 0 to just under one interval.
+        ((x as u128 * interval.max(0) as u128) >> 64) as i64
+    }
+
+    /// Sets the generator for the random part of the receipt time-out, so
+    /// that a test sees the same draws each run.
+    #[cfg(test)]
+    fn seed_receipt_extra(&mut self, seed: u64) {
+        self.receipt_rng = seed;
+    }
+
     /// Sets the generator for the waits between Delay_Reqs, so that a test
     /// sees the same ones each run.
     #[cfg(test)]
@@ -1671,10 +2543,19 @@ impl Follower {
     /// The best other clock still heard that has qualified and is not
     /// barred.
     fn best_foreign(&self, now_ns: i64) -> Option<&Foreign> {
+        // Pairwise, as 9.3.2.2 b) asks: the comparison need not be a
+        // total order (one grandmaster's two paths are weighed by
+        // topology, two grandmasters by their data), so a best is kept
+        // and each other record compared with it.
         self.foreign
             .iter()
             .filter(|f| f.qualified() && f.present(now_ns) && !self.barred(f.port, now_ns))
-            .min_by_key(|f| standing(&f.announce, f.port))
+            .fold(None, |best: Option<&Foreign>, f| match best {
+                Some(b) if !better((&f.announce, f.port), (&b.announce, b.port), self.identity) => {
+                    Some(b)
+                }
+                _ => Some(f),
+            })
     }
 
     /// Follows [`Follower::best_foreign`], if there is one, at once.
@@ -1682,21 +2563,27 @@ impl Follower {
         let best = self.best_foreign(now_ns).map(|f| {
             (
                 f.port,
-                f.announce,
+                (f.announce, f.flags),
                 f.last_ns(),
-                f.gaps.timeout_ns(f.stated_log),
+                f.gaps.timeout_ns(self.profile, f.stated_log),
                 f.gaps.clone(),
+                f.stated_log,
             )
         });
-        if let Some((port, announce, last_seen_ns, timeout_ns, gaps)) = best {
+        if let Some((port, (announce, flags), last_seen_ns, timeout_ns, gaps, stated_log)) = best {
             self.foreign.retain(|f| f.port != port);
+            let receipt_extra_ns = self.receipt_extra_ns(stated_log, &gaps);
             self.master = Some(Master {
                 port,
                 announce,
+                flags,
                 last_seen_ns,
                 timeout_ns,
+                receipt_extra_ns,
                 gaps,
                 sync: SyncWatch::new(now_ns),
+                watch: ContestWatch::default(),
+                named: None,
             });
         }
     }
@@ -1732,6 +2619,57 @@ impl Follower {
             && self.samples.len() >= LOCK_SAMPLES
             && self.agreed_at.is_some()
             && self.delay_ns.is_some()
+    }
+
+    /// Syncs from the master followed dropped unprocessed since this
+    /// follower started: beyond 256 new Syncs and 256 exact copies in a
+    /// second, a bound on the work only.
+    pub fn syncs_refused(&self) -> u64 {
+        self.syncs_refused
+    }
+
+    /// Exact copies of a Sync from the master followed already heard (the
+    /// same sequenceId and content), since this follower started:
+    /// processed as at 0.1.0-beta.1, counted only.
+    pub fn duplicate_syncs(&self) -> u64 {
+        self.duplicate_syncs
+    }
+
+    /// Delay_Resps from the master followed not used since this follower
+    /// started: a path delay over 10 ms or under -1 ms, or an answer more
+    /// than 1 s after its request.
+    pub fn delay_resps_refused(&self) -> u64 {
+        self.delay_resps_refused
+    }
+
+    /// A change of the path delay beyond the lock bound, as (from, to) in
+    /// nanoseconds, once: the lock was withdrawn with it, and is claimed
+    /// again on the next Syncs, so that the time given moves only with a
+    /// new lock (and the step or slew it brings) and never silently.
+    pub fn take_path_delay_change(&mut self) -> Option<(i64, i64)> {
+        self.delay_change.take()
+    }
+
+    /// What the Announce of the master followed says of its grandmaster's
+    /// time, as last taken: `None` when no master is followed.
+    pub fn grandmaster_quality(&self) -> Option<GrandmasterQuality> {
+        let master = self.master.as_ref()?;
+        Some(GrandmasterQuality::of(&master.announce, master.flags))
+    }
+
+    /// How many times the master followed was found contested: messages
+    /// under its one port identity that no single master sends (one
+    /// sequenceId with two contents, two numberings advancing at once, or
+    /// many numberings begun; `docs/robustness.md`). Detection only: what
+    /// is measured does not change.
+    pub fn master_contested(&self) -> u64 {
+        self.contested_count
+    }
+
+    /// The master's port identity, once each time it is found contested
+    /// (at most once a minute).
+    pub fn take_contested(&mut self) -> Option<PortIdentity> {
+        self.contested_said.take()
     }
 
     /// minorVersionPTP of the master followed (0 for IEEE 1588-2008, 1 for
@@ -1816,6 +2754,17 @@ pub(crate) mod tests {
         path_ns: i64,
         sequence: u16,
         seed: u64,
+        /// A step of the master's time, added from now on.
+        step_ns: i64,
+        /// The Sync interval stated, when not the one sent at.
+        stated_log: Option<i8>,
+        /// Which Syncs are lost on the way, by sequence number and time.
+        drop_sync: fn(u16, i64) -> bool,
+        /// Every Sync and Follow_Up delivered twice, 5 us apart.
+        duplicate: bool,
+        /// From local time `.0` on, the master's time runs `.1` faster
+        /// (a change of drift: a ramp from there).
+        ramp: (i64, f64),
     }
 
     impl Network {
@@ -1835,11 +2784,22 @@ pub(crate) mod tests {
                 path_ns: DELAY_NS,
                 sequence: 0,
                 seed: 0x9e37_79b9_7f4a_7c15,
+                step_ns: 0,
+                stated_log: None,
+                drop_sync: |_, _| false,
+                duplicate: false,
+                ramp: (i64::MAX, 0.0),
             }
         }
 
         fn ptp_at(&self, local_ns: i64) -> i64 {
-            PTP_START + local_ns + (local_ns as f64 * self.drift) as i64
+            let (from, rate) = self.ramp;
+            let ramped = if local_ns > from {
+                ((local_ns - from) as f64 * rate) as i64
+            } else {
+                0
+            };
+            PTP_START + local_ns + (local_ns as f64 * self.drift) as i64 + self.step_ns + ramped
         }
 
         fn lateness(&mut self) -> i64 {
@@ -1861,7 +2821,7 @@ pub(crate) mod tests {
                 correction: 0,
                 source: self.master,
                 sequence_id: sequence,
-                log_interval: self.log_sync,
+                log_interval: self.stated_log.unwrap_or(self.log_sync),
             }
         }
 
@@ -1881,7 +2841,8 @@ pub(crate) mod tests {
             self.sequence = self.sequence.wrapping_add(1);
             let origin = self.ptp_at(now);
             let arrival = now + self.path_ns + self.lateness();
-            if self.two_step {
+            if (self.drop_sync)(self.sequence, now) {
+            } else if self.two_step {
                 let sync = ptp::write(
                     &self.header(ptp::SYNC, self.sequence),
                     &Message::Sync { origin_ns: 0 },
@@ -1901,6 +2862,10 @@ pub(crate) mod tests {
                     follower.handle_message(&sync, arrival);
                     follower.handle_message(&follow_up, arrival + 1_000);
                 }
+                if self.duplicate {
+                    follower.handle_message(&sync, arrival + 5_000);
+                    follower.handle_message(&follow_up, arrival + 6_000);
+                }
             } else {
                 let sync = ptp::write(
                     &self.header(ptp::SYNC, self.sequence),
@@ -1908,6 +2873,9 @@ pub(crate) mod tests {
                 )
                 .unwrap();
                 follower.handle_message(&sync, arrival);
+                if self.duplicate {
+                    follower.handle_message(&sync, arrival + 5_000);
+                }
             }
 
             if self.manual_delay {
@@ -2286,6 +3254,42 @@ pub(crate) mod tests {
         // Grandmaster 3 (lower identity) beats 5 whatever the steps.
         assert!(takes_over((9, 5, 0), (8, 3, 4)));
         assert!(!takes_over((8, 3, 4), (9, 5, 0)));
+    }
+
+    /// As [`takes_over`], with each Announce's grandmasterPriority1 given
+    /// too: (sender, grandmaster, steps, priority1).
+    fn takes_over_with(first: (u8, u8, u16, u8), other: (u8, u8, u16, u8)) -> bool {
+        let mut follower = Follower::new(0, port(99));
+        follower.handle_message(&announce_from(first.0, first.1, first.2, first.3, 1), 0);
+        assert_eq!(follower.status().master, Some(port(first.0)));
+        let mut network = Network::new(port(first.0));
+        let mut now = 0;
+        for _ in 0..40 {
+            network.tick(&mut follower, now);
+            now += 125_000_000;
+        }
+        follower.handle_message(&announce_from(other.0, other.1, other.2, other.3, 1), now);
+        follower.handle_message(
+            &announce_from(other.0, other.1, other.2, other.3, 2),
+            now + 1_000_000_000,
+        );
+        follower.candidate.as_ref().map(|(c, _)| c.port) == Some(port(other.0))
+            || follower.status().master == Some(port(other.0))
+    }
+
+    #[test]
+    fn two_paths_naming_one_grandmaster_are_compared_by_topology_alone() {
+        // IEEE 1588-2019 9.3.4, Figure 34: when the grandmaster identities
+        // are equal the comparison goes straight to Figure 35 (steps
+        // removed, then identities), whatever else the two Announces say
+        // of that grandmaster. Here the longer path carries a better
+        // priority1 (stale data, or a boundary clock that rewrote it); the
+        // shorter path still wins.
+        assert!(takes_over_with((3, 5, 2, 50), (4, 5, 1, 100)));
+        assert!(!takes_over_with((4, 5, 1, 100), (3, 5, 2, 50)));
+        // Equal steps: the lower sender, whatever the priorities say.
+        assert!(takes_over_with((6, 5, 1, 50), (4, 5, 1, 100)));
+        assert!(!takes_over_with((4, 5, 1, 100), (6, 5, 1, 50)));
     }
 
     #[test]
@@ -4307,6 +5311,1252 @@ pub(crate) mod tests {
                 corrected >= WRONG,
                 "the daemon's correction ran: {corrected}"
             );
+        }
+    }
+
+    /// The data set comparison of IEEE 1588-2019 9.3.4, one table row per
+    /// branch of Figures 34 and 35, each checked in both orderings.
+    mod data_set_comparison {
+        use super::*;
+
+        fn id(last: u8, port: u16) -> PortIdentity {
+            PortIdentity {
+                clock: ClockIdentity([0, 0, 0, 0, 0, 0, 0, last]),
+                port,
+            }
+        }
+
+        /// An Announce naming grandmaster `gm`, otherwise a device at its
+        /// defaults.
+        fn gm(last: u8) -> Announce {
+            Announce {
+                origin_ns: 0,
+                utc_offset: 37,
+                priority1: 128,
+                clock_class: 248,
+                clock_accuracy: 0xfe,
+                variance: 0xffff,
+                priority2: 128,
+                grandmaster: ClockIdentity([0, 0, 0, 0, 0, 0, 0, last]),
+                steps_removed: 0,
+                time_source: 0xa0,
+            }
+        }
+
+        /// What comparing B with A gives, when comparing A with B gave
+        /// `forward`.
+        fn mirrored(forward: Comparison) -> Comparison {
+            match forward {
+                Comparison::ABetter => Comparison::BBetter,
+                Comparison::ABetterByTopology => Comparison::BBetterByTopology,
+                Comparison::BBetter => Comparison::ABetter,
+                Comparison::BBetterByTopology => Comparison::ABetterByTopology,
+                same => same,
+            }
+        }
+
+        /// Compares A with B and B with A: the second must mirror the
+        /// first.
+        fn both_ways(a: DataSet, b: DataSet) -> Comparison {
+            let forward = compare_data_sets(a, b);
+            assert_eq!(compare_data_sets(b, a), mirrored(forward), "{a:?} {b:?}");
+            forward
+        }
+
+        fn set(announce: &Announce, sender: PortIdentity, receiver: PortIdentity) -> DataSet<'_> {
+            DataSet {
+                announce,
+                sender,
+                receiver,
+            }
+        }
+
+        #[test]
+        fn figure_34_two_grandmasters_each_step_decides_in_order() {
+            // Each row: A wins at exactly this step, every earlier one
+            // equal, every later one tilted towards B so that a step taken
+            // out of order would show.
+            type Tilt = fn(&mut Announce, &mut Announce);
+            let rows: [(&str, Tilt); 6] = [
+                ("priority1", |a, b| {
+                    a.priority1 = 100;
+                    b.priority1 = 101;
+                    (b.clock_class, b.clock_accuracy, b.variance, b.priority2) = (6, 0x20, 0, 0);
+                }),
+                ("clockClass", |a, b| {
+                    a.clock_class = 7;
+                    b.clock_class = 248;
+                    (b.clock_accuracy, b.variance, b.priority2) = (0x20, 0, 0);
+                }),
+                ("clockAccuracy", |a, b| {
+                    a.clock_accuracy = 0x21;
+                    b.clock_accuracy = 0x22;
+                    (b.variance, b.priority2) = (0, 0);
+                }),
+                ("offsetScaledLogVariance", |a, b| {
+                    a.variance = 0x4e5d;
+                    b.variance = 0x4e5e;
+                    b.priority2 = 0;
+                }),
+                ("priority2", |a, b| {
+                    a.priority2 = 1;
+                    b.priority2 = 2;
+                }),
+                ("grandmaster identity", |_, _| {}),
+            ];
+            for (step, tilt) in rows {
+                // A's grandmaster has the lower identity only in the last
+                // row; before it, B's is lower, so that identity is not
+                // what decides.
+                let last_row = step == "grandmaster identity";
+                let (mut a, mut b) = if last_row {
+                    (gm(1), gm(2))
+                } else {
+                    (gm(2), gm(1))
+                };
+                // Topology tilted towards B too: B is the nearer, from the
+                // lower sender.
+                a.steps_removed = 7;
+                tilt(&mut a, &mut b);
+                let got = both_ways(set(&a, id(9, 1), id(50, 1)), set(&b, id(8, 1), id(50, 1)));
+                assert_eq!(got, Comparison::ABetter, "{step}");
+            }
+        }
+
+        #[test]
+        fn figure_34_equal_grandmasters_skip_to_topology_whatever_their_data() {
+            let mut a = gm(5);
+            let b = gm(5);
+            a.priority1 = 0;
+            a.clock_class = 6;
+            a.steps_removed = 3;
+            // B is nearer by two steps: better outright.
+            let mut b2 = b;
+            b2.steps_removed = 1;
+            assert_eq!(
+                both_ways(set(&a, id(2, 1), id(50, 1)), set(&b2, id(3, 1), id(50, 1))),
+                Comparison::BBetter
+            );
+        }
+
+        #[test]
+        fn figure_35_steps_removed_more_than_one_apart() {
+            for (a_steps, b_steps, expected) in [
+                (0, 2, Comparison::ABetter),
+                (3, 1, Comparison::BBetter),
+                (0, 254, Comparison::ABetter),
+                (254, 0, Comparison::BBetter),
+            ] {
+                let (mut a, mut b) = (gm(5), gm(5));
+                a.steps_removed = a_steps;
+                b.steps_removed = b_steps;
+                // Senders chosen so that their order would say otherwise.
+                let got = both_ways(set(&a, id(9, 1), id(50, 1)), set(&b, id(1, 1), id(50, 1)));
+                assert_eq!(got, expected, "{a_steps} {b_steps}");
+            }
+        }
+
+        #[test]
+        fn figure_35_steps_removed_one_apart_receiver_against_sender() {
+            // A one step further than B. Receiver of A below its sender:
+            // B better; above: B better by topology; the same port: error-1.
+            for (receiver, sender, expected) in [
+                (id(3, 1), id(4, 1), Comparison::BBetter),
+                (id(4, 1), id(4, 2), Comparison::BBetter),
+                (id(5, 1), id(4, 1), Comparison::BBetterByTopology),
+                (id(4, 3), id(4, 2), Comparison::BBetterByTopology),
+                (id(4, 1), id(4, 1), Comparison::SamePort),
+            ] {
+                let (mut a, mut b) = (gm(5), gm(5));
+                a.steps_removed = 2;
+                b.steps_removed = 1;
+                let got = both_ways(set(&a, sender, receiver), set(&b, id(200, 1), receiver));
+                assert_eq!(got, expected, "{receiver:?} {sender:?}");
+            }
+        }
+
+        #[test]
+        fn figure_35_equal_steps_sender_then_receiving_port() {
+            for (a_sender, b_sender, a_port, b_port, expected) in [
+                (id(3, 1), id(4, 1), 1, 1, Comparison::ABetterByTopology),
+                (id(4, 2), id(4, 1), 1, 1, Comparison::BBetterByTopology),
+                // One sender heard on two ports: the lower port number.
+                (id(4, 1), id(4, 1), 1, 2, Comparison::ABetterByTopology),
+                (id(4, 1), id(4, 1), 3, 2, Comparison::BBetterByTopology),
+                // The same sender on the same port: error-2.
+                (id(4, 1), id(4, 1), 1, 1, Comparison::Duplicate),
+            ] {
+                let (a, b) = (gm(5), gm(5));
+                let got = both_ways(
+                    set(&a, a_sender, id(50, a_port)),
+                    set(&b, b_sender, id(50, b_port)),
+                );
+                assert_eq!(got, expected, "{a_sender:?} {b_sender:?}");
+            }
+        }
+
+        #[test]
+        fn only_a_win_or_a_win_by_topology_counts_as_better() {
+            assert!(Comparison::ABetter.a_wins());
+            assert!(Comparison::ABetterByTopology.a_wins());
+            for other in [
+                Comparison::BBetter,
+                Comparison::BBetterByTopology,
+                Comparison::SamePort,
+                Comparison::Duplicate,
+            ] {
+                assert!(!other.a_wins(), "{other:?}");
+            }
+        }
+
+        #[test]
+        fn the_best_of_several_qualified_masters_is_found_pairwise() {
+            // Three qualified clocks, then the master goes: the best of the
+            // three is followed. 6 and 7 name grandmaster 5 at 2 and 1
+            // steps, 6 with a better priority1 on its (longer) path; 8 is a
+            // worse grandmaster. By topology 7 wins.
+            let mut follower = Follower::new(0, port(99));
+            follower.handle_message(&announce_from(1, 1, 0, 10, 1), 0);
+            assert_eq!(follower.status().master, Some(port(1)));
+            let mut now = 0;
+            for n in 1..=3u16 {
+                now += 1_000_000_000;
+                follower.handle_message(&announce_from(1, 1, 0, 10, n + 1), now);
+                follower.handle_message(&announce_from(6, 5, 2, 50, n), now);
+                follower.handle_message(&announce_from(7, 5, 1, 100, n), now);
+                follower.handle_message(&announce_from(8, 8, 0, 120, n), now);
+            }
+            // Master 1 stops; others go on.
+            let mut n = 4;
+            while follower.status().master == Some(port(1)) {
+                now += 1_000_000_000;
+                follower.handle_message(&announce_from(6, 5, 2, 50, n), now);
+                follower.handle_message(&announce_from(7, 5, 1, 100, n), now);
+                follower.handle_message(&announce_from(8, 8, 0, 120, n), now);
+                follower.poll_delay_req(now);
+                n += 1;
+                assert!(n < 20, "master 1 never timed out");
+            }
+            assert_eq!(follower.status().master, Some(port(7)));
+        }
+    }
+
+    /// Qualification (1588-2019 9.3.2.4.5, 9.3.2.5) and the Announce
+    /// receipt time-out (9.2.6.12) with the state that follows it.
+    mod qualification_and_timeout {
+        use super::*;
+
+        /// Follows port 1, locked, then hears port 2 (better) twice, `gap`
+        /// apart, both stating log 0: whether 2 qualified.
+        fn qualifies_after(gap_ns: i64) -> bool {
+            let (mut follower, now) = locked_to_one();
+            follower.handle_message(&announce_from(2, 2, 0, 100, 1), now);
+            follower.handle_message(&announce_from(2, 2, 0, 100, 2), now + gap_ns);
+            // Waiting for its first Sync while the master is healthy, or,
+            // with the master's Syncs overdue, followed at once.
+            follower.candidate.is_some() || follower.status().master == Some(port(2))
+        }
+
+        #[test]
+        fn two_distinct_announces_within_the_window_qualify_and_not_beyond_it() {
+            // FOREIGN_MASTER_THRESHOLD 2 within FOREIGN_MASTER_TIME_WINDOW
+            // of 4 announce intervals (4 s at log 0, which is also this
+            // follower's floor in the AES67 profile).
+            assert!(qualifies_after(1_000_000_000));
+            assert!(qualifies_after(4_000_000_000));
+            assert!(!qualifies_after(4_000_000_001));
+            assert!(!qualifies_after(9_000_000_000));
+        }
+
+        #[test]
+        fn a_foreign_master_one_announce_short_is_not_followed_when_the_master_goes() {
+            let (mut follower, now) = locked_to_one();
+            // A lesser clock heard once, long enough before the master goes.
+            follower.handle_message(&announce_from(2, 2, 0, 200, 1), now);
+            assert!(follower.poll_delay_req(now + 7_000_000_000).is_none());
+            assert_eq!(follower.status().state, LockState::NoMaster);
+            assert_eq!(follower.take_lost(), Some(port(1).clock));
+        }
+
+        #[test]
+        fn on_the_time_out_a_qualified_lesser_master_is_followed_at_once() {
+            // Figure 31: the time-out takes the port to LISTENING, and the
+            // next decision (S1) makes the best qualified foreign master
+            // the parent; here, at the same instant.
+            let (mut follower, now) = locked_to_one();
+            follower.handle_message(&announce_from(2, 2, 0, 200, 1), now);
+            follower.handle_message(&announce_from(2, 2, 0, 200, 2), now + 1_000_000_000);
+            follower.handle_message(&announce_from(2, 2, 0, 200, 3), now + 2_000_000_000);
+            assert_eq!(follower.status().master, Some(port(1)));
+            // The master's last Announce was at `now - 1 s`; 4 intervals
+            // (AES67 profile) and at least 6 s later it is dropped.
+            follower.poll_delay_req(now + 2_500_000_000);
+            assert_eq!(follower.status().master, Some(port(1)));
+            assert!(follower.poll_delay_req(now + 5_000_000_001).is_none());
+            assert_eq!(follower.take_lost(), Some(port(1).clock));
+            assert_eq!(follower.status().master, Some(port(2)));
+            assert_eq!(follower.status().state, LockState::Locking);
+        }
+    }
+
+    /// The ST 2059-2 follower ([`PtpProfile::St2059_2`]) against the AES67
+    /// one, on Announces alone.
+    mod st2059_2 {
+        use super::*;
+
+        const S: i64 = 1_000_000_000;
+
+        /// An Announce from `sender` (its own grandmaster) in `domain`,
+        /// stating `log` as its interval, numbered `sequence`.
+        fn announce_in(domain: u8, sender: u8, log: i8, sequence: u16) -> Vec<u8> {
+            let header = Header {
+                message_type: ptp::ANNOUNCE,
+                domain,
+                flags: 0,
+                correction: 0,
+                source: port(sender),
+                sequence_id: sequence,
+                log_interval: log,
+            };
+            ptp::write(&header, &Message::Announce(announce(128, port(sender)))).unwrap()
+        }
+
+        fn interval_ns(log: i8) -> i64 {
+            if log >= 0 {
+                S << log
+            } else {
+                S >> -log
+            }
+        }
+
+        /// A follower under `profile` in domain 127 that has heard port 1
+        /// announce `count` times, every interval it states (`log`), from
+        /// 0 on; its draws of the receipt time-out's random part start
+        /// from `seed` when given. Gives it and the last Announce's time.
+        fn heard(profile: PtpProfile, log: i8, count: u16, seed: Option<u64>) -> (Follower, i64) {
+            let mut follower = Follower::with_profile(127, port(99), profile);
+            if let Some(seed) = seed {
+                follower.seed_receipt_extra(seed);
+            }
+            let step = interval_ns(log);
+            for n in 0..count {
+                follower.handle_message(&announce_in(127, 1, log, n), i64::from(n) * step);
+            }
+            assert_eq!(follower.status().master, Some(port(1)), "{profile:?} {log}");
+            (follower, i64::from(count - 1) * step)
+        }
+
+        /// How long after its last Announce the master is kept, to the
+        /// nanosecond: lost at that time plus 1 ns, kept at that time.
+        /// Polling changes nothing before the loss, so each probe is a
+        /// follower heard afresh.
+        fn lost_after_seeded(profile: PtpProfile, log: i8, count: u16, seed: Option<u64>) -> i64 {
+            let kept_at = |after: i64| {
+                let (mut follower, last) = heard(profile, log, count, seed);
+                follower.poll_delay_req(last + after);
+                follower.status().master.is_some()
+            };
+            let (mut kept, mut lost) = (0i64, 100 * S);
+            assert!(!kept_at(lost), "never lost");
+            while lost - kept > 1 {
+                let middle = kept + (lost - kept) / 2;
+                if kept_at(middle) {
+                    kept = middle;
+                } else {
+                    lost = middle;
+                }
+            }
+            let (mut follower, last) = heard(profile, log, count, seed);
+            follower.poll_delay_req(last + lost);
+            assert_eq!(follower.take_lost(), Some(port(1).clock));
+            kept
+        }
+
+        fn lost_after(profile: PtpProfile, log: i8, count: u16) -> i64 {
+            lost_after_seeded(profile, log, count, None)
+        }
+
+        #[test]
+        fn a_master_is_lost_three_to_four_stated_intervals_after_its_last_announce() {
+            // 1588-2019 9.2.6.12: three intervals (ST 2059-2 6.5.2) plus a
+            // random part from 0 to one interval.
+            for log in -3..=1i8 {
+                let interval = interval_ns(log);
+                for seed in 0..8 {
+                    let kept = lost_after_seeded(PtpProfile::St2059_2, log, 4, Some(seed));
+                    assert!(
+                        (3 * interval..4 * interval).contains(&kept),
+                        "log {log} seed {seed}: {kept}"
+                    );
+                }
+                let kept = lost_after(PtpProfile::St2059_2, log, 4);
+                assert!((3 * interval..4 * interval).contains(&kept), "log {log}");
+            }
+        }
+
+        #[test]
+        fn the_random_part_of_the_time_out_is_spread_and_repeatable() {
+            let kept: Vec<i64> = (0..16)
+                .map(|seed| lost_after_seeded(PtpProfile::St2059_2, 0, 4, Some(seed)))
+                .collect();
+            let (low, high) = (*kept.iter().min().unwrap(), *kept.iter().max().unwrap());
+            assert!(high - low > S / 2, "{kept:?}");
+            // The same seed, the same time.
+            assert_eq!(
+                lost_after_seeded(PtpProfile::St2059_2, 0, 4, Some(5)),
+                kept[5]
+            );
+            // Drawn afresh at each Announce: one more Announce, another draw.
+            let one_more = lost_after_seeded(PtpProfile::St2059_2, 0, 5, Some(5));
+            assert!((3 * S..4 * S).contains(&one_more));
+        }
+
+        #[test]
+        fn the_aes67_follower_keeps_four_intervals_and_its_6_s_floor() {
+            // Unchanged by the profile's coming: log -3 to 0 are held to
+            // 1 s, so 6 s; at log 1, four of 2 s.
+            for log in -3..=1i8 {
+                let expected = if log == 1 { 8 * S } else { 6 * S };
+                assert_eq!(
+                    lost_after(PtpProfile::Aes67Media, log, 4),
+                    expected,
+                    "log {log}"
+                );
+            }
+        }
+
+        #[test]
+        fn the_first_master_is_followed_only_once_it_qualifies() {
+            // 9.3.2.5 c): two distinct Announces within four of its
+            // intervals; at log -3 that is 0.5 s.
+            let mut follower = Follower::with_profile(127, port(99), PtpProfile::St2059_2);
+            follower.handle_message(&announce_in(127, 1, -3, 1), 0);
+            assert_eq!(follower.status().state, LockState::NoMaster);
+            follower.handle_message(&announce_in(127, 1, -3, 1), S / 8);
+            assert_eq!(follower.status().state, LockState::NoMaster, "a copy");
+            follower.handle_message(&announce_in(127, 1, -3, 2), S / 4);
+            assert_eq!(follower.status().master, Some(port(1)));
+            // The AES67 follower, as ever, on the first.
+            let mut aes67 = Follower::new(127, port(99));
+            aes67.handle_message(&announce_in(127, 1, -3, 1), 0);
+            assert_eq!(aes67.status().master, Some(port(1)));
+        }
+
+        #[test]
+        fn the_qualification_window_is_four_stated_intervals_without_a_floor() {
+            for (log, gap, qualifies) in [
+                (-3, S / 2, true),
+                (-3, S / 2 + 1, false),
+                (-1, 2 * S, true),
+                (-1, 2 * S + 1, false),
+                (1, 8 * S, true),
+                (1, 8 * S + 1, false),
+            ] {
+                let mut follower = Follower::with_profile(127, port(99), PtpProfile::St2059_2);
+                follower.handle_message(&announce_in(127, 1, log, 1), 0);
+                follower.handle_message(&announce_in(127, 1, log, 2), gap);
+                assert_eq!(
+                    follower.status().master == Some(port(1)),
+                    qualifies,
+                    "log {log}, gap {gap}"
+                );
+            }
+        }
+
+        #[test]
+        fn other_domains_are_not_heard() {
+            let mut follower = Follower::with_profile(127, port(99), PtpProfile::St2059_2);
+            for n in 0..4 {
+                follower.handle_message(&announce_in(0, 1, 0, n), i64::from(n) * S);
+            }
+            assert_eq!(follower.status().state, LockState::NoMaster);
+        }
+
+        #[test]
+        fn an_interval_stated_outside_the_profile_is_held_to_it_and_lengthened_by_gaps() {
+            // Stated log 3 (8 s), outside -3..+1: held to 2 s, but its gaps
+            // (8 s) are measured, so it is kept three of them, 24 s, and
+            // lost within one more (the random part).
+            let mut follower = Follower::with_profile(127, port(99), PtpProfile::St2059_2);
+            for n in 0..4u16 {
+                follower.handle_message(&announce_in(127, 1, 3, n), i64::from(n) * 8 * S);
+            }
+            let last = 24 * S;
+            follower.poll_delay_req(last + 24 * S);
+            assert_eq!(follower.status().master, Some(port(1)));
+            follower.poll_delay_req(last + 32 * S);
+            assert_eq!(follower.status().state, LockState::NoMaster);
+            // Stated 0x7F (not a value at all): held to +1, 2 s.
+            assert_eq!(
+                announce_interval_ns(PtpProfile::St2059_2, 0x7f, None),
+                2 * S
+            );
+            assert_eq!(
+                announce_interval_ns(PtpProfile::St2059_2, -128, None),
+                S / 8
+            );
+        }
+
+        #[test]
+        fn the_profiles_say_their_defaults() {
+            let p = PtpProfile::St2059_2;
+            assert_eq!(
+                (
+                    p.default_domain(),
+                    p.announce_receipt_timeout(),
+                    p.follow_only()
+                ),
+                (127, 3, true)
+            );
+            assert!(p.allows_domain(0) && p.allows_domain(127) && !p.allows_domain(128));
+            let a = PtpProfile::default();
+            assert_eq!(a, PtpProfile::Aes67Media);
+            assert_eq!(
+                (
+                    a.default_domain(),
+                    a.announce_receipt_timeout(),
+                    a.follow_only()
+                ),
+                (0, 4, false)
+            );
+            assert!(a.allows_domain(255));
+        }
+    }
+
+    /// The work each accepted Sync costs on the receiving thread, with the
+    /// fit's window full (2048 Syncs, 16 s at 128 a second).
+    mod work_per_sync {
+        use super::*;
+
+        /// Mean time per Sync handled (and the fit refitted), in ns, over
+        /// `count` Syncs once the window is full.
+        fn mean_ns(count: u32) -> f64 {
+            let mut network = Network::new(port(1));
+            network.log_sync = -7;
+            network.jitter_ns = 20_000;
+            let mut follower = Follower::new(0, port(99));
+            let now = network.run(&mut follower, 0, 17);
+            assert_eq!(follower.samples.len(), MAX_SAMPLES);
+            let step = 1_000_000_000 >> 7;
+            let started = std::time::Instant::now();
+            let mut at = now;
+            for _ in 0..count {
+                network.tick(&mut follower, at);
+                at += step;
+            }
+            started.elapsed().as_nanos() as f64 / f64::from(count)
+        }
+
+        #[test]
+        fn a_sync_with_the_window_full_costs_a_bounded_time() {
+            let mean = mean_ns(512);
+            println!("measured: {mean:.0} ns per Sync with 2048 samples held");
+            // Generous for an unoptimised build on a loaded machine; the
+            // figure printed is what to compare.
+            assert!(mean < 2_000_000.0, "{mean:.0} ns per Sync");
+        }
+
+        #[test]
+        fn the_running_sums_agree_with_sums_made_afresh() {
+            let mut network = Network::new(port(1));
+            network.log_sync = -7;
+            network.jitter_ns = 50_000;
+            let mut follower = Follower::new(0, port(99));
+            // Past several rebases of the reference.
+            network.run(&mut follower, 0, 300);
+            let fresh = Sums::of(follower.samples.iter());
+            let held = follower.sums;
+            let at = follower.samples.back().unwrap().0;
+            let base = follower.samples.back().unwrap().1;
+            let (a, b) = (held.line(true, at, base), fresh.line(true, at, base));
+            assert!((a.0 - b.0).abs() < 1e-12, "{a:?} {b:?}");
+            assert!((a.1 - b.1).abs() < 1.0, "{a:?} {b:?}");
+            assert_eq!(held.n, follower.samples.len() as i128);
+            // And the fit agrees with the one made by passes before the
+            // sums: the same time within a nanosecond, the same drift and
+            // scatter within rounding.
+            let (new, old) = (follower.compute_fit(), follower.compute_fit_by_passes());
+            assert_eq!(new.x0, old.x0);
+            assert!((new.y0 - old.y0).abs() <= 1, "{new:?} {old:?}");
+            assert!((new.drift - old.drift).abs() < 1e-12, "{new:?} {old:?}");
+            assert!(
+                (new.rms_ns - old.rms_ns).abs() < 1e-3 * old.rms_ns.max(1.0),
+                "{new:?} {old:?}"
+            );
+        }
+    }
+
+    /// The one bound on Syncs from the master followed: 256 a second
+    /// processed, a bound on work, which no honest master reaches.
+    mod sync_cap {
+        use super::*;
+
+        #[test]
+        fn the_fastest_profile_rate_with_every_sync_twice_is_never_dropped() {
+            let mut network = Network::new(port(1));
+            network.log_sync = -7;
+            network.jitter_ns = 20_000;
+            network.duplicate = true;
+            let mut follower = Follower::new(0, port(99));
+            network.run(&mut follower, 0, 30);
+            assert!(follower.locked());
+            assert_eq!(follower.syncs_refused(), 0);
+            assert!(follower.duplicate_syncs() >= 30 * 127);
+        }
+
+        #[test]
+        fn past_256_in_a_second_syncs_are_dropped_and_counted() {
+            let mut network = Network::new(port(1));
+            network.two_step = false;
+            let mut follower = Follower::new(0, port(99));
+            let now = network.run(&mut follower, 0, 5);
+            let count = follower.sync_count;
+            // 512 numbered Syncs within one second, after a quiet one.
+            for k in 0..512i64 {
+                let at = now + 1_000_000_000 + k * 1_000_000;
+                network.sequence = network.sequence.wrapping_add(1);
+                let sync = ptp::write(
+                    &network.header(ptp::SYNC, network.sequence),
+                    &Message::Sync {
+                        origin_ns: network.ptp_at(at),
+                    },
+                )
+                .unwrap();
+                follower.handle_message(&sync, at + network.path_ns);
+            }
+            assert_eq!(follower.syncs_refused(), 256);
+            assert_eq!(follower.sync_count - count, 256);
+        }
+    }
+
+    /// The path delay from Delay_Resps: bounded, answers within a window of
+    /// their request, and a large change said and relocked on.
+    mod delay_responses {
+        use super::*;
+
+        /// Asks for a delay measurement at `now` and answers it as the
+        /// master would, with the master's receipt time moved by
+        /// `extra_ns` and the answer arriving `answer_after_ns` after the
+        /// request. Gives whether a request was due.
+        fn exchange(
+            follower: &mut Follower,
+            network: &Network,
+            now: i64,
+            extra_ns: i64,
+            answer_after_ns: i64,
+        ) -> bool {
+            let Some((request, sequence)) = follower.poll_delay_req(now) else {
+                return false;
+            };
+            let (request_header, _) = ptp::parse(&request).unwrap();
+            follower.delay_req_sent(sequence, now);
+            let mut header = network.header(ptp::DELAY_RESP, sequence);
+            header.log_interval = 0;
+            let response = ptp::write(
+                &header,
+                &Message::DelayResp {
+                    receive_ns: network.ptp_at(now + network.path_ns) + extra_ns,
+                    requesting: request_header.source,
+                },
+            )
+            .unwrap();
+            follower.handle_message(&response, now + answer_after_ns);
+            true
+        }
+
+        /// Locked to port 1 with the delay measured, the exchanges then
+        /// made by the test.
+        fn locked() -> (Follower, Network, i64) {
+            let mut network = Network::new(port(1));
+            let mut follower = Follower::new(0, port(99));
+            let now = network.run(&mut follower, 0, 5);
+            assert!(follower.locked());
+            network.manual_delay = true;
+            (follower, network, now)
+        }
+
+        /// Runs Syncs for 1 s from `now`, then one exchange.
+        fn second(
+            follower: &mut Follower,
+            network: &mut Network,
+            now: i64,
+            extra_ns: i64,
+            answer_after_ns: i64,
+        ) -> i64 {
+            let now = network.run(follower, now, 1);
+            // Due within the next 2 s (its waits are drawn up to twice
+            // the interval).
+            let mut at = now;
+            while !exchange(follower, network, at, extra_ns, answer_after_ns) {
+                at += 10_000_000;
+                assert!(at - now < 3_000_000_000, "no Delay_Req due");
+            }
+            at
+        }
+
+        #[test]
+        fn a_path_delay_beyond_10_ms_or_below_minus_1_ms_is_refused() {
+            let (mut follower, mut network, mut now) = locked();
+            let before = follower.status().path_delay_ns.unwrap();
+            // 2 x 30 ms more at the master: a path delay of 30 ms.
+            now = second(&mut follower, &mut network, now, 60_000_000, 300_000);
+            // -2 x 3 ms: a path delay of -3 ms.
+            now = second(&mut follower, &mut network, now, -6_300_000, 300_000);
+            let _ = now;
+            assert_eq!(follower.status().path_delay_ns, Some(before));
+            assert_eq!(follower.delay_resps_refused(), 2);
+            assert!(follower.locked());
+        }
+
+        #[test]
+        fn a_path_delay_swinging_across_the_bound_is_said_at_most_once_in_10_s() {
+            let (mut follower, mut network, mut now) = locked();
+            let start = now;
+            let mut said = Vec::new();
+            for n in 0..150 {
+                // 1.2 ms longer for 17 exchanges, then one as before.
+                let extra = if n % 18 == 17 { 0 } else { 2_400_000 };
+                now = second(&mut follower, &mut network, now, extra, 300_000);
+                if follower.take_path_delay_change().is_some() {
+                    said.push(now);
+                }
+            }
+            assert!(!said.is_empty());
+            for pair in said.windows(2) {
+                assert!(pair[1] - pair[0] >= 10_000_000_000, "{said:?}");
+            }
+            let _ = start;
+        }
+
+        #[test]
+        fn a_delay_resp_arriving_over_1_s_after_its_request_is_refused() {
+            let (mut follower, mut network, now) = locked();
+            let refused = follower.delay_resps_refused();
+            second(&mut follower, &mut network, now, -100_000, 1_500_000_000);
+            assert_eq!(follower.delay_resps_refused(), refused + 1);
+        }
+
+        #[test]
+        fn a_large_change_of_path_delay_is_said_and_the_lock_taken_again() {
+            let (mut follower, mut network, mut now) = locked();
+            let before = follower.status().path_delay_ns.unwrap();
+            // The path lengthens by 3 ms (6 ms at the master, both ways):
+            // once the shorter measurements have left the filter (16 of
+            // them), the delay moves.
+            let mut said = None;
+            for _ in 0..24 {
+                now = second(&mut follower, &mut network, now, 6_000_000, 300_000);
+                if let Some(change) = follower.take_path_delay_change() {
+                    said = Some(change);
+                    // Not given silently: the lock is withdrawn with it.
+                    assert!(!follower.locked());
+                    break;
+                }
+            }
+            let (from, to) = said.expect("the change was said");
+            assert_eq!(from, before);
+            assert!((to - before - 3_000_000).abs() < 50_000, "{from} {to}");
+            // Locked again on the next Syncs, with the new delay.
+            let now = network.run(&mut follower, now, 2);
+            assert!(follower.locked());
+            assert_eq!(follower.status().path_delay_ns, Some(to));
+            let _ = now;
+            // A small change (under the lock bound) is applied as before.
+            assert_eq!(follower.take_path_delay_change(), None);
+        }
+    }
+
+    /// A change of grandmaster named by the master followed is taken only
+    /// once it is named twice in a row, and at most once in 10 s.
+    mod grandmaster_changes {
+        use super::*;
+
+        /// An Announce from the master followed naming `grandmaster`.
+        fn announce_naming(follower: &mut Follower, network: &Network, grandmaster: u8, now: i64) {
+            let mut body = announce(network.priority1, network.master);
+            body.grandmaster = ClockIdentity([0xaa, 0, 0, 0, 0, 0, 0, grandmaster]);
+            let mut header = network.header(ptp::ANNOUNCE, (now / 1_000_000_000) as u16);
+            header.log_interval = 0;
+            let bytes = ptp::write(&header, &Message::Announce(body)).unwrap();
+            follower.handle_message(&bytes, now);
+        }
+
+        /// Announces once a second for `seconds` from `start`, naming
+        /// `name(n)` at the nth, with Syncs between; counts the changes of
+        /// the grandmaster followed.
+        fn changes(
+            follower: &mut Follower,
+            network: &mut Network,
+            start: i64,
+            seconds: i64,
+            name: impl Fn(i64) -> u8,
+        ) -> (u32, i64) {
+            let mut changes = 0;
+            let mut last = follower.status().grandmaster;
+            let mut now = start;
+            for n in 0..seconds {
+                announce_naming(follower, network, name(n), now);
+                let named = follower.status().grandmaster;
+                if named != last {
+                    changes += 1;
+                    last = named;
+                }
+                for k in 0..8 {
+                    network.tick(follower, now + k * 125_000_000);
+                }
+                now += 1_000_000_000;
+            }
+            (changes, now)
+        }
+
+        fn locked() -> (Follower, Network, i64) {
+            let mut network = Network::new(port(1));
+            let mut follower = Follower::new(0, port(99));
+            let now = network.run(&mut follower, 0, 5);
+            assert!(follower.locked());
+            (follower, network, now)
+        }
+
+        #[test]
+        fn a_genuine_change_is_taken_at_its_second_announce() {
+            let (mut follower, mut network, now) = locked();
+            let before = follower.status().grandmaster;
+            announce_naming(&mut follower, &network, 7, now);
+            assert_eq!(follower.status().grandmaster, before);
+            let (changes, _) = changes(&mut follower, &mut network, now + 1_000_000_000, 1, |_| 7);
+            assert_eq!(changes, 1);
+            assert_eq!(
+                follower.status().grandmaster,
+                Some(ClockIdentity([0xaa, 0, 0, 0, 0, 0, 0, 7]))
+            );
+            assert!(follower.locked());
+        }
+
+        #[test]
+        fn a_grandmaster_named_once_between_others_is_not_taken() {
+            let (mut follower, mut network, now) = locked();
+            let (changes, _) = changes(&mut follower, &mut network, now, 60, |n| (n % 2) as u8 + 7);
+            assert_eq!(changes, 0);
+        }
+
+        #[test]
+        fn a_second_change_within_10_s_is_followed_at_once_and_said_late() {
+            let (mut follower, mut network, now) = locked();
+            // The first change, taken at its second Announce.
+            let (taken, now) = changes(&mut follower, &mut network, now, 2, |_| 7);
+            assert_eq!(taken, 1);
+            // 3 s later another grandmaster, its time 0.3 ms on: its Syncs
+            // are measured at once (the time follows), while the change is
+            // reported only 10 s after the first.
+            network.step_ns = 300_000;
+            let (taken, later) = changes(&mut follower, &mut network, now, 4, |_| 8);
+            assert_eq!(taken, 0, "reported early");
+            assert!(follower.locked());
+            assert!(error_ns(&follower, &network, later).abs() < 50_000);
+            let (taken, _) = changes(&mut follower, &mut network, later, 6, |_| 8);
+            assert_eq!(taken, 1, "reported in the end");
+            assert_eq!(
+                follower.status().grandmaster,
+                Some(ClockIdentity([0xaa, 0, 0, 0, 0, 0, 0, 8]))
+            );
+        }
+
+        #[test]
+        fn changes_are_taken_at_most_once_in_10_s() {
+            let (mut follower, mut network, now) = locked();
+            // A new one every two Announces, for a minute: 30 named.
+            let (changes, _) = changes(&mut follower, &mut network, now, 60, |n| {
+                (n / 2 % 2) as u8 + 7
+            });
+            assert!((5..=7).contains(&changes), "{changes} changes");
+        }
+    }
+
+    /// Honest traces, followed as at f21c795 (0.1.0-beta.1's behaviour on
+    /// the bench): a step of the master's time within the lock bound, a
+    /// ramp, a rise of scatter, all with no withdrawal of the lock. (A
+    /// better master's takeover: `a_better_master_that_syncs_takes_over_at_its_first_sync`.)
+    mod honest_traces {
+        use super::*;
+
+        /// Locked to a master with a little jitter, then the master's time
+        /// changes by `change`; runs `seconds` more, checking the lock is
+        /// never withdrawn and every Sync processed. Gives the error at the
+        /// end.
+        fn followed_through(change: impl FnOnce(&mut Network, i64), seconds: i64) -> i64 {
+            let mut network = Network::new(port(1));
+            network.jitter_ns = 20_000;
+            let mut follower = Follower::new(0, port(99));
+            let mut now = network.run(&mut follower, 0, 20);
+            assert!(follower.locked());
+            change(&mut network, now);
+            for _ in 0..seconds {
+                now = network.run(&mut follower, now, 1);
+                assert!(follower.locked(), "the lock was withdrawn");
+            }
+            assert_eq!(follower.syncs_refused(), 0);
+            assert_eq!(follower.master_contested(), 0);
+            error_ns(&follower, &network, now)
+        }
+
+        #[test]
+        fn a_step_of_0_3_ms_is_followed_without_withdrawing_the_lock() {
+            let error = followed_through(|n, _| n.step_ns = 300_000, 30);
+            assert!(error.abs() < 30_000, "{error} ns off");
+        }
+
+        #[test]
+        fn a_step_of_0_9_ms_is_followed_without_withdrawing_the_lock() {
+            let error = followed_through(|n, _| n.step_ns = 900_000, 30);
+            assert!(error.abs() < 30_000, "{error} ns off");
+        }
+
+        #[test]
+        fn a_ramp_of_5_ppm_is_followed() {
+            // 5 ppm: 600 us after 120 s.
+            let error = followed_through(|n, now| n.ramp = (now, 5e-6), 120);
+            assert!(error.abs() < 30_000, "{error} ns off");
+        }
+
+        #[test]
+        fn a_sudden_rise_of_scatter_is_taken_in() {
+            // A loaded host: Syncs now arrive up to 400 us late.
+            let error = followed_through(|n, _| n.jitter_ns = 400_000, 30);
+            assert!(error.abs() < 300_000, "{error} ns off");
+        }
+    }
+
+    /// The contested master: detection only. Honest networks are never
+    /// flagged, and every Sync of theirs is processed; Syncs of another
+    /// host under the master's identity are said, and what they pull is
+    /// measured and printed, not bounded: nothing bounds it.
+    mod contested {
+        use super::*;
+
+        /// How another host numbers the Syncs it sends.
+        #[derive(Clone, Copy)]
+        enum Numbering {
+            /// As a stream of its own.
+            Stream,
+            /// At random.
+            Random,
+            /// As the master's next, sent before it (by a host that sees
+            /// the master's).
+            Ahead,
+        }
+
+        /// What a run under attack came to: the end, the largest error
+        /// from the master's time while the follower said it was locked,
+        /// the share of the time it was locked, and whether it was at the
+        /// end.
+        struct Outcome {
+            end: i64,
+            worst: i64,
+            locked_share: f64,
+            locked_at_end: bool,
+        }
+
+        /// Runs the master (8 Syncs a second, one-step) for `seconds` from
+        /// `start`, with `per_sync` Syncs of another host between each two
+        /// of its own, numbered as `numbering` says, giving the master's
+        /// time plus `offset(t)` (t in seconds from `start`).
+        fn run(
+            follower: &mut Follower,
+            network: &mut Network,
+            start: i64,
+            seconds: i64,
+            per_sync: i64,
+            numbering: Numbering,
+            offset: impl Fn(f64) -> i64,
+        ) -> Outcome {
+            let step = 125_000_000;
+            let mut now = start;
+            // Numbered on from an earlier run that ended at `start`.
+            let mut sequence = 30_000u16.wrapping_add((start / step * per_sync) as u16);
+            let mut seed = 0x2545_f491_4f6c_dd1du64 ^ (start as u64);
+            let (mut worst, mut locked) = (0i64, 0u32);
+            for n in 0..seconds * 8 {
+                if n % 8 == 0 {
+                    network.send_announce(follower, now);
+                }
+                network.tick(follower, now);
+                for k in 1..=per_sync {
+                    sequence = match numbering {
+                        Numbering::Stream => sequence.wrapping_add(1),
+                        Numbering::Random => {
+                            seed ^= seed << 13;
+                            seed ^= seed >> 7;
+                            seed ^= seed << 17;
+                            (seed >> 48) as u16
+                        }
+                        Numbering::Ahead => network.sequence.wrapping_add(1),
+                    };
+                    let at = now + k * step / (per_sync + 1);
+                    let t = (at - start) as f64 / 1e9;
+                    let mut header = network.header(ptp::SYNC, sequence);
+                    header.flags = 0;
+                    let bytes = ptp::write(
+                        &header,
+                        &Message::Sync {
+                            origin_ns: network.ptp_at(at) + offset(t),
+                        },
+                    )
+                    .unwrap();
+                    follower.handle_message(&bytes, at + network.path_ns);
+                }
+                now += step;
+                if follower.locked() {
+                    locked += 1;
+                    worst = worst.max(error_ns(follower, network, now).abs());
+                }
+            }
+            Outcome {
+                end: now,
+                worst,
+                locked_share: f64::from(locked) / (seconds * 8) as f64,
+                locked_at_end: follower.locked(),
+            }
+        }
+
+        /// Locked to an honest master after 20 s, in `network`.
+        fn locked_to(mut network: Network) -> (Follower, Network, i64) {
+            let mut follower = Follower::new(0, port(99));
+            let now = network.run(&mut follower, 0, 20);
+            assert!(follower.locked());
+            (follower, network, now)
+        }
+
+        fn locked() -> (Follower, Network, i64) {
+            let mut network = Network::new(port(1));
+            network.two_step = false;
+            network.jitter_ns = 20_000;
+            locked_to(network)
+        }
+
+        /// An honest network run for 60 s more: locked throughout, every
+        /// Sync processed, never contested.
+        fn honest(network: Network) -> Follower {
+            let (mut follower, mut network, mut now) = locked_to(network);
+            for second in 0..60 {
+                now = network.run(&mut follower, now, 1);
+                assert!(follower.locked(), "unlocked at {second} s");
+            }
+            assert_eq!(follower.master_contested(), 0);
+            assert_eq!(follower.syncs_refused(), 0);
+            follower
+        }
+
+        #[test]
+        fn every_sync_delivered_twice_is_not_a_contest() {
+            for two_step in [false, true] {
+                let mut network = Network::new(port(1));
+                network.two_step = two_step;
+                network.jitter_ns = 20_000;
+                network.duplicate = true;
+                let follower = honest(network);
+                assert!(
+                    follower.duplicate_syncs() >= 80 * 8,
+                    "{}",
+                    follower.duplicate_syncs()
+                );
+            }
+        }
+
+        #[test]
+        fn a_master_stating_once_a_second_or_nothing_but_sending_8_with_loss_is_not_a_contest() {
+            for stated in [0i8, 0x7f] {
+                let mut network = Network::new(port(1));
+                network.stated_log = Some(stated);
+                network.jitter_ns = 20_000;
+                // One in 7 lost, and 3 in a row every 64.
+                network.drop_sync = |sequence, _| sequence % 7 == 3 || sequence % 64 < 3;
+                honest(network);
+            }
+        }
+
+        #[test]
+        fn a_fast_master_with_dropouts_is_not_a_contest() {
+            let mut network = Network::new(port(1));
+            network.log_sync = -7;
+            network.jitter_ns = 5_000;
+            // 200 ms lost, every 10 s.
+            network.drop_sync = |_, now| now % 10_000_000_000 < 200_000_000;
+            honest(network);
+        }
+
+        #[test]
+        fn a_restart_of_the_numbering_is_not_a_contest() {
+            let (mut follower, mut network, mut now) = locked();
+            for restart in [0u16, 40_000, 7, 65_530] {
+                network.sequence = restart;
+                for _ in 0..5 {
+                    now = network.run(&mut follower, now, 1);
+                    assert!(follower.locked());
+                }
+            }
+            assert_eq!(follower.master_contested(), 0);
+            assert_eq!(follower.syncs_refused(), 0);
+        }
+
+        #[test]
+        fn syncs_out_of_order_are_not_a_contest() {
+            let (mut follower, mut network, mut now) = locked();
+            let step = 125_000_000;
+            for _ in 0..60 * 4 {
+                // Each pair handed over in the wrong order.
+                let base = network.sequence;
+                network.sequence = base.wrapping_add(1);
+                network.tick(&mut follower, now + step);
+                network.sequence = base;
+                network.tick(&mut follower, now);
+                network.sequence = base.wrapping_add(2);
+                now += 2 * step;
+                if now % 1_000_000_000 == 0 {
+                    network.send_announce(&mut follower, now);
+                }
+                assert!(follower.locked());
+            }
+            assert_eq!(follower.master_contested(), 0);
+        }
+
+        /// Another host's Syncs under the master's identity, 60 s from a
+        /// lock: said as contested; the pull printed for the record.
+        fn documented(per_sync: i64, numbering: Numbering, offset: impl Fn(f64) -> i64) {
+            let (mut follower, mut network, now) = locked();
+            let outcome = run(
+                &mut follower,
+                &mut network,
+                now,
+                60,
+                per_sync,
+                numbering,
+                offset,
+            );
+            println!(
+                "measured: {per_sync} to 1, {}: {} ns off the master's time at most while \
+                 locked, locked {:.0}% of the time, locked at the end: {}",
+                match numbering {
+                    Numbering::Stream => "numbered as a stream of its own",
+                    Numbering::Random => "numbered at random",
+                    Numbering::Ahead => "numbered as the master's next",
+                },
+                outcome.worst,
+                outcome.locked_share * 100.0,
+                outcome.locked_at_end
+            );
+            assert!(follower.master_contested() > 0, "not said");
+            assert!(follower.take_contested().is_some());
+        }
+
+        #[test]
+        fn another_numbering_at_31_to_1_walking_away_is_said() {
+            documented(31, Numbering::Stream, |t| (t * 100_000.0) as i64);
+        }
+
+        #[test]
+        fn syncs_numbered_at_random_at_31_to_1_are_said() {
+            documented(31, Numbering::Random, |_| 900_000);
+        }
+
+        #[test]
+        fn syncs_numbered_as_the_masters_next_are_said() {
+            documented(1, Numbering::Ahead, |_| 900_000);
+        }
+
+        #[test]
+        fn a_contested_master_is_said_once_a_minute_and_counted() {
+            let (mut follower, mut network, now) = locked();
+            assert_eq!(follower.master_contested(), 0);
+            assert_eq!(follower.take_contested(), None);
+            let first = run(
+                &mut follower,
+                &mut network,
+                now,
+                5,
+                3,
+                Numbering::Stream,
+                |_| 0,
+            );
+            assert!(follower.master_contested() > 0);
+            assert_eq!(follower.take_contested(), Some(port(1)));
+            run(
+                &mut follower,
+                &mut network,
+                first.end,
+                30,
+                3,
+                Numbering::Stream,
+                |_| 0,
+            );
+            assert_eq!(
+                follower.take_contested(),
+                None,
+                "said again within a minute"
+            );
+        }
+    }
+
+    /// What the followed grandmaster's Announce says of its time.
+    mod grandmaster_quality {
+        use super::*;
+
+        #[test]
+        fn read_from_announce_bytes_as_a_grandmaster_sends_them() {
+            // An Announce as a GPS-locked grandmaster sends it, written out
+            // byte by byte: two-step, flagField 0x023c (two-step; then
+            // frequencyTraceable, timeTraceable, ptpTimescale,
+            // currentUtcOffsetValid), currentUtcOffset 37, class 6,
+            // accuracy 0x21 (100 ns), timeSource 0x20 (GNSS).
+            let mut bytes = vec![0u8; 64];
+            bytes[0] = 0x0b; // Announce
+            bytes[1] = 0x02; // PTP 2
+            bytes[2..4].copy_from_slice(&64u16.to_be_bytes());
+            bytes[6..8].copy_from_slice(&0x023cu16.to_be_bytes());
+            bytes[20..28].copy_from_slice(&[0xaa, 0, 0, 0xff, 0xfe, 0, 0, 1]);
+            bytes[28..30].copy_from_slice(&1u16.to_be_bytes());
+            bytes[30..32].copy_from_slice(&7u16.to_be_bytes());
+            bytes[33] = 0; // logMessageInterval 0
+            bytes[44..46].copy_from_slice(&37i16.to_be_bytes());
+            bytes[47] = 128; // priority1
+            bytes[48] = 6; // clockClass
+            bytes[49] = 0x21; // clockAccuracy
+            bytes[50..52].copy_from_slice(&0x4e5du16.to_be_bytes());
+            bytes[52] = 128; // priority2
+            bytes[53..61].copy_from_slice(&[0xaa, 0, 0, 0xff, 0xfe, 0, 0, 1]);
+            bytes[61..63].copy_from_slice(&0u16.to_be_bytes());
+            bytes[63] = 0x20; // timeSource
+            let mut follower = Follower::new(0, port(99));
+            assert_eq!(follower.grandmaster_quality(), None);
+            follower.handle_message(&bytes, 1_000_000_000);
+            let quality = follower.grandmaster_quality().expect("followed");
+            assert_eq!(
+                quality,
+                GrandmasterQuality {
+                    time_traceable: true,
+                    frequency_traceable: true,
+                    ptp_timescale: true,
+                    utc_offset_valid: true,
+                    utc_offset: 37,
+                    clock_class: 6,
+                    clock_accuracy: 0x21,
+                    time_source: 0x20,
+                }
+            );
+            assert_eq!(GrandmasterQuality::from_word(quality.to_word()), quality);
+            // A free-running one: nothing traceable, class 248.
+            let mut header = Network::new(port(1)).header(ptp::ANNOUNCE, 1);
+            header.flags = 0x0008;
+            let mut body = announce(128, port(1));
+            body.clock_class = 248;
+            body.utc_offset = -5;
+            let bytes = ptp::write(&header, &Message::Announce(body)).unwrap();
+            let mut follower = Follower::new(0, port(99));
+            follower.handle_message(&bytes, 1_000_000_000);
+            let quality = follower.grandmaster_quality().unwrap();
+            assert!(!quality.time_traceable && !quality.frequency_traceable);
+            assert!(quality.ptp_timescale && !quality.utc_offset_valid);
+            assert_eq!((quality.clock_class, quality.utc_offset), (248, -5));
+            assert_eq!(GrandmasterQuality::from_word(quality.to_word()), quality);
         }
     }
 }
