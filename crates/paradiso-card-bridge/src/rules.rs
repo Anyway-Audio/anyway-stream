@@ -339,10 +339,15 @@ pub(crate) enum Hearing {
 }
 
 /// May this stream be heard on its channels? Only if it has exactly as
-/// many channels as its range, runs at the card's rate (`card_rate`), and
-/// the library would time it by the clock the card follows: anything else
-/// would need squeezing, truncating or resampling, which the bridge does
-/// not do.
+/// many channels as its range, the library would time it by the clock the
+/// card follows, and it runs at the card's rate (`card_rate`): anything
+/// else would need squeezing, truncating or resampling, which the bridge
+/// does not do.
+///
+/// Asked in that order: the channels, then every clock decision, then the
+/// rate, and the rate only of a stream the card's clock could carry. A
+/// stream the card's clock cannot carry would not be heard at any rate,
+/// and its clock reason is what to change first.
 pub(crate) fn may_hear(
     range_size: u32,
     card_rate: u32,
@@ -357,12 +362,19 @@ pub(crate) fn may_hear(
             range: range_size,
         });
     }
-    if offer.sample_rate != card_rate {
-        return Hearing::No(Silence::Rate {
-            rate: offer.sample_rate,
-            card: card_rate,
-        });
+    match clock_hearing(offer, domain, card, timing) {
+        Hearing::Yes | Hearing::AsClock if offer.sample_rate != card_rate => {
+            Hearing::No(Silence::Rate {
+                rate: offer.sample_rate,
+                card: card_rate,
+            })
+        }
+        hearing => hearing,
     }
+}
+
+/// The clock decisions of [`may_hear`], before the rate is asked.
+fn clock_hearing(offer: Offer, domain: u8, card: CardClock, timing: &Timing) -> Hearing {
     match (card, timing) {
         (CardClock::Ptp, _) if offer.ptp_domain.is_some_and(|d| d != domain) => {
             Hearing::No(Silence::OtherDomain {
@@ -545,6 +557,83 @@ mod tests {
             Hearing::No(Silence::Rate {
                 rate: 96_000,
                 card: 48_000
+            })
+        );
+    }
+
+    /// T1: every clock decision comes before the rate, so a stream the
+    /// card's clock could not carry says the clock reason (what to change
+    /// first), whatever its rate.
+    #[test]
+    fn a_clock_reason_comes_before_the_rate() {
+        let at = |rate, domain| Offer {
+            sample_rate: rate,
+            ptp_domain: domain,
+            ..PTP_HERE
+        };
+        // Off the card's PTP clock, at another rate.
+        assert_eq!(
+            may_hear(
+                8,
+                48_000,
+                at(44_100, None),
+                0,
+                CardClock::Ptp,
+                &stream_timed(Why::NoPtpNamed)
+            ),
+            Hearing::No(Silence::OffClock {
+                why: Why::NoPtpNamed
+            })
+        );
+        // On this Mac's clock, at another rate.
+        assert_eq!(
+            may_hear(
+                8,
+                48_000,
+                at(96_000, Some(0)),
+                0,
+                CardClock::Mac,
+                &stream_timed(Why::NoLock)
+            ),
+            Hearing::No(Silence::MacClock)
+        );
+        // PTP in another domain, at another rate.
+        assert_eq!(
+            may_hear(
+                8,
+                48_000,
+                at(96_000, Some(3)),
+                0,
+                CardClock::Ptp,
+                &Timing::Ptp
+            ),
+            Hearing::No(Silence::OtherDomain { stream: 3, ours: 0 })
+        );
+        // A second stream-timed stream, at another rate.
+        assert_eq!(
+            may_hear(
+                8,
+                48_000,
+                at(88_200, Some(0)),
+                0,
+                CardClock::Stream,
+                &stream_timed(Why::NoLock)
+            ),
+            Hearing::No(Silence::SecondStreamClock)
+        );
+        // PTP has just locked: wait for it, then judge the rate.
+        for card in [CardClock::Waiting, CardClock::Stream] {
+            assert_eq!(
+                may_hear(8, 48_000, at(44_100, Some(0)), 0, card, &Timing::Ptp),
+                Hearing::Later
+            );
+        }
+        // The channel count still comes first of all.
+        assert_eq!(
+            may_hear(2, 48_000, at(44_100, None), 0, CardClock::Mac, &Timing::Ptp),
+            Hearing::No(Silence::Channels {
+                stream: 8,
+                range: 2
             })
         );
     }

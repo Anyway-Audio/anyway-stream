@@ -107,6 +107,12 @@ test-support constructor `Silence::rate` takes it.
   This is 0.1.0-beta.2's behaviour too (a stream not at 48 kHz was
   silent); the README of 0.1.0-beta.2 said it was resampled, which was
   wrong, and is corrected.
+- `paradiso-card-bridge` (`paradiso card`): a feed's clock is judged
+  before its rate. A feed that is both off the card's clock and at
+  another rate now says the clock reason (what to change first), not the
+  rate. A feed at another rate that met PTP not yet locked used to be
+  silent at once with the rate reason. It now waits for PTP to lock, then
+  is silent with the rate reason.
 - `paradiso`: `CaptureSource::for_stream` reads a card into a stream at
   any rate and packet a stream is sent in (`new` stays 48 kHz, 1 ms).
 - `paradiso-audio`: `Input::open_at_rate`, and `choose_input_config` with
