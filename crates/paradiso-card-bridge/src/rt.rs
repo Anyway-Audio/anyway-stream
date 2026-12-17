@@ -31,13 +31,19 @@
 //! The engine's own work allocates nothing and takes no lock, and asks no
 //! more of the card than its [`CardIo`] methods, which are real-time safe
 //! (the Mac's card reads its time with the layout's real-time read, which
-//! gives up after a few tries rather than spin). The exception, on this thread: the
-//! send sessions it drives are the library's, used as `paradiso send` uses
-//! them, and are not so strict: [`SendSession::send_next`] takes the PTP
-//! service's lock about once a second (to follow a change of grandmaster),
-//! and allocates for each SAP announcement it sends, for the first packet of
-//! each session, and when a change of grandmaster rebuilds the stream's
-//! description.
+//! gives up after a few tries rather than spin). The send sessions it
+//! drives are the library's, used as `paradiso send` uses them. Once a
+//! session's first packet has gone (the main thread sends it: [`Prime`]),
+//! [`SendSession::send_next`] allocates and frees nothing, SAP announcements
+//! and the clock service's reads included: the library's
+//! `paradiso/tests/send_no_alloc.rs` proves it with the announcement
+//! schedule run fast, and `send_no_alloc_clock.rs` with a PTP clock service,
+//! and this crate's `tests/rt_no_alloc.rs` proves the whole real-time thread
+//! (feeds, sends, this machine's clock, a stream's and PTP, 48, 96 and
+//! 44.1 kHz, a stream's silence and return, a send's interface away and
+//! back) allocates and frees nothing over a run of about ten seconds. What
+//! none of them runs is a change of grandmaster, which rebuilds the
+//! stream's description (unverified: it may allocate).
 //!
 //! Nothing here names a card: the engine and its run loop take any
 //! [`CardIo`] that can [`Reattach`], and are built and tested on every
