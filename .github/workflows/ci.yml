@@ -432,9 +432,16 @@ jobs:
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
+          OPENER: ${{ github.event.pull_request.user.login }}
         run: |
           missing=0
           for commit in $(git rev-list --no-merges "$BASE..$HEAD"); do
+            # Dependabot cannot sign off. Its commits are exempt only in a
+            # pull request Dependabot itself opened, and only when the
+            # commit's author is Dependabot.
+            if [ "$OPENER" = "dependabot[bot]" ] && [ "$(git show -s --format=%ae "$commit")" = "49699333+dependabot[bot]@users.noreply.github.com" ]; then
+              continue
+            fi
             if ! git show -s --format=%B "$commit" | grep -q '^Signed-off-by: .\+ <.\+>$'; then
               echo "::error::no Signed-off-by line: $(git show -s --format='%h %s' "$commit")"
               missing=1
