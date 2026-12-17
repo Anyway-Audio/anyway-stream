@@ -489,6 +489,31 @@ fn formats_that_are_not_sent_are_refused_with_a_reason() {
             "{text}"
         );
     }
+    // F32 at 48 kHz in 1 ms packets: 8 channels is 1,536 bytes; 7 fit.
+    let text = refused(&|c| {
+        c.encoding = Encoding::F32;
+        c.channels = 8;
+    });
+    assert!(
+        text.contains("8 channels of x.paradiso-F32") && text.contains("1536 bytes"),
+        "{text}"
+    );
+    // F32 at 96 kHz in 4 ms packets: one channel is 1,536 bytes.
+    let text = refused(&|c| {
+        c.encoding = Encoding::F32;
+        c.sample_rate = 96_000;
+        c.frames_per_packet = 384;
+        c.channels = 1;
+    });
+    assert!(text.contains("1536 bytes"), "{text}");
+    // L20 at 192 kHz in 4 ms packets: one channel is 1,920 bytes.
+    let text = refused(&|c| {
+        c.encoding = Encoding::L20;
+        c.sample_rate = 192_000;
+        c.frames_per_packet = 768;
+        c.channels = 1;
+    });
+    assert!(text.contains("1920 bytes"), "{text}");
     // 48 kHz L24 at 1 ms: refused as before, word for word.
     for channels in [0, 9] {
         assert_eq!(
@@ -546,6 +571,168 @@ fn payload_types_follow_the_encoding_unless_given() {
             "{text}"
         );
     }
+}
+
+/// T-F3: Paradiso's 32-bit float (`x.paradiso-F32`), sent and received bit
+/// for bit, past full scale (the pattern reaches about ±3.8): at 48 kHz in
+/// 1 ms packets with 7 channels (the most that fit 1,440 bytes) and in
+/// 125 µs packets with 60, and at 96 and 192 kHz. In groups of its own
+/// (239.69.248.x).
+#[test]
+fn float_streams_are_sent_and_received_exact() {
+    if interface().is_none() {
+        return;
+    }
+    for (n, (rate, packet_us, channels)) in [
+        (48_000, 1000, 7),
+        (48_000, 125, 60),
+        (48_000, 1000, 1),
+        (96_000, 1000, 3),
+        (96_000, 125, 30),
+        (192_000, 1000, 1),
+        (192_000, 125, 15),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mode = Mode {
+            rate,
+            encoding: Encoding::F32,
+            channels,
+            packet_us,
+        };
+        loop_back(Ipv4Addr::new(239, 69, 248, n as u8), mode, 0.3);
+    }
+}
+
+/// The values T-F3 sends on its seven channels, the same in every frame,
+/// and what each must arrive as.
+const SENT: [f32; 7] = [
+    3.0e38,                  // far past full scale
+    -0.0,                    // kept, sign and all
+    f32::MIN_POSITIVE,       // the smallest normal value
+    1.0 / 8_388_608.0 / 7.0, // the L24 step / 7: no 24-bit value
+    f32::NAN,                // non-finite: +0.0, counted
+    f32::INFINITY,           // non-finite: +0.0, counted
+    -1.0e-40,                // subnormal: -0.0, counted
+];
+
+fn arrived() -> [u32; 7] {
+    [
+        3.0e38f32.to_bits(),
+        0x8000_0000,
+        f32::MIN_POSITIVE.to_bits(),
+        (1.0f32 / 8_388_608.0 / 7.0).to_bits(),
+        0,
+        0,
+        0x8000_0000,
+    ]
+}
+
+struct Specials;
+
+impl PacketSource for Specials {
+    fn fill(&mut self, frame: i64, _: &ClockModel, _: &MediaClock, samples: &mut [f32]) -> i64 {
+        for frame_samples in samples.chunks_exact_mut(SENT.len()) {
+            frame_samples.copy_from_slice(&SENT);
+        }
+        frame
+    }
+}
+
+/// T-F3's special values: kept bit for bit into the receiver's ring, or
+/// arriving as zero of the right kind and counted at both ends (the
+/// sender's [`paradiso::send_session::SendCounts`], also through its
+/// reader, and the receiver's `ReceiveCounts`).
+#[test]
+fn float_values_arrive_bit_for_bit_and_the_rest_as_zero_counted_at_both_ends() {
+    let Some(interface) = interface() else { return };
+    let mut config = SendConfig::new("float values", SENT.len() as u16);
+    config.destination = Some(Ipv4Addr::new(239, 69, 248, 100));
+    config.encoding = Encoding::F32;
+    let mut sender = SendSession::open(interface, config, None, free_running()).unwrap();
+    assert_eq!(sender.stream().payload_type, 122);
+    let described = paradiso::proto::sdp::Sdp::parse(&sender.stream().to_sdp())
+        .unwrap()
+        .streams()
+        .remove(0);
+    assert_eq!(described.encoding, Encoding::F32);
+    let receiver = ReceiveSession::start(interface, &described, None, stream_timed()).unwrap();
+    let send_counts = sender.counts_reader();
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_millis(300) {
+        sender.send_next(&mut Specials);
+    }
+    let sent = sender.sent();
+    wait_for(|| receiver.counts().packets >= sent);
+    let frames = u64::from(sender.stream().frames_per_packet);
+
+    // The sender: two non-finite and one subnormal sample a frame, in
+    // every packet encoded (all of which left, on loopback).
+    let at_send = send_counts.read();
+    assert_eq!(at_send, sender.counts());
+    assert_eq!(at_send.packets, sent);
+    assert_eq!(at_send.non_finite, 2 * frames * sent, "{at_send:?}");
+    assert_eq!(at_send.subnormal, frames * sent, "{at_send:?}");
+
+    // The receiver: the sender already wrote zeros, so nothing arrives
+    // to be replaced: counted at the sending end only.
+    let counts = receiver.counts();
+    assert_eq!((counts.non_finite, counts.subnormal), (0, 0), "{counts:?}");
+    assert_eq!(counts.rejected, 0);
+
+    // The ring, bit for bit: every frame received is `arrived()`; a frame
+    // of a packet lost is silence (+0.0), and only as many as were lost.
+    let mut reader = receiver.reader();
+    let head = reader.head().expect("audio arrived");
+    let window = 4_800usize.min(counts.packets as usize * frames as usize);
+    let mut audio = vec![9f32; window * SENT.len()];
+    reader.read(head.wrapping_sub(window as u32), &mut audio);
+    let mut silent = 0u64;
+    for frame in audio.chunks_exact(SENT.len()) {
+        let bits: Vec<u32> = frame.iter().map(|s| s.to_bits()).collect();
+        if bits == arrived() {
+            continue;
+        }
+        assert!(bits.iter().all(|b| *b == 0), "{bits:08x?}");
+        silent += 1;
+    }
+    assert!(silent <= counts.lost * frames, "{silent} silent frames");
+}
+
+/// A receiver counts the non-finite and subnormal samples another sender
+/// writes raw (this one, hand-made, writes them unchanged), and stores
+/// them as zeros.
+#[test]
+fn a_receiver_counts_raw_non_finite_and_subnormal_samples() {
+    let Some(interface) = interface() else { return };
+    let group = Ipv4Addr::new(239, 69, 248, 101);
+    let mut info = stream(interface, group);
+    (info.encoding, info.payload_type, info.channels) = (Encoding::F32, 122, 2);
+    let receiver = ReceiveSession::start(interface, &info, None, stream_timed()).unwrap();
+    let socket = net::open_sender(interface, 1, 0).unwrap();
+    let mut packetizer = paradiso::sender::Packetizer::new(122, Encoding::F32, 2, 5, 1);
+    let mut packet = Vec::new();
+    for n in 0..20u32 {
+        packetizer.packet(n * 48, &[0.5; 96], &mut packet);
+        // Frame 0: a signalling NaN on the left, the largest subnormal
+        // (negative) on the right.
+        packet[12..16].copy_from_slice(&0x7fa0_0000u32.to_be_bytes());
+        packet[16..20].copy_from_slice(&0x807f_ffffu32.to_be_bytes());
+        socket.send_to(&packet, (group, info.port)).unwrap();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    wait_for(|| receiver.counts().packets >= 20);
+    let counts = receiver.counts();
+    assert_eq!(
+        (counts.packets, counts.non_finite, counts.subnormal),
+        (20, 20, 20),
+        "{counts:?}"
+    );
+    let mut reader = receiver.reader();
+    let mut frame = [9f32; 2];
+    reader.read(19 * 48, &mut frame);
+    assert_eq!(frame.map(f32::to_bits), [0, 0x8000_0000]);
 }
 
 /// ST 2110-30 clause 7, Table 3: a receiver of level C takes 48 kHz in
