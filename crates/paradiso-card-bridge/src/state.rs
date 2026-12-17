@@ -484,6 +484,11 @@ pub struct BridgeState {
     /// Times the card was moved to a stream's rate, since the start (each
     /// [`Told::Matched`]; at most once a run).
     pub rerates: u64,
+    /// Times the host made its card again, since it was owned
+    /// ([`CardHost::remakes`](crate::CardHost::remakes)): a PipeWire node
+    /// made again to move it, or without the force its graph did not
+    /// take. 0 for a card moved in place.
+    pub remakes: u64,
     /// Why the bridge stopped by itself, if it did.
     pub stopped: Option<Stopped>,
     /// Why the PTP service could not start, when the bridge went on without
@@ -511,6 +516,7 @@ impl Default for BridgeState {
             realtime_refused: false,
             match_refusals: 0,
             rerates: 0,
+            remakes: 0,
             stopped: None,
             ptp_error: None,
         }

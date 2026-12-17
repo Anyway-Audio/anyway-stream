@@ -131,7 +131,7 @@ mod rules;
 mod state;
 
 pub use bridge::{Bridge, Owned};
-pub use host::{CardError, CardHost, OwnError};
+pub use host::{CardError, CardHost, CardNews, OwnError};
 #[cfg(target_os = "macos")]
 pub use mac::MacCard;
 pub use main_thread::Told;

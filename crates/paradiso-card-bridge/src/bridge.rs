@@ -37,7 +37,9 @@ use crate::rt::{
     queue_sizes, run_engine, send_behind, take_peak, Clock, Engine, HandBack, HostReceive,
     Returned, SendSlot, Sending, Shared,
 };
-use crate::rules::{noisy_jitter, settle_why, CardClock, CardFormat, SettleTimer, Stopped};
+use crate::rules::{
+    noisy_jitter, settle_why, CardClock, CardFormat, MatchRefusal, SettleTimer, Stopped,
+};
 use crate::state::{
     check_config, clock_state, grow_for_feed, grow_for_send, holds_needs, send_outputs,
     BridgeConfig, BridgeError, BridgeState, BridgeThread, ClockPolicy, Event, FeedId, FeedSpec,
@@ -54,6 +56,10 @@ use paradiso::send_session::{SendConfig, SendSession};
 
 /// How often the main thread makes a pass.
 const PASS_NS: i64 = 50_000_000;
+
+/// The most pieces of [`CardHost::news`] taken in one pass: more wait for
+/// the next.
+const NEWS_A_PASS: usize = 8;
 
 /// How long the card may take to change its size, once started (kept in
 /// [`Shared::resize_wait_ns`], where a test that wants the time-out sets
@@ -1152,6 +1158,7 @@ where
     fn pass(&mut self, now: i64) -> bool {
         self.read_card();
         self.ask_trouble();
+        self.ask_news();
         self.main.housekeeping(&self.returned, now);
         for slot in 0..self.main.receives.len() {
             self.main.look_after(slot, now);
@@ -1193,9 +1200,16 @@ where
             .ok()
             .filter(|_| self.host.offers(rate));
         let Some(format) = format else {
-            self.main.rerated(None, None);
+            self.main
+                .rerated(Err(MatchRefusal::NotOffered), false, None);
             return;
         };
+        // The card's sound server, surveyed again now (a graph shared with
+        // other programs): its refusal also leaves the thread running.
+        if let Err(why) = self.host.may_move(rate) {
+            self.main.rerated(Err(why), false, None);
+            return;
+        }
         self.shared.stop.store(true, Ordering::Relaxed);
         let thread = lock_engine(&self.engine).take();
         let engine = thread
@@ -1212,11 +1226,16 @@ where
             self.main.take_back(item);
         }
         self.host.beat();
-        let moved = self.host.set_rate(rate).is_ok().then_some(format);
+        let remakes = self.host.remakes();
+        let moved = match self.host.set_rate(rate) {
+            Ok(()) => Ok(format),
+            Err(_) => Err(MatchRefusal::NotOffered),
+        };
+        let remade = self.host.remakes() > remakes;
         self.host.beat();
         let engine = match moved {
-            Some(format) => engine.rerated(format),
-            None => *engine,
+            Ok(format) => engine.rerated(format),
+            Err(_) => *engine,
         };
         let capacity = self.main.capacity;
         let (commands_room, back_room) = queue_sizes(capacity);
@@ -1235,8 +1254,21 @@ where
             }
         }
         self.returned = returned;
-        self.main.rerated(moved, Some(to_engine));
+        self.main.rerated(moved, remade, Some(to_engine));
         lock(&self.published).format = self.main.format;
+    }
+
+    /// Asks the card what its sound server did ([`CardHost::news`]), a
+    /// few pieces a pass at most, each told; and how many times it was
+    /// made again.
+    fn ask_news(&mut self) {
+        for _ in 0..NEWS_A_PASS {
+            let Some(news) = self.host.news() else {
+                break;
+            };
+            self.main.card_news(news);
+        }
+        self.main.remakes = self.host.remakes();
     }
 
     /// Asks the card what is wrong with it: shown until it says nothing is,
@@ -1556,6 +1588,7 @@ where
             realtime_refused: shared.realtime_refused.load(Ordering::Relaxed),
             match_refusals: main.match_refusals,
             rerates: main.rerates,
+            remakes: main.remakes,
             stopped: published.state.stopped,
             ptp_error: published.state.ptp_error.clone(),
             events_dropped: published.state.events_dropped,

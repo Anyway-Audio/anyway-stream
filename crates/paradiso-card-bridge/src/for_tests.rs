@@ -63,7 +63,43 @@ impl Told {
             name,
             rate,
             was,
+            remade: false,
         }
+    }
+
+    /// [`Told::Matched`], the card made again to move it: feature
+    /// `test-support`, outside the crate's stability promise.
+    pub fn matched_remade(feed: FeedId, name: impl Into<String>, rate: u32, was: u32) -> Told {
+        Told::Matched {
+            feed,
+            name: name.into(),
+            rate,
+            was,
+            remade: true,
+        }
+    }
+
+    /// [`Told::GraphStayed`]: feature `test-support`, outside the crate's
+    /// stability promise.
+    pub fn graph_stayed(rate: u32, was: Option<u32>, by: Option<String>, graph: u32) -> Told {
+        Told::GraphStayed {
+            rate,
+            was,
+            by,
+            graph,
+        }
+    }
+
+    /// [`Told::MatchLost`]: feature `test-support`, outside the crate's
+    /// stability promise.
+    pub fn match_lost(graph: u32, card: u32) -> Told {
+        Told::MatchLost { graph, card }
+    }
+
+    /// [`Told::MatchRegained`]: feature `test-support`, outside the
+    /// crate's stability promise.
+    pub fn match_regained(rate: u32) -> Told {
+        Told::MatchRegained { rate }
     }
 
     /// [`Told::MatchRefused`]: feature `test-support`,

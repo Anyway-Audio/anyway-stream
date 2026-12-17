@@ -200,6 +200,19 @@ test-support constructor `Silence::rate` takes it.
   commands.`; without `--card` they are refused, and
   `--force-shared-rate` needs `match`. Not yet run on a bench; see
   `docs/linux-sound-card.md`.
+- `paradiso-card-bridge`: what a host whose card sits in a shared sound
+  server needs under match (resampler-design §4.2, §5.3 to §5.5), with no
+  such host yet: `CardHost::may_move` (the server surveyed again at each
+  re-rate; its refusal, `SharedGraph` or `ForcedByUser`, keeps the rate
+  with the real-time thread running), `CardHost::remakes` (shown as
+  `BridgeState::remakes`; `Told::Matched::remade` when the move made the
+  card again, said as `Programs using the card were disconnected.`), and
+  `CardHost::news` with `CardNews` (`NotTaken`, `MatchLost`,
+  `MatchRegained`, `NotDriving`), told as `Told::GraphStayed`,
+  `Told::MatchLost`, `Told::MatchRegained` and `Told::NotDriving`. The
+  fake card can make itself again on a move, have a program connected,
+  and tell news (`FakeCardHandle::remake_on_rerate`, `connect_program`,
+  `surveys`, `tell`, `remakes`).
 - `paradiso`: `CaptureSource::for_stream` reads a card into a stream at
   any rate and packet a stream is sent in (`new` stays 48 kHz, 1 ms).
 - `paradiso-audio`: `Input::open_at_rate`, and `choose_input_config` with

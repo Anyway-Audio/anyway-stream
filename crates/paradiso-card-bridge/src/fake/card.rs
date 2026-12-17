@@ -12,8 +12,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use paradiso::net::local_now_ns;
 
-use crate::host::{CardError, CardHost, OwnError};
+use crate::host::{CardError, CardHost, CardNews, OwnError};
 use crate::line::{CardHealth, CardIo, Reattach, Reattached, Stale};
+use crate::rules::MatchRefusal;
 
 /// The most input writes [`FakeCardHandle::written_inputs`] keeps (the
 /// latest); about a second of the engine's.
@@ -70,6 +71,18 @@ struct State {
     /// side is running while any is ([`CardHost::set_rate`] refuses then).
     /// Each thread is counted at its first call, and let go as it ends.
     io_threads: usize,
+    /// A move after start makes the card again, as a PipeWire node is
+    /// ([`FakeCardHandle::remake_on_rerate`]).
+    remake_on_rerate: bool,
+    /// Times the card was made again.
+    remakes: u64,
+    /// A program using the card, by name: its sound server's survey
+    /// refuses a move ([`FakeCardHandle::connect_program`]).
+    program: Option<String>,
+    /// Each rate its sound server was surveyed for ([`CardHost::may_move`]).
+    surveys: Vec<u32>,
+    /// What its sound server did, not yet taken ([`CardHost::news`]).
+    news: VecDeque<CardNews>,
 }
 
 struct Shared {
@@ -206,6 +219,11 @@ impl FakeCardHandle {
                 refuse_rates: false,
                 rerates: false,
                 io_threads: 0,
+                remake_on_rerate: false,
+                remakes: 0,
+                program: None,
+                surveys: Vec::new(),
+                news: VecDeque::new(),
             }),
             host_dropped: AtomicBool::new(false),
             io_dropped: AtomicBool::new(false),
@@ -345,8 +363,34 @@ impl CardHost for FakeHost {
             let at = |frames: u64| (frames * rate as u64 / 48_000) as u32;
             state.timing = (at(144), at(48));
         }
+        if state.started && rate != state.rate && state.remake_on_rerate {
+            state.remakes += 1;
+        }
         state.rate = rate;
         Ok(())
+    }
+
+    /// Refuses ([`MatchRefusal::shared_graph`], naming it) while a program
+    /// uses the card ([`FakeCardHandle::connect_program`]); each rate asked
+    /// is recorded ([`FakeCardHandle::surveys`]).
+    fn may_move(&mut self, rate: u32) -> Result<(), MatchRefusal> {
+        let mut state = self.shared.state();
+        state.surveys.push(rate);
+        match &state.program {
+            Some(program) => Err(MatchRefusal::shared_graph(vec![program.clone()])),
+            None => Ok(()),
+        }
+    }
+
+    /// Moves after start while [`FakeCardHandle::remake_on_rerate`] says
+    /// so, and each [`CardNews::NotTaken`] told.
+    fn remakes(&self) -> u64 {
+        self.shared.state().remakes
+    }
+
+    /// What [`FakeCardHandle::tell`] gave, oldest first.
+    fn news(&mut self) -> Option<CardNews> {
+        self.shared.state().news.pop_front()
     }
 
     /// What [`FakeCardHandle::set_trouble`] set last.
@@ -562,6 +606,42 @@ impl FakeCardHandle {
     /// (false, the default: as the Mac's card, it offers only its rate).
     pub fn allow_rerates(&self, allow: bool) {
         self.state().rerates = allow;
+    }
+
+    /// A move after start makes the card again (true), as the Linux host
+    /// makes its PipeWire node again with the force, counted
+    /// ([`FakeCardHandle::remakes`]); or moves it in place (false, the
+    /// default).
+    pub fn remake_on_rerate(&self, remake: bool) {
+        self.state().remake_on_rerate = remake;
+    }
+
+    /// Times the card was made again ([`CardHost::remakes`]).
+    pub fn remakes(&self) -> u64 {
+        self.state().remakes
+    }
+
+    /// A program, named, uses the card from now on (`Some`), and its
+    /// sound server's survey refuses a move ([`CardHost::may_move`]); or
+    /// none does (`None`, the default).
+    pub fn connect_program(&self, name: Option<&str>) {
+        self.state().program = name.map(str::to_owned);
+    }
+
+    /// Each rate the card's sound server was surveyed for, in order.
+    pub fn surveys(&self) -> Vec<u32> {
+        self.state().surveys.clone()
+    }
+
+    /// The card's sound server did this ([`CardHost::news`]). A
+    /// [`CardNews::NotTaken`] counts a remake, as the host makes the card
+    /// again without the force.
+    pub fn tell(&self, news: CardNews) {
+        let mut state = self.state();
+        if matches!(news, CardNews::NotTaken { .. }) {
+            state.remakes += 1;
+        }
+        state.news.push_back(news);
     }
 
     /// Another program (or the system) resizes the card: it has `inputs`

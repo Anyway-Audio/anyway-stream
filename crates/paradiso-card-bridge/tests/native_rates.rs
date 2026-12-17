@@ -27,8 +27,8 @@ use paradiso::proto::sdp::RefClock;
 use paradiso::send_session::{PacketSource, SendConfig, SendSession};
 use paradiso_card_bridge::fake::{FakeCardHandle, FakeHost, FakeNet};
 use paradiso_card_bridge::{
-    Bridge, BridgeConfig, Capacity, CardFormat, ClockPolicy, Event, FeedId, FeedSpec, FeedState,
-    MatchRefusal, Owned, RateMismatch, SendSpec, Silence, StreamInfo, Told,
+    Bridge, BridgeConfig, Capacity, CardFormat, CardNews, ClockPolicy, Event, FeedId, FeedSpec,
+    FeedState, MatchRefusal, Owned, RateMismatch, SendSpec, Silence, StreamInfo, Told,
 };
 
 /// The rates tried, each with a multicast group of its own so that the
@@ -709,5 +709,170 @@ fn under_match_a_card_that_refuses_the_rate_gives_not_offered() {
     let heard = add_feed(&bridge, described("Heard", 48_000, true), 0);
     feed_state_when(&bridge, heard, "Heard heard", receiving);
     assert_eq!(card.rates_asked(), [96_000]);
+    assert_eq!(bridge.stop(), Ok(()));
+}
+
+/// Waits (up to 10 s) for a told event that `wanted` picks, and gives it;
+/// every event taken meanwhile is kept in `log`.
+fn told_when(
+    bridge: &Bridge<FakeHost>,
+    log: &mut Vec<Told>,
+    what: &str,
+    wanted: impl Fn(&Told) -> bool,
+) -> Told {
+    wait_until(what, 10, || {
+        log.extend(bridge.events().into_iter().filter_map(|event| match event {
+            Event::Told(told) => Some(told),
+            _ => None,
+        }));
+        log.iter().any(&wanted)
+    });
+    log.iter().find(|told| wanted(told)).cloned().unwrap()
+}
+
+/// T13: a host that makes its card's node again to move it (the Linux
+/// host: a PipeWire node is made again with the force) counts each
+/// remake, shown on the bridge's state, and the move says programs using
+/// the card were disconnected.
+#[test]
+fn under_match_a_host_that_remakes_its_node_counts_it() {
+    let mut log = Vec::new();
+    let (bridge, card) = matching(2, 0);
+    card.remake_on_rerate(true);
+    let stage = add_feed(&bridge, described("Stage", 96_000, true), 0);
+    feed_state_when(&bridge, stage, "Stage heard", receiving);
+    assert_eq!(card.rate(), 96_000);
+    assert_eq!(card.remakes(), 1);
+    wait_until("the remake shown", 10, || bridge.state().remakes == 1);
+    let matched = told_when(&bridge, &mut log, "Told::Matched", |told| {
+        matches!(told, Told::Matched { .. })
+    });
+    assert!(
+        matches!(
+            matched,
+            Told::Matched {
+                rate: 96_000,
+                was: 48_000,
+                remade: true,
+                ..
+            }
+        ),
+        "{matched:?}"
+    );
+    assert_eq!(bridge.stop(), Ok(()));
+}
+
+/// A host that moves its card without making it again counts no remake.
+#[test]
+fn under_match_a_host_that_moves_in_place_counts_no_remake() {
+    let mut log = Vec::new();
+    let (bridge, card) = matching(1, 0);
+    let stage = add_feed(&bridge, described("Stage", 96_000, true), 0);
+    feed_state_when(&bridge, stage, "Stage heard", receiving);
+    let matched = told_when(&bridge, &mut log, "Told::Matched", |told| {
+        matches!(told, Told::Matched { .. })
+    });
+    assert!(
+        matches!(matched, Told::Matched { remade: false, .. }),
+        "{matched:?}"
+    );
+    assert_eq!(bridge.state().remakes, 0);
+    assert_eq!(card.remakes(), 0);
+    assert_eq!(bridge.stop(), Ok(()));
+}
+
+/// T13: the host's survey, run again at re-rate time, refuses when a
+/// program is connected to the card: the card is not asked for the rate
+/// (its real-time thread left running), the feed is silent with the
+/// program named, and a feed at the card's rate is heard.
+#[test]
+fn under_match_the_hosts_survey_refuses_when_a_program_uses_the_card() {
+    let mut log = Vec::new();
+    let (bridge, card) = matching(2, 0);
+    card.remake_on_rerate(true);
+    card.connect_program(Some("Firefox"));
+    let stage = add_feed(&bridge, described("Stage", 96_000, true), 0);
+    let state = feed_state_when(&bridge, stage, "Stage refused", |s| refused(s).is_some());
+    assert_eq!(
+        refused(&state),
+        Some(MatchRefusal::shared_graph(vec!["Firefox".into()])),
+        "{state:?}"
+    );
+    assert_eq!(card.surveys(), [96_000]);
+    assert!(card.rates_asked().is_empty());
+    assert_eq!((card.rate(), card.remakes()), (48_000, 0));
+    assert_eq!(bridge.format(), CardFormat::DEFAULT);
+    let refusal = told_when(&bridge, &mut log, "Told::MatchRefused", |told| {
+        matches!(told, Told::MatchRefused { .. })
+    });
+    assert!(
+        matches!(
+            &refusal,
+            Told::MatchRefused { why: MatchRefusal::SharedGraph { running, .. }, rate: 96_000, card: 48_000, .. }
+                if running == &["Firefox"]
+        ),
+        "{refusal:?}"
+    );
+    let heard = add_feed(&bridge, described("Heard", 48_000, true), 2);
+    feed_state_when(&bridge, heard, "Heard heard", receiving);
+    assert_eq!(bridge.stop(), Ok(()));
+}
+
+/// What the host says of its sound server after a move is told: the
+/// graph that stayed (the force not taken: the card made again without
+/// it), a match lost and regained, and a card that does not drive its
+/// graph.
+#[test]
+fn under_match_the_hosts_news_of_its_graph_is_told() {
+    let mut log = Vec::new();
+    let (bridge, card) = matching(1, 0);
+    card.remake_on_rerate(true);
+    let stage = add_feed(&bridge, described("Stage", 44_100, true), 0);
+    feed_state_when(&bridge, stage, "Stage heard", receiving);
+    card.tell(CardNews::NotTaken { graph: 48_000 });
+    let stayed = told_when(&bridge, &mut log, "Told::GraphStayed", |told| {
+        matches!(told, Told::GraphStayed { .. })
+    });
+    assert!(
+        matches!(
+            &stayed,
+            Told::GraphStayed { rate: 44_100, graph: 48_000, was: Some(48_000), by: Some(by), .. }
+                if by == "Stage"
+        ),
+        "{stayed:?}"
+    );
+    wait_until("the second remake shown", 10, || {
+        bridge.state().remakes == 2
+    });
+    card.tell(CardNews::MatchLost { graph: 96_000 });
+    card.tell(CardNews::MatchRegained);
+    card.tell(CardNews::NotDriving);
+    let lost = told_when(&bridge, &mut log, "Told::MatchLost", |told| {
+        matches!(told, Told::MatchLost { .. })
+    });
+    assert!(
+        matches!(
+            lost,
+            Told::MatchLost {
+                graph: 96_000,
+                card: 44_100,
+                ..
+            }
+        ),
+        "{lost:?}"
+    );
+    told_when(&bridge, &mut log, "Told::MatchRegained", |told| {
+        matches!(told, Told::MatchRegained { rate: 44_100, .. })
+    });
+    told_when(&bridge, &mut log, "Told::NotDriving", |told| {
+        matches!(told, Told::NotDriving)
+    });
+    // Still heard: none of this stops the bridge.
+    assert!(receiving(&feed_state_when(
+        &bridge,
+        stage,
+        "Stage heard",
+        receiving
+    )));
     assert_eq!(bridge.stop(), Ok(()));
 }

@@ -112,11 +112,44 @@ pub fn told_words(told: &Told) -> String {
         }
         Told::CardTrouble(words) => format!("The card reports trouble: {words}."),
         Told::Matched {
-            name, rate, was, ..
+            name,
+            rate,
+            was,
+            remade,
+            ..
         } => format!(
-            "The card moved from {was} Hz to {rate} Hz to match \"{}\".",
-            shown(name)
+            "The card moved from {was} Hz to {rate} Hz to match \"{}\".{}",
+            shown(name),
+            if *remade {
+                " Programs using the card were disconnected."
+            } else {
+                ""
+            }
         ),
+        Told::GraphStayed {
+            rate,
+            was: Some(was),
+            by: Some(by),
+            graph,
+            ..
+        } => format!(
+            "The card moved from {was} Hz to {rate} Hz to match \"{}\", but PipeWire's graph \
+             stayed at {graph} Hz: PipeWire converts between them. The card was made again \
+             without the force (a short gap).",
+            shown(by)
+        ),
+        Told::GraphStayed { rate, graph, .. } => format!(
+            "PipeWire's graph stayed at {graph} Hz, not the card's {rate} Hz: PipeWire converts \
+             between them. The card was made again without the force (a short gap)."
+        ),
+        Told::MatchLost { graph, .. } => format!(
+            "match lost: PipeWire's graph moved to {graph} Hz (another program forced it); \
+             PipeWire converts."
+        ),
+        Told::MatchRegained { rate, .. } => {
+            format!("match regained: PipeWire's graph is back at {rate} Hz.")
+        }
+        Told::NotDriving => crate::rate_match::NOT_DRIVING_WORDS.to_owned(),
         Told::MatchRefused {
             name,
             rate,
@@ -1505,6 +1538,52 @@ mod tests {
                 48_000
             )),
             "The card moved from 48000 Hz to 96000 Hz to match \"Stage\"."
+        );
+    }
+
+    /// T13's words: a card made again to move it, the graph that stayed,
+    /// the match lost and regained, and the card not driving
+    /// (resampler-design §4.2, §5.3 to §5.5).
+    #[test]
+    fn the_linux_hosts_news_is_said_in_the_designs_words() {
+        assert_eq!(
+            told_words(&Told::matched_remade(
+                FeedId::for_tests(0),
+                "Stage",
+                44_100,
+                48_000
+            )),
+            "The card moved from 48000 Hz to 44100 Hz to match \"Stage\". Programs using \
+             the card were disconnected."
+        );
+        assert_eq!(
+            told_words(&Told::graph_stayed(
+                44_100,
+                Some(48_000),
+                Some("Stage".into()),
+                48_000
+            )),
+            "The card moved from 48000 Hz to 44100 Hz to match \"Stage\", but PipeWire's \
+             graph stayed at 48000 Hz: PipeWire converts between them. The card was made \
+             again without the force (a short gap)."
+        );
+        assert_eq!(
+            told_words(&Told::graph_stayed(44_100, None, None, 48_000)),
+            "PipeWire's graph stayed at 48000 Hz, not the card's 44100 Hz: PipeWire converts \
+             between them. The card was made again without the force (a short gap)."
+        );
+        assert_eq!(
+            told_words(&Told::match_lost(48_000, 44_100)),
+            "match lost: PipeWire's graph moved to 48000 Hz (another program forced it); \
+             PipeWire converts."
+        );
+        assert_eq!(
+            told_words(&Told::match_regained(44_100)),
+            "match regained: PipeWire's graph is back at 44100 Hz."
+        );
+        assert_eq!(
+            told_words(&Told::NotDriving),
+            crate::rate_match::NOT_DRIVING_WORDS
         );
     }
 

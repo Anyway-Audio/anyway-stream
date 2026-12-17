@@ -37,6 +37,7 @@ use crate::state::{
     check_send, feed_map, send_outputs, BridgeError, ClockPolicy, FeedId, FeedSpec, SendId,
     SendSpec, Waiting,
 };
+use crate::CardNews;
 use crate::Span;
 
 /// After a stream was started and dropped (the lock changed between asking
@@ -395,7 +396,47 @@ pub enum Told {
         rate: u32,
         /// The card's rate before, in Hz.
         was: u32,
+        /// The host made the card again to move it
+        /// ([`CardHost::remakes`](crate::CardHost::remakes)): the programs
+        /// using it were disconnected.
+        remade: bool,
     },
+    /// The card's sound server did not take the card's new rate
+    /// ([`CardNews::NotTaken`](crate::CardNews::NotTaken)): its graph
+    /// stays at `graph` Hz and it converts between them; the card, at
+    /// `rate` Hz, was made again without forcing the graph (a short gap).
+    /// `was` and `by`: the rate the card moved from and the feed it moved
+    /// for, when it moved this run.
+    #[non_exhaustive]
+    GraphStayed {
+        /// The card's rate, in Hz.
+        rate: u32,
+        /// The card's rate before it moved, in Hz.
+        was: Option<u32>,
+        /// The feed it moved for.
+        by: Option<String>,
+        /// The graph's rate, in Hz.
+        graph: u32,
+    },
+    /// The card's sound server moved its graph off the card's rate
+    /// ([`CardNews::MatchLost`](crate::CardNews::MatchLost)), to `graph`
+    /// Hz: it converts. The card keeps its rate, `card` Hz.
+    #[non_exhaustive]
+    MatchLost {
+        /// The graph's rate, in Hz.
+        graph: u32,
+        /// The card's rate, in Hz.
+        card: u32,
+    },
+    /// The graph is back at the card's rate, `rate` Hz.
+    #[non_exhaustive]
+    MatchRegained {
+        /// The card's rate, in Hz.
+        rate: u32,
+    },
+    /// The card does not drive its graph
+    /// ([`CardNews::NotDriving`](crate::CardNews::NotDriving)).
+    NotDriving,
     /// Under [`RateMismatch::Match`], feed `name`'s stream, at `rate` Hz,
     /// was not matched: the card keeps its rate, and the feed is silent
     /// ([`Told::Silent`] with [`Silence::Rate`], which carries the same
@@ -637,6 +678,10 @@ pub(crate) struct Main<N: Network> {
     pub(crate) match_refusals: u64,
     /// Times the card was moved to a stream's rate (each [`Told::Matched`]).
     pub(crate) rerates: u64,
+    /// The rate the card was moved from, once it was.
+    pub(crate) matched_from: Option<u32>,
+    /// Times the host made its card again ([`CardHost::remakes`](crate::CardHost::remakes)).
+    pub(crate) remakes: u64,
     /// A move of the card's rate asked and not yet carried out
     /// ([`Main::rerate_asked`]): no receive is started meanwhile.
     pub(crate) rerate: Option<Rerate>,
@@ -722,6 +767,8 @@ impl<N: Network> Main<N> {
             rate_fixed: None,
             match_refusals: 0,
             rerates: 0,
+            matched_from: None,
+            remakes: 0,
             rerate: None,
             link_offset_ms: None,
             next_feed,
@@ -1408,7 +1455,8 @@ impl<N: Network> Main<N> {
     /// when the refusal was certain and the thread was left running.
     pub(crate) fn rerated(
         &mut self,
-        moved: Option<CardFormat>,
+        moved: Result<CardFormat, MatchRefusal>,
+        remade: bool,
         to_engine: Option<SyncSender<ToEngine<N::Send>>>,
     ) {
         if let Some(to_engine) = to_engine {
@@ -1434,10 +1482,11 @@ impl<N: Network> Main<N> {
             .filter(|r| r.id == Some(ask.feed));
         let name = here.map(|receive| receive.name.clone());
         match moved {
-            Some(format) => {
+            Ok(format) => {
                 let was = self.format.rate();
                 self.set_format(format);
                 self.rerates += 1;
+                self.matched_from = Some(was);
                 self.fix_rate(name.clone(), None);
                 // The move is carried out in the pass that asked it, before
                 // any request of the host's: the feed that asked is there.
@@ -1450,11 +1499,11 @@ impl<N: Network> Main<N> {
                         name,
                         rate: format.rate(),
                         was,
+                        remade,
                     });
                 }
             }
-            None => {
-                let why = MatchRefusal::NotOffered;
+            Err(why) => {
                 self.fix_rate(None, Some((ask.feed, why.clone())));
                 if name.is_some() {
                     let silence = Silence::Rate {
@@ -1474,6 +1523,24 @@ impl<N: Network> Main<N> {
                 }
             }
         }
+    }
+
+    /// What the host said of its sound server ([`CardHost::news`](crate::CardHost::news)),
+    /// to be told.
+    pub(crate) fn card_news(&mut self, news: CardNews) {
+        let card = self.format.rate();
+        let told = match news {
+            CardNews::NotTaken { graph } => Told::GraphStayed {
+                rate: card,
+                was: self.matched_from,
+                by: self.rate_fixed.as_ref().and_then(|fixed| fixed.by.clone()),
+                graph,
+            },
+            CardNews::MatchLost { graph } => Told::MatchLost { graph, card },
+            CardNews::MatchRegained => Told::MatchRegained { rate: card },
+            CardNews::NotDriving => Told::NotDriving,
+        };
+        self.to_tell.push(told);
     }
 
     /// Fixes the card's rate for the run (as it is now), chosen by feed
@@ -3095,7 +3162,11 @@ mod tests {
         fn rerated(&mut self, moved: Option<CardFormat>) {
             let (to_engine, commands) = sync_channel(64);
             self.commands = commands;
-            self.main.rerated(moved, Some(to_engine));
+            self.main.rerated(
+                moved.ok_or(MatchRefusal::NotOffered),
+                false,
+                Some(to_engine),
+            );
         }
     }
 
