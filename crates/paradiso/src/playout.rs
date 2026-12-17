@@ -296,9 +296,10 @@ impl Playout {
         // and the source frames and each stage's frames behind them.
         let step = rate / device_rate as f64 * (1.0 + MAX_CORRECTION);
         let kernel_frames = (max_block as f64 * step).ceil() as usize + 1 + TAPS;
-        let source = (factor as usize * (kernel_frames - 1) + 2 * delay + 1).max(RESERVED_FRAMES);
+        let needed = factor as usize * (kernel_frames - 1) + 2 * delay + 1;
+        let source = needed.max(RESERVED_FRAMES);
         let mut halved = Vec::new();
-        let mut frames = source;
+        let mut frames = needed;
         for stage in &stages {
             frames = stage.output_frames(frames);
             halved.push(Vec::with_capacity(frames * channels));
