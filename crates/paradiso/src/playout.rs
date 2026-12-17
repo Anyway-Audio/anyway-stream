@@ -475,7 +475,11 @@ impl Playout {
             + room(&self.unfinal)
             + room(&self.unfinal_too)
             + self.halved.iter().map(room).sum::<usize>()
-            + self.cache.iter().map(|stage| room(&stage.fin)).sum::<usize>()
+            + self
+                .cache
+                .iter()
+                .map(|stage| room(&stage.fin))
+                .sum::<usize>()
     }
 
     /// Writes its buffers' room once (see [`touch`]), all of it or the
@@ -3130,8 +3134,12 @@ mod cache {
     #[test]
     #[ignore]
     fn print_reserved_bytes() {
-        let streams = [44_100, 48_000, 88_200, 96_000, 176_400, 192_000, 352_800, 384_000];
-        let devices = [8_000, 16_000, 22_050, 32_000, 44_100, 48_000, 96_000, 192_000];
+        let streams = [
+            44_100, 48_000, 88_200, 96_000, 176_400, 192_000, 352_800, 384_000,
+        ];
+        let devices = [
+            8_000, 16_000, 22_050, 32_000, 44_100, 48_000, 96_000, 192_000,
+        ];
         for stream in streams {
             let most = (16usize << 20) / (stream as usize).next_power_of_two();
             for channels in [64, most.min(256)] {
