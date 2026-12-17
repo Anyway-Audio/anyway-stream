@@ -47,14 +47,37 @@ pub struct Survey {
     /// The `settings` metadata's `clock.force-rate`, as given (0 or none:
     /// not forced).
     pub force_rate: Option<String>,
+    /// The `settings` metadata was announced and could not be bound: the
+    /// user's force cannot be known.
+    pub settings_unread: bool,
+}
+
+impl Survey {
+    /// Whether what was read of the server's settings can be judged:
+    /// the user's force must be known, so a `settings` metadata that
+    /// could not be bound, or a `clock.force-rate` that is not a number,
+    /// fails closed (with why), as a node whose state never came does.
+    pub fn readable(&self) -> Result<(), String> {
+        if self.settings_unread {
+            return Err("PipeWire's settings could not be read".into());
+        }
+        match self.force_rate.as_deref() {
+            Some(text) if text.trim().parse::<u32>().is_err() => Err(format!(
+                "PipeWire's clock.force-rate setting is not a rate ({text:?})"
+            )),
+            _ => Ok(()),
+        }
+    }
 }
 
 /// Paradiso's own nodes, left out of the survey: those of this process,
-/// and those it named.
+/// by `application.process.id` only. Never by name: the survey runs
+/// before this process makes its node, so a node of the card's name is
+/// another process's (the default names are shared), and its force
+/// counts (R3-I1, bench B8).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Own {
     pub pid: u32,
-    pub names: Vec<String>,
 }
 
 /// The node property that forces the graph's rate.
@@ -63,6 +86,8 @@ pub const FORCE_RATE: &str = "node.force-rate";
 /// Whether the card may move the graph to its rate: yes, with what was
 /// running and overridden by `--force-shared-rate` (empty without the
 /// flag); or why not. `force_shared` is the flag.
+///
+/// What [`Survey::readable`] refuses is to be refused before this.
 ///
 /// The rules, in order:
 /// - the `settings` metadata's `clock.force-rate`, if not 0, refuses
@@ -100,8 +125,7 @@ pub fn evaluate(
         let own_pid = prop("application.process.id")
             .and_then(|pid| pid.trim().parse::<u32>().ok())
             .is_some_and(|pid| pid == own.pid);
-        let own_name = prop("node.name").is_some_and(|name| own.names.iter().any(|n| n == name));
-        if own_pid || own_name {
+        if own_pid {
             continue;
         }
         let driver_only = prop("factory.name") == Some("support.node.driver")
@@ -202,6 +226,11 @@ impl SurveyReader {
             self.settings = Some(id);
         }
         settings
+    }
+
+    /// The `settings` metadata was announced and could not be bound.
+    pub fn settings_unbound(&mut self) {
+        self.survey.settings_unread = true;
     }
 
     /// A global went away.
@@ -342,6 +371,8 @@ pub fn read(wait: std::time::Duration) -> Result<Survey, String> {
                             return;
                         }
                         let Ok(metadata) = registry.bind::<Metadata, _>(global) else {
+                            // Fails closed: the user's force is unknown.
+                            reader.borrow_mut().settings_unbound();
                             return;
                         };
                         let reader = reader.clone();
@@ -456,14 +487,12 @@ mod tests {
                 .map(|(i, n)| (i as u32 + 30, n))
                 .collect(),
             force_rate: None,
+            settings_unread: false,
         }
     }
 
     fn own() -> Own {
-        Own {
-            pid: 4242,
-            names: vec!["Paradiso in".into()],
-        }
+        Own { pid: 4242 }
     }
 
     const RUNNING: Option<NodeState> = Some(NodeState::Running);
@@ -593,6 +622,7 @@ mod tests {
             node(
                 &[
                     ("media.class", "Audio/Source"),
+                    ("application.process.id", "4242"),
                     ("node.name", "Paradiso in"),
                     (FORCE_RATE, "44100"),
                 ],
@@ -600,6 +630,56 @@ mod tests {
             ),
         ]);
         assert_eq!(evaluate(&s, &own(), false), Ok(Vec::new()));
+    }
+
+    /// R3-I1, B8: another process's card of the same name (the defaults
+    /// are shared) is not this card's: by its pid, or with none, it
+    /// counts, and its force gives `SharedGraph`.
+    #[test]
+    fn t10_another_card_of_the_same_name_is_a_shared_graph() {
+        for pid in [Some("77"), None] {
+            let mut pairs = vec![
+                ("media.class", "Audio/Source"),
+                ("node.name", "Paradiso in"),
+                (FORCE_RATE, "44100"),
+            ];
+            pairs.extend(pid.map(|pid| ("application.process.id", pid)));
+            let s = survey(vec![node(&pairs, IDLE)]);
+            assert_eq!(
+                evaluate(&s, &own(), false),
+                Err(MatchRefusal::shared_graph(vec!["Paradiso in".into()])),
+                "{pid:?}"
+            );
+        }
+    }
+
+    /// The user's force, unreadable, fails closed: the `settings`
+    /// metadata announced and not bound, or a `clock.force-rate` that is
+    /// not a number.
+    #[test]
+    fn settings_that_cannot_be_read_fail_closed() {
+        let mut s = Survey::default();
+        assert_eq!(s.readable(), Ok(()));
+        s.force_rate = Some("0".into());
+        assert_eq!(s.readable(), Ok(()));
+        s.force_rate = Some("fast".into());
+        assert_eq!(
+            s.readable(),
+            Err("PipeWire's clock.force-rate setting is not a rate (\"fast\")".into())
+        );
+        let mut reader = SurveyReader::default();
+        reader.asked(1);
+        assert!(reader.metadata(50, Some("settings")));
+        reader.settings_unbound();
+        assert_eq!(reader.done(1), Next::SyncAgain);
+        reader.asked(2);
+        let Next::Evaluate(survey) = reader.done(2) else {
+            panic!("not evaluated");
+        };
+        assert_eq!(
+            survey.readable(),
+            Err("PipeWire's settings could not be read".into())
+        );
     }
 
     #[test]

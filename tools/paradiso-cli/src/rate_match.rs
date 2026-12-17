@@ -294,23 +294,23 @@ pub fn start_plan(
 #[cfg(all(target_os = "linux", feature = "pipewire"))]
 const SURVEY_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// What PipeWire's survey (§5.2) says of moving its graph, for a card
-/// to be called `name`: Paradiso's own nodes (this process's, and those
-/// of that name) left out. Linux with the `pipewire` feature; elsewhere
-/// there is nothing to survey.
-pub fn judge(name: &str, force_shared: bool) -> Result<Result<Vec<String>, MatchRefusal>, String> {
+/// What PipeWire's survey (§5.2) says of moving its graph: this
+/// process's nodes left out, by its pid. Settings that cannot be read
+/// fail closed ([`crate::survey::Survey::readable`]). Linux with the
+/// `pipewire` feature; elsewhere there is nothing to survey.
+pub fn judge(force_shared: bool) -> Result<Result<Vec<String>, MatchRefusal>, String> {
     #[cfg(all(target_os = "linux", feature = "pipewire"))]
     {
         let survey = crate::survey::read(SURVEY_WAIT)?;
+        survey.readable()?;
         let own = crate::survey::Own {
             pid: std::process::id(),
-            names: vec![name.to_owned()],
         };
         Ok(crate::survey::evaluate(&survey, &own, force_shared))
     }
     #[cfg(not(all(target_os = "linux", feature = "pipewire")))]
     {
-        let _ = (name, force_shared);
+        let _ = force_shared;
         Err("this build has no PipeWire".into())
     }
 }

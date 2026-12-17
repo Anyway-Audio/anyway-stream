@@ -2490,8 +2490,8 @@ impl CardAsk {
     /// The rate to force at `rate`, if any, and what to say first
     /// (resampler-design §5.2): the survey runs only under match.
     fn plan(&self, rate: u32) -> (Option<u32>, Vec<String>) {
-        let judged = (self.mismatch == RateMismatch::Match)
-            .then(|| rate_match::judge(&self.name, self.force_shared));
+        let judged =
+            (self.mismatch == RateMismatch::Match).then(|| rate_match::judge(self.force_shared));
         rate_match::start_plan(self.mismatch, rate, judged)
     }
 }

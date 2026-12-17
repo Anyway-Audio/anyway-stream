@@ -984,7 +984,13 @@ mod pw {
         };
         // The card's end of the audio outlives each stream made, so that
         // the node can be made again without the force (§5.4). Only the
-        // stream's process callback uses it, one stream at a time.
+        // stream's process callback uses it, one stream at a time, and
+        // that callback runs on PipeWire's data thread: the `Rc` (not
+        // `Send`) is reached from there. That is sound only because this
+        // thread neither borrows the `RefCell` nor clones or drops the
+        // `Rc` while a stream is connected: the clone is made before the
+        // stream connects, and dropped with the listener after it is
+        // disconnected (see the end of `make`).
         let side = Rc::new(RefCell::new(side));
         let next: Rc<Cell<Option<Ask>>> = Rc::new(Cell::new(None));
         let _asked = asked.attach(mainloop.loop_(), {
@@ -1068,7 +1074,7 @@ mod pw {
         let seen_rate = graph_rate.clone();
         let streaming = streaming.clone();
         let side = side.clone();
-        let _listener = stream
+        let listener = stream
             .add_local_listener_with_user_data(())
             .state_changed(move |_, _, _, state| {
                 let running = matches!(state, pw::stream::StreamState::Streaming);
@@ -1249,6 +1255,23 @@ mod pw {
         let tick = Duration::from_millis(20);
         let _ = timer.update_timer(Some(tick), Some(tick));
         mainloop.run();
+
+        // Taken down in this order, so that the real-time callback can
+        // never run on what is freed (its `scratch`, its `Side`):
+        // 1. disconnect: PipeWire marks the stream disconnecting, and its
+        //    data thread starts no `process` call from then on, then
+        //    deactivates and destroys the node (`stream_disconnect` in
+        //    PipeWire's stream.c, 1.6.12);
+        // 2. drop the listener: removing its hook runs PipeWire's
+        //    `hook_removed`, which clears the real-time callbacks under
+        //    the data loop's lock (`pw_loop_locked`), so after it returns
+        //    no `process` call is under way; the closures go after that
+        //    (pipewire-rs 0.10.1 `StreamListener::drop`, stream/mod.rs:939);
+        // 3. drop the stream (`pw_stream_destroy`).
+        drop(timer);
+        let _ = stream.disconnect();
+        drop(listener);
+        drop(stream);
         Ok(())
     }
 }
@@ -1582,11 +1605,7 @@ mod tests {
     fn b1_a_forced_card_moves_an_idle_graph() {
         use crate::rate_match::{judge, MATCH_PROBE_NS};
         let name = "Paradiso match check";
-        assert_eq!(
-            judge(name, false),
-            Ok(Ok(Vec::new())),
-            "PipeWire is not idle"
-        );
+        assert_eq!(judge(false), Ok(Ok(Vec::new())), "PipeWire is not idle");
         let (packets, cycle) = cycle_for(44_100, 48, 5);
         let mut card = start(name, 2, 44_100, 48, cycle, Some(44_100)).unwrap();
         let started = std::time::Instant::now();
