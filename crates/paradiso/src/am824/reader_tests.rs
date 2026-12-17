@@ -996,7 +996,7 @@ fn parity_and_framing_errors_are_counted() {
 fn read_allocates_nothing() {
     use crate::send_session::tests::counting::{COUNTING, EVENTS};
     use std::cell::Cell;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     let mut g = Gen::conforming(6);
     g.status[3] = bad_crc(data_status());
     g.b_on[5] = true;
@@ -1020,20 +1020,25 @@ fn read_allocates_nothing() {
     let mut rig = Rig::new(6);
     let reader = rig.status.clone();
     let stop = Arc::new(AtomicBool::new(false));
+    let passes = Arc::new(AtomicU64::new(0));
     let poller = {
         let stop = stop.clone();
+        let passes = passes.clone();
         std::thread::spawn(move || {
-            let mut reads = 0u64;
             while !stop.load(Ordering::Relaxed) {
                 for s in 0..6 {
                     let _ = reader.try_read(s);
                 }
                 let _ = reader.pair(1);
-                reads += 1;
+                passes.fetch_add(1, Ordering::Relaxed);
             }
-            reads
+            passes.load(Ordering::Relaxed)
         })
     };
+    // The poller may not have been scheduled yet; wait so it runs during the counted reads.
+    while passes.load(Ordering::Relaxed) == 0 {
+        std::thread::yield_now();
+    }
     let mut out = vec![0f32; 48 * 6];
     let before = EVENTS.with(Cell::get);
     COUNTING.with(|c| c.set(true));
