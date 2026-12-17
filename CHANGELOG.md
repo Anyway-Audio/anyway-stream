@@ -7,6 +7,35 @@ marked **Breaking**. From beta 1 see "What beta means" below.
 
 ## Unreleased
 
+Nothing yet.
+
+## `paradiso` 0.1.0-beta.2 and the crates released with it (2026-12-17)
+
+Released at 0.1.0-beta.2: `paradiso`, `paradiso-audio`,
+`paradiso-card-bridge`, `paradiso-cli` and `paradiso-proto` (additions
+only: nothing existing in it changed). `paradiso-dns` is unchanged and
+stays at 0.1.0-beta.1. The Mac sound card's crates (`paradiso-card`,
+`paradiso-card-layout`) are unchanged and stay alpha, at 0.1.0-alpha.5
+and 0.1.0-alpha.4.
+
+**Breaking**, `paradiso` (not frozen until the 1.0 release candidate):
+`net::hardware_address` is no longer public (see under "Changes").
+Behaviour that changed without a signature change: PTP messages are sent
+as version 2.1 unless asked otherwise (`ptp_minor_version` defaults to 1),
+and `SendError::NotMulticast` no longer refuses every unicast address.
+
+### Known issues
+
+- A Wi-Fi follower may relock a little more often than before: its
+  path-delay bound is tighter.
+- On macOS, about 30 s of a run can be booked as neither played nor
+  silence while the system has stopped the output device (sleep
+  requested, dark wake). The counts are otherwise right.
+- Syncs forged under the grandmaster's own identity can pull time; this
+  is a documented residual (`docs/robustness.md`).
+- The cases `docs/robustness.md` lists as not protected remain so.
+- The sound cards stay alpha, and the card path uses PTP 2.0.
+
 ### Documentation
 
 - New policy pages, documentation only: `docs/stability.md` now holds the

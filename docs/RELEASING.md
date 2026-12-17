@@ -148,8 +148,10 @@ On the release commit, on `main` with CI green:
    together against each other, but not across the two workspaces.
 4. The semver report (`cargo semver-checks`, the "Semver report" CI job),
    read: each break it finds is marked "Breaking" in the README's list.
-5. `cargo deny check` and `cargo deny --manifest-path macos-driver/Cargo.toml
-   check --config deny.toml` pass (the "Dependency audit" CI job).
+5. `cargo deny --locked check` and `cargo deny --manifest-path
+   macos-driver/Cargo.toml --config deny.toml --locked check
+   -A license-not-encountered` pass (the "Dependency audit" CI job runs
+   exactly these).
 6. The docs build with warnings as errors, as the CI steps "Docs" and
    "Docs, the card bridge" run it: `RUSTDOCFLAGS="-D warnings" cargo doc
    --no-deps` for each published crate (`paradiso-dns` with and without

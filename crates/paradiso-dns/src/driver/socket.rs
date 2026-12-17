@@ -850,6 +850,23 @@ mod tests {
             huge[..core::mem::size_of::<usize>()].copy_from_slice(&length.to_ne_bytes());
             assert!(sys::packet_info(&huge).is_none(), "{length}");
         }
+        // A valid first message, then one whose length overflows the
+        // running offset (`second + length` wraps past usize::MAX): the
+        // walk ends there. An unchecked `offset + cmsg_len` would panic
+        // here in a debug build, or wrap and pass the bounds check.
+        for length in [usize::MAX, usize::MAX - (second - 1), usize::MAX - 3] {
+            let mut chained = std::vec![0u8; 64];
+            let mut put = |at: usize, length: usize, level: i32, kind: i32| {
+                chained[at..at + core::mem::size_of::<usize>()]
+                    .copy_from_slice(&length.to_ne_bytes());
+                let rest = at + core::mem::size_of::<usize>();
+                chained[rest..rest + 4].copy_from_slice(&level.to_ne_bytes());
+                chained[rest + 4..rest + 8].copy_from_slice(&kind.to_ne_bytes());
+            };
+            put(0, header + 4, 41, 99);
+            put(second, length, IPPROTO_IP, IP_PKTINFO);
+            assert!(sys::packet_info(&chained).is_none(), "second {length}");
+        }
     }
 
     #[test]
