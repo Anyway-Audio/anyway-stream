@@ -100,7 +100,10 @@ impl ReadCursor {
 pub enum Why {
     /// It was asked for, whatever clock the stream names.
     Asked,
-    /// The stream names no PTP clock.
+    /// The stream names no PTP clock; or, when a PTP service was given, it
+    /// names PTP in another domain than the service's
+    /// ([`PtpService::domain`]). With no service, a stream naming PTP in
+    /// any domain is [`Why::NoLock`] instead.
     NoPtpNamed,
     /// The PTP service had no lock when the stream was started.
     NoLock,
@@ -1703,10 +1706,21 @@ impl ReceiveSession {
         // The stream's timestamps mean something only against the clock it
         // names. Where that clock cannot be had, or cannot be trusted (over
         // Wi-Fi, say), the stream is timed from its own packets instead.
-        let names_ptp = matches!(
-            stream.ref_clock,
-            RefClock::Ptp { .. } | RefClock::PtpTraceable
-        );
+        let names_ptp = match stream.ref_clock {
+            // PTP in another domain than the service's is another clock
+            // (AES67 clause 8.2). The grandmaster it names is not compared:
+            // within a domain the service follows whichever master the
+            // network elects, and 8.2 lets a receiver take the stream.
+            RefClock::Ptp { domain, .. } => ptp.as_ref().is_none_or(|ptp| ptp.domain() == domain),
+            // Accepted whatever the grandmaster followed announces. 8.2
+            // connects on traceability only when both ends are traceable,
+            // but checking it here would silence streams that play right
+            // today: on a one-grandmaster LAN during a GNSS loss before
+            // senders re-announce, and from senders whose `traceable` line
+            // is stale. It waits for detection of a synchronisation failure.
+            RefClock::PtpTraceable => true,
+            _ => false,
+        };
         let ptp = ptp.filter(|_| names_ptp && !options.stream_clock);
         let locked = ptp.as_ref().is_some_and(|ptp| ptp.clock().is_some());
         let jitter_ns = ptp
@@ -2825,6 +2839,106 @@ pub(crate) mod tests {
         assert_eq!(why(false, false, false, 0.0), Some(Why::NoPtpNamed));
         // Asked for, it wins over a good lock.
         assert_eq!(why(true, true, true, 60_000.0), Some(Why::Asked));
+    }
+
+    fn ptp_in(domain: u8) -> RefClock {
+        RefClock::Ptp {
+            grandmaster: crate::proto::ptp::ClockIdentity([0xaa, 0, 0, 0xff, 0xfe, 0, 0, 1]),
+            domain,
+        }
+    }
+
+    /// A stream whose media clock is the sender's own keeps the PTP service
+    /// in its domain, to be timed by should its description change; in
+    /// another domain it keeps none, so no description read again can time
+    /// it by the wrong domain's clock. On loopback.
+    #[test]
+    fn a_sender_clocked_stream_in_another_domain_keeps_no_ptp_service() {
+        for (n, (domain, kept)) in [(0, true), (3, false)].into_iter().enumerate() {
+            let mut stream = wide_stream(2);
+            stream.destination = Ipv4Addr::new(239, 69, 250, 50 + n as u8);
+            stream.ref_clock = ptp_in(domain);
+            let ptp = Arc::new(PtpService::unstarted(0));
+            let session = match ReceiveSession::start_with(
+                ReceiveTarget::one(Ipv4Addr::LOCALHOST, &stream),
+                ReceiveClock::Ptp(Some(ptp.clone())),
+                ReceiveOptions::default(),
+                StreamDescription::of(&stream).media_clock(MediaClockKind::Sender),
+            ) {
+                Ok(session) => session,
+                Err(error) => {
+                    eprintln!("no multicast here ({error}): skipped");
+                    return;
+                }
+            };
+            assert_eq!(
+                *session.timing(),
+                Timing::Stream {
+                    why: Why::SenderMediaClock
+                },
+                "domain {domain}"
+            );
+            assert_eq!(Arc::strong_count(&ptp) > 1, kept, "domain {domain}");
+        }
+    }
+
+    /// A description read again that names another PTP domain is refused
+    /// (the session ends): a stream started in the service's domain is
+    /// never moved to another one mid-session.
+    #[test]
+    fn a_description_read_again_in_another_domain_is_refused() {
+        let mut old = wide_stream(2);
+        old.ref_clock = ptp_in(0);
+        let mut new = old.clone();
+        new.ref_clock = ptp_in(3);
+        let refused = crate::anchor::compare(&old, &new).expect_err("another domain");
+        assert!(refused.reason().contains("PTP domain 0 → 3"), "{refused:?}");
+        // The same domain, another grandmaster: taken, and said.
+        new.ref_clock = RefClock::Ptp {
+            grandmaster: crate::proto::ptp::ClockIdentity([0xbb, 0, 0, 0xff, 0xfe, 0, 0, 2]),
+            domain: 0,
+        };
+        let taken = crate::anchor::compare(&old, &new).expect("the same domain");
+        assert!(taken.grandmaster.is_some());
+    }
+
+    /// The library's own decision at the start, on loopback, with a PTP
+    /// service in domain 0 that never locks: a stream naming its domain
+    /// (or traceable time, not yet checked) waits as with no lock; one
+    /// naming another domain is timed from its packets. Without a service
+    /// any PTP named is one there is no lock on, as before.
+    #[test]
+    fn a_stream_naming_another_ptp_domain_is_timed_from_its_packets() {
+        let service = || Some(Arc::new(PtpService::unstarted(0)));
+        let cases = [
+            (ptp_in(0), service(), Why::NoLock),
+            (ptp_in(3), service(), Why::NoPtpNamed),
+            (RefClock::PtpTraceable, service(), Why::NoLock),
+            (ptp_in(3), None, Why::NoLock),
+            (RefClock::Local, service(), Why::NoPtpNamed),
+        ];
+        for (n, (ref_clock, ptp, why)) in cases.into_iter().enumerate() {
+            let mut stream = wide_stream(2);
+            stream.destination = Ipv4Addr::new(239, 69, 250, 40 + n as u8);
+            stream.ref_clock = ref_clock.clone();
+            let session = match ReceiveSession::start(
+                Ipv4Addr::LOCALHOST,
+                &stream,
+                ptp,
+                ReceiveOptions::default(),
+            ) {
+                Ok(session) => session,
+                Err(error) => {
+                    eprintln!("no multicast here ({error}): skipped");
+                    return;
+                }
+            };
+            assert_eq!(
+                *session.timing(),
+                Timing::Stream { why },
+                "a stream naming {ref_clock:?}"
+            );
+        }
     }
 
     /// A stream that names more channels than any receiver here is built for.
