@@ -40,14 +40,14 @@ test-support constructor `Silence::rate` takes it.
   rate changes. Where the two rates do not divide evenly (44.1 kHz in a
   48 kHz graph) the words say what is lost and how often: for `send
   --card` at 44.1 kHz in 1 ms packets and 5 ms cycles, a cycle (5
-  packets) sent silent about every 6.3 s.
+  packets) sent silent about every 6.3 s (computed).
 - Fixed, `receive --card`: a card whose rate PipeWire's graph did not run
   at handed the converter a whole cycle each time, whatever it asked
   for. With a stream at 44.1 kHz in a 48 kHz graph the converter asks for
   a little less; PipeWire kept the rest, skipped the card's next callback
   and played that cycle short. Measured with PipeWire 1.6.12, a program
   recording the card heard about half of the time as silence: 51.5%, in
-  526 runs of 217 to 231 frames over 4.4 s, with 0.1.0-beta.2's own
+  526 runs of 217 to 231 frames in about 5.1 s, with 0.1.0-beta.2's own
   command; 54% with the development code before this fix. (Other pairs
   failed in other ways in 0.1.0-beta.2, which also forced the card's
   cycle in the graph's frames: a 96 kHz card in a 48 kHz graph ran

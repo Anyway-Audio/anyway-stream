@@ -1224,8 +1224,9 @@ another rate has been tried.
   follows it. At 44.1 kHz in a 48 kHz graph the card's cycle is not a
   whole number of graph frames: a 5 ms `send --card` cycle (240 frames)
   is forced to the nearest, 261 graph frames, so a cycle (5 packets) is
-  sent silent about every 6.3 s (counted on the status line; measured
-  with PipeWire 1.6.12: 239.793 frames handed over a cycle). A `receive
+  sent silent about every 6.3 s (computed from the plan, and counted on
+  the status line; measured with PipeWire 1.6.12: 239.793 frames handed
+  over a cycle, which agrees). A `receive
   --card` card hands PipeWire's converter exactly the frames it asks for,
   half a cycle behind the newest: at 44.1 kHz in a 48 kHz graph it drops
   a cycle of the stream about every 6.3 s (measured 720 frames in 20 s,

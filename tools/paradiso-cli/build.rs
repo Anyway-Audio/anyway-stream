@@ -16,11 +16,18 @@ const LEAST: (u32, u32, u32) = (0, 3, 50);
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=PKG_CONFIG");
     let linux = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux");
     if !linux || std::env::var_os("CARGO_FEATURE_PIPEWIRE").is_none() {
         return;
     }
-    let Ok(out) = Command::new("pkg-config")
+    // Cross-compiling, the host's pkg-config says nothing of the target's
+    // PipeWire: leave the check to the build.
+    if std::env::var("HOST").ok() != std::env::var("TARGET").ok() {
+        return;
+    }
+    let pkg_config = std::env::var_os("PKG_CONFIG").unwrap_or_else(|| "pkg-config".into());
+    let Ok(out) = Command::new(pkg_config)
         .args(["--modversion", "libpipewire-0.3"])
         .output()
     else {
@@ -30,14 +37,9 @@ fn main() {
         return;
     }
     let found = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    let mut parts = found
-        .split('.')
-        .map(|part| part.parse::<u32>().unwrap_or(0));
-    let version = (
-        parts.next().unwrap_or(0),
-        parts.next().unwrap_or(0),
-        parts.next().unwrap_or(0),
-    );
+    let Some(version) = version(&found) else {
+        return;
+    };
     if version < LEAST {
         panic!(
             "the `pipewire` feature needs PipeWire {}.{}.{} or later (its development \
@@ -46,4 +48,17 @@ fn main() {
             LEAST.0, LEAST.1, LEAST.2
         );
     }
+}
+
+/// Major, minor and micro of a version such as "1.6.12" or "1.7.0-rc1"
+/// (each part's leading digits); none when the first two cannot be read.
+fn version(found: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = found.split('.').map(|part| {
+        let digits: String = part.chars().take_while(char::is_ascii_digit).collect();
+        digits.parse::<u32>().ok()
+    });
+    let major = parts.next()??;
+    let minor = parts.next()??;
+    let micro = parts.next().flatten().unwrap_or(0);
+    Some((major, minor, micro))
 }

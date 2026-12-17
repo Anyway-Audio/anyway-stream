@@ -98,12 +98,13 @@ From `v0.1.0-beta.2`, not pushed. `send --input` and `send --card` take
   `[ 48000 96000 ]`), four ignored tests: a 96 kHz card finds the graph
   at 96 kHz (native); a 44.1 kHz card finds it at 48 kHz and forces 261
   graph frames (seen in `pw-top`) and is handed 239.793 frames a cycle
-  (so a cycle, 5 packets, sent silent about every 6.3 s, as planned); a program
-  recording a card at 48, 96, 44.1 and 192 kHz hears no gap in six runs
-  of all four (in the first run after the fix, 192 kHz had about 1,000
-  silent frames, the tap dropping 4,744 and padding 1,976: a late
-  trigger from the test's thread, which has no real-time priority, is
-  the likely cause, not shown; not seen again in eight 192 kHz runs); a 44.1 kHz recording card
+  (so a cycle, 5 packets, sent silent about every 6.3 s, computed); a program
+  recording a card at 48, 96, 44.1 and 192 kHz hears no gap after its first
+  fifth of a second (with the half-cycle tap, one run of all four: no
+  lone silent frame and no block in the middle; at 192 kHz the tap
+  padded 3,896 frames as the converter started, before the part judged,
+  and the status line's silent count includes such a start); a 44.1 kHz
+  recording card
   drops 720 frames in 20 s (759 planned). A fifth, with the graph at
   44.1 kHz only (the owner's PipeWire config changed for the run and
   restored): a 48 kHz recording card hands on a whole block of silence

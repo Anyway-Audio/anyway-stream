@@ -196,9 +196,12 @@ impl Tap {
         let next = if !(0..=4 * (self.cycle + frames + self.cushion) as i32).contains(&waiting) {
             // Not near the newest frame: the card's callbacks stopped for
             // a while as the receiver went on writing. Start again behind
-            // the newest, counting what was passed over.
+            // the newest, counting what was passed over (nothing if the
+            // newest is behind where the tap was, which the receiver's
+            // position never does).
             let to = behind(frames);
-            self.dropped += to.wrapping_sub(next).min(i32::MAX as u32) as u64;
+            let passed = to.wrapping_sub(next) as i32;
+            self.dropped += passed.max(0) as u64;
             to
         } else if waiting - frames as i32 >= (self.cycle + self.cushion) as i32 {
             // A cycle and a half would be left waiting: catch up to the
@@ -1547,6 +1550,13 @@ mod tests {
             "lone silent frames inside the audio: {:?}",
             heard.runs
         );
+        // Each block is one request of the converter: 221 graph frames,
+        // about 240.5 of the card's (as recorded at the card's rate, a
+        // few frames more where the two converters smooth its edges).
+        assert!(heard.blocks > 0, "no block of silence in 10 s");
+        for (_, length) in heard.runs.iter().filter(|(_, length)| *length >= 60) {
+            assert!((233..=249).contains(length), "{:?}", heard.runs);
+        }
         assert!(heard.counts.1 > 0, "the cushion never ran out in 10 s");
     }
 
@@ -1727,6 +1737,64 @@ mod tests {
         // A cycle with nothing new: the cushion (3 waiting) is too short.
         assert_eq!(asked(&mut tap, 5), (false, vec![0.0; 5]));
         assert_eq!((tap.dropped(), tap.padded(), tap.empty()), (0, 10, 1));
+    }
+
+    #[test]
+    fn after_the_cards_callbacks_stall_the_tap_starts_again_counting_what_it_passed() {
+        let (mut writer, reader) = ring(1, 64);
+        let mut tap = Tap::new(reader, 1, BLOCK);
+        write_cycle(&mut writer, 0);
+        assert_eq!(tapped(&mut tap), (true, vec![0.0, 0.0, 100.0, 101.0]));
+        // Ten cycles written with no callback: 42 frames waiting, beyond
+        // four cycles, a request and the cushion (40).
+        for index in 1..=10 {
+            write_cycle(&mut writer, index);
+        }
+        assert_eq!(tapped(&mut tap), (true, frames(38, 4)));
+        assert_eq!((tap.dropped(), tap.padded()), (36, 0));
+        write_cycle(&mut writer, 11);
+        assert_eq!(tapped(&mut tap), (true, frames(42, 4)));
+    }
+
+    #[test]
+    fn a_receiver_that_starts_again_lower_down_is_not_counted_as_dropped() {
+        let (mut writer, reader) = ring(1, 64);
+        let mut tap = Tap::new(reader, 1, BLOCK);
+        for index in 0..=3 {
+            write_cycle(&mut writer, index);
+        }
+        assert_eq!(tapped(&mut tap), (true, frames(10, 4)));
+        // The ring starts afresh at frame 0: the newest is behind the tap.
+        writer.reset();
+        write_cycle(&mut writer, 0);
+        assert_eq!(tapped(&mut tap), (true, vec![0.0, 0.0, 100.0, 101.0]));
+        assert_eq!((tap.dropped(), tap.padded()), (0, 0));
+    }
+
+    #[test]
+    fn the_tap_reads_on_across_the_wrap_of_frame_numbers() {
+        let value = |frame: u32| 1.0 + (frame % 1000) as f32;
+        let put = |writer: &mut RingWriter, first: u32| {
+            let samples: Vec<f32> = (0..BLOCK).map(|f| value(first.wrapping_add(f))).collect();
+            writer.put(first, &samples);
+        };
+        let expect =
+            |first: u32| -> Vec<f32> { (0..4).map(|f| value(first.wrapping_add(f))).collect() };
+        let (mut writer, reader) = ring(1, 64);
+        let mut tap = Tap::new(reader, 1, BLOCK);
+        let base = u32::MAX - 9;
+        put(&mut writer, base);
+        assert_eq!(
+            tapped(&mut tap),
+            (true, vec![0.0, 0.0, value(base), value(base + 1)])
+        );
+        // Each take reads the four frames from half a cycle behind the
+        // last write; the third crosses from u32::MAX to 0.
+        for (index, from) in [2u32, 6, 10].into_iter().enumerate() {
+            put(&mut writer, base.wrapping_add(4 * (index as u32 + 1)));
+            assert_eq!(tapped(&mut tap), (true, expect(base.wrapping_add(from))));
+        }
+        assert_eq!((tap.dropped(), tap.padded(), tap.empty()), (0, 0, 0));
     }
 
     #[test]

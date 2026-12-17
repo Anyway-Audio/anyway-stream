@@ -438,7 +438,7 @@ Measured with PipeWire 1.6.12 on one machine (allowed rates 48 and
 |---|---|---|---|
 | 48 kHz, 5 ms | 48 kHz | 240 | recording: no gap |
 | 96 kHz, 5 ms | 96 kHz (moved) | 480 | playing: 480.000 frames a cycle; recording: no gap |
-| 44.1 kHz, 240 frames | 48 kHz | 261 (`pw-top`: QUANT 261) | playing: 239.793 frames a cycle, so a cycle (5 packets) sent silent about every 6.3 s; recording: no gap, a cycle dropped about every 6.3 s (720 frames in 20 s, 759 planned) |
+| 44.1 kHz, 240 frames | 48 kHz | 261 (`pw-top`: QUANT 261) | playing: 239.793 frames a cycle, so a cycle (5 packets) sent silent about every 6.3 s (computed from that); recording: no gap, a cycle dropped about every 6.3 s (720 frames in 20 s, 759 planned) |
 | 192 kHz, 5 ms | 96 kHz | 480 | recording: no gap |
 | 48 kHz, 5 ms | 44.1 kHz (allowed rates set to `[ 44100 ]` for the run) | 221 | recording: a block of silence (247 frames recorded) about every 2.2 s, 4 in 8.6 s, as planned; no lone silent frame |
 
@@ -455,12 +455,12 @@ the time as silence. Measured with PipeWire 1.6.12:
 
 - 0.1.0-beta.2's own command (built from the tag), `receive --card` of a
   44.1 kHz stream sent on loopback, the graph at 48 kHz, recorded 8 to
-  14 s in: 51.5% silent, in 526 runs of 217 to 231 frames over 4.4 s.
+  14 s in: 51.5% silent, in 526 runs of 217 to 231 frames in about 5.1 s.
   The same with this branch's command: 0.2%, 2 blocks of 195 frames and
   nothing else. Its cycle of 221 frames (48-frame packets) is forced to
   241 graph frames, so the converter takes 83.4 frames a second more than
   is written: a block of silence about every 2.6 s, as its start line
-  said; its status line counted 1,332 frames (6 blocks of 221) in 16 s.
+  said; its status line counted 1,332 frames (about 6 blocks of 221) in 16 s.
 - The development code before the fix, on the test card: 54% at 44.1 kHz
   in a 48 kHz graph, 53% at 192 kHz in a 96 kHz graph; none at 48 or
   96 kHz, where the graph ran at the card's rate.
