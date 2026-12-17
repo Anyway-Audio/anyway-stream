@@ -31,8 +31,10 @@ mod survey;
 #[cfg_attr(not(all(target_os = "linux", feature = "pipewire")), allow(dead_code))]
 mod watch;
 
+#[cfg(all(target_os = "linux", feature = "pipewire", feature = "test-support"))]
+pub use card::PwCardHooks;
 #[cfg(all(target_os = "linux", feature = "pipewire"))]
-pub use card::{PwCard, PwCardConfig, PwCardHooks, PwIo, MATCH_DISCONNECTS};
+pub use card::{PwCard, PwCardConfig, PwIo, MATCH_DISCONNECTS};
 
 pub use probe::{
     MatchProbe, NotDriving, ProbeEvent, MATCH_PROBE_NS, NOT_DRIVING_RUN, START_DEADLINE_NS,

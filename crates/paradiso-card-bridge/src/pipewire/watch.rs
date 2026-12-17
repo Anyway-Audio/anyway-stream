@@ -123,11 +123,6 @@ impl HostWatch {
         }
     }
 
-    /// The rate the card is forced to, while it is (probed).
-    pub(crate) fn forced_rate(&self) -> Option<u32> {
-        self.probe.as_ref().map(MatchProbe::rate)
-    }
-
     /// Whether the card is to be made again without the force.
     pub(crate) fn remake_due(&self) -> bool {
         self.remake.is_some()
@@ -316,27 +311,20 @@ mod tests {
         assert_eq!(started, 4);
     }
 
-    /// The force a bench's remake keeps (`PwCardHooks::ask_remake`): the
-    /// card's rate while it is forced and probed, matched or lost; none
-    /// once it was made again without it, or never forced.
+    /// A remake asked by a bench with none due (a forced card, matched):
+    /// the card is made again without the force, so its probe ends and
+    /// nothing is told, then or after.
     #[test]
-    fn the_force_kept_is_the_cards_while_probed() {
+    fn a_remake_with_none_due_ends_the_probe_and_tells_nothing() {
         let mut watch = HostWatch::default();
-        assert_eq!(watch.forced_rate(), None);
         watch.forced(44_100, 0);
-        assert_eq!(watch.forced_rate(), Some(44_100));
         watch.see(1, 44_100);
-        watch.see(2, 48_000);
-        assert_eq!(watch.news(), Some(CardNews::MatchLost { graph: 48_000 }));
-        assert_eq!(watch.forced_rate(), Some(44_100));
-        watch.unforced();
-        assert_eq!(watch.forced_rate(), None);
-        watch.forced(44_100, 0);
-        watch.see(MATCH_PROBE_NS, 48_000);
-        watch.see(MATCH_PROBE_NS + MATCH_PROBE_NS, 48_000);
-        assert!(watch.remake_due());
+        assert!(!watch.remake_due());
         watch.remade();
-        assert_eq!(watch.forced_rate(), None);
+        assert_eq!(watch.news(), None);
+        watch.see(2, 48_000);
+        watch.see(3 * S, 44_100);
+        assert_eq!(watch.news(), None);
     }
 
     /// T13, the host's probe: a force not taken within 2 s asks for one

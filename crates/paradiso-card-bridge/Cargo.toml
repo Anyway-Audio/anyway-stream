@@ -25,6 +25,11 @@ test-support = []
 # rules, the probe) builds without it.
 pipewire = ["dep:pipewire"]
 
+[[example]]
+name = "linux_bridge"
+# PwCard::hooks, for --remake-at and the fallback's count.
+required-features = ["test-support"]
+
 [[test]]
 name = "in_memory"
 required-features = ["test-support"]

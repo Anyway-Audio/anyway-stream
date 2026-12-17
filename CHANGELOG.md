@@ -66,8 +66,9 @@ test-support constructor `Silence::rate` takes it.
   runs of silence. Each read now marks what it has read, and
   `FeedState::Receiving`'s `late` counts those packets as well as the ones
   too old to store.
-- **A card bridge's receives are read 2 ms after a packet's own length,
-  at least.** The least delay was the card's input lead and two packets,
+- **A card bridge's receives are read 2 ms after a packet of the card's
+  packet time, at least** (a feed in longer packets has less room, by the
+  difference). The least delay was the card's input lead and two packets,
   which leaves 1 ms for a 1 ms packet to be late by. On PipeWire's card
   (a lead of 336 frames) a feed at 44.1 kHz and the default 10 ms was read
   1.3 ms after its packets' last frames, and short runs of silence were
@@ -256,10 +257,11 @@ test-support constructor `Silence::rate` takes it.
   off the card it starts the cycles itself, so its group is never left
   without (one side at a time, by a claim neither waits for); a card whose thread does not answer within 5 s is given up and
   taken down, and `PwCard::new` that gives up leaves nothing in PipeWire.
-  `PwCard::hooks` gives a bench a handle that outlives the card's move
-  into a bridge (`PwCardHooks`: the fallback's cycle count, and
-  `ask_remake`, which makes the card again with the bridge parked, as
-  after a force not taken).
+  With `test-support`, outside the stability promise, `PwCard::hooks`
+  gives a bench a handle that outlives the card's move into a bridge
+  (`PwCardHooks`: the fallback's cycle count, and `ask_remake`, which
+  makes the card again without a force, with the bridge parked, as after
+  a force not taken).
   It shows no channel names yet, does not come back after
   PipeWire restarts, and writes no driver clock. **Not run against
   PipeWire**: one test that makes nodes is ignored, and

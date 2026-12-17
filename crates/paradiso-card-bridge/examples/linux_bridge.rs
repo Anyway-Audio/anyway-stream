@@ -17,13 +17,15 @@
 //! inputs and OUT outputs SECS seconds in (`Bridge::set_channels`: the
 //! bridge attaches the card again); `--remake-at` makes the card's nodes
 //! again SECS seconds in, with the bridge parked meanwhile
-//! (`PwCardHooks::ask_remake`, as after a force the graph did not take;
-//! it needs no `--match`). Prints every event the bridge tells, and once
+//! (`PwCardHooks::ask_remake`, as after a force the graph did not take:
+//! made again without a force, so under `--match` the match goes; it
+//! needs no `--match`). Prints every event the bridge tells, and once
 //! a second the card's rate, the moves, remakes and refusals, the cycles
 //! the card's thread started itself (`fallback`), the input frames
 //! programs were handed before the bridge wrote them (`input missing`)
 //! and each feed's state; the counts again at the end. Stops after
-//! `--seconds` (60 by default). Linux with the crate's `pipewire` feature; it uses
+//! `--seconds` (60 by default). Linux with the crate's `pipewire` and
+//! `test-support` features (`--features pipewire,test-support`); it uses
 //! the real PipeWire graph and the network, so it is a bench tool: see
 //! `docs/linux-sound-card.md`.
 
