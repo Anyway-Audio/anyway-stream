@@ -60,6 +60,10 @@ struct Shared {
     /// Frames the writer stored behind `played`: see
     /// [`RingWriter::note_late`].
     arrived_late: AtomicU64,
+    /// Times audio already held was changed: by a reset, or by a store
+    /// of other audio over a frame already written. See
+    /// [`RingReader::generation`].
+    generation: AtomicU64,
 }
 
 impl Shared {
@@ -84,6 +88,7 @@ pub fn ring(channels: usize, capacity_frames: usize) -> (RingWriter, RingReader)
         played: AtomicU64::new(NO_HEAD),
         restarts: Snapshot::new([0, NO_HEAD]),
         arrived_late: AtomicU64::new(0),
+        generation: AtomicU64::new(0),
     });
     (
         RingWriter {
@@ -162,6 +167,9 @@ impl RingWriter {
     /// A playout that says how far it has played just after may set it
     /// from the old stream again, until it reads the new one.
     pub fn reset(&mut self) {
+        // Said first: a reader that sees anything of the new stream sees
+        // the generation moved.
+        self.shared.generation.fetch_add(1, ORDER);
         // Every number written is below `head_number`, which stays as the
         // least the next stream's frames are numbered from.
         self.head = None;
@@ -286,6 +294,7 @@ impl RingWriter {
     fn store(&self, position: u32, samples: &[f32]) {
         let shared = &*self.shared;
         let first = self.number(position);
+        let mut changed = false;
         for (index, frame) in samples.chunks_exact(shared.channels).enumerate() {
             let frame_slot = position.wrapping_add(index as u32) as usize & shared.mask;
             // A reader looks at the mark before the samples: marked last,
@@ -293,13 +302,28 @@ impl RingWriter {
             // (A slot about to hold another frame is below the floor
             // first: see `put`.)
             let slot = frame_slot * shared.channels;
+            let number = first + index as u64 + 1;
+            // A frame already held, brought again with other audio (an old
+            // stream's packet over a new one's): the generation moves
+            // before any of it is stored, once a put. The same audio again
+            // (a duplicate, a second leg) changes nothing read, and moves
+            // nothing.
+            if !changed && shared.written[frame_slot].load(ORDER) == number {
+                changed = shared.samples[slot..slot + shared.channels]
+                    .iter()
+                    .zip(frame)
+                    .any(|(cell, sample)| cell.load(ORDER) != sample.to_bits());
+                if changed {
+                    shared.generation.fetch_add(1, ORDER);
+                }
+            }
             for (cell, sample) in shared.samples[slot..slot + shared.channels]
                 .iter()
                 .zip(frame)
             {
                 cell.store(sample.to_bits(), ORDER);
             }
-            shared.written[frame_slot].store(first + index as u64 + 1, ORDER);
+            shared.written[frame_slot].store(number, ORDER);
             #[cfg(test)]
             self.slot_stores
                 .set(self.slot_stores.get() + 1 + shared.channels as u64);
@@ -533,6 +557,16 @@ impl RingReader {
         self.shared.arrived_late.load(ORDER)
     }
 
+    /// Times audio the ring held was changed since it was made: by
+    /// [`RingWriter::reset`], or by a [`RingWriter::put`] of other audio
+    /// over a frame it held (a duplicate of the same audio does not
+    /// count). Moved before the change is stored, so a reader that reads
+    /// it before and after a read, and finds it the same, read nothing
+    /// changed. One load.
+    pub fn generation(&self) -> u64 {
+        self.shared.generation.load(ORDER)
+    }
+
     /// How many times the writer has said the stream restarted (see
     /// [`RingWriter::note_restart`]), and where the old stream ended when it
     /// last did. Never waits: while the writer is saying it, the last
@@ -606,6 +640,10 @@ impl FrameSource for RingReader {
 
     fn read_marks(&mut self, position: u32, marks: &mut [FrameState]) {
         self.marks(position, marks);
+    }
+
+    fn generation(&mut self) -> Option<u64> {
+        Some(RingReader::generation(self))
     }
 
     fn newest(&mut self) -> Option<u32> {
@@ -880,6 +918,30 @@ mod tests {
         let mut marks = [Audio; 8];
         reader.read_marked(200, &mut [0.0; 16], &mut marks);
         assert_eq!(marks, [NotHeld; 8]);
+    }
+
+    #[test]
+    fn the_generation_moves_when_audio_held_changes_and_only_then() {
+        let (mut writer, reader) = ring(2, 64);
+        assert_eq!(reader.generation(), 0);
+        writer.put(100, &block(100, 8));
+        writer.put(116, &block(116, 8));
+        assert_eq!(reader.generation(), 0, "new frames, and a gap");
+        writer.put(108, &block(108, 8));
+        assert_eq!(reader.generation(), 0, "the gap filled");
+        writer.put(100, &block(100, 8));
+        assert_eq!(reader.generation(), 0, "the same audio again");
+        let mut other = block(104, 8);
+        other[5] += 0.25;
+        writer.put(104, &other);
+        assert_eq!(reader.generation(), 1, "a held frame given other audio");
+        let mut out = [0.0f32; 16];
+        reader.clone().read(104, &mut out);
+        assert_eq!(out, other[..16]);
+        writer.reset();
+        assert_eq!(reader.generation(), 2, "forgotten");
+        writer.put(104, &block(104, 8));
+        assert_eq!(reader.generation(), 2, "a new stream's first frames");
     }
 
     #[test]

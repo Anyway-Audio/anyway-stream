@@ -89,6 +89,10 @@ impl FrameSource for Tone {
         // Every frame the blocks read is held.
         self.tells.then_some(1 << 30)
     }
+
+    fn generation(&mut self) -> Option<u64> {
+        self.tells.then_some(0)
+    }
 }
 
 /// Allocations and frees over `blocks` blocks of `block` card frames, after
