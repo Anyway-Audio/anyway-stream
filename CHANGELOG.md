@@ -54,7 +54,10 @@ marked **Breaking**. From beta 1 see "What beta means" below.
   misconfigured or unpaired sender. A new stream that two legs both
   bring is still taken as soon as no leg delivers the old one. With 1 ms
   packets, a switch to a sender only one leg brings now takes about
-  100 ms (it was about 60 ms); with 125 us packets, about 56 ms.
+  100 ms (it was about 60 ms); with 125 us packets, about 56 ms. Two legs
+  each on one of two streams under one SSRC no longer hand the stream
+  back and forth on every packet: a return to the old stream on another
+  leg is not followed back within the down time.
 
 - `paradiso`: `link::interface_present`, on Linux only, takes a loopback
   address inside the loopback interface's network as present (127.0.0.2

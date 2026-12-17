@@ -144,7 +144,14 @@
 //! one leg carrying both the stream and another sender under the same
 //! SSRC (a second sender on that path) is followed on such a packet once
 //! no other leg delivers; within that second, a stream so followed
-//! stays, as the leg played's packets are then held.
+//! stays, as the leg played's packets are then held. And after a degrade
+//! to such a leg, with the other leg back on the old stream, both legs
+//! have brought the stream: each pause of the leg played of the down time
+//! or longer moves the stream to the other leg (one restart-sized break
+//! each), and each move ends the held leg's second, so while such pauses
+//! come less than [`DISAGREE_AFTER_NS`] apart the stream alternates, once
+//! per pause. A second with no such pause and the leg held is said to
+//! disagree, which ends it.
 //!
 //! The wiring stage must filter each leg before the merger, by what the
 //! stream's description says (source address, a source-specific join, the
@@ -940,8 +947,12 @@ pub(crate) struct Merger {
     advanced: u64,
     /// When the stream's newest packet handed on came.
     newest_at: Option<i64>,
-    /// When a restart (not a return to the old stream) was last followed.
+    /// When a restart was last followed: a new stream, or a return to the
+    /// old one on another leg than the one that made the restart before.
     restarted_at: Option<i64>,
+    /// The leg whose packet started the stream or made the last restart
+    /// followed.
+    restarted_by: Option<usize>,
     /// Copies disagreed under [`Disagreement::Stop`].
     stopped: bool,
 }
@@ -987,6 +998,7 @@ impl Merger {
             advanced: 0,
             newest_at: None,
             restarted_at: None,
+            restarted_by: None,
             stopped: false,
         }
     }
@@ -1022,6 +1034,7 @@ impl Merger {
         self.advanced = 0;
         self.newest_at = None;
         self.restarted_at = None;
+        self.restarted_by = None;
         self.stopped = false;
     }
 
@@ -1199,7 +1212,10 @@ impl Merger {
         let rel = self.merged.relate(h);
         self.measure(leg, h, rel, now);
         match rel {
-            Rel::Start => self.emit(leg, slot, h, Rel::Start, digest, now),
+            Rel::Start => {
+                self.restarted_by = Some(leg);
+                self.emit(leg, slot, h, Rel::Start, digest, now)
+            }
             // Continuing the stream within the ring of where it is due
             // goes on at once (G2); further ahead is a jump (G4).
             Rel::Ahead(_) if self.jumps(h, now) && !self.run_followed(leg, h, now) => {
@@ -1260,10 +1276,23 @@ impl Merger {
                     // Only a return to the old stream has a past handed on
                     // to keep out; a new stream's earlier packets, held
                     // while it was not followed, are still welcome.
-                    if !matches!(rel, Rel::Old(_)) {
+                    // A new stream: its earlier packets, held while it was
+                    // not followed, are still welcome. A return to the old
+                    // stream on another leg than the one that made the
+                    // last restart: the stream it left is not followed
+                    // back within the down time either (else two legs,
+                    // each on one of two streams under one SSRC, would
+                    // hand the stream back and forth on every packet). A
+                    // return on that same leg is as one leg alone, which
+                    // follows two streams interleaved under one SSRC.
+                    let returned = matches!(rel, Rel::Old(_));
+                    if !returned {
                         self.epoch_start = None;
+                    }
+                    if !returned || self.restarted_by != Some(leg) {
                         self.restarted_at = Some(now);
                     }
+                    self.restarted_by = Some(leg);
                     offer
                 }
             },
@@ -1375,10 +1404,12 @@ impl Merger {
     /// a new stream under the stream's SSRC on it is then a restart of its
     /// own path's sender, taken as a single-leg receiver would (G4). The
     /// mark is set when the leg hands on or copies a packet of the stream,
-    /// and cleared when the stream follows a restart, when the leg is
-    /// said to disagree (held [`DISAGREE_AFTER_NS`] with nothing agreeing),
-    /// when its interface goes away or its group is joined again, and on
-    /// reset. A leg misconfigured or unpaired from the start never has it.
+    /// and cleared when the leg is said to disagree (held
+    /// [`DISAGREE_AFTER_NS`] with nothing agreeing), when its interface
+    /// goes away or its group is joined again (its interface back, or
+    /// new sources followed), and on reset. Not when the stream follows a
+    /// restart: a leg that brought the old stream keeps its mark (G4). A
+    /// leg misconfigured or unpaired from the start never has it.
     fn brings(&self, leg: usize) -> bool {
         self.legs[leg].brought.is_some()
     }
@@ -3727,6 +3758,72 @@ mod tests {
             };
             assert_eq!(o, want, "packet {i}");
         }
+    }
+
+    /// Stage 4, the remaining limit pinned as accepted (review m2): a
+    /// degrade to a leg on the stream's SSRC with another timestamp base
+    /// (leg 1; leg 0 cut), then leg 0 back with the old stream. Both legs
+    /// have brought the stream, so each 10 ms pause of the leg played
+    /// moves the stream to the other at once, and each move restarts the
+    /// moving leg's second of being held: while such pauses come less
+    /// than a second apart, the stream alternates (a restart-sized break
+    /// each time). Once the leg held has been held a second with nothing
+    /// agreeing, it is said to disagree, and a pause no longer moves it.
+    #[test]
+    fn after_a_same_ssrc_degrade_short_pauses_alternate_until_a_leg_is_said_to_disagree() {
+        let frames = 48;
+        let n = 2600;
+        let (cut, back) = (200, 400);
+        let s = stream(0x10, 1, 0, frames, n);
+        // Another base, far beyond the ring: not the stream ahead.
+        let other = stream(0x10, 1, 10_000_000, frames, n);
+        // Leg 1 pauses at 500 and 900, leg 0 at 700 and, after leg 1 has
+        // been held over a second, at 2300.
+        let paused = |leg: usize, i: usize| match leg {
+            0 => (700..710).contains(&i) || (2300..2310).contains(&i),
+            _ => (500..510).contains(&i) || (900..910).contains(&i),
+        };
+        let mut m = Merger::new(config(ReceiverClass::A, false, frames));
+        let mut played = vec![None; n];
+        for i in 0..n {
+            let at = i as i64 * MS;
+            if (i < cut || i >= back) && !paused(0, i) && m.offer(0, &s[i], at) == Offer::First {
+                played[i] = Some(0);
+            }
+            if !paused(1, i) && m.offer(1, &other[i], at + MS / 2) == Offer::First {
+                played[i] = Some(1);
+            }
+        }
+        // Leg 1 taken after its run once leg 0 was cut; then each pause
+        // of the leg played moves the stream: to leg 0 (500), to leg 1
+        // (700), to leg 0 (900). Leg 1 is then held from about 910 ms and
+        // said to disagree a second later, so leg 0's pause at 2300 moves
+        // nothing.
+        // Which leg's packet was handed on, from each change on (none:
+        // a pause of the leg played, or a run held).
+        let runs: Vec<(usize, Option<usize>)> = (0..n)
+            .filter(|&i| i == 0 || played[i] != played[i - 1])
+            .map(|i| (i, played[i]))
+            .collect();
+        assert_eq!(
+            runs,
+            [
+                (0, Some(0)),
+                (200, None),
+                (248, Some(1)),
+                (500, None),
+                (510, Some(0)),
+                (700, None),
+                (709, Some(1)),
+                (900, None),
+                (910, Some(0)),
+                (2300, None),
+                (2310, Some(0)),
+            ]
+        );
+        assert!((2300..2310).all(|i| played[i].is_none()));
+        assert_eq!(m.counts().restarts, 4);
+        assert_eq!(m.leg_counts(1).disagreements, 1);
     }
 
     /// Stage 4, I4: a leg that brought the stream (copies, for half a

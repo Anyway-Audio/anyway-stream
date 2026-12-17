@@ -995,8 +995,12 @@ Limits, plainly:
   restarting, as one leg alone would, once the leg played has been silent
   for the down time: this lasts until that leg is said to disagree (1 s
   held with nothing agreeing), or its interface goes away or its group
-  is joined again; after that it needs the run. The same holds for one
-  leg carrying two senders under one SSRC. Another SSRC always needs the
+  is joined again (or joins for new sources); after that it needs the
+  run. The same holds for one leg carrying two senders under one SSRC.
+  After a degrade to such a leg, with the other leg back on the old
+  stream, the stream moves between the two legs once per pause of the
+  leg played (10 ms or longer), for as long as such pauses come less
+  than a second apart. Another SSRC always needs the
   run, on any leg.
 - Switch times, for 1 ms packets: a sender restart that both legs bring
   is taken by the merger as soon as no leg delivers the old stream (a

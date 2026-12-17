@@ -2158,7 +2158,7 @@ impl ReceiveSession {
                             while let Some((from, sources)) =
                                 watch.as_ref().and_then(|w| w.take_sources(n))
                             {
-                                follow_sources(
+                                let joined = follow_sources(
                                     reanchoring.as_ref(),
                                     &mut leg.membership,
                                     &leg.socket,
@@ -2169,6 +2169,14 @@ impl ReceiveSession {
                                     from,
                                     sources,
                                 );
+                                // Joined again for other sources: what the
+                                // leg brings now has to bring the stream
+                                // again to count as its path.
+                                if joined {
+                                    if let Some(merging) = &mut merging {
+                                        merging.merger.note_rejoined(n);
+                                    }
+                                }
                             }
                         }
                         // At most once a second: is the interface still
