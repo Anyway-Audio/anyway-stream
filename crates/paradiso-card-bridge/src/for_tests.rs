@@ -14,7 +14,7 @@ use paradiso::proto::sdp::StreamInfo;
 use paradiso::receive_session::Why;
 
 use crate::main_thread::Told;
-use crate::rules::{CardClock, SettleWhy, Silence, Stopped};
+use crate::rules::{CardClock, MatchRefusal, SettleWhy, Silence, Stopped};
 use crate::state::{BridgeError, BridgeThread, ClockState, FeedId, FeedState, SendId, Waiting};
 use crate::Span;
 
@@ -51,6 +51,23 @@ impl Told {
         Told::TookPtp {
             grandmaster,
             has_sends,
+        }
+    }
+
+    /// [`Told::MatchRefused`]: feature `test-support`,
+    /// outside the crate's stability promise.
+    pub fn match_refused(
+        feed: FeedId,
+        name: impl Into<String>,
+        rate: u32,
+        why: MatchRefusal,
+    ) -> Told {
+        let name = name.into();
+        Told::MatchRefused {
+            feed,
+            name,
+            rate,
+            why,
         }
     }
 
@@ -173,7 +190,21 @@ impl Silence {
     /// [`Silence::Rate`] (a stream at `rate` on a card at `card`): feature
     /// `test-support`, outside the crate's stability promise.
     pub fn rate(rate: u32, card: u32) -> Silence {
-        Silence::Rate { rate, card }
+        Silence::Rate {
+            rate,
+            card,
+            refused: None,
+        }
+    }
+
+    /// [`Silence::Rate`] under match, refused for `refused`: feature
+    /// `test-support`, outside the crate's stability promise.
+    pub fn rate_refused(rate: u32, card: u32, refused: MatchRefusal) -> Silence {
+        Silence::Rate {
+            rate,
+            card,
+            refused: Some(refused),
+        }
     }
 
     /// [`Silence::Channels`]: feature `test-support`,
@@ -192,6 +223,38 @@ impl Silence {
     /// outside the crate's stability promise.
     pub fn off_clock(why: Why) -> Silence {
         Silence::OffClock { why }
+    }
+}
+
+impl MatchRefusal {
+    /// [`MatchRefusal::Fixed`]: feature `test-support`,
+    /// outside the crate's stability promise.
+    pub fn fixed(rate: u32, by: Option<String>) -> MatchRefusal {
+        MatchRefusal::Fixed { rate, by }
+    }
+
+    /// [`MatchRefusal::Sends`]: feature `test-support`,
+    /// outside the crate's stability promise.
+    pub fn sends(names: Vec<String>) -> MatchRefusal {
+        MatchRefusal::Sends { names }
+    }
+
+    /// [`MatchRefusal::SharedGraph`]: feature `test-support`,
+    /// outside the crate's stability promise.
+    pub fn shared_graph(running: Vec<String>) -> MatchRefusal {
+        MatchRefusal::SharedGraph { running }
+    }
+
+    /// [`MatchRefusal::ForcedByUser`]: feature `test-support`,
+    /// outside the crate's stability promise.
+    pub fn forced_by_user(rate: u32) -> MatchRefusal {
+        MatchRefusal::ForcedByUser { rate }
+    }
+
+    /// [`MatchRefusal::NotTaken`]: feature `test-support`,
+    /// outside the crate's stability promise.
+    pub fn not_taken(graph: u32) -> MatchRefusal {
+        MatchRefusal::NotTaken { graph }
     }
 }
 

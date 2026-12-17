@@ -542,6 +542,7 @@ impl<H: CardHost> Owned<H> {
         main.capacity = capacity;
         main.card_channels = channels;
         main.set_format(format);
+        main.rate_mismatch = config.rate_mismatch;
         main.mac_model = mac_model;
         let mut first = Published::default();
         first.state.ptp_error = ptp_error;
@@ -1427,6 +1428,7 @@ impl<H: CardHost, N: Network> MainThread<H, N> {
             inputs_clamped: guarded.clamped,
             inputs_non_finite: guarded.non_finite,
             realtime_refused: shared.realtime_refused.load(Ordering::Relaxed),
+            match_refusals: main.match_refusals,
             stopped: published.state.stopped,
             ptp_error: published.state.ptp_error.clone(),
             events_dropped: published.state.events_dropped,

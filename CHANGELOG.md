@@ -113,6 +113,13 @@ test-support constructor `Silence::rate` takes it.
   rate. A feed at another rate that met PTP not yet locked used to be
   silent at once with the rate reason. It now waits for PTP to lock, then
   is silent with the rate reason.
+- `paradiso-card-bridge`: `BridgeConfig::rate_mismatch` (`RateMismatch`:
+  `Keep`, the default and the behaviour so far, or `Match`), and
+  `MatchRefusal`. Under `Match` the card's rate is chosen once a run, by
+  the first feed the card's clock can carry; a feed whose rate the card
+  will not take is silent with the reason (`Silence::Rate` gains
+  `refused`), told as `Told::MatchRefused` and counted in
+  `BridgeState::match_refusals`.
 - `paradiso`: `CaptureSource::for_stream` reads a card into a stream at
   any rate and packet a stream is sent in (`new` stays 48 kHz, 1 ms).
 - `paradiso-audio`: `Input::open_at_rate`, and `choose_input_config` with
