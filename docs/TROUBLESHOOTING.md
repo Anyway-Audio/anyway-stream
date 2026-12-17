@@ -75,12 +75,14 @@ The once-a-second line says where the clock is:
 
 Each line ends with whether this machine serves, and why not, such as
 `(following; not serving: --no-serve given)` or `(not serving: the
-interface is on Wi-Fi)`.
+interface is on Wi-Fi)`; under `--ptp-profile st2059-2` the reason is
+`--ptp-profile st2059-2 follows only`.
 
 **No master heard.** In order:
 
 1. **The domain.** PTP has numbered domains and the command listens on
-   domain 0 unless given `--domain`. A device on another domain is never
+   domain 0 unless given `--domain` (domain 127 under `--ptp-profile
+   st2059-2`, the ST 2059-2 default). A device on another domain is never
    heard. Check the device's own settings (the bench's Dante device was
    on domain 0) and pass the same number.
 2. **The firewall** drops PTP. See "Nothing is found" below for the
@@ -123,7 +125,23 @@ one every 2 s, and longer if its Announces were seen to come further
 apart (the largest of its last four gaps counts; the interval is held to
 AES67's 1 to 16 s). A SMPTE ST 2059-2 master announcing 4 times a
 second is therefore taken as lost 6 s after its last Announce (measured
-against ptp4l on 2026-12-15: 6.04 s). The lock is also withdrawn when more than half of
+against ptp4l on 2026-12-15: 6.04 s). With `--ptp-profile st2059-2` a
+master is taken as lost three of the announce intervals it states after
+its last Announce, as ST 2059-2 asks, and a random part of up to one
+interval more (IEEE 1588-2019 9.2.6.12): 375 to 500 ms at 8 a second, 3
+to 4 s at one a second, 6 to 8 s at one every 2 s, with no 6 s floor; an
+interval stated outside the profile's 125 ms to 2 s is held to that range
+and lengthened by the gaps seen. That is tested in simulation and on
+loopback against this program's own clock only.
+
+A master that states a shorter Announce interval than it keeps is not
+followed at all under `--ptp-profile st2059-2`: it qualifies only with two
+Announces within four of the intervals it states (500 ms at 8 a second),
+so one stating 8 a second and announcing less often than every 500 ms
+never qualifies, and `PTP no master` stays. The AES67 profile waits at
+least 4 s and learns the gaps it sees, so it follows such a master. Set
+the master's Announce interval to what it sends, or follow it under
+`--ptp-profile aes67`. The lock is also withdrawn when more than half of
 the Syncs in two windows of eight in a row lie beyond the bound it was
 claimed with (1 ms on a wired link). Check cabling
 and the switch. Over Wi-Fi the lock is not dependable at all; see
@@ -137,6 +155,45 @@ row 50 ms or more off the time just given withdraw it at once:
 then the clock measures afresh and says `PTP: time stepped by {t}` and
 `PTP: locked to {grandmaster}` when it has the time again. Seen when the
 master's own time moves just after it starts (a device restarting).
+
+**The path delay changed.** When the measured delay to the master moves
+by more than the lock bound (1 ms unless set):
+
+    PTP: the path delay to {grandmaster} went from {t} to {t}; no time until relocked
+
+the lock is withdrawn and taken again on the next Syncs, with a step or
+slew said as usual. A path through another switch, or a link renegotiated
+at another speed, does this; so does a host on the LAN sending forged
+Delay_Resps. A delay over 10 ms, or under -1 ms, is never used (it is
+not a LAN's), nor an answer more than 1 s after its request:
+`ClockStatus::delay_resps_refused` counts them.
+
+**Another host sending as the master.** `PTP: another host seems to be
+sending Syncs as master {identity} port {n}` means messages came under
+one master's identity that no single master sends: one sequence number
+with two different contents, two numberings advancing at once, or many
+numberings begun. A misconfigured device cloned from another does this,
+or a host sending PTP in its name. PTP is unauthenticated: Paradiso
+cannot tell which is the master's, and the time given can be pulled by
+the other (`docs/robustness.md`). Find the second sender (a capture of
+port 319 shows the Syncs of one clock identity from two addresses).
+
+**PTP counts.** `paradiso ptp` prints a line beginning `counted:` when
+any of these counts changes: Syncs dropped beyond 256 new Syncs and 256
+exact copies a second (`syncs_refused`), exact copies of a Sync
+(`duplicate_syncs`: a network delivering packets twice, not an attack,
+and still measured as before), Delay_Resps not used
+(`delay_resps_refused`), messages that came in on another interface or,
+with `--ptp-on-link-only`, from off its subnets (`off_link_discarded`),
+messages heard without the interface check while the interface could
+not be found (`arrivals_unchecked`), changes of path delay that withdrew
+the lock (`path_delay_changes`: a path delay that wanders, as on some
+Wi-Fi), Delay_Reqs unanswered while serving (`delay_reqs_refused`), and
+times the master was contested. A climbing
+count of dropped Syncs or off-link messages with a master behaving
+normally means another host is sending PTP into the domain. If a master
+you expect is not heard with `--ptp-on-link-only`, it is on another
+subnet: leave the flag off.
 
 **The stream names another clock.** At the start of a `receive`:
 

@@ -84,6 +84,7 @@ use paradiso_proto::ptp::{self, ClockIdentity, PortIdentity};
 use socket2::SockRef;
 
 use crate::clock::{ClockModel, ClockSource};
+pub use crate::follower::{GrandmasterQuality, PtpProfile};
 use crate::link::{LinkChange, Membership, Retry};
 use crate::net::{self, local_now_ns, LinkKind};
 use crate::ordinary_clock::{
@@ -193,6 +194,20 @@ pub struct PtpConfig {
     /// hardware; see [`ClockConfig::ptp_minor_version`]. Messages of PTP
     /// version 2 are accepted whatever their minor version either way.
     pub ptp_minor_version: u8,
+    /// The profile to follow by: [`PtpProfile::Aes67Media`] by default.
+    /// [`PtpProfile::St2059_2`] is follow-only here: with it, `serve` must
+    /// be [`Serve::Never`] and `domain` 0 to 127, or the service refuses
+    /// to start ([`PtpService::start_with`]). Give its default domain
+    /// with [`PtpProfile::default_domain`].
+    pub profile: PtpProfile,
+    /// Hear PTP only from addresses on a subnet of the interface's own
+    /// addresses (as they are now, read again each second) or link-local
+    /// ones. Off by default: AES67 lets a master be routed from another
+    /// subnet, and a device that fell back to a link-local address beside
+    /// a host with a DHCP one is common. Whether on or off, only what came
+    /// in on the service's interface is heard (where the system says;
+    /// Windows does not).
+    pub on_link_only: bool,
 }
 
 impl PtpConfig {
@@ -204,6 +219,8 @@ impl PtpConfig {
             identity: None,
             own_time: None,
             ptp_minor_version: 0,
+            profile: PtpProfile::Aes67Media,
+            on_link_only: false,
         }
     }
 
@@ -236,6 +253,8 @@ struct Plan {
     own_time: ClockModel,
     /// The link's kind as read at start.
     link: LinkKind,
+    /// [`PtpConfig::on_link_only`].
+    on_link_only: bool,
 }
 
 /// The system clock's time now, on the PTP timescale, as a model.
@@ -262,6 +281,7 @@ impl Plan {
             // If this becomes grandmaster with nothing to carry on from, it
             // serves the system clock's idea of the time.
             own_time: system_time(),
+            on_link_only: false,
         }
     }
 
@@ -283,6 +303,7 @@ impl Plan {
         };
         let clock = ClockConfig {
             ptp_minor_version: config.ptp_minor_version,
+            profile: config.profile,
             ..clock
         };
         Plan {
@@ -290,8 +311,33 @@ impl Plan {
             refused: refused.filter(|why| *why != NotServing::FollowOnly),
             link,
             own_time: config.own_time.unwrap_or_else(system_time),
+            on_link_only: config.on_link_only,
         }
     }
+}
+
+/// Why `config` cannot run as asked, under its profile: serving under a
+/// follow-only profile, or a domain the profile does not allow. Refused
+/// rather than run with other parameters than those asked for.
+fn profile_refusal(config: &PtpConfig) -> Option<String> {
+    let profile = config.profile;
+    if profile.follow_only() && config.serve != Serve::Never {
+        return Some(format!(
+            "the {} profile is follow-only in this version: serving \
+             under it is not offered (asked for {:?}); follow only \
+             (Serve::Never), or serve under the AES67 media profile",
+            profile.name(),
+            config.serve
+        ));
+    }
+    if !profile.allows_domain(config.domain) {
+        return Some(format!(
+            "domain {} is outside the {} profile's domains (0 to 127)",
+            config.domain,
+            profile.name()
+        ));
+    }
+    None
 }
 
 /// Where a service's messages go: the PTP group and ports, except in tests.
@@ -336,6 +382,9 @@ struct Shared {
     model: Snapshot<4>,
     /// The [`StatusSnapshot`], as words.
     status: Snapshot<4>,
+    /// [`PtpService::try_grandmaster_quality`]: 0 for none, else the
+    /// quality's word with the top bit set.
+    quality: Snapshot<1>,
     domain: u8,
     /// This service's place in the process's record of sleeps; looked at,
     /// under the clock's lock, at the start of every pass of its threads.
@@ -349,6 +398,15 @@ struct Shared {
     drain: [AtomicBool; 2],
     /// Messages discarded so: [`ClockStatus::stale_discarded`].
     discarded: AtomicU64,
+    /// Messages not heard as from another interface or subnet
+    /// ([`ClockStatus::off_link_discarded`]).
+    off_link: AtomicU64,
+    /// Messages heard from another index while the interface could not
+    /// be found ([`ClockStatus::arrivals_unchecked`]).
+    unchecked: AtomicU64,
+    /// Times the interface came back: each receiving thread looks it up
+    /// again ([`Arrivals::link_back`]).
+    link_backs: AtomicU64,
 }
 
 /// Messages a receiving thread discards, at most, when it drains its
@@ -477,6 +535,15 @@ impl StatusSnapshot {
     }
 }
 
+/// A grandmaster's quality as one snapshot word: 0 for none.
+fn quality_word(quality: Option<GrandmasterQuality>) -> u64 {
+    quality.map_or(0, |q| q.to_word() | 1 << 63)
+}
+
+fn quality_of(word: u64) -> Option<GrandmasterQuality> {
+    (word & 1 << 63 != 0).then(|| GrandmasterQuality::from_word(word & !(1 << 63)))
+}
+
 /// A lock whose holder panicked is taken as it stands: the clock's state
 /// is still readable.
 fn recover<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -500,11 +567,15 @@ impl Shared {
             clock: Mutex::new(clock),
             model: Snapshot::new([0; 4]),
             status: Snapshot::new(status),
+            quality: Snapshot::new([0]),
             domain,
             sleeps: Mutex::new(sleeps),
             acked: AtomicU64::new(acked),
             drain: [AtomicBool::new(false), AtomicBool::new(false)],
             discarded: AtomicU64::new(0),
+            off_link: AtomicU64::new(0),
+            unchecked: AtomicU64::new(0),
+            link_backs: AtomicU64::new(0),
         }
     }
 
@@ -571,6 +642,10 @@ impl Shared {
         // lock is held, so a read here finds no write under way.
         if self.status.try_read() != Some(status) {
             self.status.write(status);
+        }
+        let quality = [quality_word(clock.status().grandmaster_quality)];
+        if self.quality.try_read() != Some(quality) {
+            self.quality.write(quality);
         }
         result
     }
@@ -644,6 +719,171 @@ fn identity_for(
         ClockIdentity(id)
     });
     (PortIdentity { clock, port: 1 }, stands_in)
+}
+
+/// What a PTP message must have come by to be heard. Always: the
+/// interface the service runs on, by the system's index (Linux and macOS
+/// say it; Windows does not, and there it is not checked). With
+/// `on_link_only` ([`PtpConfig::on_link_only`]), also: from an address on
+/// one of the subnets of the addresses that interface holds now (read
+/// again at most once a second), or a link-local one (169.254/16), as a
+/// device with no DHCP server takes; while the interface holds no address,
+/// only a link-local one. The interface check is skipped where the system
+/// does not say the interface, the on-link one where it does not say the
+/// source.
+///
+/// An interface made again (a USB adapter or dock plugged in again, a
+/// bridge or VLAN rebuilt) may come back under another index: the
+/// interface is looked up again by its address when it comes back, and
+/// when a message comes in on another index (at most once a second);
+/// one found under another index is taken. While it cannot be found, the
+/// interface check is not made (fail open), and what it lets through is
+/// counted ([`ClockStatus::arrivals_unchecked`]).
+#[derive(Debug, Clone)]
+struct Arrivals {
+    interface: Ipv4Addr,
+    index: Option<u32>,
+    on_link_only: bool,
+    /// The interface's addresses and netmasks, and when last read.
+    subnets: Vec<(Ipv4Addr, Ipv4Addr)>,
+    read_at_ns: Option<i64>,
+    /// How the interface's index is found from its address.
+    lookup: fn(Ipv4Addr) -> Option<u32>,
+    /// When it was last looked up again, whether it was found, and
+    /// whether it is to be looked up at the next message from another
+    /// index whenever that was (the link came back).
+    looked_up_at: Option<i64>,
+    unknown: bool,
+    relook: bool,
+}
+
+impl Default for Arrivals {
+    fn default() -> Self {
+        Arrivals {
+            interface: Ipv4Addr::UNSPECIFIED,
+            index: None,
+            on_link_only: false,
+            subnets: Vec::new(),
+            read_at_ns: None,
+            lookup: |interface| net::interface_index_and_netmask(interface).map(|(i, _)| i),
+            looked_up_at: None,
+            unknown: false,
+            relook: false,
+        }
+    }
+}
+
+/// What [`Arrivals::hear`] decides of a message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Heard {
+    Yes,
+    /// Heard, the interface not checked: it could not be found.
+    Unchecked,
+    OtherInterface,
+    OffLink,
+}
+
+impl Arrivals {
+    /// For the service on `interface`.
+    fn on(interface: Ipv4Addr, on_link_only: bool) -> Self {
+        let mut arrivals = Arrivals {
+            interface,
+            on_link_only,
+            ..Arrivals::default()
+        };
+        arrivals.index = (arrivals.lookup)(interface);
+        arrivals.refresh(local_now_ns());
+        arrivals
+    }
+
+    /// The link came back: the interface is looked up again at the next
+    /// message from another index.
+    fn link_back(&mut self) {
+        self.relook = true;
+    }
+
+    /// Whether a message that came in on interface `on` at `now_ns`, as
+    /// `addressing` says, is heard; looks the interface up again first
+    /// if it came in on another index (see [`Arrivals`]).
+    fn hear(&mut self, addressing: net::Addressing, on: Option<u32>, now_ns: i64) -> Heard {
+        let other = matches!((self.index, on), (Some(index), Some(on)) if index != on);
+        if other {
+            let due = self.relook
+                || self
+                    .looked_up_at
+                    .is_none_or(|at| now_ns.saturating_sub(at) >= 1_000_000_000);
+            if due {
+                self.relook = false;
+                self.looked_up_at = Some(now_ns);
+                match (self.lookup)(self.interface) {
+                    Some(index) => {
+                        self.unknown = false;
+                        if Some(index) != self.index {
+                            self.index = Some(index);
+                            self.read_at_ns = None;
+                            self.refresh(now_ns);
+                        }
+                    }
+                    None => self.unknown = true,
+                }
+            }
+        }
+        let (same_interface, on_link) = self.check(addressing, on);
+        match (on_link, same_interface, self.unknown) {
+            (false, _, _) => Heard::OffLink,
+            (true, true, _) => Heard::Yes,
+            (true, false, true) => Heard::Unchecked,
+            (true, false, false) => Heard::OtherInterface,
+        }
+    }
+
+    /// Reads the interface's addresses again if on-link checking is on
+    /// and they were last read over a second ago.
+    fn refresh(&mut self, now_ns: i64) {
+        let (true, Some(index)) = (self.on_link_only, self.index) else {
+            return;
+        };
+        if self
+            .read_at_ns
+            .is_some_and(|at| now_ns.saturating_sub(at) < 1_000_000_000)
+        {
+            return;
+        }
+        self.subnets = net::interface_addresses(index);
+        self.read_at_ns = Some(now_ns);
+    }
+
+    /// Whether a message that came in on interface `on`, as `addressing`
+    /// says, is heard.
+    #[cfg(test)]
+    fn admit(&self, addressing: net::Addressing, on: Option<u32>) -> bool {
+        let (same_interface, on_link) = self.check(addressing, on);
+        same_interface && on_link
+    }
+
+    /// Whether a message that came in on interface `on`, as `addressing`
+    /// says, came in on the service's interface, and whether from on its
+    /// link where that is asked.
+    fn check(&self, addressing: net::Addressing, on: Option<u32>) -> (bool, bool) {
+        let same_interface = match (self.index, on) {
+            (Some(index), Some(on)) => index == on,
+            _ => true,
+        };
+        let on_link = match addressing.source {
+            // With no address on the interface (as during DHCP), only
+            // link-local sources.
+            Some(source) if self.on_link_only && self.index.is_some() => {
+                let source = *source.ip();
+                source.is_link_local()
+                    || self.subnets.iter().any(|&(address, mask)| {
+                        let mask = u32::from(mask);
+                        u32::from(address) & mask == u32::from(source) & mask
+                    })
+            }
+            _ => true,
+        };
+        (same_interface, on_link)
+    }
 }
 
 /// Where the reply to `message` must go when not to the group: the sender
@@ -832,7 +1072,9 @@ impl PtpService {
     /// changes kind later (the address moved to Wi-Fi) is not noticed.
     /// When the link refuses it, it follows, and [`PtpService::status`]
     /// says why in [`ClockStatus::not_serving`]. Fails as
-    /// [`PtpService::start`] does, when the PTP ports cannot be opened.
+    /// [`PtpService::start`] does, when the PTP ports cannot be opened,
+    /// and with [`io::ErrorKind::InvalidInput`] when the profile does not
+    /// allow what `config` asks ([`PtpConfig::profile`]).
     pub fn start_with(interface: Ipv4Addr, config: PtpConfig) -> io::Result<Self> {
         Self::start_on(
             interface,
@@ -890,6 +1132,9 @@ impl PtpService {
         link: LinkKind,
         monitor: &'static SleepMonitor,
     ) -> io::Result<Self> {
+        if let Some(why) = profile_refusal(&config) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, why));
+        }
         let may_serve = refusal(config.serve, link).is_none();
         let from_card = may_serve && matches!(config.serve, Serve::Prefer { .. });
         let (identity, stands_in) = identity_for(config.identity, from_card, || {
@@ -920,8 +1165,14 @@ impl PtpService {
         for socket in [&event, &general] {
             // To tell a request sent to this machine alone from one sent
             // to the group; without it, every reply goes to the group.
+            // It also says the interface each message came in on.
             net::enable_destination_address(socket);
+            // Only the PTP group joined here, not every group another
+            // program joined on these ports (Linux; elsewhere no such
+            // option).
+            net::set_multicast_all(socket, false);
         }
+        let arrivals = Arrivals::on(interface, plan.on_link_only);
         // Only event messages are timed, but stamping both costs nothing.
         let kernel_timestamps = net::enable_rx_timestamps(&event);
         net::enable_rx_timestamps(&general);
@@ -942,11 +1193,20 @@ impl PtpService {
             network,
         });
 
-        spawn_receiver("ptp-event", Port::Event, event, &clock, &sockets, &stop)?;
+        spawn_receiver(
+            "ptp-event",
+            Port::Event,
+            event,
+            arrivals.clone(),
+            &clock,
+            &sockets,
+            &stop,
+        )?;
         spawn_receiver(
             "ptp-general",
             Port::General,
             general,
+            arrivals,
             &clock,
             &sockets,
             &stop,
@@ -988,6 +1248,8 @@ impl PtpService {
                                 Some(LinkChange::Gone) => away.store(true, Ordering::SeqCst),
                                 Some(LinkChange::Back) => {
                                     rejoins.fetch_add(1, Ordering::Relaxed);
+                                    // It may be back under another index.
+                                    clock.link_backs.fetch_add(1, Ordering::Relaxed);
                                     reset_due = true;
                                     retry.reset();
                                 }
@@ -1119,6 +1381,15 @@ impl PtpService {
         self.clock.status.try_read().map(StatusSnapshot::from_words)
     }
 
+    /// What the followed grandmaster's Announce says of its time
+    /// ([`ClockStatus::grandmaster_quality`]), read as
+    /// [`PtpService::try_status_snapshot`] is: without waiting, safe on a
+    /// real-time thread, `None` if it was being written just then, and
+    /// `Some(None)` when no master is followed (serving included).
+    pub fn try_grandmaster_quality(&self) -> Option<Option<GrandmasterQuality>> {
+        self.clock.quality.try_read().map(|[word]| quality_of(word))
+    }
+
     /// Whether arrivals are stamped by the kernel rather than read by this
     /// program after it wakes.
     pub fn kernel_timestamps(&self) -> bool {
@@ -1137,6 +1408,8 @@ impl PtpService {
         }
         status.resumes = self.clock.acked.load(Ordering::SeqCst);
         status.stale_discarded = self.clock.discarded.load(Ordering::Relaxed);
+        status.off_link_discarded = self.clock.off_link.load(Ordering::Relaxed);
+        status.arrivals_unchecked = self.clock.unchecked.load(Ordering::Relaxed);
         status
     }
 
@@ -1246,6 +1519,7 @@ fn spawn_receiver(
     name: &str,
     port: Port,
     socket: UdpSocket,
+    mut arrivals: Arrivals,
     clock: &Arc<Shared>,
     sockets: &Arc<Sockets>,
     stop: &Arc<AtomicBool>,
@@ -1257,15 +1531,39 @@ fn spawn_receiver(
             // Woken promptly, an arrival timestamp is taken close to the arrival.
             crate::realtime::promote_current_thread(125_000_000, 100_000);
             let mut buf = [0u8; 1500];
+            let mut link_backs = clock.link_backs.load(Ordering::Relaxed);
             while !stop.load(Ordering::Relaxed) {
                 // After a sleep, what was queued before it is old: Syncs
                 // and Delay_Resps that would feed the new fit.
                 clock.drain_if_asked(port, &socket);
-                match net::recv_addressed(&socket, &mut buf) {
-                    Ok((received, addressing)) => {
+                arrivals.refresh(local_now_ns());
+                let backs = clock.link_backs.load(Ordering::Relaxed);
+                if backs != link_backs {
+                    link_backs = backs;
+                    arrivals.link_back();
+                }
+                let heard = match net::recv_addressed_on(&socket, &mut buf) {
+                    Ok((received, addressing, on)) => {
+                        let heard = arrivals.hear(addressing, on, local_now_ns());
+                        Ok((received, addressing, heard))
+                    }
+                    Err(error) => Err(error),
+                };
+                match heard {
+                    Ok((_, _, Heard::OtherInterface | Heard::OffLink)) => {
+                        clock.off_link.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Ok((received, addressing, heard)) => {
+                        if heard == Heard::Unchecked {
+                            clock.unchecked.fetch_add(1, Ordering::Relaxed);
+                        }
                         let message = &buf[..received.length];
                         match clock.with_message(port, |clock| {
-                            clock.handle_message(message, received.arrival_ns)
+                            clock.handle_message_from(
+                                message,
+                                received.arrival_ns,
+                                addressing.source.map(|from| *from.ip()),
+                            )
                         }) {
                             Some(replies) => {
                                 sockets.send(&clock, replies, reply_to(message, addressing))
@@ -1287,6 +1585,187 @@ fn spawn_receiver(
 mod tests {
     use super::*;
     use crate::ordinary_clock::PtpEvent;
+
+    #[test]
+    fn an_interface_made_again_under_another_index_is_heard_again_without_restart() {
+        // As a USB adapter or dock replugged, or a bridge rebuilt: the
+        // interface's address now stands on index 7, not 3.
+        static INDEX: AtomicU64 = AtomicU64::new(7);
+        let from = net::Addressing {
+            source: Some(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 9), 319)),
+            destination: Some(Ipv4Addr::new(224, 0, 1, 129)),
+        };
+        let mut arrivals = Arrivals {
+            index: Some(3),
+            lookup: |_| match INDEX.load(Ordering::SeqCst) {
+                0 => None,
+                index => Some(index as u32),
+            },
+            ..Arrivals::default()
+        };
+        // The first on index 7 looks the interface up again, and adopts it.
+        assert_eq!(arrivals.hear(from, Some(7), 0), Heard::Yes);
+        assert_eq!(arrivals.index, Some(7));
+        assert_eq!(arrivals.hear(from, Some(7), 1), Heard::Yes);
+        // Another interface's is still not heard; looked up at most once a
+        // second.
+        assert_eq!(arrivals.hear(from, Some(4), 2), Heard::OtherInterface);
+        assert_eq!(arrivals.hear(from, Some(4), 3), Heard::OtherInterface);
+        // Back from away: looked up at once, here to index 9.
+        INDEX.store(9, Ordering::SeqCst);
+        arrivals.link_back();
+        assert_eq!(arrivals.hear(from, Some(9), 4), Heard::Yes);
+        assert_eq!(arrivals.index, Some(9));
+        // The interface not found: heard (this check fails open), counted.
+        INDEX.store(0, Ordering::SeqCst);
+        assert_eq!(
+            arrivals.hear(from, Some(5), 2_000_000_000),
+            Heard::Unchecked
+        );
+        assert_eq!(
+            arrivals.hear(from, Some(5), 2_000_000_001),
+            Heard::Unchecked
+        );
+        // Found again: checked again.
+        INDEX.store(9, Ordering::SeqCst);
+        assert_eq!(
+            arrivals.hear(from, Some(5), 4_000_000_000),
+            Heard::OtherInterface
+        );
+        assert_eq!(arrivals.hear(from, Some(9), 4_000_000_001), Heard::Yes);
+    }
+
+    #[test]
+    fn by_default_only_the_interface_is_checked_and_on_link_only_is_opt_in() {
+        let from = |a, b, c, d| net::Addressing {
+            source: Some(SocketAddrV4::new(Ipv4Addr::new(a, b, c, d), 319)),
+            destination: Some(Ipv4Addr::new(224, 0, 1, 129)),
+        };
+        // The default: the arriving interface only. A device that fell
+        // back to a link-local address beside a host with a DHCP one, or a
+        // master routed from another subnet, is heard.
+        let here = Arrivals {
+            index: Some(3),
+            on_link_only: false,
+            subnets: vec![(Ipv4Addr::new(192, 0, 2, 3), Ipv4Addr::new(255, 255, 255, 0))],
+            read_at_ns: Some(0),
+            ..Arrivals::default()
+        };
+        assert!(here.admit(from(192, 0, 2, 9), Some(3)));
+        assert!(here.admit(from(169, 254, 10, 20), Some(3)));
+        assert!(here.admit(from(198, 51, 100, 9), Some(3)));
+        assert!(!here.admit(from(192, 0, 2, 9), Some(4)));
+        // What the system does not say is not held against it.
+        assert!(here.admit(from(192, 0, 2, 9), None));
+        assert!(here.admit(net::Addressing::default(), Some(3)));
+        assert!(Arrivals::default().admit(from(203, 0, 113, 1), Some(9)));
+
+        // Opted in: any subnet of the interface's addresses, and
+        // link-local; nothing else.
+        let strict = Arrivals {
+            on_link_only: true,
+            subnets: vec![
+                (Ipv4Addr::new(192, 0, 2, 3), Ipv4Addr::new(255, 255, 255, 0)),
+                (
+                    Ipv4Addr::new(198, 51, 100, 1),
+                    Ipv4Addr::new(255, 255, 255, 128),
+                ),
+            ],
+            ..here.clone()
+        };
+        assert!(strict.admit(from(192, 0, 2, 9), Some(3)));
+        assert!(strict.admit(from(198, 51, 100, 9), Some(3)));
+        assert!(strict.admit(from(169, 254, 10, 20), Some(3)));
+        assert!(!strict.admit(from(198, 51, 100, 200), Some(3)));
+        assert!(!strict.admit(from(203, 0, 113, 1), Some(3)));
+        // While the interface holds no address (as during DHCP): only
+        // link-local sources.
+        let bare = Arrivals {
+            subnets: Vec::new(),
+            ..strict.clone()
+        };
+        assert!(bare.admit(from(169, 254, 10, 20), Some(3)));
+        assert!(!bare.admit(from(192, 0, 2, 9), Some(3)));
+
+        // Loopback, as the tests run: its index, and 127/8 when opted in.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let loopback = Arrivals::on(Ipv4Addr::LOCALHOST, true);
+            assert!(loopback.index.is_some());
+            assert!(loopback.admit(from(127, 0, 0, 1), loopback.index));
+            assert!(!loopback.admit(from(192, 0, 2, 9), loopback.index));
+            assert!(
+                Arrivals::on(Ipv4Addr::LOCALHOST, false).admit(from(192, 0, 2, 9), loopback.index)
+            );
+        }
+    }
+
+    #[test]
+    fn the_grandmasters_quality_is_read_without_the_lock() {
+        let own = PortIdentity {
+            clock: ClockIdentity([1; 8]),
+            port: 1,
+        };
+        let shared = Shared::new(
+            OrdinaryClock::new(ClockConfig::follow_only(0, own), ClockModel::fixed(0, 0)),
+            0,
+        );
+        assert_eq!(
+            shared.quality.try_read().map(|[w]| quality_of(w)),
+            Some(None)
+        );
+        // An Announce of a traceable grandmaster, class 6, GNSS.
+        let master = PortIdentity {
+            clock: ClockIdentity([0xaa, 0, 0, 0xff, 0xfe, 0, 0, 1]),
+            port: 1,
+        };
+        let header = ptp::Header {
+            message_type: ptp::ANNOUNCE,
+            domain: 0,
+            flags: 0x023c,
+            correction: 0,
+            source: master,
+            sequence_id: 1,
+            log_interval: 0,
+        };
+        let announce = ptp::Announce {
+            origin_ns: 0,
+            utc_offset: 37,
+            priority1: 128,
+            clock_class: 6,
+            clock_accuracy: 0x21,
+            variance: 0x4e5d,
+            priority2: 128,
+            grandmaster: master.clock,
+            steps_removed: 0,
+            time_source: 0x20,
+        };
+        let bytes = ptp::write(&header, &ptp::Message::Announce(announce)).unwrap();
+        shared.with_message(Port::General, |clock| {
+            clock.handle_message(&bytes, local_now_ns())
+        });
+        let quality = shared
+            .quality
+            .try_read()
+            .map(|[w]| quality_of(w))
+            .expect("not being written")
+            .expect("a master followed");
+        assert!(quality.time_traceable && quality.frequency_traceable);
+        assert!(quality.ptp_timescale && quality.utc_offset_valid);
+        assert_eq!(
+            (
+                quality.utc_offset,
+                quality.clock_class,
+                quality.clock_accuracy,
+                quality.time_source
+            ),
+            (37, 6, 0x21, 0x20)
+        );
+        assert_eq!(
+            shared.clock.lock().unwrap().status().grandmaster_quality,
+            Some(quality)
+        );
+    }
 
     #[test]
     fn a_refused_ptp_port_says_which_port_and_what_to_do() {
@@ -1390,6 +1869,56 @@ mod tests {
         // The older start, from `PtpOptions`, has no such setting.
         let legacy = Plan::legacy(&PtpOptions::follow(0), port_identity(3));
         assert_eq!(legacy.clock.ptp_minor_version, 0);
+    }
+
+    #[test]
+    fn the_st_2059_2_profile_follows_only_and_refuses_to_be_asked_to_serve() {
+        let mut config = PtpConfig::follow(PtpProfile::St2059_2.default_domain());
+        config.profile = PtpProfile::St2059_2;
+        assert_eq!(config.domain, 127);
+        assert_eq!(profile_refusal(&config), None);
+        let plan = Plan::new(&config, LinkKind::Wired, port_identity(3), true);
+        assert_eq!(plan.clock.profile, PtpProfile::St2059_2);
+        assert_eq!(plan.clock.domain, 127);
+        assert!(!plan.clock.master_capable);
+        // Asked to serve, alone or by preference: refused, not run with
+        // other parameters.
+        for serve in [Serve::IfAlone, Serve::Prefer { priority1: 100 }] {
+            let asked = PtpConfig { serve, ..config };
+            let why = profile_refusal(&asked).expect("refused");
+            assert!(why.contains("ST 2059-2 profile is follow-only"), "{why}");
+        }
+        // Domains 0 to 127 only.
+        for (domain, allowed) in [(0, true), (127, true), (128, false), (255, false)] {
+            let asked = PtpConfig { domain, ..config };
+            assert_eq!(profile_refusal(&asked).is_none(), allowed, "{domain}");
+        }
+        // AES67, as ever: any domain, any way of serving.
+        for serve in [Serve::Never, Serve::IfAlone, Serve::Prefer { priority1: 1 }] {
+            let mut asked = PtpConfig::follow(255);
+            asked.serve = serve;
+            assert_eq!(asked.profile, PtpProfile::Aes67Media);
+            assert_eq!(profile_refusal(&asked), None);
+        }
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn a_service_asked_to_serve_under_st_2059_2_does_not_start() {
+        let mut config = PtpConfig::serve_if_alone(127);
+        config.profile = PtpProfile::St2059_2;
+        let network = TestNetwork {
+            group: Ipv4Addr::new(239, 255, 80, 9),
+            event_port: 41990,
+            general_port: 41991,
+            link: Some(LinkKind::Wired),
+        };
+        // Refused before any socket is opened.
+        let error = PtpService::start_for_test(Ipv4Addr::LOCALHOST, config, network)
+            .err()
+            .expect("refused");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("follow-only"), "{error}");
     }
 
     #[test]
