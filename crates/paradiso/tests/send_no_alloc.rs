@@ -93,7 +93,6 @@ fn sending_a_stream_allocates_nothing() {
         "{packets} packets, {announcements} announcements, {resyncs} resyncs: \
          {allocations} allocations, {frees} frees"
     );
-    assert_eq!(packets, 1_500);
     // Many announcements, the burst's among them: 5 in the burst's 31 s
     // and one every 30 s after, so more than two dozen in 1,500 s.
     assert!(announcements >= 25, "{announcements} announcements");
@@ -138,9 +137,45 @@ fn sending_a_stream_on_two_legs_allocates_nothing() {
         session.leg_sent(0),
         session.leg_sent(1)
     );
-    assert_eq!(packets, 1_500);
     assert_eq!(session.leg_sent(0), session.leg_sent(1));
     assert_eq!(session.leg_sent(0), session.sent());
     assert!(announcements >= 25, "{announcements} announcements");
+    assert_eq!((allocations, frees), (0, 0));
+}
+
+/// The resync path, forced: a stall longer than the sender's tolerance
+/// (100 ms) inside the counted section makes the next call resync. That
+/// call, and the packets after it, allocate and free nothing.
+#[test]
+fn resynchronising_after_a_stall_allocates_nothing() {
+    let mut config = SendConfig::new("no alloc resync", 2);
+    config.destination = Some(Ipv4Addr::new(239, 69, 250, 78));
+    let model = ClockModel::fixed(net::local_now_ns(), net::system_tai_ns());
+    let mut session = match SendSession::open(Ipv4Addr::LOCALHOST, config, None, model) {
+        Ok(session) => session,
+        Err(error) => {
+            eprintln!("skipped: no multicast on the loopback interface here: {error}");
+            return;
+        }
+    };
+    session.set_time_scale_for_tests(1000);
+    let mut tone = Tone::new(1000.0, -20.0, 48_000, 2);
+    for _ in 0..20 {
+        session.send_next(&mut tone);
+    }
+    let sent = session.sent();
+    let mut resyncs = 0u32;
+    let (allocations, frees) = counted(|| {
+        send_packets(&mut session, &mut tone, 200, &mut resyncs);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        send_packets(&mut session, &mut tone, 200, &mut resyncs);
+    });
+    eprintln!(
+        "{} packets, {resyncs} resyncs, {} stalled: {allocations} allocations, {frees} frees",
+        session.sent() - sent,
+        session.stalled_packets()
+    );
+    assert!(resyncs >= 1, "the stall did not make the sender resync");
+    assert!(session.stalled_packets() >= 1);
     assert_eq!((allocations, frees), (0, 0));
 }

@@ -708,7 +708,9 @@ fn level_a_l24_streams_of_1_to_8_channels_are_received_exact() {
                     "{channels} channels: sent {} in 60 s",
                     sender.sent()
                 );
-                resynced |= sender.send_next(&mut source).resynced;
+                let step = sender.send_next(&mut source);
+                assert!(!step.failed, "{channels} channels: a send failed");
+                resynced |= step.resynced;
             }
             let sent = sender.sent();
             if resynced && attempt < 5 {
