@@ -2,11 +2,20 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! `paradiso::am824::Am824Reader`: arbitrary AM824 payloads at arbitrary
-//! timestamps, with resets among them, as a receiver feeds it. Never
-//! panics; every sample out is finite PCM in -1.0..1.0 (or silence); the
-//! counters never go down (`muted_pairs`, a gauge, aside); and nothing is
-//! allocated or freed by `read` or `reset` once the reader is made.
+//! `paradiso::am824::Am824Reader`: AM824 payloads at arbitrary
+//! timestamps, with resets and stale packets among them, as a receiver
+//! feeds it. A payload is either raw bytes or synthesised from a few bytes:
+//! conforming AES3 (whole 192-frame blocks carrying PCM, data or consumer
+//! channel status) with ST 337 bursts, validity bits, lost block starts
+//! and bad parity mixed in, so that blocks and preambles span packets.
+//!
+//! Never panics; every sample out is finite PCM in -1.0..1.0 (or
+//! silence); the counters never go down (`muted_pairs`, a gauge, aside);
+//! nothing is allocated or freed by `read`, `read_stale` or `reset` once
+//! the reader is made. And it fails closed: every sample of a signal
+//! muted before or after a packet is exactly 0.0, and no fallback is
+//! counted in a packet across which a signal stayed muted for data with
+//! its state unchanged.
 
 #![no_main]
 
@@ -15,7 +24,11 @@ use std::cell::Cell;
 use std::sync::Arc;
 
 use libfuzzer_sys::fuzz_target;
-use paradiso::am824::{Am824Counts, Am824Reader, StatusBoard, StatusReader};
+use paradiso::am824::{
+    Am824Counts, Am824Reader, Am824Writer, ChannelStatus, PairReason, PairState, StatusBoard,
+    StatusReader, FALLBACK_FRAMES,
+};
+use paradiso::proto::am824::Subframe;
 
 thread_local! {
     static COUNTING: Cell<bool> = const { Cell::new(false) };
@@ -64,6 +77,40 @@ fn counters(c: &Am824Counts) -> [u64; 10] {
     ]
 }
 
+/// Whether a published reason is one of data.
+fn data_reason(state: &PairState) -> bool {
+    matches!(
+        state.reason,
+        PairReason::NonAudio
+            | PairReason::NonAudioUnverified
+            | PairReason::NonAudioValidity
+            | PairReason::St337
+            | PairReason::PartnerCarriesData
+    )
+}
+
+/// Sets a word's DATA24, its parity kept right.
+fn set_data(word: &mut [u8; 4], data: u32) {
+    let mut w = Subframe::from_bytes(*word);
+    w.data = data & 0xff_ffff;
+    w.parity = (w.data.count_ones()
+        + u32::from(w.validity)
+        + u32::from(w.user)
+        + u32::from(w.channel_status))
+        % 2
+        == 1;
+    *word = w.to_bytes();
+}
+
+/// ST 337 preambles (Pa, Pb) in the forms the reader knows, with their
+/// data modes.
+const PREAMBLES: [(u32, u32, u32); 4] = [
+    (0x96_f872, 0xa5_4e1f, 2),
+    (0x6f_8720, 0x54_e1f0, 1),
+    (0xf8_7200, 0x4e_1f00, 0),
+    (0x96_f800, 0xa5_4e00, 0),
+];
+
 fuzz_target!(|data: &[u8]| {
     let [channels, rest @ ..] = data else {
         return;
@@ -73,24 +120,135 @@ fuzz_target!(|data: &[u8]| {
     let board = Arc::new(StatusBoard::new(channels as u16));
     let status = StatusReader::new(board.clone());
     let mut reader = Am824Reader::new(channels as u16, board);
+    let pairs = status.pairs();
     let mut out = vec![0f32; 64 * channels];
+    // Writers for synthesised payloads (whole AES3 signals only).
+    let pcm = ChannelStatus::professional_pcm(48_000).unwrap();
+    let mut non_audio = pcm.0;
+    non_audio[0] |= 0x02;
+    let mut consumer = [0u8; 24];
+    consumer[0] = 0x04;
+    let even = channels & !1;
+    let mut writers: Vec<Am824Writer> = if even > 0 {
+        [
+            pcm,
+            ChannelStatus(non_audio).with_crc(),
+            ChannelStatus(consumer),
+        ]
+        .into_iter()
+        .map(|status| Am824Writer::new(even as u16, status))
+        .collect()
+    } else {
+        Vec::new()
+    };
+    let samples: Vec<f32> = (0..64 * even)
+        .map(|i| ((i * 7919) % 2000) as f32 / 4000.0 - 0.25)
+        .collect();
+    let mut synth = vec![0u8; 64 * channels * 4];
     let mut timestamp = 0u32;
+    let mut expected: Option<u32> = None;
+    let mut heard_since_change = 0u64;
     let mut before = counters(&reader.counts());
     let mut rest = rest;
-    // Records: a control byte, a timestamp step, then a payload of up to
-    // 63 bytes.
-    while let [control, step_high, step_low, tail @ ..] = rest {
-        let len = (*control as usize & 0x3f).min(tail.len());
-        let (payload, next) = tail.split_at(len);
-        rest = next;
+    // Records: a control byte, a timestamp step (two bytes, signed), a
+    // frame count, then for a raw payload that many frames' bytes, or for
+    // a synthesised one two bytes saying what to put in it.
+    while let [control, step_high, step_low, frames, tail @ ..] = rest {
         let step = i16::from_be_bytes([*step_high, *step_low]);
         timestamp = timestamp.wrapping_add(step as i32 as u32);
+        let frames = 1 + *frames as usize % 64;
+        let payload: &[u8] = if control & 0x80 != 0 && even > 0 {
+            let [kind, burst, next @ ..] = tail else {
+                return;
+            };
+            rest = next;
+            let words = synth.as_mut_slice();
+            let writer = &mut writers[*kind as usize % 3];
+            let bytes = writer.write(
+                i64::from(timestamp),
+                &samples[..frames * even],
+                &mut words[..frames * even * 4],
+            );
+            // Re-spread to the stream's channels: the odd last one, if
+            // any, carries a copy of the one before it.
+            let used = frames * channels * 4;
+            if channels != even {
+                for f in (0..frames).rev() {
+                    let from = f * even * 4;
+                    let to = f * channels * 4;
+                    words.copy_within(from..from + even * 4, to);
+                    words.copy_within(to + (even - 1) * 4..to + even * 4, to + even * 4);
+                }
+            }
+            debug_assert_eq!(bytes, frames * even * 4);
+            let words = &mut words.as_chunks_mut::<4>().0[..frames * channels];
+            // A burst: Pa and Pb, then Pc, in frame mode (signal
+            // `burst & 3`) or subframe mode (sequence), from frame
+            // `burst >> 3`, possibly past the packet's end (cut).
+            if kind & 0x04 != 0 {
+                let (pa, pb, mode) = PREAMBLES[(*kind as usize >> 4) % 4];
+                let pc = mode << 13 | 0x1f;
+                let at = (*burst as usize >> 3) % frames;
+                let s = (*burst as usize & 7) % channels;
+                if kind & 0x08 != 0 && s + 1 < channels && s % 2 == 0 {
+                    set_data(&mut words[at * channels + s], pa);
+                    set_data(&mut words[at * channels + s + 1], pb);
+                    if at + 1 < frames {
+                        set_data(&mut words[(at + 1) * channels + s], pc);
+                    }
+                } else {
+                    for (i, d) in [pa, pb, pc].into_iter().enumerate() {
+                        if at + i < frames {
+                            set_data(&mut words[(at + i) * channels + s], d);
+                        }
+                    }
+                }
+            }
+            // Validity bits, lost block starts, bad parity.
+            for (i, word) in words.iter_mut().enumerate() {
+                let mut w = Subframe::from_bytes(*word);
+                if kind & 0x40 != 0 && i % channels == 0 {
+                    w.validity = !w.validity;
+                    w.parity = !w.parity;
+                }
+                if kind & 0x80 != 0 {
+                    w.block_start = false;
+                }
+                if control & 0x10 != 0 && i == 0 {
+                    w.parity = !w.parity;
+                }
+                *word = w.to_bytes();
+            }
+            &synth[..used]
+        } else {
+            let len = (frames * channels * 4).min(tail.len());
+            let (payload, next) = tail.split_at(len);
+            rest = next;
+            payload
+        };
         let mark = EVENTS.with(Cell::get);
         COUNTING.with(|c| c.set(true));
         if control & 0x40 != 0 {
             reader.reset();
+            expected = None;
         }
-        let written = reader.read(timestamp, payload, &mut out);
+        COUNTING.with(|c| c.set(false));
+        let states_before: Vec<PairState> = (0..pairs).map(|k| status.pair(k)).collect();
+        let fallbacks_before = reader.counts().fallbacks;
+        COUNTING.with(|c| c.set(true));
+        let stale = control & 0x20 != 0;
+        let frames_in = (payload.len() / (4 * channels)).min(64) as u32;
+        let behind = !stale
+            && frames_in > 0
+            && expected.is_some_and(|e| (timestamp.wrapping_sub(e) as i32) < 0);
+        if !stale && !behind && frames_in > 0 {
+            expected = Some(timestamp.wrapping_add(frames_in));
+        }
+        let written = if stale {
+            reader.read_stale(payload, &mut out)
+        } else {
+            reader.read(timestamp, payload, &mut out)
+        };
         COUNTING.with(|c| c.set(false));
         assert_eq!(EVENTS.with(Cell::get), mark, "read or reset allocated");
         assert_eq!(written, (payload.len() / (4 * channels)) * channels);
@@ -103,12 +261,57 @@ fuzz_target!(|data: &[u8]| {
             "{before:?} -> {now:?}"
         );
         before = now;
-        assert!(reader.counts().muted_pairs <= channels.div_ceil(2) as u64);
+        assert!(reader.counts().muted_pairs <= pairs as u64);
+        // Fails closed.
+        let states_after: Vec<PairState> = (0..pairs).map(|k| status.pair(k)).collect();
+        if states_after != states_before {
+            heard_since_change = 0;
+        } else if !stale && !behind {
+            heard_since_change += u64::from(frames_in);
+        }
+        for (at, sample) in out[..written].iter().enumerate() {
+            let k = at % channels / 2;
+            if states_after[k].muted() || (!stale && states_before[k].muted()) {
+                assert_eq!(
+                    sample.to_bits(),
+                    0,
+                    "signal {k} muted ({:?} -> {:?}) but sample {at} is {sample}",
+                    states_before[k],
+                    states_after[k]
+                );
+            }
+            if stale && states_before[k].muted() {
+                assert_eq!(sample.to_bits(), 0, "stale packet under the mute");
+            }
+        }
+        // A packet behind the stream (or a stale one) changes no state
+        // and counts no fallback: it decodes under the mute it finds.
+        if stale || behind {
+            assert_eq!(states_after, states_before, "a packet behind changed state");
+            assert_eq!(
+                reader.counts().fallbacks,
+                fallbacks_before,
+                "a fallback on a packet behind"
+            );
+        }
+        // While a signal's published state is a data reason throughout, a
+        // fallback counted for it must come from release (ii): it had
+        // been data-muted for 576 frames heard since its last evidence,
+        // which came no earlier than the packet its state changed in. (Release and a new mute in one packet leave the
+        // published state as it was.)
+        if pairs == 1 && reader.counts().fallbacks > fallbacks_before {
+            let (b, a) = (&states_before[0], &states_after[0]);
+            if data_reason(b) && a == b {
+                assert!(
+                    // (Up to a packet, 64 frames, of the evidence's own
+                    // packet came after it, before the state was seen.)
+                    heard_since_change + 64 >= FALLBACK_FRAMES as u64,
+                    "a fallback while muted for data: {b:?}, {heard_since_change} frames heard"
+                );
+            }
+        }
         for s in 0..channels {
             let _ = status.try_read(s);
-        }
-        for k in 0..status.pairs() {
-            let _ = status.pair(k);
         }
     }
 });
