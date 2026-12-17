@@ -133,8 +133,11 @@ const RESYNC_S: f64 = 0.05;
 const STEP_S: f64 = 0.002;
 const STEP_BLOCKS: u32 = 3;
 
-/// Source frames of working space set aside up front.
+/// Source frames of working space set aside up front, at the least.
 const RESERVED_FRAMES: usize = 16_384;
+/// The longest block, in output frames, that [`Playout::new`] sets space
+/// aside for: `paradiso-audio`'s largest card block.
+pub const MAX_BLOCK_FRAMES: usize = 8192;
 
 #[derive(Debug, Clone, Copy, Default)]
 /// Counters a [`Playout`] keeps, read with [`Playout::stats`].
@@ -232,7 +235,29 @@ pub struct Playout {
 impl Playout {
     /// `stream_rate` is the rate of the source being read and `device_rate`
     /// the rate of the output being produced.
+    ///
+    /// Rendering never asks for memory for blocks of up to
+    /// [`MAX_BLOCK_FRAMES`] output frames (see [`Playout::with_max_block`]).
     pub fn new(channels: usize, stream_rate: u32, device_rate: u32) -> Self {
+        Self::with_max_block(channels, stream_rate, device_rate, MAX_BLOCK_FRAMES)
+    }
+
+    /// As [`Playout::new`], with room set aside for blocks of up to
+    /// `max_block` output frames: a longer block asks for memory once.
+    /// For a caller whose blocks are short and whose source is much faster
+    /// than its output (a capture card at 768 kHz feeding a 44.1 kHz
+    /// stream reads 17 source frames for each frame sent).
+    pub fn with_max_block(
+        channels: usize,
+        stream_rate: u32,
+        device_rate: u32,
+        max_block: usize,
+    ) -> Self {
+        // The most source frames a block reads: its frames at the fastest
+        // steered rate, a frame for the fraction, and the reach.
+        let step = stream_rate as f64 / device_rate as f64 * (1.0 + MAX_CORRECTION);
+        let source = ((max_block as f64 * step).ceil() as usize + 1 + TAPS).max(RESERVED_FRAMES);
+        let fade_frames = stream_rate as usize / 1000;
         Playout {
             kernel: SincKernel::for_rates(stream_rate, device_rate),
             channels,
@@ -244,12 +269,12 @@ impl Playout {
             off_blocks: 0,
             // Room for any block a sound card is likely to ask for, so
             // that rendering does not have to ask for memory.
-            block: Vec::with_capacity(RESERVED_FRAMES * channels),
-            lost: Vec::with_capacity(RESERVED_FRAMES),
-            fade_frames: stream_rate as usize / 1000,
+            block: Vec::with_capacity(source * channels),
+            lost: Vec::with_capacity(source + 2 * fade_frames),
+            fade_frames,
             counted: None,
             stats: PlayoutStats::default(),
-            marks: Vec::with_capacity(RESERVED_FRAMES),
+            marks: Vec::with_capacity(source),
             accountant: Accountant::new(device_rate as u64 / 50),
             count_jump: false,
             last_resync: None,

@@ -177,8 +177,9 @@ pub struct CaptureSource {
 
 /// The fastest card a capture source takes. A packet's audio (4 ms at
 /// most, from a card up to 768 kHz feeding a 44.1 kHz stream: about 3,400
-/// frames), with the resampler's reach, stays within what [`Playout`] sets
-/// aside, so that rendering never asks for memory.
+/// frames), with the resampler's reach, is what its [`Playout`] sets aside
+/// (see [`Playout::with_max_block`]), so that rendering never asks for
+/// memory.
 const MAX_DEVICE_RATE: u32 = 768_000;
 
 impl CaptureSource {
@@ -248,7 +249,13 @@ impl CaptureSource {
         }
         Ok(CaptureSource {
             reader,
-            playout: Playout::new(device_channels, device_rate, stream_rate),
+            // A packet at a time: no more need be set aside.
+            playout: Playout::with_max_block(
+                device_channels,
+                device_rate,
+                stream_rate,
+                packet_frames as usize,
+            ),
             device_channels,
             device_rate,
             stream_rate,
