@@ -3,31 +3,31 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Whether a PipeWire card may move PipeWire's graph to its rate under
-//! `--rate-mismatch match`: "nothing else is running" (resampler-design
-//! §5.2).
+//! match: "nothing else is running" (resampler-design §5.2).
 //!
 //! What PipeWire says of its nodes and settings is gathered by
 //! [`SurveyReader`], fed the server's events in order, and judged by
 //! [`evaluate`]. Both are pure, so built and tested everywhere; only the
-//! thin reader that binds the server's objects ([`read`], Linux with the
-//! `pipewire` feature) talks to PipeWire. Nothing here writes to the
-//! server: it only binds and listens.
-
-// Judged by `receive --card` and `send --card`, on Linux with the
-// `pipewire` feature only.
-#![cfg_attr(not(all(target_os = "linux", feature = "pipewire")), allow(dead_code))]
+//! thin reader that binds the server's objects ([`read`], and [`judge`]
+//! around it: Linux with the `pipewire` feature) talks to PipeWire.
+//! Nothing here writes to the server: it only binds and listens.
 
 use std::collections::BTreeMap;
 
-use paradiso_card_bridge::MatchRefusal;
+use crate::rules::MatchRefusal;
 
 /// A node's state, as `Node::Info` gives it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NodeState {
+    /// In error.
     Error,
+    /// Being made.
     Creating,
+    /// Suspended.
     Suspended,
+    /// Idle.
     Idle,
+    /// Running.
     Running,
 }
 
@@ -35,7 +35,9 @@ pub enum NodeState {
 /// its `Node::Info`), and its state, if one came.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NodeSeen {
+    /// Its properties, from the registry and then its info.
     pub props: BTreeMap<String, String>,
+    /// Its state, if one came.
     pub state: Option<NodeState>,
 }
 
@@ -77,6 +79,7 @@ impl Survey {
 /// counts (R3-I1, bench B8).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Own {
+    /// This process's id.
     pub pid: u32,
 }
 
@@ -297,7 +300,7 @@ pub fn read(wait: std::time::Duration) -> Result<Survey, String> {
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    use pipewire as pw;
+    use ::pipewire as pw;
     use pw::metadata::Metadata;
     use pw::node::{Node, NodeChangeMask};
     use pw::proxy::{Listener, ProxyT};
@@ -459,6 +462,33 @@ pub fn read(wait: std::time::Duration) -> Result<Survey, String> {
     bound.borrow_mut().clear();
     let outcome = result.borrow_mut().take();
     outcome.unwrap_or_else(|| Err("PipeWire's survey ended with no answer".into()))
+}
+
+/// How long the survey waits for PipeWire's answers.
+pub const SURVEY_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// What PipeWire's survey (§5.2) says of moving its graph: this
+/// process's nodes left out, by its pid ([`Own`]); with what was running
+/// and overridden by `force_shared` (`--force-shared-rate`), or why not.
+/// Settings that cannot be read fail closed ([`Survey::readable`]), as
+/// does a survey that could not be made (the outer error, in words).
+/// Waits up to [`SURVEY_WAIT`]. Linux with the `pipewire` feature;
+/// elsewhere there is nothing to survey.
+pub fn judge(force_shared: bool) -> Result<Result<Vec<String>, MatchRefusal>, String> {
+    #[cfg(all(target_os = "linux", feature = "pipewire"))]
+    {
+        let survey = read(SURVEY_WAIT)?;
+        survey.readable()?;
+        let own = Own {
+            pid: std::process::id(),
+        };
+        Ok(evaluate(&survey, &own, force_shared))
+    }
+    #[cfg(not(all(target_os = "linux", feature = "pipewire")))]
+    {
+        let _ = force_shared;
+        Err("this build has no PipeWire".into())
+    }
 }
 
 #[cfg(test)]

@@ -142,6 +142,16 @@ pub fn told_words(told: &Told) -> String {
             "PipeWire's graph stayed at {graph} Hz, not the card's {rate} Hz: PipeWire converts \
              between them. The card was made again without the force (a short gap)."
         ),
+        Told::NotStarted { rate, .. } => format!(
+            "PipeWire did not start the card within {} s, so the force was not taken; the card \
+             was made again without the force, at {rate} Hz (a short gap).",
+            paradiso_card_bridge::pipewire::START_DEADLINE_NS / 1_000_000_000
+        ),
+        Told::SharedGraphOverridden { programs, rate, .. } => format!(
+            "--force-shared-rate: PipeWire's graph was moved to {rate} Hz although other \
+             programs were using it ({}).",
+            programs.join(", ")
+        ),
         Told::MatchLost { graph, .. } => format!(
             "match lost: PipeWire's graph moved to {graph} Hz (another program forced it); \
              PipeWire converts."
@@ -261,6 +271,7 @@ pub fn refusal_words(why: &MatchRefusal, rate: u32) -> String {
         ),
         MatchRefusal::ForcedByUser { rate, .. } => format!("PipeWire's settings force {rate} Hz"),
         MatchRefusal::NotTaken { .. } => format!("PipeWire did not move to {rate} Hz within 2 s"),
+        MatchRefusal::Failed { words, .. } => format!("the card could not be moved ({words})"),
         other => format!("{other:?}"),
     }
 }
@@ -1586,6 +1597,19 @@ mod tests {
             told_words(&Told::NotDriving),
             crate::rate_match::NOT_DRIVING_WORDS
         );
+        assert_eq!(
+            told_words(&Told::not_started(44_100)),
+            "PipeWire did not start the card within 5 s, so the force was not taken; the card \
+             was made again without the force, at 44100 Hz (a short gap)."
+        );
+        assert_eq!(
+            told_words(&Told::shared_graph_overridden(
+                vec!["Firefox".into(), "pw-cat".into()],
+                44_100
+            )),
+            "--force-shared-rate: PipeWire's graph was moved to 44100 Hz although other \
+             programs were using it (Firefox, pw-cat)."
+        );
     }
 
     /// What a feed refused a match for `why` says (the stream at 44100 Hz,
@@ -1662,6 +1686,20 @@ mod tests {
         assert_eq!(
             refused(MatchRefusal::not_taken(48_000)),
             format!("{REFUSED}PipeWire did not move to 44100 Hz within 2 s.")
+        );
+    }
+
+    /// A move that failed says why, in the card's words.
+    #[test]
+    fn a_match_that_failed_says_why_in_the_cards_words() {
+        assert_eq!(
+            refused(MatchRefusal::failed(
+                "PipeWire could not make the card's node again"
+            )),
+            format!(
+                "{REFUSED}the card could not be moved (PipeWire could not make the card's \
+                 node again)."
+            )
         );
     }
 

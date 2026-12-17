@@ -88,7 +88,8 @@ it does not. See "Fixed: the 44.1 kHz top octave" below.
   or a 44.1 kHz input sent as a 48 kHz stream) keeps the 64-tap kernel, as
   every 48 kHz output does. Measured the same way: flat to 19.5 kHz
   (-0.0001 dB), -0.0136 dB at 20 kHz, and the image of a 20 kHz tone at
-  23.9 kHz, -57.1 dBFS, above the audible band; with that image left out,
+  23.9 kHz, -57.1 dBFS (tone 1 dB below full scale), above the audible
+  band; with that image left out,
   the worst left over is -130.2 dBFS.
 - The resampler's reach, `resample::TAPS`, is 96 frames at every rate (the
   64-tap kernels sit in its middle 64), so it reads 48 frames ahead of the
@@ -99,6 +100,118 @@ it does not. See "Fixed: the 44.1 kHz top octave" below.
   source and an output rate; `SincKernel::taps` says how many are not
   zero; `resample::SHORT_TAPS` (64) is new, the non-zero taps of every
   kernel but the 44.1 kHz output's.
+
+### Fixed: a source at about twice the output's rate or more
+
+- **A fast source drooped and folded into the top of the audible band.**
+  The kernel read a source at twice the output's rate or more on its own,
+  at a cutoff where its taps are few. Measured through the playout (tone
+  1 dB below full scale, read 100 ppm fast and 1,000 ppm slow, least
+  squares at each tone), at 20 kHz and for the worst that folds below
+  20 kHz: 96 to 48 kHz -0.043 dB and -48.1 dBFS; 192 to 48 kHz -1.03 dB
+  and -20.2 dBFS; 88.2 to 44.1 kHz -0.156 dB and -37.2 dBFS; 176.4 to
+  44.1 kHz -1.47 dB and -17.5 dBFS; 96 to 44.1 kHz -0.245 dB and
+  -33.1 dBFS; 192 to 44.1 kHz -1.69 dB and -16.4 dBFS. Capture from a
+  card faster still was worse: 384 to 48 kHz -2.78 dB and -12.3 dBFS, 768
+  to 44.1 kHz -4.51 dB and -8.8 dBFS.
+- `Playout` now halves such a source with Kaiser-windowed halfband
+  filters before the kernel, once for each halving that leaves it at least
+  44.1/48 of the output's rate, so the kernel works near 1:1. Measured the
+  same way, all 36 pairs from 44.1 to 768 kHz in and 44.1 to 192 kHz out
+  (source at least 1.5 times the output) are flat to 20 kHz (0.0000 dB)
+  and the worst that folds below 20 kHz is -116.1 dBFS; tested in the
+  library for every pair, at both drifts. A 44.1 kHz family source on a
+  48 kHz output is halved to 44.1 kHz and read by the 44.1 to 48 kHz
+  kernel, at -0.0136 dB at 20 kHz.
+- Each block halves what it reads from the stream's ring (no filter
+  state), so a jump or a late packet needs nothing new. Streams at the
+  output's rate and a 44.1 kHz stream on a 48 kHz output play exactly what
+  they did; the seven pinned pairs that halve now play the new filter.
+- The look-ahead of a halved source grows: `Playout::reach_ahead` (new)
+  is 141 frames for 96 kHz (1.47 ms, was 48 frames, 0.50 ms), 295 for
+  192 kHz (1.54 ms), 177 for 88.2 kHz (2.01 ms) and 367 for 176.4 kHz
+  (2.08 ms); at a 96 kHz output, 109 for 192 kHz (0.57 ms). The delay to
+  a card grows by as much. Code that added `TAPS / 2` for the look-ahead
+  should call `reach_ahead`.
+- What a halved frame is made from is kept from one block to the next
+  where it is final (every source frame it was made from had come, with
+  none near it missing or still to come), so each block halves only what
+  is new; it is made again until it is final, so late audio filling a gap
+  is always used. Output is bit for bit what halving every block afresh
+  gives (tested with packets lost and coming back out of order). The cost
+  measured (release, 64 channels, one core of an AMD Ryzen AI 5 340, 3.4
+  and 4.9 GHz cores, time per block over the block's period), 768 to
+  44.1 kHz: median 9 to 12%, p99 14 to 15% at 32-frame blocks; 8 to 11%
+  and 11 to 14% at 1,024; 192 to 48 kHz: 3 to 5% and 4 to 6% at 32, 256
+  and 1,024. On a busier machine p99 reached 21% (768 to 44.1 kHz, 32
+  frames). The kernel alone at those rates took 3 to 5%.
+- New, `paradiso`: `FrameSource::newest` (one past the newest frame a
+  source holds), `FrameSource::generation` (a sequence lock's count over
+  changes to audio the source held: odd while one is under way, moved by
+  two for each), both `None` by default, and
+  `FrameSource::read_marks` (the marks of `read_frames_marked` without
+  the audio, by default every frame audio). `RingReader` gives all three,
+  `CaptureReader` the first two; `RingReader::marks` and
+  `RingReader::generation` are new. The ring's generation goes odd before
+  `RingWriter::reset` clears the head, and before a put stores other
+  audio for a frame it held (not for a duplicate of the same audio), and
+  even again once the head is cleared or after the put's last store; an
+  in-order put does not touch it. Kept halved audio is dropped when the
+  generation moves or the newest frame goes back; a block that finds it
+  odd before its reads, or moved after them, keeps nothing and halves
+  afresh, and counts each underrun once. A source without
+  `newest` and `generation` is halved afresh every block, as before, at
+  about three times the cost for 768 to 44.1 kHz in 32-frame blocks.
+- Changed, `paradiso`: a playout writes its buffers once when it is made
+  (`Playout::new`, `Playout::with_max_block`), so that the audio thread
+  does not take a page fault on a buffer's first use. Room is for blocks
+  of up to `MAX_BLOCK_FRAMES` (8,192) frames, so this memory is resident
+  from the start: 4.0 MiB for 64 channels at 48 kHz to 48 kHz, 15.9 MiB
+  for 64 channels at 192 to 44.1 kHz, 17.4 MiB for 32 channels at 384 to
+  44.1 kHz. It is capped at `MAX_TOUCHED_BYTES` (32 MiB): past that, the
+  same share of each buffer is written, from its start, and the rest
+  faults in when first used. Paths over the cap are those to cards under
+  44.1 kHz: the most room a receiver's feed reserves is 100.5 MiB, for
+  32 channels at 384 kHz to an 8 kHz card (the most channels its ring
+  allows at 384 kHz), and 85.9 MiB for 256 channels at 48 to 8 kHz.
+- Fixed in passing: after a jump, a lost run just behind the new read
+  position that only the halfbands read (not the kernel) was counted in
+  `PlayoutStats::gaps` though never played; counting starts where the
+  kernel reads from, as with no halving.
+
+### Fixed: real-time, a playout allocating on large blocks
+
+- **A playout's 16,384-frame reserve was too small for a 4,096-frame
+  block of a 192 kHz stream on a 48 kHz card, or of a 176.4 or 192 kHz
+  stream on a 44.1 kHz card,** so the sound card's thread allocated (three
+  times on the first such block, by test). The reserve is now sized from
+  the largest block at the pair of rates: `Playout::new` covers blocks up
+  to `playout::MAX_BLOCK_FRAMES` (8,192, new), `Playout::with_max_block`
+  (new) any other; capture uses its packet size.
+
+### Fixed: a card bridge's late receives went uncounted
+
+- The card bridge reads each received stream's buffer itself, and never
+  said how far it had read. A packet that arrived after the bridge had
+  already given its frames to the card (as silence) was stored without a
+  word, so a feed's `late` count stayed at 0 while the card heard short
+  runs of silence. Each read now marks what it has read, and
+  `FeedState::Receiving`'s `late` counts those packets as well as the ones
+  too old to store.
+- **A card bridge's receives are read 2 ms after a packet's last frame,
+  at least**, the packet being the card's or, when longer, the feed's
+  own (its description's `ptime`): a 4 ms feed at 48 kHz on PipeWire's
+  card is read 624 frames behind (13 ms) rather than 480, which read
+  every packet 48 frames before it had all come. A feed's kept-late
+  count stays put between a restart of its stream and its next
+  description. The least delay was the card's input lead and two packets,
+  which leaves 1 ms for a 1 ms packet to be late by. On PipeWire's card
+  (a lead of 336 frames) a feed at 44.1 kHz and the default 10 ms was read
+  1.3 ms after its packets' last frames, and short runs of silence were
+  heard; 48 kHz (2 ms) heard none. The least delay is now the input lead,
+  a packet and 2 ms: 473 frames at 44.1 kHz on PipeWire's card (10.7 ms,
+  above the default), 480 at 48 kHz (unchanged), and 288 frames (6 ms) on
+  the Mac's card, whose `--link-offset-ms` is now raised to 6 (was 5).
 
 ### Fixed: the PTP domain a received stream names
 
@@ -335,6 +448,64 @@ it does not. See "Fixed: the 44.1 kHz top octave" below.
   fake card can make itself again on a move, have a program connected,
   and tell news (`FakeCardHandle::remake_on_rerate`, `connect_program`,
   `surveys`, `tell`, `remakes`).
+- `paradiso-card-bridge`: the Linux bridge host, `pipewire::PwCard`
+  (Linux, new feature `pipewire`; `paradiso-cli`'s own `pipewire` turns it
+  on): a `CardHost` whose card exists only in PipeWire, two streams in
+  one node group (its inputs an `Audio/Source` that drives the group,
+  its outputs an `Audio/Sink`), its cycles started by the bridge's
+  real-time thread from the line the bridge publishes, 5 packets a cycle.
+  Under match it offers every rate a stream is sent at, surveys PipeWire
+  on a thread of its own at each move, makes its streams again with
+  `node.force-rate` at a move (which disconnects every program using the
+  card: `pipewire::MATCH_DISCONNECTS` is the start line's words), probes
+  the force (2 s; 5 s to start) and is made again without it when it was
+  not taken, and tells a match lost and regained and a card not driving
+  its graph, and what `force_shared_rate` went ahead over
+  (`CardNews::SharedGraphOverridden`, told as
+  `Told::SharedGraphOverridden`). While the bridge's real-time thread is
+  off the card it starts the cycles itself, so its group is never left
+  without (one side at a time, by a claim neither waits for); a card whose thread does not answer within 5 s is given up and
+  taken down, and `PwCard::new` that gives up leaves nothing in PipeWire.
+  With `test-support`, outside the stability promise, `PwCard::hooks`
+  gives a bench a handle that outlives the card's move into a bridge
+  (`PwCardHooks`: the fallback's cycle count, and `ask_remake`, which
+  makes the card again without a force, with the bridge parked, as after
+  a force not taken).
+  It shows no channel names yet, does not come back after
+  PipeWire restarts, and writes no driver clock. **Not run against
+  PipeWire**: one test that makes nodes is ignored, and
+  `examples/linux_bridge.rs` runs the bridge on it for the bench (see
+  `docs/linux-sound-card.md`).
+- `paradiso-card-bridge`: the survey of PipeWire's graph and the probe of
+  a forced rate moved from `paradiso-cli` into the bridge's new public
+  module `pipewire` (`evaluate`, `SurveyReader`, `judge`, `MatchProbe`,
+  `NotDriving` and their constants), for the host; the reader that talks
+  to PipeWire needs the feature. Nothing changes in what they do.
+- `paradiso-card-bridge`: `CardHost::may_move` (above, not yet released)
+  answers `Poll<Result<(), MatchRefusal>>`: a host
+  whose survey takes a while answers `Pending`, and the bridge asks again
+  on a later pass, applying every rule afresh then (a send started
+  meanwhile refuses the move), so its main thread never waits for a
+  survey. New `CardHost::remake_due` and `CardHost::remake`: a host that
+  must make its card again (a force its server did not take) is made
+  again by the bridge with its real-time thread parked off the card, then
+  going on with its sends and feeds. `MatchRefusal::Failed` (with
+  `MatchRefusal::failed`): a `set_rate` that fails other than by refusing
+  the rate, or a survey that could not be made, is refused in its own
+  words, said `the card could not be moved (...)`;
+  `CardError::Refused` still gives `NotOffered`. `CardNews::NotStarted`
+  and `Told::NotStarted`: the card made with a forced rate did not start
+  within 5 s and was made again without the force. The fake card's
+  survey can take passes (`FakeCardHandle::survey_takes`), its moves can
+  fail (`fail_rates`), a `NotTaken` or `NotStarted` told asks for a
+  remake, made through the bridge, and `remakes_while_running` counts
+  remakes made while its real-time side was in use.
+- `paradiso-card-bridge`: `CardIo::off_card` (default: nothing), called on
+  the real-time thread when the engine stops calling the card for a
+  while: a park, a reattach, the end of its run.
+- `paradiso receive --card` and `send --card`: the graph's rate is
+  cleared on the card's own thread before a stream is made again, so the
+  new stream's first reading is never wiped.
 - `paradiso`: `CaptureSource::for_stream` reads a card into a stream at
   any rate and packet a stream is sent in (`new` stays 48 kHz, 1 ms).
 - `paradiso-audio`: `Input::open_at_rate`, and `choose_input_config` with
@@ -382,6 +553,9 @@ it does not. See "Fixed: the 44.1 kHz top octave" below.
 
 ### Added
 
+- `paradiso`: `RingReader::restarts_settled`, the ring's restart count
+  waiting out a write under way, where `restarts` (which never waits)
+  gives its last answer again; off real-time threads.
 - `paradiso`: `send_session::check_destination(destination, interface)` and
   `send_session::kept_group(group)` are public, for a host that checks a
   destination when it is typed in, before a send is opened (Cielo).

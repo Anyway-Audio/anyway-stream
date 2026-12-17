@@ -22,6 +22,17 @@ test-support = []
 # interface away in paradiso's record of them (tests/rt_no_alloc.rs). Not a
 # stable interface, off by default.
 test-hooks = ["test-support", "paradiso/test-hooks"]
+# On Linux only: the Linux bridge host (`pipewire::PwCard`, `PwIo`,
+# `MATCH_DISCONNECTS`) and the PipeWire survey's reader (`pipewire::read`,
+# `pipewire::judge`). Needs PipeWire 0.3.50 or later (its development
+# files) and libclang to build. The rest of `pipewire` (the survey's
+# rules, the probe) builds without it.
+pipewire = ["dep:pipewire"]
+
+[[example]]
+name = "linux_bridge"
+# PwCard::hooks, for --remake-at and the fallback's count.
+required-features = ["test-support"]
 
 [[test]]
 name = "in_memory"
@@ -40,6 +51,9 @@ paradiso = { path = "../paradiso", version = "=0.1.0-beta.2" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
+# v0_3_49: a buffer's `requested`, which PipeWire's headers give from
+# 0.3.50 (as paradiso-cli's own dependency on it).
+pipewire = { version = "0.10", optional = true, features = ["v0_3_49"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 paradiso-card = { path = "../../macos-driver/card", version = "=0.1.0-alpha.5" }

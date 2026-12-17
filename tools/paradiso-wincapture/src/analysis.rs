@@ -20,7 +20,7 @@
 //!   rising zero crossings of the left channel) times the measured rate.
 //! - **Discontinuities**: WASAPI's `DATA_DISCONTINUITY` flag; device-position
 //!   gaps between packets; breaks of the sine (a pure tone obeys
-//!   x[n] = 2 cos(w) x[n-1] - x[n-2] whatever its amplitude and phase); and
+//!   `x[n] = 2 cos(w) x[n-1] - x[n-2]` whatever its amplitude and phase); and
 //!   breaks of the ramp (every step must be one frame's step, or the once-a-
 //!   period fall). The sine cannot show a splice of whole 48-frame periods;
 //!   the ramp shows any splice of one frame or more shorter than its period.

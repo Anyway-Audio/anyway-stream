@@ -104,6 +104,18 @@ impl Told {
         Told::MatchRegained { rate }
     }
 
+    /// [`Told::SharedGraphOverridden`]: feature `test-support`, outside
+    /// the crate's stability promise.
+    pub fn shared_graph_overridden(programs: Vec<String>, rate: u32) -> Told {
+        Told::SharedGraphOverridden { programs, rate }
+    }
+
+    /// [`Told::NotStarted`]: feature `test-support`, outside the crate's
+    /// stability promise.
+    pub fn not_started(rate: u32) -> Told {
+        Told::NotStarted { rate }
+    }
+
     /// [`Told::MatchRefused`]: feature `test-support`,
     /// outside the crate's stability promise.
     pub fn match_refused(

@@ -5,159 +5,22 @@
 //! `--rate-mismatch match` on the PipeWire cards (`receive --card`, `send
 //! --card`; resampler-design §5): what is decided at start, the probe of
 //! the forced rate and what follows it ([`Watch`]), and whether the card
-//! drives PipeWire's graph ([`NotDriving`]). Pure: no PipeWire here, so
-//! built and tested everywhere.
+//! drives PipeWire's graph
+//! ([`paradiso_card_bridge::pipewire::NotDriving`]). Pure: no PipeWire
+//! here, so built and tested everywhere.
 
 use paradiso_card_bridge::{MatchRefusal, RateMismatch};
 
 use crate::card_report::refusal_words;
-
-/// How long the graph has to move to a forced rate before the force is
-/// taken as not taken (§5.4).
-pub const MATCH_PROBE_NS: i64 = 2_000_000_000;
-
-/// Consecutive cycle starts, while streaming, on which the card did not
-/// drive PipeWire's graph before that is said (§5.5).
-#[cfg_attr(not(all(target_os = "linux", feature = "pipewire")), allow(dead_code))]
-pub const NOT_DRIVING_RUN: u32 = 50;
-
-/// How long a node made with the force has to start streaming before the
-/// force is taken as not taken (PM ruling on review I3): a forced node
-/// that has not run must not move the graph later, with no survey.
-pub const START_DEADLINE_NS: i64 = 5_000_000_000;
-
-/// What the probe of a forced rate saw.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ProbeEvent {
-    /// The graph runs at the stream's rate.
-    Matched,
-    /// The node did not stream within [`START_DEADLINE_NS`] of its
-    /// creation: the force is taken as not taken.
-    NotStarted,
-    /// The graph did not move within [`MATCH_PROBE_NS`]: it runs at
-    /// `graph` Hz.
-    NotTaken { graph: u32 },
-    /// After a match, the graph moved to `graph` Hz.
-    Lost { graph: u32 },
-    /// After a loss, the graph is back at the stream's rate.
-    Regained,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ProbeState {
-    /// Forced; waiting for the graph, since its first reading.
-    Probing {
-        since: Option<i64>,
-    },
-    Matched,
-    Lost,
-    /// Not forced (the force was not taken, and the node made again
-    /// without it): nothing more to see.
-    Unforced,
-}
-
-/// The probe of a card made with `node.force-rate` (§5.4) and the match
-/// that follows (§5.3), fed the graph's rate as the card reads it.
-#[derive(Clone, Debug)]
-pub struct MatchProbe {
-    rate: u32,
-    /// When the forced node was made, in local ns.
-    made: i64,
-    state: ProbeState,
-}
-
-impl MatchProbe {
-    /// A probe for a card forced to `rate`, made at local time `made`.
-    pub fn new(rate: u32, made: i64) -> MatchProbe {
-        MatchProbe {
-            rate,
-            made,
-            state: ProbeState::Probing { since: None },
-        }
-    }
-
-    /// The graph's rate at local time `now` (0: not known yet): what
-    /// changed, if anything. The probe's 2 s count from the first reading
-    /// (the node streaming and cycling).
-    pub fn see(&mut self, now: i64, graph: u32) -> Option<ProbeEvent> {
-        if graph == 0 {
-            // Not streamed yet: past the deadline, the force goes.
-            let waiting = self.state == ProbeState::Probing { since: None };
-            if waiting && now - self.made >= START_DEADLINE_NS {
-                self.state = ProbeState::Unforced;
-                return Some(ProbeEvent::NotStarted);
-            }
-            return None;
-        }
-        let at_rate = graph == self.rate;
-        match self.state {
-            ProbeState::Probing { since } => {
-                let since = since.unwrap_or(now);
-                if at_rate {
-                    self.state = ProbeState::Matched;
-                    Some(ProbeEvent::Matched)
-                } else if now - since >= MATCH_PROBE_NS {
-                    self.state = ProbeState::Unforced;
-                    Some(ProbeEvent::NotTaken { graph })
-                } else {
-                    self.state = ProbeState::Probing { since: Some(since) };
-                    None
-                }
-            }
-            ProbeState::Matched if !at_rate => {
-                self.state = ProbeState::Lost;
-                Some(ProbeEvent::Lost { graph })
-            }
-            ProbeState::Lost if at_rate => {
-                self.state = ProbeState::Matched;
-                Some(ProbeEvent::Regained)
-            }
-            _ => None,
-        }
-    }
-
-    /// Whether the graph runs at the stream's rate by the force now.
-    pub fn matched(&self) -> bool {
-        self.state == ProbeState::Matched
-    }
-
-    /// Whether a match was had and is lost now.
-    pub fn lost(&self) -> bool {
-        self.state == ProbeState::Lost
-    }
-}
-
-/// Counts cycle starts on which the card was streaming and did not drive
-/// PipeWire's graph (§5.5).
-#[cfg_attr(not(all(target_os = "linux", feature = "pipewire")), allow(dead_code))]
-#[derive(Clone, Copy, Debug, Default)]
-pub struct NotDriving {
-    run: u32,
-}
-
-#[cfg_attr(not(all(target_os = "linux", feature = "pipewire")), allow(dead_code))]
-impl NotDriving {
-    /// A cycle start: `streaming`, and whether the card drives the graph
-    /// (`pw_stream_is_driving`). True once, when the run reaches
-    /// [`NOT_DRIVING_RUN`]; a cycle that drives restarts the run. A cycle
-    /// while not streaming changes nothing.
-    pub fn cycle(&mut self, streaming: bool, driving: bool) -> bool {
-        if !streaming {
-            return false;
-        }
-        if driving {
-            self.run = 0;
-            return false;
-        }
-        self.run = self.run.saturating_add(1);
-        self.run == NOT_DRIVING_RUN
-    }
-
-    /// Whether the card is not driving now (the run reached its length).
-    pub fn now(&self) -> bool {
-        self.run >= NOT_DRIVING_RUN
-    }
-}
+// The probe and the not-driving count live in the bridge's crate, which
+// the Linux bridge host shares with these commands.
+#[cfg(any(test, all(target_os = "linux", feature = "pipewire")))]
+pub use paradiso_card_bridge::pipewire::NotDriving;
+#[cfg(test)]
+pub use paradiso_card_bridge::pipewire::NOT_DRIVING_RUN;
+pub use paradiso_card_bridge::pipewire::{
+    MatchProbe, ProbeEvent, MATCH_PROBE_NS, START_DEADLINE_NS,
+};
 
 /// What the command is to do after a reading.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -323,29 +186,12 @@ pub fn start_plan(
     }
 }
 
-/// How long the survey waits for PipeWire's answers.
-#[cfg(all(target_os = "linux", feature = "pipewire"))]
-const SURVEY_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
-
 /// What PipeWire's survey (§5.2) says of moving its graph: this
 /// process's nodes left out, by its pid. Settings that cannot be read
-/// fail closed ([`crate::survey::Survey::readable`]). Linux with the
-/// `pipewire` feature; elsewhere there is nothing to survey.
+/// fail closed. Linux with the `pipewire` feature; elsewhere there is
+/// nothing to survey ([`paradiso_card_bridge::pipewire::judge`]).
 pub fn judge(force_shared: bool) -> Result<Result<Vec<String>, MatchRefusal>, String> {
-    #[cfg(all(target_os = "linux", feature = "pipewire"))]
-    {
-        let survey = crate::survey::read(SURVEY_WAIT)?;
-        survey.readable()?;
-        let own = crate::survey::Own {
-            pid: std::process::id(),
-        };
-        Ok(crate::survey::evaluate(&survey, &own, force_shared))
-    }
-    #[cfg(not(all(target_os = "linux", feature = "pipewire")))]
-    {
-        let _ = force_shared;
-        Err("this build has no PipeWire".into())
-    }
+    paradiso_card_bridge::pipewire::judge(force_shared)
 }
 
 /// One status tick of a card under [`Watch`]: says what changed, makes

@@ -392,6 +392,16 @@ pub enum MatchRefusal {
         /// The rate the server's graph stayed at, in Hz.
         graph: u32,
     },
+    /// The card could not be moved, in its (or its sound server's) words:
+    /// [`CardHost::set_rate`](crate::CardHost::set_rate) failed other than
+    /// by refusing the rate (a node that could not be made again, say),
+    /// or the survey of its sound server could not be made
+    /// ([`CardHost::may_move`](crate::CardHost::may_move)).
+    #[non_exhaustive]
+    Failed {
+        /// What went wrong.
+        words: String,
+    },
 }
 
 /// The refusals a host's sound server gives, for a host (or a command)
@@ -407,6 +417,13 @@ impl MatchRefusal {
     /// `rate` Hz.
     pub fn forced_by_user(rate: u32) -> MatchRefusal {
         MatchRefusal::ForcedByUser { rate }
+    }
+
+    /// [`MatchRefusal::Failed`]: the card could not be moved, for `words`.
+    pub fn failed(words: impl Into<String>) -> MatchRefusal {
+        MatchRefusal::Failed {
+            words: words.into(),
+        }
     }
 
     /// [`MatchRefusal::NotTaken`]: the server's graph stayed at `graph`

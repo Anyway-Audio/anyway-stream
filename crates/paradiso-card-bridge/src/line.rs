@@ -113,6 +113,15 @@ pub trait CardIo {
     fn tick(&self, now_local_ns: u64) {
         let _ = now_local_ns;
     }
+    /// The engine stops calling the card for a while from now: it is
+    /// parked (a remake), attaching the card again, or at the end of its
+    /// run (a move, a stop). It is back on the card at its next
+    /// [`CardIo::tick`] (after a reattach, the reattach's own calls come
+    /// first). A card
+    /// that runs its own graph when no tick comes (see the trait's notes)
+    /// may take this as the word to, rather than wait to see ticks
+    /// missed. Called on the real-time thread. By default it does nothing.
+    fn off_card(&self) {}
     /// The card's frame count at local time `local_ns`, on the card's
     /// latest line.
     fn frame_at(&self, local_ns: i64) -> f64;
@@ -444,9 +453,49 @@ pub(crate) struct InputFeed {
     pub(crate) media: MediaClock,
     /// How far behind the media clock the stream is read, in frames.
     pub(crate) delay_frames: u32,
+    /// The stream's restarts when the feed was made
+    /// ([`RingReader::restarts`]): after another, the feed is read at the
+    /// old stream's positions until it is made again, and those reads are
+    /// not said ([`RingReader::mark_played`]), so that the new stream's
+    /// packets are not counted late against them.
+    restarts: u64,
+    /// Frames in each of the stream's packets (its description's
+    /// `ptime`), 0 when not known: a packet longer than the card's moves
+    /// the least delay back by the difference ([`assemble_inputs`]).
+    pub(crate) packet_frames: u32,
 }
 
 impl InputFeed {
+    /// A feed of `map`, read from `reader` by `media` and `delay_frames`.
+    /// Off the real-time thread (the map is allocated by the caller).
+    pub(crate) fn new(
+        map: Box<[u16]>,
+        mut reader: RingReader,
+        media: MediaClock,
+        delay_frames: u32,
+    ) -> InputFeed {
+        // Waited for, not taken from the reader's last answer: a reader
+        // just cloned may hold an old count (0 from a fresh session's), and
+        // `restarts` gives that again while the writer is writing, which
+        // would leave a feed comparing against a count the ring has
+        // already passed and never saying how far it read.
+        let restarts = reader.restarts_settled().0;
+        InputFeed {
+            map,
+            reader,
+            media,
+            delay_frames,
+            restarts,
+            packet_frames: 0,
+        }
+    }
+
+    /// The same feed, its stream sent in packets of `frames` frames.
+    pub(crate) fn with_packet_frames(mut self, frames: u32) -> InputFeed {
+        self.packet_frames = frames;
+        self
+    }
+
     /// A feed whose `channels` stream channels land on the card's inputs
     /// from `first_channel` (from 0) on, in order. Off the real-time thread:
     /// it allocates the map. An input past what a map entry can name is
@@ -465,12 +514,7 @@ impl InputFeed {
                 _ => NO_INPUT - 1,
             })
             .collect();
-        InputFeed {
-            map,
-            reader,
-            media,
-            delay_frames,
-        }
+        InputFeed::new(map, reader, media, delay_frames)
     }
 
     /// Whether every input it names is on a card of `card_inputs` inputs.
@@ -511,7 +555,10 @@ impl InputFeed {
 /// frames [`first`, `first + frames`): for each feed, the stream's samples
 /// whose RTP timestamp is `media.timestamp(line.media_frame(f)) - delay`,
 /// where `delay` is the feed's `delay_frames` but never less than
-/// `least_delay` (the card's least delay, from its input lead).
+/// `least_delay` (the card's least delay, from its input lead), moved
+/// back by however much the feed's packets are longer than the card's
+/// (`card_packet` frames), so that a feed in longer packets keeps the same
+/// room after a packet's last frame.
 ///
 /// Each stream channel lands on the input its feed's map names; a channel
 /// mapped to [`NO_INPUT`] is not heard. Silence while the line is settling.
@@ -532,6 +579,7 @@ pub(crate) fn assemble_inputs(
     block: &mut [f32],
     scratch: &mut [f32],
     least_delay: u32,
+    card_packet: u32,
 ) -> usize {
     if card_inputs == 0 {
         return 0;
@@ -557,7 +605,21 @@ pub(crate) fn assemble_inputs(
         let start = feed
             .media
             .timestamp(media_first)
-            .wrapping_sub(feed.delay_frames.max(least_delay));
+            .wrapping_sub(feed.delay_frames.max(feed_least_delay(
+                least_delay,
+                card_packet,
+                feed.packet_frames,
+            )));
+        // Said before the frames are read, as a playout says it: a packet
+        // stored behind this, its frames already gone to the card as
+        // silence, is then counted late (`ReceiveCounts::late`) instead of
+        // being kept without a word. Lock-free (a compare-exchange that
+        // retries only if another reader marks at the same moment; a
+        // feed's ring has one), allocating nothing. Not after the stream
+        // restarted: these are the old stream's positions.
+        if feed.reader.restarts().0 == feed.restarts {
+            feed.reader.mark_played(start.wrapping_add(frames as u32));
+        }
         let mut done = 0;
         while done < frames {
             let n = piece.min(frames - done);
@@ -581,6 +643,15 @@ pub(crate) fn assemble_inputs(
         }
     }
     skipped
+}
+
+/// The least delay a feed sent in packets of `feed_packet` frames is read
+/// at, on a card whose least delay is `least_delay` for its own packets of
+/// `card_packet` frames: later by the difference when the feed's packets
+/// are longer, so that both leave the card's room after a packet's last
+/// frame; the card's own otherwise (a feed's packet not known, 0, too).
+pub(crate) fn feed_least_delay(least_delay: u32, card_packet: u32, feed_packet: u32) -> u32 {
+    least_delay.saturating_add(feed_packet.saturating_sub(card_packet))
 }
 
 /// Frames of the card's output an [`OutputHistory`] holds: 200 ms at
@@ -1210,6 +1281,7 @@ mod tests {
             &mut block,
             &mut scratch,
             0,
+            48,
         );
         assert_eq!(skipped, 0);
         for (i, frame) in block.as_chunks::<6>().0.iter().enumerate() {
@@ -1241,6 +1313,7 @@ mod tests {
             &mut block,
             &mut scratch,
             0,
+            48,
         );
         assert!(block.iter().all(|&s| s == 0.0));
         // Locked, but the ring holds nothing for these frames.
@@ -1254,6 +1327,7 @@ mod tests {
             &mut block,
             &mut scratch,
             0,
+            48,
         );
         assert!(block.iter().all(|&s| s == 0.0));
         // And it is heard once locked where the ring holds it.
@@ -1266,6 +1340,7 @@ mod tests {
             &mut block,
             &mut scratch,
             0,
+            48,
         );
         assert_eq!(block[0], value(0, 1_000, 0));
     }
@@ -1288,6 +1363,7 @@ mod tests {
             &mut block,
             &mut scratch,
             0,
+            48,
         );
         assert_eq!(skipped, 2);
         assert!(block.iter().all(|&s| s == 0.0));
@@ -1404,5 +1480,231 @@ mod tests {
         let mut small = OutputHistory::new(2);
         small.push(0, 4, &outputs(0, 10, 4));
         assert_eq!(small.take(0, 10, 0, 2, &mut out[..20]), 0);
+    }
+
+    /// A feed read as the engine reads it (each 1 ms pass writes the card
+    /// up to its input lead ahead, a feed's frames taken its delay behind
+    /// the card's), against packets that arrive a packet after their first
+    /// frame plus `late` frames (the sender's wake, the trip, the two
+    /// clocks' difference). Gives the card frames written as silence, and
+    /// whether every read said how far it had read (so a packet stored
+    /// after it is counted late). The feed's packets are `feed_packet`
+    /// frames (0: the card's, not said to the feed). Media and card frames
+    /// are one here.
+    fn feed_read_by_passes(
+        rate: u32,
+        input_lead: u32,
+        feed_packet: u32,
+        late: u64,
+    ) -> (Vec<u64>, bool) {
+        feed_read_by_passes_told(rate, input_lead, feed_packet, true, late)
+    }
+
+    /// [`feed_read_by_passes`], the feed told its packet length or not
+    /// (`told`).
+    fn feed_read_by_passes_told(
+        rate: u32,
+        input_lead: u32,
+        feed_packet: u32,
+        told: bool,
+        late: u64,
+    ) -> (Vec<u64>, bool) {
+        let feed_packet_told = if told { feed_packet } else { 0 };
+        let format = crate::rules::CardFormat::new(rate, 1000).unwrap();
+        let card_packet = format.packet_frames();
+        let packet = u64::from(if feed_packet == 0 {
+            card_packet
+        } else {
+            feed_packet
+        });
+        let feed_least = feed_least_delay(
+            crate::rt::least_delay(input_lead, format),
+            card_packet,
+            feed_packet_told,
+        );
+        // The default delay: 10 ms.
+        let delay = format.frames_in_ms(10.0);
+        let (mut writer, reader) = ring(2, 8192);
+        let media = MediaClock {
+            sample_rate: rate,
+            offset: 0,
+        };
+        let mut feeds =
+            [InputFeed::span(0, 2, reader, media, delay).with_packet_frames(feed_packet_told)];
+        let line = locked(0);
+        let mut block = vec![0.0f32; 960 * 2];
+        let mut scratch = vec![0.0f32; 960 * 2];
+        let pass = f64::from(rate) / 1000.0;
+        let mut arrived = 0u64;
+        let mut next_in: Option<u64> = None;
+        let mut silent = Vec::new();
+        let mut marked = true;
+        for k in 0..1000 {
+            // An odd phase, so the passes fall all over the packets.
+            let now = 20_000.0 + 0.37 * pass + k as f64 * pass;
+            // Every packet arrived by now, in order.
+            while (arrived + 1) * packet + late <= now as u64 {
+                let from = arrived * packet;
+                let samples: Vec<f32> = (from..from + packet)
+                    .flat_map(|ts| [value(0, ts as u32, 0), value(0, ts as u32, 1)])
+                    .collect();
+                writer.put(from as u32, &samples);
+                arrived += 1;
+            }
+            let present = now as u64;
+            let to = present + u64::from(input_lead);
+            let from = next_in.unwrap_or(to);
+            if from < to {
+                let n = (to - from) as usize;
+                let out = &mut block[..n * 2];
+                let least = crate::rt::least_delay(input_lead, format);
+                assemble_inputs(
+                    &line,
+                    &mut feeds,
+                    2,
+                    from,
+                    n,
+                    out,
+                    &mut scratch,
+                    least,
+                    card_packet,
+                );
+                for (i, frame) in out.as_chunks::<2>().0.iter().enumerate() {
+                    if frame[0] == 0.0 {
+                        silent.push(from + i as u64);
+                    }
+                }
+                let read_to = (to - u64::from(delay.max(feed_least))) as u32;
+                marked &= writer.played() == Some(read_to);
+            }
+            next_in = Some(to);
+        }
+        (silent, marked)
+    }
+
+    /// The bridge reads a feed's ring itself, not through a playout, so it
+    /// says itself how far it has read: a packet stored behind that, whose
+    /// frames went to the card as silence, is then counted late
+    /// (`ReceiveCounts::late`) rather than kept without a word, which is
+    /// how the bench's silent frames went unseen.
+    #[test]
+    fn each_read_of_a_feed_says_how_far_it_has_read() {
+        for rate in [44_100, 48_000] {
+            let (_, marked) = feed_read_by_passes(rate, 336, 0, 0);
+            assert!(marked, "{rate} Hz: a read did not say how far it read");
+        }
+    }
+
+    /// The bench's silent runs: on a card of PipeWire's input lead (a cycle
+    /// of 5 packets and two more, 336 frames) at 44.1 kHz, a feed at the
+    /// default 10 ms (441 frames) was read 105 frames behind the card's
+    /// present, so a packet's last frame had 57 frames (1.3 ms) to be late
+    /// by; a packet 1.5 ms late was read before it came, its frames silent.
+    /// At 48 kHz the same delay left 2 ms, and the same lateness was
+    /// heard. The least delay now leaves 2 ms after a packet of the card's
+    /// packet time, at every rate.
+    #[test]
+    fn a_packet_late_by_1_5_ms_is_heard_at_44_1_khz_as_at_48_khz() {
+        for rate in [44_100, 48_000] {
+            let late = u64::from(rate) * 15 / 10_000;
+            let (silent, _) = feed_read_by_passes(rate, 336, 0, late);
+            assert!(
+                silent.is_empty(),
+                "{rate} Hz: {} card frames silent, first {:?}",
+                silent.len(),
+                silent.first()
+            );
+            // The control: the model does make silence of a packet later
+            // than the room (3 ms, past the 2 ms after the packet).
+            let late = u64::from(rate) * 3 / 1_000;
+            let (silent, _) = feed_read_by_passes(rate, 336, 0, late);
+            assert!(
+                !silent.is_empty(),
+                "{rate} Hz: a packet 3 ms late was heard"
+            );
+        }
+    }
+
+    /// After the stream restarts, the feed (still read by the old stream's
+    /// media clock until it is made again) says nothing of how far it read,
+    /// so that the new stream's packets are not counted late against the
+    /// old stream's positions; a feed made after the restart says again.
+    #[test]
+    fn a_feed_says_nothing_of_its_reads_after_the_stream_restarted() {
+        let (mut writer, reader) = ring(2, 4096);
+        writer.put(0, &[0.5; 2 * 480]);
+        let media = MediaClock {
+            sample_rate: 48_000,
+            offset: 0,
+        };
+        let mut feeds = [InputFeed::span(0, 2, reader.clone(), media, 480)];
+        let mut block = vec![0.0f32; 48 * 2];
+        let mut scratch = vec![0.0f32; 48 * 2];
+        let line = locked(0);
+        let mut read = |feeds: &mut [InputFeed], first: u64| {
+            assemble_inputs(&line, feeds, 2, first, 48, &mut block, &mut scratch, 0, 48);
+        };
+        read(&mut feeds, 480);
+        assert_eq!(writer.played(), Some(48));
+        writer.note_restart();
+        writer.reset();
+        read(&mut feeds, 528);
+        assert_eq!(writer.played(), None);
+        let mut feeds = [InputFeed::span(0, 2, reader, media, 480)];
+        read(&mut feeds, 576);
+        assert_eq!(writer.played(), Some(144));
+    }
+
+    /// A feed sent in packets longer than the card's (4 ms, 192 frames at
+    /// 48 kHz) was read at the card's least delay, which counts the card's
+    /// own packet: on PipeWire's card at the default 10 ms that left 480 -
+    /// 336 - 192 = -48 frames after a packet's last frame, so every packet
+    /// was read before it had all come. The least delay is moved back by
+    /// the difference (480 + 144 = 624 frames), so a 4 ms feed packet 1.5 ms
+    /// late is heard, on PipeWire's card's lead and on the Mac's, at 48
+    /// and 44.1 kHz; and the control: 5 ms late, past the room, is not.
+    #[test]
+    fn a_feed_in_packets_longer_than_the_cards_keeps_the_room() {
+        assert_eq!(feed_least_delay(480, 48, 192), 624);
+        assert_eq!(feed_least_delay(480, 48, 48), 480);
+        assert_eq!(feed_least_delay(480, 48, 12), 480);
+        assert_eq!(feed_least_delay(480, 48, 0), 480);
+        // PipeWire's card's lead, and the Mac card's (its default, 3 ms:
+        // `paradiso_card::DEFAULT_INPUT_LEAD`, a macOS-only crate here).
+        for lead in [336, 144] {
+            for rate in [44_100, 48_000] {
+                // 4 ms at the rate, as AES67 counts it (192 frames at
+                // 44.1 kHz too).
+                let packet = 192;
+                let late = u64::from(rate) * 15 / 10_000;
+                let (silent, marked) = feed_read_by_passes(rate, lead, packet, late);
+                assert!(
+                    silent.is_empty(),
+                    "lead {lead}, {rate} Hz: {} card frames silent, first {:?}",
+                    silent.len(),
+                    silent.first()
+                );
+                assert!(marked, "lead {lead}, {rate} Hz: a read was not said");
+                // Past the room in every case (the Mac's lead leaves 3 ms
+                // at 48 kHz, its default delay of 10 ms binding).
+                let late = u64::from(rate) * 5 / 1_000;
+                let (silent, _) = feed_read_by_passes(rate, lead, packet, late);
+                assert!(
+                    !silent.is_empty(),
+                    "lead {lead}, {rate} Hz: 5 ms late heard"
+                );
+            }
+        }
+    }
+
+    /// Without the feed's packet length (the old rule, or a feed not told
+    /// it), the same 4 ms feed on PipeWire's card at 48 kHz is silent even
+    /// with its packets on time: the floor's side of the test above.
+    #[test]
+    fn a_feed_in_longer_packets_read_at_the_cards_least_delay_is_silent() {
+        let (silent, _) = feed_read_by_passes_told(48_000, 336, 192, false, 0);
+        assert!(!silent.is_empty());
+        let (silent, _) = feed_read_by_passes_told(48_000, 336, 192, true, 0);
+        assert!(silent.is_empty());
     }
 }

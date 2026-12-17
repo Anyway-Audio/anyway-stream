@@ -681,8 +681,6 @@ mod pw {
             let stream = self.made.recv().map_err(|_| gone())??;
             self.stream = stream as *mut pw::sys::pw_stream;
             self.driving.set(NotDriving::default());
-            // The old stream's last reading is not the new one's.
-            self.graph_rate.store(0, Ordering::Relaxed);
             Ok(())
         }
 
@@ -1030,6 +1028,10 @@ mod pw {
         });
         let mut force = force;
         loop {
+            // The last stream's reading is not the new one's.
+            // Cleared here, on the node's thread, before the new stream is
+            // made, so that its first reading is never wiped.
+            graph_rate.store(0, Ordering::Relaxed);
             make(
                 name,
                 channels,
@@ -1091,7 +1093,10 @@ mod pw {
         // (resampler-design §5.1): the explicit rate, never 0, set only
         // at creation.
         if let Some(force) = force {
-            props.insert(crate::survey::FORCE_RATE, force.to_string());
+            props.insert(
+                paradiso_card_bridge::pipewire::FORCE_RATE,
+                force.to_string(),
+            );
         }
         let stream = pw::stream::StreamBox::new(core, "paradiso", props)?;
 

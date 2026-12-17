@@ -119,6 +119,9 @@ pub(crate) trait Session {
     /// Whether it is timed by the PTP service (else by its own packets).
     fn timing_is_ptp(&self) -> bool;
     fn stats(&self) -> ReceiverStats;
+    /// Packets kept but stored after their frames had been read (as
+    /// silence): `ReceiveCounts::late`.
+    fn late_kept(&self) -> u64;
     /// When its latest packet came (local nanoseconds), if one has.
     fn last_packet_ns(&self) -> Option<i64>;
     /// Its receiving thread has ended.
@@ -417,6 +420,26 @@ pub enum Told {
         by: Option<String>,
         /// The graph's rate, in Hz.
         graph: u32,
+    },
+    /// The card made with its new rate forced did not start within the
+    /// host's deadline ([`CardNews::NotStarted`](crate::CardNews::NotStarted)),
+    /// so the force was taken as not taken: the card, at `rate` Hz, was
+    /// made again without forcing the graph (a short gap).
+    #[non_exhaustive]
+    NotStarted {
+        /// The card's rate, in Hz.
+        rate: u32,
+    },
+    /// The card moved to `rate` Hz although other programs were using its
+    /// sound server, as the host was told to
+    /// ([`CardNews::SharedGraphOverridden`](crate::CardNews::SharedGraphOverridden)):
+    /// `programs` names what was running.
+    #[non_exhaustive]
+    SharedGraphOverridden {
+        /// What was running, in the host's words.
+        programs: Vec<String>,
+        /// The card's rate, in Hz.
+        rate: u32,
     },
     /// The card's sound server moved its graph off the card's rate
     /// ([`CardNews::MatchLost`](crate::CardNews::MatchLost)), to `graph`
@@ -1433,6 +1456,17 @@ impl<N: Network> Main<N> {
         self.rerate.as_ref().map(|ask| ask.rate)
     }
 
+    /// The card's sound server has not answered yet whether the move
+    /// asked ([`Main::rerate_asked`]) may be made
+    /// ([`CardHost::may_move`](crate::CardHost::may_move) was pending):
+    /// nothing is moved, refused or fixed, and the feed is looked after
+    /// afresh on the next pass, which asks again if it still should (no
+    /// send started meanwhile, the feed still there and its stream still
+    /// at that rate).
+    pub(crate) fn rerate_later(&mut self) {
+        self.rerate = None;
+    }
+
     /// Tests only: a move to `rate` asked, for feed 0 in slot 0 (whose
     /// stream is `stream`), as [`Main::look_after`] asks one.
     #[cfg(test)]
@@ -1541,6 +1575,11 @@ impl<N: Network> Main<N> {
             },
             CardNews::MatchLost { graph } => Told::MatchLost { graph, card },
             CardNews::MatchRegained => Told::MatchRegained { rate: card },
+            CardNews::NotStarted => Told::NotStarted { rate: card },
+            CardNews::SharedGraphOverridden { programs } => Told::SharedGraphOverridden {
+                programs,
+                rate: card,
+            },
             CardNews::NotDriving => {
                 self.not_driving += 1;
                 Told::NotDriving
@@ -1775,7 +1814,14 @@ impl<N: Network> Main<N> {
                 as_clock,
             });
         }
-        let feed = (!as_clock).then(|| session.feed(&receive.map));
+        // The feed is told its packets' length, so that a stream sent in
+        // longer packets than the card's is read later by the difference
+        // (`line::feed_least_delay`).
+        let feed = (!as_clock).then(|| {
+            session
+                .feed(&receive.map)
+                .with_packet_frames(stream.frames_per_packet)
+        });
         receive.running = Some(Running {
             session,
             stream: stream.clone(),
@@ -1850,7 +1896,10 @@ impl<N: Network> Main<N> {
                 && clock.clock().is_some()
                 && self.clock == CardClock::Waiting
             {
-                let feed = running.session.feed(&self.receives[slot].map);
+                let feed = running
+                    .session
+                    .feed(&self.receives[slot].map)
+                    .with_packet_frames(running.stream.frames_per_packet);
                 self.tell(ToEngine::Clock(Clock::Source(clock)));
                 self.tell(ToEngine::Feed { slot, feed });
                 self.clock = CardClock::Stream;
@@ -1928,6 +1977,9 @@ mod tests {
         fn stats(&self) -> ReceiverStats {
             ReceiverStats::default()
         }
+        fn late_kept(&self) -> u64 {
+            0
+        }
         fn last_packet_ns(&self) -> Option<i64> {
             self.state.borrow().last_packet_ns
         }
@@ -1944,15 +1996,15 @@ mod tests {
             self.clock.clone()
         }
         fn feed(&self, map: &[u16]) -> InputFeed {
-            InputFeed {
-                map: map.into(),
-                reader: ring(map.len(), 4_800).1,
-                media: MediaClock {
+            InputFeed::new(
+                map.into(),
+                ring(map.len(), 4_800).1,
+                MediaClock {
                     sample_rate: 48_000,
                     offset: 0,
                 },
-                delay_frames: 480,
-            }
+                480,
+            )
         }
     }
 
@@ -2508,13 +2560,18 @@ mod tests {
         assert_eq!(b.main.receives[0].silence, Silence::NotFound);
         // Named by the host, found or not.
         assert_eq!(b.main.receives[0].name, "the host's A");
-        let a = stream("A", 2, 1, RefClock::PtpTraceable);
+        let mut a = stream("A", 2, 1, RefClock::PtpTraceable);
+        // Sent in 4 ms packets: the feed is told (its least delay follows).
+        a.frames_per_packet = 192;
         b.main.describe_feed(id, Some(a.clone())).unwrap();
         b.pass(T0 + 3 * S);
         assert_eq!(b.main.net.starts, [("A".to_string(), true)]);
         let commands: Vec<_> = std::iter::from_fn(|| b.commands.try_recv().ok()).collect();
         match &commands[..] {
-            [ToEngine::Feed { slot: 0, feed }] => assert_eq!(*feed.map, [5, NO_INPUT]),
+            [ToEngine::Feed { slot: 0, feed }] => {
+                assert_eq!(*feed.map, [5, NO_INPUT]);
+                assert_eq!(feed.packet_frames, 192);
+            }
             _ => panic!("its feed, in slot 0"),
         }
         assert!(matches!(

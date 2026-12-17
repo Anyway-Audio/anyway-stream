@@ -23,7 +23,7 @@ use std::sync::Arc;
 
 use crate::delivery::{Accountant, DeliveryLog, FrameState};
 use crate::receive_session::{NETWORK_ALLOWANCE_MS, STREAM_ALLOWANCE_MS};
-use crate::resample::{SincKernel, TAPS};
+use crate::resample::{Halfband, SincKernel, TAPS};
 
 /// Audio that can be read by frame number: a received stream by RTP
 /// timestamp, or captured audio by the sound card's frame count.
@@ -76,6 +76,59 @@ pub trait FrameSource {
     fn arrived_late_frames(&mut self) -> u64 {
         0
     }
+
+    /// [`FrameSource::read_frames_marked`] without the audio. A playout
+    /// asks it only of a source that says [`FrameSource::newest`], for
+    /// frames it has read before. By default every frame is audio, as
+    /// `read_frames_marked` says by default: a source that marks frames
+    /// otherwise, and says `newest`, must give this too.
+    fn read_marks(&mut self, _position: u32, marks: &mut [FrameState]) {
+        marks.fill(FrameState::Audio);
+    }
+
+    /// One past the newest frame the source holds, if it can tell. Saying
+    /// it promises that a frame before it which
+    /// [`FrameSource::read_frames_marked`] marks as audio keeps that audio,
+    /// and one [`FrameSource::lost_frames`] does not mark lost holds audio
+    /// for good, until it is older than the source keeps, or
+    /// [`FrameSource::generation`] moves. A playout that halves a fast
+    /// source keeps what it halved from such frames for the next block,
+    /// rather than halving them again, only from a source that gives both.
+    /// By default `None`: every block halves all it reads, which at
+    /// 768 kHz to 44.1 kHz with 32-frame blocks costs about three times
+    /// the work.
+    fn newest(&mut self) -> Option<u32> {
+        None
+    }
+
+    /// A sequence lock's count over changes to audio the source held (it
+    /// forgot what it held, or a frame it held was given other audio):
+    /// odd from before a change can be read until it is complete, then
+    /// even and different. By default `None`, as for
+    /// [`FrameSource::newest`]: no halved audio is kept.
+    fn generation(&mut self) -> Option<u64> {
+        None
+    }
+}
+
+/// The most memory a playout writes once when made ([`Playout::new`]):
+/// past it, the same share of each buffer, from its start, is written,
+/// and the rest is left to fault in when first used.
+pub const MAX_TOUCHED_BYTES: usize = 32 << 20;
+
+/// Writes the first `share` of an empty Vec's room once now, so that a
+/// real-time thread filling it later does not take the first touch of
+/// each page (a fault) instead.
+fn touch<T: Clone>(vec: &mut Vec<T>, share: f64, value: T) {
+    let frames = (vec.capacity() as f64 * share) as usize;
+    vec.resize(frames, value);
+    std::hint::black_box(&mut *vec);
+    vec.clear();
+}
+
+/// The bytes a Vec has room for.
+fn room<T>(vec: &Vec<T>) -> usize {
+    vec.capacity() * std::mem::size_of::<T>()
 }
 
 /// Scales `samples` (interleaved) so the audio ramps down to nothing over
@@ -134,8 +187,11 @@ const RESYNC_S: f64 = 0.05;
 const STEP_S: f64 = 0.002;
 const STEP_BLOCKS: u32 = 3;
 
-/// Source frames of working space set aside up front.
+/// Source frames of working space set aside up front, at the least.
 const RESERVED_FRAMES: usize = 16_384;
+/// The longest block, in output frames, that [`Playout::new`] sets space
+/// aside for: `paradiso-audio`'s largest card block.
+pub const MAX_BLOCK_FRAMES: usize = 8192;
 
 #[derive(Debug, Clone, Copy, Default)]
 /// Counters a [`Playout`] keeps, read with [`Playout::stats`].
@@ -198,12 +254,80 @@ pub struct Resync {
     pub error_s: f64,
 }
 
+/// What one halfband stage made for the last block, by frame: which of
+/// its frames are final, so that the next block may take them rather
+/// than halve them again.
+///
+/// A halved frame is final when every source frame it was made from was
+/// audio the source holds for good, and no frame within a fade's length
+/// of those could still turn out lost (and so fade them): each was
+/// before the source's newest frame, and not lost, when the block was
+/// read (see [`FrameSource::newest`]). A frame halved from audio that had
+/// not come, or near a gap, is made again by every block until it is
+/// final; late audio filling a gap is therefore always used.
+struct StageCache {
+    /// The source frame the stage's first frame is centred on: stage `i`'s
+    /// frames are `2^(i + 1)` source frames apart, on a grid of the
+    /// stream's timestamps.
+    first: u32,
+    /// Whether each frame in `halved` is final.
+    fin: Vec<bool>,
+}
+
+impl StageCache {
+    /// Of `made` frames `spacing` source frames apart, the first centred
+    /// on source frame `centre`: where in the last block's the first is,
+    /// and how many from there on are final, in a row.
+    fn kept(&self, centre: u32, spacing: u32, made: usize) -> (usize, usize) {
+        let ahead = centre.wrapping_sub(self.first) as i32;
+        if ahead < 0 || !(ahead as u32).is_multiple_of(spacing) {
+            return (0, 0);
+        }
+        let from = (ahead as u32 / spacing) as usize;
+        let kept = self.fin.get(from..).map_or(0, |fin| {
+            fin.iter().take(made).take_while(|fin| **fin).count()
+        });
+        (from, kept)
+    }
+}
+
 /// Reads a stream's frames out at a sound card's pace: resamples from the
 /// stream's rate to the card's, steering its read rate to keep the read
 /// position at a target on the media clock, and counts what it could not play
 /// (see [`PlayoutStats`] and [`crate::delivery`]).
 pub struct Playout {
     kernel: SincKernel,
+    /// Halfbands ahead of the kernel, first to last: one per halving that
+    /// leaves the source at least 44.1/48 of the output's rate (see
+    /// [`Playout::new`]).
+    stages: Vec<Halfband>,
+    /// 2 to the number of stages: source frames per frame the kernel reads.
+    factor: u32,
+    /// The stages' delay, in source frames: how far past the last frame
+    /// the kernel reads (and before the first) the source is read.
+    delay: u32,
+    /// What each stage produced for the block being rendered.
+    halved: Vec<Vec<f32>>,
+    /// For each stage, what its frames in `halved` are: kept for the next
+    /// block where they are final (see [`StageCache`]).
+    cache: Vec<StageCache>,
+    /// Whether `cache` may be used by the next block: cleared by a jump,
+    /// a restart or a resync.
+    cache_usable: bool,
+    /// The source's late frames and restarts when `cache` was made: if
+    /// either moves, the cache is dropped.
+    cache_late: u64,
+    cache_restarts: u64,
+    /// The source's newest frame and generation when `cache` was made.
+    cache_newest: Option<u32>,
+    cache_generation: Option<u64>,
+    /// Scratch for finding the frames whose halving is final: running
+    /// counts of frames that are not.
+    unfinal: Vec<u32>,
+    unfinal_too: Vec<u32>,
+    /// Halved frames taken from the cache rather than halved again.
+    #[cfg(test)]
+    cache_hits: u64,
     channels: usize,
     stream_rate: f64,
     device_rate: f64,
@@ -233,9 +357,93 @@ pub struct Playout {
 impl Playout {
     /// `stream_rate` is the rate of the source being read and `device_rate`
     /// the rate of the output being produced.
+    ///
+    /// A source is first halved, by one halfband filter for each halving
+    /// that leaves it at least 44.1/48 of the output's rate: so a source
+    /// at least about 1.84 times the output's (96 to 48 kHz once; 192 to 48 or
+    /// 44.1 kHz twice; 88.2 to 48 kHz once, to 44.1 kHz; a 768 kHz
+    /// capture card for a 44.1 kHz stream four times), and the
+    /// [`SincKernel`] then reads the halved audio: its reach and slice
+    /// ([`TAPS`], from frame `TAPS / 2 - 1`) are in those frames. That
+    /// keeps the response flat to 20 kHz and what folds below it under
+    /// -110 dBFS, which the kernel alone, at a low cutoff, does not (see
+    /// [`Playout::reach_ahead`] for what it costs in look-ahead).
+    ///
+    /// Rendering never asks for memory for blocks of up to
+    /// [`MAX_BLOCK_FRAMES`] output frames (see [`Playout::with_max_block`]).
     pub fn new(channels: usize, stream_rate: u32, device_rate: u32) -> Self {
-        Playout {
-            kernel: SincKernel::for_rates(stream_rate, device_rate),
+        Self::with_max_block(channels, stream_rate, device_rate, MAX_BLOCK_FRAMES)
+    }
+
+    /// As [`Playout::new`], with room set aside for blocks of up to
+    /// `max_block` output frames: a longer block grows the playout's
+    /// buffers, a few allocations in that block, and none after for blocks
+    /// up to its length.
+    /// For a caller whose blocks are short and whose source is much faster
+    /// than its output (a capture card at 768 kHz feeding a 44.1 kHz
+    /// stream reads 17 source frames for each frame sent).
+    pub fn with_max_block(
+        channels: usize,
+        stream_rate: u32,
+        device_rate: u32,
+        max_block: usize,
+    ) -> Self {
+        let mut stages = Vec::new();
+        let mut rate = stream_rate as f64;
+        // Halved while that leaves it at least 44.1/48 of the output's
+        // rate: a 44.1 kHz family source for a 48 kHz family output (88.2
+        // to 48 kHz) is halved to 44.1 kHz and read up from there, rather
+        // than read down at a cutoff near 0.54, where the kernel alone
+        // lets an alias through at -56 dBFS.
+        while rate / 2.0 * 48_000.0 >= device_rate as f64 * 44_100.0 {
+            stages.push(Halfband::for_rate(rate));
+            rate /= 2.0;
+        }
+        let factor = 1u32 << stages.len();
+        let delay: usize = stages
+            .iter()
+            .enumerate()
+            .map(|(index, stage)| stage.half() << index)
+            .sum();
+        // The most frames the kernel reads for a block: its frames at the
+        // fastest steered rate, a frame for the fraction, and the reach;
+        // and the source frames and each stage's frames behind them.
+        let step = rate / device_rate as f64 * (1.0 + MAX_CORRECTION);
+        let kernel_frames = (max_block as f64 * step).ceil() as usize + 1 + TAPS;
+        let needed = factor as usize * (kernel_frames - 1) + 2 * delay + 1;
+        let source = needed.max(RESERVED_FRAMES);
+        let mut halved = Vec::new();
+        let mut cache = Vec::new();
+        let mut frames = needed;
+        for stage in &stages {
+            frames = stage.output_frames(frames);
+            halved.push(Vec::with_capacity(frames * channels));
+            cache.push(StageCache {
+                first: 0,
+                fin: Vec::with_capacity(frames),
+            });
+        }
+        let fade_frames = stream_rate as usize / 1000;
+        let counts = match stages.is_empty() {
+            true => 0,
+            false => needed + 2 * fade_frames + 1,
+        };
+        let mut playout = Playout {
+            kernel: SincKernel::for_source(rate, device_rate),
+            stages,
+            factor,
+            delay: delay as u32,
+            halved,
+            cache,
+            cache_usable: false,
+            cache_late: 0,
+            cache_restarts: 0,
+            cache_newest: None,
+            cache_generation: None,
+            unfinal: Vec::with_capacity(counts),
+            unfinal_too: Vec::with_capacity(counts),
+            #[cfg(test)]
+            cache_hits: 0,
             channels,
             stream_rate: stream_rate as f64,
             device_rate: device_rate as f64,
@@ -245,15 +453,51 @@ impl Playout {
             off_blocks: 0,
             // Room for any block a sound card is likely to ask for, so
             // that rendering does not have to ask for memory.
-            block: Vec::with_capacity(RESERVED_FRAMES * channels),
-            lost: Vec::with_capacity(RESERVED_FRAMES),
-            fade_frames: stream_rate as usize / 1000,
+            block: Vec::with_capacity(source * channels),
+            lost: Vec::with_capacity(source + 2 * fade_frames),
+            fade_frames,
             counted: None,
             stats: PlayoutStats::default(),
-            marks: Vec::with_capacity(RESERVED_FRAMES),
+            marks: Vec::with_capacity(source),
             accountant: Accountant::new(device_rate as u64 / 50),
             count_jump: false,
             last_resync: None,
+        };
+        playout.touch();
+        playout
+    }
+
+    /// The bytes of room its buffers have: what it writes once when made,
+    /// up to [`MAX_TOUCHED_BYTES`].
+    pub fn reserved_bytes(&self) -> usize {
+        room(&self.block)
+            + room(&self.lost)
+            + room(&self.marks)
+            + room(&self.unfinal)
+            + room(&self.unfinal_too)
+            + self.halved.iter().map(room).sum::<usize>()
+            + self
+                .cache
+                .iter()
+                .map(|stage| room(&stage.fin))
+                .sum::<usize>()
+    }
+
+    /// Writes its buffers' room once (see [`touch`]), all of it or the
+    /// same share of each up to [`MAX_TOUCHED_BYTES`]: the start of each
+    /// is what small blocks use.
+    fn touch(&mut self) {
+        let share = (MAX_TOUCHED_BYTES as f64 / self.reserved_bytes().max(1) as f64).min(1.0);
+        touch(&mut self.block, share, 0.0);
+        touch(&mut self.lost, share, false);
+        touch(&mut self.marks, share, FrameState::Audio);
+        touch(&mut self.unfinal, share, 0);
+        touch(&mut self.unfinal_too, share, 0);
+        for halved in &mut self.halved {
+            touch(halved, share, 0.0);
+        }
+        for stage in &mut self.cache {
+            touch(&mut stage.fin, share, false);
         }
     }
 
@@ -334,6 +578,7 @@ impl Playout {
     /// such as a raised link offset; not counted as a resync.
     pub fn restart(&mut self) {
         self.position = None;
+        self.cache_usable = false;
     }
 
     /// Jumps to the next block's target, as [`Playout::restart`] does, and
@@ -342,11 +587,31 @@ impl Playout {
     pub fn resync(&mut self) {
         self.position = None;
         self.count_jump = true;
+        self.cache_usable = false;
     }
 
     /// The stream position of the next frame to be produced.
     pub fn position(&self) -> Option<(u32, f64)> {
         self.position
+    }
+
+    /// Stream frames past the read position that the next frames played
+    /// need: what a caller adds to a card's delay and block for the frames
+    /// a block needs, and what a frame must have arrived by. `TAPS / 2`
+    /// (48) when the source is not halved; when it is (see
+    /// [`Playout::new`]), the kernel's reach in halved frames and the
+    /// halfbands' delay: 141 frames (1.47 ms) at 96 kHz to 48 or
+    /// 44.1 kHz, 295 (1.54 ms) at 192 kHz to 48 or 44.1 kHz, 109
+    /// (0.57 ms) at 192 kHz to 96 or 88.2 kHz, 177 (2.01 ms) at 88.2 kHz
+    /// to 44.1 or 48 kHz, and 367 (2.08 ms) at 176.4 kHz to 44.1 or
+    /// 48 kHz.
+    ///
+    /// A block reads up to `2^k - 1` stream frames more, for `k`
+    /// halvings (15 at 768 kHz to 44.1 kHz), which no frame it plays
+    /// uses: a ring's underrun count can include them when the newest
+    /// frame is less than that past the reach.
+    pub fn reach_ahead(&self) -> u32 {
+        self.factor * (TAPS / 2) as u32 + self.delay
     }
 
     /// Fills `out` (interleaved, the stream's channel count) with the audio
@@ -425,6 +690,7 @@ impl Playout {
                 }
                 self.off_blocks = 0;
                 self.count_jump = false;
+                self.cache_usable = false;
                 self.accountant.jumped();
                 self.smoothed_error_s = 0.0;
                 self.counted = None;
@@ -437,13 +703,46 @@ impl Playout {
         let correction =
             (KP * self.smoothed_error_s + self.integral).clamp(-MAX_CORRECTION, MAX_CORRECTION);
         let step = self.stream_rate / self.device_rate * (1.0 + correction);
+        self.read(source, (whole, fraction), step, out, play_local_ns);
+        self.accountant.publish();
+        self.stats.error_frames = self.smoothed_error_s * self.stream_rate;
+        self.stats.correction_ppm = correction * 1e6;
+    }
 
-        // The source frames this block touches, with the kernel's reach on
-        // either side.
+    /// Renders `out` from `source`, reading from `(whole, fraction)` at
+    /// `step` stream frames for each output frame, and moves the read
+    /// position past it: everything a block does once the rate is set.
+    fn read<S: FrameSource>(
+        &mut self,
+        source: &mut S,
+        (whole, fraction): (u32, f64),
+        step: f64,
+        out: &mut [f32],
+        play_local_ns: Option<i64>,
+    ) {
+        let channels = self.channels;
+        let frames = out.len() / channels;
+
+        // The frames the kernel reads, with its reach on either side, on
+        // a grid of every `factor`th stream frame (by timestamp, so that a
+        // jump never moves it); and the source frames behind them, with
+        // the halfbands' delay on either side. With no halfbands the two
+        // are the same.
+        let factor = self.factor;
         let end = fraction + frames as f64 * step;
-        let source_frames = end.ceil() as usize + TAPS;
+        let phase = whole % factor;
+        let kernel_start = (phase as f64 + fraction) / factor as f64;
+        let kernel_step = step / factor as f64;
+        let kernel_end = kernel_start + frames as f64 * kernel_step;
+        let kernel_frames = kernel_end.ceil() as usize + TAPS;
+        let source_frames = factor as usize * (kernel_frames - 1) + 2 * self.delay as usize + 1;
         self.block.resize(source_frames * channels, 0.0);
-        let first = whole.wrapping_sub((TAPS / 2 - 1) as u32);
+        let first = whole
+            .wrapping_sub(phase)
+            .wrapping_sub(factor * (TAPS / 2 - 1) as u32)
+            .wrapping_sub(self.delay);
+        // Where the read position is in what is read.
+        let ahead_of_first = whole.wrapping_sub(first) as usize;
         self.marks.resize(source_frames, FrameState::Audio);
         // Said before the read, not after: a packet stored while this
         // block is rendered (0.6 ms in a debug build) came after the
@@ -451,20 +750,94 @@ impl Playout {
         // receiver must see that when it stores it. Said after, it was
         // played as silence and never counted as having come late.
         source.played_to(whole.wrapping_add(end.floor() as u32));
-        source.read_frames_marked(first, &mut self.block, &mut self.marks);
+        // Asked before the read: a frame before it is held, or known
+        // lost, by the time it is read.
+        let (newest, generation) = match self.stages.is_empty() {
+            true => (None, None),
+            false => (source.newest(), source.generation()),
+        };
+        // The halved audio kept from the last block goes with a jump, a
+        // restart, a resync, a source that cannot say what it holds, late
+        // audio, a stream restart, audio held changed (the generation
+        // moved), or the newest frame going back.
+        // An odd generation is a change under way: nothing read now is
+        // kept.
+        let mut tells = newest.is_some() && generation.is_some_and(|g| g % 2 == 0);
+        let mut usable = false;
+        if tells {
+            let late = source.arrived_late_frames();
+            let restarts = source.restarts().0;
+            let forward = match (self.cache_newest, newest) {
+                (Some(was), Some(now)) => now.wrapping_sub(was) as i32 >= 0,
+                _ => false,
+            };
+            usable = self.cache_usable
+                && forward
+                && generation == self.cache_generation
+                && late == self.cache_late
+                && restarts == self.cache_restarts;
+            (self.cache_late, self.cache_restarts) = (late, restarts);
+        }
+        (self.cache_newest, self.cache_generation) = (newest, generation);
+        self.cache_usable = tells;
+        // Source frames only what is kept was halved from: not read again,
+        // but for the marks of those played.
+        let skip = match usable {
+            true => {
+                let half = self.stages[0].half();
+                let made = self.stages[0].output_frames(source_frames);
+                let centre = first.wrapping_add(half as u32);
+                2 * self.cache[0].kept(centre, 2, made).1
+            }
+            false => 0,
+        };
+        source.read_frames_marked(
+            first.wrapping_add(skip as u32),
+            &mut self.block[skip * channels..],
+            &mut self.marks[skip..],
+        );
 
         // Lost audio, looked for a fade's length either side of what was
         // read so that a gap just before or after this block still ramps.
         let fade = self.fade_frames;
         self.lost.resize(source_frames + 2 * fade, false);
         source.lost_frames(first.wrapping_sub(fade as u32), &mut self.lost);
+        // Audio held changed while it was read: this block halves afresh
+        // all it reads, keeps nothing, and the next starts afresh.
+        if tells && source.generation() != generation {
+            if skip > 0 {
+                source.read_frames_marked(
+                    first,
+                    &mut self.block[..skip * channels],
+                    &mut self.marks[..skip],
+                );
+            }
+            (tells, usable, self.cache_usable) = (false, false, false);
+        } else {
+            // The played frames that are kept (not read again) are audio:
+            // kept halved frames are made only of audio, and the check
+            // just made shows none of it changed. Not read: a change after
+            // the check must not mark as silence what this block plays,
+            // and a block read again counts each underrun once.
+            let played = ahead_of_first..(ahead_of_first + end.floor() as usize + 1).min(skip);
+            if !played.is_empty() {
+                self.marks[played].fill(FrameState::Audio);
+            }
+        }
         if self.lost.contains(&true) {
             fade_within(&mut self.block, channels, &self.lost, fade, fade);
         }
         // Count each run once, over the frames this block moves past.
-        let passed = end.floor() as usize + TAPS / 2 - 1;
-        for (index, lost) in self.lost[fade..fade + passed].iter().enumerate() {
-            let at = first.wrapping_add(index as u32);
+        // After a jump, from the kernel's own reach behind the read
+        // position (as with no halving), not from the further-back frames
+        // only the halfbands read.
+        let passed = end.floor() as usize + ahead_of_first;
+        let from = match self.counted {
+            Some(_) => 0,
+            None => ahead_of_first - (TAPS / 2 - 1),
+        };
+        for (index, lost) in self.lost[fade + from..fade + passed].iter().enumerate() {
+            let at = first.wrapping_add((from + index) as u32);
             match self.counted {
                 Some((last, _)) if at.wrapping_sub(last) as i32 <= 0 => {}
                 counted => {
@@ -476,10 +849,16 @@ impl Playout {
             }
         }
 
+        // Halved, stage by stage, into what the kernel reads.
+        if !self.stages.is_empty() {
+            self.halve(first, newest.filter(|_| tells), usable);
+        }
+        let input = self.halved.last().unwrap_or(&self.block);
+        debug_assert_eq!(input.len(), kernel_frames * channels);
         for (index, frame) in out.chunks_exact_mut(channels).enumerate() {
-            let at = fraction + index as f64 * step;
+            let at = kernel_start + index as f64 * kernel_step;
             let base = at.floor();
-            let source = &self.block[base as usize * channels..];
+            let source = &input[base as usize * channels..];
             self.kernel.interpolate(source, channels, at - base, frame);
         }
 
@@ -489,7 +868,7 @@ impl Playout {
             let at = fraction + index as f64 * step;
             let base = at.floor() as usize;
             let media = whole.wrapping_add(base as u32);
-            match self.marks[base + TAPS / 2 - 1] {
+            match self.marks[base + ahead_of_first] {
                 FrameState::Audio => {
                     let arrivals = match self.accountant.open_range() {
                         Some((from, end)) => source.arrivals(from, end.wrapping_sub(from)),
@@ -510,9 +889,111 @@ impl Playout {
         }
 
         self.position = Some((whole.wrapping_add(end.floor() as u32), end - end.floor()));
-        self.accountant.publish();
-        self.stats.error_frames = self.smoothed_error_s * self.stream_rate;
-        self.stats.correction_ppm = correction * 1e6;
+    }
+
+    /// Halves `block` (read from `first`) through every stage into
+    /// `halved`, taking from the last block's what is final (see
+    /// [`StageCache`]) and halving only the rest.
+    fn halve(&mut self, first: u32, newest: Option<u32>, usable: bool) {
+        let channels = self.channels;
+        let fade = self.fade_frames;
+        let frames = self.block.len() / channels;
+
+        // Running counts of source frames that are not final: around the
+        // block (a fade's length either side), those that might yet fade
+        // what is near them; then, within it, those that are not audio or
+        // are near one of those.
+        if let Some(newest) = newest {
+            let held = |at: u32| newest.wrapping_sub(at) as i32 > 0;
+            let around = first.wrapping_sub(fade as u32);
+            self.unfinal.clear();
+            self.unfinal.push(0);
+            let mut count = 0;
+            for (index, lost) in self.lost.iter().enumerate() {
+                count += (*lost || !held(around.wrapping_add(index as u32))) as u32;
+                self.unfinal.push(count);
+            }
+            self.unfinal_too.clear();
+            self.unfinal_too.push(0);
+            let mut count = 0;
+            for (index, mark) in self.marks.iter().enumerate() {
+                let near = self.unfinal[index + 2 * fade + 1] - self.unfinal[index];
+                let at = first.wrapping_add(index as u32);
+                count += (*mark != FrameState::Audio || !held(at) || near > 0) as u32;
+                self.unfinal_too.push(count);
+            }
+        }
+
+        let mut centre = first;
+        let mut input_frames = frames;
+        for index in 0..self.stages.len() {
+            let stage = &self.stages[index];
+            let half = stage.half();
+            let span = 2 * half + 1;
+            let spacing = 2u32 << index;
+            centre = centre.wrapping_add((half as u32) << index);
+            let made = stage.output_frames(input_frames);
+            let (before, rest) = self.halved.split_at_mut(index);
+            let buffer = &mut rest[0];
+            let cache = &mut self.cache[index];
+
+            // What the last block made that this one can take, moved to
+            // the start.
+            let (from, kept) = match usable {
+                true => cache.kept(centre, spacing, made),
+                false => (0, 0),
+            };
+            buffer.copy_within(from * channels..(from + kept) * channels, 0);
+            buffer.resize(made * channels, 0.0);
+            #[cfg(test)]
+            {
+                self.cache_hits += kept as u64;
+            }
+            let source = match index {
+                0 => &self.block[..],
+                _ => &before[index - 1][..],
+            };
+            stage.decimate_from(source, channels, buffer, kept);
+
+            // Which of its frames are final: those kept, and those whose
+            // input frames all are. The counts for the next stage replace
+            // this one's.
+            cache.first = centre;
+            cache.fin.clear();
+            match newest {
+                None => cache.fin.resize(made, false),
+                Some(_) => {
+                    let counts = &self.unfinal_too;
+                    cache.fin.resize(kept, true);
+                    cache
+                        .fin
+                        .extend((kept..made).map(|j| counts[2 * j + span] == counts[2 * j]));
+                    self.unfinal_too.clear();
+                    self.unfinal_too.push(0);
+                    let mut count = 0;
+                    for fin in &cache.fin {
+                        count += !*fin as u32;
+                        self.unfinal_too.push(count);
+                    }
+                }
+            }
+            input_frames = made;
+        }
+    }
+
+    /// [`Playout::read`] at a fixed `step`, with no steering, from the
+    /// read position the last block left (or `start` for the first): for
+    /// measuring the resampler at an exact ratio.
+    #[cfg(test)]
+    pub(crate) fn read_at_step<S: FrameSource>(
+        &mut self,
+        source: &mut S,
+        start: (u32, f64),
+        step: f64,
+        out: &mut [f32],
+    ) {
+        let at = self.position.unwrap_or(start);
+        self.read(source, at, step, out, None);
     }
 }
 
@@ -1731,7 +2212,7 @@ mod tests {
         let mut previous: Option<u32> = None;
         while callback < end {
             stream.deliver_until(callback - transit);
-            let card = (ahead + 512.0).ceil() as u32 + (TAPS / 2) as u32;
+            let card = (ahead + 512.0).ceil() as u32 + playout.reach_ahead();
             match offset.before_block(card, 512) {
                 OffsetStep::Settling => block.fill(0.0),
                 OffsetStep::Play { raised } => {
@@ -1749,7 +2230,7 @@ mod tests {
                     );
                     silence_after_settling += stream.reader.underrun_frames() - before;
                     let (next, _) = playout.position().unwrap();
-                    let needed = next.wrapping_add((TAPS / 2) as u32);
+                    let needed = next.wrapping_add(playout.reach_ahead());
                     let newest = stream.reader.head().unwrap();
                     let arrived = newest.wrapping_sub(previous.unwrap_or(newest));
                     previous = Some(newest);
@@ -1826,5 +2307,1105 @@ mod tests {
         assert_eq!(playout.stats().resyncs, 0);
         let worst = corrections.iter().fold(0f64, |w, c| w.max(c.abs()));
         assert!(worst < 50.0, "rate pushed to {worst:.0} ppm");
+    }
+}
+
+/// The resampler as a playout runs it, measured at fixed ratios: a tone
+/// read at a clock 100 ppm fast and 1,000 ppm slow, fitted at the output.
+#[cfg(test)]
+mod response {
+    use super::*;
+    use std::f64::consts::TAU;
+
+    /// A tone 1 dB below full scale at every stream position.
+    struct Tone {
+        rate: f64,
+        frequency: f64,
+    }
+
+    const AMPLITUDE: f64 = 0.891_250_938_133_745_6;
+
+    impl FrameSource for Tone {
+        fn read_frames(&mut self, position: u32, out: &mut [f32]) {
+            for (index, sample) in out.iter_mut().enumerate() {
+                let n = position.wrapping_add(index as u32) as f64;
+                *sample = (AMPLITUDE * (TAU * self.frequency * n / self.rate).sin()) as f32;
+            }
+        }
+
+        // Held throughout, so that what is measured is what a stream's
+        // ring gives: halved audio kept between blocks.
+        fn newest(&mut self) -> Option<u32> {
+            Some(1 << 30)
+        }
+
+        fn generation(&mut self) -> Option<u64> {
+            Some(0)
+        }
+    }
+
+    /// `frames` output frames of a tone at `frequency`, read from a
+    /// `stream` Hz source into a `device` Hz output at 1 + `eps` times the
+    /// nominal ratio, by `playout` (made for those rates), from a fresh
+    /// start.
+    fn play(
+        playout: &mut Playout,
+        stream: u32,
+        device: u32,
+        eps: f64,
+        frequency: f64,
+        frames: usize,
+    ) -> Vec<f64> {
+        playout.restart();
+        let mut source = Tone {
+            rate: stream as f64,
+            frequency,
+        };
+        let step = stream as f64 / device as f64 * (1.0 + eps);
+        let mut out = Vec::with_capacity(frames);
+        let mut block = [0f32; 512];
+        while out.len() < frames {
+            playout.read_at_step(&mut source, (1_000_000, 0.3141), step, &mut block);
+            out.extend(block.iter().map(|&s| s as f64));
+        }
+        out.truncate(frames);
+        out
+    }
+
+    /// Least-squares amplitudes of sines at `frequencies` (cycles per
+    /// output frame), and the RMS left.
+    fn fit(x: &[f64], frequencies: &[f64]) -> (Vec<f64>, f64) {
+        let m = 2 * frequencies.len();
+        let basis = |n: usize, j: usize| {
+            let w = TAU * frequencies[j / 2] * n as f64;
+            if j.is_multiple_of(2) {
+                w.sin()
+            } else {
+                w.cos()
+            }
+        };
+        let mut a = vec![vec![0f64; m + 1]; m];
+        for (n, &v) in x.iter().enumerate() {
+            let b: Vec<f64> = (0..m).map(|j| basis(n, j)).collect();
+            for i in 0..m {
+                for j in 0..m {
+                    a[i][j] += b[i] * b[j];
+                }
+                a[i][m] += b[i] * v;
+            }
+        }
+        for c in 0..m {
+            let p = (c..m)
+                .max_by(|&i, &j| a[i][c].abs().total_cmp(&a[j][c].abs()))
+                .unwrap();
+            a.swap(c, p);
+            for r in 0..m {
+                if r != c {
+                    let f = a[r][c] / a[c][c];
+                    for k in c..=m {
+                        a[r][k] -= f * a[c][k];
+                    }
+                }
+            }
+        }
+        let coef: Vec<f64> = (0..m).map(|i| a[i][m] / a[i][i]).collect();
+        let mut left = 0.0;
+        for (n, &v) in x.iter().enumerate() {
+            let mut e = v;
+            for (j, c) in coef.iter().enumerate() {
+                e -= c * basis(n, j);
+            }
+            left += e * e;
+        }
+        let amplitudes = (0..frequencies.len())
+            .map(|j| coef[2 * j].hypot(coef[2 * j + 1]))
+            .collect();
+        (amplitudes, (left / x.len() as f64).sqrt())
+    }
+
+    fn db(x: f64) -> f64 {
+        20.0 * x.max(1e-15).log10()
+    }
+
+    /// `f` folded into 0..=rate/2 by sampling at `rate`.
+    fn fold(f: f64, rate: f64) -> f64 {
+        let r = f.rem_euclid(rate);
+        if r > rate / 2.0 {
+            rate - r
+        } else {
+            r
+        }
+    }
+
+    /// Where a source tone at `f` lands at the output: folded at each
+    /// halving the playout makes, then at the output's rate.
+    fn lands(stages: usize, stream: u32, device: u32, f: f64) -> f64 {
+        let mut rate = stream as f64;
+        let mut g = f;
+        for _ in 0..stages {
+            rate /= 2.0;
+            g = fold(g, rate);
+        }
+        fold(g, device as f64)
+    }
+
+    /// What a path does: worst gain error over 997 Hz to the top of the
+    /// band (dB), worst residual with the tone fitted out, and its first
+    /// image where that lands at or above the top (dBFS, as a sine's
+    /// peak), and the worst alias landing below the top (dBFS), with the
+    /// tone that made it and how many tones were looked at.
+    pub(super) struct Response {
+        pub(super) gain_db: f64,
+        pub(super) gain_20k_db: f64,
+        pub(super) residual_dbfs: f64,
+        pub(super) alias_dbfs: f64,
+        pub(super) alias_from: f64,
+        pub(super) alias_tones: usize,
+    }
+
+    pub(super) fn measure(stream: u32, device: u32) -> Response {
+        measure_to(stream, device, 20_000.0)
+    }
+
+    /// [`measure`] with the band's top at `top` Hz rather than 20 kHz.
+    pub(super) fn measure_to(stream: u32, device: u32, top: f64) -> Response {
+        let mut playout = Playout::new(1, stream, device);
+        let stages = playout.stages.len();
+        let mid = stream as f64 / playout.factor as f64;
+        let mut response = Response {
+            gain_db: 0.0,
+            gain_20k_db: 0.0,
+            residual_dbfs: f64::MIN,
+            alias_dbfs: f64::MIN,
+            alias_from: 0.0,
+            alias_tones: 0,
+        };
+        for eps in [100e-6, -1000e-6] {
+            for frequency in
+                [997.0, 0.5, 0.75, 0.9, 0.95, 0.975, 1.0].map(|f| if f > 1.0 { f } else { f * top })
+            {
+                let out = play(&mut playout, stream, device, eps, frequency, 20_000);
+                let tone = frequency * (1.0 + eps) / device as f64;
+                let image = fold((mid - frequency) * (1.0 + eps), device as f64) / device as f64;
+                // An image below the top is left in, to be counted.
+                let frequencies = if (image - tone).abs() > 1e-4 && image * device as f64 >= top {
+                    vec![tone, image]
+                } else {
+                    vec![tone]
+                };
+                let (amplitudes, left) = fit(&out, &frequencies);
+                let gain = db(amplitudes[0] / AMPLITUDE);
+                if gain.abs() > response.gain_db.abs() {
+                    response.gain_db = gain;
+                }
+                if frequency == top && gain.abs() > response.gain_20k_db.abs() {
+                    response.gain_20k_db = gain;
+                }
+                response.residual_dbfs = response.residual_dbfs.max(db(left * 2f64.sqrt()));
+            }
+        }
+        // Tones the output cannot carry: all that comes out is alias. Every
+        // 50 Hz where it would land at 19.5 to 20 kHz (the worst, next to
+        // each stop band's edge) and every 1 kHz elsewhere below 20 kHz.
+        let mut f = device as f64 / 2.0 + 50.0;
+        while f < stream as f64 / 2.0 - 100.0 {
+            let at = lands(stages, stream, device, f);
+            let near = (top - 500.0..top).contains(&at);
+            if at < top && (near || ((f / 50.0).round() as u64).is_multiple_of(20)) {
+                response.alias_tones += 1;
+                for eps in [100e-6, -1000e-6] {
+                    let out = play(&mut playout, stream, device, eps, f, 2_000);
+                    let rms = (out.iter().map(|v| v * v).sum::<f64>() / out.len() as f64).sqrt();
+                    let level = db(rms * 2f64.sqrt());
+                    if level > response.alias_dbfs {
+                        response.alias_dbfs = level;
+                        response.alias_from = f;
+                    }
+                }
+            }
+            f += 50.0;
+        }
+        response
+    }
+
+    /// `source` read for an `output`: flat to 20 kHz within 0.01 dB and
+    /// nothing above -110 dBFS below it, read 100 ppm fast and 1,000 ppm
+    /// slow. Measured over every pair: -0.0000 dB, aliases -116.1 to
+    /// -122.1 dBFS, residuals -121.2 dBFS or lower. The one exception is a
+    /// 44.1 kHz family source for a 48 kHz output: it is halved to
+    /// 44.1 kHz and read up by the 64-tap kernel that a 44.1 kHz stream on
+    /// a 48 kHz card has always had (kept so that pair plays exactly what
+    /// it did), at -0.0136 dB at 20 kHz.
+    fn flat_with_no_alias(source: u32, output: u32) {
+        let r = measure(source, output);
+        let at = format!("{source} Hz to {output} Hz");
+        let flat = if output == 48_000 && source.is_multiple_of(44_100) {
+            0.0137
+        } else {
+            0.01
+        };
+        assert!(r.gain_db.abs() <= flat, "{at}: {:+.4} dB", r.gain_db);
+        assert!(
+            r.residual_dbfs <= -110.0,
+            "{at}: residual {:.1} dBFS",
+            r.residual_dbfs
+        );
+        assert!(
+            r.alias_dbfs <= -110.0,
+            "{at}: alias {:.1} dBFS from {:.2} kHz",
+            r.alias_dbfs,
+            r.alias_from / 1e3
+        );
+        if !Playout::new(1, source, output).stages.is_empty() {
+            assert!(r.alias_tones > 0, "{at}: no tone could alias");
+        }
+    }
+
+    #[test]
+    fn the_hardest_pairs_are_flat_with_no_alias() {
+        // The worst measured: the narrowest stop band's alias, the one
+        // pair outside 0.01 dB, the most halvings.
+        for (source, output) in [(176_400, 44_100), (88_200, 48_000), (768_000, 48_000)] {
+            flat_with_no_alias(source, output);
+        }
+    }
+
+    /// Every standard source (a stream's, or a capture card's up to
+    /// 768 kHz) for every standard output: about a minute in a debug
+    /// build, so run in release (the Linux CI job does).
+    #[test]
+    #[ignore = "every pair: run in release"]
+    fn every_pair_is_flat_with_no_alias() {
+        let sources = [
+            44_100u32, 48_000, 88_200, 96_000, 176_400, 192_000, 352_800, 384_000, 705_600, 768_000,
+        ];
+        for output in [44_100, 48_000, 88_200, 96_000, 176_400, 192_000] {
+            for source in sources.into_iter().filter(|&s| s >= output) {
+                flat_with_no_alias(source, output);
+            }
+        }
+    }
+
+    /// A card under 44.1 kHz: a 44.1 or 48 kHz source is halved by
+    /// Kaiser's formula's halfband (it passes to 10.8 kHz at 48 kHz), so
+    /// the band is taken to `top`, about 0.4 of the card's rate. Measured
+    /// (release, both drifts): -0.0000 dB; residuals -122.5 to
+    /// -130.3 dBFS; aliases -121.9 to -129.9 dBFS.
+    fn low_card_flat_with_no_alias(source: u32, output: u32, top: f64) {
+        let r = measure_to(source, output, top);
+        let at = format!("{source} Hz to {output} Hz, to {top} Hz");
+        assert!(r.gain_db.abs() <= 0.01, "{at}: {:+.4} dB", r.gain_db);
+        assert!(
+            r.residual_dbfs <= -110.0,
+            "{at}: residual {:.1} dBFS",
+            r.residual_dbfs
+        );
+        assert!(
+            r.alias_dbfs <= -110.0,
+            "{at}: alias {:.1} dBFS",
+            r.alias_dbfs
+        );
+        assert!(r.alias_tones > 0, "{at}: no tone could alias");
+    }
+
+    #[test]
+    fn a_card_under_44_1_khz_is_flat_with_no_alias_in_its_band() {
+        low_card_flat_with_no_alias(48_000, 16_000, 6_000.0);
+        low_card_flat_with_no_alias(48_000, 22_050, 9_000.0);
+    }
+
+    #[test]
+    #[ignore = "every pair: run in release"]
+    fn every_card_under_44_1_khz_is_flat_with_no_alias_in_its_band() {
+        for (source, output, top) in [
+            (48_000u32, 16_000u32, 6_000.0),
+            (48_000, 22_050, 9_000.0),
+            (44_100, 16_000, 6_000.0),
+            (44_100, 22_050, 9_000.0),
+            (48_000, 24_000, 9_000.0),
+            (48_000, 32_000, 12_000.0),
+            (96_000, 32_000, 12_000.0),
+        ] {
+            low_card_flat_with_no_alias(source, output, top);
+        }
+    }
+
+    /// A source that remembers the furthest frame read.
+    struct Furthest(Option<u32>);
+
+    impl FrameSource for Furthest {
+        fn read_frames(&mut self, position: u32, out: &mut [f32]) {
+            out.fill(0.0);
+            let last = position.wrapping_add(out.len() as u32 - 1);
+            self.0 = Some(self.0.map_or(last, |f| {
+                if last.wrapping_sub(f) as i32 > 0 {
+                    last
+                } else {
+                    f
+                }
+            }));
+        }
+    }
+
+    #[test]
+    fn the_reach_ahead_is_what_a_block_reads_past_its_end() {
+        // (stream, output, reach ahead in stream frames): TAPS / 2 with no
+        // halving; then 2^k * TAPS / 2 and the halfbands' delay.
+        for (stream, output, reach) in [
+            (48_000, 48_000, 48),
+            (44_100, 48_000, 48),
+            (48_000, 44_100, 48),
+            (96_000, 96_000, 48),
+            (96_000, 48_000, 2 * 48 + 45),
+            (96_000, 44_100, 2 * 48 + 45),
+            (192_000, 48_000, 4 * 48 + 13 + 2 * 45),
+            (192_000, 44_100, 4 * 48 + 13 + 2 * 45),
+            (88_200, 44_100, 2 * 48 + 81),
+            (88_200, 48_000, 2 * 48 + 81),
+            (176_400, 44_100, 4 * 48 + 13 + 2 * 81),
+            (768_000, 44_100, 16 * 48 + 9 + 2 * 9 + 4 * 13 + 8 * 45),
+        ] {
+            let mut playout = Playout::new(1, stream, output);
+            assert_eq!(playout.reach_ahead(), reach, "{stream} to {output}");
+            // Blocks of 333 at several starting fractions: the furthest
+            // frame read is the reach past the block's end, and less than
+            // one more frame of what the kernel reads (2^k stream frames),
+            // which no output frame uses: the kernel's last frame of the
+            // grid, read whole.
+            let step = stream as f64 / output as f64;
+            for start in [0.0, 0.25, 0.5, 0.99] {
+                playout.restart();
+                let mut source = Furthest(None);
+                let mut out = [0f32; 333];
+                playout.read_at_step(&mut source, (1_000_001, start), step, &mut out);
+                let (next, fraction) = playout.position().unwrap();
+                let end = next as f64 + fraction;
+                let furthest = source.0.unwrap() as f64;
+                let past = furthest - end;
+                let factor = playout.factor as f64;
+                assert!(past >= reach as f64, "{stream} to {output}: {past} past");
+                assert!(
+                    past < reach as f64 + factor,
+                    "{stream} to {output}: {past} past"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "a measurement: prints every path's figures"]
+    fn print_every_path() {
+        let streams = [44_100u32, 48_000, 88_200, 96_000, 176_400, 192_000];
+        let sources = [
+            44_100u32, 48_000, 88_200, 96_000, 176_400, 192_000, 352_800, 384_000, 705_600, 768_000,
+        ];
+        for output in streams {
+            for source in sources {
+                if source as f64 >= output as f64 * 1.5 {
+                    let r = measure(source, output);
+                    println!(
+                        "{source} -> {output} ({} stages): gain {:+.4} dB (20 kHz {:+.4}), residual {:.1} dBFS, alias < 20 kHz {:.1} dBFS (from {:.2} kHz)",
+                        Playout::new(1, source, output).stages.len(),
+                        r.gain_db, r.gain_20k_db, r.residual_dbfs, r.alias_dbfs, r.alias_from / 1e3
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod cache {
+    //! The halved audio a playout keeps between blocks: never a frame made
+    //! before audio it depends on had come.
+
+    use super::*;
+
+    /// A stream's ring, by hand: audio for every frame, which is held
+    /// once written; a head; and whether it says what it holds (a playout
+    /// keeps halved audio only from a source that does).
+    #[derive(Clone)]
+    struct Ring {
+        channels: usize,
+        base: u32,
+        written: Vec<bool>,
+        head: u32,
+        tells: bool,
+        late: u64,
+        restarts: u64,
+        /// Its generation (see [`FrameSource::generation`]).
+        generation: u64,
+        /// Frames given other audio, by index: 0 for the first.
+        versions: Vec<u8>,
+        /// Loads of the generation until it forgets all it held, just
+        /// after that load (a reset between a block's first load and its
+        /// reads); 0 for never.
+        reset_after: u32,
+        /// Every frame read, audio or marks only, while it was not yet
+        /// there: what a ring counts as an underrun.
+        not_yet: Vec<u32>,
+    }
+
+    impl Ring {
+        fn sample(at: u32, channel: usize) -> f32 {
+            let mut x = at.wrapping_mul(0x9e37_79b9) ^ (channel as u32).wrapping_mul(0x85eb_ca6b);
+            x ^= x >> 15;
+            x = x.wrapping_mul(0x2c1b_3c6d);
+            x ^= x >> 12;
+            (x as f32 / u32::MAX as f32 - 0.5) * 0.9
+        }
+
+        fn index(&self, at: u32) -> Option<usize> {
+            let index = at.wrapping_sub(self.base) as usize;
+            (index < self.written.len()).then_some(index)
+        }
+
+        fn state(&self, at: u32) -> FrameState {
+            if self.head.wrapping_sub(at) as i32 <= 0 {
+                FrameState::NotYet
+            } else if self.index(at).is_some_and(|i| self.written[i]) {
+                FrameState::Audio
+            } else {
+                FrameState::Lost
+            }
+        }
+    }
+
+    impl FrameSource for Ring {
+        fn read_frames(&mut self, position: u32, out: &mut [f32]) {
+            let mut marks = vec![FrameState::Audio; out.len() / self.channels];
+            self.read_frames_marked(position, out, &mut marks);
+        }
+
+        fn read_frames_marked(&mut self, position: u32, out: &mut [f32], marks: &mut [FrameState]) {
+            for (index, (frame, mark)) in out.chunks_exact_mut(self.channels).zip(marks).enumerate()
+            {
+                let at = position.wrapping_add(index as u32);
+                *mark = self.state(at);
+                if *mark == FrameState::NotYet {
+                    self.not_yet.push(at);
+                }
+                for (channel, sample) in frame.iter_mut().enumerate() {
+                    *sample = match *mark {
+                        FrameState::Audio => Ring::sample(
+                            at ^ (self.versions[self.index(at).unwrap()] as u32) << 24,
+                            channel,
+                        ),
+                        _ => 0.0,
+                    };
+                }
+            }
+        }
+
+        fn lost_frames(&mut self, position: u32, lost: &mut [bool]) {
+            for (index, lost) in lost.iter_mut().enumerate() {
+                *lost = self.state(position.wrapping_add(index as u32)) == FrameState::Lost;
+            }
+        }
+
+        fn read_marks(&mut self, position: u32, marks: &mut [FrameState]) {
+            for (index, mark) in marks.iter_mut().enumerate() {
+                let at = position.wrapping_add(index as u32);
+                *mark = self.state(at);
+                if *mark == FrameState::NotYet {
+                    self.not_yet.push(at);
+                }
+            }
+        }
+
+        fn newest(&mut self) -> Option<u32> {
+            self.tells.then_some(self.head)
+        }
+
+        fn generation(&mut self) -> Option<u64> {
+            let generation = self.tells.then_some(self.generation);
+            if self.reset_after > 0 {
+                self.reset_after -= 1;
+                if self.reset_after == 0 {
+                    self.generation += 2;
+                    self.head = self.base;
+                }
+            }
+            generation
+        }
+
+        fn arrived_late_frames(&mut self) -> u64 {
+            self.late
+        }
+
+        fn restarts(&mut self) -> (u64, Option<u32>) {
+            (self.restarts, None)
+        }
+    }
+
+    struct Random(u64);
+
+    impl Random {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 % n
+        }
+    }
+
+    /// Plays the same stream through a playout that keeps halved audio and
+    /// one that halves every block afresh, with packets that go missing and
+    /// come late (none after its time, so the source never says late),
+    /// and audio read close behind the newest frame: every block must come
+    /// out the same, bit for bit.
+    fn the_same_as_halving_afresh(stream: u32, output: u32, block: usize, seed: u64) -> u64 {
+        let channels = 3;
+        let start = 0xffff_f000u32; // 4,096 frames before the wrap: every case crosses it
+        let packet = stream / 1000;
+        let step = stream as f64 / output as f64;
+        let blocks = (150.0f64).min(6e5 / (block as f64 * step)) as usize;
+        let frames = 100_000 + (blocks as f64 * block as f64 * step) as usize + 100_000;
+        let mut ring = Ring {
+            channels,
+            base: start.wrapping_sub(100_000),
+            written: vec![false; frames],
+            head: start.wrapping_sub(100_000),
+            tells: true,
+            late: 0,
+            restarts: 0,
+            generation: 0,
+            versions: vec![0; frames],
+            reset_after: 0,
+            not_yet: Vec::new(),
+        };
+        let mut afresh = ring.clone();
+        afresh.tells = false;
+        let mut kept = Playout::new(channels, stream, output);
+        let mut plain = Playout::new(channels, stream, output);
+        let mut random = Random(seed);
+        let mut missing: Vec<u32> = Vec::new();
+        let mut target = start as f64;
+        let reach = kept.reach_ahead() as f64;
+        let mut out_kept = vec![0f32; block * channels];
+        let mut out_plain = vec![0f32; block * channels];
+        let mut wrapped = false;
+        for _ in 0..blocks {
+            // Packets up to somewhere around what this block needs: now
+            // short of it, now well past it.
+            let end = target + block as f64 * step + reach;
+            let wanted =
+                (end as i64 + random.below(6 * packet as u64) as i64 - 3 * packet as i64) as u32;
+            while wanted.wrapping_sub(ring.head) as i32 > 0 {
+                let first = ring.head;
+                ring.head = first.wrapping_add(packet);
+                if random.below(6) == 0 {
+                    missing.push(first);
+                } else {
+                    for at in 0..packet {
+                        let index = ring.index(first.wrapping_add(at)).unwrap();
+                        ring.written[index] = true;
+                    }
+                }
+            }
+            // Some missing packets come, out of order, while still ahead.
+            missing.retain(|&first| {
+                let played = (target as i64 - first as i64) as i32 >= 0;
+                if !played && random.below(3) == 0 {
+                    for at in 0..packet {
+                        let index = ring.index(first.wrapping_add(at)).unwrap();
+                        ring.written[index] = true;
+                    }
+                    return false;
+                }
+                true
+            });
+            afresh.written.copy_from_slice(&ring.written);
+            afresh.head = ring.head;
+            let whole = target.floor();
+            let at = (whole as i64 as u32, target - whole);
+            kept.render(&mut ring, at, &mut out_kept);
+            plain.render(&mut afresh, at, &mut out_plain);
+            assert!(
+                out_kept
+                    .iter()
+                    .zip(&out_plain)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "{stream} to {output} Hz, {block}-frame blocks: kept audio differs"
+            );
+            target += block as f64 * step * (1.0 + 30e-6);
+            if target >= u32::MAX as f64 {
+                target -= 4_294_967_296.0;
+                wrapped = true;
+            }
+        }
+        assert!(
+            wrapped,
+            "{stream} to {output} Hz, {block}-frame blocks: never wrapped"
+        );
+        assert_eq!(plain.cache_hits, 0);
+        kept.cache_hits
+    }
+
+    #[test]
+    fn kept_halved_audio_is_never_older_than_audio_that_came_late() {
+        for (stream, output) in [
+            (96_000, 48_000),
+            (192_000, 48_000),
+            (176_400, 44_100),
+            (88_200, 48_000),
+            (768_000, 44_100),
+        ] {
+            for (block, seed) in [(32, 1), (256, 2), (1024, 3)] {
+                let hits = the_same_as_halving_afresh(stream, output, block, seed);
+                assert!(hits > 0, "{stream} to {output} Hz: nothing was kept");
+            }
+        }
+    }
+
+    /// A ring's reader that does not say what it holds: a playout reading
+    /// it halves every block afresh.
+    struct Afresh(crate::ring::RingReader);
+
+    impl FrameSource for Afresh {
+        fn read_frames(&mut self, position: u32, out: &mut [f32]) {
+            FrameSource::read_frames(&mut self.0, position, out);
+        }
+
+        fn lost_frames(&mut self, position: u32, lost: &mut [bool]) {
+            FrameSource::lost_frames(&mut self.0, position, lost);
+        }
+
+        fn read_frames_marked(&mut self, position: u32, out: &mut [f32], marks: &mut [FrameState]) {
+            FrameSource::read_frames_marked(&mut self.0, position, out, marks);
+        }
+
+        fn played_to(&mut self, end: u32) {
+            FrameSource::played_to(&mut self.0, end);
+        }
+
+        fn arrivals(&mut self, position: u32, frames: u32) -> Option<(u32, u32)> {
+            FrameSource::arrivals(&mut self.0, position, frames)
+        }
+
+        fn restarts(&mut self) -> (u64, Option<u32>) {
+            FrameSource::restarts(&mut self.0)
+        }
+
+        fn arrived_late_frames(&mut self) -> u64 {
+            FrameSource::arrived_late_frames(&mut self.0)
+        }
+    }
+
+    /// What happens to the stream once the kept audio is warm.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Event {
+        /// The ring forgets the stream and a new one is put at the same
+        /// timestamps, with no restart counted (a restart whose packets
+        /// all lay too far back, counted earlier).
+        Reset,
+        /// Frames held and not yet played are put again with other audio
+        /// (an old stream's packet over a new one's).
+        Rewrite,
+        /// The same audio again (a duplicate, a second leg).
+        Duplicate,
+        /// A missing packet comes after part of it played.
+        LateFill,
+        /// A restart counted, then the ring forgotten.
+        Restart,
+        /// The target jumps 100 ms ahead.
+        Jump,
+    }
+
+    fn ring_sample(at: u32, channel: usize, version: u32) -> f32 {
+        Ring::sample(at ^ version.wrapping_mul(0x5bd1_e995), channel)
+    }
+
+    /// The same stream through a real ring, read by a playout that keeps
+    /// halved audio and one that halves afresh: every block the same, bit
+    /// for bit, through `event`. Returns the frames the first kept.
+    fn through_a_ring(stream: u32, output: u32, block: usize, event: Event) -> u64 {
+        let channels = 2;
+        let packet = stream / 1000;
+        let (mut writer, reader) = crate::ring::ring(channels, 1 << 17);
+        let mut kept_source = reader.clone();
+        let mut afresh = Afresh(reader);
+        let mut kept = Playout::new(channels, stream, output);
+        let mut plain = Playout::new(channels, stream, output);
+        let step = stream as f64 / output as f64;
+        let reach = kept.reach_ahead() as f64;
+        // Starts a few blocks short of the u32 wrap, so most cases cross it.
+        let start = u32::MAX - (6.0 * block as f64 * step) as u32 - 2_000;
+        let mut target = start as f64;
+        let mut next = start.wrapping_sub(20 * packet);
+        let mut version = 0u32;
+        let mut random = Random(0x2545_f491 ^ stream as u64 ^ block as u64);
+        let mut missing: Vec<u32> = Vec::new();
+        let audio = |first: u32, version: u32| -> Vec<f32> {
+            (0..packet * channels as u32)
+                .map(|i| {
+                    ring_sample(
+                        first.wrapping_add(i / channels as u32),
+                        (i % channels as u32) as usize,
+                        version,
+                    )
+                })
+                .collect()
+        };
+        let event_at = 40;
+        let mut out_kept = vec![0f32; block * channels];
+        let mut out_plain = vec![0f32; block * channels];
+        let mut hits_before = 0;
+        for n in 0..80 {
+            if n == event_at {
+                hits_before = kept.cache_hits;
+                let at = target as i64 as u32;
+                match event {
+                    Event::Reset | Event::Restart => {
+                        if event == Event::Restart {
+                            writer.note_restart();
+                        }
+                        writer.reset();
+                        version += 1;
+                        // The new stream from a little behind where
+                        // playing is, as its packets arrive.
+                        next = at.wrapping_sub(4 * packet);
+                    }
+                    Event::Rewrite | Event::Duplicate => {
+                        // Every packet from the read position to the newest.
+                        let mut first = at.wrapping_sub(at % packet);
+                        let head = writer.head().unwrap();
+                        while head.wrapping_sub(first.wrapping_add(packet)) as i32 >= 0 {
+                            let v = match event {
+                                Event::Rewrite => version + 7,
+                                _ => version,
+                            };
+                            if !missing.contains(&first) {
+                                writer.put(first, &audio(first, v));
+                            }
+                            first = first.wrapping_add(packet);
+                        }
+                    }
+                    Event::LateFill => {
+                        // The packet being played now, kept back since the
+                        // start, comes; what of it played is late.
+                        let first = at.wrapping_sub(at % packet);
+                        writer.put(first, &audio(first, version));
+                        let played = writer.played().unwrap();
+                        let late = played.wrapping_sub(first) as i32;
+                        writer.note_late(late.clamp(0, packet as i32) as u64);
+                        missing.retain(|&m| m != first);
+                    }
+                    Event::Jump => target += stream as f64 * 0.1,
+                }
+            }
+            // Packets up to around what this block needs.
+            let end = target + block as f64 * step + reach;
+            let wanted =
+                (end as i64 + random.below(6 * packet as u64) as i64 - 3 * packet as i64) as u32;
+            while wanted.wrapping_sub(next) as i32 > 0 {
+                let first = next;
+                next = next.wrapping_add(packet);
+                // The packet the late fill brings is kept back.
+                let late_one = event == Event::LateFill && n < event_at && {
+                    let at = (start as f64 + event_at as f64 * block as f64 * step) as i64 as u32;
+                    let due = at.wrapping_sub(at % packet);
+                    first.wrapping_sub(due.wrapping_sub(2 * packet)) <= 4 * packet
+                };
+                if late_one || random.below(8) == 0 {
+                    missing.push(first);
+                } else {
+                    writer.put(first, &audio(first, version));
+                }
+            }
+            // Some missing packets come, out of order, before they play.
+            let played = writer.played();
+            missing.retain(|&first| {
+                let ahead = played.is_none_or(|p| first.wrapping_sub(p) as i32 > 0);
+                if ahead && random.below(3) == 0 && event != Event::LateFill {
+                    writer.put(first, &audio(first, version));
+                    return false;
+                }
+                true
+            });
+            let whole = target.floor();
+            let at = (whole as i64 as u32, target - whole);
+            kept.render(&mut kept_source, at, &mut out_kept);
+            plain.render(&mut afresh, at, &mut out_plain);
+            assert!(
+                out_kept
+                    .iter()
+                    .zip(&out_plain)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "{stream} to {output} Hz, {block}-frame blocks, {event:?}: block {n} differs"
+            );
+            target += block as f64 * step * (1.0 + 30e-6);
+            if target >= 4_294_967_296.0 {
+                target -= 4_294_967_296.0;
+            }
+        }
+        assert_eq!(plain.cache_hits, 0);
+        assert!(
+            hits_before > 0,
+            "{stream} to {output} Hz, {event:?}: nothing kept before"
+        );
+        kept.cache_hits
+    }
+
+    #[test]
+    fn through_a_ring_kept_audio_plays_what_halving_afresh_does() {
+        for event in [
+            Event::Reset,
+            Event::Rewrite,
+            Event::Duplicate,
+            Event::LateFill,
+            Event::Restart,
+            Event::Jump,
+        ] {
+            for (stream, output, block) in [
+                (192_000, 48_000, 32),
+                (768_000, 44_100, 32),
+                (96_000, 48_000, 256),
+                (176_400, 44_100, 1024),
+            ] {
+                through_a_ring(stream, output, block, event);
+            }
+        }
+    }
+
+    #[test]
+    fn nothing_read_while_a_change_is_under_way_is_kept() {
+        // A writer stopped halfway through giving held frames other
+        // audio: the generation stays odd over two blocks while the
+        // frames change bit by bit. Kept or not, every block must be what
+        // halving afresh gives.
+        let frames = 400_000;
+        let mut ring = Ring {
+            channels: 2,
+            base: 0,
+            written: vec![true; frames],
+            head: 300_000,
+            tells: true,
+            late: 0,
+            restarts: 0,
+            generation: 0,
+            versions: vec![0; frames],
+            reset_after: 0,
+            not_yet: Vec::new(),
+        };
+        let (stream, output, block) = (192_000, 48_000, 32);
+        let step = stream as f64 / output as f64;
+        let mut kept = Playout::new(2, stream, output);
+        let mut plain = Playout::new(2, stream, output);
+        let mut out_kept = vec![0f32; block * 2];
+        let mut out_plain = vec![0f32; block * 2];
+        let mut target: f64 = 100_000.0;
+        for n in 0..40 {
+            let ahead = target as usize + 200;
+            match n {
+                // The change starts: odd, and the first half stored.
+                20 => {
+                    ring.generation += 1;
+                    ring.versions[ahead..ahead + 100].fill(1);
+                }
+                // Still under way: the rest stored, still odd.
+                21 => ring.versions[ahead - 128..ahead + 400].fill(1),
+                // Done: even.
+                22 => ring.generation += 1,
+                _ => {}
+            }
+            let mut afresh = ring.clone();
+            afresh.tells = false;
+            let whole = target.floor();
+            let at = (whole as u32, target - whole);
+            kept.render(&mut ring, at, &mut out_kept);
+            plain.render(&mut afresh, at, &mut out_plain);
+            assert!(
+                out_kept
+                    .iter()
+                    .zip(&out_plain)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "block {n} differs"
+            );
+            target += block as f64 * step;
+        }
+        assert!(kept.cache_hits > 0);
+    }
+
+    /// The room a mixer feed's playout reserves, for each pair of rates a
+    /// receiver takes, at 64 channels and at the most its ring allows.
+    #[test]
+    #[ignore]
+    fn print_reserved_bytes() {
+        let streams = [
+            44_100, 48_000, 88_200, 96_000, 176_400, 192_000, 352_800, 384_000,
+        ];
+        let devices = [
+            8_000, 16_000, 22_050, 32_000, 44_100, 48_000, 96_000, 192_000,
+        ];
+        for stream in streams {
+            let most = (16usize << 20) / (stream as usize).next_power_of_two();
+            for channels in [64, most.min(256)] {
+                for device in devices {
+                    let bytes = Playout::new(channels, stream, device).reserved_bytes();
+                    println!(
+                        "{stream} -> {device}, {channels} ch: {:.1} MiB",
+                        bytes as f64 / (1 << 20) as f64
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_block_read_again_counts_each_underrun_once() {
+        // The ring forgets all it held just after a block's first load of
+        // the generation: the block reads frames it kept as not yet there,
+        // finds the generation moved, and reads them again.
+        let frames = 200_000;
+        let mut ring = Ring {
+            channels: 1,
+            base: 0,
+            written: vec![true; frames],
+            head: 150_000,
+            tells: true,
+            late: 0,
+            restarts: 0,
+            generation: 0,
+            versions: vec![0; frames],
+            reset_after: 0,
+            not_yet: Vec::new(),
+        };
+        let (stream, output, block) = (192_000, 48_000, 32);
+        let mut playout = Playout::new(1, stream, output);
+        let mut out = vec![0f32; block];
+        let mut target: f64 = 100_000.0;
+        for n in 0..30 {
+            if n == 20 {
+                assert!(playout.cache_hits > 0);
+                // Just after this block's first load.
+                ring.reset_after = 1;
+            }
+            ring.not_yet.clear();
+            let whole = target.floor();
+            playout.render(&mut ring, (whole as u32, target - whole), &mut out);
+            let mut read = ring.not_yet.clone();
+            read.sort_unstable();
+            let before = read.len();
+            read.dedup();
+            assert_eq!(read.len(), before, "block {n} counts a frame twice");
+            if n == 20 {
+                assert!(before > 0, "the reset is read");
+            }
+            target += block as f64 * stream as f64 / output as f64;
+        }
+    }
+
+    #[test]
+    fn kept_played_frames_are_audio_whatever_comes_after_the_check() {
+        // The ring forgets everything just after a block's second load of
+        // the generation: what the block plays was kept, and was audio
+        // when checked, so nothing it plays is read as not yet there.
+        let frames = 200_000;
+        let mut ring = Ring {
+            channels: 1,
+            base: 0,
+            written: vec![true; frames],
+            head: 150_000,
+            tells: true,
+            late: 0,
+            restarts: 0,
+            generation: 0,
+            versions: vec![0; frames],
+            reset_after: 0,
+            not_yet: Vec::new(),
+        };
+        let (stream, output, block) = (192_000, 48_000, 32);
+        let mut playout = Playout::new(1, stream, output);
+        let mut out = vec![0f32; block];
+        let mut target: f64 = 100_000.0;
+        for _ in 0..20 {
+            let whole = target.floor();
+            playout.render(&mut ring, (whole as u32, target - whole), &mut out);
+            target += block as f64 * stream as f64 / output as f64;
+        }
+        let hits = playout.cache_hits;
+        assert!(hits > 0);
+        ring.reset_after = 2;
+        ring.not_yet.clear();
+        let whole = target.floor();
+        playout.render(&mut ring, (whole as u32, target - whole), &mut out);
+        assert!(playout.cache_hits > hits, "the block kept audio");
+        assert_eq!(ring.head, ring.base, "the ring forgot after the check");
+        assert!(
+            ring.not_yet.is_empty(),
+            "read after the check: {:?}",
+            &ring.not_yet[..1]
+        );
+    }
+
+    #[test]
+    fn a_gap_behind_where_playing_starts_is_not_counted() {
+        // A halved source is read from further behind the read position
+        // (up to 294 frames at 192 kHz, 47 when not halved); a gap there,
+        // before the kernel's own reach behind, is never played.
+        for stream in [48_000, 192_000] {
+            let mut ring = Ring {
+                channels: 1,
+                base: 0,
+                written: vec![true; 100_000],
+                head: 100_000,
+                tells: true,
+                late: 0,
+                restarts: 0,
+                generation: 0,
+                versions: vec![0; 100_000],
+                reset_after: 0,
+                not_yet: Vec::new(),
+            };
+            ring.written[9_800..9_900].fill(false);
+            let mut playout = Playout::new(1, stream, 48_000);
+            let mut out = [0f32; 256];
+            playout.render(&mut ring, (10_000, 0.0), &mut out);
+            assert_eq!(playout.stats().gaps, 0, "{stream} Hz");
+        }
+    }
+
+    #[test]
+    fn a_jump_a_restart_or_late_audio_drops_what_was_kept() {
+        let mut playout = Playout::new(1, 192_000, 48_000);
+        let mut ring = Ring {
+            channels: 1,
+            base: 0,
+            written: vec![true; 200_000],
+            head: 200_000,
+            tells: true,
+            late: 0,
+            restarts: 0,
+            generation: 0,
+            versions: vec![0; 200_000],
+            reset_after: 0,
+            not_yet: Vec::new(),
+        };
+        let mut out = [0f32; 256];
+        playout.render(&mut ring, (10_000, 0.0), &mut out);
+        playout.render(&mut ring, (11_024, 0.0), &mut out);
+        assert!(playout.cache_hits > 0);
+        // The same audio after a restart, read afresh.
+        let hits = playout.cache_hits;
+        playout.restart();
+        playout.render(&mut ring, (12_048, 0.0), &mut out);
+        assert_eq!(playout.cache_hits, hits);
+        // A jump well past the steering's reach.
+        playout.render(&mut ring, (100_000, 0.0), &mut out);
+        assert_eq!(playout.cache_hits, hits);
+        playout.render(&mut ring, (101_024, 0.0), &mut out);
+        assert!(playout.cache_hits > hits);
+        // Audio stored after its time, and a restart of the stream.
+        for (late, restarts) in [(1, 0), (1, 1)] {
+            (ring.late, ring.restarts) = (late, restarts);
+            let hits = playout.cache_hits;
+            let at = playout.position().unwrap();
+            playout.render(&mut ring, at, &mut out);
+            assert_eq!(playout.cache_hits, hits);
+            let at = playout.position().unwrap();
+            playout.render(&mut ring, at, &mut out);
+            assert!(playout.cache_hits > hits);
+        }
     }
 }

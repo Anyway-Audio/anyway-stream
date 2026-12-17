@@ -10,7 +10,9 @@ received stream's own clock, or this machine's). Part of
 - `Bridge` and `Owned` drive any card that implements `CardHost` (its
   owner side) and `line::CardIo` (its real-time side), on every system.
   On macOS the crate has the Paradiso sound card, `MacCard`
-  (`MacBridge`).
+  (`MacBridge`). On Linux, with the feature `pipewire` (PipeWire 0.3.50
+  or later and libclang to build), it has a card in PipeWire,
+  `pipewire::PwCard`, not yet run on a bench.
 - The real-time thread never allocates, frees, locks or prints.
 - The crate documentation (on docs.rs, for macOS) walks a host through it,
   from owning the card to stopping it.
