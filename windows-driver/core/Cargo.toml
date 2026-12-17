@@ -1,0 +1,33 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+[package]
+name = "paradiso-card-kcore"
+version = "0.1.0"
+edition = "2021"
+license = "MPL-2.0"
+description = "The Paradiso Windows sound card's Rust core: the card clock, the rings and sample conversion, no_std, linked into the kernel driver"
+repository = "https://github.com/TheChaseFiore/paradiso"
+publish = false
+
+# A workspace of its own: it builds a staticlib with panic = "abort" for
+# the driver, which the main workspace's profiles must not decide.
+[workspace]
+
+[lib]
+crate-type = ["staticlib"]
+path = "src/lib.rs"
+
+[dependencies]
+paradiso-card-layout = { path = "../../macos-driver/layout", default-features = false }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+lto = true
+codegen-units = 1
+opt-level = 3
+debug = 1
