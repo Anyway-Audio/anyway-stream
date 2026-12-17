@@ -2054,7 +2054,7 @@ fn receive(
                         " | card: {} cycles with nothing new, {}{}",
                         card.empty(),
                         graph.short(),
-                        tap_words(card.dropped_padded())
+                        tap_words(card.tap_counts())
                     )
                 }
                 None => String::new(),
@@ -2250,13 +2250,21 @@ fn input_pick(channels: u16, device_channels: usize) -> Vec<u16> {
 }
 
 /// What `receive --card`'s status line adds of the stream's frames never
-/// handed to PipeWire, and those handed on as silence
-/// (`card::Source::dropped_padded`): nothing while both are 0.
-fn tap_words((dropped, padded): (u64, u64)) -> String {
-    match (dropped, padded) {
+/// handed to PipeWire, those handed on as silence (both a whole block at a
+/// time: a cycle the receiver was late for, or PipeWire's converter at
+/// another rate), and those PipeWire asked for beyond its buffer
+/// (`card::Source::tap_counts`): nothing while all are 0.
+fn tap_words((dropped, padded, short): (u64, u64, u64)) -> String {
+    let mut words = match (dropped, padded) {
         (0, 0) => String::new(),
-        _ => format!(", {dropped} frames dropped and {padded} silent for PipeWire's converter"),
+        _ => format!(
+            ", {dropped} frames dropped and {padded} silent (late cycles or rate conversion)"
+        ),
+    };
+    if short > 0 {
+        words.push_str(&format!(", {short} frames asked beyond the card's buffer"));
     }
+    words
 }
 
 /// What `send --input` says of the rate it captures at, for a stream at
@@ -2274,10 +2282,16 @@ fn input_rate_line(device_rate: u32, stream_rate: u32, hardware: bool, listed: b
              converted, but {drift}."
         )
     } else if device_rate == stream_rate {
+        // Linux's sound servers are named; elsewhere the system's own.
+        let server = if cfg!(target_os = "linux") {
+            "a sound server (PipeWire, PulseAudio)"
+        } else {
+            "the system's audio service"
+        };
         format!(
             "The input is opened at the stream's {stream_rate} Hz: Paradiso converts no rate, \
-             but the device is not known to be hardware, and a sound server (PipeWire, \
-             PulseAudio) behind it may convert from its own rate. Also, {drift}."
+             but the device is not known to be hardware, and {server} behind it may convert \
+             from its own rate. Also, {drift}."
         )
     } else if !listed {
         format!(
@@ -3197,6 +3211,29 @@ fn send_failed_entirely(sent: u64, failed: u64) -> bool {
 mod tests {
     use super::*;
     use paradiso::ptp_service::Serve;
+
+    #[test]
+    fn the_recording_cards_counts_are_said_only_when_there_are_any() {
+        assert_eq!(tap_words((0, 0, 0)), "");
+        assert_eq!(
+            tap_words((240, 0, 0)),
+            ", 240 frames dropped and 0 silent (late cycles or rate conversion)"
+        );
+        assert_eq!(
+            tap_words((0, 0, 7)),
+            ", 7 frames asked beyond the card's buffer"
+        );
+    }
+
+    #[test]
+    fn a_sound_server_is_named_only_where_it_runs() {
+        let line = input_rate_line(48_000, 48_000, false, true);
+        assert_eq!(
+            line.contains("PipeWire"),
+            cfg!(target_os = "linux"),
+            "{line}"
+        );
+    }
 
     #[test]
     fn the_grandmasters_time_is_said() {

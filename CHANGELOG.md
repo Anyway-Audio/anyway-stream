@@ -9,7 +9,8 @@ marked **Breaking**. From beta 1 see "What beta means" below.
 
 Sound cards at the stream's own rate (F-1). Rates other than 48 kHz are
 tested on loopback, and with PipeWire 1.6.12 on one machine, only. The
-`pipewire` build feature now needs PipeWire 0.3.49 or later.
+`pipewire` build feature now needs PipeWire 0.3.50 or later (its development
+headers); the build says so plainly when pkg-config finds an older one.
 
 **Breaking**, `paradiso-card-bridge` (on the sound cards' alpha track):
 `Silence::Rate` gains `card`, the rate the card runs at, and the
@@ -37,17 +38,26 @@ test-support constructor `Silence::rate` takes it.
   `--card-cycle-ms`; in a graph at another rate the cycle forced is the
   nearest in the graph's frames, and is set again whenever the graph's
   rate changes. Where the two rates do not divide evenly (44.1 kHz in a
-  48 kHz graph) the words give the packets a second `send --card` loses
-  (0.79 at 44.1 kHz in 1 ms packets and 5 ms cycles).
+  48 kHz graph) the words say what is lost and how often: for `send
+  --card` at 44.1 kHz in 1 ms packets and 5 ms cycles, a cycle (5
+  packets) sent silent about every 6.3 s.
 - Fixed, `receive --card`: a card whose rate PipeWire's graph did not run
-  at (a stream at 96 kHz in a 48 kHz graph, say) handed the converter a
-  whole cycle when it asked for a little less. PipeWire kept the rest,
-  skipped the card's next callback and played that cycle short: a
-  recording program heard about half of every cycle as silence (measured
-  with PipeWire 1.6.12; in 0.1.0-beta.2 as well). The card now hands on
-  exactly what is asked (`pw_buffer.requested`), from where the last
-  cycle ended, and its status line counts frames dropped (the stream
-  gave more than was asked, a cycle at a time) and handed on as silence.
+  at handed the converter a whole cycle each time, whatever it asked
+  for. With a stream at 44.1 kHz in a 48 kHz graph the converter asks for
+  a little less; PipeWire kept the rest, skipped the card's next callback
+  and played that cycle short. Measured with PipeWire 1.6.12, a program
+  recording the card heard about half of the time as silence: 51.5%, in
+  526 runs of 217 to 231 frames over 4.4 s, with 0.1.0-beta.2's own
+  command; 54% with the development code before this fix. (Other pairs
+  failed in other ways in 0.1.0-beta.2, which also forced the card's
+  cycle in the graph's frames: a 96 kHz card in a 48 kHz graph ran
+  10 ms graph cycles for each 5 ms of stream, inferred from the code,
+  not measured.) The card now hands on exactly what is asked
+  (`pw_buffer.requested`), from where the last cycle ended, half a cycle
+  behind the newest frame. A mismatch of rates shows as a whole block
+  now and then, never as lone frames: the stream giving more than is
+  taken drops a cycle, and less makes one block of silence. The status
+  line counts both, and frames asked for beyond the card's buffer.
 - `paradiso-card-bridge`: the card and its streams run at one rate,
   44.1, 48, 88.2, 96, 176.4 or 192 kHz, in 125, 250, 333 µs or 1 ms
   packets: `BridgeConfig::rate` and `packet_time_us` (defaults 48 kHz,

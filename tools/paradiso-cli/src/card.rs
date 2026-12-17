@@ -128,17 +128,24 @@ impl Feed {
 /// cycle. While PipeWire's graph runs at the card's rate it asks for
 /// exactly that cycle. At another rate its converter asks for what it
 /// needs, a little more or less than a cycle, and is handed exactly that,
-/// from where the last cycle ended: each frame once, in order. Handing it
+/// from where the last cycle ended: each frame once, in order. (Handing it
 /// more than it asks leaves the rest in PipeWire's buffer, and PipeWire
-/// then skips the card's next callback and plays that cycle short. When a
-/// whole cycle would be left waiting the tap catches up to the newest
-/// frames (counted as dropped); when the converter asks for more than is
-/// there, the rest is silence (counted as padded).
+/// then skips the card's next callback and plays that cycle short.)
+///
+/// The tap reads half a cycle behind the newest frame written, a cushion
+/// that covers the converter asking a little more than was written. Both
+/// ways a mismatch shows as one whole block now and then, never as lone
+/// frames inside the audio: when a cycle and a half would be left waiting
+/// the tap catches up to the cushion (counted as dropped); when the
+/// cushion runs out it hands on one whole block of silence, which builds
+/// it again (counted as padded). A cycle the receiver is late for comes
+/// out the same way, and is counted as empty as well.
 #[cfg_attr(not(all(target_os = "linux", feature = "pipewire")), allow(dead_code))]
 pub struct Tap {
     reader: RingReader,
     channels: usize,
     cycle: u32,
+    cushion: u32,
     /// The next frame to hand on, once the first cycle has been.
     next: Option<u32>,
     /// The receiver's head at the last cycle.
@@ -146,6 +153,7 @@ pub struct Tap {
     empty: u64,
     dropped: u64,
     padded: u64,
+    short: u64,
 }
 
 impl Tap {
@@ -155,17 +163,19 @@ impl Tap {
             reader,
             channels,
             cycle,
+            cushion: cycle / 2,
             next: None,
             last: None,
             empty: 0,
             dropped: 0,
             padded: 0,
+            short: 0,
         }
     }
 
     /// Fills `out` (interleaved; as many frames as PipeWire asked for)
-    /// from where the last cycle ended, silence after the newest frame
-    /// written. False when nothing was handed on.
+    /// from where the last cycle ended, or with one whole block of silence
+    /// when less than that is waiting. False when nothing was handed on.
     #[cfg_attr(not(all(target_os = "linux", feature = "pipewire")), allow(dead_code))]
     pub fn take(&mut self, out: &mut [f32]) -> bool {
         let Some(head) = self.reader.head() else {
@@ -178,27 +188,45 @@ impl Tap {
         }
         self.last = Some(head);
         let frames = (out.len() / self.channels) as u32;
-        // From the start of the newest cycle, the first time.
-        let next = *self.next.get_or_insert(head.wrapping_sub(self.cycle));
+        let behind = |frames: u32| head.wrapping_sub(frames).wrapping_sub(self.cushion);
+        // The first time: from the newest cycle, less the cushion (the
+        // silence before the receiver's first frame).
+        let next = *self.next.get_or_insert(behind(self.cycle));
         let waiting = head.wrapping_sub(next) as i32;
-        let next = if !(0..=4 * (self.cycle + frames) as i32).contains(&waiting) {
-            // Not a frame after the last: the receiver started again.
-            head.wrapping_sub(frames.min(self.cycle))
-        } else if waiting - frames as i32 >= self.cycle as i32 {
-            // A whole cycle would be left waiting: catch up.
-            let to = head.wrapping_sub(frames);
+        let next = if !(0..=4 * (self.cycle + frames + self.cushion) as i32).contains(&waiting) {
+            // Not near the newest frame: the card's callbacks stopped for
+            // a while as the receiver went on writing. Start again behind
+            // the newest, counting what was passed over.
+            let to = behind(frames);
+            self.dropped += to.wrapping_sub(next).min(i32::MAX as u32) as u64;
+            to
+        } else if waiting - frames as i32 >= (self.cycle + self.cushion) as i32 {
+            // A cycle and a half would be left waiting: catch up to the
+            // cushion.
+            let to = behind(frames);
             self.dropped += to.wrapping_sub(next) as u64;
             to
         } else {
             next
         };
-        let available = (head.wrapping_sub(next) as usize).min(frames as usize);
-        let (audio, rest) = out.split_at_mut(available * self.channels);
-        self.reader.read(next, audio);
-        rest.fill(0.0);
-        self.padded += (frames as usize - available) as u64;
-        self.next = Some(next.wrapping_add(available as u32));
-        available > 0
+        if (head.wrapping_sub(next) as i32) < frames as i32 {
+            // The cushion has run out: one whole block of silence builds
+            // it again.
+            out.fill(0.0);
+            self.padded += frames as u64;
+            self.next = Some(next);
+            return false;
+        }
+        self.reader.read(next, out);
+        self.next = Some(next.wrapping_add(frames));
+        true
+    }
+
+    /// Frames PipeWire asked for beyond what its buffer could take, and
+    /// so never given (counted by the caller, which sees the buffer).
+    #[cfg_attr(not(all(target_os = "linux", feature = "pipewire")), allow(dead_code))]
+    pub fn clamped(&mut self, frames: u64) {
+        self.short += frames;
     }
 
     /// Cycles that ran with nothing new written for them.
@@ -207,18 +235,24 @@ impl Tap {
         self.empty
     }
 
-    /// Frames written that were never handed on: the converter asked for
-    /// less than was written, until a whole cycle waited.
+    /// Frames written that were never handed on: a cycle at a time when
+    /// the converter takes less than is written, or after a late cycle.
     #[cfg_attr(not(all(target_os = "linux", feature = "pipewire")), allow(dead_code))]
     pub fn dropped(&self) -> u64 {
         self.dropped
     }
 
-    /// Frames handed on as silence because the converter asked for more
-    /// than had been written.
+    /// Frames handed on as silence, a whole block at a time: when the
+    /// converter takes more than is written, or the receiver is late.
     #[cfg_attr(not(all(target_os = "linux", feature = "pipewire")), allow(dead_code))]
     pub fn padded(&self) -> u64 {
         self.padded
+    }
+
+    /// Frames asked for beyond what PipeWire's buffer could take.
+    #[cfg_attr(not(all(target_os = "linux", feature = "pipewire")), allow(dead_code))]
+    pub fn short(&self) -> u64 {
+        self.short
     }
 }
 
@@ -314,16 +348,21 @@ impl GraphRate {
                 let drift = self.drift(card_rate, cycle_frames);
                 if drift != 0.0 {
                     words.push_str(&match way {
+                        Way::Send { packet } if drift < 0.0 => format!(
+                            " The card's cycle is not a whole number of the graph's frames: \
+                             PipeWire hands over about {:.1} frames a second fewer than are \
+                             sent, so a cycle ({} packets) is sent silent about every {:.1} s \
+                             (computed; the status line counts them).",
+                            -drift,
+                            cycle_frames / packet.max(1),
+                            cycle_frames as f64 / -drift
+                        ),
                         Way::Send { packet } => format!(
                             " The card's cycle is not a whole number of the graph's frames: \
-                             about {:.2} packets a second are {} (computed; the status line \
-                             counts them).",
-                            drift.abs() / packet.max(1) as f64,
-                            if drift > 0.0 {
-                                "passed over"
-                            } else {
-                                "sent silent"
-                            }
+                             PipeWire hands over about {drift:.1} frames a second more than are \
+                             sent, so a packet is passed over about every {:.1} s (computed; \
+                             the status line counts them).",
+                            packet as f64 / drift
                         ),
                         Way::Record if drift < 0.0 => format!(
                             " The card's cycle is not a whole number of the graph's frames: \
@@ -336,8 +375,10 @@ impl GraphRate {
                         Way::Record => format!(
                             " The card's cycle is not a whole number of the graph's frames: \
                              PipeWire's converter takes about {drift:.1} frames a second more \
-                             than the stream gives, handed on as silence (computed; counted on \
-                             the status line)."
+                             than the stream gives, so a block of silence (as long as the \
+                             converter's request) is handed on about every {:.1} s (computed; \
+                             counted on the status line).",
+                            cycle_frames as f64 / drift
                         ),
                     });
                 }
@@ -457,8 +498,8 @@ impl Source {
         0
     }
 
-    pub fn dropped_padded(&self) -> (u64, u64) {
-        (0, 0)
+    pub fn tap_counts(&self) -> (u64, u64, u64) {
+        (0, 0, 0)
     }
 
     pub fn graph(&self) -> GraphRate {
@@ -601,12 +642,14 @@ mod pw {
     }
 
     impl Source {
-        /// Frames of the stream never handed on, and frames handed on as
-        /// silence (see [`Tap`]).
-        pub fn dropped_padded(&self) -> (u64, u64) {
+        /// Frames of the stream never handed on, frames handed on as
+        /// silence, and frames asked for beyond what PipeWire's buffer
+        /// could take (see [`Tap`]).
+        pub fn tap_counts(&self) -> (u64, u64, u64) {
             (
                 self.counts.dropped.load(Ordering::Relaxed),
                 self.counts.padded.load(Ordering::Relaxed),
+                self.counts.short.load(Ordering::Relaxed),
             )
         }
 
@@ -662,6 +705,7 @@ mod pw {
         empty: AtomicU64,
         dropped: AtomicU64,
         padded: AtomicU64,
+        short: AtomicU64,
     }
 
     /// Makes a card called `name` that programs can play to, with
@@ -885,11 +929,13 @@ mod pw {
                                 let frames = (bytes.len() / stride)
                                     .min(want)
                                     .min(scratch.len() / channels);
+                                tap.clamped((want - frames) as u64);
                                 let block = &mut scratch[..frames * channels];
                                 tap.take(block);
                                 counts.empty.store(tap.empty(), Ordering::Relaxed);
                                 counts.dropped.store(tap.dropped(), Ordering::Relaxed);
                                 counts.padded.store(tap.padded(), Ordering::Relaxed);
+                                counts.short.store(tap.short(), Ordering::Relaxed);
                                 let whole = bytes.as_chunks_mut::<4>().0;
                                 for (bytes, sample) in whole.iter_mut().zip(block.iter()) {
                                     *bytes = sample.to_le_bytes();
@@ -1234,9 +1280,19 @@ mod tests {
             .words(44_100, 240, send)
             .unwrap();
         assert!(
-            inexact.contains("about 0.79 packets a second are sent silent"),
+            inexact.contains("a cycle (5 packets) is sent silent about every 6.3 s"),
             "{inexact}"
         );
+        // The other way (a 48 kHz card in a 44.1 kHz graph).
+        let over = GraphRate::plan(48_000, 240, 44_100)
+            .words(48_000, 240, send)
+            .unwrap();
+        assert!(over.contains("passed over about every 0.4 s"), "{over}");
+        let padded = GraphRate::plan(48_000, 240, 44_100)
+            .words(48_000, 240, Way::Record)
+            .unwrap();
+        assert!(padded.contains("block of silence"), "{padded}");
+        assert!(padded.contains("about every 2.2 s"), "{padded}");
         let recorded = GraphRate::plan(44_100, 240, 48_000)
             .words(44_100, 240, Way::Record)
             .unwrap();
@@ -1319,14 +1375,29 @@ mod tests {
         );
     }
 
-    /// A recording card at `rate`, recorded by `pw-record` at the card's
-    /// rate while the receiver's side writes a steady 0.5 a cycle at a
-    /// time: what the program records holds no silence once it runs,
-    /// whether the graph runs at the card's rate or PipeWire converts.
-    /// Gives the frames recorded, those in its middle that were silent,
-    /// and the tap's dropped and padded counts.
+    /// What a program recording from a card heard.
     #[cfg(all(target_os = "linux", feature = "pipewire"))]
-    fn record_from_card(rate: u32, seconds: u64) -> (GraphRate, usize, usize, (u64, u64)) {
+    #[derive(Debug)]
+    struct Recorded {
+        graph: GraphRate,
+        /// Frames recorded.
+        frames: usize,
+        /// In the middle of the recording, runs of frames off the steady
+        /// 0.5 written by more than 0.02: shorter than a quarter cycle
+        /// (lone frames, clicks), and longer (whole blocks of silence).
+        lone: usize,
+        blocks: usize,
+        /// The first runs off it: where in the middle, and how long.
+        runs: Vec<(usize, usize)>,
+        /// The tap's dropped, padded and short counts.
+        counts: (u64, u64, u64),
+    }
+
+    /// A recording card at `rate`, recorded by `pw-record` at the card's
+    /// rate for `seconds` while the receiver's side writes a steady 0.5 a
+    /// cycle at a time.
+    #[cfg(all(target_os = "linux", feature = "pipewire"))]
+    fn record_from_card(rate: u32, seconds: u64) -> Recorded {
         let packet = if rate.is_multiple_of(48_000) {
             rate / 1000
         } else {
@@ -1397,11 +1468,42 @@ mod tests {
         // start, and the recorder stopped mid-cycle).
         let edge = rate as usize / 5;
         let middle = &left[edge.min(left.len())..left.len().saturating_sub(edge)];
-        let silent = middle.iter().filter(|v| v.abs() < 0.05).count();
+        // Every run of frames off the steady value, runs a few frames
+        // apart taken as one (the converters ring for a frame or two
+        // after a step): a lone frame of silence comes out of the two
+        // converters as a dip of a few frames, far shorter than a quarter
+        // cycle; a block of silence as one run about as long as the block.
+        let mut runs: Vec<(usize, usize)> = vec![];
+        let mut run = 0usize;
+        for (at, value) in middle.iter().chain([&0.5]).enumerate() {
+            if (value - 0.5).abs() > 0.02 {
+                run += 1;
+                continue;
+            }
+            if run > 0 {
+                let start = at - run;
+                match runs.last_mut() {
+                    Some((first, length)) if start - (*first + *length) < 8 => {
+                        *length = at - *first;
+                    }
+                    _ => runs.push((start, run)),
+                }
+            }
+            run = 0;
+        }
+        let quarter = cycle as usize / 4;
+        let lone = runs.iter().filter(|(_, length)| *length < quarter).count();
+        let blocks = runs.len() - lone;
+        runs.truncate(20);
         eprintln!("graph over time (ms): {seen:?}");
-        let first_silent = middle.iter().position(|v| v.abs() < 0.05);
-        eprintln!("first silent frame in the middle: {first_silent:?} (middle starts 200 ms after the recording)");
-        (source.graph(), left.len(), silent, source.dropped_padded())
+        Recorded {
+            graph: source.graph(),
+            frames: left.len(),
+            lone,
+            blocks,
+            runs,
+            counts: source.tap_counts(),
+        }
     }
 
     /// 44.1 kHz in a 48 kHz graph: the converter takes 239.79 of the
@@ -1412,34 +1514,56 @@ mod tests {
     #[test]
     #[ignore = "needs a running PipeWire (graph at 48 kHz, 44.1 not allowed) and pw-record; makes a sound card in it for 20 s"]
     fn a_recording_card_at_44_1_khz_drops_what_its_plan_says() {
-        let (graph, _, silent, (dropped, padded)) = record_from_card(44_100, 20);
-        let planned = -graph.drift(44_100, 240) * 20.0;
+        let heard = record_from_card(44_100, 20);
+        let planned = -heard.graph.drift(44_100, 240) * 20.0;
+        eprintln!("{heard:?}; planned about {planned:.0} dropped over 20 s, a cycle at a time");
+        assert_eq!((heard.lone, heard.blocks), (0, 0));
+        assert!((heard.counts.0 as f64 - planned).abs() <= 240.0 + 60.0);
+    }
+
+    /// The other way: a 48 kHz card in a 44.1 kHz graph, where the
+    /// converter takes 240.54 of the card's frames a cycle against the
+    /// 240 written. Whole blocks of silence about every 2.2 s, as the
+    /// plan says, and never a lone silent frame.
+    #[cfg(all(target_os = "linux", feature = "pipewire"))]
+    #[test]
+    #[ignore = "needs a running PipeWire whose graph runs at 44.1 kHz (default.clock.allowed-rates = [ 44100 ]) and pw-record; makes a sound card in it for 10 s"]
+    fn a_recording_card_at_48_khz_in_a_44_1_khz_graph_pads_whole_blocks_only() {
+        let heard = record_from_card(48_000, 10);
+        let drift = heard.graph.drift(48_000, 240);
         eprintln!(
-            "{graph:?}: dropped {dropped}, padded {padded}, {silent} silent; planned about \
-             {planned:.0} over 20 s, a cycle (240) at a time"
+            "{heard:?}; planned {drift:+.1} frames a second, a block about every {:.1} s",
+            240.0 / drift
         );
-        assert_eq!(silent, 0);
-        assert!(
-            (dropped as f64 - planned).abs() <= 240.0 + 60.0,
-            "{dropped}"
+        assert_eq!(
+            heard.graph,
+            GraphRate::Converted {
+                graph: 44_100,
+                quantum: 221
+            }
         );
+        assert_eq!(
+            heard.lone, 0,
+            "lone silent frames inside the audio: {:?}",
+            heard.runs
+        );
+        assert!(heard.counts.1 > 0, "the cushion never ran out in 10 s");
     }
 
     #[cfg(all(target_os = "linux", feature = "pipewire"))]
     #[test]
-    #[ignore = "needs a running PipeWire and pw-record; makes a sound card in it for a few seconds"]
+    #[ignore = "needs a running PipeWire (allowed rates 48 and 96 kHz) and pw-record; makes a sound card in it for a few seconds"]
     fn a_program_recording_from_the_card_hears_no_gap_at_any_rate() {
         for rate in [48_000, 96_000, 44_100, 192_000] {
-            let (graph, frames, silent, (dropped, padded)) = record_from_card(rate, 3);
-            eprintln!(
-                "{rate} Hz, {graph:?}: {frames} frames recorded, {silent} silent in the \
-                 middle; the tap dropped {dropped} and padded {padded}"
+            let heard = record_from_card(rate, 3);
+            eprintln!("{rate} Hz: {heard:?}");
+            assert!(heard.frames > rate as usize, "{rate} Hz: too few frames");
+            assert_eq!(
+                (heard.lone, heard.blocks),
+                (0, 0),
+                "{rate} Hz: {:?}",
+                heard.runs
             );
-            assert!(
-                frames > rate as usize,
-                "{rate} Hz: {frames} frames recorded"
-            );
-            assert_eq!(silent, 0, "{rate} Hz: silence recorded");
         }
     }
 
@@ -1482,10 +1606,18 @@ mod tests {
         )
     }
 
-    /// Writes one cycle for a recording card: frames numbered from
-    /// index * 4, as the receiver would.
+    /// Writes one cycle for a recording card, as the receiver would:
+    /// frame `f` (from index * 4) carries 100 + f, so that no frame is
+    /// silence.
     fn write_cycle(writer: &mut RingWriter, index: u32) {
-        write(writer, index);
+        let first = index * BLOCK;
+        let samples: Vec<f32> = (first..first + BLOCK).map(|f| 100.0 + f as f32).collect();
+        writer.put(first, &samples);
+    }
+
+    /// Frames `first..first + n` as written by [`write_cycle`].
+    fn frames(first: u32, n: u32) -> Vec<f32> {
+        (first..first + n).map(|f| 100.0 + f as f32).collect()
     }
 
     fn tapped(tap: &mut Tap) -> (bool, Vec<f32>) {
@@ -1501,66 +1633,22 @@ mod tests {
     }
 
     #[test]
-    fn a_converter_asking_less_than_a_cycle_gets_every_frame_until_a_cycle_waits() {
-        // PipeWire's converter, at a rate the cycle does not divide, asks
-        // for a little less than the cycle the receiver writes: each frame
-        // is handed on once and in order, and when a whole cycle would be
-        // left waiting the tap catches up to the newest, counting what it
-        // dropped. (Handing a whole cycle each time instead left a part
-        // in PipeWire's buffer; PipeWire then skipped the next cycle's
-        // callback and played that cycle short: about half of every cycle
-        // silent, measured with PipeWire 1.6.12 at 44.1 and 192 kHz.)
+    fn a_recording_program_gets_each_frame_once_in_order_half_a_cycle_behind() {
         let (mut writer, reader) = ring(1, 64);
         let mut tap = Tap::new(reader, 1, BLOCK);
-        let mut heard = Vec::new();
-        for index in 0..4 {
-            write_cycle(&mut writer, index);
-            let (fresh, out) = asked(&mut tap, 3);
-            assert!(fresh);
-            heard.push(out);
-        }
-        assert_eq!(
-            heard,
-            vec![
-                vec![0.0, 1.0, 2.0],
-                vec![3.0, 4.0, 5.0],
-                vec![6.0, 7.0, 8.0],
-                vec![13.0, 14.0, 15.0]
-            ]
-        );
-        assert_eq!((tap.dropped(), tap.padded(), tap.empty()), (4, 0, 0));
-    }
-
-    #[test]
-    fn a_converter_asking_more_than_a_cycle_gets_every_frame_once_and_silence() {
-        let (mut writer, reader) = ring(1, 64);
-        let mut tap = Tap::new(reader, 1, BLOCK);
+        // The first cycle begins with the cushion: half a cycle of the
+        // silence before the receiver's first frame.
         write_cycle(&mut writer, 0);
-        assert_eq!(asked(&mut tap, 5), (true, vec![0.0, 1.0, 2.0, 3.0, 0.0]));
-        write_cycle(&mut writer, 1);
-        assert_eq!(asked(&mut tap, 5), (true, vec![4.0, 5.0, 6.0, 7.0, 0.0]));
-        // No frame is handed on twice.
-        assert_eq!(asked(&mut tap, 5), (false, vec![0.0; 5]));
-        assert_eq!((tap.dropped(), tap.padded(), tap.empty()), (0, 7, 1));
-    }
-
-    #[test]
-    fn a_recording_program_gets_each_cycle_once_in_order() {
-        let (mut writer, reader) = ring(1, 64);
-        let mut tap = Tap::new(reader, 1, BLOCK);
-        for index in 0..6 {
+        assert_eq!(tapped(&mut tap), (true, vec![0.0, 0.0, 100.0, 101.0]));
+        for index in 1..6 {
             write_cycle(&mut writer, index);
-            let first = (index * BLOCK) as f32;
-            assert_eq!(
-                tapped(&mut tap),
-                (true, vec![first, first + 1.0, first + 2.0, first + 3.0])
-            );
+            assert_eq!(tapped(&mut tap), (true, frames(index * BLOCK - 2, BLOCK)));
         }
-        assert_eq!(tap.empty(), 0);
+        assert_eq!((tap.empty(), tap.dropped(), tap.padded()), (0, 0, 0));
     }
 
     #[test]
-    fn a_cycle_with_nothing_new_is_silence_not_the_last_block_again() {
+    fn a_cycle_with_nothing_new_is_one_block_of_silence_not_the_last_block_again() {
         let (mut writer, reader) = ring(1, 64);
         let mut tap = Tap::new(reader, 1, BLOCK);
         // Before the receiver has written anything: silence, no fault.
@@ -1569,14 +1657,86 @@ mod tests {
 
         write_cycle(&mut writer, 0);
         assert!(tapped(&mut tap).0);
-        // A cycle the receiver did not start: nothing new was written.
+        // A cycle the receiver did not start: the cushion (2) does not
+        // cover it, so a whole block of silence, and nothing is skipped.
         assert_eq!(tapped(&mut tap), (false, vec![0.0; 4]));
-        assert_eq!(tap.empty(), 1);
-
-        // If the receiver got ahead, the newest block is the one heard.
+        assert_eq!((tap.empty(), tap.padded()), (1, 4));
         write_cycle(&mut writer, 1);
+        assert_eq!(tapped(&mut tap), (true, frames(2, 4)));
+
+        // If the receiver got a cycle and a half ahead, the tap catches
+        // up to half a cycle behind the newest, dropping what it skips.
         write_cycle(&mut writer, 2);
-        assert_eq!(tapped(&mut tap), (true, vec![8.0, 9.0, 10.0, 11.0]));
-        assert_eq!(tap.dropped(), 4);
+        write_cycle(&mut writer, 3);
+        write_cycle(&mut writer, 4);
+        assert_eq!(tapped(&mut tap), (true, frames(14, 4)));
+        assert_eq!(tap.dropped(), 8);
+    }
+
+    #[test]
+    fn a_converter_asking_less_than_a_cycle_gets_every_frame_until_a_cycle_waits() {
+        // PipeWire's converter, at a rate the cycle does not divide, asks
+        // for a little less than the cycle the receiver writes: each frame
+        // is handed on once and in order, and when a cycle and a half
+        // would be left waiting the tap catches up to half a cycle behind
+        // the newest, counting what it dropped. (Handing a whole cycle
+        // each time instead left a part in PipeWire's buffer; PipeWire
+        // then skipped the next cycle's callback and played that cycle
+        // short.)
+        let (mut writer, reader) = ring(1, 64);
+        let mut tap = Tap::new(reader, 1, BLOCK);
+        let mut heard = Vec::new();
+        for index in 0..4 {
+            write_cycle(&mut writer, index);
+            heard.push(asked(&mut tap, 3).1);
+        }
+        assert_eq!(
+            heard,
+            vec![
+                vec![0.0, 0.0, 100.0],
+                frames(1, 3),
+                frames(4, 3),
+                frames(11, 3)
+            ]
+        );
+        assert_eq!((tap.dropped(), tap.padded(), tap.empty()), (4, 0, 0));
+    }
+
+    #[test]
+    fn a_converter_asking_more_than_a_cycle_gets_a_whole_block_of_silence_now_and_then() {
+        // The other way (a 48 kHz card in a 44.1 kHz graph): the converter
+        // asks for a little more than is written. The cushion covers it
+        // until it runs out; then one whole block of silence rebuilds it.
+        // Never a lone silent frame inside the audio.
+        let (mut writer, reader) = ring(1, 64);
+        let mut tap = Tap::new(reader, 1, BLOCK);
+        let mut heard = Vec::new();
+        for index in 0..4 {
+            write_cycle(&mut writer, index);
+            heard.push(asked(&mut tap, 5));
+        }
+        assert_eq!(
+            heard,
+            vec![
+                (true, vec![0.0, 0.0, 100.0, 101.0, 102.0]),
+                (true, frames(3, 5)),
+                (false, vec![0.0; 5]),
+                (true, frames(8, 5)),
+            ]
+        );
+        // A cycle with nothing new: the cushion (3 waiting) is too short.
+        assert_eq!(asked(&mut tap, 5), (false, vec![0.0; 5]));
+        assert_eq!((tap.dropped(), tap.padded(), tap.empty()), (0, 10, 1));
+    }
+
+    #[test]
+    fn frames_asked_beyond_what_the_buffer_holds_are_counted() {
+        let (mut writer, reader) = ring(1, 64);
+        let mut tap = Tap::new(reader, 1, BLOCK);
+        write_cycle(&mut writer, 0);
+        tap.clamped(7);
+        tap.clamped(0);
+        assert!(tapped(&mut tap).0);
+        assert_eq!(tap.short(), 7);
     }
 }
