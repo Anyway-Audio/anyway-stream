@@ -2037,6 +2037,7 @@ impl ReceiveSession {
             let events = events.clone();
             let ended = ended.clone();
             let retire = am824_status.clone();
+            let retire_on_exit = RetireOnExit(am824_status.clone());
             let failures = failures.clone();
             let last_packet = last_packet.clone();
             let receiver = receiver.clone();
@@ -2053,6 +2054,9 @@ impl ReceiveSession {
             std::thread::Builder::new()
                 .name("rtp-receive".into())
                 .spawn(move || {
+                    // However the thread ends (a panic included), its
+                    // AES3 state is no longer written.
+                    let _retire_on_exit = retire_on_exit;
                     // Woken promptly, so a packet is in the ring well
                     // before the sound card needs it.
                     let promoted = crate::realtime::promote_current_thread(1_000_000, 100_000);
@@ -2830,6 +2834,18 @@ impl ReceiveSession {
             let _ = thread.join();
         }
         if let Some(status) = &self.status {
+            status.retire();
+        }
+    }
+}
+
+/// Retires an AM824 stream's status board when dropped: held by the
+/// receiving thread, so that readers learn it has ended however it ends.
+struct RetireOnExit(Option<StatusReader>);
+
+impl Drop for RetireOnExit {
+    fn drop(&mut self) {
+        if let Some(status) = &self.0 {
             status.retire();
         }
     }

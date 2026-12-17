@@ -2610,7 +2610,8 @@ fn pair_reason_words(state: &PairState) -> String {
                 FallbackReason::NoBlockStart => "no block start seen",
                 FallbackReason::BlocksMisaligned => "every block misaligned",
                 FallbackReason::BlocksIncomplete => "every block cut by lost packets",
-                FallbackReason::CrcFailing => "every block's CRCC failed",
+                FallbackReason::CrcFailing => "blocks' CRCC failing",
+                FallbackReason::BlocksUnusable => "no block could be trusted",
                 _ => "no usable block",
             }
         ),

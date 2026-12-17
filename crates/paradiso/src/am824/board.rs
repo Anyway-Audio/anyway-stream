@@ -33,6 +33,10 @@ pub enum FallbackReason {
     BlocksIncomplete,
     /// Complete blocks came, but their CRCC failed (AES3-2 5.5.11).
     CrcFailing,
+    /// Complete blocks came, none failing its CRCC, but none could decide:
+    /// their alignment was borrowed and unproved (no CRCC, as in consumer
+    /// mode), or only one subframe's said linear PCM.
+    BlocksUnusable,
 }
 
 /// Whether an AES3 signal (a pair of subframe sequences) plays, and why.
@@ -101,6 +105,7 @@ impl PairState {
             PairReason::Fallback(FallbackReason::BlocksMisaligned) => 8,
             PairReason::Fallback(FallbackReason::BlocksIncomplete) => 9,
             PairReason::Fallback(FallbackReason::CrcFailing) => 10,
+            PairReason::Fallback(FallbackReason::BlocksUnusable) => 11,
         };
         let data = match self.data_sequence {
             Some(s) => 1 << 8 | u64::from(s & 1) << 9,
@@ -124,6 +129,7 @@ impl PairState {
             8 => PairReason::Fallback(FallbackReason::BlocksMisaligned),
             9 => PairReason::Fallback(FallbackReason::BlocksIncomplete),
             10 => PairReason::Fallback(FallbackReason::CrcFailing),
+            11 => PairReason::Fallback(FallbackReason::BlocksUnusable),
             _ => PairReason::Waiting,
         };
         PairState {
@@ -261,6 +267,10 @@ impl StatusBoard {
 /// Reads a stream's [`StatusBoard`] from any thread, without its receiver
 /// and without a lock. Cloned freely; the board lives as long as its
 /// receiver or any reader.
+///
+/// Reading never allocates or frees, but dropping the last reader after
+/// the receiver is gone frees the board: on a real-time thread, drop
+/// readers (or hand them off) outside the real-time loop.
 #[derive(Clone)]
 pub struct StatusReader(Arc<StatusBoard>);
 
@@ -384,6 +394,11 @@ mod tests {
                 None,
                 false,
             ),
+            (
+                PairReason::Fallback(FallbackReason::BlocksUnusable),
+                None,
+                false,
+            ),
             (PairReason::Waiting, None, false),
         ] {
             let state = PairState {
@@ -415,16 +430,21 @@ mod tests {
         let watcher = {
             let stop = stop.clone();
             std::thread::spawn(move || {
+                // Every byte of block n is n's low byte.
+                let whole = |got: SequenceStatus| {
+                    let n = got.block as u8;
+                    assert!(got.status.0.iter().all(|&b| b == n), "{got:?}");
+                };
                 let mut seen = 0u64;
                 while !stop.load(Ordering::Relaxed) {
                     if let Some(got) = reader.try_read(1) {
-                        // Every byte of block n is n's low byte.
-                        let n = got.block as u8;
-                        assert!(got.status.0.iter().all(|&b| b == n), "{got:?}");
+                        whole(got);
                         seen += 1;
                     }
                 }
-                seen
+                // At least once, however the threads were scheduled.
+                whole(reader.read(1).expect("published"));
+                seen + 1
             })
         };
         for n in 1..200_000u64 {

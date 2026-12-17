@@ -28,8 +28,10 @@ impl Packetizer {
     /// ones count up, wrapping at 65,535.
     ///
     /// For [`Encoding::Am824`] the AES3 signals carry the 48 kHz PCM
-    /// channel-status block ([`ChannelStatus::professional_pcm`]); give
-    /// another with [`Packetizer::with_channel_status`].
+    /// channel-status block ([`ChannelStatus::professional_pcm`]). **At
+    /// any other rate, give the stream's own** with
+    /// [`Packetizer::with_channel_status`]: otherwise every block states
+    /// 48 kHz. [`crate::send_session::SendSession`] does so.
     ///
     /// # Panics
     ///

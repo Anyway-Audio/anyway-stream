@@ -836,7 +836,12 @@ fn an_am824_sender_restart_misaligns_no_block() {
             sender.send_next(&mut source);
         }
         sent += sender.sent();
-        wait_for(|| receiver.counts().packets >= sent);
+        // A new sender's first packets are another's to the receiver
+        // until it follows it: counted apart, not in `packets`.
+        wait_for(|| {
+            let counts = receiver.counts();
+            counts.packets + counts.other_senders >= sent
+        });
         sender = open();
     }
     let counts = receiver.counts();
