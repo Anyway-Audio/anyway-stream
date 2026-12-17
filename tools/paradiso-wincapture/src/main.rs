@@ -2,25 +2,56 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! `paradiso-wincapture`: the stage 1 capture gate for the Paradiso Windows
-//! sound card. Opens the Paradiso capture endpoint in WASAPI shared mode,
-//! reads it for the given time, and reports the 1 kHz tone's frequency (left
-//! channel) and the stream's rate, both against QPC, and every discontinuity,
-//! including any splice of the frame ramp on the right channel (see
-//! `analysis.rs` for the method). Exit status 0 = pass, 1 = fail, 2 = could
-//! not measure.
+//! `paradiso-wincapture`: WASAPI gate tool for the Paradiso Windows sound
+//! card, in three modes:
+//!
+//! - `tone` (stage 1): opens the capture endpoint in shared mode, reads it
+//!   for the given time, and reports the 1 kHz tone's frequency (left
+//!   channel) and the stream's rate, both against QPC, and every
+//!   discontinuity, including any splice of the frame ramp on the right
+//!   channel (see `analysis.rs` for the method);
+//! - `roundtrip` (stage 2): plays a pattern to the render endpoint and
+//!   checks, frame by frame, that it comes back exactly on the capture
+//!   endpoint, at one constant round trip (`pattern.rs`), with a test owner
+//!   (`paradiso-card-win loop`) looping the card's rings;
+//! - `rate` (stage 2): the capture position against QPC
+//!   (`IAudioCaptureClient::GetBuffer`'s position and QPC time), as a rate
+//!   in ppm per window, for the steering gate.
+//!
+//! Exit status 0 = pass, 1 = fail, 2 = could not measure.
 
 // Off Windows only the analysis and its tests are used.
 #![cfg_attr(not(windows), allow(dead_code))]
 
 mod analysis;
+mod pattern;
+mod rate;
 
 use clap::Parser;
+
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Tone,
+    Roundtrip,
+    Rate,
+}
 
 #[derive(Parser, Debug)]
 #[command(version, about)]
 struct Args {
-    /// Seconds to capture (the gate is 600).
+    /// What to measure.
+    #[arg(long, value_enum, default_value_t = Mode::Tone)]
+    mode: Mode,
+    /// roundtrip: render endpoint whose friendly name contains this text.
+    #[arg(long, default_value = "Paradiso")]
+    render_device: String,
+    /// rate: seconds per rate window.
+    #[arg(long, default_value_t = 10.0)]
+    window: f64,
+    /// rate: also write every packet's QPC time (100 ns) and position here.
+    #[arg(long)]
+    csv: Option<std::path::PathBuf>,
+    /// Seconds to run (the gates are 600).
     #[arg(long, default_value_t = 600)]
     seconds: u64,
     /// Capture endpoint whose friendly name contains this text.
@@ -142,14 +173,19 @@ fn print_report(report: &analysis::Report, args: &Args, rate_hz: f64) -> i32 {
 #[cfg(windows)]
 mod wasapi {
     use super::analysis::{Analyser, Settings};
-    use super::{print_report, Args};
+    use super::pattern::{self, Check};
+    use super::rate::Rate;
+    use super::{print_report, Args, Mode};
+    use std::io::Write;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
     use windows::core::GUID;
     use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
     use windows::Win32::Media::Audio::{
-        eCapture, IAudioCaptureClient, IAudioClient, IMMDevice, IMMDeviceEnumerator,
-        MMDeviceEnumerator, AUDCLNT_SHAREMODE_SHARED, DEVICE_STATE_ACTIVE, WAVEFORMATEX,
-        WAVEFORMATEXTENSIBLE,
+        eCapture, eRender, EDataFlow, IAudioCaptureClient, IAudioClient, IAudioRenderClient,
+        IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_SHAREMODE_SHARED,
+        DEVICE_STATE_ACTIVE, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
     };
     use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
     use windows::Win32::System::Com::{
@@ -162,8 +198,10 @@ mod wasapi {
     const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
     /// Shared-mode buffer: one second, so a slow poll never loses data.
     const BUFFER_100NS: i64 = 10_000_000;
+    /// AUDCLNT_BUFFERFLAGS_SILENT.
+    const FLAG_SILENT: u32 = 0x2;
 
-    #[derive(Clone, Copy, Debug)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum SampleType {
         Float32,
         Int16,
@@ -175,6 +213,27 @@ mod wasapi {
         channels: usize,
         block_align: usize,
         sample: SampleType,
+    }
+
+    /// Puts this thread in the MMCSS "Pro Audio" task, as an audio
+    /// engine's real-time thread would be.
+    fn real_time() {
+        let mut index = 0u32;
+        // SAFETY: a constant task name and a valid out pointer.
+        if unsafe {
+            windows::Win32::System::Threading::AvSetMmThreadCharacteristicsW(
+                windows::core::w!("Pro Audio"),
+                &mut index,
+            )
+        }
+        .is_err()
+        {
+            eprintln!("MMCSS Pro Audio unavailable");
+        }
+    }
+
+    fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
+        move |e| format!("{what}: {e}")
     }
 
     fn friendly_name(device: &IMMDevice) -> windows::core::Result<String> {
@@ -235,111 +294,335 @@ mod wasapi {
         }
     }
 
+    /// Activates the first active endpoint of `flow` whose friendly name
+    /// contains `name`, initialised in shared mode at its mix format.
+    unsafe fn open(
+        flow: EDataFlow,
+        name: &str,
+        list: bool,
+    ) -> Result<Option<(IAudioClient, Format)>, String> {
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                .map_err(err("MMDeviceEnumerator"))?;
+        let devices = enumerator
+            .EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE)
+            .map_err(err("EnumAudioEndpoints"))?;
+        let count = devices.GetCount().map_err(err("GetCount"))?;
+        let mut chosen = None;
+        for i in 0..count {
+            let device = devices.Item(i).map_err(err("Item"))?;
+            let n = friendly_name(&device).unwrap_or_default();
+            if list {
+                println!("{n}");
+            } else if chosen.is_none() && n.contains(name) {
+                println!("endpoint              {n}");
+                chosen = Some(device);
+            }
+        }
+        if list {
+            return Ok(None);
+        }
+        let device = chosen.ok_or_else(|| format!("no active endpoint named like \"{name}\""))?;
+        let client: IAudioClient = device.Activate(CLSCTX_ALL, None).map_err(err("Activate"))?;
+        let mix = client.GetMixFormat().map_err(err("GetMixFormat"))?;
+        let format = format_of(mix);
+        let init = client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, BUFFER_100NS, 0, mix, None);
+        CoTaskMemFree(Some(mix as *const _));
+        let format = format?;
+        init.map_err(err("Initialize"))?;
+        println!(
+            "mix format            {:?}, {} Hz, {} channels",
+            format.sample, format.rate, format.channels
+        );
+        Ok(Some((client, format)))
+    }
+
+    /// Reads every capture packet for `seconds`, handing each to `packet`
+    /// as (position, QPC time in 100 ns, flags, frames, bytes).
+    unsafe fn capture_loop(
+        client: &IAudioClient,
+        format: &Format,
+        seconds: u64,
+        mut packet: impl FnMut(u64, u64, u32, usize, &[u8]),
+    ) -> Result<(), String> {
+        let capture: IAudioCaptureClient = client.GetService().map_err(err("GetService"))?;
+        real_time();
+        client.Start().map_err(err("Start"))?;
+        let start = Instant::now();
+        let duration = Duration::from_secs(seconds);
+        while start.elapsed() < duration {
+            std::thread::sleep(Duration::from_millis(10));
+            while capture
+                .GetNextPacketSize()
+                .map_err(err("GetNextPacketSize"))?
+                > 0
+            {
+                let mut data = std::ptr::null_mut();
+                let mut frames = 0u32;
+                let mut flags = 0u32;
+                let mut position = 0u64;
+                let mut qpc = 0u64;
+                capture
+                    .GetBuffer(
+                        &mut data,
+                        &mut frames,
+                        &mut flags,
+                        Some(&mut position),
+                        Some(&mut qpc),
+                    )
+                    .map_err(err("GetBuffer"))?;
+                let n = frames as usize;
+                let bytes: &[u8] = if data.is_null() || n == 0 {
+                    &[]
+                } else {
+                    std::slice::from_raw_parts(data, n * format.block_align)
+                };
+                packet(position, qpc, flags, n, bytes);
+                capture
+                    .ReleaseBuffer(frames)
+                    .map_err(err("ReleaseBuffer"))?;
+            }
+        }
+        client.Stop().map_err(err("Stop"))?;
+        Ok(())
+    }
+
     pub fn run(args: &Args) -> Result<i32, String> {
-        let e = |what: &str| {
-            let what = what.to_string();
-            move |err: windows::core::Error| format!("{what}: {err}")
-        };
         unsafe {
             CoInitializeEx(None, COINIT_MULTITHREADED)
                 .ok()
-                .map_err(e("CoInitializeEx"))?;
-            let enumerator: IMMDeviceEnumerator =
-                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
-                    .map_err(e("MMDeviceEnumerator"))?;
-            let devices = enumerator
-                .EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE)
-                .map_err(e("EnumAudioEndpoints"))?;
-            let count = devices.GetCount().map_err(e("GetCount"))?;
-            let mut chosen = None;
-            for i in 0..count {
-                let device = devices.Item(i).map_err(e("Item"))?;
-                let name = friendly_name(&device).unwrap_or_default();
-                if args.list {
-                    println!("{name}");
-                } else if chosen.is_none() && name.contains(&args.device) {
-                    println!("endpoint              {name}");
-                    chosen = Some(device);
-                }
-            }
-            if args.list {
+                .map_err(err("CoInitializeEx"))?;
+            let Some((client, format)) = open(eCapture, &args.device, args.list)? else {
                 return Ok(0);
+            };
+            match args.mode {
+                Mode::Tone => tone(args, &client, &format),
+                Mode::Roundtrip => roundtrip(args, &client, &format),
+                Mode::Rate => rate(args, &client, &format),
             }
-            let device = chosen.ok_or_else(|| {
-                format!("no active capture endpoint named like \"{}\"", args.device)
-            })?;
-
-            let client: IAudioClient = device.Activate(CLSCTX_ALL, None).map_err(e("Activate"))?;
-            let mix = client.GetMixFormat().map_err(e("GetMixFormat"))?;
-            let format = format_of(mix);
-            let init = client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, BUFFER_100NS, 0, mix, None);
-            CoTaskMemFree(Some(mix as *const _));
-            let format = format?;
-            init.map_err(e("Initialize"))?;
-            println!(
-                "mix format            {:?}, {} Hz, {} channels",
-                format.sample, format.rate, format.channels
-            );
-            if format.channels < 2 {
-                return Err("the mix format has one channel; the card sends two".into());
-            }
-            let capture: IAudioCaptureClient = client.GetService().map_err(e("GetService"))?;
-
-            let mut analyser = Analyser::new(Settings {
-                rate_hz: f64::from(format.rate),
-                tone_hz: args.tone_hz,
-                tolerance: args.tolerance,
-                ramp_tolerance: args.ramp_tolerance,
-                max_leading_silence: args.max_leading_silence_ms * u64::from(format.rate) / 1000,
-            });
-            let mut left = Vec::new();
-            let mut right = Vec::new();
-
-            client.Start().map_err(e("Start"))?;
-            let start = Instant::now();
-            let duration = Duration::from_secs(args.seconds);
-            while start.elapsed() < duration {
-                std::thread::sleep(Duration::from_millis(10));
-                while capture
-                    .GetNextPacketSize()
-                    .map_err(e("GetNextPacketSize"))?
-                    > 0
-                {
-                    let mut data = std::ptr::null_mut();
-                    let mut frames = 0u32;
-                    let mut flags = 0u32;
-                    let mut position = 0u64;
-                    let mut qpc = 0u64;
-                    capture
-                        .GetBuffer(
-                            &mut data,
-                            &mut frames,
-                            &mut flags,
-                            Some(&mut position),
-                            Some(&mut qpc),
-                        )
-                        .map_err(e("GetBuffer"))?;
-                    let n = frames as usize;
-                    left.clear();
-                    right.clear();
-                    if !data.is_null() && n > 0 {
-                        let bytes = std::slice::from_raw_parts(data, n * format.block_align);
-                        let width = format.block_align / format.channels;
-                        for f in 0..n {
-                            let at = f * format.block_align;
-                            left.push(sample_at(bytes, at, format.sample));
-                            let r = at + width;
-                            right.push(sample_at(bytes, r, format.sample));
-                        }
-                    }
-                    analyser.packet(position, qpc, flags, &left, &right);
-                    capture.ReleaseBuffer(frames).map_err(e("ReleaseBuffer"))?;
-                }
-            }
-            client.Stop().map_err(e("Stop"))?;
-
-            let report = analyser.finish();
-            Ok(print_report(&report, args, f64::from(format.rate)))
         }
+    }
+
+    unsafe fn tone(args: &Args, client: &IAudioClient, format: &Format) -> Result<i32, String> {
+        if format.channels < 2 {
+            return Err("the mix format has one channel; the card sends two".into());
+        }
+        let mut analyser = Analyser::new(Settings {
+            rate_hz: f64::from(format.rate),
+            tone_hz: args.tone_hz,
+            tolerance: args.tolerance,
+            ramp_tolerance: args.ramp_tolerance,
+            max_leading_silence: args.max_leading_silence_ms * u64::from(format.rate) / 1000,
+        });
+        let mut left = Vec::new();
+        let mut right = Vec::new();
+        let width = format.block_align / format.channels;
+        capture_loop(
+            client,
+            format,
+            args.seconds,
+            |position, qpc, flags, n, bytes| {
+                left.clear();
+                right.clear();
+                if !bytes.is_empty() {
+                    for f in 0..n {
+                        let at = f * format.block_align;
+                        left.push(sample_at(bytes, at, format.sample));
+                        right.push(sample_at(bytes, at + width, format.sample));
+                    }
+                }
+                analyser.packet(position, qpc, flags, &left, &right);
+            },
+        )?;
+        let report = analyser.finish();
+        Ok(print_report(&report, args, f64::from(format.rate)))
+    }
+
+    /// Plays the pattern to the render endpoint until `stop`.
+    fn render(name: String, stop: Arc<AtomicBool>, written: Arc<AtomicU64>) -> Result<(), String> {
+        unsafe {
+            CoInitializeEx(None, COINIT_MULTITHREADED)
+                .ok()
+                .map_err(err("CoInitializeEx"))?;
+            let (client, format) = open(eRender, &name, false)?.ok_or("no render endpoint")?;
+            if format.sample != SampleType::Float32 {
+                return Err(format!(
+                    "render mix format is {:?}; the gate needs float32",
+                    format.sample
+                ));
+            }
+            let size = client.GetBufferSize().map_err(err("GetBufferSize"))?;
+            let out: IAudioRenderClient = client.GetService().map_err(err("GetService"))?;
+            let mut n = 0u64;
+            let mut fill = |want: u32| -> Result<(), String> {
+                if want == 0 {
+                    return Ok(());
+                }
+                let data = out.GetBuffer(want).map_err(err("GetBuffer"))? as *mut f32;
+                for f in 0..want as usize {
+                    for c in 0..format.channels {
+                        *data.add(f * format.channels + c) = pattern::sample(n, c);
+                    }
+                    n += 1;
+                }
+                out.ReleaseBuffer(want, 0).map_err(err("ReleaseBuffer"))?;
+                written.store(n, Ordering::Relaxed);
+                Ok(())
+            };
+            real_time();
+            // Half the buffer up front, then top it up to half every 5 ms.
+            fill(size / 2)?;
+            client.Start().map_err(err("Start"))?;
+            while !stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(5));
+                let padding = client
+                    .GetCurrentPadding()
+                    .map_err(err("GetCurrentPadding"))?;
+                if padding == 0 {
+                    eprintln!("render: the buffer ran dry");
+                }
+                fill((size / 2).saturating_sub(padding))?;
+            }
+            client.Stop().map_err(err("Stop"))?;
+            Ok(())
+        }
+    }
+
+    unsafe fn roundtrip(
+        args: &Args,
+        client: &IAudioClient,
+        format: &Format,
+    ) -> Result<i32, String> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let written = Arc::new(AtomicU64::new(0));
+        let renderer = {
+            let (name, stop, written) = (args.render_device.clone(), stop.clone(), written.clone());
+            std::thread::spawn(move || render(name, stop, written))
+        };
+        let mut check = Check::default();
+        let mut samples = vec![0f32; format.channels];
+        let mut silent_packets = 0u64;
+        let mut last_report = Instant::now();
+        let float = format.sample == SampleType::Float32;
+        let result = capture_loop(
+            client,
+            format,
+            args.seconds,
+            |position, _qpc, flags, n, bytes| {
+                if flags & FLAG_SILENT != 0 {
+                    silent_packets += 1;
+                }
+                for f in 0..n {
+                    for (c, s) in samples.iter_mut().enumerate() {
+                        *s = if bytes.is_empty() || flags & FLAG_SILENT != 0 {
+                            0.0
+                        } else if float {
+                            sample_at(bytes, f * format.block_align + 4 * c, SampleType::Float32)
+                                as f32
+                        } else {
+                            // 24 valid bits in 32, or 16: exact in f32 at 2^-23 steps.
+                            sample_at(
+                                bytes,
+                                f * format.block_align + (format.block_align / format.channels) * c,
+                                format.sample,
+                            ) as f32
+                        };
+                    }
+                    check.frame(position + f as u64, &samples);
+                }
+                if last_report.elapsed() >= Duration::from_secs(10) {
+                    last_report = Instant::now();
+                    println!(
+                    "progress              {} frames, {} checked, round trip {:?}, wrong {}, zero runs {}, gaps {}",
+                    check.frames, check.checked, check.round_trip, check.wrong, check.zero_runs.len(), check.gaps
+                );
+                }
+            },
+        );
+        stop.store(true, Ordering::Relaxed);
+        let rendered = renderer
+            .join()
+            .map_err(|_| "render thread panicked".to_string())?;
+        result?;
+        rendered?;
+        check.finish();
+        println!("rendered frames       {}", written.load(Ordering::Relaxed));
+        println!("captured frames       {}", check.frames);
+        println!("leading zero frames   {}", check.leading_zeros);
+        println!(
+            "before settled        {} frames (until {} matching frames in a row)",
+            check.before_settled,
+            pattern::SETTLE_FRAMES
+        );
+        println!("checked frames        {}", check.checked);
+        println!("round trip            {:?} frames", check.round_trip);
+        println!("round trip changes    {:?}", check.round_trip_changes);
+        println!(
+            "wrong frames          {} (first at {:?})",
+            check.wrong, check.first_wrong
+        );
+        println!("zero runs             {}", check.zero_runs.len());
+        for z in check.zero_runs.iter().take(20) {
+            println!(
+                "  zero run            at {} for {} frames",
+                z.position, z.frames
+            );
+        }
+        println!("position gaps         {}", check.gaps);
+        println!("SILENT packets        {silent_packets}");
+        let exact = check.round_trip.is_some()
+            && check.wrong == 0
+            && check.round_trip_changes.is_empty()
+            && check.gaps == 0;
+        let pass = exact && check.zero_runs.is_empty();
+        println!(
+            "RESULT                {}",
+            if pass {
+                "PASS (sample-exact, constant round trip, no zero runs)"
+            } else if exact {
+                "EXACT WITH ZERO RUNS (pass for the owner-killed test only)"
+            } else {
+                "FAIL"
+            }
+        );
+        Ok(if pass { 0 } else { 1 })
+    }
+
+    unsafe fn rate(args: &Args, client: &IAudioClient, format: &Format) -> Result<i32, String> {
+        let mut rate = Rate::new(args.window);
+        let mut csv = match &args.csv {
+            Some(p) => Some(std::io::BufWriter::new(
+                std::fs::File::create(p).map_err(|e| format!("{}: {e}", p.display()))?,
+            )),
+            None => None,
+        };
+        let nominal = f64::from(format.rate);
+        let mut shown = 0;
+        capture_loop(
+            client,
+            format,
+            args.seconds,
+            |position, qpc, _flags, _n, _bytes| {
+                rate.packet(qpc, position);
+                if let Some(w) = csv.as_mut() {
+                    let _ = writeln!(w, "{qpc},{position}");
+                }
+                for w in &rate.windows[shown..] {
+                    println!(
+                        "window                qpc100ns {} packets {} rate {:.4} Hz ppm {:+.3}",
+                        w.start_100ns,
+                        w.packets,
+                        w.rate,
+                        w.ppm(nominal)
+                    );
+                }
+                shown = rate.windows.len();
+            },
+        )?;
+        rate.finish();
+        if let Some(mut w) = csv {
+            w.flush().map_err(|e| e.to_string())?;
+        }
+        Ok(0)
     }
 }

@@ -1023,6 +1023,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "paradiso-card-win"
+version = "0.1.0-beta.2"
+dependencies = [
+ "clap",
+ "paradiso-card-layout",
+ "windows",
+]
+
+[[package]]
 name = "paradiso-cli"
 version = "0.1.0-beta.2"
 dependencies = [

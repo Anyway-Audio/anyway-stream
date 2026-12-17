@@ -48,7 +48,7 @@ jobs:
       # By package: `--all` would also take in macos-driver/, which is
       # another workspace (see the macOS job).
       - name: Format
-        run: cargo fmt --check -p paradiso-dns -p paradiso-proto -p paradiso -p paradiso-audio -p paradiso-cli -p paradiso-card-bridge -p paradiso-bench -p paradiso-wincapture
+        run: cargo fmt --check -p paradiso-dns -p paradiso-proto -p paradiso -p paradiso-audio -p paradiso-cli -p paradiso-card-bridge -p paradiso-bench -p paradiso-wincapture -p paradiso-card-win
       - name: Lints
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Lints, with the PipeWire card
@@ -219,6 +219,54 @@ jobs:
       - name: Installer sandbox tests
         run: sh macos-driver/tests/install_sandbox.sh
 
+  # The card layout (shared by the Mac and Windows cards) and the Windows
+  # card's Rust core, which need neither macOS nor Windows: the layout's
+  # tests with and without `std` (the kernel builds it without), the
+  # golden clock trace that holds the two builds to the same numbers, the
+  # no_std build for the Windows target, the core's tests (including its
+  # check of windows-driver/src/layout.h) and its check that the release
+  # build has no panic path left.
+  card-core:
+    name: Card layout and the Windows card's core
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: |
+            macos-driver
+            windows-driver/core
+      - name: Layout tests, with std
+        working-directory: macos-driver
+        run: cargo test -p paradiso-card-layout
+      - name: Layout tests, without std
+        working-directory: macos-driver
+        run: cargo test -p paradiso-card-layout --no-default-features
+      - name: Layout lints, with and without std
+        working-directory: macos-driver
+        run: |
+          cargo clippy -p paradiso-card-layout --all-targets -- -D warnings
+          cargo clippy -p paradiso-card-layout --all-targets --no-default-features -- -D warnings
+      - name: Layout builds without std for Windows
+        working-directory: macos-driver
+        run: cargo build -p paradiso-card-layout --no-default-features --target x86_64-pc-windows-msvc
+      - name: Kernel core format and lints
+        working-directory: windows-driver/core
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+      - name: Kernel core tests
+        working-directory: windows-driver/core
+        run: cargo test --lib
+      - name: Kernel core has no panic path
+        working-directory: windows-driver/core
+        run: sh check-panic-free.sh
+
   # Windows (#25). It builds and lints, for Windows, every package of this
   # workspace that Windows can build: paradiso-proto, paradiso-dns (with
   # and without `std`), paradiso, paradiso-audio (cpal's WASAPI host),
@@ -254,7 +302,7 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Lints
-        run: cargo clippy -p paradiso-proto -p paradiso-dns -p paradiso -p paradiso-audio -p paradiso-card-bridge -p paradiso-cli -p paradiso-bench --all-targets -- -D warnings
+        run: cargo clippy -p paradiso-proto -p paradiso-dns -p paradiso -p paradiso-audio -p paradiso-card-bridge -p paradiso-cli -p paradiso-bench -p paradiso-wincapture -p paradiso-card-win --all-targets -- -D warnings
       # On its own, so that `std` is not switched on by paradiso's use of it.
       - name: Lints, paradiso-dns without the standard library
         run: cargo clippy -p paradiso-dns --all-targets -- -D warnings
