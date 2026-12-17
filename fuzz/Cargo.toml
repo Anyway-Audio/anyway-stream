@@ -87,3 +87,10 @@ path = "fuzz_targets/am824_reader.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "receiver"
+path = "fuzz_targets/receiver.rs"
+test = false
+doc = false
+bench = false
