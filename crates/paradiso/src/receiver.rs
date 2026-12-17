@@ -166,6 +166,12 @@ pub struct ReceiveCounts {
     /// good up to 2^31 frames (the sequence numbers' 65536 wrap does not
     /// limit it); a stop longer than that is a restart.
     pub sender_away: u64,
+    /// F32 streams only: samples that came as NaN or ±infinity, stored as
+    /// +0.0 ([`Encoding::F32`]). A duplicate's are not counted again.
+    pub non_finite: u64,
+    /// F32 streams only: samples that came subnormal, stored as 0.0 of the
+    /// same sign. A duplicate's are not counted again.
+    pub subnormal: u64,
 }
 
 impl ReceiveCounts {
@@ -197,6 +203,8 @@ impl ReceiveCounts {
             self.slept,
             self.away,
             self.sender_away,
+            self.non_finite,
+            self.subnormal,
         ]
     }
 
@@ -220,11 +228,13 @@ impl ReceiveCounts {
             slept: w[15],
             away: w[16],
             sender_away: w[17],
+            non_finite: w[18],
+            subnormal: w[19],
         }
     }
 }
 
-const COUNT_WORDS: usize = 18;
+const COUNT_WORDS: usize = 20;
 
 /// Reads a receiver's [`ReceiveCounts`] from any thread, without the
 /// receiver and without a lock: the receiver publishes them after each
@@ -697,7 +707,12 @@ impl Receiver {
         }
 
         self.scratch.resize(frames * self.config.channels, 0.0);
-        pcm::decode_f32(self.config.encoding, packet.payload, &mut self.scratch);
+        let decoded =
+            pcm::decode_f32_counted(self.config.encoding, packet.payload, &mut self.scratch);
+        if arrival != Arrival::Duplicate {
+            self.counts.non_finite += decoded.non_finite as u64;
+            self.counts.subnormal += decoded.subnormal as u64;
+        }
         self.ring.put(timestamp, &self.scratch);
         Ok(Some(timestamp))
     }
@@ -828,6 +843,89 @@ mod tests {
                 out
             })
             .collect()
+    }
+
+    /// An F32 stream: every normal value and ±0.0 reaches the ring bit for
+    /// bit, values above full scale included; NaN, ±infinity and
+    /// subnormals arrive as zero (the subnormal's sign kept) and are
+    /// counted, once: a duplicate is stored again but not counted again.
+    #[test]
+    fn f32_values_reach_the_ring_bit_for_bit_and_the_rest_are_counted() {
+        let mut r = Receiver::new(ReceiverConfig {
+            payload_type: 122,
+            encoding: Encoding::F32,
+            channels: 1,
+            sample_rate: 48_000,
+            capacity_frames: 1024,
+        });
+        let mut reader = r.reader();
+        let counts = r.counts_reader();
+        let sent: [f32; 8] = [
+            3.0e38,
+            -0.0,
+            f32::MIN_POSITIVE,
+            1.0 / 8_388_608.0 / 7.0,
+            f32::NAN,
+            f32::NEG_INFINITY,
+            f32::from_bits(1),
+            f32::from_bits(0x807f_ffff),
+        ];
+        let want: [u32; 8] = [
+            3.0e38f32.to_bits(),
+            0x8000_0000,
+            f32::MIN_POSITIVE.to_bits(),
+            (1.0f32 / 8_388_608.0 / 7.0).to_bits(),
+            0,
+            0,
+            0,
+            0x8000_0000,
+        ];
+        // The sender writes the raw patterns (no flush), as another
+        // implementation might: build the payload by hand.
+        let mut packet = Vec::new();
+        Packetizer::new(122, Encoding::F32, 1, 9, 100).packet(1_000, &[0.0; 8], &mut packet);
+        for (bytes, value) in packet[12..].chunks_exact_mut(4).zip(sent) {
+            bytes.copy_from_slice(&value.to_bits().to_be_bytes());
+        }
+        r.push(&packet, 0, None).unwrap();
+        let mut out = [9f32; 8];
+        reader.read(1_000, &mut out);
+        assert_eq!(out.map(f32::to_bits), want);
+        let c = counts.read();
+        assert_eq!((c.packets, c.non_finite, c.subnormal), (1, 2, 2));
+        // The same packet again: a duplicate, not counted again.
+        r.push(&packet, 1_000_000, None).unwrap();
+        let c = counts.read();
+        assert_eq!(
+            (c.packets, c.duplicates, c.non_finite, c.subnormal),
+            (2, 1, 2, 2)
+        );
+        assert_eq!(r.counts(), c);
+    }
+
+    /// L20 at 3 channels and an odd frame count: the last byte half used
+    /// (RFC 3190 clause 4), taken; a stray byte, refused.
+    #[test]
+    fn l20_payloads_with_a_half_used_last_byte_are_taken() {
+        let mut r = Receiver::new(ReceiverConfig {
+            payload_type: 120,
+            encoding: Encoding::L20,
+            channels: 3,
+            sample_rate: 48_000,
+            capacity_frames: 1024,
+        });
+        let mut reader = r.reader();
+        let audio: Vec<f32> = (0..3 * 5).map(|i| (i as f32 - 7.0) / 524_288.0).collect();
+        let mut packet = Vec::new();
+        Packetizer::new(120, Encoding::L20, 3, 9, 100).packet(2_000, &audio, &mut packet);
+        assert_eq!(packet.len(), 12 + 38, "5 frames of 60 bits");
+        assert_eq!(r.push(&packet, 0, None).unwrap(), Some(2_000));
+        let mut out = vec![1f32; audio.len()];
+        reader.read(2_000, &mut out);
+        assert_eq!(out, audio);
+        packet.push(0);
+        assert_eq!(r.push(&packet, 1_000_000, None).unwrap(), None);
+        assert_eq!(r.stats().rejected, 1);
     }
 
     /// Real packets, each followed by one changed from a fixed seed in one

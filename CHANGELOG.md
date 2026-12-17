@@ -26,6 +26,11 @@ Batch 1 of the encodings work (L20 and 32-bit float): see
   L24, unchanged; 120 for L20; 122 for F32). A value outside 96 to 127 is
   refused with the new `SendError::PayloadType`. Both types are
   `#[non_exhaustive]`, so neither addition breaks a caller.
+- `paradiso`: `ReceiveCounts::non_finite` and `ReceiveCounts::subnormal`,
+  for float streams: samples that came as NaN or ±infinity (stored as
+  +0.0) or subnormal (stored as a zero of the same sign). A duplicate's
+  are not counted again. `ReceiveCounts` is `#[non_exhaustive]`; its
+  lock-free publication grows from 18 to 20 words.
 
 ## `paradiso` 0.1.0-beta.2 and the crates released with it (2026-12-17)
 
