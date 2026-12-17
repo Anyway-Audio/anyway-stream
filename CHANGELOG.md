@@ -16,20 +16,32 @@ marked **Breaking**. From beta 1 see "What beta means" below.
   flag, default and exit code); `docs/RELEASING.md` has the release order,
   the branch and tag rules, the hardware checks and a list of steps still
   to confirm.
+
 ### Changed
 
-- `paradiso` and the `paradiso` command: PTP version 2.1 (IEEE 1588-2019,
-  minorVersionPTP 1) is now the default. `PtpConfig::ptp_minor_version`
-  and `ClockConfig::ptp_minor_version` default to 1 (they were 0), and
-  `--ptp-minor-version` defaults to 1 for `ptp`, `receive` and `send`:
-  every PTP message sent now has 0x12 as the header's second octet. A
-  10-minute receive and a 10-minute send at 2.1 passed with nothing lost
-  on Linux and macOS. To get PTP 2.0 back, give `--ptp-minor-version 0`
-  or set `ptp_minor_version = 0`; do so for older gear that ignores or
-  drops 2.1 messages. Receiving is unchanged: 2.0 and 2.1 messages are
-  both accepted. `PtpService::start` (the older start from `PtpOptions`,
-  used by `card` and the card bridge) still writes 2.0, and `card` still
-  refuses `--ptp-minor-version 1`. `paradiso-proto` is untouched.
+- `paradiso`, `paradiso-bench` and the `paradiso` command: PTP version 2.1
+  (IEEE 1588-2019, minorVersionPTP 1) is now the default. It was an option,
+  off by default, since the entry under "Changes" below that adds it.
+  `PtpConfig::ptp_minor_version` and `ClockConfig::ptp_minor_version`
+  (and so `PtpConfig::follow`, `serve_if_alone` and `prefer`, and
+  `ClockConfig::last_resort`, `preferred` and `follow_only`) default to 1
+  (they were 0), and `--ptp-minor-version` defaults to 1 for `ptp`,
+  `receive` and `send`: every PTP message sent now has 0x12 as the
+  header's second octet. `paradiso-bench` follows and serves at 2.1 too,
+  so its reports are not like-for-like with earlier ones in this respect.
+  Tried on hardware at 2.1: on Linux, a Raspberry Pi sent for 600 s and
+  received a Dante AVIO adapter's stream for 600 s (following the AVIO's
+  grandmaster, which answered 2.1 Delay_Reqs), nothing lost or late; on
+  macOS 27.3, a 600 s receive of the AVIO and a 600 s send (received on
+  the same Mac) each lost nothing and locked once; and Dante AVIOs
+  followed Paradiso serving at 2.1. Other makers' gear at 2.1 is untested.
+  To get PTP 2.0 back, give `--ptp-minor-version 0` or set
+  `ptp_minor_version = 0`; do so for older gear that ignores or drops
+  2.1 messages. Receiving is unchanged: 2.0 and 2.1 messages are both
+  accepted. `PtpService::start` (the older start from `PtpOptions`, used
+  by `card` and the card bridge) still writes 2.0, unlike
+  `PtpService::start_with`, and `card` still refuses
+  `--ptp-minor-version 1`. `paradiso-proto` is untouched.
 
 ### Added
 

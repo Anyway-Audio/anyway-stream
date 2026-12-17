@@ -9,7 +9,9 @@
 //! clock may serve ([`Serve`]): by default a host follows the best master
 //! it hears and, on a wired link, serves time itself when it hears none
 //! ([`PtpConfig::serve_if_alone`]). [`PtpService::start`] takes the older
-//! [`PtpOptions`] and behaves exactly as it always has.
+//! [`PtpOptions`] and behaves exactly as it always has, which includes
+//! writing PTP 2.0 (minorVersionPTP 0); [`PtpConfig`] writes PTP 2.1 by
+//! default.
 //!
 //! When serving, it sends Announce (once a second) and two-step Sync and
 //! Follow_Up (eight a second) to the PTP group, and answers each Delay_Req
@@ -98,7 +100,9 @@ const POLL_INTERVAL: Duration = Duration::from_millis(2);
 
 /// How this machine takes part in PTP, for [`PtpService::start`]. Newer
 /// hosts use [`PtpConfig`] and [`PtpService::start_with`], which can serve
-/// as a clock of last resort and refuse to serve on Wi-Fi.
+/// as a clock of last resort and refuse to serve on Wi-Fi. A clock started
+/// from these options writes PTP 2.0 (minorVersionPTP 0), as it always
+/// has; [`PtpConfig`] writes 2.1 by default.
 #[derive(Debug, Clone, Copy)]
 pub struct PtpOptions {
     pub domain: u8,
@@ -1058,7 +1062,8 @@ impl PtpService {
     /// links of unknown kind included. This path is deliberately not gated
     /// by the link, so its existing callers behave as before. For serving
     /// when alone, and refusing Wi-Fi and unknown links, use
-    /// [`PtpService::start_with`].
+    /// [`PtpService::start_with`]. It writes PTP 2.0 (minorVersionPTP 0),
+    /// whereas a [`PtpConfig`] writes 2.1 by default.
     pub fn start(interface: Ipv4Addr, options: PtpOptions) -> io::Result<Self> {
         let (identity, stands_in) = identity_for(options.identity, options.grandmaster, || {
             net::clock_card_address(interface)
