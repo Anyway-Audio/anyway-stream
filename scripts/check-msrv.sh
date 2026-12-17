@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# This Source Code Form is subject to the terms of the Mozilla Public
-# License, v. 2.0. If a copy of the MPL was not distributed with this
-# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Chase Fiore
 
 # Checks the Rust-version policy of CONTRIBUTING.md ("Minimum supported
 # Rust version"), in three parts. Works with GNU or BSD date. Needs the two MSRV

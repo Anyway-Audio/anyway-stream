@@ -1,7 +1,6 @@
 @echo off
-rem This Source Code Form is subject to the terms of the Mozilla Public
-rem License, v. 2.0. If a copy of the MPL was not distributed with this
-rem file, You can obtain one at https://mozilla.org/MPL/2.0/.
+rem SPDX-License-Identifier: AGPL-3.0-or-later
+rem Copyright (C) 2026 Chase Fiore
 rem
 rem Builds paradiso-wincapture (release) with the EWDK's MSVC. Run it inside
 rem an EWDK build environment (LaunchBuildEnv.cmd, or

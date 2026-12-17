@@ -281,8 +281,8 @@ What is settled, and holds for any driver:
   must see a card that runs at the network's rate.
 
 Keep kernel work in its own directory with its own licence (the kernel
-needs GPL-2.0 compatible code; this repository is not GPL), and say so in
-any design.
+needs GPL-2.0 compatible code; this repository's AGPL-3.0-or-later is not
+compatible with GPL-2.0-only), and say so in any design.
 
 ## What this bench cannot check
 

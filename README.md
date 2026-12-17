@@ -28,8 +28,12 @@ It is one of three open projects that fit together:
 
 The name: Dante wrote the *Inferno* first. This is the other end of the poem.
 
-Licensed under the [Mozilla Public License 2.0](LICENSE) (releases up to
-`0.1.0-alpha.2` were MIT or Apache-2.0); see "Licence" at the end.
+Licensed under the [GNU Affero General Public License, version 3 or
+later](LICENSE) (AGPL-3.0-or-later) from the next release on, the first after
+`0.1.0-beta.2`. Releases already published keep their licence: MPL-2.0 from
+`0.1.0-alpha.3` to `0.1.0-beta.2`, MIT or Apache-2.0 before that. Commercial
+licences are offered too ([COMMERCIAL.md](COMMERCIAL.md)); see "Licence" at
+the end.
 
 On crates.io as beta 1 while it is tested against hardware: `paradiso-proto`
 and `paradiso-dns` are frozen, while `paradiso` and `paradiso-audio` may
@@ -1731,18 +1735,57 @@ development tools the project is built with.
 
 ## Licence
 
-Copyright (c) 2026 Chase Fiore and the Paradiso contributors.
+Copyright (C) 2026 Chase Fiore.
 
-This project is licensed under the Mozilla Public License, version 2.0; the
-text is in [LICENSE](LICENSE). In short, and not as a replacement for the
-licence: you may use it in any product, open or closed; if you change the
-files of this project, you publish those changes under the same licence; and
-a product that ships it tells its users so and where to get the source.
+**From the next release on** (the first after `paradiso` 0.1.0-beta.2, and
+every crate of this repository released with it or later), this project is
+licensed under the GNU Affero General Public License, version 3, or (at your
+option) any later version: AGPL-3.0-or-later. The text is in
+[LICENSE](LICENSE).
+
+**Releases already published keep the licence they were published under.**
+Every version on crates.io or in this repository's releases up to and
+including `paradiso` 0.1.0-beta.2 (and each crate's version released with
+it or before) is under the Mozilla Public License 2.0, and those up to
+`0.1.0-alpha.2` under MIT or Apache-2.0. The source on the main branch before
+the relicensing commit (every commit that does not contain this change) is
+under MPL-2.0 too. This change does not alter or withdraw those licences:
+anyone may keep using, changing and shipping those versions under them.
+
+In short, and not as a replacement for the licence (nor legal advice), what
+AGPL-3.0-or-later asks of you:
+
+- **Running it** for any purpose, commercial included, asks nothing of you;
+  neither does changing it for your own private use.
+- **If you ship it**, changed or not, on its own or inside a product (an
+  application, a device's firmware), you pass on the same freedoms: the
+  people you give it to get the licence text and the complete source code
+  of the work based on this project, your changes included, under the same
+  licence. A program built with these crates is usually such a work. On a
+  device sold to consumers, that includes what they need to install a
+  changed version.
+- **If you change it and let people use it over a network** (a device's
+  AES70 control or web page, a hosted service), you offer those people the
+  source code of your changed version as well, even if you never ship a
+  copy to them.
+
+What the AGPL does **not** require: it does not make a product's AES70
+control open (a licensee may restrict or remove it), and outside consumer
+products it does not require that the owner can install a changed firmware.
+That openness comes only from the conditions of a commercial licence
+([COMMERCIAL.md](COMMERCIAL.md)) and of the "compatible" label
+([TRADEMARKS.md](TRADEMARKS.md)).
+
+If your product cannot meet these terms, a commercial licence may be
+available, under conditions that keep the network open: see
+[COMMERCIAL.md](COMMERCIAL.md). The project's names are covered by
+[TRADEMARKS.md](TRADEMARKS.md).
 
 Why this licence: the aim is audio networking that any manufacturer can build
 into a product and that stays open and independent of any one company's
-platform. The MPL lets a product keep its own code closed while keeping this
-library, and every improvement made to it, available to everyone.
+platform. The AGPL keeps this library, and every improvement made to it, open
+to everyone who receives it or uses it over a network.
 
-Contributions are accepted under the same licence; see
+Contributions are accepted under the [Contributor Licence Agreement](CLA.md)
+and the Developer Certificate of Origin; see
 [CONTRIBUTING.md](CONTRIBUTING.md).
