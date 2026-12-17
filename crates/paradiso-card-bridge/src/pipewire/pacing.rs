@@ -208,6 +208,13 @@ impl Handover {
             .map(|_| Claim { handover: self })
     }
 
+    /// The card's rate changed (a move): the line kept is at the old rate,
+    /// so it is dropped, and the fallback's next start is the line until
+    /// the real-time thread starts one at the new rate.
+    pub(crate) fn reanchor(&self) {
+        self.anchored.store(false, Ordering::SeqCst);
+    }
+
     /// The real-time thread is off the card from now (a park, a
     /// reattach, the end of its run): the fallback starts the cycles.
     pub(crate) fn rt_off(&self) {
@@ -660,5 +667,57 @@ mod tests {
             // the bridge started count from 0). None at the handover back.
             assert_eq!(rejoined, 1, "seed {seed}");
         }
+    }
+
+    /// A stall of the real-time thread that says nothing (no `rt_off`):
+    /// the fallback starts nothing before two cycles without a tick, then
+    /// starts the next cycle on the line; the real-time thread, ticking
+    /// again, takes up from the cycle after it, and does not start one
+    /// within a cycle of the fallback's.
+    #[test]
+    fn a_stall_unannounced_hands_over_after_two_cycles_and_back() {
+        let handover = Handover::default();
+        let (t0, frame) = (1_000_000_000, 1_048_576);
+        handover.rt_back(t0, CYCLE);
+        let claim = handover.rt_claim(t0, CYCLE_NS).unwrap();
+        claim.publish(frame);
+        claim.started(t0, frame);
+        let stall = t0 + BACKSTOP_CYCLES * CYCLE_NS;
+        assert!(handover
+            .fallback_claim(stall - 1, CYCLE, CYCLE_NS, 48_000)
+            .is_none());
+        let (claim, started) = handover
+            .fallback_claim(stall, CYCLE, CYCLE_NS, 48_000)
+            .unwrap();
+        assert_eq!(started, frame + u64::from(CYCLE));
+        claim.publish(started);
+        claim.fallback_started(stall);
+        let back = stall + 1_000_000;
+        assert_eq!(
+            handover.rt_back(back, CYCLE),
+            Some(frame + 2 * u64::from(CYCLE))
+        );
+        assert!(handover.rt_claim(back, CYCLE_NS).is_none());
+    }
+
+    /// A move drops the line kept at the old rate: the fallback's next
+    /// start goes on from the cycle started last, and is the line.
+    #[test]
+    fn a_move_drops_the_line_at_the_old_rate() {
+        let handover = Handover::default();
+        handover.rt_back(0, CYCLE);
+        let claim = handover.rt_claim(0, CYCLE_NS).unwrap();
+        claim.publish(1_000);
+        claim.started(0, 1_000);
+        handover.rt_off();
+        handover.reanchor();
+        // Long after, at another rate: no jump from the old line.
+        let later = 100 * CYCLE_NS;
+        let (claim, started) = handover
+            .fallback_claim(later, 480, 2 * CYCLE_NS, 96_000)
+            .unwrap();
+        assert_eq!(started, 1_480);
+        claim.publish(started);
+        claim.fallback_started(later);
     }
 }

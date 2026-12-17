@@ -1203,7 +1203,10 @@ fn make_and_run(
             return Err(words);
         }
     };
-    shared.rate.store(plan.rate, Ordering::Relaxed);
+    if shared.rate.swap(plan.rate, Ordering::Relaxed) != plan.rate {
+        // A move: the fallback's line was at the old rate.
+        shared.handover.reanchor();
+    }
     shared.cycle.store(timing.cycle, Ordering::Relaxed);
     shared.margin.store(timing.margin, Ordering::Relaxed);
     shared.clear_trouble();

@@ -599,7 +599,11 @@ half a cycle apart), and the side taking over goes on from the frame after
 the other's last cycle. Each publishes its cycle's first frame before it
 triggers. The real-time thread's first start after the bridge starts
 rejoins its own line once (the fallback's cycles before it counted from
-0); after that, a handover back after a time off goes on without a jump,
+0). A move drops the line kept at the old rate, so the fallback during the
+move goes on from the last cycle at the new rate without a jump; the
+real-time thread's first start after the move may still rejoin once, its
+new line not being the fallback's (a move disconnects the card's programs
+anyway). Otherwise, a handover back after a time off goes on without a jump,
 the fallback's last cycle being within two cycles of the line (tested
 under a timer late or early by up to 40 % of a cycle, over 250 cycles
 off). So while its driving stream streams, the group (and any
@@ -714,7 +718,10 @@ Bench steps owed (none run; each uses the real PipeWire graph):
   `pw-top` keeps showing cycles on the card's group, and a program playing
   to both the card and a hardware sink does not stall for more than about
   10 ms (`pw-top`'s ERR column does not climb); `fallback_cycles` counts.
-  **Pass** also needs no xrun in PipeWire's log at the handovers.
+  **Pass** also needs no xrun in PipeWire's log at the handovers. Two of
+  the fallback's starts may come as little as half a cycle apart (a
+  late wake followed by one on time), by design: that must not show as
+  an xrun either.
 - **B4 on the host**: the remake while a send runs: the send's packets
   stall for the remake and go on (no withdrawal).
 
