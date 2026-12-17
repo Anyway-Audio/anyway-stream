@@ -463,6 +463,10 @@ jobs:
       - name: Toolchain 1.85, with a target with no standard library
         run: rustup toolchain install 1.85 --profile minimal --target thumbv7em-none-eabihf
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      # The manifests, these jobs and the six-month rule agree (CONTRIBUTING.md,
+      # "Minimum supported Rust version").
+      - name: The Rust-version policy
+        run: scripts/check-msrv.sh
       # `+` overrides rust-toolchain.toml's `stable`.
       - name: The workspace on 1.88, every feature and target
         run: cargo +1.88 check --workspace --all-targets --all-features

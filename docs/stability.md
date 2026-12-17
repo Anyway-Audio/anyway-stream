@@ -73,11 +73,11 @@ own track until the owner says otherwise. Their crates may break their API
 in any release. Beta for the library and the command does not make them
 beta. A Windows sound card, when it exists, joins this track.
 
-## Minimum supported Rust version (proposed)
+## Minimum supported Rust version
 
-Proposed; in force from 1.0 unless the maintainer rules otherwise.
+In force (ruled 2026-12-17, D19).
 
-What is in force today, from the manifests and CI:
+What is declared, from the manifests and CI:
 
 | Crate | `rust-version` | Where |
 |---|---|---|
@@ -85,23 +85,24 @@ What is in force today, from the manifests and CI:
 | `paradiso-dns` | 1.85 | its own `Cargo.toml`, so that crates held to 1.85 can use it |
 | `paradiso-card-layout`, `paradiso-card` | none declared | `macos-driver/` is a workspace of its own |
 
-Checked: the CI jobs "MSRV, Linux (1.88; paradiso-dns 1.85)" and "MSRV,
-macOS (1.88, with the Mac card)" build the workspace on 1.88 and
-`paradiso-dns` on 1.85, both required checks. Nothing checks that the
-CHANGELOG records a raise.
+The rules:
 
-The proposal:
-
-1. A raise of any crate's MSRV is a minor release, never a patch release.
-2. A raise is named in the CHANGELOG, under "Changes".
-3. The MSRV is no newer than the stable Rust that was current six months
-   before the release.
-4. A raise moves `rust-version` and the toolchain in the CI jobs above in
+1. The MSRV is no newer than the stable Rust that was current six months
+   before the release that sets it.
+2. A raise of any crate's MSRV is a minor release, never a patch release.
+3. A raise is named in the CHANGELOG, under "Changes".
+4. A raise moves `rust-version` and the toolchain in the CI jobs below in
    the same pull request.
 
-Today's values against rule 3 are not checked here: the releases of
-1.85 and 1.88 are dated in Rust's own release notes, not in this
-repository.
+Checked: the CI jobs "MSRV, Linux (1.88; paradiso-dns 1.85)" and "MSRV,
+macOS (1.88, with the Mac card)" build the workspace on 1.88 and
+`paradiso-dns` on 1.85, both required checks. The Linux job's step "The
+Rust-version policy" (`scripts/check-msrv.sh`) fails if a manifest's
+`rust-version` and the toolchain in `ci.yml` differ (rule 4), or if the
+version's compiler was built less than 183 days ago (rule 1, with the
+compiler's commit date as the date). Nothing checks rules 2 and 3.
+Today: 1.88's compiler was built 2025-06-23 and 1.85.1's 2025-03-15
+(`rustc -V -v`), both far outside six months.
 
 ## Deprecation (proposed)
 
@@ -127,8 +128,8 @@ crates off their own deprecated names.
   and exit codes. For `paradiso` and `paradiso-audio` that needs
   `#![deny(missing_docs)]` (neither has it today) and a decision on
   `#[non_exhaustive]` for their public types.
-- A job that fails on a missing MSRV note or on an MSRV newer than the
-  six-month rule does not exist.
+- A job that fails on a raise of the MSRV with no CHANGELOG note does not
+  exist; the six-month rule is checked (`scripts/check-msrv.sh`).
 - The semver job blocks only for two crates. For the release candidates
   and 1.0 it takes the stable crates as `SEMVER_BLOCKING` (see
   `scripts/semver-report.sh`), and becomes a required check; neither is

@@ -49,6 +49,32 @@ fails on a file it cannot read. What it finds that is not private goes in
 `scripts/privacy-allowlist.txt` with its exact count and a reason; a new
 occurrence then fails until the count is raised.
 
+## Minimum supported Rust version
+
+Each published crate builds on the `rust-version` its manifest declares:
+1.88 for the workspace (`[workspace.package]` in `Cargo.toml`), and 1.85
+for `paradiso-dns` (its own manifest, so that crates held to 1.85 can use
+it). The `macos-driver/` crates declare none.
+
+The policy:
+
+1. The MSRV is no newer than the stable Rust of six months before the
+   release that sets it.
+2. A raise is a minor release, never a patch release, and is named in the
+   CHANGELOG under "Changes".
+3. A raise changes `rust-version` and the toolchain in the CI jobs "MSRV,
+   Linux" and "MSRV, macOS" in the same pull request.
+
+Checked: the two MSRV jobs build the workspace on 1.88 and `paradiso-dns`
+on 1.85 (required checks), and the Linux job's step "The Rust-version
+policy" runs `scripts/check-msrv.sh`, which fails if the manifests and
+`ci.yml` name different versions, or if a version's compiler was built
+less than 183 days ago (the compiler's commit date, a few days before its
+release). Not checked: that the CHANGELOG names a raise, and that a raise
+is not in a patch release; both are for review.
+[docs/stability.md](docs/stability.md) says the same under "Minimum
+supported Rust version".
+
 ## Semver checks
 
 `scripts/semver-report.sh` runs `cargo semver-checks` on each published
@@ -123,6 +149,7 @@ Python 3.11 or later as `python3`):
     scripts/privacy-scan.sh          # tracked files and packaged crates
     scripts/check-mpl-notice.sh      # the MPL notice in every source file
     scripts/check-packages.sh        # LICENSE and README.md in every packaged crate
+    scripts/check-msrv.sh            # rust-version, the CI jobs and the six-month rule
     cargo +1.88 check --workspace --all-targets --all-features      # MSRV (on a Mac, without --all-features)
     cargo +1.85 check -p paradiso-dns --all-targets --all-features  # paradiso-dns's MSRV
     cargo deny check                 # advisories, licences, bans, sources
