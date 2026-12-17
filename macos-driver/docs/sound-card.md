@@ -399,15 +399,16 @@ the stream runs at 44100 Hz; the card at 48000 Hz.` That is
 `--rate-mismatch keep`, the default. Under `--rate-mismatch match` (or
 `rate_mismatch = "match"` in the mapping file) the bridge would move the
 card to the first such stream's rate, if nothing were sending; this
-card's plug-in refuses every rate but 48000 Hz (`CardHost::set_rate`'s
-default refusal), so the stream stays silent and says why: `"Stage":
-silent: the stream runs at 44100 Hz; the card at 48000 Hz, and could not
-be matched: the card runs at 48000 Hz only.` With a send running it says
+card offers no rate but 48000 Hz (`CardHost::offers` and
+`CardHost::set_rate`, their defaults), so the stream stays silent and
+says why: `"Stage": silent: the stream runs at 44100 Hz; the card at
+48000 Hz, and could not be matched: the card does not offer 44100 Hz.` With a send running it says
 instead that the card is sending, naming the sends, since match never
 moves a card that is sending. The bridge's re-rate (the card's
 real-time thread stopped, the rate asked of the card, the thread started
 again at the new rate) is tested on the fake card only; on this card it
-never runs. `--force-shared-rate` is refused: there is no shared graph on
+never runs: the refusal is known before asking, so the real-time thread
+is not stopped. `--force-shared-rate` is refused: there is no shared graph on
 this card.
 
 Global options (`--interface`, `--domain`, `--grandmaster`,

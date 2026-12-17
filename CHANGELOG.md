@@ -125,21 +125,28 @@ test-support constructor `Silence::rate` takes it.
   stops the card's real-time thread, asks the card for the rate
   (`CardHost::set_rate`, now also called while the bridge is stopped for
   this re-rate), and starts again at it: `Told::Matched`,
-  `BridgeState::rerates`, and `Bridge::format` gives the new rate. The
-  gap is one settle of the card. A card with a running send (added and
-  not removed) is never moved: `MatchRefusal::Sends`, naming them. A card
-  that refuses the rate gives `MatchRefusal::NotOffered`; the Mac's card
-  runs at 48 kHz only, so on the Mac match always refuses. Either way the
-  rate is then fixed for the run. The fake card (`test-support`) takes a
-  rate after start, and can refuse rates (`FakeCardHandle::refuse_rates`,
-  `rates_asked`); the network in memory can have a PTP service and
-  streams (`FakeNet::serve_ptp`, `FakeNet::with_streams`).
+  `BridgeState::rerates`, and `Bridge::format` gives the new rate; the
+  resync count carries on, and `--link-offset-ms` is counted again in
+  the new rate's frames. The gap is one settle of the card. A card with a
+  running send (added and not removed) is never moved:
+  `MatchRefusal::Sends`, naming them. A rate the card does not offer
+  (`CardHost::offers`, new, by default only its own rate) is refused at
+  once, `MatchRefusal::NotOffered`, without stopping the real-time
+  thread; a card that offers the rate and then refuses it gives the same.
+  The Mac's card offers 48 kHz only, so on the Mac match always refuses,
+  and never stops its thread for it. Either way the rate is then fixed
+  for the run. The fake card (`test-support`) takes a rate after start
+  only when a test allows it (`FakeCardHandle::allow_rerates`), never
+  while its real-time side runs, and can refuse rates it offers
+  (`FakeCardHandle::refuse_rates`, `rates_asked`); the network in memory
+  can have a PTP service and streams (`FakeNet::serve_ptp`,
+  `FakeNet::with_streams`).
 - `paradiso card`: `--rate-mismatch <keep|match>` (default `keep`), and
   `rate_mismatch = "keep" | "match"` in the mapping file, for the whole
   card (the flag replaces the file's). Under `match` a stream that cannot
   be matched says why, once: `"Stage": silent: the stream runs at 44100
-  Hz; the card at 48000 Hz, and could not be matched: the card runs at
-  48000 Hz only.` (the Mac's card), or that the card is sending, naming
+  Hz; the card at 48000 Hz, and could not be matched: the card does not
+  offer 44100 Hz.` (the Mac's card), or that the card is sending, naming
   the sends; a card moved says `The card moved from 48000 Hz to 96000 Hz
   to match "Stage".` `--force-shared-rate` is refused on `card`: there is
   no shared graph on this card. `Told::MatchRefused` carries the card's

@@ -126,7 +126,7 @@ pub fn told_words(told: &Told) -> String {
             "\"{}\": silent: the stream runs at {rate} Hz; the card at {card} Hz, and could \
              not be matched: {}.",
             shown(name),
-            refusal_words(why, *rate, *card)
+            refusal_words(why, *rate)
         ),
         other => format!("The bridge told: {other:?}."),
     }
@@ -178,7 +178,7 @@ pub fn silence_words(silence: &Silence) -> String {
             ..
         } => format!(
             "the stream runs at {rate} Hz; the card at {card} Hz, and could not be matched: {}",
-            refusal_words(why, *rate, *card)
+            refusal_words(why, *rate)
         ),
         Silence::OtherDomain { stream, ours, .. } => format!(
             "the stream names PTP domain {stream}; the card follows domain {ours}"
@@ -196,9 +196,9 @@ pub fn silence_words(silence: &Silence) -> String {
     }
 }
 
-/// Why a stream at `rate` Hz could not be matched by the card at `card`
-/// Hz, in words for the terminal.
-pub fn refusal_words(why: &MatchRefusal, rate: u32, card: u32) -> String {
+/// Why a stream at `rate` Hz could not be matched by the card, in words
+/// for the terminal.
+pub fn refusal_words(why: &MatchRefusal, rate: u32) -> String {
     let quoted = |names: &[String]| {
         names
             .iter()
@@ -207,7 +207,7 @@ pub fn refusal_words(why: &MatchRefusal, rate: u32, card: u32) -> String {
             .join(", ")
     };
     match why {
-        MatchRefusal::NotOffered => format!("the card runs at {card} Hz only"),
+        MatchRefusal::NotOffered => format!("the card does not offer {rate} Hz"),
         MatchRefusal::Fixed { by: Some(by), .. } => format!(
             "the card's rate was already chosen, to match \"{}\"",
             shown(by)
@@ -1499,12 +1499,12 @@ mod tests {
     const REFUSED: &str = "\"Stage\": silent: the stream runs at 44100 Hz; the card at 48000 Hz, \
                            and could not be matched: ";
 
-    /// T9 and the Mac hand check: the card runs at its one rate.
+    /// T9 and the Mac hand check: the card does not offer the rate.
     #[test]
-    fn a_match_refused_by_the_card_says_its_only_rate() {
+    fn a_match_refused_by_the_card_says_the_rate_it_does_not_offer() {
         assert_eq!(
             refused(MatchRefusal::NotOffered),
-            format!("{REFUSED}the card runs at 48000 Hz only.")
+            format!("{REFUSED}the card does not offer 44100 Hz.")
         );
     }
 
@@ -1589,7 +1589,7 @@ mod tests {
                 MatchRefusal::NotOffered
             )),
             "the stream runs at 44100 Hz; the card at 48000 Hz, and could not be matched: \
-             the card runs at 48000 Hz only"
+             the card does not offer 44100 Hz"
         );
     }
 

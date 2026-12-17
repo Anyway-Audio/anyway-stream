@@ -497,6 +497,9 @@ fn matching(feeds: usize, sends: usize) -> (Bridge<FakeHost>, FakeCardHandle) {
     config.rate_mismatch = RateMismatch::Match;
     let bridge = owned.start_in_memory(config, net).unwrap();
     assert_eq!(bridge.format(), CardFormat::DEFAULT);
+    // The fake card offers every rate a stream is sent at, as a card that
+    // can move does; a test of one that cannot takes that back.
+    card.allow_rerates(true);
     (bridge, card)
 }
 
@@ -656,8 +659,28 @@ fn under_match_a_feed_off_the_cards_clock_does_not_move_it() {
     assert_eq!(bridge.stop(), Ok(()));
 }
 
-/// T7: a card that refuses the rate is not moved; the feed is silent with
-/// the reason, the rate is fixed, and the bridge carries on.
+/// T7, for a card that offers only its own rate (as the Mac's): the
+/// refusal is certain, so the card is not asked; the feed is silent with
+/// the reason, the rate is fixed, and a feed at the card's rate is heard.
+#[test]
+fn under_match_a_card_that_offers_only_its_rate_is_not_asked_and_gives_not_offered() {
+    let (bridge, card) = matching(3, 0);
+    card.allow_rerates(false);
+    let stage = add_feed(&bridge, described("Stage", 44_100, true), 0);
+    let state = feed_state_when(&bridge, stage, "Stage refused", |s| refused(s).is_some());
+    assert_eq!(refused(&state), Some(MatchRefusal::NotOffered), "{state:?}");
+    assert!(card.rates_asked().is_empty());
+    assert_eq!(bridge.state().rerates, 0);
+    assert_eq!(bridge.format(), CardFormat::DEFAULT);
+    let heard = add_feed(&bridge, described("Heard", 48_000, true), 2);
+    feed_state_when(&bridge, heard, "Heard heard", receiving);
+    assert!(card.rates_asked().is_empty());
+    assert_eq!(bridge.stop(), Ok(()));
+}
+
+/// T7: a card that offers the rate and then refuses it is not moved; the
+/// feed is silent with the reason, the rate is fixed, and the bridge
+/// carries on.
 #[test]
 fn under_match_a_card_that_refuses_the_rate_gives_not_offered() {
     let (bridge, card) = matching(3, 0);

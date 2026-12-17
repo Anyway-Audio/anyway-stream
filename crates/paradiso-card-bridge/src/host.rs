@@ -98,6 +98,18 @@ pub trait CardHost: Sized + Send + 'static {
             ))),
         }
     }
+
+    /// Whether the card offers `rate` Hz: asked, under
+    /// [`RateMismatch::Match`](crate::RateMismatch::Match), before the
+    /// bridge stops its real-time thread to ask [`CardHost::set_rate`]. A
+    /// rate it does not offer is refused
+    /// ([`MatchRefusal::NotOffered`](crate::MatchRefusal::NotOffered))
+    /// with the real-time thread left running. Saying yes is not a
+    /// promise: `set_rate` may still refuse. By default only the rate the
+    /// card has, as `set_rate`'s default takes.
+    fn offers(&self, rate: u32) -> bool {
+        rate == self.rate()
+    }
     /// Called by the bridge between its calls and during its waits before
     /// start (every 100 ms today), for cards whose claim can go stale. Once
     /// started, the real-time side keeps the claim alive. By default nothing.

@@ -63,6 +63,13 @@ struct State {
     rates_asked: Vec<u32>,
     /// Every rate but its own is refused.
     refuse_rates: bool,
+    /// A rate may be set after start (while its real-time side is not
+    /// running): [`FakeCardHandle::allow_rerates`].
+    rerates: bool,
+    /// Calls its real-time side has had ([`CardIo::health`], each pass of
+    /// the real-time loop): how [`CardHost::set_rate`] tells that side is
+    /// running.
+    io_passes: u64,
 }
 
 struct Shared {
@@ -197,6 +204,8 @@ impl FakeCardHandle {
                 rate: 48_000,
                 rates_asked: Vec::new(),
                 refuse_rates: false,
+                rerates: false,
+                io_passes: 0,
             }),
             host_dropped: AtomicBool::new(false),
             io_dropped: AtomicBool::new(false),
@@ -284,16 +293,45 @@ impl CardHost for FakeHost {
         self.shared.state().rate
     }
 
-    /// Any rate a stream is sent at, before start or while the bridge is
-    /// stopped for a re-rate (its frame count runs at the new rate from
-    /// then on); every rate but its own while
-    /// [`FakeCardHandle::refuse_rates`] says so. Its input lead and output
-    /// lag stay 3 ms and 1 ms (144 and 48 frames at 48 kHz), unless
-    /// [`FakeCardHandle::set_timing`] set them. Each rate asked is
-    /// recorded ([`FakeCardHandle::rates_asked`]).
+    /// Any rate a stream is sent at before start; after start, only once
+    /// a test allowed it ([`FakeCardHandle::allow_rerates`]), else its own.
+    /// [`FakeCardHandle::refuse_rates`] does not change what it offers: a
+    /// card that offers a rate and then refuses it.
+    fn offers(&self, rate: u32) -> bool {
+        let state = self.shared.state();
+        rate == state.rate
+            || (paradiso::send_session::SEND_RATES.contains(&rate)
+                && (!state.started || state.rerates))
+    }
+
+    /// Any rate a stream is sent at, before start; after start only once
+    /// a test allowed it ([`FakeCardHandle::allow_rerates`]), and never
+    /// while its real-time side runs (a call to that side within 20 ms
+    /// refuses it: the bridge stops that side before it asks). Its frame
+    /// count runs at the new rate from then on. Every rate but its own is
+    /// refused while [`FakeCardHandle::refuse_rates`] says so. Its input
+    /// lead and output lag stay 3 ms and 1 ms (144 and 48 frames at 48
+    /// kHz), unless [`FakeCardHandle::set_timing`] set them. Each rate
+    /// asked is recorded ([`FakeCardHandle::rates_asked`]).
     fn set_rate(&mut self, rate: u32) -> Result<(), CardError> {
         let mut state = self.shared.state();
         state.rates_asked.push(rate);
+        if state.started && rate != state.rate {
+            if !state.rerates {
+                return Err(CardError::refused(
+                    "the fake card's rate is set before start, unless a test allows more",
+                ));
+            }
+            let passes = state.io_passes;
+            drop(state);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            state = self.shared.state();
+            if state.io_passes != passes {
+                return Err(CardError::refused(
+                    "the fake card's real-time side is running",
+                ));
+            }
+        }
         if state.refuse_rates && rate != state.rate {
             return Err(CardError::refused(format!(
                 "this card runs at {} Hz only, not {rate} Hz",
@@ -376,7 +414,9 @@ impl CardIo for FakeIo {
     /// What [`FakeCardHandle::set_health`] set last (by default
     /// [`CardHealth::default`]).
     fn health(&self) -> CardHealth {
-        self.shared.state().health
+        let mut state = self.shared.state();
+        state.io_passes += 1;
+        state.health
     }
 
     fn frame_at(&self, local_ns: i64) -> f64 {
@@ -477,10 +517,19 @@ impl FakeCardHandle {
         self.state().rates_asked.clone()
     }
 
-    /// Every rate but the card's own is refused from now on (true), as the
-    /// Mac's card refuses all but 48 kHz, or taken again (false).
+    /// Every rate but the card's own is refused from now on (true), or
+    /// taken again (false). The card still offers them
+    /// ([`CardHost::offers`]): it refuses only when asked.
     pub fn refuse_rates(&self, refuse: bool) {
         self.state().refuse_rates = refuse;
+    }
+
+    /// The card's rate may be set after start (true), while its real-time
+    /// side is not running, as a bridge's re-rate under
+    /// [`RateMismatch::Match`](crate::RateMismatch::Match) does; or not
+    /// (false, the default: as the Mac's card, it offers only its rate).
+    pub fn allow_rerates(&self, allow: bool) {
+        self.state().rerates = allow;
     }
 
     /// Another program (or the system) resizes the card: it has `inputs`
@@ -653,6 +702,43 @@ mod tests {
         assert_eq!(card.dropped(), (false, true));
         drop(host);
         assert_eq!(card.dropped(), (true, true));
+    }
+
+    /// M6: once started, the fake takes another rate only when a test
+    /// allowed it, and never while its real-time side runs.
+    #[test]
+    fn the_fakes_rate_moves_after_start_only_if_allowed_and_never_while_it_runs() {
+        let (mut host, card) = FakeHost::new();
+        assert!(host.offers(96_000));
+        assert_eq!(host.set_rate(96_000), Ok(()));
+        let io = host.io().unwrap();
+        assert!(host.offers(96_000));
+        assert!(!host.offers(48_000));
+        assert!(host.set_rate(48_000).is_err());
+        assert_eq!(host.rate(), 96_000);
+        card.allow_rerates(true);
+        assert!(host.offers(48_000));
+        assert!(!host.offers(32_000));
+        // Its real-time side, run as the engine's loop runs it.
+        let stop = Arc::new(AtomicBool::new(false));
+        let running = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let _ = io.health();
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                io
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert!(host.set_rate(48_000).is_err());
+        assert_eq!(host.rate(), 96_000);
+        stop.store(true, Ordering::Relaxed);
+        let _io = running.join().unwrap();
+        assert_eq!(host.set_rate(48_000), Ok(()));
+        assert_eq!(host.rate(), 48_000);
+        assert_eq!(card.rates_asked(), [96_000, 48_000, 48_000, 48_000]);
     }
 
     #[test]

@@ -654,9 +654,14 @@ impl<C: CardIo, S> Engine<C, S> {
     /// real-time thread (its thread stopped, the card asked for the rate,
     /// before a new thread runs it): a fresh line at the rate, the card's
     /// history and place cleared, its lead and lag read afresh. It keeps
-    /// its clock. Any feed on it is let go here (there is none: under
-    /// match the card's rate is chosen before a feed is heard).
+    /// its clock, and its count of resyncs (a re-rate is not one). It
+    /// has no feed: under match the card's rate is chosen before a feed
+    /// is heard, so there is none to restore.
     pub(crate) fn rerated(mut self, format: CardFormat) -> Self {
+        debug_assert!(
+            self.feeds.is_empty(),
+            "a feed ran before the card's rate was chosen"
+        );
         self.feeds.clear();
         self.feed_slots.clear();
         self.history = OutputHistory::new(self.most_channels);
@@ -664,7 +669,10 @@ impl<C: CardIo, S> Engine<C, S> {
         self.next_out = None;
         self.timing_epoch = self.card.timing_epoch();
         self.take_timing();
-        self.at(format)
+        let resyncs = self.line.resyncs();
+        let mut engine = self.at(format);
+        engine.line.carry_resyncs(resyncs);
+        engine
     }
 
     /// A stretch longer than this (a second of the card's frames) is
@@ -1694,14 +1702,28 @@ mod tests {
         }
     }
 
-    /// T8: the engine's work, on the real-time thread, allocates and frees
-    /// nothing before a re-rate or after it: ticks that settle the line,
-    /// write a feed and read the outputs, and the commands that hand it a
-    /// feed. Only the re-rate itself (on the main thread, the real-time
-    /// thread stopped: [`Engine::rerated`]) and the making of each feed
-    /// are not counted.
+    /// T8: the real-time thread allocates and frees nothing, before a
+    /// re-rate or after it, through the thread swap the bridge makes: a
+    /// thread runs the engine at 48 kHz until stopped; the engine comes
+    /// back, is rebuilt at 96 kHz ([`Engine::rerated`], the main thread's
+    /// work, not counted) and runs on a new thread, told its PTP clock
+    /// again as [`Main::rerated`](crate::main_thread::Main::rerated) tells
+    /// it; then once more at 192 kHz, with a feed. Each thread's whole run
+    /// ([`run_engine_on`]: its commands, every pass and tick, its stop) is
+    /// counted; the making of each feed and queue is not, and the one free
+    /// as the thread ends, off real-time scheduling, is expected.
     #[test]
     fn the_engine_allocates_nothing_before_or_after_a_re_rate() {
+        struct Ptp(ClockModel);
+        impl ClockSource for Ptp {
+            fn clock(&self) -> Option<ClockModel> {
+                Some(self.0)
+            }
+            fn try_clock(&self) -> Option<Option<ClockModel>> {
+                Some(Some(self.0))
+            }
+        }
+
         // The count itself counts.
         let (_, allocated, freed) =
             crate::alloc_count::counted(|| drop(Vec::<u8>::with_capacity(8)));
@@ -1710,7 +1732,8 @@ mod tests {
         let capacity = Capacity { feeds: 1, sends: 0 };
         let shared = Arc::new(Shared::new(capacity));
         let model = model(0.0);
-        let engine: Engine<QuietCard, SendSlot> = Engine::new(
+        let ptp: Arc<dyn ClockSource> = Arc::new(Ptp(model));
+        let mut engine: Engine<QuietCard, SendSlot> = Engine::new(
             QuietCard::at(48_000),
             Clock::Fixed(model),
             capacity,
@@ -1719,41 +1742,83 @@ mod tests {
         )
         .unwrap()
         .at(CardFormat::DEFAULT);
-        let (back, _returned) = sync_channel(16);
-        let mut back = HandBack::new(back, capacity);
-        let mut now = START;
-        let mut engine = engine;
-        for (rate, rerate) in [(48_000, false), (96_000, true)] {
-            if rerate {
+        let mut clock = START;
+        for (rate, fed) in [(48_000, false), (96_000, false), (192_000, true)] {
+            if rate != 48_000 {
                 // The main thread's work, the real-time thread stopped.
+                shared.stop.store(false, Ordering::Relaxed);
                 engine.card.per_ns.set(rate as f64 * 1e-9);
                 engine = engine.rerated(CardFormat::new(rate, 1000).unwrap());
             }
-            let media = MediaClock {
-                sample_rate: rate,
-                offset: 0,
-            };
-            let (_writer, reader) = ring(2, 4_800);
-            let feed = InputFeed::span(0, 2, reader, media, 480);
+            let (to_engine, commands) = sync_channel(4);
+            let (back, returned) = sync_channel(16);
+            let back = HandBack::new(back, capacity);
+            if rate != 48_000 {
+                to_engine
+                    .send(ToEngine::Clock(Clock::Source(ptp.clone())))
+                    .unwrap();
+            }
+            // Kept here: a feed's ring is made, and let go, off that thread.
+            let mut writer = None;
+            if fed {
+                let media = MediaClock {
+                    sample_rate: rate,
+                    offset: 0,
+                };
+                let (ring_writer, reader) = ring(2, 4 * rate as usize / 100);
+                writer = Some(ring_writer);
+                let feed = InputFeed::span(0, 2, reader, media, rate / 100);
+                to_engine.send(ToEngine::Feed { slot: 0, feed }).unwrap();
+            }
             let written = engine.card.written.get();
-            let (_, allocated, freed) = crate::alloc_count::counted(|| {
-                engine.command(ToEngine::Feed { slot: 0, feed }, &mut back);
-                for _ in 0..3_000 {
-                    now += MS;
-                    engine.tick(now).unwrap();
-                }
+            let thread_shared = shared.clone();
+            let real_time = std::thread::spawn(move || {
+                let time = StopAfter {
+                    clock: Cell::new(clock),
+                    waits: Cell::new(0),
+                    passes: 3_000,
+                    shared: thread_shared,
+                };
+                let (engine, allocated, freed) = crate::alloc_count::counted(|| {
+                    run_engine_on(engine, Vec::new(), commands, back, &time)
+                });
+                (engine, allocated, freed, time.clock.get())
             });
+            let (back_engine, allocated, freed, now) = real_time.join().unwrap();
+            engine = back_engine;
+            clock = now;
             assert_eq!(
                 shared.line_state.load(Ordering::Relaxed),
                 2,
                 "{rate} Hz: the line locked"
             );
-            let frames = engine.card.written.get() - written;
-            assert!(
-                frames > rate as u64 / 2,
-                "{rate} Hz: {frames} frames written"
+            assert_eq!(engine.format.rate(), rate);
+            assert_eq!(
+                matches!(engine.clock, Clock::Source(_)),
+                rate != 48_000,
+                "{rate} Hz: the PTP clock told again was taken"
             );
-            assert_eq!((allocated, freed), (0, 0), "{rate} Hz: allocations, frees");
+            if fed {
+                let frames = engine.card.written.get() - written;
+                assert!(
+                    frames > rate as u64 / 2,
+                    "{rate} Hz: {frames} frames written"
+                );
+            }
+            // The one free is the hand-back's own room (made on the main
+            // thread), let go as the thread ends, after it has left
+            // real-time scheduling (`run_engine_on`).
+            assert_eq!((allocated, freed), (0, 1), "{rate} Hz: allocations, frees");
+            // What the thread handed back (the clock it let go) goes here.
+            drop(returned);
+            drop(writer);
+            drop(to_engine);
+            if fed {
+                // Taken off before the next move, as the main thread
+                // would never move a card with a feed on it.
+                engine.feeds.clear();
+                engine.feed_slots.clear();
+            }
         }
     }
 
@@ -2245,6 +2310,34 @@ mod tests {
         }
         assert_eq!(bench.shared.sends[0].silent.load(Ordering::Relaxed), 1);
         assert!(take_peak(&bench.shared.sends[0].peak) > 0.0);
+    }
+
+    /// M1: a re-rate makes the line again, and the count of resyncs since
+    /// the start goes on from where it was.
+    #[test]
+    fn a_re_rate_keeps_the_count_of_resyncs() {
+        let first = model(20e-6);
+        let mut bench = Bench::new(Clock::Fixed(first), 1, 0);
+        bench.settle(None);
+        let ptp = ClockModel {
+            local_ref: bench.now,
+            ptp_ref: first.ptp_ns(bench.now) + 5 * MS,
+            drift: -20e-6,
+        };
+        bench.command(ToEngine::Clock(Clock::Fixed(ptp)));
+        bench.run(1, None);
+        assert_eq!(bench.shared.resyncs.load(Ordering::Relaxed), 1);
+        let Bench {
+            engine,
+            shared,
+            mut now,
+            ..
+        } = bench;
+        let mut engine = engine.rerated(CardFormat::new(96_000, 1000).unwrap());
+        now += MS;
+        let _ = engine.tick(now);
+        assert_eq!(engine.line.resyncs(), 1);
+        assert_eq!(shared.resyncs.load(Ordering::Relaxed), 1);
     }
 
     #[test]

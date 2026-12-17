@@ -244,6 +244,26 @@ fn lock(published: &Mutex<Published>) -> MutexGuard<'_, Published> {
     published.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests only: the next real-time thread started again after a re-rate
+    /// on this thread cannot be started.
+    static SPAWN_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Starts the card's real-time thread again, after a re-rate.
+fn spawn_real_time<T: Send + 'static>(
+    run: impl FnOnce() -> T + Send + 'static,
+) -> std::io::Result<JoinHandle<T>> {
+    #[cfg(test)]
+    if SPAWN_FAILS.with(|fails| fails.replace(false)) {
+        return Err(std::io::Error::other("a test said so"));
+    }
+    std::thread::Builder::new()
+        .name("paradiso-card".into())
+        .spawn(run)
+}
+
 fn lock_engine(engine: &EngineThread) -> MutexGuard<'_, Option<Box<dyn RealTime>>> {
     engine.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -563,6 +583,7 @@ impl<H: CardHost> Owned<H> {
         );
         main.capacity = capacity;
         main.card_channels = channels;
+        main.link_offset_ms = config.link_offset_ms;
         main.set_format(format);
         main.rate_mismatch = config.rate_mismatch;
         main.mac_model = mac_model;
@@ -1163,6 +1184,16 @@ where
         if self.shared.stopped().is_some() {
             return;
         }
+        // A refusal known before asking (a rate the card does not offer,
+        // or one the sends' packet time does not divide): the real-time
+        // thread runs on untouched. The Mac's card never gets further.
+        let format = CardFormat::new(rate, self.packet_time_us)
+            .ok()
+            .filter(|_| self.host.offers(rate));
+        let Some(format) = format else {
+            self.main.rerated(None, None);
+            return;
+        };
         self.shared.stop.store(true, Ordering::Relaxed);
         let thread = lock_engine(&self.engine).take();
         let engine = thread
@@ -1178,9 +1209,8 @@ where
         while let Ok(item) = self.returned.try_recv() {
             self.main.take_back(item);
         }
-        let format = CardFormat::new(rate, self.packet_time_us).ok();
         self.host.beat();
-        let moved = format.filter(|_| self.host.set_rate(rate).is_ok());
+        let moved = self.host.set_rate(rate).is_ok().then_some(format);
         self.host.beat();
         let engine = match moved {
             Some(format) => engine.rerated(format),
@@ -1191,9 +1221,7 @@ where
         let (to_engine, commands) = sync_channel(commands_room);
         let (back, returned) = sync_channel(back_room);
         let back = HandBack::new(back, capacity);
-        let spawned = std::thread::Builder::new()
-            .name("paradiso-card".into())
-            .spawn(move || run_engine(engine, Vec::new(), commands, back));
+        let spawned = spawn_real_time(move || run_engine(engine, Vec::new(), commands, back));
         match spawned {
             Ok(thread) => *lock_engine(&self.engine) = Some(Box::new(thread)),
             Err(_) => {
@@ -1205,7 +1233,7 @@ where
             }
         }
         self.returned = returned;
-        self.main.rerated(moved, to_engine);
+        self.main.rerated(moved, Some(to_engine));
         lock(&self.published).format = self.main.format;
     }
 
@@ -1567,10 +1595,11 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
 
-    use crate::fake::{stream, FakeCardHandle, FakeHost, FakeNet, FakeSend};
+    use crate::fake::{stream, FakeCardHandle, FakeHost, FakeIo, FakeNet, FakeSend};
     use crate::host::{CardError, OwnError};
     use crate::line::{CardHealth, Reattached};
     use crate::rt::{Capacity, ToEngine};
+    use crate::rules::{MatchRefusal, RateMismatch};
     use crate::state::{ClockState, Waiting};
 
     /// A fake card of `channels`, at most `most` a side, and the handle on
@@ -2300,6 +2329,101 @@ mod tests {
         let open = send_state_when(&bridge, again, "the send opened", |send| send.open);
         assert_eq!(open.waiting, None);
         assert_eq!(bridge.stop(), Ok(()));
+    }
+
+    /// A stand-in for the real-time thread, running until the bridge's
+    /// stop is set.
+    fn stand_in(shared: &Arc<Shared>) -> Box<dyn RealTime> {
+        let shared = shared.clone();
+        Box::new(std::thread::spawn(move || {
+            while !shared.stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }))
+    }
+
+    /// M2: a rate the card does not offer (one no stream is sent at, or
+    /// any rate once the card runs, from a card that offers only its own,
+    /// as the Mac's) is refused without stopping the real-time thread.
+    #[test]
+    fn a_rate_the_card_does_not_offer_is_refused_with_the_real_time_thread_left_running() {
+        for (rate, started) in [(32_000, false), (96_000, true)] {
+            let (mut host, card) = fake_card((16, 16), 256);
+            let io = started.then(|| host.io().unwrap());
+            let (mut thread, _requests) = main_thread_on(FakeNet::new(&card), host);
+            thread.main.rate_mismatch = RateMismatch::Match;
+            *lock_engine(&thread.engine) = Some(stand_in(&thread.shared));
+            thread.main.ask_rerate(rate, stream("A"));
+            thread.rerate(rate);
+            assert!(!thread.shared.stop.load(Ordering::Relaxed), "{rate} Hz");
+            let running = lock_engine(&thread.engine)
+                .as_ref()
+                .is_some_and(|real_time| !real_time.is_finished());
+            assert!(running, "{rate} Hz: the real-time thread was stopped");
+            assert_eq!(thread.shared.stopped(), None);
+            assert!(card.rates_asked().is_empty(), "{rate} Hz");
+            assert_eq!(thread.main.rerate_asked(), None);
+            assert_eq!(
+                thread
+                    .main
+                    .rate_fixed
+                    .as_ref()
+                    .and_then(|fixed| fixed.first.clone()),
+                Some((FeedId::for_tests(0), MatchRefusal::NotOffered))
+            );
+            thread.shared.stop.store(true, Ordering::Relaxed);
+            let real_time = lock_engine(&thread.engine).take().unwrap();
+            assert!(!real_time.join());
+            drop(io);
+        }
+    }
+
+    /// M8: a real-time thread that does not hand its engine back (it
+    /// unwound) stops the bridge, the card not asked.
+    #[test]
+    fn a_re_rate_whose_engine_does_not_come_back_stops_the_bridge() {
+        let (mut host, card) = fake_card((16, 16), 256);
+        let _io = host.io().unwrap();
+        card.allow_rerates(true);
+        let (mut thread, _requests) = main_thread_on(FakeNet::new(&card), host);
+        thread.main.rate_mismatch = RateMismatch::Match;
+        let failed = std::thread::spawn(|| std::panic::resume_unwind(Box::new(())));
+        *lock_engine(&thread.engine) = Some(Box::new(failed));
+        thread.main.ask_rerate(96_000, stream("A"));
+        thread.rerate(96_000);
+        assert_eq!(thread.shared.stopped(), Some(Stopped::Failed));
+        assert_eq!(lock(&thread.published).failed, Some(BridgeThread::RealTime));
+        assert!(card.rates_asked().is_empty());
+        assert!(lock_engine(&thread.engine).is_none());
+    }
+
+    /// M8: a real-time thread that cannot be started again after the card
+    /// moved stops the bridge.
+    #[test]
+    fn a_re_rate_whose_thread_cannot_start_again_stops_the_bridge() {
+        let (mut host, card) = fake_card((16, 16), 256);
+        let io = host.io().unwrap();
+        card.allow_rerates(true);
+        let (mut thread, _requests) = main_thread_on(FakeNet::new(&card), host);
+        thread.main.rate_mismatch = RateMismatch::Match;
+        let capacity = thread.main.capacity;
+        let engine: Engine<FakeIo, FakeSend> =
+            Engine::new(io, Clock::None, capacity, thread.shared.clone(), 256)
+                .unwrap()
+                .at(CardFormat::DEFAULT);
+        let (_to_engine, commands) = sync_channel(8);
+        let (back, _returned) = sync_channel(8);
+        let back = HandBack::new(back, capacity);
+        let running = std::thread::spawn(move || run_engine(engine, Vec::new(), commands, back));
+        *lock_engine(&thread.engine) = Some(Box::new(running));
+        thread.main.ask_rerate(96_000, stream("A"));
+        SPAWN_FAILS.with(|fails| fails.set(true));
+        thread.rerate(96_000);
+        assert_eq!(card.rates_asked(), [96_000]);
+        assert_eq!(thread.shared.stopped(), Some(Stopped::Failed));
+        assert_eq!(lock(&thread.published).failed, Some(BridgeThread::RealTime));
+        assert!(lock_engine(&thread.engine).is_none());
+        assert!(card.dropped().1, "the card's real-time side was let go");
     }
 
     #[test]

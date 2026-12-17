@@ -640,6 +640,11 @@ pub(crate) struct Main<N: Network> {
     /// A move of the card's rate asked and not yet carried out
     /// ([`Main::rerate_asked`]): no receive is started meanwhile.
     pub(crate) rerate: Option<Rerate>,
+    /// The delay from a stream's timestamp to the card, in ms
+    /// ([`BridgeConfig::link_offset_ms`](crate::BridgeConfig::link_offset_ms)),
+    /// if given: counted again in the card's frames each time its format
+    /// changes ([`Main::set_format`]), into `options`.
+    pub(crate) link_offset_ms: Option<f64>,
     next_feed: u32,
     next_send: u32,
 }
@@ -718,6 +723,7 @@ impl<N: Network> Main<N> {
             match_refusals: 0,
             rerates: 0,
             rerate: None,
+            link_offset_ms: None,
             next_feed,
             next_send: 0,
         }
@@ -728,6 +734,9 @@ impl<N: Network> Main<N> {
     pub(crate) fn set_format(&mut self, format: CardFormat) {
         self.format = format;
         self.send_behind = crate::rt::send_behind(0, format);
+        if let Some(ms) = self.link_offset_ms {
+            self.options.read_behind_frames = Some(format.frames_in_ms(ms));
+        }
         self.net.set_format(format);
     }
 
@@ -1374,28 +1383,47 @@ impl<N: Network> Main<N> {
         self.rerate.as_ref().map(|ask| ask.rate)
     }
 
+    /// Tests only: a move to `rate` asked, for feed 0 in slot 0 (whose
+    /// stream is `stream`), as [`Main::look_after`] asks one.
+    #[cfg(test)]
+    pub(crate) fn ask_rerate(&mut self, rate: u32, stream: StreamInfo) {
+        self.rerate = Some(Rerate {
+            slot: 0,
+            feed: FeedId::for_tests(0),
+            rate,
+            stream,
+            card: CardClock::Ptp,
+            locked: true,
+            noisy: false,
+        });
+    }
+
     /// What came of the move asked ([`Main::rerate_asked`]): the card runs
     /// at `moved` now (told, [`Told::Matched`]; the stream is heard on the
     /// next pass), or it refused the rate (none: the feed is silent,
-    /// [`MatchRefusal::NotOffered`]). Either way the rate is fixed. The
-    /// real-time thread was started again: its queue is `to_engine`, and
+    /// [`MatchRefusal::NotOffered`]). Either way the rate is fixed. If the
+    /// real-time thread was started again, its queue is `to_engine`, and
     /// whatever was on the old one, sends removed and not yet withdrawn
-    /// among it, was dropped with it (a send withdraws as it drops).
+    /// among it, was dropped with it (a send withdraws as it drops); none
+    /// when the refusal was certain and the thread was left running.
     pub(crate) fn rerated(
         &mut self,
         moved: Option<CardFormat>,
-        to_engine: SyncSender<ToEngine<N::Send>>,
+        to_engine: Option<SyncSender<ToEngine<N::Send>>>,
     ) {
-        self.to_engine = to_engine;
-        self.outbox = Outbox::new();
-        if !self.withdrawing.is_empty() {
-            self.withdrawing.clear();
-            self.relabel_withdrawn();
-        }
-        // The engine keeps its clock; told again in case PTP took the
-        // card in this pass and the old thread stopped before it read so.
-        if let (CardClock::Ptp, Some(ptp)) = (self.clock, self.net.ptp_clock()) {
-            self.tell(ToEngine::Clock(Clock::Source(ptp)));
+        if let Some(to_engine) = to_engine {
+            self.to_engine = to_engine;
+            self.outbox = Outbox::new();
+            if !self.withdrawing.is_empty() {
+                self.withdrawing.clear();
+                self.relabel_withdrawn();
+            }
+            // The engine keeps its clock; told again in case PTP took the
+            // card in this pass and the old thread stopped before it read
+            // so.
+            if let (CardClock::Ptp, Some(ptp)) = (self.clock, self.net.ptp_clock()) {
+                self.tell(ToEngine::Clock(Clock::Source(ptp)));
+            }
         }
         let Some(ask) = self.rerate.take() else {
             return;
@@ -1411,6 +1439,9 @@ impl<N: Network> Main<N> {
                 self.set_format(format);
                 self.rerates += 1;
                 self.fix_rate(name.clone(), None);
+                // The move is carried out in the pass that asked it, before
+                // any request of the host's: the feed that asked is there.
+                debug_assert!(name.is_some(), "the feed that asked a re-rate is gone");
                 if let (Some(name), Some(receive)) = (name, self.receives.get_mut(ask.slot)) {
                     receive.refused = None;
                     receive.hold_until = 0;
@@ -3064,7 +3095,7 @@ mod tests {
         fn rerated(&mut self, moved: Option<CardFormat>) {
             let (to_engine, commands) = sync_channel(64);
             self.commands = commands;
-            self.main.rerated(moved, to_engine);
+            self.main.rerated(moved, Some(to_engine));
         }
     }
 
@@ -3152,6 +3183,31 @@ mod tests {
                 first: None
             })
         );
+    }
+
+    /// I1: `--link-offset-ms` is a time: counted again in the card's
+    /// frames when the card moves to another rate.
+    #[test]
+    fn the_link_offset_is_counted_at_the_rate_the_card_moved_to() {
+        for (offset_ms, rate, frames) in [(10.0, 96_000, 960), (5.0, 192_000, 960)] {
+            let net = FakeNet {
+                ptp: ptp(true, 1_000.0),
+                streams: vec![stream_at("A", rate)],
+                ..FakeNet::default()
+            };
+            let mut b = bench(net, CardClock::Ptp, &["A"], false);
+            b.main.rate_mismatch = RateMismatch::Match;
+            b.main.link_offset_ms = Some(offset_ms);
+            b.main.set_format(CardFormat::DEFAULT);
+            assert_eq!(
+                b.main.options.read_behind_frames,
+                Some((offset_ms * 48.0) as u32)
+            );
+            b.pass(T0);
+            assert_eq!(b.main.rerate_asked(), Some(rate));
+            b.rerated(Some(CardFormat::new(rate, 1000).unwrap()));
+            assert_eq!(b.main.options.read_behind_frames, Some(frames), "{rate} Hz");
+        }
     }
 
     #[test]

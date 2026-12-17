@@ -350,7 +350,9 @@ pub enum RateMismatch {
 pub enum MatchRefusal {
     /// The card does not run at that rate: it refused it
     /// ([`CardHost::set_rate`](crate::CardHost::set_rate); the Mac's card
-    /// runs at 48 kHz only).
+    /// runs at 48 kHz only), or does not offer it
+    /// ([`CardHost::offers`](crate::CardHost::offers)), or no packet of the
+    /// sends' time holds a whole number of its frames.
     NotOffered,
     /// The card's rate was already chosen for the run.
     #[non_exhaustive]
