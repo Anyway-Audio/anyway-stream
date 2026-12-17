@@ -111,7 +111,12 @@ Lists the sound card inputs and outputs. No other flag.
 
 Lists the streams announced on the network (SAP and multicast DNS, or DNS
 with `--dns-domain`). Streams it cannot read are listed marked `!` with the
-reason.
+reason; one in an encoding this build does not read says so with the
+name it was given (`left out: encoding "L32" is one this build cannot
+read`). A stream outside AES67 is labelled after where it is from:
+`[F32 (Paradiso only)]` for Paradiso's float, which other makers' gear
+refuses, and `[L20 (not AES67)]`. `receive` and `card` say the same of
+such a stream when they start on it.
 
 | Flag | Default | Meaning |
 |---|---|---|
@@ -137,7 +142,8 @@ command stops with an error.
 |---|---|---|
 | `--sdp <FILE>` | none | Read the stream's description from an SDP file. |
 | `--rtsp <URL>` | none | Fetch the description from the device, with no searching: `rtsp://DEVICE/by-name/SESSION`. |
-| `--wav <FILE>` | none | Record to this 24-bit WAV file. |
+| `--wav <FILE>` | none | Record to this WAV file: 24-bit PCM, or 32-bit float for an F32 stream. |
+| `--record-format <pcm24\|f32>` | f32 for an F32 stream, else pcm24 | What `--wav` holds. pcm24 is clipped at full scale; f32 keeps every sample as received. Float is format tag 3 for 1 or 2 channels; either format is `WAVE_FORMAT_EXTENSIBLE` above 2. A recording stops, saying so, at the last whole frame within 4 GiB, the most a WAV file holds. Needs `--wav`. |
 | `--seconds <N>` | until Ctrl-C | Stop after this many seconds of real time. |
 | `--link-offset-ms <MS>` | 10; when playing, the sound card's own measured delay plus 10 | Delay from a sample's timestamp to its playout. 0 to 2000. Raised when playing if the card cannot meet it. |
 | `--play` | off | Play the stream on the default sound card output. |
@@ -160,7 +166,8 @@ or a sound card input, or what programs play to a PipeWire card.
 | `--port <N>` | 5004 | UDP port. |
 | `--channels <N>` | 2 | Number of channels: 1 to 8 for the default 48 kHz L24 1 ms packets. More are allowed only in packets shorter than 1 ms (`--packet-time` 125, 250 or 333), up to the payload limit (`crates/paradiso/src/send_session.rs:84-93`). |
 | `--rate <HZ>` | 48000 | One of 44100, 48000, 88200, 96000, 176400, 192000, for a tone, `--input` and `--card` alike. Rates other than 48000 are tested on loopback only, not against hardware. |
-| `--encoding <L16\|L24>` | L24 | Sample encoding (also `l16`, `l24`). |
+| `--encoding <L16\|L24\|L20\|F32>` | L24 | Sample encoding, in either case. L20 is RFC 3190, not AES67: AES67 and ST 2110-30 receivers may refuse it. F32 is Paradiso's 32-bit float (`x.paradiso-F32`), Paradiso to Paradiso only, not AES67: other makers' gear will refuse it. F32 fits 7 channels at 48 kHz in 1 ms packets. |
+| `--payload-type <PT>` | 97 for L16 and L24, 120 for L20, 122 for F32 | RTP payload type, 96 to 127. A receiver set up by hand rather than from the description matches packets by payload type alone (AES67 8.4): giving an L20 or F32 stream another type, 97 above all, takes away what keeps such a receiver from reading it as L24 or L16. |
 | `--packet-time <US>` | 1000 | Packet time in microseconds: 125, 250, 333, 1000 or 4000. |
 | `--tone <HZ>` | 1000 | Tone frequency. |
 | `--level <DBFS>` | -20 | Tone level in dBFS. |
@@ -220,8 +227,8 @@ program with bad arguments:
 Errors that give exit 1 include: no interface with an IPv4 address; a bad
 `--clock-id` or `--dns-server`; `--dns-server` without `--dns-domain`;
 `--no-serve`, `--ptp-minor-version` 1 or `--ptp-profile st2059-2` with `card`; `--grandmaster` or a domain over 127 with `--ptp-profile st2059-2`; `receive` with no
-stream, `--sdp` or `--rtsp`; a description with no L16 or L24 audio stream,
-or a protected one; a name that fits several streams; no PTP master
+stream, `--sdp` or `--rtsp`; a description with no audio stream this build
+can read (L16, L24, L20 or F32), or a protected one; a name that fits several streams; no PTP master
 within 15 s on `send` that cannot serve (`--no-serve`, `st2059-2`, wifi or
 unknown link; see the table); every packet failing to send; a
 receive that ends because its stream stopped ("stopped receiving: ...");

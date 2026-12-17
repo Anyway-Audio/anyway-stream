@@ -92,10 +92,9 @@ fn wait_for(mut done: impl FnMut() -> bool) {
 }
 
 fn stream_timed() -> ReceiveOptions {
-    ReceiveOptions {
-        stream_clock: true,
-        ..ReceiveOptions::default()
-    }
+    let mut options = ReceiveOptions::default();
+    options.stream_clock = true;
+    options
 }
 
 fn free_running() -> ClockModel {
@@ -204,17 +203,38 @@ fn a_run_of_long_datagrams_does_not_hold_up_the_next_packet() {
 
 /// The sample of channel `c` at frame `n` of a pattern that tells every
 /// frame of every channel from all others, as an integer of the encoding.
+/// For F32 the pattern is scaled so that it goes past full scale (to about
+/// ±3.8), which a float stream carries bit for bit.
 fn pattern(encoding: Encoding, n: u32, c: usize) -> i32 {
+    ((n as u64 + c as u64 * spread(encoding)) % (2 * offset(encoding) as u64)) as i32
+        - offset(encoding)
+}
+
+/// The pattern's half range: it runs from `-offset` to `offset - 1`.
+fn offset(encoding: Encoding) -> i32 {
     match encoding {
-        Encoding::L24 => ((n as u64 + c as u64 * 1_000_003) % 8_000_000) as i32 - 4_000_000,
-        _ => ((n as u64 + c as u64 * 1_009) % 60_000) as i32 - 30_000,
+        Encoding::L24 | Encoding::F32 => 4_000_000,
+        Encoding::L20 => 500_000,
+        _ => 30_000,
     }
 }
 
-/// Full scale of the encoding, as a divisor.
+/// How far apart the channels' patterns are.
+fn spread(encoding: Encoding) -> u64 {
+    match encoding {
+        Encoding::L24 | Encoding::F32 => 1_000_003,
+        Encoding::L20 => 100_003,
+        _ => 1_009,
+    }
+}
+
+/// Full scale of the encoding, as a divisor (for F32, 2^20: see
+/// [`pattern`]).
 fn scale(encoding: Encoding) -> f32 {
     match encoding {
         Encoding::L24 => 8_388_608.0,
+        Encoding::L20 => 524_288.0,
+        Encoding::F32 => 1_048_576.0,
         _ => 32_768.0,
     }
 }
@@ -324,16 +344,13 @@ fn loop_back(group: Ipv4Addr, mode: Mode, seconds: f64) -> (i64, i64, u64) {
     let head = reader.head().expect("audio arrived");
     let mut audio = vec![0f32; window * channels];
     reader.read(head.wrapping_sub(window as u32), &mut audio);
-    let offset = match mode.encoding {
-        Encoding::L24 => 4_000_000,
-        _ => 30_000,
-    };
+    let offset = offset(mode.encoding);
     let (k, first) = audio
         .chunks_exact(channels)
         .enumerate()
         .find(|(_, frame)| frame[0] != 0.0)
         .expect("audio in the window");
-    let n0 = ((first[0] * scale(mode.encoding)).round() as i64 + offset - k as i64) as u32;
+    let n0 = ((first[0] * scale(mode.encoding)).round() as i64 + offset as i64 - k as i64) as u32;
     let mut silent = 0u64;
     for (i, frame) in audio.chunks_exact(channels).enumerate() {
         let want: Vec<f32> = (0..channels)
@@ -360,14 +377,24 @@ fn loop_back(group: Ipv4Addr, mode: Mode, seconds: f64) -> (i64, i64, u64) {
 /// rate, each encoding at each of the packet times the standard names, sent
 /// and received bit for bit, at 1 and 2 channels and at the most channels
 /// that fit 1,440 bytes (up to 8). 4 ms at 96 kHz fits one channel
-/// (Table 2's note).
+/// (Table 2's note). L20 (RFC 3190, not AES67) too, by the same counting
+/// (T-L20): its packets are sized by [`Encoding::payload_bytes`] (two
+/// samples in five bytes).
 fn every_packet_time_at(rate: u32, first_group: u8) {
-    let mut group = first_group;
-    for encoding in [Encoding::L16, Encoding::L24] {
+    // L16 and L24 in 239.69.242.x as before; L20 in groups of its own
+    // (239.69.247.x), so that no two tests running at once share one.
+    let (mut group, mut l20_group) = (first_group, first_group);
+    for encoding in [Encoding::L16, Encoding::L24, Encoding::L20] {
         for packet_us in [125, 250, 333, 1000, 4000] {
             let frames = send_session::frames_for_packet_time(rate, packet_us).unwrap() as usize;
-            let most = (1440 / (frames * encoding.bytes_per_sample())).min(8) as u16;
+            let most = most_channels(encoding, frames, 8);
             let mut counts = vec![1, 2, most];
+            if encoding == Encoding::L20 {
+                // Three channels too: 60 bits a frame, not whole bytes
+                // (every packet time here is an even number of frames, so
+                // a packet still is).
+                counts.insert(2, 3);
+            }
             counts.retain(|c| (1..=most).contains(c));
             counts.dedup();
             for channels in counts {
@@ -377,11 +404,26 @@ fn every_packet_time_at(rate: u32, first_group: u8) {
                     channels,
                     packet_us,
                 };
-                loop_back(Ipv4Addr::new(239, 69, 242, group), mode, 0.3);
-                group = group.wrapping_add(1);
+                let at = if encoding == Encoding::L20 {
+                    l20_group = l20_group.wrapping_add(1);
+                    Ipv4Addr::new(239, 69, 247, l20_group.wrapping_sub(1))
+                } else {
+                    group = group.wrapping_add(1);
+                    Ipv4Addr::new(239, 69, 242, group.wrapping_sub(1))
+                };
+                loop_back(at, mode, 0.3);
             }
         }
     }
+}
+
+/// The most channels, up to `cap`, whose packets of `frames` frames fit
+/// 1,440 bytes of audio.
+fn most_channels(encoding: Encoding, frames: usize, cap: u16) -> u16 {
+    (1..=cap)
+        .take_while(|&c| encoding.payload_bytes(frames * c as usize) <= 1440)
+        .last()
+        .unwrap_or(0)
 }
 
 #[test]
@@ -502,6 +544,31 @@ fn formats_that_are_not_sent_are_refused_with_a_reason() {
             "{text}"
         );
     }
+    // F32 at 48 kHz in 1 ms packets: 8 channels is 1,536 bytes; 7 fit.
+    let text = refused(&|c| {
+        c.encoding = Encoding::F32;
+        c.channels = 8;
+    });
+    assert!(
+        text.contains("8 channels of x.paradiso-F32") && text.contains("1536 bytes"),
+        "{text}"
+    );
+    // F32 at 96 kHz in 4 ms packets: one channel is 1,536 bytes.
+    let text = refused(&|c| {
+        c.encoding = Encoding::F32;
+        c.sample_rate = 96_000;
+        c.frames_per_packet = 384;
+        c.channels = 1;
+    });
+    assert!(text.contains("1536 bytes"), "{text}");
+    // L20 at 192 kHz in 4 ms packets: one channel is 1,920 bytes.
+    let text = refused(&|c| {
+        c.encoding = Encoding::L20;
+        c.sample_rate = 192_000;
+        c.frames_per_packet = 768;
+        c.channels = 1;
+    });
+    assert!(text.contains("1920 bytes"), "{text}");
     // 48 kHz L24 at 1 ms: refused as before, word for word.
     for channels in [0, 9] {
         assert_eq!(
@@ -509,6 +576,223 @@ fn formats_that_are_not_sent_are_refused_with_a_reason() {
             "channels must be 1 to 8 (the most a 1 ms L24 packet interoperates with)"
         );
     }
+}
+
+/// The payload type follows the encoding (97 for L16 and L24, 120 for L20,
+/// 122 for F32) unless one is given, and one outside the dynamic range
+/// (96 to 127, RFC 3551 6) is refused. The description says it.
+#[test]
+fn payload_types_follow_the_encoding_unless_given() {
+    let Some(interface) = interface() else { return };
+    let open = |encoding: Encoding, payload_type: Option<u8>| {
+        let mut config = SendConfig::new("payload type", 2);
+        config.destination = Some(Ipv4Addr::new(239, 69, 243, 2));
+        config.encoding = encoding;
+        config.payload_type = payload_type;
+        SendSession::open(interface, config, None, free_running())
+    };
+    for (encoding, given, want) in [
+        (Encoding::L24, None, 97),
+        (Encoding::L16, None, 97),
+        (Encoding::L20, None, 120),
+        (Encoding::F32, None, 122),
+        (Encoding::L24, Some(96), 96),
+        (Encoding::F32, Some(97), 97),
+        (Encoding::L20, Some(127), 127),
+    ] {
+        let session = open(encoding, given).unwrap_or_else(|e| panic!("{encoding:?}: {e}"));
+        assert_eq!(
+            session.stream().payload_type,
+            want,
+            "{encoding:?} {given:?}"
+        );
+        let rtpmap = format!("a=rtpmap:{want} {}/48000/2\r\n", encoding.name());
+        assert!(
+            session.description().contains(&rtpmap),
+            "{}",
+            session.description()
+        );
+    }
+    for pt in [0, 95, 128, 255] {
+        let text = match open(Encoding::L24, Some(pt)) {
+            Ok(_) => panic!("payload type {pt} accepted"),
+            Err(error) => {
+                assert!(matches!(error, send_session::SendError::PayloadType(p) if p == pt));
+                error.to_string()
+            }
+        };
+        assert!(
+            text.contains(&format!("payload type {pt}")) && text.contains("96 to 127"),
+            "{text}"
+        );
+    }
+}
+
+/// T-F3: Paradiso's 32-bit float (`x.paradiso-F32`), sent and received bit
+/// for bit, past full scale (the pattern reaches about ±3.8): at 48 kHz in
+/// 1 ms packets with 7 channels (the most that fit 1,440 bytes) and in
+/// 125 µs packets with 60, and at 96 and 192 kHz. In groups of its own
+/// (239.69.248.x).
+#[test]
+fn float_streams_are_sent_and_received_exact() {
+    if interface().is_none() {
+        return;
+    }
+    for (n, (rate, packet_us, channels)) in [
+        (48_000, 1000, 7),
+        (48_000, 125, 60),
+        (48_000, 1000, 1),
+        (96_000, 1000, 3),
+        (96_000, 125, 30),
+        (192_000, 1000, 1),
+        (192_000, 125, 15),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mode = Mode {
+            rate,
+            encoding: Encoding::F32,
+            channels,
+            packet_us,
+        };
+        loop_back(Ipv4Addr::new(239, 69, 248, n as u8), mode, 0.3);
+    }
+}
+
+/// The values T-F3 sends on its seven channels, the same in every frame,
+/// and what each must arrive as.
+const SENT: [f32; 7] = [
+    3.0e38,                  // far past full scale
+    -0.0,                    // kept, sign and all
+    f32::MIN_POSITIVE,       // the smallest normal value
+    1.0 / 8_388_608.0 / 7.0, // the L24 step / 7: no 24-bit value
+    f32::NAN,                // non-finite: +0.0, counted
+    f32::INFINITY,           // non-finite: +0.0, counted
+    -1.0e-40,                // subnormal: -0.0, counted
+];
+
+fn arrived() -> [u32; 7] {
+    [
+        3.0e38f32.to_bits(),
+        0x8000_0000,
+        f32::MIN_POSITIVE.to_bits(),
+        (1.0f32 / 8_388_608.0 / 7.0).to_bits(),
+        0,
+        0,
+        0x8000_0000,
+    ]
+}
+
+/// Counts its fills: each is one packet encoded, whether or not it left.
+struct Specials(u64);
+
+impl PacketSource for Specials {
+    fn fill(&mut self, frame: i64, _: &ClockModel, _: &MediaClock, samples: &mut [f32]) -> i64 {
+        self.0 += 1;
+        for frame_samples in samples.as_chunks_mut::<{ SENT.len() }>().0 {
+            *frame_samples = SENT;
+        }
+        frame
+    }
+}
+
+/// T-F3's special values: kept bit for bit into the receiver's ring, or
+/// arriving as zero of the right kind and counted at both ends (the
+/// sender's [`paradiso::send_session::SendCounts`], also through its
+/// reader, and the receiver's `ReceiveCounts`).
+#[test]
+fn float_values_arrive_bit_for_bit_and_the_rest_as_zero_counted_at_both_ends() {
+    let Some(interface) = interface() else { return };
+    let mut config = SendConfig::new("float values", SENT.len() as u16);
+    config.destination = Some(Ipv4Addr::new(239, 69, 248, 100));
+    config.encoding = Encoding::F32;
+    let mut sender = SendSession::open(interface, config, None, free_running()).unwrap();
+    assert_eq!(sender.stream().payload_type, 122);
+    let described = paradiso::proto::sdp::Sdp::parse(&sender.stream().to_sdp())
+        .unwrap()
+        .streams()
+        .remove(0);
+    assert_eq!(described.encoding, Encoding::F32);
+    let receiver = ReceiveSession::start(interface, &described, None, stream_timed()).unwrap();
+    let send_counts = sender.counts_reader();
+    let mut specials = Specials(0);
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_millis(300) {
+        sender.send_next(&mut specials);
+    }
+    let sent = sender.sent();
+    wait_for(|| receiver.counts().packets >= sent);
+    let frames = u64::from(sender.stream().frames_per_packet);
+
+    // The sender: two non-finite and one subnormal sample a frame, in
+    // every packet encoded (counted whether or not it then left: a packet
+    // held for a sleep is encoded and not sent).
+    let at_send = send_counts.read();
+    assert_eq!(at_send, sender.counts());
+    assert_eq!(at_send.packets, sent);
+    assert!(specials.0 >= sent);
+    assert_eq!(at_send.non_finite, 2 * frames * specials.0, "{at_send:?}");
+    assert_eq!(at_send.subnormal, frames * specials.0, "{at_send:?}");
+
+    // The receiver: the sender already wrote zeros, so nothing arrives
+    // to be replaced: counted at the sending end only.
+    let counts = receiver.counts();
+    assert_eq!((counts.non_finite, counts.subnormal), (0, 0), "{counts:?}");
+    assert_eq!(counts.rejected, 0);
+
+    // The ring, bit for bit: every frame received is `arrived()`; a frame
+    // of a packet lost is silence (+0.0), and only as many as were lost.
+    let mut reader = receiver.reader();
+    let head = reader.head().expect("audio arrived");
+    let window = 4_800usize.min(counts.packets as usize * frames as usize);
+    let mut audio = vec![9f32; window * SENT.len()];
+    reader.read(head.wrapping_sub(window as u32), &mut audio);
+    let mut silent = 0u64;
+    for frame in audio.as_chunks::<{ SENT.len() }>().0 {
+        let bits: Vec<u32> = frame.iter().map(|s| s.to_bits()).collect();
+        if bits == arrived() {
+            continue;
+        }
+        assert!(bits.iter().all(|b| *b == 0), "{bits:08x?}");
+        silent += 1;
+    }
+    assert!(silent <= counts.lost * frames, "{silent} silent frames");
+}
+
+/// A receiver counts the non-finite and subnormal samples another sender
+/// writes raw (this one, hand-made, writes them unchanged), and stores
+/// them as zeros.
+#[test]
+fn a_receiver_counts_raw_non_finite_and_subnormal_samples() {
+    let Some(interface) = interface() else { return };
+    let group = Ipv4Addr::new(239, 69, 248, 101);
+    let mut info = stream(interface, group);
+    (info.encoding, info.payload_type, info.channels) = (Encoding::F32, 122, 2);
+    let receiver = ReceiveSession::start(interface, &info, None, stream_timed()).unwrap();
+    let socket = net::open_sender(interface, 1, 0).unwrap();
+    let mut packetizer = paradiso::sender::Packetizer::new(122, Encoding::F32, 2, 5, 1);
+    let mut packet = Vec::new();
+    for n in 0..20u32 {
+        packetizer.packet(n * 48, &[0.5; 96], &mut packet);
+        // Frame 0: a signalling NaN on the left, the largest subnormal
+        // (negative) on the right.
+        packet[12..16].copy_from_slice(&0x7fa0_0000u32.to_be_bytes());
+        packet[16..20].copy_from_slice(&0x807f_ffffu32.to_be_bytes());
+        socket.send_to(&packet, (group, info.port)).unwrap();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    wait_for(|| receiver.counts().packets >= 20);
+    let counts = receiver.counts();
+    assert_eq!(
+        (counts.packets, counts.non_finite, counts.subnormal),
+        (20, 20, 20),
+        "{counts:?}"
+    );
+    let mut reader = receiver.reader();
+    let mut frame = [9f32; 2];
+    reader.read(19 * 48, &mut frame);
+    assert_eq!(frame.map(f32::to_bits), [0, 0x8000_0000]);
 }
 
 /// ST 2110-30 clause 7, Table 3: a receiver of level C takes 48 kHz in
@@ -598,13 +882,7 @@ fn eight_thousand_packets_a_second_are_measured() {
     );
     assert!(cpu < wall, "the sender used {cpu} ns of CPU in {wall} ns");
 
-    let mut receiver = Receiver::new(ReceiverConfig {
-        payload_type: 97,
-        encoding: Encoding::L24,
-        channels: 64,
-        sample_rate: 48_000,
-        capacity_frames: 24_000,
-    });
+    let mut receiver = Receiver::new(ReceiverConfig::new(97, Encoding::L24, 64, 48_000, 24_000));
     let mut packet = vec![0u8; 12 + 6 * 64 * 3];
     let n = 40_000u32;
     let began = Instant::now();
@@ -646,13 +924,13 @@ fn timestamps_wrap_cleanly_at_96_and_192_khz() {
         let to_wrap = u32::MAX - media.timestamp_at(0);
         let start_ns = media.ptp_ns(i64::from(to_wrap) + 1 - i64::from(rate / 2));
         let first_frame = media.frame(start_ns);
-        let mut receiver = Receiver::new(ReceiverConfig {
-            payload_type: 97,
-            encoding: Encoding::L24,
-            channels: 1,
-            sample_rate: rate,
-            capacity_frames: rate as usize / 2,
-        });
+        let mut receiver = Receiver::new(ReceiverConfig::new(
+            97,
+            Encoding::L24,
+            1,
+            rate,
+            rate as usize / 2,
+        ));
         let mut clock = StreamClock::new(rate, false);
         let local_offset = -5_000_000_000_000i64; // local time is PTP time less this
         let mut packet = vec![0u8; 12 + frames as usize * 3];

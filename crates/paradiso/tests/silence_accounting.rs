@@ -157,13 +157,7 @@ fn read_frame(k: u64, device_rate: u32) -> u32 {
 }
 
 fn run(script: &Script, device_rate: u32, block: usize) -> Outcome {
-    let mut receiver = Receiver::new(ReceiverConfig {
-        payload_type: 97,
-        encoding: Encoding::L24,
-        channels: 1,
-        sample_rate: RATE,
-        capacity_frames: 24_000,
-    });
+    let mut receiver = Receiver::new(ReceiverConfig::new(97, Encoding::L24, 1, RATE, 24_000));
     let mut reader = receiver.reader();
     let counts = receiver.counts_reader();
     let mut playout = Playout::new(1, RATE, device_rate);
@@ -650,13 +644,8 @@ fn a_stream_not_started_and_one_that_stops_say_so() {
         for block in BLOCKS {
             let mut script = Script::steady(2.0).lose(0, 500);
             script.packets.retain(|p| p.frame < 1500 * PACKET);
-            let mut receiver = Receiver::new(ReceiverConfig {
-                payload_type: 97,
-                encoding: Encoding::L24,
-                channels: 1,
-                sample_rate: RATE,
-                capacity_frames: 24_000,
-            });
+            let mut receiver =
+                Receiver::new(ReceiverConfig::new(97, Encoding::L24, 1, RATE, 24_000));
             let mut reader = receiver.reader();
             let mut playout = Playout::new(1, RATE, device_rate);
             let log = playout.delivery();
@@ -740,13 +729,8 @@ fn a_restart_known_before_its_silence_is_a_restart_at_every_rate() {
             let script = Script::steady(2.0).restart(1001, 300, |p| {
                 p.sequence = p.sequence.wrapping_sub(300);
             });
-            let mut receiver = Receiver::new(ReceiverConfig {
-                payload_type: 97,
-                encoding: Encoding::L24,
-                channels: 1,
-                sample_rate: RATE,
-                capacity_frames: 48_000,
-            });
+            let mut receiver =
+                Receiver::new(ReceiverConfig::new(97, Encoding::L24, 1, RATE, 48_000));
             let mut reader = receiver.reader();
             let mut playout = Playout::new(1, RATE, device_rate);
             let log = playout.delivery();

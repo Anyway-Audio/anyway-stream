@@ -87,6 +87,10 @@ jobs:
           cargo test -p paradiso --features test-hooks --test send_two_legs
         env:
           PARADISO_TEST_INTERFACE: 127.0.0.1
+      # Every one of the 2^32 binary32 patterns through the F32 wire rules
+      # (paradiso-proto's pcm), in release: about 11 s.
+      - name: F32 wire rules, every pattern
+        run: cargo test -p paradiso-proto --release --lib -- --ignored --exact pcm::tests::f32_every_pattern
       # Two processes serving and following PTP on loopback only (high
       # ports, a group of their own, multicast time to live 0), about 35 s.
       # With PARADISO_PTP_TESTS=1 they fail, not skip, if loopback
@@ -376,7 +380,7 @@ jobs:
       - name: Run each target for 60 s
         working-directory: fuzz
         run: |
-          for target in rtp sdp sap ptp rtsp dns_wire dns_message; do
+          for target in rtp sdp sap ptp rtsp dns_wire dns_message pcm_decode; do
             mkdir -p "$RUNNER_TEMP/corpus/$target"
             cargo +nightly fuzz run "$target" "$RUNNER_TEMP/corpus/$target" "corpus/$target" -- -max_total_time=60
           done
