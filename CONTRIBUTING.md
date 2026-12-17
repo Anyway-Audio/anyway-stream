@@ -3,12 +3,18 @@
 Contributions are welcome: bug reports, fixes, tests against real hardware,
 and new features.
 
+For now, though, **outside code contributions (fixes, features) are on
+hold** until the CLA is final: it is a draft, pending legal review. Issues,
+discussions, bug reports and test results are welcome now. The rest of this
+file describes how code contributions will work.
+
 ## Licence of contributions
 
 This project is licensed under the GNU Affero General Public License,
 version 3 or later (AGPL-3.0-or-later; [LICENSE](LICENSE)), from the next
 release on. Releases already published keep their licence (MPL-2.0 from
-`0.1.0-alpha.3` to `0.1.0-beta.2`); see the README's "Licence".
+`0.1.0-alpha.3` to `0.1.0-beta.2`), and so does the main-branch source
+before this change (up to commit `b417247`); see the README's "Licence".
 
 Two things go with every contribution:
 
@@ -16,13 +22,20 @@ Two things go with every contribution:
    the maintainer offer your contribution under the AGPL and, for the
    commercial licences ([COMMERCIAL.md](COMMERCIAL.md)), under other terms
    too, and it carries a patent licence. You keep the copyright in your
-   work. To sign it, add your GitHub login on a line of its own to
-   [CLA-SIGNATURES](CLA-SIGNATURES) in a commit of your first pull request,
-   a commit you author yourself. CI's "CLA signatures" job fails a pull
-   request with a commit whose author is not in that file (the maintainer's
-   own commits excepted); commits must be authored with an email address
-   linked to your GitHub account (the `users.noreply.github.com` address
-   will do) so that CI can tell whose they are.
+   work. To sign it, add a line to [CLA-SIGNATURES](CLA-SIGNATURES) in a
+   commit of your first pull request, a commit you author yourself: your
+   GitHub login, the CLA version (it is at the top of CLA.md) and the date,
+   e.g. `octocat 0.1 2027-01-15`. You sign that version as published on the
+   main branch at its tag (`cla-v0.1` for 0.1), not any text a pull request
+   proposes. Author your commits with an email address linked to your
+   GitHub account (the `users.noreply.github.com` address will do).
+
+   CI's "CLA signatures" job is a reminder and a record, not proof of
+   identity. It fails a pull request with a commit whose author is not in
+   CLA-SIGNATURES (the maintainer's and Dependabot's commits excepted), but
+   GitHub names a commit's author from its email address, which anyone can
+   set. So a maintainer confirms that a login added to CLA-SIGNATURES is
+   that person's own, in a commit they authored, before merging.
 2. **A `Signed-off-by` line on every commit** (the DCO, next section).
 
 Every source file starts with the licence header, in the file's comment

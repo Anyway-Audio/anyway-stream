@@ -459,12 +459,17 @@ jobs:
             exit 1
           fi
 
-  # Every author of a pull request's commits has signed the Contributor
-  # Licence Agreement (CLA.md) by adding their GitHub login to
-  # CLA-SIGNATURES; the maintainer and Dependabot are exempt. GitHub's API
-  # names each commit's author (the account its email address is linked
-  # to); scripts/check-cla.sh compares. Not yet a required check; the name
-  # is meant to stay, so that it can become one.
+  # A reminder and a record, not proof of identity: each author of a pull
+  # request's commits should have signed the Contributor Licence Agreement
+  # (CLA.md) by adding a line to CLA-SIGNATURES; the maintainer and
+  # Dependabot are exempt. GitHub's API names each commit's author from its
+  # email address, which anyone can set, so a maintainer confirms each new
+  # signature (CONTRIBUTING.md). The check script comes from the base branch,
+  # so a pull request cannot change it; CLA-SIGNATURES comes from the pull
+  # request, where a new contributor signs. pull_request only (never
+  # pull_request_target): the token is read-only and no code of the pull
+  # request runs. Not a required check until the owner adds it, after
+  # counsel; the name is meant to stay.
   cla:
     name: CLA signatures
     if: github.event_name == 'pull_request'
@@ -475,16 +480,29 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ github.event.pull_request.base.sha }}
           persist-credentials: false
-      - name: Every commit author has signed the CLA
+      - name: Every commit author is in CLA-SIGNATURES (a reminder, not proof)
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
+          if [ ! -f scripts/check-cla.sh ]; then
+            echo "::notice::the base branch has no scripts/check-cla.sh yet; nothing to check"
+            exit 0
+          fi
           gh api "repos/$REPO/pulls/$PR/commits" --paginate \
             --jq '.[] | [.sha, (.author.login // "")] | @tsv' > "$RUNNER_TEMP/authors.tsv"
-          scripts/check-cla.sh < "$RUNNER_TEMP/authors.tsv"
+          # The pull request's CLA-SIGNATURES, read as data only.
+          git fetch --no-tags --depth=1 origin "+refs/pull/$PR/head:refs/remotes/pr/head"
+          if [ "$(git rev-parse refs/remotes/pr/head)" != "$HEAD_SHA" ]; then
+            echo "::error::the pull request moved while this ran; run it again"
+            exit 1
+          fi
+          git show refs/remotes/pr/head:CLA-SIGNATURES > "$RUNNER_TEMP/cla-signatures"
+          CLA_SIGNATURES="$RUNNER_TEMP/cla-signatures" bash scripts/check-cla.sh < "$RUNNER_TEMP/authors.tsv"
 
   # No private network detail (private addresses, MACs and clock
   # identities that are not synthetic, home folders, mail addresses) in the

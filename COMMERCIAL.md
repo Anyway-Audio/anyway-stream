@@ -1,6 +1,6 @@
 # Commercial licences
 
-> **Draft: to be reviewed by counsel.** Not yet in force as written. Nothing here is legal advice; where this page and a signed agreement or the licence differ, those govern.
+> **Draft, pending legal review.** Nothing here is legal advice; where this page and a signed agreement or the licence differ, those govern.
 
 Paradiso is licensed under the GNU Affero General Public License, version 3 or
 later (AGPL-3.0-or-later; see [LICENSE](LICENSE) and the README's
@@ -12,8 +12,13 @@ For a product that cannot meet the AGPL's terms (for example, firmware whose
 source cannot be published), the copyright holder, Chase Fiore, may grant a
 **commercial exception**: a separate, paid licence to use Paradiso on other
 terms. Because every contribution comes in under the project's Contributor
-Licence Agreement ([CLA.md](CLA.md)), the whole of Paradiso can be offered this
-way.
+Licence Agreement ([CLA.md](CLA.md)), all of Paradiso's own code can be offered
+this way.
+
+**A commercial licence for Paradiso covers Paradiso's own code only.** It
+does not cover Primo Mobile, Cielo, or any other code Paradiso uses: each of
+those has its own licence, and its own commercial exception where one is
+offered, agreed separately.
 
 ## Conditions
 
@@ -43,12 +48,12 @@ the product's maker a contributor or give it any say over the project.
 
 Through GitHub only; there is no email address for this.
 
-- **Open a discussion** in this repository's
-  [Discussions](https://github.com/TheChaseFiore/paradiso/discussions) titled "Commercial licence enquiry",
-  saying who you are and that you would like to talk. Put no confidential
-  detail there: it is public. The maintainer answers there and arranges a
-  private conversation.
-- **Or, to make first contact privately,** use the private report form on
-  this repository's Security tab (https://github.com/TheChaseFiore/paradiso/security/advisories/new) with a title
-  starting "Commercial licence enquiry (not a vulnerability)". It reaches
-  only the maintainer, who will close it once a private channel is agreed.
+- **Open a discussion** in the **Commercial licensing** category of this
+  repository's [Discussions](https://github.com/TheChaseFiore/paradiso/discussions), saying who you are and that
+  you would like to talk. Put no confidential detail there: it is public. The
+  maintainer answers there and arranges a private conversation.
+- **If even first contact must be confidential,** use the private report
+  form on this repository's Security tab (https://github.com/TheChaseFiore/paradiso/security/advisories/new),
+  with a title starting "Commercial licensing (not a vulnerability)". It
+  reaches only the maintainer, who closes it once a private channel is
+  agreed.

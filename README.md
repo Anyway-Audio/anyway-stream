@@ -1747,9 +1747,10 @@ option) any later version: AGPL-3.0-or-later. The text is in
 Every version on crates.io or in this repository's releases up to and
 including `paradiso` 0.1.0-beta.2 (and each crate's version released with
 it or before) is under the Mozilla Public License 2.0, and those up to
-`0.1.0-alpha.2` under MIT or Apache-2.0. This change does not alter or
-withdraw those licences: anyone may keep using, changing and shipping those
-versions under them.
+`0.1.0-alpha.2` under MIT or Apache-2.0. The source on the main branch before
+this change (up to commit `b417247`) is under MPL-2.0 too. This change does
+not alter or withdraw those licences: anyone may keep using, changing and
+shipping those versions under them.
 
 In short, and not as a replacement for the licence (nor legal advice), what
 AGPL-3.0-or-later asks of you:

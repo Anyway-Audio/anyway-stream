@@ -1,6 +1,6 @@
 # Trademark policy
 
-> **Draft: to be reviewed by counsel.** Not yet in force as written. Nothing here is legal advice; where this page and a signed agreement or the licence differ, those govern.
+> **Draft, pending legal review.** Nothing here is legal advice; where this page and a signed agreement or the licence differ, those govern.
 
 The code of Paradiso is free software under its licence (see
 [LICENSE](LICENSE)). That licence covers copyright; it gives no right to the
@@ -29,43 +29,40 @@ Without asking:
   Primo Mobile crates", "tested against Cielo 0.1", in documentation,
   articles, talks, product descriptions and comparisons.
 - **Pass on unchanged copies** (source or packages, as published) under
-  their own names.
+  the project's own names: an unchanged copy of Paradiso may be called
+  Paradiso.
 - **Name a changed version or fork** by a name of its own, and say what it
   is: "based on Paradiso". A changed version that is published or shipped
   does not use a project name as its own name, so that nobody mistakes it
   for the original.
-- Use the names in the names of crates, packages or repositories that work
-  with the projects (for example `paradiso-something` for an add-on), as
-  long as the description says it is not part of the project.
+- **Name an add-on after what it works with,** with your own name first:
+  `acme-paradiso-bridge`, or "Acme bridge for Paradiso", as long as its
+  description says it is not part of the project. A name that starts with
+  a project's name (`paradiso-…`, "Paradiso Bridge") looks like part of the
+  project, and needs permission.
 
-## "Paradiso compatible", and the other names alike
+## The "Paradiso compatible" label, and the other names alike
 
-A product, device or program may say it is "<Name> compatible" ("Paradiso
-compatible", "Primo Mobile compatible", "Cielo compatible", or "works with
-<Name>") only while all of these are true:
+"Paradiso compatible", "Primo Mobile compatible" and "Cielo compatible"
+(and the same as a badge, label or heading) are reserved for products that
+keep the network open. A product may carry such a label only while:
 
-1. **It interoperates over the open standard.** It works with the named
-   project over the open standard it implements (AES67 for Paradiso;
-   AES70 over OCP.1 for Primo Mobile; AES67 for the audio and AES70 for the
-   patching for Cielo), as published, without a private extension or
-   gateway that the project does not have; and it has been tried with a
-   released version of the project, which the claim names on request.
-2. **It stays openly controllable.** Every function that the claim is
-   about can be found and controlled by any AES70 controller, from any
-   maker, over the standard protocol: no approved-controller list, no key,
-   account, paid unlock or subscription to reach it, and no lock that the
-   product's owner cannot lift. Access control that the product's owner
-   sets (passwords, AES70 secure sessions) is fine.
-3. **It does not imply endorsement.** It does not say or suggest that the
-   project or Chase Fiore makes, certifies, endorses or supports the
-   product, unless a written agreement says so. "Compatible with" is a
-   claim of the product's maker, and the maker answers for it.
-4. **It is true now.** If the product stops meeting these conditions, for
-   example after a firmware update, the claim is withdrawn from new
-   material and products.
+1. **It works with the project over the open standard** that the project
+   implements (AES67 for Paradiso; AES70 over OCP.1 for Primo Mobile;
+   AES67 and AES70 for Cielo), and has been tried with a released version.
+2. **It is controllable by any AES70 controller, without locks:** no
+   approved-controller list, key, account or paid unlock stands between a
+   controller and the functions the label is about. Access control that
+   the product's owner sets (passwords, AES70 secure sessions) is fine.
+3. **It does not imply endorsement:** the label is the maker's claim; it
+   does not say or suggest that the project or Chase Fiore makes,
+   certifies or endorses the product, unless a written agreement says so.
 
-A commercial licence ([COMMERCIAL.md](COMMERCIAL.md)) does not by itself
-give the right to these claims; the same conditions apply.
+These conditions apply to the label. They do not limit what the licence
+lets anyone do with the code, nor a plain, true statement of fact such as
+"works with Paradiso 0.1" (see "What anyone may do"). A commercial licence
+([COMMERCIAL.md](COMMERCIAL.md)) does not by itself give the right to the
+label; the same conditions apply.
 
 ## Everything else
 

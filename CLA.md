@@ -1,8 +1,10 @@
 # Individual Contributor Licence Agreement
 
-> **Draft: to be reviewed by counsel.** Not yet in force as written. Nothing here is legal advice; where this page and a signed agreement or the licence differ, those govern.
+> **Draft, pending legal review.** Until this agreement is final, outside code contributions are on hold (see CONTRIBUTING.md); issues and discussions are welcome. Nothing here is legal advice.
 
-Version 0.1 (draft), for Paradiso (https://github.com/TheChaseFiore/paradiso).
+CLA version 0.1, for Paradiso (https://github.com/TheChaseFiore/paradiso).
+The text you sign is this version as published on the main branch at the tag
+`cla-v0.1`, whatever a pull request may change in this file.
 
 **Where this comes from.** This agreement is adapted from the Apache
 Software Foundation's Individual Contributor License Agreement, version 2.0
@@ -117,14 +119,17 @@ on behalf of a third party: [named here]".
 
 ## 8. Signing, and changes
 
-You sign this agreement by adding Your GitHub login, on a line of its own,
-to the file `CLA-SIGNATURES` in the repository above, in a commit that You
-author with an email address linked to that GitHub account, as part of a
-pull request. That signature applies to this agreement as it stands in that
-pull request, and to all Your Contributions to the Project, past and
-future. The Developer Certificate of Origin sign-off that every commit also
-carries (`git commit -s`; see CONTRIBUTING.md) is in addition to this
-agreement.
+You sign this agreement by adding a line to the file `CLA-SIGNATURES` in
+the repository above, in a commit that You author with an email address
+linked to Your GitHub account, as part of a pull request. The line gives
+Your GitHub login, the version of this agreement You sign and the date, for
+example `octocat 0.1 2027-01-15`. Your signature applies to that version of
+this agreement as published on the main branch at its tag (for version 0.1,
+the tag `cla-v0.1`), not to any text a pull request proposes, and to all
+Your Contributions to the Project, past and future. A later version binds
+You only if You sign it too. The Developer Certificate of Origin sign-off
+that every commit also carries (`git commit -s`; see CONTRIBUTING.md) is in
+addition to this agreement.
 
 You agree to notify the Maintainer of any facts or circumstances of which
 You become aware that would make these representations inaccurate in any
