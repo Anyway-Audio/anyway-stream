@@ -174,6 +174,8 @@ typedef struct _PARADISO_CARD {
     ULONGLONG Ticks;         // [lock] since start
     ULONGLONG MaxTickQpc;    // [lock] since start: the copy thread's longest stream tick
     ULONGLONG MaxDpcQpc;     // [lock] since start: the longest stream timer DPC
+    ULONGLONG DpcCalls;      // [lock] since start
+    ULONGLONG DpcSlow;       // [lock] since start: DPCs over 100 µs
     ULONGLONG SkippedFrames; // [lock] since start
     ULONGLONG InputMissing;  // [lock] of the current attach
     ULONGLONG Attaches;      // [lock] since start

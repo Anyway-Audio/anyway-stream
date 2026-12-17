@@ -260,6 +260,8 @@ ParadisoQuery(_In_ WDFREQUEST Request, _In_ size_t OutputLength, _In_ size_t Inp
     info->InputMissing = ParadisoCard.Attached ? ParadisoCard.InputMissing : 0;
     info->MaxDpcQpc = ParadisoCard.MaxDpcQpc;
     info->SkippedFrames = ParadisoCard.SkippedFrames;
+    info->DpcCalls = ParadisoCard.DpcCalls;
+    info->DpcSlow = ParadisoCard.DpcSlow;
     info->Attaches = ParadisoCard.Attaches;
     if (ParadisoCard.Started) {
         now = KeQueryPerformanceCounter(NULL).QuadPart;

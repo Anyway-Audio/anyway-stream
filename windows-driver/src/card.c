@@ -327,6 +327,8 @@ ParadisoCardStart(_In_ WDFDEVICE Fdo)
     ParadisoCard.Ticks = 0;
     ParadisoCard.MaxTickQpc = 0;
     ParadisoCard.MaxDpcQpc = 0;
+    ParadisoCard.DpcCalls = 0;
+    ParadisoCard.DpcSlow = 0;
     ParadisoCard.SkippedFrames = 0;
     ParadisoCard.Attaches = 0;
     ParadisoCard.RenderState = PARADISO_STREAM_NONE;

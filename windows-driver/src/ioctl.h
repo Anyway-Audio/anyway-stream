@@ -70,7 +70,7 @@
 // PARADISO_CARD_INFO.Status bits.
 #define PARADISO_STATUS_STARTED 0x1 // the device is started: ATTACH can succeed
 
-#define PARADISO_CARD_INFO_BYTES 136
+#define PARADISO_CARD_INFO_BYTES 152
 #define PARADISO_ATTACH_IN_BYTES 8
 
 typedef struct _PARADISO_CARD_INFO {
@@ -97,6 +97,8 @@ typedef struct _PARADISO_CARD_INFO {
     ULONGLONG CardFrame;  // the card's frame count at the time of the QUERY
     ULONGLONG MaxDpcQpc;  // longest stream timer callback, a DPC (QPC ticks), since start
     ULONGLONG SkippedFrames; // stream frames passed over uncopied (a tick capped), since start
+    ULONGLONG DpcCalls;   // stream timer callbacks, since start
+    ULONGLONG DpcSlow;    // of those, how many took more than 100 µs (Learn's DPC guideline)
 } PARADISO_CARD_INFO;
 
 typedef struct _PARADISO_ATTACH_IN {

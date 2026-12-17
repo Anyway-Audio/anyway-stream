@@ -265,6 +265,11 @@ ParadisoEvtStreamTimer(_In_ WDFTIMER Timer)
 
     done = KeQueryPerformanceCounter(NULL).QuadPart - start;
     KeAcquireSpinLockAtDpcLevel(&ParadisoCard.Lock);
+    ParadisoCard.DpcCalls++;
+    // More than 100 µs: Learn, "Guidelines for Writing DPC Routines".
+    if (done > ParadisoCard.QpcFrequency / 10000) {
+        ParadisoCard.DpcSlow++;
+    }
     if (done > 0 && (ULONGLONG)done > ParadisoCard.MaxDpcQpc) {
         ParadisoCard.MaxDpcQpc = (ULONGLONG)done;
     }

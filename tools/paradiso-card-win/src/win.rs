@@ -461,6 +461,7 @@ pub fn status() -> Result<i32, String> {
         "longest timer DPC   {:.1} us",
         i.max_dpc_qpc as f64 * 1e6 / freq
     );
+    println!("timer DPCs / >100us {} / {}", i.dpc_calls, i.dpc_slow);
     println!("skipped frames      {}", i.skipped_frames);
     println!("input missing       {}", i.input_missing);
     println!("attaches            {}", i.attaches);
