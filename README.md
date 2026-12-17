@@ -1180,7 +1180,7 @@ only, so only 48 kHz L24 1 ms has been tried against hardware.
 | 48 kHz, L24, 1 ms, up to 8 channels | tried against hardware | tried against hardware |
 | 44.1, 48, 96 kHz, L16 or L24, 125, 250, 333 µs, 1 ms, 4 ms | loopback, bit for bit | loopback, bit for bit |
 | 88.2, 176.4, 192 kHz, the same packet times | loopback, bit for bit | loopback, bit for bit (4 ms only where one channel fits 1,440 bytes) |
-| L20 (RFC 3190, not AES67), the same rates and packet times | loopback, bit for bit (20-bit values; an odd sample count leaves the last byte half used) | loopback, bit for bit; `--payload-type` 120 by default |
+| L20 (RFC 3190, not AES67), the same rates and packet times | loopback, bit for bit (20-bit values); a packet whose odd sample count leaves the last byte half used is unit-tested only (Paradiso never sends one) | loopback, bit for bit; `--payload-type` 120 by default |
 | F32, Paradiso's 32-bit float (`x.paradiso-F32`): Paradiso to Paradiso only | loopback, bit for bit at 48, 96 and 192 kHz, 125 µs and 1 ms | loopback, bit for bit; payload type 122 by default |
 | 125 µs, more than 8 channels (ST 2110-30 levels C, CX) | taken up to 1,440 bytes of audio a packet; tested at 9, 32 and 64 channels at 48 kHz and 9, 16 and 32 at 96 kHz | the same; pacing measured by hand (an ignored test): lateness about 39 µs on average, up to 0.2 to 1.8 ms without real-time priority |
 | 352.8, 384 kHz | taken, untested | refused |
@@ -1196,8 +1196,8 @@ rates (3 at 96 kHz, 1 at 192 kHz). L20 packs two samples in 5 bytes
 
 L20 and F32 are not AES67 encodings. AES67 and ST 2110-30 receivers may
 refuse an L20 stream. **F32 is Paradiso's own and is not AES67**: its
-name, `x.paradiso-F32`, is in the RFC 6838 `x.` tree, whose names are not
-registers, so other makers' gear will refuse it; send L24 to them.
+name, `x.paradiso-F32`, is in the RFC 6838 `x.` tree, whose names cannot
+be registered (RFC 6838 section 3.4), so other makers' gear will refuse it; send L24 to them.
 `paradiso send` and `receive` say so when used with either, and
 `discover` labels them `[F32 (Paradiso only)]` and `[L20 (not AES67)]`.
 A description of an encoding this build does not read is left out with

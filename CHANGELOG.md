@@ -12,6 +12,14 @@ Batch 1 of the encodings work (L20 and 32-bit float): see
 
 ### Changed
 
+- `paradiso-proto` (behaviour, no signature changed): `Encoding::from_name`
+  now knows `L20` and `x.paradiso-F32`, so `Sdp::streams()` returns L20 and
+  F32 sections that beta.2 left out without a word. A section in an
+  encoding this build does not read is now in `Sdp::left_out()`, with
+  `Limit::Encoding` and its name as written; beta.2 dropped it silently.
+- `paradiso` (behaviour): for the same reason `paradiso::browse` now
+  sends a `StreamEvent::LeftOut` for a stream in an unknown encoding, and
+  reports L20 and F32 streams as found.
 - `paradiso`: frames are sized by `Encoding::payload_bytes` and counted by
   `Encoding::whole_frames` (the sender, the receiver, `check_format` and
   the 2022-7 merger), not by `bytes_per_sample()` times channels. Nothing
@@ -21,6 +29,16 @@ Batch 1 of the encodings work (L20 and 32-bit float): see
 
 ### Added
 
+- `paradiso-proto` (additions only: nothing existing in it changed):
+  `pcm::Encoding::L20` (RFC 3190) and `Encoding::F32` (Paradiso's 32-bit
+  float, `x.paradiso-F32`, Paradiso to Paradiso only, not AES67), with
+  `pcm::F32_NAME`; `Encoding::bits_per_sample`, `payload_bytes`,
+  `whole_frames`, `is_extension`, `is_aes67` and `default_payload_type`;
+  `pcm::Decoded`, `pcm::Encoded`, `decode_f32_counted` and
+  `encode_f32_counted` (NaN and infinities become +0.0 and subnormals a
+  zero of their sign, counted); `sdp::Limit::Encoding` and
+  `LeftOut::encoding`. `Encoding`, `Limit` and `LeftOut` were
+  `#[non_exhaustive]` at beta.2.
 - `paradiso`: `SendConfig::payload_type: Option<u8>`. `None`, the default,
   is the encoding's own (`Encoding::default_payload_type`: 97 for L16 and
   L24, unchanged; 120 for L20; 122 for F32). A value outside 96 to 127 is
@@ -50,8 +68,18 @@ Batch 1 of the encodings work (L20 and 32-bit float): see
   (tag 3, or `WAVE_FORMAT_EXTENSIBLE` above 2 channels), every sample as
   received; the new `--record-format pcm24|f32` picks either. Other
   streams record 24-bit PCM as before.
+- `paradiso-cli`: `paradiso card` labels an F32 or L20 stream on its
+  "Receiving ... onto inputs" line, as `discover` does.
 
 ### Fixed
+
+- `paradiso-cli`: a WAV recording past 4 GiB went on writing under a
+  header that no longer described it; it now stops at the last whole
+  frame that fits and says so. A recording cut short by an error, or
+  killed, has true lengths (written with each status line, and on the way
+  out). A data chunk of odd length gets its pad byte, a 24-bit recording
+  of more than 2 channels is written as `WAVE_FORMAT_EXTENSIBLE`, and a
+  channel count the header cannot hold is refused rather than panicking.
 
 - `paradiso-cli`: `receive --sdp` on a description with no stream this
   build reads said "no L16 or L24 audio stream"; it now says "no audio
