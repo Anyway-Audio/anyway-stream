@@ -297,10 +297,12 @@ script writes nothing and exits 1. The index and download hosts are
 `SHA256SUMS` (the `sha256sum -c` format, one line per `.crate`) is attached
 to the GitHub release of the tag, with the `.crate` files if wanted. A
 reader checks it with `sha256sum -c SHA256SUMS`. The file is itself
-unsigned; its authority is the signed tag it is attached to and the
-crates.io index it was checked against. Run against the five
-crates of 0.1.0-beta.2 (paradiso-proto, paradiso, paradiso-audio,
-paradiso-card-bridge, paradiso-cli), all five matched the index.
+unsigned, and a release asset is not cryptographically bound to the signed
+tag. The check is of the download against the index, both served by
+crates.io: it finds a corrupted or mismatched download, not a compromise of
+crates.io. As of 2026-12-16 the script was run against the five crates
+published for 0.1.0-beta.2 (paradiso-proto, paradiso, paradiso-audio,
+paradiso-card-bridge, paradiso-cli), and all five matched the index.
 
 ## Publishing from CI
 
@@ -317,30 +319,54 @@ https://blog.rust-lang.org/2025/07/11/crates-io-development-update-2025-07/.
 What fits and what does not:
 
 - The feature is available, for GitHub Actions and GitLab CI. A crate must
-  already be on crates.io (the first publish needs a token); all eight are.
+  already be on crates.io (the first publish needs a token); all eight were
+  on 2026-12-16 (`cargo owner --list` was not read: TO CONFIRM 1).
 - It is configured per crate, not per workspace. For each of the eight
   crates, crates.io "Settings, Trusted Publishing, Add, GitHub": repository
   owner `TheChaseFiore`, repository name `paradiso`, workflow filename
   `publish.yml`, environment `release`.
+- Two jobs. `check` has no environment and no id-token: it runs
+  `scripts/check-publish-list.sh` and `cargo package --list` for each crate.
+  `publish` needs `check`, runs only for `dry_run` false and the input
+  `trusted_publishing_configured` "yes", and alone has `id-token: write` and
+  the environment `release`. A full `cargo publish --dry-run` of a crate
+  whose dependencies are not yet on crates.io cannot succeed, so it stays a
+  by-hand step ("Before publishing", 3).
+- The list must be the published crates in the publish order above, each
+  `crate@version` once, and each version must be the one in that crate's
+  Cargo.toml (`cargo metadata`); `scripts/check-publish-list.sh` fails
+  before any publish otherwise. It holds the allowlist: change it with this
+  document's "Publish order".
+- What stops a branch from publishing is the **environment `release`**:
+  required reviewers, and deployment branches limited to `main`. The
+  workflow's `github.ref == 'refs/heads/main'` test is a second line only,
+  because a branch can edit the workflow file under the same name, and
+  crates.io's trusted publisher checks the file name and environment, not
+  the ref.
 - One workflow run can publish several crates, in order: `cargo publish`
   waits for each to reach the index. Whether one token covers every crate
   with a matching publisher is not stated in the docs read: TO CONFIRM on
   the first real run.
-- Two workspaces: the workflow picks each crate's manifest, so the root
+- Two workspaces: the list's order picks each crate's manifest, so the root
   workspace and `macos-driver/` go in one run. A macOS runner is used so
   `paradiso-card`, and the bridge and command that depend on it on macOS,
-  are built for real. The macOS-only dependencies need no special handling.
+  are built for real.
 - The 30-minute token limit bounds one run; a long list may need two.
-- The GitHub environment `release` should require the owner's approval, so
-  nothing is published without a human click.
 - It does not tag, sign or make the release: signing needs the owner's key,
   which stays on the owner's machine. The tag is made by hand as above.
 
 ## Owner setup
 
-Once, by the owner. Nothing here is done by an agent.
+Once, by the owner. Nothing here is done by an agent. The order matters:
+GitHub creates a missing environment, with no rules, the first time a
+workflow names it, so the environment comes before the crates.io publishers.
 
-1. A signing key (a new one, used for nothing else; give it a passphrase):
+1. GitHub: Settings, Environments, New environment `release`, with
+   required reviewers, and "Deployment branches and tags" limited to the
+   selected branch `main`. This rule, not the workflow's own test, is what
+   keeps a branch from publishing. (Also worth a ruleset on
+   `.github/workflows/`, so the file's name cannot be reused by a branch.)
+2. A signing key (a new one, used for nothing else; give it a passphrase):
 
        ssh-keygen -t ed25519 -f ~/.ssh/paradiso_signing -C "paradiso release signing"
 
@@ -348,12 +374,12 @@ Once, by the owner. Nothing here is done by an agent.
    `ed25519` is from `ssh-keygen(1)`; that GitHub accepts it as a signing
    key is from its docs saying any SSH key may be added (not read key by
    key).
-2. Register it on GitHub as a signing key (Settings, SSH and GPG keys, New
+3. Register it on GitHub as a signing key (Settings, SSH and GPG keys, New
    SSH key, key type "Signing key"), or:
 
        gh ssh-key add ~/.ssh/paradiso_signing.pub --type signing --title "paradiso release signing"
 
-3. Tell git, in the repository (or `--global`), the no-reply address being
+4. Tell git, in the repository (or `--global`), the no-reply address being
    the owner's existing one:
 
        git config gpg.format ssh
@@ -363,10 +389,8 @@ Once, by the owner. Nothing here is done by an agent.
    To verify tags locally (`git tag -v`), an allowed-signers file holding
    `<that email> <contents of paradiso_signing.pub>` and
    `git config gpg.ssh.allowedSignersFile <that file>`.
-4. crates.io: add the trusted publisher to each of the eight crates, as in
-   "Publishing from CI".
-5. GitHub: Settings, Environments, New environment `release`, with
-   required reviewers.
+5. crates.io, only after step 1: add the trusted publisher to each of the
+   eight crates, as in "Publishing from CI".
 
 ## TO CONFIRM
 

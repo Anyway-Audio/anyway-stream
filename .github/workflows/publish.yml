@@ -4,18 +4,21 @@
 
 # DRAFT: publishing to crates.io by trusted publishing (OIDC), by hand.
 #
-# It cannot publish until the owner has, for each crate, added a trusted
-# publisher on crates.io (docs/RELEASING.md, "Publishing from CI") naming
-# this file and the environment "release", and has created that GitHub
-# environment. It runs only when dispatched by hand, only from main, and
-# only when the input `trusted_publishing_configured` is set to "yes".
-# `dry_run` is true by default: a dry run packages and verifies each crate
-# and never asks crates.io for a token.
+# Two jobs. `check` has no environment and no id-token: it checks the list
+# (names, publish order, versions against the manifests) and the packages.
+# `publish` runs only after `check`, only for dry_run=false, and has the
+# id-token and the environment "release". What stops a branch from
+# publishing is that environment's rules (required reviewers, deployment
+# branches limited to main; docs/RELEASING.md, "Owner setup"), not the
+# `github.ref` test below, which is a second line only: a branch can edit
+# this file. crates.io's trusted publisher matches the file name and the
+# environment, not the ref.
 #
-# One macOS job publishes everything in the order given, so the Mac-only
-# dependencies of paradiso-card-bridge and paradiso-cli are built for real
-# and the two workspaces (root and macos-driver/) are one run. The token
-# lives 30 minutes (crates.io docs); a long list may need two runs.
+# The publish job cannot get a token until the owner has added a trusted
+# publisher to each crate on crates.io. One macOS job publishes in the
+# order given, so the Mac-only dependencies of paradiso-card-bridge and
+# paradiso-cli are built for real and the two workspaces are one run. The
+# token lives 30 minutes (crates.io docs); a long list may need two runs.
 name: Publish
 
 on:
@@ -23,8 +26,9 @@ on:
     inputs:
       crates:
         description: >-
-          Crates to publish, in dependency order, space separated, each
-          name@version (e.g. "paradiso-card-layout@0.1.0-alpha.5 paradiso-card@0.1.0-alpha.5").
+          Crates to publish, space separated, each name@version, in the
+          publish order of docs/RELEASING.md; each version must be the
+          manifest's (e.g. "paradiso-card-layout@0.1.0-alpha.5 paradiso-card@0.1.0-alpha.5").
         required: true
         type: string
       trusted_publishing_configured:
@@ -34,7 +38,7 @@ on:
         options: ["no", "yes"]
         default: "no"
       dry_run:
-        description: "Package and verify only; publish nothing"
+        description: "Check the list and the packages only; publish nothing"
         required: true
         type: boolean
         default: true
@@ -46,14 +50,51 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  check:
+    name: Check the list and the packages
+    runs-on: macos-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+        with:
+          toolchain: stable
+      - name: Check names, order and versions
+        env:
+          CRATES: ${{ inputs.crates }}
+        run: |
+          set -euo pipefail
+          set -f
+          # shellcheck disable=SC2086
+          scripts/check-publish-list.sh $CRATES
+      - name: Check what would be packaged
+        env:
+          CRATES: ${{ inputs.crates }}
+        run: |
+          set -euo pipefail
+          set -f
+          # A full `cargo publish --dry-run` needs the crate's dependencies
+          # on crates.io already, so it is run by hand, crate by crate, as
+          # docs/RELEASING.md "Before publishing" says.
+          # shellcheck disable=SC2086
+          scripts/check-publish-list.sh $CRATES | while read -r name manifest; do
+            echo "== $name"
+            cargo package --list --locked --manifest-path "$manifest" >/dev/null </dev/null
+          done
+
   publish:
     name: Publish to crates.io
+    needs: check
     if: >-
-      github.ref == 'refs/heads/main' &&
-      inputs.trusted_publishing_configured == 'yes'
+      !inputs.dry_run &&
+      inputs.trusted_publishing_configured == 'yes' &&
+      github.ref == 'refs/heads/main'
     runs-on: macos-latest
-    # The trusted publisher on crates.io names this environment. Give it
-    # required reviewers: that is the owner's last look before each publish.
+    # Required reviewers and deployment branches (main only) are set on
+    # this environment, by the owner, before the crates.io publishers are.
     environment: release
     permissions:
       contents: read
@@ -63,72 +104,48 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+        with:
+          toolchain: stable
 
-      - name: Check the list
+      - name: Check names, order and versions again
         env:
           CRATES: ${{ inputs.crates }}
         run: |
           set -euo pipefail
-          for spec in $CRATES; do
-            [[ "$spec" =~ ^paradiso[a-z-]*@[0-9A-Za-z.+-]+$ ]] || { echo "bad entry: $spec"; exit 1; }
-          done
-
-      - name: Dry run
-        if: inputs.dry_run
-        env:
-          CRATES: ${{ inputs.crates }}
-        run: |
-          set -euo pipefail
-          # A crate that depends on one not yet on crates.io cannot be
-          # packaged in a dry run: list only crates whose dependencies are
-          # already published, or run the dry run by hand as RELEASING.md says.
-          for spec in $CRATES; do
-            name="${spec%@*}"
-            case "$name" in
-              paradiso-card) m=macos-driver/card/Cargo.toml ;;
-              paradiso-card-layout) m=macos-driver/layout/Cargo.toml ;;
-              paradiso-cli) m=tools/paradiso-cli/Cargo.toml ;;
-              *) m="crates/$name/Cargo.toml" ;;
-            esac
-            cargo publish --dry-run --locked --manifest-path "$m"
-          done
+          set -f
+          # shellcheck disable=SC2086
+          scripts/check-publish-list.sh $CRATES
 
       - name: Authenticate with crates.io (trusted publishing)
-        if: ${{ !inputs.dry_run }}
         id: auth
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
 
       - name: Publish, in the order given
-        if: ${{ !inputs.dry_run }}
         env:
           CRATES: ${{ inputs.crates }}
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         run: |
           set -euo pipefail
-          for spec in $CRATES; do
-            name="${spec%@*}"
-            case "$name" in
-              paradiso-card) m=macos-driver/card/Cargo.toml ;;
-              paradiso-card-layout) m=macos-driver/layout/Cargo.toml ;;
-              paradiso-cli) m=tools/paradiso-cli/Cargo.toml ;;
-              *) m="crates/$name/Cargo.toml" ;;
-            esac
+          set -f
+          # shellcheck disable=SC2086
+          list=$(scripts/check-publish-list.sh $CRATES)
+          while read -r name manifest; do
             # cargo publish waits until the crate is in the index, so the
             # next crate in the list can depend on it.
-            cargo publish --locked --manifest-path "$m"
-          done
+            echo "== $name"
+            cargo publish --locked --manifest-path "$manifest" </dev/null
+          done <<<"$list"
 
       - name: Checksums of the published files
-        if: ${{ !inputs.dry_run }}
         env:
           CRATES: ${{ inputs.crates }}
         run: |
           set -euo pipefail
+          set -f
           # shellcheck disable=SC2086
           scripts/release-checksums.sh -o release-assets $CRATES
 
       - name: Keep the checksum file
-        if: ${{ !inputs.dry_run }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-assets

@@ -15,10 +15,13 @@
 #   CRATES_INDEX_URL  sparse index root (default https://index.crates.io)
 #   CRATES_DL_URL     download root (default: the "dl" of the index's
 #                     config.json, which is https://static.crates.io/crates
-#                     for crates.io). Files are read from
+#                     for crates.io; a "dl" with {crate} markers is not
+#                     supported). Files are read from
 #                     $CRATES_DL_URL/<name>/<name>-<version>.crate
 #
 # -o DIR is where the .crate files and SHA256SUMS go (default ./release-assets).
+# DIR is not touched unless every file matches; any SHA256SUMS already there
+# is removed first on success only.
 
 set -euo pipefail
 
@@ -26,10 +29,12 @@ index="${CRATES_INDEX_URL:-https://index.crates.io}"
 index="${index%/}"
 out="release-assets"
 
+usage() { sed -n '6,24p' "$0" | sed 's/^# \{0,1\}//'; }
 while getopts "o:h" opt; do
   case "$opt" in
     o) out="$OPTARG" ;;
-    *) sed -n '8,22p' "$0"; exit 2 ;;
+    h) usage; exit 0 ;;
+    *) usage >&2; exit 2 ;;
   esac
 done
 shift $((OPTIND - 1))
@@ -70,12 +75,18 @@ index_path() {
   esac
 }
 
-mkdir -p "$out"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 sums="$tmp/SHA256SUMS"
 : >"$sums"
 bad=0
+
+# Each crate@version once: a repeat would move the file twice.
+dups=$(printf '%s\n' "$@" | sort | uniq -d)
+if [ -n "$dups" ]; then
+  echo "release-checksums: repeated: $dups" >&2
+  exit 2
+fi
 
 for spec in "$@"; do
   name="${spec%@*}"
@@ -85,9 +96,11 @@ for spec in "$@"; do
     echo "release-checksums: bad spec '$spec' (want crate@version)" >&2
     exit 2
   fi
-  lname=$(tr 'A-Z' 'a-z' <<<"$name")
+  lname=$(LC_ALL=C tr 'A-Z' 'a-z' <<<"$name")
   file="$name-$vers.crate"
 
+  # crates.io writes one compact JSON object per line, so the version and
+  # its closing quote match exactly; that is a format assumption.
   line=$(fetch "$index/$(index_path "$lname")" | grep -F "\"vers\":\"$vers\"" || true)
   want=$(sed -n 's/.*"cksum":"\([0-9a-f]\{64\}\)".*/\1/p' <<<"$line" | head -n1)
   if [ -z "$want" ]; then
@@ -115,6 +128,8 @@ if [ "$bad" != 0 ]; then
   exit 1
 fi
 
+mkdir -p "$out"
+rm -f "$out/SHA256SUMS"
 for spec in "$@"; do
   f="${spec%@*}-${spec#*@}.crate"
   mv -f "$tmp/$f" "$out/$f"
