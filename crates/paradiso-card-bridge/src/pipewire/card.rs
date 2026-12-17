@@ -242,6 +242,8 @@ struct Shared {
     not_driving_news: AtomicBool,
     /// The card was given up: its trouble stays.
     dead: AtomicBool,
+    /// A remake asked through [`PwCardHooks::ask_remake`], not made yet.
+    remake_asked: AtomicBool,
     /// What is wrong with the card, in words.
     trouble: Mutex<Option<String>>,
 }
@@ -262,6 +264,7 @@ impl Shared {
             driving: AtomicBool::new(true),
             not_driving_news: AtomicBool::new(false),
             dead: AtomicBool::new(false),
+            remake_asked: AtomicBool::new(false),
             trouble: Mutex::new(None),
         }
     }
@@ -350,6 +353,40 @@ impl std::fmt::Debug for PwCard {
     }
 }
 
+/// A handle on a [`PwCard`] that stays with the caller once the card is
+/// owned by a bridge ([`PwCard::hooks`]), for a bench: the fallback's
+/// count, and a remake on demand.
+#[derive(Clone)]
+pub struct PwCardHooks {
+    shared: Arc<Shared>,
+}
+
+impl std::fmt::Debug for PwCardHooks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PwCardHooks")
+            .field("fallback_cycles", &self.fallback_cycles())
+            .finish_non_exhaustive()
+    }
+}
+
+impl PwCardHooks {
+    /// As [`PwCard::fallback_cycles`].
+    pub fn fallback_cycles(&self) -> u64 {
+        self.shared.handover.fallback_cycles()
+    }
+
+    /// Asks for the card to be made again, as after a force the graph did
+    /// not take: the bridge parks its real-time thread (its sends and
+    /// feeds kept: to them it is a stall), the card's streams are made
+    /// again as they are, and the bridge goes on; counted in
+    /// [`BridgeState::remakes`](crate::BridgeState::remakes). Every program
+    /// using the card is disconnected. Made on a later pass of the
+    /// bridge's main thread; asked twice before then, made once.
+    pub fn ask_remake(&self) {
+        self.shared.remake_asked.store(true, Ordering::SeqCst);
+    }
+}
+
 impl PwCard {
     /// Makes the card in PipeWire as `config` says, on a thread of its
     /// own, and waits (up to 5 s) until its streams exist.
@@ -411,6 +448,14 @@ impl PwCard {
     /// the card (see the module's notes).
     pub fn fallback_cycles(&self) -> u64 {
         self.shared.handover.fallback_cycles()
+    }
+
+    /// A handle that stays with the caller once the card is owned by a
+    /// bridge, for a bench: its counts, and a remake on demand.
+    pub fn hooks(&self) -> PwCardHooks {
+        PwCardHooks {
+            shared: self.shared.clone(),
+        }
     }
 
     /// Asks the card's thread to make the streams again at `rate`, forced
@@ -646,23 +691,33 @@ impl CardHost for PwCard {
     /// card that did not start within 5 s. If the bridge has stopped by
     /// itself it is never asked: the forced card stays (its cycles started
     /// by the card's own thread) until the host is dropped.
+    /// Also when a bench asked for one ([`PwCardHooks::ask_remake`]).
     fn remake_due(&mut self) -> bool {
         self.look();
-        self.watch.remake_due()
+        self.watch.remake_due() || self.shared.remake_asked.load(Ordering::SeqCst)
     }
 
-    /// Makes the streams again at the card's rate without the force.
+    /// Makes the streams again at the card's rate without the force. A
+    /// remake a bench asked for, with none due, makes the card again as
+    /// it is: forced again if it was, and probed afresh.
     fn remake(&mut self) -> Result<(), CardError> {
-        match self.make(self.rate(), None) {
+        self.shared.remake_asked.store(false, Ordering::SeqCst);
+        let due = self.watch.remake_due();
+        let force = if due { None } else { self.watch.forced_rate() };
+        match self.make(self.rate(), force) {
             Ok(()) => {
                 self.remakes += 1;
-                self.watch.remade();
+                match force {
+                    None => self.watch.remade(),
+                    Some(rate) => self.watch.forced(rate, local_now_ns()),
+                }
                 Ok(())
             }
             Err(error) => {
                 self.watch.remake_failed();
+                let how = if force.is_some() { "" } else { " without the force" };
                 self.shared.set_trouble_unless_dead(format!(
-                    "the card could not be made again without the force: {error}"
+                    "the card could not be made again{how}: {error}"
                 ));
                 Err(error)
             }

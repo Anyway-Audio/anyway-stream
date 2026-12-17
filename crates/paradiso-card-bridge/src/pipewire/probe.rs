@@ -118,6 +118,11 @@ impl MatchProbe {
         }
     }
 
+    /// The rate the card was forced to.
+    pub fn rate(&self) -> u32 {
+        self.rate
+    }
+
     /// Whether the graph runs at the stream's rate by the force now.
     pub fn matched(&self) -> bool {
         self.state == ProbeState::Matched

@@ -6,16 +6,24 @@
 //!
 //!     linux_bridge --interface ADDR --domain N --feed NAME [--send NAME]
 //!                  [--match] [--force-shared-rate] [--seconds N]
+//!                  [--resize-at SECS IN OUT] [--remake-at SECS]
 //!
 //! Makes the card ("Paradiso bridge", 2 in and 2 out) in PipeWire, starts
 //! the bridge on PTP on the domain (no default: a bench uses a private
 //! one), finds the stream `NAME` and puts it on inputs 1-2, and with
 //! `--send` sends outputs 1-2 as a stream of that name. Under `--match`
 //! the card moves to the first stream's rate if PipeWire allows it
-//! which makes its nodes again. Prints every
-//! event the bridge tells, and once a second the card's rate, the moves,
-//! remakes and refusals and each feed's state. Stops after `--seconds`
-//! (60 by default). Linux with the crate's `pipewire` feature; it uses
+//! which makes its nodes again. `--resize-at` resizes the card to IN
+//! inputs and OUT outputs SECS seconds in (`Bridge::set_channels`: the
+//! bridge attaches the card again); `--remake-at` makes the card's nodes
+//! again SECS seconds in, with the bridge parked meanwhile
+//! (`PwCardHooks::ask_remake`, as after a force the graph did not take;
+//! it needs no `--match`). Prints every event the bridge tells, and once
+//! a second the card's rate, the moves, remakes and refusals, the cycles
+//! the card's thread started itself (`fallback`), the input frames
+//! programs were handed before the bridge wrote them (`input missing`)
+//! and each feed's state; the counts again at the end. Stops after
+//! `--seconds` (60 by default). Linux with the crate's `pipewire` feature; it uses
 //! the real PipeWire graph and the network, so it is a bench tool: see
 //! `docs/linux-sound-card.md`.
 
@@ -52,6 +60,8 @@ mod linux {
         matched: bool,
         force_shared_rate: bool,
         seconds: u64,
+        resize_at: Option<(f64, u32, u32)>,
+        remake_at: Option<f64>,
     }
 
     fn args() -> Result<Args, String> {
@@ -62,6 +72,8 @@ mod linux {
         let mut matched = false;
         let mut force_shared_rate = false;
         let mut seconds = 60;
+        let mut resize_at = None;
+        let mut remake_at = None;
         let mut given = std::env::args().skip(1);
         while let Some(arg) = given.next() {
             let mut value = || given.next().ok_or(format!("{arg} needs a value"));
@@ -75,6 +87,15 @@ mod linux {
                 "--match" => matched = true,
                 "--force-shared-rate" => force_shared_rate = true,
                 "--seconds" => seconds = value()?.parse().map_err(|_| "--seconds: a number")?,
+                "--resize-at" => {
+                    let at = value()?.parse().map_err(|_| "--resize-at: seconds")?;
+                    let inputs = value()?.parse().map_err(|_| "--resize-at: inputs")?;
+                    let outputs = value()?.parse().map_err(|_| "--resize-at: outputs")?;
+                    resize_at = Some((at, inputs, outputs));
+                }
+                "--remake-at" => {
+                    remake_at = Some(value()?.parse().map_err(|_| "--remake-at: seconds")?)
+                }
                 other => return Err(format!("unknown argument {other}")),
             }
         }
@@ -86,6 +107,8 @@ mod linux {
             matched,
             force_shared_rate,
             seconds,
+            resize_at,
+            remake_at,
         })
     }
 
@@ -94,6 +117,7 @@ mod linux {
         let mut config = PwCardConfig::default();
         config.force_shared_rate = args.force_shared_rate;
         let card = PwCard::new(config).map_err(|error| error.to_string())?;
+        let hooks = card.hooks();
         let owned = Owned::new(card);
         let mut bridge_config = BridgeConfig::new(
             args.interface,
@@ -122,7 +146,36 @@ mod linux {
         let mut described = false;
         let start = Instant::now();
         let mut next_status = Duration::from_secs(1);
+        let mut resize_at = args.resize_at;
+        let mut remake_at = args.remake_at;
+        let counts = |bridge: &Bridge<PwCard>| {
+            let state = bridge.state();
+            format!(
+                "rate {} Hz, moves {}, remakes {}, refusals {}, not driving {}, fallback {}, \
+                 input missing {}",
+                bridge.format().rate(),
+                state.rerates,
+                state.remakes,
+                state.match_refusals,
+                state.not_driving,
+                hooks.fallback_cycles(),
+                state.input_missing
+            )
+        };
         while start.elapsed() < Duration::from_secs(args.seconds) {
+            let now = start.elapsed().as_secs_f64();
+            if let Some((_, inputs, outputs)) = resize_at.filter(|&(at, ..)| now >= at) {
+                resize_at = None;
+                println!("{now:7.3} s resizing to {inputs} in, {outputs} out");
+                if let Err(error) = bridge.set_channels(inputs, outputs) {
+                    println!("{now:7.3} s resize refused: {error}");
+                }
+            }
+            if remake_at.is_some_and(|at| now >= at) {
+                remake_at = None;
+                println!("{now:7.3} s asking for a remake");
+                hooks.ask_remake();
+            }
             browser
                 .poll(&mut heard)
                 .map_err(|error| error.to_string())?;
@@ -143,21 +196,16 @@ mod linux {
             }
             if start.elapsed() >= next_status {
                 next_status += Duration::from_secs(1);
-                let state = bridge.state();
                 println!(
-                    "{:7.3} s rate {} Hz, moves {}, remakes {}, refusals {}, not driving {}, \
-                     feeds {:?}",
+                    "{:7.3} s {}, feeds {:?}",
                     start.elapsed().as_secs_f64(),
-                    bridge.format().rate(),
-                    state.rerates,
-                    state.remakes,
-                    state.match_refusals,
-                    state.not_driving,
-                    state.feeds
+                    counts(&bridge),
+                    bridge.state().feeds
                 );
             }
             std::thread::sleep(Duration::from_millis(50));
         }
+        println!("at the end: {}", counts(&bridge));
         bridge.stop().map_err(|error| error.to_string())
     }
 }
