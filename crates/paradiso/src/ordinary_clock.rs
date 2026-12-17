@@ -59,12 +59,29 @@ const DELAY_LOG_INTERVAL: i8 = 0;
 /// profile's fastest is always answered.
 const DELAY_REQ_RATE: i64 = 128;
 const DELAY_REQ_BURST: i64 = 32;
-/// And in all: 1024 a second and 256 at once (eight followers at the
-/// fastest, or a thousand at AES67's once a second).
+/// And in all, shared by every requester: 1024 a second and 256 at once
+/// (eight followers at the fastest, or a thousand at AES67's once a
+/// second).
 const DELAY_REQ_RATE_ALL: i64 = 1024;
 const DELAY_REQ_BURST_ALL: i64 = 256;
-/// Requesters whose rate is kept; past this, the one heard longest ago
-/// gives way (its next request starts afresh, within the total).
+/// Besides the shared total, each established requester (see
+/// [`DelayReqLimit`]) has 4 a second and 4 at once of its own, which no
+/// other requester can spend: more than a follower asks at the once a
+/// second this clock states. At most 64 are established, so all told at
+/// most 1280 a second are answered (security review 2 part 3, F-25).
+const DELAY_REQ_RATE_RESERVED: i64 = 4;
+const DELAY_REQ_BURST_RESERVED: i64 = 4;
+/// A requester is established once answered twice, the first at least
+/// this long before.
+const DELAY_REQ_ESTABLISHED_NS: i64 = 500_000_000;
+/// A requester not heard for this long is forgotten, established or not:
+/// twice the slowest Delay_Req interval a master may allow (32 s).
+const DELAY_REQ_IDLE_NS: i64 = 64_000_000_000;
+/// Requesters whose rate is kept. Past this, of those not established the
+/// one heard longest ago gives way (its next request starts afresh,
+/// within the total); an established one is never pushed out, only
+/// forgotten once idle, and a new requester while all are established is
+/// answered from the shared total alone, untracked.
 const DELAY_REQ_REQUESTERS: usize = 64;
 /// And for each address requests come from, when known: 256 a second and
 /// 64 at once (two followers at the fastest on one host), so that a host
@@ -103,11 +120,39 @@ impl Bucket {
     }
 }
 
-/// The rate Delay_Reqs are answered at while serving.
+/// What is kept of a requester (port identity).
+#[derive(Debug, Clone, Copy)]
+struct Requester {
+    identity: PortIdentity,
+    /// The address its first request came from, when known: its reserve
+    /// is spent only by requests from there.
+    source: Option<Ipv4Addr>,
+    own: Bucket,
+    reserved: Bucket,
+    /// When it was first answered, and how many times since.
+    first_answered_ns: Option<i64>,
+    answered: u32,
+}
+
+impl Requester {
+    fn established(&self, now_ns: i64) -> bool {
+        self.answered >= 2
+            && self
+                .first_answered_ns
+                .is_some_and(|first| now_ns.saturating_sub(first) >= DELAY_REQ_ESTABLISHED_NS)
+    }
+}
+
+/// The rate Delay_Reqs are answered at while serving. Three buckets must
+/// have a token: the address's, the requester's own, and either the
+/// requester's reserve (established requesters, from their own address)
+/// or the total shared by all. So a flood of requests each from a new
+/// (spoofed) address and identity can drain only the shared total: a
+/// follower already established is still answered from its reserve.
 #[derive(Debug, Clone, Default)]
 struct DelayReqLimit {
     all: Option<Bucket>,
-    requesters: Vec<(PortIdentity, Bucket)>,
+    requesters: Vec<Requester>,
     sources: Vec<(Ipv4Addr, Bucket)>,
     refused: u64,
 }
@@ -135,6 +180,38 @@ fn bucket_of<K: PartialEq>(
 }
 
 impl DelayReqLimit {
+    /// The index of `identity`'s record, made (with full buckets) if new
+    /// and there is room (see [`DELAY_REQ_REQUESTERS`]).
+    fn requester(
+        &mut self,
+        identity: PortIdentity,
+        source: Option<Ipv4Addr>,
+        now_ns: i64,
+    ) -> Option<usize> {
+        if let Some(index) = self.requesters.iter().position(|r| r.identity == identity) {
+            return Some(index);
+        }
+        if self.requesters.len() >= DELAY_REQ_REQUESTERS {
+            self.requesters
+                .retain(|r| now_ns.saturating_sub(r.own.at_ns) <= DELAY_REQ_IDLE_NS);
+        }
+        if self.requesters.len() >= DELAY_REQ_REQUESTERS {
+            let victim = (0..self.requesters.len())
+                .filter(|&i| !self.requesters[i].established(now_ns))
+                .min_by_key(|&i| self.requesters[i].own.at_ns)?;
+            self.requesters.swap_remove(victim);
+        }
+        self.requesters.push(Requester {
+            identity,
+            source,
+            own: Bucket::full(DELAY_REQ_BURST, now_ns),
+            reserved: Bucket::full(DELAY_REQ_BURST_RESERVED, now_ns),
+            first_answered_ns: None,
+            answered: 0,
+        });
+        Some(self.requesters.len() - 1)
+    }
+
     /// Whether to answer a request from `requester` at `now_ns`.
     fn admit(&mut self, requester: PortIdentity, source: Option<Ipv4Addr>, now_ns: i64) -> bool {
         // The address first: one over its rate takes nothing from the
@@ -157,28 +234,42 @@ impl DelayReqLimit {
             .all
             .get_or_insert_with(|| Bucket::full(DELAY_REQ_BURST_ALL, now_ns));
         let all_ready = all.ready(DELAY_REQ_RATE_ALL, DELAY_REQ_BURST_ALL, now_ns);
-        let index = bucket_of(
-            &mut self.requesters,
-            requester,
-            DELAY_REQ_BURST,
-            DELAY_REQ_REQUESTERS,
-            now_ns,
-        );
-        let own = &mut self.requesters[index].1;
-        let own_ready = own.ready(DELAY_REQ_RATE, DELAY_REQ_BURST, now_ns);
-        if source_ready && all_ready && own_ready {
-            own.take();
+        let index = self.requester(requester, source, now_ns);
+        let (own_ready, reserve_ready) = match index {
+            Some(i) => {
+                let r = &mut self.requesters[i];
+                let own_ready = r.own.ready(DELAY_REQ_RATE, DELAY_REQ_BURST, now_ns);
+                let reserve_ready = r.established(now_ns)
+                    && (r.source.is_none() || r.source == source)
+                    && r.reserved
+                        .ready(DELAY_REQ_RATE_RESERVED, DELAY_REQ_BURST_RESERVED, now_ns);
+                (own_ready, reserve_ready)
+            }
+            // Untracked (every record established): the total alone.
+            None => (true, false),
+        };
+        if !(source_ready && own_ready && (reserve_ready || all_ready)) {
+            self.refused += 1;
+            return false;
+        }
+        if let Some(i) = index {
+            let r = &mut self.requesters[i];
+            r.own.take();
+            if reserve_ready {
+                r.reserved.take();
+            }
+            r.first_answered_ns.get_or_insert(now_ns);
+            r.answered = r.answered.saturating_add(1);
+        }
+        if !reserve_ready {
             if let Some(all) = self.all.as_mut() {
                 all.take();
             }
-            if let Some(i) = source_index {
-                self.sources[i].1.take();
-            }
-            true
-        } else {
-            self.refused += 1;
-            false
         }
+        if let Some(i) = source_index {
+            self.sources[i].1.take();
+        }
+        true
     }
 }
 
@@ -839,9 +930,9 @@ pub struct ClockStatus {
     /// for IEEE 1588-2008, 1 for 1588-2019. `None` when not following, or
     /// until a newly followed master's first Announce after it is followed.
     pub master_minor_version: Option<u8>,
-    /// Syncs from the master followed dropped unprocessed since the start:
-    /// beyond 256 new Syncs and 256 exact copies in a second, a bound on
-    /// the work only
+    /// Syncs from the master followed dropped unmeasured since the start:
+    /// beyond a bucket of 512 measurements and 512 exact copies a second,
+    /// a bound on the work only
     /// ([`crate::follower::Follower::syncs_refused`]).
     pub syncs_refused: u64,
     /// Exact copies of a Sync from the master followed (the same
@@ -867,8 +958,10 @@ pub struct ClockStatus {
     /// Delay_Reqs not answered while serving, as beyond the rate
     /// answered: 32 at once and 128 a second for each requester (port
     /// identity), 64 at once and 256 a second for each address they come
-    /// from, 256 at once and 1024 a second in all (`DELAY_REQ_RATE` and those after it,
-    /// in this module).
+    /// from, and either 256 at once and 1024 a second shared by all or,
+    /// for a requester already answered (established), 4 at once and 4 a
+    /// second of its own (`DELAY_REQ_RATE` and those after it, in this
+    /// module).
     pub delay_reqs_refused: u64,
 }
 
@@ -3620,6 +3713,78 @@ mod tests {
             }
         }
         assert_eq!(answered, 10_000usize.div_ceil(78));
+    }
+
+    /// Security review 2 part 3, F-25: requests at 10 000 a second, each
+    /// from a new (spoofed) address and a new port identity, drained the
+    /// one total, so a follower already answered was refused.
+    #[test]
+    fn a_flood_from_spoofed_addresses_and_identities_cannot_starve_an_established_follower() {
+        let mut master = serving();
+        let follower = Some(Ipv4Addr::new(192, 0, 2, 7));
+        let mut sequence = 0u16;
+        let mut ask = |master: &mut OrdinaryClock, at: i64| {
+            sequence = sequence.wrapping_add(1);
+            master
+                .handle_message_from(&delay_req(7, sequence), at, follower)
+                .len()
+        };
+        // Established: answered once a second for 3 s.
+        for k in 0..3 {
+            let at = LISTEN_NS + k * 1_000_000_000;
+            master.poll(at);
+            assert_eq!(ask(&mut master, at), 1);
+        }
+        // Then 10 s of the flood, the follower still asking once a second.
+        let start = LISTEN_NS + 3_000_000_000;
+        let (mut answered, mut flood_answered) = (0, 0);
+        for n in 0..100_000u32 {
+            let at = start + i64::from(n) * 100_000;
+            master.poll(at);
+            let mut bytes = delay_req(9, n as u16);
+            bytes[28..30].copy_from_slice(&(n as u16).to_be_bytes());
+            bytes[27] = (n >> 16) as u8;
+            let spoofed = Ipv4Addr::from(0x0a00_0000 | n);
+            flood_answered += master.handle_message_from(&bytes, at, Some(spoofed)).len();
+            if n % 10_000 == 5_000 {
+                answered += ask(&mut master, at);
+            }
+        }
+        assert_eq!(answered, 10);
+        // The flood still had no more than the shared total.
+        assert!(flood_answered <= 10 * 1024 + 256, "{flood_answered}");
+        assert!(master.status().delay_reqs_refused > 80_000);
+    }
+
+    /// Records are bounded: an established requester is not pushed out by
+    /// new ones, nor is a table of established ones grown past its size.
+    #[test]
+    fn the_delay_req_records_stay_bounded_and_keep_the_established() {
+        let mut limit = DelayReqLimit::default();
+        let identity = |n: u16| PortIdentity {
+            clock: ClockIdentity([0, 0, 0, 0, 0, 0, 0, 1]),
+            port: n,
+        };
+        // 64 requesters established over 1 s.
+        for round in 0..3i64 {
+            for n in 0..64u16 {
+                assert!(limit.admit(identity(n), None, round * 500_000_000 + i64::from(n)));
+            }
+        }
+        assert!(limit
+            .requesters
+            .iter()
+            .all(|r| r.established(1_000_000_000)));
+        // 1000 new ones: answered from the total, untracked.
+        for n in 1000..2000u16 {
+            limit.admit(identity(n), None, 1_100_000_000);
+        }
+        assert_eq!(limit.requesters.len(), DELAY_REQ_REQUESTERS);
+        assert!(limit.requesters.iter().all(|r| r.identity.port < 64));
+        // Idle past 64 s, they give way.
+        assert!(limit.admit(identity(5000), None, 70_000_000_000));
+        assert!(limit.requesters.iter().any(|r| r.identity.port == 5000));
+        assert!(limit.requesters.len() <= DELAY_REQ_REQUESTERS);
     }
 
     #[test]

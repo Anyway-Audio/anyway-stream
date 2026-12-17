@@ -57,12 +57,12 @@ allocator), and is stated per message in `paradiso-dns`'s README for DNS.
 | PTP signs of an identity twin | 2 (`CLASH_EVIDENCE`) | oldest dropped | only "two within 4 s" is asked |
 | PTP Sync samples, delays, gaps | 2048 (and 16 s: 16 s of Syncs at 128 a second, ST 2059-2's fastest), 16, 4 | oldest dropped | the fit's window |
 | PTP events kept | 64 | oldest dropped, gap shown in the sequence | readers poll often |
-| PTP Syncs processed | from the master followed, per second: 256 new Syncs and 256 exact copies of Syncs already heard | dropped and counted (`syncs_refused`) | a bound on the work a flood causes only: twice ST 2059-2's fastest rate, which no honest master reaches; which Syncs are measured is as in 0.1.0-beta.1 |
+| PTP Syncs measured | from the master followed: a token bucket of 512 a second (refilled steadily, holding a second's worth) for new Syncs and another for exact copies of Syncs already heard, spent when a measurement is made (a one-step Sync, or a two-step one once its Follow_Up pairs with it); up to 4 two-step Syncs held for their Follow_Ups at once, paired by sequenceId | dropped and counted (`syncs_refused`) | a bound on the work a flood causes only: four times ST 2059-2's fastest rate, so a forger at 256 measurable Syncs a second, in a burst or spread out, leaves room for every Sync of an honest master at up to 128 a second; two-step Syncs that no Follow_Up completes spend nothing; which Syncs are measured is otherwise as in 0.1.0-beta.1 |
 | PTP contest detection | 64 messages and 4 numberings remembered; contested on 4 conflicts (one sequenceId, two contents, within 100 ms), two numberings each advancing 8 times since the later began, or 16 numberings begun, within 2 s | the oldest forgotten | detection only: what is measured does not change |
 | PTP path delay | -1 ms to 10 ms, answer within 1 s of its request | not used, counted (`delay_resps_refused`) | one way across a LAN is under a ms to a few; 10 ms is the widest lock bound |
 | PTP path delay change | the lock bound (1 ms by default) from the delay the lock stands on; at most one in 10 s | lock withdrawn, `PtpEvent::PathDelayChanged`, relocked; within 10 s of one, the delay the lock stands on is kept | the time given never moves by it unannounced |
 | PTP grandmaster changes of one master | reported when named in 2 Announces in a row, at most once in 10 s | the report waits: the old grandmaster is reported one announce interval more, and a second change within 10 s up to 10 s late; the master's Syncs are measured all along, so its time is followed at once | each report is a new session version of every stream sent |
-| PTP Delay_Reqs answered when serving | 128 a second and 32 at once per requester (port identity); 256 a second and 64 at once per address they come from; 1024 a second and 256 at once in all; 64 requesters' and 64 addresses' rates kept | unanswered, counted (`delay_reqs_refused`) | ST 2059-2's fastest Delay_Req rate is 128 a second |
+| PTP Delay_Reqs answered when serving | 128 a second and 32 at once per requester (port identity); 256 a second and 64 at once per address they come from; then either 4 a second and 4 at once reserved to each established requester (answered twice, the first at least 500 ms before, asking from the address it first asked from) or 1024 a second and 256 at once shared by all; at most 1280 a second in all; 64 requesters' and 64 addresses' rates kept, an established requester never pushed out by a new one (only forgotten after 64 s idle; a new one while all 64 are established is answered from the shared total, untracked) | unanswered, counted (`delay_reqs_refused`) | ST 2059-2's fastest Delay_Req rate is 128 a second; the reserve keeps a follower already answered answered through a flood from spoofed addresses and identities |
 | PTP arrivals | the service's interface, by index (Linux and macOS; Windows does not say, and there it is not checked), with `IP_MULTICAST_ALL` off on Linux; with `PtpConfig::on_link_only` (`--ptp-on-link-only`, off by default) also a source on a subnet of the interface's addresses as they are now, or link-local (only link-local while the interface holds no address; not checked where the system does not list the interface); the interface looked up again by its address when it comes back and, at most once a second, when a message comes in on another index (an adapter plugged in again, a bridge rebuilt), and a new index taken | not heard, counted (`off_link_discarded`); while the interface cannot be found, heard unchecked and counted (`arrivals_unchecked`) | off by default because AES67 lets a master be routed from another subnet, and a device on a link-local address beside a host with a DHCP one is common |
 | RTP sequence numbers remembered | 1024 | overwritten | duplicate or late |
 | Bench control line | 4096 bytes, 96 fields, 400-byte texts | line refused | stated in `wire.rs` |
@@ -163,11 +163,16 @@ known:
   this. What it does: it says when the master looks contested
   (`PtpEvent::MasterContested`, once a minute;
   `ClockStatus::master_contested`), which changes nothing measured;
-  it bounds the work Syncs can cause (256 new Syncs and 256 exact copies
-  processed a second); it bounds the path delay it uses and says a large
-  change of it; and it limits the Delay_Reqs it answers while serving.
-  In a flood above that bound, the grandmaster's own Syncs can be among
-  those dropped. The contest is found from the messages alone, so it
+  it bounds the work Syncs can cause (512 measurements and 512 exact
+  copies a second, from a steadily refilled bucket); it bounds the path
+  delay it uses and says a large change of it; and it limits the
+  Delay_Reqs it answers while serving. A forger at 256 measurable Syncs
+  a second does not shut the grandmaster's own out (before, 256 a second
+  in a burst at the start of each second filled a fixed window and every
+  real Sync of the second was refused). In a flood of measurable
+  forgeries above 512 a second, the grandmaster's Syncs get a share of
+  the bucket in proportion to their rate; two-step forgeries with no
+  Follow_Up spend none of it. The contest is found from the messages alone, so it
   can be missed (a host that sends in place of the master rather than
   beside it is not seen). Exact copies of a message, loss, reordering
   and a wrap are not taken as one; a restart of the numbering rarely
@@ -189,10 +194,29 @@ known:
   macOS; Windows does not say which interface, so there they are). By
   default a host on the same link but another subnet, or one routing PTP
   onto the link, is heard; `--ptp-on-link-only` stops those (not a host
-  that takes an address on the link's subnet or a link-local one).
+  that takes an address on the link's subnet or a link-local one). An
+  interface address whose netmask is 0.0.0.0 gives no subnet: with only
+  such addresses, only link-local sources are heard, as while the
+  interface holds no address (it does not let every source in).
 - Delay_Reqs with a spoofed source address are limited only by the
-  total (1024 a second): each address's own limit is keyed by an
-  address the sender chooses.
+  shared total (1024 a second): each address's own limit is keyed by an
+  address the sender chooses. A flood of them, each from a new address
+  and identity, drains only that shared total: a follower already
+  established (answered twice over at least 500 ms) is answered from its
+  own reserve of 4 a second. Not protected: a follower that first asks
+  during such a flood (it may not be answered until the flood stops),
+  a forger that spoofs an established follower's own address and
+  identity, and a forger that holds all 64 records established before
+  real followers come.
+- Under ST 2059-2 a master is timed out by the announce interval it
+  states, but a shorter one is taken only once every Announce under its
+  identity has stated it for a whole time-out (a longer one at once),
+  and a master newly followed is timed by no less than the profile's
+  default of 1 s until then. So forged Announces stating a short
+  interval cannot drop a master between two of its own Announces; its
+  own Announces, stating its real interval, keep the longer time-out.
+  A forger can still state a longer interval, which only makes a master
+  that really goes slower to be dropped.
 
 ## Changing master: make before break
 

@@ -125,6 +125,10 @@ const ST2059_2_RECEIPT_TIMEOUT: i64 = 3;
 /// SMPTE ST 2059-2:2021 6.5.2: logAnnounceInterval ranges from -3 to +1
 /// (125 ms to 2 s).
 const ST2059_2_LOG_ANNOUNCE: std::ops::RangeInclusive<i8> = -3..=1;
+/// SMPTE ST 2059-2:2021 6.5.2: logAnnounceInterval defaults to 0 (1 s).
+/// Under that profile no single Announce times its master out by a
+/// shorter interval than this ([`HeldInterval`]).
+const ST2059_2_DEFAULT_LOG_ANNOUNCE: i8 = 0;
 
 /// The PTP profile a clock follows by: which defaults and ranges its
 /// election and Announce receipt time-out use.
@@ -469,15 +473,62 @@ const BAR_MEMORY_NS: i64 = 600_000_000_000;
 /// bar ended (or ends) first gives way to a new one.
 const MAX_BARRED: usize = 16;
 
-/// Syncs from the master followed processed in a second (counted from the
-/// first of the second): at most 256 new Syncs and 256 exact copies of
-/// Syncs already heard ([`Follower::duplicate_syncs`]); the rest are
+/// Measurements of the master followed made in a second, at most: a token
+/// bucket ([`SyncBucket`]) that refills steadily at this rate and holds a
+/// second's worth, one for new Syncs and one for exact copies of Syncs
+/// already heard ([`Follower::duplicate_syncs`]). A measurement past it is
 /// dropped and counted ([`Follower::syncs_refused`]). Only a bound on the
-/// work a flood can cause: twice ST 2059-2's fastest rate (128 a second),
-/// so no honest master reaches it, nor a network delivering every Sync
-/// twice. In a flood above it, the master's own Syncs can be among those
-/// dropped.
-const MAX_SYNCS_PER_SECOND: u32 = 256;
+/// work a flood can cause. It is spent when a measurement is made: by a
+/// one-step Sync, or by a two-step Sync once its Follow_Up pairs with it,
+/// so two-step Syncs that no Follow_Up completes (cheap to hold) spend
+/// nothing. Four times ST 2059-2's fastest rate (128 a second): no honest
+/// master reaches it, nor a network delivering every Sync twice, and a
+/// forger sending 256 measurable Syncs a second, in a burst or spread
+/// out, still leaves room for every Sync of an honest master at 128 a
+/// second. Above that, a flood of measurable forgeries takes a share of
+/// the room in proportion to its rate; the bucket never lets a burst
+/// reserve the rest of a second (security review 2 part 3, F-24).
+const MAX_SYNCS_PER_SECOND: i64 = 512;
+/// The spacing of [`SyncBucket`]'s tokens, and how far ahead of now it may
+/// run: a full bucket.
+const SYNC_TOKEN_NS: i64 = 1_000_000_000 / MAX_SYNCS_PER_SECOND;
+const SYNC_BURST_NS: i64 = (MAX_SYNCS_PER_SECOND - 1) * SYNC_TOKEN_NS;
+/// Two-step Syncs held for their Follow_Ups at once (each for at most
+/// [`EARLY_FOLLOW_UP_NS`]), paired by sequenceId: a few forged two-step
+/// Syncs (no Follow_Up) arriving between the master's Sync and its
+/// Follow_Up do not push the master's out.
+const PENDING_SYNCS: usize = 4;
+
+/// A token bucket kept as the time it is next due (a generic cell rate
+/// algorithm): a measurement is allowed while that time is at most
+/// [`SYNC_BURST_NS`] ahead of now, and each one moves it on by
+/// [`SYNC_TOKEN_NS`].
+#[derive(Debug, Clone, Copy)]
+struct SyncBucket {
+    due_ns: i64,
+}
+
+impl Default for SyncBucket {
+    fn default() -> Self {
+        SyncBucket { due_ns: i64::MIN }
+    }
+}
+
+impl SyncBucket {
+    fn take(&mut self, at: i64) -> bool {
+        let mut due = self.due_ns.max(at);
+        // Further ahead than a full bucket can leave it only if local time
+        // went back: start full again.
+        if due.saturating_sub(at) > SYNC_BURST_NS + SYNC_TOKEN_NS {
+            due = at;
+        }
+        if due.saturating_sub(at) > SYNC_BURST_NS {
+            return false;
+        }
+        self.due_ns = due.saturating_add(SYNC_TOKEN_NS);
+        true
+    }
+}
 
 /// A contested master ([`Follower::take_contested`]) is said at most
 /// once in this long.
@@ -639,9 +690,16 @@ impl ContestWatch {
     }
 }
 
-/// A two-step Sync waiting for its Follow_Up: its sequence number, when it
-/// arrived (local time), and its correction.
-type PendingSync = (u16, i64, i64);
+/// A two-step Sync waiting for its Follow_Up.
+#[derive(Debug, Clone, Copy)]
+struct PendingSync {
+    sequence: u16,
+    /// When it arrived (local time).
+    rx_ns: i64,
+    correction_ns: i64,
+    /// An exact copy of a Sync already heard ([`ContestWatch`]).
+    copy: bool,
+}
 
 /// Follow_Ups read before their Syncs, kept at most: Sync and Follow_Up
 /// come on different sockets (ports 319 and 320), read by different
@@ -692,7 +750,9 @@ struct Bar {
 /// Under [`PtpProfile::St2059_2`] an interval stated within the profile's
 /// range (log -3 to +1) is taken as stated, so that the time-out is three
 /// of the master's own intervals; one stated outside it is held to the
-/// range and, as for AES67, lengthened by the gaps measured.
+/// range and, as for AES67, lengthened by the gaps measured. For the
+/// master followed, which stated interval counts is [`HeldInterval`]'s:
+/// a shorter one only once stated for a whole time-out.
 fn announce_interval_ns(profile: PtpProfile, stated_log: i8, measured_gap_ns: Option<i64>) -> i64 {
     let measured = measured_gap_ns.map_or(0, |gap| gap.clamp(0, MAX_ANNOUNCE_INTERVAL_NS));
     match profile {
@@ -847,8 +907,9 @@ impl Gaps {
     /// The receipt time-out for a clock stating `stated_log`. AES67: four
     /// of its intervals (see [`announce_interval_ns`]) and at least 6 s,
     /// so as in 0.1.0-alpha.4 while no gap is measured; a measured gap can
-    /// only lengthen it. ST 2059-2: three of its intervals, no floor; the
-    /// master followed is given a random part of up to one interval more
+    /// only lengthen it. ST 2059-2: three of its intervals, no floor (the
+    /// master followed is timed by its [`HeldInterval`]); the master
+    /// followed is given a random part of up to one interval more
     /// (IEEE 1588-2019 9.2.6.12, [`Follower::receipt_extra_ns`]).
     fn timeout_ns(&self, profile: PtpProfile, stated_log: i8) -> i64 {
         let interval = announce_interval_ns(profile, stated_log, self.largest());
@@ -976,6 +1037,74 @@ impl ServeGuard {
     }
 }
 
+/// The announce interval (as a stated log) a master followed, or waiting
+/// to be, is timed out by. Under [`PtpProfile::Aes67Media`] it is what its
+/// last Announce stated, as ever ([`announce_interval_ns`] floors it).
+/// Under [`PtpProfile::St2059_2`] (security review 2 part 3, F-26):
+///
+/// - a longer interval stated is taken at once (only slower to notice the
+///   master gone);
+/// - a shorter one is taken only once every Announce under the master's
+///   identity has stated it (or something shorter still) for a whole
+///   time-out reckoned by the interval held: the longest of those stated
+///   is then taken. The master's own Announces stating its real interval
+///   reset that, so forged Announces stating a short interval cannot
+///   drop a master between two of its Announces;
+/// - when a master is first followed an interval shorter than the
+///   profile's default ([`ST2059_2_DEFAULT_LOG_ANNOUNCE`], 1 s) is held to
+///   the default until it has been stated so for a time-out.
+#[derive(Debug, Clone, Copy)]
+struct HeldInterval {
+    log: i8,
+    /// Since when every Announce has stated a shorter interval than `log`,
+    /// and the longest of them.
+    shorter: Option<(i64, i8)>,
+}
+
+impl HeldInterval {
+    fn start(profile: PtpProfile, stated_log: i8, now_ns: i64) -> Self {
+        let held = HeldInterval {
+            log: stated_log,
+            shorter: None,
+        };
+        if profile != PtpProfile::St2059_2 {
+            return held;
+        }
+        let default = ST2059_2_DEFAULT_LOG_ANNOUNCE;
+        if announce_interval_ns(profile, stated_log, None)
+            < announce_interval_ns(profile, default, None)
+        {
+            return HeldInterval {
+                log: default,
+                shorter: Some((now_ns, stated_log)),
+            };
+        }
+        held
+    }
+
+    /// An Announce of the master stating `stated_log` at `now_ns`, its
+    /// time-out by the interval held being `timeout_ns`.
+    fn stated(&mut self, profile: PtpProfile, stated_log: i8, now_ns: i64, timeout_ns: i64) {
+        let interval = |log| announce_interval_ns(profile, log, None);
+        if profile != PtpProfile::St2059_2 || interval(stated_log) >= interval(self.log) {
+            self.log = stated_log;
+            self.shorter = None;
+            return;
+        }
+        let (since, longest) = match self.shorter {
+            Some((since, longest)) if interval(longest) >= interval(stated_log) => (since, longest),
+            Some((since, _)) => (since, stated_log),
+            None => (now_ns, stated_log),
+        };
+        if now_ns.saturating_sub(since) >= timeout_ns {
+            self.log = longest;
+            self.shorter = None;
+        } else {
+            self.shorter = Some((since, longest));
+        }
+    }
+}
+
 struct Master {
     port: PortIdentity,
     announce: Announce,
@@ -983,6 +1112,8 @@ struct Master {
     flags: u16,
     last_seen_ns: i64,
     timeout_ns: i64,
+    /// The announce interval its time-out is reckoned by.
+    interval: HeldInterval,
     /// The random part of the receipt time-out drawn at its last
     /// Announce (see [`Follower::receipt_extra_ns`]); 0 under AES67.
     receipt_extra_ns: i64,
@@ -1264,8 +1395,9 @@ pub struct Follower {
     /// Masters left because their Syncs did not come, while their bars
     /// last and for [`BAR_MEMORY_NS`] after.
     barred: Vec<Bar>,
-    /// A two-step Sync waiting for its Follow_Up: sequence, arrival, correction.
-    pending_sync: Option<PendingSync>,
+    /// Two-step Syncs waiting for their Follow_Ups, oldest first, at most
+    /// [`PENDING_SYNCS`].
+    pending_syncs: VecDeque<PendingSync>,
     /// Follow_Ups read before their Syncs, at most [`EARLY_FOLLOW_UPS`].
     early_follow_ups: VecDeque<EarlyFollowUp>,
     /// (arrival, origin − arrival) for each Sync. Not corrected for path
@@ -1316,12 +1448,13 @@ pub struct Follower {
     /// How far off the fit the measurement was that showed a lock false
     /// (see [`LOCK_TRIAL_NS`]), until [`Follower::take_failed_lock`] reads it.
     failed_lock: Option<i64>,
-    /// Syncs of the master dropped beyond [`MAX_SYNCS_PER_SECOND`].
+    /// Measurements of the master dropped beyond [`MAX_SYNCS_PER_SECOND`].
     syncs_refused: u64,
     /// Exact copies of a Sync of the master already heard.
     duplicate_syncs: u64,
-    /// The second Syncs (and copies) are counted from, and how many in it.
-    sync_second: (i64, u32, u32),
+    /// The buckets of [`MAX_SYNCS_PER_SECOND`]: new Syncs, and copies.
+    sync_bucket: SyncBucket,
+    copy_bucket: SyncBucket,
     /// Delay_Resps of the master not used: a path delay out of bounds, or
     /// late for their request ([`MAX_PATH_DELAY_NS`]).
     delay_resps_refused: u64,
@@ -1364,7 +1497,7 @@ impl Follower {
             qualify_first: false,
             no_sync: None,
             barred: Vec::new(),
-            pending_sync: None,
+            pending_syncs: VecDeque::new(),
             early_follow_ups: VecDeque::new(),
             samples: VecDeque::new(),
             sums: Sums::default(),
@@ -1393,7 +1526,8 @@ impl Follower {
             failed_lock: None,
             syncs_refused: 0,
             duplicate_syncs: 0,
-            sync_second: (i64::MIN, 0, 0),
+            sync_bucket: SyncBucket::default(),
+            copy_bucket: SyncBucket::default(),
             delay_resps_refused: 0,
             delay_reference: None,
             delay_change: None,
@@ -1436,23 +1570,29 @@ impl Follower {
         }
         match message {
             Message::Sync { origin_ns } => {
-                if !self.sync_heard(&header, origin_ns, rx_local_ns) {
-                    return;
-                }
+                let copy = self.watch(&header, origin_ns, rx_local_ns) == Arrival::Copy;
                 if let Some(master) = self.master.as_mut() {
                     master.sync.stated_log = Some(header.log_interval);
                 }
                 if header.two_step() {
                     match self.take_early_follow_up(header.source, header.sequence_id, rx_local_ns)
                     {
-                        Some(origin) => self
-                            .add_sample(origin.saturating_add(header.correction_ns()), rx_local_ns),
-                        None => {
-                            self.pending_sync =
-                                Some((header.sequence_id, rx_local_ns, header.correction_ns()))
+                        Some(origin) => {
+                            if self.sync_admitted(copy, rx_local_ns) {
+                                self.add_sample(
+                                    origin.saturating_add(header.correction_ns()),
+                                    rx_local_ns,
+                                );
+                            }
                         }
+                        None => self.keep_pending_sync(PendingSync {
+                            sequence: header.sequence_id,
+                            rx_ns: rx_local_ns,
+                            correction_ns: header.correction_ns(),
+                            copy,
+                        }),
                     }
-                } else {
+                } else if self.sync_admitted(copy, rx_local_ns) {
                     self.add_sample(
                         origin_ns.saturating_add(header.correction_ns()),
                         rx_local_ns,
@@ -1461,17 +1601,18 @@ impl Follower {
             }
             Message::FollowUp { precise_origin_ns } => {
                 self.watch(&header, precise_origin_ns, rx_local_ns);
-                match self.pending_sync {
-                    Some((sequence, rx, correction)) if sequence == header.sequence_id => {
-                        self.pending_sync = None;
+                match self.take_pending_sync(header.sequence_id, rx_local_ns) {
+                    Some(sync) => {
                         self.forget_early_follow_ups(header.source);
-                        let origin = precise_origin_ns
-                            .saturating_add(correction)
-                            .saturating_add(header.correction_ns());
-                        self.add_sample(origin, rx);
+                        if self.sync_admitted(sync.copy, rx_local_ns) {
+                            let origin = precise_origin_ns
+                                .saturating_add(sync.correction_ns)
+                                .saturating_add(header.correction_ns());
+                            self.add_sample(origin, sync.rx_ns);
+                        }
                     }
                     // Read before its Sync: kept for it.
-                    _ => self.keep_early_follow_up(&header, precise_origin_ns, rx_local_ns),
+                    None => self.keep_early_follow_up(&header, precise_origin_ns, rx_local_ns),
                 }
             }
             Message::DelayResp {
@@ -1635,17 +1776,22 @@ impl Follower {
             Message::Sync { origin_ns } => {
                 candidate.sync.stated_log = Some(header.log_interval);
                 if header.two_step() {
-                    *pending = Some((header.sequence_id, rx_ns, header.correction_ns()));
+                    *pending = Some(PendingSync {
+                        sequence: header.sequence_id,
+                        rx_ns,
+                        correction_ns: header.correction_ns(),
+                        copy: false,
+                    });
                     return;
                 }
                 (origin_ns.saturating_add(header.correction_ns()), rx_ns)
             }
             Message::FollowUp { precise_origin_ns } => match *pending {
-                Some((sequence, rx, correction)) if sequence == header.sequence_id => (
+                Some(sync) if sync.sequence == header.sequence_id => (
                     precise_origin_ns
-                        .saturating_add(correction)
+                        .saturating_add(sync.correction_ns)
                         .saturating_add(header.correction_ns()),
-                    rx,
+                    sync.rx_ns,
                 ),
                 _ => {
                     self.keep_early_follow_up(header, precise_origin_ns, rx_ns);
@@ -1692,9 +1838,16 @@ impl Follower {
             candidate
                 .gaps
                 .push(now_ns.saturating_sub(candidate.last_seen_ns));
-            candidate.timeout_ns = candidate.gaps.timeout_ns(self.profile, header.log_interval);
+            let held = candidate
+                .gaps
+                .timeout_ns(self.profile, candidate.interval.log);
+            candidate
+                .interval
+                .stated(self.profile, header.log_interval, now_ns, held);
+            let log = candidate.interval.log;
+            candidate.timeout_ns = candidate.gaps.timeout_ns(self.profile, log);
             let gaps = candidate.gaps.clone();
-            let extra = self.receipt_extra_ns(header.log_interval, &gaps);
+            let extra = self.receipt_extra_ns(log, &gaps);
             let Some((candidate, _)) = self.candidate.as_mut() else {
                 return;
             };
@@ -1736,14 +1889,16 @@ impl Follower {
             // Announce heard, its stated interval is all there is.
             let record = self.foreign.iter().find(|f| f.port == header.source);
             let gaps = record.map(|f| f.gaps.clone()).unwrap_or_default();
-            let timeout_ns = gaps.timeout_ns(self.profile, header.log_interval);
-            let receipt_extra_ns = self.receipt_extra_ns(header.log_interval, &gaps);
+            let interval = HeldInterval::start(self.profile, header.log_interval, now_ns);
+            let timeout_ns = gaps.timeout_ns(self.profile, interval.log);
+            let receipt_extra_ns = self.receipt_extra_ns(interval.log, &gaps);
             let next = Master {
                 port: header.source,
                 announce,
                 flags: header.flags,
                 last_seen_ns: now_ns,
                 timeout_ns,
+                interval,
                 receipt_extra_ns,
                 gaps,
                 sync: SyncWatch::new(now_ns),
@@ -1773,9 +1928,14 @@ impl Follower {
             return;
         };
         master.gaps.push(now_ns.saturating_sub(master.last_seen_ns));
-        master.timeout_ns = master.gaps.timeout_ns(self.profile, header.log_interval);
+        let held = master.gaps.timeout_ns(self.profile, master.interval.log);
+        master
+            .interval
+            .stated(self.profile, header.log_interval, now_ns, held);
+        let log = master.interval.log;
+        master.timeout_ns = master.gaps.timeout_ns(self.profile, log);
         let gaps = master.gaps.clone();
-        let extra = self.receipt_extra_ns(header.log_interval, &gaps);
+        let extra = self.receipt_extra_ns(log, &gaps);
         let Some(master) = self.master.as_mut() else {
             return;
         };
@@ -1915,7 +2075,7 @@ impl Follower {
     }
 
     fn reset_measurements(&mut self) {
-        self.pending_sync = None;
+        self.pending_syncs.clear();
         self.early_follow_ups.clear();
         self.pending_delay = None;
         self.samples.clear();
@@ -2112,26 +2272,49 @@ impl Follower {
         self.far_windows = 0;
     }
 
-    /// A Sync of the master followed: whether to process it. Only
-    /// [`MAX_SYNCS_PER_SECOND`] are, and as many exact copies; the rest are
-    /// dropped and counted. Watched for another host sending as the master
-    /// ([`ContestWatch`]), which changes nothing processed.
-    fn sync_heard(&mut self, header: &Header, origin_ns: i64, at: i64) -> bool {
-        let copy = self.watch(header, origin_ns, at) == Arrival::Copy;
-        let (since, syncs, copies) = &mut self.sync_second;
-        if at.saturating_sub(*since) >= 1_000_000_000 || at < *since {
-            (*since, *syncs, *copies) = (at, 0, 0);
-        }
-        let count = if copy { copies } else { syncs };
-        if *count >= MAX_SYNCS_PER_SECOND {
+    /// A measurement of the master followed, about to be made at `at` (a
+    /// one-step Sync, or a two-step one paired with its Follow_Up): whether
+    /// to make it. At most [`MAX_SYNCS_PER_SECOND`] are, and as many exact
+    /// copies; the rest are dropped and counted. Every Sync has already
+    /// been watched for another host sending as the master
+    /// ([`ContestWatch`]), whether or not it is measured.
+    fn sync_admitted(&mut self, copy: bool, at: i64) -> bool {
+        let bucket = if copy {
+            &mut self.copy_bucket
+        } else {
+            &mut self.sync_bucket
+        };
+        if !bucket.take(at) {
             self.syncs_refused += 1;
             return false;
         }
-        *count += 1;
         if copy {
             self.duplicate_syncs += 1;
         }
         true
+    }
+
+    /// Holds a two-step Sync for its Follow_Up: at most [`PENDING_SYNCS`],
+    /// the oldest giving way, and none older than [`EARLY_FOLLOW_UP_NS`].
+    fn keep_pending_sync(&mut self, sync: PendingSync) {
+        self.pending_syncs
+            .retain(|p| sync.rx_ns.saturating_sub(p.rx_ns) <= EARLY_FOLLOW_UP_NS);
+        if self.pending_syncs.len() >= PENDING_SYNCS {
+            self.pending_syncs.pop_front();
+        }
+        self.pending_syncs.push_back(sync);
+    }
+
+    /// The held two-step Sync numbered `sequence` (the oldest so numbered),
+    /// for a Follow_Up read at `now_ns`.
+    fn take_pending_sync(&mut self, sequence: u16, now_ns: i64) -> Option<PendingSync> {
+        self.pending_syncs
+            .retain(|p| now_ns.saturating_sub(p.rx_ns) <= EARLY_FOLLOW_UP_NS);
+        let index = self
+            .pending_syncs
+            .iter()
+            .position(|p| p.sequence == sequence)?;
+        self.pending_syncs.remove(index)
     }
 
     /// Notes a Sync or Follow_Up of the master followed for
@@ -2565,20 +2748,22 @@ impl Follower {
                 f.port,
                 (f.announce, f.flags),
                 f.last_ns(),
-                f.gaps.timeout_ns(self.profile, f.stated_log),
                 f.gaps.clone(),
                 f.stated_log,
             )
         });
-        if let Some((port, (announce, flags), last_seen_ns, timeout_ns, gaps, stated_log)) = best {
+        if let Some((port, (announce, flags), last_seen_ns, gaps, stated_log)) = best {
             self.foreign.retain(|f| f.port != port);
-            let receipt_extra_ns = self.receipt_extra_ns(stated_log, &gaps);
+            let interval = HeldInterval::start(self.profile, stated_log, now_ns);
+            let timeout_ns = gaps.timeout_ns(self.profile, interval.log);
+            let receipt_extra_ns = self.receipt_extra_ns(interval.log, &gaps);
             self.master = Some(Master {
                 port,
                 announce,
                 flags,
                 last_seen_ns,
                 timeout_ns,
+                interval,
                 receipt_extra_ns,
                 gaps,
                 sync: SyncWatch::new(now_ns),
@@ -2621,9 +2806,10 @@ impl Follower {
             && self.delay_ns.is_some()
     }
 
-    /// Syncs from the master followed dropped unprocessed since this
-    /// follower started: beyond 256 new Syncs and 256 exact copies in a
-    /// second, a bound on the work only.
+    /// Syncs from the master followed dropped unmeasured since this
+    /// follower started: beyond 512 measurements and
+    /// as many exact copies a second (a steadily refilled bucket), a
+    /// bound on the work only.
     pub fn syncs_refused(&self) -> u64 {
         self.syncs_refused
     }
@@ -5676,22 +5862,111 @@ pub(crate) mod tests {
             lost_after_seeded(profile, log, count, None)
         }
 
+        /// Announces that span more than a time-out at the profile's
+        /// default interval (3 s), so that an interval shorter than it is
+        /// held ([`HeldInterval`]).
+        fn announces_for(log: i8) -> u16 {
+            (4 + 4 * S / interval_ns(log)) as u16
+        }
+
         #[test]
         fn a_master_is_lost_three_to_four_stated_intervals_after_its_last_announce() {
             // 1588-2019 9.2.6.12: three intervals (ST 2059-2 6.5.2) plus a
-            // random part from 0 to one interval.
+            // random part from 0 to one interval, once the interval has
+            // been stated for a time-out.
             for log in -3..=1i8 {
                 let interval = interval_ns(log);
+                let count = announces_for(log);
                 for seed in 0..8 {
-                    let kept = lost_after_seeded(PtpProfile::St2059_2, log, 4, Some(seed));
+                    let kept = lost_after_seeded(PtpProfile::St2059_2, log, count, Some(seed));
                     assert!(
                         (3 * interval..4 * interval).contains(&kept),
                         "log {log} seed {seed}: {kept}"
                     );
                 }
-                let kept = lost_after(PtpProfile::St2059_2, log, 4);
+                let kept = lost_after(PtpProfile::St2059_2, log, count);
                 assert!((3 * interval..4 * interval).contains(&kept), "log {log}");
             }
+        }
+
+        #[test]
+        fn a_master_newly_followed_is_timed_by_no_less_than_the_default_interval() {
+            // Four Announces at log -3 (375 ms) or -1 (1.5 s): not yet a
+            // time-out's worth, so three to four of the default 1 s.
+            for log in [-3i8, -1] {
+                for seed in 0..4 {
+                    let kept = lost_after_seeded(PtpProfile::St2059_2, log, 4, Some(seed));
+                    assert!((3 * S..4 * S).contains(&kept), "log {log}: {kept}");
+                }
+            }
+        }
+
+        /// Security review 2 part 3, F-26: one forged Announce a second
+        /// under the master's identity, stating log -3, set its time-out
+        /// to 375-500 ms, so a master announcing every 1 s or 2 s was
+        /// dropped before its next Announce, every time.
+        #[test]
+        fn forged_announces_stating_a_short_interval_do_not_drop_the_master() {
+            for log in [0i8, 1] {
+                let mut follower = Follower::with_profile(127, port(99), PtpProfile::St2059_2);
+                let step = interval_ns(log);
+                let mut sequence = 0u16;
+                let mut now = 0;
+                let mut next_real = 0;
+                let mut next_forged = 300_000_000;
+                while now < 60 * S {
+                    if now >= next_real {
+                        sequence = sequence.wrapping_add(1);
+                        follower.handle_message(&announce_in(127, 1, log, sequence), now);
+                        next_real += step;
+                    }
+                    if now >= next_forged {
+                        follower.handle_message(&announce_in(127, 1, -3, 30_000 + sequence), now);
+                        next_forged += S;
+                    }
+                    follower.poll_delay_req(now);
+                    if now > 2 * step {
+                        assert_eq!(
+                            follower.status().master,
+                            Some(port(1)),
+                            "log {log} at {now}"
+                        );
+                    }
+                    now += 10_000_000;
+                }
+                assert_eq!(follower.take_lost(), None, "log {log}");
+            }
+        }
+
+        #[test]
+        fn a_master_that_really_shortens_its_interval_is_timed_by_it_after_a_time_out() {
+            // Ten Announces at log 0, then `short` at log -3. Gives the
+            // follower and the last Announce's time.
+            let heard = |short: u16| {
+                let mut follower = Follower::with_profile(127, port(99), PtpProfile::St2059_2);
+                follower.seed_receipt_extra(3);
+                let mut now = 0;
+                for n in 0..10u16 {
+                    follower.handle_message(&announce_in(127, 1, 0, n), now);
+                    now += S;
+                }
+                for n in 10..10 + short {
+                    follower.handle_message(&announce_in(127, 1, -3, n), now);
+                    now += S / 8;
+                }
+                (follower, now - S / 8)
+            };
+            // Three in: still timed by 1 s, kept 2 s after the last.
+            let (mut follower, last) = heard(3);
+            follower.poll_delay_req(last + 2 * S);
+            assert_eq!(follower.status().master, Some(port(1)));
+            // Past a time-out (3 s) of them: kept 375 ms, lost by 500 ms.
+            let (mut follower, last) = heard(32);
+            follower.poll_delay_req(last + 3 * S / 8);
+            assert_eq!(follower.status().master, Some(port(1)));
+            let (mut follower, last) = heard(32);
+            follower.poll_delay_req(last + S / 2 + 1);
+            assert_eq!(follower.status().state, LockState::NoMaster);
         }
 
         #[test]
@@ -5886,8 +6161,9 @@ pub(crate) mod tests {
         }
     }
 
-    /// The one bound on Syncs from the master followed: 256 a second
-    /// processed, a bound on work, which no honest master reaches.
+    /// The one bound on Syncs from the master followed: a bucket of 512
+    /// measurements a second, a bound on work, which no honest master
+    /// reaches and a forger at 256 a second cannot use up.
     mod sync_cap {
         use super::*;
 
@@ -5905,15 +6181,17 @@ pub(crate) mod tests {
         }
 
         #[test]
-        fn past_256_in_a_second_syncs_are_dropped_and_counted() {
+        fn past_a_full_bucket_syncs_are_dropped_and_counted() {
             let mut network = Network::new(port(1));
             network.two_step = false;
             let mut follower = Follower::new(0, port(99));
             let now = network.run(&mut follower, 0, 5);
             let count = follower.sync_count;
-            // 512 numbered Syncs within one second, after a quiet one.
-            for k in 0..512i64 {
-                let at = now + 1_000_000_000 + k * 1_000_000;
+            // 2048 numbered Syncs 100 us apart, after a quiet second: the
+            // full bucket (512), then one every 1.953125 ms of the 204.7 ms
+            // they span.
+            for k in 0..2048i64 {
+                let at = now + 1_000_000_000 + k * 100_000;
                 network.sequence = network.sequence.wrapping_add(1);
                 let sync = ptp::write(
                     &network.header(ptp::SYNC, network.sequence),
@@ -5924,8 +6202,118 @@ pub(crate) mod tests {
                 .unwrap();
                 follower.handle_message(&sync, at + network.path_ns);
             }
-            assert_eq!(follower.syncs_refused(), 256);
-            assert_eq!(follower.sync_count - count, 256);
+            let made = follower.sync_count - count;
+            assert!((612..=618).contains(&made), "{made}");
+            assert_eq!(follower.syncs_refused(), 2048 - made);
+        }
+
+        /// A two-step Sync from the master's identity with no Follow_Up.
+        fn forged_sync(network: &Network, sequence: u16) -> Vec<u8> {
+            ptp::write(
+                &network.header(ptp::SYNC, sequence),
+                &Message::Sync { origin_ns: 0 },
+            )
+            .unwrap()
+        }
+
+        /// Security review 2 part 3, F-24: 256 forged Syncs in a burst at
+        /// the start of each second took the whole of a fixed window, so
+        /// every real Sync of that second was refused and the lock lost.
+        #[test]
+        fn a_burst_of_256_forged_syncs_a_second_does_not_shut_out_the_master() {
+            for log_sync in [-3i8, -4] {
+                let mut network = Network::new(port(1));
+                network.log_sync = log_sync;
+                let mut follower = Follower::new(0, port(99));
+                let mut now = network.run(&mut follower, 0, 10);
+                assert!(follower.locked());
+                let mut forged = 40_000u16;
+                for _ in 0..20 {
+                    // Just before the second's first real Sync.
+                    for k in 0..256i64 {
+                        forged = forged.wrapping_add(1);
+                        let at = now - 200_000 + k * 500;
+                        follower.handle_message(&forged_sync(&network, forged), at);
+                    }
+                    now = network.run(&mut follower, now, 1);
+                    assert!(follower.locked(), "log {log_sync}");
+                }
+                assert_eq!(follower.syncs_refused(), 0, "log {log_sync}");
+                // Still said: two numberings advance at once.
+                assert_eq!(follower.take_contested(), Some(port(1)));
+            }
+        }
+
+        /// The same rate spread evenly, between the master's Syncs: the
+        /// fixed window filled before its end, and Syncs (real ones among
+        /// them) were refused every second.
+        #[test]
+        fn forged_syncs_at_256_a_second_spread_out_leave_every_real_one_measured() {
+            for log_sync in [-3i8, -4] {
+                let mut network = Network::new(port(1));
+                network.log_sync = log_sync;
+                let mut follower = Follower::new(0, port(99));
+                let mut now = network.run(&mut follower, 0, 10);
+                assert!(follower.locked());
+                let per_second = 1i64 << -log_sync;
+                let interval = 1_000_000_000 / per_second;
+                let count = follower.sync_count;
+                let mut forged = 40_000u16;
+                for _ in 0..20 {
+                    network.send_announce(&mut follower, now);
+                    for _ in 0..per_second {
+                        network.tick(&mut follower, now);
+                        let mut at = now + 500_000;
+                        while at < now + interval {
+                            forged = forged.wrapping_add(1);
+                            follower.handle_message(&forged_sync(&network, forged), at);
+                            at += 1_000_000_000 / 256;
+                        }
+                        now += interval;
+                    }
+                    assert!(follower.locked(), "log {log_sync}");
+                }
+                assert_eq!(follower.syncs_refused(), 0, "log {log_sync}");
+                assert_eq!(follower.sync_count - count, (20 * per_second) as u64);
+                assert_eq!(follower.take_contested(), Some(port(1)));
+            }
+        }
+
+        /// A forged two-step Sync read between the master's Sync and its
+        /// Follow_Up no longer takes the place the master's was held in.
+        #[test]
+        fn a_forged_sync_between_a_sync_and_its_follow_up_does_not_lose_it() {
+            let mut network = Network::new(port(1));
+            let mut follower = Follower::new(0, port(99));
+            let mut now = network.run(&mut follower, 0, 10);
+            assert!(follower.locked());
+            let count = follower.sync_count;
+            for k in 0..80u16 {
+                if k % 8 == 0 {
+                    network.send_announce(&mut follower, now);
+                }
+                network.sequence = network.sequence.wrapping_add(1);
+                let sequence = network.sequence;
+                let arrival = now + network.path_ns;
+                let sync = ptp::write(
+                    &network.header(ptp::SYNC, sequence),
+                    &Message::Sync { origin_ns: 0 },
+                )
+                .unwrap();
+                let follow_up = ptp::write(
+                    &network.header(ptp::FOLLOW_UP, sequence),
+                    &Message::FollowUp {
+                        precise_origin_ns: network.ptp_at(now),
+                    },
+                )
+                .unwrap();
+                follower.handle_message(&sync, arrival);
+                follower.handle_message(&forged_sync(&network, 40_000 + k), arrival + 500);
+                follower.handle_message(&follow_up, arrival + 1_000);
+                now += 125_000_000;
+            }
+            assert_eq!(follower.sync_count - count, 80);
+            assert!(follower.locked());
         }
     }
 

@@ -22,6 +22,45 @@ marked **Breaking**. From beta 1 see "What beta means" below.
 
 ### Fixes
 
+- `paradiso`: PTP hardening from security review 2, part 3 (F-24, F-25,
+  F-26, F-31). No public item changed.
+  - The bound on Syncs from the master followed is now a token bucket
+    refilled steadily (512 a second, a second's worth at once; another
+    for exact copies), spent when a measurement is made: a one-step Sync,
+    or a two-step one once its Follow_Up pairs with it. Before, a fixed
+    window of 256 a second counted from its first Sync, so 256 forged
+    Syncs in a burst at the start of each second refused every real one
+    and the lock was lost. Now a forger at 256 a second, in a burst or
+    spread out, leaves every real Sync of a master at up to 128 a second
+    measured, and two-step forgeries with no Follow_Up spend nothing.
+    Up to four two-step Syncs wait for their Follow_Ups at once, paired
+    by sequenceId, so a forged one read between the master's Sync and
+    its Follow_Up no longer loses that measurement. Which Syncs are
+    measured is otherwise unchanged; `MasterContested` is still said.
+    `syncs_refused` now counts measurements dropped past the bucket.
+  - Serving, a follower already answered (twice, over at least 500 ms,
+    from the address it first asked from) has 4 Delay_Reqs a second of
+    its own beside the shared 1024, and its record is never pushed out
+    by new requesters (only forgotten after 64 s idle). Before, requests
+    each from a new spoofed address and identity drained the one shared
+    total and every real follower went unanswered. At most 1280 a second
+    are answered in all (1024 before).
+  - Under ST 2059-2, the announce interval the master followed is timed
+    out by lengthens at once but shortens only once every Announce from
+    it has stated the shorter interval for a whole time-out; a master
+    newly followed is timed by no less than the profile's default (1 s,
+    so 3 to 4 s) until then. Before, one forged Announce a second
+    stating log -3 under the master's identity dropped a master
+    announcing every 1 s or 2 s before its next Announce, every time.
+    A master that states 8 Announces a second is now lost 3 to 4 s, not
+    375 to 500 ms, after its last Announce during its first 3 s
+    followed.
+  - `--ptp-on-link-only` (`PtpConfig::on_link_only`): an interface
+    address with netmask 0.0.0.0 no longer matches every source; it is
+    passed over, and an interface with only such addresses hears
+    link-local sources alone, as one with no address does. The
+    destination and interface read from `IP_PKTINFO` are taken only from
+    a control message long enough to hold them.
 - Bounded work per packet on the receiving thread. A packet whose
   timestamp is far ahead of the stream no longer makes the receive ring
   clear the frames it skips: each slot now records which frame it holds

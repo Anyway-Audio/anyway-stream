@@ -872,13 +872,22 @@ impl Arrivals {
         let on_link = match addressing.source {
             // With no address on the interface (as during DHCP), only
             // link-local sources.
+            // An address whose netmask is 0.0.0.0 says nothing of the link
+            // (every address would match it): it is passed over, as the
+            // mDNS subnet check does. An interface holding only such
+            // addresses is treated as holding none: link-local sources
+            // alone (security review 2 part 3, F-31).
             Some(source) if self.on_link_only && self.index.is_some() => {
                 let source = *source.ip();
                 source.is_link_local()
-                    || self.subnets.iter().any(|&(address, mask)| {
-                        let mask = u32::from(mask);
-                        u32::from(address) & mask == u32::from(source) & mask
-                    })
+                    || self
+                        .subnets
+                        .iter()
+                        .filter(|(_, mask)| !mask.is_unspecified())
+                        .any(|&(address, mask)| {
+                            let mask = u32::from(mask);
+                            u32::from(address) & mask == u32::from(source) & mask
+                        })
             }
             _ => true,
         };
@@ -1686,6 +1695,25 @@ mod tests {
         };
         assert!(bare.admit(from(169, 254, 10, 20), Some(3)));
         assert!(!bare.admit(from(192, 0, 2, 9), Some(3)));
+        // F-31: a netmask of 0.0.0.0 matched every source, voiding the
+        // option. It is passed over: alone, as no address; beside a real
+        // one, that one's subnet.
+        let unmasked = Arrivals {
+            subnets: vec![(Ipv4Addr::new(192, 0, 2, 3), Ipv4Addr::UNSPECIFIED)],
+            ..strict.clone()
+        };
+        assert!(!unmasked.admit(from(203, 0, 113, 1), Some(3)));
+        assert!(!unmasked.admit(from(192, 0, 2, 9), Some(3)));
+        assert!(unmasked.admit(from(169, 254, 10, 20), Some(3)));
+        let mixed = Arrivals {
+            subnets: vec![
+                (Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::UNSPECIFIED),
+                (Ipv4Addr::new(192, 0, 2, 3), Ipv4Addr::new(255, 255, 255, 0)),
+            ],
+            ..strict.clone()
+        };
+        assert!(mixed.admit(from(192, 0, 2, 9), Some(3)));
+        assert!(!mixed.admit(from(203, 0, 113, 1), Some(3)));
 
         // Loopback, as the tests run: its index, and 127/8 when opted in.
         #[cfg(any(target_os = "linux", target_os = "macos"))]

@@ -131,7 +131,12 @@ its last Announce, as ST 2059-2 asks, and a random part of up to one
 interval more (IEEE 1588-2019 9.2.6.12): 375 to 500 ms at 8 a second, 3
 to 4 s at one a second, 6 to 8 s at one every 2 s, with no 6 s floor; an
 interval stated outside the profile's 125 ms to 2 s is held to that range
-and lengthened by the gaps seen. That is tested in simulation and on
+and lengthened by the gaps seen. A longer interval stated is taken at
+once; a shorter one only once every Announce from the master has stated
+it for a whole time-out, and a master newly followed is timed by no less
+than the profile's default of 1 s until then (3 to 4 s), so a forged
+Announce stating a short interval cannot drop the master between two of
+its own Announces. That is tested in simulation and on
 loopback against this program's own clock only.
 
 A master that states a shorter Announce interval than it keeps is not
@@ -179,8 +184,8 @@ the other (`docs/robustness.md`). Find the second sender (a capture of
 port 319 shows the Syncs of one clock identity from two addresses).
 
 **PTP counts.** `paradiso ptp` prints a line beginning `counted:` when
-any of these counts changes: Syncs dropped beyond 256 new Syncs and 256
-exact copies a second (`syncs_refused`), exact copies of a Sync
+any of these counts changes: Syncs dropped beyond 512 measurements and
+512 exact copies a second (`syncs_refused`), exact copies of a Sync
 (`duplicate_syncs`: a network delivering packets twice, not an attack,
 and still measured as before), Delay_Resps not used
 (`delay_resps_refused`), messages that came in on another interface or,
