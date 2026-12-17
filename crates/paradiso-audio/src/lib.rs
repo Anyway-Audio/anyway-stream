@@ -126,7 +126,8 @@ fn find_device(
 /// one per line: direction, id, name, the device's default sample rate and
 /// channel count (or `unavailable`), and `(default)` on the default of each
 /// direction. A device whose name does not tell it from another gets a hint
-/// from the system's longer description.
+/// from the system's longer description. A last line says that `--device` and
+/// `--input-device` take an id, or part of a name that fits one device.
 ///
 /// # Errors
 ///
