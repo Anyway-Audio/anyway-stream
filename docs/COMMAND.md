@@ -145,7 +145,7 @@ command stops with an error.
 | `--wav <FILE>` | none | Record to this WAV file: 24-bit PCM, or 32-bit float for an F32 stream. |
 | `--record-format <pcm24\|f32>` | f32 for an F32 stream, else pcm24 | What `--wav` holds. pcm24 is clipped at full scale; f32 keeps every sample as received. Float is format tag 3 for 1 or 2 channels; either format is `WAVE_FORMAT_EXTENSIBLE` above 2. A recording stops, saying so, at the last whole frame within 4 GiB, the most a WAV file holds. Needs `--wav`. |
 | `--seconds <N>` | until Ctrl-C | Stop after this many seconds of real time. |
-| `--link-offset-ms <MS>` | 10; when playing, the sound card's own measured delay plus 10 | Delay from a sample's timestamp to its playout. 0 to 2000. Raised when playing if the card cannot meet it. |
+| `--link-offset-ms <MS>` | 10; when playing, the sound card's own measured delay plus 10, or plus 60 while timed from the stream's packets (from the start, or from a retime) | Delay from a sample's timestamp to its playout. 0 to 2000. Raised when playing if the card cannot meet it. |
 | `--play` | off | Play the stream on the default sound card output. |
 | `--device <ID\|NAME>` | none | Play on this output: an id, or part of a name that fits one device (see `devices`). Implies playing. |
 | `--stream-clock` | off | Time the stream from its own packets and ignore PTP. For Wi-Fi. The delay is steady but not tied to the network's clock. |

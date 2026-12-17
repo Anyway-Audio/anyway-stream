@@ -508,6 +508,10 @@ impl ClockSource for SessionClock {
     fn try_clock(&self) -> Option<Option<ClockModel>> {
         self.in_use().try_clock()
     }
+
+    fn stream_timed(&self) -> Option<bool> {
+        Some(self.ptp.is_none() || self.arrival.load(Ordering::Acquire))
+    }
 }
 
 /// The most events a session keeps for [`ReceiveSession::events`].
