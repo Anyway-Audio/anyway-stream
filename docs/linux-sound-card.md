@@ -539,16 +539,23 @@ once nothing is playing.`
 The probe, the loss and the not-driving count are read once a second,
 with the status line, so the 2 s probe ends 2 to 3 s after the first
 cycle. Measured on PipeWire 1.6.12 (one machine): `node.force-rate` is taken
-even when the rate is outside `default.clock.allowed-rates`, so the
-allowed rates do not keep the graph where it was. A `clock.force-rate`
+even when the rate is outside the allowed rates, so they do not keep the
+graph where it was. What the bench set was `clock.allowed-rates` in the
+`settings` metadata (`pw-metadata -n settings 0`), not the configuration
+key `default.clock.allowed-rates`; that the two act alike here is
+**UNVERIFIED**. A `clock.force-rate`
 in the `settings` metadata wins over the node's force: set after a
 match, the graph moves to it (`match lost`), and cleared, it comes back
 (`match regained`). So "the graph stayed" (`GraphStayed`, the remake
 without the force) follows only a force the graph does not take: on
-1.6.12, a `clock.force-rate` set after the survey and before the forced
-node's first cycle (a window of milliseconds, since a `clock.force-rate`
-set earlier makes the survey refuse), or a PipeWire that refuses the
-force (none known; **UNVERIFIED** for versions before 1.6.12). A card
+1.6.12, a `clock.force-rate` set after the survey read the `settings`
+metadata (one set before makes the survey refuse) and before the forced
+node's first reading of the graph's rate. That span holds the rest of the
+survey (up to 2 s), the bridge's pass (50 ms), the time its answer is
+used again (up to 5 s) and the move (the real-time thread stopped, the
+streams made, the first cycle): a hundred milliseconds or more, up to
+several seconds. Or a PipeWire that refuses the force (none known;
+**UNVERIFIED** for versions before 1.6.12). A card
 that does not start within 5 s (`NotStarted`) takes the same remake. The
 code path stays for those and for releases that change the rule: it
 costs a probe already needed for `match lost`, and its remake is the one
@@ -703,7 +710,7 @@ the same group that nothing is linked to (bench step L2, PipeWire
 linked).
 
 Bench steps (each uses the real PipeWire graph; L1, L2, B7 and L3 run
-on PipeWire 1.6.12 by 2026-12-17, L4 and B4 owed):
+on PipeWire 1.6.12 by 2026-12-17, L3b, L4 and B4 owed):
 
 - **L1**: `cargo test -p paradiso-card-bridge --features pipewire --lib
   -- --ignored the_card_is_made_and_taken_down`. `pw-dump` while it runs
@@ -719,8 +726,8 @@ on PipeWire 1.6.12 by 2026-12-17, L4 and B4 owed):
   with `pw-metadata -n settings 0 clock.force-rate 48000` set before the
   start, the survey refuses (`clock.force-rate` not 0) and the card stays
   at 48 kHz, PipeWire converting. (Run 2026-12-17 on PipeWire 1.6.12: the
-  move and `SharedGraph` pass; `default.clock.allowed-rates = [ 48000 ]`
-  does not stop the move, since 1.6.12 takes `node.force-rate` outside the
+  move and `SharedGraph` pass; `clock.allowed-rates = [ 48000 ]` in the
+  `settings` metadata does not stop the move, since 1.6.12 takes `node.force-rate` outside the
   allowed rates, so that is no way to make the graph stay.)
 - **L3**, the probe's reading: under `--match`, once the card has moved
   to 44.1 kHz and is matched, `pw-metadata -n settings 0 clock.force-rate
@@ -730,9 +737,14 @@ on PipeWire 1.6.12 by 2026-12-17, L4 and B4 owed):
   second: the rate the card reads (`pw_time.rate` in the driving stream's
   `process`) is the graph's, not the node's own. **Fail**: nothing told,
   or a rate that is not `pw-top`'s. (Run 2026-12-17 on 1.6.12: pass.)
-  `GraphStayed` itself is not driven on 1.6.12 (see above); its remake
-  is, by B4.
-- **L4**, the bridge off the card: `linux_bridge ... --remake-at 10
+  **L3b**, `GraphStayed` (not run yet): the same, with `clock.force-rate
+  48000` set while the survey is pending, between the feed being
+  described and the move. **Pass**: `GraphStayed` (graph 48000 Hz) 2 to
+  3 s after the move, one remake, the feed still heard. Set too early, the
+  survey refuses (`clock.force-rate` not 0); too late, `MatchLost` as in
+  L3: either is a miss, to be run again, not a fail.
+- **L4**, the bridge off the card (`linux_bridge` is built with
+  `--features pipewire,test-support`): `linux_bridge ... --remake-at 10
   --resize-at 20 4 4 --seconds 30` with a program playing to the card
   and, linked into the card's group, a hardware sink. Both the remake
   (10 s) and the resize (20 s) make the streams again, which disconnects
@@ -750,7 +762,8 @@ on PipeWire 1.6.12 by 2026-12-17, L4 and B4 owed):
   --send Loop --remake-at 10 --seconds 30`, without `--match` (under
   match a running send blocks every move, so no forced remake follows
   one; `--remake-at` asks the host for the same remake directly through
-  `PwCardHooks::ask_remake`). **Pass**: `remakes 1` on the status line,
+  `PwCardHooks::ask_remake`, which makes the card again without a force,
+  as a remake after a force not taken does). **Pass**: `remakes 1` on the status line,
   "Loop" received elsewhere stalls for the remake and goes on with the
   same session (no withdrawal, no new SAP announcement), and the bridge
   is not stopped.
