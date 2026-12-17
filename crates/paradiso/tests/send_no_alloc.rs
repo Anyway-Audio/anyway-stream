@@ -18,11 +18,17 @@
 //!
 //! A session with a clock service is proved in `send_no_alloc_clock.rs`,
 //! which needs the `test-hooks` feature.
+//!
+//! Each group sent to, the announcements' included, has a member on this
+//! machine while the test runs: on Windows a send on loopback to a group
+//! no socket of the machine has joined fails (WSAENETUNREACH; see
+//! send_session's a_session_sends_on_loopback_to_a_heard_and_an_unheard_group).
 
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, UdpSocket};
 
 use paradiso::clock::ClockModel;
 use paradiso::net;
+use paradiso::proto::sap;
 use paradiso::send_session::{SecondaryLeg, SendConfig, SendSession, Tone};
 
 mod common;
@@ -30,6 +36,22 @@ use common::counted;
 
 #[global_allocator]
 static ALLOCATOR: common::Counting = common::Counting;
+
+/// Members on loopback of `groups` (port 5004) and of SAP's group, held
+/// for as long as the sockets are.
+fn members(groups: &[Ipv4Addr]) -> Vec<UdpSocket> {
+    let mut held = vec![
+        net::open_receiver(sap::MULTICAST, sap::PORT, Ipv4Addr::LOCALHOST, true)
+            .expect("a member of SAP's group on loopback"),
+    ];
+    for group in groups {
+        held.push(
+            net::open_receiver(*group, 5004, Ipv4Addr::LOCALHOST, true)
+                .expect("a member on loopback"),
+        );
+    }
+    held
+}
 
 #[test]
 fn sending_a_stream_allocates_nothing() {
@@ -41,6 +63,7 @@ fn sending_a_stream_allocates_nothing() {
 
     let mut config = SendConfig::new("no alloc test", 2);
     config.destination = Some(Ipv4Addr::new(239, 69, 250, 77));
+    let _members = members(&[Ipv4Addr::new(239, 69, 250, 77)]);
     let model = ClockModel::fixed(net::local_now_ns(), net::system_tai_ns());
     let mut session = match SendSession::open(Ipv4Addr::LOCALHOST, config, None, model) {
         Ok(session) => session,
@@ -91,6 +114,10 @@ fn sending_a_stream_on_two_legs_allocates_nothing() {
     });
     secondary.destination = Some(Ipv4Addr::new(239, 69, 253, 21));
     config.secondary = Some(secondary);
+    let _members = members(&[
+        Ipv4Addr::new(239, 69, 253, 20),
+        Ipv4Addr::new(239, 69, 253, 21),
+    ]);
     let model = ClockModel::fixed(net::local_now_ns(), net::system_tai_ns());
     let mut session = match SendSession::open(Ipv4Addr::LOCALHOST, config, None, model) {
         Ok(session) => session,

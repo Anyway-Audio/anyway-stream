@@ -454,13 +454,14 @@ fn a_restart_with_the_same_id_announces_a_higher_version() {
 #[test]
 fn a_stall_is_rejoined_without_a_burst() {
     let Some(interface) = interface() else { return };
-    let mut sender = SendSession::open(
-        interface,
-        config(Some(Ipv4Addr::new(239, 69, 250, 3)), 2),
-        None,
-        free_running(),
-    )
-    .expect("the sender opens");
+    let group = Ipv4Addr::new(239, 69, 250, 3);
+    // Somewhere for the packets to go: on Windows a send on loopback to a
+    // group no socket of the machine has joined fails (WSAENETUNREACH;
+    // see send_session's a_session_sends_on_loopback_to_a_heard_and_an_unheard_group),
+    // and would not be counted as sent.
+    let _member = net::open_receiver(group, 5004, interface, true).expect("a member");
+    let mut sender = SendSession::open(interface, config(Some(group), 2), None, free_running())
+        .expect("the sender opens");
     let mut tone = Tone::new(1000.0, -20.0, 48_000, 2);
     for _ in 0..20 {
         assert!(!sender.send_next(&mut tone).resynced);
