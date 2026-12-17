@@ -16,6 +16,21 @@ marked **Breaking**. From beta 1 see "What beta means" below.
   flag, default and exit code); `docs/RELEASING.md` has the release order,
   the branch and tag rules, the hardware checks and a list of steps still
   to confirm.
+### Changed
+
+- `paradiso` and the `paradiso` command: PTP version 2.1 (IEEE 1588-2019,
+  minorVersionPTP 1) is now the default. `PtpConfig::ptp_minor_version`
+  and `ClockConfig::ptp_minor_version` default to 1 (they were 0), and
+  `--ptp-minor-version` defaults to 1 for `ptp`, `receive` and `send`:
+  every PTP message sent now has 0x12 as the header's second octet. A
+  10-minute receive and a 10-minute send at 2.1 passed with nothing lost
+  on Linux and macOS. To get PTP 2.0 back, give `--ptp-minor-version 0`
+  or set `ptp_minor_version = 0`; do so for older gear that ignores or
+  drops 2.1 messages. Receiving is unchanged: 2.0 and 2.1 messages are
+  both accepted. `PtpService::start` (the older start from `PtpOptions`,
+  used by `card` and the card bridge) still writes 2.0, and `card` still
+  refuses `--ptp-minor-version 1`. `paradiso-proto` is untouched.
+
 ### Added
 
 - `fuzz/`: a `cargo fuzz` target for each parser of network input (RTP, SDP, SAP, PTP, RTSP, DNS), with a seed corpus and a CI job that runs each for 60 s. No crate's API changed.

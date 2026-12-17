@@ -62,7 +62,7 @@ static STOP: AtomicBool = AtomicBool::new(false);
 /// Set from `--no-serve` once, before any PTP service starts.
 static NO_SERVE: AtomicBool = AtomicBool::new(false);
 /// Set from `--ptp-minor-version` once, before any PTP service starts.
-static PTP_MINOR_VERSION: AtomicU8 = AtomicU8::new(0);
+static PTP_MINOR_VERSION: AtomicU8 = AtomicU8::new(1);
 /// Set from `--ptp-profile st2059-2` once, before any PTP service starts.
 static PTP_PROFILE_ST2059_2: AtomicBool = AtomicBool::new(false);
 /// Set from `--ptp-on-link-only` once, before any PTP service starts.
@@ -120,12 +120,13 @@ struct Cli {
     #[arg(long, global = true, default_value_t = 254)]
     priority1: u8,
     /// PTP minor version written in every PTP message sent (for `ptp`,
-    /// `receive` and `send`): 0 is IEEE 1588-2008, which devices of that
-    /// era expect; 1 is IEEE 1588-2019 (PTP 2.1), untested against
-    /// hardware. Messages of either are accepted whatever this is
-    #[arg(long, global = true, default_value_t = 0, value_name = "0|1",
+    /// `receive` and `send`): 1 (the default) is IEEE 1588-2019, PTP 2.1;
+    /// 0 is IEEE 1588-2008, PTP 2.0, for older gear that refuses 2.1.
+    /// Messages of either are accepted whatever this is. `card` writes
+    /// 2.0 and refuses 1
+    #[arg(long, global = true, value_name = "0|1",
           value_parser = clap::value_parser!(u8).range(0..=1))]
-    ptp_minor_version: u8,
+    ptp_minor_version: Option<u8>,
     /// PTP profile to follow by (for `ptp`, `receive` and `send`). With
     /// st2059-2 this machine only follows: --grandmaster is refused
     #[arg(long, global = true, value_enum, default_value_t = ProfileArg::Aes67)]
@@ -433,7 +434,7 @@ fn run(cli: Cli) -> Result<()> {
                 .into(),
         );
     }
-    if cli.ptp_minor_version != 0 && matches!(cli.command, Command::Card { .. }) {
+    if cli.ptp_minor_version == Some(1) && matches!(cli.command, Command::Card { .. }) {
         return Err(
             "--ptp-minor-version is for `ptp`, `receive` and `send`. `card` does not \
                     take it: its PTP is started by its own session, which writes \
@@ -442,7 +443,7 @@ fn run(cli: Cli) -> Result<()> {
         );
     }
     NO_SERVE.store(cli.no_serve, Ordering::Relaxed);
-    PTP_MINOR_VERSION.store(cli.ptp_minor_version, Ordering::Relaxed);
+    PTP_MINOR_VERSION.store(cli.ptp_minor_version.unwrap_or(1), Ordering::Relaxed);
     PTP_PROFILE_ST2059_2.store(profile == PtpProfile::St2059_2, Ordering::Relaxed);
     PTP_ON_LINK_ONLY.store(cli.ptp_on_link_only, Ordering::Relaxed);
     let lookup = match (cli.dns_domain, cli.dns_server) {
@@ -3515,20 +3516,21 @@ mod tests {
     }
 
     #[test]
-    fn the_ptp_minor_version_is_0_unless_asked() {
+    fn the_ptp_minor_version_is_1_unless_asked() {
         let parsed = |args: &[&str]| {
-            Cli::try_parse_from([&["paradiso"], args].concat()).map(|cli| cli.ptp_minor_version)
+            Cli::try_parse_from([&["paradiso"], args].concat())
+                .map(|cli| cli.ptp_minor_version.unwrap_or(1))
         };
-        assert_eq!(parsed(&["ptp"]).unwrap(), 0);
-        assert_eq!(parsed(&["ptp", "--ptp-minor-version", "1"]).unwrap(), 1);
+        assert_eq!(parsed(&["ptp"]).unwrap(), 1);
+        assert_eq!(parsed(&["ptp", "--ptp-minor-version", "0"]).unwrap(), 0);
         assert_eq!(
-            parsed(&["--ptp-minor-version", "1", "receive", "x"]).unwrap(),
-            1
+            parsed(&["--ptp-minor-version", "0", "receive", "x"]).unwrap(),
+            0
         );
         assert!(parsed(&["ptp", "--ptp-minor-version", "2"]).is_err());
         let options = PtpOptions::follow(0);
-        assert_eq!(ptp_config(options, false, 0).ptp_minor_version, 0);
-        assert_eq!(ptp_config(options, true, 1).ptp_minor_version, 1);
+        assert_eq!(ptp_config(options, false, 1).ptp_minor_version, 1);
+        assert_eq!(ptp_config(options, true, 0).ptp_minor_version, 0);
     }
 
     #[test]
