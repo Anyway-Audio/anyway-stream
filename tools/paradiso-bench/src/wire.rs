@@ -1305,6 +1305,24 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_ptp_state_without_the_receiver_figures_is_refused() {
+        let line = Reply::PtpState(PtpFigures::example()).to_line();
+        assert!(Reply::parse(line.as_bytes()).is_ok(), "{line}");
+        let old: Vec<&str> = line
+            .split(' ')
+            .filter(|field| !field.starts_with("rx") && !field.starts_with("sync_count="))
+            .collect();
+        let old = old.join(" ");
+        assert!(Reply::parse(old.as_bytes()).is_err(), "{old}");
+    }
+
+    #[test]
+    fn a_peer_of_version_4_is_refused_by_name() {
+        let error = Request::parse(b"HELLO version=4 os=x crate=x link=wired serve=0").unwrap_err();
+        assert_eq!(error, WireError::Version(4));
+    }
+
+    #[test]
     fn another_version_is_named_as_such() {
         let error = Request::parse(b"HELLO version=1 os=x crate=x link=wired serve=0").unwrap_err();
         assert_eq!(error, WireError::Version(1));

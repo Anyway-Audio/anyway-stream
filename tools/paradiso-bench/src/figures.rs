@@ -151,14 +151,37 @@ pub struct PtpFigures {
     pub kernel_stamps: bool,
     /// The clock could not be started: why.
     pub error: Option<String>,
+    // Adding a key here, in `fields` and in `read` changes the wire:
+    // bump `wire::PROTOCOL_VERSION` with it.
     /// What the library's receiving threads did with what came in
     /// (`PtpService::receive_counts`): datagrams read before any check.
+    /// At rest it is the sum of `rx_off_link`, `rx_stale`, `rx_malformed`,
+    /// `rx_other_domain`, `rx_not_for_us` and `rx_accepted` (a live
+    /// snapshot may be ahead by the messages in flight).
     pub rx_received: u64,
+    /// Passed the checks made by the receiving threads.
+    pub rx_accepted: u64,
+    /// Accepted Syncs, Follow_Ups and Delay_Resps from other clocks.
+    pub rx_syncs: u64,
+    pub rx_follow_ups: u64,
+    pub rx_delay_resps: u64,
+    /// Announces carrying this clock's own identity (not in `rx_announces`).
+    pub rx_own_announces: u64,
+    /// The interface index the last message came in on, and the one
+    /// expected (from the interface's address).
+    pub arrival_ifindex: Option<u32>,
+    pub expected_ifindex: Option<u32>,
+    /// The follower's view: Syncs measured, its lock state in words, and
+    /// whether it holds a master and that master's Announce.
+    pub sync_count: u64,
+    pub lock_state: String,
+    pub has_master: bool,
+    pub has_announce: bool,
     /// Discarded for coming in on another interface, or off the link.
     pub rx_off_link: u64,
     /// Heard with the arrival-interface check unmade (interface not found).
     pub rx_unchecked: u64,
-    /// Discarded unread after a sleep.
+    /// Read, then set aside unhandled during a sleep.
     pub rx_stale: u64,
     /// Not readable as PTP.
     pub rx_malformed: u64,
@@ -166,7 +189,7 @@ pub struct PtpFigures {
     pub rx_other_domain: u64,
     /// Not for this kind of clock.
     pub rx_not_for_us: u64,
-    /// Announces that passed those checks.
+    /// Announces of other clocks that passed those checks.
     pub rx_announces: u64,
     /// The last refusal's reason, in words, when there was one.
     pub last_refusal: Option<String>,
@@ -202,12 +225,26 @@ impl PtpFigures {
     /// One line of what the library's receivers did with what came in.
     pub fn rx_summary(&self) -> String {
         format!(
-            "{} received, {} discarded off-link, {} unchecked, other discards: {}, {} announces heard, last refusal: {}",
+            "{} received ({} accepted), {} discarded off-link, {} unchecked, other discards: {}, \
+             {} announces heard ({} own), {} syncs, {} follow-ups, {} delay responses; last \
+             arrival on interface {}, expected {}; follower {} with {} syncs measured, master {}, \
+             announce {}; last refusal: {}",
             self.rx_received,
+            self.rx_accepted,
             self.rx_off_link,
             self.rx_unchecked,
             self.rx_other_by_reason(),
             self.rx_announces,
+            self.rx_own_announces,
+            self.rx_syncs,
+            self.rx_follow_ups,
+            self.rx_delay_resps,
+            self.arrival_ifindex.map_or("?".into(), |i| i.to_string()),
+            self.expected_ifindex.map_or("?".into(), |i| i.to_string()),
+            self.lock_state,
+            self.sync_count,
+            if self.has_master { "held" } else { "none" },
+            if self.has_announce { "held" } else { "none" },
             self.last_refusal.as_deref().unwrap_or("none")
         )
     }
@@ -248,6 +285,17 @@ impl PtpFigures {
             ("rx_domain", self.rx_other_domain.to_string()),
             ("rx_not_for_us", self.rx_not_for_us.to_string()),
             ("rx_announces", self.rx_announces.to_string()),
+            ("rx_accepted", self.rx_accepted.to_string()),
+            ("rx_syncs", self.rx_syncs.to_string()),
+            ("rx_follow_ups", self.rx_follow_ups.to_string()),
+            ("rx_delay_resps", self.rx_delay_resps.to_string()),
+            ("rx_own_announces", self.rx_own_announces.to_string()),
+            ("arrival_ifindex", wire::opt(self.arrival_ifindex)),
+            ("expected_ifindex", wire::opt(self.expected_ifindex)),
+            ("sync_count", self.sync_count.to_string()),
+            ("lock_state", wire::encode_text(&self.lock_state)),
+            ("has_master", (self.has_master as u8).to_string()),
+            ("has_announce", (self.has_announce as u8).to_string()),
             (
                 "last_refusal",
                 self.last_refusal
@@ -295,6 +343,17 @@ impl PtpFigures {
         figures.rx_other_domain = f.u64("rx_domain")?;
         figures.rx_not_for_us = f.u64("rx_not_for_us")?;
         figures.rx_announces = f.u64("rx_announces")?;
+        figures.rx_accepted = f.u64("rx_accepted")?;
+        figures.rx_syncs = f.u64("rx_syncs")?;
+        figures.rx_follow_ups = f.u64("rx_follow_ups")?;
+        figures.rx_delay_resps = f.u64("rx_delay_resps")?;
+        figures.rx_own_announces = f.u64("rx_own_announces")?;
+        figures.arrival_ifindex = f.opt_u32("arrival_ifindex")?;
+        figures.expected_ifindex = f.opt_u32("expected_ifindex")?;
+        figures.sync_count = f.u64("sync_count")?;
+        figures.lock_state = f.text("lock_state")?;
+        figures.has_master = f.flag("has_master")?;
+        figures.has_announce = f.flag("has_announce")?;
         figures.last_refusal = text_or_none(f, "last_refusal")?;
         Ok(figures)
     }
@@ -321,6 +380,17 @@ impl PtpFigures {
             rx_other_domain: 4,
             rx_not_for_us: 5,
             rx_announces: 9,
+            rx_accepted: 100,
+            rx_syncs: 50,
+            rx_follow_ups: 40,
+            rx_delay_resps: 8,
+            rx_own_announces: 2,
+            arrival_ifindex: Some(7),
+            expected_ifindex: Some(12),
+            sync_count: 33,
+            lock_state: "locking".into(),
+            has_master: true,
+            has_announce: true,
             last_refusal: Some("came in on another interface".into()),
         }
     }

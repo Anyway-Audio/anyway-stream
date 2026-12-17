@@ -420,6 +420,17 @@ struct Shared {
     other_domain: AtomicU64,
     not_for_us: AtomicU64,
     announces: AtomicU64,
+    accepted: AtomicU64,
+    stale_read: AtomicU64,
+    own_announces: AtomicU64,
+    syncs: AtomicU64,
+    follow_ups: AtomicU64,
+    delay_resps: AtomicU64,
+    /// This clock's own identity, as a word (0 when not set).
+    own_clock: AtomicU64,
+    /// The index of the interface the last message came in on, 0 for none
+    /// said.
+    last_arrival_index: AtomicU32,
     /// [`Refusal`] of the last message refused, as its code; 0 for none.
     last_refusal: AtomicU8,
     /// The interface's index as found at start, 0 when not found.
@@ -490,14 +501,24 @@ impl Refusal {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ReceiveCounts {
-    /// Datagrams read on the two PTP ports, before any check.
+    /// Datagrams read on the two PTP ports, before any check. Each is
+    /// counted once more in exactly one of `off_link_discarded`,
+    /// `stale_read`, `malformed`, `other_domain`, `not_for_us` and
+    /// `accepted`; so at rest `received` is their sum. A snapshot taken
+    /// while messages come in may show `received` ahead of the sum by the
+    /// messages in flight (at most one per receiving thread).
     pub received: u64,
+    /// Passed every check made here and was handed to the clock.
+    pub accepted: u64,
+    /// Read, then refused unhandled because a sleep was in progress (see
+    /// `stale_discarded`, which also counts what was drained unread).
+    pub stale_read: u64,
     /// As [`ClockStatus::off_link_discarded`].
     pub off_link_discarded: u64,
     /// As [`ClockStatus::arrivals_unchecked`].
     pub arrivals_unchecked: u64,
-    /// As [`ClockStatus::stale_discarded`] (also counts those refused
-    /// after a sleep).
+    /// As [`ClockStatus::stale_discarded`]: counts what was drained unread
+    /// after a sleep too, which is not in `received`.
     pub stale_discarded: u64,
     /// Heard, but not a message this library can read.
     pub malformed: u64,
@@ -505,9 +526,23 @@ pub struct ReceiveCounts {
     pub other_domain: u64,
     /// Heard, but not for this kind of clock ([`Refusal::NotForUs`]).
     pub not_for_us: u64,
-    /// Announce messages heard that passed those checks (before the clock
-    /// decides whether to follow the sender).
+    /// Announce messages from another clock that passed those checks
+    /// (before the clock decides whether to follow the sender).
     pub announces_heard: u64,
+    /// Announces carrying this clock's own identity (heard back from its
+    /// own sending, as multicast loopback is on); not in `announces_heard`.
+    pub own_announces: u64,
+    /// Accepted Syncs, Follow_Ups and Delay_Resps of other clocks (an
+    /// Announce without Syncs says the event port hears nothing).
+    pub syncs_heard: u64,
+    pub follow_ups_heard: u64,
+    pub delay_resps_heard: u64,
+    /// The interface index the last message came in on, where the system
+    /// said it, and the one the service expects (found from its address;
+    /// looked up again when the interface comes back). They differ when
+    /// the arrival check refuses.
+    pub last_arrival_index: Option<u32>,
+    pub expected_index: Option<u32>,
     /// The reason for the last refusal of any kind above; `None` if none.
     pub last_refusal: Option<Refusal>,
 }
@@ -517,25 +552,37 @@ impl Shared {
         self.last_refusal.store(why.code(), Ordering::Relaxed);
     }
 
-    /// Counts what a message heard is, by the checks the clock makes first.
+    /// Counts a message heard and not set aside, by the checks the clock
+    /// makes first: either one refusal or `accepted`, once. Atomics only.
     fn classify(&self, message: &[u8]) {
-        match ptp::parse(message) {
+        let (header, parsed) = match ptp::parse(message) {
             Err(_) => {
                 self.malformed.fetch_add(1, Ordering::Relaxed);
                 self.refuse(Refusal::Malformed);
+                return;
             }
-            Ok((header, _)) if header.domain != self.domain => {
-                self.other_domain.fetch_add(1, Ordering::Relaxed);
-                self.refuse(Refusal::OtherDomain);
-            }
-            Ok((header, _)) if crate::follower::not_for_us(message, &header) => {
-                self.not_for_us.fetch_add(1, Ordering::Relaxed);
-                self.refuse(Refusal::NotForUs);
-            }
-            Ok((_, ptp::Message::Announce(_))) => {
-                self.announces.fetch_add(1, Ordering::Relaxed);
-            }
-            Ok(_) => {}
+            Ok((header, parsed)) => (header, parsed),
+        };
+        if header.domain != self.domain {
+            self.other_domain.fetch_add(1, Ordering::Relaxed);
+            self.refuse(Refusal::OtherDomain);
+        } else if crate::follower::not_for_us(message, &header) {
+            self.not_for_us.fetch_add(1, Ordering::Relaxed);
+            self.refuse(Refusal::NotForUs);
+        } else {
+            self.accepted.fetch_add(1, Ordering::Relaxed);
+            let own = u64::from_be_bytes(header.source.clock.0);
+            let ours = own != 0 && own == self.own_clock.load(Ordering::Relaxed);
+            let counter = match parsed {
+                ptp::Message::Announce(_) if ours => &self.own_announces,
+                ptp::Message::Announce(_) => &self.announces,
+                _ if ours => return,
+                ptp::Message::Sync { .. } => &self.syncs,
+                ptp::Message::FollowUp { .. } => &self.follow_ups,
+                ptp::Message::DelayResp { .. } => &self.delay_resps,
+                _ => return,
+            };
+            counter.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -712,6 +759,14 @@ impl Shared {
             other_domain: AtomicU64::new(0),
             not_for_us: AtomicU64::new(0),
             announces: AtomicU64::new(0),
+            accepted: AtomicU64::new(0),
+            stale_read: AtomicU64::new(0),
+            own_announces: AtomicU64::new(0),
+            syncs: AtomicU64::new(0),
+            follow_ups: AtomicU64::new(0),
+            delay_resps: AtomicU64::new(0),
+            own_clock: AtomicU64::new(0),
+            last_arrival_index: AtomicU32::new(0),
             last_refusal: AtomicU8::new(0),
             interface_index: AtomicU32::new(0),
         }
@@ -1358,6 +1413,10 @@ impl PtpService {
         clock
             .interface_index
             .store(arrivals.index.unwrap_or(0), Ordering::Relaxed);
+        clock.own_clock.store(
+            u64::from_be_bytes(config.identity.clock.0),
+            Ordering::Relaxed,
+        );
         let stop = Arc::new(AtomicBool::new(false));
         let sockets = Arc::new(Sockets {
             event: event.try_clone()?,
@@ -1591,8 +1650,19 @@ impl PtpService {
     /// clock's lock.
     pub fn receive_counts(&self) -> ReceiveCounts {
         let c = &self.clock;
-        ReceiveCounts {
-            received: c.received.load(Ordering::Relaxed),
+        let l = |a: &AtomicU64| a.load(Ordering::Relaxed);
+        let index = |i: u32| Some(i).filter(|i| *i != 0);
+        // `received` last: it is counted before what becomes of a message.
+        let mut counts = ReceiveCounts {
+            received: 0,
+            accepted: l(&c.accepted),
+            stale_read: l(&c.stale_read),
+            own_announces: l(&c.own_announces),
+            syncs_heard: l(&c.syncs),
+            follow_ups_heard: l(&c.follow_ups),
+            delay_resps_heard: l(&c.delay_resps),
+            last_arrival_index: index(c.last_arrival_index.load(Ordering::Relaxed)),
+            expected_index: index(c.interface_index.load(Ordering::Relaxed)),
             off_link_discarded: c.off_link.load(Ordering::Relaxed),
             arrivals_unchecked: c.unchecked.load(Ordering::Relaxed),
             stale_discarded: c.discarded.load(Ordering::Relaxed),
@@ -1601,7 +1671,9 @@ impl PtpService {
             not_for_us: c.not_for_us.load(Ordering::Relaxed),
             announces_heard: c.announces.load(Ordering::Relaxed),
             last_refusal: Refusal::from_code(c.last_refusal.load(Ordering::Relaxed)),
-        }
+        };
+        counts.received = l(&c.received);
+        counts
     }
 
     /// The index of the interface the service runs on, as found from its
@@ -1753,6 +1825,12 @@ fn spawn_receiver(
                     Ok((received, addressing, on)) => {
                         clock.received.fetch_add(1, Ordering::Relaxed);
                         let heard = arrivals.hear(addressing, on, local_now_ns());
+                        clock
+                            .last_arrival_index
+                            .store(on.unwrap_or(0), Ordering::Relaxed);
+                        clock
+                            .interface_index
+                            .store(arrivals.index.unwrap_or(0), Ordering::Relaxed);
                         Ok((received, addressing, heard))
                     }
                     Err(error) => Err(error),
@@ -1771,7 +1849,6 @@ fn spawn_receiver(
                             clock.unchecked.fetch_add(1, Ordering::Relaxed);
                         }
                         let message = &buf[..received.length];
-                        clock.classify(message);
                         match clock.with_message(port, |clock| {
                             clock.handle_message_from(
                                 message,
@@ -1780,10 +1857,12 @@ fn spawn_receiver(
                             )
                         }) {
                             Some(replies) => {
+                                clock.classify(message);
                                 sockets.send(&clock, replies, reply_to(message, addressing))
                             }
                             None => {
                                 clock.discarded.fetch_add(1, Ordering::Relaxed);
+                                clock.stale_read.fetch_add(1, Ordering::Relaxed);
                                 clock.refuse(Refusal::Stale);
                             }
                         }
@@ -2389,7 +2468,124 @@ mod tests {
             (counts.malformed, counts.other_domain, counts.not_for_us),
             (1, 1, 1)
         );
-        assert_eq!(counts.announces_heard, 0);
+        assert_eq!((counts.accepted, counts.announces_heard), (0, 0));
+        for code in 1..=6 {
+            let why = Refusal::from_code(code).unwrap();
+            assert_eq!(why.code(), code);
+        }
+    }
+
+    /// Datagrams sent to a real service's sockets on loopback, through its
+    /// receiving threads: each is counted once, in one place, and the
+    /// types and own Announces are told apart.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn every_datagram_is_counted_once_through_the_real_receive_path() {
+        let network = TestNetwork {
+            group: Ipv4Addr::new(239, 255, 80, 11),
+            event_port: 41996,
+            general_port: 41997,
+            link: Some(LinkKind::Wired),
+        };
+        let service =
+            PtpService::start_for_test(Ipv4Addr::LOCALHOST, PtpConfig::follow(0), network)
+                .expect("starts on loopback");
+        let own = service.status().identity;
+        let header = |kind: u8, domain: u8, source: ClockIdentity| ptp::Header {
+            message_type: kind,
+            domain,
+            flags: 0,
+            correction: 0,
+            source: PortIdentity {
+                clock: source,
+                port: 1,
+            },
+            sequence_id: 1,
+            log_interval: 0,
+        };
+        let announce = |source: ClockIdentity| {
+            let body = ptp::Message::Announce(ptp::Announce {
+                origin_ns: 0,
+                utc_offset: 37,
+                priority1: 128,
+                clock_class: 6,
+                clock_accuracy: 0x21,
+                variance: 0x4e5d,
+                priority2: 128,
+                grandmaster: source,
+                steps_removed: 0,
+                time_source: 0x20,
+            });
+            ptp::write(&header(ptp::ANNOUNCE, 0, source), &body).unwrap()
+        };
+        let other = ClockIdentity([7; 8]);
+        let sync = ptp::write(
+            &header(ptp::SYNC, 0, other),
+            &ptp::Message::Sync { origin_ns: 0 },
+        )
+        .unwrap();
+        let other_domain = ptp::write(
+            &header(ptp::DELAY_REQ, 9, other),
+            &ptp::Message::DelayReq { origin_ns: 0 },
+        )
+        .unwrap();
+        let mut not_for_us = announce(other);
+        not_for_us[0] |= 0x10;
+        let sender = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let event = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 41996);
+        let general = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 41997);
+        sender.send_to(&sync, event).unwrap();
+        sender.send_to(&other_domain, event).unwrap();
+        sender.send_to(&[1, 2, 3], event).unwrap();
+        sender.send_to(&announce(other), general).unwrap();
+        sender.send_to(&announce(own), general).unwrap();
+        sender.send_to(&not_for_us, general).unwrap();
+        let sent = 6;
+        let began = std::time::Instant::now();
+        while service.receive_counts().received < sent && began.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // Let anything still in flight land, then read.
+        std::thread::sleep(Duration::from_millis(300));
+        let counts = service.receive_counts();
+        // The service may also hear its own Delay_Req sent back (accepted).
+        assert!(counts.received >= sent, "{counts:?}");
+        assert_eq!(
+            counts.received,
+            counts.off_link_discarded
+                + counts.stale_read
+                + counts.malformed
+                + counts.other_domain
+                + counts.not_for_us
+                + counts.accepted,
+            "{counts:?}"
+        );
+        assert_eq!(
+            (
+                counts.malformed,
+                counts.other_domain,
+                counts.not_for_us,
+                counts.off_link_discarded,
+                counts.stale_read
+            ),
+            (1, 1, 1, 0, 0),
+            "{counts:?}"
+        );
+        assert!(counts.accepted >= 3, "{counts:?}");
+        assert_eq!(
+            (
+                counts.announces_heard,
+                counts.own_announces,
+                counts.syncs_heard
+            ),
+            (1, 1, 1),
+            "{counts:?}"
+        );
+        assert_eq!(
+            counts.last_arrival_index, counts.expected_index,
+            "{counts:?}"
+        );
+        assert!(counts.expected_index.is_some());
     }
 
     #[test]

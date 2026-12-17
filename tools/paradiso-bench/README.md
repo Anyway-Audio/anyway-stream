@@ -103,6 +103,19 @@ identity, domain, path delay (us), jitter (us), drift (ppm), time to lock
 (s, measured to about 0.1 s from the clock's start: the runner polls), and
 whether arrivals are stamped by the kernel.
 
+Also for each side, from the library's receiving threads, so that "nothing
+arrived" can be told from "arrived and was refused": messages received (at
+rest, the sum of those discarded off-link by the arrival-interface check,
+set aside during a sleep, unreadable, for another domain, not for this kind
+of clock, and accepted); accepted Announces of other clocks, Syncs,
+Follow_Ups and Delay_Resps; own Announces heard back; the interface index
+of the last arrival beside the one expected; the follower's lock state,
+Syncs measured, and whether it holds a master and its Announce; and the
+last refusal's reason. The listener logs a line when its PTP starts (address,
+interface index and name, bind and join) and prints its own figures at the
+session's end. The wire protocol is version 5: run the same build on both
+machines.
+
 **Agreement.** After both lock and a 2 s settle, A stamps its PTP time
 `t1` and sends it, B answers with its PTP time `t2`, A stamps `t3` when
 the answer is back; 20 exchanges, 50 ms apart. From the one with the
