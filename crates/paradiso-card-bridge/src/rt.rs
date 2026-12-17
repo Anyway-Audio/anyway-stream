@@ -1587,6 +1587,10 @@ impl Session for HostReceive {
         self.session.stats()
     }
 
+    fn late_kept(&self) -> u64 {
+        self.session.counts().late
+    }
+
     fn last_packet_ns(&self) -> Option<i64> {
         self.session.last_packet_ns()
     }

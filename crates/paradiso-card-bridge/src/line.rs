@@ -567,6 +567,11 @@ pub(crate) fn assemble_inputs(
             .media
             .timestamp(media_first)
             .wrapping_sub(feed.delay_frames.max(least_delay));
+        // Said before the frames are read, as a playout says it: a packet
+        // stored behind this, its frames already gone to the card as
+        // silence, is then counted late (`ReceiveCounts::late`) instead of
+        // being kept without a word.
+        feed.reader.mark_played(start.wrapping_add(frames as u32));
         let mut done = 0;
         while done < frames {
             let n = piece.min(frames - done);
@@ -1413,5 +1418,77 @@ mod tests {
         let mut small = OutputHistory::new(2);
         small.push(0, 4, &outputs(0, 10, 4));
         assert_eq!(small.take(0, 10, 0, 2, &mut out[..20]), 0);
+    }
+
+    /// A feed read as the engine reads it (each 1 ms pass writes the card
+    /// up to its input lead ahead, a feed's frames taken its delay behind
+    /// the card's), against packets that arrive a packet after their first
+    /// frame plus `late` frames (the sender's wake, the trip, the two
+    /// clocks' difference). Gives the card frames written as silence, and
+    /// whether every read said how far it had read (so a packet stored
+    /// after it is counted late). Media and card frames are one here.
+    fn feed_read_by_passes(rate: u32, input_lead: u32, late: u64) -> (Vec<u64>, bool) {
+        let format = crate::rules::CardFormat::new(rate, 1000).unwrap();
+        let packet = u64::from(format.packet_frames());
+        let least = crate::rt::least_delay(input_lead, format);
+        // The default delay: 10 ms.
+        let delay = format.frames_in_ms(10.0);
+        let (mut writer, reader) = ring(2, 8192);
+        let media = MediaClock {
+            sample_rate: rate,
+            offset: 0,
+        };
+        let mut feeds = [InputFeed::span(0, 2, reader, media, delay)];
+        let line = locked(0);
+        let mut block = vec![0.0f32; 960 * 2];
+        let mut scratch = vec![0.0f32; 960 * 2];
+        let pass = f64::from(rate) / 1000.0;
+        let mut arrived = 0u64;
+        let mut next_in: Option<u64> = None;
+        let mut silent = Vec::new();
+        let mut marked = true;
+        for k in 0..1000 {
+            // An odd phase, so the passes fall all over the packets.
+            let now = 20_000.0 + 0.37 * pass + k as f64 * pass;
+            // Every packet arrived by now, in order.
+            while (arrived + 1) * packet + late <= now as u64 {
+                let from = arrived * packet;
+                let samples: Vec<f32> = (from..from + packet)
+                    .flat_map(|ts| [value(0, ts as u32, 0), value(0, ts as u32, 1)])
+                    .collect();
+                writer.put(from as u32, &samples);
+                arrived += 1;
+            }
+            let present = now as u64;
+            let to = present + u64::from(input_lead);
+            let from = next_in.unwrap_or(to);
+            if from < to {
+                let n = (to - from) as usize;
+                let out = &mut block[..n * 2];
+                assemble_inputs(&line, &mut feeds, 2, from, n, out, &mut scratch, least);
+                for (i, frame) in out.as_chunks::<2>().0.iter().enumerate() {
+                    if frame[0] == 0.0 {
+                        silent.push(from + i as u64);
+                    }
+                }
+                let read_to = (to - u64::from(delay.max(least))) as u32;
+                marked &= writer.played() == Some(read_to);
+            }
+            next_in = Some(to);
+        }
+        (silent, marked)
+    }
+
+    /// The bridge reads a feed's ring itself, not through a playout, so it
+    /// says itself how far it has read: a packet stored behind that, whose
+    /// frames went to the card as silence, is then counted late
+    /// (`ReceiveCounts::late`) rather than kept without a word, which is
+    /// how the bench's silent frames went unseen.
+    #[test]
+    fn each_read_of_a_feed_says_how_far_it_has_read() {
+        for rate in [44_100, 48_000] {
+            let (_, marked) = feed_read_by_passes(rate, 336, 0);
+            assert!(marked, "{rate} Hz: a read did not say how far it read");
+        }
     }
 }

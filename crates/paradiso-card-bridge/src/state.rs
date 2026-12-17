@@ -367,7 +367,9 @@ pub enum FeedState {
         packets: u64,
         /// Packets lost in all.
         lost: u64,
-        /// Packets that came too late to be played, in all.
+        /// Packets that came too late to be played, in all: too old to be
+        /// kept, or kept but after the card had taken some of their frames
+        /// (which it took as silence).
         late: u64,
         /// The loudest sample put on the card since the state was last
         /// taken, measured before the guard that clamps what reaches the

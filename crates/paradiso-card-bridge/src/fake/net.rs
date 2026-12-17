@@ -277,6 +277,9 @@ impl Session for FakeSession {
     fn stats(&self) -> ReceiverStats {
         ReceiverStats::default()
     }
+    fn late_kept(&self) -> u64 {
+        0
+    }
     fn last_packet_ns(&self) -> Option<i64> {
         Some(local_now_ns())
     }

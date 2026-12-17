@@ -1567,7 +1567,9 @@ where
                     FeedState::Receiving {
                         packets: stats.packets,
                         lost: stats.lost,
-                        late: stats.too_late,
+                        // Too old to store, and stored after the card had
+                        // taken their frames (as silence).
+                        late: stats.too_late + running.session.late_kept(),
                         peak,
                         interface_away: running.interface_away,
                     }

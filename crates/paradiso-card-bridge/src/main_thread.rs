@@ -119,6 +119,9 @@ pub(crate) trait Session {
     /// Whether it is timed by the PTP service (else by its own packets).
     fn timing_is_ptp(&self) -> bool;
     fn stats(&self) -> ReceiverStats;
+    /// Packets kept but stored after their frames had been read (as
+    /// silence): `ReceiveCounts::late`.
+    fn late_kept(&self) -> u64;
     /// When its latest packet came (local nanoseconds), if one has.
     fn last_packet_ns(&self) -> Option<i64>;
     /// Its receiving thread has ended.
@@ -1963,6 +1966,9 @@ mod tests {
         }
         fn stats(&self) -> ReceiverStats {
             ReceiverStats::default()
+        }
+        fn late_kept(&self) -> u64 {
+            0
         }
         fn last_packet_ns(&self) -> Option<i64> {
             self.state.borrow().last_packet_ns

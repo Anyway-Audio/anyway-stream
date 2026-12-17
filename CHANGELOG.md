@@ -57,6 +57,16 @@ test-support constructor `Silence::rate` takes it.
   opened) when either is not nought: on `receive` in the card's part, and
   on `paradiso card` in the card's part.
 
+### Fixed: a card bridge's late receives went uncounted
+
+- The card bridge reads each received stream's buffer itself, and never
+  said how far it had read. A packet that arrived after the bridge had
+  already given its frames to the card (as silence) was stored without a
+  word, so a feed's `late` count stayed at 0 while the card heard short
+  runs of silence. Each read now marks what it has read, and
+  `FeedState::Receiving`'s `late` counts those packets as well as the ones
+  too old to store.
+
 ### Fixed: the PTP domain a received stream names
 
 - **The library timed a stream naming PTP in another domain by its PTP
