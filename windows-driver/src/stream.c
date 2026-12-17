@@ -428,10 +428,12 @@ ParadisoEvtStreamGetHwLatency(_In_ ACXSTREAM Stream, _Out_ ULONG *FifoSize, _Out
     // keep written beyond the position (KSRTAUDIO_HWLATENCY: "the device
     // reads data from memory and holds the data in the FIFO"). The timer
     // reads at the position itself, so this is slack against a late audio
-    // engine: without it, gate 2 saw a timer-driven render stream read up
-    // to 45 frames the engine had not written yet (stale data, a frame
-    // shift) twice in 2 minutes. The delay is one timer tick, the time a
-    // frame can wait before the timer moves the position past it. In 100 ns.
+    // engine: without it, gate 2 saw a timer-driven render stream read
+    // frames the engine had not written yet (stale data, a frame shift).
+    // A timer-driven buffer is made larger to match (see
+    // ParadisoEvtStreamAllocateRtPackets). The delay is one timer tick, the
+    // time a frame can wait before the timer moves the position past it.
+    // In 100 ns.
     *FifoSize = context->BlockAlign * PARADISO_FIFO_FRAMES;
     *Delay = PARADISO_TICK_MS * 10000u;
     return STATUS_SUCCESS;
@@ -458,8 +460,9 @@ ParadisoFreePacketMemory(_In_opt_ PACX_RTPACKET Packets, _In_opt_ PMDL Mdl, _In_
 // packet 1 starts there, so the two are contiguous, and the second
 // ACX_RTPACKET carries no memory of its own (WdfMemoryDescriptorTypeInvalid)
 // with its offset just after packet 0 (EVT_ACX_STREAM_ALLOCATE_RTPACKETS
-// page). PacketCount = 1 (timer driven): one page-aligned, page-sized
-// buffer at offset 0, which ACX maps twice back to back (ACX streaming page);
+// page). PacketCount = 1 (timer driven): one page-aligned buffer of
+// PARADISO_TIMER_BUFFER_FACTOR times the size asked, in whole pages,
+// at offset 0, which ACX maps twice back to back (ACX streaming page);
 // the packet is the whole buffer.
 //
 // The memory is POOL_FLAG_NON_PAGED (no-execute) and zeroed by ExAllocatePool2,
@@ -494,8 +497,13 @@ ParadisoEvtStreamAllocateRtPackets(_In_ ACXSTREAM Stream,
 
     halfBytes = (ULONG)ROUND_TO_PAGES(PacketSize); // cannot overflow: PacketSize is capped
     if (PacketCount == 1) {
-        bufferBytes = halfBytes;
-        packetBytes = halfBytes;
+        // PARADISO_TIMER_BUFFER_FACTOR times the size asked, page rounded:
+        // the engine keeps the reported FIFO written ahead of the position
+        // and the timer can read up to a late tick behind it, so the
+        // cyclic buffer needs room for both (gate 2: with the size asked,
+        // 2,560 frames, and a 960-frame FIFO the engine lapped the reader).
+        bufferBytes = (ULONG)ROUND_TO_PAGES((ULONGLONG)PacketSize * PARADISO_TIMER_BUFFER_FACTOR);
+        packetBytes = bufferBytes;
         firstOffset = 0;
         // The buffer is used as one cyclic packet, so it must hold whole
         // frames: true when the frame size divides a page (any power-of-two

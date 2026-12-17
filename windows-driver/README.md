@@ -72,6 +72,11 @@ linked into the driver).
   timer. Each tick steps the clock and moves the stream position to "card
   frame now − card frame at which this run started". A late tick adds
   latency, never rate error.
+- **FIFO.** Each stream reports a 960-frame FIFO (`EvtAcxStreamGetHwLatency`)
+  and a timer-driven stream gets a cyclic buffer twice the size asked: the
+  audio engine then keeps that much written ahead of the position, which is
+  slack against a late engine, and the bigger buffer keeps it from lapping
+  a reader whose tick is late ("Unverified", item 11).
 - **Copy loop.** The frames a tick moves over are copied between the packet
   buffer and the region by the Rust core, at their card frame (start frame
   + position), in the stream's format and channel count: render into the
@@ -421,6 +426,70 @@ fails, it does not pass.
 
 To turn Verifier off afterwards: `verifier /reset` and restart.
 
+## Stage 2: the owner and the gate tools
+
+Two programs in `tools/` (Rust, in the workspace; `build-ewdk.cmd` in each
+builds it inside the EWDK with the C runtime linked statically):
+
+- `paradiso-card-win` (run elevated, or as SYSTEM): `status` prints QUERY;
+  `loop [--delay N]` copies the output ring into the input ring N frames
+  later (default 2400), attaching again whenever the card ends the
+  attachment; `steer --ppm 100,-100,1000,-1000 --hold S --settle S` loops
+  while steering the card clock through the ratios, logging every zero
+  timestamp the card publishes (`zero ... ppm`) and every target change;
+  `fuzz --seconds N` is the hostile owner (random writes over the whole
+  attached region, ended by cancel, DETACH, freeing the pages under the
+  driver, or closing the handle; and malformed, repeated and cancelled
+  I/O controls on other handles), which fails if any malformed request
+  succeeds or the card stops answering.
+- `paradiso-wincapture --mode roundtrip` (in an interactive session) plays
+  a pattern whose every sample is exact in float32 and in 24-bit PCM to
+  the render endpoint and checks every captured frame against it: once the
+  pattern has come back intact for 4,800 frames in a row, any frame that is
+  not exactly the pattern at the same round trip is wrong; all-zero frames
+  are counted as zero runs. `--mode rate --window S [--csv F]` prints the
+  capture position's rate against QPC per window (least squares over the
+  `GetBuffer` position and QPC time of every packet).
+
+`paradiso-wincapture --exclusive N` opens both endpoints in exclusive mode
+at float32, N channels, no channel mask, instead of shared mode: the way to
+reach channel counts the shared-mode engine has not taken up (see
+"Unverified", item 11). `rate` also logs `IAudioClock::GetPosition` beside
+the packet positions.
+
+The stage 2 gate (design note, "Gate 2") with these tools. Run in the
+Hyper-V VM with Driver Verifier and HVCI on; the figures are kept outside
+the repository.
+
+- [x] Sample-exact both ways: `loop` running, then `roundtrip --seconds
+      600`: `RESULT PASS` (0 wrong frames, one round trip, no zero runs).
+      Passed with the 960-frame FIFO and the doubled timer-driven buffer;
+      the runs before those changes did not (item 11).
+- [x] Owner killed: as above, kill the owner (`Stop-Process -Force`, which
+      is `TerminateProcess`) mid-run and start a new one: one zero run, 0
+      wrong frames, the round trip unchanged; the new owner's `attached`
+      line gives its attach time.
+- [x] Steering: `steer --hold 120` with `rate --csv` running; fit the
+      packet positions against QPC over each settled hold: within 1 ppm of
+      each target. The `zero` lines show no step larger than `SLEW_PPM`
+      (20 ppm) per period. WPR's `Audio` profile recorded no audio engine
+      glitch meanwhile. Holds of 90 s were too short for 1 ppm at the
+      packet timing noise seen in the VM, and `IAudioClock` positions are
+      far noisier than the packets', so they do not settle the gate.
+- [x] Hostile owner: `fuzz --seconds 1800` with a capture stream running:
+      `RESULT PASS`, no bug check, no Verifier stop.
+- [ ] DPC time at 64 channels: `Inputs` = `Outputs` = 64, `loop` and
+      `rate --exclusive 64` running, QUERY's longest tick after a device
+      restart. Measured for capture only, at the 100 µs guideline: render
+      could not be opened at 64 channels (item 11), and WPR's DPC events do
+      not show the stream timer's callback as a routine of its own, so the
+      tick is measured by the driver.
+- [x] Channel change: `loop` running, change `Inputs`/`Outputs`, `pnputil
+      /restart-device`: the owner logs the attachment ended (device
+      removed) and attaches again with the new counts.
+- [x] Linux: the CI job "Card layout and the Windows card's core" (run
+      locally; the job itself runs once the branch is pushed).
+
 ## Stage 1 gate checklist
 
 From the design note, "Gate 1". All in the Hyper-V Gen 2 VM, Test Mode on,
@@ -595,6 +664,41 @@ below with what gate 1 did not show.
 10. **Install tool**: `devcon install` works (gate 1); `devgen` +
     `pnputil` is untested.
 
+11. **Stage 2 open items.** (a) The FIFO the streams report
+    (`PARADISO_FIFO_FRAMES`, 960 frames) and the timer-driven buffer of
+    twice the size asked (`PARADISO_TIMER_BUFFER_FACTOR`): that the audio
+    engine keeps the FIFO written ahead of the position is inferred from
+    the `KSRTAUDIO_HWLATENCY` page and from gate 2, not stated by Learn. In
+    gate 2 (a loaded VM) a render stream with no FIFO read frames the
+    engine had not written yet (twice in 2 minutes); with 480 frames once
+    in 10 minutes; with 960 frames and the buffer as asked (2,560 frames)
+    the engine lapped the reader instead; with 960 frames and twice the
+    buffer, 10 minutes were sample-exact. The margin on other machines is
+    not known. (b) The control device is created from
+    `EvtDriverDeviceAdd` of an ACX driver; ACX's documentation does not mention control devices, and
+    gate 2 is the only evidence that the two coexist. (c) The service SID
+    in the SDDL is that of a service named `Paradiso`, which stage 3 has
+    not created yet. (d) Channel counts come from the driver's service
+    `Parameters` key, not the device's hardware key the design note names:
+    the service key is readable with `WdfDriverOpenParametersRegistryKey`
+    before the device has an interface. (e) Above 8 channels the channel
+    mask is 0. After a channel change the endpoints keep the device format
+    the audio engine stored for them (2-channel float), so shared mode
+    refuses to open them (`AUDCLNT_E_UNSUPPORTED_FORMAT`) until that format
+    is changed; re-creating the endpoint devices did not change it. In
+    exclusive mode a 64-channel capture stream opens and runs, but a
+    64-channel render stream does not (`Initialize` returns
+    `AUDCLNT_E_UNSUPPORTED_FORMAT` although `IsFormatSupported` accepts the
+    format); not explained yet. (f) WPR DPC events (kernel `DPC` keyword)
+    did not show the stream timer's callback as a routine of its own, so
+    the tick's duration comes from the driver's own QPC measure
+    (QUERY's longest tick), which in a VM includes any preemption of the
+    virtual processor. (g) Owners must not take `ERROR_IO_PENDING` from
+    ATTACH as proof the region is ready: during a device restart it came
+    back while the region was still blank (whether the request was then
+    kept or refused is not known); `paradiso-card-win` waits for the
+    region's mark or the request's end.
+
 ## References
 
 Every API, structure and callback used, with the Microsoft Learn page it was
@@ -683,10 +787,36 @@ pages under `https://learn.microsoft.com/en-us/windows-hardware/drivers/`.
 | INF: `AddService` | `audio/installing-an-audio-adapter-service-in-windows` |
 | `KSCATEGORY_REALTIME` GUID | `install/kscategory-realtime` |
 | HVCI requirements, Verifier flag `0x02000000` | `driversecurity/implement-hvci-compatible-code` |
-| Floating point in x64 drivers (not used) | `kernel/floating-point-support-for-64-bit-drivers` |
+| Floating point in x64 drivers (SSE, used by the Rust core; `_fltused` defined in `card.c`) | `kernel/floating-point-support-for-64-bit-drivers` |
 | High-resolution timers | `kernel/high-resolution-timers` |
 | Test signing (`bcdedit /set testsigning on`) | `install/the-testsigning-boot-configuration-option` |
 | `Set-VMFirmware -EnableSecureBoot Off` | `https://learn.microsoft.com/en-us/powershell/module/hyper-v/set-vmfirmware` |
+
+### Stage 2: control device, shared region, gate (read 2026-12-17)
+
+| Used | Page |
+|---|---|
+| Control device next to a PnP device, created at device add, deleted after the PnP device's cleanup | `wdf/using-control-device-objects` |
+| `WdfControlDeviceInitAllocate` SDDL: full SID strings accepted (service SID) | `kernel/sddl-for-device-objects` |
+| `WdfRequestMarkCancelableEx` (never calls the cancel routine itself; `STATUS_CANCELLED` when already cancelled) | `ddi/wdfrequest/nf-wdfrequest-wdfrequestmarkcancelableex` |
+| `WdfRequestUnmarkCancelable` (`STATUS_CANCELLED`: the cancel routine owns the request) | `ddi/wdfrequest/nf-wdfrequest-wdfrequestunmarkcancelable` |
+| `MmGetSystemAddressForMdlSafe` with `MdlMappingNoExecute` | `ddi/wdm/nf-wdm-mmgetsystemaddressformdlsafe` |
+| `KSRTAUDIO_HWLATENCY` (`FifoSize`, `ChipsetDelay`, `CodecDelay`) | `ddi/ksmedia/ns-ksmedia-ksrtaudio_hwlatency` |
+| DPC duration guideline ("no more than 100 microseconds") | `kernel/guidelines-for-writing-dpc-routines` |
+
+Used as in the WDK headers without a page opened in this pass:
+`WdfDriverOpenParametersRegistryKey`, `WdfRegistryQueryULong`,
+`WdfRegistryClose`, `WdfControlFinishInitializing`,
+`WdfDeviceInitAssignName`, `WdfDeviceCreateSymbolicLink`,
+`WdfDeviceInitSetFileObjectConfig` (`EvtFileCleanup`),
+`WdfIoQueueCreate`, `WdfRequestRetrieveInputBuffer`,
+`WdfRequestRetrieveOutputBuffer`, `WdfRequestRetrieveOutputWdmMdl`,
+`WdfRequestGetFileObject`, `WdfRequestWdmGetIrp`,
+`IoGetRequestorProcessId` (declared by hand: it is in `ntifs.h`),
+`RtlUnicodeStringPrintf`, `InterlockedIncrement`, `C_ASSERT`. The test
+tools' WASAPI calls (`IAudioClient::Initialize` shared and exclusive,
+`IsFormatSupported`, `IAudioCaptureClient::GetBuffer`, `IAudioClock`) are
+used as documented in the Windows SDK's `audioclient.h`.
 
 Used as in the WDK headers without a page opened in this pass:
 `WdfDriverCreate`, `WDF_DRIVER_CONFIG_INIT`, `WdfDeviceCreate`,

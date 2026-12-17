@@ -56,7 +56,11 @@
 #define PARADISO_TICK_MS 1
 
 // The FIFO the streams report (frames): see ParadisoEvtStreamGetHwLatency.
-#define PARADISO_FIFO_FRAMES 480u
+#define PARADISO_FIFO_FRAMES 960u
+
+// A timer-driven (one-packet) stream's cyclic buffer, as a multiple of the
+// packet size the stack asks for (see ParadisoEvtStreamAllocateRtPackets).
+#define PARADISO_TIMER_BUFFER_FACTOR 2u
 
 // The idle timer, which keeps the card clock stepped and its time
 // published while no stream runs: about a quarter of the clock's 16,384-
