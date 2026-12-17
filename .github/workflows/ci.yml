@@ -90,7 +90,7 @@ jobs:
       # Every one of the 2^32 binary32 patterns through the F32 wire rules
       # (paradiso-proto's pcm), in release: about 11 s.
       - name: F32 wire rules, every pattern
-        run: cargo test -p paradiso-proto --release --lib -- --ignored f32_every_pattern
+        run: cargo test -p paradiso-proto --release --lib -- --ignored --exact pcm::tests::f32_every_pattern
       # Two processes serving and following PTP on loopback only (high
       # ports, a group of their own, multicast time to live 0), about 35 s.
       # With PARADISO_PTP_TESTS=1 they fail, not skip, if loopback

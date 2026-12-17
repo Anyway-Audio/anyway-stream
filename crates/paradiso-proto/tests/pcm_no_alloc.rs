@@ -58,6 +58,17 @@ fn encoding_and_decoding_allocate_nothing() {
         total += encoding.payload_bytes(decoded.samples);
         total += encoding.whole_frames(encoded.bytes, 2).unwrap_or(0);
     }
+    // F32 decode of patterns no encoder would write: a subnormal, a
+    // signalling NaN and -infinity, each replaced and counted.
+    let raw = [
+        0x00, 0x00, 0x00, 0x01, 0x7f, 0xa0, 0x00, 0x00, 0xff, 0x80, 0x00, 0x00,
+    ];
+    let decoded = decode_f32_counted(Encoding::F32, &raw, &mut out);
+    total += decode_f32(Encoding::F32, &raw, &mut out);
     assert_eq!(COUNT.with(Cell::get), before, "allocated while converting");
+    assert_eq!(
+        (decoded.samples, decoded.non_finite, decoded.subnormal),
+        (3, 2, 1)
+    );
     assert!(total > 0);
 }

@@ -260,8 +260,8 @@ pub fn decode_f32_counted(encoding: Encoding, payload: &[u8], out: &mut [f32]) -
     decoded
 }
 
-/// Encodes as many samples as fit in both `samples` and `out`, clipping to
-/// full scale. Returns the number of bytes written.
+/// Encodes as many samples as fit in both `samples` and `out`, clipping the
+/// PCM encodings to full scale. Returns the number of bytes written.
 ///
 /// For L20, when an odd number of samples is written, the low four bits of
 /// the last byte are written as zero. F32 is not clipped: NaN, ±infinity and
@@ -774,6 +774,7 @@ mod tests {
     #[test]
     #[ignore = "2^32 patterns: run in release"]
     fn f32_every_pattern() {
+        use core::num::FpCategory;
         const CHUNK: u32 = 1 << 16;
         let mut payload = vec![0u8; CHUNK as usize * 4];
         let mut decoded_out = vec![0f32; CHUNK as usize];
@@ -816,6 +817,15 @@ mod tests {
                     kept += 1;
                     bits
                 };
+                // An independent oracle: the standard library's own
+                // classification, and its zero of the same sign.
+                let value = f32::from_bits(bits);
+                let classified = match value.classify() {
+                    FpCategory::Nan | FpCategory::Infinite => 0,
+                    FpCategory::Subnormal => (0.0f32).copysign(value).to_bits(),
+                    FpCategory::Zero | FpCategory::Normal => bits,
+                };
+                assert_eq!(expected, classified, "oracle {bits:#010x}");
                 assert_eq!(out.to_bits(), expected, "decode {bits:#010x}");
                 assert_eq!(u32::from_be_bytes(*wire), expected, "encode {bits:#010x}");
             }
