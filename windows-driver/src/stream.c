@@ -631,10 +631,18 @@ ParadisoEvtStreamFreeRtPackets(_In_ ACXSTREAM Stream,
 }
 
 // The last resort for packet memory ACX did not hand back through
-// EvtAcxStreamFreeRtPackets. Not the stream's EvtCleanupCallback: ACX's own
-// cleanup of the stream runs after the driver's and still reads the
-// ACX_RTPACKET array (gate 1: freeing it in the driver's cleanup gave bug
-// check 0x50 in Acx01000 on the freed array, under Verifier special pool).
+// EvtAcxStreamFreeRtPackets. This goes against Learn's ACX advice on
+// purpose; do not move it back to the cleanup callback. acx-streaming says
+// "Don't use EvtDestroyCallback, which is called only after all references
+// to the object are released, which is indeterminate" and "The disposal of
+// the stream's resources can be done in the driver's stream context cleanup
+// (not destroy)". Gate 1 did that and got bug check 0x50 in Acx01000
+// (three times, on the NtClose stream-delete path, under Verifier special
+// pool): ACX's own cleanup of the stream runs after the driver's and still
+// read the freed memory. That memory was identified as the ACX_RTPACKET
+// array by its size and page offset only (0x28 bytes; the fault was 0x28
+// before a page end). The normal free is ACX's FreeRtPackets call; a late
+// free here is a delay, not a hazard.
 // EvtDestroyCallback runs only "after the object's reference count has been
 // decremented to zero" (Framework Object Life Cycle), so after every cleanup,
 // and the context is still valid in it. By then the timer child is deleted

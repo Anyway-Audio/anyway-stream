@@ -103,10 +103,24 @@ This directory is not a Cargo crate and is not part of the Rust workspace.
   NULL in the timer's cleanup while the stream is being deleted (gate 1, bug
   check 0x10D). Packet memory that ACX did not hand back through
   FreeRtPackets is freed in the stream's `EvtDestroyCallback`, not its
-  cleanup: ACX's own stream cleanup runs after the driver's and still reads
-  the `ACX_RTPACKET` array (gate 1, bug check 0x50 in Acx01000). The destroy
-  callback, which WDF may call at up to DISPATCH_LEVEL, takes no mutex: it
-  clears the packet fields under the spin lock and frees the memory. The order of FreeRtPackets, ReleaseHardware,
+  cleanup. **This goes against Learn's ACX advice on purpose; do not move it
+  back.** The `acx-streaming` page says "Don't use EvtDestroyCallback, which
+  is called only after all references to the object are released, which is
+  indeterminate" and "The disposal of the stream's resources can be done in
+  the driver's stream context cleanup (not destroy)". Gate 1 did exactly
+  that and got bug check 0x50 (PAGE_FAULT_IN_NONPAGED_AREA) in Acx01000,
+  reading freed Verifier special pool, on the stream-delete path (NtClose →
+  ACX's own stream cleanup, which runs after the driver's cleanup). That
+  happened three times: at a stream stop and on two boots. The freed
+  allocation was identified as the `ACX_RTPACKET` array by its size and page
+  offset only (0x28 bytes, the fault 0x28 before a page end), not by
+  Verifier's pool log. With the free in the destroy callback, which runs
+  after the reference count reaches zero and so after ACX's cleanup, the
+  fault did not recur in any later gate run. The normal free is still ACX's
+  call to FreeRtPackets; the destroy callback only catches what is left, so
+  its indeterminate timing delays a free but does not make it unsafe. It may
+  run at up to DISPATCH_LEVEL and takes no mutex: it clears the packet fields
+  under the spin lock and frees the memory. The order of FreeRtPackets, ReleaseHardware,
   Pause and cleanup does not matter ("This ordering isn't guaranteed", ACX
   streaming page).
 
@@ -260,7 +274,10 @@ Alternative that leaves the build machine's certificate stores untouched
 (used for gate 1): make the certificate with .NET's `CertificateRequest`
 over an ephemeral `RSACng` key (code-signing EKU), export it as a PFX file
 and a `.cer`, and sign with `signtool sign /fd sha256 /f ParadisoTest.pfx /p
-<password>` in place of `/sm /s My /n "Paradiso Test"` below.
+<password>` in place of `/sm /s My /n "Paradiso Test"` below. Keep the
+PFX outside the repository worktree, and never write its password into a
+committed file or script: type it, or read it from somewhere outside the
+repository.
 
 Older alternative, from the EWDK prompt (`makecert` is on its PATH, in
 `%WDKBinRoot%x64`): `makecert -r -pe -ss PrivateCertStore -n "CN=Paradiso
@@ -311,21 +328,32 @@ controllers"; Settings > System > Sound lists a Paradiso output and input.
 
 ### 6. Driver Verifier
 
-Standard checks plus the HVCI code-integrity check (`0x02000000`).
-`/standard` and `/flags` cannot be given together, so take the number of
-the standard set first, then add the code-integrity bit:
+Standard checks plus the HVCI code-integrity check. Use the documented
+rule-class form, which names each class, WDF Verification (34) included:
 
-    verifier /standard /driver ParadisoCard.sys
-    verifier /querysettings                       (note the flags value, S)
-    verifier /flags <S + 0x02000000> /driver ParadisoCard.sys
+    verifier /ruleclasses 1 2 4 5 6 8 9 12 18 34 26 /driver ParadisoCard.sys
+    verifier /querysettings                       (check "Active Rule Classes")
 
-On the gate 1 VM (build 26300) `/querysettings` after `/standard` showed
-`0x001209bb`: the nine standard flags (`0x209BB`) plus the internal flag
-`0x00100000` ("Extended Verifier flags"), which brings in rule classes 21
-and 34 (WDF verification). So the line used was
-`verifier /flags 0x021209BB /driver ParadisoCard.sys`; `0x020209BB` would
-drop the internal flag. Use the value `/querysettings` shows. Restart the VM after each change.
-`verifier /query` shows the active flags and the pool counters (for the
+That is the standard classes plus 26, code integrity
+(`devtest/verifier-command-line`). Learn also says that after Windows 10
+1803 "using /flags 0x209BB will no longer automatically enable WDF
+verification. Use the /standard syntax." So do not build the setting from
+`/flags`. After the restart, check that `/querysettings` lists 34 and 26
+under "Active Rule Classes". *(Not yet run: gate 1 used the `/flags` form
+below.)*
+
+What gate 1 did, and what it missed: on the gate 1 VM (build 26300), `/querysettings` after `verifier /standard
+/driver ParadisoCard.sys` showed flags `0x001209bb` and active rule classes
+1, 2, 4, 5, 6, 8, 9, 12, 18, 21, 34 and 37. Gate 1 then set `verifier
+/flags 0x021209BB /driver ParadisoCard.sys` (that value plus `0x02000000`).
+After the restart, `/querysettings` showed active rule classes 1, 2, 4, 5,
+6, 8, 9, 12, 18, 21 and 26, **without 34**. So gate 1 ran without WDF
+Verification. Special pool, pool tracking, IRQL checking, DDI compliance and
+code integrity were on. Bit `0x00100000` and rule class 21 ("Extended
+Verifier flags (internal)") are not in Learn's tables; they are only what
+this build's `/querysettings` prints.
+
+Restart the VM after each change. `verifier /query` shows the active flags and the pool counters (for the
 leak check in the gate).
 
 ### 7. Disable, enable, uninstall
@@ -424,8 +452,8 @@ error, not a card fault). Set the capture endpoint's volume (Sound settings
 **Run it in an interactive session.** At gate 1 the tool run from a
 non-interactive session 0 (PowerShell Direct, WinRM, a service) got every
 packet flagged `SILENT` with peak 0, although the card's buffer held the
-signal (seen in a live kernel dump) and microphone access was "Allow": the
-shared-mode engine gives session 0 silence. Run from a logged-on user's
+signal (seen in a live kernel dump) and microphone access was "Allow".
+That is an observation; its cause was not established. Run from a logged-on user's
 desktop session (for example a scheduled task with an interactive
 principal) it measures the card. It needs no Visual C++ runtime: the build
 links the C runtime statically.
