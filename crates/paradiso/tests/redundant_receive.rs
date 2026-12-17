@@ -766,6 +766,7 @@ fn a_leg_on_another_ssrc_is_said_to_disagree_and_not_played() {
         [
             ReceiveEvent::LegsDisagree {
                 leg: 1,
+                playing: 0,
                 what: LegDisagreement::Ssrc
             },
             ReceiveEvent::ProtectionLost {
@@ -777,6 +778,51 @@ fn a_leg_on_another_ssrc_is_said_to_disagree_and_not_played() {
     let [_, b] = pair.legs();
     assert_eq!(b.first, 0);
     assert!(b.ssrc_differs > 1000, "{b:?}");
+}
+
+/// The PM's ruling: the first stream heard plays, whichever leg brings
+/// it. A misconfigured leg heard first is played, and the leg that
+/// disagrees with it is said once, naming both.
+#[test]
+fn a_misconfigured_leg_heard_first_is_played_and_the_other_is_said_once() {
+    let _turn = one_at_a_time();
+    if !can_run(false) {
+        return;
+    }
+    let Some(mut pair) = Pair::groups([group(36), group(37)], [LO, LO]) else {
+        return;
+    };
+    let n = 2000;
+    let mut script = Script::new(n, 1);
+    // Leg B, on another SSRC, is heard 100 ms before leg A starts.
+    script.b_ssrc = SSRC + 1;
+    script.drop_a = (0..100).collect();
+    script.exact = false;
+    assert_eq!(pair.send(&script), [], "leg B's stream plays throughout");
+    let events = pair.leg_events();
+    assert_eq!(
+        events,
+        [
+            ReceiveEvent::LegsDisagree {
+                leg: 0,
+                playing: 1,
+                what: LegDisagreement::Ssrc
+            },
+            ReceiveEvent::ProtectionLost {
+                leg: 0,
+                reason: ProtectionLoss::Disagrees
+            },
+        ]
+    );
+    assert_eq!(
+        events[0].to_string(),
+        "warning: leg A carries another SSRC than leg B, which is played: it is not \
+         played while leg B brings the stream."
+    );
+    let [a, b] = pair.legs();
+    assert_eq!((a.first, b.first), (0, n as u64), "{a:?} {b:?}");
+    let counts = pair.session.counts();
+    assert_eq!((counts.restarts(), counts.lost), (0, 0), "{counts:?}");
 }
 
 /// Design test 7, second half, the degrade ruled in the design (Q3):
@@ -841,6 +887,7 @@ fn a_leg_with_its_timestamps_offset_is_said_to_disagree_and_not_played() {
         [
             ReceiveEvent::LegsDisagree {
                 leg: 1,
+                playing: 0,
                 what: LegDisagreement::Timestamps
             },
             ReceiveEvent::ProtectionLost {
@@ -1125,13 +1172,14 @@ struct Stamping {
 }
 
 /// Sends L24 stereo 1 ms packets in real time, each stamped with the
-/// offset plus the frame "PTP" time had at its first sample: leg B's copy
-/// when its last sample is due, from `from[1]` to `to[1]`, and leg A's
-/// copy `a_behind_ms` later, from `from[0]` to `to[0]`.
+/// offset plus the frame "PTP" time had at its first sample, made when
+/// its last sample is due: leg A's copy `delay_ms[0]` after that, from
+/// `from[0]` to `to[0]`, and leg B's `delay_ms[1]` after, from `from[1]`
+/// to `to[1]`.
 fn send_timed(
     from: [Ipv4Addr; 2],
     to: [SocketAddrV4; 2],
-    a_behind_ms: i64,
+    delay_ms: [i64; 2],
     stamping: Arc<Mutex<Stamping>>,
     stop: Arc<AtomicBool>,
 ) -> std::thread::JoinHandle<()> {
@@ -1145,18 +1193,18 @@ fn send_timed(
             offset: 0,
         };
         let first = media.frame(local_now_ns()) / FRAMES as i64 * FRAMES as i64;
-        // Packets made and sent on leg B, waiting to go on leg A.
-        let mut waiting: std::collections::VecDeque<(i64, Vec<u8>)> = Default::default();
+        // Copies made, waiting for their leg's delay: when, which leg.
+        let mut waiting: std::collections::VecDeque<(i64, usize, Vec<u8>)> = Default::default();
         let mut frame = first;
         let mut packet = vec![0u8; 12 + FRAMES as usize * CHANNELS * 3];
         while !stop.load(Ordering::Relaxed) {
             let due = media.ptp_ns(frame + FRAMES as i64);
-            let next_a = waiting.front().map_or(i64::MAX, |w| w.0);
-            net::sleep_until(due.min(next_a));
+            let next = waiting.iter().map(|w| w.0).min().unwrap_or(i64::MAX);
+            net::sleep_until(due.min(next));
             let now = local_now_ns();
-            while waiting.front().is_some_and(|w| w.0 <= now) {
-                let (_, copy) = waiting.pop_front().unwrap();
-                let _ = sockets[0].send_to(&copy, to[0]);
+            while let Some(k) = waiting.iter().position(|w| w.0 <= now) {
+                let (_, leg, copy) = waiting.remove(k).unwrap();
+                let _ = sockets[leg].send_to(&copy, to[leg]);
             }
             if now < due {
                 continue;
@@ -1176,12 +1224,105 @@ fn send_timed(
                 for (k, byte) in packet[12..].iter_mut().enumerate() {
                     *byte = (timestamp as usize + k) as u8 | 1;
                 }
-                let _ = sockets[1].send_to(&packet, to[1]);
-                waiting.push_back((now + a_behind_ms * MS, packet.clone()));
+                for (leg, delay) in delay_ms.iter().enumerate() {
+                    if *delay == 0 {
+                        let _ = sockets[leg].send_to(&packet, to[leg]);
+                    } else {
+                        waiting.push_back((now + delay * MS, leg, packet.clone()));
+                    }
+                }
             }
             frame += FRAMES as i64;
         }
     })
+}
+
+/// A stream timed by "PTP" (this machine's clock) on two groups on
+/// loopback, its description read again from SAP announcements of
+/// `origin`.
+fn timed_stream(destination: Ipv4Addr, offset: u32, session_id: u64) -> StreamInfo {
+    StreamInfo {
+        session_id,
+        ref_clock: RefClock::Ptp {
+            grandmaster: ClockIdentity([0x00, 0x11, 0x22, 0xff, 0xfe, 0x33, 0x44, 0x55]),
+            domain: 0,
+        },
+        media_clock_offset: Some(offset),
+        ..stream("timed", destination)
+    }
+}
+
+fn start_timed(a: &StreamInfo, b: &StreamInfo) -> ReceiveSession {
+    let offset = a.media_clock_offset.unwrap_or(0);
+    ReceiveSession::start_redundant(
+        &[Leg::new(LO, a), Leg::new(LO, b)],
+        ReceiveClock::Host(local_clock()),
+        ReceiveOptions::default(),
+        RedundancyOptions::new(ReceiverClass::A),
+        StreamDescription::of(a)
+            .media_clock(MediaClockKind::Direct { offset })
+            .read_again_from(DescriptionSource::Sap {
+                origin: IpAddr::V4(LO),
+                session_id: a.session_id,
+            }),
+    )
+    .expect("the session starts")
+}
+
+/// The ruling on the design's measured allowance (section 3.6): both legs
+/// late (leg A 15 ms, leg B 20 ms after their packets are made, inside
+/// Class A's 10 ms between them), the slower leg's measured transit with
+/// the spare needs more than Class A's 20 ms. The allowance stays at
+/// 20 ms, and that is said once.
+#[test]
+fn a_measured_need_beyond_the_allowance_is_capped_and_said_once() {
+    let _turn = one_at_a_time();
+    if !can_run(false) {
+        return;
+    }
+    let (a, b) = (
+        timed_stream(group(34), 0, 7020),
+        timed_stream(group(35), 0, 7020),
+    );
+    let session = start_timed(&a, &b);
+    let stamping = Arc::new(Mutex::new(Stamping {
+        offset: 0,
+        ssrc: 0x5eed_0002,
+        sequence_base: 1,
+        quiet_until: 0,
+    }));
+    let stop = Arc::new(AtomicBool::new(false));
+    let to = [
+        SocketAddrV4::new(a.destination, PORT),
+        SocketAddrV4::new(b.destination, PORT),
+    ];
+    let sender = send_timed([LO, LO], to, [15, 20], stamping, stop.clone());
+    std::thread::sleep(Duration::from_millis(1500));
+    stop.store(true, Ordering::Relaxed);
+    sender.join().unwrap();
+    let mut cursor = 0;
+    let capped: Vec<_> = session
+        .events(&mut cursor)
+        .into_iter()
+        .filter_map(|e| match e {
+            ReceiveEvent::NetworkAllowanceCapped {
+                needed_ns,
+                allowance_ns,
+            } => Some((needed_ns, allowance_ns)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(capped.len(), 1, "{capped:?}");
+    let (needed_ns, allowance_ns) = capped[0];
+    println!("measured: the slower leg needs {needed_ns} ns; allowance {allowance_ns} ns");
+    assert_eq!(allowance_ns, 20 * MS);
+    // About 20 ms of delay and 1 ms of packet, and the 5 ms spare.
+    assert!((25 * MS..30 * MS).contains(&needed_ns), "{needed_ns}");
+    assert!(
+        (session.read_behind_frames() as i64) * 1000 / RATE as i64 == 20,
+        "not raised: {}",
+        session.read_behind_frames()
+    );
 }
 
 /// Design test 10: timed by "PTP", a sender restart at a new offset is
@@ -1199,29 +1340,9 @@ fn timed_by_ptp_a_restart_is_reanchored_from_leg_as_announcement() {
     // Half a day of timestamps away: impossible at the old offset.
     const NEW: u32 = 0x7d00_0000;
     const SESSION: u64 = 2022_7010;
-    let described = |destination: Ipv4Addr, offset: u32| StreamInfo {
-        session_id: SESSION,
-        ref_clock: RefClock::Ptp {
-            grandmaster: ClockIdentity([0x00, 0x11, 0x22, 0xff, 0xfe, 0x33, 0x44, 0x55]),
-            domain: 0,
-        },
-        media_clock_offset: Some(offset),
-        ..stream("timed", destination)
-    };
+    let described = |destination, offset| timed_stream(destination, offset, SESSION);
     let (a, b) = (described(group(30), OLD), described(group(31), OLD));
-    let session = ReceiveSession::start_redundant(
-        &[Leg::new(LO, &a), Leg::new(LO, &b)],
-        ReceiveClock::Host(local_clock()),
-        ReceiveOptions::default(),
-        RedundancyOptions::new(ReceiverClass::A),
-        StreamDescription::of(&a)
-            .media_clock(MediaClockKind::Direct { offset: OLD })
-            .read_again_from(DescriptionSource::Sap {
-                origin: IpAddr::V4(LO),
-                session_id: SESSION,
-            }),
-    )
-    .expect("the session starts");
+    let session = start_timed(&a, &b);
     let stamping = Arc::new(Mutex::new(Stamping {
         offset: OLD,
         ssrc: 0x5eed_0001,
@@ -1233,7 +1354,7 @@ fn timed_by_ptp_a_restart_is_reanchored_from_leg_as_announcement() {
         SocketAddrV4::new(a.destination, PORT),
         SocketAddrV4::new(b.destination, PORT),
     ];
-    let sender = send_timed([LO, LO2], to, 5, stamping.clone(), stop.clone());
+    let sender = send_timed([LO, LO2], to, [5, 0], stamping.clone(), stop.clone());
     let wait = |done: &mut dyn FnMut() -> bool| {
         let until = Instant::now() + Duration::from_secs(10);
         while Instant::now() < until && !done() {
@@ -1275,6 +1396,14 @@ fn timed_by_ptp_a_restart_is_reanchored_from_leg_as_announcement() {
         .filter(|e| matches!(e, ReceiveEvent::Reanchored { .. }))
         .count();
     assert_eq!(reanchors, 1, "{seen:?}");
+    // Leg A 6 ms after its packets are made, with the spare: within the
+    // allowance, nothing to say.
+    assert!(
+        !seen
+            .iter()
+            .any(|e| matches!(e, ReceiveEvent::NetworkAllowanceCapped { .. })),
+        "{seen:?}"
+    );
     // The sender's pause at its restart is no leg's silence.
     assert!(
         !seen

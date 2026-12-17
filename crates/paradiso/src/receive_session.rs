@@ -964,6 +964,93 @@ struct Merging {
     /// Since when every leg's interface is gone, while it is.
     all_away_since: Option<i64>,
     last_look: i64,
+    /// The slower leg's transit against the network allowance.
+    allowance: AllowanceCheck,
+}
+
+/// How long after both legs are first heard their transits are measured
+/// against the network allowance: the 200 ms a player settles in.
+const ALLOWANCE_SETTLE_NS: i64 = 200_000_000;
+
+/// Kept over the slower leg's measured transit, as a single leg's
+/// automatic offset keeps it (`playout`'s spare).
+const ALLOWANCE_SPARE_MS: f64 = 5.0;
+
+/// The slower leg's transit, measured while two or more legs are first
+/// heard (ST 2022-7 design: "at least the slower leg's measured transit
+/// high-water plus the spare"), against the session's network allowance
+/// ([`RedundancyOptions::network_allowance_ms`], the cap the PM ruled on:
+/// the allowance never grows past it, so that the delay is known at the
+/// start). When the measure needs more, it is said once
+/// ([`ReceiveEvent::NetworkAllowanceCapped`]). Plain values: allocates
+/// nothing.
+#[derive(Debug, Clone, Copy)]
+struct AllowanceCheck {
+    /// The allowance, in frames.
+    cap_frames: i64,
+    /// The spare, in frames.
+    spare_frames: i64,
+    rate: i64,
+    /// When a second leg's transit was first noted.
+    from: Option<i64>,
+    /// Each leg's highest transit (frames) since then, while measuring.
+    high: [Option<i32>; MAX_LEGS],
+    /// Measured and judged.
+    done: bool,
+}
+
+impl AllowanceCheck {
+    fn new(allowance_ms: f64, rate: u32) -> Self {
+        AllowanceCheck {
+            cap_frames: (allowance_ms * rate as f64 / 1000.0).round() as i64,
+            spare_frames: (ALLOWANCE_SPARE_MS * rate as f64 / 1000.0).round() as i64,
+            rate: rate.max(1) as i64,
+            from: None,
+            high: [None; MAX_LEGS],
+            done: false,
+        }
+    }
+
+    /// The stream is timed from its packets, not by PTP: nothing to
+    /// measure, as no transit by PTP is had.
+    fn not_by_ptp(&mut self) {
+        self.done = true;
+    }
+
+    /// Leg `leg` brought a copy at local `now_ns` `transit` frames after
+    /// its timestamp.
+    fn note(&mut self, leg: usize, transit: i32, now_ns: i64) {
+        if self.done || leg >= MAX_LEGS {
+            return;
+        }
+        if self
+            .from
+            .is_some_and(|from| now_ns.saturating_sub(from) > ALLOWANCE_SETTLE_NS)
+        {
+            return;
+        }
+        let high = &mut self.high[leg];
+        *high = Some(high.map_or(transit, |h| h.max(transit)));
+        if self.from.is_none() && self.high.iter().filter(|h| h.is_some()).count() >= 2 {
+            self.from = Some(now_ns);
+        }
+    }
+
+    /// At local `now_ns`: once the measure is over, what to say of it,
+    /// once.
+    fn judge(&mut self, now_ns: i64) -> Option<ReceiveEvent> {
+        let from = self.from?;
+        if self.done || now_ns.saturating_sub(from) <= ALLOWANCE_SETTLE_NS {
+            return None;
+        }
+        self.done = true;
+        let slower = self.high.iter().flatten().max().copied()? as i64;
+        let needed = slower + self.spare_frames;
+        (needed > self.cap_frames).then(|| ReceiveEvent::NetworkAllowanceCapped {
+            needed_ns: needed * 1_000_000_000 / self.rate,
+            allowance_ns: self.cap_frames * 1_000_000_000 / self.rate,
+        })
+    }
 }
 
 impl Merging {
@@ -984,6 +1071,9 @@ impl Merging {
         self.watch.look(now_ns, &mut self.merger, |event| {
             recover(events).push(event)
         });
+        if let Some(event) = self.allowance.judge(now_ns) {
+            recover(events).push(event);
+        }
         for (leg, state) in self.shared.states.iter().enumerate() {
             state.store(
                 state_byte(self.merger.leg_state(leg, now_ns)),
@@ -1017,6 +1107,7 @@ impl Merging {
                 let rate = self.merger.sample_rate() as i64;
                 if (transit as i64).abs() <= MAX_TRANSIT_S * rate {
                     note_transit(&self.shared.transit[leg], transit);
+                    self.allowance.note(leg, transit, arrival_ns);
                 }
             }
             if source.is_some() && self.senders[leg] != source {
@@ -1716,7 +1807,8 @@ impl ReceiveSession {
                 on_disagreement: Disagreement::FirstWins,
             });
             let watch = LegWatch::new(legs.len(), redundancy.class.pd_bound_ns(false));
-            (merger, watch)
+            let allowance = AllowanceCheck::new(redundancy.network_allowance_ms(), rate);
+            (merger, watch, allowance)
         });
         let shared_legs = merging.as_ref().map(|_| {
             Arc::new(Legs {
@@ -1837,9 +1929,10 @@ impl ReceiveSession {
             let refused_sources = refused_sources.clone();
             let foreign = foreign.clone();
             let source_warnings = source_warnings.clone();
-            let mut merging = merging.map(|(merger, watch)| Merging {
+            let mut merging = merging.map(|(merger, watch, allowance)| Merging {
                 merger,
                 watch,
+                allowance,
                 shared: shared_legs.clone().expect("made with the merger"),
                 foreign: [0; MAX_LEGS],
                 senders: [None; MAX_LEGS],
@@ -2190,6 +2283,11 @@ impl ReceiveSession {
                         // On two or more legs, only a packet's first copy
                         // goes on.
                         if let Some(merging) = &mut merging {
+                            if arrival_timed {
+                                // Timed from its packets: no PTP transit
+                                // to judge an allowance by.
+                                merging.allowance.not_by_ptp();
+                            }
                             let offer = merging.offer(
                                 read_from,
                                 &buf[..length],
@@ -3065,6 +3163,7 @@ pub(crate) mod tests {
             rest_until: [i64::MIN; MAX_LEGS],
             all_away_since: None,
             last_look: i64::MIN,
+            allowance: AllowanceCheck::new(20.0, 48_000),
         };
         let mut reanchoring = Reanchoring::new(&stream, SourceKind::Fixed, 480);
         let events = Mutex::new(EventLog::default());
@@ -3169,6 +3268,7 @@ pub(crate) mod tests {
             rest_until: [i64::MIN; MAX_LEGS],
             all_away_since: None,
             last_look: i64::MIN,
+            allowance: AllowanceCheck::new(20.0, 48_000),
         };
         let mut buf = [0u8; 16];
         // Both have a datagram: each is read in turn.

@@ -681,11 +681,26 @@ pub enum ReceiveEvent {
     /// differential: it repairs only losses that its delay still fits
     /// in, and does not count as protecting the stream.
     LegTooLate { leg: usize, behind_ns: i64 },
-    /// Leg `leg` carries what does not continue the stream the other legs
-    /// bring (`what`), for a second: its packets are not played while
-    /// another leg brings the stream. A misconfigured sender, or two
-    /// senders that are not a pair.
-    LegsDisagree { leg: usize, what: LegDisagreement },
+    /// Leg `leg` carries what does not continue the stream leg `playing`
+    /// brings, the one played (`what`), for a second: its packets are not
+    /// played while another leg brings the stream. A misconfigured sender,
+    /// or two senders that are not a pair. At the start the first stream
+    /// heard is played, whichever leg brings it: a misconfigured leg
+    /// heard first is the one played, and the leg it disagrees with is
+    /// named here.
+    LegsDisagree {
+        leg: usize,
+        playing: usize,
+        what: LegDisagreement,
+    },
+    /// The slower leg's transit, as measured in the first 200 ms both legs
+    /// were heard, with a 5 ms spare (`needed_ns`), needs more network
+    /// allowance than the session's (`allowance_ns`,
+    /// [`crate::receive_session::RedundancyOptions::network_allowance_ms`]),
+    /// at which it stays: the allowance is capped there so that the delay
+    /// is known at the start. The slower leg's copies may then come too
+    /// late to fill in for the faster leg. Said once.
+    NetworkAllowanceCapped { needed_ns: i64, allowance_ns: i64 },
     /// Copies on leg `leg` carried other bytes than the copy played under
     /// the same SSRC, sequence number and timestamp (`copies` of them so
     /// far): the first copy to arrive is played. Said at most once a
@@ -942,11 +957,24 @@ impl fmt::Display for ReceiveEvent {
                 leg_name(*leg),
                 *behind_ns as f64 / 1e6
             ),
-            ReceiveEvent::LegsDisagree { leg, what } => write!(
+            ReceiveEvent::LegsDisagree { leg, playing, what } => write!(
                 f,
-                "warning: leg {} carries {what}: it is not played while the other leg brings \
-                 the stream.",
-                leg_name(*leg)
+                "warning: leg {} carries {what} than leg {}, which is played: it is not \
+                 played while leg {} brings the stream.",
+                leg_name(*leg),
+                leg_name(*playing),
+                leg_name(*playing)
+            ),
+            ReceiveEvent::NetworkAllowanceCapped {
+                needed_ns,
+                allowance_ns,
+            } => write!(
+                f,
+                "warning: the slower leg needs {:.1} ms of network allowance; the session \
+                 keeps its {:.1} ms, so that leg's copies may come too late to fill in if the \
+                 faster leg fails.",
+                *needed_ns as f64 / 1e6,
+                *allowance_ns as f64 / 1e6
             ),
             ReceiveEvent::LegPayloadDiffers { leg, copies } => write!(
                 f,

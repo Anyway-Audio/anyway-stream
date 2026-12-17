@@ -508,7 +508,7 @@ impl std::fmt::Display for LegDisagreement {
         f.write_str(match self {
             LegDisagreement::Ssrc => "another SSRC",
             LegDisagreement::Timestamps => "timestamps or sequence numbers on another base",
-            LegDisagreement::Jump => "packets too far ahead of the stream",
+            LegDisagreement::Jump => "packets further ahead",
         })
     }
 }
@@ -1022,6 +1022,16 @@ impl Merger {
             old_stream: t.old_stream,
             ..l.counts
         }
+    }
+
+    /// The leg other than `except` that last brought the stream (a packet
+    /// of it handed on, or a copy): the one played. The first other leg
+    /// when none has.
+    pub(crate) fn playing_leg(&self, except: usize) -> usize {
+        (0..self.legs.len())
+            .filter(|&leg| leg != except)
+            .max_by_key(|&leg| (self.legs[leg].delivered, std::cmp::Reverse(leg)))
+            .unwrap_or(0)
     }
 
     /// Whether leg `leg`'s interface was said to go away

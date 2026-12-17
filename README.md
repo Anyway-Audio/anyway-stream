@@ -964,8 +964,19 @@ Limits, plainly:
 - Two unicast legs on one port must each be sent to one of this machine's
   addresses: each leg's socket is bound to its own. On Windows a leg does
   not check the address each packet was sent to (the system does not say
-  it there); whether Windows hands one group's packets to a socket that
-  joined another on the same port is not yet checked.
+  it there). Two multicast legs on one port are UNVERIFIED on Windows:
+  whether it hands one group's packets to a socket that joined another
+  on the same port is not yet checked.
+- The network allowance is fixed by the class and is not raised: when
+  the slower leg's transit, measured while both legs are first heard,
+  needs more, the session says so once
+  (`ReceiveEvent::NetworkAllowanceCapped`) and keeps the class's
+  allowance, so that leg's copies may come too late to fill in. Measured
+  only when the stream is timed by PTP.
+- At the start the first stream heard is played, whichever leg brings
+  it. A misconfigured leg heard first is the one played;
+  `ReceiveEvent::LegsDisagree` names the leg played and the leg that
+  disagrees with it.
 
 ## On a fresh Linux machine
 

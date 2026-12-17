@@ -23,8 +23,11 @@ marked **Breaking**. From beta 1 see "What beta means" below.
   `leg_foreign_packets` and `leg_source_warning`. New `ReceiveEvent`
   variants: `ProtectionLost` (with `anchor::ProtectionLoss`),
   `ProtectionRestored`, `LegSilent`, `LegBack`, `LegTooLate`,
-  `LegsDisagree` (with `anchor::LegDisagreement`), `LegPayloadDiffers`,
-  `LegInterfaceGone` and `LegInterfaceBack`.
+  `LegsDisagree` (with `anchor::LegDisagreement`; it names the leg that
+  disagrees and the leg played, which is the first stream heard),
+  `LegPayloadDiffers`, `LegInterfaceGone`, `LegInterfaceBack` and
+  `NetworkAllowanceCapped` (the slower leg's measured transit, plus 5 ms,
+  needs more than the class's allowance, which is kept; said once).
   `RedundancyOptions::network_allowance_ms` and
   `playout::LinkOffset::redundant` give a player an offset fixed at the
   start, which late audio does not raise. Each leg's sources are its own

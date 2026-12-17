@@ -205,7 +205,8 @@ impl LegWatch {
                             counts.jumps_held,
                         ];
                         let what = disagreement(l.held, held);
-                        say(ReceiveEvent::LegsDisagree { leg, what });
+                        let playing = merger.playing_leg(leg);
+                        say(ReceiveEvent::LegsDisagree { leg, playing, what });
                     }
                     _ => {}
                 }
@@ -504,6 +505,7 @@ mod tests {
             [
                 ReceiveEvent::LegsDisagree {
                     leg: 1,
+                    playing: 0,
                     what: LegDisagreement::Ssrc
                 },
                 ReceiveEvent::ProtectionLost {
