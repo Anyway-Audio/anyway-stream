@@ -1589,6 +1589,7 @@ where
             match_refusals: main.match_refusals,
             rerates: main.rerates,
             remakes: main.remakes,
+            not_driving: main.not_driving,
             stopped: published.state.stopped,
             ptp_error: published.state.ptp_error.clone(),
             events_dropped: published.state.events_dropped,

@@ -867,6 +867,9 @@ fn under_match_the_hosts_news_of_its_graph_is_told() {
     told_when(&bridge, &mut log, "Told::NotDriving", |told| {
         matches!(told, Told::NotDriving)
     });
+    wait_until("not driving counted", 10, || {
+        bridge.state().not_driving == 1
+    });
     // Still heard: none of this stops the bridge.
     assert!(receiving(&feed_state_when(
         &bridge,

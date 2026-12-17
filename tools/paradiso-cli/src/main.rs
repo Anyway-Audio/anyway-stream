@@ -2052,7 +2052,11 @@ fn receive(
                 eprintln!("{line}");
             }
             let card = card::start_source(&ask.name, channels, rate, cycle, force)?;
-            card_watch = Some(rate_match::Watch::new(rate, force.is_some()));
+            card_watch = Some(rate_match::Watch::new(
+                rate,
+                force.is_some(),
+                local_now_ns(),
+            ));
             if card_headroom {
                 card.allow_headroom();
             }
@@ -3128,7 +3132,7 @@ fn send(
             eprintln!("Programs can play to {}", card.description);
             Feeding::Card(Box::new(CardSource {
                 card,
-                watch: rate_match::Watch::new(format.rate, force.is_some()),
+                watch: rate_match::Watch::new(format.rate, force.is_some(), local_now_ns()),
                 rate: format.rate,
                 cycle,
                 told: card::GraphRate::Unknown,

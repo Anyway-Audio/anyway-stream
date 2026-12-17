@@ -21,11 +21,19 @@ pub const MATCH_PROBE_NS: i64 = 2_000_000_000;
 #[cfg_attr(not(all(target_os = "linux", feature = "pipewire")), allow(dead_code))]
 pub const NOT_DRIVING_RUN: u32 = 50;
 
+/// How long a node made with the force has to start streaming before the
+/// force is taken as not taken (PM ruling on review I3): a forced node
+/// that has not run must not move the graph later, with no survey.
+pub const START_DEADLINE_NS: i64 = 5_000_000_000;
+
 /// What the probe of a forced rate saw.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProbeEvent {
     /// The graph runs at the stream's rate.
     Matched,
+    /// The node did not stream within [`START_DEADLINE_NS`] of its
+    /// creation: the force is taken as not taken.
+    NotStarted,
     /// The graph did not move within [`MATCH_PROBE_NS`]: it runs at
     /// `graph` Hz.
     NotTaken { graph: u32 },
@@ -53,14 +61,17 @@ enum ProbeState {
 #[derive(Clone, Debug)]
 pub struct MatchProbe {
     rate: u32,
+    /// When the forced node was made, in local ns.
+    made: i64,
     state: ProbeState,
 }
 
 impl MatchProbe {
-    /// A probe for a card forced to `rate`.
-    pub fn new(rate: u32) -> MatchProbe {
+    /// A probe for a card forced to `rate`, made at local time `made`.
+    pub fn new(rate: u32, made: i64) -> MatchProbe {
         MatchProbe {
             rate,
+            made,
             state: ProbeState::Probing { since: None },
         }
     }
@@ -70,6 +81,12 @@ impl MatchProbe {
     /// (the node streaming and cycling).
     pub fn see(&mut self, now: i64, graph: u32) -> Option<ProbeEvent> {
         if graph == 0 {
+            // Not streamed yet: past the deadline, the force goes.
+            let waiting = self.state == ProbeState::Probing { since: None };
+            if waiting && now - self.made >= START_DEADLINE_NS {
+                self.state = ProbeState::Unforced;
+                return Some(ProbeEvent::NotStarted);
+            }
             return None;
         }
         let at_rate = graph == self.rate;
@@ -160,16 +177,20 @@ pub struct Watch {
     remakes: u64,
     /// Whether the graph moved to the card's rate at some time.
     moved: bool,
+    /// Times the card was found not driving PipeWire's graph (§5.5).
+    not_driving: u64,
 }
 
 impl Watch {
-    /// A card at `rate`, made with the force (`forced`) or not.
-    pub fn new(rate: u32, forced: bool) -> Watch {
+    /// A card at `rate`, made with the force (`forced`) or not, at local
+    /// time `made`.
+    pub fn new(rate: u32, forced: bool, made: i64) -> Watch {
         Watch {
             rate,
-            probe: forced.then(|| MatchProbe::new(rate)),
+            probe: forced.then(|| MatchProbe::new(rate, made)),
             remakes: 0,
             moved: false,
+            not_driving: 0,
         }
     }
 
@@ -196,6 +217,18 @@ impl Watch {
                         "PipeWire did not move to {rate} Hz within {} s; the card was made \
                          again without the force (a short gap).",
                         MATCH_PROBE_NS / 1_000_000_000
+                    )),
+                    Act::Remake,
+                ]
+            }
+            ProbeEvent::NotStarted => {
+                self.probe = None;
+                self.remakes += 1;
+                vec![
+                    Act::Say(format!(
+                        "PipeWire did not start the card within {} s, so the force was not \
+                         taken; the card was made again without the force (a short gap).",
+                        START_DEADLINE_NS / 1_000_000_000
                     )),
                     Act::Remake,
                 ]
@@ -316,8 +349,10 @@ pub fn judge(force_shared: bool) -> Result<Result<Vec<String>, MatchRefusal>, St
 }
 
 /// One status tick of a card under [`Watch`]: says what changed, makes
-/// the card again (`remake`) when the probe says so, says when the card
-/// stopped driving (`not_driving`: now, and news), and gives the status
+/// the card again (`remake`) when the probe says so (a remake that fails
+/// ends the command with why: the card is gone then), says and counts
+/// when the card stopped driving (`not_driving`: now, and news), and
+/// gives the status
 /// line's words for the card: [`Watch::short`] of `plain`, and the times
 /// the card was made again while not 0.
 pub fn tick(
@@ -335,6 +370,7 @@ pub fn tick(
         }
     }
     if news {
+        watch.not_driving += 1;
         eprintln!("{NOT_DRIVING_WORDS}");
     }
     Ok(status(watch, not_driving, plain))
@@ -357,6 +393,13 @@ pub fn closing(watch: &Watch) -> Vec<String> {
         1 => lines.push("The card was made again once, without the force.".to_owned()),
         n => lines.push(format!(
             "The card was made again {n} times, without the force."
+        )),
+    }
+    match watch.not_driving {
+        0 => {}
+        1 => lines.push("The card did not drive PipeWire's graph once.".to_owned()),
+        n => lines.push(format!(
+            "The card did not drive PipeWire's graph {n} times."
         )),
     }
     lines.extend(watch.at_end().map(str::to_owned));
@@ -398,7 +441,7 @@ mod tests {
     /// T11 (a): the graph takes the force within 2 s: matched.
     #[test]
     fn t11a_a_force_taken_within_the_probe_is_matched() {
-        let mut probe = MatchProbe::new(44_100);
+        let mut probe = MatchProbe::new(44_100, 0);
         assert_eq!(probe.see(0, 0), None);
         assert_eq!(probe.see(S / 2, 48_000), None);
         assert_eq!(probe.see(S, 48_000), None);
@@ -411,7 +454,7 @@ mod tests {
     /// counted.
     #[test]
     fn t11b_a_force_not_taken_is_said_and_the_card_made_again_once() {
-        let mut watch = Watch::new(44_100, true);
+        let mut watch = Watch::new(44_100, true, 0);
         assert!(watch.see(0, 48_000).is_empty());
         assert!(watch.see(S, 48_000).is_empty());
         let acts = watch.see(2 * S, 48_000);
@@ -429,7 +472,7 @@ mod tests {
         assert_eq!(watch.remakes(), 1);
         assert!(!watch.forced());
         assert_eq!(watch.at_end(), None);
-        let mut probe = MatchProbe::new(44_100);
+        let mut probe = MatchProbe::new(44_100, 0);
         probe.see(0, 48_000);
         assert_eq!(
             probe.see(2 * S, 48_000),
@@ -441,7 +484,7 @@ mod tests {
     /// no "matched", and no second remake.
     #[test]
     fn t11c_a_graph_that_moves_after_the_remake_is_not_a_match() {
-        let mut watch = Watch::new(44_100, true);
+        let mut watch = Watch::new(44_100, true, 0);
         watch.see(0, 48_000);
         assert!(watch.see(2 * S, 48_000).contains(&Act::Remake));
         assert!(watch.see(5 * S, 44_100).is_empty());
@@ -454,7 +497,7 @@ mod tests {
     /// T11 (d): lost, then regained.
     #[test]
     fn t11d_a_match_lost_and_regained_is_said_each_time() {
-        let mut watch = Watch::new(44_100, true);
+        let mut watch = Watch::new(44_100, true, 0);
         assert_eq!(
             watch.see(0, 44_100),
             [Act::Say(
@@ -486,9 +529,47 @@ mod tests {
         assert_eq!(watch.short("native rate", true), "not driving");
     }
 
+    /// I3 (PM ruling): a forced node that has not streamed within 5 s of
+    /// its creation is made again without the force, said as not taken,
+    /// and is then never "matched": a force left on it must not move the
+    /// graph later, without a survey.
+    #[test]
+    fn t11e_a_forced_node_that_never_streams_is_made_again_without_the_force() {
+        let mut watch = Watch::new(44_100, true, S);
+        assert!(watch.see(S, 0).is_empty());
+        assert!(watch.see(5 * S, 0).is_empty());
+        assert!(watch.see(6 * S - 1, 0).is_empty());
+        assert_eq!(
+            watch.see(6 * S, 0),
+            [
+                Act::Say(
+                    "PipeWire did not start the card within 5 s, so the force was not taken; \
+                     the card was made again without the force (a short gap)."
+                        .into()
+                ),
+                Act::Remake
+            ]
+        );
+        assert_eq!(watch.remakes(), 1);
+        assert!(!watch.forced());
+        assert!(watch.see(7 * S, 44_100).is_empty());
+        assert_eq!(watch.short("native rate", false), "native rate");
+        assert_eq!(watch.at_end(), None);
+        // A node that streams in time is probed as before.
+        let mut late = Watch::new(44_100, true, 0);
+        assert!(late.see(4 * S, 0).is_empty());
+        assert!(late.see(4 * S + 1, 48_000).is_empty());
+        assert!(late.see(5 * S, 48_000).is_empty());
+        assert!(late
+            .see(6 * S, 44_100)
+            .iter()
+            .any(|act| matches!(act, Act::Say(_))));
+        assert_eq!(late.remakes(), 0);
+    }
+
     #[test]
     fn under_keep_the_watch_says_nothing() {
-        let mut watch = Watch::new(44_100, false);
+        let mut watch = Watch::new(44_100, false, 0);
         assert!(watch.see(0, 48_000).is_empty());
         assert!(watch.see(9 * S, 44_100).is_empty());
         assert_eq!(watch.short("native rate", false), "native rate");
@@ -527,7 +608,7 @@ mod tests {
 
     #[test]
     fn the_status_line_and_the_closing_lines_count_the_remakes() {
-        let mut watch = Watch::new(44_100, true);
+        let mut watch = Watch::new(44_100, true, 0);
         watch.see(0, 48_000);
         assert_eq!(status(&watch, false, "native rate"), "native rate");
         assert!(closing(&watch).is_empty());
@@ -540,14 +621,31 @@ mod tests {
             closing(&watch),
             ["The card was made again once, without the force."]
         );
-        let mut moved = Watch::new(44_100, true);
+        let mut moved = Watch::new(44_100, true, 0);
         moved.see(0, 44_100);
         assert_eq!(closing(&moved), [RESTORE_WORDS]);
     }
 
+    /// §5.5: not driving is said and counted, at the end.
+    #[test]
+    fn not_driving_is_counted_and_said_at_the_end() {
+        let mut watch = Watch::new(44_100, false, 0);
+        tick(&mut watch, 0, 48_000, (true, true), "plain", || Ok(())).unwrap();
+        tick(&mut watch, S, 48_000, (true, false), "plain", || Ok(())).unwrap();
+        assert_eq!(
+            closing(&watch),
+            ["The card did not drive PipeWire's graph once."]
+        );
+        tick(&mut watch, 2 * S, 48_000, (true, true), "plain", || Ok(())).unwrap();
+        assert_eq!(
+            closing(&watch),
+            ["The card did not drive PipeWire's graph 2 times."]
+        );
+    }
+
     #[test]
     fn a_remake_that_fails_ends_the_tick_with_why() {
-        let mut watch = Watch::new(44_100, true);
+        let mut watch = Watch::new(44_100, true, 0);
         let mut asked = 0;
         tick(&mut watch, 0, 48_000, (false, false), "plain", || Ok(())).unwrap();
         let ended = tick(&mut watch, 2 * S, 48_000, (false, false), "plain", || {

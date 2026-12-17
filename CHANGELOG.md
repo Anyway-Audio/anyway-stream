@@ -194,7 +194,12 @@ test-support constructor `Silence::rate` takes it.
   and at the end); a match lost and regained is said; the status line
   says `matched`, `match lost` or `not driving` (50 cycles in a row on
   which the card did not drive PipeWire's graph). When it cannot match it
-  says why and PipeWire converts. `receive --play`, `--device` and `send
+  says why and PipeWire converts. The survey leaves out this process's
+  own nodes by process id only (another card of the same name counts),
+  and settings it cannot read fail closed. A forced node that has not
+  streamed within 5 s is made again without the force. The card's stream
+  is taken down as disconnect, listener, stream, so the real-time
+  callback never runs on what is freed. `receive --play`, `--device` and `send
   --input`, `--input-device` refuse both options: `this command resamples
   (its card runs on its own clock); --rate-mismatch is for the card
   commands.`; without `--card` they are refused, and
@@ -209,7 +214,8 @@ test-support constructor `Silence::rate` takes it.
   card again, said as `Programs using the card were disconnected.`), and
   `CardHost::news` with `CardNews` (`NotTaken`, `MatchLost`,
   `MatchRegained`, `NotDriving`), told as `Told::GraphStayed`,
-  `Told::MatchLost`, `Told::MatchRegained` and `Told::NotDriving`. The
+  `Told::MatchLost`, `Told::MatchRegained` and `Told::NotDriving`
+  (counted as `BridgeState::not_driving`). The
   fake card can make itself again on a move, have a program connected,
   and tell news (`FakeCardHandle::remake_on_rerate`, `connect_program`,
   `surveys`, `tell`, `remakes`).

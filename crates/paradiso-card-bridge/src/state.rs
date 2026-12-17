@@ -489,6 +489,9 @@ pub struct BridgeState {
     /// made again to move it, or without the force its graph did not
     /// take. 0 for a card moved in place.
     pub remakes: u64,
+    /// Times the host said its card does not drive its graph, since the
+    /// start ([`Told::NotDriving`](crate::Told::NotDriving)).
+    pub not_driving: u64,
     /// Why the bridge stopped by itself, if it did.
     pub stopped: Option<Stopped>,
     /// Why the PTP service could not start, when the bridge went on without
@@ -517,6 +520,7 @@ impl Default for BridgeState {
             match_refusals: 0,
             rerates: 0,
             remakes: 0,
+            not_driving: 0,
             stopped: None,
             ptp_error: None,
         }

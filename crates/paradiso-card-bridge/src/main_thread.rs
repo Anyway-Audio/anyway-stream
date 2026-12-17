@@ -682,6 +682,8 @@ pub(crate) struct Main<N: Network> {
     pub(crate) matched_from: Option<u32>,
     /// Times the host made its card again ([`CardHost::remakes`](crate::CardHost::remakes)).
     pub(crate) remakes: u64,
+    /// Times the host said its card does not drive its graph.
+    pub(crate) not_driving: u64,
     /// A move of the card's rate asked and not yet carried out
     /// ([`Main::rerate_asked`]): no receive is started meanwhile.
     pub(crate) rerate: Option<Rerate>,
@@ -769,6 +771,7 @@ impl<N: Network> Main<N> {
             rerates: 0,
             matched_from: None,
             remakes: 0,
+            not_driving: 0,
             rerate: None,
             link_offset_ms: None,
             next_feed,
@@ -1538,7 +1541,10 @@ impl<N: Network> Main<N> {
             },
             CardNews::MatchLost { graph } => Told::MatchLost { graph, card },
             CardNews::MatchRegained => Told::MatchRegained { rate: card },
-            CardNews::NotDriving => Told::NotDriving,
+            CardNews::NotDriving => {
+                self.not_driving += 1;
+                Told::NotDriving
+            }
         };
         self.to_tell.push(told);
     }

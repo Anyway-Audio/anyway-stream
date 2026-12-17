@@ -507,15 +507,22 @@ reason said once, when:
   overrides this too;
 - the `settings` metadata's `clock.force-rate` is not 0: the user's own
   setting wins over `--force-shared-rate`;
+- the `settings` metadata could not be read, or its `clock.force-rate`
+  is not a number;
 - PipeWire could not be surveyed within 2 s.
 
-Paradiso's own nodes, and driver-only nodes (`support.node.driver`,
-`Dummy-Driver`, `Freewheel-Driver`), are left out.
+This process's own nodes (by `application.process.id`), and driver-only
+nodes (`support.node.driver`, `Dummy-Driver`, `Freewheel-Driver`), are
+left out. A node is never left out for its name: another Paradiso card
+of the same name (the default names are shared) counts.
 
 Otherwise the node is made with `node.force-rate = <rate>` beside its
-`node.rate` (never 0, and never `clock.force-rate`), and probed: if the
-graph is not at the card's rate within 2 s of its first cycles, the card
-is made again without the force (`PipeWire did not move to 44100 Hz
+`node.rate` (never 0, and never `clock.force-rate`), and probed. If the node has not streamed within 5 s of its creation, it
+is made again without the force (`PipeWire did not start the card within
+5 s, so the force was not taken; ...`): a forced node that has not run
+must not move the graph later, with no survey. If the graph is not at
+the card's rate within 2 s of its first cycles, the card is made again
+without the force (`PipeWire did not move to 44100 Hz
 within 2 s; the card was made again without the force (a short gap).`),
 counted on the status line and at the end, and PipeWire converts. A
 graph moved away later (another program's force, or the user's) is said
@@ -525,7 +532,8 @@ card is not stopped. The status line says `matched`, `match lost`, or
 `not driving`, the last after 50 cycles in a row on which the card,
 streaming, did not drive the graph (`pw_stream_is_driving`): another
 device's clock then times it, and its drift shows as dropped and padded
-blocks. At the end, after a match: `PipeWire may return to its own rate
+blocks; it is counted at the end. A card that cannot be made again ends
+the command with why. At the end, after a match: `PipeWire may return to its own rate
 once nothing is playing.`
 
 The probe, the loss and the not-driving count are read once a second,

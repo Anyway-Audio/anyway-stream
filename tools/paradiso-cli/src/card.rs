@@ -658,6 +658,8 @@ mod pw {
             let stream = self.made.recv().map_err(|_| gone())??;
             self.stream = stream as *mut pw::sys::pw_stream;
             self.driving.set(NotDriving::default());
+            // The old stream's last reading is not the new one's.
+            self.graph_rate.store(0, Ordering::Relaxed);
             Ok(())
         }
 
