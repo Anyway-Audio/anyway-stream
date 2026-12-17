@@ -111,6 +111,10 @@
 //! one for each variant with fields), and the module `fake`: a sound card
 //! and a network in memory, to own, size, name, start, feed and stop a
 //! bridge on, on every system (`Owned::start_in_memory`).
+//!
+//! Module [`pipewire`]: the survey and the probe of PipeWire's graph, for
+//! cards that live in it. Feature `pipewire` (Linux only) adds what talks
+//! to PipeWire itself.
 
 #![warn(missing_docs)]
 
@@ -126,6 +130,7 @@ pub mod line;
 #[cfg(target_os = "macos")]
 mod mac;
 mod main_thread;
+pub mod pipewire;
 mod rt;
 mod rules;
 mod state;

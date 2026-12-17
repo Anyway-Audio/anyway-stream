@@ -1066,7 +1066,10 @@ mod pw {
         // (resampler-design §5.1): the explicit rate, never 0, set only
         // at creation.
         if let Some(force) = force {
-            props.insert(crate::survey::FORCE_RATE, force.to_string());
+            props.insert(
+                paradiso_card_bridge::pipewire::FORCE_RATE,
+                force.to_string(),
+            );
         }
         let stream = pw::stream::StreamBox::new(core, "paradiso", props)?;
 
