@@ -5,8 +5,9 @@
 //! `--rate-mismatch match` on the PipeWire cards (`receive --card`, `send
 //! --card`; resampler-design §5): what is decided at start, the probe of
 //! the forced rate and what follows it ([`Watch`]), and whether the card
-//! drives PipeWire's graph ([`NotDriving`]). Pure: no PipeWire here, so
-//! built and tested everywhere.
+//! drives PipeWire's graph
+//! ([`paradiso_card_bridge::pipewire::NotDriving`]). Pure: no PipeWire
+//! here, so built and tested everywhere.
 
 use paradiso_card_bridge::{MatchRefusal, RateMismatch};
 
