@@ -930,6 +930,9 @@ impl RavennaBrowser {
     /// server, and every description is fetched from its device.
     pub fn start_with_server(server: SocketAddrV4, domain: &str) -> io::Result<Self> {
         let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+        // A server not listening answers with an ICMP port-unreachable,
+        // which Windows would report on the next read.
+        net::ignore_port_unreachable(&socket2::SockRef::from(&socket))?;
         socket.set_read_timeout(Some(Duration::from_millis(50)))?;
         Self::run(socket, server, Browser::in_domain(domain))
     }
@@ -1043,7 +1046,11 @@ impl RavennaBrowser {
                             }
                         }
                         Ok(_) => Vec::new(),
-                        Err(error) if net::is_timeout(&error) || net::is_interrupted(&error) => {
+                        Err(error)
+                            if net::is_timeout(&error)
+                                || net::is_interrupted(&error)
+                                || net::is_datagram_error(&error) =>
+                        {
                             Vec::new()
                         }
                         Err(_) => {

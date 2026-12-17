@@ -267,7 +267,15 @@ impl Browser {
                 let mut buf = [0u8; 4096];
                 let packet = match socket.recv_from(&mut buf) {
                     Ok((length, _)) => Some(length),
-                    Err(error) if net::is_timeout(&error) || net::is_interrupted(&error) => None,
+                    // One datagram's error (Windows: an announcement
+                    // longer than the buffer) is not the socket's.
+                    Err(error)
+                        if net::is_timeout(&error)
+                            || net::is_interrupted(&error)
+                            || net::is_datagram_error(&error) =>
+                    {
+                        None
+                    }
                     Err(error) => {
                         // Do not let a caller that loops spin on a socket that keeps failing.
                         std::thread::sleep(Duration::from_millis(50));

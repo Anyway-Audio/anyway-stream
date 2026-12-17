@@ -396,7 +396,8 @@ impl DescriptionWatch {
                                     Ok((length, from)) => (length, from.ip()),
                                     Err(error)
                                         if net::is_timeout(&error)
-                                            || net::is_interrupted(&error) =>
+                                            || net::is_interrupted(&error)
+                                            || net::is_datagram_error(&error) =>
                                     {
                                         continue
                                     }

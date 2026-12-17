@@ -1374,8 +1374,15 @@ impl ReceiveSession {
                         }
                         // A read that timed out did not fail: the socket
                         // works, and the stream is only silent.
+                        // Nor did one that failed for one datagram only
+                        // (Windows: too long for the buffer, or a stale
+                        // ICMP report).
                         let failed = match &result {
-                            Err(error) if !net::is_timeout(error) => Some(error.to_string()),
+                            Err(error)
+                                if !net::is_timeout(error) && !net::is_datagram_error(error) =>
+                            {
+                                Some(error.to_string())
+                            }
                             _ => None,
                         };
                         leg.note_read(failed, &failure);
@@ -1387,6 +1394,15 @@ impl ReceiveSession {
                             }
                             Ok(received) => received,
                             Err(error) if net::is_timeout(&error) => continue,
+                            // Read again at once: a pause per datagram
+                            // would let a stream of long ones silence the
+                            // stream. A long one is refused, as below.
+                            Err(error) if net::is_datagram_error(&error) => {
+                                if net::is_too_long(&error) {
+                                    recover(&receiver).count_rejected();
+                                }
+                                continue;
+                            }
                             Err(_) => {
                                 // Not a spin: a socket that stays broken is
                                 // asked again every 50 ms.

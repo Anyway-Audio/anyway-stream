@@ -1622,6 +1622,15 @@ fn spawn_receiver(
                         }
                     }
                     Err(error) if net::is_timeout(&error) => {}
+                    // One datagram's error (Windows: one too long for the
+                    // buffer, or a stale ICMP report): read again at once.
+                    // A pause here would leave Syncs queued meanwhile to
+                    // be stamped late, as they are stamped after the read.
+                    Err(error) if net::is_datagram_error(&error) => {
+                        if net::is_too_long(&error) {
+                            clock.discarded.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
                     Err(_) => std::thread::sleep(Duration::from_millis(50)),
                 }
             }
