@@ -3,8 +3,8 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! A playout renders on a sound card's real-time thread: once it is
-//! built, rendering a block neither allocates nor frees, at any stream and
-//! card rate it takes and at blocks up to `MAX_BLOCK_FRAMES` card frames
+//! built, rendering a block neither allocates nor frees, at any source and
+//! output rate it takes (halfband stages included) and at blocks up to `MAX_BLOCK_FRAMES` card frames
 //! (8192). Before this test, a 4:1 rate (176.4 or 192 kHz on a 44.1 or
 //! 48 kHz card) with 4096-frame blocks asked for memory in every playout's
 //! first such block.
@@ -115,7 +115,11 @@ fn rendering_allocates_nothing_at_any_rate_pair_and_block_up_to_the_largest() {
         counted(|| drop(std::hint::black_box(vec![0u8; 64]))),
         (1, 1)
     );
-    let rates = [44_100, 48_000, 88_200, 96_000, 176_400, 192_000];
+    // Every stream rate, and capture cards' rates up to 768 kHz (one to
+    // four halfband stages ahead of the kernel).
+    let rates = [
+        44_100, 48_000, 88_200, 96_000, 176_400, 192_000, 352_800, 384_000, 705_600, 768_000,
+    ];
     let mut failed = Vec::new();
     for stream in rates {
         for card in [44_100, 48_000, 96_000] {

@@ -49,19 +49,21 @@ const PINNED: [(usize, u32, usize, u64); 7] = [
 ];
 
 /// (stream rate, channels, device rate, block, hash): streams at other
-/// rates than 48 kHz, made with the code before the playout pre-decimated
-/// (commit 7d4005c). The ones whose stream is at least twice the card's
-/// rate were made again when it did, on purpose; the others did not change.
+/// rates than 48 kHz, first made with the code before the playout halved
+/// a fast stream ahead of its kernel (commit 4dc824f). The seven whose
+/// stream is at least twice the card's rate were made again when it did,
+/// on purpose: they go through the halfbands now. 44.1 to 48 kHz and 96 to
+/// 96 kHz kept their hashes, as did every 48 kHz row above.
 const PINNED_RATES: [(u32, usize, u32, usize, u64); 9] = [
     (44_100, 2, 48_000, 512, 0x98d9_cd2f_d8ec_4e77),
     (96_000, 2, 96_000, 512, 0xd6f7_71d7_057e_994c),
-    (96_000, 2, 48_000, 512, 0x1944_0dc8_b119_6621),
-    (192_000, 2, 48_000, 512, 0x6eac_1666_89d1_c358),
-    (192_000, 2, 96_000, 512, 0x2874_d914_3201_ead5),
-    (88_200, 2, 44_100, 512, 0x6778_fe23_2168_5bd5),
-    (176_400, 2, 44_100, 512, 0x392c_998c_38ce_797a),
-    (96_000, 2, 44_100, 512, 0x82b0_5b2a_626a_0f37),
-    (192_000, 2, 44_100, 512, 0x152f_6d9e_5809_c644),
+    (96_000, 2, 48_000, 512, 0x42e4_16b4_b287_302f),
+    (192_000, 2, 48_000, 512, 0x3f7c_12f5_2ddc_ef66),
+    (192_000, 2, 96_000, 512, 0xee15_089e_5887_83dd),
+    (88_200, 2, 44_100, 512, 0x7ffa_42ac_8a96_8926),
+    (176_400, 2, 44_100, 512, 0x5f67_78f0_aa04_da14),
+    (96_000, 2, 44_100, 512, 0xa412_1cf0_0b87_a6b9),
+    (192_000, 2, 44_100, 512, 0x303f_b7a8_1709_59ee),
 ];
 
 /// The same, for [`restarts`].

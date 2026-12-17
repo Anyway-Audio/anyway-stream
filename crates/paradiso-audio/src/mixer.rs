@@ -27,7 +27,6 @@ use std::sync::Arc;
 use paradiso::anchor::{Anchor, MediaAnchor};
 use paradiso::clock::{ClockModel, ClockSource, MediaClock};
 use paradiso::playout::{LinkOffset, OffsetStep, Playout};
-use paradiso::resample::TAPS;
 use paradiso::ring::RingReader;
 
 use crate::{PlayerStats, NOT_KNOWN, RESERVED_FRAMES};
@@ -310,7 +309,7 @@ impl FeedState {
         // ahead.
         let block = (frames as f64 * self.rate_ratio).ceil() as u32;
         let delay = (ahead as f64 * media.sample_rate as f64 / 1e9).ceil() as u32;
-        let card = delay + block + (TAPS / 2) as u32;
+        let card = delay + block + self.playout.reach_ahead();
         match self.link_offset.before_block(card, block) {
             OffsetStep::Settling => {
                 self.playout.deliver_silence(frames, Some(play_local));
@@ -342,7 +341,7 @@ impl FeedState {
             .underrun_frames
             .store(self.reader.underrun_frames(), Ordering::Relaxed);
         if let (Some(newest), Some((next, _))) = (newest, self.playout.position()) {
-            let needed = next.wrapping_add((TAPS / 2) as u32);
+            let needed = next.wrapping_add(self.playout.reach_ahead());
             let margin = newest.wrapping_sub(needed) as i32;
             let margin_us = margin as i64 * 1_000_000 / media.sample_rate as i64;
             shared.margin_us.fetch_min(margin_us, Ordering::Relaxed);
@@ -406,7 +405,9 @@ impl FeedState {
         if !self.started {
             if let (Some(first), Some((next, _))) = (self.first_head, self.playout.position()) {
                 let block_start = next.wrapping_sub(block);
-                if block_start.wrapping_sub(first) as i32 >= TAPS as i32 {
+                // Twice the reach ahead: the reach behind is a frame less.
+                let reach = 2 * self.playout.reach_ahead();
+                if block_start.wrapping_sub(first) as i32 >= reach as i32 {
                     self.started = true;
                     self.just_started = true;
                 }

@@ -26,7 +26,6 @@ use std::sync::Arc;
 use crate::clock::{ClockModel, MediaClock};
 use crate::playout::{FrameSource, Playout};
 use crate::proto::pcm::Encoding;
-use crate::resample::TAPS;
 use crate::ring::{self, RingReader, RingWriter, Snapshot};
 use crate::send_session::{
     check_channels, check_format, PacketSource, SendError, FRAMES_PER_PACKET, SAMPLE_RATE,
@@ -330,7 +329,7 @@ impl PacketSource for CaptureSource {
             Some(target) => {
                 self.playout.render(&mut self.reader, target, block);
                 if let Some((next, _)) = self.playout.position() {
-                    let needed = next.wrapping_add((TAPS / 2) as u32);
+                    let needed = next.wrapping_add(self.playout.reach_ahead());
                     let margin = self.reader.head().wrapping_sub(needed) as i32;
                     self.margin_frames = self.margin_frames.min(margin);
                 }
