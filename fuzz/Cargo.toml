@@ -19,6 +19,9 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 paradiso-proto = { path = "../crates/paradiso-proto" }
 paradiso-dns = { path = "../crates/paradiso-dns" }
+# For the AM824 reader and the receiver, which interpret what the parsers
+# read (no I/O is used).
+paradiso = { path = "../crates/paradiso" }
 
 [workspace]
 
@@ -74,6 +77,13 @@ bench = false
 [[bin]]
 name = "pcm_decode"
 path = "fuzz_targets/pcm_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "am824_reader"
+path = "fuzz_targets/am824_reader.rs"
 test = false
 doc = false
 bench = false
