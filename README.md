@@ -981,14 +981,24 @@ Limits, plainly:
   it. A misconfigured leg heard first is the one played;
   `ReceiveEvent::LegsDisagree` names the leg played and the leg that
   disagrees with it.
-- Another sender on a leg (another SSRC) is taken only after 50 of its
-  packets in a row with no leg bringing the stream between them. A
-  pause or burst loss of the leg played shorter than that does not move
-  the stream to a misconfigured or unpaired sender. When both legs bring
-  the same new SSRC (a sender restart both paths carry), it is taken at
-  once. A switch to another sender that only one leg brings, as when the
-  other leg is cut, leaves a gap of about 100 ms (96 ms measured on
-  loopback).
+- A leg that has never brought the stream (a misconfigured or unpaired
+  sender: another SSRC, or the stream's SSRC with another timestamp
+  base) is taken only after a run of at least 50 of its packets and
+  50 ms of media with no leg bringing the stream between them. A pause
+  or burst loss of the leg played shorter than that, at any packet time,
+  does not move the stream to it. The limit, plainly: a foreign sender
+  that both legs bring, or one leg bringing both streams while the other
+  brings the foreign one, is taken once the leg played has been silent
+  for the down time (10 ms, or 8 packet times if longer). And a leg that
+  carried the stream and then alone took another timestamp base under
+  its SSRC is taken as its sender restarting, as one leg alone would.
+- Switch times, for 1 ms packets: a sender restart that both legs bring
+  is taken by the merger as soon as no leg delivers the old stream (a
+  new SSRC then still needs the receiver's 50 packets, as on one leg). A switch
+  to a sender that only one leg brings, as when the other leg is cut,
+  leaves a gap of about 100 ms: 50 ms of the merger's run and 50 packets
+  of the receiver's (96 ms measured on loopback). At 125 us packets the
+  run is 50 ms (400 packets), then the receiver's 50 packets (6.25 ms).
 
 ## On a fresh Linux machine
 

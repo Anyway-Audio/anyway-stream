@@ -859,38 +859,56 @@ fn a_misconfigured_leg_heard_first_is_played_and_the_other_is_said_once() {
     assert_eq!((counts.restarts(), counts.lost), (0, 0), "{counts:?}");
 }
 
-/// The PM's ruling on the merger's follow rule: leg A, the stream
+/// The PM's rulings on the merger's follow rule: leg A, the stream
 /// played, pauses for 10, 20 and 30 ms (its packets lost) while leg B,
-/// on another SSRC, keeps sending. Leg B's run of packets starts over
-/// each time leg A brings the stream, so it never reaches the 50 a
-/// switch needs: the stream stays leg A's, and only the paused packets
-/// are missing.
+/// misconfigured, keeps sending: on another SSRC, or on the stream's SSRC
+/// with another timestamp base. Leg B never brought the stream, so its
+/// run of packets starts over each time leg A brings the stream, and
+/// never reaches the 50 packets and 50 ms a switch needs: the stream
+/// stays leg A's, and only the paused packets are missing.
 #[test]
 fn a_pause_of_the_leg_played_does_not_move_the_stream_to_a_disagreeing_leg() {
     let _turn = one_at_a_time();
     if !can_run(false) {
         return;
     }
-    let Some(mut pair) = Pair::groups([group(41), group(42)], [LO, LO]) else {
-        return;
-    };
-    let n = 2000;
-    let mut script = Script::new(n, 1);
-    script.b_ssrc = SSRC + 1;
-    script.exact = false;
-    let paused: Vec<u32> = (500..510).chain(1000..1020).chain(1500..1530).collect();
-    script.drop_a = paused.iter().copied().collect();
-    let gaps = pair.send(&script);
-    assert_eq!(gaps, paused, "only the paused packets are missing");
-    let [a, b] = pair.legs();
-    assert_eq!((a.first, b.first), (n as u64 - 60, 0), "{a:?} {b:?}");
-    assert_eq!(b.ssrc_differs, n as u64, "{b:?}");
-    let counts = pair.session.counts();
-    assert_eq!(
-        (counts.ssrc_changes, counts.other_senders, counts.restarts()),
-        (0, 0, 0),
-        "{counts:?}"
-    );
+    for (what, groups) in [("ssrc", [41, 42]), ("timestamp", [43, 44])] {
+        let Some(mut pair) = Pair::groups([group(groups[0]), group(groups[1])], [LO, LO]) else {
+            return;
+        };
+        let n = 2000;
+        let mut script = Script::new(n, 1);
+        if what == "ssrc" {
+            script.b_ssrc = SSRC + 1;
+        } else {
+            script.b_timestamp_offset = 12_345;
+        }
+        script.exact = false;
+        let paused: Vec<u32> = (500..510).chain(1000..1020).chain(1500..1530).collect();
+        script.drop_a = paused.iter().copied().collect();
+        let gaps = pair.send(&script);
+        // The merger's decisions, exact: every packet of leg A's handed
+        // on, none of leg B's, no restart.
+        let [a, b] = pair.legs();
+        assert_eq!(
+            (a.first, b.first),
+            (n as u64 - 60, 0),
+            "{what}: {a:?} {b:?}"
+        );
+        assert_eq!(b.held_back, n as u64, "{what}: {b:?}");
+        let counts = pair.session.counts();
+        assert_eq!(
+            (counts.ssrc_changes, counts.other_senders, counts.restarts()),
+            (0, 0, 0),
+            "{what}: {counts:?}"
+        );
+        // What the player saw: the paused packets missing, and any other
+        // gap only a packet this machine stored after its play (a loaded
+        // machine's stall: seen once, 21 packets), counted late.
+        assert!(paused.iter().all(|i| gaps.contains(i)), "{what}: {gaps:?}");
+        let extra = gaps.iter().filter(|i| !paused.contains(i)).count() as u64;
+        assert_eq!(counts.late, extra, "{what}: {gaps:?} {counts:?}");
+    }
 }
 
 /// Design test 7, second half, the degrade ruled in the design (Q3):
@@ -1504,8 +1522,8 @@ fn a_measured_need_beyond_the_allowance_is_capped_and_said_once() {
     // At least 20 ms of delay, the 5 ms spare, and part of the 1 ms
     // packet. Above, this machine's own delays in sending and reading,
     // which a loaded machine adds to the high-water (seen: 26 ms idle,
-    // up to 39 ms with every core busy), so bounded loosely.
-    assert!((25 * MS..100 * MS).contains(&needed_ns), "{needed_ns}");
+    // up to 39 ms with every core busy), so bounded at 60 ms.
+    assert!((25 * MS..60 * MS).contains(&needed_ns), "{needed_ns}");
     assert!(
         (session.read_behind_frames() as i64) * 1000 / RATE as i64 == 20,
         "not raised: {}",
