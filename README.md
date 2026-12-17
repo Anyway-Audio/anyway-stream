@@ -35,11 +35,11 @@ On crates.io as beta 1 while it is tested against hardware: `paradiso-proto`
 and `paradiso-dns` are frozen, while `paradiso` and `paradiso-audio` may
 still change before the 1.0 release candidate (see
 [docs/stability.md](docs/stability.md)); the sound cards stay alpha. The
-library: `paradiso = "0.1.0-beta.1"` (with `paradiso-audio` 0.1.0-beta.1,
-`paradiso-proto` 0.1.0-beta.1 and `paradiso-dns` 0.1.0-beta.1). What changed, crate by crate:
+library: `paradiso = "0.1.0-beta.2"` (with `paradiso-audio` 0.1.0-beta.2,
+`paradiso-proto` 0.1.0-beta.2 and `paradiso-dns` 0.1.0-beta.1). What changed, crate by crate:
 [CHANGELOG.md](CHANGELOG.md).
 
-The command: `cargo install paradiso-cli@0.1.0-beta.1`, or build it from
+The command: `cargo install paradiso-cli@0.1.0-beta.2`, or build it from
 this repository with `cargo build --release -p paradiso-cli` (the program
 is `target/release/paradiso`). The first `cargo install` takes minutes: it
 downloads the crates and the crates.io index. The compile itself takes
@@ -85,7 +85,7 @@ the command: they stay alpha, and change on their own schedule. How to
 build and use them is unchanged: [macos-driver/docs/sound-card.md](macos-driver/docs/sound-card.md)
 and [docs/linux-sound-card.md](docs/linux-sound-card.md).
 
-**Versions.** The path was alpha.N, now `0.1.0-beta.1`, then release
+**Versions.** The path was alpha.N, now `0.1.0-beta.2`, then release
 candidates, then 1.0. 1.0 needs ST 2110-30, ST 2022-7 and Windows support.
 Of these, only the sending side of ST 2022-7 is built so far, tested on
 loopback only (see "Sending on two networks" below). What is frozen at beta 1:
@@ -107,35 +107,64 @@ reports go through the issue forms; security reports privately (see
 
 ## Changes
 
-Not yet released (`paradiso-proto`, additions only): `sdp::Group`,
-`Sdp::groups`, `Media::mid`, `sdp::Duplicates` (`Sdp::duplicates`,
-`new`, `mids`, `streams`, `into_parts`, `write_sdp`, `to_sdp`,
-`follow_grandmaster`), `sdp::DupError`,
-`sdp::DupField` and `sdp::MAX_MID_LEN` read and write a description that
-duplicates a stream over two or more paths with `a=group:DUP`
-(ST 2110-10 clause 8.5). Existing items, and the text the existing writer
-makes, do not change. Details in [CHANGELOG.md](CHANGELOG.md).
+What changed in 0.1.0-beta.2 (`paradiso-proto` is released with it, as
+0.1.0-beta.2, additions only; `paradiso-dns` is unchanged at 0.1.0-beta.1;
+the sound cards' crates are unchanged; crate by crate in
+[CHANGELOG.md](CHANGELOG.md)). Every pull request merged since
+0.1.0-beta.1 is covered: #53 to #57, #61, #62 and #69 to #72 touch published
+crates; #58 to #60 changed documentation and repository files only.
 
-Not yet released (`paradiso`): a stream can be sent to a unicast address
-(ST 2110-10 clause 6.5; not announced over SAP); `SendSession::description`
-and `paradiso send --sdp-out FILE` give the stream's description; after a
-stall of the sending thread the RTP sequence numbers skip as far as the
-timestamps (ST 2110-10 clause 7.7.1), so a receiver counts the packets
-not sent as lost (`SendSession::stalled_packets` counts them on the
-sending side). Details in [CHANGELOG.md](CHANGELOG.md).
-
-Not yet released (`paradiso`, additions only): a stream can be sent on two
-legs (SMPTE ST 2022-7): `SendConfig::secondary` with
-`send_session::SecondaryLeg`, `SendError::Legs`, and on `SendSession`
-`duplicates`, `leg_count`, `leg_sent`, `leg_failed`, `leg_away`,
-`leg_away_packets` and `leg_reopen_attempts`; `paradiso send` takes
-`--secondary-interface`, `--secondary-dest` and `--secondary-port`. A
-stream sent once is sent as before. See "Sending on two networks" below.
-
-Not yet released (`paradiso` and the command): an ST 2059-2 follower
-profile (`--ptp-profile st2059-2`, `PtpProfile`), follow only and tried
-on loopback only; and the PTP election now weighs two Announces naming
-one grandmaster by topology alone, as IEEE 1588-2019 9.3.4 asks.
+- Breaking, `paradiso` (#57): `net::hardware_address` is no longer
+  public. Since 0.1.0-beta.1 it returned a Mac's real Wi-Fi hardware
+  address and nothing outside the library called it. A PTP clock
+  identity is made as before; the macOS rule for it is now a pure
+  function tested on every system.
+- Changed, `paradiso` and the command (#62): PTP version 2.1 (IEEE
+  1588-2019, minorVersionPTP 1) is the default for `ptp`, `receive` and
+  `send`; `--ptp-minor-version 0` (or `ptp_minor_version = 0`) gives 2.0
+  back, for older gear. The card path still uses 2.0. A serving clock
+  now always sends the Follow_Up of a two-step Sync.
+- Changed, `paradiso`: `SendError::NotMulticast` no longer
+  refuses every unicast address, and `SendError::ControlBlock`,
+  `SendError::MixedLegs` and `SendError::Legs` are new (the library is not
+  frozen).
+- `paradiso-proto` (additions only): `sdp::Group`,
+  `Sdp::groups`, `Media::mid`, `sdp::Duplicates` (`Sdp::duplicates`, `new`,
+  `mids`, `streams`, `into_parts`, `write_sdp`, `to_sdp`,
+  `follow_grandmaster`), `sdp::DupError`, `sdp::DupField` and
+  `sdp::MAX_MID_LEN` read and write a description that duplicates a stream
+  over two or more paths with `a=group:DUP` (ST 2110-10 clause 8.5).
+  Existing items, and the text the existing writer makes, do not change.
+  (The semver job checks this.)
+- Sending: a stream can be sent to a unicast address
+  (not announced over SAP); `SendSession::description` and
+  `paradiso send --sdp-out FILE` give its description; sequence numbers
+  skip as far as the timestamps after a sender stall (ST 2110-10 clause
+  7.7.1); a stream can be sent on two legs (ST 2022-7:
+  `SendConfig::secondary`, `--secondary-interface`, `--secondary-dest`,
+  `--secondary-port`; loopback only); rates 44.1 to 192 kHz at AES67
+  packet times; no sending to the multicast control blocks; a media-level
+  source filter in the description; a refused DSCP marking is reported
+  (`dscp_warning`).
+- Receiving: a protected (SRTP) stream is refused,
+  not played as noise; include-mode source filters are joined as
+  source-specific; a stream with `a=mediaclk:sender` is timed from its own
+  packets; datagrams up to 8,952 bytes are read whole; the margin reads
+  `n/a` when no packet arrived; a description heard while a stream is
+  stopped is kept, and used when its packets return; work per packet on the
+  receiving thread is bounded; RAVENNA discovery is rate-limited and
+  bounded.
+- PTP: the follower reads ST 2059-2 rates (drift
+  at 128 Sync/s, Delay_Req spacing from the master's interval); a first
+  ST 2059-2 follower profile (`--ptp-profile st2059-2`, loopback only);
+  IEEE 1588-2019 details (flags, Delay_Req spacing, election by topology,
+  Announces counted by sequenceId); a followed master that looks
+  contested is said (`PtpEvent::MasterContested`); and hardening against
+  floods of forged Syncs, Delay_Reqs and Announces, bounded per source
+  (`docs/robustness.md` says what is and is not protected).
+- Groundwork, not reachable by users: an ST 2022-7 merger (receive) and
+  an SRTP transform with key management (feature `srtp`, off by default).
+  `fuzz/` has a `cargo fuzz` target for each network parser.
 
 What changed in 0.1.0-beta.1 (`paradiso-proto` and `paradiso-dns` are
 released with it, as 0.1.0-beta.1; crate by crate in
