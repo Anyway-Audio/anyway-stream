@@ -1219,10 +1219,12 @@ What exists today:
   followed between two processes, multicast DNS drivers, the bench
   tool's two roles). That job is not yet a required check.
 - On one real machine (Windows 11 Pro, x86-64, Rust 1.95 with the MSVC
-  toolchain, 2026-12-16), on loopback only: the workspace's tests pass
-  (1,366 passed, 0 failed, two left out: one 14-minute memory test, and
-  the one browse test that would bind port 5353 on every interface), and
-  so do the `test-hooks` loopback tests. `paradiso send --free-run` and
+  toolchain, 2026-12-16), on loopback only: one run of `cargo test
+  --workspace` on this tree gave 1,366 passed, 0 failed, 18
+  ignored (two tests left out: one 14-minute memory test, and the one
+  browse test that would bind port 5353 on every interface), and the
+  `test-hooks` loopback tests passed. At that time the machine accepted
+  loopback sends to groups nobody had joined (see below). `paradiso send --free-run` and
   `paradiso receive --sdp ... --stream-clock` on 127.0.0.1 carried a
   stream for 6 s: 6,003 packets, none lost (a debug build).
 - Windows pieces of the library: real-time scheduling for the threads
@@ -1242,7 +1244,9 @@ What exists today:
   datagram's (one longer than the buffer, `WSAEMSGSIZE`; an ICMP report
   of an earlier send, `WSAECONNRESET`, which is also turned off with
   `SIO_UDP_CONNRESET`) no longer pauses a receive thread. On loopback,
-  sockets are bound to 127.0.0.1, not 0.0.0.0.
+  `paradiso`'s PTP, RTP and SAP receivers are bound to 127.0.0.1, not
+  0.0.0.0 (the multicast DNS socket still is). Multicast DNS on more than
+  one interface at once has not been run on Windows.
 
 What does not exist yet:
 

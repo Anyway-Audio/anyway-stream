@@ -566,8 +566,11 @@ research behind the route is not in the repository.
   now hold a member, as the session tests did); and the bench listener's
   shutdown both ways at a session limit made the peer's next send fail
   with WSAECONNABORTED before it read the ABORT (it now ends its side,
-  and reads until the peer closes, for at most 1 s). After the fixes,
-  1,366 passed and 0 failed, and every `test-hooks` step above passed.
+  and reads until the peer closes, for at most 1 s). One run of the
+  final tree: 1,366 passed, 0 failed, 18 ignored, and every `test-hooks`
+  step above passed; the machine then accepted loopback sends to groups
+  nobody had joined, so CI's runner, which refuses them, is the stricter
+  check. Linux, same tree: 1,373 passed, 0 failed, 16 ignored.
   `paradiso send --free-run` and `receive --sdp --stream-clock` on
   127.0.0.1: 6,003 packets in 6 s, none lost.
 - **In the library, run under its tests on that one machine only** (never

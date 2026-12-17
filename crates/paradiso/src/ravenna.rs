@@ -932,7 +932,7 @@ impl RavennaBrowser {
         let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
         // A server not listening answers with an ICMP port-unreachable,
         // which Windows would report on the next read.
-        net::ignore_port_unreachable(&socket2::SockRef::from(&socket))?;
+        net::ignore_port_unreachable(&socket2::SockRef::from(&socket));
         socket.set_read_timeout(Some(Duration::from_millis(50)))?;
         Self::run(socket, server, Browser::in_domain(domain))
     }

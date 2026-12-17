@@ -171,8 +171,10 @@ impl SocketPlan {
         if self.packet_info {
             sys::enable_packet_info(&SockRef::from(&socket))?;
         }
+        // Best effort: a provider that refuses it leaves WSAECONNRESET to
+        // the receive, which reads past it anyway.
         #[cfg(windows)]
-        sys::ignore_port_unreachable(&SockRef::from(&socket))?;
+        let _ = sys::ignore_port_unreachable(&SockRef::from(&socket));
         let _ = socket.set_recv_buffer_size(1 << 18);
         socket.bind(&SockAddr::from(self.bind))?;
         Ok(socket.into())
@@ -526,28 +528,44 @@ mod sys {
         (length + align - 1) & !(align - 1)
     }
 
+    /// [`align_up`], or `None` where the sum would overflow.
+    fn align_up_checked(length: usize, align: usize) -> Option<usize> {
+        Some(length.checked_add(align - 1)? & !(align - 1))
+    }
+
     /// The `IN_PKTINFO` among the control messages in `control`, as
     /// ws2def.h's `WSA_CMSG_FIRSTHDR`, `WSA_CMSG_NXTHDR` and
     /// `WSA_CMSG_DATA` walk them. Read by offset, unaligned, never past
-    /// `control`.
+    /// `control`; every sum is checked, so a malformed length ends the
+    /// walk (it can neither overflow nor go backwards).
     pub(super) fn packet_info(control: &[u8]) -> Option<IN_PKTINFO> {
         let header_size = core::mem::size_of::<CMSGHDR>();
         // WSA_CMSGDATA_ALIGN: MAX_NATURAL_ALIGNMENT, the pointer size.
         let data_offset = align_up(header_size, core::mem::size_of::<usize>());
-        let mut offset = 0;
+        let mut offset = 0usize;
         let mut found = None;
-        while offset + header_size <= control.len() {
+        while offset
+            .checked_add(header_size)
+            .is_some_and(|end| end <= control.len())
+        {
             // SAFETY: `offset + header_size` is within `control`; read
             // unaligned, as plain integers.
             let header: CMSGHDR =
                 unsafe { core::ptr::read_unaligned(control[offset..].as_ptr() as *const CMSGHDR) };
-            if header.cmsg_len < header_size || offset + header.cmsg_len > control.len() {
+            // Where this message ends; a length too short or past the
+            // buffer ends the walk.
+            let Some(end) = offset
+                .checked_add(header.cmsg_len)
+                .filter(|end| header.cmsg_len >= header_size && *end <= control.len())
+            else {
                 break;
-            }
+            };
             let data = offset + data_offset;
             if header.cmsg_level == IPPROTO_IP
                 && header.cmsg_type == IP_PKTINFO
-                && data + core::mem::size_of::<IN_PKTINFO>() <= offset + header.cmsg_len
+                && data
+                    .checked_add(core::mem::size_of::<IN_PKTINFO>())
+                    .is_some_and(|data_end| data_end <= end)
             {
                 // SAFETY: within this control message, checked above;
                 // an IP_PKTINFO payload is an IN_PKTINFO (ws2ipdef.h).
@@ -555,7 +573,13 @@ mod sys {
                     core::ptr::read_unaligned(control[data..].as_ptr() as *const IN_PKTINFO)
                 });
             }
-            offset += align_up(header.cmsg_len, core::mem::align_of::<CMSGHDR>());
+            // WSA_CMSGHDR_ALIGN(cmsg_len) past this one; `end` is at most
+            // `control.len()`, so the rounding cannot overflow, and it is
+            // past `offset`, so the walk only goes forward.
+            let Some(next) = align_up_checked(end, core::mem::align_of::<CMSGHDR>()) else {
+                break;
+            };
+            offset = next;
         }
         found
     }
@@ -820,6 +844,12 @@ mod tests {
             sys::packet_info(&[0u8; 64]).is_none(),
             "a zero length ends the walk"
         );
+        // Lengths that would overflow a sum end the walk, never panic.
+        for length in [usize::MAX, usize::MAX - 3, usize::MAX / 2 + 1] {
+            let mut huge = std::vec![0u8; 64];
+            huge[..core::mem::size_of::<usize>()].copy_from_slice(&length.to_ne_bytes());
+            assert!(sys::packet_info(&huge).is_none(), "{length}");
+        }
     }
 
     #[test]

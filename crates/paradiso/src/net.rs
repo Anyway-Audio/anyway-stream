@@ -1162,7 +1162,7 @@ pub fn open_receiver_from(
     sources: &[Ipv4Addr],
 ) -> io::Result<(UdpSocket, GroupJoin)> {
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
-    ignore_port_unreachable(&socket)?;
+    ignore_port_unreachable(&socket);
     socket.set_reuse_address(true)?;
     #[cfg(unix)]
     socket.set_reuse_port(true)?;
@@ -1276,7 +1276,7 @@ pub fn open_sender_reporting(
     dscp: u8,
 ) -> io::Result<(UdpSocket, Option<String>)> {
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
-    ignore_port_unreachable(&socket)?;
+    ignore_port_unreachable(&socket);
     socket.bind(&SockAddr::from(SocketAddrV4::new(interface, 0)))?;
     let warning = configure_sending(&socket, interface, ttl, dscp)?;
     Ok((socket.into(), warning))
@@ -1470,16 +1470,19 @@ pub(crate) fn is_too_long(error: &io::Error) -> bool {
 }
 
 /// Turns off, on Windows, the report of an ICMP port-unreachable as an
-/// error of a later read (`SIO_UDP_CONNRESET`). Nothing elsewhere.
-pub(crate) fn ignore_port_unreachable(socket: &Socket) -> io::Result<()> {
+/// error of a later read (`SIO_UDP_CONNRESET`). Nothing elsewhere. Best
+/// effort: a provider that refuses it (a layered provider, an emulation)
+/// leaves the socket as it was, and the error is then read past as a
+/// datagram's ([`is_datagram_error`]). The library logs nothing, so the
+/// refusal is not reported.
+pub(crate) fn ignore_port_unreachable(socket: &Socket) {
     #[cfg(windows)]
     {
-        crate::windows::socket::ignore_port_unreachable(socket)
+        let _ = crate::windows::socket::ignore_port_unreachable(socket);
     }
     #[cfg(not(windows))]
     {
         let _ = socket;
-        Ok(())
     }
 }
 

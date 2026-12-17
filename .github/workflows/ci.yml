@@ -231,7 +231,9 @@ jobs:
   windows:
     name: Windows
     runs-on: windows-latest
-    timeout-minutes: 45
+    # Each test step has its own limit too, so that a hung loopback test
+    # fails its step and not the whole job's time.
+    timeout-minutes: 90
     # Every step in bash, which GitHub runs as `bash --noprofile --norc -e
     # -o pipefail`, so a command that fails fails its step. Not the
     # Windows default, PowerShell, whose step takes only the last
@@ -269,8 +271,11 @@ jobs:
       # 1 ms waits took, and a session's sends on loopback. Left out of
       # the next step, so nothing runs twice; so this step fails unless
       # all three ran (a renamed one would match nothing and pass).
+      # Limits: each about three times what the step took on the real
+      # machine (20 threads), its test build included, for a runner of 4.
       - name: Tests, printed (MMCSS, waits, sends on loopback)
         if: ${{ !cancelled() }}
+        timeout-minutes: 10
         run: |
           cargo test -p paradiso --lib -- --exact --nocapture \
             windows::mmcss::tests::a_thread_is_told_the_same_each_time_it_asks \
@@ -292,8 +297,11 @@ jobs:
       #   machine for that reason; the Linux job runs it, and the RAVENNA
       #   browser is tested on loopback on a port of its own below
       #   (ravenna_loopback).
+      # About 4 min of tests there (paradiso's library 136 s, silence
+      # accounting 63 s), after the workspace's test build.
       - name: Tests, the workspace
         if: ${{ !cancelled() }}
+        timeout-minutes: 30
         env:
           PARADISO_TEST_INTERFACE: 127.0.0.1
         run: >
@@ -306,8 +314,10 @@ jobs:
       # As in the Linux job: a sleep faked in paradiso's record of sleeps,
       # the interface faked away and back, a stream on two legs with one
       # made to fail; loopback only.
+      # About 50 s of tests there.
       - name: Tests, with a faked sleep
         if: ${{ !cancelled() }}
+        timeout-minutes: 15
         env:
           PARADISO_TEST_INTERFACE: 127.0.0.1
         run: |
@@ -321,8 +331,11 @@ jobs:
       # 224.0.0.251 or 5353), and paradiso-bench's two roles in one
       # process. Without PARADISO_EXPECT_REALTIME: whether MMCSS is
       # granted on the runner is printed above, not required.
+      # About 3 min of tests there (ptp_master 35 s, the bench's loopback
+      # 107 s).
       - name: PTP between two processes, on loopback
         if: ${{ !cancelled() }}
+        timeout-minutes: 20
         env:
           PARADISO_PTP_TESTS: "1"
           PARADISO_MDNS_TESTS: "1"
