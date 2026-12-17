@@ -2,8 +2,8 @@
 
 Kept by the project manager session (the Linux laptop). Every session
 working on any of the three repositories reads this first and says here,
-through a pull request, what it has in flight. Last updated 2026-12-15
-(at main c08b8a9).
+through a pull request, what it has in flight. Last updated 2026-12-17
+(at main aec80cd, the Beta 2 batch).
 
 ## Who owns what
 
@@ -26,7 +26,7 @@ through a pull request, what it has in flight. Last updated 2026-12-15
   A third job, "Windows (build and lint)", builds, lints and unit-tests
   for Windows; it is not yet a required check (#25).
 - The project's own crates require each other at exact versions
-  (`=0.1.0-alpha.N`). A breaking change to a library's API is written
+  (`=0.1.0-beta.N`, `=0.1.0-alpha.N` for the sound cards). A breaking change to a library's API is written
   here before it is merged, with the crates that must follow.
 - No private network details (addresses, host names, clock identities) in
   anything tracked.
@@ -35,17 +35,18 @@ through a pull request, what it has in flight. Last updated 2026-12-15
 
 ## In flight
 
-What git shows at `c08b8a9` (main after pull request #51, the candidate
-for `0.1.0-beta.1`). There are no open pull requests at the candidate.
-The repository was recreated; its pull requests are numbered from #1
-again, and the numbers #38 to #46 in older notes are those of the
-repository before.
+What git shows at `aec80cd` (main after the Beta 2 batch, the base of
+the release commit for `0.1.0-beta.2`). There are no open pull requests
+at the batch other than the release's own. The repository was recreated;
+its pull requests are numbered from #1 again, and the numbers #38 to #46
+in older notes are those of the repository before.
 
-Merged since `41b7288` (by branch name): #40 `resume-lock`, #41
-`docs-beta-gates`, #42 `beta-api-gates`, #43 `card-missing-since-claim`,
-#44 `card-first-steps`, #45 `jitter-hint-scope`, #46 `local-timebase`,
-#47 `mdns-mac-hand-checks`, #48 `first-hour-guide`, #49 `beta-fixes`,
-#50 `mac-tether-link-kind` and #51 `mac-stable-clock-id`.
+Merged since `v0.1.0-beta.1` (by branch name): #53 `receive-follow-ups`,
+#54 `level-a-evidence`, #55 `ptp-2059-rates`, #56 `ptp-1588-wire`,
+#57 `clock-identity-rule`, #58 `funding`, #59 `community-files`,
+#60 `readme-family`, #61 `aes67-small-gaps`, #62 `ptp-v21`, and the
+batches #69 `batch-2026-12-16`, #70 `batch-2026-12-16b`, #71
+`batch-2026-12-17` and #72 `batch-2026-12-17b`, then the Beta 2 batch.
 
 | Repository | Branch or pull request | What | State |
 |---|---|---|---|
@@ -55,13 +56,16 @@ Merged since `41b7288` (by branch name): #40 `resume-lock`, #41
 | Cielo | unknown | | not read from this repository |
 | Primo Mobile | unknown | | not read from this repository |
 
-Published: `0.1.0-alpha.5` (`paradiso`, `paradiso-audio`,
-`paradiso-cli`, `paradiso-card-bridge`), with `paradiso-dns`
-0.1.0-alpha.3, `paradiso-proto` 0.1.0-alpha.4 and `paradiso-card`
-0.1.0-alpha.4. Tags `paradiso-dns-v0.1.0-alpha.3`,
-`paradiso-proto-v0.1.0-alpha.4`, `paradiso-card-v0.1.0-alpha.4`,
-`v0.1.0-alpha.5`. `0.1.0-beta.1` is prepared on the branch
-`release-beta1` (with `paradiso-proto` and `paradiso-dns` at 0.1.0-beta.1 too), not yet published or tagged.
+Published: `0.1.0-beta.1` on 2026-12-16 (`paradiso`, `paradiso-audio`,
+`paradiso-cli`, `paradiso-card-bridge`, `paradiso-proto`,
+`paradiso-dns`), with the sound cards' crates at `paradiso-card`
+0.1.0-alpha.5 and `paradiso-card-layout` 0.1.0-alpha.4. Tags `v0.1.0-beta.1`,
+`paradiso-dns-v0.1.0-beta.1`, `paradiso-proto-v0.1.0-beta.1`,
+`paradiso-card-v0.1.0-alpha.5` and `paradiso-card-layout-v0.1.0-alpha.4`.
+`0.1.0-beta.2` is prepared on the branch `prepare-beta2`
+(`paradiso`, `paradiso-audio`, `paradiso-card-bridge`, `paradiso-cli` and
+`paradiso-proto` at 0.1.0-beta.2; `paradiso-dns` stays 0.1.0-beta.1, the
+Mac card crates stay as they are), not yet merged, published or tagged.
 
 ## The sound cards' own track
 

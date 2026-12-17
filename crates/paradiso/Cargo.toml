@@ -11,7 +11,7 @@ categories.workspace = true
 readme = "../../README.md"
 
 [dependencies]
-paradiso-proto = { path = "../paradiso-proto", version = "=0.1.0-beta.1" }
+paradiso-proto = { path = "../paradiso-proto", version = "=0.1.0-beta.2" }
 # Its socket driver, for RAVENNA browsing over multicast DNS.
 paradiso-dns = { path = "../paradiso-dns", version = "=0.1.0-beta.1", features = ["std"] }
 socket2 = { version = "0.5", features = ["all"] }
