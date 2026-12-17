@@ -584,6 +584,14 @@ How it is made:
   kHz), up to one pass late, never early; the inputs are written, and the
   outputs read, a cycle and two packets from the present frame (336
   frames at 48 kHz);
+- a feed is read at least that lead, a packet and 2 ms behind its
+  timestamps (480 frames at 48 kHz, 473 at 44.1 kHz), the packet being
+  the card's 1 ms or, when longer, the feed's own (a 4 ms feed: 624
+  frames at 48 kHz), so that every feed has 2 ms after a packet's last
+  frame to be late by. A packet stored after the card took its frames is
+  counted in the feed's `late` (`FeedState::Receiving`), except between a
+  restart of the stream and the feed's next description, when the
+  bridge reads by the old stream's positions and the count stays put;
 - the cycle is forced (`node.force-quantum`) in the graph's frames, kept
   in step every 20 ms when the graph runs at another rate, as on `receive
   --card`;

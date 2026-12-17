@@ -84,8 +84,9 @@ pub(crate) fn send_behind(output_lag: u32, format: CardFormat) -> i64 {
 /// `format`: the input lead, a packet of the card's packet time (a
 /// packet's first frame cannot arrive before its last has been sent, a
 /// packet later), and 2 ms beyond that for the packet to be late by. A
-/// feed sent in longer packets than the card's has less room than that,
-/// by the difference. 288 on the Mac's card (6 ms); 480
+/// feed sent in longer packets than the card's is read later by the
+/// difference ([`crate::line::feed_least_delay`]), so it keeps the same
+/// room. 288 on the Mac's card (6 ms); 480
 /// on PipeWire's at 48 kHz, 473 at 44.1 kHz.
 ///
 /// Counting the packet inside the 2 ms, as the engine's margin does for
@@ -992,6 +993,7 @@ impl<C: CardIo, S> Engine<C, S> {
                 block,
                 &mut self.scratch,
                 least_delay(self.input_lead, self.format),
+                self.format.packet_frames(),
             );
             if too_wide > 0 {
                 self.shared

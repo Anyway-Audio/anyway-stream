@@ -1814,7 +1814,14 @@ impl<N: Network> Main<N> {
                 as_clock,
             });
         }
-        let feed = (!as_clock).then(|| session.feed(&receive.map));
+        // The feed is told its packets' length, so that a stream sent in
+        // longer packets than the card's is read later by the difference
+        // (`line::feed_least_delay`).
+        let feed = (!as_clock).then(|| {
+            session
+                .feed(&receive.map)
+                .with_packet_frames(stream.frames_per_packet)
+        });
         receive.running = Some(Running {
             session,
             stream: stream.clone(),
@@ -1889,7 +1896,10 @@ impl<N: Network> Main<N> {
                 && clock.clock().is_some()
                 && self.clock == CardClock::Waiting
             {
-                let feed = running.session.feed(&self.receives[slot].map);
+                let feed = running
+                    .session
+                    .feed(&self.receives[slot].map)
+                    .with_packet_frames(running.stream.frames_per_packet);
                 self.tell(ToEngine::Clock(Clock::Source(clock)));
                 self.tell(ToEngine::Feed { slot, feed });
                 self.clock = CardClock::Stream;
@@ -2550,13 +2560,18 @@ mod tests {
         assert_eq!(b.main.receives[0].silence, Silence::NotFound);
         // Named by the host, found or not.
         assert_eq!(b.main.receives[0].name, "the host's A");
-        let a = stream("A", 2, 1, RefClock::PtpTraceable);
+        let mut a = stream("A", 2, 1, RefClock::PtpTraceable);
+        // Sent in 4 ms packets: the feed is told (its least delay follows).
+        a.frames_per_packet = 192;
         b.main.describe_feed(id, Some(a.clone())).unwrap();
         b.pass(T0 + 3 * S);
         assert_eq!(b.main.net.starts, [("A".to_string(), true)]);
         let commands: Vec<_> = std::iter::from_fn(|| b.commands.try_recv().ok()).collect();
         match &commands[..] {
-            [ToEngine::Feed { slot: 0, feed }] => assert_eq!(*feed.map, [5, NO_INPUT]),
+            [ToEngine::Feed { slot: 0, feed }] => {
+                assert_eq!(*feed.map, [5, NO_INPUT]);
+                assert_eq!(feed.packet_frames, 192);
+            }
             _ => panic!("its feed, in slot 0"),
         }
         assert!(matches!(

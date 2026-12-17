@@ -66,9 +66,13 @@ test-support constructor `Silence::rate` takes it.
   runs of silence. Each read now marks what it has read, and
   `FeedState::Receiving`'s `late` counts those packets as well as the ones
   too old to store.
-- **A card bridge's receives are read 2 ms after a packet of the card's
-  packet time, at least** (a feed in longer packets has less room, by the
-  difference). The least delay was the card's input lead and two packets,
+- **A card bridge's receives are read 2 ms after a packet's last frame,
+  at least**, the packet being the card's or, when longer, the feed's
+  own (its description's `ptime`): a 4 ms feed at 48 kHz on PipeWire's
+  card is read 624 frames behind (13 ms) rather than 480, which read
+  every packet 48 frames before it had all come. A feed's kept-late
+  count stays put between a restart of its stream and its next
+  description. The least delay was the card's input lead and two packets,
   which leaves 1 ms for a 1 ms packet to be late by. On PipeWire's card
   (a lead of 336 frames) a feed at 44.1 kHz and the default 10 ms was read
   1.3 ms after its packets' last frames, and short runs of silence were
@@ -344,6 +348,9 @@ test-support constructor `Silence::rate` takes it.
 
 ### Added
 
+- `paradiso`: `RingReader::restarts_settled`, the ring's restart count
+  waiting out a write under way, where `restarts` (which never waits)
+  gives its last answer again; off real-time threads.
 - `paradiso`: `send_session::check_destination(destination, interface)` and
   `send_session::kept_group(group)` are public, for a host that checks a
   destination when it is typed in, before a send is opened (Cielo).

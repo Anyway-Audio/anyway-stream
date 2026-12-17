@@ -521,6 +521,16 @@ impl RingReader {
         }
         self.restarts
     }
+
+    /// [`RingReader::restarts`] as the writer last said it, waiting out a
+    /// write under way (it yields until the writer is done) instead of
+    /// giving the last answer again: for a caller that must not take a
+    /// stale count, off a real-time thread.
+    pub fn restarts_settled(&mut self) -> (u64, Option<u32>) {
+        let [count, ended] = self.shared.restarts.read();
+        self.restarts = (count, (ended != NO_HEAD).then_some(ended as u32));
+        self.restarts
+    }
 }
 
 impl RingReader {
@@ -660,6 +670,17 @@ mod tests {
         let mut out = vec![9.0; frames * 2];
         reader.read(position, &mut out);
         out.iter().step_by(2).copied().collect()
+    }
+
+    #[test]
+    fn a_settled_restart_count_is_the_writers_even_on_a_fresh_reader() {
+        let (mut writer, reader) = ring(1, 64);
+        writer.put(0, &[0.5; 8]);
+        writer.note_restart();
+        writer.note_restart();
+        let mut copy = reader.clone();
+        assert_eq!(copy.restarts_settled(), (2, Some(8)));
+        assert_eq!(copy.restarts(), (2, Some(8)));
     }
 
     #[test]
