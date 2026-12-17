@@ -63,12 +63,15 @@ The policy:
 2. A raise of any crate's MSRV is a minor release, never a patch release.
 3. A raise is named in the CHANGELOG, under "Changes".
 4. A raise moves `rust-version` and the toolchain in the CI jobs "MSRV,
-   Linux" and "MSRV, macOS" in the same pull request.
+   Linux" (ci.yml) and "MSRV, macOS" (msrv-macos.yml) in the same pull
+   request.
 
-Checked: the two MSRV jobs build the workspace on 1.88 and `paradiso-dns`
-on 1.85 (required checks), and the Linux job's step "The Rust-version
+Checked: the Linux MSRV job builds the workspace on 1.88 and
+`paradiso-dns` on 1.85 (a required check), the macOS MSRV job builds the
+workspace on 1.88 on every push to `main` and nightly (not on pull
+requests, to spare GitHub's scarce macOS runners), and the Linux job's step "The Rust-version
 policy" runs `scripts/check-msrv.sh`, which fails if the manifests and
-`ci.yml` (the Linux job, and for the workspace the macOS job) name
+`ci.yml` (the Linux job) and `msrv-macos.yml` (for the workspace) name
 different versions, or if a version's compiler was built
 less than 183 days ago (the compiler's commit date, a few days before its
 release). Not checked: rules 2 and 3, which are for review.

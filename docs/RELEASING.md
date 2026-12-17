@@ -40,9 +40,10 @@ Read from the repository's rulesets on 2026-12-16
 - These status checks must pass: "Linux (with the PipeWire card)", "macOS
   (with the sound card)", "Commits are signed off", "Privacy scan and
   licence notices", "Dependency audit (cargo-deny)", "MSRV, Linux (1.88;
-  paradiso-dns 1.85)", "MSRV, macOS (1.88, with the Mac card)" and
-  "Semver (blocking for paradiso-proto and paradiso-dns from beta)". The
-  Windows job is not required.
+  paradiso-dns 1.85)" and "Semver (blocking for paradiso-proto and
+  paradiso-dns from beta)". The Windows job is not required. "MSRV, macOS
+  (1.88, with the Mac card)" runs on pushes to `main` and nightly
+  (`msrv-macos.yml`), not on pull requests, so it is not required.
 - Tags matching `v*` and `*-v*` cannot be moved or deleted (see "Tags").
 
 So a release commit is a commit of `main`, reached by a pull request with
@@ -158,7 +159,7 @@ On the release commit, on `main` with CI green:
    "Docs, the card bridge" run it: `RUSTDOCFLAGS="-D warnings" cargo doc
    --no-deps` for each published crate (`paradiso-dns` with and without
    `--features std`, `paradiso-cli` with `--features pipewire`).
-7. The MSRV jobs are green on the commit: the workspace on 1.88,
+7. The MSRV jobs (the macOS one runs on `main`, not on pull requests) are green on the commit: the workspace on 1.88,
    `paradiso-dns` on 1.85 (see [stability.md](stability.md)).
 8. The hardware checks below are run on the release commit, or the
    release note says they were not.
