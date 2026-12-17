@@ -261,10 +261,21 @@ static REAL_TIME_HOOK: OnceLock<fn()> = OnceLock::new();
 /// Has `hook` called, once, on the bridge's real-time thread as it begins
 /// its run, whichever bridge it belongs to: a test's allocator uses it to
 /// tell that thread's allocations from every other's (feature
-/// `test-support`, outside the crate's stability promise). Only the first
-/// hook given for the process is kept; later calls change nothing.
+/// `test-support`, outside the crate's stability promise). One hook for the
+/// process: giving the same one again changes nothing.
+///
+/// # Panics
+///
+/// If a different hook was given before.
 pub fn on_real_time_thread(hook: fn()) {
-    let _ = REAL_TIME_HOOK.set(hook);
+    if let Err(hook) = REAL_TIME_HOOK.set(hook) {
+        let kept = REAL_TIME_HOOK.get().map(|kept| *kept as usize);
+        assert_eq!(
+            kept,
+            Some(hook as usize),
+            "a different real-time thread hook was already set"
+        );
+    }
 }
 
 /// Called by the real-time thread as it begins.

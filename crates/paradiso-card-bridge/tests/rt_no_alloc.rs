@@ -28,6 +28,13 @@
 //! reads the engine's counters, and a thread of the test polls the state
 //! as a host does.
 //!
+//! The window is about ten to fifteen seconds from a send's opening: it
+//! takes in the SAP announcements of the first seconds, not the 30 s
+//! cadence after them, which the library's `send_no_alloc.rs` covers
+//! (the announcement schedule run a thousand times as fast). A feed's
+//! recovery is run only where a feed is heard (a stream's clock, PTP): on
+//! this machine's clock the feed is silent throughout.
+//!
 //! The resync path is inside the counted section as well: a pass on a
 //! loaded machine that resyncs must allocate nothing either, so a late
 //! pass cannot fail this test for the wrong reason. What is not counted is
@@ -44,7 +51,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::net::Ipv4Addr;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -104,8 +111,12 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
 
+/// Threads marked as real-time so far: a bridge's start must raise it.
+static MARKED: AtomicUsize = AtomicUsize::new(0);
+
 /// Called by the bridge's real-time thread as it begins.
 fn this_is_the_real_time_thread() {
+    MARKED.fetch_add(1, Ordering::SeqCst);
     REAL_TIME.with(|c| c.set(true));
 }
 
@@ -334,8 +345,14 @@ fn steady_state_allocates_nothing(rate: u32, timing: Timing, group: u8) {
     let source = Source::start(session);
 
     let (host, card) = FakeHost::new();
-    card.play_outputs(|frame, channel| {
-        ((frame % 480) as f32 / 480.0 - 0.5) * 0.25 + channel as f32 * 0.01
+    // Counts the card's outputs read by the engine: it is ticking.
+    let played = Arc::new(AtomicU64::new(0));
+    card.play_outputs({
+        let played = played.clone();
+        move |frame, channel| {
+            played.fetch_add(1, Ordering::Relaxed);
+            ((frame % 480) as f32 / 480.0 - 0.5) * 0.25 + channel as f32 * 0.01
+        }
     });
     // The fake card's copy of every write is the fake's allocation, not
     // the engine's.
@@ -352,12 +369,18 @@ fn steady_state_allocates_nothing(rate: u32, timing: Timing, group: u8) {
     let mut bridge_config =
         BridgeConfig::new(lo, policy, Capacity::new(1, usize::from(sends)).unwrap());
     bridge_config.rate = rate;
+    let marked = MARKED.load(Ordering::SeqCst);
     let bridge = match ptp {
         Some(service) => owned.start_with_ptp_service(bridge_config, service),
         None => owned.start(bridge_config),
     }
     .unwrap();
     let bridge = Arc::new(bridge);
+    // The hook ran on the bridge's own real-time thread, so the counts
+    // below are of that thread and not of nothing.
+    wait_until("the bridge's real-time thread marked", 10, || {
+        MARKED.load(Ordering::SeqCst) > marked
+    });
 
     let mut feed = FeedSpec::new(format!("{name} source"), vec![Some(0), Some(1)]);
     feed.description = Some(stream);
@@ -390,7 +413,14 @@ fn steady_state_allocates_nothing(rate: u32, timing: Timing, group: u8) {
 
     // Steady state: a second and a half of both.
     let (before_heard, before_sent, _, _) = packets(&bridge);
+    let played_before = played.load(Ordering::Relaxed);
     let steady = counted(|| std::thread::sleep(Duration::from_millis(1_500)));
+    // The engine ticked meanwhile: a tick reads a millisecond of outputs.
+    let reads = played.load(Ordering::Relaxed) - played_before;
+    assert!(
+        reads > u64::from(rate) / 1000 * 2 * 500,
+        "{rate} Hz: {reads} output samples read in 1.5 s"
+    );
     let (heard, sent, _, _) = packets(&bridge);
     assert!(
         !hears || heard > before_heard + 300,
