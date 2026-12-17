@@ -117,12 +117,31 @@ test-support constructor `Silence::rate` takes it.
   (any field of it: a new version after a grandmaster change, say) or
   when asked (`ReceiveSession::return_to_ptp`), never because the
   clocks seem to agree again.
-- `paradiso-card-bridge`: a receive's sync failure is only said by its
-  session; the stream stays timed by PTP
-  (`BridgeConfig::retime_on_sync_failure`, off by default), because a
-  receive timed from its packets is silent on the card until the card
-  resamples each feed, so a false alarm would silence a stream that
-  played correctly. The bridge does not yet pass the event on.
+- `paradiso-card-bridge`: a receive's sync failure is not acted on; the
+  stream stays timed by PTP (`BridgeConfig::retime_on_sync_failure`, off
+  by default), because a receive timed from its packets is silent on the
+  card until the card resamples each feed (stage W7a), so a false alarm
+  would silence a stream that played correctly. The receive session
+  records the failure (its event and count); the bridge does not yet
+  surface it to its host, so a bridge user sees no sign of it. Surfacing
+  it (a bridge event) is left to W7a.
+- The way back by hand, `ReceiveSession::return_to_ptp`, returns false
+  for a stream not retimed for a sync failure; asked, the session still
+  refuses while the stream is held or silent for a protected
+  description, without a PTP lock it trusts, or when the packets do not
+  follow PTP at the offset, and says why
+  (`ReceiveEvent::ReturnToPtpRefused`). The same guards apply to the way
+  back on a changed description.
+- A sound card's automatic link offset follows a retime: a stream
+  retimed from its own packets (for a sync failure, or for any other
+  reason) is played with the allowance of one begun so, 60 ms for the
+  network and told how late packets run (`LinkOffset::follow_timing`,
+  read through `ClockSource::stream_timed`), where before the card kept
+  the 10 ms it began with. Back by PTP, late audio is weighed again; the
+  offset is not lowered. A given (`--link-offset-ms`) or redundant offset is
+  left alone.
+- A PTP service's lock starts the 60 s settling hold too, so a stream
+  received just after a lock is not judged on the servo's settling.
 - Not in this change: the `traceable` rule (a stream naming only
   traceable time is still accepted whatever the grandmaster followed
   announces); a second, signal-only trigger for drift under 10 ppm; an

@@ -875,7 +875,6 @@ fn ptp_serve_line(status: &ClockStatus, link: LinkKind) -> String {
     format!("{}  ({serving})", ptp_line(status))
 }
 
-/// The tool's words for why a stream is timed from its own packets.
 /// `--sync-failure`'s word as the library's choice.
 fn on_sync_failure(word: &str) -> OnSyncFailure {
     match word {
@@ -884,6 +883,7 @@ fn on_sync_failure(word: &str) -> OnSyncFailure {
     }
 }
 
+/// The tool's words for why a stream is timed from its own packets.
 fn why_words(why: &Why) -> String {
     match why {
         Why::Asked => "--stream-clock".to_string(),
@@ -1978,9 +1978,9 @@ fn receive(
                 | ReceiveEvent::RetimedByPtp { .. }
                 | ReceiveEvent::SyncFailure { retimed: true, .. } => {
                     // Read as the stream would have been read had it
-                    // started so; the sound card keeps the mode it began
-                    // with (an automatic offset raises itself on late
-                    // audio; a told one is told how late packets run).
+                    // started so; the sound card's offset follows by
+                    // itself (`LinkOffset::follow_timing`: 60 ms and told
+                    // how late packets run when timed from them).
                     stream_timed = matches!(session.timing_now(), Timing::Stream { .. });
                     link_offset = retimed_offset(
                         stream_timed,

@@ -114,7 +114,8 @@ Since 0.1.0-beta.2 (unreleased; see [CHANGELOG.md](CHANGELOG.md)):
   network's PTP time is detected (AES67 PICS 8.2-6), said
   (`ReceiveEvent::SyncFailure`) and counted, and by default timed from
   its own packets from then on; `receive --sync-failure report` only says
-  it, and the card bridge only says it. Thresholds provisional (10 ppm, 2
+  it. On the card bridge the session records it, but the bridge does not
+  yet surface it, nor act on it. Thresholds provisional (10 ppm, 2
   ms over a full 120 s history). See "State", after the Wi-Fi paragraph.
 
 - Fixed, safety: on a 24-bit integer sound card any sample outside -1.0
@@ -1155,9 +1156,12 @@ stream clock that has followed it beside PTP all along: one jump, no
 silence while a clock settles. `--sync-failure report` says it and stays
 on PTP. Back to PTP only when the sender gives a changed description, or
 in the library when asked (`ReceiveSession::return_to_ptp`); never
-because the clocks seem to agree again. The card bridge only says it
-(`BridgeConfig::retime_on_sync_failure` is off by default), since timed
-from its packets a receive is silent on the card. Tested by simulation
+because the clocks seem to agree again (and the call is refused while
+the stream is held, without a trusted PTP lock, or when its packets do not
+fit the offset). On the card bridge the receive session records the
+failure, but the bridge does not yet surface it to its host, and does not
+retime (`BridgeConfig::retime_on_sync_failure` is off by default), since
+timed from its packets a receive is silent on the card until W7a. Tested by simulation
 and on loopback with a host clock run 200 ppm fast; not yet with two real
 grandmasters. A stream naming only traceable time (`ptp=…:traceable`) is
 still accepted whatever the grandmaster followed announces.

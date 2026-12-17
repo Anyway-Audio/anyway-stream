@@ -104,7 +104,6 @@ jobs:
       # millisecond), about 110 s.
       # Then a receive's sync-failure detection end to end on loopback
       # (unicast to 127.0.0.1, a host clock run 200 ppm fast), about 125 s.
-
       - name: PTP between two processes, on loopback
         env:
           PARADISO_PTP_TESTS: "1"
