@@ -219,6 +219,50 @@ test-support constructor `Silence::rate` takes it.
   fake card can make itself again on a move, have a program connected,
   and tell news (`FakeCardHandle::remake_on_rerate`, `connect_program`,
   `surveys`, `tell`, `remakes`).
+- `paradiso-card-bridge`: the Linux bridge host, `pipewire::PwCard`
+  (Linux, new feature `pipewire`; `paradiso-cli`'s own `pipewire` turns it
+  on): a `CardHost` whose card exists only in PipeWire, two streams in
+  one node group (its inputs an `Audio/Source` that drives the group,
+  its outputs an `Audio/Sink`), its cycles started by the bridge's
+  real-time thread from the line the bridge publishes, 5 packets a cycle.
+  Under match it offers every rate a stream is sent at, surveys PipeWire
+  on a thread of its own at each move, makes its streams again with
+  `node.force-rate` at a move (which disconnects every program using the
+  card: `pipewire::MATCH_DISCONNECTS` is the start line's words), probes
+  the force (2 s; 5 s to start) and is made again without it when it was
+  not taken, and tells a match lost and regained and a card not driving
+  its graph. It shows no channel names yet, does not come back after
+  PipeWire restarts, and writes no driver clock. **Not run against
+  PipeWire**: one test that makes nodes is ignored, and
+  `examples/linux_bridge.rs` runs the bridge on it for the bench (see
+  `docs/linux-sound-card.md`).
+- `paradiso-card-bridge`: the survey of PipeWire's graph and the probe of
+  a forced rate moved from `paradiso-cli` into the bridge's new public
+  module `pipewire` (`evaluate`, `SurveyReader`, `judge`, `MatchProbe`,
+  `NotDriving` and their constants), for the host; the reader that talks
+  to PipeWire needs the feature. Nothing changes in what they do.
+- `paradiso-card-bridge`: `CardHost::may_move` (above, not yet released)
+  answers `Poll<Result<(), MatchRefusal>>`: a host
+  whose survey takes a while answers `Pending`, and the bridge asks again
+  on a later pass, applying every rule afresh then (a send started
+  meanwhile refuses the move), so its main thread never waits for a
+  survey. New `CardHost::remake_due` and `CardHost::remake`: a host that
+  must make its card again (a force its server did not take) is made
+  again by the bridge with its real-time thread parked off the card, then
+  going on with its sends and feeds. `MatchRefusal::Failed` (with
+  `MatchRefusal::failed`): a `set_rate` that fails other than by refusing
+  the rate, or a survey that could not be made, is refused in its own
+  words (review M7), said `the card could not be moved (...)`;
+  `CardError::Refused` still gives `NotOffered`. `CardNews::NotStarted`
+  and `Told::NotStarted`: the card made with a forced rate did not start
+  within 5 s and was made again without the force. The fake card's
+  survey can take passes (`FakeCardHandle::survey_takes`), its moves can
+  fail (`fail_rates`), a `NotTaken` or `NotStarted` told asks for a
+  remake, made through the bridge, and `remakes_while_running` counts
+  remakes made while its real-time side was in use.
+- `paradiso receive --card` and `send --card`: the graph's rate is
+  cleared on the card's own thread before a stream is made again, so the
+  new stream's first reading is never wiped (review M11).
 - `paradiso`: `CaptureSource::for_stream` reads a card into a stream at
   any rate and packet a stream is sent in (`new` stays 48 kHz, 1 ms).
 - `paradiso-audio`: `Input::open_at_rate`, and `choose_input_config` with
