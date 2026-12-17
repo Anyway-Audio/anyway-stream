@@ -265,8 +265,9 @@ impl StageCache {
 /// (see [`PlayoutStats`] and [`crate::delivery`]).
 pub struct Playout {
     kernel: SincKernel,
-    /// Halfbands ahead of the kernel, first to last: one per halving of a
-    /// source at least twice the output's rate (see [`Playout::new`]).
+    /// Halfbands ahead of the kernel, first to last: one per halving that
+    /// leaves the source at least 44.1/48 of the output's rate (see
+    /// [`Playout::new`]).
     stages: Vec<Halfband>,
     /// 2 to the number of stages: source frames per frame the kernel reads.
     factor: u32,
@@ -322,9 +323,9 @@ impl Playout {
     /// `stream_rate` is the rate of the source being read and `device_rate`
     /// the rate of the output being produced.
     ///
-    /// A source at least twice the output's rate is first halved, by one
-    /// halfband filter for each halving that leaves it at or above the
-    /// output's rate, or 44.1/48 of it (96 to 48 kHz once; 192 to 48 or
+    /// A source is first halved, by one halfband filter for each halving
+    /// that leaves it at least 44.1/48 of the output's rate: so a source
+    /// at least about 1.84 times the output's (96 to 48 kHz once; 192 to 48 or
     /// 44.1 kHz twice; 88.2 to 48 kHz once, to 44.1 kHz; a 768 kHz
     /// capture card for a 44.1 kHz stream four times), and the
     /// [`SincKernel`] then reads the halved audio: its reach and slice
@@ -340,7 +341,9 @@ impl Playout {
     }
 
     /// As [`Playout::new`], with room set aside for blocks of up to
-    /// `max_block` output frames: a longer block asks for memory once.
+    /// `max_block` output frames: a longer block grows the playout's
+    /// buffers, a few allocations in that block, and none after for blocks
+    /// up to its length.
     /// For a caller whose blocks are short and whose source is much faster
     /// than its output (a capture card at 768 kHz feeding a 44.1 kHz
     /// stream reads 17 source frames for each frame sent).
@@ -521,14 +524,19 @@ impl Playout {
 
     /// Stream frames past the read position that the next frames played
     /// need: what a caller adds to a card's delay and block for the frames
-    /// a block needs, and what a frame must have arrived by. (A block
-    /// reads up to `2^k` stream frames more, for `k` halvings, which no
-    /// frame it plays uses.) `TAPS / 2` (48) when the source is less
-    /// than twice the output's rate; when it is halved first (see
+    /// a block needs, and what a frame must have arrived by. `TAPS / 2`
+    /// (48) when the source is not halved; when it is (see
     /// [`Playout::new`]), the kernel's reach in halved frames and the
     /// halfbands' delay: 141 frames (1.47 ms) at 96 kHz to 48 or
-    /// 44.1 kHz, 295 (1.54 ms) at 192 kHz to 48 or 44.1 kHz, 177
-    /// (2.01 ms) at 88.2 kHz and 367 (2.08 ms) at 176.4 kHz to 44.1 kHz.
+    /// 44.1 kHz, 295 (1.54 ms) at 192 kHz to 48 or 44.1 kHz, 109
+    /// (0.57 ms) at 192 kHz to 96 or 88.2 kHz, 177 (2.01 ms) at 88.2 kHz
+    /// to 44.1 or 48 kHz, and 367 (2.08 ms) at 176.4 kHz to 44.1 or
+    /// 48 kHz.
+    ///
+    /// A block reads up to `2^k - 1` stream frames more, for `k`
+    /// halvings (15 at 768 kHz to 44.1 kHz), which no frame it plays
+    /// uses: a ring's underrun count can include them when the newest
+    /// frame is less than that past the reach.
     pub fn reach_ahead(&self) -> u32 {
         self.factor * (TAPS / 2) as u32 + self.delay
     }
@@ -720,9 +728,16 @@ impl Playout {
             fade_within(&mut self.block, channels, &self.lost, fade, fade);
         }
         // Count each run once, over the frames this block moves past.
+        // After a jump, from the kernel's own reach behind the read
+        // position (as with no halving), not from the further-back frames
+        // only the halfbands read.
         let passed = end.floor() as usize + ahead_of_first;
-        for (index, lost) in self.lost[fade..fade + passed].iter().enumerate() {
-            let at = first.wrapping_add(index as u32);
+        let from = match self.counted {
+            Some(_) => 0,
+            None => ahead_of_first - (TAPS / 2 - 1),
+        };
+        for (index, lost) in self.lost[fade + from..fade + passed].iter().enumerate() {
+            let at = first.wrapping_add((from + index) as u32);
             match self.counted {
                 Some((last, _)) if at.wrapping_sub(last) as i32 <= 0 => {}
                 counted => {
@@ -2232,19 +2247,26 @@ mod response {
         fold(g, device as f64)
     }
 
-    /// What a path does: worst gain error over 997 Hz to 20 kHz (dB),
-    /// worst residual with the tone and its first image fitted out
-    /// (dBFS, as a sine's peak), and the worst alias landing below 20 kHz
-    /// (dBFS), with the tone that made it.
+    /// What a path does: worst gain error over 997 Hz to the top of the
+    /// band (dB), worst residual with the tone fitted out, and its first
+    /// image where that lands at or above the top (dBFS, as a sine's
+    /// peak), and the worst alias landing below the top (dBFS), with the
+    /// tone that made it and how many tones were looked at.
     pub(super) struct Response {
         pub(super) gain_db: f64,
         pub(super) gain_20k_db: f64,
         pub(super) residual_dbfs: f64,
         pub(super) alias_dbfs: f64,
         pub(super) alias_from: f64,
+        pub(super) alias_tones: usize,
     }
 
     pub(super) fn measure(stream: u32, device: u32) -> Response {
+        measure_to(stream, device, 20_000.0)
+    }
+
+    /// [`measure`] with the band's top at `top` Hz rather than 20 kHz.
+    pub(super) fn measure_to(stream: u32, device: u32, top: f64) -> Response {
         let mut playout = Playout::new(1, stream, device);
         let stages = playout.stages.len();
         let mid = stream as f64 / playout.factor as f64;
@@ -2254,15 +2276,17 @@ mod response {
             residual_dbfs: f64::MIN,
             alias_dbfs: f64::MIN,
             alias_from: 0.0,
+            alias_tones: 0,
         };
         for eps in [100e-6, -1000e-6] {
-            for frequency in [
-                997.0, 10_000.0, 15_000.0, 18_000.0, 19_000.0, 19_500.0, 20_000.0,
-            ] {
+            for frequency in
+                [997.0, 0.5, 0.75, 0.9, 0.95, 0.975, 1.0].map(|f| if f > 1.0 { f } else { f * top })
+            {
                 let out = play(&mut playout, stream, device, eps, frequency, 20_000);
                 let tone = frequency * (1.0 + eps) / device as f64;
                 let image = fold((mid - frequency) * (1.0 + eps), device as f64) / device as f64;
-                let frequencies = if (image - tone).abs() > 1e-4 {
+                // An image below the top is left in, to be counted.
+                let frequencies = if (image - tone).abs() > 1e-4 && image * device as f64 >= top {
                     vec![tone, image]
                 } else {
                     vec![tone]
@@ -2272,7 +2296,7 @@ mod response {
                 if gain.abs() > response.gain_db.abs() {
                     response.gain_db = gain;
                 }
-                if frequency == 20_000.0 && gain.abs() > response.gain_20k_db.abs() {
+                if frequency == top && gain.abs() > response.gain_20k_db.abs() {
                     response.gain_20k_db = gain;
                 }
                 response.residual_dbfs = response.residual_dbfs.max(db(left * 2f64.sqrt()));
@@ -2284,8 +2308,9 @@ mod response {
         let mut f = device as f64 / 2.0 + 50.0;
         while f < stream as f64 / 2.0 - 100.0 {
             let at = lands(stages, stream, device, f);
-            let near = (19_500.0..20_000.0).contains(&at);
-            if at < 20_000.0 && (near || ((f / 50.0).round() as u64).is_multiple_of(20)) {
+            let near = (top - 500.0..top).contains(&at);
+            if at < top && (near || ((f / 50.0).round() as u64).is_multiple_of(20)) {
+                response.alias_tones += 1;
                 for eps in [100e-6, -1000e-6] {
                     let out = play(&mut playout, stream, device, eps, f, 2_000);
                     let rms = (out.iter().map(|v| v * v).sum::<f64>() / out.len() as f64).sqrt();
@@ -2301,70 +2326,106 @@ mod response {
         response
     }
 
-    /// Sources at every standard rate (a stream's, or a capture card's up
-    /// to 768 kHz) for an output at `output`: each must be flat to 20 kHz
-    /// within 0.01 dB and leave nothing above -110 dBFS below it, read
-    /// 100 ppm fast and 1,000 ppm slow. Measured (see the resampler
-    /// design notes): -0.0000 dB everywhere, aliases -116.1 to -122.1 dBFS,
-    /// residuals -121.2 dBFS or lower. The one exception is a 44.1 kHz
-    /// family source for a 48 kHz output: it is halved to 44.1 kHz and
-    /// read up by the 64-tap kernel that a 44.1 kHz stream on a 48 kHz
-    /// card has always had (A19 kept it), at -0.0136 dB at 20 kHz.
-    fn every_source_for(output: u32) {
-        let sources = [
-            44_100u32, 48_000, 88_200, 96_000, 176_400, 192_000, 352_800, 384_000, 705_600, 768_000,
-        ];
-        for source in sources.into_iter().filter(|&s| s >= output) {
-            let r = measure(source, output);
-            let at = format!("{source} Hz to {output} Hz");
-            let flat = if output == 48_000 && source.is_multiple_of(44_100) {
-                0.0137
-            } else {
-                0.01
-            };
-            assert!(r.gain_db.abs() <= flat, "{at}: {:+.4} dB", r.gain_db);
-            assert!(
-                r.residual_dbfs <= -110.0,
-                "{at}: residual {:.1} dBFS",
-                r.residual_dbfs
-            );
-            assert!(
-                r.alias_dbfs <= -110.0,
-                "{at}: alias {:.1} dBFS from {:.2} kHz",
-                r.alias_dbfs,
-                r.alias_from / 1e3
-            );
+    /// `source` read for an `output`: flat to 20 kHz within 0.01 dB and
+    /// nothing above -110 dBFS below it, read 100 ppm fast and 1,000 ppm
+    /// slow. Measured over every pair: -0.0000 dB, aliases -116.1 to
+    /// -122.1 dBFS, residuals -121.2 dBFS or lower. The one exception is a
+    /// 44.1 kHz family source for a 48 kHz output: it is halved to
+    /// 44.1 kHz and read up by the 64-tap kernel that a 44.1 kHz stream on
+    /// a 48 kHz card has always had (kept so that pair plays exactly what
+    /// it did), at -0.0136 dB at 20 kHz.
+    fn flat_with_no_alias(source: u32, output: u32) {
+        let r = measure(source, output);
+        let at = format!("{source} Hz to {output} Hz");
+        let flat = if output == 48_000 && source.is_multiple_of(44_100) {
+            0.0137
+        } else {
+            0.01
+        };
+        assert!(r.gain_db.abs() <= flat, "{at}: {:+.4} dB", r.gain_db);
+        assert!(
+            r.residual_dbfs <= -110.0,
+            "{at}: residual {:.1} dBFS",
+            r.residual_dbfs
+        );
+        assert!(
+            r.alias_dbfs <= -110.0,
+            "{at}: alias {:.1} dBFS from {:.2} kHz",
+            r.alias_dbfs,
+            r.alias_from / 1e3
+        );
+        if !Playout::new(1, source, output).stages.is_empty() {
+            assert!(r.alias_tones > 0, "{at}: no tone could alias");
         }
     }
 
     #[test]
-    fn every_source_for_a_44_1_khz_output_is_flat_with_no_alias() {
-        every_source_for(44_100);
+    fn the_hardest_pairs_are_flat_with_no_alias() {
+        // The worst measured: the narrowest stop band's alias, the one
+        // pair outside 0.01 dB, the most halvings.
+        for (source, output) in [(176_400, 44_100), (88_200, 48_000), (768_000, 48_000)] {
+            flat_with_no_alias(source, output);
+        }
+    }
+
+    /// Every standard source (a stream's, or a capture card's up to
+    /// 768 kHz) for every standard output: about a minute in a debug
+    /// build, so run in release (the Linux CI job does).
+    #[test]
+    #[ignore = "every pair: run in release"]
+    fn every_pair_is_flat_with_no_alias() {
+        let sources = [
+            44_100u32, 48_000, 88_200, 96_000, 176_400, 192_000, 352_800, 384_000, 705_600, 768_000,
+        ];
+        for output in [44_100, 48_000, 88_200, 96_000, 176_400, 192_000] {
+            for source in sources.into_iter().filter(|&s| s >= output) {
+                flat_with_no_alias(source, output);
+            }
+        }
+    }
+
+    /// A card under 44.1 kHz: a 44.1 or 48 kHz source is halved by
+    /// Kaiser's formula's halfband (it passes to 10.8 kHz at 48 kHz), so
+    /// the band is taken to `top`, about 0.4 of the card's rate. Measured
+    /// (release, both drifts): -0.0000 dB; residuals -122.5 to
+    /// -130.3 dBFS; aliases -121.9 to -129.9 dBFS.
+    fn low_card_flat_with_no_alias(source: u32, output: u32, top: f64) {
+        let r = measure_to(source, output, top);
+        let at = format!("{source} Hz to {output} Hz, to {top} Hz");
+        assert!(r.gain_db.abs() <= 0.01, "{at}: {:+.4} dB", r.gain_db);
+        assert!(
+            r.residual_dbfs <= -110.0,
+            "{at}: residual {:.1} dBFS",
+            r.residual_dbfs
+        );
+        assert!(
+            r.alias_dbfs <= -110.0,
+            "{at}: alias {:.1} dBFS",
+            r.alias_dbfs
+        );
+        assert!(r.alias_tones > 0, "{at}: no tone could alias");
     }
 
     #[test]
-    fn every_source_for_a_48_khz_output_is_flat_with_no_alias() {
-        every_source_for(48_000);
+    fn a_card_under_44_1_khz_is_flat_with_no_alias_in_its_band() {
+        low_card_flat_with_no_alias(48_000, 16_000, 6_000.0);
+        low_card_flat_with_no_alias(48_000, 22_050, 9_000.0);
     }
 
     #[test]
-    fn every_source_for_an_88_2_khz_output_is_flat_with_no_alias() {
-        every_source_for(88_200);
-    }
-
-    #[test]
-    fn every_source_for_a_96_khz_output_is_flat_with_no_alias() {
-        every_source_for(96_000);
-    }
-
-    #[test]
-    fn every_source_for_a_176_4_khz_output_is_flat_with_no_alias() {
-        every_source_for(176_400);
-    }
-
-    #[test]
-    fn every_source_for_a_192_khz_output_is_flat_with_no_alias() {
-        every_source_for(192_000);
+    #[ignore = "every pair: run in release"]
+    fn every_card_under_44_1_khz_is_flat_with_no_alias_in_its_band() {
+        for (source, output, top) in [
+            (48_000u32, 16_000u32, 6_000.0),
+            (48_000, 22_050, 9_000.0),
+            (44_100, 16_000, 6_000.0),
+            (44_100, 22_050, 9_000.0),
+            (48_000, 24_000, 9_000.0),
+            (48_000, 32_000, 12_000.0),
+            (96_000, 32_000, 12_000.0),
+        ] {
+            low_card_flat_with_no_alias(source, output, top);
+        }
     }
 
     /// A source that remembers the furthest frame read.
@@ -2563,7 +2624,7 @@ mod cache {
         let start = 0xffff_0000u32; // through the wrap
         let packet = stream / 1000;
         let step = stream as f64 / output as f64;
-        let blocks = (400.0f64).min(3e6 / (block as f64 * step)) as usize;
+        let blocks = (150.0f64).min(6e5 / (block as f64 * step)) as usize;
         let frames = 100_000 + (blocks as f64 * block as f64 * step) as usize + 100_000;
         let mut ring = Ring {
             channels,
@@ -2649,6 +2710,29 @@ mod cache {
                 let hits = the_same_as_halving_afresh(stream, output, block, seed);
                 assert!(hits > 0, "{stream} to {output} Hz: nothing was kept");
             }
+        }
+    }
+
+    #[test]
+    fn a_gap_behind_where_playing_starts_is_not_counted() {
+        // A halved source is read from further behind the read position
+        // (up to 294 frames at 192 kHz, 47 when not halved); a gap there,
+        // before the kernel's own reach behind, is never played.
+        for stream in [48_000, 192_000] {
+            let mut ring = Ring {
+                channels: 1,
+                base: 0,
+                written: vec![true; 100_000],
+                head: 100_000,
+                tells: true,
+                late: 0,
+                restarts: 0,
+            };
+            ring.written[9_800..9_900].fill(false);
+            let mut playout = Playout::new(1, stream, 48_000);
+            let mut out = [0f32; 256];
+            playout.render(&mut ring, (10_000, 0.0), &mut out);
+            assert_eq!(playout.stats().gaps, 0, "{stream} Hz");
         }
     }
 

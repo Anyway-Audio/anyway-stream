@@ -15,9 +15,11 @@
 /// the middle [`SHORT_TAPS`] and leave the rest out (see
 /// [`SincKernel::for_rates`]).
 ///
-/// 96 after 0.1.0-beta.2 (64 up to it): what is read ahead of the read
-/// position is `TAPS / 2` frames, 1.09 ms at 44.1 kHz and 1.00 ms at
-/// 48 kHz.
+/// 96 after 0.1.0-beta.2 (64 up to it): the kernel reads `TAPS / 2`
+/// of its own frames ahead of its read position. What a playout reads
+/// ahead of a stream's, which a caller must cover, is
+/// [`crate::playout::Playout::reach_ahead`]: the same 48 frames (1.09 ms
+/// at 44.1 kHz, 1.00 ms at 48 kHz) unless the source is halved first.
 pub const TAPS: usize = 96;
 /// Non-zero taps of every kernel but the 44.1 kHz output's: centred in
 /// the [`TAPS`]-frame reach, 16 frames in from either end.
@@ -159,12 +161,16 @@ impl SincKernel {
 }
 
 /// A halfband low-pass that halves a rate: a Kaiser-windowed sinc whose
-/// even taps (but the centre) are zero, passing 0 to 20 kHz within
-/// 0.0001 dB and stopping, by at least 115 dB, everything from half the
-/// output rate less 20 kHz up: what would otherwise fold below 20 kHz when
-/// every other frame is dropped. [`crate::playout::Playout`] puts one or
-/// more ahead of its [`SincKernel`] when the source is at least twice the
-/// output's rate, so that the kernel works near 1:1.
+/// even taps (but the centre) are zero. For an input at R of 88.2 kHz or
+/// more it passes 0 to 20 kHz within 0.001 dB and stops, by at least
+/// 115 dB, everything from R/2 less 20 kHz to R/2: what would otherwise
+/// fold below 20 kHz when every other frame is dropped. Below about
+/// 89 kHz (a 44.1 or 48 kHz source for a card under 44.1 kHz) its
+/// transition is 5% of R wide, centred on R/4: a 48 kHz input passes to
+/// 10.8 kHz and stops from 13.2 kHz. [`crate::playout::Playout`] puts one
+/// or more ahead of its [`SincKernel`] when the source is at least twice
+/// the output's rate, or 44.1/48 of that, so that the kernel works near
+/// 1:1.
 pub(crate) struct Halfband {
     /// Frames each output frame reaches either side of its centre: the
     /// filter is `2 * half + 1` frames long, and `half` is odd.
@@ -178,10 +184,10 @@ pub(crate) struct Halfband {
 
 impl Halfband {
     /// The design for halving `rate` (the input's rate, in Hz). The rates
-    /// a stream or a capture card runs at have designs found by search
-    /// (the shortest on a grid of Kaiser shapes, measured; see the
-    /// resampler design notes); any other rate gets Kaiser's formula for
-    /// 120 dB, which is never shorter.
+    /// a stream or a capture card runs at from 88.2 kHz up have designs
+    /// found by search (the shortest on a grid of Kaiser shapes that
+    /// measured within the passband and stopband above); any other rate
+    /// gets Kaiser's formula for 120 dB, which is never shorter.
     pub(crate) fn for_rate(rate: f64) -> Self {
         let (half, beta) = match rate as u32 {
             _ if rate.fract() != 0.0 => Self::kaiser(rate),
@@ -196,8 +202,10 @@ impl Halfband {
         Self::design(half, beta)
     }
 
-    /// Kaiser's estimate for a 120 dB stopband from half the output rate
-    /// less 20 kHz, passing to 20 kHz.
+    /// Kaiser's estimate for a 120 dB stopband from R/2 less 20 kHz (R the
+    /// input's rate), passing to 20 kHz; with a transition never narrower
+    /// than 5% of R, which below about 89 kHz moves the passband's edge
+    /// under 20 kHz.
     fn kaiser(rate: f64) -> (usize, f64) {
         let attenuation = 120.0;
         let beta = 0.1102 * (attenuation - 8.7);
@@ -417,9 +425,9 @@ mod tests {
     fn the_48_and_96_khz_kernels_compute_exactly_what_they_did() {
         // Every cutoff `for_rates` makes for a 48 or 96 kHz output, and the
         // plain constructor, against the frozen 64-tap kernel, bit for bit.
-        // A playout no longer reads 96, 192 or 44.1-family sources at twice
-        // the output's rate or more with these kernels (it halves them
-        // first, see `Halfband`); the kernels themselves are unchanged.
+        // A playout no longer reads a source it halves first (see
+        // `Halfband`) with these kernels at a low cutoff; the kernels
+        // themselves are unchanged.
         let cases: [(u32, u32); 7] = [
             (48_000, 48_000),
             (96_000, 96_000),
@@ -594,6 +602,29 @@ mod tests {
                 let gain = halfband_db(&band, rate, f);
                 assert!(gain <= -115.0, "{rate} Hz: {gain:.1} dB at {f} Hz");
                 f += 50.0;
+            }
+        }
+    }
+
+    #[test]
+    fn a_halfband_under_89_khz_has_a_transition_5_percent_wide_at_its_middle() {
+        // A 44.1 or 48 kHz source for a card under 44.1 kHz: Kaiser's
+        // formula with the transition at 5% of the rate.
+        for rate in [44_100.0, 48_000.0, 64_000.0] {
+            let band = Halfband::for_rate(rate);
+            assert_eq!(band.half() % 2, 1, "{rate}: the end taps are zero");
+            let (pass, stop) = (rate * 0.225, rate * 0.275);
+            let mut f = 0.0;
+            while f <= pass {
+                let gain = halfband_db(&band, rate, f);
+                assert!(gain.abs() <= 0.001, "{rate} Hz: {gain:+.5} dB at {f} Hz");
+                f += 25.0;
+            }
+            let mut f = stop;
+            while f <= rate / 2.0 {
+                let gain = halfband_db(&band, rate, f);
+                assert!(gain <= -115.0, "{rate} Hz: {gain:.1} dB at {f} Hz");
+                f += 25.0;
             }
         }
     }

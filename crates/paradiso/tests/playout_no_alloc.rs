@@ -100,6 +100,7 @@ fn render_counts(
     block: usize,
     blocks: usize,
     tells: bool,
+    pace: f64,
 ) -> (usize, usize) {
     let channels = 2;
     let mut playout = Playout::new(channels, stream_rate, card_rate);
@@ -108,7 +109,10 @@ fn render_counts(
         rate: stream_rate as f64,
         tells,
     };
-    let step = stream_rate as f64 / card_rate as f64;
+    // The target moves at `pace` times the nominal ratio: at 1.002 the
+    // steering is pushed to its limit (+1,000 ppm), the fastest read the
+    // reserve is sized for.
+    let step = stream_rate as f64 / card_rate as f64 * pace;
     let mut out = vec![0f32; 64 * channels];
     let start = 1_000_000.0;
     playout.render(&mut source, (start as u32, 0.0), &mut out);
@@ -137,10 +141,12 @@ fn rendering_allocates_nothing_at_any_rate_pair_and_block_up_to_the_largest() {
     ];
     let mut failed = Vec::new();
     for stream in rates {
-        for card in [44_100, 48_000, 96_000] {
+        // Cards under 44.1 kHz too: a 44.1 or 48 kHz stream is halved for
+        // them.
+        for card in [16_000, 22_050, 32_000, 44_100, 48_000, 96_000] {
             for block in [32, 512, 4096, paradiso::playout::MAX_BLOCK_FRAMES] {
                 for tells in [false, true] {
-                    let counts = render_counts(stream, card, block, 4, tells);
+                    let counts = render_counts(stream, card, block, 4, tells, 1.0);
                     if counts != (0, 0) {
                         failed.push(format!(
                             "a {stream} Hz stream on a {card} Hz card, {block}-frame blocks, \
@@ -152,4 +158,62 @@ fn rendering_allocates_nothing_at_any_rate_pair_and_block_up_to_the_largest() {
         }
     }
     assert!(failed.is_empty(), "{failed:#?}");
+}
+
+#[test]
+fn rendering_allocates_nothing_with_the_steering_at_its_limit() {
+    // Blocks of the largest size, the target running 0.2% fast, for long
+    // enough that the steering reaches its +1,000 ppm limit before the
+    // counted blocks.
+    let mut failed = Vec::new();
+    for (stream, card) in [
+        (192_000, 44_100),
+        (768_000, 44_100),
+        (176_400, 48_000),
+        (48_000, 48_000),
+    ] {
+        for tells in [false, true] {
+            let counts = render_counts_steered(stream, card, tells);
+            if counts != (0, 0) {
+                failed.push(format!(
+                    "{stream} Hz on {card} Hz, kept {tells}: {counts:?}"
+                ));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+fn render_counts_steered(stream_rate: u32, card_rate: u32, tells: bool) -> (usize, usize) {
+    let channels = 1;
+    let block = paradiso::playout::MAX_BLOCK_FRAMES;
+    let mut playout = Playout::new(channels, stream_rate, card_rate);
+    let mut source = Tone {
+        channels,
+        rate: stream_rate as f64,
+        tells,
+    };
+    let step = stream_rate as f64 / card_rate as f64 * 1.002;
+    let mut out = vec![0f32; block * channels];
+    let mut target = 1_000_000.0f64;
+    let mut render = |playout: &mut Playout, target: f64, out: &mut [f32]| {
+        let whole = target.floor();
+        playout.render(&mut source, (whole as u32, target - whole), out);
+    };
+    // Settle at the limit (the integral reaches it in a few seconds).
+    for _ in 0..(20.0 * card_rate as f64 / block as f64) as usize {
+        render(&mut playout, target, &mut out);
+        target += block as f64 * step;
+    }
+    assert!(
+        playout.stats().correction_ppm >= 999.0,
+        "{stream_rate} on {card_rate}: {} ppm",
+        playout.stats().correction_ppm
+    );
+    counted(|| {
+        for _ in 0..4 {
+            render(&mut playout, target, &mut out);
+            target += block as f64 * step;
+        }
+    })
 }

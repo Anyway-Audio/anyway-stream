@@ -54,7 +54,7 @@ const PINNED: [(usize, u32, usize, u64); 7] = [
 /// stream is at least twice the card's rate were made again when it did,
 /// on purpose: they go through the halfbands now. 44.1 to 48 kHz and 96 to
 /// 96 kHz kept their hashes, as did every 48 kHz row above.
-const PINNED_RATES: [(u32, usize, u32, usize, u64); 9] = [
+const PINNED_RATES: [(u32, usize, u32, usize, u64); 10] = [
     (44_100, 2, 48_000, 512, 0x98d9_cd2f_d8ec_4e77),
     (96_000, 2, 96_000, 512, 0xd6f7_71d7_057e_994c),
     (96_000, 2, 48_000, 512, 0x42e4_16b4_b287_302f),
@@ -64,12 +64,16 @@ const PINNED_RATES: [(u32, usize, u32, usize, u64); 9] = [
     (176_400, 2, 44_100, 512, 0x5f67_78f0_aa04_da14),
     (96_000, 2, 44_100, 512, 0xa412_1cf0_0b87_a6b9),
     (192_000, 2, 44_100, 512, 0x303f_b7a8_1709_59ee),
+    // Across families: halved to 44.1 kHz, then read up to 48 kHz.
+    (88_200, 2, 48_000, 512, 0xde08_fb0c_d5a6_1f37),
 ];
 
 /// The same, for [`restarts`].
-const PINNED_RESTARTS: [(usize, u32, usize, u64); 2] = [
+const PINNED_RESTARTS: [(usize, u32, usize, u64); 3] = [
     (2, 48_000, 32, 0x4ae6_52af_70e2_77aa),
     (2, 44_100, 512, 0x34dd_0b31_9844_f780),
+    // Halved, to 24 kHz, then read down to 22.05 kHz.
+    (2, 22_050, 256, 0x4371_39a8_77b2_c8bf),
 ];
 
 /// A value for each sample that is unlike its neighbours.

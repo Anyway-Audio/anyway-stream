@@ -91,6 +91,11 @@ jobs:
       # (paradiso-proto's pcm), in release: about 11 s.
       - name: F32 wire rules, every pattern
         run: cargo test -p paradiso-proto --release --lib -- --ignored --exact pcm::tests::f32_every_pattern
+      # Every pair of rates through the playout's resampler (halfbands and
+      # kernel), flat to 20 kHz and no alias below it, in release: the debug
+      # test run has only the hardest pairs.
+      - name: Resampler, every pair of rates
+        run: cargo test -p paradiso --release --lib -- --ignored playout::response::every_
       # Two processes serving and following PTP on loopback only (high
       # ports, a group of their own, multicast time to live 0), about 35 s.
       # With PARADISO_PTP_TESTS=1 they fail, not skip, if loopback
