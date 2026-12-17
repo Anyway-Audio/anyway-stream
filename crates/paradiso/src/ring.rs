@@ -60,8 +60,9 @@ struct Shared {
     /// Frames the writer stored behind `played`: see
     /// [`RingWriter::note_late`].
     arrived_late: AtomicU64,
-    /// Times audio already held was changed: by a reset, or by a store
-    /// of other audio over a frame already written. See
+    /// Twice the times audio already held was changed (by a reset, or by
+    /// a store of other audio over a frame already written), plus one
+    /// while a change is under way: a sequence lock's count. See
     /// [`RingReader::generation`].
     generation: AtomicU64,
 }
@@ -167,14 +168,15 @@ impl RingWriter {
     /// A playout that says how far it has played just after may set it
     /// from the old stream again, until it reads the new one.
     pub fn reset(&mut self) {
-        // Said first: a reader that sees anything of the new stream sees
-        // the generation moved.
+        // Odd while it is under way, even again once done: a reader that
+        // sees anything of it sees the generation odd or moved.
         self.shared.generation.fetch_add(1, ORDER);
         // Every number written is below `head_number`, which stays as the
         // least the next stream's frames are numbered from.
         self.head = None;
         self.shared.head.store(NO_HEAD, ORDER);
         self.shared.played.store(NO_HEAD, ORDER);
+        self.shared.generation.fetch_add(1, ORDER);
     }
 
     /// Whether the ring holds every one of the `frames` frames from
@@ -304,10 +306,10 @@ impl RingWriter {
             let slot = frame_slot * shared.channels;
             let number = first + index as u64 + 1;
             // A frame already held, brought again with other audio (an old
-            // stream's packet over a new one's): the generation moves
-            // before any of it is stored, once a put. The same audio again
-            // (a duplicate, a second leg) changes nothing read, and moves
-            // nothing.
+            // stream's packet over a new one's): the generation goes odd
+            // before any of it is stored, and even again after the put's
+            // last store. The same audio again (a duplicate, a second leg)
+            // changes nothing read, and moves nothing.
             if !changed && shared.written[frame_slot].load(ORDER) == number {
                 changed = shared.samples[slot..slot + shared.channels]
                     .iter()
@@ -327,6 +329,9 @@ impl RingWriter {
             #[cfg(test)]
             self.slot_stores
                 .set(self.slot_stores.get() + 1 + shared.channels as u64);
+        }
+        if changed {
+            shared.generation.fetch_add(1, ORDER);
         }
     }
 }
@@ -557,12 +562,12 @@ impl RingReader {
         self.shared.arrived_late.load(ORDER)
     }
 
-    /// Times audio the ring held was changed since it was made: by
-    /// [`RingWriter::reset`], or by a [`RingWriter::put`] of other audio
-    /// over a frame it held (a duplicate of the same audio does not
-    /// count). Moved before the change is stored, so a reader that reads
-    /// it before and after a read, and finds it the same, read nothing
-    /// changed. One load.
+    /// A sequence lock's count over changes to audio the ring held: odd
+    /// while one is under way, and moved by two for each (a
+    /// [`RingWriter::reset`], or a [`RingWriter::put`] of other audio over
+    /// a frame it held; a duplicate of the same audio is no change). A
+    /// reader that finds it even before a read and the same after read
+    /// nothing changed. One load.
     pub fn generation(&self) -> u64 {
         self.shared.generation.load(ORDER)
     }
@@ -934,14 +939,14 @@ mod tests {
         let mut other = block(104, 8);
         other[5] += 0.25;
         writer.put(104, &other);
-        assert_eq!(reader.generation(), 1, "a held frame given other audio");
+        assert_eq!(reader.generation(), 2, "a held frame given other audio");
         let mut out = [0.0f32; 16];
         reader.clone().read(104, &mut out);
         assert_eq!(out, other[..16]);
         writer.reset();
-        assert_eq!(reader.generation(), 2, "forgotten");
+        assert_eq!(reader.generation(), 4, "forgotten");
         writer.put(104, &block(104, 8));
-        assert_eq!(reader.generation(), 2, "a new stream's first frames");
+        assert_eq!(reader.generation(), 4, "a new stream's first frames");
     }
 
     #[test]

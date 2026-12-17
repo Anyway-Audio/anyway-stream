@@ -100,24 +100,34 @@ pub trait FrameSource {
         None
     }
 
-    /// A count that moves whenever audio the source held changes: it
-    /// forgot what it held, or a frame it held was given other audio. It
-    /// must move before the change can be read. By default `None`, as for
+    /// A sequence lock's count over changes to audio the source held (it
+    /// forgot what it held, or a frame it held was given other audio):
+    /// odd from before a change can be read until it is complete, then
+    /// even and different. By default `None`, as for
     /// [`FrameSource::newest`]: no halved audio is kept.
     fn generation(&mut self) -> Option<u64> {
         None
     }
 }
 
-/// An empty Vec with room for `capacity`, its memory written once now so
-/// that a real-time thread filling it later does not take the first touch
-/// of each page (a fault) instead.
-fn touched<T: Clone>(capacity: usize, value: T) -> Vec<T> {
-    let mut vec = Vec::with_capacity(capacity);
-    vec.resize(capacity, value);
-    std::hint::black_box(&mut vec);
+/// The most memory a playout writes once when made ([`Playout::new`]):
+/// past it, the same share of each buffer, from its start, is written,
+/// and the rest is left to fault in when first used.
+pub const MAX_TOUCHED_BYTES: usize = 32 << 20;
+
+/// Writes the first `share` of an empty Vec's room once now, so that a
+/// real-time thread filling it later does not take the first touch of
+/// each page (a fault) instead.
+fn touch<T: Clone>(vec: &mut Vec<T>, share: f64, value: T) {
+    let frames = (vec.capacity() as f64 * share) as usize;
+    vec.resize(frames, value);
+    std::hint::black_box(&mut *vec);
     vec.clear();
-    vec
+}
+
+/// The bytes a Vec has room for.
+fn room<T>(vec: &Vec<T>) -> usize {
+    vec.capacity() * std::mem::size_of::<T>()
 }
 
 /// Scales `samples` (interleaved) so the audio ramps down to nothing over
@@ -406,10 +416,10 @@ impl Playout {
         let mut frames = needed;
         for stage in &stages {
             frames = stage.output_frames(frames);
-            halved.push(touched(frames * channels, 0.0));
+            halved.push(Vec::with_capacity(frames * channels));
             cache.push(StageCache {
                 first: 0,
-                fin: touched(frames, false),
+                fin: Vec::with_capacity(frames),
             });
         }
         let fade_frames = stream_rate as usize / 1000;
@@ -417,7 +427,7 @@ impl Playout {
             true => 0,
             false => needed + 2 * fade_frames + 1,
         };
-        Playout {
+        let mut playout = Playout {
             kernel: SincKernel::for_source(rate, device_rate),
             stages,
             factor,
@@ -429,8 +439,8 @@ impl Playout {
             cache_restarts: 0,
             cache_newest: None,
             cache_generation: None,
-            unfinal: touched(counts, 0),
-            unfinal_too: touched(counts, 0),
+            unfinal: Vec::with_capacity(counts),
+            unfinal_too: Vec::with_capacity(counts),
             #[cfg(test)]
             cache_hits: 0,
             channels,
@@ -442,15 +452,47 @@ impl Playout {
             off_blocks: 0,
             // Room for any block a sound card is likely to ask for, so
             // that rendering does not have to ask for memory.
-            block: touched(source * channels, 0.0),
-            lost: touched(source + 2 * fade_frames, false),
+            block: Vec::with_capacity(source * channels),
+            lost: Vec::with_capacity(source + 2 * fade_frames),
             fade_frames,
             counted: None,
             stats: PlayoutStats::default(),
-            marks: touched(source, FrameState::Audio),
+            marks: Vec::with_capacity(source),
             accountant: Accountant::new(device_rate as u64 / 50),
             count_jump: false,
             last_resync: None,
+        };
+        playout.touch();
+        playout
+    }
+
+    /// The bytes of room its buffers have: what it writes once when made,
+    /// up to [`MAX_TOUCHED_BYTES`].
+    pub fn reserved_bytes(&self) -> usize {
+        room(&self.block)
+            + room(&self.lost)
+            + room(&self.marks)
+            + room(&self.unfinal)
+            + room(&self.unfinal_too)
+            + self.halved.iter().map(room).sum::<usize>()
+            + self.cache.iter().map(|stage| room(&stage.fin)).sum::<usize>()
+    }
+
+    /// Writes its buffers' room once (see [`touch`]), all of it or the
+    /// same share of each up to [`MAX_TOUCHED_BYTES`]: the start of each
+    /// is what small blocks use.
+    fn touch(&mut self) {
+        let share = (MAX_TOUCHED_BYTES as f64 / self.reserved_bytes().max(1) as f64).min(1.0);
+        touch(&mut self.block, share, 0.0);
+        touch(&mut self.lost, share, false);
+        touch(&mut self.marks, share, FrameState::Audio);
+        touch(&mut self.unfinal, share, 0);
+        touch(&mut self.unfinal_too, share, 0);
+        for halved in &mut self.halved {
+            touch(halved, share, 0.0);
+        }
+        for stage in &mut self.cache {
+            touch(&mut stage.fin, share, false);
         }
     }
 
@@ -713,7 +755,9 @@ impl Playout {
         // restart, a resync, a source that cannot say what it holds, late
         // audio, a stream restart, audio held changed (the generation
         // moved), or the newest frame going back.
-        let mut tells = newest.is_some() && generation.is_some();
+        // An odd generation is a change under way: nothing read now is
+        // kept.
+        let mut tells = newest.is_some() && generation.is_some_and(|g| g % 2 == 0);
         let mut usable = false;
         if tells {
             let late = source.arrived_late_frames();
@@ -742,13 +786,6 @@ impl Playout {
             }
             false => 0,
         };
-        let played = ahead_of_first..(ahead_of_first + end.floor() as usize + 1).min(skip);
-        if !played.is_empty() {
-            source.read_marks(
-                first.wrapping_add(played.start as u32),
-                &mut self.marks[played],
-            );
-        }
         source.read_frames_marked(
             first.wrapping_add(skip as u32),
             &mut self.block[skip * channels..],
@@ -771,6 +808,17 @@ impl Playout {
                 );
             }
             (tells, usable, self.cache_usable) = (false, false, false);
+        } else {
+            // The marks of played frames that are not read again: after
+            // the check, so that a block that does read them again counts
+            // their underruns once.
+            let played = ahead_of_first..(ahead_of_first + end.floor() as usize + 1).min(skip);
+            if !played.is_empty() {
+                source.read_marks(
+                    first.wrapping_add(played.start as u32),
+                    &mut self.marks[played],
+                );
+            }
         }
         if self.lost.contains(&true) {
             fade_within(&mut self.block, channels, &self.lost, fade, fade);
@@ -2583,6 +2631,17 @@ mod cache {
         tells: bool,
         late: u64,
         restarts: u64,
+        /// Its generation (see [`FrameSource::generation`]).
+        generation: u64,
+        /// Frames given other audio, by index: 0 for the first.
+        versions: Vec<u8>,
+        /// Loads of the generation until it forgets all it held, just
+        /// after that load (a reset between a block's first load and its
+        /// reads); 0 for never.
+        reset_after: u32,
+        /// Every frame read, audio or marks only, while it was not yet
+        /// there: what a ring counts as an underrun.
+        not_yet: Vec<u32>,
     }
 
     impl Ring {
@@ -2621,9 +2680,15 @@ mod cache {
             {
                 let at = position.wrapping_add(index as u32);
                 *mark = self.state(at);
+                if *mark == FrameState::NotYet {
+                    self.not_yet.push(at);
+                }
                 for (channel, sample) in frame.iter_mut().enumerate() {
                     *sample = match *mark {
-                        FrameState::Audio => Ring::sample(at, channel),
+                        FrameState::Audio => Ring::sample(
+                            at ^ (self.versions[self.index(at).unwrap()] as u32) << 24,
+                            channel,
+                        ),
                         _ => 0.0,
                     };
                 }
@@ -2638,7 +2703,11 @@ mod cache {
 
         fn read_marks(&mut self, position: u32, marks: &mut [FrameState]) {
             for (index, mark) in marks.iter_mut().enumerate() {
-                *mark = self.state(position.wrapping_add(index as u32));
+                let at = position.wrapping_add(index as u32);
+                *mark = self.state(at);
+                if *mark == FrameState::NotYet {
+                    self.not_yet.push(at);
+                }
             }
         }
 
@@ -2647,7 +2716,15 @@ mod cache {
         }
 
         fn generation(&mut self) -> Option<u64> {
-            self.tells.then_some(0)
+            let generation = self.tells.then_some(self.generation);
+            if self.reset_after > 0 {
+                self.reset_after -= 1;
+                if self.reset_after == 0 {
+                    self.generation += 2;
+                    self.head = self.base;
+                }
+            }
+            generation
         }
 
         fn arrived_late_frames(&mut self) -> u64 {
@@ -2690,6 +2767,10 @@ mod cache {
             tells: true,
             late: 0,
             restarts: 0,
+            generation: 0,
+            versions: vec![0; frames],
+            reset_after: 0,
+            not_yet: Vec::new(),
         };
         let mut afresh = ring.clone();
         afresh.tells = false;
@@ -2986,6 +3067,130 @@ mod cache {
     }
 
     #[test]
+    fn nothing_read_while_a_change_is_under_way_is_kept() {
+        // A writer stopped halfway through giving held frames other
+        // audio: the generation stays odd over two blocks while the
+        // frames change bit by bit. Kept or not, every block must be what
+        // halving afresh gives.
+        let frames = 400_000;
+        let mut ring = Ring {
+            channels: 2,
+            base: 0,
+            written: vec![true; frames],
+            head: 300_000,
+            tells: true,
+            late: 0,
+            restarts: 0,
+            generation: 0,
+            versions: vec![0; frames],
+            reset_after: 0,
+            not_yet: Vec::new(),
+        };
+        let (stream, output, block) = (192_000, 48_000, 32);
+        let step = stream as f64 / output as f64;
+        let mut kept = Playout::new(2, stream, output);
+        let mut plain = Playout::new(2, stream, output);
+        let mut out_kept = vec![0f32; block * 2];
+        let mut out_plain = vec![0f32; block * 2];
+        let mut target: f64 = 100_000.0;
+        for n in 0..40 {
+            let ahead = target as usize + 200;
+            match n {
+                // The change starts: odd, and the first half stored.
+                20 => {
+                    ring.generation += 1;
+                    ring.versions[ahead..ahead + 100].fill(1);
+                }
+                // Still under way: the rest stored, still odd.
+                21 => ring.versions[ahead - 128..ahead + 400].fill(1),
+                // Done: even.
+                22 => ring.generation += 1,
+                _ => {}
+            }
+            let mut afresh = ring.clone();
+            afresh.tells = false;
+            let whole = target.floor();
+            let at = (whole as u32, target - whole);
+            kept.render(&mut ring, at, &mut out_kept);
+            plain.render(&mut afresh, at, &mut out_plain);
+            assert!(
+                out_kept
+                    .iter()
+                    .zip(&out_plain)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "block {n} differs"
+            );
+            target += block as f64 * step;
+        }
+        assert!(kept.cache_hits > 0);
+    }
+
+    /// The room a mixer feed's playout reserves, for each pair of rates a
+    /// receiver takes, at 64 channels and at the most its ring allows.
+    #[test]
+    #[ignore]
+    fn print_reserved_bytes() {
+        let streams = [44_100, 48_000, 88_200, 96_000, 176_400, 192_000, 352_800, 384_000];
+        let devices = [8_000, 16_000, 22_050, 32_000, 44_100, 48_000, 96_000, 192_000];
+        for stream in streams {
+            let most = (16usize << 20) / (stream as usize).next_power_of_two();
+            for channels in [64, most.min(256)] {
+                for device in devices {
+                    let bytes = Playout::new(channels, stream, device).reserved_bytes();
+                    println!(
+                        "{stream} -> {device}, {channels} ch: {:.1} MiB",
+                        bytes as f64 / (1 << 20) as f64
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_block_read_again_counts_each_underrun_once() {
+        // The ring forgets all it held just after a block's first load of
+        // the generation: the block reads frames it kept as not yet there,
+        // finds the generation moved, and reads them again.
+        let frames = 200_000;
+        let mut ring = Ring {
+            channels: 1,
+            base: 0,
+            written: vec![true; frames],
+            head: 150_000,
+            tells: true,
+            late: 0,
+            restarts: 0,
+            generation: 0,
+            versions: vec![0; frames],
+            reset_after: 0,
+            not_yet: Vec::new(),
+        };
+        let (stream, output, block) = (192_000, 48_000, 32);
+        let mut playout = Playout::new(1, stream, output);
+        let mut out = vec![0f32; block];
+        let mut target: f64 = 100_000.0;
+        for n in 0..30 {
+            if n == 20 {
+                assert!(playout.cache_hits > 0);
+                // Just after this block's first load.
+                ring.reset_after = 1;
+            }
+            ring.not_yet.clear();
+            let whole = target.floor();
+            playout.render(&mut ring, (whole as u32, target - whole), &mut out);
+            let mut read = ring.not_yet.clone();
+            read.sort_unstable();
+            let before = read.len();
+            read.dedup();
+            assert_eq!(read.len(), before, "block {n} counts a frame twice");
+            if n == 20 {
+                assert!(before > 0, "the reset is read");
+            }
+            target += block as f64 * stream as f64 / output as f64;
+        }
+    }
+
+    #[test]
     fn a_gap_behind_where_playing_starts_is_not_counted() {
         // A halved source is read from further behind the read position
         // (up to 294 frames at 192 kHz, 47 when not halved); a gap there,
@@ -2999,6 +3204,10 @@ mod cache {
                 tells: true,
                 late: 0,
                 restarts: 0,
+                generation: 0,
+                versions: vec![0; 100_000],
+                reset_after: 0,
+                not_yet: Vec::new(),
             };
             ring.written[9_800..9_900].fill(false);
             let mut playout = Playout::new(1, stream, 48_000);
@@ -3019,6 +3228,10 @@ mod cache {
             tells: true,
             late: 0,
             restarts: 0,
+            generation: 0,
+            versions: vec![0; 200_000],
+            reset_after: 0,
+            not_yet: Vec::new(),
         };
         let mut out = [0f32; 256];
         playout.render(&mut ring, (10_000, 0.0), &mut out);

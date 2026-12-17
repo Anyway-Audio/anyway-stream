@@ -175,9 +175,11 @@ Since 0.1.0-beta.2 (unreleased; see [CHANGELOG.md](CHANGELOG.md)):
   added `TAPS / 2` for the look-ahead should use it.
   `FrameSource::newest`, `FrameSource::generation` and
   `FrameSource::read_marks` let a playout keep halved audio between
-  blocks (`RingReader` gives all three, and `RingReader::generation`
-  counts the times audio it held changed); a source without them is
-  halved afresh every block.
+  blocks (`RingReader` gives all three; `RingReader::generation` is a
+  sequence lock's count over changes to audio it held, odd while one is
+  under way); a source without them is halved afresh every block. A
+  playout writes its buffers once when made, up to
+  `playout::MAX_TOUCHED_BYTES` (32 MiB).
 - Breaking, `paradiso` (and so `paradiso-audio` callers that size
   buffers by it): `resample::TAPS`, the resampler's reach and the number of
   frames `SincKernel::interpolate` must be given, is 96, not 64; the frame

@@ -143,18 +143,34 @@ it does not. See "Fixed: the 44.1 kHz top octave" below.
   and 1,024. On a busier machine p99 reached 21% (768 to 44.1 kHz, 32
   frames). The kernel alone at those rates took 3 to 5%.
 - New, `paradiso`: `FrameSource::newest` (one past the newest frame a
-  source holds), `FrameSource::generation` (a count that moves whenever
-  audio the source held changes), both `None` by default, and
+  source holds), `FrameSource::generation` (a sequence lock's count over
+  changes to audio the source held: odd while one is under way, moved by
+  two for each), both `None` by default, and
   `FrameSource::read_marks` (the marks of `read_frames_marked` without
   the audio, by default every frame audio). `RingReader` gives all three,
   `CaptureReader` the first two; `RingReader::marks` and
-  `RingReader::generation` are new. The ring's generation moves on
-  `RingWriter::reset` and when a put brings other audio for a frame it
-  held (not for a duplicate of the same audio). Kept halved audio is
-  dropped when the generation moves or the newest frame goes back, and a
-  block during whose reads it moved halves afresh. A source without
+  `RingReader::generation` are new. The ring's generation goes odd before
+  `RingWriter::reset` clears the head, and before a put stores other
+  audio for a frame it held (not for a duplicate of the same audio), and
+  even again once the head is cleared or after the put's last store; an
+  in-order put does not touch it. Kept halved audio is dropped when the
+  generation moves or the newest frame goes back; a block that finds it
+  odd before its reads, or moved after them, keeps nothing and halves
+  afresh, and counts each underrun once. A source without
   `newest` and `generation` is halved afresh every block, as before, at
   about three times the cost for 768 to 44.1 kHz in 32-frame blocks.
+- Changed, `paradiso`: a playout writes its buffers once when it is made
+  (`Playout::new`, `Playout::with_max_block`), so that the audio thread
+  does not take a page fault on a buffer's first use. Room is for blocks
+  of up to `MAX_BLOCK_FRAMES` (8,192) frames, so this memory is resident
+  from the start: 4.0 MiB for 64 channels at 48 kHz to 48 kHz, 15.9 MiB
+  for 64 channels at 192 to 44.1 kHz, 17.4 MiB for 32 channels at 384 to
+  44.1 kHz. It is capped at `MAX_TOUCHED_BYTES` (32 MiB): past that, the
+  same share of each buffer is written, from its start, and the rest
+  faults in when first used. Paths over the cap are those to cards under
+  44.1 kHz: the most room a receiver's feed reserves is 100.5 MiB, for
+  32 channels at 384 kHz to an 8 kHz card (the most channels its ring
+  allows at 384 kHz), and 85.9 MiB for 256 channels at 48 to 8 kHz.
 - Fixed in passing: after a jump, a lost run just behind the new read
   position that only the halfbands read (not the kernel) was counted in
   `PlayoutStats::gaps` though never played; counting starts where the
