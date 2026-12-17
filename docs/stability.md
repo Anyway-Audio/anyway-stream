@@ -20,9 +20,13 @@ not, nothing checks it.
 
 ## The stages
 
-The path: `0.1.0-alpha.N`, then `0.1.0-beta.N` (beta 1 is out), then
+The path: `0.1.0-alpha.N`, then `0.1.0-beta.N` (betas 1 and 2 are out), then
 release candidates, then 1.0. 1.0 requires ST 2110-30, ST 2022-7 and
-Windows support. None of the three is built yet.
+Windows support. ST 2022-7 is built: `paradiso send` sends on two legs, and
+the library receives on two to four legs, tested on loopback only (README,
+"Sending on two networks (ST 2022-7)" and "Receiving on two networks (ST
+2022-7), library only"). ST 2110-30 does not yet meet every clause, and
+Windows support is still in flight.
 
 | Stage | What it promises |
 |---|---|

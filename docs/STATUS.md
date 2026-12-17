@@ -66,10 +66,11 @@ Published: `0.1.0-beta.1` on 2026-12-16 (`paradiso`, `paradiso-audio`,
 0.1.0-alpha.5 and `paradiso-card-layout` 0.1.0-alpha.4. Tags `v0.1.0-beta.1`,
 `paradiso-dns-v0.1.0-beta.1`, `paradiso-proto-v0.1.0-beta.1`,
 `paradiso-card-v0.1.0-alpha.5` and `paradiso-card-layout-v0.1.0-alpha.4`.
-`0.1.0-beta.2` is prepared on the branch `prepare-beta2`
-(`paradiso`, `paradiso-audio`, `paradiso-card-bridge`, `paradiso-cli` and
-`paradiso-proto` at 0.1.0-beta.2; `paradiso-dns` stays 0.1.0-beta.1, the
-Mac card crates stay as they are), not yet merged, published or tagged.
+`0.1.0-beta.2` is released (2026-12-17; CHANGELOG): `paradiso`, `paradiso-audio`,
+`paradiso-card-bridge`, `paradiso-cli` and `paradiso-proto` at 0.1.0-beta.2;
+`paradiso-dns` stays 0.1.0-beta.1, the Mac card crates stay as they are.
+Tags `v0.1.0-beta.2` and `paradiso-proto-v0.1.0-beta.2` are on origin, and
+`cargo search paradiso-cli` shows 0.1.0-beta.2 on crates.io.
 
 ## The sound cards' own track
 
