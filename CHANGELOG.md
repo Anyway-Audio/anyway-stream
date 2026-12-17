@@ -98,7 +98,7 @@ it does not. See "Fixed: the 44.1 kHz top octave" below.
   zero; `resample::SHORT_TAPS` (64) is new, the non-zero taps of every
   kernel but the 44.1 kHz output's.
 
-### Fixed: a source at twice the output's rate or more
+### Fixed: a source at about twice the output's rate or more
 
 - **A fast source drooped and folded into the top of the audible band.**
   The kernel read a source at twice the output's rate or more on its own,
@@ -129,12 +129,28 @@ it does not. See "Fixed: the 44.1 kHz top octave" below.
   192 kHz (1.54 ms), 177 for 88.2 kHz (2.01 ms) and 367 for 176.4 kHz
   (2.08 ms); at a 96 kHz output, 109 for 192 kHz (0.57 ms). The delay to
   a card grows by as much. Code that added `TAPS / 2` for the look-ahead
-  should call `reach_ahead`. The arithmetic per output frame and channel,
-  64 or 96 multiplies before, is about 88 at 96 to 48 kHz, 104 at 192 to
-  48 kHz, 138 at 88.2 to 44.1 kHz, 154 at 176.4 to 44.1 kHz and 218 at
-  768 to 44.1 kHz, plus the filters' edges once per block (for a
-  32-frame block, about 2 to 3 times that). Counted from the filters'
-  lengths, not timed.
+  should call `reach_ahead`.
+- What a halved frame is made from is kept from one block to the next
+  where it is final (every source frame it was made from had come, with
+  none near it missing or still to come), so each block halves only what
+  is new; it is made again until it is final, so late audio filling a gap
+  is always used. Output is bit for bit what halving every block afresh
+  gives (tested with packets lost and coming back out of order). The cost
+  measured (release, 64 channels, one core, time per block over the
+  block's period), 768 to 44.1 kHz: median 10 to 14%, p99 15 to 21% at
+  32-frame blocks; 9 to 13% and 12 to 21% at 1,024; 192 to 48 kHz: 4 to
+  6% and 6 to 9% at any block. The kernel alone at those rates took 3 to
+  5%.
+- New, `paradiso`: `FrameSource::newest` (one past the newest frame a
+  source holds, by default `None`) and `FrameSource::read_marks` (the
+  marks of `read_frames_marked` without the audio, by default every
+  frame audio); `RingReader` gives both, `CaptureReader` gives `newest`,
+  and `RingReader::marks` is new. A source that does not say `newest` is
+  halved afresh every block, as before.
+- Fixed in passing: after a jump, a lost run just behind the new read
+  position that only the halfbands read (not the kernel) was counted in
+  `PlayoutStats::gaps` though never played; counting starts where the
+  kernel reads from, as with no halving.
 
 ### Fixed: real-time, a playout allocating on large blocks
 

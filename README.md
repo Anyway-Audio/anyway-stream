@@ -134,7 +134,7 @@ Since 0.1.0-beta.2 (unreleased; see [CHANGELOG.md](CHANGELOG.md)):
   keeps 64 taps: -0.0136 dB at 20 kHz, and the image of a 20 kHz tone
   (tone 1 dB below full scale) lands at 23.9 kHz, above the audible band,
   at -57.1 dBFS.
-- Fixed, sound: a source at twice the output's rate or more (a 96 or
+- Fixed, sound: a source at about 1.84 times the output's rate or more (a 96 or
   192 kHz stream on a 44.1 or 48 kHz card, or a capture card at up to
   768 kHz sent as a slower stream) lost up to 1.7 dB at 20 kHz for a
   192 kHz stream (4.5 dB for a 768 kHz card), and let what was above the
@@ -153,10 +153,14 @@ Since 0.1.0-beta.2 (unreleased; see [CHANGELOG.md](CHANGELOG.md)):
   The cost: such a source is read further ahead, 141 frames at 96 kHz
   (1.47 ms, was 0.50 ms), 295 at 192 kHz (1.54 ms, was 0.25 ms), 177 at
   88.2 kHz (2.01 ms) and 367 at 176.4 kHz (2.08 ms), and the delay to a
-  card grows by as much; and its arithmetic per output frame grows by
-  about a quarter to two thirds at 96 and 192 kHz (counted, not timed). Streams at the card's
-  rate, and a 44.1 kHz stream on a 48 kHz card, play exactly what they
-  did.
+  card grows by as much; and it costs more arithmetic, kept down because
+  halved audio is kept from one block to the next where final (late audio
+  filling a gap is always used): measured, 64 channels on
+  one core, a 192 kHz stream on a 48 kHz card takes 4 to 6% of the block's
+  time (the kernel alone took 3 to 5%), a 768 kHz capture card for a
+  44.1 kHz stream 10 to 14% (p99 15 to 21% at 32-frame blocks). Streams
+  at the card's rate, and a 44.1 kHz stream on a 48 kHz card, play exactly
+  what they did.
 - Fixed, real-time: a playout set aside 16,384 frames of source, which a
   4,096-frame block of a 192 kHz stream on a 48 kHz card (or 176.4 or
   192 kHz on 44.1 kHz) outgrew, so the sound card's thread allocated.
@@ -166,6 +170,9 @@ Since 0.1.0-beta.2 (unreleased; see [CHANGELOG.md](CHANGELOG.md)):
 - New, `paradiso`: `Playout::reach_ahead`, the stream frames past the read
   position a block needs (`TAPS / 2`, 48, with no halving). Code that
   added `TAPS / 2` for the look-ahead should use it.
+  `FrameSource::newest` and `FrameSource::read_marks` let a playout keep
+  halved audio between blocks (`RingReader` gives both); a source without
+  them is halved afresh every block.
 - Breaking, `paradiso` (and so `paradiso-audio` callers that size
   buffers by it): `resample::TAPS`, the resampler's reach and the number of
   frames `SincKernel::interpolate` must be given, is 96, not 64; the frame
@@ -1108,7 +1115,8 @@ by reading at a steered fractional rate through a windowed sinc (96 taps
 for a 44.1 kHz output, 64 for the others; flat within 0.01 dB to 20 kHz,
 and what is left of a tone up to 20 kHz read at a drifting position below
 -120 dBFS at 44.1 and 48 kHz), so no sample is ever skipped or repeated.
-A source at twice the card's rate or more is first halved by halfband
+A source at about 1.84 times the card's rate or more (twice, or 44.1/48
+of that) is first halved by halfband
 filters (flat to 20 kHz, folding nothing below 20 kHz above -116 dBFS).
 It reads 48 frames ahead of the play position (1.09 ms at 44.1 kHz,
 1.00 ms at 48 kHz); a halved source more (`Playout::reach_ahead`: 1.47 ms
