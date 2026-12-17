@@ -67,6 +67,18 @@ body:
       render: text
     validations:
       required: true
+  - type: dropdown
+    id: severity
+    attributes:
+      label: How bad it is, in your view
+      description: "The maintainer rates it (docs/SEVERITY.md); this is a hint. S1 is the worst: audio lost with no sign of it, harm to the network, or wrong counts."
+      options:
+        - "S1: loses audio silently, harms the network, or reports wrong counts"
+        - "S2: fails loudly, or needs a restart to recover"
+        - "S3: anything else (wording, a missing option, a slow start)"
+        - Not sure
+    validations:
+      required: false
   - type: textarea
     id: expected
     attributes:

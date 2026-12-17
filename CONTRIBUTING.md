@@ -128,8 +128,30 @@ paradiso-audio`), so that a break in any of them fails the job; the job is
 then made a required check. Until that is done a break in `paradiso` or
 `paradiso-audio` is reported, not blocked, and is listed in
 [docs/migrating-to-1.0.md](docs/migrating-to-1.0.md).
+
+## Severity of defects
+
+Every defect that is reported or found is rated S1, S2 or S3
+([docs/SEVERITY.md](docs/SEVERITY.md) has the full text, the triage steps
+and what each level blocks):
+
+- **S1**: loses audio silently, harms the network (serves a clock or joins
+  a group it should not), or reports wrong counts. Always blocks a
+  release.
+- **S2**: fails loudly, or needs a restart to recover. Blocks a release
+  unless waived in writing, with the reason.
+- **S3**: the rest. Never blocks.
+
+A defect that fits two levels takes the higher. The maintainer rates a
+report, says the level and the reason in one line, and changes it only in
+the open. The bug-report form asks for your own view of the level; it is a
+hint, not the rating. A security hole goes through [SECURITY.md](SECURITY.md)
+and counts as S1. The labels `S1`, `S2` and `S3` are the tracker's form of
+the rating; they are not created yet (see "Not set up yet" in
+SEVERITY.md).
+
 How releases are made: [docs/RELEASING.md](docs/RELEASING.md).
-What each stage promises, and the Rust-version and deprecation rules: [docs/stability.md](docs/stability.md). How defects are rated: [docs/SEVERITY.md](docs/SEVERITY.md).
+What each stage promises, and the Rust-version and deprecation rules: [docs/stability.md](docs/stability.md).
 
 ## Before you open a pull request
 
