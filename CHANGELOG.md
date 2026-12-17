@@ -327,6 +327,19 @@ what the bridge writes to a card's inputs (`CardIo::write_input`) is
 within -1.0..=1.0 and a number unless `BridgeConfig::card_headroom`.
 No signature changed: nothing here is breaking.
 
+### Documentation and checks (no crate's API changed)
+
+- `docs/migrating-to-1.0.md`: every public API break from 0.1.0-beta.1
+  and 0.1.0-beta.2 to `main`, with code before and after, and the
+  behaviour changes. Not final: `paradiso` and `paradiso-audio` may still
+  break before the release candidate.
+- `CONTRIBUTING.md` and `docs/stability.md` state the MSRV and deprecation
+  policies (ruled 2026-12-17) and the severity scale. New checks:
+  `scripts/check-msrv.sh` (in the Linux MSRV job) and
+  `scripts/check-deprecations.sh` (in the "Privacy scan and licence
+  notices" job). The semver report has a table of each crate's baseline,
+  and `SEMVER_BLOCKING` names the crates whose break blocks.
+
 ### Fixed (encodings)
 
 - `paradiso-cli`: a WAV recording past 4 GiB went on writing under a
