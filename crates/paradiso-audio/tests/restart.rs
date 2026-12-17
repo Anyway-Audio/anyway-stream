@@ -9,7 +9,7 @@
 //! the test, so nothing is heard and no device is needed.
 
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
@@ -276,15 +276,14 @@ impl Card {
         // The retired-feed queue may go: nothing is removed.
         std::mem::forget(_retired);
         let mixer = Mixer::new(1, RATE, command_rx, retired_tx);
-        let config = FeedConfig {
-            reader: session.reader(),
-            clock: session.clock(),
-            running_late: Arc::new(AtomicU32::new(0)),
-            media: session.media(),
-            link_offset: LinkOffset::fixed(RATE, 40 * 48),
-            stream_channels: 1,
-            map: vec![Some(0)],
-        };
+        let config = FeedConfig::new(
+            session.reader(),
+            session.clock(),
+            session.media(),
+            LinkOffset::fixed(RATE, 40 * 48),
+            1,
+            vec![Some(0)],
+        );
         let mut state = feed_state(config, RATE, 1).unwrap();
         state.anchor_to(session.anchor());
         let stats = state.stats();

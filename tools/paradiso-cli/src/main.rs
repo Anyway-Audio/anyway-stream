@@ -422,12 +422,11 @@ fn run(cli: Cli) -> Result<()> {
         ),
         None => None,
     };
-    let options = PtpOptions {
-        domain,
-        grandmaster: cli.grandmaster,
-        priority1: cli.priority1,
-        identity,
-    };
+    let mut options = PtpOptions::default();
+    options.domain = domain;
+    options.grandmaster = cli.grandmaster;
+    options.priority1 = cli.priority1;
+    options.identity = identity;
     if cli.no_serve && matches!(cli.command, Command::Card { .. }) {
         return Err(
             "--no-serve is for `ptp`, `receive` and `send`. `card` does not \
@@ -1668,10 +1667,11 @@ fn receive(
     );
     let ptp = if names_ptp && !stream_clock && described.media_clock.follows_reference() {
         let options = match &stream.ref_clock {
-            RefClock::Ptp { domain, .. } => PtpOptions {
-                domain: *domain,
-                ..options
-            },
+            RefClock::Ptp { domain, .. } => {
+                let mut changed = options;
+                changed.domain = *domain;
+                changed
+            }
             _ => options,
         };
         Some(Arc::new(start_ptp(interface, options)?))
@@ -1715,7 +1715,7 @@ fn receive(
             eprintln!("Timing from the stream's own packets: {}.", why_words(why))
         }
         // A way of timing a newer library added.
-        _ => {}
+        other => eprintln!("Timing: {other:?}."),
     }
     if hold_delay && !stream_timed {
         eprintln!(

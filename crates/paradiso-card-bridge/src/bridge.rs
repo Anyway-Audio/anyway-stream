@@ -960,12 +960,11 @@ fn start_ptp(
     let Some((priority, optional)) = ptp_to_start(config.policy) else {
         return Ok((None, None));
     };
-    let options = PtpOptions {
-        domain: config.domain,
-        grandmaster: priority.is_some(),
-        priority1: priority.unwrap_or(255),
-        identity: config.clock_id.map(ClockIdentity),
-    };
+    let mut options = PtpOptions::default();
+    options.domain = config.domain;
+    options.grandmaster = priority.is_some();
+    options.priority1 = priority.unwrap_or(255);
+    options.identity = config.clock_id.map(ClockIdentity);
     match PtpService::start(config.interface, options) {
         Ok(ptp) => Ok((Some(Arc::new(ptp)), None)),
         Err(error) if optional => Ok((None, Some(error.to_string()))),

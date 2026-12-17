@@ -104,6 +104,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(2);
 /// from these options writes PTP 2.0 (minorVersionPTP 0), as it always
 /// has; [`PtpConfig`] writes 2.1 by default.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct PtpOptions {
     /// The PTP domain number (0 to 255). Domain 0 is the default of AES67
     /// devices.
@@ -121,6 +122,19 @@ pub struct PtpOptions {
     /// network must not share an identity, so give one here when running
     /// two grandmaster-capable clocks on one network card.
     pub identity: Option<ClockIdentity>,
+}
+
+impl Default for PtpOptions {
+    /// Domain 0 (AES67's default), not preferring to be grandmaster,
+    /// priority1 128, the identity the library picks.
+    fn default() -> Self {
+        PtpOptions {
+            domain: 0,
+            grandmaster: false,
+            priority1: 128,
+            identity: None,
+        }
+    }
 }
 
 impl PtpOptions {

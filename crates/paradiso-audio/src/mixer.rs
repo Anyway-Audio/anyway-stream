@@ -39,7 +39,9 @@ pub const MAX_FEEDS: usize = 64;
 /// another feed to fade out.
 const FADE_MS: u32 = 10;
 
-/// What a feed plays and where.
+/// What a feed plays and where. `#[non_exhaustive]`: build one with
+/// [`FeedConfig::new`] and set the fields it leaves at a default.
+#[non_exhaustive]
 pub struct FeedConfig {
     /// Where the stream's audio is read from.
     pub reader: RingReader,
@@ -61,6 +63,32 @@ pub struct FeedConfig {
     /// feed several outputs (`[Some(0), Some(0)]` plays a mono stream on
     /// both channels of a stereo device).
     pub map: Vec<Option<u16>>,
+}
+
+impl FeedConfig {
+    /// A feed of `stream_channels` channels read from `reader`, timed by
+    /// `clock` and played at `media` behind it by `link_offset`, its stream
+    /// channels sent to the device's outputs by `map`. The lateness is
+    /// [`FeedConfig::running_late`], a fresh counter at zero: replace it
+    /// with the one the receive keeps when the clock is not the network's.
+    pub fn new(
+        reader: RingReader,
+        clock: Arc<dyn ClockSource>,
+        media: MediaClock,
+        link_offset: LinkOffset,
+        stream_channels: usize,
+        map: Vec<Option<u16>>,
+    ) -> Self {
+        FeedConfig {
+            reader,
+            clock,
+            running_late: Arc::new(AtomicU32::new(0)),
+            media,
+            link_offset,
+            stream_channels,
+            map,
+        }
+    }
 }
 
 /// Names a feed to the mixer.

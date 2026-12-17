@@ -1313,6 +1313,10 @@ pub struct SendSession {
 ///
 /// # Examples
 ///
+/// The example leaves out the subnet broadcast address (127.255.255.255
+/// for the loopback interface): it is refused only on a system that lists
+/// an interface with the address given, which a test cannot rely on.
+///
 /// ```
 /// use std::net::Ipv4Addr;
 /// use paradiso::send_session::{check_destination, SendError};
@@ -1333,11 +1337,6 @@ pub struct SendSession {
 /// ));
 /// assert!(matches!(
 ///     check_destination(Ipv4Addr::UNSPECIFIED, interface),
-///     Err(SendError::NotMulticast(_))
-/// ));
-/// // The subnet broadcast address of the loopback interface.
-/// assert!(matches!(
-///     check_destination(Ipv4Addr::new(127, 255, 255, 255), interface),
 ///     Err(SendError::NotMulticast(_))
 /// ));
 /// ```
@@ -1364,8 +1363,9 @@ pub fn check_destination(destination: Ipv4Addr, interface: Ipv4Addr) -> Result<(
 /// for any other address, a unicast one included.
 ///
 /// The text names what the group is kept for, to be put in a message after
-/// "which is kept for". It is a stricter check than [`check_destination`],
-/// which refuses only the control blocks and what is no destination: a
+/// "which is kept for". It is a different check from [`check_destination`],
+/// which refuses the control blocks (all of 224.0.1.0/24, where this names
+/// only PTP's four groups) and what is no destination, and not SAP's groups: a
 /// host that lets a user pick a group, a sound card's bridge for one, uses
 /// both. [`SendSession::open`] uses only [`check_destination`]. It looks
 /// at the address alone: no system call, no allocation.

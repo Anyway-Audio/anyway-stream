@@ -40,13 +40,20 @@ marked **Breaking**. From beta 1 see "What beta means" below.
     `send_session::Sent`.
   - Added: `ReceiverConfig::new(payload_type, encoding, channels,
     sample_rate, capacity_frames)`.
-  - Left as they are, on purpose: plain value types that are complete by
-    definition (`clock::ClockModel`, `clock::MediaClock`,
-    `net::ClockReading`, `ordinary_clock::Port`, `ordinary_clock::Timed`,
-    `paradiso_audio::FeedId`), `playout::OffsetStep` (a two-way decision
-    the one caller must handle each way), and `ptp_service::PtpOptions`
-    and `paradiso_audio::FeedConfig` (see the report: no constructor yet;
-    `PtpConfig` is the way to start PTP).
+  - Also non_exhaustive, each with a way to build it: `ptp_service::PtpOptions`
+    (now with `Default`: domain 0, not grandmaster, priority1 128; or
+    `PtpOptions::follow`; then set fields) and `paradiso_audio::FeedConfig`
+    (new `FeedConfig::new(reader, clock, media, link_offset,
+    stream_channels, map)`, with `running_late` a fresh counter to replace
+    if needed). `PtpOptions` is not deprecated: `PtpService::start` and
+    `PtpService::start_with` (with `PtpConfig`) are both ways to start PTP.
+  - Left as they are, on purpose: `clock::ClockModel` and `clock::MediaClock`
+    (complete value types hosts build by literal), `net::ClockReading` (three
+    timestamps taken around one read), `ordinary_clock::Port` (PTP has
+    exactly two UDP ports), `ordinary_clock::Timed` (a pair of when and
+    what, built by tests of other crates), `paradiso_audio::FeedId` (an id
+    newtype) and `playout::OffsetStep` (a two-way decision the one caller
+    must handle each way).
   - `paradiso-card-bridge` and `paradiso-cli` are changed to match; the
     bridge says a stream timed in a way it does not know is not heard
     (`Silence::Failed`).

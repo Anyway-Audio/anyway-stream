@@ -8,7 +8,6 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use std::sync::atomic::AtomicU32;
 use std::sync::mpsc::sync_channel;
 use std::sync::Arc;
 
@@ -77,18 +76,17 @@ fn feed() -> FeedConfig {
     let clock = Arc::new(SharedStreamClock::new());
     clock.publish(Some(ClockModel::fixed(0, 1_797_000_000_000_000_000)));
     let (_writer, reader) = ring(1, 48_000);
-    FeedConfig {
+    FeedConfig::new(
         reader,
         clock,
-        running_late: Arc::new(AtomicU32::new(0)),
-        media: MediaClock {
+        MediaClock {
             sample_rate: 48_000,
             offset: 0,
         },
-        link_offset: LinkOffset::fixed(48_000, 2400),
-        stream_channels: 1,
-        map: vec![Some(0), Some(0)],
-    }
+        LinkOffset::fixed(48_000, 2400),
+        1,
+        vec![Some(0), Some(0)],
+    )
 }
 
 #[test]
@@ -139,18 +137,17 @@ fn counting_what_was_played_allocates_nothing() {
     let clock = Arc::new(SharedStreamClock::new());
     clock.publish(Some(ClockModel::fixed(0, 0)));
     let (mut writer, reader) = ring(1, 48_000);
-    let config = FeedConfig {
+    let config = FeedConfig::new(
         reader,
         clock,
-        running_late: Arc::new(AtomicU32::new(0)),
-        media: MediaClock {
+        MediaClock {
             sample_rate: 48_000,
             offset: 0,
         },
-        link_offset: LinkOffset::fixed(48_000, 2400),
-        stream_channels: 1,
-        map: vec![Some(0), Some(0)],
-    };
+        LinkOffset::fixed(48_000, 2400),
+        1,
+        vec![Some(0), Some(0)],
+    );
     let (commands, command_rx) = sync_channel(128);
     let (retired_tx, retired) = sync_channel(128);
     let mut mixer = Mixer::new(2, DEVICE, command_rx, retired_tx);
@@ -212,18 +209,17 @@ fn an_anchored_feed_held_and_reanchored_allocates_nothing() {
     let clock = Arc::new(SharedStreamClock::new());
     clock.publish(Some(ClockModel::fixed(0, 0)));
     let (mut writer, reader) = ring(1, 48_000);
-    let config = FeedConfig {
+    let config = FeedConfig::new(
         reader,
         clock,
-        running_late: Arc::new(AtomicU32::new(0)),
-        media: MediaClock {
+        MediaClock {
             sample_rate: 48_000,
             offset: 0,
         },
-        link_offset: LinkOffset::fixed(48_000, 2400),
-        stream_channels: 1,
-        map: vec![Some(0), Some(0)],
-    };
+        LinkOffset::fixed(48_000, 2400),
+        1,
+        vec![Some(0), Some(0)],
+    );
     let mut anchor = AnchorWriter::new(0);
     let (commands, command_rx) = sync_channel(128);
     let (retired_tx, _retired) = sync_channel(128);
@@ -270,18 +266,17 @@ fn a_resync_and_what_moved_with_it_allocate_nothing() {
     let clock = Arc::new(SharedStreamClock::new());
     clock.publish(Some(ClockModel::fixed(0, 0)));
     let (mut writer, reader) = ring(1, 48_000);
-    let config = FeedConfig {
+    let config = FeedConfig::new(
         reader,
-        clock: clock.clone(),
-        running_late: Arc::new(AtomicU32::new(0)),
-        media: MediaClock {
+        clock.clone(),
+        MediaClock {
             sample_rate: 48_000,
             offset: 0,
         },
-        link_offset: LinkOffset::fixed(48_000, 2400),
-        stream_channels: 1,
-        map: vec![Some(0), Some(0)],
-    };
+        LinkOffset::fixed(48_000, 2400),
+        1,
+        vec![Some(0), Some(0)],
+    );
     let (commands, command_rx) = sync_channel(128);
     let (retired_tx, _retired) = sync_channel(128);
     let mut mixer = Mixer::new(2, 48_000, command_rx, retired_tx);
@@ -337,18 +332,17 @@ fn a_feed_held_after_a_sleep_and_checked_again_allocates_nothing() {
     let clock = Arc::new(SharedStreamClock::new());
     clock.publish(Some(ClockModel::fixed(0, 0)));
     let (mut writer, reader) = ring(1, 48_000);
-    let config = FeedConfig {
+    let config = FeedConfig::new(
         reader,
         clock,
-        running_late: Arc::new(AtomicU32::new(0)),
-        media: MediaClock {
+        MediaClock {
             sample_rate: 48_000,
             offset: 0,
         },
-        link_offset: LinkOffset::fixed(48_000, 2400),
-        stream_channels: 1,
-        map: vec![Some(0), Some(0)],
-    };
+        LinkOffset::fixed(48_000, 2400),
+        1,
+        vec![Some(0), Some(0)],
+    );
     let mut anchor = AnchorWriter::watching(0, &sleeps);
     let (commands, command_rx) = sync_channel(128);
     let (retired_tx, _retired) = sync_channel(128);
