@@ -539,16 +539,19 @@ pub struct ReceiveCounts {
     /// Announces carrying this clock's own identity (heard back from its
     /// own sending, as multicast loopback is on); not in `announces_heard`.
     pub own_announces: u64,
-    /// Accepted Syncs, Follow_Ups and Delay_Resps of other clocks (an
-    /// Announce without Syncs says the event port hears nothing).
+    /// Accepted Syncs of other clocks (Announces without Syncs say the
+    /// event port hears nothing).
     pub syncs_heard: u64,
+    /// Accepted Follow_Ups of other clocks.
     pub follow_ups_heard: u64,
+    /// Accepted Delay_Resps of other clocks.
     pub delay_resps_heard: u64,
     /// The interface index the last message came in on, where the system
     /// said it, and the one the service expects (found from its address;
     /// looked up again when the interface comes back). They differ when
-    /// the arrival check refuses.
+    /// the arrival check refuses. This is the last message's.
     pub last_arrival_index: Option<u32>,
+    /// The interface index the service expects messages on.
     pub expected_index: Option<u32>,
     /// The reason for the last refusal of any kind above; `None` if none.
     pub last_refusal: Option<Refusal>,
