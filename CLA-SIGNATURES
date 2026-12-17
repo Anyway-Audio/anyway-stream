@@ -1,14 +1,22 @@
 # Contributors who have signed the Contributor Licence Agreement (CLA.md).
 #
+# The CLA versions, each with the SHA-256 of CLA.md as published on the
+# main branch for that version (scripts/check-cla.sh reads these lines):
+#
+# CLA version 0.1: SHA-256 ade037d187a744541e5440bc893a493ef4230b76e6e7b648b7e32713f838699d
+#
 # To sign: add a line at the end of this file, in a commit you author
 # yourself in your first pull request. The line gives your GitHub login,
 # the CLA version you sign (it is at the top of CLA.md) and the date:
 #
 #   LOGIN VERSION DATE        e.g.  octocat 0.1 2027-01-15
 #
-# You sign that version as published on the main branch at its tag (for
-# 0.1, `cla-v0.1`), not any text a pull request proposes. Anything after a
-# hash sign is ignored. A maintainer confirms that each new line is its
-# author's own login before merging.
+# You sign the text of that version whose SHA-256 is recorded above on the
+# main branch (version 0.1 is also to be tagged `cla-v0.1`), not any text
+# a pull request proposes. Anything after a hash sign is ignored. Lines are
+# only ever added. A maintainer confirms that each new line is its author's
+# own login before merging.
 #
-# The maintainer (TheChaseFiore) and Dependabot are exempt and not listed.
+# Pull requests opened by the maintainer (TheChaseFiore) or by Dependabot
+# are exempt; in any other pull request, the opener and every commit
+# author must be listed here.

@@ -10,8 +10,8 @@ licence.
 
 For a product that cannot meet the AGPL's terms (for example, firmware whose
 source cannot be published), the copyright holder, Chase Fiore, may grant a
-**commercial exception**: a separate, paid licence to use Paradiso on other
-terms. Because every contribution comes in under the project's Contributor
+**commercial exception**: a separate licence, normally for a fee, to use
+Paradiso on other terms. Because every contribution comes in under the project's Contributor
 Licence Agreement ([CLA.md](CLA.md)), all of Paradiso's own code can be offered
 this way.
 
@@ -27,10 +27,22 @@ case by case. They exist so that a closed product still keeps the network
 open. As an example, and not a promise of what any agreement will say, a
 licence may require that the product:
 
-- **keeps its AES70 control open:** any AES70 controller, from any maker,
-  can find and control the product's functions over the standard protocol,
-  without a key, account, approved-controller list or fee; access control
-  that the product's owner sets (passwords, AES70 secure sessions) is fine;
+- **gives back its changes to Paradiso's own code:** changes the product
+  makes to Paradiso itself are published as source, or offered to the
+  project, under the project's licence; only the product's own code stays
+  closed;
+- **keeps its media open:** its AES67 and SMPTE ST 2110-30 streams can be
+  found and received by any standard receiver, through standard discovery
+  (SAP, SDP over RTSP or DNS-SD), with no encryption or pairing that only
+  its maker's gear can meet;
+- **keeps all its control open:** every function that its maker's own
+  controllers or software can reach can also be found and controlled over
+  AES70 by any AES70 controller, from any maker, without a key, account,
+  approved-controller list or fee; access control that the product's owner
+  sets (passwords, AES70 secure sessions) is fine;
+- **does not wall in a controller:** a controller or patching product
+  built on Primo Mobile or Cielo controls any conforming AES70 device, not
+  only its maker's;
 - **has no feature locks:** no function built on Paradiso is held back behind
   a paid unlock, a licence key or a subscription;
 - **publishes its interoperability:** the stream formats, AES70 objects and
@@ -48,12 +60,12 @@ the product's maker a contributor or give it any say over the project.
 
 Through GitHub only; there is no email address for this.
 
-- **Open a discussion** in the **Commercial licensing** category of this
+- **Open a discussion** in the **Commercial Licensing** category of this
   repository's [Discussions](https://github.com/TheChaseFiore/paradiso/discussions), saying who you are and that
   you would like to talk. Put no confidential detail there: it is public. The
   maintainer answers there and arranges a private conversation.
 - **If even first contact must be confidential,** use the private report
   form on this repository's Security tab (https://github.com/TheChaseFiore/paradiso/security/advisories/new),
-  with a title starting "Commercial licensing (not a vulnerability)". It
+  with a title starting "Commercial Licensing (not a vulnerability)". It
   reaches only the maintainer, who closes it once a private channel is
   agreed.

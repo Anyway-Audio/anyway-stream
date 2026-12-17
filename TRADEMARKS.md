@@ -15,11 +15,11 @@ These names, and names confusingly like them, are used by Chase Fiore for
 three projects that fit together:
 
 - **Paradiso**: AES67 audio over IP (this project);
-- **Primo Mobile** (and **Primo**, when it means that project): AES70
-  device control (https://github.com/TheChaseFiore/primo-mobile);
+- **Primo Mobile**: AES70 device control (https://github.com/TheChaseFiore/primo-mobile);
 - **Cielo**: patching, built on both (https://github.com/TheChaseFiore/cielo).
 
-None is a registered trademark at the time of writing. There is no logo.
+None is a registered trademark at the time of writing, and none has yet
+been cleared against existing marks. There is no logo.
 
 ## What anyone may do
 

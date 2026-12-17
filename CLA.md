@@ -3,8 +3,10 @@
 > **Draft, pending legal review.** Until this agreement is final, outside code contributions are on hold (see CONTRIBUTING.md); issues and discussions are welcome. Nothing here is legal advice.
 
 CLA version 0.1, for Paradiso (https://github.com/TheChaseFiore/paradiso).
-The text you sign is this version as published on the main branch at the tag
-`cla-v0.1`, whatever a pull request may change in this file.
+The text you sign is this version as published on the main branch,
+identified by the SHA-256 of this file that the header of CLA-SIGNATURES
+records for version 0.1 (the tag `cla-v0.1` on main is to mark it too),
+whatever a pull request may change in this file.
 
 **Where this comes from.** This agreement is adapted from the Apache
 Software Foundation's Individual Contributor License Agreement, version 2.0
@@ -30,8 +32,11 @@ any other purpose.
 - **"You"** (or **"Your"**): the individual who signs this agreement, as
   section 8 describes.
 - **"Maintainer"**: Chase Fiore (GitHub account `TheChaseFiore`), who holds
-  the copyright in Paradiso, and any person or legal entity to whom the
-  copyright in Paradiso is later transferred as a whole.
+  the copyright in Paradiso, and his successors and assigns: any person or
+  legal entity to whom the copyright in all or part of Paradiso, or an
+  exclusive licence of it, is later transferred, by whatever form of
+  transfer. This agreement, the promise in section 3 included, binds them
+  as it binds him.
 - **"Project"**: Paradiso, AES67 audio over IP, as published in https://github.com/TheChaseFiore/paradiso and in the packages
   made from it.
 - **"Contribution"**: any original work of authorship, including any
@@ -59,8 +64,10 @@ on proprietary terms, for a fee or not (see COMMERCIAL.md).
 
 In return, the Maintainer agrees that each of Your Contributions that the
 Maintainer distributes as part of the Project will also be made available
-under AGPL-3.0-or-later, or under another licence approved by the Open
-Source Initiative, for as long as the Maintainer distributes it. Nothing in
+under AGPL-3.0-or-later, or under another licence that keeps the same
+copyleft and network-use obligations (changed versions, including those
+used by others over a network, must be offered in source under the same
+terms), for as long as the Maintainer distributes it. Nothing in
 this agreement obliges the Maintainer to use any Contribution.
 
 ## 4. Patent licence
@@ -124,10 +131,11 @@ the repository above, in a commit that You author with an email address
 linked to Your GitHub account, as part of a pull request. The line gives
 Your GitHub login, the version of this agreement You sign and the date, for
 example `octocat 0.1 2027-01-15`. Your signature applies to that version of
-this agreement as published on the main branch at its tag (for version 0.1,
-the tag `cla-v0.1`), not to any text a pull request proposes, and to all
-Your Contributions to the Project, past and future. A later version binds
-You only if You sign it too. The Developer Certificate of Origin sign-off
+this agreement as published on the main branch, the text whose SHA-256 the
+header of CLA-SIGNATURES on the main branch records for it (version 0.1 is
+also to be tagged `cla-v0.1`), not to any text a pull request proposes,
+and to all Your Contributions to the Project, past and future. A later
+version binds You only if You sign it too. The Developer Certificate of Origin sign-off
 that every commit also carries (`git commit -s`; see CONTRIBUTING.md) is in
 addition to this agreement.
 

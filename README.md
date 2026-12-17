@@ -1748,9 +1748,9 @@ Every version on crates.io or in this repository's releases up to and
 including `paradiso` 0.1.0-beta.2 (and each crate's version released with
 it or before) is under the Mozilla Public License 2.0, and those up to
 `0.1.0-alpha.2` under MIT or Apache-2.0. The source on the main branch before
-this change (up to commit `b417247`) is under MPL-2.0 too. This change does
-not alter or withdraw those licences: anyone may keep using, changing and
-shipping those versions under them.
+the relicensing commit (every commit that does not contain this change) is
+under MPL-2.0 too. This change does not alter or withdraw those licences:
+anyone may keep using, changing and shipping those versions under them.
 
 In short, and not as a replacement for the licence (nor legal advice), what
 AGPL-3.0-or-later asks of you:
@@ -1768,6 +1768,13 @@ AGPL-3.0-or-later asks of you:
   AES70 control or web page, a hosted service), you offer those people the
   source code of your changed version as well, even if you never ship a
   copy to them.
+
+What the AGPL does **not** require: it does not make a product's AES70
+control open (a licensee may restrict or remove it), and outside consumer
+products it does not require that the owner can install a changed firmware.
+That openness comes only from the conditions of a commercial licence
+([COMMERCIAL.md](COMMERCIAL.md)) and of the "compatible" label
+([TRADEMARKS.md](TRADEMARKS.md)).
 
 If your product cannot meet these terms, a commercial licence may be
 available, under conditions that keep the network open: see
