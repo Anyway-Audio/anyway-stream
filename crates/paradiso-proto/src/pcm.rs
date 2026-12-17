@@ -2,8 +2,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Sample payloads: L16 (RFC 3551), L20 and L24 (RFC 3190) linear PCM, and
-//! Paradiso's own 32-bit float ([`F32_NAME`]).
+//! Sample payloads: L16 (RFC 3551), L20 and L24 (RFC 3190) linear PCM,
+//! Paradiso's own 32-bit float ([`F32_NAME`]), and the SMPTE ST 2110-31
+//! AM824 subframes, whose layout is in [`crate::am824`].
 //!
 //! Samples are big-endian, interleaved by channel. The conversions use `f32`
 //! with 1.0 as full scale; every 16-, 20- and 24-bit value survives a round
@@ -38,6 +39,15 @@ pub enum Encoding {
     /// when encoding and when decoding (counted by [`encode_f32_counted`] and
     /// [`decode_f32_counted`]).
     F32,
+    /// SMPTE ST 2110-31 AM824 subframes (clause 5.4), 32 bits each: one
+    /// AES3 subframe per word, carried transparently. SDP name `AM824`
+    /// (clause 6.1).
+    ///
+    /// The word layout is [`crate::am824::Subframe`]. Its bits mean what
+    /// AES3 says, so decoding is not done here: [`decode_f32`] and
+    /// [`encode_f32`] write nothing and return 0 for this encoding. The
+    /// `paradiso` crate's `am824` module reads and writes these payloads.
+    Am824,
 }
 
 impl Encoding {
@@ -46,24 +56,24 @@ impl Encoding {
     /// For [`Encoding::L20`] this is 3, rounded up: L20 packs two samples in
     /// five bytes, so size payloads with [`payload_bytes`](Self::payload_bytes)
     /// and count frames with [`whole_frames`](Self::whole_frames). For
-    /// [`Encoding::F32`] it is 4.
+    /// [`Encoding::F32`] and [`Encoding::Am824`] it is 4.
     pub fn bytes_per_sample(self) -> usize {
         match self {
             Encoding::L16 => 2,
             Encoding::L24 => 3,
             Encoding::L20 => 3,
-            Encoding::F32 => 4,
+            Encoding::F32 | Encoding::Am824 => 4,
         }
     }
 
     /// The size of one sample of one channel in a payload, in bits: 16, 24,
-    /// 20 or 32.
+    /// 20 or 32 (F32 and AM824).
     pub fn bits_per_sample(self) -> u32 {
         match self {
             Encoding::L16 => 16,
             Encoding::L24 => 24,
             Encoding::L20 => 20,
-            Encoding::F32 => 32,
+            Encoding::F32 | Encoding::Am824 => 32,
         }
     }
 
@@ -111,7 +121,8 @@ impl Encoding {
     }
 
     /// The RTP payload type a sender uses for this encoding unless told
-    /// otherwise: 97 for L16 and L24, 120 for L20 and 122 for F32.
+    /// otherwise: 97 for L16 and L24, 120 for L20, 121 for AM824 and 122
+    /// for F32.
     ///
     /// All are dynamic (RFC 3551 6). A receiver that reads the SDP takes the
     /// format from the `rtpmap`, not from the payload type (AES67-2023 8.4);
@@ -121,6 +132,7 @@ impl Encoding {
         match self {
             Encoding::L16 | Encoding::L24 => 97,
             Encoding::L20 => 120,
+            Encoding::Am824 => 121,
             Encoding::F32 => 122,
         }
     }
@@ -132,11 +144,12 @@ impl Encoding {
             Encoding::L24 => "L24",
             Encoding::L20 => "L20",
             Encoding::F32 => F32_NAME,
+            Encoding::Am824 => "AM824",
         }
     }
 
-    /// The encoding an SDP `rtpmap` name stands for (`L16`, `L24`, `L20` or
-    /// [`F32_NAME`], in any case), or `None`.
+    /// The encoding an SDP `rtpmap` name stands for (`L16`, `L24`, `L20`,
+    /// `AM824` or [`F32_NAME`], in any case), or `None`.
     pub fn from_name(name: &str) -> Option<Self> {
         if name.eq_ignore_ascii_case("L16") {
             Some(Encoding::L16)
@@ -146,6 +159,8 @@ impl Encoding {
             Some(Encoding::L20)
         } else if name.eq_ignore_ascii_case(F32_NAME) {
             Some(Encoding::F32)
+        } else if name.eq_ignore_ascii_case("AM824") {
+            Some(Encoding::Am824)
         } else {
             None
         }
@@ -203,6 +218,11 @@ fn f32_flush(bits: u32, non_finite: &mut usize, subnormal: &mut usize) -> u32 {
 /// For L20 a sample is whole when all 20 of its bits are in `payload`. For
 /// F32, NaN, ±infinity and subnormals are written as zero (see
 /// [`Encoding::F32`]); [`decode_f32_counted`] also counts them.
+///
+/// For [`Encoding::Am824`] it writes nothing and returns 0: an AM824 word
+/// may carry data rather than audio, which only its AES3 channel status,
+/// validity bits and ST 337 preambles tell. The `paradiso` crate's `am824`
+/// module reads it.
 pub fn decode_f32(encoding: Encoding, payload: &[u8], out: &mut [f32]) -> usize {
     decode_f32_counted(encoding, payload, out).samples
 }
@@ -256,6 +276,8 @@ pub fn decode_f32_counted(encoding: Encoding, payload: &[u8], out: &mut [f32]) -
                 *sample = f32::from_bits(bits);
             }
         }
+        // Not audio until AES3 says so: see `decode_f32`.
+        Encoding::Am824 => {}
     }
     decoded
 }
@@ -267,6 +289,10 @@ pub fn decode_f32_counted(encoding: Encoding, payload: &[u8], out: &mut [f32]) -
 /// the last byte are written as zero. F32 is not clipped: NaN, ±infinity and
 /// subnormals are written as zero (see [`Encoding::F32`]), and every other
 /// value as it is; [`encode_f32_counted`] also counts the replaced ones.
+///
+/// For [`Encoding::Am824`] it writes nothing and returns 0: an AM824 word
+/// carries AES3 framing (block start, parity, channel status) that only
+/// the `paradiso` crate's `am824` module writes.
 pub fn encode_f32(encoding: Encoding, samples: &[f32], out: &mut [u8]) -> usize {
     encode_f32_counted(encoding, samples, out).bytes
 }
@@ -326,6 +352,8 @@ pub fn encode_f32_counted(encoding: Encoding, samples: &[f32], out: &mut [u8]) -
             }
             encoded.bytes = count * 4;
         }
+        // See `encode_f32`.
+        Encoding::Am824 => {}
     }
     encoded
 }
@@ -478,7 +506,13 @@ mod tests {
             assert_eq!(Encoding::F32.payload_bytes(n), 4 * n);
             assert_eq!(Encoding::L20.payload_bytes(n), (20 * n).div_ceil(8));
         }
-        for e in [Encoding::L16, Encoding::L24, Encoding::L20, Encoding::F32] {
+        for e in [
+            Encoding::L16,
+            Encoding::L24,
+            Encoding::L20,
+            Encoding::F32,
+            Encoding::Am824,
+        ] {
             assert_eq!(e.payload_bytes(usize::MAX), usize::MAX);
         }
         assert_eq!(Encoding::L16.payload_bytes(usize::MAX / 2), usize::MAX - 1);
@@ -486,7 +520,13 @@ mod tests {
 
     #[test]
     fn whole_frames_takes_exactly_the_lengths_of_the_single_rule() {
-        for e in [Encoding::L16, Encoding::L24, Encoding::L20, Encoding::F32] {
+        for e in [
+            Encoding::L16,
+            Encoding::L24,
+            Encoding::L20,
+            Encoding::F32,
+            Encoding::Am824,
+        ] {
             for channels in [1usize, 2, 3, 5, 8] {
                 for len in 0..=1_500usize {
                     let expected = (1..=len).find(|&n| e.payload_bytes(n * channels) == len);
@@ -544,17 +584,23 @@ mod tests {
 
     #[test]
     fn encoding_helpers() {
-        let all = [Encoding::L16, Encoding::L24, Encoding::L20, Encoding::F32];
+        let all = [
+            Encoding::L16,
+            Encoding::L24,
+            Encoding::L20,
+            Encoding::F32,
+            Encoding::Am824,
+        ];
         let bytes: Vec<usize> = all.iter().map(|e| e.bytes_per_sample()).collect();
-        assert_eq!(bytes, [2, 3, 3, 4]);
+        assert_eq!(bytes, [2, 3, 3, 4, 4]);
         let bits: Vec<u32> = all.iter().map(|e| e.bits_per_sample()).collect();
-        assert_eq!(bits, [16, 24, 20, 32]);
+        assert_eq!(bits, [16, 24, 20, 32, 32]);
         let pts: Vec<u8> = all.iter().map(|e| e.default_payload_type()).collect();
-        assert_eq!(pts, [97, 97, 120, 122]);
+        assert_eq!(pts, [97, 97, 120, 122, 121]);
         let ext: Vec<bool> = all.iter().map(|e| e.is_extension()).collect();
-        assert_eq!(ext, [false, false, false, true]);
+        assert_eq!(ext, [false, false, false, true, false]);
         let aes67: Vec<bool> = all.iter().map(|e| e.is_aes67()).collect();
-        assert_eq!(aes67, [true, true, false, false]);
+        assert_eq!(aes67, [true, true, false, false, false]);
         for pt in pts {
             assert!((96..=127).contains(&pt), "dynamic (RFC 3551 6)");
         }
@@ -563,7 +609,13 @@ mod tests {
     #[test]
     fn names_round_trip_in_any_case() {
         assert_eq!(F32_NAME, "x.paradiso-F32");
-        for e in [Encoding::L16, Encoding::L24, Encoding::L20, Encoding::F32] {
+        for e in [
+            Encoding::L16,
+            Encoding::L24,
+            Encoding::L20,
+            Encoding::F32,
+            Encoding::Am824,
+        ] {
             assert_eq!(Encoding::from_name(e.name()), Some(e));
             assert_eq!(Encoding::from_name(&e.name().to_ascii_lowercase()), Some(e));
             assert_eq!(Encoding::from_name(&e.name().to_ascii_uppercase()), Some(e));
@@ -572,6 +624,9 @@ mod tests {
         assert_eq!(Encoding::F32.name(), "x.paradiso-F32");
         assert_eq!(Encoding::from_name("l20"), Some(Encoding::L20));
         assert_eq!(Encoding::from_name("X.Paradiso-f32"), Some(Encoding::F32));
+        assert_eq!(Encoding::Am824.name(), "AM824");
+        assert_eq!(Encoding::from_name("am824"), Some(Encoding::Am824));
+        assert_eq!(Encoding::from_name("Am824"), Some(Encoding::Am824));
         for other in [
             "L32",
             "L8",
@@ -580,7 +635,9 @@ mod tests {
             "x-paradiso-F32",
             "x.paradiso-F3",
             "x.paradiso-F32 ",
-            "AM824",
+            "AM82",
+            "AM8240",
+            "AES3",
             "",
         ] {
             assert_eq!(Encoding::from_name(other), None, "{other:?}");
@@ -765,6 +822,31 @@ mod tests {
             (encoded.bytes, encoded.non_finite, encoded.subnormal),
             (10, 0, 0)
         );
+    }
+
+    /// AM824 is not decoded or encoded here (its bits mean what AES3 says):
+    /// both directions write nothing, count nothing and return 0.
+    #[test]
+    fn am824_is_neither_decoded_nor_encoded_here() {
+        let payload = [0x01, 0x23, 0x45, 0x67, 0x10, 0x7f, 0xff, 0xff];
+        let mut out = [9f32; 2];
+        assert_eq!(decode_f32(Encoding::Am824, &payload, &mut out), 0);
+        assert_eq!(
+            decode_f32_counted(Encoding::Am824, &payload, &mut out),
+            Decoded::default()
+        );
+        assert_eq!(out, [9.0; 2], "nothing written");
+        let mut bytes = [0xaau8; 8];
+        assert_eq!(encode_f32(Encoding::Am824, &[0.5, f32::NAN], &mut bytes), 0);
+        assert_eq!(
+            encode_f32_counted(Encoding::Am824, &[0.5, f32::NAN], &mut bytes),
+            Encoded::default()
+        );
+        assert_eq!(bytes, [0xaa; 8], "nothing written");
+        // Sized as 32-bit words all the same.
+        assert_eq!(Encoding::Am824.payload_bytes(12), 48);
+        assert_eq!(Encoding::Am824.whole_frames(48 * 6 * 4, 6), Some(48));
+        assert_eq!(Encoding::Am824.whole_frames(48 * 6 * 4 + 2, 6), None);
     }
 
     /// Every one of the 2^32 binary32 patterns, decoded and encoded: each is
