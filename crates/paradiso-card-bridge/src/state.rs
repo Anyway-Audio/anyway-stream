@@ -114,6 +114,14 @@ pub struct BridgeConfig {
     /// Mac's clock times the card (so they stay silent then, with the
     /// reason); always so under [`ClockPolicy::StreamClock`].
     pub stream_timed_receives: bool,
+    /// Let samples beyond full scale through to the card's inputs
+    /// unclamped, for a card that takes floats and has headroom (the Mac's
+    /// does). Off by default: every sample written to the card is clamped
+    /// to -1.0..=1.0. Samples that are not numbers are silenced either
+    /// way ([`BridgeState::inputs_non_finite`]). A card that converts to
+    /// integers must not be given headroom: see
+    /// [`CardIo::write_input`](crate::line::CardIo::write_input).
+    pub card_headroom: bool,
 }
 
 impl BridgeConfig {
@@ -134,6 +142,7 @@ impl BridgeConfig {
             hold_delay: false,
             lock_wait_secs: BridgeConfig::LOCK_WAIT_SECS,
             stream_timed_receives: false,
+            card_headroom: false,
         }
     }
 
@@ -425,6 +434,14 @@ pub struct BridgeState {
     pub waiting_for_card: bool,
     /// Feed reads too wide for the card's thread to make, since the start.
     pub feeds_too_wide: u64,
+    /// Samples written to the card's inputs that were beyond full scale and
+    /// clamped to it, since the start (none under
+    /// [`BridgeConfig::card_headroom`]): the receives mapped onto one input
+    /// added up past it, say.
+    pub inputs_clamped: u64,
+    /// Samples bound for the card's inputs that were not numbers (NaN, or
+    /// infinite), written as silence, since the start.
+    pub inputs_non_finite: u64,
     /// The system refused the card's thread real-time scheduling: it runs
     /// unraised, and may miss frames when the machine is busy.
     pub realtime_refused: bool,
@@ -450,6 +467,8 @@ impl Default for BridgeState {
             sends: Vec::new(),
             waiting_for_card: false,
             feeds_too_wide: 0,
+            inputs_clamped: 0,
+            inputs_non_finite: 0,
             realtime_refused: false,
             stopped: None,
             ptp_error: None,

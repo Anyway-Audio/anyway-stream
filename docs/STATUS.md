@@ -53,6 +53,7 @@ batches #69 `batch-2026-12-16`, #70 `batch-2026-12-16b`, #71
 | Paradiso | issue #25 | Windows support (tracking) | open; planned, not yet supported |
 | Paradiso | issue #26 | card bridge: the first pass after a clock relock is slow with many sends | open |
 | Paradiso | `linux-card` (local worktree) | `paradiso card` on Linux | not on the remote; 2 commits (the pure parts) |
+| Paradiso | `card-output-guard` (local worktree) | Safety: every card output clamped to the card's full scale, non-finite samples silenced, both counted; `--card-headroom` for float cards. Fixes +1.0 wrapping to full-scale negative on 24-bit integer cards (`cpal`'s conversion has no range check) | not on the remote; for the next batch |
 | Cielo | unknown | | not read from this repository |
 | Primo Mobile | unknown | | not read from this repository |
 
@@ -603,6 +604,11 @@ research behind the route is not in the repository.
 
 ## Known and open
 
+- Card output, fixed on `card-output-guard` (not merged): in 0.1.0-beta.2
+  and before, a sample at +1.0 or above played on a 24-bit integer card
+  through `cpal` wrapped to a negative full-scale value. Every card output
+  is now clamped to the card's full scale first. Tested through `cpal`'s
+  own conversion in unit tests; not yet heard on a 24-bit card.
 - The one-hour run of the Linux card into the AVIO was attempted on
   2026-12-13 and did not start: the AVIO was no longer playing the stream
   it had been subscribed to the night before, and re-making a Dante

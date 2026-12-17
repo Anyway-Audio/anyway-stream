@@ -227,6 +227,12 @@ enum Command {
         /// With --card, how long each of the card's cycles is
         #[arg(long, value_name = "MS", default_value_t = 5, value_parser = clap::value_parser!(u32).range(1..=20))]
         card_cycle_ms: u32,
+        /// Let samples beyond full scale through to a float sound card
+        /// (--play, --device, --card) unclamped, for a card with headroom.
+        /// Refused for a card of integer samples, which is always clamped
+        /// to its full scale
+        #[arg(long)]
+        card_headroom: bool,
     },
     /// Send a test tone as an announced stream (by default L24, 48 kHz, 1 ms packets)
     Send {
@@ -361,6 +367,11 @@ enum Command {
         /// Stop after this long (default: until Ctrl-C)
         #[arg(long)]
         seconds: Option<u64>,
+        /// Let samples beyond full scale through to the card's inputs
+        /// unclamped (the card takes floats; by default they are clamped
+        /// to full scale)
+        #[arg(long)]
+        card_headroom: bool,
     },
 }
 
@@ -487,6 +498,7 @@ fn run(cli: Cli) -> Result<()> {
             hold_delay,
             card,
             card_cycle_ms,
+            card_headroom,
         } => {
             let output = match (play, device) {
                 (_, Some(name)) => Output::Named(name),
@@ -512,6 +524,7 @@ fn run(cli: Cli) -> Result<()> {
                 stream_clock,
                 hold_delay,
                 card.map(|name| (name, card_cycle_ms)),
+                card_headroom,
             )
         }
         Command::Send {
@@ -577,6 +590,7 @@ fn run(cli: Cli) -> Result<()> {
             hold_delay,
             link_offset_ms,
             seconds,
+            card_headroom,
         } => mac_card::run(
             interface,
             options,
@@ -592,6 +606,7 @@ fn run(cli: Cli) -> Result<()> {
                 hold_delay,
                 link_offset_ms,
                 seconds,
+                card_headroom,
             },
         ),
         #[cfg(not(target_os = "macos"))]
@@ -1603,6 +1618,14 @@ enum StreamSource {
     SdpFile(PathBuf),
 }
 
+/// The guard's words for a status line, after `before`, when it changed
+/// anything on the way to the card; nothing when it did not.
+fn guard_note(counts: paradiso::output_guard::GuardCounts, before: &str) -> String {
+    paradiso::output_guard::guard_words(counts)
+        .map(|words| format!("{before}{words}"))
+        .unwrap_or_default()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn receive(
     interface: Ipv4Addr,
@@ -1615,6 +1638,7 @@ fn receive(
     stream_clock: bool,
     hold_delay: bool,
     card: Option<(String, u32)>,
+    card_headroom: bool,
 ) -> Result<()> {
     // The first stream (a description that offers none readable is refused
     // with the reason), and what its description says beyond it: the
@@ -1753,7 +1777,7 @@ fn receive(
                 None if stream_timed => LinkOffset::told(rate, ms_to_frames(STREAM_ALLOWANCE_MS)),
                 None => LinkOffset::automatic(rate, ms_to_frames(NETWORK_ALLOWANCE_MS)),
             };
-            let player = audio::start_playback_anchored(
+            let player = audio::start_playback_anchored_with(
                 name,
                 reader.clone(),
                 clock.clone(),
@@ -1762,6 +1786,7 @@ fn receive(
                 offset,
                 channels,
                 session.anchor(),
+                audio::OutputOptions::default().with_card_headroom(card_headroom),
             )?;
             eprintln!("Playing on {}", player.description);
             Some(player)
@@ -1826,6 +1851,9 @@ fn receive(
     let mut card = match &card {
         Some((name, _)) => {
             let card = card::start_source(name, channels, rate, cycle)?;
+            if card_headroom {
+                card.allow_headroom();
+            }
             eprintln!(
                 "Programs can record from {}, {:.0} ms behind the stream",
                 card.description,
@@ -2035,7 +2063,11 @@ fn receive(
                 "silent".to_string()
             };
             let recording = match &card {
-                Some(card) => format!(" | card: {} cycles with nothing new", card.empty()),
+                Some(card) => format!(
+                    " | card: {} cycles with nothing new{}",
+                    card.empty(),
+                    guard_note(card.guarded(), ", ")
+                ),
                 None => String::new(),
             };
             let card = match &player {
@@ -2071,7 +2103,8 @@ fn receive(
                         Some((ms, raised)) => format!("offset {ms:.1} ms (raised {raised}x)"),
                     };
                     format!(
-                        " | card {ppm:+.1} ppm, off {error_ms:+.3} ms, resyncs {resyncs}, {offset}, margin {margin}"
+                        " | card {ppm:+.1} ppm, off {error_ms:+.3} ms, resyncs {resyncs}, {offset}, margin {margin}{}",
+                        guard_note(player.guarded(), ", ")
                     )
                 }
                 None => String::new(),
@@ -3105,6 +3138,7 @@ fn send_failed_entirely(sent: u64, failed: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use paradiso::output_guard::GuardCounts;
     use paradiso::ptp_service::Serve;
 
     #[test]
@@ -4411,6 +4445,30 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_card_is_guarded_unless_headroom_is_asked_for() {
+        let parsed = |args: &[&str]| match Cli::try_parse_from(args).map(|cli| cli.command) {
+            Ok(Command::Receive { card_headroom, .. }) => card_headroom,
+            Ok(Command::Card { card_headroom, .. }) => card_headroom,
+            _ => panic!("not parsed: {args:?}"),
+        };
+        assert!(!parsed(&["paradiso", "receive", "x", "--play"]));
+        assert!(parsed(&[
+            "paradiso",
+            "receive",
+            "x",
+            "--play",
+            "--card-headroom"
+        ]));
+        assert!(!parsed(&["paradiso", "card"]));
+        assert!(parsed(&["paradiso", "card", "--card-headroom"]));
+        assert_eq!(guard_note(GuardCounts::default(), ", "), "");
+        assert_eq!(
+            guard_note(GuardCounts::new(7, 1), ", "),
+            ", 7 samples clamped, 1 non-finite"
+        );
+    }
+
     const PROTECTED_SDP: &str = "v=0\r\no=- 3 1 IN IP4 127.0.0.1\r\ns=Secret\r\n\
         c=IN IP4 239.69.0.9/32\r\nt=0 0\r\nm=audio 5004 RTP/SAVP 97\r\n\
         a=rtpmap:97 L24/48000/2\r\na=ptime:1\r\n";
@@ -4466,6 +4524,7 @@ mod tests {
             false,
             false,
             None,
+            false,
         );
         std::fs::remove_dir_all(&dir).ok();
         let said = result.unwrap_err().to_string();

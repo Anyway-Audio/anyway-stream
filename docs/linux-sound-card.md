@@ -386,6 +386,12 @@ later than it allows, to how late they ran plus 5 ms, up to half a
 second. It never shrinks, since a change of delay is a break in the
 sound.
 
+What programs record is guarded on the way: samples are clamped to
+-1.0..=1.0 and samples that are not numbers made silence, both counted
+on the status line (`N samples clamped, M non-finite`) when they happen.
+`--card-headroom` lets samples beyond full scale through (the card is
+float).
+
 Tried on one machine. The first two rows ran without real-time
 permission, the last two on the wire, the last of them with it:
 

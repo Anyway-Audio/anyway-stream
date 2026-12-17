@@ -14,6 +14,7 @@ use paradiso_card_bridge::{
 };
 
 use crate::mapping::Range;
+use paradiso::output_guard::{guard_words, GuardCounts};
 use paradiso::proto::sdp::StreamInfo;
 use paradiso::proto::text::shown;
 
@@ -278,6 +279,8 @@ pub struct CardLine {
     pub lead_frames: Option<i64>,
     /// Feeds left silent because a read buffer could not hold one frame.
     pub feeds_too_wide: u64,
+    /// What the guard on the card's inputs changed since it started.
+    pub guarded: GuardCounts,
     /// The card changed and is not reachable yet.
     pub waiting_for_card: bool,
     /// Something runs the card's cycles (false only for a card that knows
@@ -364,6 +367,9 @@ pub fn status_line(card: &CardLine, streams: &[StreamLine]) -> String {
             ", {} feed reads too wide to make",
             card.feeds_too_wide
         ));
+    }
+    if let Some(words) = guard_words(card.guarded) {
+        line.push_str(&format!(", {words}"));
     }
     // Only for a card that says so (never the Mac's): its line is as it was.
     if !card.driven {
@@ -558,6 +564,7 @@ impl Streams {
             input_missing: state.input_missing,
             lead_frames: state.lead_frames,
             feeds_too_wide: state.feeds_too_wide,
+            guarded: GuardCounts::new(state.inputs_clamped, state.inputs_non_finite),
             waiting_for_card: state.waiting_for_card,
             driven: state.card_driven,
             unfinished: state.card_unfinished,
@@ -707,6 +714,7 @@ mod tests {
             input_missing: 0,
             lead_frames: None,
             feeds_too_wide: 0,
+            guarded: GuardCounts::default(),
             waiting_for_card: false,
             driven: true,
             unfinished: 0,
@@ -894,6 +902,7 @@ mod tests {
             input_missing: 12,
             lead_frames: Some(144),
             feeds_too_wide: 0,
+            guarded: GuardCounts::default(),
             waiting_for_card: false,
             driven: true,
             unfinished: 0,
@@ -976,6 +985,13 @@ mod tests {
         assert!(text.contains("resyncs 3"), "{text}");
         assert!(text.contains("lead n/a"), "{text}");
         assert!(text.contains("2 feed reads too wide"), "{text}");
+        assert!(!text.contains("clamped"), "{text}");
+        line.guarded = GuardCounts::new(480, 2);
+        let text = status_line(&line, &[]);
+        assert!(
+            text.contains(", 480 samples clamped, 2 non-finite"),
+            "{text}"
+        );
         line.waiting_for_card = true;
         let text = status_line(&line, &[]);
         assert!(text.contains("waiting for the card"), "{text}");

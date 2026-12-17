@@ -111,7 +111,13 @@ pub trait CardIo {
     /// `ratio`.
     fn publish_line(&self, local_ns: i64, frame: f64, ratio: f64);
     /// Writes the card's inputs from card frame `frame` on: `samples`
-    /// interleaved, as many channels wide as the card has inputs.
+    /// interleaved, as many channels wide as the card has inputs. Every
+    /// sample is a number, and within -1.0..=1.0 unless the bridge was
+    /// started with [`BridgeConfig::card_headroom`](crate::BridgeConfig::card_headroom);
+    /// a card that converts them to integers clamps them to its own full
+    /// scale first ([`paradiso::output_guard::OutputLimit::integer`]):
+    /// +1.0 does not fit in any integer format, and some conversions wrap
+    /// it to full-scale negative.
     fn write_input(&self, frame: u64, samples: &[f32]) -> Result<(), Stale>;
     /// Reads the card's outputs from card frame `frame` on into `out`,
     /// interleaved, as many channels wide as the card has outputs; gives

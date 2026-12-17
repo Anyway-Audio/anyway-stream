@@ -7,7 +7,56 @@ marked **Breaking**. From beta 1 see "What beta means" below.
 
 ## Unreleased
 
-Nothing yet.
+### Fixed: safety, what reaches a sound card
+
+- **A full-scale sample played on a 24-bit integer sound card came out at
+  full scale with the wrong sign.** `paradiso-audio` converted floats to a
+  card's integers with `cpal`'s conversion (`dasp_sample` 0.11), which has
+  no range check for 24 bits: a sample at exactly +1.0 became -8388608, the
+  most negative value the card has, a full-scale click of the wrong
+  polarity; anything above +1.0 wrapped to another negative value (1.5 to
+  -4194304), and +infinity or a huge value to -1. That is loud, and
+  harmful to speakers. Samples at or past full scale do reach the card:
+  feeds sharing an output add up, and the resampler overshoots on a
+  full-scale signal. 16- and 32-bit cards saturated instead (no wrap),
+  but +infinity and -infinity played as full scale there.
+- Now every card output passes through a guard first, on by default:
+  samples that are not numbers (NaN, infinities) become silence and are
+  counted; samples beyond the card's full scale are clamped to it and
+  counted, the largest positive value being the format's own
+  ((2^23 - 1)/2^23 for 24 bits, 32767/32768 for 16, the largest `f32`
+  below 1.0 for 32), so the conversion can no longer overflow; subnormals
+  become zero. The guard takes no lock and asks for no memory in the
+  audio callback. It covers the `cpal` output (`receive --play` and
+  `--device`, `Output`), the PipeWire card programs record from
+  (`receive --card`), and the card bridge's writes to the Mac card's
+  inputs (`paradiso card`).
+- A float card is clamped to -1.0..=1.0 by default. `--card-headroom`
+  (`receive` and `card`) lets samples beyond full scale through to a float
+  card; it is refused for an integer card, which is always clamped.
+- The status line says `N samples clamped, M non-finite` (since the card
+  opened) when either is not nought: on `receive` in the card's part, and
+  on `paradiso card` in the card's part.
+
+### Added
+
+- `paradiso`: module `output_guard` (`OutputLimit` with `FLOAT`,
+  `FLOAT_HEADROOM` and `integer(bits)`, `guard`, `GuardCounts`,
+  `GuardCounters`, `guard_words`).
+- `paradiso-audio`: `OutputOptions` (`card_headroom`,
+  `with_card_headroom`), `Output::open_with`, `Output::guarded`,
+  `Player::guarded`, `start_playback_anchored_with`.
+- `paradiso-card-bridge`: `BridgeConfig::card_headroom`,
+  `BridgeState::inputs_clamped` and `BridgeState::inputs_non_finite` (both
+  types are non-exhaustive: not breaking).
+
+Behaviour that changed without a signature change, `paradiso-audio`: a
+card's output is clamped to its full scale, and a float card's to
+-1.0..=1.0 unless headroom is asked for; on a 32-bit integer card +1.0
+now plays as 2147483520 rather than `i32::MAX`. `paradiso-card-bridge`:
+what the bridge writes to a card's inputs (`CardIo::write_input`) is
+within -1.0..=1.0 and a number unless `BridgeConfig::card_headroom`.
+No signature changed: nothing here is breaking.
 
 ## `paradiso` 0.1.0-beta.2 and the crates released with it (2026-12-17)
 
