@@ -29,7 +29,7 @@
 # spaces. Default: paradiso-proto paradiso-dns. For the 1.0 release
 # candidates and after 1.0.0 (gate P-1-13) the stable crates are added:
 # SEMVER_BLOCKING="paradiso-proto paradiso-dns paradiso paradiso-audio"
-# (the list is D18's proposal; it is the maintainer's to rule). Each
+# (the list D18 rules stable, 2026-12-17). Each
 # crate's row in the summary names the version in the tree and the
 # baseline it was checked against.
 #

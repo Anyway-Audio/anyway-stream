@@ -75,6 +75,37 @@ is not in a patch release; both are for review.
 [docs/stability.md](docs/stability.md) says the same under "Minimum
 supported Rust version".
 
+## Deprecation
+
+From 1.0, for the crates named stable (ruled 2026-12-17, D18:
+`paradiso-proto`, `paradiso-dns`, `paradiso` and `paradiso-audio`, and the
+command's flags and exit codes):
+
+1. An item to be removed is marked `#[deprecated(since = "...", note =
+   "...")]`, and the note names its replacement ("use ...").
+2. It stays for at least one minor release.
+3. It is removed only in a major release.
+4. The CHANGELOG names it when it is deprecated and when it is removed.
+5. Deprecating is not a break: `cargo semver-checks` does not report it.
+   Removing it is, and the semver job reports that.
+
+A command flag is deprecated the same way: it keeps working, and prints a
+warning that names its replacement, for at least one minor release.
+
+Before 1.0 nothing is promised: an alpha or beta item may go without
+notice, and each break is marked "Breaking" (see
+[docs/migrating-to-1.0.md](docs/migrating-to-1.0.md)). The alpha sound-card
+crates keep that freedom after 1.0.
+
+Checked: `scripts/check-deprecations.sh` (CI job "Privacy scan and licence
+notices") fails on a `#[deprecated]` with no `since`, no `note`, or a note
+that names no replacement (rule 1); the semver job reports a removal
+(rule 3). Not checked: rules 2 and 4, and the command's flag warnings;
+they are for review. Today the code has no `#[deprecated]` item, so
+nothing has yet been deprecated under this policy. CI's `cargo clippy -D
+warnings` fails on the project's own use of a deprecated item.
+[docs/stability.md](docs/stability.md) says the same under "Deprecation".
+
 ## Semver checks
 
 `scripts/semver-report.sh` runs `cargo semver-checks` on each published
@@ -92,8 +123,8 @@ baseline (the latest version on crates.io, so the last beta until a
 release candidate is published) and the result. The crates that block are
 those in `SEMVER_BLOCKING` (default `paradiso-proto paradiso-dns`). For the
 release candidates and after 1.0.0, set it to the crates named stable
-(proposed: `paradiso-proto paradiso-dns paradiso paradiso-audio`; not yet
-ruled, D18), so that a break in any of them fails the job; the job is
+(ruled 2026-12-17, D18: `paradiso-proto paradiso-dns paradiso
+paradiso-audio`), so that a break in any of them fails the job; the job is
 then made a required check. Until that is done a break in `paradiso` or
 `paradiso-audio` is reported, not blocked, and is listed in
 [docs/migrating-to-1.0.md](docs/migrating-to-1.0.md).
@@ -149,6 +180,7 @@ Python 3.11 or later as `python3`):
     scripts/privacy-scan.sh          # tracked files and packaged crates
     scripts/check-mpl-notice.sh      # the MPL notice in every source file
     scripts/check-packages.sh        # LICENSE and README.md in every packaged crate
+    scripts/check-deprecations.sh    # every #[deprecated] has since and a note naming its replacement
     scripts/check-msrv.sh            # rust-version, the CI jobs and the six-month rule
     cargo +1.88 check --workspace --all-targets --all-features      # MSRV (on a Mac, without --all-features)
     cargo +1.85 check -p paradiso-dns --all-targets --all-features  # paradiso-dns's MSRV

@@ -441,6 +441,8 @@ jobs:
         run: scripts/check-mpl-notice.sh
       - name: Every packaged crate holds LICENSE and README.md
         run: scripts/check-packages.sh
+      - name: Every deprecation names its replacement
+        run: scripts/check-deprecations.sh
 
   # Each published crate builds on the rust-version it declares: 1.88 for
   # the workspace (`rust-version` in Cargo.toml's [workspace.package]),

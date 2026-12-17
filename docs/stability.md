@@ -12,8 +12,8 @@ rules for the Rust version and for deprecation.
 Each rule below is marked as one of:
 
 - **In force**: true today, and checked where this page says so.
-- **Proposed**: written down, not yet checked by anything. Proposals are in
-  force from 1.0 unless the maintainer rules otherwise.
+- **Proposed**: written down, not yet ruled. It stays a proposal until the
+  maintainer rules.
 
 Where this page says CI checks something, the job is named. Where it does
 not, nothing checks it.
@@ -28,7 +28,7 @@ Windows support. None of the three is built yet.
 |---|---|
 | Alpha | Nothing. Any release may break any API, and each break is marked **Breaking** in the README's change list. |
 | Beta | Wire behaviour and the `paradiso` command are what testers can rely on. Two crates are frozen (below). The rest may still change. A change to the command's flags or exit codes is named in the CHANGELOG. |
-| 1.0 | The crates named as stable follow semver: a break needs a new major version. The command's flags and exit codes freeze. Which crates are stable is decided before 1.0 and written here. |
+| 1.0 | The crates named as stable follow semver: a break needs a new major version. The command's flags and exit codes freeze (at the 1.0 release candidate). The stable crates are `paradiso-proto`, `paradiso-dns`, `paradiso` and `paradiso-audio` (ruled 2026-12-17, D18). |
 
 "Frozen" before 1.0 means semver's pre-release rules: a breaking change
 needs a new minor version (`0.2.0`), and there is none between betas.
@@ -60,7 +60,8 @@ variants and fields can be added without a break. A new variant or field is an a
 
 The owner's ruling of 2026-12-16: the flags and exit codes of the
 `paradiso` command may change during beta. Each such change is named in the
-CHANGELOG, in the release that makes it. They freeze at 1.0.
+CHANGELOG, in the release that makes it. They freeze at the 1.0 release
+candidate (the ruling of 2026-12-17: they did not freeze at beta 1).
 
 [COMMAND.md](COMMAND.md) lists every flag and exit code as the code has
 them today. Nothing in CI compares that page with the program, so it can
@@ -104,11 +105,11 @@ compiler's commit date as the date). Nothing checks rules 2 and 3.
 Today: 1.88's compiler was built 2025-06-23 and 1.85.1's 2025-03-15
 (`rustc -V -v`), both far outside six months.
 
-## Deprecation (proposed)
+## Deprecation
 
-Proposed; in force from 1.0 unless the maintainer rules otherwise. Before
-1.0 nothing is promised: an alpha or beta item may go without notice, and
-a frozen crate removes nothing at all.
+In force from 1.0 (ruled 2026-12-17, D19). Before 1.0 nothing is promised:
+an alpha or beta item may go without notice, and a frozen crate removes
+nothing at all.
 
 1. An item to be removed is marked `#[deprecated(since = "...", note =
    "...")]`, and the note names its replacement.
@@ -117,23 +118,25 @@ a frozen crate removes nothing at all.
 4. The CHANGELOG names it when it is deprecated and when it is removed.
 5. Deprecating is not a break; `cargo semver-checks` does not report it.
 
-Nothing checks rules 1 to 4 today. CI's `cargo clippy -- -D warnings`
-fails on the project's own use of a deprecated item, which keeps the
-crates off their own deprecated names.
+Checked: `scripts/check-deprecations.sh` (in the CI job "Privacy scan and
+licence notices") fails on a `#[deprecated]` with no `since`, no `note`,
+or a note naming no replacement (rule 1). Nothing checks rules 2 to 4
+today. CI's `cargo clippy -- -D warnings` fails on the project's own use
+of a deprecated item, which keeps the crates off their own deprecated
+names. No item is deprecated today.
 
 ## What these rules need in the code (not done)
 
-- 1.0 names which crates are stable. The proposal is `paradiso-proto`,
-  `paradiso-dns`, `paradiso` and `paradiso-audio`, and the command's flags
-  and exit codes. For `paradiso` and `paradiso-audio` that needs
-  `#![deny(missing_docs)]` (neither has it today) and a decision on
-  `#[non_exhaustive]` for their public types.
+- The stable crates are ruled (D18). `paradiso` and `paradiso-audio` now
+  carry `#![deny(missing_docs)]` and `#[non_exhaustive]` on the public
+  types that will grow (CHANGELOG, "Unreleased"); what is left is the
+  release-candidate freeze itself.
 - A job that fails on a raise of the MSRV with no CHANGELOG note does not
   exist; the six-month rule is checked (`scripts/check-msrv.sh`).
 - The semver job blocks only for two crates. For the release candidates
   and 1.0 it takes the stable crates as `SEMVER_BLOCKING` (see
   `scripts/semver-report.sh`), and becomes a required check; neither is
-  done yet. The list of stable crates is proposed (D18), not ruled.
+  done yet.
 
 How releases are made, and when one is yanked: [RELEASING.md](RELEASING.md).
 How the semver check is run: "Semver checks" in
