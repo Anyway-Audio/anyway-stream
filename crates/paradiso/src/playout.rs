@@ -813,15 +813,14 @@ impl Playout {
             }
             (tells, usable, self.cache_usable) = (false, false, false);
         } else {
-            // The marks of played frames that are not read again: after
-            // the check, so that a block that does read them again counts
-            // their underruns once.
+            // The played frames that are kept (not read again) are audio:
+            // kept halved frames are made only of audio, and the check
+            // just made shows none of it changed. Not read: a change after
+            // the check must not mark as silence what this block plays,
+            // and a block read again counts each underrun once.
             let played = ahead_of_first..(ahead_of_first + end.floor() as usize + 1).min(skip);
             if !played.is_empty() {
-                source.read_marks(
-                    first.wrapping_add(played.start as u32),
-                    &mut self.marks[played],
-                );
+                self.marks[played].fill(FrameState::Audio);
             }
         }
         if self.lost.contains(&true) {
@@ -3196,6 +3195,49 @@ mod cache {
             }
             target += block as f64 * stream as f64 / output as f64;
         }
+    }
+
+    #[test]
+    fn kept_played_frames_are_audio_whatever_comes_after_the_check() {
+        // The ring forgets everything just after a block's second load of
+        // the generation: what the block plays was kept, and was audio
+        // when checked, so nothing it plays is read as not yet there.
+        let frames = 200_000;
+        let mut ring = Ring {
+            channels: 1,
+            base: 0,
+            written: vec![true; frames],
+            head: 150_000,
+            tells: true,
+            late: 0,
+            restarts: 0,
+            generation: 0,
+            versions: vec![0; frames],
+            reset_after: 0,
+            not_yet: Vec::new(),
+        };
+        let (stream, output, block) = (192_000, 48_000, 32);
+        let mut playout = Playout::new(1, stream, output);
+        let mut out = vec![0f32; block];
+        let mut target: f64 = 100_000.0;
+        for _ in 0..20 {
+            let whole = target.floor();
+            playout.render(&mut ring, (whole as u32, target - whole), &mut out);
+            target += block as f64 * stream as f64 / output as f64;
+        }
+        let hits = playout.cache_hits;
+        assert!(hits > 0);
+        ring.reset_after = 2;
+        ring.not_yet.clear();
+        let whole = target.floor();
+        playout.render(&mut ring, (whole as u32, target - whole), &mut out);
+        assert!(playout.cache_hits > hits, "the block kept audio");
+        assert_eq!(ring.head, ring.base, "the ring forgot after the check");
+        assert!(
+            ring.not_yet.is_empty(),
+            "read after the check: {:?}",
+            &ring.not_yet[..1]
+        );
     }
 
     #[test]
