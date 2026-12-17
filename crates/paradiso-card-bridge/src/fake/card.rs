@@ -12,8 +12,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use paradiso::net::local_now_ns;
 
-use crate::host::{CardError, CardHost, OwnError};
+use crate::host::{CardError, CardHost, CardNews, OwnError};
 use crate::line::{CardHealth, CardIo, Reattach, Reattached, Stale};
+use crate::rules::MatchRefusal;
 
 /// The most input writes [`FakeCardHandle::written_inputs`] keeps (the
 /// latest); about a second of the engine's.
@@ -61,6 +62,29 @@ struct State {
     trouble: Option<CardError>,
     /// The rate its frame count runs at, in Hz.
     rate: u32,
+    /// Each rate asked of it ([`CardHost::set_rate`]), in order.
+    rates_asked: Vec<u32>,
+    /// Every rate but its own is refused.
+    refuse_rates: bool,
+    /// A rate may be set after start (while its real-time side is not
+    /// running): [`FakeCardHandle::allow_rerates`].
+    rerates: bool,
+    /// Threads that have used its real-time side and not yet ended: that
+    /// side is running while any is ([`CardHost::set_rate`] refuses then).
+    /// Each thread is counted at its first call, and let go as it ends.
+    io_threads: usize,
+    /// A move after start makes the card again, as a PipeWire node is
+    /// ([`FakeCardHandle::remake_on_rerate`]).
+    remake_on_rerate: bool,
+    /// Times the card was made again.
+    remakes: u64,
+    /// A program using the card, by name: its sound server's survey
+    /// refuses a move ([`FakeCardHandle::connect_program`]).
+    program: Option<String>,
+    /// Each rate its sound server was surveyed for ([`CardHost::may_move`]).
+    surveys: Vec<u32>,
+    /// What its sound server did, not yet taken ([`CardHost::news`]).
+    news: VecDeque<CardNews>,
 }
 
 struct Shared {
@@ -194,6 +218,15 @@ impl FakeCardHandle {
                 health: CardHealth::default(),
                 trouble: None,
                 rate: 48_000,
+                rates_asked: Vec::new(),
+                refuse_rates: false,
+                rerates: false,
+                io_threads: 0,
+                remake_on_rerate: false,
+                remakes: 0,
+                program: None,
+                surveys: Vec::new(),
+                news: VecDeque::new(),
             }),
             host_dropped: AtomicBool::new(false),
             io_dropped: AtomicBool::new(false),
@@ -281,15 +314,46 @@ impl CardHost for FakeHost {
         self.shared.state().rate
     }
 
-    /// Any rate a stream is sent at, before start; refused after it. Its
-    /// input lead and output lag stay 3 ms and 1 ms (144 and 48 frames at
-    /// 48 kHz), unless [`FakeCardHandle::set_timing`] set them.
+    /// Any rate a stream is sent at before start; after start, only once
+    /// a test allowed it ([`FakeCardHandle::allow_rerates`]), else its own.
+    /// [`FakeCardHandle::refuse_rates`] does not change what it offers: a
+    /// card that offers a rate and then refuses it.
+    fn offers(&self, rate: u32) -> bool {
+        let state = self.shared.state();
+        rate == state.rate
+            || (paradiso::send_session::SEND_RATES.contains(&rate)
+                && (!state.started || state.rerates))
+    }
+
+    /// Any rate a stream is sent at, before start; after start only once
+    /// a test allowed it ([`FakeCardHandle::allow_rerates`]), and never
+    /// while its real-time side runs: while a thread that used that side
+    /// has not ended (the bridge stops that thread before it asks). Its frame
+    /// count runs at the new rate from then on. Every rate but its own is
+    /// refused while [`FakeCardHandle::refuse_rates`] says so. Its input
+    /// lead and output lag stay 3 ms and 1 ms (144 and 48 frames at 48
+    /// kHz), unless [`FakeCardHandle::set_timing`] set them. Each rate
+    /// asked is recorded ([`FakeCardHandle::rates_asked`]).
     fn set_rate(&mut self, rate: u32) -> Result<(), CardError> {
         let mut state = self.shared.state();
-        if state.started {
-            return Err(CardError::refused(
-                "the fake card's rate is set before start",
-            ));
+        state.rates_asked.push(rate);
+        if state.started && rate != state.rate {
+            if !state.rerates {
+                return Err(CardError::refused(
+                    "the fake card's rate is set before start, unless a test allows more",
+                ));
+            }
+            if state.io_threads > 0 {
+                return Err(CardError::refused(
+                    "the fake card's real-time side is running",
+                ));
+            }
+        }
+        if state.refuse_rates && rate != state.rate {
+            return Err(CardError::refused(format!(
+                "this card runs at {} Hz only, not {rate} Hz",
+                state.rate
+            )));
         }
         if !paradiso::send_session::SEND_RATES.contains(&rate) {
             return Err(CardError::refused(format!(
@@ -302,8 +366,34 @@ impl CardHost for FakeHost {
             let at = |frames: u64| (frames * rate as u64 / 48_000) as u32;
             state.timing = (at(144), at(48));
         }
+        if state.started && rate != state.rate && state.remake_on_rerate {
+            state.remakes += 1;
+        }
         state.rate = rate;
         Ok(())
+    }
+
+    /// Refuses ([`MatchRefusal::shared_graph`], naming it) while a program
+    /// uses the card ([`FakeCardHandle::connect_program`]); each rate asked
+    /// is recorded ([`FakeCardHandle::surveys`]).
+    fn may_move(&mut self, rate: u32) -> Result<(), MatchRefusal> {
+        let mut state = self.shared.state();
+        state.surveys.push(rate);
+        match &state.program {
+            Some(program) => Err(MatchRefusal::shared_graph(vec![program.clone()])),
+            None => Ok(()),
+        }
+    }
+
+    /// Moves after start while [`FakeCardHandle::remake_on_rerate`] says
+    /// so, and each [`CardNews::NotTaken`] told.
+    fn remakes(&self) -> u64 {
+        self.shared.state().remakes
+    }
+
+    /// What [`FakeCardHandle::tell`] gave, oldest first.
+    fn news(&mut self) -> Option<CardNews> {
+        self.shared.state().news.pop_front()
     }
 
     /// What [`FakeCardHandle::set_trouble`] set last.
@@ -324,6 +414,42 @@ impl CardHost for FakeHost {
         Ok(FakeIo {
             shared: self.shared.clone(),
         })
+    }
+}
+
+thread_local! {
+    /// The fake cards whose real-time side this thread has used: each is
+    /// let go as the thread ends ([`IoUsers`]).
+    static IO_USERS: RefCell<IoUsers> = const { RefCell::new(IoUsers(Vec::new())) };
+}
+
+/// The fake cards a thread has used the real-time side of.
+struct IoUsers(Vec<Arc<Shared>>);
+
+impl Drop for IoUsers {
+    /// The thread ends: it no longer runs their real-time side.
+    fn drop(&mut self) {
+        for shared in self.0.drain(..) {
+            shared.state().io_threads -= 1;
+        }
+    }
+}
+
+impl FakeIo {
+    /// Counts this thread as running the card's real-time side, once,
+    /// until it ends.
+    fn note_thread(&self) {
+        let _ = IO_USERS.try_with(|users| {
+            let mut users = users.borrow_mut();
+            if !users
+                .0
+                .iter()
+                .any(|shared| Arc::ptr_eq(shared, &self.shared))
+            {
+                self.shared.state().io_threads += 1;
+                users.0.push(self.shared.clone());
+            }
+        });
     }
 }
 
@@ -367,10 +493,12 @@ impl CardIo for FakeIo {
     /// What [`FakeCardHandle::set_health`] set last (by default
     /// [`CardHealth::default`]).
     fn health(&self) -> CardHealth {
+        self.note_thread();
         self.shared.state().health
     }
 
     fn frame_at(&self, local_ns: i64) -> f64 {
+        self.note_thread();
         let state = self.shared.state();
         let per_ns = state.rate as f64 * 1e-9;
         match state.line {
@@ -464,6 +592,62 @@ impl FakeCardHandle {
     /// The rate its frame count runs at, in Hz.
     pub fn rate(&self) -> u32 {
         self.state().rate
+    }
+
+    /// Each rate asked of the card ([`CardHost::set_rate`]), in order.
+    pub fn rates_asked(&self) -> Vec<u32> {
+        self.state().rates_asked.clone()
+    }
+
+    /// Every rate but the card's own is refused from now on (true), or
+    /// taken again (false). The card still offers them
+    /// ([`CardHost::offers`]): it refuses only when asked.
+    pub fn refuse_rates(&self, refuse: bool) {
+        self.state().refuse_rates = refuse;
+    }
+
+    /// The card's rate may be set after start (true), while its real-time
+    /// side is not running, as a bridge's re-rate under
+    /// [`RateMismatch::Match`](crate::RateMismatch::Match) does; or not
+    /// (false, the default: as the Mac's card, it offers only its rate).
+    pub fn allow_rerates(&self, allow: bool) {
+        self.state().rerates = allow;
+    }
+
+    /// A move after start makes the card again (true), as the Linux host
+    /// makes its PipeWire node again with the force, counted
+    /// ([`FakeCardHandle::remakes`]); or moves it in place (false, the
+    /// default).
+    pub fn remake_on_rerate(&self, remake: bool) {
+        self.state().remake_on_rerate = remake;
+    }
+
+    /// Times the card was made again ([`CardHost::remakes`]).
+    pub fn remakes(&self) -> u64 {
+        self.state().remakes
+    }
+
+    /// A program, named, uses the card from now on (`Some`), and its
+    /// sound server's survey refuses a move ([`CardHost::may_move`]); or
+    /// none does (`None`, the default).
+    pub fn connect_program(&self, name: Option<&str>) {
+        self.state().program = name.map(str::to_owned);
+    }
+
+    /// Each rate the card's sound server was surveyed for, in order.
+    pub fn surveys(&self) -> Vec<u32> {
+        self.state().surveys.clone()
+    }
+
+    /// The card's sound server did this ([`CardHost::news`]). A
+    /// [`CardNews::NotTaken`] counts a remake, as the host makes the card
+    /// again without the force.
+    pub fn tell(&self, news: CardNews) {
+        let mut state = self.state();
+        if matches!(news, CardNews::NotTaken { .. }) {
+            state.remakes += 1;
+        }
+        state.news.push_back(news);
     }
 
     /// Another program (or the system) resizes the card: it has `inputs`
@@ -649,6 +833,47 @@ mod tests {
         assert_eq!(card.dropped(), (false, true));
         drop(host);
         assert_eq!(card.dropped(), (true, true));
+    }
+
+    /// M6, F2: once started, the fake takes another rate only when a test
+    /// allowed it, and never while a thread running its real-time side
+    /// has not ended (told by that side, not by timing).
+    #[test]
+    fn the_fakes_rate_moves_after_start_only_if_allowed_and_never_while_it_runs() {
+        let (mut host, card) = FakeHost::new();
+        assert!(host.offers(96_000));
+        assert_eq!(host.set_rate(96_000), Ok(()));
+        let io = host.io().unwrap();
+        assert!(host.offers(96_000));
+        assert!(!host.offers(48_000));
+        assert!(host.set_rate(48_000).is_err());
+        assert_eq!(host.rate(), 96_000);
+        card.allow_rerates(true);
+        assert!(host.offers(48_000));
+        assert!(!host.offers(32_000));
+        // Its real-time side, run as the engine's loop runs it.
+        let stop = Arc::new(AtomicBool::new(false));
+        let (first, used) = std::sync::mpsc::channel();
+        let running = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let _ = io.health();
+                first.send(()).unwrap();
+                while !stop.load(Ordering::Relaxed) {
+                    let _ = io.health();
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                io
+            })
+        };
+        used.recv().unwrap();
+        assert!(host.set_rate(48_000).is_err());
+        assert_eq!(host.rate(), 96_000);
+        stop.store(true, Ordering::Relaxed);
+        let _io = running.join().unwrap();
+        assert_eq!(host.set_rate(48_000), Ok(()));
+        assert_eq!(host.rate(), 48_000);
+        assert_eq!(card.rates_asked(), [96_000, 48_000, 48_000, 48_000]);
     }
 
     #[test]

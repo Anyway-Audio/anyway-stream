@@ -31,12 +31,13 @@ use crate::line::{InputFeed, NO_INPUT};
 use crate::rt::{Capacity, Clock, LetGo, Outbox, Returned, ToEngine};
 use crate::rules::{
     may_hear, names_our_ptp, noisy, predict_timing, CardClock, CardFormat, Hearing, LateLock,
-    LatePtp, Offer, Silence,
+    LatePtp, MatchRefusal, Offer, RateChoice, RateMismatch, Silence,
 };
 use crate::state::{
     check_send, feed_map, send_outputs, BridgeError, ClockPolicy, FeedId, FeedSpec, SendId,
     SendSpec, Waiting,
 };
+use crate::CardNews;
 use crate::Span;
 
 /// After a stream was started and dropped (the lock changed between asking
@@ -98,6 +99,10 @@ pub(crate) trait Network {
         with_ptp: bool,
         options: ReceiveOptions,
     ) -> Result<Self::Session, String>;
+    /// The card runs at `format` from now on: every send is opened at it.
+    fn set_format(&mut self, format: CardFormat) {
+        let _ = format;
+    }
     /// Opens one of the host's sends on `model`, under the PTP service if
     /// `with_ptp`; gives it and its description. Its outputs were checked
     /// ([`send_outputs`]).
@@ -376,6 +381,79 @@ pub enum Told {
         /// The feed's name.
         name: String,
     },
+    /// Under [`RateMismatch::Match`], the card moved from `was` Hz to
+    /// `rate` Hz to match feed `name`'s stream (the first the card's clock
+    /// could carry): the bridge stopped the card's thread, asked the card
+    /// for the rate and started again at it, and the card settles again (a
+    /// short gap). Its rate is fixed for the run.
+    #[non_exhaustive]
+    Matched {
+        /// The feed.
+        feed: FeedId,
+        /// The feed's name.
+        name: String,
+        /// The card's rate now, in Hz.
+        rate: u32,
+        /// The card's rate before, in Hz.
+        was: u32,
+        /// The host made the card again to move it
+        /// ([`CardHost::remakes`](crate::CardHost::remakes)): the programs
+        /// using it were disconnected.
+        remade: bool,
+    },
+    /// The card's sound server did not take the card's new rate
+    /// ([`CardNews::NotTaken`](crate::CardNews::NotTaken)): its graph
+    /// stays at `graph` Hz and it converts between them; the card, at
+    /// `rate` Hz, was made again without forcing the graph (a short gap).
+    /// `was` and `by`: the rate the card moved from and the feed it moved
+    /// for, when it moved this run.
+    #[non_exhaustive]
+    GraphStayed {
+        /// The card's rate, in Hz.
+        rate: u32,
+        /// The card's rate before it moved, in Hz.
+        was: Option<u32>,
+        /// The feed it moved for.
+        by: Option<String>,
+        /// The graph's rate, in Hz.
+        graph: u32,
+    },
+    /// The card's sound server moved its graph off the card's rate
+    /// ([`CardNews::MatchLost`](crate::CardNews::MatchLost)), to `graph`
+    /// Hz: it converts. The card keeps its rate, `card` Hz.
+    #[non_exhaustive]
+    MatchLost {
+        /// The graph's rate, in Hz.
+        graph: u32,
+        /// The card's rate, in Hz.
+        card: u32,
+    },
+    /// The graph is back at the card's rate, `rate` Hz.
+    #[non_exhaustive]
+    MatchRegained {
+        /// The card's rate, in Hz.
+        rate: u32,
+    },
+    /// The card does not drive its graph
+    /// ([`CardNews::NotDriving`](crate::CardNews::NotDriving)).
+    NotDriving,
+    /// Under [`RateMismatch::Match`], feed `name`'s stream, at `rate` Hz,
+    /// was not matched: the card keeps its rate, and the feed is silent
+    /// ([`Told::Silent`] with [`Silence::Rate`], which carries the same
+    /// refusal). Told once for each reason, with that.
+    #[non_exhaustive]
+    MatchRefused {
+        /// The feed.
+        feed: FeedId,
+        /// The feed's name.
+        name: String,
+        /// The stream's rate, in Hz.
+        rate: u32,
+        /// The card's rate, kept, in Hz.
+        card: u32,
+        /// Why the card was not moved.
+        why: MatchRefusal,
+    },
     /// The card says this is wrong with it, in its words
     /// ([`CardHost::trouble`](crate::CardHost::trouble)): told when it says
     /// something other than what was shown, not again while it says the
@@ -591,8 +669,59 @@ pub(crate) struct Main<N: Network> {
     /// ([`Main::take_back`]): a send of the same stream added meanwhile is
     /// not opened before, or receivers would hear the withdrawal as its.
     pub(crate) withdrawing: Vec<(usize, SendSpec)>,
+    /// What is done with a stream at another rate than the card's.
+    pub(crate) rate_mismatch: RateMismatch,
+    /// Under [`RateMismatch::Match`], once the card's rate is chosen: it
+    /// never moves again in the run.
+    pub(crate) rate_fixed: Option<FixedRate>,
+    /// Feeds refused a match, since the start (each [`Told::MatchRefused`]).
+    pub(crate) match_refusals: u64,
+    /// Times the card was moved to a stream's rate (each [`Told::Matched`]).
+    pub(crate) rerates: u64,
+    /// The rate the card was moved from, once it was.
+    pub(crate) matched_from: Option<u32>,
+    /// Times the host made its card again ([`CardHost::remakes`](crate::CardHost::remakes)).
+    pub(crate) remakes: u64,
+    /// Times the host said its card does not drive its graph.
+    pub(crate) not_driving: u64,
+    /// A move of the card's rate asked and not yet carried out
+    /// ([`Main::rerate_asked`]): no receive is started meanwhile.
+    pub(crate) rerate: Option<Rerate>,
+    /// The delay from a stream's timestamp to the card, in ms
+    /// ([`BridgeConfig::link_offset_ms`](crate::BridgeConfig::link_offset_ms)),
+    /// if given: counted again in the card's frames each time its format
+    /// changes ([`Main::set_format`]), into `options`.
+    pub(crate) link_offset_ms: Option<f64>,
     next_feed: u32,
     next_send: u32,
+}
+
+/// A move of the card to a stream's rate, asked by [`Main::look_after`]
+/// and carried out by the program that owns the card, which hands back
+/// what came of it ([`Main::rerated`]).
+pub(crate) struct Rerate {
+    /// The receive whose stream asked for it, and its feed.
+    pub(crate) slot: usize,
+    pub(crate) feed: FeedId,
+    /// The stream's rate, in Hz: the rate asked of the card.
+    pub(crate) rate: u32,
+    /// What the stream was judged under, for a refusal.
+    stream: StreamInfo,
+    card: CardClock,
+    locked: bool,
+    noisy: bool,
+}
+
+/// The card's rate, chosen for the run under [`RateMismatch::Match`].
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct FixedRate {
+    /// The feed whose stream chose it (heard at it, or moved to it); none
+    /// when it was kept because the first match was refused.
+    pub(crate) by: Option<String>,
+    /// The feed whose match was refused when the rate was fixed, and why:
+    /// it keeps that reason, where every later feed is told the rate was
+    /// already chosen.
+    pub(crate) first: Option<(FeedId, MatchRefusal)>,
 }
 
 impl<N: Network> Main<N> {
@@ -636,6 +765,15 @@ impl<N: Network> Main<N> {
             send_behind: crate::rt::send_behind(0, CardFormat::DEFAULT),
             sends: Vec::new(),
             withdrawing: Vec::new(),
+            rate_mismatch: RateMismatch::Keep,
+            rate_fixed: None,
+            match_refusals: 0,
+            rerates: 0,
+            matched_from: None,
+            remakes: 0,
+            not_driving: 0,
+            rerate: None,
+            link_offset_ms: None,
             next_feed,
             next_send: 0,
         }
@@ -646,6 +784,10 @@ impl<N: Network> Main<N> {
     pub(crate) fn set_format(&mut self, format: CardFormat) {
         self.format = format;
         self.send_behind = crate::rt::send_behind(0, format);
+        if let Some(ms) = self.link_offset_ms {
+            self.options.read_behind_frames = Some(format.frames_in_ms(ms));
+        }
+        self.net.set_format(format);
     }
 
     /// What there was to tell since last taken, in order; the program words
@@ -1264,6 +1406,197 @@ impl<N: Network> Main<N> {
         Ok(())
     }
 
+    /// What may be done about receive `slot`'s stream at another rate
+    /// than the card's ([`may_hear`]).
+    fn rate_choice(&self, slot: usize) -> RateChoice {
+        if self.rate_mismatch == RateMismatch::Keep {
+            return RateChoice::Keep;
+        }
+        let Some(fixed) = &self.rate_fixed else {
+            return RateChoice::Open;
+        };
+        match (&fixed.first, self.receives[slot].id) {
+            (Some((first, why)), Some(feed)) if *first == feed => RateChoice::Refused(why.clone()),
+            _ => RateChoice::Refused(MatchRefusal::Fixed {
+                rate: self.format.rate(),
+                by: fixed.by.clone(),
+            }),
+        }
+    }
+
+    /// The move of the card's rate asked in this pass, if one was: the
+    /// program stops the card's thread, asks the card for the rate
+    /// ([`CardHost::set_rate`](crate::CardHost::set_rate)), starts the
+    /// thread again at the rate the card then has, and says what came of
+    /// it ([`Main::rerated`]).
+    pub(crate) fn rerate_asked(&self) -> Option<u32> {
+        self.rerate.as_ref().map(|ask| ask.rate)
+    }
+
+    /// Tests only: a move to `rate` asked, for feed 0 in slot 0 (whose
+    /// stream is `stream`), as [`Main::look_after`] asks one.
+    #[cfg(test)]
+    pub(crate) fn ask_rerate(&mut self, rate: u32, stream: StreamInfo) {
+        self.rerate = Some(Rerate {
+            slot: 0,
+            feed: FeedId::for_tests(0),
+            rate,
+            stream,
+            card: CardClock::Ptp,
+            locked: true,
+            noisy: false,
+        });
+    }
+
+    /// What came of the move asked ([`Main::rerate_asked`]): the card runs
+    /// at `moved` now (told, [`Told::Matched`]; the stream is heard on the
+    /// next pass), or it refused the rate (none: the feed is silent,
+    /// [`MatchRefusal::NotOffered`]). Either way the rate is fixed. If the
+    /// real-time thread was started again, its queue is `to_engine`, and
+    /// whatever was on the old one, sends removed and not yet withdrawn
+    /// among it, was dropped with it (a send withdraws as it drops); none
+    /// when the refusal was certain and the thread was left running.
+    pub(crate) fn rerated(
+        &mut self,
+        moved: Result<CardFormat, MatchRefusal>,
+        remade: bool,
+        to_engine: Option<SyncSender<ToEngine<N::Send>>>,
+    ) {
+        if let Some(to_engine) = to_engine {
+            self.to_engine = to_engine;
+            self.outbox = Outbox::new();
+            if !self.withdrawing.is_empty() {
+                self.withdrawing.clear();
+                self.relabel_withdrawn();
+            }
+            // The engine keeps its clock; told again in case PTP took the
+            // card in this pass and the old thread stopped before it read
+            // so.
+            if let (CardClock::Ptp, Some(ptp)) = (self.clock, self.net.ptp_clock()) {
+                self.tell(ToEngine::Clock(Clock::Source(ptp)));
+            }
+        }
+        let Some(ask) = self.rerate.take() else {
+            return;
+        };
+        let here = self
+            .receives
+            .get(ask.slot)
+            .filter(|r| r.id == Some(ask.feed));
+        let name = here.map(|receive| receive.name.clone());
+        match moved {
+            Ok(format) => {
+                let was = self.format.rate();
+                self.set_format(format);
+                self.rerates += 1;
+                self.matched_from = Some(was);
+                self.fix_rate(name.clone(), None);
+                // The move is carried out in the pass that asked it, before
+                // any request of the host's: the feed that asked is there.
+                debug_assert!(name.is_some(), "the feed that asked a re-rate is gone");
+                if let (Some(name), Some(receive)) = (name, self.receives.get_mut(ask.slot)) {
+                    receive.refused = None;
+                    receive.hold_until = 0;
+                    self.to_tell.push(Told::Matched {
+                        feed: ask.feed,
+                        name,
+                        rate: format.rate(),
+                        was,
+                        remade,
+                    });
+                }
+            }
+            Err(why) => {
+                self.fix_rate(None, Some((ask.feed, why.clone())));
+                if name.is_some() {
+                    let silence = Silence::Rate {
+                        rate: ask.rate,
+                        card: self.format.rate(),
+                        refused: Some(why),
+                    };
+                    let Rerate {
+                        slot,
+                        stream,
+                        card,
+                        locked,
+                        noisy,
+                        ..
+                    } = ask;
+                    self.refuse(slot, &stream, card, locked, noisy, silence);
+                }
+            }
+        }
+    }
+
+    /// What the host said of its sound server ([`CardHost::news`](crate::CardHost::news)),
+    /// to be told.
+    pub(crate) fn card_news(&mut self, news: CardNews) {
+        let card = self.format.rate();
+        let told = match news {
+            CardNews::NotTaken { graph } => Told::GraphStayed {
+                rate: card,
+                was: self.matched_from,
+                by: self.rate_fixed.as_ref().and_then(|fixed| fixed.by.clone()),
+                graph,
+            },
+            CardNews::MatchLost { graph } => Told::MatchLost { graph, card },
+            CardNews::MatchRegained => Told::MatchRegained { rate: card },
+            CardNews::NotDriving => {
+                self.not_driving += 1;
+                Told::NotDriving
+            }
+        };
+        self.to_tell.push(told);
+    }
+
+    /// Fixes the card's rate for the run (as it is now), chosen by feed
+    /// `by`, or kept after the refusal `first` gives.
+    fn fix_rate(&mut self, by: Option<String>, first: Option<(FeedId, MatchRefusal)>) {
+        self.rate_fixed = Some(FixedRate { by, first });
+    }
+
+    /// Leaves receive `slot` silent for `silence`, refused under what it
+    /// was asked under (asked again when that changes); a match refused is
+    /// told and counted once for each reason, as the silence is.
+    fn refuse(
+        &mut self,
+        slot: usize,
+        stream: &StreamInfo,
+        card: CardClock,
+        locked: bool,
+        noisy: bool,
+        silence: Silence,
+    ) {
+        let receive = &mut self.receives[slot];
+        receive.refused = Some(Refusal {
+            stream: stream.clone(),
+            card,
+            locked,
+            noisy,
+        });
+        let refused = match &silence {
+            Silence::Rate {
+                rate,
+                card,
+                refused: Some(why),
+            } => Some((*rate, *card, why.clone())),
+            _ => None,
+        };
+        let told = receive.silent(silence, Some(stream));
+        let newly = told.is_some();
+        self.to_tell.extend(told);
+        if let (true, Some((rate, card, why)), Some(feed)) = (newly, refused, receive.id) {
+            self.match_refusals += 1;
+            self.to_tell.push(Told::MatchRefused {
+                feed,
+                name: receive.name.clone(),
+                rate,
+                card,
+                why,
+            });
+        }
+    }
+
     /// Takes receive `slot` off the card and leaves its stream (its session
     /// drops here); the card holds the last model of its clock if it gave
     /// the card's.
@@ -1321,6 +1654,11 @@ impl<N: Network> Main<N> {
             receive.join_wait = JOIN_FIRST_WAIT_NS;
             receive.hold_until = 0;
         }
+        // The card's rate is about to move: nothing is started at the rate
+        // it has now.
+        if self.rerate.is_some() {
+            return;
+        }
         let receive = &self.receives[slot];
         if !ask_again(
             receive.refused.as_ref(),
@@ -1343,24 +1681,64 @@ impl<N: Network> Main<N> {
         let offer = Offer::new(stream.channels, stream.sample_rate, &stream.ref_clock);
         let range = self.receives[slot].range;
         let width = self.receives[slot].map.len() as u32;
-        let as_clock = match may_hear(width, self.format.rate(), offer, self.domain, card, &timing)
-        {
+        let choice = self.rate_choice(slot);
+        let hearing = may_hear(
+            width,
+            self.format.rate(),
+            offer,
+            self.domain,
+            card,
+            &timing,
+            &choice,
+        );
+        let as_clock = match hearing {
             Hearing::Yes => false,
             Hearing::AsClock => true,
             Hearing::Later => return,
+            Hearing::Match { rate } => {
+                let sending: Vec<String> = self
+                    .sends
+                    .iter()
+                    .flatten()
+                    .map(|send| send.spec.name.clone())
+                    .collect();
+                match (sending.is_empty(), self.receives[slot].id) {
+                    // Asked of the card at the end of the pass.
+                    (true, Some(feed)) => {
+                        self.rerate = Some(Rerate {
+                            slot,
+                            feed,
+                            rate,
+                            stream,
+                            card,
+                            locked,
+                            noisy,
+                        });
+                    }
+                    // Sends never move: the rate is kept, and fixed.
+                    _ => {
+                        let why = MatchRefusal::Sends { names: sending };
+                        let first = self.receives[slot].id.map(|feed| (feed, why.clone()));
+                        self.fix_rate(None, first);
+                        let silence = Silence::Rate {
+                            rate,
+                            card: self.format.rate(),
+                            refused: Some(why),
+                        };
+                        self.refuse(slot, &stream, card, locked, noisy, silence);
+                    }
+                }
+                return;
+            }
             Hearing::No(silence) => {
-                let receive = &mut self.receives[slot];
-                receive.refused = Some(Refusal {
-                    stream: stream.clone(),
-                    card,
-                    locked,
-                    noisy,
-                });
-                let told = receive.silent(silence, Some(&stream));
-                self.to_tell.extend(told);
+                self.refuse(slot, &stream, card, locked, noisy, silence);
                 return;
             }
         };
+        // The first feed the card's clock can carry chooses its rate.
+        if self.rate_fixed.is_none() && self.rate_mismatch == RateMismatch::Match {
+            self.fix_rate(Some(self.receives[slot].name.clone()), None);
+        }
         let with_ptp = self.net.has_ptp() && names_our_ptp(&stream.ref_clock, self.domain);
         let session = match self.net.start(&stream, with_ptp, self.options) {
             Ok(session) => session,
@@ -2758,6 +3136,239 @@ mod tests {
             b.main.sends[0].as_ref().unwrap().waiting,
             Some(Waiting::NoClock)
         );
+    }
+
+    /// Stream `name` (2 channels, timed by PTP) at `rate` Hz.
+    fn stream_at(name: &str, rate: u32) -> StreamInfo {
+        StreamInfo {
+            sample_rate: rate,
+            ..stream(name, 2, 1, RefClock::PtpTraceable)
+        }
+    }
+
+    /// The silences and refusals told since last asked, in order.
+    fn rate_told(b: &mut Bench) -> Vec<String> {
+        b.main
+            .take_told()
+            .into_iter()
+            .filter_map(|told| match told {
+                Told::Silent { name, silence, .. } => Some(format!("{name}: {silence:?}")),
+                Told::MatchRefused {
+                    name, rate, why, ..
+                } => Some(format!("{name} refused at {rate}: {why:?}")),
+                _ => None,
+            })
+            .collect()
+    }
+
+    impl Bench {
+        /// The program carried out the move asked: the card runs at
+        /// `moved` now, or refused (none); a new queue to the real-time
+        /// thread.
+        fn rerated(&mut self, moved: Option<CardFormat>) {
+            let (to_engine, commands) = sync_channel(64);
+            self.commands = commands;
+            self.main.rerated(
+                moved.ok_or(MatchRefusal::NotOffered),
+                false,
+                Some(to_engine),
+            );
+        }
+    }
+
+    #[test]
+    fn under_match_a_card_that_refuses_the_rate_gives_not_offered_and_fixes_its_rate() {
+        let net = FakeNet {
+            ptp: ptp(true, 1_000.0),
+            streams: vec![stream_at("A", 96_000), stream_at("B", 44_100)],
+            ..FakeNet::default()
+        };
+        let mut b = bench(net, CardClock::Ptp, &["A", "B"], false);
+        b.main.rate_mismatch = RateMismatch::Match;
+        b.pass(T0);
+        // A asks for the move; B waits for it (asked nothing this pass).
+        assert_eq!(b.main.rerate_asked(), Some(96_000));
+        assert!(b.main.receives[1].refused.is_none());
+        assert!(rate_told(&mut b).is_empty());
+        b.rerated(None);
+        assert_eq!(b.main.rerate_asked(), None);
+        b.pass(T0 + S / 2);
+        assert_eq!(b.starts(), 0);
+        let not_offered = Silence::Rate {
+            rate: 96_000,
+            card: 48_000,
+            refused: Some(MatchRefusal::NotOffered),
+        };
+        let fixed = Silence::Rate {
+            rate: 44_100,
+            card: 48_000,
+            refused: Some(MatchRefusal::Fixed {
+                rate: 48_000,
+                by: None,
+            }),
+        };
+        assert_eq!(
+            rate_told(&mut b),
+            [
+                format!("A: {not_offered:?}"),
+                "A refused at 96000: NotOffered".into(),
+                format!("B: {fixed:?}"),
+                "B refused at 44100: Fixed { rate: 48000, by: None }".into(),
+            ]
+        );
+        assert_eq!(b.main.match_refusals, 2);
+        assert_eq!(b.main.rerates, 0);
+        // Asked again (the lock moved), each keeps its reason, told once.
+        b.main.net.ptp = ptp(true, 2_000.0);
+        for s in 1..5 {
+            b.pass(T0 + s * S);
+        }
+        assert_eq!(b.main.receives[0].silence, not_offered);
+        assert_eq!(b.main.receives[1].silence, fixed);
+        assert!(rate_told(&mut b).is_empty());
+        assert_eq!(b.main.match_refusals, 2);
+    }
+
+    #[test]
+    fn under_match_a_moved_card_hears_the_stream_and_tells_the_move_once() {
+        let net = FakeNet {
+            ptp: ptp(true, 1_000.0),
+            streams: vec![stream_at("A", 96_000)],
+            ..FakeNet::default()
+        };
+        let mut b = bench(net, CardClock::Ptp, &["A"], false);
+        b.main.rate_mismatch = RateMismatch::Match;
+        b.pass(T0);
+        assert_eq!(b.main.rerate_asked(), Some(96_000));
+        b.rerated(Some(CardFormat::new(96_000, 1000).unwrap()));
+        // PTP times the card: the new engine is told its clock again.
+        assert_eq!(b.sent(), ["clock"]);
+        assert_eq!(b.main.format.rate(), 96_000);
+        assert_eq!(b.main.rerates, 1);
+        assert!(b.main.take_told().iter().any(|told| matches!(
+            told,
+            Told::Matched { name, rate: 96_000, was: 48_000, .. } if name == "A"
+        )));
+        b.pass(T0 + S);
+        assert_eq!(b.starts(), 1);
+        assert_eq!(b.sent(), ["feed 0"]);
+        assert_eq!(b.main.rerate_asked(), None);
+        assert_eq!(
+            b.main.rate_fixed,
+            Some(FixedRate {
+                by: Some("A".into()),
+                first: None
+            })
+        );
+    }
+
+    /// I1: `--link-offset-ms` is a time: counted again in the card's
+    /// frames when the card moves to another rate.
+    #[test]
+    fn the_link_offset_is_counted_at_the_rate_the_card_moved_to() {
+        for (offset_ms, rate, frames) in [(10.0, 96_000, 960), (5.0, 192_000, 960)] {
+            let net = FakeNet {
+                ptp: ptp(true, 1_000.0),
+                streams: vec![stream_at("A", rate)],
+                ..FakeNet::default()
+            };
+            let mut b = bench(net, CardClock::Ptp, &["A"], false);
+            b.main.rate_mismatch = RateMismatch::Match;
+            b.main.link_offset_ms = Some(offset_ms);
+            b.main.set_format(CardFormat::DEFAULT);
+            assert_eq!(
+                b.main.options.read_behind_frames,
+                Some((offset_ms * 48.0) as u32)
+            );
+            b.pass(T0);
+            assert_eq!(b.main.rerate_asked(), Some(rate));
+            b.rerated(Some(CardFormat::new(rate, 1000).unwrap()));
+            assert_eq!(b.main.options.read_behind_frames, Some(frames), "{rate} Hz");
+        }
+    }
+
+    #[test]
+    fn under_match_a_card_with_an_open_send_is_not_moved_and_the_send_is_untouched() {
+        let net = FakeNet {
+            ptp: ptp(true, 1_000.0),
+            streams: vec![stream_at("A", 96_000)],
+            ..FakeNet::default()
+        };
+        let mut b = bench(net, CardClock::Ptp, &["A"], true);
+        b.main.rate_mismatch = RateMismatch::Match;
+        let before = b.main.sends[0].as_ref().unwrap().description.clone();
+        assert!(before.is_some());
+        b.pass(T0);
+        assert_eq!(b.main.rerate_asked(), None);
+        assert_eq!(b.starts(), 0);
+        assert!(b.sent().is_empty());
+        assert_eq!(opens(&b), 0);
+        assert_eq!(b.main.sends[0].as_ref().unwrap().description, before);
+        assert_eq!(
+            b.main.receives[0].silence,
+            Silence::Rate {
+                rate: 96_000,
+                card: 48_000,
+                refused: Some(MatchRefusal::Sends {
+                    names: vec!["S".into()]
+                }),
+            }
+        );
+    }
+
+    #[test]
+    fn under_match_the_first_feed_heard_chooses_the_rate_and_a_later_one_is_told_so() {
+        let net = FakeNet {
+            ptp: ptp(true, 1_000.0),
+            streams: vec![stream_at("A", 48_000)],
+            ..FakeNet::default()
+        };
+        let mut b = bench(net, CardClock::Ptp, &["A", "B"], false);
+        b.main.rate_mismatch = RateMismatch::Match;
+        b.pass(T0);
+        assert_eq!(b.starts(), 1);
+        assert_eq!(
+            b.main.rate_fixed,
+            Some(FixedRate {
+                by: Some("A".into()),
+                first: None
+            })
+        );
+        b.main.net.streams.push(stream_at("B", 96_000));
+        b.pass(T0 + S);
+        assert_eq!(b.starts(), 1);
+        assert_eq!(
+            b.main.receives[1].silence,
+            Silence::Rate {
+                rate: 96_000,
+                card: 48_000,
+                refused: Some(MatchRefusal::Fixed {
+                    rate: 48_000,
+                    by: Some("A".into()),
+                }),
+            }
+        );
+        // Under keep nothing is fixed, and nothing is refused a match.
+        let net = FakeNet {
+            ptp: ptp(true, 1_000.0),
+            streams: vec![stream_at("A", 48_000), stream_at("B", 96_000)],
+            ..FakeNet::default()
+        };
+        let mut b = bench(net, CardClock::Ptp, &["A", "B"], false);
+        b.pass(T0);
+        assert_eq!(b.main.rate_fixed, None);
+        assert_eq!(
+            rate_told(&mut b),
+            [format!(
+                "B: {:?}",
+                Silence::Rate {
+                    rate: 96_000,
+                    card: 48_000,
+                    refused: None
+                }
+            )]
+        );
+        assert_eq!(b.main.match_refusals, 0);
     }
 
     #[test]

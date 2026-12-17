@@ -17,7 +17,7 @@ use paradiso::send_session::{check_channels, kept_group};
 use crate::line::NO_INPUT;
 use crate::main_thread::Told;
 use crate::rt::Capacity;
-use crate::rules::{CardClock, CardFormat, SettleWhy, Silence, Stopped, CARD_RATE};
+use crate::rules::{CardClock, CardFormat, RateMismatch, SettleWhy, Silence, Stopped, CARD_RATE};
 
 /// The card settling longer than this (10 s) is worth saying why
 /// ([`ClockState::Settling`]).
@@ -144,6 +144,13 @@ pub struct BridgeConfig {
     /// The sends' packet time, in µs, as AES67 counts it (default 1000):
     /// one of [`CardFormat::PACKET_TIMES_US`].
     pub packet_time_us: u32,
+    /// What is done with a stream at another rate than the card's
+    /// (default [`RateMismatch::Keep`]): the card keeps its rate and the
+    /// stream is silent, or, under [`RateMismatch::Match`], the card is
+    /// moved once to the first hearable stream's rate where it can be. In
+    /// that case [`BridgeConfig::rate`] is only the rate the card starts
+    /// at.
+    pub rate_mismatch: RateMismatch,
 }
 
 impl BridgeConfig {
@@ -168,6 +175,7 @@ impl BridgeConfig {
             card_headroom: false,
             rate: CARD_RATE,
             packet_time_us: 1000,
+            rate_mismatch: RateMismatch::Keep,
         }
     }
 
@@ -481,6 +489,20 @@ pub struct BridgeState {
     /// The system refused the card's thread real-time scheduling: it runs
     /// unraised, and may miss frames when the machine is busy.
     pub realtime_refused: bool,
+    /// Feeds refused a match of the card's rate, since the start (each
+    /// [`Told::MatchRefused`]; [`RateMismatch::Match`] only).
+    pub match_refusals: u64,
+    /// Times the card was moved to a stream's rate, since the start (each
+    /// [`Told::Matched`]; at most once a run).
+    pub rerates: u64,
+    /// Times the host made its card again, since it was owned
+    /// ([`CardHost::remakes`](crate::CardHost::remakes)): a PipeWire node
+    /// made again to move it, or without the force its graph did not
+    /// take. 0 for a card moved in place.
+    pub remakes: u64,
+    /// Times the host said its card does not drive its graph, since the
+    /// start ([`Told::NotDriving`](crate::Told::NotDriving)).
+    pub not_driving: u64,
     /// Why the bridge stopped by itself, if it did.
     pub stopped: Option<Stopped>,
     /// Why the PTP service could not start, when the bridge went on without
@@ -506,6 +528,10 @@ impl Default for BridgeState {
             inputs_clamped: 0,
             inputs_non_finite: 0,
             realtime_refused: false,
+            match_refusals: 0,
+            rerates: 0,
+            remakes: 0,
+            not_driving: 0,
             stopped: None,
             ptp_error: None,
         }

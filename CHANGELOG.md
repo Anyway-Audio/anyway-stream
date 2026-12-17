@@ -241,6 +241,97 @@ it does not. See "Fixed: the 44.1 kHz top octave" below.
   This is 0.1.0-beta.2's behaviour too (a stream not at 48 kHz was
   silent); the README of 0.1.0-beta.2 said it was resampled, which was
   wrong, and is corrected.
+- `paradiso-card-bridge` (`paradiso card`): a feed's clock is judged
+  before its rate. A feed that is both off the card's clock and at
+  another rate now says the clock reason (what to change first), not the
+  rate. A feed at another rate that met PTP not yet locked used to be
+  silent at once with the rate reason. It now waits for PTP to lock, then
+  is silent with the rate reason.
+- `paradiso-card-bridge`: `BridgeConfig::rate_mismatch` (`RateMismatch`:
+  `Keep`, the default and the behaviour so far, or `Match`), and
+  `MatchRefusal`. Under `Match` the card's rate is chosen once a run, by
+  the first feed the card's clock can carry; a feed whose rate the card
+  will not take is silent with the reason (`Silence::Rate` gains
+  `refused`), told as `Told::MatchRefused` and counted in
+  `BridgeState::match_refusals`.
+- `paradiso-card-bridge`, under `Match`: when the first feed the card's
+  clock can carry is at another rate and no send is running, the bridge
+  stops the card's real-time thread, asks the card for the rate
+  (`CardHost::set_rate`, now also called while the bridge is stopped for
+  this re-rate), and starts again at it: `Told::Matched`,
+  `BridgeState::rerates`, and `Bridge::format` gives the new rate; the
+  resync count carries on, and `--link-offset-ms` is counted again in
+  the new rate's frames. The gap is one settle of the card. A card with a
+  running send (added and not removed) is never moved:
+  `MatchRefusal::Sends`, naming them. A rate the card does not offer
+  (`CardHost::offers`, new, by default only its own rate) is refused at
+  once, `MatchRefusal::NotOffered`, without stopping the real-time
+  thread; a card that offers the rate and then refuses it gives the same.
+  The Mac's card offers 48 kHz only, so on the Mac match always refuses,
+  and never stops its thread for it. Either way the rate is then fixed
+  for the run. The fake card (`test-support`) takes a rate after start
+  only when a test allows it (`FakeCardHandle::allow_rerates`), never
+  while its real-time side runs, and can refuse rates it offers
+  (`FakeCardHandle::refuse_rates`, `rates_asked`); the network in memory
+  can have a PTP service and streams (`FakeNet::serve_ptp`,
+  `FakeNet::with_streams`).
+- `paradiso card`: `--rate-mismatch <keep|match>` (default `keep`), and
+  `rate_mismatch = "keep" | "match"` in the mapping file, for the whole
+  card (the flag replaces the file's). Under `match` a stream that cannot
+  be matched says why, once: `"Stage": silent: the stream runs at 44100
+  Hz; the card at 48000 Hz, and could not be matched: the card does not
+  offer 44100 Hz.` (the Mac's card), or that the card is sending, naming
+  the sends; a card moved says `The card moved from 48000 Hz to 96000 Hz
+  to match "Stage".` `--force-shared-rate` is refused on `card`: there is
+  no shared graph on this card. `Told::MatchRefused` carries the card's
+  rate (`card`).
+- `paradiso-card-bridge`: `MatchRefusal::shared_graph`, `forced_by_user`
+  and `not_taken` are public (they were test-support only), for a host or
+  command that surveys its sound server. `CardHost::offers` says that a
+  host overriding `set_rate` must override it too.
+- `paradiso` (the command), Linux with `pipewire`: the PipeWire survey
+  behind `--rate-mismatch match` (resampler-design §5.2): it binds every
+  node and the `settings` metadata, waits for two round trips, and
+  judges whether anything else uses the graph. Pure rules: a running
+  stream, a running node of no or unknown class, a node whose state never
+  came, and any other node with `node.force-rate` (0 included, in any
+  state) count; Paradiso's own nodes, driver-only nodes and devices
+  running alone do not; the settings' `clock.force-rate` refuses even
+  with `--force-shared-rate`. It writes nothing to PipeWire.
+- `paradiso receive --card` and `send --card`: `--rate-mismatch
+  <keep|match>` (default `keep`: PipeWire converts, as before) and
+  `--force-shared-rate`. Under `match`, when the survey allows, the card
+  is made with `node.force-rate` at the stream's rate (`send`: `--rate`);
+  if PipeWire's graph is not there within 2 s, the card is made again
+  without the force, said and counted (`made again` on the status line,
+  and at the end); a match lost and regained is said; the status line
+  says `matched`, `match lost` or `not driving` (50 cycles in a row on
+  which the card did not drive PipeWire's graph). When it cannot match it
+  says why and PipeWire converts. The survey leaves out this process's
+  own nodes by process id only (another card of the same name counts),
+  and settings it cannot read fail closed. A forced node that has not
+  streamed within 5 s is made again without the force. The card's stream
+  is taken down as disconnect, listener, stream, so the real-time
+  callback never runs on what is freed. `receive --play`, `--device` and `send
+  --input`, `--input-device` refuse both options: `this command resamples
+  (its card runs on its own clock); --rate-mismatch is for the card
+  commands.`; without `--card` they are refused, and
+  `--force-shared-rate` needs `match`. Not yet run on a bench; see
+  `docs/linux-sound-card.md`.
+- `paradiso-card-bridge`: what a host whose card sits in a shared sound
+  server needs under match (resampler-design §4.2, §5.3 to §5.5), with no
+  such host yet: `CardHost::may_move` (the server surveyed again at each
+  re-rate; its refusal, `SharedGraph` or `ForcedByUser`, keeps the rate
+  with the real-time thread running), `CardHost::remakes` (shown as
+  `BridgeState::remakes`; `Told::Matched::remade` when the move made the
+  card again, said as `Programs using the card were disconnected.`), and
+  `CardHost::news` with `CardNews` (`NotTaken`, `MatchLost`,
+  `MatchRegained`, `NotDriving`), told as `Told::GraphStayed`,
+  `Told::MatchLost`, `Told::MatchRegained` and `Told::NotDriving`
+  (counted as `BridgeState::not_driving`). The
+  fake card can make itself again on a move, have a program connected,
+  and tell news (`FakeCardHandle::remake_on_rerate`, `connect_program`,
+  `surveys`, `tell`, `remakes`).
 - `paradiso`: `CaptureSource::for_stream` reads a card into a stream at
   any rate and packet a stream is sent in (`new` stays 48 kHz, 1 ms).
 - `paradiso-audio`: `Input::open_at_rate`, and `choose_input_config` with

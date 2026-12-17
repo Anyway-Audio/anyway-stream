@@ -15,6 +15,8 @@ mod delivery_report;
 mod mac_card;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod mapping;
+mod rate_match;
+mod survey;
 mod wav;
 
 use std::error::Error;
@@ -49,6 +51,7 @@ use paradiso::redescribe::DescriptionSource;
 use paradiso::send_session::{self, PacketSource, SecondaryLeg, SendConfig, SendSession, Tone};
 use paradiso::sleep::through_sleep_ns;
 use paradiso_audio as audio;
+use paradiso_card_bridge::RateMismatch;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -88,6 +91,30 @@ impl ProfileArg {
         match self {
             ProfileArg::Aes67 => PtpProfile::Aes67Media,
             ProfileArg::St2059_2 => PtpProfile::St2059_2,
+        }
+    }
+}
+
+/// What `--rate-mismatch` takes: what the card does about a stream at
+/// another rate than its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum RateMismatchArg {
+    /// keep: the card keeps its rate. On the bridge a stream at another
+    /// rate is silent, with both rates. On the PipeWire cards PipeWire
+    /// converts as today
+    Keep,
+    /// match: the first stream the card's clock can carry chooses the
+    /// card's rate, once a run, if the card is not sending and offers that
+    /// rate; a stream it cannot match is silent and says why. The Mac's
+    /// card runs at 48000 Hz only
+    Match,
+}
+
+impl From<RateMismatchArg> for RateMismatch {
+    fn from(arg: RateMismatchArg) -> RateMismatch {
+        match arg {
+            RateMismatchArg::Keep => RateMismatch::Keep,
+            RateMismatchArg::Match => RateMismatch::Match,
         }
     }
 }
@@ -245,6 +272,18 @@ enum Command {
         /// to its full scale
         #[arg(long)]
         card_headroom: bool,
+        /// With --card: what the card does when PipeWire's graph runs at
+        /// another rate. keep (the default): PipeWire converts. match: the
+        /// card is made with node.force-rate at the stream's rate when nothing else
+        /// uses PipeWire, and PipeWire converts as under keep when it
+        /// cannot (said why)
+        #[arg(long, value_enum)]
+        rate_mismatch: Option<RateMismatchArg>,
+        /// With --card and --rate-mismatch match: move PipeWire's graph
+        /// even though other programs use it (they are named at start).
+        /// PipeWire's own clock.force-rate setting still wins
+        #[arg(long)]
+        force_shared_rate: bool,
     },
     /// Send a test tone, a sound card input or a PipeWire card as an
     /// announced stream (by default L24, 48 kHz, 1 ms packets)
@@ -314,6 +353,18 @@ enum Command {
         /// added to it. 1 leaves a program no room to wake late
         #[arg(long, value_name = "MS", default_value_t = 5, value_parser = clap::value_parser!(u32).range(1..=20))]
         card_cycle_ms: u32,
+        /// With --card: what the card does when PipeWire's graph runs at
+        /// another rate. keep (the default): PipeWire converts. match: the
+        /// card is made with node.force-rate at --rate when nothing else
+        /// uses PipeWire, and PipeWire converts as under keep when it
+        /// cannot (said why)
+        #[arg(long, value_enum)]
+        rate_mismatch: Option<RateMismatchArg>,
+        /// With --card and --rate-mismatch match: move PipeWire's graph
+        /// even though other programs use it (they are named at start).
+        /// PipeWire's own clock.force-rate setting still wins
+        #[arg(long)]
+        force_shared_rate: bool,
         /// Stop after this many seconds of real time, any time the machine
         /// sleeps included (default: until Ctrl-C)
         #[arg(long)]
@@ -398,6 +449,13 @@ enum Command {
         /// to full scale)
         #[arg(long)]
         card_headroom: bool,
+        /// What the card does about a stream at another rate than its own
+        /// [default: keep; or the mapping file's rate_mismatch]
+        #[arg(long, value_enum)]
+        rate_mismatch: Option<RateMismatchArg>,
+        /// For the PipeWire cards only: refused here
+        #[arg(long)]
+        force_shared_rate: bool,
     },
 }
 
@@ -476,6 +534,12 @@ fn run(cli: Cli) -> Result<()> {
     if let Some(refusal) = card_minor_version_refused(&cli) {
         return Err(refusal.into());
     }
+    if let Some(refusal) = card_force_shared_rate_refused(&cli) {
+        return Err(refusal.into());
+    }
+    if let Some(refusal) = card_rate_flags_refused(&cli) {
+        return Err(refusal.into());
+    }
     NO_SERVE.store(cli.no_serve, Ordering::Relaxed);
     PTP_MINOR_VERSION.store(
         cli.ptp_minor_version.unwrap_or(DEFAULT_PTP_MINOR_VERSION),
@@ -526,6 +590,8 @@ fn run(cli: Cli) -> Result<()> {
             card,
             card_cycle_ms,
             card_headroom,
+            rate_mismatch,
+            force_shared_rate,
         } => {
             headroom_has_a_card(card_headroom, play || device.is_some() || card.is_some())?;
             let output = match (play, device) {
@@ -552,7 +618,12 @@ fn run(cli: Cli) -> Result<()> {
                 stream_clock,
                 hold_delay,
                 on_sync_failure(&sync_failure),
-                card.map(|name| (name, card_cycle_ms)),
+                card.map(|name| CardAsk {
+                    name,
+                    cycle_ms: card_cycle_ms,
+                    mismatch: rate_mismatch.map_or(RateMismatch::Keep, RateMismatch::from),
+                    force_shared: force_shared_rate,
+                }),
                 card_headroom,
             )
         }
@@ -573,6 +644,8 @@ fn run(cli: Cli) -> Result<()> {
             capture_delay_ms,
             card,
             card_cycle_ms,
+            rate_mismatch,
+            force_shared_rate,
             seconds,
             secondary_interface,
             secondary_dest,
@@ -587,10 +660,12 @@ fn run(cli: Cli) -> Result<()> {
             );
             let format = send_format(rate, &encoding, packet_time, channels)?;
             let source = if let Some(name) = card {
-                Source::Card {
+                Source::Card(CardAsk {
                     name,
                     cycle_ms: card_cycle_ms,
-                }
+                    mismatch: rate_mismatch.map_or(RateMismatch::Keep, RateMismatch::from),
+                    force_shared: force_shared_rate,
+                })
             } else if input || input_device.is_some() {
                 Source::Input {
                     device: input_device,
@@ -631,6 +706,8 @@ fn run(cli: Cli) -> Result<()> {
             link_offset_ms,
             seconds,
             card_headroom,
+            rate_mismatch,
+            ..
         } => mac_card::run(
             interface,
             options,
@@ -647,6 +724,7 @@ fn run(cli: Cli) -> Result<()> {
                 link_offset_ms,
                 seconds,
                 card_headroom,
+                rate_mismatch: rate_mismatch.map(RateMismatch::from),
             },
         ),
         #[cfg(not(target_os = "macos"))]
@@ -747,6 +825,53 @@ fn card_minor_version_refused(cli: &Cli) -> Option<&'static str> {
          take it: its PTP is started by its own session, which writes \
          IEEE 1588-2008 (minor version 0)",
     )
+}
+
+/// Why `card` refuses `--force-shared-rate`: the Mac's card has no graph
+/// shared with other programs (resampler-design §6.1).
+fn card_force_shared_rate_refused(cli: &Cli) -> Option<&'static str> {
+    matches!(
+        cli.command,
+        Command::Card {
+            force_shared_rate: true,
+            ..
+        }
+    )
+    .then_some("--force-shared-rate: there is no shared graph on this card")
+}
+
+/// Why `receive` or `send` refuses `--rate-mismatch` or
+/// `--force-shared-rate` as given (resampler-design §6.1).
+fn card_rate_flags_refused(cli: &Cli) -> Option<String> {
+    match &cli.command {
+        Command::Receive {
+            rate_mismatch,
+            force_shared_rate,
+            card,
+            play,
+            device,
+            ..
+        } => rate_match::flags_refused(
+            rate_mismatch.map(RateMismatch::from),
+            *force_shared_rate,
+            card.is_some(),
+            *play || device.is_some(),
+        ),
+        Command::Send {
+            rate_mismatch,
+            force_shared_rate,
+            card,
+            input,
+            input_device,
+            ..
+        } => rate_match::flags_refused(
+            rate_mismatch.map(RateMismatch::from),
+            *force_shared_rate,
+            card.is_some(),
+            *input || input_device.is_some(),
+        ),
+        _ => None,
+    }
 }
 
 /// Why the PTP flags cannot be taken together under `profile`, with
@@ -1709,7 +1834,7 @@ fn receive(
     stream_clock: bool,
     hold_delay: bool,
     sync_failure: OnSyncFailure,
-    card: Option<(String, u32)>,
+    card: Option<CardAsk>,
     card_headroom: bool,
 ) -> Result<()> {
     // The first stream (a description that offers none readable is refused
@@ -1933,10 +2058,24 @@ fn receive(
     // this loop says so: one cycle each time a cycle's worth of the
     // stream is due by the stream's clock, so programs record at the
     // network's rate and hear the samples that were sent.
-    let cycle = card.as_ref().map_or(0, |(_, ms)| ms_to_frames(*ms as f64));
+    let cycle = card
+        .as_ref()
+        .map_or(0, |ask| ms_to_frames(ask.cycle_ms as f64));
+    // Under --rate-mismatch match, what PipeWire's survey allows, and the
+    // probe of the force that follows (resampler-design §5).
+    let mut card_watch = None;
     let mut card = match &card {
-        Some((name, _)) => {
-            let card = card::start_source(name, channels, rate, cycle)?;
+        Some(ask) => {
+            let (force, said) = ask.plan(rate);
+            for line in said {
+                eprintln!("{line}");
+            }
+            let card = card::start_source(&ask.name, channels, rate, cycle, force)?;
+            card_watch = Some(rate_match::Watch::new(
+                rate,
+                force.is_some(),
+                local_now_ns(),
+            ));
             if card_headroom {
                 card.allow_headroom();
             }
@@ -2158,8 +2297,8 @@ fn receive(
             } else {
                 "silent".to_string()
             };
-            let recording = match &card {
-                Some(card) => {
+            let recording = match (&mut card, &mut card_watch) {
+                (Some(card), Some(watch)) => {
                     let graph = card.graph();
                     if graph != card_told {
                         if let Some(words) = graph.words(rate, cycle, card::Way::Record) {
@@ -2167,15 +2306,23 @@ fn receive(
                         }
                         card_told = graph;
                     }
+                    let state = rate_match::tick(
+                        watch,
+                        now,
+                        card.graph_rate(),
+                        card.not_driving(),
+                        graph.short(),
+                        || card.remake_unforced(),
+                    )?;
                     format!(
                         " | card: {} cycles with nothing new, {}{}{}",
                         card.empty(),
-                        graph.short(),
+                        state,
                         tap_words(card.tap_counts()),
                         guard_note(card.guarded(), ", ")
                     )
                 }
-                None => String::new(),
+                _ => String::new(),
             };
             let card = match &player {
                 Some(player) => {
@@ -2323,6 +2470,11 @@ fn receive(
     if !float.is_empty() {
         eprintln!("{}.", float.trim_start_matches(" | "));
     }
+    if let Some(watch) = &card_watch {
+        for line in rate_match::closing(watch) {
+            eprintln!("{line}");
+        }
+    }
     if let Some(wav) = wav {
         wav.finish()?;
     }
@@ -2345,12 +2497,28 @@ enum Source {
         delay_ms: f64,
     },
     /// What programs play to a card this sender clocks (see [`card`]).
-    Card {
-        name: String,
-        /// The length of the card's cycle asked for, in ms: a whole number
-        /// of packets as near it as fits ([`card::cycle_for`]).
-        cycle_ms: u32,
-    },
+    Card(CardAsk),
+}
+
+/// A PipeWire card asked for with `--card`, by `receive` or `send`.
+struct CardAsk {
+    name: String,
+    /// The length of the card's cycle asked for, in ms: for `send`, a
+    /// whole number of packets as near it as fits ([`card::cycle_for`]).
+    cycle_ms: u32,
+    /// `--rate-mismatch`, and `--force-shared-rate`.
+    mismatch: RateMismatch,
+    force_shared: bool,
+}
+
+impl CardAsk {
+    /// The rate to force at `rate`, if any, and what to say first
+    /// (resampler-design §5.2): the survey runs only under match.
+    fn plan(&self, rate: u32) -> (Option<u32>, Vec<String>) {
+        let judged =
+            (self.mismatch == RateMismatch::Match).then(|| rate_match::judge(self.force_shared));
+        rate_match::start_plan(self.mismatch, rate, judged)
+    }
 }
 
 /// A sound card input, read at the network's rate.
@@ -2445,6 +2613,8 @@ struct CardSource {
     rate: u32,
     cycle: u32,
     told: card::GraphRate,
+    /// The match's probe, under --rate-mismatch match.
+    watch: rate_match::Watch,
     /// The length of a cycle, in packets.
     cycle_packets: u32,
     /// Packets still to go before the next cycle starts.
@@ -2469,7 +2639,7 @@ impl PacketSource for CardSource {
 enum Feeding {
     Tone(Tone),
     Input(Box<InputSource>),
-    Card(CardSource),
+    Card(Box<CardSource>),
 }
 
 /// What `send` sends: rate, encoding, and frames in a packet.
@@ -2966,19 +3136,31 @@ fn send(
                 source,
             }))
         }
-        Source::Card { name, cycle_ms } => {
-            let (cycle_packets, cycle) = card::cycle_for(format.rate, format.frames, cycle_ms);
-            let card = card::start(&name, channels as usize, format.rate, format.frames, cycle)?;
+        Source::Card(ask) => {
+            let (cycle_packets, cycle) = card::cycle_for(format.rate, format.frames, ask.cycle_ms);
+            let (force, said) = ask.plan(format.rate);
+            for line in said {
+                eprintln!("{line}");
+            }
+            let card = card::start(
+                &ask.name,
+                channels as usize,
+                format.rate,
+                format.frames,
+                cycle,
+                force,
+            )?;
             eprintln!("Programs can play to {}", card.description);
-            Feeding::Card(CardSource {
+            Feeding::Card(Box::new(CardSource {
                 card,
+                watch: rate_match::Watch::new(format.rate, force.is_some(), local_now_ns()),
                 rate: format.rate,
                 cycle,
                 told: card::GraphRate::Unknown,
                 cycle_packets,
                 cycle_due: 0,
                 peak: 0.0,
-            })
+            }))
         }
     };
 
@@ -2997,7 +3179,7 @@ fn send(
         let source: &mut dyn PacketSource = match &mut feeding {
             Feeding::Tone(tone) => tone,
             Feeding::Input(input) => &mut input.source,
-            Feeding::Card(card) => card,
+            Feeding::Card(card) => &mut **card,
         };
         let held_before = session.held();
         let away_before = session.interface_away();
@@ -3122,11 +3304,18 @@ fn send(
                         }
                         source.told = graph;
                     }
+                    let state = rate_match::tick(
+                        &mut source.watch,
+                        local_now_ns(),
+                        source.card.graph_rate(),
+                        source.card.not_driving(),
+                        graph.short(),
+                        || source.card.remake_unforced(),
+                    )?;
                     format!(
-                        " | card: {} packets without audio in time, {} passed over, peak {level}, {}",
+                        " | card: {} packets without audio in time, {} passed over, peak {level}, {state}",
                         source.card.feed.missed(),
                         source.card.feed.skipped(),
-                        graph.short()
                     )
                 }
                 Feeding::Tone(_) => String::new(),
@@ -3905,6 +4094,106 @@ mod tests {
         let options = PtpOptions::follow(0);
         assert_eq!(ptp_config(options, false, 1).ptp_minor_version, 1);
         assert_eq!(ptp_config(options, true, 0).ptp_minor_version, 0);
+    }
+
+    #[test]
+    fn receive_and_send_take_the_rate_flags_with_a_card_only() {
+        let refused = |args: &[&str]| {
+            card_rate_flags_refused(&Cli::try_parse_from([&["paradiso"], args].concat()).unwrap())
+        };
+        let resamples = Some(
+            "this command resamples (its card runs on its own clock); --rate-mismatch is for \
+             the card commands."
+                .to_owned(),
+        );
+        assert_eq!(
+            refused(&["receive", "x", "--play", "--rate-mismatch", "match"]),
+            resamples
+        );
+        assert_eq!(
+            refused(&["receive", "x", "--device", "d", "--force-shared-rate"]),
+            resamples
+        );
+        assert_eq!(
+            refused(&["send", "--input", "--rate-mismatch", "keep"]),
+            resamples
+        );
+        assert_eq!(
+            refused(&["send", "--input-device", "d", "--force-shared-rate"]),
+            resamples
+        );
+        assert_eq!(
+            refused(&["send", "--rate-mismatch", "match"]).as_deref(),
+            Some("--rate-mismatch and --force-shared-rate are for --card.")
+        );
+        assert_eq!(
+            refused(&["receive", "x", "--card", "--force-shared-rate"]).as_deref(),
+            Some("--force-shared-rate is for --rate-mismatch match.")
+        );
+        for args in [
+            &[
+                "receive",
+                "x",
+                "--card",
+                "--rate-mismatch",
+                "match",
+                "--force-shared-rate",
+            ][..],
+            &["send", "--card", "C", "--rate-mismatch", "match"],
+            &["send", "--card", "C", "--rate-mismatch", "keep"],
+            &["receive", "x", "--play"],
+            &["send", "--input"],
+        ] {
+            assert_eq!(refused(args), None, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn card_takes_a_rate_mismatch_and_refuses_to_force_a_shared_graph() {
+        let card = |args: &[&str]| {
+            let cli = Cli::try_parse_from([&["paradiso", "card"], args].concat())?;
+            match cli.command {
+                Command::Card {
+                    rate_mismatch,
+                    force_shared_rate,
+                    ..
+                } => {
+                    Ok::<_, clap::Error>((rate_mismatch.map(RateMismatch::from), force_shared_rate))
+                }
+                _ => unreachable!(),
+            }
+        };
+        assert_eq!(card(&[]).unwrap(), (None, false));
+        assert_eq!(
+            card(&["--rate-mismatch", "match"]).unwrap(),
+            (Some(RateMismatch::Match), false)
+        );
+        assert_eq!(
+            card(&["--rate-mismatch", "keep"]).unwrap(),
+            (Some(RateMismatch::Keep), false)
+        );
+        assert!(card(&["--rate-mismatch", "resample"]).is_err());
+        let cli = Cli::try_parse_from(["paradiso", "card", "--force-shared-rate"]).unwrap();
+        assert_eq!(
+            card_force_shared_rate_refused(&cli),
+            Some("--force-shared-rate: there is no shared graph on this card")
+        );
+        let cli = Cli::try_parse_from(["paradiso", "card"]).unwrap();
+        assert_eq!(card_force_shared_rate_refused(&cli), None);
+        // The help gives the PM's words for keep.
+        let help = <Cli as clap::CommandFactory>::command()
+            .find_subcommand_mut("card")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            flat.contains(
+                "keep: the card keeps its rate. On the bridge a stream at another rate is \
+                 silent, with both rates. On the PipeWire cards PipeWire converts as today"
+            ),
+            "{help}"
+        );
     }
 
     #[test]

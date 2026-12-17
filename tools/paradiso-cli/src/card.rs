@@ -501,6 +501,18 @@ impl Card {
     pub fn graph(&self) -> GraphRate {
         GraphRate::Unknown
     }
+
+    pub fn graph_rate(&self) -> u32 {
+        0
+    }
+
+    pub fn not_driving(&self) -> (bool, bool) {
+        (false, false)
+    }
+
+    pub fn remake_unforced(&mut self) -> Result<(), String> {
+        Err(NO_CARD.into())
+    }
 }
 
 /// The recording card where there is no PipeWire: it cannot be started.
@@ -534,6 +546,18 @@ impl Source {
     pub fn graph(&self) -> GraphRate {
         GraphRate::Unknown
     }
+
+    pub fn graph_rate(&self) -> u32 {
+        0
+    }
+
+    pub fn not_driving(&self) -> (bool, bool) {
+        (false, false)
+    }
+
+    pub fn remake_unforced(&mut self) -> Result<(), String> {
+        Err(NO_CARD.into())
+    }
 }
 
 #[cfg(not(all(target_os = "linux", feature = "pipewire")))]
@@ -543,6 +567,7 @@ pub fn start(
     _rate: u32,
     _packet: u32,
     _cycle: u32,
+    _force: Option<u32>,
 ) -> Result<Card, String> {
     Err(NO_CARD.into())
 }
@@ -553,13 +578,15 @@ pub fn start_source(
     _channels: usize,
     _rate: u32,
     _cycle: u32,
+    _force: Option<u32>,
 ) -> Result<Source, String> {
     Err(NO_CARD.into())
 }
 
 #[cfg(all(target_os = "linux", feature = "pipewire"))]
 mod pw {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
     use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
     use std::sync::{mpsc, Arc};
     use std::thread::JoinHandle;
@@ -572,6 +599,7 @@ mod pw {
     use pipewire::spa;
 
     use super::{Feed, ForcedCycle, GraphRate, Tap};
+    use crate::rate_match::NotDriving;
 
     // The limit `check_channels` enforces is the bindings' own.
     const _: () = assert!(super::MAX_CARD_CHANNELS == spa::sys::SPA_AUDIO_MAX_CHANNELS as usize);
@@ -579,6 +607,14 @@ mod pw {
     /// Above any real sound card's, so this node is the one that starts
     /// the cycles of every graph it is part of.
     const PRIORITY: &str = "30000";
+
+    /// What the node's thread is asked to do.
+    #[derive(Clone, Copy)]
+    enum Ask {
+        Stop,
+        /// Make the node again without `node.force-rate`.
+        Remake,
+    }
 
     /// The node in the sound server, on its own thread. It goes away when
     /// this is dropped.
@@ -589,13 +625,21 @@ mod pw {
         graph_rate: Arc<AtomicU32>,
         rate: u32,
         cycle: u32,
-        stop: Option<pw::channel::Sender<()>>,
+        /// Cycle starts on which the node, streaming, did not drive the
+        /// graph; and whether that was reached and not yet said.
+        driving: Cell<NotDriving>,
+        not_driving_news: Cell<bool>,
+        asks: Option<pw::channel::Sender<Ask>>,
+        /// The stream the thread made (again), or why it could not.
+        made: mpsc::Receiver<Result<usize, String>>,
         thread: Option<JoinHandle<()>>,
     }
 
     impl Node {
         /// Starts one cycle of the sound server. False until the server
-        /// has made this node the one that drives.
+        /// has made this node the one that drives. A run of cycles on
+        /// which it streams and does not drive is counted
+        /// ([`Node::not_driving`]).
         fn start_cycle(&self) -> bool {
             // A cycle started while the stream is still being set up
             // crashes PipeWire's converter (seen with 1.6.12), so wait
@@ -604,12 +648,42 @@ mod pw {
                 return false;
             }
             // SAFETY: the stream lives on the node's thread, which ends
-            // only when this value is dropped. PipeWire allows a stream
-            // that drives to be triggered from another thread.
-            unsafe {
-                pw::sys::pw_stream_is_driving(self.stream)
-                    && pw::sys::pw_stream_trigger_process(self.stream) >= 0
+            // only when this value is dropped, and is made again only
+            // while this value is borrowed mutably (`remake_unforced`).
+            // PipeWire allows a stream that drives to be triggered from
+            // another thread.
+            let driving = unsafe { pw::sys::pw_stream_is_driving(self.stream) };
+            let mut counter = self.driving.get();
+            if counter.cycle(true, driving) {
+                self.not_driving_news.set(true);
             }
+            self.driving.set(counter);
+            // SAFETY: as above.
+            driving && unsafe { pw::sys::pw_stream_trigger_process(self.stream) } >= 0
+        }
+
+        /// Whether the node does not drive the graph now, and whether
+        /// that became so since this was last asked (§5.5).
+        fn not_driving(&self) -> (bool, bool) {
+            (self.driving.get().now(), self.not_driving_news.take())
+        }
+
+        /// Makes the node again without `node.force-rate`, and waits for
+        /// it (resampler-design §5.4): a short gap.
+        fn remake_unforced(&mut self) -> Result<(), String> {
+            self.streaming.store(false, Ordering::SeqCst);
+            let gone = || "the card's thread stopped".to_owned();
+            self.asks
+                .as_ref()
+                .ok_or_else(gone)?
+                .send(Ask::Remake)
+                .map_err(|_| gone())?;
+            let stream = self.made.recv().map_err(|_| gone())??;
+            self.stream = stream as *mut pw::sys::pw_stream;
+            self.driving.set(NotDriving::default());
+            // The old stream's last reading is not the new one's.
+            self.graph_rate.store(0, Ordering::Relaxed);
+            Ok(())
         }
 
         /// How the card meets the graph, as far as is known.
@@ -624,8 +698,8 @@ mod pw {
 
     impl Drop for Node {
         fn drop(&mut self) {
-            if let Some(stop) = self.stop.take() {
-                let _ = stop.send(());
+            if let Some(asks) = self.asks.take() {
+                let _ = asks.send(Ask::Stop);
             }
             if let Some(thread) = self.thread.take() {
                 let _ = thread.join();
@@ -651,6 +725,22 @@ mod pw {
         /// How the card meets PipeWire's graph, as far as is known.
         pub fn graph(&self) -> GraphRate {
             self.node.graph()
+        }
+
+        /// The graph's rate as the card last saw it (0 until it runs).
+        pub fn graph_rate(&self) -> u32 {
+            self.node.graph_rate.load(Ordering::Relaxed)
+        }
+
+        /// Whether the card does not drive PipeWire's graph now, and
+        /// whether that is news.
+        pub fn not_driving(&self) -> (bool, bool) {
+            self.node.not_driving()
+        }
+
+        /// Makes the card again without `node.force-rate`.
+        pub fn remake_unforced(&mut self) -> Result<(), String> {
+            self.node.remake_unforced()
         }
 
         /// The card's callbacks so far, and the frames PipeWire handed
@@ -723,6 +813,22 @@ mod pw {
         pub fn graph(&self) -> GraphRate {
             self.node.graph()
         }
+
+        /// The graph's rate as the card last saw it (0 until it runs).
+        pub fn graph_rate(&self) -> u32 {
+            self.node.graph_rate.load(Ordering::Relaxed)
+        }
+
+        /// Whether the card does not drive PipeWire's graph now, and
+        /// whether that is news.
+        pub fn not_driving(&self) -> (bool, bool) {
+            self.node.not_driving()
+        }
+
+        /// Makes the card again without `node.force-rate`.
+        pub fn remake_unforced(&mut self) -> Result<(), String> {
+            self.node.remake_unforced()
+        }
     }
 
     /// Which way the audio goes, and the card's end of it.
@@ -760,13 +866,15 @@ mod pw {
 
     /// Makes a card called `name` that programs can play to, with
     /// `channels` channels at `rate`. It hands over `cycle` frames each
-    /// cycle, to go out in packets of `packet` frames.
+    /// cycle, to go out in packets of `packet` frames. With `force`, the
+    /// node is made with `node.force-rate` at that rate.
     pub fn start(
         name: &str,
         channels: usize,
         rate: u32,
         packet: u32,
         cycle: u32,
+        force: Option<u32>,
     ) -> Result<Card, String> {
         super::check_channels(channels)?;
         // A second of audio: far more than the two cycles ever waiting.
@@ -778,7 +886,7 @@ mod pw {
             handed: handed.clone(),
         };
         Ok(Card {
-            node: launch(name, channels, rate, cycle, side)?,
+            node: launch(name, channels, rate, cycle, force, side)?,
             handed,
             feed: Feed::new(reader, packet, cycle),
             description: format!(
@@ -791,12 +899,14 @@ mod pw {
 
     /// Makes a card called `name` that programs can record from, with
     /// `channels` channels at `rate`, handing them `cycle` frames each
-    /// cycle.
+    /// cycle. With `force`, the node is made with `node.force-rate` at
+    /// that rate.
     pub fn start_source(
         name: &str,
         channels: usize,
         rate: u32,
         cycle: u32,
+        force: Option<u32>,
     ) -> Result<Source, String> {
         super::check_channels(channels)?;
         let (writer, reader) = ring(channels, rate as usize);
@@ -810,7 +920,7 @@ mod pw {
             headroom: headroom.clone(),
         };
         Ok(Source {
-            node: launch(name, channels, rate, cycle, side)?,
+            node: launch(name, channels, rate, cycle, force, side)?,
             description: format!(
                 "\"{name}\", a PipeWire input at {rate} Hz, {channels} channels, \
                  {} ms a cycle",
@@ -831,10 +941,11 @@ mod pw {
         channels: usize,
         rate: u32,
         cycle: u32,
+        force: Option<u32>,
         side: Side,
     ) -> Result<Node, String> {
         let (ready, started) = mpsc::channel();
-        let (stop, stopped) = pw::channel::channel::<()>();
+        let (asks, asked) = pw::channel::channel::<Ask>();
         let streaming = Arc::new(AtomicBool::new(false));
         let is_streaming = streaming.clone();
         let graph_rate = Arc::new(AtomicU32::new(0));
@@ -848,11 +959,12 @@ mod pw {
                     channels,
                     rate,
                     cycle,
+                    force,
                     side,
                     is_streaming,
                     seen_rate,
                     &ready,
-                    stopped,
+                    asked,
                 ) {
                     let _ = ready.send(Err(error.to_string()));
                 }
@@ -867,7 +979,10 @@ mod pw {
             graph_rate,
             rate,
             cycle,
-            stop: Some(stop),
+            driving: Cell::new(NotDriving::default()),
+            not_driving_news: Cell::new(false),
+            asks: Some(asks),
+            made: started,
             thread: Some(thread),
         })
     }
@@ -878,11 +993,12 @@ mod pw {
         channels: usize,
         rate: u32,
         cycle: u32,
-        mut side: Side,
+        force: Option<u32>,
+        side: Side,
         streaming: Arc<AtomicBool>,
         graph_rate: Arc<AtomicU32>,
         ready: &mpsc::Sender<Result<usize, String>>,
-        stopped: pw::channel::Receiver<()>,
+        asked: pw::channel::Receiver<Ask>,
     ) -> Result<(), pw::Error> {
         pw::init();
         let mainloop = pw::main_loop::MainLoopRc::new(None)?;
@@ -893,7 +1009,69 @@ mod pw {
             Side::Play { .. } => ("Audio/Sink", spa::utils::Direction::Input),
             Side::Record { .. } => ("Audio/Source", spa::utils::Direction::Output),
         };
-        let props = properties! {
+        // The card's end of the audio outlives each stream made, so that
+        // the node can be made again without the force (§5.4). Only the
+        // stream's process callback uses it, one stream at a time, and
+        // that callback runs on PipeWire's data thread: the `Rc` (not
+        // `Send`) is reached from there. That is sound only because this
+        // thread neither borrows the `RefCell` nor clones or drops the
+        // `Rc` while a stream is connected: the clone is made before the
+        // stream connects, and dropped with the listener after it is
+        // disconnected (see the end of `make`).
+        let side = Rc::new(RefCell::new(side));
+        let next: Rc<Cell<Option<Ask>>> = Rc::new(Cell::new(None));
+        let _asked = asked.attach(mainloop.loop_(), {
+            let mainloop = mainloop.clone();
+            let next = next.clone();
+            move |ask| {
+                next.set(Some(ask));
+                mainloop.quit();
+            }
+        });
+        let mut force = force;
+        loop {
+            make(
+                name,
+                channels,
+                rate,
+                cycle,
+                force,
+                (class, direction),
+                &core,
+                &mainloop,
+                &side,
+                &streaming,
+                &graph_rate,
+                ready,
+            )?;
+            // The stream is gone: no cycle may be started on it.
+            streaming.store(false, Ordering::SeqCst);
+            match next.take() {
+                Some(Ask::Remake) => force = None,
+                Some(Ask::Stop) | None => return Ok(()),
+            }
+        }
+    }
+
+    /// Makes the node's stream, with `node.force-rate` if `force`, says
+    /// so on `ready`, and runs the loop until asked to stop or to make it
+    /// again; the stream goes when this returns.
+    #[allow(clippy::too_many_arguments)]
+    fn make(
+        name: &str,
+        channels: usize,
+        rate: u32,
+        cycle: u32,
+        force: Option<u32>,
+        (class, direction): (&str, spa::utils::Direction),
+        core: &pw::core::CoreRc,
+        mainloop: &pw::main_loop::MainLoopRc,
+        side: &Rc<RefCell<Side>>,
+        streaming: &Arc<AtomicBool>,
+        graph_rate: &Arc<AtomicU32>,
+        ready: &mpsc::Sender<Result<usize, String>>,
+    ) -> Result<(), pw::Error> {
+        let mut props = properties! {
             *pw::keys::MEDIA_TYPE => "Audio",
             *pw::keys::MEDIA_CLASS => class,
             *pw::keys::NODE_NAME => name,
@@ -909,13 +1087,21 @@ mod pw {
             "node.force-quantum" => cycle.to_string(),
             *pw::keys::NODE_ALWAYS_PROCESS => "true",
         };
-        let stream = pw::stream::StreamBox::new(&core, "paradiso", props)?;
+        // Under --rate-mismatch match, with nothing else using the graph
+        // (resampler-design §5.1): the explicit rate, never 0, set only
+        // at creation.
+        if let Some(force) = force {
+            props.insert(crate::survey::FORCE_RATE, force.to_string());
+        }
+        let stream = pw::stream::StreamBox::new(core, "paradiso", props)?;
 
         // Runs on PipeWire's real-time thread: no locks, no memory asked for.
         let mut scratch: Vec<f32> = vec![0.0; 8192 * channels];
         let stride = 4 * channels;
         let seen_rate = graph_rate.clone();
-        let _listener = stream
+        let streaming = streaming.clone();
+        let side = side.clone();
+        let listener = stream
             .add_local_listener_with_user_data(())
             .state_changed(move |_, _, _, state| {
                 let running = matches!(state, pw::stream::StreamState::Streaming);
@@ -950,7 +1136,11 @@ mod pw {
                 let Some(data) = buffer.datas_mut().first_mut() else {
                     return;
                 };
-                match &mut side {
+                // Not held elsewhere while the stream lives (see `run`).
+                let Ok(mut side) = side.try_borrow_mut() else {
+                    return;
+                };
+                match &mut *side {
                     Side::Play {
                         writer,
                         position,
@@ -1075,6 +1265,7 @@ mod pw {
         // 20 ms, on this (not real-time) thread, and set again whenever it
         // differs from what was set.
         let raw = stream.as_raw_ptr();
+        let graph_rate = graph_rate.clone();
         let forced = RefCell::new(ForcedCycle::new(rate, cycle));
         let timer = mainloop.loop_().add_timer(move |_| {
             let Some(quantum) = forced.borrow_mut().next(graph_rate.load(Ordering::Relaxed)) else {
@@ -1090,12 +1281,24 @@ mod pw {
         });
         let tick = Duration::from_millis(20);
         let _ = timer.update_timer(Some(tick), Some(tick));
-
-        let _stop = stopped.attach(mainloop.loop_(), {
-            let mainloop = mainloop.clone();
-            move |()| mainloop.quit()
-        });
         mainloop.run();
+
+        // Taken down in this order, so that the real-time callback can
+        // never run on what is freed (its `scratch`, its `Side`):
+        // 1. disconnect: PipeWire marks the stream disconnecting, and its
+        //    data thread starts no `process` call from then on, then
+        //    deactivates and destroys the node (`stream_disconnect` in
+        //    PipeWire's stream.c, 1.6.12);
+        // 2. drop the listener: removing its hook runs PipeWire's
+        //    `hook_removed`, which clears the real-time callbacks under
+        //    the data loop's lock (`pw_loop_locked`), so after it returns
+        //    no `process` call is under way; the closures go after that
+        //    (pipewire-rs 0.10.1 `StreamListener::drop`, stream/mod.rs:939);
+        // 3. drop the stream (`pw_stream_destroy`).
+        drop(timer);
+        let _ = stream.disconnect();
+        drop(listener);
+        drop(stream);
         Ok(())
     }
 }
@@ -1423,7 +1626,7 @@ mod tests {
     #[ignore = "needs a running PipeWire, and makes a sound card in it for a second"]
     fn a_card_at_96_khz_learns_the_graphs_rate() {
         let (packets, cycle) = cycle_for(96_000, 96, 5);
-        let mut card = start("Paradiso rate check", 2, 96_000, 96, cycle).unwrap();
+        let mut card = start("Paradiso rate check", 2, 96_000, 96, cycle, None).unwrap();
         let (graph, missed, skipped, per_cycle) = run_card(&mut card, 96, packets, cycle, 96_000);
         eprintln!(
             "{graph:?}, over the last second {per_cycle:.3} frames a cycle (of {cycle}), \
@@ -1431,6 +1634,28 @@ mod tests {
             graph.words(96_000, cycle, Way::Send { packet: 96 })
         );
         assert_ne!(graph, GraphRate::Unknown, "the graph's rate never came");
+    }
+
+    /// Bench B1 (resampler-design §8 task 6), part: with nothing else
+    /// using PipeWire, a 44.1 kHz card made with the force moves the graph
+    /// to 44.1 kHz; the time it took is printed. The rest of B1 to B8 are
+    /// bench steps with `pw-top` and `pw-dump`, by hand.
+    #[cfg(all(target_os = "linux", feature = "pipewire"))]
+    #[test]
+    #[ignore = "bench only: forces the running PipeWire graph's rate; never on a shared machine"]
+    fn b1_a_forced_card_moves_an_idle_graph() {
+        use crate::rate_match::{judge, MATCH_PROBE_NS};
+        let name = "Paradiso match check";
+        assert_eq!(judge(false), Ok(Ok(Vec::new())), "PipeWire is not idle");
+        let (packets, cycle) = cycle_for(44_100, 48, 5);
+        let mut card = start(name, 2, 44_100, 48, cycle, Some(44_100)).unwrap();
+        let started = std::time::Instant::now();
+        run_card(&mut card, 48, packets, cycle, 44_100);
+        let graph = card.graph_rate();
+        eprintln!("graph at {graph} Hz after {:?}", started.elapsed());
+        // run_card runs 3 s, past the probe's time.
+        assert!(started.elapsed().as_nanos() as i64 > MATCH_PROBE_NS);
+        assert_eq!(graph, 44_100);
     }
 
     /// A card at 44.1 kHz, a rate this machine's graph is not allowed:
@@ -1441,7 +1666,7 @@ mod tests {
     #[ignore = "needs a running PipeWire, and makes a sound card in it for a few seconds"]
     fn a_card_at_44_1_khz_in_another_graph_loses_what_its_plan_says() {
         let (packets, cycle) = cycle_for(44_100, 48, 5);
-        let mut card = start("Paradiso rate check 44.1", 2, 44_100, 48, cycle).unwrap();
+        let mut card = start("Paradiso rate check 44.1", 2, 44_100, 48, cycle, None).unwrap();
         let (graph, missed, skipped, per_cycle) = run_card(&mut card, 48, packets, cycle, 44_100);
         let planned = graph.drift(44_100, cycle) / 48.0;
         // The loss measured apart from the test's pacing: the frames
@@ -1490,7 +1715,7 @@ mod tests {
         };
         let (_, cycle) = cycle_for(rate, packet, 5);
         let name = format!("Paradiso record check {rate}");
-        let mut source = start_source(&name, 2, rate, cycle).unwrap();
+        let mut source = start_source(&name, 2, rate, cycle, None).unwrap();
         let file = std::env::temp_dir().join(format!(
             "paradiso-record-check-{}-{rate}.wav",
             std::process::id()

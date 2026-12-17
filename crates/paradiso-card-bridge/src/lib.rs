@@ -114,6 +114,8 @@
 
 #![warn(missing_docs)]
 
+#[cfg(test)]
+mod alloc_count;
 mod bridge;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fake;
@@ -131,12 +133,14 @@ mod rules;
 mod state;
 
 pub use bridge::{Bridge, Owned};
-pub use host::{CardError, CardHost, OwnError};
+pub use host::{CardError, CardHost, CardNews, OwnError};
 #[cfg(target_os = "macos")]
 pub use mac::MacCard;
 pub use main_thread::Told;
 pub use rt::Capacity;
-pub use rules::{CardClock, CardFormat, SettleWhy, Silence, Stopped, CARD_RATE};
+pub use rules::{
+    CardClock, CardFormat, MatchRefusal, RateMismatch, SettleWhy, Silence, Stopped, CARD_RATE,
+};
 pub use state::{
     BridgeConfig, BridgeError, BridgeState, BridgeThread, ClockPolicy, ClockState, Event, FeedId,
     FeedSpec, FeedState, SendId, SendSpec, SendState, Waiting,
