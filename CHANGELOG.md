@@ -136,11 +136,12 @@ it does not. See "Fixed: the 44.1 kHz top octave" below.
   is new; it is made again until it is final, so late audio filling a gap
   is always used. Output is bit for bit what halving every block afresh
   gives (tested with packets lost and coming back out of order). The cost
-  measured (release, 64 channels, one core, time per block over the
-  block's period), 768 to 44.1 kHz: median 10 to 14%, p99 15 to 21% at
-  32-frame blocks; 9 to 13% and 12 to 21% at 1,024; 192 to 48 kHz: 4 to
-  6% and 6 to 9% at any block. The kernel alone at those rates took 3 to
-  5%.
+  measured (release, 64 channels, one core of an AMD Ryzen AI 5 340, 3.4
+  and 4.9 GHz cores, time per block over the block's period), 768 to
+  44.1 kHz: median 9 to 12%, p99 14 to 15% at 32-frame blocks; 8 to 11%
+  and 11 to 14% at 1,024; 192 to 48 kHz: 3 to 5% and 4 to 6% at 32, 256
+  and 1,024. On a busier machine p99 reached 21% (768 to 44.1 kHz, 32
+  frames). The kernel alone at those rates took 3 to 5%.
 - New, `paradiso`: `FrameSource::newest` (one past the newest frame a
   source holds, by default `None`) and `FrameSource::read_marks` (the
   marks of `read_frames_marked` without the audio, by default every

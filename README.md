@@ -156,9 +156,10 @@ Since 0.1.0-beta.2 (unreleased; see [CHANGELOG.md](CHANGELOG.md)):
   card grows by as much; and it costs more arithmetic, kept down because
   halved audio is kept from one block to the next where final (late audio
   filling a gap is always used): measured, 64 channels on
-  one core, a 192 kHz stream on a 48 kHz card takes 4 to 6% of the block's
+  one core, a 192 kHz stream on a 48 kHz card takes 3 to 5% of the block's
   time (the kernel alone took 3 to 5%), a 768 kHz capture card for a
-  44.1 kHz stream 10 to 14% (p99 15 to 21% at 32-frame blocks). Streams
+  44.1 kHz stream 8 to 12% (p99 14 to 15% at 32-frame blocks, 21% on a
+  busier machine). Streams
   at the card's rate, and a 44.1 kHz stream on a 48 kHz card, play exactly
   what they did.
 - Fixed, real-time: a playout set aside 16,384 frames of source, which a
