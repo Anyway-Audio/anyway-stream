@@ -3,7 +3,7 @@
   SPDX-License-Identifier: AGPL-3.0-or-later
   Copyright (C) 2026 Chase Fiore
 
-  Paradiso Windows sound card, STAGE 1: builds with the EWDK; not yet loaded.
+  Anyway Card for Windows, STAGE 1: builds with the EWDK; not yet loaded.
 
   The KMDF/ACX driver project, built with the EWDK's msbuild (build.cmd).
   x64 only. Signing is off here: README.md has the test-signing steps.
@@ -24,7 +24,7 @@
 
   <PropertyGroup Label="Globals">
     <ProjectGuid>{917AC40E-55A7-4759-B828-AA1FD0843148}</ProjectGuid>
-    <RootNamespace>ParadisoCard</RootNamespace>
+    <RootNamespace>AnywayCard</RootNamespace>
     <Configuration Condition="'$(Configuration)' == ''">Release</Configuration>
     <Platform Condition="'$(Platform)' == ''">x64</Platform>
     <!-- ACX 1.1: Windows 10 version 2004 and later, KMDF 1.31 (ACX version page). -->
@@ -55,7 +55,7 @@
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
 
   <PropertyGroup>
-    <TargetName>ParadisoCard</TargetName>
+    <TargetName>AnywayCard</TargetName>
   </PropertyGroup>
 
   <ItemDefinitionGroup>
@@ -78,14 +78,14 @@
     <ClCompile Include="src\tone.c" />
   </ItemGroup>
   <ItemGroup>
-    <ClInclude Include="src\paradiso.h" />
+    <ClInclude Include="src\anyway.h" />
   </ItemGroup>
   <ItemGroup>
-    <Inf Include="ParadisoCard.inf" />
+    <Inf Include="AnywayCard.inf" />
   </ItemGroup>
   <!-- The WDK's packaging step (WindowsDriver.common.targets, GetPackageFiles)
        adds only the stamped INF by itself; the driver binary has to be listed,
-       or its Inf2Cat step fails with 22.9.1 (ParadisoCard.sys missing). -->
+       or its Inf2Cat step fails with 22.9.1 (AnywayCard.sys missing). -->
   <ItemGroup>
     <FilesToPackage Include="$(TargetPath)" />
   </ItemGroup>

@@ -80,7 +80,7 @@ jobs:
       - name: Tests, with the PipeWire card
         run: cargo test --workspace --features anyway-cli/pipewire
         env:
-          PARADISO_TEST_INTERFACE: 127.0.0.1
+          ANYWAY_STREAM_TEST_INTERFACE: 127.0.0.1
       # A sleep of the machine faked in anyway-stream's record of sleeps: a
       # stream received on loopback through it, and the feed that plays it
       # allocating nothing meanwhile.
@@ -99,7 +99,7 @@ jobs:
           cargo test -p anyway-stream --features test-hooks --test send_two_legs
           cargo test -p anyway-card-bridge --features test-hooks --test rt_no_alloc
         env:
-          PARADISO_TEST_INTERFACE: 127.0.0.1
+          ANYWAY_STREAM_TEST_INTERFACE: 127.0.0.1
       # Every one of the 2^32 binary32 patterns through the F32 wire rules
       # (anyway-stream-proto's pcm), in release: about 11 s.
       - name: F32 wire rules, every pattern
@@ -111,12 +111,12 @@ jobs:
         run: cargo test -p anyway-stream --release --lib -- --ignored playout::response::every_
       # Two processes serving and following PTP on loopback only (high
       # ports, a group of their own, multicast time to live 0), about 35 s.
-      # With PARADISO_PTP_TESTS=1 they fail, not skip, if loopback
+      # With ANYWAY_STREAM_PTP_TESTS=1 they fail, not skip, if loopback
       # multicast does not work here.
       # Then multicast DNS drivers the same way (anyway-dns's driver, and
       # RavennaBrowser on it), about 20 s: loopback only, 239.255.83.x and
       # ports 47300 and up, never 224.0.0.251 or 5353, time to live 0. With
-      # PARADISO_MDNS_TESTS=1 they fail, not skip.
+      # ANYWAY_STREAM_MDNS_TESTS=1 they fail, not skip.
       # Then anyway-bench's two roles in one process on loopback, PTP
       # through the same hook, one test at a time (each is timed to the
       # millisecond), about 110 s.
@@ -124,11 +124,11 @@ jobs:
       # (unicast to 127.0.0.1, a host clock run 200 ppm fast), about 125 s.
       - name: PTP between two processes, on loopback
         env:
-          PARADISO_PTP_TESTS: "1"
-          PARADISO_MDNS_TESTS: "1"
+          ANYWAY_STREAM_PTP_TESTS: "1"
+          ANYWAY_STREAM_MDNS_TESTS: "1"
           # The container may schedule in real time (see `container`):
           # the bench's tests fail if a sending thread is refused it.
-          PARADISO_EXPECT_REALTIME: "1"
+          ANYWAY_STREAM_EXPECT_REALTIME: "1"
         run: |
           cargo test -p anyway-stream --features test-hooks --lib a_test_clock_refuses_an_interface_other_than_loopback
           cargo test -p anyway-stream --features test-hooks --lib a_packet_dropped_for_a_test_is_counted_as_sent_and_never_arrives
@@ -196,7 +196,7 @@ jobs:
       # fail here and the list above needs them too.
       - name: Tests
         env:
-          PARADISO_TEST_INTERFACE: 127.0.0.1
+          ANYWAY_STREAM_TEST_INTERFACE: 127.0.0.1
         run: >
           cargo test --workspace --no-fail-fast --
           --skip a_tone_sent_is_received
@@ -220,7 +220,7 @@ jobs:
         if: ${{ !cancelled() }}
         continue-on-error: false
         env:
-          PARADISO_MDNS_TESTS: "1"
+          ANYWAY_STREAM_MDNS_TESTS: "1"
         run: >
           cargo test -p anyway-dns --features test-hooks --test driver_loopback --
           --include-ignored --nocapture
@@ -334,7 +334,7 @@ jobs:
         if: ${{ !cancelled() }}
         timeout-minutes: 30
         env:
-          PARADISO_TEST_INTERFACE: 127.0.0.1
+          ANYWAY_STREAM_TEST_INTERFACE: 127.0.0.1
         run: >
           cargo test --workspace --no-fail-fast --
           --skip worst_case_memory_at_large_configurations
@@ -350,7 +350,7 @@ jobs:
         if: ${{ !cancelled() }}
         timeout-minutes: 15
         env:
-          PARADISO_TEST_INTERFACE: 127.0.0.1
+          ANYWAY_STREAM_TEST_INTERFACE: 127.0.0.1
         run: |
           cargo test -p anyway-stream-audio --features test-hooks --test restart --test no_alloc
           cargo test -p anyway-stream --features test-hooks --test interface_away
@@ -360,7 +360,7 @@ jobs:
       # live 0; on Windows the sockets are bound to 127.0.0.1), multicast
       # DNS drivers on loopback (239.255.83.x, ports 47300 and up, never
       # 224.0.0.251 or 5353), and anyway-bench's two roles in one
-      # process. Without PARADISO_EXPECT_REALTIME: whether MMCSS is
+      # process. Without ANYWAY_STREAM_EXPECT_REALTIME: whether MMCSS is
       # granted on the runner is printed above, not required.
       # About 3 min of tests there (ptp_master 35 s, the bench's loopback
       # 107 s).
@@ -368,8 +368,8 @@ jobs:
         if: ${{ !cancelled() }}
         timeout-minutes: 20
         env:
-          PARADISO_PTP_TESTS: "1"
-          PARADISO_MDNS_TESTS: "1"
+          ANYWAY_STREAM_PTP_TESTS: "1"
+          ANYWAY_STREAM_MDNS_TESTS: "1"
         run: |
           cargo test -p anyway-stream --features test-hooks --lib a_test_clock_refuses_an_interface_other_than_loopback
           cargo test -p anyway-stream --features test-hooks --lib a_packet_dropped_for_a_test_is_counted_as_sent_and_never_arrives

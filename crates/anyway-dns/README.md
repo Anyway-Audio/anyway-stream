@@ -161,7 +161,7 @@ reports such a device (RFC 6763 §6 requires a TXT record; not checked
 against real devices).
 
 In the `anyway-stream` workspace, the plain test
-`a_sent_stream_is_found_and_lost` (with `PARADISO_TEST_INTERFACE` set to
+`a_sent_stream_is_found_and_lost` (with `ANYWAY_STREAM_TEST_INTERFACE` set to
 127.0.0.1) starts a production driver on port 5353 on loopback, as the
 browser it replaced did; it is now bound to the group.
 

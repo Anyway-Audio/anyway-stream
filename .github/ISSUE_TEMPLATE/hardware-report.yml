@@ -14,7 +14,7 @@ body:
         host names, stream names and PTP clock identities: replace what you
         do not want public (for example with 192.0.2.x and
         `xx-xx-xx-FF-FE-xx-xx-xx`), the same way each time. The bench tool's
-        report file (`paradiso-bench-report.txt`) holds them too.
+        report file (`anyway-bench-report.txt`) holds them too.
   - type: input
     id: version
     attributes:

@@ -835,7 +835,7 @@ impl Session {
                 match stream::open_send(
                     self.config.interface,
                     &ptp,
-                    &format!("paradiso-bench B {id}"),
+                    &format!("anyway-bench B {id}"),
                     group,
                     channels,
                     seed,

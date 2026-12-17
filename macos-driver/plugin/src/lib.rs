@@ -63,7 +63,7 @@ fn driver_ref() -> *mut c_void {
 
 /// The factory named in Info.plist.
 #[no_mangle]
-pub unsafe extern "C" fn ParadisoCard_Create(
+pub unsafe extern "C" fn AnywayCard_Create(
     _alloc: *const c_void,
     type_uuid: *const c_void,
 ) -> *mut c_void {

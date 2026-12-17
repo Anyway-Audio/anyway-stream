@@ -534,8 +534,8 @@ For a contributor, testing: the tests that send real multicast
 the first network interface with an address, and so sent announcements and
 audio to 239.69.250.x on a real network. They now use the loopback
 interface, after checking that multicast works there (else they print
-`skipped: set PARADISO_TEST_INTERFACE` and return), or the interface whose
-IPv4 address is in `PARADISO_TEST_INTERFACE`; see
+`skipped: set ANYWAY_STREAM_TEST_INTERFACE` and return), or the interface whose
+IPv4 address is in `ANYWAY_STREAM_TEST_INTERFACE`; see
 `docs/hardware-testing.md`. `a_stream_is_withdrawn_once_however_it_ends`
 no longer depends on its first packet being sent on time (see the commit).
 
@@ -603,7 +603,7 @@ For a user of the library, PTP (serving when alone):
   one sent to the group is answered to the group, as before.
 - Tests: `tests/ptp_master.rs` runs a serving and a following process on
   loopback (built with the `test-hooks` feature, which is for this
-  crate's tests only; ignored; `PARADISO_PTP_TESTS=1 cargo test -p
+  crate's tests only; ignored; `ANYWAY_STREAM_PTP_TESTS=1 cargo test -p
   paradiso --features test-hooks --test ptp_master -- --ignored`): lock,
   offset, takeover without a step, and one yield to a better clock. CI's
   Linux job runs them.
@@ -966,7 +966,7 @@ target/release/anyway devices                        # sound card inputs and out
 target/release/anyway receive "name" --play          # play a stream on the default output
 target/release/anyway send --input                   # send the default input
 target/release/anyway send --grandmaster             # also serve the PTP clock if nothing better does
-target/release/anyway card --send "Anyway Stream Mac@1-2" --receive "name@3-4"   # streams on the Mac sound card (macOS)
+target/release/anyway card --send "Anyway Mac@1-2" --receive "name@3-4"   # streams on the Mac sound card (macOS)
 ```
 
 On a network that keeps multicast down, streams can be found without it:
@@ -1340,7 +1340,7 @@ Arrival times come from the kernel, on macOS and on Linux. Departure times are s
 now the larger share of the clock's noise.
 
 On macOS, `anyway card` puts streams on a sound card every program
-sees, "Anyway Stream" (a Core Audio plug-in in `macos-driver/`, installed
+sees, "Anyway Card" (a Core Audio plug-in in `macos-driver/`, installed
 separately): each receive on a range of the card's inputs, each send from
 a range of its outputs, named from the command line or a TOML file, with
 the card following the network's PTP clock so nothing is resampled. On a
@@ -1432,7 +1432,7 @@ only, so only 48 kHz L24 1 ms has been tried against hardware.
 | 44.1, 48, 96 kHz, L16 or L24, 125, 250, 333 µs, 1 ms, 4 ms | loopback, bit for bit | loopback, bit for bit |
 | 88.2, 176.4, 192 kHz, the same packet times | loopback, bit for bit | loopback, bit for bit (4 ms only where one channel fits 1,440 bytes) |
 | L20 (RFC 3190, not AES67), the same rates and packet times | loopback, bit for bit (20-bit values); a packet whose odd sample count leaves the last byte half used is unit-tested only (Anyway Stream never sends one) | loopback, bit for bit; `--payload-type` 120 by default |
-| F32, Anyway Stream's 32-bit float (`x.paradiso-F32`): Anyway Stream to Anyway Stream only | loopback, bit for bit at 48, 96 and 192 kHz, 125 µs and 1 ms | loopback, bit for bit; payload type 122 by default |
+| F32, Anyway Stream's 32-bit float (`x.anyway-F32`): Anyway Stream to Anyway Stream only | loopback, bit for bit at 48, 96 and 192 kHz, 125 µs and 1 ms | loopback, bit for bit; payload type 122 by default |
 | AM824 (SMPTE ST 2110-31, AES3), 44.1, 48, 96 kHz, 1 ms or 125 µs, whole AES3 signals | loopback, bit for bit (24-bit values) once each signal plays; muted while its channel status says it is not PCM (see below) | loopback; payload type 121 by default; other rates, packet times and odd channel counts refused |
 | 125 µs, more than 8 channels (ST 2110-30 levels C, CX) | taken up to 1,440 bytes of audio a packet; tested at 9, 32 and 64 channels at 48 kHz and 9, 16 and 32 at 96 kHz | the same; pacing measured by hand (an ignored test): lateness about 39 µs on average, up to 0.2 to 1.8 ms without real-time priority |
 | 352.8, 384 kHz | taken, untested | refused |
@@ -1448,7 +1448,7 @@ rates (3 at 96 kHz, 1 at 192 kHz). L20 packs two samples in 5 bytes
 
 L20 and F32 are not AES67 encodings. AES67 and ST 2110-30 receivers may
 refuse an L20 stream. **F32 is Anyway Stream's own and is not AES67**: its
-name, `x.paradiso-F32`, is in the RFC 6838 `x.` tree, whose names cannot
+name, `x.anyway-F32` (`x.paradiso-F32` before the rename, still read), is in the RFC 6838 `x.` tree, whose names cannot
 be registered (RFC 6838 section 3.4), so other makers' gear will refuse it; send L24 to them.
 `anyway send` and `receive` say so when used with either, and
 `discover` labels them `[F32 (Anyway Stream only)]` and `[L20 (not AES67)]`.

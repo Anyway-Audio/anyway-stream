@@ -2658,7 +2658,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_sleep_during_the_wait_for_a_packet_keeps_that_packet_and_moves_the_time_on() {
-        let interface = std::env::var("PARADISO_TEST_INTERFACE")
+        let interface = crate::env_alias::var("ANYWAY_STREAM_TEST_INTERFACE")
             .ok()
             .and_then(|text| text.parse().ok())
             .unwrap_or(Ipv4Addr::LOCALHOST);
@@ -2894,7 +2894,7 @@ pub(crate) mod tests {
     /// about to leave. The packet is held, not sent from before the sleep.
     #[test]
     fn a_sleep_being_recorded_as_a_packet_leaves_holds_it() {
-        let interface = std::env::var("PARADISO_TEST_INTERFACE")
+        let interface = crate::env_alias::var("ANYWAY_STREAM_TEST_INTERFACE")
             .ok()
             .and_then(|text| text.parse().ok())
             .unwrap_or(Ipv4Addr::LOCALHOST);
@@ -3487,16 +3487,16 @@ pub(crate) mod tests {
     #[test]
     fn streams_from_one_machine_get_different_addresses() {
         let here = Ipv4Addr::new(192, 0, 2, 130);
-        let a = default_group(here, "Paradiso test");
+        let a = default_group(here, "Anyway test");
         let b = default_group(here, "Example input loop");
         assert_ne!(a, b);
         assert_eq!(a.octets()[..2], [239, 69]);
         // The same every run, so a subscription survives a restart.
-        assert_eq!(a, default_group(here, "Paradiso test"));
+        assert_eq!(a, default_group(here, "Anyway test"));
         // And different on another machine sending the same name.
         assert_ne!(
             a,
-            default_group(Ipv4Addr::new(192, 0, 2, 131), "Paradiso test")
+            default_group(Ipv4Addr::new(192, 0, 2, 131), "Anyway test")
         );
     }
 
@@ -3505,21 +3505,18 @@ pub(crate) mod tests {
         // Found with Dante Controller: each run of one stream was listed as
         // another stream, because its session id was the time it started.
         let here = Ipv4Addr::new(192, 0, 2, 130);
-        let id = session_id(here, "Paradiso test");
-        assert_eq!(id, session_id(here, "Paradiso test"));
-        assert_ne!(id, session_id(here, "Paradiso loop"));
-        assert_ne!(
-            id,
-            session_id(Ipv4Addr::new(192, 0, 2, 131), "Paradiso test")
-        );
+        let id = session_id(here, "Anyway test");
+        assert_eq!(id, session_id(here, "Anyway test"));
+        assert_ne!(id, session_id(here, "Anyway loop"));
+        assert_ne!(id, session_id(Ipv4Addr::new(192, 0, 2, 131), "Anyway test"));
         // A number any SDP reader takes: not zero, and within 32 bits.
         assert!(id != 0 && id <= u32::MAX as u64);
     }
 
     #[test]
     fn a_config_starts_from_what_existing_callers_got() {
-        let config = SendConfig::new("Paradiso test", 2);
-        assert_eq!(config.name, "Paradiso test");
+        let config = SendConfig::new("Anyway test", 2);
+        assert_eq!(config.name, "Anyway test");
         assert_eq!(config.channels, 2);
         // The group and the session id settled by the address and name,
         // the AES67 port, PTP domain 0.

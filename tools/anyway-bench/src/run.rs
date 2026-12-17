@@ -577,7 +577,7 @@ impl Runner<'_> {
         let prepared = match stream::open_send(
             self.config.interface,
             ptp,
-            &format!("paradiso-bench A {id}"),
+            &format!("anyway-bench A {id}"),
             group,
             stream.channels,
             seed,

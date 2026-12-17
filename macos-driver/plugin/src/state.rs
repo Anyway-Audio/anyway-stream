@@ -236,7 +236,7 @@ pub fn request_channels(text: &str) -> Result<(), Refused> {
     // Not from inside the property call: Core Audio may perform the change
     // on the calling thread, and the property call holds its locks.
     let asked = std::thread::Builder::new()
-        .name("paradiso-card-config".into())
+        .name("anyway-card-config".into())
         .spawn(move || {
             let host = host as Host;
             // SAFETY: the host interface Core Audio gave at Initialize lives as long as the plug-in.

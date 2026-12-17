@@ -96,11 +96,15 @@ fn process_name(pid: u32) -> Option<String> {
 }
 
 /// The words for a card another program (`pid`, named `name` if known)
-/// owns; the Cielo engine is stopped with the Anyway Stream service.
+/// owns; Anyway Route (called Cielo before the rename; a copy built before
+/// it still reports itself as `cielo`) is stopped with the Anyway Stream
+/// service.
 fn owned_words(pid: u32, name: Option<&str>) -> String {
     let busy = AttachError::Busy { pid }.to_string();
     match name {
-        Some("cielo") => format!("{busy} It is the Cielo engine: stop the Paradiso service first."),
+        Some("cielo" | "anyway-route") => {
+            format!("{busy} It is the Anyway Route engine: stop the Anyway Stream service first.")
+        }
         _ => busy,
     }
 }
@@ -108,7 +112,7 @@ fn owned_words(pid: u32, name: Option<&str>) -> String {
 /// What to say when the plug-in is not installed: someone who got the
 /// command from `cargo install` has no checkout, so the words say where
 /// the plug-in comes from and the commands that install it.
-const NOT_INSTALLED: &str = "The Paradiso sound card is not installed. `cargo install` does not \
+const NOT_INSTALLED: &str = "The Anyway Card is not installed. `cargo install` does not \
      provide it: in a clone of https://github.com/Anyway-Audio/anyway-stream run \
      macos-driver/build.sh, then sudo macos-driver/install.sh (it restarts Core Audio); see \
      macos-driver/docs/sound-card.md.";
@@ -119,7 +123,7 @@ fn bridge_words(error: BridgeError) -> String {
         BridgeError::NotInstalled => NOT_INSTALLED.to_string(),
         BridgeError::Owned { pid: Some(pid), .. } => owned_words(pid, process_name(pid).as_deref()),
         BridgeError::Owned { pid: None, .. } => {
-            "Another program is using the Paradiso sound card.".to_string()
+            "Another program is using the Anyway Card.".to_string()
         }
         BridgeError::Card(text)
         | BridgeError::Ptp(text)
@@ -200,7 +204,7 @@ pub fn run(
         owned.set_channels(want.0, want.1).map_err(bridge_words)?;
     }
     let (inputs, outputs) = owned.channels();
-    eprintln!("Owning the Paradiso sound card: {inputs} in, {outputs} out.");
+    eprintln!("Owning the Anyway Card: {inputs} in, {outputs} out.");
     if let Err(error) = owned
         .clear_names()
         .and_then(|()| owned.set_names(&mapping.input_names(), &mapping.output_names()))
@@ -604,7 +608,7 @@ mod tests {
         assert!(bridge_words(BridgeError::NoMaster).starts_with("no PTP master on this network;"));
         // Not installed: the words name the repository and both commands.
         let words = bridge_words(BridgeError::NotInstalled);
-        assert!(words.starts_with("The Paradiso sound card is not installed."));
+        assert!(words.starts_with("The Anyway Card is not installed."));
         for needed in [
             "cargo install",
             "macos-driver/build.sh",
@@ -615,11 +619,11 @@ mod tests {
     }
 
     #[test]
-    fn a_card_owned_by_the_cielo_engine_says_to_stop_the_paradiso_service() {
+    fn a_card_owned_by_anyway_route_says_to_stop_the_anyway_service() {
         let other = owned_words(4242, Some("Logic Pro X"));
         assert_eq!(
             other,
-            "Another program (process 4242) is using the Paradiso sound card."
+            "Another program (process 4242) is using the Anyway Card."
         );
         assert_eq!(owned_words(4242, None), other);
         // A card taken (also during a resize before start: the bridge gives
@@ -628,18 +632,20 @@ mod tests {
         let me = std::process::id();
         assert_eq!(
             bridge_words(BridgeError::owned(Some(me))),
-            format!("Another program (process {me}) is using the Paradiso sound card.")
+            format!("Another program (process {me}) is using the Anyway Card.")
         );
         // A card that cannot name the process: none named.
         assert_eq!(
             bridge_words(BridgeError::owned(None)),
-            "Another program is using the Paradiso sound card."
+            "Another program is using the Anyway Card."
         );
-        let cielo = owned_words(4242, Some("cielo"));
-        assert!(cielo.starts_with(&other), "{cielo}");
-        assert!(
-            cielo.ends_with("stop the Paradiso service first."),
-            "{cielo}"
-        );
+        for owner in ["cielo", "anyway-route"] {
+            let route = owned_words(4242, Some(owner));
+            assert!(route.starts_with(&other), "{route}");
+            assert!(
+                route.ends_with("stop the Anyway Stream service first."),
+                "{route}"
+            );
+        }
     }
 }

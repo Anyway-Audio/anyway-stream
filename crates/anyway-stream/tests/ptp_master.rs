@@ -6,26 +6,29 @@
 //! again as the serving child (`serving_child`).
 //!
 //! Built only with the `test-hooks` feature, ignored by default, and each
-//! test does nothing unless `PARADISO_PTP_TESTS=1`:
+//! test does nothing unless `ANYWAY_STREAM_PTP_TESTS=1`:
 //!
-//! `PARADISO_PTP_TESTS=1 cargo test -p anyway-stream --features test-hooks --test ptp_master -- --ignored --nocapture`
+//! `ANYWAY_STREAM_PTP_TESTS=1 cargo test -p anyway-stream --features test-hooks --test ptp_master -- --ignored --nocapture`
 //!
-//! With `PARADISO_PTP_TESTS=1` a test fails, never skips, if the two
+//! With `ANYWAY_STREAM_PTP_TESTS=1` a test fails, never skips, if the two
 //! processes cannot hear each other (no loopback multicast, say).
 //!
 //! By default they run on loopback (127.0.0.1), on high ports and a
 //! multicast group of their own with a time to live of 0, so nothing
 //! leaves this machine and no privilege is needed. Never on a real network
 //! by default: a clock serving there disturbs every PTP device on it.
-//! - `PARADISO_PTP_TEST_INTERFACE=<address>` runs them on another
-//!   interface, refused unless `PARADISO_PTP_TEST_ALLOW_NETWORK=1` too.
-//! - `PARADISO_PTP_TEST_PTP_PORTS=1` uses PTP's own group and ports (319
+//! - `ANYWAY_STREAM_PTP_TEST_INTERFACE=<address>` runs them on another
+//!   interface, refused unless `ANYWAY_STREAM_PTP_TEST_ALLOW_NETWORK=1` too.
+//! - `ANYWAY_STREAM_PTP_TEST_PTP_PORTS=1` uses PTP's own group and ports (319
 //!   and 320), which need privilege (on Linux, `cap_net_bind_service` on
 //!   this test binary).
 //!
 //! Each process reports its clock against the system's monotonic clock
 //! (on Linux the local clock's origin is per process), so the two can be
 //! compared at one instant.
+
+#[path = "../../../testsupport/env_alias.rs"]
+mod env_alias;
 
 use std::io::{BufRead, BufReader};
 use std::net::{Ipv4Addr, SocketAddrV4};
@@ -39,35 +42,35 @@ use anyway_stream::ordinary_clock::{PtpEvent, Role};
 use anyway_stream::proto::ptp::ClockIdentity;
 use anyway_stream::ptp_service::{PtpConfig, PtpProfile, PtpService, TestNetwork};
 
-const CHILD: &str = "PARADISO_PTP_CHILD";
+const CHILD: &str = "ANYWAY_STREAM_PTP_CHILD";
 /// Better (lower) than any identity the parent takes.
 const SERVER: u8 = 0x10;
 const FOLLOWER: u8 = 0xe0;
 const SECOND: i64 = 1_000_000_000;
 
 fn enabled() -> bool {
-    let on = std::env::var("PARADISO_PTP_TESTS").is_ok_and(|v| v == "1");
+    let on = env_alias::var("ANYWAY_STREAM_PTP_TESTS").is_ok_and(|v| v == "1");
     if !on {
-        eprintln!("skipped: set PARADISO_PTP_TESTS=1 to run");
+        eprintln!("skipped: set ANYWAY_STREAM_PTP_TESTS=1 to run");
     }
     on
 }
 
 /// The interface and network the tests run on, with ports from `base`.
 fn setup(base: u16) -> (Ipv4Addr, TestNetwork) {
-    let interface: Ipv4Addr = std::env::var("PARADISO_PTP_TEST_INTERFACE")
+    let interface: Ipv4Addr = env_alias::var("ANYWAY_STREAM_PTP_TEST_INTERFACE")
         .map(|text| {
             text.parse()
-                .expect("PARADISO_PTP_TEST_INTERFACE is an address")
+                .expect("ANYWAY_STREAM_PTP_TEST_INTERFACE is an address")
         })
         .unwrap_or(Ipv4Addr::LOCALHOST);
-    let allowed = std::env::var("PARADISO_PTP_TEST_ALLOW_NETWORK").is_ok_and(|v| v == "1");
+    let allowed = env_alias::var("ANYWAY_STREAM_PTP_TEST_ALLOW_NETWORK").is_ok_and(|v| v == "1");
     assert!(
         interface.is_loopback() || allowed,
         "refusing to serve PTP on {interface}, which is not loopback; \
-         set PARADISO_PTP_TEST_ALLOW_NETWORK=1 to allow it"
+         set ANYWAY_STREAM_PTP_TEST_ALLOW_NETWORK=1 to allow it"
     );
-    let ptp_ports = std::env::var("PARADISO_PTP_TEST_PTP_PORTS").is_ok_and(|v| v == "1");
+    let ptp_ports = env_alias::var("ANYWAY_STREAM_PTP_TEST_PTP_PORTS").is_ok_and(|v| v == "1");
     let (group, event_port, general_port) = if ptp_ports {
         (Ipv4Addr::new(224, 0, 1, 129), 319, 320)
     } else {
@@ -283,7 +286,7 @@ fn offsets(service: &PtpService, server: &Server, delta: i64, seconds: u64) -> (
 }
 
 #[test]
-#[ignore = "two processes serving PTP on loopback; set PARADISO_PTP_TESTS=1 and pass --ignored"]
+#[ignore = "two processes serving PTP on loopback; set ANYWAY_STREAM_PTP_TESTS=1 and pass --ignored"]
 fn a_follower_locks_to_a_served_clock_within_10_s() {
     if !enabled() {
         return;
@@ -305,7 +308,7 @@ fn a_follower_locks_to_a_served_clock_within_10_s() {
 }
 
 #[test]
-#[ignore = "two processes serving PTP on loopback; set PARADISO_PTP_TESTS=1 and pass --ignored"]
+#[ignore = "two processes serving PTP on loopback; set ANYWAY_STREAM_PTP_TESTS=1 and pass --ignored"]
 fn follower_offset_is_under_500_us() {
     if !enabled() {
         return;
@@ -354,7 +357,7 @@ fn follower_offset_is_under_500_us() {
 }
 
 #[test]
-#[ignore = "two processes serving PTP on loopback; set PARADISO_PTP_TESTS=1 and pass --ignored"]
+#[ignore = "two processes serving PTP on loopback; set ANYWAY_STREAM_PTP_TESTS=1 and pass --ignored"]
 fn killing_the_server_makes_the_follower_serve_without_a_step() {
     if !enabled() {
         return;
@@ -420,7 +423,7 @@ fn killing_the_server_makes_the_follower_serve_without_a_step() {
 }
 
 #[test]
-#[ignore = "two processes serving PTP on loopback; set PARADISO_PTP_TESTS=1 and pass --ignored"]
+#[ignore = "two processes serving PTP on loopback; set ANYWAY_STREAM_PTP_TESTS=1 and pass --ignored"]
 fn a_second_server_at_higher_identity_yields_once() {
     if !enabled() {
         return;
@@ -490,7 +493,7 @@ fn events_of(service: &PtpService, cursor: &mut u64) -> Vec<PtpEvent> {
 }
 
 #[test]
-#[ignore = "two processes serving PTP on loopback; set PARADISO_PTP_TESTS=1 and pass --ignored"]
+#[ignore = "two processes serving PTP on loopback; set ANYWAY_STREAM_PTP_TESTS=1 and pass --ignored"]
 fn a_follower_told_it_slept_gives_no_time_then_relocks_one_generation_on() {
     if !enabled() {
         return;
@@ -545,7 +548,7 @@ fn a_follower_told_it_slept_gives_no_time_then_relocks_one_generation_on() {
 }
 
 #[test]
-#[ignore = "a PTP clock serving on loopback; set PARADISO_PTP_TESTS=1 and pass --ignored"]
+#[ignore = "a PTP clock serving on loopback; set ANYWAY_STREAM_PTP_TESTS=1 and pass --ignored"]
 fn a_serving_clock_told_it_slept_stops_listens_and_serves_on() {
     if !enabled() {
         return;
@@ -597,7 +600,7 @@ fn a_serving_clock_told_it_slept_stops_listens_and_serves_on() {
 /// the last clock model, with no resync and its RTP timestamps regular.
 /// What the README says of PTP on one leg.
 #[test]
-#[ignore = "two processes serving PTP on loopback; set PARADISO_PTP_TESTS=1 and pass --ignored"]
+#[ignore = "two processes serving PTP on loopback; set ANYWAY_STREAM_PTP_TESTS=1 and pass --ignored"]
 fn a_two_leg_send_carries_on_from_the_last_model_when_the_ptp_leg_and_its_master_go() {
     use anyway_stream::send_session::{SecondaryLeg, SendConfig, SendSession, Tone};
     if !enabled() {
@@ -692,7 +695,7 @@ fn a_two_leg_send_carries_on_from_the_last_model_when_the_ptp_leg_and_its_master
 }
 
 #[test]
-#[ignore = "two processes serving PTP on loopback; set PARADISO_PTP_TESTS=1 and pass --ignored"]
+#[ignore = "two processes serving PTP on loopback; set ANYWAY_STREAM_PTP_TESTS=1 and pass --ignored"]
 fn an_st_2059_2_follower_locks_in_domain_127_and_loses_the_master_after_3_to_4_announce_intervals()
 {
     if !enabled() {

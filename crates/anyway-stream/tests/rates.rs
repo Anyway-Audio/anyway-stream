@@ -3,8 +3,11 @@
 
 //! Sample rates, encodings, packet times and packet sizes other than
 //! 48 kHz L24 1 ms, through real sockets on the loopback interface (or the
-//! one `PARADISO_TEST_INTERFACE` names): what a sender sends is received
+//! one `ANYWAY_STREAM_TEST_INTERFACE` names): what a sender sends is received
 //! bit for bit, and what is refused is refused with a reason.
+
+#[path = "../../../testsupport/env_alias.rs"]
+mod env_alias;
 
 use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
@@ -17,22 +20,24 @@ use anyway_stream::receive_session::{ReceiveOptions, ReceiveSession};
 use anyway_stream::send_session::{self, PacketSource, SendConfig, SendSession};
 
 /// As in `tests/sessions.rs`: the loopback interface if multicast works on
-/// it, the one `PARADISO_TEST_INTERFACE` names, or none (skipped).
+/// it, the one `ANYWAY_STREAM_TEST_INTERFACE` names, or none (skipped).
 fn interface() -> Option<Ipv4Addr> {
     static CHOSEN: std::sync::OnceLock<Option<Ipv4Addr>> = std::sync::OnceLock::new();
     let chosen = *CHOSEN.get_or_init(|| {
-        match std::env::var("PARADISO_TEST_INTERFACE") {
+        match env_alias::var("ANYWAY_STREAM_TEST_INTERFACE") {
             Ok(text) => match text.parse::<Ipv4Addr>() {
                 Ok(address) => return Some(address),
-                Err(_) => panic!("PARADISO_TEST_INTERFACE must be an IPv4 address, not {text:?}"),
+                Err(_) => {
+                    panic!("ANYWAY_STREAM_TEST_INTERFACE must be an IPv4 address, not {text:?}")
+                }
             },
             Err(std::env::VarError::NotPresent) => {}
-            Err(error) => panic!("PARADISO_TEST_INTERFACE: {error}"),
+            Err(error) => panic!("ANYWAY_STREAM_TEST_INTERFACE: {error}"),
         }
         multicast_works_on(Ipv4Addr::LOCALHOST).then_some(Ipv4Addr::LOCALHOST)
     });
     if chosen.is_none() {
-        eprintln!("skipped: set PARADISO_TEST_INTERFACE");
+        eprintln!("skipped: set ANYWAY_STREAM_TEST_INTERFACE");
     }
     chosen
 }
@@ -560,7 +565,7 @@ fn formats_that_are_not_sent_are_refused_with_a_reason() {
         c.channels = 8;
     });
     assert!(
-        text.contains("8 channels of x.paradiso-F32") && text.contains("1536 bytes"),
+        text.contains("8 channels of x.anyway-F32") && text.contains("1536 bytes"),
         "{text}"
     );
     // F32 at 96 kHz in 4 ms packets: one channel is 1,536 bytes.
@@ -661,7 +666,7 @@ fn payload_types_follow_the_encoding_unless_given() {
     }
 }
 
-/// T-F3: Anyway Stream's 32-bit float (`x.paradiso-F32`), sent and received bit
+/// T-F3: Anyway Stream's 32-bit float (`x.anyway-F32`), sent and received bit
 /// for bit, past full scale (the pattern reaches about ±3.8): at 48 kHz in
 /// 1 ms packets with 7 channels (the most that fit 1,440 bytes) and in
 /// 125 µs packets with 60, and at 96 and 192 kHz. In groups of its own

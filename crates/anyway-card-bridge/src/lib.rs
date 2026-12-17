@@ -180,3 +180,7 @@ pub struct Span {
     /// How many channels.
     pub size: u32,
 }
+
+#[cfg(test)]
+#[path = "../../../testsupport/env_alias.rs"]
+mod env_alias;

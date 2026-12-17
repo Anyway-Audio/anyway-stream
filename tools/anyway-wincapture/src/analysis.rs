@@ -35,7 +35,7 @@ pub const FLAG_SILENT: u32 = 0x2;
 pub const FLAG_TIMESTAMP_ERROR: u32 = 0x4;
 
 /// The card's ramp: frames per period and the per-frame step in 24-bit units
-/// (windows-driver/src/paradiso.h, `PARADISO_RAMP_*`).
+/// (windows-driver/src/anyway.h, `ANYWAY_RAMP_*`).
 pub const RAMP_PERIOD: u32 = 48_000;
 pub const RAMP_STEP_24: u32 = 174;
 /// One least significant bit of a 24-bit sample, as a fraction of full scale.

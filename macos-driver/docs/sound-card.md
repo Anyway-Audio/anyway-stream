@@ -1,12 +1,29 @@
 # The Anyway Card for macOS: findings
 
 A Core Audio plug-in that shows every Mac program a sound card named
-"Anyway Stream", whose audio and clock come from another program (the owner)
+"Anyway Card", whose audio and clock come from another program (the owner)
 through shared memory. This page has what the throwaway trial showed, how to
 build, install and use the card, and what the bench measured on the installed
 card on 2026-12-12, and how `anyway card` did with it on 2026-12-13
 ("With the anyway command"). Design: the local spec
 `.superpowers/specs/2026-12-12-mac-sound-card-design.md`.
+
+## Renamed from Paradiso (2026-12-17)
+
+The card was called Paradiso. What changed for an installed Mac:
+
+| | Before | Now |
+|---|---|---|
+| Bundle, folder in `HAL` | `Paradiso.driver`, executable `Paradiso` | `Anyway.driver`, executable `Anyway` |
+| Bundle identifier | `audio.paradiso.card` | `audio.anyway.card` |
+| Factory symbol | `ParadisoCard_Create` | `AnywayCard_Create` |
+| Device and channel names, manufacturer | "Paradiso", "Paradiso 1" to "Paradiso 64" | "Anyway Card", "Anyway Card 1" to "Anyway Card 64"; manufacturer "Anyway Audio" |
+| Device UID | `ParadisoCard_UID` | **unchanged** for one release (programs remember the card by it); renamed in the release after |
+| Model UID | `ParadisoCard_Model` | `AnywayCard_Model` |
+| Shared memory object, layout version | `/paradiso-card`, 1 | `/anyway-card`, 2 |
+| Command | `paradiso-card` | `anyway-card` |
+
+`install.sh` removes a `Paradiso.driver` that it finds (otherwise Core Audio shows two cards), and `uninstall.sh` removes both. A program built before the rename does not find the new card (the memory object has another name); a program of this release meeting a region of layout 1 says to reinstall the card. The old driver is not saved: to go back to it, build and install it from the old tag (`v0.1.0-beta.2`).
 
 ## The trial (2026-12-12)
 
@@ -15,7 +32,7 @@ card was designed. They have been deleted; their findings:
 
 | Question | Result |
 |---|---|
-| Does a plug-in built in Rust (a cdylib in a .driver bundle, ad-hoc signed) load? | Yes. "Anyway Stream Spike" appeared with 2 in, 2 out, in its own process "Core Audio Driver (ParadisoSpike.driver)". |
+| Does a plug-in built in Rust (a cdylib in a .driver bundle, ad-hoc signed) load? | Yes. "Paradiso Spike" appeared with 2 in, 2 out, in its own process "Core Audio Driver (ParadisoSpike.driver)". |
 | Can the plug-in share memory with an ordinary program? | Yes, every way tried: POSIX shared memory made by the plug-in and opened by the program; made by the program and opened by the plug-in; a file in /tmp; a descriptor passed over a Unix socket. Counts written by the audio thread were read live by the program through each. Local UDP also worked both ways. Only a file in the plug-in's own temporary folder was closed to the program. |
 | Can a program steer the card's clock? | Yes. Set through a custom property to +1000 ppm, a program playing to the card was asked for 48,047.93 frames/s (+998.6 ppm) and Core Audio's own timestamps ran at +1000.6 ppm; at 0 ppm, +0.0 ppm. |
 | Can a program send the plug-in settings? | Yes, custom properties carrying text, both set and read. |
@@ -28,26 +45,26 @@ covers all of those but the Mach service.
 
 From `macos-driver/` (its own Cargo workspace):
 
-    ./build.sh                          # builds and ad-hoc signs build/Paradiso.driver
+    ./build.sh                          # builds and ad-hoc signs build/Anyway.driver
     sudo "$PWD/install.sh"              # checks it, saves the installed driver, copies it to /Library/Audio/Plug-Ins/HAL, restarts Core Audio
     sudo "$PWD/uninstall.sh"            # removes it, restarts Core Audio
 
-`build.sh` builds the plug-in into `target/bundle`, a target directory nothing else uses (so a test build, which has the plug-in's test hooks, cannot replace the library before it is copied), and refuses the bundle, removing the whole of `build/Paradiso.driver`, if its binary carries test-hook text ("a ticker panic for a test", "refused for a test") or exports anything but `ParadisoCard_Create`; `./build.sh --check FILE` runs that check alone. It prints the binary's SHA-256 at the end. What `install.sh` checks before it touches anything, where it saves the driver it replaces, every path the two scripts can remove or write, and how to go back: "Before installing, and how to go back" below.
+`build.sh` builds the plug-in into `target/bundle`, a target directory nothing else uses (so a test build, which has the plug-in's test hooks, cannot replace the library before it is copied), and refuses the bundle, removing the whole of `build/Anyway.driver`, if its binary carries test-hook text ("a ticker panic for a test", "refused for a test") or exports anything but `AnywayCard_Create`; `./build.sh --check FILE` runs that check alone. It prints the binary's SHA-256 at the end. What `install.sh` checks before it touches anything, where it saves the driver it replaces, every path the two scripts can remove or write, and how to go back: "Before installing, and how to go back" below.
 
 Installing and removing restart Core Audio, which stops all sound on the Mac
-for a moment. The card then shows as "Anyway Stream", 2 in and 2 out at 48 kHz, in
+for a moment. The card then shows as "Anyway Card", 2 in and 2 out at 48 kHz, in
 every program and in `system_profiler SPAudioDataType`. It is there whether
 or not an owner runs; without one it records silence and discards what is
 played.
 
 The bench tool, built with `cargo build --release -p anyway-card-tool`:
 
-    target/release/paradiso-card status            # counts, owner, ring heads, input frames missing, rate
-    target/release/paradiso-card channels 64 64    # 2 to 256 each way; kept across Core Audio restarts (not yet checked, below)
-    target/release/paradiso-card tone --level -80 --channel 64   # owns the card, feeds a sine into its inputs
-    target/release/paradiso-card meter             # read-only beside any owner (or none): peak of each output
-    target/release/paradiso-card loop              # owns the card, output n comes back as input n (clamped to full scale)
-    target/release/paradiso-card clock 500         # owns the card, runs it 500 ppm fast (within ±1000)
+    target/release/anyway-card status            # counts, owner, ring heads, input frames missing, rate
+    target/release/anyway-card channels 64 64    # 2 to 256 each way; kept across Core Audio restarts (not yet checked, below)
+    target/release/anyway-card tone --level -80 --channel 64   # owns the card, feeds a sine into its inputs
+    target/release/anyway-card meter             # read-only beside any owner (or none): peak of each output
+    target/release/anyway-card loop              # owns the card, output n comes back as input n (clamped to full scale)
+    target/release/anyway-card clock 500         # owns the card, runs it 500 ppm fast (within ±1000)
 
 One program owns the card at a time; a second one is told which process owns
 it and exits with status 1. The owning commands (`tone`, `loop`, `clock`)
@@ -82,12 +99,12 @@ owner's lead).
 Each channel can be given a name, which Core Audio's own element-name
 property ('lchn', per channel in the input and output scopes) then answers,
 so programs and Audio MIDI Setup show it. A channel with no name answers
-"Anyway Stream N" as before.
+"Anyway Card N" as before.
 
-    target/release/paradiso-card names                 # print the names
-    target/release/paradiso-card names i1=L o2=Sub     # i = input, o = output, channels from 1
-    target/release/paradiso-card names i1=             # an empty name clears that channel
-    target/release/paradiso-card names clear           # clears every name
+    target/release/anyway-card names                 # print the names
+    target/release/anyway-card names i1=L o2=Sub     # i = input, o = output, channels from 1
+    target/release/anyway-card names i1=             # an empty name clears that channel
+    target/release/anyway-card names clear           # clears every name
 
 In the plug-in this is one more custom device property, `pdNm` (CFString,
 settable): lines `i<N>=<name>` and `o<N>=<name>` separated by a line break,
@@ -120,8 +137,8 @@ sessions were running builds and tests on it throughout: the load average was
 ### Clock
 
     target/release/examples/bench play --seconds 40 &
-    sleep 5; target/release/paradiso-card clock 500 &     # stopped with SIGINT 20 s later
-    target/release/paradiso-card status                   # every 0.3 s throughout (its rate line)
+    sleep 5; target/release/anyway-card clock 500 &     # stopped with SIGINT 20 s later
+    target/release/anyway-card status                   # every 0.3 s throughout (its rate line)
 
 These numbers were taken on the earlier build, before the slew limit (see
 "This build" below): the rate steps they show are that build's.
@@ -164,7 +181,7 @@ The program never stalled: 3,752 callbacks in 40 s, the longest gap 12.08 ms
 
 ### Sample-exact both ways, and the round trip
 
-    target/release/paradiso-card loop &
+    target/release/anyway-card loop &
     target/release/examples/bench loop --seconds 20 --buffer 64     # and 128, 512
 
 | Buffer | Frames exact | Wrong | Zero (all at the start) | Round trip in card frames | Callback that played a frame to the callback that recorded it |
@@ -184,8 +201,8 @@ missing stayed unchanged in all three runs.
 
 ### Owner killed
 
-    target/release/paradiso-card loop &       # then, 10 s into the bench:
-    kill -9 <its pid>; sleep 1; target/release/paradiso-card loop &
+    target/release/anyway-card loop &       # then, 10 s into the bench:
+    kill -9 <its pid>; sleep 1; target/release/anyway-card loop &
     target/release/examples/bench loop --seconds 30
 
 - The program kept getting callbacks: 2,815 in 30 s, the longest gap 10.84 ms.
@@ -202,7 +219,7 @@ missing stayed unchanged in all three runs.
 
 ### Channel counts
 
-    target/release/paradiso-card channels 64 64      # then 256 256, then 2 2
+    target/release/anyway-card channels 64 64      # then 256 256, then 2 2
     system_profiler SPAudioDataType                  # Input Channels: 64 / Output Channels: 64, and 256 / 256
     target/release/examples/bench loop --seconds 20  # with anyway-card loop running
     target/release/examples/bench record --seconds 3 # with anyway-card tone --level -80 --channel N
@@ -214,7 +231,7 @@ missing stayed unchanged in all three runs.
 | 256 | 958,784 exact, 0 wrong | channel 256 at -80.00 dBFS, every other channel exactly 0 | 3.1 % | 13.2 % | 9.6 % |
 
 CPU is of one core, from `ps -o time=` over 10 s while the loop and the bench
-ran; the plug-in process is "Core Audio Driver (Paradiso.driver)". (With the
+ran; the plug-in process is "Core Audio Driver (Anyway.driver)". (With the
 ordinary-priority tool, at a load of 9 to 14: 0.30, 0.70, 3.2 % for the
 plug-in and 1.3, 2.1, 16 % for the tool.) Every channel was checked, the
 last included. At 256 channels the plug-in wrote output later in its cycle:
@@ -240,7 +257,7 @@ anyway-card loop running, `channels 64 64` at 8 s, `channels 2 2` at 18 s):
 
 ### Five minutes
 
-    target/release/paradiso-card loop &
+    target/release/anyway-card loop &
     target/release/examples/bench loop --seconds 300 --every 10
 
 28,125 callbacks, the longest gap 10.97 ms; 14,398,784 frames exact, 0 wrong,
@@ -331,7 +348,7 @@ Everything measured above this section was measured on the earlier build. What c
   of fresh until the clock reaches it.
 - **install.sh** (as it was then; the current one is in "Before
   installing, and how to go back" below) copies the new bundle in as
-  `/Library/Audio/Plug-Ins/HAL/.Paradiso.driver.new`, sets its owner, and
+  `/Library/Audio/Plug-Ins/HAL/.Anyway.driver.new`, sets its owner, and
   only then removes the old driver and renames the new one into place, so a
   failed copy leaves the old driver installed. It refuses a bundle that is
   a symbolic link, and removes the temporary copy and stops if it came out
@@ -343,8 +360,8 @@ Everything measured above this section was measured on the earlier build. What c
 Measured after the reinstall late on 2026-12-12 (the card at 16 in, 16 out):
 
     target/release/examples/bench play --seconds 60 --every 1 &
-    sleep 5; target/release/paradiso-card clock 500 &      # stopped with SIGINT 35 s later
-    target/release/paradiso-card status                    # every 0.3 s throughout
+    sleep 5; target/release/anyway-card clock 500 &      # stopped with SIGINT 35 s later
+    target/release/anyway-card status                    # every 0.3 s throughout
 
 | | Plug-in's own rate (`status`) | Core Audio's rate (IOProc timestamps, 1 s windows) |
 |---|---|---|
@@ -388,7 +405,7 @@ the network's PTP clock. Flags or a TOML file say which stream goes where;
 8-channel streams with 9.1.6 names, 8 outputs sent as one stream).
 
     cargo build --release -p anyway-cli              # from the repository root
-    target/release/anyway --interface <wired address> card --send "Anyway Stream Mac@1-2" --receive "<AVIO name> : 2@3-4"
+    target/release/anyway --interface <wired address> card --send "Anyway Mac@1-2" --receive "<AVIO name> : 2@3-4"
     target/release/anyway --interface <wired address> card --file macos-driver/docs/atmos-resolve.toml
     target/release/anyway --interface <wired address> --grandmaster --domain 100 --priority1 1 card ...   # this Mac as the clock
 
@@ -477,8 +494,8 @@ xx-xx-xx-FF-FE-xx-xx-xx).
 
 | Run | Bench flags | Exact | Zero (before the lock) | Wrong | Stray | Round trip |
 |---|---|---|---|---|---|---|
-| 2 channels, domain 100: `"Anyway Stream Loop@1-2"` both ways | `--play 1-2` | 2,793,511 | 87,001 | 0 | 0 | 480 |
-| 8 channels, domain 100: `"Anyway Stream Loop8@1-8"` both ways | `--play 1-8` | 2,879,520 | 1,504 | 0 | 0 | 480 |
+| 2 channels, domain 100: `"Anyway Loop@1-2"` both ways | `--play 1-2` | 2,793,511 | 87,001 | 0 | 0 | 480 |
+| 8 channels, domain 100: `"Anyway Loop8@1-8"` both ways | `--play 1-8` | 2,879,520 | 1,504 | 0 | 0 | 480 |
 | Two sends, two receives, domain 100: send A from outputs 1-2, B from 3-4; receive A on inputs 9-10, B on 13-14 | `--play 1-4 --expect 1-2:9-10 --expect 3-4:13-14` | 2,879,008 | 1,504 | 0 | 0 | 480 and 480 |
 | The same, 10 s, the bench told only of A (a check of the check) | `--play 1-4 --expect 1-2:9-10` | 0 | 1,504 | 478,752 | 478,752 | 480 |
 | 2 channels, domain 0, the AVIO's clock | `--play 1-2` | 2,558,336 | 322,176 | 0 | 0 | 480 |
@@ -492,7 +509,7 @@ xx-xx-xx-FF-FE-xx-xx-xx).
   each way (512 frames each at the default buffer, as in "Sample-exact both
   ways").
 - A status line once locked (2 channels, domain 100):
-  `PTP grandmaster (this machine) xx-xx-xx-FF-FE-xx-xx-xx | resyncs 0 | card: input frames missing 1464792, lead 85 frames | "Anyway Stream Loop" in 1-2: 1016 pkt/s  lost 0 late 0 in all  peak -80.0 dBFS | "Anyway Stream Loop" out 1-2: 1018 pkt/s  peak -80.0 dBFS  4942 sent without the card's audio`.
+  `PTP grandmaster (this machine) xx-xx-xx-FF-FE-xx-xx-xx | resyncs 0 | card: input frames missing 1464792, lead 85 frames | "Anyway Loop" in 1-2: 1016 pkt/s  lost 0 late 0 in all  peak -80.0 dBFS | "Anyway Loop" out 1-2: 1018 pkt/s  peak -80.0 dBFS  4942 sent without the card's audio`.
   The last count is the packets sent before the line locked (silence); it
   stays fixed once locked. Input frames missing grew only while settling
   and stayed fixed from the lock to the end in every run. Resyncs 0, lost 0,
@@ -520,7 +537,7 @@ line said: "not on the network yet"):
 - `system_profiler SPAudioDataType` shows the counts (Input Channels: 16,
   Output Channels: 8) but no channel names at all, for any device.
 - The names stay on the card after the command stops. A mapping with no
-  names gives each channel the stream's name and its number ("Anyway Stream
+  names gives each channel the stream's name and its number ("Anyway
   Loop 1"); the command clears the card's names and sets its own at start.
 
 ### Late PTP
@@ -528,15 +545,15 @@ line said: "not on the network yet"):
 On domain 101, with nothing else on it. Two ways:
 
 1. A stream with no PTP behind it, then a master. `anyway --domain 101
-   send --name "Anyway Stream Late" --free-run --level -90` (no master is needed
+   send --name "Anyway Late" --free-run --level -90` (no master is needed
    with `--free-run`: the stream is timed by this Mac's clock and its
    description names a local clock, not PTP), then `card --domain 101
-   --receive "Anyway Stream Late@1-2"` with no `--grandmaster`, `bench record`
+   --receive "Anyway Late@1-2"` with no `--grandmaster`, `bench record`
    for IO, and 30 s into the bench `anyway --grandmaster --domain 101
    --priority1 1 ptp`. The command printed "No PTP lock: the card follows
    the first stream's own clock until PTP locks.", found the stream 11 s
    later (its first SAP announcement), followed its clock ("stream-timed by
-   "Anyway Stream Late"", -90.0 dBFS in, lost 0), and when the master came:
+   "Anyway Late"", -90.0 dBFS in, lost 0), and when the master came:
    "The clock is now PTP (grandmaster xx-xx-xx-FF-FE-xx-xx-xx); the card
    settles on it and the streams are joined again.", resyncs 0 to 1, locked
    to PTP 9 s later and stayed locked, resyncs 1, to the end. The stream
@@ -546,9 +563,9 @@ On domain 101, with nothing else on it. Two ways:
    this way shows the clock change and the one resync but cannot show audio
    carrying on: a stream that names PTP needs a master to be stamped by.
 2. The card first, then a master that sends. `card --domain 101 --receive
-   "Anyway Stream Late2@1-2"` (no master: "no clock yet"), `bench record`, and
+   "Anyway Late2@1-2"` (no master: "no clock yet"), `bench record`, and
    10 s in `anyway --grandmaster --domain 101 --priority1 1 send --name
-   "Anyway Stream Late2" --level -90`. The command took PTP as soon as the master
+   "Anyway Late2" --level -90`. The command took PTP as soon as the master
    appeared (no resync: it had no clock to leave), joined the stream, locked
    9 s later, and received -90.0 dBFS with lost 0, late 0 for the remaining
    45 s.
@@ -569,15 +586,15 @@ in way 1 above, no such line.
 
 ### Faults
 
-- **An 8-channel stream on a 2-channel range** (`--send "Anyway Stream Loop8@1-8"
-  --receive "Anyway Stream Loop8@1-2"`, domain 100, `bench loop --play 1-8`,
-  15 s): reported once and on every status line: ""Anyway Stream Loop8" ... is
+- **An 8-channel stream on a 2-channel range** (`--send "Anyway Loop8@1-8"
+  --receive "Anyway Loop8@1-2"`, domain 100, `bench loop --play 1-8`,
+  15 s): reported once and on every status line: ""Anyway Loop8" ... is
   silent on inputs 1-2: the stream has 8 channels, its range 2; it is not
   squeezed in or cut." The bench recorded 720,384 frames, every one exactly
   0.0 on all 16 inputs (stray 0), while the send carried -80.0 dBFS.
 - **The sender stopped and started again** (card `--grandmaster --domain 100
-  --priority1 1 --receive "Anyway Stream Tone@1-2"`, a separate `anyway --domain
-  100 send --name "Anyway Stream Tone" --level -90`, stopped with SIGINT after
+  --priority1 1 --receive "Anyway Tone@1-2"`, a separate `anyway --domain
+  100 send --name "Anyway Tone" --level -90`, stopped with SIGINT after
   25 s and started again 15 s later): 0 pkt/s for 4 s, then "is silent on
   inputs 1-2: its packets stopped; it is joined again when it returns.",
   then within about 2 s of the new sender starting "packets are arriving
@@ -601,7 +618,7 @@ in way 1 above, no such line.
 
 ### Ten minutes
 
-`card --send "Anyway Stream Loop@1-2" --receive "Anyway Stream Loop@1-2" --receive
+`card --send "Anyway Loop@1-2" --receive "Anyway Loop@1-2" --receive
 "<AVIO name> : 2@3-4"` on domain 0, following the AVIO, and `bench loop
 --steps24 --play 1-2 --seconds 600`:
 
@@ -628,7 +645,7 @@ on 2026-12-13 at 02:39, with the review follow-ups (superseded sends,
 the bench's verification). Wired network, following the AVIO's PTP clock on
 domain 0 (jitter 25 to 60 µs):
 
-    target/release/anyway --interface <wired address> card --send "Anyway Stream Loop@1-2" --receive "Anyway Stream Loop@1-2" --receive "<AVIO name> : 2@3-4" --seconds 3640
+    target/release/anyway --interface <wired address> card --send "Anyway Loop@1-2" --receive "Anyway Loop@1-2" --receive "<AVIO name> : 2@3-4" --seconds 3640
     target/release/examples/bench loop --steps24 --play 1-2 --expect 1-2 --seconds 3600 --every 300    # 20 s later
 
 The bench:
@@ -659,7 +676,7 @@ a program other than the bench, mains power.
 ### Checked by hand (2026-12-13)
 
 By Chase ("that's working. I also see the 16 receives in garageband"),
-with `anyway card --send "Anyway Stream Mac@1-2"` running on the wired
+with `anyway card --send "Anyway Mac@1-2"` running on the wired
 interface:
 
 - Dante Controller listed the stream as an AES67 transmitter.
@@ -722,7 +739,7 @@ a loaded Mac they are where a stall would come from.
   and check the Anyway Card device's channels show the 9.1.6 names (inputs) and
   the 7.1 names (outputs 1-8).
 - The AVIO both ways on the wired network: in Dante Controller (which
-  lists the stream, "Checked by hand" above) route a stream the command sends (for instance `--send "Anyway Stream Mac@1-2"`) to the
+  lists the stream, "Checked by hand" above) route a stream the command sends (for instance `--send "Anyway Mac@1-2"`) to the
   AVIO's outputs, and put audio into the AVIO's own stream, received with
   `--receive "<AVIO name> : 2@1-2"`.
 - A Wi-Fi receive: `anyway --interface <Wi-Fi address> card --stream-clock
@@ -738,7 +755,7 @@ build ("This build" above) or an earlier one.
 What changed:
 
 - **The clock runs with no program using the card.** A thread of the
-  plug-in's own ("paradiso-card-clock"), started at Initialize, wakes every
+  plug-in's own ("anyway-card-clock"), started at Initialize, wakes every
   quarter of a zero period (85 ms) and steps the clock when no program runs
   IO, as GetZeroTimeStamp does during IO: the published card time is never
   more than about 1.25 periods (0.43 s) old while no program has IO
@@ -800,10 +817,10 @@ Built with `macos-driver/build.sh` at 2026-12-13 03:51 EST from the source of
 that time (the plug-in's behaviour as of 02:34: later changes touched only
 doc comments in its source, and the scripts; the bundles of 01:49 and 02:34
 are replaced, and the binary is the same, byte for byte, as the one built
-at 02:42, the first build made apart that refuses a bundle with test hooks): `macos-driver/build/Paradiso.driver`, ready for
+at 02:42, the first build made apart that refuses a bundle with test hooks): `macos-driver/build/Anyway.driver`, ready for
 `install.sh`. The binary's SHA-256 is
 e232cedb7e33514f886a4fe97bdde8b63fb089a3c8636a96a143ab3e8eaea94e; build.sh
-checked it carries no test hooks and exports only `ParadisoCard_Create`.
+checked it carries no test hooks and exports only `AnywayCard_Create`.
 Installing it restarts Core Audio.
 
 ### Before installing, and how to go back
@@ -818,16 +835,16 @@ it is not saved; a driver that differs even only in `Info.plist` is saved, and t
 left as it is. Otherwise, once the new bundle's root-owned copy has passed
 its checks (so a bundle refused there leaves the saved copy as it was), it
 is copied to
-`/Library/Audio/Plug-Ins/Paradiso.driver.previous`, replacing the copy an earlier install
+`/Library/Audio/Plug-Ins/Anyway.driver.previous`, replacing the copy an earlier install
 saved there: the copy is made whole under a temporary name (with
 `cp -RX`, then cleared and checked like the new copy, below), the earlier one
-renamed aside to `.Paradiso.driver.previous.old`, the new one renamed in, and
+renamed aside to `.Anyway.driver.previous.old`, the new one renamed in, and
 the one set aside removed only once the new driver is in place; when there is one, the script first prints that copy's binary
 SHA-256 and date, so you can stop and move it elsewhere. At the end it
 prints the saved copy's path and SHA-256 and the command that puts it
 back:
 
-    sudo /bin/sh /Library/Audio/Plug-Ins/Paradiso.driver.put-back.sh
+    sudo /bin/sh /Library/Audio/Plug-Ins/Anyway.driver.put-back.sh
 
 That file is written by the installer beside the saved copy (owned by root,
 mode 644, in a folder only root can write) and holds the whole command, so
@@ -835,24 +852,24 @@ it can be read before it is run. It runs nothing from the checkout. If the
 file could not be written, the installer prints the whole command as one
 line instead; it is this:
 
-    sudo /bin/sh -c 'if ! { [ -d /Library/Audio/Plug-Ins/Paradiso.driver.previous ] && [ ! -L /Library/Audio/Plug-Ins/Paradiso.driver.previous ] && [ -f /Library/Audio/Plug-Ins/Paradiso.driver.previous/Contents/Info.plist ] && [ -f /Library/Audio/Plug-Ins/Paradiso.driver.previous/Contents/MacOS/Anyway Stream ] && [ -f /Library/Audio/Plug-Ins/Paradiso.driver.previous/Contents/_CodeSignature/CodeResources ] && /usr/bin/codesign --verify /Library/Audio/Plug-Ins/Paradiso.driver.previous; }; then echo "put-back refused: /Library/Audio/Plug-Ins/Paradiso.driver.previous is not a whole bundle (it needs Contents/Info.plist, Contents/MacOS/Anyway Stream and Contents/_CodeSignature/CodeResources, and must pass codesign --verify); nothing changed" >&2; exit 1; fi; if [ -e /Library/Audio/Plug-Ins/.Paradiso.driver.old ] || [ -L /Library/Audio/Plug-Ins/.Paradiso.driver.old ]; then if [ -e /Library/Audio/Plug-Ins/HAL/Paradiso.driver ]; then echo "put-back refused: /Library/Audio/Plug-Ins/.Paradiso.driver.old is there (left by an install or a put-back that stopped part-way) beside the driver in place; once that driver works, remove the leftover with sudo /bin/rm -rf /Library/Audio/Plug-Ins/.Paradiso.driver.old and run this again; nothing changed" >&2; else echo "put-back refused: no driver is in place and /Library/Audio/Plug-Ins/.Paradiso.driver.old is there (left by an install or a put-back that stopped between its renames); to put that one back: sudo /bin/mv /Library/Audio/Plug-Ins/.Paradiso.driver.old /Library/Audio/Plug-Ins/HAL/Paradiso.driver && sudo /usr/bin/killall coreaudiod; or remove it with sudo /bin/rm -rf /Library/Audio/Plug-Ins/.Paradiso.driver.old and run this again" >&2; fi; exit 1; fi; if ! { /bin/rm -rf /Library/Audio/Plug-Ins/.Paradiso.driver.putback && /bin/cp -RX /Library/Audio/Plug-Ins/Paradiso.driver.previous /Library/Audio/Plug-Ins/.Paradiso.driver.putback && /usr/sbin/chown -R root:wheel /Library/Audio/Plug-Ins/.Paradiso.driver.putback && /bin/chmod -R -N /Library/Audio/Plug-Ins/.Paradiso.driver.putback && /bin/chmod -R go-w,a-st /Library/Audio/Plug-Ins/.Paradiso.driver.putback; }; then echo "put-back failed: could not copy /Library/Audio/Plug-Ins/Paradiso.driver.previous to /Library/Audio/Plug-Ins/.Paradiso.driver.putback and clean it; the installed driver is untouched; run this again, or remove the half-made copy with sudo /bin/rm -rf /Library/Audio/Plug-Ins/.Paradiso.driver.putback" >&2; exit 1; fi; PB_BAD="$(/usr/bin/find /Library/Audio/Plug-Ins/.Paradiso.driver.putback \( -acl -o -perm -4000 -o -perm -2000 -o -perm -1000 -o -perm -0020 -o -perm -0002 -o ! -user 0 \) -print)" || PB_BAD=unreadable; if [ -n "$PB_BAD" ]; then echo "put-back refused: the copy /Library/Audio/Plug-Ins/.Paradiso.driver.putback still has an ACL, a special mode bit, group or other write or another owner than root ($PB_BAD); the installed driver is untouched" >&2; exit 1; fi; trap "" INT TERM HUP PIPE; if [ -e /Library/Audio/Plug-Ins/HAL/Paradiso.driver ] && ! /bin/mv /Library/Audio/Plug-Ins/HAL/Paradiso.driver /Library/Audio/Plug-Ins/.Paradiso.driver.old; then echo "put-back failed: could not rename /Library/Audio/Plug-Ins/HAL/Paradiso.driver aside; it is untouched" >&2; exit 1; fi; if ! /bin/mv /Library/Audio/Plug-Ins/.Paradiso.driver.putback /Library/Audio/Plug-Ins/HAL/Paradiso.driver; then if [ -e /Library/Audio/Plug-Ins/.Paradiso.driver.old ] && /bin/mv /Library/Audio/Plug-Ins/.Paradiso.driver.old /Library/Audio/Plug-Ins/HAL/Paradiso.driver; then echo "put-back failed: could not rename /Library/Audio/Plug-Ins/.Paradiso.driver.putback into place; the driver it was to replace is back in place" >&2; else echo "put-back failed: could not rename /Library/Audio/Plug-Ins/.Paradiso.driver.putback into place, and no driver is in place; the driver it was to replace, if there was one, is /Library/Audio/Plug-Ins/.Paradiso.driver.old: put it back with sudo /bin/mv /Library/Audio/Plug-Ins/.Paradiso.driver.old /Library/Audio/Plug-Ins/HAL/Paradiso.driver" >&2; fi; exit 1; fi; /bin/rm -rf /Library/Audio/Plug-Ins/.Paradiso.driver.old || echo "put-back: the saved copy is in place as /Library/Audio/Plug-Ins/HAL/Paradiso.driver, but /Library/Audio/Plug-Ins/.Paradiso.driver.old (the driver it replaced) could not be removed; remove it with sudo /bin/rm -rf /Library/Audio/Plug-Ins/.Paradiso.driver.old" >&2; /usr/bin/killall coreaudiod || echo "put-back: the saved copy is in place as /Library/Audio/Plug-Ins/HAL/Paradiso.driver, but Core Audio was not restarted; run sudo /usr/bin/killall coreaudiod" >&2; echo "put-back: /Library/Audio/Plug-Ins/Paradiso.driver.previous is in place as /Library/Audio/Plug-Ins/HAL/Paradiso.driver" || true'
+    sudo /bin/sh -c 'if ! { [ -d /Library/Audio/Plug-Ins/Anyway.driver.previous ] && [ ! -L /Library/Audio/Plug-Ins/Anyway.driver.previous ] && [ -f /Library/Audio/Plug-Ins/Anyway.driver.previous/Contents/Info.plist ] && [ -f /Library/Audio/Plug-Ins/Anyway.driver.previous/Contents/MacOS/Anyway ] && [ -f /Library/Audio/Plug-Ins/Anyway.driver.previous/Contents/_CodeSignature/CodeResources ] && /usr/bin/codesign --verify /Library/Audio/Plug-Ins/Anyway.driver.previous; }; then echo "put-back refused: /Library/Audio/Plug-Ins/Anyway.driver.previous is not a whole bundle (it needs Contents/Info.plist, Contents/MacOS/Anyway and Contents/_CodeSignature/CodeResources, and must pass codesign --verify); nothing changed" >&2; exit 1; fi; if [ -e /Library/Audio/Plug-Ins/.Anyway.driver.old ] || [ -L /Library/Audio/Plug-Ins/.Anyway.driver.old ]; then if [ -e /Library/Audio/Plug-Ins/HAL/Anyway.driver ]; then echo "put-back refused: /Library/Audio/Plug-Ins/.Anyway.driver.old is there (left by an install or a put-back that stopped part-way) beside the driver in place; once that driver works, remove the leftover with sudo /bin/rm -rf /Library/Audio/Plug-Ins/.Anyway.driver.old and run this again; nothing changed" >&2; else echo "put-back refused: no driver is in place and /Library/Audio/Plug-Ins/.Anyway.driver.old is there (left by an install or a put-back that stopped between its renames); to put that one back: sudo /bin/mv /Library/Audio/Plug-Ins/.Anyway.driver.old /Library/Audio/Plug-Ins/HAL/Anyway.driver && sudo /usr/bin/killall coreaudiod; or remove it with sudo /bin/rm -rf /Library/Audio/Plug-Ins/.Anyway.driver.old and run this again" >&2; fi; exit 1; fi; if ! { /bin/rm -rf /Library/Audio/Plug-Ins/.Anyway.driver.putback && /bin/cp -RX /Library/Audio/Plug-Ins/Anyway.driver.previous /Library/Audio/Plug-Ins/.Anyway.driver.putback && /usr/sbin/chown -R root:wheel /Library/Audio/Plug-Ins/.Anyway.driver.putback && /bin/chmod -R -N /Library/Audio/Plug-Ins/.Anyway.driver.putback && /bin/chmod -R go-w,a-st /Library/Audio/Plug-Ins/.Anyway.driver.putback; }; then echo "put-back failed: could not copy /Library/Audio/Plug-Ins/Anyway.driver.previous to /Library/Audio/Plug-Ins/.Anyway.driver.putback and clean it; the installed driver is untouched; run this again, or remove the half-made copy with sudo /bin/rm -rf /Library/Audio/Plug-Ins/.Anyway.driver.putback" >&2; exit 1; fi; PB_BAD="$(/usr/bin/find /Library/Audio/Plug-Ins/.Anyway.driver.putback \( -acl -o -perm -4000 -o -perm -2000 -o -perm -1000 -o -perm -0020 -o -perm -0002 -o ! -user 0 \) -print)" || PB_BAD=unreadable; if [ -n "$PB_BAD" ]; then echo "put-back refused: the copy /Library/Audio/Plug-Ins/.Anyway.driver.putback still has an ACL, a special mode bit, group or other write or another owner than root ($PB_BAD); the installed driver is untouched" >&2; exit 1; fi; trap "" INT TERM HUP PIPE; if [ -e /Library/Audio/Plug-Ins/HAL/Anyway.driver ] && ! /bin/mv /Library/Audio/Plug-Ins/HAL/Anyway.driver /Library/Audio/Plug-Ins/.Anyway.driver.old; then echo "put-back failed: could not rename /Library/Audio/Plug-Ins/HAL/Anyway.driver aside; it is untouched" >&2; exit 1; fi; if ! /bin/mv /Library/Audio/Plug-Ins/.Anyway.driver.putback /Library/Audio/Plug-Ins/HAL/Anyway.driver; then if [ -e /Library/Audio/Plug-Ins/.Anyway.driver.old ] && /bin/mv /Library/Audio/Plug-Ins/.Anyway.driver.old /Library/Audio/Plug-Ins/HAL/Anyway.driver; then echo "put-back failed: could not rename /Library/Audio/Plug-Ins/.Anyway.driver.putback into place; the driver it was to replace is back in place" >&2; else echo "put-back failed: could not rename /Library/Audio/Plug-Ins/.Anyway.driver.putback into place, and no driver is in place; the driver it was to replace, if there was one, is /Library/Audio/Plug-Ins/.Anyway.driver.old: put it back with sudo /bin/mv /Library/Audio/Plug-Ins/.Anyway.driver.old /Library/Audio/Plug-Ins/HAL/Anyway.driver" >&2; fi; exit 1; fi; /bin/rm -rf /Library/Audio/Plug-Ins/.Anyway.driver.old || echo "put-back: the saved copy is in place as /Library/Audio/Plug-Ins/HAL/Anyway.driver, but /Library/Audio/Plug-Ins/.Anyway.driver.old (the driver it replaced) could not be removed; remove it with sudo /bin/rm -rf /Library/Audio/Plug-Ins/.Anyway.driver.old" >&2; /usr/bin/killall coreaudiod || echo "put-back: the saved copy is in place as /Library/Audio/Plug-Ins/HAL/Anyway.driver, but Core Audio was not restarted; run sudo /usr/bin/killall coreaudiod" >&2; echo "put-back: /Library/Audio/Plug-Ins/Anyway.driver.previous is in place as /Library/Audio/Plug-Ins/HAL/Anyway.driver" || true'
 
 It checks first that the saved copy is a whole bundle: a folder, not a
 symbolic link, holding `Contents/Info.plist`, the binary and
 `Contents/_CodeSignature/CodeResources`, and passing `codesign --verify`;
-and that no `.Paradiso.driver.old` is there (if one is, it says whether a
+and that no `.Anyway.driver.old` is there (if one is, it says whether a
 driver is in place and gives the command for each case). It then copies the
-saved copy to `/Library/Audio/Plug-Ins/.Paradiso.driver.putback` (with
+saved copy to `/Library/Audio/Plug-Ins/.Anyway.driver.putback` (with
 `cp -RX`, owned by root, cleared of ACLs and of special and group or other
 write bits) and checks that nothing in it has an ACL, a special mode bit,
 group or other write or another owner than root, and only then, ignoring
 Ctrl-C and a lost terminal from here on so that neither can stop it between
 the two renames, renames the
-installed driver aside to `.Paradiso.driver.old`, the copy into place,
+installed driver aside to `.Anyway.driver.old`, the copy into place,
 removes the one set aside and restarts Core Audio. Every refusal and every
 failure prints what it found and what to run: a copy that fails leaves the
 installed driver where it is; a stop between the two renames leaves it
-whole as `.Paradiso.driver.old`, and running the command again then says
+whole as `.Anyway.driver.old`, and running the command again then says
 so and prints the command that puts it back; a set-aside driver that cannot
 be removed, or a restart that fails, is reported with the command to run.
 
@@ -868,39 +885,39 @@ alone and says so.
 
 A later install of a different build replaces that saved copy, so before
 installing a new build keep a copy of your own as well (no sudo needed),
-and note its binary's SHA-256. If `~/Paradiso.driver.before` already
+and note its binary's SHA-256. If `~/Anyway.driver.before` already
 exists, move it away first: `cp -R` would otherwise put the new copy inside
 it.
 
-    cp -R /Library/Audio/Plug-Ins/HAL/Paradiso.driver ~/Paradiso.driver.before
-    shasum -a 256 ~/Paradiso.driver.before/Contents/MacOS/Anyway Stream
+    cp -R /Library/Audio/Plug-Ins/HAL/Anyway.driver ~/Anyway.driver.before
+    shasum -a 256 ~/Anyway.driver.before/Contents/MacOS/Anyway
 
 To go back to that copy, from `macos-driver/`: first check that
-`shasum -a 256 ~/Paradiso.driver.before/Contents/MacOS/Anyway Stream` still gives
+`shasum -a 256 ~/Anyway.driver.before/Contents/MacOS/Anyway` still gives
 the value you noted (the copy is in your home folder, where any program you
 run could change it), then:
 
     sudo "$PWD/uninstall.sh"
-    sudo cp -R ~/Paradiso.driver.before /Library/Audio/Plug-Ins/HAL/Paradiso.driver
-    sudo chown -R root:wheel /Library/Audio/Plug-Ins/HAL/Paradiso.driver
+    sudo cp -R ~/Anyway.driver.before /Library/Audio/Plug-Ins/HAL/Anyway.driver
+    sudo chown -R root:wheel /Library/Audio/Plug-Ins/HAL/Anyway.driver
     sudo killall coreaudiod
 
 After either way back (the saved copy or your own), check that
-`ps -axo pid,lstart,command | grep '[C]ore Audio Driver (Paradiso.driver)'`
+`ps -axo pid,lstart,command | grep '[C]ore Audio Driver (Anyway.driver)'`
 shows exactly one process, with a new start time, and that
-`target/release/paradiso-card status` says "plug-in says: ready". If
+`target/release/anyway-card status` says "plug-in says: ready". If
 `killall coreaudiod` leaves the old helper running (the same pid and start
 time), run `sudo killall -9 coreaudiod`.
 
 A bad plug-in takes down only its own helper process ("Core Audio Driver
-(Paradiso.driver)"), not Core Audio or the Mac's other devices.
+(Anyway.driver)"), not Core Audio or the Mac's other devices.
 `uninstall.sh` needs no build, and the restart of Core Audio it makes brings
 the Mac's other sound back without the card.
 
 **What install.sh checks.** Before the root check, and before anything is
-touched, it refuses unless `build/Paradiso.driver` is a folder (not a
+touched, it refuses unless `build/Anyway.driver` is a folder (not a
 symbolic link) holding no symbolic link, its binary
-`Contents/MacOS/Anyway Stream` is a regular file, `/usr/bin/codesign --verify`
+`Contents/MacOS/Anyway` is a regular file, `/usr/bin/codesign --verify`
 passes on the bundle and the check of `build.sh --check` passes on the
 binary (`install.sh` holds the same text as `build.sh` for it, between the
 "shared check" lines, so that root runs no other script;
@@ -928,8 +945,8 @@ or its `HAL` folder is not owned by root, is writable by group or other, or
 has an access list (an ACL, which can let other users add or remove what
 is in it whatever the mode bits say; it prints the owner and mode found, or
 says to look at the list with `ls -led`: another user could otherwise swap
-the checked copy before it is renamed in); or if a `.Paradiso.driver.old` or a
-`/Library/Audio/Plug-Ins/.Paradiso.driver.previous.old` exists (an install
+the checked copy before it is renamed in); or if a `.Anyway.driver.old` or a
+`/Library/Audio/Plug-Ins/.Anyway.driver.previous.old` exists (an install
 stopped part-way: it says whether the driver, or the saved copy, is in
 place and gives the one command for each case). The bundle is then copied into
 the root-owned staging name with `cp -RX` (which carries no extended
@@ -953,22 +970,24 @@ checkout you trust.
 | Path | install.sh | uninstall.sh |
 |---|---|---|
 | `/Library/Audio/Plug-Ins/HAL` | made if missing | refuses if a symbolic link |
-| `/Library/Audio/Plug-Ins/HAL/Paradiso.driver` | replaced (renamed aside, then the new one renamed in) | removed |
+| `/Library/Audio/Plug-Ins/HAL/Anyway.driver` | replaced (renamed aside, then the new one renamed in) | removed |
 | `/Library/Audio/Plug-Ins/HAL/ParadisoSpike.driver` | removed (the trial's plug-in) | |
-| `/Library/Audio/Plug-Ins/HAL/.Paradiso.driver.new` | removed (the staging name of earlier versions) | removed |
-| `/Library/Audio/Plug-Ins/HAL/.Paradiso.driver.old` | refuses if it exists (an earlier version's) | removed |
-| `/Library/Audio/Plug-Ins/.Paradiso.driver.new` | the new copy while it is checked; removed or renamed in | removed |
-| `/Library/Audio/Plug-Ins/.Paradiso.driver.old` | the old driver between the two renames; removed after | removed |
-| `/Library/Audio/Plug-Ins/Paradiso.driver.previous` | the saved copy, replaced (not when the build is the same) | left alone |
-| `/Library/Audio/Plug-Ins/.Paradiso.driver.previous.new` | the saved copy while it is made | removed |
-| `/Library/Audio/Plug-Ins/.Paradiso.driver.previous.old` | the copy it replaces, between the two renames and until the new driver is in place; refuses if it exists | left alone, and says what to do with it |
-| `/Library/Audio/Plug-Ins/.Paradiso.driver.putback` | written only by the put-back command (the saved copy, before it is renamed into HAL) | removed |
-| `/Library/Audio/Plug-Ins/Paradiso.driver.put-back.sh` | the put-back command as a file, written whenever a saved copy is there at the end and removed when none is; refuses if a symbolic link | left alone; says how to run it, or, with no saved copy left, how to remove it |
-| `/Library/Audio/Plug-Ins/.Paradiso.driver.put-back.sh.new` | that file while it is made; refuses if a symbolic link | removed |
+| `/Library/Audio/Plug-Ins/HAL/Paradiso.driver` | the first generation, before the rename to Anyway Card: removed once the new driver is in place (with `.Paradiso.driver.new` in HAL and in Plug-Ins); a leftover `.Paradiso.driver.old` makes the install refuse | removed (with the same staging names) |
+| `/Library/Audio/Plug-Ins/Paradiso.driver.previous`, `Paradiso.driver.put-back.sh` | the first generation's saved copy and put-back file: never touched | left alone, and said |
+| `/Library/Audio/Plug-Ins/HAL/.Anyway.driver.new` | removed (the staging name of earlier versions) | removed |
+| `/Library/Audio/Plug-Ins/HAL/.Anyway.driver.old` | refuses if it exists (an earlier version's) | removed |
+| `/Library/Audio/Plug-Ins/.Anyway.driver.new` | the new copy while it is checked; removed or renamed in | removed |
+| `/Library/Audio/Plug-Ins/.Anyway.driver.old` | the old driver between the two renames; removed after | removed |
+| `/Library/Audio/Plug-Ins/Anyway.driver.previous` | the saved copy, replaced (not when the build is the same) | left alone |
+| `/Library/Audio/Plug-Ins/.Anyway.driver.previous.new` | the saved copy while it is made | removed |
+| `/Library/Audio/Plug-Ins/.Anyway.driver.previous.old` | the copy it replaces, between the two renames and until the new driver is in place; refuses if it exists | left alone, and says what to do with it |
+| `/Library/Audio/Plug-Ins/.Anyway.driver.putback` | written only by the put-back command (the saved copy, before it is renamed into HAL) | removed |
+| `/Library/Audio/Plug-Ins/Anyway.driver.put-back.sh` | the put-back command as a file, written whenever a saved copy is there at the end and removed when none is; refuses if a symbolic link | left alone; says how to run it, or, with no saved copy left, how to remove it |
+| `/Library/Audio/Plug-Ins/.Anyway.driver.put-back.sh.new` | that file while it is made; refuses if a symbolic link | removed |
 
 `build.sh`, run as the user, removes and remakes `macos-driver/build` and
 writes `macos-driver/target/bundle`; on a refusal it removes
-`build/Paradiso.driver`. All three scripts set `CDPATH=` so that a relative
+`build/Anyway.driver`. All three scripts set `CDPATH=` so that a relative
 call finds their own folder.
 
 **A failure part-way** leaves the old driver or the new one installed.
@@ -981,16 +1000,16 @@ renamed aside, and puts the saved copy back as it was (renaming the
 earlier one back in and removing the one being made), so a failed or
 stopped install leaves both the installed driver and the saved copy as
 they were. Once the new driver is in place it says so, removes what is
-left over (`.Paradiso.driver.old`, `.Paradiso.driver.previous.old`) and
+left over (`.Anyway.driver.old`, `.Anyway.driver.previous.old`) and
 prints the command that restarts Core Audio, which it has not done. Only
 if the script is killed with SIGKILL between the two renames of the swap,
-or the renaming back fails, is HAL left without `Paradiso.driver`: the old
+or the renaming back fails, is HAL left without `Anyway.driver`: the old
 driver is then whole as
-`/Library/Audio/Plug-Ins/.Paradiso.driver.old` (and as the saved copy, unless it was the same
+`/Library/Audio/Plug-Ins/.Anyway.driver.old` (and as the saved copy, unless it was the same
 build as the new one), and the next run of `install.sh` refuses and prints
 the command that renames it back. SIGKILL between the two renames of the
 save likewise leaves the earlier saved copy whole as
-`.Paradiso.driver.previous.old`, and the next run refuses and prints the
+`.Anyway.driver.previous.old`, and the next run refuses and prints the
 command for it. After the new driver is in place, a failed removal of the
 old one or a failed restart of Core Audio is reported with what to run,
 and the script carries on.
@@ -1005,22 +1024,22 @@ refuses root and any folder under `/Library`, and skips the root check,
 In this order, with no program using the card unless said. Commands run
 from `macos-driver/`. Build the tools first: `cargo build --release -p
 anyway-card-tool` and `cargo build --release -p anyway-card --example
-bench` there (`target/release/paradiso-card`, `target/release/examples/bench`),
+bench` there (`target/release/anyway-card`, `target/release/examples/bench`),
 and `cargo build --release -p anyway-cli` at the repository root for
 `anyway card`.
 
 0. **Stop, save and confirm.** Stop `anyway card` and the bench, and
    quit audio programs (a DAW; Dante Controller can stay open). Keep your
    own copy of the installed driver (above; `install.sh` also saves one).
-   Confirm that `shasum -a 256 build/Paradiso.driver/Contents/MacOS/Anyway Stream`
+   Confirm that `shasum -a 256 build/Anyway.driver/Contents/MacOS/Anyway`
    gives the value recorded above (`install.sh` prints the same before it
    copies). Note, as the baseline for step 3, the output of
-   `ps -axo pid,lstart,command | grep '[C]ore Audio Driver (Paradiso.driver)'`
+   `ps -axo pid,lstart,command | grep '[C]ore Audio Driver (Anyway.driver)'`
    and the listings of `/Library/Logs/DiagnosticReports` and
    `~/Library/Logs/DiagnosticReports`.
 1. **A status watch before installing**, kept running through the install
    and for at least 10 s after it, written outside the repository:
-   `while :; do date +%T; target/release/paradiso-card status; sleep 0.5; done > "$TMPDIR/status-watch.txt"`.
+   `while :; do date +%T; target/release/anyway-card status; sleep 0.5; done > "$TMPDIR/status-watch.txt"`.
    The install restarts Core Audio, and for a moment the old and the new
    helper can both be up on the one shared memory: the memory must be set up
    afresh once (heads back to 0, generation 2) and `frame now` then move on
@@ -1029,9 +1048,9 @@ and `cargo build --release -p anyway-cli` at the repository root for
 2. **Install:** `sudo "$PWD/install.sh"`. Read what it says it will do with
    the saved copy during its 10 s pause.
 3. **Smoke check, straight after:** exactly one "Core Audio Driver
-   (Paradiso.driver)" process, with a new pid and start time against the
+   (Anyway.driver)" process, with a new pid and start time against the
    step-0 baseline
-   (`ps -axo pid,lstart,command | grep '[C]ore Audio Driver (Paradiso.driver)'`);
+   (`ps -axo pid,lstart,command | grep '[C]ore Audio Driver (Anyway.driver)'`);
    `anyway-card status` says "plug-in says: ready", with no "the clock
    moves only during IO"; no "Core Audio Driver" crash report beyond the
    step-0 listings in
@@ -1053,7 +1072,7 @@ and `cargo build --release -p anyway-cli` at the repository root for
    exact, against the 1,504 to 322,176 zero frames before the lock in "Loops
    on one Mac".
 7. **Idle CPU of the driver helper:** with no program and no owner,
-   `ps -o time=` of "Core Audio Driver (Paradiso.driver)" over 60 s (as in
+   `ps -o time=` of "Core Audio Driver (Anyway.driver)" over 60 s (as in
    the channel-count table above). Expected: indistinguishable from 0 %.
    Also check `anyway-card status` shows `frame now` moving and the rate
    at +0.0.
@@ -1090,7 +1109,7 @@ network unplugged (Wi-Fi only). Steps 3 to 9, 11 and 12 of the list above
 were run, about three to ten minutes after the install; the bench was the
 only program on the card.
 
-- **Smoke check:** one "Core Audio Driver (Paradiso.driver)" process,
+- **Smoke check:** one "Core Audio Driver (Anyway.driver)" process,
   started at the install; `status` said "plug-in says: ready" with no "the
   clock moves only during IO"; no new crash report; the counts (16 and 16)
   survived. The step-0 baseline and the status watch through the install
@@ -1100,7 +1119,7 @@ only program on the card.
   status sample with no owner and no program, at +0.0 ppm.
 - **Lock with no program open (step 4, domain 100, this Mac the clock, over
   Wi-Fi):** `card --grandmaster --domain 100 --priority1 1 --send
-  "Anyway Stream Loop@1-2" --receive "Anyway Stream Loop@1-2"` printed "PTP
+  "Anyway Loop@1-2" --receive "Anyway Loop@1-2"` printed "PTP
   grandmaster (this machine)" 3.1 s after its start, one "settling on PTP"
   line at 4.1 s and the locked line at 5.1 s, with no program using the
   card and never "waiting for a program to use the card". Input frames
@@ -1159,8 +1178,8 @@ only program on the card.
   exact, 1,504 zero, 0 wrong, 0 stray, round trip 480, resyncs 0.
 
 - **Domain 0, the AVIO's clock over the wire, on battery (steps 4, 6 and
-  13), measured later that day:** `card --send "Anyway Stream Loop@1-2" --receive
-  "Anyway Stream Loop@1-2"` with no program open printed "PTP locked" 2.1 s after
+  13), measured later that day:** `card --send "Anyway Loop@1-2" --receive
+  "Anyway Loop@1-2"` with no program open printed "PTP locked" 2.1 s after
   its start, nine "settling on PTP" lines, and the locked line at 12.1 s
   (the lock's drift estimate moved from 0 to -15 ppm in those seconds;
   jitter 27 to 54 µs), never "waiting for a program to use the card".
@@ -1176,7 +1195,7 @@ Not yet measured on this build: sleep with the command running, and a long
 run.
 
 **From now on, at every install and every uninstall:** check that exactly
-one "Core Audio Driver (Paradiso.driver)" process runs afterwards (none
+one "Core Audio Driver (Anyway.driver)" process runs afterwards (none
 after an uninstall), with a new pid. With the idle ticker, a helper that
 survived would be a second writer of the card time.
 
@@ -1247,7 +1266,7 @@ before the move, frame for frame:
 
 | Run | Exact | Zero | Wrong | Stray | Round trip |
 |---|---|---|---|---|---|
-| 2 channels, `"Anyway Stream Loop@1-2"` both ways | 2,879,520 | 1,504 | 0 | 0 | 480 |
+| 2 channels, `"Anyway Loop@1-2"` both ways | 2,879,520 | 1,504 | 0 | 0 | 480 |
 | Send A from outputs 1-2, B from 3-4; receive A on 9-10, B on 13-14 | 2,878,496 | 1,504 | 0 | 0 | 480 and 480 |
 
 Resyncs 0, lost 0 and late 0 on every status line; each run ended
@@ -1265,7 +1284,7 @@ Resyncs 0, lost 0 and late 0 on every status line; each run ended
   old; the settle timer is read every 50 ms, the refused real-time note once
   a second.
 - A stream the browser finds can be joined up to 50 ms later.
-- A card owned by the Cielo engine adds "It is the Cielo engine: stop the
+- A card owned by Anyway Route (the Cielo engine before the rename) adds "It is the Anyway Route engine: stop the
   Anyway Stream service first."
 - Without `--grandmaster` the PTP service gets priority1 255 (no effect: it
   cannot be master).
@@ -1395,7 +1414,7 @@ installed: the installed plug-in reports no version).
 
 - **The latency margins are constants.** The owner's input lead (144 frames)
   and output lag (48) are not settings, and `status` does not show them.
-- **uninstall.sh leaves the shared memory object** `/paradiso-card` until
+- **uninstall.sh leaves the shared memory object** `/anyway-card` until
   the Mac restarts.
 - **Any header change must bump the layout version.** Before the plug-in was
   installed the header could gain fields freely; now an owner built against
@@ -1432,13 +1451,13 @@ installed: the installed plug-in reports no version).
 
 ## For Chase to try by hand
 
-- Sound settings: Anyway Stream listed for input and output; choosing it and
+- Sound settings: Anyway Card listed for input and output; choosing it and
   choosing something else again.
-- QuickTime Player: a new audio recording from Anyway Stream with
+- QuickTime Player: a new audio recording from Anyway Card with
   `anyway-card tone --level -20` running (expect a clean 1 kHz at -20 dBFS).
-- A DAW (Logic or Reaper): Anyway Stream as input and output at 64 channels with
+- A DAW (Logic or Reaper): Anyway Card as input and output at 64 channels with
   `anyway-card loop`, record what it plays; change the count while it is open.
-- Smaart: Anyway Stream as the measurement and reference input with
+- Smaart: Anyway Card as the measurement and reference input with
   `anyway-card loop` and Smaart's generator playing to it: the transfer function
   should be flat with a fixed delay of 192 frames (4.0 ms) plus Smaart's own
   buffering.

@@ -337,7 +337,7 @@ const SECURE_TEXT: &str = "v=0\r\n\
     a=rtpmap:97 L24/48000/2\r\n\
     a=ptime:1\r\n\
     a=key-mgmt:mikey AQAFgBEiM0QBAA==\r\n\
-    a=x-paradiso-sdp-auth:QUJD\r\n";
+    a=x-anyway-sdp-auth:QUJD\r\n";
 
 /// Reads what the description says of its protected streams, checking
 /// that each maps back to a section and its key lines are slices of it.

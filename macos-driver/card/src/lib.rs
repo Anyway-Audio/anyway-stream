@@ -93,16 +93,16 @@ impl std::fmt::Display for AttachError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             AttachError::NotInstalled => {
-                f.write_str("The Paradiso sound card is not installed (run macos-driver/install.sh).")
+                f.write_str("The Anyway Card is not installed (run macos-driver/install.sh).")
             }
             AttachError::Version { found, expected } => write!(
                 f,
-                "The Paradiso sound card is layout version {found}, this program needs version {expected}: reinstall the card (run macos-driver/install.sh)."
+                "The Anyway Card is layout version {found}, this program needs version {expected}: reinstall the card (run macos-driver/install.sh)."
             ),
             AttachError::Busy { pid } => {
-                write!(f, "Another program (process {pid}) is using the Paradiso sound card.")
+                write!(f, "Another program (process {pid}) is using the Anyway Card.")
             }
-            AttachError::Os(e) => write!(f, "Cannot reach the Paradiso sound card's memory: {e}"),
+            AttachError::Os(e) => write!(f, "Cannot reach the Anyway Card's memory: {e}"),
         }
     }
 }

@@ -10,7 +10,7 @@
 //! text, three lines:
 //!
 //! ```text
-//! paradiso-key 1
+//! anyway-key 1
 //! name: studio-a
 //! key: <64 hexadecimal digits>
 //! ```
@@ -45,7 +45,7 @@ pub(crate) const MAX_NAME_LEN: usize = 64;
 /// well under this.
 pub(crate) const MAX_FILE_LEN: usize = 512;
 
-const MAGIC: &str = "paradiso-key 1";
+const MAGIC: &str = "anyway-key 1";
 
 /// A pre-shared key and its name. The key is wiped when dropped and never
 /// printed: `Debug` shows the name only.
@@ -100,7 +100,7 @@ impl fmt::Display for KeyFileError {
             ),
             KeyFileError::NotAFile => write!(f, "not a regular file"),
             KeyFileError::TooLarge => write!(f, "longer than {MAX_FILE_LEN} bytes: not a key file"),
-            KeyFileError::Format(what) => write!(f, "not a Paradiso key file: {what}"),
+            KeyFileError::Format(what) => write!(f, "not an Anyway Stream key file: {what}"),
             KeyFileError::BadName => write!(
                 f,
                 "a key name is 1 to {MAX_NAME_LEN} ASCII letters, digits, '.', '_' or '-'"
@@ -328,9 +328,7 @@ pub(crate) fn parse(text: &[u8]) -> Result<Psk, KeyFileError> {
         .unwrap_or(text);
     let mut lines = text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l));
     if lines.next() != Some(MAGIC) {
-        return Err(KeyFileError::Format(
-            "the first line is not `paradiso-key 1`",
-        ));
+        return Err(KeyFileError::Format("the first line is not `anyway-key 1`"));
     }
     let name = lines
         .next()
@@ -417,7 +415,7 @@ mod tests {
         0x0f, 0xf0, 0xe1, 0xd2, 0xc3, 0xb4, 0xa5, 0x96, 0x87, 0x78, 0x69, 0x5a, 0x4b, 0x3c, 0x2d,
         0x1e, 0x0f,
     ];
-    const TEXT: &str = "paradiso-key 1\n\
+    const TEXT: &str = "anyway-key 1\n\
         name: studio-a\n\
         key: 000102030405060708090a0b0c0d0e0ff0e1d2c3b4a5968778695a4b3c2d1e0f\n";
 
@@ -575,7 +573,7 @@ mod tests {
         // As a fuzz target would drive it: arbitrary bytes, and text made
         // of the format's own pieces in random order and number.
         let pieces: [&[u8]; 9] = [
-            b"paradiso-key 1",
+            b"anyway-key 1",
             b"name: ",
             b"key: ",
             b"studio-a",
@@ -629,13 +627,13 @@ mod tests {
         let crlf = TEXT
             .replace('\n', "\r\n")
             .to_uppercase()
-            .replace("PARADISO-KEY", "paradiso-key")
+            .replace("ANYWAY-KEY", "anyway-key")
             .replace("NAME: STUDIO-A", "name: studio-a")
             .replace("KEY: ", "key: ");
         assert_eq!(parse(crlf.as_bytes()).unwrap().key(), &KEY);
         assert_eq!(parse(TEXT.trim_end().as_bytes()).unwrap().key(), &KEY);
         let bad = [
-            TEXT.replace("paradiso-key 1", "paradiso-key 2"),
+            TEXT.replace("anyway-key 1", "anyway-key 2"),
             TEXT.replace("name: ", "name:"),
             TEXT.replace("name: studio-a", "name: studio a"),
             TEXT.replace("name: studio-a", "name: "),

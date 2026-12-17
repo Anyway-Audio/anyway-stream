@@ -12,7 +12,7 @@ categories = ["multimedia::audio", "command-line-utilities"]
 readme = "../../README.md"
 
 [[bin]]
-name = "paradiso"
+name = "anyway"
 path = "src/main.rs"
 
 [dependencies]

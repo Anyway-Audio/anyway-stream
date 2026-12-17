@@ -23,7 +23,7 @@ struct Args {
     #[arg(long, default_value_t = 600)]
     seconds: u64,
     /// Capture endpoint whose friendly name contains this text.
-    #[arg(long, default_value = "Paradiso")]
+    #[arg(long, default_value = "Anyway Card")]
     device: String,
     /// The tone the card sends, in Hz.
     #[arg(long, default_value_t = 1000.0)]

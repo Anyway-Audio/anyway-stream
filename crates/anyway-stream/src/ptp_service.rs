@@ -1380,7 +1380,7 @@ impl PtpService {
     /// `network`, so that two test processes can serve and follow without
     /// the privilege PTP's own ports need. Refuses any interface but
     /// loopback unless the environment sets
-    /// `PARADISO_PTP_TEST_ALLOW_NETWORK=1`, since a clock serving on a real
+    /// `ANYWAY_STREAM_PTP_TEST_ALLOW_NETWORK=1`, since a clock serving on a real
     /// network disturbs every PTP device on it. On loopback its multicast
     /// has a time to live of 0, so it never leaves this machine.
     #[cfg(feature = "test-hooks")]
@@ -1390,13 +1390,14 @@ impl PtpService {
         config: PtpConfig,
         network: TestNetwork,
     ) -> io::Result<Self> {
-        let allowed = std::env::var("PARADISO_PTP_TEST_ALLOW_NETWORK").is_ok_and(|v| v == "1");
+        let allowed =
+            crate::env_alias::var("ANYWAY_STREAM_PTP_TEST_ALLOW_NETWORK").is_ok_and(|v| v == "1");
         if !interface.is_loopback() && !allowed {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!(
                     "a test PTP clock runs on loopback only, not {interface}; \
-                     set PARADISO_PTP_TEST_ALLOW_NETWORK=1 to allow it"
+                     set ANYWAY_STREAM_PTP_TEST_ALLOW_NETWORK=1 to allow it"
                 ),
             ));
         }
@@ -2912,7 +2913,7 @@ mod tests {
     #[cfg(feature = "test-hooks")]
     #[test]
     fn a_test_clock_refuses_an_interface_other_than_loopback() {
-        if std::env::var("PARADISO_PTP_TEST_ALLOW_NETWORK").is_ok() {
+        if crate::env_alias::var("ANYWAY_STREAM_PTP_TEST_ALLOW_NETWORK").is_ok() {
             return;
         }
         let network = TestNetwork {

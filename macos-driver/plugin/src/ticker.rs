@@ -80,7 +80,7 @@ fn spawn(f: impl FnOnce() + Send + 'static) -> std::io::Result<JoinHandle<()>> {
         return Err(std::io::Error::other("refused for a test"));
     }
     std::thread::Builder::new()
-        .name("paradiso-card-clock".into())
+        .name("anyway-card-clock".into())
         .spawn(f)
 }
 

@@ -35,7 +35,7 @@ made under the old names.
 
 - `anyway-stream-proto` and `anyway-dns` continue the frozen `paradiso-proto`
   and `paradiso-dns` with the same public API.
-- Environment variables: each `PARADISO_*` variable is now `ANYWAY_STREAM_*`
+- Environment variables: each `ANYWAY_STREAM_*` variable is now `ANYWAY_STREAM_*`
   (see the CHANGELOG, "Changed"). The old name is still read, with a note on
   stderr, for one release.
 - Anything stored or announced under the old names (a stream's default name,

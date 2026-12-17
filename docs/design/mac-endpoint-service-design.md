@@ -11,7 +11,7 @@ built on branch `card-bridge`.
 ## Intent and why
 
 The maintainer wants a 1.0 a person who is not a developer can use: install one package on a Mac and
-from then on "Anyway Stream" is a sound card in every program and a device on the network. Nothing
+from then on "Anyway Card" is a sound card in every program and a device on the network. Nothing
 runs in a Terminal window. It is patched from the Cielo controller (Limoncielo) over AES70 like
 any other Cielo device ("it will broadcast as a normal device and then be patched using
 Cielo"), and the patch survives restart, sleep and a crash. Today the card is solid (bit-exact

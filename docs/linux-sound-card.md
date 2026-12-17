@@ -16,17 +16,17 @@ main plus the playout and integer-sample changes (#14, #16).
 Two PipeWire modules make a card any program can play to:
 
     pactl load-module module-null-sink sink_name=anyway_card \
-        sink_properties=device.description=Anyway Stream rate=48000 channels=2
-    pactl load-module module-remap-source master=paradiso_card.monitor \
+        sink_properties=device.description=Anyway Card rate=48000 channels=2
+    pactl load-module module-remap-source master=anyway_card.monitor \
         source_name=anyway_tap
 
     PIPEWIRE_NODE=anyway_tap anyway send --input-device pipewire ...
 
-"Anyway Stream" then appears as an output in every program and in the desktop's
+"Anyway Card" then appears as an output in every program and in the desktop's
 sound settings, and what is played to it goes out as an AES67 stream. The
 second module is needed because the ALSA route Anyway Stream uses will not
 capture from an output directly: pointed at `anyway_card` or
-`paradiso_card.monitor` it silently captured the default microphone
+`anyway_card.monitor` it silently captured the default microphone
 instead. `pactl unload-module` with the two numbers printed removes them;
 they do not survive a restart of PipeWire.
 
@@ -232,14 +232,14 @@ no dependency:
 
     sudo dnf install -y pipewire-devel clang-devel   # PipeWire 0.3.50 or later
     cargo build --release -p anyway-cli --features pipewire
-    anyway send --card            # the card is named "Anyway Stream"
+    anyway send --card            # the card is named "Anyway"
     anyway send --card "Studio"   # or as you like
 
 (`clang-devel` is for the PipeWire binding, which reads PipeWire's C
 headers when it is built. The builds measured here used a libclang from
 elsewhere; the package itself was not installed or tried.)
 
-"Anyway Stream" then appears as an output in every program. It is a PipeWire
+"Anyway Card" then appears as an output in every program. It is a PipeWire
 stream that drives its graph (`PW_STREAM_FLAG_DRIVER`, `node.driver`,
 `priority.driver = 30000`, a forced quantum). The sender's loop, which
 already wakes when each packet is due by the network's clock, starts a
@@ -370,7 +370,7 @@ Not done or not known:
 
 `anyway receive <stream> --card` makes a second kind of card, one
 programs record from. It appears in PipeWire as an input called
-"Anyway Stream in" (or the name given), and a program recording from it gets
+"Anyway in" (or the name given), and a program recording from it gets
 the samples that were sent, at the network's rate, with nothing
 resampled.
 
@@ -598,7 +598,7 @@ How it is made:
   in step every 20 ms when the graph runs at another rate, as on `receive
   --card`;
 - each card's two nodes have a `node.group` of their own
-  (`paradiso-bridge-<pid>-<n>`), so no two cards share a driver.
+  (`anyway-card-<pid>-<n>`), so no two cards share a driver.
 
 When the bridge is off the card (its real-time thread stopped for a move,
 parked for a remake, attaching the card again, stopped by itself, or not

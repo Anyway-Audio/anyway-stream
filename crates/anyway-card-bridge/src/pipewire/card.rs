@@ -168,7 +168,7 @@ impl Default for PwCardConfig {
     /// graph.
     fn default() -> PwCardConfig {
         PwCardConfig {
-            name: "Paradiso bridge".into(),
+            name: "Anyway Card".into(),
             channels: (2, 2),
             rate: CARD_RATE,
             force_shared_rate: false,
@@ -409,7 +409,7 @@ impl PwCard {
         let plan = Plan {
             name: config.name.clone(),
             group: format!(
-                "paradiso-bridge-{}-{}",
+                "anyway-card-{}-{}",
                 std::process::id(),
                 CARDS.fetch_add(1, Ordering::Relaxed)
             ),
@@ -418,7 +418,7 @@ impl PwCard {
             width: config.channels,
         };
         let thread = std::thread::Builder::new()
-            .name("paradiso-pw-card".into())
+            .name("anyway-pw-card".into())
             .spawn({
                 let shared = shared.clone();
                 move || run(plan, shared, asked, first)
@@ -1382,14 +1382,14 @@ fn make_streams<'c>(
     if let Some(force) = plan.force {
         source_props.insert(FORCE_RATE, force.to_string());
     }
-    let source = pw::stream::StreamBox::new(context.core, "paradiso-bridge", source_props)?;
+    let source = pw::stream::StreamBox::new(context.core, "anyway-card", source_props)?;
     let sink_props = common_props(
         plan,
         "Audio/Sink",
         &format!("{} outputs", plan.name),
         timing,
     );
-    let sink = pw::stream::StreamBox::new(context.core, "paradiso-bridge", sink_props)?;
+    let sink = pw::stream::StreamBox::new(context.core, "anyway-card", sink_props)?;
 
     // Runs on PipeWire's data thread: no locks, no memory asked for. The
     // `DataSide`s are reached from there by their rule.
@@ -1537,7 +1537,7 @@ mod tests {
     #[test]
     #[ignore = "makes nodes in the real PipeWire graph: run by hand on a bench"]
     fn the_card_is_made_and_taken_down() {
-        let mut card = PwCard::new(PwCardConfig::named("Paradiso bridge test")).unwrap();
+        let mut card = PwCard::new(PwCardConfig::named("Anyway Card test")).unwrap();
         assert_eq!(card.channels(), (2, 2));
         card.set_channels(4, 2).unwrap();
         assert_eq!(card.channels(), (4, 2));

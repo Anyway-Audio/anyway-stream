@@ -6,10 +6,10 @@
 //! macOS). Run by hand, by a person, on a machine whose responder is
 //! running:
 //!
-//! `PARADISO_MDNS_SYSTEM_TESTS=1 cargo test -p anyway-dns --features std --test driver_system -- --ignored --nocapture --test-threads=1`
+//! `ANYWAY_STREAM_MDNS_SYSTEM_TESTS=1 cargo test -p anyway-dns --features std --test driver_system -- --ignored --nocapture --test-threads=1`
 //!
 //! Ignored by default, and each test does nothing unless
-//! `PARADISO_MDNS_SYSTEM_TESTS=1`. Our drivers use the loopback interface
+//! `ANYWAY_STREAM_MDNS_SYSTEM_TESTS=1`. Our drivers use the loopback interface
 //! only (`InterfaceChoice::Addresses([127.0.0.1])`), so nothing they send
 //! leaves the machine; but they share port 5353 with the system's
 //! responder, and `daemon_lookups_still_work` asks the system's responder
@@ -22,15 +22,18 @@
 //! `unicast_to_port_5353` (who gets a unicast query to port 5353 while
 //! our driver shares the port) and `holds_a_registration` (a service
 //! registered on the one interface whose address is in
-//! `PARADISO_MDNS_INTERFACE`, held for `PARADISO_MDNS_HOLD` seconds,
+//! `ANYWAY_STREAM_MDNS_INTERFACE`, held for `ANYWAY_STREAM_MDNS_HOLD` seconds,
 //! 30 by default, with the driver's counts printed every 2 s; watch it
-//! with `dns-sd -B _paradiso-test._tcp` or `avahi-browse
-//! _paradiso-test._tcp`, and pull the interface to see it return).
+//! with `dns-sd -B _anyway-test._tcp` or `avahi-browse
+//! _anyway-test._tcp`, and pull the interface to see it return).
 //!
 //! The lookup is `avahi-resolve-host-name -4 <host>.local` on Linux and
 //! `dns-sd -G v4 <host>.local` on macOS (stopped after 5 s), or the
-//! command in `PARADISO_MDNS_LOOKUP`, given the name as its argument; it
+//! command in `ANYWAY_STREAM_MDNS_LOOKUP`, given the name as its argument; it
 //! must print an IPv4 address.
+
+#[path = "../../../testsupport/env_alias.rs"]
+mod env_alias;
 
 use std::net::{Ipv4Addr, UdpSocket};
 use std::process::{Command, Stdio};
@@ -43,9 +46,9 @@ use anyway_dns::sd::ServiceType;
 use anyway_dns::Name;
 
 fn enabled() -> bool {
-    let on = std::env::var("PARADISO_MDNS_SYSTEM_TESTS").is_ok_and(|v| v == "1");
+    let on = env_alias::var("ANYWAY_STREAM_MDNS_SYSTEM_TESTS").is_ok_and(|v| v == "1");
     if !on {
-        eprintln!("skipped: set PARADISO_MDNS_SYSTEM_TESTS=1 to run (by hand, see the file)");
+        eprintln!("skipped: set ANYWAY_STREAM_MDNS_SYSTEM_TESTS=1 to run (by hand, see the file)");
     }
     on
 }
@@ -64,9 +67,9 @@ fn binds_beside_system_responder() {
     if !enabled() {
         return;
     }
-    let publisher = on_loopback("paradiso-system-test-a.local");
-    let browser = on_loopback("paradiso-system-test-b.local");
-    let kind = ServiceType::new("_paradiso-test._tcp", "local").unwrap();
+    let publisher = on_loopback("anyway-system-test-a.local");
+    let browser = on_loopback("anyway-system-test-b.local");
+    let kind = ServiceType::new("_anyway-test._tcp", "local").unwrap();
     let browse = browser.browse(vec![kind.clone()]).unwrap();
     let _registration = publisher
         .register(ServiceSpec::new("System Test", kind, 9000))
@@ -105,11 +108,14 @@ fn host_name() -> String {
 
 /// Runs the system's lookup of `name`: whether it printed an IPv4 address.
 fn daemon_lookup(name: &str) -> bool {
-    let (program, mut args): (String, Vec<String>) = match std::env::var("PARADISO_MDNS_LOOKUP") {
-        Ok(command) => (command, vec![]),
-        Err(_) if cfg!(target_os = "macos") => ("dns-sd".into(), vec!["-G".into(), "v4".into()]),
-        Err(_) => ("avahi-resolve-host-name".into(), vec!["-4".into()]),
-    };
+    let (program, mut args): (String, Vec<String>) =
+        match env_alias::var("ANYWAY_STREAM_MDNS_LOOKUP") {
+            Ok(command) => (command, vec![]),
+            Err(_) if cfg!(target_os = "macos") => {
+                ("dns-sd".into(), vec!["-G".into(), "v4".into()])
+            }
+            Err(_) => ("avahi-resolve-host-name".into(), vec!["-4".into()]),
+        };
     args.push(name.into());
     let mut child = Command::new(&program)
         .args(&args)
@@ -144,8 +150,8 @@ fn daemon_lookups_still_work() {
         daemon_lookup(&name),
         "the system's responder must answer before the test means anything"
     );
-    let publisher = on_loopback("paradiso-system-test-c.local");
-    let kind = ServiceType::new("_paradiso-test._tcp", "local").unwrap();
+    let publisher = on_loopback("anyway-system-test-c.local");
+    let kind = ServiceType::new("_anyway-test._tcp", "local").unwrap();
     let browse = publisher.browse(vec![kind.clone()]).unwrap();
     let _registration = publisher
         .register(ServiceSpec::new("System Test", kind, 9000))
@@ -160,12 +166,12 @@ fn daemon_lookups_still_work() {
 }
 
 /// The interface the hand checks use: the address in
-/// `PARADISO_MDNS_INTERFACE`.
+/// `ANYWAY_STREAM_MDNS_INTERFACE`.
 fn hand_check_interface() -> Ipv4Addr {
-    std::env::var("PARADISO_MDNS_INTERFACE")
+    env_alias::var("ANYWAY_STREAM_MDNS_INTERFACE")
         .ok()
         .and_then(|text| text.parse().ok())
-        .expect("PARADISO_MDNS_INTERFACE is this machine's IPv4 address on the network to use")
+        .expect("ANYWAY_STREAM_MDNS_INTERFACE is this machine's IPv4 address on the network to use")
 }
 
 /// A driver on port 5353 on the one interface holding `address`.
@@ -244,7 +250,7 @@ fn unicast_to_port_5353() {
         before > 0,
         "the system's responder must answer unicast queries before the check means anything"
     );
-    let driver = on_interface("paradiso-system-test-d.local", address);
+    let driver = on_interface("anyway-system-test-d.local", address);
     std::thread::sleep(Duration::from_secs(1));
     let quiet_start = driver.stats().unwrap();
     std::thread::sleep(Duration::from_secs(2));
@@ -276,13 +282,13 @@ fn holds_a_registration() {
         return;
     }
     let address = hand_check_interface();
-    let hold = std::env::var("PARADISO_MDNS_HOLD")
+    let hold = env_alias::var("ANYWAY_STREAM_MDNS_HOLD")
         .ok()
         .and_then(|text| text.parse().ok())
         .unwrap_or(30);
-    let publisher = on_interface("paradiso-system-test-e.local", address);
-    let browser = on_interface("paradiso-system-test-f.local", address);
-    let kind = ServiceType::new("_paradiso-test._tcp", "local").unwrap();
+    let publisher = on_interface("anyway-system-test-e.local", address);
+    let browser = on_interface("anyway-system-test-f.local", address);
+    let kind = ServiceType::new("_anyway-test._tcp", "local").unwrap();
     let browse = browser.browse(vec![kind.clone()]).unwrap();
     let _registration = publisher
         .register(ServiceSpec::new("Hand Check", kind, 9000))

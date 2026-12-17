@@ -12,9 +12,9 @@
 //! then sends on.
 //!
 //! Built only with the `test-hooks` feature, ignored by default, and does
-//! nothing unless `PARADISO_PTP_TESTS=1`, as `ptp_master.rs`:
+//! nothing unless `ANYWAY_STREAM_PTP_TESTS=1`, as `ptp_master.rs`:
 //!
-//! `PARADISO_PTP_TESTS=1 cargo test -p anyway-stream --features test-hooks --test send_no_alloc_clock -- --ignored --nocapture`
+//! `ANYWAY_STREAM_PTP_TESTS=1 cargo test -p anyway-stream --features test-hooks --test send_no_alloc_clock -- --ignored --nocapture`
 //!
 //! The clock service is `PtpService::start_for_test`, on loopback only,
 //! on high ports and a multicast group of its own with a time to live of
@@ -26,6 +26,9 @@
 //! of the interface, not the TTL. The thread-name check reads
 //! `/proc/self/task` and runs on Linux only; elsewhere the test says it
 //! was skipped.
+
+#[path = "../../../testsupport/env_alias.rs"]
+mod env_alias;
 
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -56,10 +59,10 @@ fn thread_names() -> Option<Vec<String>> {
 }
 
 #[test]
-#[ignore = "runs a PTP clock on loopback; set PARADISO_PTP_TESTS=1 and pass --ignored"]
+#[ignore = "runs a PTP clock on loopback; set ANYWAY_STREAM_PTP_TESTS=1 and pass --ignored"]
 fn sending_a_stream_with_a_clock_service_allocates_nothing_and_starts_no_thread() {
-    if !std::env::var("PARADISO_PTP_TESTS").is_ok_and(|v| v == "1") {
-        eprintln!("skipped: set PARADISO_PTP_TESTS=1 to run");
+    if !env_alias::var("ANYWAY_STREAM_PTP_TESTS").is_ok_and(|v| v == "1") {
+        eprintln!("skipped: set ANYWAY_STREAM_PTP_TESTS=1 to run");
         return;
     }
     let mut config = PtpConfig::serve_if_alone(0);
@@ -128,7 +131,7 @@ fn sending_a_stream_with_a_clock_service_allocates_nothing_and_starts_no_thread(
     match (before, thread_names()) {
         (Some(before), Some(after)) => {
             assert!(
-                !after.iter().any(|name| name.starts_with("paradiso-grand")),
+                !after.iter().any(|name| name.starts_with("anyway-grand")),
                 "{after:?}"
             );
             assert_eq!(after.len(), before.len(), "{before:?} then {after:?}");

@@ -444,7 +444,7 @@ impl Mdns {
         let now = driver.now();
         driver.rescan(now);
         let thread = std::thread::Builder::new()
-            .name("paradiso-mdns".into())
+            .name("anyway-mdns".into())
             .spawn(move || driver.run(inbox))?;
         Ok(Mdns {
             shared: Arc::new(Shared {

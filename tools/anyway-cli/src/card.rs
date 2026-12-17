@@ -949,7 +949,7 @@ mod pw {
         let seen_rate = graph_rate.clone();
         let node_name = name.to_owned();
         let thread = std::thread::Builder::new()
-            .name("paradiso-card".into())
+            .name("anyway-card".into())
             .spawn(move || {
                 if let Err(error) = run(
                     &node_name,
@@ -1094,7 +1094,7 @@ mod pw {
         if let Some(force) = force {
             props.insert(anyway_card_bridge::pipewire::FORCE_RATE, force.to_string());
         }
-        let stream = pw::stream::StreamBox::new(core, "paradiso", props)?;
+        let stream = pw::stream::StreamBox::new(core, "anyway", props)?;
 
         // Runs on PipeWire's real-time thread: no locks, no memory asked for.
         let mut scratch: Vec<f32> = vec![0.0; 8192 * channels];
@@ -1627,7 +1627,7 @@ mod tests {
     #[ignore = "needs a running PipeWire, and makes a sound card in it for a second"]
     fn a_card_at_96_khz_learns_the_graphs_rate() {
         let (packets, cycle) = cycle_for(96_000, 96, 5);
-        let mut card = start("Paradiso rate check", 2, 96_000, 96, cycle, None).unwrap();
+        let mut card = start("Anyway rate check", 2, 96_000, 96, cycle, None).unwrap();
         let (graph, missed, skipped, per_cycle) = run_card(&mut card, 96, packets, cycle, 96_000);
         eprintln!(
             "{graph:?}, over the last second {per_cycle:.3} frames a cycle (of {cycle}), \
@@ -1646,7 +1646,7 @@ mod tests {
     #[ignore = "bench only: forces the running PipeWire graph's rate; never on a shared machine"]
     fn b1_a_forced_card_moves_an_idle_graph() {
         use crate::rate_match::{judge, MATCH_PROBE_NS};
-        let name = "Paradiso match check";
+        let name = "Anyway match check";
         assert_eq!(judge(false), Ok(Ok(Vec::new())), "PipeWire is not idle");
         let (packets, cycle) = cycle_for(44_100, 48, 5);
         let mut card = start(name, 2, 44_100, 48, cycle, Some(44_100)).unwrap();
@@ -1667,7 +1667,7 @@ mod tests {
     #[ignore = "needs a running PipeWire, and makes a sound card in it for a few seconds"]
     fn a_card_at_44_1_khz_in_another_graph_loses_what_its_plan_says() {
         let (packets, cycle) = cycle_for(44_100, 48, 5);
-        let mut card = start("Paradiso rate check 44.1", 2, 44_100, 48, cycle, None).unwrap();
+        let mut card = start("Anyway rate check 44.1", 2, 44_100, 48, cycle, None).unwrap();
         let (graph, missed, skipped, per_cycle) = run_card(&mut card, 48, packets, cycle, 44_100);
         let planned = graph.drift(44_100, cycle) / 48.0;
         // The loss measured apart from the test's pacing: the frames
@@ -1715,7 +1715,7 @@ mod tests {
             48
         };
         let (_, cycle) = cycle_for(rate, packet, 5);
-        let name = format!("Paradiso record check {rate}");
+        let name = format!("Anyway record check {rate}");
         let mut source = start_source(&name, 2, rate, cycle, None).unwrap();
         let file = std::env::temp_dir().join(format!(
             "anyway-record-check-{}-{rate}.wav",

@@ -329,6 +329,8 @@ fn address_made_for(machine: &[u8; 16], interface: &str) -> [u8; 6] {
         // CommonCrypto, in the system library.
         fn CC_SHA256(data: *const std::ffi::c_void, len: u32, md: *mut u8) -> *mut u8;
     }
+    // The label keeps its pre-rename text: changing it would change every
+    // Mac's PTP clock identity once, for a name nobody sees.
     let mut input = b"paradiso clock identity 1\0".to_vec();
     input.extend_from_slice(machine);
     input.extend_from_slice(interface.as_bytes());
@@ -2760,16 +2762,16 @@ mod tests {
     }
 
     /// A bench check: the interface holding the address in
-    /// `PARADISO_WIFI_ADDRESS` (an address this machine has on Wi-Fi)
+    /// `ANYWAY_STREAM_WIFI_ADDRESS` (an address this machine has on Wi-Fi)
     /// reads `Wireless`.
-    /// `PARADISO_WIFI_ADDRESS=<address> cargo test -p anyway-stream --lib wifi_interface_reports_wireless -- --ignored`
+    /// `ANYWAY_STREAM_WIFI_ADDRESS=<address> cargo test -p anyway-stream --lib wifi_interface_reports_wireless -- --ignored`
     #[test]
-    #[ignore = "needs a Wi-Fi interface, named by PARADISO_WIFI_ADDRESS"]
+    #[ignore = "needs a Wi-Fi interface, named by ANYWAY_STREAM_WIFI_ADDRESS"]
     fn wifi_interface_reports_wireless() {
-        let address: Ipv4Addr = std::env::var("PARADISO_WIFI_ADDRESS")
-            .expect("PARADISO_WIFI_ADDRESS names this machine's Wi-Fi address")
+        let address: Ipv4Addr = crate::env_alias::var("ANYWAY_STREAM_WIFI_ADDRESS")
+            .expect("ANYWAY_STREAM_WIFI_ADDRESS names this machine's Wi-Fi address")
             .parse()
-            .expect("PARADISO_WIFI_ADDRESS is an IPv4 address");
+            .expect("ANYWAY_STREAM_WIFI_ADDRESS is an IPv4 address");
         assert_eq!(link_kind(address), LinkKind::Wireless);
     }
 

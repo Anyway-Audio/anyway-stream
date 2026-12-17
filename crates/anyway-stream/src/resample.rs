@@ -534,7 +534,7 @@ mod tests {
                     worst_gain = gain;
                 }
                 worst_residual = worst_residual.max(residual);
-                if std::env::var_os("PARADISO_PRINT_RESPONSE").is_some() {
+                if crate::env_alias::var_os("ANYWAY_STREAM_PRINT_RESPONSE").is_some() {
                     println!(
                         "{rate} Hz, {} taps, {:+} ppm, {frequency} Hz: gain {gain:+.4} dB, residual {residual:.1} dBFS",
                         kernel.taps(),

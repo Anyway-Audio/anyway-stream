@@ -545,7 +545,7 @@ new crate, `crates/anyway-dns`, with its own version line
   - Not run: never beside a real system responder, never on a real
     network. `tests/driver_system.rs` (`binds_beside_system_responder`,
     `daemon_lookups_still_work`, on port 5353 and loopback only, behind
-    `PARADISO_MDNS_SYSTEM_TESTS=1`) is for a person to run. The macOS
+    `ANYWAY_STREAM_MDNS_SYSTEM_TESTS=1`) is for a person to run. The macOS
     socket code (`IP_PKTINFO`, join and `IP_MULTICAST_IF` by address,
     bound to 0.0.0.0, flags from `getifaddrs`) is compiled for
     aarch64-apple-darwin, not run. Windows: CI's "Windows" job (not a
@@ -585,7 +585,7 @@ new crate, `crates/anyway-dns`, with its own version line
     poll).
   - The plain workspace test `a_sent_stream_is_found_and_lost`
     (`crates/anyway-stream/tests/sessions.rs`, run with
-    `PARADISO_TEST_INTERFACE=127.0.0.1`) starts a production driver on
+    `ANYWAY_STREAM_TEST_INTERFACE=127.0.0.1`) starts a production driver on
     port 5353 on loopback, through `Browser::start`: as before this
     branch (the old browser bound 5353 too), but now bound to the group.
   - Not done: IPv6; registration through the system's daemon; a link
@@ -602,7 +602,7 @@ research behind the route is not in the repository.
   every step in bash (`-e -o pipefail`): `cargo clippy --all-targets -D
   warnings` (also with `test-hooks`) and `cargo build` of every package
   Windows builds (`anyway-cli` without `pipewire`; not `macos-driver/`),
-  then `cargo test --workspace` with `PARADISO_TEST_INTERFACE=127.0.0.1`
+  then `cargo test --workspace` with `ANYWAY_STREAM_TEST_INTERFACE=127.0.0.1`
   (left out: `worst_case_memory_at_large_configurations`, 14 minutes, and
   `a_sent_stream_is_found_and_lost`, which would bind 5353 on every
   interface), and the Linux job's loopback `test-hooks` steps (PTP between
@@ -796,7 +796,7 @@ research behind the route is not in the repository.
   command (`ptp-service`, merged). Measured between two processes on one
   Linux machine, over loopback on high ports and a group of their own
   (time to live 0, unprivileged; `crates/anyway-stream/tests/ptp_master.rs`,
-  `--features test-hooks`, `PARADISO_PTP_TESTS=1`, three runs; CI's Linux
+  `--features test-hooks`, `ANYWAY_STREAM_PTP_TESTS=1`, three runs; CI's Linux
   job runs it too): a clock of last resort serves
   6.0 s after it starts; a follower started beside it locks in 1.9 to
   2.0 s; offset within 2.9 to 10.7 µs (largest, over 10 s); with the

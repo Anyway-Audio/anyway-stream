@@ -55,7 +55,7 @@ commit that `main` does not hold.
 
 | Crate | Where | Version line | On crates.io (after 0.1.0-beta.1) |
 |---|---|---|---|
-| `anyway-dns` | `crates/anyway-dns` | its own (`version` in its Cargo.toml): released only when it changes, because Anyway Stream and Primo Mobile both pin it | 0.1.0-beta.1 |
+| `anyway-dns` | `crates/anyway-dns` | its own (`version` in its Cargo.toml): released only when it changes, because Anyway Stream and Anyway Control both pin it | 0.1.0-beta.1 |
 | `anyway-stream-proto` | `crates/anyway-stream-proto` | its own: held at the last published version until it changes | 0.1.0-beta.1 |
 | `anyway-stream` | `crates/anyway-stream` | the workspace's (`[workspace.package] version`) | 0.1.0-beta.1 |
 | `anyway-stream-audio` | `crates/anyway-stream-audio` | the workspace's | 0.1.0-beta.1 |
@@ -115,8 +115,8 @@ A version bump moves:
 - `Cargo.lock` and `macos-driver/Cargo.lock` (`cargo update -w`, and in
   macos-driver/ `cargo update -w`).
 
-`git grep -n 'version = "=' -- '*Cargo.toml'` lists every pin. Primo
-Mobile pins `anyway-dns` too: a new `anyway-dns` is a change there.
+`git grep -n 'version = "=' -- '*Cargo.toml'` lists every pin. Anyway
+Control pins `anyway-dns` too: a new `anyway-dns` is a change there.
 
 ## Before publishing
 
@@ -128,7 +128,7 @@ On the release commit, on `main` with CI green:
    true on the commit.
 2. The privacy scan, with the private deny-list:
 
-       PARADISO_PRIVACY_DENYLIST=/path/outside/the/repository scripts/privacy-scan.sh
+       ANYWAY_STREAM_PRIVACY_DENYLIST=/path/outside/the/repository scripts/privacy-scan.sh
 
    It scans the tracked files and the files of every crate
    `cargo package --list` would put in a `.crate`, in both workspaces.
@@ -250,7 +250,7 @@ What enforces it, read from the repository's rulesets on 2026-12-16
 "release tags: no move, no deletion" is active, has no bypass actors,
 and forbids deletion, update and non-fast-forward of tags matching
 `refs/tags/v*` and `refs/tags/*-v*`, so the per-crate tags
-(`paradiso-dns-v*` and the others) are covered as well as the
+(`anyway-dns-v*` and the others; the old `paradiso-dns-v*` tags are protected the same way) are covered as well as the
 workspace's.
 
 ### Signing a tag

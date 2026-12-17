@@ -279,19 +279,17 @@ pub fn refusal_words(why: &MatchRefusal, rate: u32) -> String {
 pub fn stopped_words(stopped: &Stopped) -> String {
     match stopped {
         Stopped::Busy { pid: Some(pid), .. } => {
-            format!("Another program (process {pid}) took the Paradiso sound card; stopped.")
+            format!("Another program (process {pid}) took the Anyway Card; stopped.")
         }
-        Stopped::Busy { pid: None, .. } => {
-            "Another program took the Paradiso sound card; stopped.".into()
-        }
+        Stopped::Busy { pid: None, .. } => "Another program took the Anyway Card; stopped.".into(),
         Stopped::Resized { now, needs, .. } => format!(
-            "The Paradiso sound card was resized under this command to {} in, {} out; \
+            "The Anyway Card was resized under this command to {} in, {} out; \
              the mapping needs at least {} in, {} out. Stopped.",
             now.0, now.1, needs.0, needs.1
         ),
         Stopped::Failed => "A thread of the card's bridge failed; the card is released.".into(),
         Stopped::TooWide { now, most, .. } => format!(
-            "The Paradiso sound card came back with {} in, {} out, more than the {most} a side \
+            "The Anyway Card came back with {} in, {} out, more than the {most} a side \
              this command handles. Stopped.",
             now.0, now.1
         ),
@@ -796,8 +794,8 @@ pub fn chosen_feed<E: fmt::Display>(
 
 /// What `anyway card` says on a system other than macOS.
 #[cfg(not(target_os = "macos"))]
-pub const NOT_MACOS: &str = "paradiso card is for the Paradiso sound card on macOS. On Linux, \
-     use paradiso send --card and paradiso receive --card (builds with the pipewire feature).";
+pub const NOT_MACOS: &str = "anyway card is for the Anyway Card on macOS. On Linux, \
+     use anyway send --card and anyway receive --card (builds with the pipewire feature).";
 
 #[cfg(test)]
 mod tests {
@@ -965,7 +963,7 @@ mod tests {
         }
         // A stream outside AES67 is labelled, as `discover` labels it.
         for (encoding, payload_type, label) in [
-            (Encoding::F32, 122, "  [F32 (Paradiso only)]"),
+            (Encoding::F32, 122, "  [F32 (Anyway Stream only)]"),
             (Encoding::L20, 120, "  [L20 (not AES67)]"),
             (Encoding::Am824, 121, "  [AM824 1×AES3]"),
         ] {
@@ -1031,7 +1029,7 @@ mod tests {
         let text = stopped_words(&stopped);
         assert_eq!(
             text,
-            "The Paradiso sound card came back with 300 in, 2 out, more than the 256 a side \
+            "The Anyway Card came back with 300 in, 2 out, more than the 256 a side \
              this command handles. Stopped."
         );
     }
@@ -1042,7 +1040,7 @@ mod tests {
         // A card that cannot name the process: none named.
         assert_eq!(
             stopped_words(&Stopped::busy(None)),
-            "Another program took the Paradiso sound card; stopped."
+            "Another program took the Anyway Card; stopped."
         );
     }
 
@@ -1336,12 +1334,12 @@ mod tests {
         let mut streams = Streams {
             feeds: vec![Named::new(
                 FeedId::for_tests(0),
-                "Paradiso Loop".into(),
+                "Anyway Loop".into(),
                 range(1, 2),
             )],
             sends: vec![Named::new(
                 SendId::for_tests(0),
-                "Paradiso Loop".into(),
+                "Anyway Loop".into(),
                 range(1, 2),
             )],
         };
@@ -1374,8 +1372,8 @@ mod tests {
                 Some("PTP grandmaster (this machine) xx-xx-xx-FF-FE-xx-xx-xx")
             ),
             "PTP grandmaster (this machine) xx-xx-xx-FF-FE-xx-xx-xx | resyncs 0 | card: input \
-             frames missing 1464792, lead 85 frames | \"Paradiso Loop\" in 1-2: 1016 pkt/s  \
-             lost 0 late 0 in all  peak -80.0 dBFS | \"Paradiso Loop\" out 1-2: 1018 pkt/s  \
+             frames missing 1464792, lead 85 frames | \"Anyway Loop\" in 1-2: 1016 pkt/s  \
+             lost 0 late 0 in all  peak -80.0 dBFS | \"Anyway Loop\" out 1-2: 1018 pkt/s  \
              peak -80.0 dBFS  4942 sent without the card's audio"
         );
         // Settling long, and why; a send reopened counts from 0 again.
@@ -1395,8 +1393,8 @@ mod tests {
             "settling on PTP for 12 s: waiting for a program to use the card (this card's \
              clock only moves while a program plays or records through it; a newer plug-in \
              keeps the clock moving) | resyncs 1 | card: input frames missing 12, lead n/a, 2 \
-             feed reads too wide to make | \"Paradiso Loop\" in 1-2: silent: its clock is \
-             settling; the card will follow it | \"Paradiso Loop\" out 1-2: 400 pkt/s  peak \
+             feed reads too wide to make | \"Anyway Loop\" in 1-2: silent: its clock is \
+             settling; the card will follow it | \"Anyway Loop\" out 1-2: 400 pkt/s  peak \
              silent  400 sent without the card's audio"
         );
         // Free-running, the receive silent; the card stale.

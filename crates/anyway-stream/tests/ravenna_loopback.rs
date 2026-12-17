@@ -6,13 +6,16 @@
 //! RTSP is added, with its description, and removed by its goodbye.
 //!
 //! Built only with the `test-hooks` feature, ignored by default, and does
-//! nothing unless `PARADISO_MDNS_TESTS=1` (then it fails, never skips):
+//! nothing unless `ANYWAY_STREAM_MDNS_TESTS=1` (then it fails, never skips):
 //!
-//! `PARADISO_MDNS_TESTS=1 cargo test -p anyway-stream --features test-hooks --test ravenna_loopback -- --ignored --nocapture`
+//! `ANYWAY_STREAM_MDNS_TESTS=1 cargo test -p anyway-stream --features test-hooks --test ravenna_loopback -- --ignored --nocapture`
 //!
 //! Never on a real network: both drivers are started for tests, on the
 //! loopback interface only, on 239.255.83.40 and port 47340 instead of
 //! multicast DNS's own, with a multicast time to live of 0.
+
+#[path = "../../../testsupport/env_alias.rs"]
+mod env_alias;
 
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener};
@@ -73,8 +76,8 @@ fn next(browser: &RavennaBrowser, limit: Duration) -> Option<(RavennaEvent, Dura
 #[test]
 #[ignore]
 fn a_registered_session_is_added_then_removed() {
-    if !std::env::var("PARADISO_MDNS_TESTS").is_ok_and(|v| v == "1") {
-        eprintln!("skipped: set PARADISO_MDNS_TESTS=1 to run");
+    if !env_alias::var("ANYWAY_STREAM_MDNS_TESTS").is_ok_and(|v| v == "1") {
+        eprintln!("skipped: set ANYWAY_STREAM_MDNS_TESTS=1 to run");
         return;
     }
     let port = rtsp_server();

@@ -91,7 +91,7 @@ fn choose(candidates: &[Candidate], wanted: &str) -> std::result::Result<usize, 
         .collect();
     match matches.as_slice() {
         [] => Err(format!(
-            "no device named like \"{wanted}\" (see `paradiso devices`)"
+            "no device named like \"{wanted}\" (see `anyway devices`)"
         )),
         [only] => Ok(*only),
         several => {

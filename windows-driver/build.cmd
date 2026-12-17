@@ -2,9 +2,9 @@
 rem SPDX-License-Identifier: AGPL-3.0-or-later
 rem Copyright (C) 2026 Chase Fiore
 rem
-rem Paradiso Windows sound card, STAGE 1 (builds with the EWDK; not yet loaded).
+rem Anyway Card for Windows, STAGE 1 (builds with the EWDK; not yet loaded).
 rem
-rem Builds ParadisoCard.sys (x64), checks the INF with InfVerif /w and gathers
+rem Builds AnywayCard.sys (x64), checks the INF with InfVerif /w and gathers
 rem the driver package (the .sys, the stamped .inf and the unsigned .cat) in
 rem build\<Configuration>\package. Run it inside an EWDK build environment
 rem (the ISO's LaunchBuildEnv.cmd), from any folder:
@@ -26,22 +26,22 @@ if errorlevel 1 (
 set "CONFIG=Release"
 if /i "%~1"=="debug" set "CONFIG=Debug"
 
-msbuild ParadisoCard.vcxproj /nologo /m /p:Configuration=%CONFIG% /p:Platform=x64
+msbuild AnywayCard.vcxproj /nologo /m /p:Configuration=%CONFIG% /p:Platform=x64
 if errorlevel 1 (
     echo build.cmd: the build failed.
     exit /b 1
 )
 
-rem The WDK's own packaging step (ParadisoCard.vcxproj) leaves the package in
-rem %OUT%\ParadisoCard: the .sys, the stamped .inf and the unsigned .cat it
+rem The WDK's own packaging step (AnywayCard.vcxproj) leaves the package in
+rem %OUT%\AnywayCard: the .sys, the stamped .inf and the unsigned .cat it
 rem made with Inf2Cat (/os:10_x64). build.cmd checks the INF and copies them.
 set "OUT=x64\%CONFIG%"
-set "WDKPKG=%OUT%\ParadisoCard"
+set "WDKPKG=%OUT%\AnywayCard"
 set "PKG=build\%CONFIG%\package"
 if exist "build\%CONFIG%" rmdir /s /q "build\%CONFIG%"
 mkdir "%PKG%"
 
-for %%F in (ParadisoCard.sys ParadisoCard.inf ParadisoCard.cat) do (
+for %%F in (AnywayCard.sys AnywayCard.inf AnywayCard.cat) do (
     if not exist "%WDKPKG%\%%F" (
         echo build.cmd: %WDKPKG%\%%F was not produced.
         exit /b 1
@@ -55,7 +55,7 @@ if not exist "%INFVERIF%" (
     echo build.cmd: InfVerif not found at "%INFVERIF%".
     exit /b 1
 )
-"%INFVERIF%" /v /w "%PKG%\ParadisoCard.inf"
+"%INFVERIF%" /v /w "%PKG%\AnywayCard.inf"
 if errorlevel 1 (
     echo build.cmd: InfVerif failed.
     exit /b 1

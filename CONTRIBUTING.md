@@ -215,14 +215,14 @@ The lints and tests behind the test hooks, as the Linux job runs them:
     cargo clippy -p anyway-dns --all-targets --features test-hooks -- -D warnings
     cargo clippy -p anyway-stream-audio --all-targets --features test-hooks -- -D warnings
     cargo clippy -p anyway-bench --all-targets --features test-hooks -- -D warnings
-    PARADISO_TEST_INTERFACE=127.0.0.1 cargo test -p anyway-stream-audio --features test-hooks --test restart --test no_alloc
-    PARADISO_TEST_INTERFACE=127.0.0.1 cargo test -p anyway-stream --features test-hooks --test interface_away
+    ANYWAY_STREAM_TEST_INTERFACE=127.0.0.1 cargo test -p anyway-stream-audio --features test-hooks --test restart --test no_alloc
+    ANYWAY_STREAM_TEST_INTERFACE=127.0.0.1 cargo test -p anyway-stream --features test-hooks --test interface_away
 
 Then PTP and multicast DNS between processes, on loopback only (high
 ports, groups of the tests' own, multicast time to live 0), about three
 minutes: the commands of the Linux job's step "PTP between two processes,
-on loopback" in `.github/workflows/ci.yml`, with `PARADISO_PTP_TESTS=1` and
-`PARADISO_MDNS_TESTS=1` set so that they fail, not skip, where loopback
+on loopback" in `.github/workflows/ci.yml`, with `ANYWAY_STREAM_PTP_TESTS=1` and
+`ANYWAY_STREAM_MDNS_TESTS=1` set so that they fail, not skip, where loopback
 multicast does not work. And `anyway-dns` with no standard library:
 
     rustup target add thumbv7em-none-eabihf
@@ -261,7 +261,7 @@ there only after it is read, and never GPL-2.0-only, nor one that bars
 combination with the GPL family.
 
 The tests that send multicast run on the loopback interface; to run them on
-a real one, set `PARADISO_TEST_INTERFACE` to its IPv4 address (see
+a real one, set `ANYWAY_STREAM_TEST_INTERFACE` to its IPv4 address (see
 [docs/hardware-testing.md](docs/hardware-testing.md)).
 
 A pull request runs all of these on both systems (`.github/workflows/ci.yml`),

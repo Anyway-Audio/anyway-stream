@@ -13,7 +13,7 @@
 //! drops the memberships, which errors its sends give, and that the
 //! address list changes as the hook pretends (see `anyway_stream::link`).
 //!
-//! Loopback only, whatever `PARADISO_TEST_INTERFACE` says: the hook is for
+//! Loopback only, whatever `ANYWAY_STREAM_TEST_INTERFACE` says: the hook is for
 //! the whole process, and this test sends audio and announcements.
 
 use std::net::Ipv4Addr;

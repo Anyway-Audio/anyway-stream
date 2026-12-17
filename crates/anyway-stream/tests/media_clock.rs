@@ -19,6 +19,9 @@
 //! The "PTP" clock here is this machine's own clock, as the sender's is:
 //! what is tested is the arithmetic on it, not PTP.
 
+#[path = "../../../testsupport/env_alias.rs"]
+mod env_alias;
+
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -49,7 +52,7 @@ const MS: i64 = 1_000_000;
 const FAR: u32 = 0x7d00_0000;
 
 /// Whether multicast works on loopback; when it does not, a test that
-/// needs it is skipped, unless `PARADISO_TEST_INTERFACE` is set (as CI
+/// needs it is skipped, unless `ANYWAY_STREAM_TEST_INTERFACE` is set (as CI
 /// sets it), and then it fails.
 fn loopback_multicast() -> bool {
     static WORKS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -76,7 +79,7 @@ fn loopback_multicast() -> bool {
     });
     if !works {
         assert!(
-            std::env::var_os("PARADISO_TEST_INTERFACE").is_none(),
+            env_alias::var_os("ANYWAY_STREAM_TEST_INTERFACE").is_none(),
             "multicast does not work on loopback"
         );
         eprintln!("skipped: multicast does not work on loopback");

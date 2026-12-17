@@ -33,7 +33,7 @@
 
 #[cfg(not(target_os = "macos"))]
 fn main() {
-    eprintln!("live_patch drives the Paradiso sound card, which is macOS only");
+    eprintln!("live_patch drives the Anyway Card, which is macOS only");
     std::process::exit(2);
 }
 

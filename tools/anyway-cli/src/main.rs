@@ -18,6 +18,7 @@ mod rate_match;
 mod wav;
 
 use std::error::Error;
+use std::ffi::OsString;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -127,7 +128,7 @@ fn stopped() -> bool {
 }
 
 #[derive(Parser)]
-#[command(name = "paradiso", version, about = "AES67 audio over IP tools")]
+#[command(name = "anyway", version, about = "AES67 audio over IP tools")]
 struct Cli {
     /// Address of the network interface to use (see `anyway interfaces`)
     #[arg(long, global = true)]
@@ -191,6 +192,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// A part installed beside this command: `anyway route ...` runs
+    /// `anyway-route ...` (Anyway Route), `anyway control ...` runs
+    /// `anyway-control` (Anyway Control), found on PATH
+    #[command(external_subcommand)]
+    Part(Vec<OsString>),
     /// List the network interfaces that can be used, each with its link (wired, wifi or unknown)
     Interfaces,
     /// List the sound card inputs and outputs
@@ -264,7 +270,7 @@ enum Command {
         /// (Linux, in builds with the `pipewire` feature). It asks for the
         /// stream's rate; when PipeWire's graph runs at another rate
         /// PipeWire resamples, and the status line says so
-        #[arg(long, value_name = "NAME", num_args = 0..=1, default_missing_value = "Paradiso in", conflicts_with_all = ["play", "device"])]
+        #[arg(long, value_name = "NAME", num_args = 0..=1, default_missing_value = "Anyway in", conflicts_with_all = ["play", "device"])]
         card: Option<String>,
         /// With --card, how long each of the card's cycles is
         #[arg(long, value_name = "MS", default_value_t = 5, value_parser = clap::value_parser!(u32).range(1..=20))]
@@ -292,7 +298,7 @@ enum Command {
     /// announced stream (by default L24, 48 kHz, 1 ms packets)
     Send {
         /// Announced stream name
-        #[arg(long, default_value = "Paradiso tone")]
+        #[arg(long, default_value = "Anyway tone")]
         name: String,
         /// Multicast group (default: 239.69.x.y from this machine's address),
         /// or a unicast address (ST 2110-10 clause 6.5): a stream to a
@@ -312,10 +318,10 @@ enum Command {
         /// is RFC 3190, not AES67: AES67 and ST 2110-30 receivers may
         /// refuse it. AM824 is ST 2110-31 (AES3): whole AES3 signals (an
         /// even --channels), at 44.1, 48 or 96 kHz, in 1 ms or 125 µs
-        /// packets. F32 is Anyway Stream's 32-bit float (`x.paradiso-F32`),
+        /// packets. F32 is Anyway Stream's 32-bit float (`x.anyway-F32`),
         /// Anyway Stream to Anyway Stream only; other makers' gear will refuse it.
         /// Each has its own payload type unless --payload-type is given
-        #[arg(long, default_value = "L24", value_parser = ["L16", "L24", "L20", "AM824", "F32", "l16", "l24", "l20", "am824", "f32", "x.paradiso-F32"])]
+        #[arg(long, default_value = "L24", value_parser = ["L16", "L24", "L20", "AM824", "F32", "l16", "l24", "l20", "am824", "f32", "x.anyway-F32"])]
         encoding: String,
         /// RTP payload type, 96 to 127 (default: 97 for L16 and L24, 120
         /// for L20, 121 for AM824, 122 for F32)
@@ -351,7 +357,7 @@ enum Command {
         /// builds with the `pipewire` feature). It asks for --rate; when
         /// PipeWire's graph runs at another rate PipeWire resamples, and
         /// the status line says so
-        #[arg(long, value_name = "NAME", num_args = 0..=1, default_missing_value = "Paradiso")]
+        #[arg(long, value_name = "NAME", num_args = 0..=1, default_missing_value = "Anyway")]
         card: Option<String>,
         /// With --card, how long each of the card's cycles is: the time
         /// a program playing to it has to produce its audio, and delay
@@ -486,7 +492,30 @@ fn interface_line(name: &str, address: Ipv4Addr, kind: net::LinkKind) -> String 
     format!("{name}  {address}  {word}")
 }
 
+/// `anyway NAME ARGS...`: runs `anyway-NAME ARGS...` from PATH, with this
+/// process's standard streams, and exits with its status. A part has its own
+/// options; none of this command's are passed on.
+fn run_part(args: &[OsString]) -> Result<()> {
+    let name = args[0].to_string_lossy();
+    let program = format!("anyway-{name}");
+    match std::process::Command::new(&program)
+        .args(&args[1..])
+        .status()
+    {
+        Ok(status) => std::process::exit(status.code().unwrap_or(1)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(format!(
+            "`{name}` is not a command of this program, and no `{program}` is installed \
+             (Anyway Route is `anyway-route`, Anyway Control is `anyway-control`)"
+        )
+        .into()),
+        Err(error) => Err(format!("could not run `{program}`: {error}").into()),
+    }
+}
+
 fn run(cli: Cli) -> Result<()> {
+    if let Command::Part(args) = &cli.command {
+        return run_part(args);
+    }
     if let Command::Interfaces = cli.command {
         for (name, address) in net::interfaces() {
             println!(
@@ -576,7 +605,7 @@ fn run(cli: Cli) -> Result<()> {
         (None, None) => Lookup::Multicast,
     };
     match cli.command {
-        Command::Interfaces | Command::Devices => Ok(()),
+        Command::Interfaces | Command::Devices | Command::Part(_) => Ok(()),
         Command::Discover { seconds } => discover(interface, seconds, &lookup),
         Command::Ptp { seconds } => ptp(interface, options, seconds),
         Command::Receive {
@@ -2613,7 +2642,7 @@ fn input_rate_line(device_rate: u32, stream_rate: u32, hardware: bool, listed: b
             "the system's audio service"
         };
         format!(
-            "The input is opened at the stream's {stream_rate} Hz: Paradiso converts no rate, \
+            "The input is opened at the stream's {stream_rate} Hz: Anyway Stream converts no rate, \
              but the device is not known to be hardware, and {server} behind it may convert \
              from its own rate. Also, {drift}."
         )
@@ -2716,7 +2745,7 @@ fn record_format(asked: Option<&str>, encoding: Encoding) -> wav::WavFormat {
 }
 
 /// The encoding `--encoding` names: L16, L24, L20, AM824 or F32
-/// (Anyway Stream's `x.paradiso-F32`, which is also taken by that name), in
+/// (Anyway Stream's `x.anyway-F32`, which is also taken by that name), in
 /// either case.
 fn cli_encoding(name: &str) -> Option<Encoding> {
     if name.eq_ignore_ascii_case("F32") {
@@ -2730,7 +2759,7 @@ fn cli_encoding(name: &str) -> Option<Encoding> {
 fn encoding_note(encoding: Encoding) -> Option<&'static str> {
     match encoding {
         Encoding::F32 => Some(
-            "F32 (x.paradiso-F32) is Paradiso's own 32-bit float, Paradiso to Paradiso only: \
+            "F32 (x.anyway-F32) is Anyway Stream's own 32-bit float, Anyway Stream to Anyway Stream only: \
              it is not AES67, and other makers' gear will refuse it. Send L24 (the default) \
              for them",
         ),
@@ -2750,7 +2779,7 @@ fn encoding_note(encoding: Encoding) -> Option<&'static str> {
 /// of AES67's: for AM824, how many AES3 signals it carries.
 fn encoding_label(stream: &StreamInfo) -> String {
     match stream.encoding {
-        Encoding::F32 => "  [F32 (Paradiso only)]".to_string(),
+        Encoding::F32 => "  [F32 (Anyway Stream only)]".to_string(),
         Encoding::L20 => "  [L20 (not AES67)]".to_string(),
         Encoding::Am824 => match stream.channels {
             n if n % 2 == 1 => format!("  [AM824 {}×AES3 + 1 unpaired subframe]", n / 2),
@@ -4270,7 +4299,7 @@ mod tests {
     #[test]
     fn ptp_on_link_only_is_off_unless_asked() {
         let parsed = |args: &[&str]| {
-            Cli::try_parse_from([&["paradiso"], args].concat()).map(|cli| cli.ptp_on_link_only)
+            Cli::try_parse_from([&["anyway"], args].concat()).map(|cli| cli.ptp_on_link_only)
         };
         assert!(!parsed(&["ptp"]).unwrap());
         assert!(parsed(&["ptp", "--ptp-on-link-only"]).unwrap());
@@ -4281,7 +4310,7 @@ mod tests {
     #[test]
     fn the_ptp_minor_version_is_1_unless_asked() {
         let parsed = |args: &[&str]| {
-            Cli::try_parse_from([&["paradiso"], args].concat())
+            Cli::try_parse_from([&["anyway"], args].concat())
                 .map(|cli| cli.ptp_minor_version.unwrap_or(DEFAULT_PTP_MINOR_VERSION))
         };
         assert_eq!(parsed(&["ptp"]).unwrap(), 1);
@@ -4293,7 +4322,7 @@ mod tests {
         assert!(parsed(&["ptp", "--ptp-minor-version", "2"]).is_err());
         // `card` refuses an explicit 1, and only that.
         let card_refuses = |args: &[&str]| {
-            let cli = Cli::try_parse_from([&["paradiso"], args].concat()).unwrap();
+            let cli = Cli::try_parse_from([&["anyway"], args].concat()).unwrap();
             card_minor_version_refused(&cli).is_some()
         };
         assert!(card_refuses(&["card", "--ptp-minor-version", "1"]));
@@ -4308,7 +4337,7 @@ mod tests {
     #[test]
     fn receive_and_send_take_the_rate_flags_with_a_card_only() {
         let refused = |args: &[&str]| {
-            card_rate_flags_refused(&Cli::try_parse_from([&["paradiso"], args].concat()).unwrap())
+            card_rate_flags_refused(&Cli::try_parse_from([&["anyway"], args].concat()).unwrap())
         };
         let resamples = Some(
             "this command resamples (its card runs on its own clock); --rate-mismatch is for \
@@ -4360,7 +4389,7 @@ mod tests {
     #[test]
     fn card_takes_a_rate_mismatch_and_refuses_to_force_a_shared_graph() {
         let card = |args: &[&str]| {
-            let cli = Cli::try_parse_from([&["paradiso", "card"], args].concat())?;
+            let cli = Cli::try_parse_from([&["anyway", "card"], args].concat())?;
             match cli.command {
                 Command::Card {
                     rate_mismatch,
@@ -4382,12 +4411,12 @@ mod tests {
             (Some(RateMismatch::Keep), false)
         );
         assert!(card(&["--rate-mismatch", "resample"]).is_err());
-        let cli = Cli::try_parse_from(["paradiso", "card", "--force-shared-rate"]).unwrap();
+        let cli = Cli::try_parse_from(["anyway", "card", "--force-shared-rate"]).unwrap();
         assert_eq!(
             card_force_shared_rate_refused(&cli),
             Some("--force-shared-rate: there is no shared graph on this card")
         );
-        let cli = Cli::try_parse_from(["paradiso", "card"]).unwrap();
+        let cli = Cli::try_parse_from(["anyway", "card"]).unwrap();
         assert_eq!(card_force_shared_rate_refused(&cli), None);
         // The help gives the PM's words for keep.
         let help = <Cli as clap::CommandFactory>::command()
@@ -4407,7 +4436,7 @@ mod tests {
 
     #[test]
     fn the_ptp_profile_is_aes67_unless_asked_and_st2059_2_follows_in_domain_127() {
-        let parsed = |args: &[&str]| Cli::try_parse_from([&["paradiso"], args].concat());
+        let parsed = |args: &[&str]| Cli::try_parse_from([&["anyway"], args].concat());
         let resolve = |args: &[&str]| {
             let cli = parsed(args).unwrap();
             let profile = cli.ptp_profile.profile();
@@ -4893,8 +4922,8 @@ mod tests {
     #[test]
     fn the_interface_flag_is_taken_before_or_after_the_subcommand() {
         let want = Some(Ipv4Addr::new(192, 0, 2, 10));
-        let before = Cli::try_parse_from(["paradiso", "--interface", "192.0.2.10", "discover"]);
-        let after = Cli::try_parse_from(["paradiso", "discover", "--interface", "192.0.2.10"]);
+        let before = Cli::try_parse_from(["anyway", "--interface", "192.0.2.10", "discover"]);
+        let after = Cli::try_parse_from(["anyway", "discover", "--interface", "192.0.2.10"]);
         assert_eq!(before.expect("before the subcommand").interface, want);
         assert_eq!(after.expect("after the subcommand").interface, want);
     }
@@ -4934,7 +4963,7 @@ mod tests {
             .contains("1458 bytes"));
         // The flags parse, and their defaults are the old stream's.
         let cli = Cli::try_parse_from([
-            "paradiso",
+            "anyway",
             "send",
             "--rate",
             "96000",
@@ -4959,7 +4988,7 @@ mod tests {
             encoding,
             packet_time,
             ..
-        } = Cli::try_parse_from(["paradiso", "send"]).unwrap().command
+        } = Cli::try_parse_from(["anyway", "send"]).unwrap().command
         else {
             panic!("not send");
         };
@@ -4974,7 +5003,7 @@ mod tests {
             ("l20", Encoding::L20),
             ("F32", Encoding::F32),
             ("f32", Encoding::F32),
-            ("x.paradiso-F32", Encoding::F32),
+            ("x.anyway-F32", Encoding::F32),
         ] {
             assert_eq!(cli_encoding(name), Some(encoding), "{name}");
         }
@@ -5011,25 +5040,17 @@ mod tests {
         assert!(refused.contains("1536 bytes"), "{refused}");
         // A card or an input: float up to 7 channels at 48 kHz in 1 ms.
         assert!(send_format(48_000, "F32", 1000, 7).is_ok());
-        for name in [
-            "L20",
-            "F32",
-            "l20",
-            "f32",
-            "x.paradiso-F32",
-            "AM824",
-            "am824",
-        ] {
-            let cli = Cli::try_parse_from(["paradiso", "send", "--encoding", name]).unwrap();
+        for name in ["L20", "F32", "l20", "f32", "x.anyway-F32", "AM824", "am824"] {
+            let cli = Cli::try_parse_from(["anyway", "send", "--encoding", name]).unwrap();
             let Command::Send { encoding, .. } = cli.command else {
                 panic!("not send");
             };
             assert_eq!(encoding, name);
         }
-        assert!(Cli::try_parse_from(["paradiso", "send", "--encoding", "L32"]).is_err());
+        assert!(Cli::try_parse_from(["anyway", "send", "--encoding", "L32"]).is_err());
         // The payload type: 96 to 127, or none (the encoding's own).
         let pt = |args: &[&str]| {
-            let mut all = vec!["paradiso", "send"];
+            let mut all = vec!["anyway", "send"];
             all.extend_from_slice(args);
             Cli::try_parse_from(all).map(|cli| match cli.command {
                 Command::Send { payload_type, .. } => payload_type,
@@ -5053,7 +5074,7 @@ mod tests {
         assert_eq!(record_format(Some("pcm24"), Encoding::F32), Pcm24);
         assert_eq!(record_format(Some("f32"), Encoding::L16), F32);
         let parsed = |args: &[&str]| {
-            let mut all = vec!["paradiso", "receive", "x"];
+            let mut all = vec!["anyway", "receive", "x"];
             all.extend_from_slice(args);
             Cli::try_parse_from(all).map(|cli| match cli.command {
                 Command::Receive { record_format, .. } => record_format,
@@ -5075,8 +5096,8 @@ mod tests {
         assert_eq!(encoding_note(Encoding::L16), None);
         let f32 = encoding_note(Encoding::F32).unwrap();
         assert!(
-            f32.contains("x.paradiso-F32")
-                && f32.contains("Paradiso to Paradiso only")
+            f32.contains("x.anyway-F32")
+                && f32.contains("Anyway Stream to Anyway Stream only")
                 && f32.contains("not AES67"),
             "{f32}"
         );
@@ -5090,7 +5111,7 @@ mod tests {
             encoding_label(&Sdp::parse(&sdp).unwrap().streams().remove(0))
         };
         assert_eq!(labelled(Encoding::L24, 2), "");
-        assert_eq!(labelled(Encoding::F32, 2), "  [F32 (Paradiso only)]");
+        assert_eq!(labelled(Encoding::F32, 2), "  [F32 (Anyway Stream only)]");
         assert_eq!(labelled(Encoding::L20, 2), "  [L20 (not AES67)]");
         assert_eq!(labelled(Encoding::Am824, 6), "  [AM824 3×AES3]");
         assert_eq!(
@@ -5109,7 +5130,7 @@ mod tests {
         );
         // Discovery: a float stream is labelled after where it is from.
         let sdp = "v=0\no=- 1 1 IN IP4 192.0.2.1\ns=Float\nc=IN IP4 239.69.0.1\n\
-                   m=audio 5004 RTP/AVP 122\na=rtpmap:122 x.paradiso-F32/48000/2\n";
+                   m=audio 5004 RTP/AVP 122\na=rtpmap:122 x.anyway-F32/48000/2\n";
         let stream = Sdp::parse(sdp).unwrap().streams().remove(0);
         let from = std::net::IpAddr::from(Ipv4Addr::new(192, 0, 2, 1));
         let line = discovery_line(&StreamEvent::Found {
@@ -5123,7 +5144,7 @@ mod tests {
         });
         assert!(
             line.starts_with("+ \"Float\"")
-                && line.ends_with("from 192.0.2.1  [F32 (Paradiso only)]"),
+                && line.ends_with("from 192.0.2.1  [F32 (Anyway Stream only)]"),
             "{line}"
         );
     }
@@ -5223,14 +5244,7 @@ mod tests {
         }
         // Parsed with --card and --input as with a tone.
         for source in [&["--card"][..], &["--input"], &["--card", "Mine"]] {
-            let mut args = vec![
-                "paradiso",
-                "send",
-                "--rate",
-                "192000",
-                "--packet-time",
-                "125",
-            ];
+            let mut args = vec!["anyway", "send", "--rate", "192000", "--packet-time", "125"];
             args.extend_from_slice(source);
             let Command::Send {
                 rate, packet_time, ..
@@ -5280,7 +5294,7 @@ mod tests {
             (here, Some(group), Some(5006))
         );
         let cli = Cli::try_parse_from([
-            "paradiso",
+            "anyway",
             "send",
             "--secondary-interface",
             "198.51.100.10",
@@ -5305,7 +5319,7 @@ mod tests {
         );
         // Not flags of receive.
         assert!(Cli::try_parse_from([
-            "paradiso",
+            "anyway",
             "receive",
             "x",
             "--secondary-interface",
@@ -5316,13 +5330,13 @@ mod tests {
 
     #[test]
     fn the_description_is_written_where_sdp_out_says() {
-        let cli = Cli::try_parse_from(["paradiso", "send", "--sdp-out", "-"]).unwrap();
+        let cli = Cli::try_parse_from(["anyway", "send", "--sdp-out", "-"]).unwrap();
         let Command::Send { sdp_out, .. } = cli.command else {
             panic!("not send");
         };
         assert_eq!(sdp_out.as_deref(), Some(std::path::Path::new("-")));
         let Command::Send { sdp_out, .. } =
-            Cli::try_parse_from(["paradiso", "send"]).unwrap().command
+            Cli::try_parse_from(["anyway", "send"]).unwrap().command
         else {
             panic!("not send");
         };
@@ -5367,7 +5381,7 @@ mod tests {
     /// A directory of its own for a test, under the system's temporary
     /// directory.
     fn test_dir(what: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("paradiso-{what}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("anyway-{what}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -5514,17 +5528,16 @@ mod tests {
         assert!(link_offset_ms("-1").is_err());
         assert!(link_offset_ms("soon").is_err());
         assert!(
-            Cli::try_parse_from(["paradiso", "receive", "x", "--link-offset-ms", "5000"]).is_err()
+            Cli::try_parse_from(["anyway", "receive", "x", "--link-offset-ms", "5000"]).is_err()
         );
         assert!(
-            Cli::try_parse_from(["paradiso", "receive", "x", "--link-offset-ms", "1500"]).is_ok()
+            Cli::try_parse_from(["anyway", "receive", "x", "--link-offset-ms", "1500"]).is_ok()
         );
     }
 
     #[test]
     fn receive_accepts_the_wifi_options() {
-        let cli =
-            Cli::try_parse_from(["paradiso", "receive", "x", "--stream-clock", "--hold-delay"]);
+        let cli = Cli::try_parse_from(["anyway", "receive", "x", "--stream-clock", "--hold-delay"]);
         match cli.map(|cli| cli.command) {
             Ok(Command::Receive {
                 stream_clock,
@@ -5533,7 +5546,7 @@ mod tests {
             }) => assert!(stream_clock && hold_delay),
             _ => panic!("not parsed as receive"),
         }
-        let cli = Cli::try_parse_from(["paradiso", "receive", "x"]);
+        let cli = Cli::try_parse_from(["anyway", "receive", "x"]);
         match cli.map(|cli| cli.command) {
             Ok(Command::Receive {
                 stream_clock,
@@ -5550,18 +5563,16 @@ mod tests {
             Ok(Command::Receive { sync_failure, .. }) => on_sync_failure(&sync_failure),
             _ => panic!("not parsed as receive"),
         };
-        assert_eq!(parsed(&["paradiso", "receive", "x"]), OnSyncFailure::Retime);
+        assert_eq!(parsed(&["anyway", "receive", "x"]), OnSyncFailure::Retime);
         assert_eq!(
-            parsed(&["paradiso", "receive", "x", "--sync-failure", "report"]),
+            parsed(&["anyway", "receive", "x", "--sync-failure", "report"]),
             OnSyncFailure::Report
         );
         assert_eq!(
-            parsed(&["paradiso", "receive", "x", "--sync-failure", "retime"]),
+            parsed(&["anyway", "receive", "x", "--sync-failure", "retime"]),
             OnSyncFailure::Retime
         );
-        assert!(
-            Cli::try_parse_from(["paradiso", "receive", "x", "--sync-failure", "off"]).is_err()
-        );
+        assert!(Cli::try_parse_from(["anyway", "receive", "x", "--sync-failure", "off"]).is_err());
         assert_eq!(
             why_words(&Why::SyncFailure { ppm: -50.0 }),
             "its clock drifted -50.0 ppm from this network's PTP: sync failure"
@@ -5575,16 +5586,16 @@ mod tests {
             Ok(Command::Card { card_headroom, .. }) => card_headroom,
             _ => panic!("not parsed: {args:?}"),
         };
-        assert!(!parsed(&["paradiso", "receive", "x", "--play"]));
+        assert!(!parsed(&["anyway", "receive", "x", "--play"]));
         assert!(parsed(&[
-            "paradiso",
+            "anyway",
             "receive",
             "x",
             "--play",
             "--card-headroom"
         ]));
-        assert!(!parsed(&["paradiso", "card"]));
-        assert!(parsed(&["paradiso", "card", "--card-headroom"]));
+        assert!(!parsed(&["anyway", "card"]));
+        assert!(parsed(&["anyway", "card", "--card-headroom"]));
         // With nothing to play to, refused rather than ignored.
         let refused = headroom_has_a_card(true, false).unwrap_err().to_string();
         assert!(refused.contains("needs a sound card"), "{refused}");
@@ -5667,5 +5678,18 @@ mod tests {
         let said = result.unwrap_err().to_string();
         assert!(said.contains("protected (SRTP)"), "{said}");
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+    #[test]
+    fn a_word_that_is_not_a_command_is_a_part_to_run() {
+        let cli = Cli::try_parse_from(["anyway", "route", "run", "--name", "x"]).unwrap();
+        match cli.command {
+            Command::Part(args) => assert_eq!(args, ["route", "run", "--name", "x"]),
+            _ => panic!("not a part"),
+        }
+        // A command of this program is still that command.
+        assert!(!matches!(
+            Cli::try_parse_from(["anyway", "devices"]).unwrap().command,
+            Command::Part(_)
+        ));
     }
 }

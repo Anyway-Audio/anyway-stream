@@ -14,6 +14,10 @@ use anyway_card_layout::{valid_channels, MAX_CHANNELS, MIN_CHANNELS};
 use std::ffi::{c_char, c_void, CStr, CString};
 
 /// The card's device UID.
+// Kept from before the rename, on purpose: Core Audio, DAWs and aggregate
+// devices remember a device by this identifier, so changing it would drop
+// every user's selection. It is opaque (nobody sees it) and is renamed in
+// the release after the first one under the new name.
 pub const DEVICE_UID: &str = "ParadisoCard_UID";
 
 /// Why a control call failed.
@@ -36,7 +40,7 @@ impl std::fmt::Display for ControlError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ControlError::NotInstalled => {
-                f.write_str("The Paradiso sound card is not installed (run macos-driver/install.sh).")
+                f.write_str("The Anyway Card is not installed (run macos-driver/install.sh).")
             }
             ControlError::BadChannels { inputs, outputs } => write!(
                 f,

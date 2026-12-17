@@ -2,7 +2,10 @@
 // Copyright (C) 2026 Chase Fiore
 
 //! The sessions that receive and send a stream, through real sockets: on
-//! the loopback interface, or on the one `PARADISO_TEST_INTERFACE` names.
+//! the loopback interface, or on the one `ANYWAY_STREAM_TEST_INTERFACE` names.
+
+#[path = "../../../testsupport/env_alias.rs"]
+mod env_alias;
 
 use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
@@ -17,27 +20,29 @@ use anyway_stream::receive_session::{Health, ReceiveOptions, ReceiveSession, Tim
 use anyway_stream::send_session::{PacketSource, SendConfig, SendError, SendSession, Tone};
 
 /// The interface the tests that send and receive real multicast use: the
-/// one whose address is in `PARADISO_TEST_INTERFACE`, or else the loopback
+/// one whose address is in `ANYWAY_STREAM_TEST_INTERFACE`, or else the loopback
 /// interface if multicast works on it here (proved by sending a packet to
 /// a group and hearing it, once), and else none: the test says
-/// "skipped: set PARADISO_TEST_INTERFACE" and returns. Never another
+/// "skipped: set ANYWAY_STREAM_TEST_INTERFACE" and returns. Never another
 /// interface, since these tests send announcements and audio to groups
 /// that devices on a real audio network may be listening to.
 fn interface() -> Option<Ipv4Addr> {
     static CHOSEN: std::sync::OnceLock<Option<Ipv4Addr>> = std::sync::OnceLock::new();
     let chosen = *CHOSEN.get_or_init(|| {
-        match std::env::var("PARADISO_TEST_INTERFACE") {
+        match env_alias::var("ANYWAY_STREAM_TEST_INTERFACE") {
             Ok(text) => match text.parse::<Ipv4Addr>() {
                 Ok(address) => return Some(address),
-                Err(_) => panic!("PARADISO_TEST_INTERFACE must be an IPv4 address, not {text:?}"),
+                Err(_) => {
+                    panic!("ANYWAY_STREAM_TEST_INTERFACE must be an IPv4 address, not {text:?}")
+                }
             },
             Err(std::env::VarError::NotPresent) => {}
-            Err(error) => panic!("PARADISO_TEST_INTERFACE: {error}"),
+            Err(error) => panic!("ANYWAY_STREAM_TEST_INTERFACE: {error}"),
         }
         multicast_works_on(Ipv4Addr::LOCALHOST).then_some(Ipv4Addr::LOCALHOST)
     });
     if chosen.is_none() {
-        eprintln!("skipped: set PARADISO_TEST_INTERFACE");
+        eprintln!("skipped: set ANYWAY_STREAM_TEST_INTERFACE");
     }
     chosen
 }
@@ -73,7 +78,7 @@ fn multicast_works_on(interface: Ipv4Addr) -> bool {
 /// loopback interface, where no device on a real network hears them.
 #[test]
 fn the_tests_stay_off_real_interfaces_unless_one_is_named() {
-    if let Ok(named) = std::env::var("PARADISO_TEST_INTERFACE") {
+    if let Ok(named) = env_alias::var("ANYWAY_STREAM_TEST_INTERFACE") {
         assert_eq!(interface(), Some(named.parse().unwrap()));
     } else if let Some(chosen) = interface() {
         assert!(chosen.is_loopback(), "{chosen}");

@@ -202,7 +202,7 @@ fn legs_with_one_destination_and_one_source_are_refused() {
 }
 
 #[test]
-fn a_section_that_is_not_audio_paradiso_decodes_is_refused() {
+fn a_section_that_is_not_audio_anyway_decodes_is_refused() {
     let video = "m=video 5008 RTP/AVP 96\r\nc=IN IP4 239.69.3.1/32\r\na=mid:secondary\r\n";
     let text = head("a=group:DUP primary secondary\r\n") + &primary() + video;
     assert_eq!(only(&text), Err(DupError::NotDecodable("secondary".into())));

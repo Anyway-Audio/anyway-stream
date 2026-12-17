@@ -8,8 +8,8 @@
 //! [`Bridge::own`] owns the card (an [`Owned`] card can be sized and
 //! named first); [`Owned::start`] starts the PTP service its
 //! [`ClockPolicy`] asks for, and spawns two threads: the real-time one
-//! ("paradiso-card", [`run_engine`]) and an ordinary one
-//! ("paradiso-card-main") that owns the [`Main`] of the main thread's rules.
+//! ("anyway-card", [`run_engine`]) and an ordinary one
+//! ("anyway-card-main") that owns the [`Main`] of the main thread's rules.
 //! Every 50 ms that thread does what a pass of `anyway card` does
 //! ([`Main::housekeeping`], [`Main::look_after`] each slot) and publishes
 //! the [`BridgeState`] and the [`Event`]s behind a mutex only it and the
@@ -287,7 +287,7 @@ fn spawn_real_time<T: Send + 'static>(
         return Err(std::io::Error::other("a test said so"));
     }
     std::thread::Builder::new()
-        .name("paradiso-card".into())
+        .name("anyway-card".into())
         .spawn(run)
 }
 
@@ -595,7 +595,7 @@ impl<H: CardHost> Owned<H> {
         let (back, returned) = sync_channel(back_room);
         let back = HandBack::new(back, capacity);
         let engine = std::thread::Builder::new()
-            .name("paradiso-card".into())
+            .name("anyway-card".into())
             .spawn(move || run_engine(engine, Vec::new(), commands, back))
             .map_err(|error| BridgeError::Spawn(error.to_string()))?;
         let engine: EngineThread = Arc::new(Mutex::new(Some(Box::new(engine))));
@@ -649,7 +649,7 @@ impl<H: CardHost> Owned<H> {
         // not start leaves it here, to be dropped after the real-time side.
         let (hand_over, handed) = sync_channel::<MainThread<H, N>>(1);
         let main = std::thread::Builder::new()
-            .name("paradiso-card-main".into())
+            .name("anyway-card-main".into())
             .spawn(move || handed.recv().map_or(Ok(()), MainThread::run));
         let refused = match main {
             Ok(main) => match hand_over.send(thread) {

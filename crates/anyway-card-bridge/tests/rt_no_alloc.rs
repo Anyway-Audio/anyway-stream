@@ -15,7 +15,7 @@
 //! - the card's own clock (this machine's), and a PTP clock served on
 //!   loopback (high ports, a group of its own, time to live 0: the
 //!   library's `start_for_test`), the second only with
-//!   `PARADISO_PTP_TESTS=1` and `--ignored`, as the library's own tests
+//!   `ANYWAY_STREAM_PTP_TESTS=1` and `--ignored`, as the library's own tests
 //!   that run a PTP clock are;
 //! - 48, 96 and 44.1 kHz;
 //!
@@ -44,8 +44,11 @@
 //! stream's silence is the stream's own (no packets), not a removal.
 //!
 //! Nothing leaves loopback. The interface is the one
-//! `PARADISO_TEST_INTERFACE` names, as the library's own socket tests take
+//! `ANYWAY_STREAM_TEST_INTERFACE` names, as the library's own socket tests take
 //! it; else loopback.
+
+#[path = "../../../testsupport/env_alias.rs"]
+mod env_alias;
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -141,9 +144,9 @@ fn counted(work: impl FnOnce()) -> (usize, usize) {
 // ------------------------------------------------------------------ helpers
 
 fn interface() -> Ipv4Addr {
-    match std::env::var("PARADISO_TEST_INTERFACE") {
+    match env_alias::var("ANYWAY_STREAM_TEST_INTERFACE") {
         Ok(text) => text.parse().unwrap_or_else(|_| {
-            panic!("PARADISO_TEST_INTERFACE must be an IPv4 address, not {text:?}")
+            panic!("ANYWAY_STREAM_TEST_INTERFACE must be an IPv4 address, not {text:?}")
         }),
         Err(_) => Ipv4Addr::LOCALHOST,
     }
@@ -569,10 +572,10 @@ fn ptp_on_loopback() -> Arc<PtpService> {
 }
 
 #[test]
-#[ignore = "runs a PTP clock on loopback; set PARADISO_PTP_TESTS=1 and pass --ignored"]
+#[ignore = "runs a PTP clock on loopback; set ANYWAY_STREAM_PTP_TESTS=1 and pass --ignored"]
 fn the_real_time_thread_allocates_nothing_on_a_ptp_clock_at_48_96_and_44_1_khz() {
-    if !std::env::var("PARADISO_PTP_TESTS").is_ok_and(|v| v == "1") {
-        eprintln!("skipped: set PARADISO_PTP_TESTS=1 to run");
+    if !env_alias::var("ANYWAY_STREAM_PTP_TESTS").is_ok_and(|v| v == "1") {
+        eprintln!("skipped: set ANYWAY_STREAM_PTP_TESTS=1 to run");
         return;
     }
     let service = ptp_on_loopback();

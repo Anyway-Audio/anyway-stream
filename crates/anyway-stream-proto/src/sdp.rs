@@ -1445,7 +1445,7 @@ pub const SECURE_PROFILE: &str = "RTP/SAVP";
 /// authentication: a Anyway Stream extension (RFC 8866 section 5.13 leaves an
 /// attribute it does not know to be ignored by a reader), its value in
 /// base64.
-pub const SDP_AUTH_ATTRIBUTE: &str = "x-paradiso-sdp-auth";
+pub const SDP_AUTH_ATTRIBUTE: &str = "x-anyway-sdp-auth";
 
 impl Sdp {
     /// The audio streams left out of [`Sdp::streams`] only for being
@@ -1537,7 +1537,7 @@ impl StreamInfo {
     /// stream: the media line names [`SECURE_PROFILE`], and two lines
     /// follow the others, `a=key-mgmt:mikey <mikey>` (RFC 4567 section
     /// 3.1; a MIKEY message, RFC 3830, in base64) and
-    /// `a=x-paradiso-sdp-auth:<sdp_auth>` ([`SDP_AUTH_ATTRIBUTE`]).
+    /// `a=x-anyway-sdp-auth:<sdp_auth>` ([`SDP_AUTH_ATTRIBUTE`]).
     /// [`StreamInfo::write_sdp`] is unchanged.
     ///
     /// It writes MIKEY only, the one key management protocol RFC 4567
@@ -1925,7 +1925,7 @@ mod tests {
         let text = "v=0\no=- 7 1 IN IP4 192.0.2.1\ns=New\nc=IN IP4 239.69.0.1/32\nt=0 0\n\
                     m=audio 5004 RTP/AVP 120\na=rtpmap:120 L20/48000/2\na=ptime:1\n\
                     m=audio 5006 RTP/AVP 120\na=rtpmap:120 l20/96000/3\na=ptime:0.125\n\
-                    m=audio 5008 RTP/AVP 122\na=rtpmap:122 x.paradiso-F32/48000/7\na=ptime:1\n\
+                    m=audio 5008 RTP/AVP 122\na=rtpmap:122 x.anyway-F32/48000/7\na=ptime:1\n\
                     m=audio 5010 RTP/AVP 122\na=rtpmap:122 X.Paradiso-f32/192000/1\n";
         let sdp = Sdp::parse(text).unwrap();
         assert!(sdp.left_out().is_empty(), "{:?}", sdp.left_out());
@@ -1967,7 +1967,7 @@ mod tests {
             assert_eq!(back[0].encoding, stream.encoding);
             assert_eq!(back[0].channels, stream.channels);
         }
-        assert!(streams[2].to_sdp().contains(" x.paradiso-F32/48000/7\r\n"));
+        assert!(streams[2].to_sdp().contains(" x.anyway-F32/48000/7\r\n"));
     }
 
     /// AM824 sections are read in any case, and written with the packet

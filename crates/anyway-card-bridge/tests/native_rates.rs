@@ -10,8 +10,11 @@
 //! and nothing leaves loopback. The tests of match (`RateMismatch::Match`),
 //! at the end, run in memory instead.
 //!
-//! The interface is the one `PARADISO_TEST_INTERFACE` names, as the
+//! The interface is the one `ANYWAY_STREAM_TEST_INTERFACE` names, as the
 //! library's own socket tests take it; else loopback.
+
+#[path = "../../../testsupport/env_alias.rs"]
+mod env_alias;
 
 use std::io::ErrorKind;
 use std::net::{Ipv4Addr, UdpSocket};
@@ -35,9 +38,9 @@ use anyway_stream::send_session::{PacketSource, SendConfig, SendSession};
 const RATES: [(u32, u8); 3] = [(44_100, 1), (96_000, 2), (192_000, 3)];
 
 fn interface() -> Ipv4Addr {
-    match std::env::var("PARADISO_TEST_INTERFACE") {
+    match env_alias::var("ANYWAY_STREAM_TEST_INTERFACE") {
         Ok(text) => text.parse().unwrap_or_else(|_| {
-            panic!("PARADISO_TEST_INTERFACE must be an IPv4 address, not {text:?}")
+            panic!("ANYWAY_STREAM_TEST_INTERFACE must be an IPv4 address, not {text:?}")
         }),
         Err(_) => Ipv4Addr::LOCALHOST,
     }

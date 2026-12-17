@@ -1494,7 +1494,7 @@ unsafe fn who(dev: u32) {
         println!(
             "{what}: {}",
             match d {
-                Ok(d) if d == dev => "the Paradiso card".to_string(),
+                Ok(d) if d == dev => "the Anyway Card".to_string(),
                 Ok(_) => "another device".to_string(),
                 Err(st) => format!("unknown ({})", four(st as u32)),
             }

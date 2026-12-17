@@ -14,7 +14,15 @@
 /// A name in the `x.` tree (RFC 6838 3.4), which can never be registered,
 /// so it can never collide with a registered format. Read in any case
 /// (RFC 6838 4.2, RFC 4855 3).
-pub const F32_NAME: &str = "x.paradiso-F32";
+///
+/// Before the rename to Anyway Stream this was `x.paradiso-F32`; that name is
+/// still read ([`F32_NAME_LEGACY`]) and no longer written.
+pub const F32_NAME: &str = "x.anyway-F32";
+
+/// The name [`Encoding::F32`] had before the rename (`x.paradiso-F32`), read
+/// by [`Encoding::from_name`] so that a sender of the earlier betas is still
+/// understood. Never written.
+pub const F32_NAME_LEGACY: &str = "x.paradiso-F32";
 
 /// Payload sample encoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -30,7 +38,7 @@ pub enum Encoding {
     /// zero and ignored when read.
     L20,
     /// IEEE 754 binary32, big-endian, 1.0 = full scale; Anyway Stream to Anyway Stream
-    /// only; SDP name `x.paradiso-F32` ([`F32_NAME`]).
+    /// only; SDP name `x.anyway-F32` ([`F32_NAME`]; `x.paradiso-F32` is still read).
     ///
     /// Every normal finite value, and ±0.0, is carried bit for bit, with no
     /// scaling and no clipping, including values above full scale. NaN and
@@ -148,7 +156,7 @@ impl Encoding {
     }
 
     /// The encoding an SDP `rtpmap` name stands for (`L16`, `L24`, `L20`,
-    /// `AM824` or [`F32_NAME`], in any case), or `None`.
+    /// `AM824`, [`F32_NAME`] or [`F32_NAME_LEGACY`], in any case), or `None`.
     pub fn from_name(name: &str) -> Option<Self> {
         if name.eq_ignore_ascii_case("L16") {
             Some(Encoding::L16)
@@ -156,7 +164,8 @@ impl Encoding {
             Some(Encoding::L24)
         } else if name.eq_ignore_ascii_case("L20") {
             Some(Encoding::L20)
-        } else if name.eq_ignore_ascii_case(F32_NAME) {
+        } else if name.eq_ignore_ascii_case(F32_NAME) || name.eq_ignore_ascii_case(F32_NAME_LEGACY)
+        {
             Some(Encoding::F32)
         } else if name.eq_ignore_ascii_case("AM824") {
             Some(Encoding::Am824)
@@ -607,7 +616,8 @@ mod tests {
 
     #[test]
     fn names_round_trip_in_any_case() {
-        assert_eq!(F32_NAME, "x.paradiso-F32");
+        assert_eq!(F32_NAME, "x.anyway-F32");
+        assert_eq!(F32_NAME_LEGACY, "x.paradiso-F32");
         for e in [
             Encoding::L16,
             Encoding::L24,
@@ -620,7 +630,8 @@ mod tests {
             assert_eq!(Encoding::from_name(&e.name().to_ascii_uppercase()), Some(e));
         }
         assert_eq!(Encoding::L20.name(), "L20");
-        assert_eq!(Encoding::F32.name(), "x.paradiso-F32");
+        assert_eq!(Encoding::F32.name(), "x.anyway-F32");
+        assert_eq!(Encoding::from_name("x.paradiso-F32"), Some(Encoding::F32));
         assert_eq!(Encoding::from_name("l20"), Some(Encoding::L20));
         assert_eq!(Encoding::from_name("X.Paradiso-f32"), Some(Encoding::F32));
         assert_eq!(Encoding::Am824.name(), "AM824");
@@ -631,6 +642,9 @@ mod tests {
             "L8",
             "F32",
             "x.other-F32",
+            "x-anyway-F32",
+            "x.anyway-F3",
+            "x.anyway-F32 ",
             "x-paradiso-F32",
             "x.paradiso-F3",
             "x.paradiso-F32 ",

@@ -638,13 +638,13 @@ mod tests {
     }
 
     #[test]
-    fn t10_paradisos_own_nodes_are_ignored() {
+    fn t10_anyway_streams_own_nodes_are_ignored() {
         let s = survey(vec![
             node(
                 &[
                     ("media.class", "Stream/Input/Audio"),
                     ("application.process.id", "4242"),
-                    ("node.name", "paradiso"),
+                    ("node.name", "anyway"),
                 ],
                 RUNNING,
             ),
@@ -652,7 +652,7 @@ mod tests {
                 &[
                     ("media.class", "Audio/Source"),
                     ("application.process.id", "4242"),
-                    ("node.name", "Paradiso in"),
+                    ("node.name", "Anyway in"),
                     (FORCE_RATE, "44100"),
                 ],
                 RUNNING,
@@ -669,14 +669,14 @@ mod tests {
         for pid in [Some("77"), None] {
             let mut pairs = vec![
                 ("media.class", "Audio/Source"),
-                ("node.name", "Paradiso in"),
+                ("node.name", "Anyway in"),
                 (FORCE_RATE, "44100"),
             ];
             pairs.extend(pid.map(|pid| ("application.process.id", pid)));
             let s = survey(vec![node(&pairs, IDLE)]);
             assert_eq!(
                 evaluate(&s, &own(), false),
-                Err(MatchRefusal::shared_graph(vec!["Paradiso in".into()])),
+                Err(MatchRefusal::shared_graph(vec!["Anyway in".into()])),
                 "{pid:?}"
             );
         }
@@ -712,12 +712,12 @@ mod tests {
     }
 
     #[test]
-    fn t10_another_paradiso_card_forcing_0_is_a_shared_graph_in_any_state() {
+    fn t10_another_anyway_card_forcing_0_is_a_shared_graph_in_any_state() {
         for state in [RUNNING, IDLE, Some(NodeState::Suspended), None] {
             let s = survey(vec![node(
                 &[
                     ("media.class", "Audio/Source"),
-                    ("node.name", "Paradiso other"),
+                    ("node.name", "Anyway other"),
                     ("application.process.id", "77"),
                     (FORCE_RATE, "0"),
                 ],
@@ -725,7 +725,7 @@ mod tests {
             )]);
             assert_eq!(
                 evaluate(&s, &own(), false),
-                Err(MatchRefusal::shared_graph(vec!["Paradiso other".into()])),
+                Err(MatchRefusal::shared_graph(vec!["Anyway other".into()])),
                 "{state:?}"
             );
         }

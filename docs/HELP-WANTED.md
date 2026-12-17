@@ -151,7 +151,7 @@ The tools' output holds **network addresses** (yours and your devices'),
 room or a person's name), **interface names**, and **PTP clock
 identities** (eight hex bytes such as `00-00-5E-FF-FE-00-00-01`, often
 derived from a device's hardware address). The bench tool's report
-file (`paradiso-bench-report.txt`) holds the machines' addresses and the
+file (`anyway-bench-report.txt`) holds the machines' addresses and the
 clock identities too. None of that is needed as it is. Before pasting,
 replace what you do not want public, the same way each time so the lines
 still make sense: addresses with `192.0.2.x`, clock identities with

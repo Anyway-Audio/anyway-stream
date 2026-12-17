@@ -4558,11 +4558,11 @@ mod tests {
         use anyway_stream::send_session::SendConfig;
         use std::io::ErrorKind;
         use std::net::{Ipv4Addr, UdpSocket};
-        // The interface `PARADISO_TEST_INTERFACE` names, as the library's
+        // The interface `ANYWAY_STREAM_TEST_INTERFACE` names, as the library's
         // own socket tests take it; else loopback.
-        let lo = match std::env::var("PARADISO_TEST_INTERFACE") {
+        let lo = match crate::env_alias::var("ANYWAY_STREAM_TEST_INTERFACE") {
             Ok(text) => text.parse::<Ipv4Addr>().unwrap_or_else(|_| {
-                panic!("PARADISO_TEST_INTERFACE must be an IPv4 address, not {text:?}")
+                panic!("ANYWAY_STREAM_TEST_INTERFACE must be an IPv4 address, not {text:?}")
             }),
             Err(_) => Ipv4Addr::LOCALHOST,
         };

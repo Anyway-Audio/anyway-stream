@@ -114,7 +114,7 @@ pub struct Report {
 /// The format of the `key=value` file, raised when a key changes meaning.
 pub const FORMAT: u32 = 1;
 /// The file `--report` writes when given no name. `.gitignore` ignores it.
-pub const DEFAULT_REPORT: &str = "paradiso-bench-report.txt";
+pub const DEFAULT_REPORT: &str = "anyway-bench-report.txt";
 
 impl Report {
     /// PASS only when every step passed; FAIL when any failed; otherwise

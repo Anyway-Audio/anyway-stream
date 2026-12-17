@@ -75,3 +75,8 @@ pub mod sync_watch;
 mod windows;
 
 pub use anyway_stream_proto as proto;
+
+// Test settings read under their new and old names (shared with other crates).
+#[cfg(any(test, feature = "test-hooks"))]
+#[path = "../../../testsupport/env_alias.rs"]
+mod env_alias;

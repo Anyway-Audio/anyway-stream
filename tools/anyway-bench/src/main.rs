@@ -88,7 +88,7 @@ enum Command {
         #[arg(long, value_enum, default_value_t = Plan::Quick)]
         plan: Plan,
         /// Also write the report as key=value lines to this file (default
-        /// paradiso-bench-report.txt). It holds addresses and clock
+        /// anyway-bench-report.txt). It holds addresses and clock
         /// identities: do not commit or publish it
         #[arg(long, value_name = "FILE", num_args = 0..=1, default_missing_value = DEFAULT_REPORT)]
         report: Option<PathBuf>,

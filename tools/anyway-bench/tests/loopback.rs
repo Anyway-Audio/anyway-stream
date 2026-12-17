@@ -7,10 +7,10 @@
 //! second sender on the listener's group, and interrupted on each side.
 //!
 //! Built only with the `test-hooks` feature, ignored by default, and each
-//! test does nothing unless `PARADISO_PTP_TESTS=1`, as the library's
+//! test does nothing unless `ANYWAY_STREAM_PTP_TESTS=1`, as the library's
 //! `tests/ptp_master.rs`:
 //!
-//! `PARADISO_PTP_TESTS=1 cargo test -p anyway-bench --features test-hooks --test loopback -- --ignored --nocapture`
+//! `ANYWAY_STREAM_PTP_TESTS=1 cargo test -p anyway-bench --features test-hooks --test loopback -- --ignored --nocapture`
 //!
 //! PTP runs through the library's test hook: loopback only (it refuses
 //! any other interface), high ports and a group of the test's own, and a
@@ -24,6 +24,9 @@
 //! 127.0.0.1 only. The second sender is bound to 127.0.0.2 with a
 //! multicast time to live of 0 (skipped where loopback has no second
 //! address). Nothing leaves the machine.
+
+#[path = "../../../testsupport/env_alias.rs"]
+mod env_alias;
 
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -49,9 +52,9 @@ use anyway_bench::wire::is_send_group;
 const SAP_WAIT: Duration = Duration::from_secs(12);
 
 fn enabled() -> bool {
-    let on = std::env::var("PARADISO_PTP_TESTS").is_ok_and(|v| v == "1");
+    let on = env_alias::var("ANYWAY_STREAM_PTP_TESTS").is_ok_and(|v| v == "1");
     if !on {
-        eprintln!("skipped: set PARADISO_PTP_TESTS=1 to run");
+        eprintln!("skipped: set ANYWAY_STREAM_PTP_TESTS=1 to run");
     }
     on
 }
@@ -194,7 +197,7 @@ fn bench_with(
     // Where real-time scheduling is given (CI sets this), a stream sent
     // without it is a broken setup, not a result: a sending thread
     // refused it stalled 4.3 ms once and its stream played silence.
-    if std::env::var("PARADISO_EXPECT_REALTIME").is_ok_and(|v| v == "1") {
+    if env_alias::var("ANYWAY_STREAM_EXPECT_REALTIME").is_ok_and(|v| v == "1") {
         for step in &report.steps {
             assert_ne!(
                 step.sender_realtime,
@@ -240,7 +243,7 @@ fn number(step: &StepReport, key: &str) -> u64 {
 }
 
 #[test]
-#[ignore = "PTP and streams on loopback; set PARADISO_PTP_TESTS=1 and pass --ignored"]
+#[ignore = "PTP and streams on loopback; set ANYWAY_STREAM_PTP_TESTS=1 and pass --ignored"]
 fn a_quick_plan_on_loopback_passes_with_every_sample_exact() {
     if !enabled() {
         return;
@@ -354,7 +357,7 @@ fn a_quick_plan_on_loopback_passes_with_every_sample_exact() {
 }
 
 #[test]
-#[ignore = "PTP and streams on loopback; set PARADISO_PTP_TESTS=1 and pass --ignored"]
+#[ignore = "PTP and streams on loopback; set ANYWAY_STREAM_PTP_TESTS=1 and pass --ignored"]
 fn a_dropped_packet_on_the_senders_side_is_counted_lost_and_fails() {
     if !enabled() {
         return;
@@ -407,7 +410,7 @@ fn a_dropped_packet_on_the_senders_side_is_counted_lost_and_fails() {
 }
 
 #[test]
-#[ignore = "PTP and streams on loopback; set PARADISO_PTP_TESTS=1 and pass --ignored"]
+#[ignore = "PTP and streams on loopback; set ANYWAY_STREAM_PTP_TESTS=1 and pass --ignored"]
 fn a_flipped_sample_on_the_senders_side_is_named_corrupt_and_fails() {
     if !enabled() {
         return;
@@ -434,7 +437,7 @@ fn a_flipped_sample_on_the_senders_side_is_named_corrupt_and_fails() {
 }
 
 #[test]
-#[ignore = "PTP and streams on loopback; set PARADISO_PTP_TESTS=1 and pass --ignored"]
+#[ignore = "PTP and streams on loopback; set ANYWAY_STREAM_PTP_TESTS=1 and pass --ignored"]
 fn ctrl_c_on_either_side_stops_both_promptly_and_keeps_what_was_measured() {
     if !enabled() {
         return;
@@ -475,7 +478,7 @@ fn ctrl_c_on_either_side_stops_both_promptly_and_keeps_what_was_measured() {
 }
 
 #[test]
-#[ignore = "PTP and streams on loopback; set PARADISO_PTP_TESTS=1 and pass --ignored"]
+#[ignore = "PTP and streams on loopback; set ANYWAY_STREAM_PTP_TESTS=1 and pass --ignored"]
 fn a_second_sender_on_the_group_is_left_out_and_only_counted() {
     if !enabled() {
         return;

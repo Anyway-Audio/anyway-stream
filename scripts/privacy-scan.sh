@@ -13,7 +13,7 @@
 #   --dir DIR       scan every file under DIR instead of the repository
 #                   (no git, no packages; for the script's own tests)
 # Exit status: 0 clean, 1 findings, 2 a file or command it could not use.
-# Optional: PARADISO_PRIVACY_DENYLIST=<file of private strings, never committed>.
+# Optional: ANYWAY_STREAM_PRIVACY_DENYLIST=<file of private strings, never committed>.
 
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)

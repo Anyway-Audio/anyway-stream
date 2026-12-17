@@ -5,11 +5,11 @@
 //! one registers, another browses.
 //!
 //! Built only with the `test-hooks` feature, ignored by default, and each
-//! test that opens a socket does nothing unless `PARADISO_MDNS_TESTS=1`:
+//! test that opens a socket does nothing unless `ANYWAY_STREAM_MDNS_TESTS=1`:
 //!
-//! `PARADISO_MDNS_TESTS=1 cargo test -p anyway-dns --features test-hooks --test driver_loopback -- --ignored --nocapture`
+//! `ANYWAY_STREAM_MDNS_TESTS=1 cargo test -p anyway-dns --features test-hooks --test driver_loopback -- --ignored --nocapture`
 //!
-//! With `PARADISO_MDNS_TESTS=1` a test fails, never skips, if the drivers
+//! With `ANYWAY_STREAM_MDNS_TESTS=1` a test fails, never skips, if the drivers
 //! cannot hear each other (no loopback multicast, say).
 //!
 //! Never on a real network, and never beside the system's responder:
@@ -18,6 +18,9 @@
 //! x) of each test's own instead of 224.0.0.251 and 5353, a multicast
 //! time to live of 0 (looped back to this machine's sockets, never
 //! transmitted) and unicast to loopback addresses only.
+
+#[path = "../../../testsupport/env_alias.rs"]
+mod env_alias;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
 use std::time::{Duration, Instant};
@@ -29,9 +32,9 @@ use anyway_dns::sd::{IfIndex, ServiceType};
 use anyway_dns::{Message, Name, Txt};
 
 fn enabled() -> bool {
-    let on = std::env::var("PARADISO_MDNS_TESTS").is_ok_and(|v| v == "1");
+    let on = env_alias::var("ANYWAY_STREAM_MDNS_TESTS").is_ok_and(|v| v == "1");
     if !on {
-        eprintln!("skipped: set PARADISO_MDNS_TESTS=1 to run");
+        eprintln!("skipped: set ANYWAY_STREAM_MDNS_TESTS=1 to run");
     }
     on
 }
@@ -57,7 +60,7 @@ fn driver_with(test: u8, host: &str, seed: u64, change: impl FnOnce(&mut MdnsCon
 }
 
 fn service_type() -> ServiceType {
-    ServiceType::new("_paradiso-test._tcp", "local").unwrap()
+    ServiceType::new("_anyway-test._tcp", "local").unwrap()
 }
 
 fn spec(instance: &str, port: u16, txt: &[&str]) -> ServiceSpec {

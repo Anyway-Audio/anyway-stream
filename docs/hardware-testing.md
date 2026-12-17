@@ -117,11 +117,11 @@ so that no device on a real audio network hears their announcements and
 audio (groups 239.69.250.x, and SAP's 239.255.255.255). The first of them
 checks that multicast works on loopback by sending one packet to a private
 group and hearing it; if it does not, they print `skipped: set
-PARADISO_TEST_INTERFACE` and pass without running. To run them on a real
+ANYWAY_STREAM_TEST_INTERFACE` and pass without running. To run them on a real
 interface, say which by its IPv4 address, on a network where that does no
 harm:
 
-    PARADISO_TEST_INTERFACE=192.0.2.10 cargo test -p anyway-stream --test sessions
+    ANYWAY_STREAM_TEST_INTERFACE=192.0.2.10 cargo test -p anyway-stream --test sessions
 
 The variable is never guessed from the machine's interfaces. A value that is
 not an IPv4 address fails the tests.
@@ -195,7 +195,7 @@ its last ten lines for each step.
 
 | # | Do | Pass |
 |---|---|---|
-| 3.1 | `anyway send --interface A --name "Anyway Stream test" --level -20` | Dante Controller lists "Anyway Stream test" as an AES67 source. First proof that a real device accepts our announcement. |
+| 3.1 | `anyway send --interface A --name "Anyway test" --level -20` | Dante Controller lists "Anyway test" as an AES67 source. First proof that a real device accepts our announcement. |
 | 3.2 | Route it to the AVIO's two receive channels. Record the AVIO's input: `arecord -D <AVIO device> -f S24_3LE -r 48000 -c 2 -d 30 in.wav` | Subscription goes green; no clock or late-packet warnings; the recording is a clean tone. |
 | 3.3 | Leave 3.2 running an hour; read the subscription's latency histogram. | No late packets. |
 
@@ -300,7 +300,7 @@ only (`crates/anyway-stream/tests/rates.rs`).
   L20 should read a Anyway Stream L20 stream (payload type 120 by default);
   AES67 and ST 2110-30 gear may refuse it. None on this bench has been
   tried.
-- **F32** (`x.paradiso-F32`) is Anyway Stream's own 32-bit float and is not
+- **F32** (`x.anyway-F32`) is Anyway Stream's own 32-bit float and is not
   AES67. It is for Anyway Stream to Anyway Stream only: other makers' gear has no
   way to know the name and will refuse the stream (or, given its payload
   type alone, misread it). The Dante device here should not be

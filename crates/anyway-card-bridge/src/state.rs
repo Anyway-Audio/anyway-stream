@@ -660,7 +660,7 @@ pub enum BridgeThread {
 impl fmt::Display for BridgeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            BridgeError::NotInstalled => write!(f, "the Paradiso sound card is not installed"),
+            BridgeError::NotInstalled => write!(f, "the Anyway Card is not installed"),
             BridgeError::Owned { pid: Some(pid) } => {
                 write!(f, "another program (pid {pid}) owns the card")
             }

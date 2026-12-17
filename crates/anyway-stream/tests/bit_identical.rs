@@ -16,12 +16,15 @@
 //! (see `hash_of`) and was pinned again, and every row must play at least
 //! a quarter of its samples as audio, not zero.
 //!
-//! Set `PARADISO_PRINT_HASHES` to print the hashes instead of checking
+//! Set `ANYWAY_STREAM_PRINT_HASHES` to print the hashes instead of checking
 //! them. Linux only: the playout's arithmetic calls the platform's maths
 //! library (`exp`, and `sin` for the resampler's kernel), whose last bit
 //! may differ elsewhere.
 
 #![cfg(target_os = "linux")]
+
+#[path = "../../../testsupport/env_alias.rs"]
+mod env_alias;
 
 use anyway_stream::playout::Playout;
 use anyway_stream::proto::pcm::Encoding;
@@ -259,7 +262,7 @@ fn hash_of(
 
 #[test]
 fn what_is_played_is_what_was_played_before_it_was_counted() {
-    let print = std::env::var_os("PARADISO_PRINT_HASHES").is_some();
+    let print = env_alias::var_os("ANYWAY_STREAM_PRINT_HASHES").is_some();
     for (channels, device_rate, block, pinned) in PINNED {
         let (hash, resyncs, share) = hash_of(
             holes_and_a_stall(RATE),
@@ -294,7 +297,7 @@ fn what_is_played_is_what_was_played_before_it_was_counted() {
 
 #[test]
 fn what_is_played_across_restarts_is_what_was_played_before() {
-    let print = std::env::var_os("PARADISO_PRINT_HASHES").is_some();
+    let print = env_alias::var_os("ANYWAY_STREAM_PRINT_HASHES").is_some();
     for (channels, device_rate, block, pinned) in PINNED_RESTARTS {
         let (hash, _, share) = hash_of(restarts(RATE), RATE, false, channels, device_rate, block);
         let at = format!("{channels} ch at {device_rate} Hz, {block}-frame blocks");
@@ -318,7 +321,7 @@ fn what_is_played_across_restarts_is_what_was_played_before() {
 
 #[test]
 fn what_is_played_from_streams_at_other_rates_is_pinned() {
-    let print = std::env::var_os("PARADISO_PRINT_HASHES").is_some();
+    let print = env_alias::var_os("ANYWAY_STREAM_PRINT_HASHES").is_some();
     for (stream_rate, channels, device_rate, block, pinned) in PINNED_RATES {
         let (hash, resyncs, share) = hash_of(
             holes_and_a_stall(stream_rate),

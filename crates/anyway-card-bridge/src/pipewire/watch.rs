@@ -170,7 +170,7 @@ pub(crate) fn survey_on_a_thread(
 ) -> Receiver<Judged> {
     let (answer, answers) = mpsc::channel();
     let _ = std::thread::Builder::new()
-        .name("paradiso-pw-survey".into())
+        .name("anyway-pw-survey".into())
         .spawn(move || {
             let _ = answer.send(judge());
         });

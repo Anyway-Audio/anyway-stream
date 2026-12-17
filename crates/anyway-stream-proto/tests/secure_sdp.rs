@@ -186,7 +186,7 @@ fn the_secure_writer_reads_back_as_the_same_protected_stream() {
     let stripped: String = text
         .replace("RTP/SAVP", "RTP/AVP")
         .lines()
-        .filter(|l| !l.starts_with("a=key-mgmt") && !l.starts_with("a=x-paradiso"))
+        .filter(|l| !l.starts_with("a=key-mgmt") && !l.starts_with("a=x-anyway"))
         .map(|l| format!("{l}\r\n"))
         .collect();
     assert_eq!(stripped, plain);

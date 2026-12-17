@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Chase Fiore
 
-// Paradiso Windows sound card, STAGE 1: builds with the EWDK; not yet loaded.
+// Anyway Card for Windows, STAGE 1: builds with the EWDK; not yet loaded.
 //
 // The card clock in stage 1: QPC at nominal rate, 48,000 frames a second.
 // Integer arithmetic only. Stage 2 replaces this with the layout crate's
 // CardClock (steered by the engine) behind the same two functions.
 
-#include "paradiso.h"
+#include "anyway.h"
 
 VOID
-ParadisoClockInit(_Out_ PPARADISO_CLOCK Clock)
+AnywayClockInit(_Out_ PANYWAY_CLOCK Clock)
 {
     LARGE_INTEGER frequency;
     LARGE_INTEGER now;
@@ -27,7 +27,7 @@ ParadisoClockInit(_Out_ PPARADISO_CLOCK Clock)
 // for any uptime (remainder < frequency, and frequency * 48000 fits in 64
 // bits for any frequency below about 3.8e14 Hz).
 LONGLONG
-ParadisoClockFrameAt(_In_ const PARADISO_CLOCK *Clock, _In_ LONGLONG Qpc)
+AnywayClockFrameAt(_In_ const ANYWAY_CLOCK *Clock, _In_ LONGLONG Qpc)
 {
     ULONGLONG elapsed;
     ULONGLONG frequency = (ULONGLONG)Clock->QpcFrequency;
@@ -36,14 +36,14 @@ ParadisoClockFrameAt(_In_ const PARADISO_CLOCK *Clock, _In_ LONGLONG Qpc)
         return 0;
     }
     elapsed = (ULONGLONG)(Qpc - Clock->OriginQpc);
-    return (LONGLONG)((elapsed / frequency) * PARADISO_SAMPLE_RATE +
-                      ((elapsed % frequency) * PARADISO_SAMPLE_RATE) / frequency);
+    return (LONGLONG)((elapsed / frequency) * ANYWAY_SAMPLE_RATE +
+                      ((elapsed % frequency) * ANYWAY_SAMPLE_RATE) / frequency);
 }
 
 // The QPC value at which card frame Frame starts (the inverse, rounded up so
-// that ParadisoClockFrameAt(ParadisoClockQpcAt(f)) == f).
+// that AnywayClockFrameAt(AnywayClockQpcAt(f)) == f).
 LONGLONG
-ParadisoClockQpcAt(_In_ const PARADISO_CLOCK *Clock, _In_ LONGLONG Frame)
+AnywayClockQpcAt(_In_ const ANYWAY_CLOCK *Clock, _In_ LONGLONG Frame)
 {
     ULONGLONG frames;
     ULONGLONG frequency = (ULONGLONG)Clock->QpcFrequency;
@@ -54,9 +54,9 @@ ParadisoClockQpcAt(_In_ const PARADISO_CLOCK *Clock, _In_ LONGLONG Frame)
         return Clock->OriginQpc;
     }
     frames = (ULONGLONG)Frame;
-    seconds = frames / PARADISO_SAMPLE_RATE;
-    rest = frames % PARADISO_SAMPLE_RATE;
+    seconds = frames / ANYWAY_SAMPLE_RATE;
+    rest = frames % ANYWAY_SAMPLE_RATE;
     return Clock->OriginQpc + (LONGLONG)(seconds * frequency +
-                                         (rest * frequency + PARADISO_SAMPLE_RATE - 1) /
-                                             PARADISO_SAMPLE_RATE);
+                                         (rest * frequency + ANYWAY_SAMPLE_RATE - 1) /
+                                             ANYWAY_SAMPLE_RATE);
 }

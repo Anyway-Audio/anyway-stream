@@ -38,7 +38,9 @@ use super::base64;
 use super::keyfile::Psk;
 
 /// The HKDF `info` that makes the description authentication key (RFC
-/// 5869 section 2.3), with no salt (2.2: a string of zeros).
+/// 5869 section 2.3), with no salt (2.2: a string of zeros). The label keeps
+/// its pre-rename text on purpose: changing it would make old and new
+/// implementations derive different keys, for no gain.
 const INFO: &[u8] = b"paradiso sdp-auth 1";
 /// The tag: HMAC-SHA-256, not truncated.
 pub(crate) const TAG_LEN: usize = 32;
@@ -92,7 +94,7 @@ impl fmt::Display for SdpAuthError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             SdpAuthError::NoSuchStream => "the stream is not in this description",
-            SdpAuthError::Missing => "the description is not authenticated (no a=x-paradiso-sdp-auth)",
+            SdpAuthError::Missing => "the description is not authenticated (no a=x-anyway-sdp-auth)",
             SdpAuthError::Malformed => "the description's authentication tag cannot be read",
             SdpAuthError::Mismatch => {
                 "the description's format lines failed their authentication: another key, or changed"
@@ -392,13 +394,13 @@ mod tests {
     #[test]
     fn a_missing_or_unreadable_tag_is_said() {
         let text = text();
-        let line_start = text.find("a=x-paradiso-sdp-auth:").unwrap();
+        let line_start = text.find("a=x-anyway-sdp-auth:").unwrap();
         let line_end = line_start + text[line_start..].find("\r\n").unwrap() + 2;
         let without = format!("{}{}", &text[..line_start], &text[line_end..]);
         assert_eq!(check(&without, &psk()), Err(SdpAuthError::Missing));
         for value in ["QUJD", "!!!!", "", &"A".repeat(400)] {
             let changed = format!(
-                "{}a=x-paradiso-sdp-auth:{value}\r\n{}",
+                "{}a=x-anyway-sdp-auth:{value}\r\n{}",
                 &text[..line_start],
                 &text[line_end..]
             );

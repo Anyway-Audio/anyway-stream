@@ -166,7 +166,7 @@ The sender sends a deterministic test signal as an L24, 48 kHz stream of
 1 ms packets to a multicast group, and the receiver gets the stream's
 description (group, channel count, seed) over the control channel, so SAP
 is not needed to find it (the library still announces it over SAP, as
-`paradiso-bench A 3` or `paradiso-bench B 4`, and withdraws it when it
+`anyway-bench A 3` or `anyway-bench B 4`, and withdraws it when it
 ends).
 
 **The group.** The sender picks it, at random, in 239.69.192.1 to
@@ -269,7 +269,7 @@ measured until then; wrong audio is still said.
 The text report gives each step's result first (PASS, FAIL, INVALID,
 STOPPED or NOT RUN), then why, then warnings, then the figures with their units.
 With `--report [FILE]` the same goes to FILE (default
-`paradiso-bench-report.txt`) as `key=value` lines: `format`, `result`,
+`anyway-bench-report.txt`) as `key=value` lines: `format`, `result`,
 `plan`, `a`, `b`, then `step.N.key`, `step.N.name`, `step.N.result`,
 `step.N.why.M`, `step.N.warning.M`, and one `step.N.<figure>` line per
 figure (the figure's key names its unit: `_us`, `_ms`, `_s`, `_ppm`).
@@ -285,7 +285,7 @@ status 2), and nothing is written.
 
 **Do not commit or publish reports.** They hold the machines' addresses
 and the PTP clock identities of the network's devices, and this
-repository is public. `.gitignore` ignores `paradiso-bench-report*.txt`;
+repository is public. `.gitignore` ignores `anyway-bench-report*.txt`;
 a report written under another name is not ignored.
 
 ## Safety on a network with real gear
@@ -403,7 +403,7 @@ On macOS, under `caffeinate -i`:
 ## Tests
 
     cargo test -p anyway-bench
-    PARADISO_PTP_TESTS=1 cargo test -p anyway-bench --features test-hooks --test loopback -- --ignored --nocapture --test-threads=1
+    ANYWAY_STREAM_PTP_TESTS=1 cargo test -p anyway-bench --features test-hooks --test loopback -- --ignored --nocapture --test-threads=1
 
 The unit tests cover the signal and its check (a one-sample slip, swapped
 channels, a repeated packet, packets out of order, a lost packet and a
