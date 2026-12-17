@@ -29,9 +29,10 @@ use paradiso::proto::pcm::Encoding;
 use paradiso::receiver::{Receiver, ReceiverConfig};
 use paradiso::sender::Packetizer;
 
+/// The stream's rate in the rows of [`PINNED`] and [`PINNED_RESTARTS`].
 const RATE: u32 = 48_000;
-const PACKET: u32 = 48;
-const OFFSET: f64 = 1440.0;
+/// The link offset, in ms.
+const OFFSET_MS: f64 = 30.0;
 const PHASE: f64 = 0.3;
 const SECONDS: f64 = 2.5;
 const FIRST: u32 = u32::MAX - 30_000;
@@ -45,6 +46,22 @@ const PINNED: [(usize, u32, usize, u64); 7] = [
     (1, 96_000, 333, 0x6e21_b604_2aa8_5ccb),
     (64, 48_000, 512, 0x254a_07e1_cacb_1046),
     (2, 96_000, 64, 0x00b6_e01e_47b3_c175),
+];
+
+/// (stream rate, channels, device rate, block, hash): streams at other
+/// rates than 48 kHz, made with the code before the playout pre-decimated
+/// (commit 7d4005c). The ones whose stream is at least twice the card's
+/// rate were made again when it did, on purpose; the others did not change.
+const PINNED_RATES: [(u32, usize, u32, usize, u64); 9] = [
+    (44_100, 2, 48_000, 512, 0x98d9_cd2f_d8ec_4e77),
+    (96_000, 2, 96_000, 512, 0xd6f7_71d7_057e_994c),
+    (96_000, 2, 48_000, 512, 0x1944_0dc8_b119_6621),
+    (192_000, 2, 48_000, 512, 0x6eac_1666_89d1_c358),
+    (192_000, 2, 96_000, 512, 0x2874_d914_3201_ead5),
+    (88_200, 2, 44_100, 512, 0x6778_fe23_2168_5bd5),
+    (176_400, 2, 44_100, 512, 0x392c_998c_38ce_797a),
+    (96_000, 2, 44_100, 512, 0x82b0_5b2a_626a_0f37),
+    (192_000, 2, 44_100, 512, 0x152f_6d9e_5809_c644),
 ];
 
 /// The same, for [`restarts`].
@@ -71,20 +88,31 @@ struct Sent {
     frame: u32,
 }
 
-fn on_time(frame: u32) -> f64 {
-    (frame + PACKET) as f64 / RATE as f64 + 0.001
+/// Frames in a packet: 1 ms, or the whole frames in it at 44.1 kHz and
+/// its multiples.
+fn packet(rate: u32) -> u32 {
+    rate / 1000
+}
+
+/// Packets sent: the 2.5 s played, and 100 ms more.
+fn packets(rate: u32) -> u32 {
+    ((SECONDS + 0.1) * rate as f64 / packet(rate) as f64).round() as u32
+}
+
+fn on_time(frame: u32, rate: u32) -> f64 {
+    (frame + packet(rate)) as f64 / rate as f64 + 0.001
 }
 
 /// A steady stream but for two holes and a stall, its sequence number
 /// following its timestamp.
-fn holes_and_a_stall() -> Vec<Sent> {
-    (0..(SECONDS * 1000.0) as u32 + 100)
+fn holes_and_a_stall(rate: u32) -> Vec<Sent> {
+    (0..packets(rate))
         .filter_map(|ms| {
-            let frame = ms * PACKET;
+            let frame = ms * packet(rate);
             let arrival_s = match ms {
                 500..505 | 900..930 => return None,
                 1200..1260 => 1.3,
-                _ => on_time(frame),
+                _ => on_time(frame, rate),
             };
             Some(Sent {
                 arrival_s,
@@ -100,10 +128,10 @@ fn holes_and_a_stall() -> Vec<Sent> {
 /// 0.8 s; new sequence numbers at 1.2 s, with six packets of the old
 /// numbers coming after and two of them twice; and at 1.7 s timestamps
 /// that jump 1.5 s back, too old to store until the receiver lets go.
-fn restarts() -> Vec<Sent> {
+fn restarts(rate: u32) -> Vec<Sent> {
     let mut sent = Vec::new();
-    for ms in 0..(SECONDS * 1000.0) as u32 + 100 {
-        let frame = ms * PACKET;
+    for ms in 0..packets(rate) {
+        let frame = ms * packet(rate);
         let (ssrc, sequence) = match ms {
             0..800 => (0x1234, 60_000u16.wrapping_add(ms as u16)),
             800..1200 => (0x5678, 7_000 + ms as u16),
@@ -111,8 +139,8 @@ fn restarts() -> Vec<Sent> {
         };
         let (frame, arrival_s) = match ms {
             1190..1196 => (frame, 1.25),
-            1700.. => ((ms - 1500) * PACKET, on_time(frame)),
-            _ => (frame, on_time(frame)),
+            1700.. => ((ms - 1500) * packet(rate), on_time(frame, rate)),
+            _ => (frame, on_time(frame, rate)),
         };
         sent.push(Sent {
             arrival_s,
@@ -134,17 +162,19 @@ fn restarts() -> Vec<Sent> {
 
 /// Where the target is moved from the steady one at `play_s`: 5 ms on,
 /// 5 ms back, then 100 ms on.
-fn step_frames(play_s: f64) -> f64 {
-    match play_s {
-        s if s >= 2.2 => 4800.0,
+fn step_frames(play_s: f64, rate: u32) -> f64 {
+    let ms = match play_s {
+        s if s >= 2.2 => 100.0,
         s if s >= 1.9 => 0.0,
-        s if s >= 1.6 => 240.0,
+        s if s >= 1.6 => 5.0,
         _ => 0.0,
-    }
+    };
+    rate as f64 * ms / 1000.0
 }
 
 fn hash_of(
     mut packets: Vec<Sent>,
+    stream_rate: u32,
     steps: bool,
     channels: usize,
     device_rate: u32,
@@ -154,13 +184,14 @@ fn hash_of(
         97,
         Encoding::L24,
         channels,
-        RATE,
-        24_000,
+        stream_rate,
+        stream_rate as usize / 2,
     ));
     let mut reader = receiver.reader();
-    let mut playout = Playout::new(channels, RATE, device_rate);
+    let mut playout = Playout::new(channels, stream_rate, device_rate);
+    let rate = stream_rate as f64;
     packets.sort_by(|a, b| a.arrival_s.total_cmp(&b.arrival_s));
-    let mut audio = vec![0f32; PACKET as usize * channels];
+    let mut audio = vec![0f32; packet(stream_rate) as usize * channels];
     let mut bytes = Vec::new();
     let mut next = 0;
     let lead_s = block as f64 / device_rate as f64 + 0.001;
@@ -170,11 +201,12 @@ fn hash_of(
     // (room for the 100 ms step, and 10 ms), so that most of what it plays
     // is audio as in the other rows; every other row keeps OFFSET (and its
     // hash).
-    let lead_frames = (lead_s * RATE as f64).ceil();
-    let offset = if lead_frames < OFFSET {
-        OFFSET
+    let lead_frames = (lead_s * rate).ceil();
+    let offset = rate * OFFSET_MS / 1000.0;
+    let offset = if lead_frames < offset {
+        offset
     } else {
-        lead_frames + 5280.0
+        lead_frames + rate * 110.0 / 1000.0
     };
     let blocks = (SECONDS * device_rate as f64) as u64 / block as u64;
     let mut out = vec![0f32; block * channels];
@@ -196,8 +228,12 @@ fn hash_of(
             let _ = receiver.push(&bytes, 0, None);
             next += 1;
         }
-        let step = if steps { step_frames(play_s) } else { 0.0 };
-        let target = play_s * RATE as f64 + PHASE - offset + step;
+        let step = if steps {
+            step_frames(play_s, stream_rate)
+        } else {
+            0.0
+        };
+        let target = play_s * rate + PHASE - offset + step;
         let whole = target.floor();
         playout.render(
             &mut reader,
@@ -220,8 +256,14 @@ fn hash_of(
 fn what_is_played_is_what_was_played_before_it_was_counted() {
     let print = std::env::var_os("PARADISO_PRINT_HASHES").is_some();
     for (channels, device_rate, block, pinned) in PINNED {
-        let (hash, resyncs, share) =
-            hash_of(holes_and_a_stall(), true, channels, device_rate, block);
+        let (hash, resyncs, share) = hash_of(
+            holes_and_a_stall(RATE),
+            RATE,
+            true,
+            channels,
+            device_rate,
+            block,
+        );
         let at = format!("{channels} ch at {device_rate} Hz, {block}-frame blocks");
         if print {
             println!(
@@ -249,7 +291,7 @@ fn what_is_played_is_what_was_played_before_it_was_counted() {
 fn what_is_played_across_restarts_is_what_was_played_before() {
     let print = std::env::var_os("PARADISO_PRINT_HASHES").is_some();
     for (channels, device_rate, block, pinned) in PINNED_RESTARTS {
-        let (hash, _, share) = hash_of(restarts(), false, channels, device_rate, block);
+        let (hash, _, share) = hash_of(restarts(RATE), RATE, false, channels, device_rate, block);
         let at = format!("{channels} ch at {device_rate} Hz, {block}-frame blocks");
         if print {
             println!(
@@ -265,6 +307,39 @@ fn what_is_played_across_restarts_is_what_was_played_before() {
         if print {
             continue;
         }
+        assert_eq!(hash, pinned, "{at}: {hash:#018x}");
+    }
+}
+
+#[test]
+fn what_is_played_from_streams_at_other_rates_is_pinned() {
+    let print = std::env::var_os("PARADISO_PRINT_HASHES").is_some();
+    for (stream_rate, channels, device_rate, block, pinned) in PINNED_RATES {
+        let (hash, resyncs, share) = hash_of(
+            holes_and_a_stall(stream_rate),
+            stream_rate,
+            true,
+            channels,
+            device_rate,
+            block,
+        );
+        let at =
+            format!("{stream_rate} Hz to {device_rate} Hz, {channels} ch, {block}-frame blocks");
+        if print {
+            println!(
+                "({stream_rate}, {channels}, {device_rate}, {block}, {hash:#018x}), // {resyncs} resyncs, {:.1}% not zero",
+                share * 100.0
+            );
+        }
+        assert!(
+            share >= 0.25,
+            "{at}: only {:.1}% of samples not zero",
+            share * 100.0
+        );
+        if print {
+            continue;
+        }
+        assert!(resyncs >= 2, "{at}: {resyncs} resyncs");
         assert_eq!(hash, pinned, "{at}: {hash:#018x}");
     }
 }
