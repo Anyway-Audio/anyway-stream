@@ -670,50 +670,74 @@ fn check_pattern(
 fn level_a_l24_streams_of_1_to_8_channels_are_received_exact() {
     let Some(interface) = interface() else { return };
     for channels in 1..=8u16 {
-        let group = Ipv4Addr::new(239, 69, 251, channels as u8);
-        let mut sender = SendSession::open(
-            interface,
-            config(Some(group), channels),
-            None,
-            free_running(),
-        )
-        .expect("the sender opens");
-        let receiver = ReceiveSession::start(
-            interface,
-            sender.stream(),
-            None,
-            ReceiveOptions {
-                stream_clock: true,
-                ..ReceiveOptions::default()
-            },
-        )
-        .expect("the receiver starts");
-        let mut source = Pattern {
-            channels: channels as usize,
-            next: 0,
-        };
-        let began = Instant::now();
-        while began.elapsed().as_secs_f64() < 0.8 {
-            sender.send_next(&mut source);
+        // A descheduled sender (a loaded CI runner) resynchronises and
+        // skips packets, which a receiver rightly counts lost: that run
+        // says nothing about the receiver, so it is run again, up to
+        // five times. A run with no stall must be exact.
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let group = Ipv4Addr::new(239, 69, 251, channels as u8);
+            let mut sender = SendSession::open(
+                interface,
+                config(Some(group), channels),
+                None,
+                free_running(),
+            )
+            .expect("the sender opens");
+            let receiver = ReceiveSession::start(
+                interface,
+                sender.stream(),
+                None,
+                ReceiveOptions {
+                    stream_clock: true,
+                    ..ReceiveOptions::default()
+                },
+            )
+            .expect("the receiver starts");
+            let mut source = Pattern {
+                channels: channels as usize,
+                next: 0,
+            };
+            // 800 packets (0.8 s of audio), however long the sending takes.
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let mut resynced = false;
+            while sender.sent() < 800 {
+                assert!(
+                    Instant::now() < deadline,
+                    "{channels} channels: sent {} in 60 s",
+                    sender.sent()
+                );
+                resynced |= sender.send_next(&mut source).resynced;
+            }
+            let sent = sender.sent();
+            if resynced && attempt < 5 {
+                eprintln!("{channels} channels: sender stalled, run {attempt} again");
+                continue;
+            }
+            assert!(!resynced, "{channels} channels: the sender stalled 5 times");
+            // The last packets are on their way: wait until all have
+            // arrived (or, if one never does, for the deadline).
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while receiver.stats().packets < sent && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let stats = receiver.stats();
+            assert_eq!(stats.lost, 0, "{channels} channels");
+            assert!(
+                stats.packets + 5 >= sent,
+                "{channels} channels: received {} of {sent}",
+                stats.packets
+            );
+            check_pattern(
+                &receiver,
+                channels as usize,
+                19_200,
+                |x| ((x * 8_388_608.0).round() as i64 + 4_000_000) as u32,
+                |n, c| l24_pattern(n, c) as f32 / 8_388_608.0,
+            );
+            break;
         }
-        let sent = sender.sent();
-        assert!(sent > 700, "{channels} channels: sent {sent}");
-        // The last packets are on their way.
-        std::thread::sleep(Duration::from_millis(100));
-        let stats = receiver.stats();
-        assert_eq!(stats.lost, 0, "{channels} channels");
-        assert!(
-            stats.packets + 5 >= sent,
-            "{channels} channels: received {} of {sent}",
-            stats.packets
-        );
-        check_pattern(
-            &receiver,
-            channels as usize,
-            19_200,
-            |x| ((x * 8_388_608.0).round() as i64 + 4_000_000) as u32,
-            |n, c| l24_pattern(n, c) as f32 / 8_388_608.0,
-        );
     }
 }
 

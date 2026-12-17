@@ -31,6 +31,27 @@ use common::counted;
 #[global_allocator]
 static ALLOCATOR: common::Counting = common::Counting;
 
+/// Calls `send_next` until `want` packets have gone. A call that resyncs
+/// (the thread was descheduled for longer than the pacing tolerates, as
+/// on a loaded CI runner) sends nothing and is counted in `resyncs`: the
+/// test is about allocation, not pacing, and the resync path is inside
+/// the counted section, so it must allocate nothing either. A send that
+/// fails is still an error. The call limit only stops a session that
+/// never sends.
+fn send_packets(session: &mut SendSession, tone: &mut Tone, want: u64, resyncs: &mut u32) {
+    let target = session.sent() + want;
+    let mut calls = 0u32;
+    while session.sent() < target {
+        calls += 1;
+        assert!(calls < 100_000, "{} of {want} packets sent", session.sent());
+        let sent = session.send_next(tone);
+        assert!(!sent.failed);
+        if sent.resynced {
+            *resyncs += 1;
+        }
+    }
+}
+
 #[test]
 fn sending_a_stream_allocates_nothing() {
     // The count sees what it should.
@@ -62,18 +83,17 @@ fn sending_a_stream_allocates_nothing() {
 
     // 1,500 packets: 1.5 s of waiting, and 1,500 s of announcement
     // schedule at a thousandfold speed.
+    let mut resyncs = 0u32;
     let (allocations, frees) = counted(|| {
-        for _ in 0..1_500 {
-            let sent = session.send_next(&mut tone);
-            assert!(!sent.failed && !sent.resynced);
-        }
+        send_packets(&mut session, &mut tone, 1_500, &mut resyncs);
     });
     let packets = session.sent() - sent;
     let announcements = session.announced() - announced;
     eprintln!(
-        "{packets} packets, {announcements} announcements: {allocations} allocations, {frees} frees"
+        "{packets} packets, {announcements} announcements, {resyncs} resyncs: \
+         {allocations} allocations, {frees} frees"
     );
-    assert!(packets >= 1_400, "{packets} packets");
+    assert_eq!(packets, 1_500);
     // Many announcements, the burst's among them: 5 in the burst's 31 s
     // and one every 30 s after, so more than two dozen in 1,500 s.
     assert!(announcements >= 25, "{announcements} announcements");
@@ -106,21 +126,19 @@ fn sending_a_stream_on_two_legs_allocates_nothing() {
         session.send_next(&mut tone);
     }
     let (sent, announced) = (session.sent(), session.announced());
+    let mut resyncs = 0u32;
     let (allocations, frees) = counted(|| {
-        for _ in 0..1_500 {
-            let sent = session.send_next(&mut tone);
-            assert!(!sent.failed && !sent.resynced);
-        }
+        send_packets(&mut session, &mut tone, 1_500, &mut resyncs);
     });
     let packets = session.sent() - sent;
     let announcements = session.announced() - announced;
     eprintln!(
-        "two legs: {packets} packets ({} and {} on the legs), {announcements} announcements: \
-         {allocations} allocations, {frees} frees",
+        "two legs: {packets} packets ({} and {} on the legs), {announcements} announcements, \
+         {resyncs} resyncs: {allocations} allocations, {frees} frees",
         session.leg_sent(0),
         session.leg_sent(1)
     );
-    assert!(packets >= 1_400, "{packets} packets");
+    assert_eq!(packets, 1_500);
     assert_eq!(session.leg_sent(0), session.leg_sent(1));
     assert_eq!(session.leg_sent(0), session.sent());
     assert!(announcements >= 25, "{announcements} announcements");
