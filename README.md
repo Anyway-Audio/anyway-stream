@@ -816,7 +816,7 @@ counts a packet as sent and does not hand it to the network.
 
 | Crate | What it is |
 |---|---|
-| `crates/paradiso-proto` | Wire formats with no I/O: RTP, L16/L24/L20 and Paradiso's F32 PCM, SDP (with the RFC 7273 clock attributes), SAP, PTPv2 messages, RTSP DESCRIBE, and multicast DNS (`dns`, re-exported from `paradiso-dns`) |
+| `crates/paradiso-proto` | Wire formats with no I/O: RTP, L16/L24/L20 and Paradiso's F32 PCM, the ST 2110-31 AM824 subframe layout, SDP (with the RFC 7273 clock attributes), SAP, PTPv2 messages, RTSP DESCRIBE, and multicast DNS (`dns`, re-exported from `paradiso-dns`) |
 | `crates/paradiso-dns` | DNS and multicast DNS messages for DNS-SD discovery (sections apart; A, AAAA, PTR, SRV, binary TXT, NSEC, other types kept as bytes; compression; the probe tiebreak), with no I/O, no dependencies, `no_std` with `alloc`; a DNS-SD browser and a multicast DNS responder as state machines; and, with the `std` feature, a thread that drives them on sockets; its own version line, 0.1.0-alpha.2. Shared by RAVENNA discovery here and AES70 discovery in Primo Mobile |
 | `crates/paradiso` | The engine: PTP ordinary clock (follower and grandmaster), clock model, receiver, packetizer, SAP directory, RAVENNA session browser, discovery of both as one library type (`browse`), clock-locked sound card playout and capture, plus sockets and real-time threads, and a session each for receiving and for sending a whole stream whose health can be read (`receive_session`, `send_session`) |
 | `crates/paradiso-audio` | Sound devices through the system's audio API (cpal): lists them, plays a received stream on one, captures one for sending. `Output` runs a `Mixer` on a device (several feeds, each on chosen channels; `start_playback` is one feed on one). What it plays is guarded on the way to the card (`paradiso::output_guard`): clamped to the card's full scale, samples that are not numbers silenced, both counted (`Output::guarded`) |
@@ -1288,6 +1288,7 @@ only, so only 48 kHz L24 1 ms has been tried against hardware.
 | 88.2, 176.4, 192 kHz, the same packet times | loopback, bit for bit | loopback, bit for bit (4 ms only where one channel fits 1,440 bytes) |
 | L20 (RFC 3190, not AES67), the same rates and packet times | loopback, bit for bit (20-bit values); a packet whose odd sample count leaves the last byte half used is unit-tested only (Paradiso never sends one) | loopback, bit for bit; `--payload-type` 120 by default |
 | F32, Paradiso's 32-bit float (`x.paradiso-F32`): Paradiso to Paradiso only | loopback, bit for bit at 48, 96 and 192 kHz, 125 µs and 1 ms | loopback, bit for bit; payload type 122 by default |
+| AM824 (SMPTE ST 2110-31, AES3), 44.1, 48, 96 kHz, 1 ms or 125 µs, whole AES3 signals | loopback, bit for bit (24-bit values) once each signal plays; muted while its channel status says it is not PCM (see below) | loopback; payload type 121 by default; other rates, packet times and odd channel counts refused |
 | 125 µs, more than 8 channels (ST 2110-30 levels C, CX) | taken up to 1,440 bytes of audio a packet; tested at 9, 32 and 64 channels at 48 kHz and 9, 16 and 32 at 96 kHz | the same; pacing measured by hand (an ignored test): lateness about 39 µs on average, up to 0.2 to 1.8 ms without real-time priority |
 | 352.8, 384 kHz | taken, untested | refused |
 | more than 1,440 bytes of audio a packet | taken up to 8,952 bytes of UDP payload, untested | refused (AES67 clause 6.3) |
@@ -1308,6 +1309,37 @@ be registered (RFC 6838 section 3.4), so other makers' gear will refuse it; send
 `discover` labels them `[F32 (Paradiso only)]` and `[L20 (not AES67)]`.
 A description of an encoding this build does not read is left out with
 its name ("encoding \"L32\" is one this build cannot read").
+
+**AM824** (SMPTE ST 2110-31) carries AES3 signals whole: each subframe
+with its validity, user, channel-status and parity bits, two subframes a
+signal. It is not AES67, and AES67 and ST 2110-30 receivers may refuse
+it; `discover` labels such a stream `[AM824 n×AES3]`. Paradiso sends PCM
+in it, each signal's channel status saying professional use, linear PCM,
+24-bit words and the rate (AES3-2 5.5.0 to 5.5.4, with the CRCC of
+5.5.11). A receiver plays an AES3 signal only once both its subframes have
+delivered a block saying linear PCM, and mutes it, as silence, while
+anything says it carries data. Not tried against other makers' gear.
+
+What the receiver reads of channel status (AES3-2 5.4 asks for it to be
+stated): byte 0 bits 0 and 1 (professional use; linear PCM or not), the
+sampling frequency in byte 0 and byte 4, and the byte 23 CRCC. The rest
+of each block is kept as received (`paradiso::am824::StatusReader`) and
+not interpreted; consumer-mode blocks are not interpreted past bit 1.
+It also mutes a signal on 192 frames running with the validity bit set,
+and on an SMPTE ST 337 data-burst preamble. A signal whose channel
+status keeps saying non-audio stays muted even when its CRCC fails; one
+whose status says audio is never held muted by CRCC errors alone. A
+signal that never delivers a usable block plays after 576 frames
+(3 blocks), and `receive` warns and names the reason. `receive` shows
+each signal's state and channel status as they change, and the counts
+on its status line.
+
+Known limitation: muting is per AES3 signal, so when one subframe of a
+signal carries data (ST 337 subframe mode) and the other PCM, the PCM is
+muted too, for as long as that lasts (`receive` says "data in subframe
+n"). The ST 337 preamble check's false-match rate has been measured only
+on synthetic signals (none in 600 s of 16-bit and 24-bit material), not
+on recordings.
 
 A float stream carries every normal finite sample, and ±0.0, bit for bit
 from sender to receiver ring, and into a float WAV recording (`receive
@@ -1407,9 +1439,9 @@ cover the group, the media-level one is read alone (RFC 4570, section 3.1). This
 no routed network with IGMPv3 snooping has been tried, and macOS and Windows
 have been built for but not run.
 
-Not built yet: encodings other than L16, L24, L20 and Paradiso's F32
-(32-bit integer samples, and a registered float payload, of which there
-is none), ST 2110-31's AM824 (AES3 carried transparently), sending at 352.8 or 384 kHz, the Mac sound card
+Not built yet: encodings other than L16, L24, L20, AM824 and Paradiso's
+F32 (32-bit integer samples, and a registered float payload, of which
+there is none), sending data (non-PCM) in AM824, sending at 352.8 or 384 kHz, the Mac sound card
 at a rate other than 48 kHz, listing its own streams the RAVENNA way, unicast stream
 setup and unicast PTP, following PTP over Wi-Fi, kernel or hardware
 transmit timestamps, receiving redundant streams from the command

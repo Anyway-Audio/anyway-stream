@@ -82,7 +82,7 @@ pub fn told_words(told: &Told) -> String {
         } => format!(
             "Receiving {stream} onto inputs {}{}{}",
             Range::from(*range),
-            crate::encoding_label(stream.encoding),
+            crate::encoding_label(stream),
             if *as_clock {
                 "; the card will follow its own clock once it settles"
             } else {
@@ -843,6 +843,7 @@ mod tests {
         for (encoding, payload_type, label) in [
             (Encoding::F32, 122, "  [F32 (Paradiso only)]"),
             (Encoding::L20, 120, "  [L20 (not AES67)]"),
+            (Encoding::Am824, 121, "  [AM824 1×AES3]"),
         ] {
             let stream = StreamInfo {
                 encoding,
