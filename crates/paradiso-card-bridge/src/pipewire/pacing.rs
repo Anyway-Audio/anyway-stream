@@ -5,8 +5,12 @@
 //! The Linux bridge host's timing, pure: its cycle and margins at a rate
 //! ([`CardTiming`]), which pass starts a cycle ([`Cycler`]), where each
 //! cycle's audio goes in the card's frames ([`Cursor`]), and the cycle to
-//! force in a graph at another rate ([`quantum_for`]). Built and tested
-//! everywhere; the host itself needs PipeWire.
+//! force in a graph at another rate ([`quantum_for`]), and who starts the
+//! cycles, the bridge's real-time thread or the card's own fallback
+//! ([`Handover`]). Built and tested everywhere; the host itself needs
+//! PipeWire.
+
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 
 use crate::rules::CardFormat;
 
@@ -87,10 +91,165 @@ impl Cycler {
         Some(next)
     }
 
+    /// Takes up the cycles from `next`, the first frame of the cycle after
+    /// the last one started by someone else (the fallback): the next due
+    /// is that, unless it is far from the present (then afresh, as
+    /// [`Cycler::due`] does).
+    pub(crate) fn resume(&mut self, next: u64) {
+        self.next = Some(next);
+    }
+
     /// Times the cycles were started afresh.
     #[cfg(test)]
     pub(crate) fn rejoined(&self) -> u64 {
         self.rejoined
+    }
+}
+
+/// Who starts the card's cycles, and the one rule that keeps two from
+/// being started at once: a cycle is started only by whoever holds the
+/// **claim**, taken with a compare-exchange and never waited for (the
+/// side that does not get it skips, and keeps its cycle due).
+///
+/// - The bridge's real-time thread starts them while it is on the card
+///   ([`Handover::rt_claim`], on each tick). It says when it goes off
+///   ([`Handover::rt_off`]: a park, a reattach, the end of its run), and
+///   is on again from its next tick, which takes up the cycles from the
+///   frame after the fallback's last ([`Handover::rt_back`]).
+/// - The card's thread starts them from a timer while the real-time
+///   thread is off ([`Handover::fallback_claim`]), and also, as a
+///   backstop, when no tick has come for [`BACKSTOP_CYCLES`] cycles while
+///   it is on (a stall of the real-time thread).
+/// - Never a cycle by one side within a cycle of one by the other: the
+///   real-time thread skips its tick's cycle when the fallback started
+///   one less than a cycle ago, and the fallback never starts one less
+///   than a cycle after any.
+///
+/// The claim is also the fence the card's thread waits on before it
+/// frees the driving stream (the real-time side holds it while it uses
+/// the stream's pointer). All atomics, sequentially consistent: no lock,
+/// no memory asked for.
+#[derive(Debug, Default)]
+pub(crate) struct Handover {
+    claim: AtomicBool,
+    rt_on: AtomicBool,
+    /// When the real-time thread last ticked, local ns.
+    last_tick_ns: AtomicI64,
+    /// When the last cycle was started, local ns, and by the fallback.
+    last_start_ns: AtomicI64,
+    last_by_fallback: AtomicBool,
+    /// The first frame of the cycle started last.
+    cycle_frame: AtomicU64,
+    /// Cycles the fallback started.
+    fallback_cycles: AtomicU64,
+}
+
+/// Ticks missed, in cycles, before the fallback starts cycles although
+/// the real-time thread is on the card.
+pub(crate) const BACKSTOP_CYCLES: i64 = 2;
+
+/// A held claim: whoever has it may start one cycle, then says so
+/// ([`Claim::started`]); dropped, it lets the claim go.
+#[derive(Debug)]
+pub(crate) struct Claim<'a> {
+    handover: &'a Handover,
+}
+
+impl Handover {
+    /// The first frame of the cycle started last.
+    pub(crate) fn cycle_frame(&self) -> u64 {
+        self.cycle_frame.load(Ordering::Acquire)
+    }
+
+    /// Cycles the fallback started.
+    pub(crate) fn fallback_cycles(&self) -> u64 {
+        self.fallback_cycles.load(Ordering::Relaxed)
+    }
+
+    /// Whether the claim is held (the card's thread waits on this,
+    /// having cleared the driving stream's pointer, before it frees it).
+    pub(crate) fn claimed(&self) -> bool {
+        self.claim.load(Ordering::SeqCst)
+    }
+
+    fn take(&self) -> Option<Claim<'_>> {
+        self.claim
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| Claim { handover: self })
+    }
+
+    /// The real-time thread is off the card from now (a park, a
+    /// reattach, the end of its run): the fallback starts the cycles.
+    pub(crate) fn rt_off(&self) {
+        self.rt_on.store(false, Ordering::SeqCst);
+    }
+
+    /// The real-time thread ticks at `now`: it is on the card. If it was
+    /// off, or the fallback started the last cycle (the real-time thread
+    /// stalled), the first frame of the cycle after that one, for its
+    /// [`Cycler::resume`]; `cycle` frames a cycle.
+    pub(crate) fn rt_back(&self, now: i64, cycle: u32) -> Option<u64> {
+        self.last_tick_ns.store(now, Ordering::SeqCst);
+        let was_on = self.rt_on.swap(true, Ordering::SeqCst);
+        (!was_on || self.last_by_fallback.load(Ordering::SeqCst))
+            .then(|| self.cycle_frame() + u64::from(cycle))
+    }
+
+    /// The real-time thread's claim to start the cycle due at `now`: none
+    /// when the fallback holds the claim, or started a cycle less than
+    /// `cycle_ns` ago (the cycle stays due).
+    pub(crate) fn rt_claim(&self, now: i64, cycle_ns: i64) -> Option<Claim<'_>> {
+        let claim = self.take()?;
+        let fallback_just_started = self.last_by_fallback.load(Ordering::SeqCst)
+            && now - self.last_start_ns.load(Ordering::SeqCst) < cycle_ns;
+        (!fallback_just_started).then_some(claim)
+    }
+
+    /// The fallback's claim to start a cycle at `now`: only while the
+    /// real-time thread is off, or has not ticked for [`BACKSTOP_CYCLES`]
+    /// cycles, and a cycle or more after the last start; looked at again
+    /// once the claim is held, so a tick that came meanwhile wins.
+    pub(crate) fn fallback_claim(&self, now: i64, cycle_ns: i64) -> Option<Claim<'_>> {
+        let due = || {
+            let rt_away = !self.rt_on.load(Ordering::SeqCst)
+                || now - self.last_tick_ns.load(Ordering::SeqCst) >= BACKSTOP_CYCLES * cycle_ns;
+            rt_away && now - self.last_start_ns.load(Ordering::SeqCst) >= cycle_ns
+        };
+        if !due() {
+            return None;
+        }
+        let claim = self.take()?;
+        due().then_some(claim)
+    }
+}
+
+impl Claim<'_> {
+    /// The real-time thread started the cycle whose first frame is
+    /// `frame`, at `now`.
+    pub(crate) fn started(self, now: i64, frame: u64) {
+        let handover = self.handover;
+        handover.cycle_frame.store(frame, Ordering::Release);
+        handover.last_start_ns.store(now, Ordering::SeqCst);
+        handover.last_by_fallback.store(false, Ordering::SeqCst);
+    }
+
+    /// The fallback started the cycle after the last one, `cycle` frames
+    /// on, at `now`.
+    pub(crate) fn fallback_started(self, now: i64, cycle: u32) {
+        let handover = self.handover;
+        handover
+            .cycle_frame
+            .fetch_add(u64::from(cycle), Ordering::AcqRel);
+        handover.last_start_ns.store(now, Ordering::SeqCst);
+        handover.last_by_fallback.store(true, Ordering::SeqCst);
+        handover.fallback_cycles.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        self.handover.claim.store(false, Ordering::SeqCst);
     }
 }
 
@@ -241,5 +400,121 @@ mod tests {
         assert_eq!(quantum_for(44_100, 240, 48_000), 261);
         assert_eq!(quantum_for(96_000, 480, 48_000), 240);
         assert_eq!(quantum_for(192_000, 1, 44_100), 1);
+    }
+
+    const CYCLE: u32 = 240;
+    /// A cycle at 48 kHz, in ns.
+    const CYCLE_NS: i64 = 5_000_000;
+
+    /// While one side holds the claim, the other gets none.
+    #[test]
+    fn the_claim_is_one_sides_at_a_time() {
+        let handover = Handover::default();
+        // The fallback holds it: the real-time thread's tick gets none.
+        let held = handover.fallback_claim(10 * CYCLE_NS, CYCLE_NS).unwrap();
+        assert!(handover.rt_claim(10 * CYCLE_NS, CYCLE_NS).is_none());
+        assert!(handover.claimed());
+        drop(held);
+        assert!(!handover.claimed());
+        // The real-time thread holds it: the fallback gets none.
+        handover.rt_back(20 * CYCLE_NS, CYCLE);
+        let held = handover.rt_claim(20 * CYCLE_NS, CYCLE_NS).unwrap();
+        handover.rt_off();
+        assert!(handover.fallback_claim(30 * CYCLE_NS, CYCLE_NS).is_none());
+        drop(held);
+        assert!(handover.fallback_claim(30 * CYCLE_NS, CYCLE_NS).is_some());
+    }
+
+    /// Who started a cycle, when, and at which frame.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    struct Start {
+        at: i64,
+        frame: u64,
+        by_fallback: bool,
+    }
+
+    /// The fallback's timer and the real-time thread's ticks, interleaved
+    /// over a run in which the real-time thread is off, comes on, goes off
+    /// (a park) and comes back, and stalls: a timer firing every cycle
+    /// (late by a varying amount), and ticks every 1 ms while the real-time
+    /// thread is on, some of them landing while the fallback holds the
+    /// claim. Every cycle is started by one side only, never one by each
+    /// side within a cycle, and the frames run on a cycle at a time across
+    /// every handover.
+    #[test]
+    fn a_timer_and_ticks_interleaved_never_both_start_and_the_frames_run_on() {
+        let handover = Handover::default();
+        let mut cycler = Cycler::default();
+        let mut starts: Vec<Start> = Vec::new();
+        // The card's frames: the network's clock at 48 kHz, from frame 0.
+        let frame_at = |ns: i64| ns as f64 * 48_000.0 * 1e-9;
+        let rt_on = |ms: i64| (40..120).contains(&ms) || (160..260).contains(&ms);
+        // The real-time thread stalls (no ticks, still on) 200 to 215 ms.
+        let stalled = |ms: i64| (200..215).contains(&ms);
+        let mut was_on = false;
+        let mut timer_due = 0;
+        let mut overlapped = 0;
+        for us in (0..300_000).step_by(250) {
+            let now = us as i64 * 1_000;
+            let ms = us as i64 / 1_000;
+            // The fallback's timer: every cycle, 0 to 0.75 ms late. Its
+            // claim is taken first and its cycle recorded last, so a tick
+            // of the same moment lands inside its trigger.
+            let fallback = if now >= timer_due {
+                timer_due += CYCLE_NS + (us as i64 % 3) * 250_000;
+                handover.fallback_claim(now, CYCLE_NS)
+            } else {
+                None
+            };
+            // The real-time thread: ticks on each whole ms while on.
+            if us % 1_000 == 0 && rt_on(ms) && !stalled(ms) {
+                if let Some(next) = handover.rt_back(now, CYCLE) {
+                    cycler.resume(next);
+                }
+                let mut next_cycler = cycler;
+                if let Some(frame) = next_cycler.due(frame_at(now), CYCLE) {
+                    overlapped += usize::from(fallback.is_some());
+                    if let Some(claim) = handover.rt_claim(now, CYCLE_NS) {
+                        cycler = next_cycler;
+                        claim.started(now, frame);
+                        starts.push(Start {
+                            at: now,
+                            frame,
+                            by_fallback: false,
+                        });
+                    }
+                }
+            } else if us % 1_000 == 0 && was_on && !rt_on(ms) {
+                handover.rt_off();
+            }
+            was_on = rt_on(ms);
+            if let Some(claim) = fallback {
+                claim.fallback_started(now, CYCLE);
+                starts.push(Start {
+                    at: now,
+                    frame: handover.cycle_frame(),
+                    by_fallback: true,
+                });
+            }
+        }
+        // The handovers did land inside the fallback's trigger.
+        assert!(overlapped > 0);
+        assert!(starts.iter().any(|start| start.by_fallback));
+        assert!(starts.iter().any(|start| !start.by_fallback));
+        for pair in starts.windows(2) {
+            let (last, this) = (pair[0], pair[1]);
+            if last.by_fallback != this.by_fallback {
+                assert!(
+                    this.at - last.at >= CYCLE_NS,
+                    "two sides within a cycle: {last:?} then {this:?}"
+                );
+            }
+            assert_eq!(
+                this.frame,
+                last.frame + u64::from(CYCLE),
+                "the frames jumped: {last:?} then {this:?}"
+            );
+        }
+        assert_eq!(cycler.rejoined(), 0);
     }
 }

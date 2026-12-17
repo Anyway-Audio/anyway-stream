@@ -1419,7 +1419,7 @@ fn run_engine_on<C: CardIo + Reattach, S: Sending>(
     enter_real_time(&shared);
     let mut next_tick = time.now() + TICK_NS;
     while !shared.stop.load(Ordering::Relaxed) {
-        park_while_asked(&shared, time);
+        park_while_asked(&shared, &engine.card, time);
         take_commands(&mut engine, &commands, &mut back);
         if pace_and_tick(&mut engine, time, &mut next_tick).is_err() {
             if let Some(stopped) = reattach(&mut engine, &shared) {
@@ -1438,6 +1438,7 @@ fn run_engine_on<C: CardIo + Reattach, S: Sending>(
             .card_unfinished
             .store(health.unfinished, Ordering::Relaxed);
     }
+    engine.card.off_card();
     leave_real_time();
     for send in &mut engine.sends {
         drop(send.take());
@@ -1452,10 +1453,11 @@ fn run_engine_on<C: CardIo + Reattach, S: Sending>(
 /// and feeds stay as they are: to them the park is a stall of the
 /// machine, which the passes already ride out (a send catches up on its
 /// packet times, the card's line takes up from its own frames).
-fn park_while_asked(shared: &Shared, time: &impl Pace) {
+fn park_while_asked(shared: &Shared, card: &impl CardIo, time: &impl Pace) {
     if !shared.park.load(Ordering::SeqCst) {
         return;
     }
+    card.off_card();
     shared.parked.store(true, Ordering::SeqCst);
     while shared.park.load(Ordering::SeqCst) && !shared.stop.load(Ordering::Relaxed) {
         time.sleep_until(time.now() + TICK_NS);
@@ -1484,6 +1486,7 @@ fn reattach<C: CardIo + Reattach, S>(
     engine: &mut Engine<C, S>,
     shared: &Shared,
 ) -> Option<Stopped> {
+    engine.card.off_card();
     leave_real_time();
     let stopped = reattach_card(engine, shared);
     if stopped.is_none() {

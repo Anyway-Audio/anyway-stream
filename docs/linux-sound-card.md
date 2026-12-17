@@ -575,23 +575,39 @@ How it is made:
 When the bridge is off the card (its real-time thread stopped for a move,
 parked for a remake, attaching the card again, stopped by itself, or not
 started yet), nothing ticks. The card's thread then starts the cycles
-itself, from a timer of a cycle's period, once no tick has come for two
-cycles (`PwCard::fallback_cycles` counts them). So while its driving
-stream streams, the group (and any device PipeWire put under it, since
-this card's driver priority is the highest) is never without cycles for
-more than about three cycles, 15 ms, plus the card's thread's own
-lateness (it is not a real-time thread). Those cycles hand the programs
-recording silence (counted as missing input) and drop what programs play.
-The other way, stopping being the driver while the bridge is off, was not
-taken: a stream's driving is set when it connects, so it would mean making
-the node again, which disconnects its programs. The streams are absent
-only while the card's thread makes them again (a move, a remake, a
-resize), when their programs are disconnected anyway. **UNVERIFIED**:
-that `pw_stream_trigger_process` may be called from the card's thread and
-the bridge's real-time thread, in the moment one hands over to the other.
+itself, from a timer of a cycle's period (`PwCard::fallback_cycles` counts
+them). The bridge says when it goes off (`CardIo::off_card`, at a park, a
+reattach and the end of its run), so the fallback takes over at its next
+timer; it is on again from its next tick. A stall of the real-time thread
+that says nothing (more than two cycles, 10 ms, without a tick) also hands
+over to the fallback, and back at the next tick.
 
-When the card's thread does not answer within 5 s (making the card,
-making it again, resizing it), the card is given up: the thread is asked
+Only one of the two starts a cycle at a time: each takes a claim with a
+compare-exchange and skips its cycle when the other holds it (the
+real-time side keeps its cycle due; it never waits). Neither starts one
+within a cycle of the other's last, and the side taking over goes on from
+the frame after the other's last cycle, so the cycles' frames run on
+across a handover. So while its driving stream streams, the group (and any
+device PipeWire put under it, since this card's driver priority is the
+highest) is never without cycles for more than about two cycles, plus the
+card's thread's own lateness (it is not a real-time thread). The
+fallback's cycles hand the programs recording silence (counted as missing
+input) and drop what programs play. The other way, stopping being the
+driver while the bridge is off, was not taken: a stream's driving is set
+when it connects, so it would mean making the node again, which
+disconnects its programs. The streams are absent only while the card's
+thread makes them again (a move, a remake, a resize), when their programs
+are disconnected anyway. **UNVERIFIED**: that `pw_stream_trigger_process`
+may be called from the card's thread at one moment and the bridge's
+real-time thread at another (never both at once, by the claim).
+
+A reattach waits up to 1 s for the card's thread; if it is slower, the
+next reattach waits for the same answer rather than asking again, so one
+slow answer does not give the card up.
+
+When the card's thread does not answer an ask of the card's owner within
+5 s (making the card, making it again, resizing it before start), the card
+is given up: the thread is asked
 to stop, which takes down anything it made, and the card's trouble says
 why from then on; every later ask fails at once. `PwCard::new` that gives
 up (no answer, or PipeWire could not make the card) stops the thread the
@@ -682,7 +698,8 @@ Bench steps owed (none run; each uses the real PipeWire graph):
 - **L4**, the bridge off the card: during a remake and during a reattach,
   `pw-top` keeps showing cycles on the card's group, and a program playing
   to both the card and a hardware sink does not stall for more than about
-  15 ms (`pw-top`'s ERR column does not climb); `fallback_cycles` counts.
+  10 ms (`pw-top`'s ERR column does not climb); `fallback_cycles` counts.
+  **Pass** also needs no xrun in PipeWire's log at the handovers.
 - **B4 on the host**: the remake while a send runs: the send's packets
   stall for the remake and go on (no withdrawal).
 

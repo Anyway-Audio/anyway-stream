@@ -99,6 +99,11 @@ struct State {
     remake_due: bool,
     /// Calls of its real-time side so far.
     io_calls: u64,
+    /// Its real-time side said it is off the card ([`CardIo::off_card`])
+    /// and has not been called since.
+    off: bool,
+    /// Remakes made without its real-time side saying it was off first.
+    remakes_unannounced: u64,
     /// Remakes ([`CardHost::remake`]) during which its real-time side was
     /// called.
     remakes_while_running: u64,
@@ -249,6 +254,8 @@ impl FakeCardHandle {
                 fail_rates: None,
                 remake_due: false,
                 io_calls: 0,
+                off: false,
+                remakes_unannounced: 0,
                 remakes_while_running: 0,
             }),
             host_dropped: AtomicBool::new(false),
@@ -439,6 +446,9 @@ impl CardHost for FakeHost {
         if state.io_calls != calls {
             state.remakes_while_running += 1;
         }
+        if !state.off {
+            state.remakes_unannounced += 1;
+        }
         state.remakes += 1;
         state.remake_due = false;
         Ok(())
@@ -527,6 +537,11 @@ impl Drop for FakeIo {
 }
 
 impl CardIo for FakeIo {
+    /// Noted, until its next call ([`FakeCardHandle::remakes_unannounced`]).
+    fn off_card(&self) {
+        self.shared.state().off = true;
+    }
+
     /// The counts it was last attached with.
     fn channels(&self) -> (usize, usize) {
         self.shared.state().attached
@@ -555,6 +570,7 @@ impl CardIo for FakeIo {
         self.note_thread();
         let mut state = self.shared.state();
         state.io_calls += 1;
+        state.off = false;
         state.health
     }
 
@@ -562,6 +578,7 @@ impl CardIo for FakeIo {
         self.note_thread();
         let mut state = self.shared.state();
         state.io_calls += 1;
+        state.off = false;
         let per_ns = state.rate as f64 * 1e-9;
         match state.line {
             Some((at, frame, ratio)) => frame + (local_ns - at) as f64 * per_ns * ratio,
@@ -576,6 +593,7 @@ impl CardIo for FakeIo {
     fn write_input(&self, frame: u64, samples: &[f32]) -> Result<(), Stale> {
         let mut state = self.shared.state();
         state.io_calls += 1;
+        state.off = false;
         if state.stale {
             return Err(Stale);
         }
@@ -698,6 +716,12 @@ impl FakeCardHandle {
     /// ([`CardHost::may_move`]), the pending answers counted.
     pub fn may_move_asked(&self) -> u64 {
         self.state().may_move_asked
+    }
+
+    /// Remakes ([`CardHost::remake`]) made without its real-time side
+    /// having said it was off the card ([`CardIo::off_card`]) first.
+    pub fn remakes_unannounced(&self) -> u64 {
+        self.state().remakes_unannounced
     }
 
     /// Each rate the card's sound server was surveyed for, in order.

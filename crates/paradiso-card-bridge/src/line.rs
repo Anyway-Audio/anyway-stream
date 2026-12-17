@@ -113,6 +113,13 @@ pub trait CardIo {
     fn tick(&self, now_local_ns: u64) {
         let _ = now_local_ns;
     }
+    /// The engine stops calling the card for a while from now: it is
+    /// parked (a remake), attaching the card again, or at the end of its
+    /// run (a move, a stop). Its next call is a [`CardIo::tick`]. A card
+    /// that runs its own graph when no tick comes (see the trait's notes)
+    /// may take this as the word to, rather than wait to see ticks
+    /// missed. Called on the real-time thread. By default it does nothing.
+    fn off_card(&self) {}
     /// The card's frame count at local time `local_ns`, on the card's
     /// latest line.
     fn frame_at(&self, local_ns: i64) -> f64;

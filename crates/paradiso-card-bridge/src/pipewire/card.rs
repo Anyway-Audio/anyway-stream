@@ -27,13 +27,16 @@
 //! **When the bridge is off the card** (its real-time thread stopped for
 //! a move, parked for a remake, attaching the card again, or not started
 //! yet), nothing ticks: the card's thread then starts the cycles itself,
-//! from a timer of a cycle's period, once no tick has come for two
-//! cycles. The group is never without cycles for more than about three
-//! cycles (15 ms) while its driving stream streams; those cycles carry
-//! silence to the programs recording (counted as missing input), and what
-//! programs play goes nowhere. The streams themselves are absent only
-//! while the card's thread makes them again (a move, a remake, a resize),
-//! and the programs using them are disconnected then anyway.
+//! from a timer of a cycle's period. The bridge says when it goes off
+//! ([`CardIo::off_card`]); a stall that says nothing (no tick for two
+//! cycles) hands over too. Only one side starts a cycle at a time, each
+//! going on from the other's last frame ([`Handover`]). The group is never
+//! without cycles for more than about two cycles (10 ms) while its driving
+//! stream streams; the fallback's cycles carry silence to the programs
+//! recording (counted as missing input), and what programs play goes
+//! nowhere. The streams themselves are absent only while the card's
+//! thread makes them again (a move, a remake, a resize), and the programs
+//! using them are disconnected then anyway.
 //!
 //! **Rate mismatch.** The card offers every
 //! rate a stream is sent at. Under match the bridge asks the host's survey
@@ -57,8 +60,9 @@
 //! then its listener is dropped (its callbacks cleared under the data
 //! loop's lock), then the stream.
 //!
-//! **Giving up.** When the card's thread does not answer within 5 s (a
-//! card being made, made again or resized), the card is taken down: the
+//! **Giving up.** When the card's thread does not answer the owner within
+//! 5 s (a card being made, made again or resized before start), the card
+//! is taken down: the
 //! thread is asked to stop (it takes down anything it made, now or once it
 //! gets to it), and the host's trouble says why from then on. So the
 //! owner and the card's thread never disagree on the card's rate or rings,
@@ -72,13 +76,14 @@
 //! it does not write PipeWire's driver clock (`spa_io_clock`: the graph's
 //! followers see the trigger's time and a `rate_diff` of 1). Whether the
 //! graph's rate a driving stream reads (`pw_time.rate`) is the graph's
-//! own when the card writes no clock is not known: bench step L3. None of it was run against a PipeWire daemon: see
+//! own when the card writes no clock is not known: bench step L3. None
+//! of it was run against a PipeWire daemon: see
 //! `docs/linux-sound-card.md` for the bench steps.
 
 use std::cell::{BorrowMutError, Cell, RefCell, RefMut};
 use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, PoisonError};
 use std::task::Poll;
 use std::thread::JoinHandle;
@@ -90,7 +95,7 @@ use paradiso::ring::{ring, RingReader, RingWriter};
 use pw::properties::properties;
 use pw::spa;
 
-use super::pacing::{quantum_for, CardTiming, Cursor, Cycler};
+use super::pacing::{quantum_for, CardTiming, Cursor, Cycler, Handover};
 use super::probe::NotDriving;
 use super::survey::FORCE_RATE;
 use super::watch::{first_answer, survey_on_a_thread, HostWatch, SurveyAsk, Unmade};
@@ -99,8 +104,8 @@ use crate::line::{CardHealth, CardIo, Reattach, Reattached, Stale};
 use crate::rules::{MatchRefusal, CARD_RATE};
 
 /// What a host program says at its start under
-/// [`RateMismatch::Match`](crate::RateMismatch::Match) on this card
-/// a move makes the card's streams again.
+/// [`RateMismatch::Match`](crate::RateMismatch::Match) on this card,
+/// where a move makes the card's streams again.
 pub const MATCH_DISCONNECTS: &str = "Under --rate-mismatch match the card may move once, to \
      the first stream's rate: PipeWire's node is then made again, and every program \
      recording from or playing to the card is disconnected.";
@@ -124,13 +129,13 @@ const FIRST_FRAME: f64 = 1_048_576.0;
 /// is given up (see the module's notes).
 const MADE_WAIT: Duration = Duration::from_secs(5);
 
+/// How long one reattach waits for the card's thread (it waits again at
+/// the next, see [`PwIo::reattach`]).
+const REATTACH_WAIT: Duration = Duration::from_secs(1);
+
 /// How long the card's thread has to stop once asked, before it is left
 /// to stop on its own.
 const STOP_WAIT: Duration = Duration::from_secs(2);
-
-/// Ticks missed, in cycles, before the card's thread starts the cycles
-/// itself.
-const TICKS_MISSED: i64 = 2;
 
 /// Numbers each card of this process, for a `node.group` of its own.
 static CARDS: AtomicU32 = AtomicU32::new(0);
@@ -210,19 +215,18 @@ struct IoEnds {
 /// data thread share: atomics only, but for the trouble's words.
 struct Shared {
     /// The driving stream while it streams; null otherwise. The card's
-    /// thread clears it, then waits for `in_trigger` to be false, before
-    /// it frees the stream.
+    /// thread clears it, then waits until the handover's claim is not
+    /// held, before it frees the stream.
     driver: AtomicPtr<pw::sys::pw_stream>,
-    /// Set by the real-time side while it uses `driver`.
-    in_trigger: AtomicBool,
+    /// Who starts the cycles, the claim to start one (held while the
+    /// driving stream's pointer is used), and the cycle started last.
+    handover: Handover,
     /// The graph's rate as the card last read it (0: not known).
     graph_rate: AtomicU32,
     /// The card's rate, cycle and margin.
     rate: AtomicU32,
     cycle: AtomicU32,
     margin: AtomicU32,
-    /// The first frame of the cycle started last.
-    cycle_frame: AtomicU64,
     /// Bumped by a resize after start: the real-time side is stale until
     /// it attaches again with the same.
     generation: AtomicU32,
@@ -234,11 +238,6 @@ struct Shared {
     driving: AtomicBool,
     /// A run of cycles not driving was reached, not yet told.
     not_driving_news: AtomicBool,
-    /// When the real-time side last ticked, local ns (0: never).
-    last_tick_ns: AtomicI64,
-    /// Cycles the card's thread started itself, the bridge being off the
-    /// card.
-    fallback_cycles: AtomicU64,
     /// The card was given up: its trouble stays.
     dead: AtomicBool,
     /// What is wrong with the card, in words.
@@ -250,26 +249,29 @@ impl Shared {
         let timing = CardTiming::at(config.rate);
         Shared {
             driver: AtomicPtr::new(std::ptr::null_mut()),
-            in_trigger: AtomicBool::new(false),
+            handover: Handover::default(),
             graph_rate: AtomicU32::new(0),
             rate: AtomicU32::new(config.rate),
             cycle: AtomicU32::new(timing.cycle),
             margin: AtomicU32::new(timing.margin),
-            cycle_frame: AtomicU64::new(0),
             generation: AtomicU32::new(0),
             width: AtomicU64::new(pack(config.channels)),
             input_missing: AtomicU64::new(0),
             driving: AtomicBool::new(true),
             not_driving_news: AtomicBool::new(false),
-            last_tick_ns: AtomicI64::new(0),
-            fallback_cycles: AtomicU64::new(0),
             dead: AtomicBool::new(false),
             trouble: Mutex::new(None),
         }
     }
 
-    fn set_trouble(&self, words: Option<String>) {
-        *self.trouble.lock().unwrap_or_else(PoisonError::into_inner) = words;
+    /// Says what is wrong, unless the card was given up: then why it was
+    /// stays (looked at under the trouble's lock, as [`Shared::give_up`]
+    /// sets it).
+    fn set_trouble_unless_dead(&self, words: String) {
+        let mut trouble = self.trouble.lock().unwrap_or_else(PoisonError::into_inner);
+        if !self.dead.load(Ordering::SeqCst) {
+            *trouble = Some(words);
+        }
     }
 
     /// Clears the trouble, unless the card was given up (looked at under
@@ -284,8 +286,10 @@ impl Shared {
 
     /// Gives the card up: its trouble says `words` from now on.
     fn give_up(&self, words: String) {
-        self.dead.store(true, Ordering::SeqCst);
-        self.set_trouble(Some(words));
+        let mut trouble = self.trouble.lock().unwrap_or_else(PoisonError::into_inner);
+        if !self.dead.swap(true, Ordering::SeqCst) {
+            *trouble = Some(words);
+        }
     }
 
     fn trouble(&self) -> Option<String> {
@@ -299,7 +303,7 @@ impl Shared {
     /// returns, that side is not using it and will not again.
     fn withdraw_driver(&self) {
         self.driver.store(std::ptr::null_mut(), Ordering::SeqCst);
-        while self.in_trigger.load(Ordering::SeqCst) {
+        while self.handover.claimed() {
             std::hint::spin_loop();
         }
     }
@@ -404,7 +408,7 @@ impl PwCard {
     /// Cycles the card's thread started itself while the bridge was off
     /// the card (see the module's notes).
     pub fn fallback_cycles(&self) -> u64 {
-        self.shared.fallback_cycles.load(Ordering::Relaxed)
+        self.shared.handover.fallback_cycles()
     }
 
     /// Asks the card's thread to make the streams again at `rate`, forced
@@ -623,6 +627,8 @@ impl CardHost for PwCard {
     /// (`force_shared_rate`) is told after the move
     /// ([`CardNews::SharedGraphOverridden`]).
     fn may_move(&mut self, rate: u32) -> Poll<Result<(), MatchRefusal>> {
+        // A yes not followed by its move is not told with a later one.
+        self.overridden.clear();
         let force_shared = self.force_shared_rate;
         let answer = self.survey.poll(rate, local_now_ns(), || {
             survey_on_a_thread(move || super::judge(force_shared))
@@ -653,11 +659,9 @@ impl CardHost for PwCard {
             }
             Err(error) => {
                 self.watch.remake_failed();
-                if !self.shared.dead.load(Ordering::SeqCst) {
-                    self.shared.set_trouble(Some(format!(
-                        "the card could not be made again without the force: {error}"
-                    )));
-                }
+                self.shared.set_trouble_unless_dead(format!(
+                    "the card could not be made again without the force: {error}"
+                ));
                 Err(error)
             }
         }
@@ -689,6 +693,7 @@ impl CardHost for PwCard {
             rate: Cell::new(self.rate()),
             cycler: Cell::new(Cycler::default()),
             not_driving: Cell::new(NotDriving::default()),
+            pending: None,
         })
     }
 
@@ -713,6 +718,16 @@ pub struct PwIo {
     rate: Cell<u32>,
     cycler: Cell<Cycler>,
     not_driving: Cell<NotDriving>,
+    /// A reattach the card's thread has not answered yet: where its
+    /// answer comes, the size and the generation it was asked for.
+    pending: Option<Pending>,
+}
+
+/// A resize asked by a reattach, not answered yet.
+struct Pending {
+    answer: mpsc::Receiver<Result<IoEnds, String>>,
+    width: (usize, usize),
+    generation: u32,
 }
 
 impl std::fmt::Debug for PwIo {
@@ -745,41 +760,59 @@ impl CardIo for PwIo {
     }
 
     /// Starts PipeWire's cycle when the card's frame count reaches it,
-    /// while the driving stream streams and drives its graph; counts a
-    /// run of cycles on which it streams and does not drive.
+    /// while the driving stream streams and drives its graph, if it gets
+    /// the claim to (see the module's notes: not while the fallback starts one,
+    /// nor within a cycle of the fallback's last, when the cycle stays
+    /// due); after the bridge was off the card, takes up the cycles from
+    /// the frame after the fallback's last. Counts a run of cycles on
+    /// which it streams and does not drive. Wait-free: a compare-exchange,
+    /// no lock, no memory asked for.
     fn tick(&self, now_local_ns: u64) {
-        self.shared
-            .last_tick_ns
-            .store(now_local_ns as i64, Ordering::Relaxed);
-        let present = self.frame_at(now_local_ns as i64);
+        let now = now_local_ns as i64;
         let cycle = self.shared.cycle.load(Ordering::Relaxed);
+        let handover = &self.shared.handover;
         let mut cycler = self.cycler.get();
-        let due = cycler.due(present, cycle);
-        self.cycler.set(cycler);
-        let Some(start) = due else {
+        if let Some(next) = handover.rt_back(now, cycle) {
+            cycler.resume(next);
+        }
+        let mut ticked = cycler;
+        let Some(start) = ticked.due(self.frame_at(now), cycle) else {
+            self.cycler.set(ticked);
             return;
         };
-        self.shared.cycle_frame.store(start, Ordering::Release);
-        self.shared.in_trigger.store(true, Ordering::SeqCst);
+        let rate = i64::from(self.shared.rate.load(Ordering::Relaxed).max(1));
+        let Some(claim) = handover.rt_claim(now, i64::from(cycle) * 1_000_000_000 / rate) else {
+            // The cycle stays due.
+            self.cycler.set(cycler);
+            return;
+        };
+        self.cycler.set(ticked);
         let stream = self.shared.driver.load(Ordering::SeqCst);
         let streaming = !stream.is_null();
         // SAFETY: the card's thread frees the stream only after it has
-        // cleared `driver` and seen `in_trigger` false (`withdraw_driver`),
-        // both sequentially consistent: so the pointer loaded here is live
-        // until `in_trigger` is cleared below. PipeWire allows a driving
-        // stream to be triggered from another thread ("RT safe").
+        // cleared `driver` and seen the claim not held (`withdraw_driver`),
+        // both sequentially consistent against the claim's compare-exchange
+        // and this load: so the pointer loaded here is live until the claim
+        // is let go below. PipeWire allows a driving stream to be triggered
+        // from another thread ("RT safe").
         let driving = streaming && unsafe { pw::sys::pw_stream_is_driving(stream) };
         if driving {
             // SAFETY: as above.
             unsafe { pw::sys::pw_stream_trigger_process(stream) };
         }
-        self.shared.in_trigger.store(false, Ordering::SeqCst);
+        claim.started(now, start);
         let mut counter = self.not_driving.get();
         if counter.cycle(streaming, driving) {
             self.shared.not_driving_news.store(true, Ordering::Relaxed);
         }
         self.not_driving.set(counter);
         self.shared.driving.store(!counter.now(), Ordering::Relaxed);
+    }
+
+    /// The bridge is off the card from now: the card's thread starts the
+    /// cycles until the next tick.
+    fn off_card(&self) {
+        self.shared.handover.rt_off();
     }
 
     /// The card's frame count, on the line last published; at a new rate
@@ -840,27 +873,47 @@ impl CardIo for PwIo {
 
 impl Reattach for PwIo {
     /// Asks the card's thread to make the streams again at the size asked
-    /// last, with new rings, and waits (up to 5 s); unavailable if it
-    /// could not.
+    /// last, with new rings, and waits up to 1 s for them. A slow answer
+    /// is not given up on: it is unavailable for now, and the next
+    /// reattach (100 ms on) waits for the same answer again rather than
+    /// asking anew, so the card's thread and this side never hold
+    /// different rings. A card given up by its owner is unavailable.
     fn reattach(&mut self) -> Reattached {
-        let generation = self.shared.generation.load(Ordering::SeqCst);
-        let width = unpack(self.shared.width.load(Ordering::SeqCst));
-        let (reply, made) = mpsc::channel();
-        match ask(
-            &self.shared,
-            &self.asks,
-            Ask::Resize { width, reply },
-            &made,
-        ) {
-            Ok(ends) => {
+        if self.shared.dead.load(Ordering::SeqCst) {
+            self.pending = None;
+            return Reattached::Unavailable;
+        }
+        let pending = match self.pending.take() {
+            Some(pending) => pending,
+            None => {
+                let generation = self.shared.generation.load(Ordering::SeqCst);
+                let width = unpack(self.shared.width.load(Ordering::SeqCst));
+                let (reply, answer) = mpsc::channel();
+                if self.asks.send(Ask::Resize { width, reply }).is_err() {
+                    return Reattached::Unavailable;
+                }
+                Pending {
+                    answer,
+                    width,
+                    generation,
+                }
+            }
+        };
+        match pending.answer.recv_timeout(REATTACH_WAIT) {
+            Ok(Ok(ends)) => {
                 self.inputs = RefCell::new(ends.inputs);
                 self.outputs = RefCell::new(ends.outputs);
-                self.channels = width;
-                self.generation = generation;
+                self.channels = pending.width;
+                self.generation = pending.generation;
                 self.cycler.set(Cycler::default());
-                Reattached::Counts(width.0, width.1)
+                Reattached::Counts(pending.width.0, pending.width.1)
             }
-            _ => Reattached::Unavailable,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                self.pending = Some(pending);
+                Reattached::Unavailable
+            }
+            // It could not, or its thread is gone: asked anew next time.
+            Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => Reattached::Unavailable,
         }
     }
 }
@@ -968,7 +1021,7 @@ fn run(
             let shared = shared.clone();
             move |id, _, _, message| {
                 if id == pw::core::PW_ID_CORE {
-                    shared.set_trouble(Some(format!("PipeWire: {message}")));
+                    shared.set_trouble_unless_dead(format!("PipeWire: {message}"));
                 }
             }
         })
@@ -996,7 +1049,7 @@ fn run(
                 queue: &queue,
             };
             if let Err(words) = make_and_run(&plan, &source, &sink, &context, reply.take()) {
-                shared.set_trouble(Some(words));
+                shared.set_trouble_unless_dead(words);
             }
         }
         if queue.borrow().is_empty() {
@@ -1178,17 +1231,14 @@ fn make_and_run(
     let _ = timer.update_timer(Some(QUANTUM_LOOK), Some(QUANTUM_LOOK));
 
     // The cycles while the bridge is off the card (see the module's
-    // notes): every cycle's time, a cycle is started here when no tick
-    // came for two.
+    // notes): every cycle's time, a cycle is started here if the
+    // handover gives the claim (the real-time thread off, or no tick for
+    // two cycles; a cycle or more since the last start).
     let cycle_ns = i64::from(timing.cycle) * 1_000_000_000 / i64::from(plan.rate);
     let fallback = context.mainloop.loop_().add_timer({
         let shared = shared.clone();
         let cycle = timing.cycle;
         move |_| {
-            let now = local_now_ns();
-            if now - shared.last_tick_ns.load(Ordering::Relaxed) < TICKS_MISSED * cycle_ns {
-                return;
-            }
             let stream = shared.driver.load(Ordering::SeqCst);
             // SAFETY: this thread is the one that frees the stream, and it
             // drops this timer first; a non-null `driver` is the stream
@@ -1196,12 +1246,13 @@ fn make_and_run(
             if stream.is_null() || !unsafe { pw::sys::pw_stream_is_driving(stream) } {
                 return;
             }
-            shared
-                .cycle_frame
-                .fetch_add(u64::from(cycle), Ordering::Release);
-            shared.fallback_cycles.fetch_add(1, Ordering::Relaxed);
+            let now = local_now_ns();
+            let Some(claim) = shared.handover.fallback_claim(now, cycle_ns) else {
+                return;
+            };
             // SAFETY: as above.
             unsafe { pw::sys::pw_stream_trigger_process(stream) };
+            claim.fallback_started(now, cycle);
         }
     });
     let every = Duration::from_nanos(cycle_ns as u64);
@@ -1279,7 +1330,7 @@ fn make_streams<'c>(
                 state => {
                     shared.withdraw_driver();
                     if let pw::stream::StreamState::Error(words) = state {
-                        shared.set_trouble(Some(format!("PipeWire: {words}")));
+                        shared.set_trouble_unless_dead(format!("PipeWire: {words}"));
                     }
                 }
             }
@@ -1313,11 +1364,9 @@ fn make_streams<'c>(
                         let frames = (bytes.len() / stride)
                             .min(want)
                             .min(scratch.len() / in_width);
-                        let at = side.cursor.take(
-                            shared.cycle_frame.load(Ordering::Acquire),
-                            frames as u32,
-                            cycle,
-                        );
+                        let at =
+                            side.cursor
+                                .take(shared.handover.cycle_frame(), frames as u32, cycle);
                         let block = &mut scratch[..frames * in_width];
                         side.reader.read(at as u32, block);
                         shared
@@ -1365,11 +1414,9 @@ fn make_streams<'c>(
                     samples += 1;
                 }
                 let frames = samples / out_width;
-                let at = side.cursor.take(
-                    shared.cycle_frame.load(Ordering::Acquire),
-                    frames as u32,
-                    cycle,
-                );
+                let at = side
+                    .cursor
+                    .take(shared.handover.cycle_frame(), frames as u32, cycle);
                 side.writer.put(at as u32, &scratch[..frames * out_width]);
             }
         })

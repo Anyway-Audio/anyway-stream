@@ -1013,5 +1013,7 @@ fn a_hosts_remake_is_made_with_the_real_time_thread_off_the_card() {
         bridge.state().remakes == 2
     });
     assert_eq!(card.remakes_while_running(), 0);
+    // Each park was announced to the card first (`CardIo::off_card`).
+    assert_eq!(card.remakes_unannounced(), 0);
     assert_eq!(bridge.stop(), Ok(()));
 }

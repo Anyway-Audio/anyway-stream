@@ -235,7 +235,7 @@ test-support constructor `Silence::rate` takes it.
   (`CardNews::SharedGraphOverridden`, told as
   `Told::SharedGraphOverridden`). While the bridge's real-time thread is
   off the card it starts the cycles itself, so its group is never left
-  without; a card whose thread does not answer within 5 s is given up and
+  without (one side at a time, by a claim neither waits for); a card whose thread does not answer within 5 s is given up and
   taken down, and `PwCard::new` that gives up leaves nothing in PipeWire.
   It shows no channel names yet, does not come back after
   PipeWire restarts, and writes no driver clock. **Not run against
@@ -266,6 +266,9 @@ test-support constructor `Silence::rate` takes it.
   fail (`fail_rates`), a `NotTaken` or `NotStarted` told asks for a
   remake, made through the bridge, and `remakes_while_running` counts
   remakes made while its real-time side was in use.
+- `paradiso-card-bridge`: `CardIo::off_card` (default: nothing), called on
+  the real-time thread when the engine stops calling the card for a
+  while: a park, a reattach, the end of its run.
 - `paradiso receive --card` and `send --card`: the graph's rate is
   cleared on the card's own thread before a stream is made again, so the
   new stream's first reading is never wiped.
