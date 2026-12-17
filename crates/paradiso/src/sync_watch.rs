@@ -31,10 +31,17 @@
 //! second during which the lock's jitter was over [`NOISY_LOCK_NS`] (the
 //! limit under which a stream is timed by PTP at all) is left out.
 //!
-//! **The thresholds are provisional**: proposals that suit a LAN, where the
+//! **The thresholds are provisional**: [`SYNC_FAILURE_PPM`] (10 ppm),
+//! [`SYNC_FAILURE_MOVE_NS`] (2 ms), [`STEP_BAND_NS`] (1 ms) and
+//! [`SETTLE_HOLD_NS`] (60 s) are proposals that suit a LAN, where the
 //! seconds' minima are clean to microseconds. They are to be set from
 //! measurement on wide-area paths (stage W0 of the WAN study), where the
 //! median's own noise is of the order of 10 ppm.
+//!
+//! The floor's movement is measured from the first second counted since
+//! the history last started again, not within the sliding 120 s: a
+//! difference just over 10 ppm moves the floor only 1.2 ms in 120 s, and
+//! is found once it has moved 2 ms since the reset.
 //!
 //! What it catches, at the proposed thresholds (arithmetic, and the tests
 //! here): a 50 ppm difference at about 122 s after the history began, which
