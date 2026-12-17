@@ -19,6 +19,14 @@ Batch 1 of the encodings work (L20 and 32-bit float): see
   byte may be half used) and Paradiso's 32-bit float, `x.paradiso-F32`,
   whose descriptions `paradiso-proto` now reads.
 
+### Added
+
+- `paradiso`: `SendConfig::payload_type: Option<u8>`. `None`, the default,
+  is the encoding's own (`Encoding::default_payload_type`: 97 for L16 and
+  L24, unchanged; 120 for L20; 122 for F32). A value outside 96 to 127 is
+  refused with the new `SendError::PayloadType`. Both types are
+  `#[non_exhaustive]`, so neither addition breaks a caller.
+
 ## `paradiso` 0.1.0-beta.2 and the crates released with it (2026-12-17)
 
 Released at 0.1.0-beta.2: `paradiso`, `paradiso-audio`,

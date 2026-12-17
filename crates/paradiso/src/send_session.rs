@@ -353,6 +353,15 @@ pub struct SendConfig {
     /// the stream is announced as one duplicated stream. `None` unless
     /// changed: the stream is sent once. See [`SecondaryLeg`].
     pub secondary: Option<SecondaryLeg>,
+    /// The RTP payload type, 96 to 127 (the dynamic range, RFC 3551 6);
+    /// another is refused ([`SendError::PayloadType`]). `None` unless
+    /// changed: the encoding's own ([`Encoding::default_payload_type`]),
+    /// 97 for L16 and L24, 120 for L20 and 122 for F32. A receiver that
+    /// reads the description takes the format from it, not from the
+    /// payload type (AES67 clause 8.4); the distinct defaults keep a
+    /// receiver set up by hand for L24 from playing another format whose
+    /// packets are the same length.
+    pub payload_type: Option<u8>,
 }
 
 /// The second leg of a stream sent twice, as SMPTE ST 2022-7 (clause 6)
@@ -415,6 +424,7 @@ impl SendConfig {
             encoding: Encoding::L24,
             frames_per_packet: FRAMES_PER_PACKET,
             secondary: None,
+            payload_type: None,
         }
     }
 }
@@ -460,6 +470,9 @@ pub enum SendError {
     /// to a unicast address: refused, as such a stream could be announced
     /// (SAP) on one leg only.
     MixedLegs,
+    /// A payload type ([`SendConfig::payload_type`]) outside 96 to 127,
+    /// the range for dynamic payload types (RFC 3551 6).
+    PayloadType(u8),
 }
 
 impl fmt::Display for SendError {
@@ -504,6 +517,11 @@ impl fmt::Display for SendError {
                 f,
                 "session id {id} is out of range: it must be 1 to {}",
                 u32::MAX
+            ),
+            SendError::PayloadType(pt) => write!(
+                f,
+                "payload type {pt} is out of range: it must be 96 to 127 (dynamic, RFC 3551 \
+                 section 6)"
             ),
         }
     }
@@ -1322,6 +1340,12 @@ impl SendSession {
             config.channels,
             config.frames_per_packet,
         )?;
+        let payload_type = config
+            .payload_type
+            .unwrap_or_else(|| config.encoding.default_payload_type());
+        if !(96..=127).contains(&payload_type) {
+            return Err(SendError::PayloadType(payload_type));
+        }
         // The same session every run, so that a receiver takes a restart as
         // a new version of the stream it knows and not as another stream.
         // The version is the time, so each run's is higher than the last.
@@ -1368,7 +1392,7 @@ impl SendSession {
             destination,
             port: config.port,
             ttl: 32,
-            payload_type: 97,
+            payload_type,
             encoding: config.encoding,
             sample_rate: config.sample_rate,
             channels: config.channels,

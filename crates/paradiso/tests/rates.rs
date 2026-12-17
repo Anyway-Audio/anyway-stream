@@ -498,6 +498,56 @@ fn formats_that_are_not_sent_are_refused_with_a_reason() {
     }
 }
 
+/// The payload type follows the encoding (97 for L16 and L24, 120 for L20,
+/// 122 for F32) unless one is given, and one outside the dynamic range
+/// (96 to 127, RFC 3551 6) is refused. The description says it.
+#[test]
+fn payload_types_follow_the_encoding_unless_given() {
+    let Some(interface) = interface() else { return };
+    let open = |encoding: Encoding, payload_type: Option<u8>| {
+        let mut config = SendConfig::new("payload type", 2);
+        config.destination = Some(Ipv4Addr::new(239, 69, 243, 2));
+        config.encoding = encoding;
+        config.payload_type = payload_type;
+        SendSession::open(interface, config, None, free_running())
+    };
+    for (encoding, given, want) in [
+        (Encoding::L24, None, 97),
+        (Encoding::L16, None, 97),
+        (Encoding::L20, None, 120),
+        (Encoding::F32, None, 122),
+        (Encoding::L24, Some(96), 96),
+        (Encoding::F32, Some(97), 97),
+        (Encoding::L20, Some(127), 127),
+    ] {
+        let session = open(encoding, given).unwrap_or_else(|e| panic!("{encoding:?}: {e}"));
+        assert_eq!(
+            session.stream().payload_type,
+            want,
+            "{encoding:?} {given:?}"
+        );
+        let rtpmap = format!("a=rtpmap:{want} {}/48000/2\r\n", encoding.name());
+        assert!(
+            session.description().contains(&rtpmap),
+            "{}",
+            session.description()
+        );
+    }
+    for pt in [0, 95, 128, 255] {
+        let text = match open(Encoding::L24, Some(pt)) {
+            Ok(_) => panic!("payload type {pt} accepted"),
+            Err(error) => {
+                assert!(matches!(error, send_session::SendError::PayloadType(p) if p == pt));
+                error.to_string()
+            }
+        };
+        assert!(
+            text.contains(&format!("payload type {pt}")) && text.contains("96 to 127"),
+            "{text}"
+        );
+    }
+}
+
 /// ST 2110-30 clause 7, Table 3: a receiver of level C takes 48 kHz in
 /// 125 µs packets at 1 to 64 channels, of level CX also 96 kHz at 125 µs
 /// at 1 to 32 (levels B and BX are the same up to 8). And Table 2: a sender
