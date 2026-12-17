@@ -484,7 +484,7 @@ builds it again. Never a lone silent frame. The status line counts frames
 dropped and handed on as silence (late cycles or rate conversion), and
 frames asked for beyond the card's buffer.
 
-### `--rate-mismatch match`: moving PipeWire's graph (not yet run on a bench)
+### `--rate-mismatch match`: moving PipeWire's graph (bench in part, 2026-12-17)
 
 `receive --card` and `send --card` take `--rate-mismatch <keep|match>`
 (default `keep`, all of the above) and `--force-shared-rate`
@@ -538,12 +538,23 @@ once nothing is playing.`
 
 The probe, the loss and the not-driving count are read once a second,
 with the status line, so the 2 s probe ends 2 to 3 s after the first
-cycle. None of this has been run against a real PipeWire: the survey's
-reader, the force and the remake are bench work (B1 to B8 in the
-design), and what PipeWire does with `node.force-rate` outside its
-allowed rates is still to be measured.
+cycle. Measured on PipeWire 1.6.12 (one machine): `node.force-rate` is taken
+even when the rate is outside `default.clock.allowed-rates`, so the
+allowed rates do not keep the graph where it was. A `clock.force-rate`
+in the `settings` metadata wins over the node's force: set after a
+match, the graph moves to it (`match lost`), and cleared, it comes back
+(`match regained`). So "the graph stayed" (`GraphStayed`, the remake
+without the force) follows only a force the graph does not take: on
+1.6.12, a `clock.force-rate` set after the survey and before the forced
+node's first cycle (a window of milliseconds, since a `clock.force-rate`
+set earlier makes the survey refuse), or a PipeWire that refuses the
+force (none known; **UNVERIFIED** for versions before 1.6.12). A card
+that does not start within 5 s (`NotStarted`) takes the same remake. The
+code path stays for those and for releases that change the rule: it
+costs a probe already needed for `match lost`, and its remake is the one
+the bench drives on demand (B4 below).
 
-### The bridge on PipeWire: `PwCard` (not yet run on a bench)
+### The bridge on PipeWire: `PwCard` (bench in part, 2026-12-17)
 
 `paradiso-card-bridge` has a Linux host for the bridge, `pipewire::PwCard`
 (feature `pipewire`), beside the Mac's card. It is the bridge's own card,
@@ -686,11 +697,13 @@ What it does not do yet: show channel names (PipeWire names a stream's
 ports by position; the names given are kept), come back after PipeWire
 restarts (its trouble says what PipeWire said), or write PipeWire's driver
 clock (`spa_io_clock`), so a device following it sees the trigger's time
-and a `rate_diff` of 1. Whether one driver in a `node.group` runs a sink
-in the same group that nothing is linked to is **UNVERIFIED**: bench step
-L2 checks it.
+and a `rate_diff` of 1. One driver in a `node.group` does run a sink in
+the same group that nothing is linked to (bench step L2, PipeWire
+1.6.12: the outputs node cycled under the inputs before any program was
+linked).
 
-Bench steps owed (none run; each uses the real PipeWire graph):
+Bench steps (each uses the real PipeWire graph; L1, L2, B7 and L3 run
+on PipeWire 1.6.12 by 2026-12-17, L4 and B4 owed):
 
 - **L1**: `cargo test -p paradiso-card-bridge --features pipewire --lib
   -- --ignored the_card_is_made_and_taken_down`. `pw-dump` while it runs
@@ -703,27 +716,44 @@ Bench steps owed (none run; each uses the real PipeWire graph):
 - **B7**: the same under `--match` with a 44.1 kHz stream, nothing else
   using PipeWire: the move is told with the disconnect words, `pw-top`
   shows 44.1 kHz; with a program connected first, `SharedGraph` names it;
-  with `default.clock.allowed-rates = [ 48000 ]`, `GraphStayed` after 2 to
-  3 s, one remake, and the feed still heard.
-- **L3**, the probe's reading: the card made forced at 44.1 kHz under
-  `default.clock.allowed-rates = [ 48000 ]`, nothing else running.
-  `pw-top` shows the graph's real rate. **Pass**: the bridge tells
-  `GraphStayed` (graph 48000 Hz) within 3 s. **Fail**: it tells nothing,
-  or the graph rate it reads (`pw_time.rate` in the driving stream's
-  `process`) is 44100 while `pw-top` shows 48000: the reading is the
-  node's own rate, not the graph's, because the card writes no driver
-  clock, and the probe needs another source (the follower sink's
-  reading, or the driver's `clock.target_rate`) before match can be used.
-- **L4**, the bridge off the card: during a remake and during a reattach,
-  `pw-top` keeps showing cycles on the card's group, and a program playing
-  to both the card and a hardware sink does not stall for more than about
-  10 ms (`pw-top`'s ERR column does not climb); `fallback_cycles` counts.
-  **Pass** also needs no xrun in PipeWire's log at the handovers. Two of
-  the fallback's starts may come as little as half a cycle apart (a
-  late wake followed by one on time), by design: that must not show as
+  with `pw-metadata -n settings 0 clock.force-rate 48000` set before the
+  start, the survey refuses (`clock.force-rate` not 0) and the card stays
+  at 48 kHz, PipeWire converting. (Run 2026-12-17 on PipeWire 1.6.12: the
+  move and `SharedGraph` pass; `default.clock.allowed-rates = [ 48000 ]`
+  does not stop the move, since 1.6.12 takes `node.force-rate` outside the
+  allowed rates, so that is no way to make the graph stay.)
+- **L3**, the probe's reading: under `--match`, once the card has moved
+  to 44.1 kHz and is matched, `pw-metadata -n settings 0 clock.force-rate
+  48000`, then `... clock.force-rate 0` a few seconds later. **Pass**:
+  the bridge tells `MatchLost` (graph 48000 Hz) within about a second of
+  the first, while `pw-top` shows 48 kHz, and `MatchRegained` after the
+  second: the rate the card reads (`pw_time.rate` in the driving stream's
+  `process`) is the graph's, not the node's own. **Fail**: nothing told,
+  or a rate that is not `pw-top`'s. (Run 2026-12-17 on 1.6.12: pass.)
+  `GraphStayed` itself is not driven on 1.6.12 (see above); its remake
+  is, by B4.
+- **L4**, the bridge off the card: `linux_bridge ... --remake-at 10
+  --resize-at 20 4 4 --seconds 30` with a program playing to the card
+  and, linked into the card's group, a hardware sink. Both the remake
+  (10 s) and the resize (20 s) make the streams again, which disconnects
+  the program (reconnect it, or let the session manager); what L4 watches
+  is the time around them, the bridge parked or attaching the card again
+  while the streams exist: `pw-top` keeps showing cycles on the card's
+  group, and the hardware sink does not stall for more than about 10 ms
+  (`pw-top`'s ERR column does not climb). The status line's `fallback` count goes up
+  at each and stays put between them; `input missing` goes up only around
+  them. **Pass** also needs no xrun in PipeWire's log at the handovers.
+  Two of the fallback's starts may come as little as half a cycle apart
+  (a late wake followed by one on time), by design: that must not show as
   an xrun either.
-- **B4 on the host**: the remake while a send runs: the send's packets
-  stall for the remake and go on (no withdrawal).
+- **B4 on the host**, the remake while a send runs: `linux_bridge ...
+  --send Loop --remake-at 10 --seconds 30`, without `--match` (under
+  match a running send blocks every move, so no forced remake follows
+  one; `--remake-at` asks the host for the same remake directly through
+  `PwCardHooks::ask_remake`). **Pass**: `remakes 1` on the status line,
+  "Loop" received elsewhere stalls for the remake and goes on with the
+  same session (no withdrawal, no new SAP announcement), and the bridge
+  is not stopped.
 
 ## 2 and 3. What exists, and what the maintainers would take
 
