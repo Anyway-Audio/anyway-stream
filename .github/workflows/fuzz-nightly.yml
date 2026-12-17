@@ -33,9 +33,15 @@ jobs:
         target: [rtp, sdp, sap, ptp, rtsp, dns_wire, dns_message]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      # A dated nightly, so a new nightly cannot break or change the build. To
+      # update: pick a date that has a nightly (look at
+      # https://static.rust-lang.org/dist/<date>/channel-rust-nightly.toml)
+      # and change it in every place below, in both workflow files.
       - name: Nightly toolchain and cargo-fuzz
         run: |
-          rustup toolchain install nightly --profile minimal
+          rustup toolchain install nightly-2026-12-01 --profile minimal
           cargo install cargo-fuzz --version 0.13.2 --locked
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
@@ -48,12 +54,12 @@ jobs:
           restore-keys: fuzz-corpus-${{ matrix.target }}-
       - name: Build the target
         working-directory: fuzz
-        run: cargo +nightly fuzz build ${{ matrix.target }}
+        run: cargo +nightly-2026-12-01 fuzz build ${{ matrix.target }}
       - name: Run for 5 minutes
         working-directory: fuzz
         run: |
           mkdir -p "$RUNNER_TEMP/corpus/${{ matrix.target }}"
-          cargo +nightly fuzz run ${{ matrix.target }} "$RUNNER_TEMP/corpus/${{ matrix.target }}" "corpus/${{ matrix.target }}" -- -max_total_time=300
+          cargo +nightly-2026-12-01 fuzz run ${{ matrix.target }} "$RUNNER_TEMP/corpus/${{ matrix.target }}" "corpus/${{ matrix.target }}" -- -max_total_time=300
       - name: The crashing inputs, if any
         if: ${{ failure() }}
         working-directory: fuzz

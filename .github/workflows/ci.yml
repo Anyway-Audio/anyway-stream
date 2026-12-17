@@ -32,12 +32,19 @@ jobs:
     # loopback bench's sending thread was refused it, stalled 4.3 ms once,
     # and its stream played a frame or two of silence (run 49223517526).
     container:
-      image: fedora:latest
+      # Pinned by digest (the tag is for people; the digest is what is pulled). To
+      # update: `skopeo inspect docker://docker.io/library/fedora:<release>` (or
+      # `docker buildx imagetools inspect fedora:<release>`), copy the top
+      # "Digest" (the multi-arch index), and change the release tag and digest
+      # together. Packages installed by dnf below are still the current ones.
+      image: fedora:45@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c
       options: --cap-add=SYS_NICE --ulimit rtprio=99
     steps:
       - name: Packages
         run: dnf install -y --setopt=install_weak_deps=False git curl gcc pkgconf-pkg-config alsa-lib-devel pipewire-devel clang-devel
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
         with:
           toolchain: stable
@@ -149,6 +156,8 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
         with:
           toolchain: stable
@@ -248,6 +257,8 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
         with:
           toolchain: stable
@@ -365,16 +376,22 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      # A dated nightly, so a new nightly cannot break or change the build. To
+      # update: pick a date that has a nightly (look at
+      # https://static.rust-lang.org/dist/<date>/channel-rust-nightly.toml)
+      # and change it in every place below, in both workflow files.
       - name: Nightly toolchain and cargo-fuzz
         run: |
-          rustup toolchain install nightly --profile minimal
+          rustup toolchain install nightly-2026-12-01 --profile minimal
           cargo install cargo-fuzz --version 0.13.2 --locked
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: fuzz
       - name: Build every target
         working-directory: fuzz
-        run: cargo +nightly fuzz build
+        run: cargo +nightly-2026-12-01 fuzz build
       # Each runs on a scratch copy of its seeds, so the checked-in corpus
       # stays the seeds. A crash fails the step and prints its input.
       - name: Run each target for 60 s
@@ -382,7 +399,7 @@ jobs:
         run: |
           for target in rtp sdp sap ptp rtsp dns_wire dns_message pcm_decode; do
             mkdir -p "$RUNNER_TEMP/corpus/$target"
-            cargo +nightly fuzz run "$target" "$RUNNER_TEMP/corpus/$target" "corpus/$target" -- -max_total_time=60
+            cargo +nightly-2026-12-01 fuzz run "$target" "$RUNNER_TEMP/corpus/$target" "corpus/$target" -- -max_total_time=60
           done
       - name: The crashing inputs, if any
         if: ${{ failure() }}
@@ -400,6 +417,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           fetch-depth: 0
       - name: Every commit of the pull request carries Signed-off-by
         env:
@@ -428,6 +446,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
         with:
           toolchain: stable
@@ -452,11 +472,18 @@ jobs:
   msrv-linux:
     name: MSRV, Linux (1.88; paradiso-dns 1.85)
     runs-on: ubuntu-latest
-    container: fedora:latest
+    # Pinned by digest (the tag is for people; the digest is what is pulled). To
+    # update: `skopeo inspect docker://docker.io/library/fedora:<release>` (or
+    # `docker buildx imagetools inspect fedora:<release>`), copy the top
+    # "Digest" (the multi-arch index), and change the release tag and digest
+    # together. Packages installed by dnf below are still the current ones.
+    container: fedora:45@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c
     steps:
       - name: Packages
         run: dnf install -y --setopt=install_weak_deps=False git curl gcc pkgconf-pkg-config alsa-lib-devel pipewire-devel clang-devel
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
         with:
           toolchain: "1.88"
@@ -480,6 +507,8 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
         with:
           toolchain: "1.88"
@@ -497,6 +526,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
         with:
           toolchain: stable
@@ -523,11 +554,18 @@ jobs:
     name: Semver (blocking for paradiso-proto and paradiso-dns from beta)
     runs-on: ubuntu-latest
     # Fedora, for the ALSA headers paradiso-audio's cpal builds against.
-    container: fedora:latest
+    # Pinned by digest (the tag is for people; the digest is what is pulled). To
+    # update: `skopeo inspect docker://docker.io/library/fedora:<release>` (or
+    # `docker buildx imagetools inspect fedora:<release>`), copy the top
+    # "Digest" (the multi-arch index), and change the release tag and digest
+    # together. Packages installed by dnf below are still the current ones.
+    container: fedora:45@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c
     steps:
       - name: Packages
         run: dnf install -y --setopt=install_weak_deps=False git curl gcc pkgconf-pkg-config alsa-lib-devel
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
         with:
           toolchain: stable
