@@ -114,6 +114,8 @@
 
 #![warn(missing_docs)]
 
+#[cfg(test)]
+mod alloc_count;
 mod bridge;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fake;

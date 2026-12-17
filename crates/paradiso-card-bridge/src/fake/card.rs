@@ -59,6 +59,10 @@ struct State {
     trouble: Option<CardError>,
     /// The rate its frame count runs at, in Hz.
     rate: u32,
+    /// Each rate asked of it ([`CardHost::set_rate`]), in order.
+    rates_asked: Vec<u32>,
+    /// Every rate but its own is refused.
+    refuse_rates: bool,
 }
 
 struct Shared {
@@ -191,6 +195,8 @@ impl FakeCardHandle {
                 health: CardHealth::default(),
                 trouble: None,
                 rate: 48_000,
+                rates_asked: Vec::new(),
+                refuse_rates: false,
             }),
             host_dropped: AtomicBool::new(false),
             io_dropped: AtomicBool::new(false),
@@ -278,15 +284,21 @@ impl CardHost for FakeHost {
         self.shared.state().rate
     }
 
-    /// Any rate a stream is sent at, before start; refused after it. Its
-    /// input lead and output lag stay 3 ms and 1 ms (144 and 48 frames at
-    /// 48 kHz), unless [`FakeCardHandle::set_timing`] set them.
+    /// Any rate a stream is sent at, before start or while the bridge is
+    /// stopped for a re-rate (its frame count runs at the new rate from
+    /// then on); every rate but its own while
+    /// [`FakeCardHandle::refuse_rates`] says so. Its input lead and output
+    /// lag stay 3 ms and 1 ms (144 and 48 frames at 48 kHz), unless
+    /// [`FakeCardHandle::set_timing`] set them. Each rate asked is
+    /// recorded ([`FakeCardHandle::rates_asked`]).
     fn set_rate(&mut self, rate: u32) -> Result<(), CardError> {
         let mut state = self.shared.state();
-        if state.started {
-            return Err(CardError::refused(
-                "the fake card's rate is set before start",
-            ));
+        state.rates_asked.push(rate);
+        if state.refuse_rates && rate != state.rate {
+            return Err(CardError::refused(format!(
+                "this card runs at {} Hz only, not {rate} Hz",
+                state.rate
+            )));
         }
         if !paradiso::send_session::SEND_RATES.contains(&rate) {
             return Err(CardError::refused(format!(
@@ -458,6 +470,17 @@ impl FakeCardHandle {
     /// The rate its frame count runs at, in Hz.
     pub fn rate(&self) -> u32 {
         self.state().rate
+    }
+
+    /// Each rate asked of the card ([`CardHost::set_rate`]), in order.
+    pub fn rates_asked(&self) -> Vec<u32> {
+        self.state().rates_asked.clone()
+    }
+
+    /// Every rate but the card's own is refused from now on (true), as the
+    /// Mac's card refuses all but 48 kHz, or taken again (false).
+    pub fn refuse_rates(&self, refuse: bool) {
+        self.state().refuse_rates = refuse;
     }
 
     /// Another program (or the system) resizes the card: it has `inputs`

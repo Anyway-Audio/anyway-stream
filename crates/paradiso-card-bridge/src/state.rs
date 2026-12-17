@@ -481,6 +481,9 @@ pub struct BridgeState {
     /// Feeds refused a match of the card's rate, since the start (each
     /// [`Told::MatchRefused`]; [`RateMismatch::Match`] only).
     pub match_refusals: u64,
+    /// Times the card was moved to a stream's rate, since the start (each
+    /// [`Told::Matched`]; at most once a run).
+    pub rerates: u64,
     /// Why the bridge stopped by itself, if it did.
     pub stopped: Option<Stopped>,
     /// Why the PTP service could not start, when the bridge went on without
@@ -507,6 +510,7 @@ impl Default for BridgeState {
             inputs_non_finite: 0,
             realtime_refused: false,
             match_refusals: 0,
+            rerates: 0,
             stopped: None,
             ptp_error: None,
         }

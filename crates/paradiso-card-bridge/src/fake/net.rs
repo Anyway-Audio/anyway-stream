@@ -9,17 +9,19 @@ use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use paradiso::clock::{ClockModel, ClockSource};
+use paradiso::clock::{ClockModel, ClockSource, MediaClock};
 use paradiso::net::{self, local_now_ns};
 use paradiso::proto::pcm::Encoding;
 use paradiso::proto::sdp::{RefClock, StreamInfo};
 use paradiso::receive_session::ReceiveOptions;
 use paradiso::receiver::ReceiverStats;
+use paradiso::ring::ring;
 
 use crate::fake::FakeCardHandle;
 use crate::line::InputFeed;
 use crate::main_thread::{Network, Prime, Session, Superseded};
 use crate::rt::{Cutter, SendProgress, Sending};
+use crate::rules::{names_our_ptp, CardFormat};
 use crate::state::SendSpec;
 
 /// A network in memory, for
@@ -39,16 +41,27 @@ use crate::state::SendSpec;
 ///   [`FakeCardHandle::release_order`].
 /// - Records each send it opened and withdrew ([`FakeNet::sends`]).
 ///
+/// - With [`FakeNet::serve_ptp`], a PTP service in memory, locked from
+///   the start on this machine's clock, steady (no jitter), in domain 0:
+///   the bridge may start under a policy that follows PTP, and the card
+///   is on PTP from the start.
+/// - With [`FakeNet::with_streams`], streams in memory: a feed given a
+///   description is found and joined at once, as the bridge's own rules
+///   decide (its clock, channels and rate), timed by the PTP service in
+///   memory if it names it, else by its own clock, which has settled at
+///   once. Its packets never stop, and its audio is silence.
+///
 /// What it does not:
 ///
-/// - No PTP service and no grandmaster: the bridge is started on the
-///   system's own clock.
-/// - No streams: none is ever found, and a feed given a description does
-///   not start (it stays silent, as one whose stream cannot be joined).
+/// - No grandmaster to follow and no clock of a stream but this
+///   machine's: nothing drifts.
+/// - Without [`FakeNet::with_streams`], no streams: none is ever found,
+///   and a feed given a description does not start (it stays silent, as
+///   one whose stream cannot be joined).
 /// - No packets, no announcements, no sockets: a send's description is
 ///   made up from its name (on 239.69.0.1, from the interface the bridge
 ///   was started on, `BridgeConfig::interface`, which it reports as its
-///   own).
+///   own), at the card's rate and packet.
 ///
 /// Clones are the same network. Outside the crate's stability promise, as
 /// all of [`crate::fake`].
@@ -69,6 +82,14 @@ struct NetShared {
     fail_opens: Mutex<Option<String>>,
     /// The interface the bridge was started on (`BridgeConfig::interface`).
     interface: Mutex<Ipv4Addr>,
+    /// A PTP service in memory, locked: its model.
+    ptp: Option<ClockModel>,
+    /// Streams in memory: a described feed is found and joined.
+    streams: bool,
+    /// The description the bridge gave each receive slot.
+    described: Mutex<Vec<Option<StreamInfo>>>,
+    /// The card's format: what each send is opened at.
+    format: Mutex<CardFormat>,
 }
 
 impl fmt::Debug for FakeNet {
@@ -81,6 +102,23 @@ impl FakeNet {
     /// A network in memory for a bridge on `card`: its sends' withdrawals
     /// go into the card's [`FakeCardHandle::release_order`] too.
     pub fn new(card: &FakeCardHandle) -> FakeNet {
+        FakeNet::made(card, false, false)
+    }
+
+    /// [`FakeNet::new`], with a PTP service in memory (see [`FakeNet`]).
+    pub fn serve_ptp(card: &FakeCardHandle) -> FakeNet {
+        FakeNet::made(card, true, false)
+    }
+
+    /// This network, with streams in memory (see [`FakeNet`]): a feed
+    /// given a description is found and joined. Before the bridge starts.
+    pub fn with_streams(self) -> FakeNet {
+        let ptp = self.shared.ptp.is_some();
+        let card = self.shared.card.clone();
+        FakeNet::made(&card, ptp, true)
+    }
+
+    fn made(card: &FakeCardHandle, ptp: bool, streams: bool) -> FakeNet {
         FakeNet {
             shared: Arc::new(NetShared {
                 card: card.clone(),
@@ -90,8 +128,17 @@ impl FakeNet {
                 fail_sends: AtomicBool::new(false),
                 fail_opens: Mutex::new(None),
                 interface: Mutex::new(Ipv4Addr::new(192, 0, 2, 1)),
+                ptp: ptp.then(|| ClockModel::fixed(local_now_ns(), net::system_tai_ns())),
+                streams,
+                described: Mutex::new(Vec::new()),
+                format: Mutex::new(CardFormat::DEFAULT),
             }),
         }
+    }
+
+    /// Whether it has a PTP service in memory ([`FakeNet::serve_ptp`]).
+    pub(crate) fn has_ptp_in_memory(&self) -> bool {
+        self.shared.ptp.is_some()
     }
 
     /// What its sends did, in order: `"opened S"` for send `S` opened,
@@ -200,38 +247,63 @@ impl Drop for FakeSend {
     }
 }
 
-/// A receive session of a [`FakeNet`]: never started (no streams).
-pub(crate) struct NoSession;
+/// This machine's clock, as a clock source: the PTP service in memory,
+/// and each stream's own clock.
+struct Steady(ClockModel);
 
-impl Session for NoSession {
+impl ClockSource for Steady {
+    fn clock(&self) -> Option<ClockModel> {
+        Some(self.0)
+    }
+    fn try_clock(&self) -> Option<Option<ClockModel>> {
+        Some(Some(self.0))
+    }
+}
+
+/// A receive session of a [`FakeNet`] with streams in memory: its packets
+/// never stop, its own clock has settled at once, and its audio is
+/// silence.
+pub(crate) struct FakeSession {
+    ptp: bool,
+    channels: usize,
+    media: MediaClock,
+    clock: Arc<dyn ClockSource>,
+}
+
+impl Session for FakeSession {
     fn timing_is_ptp(&self) -> bool {
-        unreachable!("a network in memory starts no stream")
+        self.ptp
     }
     fn stats(&self) -> ReceiverStats {
-        unreachable!("a network in memory starts no stream")
+        ReceiverStats::default()
     }
     fn last_packet_ns(&self) -> Option<i64> {
-        unreachable!("a network in memory starts no stream")
+        Some(local_now_ns())
     }
     fn stopped(&self) -> bool {
-        unreachable!("a network in memory starts no stream")
+        false
     }
     fn settled(&self) -> bool {
-        unreachable!("a network in memory starts no stream")
+        true
     }
     fn interface_away(&mut self) -> bool {
-        unreachable!("a network in memory starts no stream")
+        false
     }
     fn clock(&self) -> Arc<dyn ClockSource> {
-        unreachable!("a network in memory starts no stream")
+        self.clock.clone()
     }
-    fn feed(&self, _: &[u16]) -> InputFeed {
-        unreachable!("a network in memory starts no stream")
+    fn feed(&self, map: &[u16]) -> InputFeed {
+        InputFeed {
+            map: map.into(),
+            reader: ring(self.channels, 4_800).1,
+            media: self.media,
+            delay_frames: self.media.sample_rate / 100,
+        }
     }
 }
 
 impl Network for FakeNet {
-    type Session = NoSession;
+    type Session = FakeSession;
     type Send = FakeSend;
 
     fn interface(&self) -> Ipv4Addr {
@@ -242,36 +314,90 @@ impl Network for FakeNet {
             .unwrap_or_else(PoisonError::into_inner)
     }
     fn has_ptp(&self) -> bool {
-        false
+        self.shared.ptp.is_some()
     }
     fn ptp_model(&self) -> Option<ClockModel> {
-        None
+        self.shared.ptp
     }
     fn ptp_jitter_ns(&self) -> f64 {
         0.0
     }
     fn ptp_grandmaster(&self) -> String {
-        String::new()
+        match self.shared.ptp {
+            Some(_) => "00-00-00-ff-fe-00-00-01".into(),
+            None => String::new(),
+        }
     }
     fn ptp_follow(&self) -> Option<(String, f64)> {
         if self.shared.fail_passes.load(Ordering::Relaxed) {
             panic!("the network in memory fails inside a pass");
         }
-        None
+        self.shared.ptp.map(|_| (self.ptp_grandmaster(), 0.0))
     }
     fn ptp_clock(&self) -> Option<Arc<dyn ClockSource>> {
-        None
+        let model = self.shared.ptp?;
+        Some(Arc::new(Steady(model)))
     }
-    fn find(&self, _: usize) -> Option<StreamInfo> {
-        None
+    fn find(&self, slot: usize) -> Option<StreamInfo> {
+        if !self.shared.streams {
+            return None;
+        }
+        let described = self
+            .shared
+            .described
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        described.get(slot).cloned().flatten()
     }
-    fn describe(&mut self, _: usize, _: Option<StreamInfo>) {
+    fn describe(&mut self, slot: usize, description: Option<StreamInfo>) {
         if self.shared.fail_descriptions.load(Ordering::Relaxed) {
             panic!("the network in memory fails inside a request");
         }
+        let mut described = self
+            .shared
+            .described
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if described.len() <= slot {
+            described.resize(slot + 1, None);
+        }
+        described[slot] = description;
     }
-    fn start(&mut self, _: &StreamInfo, _: bool, _: ReceiveOptions) -> Result<NoSession, String> {
-        Err("no streams on a network in memory".into())
+    fn start(
+        &mut self,
+        stream: &StreamInfo,
+        with_ptp: bool,
+        options: ReceiveOptions,
+    ) -> Result<FakeSession, String> {
+        if !self.shared.streams {
+            return Err("no streams on a network in memory".into());
+        }
+        // As the library decides: PTP when handed the service, locked,
+        // and not asked for the stream's own clock.
+        let ptp = with_ptp
+            && !options.stream_clock
+            && self.shared.ptp.is_some()
+            && names_our_ptp(&stream.ref_clock, 0);
+        self.log_lock().push(format!("joined {}", stream.name));
+        Ok(FakeSession {
+            ptp,
+            channels: stream.channels as usize,
+            media: MediaClock {
+                sample_rate: stream.sample_rate,
+                offset: stream.media_clock_offset.unwrap_or(0),
+            },
+            clock: Arc::new(Steady(ClockModel::fixed(
+                local_now_ns(),
+                net::system_tai_ns(),
+            ))),
+        })
+    }
+    fn set_format(&mut self, format: CardFormat) {
+        *self
+            .shared
+            .format
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = format;
     }
     fn open_send(
         &mut self,
@@ -296,8 +422,15 @@ impl Network for FakeNet {
             next_ns: None,
             left: false,
         };
+        let format = *self
+            .shared
+            .format
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let mut description = stream(&spec.name);
         description.origin = Network::interface(self);
+        description.sample_rate = format.rate();
+        description.frames_per_packet = format.packet_frames();
         Ok((send, description))
     }
 }

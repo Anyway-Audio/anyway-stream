@@ -74,13 +74,21 @@ pub trait CardHost: Sized + Send + 'static {
         CARD_RATE
     }
     /// Asks the card to run at `rate` Hz (one of the rates a stream is
-    /// sent at), before start only: the bridge asks it, on the host's
+    /// sent at). Called before start: the bridge asks it, on the host's
     /// thread, when [`BridgeConfig::rate`](crate::BridgeConfig::rate) is
     /// not [`CardHost::rate`], and does not start if it is refused (the
-    /// bridge converts no rate). It returns when the card runs at `rate`
-    /// (from then on [`CardHost::rate`] gives it, and the real-time side's
-    /// frames count at it), or with why not. By default only the rate the
-    /// card has is taken ([`CardError::Refused`] otherwise).
+    /// bridge converts no rate). `set_rate` is also called while the
+    /// bridge is stopped for a re-rate: under
+    /// [`RateMismatch::Match`](crate::RateMismatch::Match), on the
+    /// bridge's main thread, with the real-time thread stopped (nothing
+    /// reads or writes the real-time side meanwhile) and no send running;
+    /// the real-time side, handed over at start, is run again afterwards,
+    /// and a refusal keeps the card at its rate
+    /// ([`MatchRefusal::NotOffered`](crate::MatchRefusal::NotOffered)).
+    /// It returns when the card runs at `rate` (from then on
+    /// [`CardHost::rate`] gives it, and the real-time side's frames count
+    /// at it), or with why not. By default only the rate the card has is
+    /// taken ([`CardError::Refused`] otherwise).
     fn set_rate(&mut self, rate: u32) -> Result<(), CardError> {
         match rate == self.rate() {
             true => Ok(()),

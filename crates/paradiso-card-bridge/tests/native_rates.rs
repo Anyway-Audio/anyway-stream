@@ -8,7 +8,8 @@
 //! the card plays, every sample as played; a stream sent to it at the
 //! card's rate lands on the card's inputs, every sample as sent. No PTP is
 //! served (the card follows this machine's clock, or the stream's own),
-//! and nothing leaves loopback.
+//! and nothing leaves loopback. The tests of match (`RateMismatch::Match`),
+//! at the end, run in memory instead.
 //!
 //! The interface is the one `PARADISO_TEST_INTERFACE` names, as the
 //! library's own socket tests take it; else loopback.
@@ -21,10 +22,13 @@ use std::time::{Duration, Instant};
 
 use paradiso::clock::{ClockModel, MediaClock};
 use paradiso::net::{self, local_now_ns};
+use paradiso::proto::pcm::Encoding;
+use paradiso::proto::sdp::RefClock;
 use paradiso::send_session::{PacketSource, SendConfig, SendSession};
-use paradiso_card_bridge::fake::FakeHost;
+use paradiso_card_bridge::fake::{FakeCardHandle, FakeHost, FakeNet};
 use paradiso_card_bridge::{
-    BridgeConfig, Capacity, CardFormat, ClockPolicy, FeedSpec, FeedState, Owned, SendSpec, Silence,
+    Bridge, BridgeConfig, Capacity, CardFormat, ClockPolicy, Event, FeedId, FeedSpec, FeedState,
+    MatchRefusal, Owned, RateMismatch, SendSpec, Silence, StreamInfo, Told,
 };
 
 /// The rates tried, each with a multicast group of its own so that the
@@ -441,5 +445,246 @@ fn a_stream_at_another_rate_than_the_cards_is_silent_with_both_rates() {
     assert_eq!((rate, card), (48_000, 96_000));
     sending.store(false, Ordering::Relaxed);
     sender.join().unwrap();
+    assert_eq!(bridge.stop(), Ok(()));
+}
+
+// ------------------------------------------------- match (rate mismatch)
+//
+// `RateMismatch::Match` (resampler-design.md rev 4, §4): the card moved to
+// the first hearable feed's rate, or kept with the reason. On the fake card
+// and a network in memory with a PTP service and streams in memory
+// (`FakeNet::serve_ptp`, `FakeNet::with_streams`): nothing leaves the
+// process.
+
+/// Stream `name`, two channels at `rate`, timed by PTP (any traceable
+/// clock) or, with `ptp` false, by its own clock only.
+fn described(name: &str, rate: u32, ptp: bool) -> StreamInfo {
+    StreamInfo {
+        name: name.into(),
+        origin: Ipv4Addr::new(192, 0, 2, 7),
+        session_id: 7,
+        session_version: 1,
+        destination: Ipv4Addr::new(239, 69, 0, 7),
+        port: 5004,
+        ttl: 32,
+        payload_type: 97,
+        encoding: Encoding::L24,
+        sample_rate: rate,
+        channels: 2,
+        frames_per_packet: CardFormat::new(rate, 1000).unwrap().packet_frames(),
+        ref_clock: match ptp {
+            true => RefClock::PtpTraceable,
+            false => RefClock::Local,
+        },
+        media_clock_offset: Some(0),
+        source: None,
+    }
+}
+
+/// A bridge under match on a fake card of 4 in and 4 out at 48 kHz, on a
+/// network in memory with a locked PTP service and streams: the card is on
+/// PTP from the start, with room for `feeds` feeds and `sends` sends.
+fn matching(feeds: usize, sends: usize) -> (Bridge<FakeHost>, FakeCardHandle) {
+    let (host, card) = FakeHost::new();
+    let mut owned = Owned::new(host);
+    owned.set_channels(4, 4).unwrap();
+    let net = FakeNet::serve_ptp(&card).with_streams();
+    let mut config = BridgeConfig::new(
+        Ipv4Addr::new(192, 0, 2, 1),
+        ClockPolicy::ptp(None),
+        Capacity::new(feeds, sends).unwrap(),
+    );
+    config.rate_mismatch = RateMismatch::Match;
+    let bridge = owned.start_in_memory(config, net).unwrap();
+    assert_eq!(bridge.format(), CardFormat::DEFAULT);
+    (bridge, card)
+}
+
+/// Feed `name` of `stream` onto inputs `first` and `first + 1` (from 0).
+fn add_feed(bridge: &Bridge<FakeHost>, stream: StreamInfo, first: u16) -> FeedId {
+    let mut spec = FeedSpec::new(stream.name.clone(), vec![Some(first), Some(first + 1)]);
+    spec.description = Some(stream);
+    bridge.add_feed(spec).unwrap()
+}
+
+/// Waits (up to 10 s) until feed `id`'s state passes `wanted`, and gives it.
+fn feed_state_when(
+    bridge: &Bridge<FakeHost>,
+    id: FeedId,
+    what: &str,
+    wanted: impl Fn(&FeedState) -> bool,
+) -> FeedState {
+    let mut seen = None;
+    wait_until(what, 10, || {
+        seen = bridge
+            .state()
+            .feeds
+            .into_iter()
+            .find(|(feed, _)| *feed == id)
+            .map(|(_, state)| state);
+        seen.as_ref().is_some_and(&wanted)
+    });
+    seen.unwrap()
+}
+
+/// The refusal a feed silent for its rate carries.
+fn refused(state: &FeedState) -> Option<MatchRefusal> {
+    match state {
+        FeedState::Silent(Silence::Rate { refused, .. }) => refused.clone(),
+        _ => None,
+    }
+}
+
+fn receiving(state: &FeedState) -> bool {
+    matches!(state, FeedState::Receiving { .. })
+}
+
+/// T5a: a card with a running send is not moved. The first hearable feed,
+/// at 96 kHz on the 48 kHz card, is silent, naming the send; the send's
+/// description is unchanged; and the rate is fixed.
+#[test]
+fn under_match_a_card_with_a_running_send_is_not_moved() {
+    let (bridge, card) = matching(2, 1);
+    let desk = bridge.add_send(SendSpec::new("Desk", vec![0, 1])).unwrap();
+    let before = bridge.send_description(desk).expect("open on PTP at once");
+    assert_eq!(before.sample_rate, 48_000);
+    let stage = add_feed(&bridge, described("Stage", 96_000, true), 0);
+    let state = feed_state_when(&bridge, stage, "Stage refused for the send", |s| {
+        refused(s).is_some()
+    });
+    assert!(
+        matches!(&refused(&state), Some(MatchRefusal::Sends { names, .. }) if names == &["Desk"]),
+        "{state:?}"
+    );
+    assert_eq!(card.rate(), 48_000);
+    assert!(card.rates_asked().is_empty(), "{:?}", card.rates_asked());
+    assert_eq!(bridge.format(), CardFormat::DEFAULT);
+    assert_eq!(bridge.send_description(desk), Some(before));
+    // Fixed: a later feed at 96 kHz is told the rate was chosen.
+    let later = add_feed(&bridge, described("Later", 96_000, true), 2);
+    let state = feed_state_when(&bridge, later, "Later refused", |s| refused(s).is_some());
+    assert!(
+        matches!(
+            refused(&state),
+            Some(MatchRefusal::Fixed {
+                rate: 48_000,
+                by: None,
+                ..
+            })
+        ),
+        "{state:?}"
+    );
+    assert!(card.rates_asked().is_empty());
+    assert_eq!(bridge.state().rerates, 0);
+    assert_eq!(bridge.state().match_refusals, 2);
+    assert_eq!(bridge.stop(), Ok(()));
+}
+
+/// T5b: with no sends, the first hearable feed moves the card to its rate
+/// and is heard; a second feed at another rate is told the rate was
+/// chosen; a send added afterwards runs at the new rate.
+#[test]
+fn under_match_with_no_sends_the_first_feed_moves_the_card() {
+    let (bridge, card) = matching(2, 1);
+    let stage = add_feed(&bridge, described("Stage", 96_000, true), 0);
+    feed_state_when(&bridge, stage, "Stage heard", receiving);
+    assert_eq!(card.rate(), 96_000);
+    assert_eq!(card.rates_asked(), [96_000]);
+    assert_eq!(bridge.format(), CardFormat::new(96_000, 1000).unwrap());
+    let state = bridge.state();
+    assert_eq!((state.rerates, state.match_refusals), (1, 0));
+    let matched = bridge.events().into_iter().any(|event| {
+        matches!(
+            event,
+            Event::Told(Told::Matched {
+                rate: 96_000,
+                was: 48_000,
+                ref name,
+                ..
+            }) if name == "Stage"
+        )
+    });
+    assert!(matched, "Told::Matched");
+    let other = add_feed(&bridge, described("Other", 44_100, true), 2);
+    let state = feed_state_when(&bridge, other, "Other refused", |s| refused(s).is_some());
+    assert!(
+        matches!(
+            &refused(&state),
+            Some(MatchRefusal::Fixed { rate: 96_000, by: Some(by), .. }) if by == "Stage"
+        ),
+        "{state:?}"
+    );
+    let desk = bridge.add_send(SendSpec::new("Desk", vec![0, 1])).unwrap();
+    let description = bridge.send_description(desk).unwrap();
+    assert_eq!(
+        (description.sample_rate, description.frames_per_packet),
+        (96_000, 96)
+    );
+    assert_eq!(card.rates_asked(), [96_000]);
+    assert_eq!(bridge.stop(), Ok(()));
+}
+
+/// T5c: a send added and removed before the first feed is described does
+/// not hold the card's rate.
+#[test]
+fn under_match_a_send_removed_before_the_first_feed_does_not_hold_the_rate() {
+    let (bridge, card) = matching(1, 1);
+    let desk = bridge.add_send(SendSpec::new("Desk", vec![0, 1])).unwrap();
+    bridge.remove_send(desk).unwrap();
+    let stage = add_feed(&bridge, described("Stage", 96_000, true), 0);
+    feed_state_when(&bridge, stage, "Stage heard", receiving);
+    assert_eq!(card.rate(), 96_000);
+    assert_eq!(bridge.stop(), Ok(()));
+}
+
+/// T6: a first feed off the card's clock does not move the card, nor fix
+/// its rate: a later feed the clock can carry still moves it.
+#[test]
+fn under_match_a_feed_off_the_cards_clock_does_not_move_it() {
+    let (bridge, card) = matching(2, 0);
+    let off = add_feed(&bridge, described("Off", 96_000, false), 0);
+    feed_state_when(&bridge, off, "Off silent off the clock", |s| {
+        matches!(s, FeedState::Silent(Silence::OffClock { .. }))
+    });
+    // A few passes more: still not moved.
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(card.rate(), 48_000);
+    assert!(card.rates_asked().is_empty());
+    let on = add_feed(&bridge, described("On", 88_200, true), 2);
+    feed_state_when(&bridge, on, "On heard", receiving);
+    assert_eq!(card.rate(), 88_200);
+    assert_eq!(bridge.stop(), Ok(()));
+}
+
+/// T7: a card that refuses the rate is not moved; the feed is silent with
+/// the reason, the rate is fixed, and the bridge carries on.
+#[test]
+fn under_match_a_card_that_refuses_the_rate_gives_not_offered() {
+    let (bridge, card) = matching(3, 0);
+    card.refuse_rates(true);
+    let stage = add_feed(&bridge, described("Stage", 96_000, true), 0);
+    let state = feed_state_when(&bridge, stage, "Stage refused", |s| refused(s).is_some());
+    assert_eq!(refused(&state), Some(MatchRefusal::NotOffered), "{state:?}");
+    assert_eq!(card.rates_asked(), [96_000]);
+    assert_eq!(card.rate(), 48_000);
+    assert_eq!(bridge.format(), CardFormat::DEFAULT);
+    let other = add_feed(&bridge, described("Other", 44_100, true), 2);
+    let state = feed_state_when(&bridge, other, "Other refused", |s| refused(s).is_some());
+    assert!(
+        matches!(
+            refused(&state),
+            Some(MatchRefusal::Fixed {
+                rate: 48_000,
+                by: None,
+                ..
+            })
+        ),
+        "{state:?}"
+    );
+    // At the card's rate, a feed is heard: the bridge runs on.
+    bridge.remove_feed(stage).unwrap();
+    let heard = add_feed(&bridge, described("Heard", 48_000, true), 0);
+    feed_state_when(&bridge, heard, "Heard heard", receiving);
+    assert_eq!(card.rates_asked(), [96_000]);
     assert_eq!(bridge.stop(), Ok(()));
 }

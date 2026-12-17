@@ -120,6 +120,20 @@ test-support constructor `Silence::rate` takes it.
   will not take is silent with the reason (`Silence::Rate` gains
   `refused`), told as `Told::MatchRefused` and counted in
   `BridgeState::match_refusals`.
+- `paradiso-card-bridge`, under `Match`: when the first feed the card's
+  clock can carry is at another rate and no send is running, the bridge
+  stops the card's real-time thread, asks the card for the rate
+  (`CardHost::set_rate`, now also called while the bridge is stopped for
+  this re-rate), and starts again at it: `Told::Matched`,
+  `BridgeState::rerates`, and `Bridge::format` gives the new rate. The
+  gap is one settle of the card. A card with a running send (added and
+  not removed) is never moved: `MatchRefusal::Sends`, naming them. A card
+  that refuses the rate gives `MatchRefusal::NotOffered`; the Mac's card
+  runs at 48 kHz only, so on the Mac match always refuses. Either way the
+  rate is then fixed for the run. The fake card (`test-support`) takes a
+  rate after start, and can refuse rates (`FakeCardHandle::refuse_rates`,
+  `rates_asked`); the network in memory can have a PTP service and
+  streams (`FakeNet::serve_ptp`, `FakeNet::with_streams`).
 - `paradiso`: `CaptureSource::for_stream` reads a card into a stream at
   any rate and packet a stream is sent in (`new` stays 48 kHz, 1 ms).
 - `paradiso-audio`: `Input::open_at_rate`, and `choose_input_config` with

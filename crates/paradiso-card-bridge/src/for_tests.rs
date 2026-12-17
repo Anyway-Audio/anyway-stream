@@ -54,6 +54,18 @@ impl Told {
         }
     }
 
+    /// [`Told::Matched`]: feature `test-support`,
+    /// outside the crate's stability promise.
+    pub fn matched(feed: FeedId, name: impl Into<String>, rate: u32, was: u32) -> Told {
+        let name = name.into();
+        Told::Matched {
+            feed,
+            name,
+            rate,
+            was,
+        }
+    }
+
     /// [`Told::MatchRefused`]: feature `test-support`,
     /// outside the crate's stability promise.
     pub fn match_refused(

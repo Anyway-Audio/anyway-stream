@@ -650,6 +650,23 @@ impl<C: CardIo, S> Engine<C, S> {
         self
     }
 
+    /// The engine after its card moved to `format`'s rate, off the
+    /// real-time thread (its thread stopped, the card asked for the rate,
+    /// before a new thread runs it): a fresh line at the rate, the card's
+    /// history and place cleared, its lead and lag read afresh. It keeps
+    /// its clock. Any feed on it is let go here (there is none: under
+    /// match the card's rate is chosen before a feed is heard).
+    pub(crate) fn rerated(mut self, format: CardFormat) -> Self {
+        self.feeds.clear();
+        self.feed_slots.clear();
+        self.history = OutputHistory::new(self.most_channels);
+        self.next_in = None;
+        self.next_out = None;
+        self.timing_epoch = self.card.timing_epoch();
+        self.take_timing();
+        self.at(format)
+    }
+
     /// A stretch longer than this (a second of the card's frames) is
     /// skipped, not caught up.
     fn skip_gap(&self) -> u64 {
@@ -1619,6 +1636,126 @@ mod tests {
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
     use std::sync::mpsc::sync_channel;
+
+    /// A card that asks for no memory: it follows the published line at
+    /// its rate, counts what it is written and plays silence.
+    struct QuietCard {
+        /// Frames a nanosecond.
+        per_ns: Cell<f64>,
+        line: Cell<Option<(i64, f64, f64)>>,
+        written: Cell<u64>,
+    }
+
+    impl QuietCard {
+        fn at(rate: u32) -> QuietCard {
+            QuietCard {
+                per_ns: Cell::new(rate as f64 * 1e-9),
+                line: Cell::new(None),
+                written: Cell::new(0),
+            }
+        }
+    }
+
+    impl Reattach for QuietCard {
+        fn reattach(&mut self) -> Reattached {
+            Reattached::Counts(2, 2)
+        }
+    }
+
+    impl CardIo for QuietCard {
+        fn channels(&self) -> (usize, usize) {
+            (2, 2)
+        }
+        fn input_lead(&self) -> u32 {
+            (self.per_ns.get() * 3e6) as u32
+        }
+        fn output_lag(&self) -> u32 {
+            (self.per_ns.get() * 1e6) as u32
+        }
+        fn frame_at(&self, local_ns: i64) -> f64 {
+            match self.line.get() {
+                Some((at, frame, ratio)) => {
+                    frame + (local_ns - at) as f64 * self.per_ns.get() * ratio
+                }
+                None => 2_000_000.0 + (local_ns - START) as f64 * self.per_ns.get(),
+            }
+        }
+        fn publish_line(&self, local_ns: i64, frame: f64, ratio: f64) {
+            self.line.set(Some((local_ns, frame, ratio)));
+        }
+        fn write_input(&self, _: u64, samples: &[f32]) -> Result<(), Stale> {
+            self.written
+                .set(self.written.get() + samples.len() as u64 / 2);
+            Ok(())
+        }
+        fn read_output(&self, _: u64, out: &mut [f32]) -> Result<usize, Stale> {
+            out.fill(0.0);
+            Ok(out.len() / 2)
+        }
+    }
+
+    /// T8: the engine's work, on the real-time thread, allocates and frees
+    /// nothing before a re-rate or after it: ticks that settle the line,
+    /// write a feed and read the outputs, and the commands that hand it a
+    /// feed. Only the re-rate itself (on the main thread, the real-time
+    /// thread stopped: [`Engine::rerated`]) and the making of each feed
+    /// are not counted.
+    #[test]
+    fn the_engine_allocates_nothing_before_or_after_a_re_rate() {
+        // The count itself counts.
+        let (_, allocated, freed) =
+            crate::alloc_count::counted(|| drop(Vec::<u8>::with_capacity(8)));
+        assert_eq!((allocated, freed), (1, 1));
+
+        let capacity = Capacity { feeds: 1, sends: 0 };
+        let shared = Arc::new(Shared::new(capacity));
+        let model = model(0.0);
+        let engine: Engine<QuietCard, SendSlot> = Engine::new(
+            QuietCard::at(48_000),
+            Clock::Fixed(model),
+            capacity,
+            shared.clone(),
+            8,
+        )
+        .unwrap()
+        .at(CardFormat::DEFAULT);
+        let (back, _returned) = sync_channel(16);
+        let mut back = HandBack::new(back, capacity);
+        let mut now = START;
+        let mut engine = engine;
+        for (rate, rerate) in [(48_000, false), (96_000, true)] {
+            if rerate {
+                // The main thread's work, the real-time thread stopped.
+                engine.card.per_ns.set(rate as f64 * 1e-9);
+                engine = engine.rerated(CardFormat::new(rate, 1000).unwrap());
+            }
+            let media = MediaClock {
+                sample_rate: rate,
+                offset: 0,
+            };
+            let (_writer, reader) = ring(2, 4_800);
+            let feed = InputFeed::span(0, 2, reader, media, 480);
+            let written = engine.card.written.get();
+            let (_, allocated, freed) = crate::alloc_count::counted(|| {
+                engine.command(ToEngine::Feed { slot: 0, feed }, &mut back);
+                for _ in 0..3_000 {
+                    now += MS;
+                    engine.tick(now).unwrap();
+                }
+            });
+            assert_eq!(
+                shared.line_state.load(Ordering::Relaxed),
+                2,
+                "{rate} Hz: the line locked"
+            );
+            let frames = engine.card.written.get() - written;
+            assert!(
+                frames > rate as u64 / 2,
+                "{rate} Hz: {frames} frames written"
+            );
+            assert_eq!((allocated, freed), (0, 0), "{rate} Hz: allocations, frees");
+        }
+    }
 
     #[test]
     fn a_receive_is_away_while_its_address_is_gone_or_its_join_again_fails() {
