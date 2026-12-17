@@ -79,8 +79,9 @@ pub fn told_words(told: &Told) -> String {
             as_clock,
             ..
         } => format!(
-            "Receiving {stream} onto inputs {}{}",
+            "Receiving {stream} onto inputs {}{}{}",
             Range::from(*range),
+            crate::encoding_label(stream.encoding),
             if *as_clock {
                 "; the card will follow its own clock once it settles"
             } else {
@@ -827,6 +828,29 @@ mod tests {
         ];
         for (told, want) in cases {
             assert_eq!(told_words(&told), want, "{told:?}");
+        }
+        // A stream outside AES67 is labelled, as `discover` labels it.
+        for (encoding, payload_type, label) in [
+            (Encoding::F32, 122, "  [F32 (Paradiso only)]"),
+            (Encoding::L20, 120, "  [L20 (not AES67)]"),
+        ] {
+            let stream = StreamInfo {
+                encoding,
+                payload_type,
+                ..stream.clone()
+            };
+            assert_eq!(
+                told_words(&Told::receiving(
+                    FeedId::for_tests(0),
+                    stream.clone(),
+                    span,
+                    true
+                )),
+                format!(
+                    "Receiving {stream} onto inputs 3-4{label}; the card will follow its own \
+                     clock once it settles"
+                )
+            );
         }
         // The note at the start is the same words. (Only for a noisy lock:
         // the bridge's `Bridge::noisy_ptp_jitter_ns` judges that, tested

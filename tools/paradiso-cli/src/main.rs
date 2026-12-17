@@ -256,7 +256,7 @@ enum Command {
         /// F32 is Paradiso's 32-bit float (`x.paradiso-F32`), Paradiso to
         /// Paradiso only; other makers' gear will refuse it. Each has its
         /// own payload type unless --payload-type is given
-        #[arg(long, default_value = "L24", value_parser = ["L16", "L24", "L20", "F32", "l16", "l24", "l20", "f32"])]
+        #[arg(long, default_value = "L24", value_parser = ["L16", "L24", "L20", "F32", "l16", "l24", "l20", "f32", "x.paradiso-F32"])]
         encoding: String,
         /// RTP payload type, 96 to 127 (default: 97 for L16 and L24, 120
         /// for L20, 122 for F32)
@@ -2006,7 +2006,13 @@ fn receive(
                 card.start_cycle();
             }
             if let Some(wav) = &mut wav {
-                wav.write(&audio)?;
+                if wav.write(&audio)? {
+                    eprintln!(
+                        "receive: the recording stopped after {:.1} s: a WAV file holds at \
+                         most 4 GiB. The stream is still received.",
+                        wav.seconds(rate)
+                    );
+                }
             }
             frames_written += frames as u64;
         }
@@ -2151,6 +2157,11 @@ fn receive(
                 frames_to_ms((gaps - last_gaps) as f64),
             );
             last_totals = now_totals;
+            // The recording's lengths, so it reads whole up to here if
+            // the program is killed.
+            if let Some(wav) = &mut wav {
+                wav.sync()?;
+            }
             last_report_ns = now;
             let interface_away = interface_away || !paradiso::link::interface_present(interface);
             if let Some(line) = quiet.second(stats.packets - last.packets, interface_away) {
@@ -2397,7 +2408,9 @@ fn encoding_label(encoding: Encoding) -> &'static str {
 fn float_status(non_finite: u64, subnormal: u64) -> String {
     match (non_finite, subnormal) {
         (0, 0) => String::new(),
-        (n, s) => format!(" | float: {n} NaN or infinite and {s} subnormal samples made 0"),
+        (n, s) => format!(
+            " | float: {n} NaN or infinite samples made +0.0, {s} subnormal made 0.0 of their sign"
+        ),
     }
 }
 
@@ -4287,7 +4300,7 @@ mod tests {
         assert!(refused.contains("1536 bytes"), "{refused}");
         // A card or an input: float up to 7 channels at 48 kHz in 1 ms.
         assert!(send_format(48_000, "F32", 1000, 7, false).is_ok());
-        for name in ["L20", "F32", "l20", "f32"] {
+        for name in ["L20", "F32", "l20", "f32", "x.paradiso-F32"] {
             let cli = Cli::try_parse_from(["paradiso", "send", "--encoding", name]).unwrap();
             let Command::Send { encoding, .. } = cli.command else {
                 panic!("not send");
@@ -4356,7 +4369,7 @@ mod tests {
         assert_eq!(float_status(0, 0), "");
         assert_eq!(
             float_status(3, 1),
-            " | float: 3 NaN or infinite and 1 subnormal samples made 0"
+            " | float: 3 NaN or infinite samples made +0.0, 1 subnormal made 0.0 of their sign"
         );
         // Discovery: a float stream is labelled after where it is from.
         let sdp = "v=0\no=- 1 1 IN IP4 192.0.2.1\ns=Float\nc=IN IP4 239.69.0.1\n\
