@@ -21,7 +21,10 @@
 //!
 //! L20 and F32 streams are proved the same way, with a
 //! [`SendCountsReader`] polling the counts from another thread all along:
-//! the send loop's publication of them allocates nothing either.
+//! the send loop's publication of them allocates nothing either. (The
+//! count is per thread: the send loop's thread is the one measured; the
+//! poller's reads are atomic loads and an `Arc` clone, allocation-free by
+//! inspection.)
 
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -137,11 +140,13 @@ fn sending_a_stream_on_two_legs_allocates_nothing() {
 }
 
 /// A tone with, in every packet, one NaN and one subnormal sample: two
-/// samples an F32 stream writes as zero and counts.
-struct Spoiled(Tone);
+/// samples an F32 stream writes as zero and counts. Counts its fills: each
+/// is one packet encoded, whether or not it then left.
+struct Spoiled(Tone, u64);
 
 impl PacketSource for Spoiled {
     fn fill(&mut self, frame: i64, model: &ClockModel, media: &MediaClock, s: &mut [f32]) -> i64 {
+        self.1 += 1;
         let first = self.0.fill(frame, model, media, s);
         s[0] = f32::NAN;
         s[1] = f32::from_bits(1);
@@ -164,7 +169,7 @@ fn sending_l20_and_f32_allocates_nothing_with_a_counts_reader_polling() {
             }
         };
         session.set_time_scale_for_tests(1000);
-        let mut source = Spoiled(Tone::new(1000.0, -20.0, 48_000, 2));
+        let mut source = Spoiled(Tone::new(1000.0, -20.0, 48_000, 2), 0);
         for _ in 0..20 {
             session.send_next(&mut source);
         }
@@ -200,8 +205,12 @@ fn sending_l20_and_f32_allocates_nothing_with_a_counts_reader_polling() {
             (now.non_finite, now.subnormal),
             (session.non_finite(), session.subnormal())
         );
-        assert_eq!(now.non_finite, per_packet * now.packets);
-        assert_eq!(now.subnormal, per_packet * now.packets);
+        // Counted at encoding: per packet encoded (each fill), which is at
+        // least the packets sent (a packet held for a sleep is encoded and
+        // not sent).
+        assert_eq!(now.non_finite, per_packet * source.1);
+        assert_eq!(now.subnormal, per_packet * source.1);
+        assert!(source.1 >= now.packets);
         assert_eq!(now.copy_packets, 0);
         assert!(last.packets <= now.packets);
         assert!(reads > 0, "the reader read");
@@ -210,9 +219,10 @@ fn sending_l20_and_f32_allocates_nothing_with_a_counts_reader_polling() {
 }
 
 /// Reads the counts until told to stop, checking each set is consistent
-/// (every packet sent on loopback carries `per_packet` of each kind, so a
-/// set from one packet time has them in step with the packets) and that
-/// they never go back. Returns the reads and the last set.
+/// (every packet encoded carries `per_packet` of each kind, and every
+/// packet sent was encoded, so a set from one packet time has one count
+/// equal to the other and no fewer than `per_packet` a packet sent) and
+/// that they never go back. Returns the reads and the last set.
 fn poll(reader: SendCountsReader, stop: &AtomicBool, per_packet: u64) -> (u64, SendCounts) {
     let (mut reads, mut last) = (0u64, SendCounts::default());
     while !stop.load(Ordering::Relaxed) {
@@ -224,8 +234,11 @@ fn poll(reader: SendCountsReader, stop: &AtomicBool, per_packet: u64) -> (u64, S
         } else {
             reader.clone().read()
         };
-        assert_eq!(counts.non_finite, per_packet * counts.packets, "{counts:?}");
-        assert_eq!(counts.subnormal, per_packet * counts.packets, "{counts:?}");
+        assert_eq!(counts.non_finite, counts.subnormal, "{counts:?}");
+        assert!(
+            counts.non_finite >= per_packet * counts.packets,
+            "{counts:?}"
+        );
         assert!(counts.packets >= last.packets, "{counts:?} after {last:?}");
         (reads, last) = (reads + 1, counts);
         std::thread::yield_now();

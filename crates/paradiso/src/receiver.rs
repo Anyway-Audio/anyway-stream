@@ -167,7 +167,9 @@ pub struct ReceiveCounts {
     /// limit it); a stop longer than that is a restart.
     pub sender_away: u64,
     /// F32 streams only: samples that came as NaN or ±infinity, stored as
-    /// +0.0 ([`Encoding::F32`]). A duplicate's are not counted again.
+    /// +0.0 ([`Encoding::F32`]). A duplicate's are not counted again, nor
+    /// those of a packet from before a restart whose frames the ring
+    /// already holds (a copy of a straggler stored before).
     pub non_finite: u64,
     /// F32 streams only: samples that came subnormal, stored as 0.0 of the
     /// same sign. A duplicate's are not counted again.
@@ -709,7 +711,16 @@ impl Receiver {
         self.scratch.resize(frames * self.config.channels, 0.0);
         let decoded =
             pcm::decode_f32_counted(self.config.encoding, packet.payload, &mut self.scratch);
-        if arrival != Arrival::Duplicate {
+        // Each sample that came is counted once: not again for a
+        // duplicate, nor for a packet of the old stream (which has no
+        // seen-set) whose frames the ring already holds, a copy of one
+        // stored before.
+        let copy = match arrival {
+            Arrival::Duplicate => true,
+            Arrival::OldStream => held,
+            _ => false,
+        };
+        if !copy {
             self.counts.non_finite += decoded.non_finite as u64;
             self.counts.subnormal += decoded.subnormal as u64;
         }
@@ -906,6 +917,7 @@ mod tests {
     /// Receiving L16, L24, L20 and F32 (with NaN and subnormal samples in
     /// every packet) allocates nothing once the first packet has been
     /// taken, with a counts reader polling on another thread all along.
+    /// (The count is per thread: the receiving thread is the one measured.)
     #[test]
     fn receiving_every_encoding_allocates_nothing() {
         use crate::send_session::tests::counting::{COUNTING, EVENTS};
@@ -968,6 +980,49 @@ mod tests {
             let spoiled = if encoding == Encoding::F32 { 1_999 } else { 0 };
             assert_eq!((counts.non_finite, counts.subnormal), (spoiled, spoiled));
         }
+    }
+
+    /// A straggler from before a restart that arrives twice: stored both
+    /// times, its replaced samples counted once.
+    #[test]
+    fn an_old_stream_f32_packet_that_comes_twice_is_counted_once() {
+        let mut r = Receiver::new(ReceiverConfig {
+            payload_type: 122,
+            encoding: Encoding::F32,
+            channels: 1,
+            sample_rate: 48_000,
+            capacity_frames: 4096,
+        });
+        // A packet of 48 frames whose first sample is a NaN, written raw.
+        let packet = |sequence: u16, timestamp: u32| {
+            let mut out = Vec::new();
+            Packetizer::new(122, Encoding::F32, 1, 7, sequence).packet(
+                timestamp,
+                &[0.5; FRAMES],
+                &mut out,
+            );
+            out[12..16].copy_from_slice(&f32::NAN.to_bits().to_be_bytes());
+            out
+        };
+        let mut at = 0i64;
+        let mut push = |r: &mut Receiver, p: Vec<u8>| {
+            at += 1_000_000;
+            r.push(&p, at, None).unwrap();
+        };
+        // The old stream: packets 0 to 9, packet 5 held back.
+        for n in (0..10u16).filter(|n| *n != 5) {
+            push(&mut r, packet(100 + n, u32::from(n) * 48));
+        }
+        // A restart with new numbers, then the old packet 5, twice.
+        for n in 0..5u16 {
+            push(&mut r, packet(30_000 + n, 1_000 + u32::from(n) * 48));
+        }
+        push(&mut r, packet(105, 5 * 48));
+        push(&mut r, packet(105, 5 * 48));
+        let counts = r.counts();
+        assert_eq!((counts.restarts(), counts.old_stream), (1, 2), "{counts:?}");
+        assert_eq!(counts.packets, 16);
+        assert_eq!(counts.non_finite, 15, "the second copy not counted again");
     }
 
     /// L20 at 3 channels and an odd frame count: the last byte half used

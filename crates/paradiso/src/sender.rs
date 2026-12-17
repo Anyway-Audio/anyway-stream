@@ -42,6 +42,7 @@ impl Packetizer {
     /// many samples were NaN or ±infinity, or subnormal, and written as
     /// zero ([`pcm::encode_f32_counted`]). No allocation once `out` has
     /// room for the packet.
+    #[must_use = "the counts are the reason to call this; use `packet` to drop them"]
     pub fn packet_counted(
         &mut self,
         timestamp: u32,

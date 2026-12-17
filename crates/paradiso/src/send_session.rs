@@ -585,7 +585,9 @@ pub struct SendCounts {
     /// counts once if it left on at least one leg.
     pub packets: u64,
     /// F32 streams only: samples given as NaN or ±infinity and written as
-    /// +0.0, counted when encoded, whether or not the packet then left.
+    /// +0.0, counted when encoded, whether or not the packet then left. A
+    /// packet built and then held for a sleep of the machine is filled and
+    /// encoded again for the next call, and its samples counted again.
     pub non_finite: u64,
     /// F32 streams only: subnormal samples written as 0.0 of the same sign,
     /// counted as `non_finite` is.

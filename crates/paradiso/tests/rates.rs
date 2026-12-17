@@ -629,10 +629,12 @@ fn arrived() -> [u32; 7] {
     ]
 }
 
-struct Specials;
+/// Counts its fills: each is one packet encoded, whether or not it left.
+struct Specials(u64);
 
 impl PacketSource for Specials {
     fn fill(&mut self, frame: i64, _: &ClockModel, _: &MediaClock, samples: &mut [f32]) -> i64 {
+        self.0 += 1;
         for frame_samples in samples.as_chunks_mut::<{ SENT.len() }>().0 {
             *frame_samples = SENT;
         }
@@ -659,21 +661,24 @@ fn float_values_arrive_bit_for_bit_and_the_rest_as_zero_counted_at_both_ends() {
     assert_eq!(described.encoding, Encoding::F32);
     let receiver = ReceiveSession::start(interface, &described, None, stream_timed()).unwrap();
     let send_counts = sender.counts_reader();
+    let mut specials = Specials(0);
     let began = Instant::now();
     while began.elapsed() < Duration::from_millis(300) {
-        sender.send_next(&mut Specials);
+        sender.send_next(&mut specials);
     }
     let sent = sender.sent();
     wait_for(|| receiver.counts().packets >= sent);
     let frames = u64::from(sender.stream().frames_per_packet);
 
     // The sender: two non-finite and one subnormal sample a frame, in
-    // every packet encoded (all of which left, on loopback).
+    // every packet encoded (counted whether or not it then left: a packet
+    // held for a sleep is encoded and not sent).
     let at_send = send_counts.read();
     assert_eq!(at_send, sender.counts());
     assert_eq!(at_send.packets, sent);
-    assert_eq!(at_send.non_finite, 2 * frames * sent, "{at_send:?}");
-    assert_eq!(at_send.subnormal, frames * sent, "{at_send:?}");
+    assert!(specials.0 >= sent);
+    assert_eq!(at_send.non_finite, 2 * frames * specials.0, "{at_send:?}");
+    assert_eq!(at_send.subnormal, frames * specials.0, "{at_send:?}");
 
     // The receiver: the sender already wrote zeros, so nothing arrives
     // to be replaced: counted at the sending end only.
