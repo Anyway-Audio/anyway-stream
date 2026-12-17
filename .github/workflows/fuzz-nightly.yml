@@ -1,0 +1,57 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+# Owner ruling D22: every parser of network input is fuzzed for 5 minutes
+# each night, on top of the 60 s per pull request ("Fuzz targets" in
+# ci.yml). Each target is its own matrix job so one crash does not hide
+# another. Each night starts from the checked-in seeds; the crashing input,
+# if any, is printed as a hex dump in the log. A fuzz run only: nothing
+# touches the network.
+name: Fuzz nightly
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fuzz:
+    name: Fuzz ${{ matrix.target }} (5 min)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [rtp, sdp, sap, ptp, rtsp, dns_wire, dns_message]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Nightly toolchain and cargo-fuzz
+        run: |
+          rustup toolchain install nightly --profile minimal
+          cargo install cargo-fuzz --version 0.13.2 --locked
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: fuzz
+      - name: Build the target
+        working-directory: fuzz
+        run: cargo +nightly fuzz build ${{ matrix.target }}
+      - name: Run for 5 minutes
+        working-directory: fuzz
+        run: |
+          mkdir -p "$RUNNER_TEMP/corpus/${{ matrix.target }}"
+          cargo +nightly fuzz run ${{ matrix.target }} "$RUNNER_TEMP/corpus/${{ matrix.target }}" "corpus/${{ matrix.target }}" -- -max_total_time=300
+      - name: The crashing inputs, if any
+        if: ${{ failure() }}
+        working-directory: fuzz
+        run: |
+          for f in artifacts/*/*; do
+            [ -f "$f" ] && { echo "::group::$f"; xxd "$f" | head -50; echo "::endgroup::"; }
+          done
+          true
