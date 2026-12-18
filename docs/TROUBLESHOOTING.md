@@ -92,19 +92,19 @@ interface is on Wi-Fi)`; under `--ptp-profile st2059-2` the reason is
 
 **This machine took over when you expected it to follow.** On a wired
 link the command serves time whenever its clock is the best on the
-network: it announces the default priorities (priority1 and priority2
-128) and its true quality (clockClass 248, accuracy unknown), and says
-so:
+network: it announces priority1 250, priority2 128 and its true quality
+(clockClass 248, accuracy unknown), which ranks it behind any device,
+and says so:
 
     PTP: took over as grandmaster, serving its own time
 
 A device should have been the master but was not heard (see the list
-above), or it announces a priority1 above 128, which the best master
-clock algorithm ranks before quality: a Dante AVIO in AES67 mode
-announced 249 on our bench, so a computer outranks it. Add `--no-serve`
-to only follow: then it never serves. When a better clock appears (a
-lower priority1, or better quality at the same priority1, such as a
-GPS-locked grandmaster) it is followed and this machine yields:
+above), or it announces priority1 250 or more (the best master clock
+algorithm ranks priority1 before quality; a Dante AVIO in AES67 mode
+announced 249 on our bench, and is followed). Add `--no-serve` to only
+follow: then it never serves. When a better clock appears (a lower
+priority1, such as a Dante unit or a GPS-locked grandmaster, or better
+quality at the same priority1) it is followed and this machine yields:
 `PTP: yielded to {grandmaster}`.
 
 **A master is heard but sends no Sync.** A master that announces itself

@@ -482,11 +482,11 @@ fn a_clock_serving_by_quality_leads_a_clock_of_last_resort_with_a_better_identit
     // identity, serves first, alone.
     let last_resort = Server::spawn(SERVER, base, 60);
     last_resort.wait_serving(15);
-    // This one serves by quality (128/128, class 248): the default
-    // priorities outrank 255, whatever the identities.
+    // This one serves by quality (250/128, class 248): priority1 250
+    // outranks 255, whatever the identities.
     let by_quality = start(base, PtpConfig::serve_by_quality(0), FOLLOWER);
     let advertised = by_quality.advertised().expect("it may serve here");
-    assert_eq!((advertised.priority1, advertised.priority2), (128, 128));
+    assert_eq!((advertised.priority1, advertised.priority2), (250, 128));
     assert_eq!(
         (
             advertised.quality.clock_class,

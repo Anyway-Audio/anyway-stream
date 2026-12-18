@@ -2314,7 +2314,7 @@ mod tests {
         let interface = Ipv4Addr::new(192, 0, 2, 1);
         let capacity = Capacity::new(2, 2).unwrap();
         // By default the card's clock serves whenever it is the best on
-        // the network (128/128, its true quality), under each PTP policy.
+        // the network (250/128, its true quality), under each PTP policy.
         for policy in [
             ClockPolicy::ptp(None),
             ClockPolicy::ptp_or_stream(None),

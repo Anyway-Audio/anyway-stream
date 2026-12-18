@@ -172,12 +172,13 @@ pub enum Serve {
     },
     /// Serve whenever this clock is the best the network has, by the best
     /// master clock algorithm (IEEE 1588-2019 9.3), and follow any better
-    /// one ([`ClockConfig::by_quality`]): the default priorities (priority1
-    /// and priority2 128) and the clock's true quality
-    /// ([`ClockQuality::free_running`]: class 248, accuracy unknown,
-    /// variance not computed). A clock of better quality (a GPS-locked
-    /// grandmaster) or a lower priority1 leads; among computers running
-    /// this library, the lower identity. Only on a link known to be wired,
+    /// one ([`ClockConfig::by_quality`]): priority1 250, a computer's
+    /// ([`crate::ordinary_clock::COMPUTER_PRIORITY1`]: behind a Dante
+    /// unit's 249 and a disciplined grandmaster's 128), priority2 128, and
+    /// the clock's true quality ([`ClockQuality::free_running`]: class
+    /// 248, accuracy unknown, variance not computed). Any clock at a lower
+    /// priority1 leads; among computers running this library, the quality,
+    /// then the lower identity. Only on a link known to be wired,
     /// as for [`Serve::IfAlone`]; its identity is unique to the run, as a
     /// clock of last resort's is, unless one is given
     /// ([`PtpConfig::identity`]). What the `anyway` command does by
@@ -266,7 +267,7 @@ impl PtpConfig {
     }
 
     /// Follow the best master heard, and serve whenever this clock is the
-    /// best on the network, at the default priorities with its true
+    /// best on the network, at a computer's priority1 (250) with its true
     /// quality, on a wired link only ([`Serve::ByQuality`]). What a host
     /// normally wants: the most accurate clock leads.
     pub fn serve_by_quality(domain: u8) -> Self {
@@ -2493,7 +2494,7 @@ mod tests {
 
     #[test]
     fn serving_by_quality_is_at_the_default_priorities_with_the_true_quality() {
-        use crate::ordinary_clock::DEFAULT_PRIORITY;
+        use crate::ordinary_clock::{COMPUTER_PRIORITY1, DEFAULT_PRIORITY};
         let config = PtpConfig::serve_by_quality(7);
         assert_eq!(config.serve, Serve::ByQuality);
         assert_eq!((config.domain, config.ptp_minor_version), (7, 1));
@@ -2503,15 +2504,15 @@ mod tests {
         assert_eq!(plan.clock.domain, 7);
         assert_eq!(
             (plan.clock.priority1, plan.clock.priority2),
-            (DEFAULT_PRIORITY, DEFAULT_PRIORITY)
+            (COMPUTER_PRIORITY1, DEFAULT_PRIORITY)
         );
-        assert_eq!((plan.clock.priority1, plan.clock.priority2), (128, 128));
+        assert_eq!((plan.clock.priority1, plan.clock.priority2), (250, 128));
         assert_eq!(plan.clock.quality, ClockQuality::free_running());
         assert_eq!(plan.refused, None);
         assert_eq!(
             Advertised::of(&plan.clock),
             Some(Advertised {
-                priority1: 128,
+                priority1: 250,
                 priority2: 128,
                 quality: ClockQuality::free_running(),
             })

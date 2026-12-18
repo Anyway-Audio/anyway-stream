@@ -100,7 +100,8 @@ pub struct BridgeConfig {
     pub clock_id: Option<[u8; 8]>,
     /// Under a policy with PTP and no grandmaster priority, serve the clock
     /// whenever this machine's is the best on the network, by the best
-    /// master clock algorithm: at the default priorities (128) with its
+    /// master clock algorithm: at a computer's priority1 (250, behind a
+    /// Dante unit's 249 and a disciplined grandmaster's 128) with its
     /// true quality (class 248, accuracy unknown), so a better clock (a
     /// GPS-locked grandmaster) leads and this one follows it; on a wired
     /// link only (`anyway_stream`'s `Serve::ByQuality`). On by default;

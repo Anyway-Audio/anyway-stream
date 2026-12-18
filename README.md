@@ -936,11 +936,12 @@ switched on in Dante Controller.
 
 `ptp`, `receive`, `send` and `card` serve PTP on a wired link whenever
 this machine's clock is the best on the network, unless given
-`--no-serve`: they announce the default priorities (128) and the clock's
-true quality (clockClass 248, accuracy unknown), so a better clock, such
-as a GPS-locked grandmaster, leads. A Dante AVIO in AES67 mode announced
-priority1 249 on our bench, which a computer at 128 outranks: give the
-computers `--no-serve` where a Dante unit must stay the clock. (From
+`--no-serve`: they announce priority1 250, priority2 128 and the clock's
+true quality (clockClass 248, accuracy unknown). A computer's
+free-running, software-timestamped clock is not more accurate than a
+device's, so 250 ranks it behind any device: a Dante AVIO in AES67 mode
+(priority1 249 on our bench) or a GPS-locked grandmaster (128) leads,
+and computers lead only when no device serves. (From
 0.1.0-alpha.5 to 0.1.0-beta.2 they served only as a clock of last resort,
 priority 255, and `card` only with `--grandmaster`.)
 
@@ -1338,8 +1339,8 @@ RAVENNA device, a stream sent from macOS played by the adapter. A stream
 sent over Wi-Fi reaches a Dante receiver in pieces. The record is in
 [docs/hardware-testing.md](docs/hardware-testing.md).
 
-`--grandmaster` serves at `--priority1` (default 128, as devices; lower
-leads them whatever their quality).
+`--grandmaster` serves at `--priority1` (default 250, a computer's; 248 or
+less leads a Dante unit at 249).
 Its identity comes from the network card, so it is the same clock each
 run (except over Wi-Fi on macOS, which hides the card's address;
 `--clock-id` sets one by hand). When the grandmaster changes, a sender
@@ -1728,8 +1729,7 @@ What Anyway Stream bounds:
   prevent this; it says when the master looks contested.
 - PTP serving is refused on Wi-Fi and on a link not known to be wired.
   Otherwise it serves whenever its clock is the best on the network, at
-  the default priorities (128) with its true quality, so it leads any
-  clock at a higher priority1. Known gap: on macOS an Android phone tethering over USB
+  priority1 250 with its true quality, behind any device. Known gap: on macOS an Android phone tethering over USB
   probably reads as wired (not verified), as a tether on `cdc_ether`
   does on Linux.
 - What was dropped or left out is counted.

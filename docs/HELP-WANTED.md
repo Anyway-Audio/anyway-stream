@@ -65,10 +65,10 @@ every command as `--interface ADDRESS`.
 **Do not let Anyway Stream serve time on a network with other gear unless you
 mean to.** Add `--no-serve` to every command below: it then only follows
 the network's clock. Without it, on a wired link, an `anyway` command
-serves time whenever its clock is the best on the network, at the
-default priorities (128) with its true quality: it outranks any device
-announcing a higher priority1, as Dante units in AES67 mode do (249 on
-our bench).
+serves time whenever its clock is the best on the network, at priority1
+250 with its true quality: behind any device that serves (a Dante unit
+in AES67 mode announced 249 on our bench), so it leads only when none
+does.
 
 1. **The clock**, two minutes:
 

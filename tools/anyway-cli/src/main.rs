@@ -33,7 +33,7 @@ use anyway_stream::capture::{CaptureSource, DEFAULT_CAPTURE_DELAY_MS};
 use anyway_stream::clock::{ClockModel, MediaClock};
 use anyway_stream::follower::LockState;
 use anyway_stream::net::{self, local_now_ns, LinkKind};
-use anyway_stream::ordinary_clock::{ClockStatus, NotServing, PtpEvent, Role, DEFAULT_PRIORITY};
+use anyway_stream::ordinary_clock::{ClockStatus, NotServing, PtpEvent, Role, COMPUTER_PRIORITY1};
 use anyway_stream::playout::LinkOffset;
 use anyway_stream::proto::dns;
 use anyway_stream::proto::pcm::Encoding;
@@ -140,19 +140,21 @@ struct Cli {
     /// Serve as PTP grandmaster at --priority1 when no better clock is on
     /// the network, with an identity from the network card that is the
     /// same each run (only on a wired link). Without it this machine
-    /// still serves whenever its clock is the best on the network: at the
-    /// default priorities (128) with its true quality (class 248, accuracy
-    /// unknown), so a better clock, such as a GPS-locked grandmaster,
-    /// leads; on a wired link only, never on Wi-Fi; see --no-serve
+    /// still serves whenever its clock is the best on the network: at
+    /// priority1 250 with its true quality (class 248, accuracy unknown),
+    /// so a device's clock leads it (a Dante unit at 249, a GPS-locked
+    /// grandmaster at 128); on a wired link only, never on Wi-Fi; see
+    /// --no-serve
     #[arg(long, global = true)]
     grandmaster: bool,
     /// Only follow PTP: never serve time, even when no master is heard
     #[arg(long, global = true, conflicts_with = "grandmaster")]
     no_serve: bool,
     /// Election priority when --grandmaster is given; lower wins. The
-    /// default, 128, is that of devices left as they came, so the clocks'
-    /// quality decides; 1 to 127 leads them whatever their quality
-    #[arg(long, global = true, default_value_t = DEFAULT_PRIORITY)]
+    /// default, 250, is a computer's: behind a Dante unit (249) and any
+    /// device left at 128; 248 or less leads a Dante unit, 127 or less
+    /// leads devices at 128 whatever their quality
+    #[arg(long, global = true, default_value_t = COMPUTER_PRIORITY1)]
     priority1: u8,
     /// PTP minor version written in every PTP message sent (for `ptp`,
     /// `receive` and `send`): 1 (the default) is IEEE 1588-2019, PTP 2.1;
@@ -872,7 +874,7 @@ fn ptp_line(status: &ClockStatus) -> String {
 
 /// How the flags ask this machine to take part in PTP: preferred with
 /// --grandmaster, never serving with --no-serve, and otherwise serving
-/// whenever its clock is the best on the network (default priorities,
+/// whenever its clock is the best on the network (priority1 250,
 /// true quality), on a wired link; writing minorVersionPTP
 /// `minor_version`.
 fn ptp_config(options: PtpOptions, no_serve: bool, minor_version: u8) -> PtpConfig {
@@ -4334,16 +4336,16 @@ mod tests {
     }
 
     #[test]
-    fn grandmaster_is_at_the_default_priority_unless_asked_and_every_command_takes_no_serve() {
+    fn grandmaster_is_at_the_computer_priority_unless_asked_and_every_command_takes_no_serve() {
         let parsed = |args: &[&str]| Cli::try_parse_from([&["anyway"], args].concat());
         let cli = parsed(&["--grandmaster", "ptp"]).unwrap();
-        assert_eq!(cli.priority1, 128);
+        assert_eq!(cli.priority1, 250);
         let mut options = PtpOptions::follow(0);
         options.grandmaster = cli.grandmaster;
         options.priority1 = cli.priority1;
         assert_eq!(
             ptp_config(options, false, 1).serve,
-            Serve::Prefer { priority1: 128 }
+            Serve::Prefer { priority1: 250 }
         );
         assert_eq!(
             parsed(&["--grandmaster", "--priority1", "100", "ptp"])

@@ -781,6 +781,17 @@ pub const LAST_RESORT_PRIORITY: u8 = 255;
 /// ([`ClockQuality`]), then by their identity.
 pub const DEFAULT_PRIORITY: u8 = 128;
 
+/// priority1 of a computer's clock serving by quality
+/// ([`ClockConfig::by_quality`]): 250. A clock this library runs is
+/// software-timestamped and free-running, so it is not more accurate than
+/// a device's hardware clock, and priority1 is compared before the quality
+/// (IEEE 1588-2019 9.3.4). At 250 it ranks behind a Dante unit in AES67
+/// mode (249 as measured on our bench) and behind any clock left at the
+/// default (128), a disciplined grandmaster above all, and ahead of a
+/// clock of last resort (255). Computers alike are ranked by quality, then
+/// identity.
+pub const COMPUTER_PRIORITY1: u8 = 250;
+
 /// How a clock takes part. Build one with [`ClockConfig::by_quality`],
 /// [`ClockConfig::last_resort`], [`ClockConfig::preferred`] or
 /// [`ClockConfig::follow_only`], then change fields if need be; more fields
@@ -836,14 +847,15 @@ pub struct ClockConfig {
 impl ClockConfig {
     /// A clock that serves whenever it is the best clock the network has,
     /// by the best master clock algorithm (IEEE 1588-2019 9.3), and follows
-    /// any better one: priority1 and priority2 [`DEFAULT_PRIORITY`] (128),
-    /// and its true quality ([`ClockQuality::free_running`]: class 248,
-    /// accuracy unknown, variance not computed). So a clock of better
-    /// quality at the default priorities (a GPS-locked grandmaster, class
-    /// 6) or any clock at a lower priority1 leads; one at a higher
-    /// priority1 (a [`ClockConfig::last_resort`], or a device set to
-    /// 129 or more) follows this one; among clocks alike (computers
-    /// running this library) the lower identity leads. `utc_offset_valid`
+    /// any better one: priority1 [`COMPUTER_PRIORITY1`] (250), priority2
+    /// [`DEFAULT_PRIORITY`] (128), and its true quality
+    /// ([`ClockQuality::free_running`]: class 248, accuracy unknown,
+    /// variance not computed). So any clock at a lower priority1 leads:
+    /// a disciplined grandmaster at the default 128 (a GPS-locked one,
+    /// class 6), a Dante unit in AES67 mode (249 measured). One at a
+    /// higher priority1 (a [`ClockConfig::last_resort`], at 255) follows
+    /// this one; among clocks alike (computers running this library) the
+    /// quality, then the lower identity, decides. `utc_offset_valid`
     /// is as for [`ClockConfig::utc_offset_valid`]. Cannot fail.
     ///
     /// Waiting to serve, yielding and taking over work as
@@ -851,7 +863,7 @@ impl ClockConfig {
     /// clocks it yields to differ.
     pub fn by_quality(domain: u8, identity: PortIdentity, utc_offset_valid: bool) -> Self {
         ClockConfig {
-            priority1: DEFAULT_PRIORITY,
+            priority1: COMPUTER_PRIORITY1,
             priority2: DEFAULT_PRIORITY,
             ..ClockConfig::last_resort(domain, identity, utc_offset_valid)
         }
@@ -3201,8 +3213,8 @@ mod tests {
     }
 
     #[test]
-    fn a_clock_serving_by_quality_announces_its_true_quality_at_the_default_priorities() {
-        assert_eq!(DEFAULT_PRIORITY, 128);
+    fn a_clock_serving_by_quality_announces_its_true_quality_at_the_computer_priorities() {
+        assert_eq!((COMPUTER_PRIORITY1, DEFAULT_PRIORITY), (250, 128));
         let free = ClockQuality::free_running();
         assert_eq!(
             (
@@ -3230,7 +3242,7 @@ mod tests {
                     announce.priority2,
                     announce.time_source,
                 ),
-                (128, 248, 0xfe, 0xffff, 128, 0xa0)
+                (250, 248, 0xfe, 0xffff, 128, 0xa0)
             );
         }
         // Every constructor states the same, true, quality.
@@ -3266,9 +3278,9 @@ mod tests {
     }
 
     #[test]
-    fn a_better_quality_clock_at_the_default_priorities_leads_whatever_the_identities() {
+    fn a_gps_grandmaster_at_128_leads_a_computer_whatever_the_identities() {
         // A GPS-locked grandmaster: class 6, accuracy 100 ns, at 128/128,
-        // with a higher identity than the computer's.
+        // with a higher identity than the computer's (at 250/128).
         let mut gps = config(200, true, DEFAULT_PRIORITY);
         gps.quality = ClockQuality {
             clock_class: 6,
@@ -3314,6 +3326,17 @@ mod tests {
             (network.role(0), network.role(1)),
             (Role::Follower, Role::Master)
         );
+        // At the same priority1, a better stated quality beats the lower
+        // identity.
+        let mut better = ClockConfig::by_quality(0, identity(2), false);
+        better.quality.clock_accuracy = 0x2b;
+        let better = OrdinaryClock::new(better, ClockModel::fixed(0, 5_000_000_000_000));
+        let mut network = Network::new(vec![better, by_quality(1, 1_000)]);
+        network.run(12.0);
+        assert_eq!(
+            (network.role(0), network.role(1)),
+            (Role::Master, Role::Follower)
+        );
         // An older engine's clock of last resort (255/255) follows one
         // serving by quality, even with the lower identity.
         let last_resort = OrdinaryClock::new(
@@ -3329,15 +3352,52 @@ mod tests {
     }
 
     #[test]
-    fn at_the_default_priorities_it_leads_the_avio_description() {
+    fn the_avio_description_leads_a_computer_serving_by_quality() {
         // The AVIO as measured (docs/hardware-testing.md): priority 249/120,
         // class 248, accuracy unknown. priority1 is compared before the
-        // quality (IEEE 1588-2019 9.3.4), so a computer at 128 leads it,
-        // although neither states a better quality than the other.
-        let mut avio_config = config(200, true, 249);
+        // quality (IEEE 1588-2019 9.3.4): a computer at 250 ranks behind
+        // it, whatever the identities (the computer's is the lower here).
+        let avio = || {
+            let mut avio_config = config(200, true, 249);
+            avio_config.priority2 = 120;
+            OrdinaryClock::new(avio_config, ClockModel::fixed(0, 7_000_000_000_000))
+        };
+        // The computer serves alone first, then yields once it hears it.
+        let mut network = Network::new(vec![by_quality(1, 1_000), avio()]);
+        network.running[1] = false;
+        network.run(8.0);
+        assert_eq!(network.role(0), Role::Master);
+        network.running[1] = true;
+        network.run(12.0);
+        assert_eq!(
+            (network.role(0), network.role(1)),
+            (Role::Follower, Role::Master)
+        );
+        assert!(network.clocks[0].status().locked());
+        // Joining a network the AVIO leads, it never leads.
+        let mut network = Network::new(vec![by_quality(1, 1_000), avio()]);
+        network.running[0] = false;
+        network.run(8.0);
+        network.running[0] = true;
+        for _ in 0..40 {
+            network.run(0.5);
+            assert_ne!(network.role(0), Role::Master);
+        }
+        assert_eq!(network.role(1), Role::Master);
+    }
+
+    #[test]
+    fn a_gps_grandmaster_at_128_leads_the_avio_description() {
+        let mut gps = config(200, true, DEFAULT_PRIORITY);
+        gps.quality.clock_class = 6;
+        gps.quality.clock_accuracy = 0x21;
+        let gps = OrdinaryClock::new(gps, ClockModel::fixed(0, 9_000_000_000_000));
+        // The AVIO has the lower identity, and leads until the appliance
+        // appears.
+        let mut avio_config = config(3, true, 249);
         avio_config.priority2 = 120;
         let avio = OrdinaryClock::new(avio_config, ClockModel::fixed(0, 7_000_000_000_000));
-        let mut network = Network::new(vec![avio, by_quality(1, 1_000)]);
+        let mut network = Network::new(vec![avio, gps]);
         network.running[1] = false;
         network.run(8.0);
         assert_eq!(network.role(0), Role::Master);

@@ -16,24 +16,25 @@ under them and stay as written.
 
 What other equipment sees: by default an Anyway clock now serves whenever
 it is the best clock on the network by the best master clock algorithm
-(IEEE 1588-2019 9.3), not only when it hears no master. It announces the
-default priorities, priority1 and priority2 128 (was 255 and 255), and its
-true quality, as before: clockClass 248 (no outside time reference),
-clockAccuracy unknown (0xFE), offsetScaledLogVariance not computed
-(0xFFFF), timeSource internal oscillator. So a clock of better quality at
-the default priorities (a GPS-locked grandmaster, class 6) or any clock
-at a lower priority1 leads, and among computers running Anyway the lower
-clock identity leads. A clock at a higher priority1 follows it: a Dante
-AVIO in AES67 mode, which announced priority1 249 on our bench, is
-outranked by a computer at 128 (simulated, not tried on the bench; give
-the computers `--no-serve` where a Dante unit must stay the clock).
+(IEEE 1588-2019 9.3), not only when it hears no master. It announces
+priority1 250 and priority2 128 (was 255 and 255) and its true quality, as
+before: clockClass 248 (no outside time reference), clockAccuracy unknown
+(0xFE), offsetScaledLogVariance not computed (0xFFFF), timeSource internal
+oscillator. A computer's software-timestamped, free-running clock is not
+more accurate than a device's hardware clock, so priority1 250 ranks it
+behind any device: a Dante AVIO in AES67 mode (priority1 249 on our
+bench) leads it, and a disciplined grandmaster left at the default 128
+(a GPS-locked appliance) leads both. It ranks ahead of a clock of last
+resort (255, older Anyway Route engines). Among computers running Anyway
+the quality, then the lower clock identity, decides. Simulated in the
+library's tests, not yet tried on the bench with a computer serving.
 Serving stays refused on Wi-Fi and on a link not known to be wired.
 
 - **`anyway` command** (**Breaking** for scripts that relied on the old
   defaults): `ptp`, `receive` and `send` serve by quality by default
   (were: a clock of last resort at 255/255). `card` now does too (was:
   follow only unless `--grandmaster`), and takes `--no-serve` (was
-  refused). `--priority1` defaults to 128 (was 254). Status words: `(following;
+  refused). `--priority1` defaults to 250 (was 254). Status words: `(following;
   serves if it becomes the best clock)` and `(serves if no better clock is
   heard)` (were `serves if the master goes` and `serves if no master is
   heard`).
@@ -45,8 +46,8 @@ Serving stays refused on Wi-Fi and on a link not known to be wired.
   still writes PTP 2.0.
 - **`anyway-stream`** (additions only): `ptp_service::Serve::ByQuality`
   and `PtpConfig::serve_by_quality(domain)`, what a host should normally
-  use; `ordinary_clock::ClockConfig::by_quality`, `DEFAULT_PRIORITY`
-  (128), `ClockQuality` (`free_running()`, re-exported from
+  use; `ordinary_clock::ClockConfig::by_quality`, `COMPUTER_PRIORITY1`
+  (250), `DEFAULT_PRIORITY` (128), `ClockQuality` (`free_running()`, re-exported from
   `ptp_service`) and the field `ClockConfig::quality`, which the Announce
   now states; `ptp_service::Advertised` and `PtpService::advertised()`,
   what the clock announces when it serves. `PtpConfig::serve_if_alone`
