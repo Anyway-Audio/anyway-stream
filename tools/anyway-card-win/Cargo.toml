@@ -17,7 +17,7 @@ path = "src/main.rs"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
-anyway-card-layout = { path = "../../macos-driver/layout" }
+anyway-card-layout = { version = "=0.2.0-alpha.1", path = "../../macos-driver/layout" }
 
 # The control device is Windows only; elsewhere the tool builds (for the
 # workspace's checks) and says it needs Windows. The ABI mirror and its
