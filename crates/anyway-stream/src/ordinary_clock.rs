@@ -976,6 +976,15 @@ impl ClockConfig {
     ///   (at 47 or 48 s it serves 108 to 110 s of 600, then follows the
     ///   device). That is cheaper than forging this clock's identity (two
     ///   packets every 4 s).
+    /// - **Joining a network already served by a worse clock** (a computer
+    ///   with a higher identity, a clock of last resort), this clock
+    ///   first follows it, worse or not, until locked and done listening
+    ///   (6 s), then takes the role over carrying the time it followed on:
+    ///   the worse clock and everything following it yield to the same
+    ///   time, with no step (simulated: the followers keep their
+    ///   generation, and the three clocks agree within 0.1 ms). A better
+    ///   clock is followed as ever. Before 0.1.0-beta.4 it served its own
+    ///   time at once and the network stepped.
     /// - **Joining a network whose master announces less often than this
     ///   clock listens (6 s)**, it may serve before it hears that master,
     ///   then yield on its second Announce (its third, if it states a
@@ -1282,9 +1291,11 @@ pub struct OrdinaryClock {
     resumes: u64,
     /// Set by a sleep: the next time given is a step, whatever its size.
     step_on_lock: bool,
-    /// Set by a sleep, for a clock that may serve: it follows any master
-    /// it hears, worse ones too, and takes the role from a worse one only
-    /// by carrying its time on (see [`OrdinaryClock::resumed`]).
+    /// Set at the start and by a sleep, for a clock that may serve: it
+    /// follows any master it hears, worse ones too, and takes the role
+    /// from a worse one only by carrying its time on (see
+    /// [`OrdinaryClock::resumed`]), so that a better clock joining never
+    /// steps the network's time.
     rejoining: bool,
     /// The master and grandmaster followed when last looked at.
     seen_master: Option<(PortIdentity, ClockIdentity)>,
@@ -1396,7 +1407,10 @@ impl OrdinaryClock {
             generation: 0,
             resumes: 0,
             step_on_lock: false,
-            rejoining: false,
+            // Joining: a clock that may serve follows whoever serves,
+            // worse ones too, until locked, and takes the role from a
+            // worse one only by carrying its time on, as after a sleep.
+            rejoining: config.master_capable,
             delay_reqs: DelayReqLimit::default(),
             message_source: None,
             seen_master: None,
@@ -3383,6 +3397,41 @@ mod tests {
             (network.role(0), network.role(1)),
             (Role::Follower, Role::Master)
         );
+    }
+
+    #[test]
+    fn a_better_computer_joining_takes_over_carrying_the_time_on_so_nothing_steps() {
+        // An incumbent computer (identity 2) leads, a follow-only clock
+        // follows it; a computer with the better identity (1), whose own
+        // time is 4000 s away, joins.
+        let mut network = Network::new(vec![
+            by_quality(2, 5_000),
+            clock(9, false, 128, 3_000),
+            by_quality(1, 1_000),
+        ]);
+        network.running[2] = false;
+        network.run(15.0);
+        assert_eq!(network.role(0), Role::Master);
+        assert!(network.clocks[1].status().locked());
+        let before = network.clocks[1].status().generation;
+        network.running[2] = true;
+        // It follows the incumbent until locked, then takes over.
+        network.run(4.0);
+        assert_eq!(network.role(2), Role::Follower);
+        network.run(30.0);
+        assert_eq!(
+            (network.role(0), network.role(1), network.role(2)),
+            (Role::Follower, Role::Follower, Role::Master)
+        );
+        // Nobody stepped: the follow-only clock kept its generation, and
+        // all three give one time.
+        let follower = network.clocks[1].status();
+        assert!(follower.locked());
+        assert_eq!(follower.grandmaster(), Some(identity(1).clock));
+        assert_eq!(follower.generation, before, "the follower stepped");
+        assert_eq!(network.clocks[0].status().generation, 0);
+        assert!((network.time(1) - network.time(2)).abs() < 100_000);
+        assert!((network.time(0) - network.time(2)).abs() < 100_000);
     }
 
     #[test]

@@ -33,6 +33,14 @@ AVIO has been measured, and no computer has served beside it on the
 bench.
 Serving stays refused on Wi-Fi and on a link not known to be wired.
 
+A clock that may serve and joins a network already served by a worse
+clock (a computer with a higher identity, a clock of last resort) now
+first follows that clock until locked, then takes over carrying the time
+it followed on, so the old master and everything following it keep the
+same time and nothing steps (was: it served its own time once its 6 s
+listen ended, and the network stepped to it). Simulated in the library's
+tests.
+
 - **`anyway` command** (**Breaking** for scripts that relied on the old
   defaults): `ptp`, `receive` and `send` serve by quality by default
   (were: a clock of last resort at 255/255). `card` now does too (was:
