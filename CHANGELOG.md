@@ -12,6 +12,23 @@ under them and stay as written.
 
 ## Unreleased
 
+### Fixed
+
+- **A sound device with no clock is held to its rate** (`anyway-stream-audio`,
+  new module `pace`). ALSA's `null` device, and any device like it, runs its
+  callbacks as fast as the machine does: measured on Linux, a `null` output
+  took 341 000 frames a second at a nominal 48 kHz. A stream played to it
+  resynced every few blocks (hundreds a second, with every packet received),
+  and a capture from it jumped on every block. `Output`, `Input` and
+  `start_capture` now measure each device's rate, from half a second after
+  its first callback, over half-second windows; one running more than 1.5
+  times its rate has no clock, and each of its callbacks waits from then on
+  until the local clock reaches its block's time (at most 100 ms a wait). It
+  is found within about a second, and resyncs only then. A card runs within
+  0.1 % of its rate and is never paced; tests cover a card 200 ppm off for an
+  hour, callbacks in bursts, and a one-second buffer filled at once.
+  `Output::paced` and `Input::paced` say whether a device was found so.
+
 ### Removed
 
 - The `legacy/` pointer crates and their CI checks and scripts. The old

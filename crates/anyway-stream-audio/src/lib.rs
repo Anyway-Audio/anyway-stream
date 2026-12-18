@@ -7,7 +7,7 @@
 
 use std::error::Error;
 use std::fmt::Display;
-use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 
@@ -23,6 +23,9 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, InputCallbackInfo, OutputCallbackInfo, SampleFormat, SizedSample, I24};
 
 pub mod mixer;
+pub mod pace;
+
+use pace::{Direction, Pacer};
 
 pub use mixer::{feed_state, FeedConfig, FeedId, FeedState, Mixer, MixerCommand, MAX_FEEDS};
 
@@ -841,6 +844,7 @@ pub struct Output {
     control: Control,
     failure: DeviceFailure,
     guard: Arc<GuardCounters>,
+    paced: Arc<AtomicBool>,
     /// The device and its format, as a line to show: name, sample rate,
     /// channels and sample format.
     pub description: String,
@@ -882,6 +886,9 @@ impl Output {
         let (control, mut mixer) = Control::with_mixer(channels, rate);
         let failure = DeviceFailure::default();
         let guard = Arc::new(GuardCounters::new());
+        let paced = Arc::new(AtomicBool::new(false));
+        let mut pacer = Pacer::new(rate, Direction::Output);
+        let marked = paced.clone();
         let stream = output_stream(
             &device,
             config,
@@ -890,6 +897,8 @@ impl Output {
             guard.clone(),
             failure.clone(),
             move |data: &mut [f32], info: &OutputCallbackInfo| {
+                // A device with no clock is held to its rate first (see `pace`).
+                pace_callback(&mut pacer, &marked, data.len() / channels);
                 // When this block's first frame reaches the converter.
                 let timestamp = info.timestamp();
                 let ahead = timestamp
@@ -906,6 +915,7 @@ impl Output {
             control,
             failure,
             guard,
+            paced,
             description,
             channels,
             rate,
@@ -945,6 +955,13 @@ impl Output {
     /// The device's output channels.
     pub fn channels(&self) -> usize {
         self.channels
+    }
+
+    /// Whether the device was found to have no clock of its own (ALSA's `null` device, say:
+    /// its callbacks came faster than its rate), and is held to its rate by the local clock
+    /// since (see [`pace`]). A card is never.
+    pub fn paced(&self) -> bool {
+        self.paced.load(Ordering::Relaxed)
     }
 
     /// The device's sample rate.
@@ -1189,6 +1206,8 @@ pub fn start_capture(device_name_part: Option<&str>, stream_channels: usize) -> 
     let (mut writer, buffer) =
         capture::buffer(stream_channels, device_rate, device_rate as usize * 2);
     let mut scratch: Vec<f32> = Vec::with_capacity(RESERVED_FRAMES * stream_channels);
+    let mut pacer = Pacer::new(device_rate, Direction::Input);
+    let paced = AtomicBool::new(false);
 
     let stream = input_stream(
         &device,
@@ -1196,6 +1215,8 @@ pub fn start_capture(device_name_part: Option<&str>, stream_channels: usize) -> 
         format,
         report,
         move |data: &[f32], info: &InputCallbackInfo| {
+            // A device with no clock is held to its rate first (see `pace`).
+            pace_callback(&mut pacer, &paced, data.len() / device_channels.max(1));
             let captured_at = captured_at(info);
             scratch.clear();
             for frame in data.chunks_exact(device_channels) {
@@ -1213,6 +1234,19 @@ pub fn start_capture(device_name_part: Option<&str>, stream_channels: usize) -> 
         device_rate,
         description,
     })
+}
+
+/// Paces a callback of `frames` frames by `pacer` (see [`pace`]): waits, when the device was
+/// found to have no clock, until the block's time; marks `paced` once it was. A card's callback
+/// never waits here.
+fn pace_callback(pacer: &mut Pacer, paced: &AtomicBool, frames: usize) {
+    let wait = pacer.wait_ns(local_now_ns(), frames);
+    if pacer.paced() && !paced.load(Ordering::Relaxed) {
+        paced.store(true, Ordering::Relaxed);
+    }
+    if wait > 0 {
+        std::thread::sleep(std::time::Duration::from_nanos(wait as u64));
+    }
 }
 
 /// When the first frame of an input block left the converter, in local
@@ -1307,6 +1341,7 @@ pub struct Input {
     _stream: cpal::Stream,
     reader: CaptureReader,
     failure: DeviceFailure,
+    paced: Arc<AtomicBool>,
     /// The device and its format, as a line to show: name, sample rate,
     /// channels and sample format.
     pub description: String,
@@ -1421,24 +1456,39 @@ impl Input {
         let (mut writer, reader) = capture::buffer(channels, rate, rate as usize * 2);
         let failure = DeviceFailure::default();
         let recorded = failure.clone();
+        let paced = Arc::new(AtomicBool::new(false));
+        let marked = paced.clone();
+        let mut pacer = Pacer::new(rate, Direction::Input);
         let stream = input_stream(
             &device,
             config,
             format,
             reporting(recorded, report),
-            move |data: &[f32], info: &InputCallbackInfo| writer.write(data, captured_at(info)),
+            move |data: &[f32], info: &InputCallbackInfo| {
+                // A device with no clock is held to its rate first (see `pace`).
+                pace_callback(&mut pacer, &marked, data.len() / channels);
+                writer.write(data, captured_at(info))
+            },
         )?;
         stream.play()?;
         Ok(Input {
             _stream: stream,
             reader,
             failure,
+            paced,
             description,
             channels,
             rate,
             hardware,
             listed,
         })
+    }
+
+    /// Whether the device was found to have no clock of its own (ALSA's `null` device, say:
+    /// its callbacks came faster than its rate), and is held to its rate by the local clock
+    /// since (see [`pace`]). A card is never.
+    pub fn paced(&self) -> bool {
+        self.paced.load(Ordering::Relaxed)
     }
 
     /// Whether the device is known to be a sound card's own hardware,
