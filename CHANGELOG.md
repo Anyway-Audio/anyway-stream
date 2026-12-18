@@ -12,22 +12,40 @@ under them and stay as written.
 
 ## Unreleased
 
+### Added
+
+- `Output::paced` and `Input::paced` (`anyway-stream-audio`): whether the
+  device is found to have no clock of its own and is held to its rate (see
+  "Fixed" below).
+
 ### Fixed
 
-- **A sound device with no clock is held to its rate** (`anyway-stream-audio`,
-  new module `pace`). ALSA's `null` device, and any device like it, runs its
-  callbacks as fast as the machine does: measured on Linux, a `null` output
-  took 341 000 frames a second at a nominal 48 kHz. A stream played to it
-  resynced every few blocks (hundreds a second, with every packet received),
-  and a capture from it jumped on every block. `Output`, `Input` and
-  `start_capture` now measure each device's rate, from half a second after
-  its first callback, over half-second windows; one running more than 1.5
-  times its rate has no clock, and each of its callbacks waits from then on
-  until the local clock reaches its block's time (at most 100 ms a wait). It
-  is found within about a second, and resyncs only then. A card runs within
-  0.1 % of its rate and is never paced; tests cover a card 200 ppm off for an
-  hour, callbacks in bursts, and a one-second buffer filled at once.
-  `Output::paced` and `Input::paced` say whether a device was found so.
+- **A sound device with no clock is held to its rate** (`anyway-stream-audio`).
+  ALSA's `null` device, and any device like it, runs its callbacks as fast as
+  the machine does: measured on Linux, a `null` output took 341 000 frames a
+  second at a nominal 48 kHz. A stream played to it resynced every few blocks
+  (hundreds a second, with every packet received), and a capture from it
+  jumped on every block. `Output`, `Input` and `start_capture` now measure
+  each device's rate over half-second windows, from half a second after its
+  first callback. A window is fast past 1.5 times the rate plus 0.75 s of
+  frames (one buffer of slack), and three fast windows running mean the
+  device has no clock: from then on each of its callbacks waits until the
+  local clock reaches its block's time (at most 100 ms a wait), a device more
+  than a block behind is retimed from now with no burst, and a paced capture
+  block is stamped with its first frame's time (cpal's stamp for `null` was
+  one block late, 10.7 to 11.4 ms measured). It is found in about two
+  seconds, and resyncs only then. A device that runs under three times its
+  rate is not found.
+  - A card is not paced: a card whose buffer is up to 0.75 s never has a fast
+    window, since a refill cannot exceed the buffer, and one with a longer
+    buffer would need a refill in each of three windows running. Tests cover
+    a card 200 ppm off for an hour, a 0.5 s buffer refilled by an xrun every
+    3 s (none of its windows fast), a 0.95 s refill every 1.5 s, a 1.2 s
+    buffer's refill (one fast window, not paced), and devices just under and
+    just over the threshold.
+  - Should a card be paced even so, it is let go once none of its callbacks
+    has needed to wait more than half its block for two seconds. Not
+    measured on any card.
 
 ### Removed
 

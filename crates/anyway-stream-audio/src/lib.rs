@@ -23,6 +23,8 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, InputCallbackInfo, OutputCallbackInfo, SampleFormat, SizedSample, I24};
 
 pub mod mixer;
+// Public for the allocation tests only: its tuning is not part of the API.
+#[doc(hidden)]
 pub mod pace;
 
 use pace::{Direction, Pacer};
@@ -898,7 +900,7 @@ impl Output {
             failure.clone(),
             move |data: &mut [f32], info: &OutputCallbackInfo| {
                 // A device with no clock is held to its rate first (see `pace`).
-                pace_callback(&mut pacer, &marked, data.len() / channels);
+                pace_callback(&mut pacer, Some(&marked), data.len() / channels);
                 // When this block's first frame reaches the converter.
                 let timestamp = info.timestamp();
                 let ahead = timestamp
@@ -957,9 +959,11 @@ impl Output {
         self.channels
     }
 
-    /// Whether the device was found to have no clock of its own (ALSA's `null` device, say:
-    /// its callbacks came faster than its rate), and is held to its rate by the local clock
-    /// since (see [`pace`]). A card is never.
+    /// Whether the device is found to have no clock of its own (ALSA's `null` device, say: its
+    /// callbacks come far faster than its rate), and is held to its rate by the local clock.
+    /// A device is found so after three half-second windows running at more than 1.5 times its
+    /// rate plus 0.75 s of frames, so a card whose buffer is up to 0.75 s never is; one paced
+    /// whose callbacks then come no sooner than their time for two seconds is let go.
     pub fn paced(&self) -> bool {
         self.paced.load(Ordering::Relaxed)
     }
@@ -1207,7 +1211,6 @@ pub fn start_capture(device_name_part: Option<&str>, stream_channels: usize) -> 
         capture::buffer(stream_channels, device_rate, device_rate as usize * 2);
     let mut scratch: Vec<f32> = Vec::with_capacity(RESERVED_FRAMES * stream_channels);
     let mut pacer = Pacer::new(device_rate, Direction::Input);
-    let paced = AtomicBool::new(false);
 
     let stream = input_stream(
         &device,
@@ -1215,9 +1218,10 @@ pub fn start_capture(device_name_part: Option<&str>, stream_channels: usize) -> 
         format,
         report,
         move |data: &[f32], info: &InputCallbackInfo| {
-            // A device with no clock is held to its rate first (see `pace`).
-            pace_callback(&mut pacer, &paced, data.len() / device_channels.max(1));
-            let captured_at = captured_at(info);
+            // A device with no clock is held to its rate first (see `pace`). A paced block is
+            // stamped with its first frame's time: the device cannot say it.
+            let captured_at = pace_callback(&mut pacer, None, data.len() / device_channels.max(1))
+                .unwrap_or_else(|| captured_at(info));
             scratch.clear();
             for frame in data.chunks_exact(device_channels) {
                 for channel in 0..stream_channels {
@@ -1236,17 +1240,22 @@ pub fn start_capture(device_name_part: Option<&str>, stream_channels: usize) -> 
     })
 }
 
-/// Paces a callback of `frames` frames by `pacer` (see [`pace`]): waits, when the device was
-/// found to have no clock, until the block's time; marks `paced` once it was. A card's callback
-/// never waits here.
-fn pace_callback(pacer: &mut Pacer, paced: &AtomicBool, frames: usize) {
+/// Paces a callback of `frames` frames by `pacer` (see [`pace`]): waits, while the device is
+/// found to have no clock, until the block's time, and marks `paced` (when given) with whether
+/// it is. Returns when the block's first frame is due, in local time, while it is paced: for
+/// an input, the time to stamp the block with, which the device cannot say. A card's callback
+/// does not wait here.
+fn pace_callback(pacer: &mut Pacer, paced: Option<&AtomicBool>, frames: usize) -> Option<i64> {
     let wait = pacer.wait_ns(local_now_ns(), frames);
-    if pacer.paced() && !paced.load(Ordering::Relaxed) {
-        paced.store(true, Ordering::Relaxed);
+    if let Some(paced) = paced {
+        if pacer.paced() != paced.load(Ordering::Relaxed) {
+            paced.store(pacer.paced(), Ordering::Relaxed);
+        }
     }
     if wait > 0 {
         std::thread::sleep(std::time::Duration::from_nanos(wait as u64));
     }
+    pacer.block_start_ns()
 }
 
 /// When the first frame of an input block left the converter, in local
@@ -1465,9 +1474,11 @@ impl Input {
             format,
             reporting(recorded, report),
             move |data: &[f32], info: &InputCallbackInfo| {
-                // A device with no clock is held to its rate first (see `pace`).
-                pace_callback(&mut pacer, &marked, data.len() / channels);
-                writer.write(data, captured_at(info))
+                // A device with no clock is held to its rate first (see `pace`). A paced block
+                // is stamped with its first frame's time: the device cannot say it.
+                let at = pace_callback(&mut pacer, Some(&marked), data.len() / channels)
+                    .unwrap_or_else(|| captured_at(info));
+                writer.write(data, at)
             },
         )?;
         stream.play()?;
@@ -1484,9 +1495,11 @@ impl Input {
         })
     }
 
-    /// Whether the device was found to have no clock of its own (ALSA's `null` device, say:
-    /// its callbacks came faster than its rate), and is held to its rate by the local clock
-    /// since (see [`pace`]). A card is never.
+    /// Whether the device is found to have no clock of its own (ALSA's `null` device, say: its
+    /// callbacks come far faster than its rate), and is held to its rate by the local clock.
+    /// A device is found so after three half-second windows running at more than 1.5 times its
+    /// rate plus 0.75 s of frames, so a card whose buffer is up to 0.75 s never is; one paced
+    /// whose callbacks then come no sooner than their time for two seconds is let go.
     pub fn paced(&self) -> bool {
         self.paced.load(Ordering::Relaxed)
     }
@@ -1536,6 +1549,37 @@ impl Input {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The callback's wiring, on the real local clock and real sleeps: a device with no clock
+    /// (callbacks of 480 frames back to back, as fast as this loop runs) is marked paced after
+    /// about two seconds, its blocks then say when they start, and it gets its rate.
+    #[test]
+    fn pace_callback_holds_a_device_with_no_clock_to_its_rate() {
+        let mut pacer = Pacer::new(48_000, Direction::Output);
+        let paced = AtomicBool::new(false);
+        let start = local_now_ns();
+        let mut found = None;
+        let mut given = 0u64;
+        while local_now_ns() - start < 3_500_000_000 {
+            let block_start = pace_callback(&mut pacer, Some(&paced), 480);
+            if paced.load(Ordering::Relaxed) {
+                found.get_or_insert(local_now_ns());
+                given += 480;
+                assert!(block_start.is_some());
+            } else {
+                assert!(block_start.is_none());
+            }
+        }
+        let found = found.expect("never paced");
+        let after = (found - start) as f64 / 1e9;
+        assert!((1.9..2.6).contains(&after), "paced after {after} s");
+        let held = (local_now_ns() - found) as f64 / 1e9 * 48_000.0;
+        let given = given as f64;
+        assert!(
+            given <= held + 2.0 * 480.0 && given >= 0.8 * held,
+            "{given} frames in {held} frames' time"
+        );
+    }
 
     fn offered(channels: u16, min_rate: u32, max_rate: u32, format: SampleFormat) -> Offered {
         Offered {
