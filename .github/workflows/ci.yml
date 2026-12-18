@@ -439,16 +439,27 @@ jobs:
       - name: The legacy shims, the copy of anyway-cli is current
         if: ${{ !cancelled() }}
         run: legacy/sync-paradiso-cli.sh --check
+      # cpal (anyway-stream-audio) needs ALSA's headers (the Linux job installs them with dnf).
+      - name: The legacy shims, system packages
+        if: ${{ !cancelled() }}
+        run: sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev
       - name: The legacy shims, build and tests
         if: ${{ !cancelled() }}
         run: cargo test --locked --manifest-path legacy/Cargo.toml
+      # Each shim that is published holds LICENSE and README.md (not
+      # legacy/smoke, which is publish = false).
       - name: The legacy shims, packaged files
         if: ${{ !cancelled() }}
         run: |
+          bad=0
           for m in legacy/*/Cargo.toml; do
-            cargo package --list --allow-dirty --locked --manifest-path "$m" | grep -qx LICENSE
-            cargo package --list --allow-dirty --locked --manifest-path "$m" | grep -qx README.md
+            grep -qE '^publish *= *false' "$m" && continue
+            list=$(cargo package --list --allow-dirty --locked --manifest-path "$m") || { echo "::error::cargo package --list failed for $m"; bad=1; continue; }
+            for want in LICENSE README.md; do
+              grep -qx "$want" <<<"$list" || { echo "::error::$m does not package $want"; bad=1; }
+            done
           done
+          exit $bad
 
   sign-off:
     name: Commits are signed off
