@@ -254,6 +254,10 @@ fn wait_for(mut done: impl FnMut() -> bool) -> bool {
     done()
 }
 
+/// How far behind where the clock says the stream is the audio checked by
+/// [`played`] ends: 10 ms.
+const CHECKED_BEHIND: u32 = RATE / 100;
+
 /// How a session plays its stream now: the frames its newest audio is
 /// ahead of where its clock and offset say the stream is (what a playout
 /// reads, less its link offset), after checking that the 100 ms before
@@ -280,13 +284,13 @@ fn played(session: &ReceiveSession) -> i32 {
         let head = reader.head().expect("audio arrived");
         let ahead = head.wrapping_sub(now) as i32;
         looks += 1;
-        if ahead >= -480 || looks == 100 {
+        if ahead >= -(CHECKED_BEHIND as i32) || looks == 100 {
             break (now, ahead);
         }
         std::thread::sleep(Duration::from_millis(10));
     };
     let window = RATE as usize / 10;
-    let from = now.wrapping_sub(480 + window as u32);
+    let from = now.wrapping_sub(CHECKED_BEHIND + window as u32);
     let mut audio = vec![0f32; window * CHANNELS];
     reader.read(from, &mut audio);
     let mut silent = 0u64;
