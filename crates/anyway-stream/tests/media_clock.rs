@@ -259,6 +259,15 @@ fn wait_for(mut done: impl FnMut() -> bool) -> bool {
 /// reads, less its link offset), after checking that the 100 ms before
 /// that point, 10 ms behind it, is the pattern sent, bit for bit (a frame
 /// lost on a busy loopback may be silent, no more than the loss counted).
+///
+/// When the newest audio is further behind than those 10 ms, the 100 ms
+/// checked end at it instead: the frames after it have not come yet, and
+/// are not loss. How far behind it is, is [`bounded`]'s to judge. The 10 ms
+/// alone took the newest packet stored to be never older than that, and on
+/// GitHub's macOS runners it was 12 and 13 ms old (577 and 638 frames),
+/// every frame up to it exact and none lost: the sender's or the receive
+/// thread descheduled for a moment, not the stream misplaced (whose
+/// frames would differ, by hours of timestamps for a wrong offset).
 fn played(session: &ReceiveSession) -> i32 {
     let model = session.clock().clock().expect("the clock has a time");
     let now = session.media().timestamp_at(model.ptp_ns(local_now_ns()));
@@ -267,7 +276,13 @@ fn played(session: &ReceiveSession) -> i32 {
     let ahead = head.wrapping_sub(now) as i32;
     eprintln!("DIAG {:?} ahead {ahead}", std::thread::current().name());
     let window = RATE as usize / 10;
-    let from = now.wrapping_sub(480 + window as u32);
+    let end = now.wrapping_sub(480);
+    let end = if (head.wrapping_sub(end) as i32) < 0 {
+        head
+    } else {
+        end
+    };
+    let from = end.wrapping_sub(window as u32);
     let mut audio = vec![0f32; window * CHANNELS];
     reader.read(from, &mut audio);
     let mut silent = 0u64;

@@ -40,7 +40,7 @@ jobs:
             else
               fail=$((fail+1)); echo "--- run $i failed"; grep -E "panicked|frames|left|right" out.txt
             fi
-            grep -h "^DIAG" out.txt || true
+            grep -hE "^DIAG|^silent frames" out.txt || true
           done
           echo "MEDIA_CLOCK pass=$pass fail=$fail"
       - name: native_rates x20
@@ -54,6 +54,6 @@ jobs:
             else
               fail=$((fail+1)); echo "--- run $i failed"; grep -E "panicked|frames|left|right" out.txt
             fi
-            grep -h "^DIAG" out.txt || true
+            grep -hE "^DIAG|^silent frames" out.txt || true
           done
           echo "NATIVE_RATES pass=$pass fail=$fail"
