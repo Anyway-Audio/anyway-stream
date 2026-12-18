@@ -391,16 +391,32 @@ pub fn run(
     }
 
     let result = bridge_run(&bridge, interface, &lookup, &mapping, &args);
+    let last = bridge.state();
     // The sends withdrawn, the streams left, the card released.
     match (bridge.stop(), result) {
         (Ok(()), Started::Ran(result)) => {
             eprintln!("Stopped: sends withdrawn, streams left, card released.");
+            eprintln!("{}", engine_line(&last));
             after_run();
             result
         }
         (Ok(()), Started::Refused(error)) => Err(error.into()),
         (Err(error), _) => Err(bridge_words(error).into()),
     }
+}
+
+/// What the card's thread did in the run: the passes that found the card
+/// had read past the inputs written, and the longest gap between passes.
+fn engine_line(state: &anyway_card_bridge::BridgeState) -> String {
+    let gap = match state.pass_gap_most_ns {
+        Some(ns) => format!("{:.2} ms", ns as f64 / 1e6),
+        None => "n/a".into(),
+    };
+    format!(
+        "Card thread: fell behind the card's inputs {} times (most {} frames); longest gap \
+         between passes {gap}.",
+        state.input_behind, state.input_deficit_most
+    )
 }
 
 /// How the run went: refused before it ran (a send that could not open,
@@ -741,6 +757,24 @@ mod tests {
         .unwrap();
         assert!(names_given(&named));
     }
+    #[test]
+    fn the_post_run_line_gives_the_passes_behind_and_the_longest_gap() {
+        let mut state = anyway_card_bridge::BridgeState::default();
+        assert_eq!(
+            engine_line(&state),
+            "Card thread: fell behind the card's inputs 0 times (most 0 frames); longest gap \
+             between passes n/a."
+        );
+        state.input_behind = 6;
+        state.input_deficit_most = 553;
+        state.pass_gap_most_ns = Some(15_500_000);
+        assert_eq!(
+            engine_line(&state),
+            "Card thread: fell behind the card's inputs 6 times (most 553 frames); longest gap \
+             between passes 15.50 ms."
+        );
+    }
+
     #[test]
     fn a_reopened_send_is_counted_from_zero_on_the_status_line() {
         // The status line's count for the second after.

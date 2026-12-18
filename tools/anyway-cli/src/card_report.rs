@@ -409,6 +409,13 @@ pub struct CardLine {
     /// The least the command's input stayed ahead of the card in the last
     /// second, in frames; none when it wrote nothing.
     pub lead_frames: Option<i64>,
+    /// Passes that found the card had read past what was written, since
+    /// it started, and the largest deficit in frames.
+    pub input_behind: u64,
+    pub input_deficit_most: u64,
+    /// The longest time between two passes of the card's thread in the
+    /// last second, in nanoseconds.
+    pub pass_gap_ns: Option<i64>,
     /// Feeds left silent because a read buffer could not hold one frame.
     pub feeds_too_wide: u64,
     /// What the guard on the card's inputs changed since it started.
@@ -493,6 +500,15 @@ pub fn status_line(card: &CardLine, streams: &[StreamLine]) -> String {
             " | card: input frames missing {}, lead {lead}",
             card.input_missing
         ));
+        if card.input_behind > 0 {
+            line.push_str(&format!(
+                ", fell behind {} (most {} frames)",
+                card.input_behind, card.input_deficit_most
+            ));
+        }
+        if let Some(gap) = card.pass_gap_ns {
+            line.push_str(&format!(", pass gap {:.2} ms", gap as f64 / 1e6));
+        }
     }
     if card.feeds_too_wide > 0 {
         line.push_str(&format!(
@@ -695,6 +711,9 @@ impl Streams {
             resyncs: state.resyncs,
             input_missing: state.input_missing,
             lead_frames: state.lead_frames,
+            input_behind: state.input_behind,
+            input_deficit_most: state.input_deficit_most,
+            pass_gap_ns: state.pass_gap_ns,
             feeds_too_wide: state.feeds_too_wide,
             guarded: GuardCounts::new(state.inputs_clamped, state.inputs_non_finite),
             waiting_for_card: state.waiting_for_card,
@@ -846,6 +865,9 @@ mod tests {
             resyncs: 0,
             input_missing: 0,
             lead_frames: None,
+            input_behind: 0,
+            input_deficit_most: 0,
+            pass_gap_ns: None,
             feeds_too_wide: 0,
             guarded: GuardCounts::default(),
             waiting_for_card: false,
@@ -1058,6 +1080,9 @@ mod tests {
             resyncs: 0,
             input_missing: 12,
             lead_frames: Some(144),
+            input_behind: 0,
+            input_deficit_most: 0,
+            pass_gap_ns: None,
             feeds_too_wide: 0,
             guarded: GuardCounts::default(),
             waiting_for_card: false,
@@ -1093,6 +1118,24 @@ mod tests {
         line.driven = false;
         let text = status_line(&line, &[]);
         assert!(text.contains("not driven"), "{text}");
+    }
+
+    #[test]
+    fn the_status_line_gives_the_passes_behind_and_the_longest_pass_gap() {
+        let mut line = card(ClockLine::FreeRunning);
+        line.pass_gap_ns = Some(1_234_000);
+        assert_eq!(
+            status_line(&line, &[]),
+            "free-running | resyncs 0 | card: input frames missing 12, lead 144 frames, \
+             pass gap 1.23 ms"
+        );
+        line.input_behind = 3;
+        line.input_deficit_most = 409;
+        let text = status_line(&line, &[]);
+        assert!(
+            text.ends_with("lead 144 frames, fell behind 3 (most 409 frames), pass gap 1.23 ms"),
+            "{text}"
+        );
     }
 
     #[test]

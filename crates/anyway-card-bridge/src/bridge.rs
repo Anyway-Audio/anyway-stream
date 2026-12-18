@@ -977,11 +977,12 @@ impl<H: CardHost> Bridge<H> {
     }
 
     /// The bridge now, as last published (at most a pass old). Taking it
-    /// resets the peaks and the least lead.
+    /// resets the peaks, the least lead and the longest pass gap.
     pub fn state(&self) -> BridgeState {
         let mut published = lock(&self.published);
         let state = published.state.clone();
         published.state.lead_frames = None;
+        published.state.pass_gap_ns = None;
         for (_, feed) in &mut published.state.feeds {
             if let FeedState::Receiving { peak, .. } = feed {
                 *peak = 0.0;
@@ -1602,6 +1603,7 @@ where
             .and_then(|receive| receive.id);
         let clock = clock_state(line_state, main.clock, settling_for, why, ptp, owner);
         let lead = shared.lead_min.swap(i64::MAX, Ordering::Relaxed);
+        let gap = shared.pass_gap_ns.swap(0, Ordering::Relaxed);
         let mut feeds = Vec::new();
         for (slot, receive) in main.receives.iter().enumerate() {
             let peak = shared.receive_peaks.get(slot).map_or(0.0, take_peak);
@@ -1695,6 +1697,11 @@ where
             (Some(kept), Some(lead)) => Some(kept.min(lead)),
             (kept, lead) => kept.or(lead),
         };
+        let pass_gap_ns = match (before.pass_gap_ns, (gap > 0).then_some(gap)) {
+            (Some(kept), Some(gap)) => Some(kept.max(gap)),
+            (kept, gap) => kept.or(gap),
+        };
+        let gap_most = shared.pass_gap_most_ns.load(Ordering::Relaxed);
         let guarded = shared.card_guard.read();
         published.state = BridgeState {
             clock,
@@ -1704,6 +1711,10 @@ where
             card_unfinished: shared.card_unfinished.load(Ordering::Relaxed),
             card_trouble: self.card_trouble.clone(),
             lead_frames,
+            input_behind: shared.input_behind.load(Ordering::Relaxed),
+            input_deficit_most: shared.input_deficit_most.load(Ordering::Relaxed),
+            pass_gap_ns,
+            pass_gap_most_ns: (gap_most > 0).then_some(gap_most),
             feeds,
             sends,
             waiting_for_card,

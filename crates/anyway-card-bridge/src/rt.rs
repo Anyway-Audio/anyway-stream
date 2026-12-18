@@ -351,6 +351,19 @@ pub(crate) struct Shared {
     /// The least input lead, in frames, since the main thread last took it;
     /// i64::MAX when nothing was written.
     pub(crate) lead_min: AtomicI64,
+    /// Passes that found the card's inputs already read past what was
+    /// written (a stall of this thread, or the card's frame running ahead
+    /// of its line), since the start: each begins again a lead ahead, and
+    /// is not in `lead_min`.
+    pub(crate) input_behind: AtomicU64,
+    /// The largest of those deficits (the card's frame less the next frame
+    /// to write), in frames, since the start.
+    pub(crate) input_deficit_most: AtomicU64,
+    /// The longest time between two passes of the engine, in nanoseconds,
+    /// since the main thread last took it; 0 before two passes.
+    pub(crate) pass_gap_ns: AtomicI64,
+    /// The same since the start.
+    pub(crate) pass_gap_most_ns: AtomicI64,
     pub(crate) too_wide: AtomicU64,
     /// What the guard on the card's inputs changed: samples beyond full
     /// scale clamped, samples that were not numbers silenced.
@@ -427,6 +440,10 @@ impl Shared {
             resyncs: AtomicU64::new(0),
             input_missing: AtomicU64::new(0),
             lead_min: AtomicI64::new(i64::MAX),
+            input_behind: AtomicU64::new(0),
+            input_deficit_most: AtomicU64::new(0),
+            pass_gap_ns: AtomicI64::new(0),
+            pass_gap_most_ns: AtomicI64::new(0),
             too_wide: AtomicU64::new(0),
             card_guard: GuardCounters::new(),
             card_headroom: AtomicBool::new(false),
@@ -582,6 +599,13 @@ pub(crate) struct Engine<C: CardIo, S = SendSlot> {
     next_in: Option<u64>,
     /// The next card output frame to read.
     next_out: Option<u64>,
+    /// The local time of the last pass ([`Engine::tick`]), for the gap
+    /// between passes; none after a park, a reattach or a sleep.
+    last_pass: Option<i64>,
+    /// The last pass wrote the card's inputs (it was locked): a pass that
+    /// then finds itself behind the card fell behind, not back from
+    /// settling.
+    wrote_inputs: bool,
     /// The card's input lead and output lag ([`CardIo::input_lead`],
     /// [`CardIo::output_lag`]), read when the engine is built, after the
     /// card is attached again, and in a pass that finds a new
@@ -655,6 +679,8 @@ impl<C: CardIo, S> Engine<C, S> {
             history: OutputHistory::new(most_channels),
             next_in: None,
             next_out: None,
+            last_pass: None,
+            wrote_inputs: false,
             input_lead,
             output_lag,
             timing_epoch,
@@ -692,6 +718,8 @@ impl<C: CardIo, S> Engine<C, S> {
         self.feeds.clear();
         self.feed_slots.clear();
         self.history = OutputHistory::new(self.most_channels);
+        self.wrote_inputs = false;
+        self.last_pass = None;
         self.next_in = None;
         self.next_out = None;
         self.timing_epoch = self.card.timing_epoch();
@@ -928,8 +956,15 @@ impl<C: CardIo, S> Engine<C, S> {
             self.timing_epoch = epoch;
             self.take_timing();
         }
+        let last = self.last_pass.replace(now);
         if let Some(slept) = self.slept() {
             self.resumed(slept);
+        } else if let Some(last) = last {
+            let gap = now - last;
+            self.shared.pass_gap_ns.fetch_max(gap, Ordering::Relaxed);
+            self.shared
+                .pass_gap_most_ns
+                .fetch_max(gap, Ordering::Relaxed);
         }
         let state = match self.model() {
             None => {
@@ -944,11 +979,16 @@ impl<C: CardIo, S> Engine<C, S> {
             Some(model) => match self.line.tick(&self.card, &model, now) {
                 LineState::Settling => 1,
                 LineState::Locked => {
-                    self.write_inputs(now)?;
+                    let wrote = self.write_inputs(now);
+                    self.wrote_inputs = wrote.is_ok();
+                    wrote?;
                     2
                 }
             },
         };
+        if state != 2 {
+            self.wrote_inputs = false;
+        }
         self.shared.line_state.store(state, Ordering::Relaxed);
         self.shared
             .resyncs
@@ -970,7 +1010,15 @@ impl<C: CardIo, S> Engine<C, S> {
         let mut from = self.next_in.unwrap_or(to);
         if from <= present || to.saturating_sub(from) > self.skip_gap() {
             // Fell behind the card (a stall, or settling): what is past
-            // cannot be delivered; begin again a lead ahead.
+            // cannot be delivered; begin again a lead ahead. Counted, with
+            // the deficit, when the pass before wrote too: the least lead
+            // below cannot see these passes.
+            if self.wrote_inputs && from <= present {
+                self.shared.input_behind.fetch_add(1, Ordering::Relaxed);
+                self.shared
+                    .input_deficit_most
+                    .fetch_max(present - from, Ordering::Relaxed);
+            }
             from = from.max(to);
         } else {
             // How far ahead of the card the input still was when this pass
@@ -1055,6 +1103,8 @@ impl<C: CardIo, S> Engine<C, S> {
     /// lead and lag afresh.
     pub(crate) fn reattached(&mut self) {
         self.line.unlock();
+        self.last_pass = None;
+        self.wrote_inputs = false;
         self.next_in = None;
         self.next_out = None;
         self.timing_epoch = self.card.timing_epoch();
@@ -1446,7 +1496,9 @@ fn run_engine_on<C: CardIo + Reattach, S: Sending>(
     enter_real_time(&shared);
     let mut next_tick = time.now() + TICK_NS;
     while !shared.stop.load(Ordering::Relaxed) {
-        park_while_asked(&shared, &engine.card, time);
+        if park_while_asked(&shared, &engine.card, time) {
+            engine.last_pass = None;
+        }
         take_commands(&mut engine, commands, back);
         if pace_and_tick(&mut engine, time, &mut next_tick).is_err() {
             if let Some(stopped) = reattach(&mut engine, &shared) {
@@ -1479,9 +1531,9 @@ fn run_engine_on<C: CardIo + Reattach, S: Sending>(
 /// and feeds stay as they are: to them the park is a stall of the
 /// machine, which the passes already ride out (a send catches up on its
 /// packet times, the card's line takes up from its own frames).
-fn park_while_asked(shared: &Shared, card: &impl CardIo, time: &impl Pace) {
+fn park_while_asked(shared: &Shared, card: &impl CardIo, time: &impl Pace) -> bool {
     if !shared.park.load(Ordering::SeqCst) {
-        return;
+        return false;
     }
     card.off_card();
     shared.parked.store(true, Ordering::SeqCst);
@@ -1489,6 +1541,7 @@ fn park_while_asked(shared: &Shared, card: &impl CardIo, time: &impl Pace) {
         time.sleep_until(time.now() + TICK_NS);
     }
     shared.parked.store(false, Ordering::SeqCst);
+    true
 }
 
 /// Carries out the main thread's commands, as long as everything handed
@@ -2511,6 +2564,57 @@ mod tests {
         bench.command(ToEngine::Clock(Clock::Fixed(model(10e-6))));
         bench.settle(None);
         assert_eq!(bench.shared.resyncs.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_stalled_pass_is_counted_with_its_deficit_and_the_gap_before_it() {
+        let mut bench = Bench::new(Clock::Fixed(model(0.0)), 0, 0);
+        bench.settle(None);
+        bench.run(100, None);
+        let lead = MAC_LEAD as i64;
+        assert_eq!(bench.shared.input_behind.load(Ordering::Relaxed), 0);
+        assert_eq!(bench.shared.pass_gap_most_ns.load(Ordering::Relaxed), MS);
+        bench.shared.lead_min.store(i64::MAX, Ordering::Relaxed);
+        // A 10 ms stall: the pass comes 11 ms (528 frames) after the last,
+        // which wrote a lead ahead.
+        bench.now += 10 * MS;
+        bench.run(1, None);
+        assert_eq!(bench.shared.line_state.load(Ordering::Relaxed), 2);
+        assert_eq!(bench.shared.input_behind.load(Ordering::Relaxed), 1);
+        let deficit = bench.shared.input_deficit_most.load(Ordering::Relaxed) as i64;
+        assert!(
+            (528 - lead - 1..=528 - lead + 1).contains(&deficit),
+            "{deficit}"
+        );
+        // Not in the least lead: that pass was not ahead.
+        assert_eq!(bench.shared.lead_min.load(Ordering::Relaxed), i64::MAX);
+        assert_eq!(
+            bench.shared.pass_gap_most_ns.load(Ordering::Relaxed),
+            11 * MS
+        );
+        assert_eq!(bench.shared.pass_gap_ns.swap(0, Ordering::Relaxed), 11 * MS);
+        // Back to a pass a millisecond: ahead again, nothing more counted.
+        bench.run(100, None);
+        assert_eq!(bench.shared.input_behind.load(Ordering::Relaxed), 1);
+        assert_eq!(bench.shared.pass_gap_ns.load(Ordering::Relaxed), MS);
+        assert!(bench.shared.lead_min.load(Ordering::Relaxed) > 0);
+    }
+
+    #[test]
+    fn a_sleep_of_the_machine_is_no_pass_gap_and_settling_is_no_fall_behind() {
+        let mut bench = Bench::new(Clock::Fixed(model(0.0)), 0, 0);
+        bench.settle(None);
+        bench.run(10, None);
+        bench.engine.sleep_for_test(5_000 * MS);
+        bench.now += 5_000 * MS;
+        bench.run(1, None);
+        assert_eq!(bench.shared.pass_gap_most_ns.load(Ordering::Relaxed), MS);
+        // The sleep unlocked the line: locked again, it begins a lead
+        // ahead, which is not falling behind.
+        bench.settle(None);
+        bench.run(10, None);
+        assert_eq!(bench.shared.input_behind.load(Ordering::Relaxed), 0);
+        assert_eq!(bench.shared.input_deficit_most.load(Ordering::Relaxed), 0);
     }
 
     #[test]

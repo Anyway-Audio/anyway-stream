@@ -473,7 +473,22 @@ pub struct BridgeState {
     /// ([`Bridge::events`](crate::Bridge::events)): the oldest go first.
     pub events_dropped: u64,
     /// The least input lead, in frames, since the state was last taken.
+    /// Only passes still ahead of the card are in it: see
+    /// [`input_behind`](BridgeState::input_behind) for the others.
     pub lead_frames: Option<i64>,
+    /// Passes of the card's thread that found the card had read its inputs
+    /// past what was written (a stall of the thread, or the card's frame
+    /// running ahead of its line), since the start. Each begins writing
+    /// again a lead ahead.
+    pub input_behind: u64,
+    /// The largest of those deficits, in frames (the card's frame less the
+    /// next frame to write), since the start.
+    pub input_deficit_most: u64,
+    /// The longest time between two passes of the card's thread since the
+    /// state was last taken, in nanoseconds; none before two passes.
+    pub pass_gap_ns: Option<i64>,
+    /// The same since the start.
+    pub pass_gap_most_ns: Option<i64>,
     /// Each feed.
     pub feeds: Vec<(FeedId, FeedState)>,
     /// Each send.
@@ -525,6 +540,10 @@ impl Default for BridgeState {
             card_trouble: None,
             events_dropped: 0,
             lead_frames: None,
+            input_behind: 0,
+            input_deficit_most: 0,
+            pass_gap_ns: None,
+            pass_gap_most_ns: None,
             feeds: Vec::new(),
             sends: Vec::new(),
             waiting_for_card: false,

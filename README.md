@@ -1661,8 +1661,19 @@ What does not exist yet:
   changes nothing for that sender. That is not proven until a real
   Windows machine sends on a real network. Arrival times are read by
   the program, not stamped by the system.
-- No sound card. An ASIO driver (for programs that use ASIO), then a
-  kernel driver (a card every program sees), are planned and not started.
+- A sound card in alpha: the kernel driver in `windows-driver/`
+  (test-signed, not signed for release) and `anyway card`, which owns it
+  from an elevated prompt. An ASIO driver is planned and not started.
+- Receivers of a stream sent from the Windows card need a link offset of
+  at least 20 ms (`--link-offset-ms 20`, or the same on the receiving
+  device), for now: the card stamps each packet with the time its audio
+  was taken, its output lag plus the engine's margin (576 frames, 12 ms
+  at 48 kHz) before the packet leaves, and the default of 10 ms has every
+  packet arrive too late, so the stream is connected and silent.
+- `anyway card --receive` on Windows is known to drop runs of input
+  frames while following PTP. Not yet explained; the status line counts
+  the passes that fell behind the card ("fell behind") and the longest
+  gap between passes ("pass gap") to find it.
 
 ## Measured
 
