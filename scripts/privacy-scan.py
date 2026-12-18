@@ -238,10 +238,6 @@ def packaged_files(root, tracked):
     for manifest in tracked:
         if os.path.basename(manifest) != "Cargo.toml":
             continue
-        # legacy/ shims pin the new crates exactly; no required job may
-        # package them. Their tracked files are scanned like any other.
-        if manifest.startswith("legacy/"):
-            continue
         try:
             with open(os.path.join(root, manifest), "rb") as f:
                 data = tomllib.load(f)
