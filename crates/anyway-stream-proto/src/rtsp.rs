@@ -42,7 +42,11 @@ pub fn describe_request(url: &str, sequence: u32) -> String {
 }
 
 /// An RTSP response.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Its `Debug` output shows a UTF-8 body as text, with the keys of any
+/// `a=crypto` line (RFC 4568 `inline:` key and salt) left out, and any
+/// other body as its length only.
+#[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Response {
     /// 200 for success.
@@ -53,6 +57,34 @@ pub struct Response {
     pub headers: Vec<(String, String)>,
     /// The message body.
     pub body: Vec<u8>,
+}
+
+impl fmt::Debug for Response {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        /// The body as `Debug` shows it.
+        enum Body {
+            Text(String),
+            Bytes(usize),
+        }
+        impl fmt::Debug for Body {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                match self {
+                    Body::Text(text) => fmt::Debug::fmt(text, f),
+                    Body::Bytes(n) => write!(f, "<{n} bytes>"),
+                }
+            }
+        }
+        let body = match core::str::from_utf8(&self.body) {
+            Ok(text) => Body::Text(crate::sdp::text_without_inline_keys(text)),
+            Err(_) => Body::Bytes(self.body.len()),
+        };
+        f.debug_struct("Response")
+            .field("status", &self.status)
+            .field("reason", &self.reason)
+            .field("headers", &self.headers)
+            .field("body", &body)
+            .finish()
+    }
 }
 
 impl Response {
@@ -119,6 +151,30 @@ impl Response {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn debug_output_leaves_out_inline_keys() {
+        let key = "d0RmdmcmVCspeEc3QGZiNWpVLFJhQX1cfHAwJSoj";
+        let body = format!(
+            "v=0\r\no=- 9 1 IN IP4 192.0.2.1\r\ns=x\r\nt=0 0\r\n\
+             m=audio 5004 RTP/SAVP 97\r\n\
+             a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:{key}\r\n"
+        );
+        let text = format!(
+            "RTSP/1.0 200 OK\r\nCSeq: 1\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let (response, _) = super::Response::parse(text.as_bytes()).unwrap().unwrap();
+        assert_eq!(response.body, body.as_bytes());
+        for shown in [format!("{response:?}"), format!("{response:#?}")] {
+            assert!(!shown.contains(key), "{shown}");
+            assert!(shown.contains("inline:<redacted>"), "{shown}");
+        }
+        // A body that is not text is shown by its length only.
+        let mut binary = response.clone();
+        binary.body = vec![0xff, 0xfe, 0x00];
+        assert!(format!("{binary:?}").contains("body: <3 bytes>"));
+    }
+
     use super::*;
 
     #[test]
