@@ -29,7 +29,10 @@ use anyway_card_bridge::{
     BridgeConfig, BridgeError, Capacity, CardClock, ClockPolicy, Event, FeedSpec, RateMismatch,
     SendId, SendSpec, Told,
 };
-use system::{busy_words, process_name, HostBridge, INPUT_LEAD, NOT_INSTALLED, THIS_MACHINE};
+use system::{
+    after_run, busy_words, process_name, HostBridge, INPUT_LEAD, NAMES_SHOWN, NOT_INSTALLED,
+    THIS_MACHINE,
+};
 
 /// What `anyway card` does differently on each system that has the card.
 #[cfg(target_os = "macos")]
@@ -66,6 +69,12 @@ mod system {
         let name = text.trim().rsplit('/').next()?.to_string();
         (!name.is_empty()).then_some(name)
     }
+
+    /// The card shows channel names (Core Audio's per-channel names).
+    pub const NAMES_SHOWN: bool = true;
+
+    /// Nothing more to tell after a run.
+    pub fn after_run() {}
 }
 
 /// What `anyway card` does differently on each system that has the card.
@@ -116,6 +125,32 @@ mod system {
         };
         (!name.is_empty()).then(|| name.to_string())
     }
+
+    /// The card's driver takes no channel names.
+    pub const NAMES_SHOWN: bool = false;
+
+    /// What the card's clock and output ring did in the run, for whoever
+    /// sizes the card's delays or looks into its clock.
+    pub fn after_run() {
+        eprintln!("{}", stats_line(&anyway_card_bridge::win_card_stats()));
+    }
+
+    /// [`after_run`]'s words.
+    pub fn stats_line(stats: &anyway_card_bridge::WinCardStats) -> String {
+        let margin = match stats.least_output_margin {
+            Some(frames) => format!("{frames} frames"),
+            None => "no full read".into(),
+        };
+        format!(
+            "Card clock: local - counter {} ns at the start, {} ns at the end ({} to {} ns), \
+             {} jumps; output read at least {margin} ahead of the driver's writes.",
+            stats.offset_first_ns,
+            stats.offset_last_ns,
+            stats.offset_least_ns,
+            stats.offset_most_ns,
+            stats.clock_jumps
+        )
+    }
 }
 
 /// What the command was given.
@@ -149,6 +184,13 @@ fn ptp_unless_free_run(error: Option<&str>, free_run: bool) -> Result<Option<Str
         ))),
         Some(error) => Err(error.to_string()),
     }
+}
+
+/// Whether the mapping names any channel itself (not only the names made
+/// from the streams').
+fn names_given(mapping: &Mapping) -> bool {
+    mapping.receives.iter().any(|r| r.names.is_some())
+        || mapping.sends.iter().any(|s| s.names.is_some())
 }
 
 /// What to say when `--link-offset-ms` asks for less than the card's
@@ -280,6 +322,8 @@ pub fn run(
         .and_then(|()| owned.set_names(&mapping.input_names(), &mapping.output_names()))
     {
         eprintln!("Channel names not set: {}", bridge_words(error));
+    } else if !NAMES_SHOWN && names_given(&mapping) {
+        eprintln!("Channel names are not shown: the Anyway Card for Windows takes none.");
     }
 
     // The clock (see `clocking`).
@@ -349,6 +393,7 @@ pub fn run(
     match (bridge.stop(), result) {
         (Ok(()), Started::Ran(result)) => {
             eprintln!("Stopped: sends withdrawn, streams left, card released.");
+            after_run();
             result
         }
         (Ok(()), Started::Refused(error)) => Err(error.into()),
@@ -643,6 +688,56 @@ mod tests {
             None
         );
         assert_eq!(tasklist_name(""), None);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn the_cards_run_is_told_in_one_line() {
+        let line = super::system::stats_line(&anyway_card_bridge::WinCardStats {
+            clock_jumps: 0,
+            offset_first_ns: -20_012_300,
+            offset_last_ns: -20_012_250,
+            offset_least_ns: -20_012_400,
+            offset_most_ns: -20_012_200,
+            least_output_margin: Some(312),
+        });
+        assert_eq!(
+            line,
+            "Card clock: local - counter -20012300 ns at the start, -20012250 ns at the end \
+             (-20012400 to -20012200 ns), 0 jumps; output read at least 312 frames ahead of the \
+             driver's writes."
+        );
+        let none = super::system::stats_line(&anyway_card_bridge::WinCardStats::default());
+        assert!(none.contains("no full read"), "{none}");
+    }
+
+    #[test]
+    fn names_given_are_told_apart_from_names_made() {
+        let args = CardArgs {
+            file: None,
+            receives: Vec::new(),
+            sends: vec!["Out@1-2".into()],
+            inputs: None,
+            outputs: None,
+            free_run: false,
+            stream_clock: false,
+            hold_delay: false,
+            link_offset_ms: None,
+            seconds: None,
+            card_headroom: false,
+            rate_mismatch: None,
+        };
+        let made = checked_mapping(None, &args).unwrap();
+        assert!(!names_given(&made));
+        let named = checked_mapping(
+            Some("[[send]]\nname = \"Out\"\nchannels = \"1-2\"\nnames = [\"L\", \"R\"]\n"),
+            &CardArgs {
+                sends: Vec::new(),
+                ..args
+            },
+        )
+        .unwrap();
+        assert!(names_given(&named));
     }
     #[test]
     fn a_reopened_send_is_counted_from_zero_on_the_status_line() {
