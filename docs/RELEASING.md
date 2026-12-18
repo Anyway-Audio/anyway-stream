@@ -322,13 +322,26 @@ https://blog.rust-lang.org/2025/07/11/crates-io-development-update-2025-07/.
 
 What fits and what does not:
 
-- The feature is available, for GitHub Actions and GitLab CI. A crate must
-  already be on crates.io (the first publish needs a token); all eight were
-  on 2026-12-16 (`cargo owner --list` was not read: TO CONFIRM 1).
+- The feature is available, for GitHub Actions and GitLab CI. Whether a
+  trusted publisher can be set up for a crate that has **never been
+  published**: the RFC (3691) says "A Trusted Publisher Configuration can
+  only be created after an initial manual publishing of a crate", and lists
+  creating one in a pending state, before the first publish, only as a
+  future possibility. The crates.io page itself could not be read when this
+  was written, so whether crates.io has added pending publishers since is
+  **UNVERIFIED**; the owner looks at "Settings, Trusted Publishing" of
+  crates.io before the first publish. Until then, the first publish of a
+  new crate name needs a token ("First publish of the `anyway-*` names").
+- None of the eight `anyway-*` names is on crates.io yet (the plan, not a
+  fact read from the registry: UNVERIFIED until the owner has published).
+  The eight old names (`paradiso`, `paradiso-proto`, `paradiso-dns`, ...)
+  were published on 2026-12-16 (`cargo owner --list` was not read: TO
+  CONFIRM 1); a trusted publisher set up for an old name does not carry to
+  a new one.
 - It is configured per crate, not per workspace. For each of the eight
-  crates, crates.io "Settings, Trusted Publishing, Add, GitHub": repository
-  owner `TheChaseFiore`, repository name `anyway-stream`, workflow filename
-  `publish.yml`, environment `release`.
+  crates, once the crate exists: crates.io "Settings, Trusted Publishing,
+  Add, GitHub": repository owner `Anyway-Audio`, repository name
+  `anyway-stream`, workflow filename `publish.yml`, environment `release`.
 - Two jobs. `check` has no environment and no id-token: it runs
   `scripts/check-publish-list.sh` and `cargo package --list` for each crate.
   `publish` needs `check`, runs only for `dry_run` false and the input
@@ -393,8 +406,45 @@ workflow names it, so the environment comes before the crates.io publishers.
    To verify tags locally (`git tag -v`), an allowed-signers file holding
    `<that email> <contents of paradiso_signing.pub>` and
    `git config gpg.ssh.allowedSignersFile <that file>`.
-5. crates.io, only after step 1: add the trusted publisher to each of the
-   eight crates, as in "Publishing from CI".
+5. crates.io, after the first publish of each name (next section) and after
+   step 1: add the trusted publisher to each of the eight crates, as in
+   "Publishing from CI" (owner `Anyway-Audio`).
+
+## First publish of the `anyway-*` names (B4)
+
+Irreversible: a published version of a crate name can be yanked but never
+removed, and the name is then taken. The crates are new names, so trusted
+publishing cannot do it (see "Publishing from CI"; UNVERIFIED if crates.io
+has changed that). The owner publishes them from their own machine with
+their own crates.io token:
+
+1. The crates.io account that publishes has a verified email and is the one
+   the crates are to belong to. Whether a GitHub organisation team
+   (`github:Anyway-Audio:<team>`) is added as co-owner afterwards, so that
+   the organisation holds the names, is the owner's call (`cargo owner
+   --add`): UNVERIFIED here.
+2. The owner makes a token in crates.io "Account Settings, API Tokens"
+   limited to "publish-new" (and "publish-update" for later versions) and,
+   if the page offers it, to the crate names `anyway-*`. The token is the
+   owner's alone: **the implementer, the project manager and any agent
+   never touch or read it**, and it is never pasted into a terminal log,
+   a chat, an issue or a file. It goes in through `cargo login` (it
+   prompts) or the `CARGO_REGISTRY_TOKEN` variable of the owner's own
+   shell. Afterwards the owner revokes it.
+3. Everything in "Before publishing" is done first (the privacy scan, the
+   dry runs that can run, the pins).
+4. In dependency order, one at a time, from the owner's checkout of
+   `main` at the release commit: `anyway-dns`, `anyway-stream-proto`,
+   `anyway-stream`, `anyway-stream-audio`, `anyway-card-layout`,
+   `anyway-card`, `anyway-card-bridge`, `anyway-cli`. Each is
+   `cargo publish -p NAME` (`--manifest-path macos-driver/card/Cargo.toml`
+   for the crates of `macos-driver/`). `cargo publish` waits for each to
+   reach the index. A dependent cannot be dry-run before its dependency is
+   on crates.io, so those dry runs happen in this sequence.
+5. Then each crate's trusted publisher is added (step 5 above), the token
+   is revoked, and later releases go through `publish.yml`.
+6. The old crates' last release (re-exporting the new ones) is a separate
+   step and is not in this list.
 
 ## TO CONFIRM
 

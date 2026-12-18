@@ -77,8 +77,10 @@ a tester who has not updated the other end.
   (was `/paradiso-card`, 1). **The device UID `ParadisoCard_UID` is kept** for
   one release so that default devices, aggregates and per-app choices survive.
   `install.sh` removes an installed `Paradiso.driver` (otherwise Core Audio
-  shows two cards) and `uninstall.sh` removes both; a program of this release
-  meeting layout 1 says to reinstall the card. The install script's test-seam
+  shows two cards) and `uninstall.sh` removes both; a program of the first
+  generation looks for `/paradiso-card`, so it reports the card as not
+  installed (installing the matching `anyway` fixes it); layout 2 guards
+  against a mismatched region. The install script's test-seam
   variables are `ANYWAY_CARD_TEST_*`.
 - **Windows Anyway Card** (stage 1, never installed anywhere): hardware ID
   `Root\AnywayCard`, service and driver file `AnywayCard`, endpoint circuits

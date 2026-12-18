@@ -23,7 +23,7 @@
 
 #![cfg(target_os = "linux")]
 
-#[path = "../../../testsupport/env_alias.rs"]
+#[path = "../src/env_alias.rs"]
 mod env_alias;
 
 use anyway_stream::playout::Playout;

@@ -4,7 +4,7 @@
 //! The sessions that receive and send a stream, through real sockets: on
 //! the loopback interface, or on the one `ANYWAY_STREAM_TEST_INTERFACE` names.
 
-#[path = "../../../testsupport/env_alias.rs"]
+#[path = "../src/env_alias.rs"]
 mod env_alias;
 
 use std::net::Ipv4Addr;

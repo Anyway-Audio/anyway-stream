@@ -47,7 +47,7 @@
 //! `ANYWAY_STREAM_TEST_INTERFACE` names, as the library's own socket tests take
 //! it; else loopback.
 
-#[path = "../../../testsupport/env_alias.rs"]
+#[path = "../src/env_alias.rs"]
 mod env_alias;
 
 use std::alloc::{GlobalAlloc, Layout, System};

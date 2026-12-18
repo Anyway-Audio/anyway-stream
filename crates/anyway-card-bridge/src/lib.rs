@@ -182,5 +182,4 @@ pub struct Span {
 }
 
 #[cfg(test)]
-#[path = "../../../testsupport/env_alias.rs"]
 mod env_alias;

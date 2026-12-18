@@ -27,7 +27,7 @@
 //! `/proc/self/task` and runs on Linux only; elsewhere the test says it
 //! was skipped.
 
-#[path = "../../../testsupport/env_alias.rs"]
+#[path = "../src/env_alias.rs"]
 mod env_alias;
 
 use std::net::Ipv4Addr;

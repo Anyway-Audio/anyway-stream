@@ -32,7 +32,7 @@
 //! command in `ANYWAY_STREAM_MDNS_LOOKUP`, given the name as its argument; it
 //! must print an IPv4 address.
 
-#[path = "../../../testsupport/env_alias.rs"]
+#[path = "support/env_alias.rs"]
 mod env_alias;
 
 use std::net::{Ipv4Addr, UdpSocket};

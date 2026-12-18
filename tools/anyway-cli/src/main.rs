@@ -321,7 +321,7 @@ enum Command {
         /// packets. F32 is Anyway Stream's 32-bit float (`x.anyway-F32`),
         /// Anyway Stream to Anyway Stream only; other makers' gear will refuse it.
         /// Each has its own payload type unless --payload-type is given
-        #[arg(long, default_value = "L24", value_parser = ["L16", "L24", "L20", "AM824", "F32", "l16", "l24", "l20", "am824", "f32", "x.anyway-F32"])]
+        #[arg(long, default_value = "L24", value_parser = ["L16", "L24", "L20", "AM824", "F32", "l16", "l24", "l20", "am824", "f32", "x.anyway-F32", "x.paradiso-F32"])]
         encoding: String,
         /// RTP payload type, 96 to 127 (default: 97 for L16 and L24, 120
         /// for L20, 121 for AM824, 122 for F32)
@@ -494,22 +494,56 @@ fn interface_line(name: &str, address: Ipv4Addr, kind: net::LinkKind) -> String 
 
 /// `anyway NAME ARGS...`: runs `anyway-NAME ARGS...` from PATH, with this
 /// process's standard streams, and exits with its status. A part has its own
-/// options; none of this command's are passed on.
+/// options; none of this command's are passed on, so options given before
+/// the part's name are refused rather than dropped.
 fn run_part(args: &[OsString]) -> Result<()> {
     let name = args[0].to_string_lossy();
     let program = format!("anyway-{name}");
+    let given = std::env::args_os().count();
+    if given > args.len() + 1 {
+        return Err(format!(
+            "options before `{name}` are not passed to `{program}`: put them after `{name}`, \
+             where the part reads them"
+        )
+        .into());
+    }
     match std::process::Command::new(&program)
         .args(&args[1..])
         .status()
     {
         Ok(status) => std::process::exit(status.code().unwrap_or(1)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(format!(
-            "`{name}` is not a command of this program, and no `{program}` is installed \
-             (Anyway Route is `anyway-route`, Anyway Control is `anyway-control`)"
-        )
-        .into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let near = <Cli as clap::CommandFactory>::command()
+                .get_subcommands()
+                .map(|c| c.get_name().to_string())
+                .find(|c| edit_distance(c, &name) <= 2);
+            let hint = near
+                .map(|c| format!("; did you mean `{c}`?"))
+                .unwrap_or_default();
+            Err(format!(
+                "`{name}` is not a command of this program, and no `{program}` is installed \
+                 (Anyway Route is `anyway-route`, Anyway Control is `anyway-control`){hint}"
+            )
+            .into())
+        }
         Err(error) => Err(format!("could not run `{program}`: {error}").into()),
     }
+}
+
+/// Levenshtein distance between two short words.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut prev = row[0];
+        row[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let cur = row[j + 1];
+            row[j + 1] = (prev + usize::from(ca != *cb)).min(row[j] + 1).min(cur + 1);
+            prev = cur;
+        }
+    }
+    row[b.len()]
 }
 
 fn run(cli: Cli) -> Result<()> {
@@ -5040,7 +5074,16 @@ mod tests {
         assert!(refused.contains("1536 bytes"), "{refused}");
         // A card or an input: float up to 7 channels at 48 kHz in 1 ms.
         assert!(send_format(48_000, "F32", 1000, 7).is_ok());
-        for name in ["L20", "F32", "l20", "f32", "x.anyway-F32", "AM824", "am824"] {
+        for name in [
+            "L20",
+            "F32",
+            "l20",
+            "f32",
+            "x.anyway-F32",
+            "x.paradiso-F32",
+            "AM824",
+            "am824",
+        ] {
             let cli = Cli::try_parse_from(["anyway", "send", "--encoding", name]).unwrap();
             let Command::Send { encoding, .. } = cli.command else {
                 panic!("not send");
@@ -5691,5 +5734,12 @@ mod tests {
             Cli::try_parse_from(["anyway", "devices"]).unwrap().command,
             Command::Part(_)
         ));
+    }
+
+    #[test]
+    fn a_mistyped_command_is_found_by_edit_distance() {
+        assert_eq!(edit_distance("recieve", "receive"), 2);
+        assert_eq!(edit_distance("route", "route"), 0);
+        assert!(edit_distance("route", "receive") > 2);
     }
 }

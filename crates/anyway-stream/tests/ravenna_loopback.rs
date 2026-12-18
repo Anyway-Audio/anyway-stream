@@ -14,7 +14,7 @@
 //! loopback interface only, on 239.255.83.40 and port 47340 instead of
 //! multicast DNS's own, with a multicast time to live of 0.
 
-#[path = "../../../testsupport/env_alias.rs"]
+#[path = "../src/env_alias.rs"]
 mod env_alias;
 
 use std::io::{Read, Write};

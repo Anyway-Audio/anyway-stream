@@ -27,7 +27,7 @@
 //! (on Linux the local clock's origin is per process), so the two can be
 //! compared at one instant.
 
-#[path = "../../../testsupport/env_alias.rs"]
+#[path = "../src/env_alias.rs"]
 mod env_alias;
 
 use std::io::{BufRead, BufReader};

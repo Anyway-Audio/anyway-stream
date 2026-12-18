@@ -921,6 +921,11 @@ fi
 if [ -e "$LEGACY" ]; then
     echo "The first-generation driver $LEGACY (before the rename to Anyway Card) is installed. It is removed once the new driver is in place, so that Core Audio does not show two sound cards; it is not saved. Programs that chose the card by its device identifier keep working (the identifier is kept for one release); a bridge or card tool of the first generation can no longer attach."
 fi
+LEGACY_SAVED="$PLUGINS/Paradiso.driver.previous"
+LEGACY_PUTBACK="$PLUGINS/Paradiso.driver.put-back.sh"
+if [ -e "$LEGACY_SAVED" ] || [ -e "$LEGACY_PUTBACK" ]; then
+    echo "The first generation's saved copy or put-back file is here ($LEGACY_SAVED, $LEGACY_PUTBACK) and is left in place. Do NOT run that put-back file: it would install Paradiso.driver beside Anyway.driver, two cards with the same device identifier. To remove them: sudo /bin/rm -rf $LEGACY_SAVED $LEGACY_PUTBACK"
+fi
 echo "Stop anyway card and the bench, and quit programs using the Anyway Card, before going on."
 echo "This restarts Core Audio: all sound on this Mac stops for a moment."
 echo "Going on in $PAUSE s; Ctrl-C now stops this with nothing changed."

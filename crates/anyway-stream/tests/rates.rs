@@ -6,7 +6,7 @@
 //! one `ANYWAY_STREAM_TEST_INTERFACE` names): what a sender sends is received
 //! bit for bit, and what is refused is refused with a reason.
 
-#[path = "../../../testsupport/env_alias.rs"]
+#[path = "../src/env_alias.rs"]
 mod env_alias;
 
 use std::net::Ipv4Addr;

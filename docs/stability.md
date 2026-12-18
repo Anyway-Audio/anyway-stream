@@ -55,6 +55,15 @@ Not covered at any stage:
 - The features `test-hooks` and `test-support`.
 - The text the command prints. It may change in any release.
 
+`anyway-stream-proto` and `anyway-dns` continue `paradiso-proto` and
+`paradiso-dns`: the frozen API carries over, and the rename changed only
+the crate names and the values the CHANGELOG lists under "Changed". While
+the new names have no release on crates.io, the semver job compares each
+against the old crate renamed (`scripts/semver-report.sh`); that check
+blocks for `anyway-dns` and only reports for `anyway-stream-proto`, whose
+check can show false breaks from renamed siblings. The by-hand rustdoc JSON
+comparison of design 3.2 step 2 is still to do before the first release.
+
 Both frozen crates carry `#![deny(missing_docs)]`, and the CHANGELOG
 records that 20 of their public types are `#[non_exhaustive]`, so that
 variants and fields can be added without a break. A new variant or field is an addition, not a break.

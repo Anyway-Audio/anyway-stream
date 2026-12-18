@@ -19,7 +19,7 @@
 //! The "PTP" clock here is this machine's own clock, as the sender's is:
 //! what is tested is the arithmetic on it, not PTP.
 
-#[path = "../../../testsupport/env_alias.rs"]
+#[path = "../src/env_alias.rs"]
 mod env_alias;
 
 use std::io::{self, Read, Write};

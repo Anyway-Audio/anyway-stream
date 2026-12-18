@@ -536,6 +536,8 @@ jobs:
         run: scripts/check-cla.sh --self-test
       - name: Every packaged crate holds LICENSE and README.md
         run: scripts/check-packages.sh
+      - name: The env_alias copies are identical and inside their crates
+        run: scripts/check-env-alias-copies.sh
       - name: Every deprecation names its replacement
         run: scripts/check-deprecations.sh
 

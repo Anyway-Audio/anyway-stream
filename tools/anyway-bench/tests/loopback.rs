@@ -25,7 +25,7 @@
 //! multicast time to live of 0 (skipped where loopback has no second
 //! address). Nothing leaves the machine.
 
-#[path = "../../../testsupport/env_alias.rs"]
+#[path = "support/env_alias.rs"]
 mod env_alias;
 
 use std::net::{Ipv4Addr, SocketAddrV4};

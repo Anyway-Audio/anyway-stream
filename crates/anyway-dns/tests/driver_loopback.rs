@@ -19,7 +19,7 @@
 //! time to live of 0 (looped back to this machine's sockets, never
 //! transmitted) and unicast to loopback addresses only.
 
-#[path = "../../../testsupport/env_alias.rs"]
+#[path = "support/env_alias.rs"]
 mod env_alias;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};

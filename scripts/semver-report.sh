@@ -80,6 +80,7 @@ declare -A old_name=(
 baseline_dirs=()
 trap 'rm -rf "${baseline_dirs[@]}"' EXIT
 via_map=" "
+map_blocks=" anyway-dns "
 
 # Whether crate $1 has a release on crates.io.
 on_crates_io() {
@@ -119,7 +120,10 @@ tree_version() {
 # $2 (empty if unknown), blocks. Prints nothing; returns 0 for yes.
 blocks() {
   case $frozen in *" $1 "*) ;; *) return 1 ;; esac
-  case $via_map in *" $1 "*) return 1 ;; esac
+  # A check against the renamed old crate reports and does not block, except
+  # for a crate with no renamed sibling (anyway-dns depends on none, so the
+  # sibling false positives that made the others non-blocking cannot occur).
+  case $via_map in *" $1 "*) case $map_blocks in *" $1 "*) ;; *) return 1 ;; esac ;; esac
   local mine
   mine=$(tree_version "$1") || mine=""
   is_alpha "$mine" && return 1
