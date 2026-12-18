@@ -325,6 +325,7 @@ fn a_stream_lands_on_the_cards_inputs_bit_for_bit(rate: u32, lead_ms: u32, group
     // Said with a frame that differs: whether the feed lost packets, or
     // stored some after the card had taken their frames.
     let feed = bridge.state().feeds;
+    eprintln!("DIAG {rate} {feed:?}");
     sending.store(false, Ordering::Relaxed);
     sender.join().unwrap();
     assert_eq!(bridge.stop(), Ok(()));

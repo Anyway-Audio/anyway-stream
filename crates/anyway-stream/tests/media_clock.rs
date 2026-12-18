@@ -265,6 +265,7 @@ fn played(session: &ReceiveSession) -> i32 {
     let mut reader = session.reader();
     let head = reader.head().expect("audio arrived");
     let ahead = head.wrapping_sub(now) as i32;
+    eprintln!("DIAG {:?} ahead {ahead}", std::thread::current().name());
     let window = RATE as usize / 10;
     let from = now.wrapping_sub(480 + window as u32);
     let mut audio = vec![0f32; window * CHANNELS];
