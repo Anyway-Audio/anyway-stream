@@ -1,0 +1,8 @@
+v=0
+o=- 5 77 IN IP4 19Pair
+t=0 0
+a=group:DUP primary secondary
+m=audio 5004 RTP/AVP 97
+c=IN IP4 239.69.1.1/#2
+a=rtpmap:97 L24/48000/2
+a=mediaclk:ry

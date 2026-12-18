@@ -1,0 +1,10 @@
+v=0
+oN IP3 192.0.2.=keywds:Dante
+m=audio 5004 RTP/AVP 97
+i=ante	
+m=audio 5004 RTP/AVP 97
+i=2 chLeft, Right
+a=re
+m=audio 5004 RTP/AVP 48
+i=2 ceywds:Dante
+m

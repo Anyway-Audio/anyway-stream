@@ -1,0 +1,13 @@
+v=0
+o=- 77 5 IN IP4 192.0.2.50
+s=Pair
+t=0 0
+a=group:DUP pr
+a=rtpmap:97 L24/480
+a=pitme:1
+a=medi3ec=1t000
+rusao=ce5id:primary
+m=audio 5006 RTP/AVP 97
+c=IN IP4 239.69.2.2/3
+a=rtpm31
+a=rtpmap:97  L24/48

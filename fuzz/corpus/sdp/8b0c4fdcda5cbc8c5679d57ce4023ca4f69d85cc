@@ -1,0 +1,12 @@
+v=0
+o=- 77 5 #map	primary secondary
+m=audio 8295 R+P/AVP 97
+c=IN IP4 239.69.1.1/io 5006 VP 97
+c=IN IP4 239.69.2.1/31
+a=rtpmap:97 L12/48000/2
+a=pitme:1
+a=meprimary seconary
+m=audio 8295 R+P/AVP 97
+c=IN IP4 239.69.1.1/io 5006 VP .2.1/31
+a=rtpmap:97 L12/48000/2
+a=:ndary

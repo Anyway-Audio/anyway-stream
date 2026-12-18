@@ -1,0 +1,9 @@
+v=0
+o=- 77 5 IN IP4 192.0.2.50
+a=gr588-20
+a=source-filter: incl IN IP4 239.1.2.3 148.51.10.3 198.51.100.9
+c=IN IP4 239.1.2.3/15
+a=source-filter: incl IN IP4 239.1.2.3 198.50.100.9 1.51.10.3 198.51.100.9
+c=IN IP4 239.1.2.3/15
+a=source-filter: incl IN IP4 239.1.2.3 198.51.100.9 192.0.2.50
+a=mi5P4 1

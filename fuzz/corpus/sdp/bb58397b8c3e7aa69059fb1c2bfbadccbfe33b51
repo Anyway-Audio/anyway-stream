@@ -1,0 +1,10 @@
+v=0
+o=- 77 5 IN IP4 192.0.2.50
+s=Par
+t=0 0
+a=group:DUP primary
+m=audio 5004 RTP/AVP 97
+c=IN IP4 118.69.1.1
+a=rtpmap:97 L24/48000/200
+a=ts-refclk:ptp=IEE8:traceable
+a=mediaclk:imivd:=0

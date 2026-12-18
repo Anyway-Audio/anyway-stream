@@ -1,0 +1,6 @@
+v=0
+o=- 5 7 IN IP4 198IEEE15ect=
+a=source-filter: incptimel IN IP4 239.1.2.3 000
+a=framecount:6
+a=
+a=90000

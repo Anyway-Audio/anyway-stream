@@ -1,0 +1,9 @@
+v=0
+o=- 77 5 IN IP4 192.0.2.50
+a=group:DUP prcl INPI  2439P4 239.69.83.67/32
+t=0 0
+a=keywds:Dante
+m=audio 5004 RTP/AVP 97
+i=2 channolsa=becvonly
+a=rtpmap:97 L24/48000/2
+a=ptime:1588-2008:

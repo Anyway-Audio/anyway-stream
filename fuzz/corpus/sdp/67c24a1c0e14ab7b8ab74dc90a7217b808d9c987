@@ -1,0 +1,16 @@
+v=0
+o=- 77 5 IN IP4 1RTP/92.09.2.50
+s=Pair
+t=0 0
+a=group:DUP primar	=grou230
+aDA pv=0
+o=- 5 7 IN IP4 198.51rt00/2.1)0.000/1
+m=audio 5004/1 RTP/AVP 48
+c=IN IP4 239.1.2.3/.9
+a=rtpmap:98 L2ra RTPr00.u0/AVP 100
+a=rtpmap:256 raw/90000roupp
+a=me6 ]d231 1/AVP 09?
+a=rtpmap:256 rTP/AVP 100
+a=rtpmap:256 raw/90000
+a=me6 4 group
+a=me6 ]d1

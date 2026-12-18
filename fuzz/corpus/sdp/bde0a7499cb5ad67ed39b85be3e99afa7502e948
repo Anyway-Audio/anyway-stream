@@ -1,0 +1,5 @@
+v=0
+o=- 77 9 INa=group:DUP pr secondary
+m=audio 5004 RTP/AVP 92
+a=rtpmap:973 IP4 239.69.1.1/32
+a=rtpmap:7333330 0sal

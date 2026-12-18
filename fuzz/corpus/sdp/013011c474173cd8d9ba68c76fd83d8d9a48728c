@@ -1,0 +1,5 @@
+v=0
+o=- 7 7 5NI IP4 192.0.2
+m=audio 506 RTP/AVP 97c=IN IP4 239.69
+a=rtpmap:97 L241/32
+a=rt==0

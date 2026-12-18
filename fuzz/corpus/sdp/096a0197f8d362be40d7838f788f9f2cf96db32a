@@ -1,0 +1,8 @@
+v=0
+o=- 77 1 IN IP4 192.sir
+t=0 0
+a=group:DUP primary se
+m=audio 5003 RTP/AVP 97
+cI4N =IPI
+a=rtpmap:97 L24/t8000/2
+aaclk:direct=10

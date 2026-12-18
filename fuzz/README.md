@@ -50,3 +50,18 @@ and `tests/hostile.rs`, the RTSP responses of `rtsp.rs`'s tests, and the
 DNS-SD answer and EDNS query of `wire.rs`'s tests. Binary seeds are
 written by the crates' own writers. No capture of a real network is
 used. To make them again: `cargo +nightly run --example make_seeds -- corpus`.
+
+### Grown corpora
+
+Besides those hand-written seeds, `corpus/<target>/` holds the corpora the
+2026-12-17 campaign grew (8 targets, about 8.5 CPU-hours each, no crashes),
+reduced with libFuzzer's `-merge=1` (what `cargo fuzz cmin` runs) so that
+each file adds coverage; files are named by the SHA-1 of their content.
+They are mutations of the seeds above, so they hold only the seeds' made-up
+addresses, and each was checked with `scripts/privacy-scan.sh` (a mutation
+that made a private-looking address was dropped). To stay small the `sdp`
+corpus keeps only files of at most 1 KiB (2,426 files, 0.7 MB; coverage 2,000
+edges, the full minimised corpus had 1,999). Do not commit what a run adds
+as it is: run with a scratch directory first (see Run), merge it with
+`cargo +nightly fuzz cmin <target>`, drop files over 1 KiB for `sdp`, and run
+the scan before adding any.

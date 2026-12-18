@@ -1,0 +1,8 @@
+v=0
+o=- 5 7 IN IP4 198.5t=
+a=source-filter: incl IN IP4 239.1.2.3 
+a=meddirt=
+a=source-filter
+ryct=
+a=source-filter
+aos=urce-fil0
