@@ -121,7 +121,7 @@ Older entries below use the names of their time (`paradiso`, `paradiso-proto`,
 `paradiso-dns`, `paradiso-audio`, the `paradiso` command); the names are
 listed under "Renamed" in [CHANGELOG.md](CHANGELOG.md).
 
-Since 0.1.0-beta.2 (unreleased; see [CHANGELOG.md](CHANGELOG.md)):
+Since the old crates' 0.1.0-beta.2, in 0.1.0-beta.3 (unreleased; see [CHANGELOG.md](CHANGELOG.md)):
 
 - Renamed: Paradiso is now Anyway Stream, and its sound card Anyway Card.
   Crates: `paradiso` to `anyway-stream`, `paradiso-proto` to
@@ -130,7 +130,9 @@ Since 0.1.0-beta.2 (unreleased; see [CHANGELOG.md](CHANGELOG.md)):
   `paradiso-card-layout` to `anyway-card-layout`, `paradiso-card` to
   `anyway-card`, `paradiso-cli` to `anyway-cli` (the command is now `anyway`),
   `paradiso-bench` to `anyway-bench`. The frozen API of `anyway-stream-proto`
-  and `anyway-dns` is that of `paradiso-proto` and `paradiso-dns`, unchanged.
+  and `anyway-dns` is that of `paradiso-proto` and `paradiso-dns`, with
+  additions only (see CHANGELOG.md). The `anyway-*` crates are first
+  published at 0.1.0-beta.3 (`anyway-dns`: 0.1.0-beta.2), under AGPL-3.0-or-later.
 
 - Added: a stream timed by PTP whose sender's clock is not this
   network's PTP time is detected (AES67 PICS 8.2-6), said
