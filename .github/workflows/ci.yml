@@ -551,7 +551,7 @@ jobs:
   # The job name keeps the old crate name: a required check, renamed last by
   # the owner with the ruleset.
   msrv-linux:
-    name: MSRV, Linux (1.88; paradiso-dns 1.85)
+    name: MSRV, Linux (1.88; anyway-dns 1.85)
     runs-on: ubuntu-latest
     # Pinned by digest (the tag is for people; the digest is what is pulled). To
     # update: `skopeo inspect docker://docker.io/library/fedora:<release>` (or
@@ -626,7 +626,7 @@ jobs:
   # The job name below keeps the old crate names: it is a required check, and
   # the owner renames it with the ruleset, last (design 4.2).
   semver:
-    name: Semver (blocking for paradiso-proto and paradiso-dns from beta)
+    name: Semver (blocking for anyway-stream-proto and anyway-dns from beta)
     runs-on: ubuntu-latest
     # Fedora, for the ALSA headers anyway-stream-audio's cpal builds against.
     # Pinned by digest (the tag is for people; the digest is what is pulled). To

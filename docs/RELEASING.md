@@ -40,9 +40,8 @@ Read from the repository's rulesets on 2026-12-16
 - These status checks must pass: "Linux (with the PipeWire card)", "macOS
   (with the sound card)", "Commits are signed off", "Privacy scan and
   licence notices", "Dependency audit (cargo-deny)", "MSRV, Linux (1.88;
-  paradiso-dns 1.85)" and "Semver (blocking for paradiso-proto and
-  paradiso-dns from beta)" (these two job names still carry the old crate
-  names; the owner renames them last, in the ruleset and the workflow together). The Windows job is not required. "MSRV, macOS
+  anyway-dns 1.85)" and "Semver (blocking for anyway-stream-proto and
+  anyway-dns from beta)". The Windows job is not required. "MSRV, macOS
   (1.88, with the Mac card)" runs on pushes to `main` and nightly
   (`msrv-macos.yml`), not on pull requests, so it is not required.
 - Tags matching `v*` and `*-v*` cannot be moved or deleted (see "Tags").

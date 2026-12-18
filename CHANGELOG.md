@@ -149,6 +149,11 @@ a tester who has not updated the other end.
   `scripts/semver-report.sh` takes the baseline of a crate that is not yet on
   crates.io under its new name from the old crate, renamed, and reports (does
   not block) while it does.
+- **CI (after the first release under the new names):** the two jobs are
+  renamed to "MSRV, Linux (1.88; anyway-dns 1.85)" and "Semver (blocking for
+  anyway-stream-proto and anyway-dns from beta)" (the ruleset's required
+  checks are updated with them), and the semver transition map is removed:
+  `scripts/semver-report.sh` asks crates.io for the new names directly.
 
 ### Changed (licence)
 
