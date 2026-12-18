@@ -35,18 +35,22 @@ Read them before running the command on a network that carries live audio.
   the best on the network by PTP's best master clock algorithm (IEEE
   1588-2019 9.3), and follows any better one. It announces priority1 250,
   priority2 128 and its true quality: clockClass 248 (no outside time
-  reference), clockAccuracy unknown (0xFE), offsetScaledLogVariance not
-  computed (0xFFFF). A computer's software-timestamped, free-running clock
+  reference), clockAccuracy unknown (0xFE), and offsetScaledLogVariance
+  not computed (0xFFFF) until it has followed a better clock for half a
+  minute, then its steadiness as measured against it (see the CHANGELOG,
+  "PTP, this machine's steadiness"). A computer's software-timestamped, free-running clock
   is not more accurate than a device's hardware clock, so it announces
   priority1 250. The algorithm compares priority1 first: a clock at 250
   ranks behind any clock announcing 249 or less (the Dante AVIO measured
   on our bench announces 249, see "Clocks with Dante gear" below; a
   GPS-locked grandmaster left at the default 128), and leads any clock
   announcing 251 to 255 (a clock of last resort, at 255, included). At
-  250, the quality decides, then priority2, then the identity: among
-  computers running Anyway, which state the same quality, the lower
-  identity. A device
-  announcing 250 or more is led by a computer. All of this is simulated
+  250, the quality decides, then priority2, then the identity: a device
+  at 250 with a better class, accuracy, variance or priority2 leads, one
+  stating no better quality (variance 0xFFFF against a computer's
+  measured one) follows; among computers running Anyway, the steadier as
+  measured against a better clock, then the lower identity. A device
+  announcing 251 or more is led by a computer. All of this is simulated
   in the library's tests; only the AVIO has been measured, and no
   computer has served beside it on the bench yet. Pass `--no-serve` to
   only follow. `--grandmaster` instead serves at `--priority1` (default
@@ -114,7 +118,7 @@ such a unit: do so only on purpose.
 |---|---|---|
 | `--interface <ADDR>` | the first interface with an IPv4 address; the command says which | IPv4 address of the interface to use. `anyway interfaces` lists them. |
 | `--domain <N>` | 0; 127 with `--ptp-profile st2059-2` | **PTP.** PTP domain (0 to 255; 0 to 127 with `st2059-2`). Domain 0 is where AES67 devices usually are. **By default, without `--no-serve`, a wired machine serves whenever its clock is the best on the network** (priority1 250, its true quality: see above). `receive` uses the domain in the stream's description instead. |
-| `--grandmaster` | off | **PTP, serves time.** Serve as PTP grandmaster at `--priority1` when no better clock is on the network, on a wired link only, with an identity from the network card (the same each run). Without it, the command still serves whenever its clock is the best on the network, at priority1 250 (behind any clock announcing 249 or less, such as the Dante AVIO measured on our bench; simulated) with its true quality, on a wired link only. Conflicts with `--no-serve`. |
+| `--grandmaster` | off | **PTP, serves time.** Serve as PTP grandmaster at `--priority1` when no better clock is on the network, on a wired link only, with an identity from the network card (the same each run). When it takes over from a computer or clock of last resort already serving, the network's time steps to this machine's own (Dante gear included); without it, a computer carries the time it followed on. Without it, the command still serves whenever its clock is the best on the network, at priority1 250 (behind any clock announcing 249 or less, such as the Dante AVIO measured on our bench; simulated) with its true quality, on a wired link only. Conflicts with `--no-serve`. |
 | `--no-serve` | off | **PTP.** Follow PTP only; never serve time, even when no master is heard. For every command that runs PTP, `card` included. Conflicts with `--grandmaster`. |
 | `--priority1 <N>` | 250 | **PTP.** Election priority (0 to 255) when `--grandmaster` is given. Lower wins. The default is a computer's: behind a Dante unit (249) and any device left at 128. 248 or less leads a Dante unit; 127 or less leads devices at 128 whatever their quality. |
 | `--ptp-minor-version <0\|1>` | 1 | **PTP.** Minor version written in every PTP message sent. 1 is IEEE 1588-2019 (PTP 2.1). 0 is IEEE 1588-2008 (PTP 2.0), for older gear that refuses 2.1. Messages of either are accepted. For `ptp`, `receive` and `send`; `card` writes 2.0 and refuses 1. |

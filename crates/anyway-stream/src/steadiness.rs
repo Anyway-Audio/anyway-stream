@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Chase Fiore
+
 //! How steady this machine's own clock is, measured while it follows a
 //! better clock, and announced as offsetScaledLogVariance.
 //!
@@ -21,6 +24,23 @@
 //! A spacing a Sync interval longer than τ can only add variation: the
 //! estimate errs on the large side, as 7.6.3.2 allows.
 //!
+//! τ = 1 s is this library's choice. AES67 and ST 2059-2 set none, and
+//! 7.6.3.2 leaves τ to the profile so that values compare: a value another
+//! vendor's clock states is not comparable with these.
+//!
+//! What is measured is the receive path: the residuals come from Syncs as
+//! this machine stamps their arrival (in the kernel on Linux and macOS,
+//! else in the receiving thread). To that estimate, the larger of the
+//! second differences' and the mean square distance from the fit of every
+//! Sync taken while locked (outliers beyond the lock bound counted, not
+//! dropped), the stated variance adds what the receive path cannot see:
+//! this clock's own departures, which 7.6.3.1 and 7.6.3.5 count, and which
+//! are stamped in software after the send returns. The receive estimate is
+//! doubled (the outbound path from stamp to wire is taken as no quieter
+//! than the inbound path from wire to stamp, which is measured), and the
+//! mean square of half of each recent send call (the most a stamp at the
+//! call's middle can be off from the call alone) is added.
+//!
 //! The estimate is reported per 7.6.3.3: log2 of the variance in s²,
 //! scaled by 2^8 and rounded up (a conservative estimate, which 7.6.3.2
 //! allows), held within [`HYSTERESIS`] of the value last reported, and
@@ -32,8 +52,11 @@
 //! master. Measured against a peer (a clock that ranks equal to this one
 //! on everything before the variance), it is no evidence that either is
 //! the steadier, and is not reported ([`OrdinaryClock`] decides). Against a
-//! better clock (a device at priority1 249, a GPS-locked grandmaster) it is
-//! this clock's own variation to within that clock's.
+//! better clock (one ahead on priority1, clockClass or clockAccuracy: a
+//! device at priority1 249, a GPS-locked grandmaster, or a computer told
+//! to serve at a lower priority1, whose software stamps then count against
+//! this clock, which errs on the large side) it is this clock's own
+//! variation to within that clock's.
 //!
 //! How long the value stays meaningful: it is kept for the rest of the run
 //! (while following a peer, and while serving), and describes the
@@ -77,20 +100,42 @@ pub const HYSTERESIS: i32 = 1 << 7;
 /// too large to state): 0xFFFF.
 pub const NOT_COMPUTED: u16 = 0xffff;
 
-/// Time residuals of the clock followed, one per observation interval.
+/// Arrivals kept for the scatter term of the receive path: at most this many,
+/// over at most two minutes (16 Syncs a second fill it in two minutes).
+pub const MAX_OFFSETS: usize = 2048;
+
+/// Sends kept for the departure term: the last this many.
+pub const MAX_DEPARTURES: usize = 256;
+
+/// Time residuals of the clock followed: one per observation interval for
+/// the second differences, and the distance from the fit of every Sync
+/// taken while locked, those beyond the lock bound included.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Residuals {
     /// (arrival, local ns; residual, ns), oldest first.
     points: VecDeque<(i64, i64)>,
-    /// The estimate from them, made as each is kept (once a second).
+    /// (arrival, local ns; distance from the fit, ns), oldest first.
+    offsets: VecDeque<(i64, i64)>,
+    /// The estimate from them, made as each point is kept (once a second).
     variance: Option<f64>,
 }
 
 impl Residuals {
-    /// Notes the residual `y_ns` (master's time less local time) of a Sync
-    /// that arrived at local time `rx_ns`; kept if [`TAU_NS`] or more after
-    /// the last one kept.
-    pub(crate) fn add(&mut self, rx_ns: i64, y_ns: i64) {
+    /// Notes a Sync taken while locked that arrived at local time `rx_ns`
+    /// with residual `y_ns` (master's time less local time), `off_ns` from
+    /// the follower's fit. Every one counts towards the scatter term,
+    /// outliers too; its residual is kept for the second differences if
+    /// [`TAU_NS`] or more after the last one kept.
+    pub(crate) fn add(&mut self, rx_ns: i64, y_ns: i64, off_ns: i64) {
+        self.offsets.push_back((rx_ns, off_ns));
+        while self.offsets.len() > MAX_OFFSETS
+            || self
+                .offsets
+                .front()
+                .is_some_and(|&(at, _)| rx_ns.saturating_sub(at) > MAX_RESIDUALS as i64 * TAU_NS)
+        {
+            self.offsets.pop_front();
+        }
         if let Some(&(last, _)) = self.points.back() {
             if rx_ns.saturating_sub(last) < TAU_NS {
                 return;
@@ -106,11 +151,16 @@ impl Residuals {
     /// Forgets them all: a new master, or the master's time moved.
     pub(crate) fn clear(&mut self) {
         self.points.clear();
+        self.offsets.clear();
         self.variance = None;
     }
 
-    /// The PTP variance at τ = [`TAU_NS`], in s², once
-    /// [`MIN_RESIDUALS`] are held.
+    /// The receive-path variance at τ = [`TAU_NS`], in s², once
+    /// [`MIN_RESIDUALS`] are held: the larger of 7.6.3.2's estimate from
+    /// the second differences and the mean square distance from the fit of
+    /// every Sync taken (for white noise of the stamps the two agree; the
+    /// second keeps every outlier, where one residual a second would miss
+    /// most of them).
     pub(crate) fn variance_s2(&self) -> Option<f64> {
         self.variance
     }
@@ -136,8 +186,54 @@ impl Residuals {
             sum += second * second;
             count += 1;
         }
-        Some(sum / (6.0 * count as f64) * 1e-18)
+        let differences = sum / (6.0 * count as f64);
+        let scatter = self
+            .offsets
+            .iter()
+            .map(|&(_, off)| (off as f64).powi(2))
+            .sum::<f64>()
+            / self.offsets.len().max(1) as f64;
+        Some(differences.max(scatter) * 1e-18)
     }
+}
+
+/// How exactly this clock stamps what it sends: each send is stamped at
+/// the middle of the call that made it, so it can be off by up to half the
+/// call ([`crate::ordinary_clock::OrdinaryClock::sent_between`]). Kept for
+/// the last [`MAX_DEPARTURES`] sends, Delay_Reqs while following, Syncs
+/// while serving.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Departures {
+    /// (half the call, ns)², newest last.
+    squares: VecDeque<f64>,
+}
+
+impl Departures {
+    /// Notes a send that took `took_ns`.
+    pub(crate) fn sent(&mut self, took_ns: i64) {
+        self.squares
+            .push_back((took_ns.max(0) as f64 / 2.0).powi(2));
+        while self.squares.len() > MAX_DEPARTURES {
+            self.squares.pop_front();
+        }
+    }
+
+    /// The mean square of half a send, s²: a bound on the variance of the
+    /// error of a departure stamp from the call alone. `None` before any.
+    pub(crate) fn variance_s2(&self) -> Option<f64> {
+        (!self.squares.is_empty())
+            .then(|| self.squares.iter().sum::<f64>() / self.squares.len() as f64 * 1e-18)
+    }
+}
+
+/// The variance this clock states from what it measured: twice the
+/// receive path's ([`Residuals::variance_s2`]), as the path a departure
+/// takes from the stamp to the wire is not seen and is taken to be no
+/// quieter than the path an arrival takes from the wire to its stamp, plus
+/// the departure stamps' own error from the length of the send call
+/// ([`Departures::variance_s2`]).
+pub(crate) fn stated_variance(receive_s2: f64, departure_s2: Option<f64>) -> f64 {
+    2.0 * receive_s2 + departure_s2.unwrap_or(0.0)
 }
 
 /// The offsetScaledLogVariance a clock reports, with the state 7.6.3.3's
@@ -244,7 +340,7 @@ mod tests {
         for k in 0..2_000 {
             let rx = k * interval + (k * 7919 % 13) * late / 13;
             let y = offset + (rx as f64 * rate) as i64 + noise(k);
-            residuals.add(rx, y);
+            residuals.add(rx, y, noise(k));
         }
         residuals
     }
@@ -284,12 +380,43 @@ mod tests {
     fn an_estimate_needs_half_a_minute_and_forgets_on_clear() {
         let mut residuals = Residuals::default();
         for k in 0..(MIN_RESIDUALS as i64 - 1) {
-            residuals.add(k * TAU_NS, 0);
+            residuals.add(k * TAU_NS, 0, 0);
         }
         assert_eq!(residuals.variance_s2(), None);
-        residuals.add((MIN_RESIDUALS as i64) * TAU_NS, 0);
+        residuals.add((MIN_RESIDUALS as i64) * TAU_NS, 0, 0);
         assert_eq!(residuals.variance_s2(), Some(0.0));
         residuals.clear();
         assert_eq!(residuals.variance_s2(), None);
+    }
+
+    #[test]
+    fn outliers_off_the_one_a_second_grid_are_counted() {
+        // Eight Syncs a second, steady but for one in every 64 that comes
+        // 1 ms late: few of those land on a kept residual, all count.
+        let quiet = residuals(125_000_000, 0, |_| 0).variance_s2().unwrap();
+        let late = |k: i64| if k % 64 == 3 { 1_000_000 } else { 0 };
+        let variance = residuals(125_000_000, 0, late).variance_s2().unwrap();
+        // Mean square: (1 ms)² / 64 = 1.6e-8 s².
+        assert!(variance >= 1.5e-8 && quiet < 1e-15, "{variance} {quiet}");
+    }
+
+    #[test]
+    fn departures_count_half_of_each_send_call() {
+        let mut departures = Departures::default();
+        assert_eq!(departures.variance_s2(), None);
+        departures.sent(4_000);
+        departures.sent(8_000);
+        // ((2 µs)² + (4 µs)²) / 2 = 10 µs² = 1e-11 s².
+        assert!((departures.variance_s2().unwrap() - 1e-11).abs() < 1e-15);
+        for _ in 0..MAX_DEPARTURES {
+            departures.sent(2_000);
+        }
+        assert!((departures.variance_s2().unwrap() - 1e-12).abs() < 1e-16);
+    }
+
+    #[test]
+    fn the_stated_variance_doubles_the_receive_path_and_adds_the_departures() {
+        assert_eq!(stated_variance(1e-12, None), 2e-12);
+        assert!((stated_variance(1e-12, Some(1e-11)) - 1.2e-11).abs() < 1e-20);
     }
 }

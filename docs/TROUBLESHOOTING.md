@@ -102,8 +102,8 @@ A device should have been the master but was not heard (see the list
 above), or it announces priority1 251 or more, or 250 with a quality or
 priority2 no better than this machine's (the best master clock algorithm
 compares priority1 first, then quality, then priority2; a Dante AVIO in
-AES67 mode announced 249 on our bench, and is followed in simulation). Add `--no-serve` to only
-follow: then it never serves. When a better clock appears (a lower
+AES67 mode announced 249 on our bench, and is followed in simulation).
+Add `--no-serve` to only follow: then it never serves. When a better clock appears (a lower
 priority1, such as a Dante unit or a GPS-locked grandmaster, or better
 quality at the same priority1) it is followed and this machine yields:
 `PTP: yielded to {grandmaster}`.

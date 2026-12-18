@@ -139,7 +139,9 @@ struct Cli {
     domain: Option<u8>,
     /// Serve as PTP grandmaster at --priority1 when no better clock is on
     /// the network, with an identity from the network card that is the
-    /// same each run (only on a wired link). Without it this machine
+    /// same each run (only on a wired link). Taking over from a computer
+    /// already serving, it steps the network's time to its own. Without
+    /// it this machine
     /// still serves whenever its clock is the best on the network: at
     /// priority1 250 with its true quality (class 248, accuracy unknown):
     /// any clock announcing priority1 249 or less leads it (a Dante unit

@@ -2384,6 +2384,11 @@ impl Follower {
         let y = origin_ns.saturating_sub(rx_ns);
         if let Some(fit) = &self.fit {
             let off_ns = y.saturating_sub(fit.at(rx_ns));
+            // Every Sync taken while locked counts towards this clock's
+            // steadiness, those the fit is about to refuse too.
+            if self.locked() {
+                self.residuals.add(rx_ns, y, off_ns);
+            }
             let on_trial = self
                 .agreed_at
                 .is_some_and(|at| rx_ns.saturating_sub(at) <= LOCK_TRIAL_NS);
@@ -2443,23 +2448,23 @@ impl Follower {
         if let Some(fit) = &self.fit {
             self.last_offset_ns = Some(y.saturating_sub(fit.at(rx_ns)));
         }
-        if self.locked() {
-            self.residuals.add(rx_ns, y);
-        }
     }
 
-    /// The PTP variance (IEEE 1588-2019 7.6.3.2, s², at τ = 1 s) of this
-    /// machine's clock against the master followed, measured while locked
-    /// to it: `None` until half a minute of it is measured (see
-    /// [`crate::steadiness`]). Forgotten when the master changes or its
+    /// The receive-path variance (IEEE 1588-2019 7.6.3.2, s², at τ = 1 s)
+    /// of this machine's clock against the master followed, measured while
+    /// locked to it, outliers counted: `None` until half a minute of it is
+    /// measured (see [`crate::steadiness`]; what a clock states adds its
+    /// departures). Forgotten when the master changes or its
     /// time moves.
     pub fn variance_s2(&self) -> Option<f64> {
         self.residuals.variance_s2()
     }
 
-    /// How far the last Sync taken from the master was from the time the
-    /// follower gives (the fit), ns: what other PTP software calls the
-    /// offset from master. `None` before a fit.
+    /// How far the last Sync taken into the fit was from it, ns: the
+    /// scatter of one measurement around the time the follower gives,
+    /// mostly noise around 0. Not a servo's offset from master, which
+    /// other PTP software shows (this follower steers no clock; its fit is
+    /// the time given). `None` before a fit.
     pub fn last_offset_ns(&self) -> Option<i64> {
         self.last_offset_ns
     }

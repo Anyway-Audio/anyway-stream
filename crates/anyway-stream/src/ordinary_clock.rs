@@ -1248,8 +1248,10 @@ pub struct ClockStatus {
     pub quality: ClockQuality,
     /// How steady this machine's clock is, as measured.
     pub steadiness: Steadiness,
-    /// How far the last Sync taken was from the time followed, ns (the
-    /// offset from master); `None` when not following.
+    /// How far the last Sync taken was from the time followed, ns: the
+    /// scatter of one measurement, mostly noise around 0, not a servo's
+    /// offset from master ([`crate::follower::Follower::last_offset_ns`]);
+    /// `None` when not following.
     pub offset_ns: Option<i64>,
 }
 
@@ -1260,10 +1262,13 @@ pub struct ClockStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 #[non_exhaustive]
 pub struct Steadiness {
-    /// Against the master followed now, whatever it is; `None` until half
-    /// a minute locked to it.
+    /// The receive path's, against the master followed now, whatever it
+    /// is ([`crate::follower::Follower::variance_s2`]); `None` until half a
+    /// minute locked to it.
     pub variance_s2: Option<f64>,
-    /// The last measured against a better clock: what the announced
+    /// The variance this clock states, from the last measured against a
+    /// better clock: the receive path's doubled, plus its departure stamps'
+    /// own error ([`crate::steadiness`]). What the announced
     /// offsetScaledLogVariance is from (with 7.6.3.3's hysteresis).
     /// `None` until one was followed for half a minute; then kept, while
     /// following a peer and while serving, for the rest of the run.
@@ -1337,6 +1342,9 @@ pub struct OrdinaryClock {
     /// offsetScaledLogVariance reported from it ([`crate::steadiness`]).
     steadiness: Option<(f64, ClockIdentity)>,
     reported_variance: crate::steadiness::Reported,
+    /// How long recent sends took, for the departure term of the
+    /// steadiness.
+    departures: crate::steadiness::Departures,
     /// The master and grandmaster followed when last looked at.
     seen_master: Option<(PortIdentity, ClockIdentity)>,
     events: VecDeque<Timed>,
@@ -1456,6 +1464,7 @@ impl OrdinaryClock {
             rejoining: config.master_capable && config.priority1 >= COMPUTER_PRIORITY1,
             steadiness: None,
             reported_variance: Default::default(),
+            departures: Default::default(),
             delay_reqs: DelayReqLimit::default(),
             message_source: None,
             seen_master: None,
@@ -1593,9 +1602,10 @@ impl OrdinaryClock {
         if !better {
             return;
         }
-        if let Some(variance) = self.follower.variance_s2() {
-            self.steadiness = Some((variance, master.grandmaster));
-            self.reported_variance.update(variance);
+        if let Some(receive) = self.follower.variance_s2() {
+            let stated = crate::steadiness::stated_variance(receive, self.departures.variance_s2());
+            self.steadiness = Some((stated, master.grandmaster));
+            self.reported_variance.update(stated);
         }
     }
 
@@ -2057,6 +2067,7 @@ impl OrdinaryClock {
     /// ([`PtpEvent::LateSyncStamps`]). This is what `PtpService` calls.
     pub fn sent_between(&mut self, what: Sent, before_ns: i64, after_ns: i64) -> Vec<Transmit> {
         let took_ns = after_ns.saturating_sub(before_ns);
+        self.departures.sent(took_ns);
         let out = self.sent(what, before_ns.saturating_add(took_ns / 2));
         if let (Sent::Sync(_), false, true) = (what, out.is_empty(), took_ns > LATE_SEND_NS) {
             self.late_sync_stamps += 1;
@@ -2260,6 +2271,10 @@ mod tests {
         no_sync: Vec<usize>,
         /// Every message delivered, as sent.
         sent: Vec<Vec<u8>>,
+        /// Clock `.0` stamps each arrival up to `.1` ns late (uniform,
+        /// from `seed`): a noisier machine.
+        rx_noise: Vec<(usize, i64)>,
+        seed: u64,
     }
 
     impl Network {
@@ -2279,7 +2294,21 @@ mod tests {
                 blocked: Vec::new(),
                 no_sync: Vec::new(),
                 sent: Vec::new(),
+                rx_noise: Vec::new(),
+                seed: 0x9e37_79b9_7f4a_7c15,
             }
+        }
+
+        /// How late clock `to` stamps the next arrival.
+        fn noise(&mut self, to: usize) -> i64 {
+            let Some(&(_, amplitude)) = self.rx_noise.iter().find(|(index, _)| *index == to) else {
+                return 0;
+            };
+            self.seed = self
+                .seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((self.seed >> 33) as i64) % (amplitude + 1)
         }
 
         fn deliver(&mut self, from: usize, transmits: Vec<Transmit>) {
@@ -2325,8 +2354,9 @@ mod tests {
                         && self.running[to]
                         && !self.blocked.contains(&(from, to))
                     {
-                        let replies =
-                            self.clocks[to].handle_message(&transmit.bytes, self.now + PATH_NS);
+                        let late = self.noise(to);
+                        let replies = self.clocks[to]
+                            .handle_message(&transmit.bytes, self.now + PATH_NS + late);
                         queue.extend(replies.into_iter().map(|t| (to, t)));
                     }
                 }
@@ -3527,6 +3557,62 @@ mod tests {
         assert_eq!(network.clocks[1].own_announce().variance, measured);
         assert_eq!(network.clocks[1].status().steadiness.kept_s2, Some(kept));
         assert_eq!(network.clocks[1].status().offset_ns, None);
+    }
+
+    #[test]
+    fn the_steadier_computer_leads_when_the_better_clock_goes_and_they_never_swap() {
+        // A grandmaster at 128; two computers, the one with the better
+        // identity (2) stamping arrivals up to 200 µs late, the other (3)
+        // up to 5 µs; and a clock that only follows.
+        let mut network = Network::new(vec![
+            clock(1, true, 128, 1_000),
+            by_quality(2, 5_000),
+            by_quality(3, 7_000),
+            clock(9, false, 128, 3_000),
+        ]);
+        network.rx_noise = vec![(1, 200_000), (2, 5_000)];
+        network.run(90.0);
+        let noisy = network.clocks[1].status();
+        let steady = network.clocks[2].status();
+        let (noisy_v, steady_v) = (
+            noisy.quality.offset_scaled_log_variance,
+            steady.quality.offset_scaled_log_variance,
+        );
+        assert!(steady_v < noisy_v, "{steady_v:#x} {noisy_v:#x}");
+        assert!(noisy_v < 0xffff);
+        let follower_generation = network.clocks[3].status().generation;
+        // The grandmaster goes: the steadier computer leads, whatever its
+        // identity, and everything follows it without a step.
+        network.running[0] = false;
+        network.run(40.0);
+        assert_eq!(
+            (network.role(1), network.role(2), network.role(3)),
+            (Role::Follower, Role::Master, Role::Follower)
+        );
+        let follower = network.clocks[3].status();
+        assert_eq!(follower.grandmaster(), Some(identity(3).clock));
+        assert_eq!(
+            follower.generation, follower_generation,
+            "the follower stepped"
+        );
+        assert_eq!(network.clocks[2].status().generation, steady.generation);
+        assert!((network.time(3) - network.time(2)).abs() < 100_000);
+        // And it stays so: the noisy one, following a peer, takes no new
+        // value, and the leader's is frozen.
+        for _ in 0..10 {
+            network.run(30.0);
+            assert_eq!(network.role(2), Role::Master);
+            assert_eq!(network.role(1), Role::Follower);
+            assert_eq!(
+                network.clocks[1].quality().offset_scaled_log_variance,
+                noisy_v
+            );
+            assert_eq!(
+                network.clocks[2].quality().offset_scaled_log_variance,
+                steady_v
+            );
+        }
+        assert_eq!(network.clocks[3].status().generation, follower_generation);
     }
 
     #[test]

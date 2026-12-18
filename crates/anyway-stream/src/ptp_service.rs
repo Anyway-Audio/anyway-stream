@@ -2806,6 +2806,100 @@ mod tests {
         assert_eq!(service.clock_property().timestamping, Timestamping::Kernel);
     }
 
+    #[test]
+    fn the_clock_property_while_following_a_better_clock_and_once_measured() {
+        let plan = Plan::new(
+            &PtpConfig::serve_by_quality(0),
+            LinkKind::Wired,
+            port_identity(5),
+            false,
+        );
+        let advertised = Advertised::of(&plan.clock);
+        let mut service = by_hand(plan);
+        service.advertised = advertised;
+        // A grandmaster at priority1 128, wired to the service by hand.
+        let grandmaster = port_identity(1);
+        let mut master = OrdinaryClock::new(
+            ClockConfig::preferred(0, grandmaster, 128, 128),
+            ClockModel::fixed(0, 2_000_000_000_000),
+        );
+        let mut now = 0i64;
+        let mut step = |now: i64| {
+            let mut to_service: Vec<Vec<u8>> = Vec::new();
+            let mut due = master.poll(now);
+            while let Some(transmit) = due.pop() {
+                if let Some(report) = transmit.report {
+                    due.extend(master.sent(report, now));
+                }
+                to_service.push(transmit.bytes);
+            }
+            let mut replies = service.clock.with_at(|| now, |c| c.poll(now));
+            for bytes in to_service {
+                let at = now + 100_000;
+                replies.extend(
+                    service
+                        .clock
+                        .with_at(|| at, |c| c.handle_message(&bytes, at)),
+                );
+            }
+            {
+                let at = now + 100_000;
+                for reply in replies {
+                    if let Some(report) = reply.report {
+                        service
+                            .clock
+                            .with_at(|| at, |c| c.sent_between(report, at, at + 4_000));
+                    }
+                    for answer in master.handle_message(&reply.bytes, at + 100_000) {
+                        let at = at + 200_000;
+                        service
+                            .clock
+                            .with_at(|| at, |c| c.handle_message(&answer.bytes, at));
+                    }
+                }
+            }
+        };
+        for _ in 0..150 {
+            now += 100_000_000;
+            step(now);
+        }
+        let property = service.clock_property();
+        assert_eq!(property.role, Role::Follower);
+        assert_eq!(
+            property.leader.map(|a| a.grandmaster),
+            Some(grandmaster.clock)
+        );
+        assert_eq!(property.master, Some(grandmaster));
+        assert!(property.path_delay_ns.is_some());
+        assert!(property.jitter_ns.is_some() && property.offset_ns.is_some());
+        // Locked, not yet measured for half a minute: not computed.
+        assert_eq!(
+            property
+                .advertised
+                .unwrap()
+                .quality
+                .offset_scaled_log_variance,
+            0xffff
+        );
+        for _ in 0..600 {
+            now += 100_000_000;
+            step(now);
+        }
+        let property = service.clock_property();
+        let variance = property
+            .advertised
+            .unwrap()
+            .quality
+            .offset_scaled_log_variance;
+        assert!(variance < 0x8000, "{variance:#x}");
+        assert_eq!(
+            property.steadiness.measured_against,
+            Some(grandmaster.clock)
+        );
+        // The departures (4 µs calls) count: at least (2 µs)².
+        assert!(property.steadiness.kept_s2.unwrap() >= 4e-12);
+    }
+
     /// Polls the service's clock every 100 ms for `seconds`, from `*now`.
     fn run(service: &PtpService, now: &mut i64, seconds: i64) {
         for _ in 0..seconds * 10 {

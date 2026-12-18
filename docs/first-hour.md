@@ -167,9 +167,10 @@ decides: it announces priority1 250 and its true quality (clockClass
 any clock announcing priority1 249 or less, such as the Dante device in
 AES67 mode measured on our bench (249) or a GPS-locked grandmaster left
 at 128, which then stay the clock (simulated; only that Dante device has
-been measured). A device announcing 250 or more would follow the
-computer. It never serves on Wi-Fi. On this page only following is needed, so `--no-serve` keeps
-it simple. If the commands above say `PTP no
+been measured). A device announcing 251 or more would follow the
+computer, and one at 250 would unless its quality is better. It never
+serves on Wi-Fi. On this page only following is needed, so `--no-serve`
+keeps it simple. If the commands above say `PTP no
 master` for more than a few seconds, drop `--no-serve` and try again.
 
 ## Five likely problems
