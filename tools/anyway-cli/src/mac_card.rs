@@ -611,7 +611,9 @@ mod tests {
             resize((16, 18), true),
             "the card did not grow to 16 in, 18 out within 5 s"
         );
-        assert!(bridge_words(BridgeError::NoMaster).starts_with("no PTP master on this network;"));
+        let no_master = bridge_words(BridgeError::NoMaster);
+        assert!(no_master.starts_with("no PTP clock on this network, and this machine serves none"));
+        assert!(no_master.contains("--no-serve") && no_master.contains("--free-run"));
         // Not installed: the words name the repository and both commands.
         let words = bridge_words(BridgeError::NotInstalled);
         assert!(words.starts_with("The Anyway Card is not installed."));
