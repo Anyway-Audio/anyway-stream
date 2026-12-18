@@ -16,9 +16,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        shard: [1, 2, 3]
         # base: the tests as on main (with a print of `ahead`); fix: this branch.
-        code: [base, fix]
+        code: [fix]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -46,12 +46,12 @@ jobs:
             grep -hE "^DIAG|^silent frames" out.txt || true
           done
           echo "MEDIA_CLOCK pass=$pass fail=$fail"
-      - name: native_rates x20
+      - name: native_rates x30
         env:
           ANYWAY_STREAM_TEST_INTERFACE: 127.0.0.1
         run: |
           pass=0; fail=0
-          for i in $(seq 20); do
+          for i in $(seq 30); do
             if cargo test -q -p anyway-card-bridge --features test-support --test native_rates -- --nocapture > out.txt 2>&1; then
               pass=$((pass+1))
             else

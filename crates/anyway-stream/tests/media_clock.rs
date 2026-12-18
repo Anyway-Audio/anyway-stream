@@ -262,19 +262,36 @@ fn wait_for(mut done: impl FnMut() -> bool) -> bool {
 ///
 /// When the newest audio is further behind than those 10 ms, the 100 ms
 /// checked end at it instead: the frames after it have not come yet, and
-/// are not loss. How far behind it is, is [`bounded`]'s to judge. The 10 ms
-/// alone took the newest packet stored to be never older than that, and on
-/// GitHub's macOS runners it was 12 and 13 ms old (577 and 638 frames),
-/// every frame up to it exact and none lost: the sender's or the receive
-/// thread descheduled for a moment, not the stream misplaced (whose
-/// frames would differ, by hours of timestamps for a wrong offset).
+/// are not loss. The 10 ms alone took the newest packet stored to be never
+/// older than that, and on GitHub's macOS runners it was 12 to 28 ms old
+/// (577 to 1,351 frames), now and then in every test here, every frame up
+/// to it exact and none lost: the sender's or the receive thread
+/// descheduled for a moment, not the stream misplaced (whose frames would
+/// differ, by hours of timestamps for a wrong offset).
+///
+/// Once it was 133 ms old (6,385 frames), past what [`bounded`] allows.
+/// That bound is kept, as it is what tells a stream played at its delay
+/// from one anchored on a stale packet; but a stall passes and a wrong
+/// anchor does not, so newest audio more than 100 ms behind is looked at
+/// again, every 10 ms for up to a second, before it is judged.
 fn played(session: &ReceiveSession) -> i32 {
     let model = session.clock().clock().expect("the clock has a time");
-    let now = session.media().timestamp_at(model.ptp_ns(local_now_ns()));
     let mut reader = session.reader();
-    let head = reader.head().expect("audio arrived");
-    let ahead = head.wrapping_sub(now) as i32;
-    eprintln!("DIAG {:?} ahead {ahead}", std::thread::current().name());
+    let mut looks = 0;
+    let (now, head, ahead) = loop {
+        let now = session.media().timestamp_at(model.ptp_ns(local_now_ns()));
+        let head = reader.head().expect("audio arrived");
+        let ahead = head.wrapping_sub(now) as i32;
+        looks += 1;
+        if ahead >= -(RATE as i32 / 10) || looks == 100 {
+            break (now, head, ahead);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    eprintln!(
+        "DIAG {:?} ahead {ahead} looks {looks}",
+        std::thread::current().name()
+    );
     let window = RATE as usize / 10;
     let end = now.wrapping_sub(480);
     let end = if (head.wrapping_sub(end) as i32) < 0 {
