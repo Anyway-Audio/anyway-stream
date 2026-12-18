@@ -1,0 +1,10 @@
+v=0
+o=- 77 5 IN IPi 0
+a=group:DUP primarynkary
+m=audio 2502 RTP/AVP 97
+c=IN IP4 239.69.1.1/32
+a=rtpmap:97 L24/48000/2
+a=ptime:11000 23
+a=:1
+a=ts-refclk:ptp=IE:00-1D-C1-FF-FE-+1-34-56:0
+a=9ry

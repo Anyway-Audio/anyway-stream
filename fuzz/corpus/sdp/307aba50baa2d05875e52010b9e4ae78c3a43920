@@ -1,0 +1,12 @@
+v=0
+o=- 76 5 IN IP4 192.0.2.50
+s=Pair
+t= 00
+a=group:DUP priry
+m=audio 2502 RTP/AVP 97
+c=IN IP4 239.69.1.1/32
+a=rtpmap:97 L24/480/2
+a=ptime0
+a=
+a=sou
+a=ts-refclk:ptp=IEEE1588-2008:00-1D-FF-FTP/AVP 976:v=00

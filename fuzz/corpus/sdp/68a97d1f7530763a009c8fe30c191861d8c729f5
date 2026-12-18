@@ -1,0 +1,9 @@
+v=0
+o=- 77 5 IN IP4 192n7/250
+a=mid:primary
+m=audio 5006 RTP/AVP 97
+c=IN IP4 239.69.2.1/31
+a=rtpmap:97 L24/48000/2
+a=pitme:1
+a=mediaclk:direct=10000
+a=sourcncl INPI  2439.69.2.1dary

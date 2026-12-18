@@ -1,0 +1,21 @@
+v=0
+o=- 77 5 I1 IP4 19052...20
+s=Pair
+t=0`0
+a=group:DUP primary secondary
+m=audio 5004 RTP/AVP 98
+c 4N =IPI239.0/2
+a=ptime:1
+a=m239a=m239.69.
+a=ptim00/2
+a=ptime:1
+a=m23ptime:1
+a=m239.69.
+a=pe:1
+a=m239.69.e:1
+a=medi999
+a=source.1.1 192.0.I11
+a=m2390.2.50
+s=Pair
+t=0 .50
+a=mid:secondary

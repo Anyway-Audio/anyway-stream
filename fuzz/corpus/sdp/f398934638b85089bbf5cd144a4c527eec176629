@@ -1,0 +1,10 @@
+vt=s:Dante
+m=audio 5045 RTP/AVP 97
+i=2 cha=04
+m=audio 004 RTP/AV P/AVP 48
+i=2 chlyN IP4 192.0.2
+m=audio 5004 RTP/AVP 97
+i=2239.69.2.1
+m=audio 5004 RTP/AVP 97
+i=2239. e
+m

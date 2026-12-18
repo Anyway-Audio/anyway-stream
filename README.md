@@ -1,10 +1,6 @@
 # Anyway Stream
 
-Anyway Stream, with its sound card Anyway Card, was called Paradiso until
-2026-12. The crates, the `anyway` command and the sound card's names changed
-with it; see "Renamed" under "Changes" and
-[docs/migrating-to-1.0.md](docs/migrating-to-1.0.md). The old `paradiso-*`
-crate names were retired and removed from crates.io.
+Users of the old `paradiso-*` crates: see [docs/migrating-to-1.0.md](docs/migrating-to-1.0.md).
 
 AES67 audio over IP in Rust: an open, full-stack implementation of the
 standard, built to be a library first. Early days; see State below.
@@ -27,8 +23,8 @@ What is different about it:
 It is one of three open projects that fit together:
 
 - **Anyway Stream** (this one): AES67, the audio.
-- [Anyway Control](https://github.com/Anyway-Audio/anyway-control) (called Primo Mobile until renamed there): AES70 (OCA), the control.
-- [Anyway Route](https://github.com/Anyway-Audio/anyway-route) (called Cielo until renamed there): patching, built on both.
+- [Anyway Control](https://github.com/Anyway-Audio/anyway-control): AES70 (OCA), the control.
+- [Anyway Route](https://github.com/Anyway-Audio/anyway-route): patching, built on both.
   Subscriptions live in the device, come back by themselves after a power
   cut or a pulled cable, and are set over AES70.
 

@@ -1,0 +1,10 @@
+v=0
+a=group:DUP p0
+a=group:DUP 
+o=- 77 5 IN IP4 192s
+t=0 0
+a=group:CUP p0
+a=group:DUP
+t=0 0
+a=group:DUrtpma0.50
+a=midcondar

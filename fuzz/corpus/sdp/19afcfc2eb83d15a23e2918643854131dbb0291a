@@ -1,0 +1,10 @@
+v=0
+o=- 77 5 IN IPt=0 0
+a=group:DUP primary seCondary
+m=audio 5004 RTP/AVP 9797
+c=IN IP4 239.69.2.1/32
+a=rtpmap:97 L24/48000/2
+a=ptime:1
+a=mediaclk:direct=10
+s0=urce-filter: incl II0.50
+a=mid:secondary

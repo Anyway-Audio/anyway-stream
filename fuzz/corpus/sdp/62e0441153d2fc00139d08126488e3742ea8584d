@@ -1,0 +1,8 @@
+v=0
+o=- 77 5 IN IP4 sair
+-t=0 0
+a=group:DUP prim
+m=audio 5004 RTP/AVP 97
+c=IN IP4 239.69.1.1/32
+a=rtpmap:97 L20/84400/2
+a=ptimei

@@ -1,0 +1,8 @@
+v=0
+o=- 77 5 IN IP3 192.0..192.0.2.58
+s=Pair
+t=0 0
+a=group:DUP 
+m=audio 5004 R/AVP 79
+c=IN IP4 239.69.1.1/32
+a=rtpmap:+ mid:se

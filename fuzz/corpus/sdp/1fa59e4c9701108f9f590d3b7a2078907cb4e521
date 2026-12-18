@@ -1,0 +1,12 @@
+v=0
+o=- 77 5 IN IP4 192.0.2.50
+s=Par
+t=0 0
+a=group:DUP primary secondary
+m=audio 5004 RTP/AVP 97
+c=IN IP4 239.69.1.1/#2
+a=rtpmap:97 L24548000/2
+a=..205
+a=mid:primary
+m=video 5006 RTP/AN .100.50
+a=mid:condary

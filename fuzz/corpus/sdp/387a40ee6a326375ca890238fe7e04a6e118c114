@@ -1,0 +1,8 @@
+v=0
+o=- 77 5 IN IP4 192.0.2.=0
+a=group:DUP prondary
+m=audio 2502 RTP/AVP 97
+c=IN IP4 239.69.1.1/32A
+a=rtpmap:97 L24/48000/2
+a=ptime:a=source-filo 5291 :1:97 L24ptime:1
+a=ts-refclk:ptp=IEEE4653-2008:00-qD-1FC-F-FE-1y

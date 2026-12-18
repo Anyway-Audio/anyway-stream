@@ -1,0 +1,25 @@
+v=0
+o=- 5 7 IN IP4 198.51.100.9
+s=Con
+a=ts-refclk:ptp=IEEE1588-2008:tracea0
+a=group:DUP pri:DUP prik:dir1
+m=audio 5004/1 RTP/AVP 98
+c=IN IP4 239.1.2.3/15
+a=source-filte198.51.109.0
+a=rtpmap:98 L24/48000/8
+a=frao1
+m=audio 5004/1 RTP/AVP 98
+c=IN IP4 239.1.2.3/15
+a=source-filte198.51.100.9
+a=rtpmap:98 L24/48000/8
+a=framEEE.1588-0irect=0 rate=48000o1
+m=audio 5004/1 RTP/AVP 98
+c=IN IP4 239.1.2.3/15
+a=source-filte198.51.100.9
+a=rtpmap:98 L24/48000/8
+a=frao1
+m=audio 5004/1 RTP/AVP 98
+c=IN IP4 239.1.2.3/-filte198.51.10mptime0.9
+a=rtpmap:98 L24/48000/8
+a=
+a=rtpmap:100 raw/90000

@@ -1,0 +1,8 @@
+v=0
+o=- 77 5 IN IP4 192.ry
+m=audio 5006 RTP/AVP 97
+c=IN IP4 239.69.22.1/32
+a=rtpmap:97 L24/48000/2
+diaclk:direct=1000
+a=source-filter:  239.69.2.1 198.51.100.50
+a=mid:

@@ -1,0 +1,8 @@
+v=0
+o=- 77 5 IN IP4 19Pair
+t=1 0
+a=group:DUP*/32
+a=rtpmap:94080/02
+a=ptime:1??
+a=9.69.2.50
+a=mid:sec
