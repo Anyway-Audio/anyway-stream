@@ -90,13 +90,25 @@ on_crates_io() {
 
 # Prints the directory of the renamed baseline of crate $1 (old name $2).
 old_baseline() {
-  local crate=$1 old=$2 version dir
-  version=$(curl -fsS -A "anyway-stream-ci semver-report" "https://crates.io/api/v1/crates/$old" |
-    python3 -c 'import json,sys; print(json.load(sys.stdin)["crate"]["max_version"])') || return 1
+  local crate=$1 old=$2 version dir meta tgz
   dir=$(mktemp -d) || return 1
   baseline_dirs+=("$dir")
-  curl -fsSL -A "anyway-stream-ci semver-report" "https://crates.io/api/v1/crates/$old/$version/download" |
-    tar -xz -C "$dir" --strip-components=1 || return 1
+  # Files, not pipes: a pipe into tar or a parser can end the transfer early
+  # (curl: (23)). No python3 or jq: the CI container has neither, so the
+  # version is cut out of the JSON with grep and sed.
+  meta="$dir.json"
+  tgz="$dir.crate"
+  baseline_dirs+=("$meta" "$tgz")
+  curl -fsS -A "anyway-stream-ci semver-report" -o "$meta" "https://crates.io/api/v1/crates/$old" || return 1
+  version=$(grep -o '"max_version" *: *"[^"]*"' "$meta" | head -n 1 | sed 's/.*: *"\(.*\)"/\1/')
+  # Fail closed: anything but a semver-looking version is no baseline.
+  case $version in
+    [0-9]*.[0-9]*.[0-9]*) ;;
+    *) return 1 ;;
+  esac
+  case $version in *[!0-9A-Za-z.+-]*) return 1 ;; esac
+  curl -fsSL -A "anyway-stream-ci semver-report" -o "$tgz" "https://crates.io/api/v1/crates/$old/$version/download" || return 1
+  tar -xzf "$tgz" -C "$dir" --strip-components=1 || return 1
   grep -q "^name = \"$old\"\$" "$dir/Cargo.toml" || return 1
   # The package name, and the library name that cargo package writes out
   # in full (name = "paradiso_proto").
