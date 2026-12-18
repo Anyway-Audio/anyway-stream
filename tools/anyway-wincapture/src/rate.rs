@@ -27,11 +27,15 @@ pub struct Rate {
 }
 
 impl Rate {
+    /// Sized up front for a packet a millisecond and 4,096 windows, so
+    /// that `packet`, called on the capture thread, does not allocate in
+    /// a normal run.
     pub fn new(window_seconds: f64) -> Rate {
+        let per_window = (window_seconds * 1000.0).clamp(16.0, 1_048_576.0) as usize;
         Rate {
             window_100ns: (window_seconds * 1e7).max(1.0) as u64,
-            points: Vec::new(),
-            windows: Vec::new(),
+            points: Vec::with_capacity(per_window),
+            windows: Vec::with_capacity(4096),
         }
     }
 

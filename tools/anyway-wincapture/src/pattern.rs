@@ -64,14 +64,19 @@ pub struct Check {
     candidate: Option<i64>,
     /// Capture position minus pattern frame, once found.
     pub round_trip: Option<i64>,
-    /// Round trips seen after the first (each a change).
+    /// Round trips seen after the first (each a change; the first
+    /// [`MAX_LISTED`] are kept, all are counted in `round_trip_change_count`).
     pub round_trip_changes: Vec<(u64, i64)>,
+    pub round_trip_change_count: u64,
     pub frames: u64,
     pub checked: u64,
     pub leading_zeros: u64,
     pub wrong: u64,
     pub first_wrong: Vec<u64>,
+    /// The first [`MAX_LISTED`] zero runs; all are counted in
+    /// `zero_run_count`.
     pub zero_runs: Vec<ZeroRun>,
+    pub zero_run_count: u64,
     pub gaps: u64,
     /// Runs of consecutive wrong frames, each with what its first and
     /// last frame held (the first [`MAX_WRONG_RUNS`]).
@@ -82,6 +87,9 @@ pub struct Check {
 
 /// Wrong-frame runs kept in detail; later ones are only counted in `wrong`.
 pub const MAX_WRONG_RUNS: usize = 16;
+/// Zero runs and round-trip changes kept in detail (allocated up front);
+/// later ones are only counted.
+pub const MAX_LISTED: usize = 256;
 
 /// What a wrong frame held, against the frame expected at the round trip.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,11 +129,24 @@ pub struct WrongRun {
     pub end: u64,
     pub first: WrongFrame,
     pub last: WrongFrame,
+    /// Every frame of the run, not only the first and last, was a whole
+    /// pattern frame at the first frame's offset.
+    pub all_whole: bool,
 }
 
 impl WrongRun {
     pub fn frames(&self) -> u64 {
         self.end - self.start
+    }
+
+    /// The offset of the run when every frame in it is a whole pattern
+    /// frame at that one offset.
+    pub fn whole_offset(&self) -> Option<i64> {
+        if self.all_whole {
+            self.first.offset()
+        } else {
+            None
+        }
     }
 
     /// One line on what the run is. `buffer` is the capture buffer in
@@ -135,9 +156,7 @@ impl WrongRun {
     /// into the slots it had not read), not damaged data.
     pub fn summary(&self, buffer: Option<u64>) -> String {
         let (a, b) = (self.first, self.last);
-        let same_offset = a.offset().is_some() && a.offset() == b.offset();
-        if a.whole() && b.whole() && same_offset {
-            let off = a.offset().unwrap_or(0);
+        if let Some(off) = self.whole_offset() {
             format!(
                 "whole pattern frames {off:+} frames from the expected ones ({})",
                 offset_in_buffers(off, buffer)
@@ -194,7 +213,8 @@ impl Check {
         Check {
             first_wrong: Vec::with_capacity(16),
             wrong_runs: Vec::with_capacity(MAX_WRONG_RUNS),
-            zero_runs: Vec::with_capacity(64),
+            zero_runs: Vec::with_capacity(MAX_LISTED),
+            round_trip_changes: Vec::with_capacity(MAX_LISTED),
             ..Check::default()
         }
     }
@@ -238,10 +258,7 @@ impl Check {
             return;
         }
         if let Some(start) = self.zero_start.take() {
-            self.zero_runs.push(ZeroRun {
-                position: start,
-                frames: position - start,
-            });
+            self.push_zero_run(start, position - start);
         }
         let n = position as i64 - rt;
         if n >= 0 && Self::matches(n as u64, samples) {
@@ -254,17 +271,24 @@ impl Check {
         if let Some(m) = self.find(position, samples) {
             let rt2 = position as i64 - m as i64;
             self.round_trip = Some(rt2);
-            self.round_trip_changes.push((position, rt2));
+            self.round_trip_change_count += 1;
+            if self.round_trip_changes.len() < MAX_LISTED {
+                self.round_trip_changes.push((position, rt2));
+            }
         }
     }
 
     /// Closes a zero run still open at the end.
     pub fn finish(&mut self) {
         if let (Some(start), Some(next)) = (self.zero_start.take(), self.next_position) {
-            self.zero_runs.push(ZeroRun {
-                position: start,
-                frames: next - start,
-            });
+            self.push_zero_run(start, next - start);
+        }
+    }
+
+    fn push_zero_run(&mut self, position: u64, frames: u64) {
+        self.zero_run_count += 1;
+        if self.zero_runs.len() < MAX_LISTED {
+            self.zero_runs.push(ZeroRun { position, frames });
         }
     }
 
@@ -276,12 +300,14 @@ impl Check {
             Some(run) if run.end == position => {
                 run.end = position + 1;
                 run.last = what;
+                run.all_whole &= what.whole() && what.offset() == run.first.offset();
             }
             _ if room => self.wrong_runs.push(WrongRun {
                 start: position,
                 end: position + 1,
                 first: what,
                 last: what,
+                all_whole: what.whole(),
             }),
             _ => {}
         }
@@ -530,6 +556,50 @@ mod tests {
         }
         assert_eq!(c.wrong, (MAX_WRONG_RUNS + 5) as u64);
         assert_eq!(c.wrong_runs.len(), MAX_WRONG_RUNS);
+    }
+
+    /// A run whose ends are whole frames one buffer later but whose middle
+    /// is damaged is not "whole".
+    #[test]
+    fn a_run_is_whole_only_if_every_frame_is() {
+        let (buffer, mut c) = (9_600u64, Check::new());
+        for p in 0..10_000u64 {
+            c.frame(p, &frame(p, 2));
+        }
+        for p in 10_000..10_100u64 {
+            let mut f = frame(p + buffer, 2);
+            if p == 10_050 {
+                f[1] = 0.5;
+            }
+            c.frame(p, &f);
+        }
+        for p in 10_100..10_200u64 {
+            c.frame(p, &frame(p, 2));
+        }
+        let run = c.wrong_runs[0];
+        assert_eq!(run.frames(), 100);
+        assert!(run.first.whole() && run.last.whole());
+        assert_eq!(run.first.offset(), run.last.offset());
+        assert!(!run.all_whole);
+        assert_eq!(run.whole_offset(), None);
+        assert!(run.summary(Some(buffer)).starts_with("damaged or mixed"));
+    }
+
+    #[test]
+    fn zero_runs_and_round_trip_changes_are_bounded_but_counted() {
+        let mut c = Check::new();
+        let mut p = 0u64;
+        for _ in 0..(MAX_LISTED + 10) {
+            for q in p..p + 5_000 {
+                c.frame(q, &frame(q, 2));
+            }
+            c.frame(p + 5_000, &[0.0, 0.0]);
+            p += 5_001;
+        }
+        c.finish();
+        assert_eq!(c.zero_run_count, (MAX_LISTED + 10) as u64);
+        assert_eq!(c.zero_runs.len(), MAX_LISTED);
+        assert_eq!(c.zero_runs.capacity(), MAX_LISTED);
     }
 
     #[test]

@@ -545,9 +545,18 @@ ended), with its size and whether WASAPI set
 it did not, flags 0x0, so the position is what shows a jump); each **run
 of wrong frames** with what it holds, for example "whole pattern frames
 +10240 frames from the expected ones (exactly one buffer (10240 frames)
-later)" and whether it starts at a jump (a client that fell a buffer
-behind reads the device's next lap: the client was late, the data is not
-damaged); and capture and render passes longer than 40 ms and 30 ms.
+later)", judged on every frame of the run, with a verdict; and capture
+and render passes longer than 40 ms and 30 ms. The verdict is
+"consistent with a late client" only when every frame of the run is a
+whole pattern frame exactly one buffer later, the run lies in the packet
+of a position jump, the capture pass before that packet was at least one
+buffer long, and the jump plus one buffer equals that pass (within one
+packet and one 10 ms poll): a client away that long finds WASAPI resumed
+one buffer behind the device, and its first frames already hold the
+device's next lap. Anything else is "UNEXPLAINED, possible driver fault"
+(a driver that moved its position by a buffer gives the same data
+signature with no stall before it); if more jumps happened than the
+1,024 kept, a run with no listed jump is "not classified".
 
 The stage 2 gate (design note, "Gate 2") with these tools. Run in the
 Hyper-V VM with Driver Verifier and HVCI on; the figures are kept outside

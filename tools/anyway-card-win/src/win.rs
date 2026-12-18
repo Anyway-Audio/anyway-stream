@@ -57,6 +57,16 @@ fn qpc_frequency() -> u64 {
     v.max(1) as u64
 }
 
+/// winbase.h's `HasOverlappedIoCompleted` macro: `Internal !=
+/// STATUS_PENDING` (0x103). Learn: call it only after the request returned
+/// ERROR_IO_PENDING, which `Attachment::attach` checks. The I/O manager
+/// writes `Internal` on completion, hence the volatile read.
+fn has_overlapped_io_completed(ov: &OVERLAPPED) -> bool {
+    const STATUS_PENDING: usize = 0x103;
+    // SAFETY: a plain read of a field of a live OVERLAPPED.
+    unsafe { std::ptr::addr_of!(ov.Internal).read_volatile() != STATUS_PENDING }
+}
+
 /// The Win32 error code inside a windows-rs error.
 fn win32(e: &windows::core::Error) -> u32 {
     let h = e.code().0 as u32;
@@ -380,8 +390,11 @@ impl Attachment {
     }
 
     /// The ATTACH's Win32 status if it has completed (the attachment ended).
+    /// Called every owner pass: the test is `HasOverlappedIoCompleted`,
+    /// a read of the OVERLAPPED, and GetOverlappedResult runs only once
+    /// the request has completed (so no error object is built per pass).
     pub fn ended(&mut self) -> Option<u32> {
-        if self.done.is_none() {
+        if self.done.is_none() && has_overlapped_io_completed(&self.ov) {
             let mut bytes = 0u32;
             // SAFETY: the OVERLAPPED of the request sent on this handle.
             match unsafe { GetOverlappedResult(self.card.handle(), &*self.ov, &mut bytes, false) } {
@@ -612,9 +625,10 @@ fn show(line: Line) {
 pub fn owner(args: &LoopArgs, schedule: Option<Schedule>) -> Result<i32, String> {
     let (mut log, logger) = rtlog::spawn(LOG_LINES, show);
     let result = owner_rt(args, schedule, &mut log);
-    let dropped = logger.finish();
-    if dropped > 0 {
-        outln!("log lines dropped   {dropped} (queue full)");
+    match logger.finish() {
+        Ok(0) => {}
+        Ok(dropped) => outln!("log lines dropped   {dropped} (queue full)"),
+        Err(e) => eprintln!("anyway-card-win: log: {e}"),
     }
     result
 }

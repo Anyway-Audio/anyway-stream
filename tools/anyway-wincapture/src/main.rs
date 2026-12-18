@@ -207,7 +207,7 @@ fn print_report(report: &analysis::Report, args: &Args, rate_hz: f64) -> i32 {
 #[cfg(windows)]
 mod wasapi {
     use super::analysis::{Analyser, Settings};
-    use super::jumps::{Jump, Jumps};
+    use super::jumps::{self, Jump, Jumps};
     use super::pattern::{self, Check};
     use super::rate::{Rate, Window};
     use super::rtlog::{self, Logger, Producer};
@@ -260,7 +260,7 @@ mod wasapi {
             checked: u64,
             round_trip: Option<i64>,
             wrong: u64,
-            zero_runs: usize,
+            zero_runs: u64,
             gaps: u64,
         },
         Jump(Jump),
@@ -289,6 +289,8 @@ mod wasapi {
             clock_qpc: u64,
             clock_position: u64,
         },
+        /// The run is over: flush the CSV (and report a failure).
+        CsvFlush,
     }
 
     /// The logger thread's side: one event, one line.
@@ -338,7 +340,16 @@ mod wasapi {
                 clock_position,
             } => {
                 if let Some(w) = csv.as_mut() {
-                    let _ = writeln!(w, "{qpc},{position},{clock_qpc},{clock_position}");
+                    if let Err(e) = writeln!(w, "{qpc},{position},{clock_qpc},{clock_position}") {
+                        rtlog::write_failed("CSV", &e);
+                    }
+                }
+            }
+            Event::CsvFlush => {
+                if let Some(w) = csv.as_mut() {
+                    if let Err(e) = w.flush() {
+                        rtlog::write_failed("CSV", &e);
+                    }
                 }
             }
         }
@@ -354,9 +365,12 @@ mod wasapi {
 
     /// Stops a logger and reports events it had to drop.
     fn finish(logger: Logger, thread: &str) {
-        let dropped = logger.finish();
-        if dropped > 0 {
-            outln!("log events dropped    {dropped} from the {thread} thread (queue full)");
+        match logger.finish() {
+            Ok(0) => {}
+            Ok(dropped) => {
+                outln!("log events dropped    {dropped} from the {thread} thread (queue full)")
+            }
+            Err(e) => eprintln!("anyway-wincapture: {thread} log: {e}"),
         }
     }
 
@@ -704,6 +718,9 @@ mod wasapi {
             longest_gap = longest_gap.max(gap);
             last_wake = woke;
             slept = woke - asleep;
+            // How long the client was away before this pass's packets
+            // (a jump is checked against it, jumps.rs `Jump::cause`).
+            let pass_gap_100ns = (gap.as_nanos() / 100) as u64;
             while capture
                 .GetNextPacketSize()
                 .map_err(err("GetNextPacketSize"))?
@@ -724,7 +741,7 @@ mod wasapi {
                     )
                     .map_err(err("GetBuffer"))?;
                 let n = frames as usize;
-                if let Some(jump) = jumps.packet(position, n as u64, flags, qpc) {
+                if let Some(jump) = jumps.packet(position, n as u64, flags, qpc, pass_gap_100ns) {
                     log.push(Event::Jump(jump));
                 }
                 let bytes: &[u8] = if data.is_null() || n == 0 {
@@ -973,7 +990,7 @@ mod wasapi {
                         checked: check.checked,
                         round_trip: check.round_trip,
                         wrong: check.wrong,
-                        zero_runs: check.zero_runs.len(),
+                        zero_runs: check.zero_run_count,
                         gaps: check.gaps,
                     });
                 }
@@ -1005,7 +1022,11 @@ mod wasapi {
         );
         outln!("checked frames        {}", check.checked);
         outln!("round trip            {:?} frames", check.round_trip);
-        outln!("round trip changes    {:?}", check.round_trip_changes);
+        outln!(
+            "round trip changes    {} {:?}",
+            check.round_trip_change_count,
+            check.round_trip_changes
+        );
         outln!(
             "wrong frames          {} (first at {:?})",
             check.wrong,
@@ -1020,20 +1041,21 @@ mod wasapi {
                 ""
             }
         );
+        let buffer = u64::from(stats.buffer_frames);
         for run in &check.wrong_runs {
-            let at = match stats.jumps.at(run.start) {
-                Some(j) => format!("starts at position jump #{}", j.number),
-                None => "not at a position jump".to_string(),
-            };
             outln!(
-                "  wrong run           [{}, {}) {} frames, {at}: {}",
+                "  wrong run           [{}, {}) {} frames: {}",
                 run.start,
                 run.end,
                 run.frames(),
-                run.summary(Some(u64::from(stats.buffer_frames)))
+                run.summary(Some(buffer))
+            );
+            outln!(
+                "    verdict           {}",
+                jumps::verdict(run, &stats.jumps, buffer, format.rate)
             );
         }
-        outln!("zero runs             {}", check.zero_runs.len());
+        outln!("zero runs             {}", check.zero_run_count);
         for z in check.zero_runs.iter().take(20) {
             outln!(
                 "  zero run            at {} for {} frames",
@@ -1046,9 +1068,9 @@ mod wasapi {
         outln!("SILENT packets        {silent_packets}");
         let exact = check.round_trip.is_some()
             && check.wrong == 0
-            && check.round_trip_changes.is_empty()
+            && check.round_trip_change_count == 0
             && check.gaps == 0;
-        let pass = exact && check.zero_runs.is_empty();
+        let pass = exact && check.zero_run_count == 0;
         outln!(
             "RESULT                {}",
             if pass {
@@ -1128,6 +1150,7 @@ mod wasapi {
                 shown = rate.windows.len();
             },
         );
+        log.push(Event::CsvFlush);
         finish(logger, "capture");
         let stats = stats?;
         rate.finish();

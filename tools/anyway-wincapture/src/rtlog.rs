@@ -33,11 +33,22 @@ use std::time::Duration;
 
 struct Ring<T> {
     slots: Box<[UnsafeCell<MaybeUninit<T>>]>,
-    /// Events pushed; written by the producer only.
-    head: AtomicUsize,
+    /// Events pushed; written by the producer only. Head and tail sit on
+    /// cache lines of their own.
+    head: CacheLine<AtomicUsize>,
     /// Events popped; written by the consumer only.
-    tail: AtomicUsize,
+    tail: CacheLine<AtomicUsize>,
     dropped: AtomicU64,
+}
+
+#[repr(align(64))]
+struct CacheLine<T>(T);
+
+impl<T> std::ops::Deref for CacheLine<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.0
+    }
 }
 
 // SAFETY: a slot is written only by the one producer while it is free
@@ -63,8 +74,8 @@ pub fn channel<T: Copy + Send>(capacity: usize) -> (Producer<T>, Consumer<T>) {
         slots: (0..capacity)
             .map(|_| UnsafeCell::new(MaybeUninit::uninit()))
             .collect(),
-        head: AtomicUsize::new(0),
-        tail: AtomicUsize::new(0),
+        head: CacheLine(AtomicUsize::new(0)),
+        tail: CacheLine(AtomicUsize::new(0)),
         dropped: AtomicU64::new(0),
     });
     (Producer { ring: ring.clone() }, Consumer { ring })
@@ -167,24 +178,51 @@ where
     )
 }
 
+/// How long `finish` waits for the logger to write what is queued. A
+/// logger blocked on a stalled stdout (a pipe nobody reads) is left behind
+/// after this, with a message, rather than hanging the tool at exit.
+pub const FINISH_WAIT: Duration = Duration::from_secs(5);
+
 impl Logger {
     /// Shows what is still queued, stops the thread and returns how many
-    /// events were dropped.
-    pub fn finish(mut self) -> u64 {
-        self.stop_and_join()
+    /// events were dropped; an error if the thread panicked or did not
+    /// finish within `wait`.
+    pub fn finish_within(mut self, wait: Duration) -> Result<u64, String> {
+        self.stop_and_join(wait)
     }
 
-    fn stop_and_join(&mut self) -> u64 {
+    /// `finish_within(FINISH_WAIT)`.
+    pub fn finish(self) -> Result<u64, String> {
+        self.finish_within(FINISH_WAIT)
+    }
+
+    fn stop_and_join(&mut self, wait: Duration) -> Result<u64, String> {
         self.stop.store(true, Ordering::Release);
-        self.thread
-            .take()
-            .map_or(0, |t| t.join().unwrap_or_default())
+        let Some(thread) = self.thread.take() else {
+            return Ok(0);
+        };
+        let deadline = std::time::Instant::now() + wait;
+        while !thread.is_finished() {
+            if std::time::Instant::now() >= deadline {
+                // Detached: the process may exit with it still blocked.
+                return Err(format!(
+                    "the logger thread did not finish within {:.1} s (output stalled?); lines still queued are lost",
+                    wait.as_secs_f64()
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        thread
+            .join()
+            .map_err(|_| "the logger thread died (panic); lines after that were lost".to_string())
     }
 }
 
 impl Drop for Logger {
     fn drop(&mut self) {
-        self.stop_and_join();
+        if let Err(e) = self.stop_and_join(FINISH_WAIT) {
+            eprintln!("log: {e}");
+        }
     }
 }
 
@@ -203,13 +241,22 @@ pub fn set_log_file(path: &std::path::Path) -> Result<(), String> {
 /// threads (it may block); they queue an event instead.
 pub fn line(args: fmt::Arguments<'_>) {
     let mut file = LOG_FILE.lock().unwrap_or_else(|e| e.into_inner());
-    match file.as_mut() {
-        Some(f) => {
-            let _ = writeln!(f, "{args}");
-        }
-        None => {
-            let _ = writeln!(std::io::stdout().lock(), "{args}");
-        }
+    let written = match file.as_mut() {
+        Some(f) => writeln!(f, "{args}"),
+        None => writeln!(std::io::stdout().lock(), "{args}"),
+    };
+    if let Err(e) = written {
+        write_failed("output", &e);
+    }
+}
+
+static WRITE_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// Says once, on stderr, that output was lost (a full disk, a closed
+/// pipe), so that a log that stops early does not look complete.
+pub fn write_failed(what: &str, e: &std::io::Error) {
+    if !WRITE_FAILED.swap(true, Ordering::Relaxed) {
+        eprintln!("log: writing the {what} failed ({e}); later lines may be missing");
     }
 }
 
@@ -230,7 +277,6 @@ macro_rules! outln {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicU64;
 
     #[test]
     fn events_come_out_in_order() {
@@ -256,6 +302,33 @@ mod tests {
         assert_eq!(c.pop(), Some(1));
         assert!(p.push(5));
         assert_eq!((c.pop(), c.pop(), c.pop()), (Some(2), Some(5), None));
+    }
+
+    #[test]
+    fn a_stalled_logger_is_left_behind_with_a_message() {
+        let release = Arc::new(AtomicBool::new(false));
+        let (mut p, logger) = {
+            let release = release.clone();
+            spawn(4, move |_: u8| {
+                while !release.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            })
+        };
+        assert!(p.push(1));
+        let e = logger
+            .finish_within(Duration::from_millis(100))
+            .expect_err("the logger is stuck in show");
+        assert!(e.contains("did not finish within 0.1 s"), "{e}");
+        release.store(true, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn a_logger_that_panicked_is_reported() {
+        let (mut p, logger) = spawn(4, |_: u8| panic!("show failed"));
+        assert!(p.push(1));
+        let e = logger.finish().expect_err("the logger panicked");
+        assert!(e.contains("died"), "{e}");
     }
 
     #[test]
@@ -314,7 +387,7 @@ mod tests {
         for i in 1..=1000u64 {
             assert!(p.push(i));
         }
-        assert_eq!(logger.finish(), 0);
+        assert_eq!(logger.finish(), Ok(0));
         assert_eq!(seen.load(Ordering::Relaxed), 1000);
         assert_eq!(sum.load(Ordering::Relaxed), 500_500);
     }
