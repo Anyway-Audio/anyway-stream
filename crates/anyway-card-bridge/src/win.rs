@@ -287,16 +287,23 @@ fn read_pair() -> (i64, u64, i64) {
     (before, ticks, after)
 }
 
-/// A pair whose two local readings are further apart than this says
-/// nothing exact about where the counter was between them (the thread was
-/// preempted in the middle): it is not taken.
-const PAIR_BRACKET_NS: i64 = 20_000;
+/// A pair whose two local readings are further apart than this is not
+/// taken: the counter was read somewhere in the bracket, so its midpoint
+/// may be off by half of it (the thread was interrupted in the middle).
+/// On the bench the widest of 30 s of pairs read 1 ms apart was 1.8 us;
+/// one 9 us wide put the difference 2.7 us off.
+const PAIR_BRACKET_NS: i64 = 2_000;
 
-/// The difference between the two clocks moves by less than this from one
-/// pass to the next only through the readings' own rounding (both count
-/// in 100 ns steps); a larger move is taken at once (a step: the machine
-/// slept, and unbiased interrupt time left the sleep out).
-const OFFSET_STEP_NS: i64 = 1_000;
+/// Two pairs within [`PAIR_BRACKET_NS`] differ by at most half of it each,
+/// plus the rounding of two 100 ns counts: a move of less than this is
+/// theirs, and kept out. A larger move is taken at once (a step: the
+/// machine slept, and unbiased interrupt time left the sleep out). On the
+/// bench the difference stayed within 600 ns over 30 s.
+const OFFSET_STEP_NS: i64 = 3_000;
+
+/// Pairs read when the clock is made, the narrowest taken: the first
+/// difference is kept from then on, so it is read with care.
+const FIRST_PAIRS: usize = 32;
 
 /// The library's local clock (unbiased interrupt time) against the
 /// performance counter the card's times are in: `local - counter`, in
@@ -336,9 +343,15 @@ impl QpcClock {
             read,
             now,
         };
-        // A first reading, whatever its bracket.
-        let (before, ticks, after) = (clock.read)();
-        clock.offset_ns.set(clock.offset_of(before, ticks, after));
+        // The narrowest of the first pairs (any, if none is in order).
+        let first = (0..FIRST_PAIRS)
+            .map(|_| (clock.read)())
+            .filter(|&(before, _, after)| after >= before)
+            .min_by_key(|&(before, _, after)| after - before)
+            .unwrap_or_else(|| (clock.read)());
+        clock
+            .offset_ns
+            .set(clock.offset_of(first.0, first.1, first.2));
         clock
     }
 
@@ -1143,6 +1156,62 @@ mod tests {
         at(5_003_000_000, 1_030_000);
         clock.refresh();
         assert_eq!(clock.ticks_at(7_000_000_000), before + 2 * TPS);
+    }
+
+    thread_local! {
+        /// Pairs `scripted` gives, in order (then the last one again).
+        static PAIRS: std::cell::RefCell<Vec<(i64, u64, i64)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    fn scripted() -> (i64, u64, i64) {
+        PAIRS.with_borrow_mut(|pairs| match pairs.len() {
+            0 => (0, 0, 0),
+            1 => pairs[0],
+            _ => pairs.remove(0),
+        })
+    }
+
+    /// A pair at true difference 0 (local = counter in ns), its midpoint
+    /// `off` ns away from it, the bracket `bracket` ns wide.
+    fn pair(local: i64, off: i64, bracket: i64) -> (i64, u64, i64) {
+        let before = local + off - bracket / 2;
+        (before, (local / 100) as u64, before + bracket)
+    }
+
+    #[test]
+    fn the_first_difference_is_the_narrowest_pair_of_several() {
+        // Measured on the bench: a first pair 2.7 us off the difference
+        // every later pair gave, a step that unsettles the card's rate
+        // for its first seconds.
+        let mut pairs = vec![pair(1_000_000_000, 2_700, 9_000)];
+        pairs.extend((1..FIRST_PAIRS as i64).map(|k| pair(1_000_000_000 + k * 1_000, 0, 400)));
+        PAIRS.set(pairs);
+        let clock = QpcClock::new(TPS, scripted, counter);
+        assert_eq!(clock.offset_ns.get(), 0);
+    }
+
+    #[test]
+    fn a_wide_pair_moves_nothing_and_a_narrow_one_within_the_step_neither() {
+        PAIRS.set(vec![pair(1_000_000_000, 0, 200)]);
+        let clock = QpcClock::new(TPS, scripted, counter);
+        assert_eq!(clock.offset_ns.get(), 0);
+        // Under the old 20 us bracket, 3 us off: not taken.
+        PAIRS.set(vec![pair(1_001_000_000, 3_000, 8_000)]);
+        clock.refresh();
+        assert_eq!(clock.offset_ns.get(), 0);
+        // Narrow, and as far off as two narrow readings can be: kept.
+        PAIRS.set(vec![pair(
+            1_002_000_000,
+            OFFSET_STEP_NS - 100,
+            PAIR_BRACKET_NS,
+        )]);
+        clock.refresh();
+        assert_eq!(clock.offset_ns.get(), 0);
+        // Narrow and further off: a step, taken.
+        PAIRS.set(vec![pair(1_003_000_000, 5_000, 200)]);
+        clock.refresh();
+        assert_eq!(clock.offset_ns.get(), 5_000);
     }
 
     /// A region in fresh pages as the driver sets one up at ATTACH, with
