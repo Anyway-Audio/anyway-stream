@@ -6,7 +6,9 @@
 
 use anyway_card::control::{set_channels, ControlError};
 use anyway_card::{AttachError, Card};
-use anyway_card_layout::{CardTime, ClockTarget, Reconfigured, Region, REGION_BYTES};
+use anyway_card_layout::{
+    CardTime, ClockTarget, Reconfigured, Region, LAYOUT_VERSION, REGION_BYTES,
+};
 use std::ffi::CString;
 
 /// A named shared memory object holding an initialised region, unlinked and
@@ -128,7 +130,7 @@ fn version_mismatch() {
             e,
             AttachError::Version {
                 found: 1,
-                expected: 2
+                expected: LAYOUT_VERSION
             }
         ),
         "{e:?}"
@@ -168,7 +170,7 @@ fn wrong_size_is_refused() {
             e,
             AttachError::Version {
                 found: 0,
-                expected: 1
+                expected: LAYOUT_VERSION
             }
         ),
         "{e:?}"
