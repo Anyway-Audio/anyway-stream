@@ -99,26 +99,79 @@ pub fn netmask(address: Ipv4Addr) -> Option<Ipv4Addr> {
         if entry.ifa_addr.is_null() || entry.ifa_netmask.is_null() {
             continue;
         }
-        // SAFETY: both point to socket addresses of the entry; the family
-        // is read before either is taken as an IPv4 one.
-        let (family, own, mask) = unsafe {
-            (
-                (*entry.ifa_addr).sa_family as libc::c_int,
-                &*(entry.ifa_addr as *const libc::sockaddr_in),
-                &*(entry.ifa_netmask as *const libc::sockaddr_in),
-            )
-        };
+        // SAFETY: `ifa_addr` points to a socket address of the entry, and
+        // every one starts with a `sockaddr`'s fields.
+        let family = unsafe { (*entry.ifa_addr).sa_family } as libc::c_int;
         if family != libc::AF_INET {
             continue;
         }
-        if Ipv4Addr::from(u32::from_be(own.sin_addr.s_addr)) == address {
-            found = Some(Ipv4Addr::from(u32::from_be(mask.sin_addr.s_addr)));
+        // SAFETY: an AF_INET address is a whole `sockaddr_in`.
+        let own = unsafe { ipv4_of(entry.ifa_addr, std::mem::size_of::<libc::sockaddr_in>()) };
+        if own == address {
+            // SAFETY: the netmask of an AF_INET entry is a `sockaddr_in`,
+            // or on BSD-derived systems may be one cut short (its
+            // `sa_len`): only the octets it holds are read.
+            found = Some(unsafe { ipv4_of(entry.ifa_netmask, sockaddr_len(entry.ifa_netmask)) });
             break;
         }
     }
     // SAFETY: frees the list getifaddrs made, once.
     unsafe { libc::freeifaddrs(list) };
     found
+}
+
+/// The IPv4 address of the socket address at `sa`, of which only the
+/// first `len` octets are read; octets past them are taken as zero (as
+/// BSD-derived systems cut a netmask's trailing zero octets).
+///
+/// # Safety
+///
+/// `sa` must be valid for reads of `len` octets.
+#[cfg(unix)]
+unsafe fn ipv4_of(sa: *const libc::sockaddr, len: usize) -> Ipv4Addr {
+    let mut whole: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+    let len = len.min(std::mem::size_of::<libc::sockaddr_in>());
+    // SAFETY: `sa` holds `len` readable octets (the caller's promise),
+    // `whole` has room for them, and the two do not overlap.
+    unsafe {
+        std::ptr::copy_nonoverlapping(sa.cast::<u8>(), (&raw mut whole).cast::<u8>(), len);
+    }
+    Ipv4Addr::from(u32::from_be(whole.sin_addr.s_addr))
+}
+
+/// How many octets the socket address at `sa` holds: its `sa_len` on
+/// BSD-derived systems, a whole `sockaddr_in` elsewhere (Linux gives an
+/// AF_INET entry's netmask in full).
+///
+/// # Safety
+///
+/// `sa` must point to a socket address.
+#[cfg(unix)]
+unsafe fn sockaddr_len(sa: *const libc::sockaddr) -> usize {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        // SAFETY: every socket address there starts with `sa_len`.
+        usize::from(unsafe { (*sa).sa_len })
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        let _ = sa;
+        std::mem::size_of::<libc::sockaddr_in>()
+    }
 }
 
 #[cfg(not(unix))]
@@ -128,6 +181,17 @@ pub use crate::portable::netmask;
 mod tests {
     use super::*;
     use std::net::Ipv4Addr;
+
+    #[cfg(unix)]
+    #[test]
+    fn the_loopback_mask_is_read_and_an_unheld_address_has_none() {
+        // 127.0.0.1 is held with a mask of /8 on Linux and macOS alike.
+        assert_eq!(
+            netmask(Ipv4Addr::LOCALHOST),
+            Some(Ipv4Addr::new(255, 0, 0, 0))
+        );
+        assert_eq!(netmask(Ipv4Addr::new(203, 0, 113, 77)), None);
+    }
 
     #[test]
     fn a_subnet_takes_its_own_addresses_only() {
