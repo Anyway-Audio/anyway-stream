@@ -15,7 +15,13 @@
 //!   (`anyway-card-win loop`) looping the card's rings;
 //! - `rate` (stage 2): the capture position against QPC
 //!   (`IAudioCaptureClient::GetBuffer`'s position and QPC time), as a rate
-//!   in ppm per window, for the steering gate.
+//!   in ppm per window, for the steering gate;
+//! - `play`: plays the round trip's pattern to the render endpoint only,
+//!   for `--seconds`, as an application playing into the card would (for
+//!   `anyway card` sending the card's outputs);
+//! - `check-wav`: checks a recording of that pattern (`anyway receive
+//!   --wav`) frame by frame as `roundtrip` checks the capture: every frame
+//!   exact, at one constant offset (`pattern.rs`). Runs on any system.
 //!
 //! The capture and render threads run at MMCSS "Pro Audio" priority and do
 //! no I/O: what they report is queued to a logger thread (`rtlog.rs`).
@@ -32,6 +38,7 @@ mod jumps;
 mod pattern;
 mod rate;
 mod speakers;
+mod wav;
 
 use clap::Parser;
 
@@ -40,6 +47,8 @@ enum Mode {
     Tone,
     Roundtrip,
     Rate,
+    Play,
+    CheckWav,
 }
 
 #[derive(Parser, Debug)]
@@ -102,6 +111,9 @@ struct Args {
     /// stdout. Errors still go to stderr.
     #[arg(long)]
     log: Option<std::path::PathBuf>,
+    /// check-wav: the recording to check (24-bit PCM or 32-bit float).
+    #[arg(long)]
+    wav: Option<std::path::PathBuf>,
 }
 
 fn main() {
@@ -110,7 +122,10 @@ fn main() {
 }
 
 #[cfg(not(windows))]
-fn run(_args: &Args) -> i32 {
+fn run(args: &Args) -> i32 {
+    if args.mode == Mode::CheckWav {
+        return check_wav(args);
+    }
     eprintln!("anyway-wincapture: WASAPI capture needs Windows");
     2
 }
@@ -123,6 +138,9 @@ fn run(args: &Args) -> i32 {
             return 2;
         }
     }
+    if args.mode == Mode::CheckWav {
+        return check_wav(args);
+    }
     match wasapi::run(args) {
         Ok(code) => code,
         Err(e) => {
@@ -130,6 +148,123 @@ fn run(args: &Args) -> i32 {
             2
         }
     }
+}
+
+/// Where a recording's first frame is put for the check: one wrap of the
+/// pattern's frame number in, less one. The check finds the pattern frame
+/// at or before the position it is at, within one wrap (a capture starts
+/// after the render), and a recording starts with whatever frame the
+/// player had reached, so its frames are taken to be this much later than
+/// their index in the file: right for a player that started up to
+/// 2^23 - 1 frames (174 s) before the recording did.
+const RECORDING_BASE: u64 = pattern::WRAP - 1;
+
+/// The pattern's check over every frame of a recording, at positions
+/// [`RECORDING_BASE`] plus the frame's index in the file.
+fn check_recording(recording: &wav::Wav) -> pattern::Check {
+    let mut check = pattern::Check::new();
+    for (index, frame) in recording
+        .samples
+        .chunks_exact(recording.channels)
+        .enumerate()
+    {
+        check.frame(RECORDING_BASE + index as u64, frame);
+    }
+    check.finish();
+    check
+}
+
+/// `check-wav`: reads `--wav`, checks it, prints the report; 0 when every
+/// frame after the pattern was found is exact at one offset and there is
+/// no zero run, 1 otherwise, 2 when the file cannot be read.
+fn check_wav(args: &Args) -> i32 {
+    let Some(path) = &args.wav else {
+        eprintln!("anyway-wincapture: check-wav needs --wav FILE");
+        return 2;
+    };
+    let recording = match std::fs::read(path)
+        .map_err(|e| e.to_string())
+        .and_then(|bytes| wav::read(&bytes))
+    {
+        Ok(recording) => recording,
+        Err(e) => {
+            eprintln!("anyway-wincapture: {}: {e}", path.display());
+            return 2;
+        }
+    };
+    let check = check_recording(&recording);
+    outln!(
+        "recording             {}: {} channels, {} Hz",
+        path.display(),
+        recording.channels,
+        recording.rate
+    );
+    outln!("frames                {}", check.frames);
+    outln!("leading zero frames   {}", check.leading_zeros);
+    outln!(
+        "before settled        {} frames (until {} matching frames in a row)",
+        check.before_settled,
+        pattern::SETTLE_FRAMES
+    );
+    outln!("checked frames        {}", check.checked);
+    // Positions in the file: the check's, less the base.
+    let base = RECORDING_BASE as i64;
+    let index = |position: u64| position as i64 - base;
+    outln!(
+        "offset                {:?} frames (file frame minus pattern frame)",
+        check.round_trip.map(|r| r - base)
+    );
+    outln!(
+        "offset changes        {} {:?}",
+        check.round_trip_change_count,
+        check
+            .round_trip_changes
+            .iter()
+            .map(|&(at, r)| (index(at), r - base))
+            .collect::<Vec<_>>()
+    );
+    outln!(
+        "wrong frames          {} (first at file frames {:?})",
+        check.wrong,
+        check
+            .first_wrong
+            .iter()
+            .map(|&at| index(at))
+            .collect::<Vec<_>>()
+    );
+    for run in &check.wrong_runs {
+        outln!(
+            "  wrong run           file frames [{}, {}) {} frames: {}",
+            index(run.start),
+            index(run.end),
+            run.frames(),
+            run.summary(None)
+        );
+    }
+    outln!("zero runs             {}", check.zero_run_count);
+    for z in check.zero_runs.iter().take(20) {
+        outln!(
+            "  zero run            at file frame {} for {} frames",
+            index(z.position),
+            z.frames
+        );
+    }
+    let exact = check.round_trip.is_some()
+        && check.wrong == 0
+        && check.round_trip_change_count == 0
+        && check.checked > 0;
+    let pass = exact && check.zero_run_count == 0;
+    outln!(
+        "RESULT                {}",
+        if pass {
+            "PASS (bit-exact, one constant offset, no zero runs)"
+        } else if exact {
+            "EXACT WITH ZERO RUNS"
+        } else {
+            "FAIL"
+        }
+    );
+    i32::from(!pass)
 }
 
 /// Prints the report and returns the exit status.
@@ -809,6 +944,9 @@ mod wasapi {
             if let Some(channels) = args.set_device_format {
                 return set_device_format(&args.device, channels);
             }
+            if args.mode == Mode::Play {
+                return play(args);
+            }
             let Some((client, format)) = open(eCapture, &args.device, args.list)? else {
                 return Ok(0);
             };
@@ -816,6 +954,7 @@ mod wasapi {
                 Mode::Tone => tone(args, &client, &format),
                 Mode::Roundtrip => roundtrip(args, &client, &format),
                 Mode::Rate => rate(args, &client, &format),
+                Mode::Play | Mode::CheckWav => unreachable!("handled above"),
             }
         }
     }
@@ -942,6 +1081,38 @@ mod wasapi {
             client.Stop().map_err(err("Stop"))?;
             Ok(stats)
         }
+    }
+
+    /// `play`: the pattern to the render endpoint (`--render-device`) for
+    /// `--seconds`, on a render thread as `roundtrip` plays it; then what
+    /// that thread saw.
+    fn play(args: &Args) -> Result<i32, String> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let written = Arc::new(AtomicU64::new(0));
+        let (render_log, render_logger) = start_logger(48_000, None);
+        let renderer = {
+            let (name, stop, written) = (args.render_device.clone(), stop.clone(), written.clone());
+            std::thread::spawn(move || render(name, stop, written, render_log))
+        };
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(args.seconds) && !renderer.is_finished() {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        stop.store(true, Ordering::Relaxed);
+        let rendered = renderer
+            .join()
+            .map_err(|_| "render thread panicked".to_string());
+        finish(render_logger, "render");
+        let stats = rendered??;
+        outln!("rendered frames       {}", written.load(Ordering::Relaxed));
+        outln!(
+            "render buffer         {} frames; longest pass {:.2} ms; least padding {} frames; ran dry {} times",
+            stats.buffer_frames,
+            stats.longest_gap.as_secs_f64() * 1e3,
+            stats.least_padding,
+            stats.dry
+        );
+        Ok(i32::from(stats.dry > 0))
     }
 
     unsafe fn roundtrip(
@@ -1162,5 +1333,52 @@ mod wasapi {
         clock_rate.finish();
         print_loop_stats(&stats, format.rate);
         Ok(0)
+    }
+}
+
+#[cfg(test)]
+mod check_wav_tests {
+    use super::*;
+
+    /// A recording of the pattern from frame `from`, after `zeros` frames
+    /// of silence, `frames` long, `channels` wide.
+    fn recording(zeros: usize, from: u64, frames: u64, channels: usize) -> wav::Wav {
+        let mut samples = vec![0.0; zeros * channels];
+        for n in from..from + frames {
+            for c in 0..channels {
+                samples.push(pattern::sample(n, c));
+            }
+        }
+        wav::Wav {
+            channels,
+            rate: 48_000,
+            samples,
+        }
+    }
+
+    #[test]
+    fn a_whole_recording_is_exact_at_one_offset() {
+        let check = check_recording(&recording(960, 123_456, 48_000, 2));
+        assert_eq!(check.leading_zeros, 960);
+        assert_eq!(
+            check.round_trip,
+            Some(RECORDING_BASE as i64 + 960 - 123_456)
+        );
+        assert_eq!((check.wrong, check.round_trip_change_count), (0, 0));
+        assert_eq!(check.zero_run_count, 0);
+        assert!(check.checked > 40_000, "{}", check.checked);
+    }
+
+    #[test]
+    fn a_changed_sample_or_a_dropped_frame_is_caught() {
+        let mut changed = recording(0, 0, 48_000, 2);
+        changed.samples[2 * 30_000 + 1] += 1.0 / 8_388_608.0;
+        let check = check_recording(&changed);
+        assert_eq!(check.wrong, 1);
+
+        let mut dropped = recording(0, 0, 48_000, 2);
+        dropped.samples.drain(2 * 30_000..2 * 30_001);
+        let check = check_recording(&dropped);
+        assert!(check.round_trip_change_count > 0 || check.wrong > 0);
     }
 }
