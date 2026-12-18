@@ -279,8 +279,10 @@ const MOST_UNWRITTEN_MS: u64 = 200;
 
 /// The most packets, in hundredths of those heard, counted late when the
 /// sender skipped none: above the longest stall seen on GitHub's macOS
-/// runners (133 ms of a second, in `media_clock`'s tests), far below the
-/// share a bridge reading too soon has late (nearly every packet).
+/// runners (133 ms, about 13 % of a second's packets, in `media_clock`'s
+/// tests; in 1,323 looks there the newest audio was a median 2 ms old and
+/// 9 times over 10 ms), far below the share a bridge reading too soon has
+/// late (nearly every packet).
 const MOST_LATE_PERCENT: u64 = 15;
 
 /// A feed's (packets, lost, late), while it is receiving.
@@ -304,16 +306,17 @@ fn feed_counts(feeds: &[(FeedId, FeedState)]) -> Option<(u64, u64, u64)> {
 /// more of them than those packets hold, in no more than
 /// [`SILENT_RUNS`] runs.
 ///
-/// Why silence is allowed at all: the bridge reads a feed 2 ms after a
-/// packet is due, whatever the card's lead (`least_delay` in the bridge's
-/// `rt.rs`: the lead, a packet, and 2 ms), so the 50 ms lead below keeps
-/// the bridge's own passes in time but gives the packets no more room. A
-/// packet the sender sends or the receive thread takes more than 2 ms late
-/// is silence on the card, counted late, as it is meant to be; a sender
-/// stalled for more than 100 ms skips the packets it missed, counted lost
-/// (`SendSession::send_next`). GitHub's macOS runners did both, at every
-/// rate: holes of zeros, 120 and 140 packets lost at 192 and 44.1 kHz in
-/// one run, and none counted at 96 kHz in another, its counts read before
+/// Why silence is allowed at all: with no PTP served the feed's stream is
+/// timed from its packets, and the bridge reads it 250 ms behind
+/// (`STREAM_RECORD_BEHIND_MS`, far past the card's least delay, `rt.rs`'s
+/// `least_delay`, which therefore plays no part here: a mutant reading at
+/// the card's lead alone heard no silence in 12 runs on CI). What leaves
+/// silence is a stall: a sender stalled for more than 100 ms skips the
+/// packets it missed, counted lost (`SendSession::send_next`); a receive
+/// thread stalled for longer than the room left stores its packets after
+/// the card took their frames, counted late. GitHub's macOS runners did
+/// so: holes of zeros, 111 to 140 packets lost at 44.1, 48 and 192 kHz,
+/// and none counted at 96 and 192 kHz, those counts read at once, before
 /// the late packets had come and been published. So the counts are read
 /// once the feed has taken 300 packets more than when the audio was heard,
 /// by when every packet of what was heard has come or been counted lost,
