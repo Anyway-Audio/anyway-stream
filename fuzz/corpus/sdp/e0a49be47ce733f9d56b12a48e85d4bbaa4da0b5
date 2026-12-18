@@ -1,0 +1,13 @@
+v=0
+o=- 5 7 IN IP4 198
+m=audio 5024/1 RTPap:97 L24/48000/2
+a=ptime:1
+a=medi
+a=mid:secondary/AVP 98
+c=IN IP4 239.1.2.3/15
+a=sroucct==0
+a=s:98 L
+a=fraptv==sy00
+a=rtp1
+a=ptime:0.125
+a=sy100 r1w/90000

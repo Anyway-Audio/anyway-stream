@@ -1,0 +1,8 @@
+v=0
+o=- 77 5 IN IP4 secondary
+m=audio 2502 RTP/AVP 97
+c=IN IP4 239.69.1.132
+a=rtpmap:97 L24/48000/2
+a=pt04 RTP/AVP =rtpmap0:97 ime:0
+a=ts-refclk:ptp=IEEE15:00-1D-C1-FF-FE-12-34-56
+a0:.=98.51.100.5indary

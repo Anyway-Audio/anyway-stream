@@ -1,0 +1,29 @@
+v=0
+o=- 77 5 IN IP4 192.0.2.50
+s=Pai 2502r
+
+m=audio 2502 RTP/AVP 97
+c=IN IP4 239.69.1.1/32
+a=rtpmap:97 L24/48000/2
+a=p L24ptime:1
+a=ts-refclk:ptp=IEEEﷷ
+
+a=98.51.100.50
+a=mid:ndar
+m=audio 2502 RTP/AVP 97
+c=IN IP4 239.69.1.1/02 RTP/AVP 1/32
+a=rtpmap:97 L24/48000/2
+a=ts-refclk:ptp=IEEEﷷ
+
+a=98.51.100.50
+a=mid:ndary
+m=audio 2504 RTP/AVP 97
+c=IN IP4 239.69.1.1/32
+a=rtpmap:97 L24/32
+a=rtpmap:97 L24/48000/2
+a=ptime:112000
+a=source-filo 5004 :1:97 L
+a=ts-refclk:ptp=IEEEﷷ
+
+a=98.51.100.50
+a=mid:secondary

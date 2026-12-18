@@ -1,0 +1,11 @@
+v=0
+o=- 5 7 IN IP4 198.51.100.9rect=
+a=source-filter: incl IN IP4 239.1.2.3 
+a=me:direct=
+a=source-filter: incl IN IP4 2t=
+a=source-filter: incl IN IP4 2l3.3 
+a=medirect=
+a=source-filter: incl IN IP4 2ramecount:6
+a:direct=
+a=source-filter: incl IN IP4 2rameount:6
+a=ptime:0.1aw/90000

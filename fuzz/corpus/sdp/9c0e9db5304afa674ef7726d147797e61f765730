@@ -1,0 +1,8 @@
+v=0
+o=- 1311738122 1311738121 IN IP4 192.0.22
+c=IN IP4 239.69.83.67/32ante
+m=audio 5004 RtP/AVP 97
+i=2 channrecvonly
+a=rtpmap:97 L24/48000/2
+a=ptime:1
+a=ts-refclk:ptp=IEEE1588-2008:00-1D-C1-FF-FE-1(-34-56:1=0direct=142410716

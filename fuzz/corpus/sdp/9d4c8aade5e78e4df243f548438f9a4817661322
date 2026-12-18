@@ -1,0 +1,45 @@
+v=0
+o=- 77 5 IN IP4 192.0.2.50
+s=Pa000/2
+a=ptime:1
+a=ts-refclk:I
+a=fclk:I
+a=group:DUP primary secondary
+m=audio 5/04 RTP/AVP 97
+c=IN IP4 239.69.0.1/32
+a=rtpmap:97 L24/48000/2
+a=ptime:1
+a=mediaclk:v=¾
+direct=0500
+a=source-filte:DUP primary secondary
+m=audio 5/04 RTP/AVP 97
+c=IN IP4 239.69.0.1/32
+a=rtpmap:97 L24/48000/2
+a=ptime:1
+a=mediaclk:direct=097 L24/48000/2
+a=ptime:1
+a=mediaclk:dir=groupefclk:I
+a=group:DUP primary secondary
+m=audio 5/04 RTP/AVP 97
+c=IN IP4 239.69.0.1/32
+a=rtpmap:97 L24/48000/2
+a=ptime:1
+a=mediaclk:dicert=050oupefclk:I
+a=group:DUP primary secondary
+m=audio 5/04 RTP/AVP 97
+c=IN IP4 239.69.0.1/32
+a=rtpmap:97 L24/48000/2
+a=ptime:1
+a=mediaclk:v=¾
+direct=0500
+a=source-filte:DUP primary secondary
+m=audio 5/04 RTP/AVP 97
+c=IN IP4 239.69.0.1/32
+a=rtpmap:97 L24/48000/2
+a=ptime:1
+a=mediaclk:direct=0250/32
+a0=rtpmap00/2
+a=ptime:1
+a=mediaclk:direct=0500
+a=source-filter.50
+a=mid:secondary

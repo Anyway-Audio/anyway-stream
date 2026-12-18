@@ -1,0 +1,4 @@
+v=0
+o=- 5 7 IN IP4 18-2008
+m=audio 5004/1 RTP/AVP 98
+a=rtpmap:98 /24/47999/8a=fra R0

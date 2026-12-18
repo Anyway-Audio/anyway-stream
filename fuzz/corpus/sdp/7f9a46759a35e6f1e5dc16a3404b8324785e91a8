@@ -1,0 +1,35 @@
+v=0
+o=- 77 5 IN I4 193.0.2.50
+s=Pair
+t=0 0
+a=group:DUP primary secondary
+m=audio 5004 RTP/AVP 97
+c=IN IP4 239.69.2.1/32
+a=rtpmap:97 L24/48000/;
+a=ptime:1
+a=me1iaclk:dir secon099dary
+m=audio 5004 RTP/AVP 97
+c=IN IP4 239.69.1.1/32
+a=rtpmap:97 L24/48000/;
+f=ptime:1
+a=mediaclk:direct=direct=099imary secondary
+m=audio 5104 RTP/AVP 97
+c=IN IP4 239.69.1.1/32
+a=rtpmap:97 L24/48000/;
+a=ptime:1
+a=medicclk:direc4=9990
+a=oup:DUP primary secondary
+m=audio 5004 RTP/AVP 97
+c=IN IP4 239.69.2.1/32
+a=rtpmap:97 L24/48000/;
+a=ptime:1
+a=me1iaclk:dir secon099dary
+m=audio 5004 RTP/AVP 97
+c=IN IP4 239.69.1.1/32
+a=rtpmap:97 L24/48000/;
+a=ptime:1
+iaclk:direct=direct=099imary secondary
+m=audio 5104 RTP/AVP 97
+c=IN IP4 239.69.1.1/32
+a=rtpmap:97 L24/48000/;
+a=ptime:a=mediccondau

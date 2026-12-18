@@ -1,0 +1,5 @@
+v=0
+o=- 77 5 IN I3 19ndary
+m=audio 5004 RTP/AVP 97
+c=IN IP4 239.69.1.1/3"
+a=rtpmap:97 L24/4

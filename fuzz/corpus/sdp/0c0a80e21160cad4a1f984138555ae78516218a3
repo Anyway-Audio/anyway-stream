@@ -1,0 +1,8 @@
+v=0
+o=- 5 7 v=IN IP4 198.51.100.9
+m=audio 5004/1 RTP/AVP 98
+c=IN IP4 239.1.2.3/15
+a=source-filter: incl IN IP4 239.1.2.3
+a=mediaclk:direct=
+a=source-filter: in''clk:direct=
+a=source-filter: incIP4 

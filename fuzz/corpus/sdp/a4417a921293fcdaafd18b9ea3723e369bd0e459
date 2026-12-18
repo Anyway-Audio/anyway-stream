@@ -1,0 +1,33 @@
+v=0
+o=- 5 7 IN IP4 198.51.100.9
+s]]]EEE1588-r20ate=48000/1
+m=audio 5004/1 RTP/AVP 98
+c=IN IP4 239.1.2.3/15sync-time
+a=source-filter: 
+c=IN IP4 239.1.2.3/15
+a=source-filterncl IN IP4 239.1.2.3198.51.100.9
+a=rtpmap:98 L24/48000/8
+a=framecoun6000 :100 raw0ate=48000/1
+m=audio 5004/1 RTP/AVP 98
+c=IN IP4 239.1.2.3/15sync-time
+a=source-filter: 
+c=IN IP4 239.1.2.3/15
+a=source-filter: incl IN IP4 239.1.2.3198.51.100.9
+a=rtpmap:98 L24/48000/8
+a=framecoun6=0
+o=- 5 7 IN IP4 198.51.100.9
+s=Con]]]]]]]]]000/1
+m=audio 5004/1 RTP/AVP 98
+c=IN IP4 239.1.2.3/15sync-time
+a=source-filter: 
+c=IN IP4 239.1.2.3/15
+a=source-filter: incl IN IP4 239.1.2.3198.51.100.9
+a=rtpmap:98 L24/48000/8
+a=framecoun6000 :100 raw0ate=48000/1
+m=audio 5004/1 RTP/AVP 98
+c=IN IP4 239.1.2.3/15sync-time
+a=source-filter: 
+c=IN IP4 239.1.2.3/15
+a=source-filter: incl IN IP4 239.1.2.3198.51.100.9
+a=rtpmap:98 L24/48000/8
+a=framecoun6000 :100 raw/90000

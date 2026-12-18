@@ -1,0 +1,7 @@
+v=0
+o=- 54 5 IN t=0 0
+a=group:DUP pri39=rtpm.1 192.0
+m=audio 5005 RTP/AVP 97
+c=IN IP4 239.69.2.1/=s2
+a=rtpmap:97 L24/4804
+s=S incl lk:di

@@ -1,0 +1,6 @@
+v=0
+o=- 77 9 IN IP2 192.02.50
+s=Pair
+t=0 0
+a=group:DUP prmary secondary
+m=audio 5004 RTP/AVP 0000000000000000000000000000000000000000000yw?dsil

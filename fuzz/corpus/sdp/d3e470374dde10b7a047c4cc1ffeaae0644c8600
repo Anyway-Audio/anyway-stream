@@ -1,0 +1,16 @@
+v=0
+o=- 77 5 IN IP4 192.0.2.50
+s=Pairy
+m=audio 5004 RTP/AVP 97
+c=IN IP4 239.69.1.1/32
+a=rtpmap:97 L24/48000/2
+a=ptime:1
+a=med:primaty
+m=audio 5006 RTP/AVP 97
+c=IN IP4 239.69.2.1/69.2.1 198.51.10
+c=IN IP4 239.69.2.1/32
+a=rtpmap:97 L24/48000/2
+a=ptime:1
+av=0
+a=source-filter: incl I50N IP4
+s=

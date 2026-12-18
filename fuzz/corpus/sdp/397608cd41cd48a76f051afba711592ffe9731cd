@@ -1,0 +1,13 @@
+vt=0 0
+a=keyw|:Dante
+m=audio 5005 RTP/AVP 69
+i=2 31320540 RTP/AVP 97
+i=2 c
+i=2  13132
+i=hann
+i=2 173812 192.0.2.50
+s=Stagebox : 
+i=o 5104 RTP/AVP 97
+i=2 chlyP5 2P 97
+i=o 5 e
+m

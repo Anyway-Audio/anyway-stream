@@ -1,0 +1,8 @@
+v=0
+o=- 5 7 IN I rate=48000/1
+m=audio 5004/ RTP/AVP 98.9
+a=rtpmap:98 L0/8
+a=f:0.1ime
+m=audio 5004/ RTP/AVP 98.9
+a=rtpmap:98 L0/8
+a=f:0.1ime:0 raw/9000

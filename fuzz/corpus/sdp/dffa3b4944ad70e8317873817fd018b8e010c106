@@ -1,0 +1,5 @@
+v=0
+o=- 5 7 IN IP4 19p
+m=audio 5004/1 SAVPRTP/AVP 9851.100.9
+a=rtpmap:98 L24/480080/
+a=framecou90000
