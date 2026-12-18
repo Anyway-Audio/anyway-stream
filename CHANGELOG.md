@@ -5,7 +5,101 @@ What a user of each crate will notice, release by release. The README's
 0.1.0-beta.1 are alphas: any release may break the API, and each break is
 marked **Breaking**. From beta 1 see "What beta means" below.
 
+Paradiso was renamed Anyway Stream (the library and the `anyway` command)
+and Anyway Card (the sound cards) on 2026-12-17. Entries below this note
+that name `paradiso`, `paradiso-proto` and the other old names were written
+under them and stay as written.
+
 ## Unreleased
+
+### Renamed
+
+| Old | New |
+|---|---|
+| `paradiso` | `anyway-stream` (lib `anyway_stream`) |
+| `paradiso-proto` | `anyway-stream-proto` (`anyway_stream_proto`), still frozen |
+| `paradiso-dns` | `anyway-dns` (`anyway_dns`), still frozen |
+| `paradiso-audio` | `anyway-stream-audio` (`anyway_stream_audio`) |
+| `paradiso-card-bridge` | `anyway-card-bridge` (`anyway_card_bridge`) |
+| `paradiso-card-layout` | `anyway-card-layout` (`anyway_card_layout`) |
+| `paradiso-card` | `anyway-card` (`anyway_card`) |
+| `paradiso-card-plugin` (not published) | `anyway-card-plugin` |
+| `paradiso-card-tool` (not published), command `paradiso-card` | `anyway-card-tool`, command `anyway-card` |
+| `paradiso-cli`, command `paradiso` | `anyway-cli`, command `anyway` |
+| `paradiso-bench`, `paradiso-wincapture`, `paradiso-fuzz` (not published) | `anyway-bench`, `anyway-wincapture`, `anyway-stream-fuzz` |
+| repository `TheChaseFiore/paradiso` | `Anyway-Audio/anyway-stream` (after the transfer) |
+
+`anyway-stream-proto` and `anyway-dns` continue `paradiso-proto` and
+`paradiso-dns`: the frozen API of beta.1 and beta.2 carries over unchanged,
+and the only differences are the crate names and the values listed under
+"Changed" below. The old crates will get a last release that re-exports the
+new ones. `docs/migrating-to-1.0.md` has a "Renamed" section for callers.
+
+### Changed (the rename: what other equipment or installed copies can see)
+
+Each of these changes a string or a default that was visible outside the
+source. "Still read" means the old form is accepted, so nothing breaks for
+a tester who has not updated the other end.
+
+- **SDP encoding name of 32-bit float** (`anyway-stream-proto`, frozen crate,
+  a changed value of a released const): `F32_NAME` is now `x.anyway-F32`,
+  was `x.paradiso-F32`. `Encoding::from_name` still reads the old name, in
+  any case (new const `F32_NAME_LEGACY`, an addition); only the new one is
+  written. A receiver of an earlier beta refuses a stream from this
+  version's sender that uses F32 (other makers already refuse it).
+- **SDP authentication attribute** (feature `srtp`, not reachable by default):
+  `a=x-paradiso-sdp-auth` is now `a=x-anyway-sdp-auth`; `SDP_AUTH_ATTRIBUTE`
+  changed value. Not read under the old name: nothing shipped uses it. The key
+  file's first line is `anyway-key 1`, was `paradiso-key 1`, likewise.
+- **Kept on purpose:** the HKDF label `paradiso sdp-auth 1` (changing it would
+  derive different keys for no gain) and the PTP clock identity label
+  `paradiso clock identity 1` (changing it would change every Mac's PTP clock
+  identity once).
+- **Default stream names** (SAP/SDP `s=`, as other makers' controllers show
+  them): `anyway send` is `Anyway` (was `Paradiso`), `--name` for the tone is
+  `Anyway tone` (was `Paradiso tone`), `anyway receive --card` is `Anyway in`
+  (was `Paradiso in`). Anything that subscribes by the old default name must
+  say it. Bench streams are `anyway-bench A <id>` and `B`.
+- **The command** is `anyway` (was `paradiso`); `anyway NAME ...` runs
+  `anyway-NAME ...` from PATH (`anyway route`, `anyway control`). The bench
+  report file is `anyway-bench-report.txt` (was `paradiso-bench-report.txt`).
+- **PipeWire card names** (Linux): the card is "Anyway Card" (was "Paradiso
+  bridge"), its streams `anyway-card` (was `paradiso-bridge`), the `send
+  --card` node `anyway` (was `paradiso`). WirePlumber rules, `pw-link`
+  scripts and saved DAW connections that name the old nodes stop matching.
+  The shared-graph survey recognises this process's nodes by process id, not
+  name, so it treats another program's card under either name alike.
+- **macOS Anyway Card** (installed Macs; see `macos-driver/docs/sound-card.md`):
+  bundle `Anyway.driver` (was `Paradiso.driver`), identifier `audio.anyway.card`
+  (was `audio.paradiso.card`), factory `AnywayCard_Create`, device "Anyway
+  Card" by "Anyway Audio", channels "Anyway Card 1" to "Anyway Card 64", model
+  UID `AnywayCard_Model`, shared memory `/anyway-card` and layout version 2
+  (was `/paradiso-card`, 1). **The device UID `ParadisoCard_UID` is kept** for
+  one release so that default devices, aggregates and per-app choices survive.
+  `install.sh` removes an installed `Paradiso.driver` (otherwise Core Audio
+  shows two cards) and `uninstall.sh` removes both; a program of the first
+  generation looks for `/paradiso-card`, so it reports the card as not
+  installed (installing the matching `anyway` fixes it); layout 2 guards
+  against a mismatched region. The install script's test-seam
+  variables are `ANYWAY_CARD_TEST_*`.
+- **Windows Anyway Card** (stage 1, never installed anywhere): hardware ID
+  `Root\AnywayCard`, service and driver file `AnywayCard`, endpoint circuits
+  `AnywayRender` and `AnywayCapture`, names "Anyway Card" by "Anyway Audio",
+  C prefix `Anyway` and macros `ANYWAY_*`. `anyway-wincapture` filters on
+  "Anyway Card".
+- **Environment variables:** every `PARADISO_*` is now `ANYWAY_STREAM_*`
+  (`ANYWAY_STREAM_TEST_INTERFACE`, `ANYWAY_STREAM_PTP_TESTS`,
+  `ANYWAY_STREAM_MDNS_TESTS`, `ANYWAY_STREAM_PRIVACY_DENYLIST`, ...). The old
+  name is still read, with a note on stderr, for one release, by the
+  privacy-scan and by the tests that read one; the macOS installer's test
+  hooks are `ANYWAY_CARD_TEST_*` and have no fallback (they exist only for
+  `macos-driver/tests/install_sandbox.sh`).
+- **CI:** the two required job names, "MSRV, Linux (1.88; paradiso-dns 1.85)"
+  and "Semver (blocking for paradiso-proto and paradiso-dns from beta)", are
+  unchanged on purpose: the owner renames them with the ruleset, last.
+  `scripts/semver-report.sh` takes the baseline of a crate that is not yet on
+  crates.io under its new name from the old crate, renamed, and reports (does
+  not block) while it does.
 
 ### Changed (licence)
 

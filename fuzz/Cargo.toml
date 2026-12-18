@@ -4,23 +4,23 @@
 # cargo-fuzz targets for every parser of network input. Its own workspace:
 # it is not a member of the repository's, and has a lockfile of its own.
 [package]
-name = "paradiso-fuzz"
+name = "anyway-stream-fuzz"
 version = "0.0.0"
 edition = "2021"
 license = "AGPL-3.0-or-later"
 publish = false
-description = "Fuzz targets for Paradiso's parsers of network input. Not published."
+description = "Fuzz targets for Anyway Stream's parsers of network input. Not published."
 
 [package.metadata]
 cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-paradiso-proto = { path = "../crates/paradiso-proto" }
-paradiso-dns = { path = "../crates/paradiso-dns" }
+anyway-stream-proto = { path = "../crates/anyway-stream-proto" }
+anyway-dns = { path = "../crates/anyway-dns" }
 # For the AM824 reader and the receiver, which interpret what the parsers
 # read (no I/O is used).
-paradiso = { path = "../crates/paradiso" }
+anyway-stream = { path = "../crates/anyway-stream" }
 
 [workspace]
 

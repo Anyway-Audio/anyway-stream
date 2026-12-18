@@ -1,6 +1,6 @@
 # Testing against hardware
 
-How to check Paradiso against a real device, what has been checked so far,
+How to check Anyway Stream against a real device, what has been checked so far,
 and how to carry on from another machine. Written so that someone (or an
 assistant) starting cold on a Linux laptop has everything needed.
 
@@ -16,7 +16,7 @@ assistant) starting cold on a Linux laptop has everything needed.
 Before unplugging the network adapter from the Mac: Dante Controller must
 still be able to reach the AVIO, so put the Mac's Wi-Fi on the same network
 (VLAN) as the AVIO first. Without that, the steps that need Dante
-Controller (routing Paradiso's stream to the AVIO, watching its clock
+Controller (routing Anyway Stream's stream to the AVIO, watching its clock
 status) cannot be done while the adapter is on the Linux machine.
 
 ## What has been checked (2026-12-12, macOS, through one switch)
@@ -26,7 +26,7 @@ status) cannot be done while the adapter is on the Linux machine.
 | Follow the AVIO's PTP clock | Pass. Locks in a few seconds; jitter 40-100 µs with the USB adapter and kernel arrival timestamps. The AVIO announces priority 249/120, class 248. |
 | Find its stream over SAP | Pass. Listed as L24/48000/2, 1 ms, port 5004, group 239.69.x.x. |
 | Receive it with a tone playing into the AVIO, 45 s | Pass. 44,980 packets, none lost, late or reordered, no gaps; PTP jitter 25-33 µs. The received tone is 1000.0000 Hz at -20.0 dBFS with no breaks. The AVIO's USB side is 16-bit, so a 24-bit file is rounded on the way in. |
-| Send to the AVIO | Open. Dante Controller listed Paradiso's stream as an AES67 transmitter once, on 2026-12-13, with Dante Controller on the wired interface and a send running (`paradiso card --send`). The AVIO playing a stream sent from the Mac is still unchecked. See "Known problems". |
+| Send to the AVIO | Open. Dante Controller listed Anyway Stream's stream as an AES67 transmitter once, on 2026-12-13, with Dante Controller on the wired interface and a send running (`anyway card --send`). The AVIO playing a stream sent from the Mac is still unchecked. See "Known problems". |
 
 Not yet checked on macOS: the AVIO accepting our stream, clock roles, long
 runs.
@@ -46,12 +46,12 @@ checks are those under "The checks, in order".
 | 2.2 Find its stream | Pass. |
 | 2.3 Receive a tone played into the AVIO, 60 s | Pass. 59,982 packets, none lost, late or reordered. The file holds 999.9999 Hz on both channels, no breaks, true 24-bit. |
 | 2.4 The same, played on the laptop's speakers | Pass after fixes (#14). At the then default of 40 ms the speakers' own buffering left a negative margin and part of every block was silence; the default is now the card's own delay, measured, plus 10 ms (53 ms here, margin +9 ms, no resyncs). The maintainer listened: clean. |
-| 2.5 Receive for one hour | Pass, for eight hours (2026-12-14, on Fedora 45 after an upgrade from 44, a build of main at ea01724, `receive --no-serve --seconds 28800`, unattended, sleep inhibited, the laptop busy with builds): 28,799,530 packets, none lost, late, reordered or duplicate, no sender restart; PTP locked on all 28,800 status lines, jitter 4.7 µs on average. The AVIO sends silence, so the audio was not checked. Before that, the first try stopped 71 s in and never resumed, for a reason outside Paradiso: the laptop's firewall dropped IGMP (see "Setting up"). |
+| 2.5 Receive for one hour | Pass, for eight hours (2026-12-14, on Fedora 45 after an upgrade from 44, a build of main at ea01724, `receive --no-serve --seconds 28800`, unattended, sleep inhibited, the laptop busy with builds): 28,799,530 packets, none lost, late, reordered or duplicate, no sender restart; PTP locked on all 28,800 status lines, jitter 4.7 µs on average. The AVIO sends silence, so the audio was not checked. Before that, the first try stopped 71 s in and never resumed, for a reason outside Anyway Stream: the laptop's firewall dropped IGMP (see "Setting up"). |
 | 3.1 Send | Pass. Dante Controller lists a stream sent from Linux as an AES67 source, and the AVIO subscribes to it with no clock warning. Seen with the laptop on Wi-Fi (below); on the wire only the sender's side was measured: 49 s on the AVIO's clock, packets 0.006 ms late typically, 0.02 ms at worst, no resyncs (with #24; before it, some runs had a fifth of their packets 0.3 to 0.7 ms late). |
 | 3.2 The AVIO plays our stream | Pass on the wire. With the laptop sending from the wired adapter and real-time permission, the AVIO played the tone for 302 s, recorded from its USB side: 1000.0000 Hz, -20.00 dBFS, THD+N -129.5 dB on both channels, with no silences or steps. The sender followed the AVIO's clock with 6 to 9 µs of jitter; in those five minutes six packets left 0.26 to 0.46 ms late and the rest within 0.25 ms. Dante Controller was not watching (it needs the one wired adapter), so its latency figures and warnings were not read; the AVIO took the stream up by itself because it was sent to the address it had subscribed to over Wi-Fi (`--dest`). Not over Wi-Fi: with the laptop sending over Wi-Fi, the AVIO played the tone on both channels, recorded from its USB side, but in pieces: about a quarter to a half of the recording was silence, most of it holes of 1 to 5 ms and a few of over 100 ms. The AVIO allowed 2 ms; Dante Controller showed the packets taking 19.8 ms on average and 174 ms at most. So a stream sent over Wi-Fi does not suit a Dante receiver. |
-| 3.3 An hour of 3.2 | Not passed. A run was stopped at 20 minutes: the AVIO played the tone but dropped 1 or 2 ms of it 286 times (about 450 ms in all), because the sender now and then sent two packets about 2 ms late and the AVIO allows 2 ms. The cause is outside Paradiso, in this laptop's display driver; see "Known problems". |
+| 3.3 An hour of 3.2 | Not passed. A run was stopped at 20 minutes: the AVIO played the tone but dropped 1 or 2 ms of it 286 times (about 450 ms in all), because the sender now and then sent two packets about 2 ms late and the AVIO allows 2 ms. The cause is outside Anyway Stream, in this laptop's display driver; see "Known problems". |
 | 4.1 Grandmaster-capable at the default priority | Pass. Stays a follower of the AVIO. |
-| 4.2 Grandmaster at priority 100 | The AVIO follows an outside PTPv2 master: once Paradiso took over, the AVIO's own announcement named Paradiso's clock, and its stream, received for 30 s on that clock, lost nothing (29,977 packets). Paradiso's identity was the same in three runs. When Paradiso stopped, the AVIO was grandmaster again within about 20 s. |
+| 4.2 Grandmaster at priority 100 | The AVIO follows an outside PTPv2 master: once Anyway Stream took over, the AVIO's own announcement named Anyway Stream's clock, and its stream, received for 30 s on that clock, lost nothing (29,977 packets). Anyway Stream's identity was the same in three runs. When Anyway Stream stopped, the AVIO was grandmaster again within about 20 s. |
 | 4.3 Pull the AVIO's cable | Pass. With the cable out for 10 s the sender said "PTP no master" for 19 s, was locking for 2 s, then locked again (jitter 4 to 5 µs); it kept sending throughout, with no resync and no restart. The AVIO's output was silent for 21.1 s and then played the tone again by itself, clean for the 66 s recorded after. |
 | The PipeWire sound card (`send --card`) on the AVIO's clock | Pass; see `linux-sound-card.md`. The AVIO plays what a program plays into the card: clean for 2 minutes, and for 5 minutes but for one 5 ms silence, cause not known. |
 
@@ -63,9 +63,9 @@ checks are those under "The checks, in order".
   PoE off on the AVIO's switch port, so the computer powers it. It then
   appears as "Dante USB I/O Module". Expect the same on Linux; check with
   `lsusb` and `aplay -l`.
-- **Dante Controller did not list Paradiso's stream** (on the Mac, at
+- **Dante Controller did not list Anyway Stream's stream** (on the Mac, at
   first). It listed it once, as an AES67 transmitter, on 2026-12-13, with
-  Dante Controller on the wired interface and a send running (`paradiso
+  Dante Controller on the wired interface and a send running (`anyway-stream
   card --send`). A stream sent from Linux was listed earlier (check 3.1,
   the laptop on Wi-Fi). The AVIO playing a stream sent from the Mac is
   still unchecked. Found before that: with both Wi-Fi and the wired
@@ -99,34 +99,34 @@ checks are those under "The checks, in order".
   left more than 0.6 ms late in about 18 minutes of sending, which is
   encouraging and not proof, and an hour has not been run. Not yet tried: a
   receiver set to 5 ms, which should ride through it.
-  Paradiso cannot prevent it from inside.
-- **The first status line of `paradiso receive` shows gaps of about 18 ms.**
+  Anyway Stream cannot prevent it from inside.
+- **The first status line of `anyway receive` shows gaps of about 18 ms.**
   Start-up only: reading begins before the first packets are in. To fix.
 
 ## Setting up the Linux machine
 
     sudo dnf install -y gcc alsa-lib-devel git ethtool tcpdump alsa-utils
     curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh     # if Rust is not installed
-    git clone https://github.com/TheChaseFiore/paradiso && cd paradiso
+    git clone https://github.com/Anyway-Audio/anyway-stream && cd anyway-stream
     cargo test --release          # first run of the tests on Linux: record every failure
     cargo build --release
 
-The tests that send and receive real multicast (`crates/paradiso/tests/sessions.rs`
+The tests that send and receive real multicast (`crates/anyway-stream/tests/sessions.rs`
 and one in `receive_session.rs`) run on the loopback interface by default,
 so that no device on a real audio network hears their announcements and
 audio (groups 239.69.250.x, and SAP's 239.255.255.255). The first of them
 checks that multicast works on loopback by sending one packet to a private
 group and hearing it; if it does not, they print `skipped: set
-PARADISO_TEST_INTERFACE` and pass without running. To run them on a real
+ANYWAY_STREAM_TEST_INTERFACE` and pass without running. To run them on a real
 interface, say which by its IPv4 address, on a network where that does no
 harm:
 
-    PARADISO_TEST_INTERFACE=192.0.2.10 cargo test -p paradiso --test sessions
+    ANYWAY_STREAM_TEST_INTERFACE=192.0.2.10 cargo test -p anyway-stream --test sessions
 
 The variable is never guessed from the machine's interfaces. A value that is
 not an IPv4 address fails the tests.
 
-The firewall will silently drop what Paradiso listens for. Fedora
+The firewall will silently drop what Anyway Stream listens for. Fedora
 Workstation's default zone already opens UDP ports 1025 and up, so there
 only the PTP line is needed; the rest are for stricter zones. For the test
 session, on the wired interface's zone:
@@ -151,13 +151,13 @@ counted as lost. With the line added it ran on.
 
 Two things need permission on Linux, and one command gives both:
 
-    sudo setcap cap_net_bind_service,cap_sys_nice+ep target/release/paradiso
+    sudo setcap cap_net_bind_service,cap_sys_nice+ep target/release/anyway
 
 - PTP's ports (319 and 320) are below 1024, which Linux keeps for root.
   Without `cap_net_bind_service`, anything that follows or serves the
   clock (`ptp`, and `receive` or `send` of a PTP stream) stops with an
   error naming the ports. macOS does not ask.
-- Real-time scheduling. Without `cap_sys_nice`, `paradiso send` says it
+- Real-time scheduling. Without `cap_sys_nice`, `anyway send` says it
   was refused and timing is looser.
 
 A second `setcap` replaces the first rather than adding to it, and a
@@ -165,19 +165,19 @@ rebuild removes both: build first, then run it again.
 
 ## The checks, in order
 
-`A` below is the wired adapter's address, from `target/release/paradiso
+`A` below is the wired adapter's address, from `target/release/anyway
 interfaces`. Every command takes `--interface A`. Keep the exact command and
 its last ten lines for each step.
 
 ### 1. Linux itself
 
 1. `cargo test --release` passes. Also run the one test that needs the
-   internet: `cargo test -p paradiso --release -- --ignored real_dns`.
+   internet: `cargo test -p anyway-stream --release -- --ignored real_dns`.
 2. `ethtool -T <adapter>`: record what timestamps the adapter offers. This
    decides whether hardware timestamps can be built with this bench.
 3. `lsusb` and `aplay -l` with the AVIO's USB plugged in: is it a sound
    card here? With PoE on and with PoE off.
-4. `target/release/paradiso devices`: are the AVIO's input and output
+4. `target/release/anyway devices`: are the AVIO's input and output
    listed, and at 48000 Hz? (PipeWire may own the card; that is fine if
    it is listed.)
 
@@ -185,9 +185,9 @@ its last ten lines for each step.
 
 | # | Do | Pass |
 |---|---|---|
-| 2.1 | `paradiso ptp --interface A --seconds 120` | Says "arrivals stamped by the kernel" (first real run of that path on Linux). Locks within 15 s. Record delay, jitter, drift; compare with the Mac's 40-100 µs. |
-| 2.2 | `paradiso discover --interface A` | The AVIO's flow is listed within 35 s. |
-| 2.3 | Play a tone into the AVIO: `speaker-test -D <AVIO device> -c 2 -t sine -f 1000` (set a modest level with `alsamixer`). Then `paradiso receive "AVIO" --interface A --wav avio.wav --seconds 60` | 1000 pkt/s, lost 0, late 0, gaps 0 after the first line. Peak is not "silent". The WAV holds an unbroken 1 kHz tone. |
+| 2.1 | `anyway ptp --interface A --seconds 120` | Says "arrivals stamped by the kernel" (first real run of that path on Linux). Locks within 15 s. Record delay, jitter, drift; compare with the Mac's 40-100 µs. |
+| 2.2 | `anyway discover --interface A` | The AVIO's flow is listed within 35 s. |
+| 2.3 | Play a tone into the AVIO: `speaker-test -D <AVIO device> -c 2 -t sine -f 1000` (set a modest level with `alsamixer`). Then `anyway receive "AVIO" --interface A --wav avio.wav --seconds 60` | 1000 pkt/s, lost 0, late 0, gaps 0 after the first line. Peak is not "silent". The WAV holds an unbroken 1 kHz tone. |
 | 2.4 | 2.3 with `--play --device "<built-in speakers>"` | Margin stays positive at the default (the card's own delay, measured, plus 10 ms); resyncs 0; sounds clean. |
 | 2.5 | 2.3 for one hour (`--seconds 3600`) | Same figures throughout; the "card" ppm figure settles and stays. |
 
@@ -195,7 +195,7 @@ its last ten lines for each step.
 
 | # | Do | Pass |
 |---|---|---|
-| 3.1 | `paradiso send --interface A --name "Paradiso test" --level -20` | Dante Controller lists "Paradiso test" as an AES67 source. First proof that a real device accepts our announcement. |
+| 3.1 | `anyway send --interface A --name "Anyway test" --level -20` | Dante Controller lists "Anyway test" as an AES67 source. First proof that a real device accepts our announcement. |
 | 3.2 | Route it to the AVIO's two receive channels. Record the AVIO's input: `arecord -D <AVIO device> -f S24_3LE -r 48000 -c 2 -d 30 in.wav` | Subscription goes green; no clock or late-packet warnings; the recording is a clean tone. |
 | 3.3 | Leave 3.2 running an hour; read the subscription's latency histogram. | No late packets. |
 
@@ -207,10 +207,10 @@ capture of both announcements for comparison:
 
 | # | Do | What we learn |
 |---|---|---|
-| 4.1 | `paradiso ptp --grandmaster --interface A` | Paradiso should stay a follower: the AVIO (priority 249) outranks the default 254. |
-| 4.2 | `paradiso ptp --grandmaster --priority1 100 --interface A` | Whether the AVIO follows an outside PTPv2 master (watch Clock Status in Dante Controller). Either answer is a result. Paradiso's identity should come from the adapter's hardware address and be the same every run. |
-| 4.3 | With 3.2 running, pull the AVIO's network cable for 10 s. | Paradiso reports it, relocks, and carries on without a restart. |
-| 4.4 | 4.2 with the default `--ptp-minor-version 1` (IEEE 1588-2019 headers) | Whether the AVIO still follows when every message says PTP 2.1. Then 3.2 at the default (Paradiso following the AVIO): the status line should read `(v2.0)` for the AVIO's version, and the AVIO should answer Paradiso's Delay_Req. If either fails, 2.1 goes back off by default. Both checks done and met (record: Linux, Paradiso sent 600 s and a Pi running Paradiso received it, 0 lost, and Paradiso received an AVIO stream 600 s at 2.1, 0 lost, 0 late, the AVIO's grandmaster answering its 2.1 Delay_Reqs; macOS 27.3, receive and send 600 s each at 2.1, 0 lost, one lock, path delay measured; Dante AVIOs followed Paradiso serving at 2.1). Other makers' gear at 2.1 is untested. |
+| 4.1 | `anyway ptp --grandmaster --interface A` | Anyway Stream should stay a follower: the AVIO (priority 249) outranks the default 254. |
+| 4.2 | `anyway ptp --grandmaster --priority1 100 --interface A` | Whether the AVIO follows an outside PTPv2 master (watch Clock Status in Dante Controller). Either answer is a result. Anyway Stream's identity should come from the adapter's hardware address and be the same every run. |
+| 4.3 | With 3.2 running, pull the AVIO's network cable for 10 s. | Anyway Stream reports it, relocks, and carries on without a restart. |
+| 4.4 | 4.2 with the default `--ptp-minor-version 1` (IEEE 1588-2019 headers) | Whether the AVIO still follows when every message says PTP 2.1. Then 3.2 at the default (Anyway Stream following the AVIO): the status line should read `(v2.0)` for the AVIO's version, and the AVIO should answer Anyway Stream's Delay_Req. If either fails, 2.1 goes back off by default. Both checks done and met (record: Linux, Anyway Stream sent 600 s and a Pi running Anyway Stream received it, 0 lost, and Anyway Stream received an AVIO stream 600 s at 2.1, 0 lost, 0 late, the AVIO's grandmaster answering its 2.1 Delay_Reqs; macOS 27.3, receive and send 600 s each at 2.1, 0 lost, one lock, path delay measured; Dante AVIOs followed Anyway Stream serving at 2.1). Other makers' gear at 2.1 is untested. |
 
 ### 5. Receiving over Wi-Fi (5.1 run on 2026-12-12 and 13; the rest not yet)
 
@@ -222,7 +222,7 @@ other devices.
 
 | # | Do | Pass |
 |---|---|---|
-| 5.1 | `paradiso receive "name" --interface W --stream-clock --play` (W is the Wi-Fi address) | Says "Timing from the stream's own packets". Within 10 s the line reads "stream-timed" with a rate in ppm that settles and stays. |
+| 5.1 | `anyway receive "name" --interface W --stream-clock --play` (W is the Wi-Fi address) | Says "Timing from the stream's own packets". Within 10 s the line reads "stream-timed" with a rate in ppm that settles and stays. |
 | 5.2 | 5.1 for one hour | After the first minute: no "Delay raised" line, resyncs unchanged. Lost audio shows as "lost" and "gaps faded", not as clicks. |
 | 5.3 | 5.1 with `--device` naming a loopback device that a measurement program reads | The program's delay finder gives the same delay at the start and end of 5.2. |
 | 5.4 | 5.3 with `--hold-delay`, when the reference signal reaches the measurement program by another path | Phase at high frequencies drifts more slowly than without it. |
@@ -236,7 +236,7 @@ device's stream through its own speakers for five minutes:
 | 2.4 GHz, multicast sent to each client separately | 4.3 %, in bursts every few seconds | 500 ms (the most allowed) | plays, drops out often |
 | 6 GHz, 160 MHz, the same setting | none of 300,201 | 118 ms, 232 ms after one stall | clean, three short dropouts |
 
-So two things are needed, and neither is in Paradiso's hands:
+So two things are needed, and neither is in Anyway Stream's hands:
 
 - **The access point must send multicast to each client separately**
   (UniFi calls it Multicast Enhancement or multicast-to-unicast). Without
@@ -256,13 +256,13 @@ setting that sends multicast to each client separately.
 
 ## The Linux sound card driver
 
-The aim: Paradiso appears on Linux as a sound card, so any program can
+The aim: Anyway Stream appears on Linux as a sound card, so any program can
 play to and record from the network. The maintainer wants this part in
 the Linux kernel eventually, once it is tested and ready.
 
 Where it stands: both cards exist in user space, as PipeWire cards behind
-the `pipewire` build feature, `paradiso send --card` (programs play to it)
-and `paradiso receive --card` (programs record from it). The questions
+the `pipewire` build feature, `anyway send --card` (programs play to it)
+and `anyway receive --card` (programs record from it). The questions
 this section once set (what a user-space-only card gives, what already
 exists, what the kernel would accept) are answered, with measurements, in
 [linux-sound-card.md](linux-sound-card.md), which also says where that
@@ -274,7 +274,7 @@ What is settled, and holds for any driver:
 - Everything that speaks the network stays in user space, in the existing
   crates: PTP, discovery, SDP, RTP. A kernel driver would hold only the
   sound card and its timing.
-- The audio path is lock-free already (`crates/paradiso/src/ring.rs`): a
+- The audio path is lock-free already (`crates/anyway-stream/src/ring.rs`): a
   single-writer ring addressed by RTP timestamp. A driver exchanges audio
   with that, not with sockets.
 - The card's clock is the PTP media clock, not a local crystal. Programs
@@ -287,24 +287,24 @@ compatible with GPL-2.0-only), and say so in any design.
 ## What this bench cannot check
 
 RAVENNA devices, unicast audio (Dante's AES67 mode is multicast only),
-redundant streams, a second real grandmaster. Paradiso against Paradiso
+redundant streams, a second real grandmaster. Anyway Stream against Anyway Stream
 through the switch, unicast included, needs a wired adapter on each
 machine; no such run is recorded here yet.
 
 ## L20 and F32 against other gear
 
 Neither has been tried against hardware; both are tested on loopback
-only (`crates/paradiso/tests/rates.rs`).
+only (`crates/anyway-stream/tests/rates.rs`).
 
 - **L20** (RFC 3190) is not an AES67 encoding. Gear that takes RFC 3190
-  L20 should read a Paradiso L20 stream (payload type 120 by default);
+  L20 should read a Anyway Stream L20 stream (payload type 120 by default);
   AES67 and ST 2110-30 gear may refuse it. None on this bench has been
   tried.
-- **F32** (`x.paradiso-F32`) is Paradiso's own 32-bit float and is not
-  AES67. It is for Paradiso to Paradiso only: other makers' gear has no
+- **F32** (`x.anyway-F32`) is Anyway Stream's own 32-bit float and is not
+  AES67. It is for Anyway Stream to Anyway Stream only: other makers' gear has no
   way to know the name and will refuse the stream (or, given its payload
   type alone, misread it). The Dante device here should not be
-  subscribed to one. Paradiso's own sound card paths take it once
+  subscribed to one. Anyway Stream's own sound card paths take it once
   batch 1 is merged, after the card-output guard (see `docs/STATUS.md`).
 
 ## Working conventions

@@ -5,16 +5,43 @@ Copyright (C) 2026 Chase Fiore
 
 # Migrating to 1.0
 
-What a caller of the library, and a user of the `paradiso` command, must
+What a caller of the library, and a user of the `anyway` command, must
 change to move from `0.1.0-beta.1` or `0.1.0-beta.2` to `main` as it
 stands now (commit `b417247`, 2026-12-17; the tree's version is still
 0.1.0-beta.2, so these changes are unreleased). Each break has code before
 and after.
 
-Status: this page is not final. 1.0 is not released, `paradiso` and
-`paradiso-audio` may still break until the release candidate (see
+Status: this page is not final. 1.0 is not released, `anyway-stream` and
+`anyway-stream-audio` may still break until the release candidate (see
 [stability.md](stability.md)), and every break merged after the commit
 above must be added here before the release candidate.
+
+## Renamed
+
+The project is now Anyway Stream (library and the `anyway` command) and
+Anyway Card (the sound cards). Change these first; the sections below use the
+new names for both the "before" and the "after" code, and the item lists were
+made under the old names.
+
+| Old | New | In code |
+|---|---|---|
+| `paradiso` | `anyway-stream` | `paradiso::x` becomes `anyway_stream::x` |
+| `paradiso-proto` | `anyway-stream-proto` | `paradiso_proto::x` becomes `anyway_stream_proto::x` |
+| `paradiso-dns` | `anyway-dns` | `paradiso_dns::x` becomes `anyway_dns::x` |
+| `paradiso-audio` | `anyway-stream-audio` | `paradiso_audio::x` becomes `anyway_stream_audio::x` |
+| `paradiso-card-bridge` | `anyway-card-bridge` | `paradiso_card_bridge::x` becomes `anyway_card_bridge::x` |
+| `paradiso-card-layout`, `paradiso-card` (macOS) | `anyway-card-layout`, `anyway-card` | likewise |
+| `paradiso-cli`, command `paradiso` | `anyway-cli`, command `anyway` | `cargo install anyway-cli`; flags and subcommands are the same |
+
+- `anyway-stream-proto` and `anyway-dns` continue the frozen `paradiso-proto`
+  and `paradiso-dns` with the same public API.
+- Environment variables: each `ANYWAY_STREAM_*` variable is now `ANYWAY_STREAM_*`
+  (see the CHANGELOG, "Changed"). The old name is still read, with a note on
+  stderr, for one release.
+- Anything stored or announced under the old names (a stream's default name,
+  the `x.paradiso-F32` encoding, the Mac card's bundle and device names, the
+  PipeWire card's node names) is listed in the CHANGELOG under "Changed",
+  with what still works under the old name.
 
 ## How this list was made
 
@@ -40,14 +67,14 @@ above must be added here before the release candidate.
 
 | Crate | beta.1 to beta.2 | beta.2 to main |
 |---|---|---|
-| `paradiso-proto` | no break | no break (additions only) |
-| `paradiso-dns` | no break | no break |
-| `paradiso` | 2 breaks (A1, A2) | 26 types made `#[non_exhaustive]`: 13 enums (B1), 13 structs (B2) |
-| `paradiso-audio` | no break | 3 types made `#[non_exhaustive]`: `AddError`, `MixerCommand` (B1), `FeedConfig` (B2) |
-| `paradiso-card-bridge` (alpha track) | not checked | 1 break, in a `test-support` constructor (C1) |
-| `paradiso-cli` (the command) | no flag removed or renamed; defaults changed (D1) | no flag removed or renamed; behaviour changed (D2) |
+| `anyway-stream-proto` | no break | no break (additions only) |
+| `anyway-dns` | no break | no break |
+| `anyway-stream` | 2 breaks (A1, A2) | 26 types made `#[non_exhaustive]`: 13 enums (B1), 13 structs (B2) |
+| `anyway-stream-audio` | no break | 3 types made `#[non_exhaustive]`: `AddError`, `MixerCommand` (B1), `FeedConfig` (B2) |
+| `anyway-card-bridge` (alpha track) | not checked | 1 break, in a `test-support` constructor (C1) |
+| `anyway-cli` (the command) | no flag removed or renamed; defaults changed (D1) | no flag removed or renamed; behaviour changed (D2) |
 
-For `paradiso-proto` and `paradiso-dns`, nothing in this page needs a code
+For `anyway-stream-proto` and `anyway-dns`, nothing in this page needs a code
 change: a build that worked on beta.1 works on `main`. (Both crates'
 `Encoding`, `Limit` and `LeftOut` types were already `#[non_exhaustive]`
 at beta.1, so the new `L20` and `F32` encodings and `Limit::Encoding` are
@@ -55,7 +82,7 @@ additions.)
 
 ## From beta.1 to beta.2
 
-### A1. `paradiso::net::hardware_address` is gone (`paradiso`)
+### A1. `anyway_stream::net::hardware_address` is gone (`anyway-stream`)
 
 Marked **Breaking** in the CHANGELOG. It returned a Mac's real Wi-Fi
 hardware address, and nothing in this project called it. There is no
@@ -64,12 +91,12 @@ replacement: the library makes a PTP clock identity itself, and
 
 Before (beta.1):
 
-    let mac = paradiso::net::hardware_address(interface_address);
+    let mac = anyway_stream::net::hardware_address(interface_address);
 
 After: delete the call; to choose the clock identity, set
 `PtpOptions::identity` (or `PtpConfig`'s).
 
-### A2. `receive_session::Why` gained two variants (`paradiso`)
+### A2. `receive_session::Why` gained two variants (`anyway-stream`)
 
 Not marked Breaking at beta.2, and it was one: `Why` was not
 `#[non_exhaustive]` then, and `SenderMediaClock` and `OtherMediaClock` were
@@ -83,15 +110,15 @@ A `match` on one of these, from outside the crate, needs a `_` arm. The
 build fails with `error[E0004]: non-exhaustive patterns: `&_` not
 covered`.
 
-`paradiso`: `browse::Lookup`, `browse::Via`, `browse::SessionKey`,
+`anyway-stream`: `browse::Lookup`, `browse::Via`, `browse::SessionKey`,
 `browse::StreamEvent`, `discovery::Event`, `follower::LockState`,
 `ordinary_clock::Role`, `ordinary_clock::Sent`, `ravenna::BrowseEvent`,
 `ravenna::RavennaEvent`, `receive_session::Why`, `receive_session::Timing`,
-`receive_session::Health`. `paradiso-audio`: `AddError`, `MixerCommand`.
+`receive_session::Health`. `anyway-stream-audio`: `AddError`, `MixerCommand`.
 
 Before:
 
-    use paradiso::receive_session::{Timing, Why};
+    use anyway_stream::receive_session::{Timing, Why};
 
     fn describe(t: &Timing) -> &'static str {
         match t {
@@ -137,7 +164,7 @@ unchanged. The ones a host builds have a constructor or a `Default`:
 | `receiver::ReceiverConfig` | `ReceiverConfig::new(payload_type, encoding, channels, sample_rate, capacity_frames)` (new) |
 | `ptp_service::PtpOptions` | `PtpOptions::default()` (new: domain 0, not grandmaster, priority1 255) or `PtpOptions::follow(domain)`, then set fields |
 | `receive_session::ReceiveOptions` | `ReceiveOptions::default()`, then set fields |
-| `paradiso_audio::FeedConfig` | `FeedConfig::new(reader, clock, media, link_offset, stream_channels, map)` (new; `running_late` starts as a fresh counter; replace it if the clock is not the network's) |
+| `anyway_stream_audio::FeedConfig` | `FeedConfig::new(reader, clock, media, link_offset, stream_channels, map)` (new; `running_late` starts as a fresh counter; replace it if the clock is not the network's) |
 
 The rest are only ever given to a host, which reads their fields as
 before: `discovery::Session`, `follower::Status`, `net::GroupJoin`,
@@ -148,14 +175,14 @@ these have no constructor.
 
 Left as they are, on purpose (still built by literal): `clock::ClockModel`,
 `clock::MediaClock`, `net::ClockReading`, `ordinary_clock::Port`,
-`ordinary_clock::Timed`, `paradiso_audio::FeedId`, `playout::OffsetStep`.
+`ordinary_clock::Timed`, `anyway_stream_audio::FeedId`, `playout::OffsetStep`.
 
 Before:
 
-    use paradiso::ptp_service::PtpOptions;
-    use paradiso::receive_session::ReceiveOptions;
-    use paradiso::receiver::ReceiverConfig;
-    use paradiso_proto::pcm::Encoding;
+    use anyway_stream::ptp_service::PtpOptions;
+    use anyway_stream::receive_session::ReceiveOptions;
+    use anyway_stream::receiver::ReceiverConfig;
+    use anyway_stream_proto::pcm::Encoding;
 
     let config = ReceiverConfig {
         payload_type: 97,
@@ -190,7 +217,7 @@ CHANGELOG under "Added" (ST 2022-7 receive on two to four legs,
 
 ## The sound cards' bridge (alpha track)
 
-### C1. `Silence::rate` takes the card's rate (`paradiso-card-bridge`)
+### C1. `Silence::rate` takes the card's rate (`anyway-card-bridge`)
 
 Marked **Breaking** in the CHANGELOG. The constructor `Silence::rate`, in
 the `test-support` feature (outside the crate's stability promise), takes
@@ -236,7 +263,7 @@ need a look. Each is described in the CHANGELOG.
   in domain 0 played a domain-127 stream by domain 0's clock. Now such a
   stream is timed from its own packets (`Why::NoPtpNamed`). A caller that
   relied on the old, wrong, timing sees `Timing::Stream` where it saw
-  `Timing::Ptp`. `paradiso receive` and the card bridge already matched
+  `Timing::Ptp`. `anyway receive` and the card bridge already matched
   the domain and are unchanged.
 - **L20 and F32.** `Encoding::from_name` knows `L20` and `x.paradiso-F32`,
   so `Sdp::streams()` returns sections that beta.2 left out, and a
@@ -246,7 +273,7 @@ need a look. Each is described in the CHANGELOG.
   not `bytes_per_sample() * channels` (L20 is 20 bits a sample, so that
   product is wrong for it). L16 and L24 are unchanged. A caller that
   matched `Encoding` already had a `_` arm.
-- **Sound card output is clamped.** `paradiso-audio` clamps what it plays
+- **Sound card output is clamped.** `anyway-stream-audio` clamps what it plays
   to the card's full scale, silences NaN and infinities, and counts both;
   a float card is held to -1.0..=1.0 unless headroom is asked for
   (`OutputOptions::with_card_headroom`, `--card-headroom`). On a 32-bit
@@ -270,5 +297,5 @@ need a look. Each is described in the CHANGELOG.
 - A break added after commit `b417247`: add it here when it merges.
 - The command's printed text, which is not covered by any stability
   promise.
-- The 1.0 changes that do not exist yet (ST 2110-30, the `paradiso` and
-  `paradiso-audio` freeze at the release candidate).
+- The 1.0 changes that do not exist yet (ST 2110-30, the `anyway-stream` and
+  `anyway-stream-audio` freeze at the release candidate).

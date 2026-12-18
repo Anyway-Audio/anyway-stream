@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Chase Fiore
 
-//! Paradiso sound card: the Core Audio plug-in (an AudioServerPlugIn driver).
+//! Anyway Card: the Core Audio plug-in (an AudioServerPlugIn driver).
 //! One device (object 2) with one input stream (3) and one output stream (4),
 //! owned by the plug-in object (1).
 #![allow(clippy::missing_safety_doc, clippy::too_many_arguments)]
@@ -63,7 +63,7 @@ fn driver_ref() -> *mut c_void {
 
 /// The factory named in Info.plist.
 #[no_mangle]
-pub unsafe extern "C" fn ParadisoCard_Create(
+pub unsafe extern "C" fn AnywayCard_Create(
     _alloc: *const c_void,
     type_uuid: *const c_void,
 ) -> *mut c_void {

@@ -4,7 +4,7 @@
 //! The named shared memory that holds the card's region.
 //!
 //! Not for the audio thread: everything here makes system calls.
-use paradiso_card_layout::REGION_BYTES;
+use anyway_card_layout::REGION_BYTES;
 use std::ffi::CString;
 
 // The reuse check compares sizes, and macOS reports a shared memory object's

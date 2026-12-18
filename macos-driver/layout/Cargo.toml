@@ -1,10 +1,11 @@
 [package]
-name = "paradiso-card-layout"
+name = "anyway-card-layout"
 version = "0.1.0-alpha.4"
 edition = "2021"
 license = "AGPL-3.0-or-later"
-description = "Shared-memory layout of the Paradiso virtual sound card"
-repository = "https://github.com/TheChaseFiore/paradiso"
+description = "Shared-memory layout of the Anyway Card"
+repository = "https://github.com/Anyway-Audio/anyway-stream"
+homepage = "https://anyway.audio"
 readme = "../../README.md"
 
 # docs.rs builds on Linux by default; this crate is for macOS.

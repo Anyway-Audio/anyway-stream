@@ -1,19 +1,19 @@
 [package]
-name = "paradiso-card-tool"
+name = "anyway-card-tool"
 version = "0.1.0"
 edition = "2021"
 license = "AGPL-3.0-or-later"
-description = "Bench tool for the Paradiso virtual sound card"
+description = "Bench tool for the Anyway Card"
 publish = false
 
 [lib]
-name = "paradiso_card_tool"
+name = "anyway_card_tool"
 path = "src/lib.rs"
 
 [[bin]]
-name = "paradiso-card"
+name = "anyway-card"
 path = "src/main.rs"
 
 [dependencies]
-paradiso-card = { path = "../card", version = "=0.1.0-alpha.5" }
+anyway-card = { path = "../card", version = "=0.1.0-alpha.5" }
 libc = "0.2"

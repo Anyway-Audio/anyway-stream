@@ -17,7 +17,7 @@ maintainer's rating replaces the reporter's.
 
 ## The levels
 
-**S1.** Paradiso does one of these and does not say so:
+**S1.** Anyway Stream does one of these and does not say so:
 
 - It loses audio silently: samples are dropped, replaced by silence,
   repeated or played at the wrong time, and the counts and messages show
@@ -27,7 +27,7 @@ maintainer's rating replaces the reporter's.
 - It reports wrong counts: lost, late, reordered, duplicate, resync or
   sent figures that differ from what happened.
 
-**S2.** Paradiso fails loudly, or needs a restart to recover:
+**S2.** Anyway Stream fails loudly, or needs a restart to recover:
 
 - It stops with an error, a panic or a hang that it reports.
 - A stream or the clock does not come back after the cause is gone (a link

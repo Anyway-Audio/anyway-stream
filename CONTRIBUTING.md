@@ -88,7 +88,7 @@ occurrence then fails until the count is raised.
 
 Each published crate builds on the `rust-version` its manifest declares:
 1.88 for the workspace (`[workspace.package]` in `Cargo.toml`), and 1.85
-for `paradiso-dns` (its own manifest, so that crates held to 1.85 can use
+for `anyway-dns` (its own manifest, so that crates held to 1.85 can use
 it). The `macos-driver/` crates declare none.
 
 The policy:
@@ -102,7 +102,7 @@ The policy:
    request.
 
 Checked: the Linux MSRV job builds the workspace on 1.88 and
-`paradiso-dns` on 1.85 (a required check), the macOS MSRV job builds the
+`anyway-dns` on 1.85 (a required check), the macOS MSRV job builds the
 workspace on 1.88 on every push to `main` and nightly (not on pull
 requests, to spare GitHub's scarce macOS runners), and the Linux job's step "The Rust-version
 policy" runs `scripts/check-msrv.sh`, which fails if the manifests and
@@ -116,7 +116,7 @@ supported Rust version".
 ## Deprecation
 
 From 1.0, for the crates named stable (ruled 2026-12-17, D18:
-`paradiso-proto`, `paradiso-dns`, `paradiso` and `paradiso-audio`, and the
+`anyway-stream-proto`, `anyway-dns`, `anyway-stream` and `anyway-stream-audio`, and the
 command's flags and exit codes):
 
 1. An item to be removed is marked `#[deprecated(since = "...", note =
@@ -148,8 +148,8 @@ warnings` fails on the project's own use of a deprecated item.
 ## Semver checks
 
 `scripts/semver-report.sh` runs `cargo semver-checks` on each published
-library crate against its latest version on crates.io. Only `paradiso-proto`
-and `paradiso-dns` freeze their API at beta 1: for them the CI job "Semver"
+library crate against its latest version on crates.io. Only `anyway-stream-proto`
+and `anyway-dns` freeze their API at beta 1: for them the CI job "Semver"
 blocks a breaking change once the crate's version and its baseline's (the
 latest on crates.io) are both beta or later (a breaking change then needs a
 new major, or before 1.0 minor, version). Until then, and for the other
@@ -160,12 +160,12 @@ check that could not run fails the job.
 The run's summary has one row per crate: its version in the tree, its
 baseline (the latest version on crates.io, so the last beta until a
 release candidate is published) and the result. The crates that block are
-those in `SEMVER_BLOCKING` (default `paradiso-proto paradiso-dns`). For the
+those in `SEMVER_BLOCKING` (default `anyway-stream-proto anyway-dns`). For the
 release candidates and after 1.0.0, set it to the crates named stable
-(ruled 2026-12-17, D18: `paradiso-proto paradiso-dns paradiso
-paradiso-audio`), so that a break in any of them fails the job; the job is
-then made a required check. Until that is done a break in `paradiso` or
-`paradiso-audio` is reported, not blocked, and is listed in
+(ruled 2026-12-17, D18: `anyway-stream-proto anyway-dns anyway-stream
+anyway-stream-audio`), so that a break in any of them fails the job; the job is
+then made a required check. Until that is done a break in `anyway-stream` or
+`anyway-stream-audio` is reported, not blocked, and is listed in
 [docs/migrating-to-1.0.md](docs/migrating-to-1.0.md).
 
 ## Severity of defects
@@ -193,15 +193,15 @@ What each stage promises, and the Rust-version and deprecation rules: [docs/stab
 
 ## Before you open a pull request
 
-    cargo fmt --check -p paradiso-dns -p paradiso-proto -p paradiso -p paradiso-audio -p paradiso-cli -p paradiso-card-bridge -p paradiso-bench
+    cargo fmt --check -p anyway-dns -p anyway-stream-proto -p anyway-stream -p anyway-stream-audio -p anyway-cli -p anyway-card-bridge -p anyway-bench
     cargo clippy --workspace --all-targets -- -D warnings
     cargo test --workspace
 
 On Linux, also with the PipeWire sound card (it needs `pipewire-devel` and
 `clang-devel`, or your distribution's names for them):
 
-    cargo clippy --workspace --all-targets --features paradiso-cli/pipewire -- -D warnings
-    cargo test --workspace --features paradiso-cli/pipewire
+    cargo clippy --workspace --all-targets --features anyway-cli/pipewire -- -D warnings
+    cargo test --workspace --features anyway-cli/pipewire
 
 On macOS, also the sound card's own workspace:
 
@@ -211,27 +211,27 @@ On macOS, also the sound card's own workspace:
 
 The lints and tests behind the test hooks, as the Linux job runs them:
 
-    cargo clippy -p paradiso --all-targets --features test-hooks -- -D warnings
-    cargo clippy -p paradiso-dns --all-targets --features test-hooks -- -D warnings
-    cargo clippy -p paradiso-audio --all-targets --features test-hooks -- -D warnings
-    cargo clippy -p paradiso-bench --all-targets --features test-hooks -- -D warnings
-    PARADISO_TEST_INTERFACE=127.0.0.1 cargo test -p paradiso-audio --features test-hooks --test restart --test no_alloc
-    PARADISO_TEST_INTERFACE=127.0.0.1 cargo test -p paradiso --features test-hooks --test interface_away
+    cargo clippy -p anyway-stream --all-targets --features test-hooks -- -D warnings
+    cargo clippy -p anyway-dns --all-targets --features test-hooks -- -D warnings
+    cargo clippy -p anyway-stream-audio --all-targets --features test-hooks -- -D warnings
+    cargo clippy -p anyway-bench --all-targets --features test-hooks -- -D warnings
+    ANYWAY_STREAM_TEST_INTERFACE=127.0.0.1 cargo test -p anyway-stream-audio --features test-hooks --test restart --test no_alloc
+    ANYWAY_STREAM_TEST_INTERFACE=127.0.0.1 cargo test -p anyway-stream --features test-hooks --test interface_away
 
 Then PTP and multicast DNS between processes, on loopback only (high
 ports, groups of the tests' own, multicast time to live 0), about three
 minutes: the commands of the Linux job's step "PTP between two processes,
-on loopback" in `.github/workflows/ci.yml`, with `PARADISO_PTP_TESTS=1` and
-`PARADISO_MDNS_TESTS=1` set so that they fail, not skip, where loopback
-multicast does not work. And `paradiso-dns` with no standard library:
+on loopback" in `.github/workflows/ci.yml`, with `ANYWAY_STREAM_PTP_TESTS=1` and
+`ANYWAY_STREAM_MDNS_TESTS=1` set so that they fail, not skip, where loopback
+multicast does not work. And `anyway-dns` with no standard library:
 
     rustup target add thumbv7em-none-eabihf
-    cargo build -p paradiso-dns --target thumbv7em-none-eabihf
+    cargo build -p anyway-dns --target thumbv7em-none-eabihf
 
 The docs, with warnings as errors:
 
-    RUSTDOCFLAGS="-D warnings" cargo doc -p paradiso --no-deps
-    RUSTDOCFLAGS="-D warnings" cargo doc -p paradiso-dns --no-deps --features std
+    RUSTDOCFLAGS="-D warnings" cargo doc -p anyway-stream --no-deps
+    RUSTDOCFLAGS="-D warnings" cargo doc -p anyway-dns --no-deps --features std
 
 The release checks, each a job of its own in CI (the privacy scan needs
 Python 3.11 or later as `python3`):
@@ -243,13 +243,13 @@ Python 3.11 or later as `python3`):
     scripts/check-deprecations.sh    # every #[deprecated] has since and a note naming its replacement
     scripts/check-msrv.sh            # rust-version, the CI jobs and the six-month rule
     cargo +1.88 check --workspace --all-targets --all-features      # MSRV (on a Mac, without --all-features)
-    cargo +1.85 check -p paradiso-dns --all-targets --all-features  # paradiso-dns's MSRV
+    cargo +1.85 check -p anyway-dns --all-targets --all-features  # anyway-dns's MSRV
     cargo deny check                 # advisories, licences, bans, sources
     cargo deny --manifest-path macos-driver/Cargo.toml check --config deny.toml
     scripts/semver-report.sh         # breaking changes against crates.io (a report)
 
 The MSRV is `rust-version` in the workspace's `Cargo.toml` (1.88), and
-paradiso-dns's own (1.85); `rustup toolchain install 1.88 1.85` first.
+anyway-dns's own (1.85); `rustup toolchain install 1.88 1.85` first.
 CI installs `cargo-deny` and `cargo-semver-checks` at pinned versions;
 the same versions locally:
 
@@ -261,7 +261,7 @@ there only after it is read, and never GPL-2.0-only, nor one that bars
 combination with the GPL family.
 
 The tests that send multicast run on the loopback interface; to run them on
-a real one, set `PARADISO_TEST_INTERFACE` to its IPv4 address (see
+a real one, set `ANYWAY_STREAM_TEST_INTERFACE` to its IPv4 address (see
 [docs/hardware-testing.md](docs/hardware-testing.md)).
 
 A pull request runs all of these on both systems (`.github/workflows/ci.yml`),
@@ -271,6 +271,6 @@ workspace's tests there, the loopback `test-hooks` tests included; it is not
 yet a required check (Windows support is in flight: #25). On Linux, without a Windows machine, the same
 lints can be had with `rustup target add x86_64-pc-windows-msvc` and
 
-    cargo clippy --target x86_64-pc-windows-msvc -p paradiso-proto -p paradiso-dns -p paradiso -p paradiso-audio -p paradiso-card-bridge -p paradiso-cli -p paradiso-bench --all-targets -- -D warnings
+    cargo clippy --target x86_64-pc-windows-msvc -p anyway-stream-proto -p anyway-dns -p anyway-stream -p anyway-stream-audio -p anyway-card-bridge -p anyway-cli -p anyway-bench --all-targets -- -D warnings
 
 which type-checks without linking.

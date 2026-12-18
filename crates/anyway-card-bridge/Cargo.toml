@@ -1,0 +1,60 @@
+[package]
+name = "anyway-card-bridge"
+description = "Bridge between a sound card and AES67 streams: any card through its traits, and the Anyway Card on macOS"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+readme = "README.md"
+
+# docs.rs builds on Linux by default; the card is macOS only.
+[package.metadata.docs.rs]
+default-target = "aarch64-apple-darwin"
+targets = ["aarch64-apple-darwin", "x86_64-apple-darwin"]
+
+[features]
+# Constructors of the values the bridge gives a host, for a host's tests.
+# Not covered by the crate's stability promise (see src/for_tests.rs).
+test-support = []
+# For this crate's tests that run a PTP clock on loopback or take an
+# interface away in anyway-stream's record of them (tests/rt_no_alloc.rs). Not a
+# stable interface, off by default.
+test-hooks = ["test-support", "anyway-stream/test-hooks"]
+# On Linux only: the Linux bridge host (`pipewire::PwCard`, `PwIo`,
+# `MATCH_DISCONNECTS`) and the PipeWire survey's reader (`pipewire::read`,
+# `pipewire::judge`). Needs PipeWire 0.3.50 or later (its development
+# files) and libclang to build. The rest of `pipewire` (the survey's
+# rules, the probe) builds without it.
+pipewire = ["dep:pipewire"]
+
+[[example]]
+name = "linux_bridge"
+# PwCard::hooks, for --remake-at and the fallback's count.
+required-features = ["test-support"]
+
+[[test]]
+name = "in_memory"
+required-features = ["test-support"]
+
+[[test]]
+name = "native_rates"
+required-features = ["test-support"]
+
+[[test]]
+name = "rt_no_alloc"
+required-features = ["test-hooks"]
+
+[dependencies]
+anyway-stream = { path = "../anyway-stream", version = "=0.1.0-beta.2" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+# v0_3_49: a buffer's `requested`, which PipeWire's headers give from
+# 0.3.50 (as anyway-cli's own dependency on it).
+pipewire = { version = "0.10", optional = true, features = ["v0_3_49"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+anyway-card = { path = "../../macos-driver/card", version = "=0.1.0-alpha.5" }

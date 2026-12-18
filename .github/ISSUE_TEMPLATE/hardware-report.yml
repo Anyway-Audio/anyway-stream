@@ -2,30 +2,30 @@
 # Copyright (C) 2026 Chase Fiore
 
 name: Hardware report
-description: Paradiso tried with gear or a setup we have not tested (see docs/HELP-WANTED.md), whether it worked or not.
+description: Anyway Stream tried with gear or a setup we have not tested (see docs/HELP-WANTED.md), whether it worked or not.
 labels: ["help wanted"]
 body:
   - type: markdown
     attributes:
       value: |
         Thank you: a report that it worked is as useful as one that it did not.
-        [docs/HELP-WANTED.md](https://github.com/TheChaseFiore/paradiso/blob/main/docs/HELP-WANTED.md)
+        [docs/HELP-WANTED.md](https://github.com/Anyway-Audio/anyway-stream/blob/main/docs/HELP-WANTED.md)
         lists the commands to run. Their output holds network addresses,
         host names, stream names and PTP clock identities: replace what you
         do not want public (for example with 192.0.2.x and
         `xx-xx-xx-FF-FE-xx-xx-xx`), the same way each time. The bench tool's
-        report file (`paradiso-bench-report.txt`) holds them too.
+        report file (`anyway-bench-report.txt`) holds them too.
   - type: input
     id: version
     attributes:
       label: Version or commit
-      placeholder: paradiso 0.1.0-beta.2, or commit 1a2b3c4
+      placeholder: anyway-stream 0.1.0-beta.2, or commit 1a2b3c4
     validations:
       required: true
   - type: input
     id: system
     attributes:
-      label: System running Paradiso
+      label: System running Anyway Stream
       description: Operating system and version, kernel and PipeWire on Linux, machine kind (Apple silicon or Intel, x86-64 or ARM), network adapter.
     validations:
       required: true
@@ -39,7 +39,7 @@ body:
   - type: dropdown
     id: network
     attributes:
-      label: Network link of the machine running Paradiso
+      label: Network link of the machine running Anyway Stream
       options:
         - Wired
         - Wi-Fi

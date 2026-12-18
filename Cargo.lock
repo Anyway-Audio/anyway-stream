@@ -131,6 +131,108 @@ dependencies = [
 ]
 
 [[package]]
+name = "anyway-bench"
+version = "0.1.0-beta.2"
+dependencies = [
+ "anyway-stream",
+ "clap",
+ "ctrlc",
+ "if-addrs",
+ "libc",
+ "socket2",
+]
+
+[[package]]
+name = "anyway-card"
+version = "0.1.0-alpha.5"
+dependencies = [
+ "anyway-card-layout",
+ "libc",
+]
+
+[[package]]
+name = "anyway-card-bridge"
+version = "0.1.0-beta.2"
+dependencies = [
+ "anyway-card",
+ "anyway-stream",
+ "libc",
+ "pipewire",
+]
+
+[[package]]
+name = "anyway-card-layout"
+version = "0.1.0-alpha.4"
+
+[[package]]
+name = "anyway-cli"
+version = "0.1.0-beta.2"
+dependencies = [
+ "anyway-card",
+ "anyway-card-bridge",
+ "anyway-stream",
+ "anyway-stream-audio",
+ "clap",
+ "ctrlc",
+ "pipewire",
+ "serde",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "anyway-dns"
+version = "0.1.0-beta.1"
+dependencies = [
+ "if-addrs",
+ "libc",
+ "socket2",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "anyway-stream"
+version = "0.1.0-beta.2"
+dependencies = [
+ "aes",
+ "aes-gcm",
+ "anyway-dns",
+ "anyway-stream-proto",
+ "getrandom",
+ "hkdf",
+ "hmac",
+ "if-addrs",
+ "libc",
+ "sha1",
+ "sha2",
+ "socket2",
+ "windows-sys 0.59.0",
+ "zeroize",
+]
+
+[[package]]
+name = "anyway-stream-audio"
+version = "0.1.0-beta.2"
+dependencies = [
+ "anyway-stream",
+ "cpal",
+]
+
+[[package]]
+name = "anyway-stream-proto"
+version = "0.1.0-beta.2"
+dependencies = [
+ "anyway-dns",
+]
+
+[[package]]
+name = "anyway-wincapture"
+version = "0.1.0-beta.2"
+dependencies = [
+ "clap",
+ "windows",
+]
+
+[[package]]
 name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -951,108 +1053,6 @@ name = "once_cell_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
-
-[[package]]
-name = "paradiso"
-version = "0.1.0-beta.2"
-dependencies = [
- "aes",
- "aes-gcm",
- "getrandom",
- "hkdf",
- "hmac",
- "if-addrs",
- "libc",
- "paradiso-dns",
- "paradiso-proto",
- "sha1",
- "sha2",
- "socket2",
- "windows-sys 0.59.0",
- "zeroize",
-]
-
-[[package]]
-name = "paradiso-audio"
-version = "0.1.0-beta.2"
-dependencies = [
- "cpal",
- "paradiso",
-]
-
-[[package]]
-name = "paradiso-bench"
-version = "0.1.0-beta.2"
-dependencies = [
- "clap",
- "ctrlc",
- "if-addrs",
- "libc",
- "paradiso",
- "socket2",
-]
-
-[[package]]
-name = "paradiso-card"
-version = "0.1.0-alpha.5"
-dependencies = [
- "libc",
- "paradiso-card-layout",
-]
-
-[[package]]
-name = "paradiso-card-bridge"
-version = "0.1.0-beta.2"
-dependencies = [
- "libc",
- "paradiso",
- "paradiso-card",
- "pipewire",
-]
-
-[[package]]
-name = "paradiso-card-layout"
-version = "0.1.0-alpha.4"
-
-[[package]]
-name = "paradiso-cli"
-version = "0.1.0-beta.2"
-dependencies = [
- "clap",
- "ctrlc",
- "paradiso",
- "paradiso-audio",
- "paradiso-card",
- "paradiso-card-bridge",
- "pipewire",
- "serde",
- "toml 0.8.23",
-]
-
-[[package]]
-name = "paradiso-dns"
-version = "0.1.0-beta.1"
-dependencies = [
- "if-addrs",
- "libc",
- "socket2",
- "windows-sys 0.59.0",
-]
-
-[[package]]
-name = "paradiso-proto"
-version = "0.1.0-beta.2"
-dependencies = [
- "paradiso-dns",
-]
-
-[[package]]
-name = "paradiso-wincapture"
-version = "0.1.0-beta.2"
-dependencies = [
- "clap",
- "windows",
-]
 
 [[package]]
 name = "pin-project-lite"

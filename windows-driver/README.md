@@ -1,4 +1,4 @@
-# The Paradiso sound card for Windows (stage 1)
+# The Anyway Card for Windows (stage 1)
 
 > **Stage 1: loaded and gate-tested.** Every file here was written on Linux
 > from Microsoft's documentation only. It builds cleanly with the EWDK
@@ -11,7 +11,7 @@
 > from.
 
 A kernel-mode ACX 1.1 (KMDF) driver that shows Windows a sound card named
-"Paradiso": one render endpoint and one capture endpoint, 48 kHz, stereo,
+"Anyway Card": one render endpoint and one capture endpoint, 48 kHz, stereo,
 in three sample formats. In this stage the capture endpoint records, from
 the card's frame count, a 1 kHz sine on the left channel and a frame ramp on
 the right (PM ruling, 2026-12-16), and whatever is played to the
@@ -23,12 +23,12 @@ This directory is not a Cargo crate and is not part of the Rust workspace.
 
 | | |
 |---|---|
-| Device name shown to users | Paradiso |
-| Manufacturer / provider | Paradiso |
-| Hardware ID | `Root\ParadisoCard` (root-enumerated; no bus, no hardware) |
-| Driver file / service | `ParadisoCard.sys` / `ParadisoCard` |
+| Device name shown to users | Anyway Card |
+| Manufacturer / provider | Anyway Audio |
+| Hardware ID | `Root\AnywayCard` (root-enumerated; no bus, no hardware) |
+| Driver file / service | `AnywayCard.sys` / `AnywayCard` |
 | Device class | MEDIA `{4d36e96c-e325-11ce-bfc1-08002be10318}` |
-| Endpoints | render circuit `ParadisoRender`, capture circuit `ParadisoCapture`; bridge pins are line connectors |
+| Endpoints | render circuit `AnywayRender`, capture circuit `AnywayCapture`; bridge pins are line connectors |
 | Rate, channels | 48,000 Hz, 2 (front left, front right) |
 | Formats | IEEE float 32; PCM 24 valid bits in 32; PCM 16 (WAVEFORMATEXTENSIBLE), for the RAW and DEFAULT modes |
 | Streams | one per endpoint; event-driven (2 packets) or timer-driven (1 packet) |
@@ -39,14 +39,14 @@ This directory is not a Cargo crate and is not part of the Rust workspace.
 
 | File | What it is |
 |---|---|
-| `src/paradiso.h` | Shared types: device, circuit and stream contexts, constants |
+| `src/anyway.h` | Shared types: device, circuit and stream contexts, constants |
 | `src/driver.c` | `DriverEntry`, device add, prepare/release hardware |
 | `src/circuit.c` | The two circuits, their pins and formats |
 | `src/stream.c` | RT packet stream callbacks, packet buffers, the 1 ms timer |
 | `src/clock.c` | The card clock: QPC at nominal rate (stage 2 makes it steerable) |
 | `src/tone.c` | One period (48 frames) of the 1 kHz tone in each format, precomputed |
-| `ParadisoCard.inf` | Installs `Root\ParadisoCard` |
-| `ParadisoCard.vcxproj` | The msbuild project (WDK `WindowsKernelModeDriver10.0` toolset) |
+| `AnywayCard.inf` | Installs `Root\AnywayCard` |
+| `AnywayCard.vcxproj` | The msbuild project (WDK `WindowsKernelModeDriver10.0` toolset) |
 | `build.cmd` | Builds inside the EWDK and gathers the driver package |
 
 ## How it works
@@ -99,7 +99,7 @@ This directory is not a Cargo crate and is not part of the Rust workspace.
   for its callback before the timer's cleanup callback, which runs before
   the stream's (`EVT_WDF_OBJECT_CONTEXT_CLEANUP`); the timer's cleanup only
   forgets the handle. The timer finds its stream through its own context
-  (`PARADISO_TIMER_CONTEXT`), not `WdfTimerGetParentObject`, which returns
+  (`ANYWAY_TIMER_CONTEXT`), not `WdfTimerGetParentObject`, which returns
   NULL in the timer's cleanup while the stream is being deleted (gate 1, bug
   check 0x10D). Packet memory that ACX did not hand back through
   FreeRtPackets is freed in the stream's `EvtDestroyCallback`, not its
@@ -131,7 +131,7 @@ This directory is not a Cargo crate and is not part of the Rust workspace.
 - No writable-and-executable sections, no code generation, no self-modifying
   code, no function pointers built at run time.
 - The WDK's driver linker settings are kept (they set NX compatibility and
-  page-aligned sections). Check with `dumpbin /headers ParadisoCard.sys`:
+  page-aligned sections). Check with `dumpbin /headers AnywayCard.sys`:
   "NX compatible" must be listed under DLL characteristics.
 
 ## Build
@@ -146,8 +146,8 @@ step). On the Windows machine or in the VM:
    `windows-driver\build.cmd debug`.
 3. msbuild compiles and links, stamps the INF, packages the driver and runs
    Inf2Cat (`/os:10_x64`) itself. `build.cmd` then runs InfVerif `/w` on the
-   stamped INF and copies the package (`ParadisoCard.sys`, `ParadisoCard.inf`,
-   unsigned `ParadisoCard.cat`) to `windows-driver\build\<Configuration>\package`.
+   stamped INF and copies the package (`AnywayCard.sys`, `AnywayCard.inf`,
+   unsigned `AnywayCard.cat`) to `windows-driver\build\<Configuration>\package`.
 
 First build, 2026-12-16, EWDK `br_release_svc_prod1.28000` (headers and
 tools 10.0.28000.0, MSVC 14.51, KMDF 1.31): `Build succeeded. 0 Warning(s)
@@ -160,7 +160,7 @@ class-extension loader via `acxstub.lib`).
 
 What the first build changed (all settled by the EWDK headers and targets):
 
-- **Includes** (`src/paradiso.h`): `ntddk.h`, `windef.h`, `wdf.h`, `ks.h`,
+- **Includes** (`src/anyway.h`): `ntddk.h`, `windef.h`, `wdf.h`, `ks.h`,
   `mmreg.h` (with `NOBITMAP`), `ksmedia.h`, `acx.h`. `ks.h` and `mmreg.h`
   use `CDECL` in `DEFINE_GUIDEX`, which only `minwindef.h` defines;
   `windef.h` brings it in and skips `winnt.h` because `ntddk.h` defined
@@ -173,16 +173,16 @@ What the first build changed (all settled by the EWDK headers and targets):
 - **GUID comparison** (`src/stream.c`): `RtlEqualMemory` in place of
   `IsEqualGUID`, which `guiddef.h` defines on pointers in C and on
   references in C++.
-- **Packaging** (`ParadisoCard.vcxproj`): `<FilesToPackage
+- **Packaging** (`AnywayCard.vcxproj`): `<FilesToPackage
   Include="$(TargetPath)" />`. The WDK's `GetPackageFiles` adds only the
   stamped INF by itself, and its Inf2Cat then failed with 22.9.1
-  (`ParadisoCard.sys` missing from the package).
+  (`AnywayCard.sys` missing from the package).
 - **DrvCat off** (`DriverCatalog_Enable=false`): the WDK's DrvCat task (it
   adds a WdkVersion attribute to the catalog) cannot load
   `Microsoft.Kits.Logger` in this EWDK and fails the build. The catalog is
   remade after signing anyway ("Test signing", step 3).
 - **`build.cmd`** takes the package from the WDK's own package folder
-  (`x64\<Configuration>\ParadisoCard`) instead of running Inf2Cat again
+  (`x64\<Configuration>\AnywayCard`) instead of running Inf2Cat again
   (Inf2Cat is in `bin\10.0.28000.0\x86`, not on the EWDK's PATH), and runs
   InfVerif from `%WDKToolRoot%x64`.
 
@@ -265,42 +265,42 @@ and at the end of the gate.
 
 PowerShell, elevated:
 
-    $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=Paradiso Test" `
+    $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=Anyway Test" `
         -CertStoreLocation Cert:\LocalMachine\My -KeyAlgorithm RSA -KeyLength 3072 `
         -NotAfter (Get-Date).AddYears(2)
-    Export-Certificate -Cert $cert -FilePath ParadisoTest.cer
+    Export-Certificate -Cert $cert -FilePath AnywayTest.cer
 
 Alternative that leaves the build machine's certificate stores untouched
 (used for gate 1): make the certificate with .NET's `CertificateRequest`
 over an ephemeral `RSACng` key (code-signing EKU), export it as a PFX file
-and a `.cer`, and sign with `signtool sign /fd sha256 /f ParadisoTest.pfx /p
-<password>` in place of `/sm /s My /n "Paradiso Test"` below. Keep the
+and a `.cer`, and sign with `signtool sign /fd sha256 /f AnywayTest.pfx /p
+<password>` in place of `/sm /s My /n "Anyway Test"` below. Keep the
 PFX outside the repository worktree, and never write its password into a
 committed file or script: type it, or read it from somewhere outside the
 repository.
 
 Older alternative, from the EWDK prompt (`makecert` is on its PATH, in
-`%WDKBinRoot%x64`): `makecert -r -pe -ss PrivateCertStore -n "CN=Paradiso
-Test" ParadisoTest.cer` (then sign with `/s PrivateCertStore`).
+`%WDKBinRoot%x64`): `makecert -r -pe -ss PrivateCertStore -n "CN=Anyway
+Test" AnywayTest.cer` (then sign with `/s PrivateCertStore`).
 
 ### 3. Sign the package (in the EWDK prompt)
 
 Sign the driver, make the catalog over the signed driver, sign the catalog:
 
     cd windows-driver\build\Release\package
-    signtool sign /v /fd sha256 /sm /s My /n "Paradiso Test" ParadisoCard.sys
+    signtool sign /v /fd sha256 /sm /s My /n "Anyway Test" AnywayCard.sys
     "%WDKBinRoot%x86\inf2cat.exe" /driver:. /os:10_X64
-    signtool sign /v /fd sha256 /sm /s My /n "Paradiso Test" ParadisoCard.cat
+    signtool sign /v /fd sha256 /sm /s My /n "Anyway Test" AnywayCard.cat
 
 (The build already ran Inf2Cat once, over the unsigned `.sys`; run it again
 after signing the `.sys`, as above.) No timestamp is needed for test signing.
 
 ### 4. Trust the certificate in the VM, once
 
-Copy `ParadisoTest.cer` into the VM. Elevated PowerShell:
+Copy `AnywayTest.cer` into the VM. Elevated PowerShell:
 
-    Import-Certificate -FilePath ParadisoTest.cer -CertStoreLocation Cert:\LocalMachine\Root
-    Import-Certificate -FilePath ParadisoTest.cer -CertStoreLocation Cert:\LocalMachine\TrustedPublisher
+    Import-Certificate -FilePath AnywayTest.cer -CertStoreLocation Cert:\LocalMachine\Root
+    Import-Certificate -FilePath AnywayTest.cer -CertStoreLocation Cert:\LocalMachine\TrustedPublisher
 
 On the gate 1 VM (Windows 11 Enterprise evaluation, build 26300) the
 machine's TrustedPublisher store did not exist: the second
@@ -308,7 +308,7 @@ machine's TrustedPublisher store did not exist: the second
 TrustedPublisher` with `0x80070002`. Opening the store for writing creates it:
 
     $st = [System.Security.Cryptography.X509Certificates.X509Store]::new('TrustedPublisher','LocalMachine')
-    $st.Open('ReadWrite'); $st.Add([System.Security.Cryptography.X509Certificates.X509Certificate2]::new('ParadisoTest.cer')); $st.Close()
+    $st.Open('ReadWrite'); $st.Add([System.Security.Cryptography.X509Certificates.X509Certificate2]::new('AnywayTest.cer')); $st.Close()
 
 ### 5. Install
 
@@ -317,21 +317,21 @@ Copy the package folder into the VM, and `devcon.exe` with it (from
 root-enumerated device must be created as well as the driver added, so
 `pnputil /add-driver` alone is not enough:
 
-    devcon install ParadisoCard.inf Root\ParadisoCard
+    devcon install AnywayCard.inf Root\AnywayCard
 
 Alternative, **UNVERIFIED** (`devgen.exe` is beside `devcon.exe`):
-`devgen /add /bus ROOT /hardwareid Root\ParadisoCard`,
-then `pnputil /add-driver ParadisoCard.inf /install`.
+`devgen /add /bus ROOT /hardwareid Root\AnywayCard`,
+then `pnputil /add-driver AnywayCard.inf /install`.
 
-Check: Device Manager shows "Paradiso" under "Sound, video and game
-controllers"; Settings > System > Sound lists a Paradiso output and input.
+Check: Device Manager shows "Anyway Card" under "Sound, video and game
+controllers"; Settings > System > Sound lists a Anyway output and input.
 
 ### 6. Driver Verifier
 
 Standard checks plus the HVCI code-integrity check. Use the documented
 rule-class form, which names each class, WDF Verification (34) included:
 
-    verifier /ruleclasses 1 2 4 5 6 8 9 12 18 34 26 /driver ParadisoCard.sys
+    verifier /ruleclasses 1 2 4 5 6 8 9 12 18 34 26 /driver AnywayCard.sys
     verifier /querysettings                       (check "Active Rule Classes")
 
 That is the standard classes plus 26, code integrity
@@ -348,9 +348,9 @@ unload 20, pool 0/0) and the uninstall (no 0xC4) all passed with no
 Verifier stop.
 
 What gate 1 did, and what it missed: on the gate 1 VM (build 26300), `/querysettings` after `verifier /standard
-/driver ParadisoCard.sys` showed flags `0x001209bb` and active rule classes
+/driver AnywayCard.sys` showed flags `0x001209bb` and active rule classes
 1, 2, 4, 5, 6, 8, 9, 12, 18, 21, 34 and 37. Gate 1 then set `verifier
-/flags 0x021209BB /driver ParadisoCard.sys` (that value plus `0x02000000`).
+/flags 0x021209BB /driver AnywayCard.sys` (that value plus `0x02000000`).
 After the restart, `/querysettings` showed active rule classes 1, 2, 4, 5,
 6, 8, 9, 12, 18, 21 and 26, **without 34**. So gate 1's first run had no WDF
 Verification; the rerun above added it. Special pool, pool tracking, IRQL checking, DDI compliance and
@@ -363,15 +363,15 @@ leak check in the gate).
 
 ### 7. Disable, enable, uninstall
 
-    devcon disable Root\ParadisoCard
-    devcon enable Root\ParadisoCard
+    devcon disable Root\AnywayCard
+    devcon enable Root\AnywayCard
 
 Disable only with no stream running: ACX fails query-remove while a stream
 is in RUN ("ACX device enumeration"). If `devcon disable` says a restart is
 needed, the removal was vetoed and the device was not disabled: that cycle
 fails, it does not pass.
-    devcon remove Root\ParadisoCard
-    pnputil /enum-drivers                       (find the oemNN.inf of ParadisoCard)
+    devcon remove Root\AnywayCard
+    pnputil /enum-drivers                       (find the oemNN.inf of AnywayCard)
     pnputil /delete-driver oem<NN>.inf /uninstall
 
 To turn Verifier off afterwards: `verifier /reset` and restart.
@@ -384,14 +384,14 @@ on the driver with the standard flags plus `0x02000000` (step 6). Each item
 is a measured pass/fail written up in a report next to the design note.
 
 - [ ] Builds from the EWDK command line (`build.cmd`, no errors, no warnings).
-- [ ] `dumpbin /headers ParadisoCard.sys` shows "NX compatible".
+- [ ] `dumpbin /headers AnywayCard.sys` shows "NX compatible".
 - [ ] Memory integrity is running before install and at the end
       (`Win32_DeviceGuard`: `VirtualizationBasedSecurityStatus` 2,
       `SecurityServicesRunning` contains 2; step 1).
-- [ ] Loads; both endpoints appear in Sound settings (output and input, "Paradiso").
+- [ ] Loads; both endpoints appear in Sound settings (output and input, "Anyway").
 - [ ] 10 min of playback to the render endpoint with no Verifier stop.
 - [ ] A 10 min capture from the capture endpoint (1 kHz on left; frame ramp
-      on right), measured with `paradiso-wincapture` (below), capture
+      on right), measured with `anyway-wincapture` (below), capture
       endpoint volume at 100 % and its default format 48000 Hz, 24-bit or
       float: `RESULT PASS`, that is tone within ±100 ppm (0.01 %) of 1 kHz
       against QPC, 0 sine breaks, 0 ramp breaks, and 0 discontinuities of
@@ -399,15 +399,15 @@ is a measured pass/fail written up in a report next to the design note.
 - [ ] Disable/enable the device 20 times with no stream running (no cycle
       may report "restart needed"), then uninstall: no Verifier stop, and no
       leaked pool. Before uninstalling, record `verifier /query` (the
-      ParadisoCard pool counters should be back to the idle values); a
+      AnywayCard pool counters should be back to the idle values); a
       driver unloaded with outstanding allocations under Verifier pool
       tracking stops with bug check 0xC4 (a leak subcode), which fails the
       item.
 
-### Measuring the capture: `paradiso-wincapture`
+### Measuring the capture: `anyway-wincapture`
 
-`tools/paradiso-wincapture` (Rust, in the workspace) opens the capture
-endpoint whose name contains "Paradiso" in WASAPI shared mode, reads it for
+`tools/anyway-wincapture` (Rust, in the workspace) opens the capture
+endpoint whose name contains "Anyway" in WASAPI shared mode, reads it for
 a set time, and reports:
 
 - the stream's rate against QPC: the least-squares slope of the WASAPI
@@ -435,14 +435,14 @@ a set time, and reports:
 It exits 0 on PASS, 1 on FAIL, 2 if it could not measure. Build it on the
 build machine from the EWDK prompt, with cargo on PATH:
 
-    tools\paradiso-wincapture\build-ewdk.cmd
+    tools\anyway-wincapture\build-ewdk.cmd
 
 (the EWDK prompt has no Windows SDK in `LIB`; the script adds the EWDK's own
-`um` and `ucrt` import libraries). Copy `target\release\paradiso-wincapture.exe`
+`um` and `ucrt` import libraries). Copy `target\release\anyway-wincapture.exe`
 into the VM and run:
 
-    paradiso-wincapture --list                 (the active capture endpoints)
-    paradiso-wincapture --seconds 600          (the gate: 10 min)
+    anyway-wincapture --list                 (the active capture endpoints)
+    anyway-wincapture --seconds 600          (the gate: 10 min)
 
 In shared mode the client gets the engine's mix format; the tool prints it.
 If the endpoint's default format in Sound settings is not 48000 Hz, the
@@ -450,7 +450,7 @@ engine resamples and the result does not measure the card: set it to
 48000 Hz, 24-bit (a 16-bit default would make Windows stream PCM16, whose
 ramp is coarser than one step and fails the ramp check; that is a setup
 error, not a card fault). Set the capture endpoint's volume (Sound settings
-> the Paradiso input > Volume) to 100 %. Options: `--device <text>`,
+> the Anyway input > Volume) to 100 %. Options: `--device <text>`,
 `--tone-hz`, `--max-ppm`, `--tolerance`, `--ramp-tolerance`,
 `--max-leading-silence-ms`.
 
@@ -485,7 +485,7 @@ its syntax and rules, not whether ACX finds the endpoints.
 What remains can only be settled by loading the driver, most likely first:
 
 Settled by gate 1 (2026-12-16): items 1 and 3 (both endpoints appear,
-"Line (Paradiso)" for output and input, so the INF interface registration
+"Line (Anyway)" for output and input, so the INF interface registration
 and the explicit bridge pins as written are accepted), item 4 for shared
 mode (a timer-driven capture stream got one page-rounded packet of 0x5000
 bytes and measured correctly), item 8 (wrong in two places, fixed: see
@@ -494,7 +494,7 @@ below with what gate 1 did not show.
 
 1. *(Settled by gate 1.)* **INF interface registration.** That an ACX driver registers its
    endpoints through INF `AddInterface` lines whose reference strings are the
-   circuit names (`ParadisoRender`, `ParadisoCapture`), with
+   circuit names (`AnywayRender`, `AnywayCapture`), with
    `KSCATEGORY_AUDIO` + `RENDER`/`CAPTURE` + `REALTIME`. Learn says only that
    the circuit name "must match the INF string that identifies the audio
    interface"; the INF shape is taken from the port class audio pages.

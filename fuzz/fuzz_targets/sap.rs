@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Chase Fiore
 
-//! `paradiso_proto::sap::SapPacket::parse`, with a round trip through
+//! `anyway_stream_proto::sap::SapPacket::parse`, with a round trip through
 //! `sap::write`.
 
 #![no_main]
 
+use anyway_stream_proto::sap::{self, SapPacket};
 use libfuzzer_sys::fuzz_target;
-use paradiso_proto::sap::{self, SapPacket};
 use std::net::IpAddr;
 
 fuzz_target!(|data: &[u8]| {

@@ -2,15 +2,15 @@
 // Copyright (C) 2026 Chase Fiore
 
 //! Calls the plug-in the way Core Audio does, in this process.
-use paradiso_card_layout::{CardClock, CardTime, ClockTarget, Region, REGION_BYTES, ZERO_PERIOD};
-use paradiso_card_plugin::abi::*;
-use paradiso_card_plugin::io::Claim;
-use paradiso_card_plugin::state::parse_channels;
-use paradiso_card_plugin::{
+use anyway_card_layout::{CardClock, CardTime, ClockTarget, Region, REGION_BYTES, ZERO_PERIOD};
+use anyway_card_plugin::abi::*;
+use anyway_card_plugin::io::Claim;
+use anyway_card_plugin::state::parse_channels;
+use anyway_card_plugin::{
     clock_waiters_for_tests, hold_clock_for_tests, panic_ticker_for_tests,
     refuse_ticker_spawn_for_tests, reset_for_tests, set_host_clock_for_tests,
     set_region_name_for_tests, set_ticker_wake_for_tests, ticker_counts_for_tests,
-    ticker_threads_for_tests, ParadisoCard_Create,
+    ticker_threads_for_tests, AnywayCard_Create,
 };
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -136,7 +136,7 @@ unsafe extern "C" fn fake_request_change(
 
 /// This process's shared memory name for the card.
 fn test_name() -> String {
-    format!("/paradiso-card-t{}", std::process::id())
+    format!("/anyway-card-t{}", std::process::id())
 }
 
 /// Unlinks a shared memory name when dropped, test failure included.
@@ -240,7 +240,7 @@ impl Card {
             .extend(stored.iter().map(|(k, v)| (k.to_string(), v.to_string())));
         let drv = unsafe {
             let uuid = CFUUIDCreateFromUUIDBytes(std::ptr::null(), TYPE_UUID);
-            let drv = ParadisoCard_Create(std::ptr::null(), uuid);
+            let drv = AnywayCard_Create(std::ptr::null(), uuid);
             CFRelease(uuid);
             drv
         };
@@ -463,8 +463,8 @@ fn names_answer_through_the_element_name_property() {
     assert_eq!(card.lchn("inpt", 1), "L");
     assert_eq!(card.lchn("outp", 2), "Sub");
     // Channels without a name answer as they did.
-    assert_eq!(card.lchn("inpt", 2), "Paradiso 2");
-    assert_eq!(card.lchn("outp", 1), "Paradiso 1");
+    assert_eq!(card.lchn("inpt", 2), "Anyway Card 2");
+    assert_eq!(card.lchn("outp", 1), "Anyway Card 1");
     assert_eq!(card.names_text(), "i1=L\no2=Sub");
     assert_eq!(card.host.stored("names").as_deref(), Some("i1=L\no2=Sub"));
     // Names are not a configuration change.
@@ -493,11 +493,11 @@ fn names_are_trimmed_cleared_and_listed_in_channel_order() {
     // An empty name clears one channel; the later line for a channel wins.
     assert_eq!(card.set_names("i1=\ni2=X\ni2=Y"), 0);
     assert_eq!(card.names_text(), "i2=Y\no1=Main");
-    assert_eq!(card.lchn("inpt", 1), "Paradiso 1");
+    assert_eq!(card.lchn("inpt", 1), "Anyway Card 1");
     assert_eq!(card.lchn("inpt", 2), "Y");
     assert_eq!(card.set_names("clear"), 0);
     assert_eq!(card.names_text(), "");
-    assert_eq!(card.lchn("outp", 1), "Paradiso 1");
+    assert_eq!(card.lchn("outp", 1), "Anyway Card 1");
     assert_eq!(card.host.stored("names").as_deref(), Some(""));
 }
 
@@ -524,7 +524,7 @@ fn names_survive_a_restart() {
     for junk in ["junk", "i0=L", "i1=A\nx", "clear"] {
         let card = Card::start_with(&test_name(), &[("names", junk)]);
         assert_eq!(card.names_text(), "", "{junk:?}");
-        assert_eq!(card.lchn("inpt", 1), "Paradiso 1");
+        assert_eq!(card.lchn("inpt", 1), "Anyway Card 1");
     }
 }
 
@@ -564,7 +564,7 @@ fn bad_names_change_nothing() {
 
 #[test]
 fn the_shared_table_of_names_values_is_refused_and_accepted_alike() {
-    use paradiso_card_layout::names::{BAD, GOOD};
+    use anyway_card_layout::names::{BAD, GOOD};
     let _turn = serial();
     let card = Card::start();
     assert_eq!(card.set_names("i1=Keep"), 0);
@@ -664,7 +664,7 @@ fn names_for_channels_not_there_yet_apply_when_the_count_grows() {
     assert_eq!(card.perform(1), 0);
     assert_eq!(card.lchn("inpt", 9), "Nine");
     assert_eq!(card.lchn("outp", 16), "Last");
-    assert_eq!(card.lchn("inpt", 10), "Paradiso 10");
+    assert_eq!(card.lchn("inpt", 10), "Anyway Card 10");
 }
 
 #[test]
@@ -682,7 +682,7 @@ fn every_element_has_a_name_and_the_global_scope_has_none() {
             let want = match (scope, elem) {
                 ("inpt", 3) => "Three".to_string(),
                 ("outp", 4) => "Four".to_string(),
-                _ => format!("Paradiso {elem}"),
+                _ => format!("Anyway Card {elem}"),
             };
             assert_eq!(card.lchn(scope, elem), want);
         }
@@ -720,7 +720,7 @@ fn the_version_property_gives_the_crate_version_and_the_layout_range() {
     let card = Card::start();
     let a = addr("pdVr", "glob", 0);
     assert!(card.has(2, &a));
-    let layout = paradiso_card_layout::LAYOUT_VERSION;
+    let layout = anyway_card_layout::LAYOUT_VERSION;
     assert_eq!(
         card.get_text(2, &a),
         format!("{} layout {layout}-{layout}", env!("CARGO_PKG_VERSION"))
@@ -755,7 +755,7 @@ fn every_property_answers() {
     unsafe {
         let wrong = CFUUIDCreateFromUUIDBytes(std::ptr::null(), DRIVER_IID);
         assert!(
-            ParadisoCard_Create(std::ptr::null(), wrong).is_null(),
+            AnywayCard_Create(std::ptr::null(), wrong).is_null(),
             "factory accepted the wrong type"
         );
         CFRelease(wrong);
@@ -801,13 +801,13 @@ fn every_property_answers() {
     }
     assert!(answered > 100, "only {answered} answers");
 
-    assert_eq!(card.get_text(2, &addr("lnam", "glob", 0)), "Paradiso");
-    assert_eq!(card.get_text(2, &addr("lmak", "glob", 0)), "Paradiso");
+    assert_eq!(card.get_text(2, &addr("lnam", "glob", 0)), "Anyway Card");
+    assert_eq!(card.get_text(2, &addr("lmak", "glob", 0)), "Anyway Audio");
     assert_eq!(
         card.get_text(2, &addr("uid ", "glob", 0)),
         "ParadisoCard_UID"
     );
-    assert_eq!(card.get_text(2, &addr("lchn", "inpt", 1)), "Paradiso 1");
+    assert_eq!(card.get_text(2, &addr("lchn", "inpt", 1)), "Anyway Card 1");
     assert_eq!(card.get_u32s(2, &addr("stm#", "glob", 0)), [3, 4]);
     assert_eq!(card.get_u32s(2, &addr("stm#", "inpt", 0)), [3]);
     assert_eq!(card.get_u32s(2, &addr("stm#", "outp", 0)), [4]);
@@ -1056,7 +1056,7 @@ fn huge_buffer_is_safe() {
 fn unmappable_region_falls_back_to_private_memory() {
     let _turn = serial();
     // Longer than the 31 characters macOS allows.
-    let card = Card::start_on("/paradiso-card-name-far-too-long-to-map");
+    let card = Card::start_on("/anyway-card-name-far-too-long-to-map");
     let status = card.get_text(2, &addr("pdSt", "glob", 0));
     assert!(status.contains("private memory"), "{status}");
     card.start_io();
@@ -1250,7 +1250,7 @@ fn counts_survive_restart() {
 #[test]
 fn channel_change_works_on_private_memory() {
     let _turn = serial();
-    let card = Card::start_on("/paradiso-card-name-far-too-long-to-map");
+    let card = Card::start_on("/anyway-card-name-far-too-long-to-map");
     assert_eq!(card.set_text(2, &addr("pdCh", "glob", 0), "8,4"), 0);
     assert_eq!(card.host.wait_for_requests(1), [(2, 1)]);
     assert_eq!(card.perform(1), 0);

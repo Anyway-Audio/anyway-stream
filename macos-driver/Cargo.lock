@@ -3,36 +3,36 @@
 version = 4
 
 [[package]]
+name = "anyway-card"
+version = "0.1.0-alpha.5"
+dependencies = [
+ "anyway-card-layout",
+ "libc",
+]
+
+[[package]]
+name = "anyway-card-layout"
+version = "0.1.0-alpha.4"
+
+[[package]]
+name = "anyway-card-plugin"
+version = "0.1.0"
+dependencies = [
+ "anyway-card-layout",
+ "anyway-card-plugin",
+ "libc",
+]
+
+[[package]]
+name = "anyway-card-tool"
+version = "0.1.0"
+dependencies = [
+ "anyway-card",
+ "libc",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
-
-[[package]]
-name = "paradiso-card"
-version = "0.1.0-alpha.5"
-dependencies = [
- "libc",
- "paradiso-card-layout",
-]
-
-[[package]]
-name = "paradiso-card-layout"
-version = "0.1.0-alpha.4"
-
-[[package]]
-name = "paradiso-card-plugin"
-version = "0.1.0"
-dependencies = [
- "libc",
- "paradiso-card-layout",
- "paradiso-card-plugin",
-]
-
-[[package]]
-name = "paradiso-card-tool"
-version = "0.1.0"
-dependencies = [
- "libc",
- "paradiso-card",
-]

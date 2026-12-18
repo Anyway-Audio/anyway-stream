@@ -14,12 +14,15 @@
 
 use std::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
 
-pub const LAYOUT_VERSION: u32 = 1;
+/// Version 2 came with the rename to Anyway Card (the region is now
+/// `/anyway-card`): a program of the first version meets no region at all,
+/// and one that finds a region of the other version says to reinstall.
+pub const LAYOUT_VERSION: u32 = 2;
 pub const SAMPLE_RATE: u32 = 48_000;
 pub const RING_FRAMES: usize = 8_192;
 pub const MAX_CHANNELS: u32 = 256;
 pub const MIN_CHANNELS: u32 = 2;
-pub const SHM_NAME: &str = "/paradiso-card";
+pub const SHM_NAME: &str = "/anyway-card";
 
 pub(crate) const HEADER_BYTES: usize = 16_384;
 /// f32 sample slots in one ring.
@@ -284,12 +287,12 @@ mod tests {
     fn open_rejects_other_version() {
         let b = Buf::new();
         let r = unsafe { Region::init(b.0, 2, 2, 7) };
-        r.set_version_for_tests(2);
+        r.set_version_for_tests(1);
         assert_eq!(
             unsafe { Region::open(b.0) }.err(),
             Some(OpenError::Version {
-                found: 2,
-                expected: 1
+                found: 1,
+                expected: 2
             })
         );
     }

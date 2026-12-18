@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Chase Fiore
 
-//! Layout of the memory region shared by the Paradiso Core Audio plug-in and
-//! an ordinary program. Plain numbers only; no dependency on the paradiso crates.
+//! Layout of the memory region shared by the Anyway Stream Core Audio plug-in and
+//! an ordinary program. Plain numbers only; no dependency on the anyway-stream crates.
 
 mod clock;
 pub mod names;

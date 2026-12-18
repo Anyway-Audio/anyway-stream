@@ -25,7 +25,7 @@ pass() { echo "ok:   $*"; }
 # Runs the scan; sets status and out. $1 = folder, rest = more arguments.
 run() {
   set +e
-  out=$(PARADISO_PRIVACY_DENYLIST=${DENY:-} "$scan" --dir "$1" --allowlist "$work/none" "${@:2}" 2>&1)
+  out=$(ANYWAY_STREAM_PRIVACY_DENYLIST=${DENY:-} "$scan" --dir "$1" --allowlist "$work/none" "${@:2}" 2>&1)
   status=$?
   set -e
 }
@@ -155,6 +155,18 @@ run "$work/deny"
 if [ "$status" = 0 ]; then pass "without the deny-list the same file passes"; else fail "deny-list absent: status $status"; show; fi
 DENY="$work/no-such-file" run "$work/deny"
 if [ "$status" = 2 ]; then pass "a deny-list that cannot be read stops the scan"; else fail "deny-list unreadable: status $status"; show; fi
+
+# The deny-list under its old name (PARADISO_PRIVACY_DENYLIST) is still read, with a warning.
+set +e
+out=$(PARADISO_PRIVACY_DENYLIST="$fix/deny/denylist.txt" "$scan" --dir "$work/deny" --allowlist "$work/none" 2>&1)
+status=$?
+set -e
+if [ "$status" = 1 ] && grep -q 'planted.txt:1: deny-list entry' <<<"$out" &&
+  grep -q 'old name of ANYWAY_STREAM_PRIVACY_DENYLIST' <<<"$out"; then
+  pass "the old deny-list variable still works and says it is old"
+else
+  fail "old deny-list variable: got status $status:"; show
+fi
 
 # The scan does not stop at the first file: two findings in two files.
 fresh two && cp "$fix/found/mail.txt" "$fix/found/mac-dash.txt" "$work/two/"

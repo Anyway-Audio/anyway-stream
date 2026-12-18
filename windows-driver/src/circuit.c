@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Chase Fiore
 
-// Paradiso Windows sound card, STAGE 1: builds with the EWDK; not yet loaded.
+// Anyway Card for Windows, STAGE 1: builds with the EWDK; not yet loaded.
 //
 // The two ACX circuits. Each is a whole single-circuit endpoint and the
 // streaming circuit for it (ACX streaming page): a streaming pin, which
@@ -9,42 +9,42 @@
 // endpoint (a line connector). Both endpoints offer 48 kHz stereo in three
 // formats, for the RAW and DEFAULT signal processing modes.
 
-#include "paradiso.h"
+#include "anyway.h"
 
 // Circuit names. Each must match the reference string of the device
 // interfaces the INF adds for it (AcxCircuitInitAssignName page). Keep in
-// step with KSNAME_Render / KSNAME_Capture in ParadisoCard.inf.
-DECLARE_CONST_UNICODE_STRING(ParadisoRenderName, L"ParadisoRender");
-DECLARE_CONST_UNICODE_STRING(ParadisoCaptureName, L"ParadisoCapture");
+// step with KSNAME_Render / KSNAME_Capture in AnywayCard.inf.
+DECLARE_CONST_UNICODE_STRING(AnywayRenderName, L"AnywayRender");
+DECLARE_CONST_UNICODE_STRING(AnywayCaptureName, L"AnywayCapture");
 
-// Component IDs (AcxCircuitInitSetComponentId). Generated for Paradiso.
-static const GUID ParadisoRenderComponentId = {
+// Component IDs (AcxCircuitInitSetComponentId). Generated for Anyway.
+static const GUID AnywayRenderComponentId = {
     0x098656BB, 0x2ECA, 0x43FD, {0x90, 0xB6, 0x86, 0x67, 0x9C, 0x60, 0xEC, 0xEB}};
-static const GUID ParadisoCaptureComponentId = {
+static const GUID AnywayCaptureComponentId = {
     0xC0967A23, 0x7457, 0x4B20, {0xBB, 0x1A, 0x9B, 0x51, 0x33, 0xA6, 0xEF, 0xE3}};
 
 // System GUIDs, taken from the headers' STATIC_ forms so no INITGUID is needed.
-static const GUID ParadisoCategoryAudio = {STATIC_KSCATEGORY_AUDIO};
-static const GUID ParadisoNodeLineConnector = {STATIC_KSNODETYPE_LINE_CONNECTOR};
-static const GUID ParadisoModeDefault = {STATIC_AUDIO_SIGNALPROCESSINGMODE_DEFAULT};
-static const GUID ParadisoTypeAudio = {STATIC_KSDATAFORMAT_TYPE_AUDIO};
-static const GUID ParadisoSubtypePcm = {STATIC_KSDATAFORMAT_SUBTYPE_PCM};
-static const GUID ParadisoSubtypeFloat = {STATIC_KSDATAFORMAT_SUBTYPE_IEEE_FLOAT};
-static const GUID ParadisoSpecifierWaveFormatEx = {STATIC_KSDATAFORMAT_SPECIFIER_WAVEFORMATEX};
+static const GUID AnywayCategoryAudio = {STATIC_KSCATEGORY_AUDIO};
+static const GUID AnywayNodeLineConnector = {STATIC_KSNODETYPE_LINE_CONNECTOR};
+static const GUID AnywayModeDefault = {STATIC_AUDIO_SIGNALPROCESSINGMODE_DEFAULT};
+static const GUID AnywayTypeAudio = {STATIC_KSDATAFORMAT_TYPE_AUDIO};
+static const GUID AnywaySubtypePcm = {STATIC_KSDATAFORMAT_SUBTYPE_PCM};
+static const GUID AnywaySubtypeFloat = {STATIC_KSDATAFORMAT_SUBTYPE_IEEE_FLOAT};
+static const GUID AnywaySpecifierWaveFormatEx = {STATIC_KSDATAFORMAT_SPECIFIER_WAVEFORMATEX};
 
-#define PARADISO_WAVE_FORMAT_EXTENSIBLE 0xFFFEu
+#define ANYWAY_WAVE_FORMAT_EXTENSIBLE 0xFFFEu
 
 // The KS descriptions of the three formats. Static storage, so they outlive
 // the ACXDATAFORMAT objects made from them whether or not ACX copies them.
-static KSDATAFORMAT_WAVEFORMATEXTENSIBLE ParadisoKsFormats[ParadisoFormatCount];
+static KSDATAFORMAT_WAVEFORMATEXTENSIBLE AnywayKsFormats[AnywayFormatCount];
 
 static VOID
-ParadisoFillKsFormat(_Out_ KSDATAFORMAT_WAVEFORMATEXTENSIBLE *Format,
+AnywayFillKsFormat(_Out_ KSDATAFORMAT_WAVEFORMATEXTENSIBLE *Format,
                      _In_ USHORT ContainerBits,
                      _In_ USHORT ValidBits,
                      _In_ BOOLEAN IsFloat)
 {
-    USHORT blockAlign = (USHORT)(PARADISO_CHANNELS * (ContainerBits / 8u));
+    USHORT blockAlign = (USHORT)(ANYWAY_CHANNELS * (ContainerBits / 8u));
 
     RtlZeroMemory(Format, sizeof(*Format));
 
@@ -52,38 +52,38 @@ ParadisoFillKsFormat(_Out_ KSDATAFORMAT_WAVEFORMATEXTENSIBLE *Format,
     Format->DataFormat.Flags = 0;
     Format->DataFormat.SampleSize = blockAlign;
     Format->DataFormat.Reserved = 0;
-    Format->DataFormat.MajorFormat = ParadisoTypeAudio;
-    Format->DataFormat.SubFormat = IsFloat ? ParadisoSubtypeFloat : ParadisoSubtypePcm;
-    Format->DataFormat.Specifier = ParadisoSpecifierWaveFormatEx;
+    Format->DataFormat.MajorFormat = AnywayTypeAudio;
+    Format->DataFormat.SubFormat = IsFloat ? AnywaySubtypeFloat : AnywaySubtypePcm;
+    Format->DataFormat.Specifier = AnywaySpecifierWaveFormatEx;
 
-    Format->WaveFormatExt.Format.wFormatTag = PARADISO_WAVE_FORMAT_EXTENSIBLE;
-    Format->WaveFormatExt.Format.nChannels = (USHORT)PARADISO_CHANNELS;
-    Format->WaveFormatExt.Format.nSamplesPerSec = PARADISO_SAMPLE_RATE;
-    Format->WaveFormatExt.Format.nAvgBytesPerSec = PARADISO_SAMPLE_RATE * blockAlign;
+    Format->WaveFormatExt.Format.wFormatTag = ANYWAY_WAVE_FORMAT_EXTENSIBLE;
+    Format->WaveFormatExt.Format.nChannels = (USHORT)ANYWAY_CHANNELS;
+    Format->WaveFormatExt.Format.nSamplesPerSec = ANYWAY_SAMPLE_RATE;
+    Format->WaveFormatExt.Format.nAvgBytesPerSec = ANYWAY_SAMPLE_RATE * blockAlign;
     Format->WaveFormatExt.Format.nBlockAlign = blockAlign;
     Format->WaveFormatExt.Format.wBitsPerSample = ContainerBits;
     Format->WaveFormatExt.Format.cbSize =
         (USHORT)(sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX));
     Format->WaveFormatExt.Samples.wValidBitsPerSample = ValidBits;
-    Format->WaveFormatExt.dwChannelMask = PARADISO_CHANNEL_MASK_STEREO;
-    Format->WaveFormatExt.SubFormat = IsFloat ? ParadisoSubtypeFloat : ParadisoSubtypePcm;
+    Format->WaveFormatExt.dwChannelMask = ANYWAY_CHANNEL_MASK_STEREO;
+    Format->WaveFormatExt.SubFormat = IsFloat ? AnywaySubtypeFloat : AnywaySubtypePcm;
 }
 
 static VOID
-ParadisoFillKsFormats(VOID)
+AnywayFillKsFormats(VOID)
 {
-    ParadisoFillKsFormat(&ParadisoKsFormats[ParadisoFormatFloat32], 32, 32, TRUE);
-    ParadisoFillKsFormat(&ParadisoKsFormats[ParadisoFormatPcm24In32], 32, 24, FALSE);
-    ParadisoFillKsFormat(&ParadisoKsFormats[ParadisoFormatPcm16], 16, 16, FALSE);
+    AnywayFillKsFormat(&AnywayKsFormats[AnywayFormatFloat32], 32, 32, TRUE);
+    AnywayFillKsFormat(&AnywayKsFormats[AnywayFormatPcm24In32], 32, 24, FALSE);
+    AnywayFillKsFormat(&AnywayKsFormats[AnywayFormatPcm16], 16, 16, FALSE);
 }
 
 // Creates the circuit's three ACXDATAFORMAT objects and adds them to the
 // streaming pin's RAW list and to a new DEFAULT-mode list.
 static NTSTATUS
-ParadisoAddFormats(_In_ WDFDEVICE Device, _In_ ACXCIRCUIT Circuit, _In_ ACXPIN StreamPin)
+AnywayAddFormats(_In_ WDFDEVICE Device, _In_ ACXCIRCUIT Circuit, _In_ ACXPIN StreamPin)
 {
     NTSTATUS status;
-    PPARADISO_CIRCUIT_CONTEXT circuitContext = ParadisoGetCircuitContext(Circuit);
+    PANYWAY_CIRCUIT_CONTEXT circuitContext = AnywayGetCircuitContext(Circuit);
     WDF_OBJECT_ATTRIBUTES attributes;
     ACX_DATAFORMAT_CONFIG formatConfig;
     ACX_DATAFORMAT_LIST_CONFIG listConfig;
@@ -91,8 +91,8 @@ ParadisoAddFormats(_In_ WDFDEVICE Device, _In_ ACXCIRCUIT Circuit, _In_ ACXPIN S
     ACXDATAFORMATLIST defaultList;
     ULONG i;
 
-    for (i = 0; i < ParadisoFormatCount; i++) {
-        ACX_DATAFORMAT_CONFIG_INIT_KS(&formatConfig, &ParadisoKsFormats[i]);
+    for (i = 0; i < AnywayFormatCount; i++) {
+        ACX_DATAFORMAT_CONFIG_INIT_KS(&formatConfig, &AnywayKsFormats[i]);
         WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
         attributes.ParentObject = Circuit;
         status = AcxDataFormatCreate(Device, &attributes, &formatConfig,
@@ -115,7 +115,7 @@ ParadisoAddFormats(_In_ WDFDEVICE Device, _In_ ACXCIRCUIT Circuit, _In_ ACXPIN S
     }
 
     // The first format added to a list becomes its default (float).
-    for (i = 0; i < ParadisoFormatCount; i++) {
+    for (i = 0; i < AnywayFormatCount; i++) {
         status = AcxDataFormatListAddDataFormat(rawList, circuitContext->Formats[i]);
         if (!NT_SUCCESS(status)) {
             return status;
@@ -126,14 +126,14 @@ ParadisoAddFormats(_In_ WDFDEVICE Device, _In_ ACXCIRCUIT Circuit, _In_ ACXPIN S
         }
     }
 
-    return AcxPinAssignModeDataFormatList(StreamPin, &ParadisoModeDefault, defaultList);
+    return AcxPinAssignModeDataFormatList(StreamPin, &AnywayModeDefault, defaultList);
 }
 
 // The pins, in data-flow order: render is [streaming sink -> bridge source],
 // capture is [bridge sink -> streaming source]. ACX connects a circuit's
 // elements in the order they are added (ACX summary of objects).
 static NTSTATUS
-ParadisoAddPins(_In_ WDFDEVICE Device, _In_ ACXCIRCUIT Circuit, _In_ BOOLEAN IsCapture)
+AnywayAddPins(_In_ WDFDEVICE Device, _In_ ACXCIRCUIT Circuit, _In_ BOOLEAN IsCapture)
 {
     NTSTATUS status;
     WDF_OBJECT_ATTRIBUTES attributes;
@@ -147,7 +147,7 @@ ParadisoAddPins(_In_ WDFDEVICE Device, _In_ ACXCIRCUIT Circuit, _In_ BOOLEAN IsC
     ACX_PIN_CONFIG_INIT(&streamConfig);
     streamConfig.Type = IsCapture ? AcxPinTypeSource : AcxPinTypeSink;
     streamConfig.Communication = AcxPinCommunicationSink;
-    streamConfig.Category = &ParadisoCategoryAudio;
+    streamConfig.Category = &AnywayCategoryAudio;
     streamConfig.MaxStreams = 1; // one stream per direction (design §3)
     WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
     attributes.ParentObject = Circuit;
@@ -160,7 +160,7 @@ ParadisoAddPins(_In_ WDFDEVICE Device, _In_ ACXCIRCUIT Circuit, _In_ BOOLEAN IsC
     ACX_PIN_CONFIG_INIT(&bridgeConfig);
     bridgeConfig.Type = IsCapture ? AcxPinTypeSink : AcxPinTypeSource;
     bridgeConfig.Communication = AcxPinCommunicationNone;
-    bridgeConfig.Category = &ParadisoNodeLineConnector;
+    bridgeConfig.Category = &AnywayNodeLineConnector;
     WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
     attributes.ParentObject = Circuit;
     status = AcxPinCreate(Circuit, &attributes, &bridgeConfig, &bridgePin);
@@ -168,7 +168,7 @@ ParadisoAddPins(_In_ WDFDEVICE Device, _In_ ACXCIRCUIT Circuit, _In_ BOOLEAN IsC
         return status;
     }
 
-    status = ParadisoAddFormats(Device, Circuit, streamPin);
+    status = AnywayAddFormats(Device, Circuit, streamPin);
     if (!NT_SUCCESS(status)) {
         return status;
     }
@@ -184,13 +184,13 @@ ParadisoAddPins(_In_ WDFDEVICE Device, _In_ ACXCIRCUIT Circuit, _In_ BOOLEAN IsC
 }
 
 static NTSTATUS
-ParadisoCreateCircuit(_In_ WDFDEVICE Device, _In_ BOOLEAN IsCapture, _Out_ ACXCIRCUIT *Circuit)
+AnywayCreateCircuit(_In_ WDFDEVICE Device, _In_ BOOLEAN IsCapture, _Out_ ACXCIRCUIT *Circuit)
 {
     NTSTATUS status;
     PACXCIRCUIT_INIT circuitInit;
     WDF_OBJECT_ATTRIBUTES attributes;
     ACXCIRCUIT circuit = NULL;
-    PPARADISO_CIRCUIT_CONTEXT circuitContext;
+    PANYWAY_CIRCUIT_CONTEXT circuitContext;
 
     *Circuit = NULL;
 
@@ -199,10 +199,10 @@ ParadisoCreateCircuit(_In_ WDFDEVICE Device, _In_ BOOLEAN IsCapture, _Out_ ACXCI
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    AcxCircuitInitSetComponentId(circuitInit, IsCapture ? &ParadisoCaptureComponentId
-                                                        : &ParadisoRenderComponentId);
-    status = AcxCircuitInitAssignName(circuitInit, IsCapture ? &ParadisoCaptureName
-                                                             : &ParadisoRenderName);
+    AcxCircuitInitSetComponentId(circuitInit, IsCapture ? &AnywayCaptureComponentId
+                                                        : &AnywayRenderComponentId);
+    status = AcxCircuitInitAssignName(circuitInit, IsCapture ? &AnywayCaptureName
+                                                             : &AnywayRenderName);
     if (!NT_SUCCESS(status)) {
         AcxCircuitInitFree(circuitInit);
         return status;
@@ -210,13 +210,13 @@ ParadisoCreateCircuit(_In_ WDFDEVICE Device, _In_ BOOLEAN IsCapture, _Out_ ACXCI
     AcxCircuitInitSetCircuitType(circuitInit,
                                  IsCapture ? AcxCircuitTypeCapture : AcxCircuitTypeRender);
     status = AcxCircuitInitAssignAcxCreateStreamCallback(circuitInit,
-                                                         ParadisoEvtCircuitCreateStream);
+                                                         AnywayEvtCircuitCreateStream);
     if (!NT_SUCCESS(status)) {
         AcxCircuitInitFree(circuitInit);
         return status;
     }
 
-    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, PARADISO_CIRCUIT_CONTEXT);
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, ANYWAY_CIRCUIT_CONTEXT);
     status = AcxCircuitCreate(Device, &attributes, &circuitInit, &circuit);
     if (!NT_SUCCESS(status)) {
         // The caller frees the init object when AcxCircuitCreate fails
@@ -227,10 +227,10 @@ ParadisoCreateCircuit(_In_ WDFDEVICE Device, _In_ BOOLEAN IsCapture, _Out_ ACXCI
         return status;
     }
 
-    circuitContext = ParadisoGetCircuitContext(circuit);
+    circuitContext = AnywayGetCircuitContext(circuit);
     circuitContext->IsCapture = IsCapture;
 
-    status = ParadisoAddPins(Device, circuit, IsCapture);
+    status = AnywayAddPins(Device, circuit, IsCapture);
     if (!NT_SUCCESS(status)) {
         WdfObjectDelete(circuit);
         return status;
@@ -241,10 +241,10 @@ ParadisoCreateCircuit(_In_ WDFDEVICE Device, _In_ BOOLEAN IsCapture, _Out_ ACXCI
 }
 
 NTSTATUS
-ParadisoCreateCircuits(_In_ WDFDEVICE Device)
+AnywayCreateCircuits(_In_ WDFDEVICE Device)
 {
     NTSTATUS status;
-    PPARADISO_DEVICE_CONTEXT deviceContext = ParadisoGetDeviceContext(Device);
+    PANYWAY_DEVICE_CONTEXT deviceContext = AnywayGetDeviceContext(Device);
     ACXCIRCUIT circuit;
 
     // Filled once: later prepares (rebalance) must not rewrite the formats
@@ -252,12 +252,12 @@ ParadisoCreateCircuits(_In_ WDFDEVICE Device)
     static BOOLEAN ksFormatsFilled = FALSE;
 
     if (!ksFormatsFilled) {
-        ParadisoFillKsFormats();
+        AnywayFillKsFormats();
         ksFormatsFilled = TRUE;
     }
 
     if (deviceContext->Render == NULL) {
-        status = ParadisoCreateCircuit(Device, FALSE, &circuit);
+        status = AnywayCreateCircuit(Device, FALSE, &circuit);
         if (!NT_SUCCESS(status)) {
             return status;
         }
@@ -270,7 +270,7 @@ ParadisoCreateCircuits(_In_ WDFDEVICE Device)
     }
 
     if (deviceContext->Capture == NULL) {
-        status = ParadisoCreateCircuit(Device, TRUE, &circuit);
+        status = AnywayCreateCircuit(Device, TRUE, &circuit);
         if (!NT_SUCCESS(status)) {
             // The render circuit stays registered; release hardware removes
             // it ("The framework always calls the driver's
@@ -293,9 +293,9 @@ ParadisoCreateCircuits(_In_ WDFDEVICE Device)
 // Un-registering a circuit is how ACX deletes it (ACX device enumeration page,
 // "ACX device rebalance").
 VOID
-ParadisoRemoveCircuits(_In_ WDFDEVICE Device)
+AnywayRemoveCircuits(_In_ WDFDEVICE Device)
 {
-    PPARADISO_DEVICE_CONTEXT deviceContext = ParadisoGetDeviceContext(Device);
+    PANYWAY_DEVICE_CONTEXT deviceContext = AnywayGetDeviceContext(Device);
 
     if (deviceContext->Render != NULL) {
         (VOID)AcxDeviceRemoveCircuit(Device, deviceContext->Render);

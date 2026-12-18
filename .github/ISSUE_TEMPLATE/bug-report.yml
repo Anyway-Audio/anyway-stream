@@ -2,7 +2,7 @@
 # Copyright (C) 2026 Chase Fiore
 
 name: Bug report
-description: Something in the library or the `paradiso` command does not work as its docs say.
+description: Something in the library or the `anyway` command does not work as its docs say.
 labels: ["bug"]
 body:
   - type: markdown
@@ -14,14 +14,14 @@ body:
         example with 192.0.2.x and `xx-xx-xx-FF-FE-xx-xx-xx`; say that you
         did, and keep it consistent (the same address replaced the same way).
         Security problems: report them privately instead (see SECURITY.md).
-        [docs/TROUBLESHOOTING.md](https://github.com/TheChaseFiore/paradiso/blob/main/docs/TROUBLESHOOTING.md)
+        [docs/TROUBLESHOOTING.md](https://github.com/Anyway-Audio/anyway-stream/blob/main/docs/TROUBLESHOOTING.md)
         may already answer it.
   - type: input
     id: version
     attributes:
       label: Version or commit
-      description: "`paradiso --version`, the crate version from Cargo.lock, or `git rev-parse --short HEAD` if built from this repository."
-      placeholder: paradiso 0.1.0-beta.2, or commit 1a2b3c4
+      description: "`anyway --version`, the crate version from Cargo.lock, or `git rev-parse --short HEAD` if built from this repository."
+      placeholder: anyway-stream 0.1.0-beta.2, or commit 1a2b3c4
     validations:
       required: true
   - type: input

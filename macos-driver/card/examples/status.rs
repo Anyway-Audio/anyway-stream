@@ -4,8 +4,8 @@
 //! Prints what the installed card is doing: its shared memory, as a
 //! watcher sees it, and the plug-in's own status text through Core Audio.
 //!     cargo run --example status
-use paradiso_card::control::plugin_status;
-use paradiso_card::Card;
+use anyway_card::control::plugin_status;
+use anyway_card::Card;
 
 fn main() {
     match Card::watch() {

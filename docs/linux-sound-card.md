@@ -10,23 +10,23 @@ measured; no kernel driver has been started.
 ### PipeWire: works with no new code (2026-12-12)
 
 Fedora 44, kernel 7.3.8, PipeWire with pipewire-pulse, a laptop, everything
-over loopback (127.0.0.1), sender free-running. The Paradiso binary was
+over loopback (127.0.0.1), sender free-running. The Anyway Stream binary was
 main plus the playout and integer-sample changes (#14, #16).
 
 Two PipeWire modules make a card any program can play to:
 
-    pactl load-module module-null-sink sink_name=paradiso_card \
-        sink_properties=device.description=Paradiso rate=48000 channels=2
-    pactl load-module module-remap-source master=paradiso_card.monitor \
-        source_name=paradiso_tap
+    pactl load-module module-null-sink sink_name=anyway_card \
+        sink_properties=device.description=Anyway Card rate=48000 channels=2
+    pactl load-module module-remap-source master=anyway_card.monitor \
+        source_name=anyway_tap
 
-    PIPEWIRE_NODE=paradiso_tap paradiso send --input-device pipewire ...
+    PIPEWIRE_NODE=anyway_tap anyway send --input-device pipewire ...
 
-"Paradiso" then appears as an output in every program and in the desktop's
+"Anyway Card" then appears as an output in every program and in the desktop's
 sound settings, and what is played to it goes out as an AES67 stream. The
-second module is needed because the ALSA route Paradiso uses will not
-capture from an output directly: pointed at `paradiso_card` or
-`paradiso_card.monitor` it silently captured the default microphone
+second module is needed because the ALSA route Anyway Stream uses will not
+capture from an output directly: pointed at `anyway_card` or
+`anyway_card.monitor` it silently captured the default microphone
 instead. `pactl unload-module` with the two numbers printed removes them;
 they do not survive a restart of PipeWire.
 
@@ -34,12 +34,12 @@ Measured, with `pw-play` as the program:
 
 | | Result |
 |---|---|
-| 90 s of a 1 kHz tone at -20 dBFS, received by a second Paradiso into a file | 90,008 packets, none lost, late or reordered, no gaps |
+| 90 s of a 1 kHz tone at -20 dBFS, received by a second Anyway Stream into a file | 90,008 packets, none lost, late or reordered, no gaps |
 | Level | -20.00 dBFS |
 | THD+N | -113.2 dB |
 | Frequency, each second | 999.997 to 1000.004 Hz |
 | Sender | 0 resyncs, rate correction within 5 ppm, capture margin +2.9 to +3.2 ms at the default 25 ms |
-| End to end: into the card, across the network, out of a second null sink played by `paradiso receive --play` | 58.2 ms median (57.8 to 59.0 over 43 noise bursts), lined up by cross-correlation in one four-channel recording |
+| End to end: into the card, across the network, out of a second null sink played by `anyway receive --play` | 58.2 ms median (57.8 to 59.0 over 43 noise bursts), lined up by cross-correlation in one four-channel recording |
 
 Where the 58 ms goes, from the settings in use: 25 ms is the sender's
 capture delay (a sample is sent 25 ms after PipeWire says it was
@@ -55,7 +55,7 @@ What this does not show:
 - **Clocking.** The null sink and the free-running sender both run from
   this machine's clock, so there was nothing to correct. Against a PTP
   grandmaster the card runs at PipeWire's rate, not the network's, and
-  Paradiso resamples to the network's rate (the same loop that held a
+  Anyway Stream resamples to the network's rate (the same loop that held a
   real card within about 15 ppm of a Dante device in the playback tests).
   Programs therefore do **not** see a card that runs at the network's
   rate, which "What is already settled" asks for. Not yet tried against a
@@ -64,7 +64,7 @@ What this does not show:
   capture callback (22 to 23 ms was measured on a real input, in blocks of
   512 frames). A smaller PipeWire quantum should lower it; not tried.
 - **Recording from the network** (the card's input side): the mirror
-  image, a null sink that `paradiso receive --play` plays into and
+  image, a null sink that `anyway receive --play` plays into and
   programs record from. The pieces were used in the latency test but not
   tried as a recording source in a program.
 - **More than two channels, and more than one stream.**
@@ -75,7 +75,7 @@ The kernel's loopback card can take its clock from an ALSA timer, and
 since 6.12 a program can make and tick such a timer (see "What the
 kernel already has" below). Tried on Fedora 44's kernel 7.3.8, which has
 both, with a trial program of forty lines of C (not in the repository)
-standing in for Paradiso's clock.
+standing in for Anyway Stream's clock.
 
 Setup, the only steps that need root:
 
@@ -115,13 +115,13 @@ What it costs:
   configuration entry, or PipeWire's settings for the card.
 - **No timer, no card.** With the source set and nothing ticking, opening
   the card fails ("No such device"). The card is only there while
-  Paradiso runs.
+  Anyway Stream runs.
 - **Root, twice**, as above, and the module is not loaded by default.
 - The timer's number is the kernel's choice (the first free one), and the
   card must be told it, by root.
 
 Not measured: latency through the loopback, the timing of ticks from a
-real-time thread, anything with Paradiso's own clock or its sender, and
+real-time thread, anything with Anyway Stream's own clock or its sender, and
 PipeWire using the card.
 
 ## What a kernel driver would have to do better
@@ -157,23 +157,23 @@ USB adapter offers software timestamps only (`ethtool -T`), so it cannot
 be tried on this bench. This belongs under question 2 (what already
 exists) and has not been run or compared.
 
-**It only takes kernel clocks.** Paradiso's PTP clock is a model held in
+**It only takes kernel clocks.** Anyway Stream's PTP clock is a model held in
 the program (network time as a function of the monotonic clock), so
 PipeWire's driver node cannot follow it. Three ways across, none tried:
 
-1. *Paradiso as the driver.* Any node with `node.driver = true` is a
+1. *Anyway Stream as the driver.* Any node with `node.driver = true` is a
    candidate to start the graph's cycles, the highest `priority.driver`
    wins, and a client that is driving "calls trigger_process() to start
    the graph". A driver may follow a clock other than the monotonic one by
    pacing a monotonic timer to it and reporting the rate difference; the
-   documents describe exactly this. Paradiso's clock model is that
+   documents describe exactly this. Anyway Stream's clock model is that
    mapping. Programs playing to such a node would run at the network's
    rate with nothing resampled on their path, and PipeWire's own adaptive
    resampler would match any real sound card in the same graph. It needs
    PipeWire's native interface (not ALSA through cpal), so a Linux-only
    dependency, best kept optional.
 2. *Discipline a kernel clock.* Steer the system's TAI clock from
-   Paradiso's follower and set `clock.id = tai`. Needs the privilege to
+   Anyway Stream's follower and set `clock.id = tai`. Needs the privilege to
    set the clock and fights NTP (chrony runs here by default).
 3. *A PTP hardware clock that software steers.* The kernel's mock PTP
    clock module is not built for Fedora's kernel (no `ptp_mock`), so this
@@ -214,7 +214,7 @@ Not good yet, and not yet known:
 
 - The trial's timer thread is an ordinary thread: cycles came 10.67 ms
   apart on average but anywhere from 9.8 to 11.8 ms, and at 1 ms from 0.3
-  to 1.7 ms. A real one needs real-time priority, as Paradiso's sender
+  to 1.7 ms. A real one needs real-time priority, as Anyway Stream's sender
   already has.
 - The trial does not tell the graph its rate: `rate_diff` in the graph's
   clock stayed 0. A stream driver may not be able to fill in the clock the
@@ -225,21 +225,21 @@ Not good yet, and not yet known:
 - What the desktop does when two drivers compete (the trial's priority
   was picked to win).
 
-### Route 1 in Paradiso: `paradiso send --card` (2026-12-12)
+### Route 1 in Anyway Stream: `anyway send --card` (2026-12-12)
 
 A first version, behind a build feature so that the default build gains
 no dependency:
 
     sudo dnf install -y pipewire-devel clang-devel   # PipeWire 0.3.50 or later
-    cargo build --release -p paradiso-cli --features pipewire
-    paradiso send --card            # the card is named "Paradiso"
-    paradiso send --card "Studio"   # or as you like
+    cargo build --release -p anyway-cli --features pipewire
+    anyway send --card            # the card is named "Anyway"
+    anyway send --card "Studio"   # or as you like
 
 (`clang-devel` is for the PipeWire binding, which reads PipeWire's C
 headers when it is built. The builds measured here used a libclang from
 elsewhere; the package itself was not installed or tried.)
 
-"Paradiso" then appears as an output in every program. It is a PipeWire
+"Anyway Card" then appears as an output in every program. It is a PipeWire
 stream that drives its graph (`PW_STREAM_FLAG_DRIVER`, `node.driver`,
 `priority.driver = 30000`, a forced quantum). The sender's loop, which
 already wakes when each packet is due by the network's clock, starts a
@@ -293,7 +293,7 @@ while running has not been tried.
 Dante AVIO adapter as grandmaster over wired Ethernet (software
 timestamps; this network card has no hardware clock), and so the card
 ran at the AVIO's rate, not the laptop's. `pw-play` played a 1 kHz tone
-at -20 dBFS into the card, and `paradiso receive` on the same machine
+at -20 dBFS into the card, and `anyway receive` on the same machine
 wrote the stream to a file. Two runs:
 
 | | 90 s | 60 s |
@@ -316,7 +316,7 @@ What this does not show:
 
 - The rate difference here was small, about 10 ppm. The larger offsets
   (150 to 200 ppm) were only tried in the trial above.
-- The receiver was Paradiso on the same machine. (A Dante device
+- The receiver was Anyway Stream on the same machine. (A Dante device
   playing the card's stream: see below.)
 - In these runs, for stretches of some seconds, packets left up to
   0.7 ms late (up to about 200 of each second's 1000 over 0.25 ms). The
@@ -366,11 +366,11 @@ Not done or not known:
 - macOS has its own card, a Core Audio plug-in; see
   [../macos-driver/docs/sound-card.md](../macos-driver/docs/sound-card.md).
 
-### The recording direction: `paradiso receive --card` (2026-12-12)
+### The recording direction: `anyway receive --card` (2026-12-12)
 
-`paradiso receive <stream> --card` makes a second kind of card, one
+`anyway receive <stream> --card` makes a second kind of card, one
 programs record from. It appears in PipeWire as an input called
-"Paradiso in" (or the name given), and a program recording from it gets
+"Anyway in" (or the name given), and a program recording from it gets
 the samples that were sent, at the network's rate, with nothing
 resampled.
 
@@ -399,7 +399,7 @@ permission, the last two on the wire, the last of them with it:
 
 | Stream | Clock | Time | Result |
 |---|---|---|---|
-| Paradiso's 1 kHz tone, same machine | stream's packets | 34 s recorded from the card with `pw-record` | 1000.0000 Hz, -20.00 dBFS, THD+N -129.5 dB on both channels; no silences or steps; 0 cycles with nothing new |
+| Anyway Stream's 1 kHz tone, same machine | stream's packets | 34 s recorded from the card with `pw-record` | 1000.0000 Hz, -20.00 dBFS, THD+N -129.5 dB on both channels; no silences or steps; 0 cycles with nothing new |
 | A Dante device's stream, received over Wi-Fi | stream's packets | 66 s | 0 lost, no gaps, 0 cycles with nothing new; the delay was raised once, from 60 to 65 ms |
 | A Dante device's stream on the wire, a 1 kHz tone played into the device | stream's packets | 45 s recorded from the card | 1000.0000 Hz, -30.19 dBFS, THD+N -108.7 dB; no silences or steps; 0 lost; 0 cycles with nothing new |
 | The same | PTP (jitter 3 to 4 µs), 10 ms behind | 62 s recorded from the card | 1000.0000 Hz, -30.19 dBFS, THD+N -108.7 dB; no silences or steps; 0 lost; packets 1.04 to 1.23 ms in transit; 0 cycles with nothing new |
@@ -415,7 +415,7 @@ What this does not show:
 - The tone in the device's stream went through PipeWire and the
   device's USB side on its way in. Its lower level and higher noise
   floor are taken to come from there, not from the card, which adds
-  nothing to Paradiso's own tone (first row); that was not checked
+  nothing to Anyway Stream's own tone (first row); that was not checked
   separately.
 - The longest run is three and a half minutes: the Dante device's
   stream on PTP, 214,971 packets with none lost or late and no cycle
@@ -440,7 +440,7 @@ graph's rate changes. The status line ends "native rate" or "resampled by
 PipeWire", and says once why and what would change it.
 
 Measured with PipeWire 1.6.12 on one machine (allowed rates 48 and
-96 kHz; the ignored tests in `tools/paradiso-cli/src/card.rs`):
+96 kHz; the ignored tests in `tools/anyway-cli/src/card.rs`):
 
 | Card | Graph | Forced cycle | What was measured |
 |---|---|---|---|
@@ -494,7 +494,7 @@ frames asked for beyond the card's buffer.
 neither: `this command resamples (its card runs on its own clock);
 --rate-mismatch is for the card commands.`
 
-Under `match`, before the card is made, Paradiso surveys the whole
+Under `match`, before the card is made, Anyway Stream surveys the whole
 PipeWire server: it binds every node and the `settings` metadata, and
 judges after a second round trip. It writes nothing to the server. It
 leaves the graph alone, PipeWire converting as under `keep`, with the
@@ -504,7 +504,7 @@ reason said once, when:
   state never came is running (devices, `Audio/Sink`, `Audio/Source` and
   `Audio/Duplex`, run because a stream does, and are not counted alone);
   `--force-shared-rate` overrides this, naming them at start;
-- any other node carries `node.force-rate` (another Paradiso card, say),
+- any other node carries `node.force-rate` (another Anyway Card, say),
   in any state, with any value, 0 included; `--force-shared-rate`
   overrides this too;
 - the `settings` metadata's `clock.force-rate` is not 0: the user's own
@@ -515,7 +515,7 @@ reason said once, when:
 
 This process's own nodes (by `application.process.id`), and driver-only
 nodes (`support.node.driver`, `Dummy-Driver`, `Freewheel-Driver`), are
-left out. A node is never left out for its name: another Paradiso card
+left out. A node is never left out for its name: another Anyway Card
 of the same name (the default names are shared) counts.
 
 Otherwise the node is made with `node.force-rate = <rate>` beside its
@@ -565,7 +565,7 @@ the bench drives on demand (B4 below).
 
 ### The bridge on PipeWire: `PwCard` (bench in part, 2026-12-17)
 
-`paradiso-card-bridge` has a Linux host for the bridge, `pipewire::PwCard`
+`anyway-card-bridge` has a Linux host for the bridge, `pipewire::PwCard`
 (feature `pipewire`), beside the Mac's card. It is the bridge's own card,
 not `receive --card` or `send --card`: one card with inputs and outputs,
 whose feeds and sends the bridge runs (no command uses it yet;
@@ -579,7 +579,7 @@ How it is made:
   (`node.driver`, `priority.driver` 30000); its **outputs** are an
   `Audio/Sink` (programs play to it, and the bridge's sends send it);
 - 32-bit float, 64 channels a side at most, 2 in and 2 out by default,
-  named "Paradiso bridge" (" inputs" and " outputs" in the nodes' names);
+  named "Anyway Card" (" inputs" and " outputs" in the nodes' names);
 - the card's frame count is the line the bridge publishes, and the
   bridge's real-time thread starts each PipeWire cycle (`tick`) when that
   count reaches it: 5 packets of a millisecond a cycle (240 frames at 48
@@ -598,7 +598,7 @@ How it is made:
   in step every 20 ms when the graph runs at another rate, as on `receive
   --card`;
 - each card's two nodes have a `node.group` of their own
-  (`paradiso-bridge-<pid>-<n>`), so no two cards share a driver.
+  (`anyway-card-<pid>-<n>`), so no two cards share a driver.
 
 When the bridge is off the card (its real-time thread stopped for a move,
 parked for a remake, attaching the card again, stopped by itself, or not
@@ -672,7 +672,7 @@ Under `--rate-mismatch match`:
   wait. A program recording from or playing to the card is a running
   stream, so the survey refuses whenever the card is in use, unless
   forced. Forced, what was running is told after the move
-  (`Told::SharedGraphOverridden`; `paradiso` says `--force-shared-rate:
+  (`Told::SharedGraphOverridden`; `anyway-stream` says `--force-shared-rate:
   PipeWire's graph was moved to 44100 Hz although other programs were
   using it (mpv).`);
 - the move itself stops the bridge's real-time thread, makes the streams
@@ -722,7 +722,7 @@ linked).
 Bench steps (each uses the real PipeWire graph; L1, L2, B7 and L3 run
 on PipeWire 1.6.12 by 2026-12-17, L3b, L4 and B4 owed):
 
-- **L1**: `cargo test -p paradiso-card-bridge --features pipewire --lib
+- **L1**: `cargo test -p anyway-card-bridge --features pipewire --lib
   -- --ignored the_card_is_made_and_taken_down`. `pw-dump` while it runs
   shows the two nodes; none is left after.
 - **L2**: `linux_bridge --interface <bench address> --domain <private>
@@ -816,7 +816,7 @@ document gives PTP clocks and a network program feeding `snd-aloop` as
 what it is for. Fedora 44's kernel (7.3.8) has both
 (`CONFIG_SND_UTIMER=y`, `CONFIG_SND_ALOOP=m`). So a card that programs
 open through ALSA directly, running at the network's rate, needs no new
-kernel code: Paradiso would tick the timer from its clock and take the
+kernel code: Anyway Stream would tick the timer from its clock and take the
 audio from the loopback's other side. Tried with a stand-in clock: see
 question 1 above.
 
@@ -828,9 +828,9 @@ branch. A Rust driver would wait on those.
 
 1. The PipeWire card (above) is the product for a desktop, and needs no
    one's acceptance.
-2. For programs that bypass PipeWire, `snd-aloop` with a timer Paradiso
+2. For programs that bypass PipeWire, `snd-aloop` with a timer Anyway Stream
    ticks: the kernel's own answer to this problem, and shown to work
-   above. What it would take in Paradiso is the timer (two ioctls) and
+   above. What it would take in Anyway Stream is the timer (two ioctls) and
    reading the loopback's other side.
 3. A kernel driver of our own is not worth designing unless 2 falls
    short in a way that can be shown, and then the likely contribution is

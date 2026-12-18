@@ -18,7 +18,7 @@
 //! entry (its Release does nothing and the region is never let go), so in
 //! Core Audio's helper the thread lives as long as the process.
 use crate::io;
-use paradiso_card_layout::{SAMPLE_RATE, ZERO_PERIOD};
+use anyway_card_layout::{SAMPLE_RATE, ZERO_PERIOD};
 #[cfg(feature = "test-hooks")]
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -80,7 +80,7 @@ fn spawn(f: impl FnOnce() + Send + 'static) -> std::io::Result<JoinHandle<()>> {
         return Err(std::io::Error::other("refused for a test"));
     }
     std::thread::Builder::new()
-        .name("paradiso-card-clock".into())
+        .name("anyway-card-clock".into())
         .spawn(f)
 }
 

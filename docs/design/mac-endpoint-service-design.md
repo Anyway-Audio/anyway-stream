@@ -1,17 +1,17 @@
-# The Mac as a Cielo endpoint: engine as a login service that owns the Paradiso card
+# The Mac as a Cielo endpoint: engine as a login service that owns the Anyway Card
 
 Written 2026-12-13 from a conversation with the maintainer that day, and approved then. It is
 the design the work is built from, kept as written; where the code has since gone another
 way, the code and the other documents are right. Parents, read first: in the Cielo
 repository, `docs/design/open-patch-engine-design.md` and
 `docs/design/engine-receive-design.md`. Measurements of the card and of the
-`paradiso card` command: `macos-driver/docs/sound-card.md`. The plan for piece 1 is being
+`anyway card` command: `macos-driver/docs/sound-card.md`. The plan for piece 1 is being
 built on branch `card-bridge`.
 
 ## Intent and why
 
 The maintainer wants a 1.0 a person who is not a developer can use: install one package on a Mac and
-from then on "Paradiso" is a sound card in every program and a device on the network. Nothing
+from then on "Anyway Card" is a sound card in every program and a device on the network. Nothing
 runs in a Terminal window. It is patched from the Cielo controller (Limoncielo) over AES70 like
 any other Cielo device ("it will broadcast as a normal device and then be patched using
 Cielo"), and the patch survives restart, sleep and a crash. Today the card is solid (bit-exact
@@ -22,7 +22,7 @@ device the machine already has.
 ## Goals
 
 - One background program per logged-in user, started at login, restarted by the system if it
-  dies: the Cielo engine, with the Paradiso card as its sound device.
+  dies: the Cielo engine, with the Anyway Card as its sound device.
 - From the first start, with nothing configured, the Mac announces one stereo stream of the
   card's outputs 1-2, named after the Mac (the maintainer, 2026-12-13). Other sends are made in the
   controller.
@@ -31,7 +31,7 @@ device the machine already has.
 - The patch is stored and restored as the Cielo designs say.
 - The driver and the engine can be updated at different times, and a mismatch is a named
   state a person can read, never silence without a reason.
-- `paradiso card` stays, for use without Cielo.
+- `anyway card` stays, for use without Cielo.
 
 ## Non-goals (in this design)
 
@@ -51,17 +51,17 @@ device the machine already has.
   a local socket, a watched file or a private protocol for patching.
 - Two programs that both think they own the card, or two engines on one Mac.
 - A card that is silent with no state saying why.
-- Changing what was measured: the real-time path of `paradiso card` (one real-time thread
+- Changing what was measured: the real-time path of `anyway card` (one real-time thread
   per millisecond, the bridge line, the late PTP rules) is moved, not rewritten.
 
 ## Approaches considered
 
 A. **The Cielo engine is the service, with the card as its sound device (chosen by the maintainer,
-   2026-12-13).** The bridge between the card and the network clock moves from the `paradiso`
-   command into a library crate; `paradiso card` and Cielo both use it. Cielo gains its send
+   2026-12-13).** The bridge between the card and the network clock moves from the `anyway-stream`
+   command into a library crate; `anyway card` and Cielo both use it. Cielo gains its send
    side, built against the card first. One patch store, one control surface, one program to
    keep alive. Cost: the Mac service waits for Cielo's send build.
-B. Ship `paradiso card` as the service now and swap Cielo in later. An installable thing in
+B. Ship `anyway card` as the service now and swap Cielo in later. An installable thing in
    days, but patching is a file, there is no AES70, and users change configuration formats
    later. Its reusable parts (login service, installer) are built under A anyway.
 C. Two programs: a small daemon owns the card and hands audio to a Cielo engine beside it.
@@ -74,24 +74,24 @@ must never block and was kept thin on purpose), and the controller app as the on
 
 ## The pieces, in build order (each its own plan)
 
-1. **Bridge library** (Paradiso repository). Detailed below.
+1. **Bridge library** (Anyway Stream repository). Detailed below.
 2. **Cielo send side, and the card as Cielo's device** (Cielo repository). Cielo's own design
    (its piece 2b); this document gives what the Mac needs from it.
 3. **Login service and the driver handshake** (both repositories). Detailed below.
-4. **Resampled receives onto the card** (Paradiso, then Cielo). Outlined below; its own plan.
-5. **Owner-only memory** (Paradiso). Own design. Before 6, because it changes the layout.
+4. **Resampled receives onto the card** (Anyway Stream, then Cielo). Outlined below; its own plan.
+5. **Owner-only memory** (Anyway Stream). Own design. Before 6, because it changes the layout.
 6. **Installer and updates.** Own design.
 
 Pieces 1 and 3's driver half can be built now. Piece 2 is the long one.
 
 ## Piece 1: the bridge library
 
-A new crate, `paradiso-card-bridge`, at `crates/paradiso-card-bridge` in the root workspace
-(changed when the plan was written: it depends on `paradiso` and is released with it, and a
+A new crate, `anyway-card-bridge`, at `crates/anyway-card-bridge` in the root workspace
+(changed when the plan was written: it depends on `anyway-stream` and is released with it, and a
 crate in the `macos-driver` workspace would reach up out of that workspace for it). Its
 rules and the bridge arithmetic build everywhere; what touches the card or real-time
-scheduling is macOS only, with `paradiso-card` a macOS-only dependency as in the command. It takes, moved
-and not rewritten, from `tools/paradiso-cli/src`:
+scheduling is macOS only, with `anyway-card` a macOS-only dependency as in the command. It takes, moved
+and not rewritten, from `tools/anyway-cli/src`:
 
 - `bridge.rs` (the line between card time and network time, input assembly, output history),
 - from `mac_card.rs`: the real-time engine thread, the real-time card-time read, the command
@@ -147,7 +147,7 @@ through a queue (sends are reopened that way after a takeover). Adding and remov
 running is the one real addition in this piece, and it must keep the rule that nothing is
 allocated or freed on the real-time thread.
 
-Done when: `paradiso card` is a thin front over the crate with its behaviour and its 120
+Done when: `anyway card` is a thin front over the crate with its behaviour and its 120
 tests unchanged; the network loops in `sound-card.md` are exact again (2 and 8 channels, the
 crossed pair, ten minutes on the hardware clock); and a new loop passes in which a receive
 and a send are added, removed and added again while the bench runs, with no wrong frame on
@@ -215,7 +215,7 @@ the channels that were not touched.
 - **Sleep:** on wake the card is behind the network by the time slept. The bridge already
   resyncs when the line is more than 48 frames out; the requirement is that after a wake the
   engine is exact again with no person, and that the history has one line for it.
-- **`paradiso card` while the service runs:** it is refused by the card's claim, and its
+- **`anyway card` while the service runs:** it is refused by the card's claim, and its
   message names the service and how to stop it.
 
 ### The handshake
@@ -257,8 +257,8 @@ Core Audio only then, start the agent. Keep the previous driver for going back, 
 
 Today every stream on the card must share the card's clock, so a stream on another clock
 is silent ("other clock"), and on Wi-Fi the card follows the one received stream's timing
-and cannot send. Paradiso already has what removes this: the resampler and the mixer in
-`paradiso-audio` that the Cielo engine uses to play a stream on a sound device with a
+and cannot send. Anyway Stream already has what removes this: the resampler and the mixer in
+`anyway-stream-audio` that the Cielo engine uses to play a stream on a sound device with a
 clock of its own. This piece connects that to the card's inputs.
 
 - A feed is one of two kinds, chosen by the bridge from the stream's description and the
@@ -270,7 +270,7 @@ clock of its own. This piece connects that to the card's inputs.
   resampled, and says so.
 - **Wi-Fi after this piece:** the card runs on this Mac's clock; every receive is resampled
   and plays; a send over Wi-Fi is off unless a person turns it on for that send, and is
-  then marked "high latency, Paradiso devices only" (a receiver must time it from its
+  then marked "high latency, Anyway Stream devices only" (a receiver must time it from its
   packets, about 250 ms by default; hardware that needs a shared network clock will not
   play it). The default send stays "needs a wired network" on Wi-Fi.
 - The exact path must not change: the loops in `sound-card.md` stay bit-exact with
@@ -309,7 +309,7 @@ history. A menu bar item later is a small AES70 controller for the local engine.
 ## What the first plan covers
 
 Piece 1 and the driver half of piece 3 (the plug-in's version property and the reading of
-it in `paradiso-card`), in the Paradiso repository only. Nothing in Cielo. The plan stops
+it in `anyway-card`), in the Anyway Stream repository only. Nothing in Cielo. The plan stops
 for the maintainer at the hardware checks (the bench on the hardware clock) and at anything that
 installs a driver.
 
@@ -317,14 +317,14 @@ installs a driver.
 
 - Clock with no master: the service serves as grandmaster at the lowest priority.
 - A per-user launch agent, not a boot-time daemon.
-- `paradiso card` stays and is refused while the service owns the card.
+- `anyway card` stays and is refused while the service owns the card.
 - The default send is made once, when the patch store is first created, and is not made
   again if deleted. It is L24, 48 kHz, 1 ms, and carries the Mac's computer name.
 - The engine grows the card to fit the patch and never shrinks it.
 - The interface is picked automatically (wired with a clock first) unless one is stored.
 - The two drivers installed so far are "too old" for the service: the service needs one
   more driver install.
-- The bridge crate lives in the Paradiso repository's root workspace (`crates/`) and is
+- The bridge crate lives in the Anyway Stream repository's root workspace (`crates/`) and is
   published to crates.io with the library crates.
 - Owner-only memory, the installer and the menu bar item are separate designs.
 - A feed says whether it is exact or resampled; a send over Wi-Fi (after piece 4) is per

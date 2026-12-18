@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Chase Fiore
 
-//! `paradiso_proto::sdp::Sdp::parse` and everything read from its result,
+//! `anyway_stream_proto::sdp::Sdp::parse` and everything read from its result,
 //! with a round trip through `StreamInfo::to_sdp`.
 
 #![no_main]
 
+use anyway_stream_proto::sdp::{RefClock, Sdp};
+use anyway_stream_proto::text;
 use libfuzzer_sys::fuzz_target;
-use paradiso_proto::sdp::{RefClock, Sdp};
-use paradiso_proto::text;
 use std::net::Ipv4Addr;
 
 fuzz_target!(|data: &[u8]| {
@@ -28,7 +28,7 @@ fuzz_target!(|data: &[u8]| {
         // KNOWN, NOT FIXED: an unrecognised `a=ts-refclk` value is written
         // as `text::shown` shows it (a backslash doubled, control and
         // invisible characters as `\u{..}`), so one holding any reads back
-        // as other text. Reproducer: paradiso-proto's
+        // as other text. Reproducer: anyway-stream-proto's
         // tests/fuzz_findings.rs, ignored. Everything else is still checked.
         if matches!(&stream.ref_clock, RefClock::Other(t) if text::shown(t).to_string() != *t) {
             continue;

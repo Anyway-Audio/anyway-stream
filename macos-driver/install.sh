@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 Chase Fiore
-# Installs build/Paradiso.driver into the system plug-in folder. Run as root:
+# Installs build/Anyway.driver into the system plug-in folder. Run as root:
 #   sudo /full/path/to/macos-driver/install.sh
 # Build first with build.sh; this script builds nothing and runs no other
 # script. Its check of the binary is the same text as build.sh's (between
@@ -14,9 +14,9 @@
 # Before anything is touched, and before the root check (so each refusal
 # can be tried without root), the bundle must be a folder, not a symbolic
 # link, hold nothing but folders and regular files (so no symbolic link),
-# have its binary Contents/MacOS/Paradiso as a regular file, pass codesign
+# have its binary Contents/MacOS/Anyway as a regular file, pass codesign
 # --verify and pass the check of the binary (no test hooks, exports only
-# ParadisoCard_Create). The binary's SHA-256 is printed, and the SHA-256 of
+# AnywayCard_Create). The binary's SHA-256 is printed, and the SHA-256 of
 # the whole bundle (every folder's path, every file's path and contents)
 # is kept. When the script runs as root through sudo, these reads are made
 # as the user who ran sudo (SUDO_UID, through /usr/bin/sudo -u, running
@@ -37,9 +37,9 @@
 #
 # Then, as root:
 #  0. It says what it will do with the saved copy (below), reminds you to
-#     stop paradiso card and audio programs, and waits 10 s: Ctrl-C then
+#     stop anyway card and audio programs, and waits 10 s: Ctrl-C then
 #     stops it with nothing changed.
-#  1. The new bundle is copied to /Library/Audio/Plug-Ins/.Paradiso.driver.new
+#  1. The new bundle is copied to /Library/Audio/Plug-Ins/.Anyway.driver.new
 #     (outside HAL, on the same disk) with cp -RX (no extended attribute),
 #     owned by root, cleared of ACLs (chmod -N), of setuid, setgid and
 #     sticky bits, of group and other write and, as far as it can, of
@@ -55,14 +55,14 @@
 #  2. The installed driver, if there is one and it is not this same build
 #     (the same SHA-256 of the whole bundle), is copied, cleared and
 #     checked the same way, to
-#     /Library/Audio/Plug-Ins/Paradiso.driver.previous, replacing the copy
+#     /Library/Audio/Plug-Ins/Anyway.driver.previous, replacing the copy
 #     an earlier install saved there. That folder is outside HAL, the only
 #     folder Core Audio loads drivers from, and its name does not end in
 #     .driver. The copy is first made whole under a temporary name; then
 #     the earlier saved copy is renamed aside, the new one renamed in, and
 #     the one set aside is removed only once the new driver is in place: no
 #     saved copy is removed where it stands.
-#  3. The old driver is renamed to /Library/Audio/Plug-Ins/.Paradiso.driver.old,
+#  3. The old driver is renamed to /Library/Audio/Plug-Ins/.Anyway.driver.old,
 #     the new one renamed into HAL in its place, and only then are the old
 #     one and the saved copy set aside removed. Core Audio is restarted.
 # If the script fails or is interrupted (INT, TERM, HUP, or PIPE when its
@@ -77,40 +77,46 @@
 # command to run. So a failure leaves the old driver or the new one
 # installed, unless the script is killed with SIGKILL (which nothing can
 # catch) between the two renames of step 3, or the renaming back fails: the
-# old driver is then whole as .Paradiso.driver.old, and the next run
+# old driver is then whole as .Anyway.driver.old, and the next run
 # refuses and prints the command that puts it back. Likewise SIGKILL
 # between the two renames of step 2 leaves the earlier saved copy whole as
-# .Paradiso.driver.previous.old, and the next run refuses and says what to
+# .Anyway.driver.previous.old, and the next run refuses and says what to
 # run.
 #
 # The only paths this script removes or writes:
 #   /Library/Audio/Plug-Ins/HAL                           (made if missing)
-#   /Library/Audio/Plug-Ins/HAL/Paradiso.driver           (the driver)
+#   /Library/Audio/Plug-Ins/HAL/Anyway.driver           (the driver)
 #   /Library/Audio/Plug-Ins/HAL/ParadisoSpike.driver      (the trial's plug-in, removed)
-#   /Library/Audio/Plug-Ins/HAL/.Paradiso.driver.new      (an earlier script's staging name, removed)
-#   /Library/Audio/Plug-Ins/.Paradiso.driver.new          (the new copy, while it is checked)
-#   /Library/Audio/Plug-Ins/.Paradiso.driver.old          (the old driver, for a moment)
-#   /Library/Audio/Plug-Ins/Paradiso.driver.previous      (the saved copy of the old driver)
-#   /Library/Audio/Plug-Ins/.Paradiso.driver.previous.new (that copy, in the making)
-#   /Library/Audio/Plug-Ins/.Paradiso.driver.previous.old (the copy it replaces, for a moment)
-#   /Library/Audio/Plug-Ins/Paradiso.driver.put-back.sh   (the put-back command, as a file)
-#   /Library/Audio/Plug-Ins/.Paradiso.driver.put-back.sh.new (that file, in the making)
+#   /Library/Audio/Plug-Ins/HAL/Paradiso.driver           (the first generation of the driver, before
+#                                                          the rename to Anyway Card; removed once the
+#                                                          new driver is in place, with its staging
+#                                                          names .Paradiso.driver.new in HAL and in
+#                                                          Plug-Ins; a leftover .Paradiso.driver.old
+#                                                          makes this script refuse)
+#   /Library/Audio/Plug-Ins/HAL/.Anyway.driver.new      (an earlier script's staging name, removed)
+#   /Library/Audio/Plug-Ins/.Anyway.driver.new          (the new copy, while it is checked)
+#   /Library/Audio/Plug-Ins/.Anyway.driver.old          (the old driver, for a moment)
+#   /Library/Audio/Plug-Ins/Anyway.driver.previous      (the saved copy of the old driver)
+#   /Library/Audio/Plug-Ins/.Anyway.driver.previous.new (that copy, in the making)
+#   /Library/Audio/Plug-Ins/.Anyway.driver.previous.old (the copy it replaces, for a moment)
+#   /Library/Audio/Plug-Ins/Anyway.driver.put-back.sh   (the put-back command, as a file)
+#   /Library/Audio/Plug-Ins/.Anyway.driver.put-back.sh.new (that file, in the making)
 # (the file is written whenever a saved copy is there at the end, and
 # removed when none is; the
 # command printed is then: sudo /bin/sh that-file; if it cannot be written
 # the whole command is printed as one line instead)
 # and the put-back command writes
-#   /Library/Audio/Plug-Ins/.Paradiso.driver.putback      (the saved copy, copied and cleaned there,
+#   /Library/Audio/Plug-Ins/.Anyway.driver.putback      (the saved copy, copied and cleaned there,
 #                                                          then renamed into HAL; the driver it
-#                                                          replaces is renamed to .Paradiso.driver.old
+#                                                          replaces is renamed to .Anyway.driver.old
 #                                                          first and removed last)
 # It refuses, and changes nothing, if any of them, or /Library/Audio/Plug-Ins,
 # is a symbolic link, if /Library/Audio/Plug-Ins or its HAL folder is not
 # owned by root, is writable by group or other, or has an access list
 # (another user could then swap the checked copy before it is renamed in),
 # or if a
-# .Paradiso.driver.old exists (in Plug-Ins, or in HAL from an earlier
-# version of this script) or a .Paradiso.driver.previous.old: an install
+# .Anyway.driver.old exists (in Plug-Ins, or in HAL from an earlier
+# version of this script) or a .Anyway.driver.previous.old: an install
 # stopped part-way.
 #
 # Test seam, for macos-driver/tests/install_sandbox.sh only:
@@ -118,33 +124,33 @@
 # DIR must be an existing folder, not a symbolic link, not /, and not under
 # /Library, /System or /Applications, and the script must not run as root;
 # otherwise it refuses before doing anything. Then DIR/Plug-Ins stands in for
-# /Library/Audio/Plug-Ins and DIR/build/Paradiso.driver for the bundle, there
+# /Library/Audio/Plug-Ins and DIR/build/Anyway.driver for the bundle, there
 # is no 10 s pause, the two folders' owner must be the user running it
 # instead of root (their mode is checked as for root), and the three steps
 # that need root are skipped: the root
 # check, chown root:wheel (of the saved copy and of the new copy) and the
 # restart of Core Audio (killall coreaudiod). Only with --sandbox are these
-# read: PARADISO_TEST_WAIT=NAME (at the point NAME the script makes
-# DIR/wait.NAME and waits until it is removed), PARADISO_TEST_STOP=NAME
+# read: ANYWAY_CARD_TEST_WAIT=NAME (at the point NAME the script makes
+# DIR/wait.NAME and waits until it is removed), ANYWAY_CARD_TEST_STOP=NAME
 # (a list of names, split by spaces: at each point named the script
 # interrupts itself as Ctrl-C would, put-back being a point inside the
 # trap; with
-# PARADISO_TEST_CLOSE_OUTPUT=yes it first closes its stdout and stderr) and
-# PARADISO_TEST_ONLY=early-how (print how the early checks would be run as
-# root, given SUDO_UID), PARADISO_TEST_ONLY=check-saved (run only the
+# ANYWAY_CARD_TEST_CLOSE_OUTPUT=yes it first closes its stdout and stderr) and
+# ANYWAY_CARD_TEST_ONLY=early-how (print how the early checks would be run as
+# root, given SUDO_UID), ANYWAY_CARD_TEST_ONLY=check-saved (run only the
 # put-back command's test of the saved copy and exit with its verdict) or
-# PARADISO_TEST_ONLY=put-back (run the put-back command, its chown and
-# killall replaced by ':'), PARADISO_TEST_ONLY=tree-clean (run the copy's
-# verify on PARADISO_TEST_DIR, the owner expected being
-# PARADISO_TEST_EXPECT_UID) or PARADISO_TEST_ONLY=early-output (judge
-# PARADISO_TEST_EARLY_OUTPUT as the early checks' output) or
-# PARADISO_TEST_ONLY=owner-ok (judge PARADISO_TEST_OWNERS, "OWNER-UID
+# ANYWAY_CARD_TEST_ONLY=put-back (run the put-back command, its chown and
+# killall replaced by ':'), ANYWAY_CARD_TEST_ONLY=tree-clean (run the copy's
+# verify on ANYWAY_CARD_TEST_DIR, the owner expected being
+# ANYWAY_CARD_TEST_EXPECT_UID) or ANYWAY_CARD_TEST_ONLY=early-output (judge
+# ANYWAY_CARD_TEST_EARLY_OUTPUT as the early checks' output) or
+# ANYWAY_CARD_TEST_ONLY=owner-ok (judge ANYWAY_CARD_TEST_OWNERS, "OWNER-UID
 # SUDO-UID", as the owner of the checkout and the user who ran sudo),
-# PARADISO_TEST_ONLY=checkout-ok (judge PARADISO_TEST_DIR as a part of the
-# checkout, the user who ran sudo being PARADISO_TEST_EXPECT_UID),
-# PARADISO_TEST_ONLY=checkout-checks (run the whole check of the checkout,
-# the same way), PARADISO_TEST_ONLY=parent-ok (judge PARADISO_TEST_DIR as a
-# folder above the checkout, the same way) or PARADISO_TEST_ONLY=here (print this script's folder).
+# ANYWAY_CARD_TEST_ONLY=checkout-ok (judge ANYWAY_CARD_TEST_DIR as a part of the
+# checkout, the user who ran sudo being ANYWAY_CARD_TEST_EXPECT_UID),
+# ANYWAY_CARD_TEST_ONLY=checkout-checks (run the whole check of the checkout,
+# the same way), ANYWAY_CARD_TEST_ONLY=parent-ok (judge ANYWAY_CARD_TEST_DIR as a
+# folder above the checkout, the same way) or ANYWAY_CARD_TEST_ONLY=here (print this script's folder).
 # Without --sandbox none of this changes anything.
 #
 # install.sh --early-checks BUNDLE runs only the early checks of BUNDLE and
@@ -189,44 +195,54 @@ if [ "${1:-}" = "--sandbox" ]; then
         echo "--sandbox is for tests and does not run as root: refusing; nothing changed" >&2
         exit 2
     fi
-    STOP_AT="${PARADISO_TEST_STOP:-}"
-    WAIT_AT="${PARADISO_TEST_WAIT:-}"
-    TEST_ONLY="${PARADISO_TEST_ONLY:-}"
-    CLOSE_AT_STOP="${PARADISO_TEST_CLOSE_OUTPUT:-}"
-    TEST_DIR="${PARADISO_TEST_DIR:-}"
-    TEST_EXPECT_UID="${PARADISO_TEST_EXPECT_UID:-}"
-    TEST_EARLY_OUTPUT="${PARADISO_TEST_EARLY_OUTPUT:-}"
-    TEST_OWNERS="${PARADISO_TEST_OWNERS:-}"
-    SRC="$SANDBOX/build/Paradiso.driver"
+    STOP_AT="${ANYWAY_CARD_TEST_STOP:-}"
+    WAIT_AT="${ANYWAY_CARD_TEST_WAIT:-}"
+    TEST_ONLY="${ANYWAY_CARD_TEST_ONLY:-}"
+    CLOSE_AT_STOP="${ANYWAY_CARD_TEST_CLOSE_OUTPUT:-}"
+    TEST_DIR="${ANYWAY_CARD_TEST_DIR:-}"
+    TEST_EXPECT_UID="${ANYWAY_CARD_TEST_EXPECT_UID:-}"
+    TEST_EARLY_OUTPUT="${ANYWAY_CARD_TEST_EARLY_OUTPUT:-}"
+    TEST_OWNERS="${ANYWAY_CARD_TEST_OWNERS:-}"
+    SRC="$SANDBOX/build/Anyway.driver"
     PLUGINS="$SANDBOX/Plug-Ins"
     PAUSE=0
     OWNER_UID="$(/usr/bin/id -u)"
     OWNER_NAME="$(/usr/bin/id -un)"
 else
-    SRC="$HERE/build/Paradiso.driver"
+    SRC="$HERE/build/Anyway.driver"
     PLUGINS=/Library/Audio/Plug-Ins
     PAUSE=10
     OWNER_UID=0
     OWNER_NAME=root
 fi
-BIN="$SRC/Contents/MacOS/Paradiso"
+BIN="$SRC/Contents/MacOS/Anyway"
 HAL="$PLUGINS/HAL"
-DRIVER="$HAL/Paradiso.driver"
+DRIVER="$HAL/Anyway.driver"
 SPIKE="$HAL/ParadisoSpike.driver"
-HAL_NEW="$HAL/.Paradiso.driver.new"
-HAL_OLD="$HAL/.Paradiso.driver.old"
-NEW="$PLUGINS/.Paradiso.driver.new"
-OLD="$PLUGINS/.Paradiso.driver.old"
-SAVED="$PLUGINS/Paradiso.driver.previous"
-SAVING="$PLUGINS/.Paradiso.driver.previous.new"
-SAVED_OLD="$PLUGINS/.Paradiso.driver.previous.old"
-PUTBACK="$PLUGINS/.Paradiso.driver.putback"
-PUTBACK_SH="$PLUGINS/Paradiso.driver.put-back.sh"
-PUTBACK_SH_NEW="$PLUGINS/.Paradiso.driver.put-back.sh.new"
+# The first generation of the driver, from before the rename to Anyway Card:
+# the bundle was Paradiso.driver. Installing the new bundle beside it would
+# show two sound cards, so it is removed once the new driver is in place
+# (its saved copy and put-back file, which this script never removes, are left
+# as they are). Its staging names are the old script's.
+LEGACY="$HAL/Paradiso.driver"
+LEGACY_HAL_NEW="$HAL/.Paradiso.driver.new"
+LEGACY_HAL_OLD="$HAL/.Paradiso.driver.old"
+LEGACY_OLD="$PLUGINS/.Paradiso.driver.old"
+LEGACY_NEW="$PLUGINS/.Paradiso.driver.new"
+HAL_NEW="$HAL/.Anyway.driver.new"
+HAL_OLD="$HAL/.Anyway.driver.old"
+NEW="$PLUGINS/.Anyway.driver.new"
+OLD="$PLUGINS/.Anyway.driver.old"
+SAVED="$PLUGINS/Anyway.driver.previous"
+SAVING="$PLUGINS/.Anyway.driver.previous.new"
+SAVED_OLD="$PLUGINS/.Anyway.driver.previous.old"
+PUTBACK="$PLUGINS/.Anyway.driver.putback"
+PUTBACK_SH="$PLUGINS/Anyway.driver.put-back.sh"
+PUTBACK_SH_NEW="$PLUGINS/.Anyway.driver.put-back.sh.new"
 # The put-back command's test that the saved copy is a whole bundle.
-SAVED_OK="[ -d $SAVED ] && [ ! -L $SAVED ] && [ -f $SAVED/Contents/Info.plist ] && [ -f $SAVED/Contents/MacOS/Paradiso ] && [ -f $SAVED/Contents/_CodeSignature/CodeResources ] && /usr/bin/codesign --verify $SAVED"
+SAVED_OK="[ -d $SAVED ] && [ ! -L $SAVED ] && [ -f $SAVED/Contents/Info.plist ] && [ -f $SAVED/Contents/MacOS/Anyway ] && [ -f $SAVED/Contents/_CodeSignature/CodeResources ] && /usr/bin/codesign --verify $SAVED"
 # Its owning and restarting steps; the test seam stubs both with ':' to run
-# the command in a sandbox (PARADISO_TEST_ONLY=put-back).
+# the command in a sandbox (ANYWAY_CARD_TEST_ONLY=put-back).
 if [ -n "$SANDBOX" ]; then
     PB_OWN=:
     PB_RESTART=:
@@ -247,7 +263,7 @@ fi
 # reader that has gone would then fail, cannot make a put-back that worked
 # exit non-zero). Every refusal and failure says
 # what it found and what to run.
-PUT_BACK_BODY="if ! { $SAVED_OK; }; then echo \"put-back refused: $SAVED is not a whole bundle (it needs Contents/Info.plist, Contents/MacOS/Paradiso and Contents/_CodeSignature/CodeResources, and must pass codesign --verify); nothing changed\" >&2; exit 1; fi; if [ -e $OLD ] || [ -L $OLD ]; then if [ -e $DRIVER ]; then echo \"put-back refused: $OLD is there (left by an install or a put-back that stopped part-way) beside the driver in place; once that driver works, remove the leftover with sudo /bin/rm -rf $OLD and run this again; nothing changed\" >&2; else echo \"put-back refused: no driver is in place and $OLD is there (left by an install or a put-back that stopped between its renames); to put that one back: sudo /bin/mv $OLD $DRIVER && sudo /usr/bin/killall coreaudiod; or remove it with sudo /bin/rm -rf $OLD and run this again\" >&2; fi; exit 1; fi; if ! { /bin/rm -rf $PUTBACK && /bin/cp -RX $SAVED $PUTBACK && $PB_OWN $PUTBACK && /bin/chmod -R -N $PUTBACK && /bin/chmod -R go-w,a-st $PUTBACK; }; then echo \"put-back failed: could not copy $SAVED to $PUTBACK and clean it; the installed driver is untouched; run this again, or remove the half-made copy with sudo /bin/rm -rf $PUTBACK\" >&2; exit 1; fi; PB_BAD=\"\$(/usr/bin/find $PUTBACK \( -acl -o -perm -4000 -o -perm -2000 -o -perm -1000 -o -perm -0020 -o -perm -0002 -o ! -user $PB_UID \) -print)\" || PB_BAD=unreadable; if [ -n \"\$PB_BAD\" ]; then echo \"put-back refused: the copy $PUTBACK still has an ACL, a special mode bit, group or other write or another owner than $PB_OWNER_NAME (\$PB_BAD); the installed driver is untouched\" >&2; exit 1; fi; trap \"\" INT TERM HUP PIPE; if [ -e $DRIVER ] && ! /bin/mv $DRIVER $OLD; then echo \"put-back failed: could not rename $DRIVER aside; it is untouched\" >&2; exit 1; fi; if ! /bin/mv $PUTBACK $DRIVER; then if [ -e $OLD ] && /bin/mv $OLD $DRIVER; then echo \"put-back failed: could not rename $PUTBACK into place; the driver it was to replace is back in place\" >&2; else echo \"put-back failed: could not rename $PUTBACK into place, and no driver is in place; the driver it was to replace, if there was one, is $OLD: put it back with sudo /bin/mv $OLD $DRIVER\" >&2; fi; exit 1; fi; /bin/rm -rf $OLD || echo \"put-back: the saved copy is in place as $DRIVER, but $OLD (the driver it replaced) could not be removed; remove it with sudo /bin/rm -rf $OLD\" >&2; $PB_RESTART || echo \"put-back: the saved copy is in place as $DRIVER, but Core Audio was not restarted; run sudo /usr/bin/killall coreaudiod\" >&2; echo \"put-back: $SAVED is in place as $DRIVER\" || true"
+PUT_BACK_BODY="if ! { $SAVED_OK; }; then echo \"put-back refused: $SAVED is not a whole bundle (it needs Contents/Info.plist, Contents/MacOS/Anyway and Contents/_CodeSignature/CodeResources, and must pass codesign --verify); nothing changed\" >&2; exit 1; fi; if [ -e $OLD ] || [ -L $OLD ]; then if [ -e $DRIVER ]; then echo \"put-back refused: $OLD is there (left by an install or a put-back that stopped part-way) beside the driver in place; once that driver works, remove the leftover with sudo /bin/rm -rf $OLD and run this again; nothing changed\" >&2; else echo \"put-back refused: no driver is in place and $OLD is there (left by an install or a put-back that stopped between its renames); to put that one back: sudo /bin/mv $OLD $DRIVER && sudo /usr/bin/killall coreaudiod; or remove it with sudo /bin/rm -rf $OLD and run this again\" >&2; fi; exit 1; fi; if ! { /bin/rm -rf $PUTBACK && /bin/cp -RX $SAVED $PUTBACK && $PB_OWN $PUTBACK && /bin/chmod -R -N $PUTBACK && /bin/chmod -R go-w,a-st $PUTBACK; }; then echo \"put-back failed: could not copy $SAVED to $PUTBACK and clean it; the installed driver is untouched; run this again, or remove the half-made copy with sudo /bin/rm -rf $PUTBACK\" >&2; exit 1; fi; PB_BAD=\"\$(/usr/bin/find $PUTBACK \( -acl -o -perm -4000 -o -perm -2000 -o -perm -1000 -o -perm -0020 -o -perm -0002 -o ! -user $PB_UID \) -print)\" || PB_BAD=unreadable; if [ -n \"\$PB_BAD\" ]; then echo \"put-back refused: the copy $PUTBACK still has an ACL, a special mode bit, group or other write or another owner than $PB_OWNER_NAME (\$PB_BAD); the installed driver is untouched\" >&2; exit 1; fi; trap \"\" INT TERM HUP PIPE; if [ -e $DRIVER ] && ! /bin/mv $DRIVER $OLD; then echo \"put-back failed: could not rename $DRIVER aside; it is untouched\" >&2; exit 1; fi; if ! /bin/mv $PUTBACK $DRIVER; then if [ -e $OLD ] && /bin/mv $OLD $DRIVER; then echo \"put-back failed: could not rename $PUTBACK into place; the driver it was to replace is back in place\" >&2; else echo \"put-back failed: could not rename $PUTBACK into place, and no driver is in place; the driver it was to replace, if there was one, is $OLD: put it back with sudo /bin/mv $OLD $DRIVER\" >&2; fi; exit 1; fi; /bin/rm -rf $OLD || echo \"put-back: the saved copy is in place as $DRIVER, but $OLD (the driver it replaced) could not be removed; remove it with sudo /bin/rm -rf $OLD\" >&2; $PB_RESTART || echo \"put-back: the saved copy is in place as $DRIVER, but Core Audio was not restarted; run sudo /usr/bin/killall coreaudiod\" >&2; echo \"put-back: $SAVED is in place as $DRIVER\" || true"
 PUT_BACK="sudo /bin/sh -c '$PUT_BACK_BODY'"
 
 # A named point of the run, for the test seam only (see the top); without
@@ -391,7 +407,7 @@ write_put_back() {
     if (
         umask 022
         printf '%s\n' '#!/bin/sh' \
-            '# Written by the installer of the Paradiso sound card (install.sh).' \
+            '# Written by the installer of the Anyway Card (install.sh).' \
             '# Puts the saved copy of the driver that install replaced back in place' \
             '# and restarts Core Audio. Run as root: sudo /bin/sh THIS-FILE' \
             "$PUT_BACK_BODY" >"$PUTBACK_SH_NEW"
@@ -582,7 +598,7 @@ sha() {
 
 # The SHA-256 of the whole tree at folder $1: every folder's path, and
 # every regular file's path and contents, in a stable order (paths relative
-# to $1), then a space and the SHA-256 of its Contents/MacOS/Paradiso (- if
+# to $1), then a space and the SHA-256 of its Contents/MacOS/Anyway (- if
 # there is none), both from the one reading of each file. Prints nothing, and fails, if the tree holds anything that is not
 # a folder or a regular file (a symbolic link, say) or a name with a line
 # break, or cannot be read whole.
@@ -607,7 +623,7 @@ folder $F"
         [ "${#S}" -eq 64 ] || exit 1
         LISTING="$LISTING
 file $S $F"
-        if [ "$F" = ./Contents/MacOS/Paradiso ]; then
+        if [ "$F" = ./Contents/MacOS/Anyway ]; then
             BIN_SUM=$S
         fi
     done
@@ -627,7 +643,7 @@ HOOK_TEXT_1="a ticker panic for a test"
 HOOK_TEXT_2="refused for a test"
 
 # Succeeds if binary $1 carries no test-hook text and exports only
-# ParadisoCard_Create; otherwise says why on stderr and fails.
+# AnywayCard_Create; otherwise says why on stderr and fails.
 check() {
     if ! TEXT="$(/usr/bin/strings -a "$1")"; then
         echo "could not read the text in $1" >&2
@@ -642,8 +658,8 @@ check() {
         return 1
     fi
     NAMES="$(printf '%s\n' "$EXPORTS" | /usr/bin/awk '{ print $NF }')"
-    if [ "$NAMES" != "_ParadisoCard_Create" ]; then
-        echo "$1 exports more or other than ParadisoCard_Create:" >&2
+    if [ "$NAMES" != "_AnywayCard_Create" ]; then
+        echo "$1 exports more or other than AnywayCard_Create:" >&2
         printf '%s\n' "$NAMES" >&2
         return 1
     fi
@@ -658,7 +674,7 @@ check() {
 # user who ran sudo (see early_how); with no such user, as root.
 early_checks() {
     SRC=$1
-    BIN="$SRC/Contents/MacOS/Paradiso"
+    BIN="$SRC/Contents/MacOS/Anyway"
     if [ -L "$SRC" ]; then
         echo "$SRC is a symbolic link: refusing to install it; run $HERE/build.sh" >&2
         exit 1
@@ -716,7 +732,7 @@ early_checks() {
         echo "$BIN fails the check of the binary (the same as build.sh --check): refusing to install $SRC; run $HERE/build.sh" >&2
         exit 1
     fi
-    echo "$BIN: no test hooks, exports only ParadisoCard_Create" >&2
+    echo "$BIN: no test hooks, exports only AnywayCard_Create" >&2
     # The binary's SHA-256 (printed, and what decides "the same build") comes
     # from the same reading as the whole tree's, which step 1 compares with the
     # root-owned copy: both describe the bytes that get installed.
@@ -828,7 +844,7 @@ if [ -z "$SANDBOX" ] && [ "$(/usr/bin/id -u)" -ne 0 ]; then
     echo "install.sh must run as root: sudo $HERE/install.sh" >&2
     exit 1
 fi
-for P in "$PLUGINS" "$HAL" "$DRIVER" "$SPIKE" "$HAL_NEW" "$HAL_OLD" "$NEW" "$OLD" "$SAVED" "$SAVING" "$SAVED_OLD" "$PUTBACK" "$PUTBACK_SH" "$PUTBACK_SH_NEW"; do
+for P in "$PLUGINS" "$HAL" "$DRIVER" "$SPIKE" "$LEGACY" "$LEGACY_HAL_NEW" "$LEGACY_HAL_OLD" "$LEGACY_OLD" "$LEGACY_NEW" "$HAL_NEW" "$HAL_OLD" "$NEW" "$OLD" "$SAVED" "$SAVING" "$SAVED_OLD" "$PUTBACK" "$PUTBACK_SH" "$PUTBACK_SH_NEW"; do
     if [ -L "$P" ]; then
         echo "$P is a symbolic link: refusing to install; nothing changed" >&2
         exit 1
@@ -837,6 +853,17 @@ done
 for P in "$PLUGINS" "$HAL"; do
     if [ -e "$P" ]; then
         safe_folder "$P"
+    fi
+done
+for P in "$LEGACY_OLD" "$LEGACY_HAL_OLD"; do
+    if [ -e "$P" ]; then
+        echo "$P exists: an install of the first generation of the driver (Paradiso.driver) was stopped part-way. Nothing changed." >&2
+        if [ -e "$LEGACY" ]; then
+            echo "$LEGACY is in place; once it works, or if you do not need it, remove the leftover: sudo /bin/rm -rf $P" >&2
+        else
+            echo "No first-generation driver is in place; to put that one back: sudo /bin/mv $P $LEGACY, or remove the leftover with sudo /bin/rm -rf $P and run this again" >&2
+        fi
+        exit 1
     fi
 done
 for P in "$OLD" "$HAL_OLD"; do
@@ -872,7 +899,7 @@ SAVE=no
 STAGE=staging
 SAVE_STAGE=none
 if [ -d "$DRIVER" ]; then
-    INSTALLED_SUM="$(sha "$DRIVER/Contents/MacOS/Paradiso")"
+    INSTALLED_SUM="$(sha "$DRIVER/Contents/MacOS/Anyway")"
     # The same build only if the whole bundle is the same, not the binary
     # alone: a driver that differs in Info.plist is saved.
     INSTALLED_TREE="$(tree_sum "$DRIVER")" || INSTALLED_TREE=
@@ -882,7 +909,7 @@ if [ -d "$DRIVER" ]; then
         SAVE=yes
         echo "The installed driver (binary SHA-256 ${INSTALLED_SUM:-unreadable}) will be saved as $SAVED."
         if [ -d "$SAVED" ]; then
-            SAVED_SUM="$(sha "$SAVED/Contents/MacOS/Paradiso")"
+            SAVED_SUM="$(sha "$SAVED/Contents/MacOS/Anyway")"
             SAVED_DATE="$(/usr/bin/stat -f '%Sm' "$SAVED" 2>/dev/null || true)"
             echo "That REPLACES the copy saved there now: binary SHA-256 ${SAVED_SUM:-unreadable}, saved ${SAVED_DATE:-at an unknown time}."
             echo "To keep it, stop now (Ctrl-C) and copy it elsewhere first."
@@ -891,7 +918,15 @@ if [ -d "$DRIVER" ]; then
 else
     echo "No driver is installed: nothing to save; $SAVED is left as it is."
 fi
-echo "Stop paradiso card and the bench, and quit programs using the Paradiso card, before going on."
+if [ -e "$LEGACY" ]; then
+    echo "The first-generation driver $LEGACY (before the rename to Anyway Card) is installed. It is removed once the new driver is in place, so that Core Audio does not show two sound cards; it is not saved. Programs that chose the card by its device identifier keep working (the identifier is kept for one release); a bridge or card tool of the first generation can no longer attach."
+fi
+LEGACY_SAVED="$PLUGINS/Paradiso.driver.previous"
+LEGACY_PUTBACK="$PLUGINS/Paradiso.driver.put-back.sh"
+if [ -e "$LEGACY_SAVED" ] || [ -e "$LEGACY_PUTBACK" ]; then
+    echo "The first generation's saved copy or put-back file is here ($LEGACY_SAVED, $LEGACY_PUTBACK) and is left in place. Do NOT run that put-back file: it would install Paradiso.driver beside Anyway.driver, two cards with the same device identifier. To remove them: sudo /bin/rm -rf $LEGACY_SAVED $LEGACY_PUTBACK"
+fi
+echo "Stop anyway card and the bench, and quit programs using the Anyway Card, before going on."
 echo "This restarts Core Audio: all sound on this Mac stops for a moment."
 echo "Going on in $PAUSE s; Ctrl-C now stops this with nothing changed."
 /bin/sleep "$PAUSE"
@@ -930,7 +965,7 @@ stopped_before_install() {
     point put-back
     # A rename that a signal came during has been made when this runs (the
     # trap waits for it), but the stage was not yet updated: whether it was
-    # made is read from what is on disk. .Paradiso.driver.previous.old
+    # made is read from what is on disk. .Anyway.driver.previous.old
     # cannot be left from before (that refuses above), and the new copy
     # existed, whole, until it was renamed in.
     case "$SAVE_STAGE" in
@@ -955,10 +990,10 @@ stopped_before_install() {
 # Once the new driver is in place: what is left over is removed, and the
 # person is told to restart Core Audio and how to go back.
 stopped_after_install() {
-    if /bin/rm -rf "$OLD" "$SAVED_OLD" "$SPIKE"; then
+    if /bin/rm -rf "$OLD" "$SAVED_OLD" "$SPIKE" "$LEGACY" "$LEGACY_HAL_NEW" "$LEGACY_NEW"; then
         LEFT=
     else
-        LEFT="and remove what is left over: sudo /bin/rm -rf $OLD $SAVED_OLD $SPIKE"
+        LEFT="and remove what is left over: sudo /bin/rm -rf $OLD $SAVED_OLD $SPIKE $LEGACY $LEGACY_HAL_NEW $LEGACY_NEW"
     fi
     if [ "$STAGE" = restarting ]; then
         WHAT="Core Audio may not have been restarted"
@@ -971,7 +1006,7 @@ stopped_after_install() {
     fi
     if [ -d "$SAVED" ]; then
         write_put_back
-        note "the saved copy is $SAVED (binary SHA-256 $(sha "$SAVED/Contents/MacOS/Paradiso" || true)); to put it back:"
+        note "the saved copy is $SAVED (binary SHA-256 $(sha "$SAVED/Contents/MacOS/Anyway" || true)); to put it back:"
         note "  $HOW_BACK"
     fi
 }
@@ -1030,10 +1065,10 @@ own_root "$NEW"
 scrub "$NEW"
 point copied
 if [ "$(tree_sum "$NEW")" != "$TREE_SUM" ] ||
-    [ ! -f "$NEW/Contents/MacOS/Paradiso" ] ||
+    [ ! -f "$NEW/Contents/MacOS/Anyway" ] ||
     ! tree_clean "$NEW" ||
     ! /usr/bin/codesign --verify "$NEW" ||
-    ! check "$NEW/Contents/MacOS/Paradiso"; then
+    ! check "$NEW/Contents/MacOS/Anyway"; then
     /bin/rm -rf "$NEW"
     echo "the copy is not the bundle checked: refusing to install; the installed driver and the saved copy are untouched" >&2
     exit 1
@@ -1083,6 +1118,10 @@ point swapped
 if ! /bin/rm -rf "$OLD" "$SPIKE"; then
     echo "WARNING: the new driver is installed, but $OLD or $SPIKE could not be removed; remove them: sudo /bin/rm -rf $OLD $SPIKE" >&2
 fi
+point legacy-removing
+if ! /bin/rm -rf "$LEGACY" "$LEGACY_HAL_NEW" "$LEGACY_NEW"; then
+    echo "WARNING: the new driver is installed, but the first-generation driver $LEGACY could not be removed, so Core Audio may show two sound cards; remove it: sudo /bin/rm -rf $LEGACY $LEGACY_HAL_NEW $LEGACY_NEW" >&2
+fi
 point save-removing
 if ! /bin/rm -rf "$SAVED_OLD"; then
     echo "WARNING: the new driver is installed, but $SAVED_OLD (the copy saved before) could not be removed; remove it: sudo /bin/rm -rf $SAVED_OLD" >&2
@@ -1094,7 +1133,7 @@ fi
 trap - EXIT INT TERM HUP PIPE
 if [ -d "$SAVED" ]; then
     write_put_back
-    echo "the saved copy is $SAVED (binary SHA-256 $(sha "$SAVED/Contents/MacOS/Paradiso")); to put it back:"
+    echo "the saved copy is $SAVED (binary SHA-256 $(sha "$SAVED/Contents/MacOS/Anyway")); to put it back:"
     echo "  $HOW_BACK"
 elif [ -f "$PUTBACK_SH" ] && [ ! -L "$PUTBACK_SH" ]; then
     # No saved copy: a put-back file left from before has nothing to put

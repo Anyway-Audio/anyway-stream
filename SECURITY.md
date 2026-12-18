@@ -5,7 +5,7 @@
 Report it privately, through GitHub's private vulnerability reporting,
 where the repository has it enabled: the **Report a vulnerability**
 button on this repository's **Security** tab
-(https://github.com/TheChaseFiore/paradiso/security/advisories/new).
+(https://github.com/Anyway-Audio/anyway-stream/security/advisories/new).
 Please do not open a public issue, pull request or discussion for it. If
 the button is missing, open a public issue that says only that you have
 something to report privately, with no detail.
@@ -17,10 +17,10 @@ your own network's addresses, host names and clock identities first.
 ## In scope
 
 - Every parser fed by the network: RTP, SDP, SAP, PTP, RTSP, DNS and
-  multicast DNS, in `paradiso-proto`, `paradiso-dns` and `paradiso`.
-- Anything reachable from the local network while a `paradiso` command
+  multicast DNS, in `anyway-stream-proto`, `anyway-dns` and `anyway-stream`.
+- Anything reachable from the local network while an `anyway` command
   runs: a panic, a hang, unbounded memory or CPU, reading or writing
-  outside a buffer, or a packet that makes Paradiso send what it should
+  outside a buffer, or a packet that makes Anyway Stream send what it should
   not (for example serving PTP time it does not have).
 - The Mac sound card's install scripts and shared memory, and the Linux
   card, where they let another local account or process do more than it
@@ -28,14 +28,14 @@ your own network's addresses, host names and clock identities first.
 
 Out of scope: what the protocols themselves allow anyone on the LAN to
 do. AES67 assumes a trusted network: anyone on it can announce streams,
-send audio and answer as a PTP master, and Paradiso cannot tell them from
-a real device. Reports that Paradiso bounds such a case badly (a table
+send audio and answer as a PTP master, and Anyway Stream cannot tell them from
+a real device. Reports that Anyway Stream bounds such a case badly (a table
 that grows without limit, a forged master taking the clock for longer
 than the rules say) are in scope.
 
 ## Supported versions
 
-Paradiso is alpha. Only the latest published version of each crate, and
+Anyway Stream is alpha. Only the latest published version of each crate, and
 `main`, receive fixes; there are no backports.
 
 ## What to expect

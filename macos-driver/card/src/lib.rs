@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Chase Fiore
 
-//! Library for the program that owns the Paradiso sound card.
+//! Library for the program that owns the Anyway Card.
 //!
 //! The plug-in keeps the card's audio and clock in named shared memory
 //! ([`SHM_NAME`]). A [`Card`] maps it and either watches (reads status and
@@ -59,14 +59,14 @@
 
 pub mod control;
 
-use paradiso_card_layout::{
+use anyway_card_layout::{
     valid_channels, OpenError, Region, LAYOUT_VERSION, REGION_BYTES, SAMPLE_RATE, SHM_NAME,
 };
 use std::ffi::CString;
 use std::sync::Mutex;
 
-pub use paradiso_card_layout::names;
-pub use paradiso_card_layout::{CardTime, ClockTarget, Reconfigured};
+pub use anyway_card_layout::names;
+pub use anyway_card_layout::{CardTime, ClockTarget, Reconfigured};
 
 /// Frames ahead of [`Card::frame_now`] to write input at.
 pub const DEFAULT_INPUT_LEAD: u64 = 144;
@@ -93,16 +93,16 @@ impl std::fmt::Display for AttachError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             AttachError::NotInstalled => {
-                f.write_str("The Paradiso sound card is not installed (run macos-driver/install.sh).")
+                f.write_str("The Anyway Card is not installed (run macos-driver/install.sh).")
             }
             AttachError::Version { found, expected } => write!(
                 f,
-                "The Paradiso sound card is layout version {found}, this program needs version {expected}: reinstall the card (run macos-driver/install.sh)."
+                "The Anyway Card is layout version {found}, this program needs version {expected}: reinstall the card (run macos-driver/install.sh)."
             ),
             AttachError::Busy { pid } => {
-                write!(f, "Another program (process {pid}) is using the Paradiso sound card.")
+                write!(f, "Another program (process {pid}) is using the Anyway Card.")
             }
-            AttachError::Os(e) => write!(f, "Cannot reach the Paradiso sound card's memory: {e}"),
+            AttachError::Os(e) => write!(f, "Cannot reach the Anyway Card's memory: {e}"),
         }
     }
 }
