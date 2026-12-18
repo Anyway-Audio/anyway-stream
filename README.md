@@ -934,9 +934,15 @@ Use a wired interface on the same switch as the devices (`anyway interfaces`
 lists addresses; pass one with `--interface`). Dante devices need AES67 mode
 switched on in Dante Controller.
 
-Since 0.1.0-alpha.5, `ptp`, `receive` and `send` serve PTP as a clock of
-last resort on a wired link when no master is heard, unless given
-`--no-serve`; 0.1.0-alpha.4 served only with `--grandmaster`.
+`ptp`, `receive`, `send` and `card` serve PTP on a wired link whenever
+this machine's clock is the best on the network, unless given
+`--no-serve`: they announce the default priorities (128) and the clock's
+true quality (clockClass 248, accuracy unknown), so a better clock, such
+as a GPS-locked grandmaster, leads. A Dante AVIO in AES67 mode announced
+priority1 249 on our bench, which a computer at 128 outranks: give the
+computers `--no-serve` where a Dante unit must stay the clock. (From
+0.1.0-alpha.5 to 0.1.0-beta.2 they served only as a clock of last resort,
+priority 255, and `card` only with `--grandmaster`.)
 
 Under an SMPTE ST 2059-2 grandmaster, `--ptp-profile st2059-2` (for
 `ptp`, `receive` and `send`; the default is `aes67`) follows by that
@@ -1332,8 +1338,8 @@ RAVENNA device, a stream sent from macOS played by the adapter. A stream
 sent over Wi-Fi reaches a Dante receiver in pieces. The record is in
 [docs/hardware-testing.md](docs/hardware-testing.md).
 
-`--grandmaster` is a clock of last resort: its default priority (254)
-yields to any real device, and it never serves time unless asked to.
+`--grandmaster` serves at `--priority1` (default 128, as devices; lower
+leads them whatever their quality).
 Its identity comes from the network card, so it is the same clock each
 run (except over Wi-Fi on macOS, which hides the card's address;
 `--clock-id` sets one by hand). When the grandmaster changes, a sender
@@ -1721,8 +1727,9 @@ What Anyway Stream bounds:
   the grandmaster's identity can pull the time given. Anyway Stream does not
   prevent this; it says when the master looks contested.
 - PTP serving is refused on Wi-Fi and on a link not known to be wired.
-  Otherwise it serves only as a clock of last resort (priority 255/255)
-  unless asked. Known gap: on macOS an Android phone tethering over USB
+  Otherwise it serves whenever its clock is the best on the network, at
+  the default priorities (128) with its true quality, so it leads any
+  clock at a higher priority1. Known gap: on macOS an Android phone tethering over USB
   probably reads as wired (not verified), as a tether on `cdc_ether`
   does on Linux.
 - What was dropped or left out is counted.

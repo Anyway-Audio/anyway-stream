@@ -160,12 +160,16 @@ a device on the network is the clock and Anyway Stream only follows it. With
 `--no-serve`, Anyway Stream only ever follows: it never offers time, which makes
 it a slave-only ordinary clock in IEEE 1588's terms (2019, 9.2.2.1).
 
-Leave `--no-serve` off when no other PTP clock is on the network. Then
-Anyway Stream serves time as a clock of last resort (the lowest priority, 255),
-but only on a wired link, and only if it hears no master at all. A Dante
-device with AES67 mode on normally is the clock, so on this page
-`--no-serve` is the safe choice. If the commands above say `PTP no master`
-for more than a few seconds, drop `--no-serve` and try again.
+Without `--no-serve`, Anyway Stream serves time on a wired link whenever its
+clock is the best on the network, as PTP's best master clock algorithm
+decides: it announces the default priorities (128) and its true quality
+(clockClass 248: no outside time reference; accuracy unknown), so a better
+clock, such as a GPS-locked grandmaster, stays the clock. It never serves
+on Wi-Fi. A Dante device in AES67 mode announces a priority1 above 128
+(249 on our bench), so a computer at the default outranks it and would
+become the clock; on this page the Dante device is meant to be the clock,
+so `--no-serve` is the choice here. If the commands above say `PTP no
+master` for more than a few seconds, drop `--no-serve` and try again.
 
 ## Five likely problems
 

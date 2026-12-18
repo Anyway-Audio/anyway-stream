@@ -12,6 +12,50 @@ under them and stay as written.
 
 ## Unreleased
 
+### Changed: PTP, the best clock leads
+
+What other equipment sees: by default an Anyway clock now serves whenever
+it is the best clock on the network by the best master clock algorithm
+(IEEE 1588-2019 9.3), not only when it hears no master. It announces the
+default priorities, priority1 and priority2 128 (was 255 and 255), and its
+true quality, as before: clockClass 248 (no outside time reference),
+clockAccuracy unknown (0xFE), offsetScaledLogVariance not computed
+(0xFFFF), timeSource internal oscillator. So a clock of better quality at
+the default priorities (a GPS-locked grandmaster, class 6) or any clock
+at a lower priority1 leads, and among computers running Anyway the lower
+clock identity leads. A clock at a higher priority1 follows it: a Dante
+AVIO in AES67 mode, which announced priority1 249 on our bench, is
+outranked by a computer at 128 (simulated, not tried on the bench; give
+the computers `--no-serve` where a Dante unit must stay the clock).
+Serving stays refused on Wi-Fi and on a link not known to be wired.
+
+- **`anyway` command** (**Breaking** for scripts that relied on the old
+  defaults): `ptp`, `receive` and `send` serve by quality by default
+  (were: a clock of last resort at 255/255). `card` now does too (was:
+  follow only unless `--grandmaster`), and takes `--no-serve` (was
+  refused). `--priority1` defaults to 128 (was 254). Status words: `(following;
+  serves if it becomes the best clock)` and `(serves if no better clock is
+  heard)` (were `serves if the master goes` and `serves if no master is
+  heard`).
+- **`card` and `--grandmaster` on Wi-Fi**: `card` now starts its clock
+  through `PtpService::start_with`, so `card --grandmaster` on Wi-Fi or on
+  a link not known to be wired follows instead of serving, as the other
+  commands always have; and its clock announces the UTC offset as valid
+  only when the system clock is kept by a time service (was: always). It
+  still writes PTP 2.0.
+- **`anyway-stream`** (additions only): `ptp_service::Serve::ByQuality`
+  and `PtpConfig::serve_by_quality(domain)`, what a host should normally
+  use; `ordinary_clock::ClockConfig::by_quality`, `DEFAULT_PRIORITY`
+  (128), `ClockQuality` (`free_running()`, re-exported from
+  `ptp_service`) and the field `ClockConfig::quality`, which the Announce
+  now states; `ptp_service::Advertised` and `PtpService::advertised()`,
+  what the clock announces when it serves. `PtpConfig::serve_if_alone`
+  and `ClockConfig::last_resort` keep their meaning (255/255).
+- **`anyway-card-bridge`**: `BridgeConfig::serve_by_quality`, on by
+  default: under a PTP policy with no grandmaster priority the card's
+  clock serves by quality (was: followed only); off, it follows only. The
+  bridge's PTP service is now started with `PtpService::start_with`.
+
 ### Removed
 
 - The `legacy/` pointer crates and their CI checks and scripts. The old
