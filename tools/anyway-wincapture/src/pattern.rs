@@ -73,11 +73,132 @@ pub struct Check {
     pub first_wrong: Vec<u64>,
     pub zero_runs: Vec<ZeroRun>,
     pub gaps: u64,
+    /// Runs of consecutive wrong frames, each with what its first and
+    /// last frame held (the first [`MAX_WRONG_RUNS`]).
+    pub wrong_runs: Vec<WrongRun>,
     next_position: Option<u64>,
     zero_start: Option<u64>,
 }
 
+/// Wrong-frame runs kept in detail; later ones are only counted in `wrong`.
+pub const MAX_WRONG_RUNS: usize = 16;
+
+/// What a wrong frame held, against the frame expected at the round trip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WrongFrame {
+    pub position: u64,
+    /// The pattern frame expected here (capture position minus round trip).
+    pub expected: i64,
+    /// The pattern frame channel 0 names, nearest `expected` (None when
+    /// channel 0 is not a pattern value).
+    pub found: Option<i64>,
+    /// Channels equal to that frame's samples.
+    pub found_channels: usize,
+    /// Channels equal to the expected frame's samples.
+    pub expected_channels: usize,
+    pub zero_channels: usize,
+    pub channels: usize,
+}
+
+impl WrongFrame {
+    /// `found - expected`: how many frames later (positive) or earlier
+    /// the data is.
+    pub fn offset(&self) -> Option<i64> {
+        self.found.map(|m| m - self.expected)
+    }
+
+    /// Every channel is the found frame: an intact frame from elsewhere in
+    /// the pattern, not damaged data.
+    pub fn whole(&self) -> bool {
+        self.found.is_some() && self.found_channels == self.channels
+    }
+}
+
+/// Consecutive wrong frames `[start, end)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WrongRun {
+    pub start: u64,
+    pub end: u64,
+    pub first: WrongFrame,
+    pub last: WrongFrame,
+}
+
+impl WrongRun {
+    pub fn frames(&self) -> u64 {
+        self.end - self.start
+    }
+
+    /// One line on what the run is. `buffer` is the capture buffer in
+    /// frames (`IAudioClient::GetBufferSize`), when known: a run of whole
+    /// frames exactly one buffer later is what a capture client that fell
+    /// a buffer behind reads (the device had already written the next lap
+    /// into the slots it had not read), not damaged data.
+    pub fn summary(&self, buffer: Option<u64>) -> String {
+        let (a, b) = (self.first, self.last);
+        let same_offset = a.offset().is_some() && a.offset() == b.offset();
+        if a.whole() && b.whole() && same_offset {
+            let off = a.offset().unwrap_or(0);
+            format!(
+                "whole pattern frames {off:+} frames from the expected ones ({})",
+                offset_in_buffers(off, buffer)
+            )
+        } else {
+            let one = |w: WrongFrame| {
+                match w.found {
+                Some(m) => format!(
+                    "ch0 names frame {m} ({:+}), {}/{} channels match it, {}/{} as expected, {}/{} zero",
+                    m - w.expected,
+                    w.found_channels,
+                    w.channels,
+                    w.expected_channels,
+                    w.channels,
+                    w.zero_channels,
+                    w.channels
+                ),
+                None => format!(
+                    "ch0 not a pattern value, {}/{} channels as expected, {}/{} zero",
+                    w.expected_channels, w.channels, w.zero_channels, w.channels
+                ),
+            }
+            };
+            format!(
+                "damaged or mixed frames; first: {}; last: {}",
+                one(a),
+                one(b)
+            )
+        }
+    }
+}
+
+/// `offset` frames in capture buffers of `buffer` frames, in words.
+pub fn offset_in_buffers(offset: i64, buffer: Option<u64>) -> String {
+    let Some(size) = buffer.filter(|&b| b > 0).map(|b| b as i64) else {
+        return "capture buffer size unknown".into();
+    };
+    if offset != 0 && offset % size == 0 {
+        let k = offset / size;
+        let dir = if k > 0 { "later" } else { "earlier" };
+        match k.abs() {
+            1 => format!("exactly one buffer ({size} frames) {dir}"),
+            n => format!("exactly {n} buffers ({size} frames each) {dir}"),
+        }
+    } else {
+        format!("not a whole number of {size}-frame buffers")
+    }
+}
+
 impl Check {
+    /// A check with its lists allocated up front, so that a real-time
+    /// capture thread does not allocate for the first few entries.
+    pub fn new() -> Check {
+        Check {
+            first_wrong: Vec::with_capacity(16),
+            wrong_runs: Vec::with_capacity(MAX_WRONG_RUNS),
+            zero_runs: Vec::with_capacity(64),
+            ..Check::default()
+        }
+    }
+
     /// One captured frame at device position `position`.
     pub fn frame(&mut self, position: u64, samples: &[f32]) {
         self.frames += 1;
@@ -128,6 +249,7 @@ impl Check {
             return;
         }
         self.mark_wrong(position);
+        self.note_wrong(position, n, samples);
         // The pattern elsewhere: the round trip changed.
         if let Some(m) = self.find(position, samples) {
             let rt2 = position as i64 - m as i64;
@@ -143,6 +265,57 @@ impl Check {
                 position: start,
                 frames: next - start,
             });
+        }
+    }
+
+    /// Extends the current wrong run, or starts one.
+    fn note_wrong(&mut self, position: u64, expected: i64, samples: &[f32]) {
+        let what = Self::describe(position, expected, samples);
+        let room = self.wrong_runs.len() < MAX_WRONG_RUNS;
+        match self.wrong_runs.last_mut() {
+            Some(run) if run.end == position => {
+                run.end = position + 1;
+                run.last = what;
+            }
+            _ if room => self.wrong_runs.push(WrongRun {
+                start: position,
+                end: position + 1,
+                first: what,
+                last: what,
+            }),
+            _ => {}
+        }
+    }
+
+    /// What a wrong frame at `position` holds, against pattern frame
+    /// `expected`.
+    pub fn describe(position: u64, expected: i64, samples: &[f32]) -> WrongFrame {
+        let channels = samples.len();
+        let equal_to = |m: i64| {
+            if m < 0 {
+                return 0;
+            }
+            (0..channels)
+                .filter(|&c| samples[c].to_bits() == sample(m as u64, c).to_bits())
+                .count()
+        };
+        let found = samples.first().and_then(|&s| frame_of(s)).map(|low| {
+            // The frame with channel 0 == low nearest the expected one.
+            let w = WRAP as i64;
+            let mut m = expected - (expected - low as i64).rem_euclid(w);
+            if expected - m > w / 2 {
+                m += w;
+            }
+            m
+        });
+        WrongFrame {
+            position,
+            expected,
+            found,
+            found_channels: found.map_or(0, equal_to),
+            expected_channels: equal_to(expected),
+            zero_channels: samples.iter().filter(|&&s| s == 0.0).count(),
+            channels,
         }
     }
 
@@ -278,6 +451,102 @@ mod tests {
         }
         assert_eq!(c.round_trip, Some(rt as i64));
         assert_eq!(c.wrong, 0);
+    }
+
+    /// A capture client that fell one buffer behind: WASAPI resumes one
+    /// buffer behind the device, and the slots it reads first already hold
+    /// the next lap, whole frames exactly one buffer later.
+    #[test]
+    fn a_lapped_buffer_is_a_run_of_whole_frames_one_buffer_later() {
+        let (rt, buffer) = (3119u64, 10_240u64);
+        let mut c = Check::new();
+        for p in rt..rt + 20_000 {
+            c.frame(p, &frame(p - rt, 2));
+        }
+        // The jump: the next packet is far ahead; its first 1,008 frames
+        // are from one buffer later.
+        let resume = rt + 20_000 + 23_631;
+        for p in resume..resume + 1_008 {
+            c.frame(p, &frame(p - rt + buffer, 2));
+        }
+        for p in resume + 1_008..resume + 5_000 {
+            c.frame(p, &frame(p - rt, 2));
+        }
+        assert_eq!(c.gaps, 1);
+        assert_eq!(c.wrong, 1_008);
+        assert!(c.round_trip_changes.is_empty());
+        assert_eq!(c.wrong_runs.len(), 1);
+        let run = c.wrong_runs[0];
+        assert_eq!((run.start, run.frames()), (resume, 1_008));
+        assert_eq!(run.first.offset(), Some(buffer as i64));
+        assert!(run.first.whole() && run.last.whole());
+        assert_eq!(run.first.expected_channels, 0);
+        assert_eq!(
+            run.summary(Some(buffer)),
+            "whole pattern frames +10240 frames from the expected ones (exactly one buffer (10240 frames) later)"
+        );
+        assert!(run
+            .summary(Some(9_600))
+            .ends_with("(not a whole number of 9600-frame buffers)"));
+    }
+
+    #[test]
+    fn damaged_frames_are_described_as_such() {
+        let mut c = Check::new();
+        for p in 0..10_000u64 {
+            c.frame(p, &frame(p, 4));
+        }
+        let mut bad = frame(10_000, 4);
+        bad[2] = 0.0;
+        c.frame(10_000, &bad);
+        c.frame(10_001, &[0.3, 0.0, 0.0, 0.0]);
+        for p in 10_002..10_100u64 {
+            c.frame(p, &frame(p, 4));
+        }
+        assert_eq!(c.wrong, 2);
+        let run = c.wrong_runs[0];
+        assert_eq!((run.start, run.end), (10_000, 10_002));
+        assert_eq!(run.first.found, Some(10_000));
+        assert_eq!((run.first.found_channels, run.first.zero_channels), (3, 1));
+        assert_eq!(run.last.found, None);
+        assert!(run.summary(None).starts_with(
+            "damaged or mixed frames; first: ch0 names frame 10000 (+0), 3/4 channels match it"
+        ));
+    }
+
+    #[test]
+    fn wrong_runs_are_capped() {
+        let mut c = Check::new();
+        for p in 0..10_000u64 {
+            c.frame(p, &frame(p, 2));
+        }
+        let mut p = 10_000u64;
+        for _ in 0..(MAX_WRONG_RUNS + 5) {
+            let mut bad = frame(p, 2);
+            bad[1] = 0.5;
+            c.frame(p, &bad);
+            c.frame(p + 1, &frame(p + 1, 2));
+            p += 2;
+        }
+        assert_eq!(c.wrong, (MAX_WRONG_RUNS + 5) as u64);
+        assert_eq!(c.wrong_runs.len(), MAX_WRONG_RUNS);
+    }
+
+    #[test]
+    fn offsets_in_buffers() {
+        assert_eq!(
+            offset_in_buffers(-9_600, Some(9_600)),
+            "exactly one buffer (9600 frames) earlier"
+        );
+        assert_eq!(
+            offset_in_buffers(19_200, Some(9_600)),
+            "exactly 2 buffers (9600 frames each) later"
+        );
+        assert_eq!(
+            offset_in_buffers(5, Some(9_600)),
+            "not a whole number of 9600-frame buffers"
+        );
+        assert_eq!(offset_in_buffers(5, None), "capture buffer size unknown");
     }
 
     #[test]

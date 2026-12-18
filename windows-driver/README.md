@@ -495,12 +495,59 @@ builds it inside the EWDK with the C runtime linked statically):
   `GetBuffer` position and QPC time of every packet).
 
 `anyway-wincapture --exclusive N` opens both endpoints in exclusive mode
-at float32, N channels, no channel mask, instead of shared mode: the way to
-reach channel counts the shared-mode engine has not taken up (see
-"Unverified", item 11). `--exclusive-buffer-ms` sets the buffer it asks
-for (default 100). `rate` also logs `IAudioClock::GetPosition` beside
-the packet positions. `--set-device-format N` (elevated) writes N-channel
-float32 as both endpoints' shared-mode device format and exits.
+at float32, N channels, instead of shared mode: the way to reach channel
+counts the shared-mode engine has not taken up (see "Unverified", item
+11), and a sample-exact 2-channel check of the card's data path where
+shared mode cannot be used. The format carries the card's own channel
+mask for N, ksmedia.h's `KSAUDIO_SPEAKER_*` (Learn, "Channel Mask"):
+`STEREO` 0x3 at 2, `QUAD` 0x33 at 4, `5POINT1` 0x3F at 6,
+`7POINT1_SURROUND` 0x63F at 8, and 0 at any other count, as the card's
+formats (`AnywayChannelMask` in `src/circuit.c`; a unit test compares the
+two). The card refuses a 2-channel format with mask 0
+(`AUDCLNT_E_UNSUPPORTED_FORMAT`, 0x88890008). `--exclusive-buffer-ms`
+sets the buffer it asks for (default 100). `rate` also logs
+`IAudioClock::GetPosition` beside the packet positions.
+`--set-device-format N` (elevated) writes N-channel float32 with the same
+mask as both endpoints' shared-mode device format and exits (a 2-channel
+device format with mask 0 broke shared mode until the device was
+reinstalled).
+
+**Running the tools for a timed gate.** Both tools' streaming threads
+(the owner's copy loop, the capture and render threads) run at MMCSS
+"Pro Audio" priority and do no I/O: their lines go through a lock-free
+queue to a logger thread at normal priority, which writes them. A queue
+that fills up drops lines and says how many at the end; it never makes a
+streaming thread wait. Send the output to a file with the tools' own
+`--log FILE` (ordinary cached writes), or with `cmd.exe` redirection:
+
+    cmd /c "anyway-card-win loop --seconds 720 > owner.txt 2> owner.err"
+    anyway-wincapture --mode roundtrip --exclusive 64 --seconds 660 --log app.txt
+
+Do **not** launch them with PowerShell's `Start-Process
+-RedirectStandardOutput`/`-RedirectStandardError`: a WPR FileIO trace on
+the bench host showed PowerShell creating those files with
+`FILE_WRITE_THROUGH` (Learn, `CreateFileW`, "Caching Behavior": the data
+"is flushed to disk without delay", and NTFS also flushes the metadata
+changes, which every appended line makes). Every line is then a
+synchronous disk write in the writing thread, and before the logger
+thread existed, single lines written that way from the streaming
+threads took up to 935 ms (measured on the bench host), long enough for
+the owner to miss input frames and for the capture thread to fall a
+whole buffer behind. With the logger thread a
+slow write delays only the log, but cached writes remain the way to run
+a gate. Note WPR start and stop times in the results: they are disk-load
+events.
+
+`roundtrip` reports, beside the counts: every capture **position jump**
+(a packet whose `GetBuffer` device position is not where the previous one
+ended), with its size and whether WASAPI set
+`AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY` on that packet (on the bench host
+it did not, flags 0x0, so the position is what shows a jump); each **run
+of wrong frames** with what it holds, for example "whole pattern frames
++10240 frames from the expected ones (exactly one buffer (10240 frames)
+later)" and whether it starts at a jump (a client that fell a buffer
+behind reads the device's next lap: the client was late, the data is not
+damaged); and capture and render passes longer than 40 ms and 30 ms.
 
 The stage 2 gate (design note, "Gate 2") with these tools. Run in the
 Hyper-V VM with Driver Verifier and HVCI on; the figures are kept outside
@@ -738,7 +785,9 @@ below with what gate 1 did not show.
     (`PKEY_AudioEngine_OEMFormat`, a fixed value, so no help when the count
     is a runtime setting), and an administrator may write the endpoint's
     property store (`IMMDevice::OpenPropertyStore`, `STGM_READWRITE`).
-    `anyway-wincapture --set-device-format N` does the last. Observed in
+    `anyway-wincapture --set-device-format N` does the last, with the
+    card's channel mask for N (a 2-channel format with mask 0 made shared
+    mode fail with 0x88890008 until the device was reinstalled). Observed in
     the VM (fix round 1): after a channel change, exclusive mode failed on
     both endpoints (`Initialize` 0x80070032) until the VM was rebooted;
     neither `pnputil /restart-device`, restarting the audio services nor
@@ -867,6 +916,9 @@ pages under `https://learn.microsoft.com/en-us/windows-hardware/drivers/`.
 | `MmGetSystemAddressForMdlSafe` with `MdlMappingNoExecute` | `ddi/wdm/nf-wdm-mmgetsystemaddressformdlsafe` |
 | `KSRTAUDIO_HWLATENCY` (`FifoSize`, `ChipsetDelay`, `CodecDelay`) | `ddi/ksmedia/ns-ksmedia-ksrtaudio_hwlatency` |
 | DPC duration guideline ("no more than 100 microseconds") | `kernel/guidelines-for-writing-dpc-routines` |
+| Channel masks: `KSAUDIO_SPEAKER_STEREO`, `_QUAD`, `_5POINT1`, `_7POINT1_SURROUND` (0x63F, side speakers) | `audio/channel-mask`, `audio/exposing-multichannel-nodes` |
+| `AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY` ("not correlated with the previous packet's device position") | `win32/api/audioclient/ne-audioclient-_audclnt_bufferflags` |
+| `FILE_FLAG_WRITE_THROUGH` flushes data and NTFS metadata without delay | `win32/api/fileapi/nf-fileapi-createfilew` ("Caching Behavior") |
 
 Used as in the WDK headers without a page opened in this pass:
 `WdfDriverOpenParametersRegistryKey`, `WdfRegistryQueryULong`,

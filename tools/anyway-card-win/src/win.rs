@@ -5,6 +5,7 @@
 
 use crate::abi::{self, AttachIn, CardInfo};
 use crate::plan::{copy_from, Rng, Schedule};
+use crate::rtlog::{self, Producer};
 use crate::{FuzzArgs, LoopArgs};
 use anyway_card_layout::{
     offsets, ClockTarget, OpenError, Region, HOST_CLOCK_QPC, REGION_BYTES, RING_FRAMES, SAMPLE_RATE,
@@ -426,16 +427,16 @@ pub fn status() -> Result<i32, String> {
     let card = Card::open()?;
     let i = card.query()?;
     let freq = i.qpc_frequency.max(1) as f64;
-    println!("abi                 {}", i.abi);
-    println!("layout version      {}", i.layout_version);
-    println!("region bytes        {}", i.region_bytes);
-    println!(
+    outln!("abi                 {}", i.abi);
+    outln!("layout version      {}", i.layout_version);
+    outln!("region bytes        {}", i.region_bytes);
+    outln!(
         "started             {}",
         i.status & abi::STATUS_STARTED != 0
     );
-    println!("inputs / outputs    {} / {}", i.inputs, i.outputs);
-    println!("sample rate         {}", i.sample_rate);
-    println!(
+    outln!("inputs / outputs    {} / {}", i.inputs, i.outputs);
+    outln!("sample rate         {}", i.sample_rate);
+    outln!(
         "formats             {:#x}{}",
         i.formats,
         if i.formats == abi::FORMATS_ALL {
@@ -444,29 +445,29 @@ pub fn status() -> Result<i32, String> {
             ""
         }
     );
-    println!(
+    outln!(
         "render / capture    {} / {}",
         abi::state_name(i.render_state),
         abi::state_name(i.capture_state)
     );
-    println!("owner pid           {}", i.owner_pid);
-    println!("instance            {:#x}", i.instance);
-    println!("input lead / lag    {} / {}", i.input_lead, i.output_lag);
-    println!("QPC frequency       {}", i.qpc_frequency);
-    println!("card frame          {}", i.card_frame);
-    println!("ticks / late        {} / {}", i.ticks, i.late_ticks);
-    println!(
+    outln!("owner pid           {}", i.owner_pid);
+    outln!("instance            {:#x}", i.instance);
+    outln!("input lead / lag    {} / {}", i.input_lead, i.output_lag);
+    outln!("QPC frequency       {}", i.qpc_frequency);
+    outln!("card frame          {}", i.card_frame);
+    outln!("ticks / late        {} / {}", i.ticks, i.late_ticks);
+    outln!(
         "longest tick        {:.1} us (copy thread)",
         i.max_tick_qpc as f64 * 1e6 / freq
     );
-    println!(
+    outln!(
         "longest timer DPC   {:.1} us",
         i.max_dpc_qpc as f64 * 1e6 / freq
     );
-    println!("timer DPCs / >100us {} / {}", i.dpc_calls, i.dpc_slow);
-    println!("skipped frames      {}", i.skipped_frames);
-    println!("input missing       {}", i.input_missing);
-    println!("attaches            {}", i.attaches);
+    outln!("timer DPCs / >100us {} / {}", i.dpc_calls, i.dpc_slow);
+    outln!("skipped frames      {}", i.skipped_frames);
+    outln!("input missing       {}", i.input_missing);
+    outln!("attaches            {}", i.attaches);
     Ok(0)
 }
 
@@ -489,9 +490,140 @@ fn real_time() {
     }
 }
 
+/// What the owner's real-time loop reports. It queues these (no I/O on
+/// that thread); the logger thread prints them.
+#[derive(Clone, Copy)]
+enum Line {
+    Attached {
+        t: f64,
+        after_ms: f64,
+        instance: u64,
+        inputs: u32,
+        outputs: u32,
+        lead: u32,
+        lag: u32,
+    },
+    Detached {
+        missing: u64,
+        code: u32,
+    },
+    Ended {
+        t: f64,
+        code: u32,
+    },
+    Target {
+        t: f64,
+        qpc: u64,
+        ppm: f64,
+    },
+    Zero {
+        qpc: u64,
+        frame: u64,
+        tpf: f64,
+        ppm: f64,
+    },
+    Status {
+        t: f64,
+        qpc: u64,
+        head: u64,
+        missing: u64,
+        late: u64,
+        longest_gap_ms: f64,
+    },
+    /// A pass (start to start) over [`PASS_GAP_LOG_MS`], with where the
+    /// previous pass spent its time.
+    PassGap {
+        ms: f64,
+        from: u64,
+        to: u64,
+        ended_ms: f64,
+        copy_ms: f64,
+        steer_ms: f64,
+        sleep_ms: f64,
+    },
+}
+
+/// A pass gap longer than this is logged with its breakdown.
+const PASS_GAP_LOG_MS: u64 = 40;
+/// Lines the loop can queue before the logger catches up.
+const LOG_LINES: usize = 1024;
+
+fn show(line: Line) {
+    match line {
+        Line::Attached {
+            t,
+            after_ms,
+            instance,
+            inputs,
+            outputs,
+            lead,
+            lag,
+        } => outln!(
+            "attached            t={t:.3} s, {after_ms:.1} ms after start, pid {}, instance {instance:#x}, inputs {inputs}, outputs {outputs}, lead {lead} lag {lag}",
+            std::process::id()
+        ),
+        Line::Detached { missing, code } => {
+            outln!("detached            input_missing {missing}, ATTACH ended with {code}")
+        }
+        Line::Ended { t, code } => outln!(
+            "attachment ended    t={t:.3} s, Win32 status {code}{}; attaching again",
+            if code == ERROR_DEVICE_REMOVED {
+                " (device removed)"
+            } else {
+                ""
+            }
+        ),
+        Line::Target { t, qpc, ppm } => {
+            outln!("target              t={t:.3} s qpc {qpc} ppm {ppm:+}")
+        }
+        Line::Zero {
+            qpc,
+            frame,
+            tpf,
+            ppm,
+        } => outln!("zero                qpc {qpc} frame {frame} tpf {tpf:.9} ppm {ppm:+.4}"),
+        Line::Status {
+            t,
+            qpc,
+            head,
+            missing,
+            late,
+            longest_gap_ms,
+        } => outln!(
+            "status              t={t:.1} s qpc {qpc} output_head {head} input_missing {missing} late_ticks {late} longest pass gap {longest_gap_ms:.2} ms"
+        ),
+        Line::PassGap {
+            ms,
+            from,
+            to,
+            ended_ms,
+            copy_ms,
+            steer_ms,
+            sleep_ms,
+        } => outln!(
+            "pass gap            {ms:.2} ms from qpc {from} to {to}; previous pass: ended() {ended_ms:.2} ms, copy {copy_ms:.2} ms, steer {steer_ms:.2} ms, sleep {sleep_ms:.2} ms"
+        ),
+    }
+}
+
 /// `loop` and `steer`: own the card until the time is up, attaching again
-/// whenever the card ends the attachment.
+/// whenever the card ends the attachment. The logger thread starts first,
+/// at normal priority; then this thread goes real-time.
 pub fn owner(args: &LoopArgs, schedule: Option<Schedule>) -> Result<i32, String> {
+    let (mut log, logger) = rtlog::spawn(LOG_LINES, show);
+    let result = owner_rt(args, schedule, &mut log);
+    let dropped = logger.finish();
+    if dropped > 0 {
+        outln!("log lines dropped   {dropped} (queue full)");
+    }
+    result
+}
+
+fn owner_rt(
+    args: &LoopArgs,
+    schedule: Option<Schedule>,
+    log: &mut Producer<Line>,
+) -> Result<i32, String> {
     real_time();
     let start = Instant::now();
     let seconds = match &schedule {
@@ -526,52 +658,56 @@ pub fn owner(args: &LoopArgs, schedule: Option<Schedule>) -> Result<i32, String>
             std::thread::sleep(Duration::from_millis(100));
         };
         let (inputs, outputs) = attachment.region.channels().unwrap_or((0, 0));
-        println!(
-            "attached            t={:.3} s, {:.1} ms after start, pid {}, instance {:#x}, inputs {inputs}, outputs {outputs}, lead {} lag {}",
-            start.elapsed().as_secs_f64(),
-            launched.elapsed().as_secs_f64() * 1e3,
-            std::process::id(),
-            attachment.region.instance(),
-            attachment.info.input_lead,
-            attachment.info.output_lag,
-        );
-        match run_attached(
-            &mut attachment,
+        log.push(Line::Attached {
+            t: start.elapsed().as_secs_f64(),
+            after_ms: launched.elapsed().as_secs_f64() * 1e3,
+            instance: attachment.region.instance(),
+            inputs,
+            outputs,
+            lead: attachment.info.input_lead,
+            lag: attachment.info.output_lag,
+        });
+        let run = Run {
             args,
-            schedule.as_ref(),
+            schedule: schedule.as_ref(),
             start,
             seconds,
             freq,
-        ) {
+        };
+        match run_attached(&mut attachment, &run, log) {
             Stop::Done => {
                 let missing = attachment.region.input_missing();
                 let code = attachment.end();
-                println!("detached            input_missing {missing}, ATTACH ended with {code}");
+                log.push(Line::Detached { missing, code });
                 return Ok(0);
             }
-            Stop::Ended(code) => {
-                println!(
-                    "attachment ended    t={:.3} s, Win32 status {code}{}; attaching again",
-                    start.elapsed().as_secs_f64(),
-                    if code == ERROR_DEVICE_REMOVED {
-                        " (device removed)"
-                    } else {
-                        ""
-                    }
-                );
-            }
-        }
+            Stop::Ended(code) => log.push(Line::Ended {
+                t: start.elapsed().as_secs_f64(),
+                code,
+            }),
+        };
     }
 }
 
-fn run_attached(
-    a: &mut Attachment,
-    args: &LoopArgs,
-    schedule: Option<&Schedule>,
+/// What `run_attached` runs to.
+struct Run<'a> {
+    args: &'a LoopArgs,
+    schedule: Option<&'a Schedule>,
     start: Instant,
     seconds: f64,
+    /// QPC ticks per second.
     freq: u64,
-) -> Stop {
+}
+
+fn run_attached(a: &mut Attachment, run: &Run<'_>, log: &mut Producer<Line>) -> Stop {
+    let Run {
+        args,
+        schedule,
+        start,
+        seconds,
+        freq,
+    } = *run;
+    let ms = |ticks: u64| ticks as f64 * 1e3 / freq as f64;
     let region = a.region;
     let gen = region.generation();
     let Some((inputs, outputs)) = region.channels() else {
@@ -589,9 +725,23 @@ fn run_attached(
     let nominal_tpf = freq as f64 / f64::from(SAMPLE_RATE);
     let mut last_pass = qpc();
     let mut longest_gap = 0u64;
+    // Where the previous pass spent its time, in QPC ticks.
+    let (mut t_ended, mut t_copy, mut t_steer, mut t_sleep) = (0u64, 0u64, 0u64, 0u64);
     loop {
         let now = qpc();
-        longest_gap = longest_gap.max(now - last_pass);
+        let gap = now - last_pass;
+        if gap * 1000 > PASS_GAP_LOG_MS * freq {
+            log.push(Line::PassGap {
+                ms: ms(gap),
+                from: last_pass,
+                to: now,
+                ended_ms: ms(t_ended),
+                copy_ms: ms(t_copy),
+                steer_ms: ms(t_steer),
+                sleep_ms: ms(t_sleep),
+            });
+        }
+        longest_gap = longest_gap.max(gap);
         last_pass = now;
         if let Some(code) = a.ended() {
             return Stop::Ended(code);
@@ -600,6 +750,8 @@ fn run_attached(
         if elapsed >= seconds {
             return Stop::Done;
         }
+        let copy_start = qpc();
+        t_ended = copy_start - now;
 
         // The loop: output frame f becomes input frame f + delay.
         let head = region.output_head();
@@ -624,6 +776,8 @@ fn run_attached(
             f += n as u64;
         }
         next = Some(head);
+        let steer_start = qpc();
+        t_copy = steer_start - copy_start;
 
         // Steering: the target re-anchored on the card's own time, so the
         // phase error is nil and the clock goes to the ratio alone.
@@ -633,10 +787,11 @@ fn run_attached(
                     return Stop::Done;
                 };
                 if ppm != last_ppm {
-                    println!(
-                        "target              t={elapsed:.3} s qpc {} ppm {ppm:+}",
-                        qpc()
-                    );
+                    log.push(Line::Target {
+                        t: elapsed,
+                        qpc: qpc(),
+                        ppm,
+                    });
                     last_ppm = ppm;
                 }
                 let now = qpc();
@@ -656,27 +811,31 @@ fn run_attached(
             let ct = region.card_time();
             if ct.host_ticks != last_zero && ct.ticks_per_frame > 0.0 {
                 last_zero = ct.host_ticks;
-                println!(
-                    "zero                qpc {} frame {} tpf {:.9} ppm {:+.4}",
-                    ct.host_ticks,
-                    ct.frame,
-                    ct.ticks_per_frame,
-                    (nominal_tpf / ct.ticks_per_frame - 1.0) * 1e6
-                );
+                log.push(Line::Zero {
+                    qpc: ct.host_ticks,
+                    frame: ct.frame,
+                    tpf: ct.ticks_per_frame,
+                    ppm: (nominal_tpf / ct.ticks_per_frame - 1.0) * 1e6,
+                });
             }
         }
 
         if last_report.elapsed() >= Duration::from_secs(10) {
             last_report = Instant::now();
-            println!(
-                "status              t={elapsed:.1} s output_head {head} input_missing {} late_ticks {} longest pass gap {:.2} ms",
-                region.input_missing(),
-                region.late_ticks(),
-                longest_gap as f64 * 1e3 / freq as f64
-            );
+            log.push(Line::Status {
+                t: elapsed,
+                qpc: qpc(),
+                head,
+                missing: region.input_missing(),
+                late: region.late_ticks(),
+                longest_gap_ms: ms(longest_gap),
+            });
             longest_gap = 0;
         }
+        let sleep_start = qpc();
+        t_steer = sleep_start - steer_start;
         std::thread::sleep(Duration::from_millis(1));
+        t_sleep = qpc() - sleep_start;
     }
 }
 
@@ -704,7 +863,7 @@ impl Tally {
 
 pub fn fuzz(args: &FuzzArgs) -> Result<i32, String> {
     let seed = if args.seed != 0 { args.seed } else { qpc() };
-    println!("seed                {seed}");
+    outln!("seed                {seed}");
     Card::open()?.query()?;
     let stop = Arc::new(AtomicBool::new(false));
     let deadline = Instant::now() + Duration::from_secs(args.seconds);
@@ -722,7 +881,7 @@ pub fn fuzz(args: &FuzzArgs) -> Result<i32, String> {
     while Instant::now() < deadline {
         std::thread::sleep(Duration::from_secs(1));
         if start.elapsed().as_secs().is_multiple_of(60) {
-            println!("fuzz                t={} s", start.elapsed().as_secs());
+            outln!("fuzz                t={} s", start.elapsed().as_secs());
         }
     }
     stop.store(true, Ordering::Relaxed);
@@ -734,13 +893,13 @@ pub fn fuzz(args: &FuzzArgs) -> Result<i32, String> {
     // The card must still work afterwards.
     let after = Card::open().and_then(|c| c.query());
     for ((case, status), n) in &tally.counts {
-        println!("{case:<28} status {status:<5} x {n}");
+        outln!("{case:<28} status {status:<5} x {n}");
     }
     for w in tally.wrong.iter().take(20) {
-        println!("WRONG               {w}");
+        outln!("WRONG               {w}");
     }
     match after {
-        Ok(i) => println!(
+        Ok(i) => outln!(
             "after               started {}, owner pid {}, attaches {}, late ticks {}",
             i.status & abi::STATUS_STARTED != 0,
             i.owner_pid,
@@ -750,7 +909,7 @@ pub fn fuzz(args: &FuzzArgs) -> Result<i32, String> {
         Err(e) => tally.wrong.push(format!("QUERY after the run: {e}")),
     }
     let pass = tally.wrong.is_empty();
-    println!("RESULT              {}", if pass { "PASS" } else { "FAIL" });
+    outln!("RESULT              {}", if pass { "PASS" } else { "FAIL" });
     Ok(if pass { 0 } else { 1 })
 }
 

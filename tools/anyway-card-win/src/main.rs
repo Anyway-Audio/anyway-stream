@@ -16,10 +16,17 @@
 //! - `fuzz`: a hostile owner: random bytes over the whole region, and
 //!   malformed, repeated and cancelled I/O controls on other handles.
 //!
+//! The owner's copy loop runs at MMCSS "Pro Audio" and time-critical
+//! priority and does no I/O: its lines are queued to a logger thread
+//! (`rtlog.rs`, shared with `anyway-wincapture`).
+//!
 //! Exit status 0 = ran to the end, 1 = a check failed, 2 = could not run.
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
+#[macro_use]
+#[path = "../../anyway-wincapture/src/rtlog.rs"]
+mod rtlog;
 mod abi;
 mod plan;
 #[cfg(windows)]
@@ -32,6 +39,10 @@ use clap::{Parser, Subcommand};
 pub struct Args {
     #[command(subcommand)]
     pub mode: Mode,
+    /// Write the output to this file (ordinary cached writes) instead of
+    /// stdout. Errors still go to stderr.
+    #[arg(long, global = true)]
+    pub log: Option<std::path::PathBuf>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -100,6 +111,12 @@ fn run(_args: &Args) -> i32 {
 
 #[cfg(windows)]
 fn run(args: &Args) -> i32 {
+    if let Some(path) = &args.log {
+        if let Err(e) = rtlog::set_log_file(path) {
+            eprintln!("anyway-card-win: --log {e}");
+            return 2;
+        }
+    }
     let result = match &args.mode {
         Mode::Status => win::status(),
         Mode::Loop(a) => win::owner(a, None),
