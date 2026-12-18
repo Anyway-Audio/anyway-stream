@@ -11,16 +11,19 @@ permissions:
 
 jobs:
   loop:
-    name: Loop ${{ matrix.shard }}
+    name: Loop ${{ matrix.code }} ${{ matrix.shard }}
     runs-on: macos-latest
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        shard: [1, 2]
+        # base: the tests as on main (with a print of `ahead`); fix: this branch.
+        code: [base, fix]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+          ref: ${{ matrix.code == 'base' && 'cdb8c65f2d182e1e7948ad6c0bfbc3c3721b1777' || github.sha }}
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
         with:
           toolchain: stable
@@ -28,7 +31,7 @@ jobs:
       - name: Build
         run: |
           cargo test -p anyway-stream --test media_clock --no-run
-          cargo test -p anyway-card-bridge --test native_rates --no-run
+          cargo test -p anyway-card-bridge --features test-support --test native_rates --no-run
       - name: media_clock x60
         env:
           ANYWAY_STREAM_TEST_INTERFACE: 127.0.0.1
@@ -49,7 +52,7 @@ jobs:
         run: |
           pass=0; fail=0
           for i in $(seq 20); do
-            if cargo test -q -p anyway-card-bridge --test native_rates -- --nocapture > out.txt 2>&1; then
+            if cargo test -q -p anyway-card-bridge --features test-support --test native_rates -- --nocapture > out.txt 2>&1; then
               pass=$((pass+1))
             else
               fail=$((fail+1)); echo "--- run $i failed"; grep -E "panicked|frames|left|right" out.txt
