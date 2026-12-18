@@ -118,3 +118,4 @@ match device-test.local crates/anyway-stream/tests/ravenna_loopback.rs 1 -- synt
 match mdns-host.local docs/STATUS.md 1 -- example host name in the documentation of the responder's naming rule
 match -mdns.local docs/STATUS.md 1 -- example host name in the documentation of the responder's naming rule
 match ov.internal tools/anyway-card-win/src/win.rs 2 -- the Internal field of an OVERLAPPED (Win32 struct), not a host name
+match ov.internal crates/anyway-card-bridge/src/win.rs 1 -- the Internal field of an OVERLAPPED (Win32 struct), not a host name
