@@ -288,10 +288,6 @@ fn played(session: &ReceiveSession) -> i32 {
         }
         std::thread::sleep(Duration::from_millis(10));
     };
-    eprintln!(
-        "DIAG {:?} ahead {ahead} looks {looks}",
-        std::thread::current().name()
-    );
     let window = RATE as usize / 10;
     let end = now.wrapping_sub(480);
     let end = if (head.wrapping_sub(end) as i32) < 0 {
