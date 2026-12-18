@@ -133,22 +133,24 @@ typedef struct _ANYWAY_CARD {
 
     ULONG StartSerial;       // [lock] counts starts: an ATTACH spanning a restart is refused
 
-    // The attachment ([lock]). Attached is TRUE exactly while
-    // AttachRequest is set. Claiming is TRUE while an ATTACH that has
-    // claimed the card writes the header (other ATTACHes are refused).
+    // The attachment ([lock]). Slot (the Rust core's state machine,
+    // slot.rs; changed only through pk_slot_*) says who holds the claim:
+    // FREE, CLAIMING while an ATTACH that has claimed the card writes the
+    // header (other ATTACHes are refused), ATTACHED exactly while
+    // AttachRequest is set, DRAINING from a detach until the copy thread
+    // has completed the request. It also holds the file object the claim
+    // or attachment came through: that handle's cleanup ends the
+    // attachment, or makes the claim's keep refuse (review N-1).
     // View is used under Lock (publishing the card time); CopyView, a copy
     // made at attach, only by the copy thread, outside Lock. A detach
-    // clears Attached under Lock and hands the request to the copy thread
+    // leaves ATTACHED under Lock and hands the request to the copy thread
     // (CompleteRequest), which completes it, unlocking the pages, only
-    // between two copies; Draining stays TRUE until then and refuses new
+    // between two copies; DRAINING lasts until then and refuses new
     // ATTACHes, so CopyView is never rewritten while a copy uses it.
-    BOOLEAN Attached;
-    BOOLEAN Claiming;
-    BOOLEAN Draining;
+    PK_SLOT Slot;
     PK_VIEW View;
-    PK_VIEW CopyView;        // [thread] written by ATTACH only while no attach and no drain
+    PK_VIEW CopyView;        // [thread] written by ATTACH only while CLAIMING
     WDFREQUEST AttachRequest;
-    WDFFILEOBJECT AttachFile;
     ULONG OwnerPid;
     ULONGLONG Instance;
     WDFREQUEST CompleteRequest; // [lock] detached, for the copy thread to complete
@@ -181,6 +183,9 @@ typedef struct _ANYWAY_CARD {
 } ANYWAY_CARD;
 
 extern ANYWAY_CARD AnywayCard;
+
+// Whether an owner is attached (the card lock held).
+#define ANYWAY_ATTACHED() (AnywayCard.Slot.State == PK_SLOT_ATTACHED)
 
 typedef struct _ANYWAY_DEVICE_CONTEXT {
     ACXCIRCUIT Render;

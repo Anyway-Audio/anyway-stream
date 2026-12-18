@@ -25,6 +25,9 @@ use anyway_card_layout::{
     CardClock, CardTime, Init, InitError, KernelView, KERNEL_VIEW_BYTES, REGION_BYTES,
 };
 
+mod slot;
+pub use slot::*;
+
 /// IEEE float, 32 bits.
 pub const PK_FORMAT_FLOAT32: u32 = 0;
 /// PCM, 24 valid bits in a 32-bit container.
@@ -34,11 +37,14 @@ pub const PK_FORMAT_PCM16: u32 = 2;
 
 /// Size the C side reserves for a `CardClock`.
 pub const PK_CLOCK_BYTES: usize = 40;
+/// Size of `PK_SLOT` (x64).
+pub const PK_SLOT_BYTES: usize = 16;
 const _: () = assert!(size_of::<CardClock>() == PK_CLOCK_BYTES);
 const _: () = assert!(size_of::<CardTime>() == 24);
 const _: () = assert!(size_of::<Init>() == 48);
 const _: () = assert!(KERNEL_VIEW_BYTES == 48);
 const _: () = assert!(REGION_BYTES == 16_924_672);
+const _: () = assert!(size_of::<Slot>() == PK_SLOT_BYTES);
 
 /// f32 samples converted per step; keeps every stack frame well below a
 /// page (2 KiB here).

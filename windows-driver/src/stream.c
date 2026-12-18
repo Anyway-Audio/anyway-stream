@@ -333,7 +333,7 @@ AnywayStreamTick(_In_ PANYWAY_STREAM_CONTEXT Context, _In_ ACXSTREAM Stream)
             tick.Format = Context->Format;
             tick.IsCapture = Context->IsCapture;
             tick.StartFrame = Context->StartFrame;
-            tick.View = AnywayCard.Attached ? &AnywayCard.CopyView : NULL;
+            tick.View = ANYWAY_ATTACHED() ? &AnywayCard.CopyView : NULL;
             work = TRUE;
         }
     }
@@ -379,7 +379,7 @@ AnywayStreamTick(_In_ PANYWAY_STREAM_CONTEXT Context, _In_ ACXSTREAM Stream)
             Context->PacketsDone++;
         }
     }
-    if (tick.View != NULL && AnywayCard.Attached) {
+    if (tick.View != NULL && ANYWAY_ATTACHED()) {
         AnywayCard.InputMissing += missing;
     }
     done = KeQueryPerformanceCounter(NULL).QuadPart - now;

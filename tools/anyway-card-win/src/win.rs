@@ -858,7 +858,7 @@ fn ioctl_fuzzer(seed: u64, stop: &AtomicBool) -> Tally {
             continue;
         };
         let wait = Some(Duration::from_millis(20));
-        match rng.below(13) {
+        match rng.below(14) {
             0 => {
                 // QUERY: right only with no input and exactly the struct.
                 let in_len = if rng.below(2) == 0 {
@@ -1353,6 +1353,107 @@ fn ioctl_fuzzer(seed: u64, stop: &AtomicBool) -> Tally {
                 if file_backed {
                     let _ = std::fs::remove_file(&path);
                 }
+            }
+            13 => {
+                // ATTACH with its only handle closed meanwhile, from another
+                // thread (review N-1): the cleanup can run while the driver
+                // is between the claim and the keep. Whatever the order,
+                // the ATTACH must end once the handle is gone (refused,
+                // or kept and then ended by the cleanup), never stay
+                // pending with the card claimed.
+                let case = "ATTACH, handle closed meanwhile";
+                let Ok(c6) = Card::open() else {
+                    continue;
+                };
+                let Ok(pages) = Pages::new(REGION_BYTES) else {
+                    continue;
+                };
+                // SAFETY: no security attributes, unnamed.
+                let Ok(event) = (unsafe { CreateEventW(None, true, false, None) }) else {
+                    continue;
+                };
+                let event = Owned(event);
+                let ov = Box::new(OVERLAPPED {
+                    hEvent: event.0,
+                    ..Default::default()
+                });
+                let input = AttachIn {
+                    abi: abi::ABI,
+                    flags: 0,
+                };
+                // This thread closes the handle itself, below.
+                let h = c6.handle().0 as usize;
+                std::mem::forget(c6);
+                let (buf, ovp) = (pages.ptr as usize, &*ov as *const OVERLAPPED as usize);
+                let sender = std::thread::spawn(move || {
+                    // SAFETY: the pages and OVERLAPPED outlive the request:
+                    // the caller waits for it before dropping them.
+                    let r = unsafe {
+                        DeviceIoControl(
+                            HANDLE(h as *mut c_void),
+                            abi::IOCTL_ATTACH,
+                            Some((&input as *const AttachIn).cast()),
+                            abi::ATTACH_IN_BYTES as u32,
+                            Some(buf as *mut c_void),
+                            REGION_BYTES as u32,
+                            None,
+                            Some(ovp as *mut OVERLAPPED),
+                        )
+                    };
+                    match r {
+                        Ok(()) => ERROR_SUCCESS,
+                        Err(e) => win32(&e),
+                    }
+                });
+                // DeviceIoControl stores STATUS_PENDING in Internal before
+                // it enters the kernel (unverified: observed behaviour, not
+                // documented), so wait for that, then close after a random
+                // delay that spans the driver's claim-to-keep window (the
+                // I/O manager locks 16 MiB first). A close before the
+                // request reached the driver just fails it (invalid handle).
+                let internal = &ov.Internal as *const usize;
+                let spin_until = Instant::now() + Duration::from_millis(100);
+                // SAFETY: reads a field of the OVERLAPPED this thread owns.
+                while unsafe { internal.read_volatile() } != 0x103 && Instant::now() < spin_until {
+                    std::hint::spin_loop();
+                }
+                let delay = Duration::from_micros(rng.below(3000));
+                let t0 = Instant::now();
+                while t0.elapsed() < delay {
+                    std::hint::spin_loop();
+                }
+                // SAFETY: the handle opened above, closed once, here.
+                let _ = unsafe { CloseHandle(HANDLE(h as *mut c_void)) };
+                let sent = sender.join().unwrap_or(0);
+                if sent == ERROR_IO_PENDING.0 {
+                    // SAFETY: the event of that request.
+                    let done = unsafe { WaitForSingleObject(event.0, 2000) }.0 == 0;
+                    if !done {
+                        tally
+                            .wrong
+                            .push("ATTACH outlived its closed handle by 2 s (N-1)".into());
+                        // Nothing can cancel it now but this thread's exit:
+                        // keep its buffers for the rest of the run.
+                        std::mem::forget(pages);
+                        std::mem::forget(ov);
+                        std::mem::forget(event);
+                        continue;
+                    }
+                    // SAFETY: as above; the request is complete.
+                    let status = unsafe { internal.read_volatile() } as u32;
+                    tally.add("ATTACH, handle closed: NTSTATUS", status);
+                    if status == 0 {
+                        tally.wrong.push(format!("{case}: completed with success"));
+                    }
+                } else {
+                    tally.add(case, sent);
+                    if sent == ERROR_SUCCESS {
+                        tally.wrong.push(format!("{case}: success at once"));
+                    }
+                }
+                drop(ov);
+                drop(pages);
+                drop(event);
             }
             _ => {
                 // A second owner while one may be attached: well-formed,

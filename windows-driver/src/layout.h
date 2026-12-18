@@ -38,6 +38,17 @@
 #define PK_CARD_TIME_BYTES 24
 #define PK_INIT_BYTES 48
 #define PK_VIEW_BYTES 48
+#define PK_SLOT_BYTES 16
+
+// The attachment slot's states and results (PK_SLOT, pk_slot_*).
+#define PK_SLOT_FREE 0
+#define PK_SLOT_CLAIMING 1
+#define PK_SLOT_ATTACHED 2
+#define PK_SLOT_DRAINING 3
+#define PK_SLOT_OK 0
+#define PK_SLOT_BUSY 1
+#define PK_SLOT_CLOSED 2
+#define PK_SLOT_NOT_CLAIMING 3
 
 // Byte offsets of the region header's fields. The driver never touches the
 // header itself (the Rust core does); these are for a C port of the core
@@ -144,6 +155,15 @@ typedef struct _PK_VIEW {
     ULONGLONG Opaque[PK_VIEW_BYTES / 8];
 } PK_VIEW, *PPK_VIEW;
 
+// Slot (windows-driver/core/src/slot.rs): who holds the claim on the card.
+// Written only by the pk_slot_* functions, under the card lock; State may
+// be read directly under the same lock. All zero is PK_SLOT_FREE.
+typedef struct _PK_SLOT {
+    ULONG State;      // PK_SLOT_FREE .. PK_SLOT_DRAINING
+    ULONG FileClosed; // claiming only: the claiming handle was cleaned up
+    ULONG_PTR File;   // the WDFFILEOBJECT of the claim or attachment
+} PK_SLOT, *PPK_SLOT;
+
 // C_ASSERT (ntdef.h / winnt.h): MSVC's C mode has no _Static_assert
 // without /std:c11, which the WDK project does not set.
 #define PK_STATIC_ASSERT(e, name) C_ASSERT(e)
@@ -151,6 +171,8 @@ PK_STATIC_ASSERT(sizeof(PK_CARD_TIME) == PK_CARD_TIME_BYTES, "PK_CARD_TIME");
 PK_STATIC_ASSERT(sizeof(PK_CLOCK) == PK_CLOCK_BYTES, "PK_CLOCK");
 PK_STATIC_ASSERT(sizeof(PK_INIT) == PK_INIT_BYTES, "PK_INIT");
 PK_STATIC_ASSERT(sizeof(PK_VIEW) == PK_VIEW_BYTES, "PK_VIEW");
+PK_STATIC_ASSERT(sizeof(PK_SLOT) == PK_SLOT_BYTES, "PK_SLOT");
+PK_STATIC_ASSERT(FIELD_OFFSET(PK_SLOT, File) == 8, "PK_SLOT.File");
 PK_STATIC_ASSERT(FIELD_OFFSET(PK_REGION_HEADER, Version) == PK_OFF_VERSION, "Version");
 PK_STATIC_ASSERT(FIELD_OFFSET(PK_REGION_HEADER, Generation) == PK_OFF_GENERATION, "Generation");
 PK_STATIC_ASSERT(FIELD_OFFSET(PK_REGION_HEADER, Inputs) == PK_OFF_INPUTS, "Inputs");
@@ -216,6 +238,20 @@ void pk_render(PPK_VIEW View, ULONGLONG Frame, const UCHAR *Source, ULONG Frames
                ULONG Format, ULONG Channels);
 ULONG pk_capture(PPK_VIEW View, ULONGLONG Frame, PUCHAR Destination, ULONG Frames,
                  ULONG Format, ULONG Channels);
+// The attachment slot (slot.rs), each called with the card lock held.
+// Claim: PK_SLOT_OK or PK_SLOT_BUSY. Keep: PK_SLOT_OK (now attached),
+// PK_SLOT_CLOSED (the claiming handle was closed; the slot is free again)
+// or PK_SLOT_NOT_CLAIMING; keep_check answers the same without a change.
+// FileClosed: marks a claim through File, and returns 1 if an attachment
+// through File is to be ended. Detach (File 0: any): 1 if it ended one.
+ULONG pk_slot_claim(PPK_SLOT Slot, ULONG_PTR File);
+ULONG pk_slot_keep_check(const PK_SLOT *Slot);
+ULONG pk_slot_keep(PPK_SLOT Slot);
+void pk_slot_abandon(PPK_SLOT Slot);
+ULONG pk_slot_file_closed(PPK_SLOT Slot, ULONG_PTR File);
+ULONG pk_slot_detach(PPK_SLOT Slot, ULONG_PTR File);
+void pk_slot_cancelled(PPK_SLOT Slot);
+void pk_slot_drained(PPK_SLOT Slot);
 #ifdef __cplusplus
 }
 #endif

@@ -323,6 +323,15 @@ fn the_c_header_agrees_with_the_layout_crate() {
         ("PK_CARD_TIME_BYTES", size_of::<CardTime>() as i64),
         ("PK_INIT_BYTES", size_of::<Init>() as i64),
         ("PK_VIEW_BYTES", KERNEL_VIEW_BYTES as i64),
+        ("PK_SLOT_BYTES", size_of::<Slot>() as i64),
+        ("PK_SLOT_FREE", PK_SLOT_FREE as i64),
+        ("PK_SLOT_CLAIMING", PK_SLOT_CLAIMING as i64),
+        ("PK_SLOT_ATTACHED", PK_SLOT_ATTACHED as i64),
+        ("PK_SLOT_DRAINING", PK_SLOT_DRAINING as i64),
+        ("PK_SLOT_OK", PK_SLOT_OK as i64),
+        ("PK_SLOT_BUSY", PK_SLOT_BUSY as i64),
+        ("PK_SLOT_CLOSED", PK_SLOT_CLOSED as i64),
+        ("PK_SLOT_NOT_CLAIMING", PK_SLOT_NOT_CLAIMING as i64),
         ("PK_OFF_MARK", o::MARK as i64),
         ("PK_OFF_VERSION", o::VERSION as i64),
         ("PK_OFF_GENERATION", o::GENERATION as i64),
@@ -366,4 +375,184 @@ fn the_c_header_agrees_with_the_layout_crate() {
     }
     // And the header defines nothing this test does not know about.
     assert_eq!(d.len(), want.len(), "{:?}", d.keys().collect::<Vec<_>>());
+}
+
+#[test]
+fn the_slot_matches_the_c_struct() {
+    assert_eq!(size_of::<Slot>(), 16);
+    assert_eq!(core::mem::offset_of!(Slot, state), 0);
+    assert_eq!(core::mem::offset_of!(Slot, file_closed), 4);
+    assert_eq!(core::mem::offset_of!(Slot, file), 8);
+    // The driver's card is zeroed at load: all zero must be Free.
+    let zero: Slot = unsafe { std::mem::zeroed() };
+    assert_eq!(zero, Slot::new());
+    assert_eq!(zero.state, PK_SLOT_FREE);
+}
+
+/// The C calls of one ATTACH, as control.c makes them under the card lock:
+/// claim (step 1), then keep_check and keep (step 3), or abandon.
+fn attach_steps(s: &mut Slot, file: usize, between: impl FnOnce(&mut Slot)) -> u32 {
+    let r = unsafe { pk_slot_claim(s, file) };
+    if r != PK_SLOT_OK {
+        return r;
+    }
+    between(s); // step 2: the header is written with no lock held
+    let r = unsafe { pk_slot_keep_check(s) };
+    if r == PK_SLOT_OK {
+        // WdfRequestMarkCancelableEx succeeded.
+        assert_eq!(unsafe { pk_slot_keep(s) }, PK_SLOT_OK);
+    } else {
+        unsafe { pk_slot_abandon(s) };
+    }
+    r
+}
+
+#[test]
+fn a_handle_closed_between_claim_and_keep_frees_the_card() {
+    // Stage-3 review item N-1: the cleanup of the claiming handle runs
+    // while the ATTACH writes the header. It finds no attachment to end;
+    // the keep must then refuse, or the card stays claimed.
+    let mut s = Slot::new();
+    let r = attach_steps(&mut s, 0xA0, |s| {
+        assert_eq!(
+            unsafe { pk_slot_file_closed(s, 0xA0) },
+            0,
+            "nothing to detach yet"
+        );
+        assert_eq!(unsafe { pk_slot_detach(s, 0xA0) }, 0);
+    });
+    assert_eq!(r, PK_SLOT_CLOSED);
+    assert_eq!(s, Slot::new(), "the card is free again");
+    // The next owner gets the card at once.
+    assert_eq!(attach_steps(&mut s, 0xB0, |_| {}), PK_SLOT_OK);
+    assert_eq!(s.state, PK_SLOT_ATTACHED);
+    assert_eq!(s.file, 0xB0);
+}
+
+#[test]
+fn keep_itself_refuses_a_closed_claim() {
+    // Without keep_check first, keep alone refuses and frees.
+    let mut s = Slot::new();
+    assert_eq!(unsafe { pk_slot_claim(&mut s, 7) }, PK_SLOT_OK);
+    assert_eq!(unsafe { pk_slot_file_closed(&mut s, 7) }, 0);
+    assert_eq!(unsafe { pk_slot_keep(&mut s) }, PK_SLOT_CLOSED);
+    assert_eq!(s, Slot::new());
+    assert_eq!(unsafe { pk_slot_keep(&mut s) }, PK_SLOT_NOT_CLAIMING);
+}
+
+#[test]
+fn another_handle_closing_does_not_touch_the_claim() {
+    let mut s = Slot::new();
+    let r = attach_steps(&mut s, 0xA0, |s| {
+        assert_eq!(unsafe { pk_slot_file_closed(s, 0xC0) }, 0);
+    });
+    assert_eq!(r, PK_SLOT_OK);
+    assert_eq!(s.state, PK_SLOT_ATTACHED);
+}
+
+#[test]
+fn a_handle_closed_after_keep_ends_the_attachment() {
+    let mut s = Slot::new();
+    assert_eq!(attach_steps(&mut s, 0xA0, |_| {}), PK_SLOT_OK);
+    // Another handle's cleanup or DETACH leaves it.
+    assert_eq!(unsafe { pk_slot_file_closed(&mut s, 0xC0) }, 0);
+    assert_eq!(unsafe { pk_slot_detach(&mut s, 0xC0) }, 0);
+    // The attaching handle's cleanup: the caller detaches.
+    assert_eq!(unsafe { pk_slot_file_closed(&mut s, 0xA0) }, 1);
+    assert_eq!(unsafe { pk_slot_detach(&mut s, 0xA0) }, 1);
+    assert_eq!(s.state, PK_SLOT_DRAINING);
+    // Refused until the copy thread completes the request.
+    assert_eq!(unsafe { pk_slot_claim(&mut s, 0xB0) }, PK_SLOT_BUSY);
+    unsafe { pk_slot_drained(&mut s) };
+    assert_eq!(s, Slot::new());
+    assert_eq!(attach_steps(&mut s, 0xB0, |_| {}), PK_SLOT_OK);
+}
+
+#[test]
+fn one_claim_at_a_time() {
+    let mut s = Slot::new();
+    assert_eq!(unsafe { pk_slot_claim(&mut s, 1) }, PK_SLOT_OK);
+    assert_eq!(unsafe { pk_slot_claim(&mut s, 2) }, PK_SLOT_BUSY);
+    assert_eq!(unsafe { pk_slot_claim(&mut s, 1) }, PK_SLOT_BUSY);
+    // Refused for another reason (device stopped, mapping failed, already
+    // cancelled): abandon frees it.
+    unsafe { pk_slot_abandon(&mut s) };
+    assert_eq!(s, Slot::new());
+    assert_eq!(attach_steps(&mut s, 2, |_| {}), PK_SLOT_OK);
+    assert_eq!(unsafe { pk_slot_claim(&mut s, 3) }, PK_SLOT_BUSY);
+    // Abandon leaves an attachment alone.
+    unsafe { pk_slot_abandon(&mut s) };
+    assert_eq!(s.state, PK_SLOT_ATTACHED);
+}
+
+#[test]
+fn detach_any_and_cancel() {
+    // Device stop: detach with file 0 ends whatever is attached.
+    let mut s = Slot::new();
+    assert_eq!(attach_steps(&mut s, 5, |_| {}), PK_SLOT_OK);
+    assert_eq!(unsafe { pk_slot_detach(&mut s, 0) }, 1);
+    assert_eq!(unsafe { pk_slot_detach(&mut s, 0) }, 0, "once");
+    // The request's cancel callback after the detach: still draining.
+    unsafe { pk_slot_cancelled(&mut s) };
+    assert_eq!(s.state, PK_SLOT_DRAINING);
+    unsafe { pk_slot_drained(&mut s) };
+    assert_eq!(s.state, PK_SLOT_FREE);
+
+    // Cancel of a kept request (process exit): draining, then free.
+    assert_eq!(attach_steps(&mut s, 6, |_| {}), PK_SLOT_OK);
+    unsafe { pk_slot_cancelled(&mut s) };
+    assert_eq!(s.state, PK_SLOT_DRAINING);
+    assert_eq!(
+        unsafe { pk_slot_file_closed(&mut s, 6) },
+        0,
+        "nothing left to end"
+    );
+    unsafe { pk_slot_drained(&mut s) };
+    assert_eq!(s, Slot::new());
+
+    // A cancel never disturbs a claim in progress; drained only ends a drain.
+    assert_eq!(unsafe { pk_slot_claim(&mut s, 8) }, PK_SLOT_OK);
+    unsafe { pk_slot_cancelled(&mut s) };
+    unsafe { pk_slot_drained(&mut s) };
+    assert_eq!(s.state, PK_SLOT_CLAIMING);
+}
+
+#[test]
+fn null_slots_are_refused() {
+    let null = std::ptr::null_mut::<Slot>();
+    unsafe {
+        assert_eq!(pk_slot_claim(null, 1), PK_SLOT_BUSY);
+        assert_eq!(pk_slot_keep_check(null), PK_SLOT_NOT_CLAIMING);
+        assert_eq!(pk_slot_keep(null), PK_SLOT_NOT_CLAIMING);
+        assert_eq!(pk_slot_file_closed(null, 1), 0);
+        assert_eq!(pk_slot_detach(null, 0), 0);
+        pk_slot_abandon(null);
+        pk_slot_cancelled(null);
+        pk_slot_drained(null);
+    }
+}
+
+#[test]
+fn either_order_of_cleanup_and_keep_leaves_the_card_free() {
+    // After the claim, the claiming handle's cleanup (X) and the keep (K)
+    // take the card lock in either order. Either way, once both have run,
+    // the card is free: never attached through a closed handle.
+    for order in ["XK", "KX"] {
+        let mut s = Slot::new();
+        assert_eq!(unsafe { pk_slot_claim(&mut s, 9) }, PK_SLOT_OK);
+        for ev in order.chars() {
+            if ev == 'X' {
+                // control.c: mark, then detach whatever is attached there.
+                let _ = unsafe { pk_slot_file_closed(&mut s, 9) };
+                if unsafe { pk_slot_detach(&mut s, 9) } == 1 {
+                    unsafe { pk_slot_drained(&mut s) }; // the copy thread
+                }
+            } else if unsafe { pk_slot_keep_check(&s) } == PK_SLOT_OK {
+                assert_eq!(unsafe { pk_slot_keep(&mut s) }, PK_SLOT_OK);
+            } else {
+                unsafe { pk_slot_abandon(&mut s) };
+            }
+        }
+        assert_eq!(s, Slot::new(), "{order}");
+    }
 }

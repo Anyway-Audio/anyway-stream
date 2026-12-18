@@ -172,9 +172,9 @@ AnywayWorkerPass(VOID)
     status = AnywayCard.CompleteStatus;
     AnywayCard.CompleteRequest = NULL;
     if (request != NULL) {
-        AnywayCard.Draining = FALSE;
+        pk_slot_drained(&AnywayCard.Slot);
     }
-    stop = AnywayCard.WorkerStop && !AnywayCard.Draining;
+    stop = AnywayCard.WorkerStop && AnywayCard.Slot.State != PK_SLOT_DRAINING;
     KeReleaseSpinLock(&AnywayCard.Lock, irql);
 
     if (request != NULL) {
@@ -397,11 +397,11 @@ _Requires_lock_held_(AnywayCard.Lock)
 VOID
 AnywayCardAdvanceLocked(_In_ LONGLONG Now)
 {
-    const PK_VIEW *view = AnywayCard.Attached ? &AnywayCard.View : NULL;
+    const PK_VIEW *view = ANYWAY_ATTACHED() ? &AnywayCard.View : NULL;
 
     pk_clock_advance(&AnywayCard.Clock, (ULONGLONG)Now, view,
                      (ULONGLONG)AnywayCard.QpcFrequency, &AnywayCard.Time);
-    if (AnywayCard.Attached) {
+    if (ANYWAY_ATTACHED()) {
         pk_publish_card_time(&AnywayCard.View, &AnywayCard.Time);
         pk_publish_status(&AnywayCard.View, AnywayCard.LateTicks, AnywayCard.OwnerPid);
     }

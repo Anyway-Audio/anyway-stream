@@ -44,14 +44,14 @@ linked into the driver).
 | File | What it is |
 |---|---|
 | `src/anyway.h` | Shared types: the card, device, circuit and stream contexts, constants, the SDDL |
-| `src/layout.h` | The shared region's layout (version 2) and the Rust core's C functions, mirrored from the layout crate; `core/`'s tests check every number |
+| `src/layout.h` | The shared region's layout (version 3) and the Rust core's C functions, mirrored from the layout crate; `core/`'s tests check every number |
 | `src/ioctl.h` | The control device's ABI (version 1); `tools/anyway-card-win` mirrors it and its tests check every number |
 | `src/driver.c` | `DriverEntry`, device add, prepare/release hardware, device cleanup |
 | `src/card.c` | The card: the clock, the registry configuration, the idle timer |
 | `src/control.c` | The control device and its I/O controls: QUERY, ATTACH, DETACH |
 | `src/circuit.c` | The two circuits, their pins and formats |
 | `src/stream.c` | RT packet stream callbacks, packet buffers, the 1 ms timer and the copy loop |
-| `core/` | `anyway-card-kcore`: the layout crate's clock and rings, `no_std`, as a static library with a C surface (`pk_*`) |
+| `core/` | `anyway-card-kcore`: the layout crate's clock and rings, and the attachment slot's state machine, `no_std`, as a static library with a C surface (`pk_*`) |
 | `core/check-panic-free.sh` | Fails if the release core still has a panic path |
 | `AnywayCard.inf` | Installs `Root\AnywayCard` |
 | `AnywayCard.vcxproj` | The msbuild project (WDK `WindowsKernelModeDriver10.0` toolset), linking the core |
@@ -119,7 +119,14 @@ linked into the driver).
   again). Every path first clears the attachment under the card lock and
   hands the request to the copy thread, the region's only user outside
   that lock, which completes it (unlocking the pages) between two copies;
-  until then a new ATTACH is refused as busy. The kernel never reads back what it wrote to the
+  until then a new ATTACH is refused as busy. Who holds the claim (free,
+  claiming, attached, draining, and the handle it came through) is a small
+  state machine in the Rust core (`core/src/slot.rs`, `pk_slot_*`), stepped
+  under the card lock and tested on its own. If the ATTACH's handle is
+  closed between the claim and the keep, the handle's cleanup finds nothing
+  to end, so it marks the claim and the keep refuses the ATTACH with
+  `STATUS_CANCELLED`, freeing the card (review N-1; before, the request
+  stayed pending and the card claimed until the sending thread ended). The kernel never reads back what it wrote to the
   region; every field the owner can write is read once and validated
   (design §4).
 - **Control device.** A KMDF control device made at device add and deleted
