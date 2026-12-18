@@ -18,6 +18,21 @@ under them and stay as written.
   `paradiso-*` crate names were retired and removed from crates.io, so
   nothing re-exports the new crates under them.
 
+### Fixed
+
+- `anyway-stream-proto`, `anyway-stream`: the `Debug` output of `SapPacket`
+  and of `rtsp::Response` redacts `a=crypto` inline keys, so a log line
+  cannot carry a stream's key. (CodeQL triage, #90.)
+- `anyway-bench` and the Mac plug-in: two raw-pointer reads tightened, and
+  the loopback mask check is skipped where loopback is down. (#90.)
+
+### Changed
+
+- CI: the MSRV and semver jobs are renamed to the new crate names, and the
+  semver transition map is dropped. (#92.)
+
+## Anyway Stream 0.1.0-beta.3 and the crates released with it (2026-12-18)
+
 ### Renamed
 
 | Old | New |

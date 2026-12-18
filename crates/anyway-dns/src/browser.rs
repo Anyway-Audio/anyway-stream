@@ -502,7 +502,7 @@ impl<T> Rec<T> {
         loop {
             self.stage += 1;
             self.schedule(rng);
-            if !self.refresh.is_some_and(|at| at <= now) {
+            if self.refresh.is_none_or(|at| at > now) {
                 break;
             }
         }
