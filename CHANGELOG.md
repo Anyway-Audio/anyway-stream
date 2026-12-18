@@ -25,6 +25,12 @@ under them and stay as written.
   cannot carry a stream's key. (CodeQL triage, #90.)
 - `anyway-bench` and the Mac plug-in: two raw-pointer reads tightened, and
   the loopback mask check is skipped where loopback is down. (#90.)
+- Fuzz target `am824_reader`: its release (ii) check counted 576 frames
+  from any change of a signal's published state, so an unconfirmed ST 337
+  match (a flag, not evidence) made a correct release look early. It now
+  counts from the start of the data mute or a confirmed match. The reader
+  is unchanged; a unit test and the crash input (corpus
+  `fallback_after_unconfirmed_st337`) pin its behaviour. (#94.)
 
 ### Changed
 
