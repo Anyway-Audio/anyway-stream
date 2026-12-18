@@ -21,14 +21,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { code: fix, shard: 1, media: 50, rates: 50 }
-          - { code: fix, shard: 2, media: 50, rates: 50 }
-          - { code: fix, shard: 3, media: 50, rates: 50 }
-          - { code: fix, shard: 4, media: 50, rates: 50 }
-          # The bridge reads feeds without the 2 ms beyond a packet.
-          - { code: no-2-ms, shard: 1, media: 0, rates: 5 }
-          # A retimed session's clock says the stream's time 30 ms on.
-          - { code: skew-30-ms, shard: 1, media: 5, rates: 0 }
+          - { code: fix, shard: 1, media: 50, rates: 100 }
+          - { code: fix, shard: 2, media: 50, rates: 100 }
+          # The bridge reads feeds at the card's lead alone: no packet and
+          # no 2 ms beyond it. Run on these tests, then on main's.
+          - { code: lead-only, shard: 1, media: 1, rates: 3 }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -43,7 +40,16 @@ jobs:
           python3 - "${{ matrix.code }}" <<'EOF'
           import sys
           code = sys.argv[1]
-          if code == 'no-2-ms':
+          if code == 'lead-only':
+              p = 'crates/anyway-card-bridge/src/rt.rs'
+              old = """    input_lead
+                  .saturating_add(format.packet_frames())
+                  .saturating_add(format.rate().div_ceil(500))
+          }"""
+              new = """    let _ = format;
+              input_lead
+          }"""
+          elif code == 'no-2-ms':
               p = 'crates/anyway-card-bridge/src/rt.rs'
               old = """        .saturating_add(format.packet_frames())
                   .saturating_add(format.rate().div_ceil(500))
@@ -93,11 +99,24 @@ jobs:
             if cargo test -q -p anyway-card-bridge --features test-support --test native_rates -- --nocapture > out.txt 2>&1; then
               pass=$((pass+1))
             else
-              fail=$((fail+1)); echo "--- run $i failed"; grep -E "panicked|frames|left|right" out.txt
+              fail=$((fail+1)); echo "--- run $i failed"; grep -E "panicked|frames|left|right" out.txt | head -12
             fi
             grep -h "^silent frames" out.txt || true
           done
           echo "NATIVE_RATES ${{ matrix.code }} pass=$pass fail=$fail"
+      - name: native_rates as on main, against the mutant
+        if: matrix.code == 'lead-only'
+        run: |
+          git checkout cdb8c65f2d182e1e7948ad6c0bfbc3c3721b1777 -- crates/anyway-card-bridge/tests/native_rates.rs
+          pass=0; fail=0
+          for i in 1 2 3; do
+            if cargo test -q -p anyway-card-bridge --features test-support --test native_rates -- --nocapture > out.txt 2>&1; then
+              pass=$((pass+1))
+            else
+              fail=$((fail+1)); echo "--- run $i failed"; grep -E "panicked|frames|left|right" out.txt | head -8
+            fi
+          done
+          echo "NATIVE_RATES main-tests ${{ matrix.code }} pass=$pass fail=$fail"
 
   clippy:
     name: Clippy, as the macOS job runs it
