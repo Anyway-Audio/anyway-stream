@@ -263,6 +263,16 @@ impl PacketSource for Numbered {
     }
 }
 
+/// The most stretches of silence a stream's audio on the card may have
+/// (see [`a_stream_lands_on_the_cards_inputs_bit_for_bit`]).
+const SILENT_RUNS: u64 = 3;
+
+/// The most packets, in hundredths of those heard, counted late when the
+/// sender skipped none: above the longest stall seen on GitHub's macOS
+/// runners (133 ms of a second, in `media_clock`'s tests), far below the
+/// share a bridge reading too soon has late (nearly every packet).
+const MOST_LATE_PERCENT: u64 = 15;
+
 /// A feed's (packets, lost, late), while it is receiving.
 fn feed_counts(feeds: &[(FeedId, FeedState)]) -> Option<(u64, u64, u64)> {
     feeds.iter().find_map(|(_, state)| match state {
@@ -280,8 +290,9 @@ fn feed_counts(feeds: &[(FeedId, FeedState)]) -> Option<(u64, u64, u64)> {
 /// received by the bridge on the fake card at `rate`, the card following
 /// the stream's own clock: once it has settled, the card's inputs are the
 /// stream's frames, one for one, unchanged; a frame may be silent only
-/// where the feed counted a packet lost or late, no more of them than
-/// those packets hold.
+/// where the feed counted a packet lost or late while it was heard, no
+/// more of them than those packets hold, in no more than
+/// [`SILENT_RUNS`] runs.
 ///
 /// Why silence is allowed at all: the bridge reads a feed 2 ms after a
 /// packet is due, whatever the card's lead (`least_delay` in the bridge's
@@ -295,9 +306,18 @@ fn feed_counts(feeds: &[(FeedId, FeedState)]) -> Option<(u64, u64, u64)> {
 /// one run, and none counted at 96 kHz in another, its counts read before
 /// the late packets had come and been published. So the counts are read
 /// once the feed has taken 300 packets more than when the audio was heard,
-/// by when every packet of what was heard has come or been counted lost;
-/// and a frame with sound in it must still be the stream's, at the one
-/// offset.
+/// by when every packet of what was heard has come or been counted lost,
+/// less what was counted before it was heard (the settling, or a stall
+/// then, would pay for silence it did not cause). A frame with sound in
+/// it must still be the stream's, at the one offset, and a second of such
+/// frames is heard, silence not counted.
+///
+/// A stall makes its silence in one stretch (or two, where a stalled
+/// sender's skip follows packets late before it); a bridge that reads its
+/// feeds too soon, if only by a little, makes a hole wherever a packet
+/// comes a little late, all through. So the silence comes in no more than
+/// [`SILENT_RUNS`] stretches, and where the sender skipped nothing, no more
+/// than [`MOST_LATE_PERCENT`] of the packets heard came late.
 fn a_stream_lands_on_the_cards_inputs_bit_for_bit(rate: u32, lead_ms: u32, group: u8) {
     let lo = interface();
     let group = Ipv4Addr::new(239, 69, 211, group);
@@ -346,26 +366,49 @@ fn a_stream_lands_on_the_cards_inputs_bit_for_bit(rate: u32, lead_ms: u32, group
 
     // Writes of the stream's audio: (card frame, samples), in order.
     let mut heard: Vec<(u64, Vec<f32>)> = Vec::new();
+    // Frames with sound, and the feed's counts as the first came.
     let mut frames = 0;
+    let mut before = None;
     wait_until("a second of the stream on the card's inputs", 30, || {
         for (frame, samples) in card.written_inputs() {
             if heard.is_empty() && samples.iter().all(|s| *s == 0.0) {
                 continue;
             }
-            frames += samples.len() / 2;
+            frames += samples
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .filter(|pair| pair.iter().any(|s| *s != 0.0))
+                .count();
             heard.push((frame, samples));
         }
-        frames >= rate as usize
+        if !heard.is_empty() && before.is_none() {
+            before = feed_counts(&bridge.state().feeds);
+        }
+        frames >= rate as usize && before.is_some()
     });
+    let (_, lost_before, late_before) = before.unwrap();
     // The feed's counts, complete for what was heard (see above): said
     // with a frame that differs, and they bound the frames left silent.
-    let (heard_packets, _, _) = feed_counts(&bridge.state().feeds).expect("receiving");
+    let mut heard_packets = None;
+    wait_until("the feed's counts as the audio was heard", 30, || {
+        heard_packets = feed_counts(&bridge.state().feeds).map(|(packets, _, _)| packets);
+        heard_packets.is_some()
+    });
+    let mut after = None;
     wait_until("the feed's counts to pass what was heard", 30, || {
-        feed_counts(&bridge.state().feeds)
-            .is_some_and(|(packets, _, _)| packets >= heard_packets + 300)
+        after = feed_counts(&bridge.state().feeds)
+            .filter(|(packets, _, _)| *packets >= heard_packets.unwrap() + 300);
+        after.is_some()
     });
     let feed = bridge.state().feeds;
-    let (_, lost, late) = feed_counts(&feed).expect("receiving");
+    let (_, lost_after, late_after) = after.unwrap();
+    // Saturating: a packet counted lost before, that turned up since,
+    // takes one off `lost`.
+    let (lost, late) = (
+        lost_after.saturating_sub(lost_before),
+        late_after.saturating_sub(late_before),
+    );
     sending.store(false, Ordering::Relaxed);
     let skipped = sender.join().unwrap();
     assert_eq!(bridge.stop(), Ok(()));
@@ -382,8 +425,9 @@ fn a_stream_lands_on_the_cards_inputs_bit_for_bit(rate: u32, lead_ms: u32, group
     let media_less_card =
         frame_of(first[2 * start]).wrapping_sub(first_frame + start as u64) % (1 << 21);
     let mut next = None;
-    let (mut checked, mut silent) = (0u64, 0u64);
+    let (mut checked, mut silent, mut runs) = (0u64, 0u64, 0u64);
     let mut first_silent = None;
+    let mut in_silence = false;
     for (frame, samples) in &heard {
         if let Some(next) = next {
             assert_eq!(*frame, next, "{rate} Hz: writes follow one another");
@@ -398,9 +442,12 @@ fn a_stream_lands_on_the_cards_inputs_bit_for_bit(rate: u32, lead_ms: u32, group
             // Never a sample of the stream's (see `value`).
             if pair.iter().all(|s| *s == 0.0) {
                 silent += 1;
+                runs += u64::from(!in_silence);
+                in_silence = true;
                 first_silent.get_or_insert(card_frame);
                 continue;
             }
+            in_silence = false;
             let media = card_frame.wrapping_add(media_less_card) % (1 << 21);
             for (channel, sample) in pair.iter().enumerate() {
                 assert_eq!(
@@ -412,18 +459,22 @@ fn a_stream_lands_on_the_cards_inputs_bit_for_bit(rate: u32, lead_ms: u32, group
         }
     }
     let said = format!(
-        "{rate} Hz: {silent} of {checked} frames silent from card frame {first_silent:?}, \
-         {lost} packets lost ({skipped} skipped by the sender after a stall) and {late} late, \
-         of {packet_frames} frames (feed {feed:?})"
+        "{rate} Hz: {silent} of {checked} frames silent in {runs} stretches from card \
+         frame {first_silent:?}; while heard, {lost} packets lost ({skipped} skipped by the \
+         sender after a stall in all) and {late} late, of {packet_frames} frames \
+         (feed {feed:?})"
     );
     if silent > 0 {
         eprintln!("silent frames: {said}");
     }
     assert!(silent <= (lost + late) * packet_frames as u64, "{said}");
-    assert!(checked >= rate as u64 - 2_000, "{said}");
-    // Most of it exact: a feed read too soon throughout would be counted
-    // late throughout, and silent.
-    assert!(checked - silent >= rate as u64 / 2, "{said}");
+    assert!(runs <= SILENT_RUNS, "{said}");
+    if skipped == 0 {
+        let packets = checked / packet_frames as u64;
+        assert!(late * 100 <= packets * MOST_LATE_PERCENT, "{said}");
+    }
+    // Exact frames, silence not counted.
+    assert!(checked - silent >= rate as u64 - 2_000, "{said}");
 }
 
 #[test]

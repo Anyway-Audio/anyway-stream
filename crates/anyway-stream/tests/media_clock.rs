@@ -260,42 +260,33 @@ fn wait_for(mut done: impl FnMut() -> bool) -> bool {
 /// that point, 10 ms behind it, is the pattern sent, bit for bit (a frame
 /// lost on a busy loopback may be silent, no more than the loss counted).
 ///
-/// When the newest audio is further behind than those 10 ms, the 100 ms
-/// checked end at it instead: the frames after it have not come yet, and
-/// are not loss. The 10 ms alone took the newest packet stored to be never
-/// older than that, and on GitHub's macOS runners it was 12 to 28 ms old
-/// (577 to 1,351 frames), now and then in every test here, every frame up
-/// to it exact and none lost: the sender's or the receive thread
-/// descheduled for a moment, not the stream misplaced (whose frames would
-/// differ, by hours of timestamps for a wrong offset).
-///
-/// Once it was 133 ms old (6,385 frames), past what [`bounded`] allows.
-/// That bound is kept, as it is what tells a stream played at its delay
-/// from one anchored on a stale packet; but a stall passes and a wrong
-/// anchor does not, so newest audio more than 100 ms behind is looked at
-/// again, every 10 ms for up to a second, before it is judged.
+/// The 10 ms take the newest packet stored to be no older than that, and
+/// on GitHub's macOS runners it was now and then 12 to 133 ms old (577 to
+/// 6,385 frames), in every test here, every frame up to it exact and none
+/// lost: the sender's or the receive thread descheduled for a moment. In
+/// one look that is not told from a clock that puts the stream's time too
+/// far on (the ring is addressed by timestamp, so either reads frames not
+/// yet stored); what tells them apart is that a stall passes and a wrong
+/// clock does not. So newest audio more than those 10 ms behind is looked
+/// at again, every 10 ms for up to a second (the clock read afresh each
+/// time: a stream timed from its packets has its model published anew on
+/// every packet), and then judged by the same 10 ms as ever.
 fn played(session: &ReceiveSession) -> i32 {
-    let model = session.clock().clock().expect("the clock has a time");
     let mut reader = session.reader();
     let mut looks = 0;
-    let (now, head, ahead) = loop {
+    let (now, ahead) = loop {
+        let model = session.clock().clock().expect("the clock has a time");
         let now = session.media().timestamp_at(model.ptp_ns(local_now_ns()));
         let head = reader.head().expect("audio arrived");
         let ahead = head.wrapping_sub(now) as i32;
         looks += 1;
-        if ahead >= -(RATE as i32 / 10) || looks == 100 {
-            break (now, head, ahead);
+        if ahead >= -480 || looks == 100 {
+            break (now, ahead);
         }
         std::thread::sleep(Duration::from_millis(10));
     };
     let window = RATE as usize / 10;
-    let end = now.wrapping_sub(480);
-    let end = if (head.wrapping_sub(end) as i32) < 0 {
-        head
-    } else {
-        end
-    };
-    let from = end.wrapping_sub(window as u32);
+    let from = now.wrapping_sub(480 + window as u32);
     let mut audio = vec![0f32; window * CHANNELS];
     reader.read(from, &mut audio);
     let mut silent = 0u64;
