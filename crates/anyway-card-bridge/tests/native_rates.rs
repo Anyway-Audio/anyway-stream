@@ -267,6 +267,16 @@ impl PacketSource for Numbered {
 /// (see [`a_stream_lands_on_the_cards_inputs_bit_for_bit`]).
 const SILENT_RUNS: u64 = 3;
 
+/// The most of the card's inputs, in milliseconds, the bridge may leave
+/// unwritten while the stream is heard. A real-time pass later than the
+/// card's lead (50 ms here) finds the card past what it was to write, and
+/// begins again a lead ahead (`write_inputs` in the bridge's `rt.rs`):
+/// the writes jump forward, by as long as it stalled. A macOS runner did
+/// so once in 200 runs, by 7,618 frames at 96 kHz (79 ms). Each jump is a
+/// stretch of [`SILENT_RUNS`], and what follows it must still be the
+/// stream's at the one offset.
+const MOST_UNWRITTEN_MS: u64 = 200;
+
 /// The most packets, in hundredths of those heard, counted late when the
 /// sender skipped none: above the longest stall seen on GitHub's macOS
 /// runners (133 ms of a second, in `media_clock`'s tests), far below the
@@ -428,9 +438,16 @@ fn a_stream_lands_on_the_cards_inputs_bit_for_bit(rate: u32, lead_ms: u32, group
     let (mut checked, mut silent, mut runs) = (0u64, 0u64, 0u64);
     let mut first_silent = None;
     let mut in_silence = false;
+    let mut unwritten = 0u64;
     for (frame, samples) in &heard {
         if let Some(next) = next {
-            assert_eq!(*frame, next, "{rate} Hz: writes follow one another");
+            // Forward only, and a stretch when it jumps (see `MOST_UNWRITTEN_MS`).
+            assert!(*frame >= next, "{rate} Hz: write at {frame} behind {next}");
+            if *frame > next {
+                unwritten += frame - next;
+                runs += 1;
+                in_silence = false;
+            }
         }
         next = Some(frame + samples.len() as u64 / 2);
         for (i, pair) in samples.as_chunks::<2>().0.iter().enumerate() {
@@ -461,7 +478,8 @@ fn a_stream_lands_on_the_cards_inputs_bit_for_bit(rate: u32, lead_ms: u32, group
     let said = format!(
         "{rate} Hz: {silent} of {checked} frames silent in {runs} stretches from card \
          frame {first_silent:?}; while heard, {lost} packets lost ({skipped} skipped by the \
-         sender after a stall in all) and {late} late, of {packet_frames} frames \
+         sender after a stall in all) and {late} late, of {packet_frames} frames; \
+         {unwritten} frames not written \
          (feed {feed:?})"
     );
     if silent > 0 {
@@ -469,6 +487,10 @@ fn a_stream_lands_on_the_cards_inputs_bit_for_bit(rate: u32, lead_ms: u32, group
     }
     assert!(silent <= (lost + late) * packet_frames as u64, "{said}");
     assert!(runs <= SILENT_RUNS, "{said}");
+    assert!(
+        unwritten * 1000 <= rate as u64 * MOST_UNWRITTEN_MS,
+        "{said}"
+    );
     if skipped == 0 {
         let packets = checked / packet_frames as u64;
         assert!(late * 100 <= packets * MOST_LATE_PERCENT, "{said}");
