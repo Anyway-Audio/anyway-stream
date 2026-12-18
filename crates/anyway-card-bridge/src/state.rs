@@ -24,7 +24,8 @@ pub(crate) const LONG_SETTLE_NS: i64 = 10_000_000_000;
 
 /// What the card's clock may be. In each with PTP,
 /// `grandmaster_priority1` serves the clock from this machine, with this
-/// election priority, when no better clock is present (none: only follow).
+/// election priority, when no better clock is present (none: serve by
+/// quality, or only follow, as [`BridgeConfig::serve_by_quality`] says).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ClockPolicy {
@@ -97,6 +98,14 @@ pub struct BridgeConfig {
     pub policy: ClockPolicy,
     /// The PTP clock's identity, when the default will not do.
     pub clock_id: Option<[u8; 8]>,
+    /// Under a policy with PTP and no grandmaster priority, serve the clock
+    /// whenever this machine's is the best on the network, by the best
+    /// master clock algorithm: at the default priorities (128) with its
+    /// true quality (class 248, accuracy unknown), so a better clock (a
+    /// GPS-locked grandmaster) leads and this one follows it; on a wired
+    /// link only (`anyway_stream`'s `Serve::ByQuality`). On by default;
+    /// off, the card's clock only follows (`anyway card --no-serve`).
+    pub serve_by_quality: bool,
     /// The feeds and sends there is room for, fixed for the run.
     pub capacity: Capacity,
     /// How far behind their timestamps receives are read, in milliseconds,
@@ -154,7 +163,8 @@ pub struct BridgeConfig {
 
 impl BridgeConfig {
     /// The bridge on `interface`, its clock as `policy` says, with room
-    /// for `capacity`; PTP domain 0, the default PTP clock identity, each
+    /// for `capacity`; PTP domain 0, the default PTP clock identity,
+    /// serving by quality ([`BridgeConfig::serve_by_quality`]), each
     /// receive read as far behind as its description asks and its delay
     /// free to move, a wait of [`BridgeConfig::LOCK_WAIT_SECS`] for a PTP
     /// lock where the policy waits, and receives timed by PTP or this Mac's
@@ -165,6 +175,7 @@ impl BridgeConfig {
             domain: 0,
             policy,
             clock_id: None,
+            serve_by_quality: true,
             capacity,
             link_offset_ms: None,
             hold_delay: false,

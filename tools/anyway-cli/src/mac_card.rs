@@ -129,9 +129,10 @@ fn bridge_words(error: BridgeError) -> String {
         | BridgeError::Ptp(text)
         | BridgeError::Send(text)
         | BridgeError::Spawn(text) => text,
-        BridgeError::NoMaster => "no PTP master on this network; AES67 receivers need one. \
-                                  Add --grandmaster to serve the clock from this machine, or \
-                                  --free-run to send without one"
+        BridgeError::NoMaster => "no PTP clock on this network, and this machine serves \
+                                  none (it serves only on a wired link, and not with \
+                                  --no-serve); AES67 receivers need one. Use a wired link, \
+                                  or --free-run to send without one"
             .to_string(),
         other => other.to_string(),
     }
@@ -224,6 +225,9 @@ pub fn run(
     let mut config = BridgeConfig::new(interface, clocked.policy, capacity);
     config.domain = options.domain;
     config.clock_id = options.identity.map(|identity| identity.0);
+    // Serves whenever this machine's clock is the best on the network,
+    // unless --no-serve (with --grandmaster, at --priority1 instead).
+    config.serve_by_quality = !crate::NO_SERVE.load(std::sync::atomic::Ordering::Relaxed);
     config.link_offset_ms = args.link_offset_ms;
     config.hold_delay = args.hold_delay;
     config.card_headroom = args.card_headroom;

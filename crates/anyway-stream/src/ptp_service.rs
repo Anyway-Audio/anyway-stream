@@ -88,6 +88,7 @@ use crate::clock::{ClockModel, ClockSource};
 pub use crate::follower::{GrandmasterQuality, PtpProfile};
 use crate::link::{LinkChange, Membership, Retry};
 use crate::net::{self, local_now_ns, LinkKind};
+pub use crate::ordinary_clock::ClockQuality;
 use crate::ordinary_clock::{
     ClockConfig, ClockStatus, NotServing, OrdinaryClock, Port, Timed, Transmit,
 };
@@ -169,13 +170,27 @@ pub enum Serve {
         /// The priority1 to announce; lower wins. Devices default to 128.
         priority1: u8,
     },
+    /// Serve whenever this clock is the best the network has, by the best
+    /// master clock algorithm (IEEE 1588-2019 9.3), and follow any better
+    /// one ([`ClockConfig::by_quality`]): the default priorities (priority1
+    /// and priority2 128) and the clock's true quality
+    /// ([`ClockQuality::free_running`]: class 248, accuracy unknown,
+    /// variance not computed). A clock of better quality (a GPS-locked
+    /// grandmaster) or a lower priority1 leads; among computers running
+    /// this library, the lower identity. Only on a link known to be wired,
+    /// as for [`Serve::IfAlone`]; its identity is unique to the run, as a
+    /// clock of last resort's is, unless one is given
+    /// ([`PtpConfig::identity`]). What the `anyway` command does by
+    /// default.
+    ByQuality,
 }
 
 /// Why a clock asked to `serve` on a link of kind `link` will only follow,
 /// or `None` when it may serve.
 ///
 /// The owner's ruling: never serve on Wi-Fi, and never on a link whose
-/// kind is not known, whether serving when alone or by preference.
+/// kind is not known, whether serving by quality, when alone or by
+/// preference.
 fn refusal(serve: Serve, link: LinkKind) -> Option<NotServing> {
     match (serve, link) {
         (Serve::Never, _) => Some(NotServing::FollowOnly),
@@ -186,8 +201,9 @@ fn refusal(serve: Serve, link: LinkKind) -> Option<NotServing> {
 }
 
 /// How this machine takes part in PTP, for [`PtpService::start_with`].
-/// Make one with [`PtpConfig::serve_if_alone`] (what a host normally
-/// wants), [`PtpConfig::follow`] or [`PtpConfig::prefer`], then change
+/// Make one with [`PtpConfig::serve_by_quality`] (what a host normally
+/// wants: the best clock on the network leads), [`PtpConfig::follow`],
+/// [`PtpConfig::serve_if_alone`] or [`PtpConfig::prefer`], then change
 /// fields if need be; more fields may come.
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
@@ -249,8 +265,22 @@ impl PtpConfig {
         }
     }
 
+    /// Follow the best master heard, and serve whenever this clock is the
+    /// best on the network, at the default priorities with its true
+    /// quality, on a wired link only ([`Serve::ByQuality`]). What a host
+    /// normally wants: the most accurate clock leads.
+    pub fn serve_by_quality(domain: u8) -> Self {
+        PtpConfig {
+            serve: Serve::ByQuality,
+            ..PtpConfig::follow(domain)
+        }
+    }
+
     /// Follow the best master heard, and serve as a clock of last resort
-    /// when none is, on a wired link only ([`Serve::IfAlone`]).
+    /// when none is, on a wired link only ([`Serve::IfAlone`]): at
+    /// priority1 and priority2 255, it yields to any clock however poor.
+    /// For a clock that must never lead another; a host that should let
+    /// the best clock lead uses [`PtpConfig::serve_by_quality`].
     pub fn serve_if_alone(domain: u8) -> Self {
         PtpConfig {
             serve: Serve::IfAlone,
@@ -321,6 +351,9 @@ impl Plan {
         let clock = match (config.serve, refused) {
             (Serve::IfAlone, None) => {
                 ClockConfig::last_resort(config.domain, identity, utc_offset_valid)
+            }
+            (Serve::ByQuality, None) => {
+                ClockConfig::by_quality(config.domain, identity, utc_offset_valid)
             }
             (Serve::Prefer { priority1 }, None) => {
                 let mut clock = ClockConfig::preferred(config.domain, identity, priority1, 128);
@@ -950,6 +983,35 @@ pub struct PtpService {
     dscp_warning: Option<String>,
     /// See [`PtpService::on_link_warning`].
     on_link_warning: Option<String>,
+    /// See [`PtpService::advertised`].
+    advertised: Option<Advertised>,
+}
+
+/// How a clock describes itself to the best master clock algorithm when it
+/// serves (IEEE 1588-2019 9.3.4 compares priority1, then the quality, then
+/// priority2, then the identity): what [`PtpService::advertised`] gives.
+/// More fields may come.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Advertised {
+    /// priority1; lower wins.
+    pub priority1: u8,
+    /// priority2; lower wins, after the quality.
+    pub priority2: u8,
+    /// clockClass, clockAccuracy, offsetScaledLogVariance and timeSource.
+    pub quality: ClockQuality,
+}
+
+impl Advertised {
+    /// What a clock run as `config` announces, or `None` when it never
+    /// serves (follow-only, by its configuration or its profile).
+    fn of(config: &ClockConfig) -> Option<Advertised> {
+        (config.master_capable && !config.profile.follow_only()).then_some(Advertised {
+            priority1: config.priority1,
+            priority2: config.priority2,
+            quality: config.quality,
+        })
+    }
 }
 
 /// This clock's identity on the network: the one `given`, else, when
@@ -959,6 +1021,15 @@ pub struct PtpService {
 /// UUID and the interface's name), else one unique to this run. With it,
 /// whether a lasting one was wanted and could not be had, so that the
 /// one unique to this run stands in for it.
+/// Whether a clock asked to `serve` so takes its identity from the
+/// network card, the same each run, when none is given: only one serving
+/// by preference. Any other, serving by quality or as a last resort
+/// included, takes one unique to the run, so that two programs on one
+/// card (`anyway card` and an Anyway Route engine) never share one.
+fn lasting_identity(serve: Serve) -> bool {
+    matches!(serve, Serve::Prefer { .. })
+}
+
 fn identity_for(
     given: Option<ClockIdentity>,
     from_card: bool,
@@ -1426,7 +1497,7 @@ impl PtpService {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, why));
         }
         let may_serve = refusal(config.serve, link).is_none();
-        let from_card = may_serve && matches!(config.serve, Serve::Prefer { .. });
+        let from_card = may_serve && lasting_identity(config.serve);
         let (identity, stands_in) = identity_for(config.identity, from_card, || {
             net::clock_card_address(interface)
         });
@@ -1589,6 +1660,7 @@ impl PtpService {
             identity_this_run_only: false,
             dscp_warning,
             on_link_warning,
+            advertised: Advertised::of(&config),
         })
     }
 
@@ -1819,6 +1891,15 @@ impl PtpService {
         self.identity_this_run_only
     }
 
+    /// How this clock describes itself when it serves: its priorities and
+    /// quality, as its Announce states them. `None` when it only follows:
+    /// asked to ([`Serve::Never`]), under a follow-only profile, or because
+    /// its link is not known to be wired ([`ClockStatus::not_serving`]
+    /// says which). Fixed for the run.
+    pub fn advertised(&self) -> Option<Advertised> {
+        self.advertised
+    }
+
     /// Why this clock's packets go out without the DSCP marking AES67
     /// asks for (EF for PTP), if the system refused it when the sockets
     /// were set up: a host should show it once. Sending is not affected.
@@ -1866,6 +1947,7 @@ impl PtpService {
             identity_this_run_only: false,
             dscp_warning: None,
             on_link_warning: None,
+            advertised: None,
         }
     }
 }
@@ -2284,6 +2366,7 @@ mod tests {
             identity_this_run_only: false,
             dscp_warning: None,
             on_link_warning: None,
+            advertised: None,
         };
         let _ = service.status();
         // Updates through the lock carry on too.
@@ -2293,17 +2376,19 @@ mod tests {
     #[test]
     fn serving_is_refused_on_wireless() {
         let prefer = Serve::Prefer { priority1: 100 };
-        for serve in [Serve::IfAlone, prefer] {
+        for serve in [Serve::ByQuality, Serve::IfAlone, prefer] {
             assert_eq!(
                 refusal(serve, LinkKind::Wireless),
                 Some(NotServing::Wireless)
             );
             assert_eq!(refusal(serve, LinkKind::Wired), None);
         }
-        // Serving needs a link known to be wired, by preference too.
+        // Serving needs a link known to be wired, by quality and by
+        // preference too.
         for link in [LinkKind::Unknown, LinkKind::Absent] {
-            assert_eq!(refusal(Serve::IfAlone, link), Some(NotServing::UnknownLink));
-            assert_eq!(refusal(prefer, link), Some(NotServing::UnknownLink));
+            for serve in [Serve::ByQuality, Serve::IfAlone, prefer] {
+                assert_eq!(refusal(serve, link), Some(NotServing::UnknownLink));
+            }
         }
         for link in [
             LinkKind::Wired,
@@ -2326,6 +2411,7 @@ mod tests {
     fn the_minor_version_asked_reaches_the_clock() {
         for config in [
             PtpConfig::follow(0),
+            PtpConfig::serve_by_quality(0),
             PtpConfig::serve_if_alone(0),
             PtpConfig::prefer(0, 100),
         ] {
@@ -2358,7 +2444,11 @@ mod tests {
         assert!(!plan.clock.master_capable);
         // Asked to serve, alone or by preference: refused, not run with
         // other parameters.
-        for serve in [Serve::IfAlone, Serve::Prefer { priority1: 100 }] {
+        for serve in [
+            Serve::ByQuality,
+            Serve::IfAlone,
+            Serve::Prefer { priority1: 100 },
+        ] {
             let asked = PtpConfig { serve, ..config };
             let why = profile_refusal(&asked).expect("refused");
             assert!(why.contains("ST 2059-2 profile is follow-only"), "{why}");
@@ -2369,7 +2459,12 @@ mod tests {
             assert_eq!(profile_refusal(&asked).is_none(), allowed, "{domain}");
         }
         // AES67, as ever: any domain, any way of serving.
-        for serve in [Serve::Never, Serve::IfAlone, Serve::Prefer { priority1: 1 }] {
+        for serve in [
+            Serve::Never,
+            Serve::ByQuality,
+            Serve::IfAlone,
+            Serve::Prefer { priority1: 1 },
+        ] {
             let mut asked = PtpConfig::follow(255);
             asked.serve = serve;
             assert_eq!(asked.profile, PtpProfile::Aes67Media);
@@ -2394,6 +2489,66 @@ mod tests {
             .expect("refused");
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         assert!(error.to_string().contains("follow-only"), "{error}");
+    }
+
+    #[test]
+    fn serving_by_quality_is_at_the_default_priorities_with_the_true_quality() {
+        use crate::ordinary_clock::DEFAULT_PRIORITY;
+        let config = PtpConfig::serve_by_quality(7);
+        assert_eq!(config.serve, Serve::ByQuality);
+        assert_eq!((config.domain, config.ptp_minor_version), (7, 1));
+        assert_eq!(config.profile, PtpProfile::Aes67Media);
+        let plan = Plan::new(&config, LinkKind::Wired, port_identity(3), true);
+        assert!(plan.clock.master_capable);
+        assert_eq!(plan.clock.domain, 7);
+        assert_eq!(
+            (plan.clock.priority1, plan.clock.priority2),
+            (DEFAULT_PRIORITY, DEFAULT_PRIORITY)
+        );
+        assert_eq!((plan.clock.priority1, plan.clock.priority2), (128, 128));
+        assert_eq!(plan.clock.quality, ClockQuality::free_running());
+        assert_eq!(plan.refused, None);
+        assert_eq!(
+            Advertised::of(&plan.clock),
+            Some(Advertised {
+                priority1: 128,
+                priority2: 128,
+                quality: ClockQuality::free_running(),
+            })
+        );
+        // The UTC offset as for a clock of last resort.
+        assert!(plan.clock.utc_offset_valid);
+        let plan = Plan::new(&config, LinkKind::Wired, port_identity(3), false);
+        assert!(!plan.clock.utc_offset_valid);
+        // Off a wired link it only follows, says why, and advertises
+        // nothing: no leading on Wi-Fi.
+        for (link, why) in [
+            (LinkKind::Wireless, NotServing::Wireless),
+            (LinkKind::Unknown, NotServing::UnknownLink),
+            (LinkKind::Absent, NotServing::UnknownLink),
+        ] {
+            let plan = Plan::new(&config, link, port_identity(3), true);
+            assert!(!plan.clock.master_capable, "{link:?}");
+            assert_eq!(plan.refused, Some(why));
+            assert_eq!(Advertised::of(&plan.clock), None);
+        }
+        // Its identity is the run's own, as a last resort's; only a clock
+        // serving by preference takes a lasting one from the card.
+        assert!(!lasting_identity(Serve::ByQuality));
+        assert!(!lasting_identity(Serve::IfAlone));
+        assert!(!lasting_identity(Serve::Never));
+        assert!(lasting_identity(Serve::Prefer { priority1: 128 }));
+        // Follow-only clocks advertise nothing.
+        let never = Plan::new(
+            &PtpConfig::follow(0),
+            LinkKind::Wired,
+            port_identity(3),
+            true,
+        );
+        assert_eq!(Advertised::of(&never.clock), None);
+        let mut st2059 = ClockConfig::by_quality(0, port_identity(3), false);
+        st2059.profile = PtpProfile::St2059_2;
+        assert_eq!(Advertised::of(&st2059), None);
     }
 
     #[test]
@@ -2515,6 +2670,7 @@ mod tests {
             identity_this_run_only: false,
             dscp_warning: None,
             on_link_warning: None,
+            advertised: None,
         }
     }
 
