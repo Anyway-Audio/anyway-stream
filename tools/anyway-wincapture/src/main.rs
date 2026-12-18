@@ -174,9 +174,29 @@ fn check_recording(recording: &wav::Wav) -> pattern::Check {
     check
 }
 
-/// `check-wav`: reads `--wav`, checks it, prints the report; 0 when every
-/// frame after the pattern was found is exact at one offset and there is
-/// no zero run, 1 otherwise, 2 when the file cannot be read.
+/// The least share of a recording's frames that must be checked for a
+/// pass: the rest is the silence before the pattern came and the
+/// [`pattern::SETTLE_FRAMES`] it takes to find it. A recording that is
+/// mostly silence, then a few seconds of pattern, does not pass.
+const LEAST_CHECKED_SHARE: f64 = 0.99;
+
+/// Whether a check passes: every frame after the pattern was found exact
+/// at one offset, no zero run, and at least [`LEAST_CHECKED_SHARE`] of the
+/// frames checked. Then whether it was exact (all but the share).
+fn verdict(check: &pattern::Check) -> (bool, bool) {
+    let exact = check.round_trip.is_some()
+        && check.wrong == 0
+        && check.round_trip_change_count == 0
+        && check.checked > 0;
+    let share = check.checked as f64 / check.frames.max(1) as f64;
+    (
+        exact && check.zero_run_count == 0 && share >= LEAST_CHECKED_SHARE,
+        exact,
+    )
+}
+
+/// `check-wav`: reads `--wav`, checks it, prints the report; 0 when it
+/// passes ([`verdict`]), 1 otherwise, 2 when the file cannot be read.
 fn check_wav(args: &Args) -> i32 {
     let Some(path) = &args.wav else {
         eprintln!("anyway-wincapture: check-wav needs --wav FILE");
@@ -206,7 +226,12 @@ fn check_wav(args: &Args) -> i32 {
         check.before_settled,
         pattern::SETTLE_FRAMES
     );
-    outln!("checked frames        {}", check.checked);
+    outln!(
+        "checked frames        {} ({:.4} % of the frames; a pass needs {} %)",
+        check.checked,
+        100.0 * check.checked as f64 / check.frames.max(1) as f64,
+        100.0 * LEAST_CHECKED_SHARE
+    );
     // Positions in the file: the check's, less the base.
     let base = RECORDING_BASE as i64;
     let index = |position: u64| position as i64 - base;
@@ -249,17 +274,15 @@ fn check_wav(args: &Args) -> i32 {
             z.frames
         );
     }
-    let exact = check.round_trip.is_some()
-        && check.wrong == 0
-        && check.round_trip_change_count == 0
-        && check.checked > 0;
-    let pass = exact && check.zero_run_count == 0;
+    let (pass, exact) = verdict(&check);
     outln!(
         "RESULT                {}",
         if pass {
             "PASS (bit-exact, one constant offset, no zero runs)"
-        } else if exact {
+        } else if exact && check.zero_run_count > 0 {
             "EXACT WITH ZERO RUNS"
+        } else if exact {
+            "EXACT BUT TOO LITTLE CHECKED"
         } else {
             "FAIL"
         }
@@ -1367,6 +1390,18 @@ mod check_wav_tests {
         assert_eq!((check.wrong, check.round_trip_change_count), (0, 0));
         assert_eq!(check.zero_run_count, 0);
         assert!(check.checked > 40_000, "{}", check.checked);
+    }
+
+    #[test]
+    fn a_recording_mostly_silence_does_not_pass() {
+        // 60 s of silence, then 5 s of exact pattern (the player started
+        // with the recording, its first 60 s lost).
+        let check = check_recording(&recording(60 * 48_000, 60 * 48_000, 5 * 48_000, 2));
+        assert_eq!(check.wrong, 0);
+        assert_eq!(verdict(&check), (false, true));
+        // 30 s of pattern after 20 ms of silence passes.
+        let check = check_recording(&recording(960, 960, 30 * 48_000, 2));
+        assert_eq!(verdict(&check), (true, true));
     }
 
     #[test]
