@@ -1,6 +1,6 @@
 [package]
 name = "anyway-card"
-version = "0.1.0-alpha.6"
+version = "0.1.0-alpha.7"
 edition = "2021"
 license = "AGPL-3.0-or-later"
 description = "Library for the program that owns the Anyway Card sound card"

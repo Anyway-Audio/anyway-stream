@@ -12,6 +12,12 @@ under them and stay as written.
 
 ## Unreleased
 
+### Removed
+
+- The `legacy/` pointer crates and their CI checks and scripts. The old
+  `paradiso-*` crate names were retired and removed from crates.io, so
+  nothing re-exports the new crates under them.
+
 ### Renamed
 
 | Old | New |
@@ -29,11 +35,51 @@ under them and stay as written.
 | `paradiso-bench`, `paradiso-wincapture`, `paradiso-fuzz` (not published) | `anyway-bench`, `anyway-wincapture`, `anyway-stream-fuzz` |
 | repository `TheChaseFiore/paradiso` | `Anyway-Audio/anyway-stream` (after the transfer) |
 
+### Versions of this release (the first under the `anyway-*` names)
+
+None of the `anyway-*` names is on crates.io yet; this is their first
+publish, and it is the next release after the old crates' last versions,
+not a re-publish of them. Each crate that differs from its old published
+version takes a new number:
+
+| Crate | Continues | Old latest | This release |
+|---|---|---|---|
+| `anyway-stream-proto` | `paradiso-proto` | 0.1.0-beta.2 | 0.1.0-beta.3 |
+| `anyway-stream` | `paradiso` | 0.1.0-beta.2 | 0.1.0-beta.3 |
+| `anyway-stream-audio` | `paradiso-audio` | 0.1.0-beta.2 | 0.1.0-beta.3 |
+| `anyway-card-bridge` | `paradiso-card-bridge` | 0.1.0-beta.2 | 0.1.0-beta.3 |
+| `anyway-cli` | `paradiso-cli` | 0.1.0-beta.2 | 0.1.0-beta.3 |
+| `anyway-dns` | `paradiso-dns` | 0.1.0-beta.1 | 0.1.0-beta.2 |
+| `anyway-card-layout` | `paradiso-card-layout` | 0.1.0-alpha.4 | 0.1.0-alpha.5 |
+| `anyway-card` | `paradiso-card` | 0.1.0-alpha.5 | 0.1.0-alpha.6 |
+
 `anyway-stream-proto` and `anyway-dns` continue `paradiso-proto` and
-`paradiso-dns`: the frozen API of beta.1 and beta.2 carries over unchanged,
-and the only differences are the crate names and the values listed under
-"Changed" below. The old crates will get a last release that re-exports the
-new ones. `docs/migrating-to-1.0.md` has a "Renamed" section for callers.
+`paradiso-dns`. Their frozen API (beta.1 and beta.2) is kept: nothing
+was removed or changed in signature, and what the new versions hold on top
+is additions only (all on `#[non_exhaustive]` types where they extend an
+enum or struct). Beyond the crate names, they differ from the old crates in:
+
+- **Licence:** AGPL-3.0-or-later (the old crates were MPL-2.0), in every
+  crate of this release.
+- **`anyway-stream-proto` additions** (not in `paradiso-proto` 0.1.0-beta.2):
+  module `am824` (`Subframe`); `pcm::F32_NAME` (`x.anyway-F32`),
+  `pcm::F32_NAME_LEGACY` (`x.paradiso-F32`, still read), `pcm::Decoded`,
+  `pcm::Encoded`, `pcm::decode_f32_counted`, `pcm::encode_f32_counted`;
+  `Encoding::L20`, `Encoding::F32` and `Encoding::Am824` with the methods
+  `bits_per_sample`, `default_payload_type`, `is_aes67`, `is_extension`,
+  `payload_bytes` and `whole_frames`; `sdp::Limit::Encoding` and
+  `sdp::LeftOut::encoding`.
+- **One released value changed:** `sdp::SDP_AUTH_ATTRIBUTE` (see below).
+- **`anyway-dns`:** its public API is identical to `paradiso-dns`
+  0.1.0-beta.1 apart from the name; it also carries unreleased Windows
+  driver work (`IP_PKTINFO` through `WSARecvMsg`, `cfg(windows)`, a new
+  Windows-only dependency), hence beta.2.
+- **Everything else** (`anyway-stream`, `anyway-stream-audio`,
+  `anyway-card-bridge`, `anyway-cli`): the changes listed in this section and
+  in the README's "Changes", since 0.1.0-beta.2 of the old crates.
+
+The old crates were retired and removed from crates.io; they get no last release.
+`docs/migrating-to-1.0.md` has a "Renamed" section for callers.
 
 ### Changed (the rename: what other equipment or installed copies can see)
 
@@ -41,15 +87,18 @@ Each of these changes a string or a default that was visible outside the
 source. "Still read" means the old form is accepted, so nothing breaks for
 a tester who has not updated the other end.
 
-- **SDP encoding name of 32-bit float** (`anyway-stream-proto`, frozen crate,
-  a changed value of a released const): `F32_NAME` is now `x.anyway-F32`,
-  was `x.paradiso-F32`. `Encoding::from_name` still reads the old name, in
-  any case (new const `F32_NAME_LEGACY`, an addition); only the new one is
-  written. A receiver of an earlier beta refuses a stream from this
-  version's sender that uses F32 (other makers already refuse it).
+- **SDP encoding name of 32-bit float** (`anyway-stream-proto`, new in this
+  release, an addition): `F32_NAME` is `x.anyway-F32`. The F32 name was
+  never released under the old crate (`paradiso-proto` 0.1.0-beta.2 has no
+  `F32_NAME`), so nothing changed value. `Encoding::from_name` also reads
+  the pre-rename name `x.paradiso-F32`, in any case (new const
+  `F32_NAME_LEGACY`, also an addition); only the new one is written. A
+  receiver of an earlier beta refuses a stream from this version's sender
+  that uses F32 (other makers already refuse it).
 - **SDP authentication attribute** (feature `srtp`, not reachable by default):
   `a=x-paradiso-sdp-auth` is now `a=x-anyway-sdp-auth`; `SDP_AUTH_ATTRIBUTE`
-  changed value. Not read under the old name: nothing shipped uses it. The key
+  (`"x-paradiso-sdp-auth"` to `"x-anyway-sdp-auth"`) is the one released
+  value that changed. Not read under the old name: nothing shipped uses it. The key
   file's first line is `anyway-key 1`, was `paradiso-key 1`, likewise.
 - **Kept on purpose:** the HKDF label `paradiso sdp-auth 1` (changing it would
   derive different keys for no gain) and the PTP clock identity label
@@ -100,6 +149,11 @@ a tester who has not updated the other end.
   `scripts/semver-report.sh` takes the baseline of a crate that is not yet on
   crates.io under its new name from the old crate, renamed, and reports (does
   not block) while it does.
+- **CI (after the first release under the new names):** the two jobs are
+  renamed to "MSRV, Linux (1.88; anyway-dns 1.85)" and "Semver (blocking for
+  anyway-stream-proto and anyway-dns from beta)" (the ruleset's required
+  checks are updated with them), and the semver transition map is removed:
+  `scripts/semver-report.sh` asks crates.io for the new names directly.
 
 ### Changed (licence)
 
@@ -146,15 +200,17 @@ it does not. See "Fixed: the 44.1 kHz top octave" below.
 **Breaking**, `anyway-card-layout` 0.2.0-alpha.1 (layout version 3,
 shared by the Mac card and the Windows kernel card): `LAYOUT_VERSION` is 3,
 and a region of any other version is refused (version 2, the renamed
-region with the version 1 header, was never released). `OpenError` gains
+region with the version 1 header, is the one `anyway-card-layout`
+0.1.0-alpha.5 and `anyway-card` 0.1.0-alpha.6 shipped). `OpenError` gains
 `Geometry` and `HostClock`, so an exhaustive `match` needs two more arms.
 New: `Init`, `InitError`, `Timing`, `KernelView` (the Windows driver's
 side), `Region::init_with`, `Region::init_unpublished` and
 `Region::publish` (the header without its mark, then the mark), and the
 host clock, timing and flags fields. Without the default `std` feature the
 crate now needs its new `libm` feature; with `std`, `libm` is no longer a
-dependency. `anyway-card` 0.1.0-alpha.6 and the Mac plug-in pin
-0.2.0-alpha.1.
+dependency. `anyway-card` 0.1.0-alpha.7 (its only change: this pin) and
+the Mac plug-in pin 0.2.0-alpha.1; `anyway-card-bridge`, `anyway-cli` and
+`anyway-card-tool` pin `anyway-card` 0.1.0-alpha.7.
 
 ### Fixed: safety, what reaches a sound card
 

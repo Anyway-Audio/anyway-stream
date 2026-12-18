@@ -53,6 +53,9 @@ static IFACE: Interface = Interface {
 };
 
 /// What Core Audio holds: a pointer to a pointer to the interface.
+/// `repr(transparent)`, so that it has the pointer's layout and the
+/// driver reference may be read as a `*const *const Interface`.
+#[repr(transparent)]
 struct DriverRef(#[allow(dead_code)] *const Interface); // read by Core Audio, through the pointer
 unsafe impl Sync for DriverRef {}
 static DRIVER: DriverRef = DriverRef(&IFACE);

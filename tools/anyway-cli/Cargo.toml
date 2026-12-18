@@ -16,17 +16,17 @@ name = "anyway"
 path = "src/main.rs"
 
 [dependencies]
-anyway-stream = { path = "../../crates/anyway-stream", version = "=0.1.0-beta.2" }
+anyway-stream = { path = "../../crates/anyway-stream", version = "=0.1.0-beta.3" }
 clap = { version = "4", features = ["derive"] }
 ctrlc = "3"
 toml = "0.8"
 serde = { version = "1", features = ["derive"] }
-anyway-card-bridge = { path = "../../crates/anyway-card-bridge", version = "=0.1.0-beta.2" }
-anyway-stream-audio = { path = "../../crates/anyway-stream-audio", version = "=0.1.0-beta.2" }
+anyway-card-bridge = { path = "../../crates/anyway-card-bridge", version = "=0.1.0-beta.3" }
+anyway-stream-audio = { path = "../../crates/anyway-stream-audio", version = "=0.1.0-beta.3" }
 
 [dev-dependencies]
 # Constructors of the bridge's values, for the tests of `anyway card`.
-anyway-card-bridge = { path = "../../crates/anyway-card-bridge", version = "=0.1.0-beta.2", features = ["test-support"] }
+anyway-card-bridge = { path = "../../crates/anyway-card-bridge", version = "=0.1.0-beta.3", features = ["test-support"] }
 
 [features]
 # Sound cards in PipeWire that run at the network's rate: one programs
@@ -37,7 +37,7 @@ pipewire = ["dep:pipewire", "anyway-card-bridge/pipewire"]
 
 # The Mac sound card (`anyway card`): the library of the program that owns it.
 [target.'cfg(target_os = "macos")'.dependencies]
-anyway-card = { path = "../../macos-driver/card", version = "=0.1.0-alpha.6" }
+anyway-card = { path = "../../macos-driver/card", version = "=0.1.0-alpha.7" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # v0_3_49: a buffer's `requested` (what the converter asks of a recording

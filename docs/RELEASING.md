@@ -40,9 +40,8 @@ Read from the repository's rulesets on 2026-12-16
 - These status checks must pass: "Linux (with the PipeWire card)", "macOS
   (with the sound card)", "Commits are signed off", "Privacy scan and
   licence notices", "Dependency audit (cargo-deny)", "MSRV, Linux (1.88;
-  paradiso-dns 1.85)" and "Semver (blocking for paradiso-proto and
-  paradiso-dns from beta)" (these two job names still carry the old crate
-  names; the owner renames them last, in the ruleset and the workflow together). The Windows job is not required. "MSRV, macOS
+  anyway-dns 1.85)" and "Semver (blocking for anyway-stream-proto and
+  anyway-dns from beta)". The Windows job is not required. "MSRV, macOS
   (1.88, with the Mac card)" runs on pushes to `main` and nightly
   (`msrv-macos.yml`), not on pull requests, so it is not required.
 - Tags matching `v*` and `*-v*` cannot be moved or deleted (see "Tags").
@@ -53,16 +52,33 @@ commit that `main` does not hold.
 
 ## The crates and their version lines
 
-| Crate | Where | Version line | On crates.io (after 0.1.0-beta.1) |
-|---|---|---|---|
-| `anyway-dns` | `crates/anyway-dns` | its own (`version` in its Cargo.toml): released only when it changes, because Anyway Stream and Anyway Control both pin it | 0.1.0-beta.1 |
-| `anyway-stream-proto` | `crates/anyway-stream-proto` | its own: held at the last published version until it changes | 0.1.0-beta.1 |
-| `anyway-stream` | `crates/anyway-stream` | the workspace's (`[workspace.package] version`) | 0.1.0-beta.1 |
-| `anyway-stream-audio` | `crates/anyway-stream-audio` | the workspace's | 0.1.0-beta.1 |
-| `anyway-card-layout` | `macos-driver/layout` | its own (macos-driver/ is a workspace of its own) | 0.1.0-alpha.4 (next: 0.2.0-alpha.1, unreleased: layout v3, breaking) |
-| `anyway-card` | `macos-driver/card` | its own, kept equal to the workspace's when it is released (the sound cards stay alpha on their own track, so it went to 0.1.0-alpha.5 while the workspace went to 0.1.0-beta.1) | 0.1.0-alpha.5 (next: 0.1.0-alpha.6, unreleased: pins layout 0.2.0-alpha.1) |
-| `anyway-card-bridge` | `crates/anyway-card-bridge` | the workspace's | 0.1.0-beta.1 (the sound cards stay alpha whatever this number says) |
-| `anyway-cli` (the `anyway` command) | `tools/anyway-cli` | the workspace's | 0.1.0-beta.1 |
+None of the `anyway-*` names is on crates.io yet (all eight returned 404 on
+2026-12-17). Their first publish is the next release, not a re-publish of
+the old versions, so every crate whose content differs from its old
+published version takes a new number. "Old" is the latest of the old name
+on crates.io; "To publish first" is what the manifests say and what B4
+uploads.
+
+| New crate | Where | Version line | Old name, latest on crates.io | To publish first |
+|---|---|---|---|---|
+| `anyway-dns` | `crates/anyway-dns` | its own (`version` in its Cargo.toml): released only when it changes, because Anyway Stream and Anyway Control both pin it | `paradiso-dns` 0.1.0-beta.1 | 0.1.0-beta.2 (differs: Windows driver work) |
+| `anyway-stream-proto` | `crates/anyway-stream-proto` | its own: held at the last published version until it changes | `paradiso-proto` 0.1.0-beta.2 | 0.1.0-beta.3 (differs: additions, licence) |
+| `anyway-stream` | `crates/anyway-stream` | the workspace's (`[workspace.package] version`) | `paradiso` 0.1.0-beta.2 | 0.1.0-beta.3 |
+| `anyway-stream-audio` | `crates/anyway-stream-audio` | the workspace's | `paradiso-audio` 0.1.0-beta.2 | 0.1.0-beta.3 |
+| `anyway-card-layout` | `macos-driver/layout` | its own (macos-driver/ is a workspace of its own) | `paradiso-card-layout` 0.1.0-alpha.4 | 0.1.0-alpha.5 (differs: rename, layout version 2, licence) |
+| `anyway-card` | `macos-driver/card` | its own; it is not kept equal to the workspace's (the sound cards stay alpha on their own track) | `paradiso-card` 0.1.0-alpha.5 | 0.1.0-alpha.6 (differs: rename, licence) |
+| `anyway-card-bridge` | `crates/anyway-card-bridge` | the workspace's | `paradiso-card-bridge` 0.1.0-beta.2 | 0.1.0-beta.3 (the sound cards stay alpha whatever this number says) |
+| `anyway-cli` (the `anyway` command) | `tools/anyway-cli` | the workspace's | `paradiso-cli` 0.1.0-beta.2 | 0.1.0-beta.3 |
+
+The two Mac crates also differ from the old ones (rename, layout version 2,
+licence), so they take the next alpha numbers, as the project manager ruled.
+
+Next on the card line (unreleased, from the Windows card's stage 2):
+`anyway-card-layout` 0.2.0-alpha.1 (layout version 3, breaking) and
+`anyway-card` 0.1.0-alpha.7, which pins it. `anyway-card-bridge`,
+`anyway-cli` and `anyway-card-tool` pin `anyway-card` =0.1.0-alpha.7, so
+the bridge and the CLI need new numbers of their own before they are
+published again.
 
 Not published (`publish = false`): `anyway-bench`, `anyway-card-plugin`,
 `anyway-card-tool`.
@@ -87,8 +103,10 @@ on crates.io before 7. A crate whose version did not change is skipped:
 its pin already names a published version. Cargo resolves every
 dependency, the macOS-only ones included, when it packages a crate on
 Linux, so the bridge and the command cannot be packaged until the
-`anyway-card` they pin is on crates.io. Prefer a Mac for steps 5 to 8;
-0.1.0-alpha.3 published the Mac crates from Linux with `--no-verify`.
+`anyway-card` they pin is on crates.io. The macos-driver
+crates (`anyway-card-layout`, `anyway-card`) are published from a Mac, and
+steps 7 and 8 are best run there too; 0.1.0-alpha.3 published the Mac crates
+from Linux with `--no-verify`.
 
 ## The `=` pins
 
@@ -433,20 +451,35 @@ their own crates.io token:
    shell. Afterwards the owner revokes it.
 3. Everything in "Before publishing" is done first (the privacy scan, the
    dry runs that can run, the pins).
-4. In dependency order, one at a time, from the owner's checkout of
-   `main` at the release commit: `anyway-dns`, `anyway-stream-proto`,
-   `anyway-stream`, `anyway-stream-audio`, `anyway-card-layout`,
-   `anyway-card`, `anyway-card-bridge`, `anyway-cli`. Each is
-   `cargo publish -p NAME` (for `anyway-card-layout` and `anyway-card`, the
-   crates of `macos-driver/`: `cargo publish -p NAME --manifest-path
-   macos-driver/Cargo.toml`). That `cargo publish` waits for each crate to
-   reach the index before it returns is UNVERIFIED (no cargo documentation
-   cited): if a dependent fails to resolve, wait and run it again. A dependent cannot be dry-run before its dependency is
-   on crates.io, so those dry runs happen in this sequence.
+4. In dependency order, one at a time, from a clean checkout of `main` at
+   the merged release-prep commit (`.cargo_vcs_info.json` records the
+   commit, so it is not the commit before the fixes): `anyway-dns`,
+   `anyway-stream-proto`, `anyway-stream`, `anyway-stream-audio`,
+   `anyway-card-layout`, `anyway-card`, `anyway-card-bridge`, `anyway-cli`.
+   **Just before publishing each crate, dry-run it** with exactly the
+   arguments of the real publish, and publish only if the dry run passes:
+   `cargo publish --dry-run -p NAME`, then `cargo publish -p NAME` (for
+   `anyway-card-layout` and `anyway-card`, the crates of `macos-driver/`,
+   add `--manifest-path macos-driver/Cargo.toml` to both). A dependent
+   cannot be dry-run until its dependencies are on the index, so each
+   dry run happens in this sequence, not all up front; if it fails to
+   resolve a dependency just published, wait and run the dry run again.
+   That `cargo publish` waits for each crate to reach the index before it
+   returns is UNVERIFIED (no cargo documentation cited).
+   - Machine: `anyway-card-layout` and `anyway-card` (the macos-driver
+     crates) are published from a Mac, as are `anyway-card-bridge` and
+     `anyway-cli` if they are to be verified with their macOS
+     dependencies; the other four may go from Linux. Using `--no-verify`
+     from Linux instead is the owner's decision and leaves those crates
+     unverified.
+   - Rate limit: crates.io limits how fast new crate names can be
+     published (recollection: a burst of about five, then roughly one per
+     ten minutes), so the sixth to eighth publish may be refused and told
+     to wait. UNVERIFIED: not read from crates.io documentation.
 5. Then each crate's trusted publisher is added (step 5 above), the token
    is revoked, and later releases go through `publish.yml`.
-6. The old crates' last release (re-exporting the new ones) is a separate
-   step and is not in this list.
+6. The old names (`paradiso`, ...) were retired and removed from crates.io;
+   there is no release for them.
 
 ## TO CONFIRM
 

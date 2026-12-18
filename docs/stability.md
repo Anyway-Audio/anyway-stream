@@ -40,7 +40,7 @@ needs a new minor version (`0.2.0`), and there is none between betas.
 
 | Crate or part | State today |
 |---|---|
-| `anyway-stream-proto` | Frozen since `0.1.0-beta.1`: additions only. **Checked**: the CI job "Semver (blocking for paradiso-proto and paradiso-dns from beta)" (the job keeps its old name until the owner renames it in the ruleset) fails on a breaking change once the crate's version and its baseline on crates.io are both beta or later (`scripts/semver-report.sh`). |
+| `anyway-stream-proto` | Frozen since `0.1.0-beta.1`: additions only. **Checked**: the CI job "Semver (blocking for anyway-stream-proto and anyway-dns from beta)" fails on a breaking change once the crate's version and its baseline on crates.io are both beta or later (`scripts/semver-report.sh`). |
 | `anyway-dns` | Frozen, as `anyway-stream-proto`. |
 | `anyway-stream` (the session API) | Not frozen. It may change until the 1.0 release candidate. The semver job reports its breaks and does not fail on them. |
 | `anyway-stream-audio` | Not frozen, as `anyway-stream`. |
@@ -107,7 +107,7 @@ The rules:
 4. A raise moves `rust-version` and the toolchain in the CI jobs below in
    the same pull request.
 
-Checked: the CI jobs "MSRV, Linux (1.88; paradiso-dns 1.85)" and "MSRV,
+Checked: the CI jobs "MSRV, Linux (1.88; anyway-dns 1.85)" and "MSRV,
 macOS (1.88, with the Mac card)" build the workspace on 1.88 and
 `anyway-dns` on 1.85, both required checks. The Linux job's step "The
 Rust-version policy" (`scripts/check-msrv.sh`) fails if a manifest's

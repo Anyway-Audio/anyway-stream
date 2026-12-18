@@ -202,13 +202,72 @@ pub struct Connection {
 }
 
 /// An `a=` line.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Its `Debug` output leaves out the keys of an `a=crypto` line (RFC
+/// 4568 `inline:` key and salt), so that a description printed for
+/// diagnosis does not give them away.
+#[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Attribute {
     /// The attribute's name.
     pub name: String,
     /// The attribute's value, if it has one.
     pub value: Option<String>,
+}
+
+impl fmt::Debug for Attribute {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let value = match &self.value {
+            Some(v) if self.name.eq_ignore_ascii_case("crypto") => Some(without_inline_keys(v)),
+            other => other.clone(),
+        };
+        f.debug_struct("Attribute")
+            .field("name", &self.name)
+            .field("value", &value)
+            .finish()
+    }
+}
+
+/// Description text with each `inline:` key and salt of its `a=crypto`
+/// lines replaced by `<redacted>`, as [`without_inline_keys`] does: for
+/// `Debug` output of types that hold a description as text.
+pub(crate) fn text_without_inline_keys(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let crypto = line
+            .get(..9)
+            .is_some_and(|start| start.eq_ignore_ascii_case("a=crypto:"));
+        if crypto {
+            out.push_str(&without_inline_keys(line));
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
+/// `value` of an `a=crypto` line with each `inline:` key and salt (RFC
+/// 4568 6.1, up to its `|` lifetime, `;` or the next blank) replaced by
+/// `<redacted>`.
+fn without_inline_keys(value: &str) -> String {
+    const INLINE: &str = "inline:";
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(at) = rest
+        .as_bytes()
+        .windows(INLINE.len())
+        .position(|w| w.eq_ignore_ascii_case(INLINE.as_bytes()))
+    {
+        out.push_str(&rest[..at + INLINE.len()]);
+        rest = &rest[at + INLINE.len()..];
+        let end = rest
+            .find(|c: char| c == '|' || c == ';' || c.is_whitespace())
+            .unwrap_or(rest.len());
+        out.push_str("<redacted>");
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// An `m=` section: one media stream.
@@ -2091,6 +2150,48 @@ mod tests {
             Sdp::parse(&text).unwrap().left_out()[0].limit,
             Limit::Protected
         );
+    }
+
+    #[test]
+    fn debug_output_leaves_out_inline_keys() {
+        let key = "d0RmdmcmVCspeEc3QGZiNWpVLFJhQX1cfHAwJSoj";
+        let text = description(
+            "m=audio 5004 RTP/SAVP 97",
+            &format!(
+                "a=CRYPTO:1 AES_CM_128_HMAC_SHA1_80 inline:{key}|2^20|1:4;INLINE:{key} KDR=1\r\n\
+                 a=fmtp:97 inline:shown\r\n"
+            ),
+        );
+        let sdp = Sdp::parse(&text).unwrap();
+        for shown in [format!("{sdp:?}"), format!("{sdp:#?}")] {
+            assert!(!shown.contains(key), "{shown}");
+            assert!(
+                shown.contains(
+                    "1 AES_CM_128_HMAC_SHA1_80 inline:<redacted>|2^20|1:4;INLINE:<redacted> KDR=1"
+                ),
+                "{shown}"
+            );
+            // Only a=crypto values are changed, and the value itself is kept.
+            assert!(shown.contains("inline:shown"), "{shown}");
+        }
+        let redacted = text_without_inline_keys(&text);
+        assert!(!redacted.contains(key), "{redacted}");
+        assert!(
+            redacted.contains("a=fmtp:97 inline:shown\r\n"),
+            "{redacted}"
+        );
+        assert_eq!(
+            redacted.len(),
+            text.len() - 2 * key.len() + 2 * "<redacted>".len()
+        );
+        let crypto = sdp.media[0]
+            .attributes
+            .iter()
+            .find(|a| a.name == "CRYPTO")
+            .unwrap();
+        assert!(crypto.value.as_deref().unwrap().contains(key));
+        assert_eq!(without_inline_keys("1 x inline:"), "1 x inline:<redacted>");
+        assert_eq!(without_inline_keys("no keys"), "no keys");
     }
 
     #[test]

@@ -42,7 +42,10 @@ impl fmt::Display for SapError {
 impl std::error::Error for SapError {}
 
 /// A SAP packet (RFC 2974).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// Its `Debug` output shows the payload with the keys of any `a=crypto`
+/// line (RFC 4568 `inline:` key and salt) left out.
+#[derive(Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct SapPacket<'a> {
     /// True when this packet withdraws a session rather than announcing it.
@@ -55,6 +58,21 @@ pub struct SapPacket<'a> {
     pub payload_type: Option<&'a str>,
     /// The payload text (an SDP description, for the usual MIME type).
     pub payload: &'a str,
+}
+
+impl fmt::Debug for SapPacket<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SapPacket")
+            .field("deletion", &self.deletion)
+            .field("id_hash", &self.id_hash)
+            .field("origin", &self.origin)
+            .field("payload_type", &self.payload_type)
+            .field(
+                "payload",
+                &crate::sdp::text_without_inline_keys(self.payload),
+            )
+            .finish()
+    }
 }
 
 impl<'a> SapPacket<'a> {
@@ -179,6 +197,27 @@ pub fn id_hash_of_bytes(sdp: &[u8]) -> u16 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn debug_output_leaves_out_inline_keys() {
+        let key = "d0RmdmcmVCspeEc3QGZiNWpVLFJhQX1cfHAwJSoj";
+        let sdp = format!(
+            "v=0\r\no=- 9 1 IN IP4 192.0.2.1\r\ns=x\r\nt=0 0\r\n\
+             m=audio 5004 RTP/SAVP 97\r\n\
+             a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:{key}|2^20\r\n"
+        );
+        let packet = super::SapPacket {
+            deletion: false,
+            id_hash: 1,
+            origin: std::net::IpAddr::from([192, 0, 2, 1]),
+            payload_type: None,
+            payload: &sdp,
+        };
+        for shown in [format!("{packet:?}"), format!("{packet:#?}")] {
+            assert!(!shown.contains(key), "{shown}");
+            assert!(shown.contains("inline:<redacted>|2^20"), "{shown}");
+        }
+    }
+
     use super::*;
 
     const SDP: &str = "v=0\r\no=- 1 1 IN IP4 192.0.2.5\r\ns=Test\r\n";

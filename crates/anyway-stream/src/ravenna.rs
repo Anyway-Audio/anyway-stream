@@ -843,7 +843,10 @@ pub fn ask_over_tcp(server: SocketAddrV4, query: &[u8], timeout: Duration) -> io
 }
 
 /// A session found on the network, with its description.
-#[derive(Debug, Clone)]
+///
+/// Its `Debug` output shows the description with the keys of any
+/// `a=crypto` line (RFC 4568 `inline:` key and salt) left out.
+#[derive(Clone)]
 #[non_exhaustive]
 pub struct RavennaSession {
     /// The name the device lists the session under.
@@ -858,6 +861,19 @@ pub struct RavennaSession {
     pub streams: Vec<StreamInfo>,
     /// Its streams over a limit ([`Sdp::left_out`]): not offered, but said.
     pub left_out: Vec<LeftOut>,
+}
+
+impl std::fmt::Debug for RavennaSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RavennaSession")
+            .field("name", &self.name)
+            .field("address", &self.address)
+            .field("port", &self.port)
+            .field("sdp", &crate::discovery::sdp_without_inline_keys(&self.sdp))
+            .field("streams", &self.streams)
+            .field("left_out", &self.left_out)
+            .finish()
+    }
 }
 
 /// A change in the sessions found, once their descriptions are fetched.
@@ -1691,6 +1707,29 @@ mod tests {
     use super::*;
     use anyway_stream_proto::dns::Record;
     use std::net::TcpListener;
+
+    #[test]
+    fn debug_output_leaves_out_inline_keys() {
+        let key = "d0RmdmcmVCspeEc3QGZiNWpVLFJhQX1cfHAwJSoj";
+        let session = RavennaSession {
+            name: "x".into(),
+            address: Ipv4Addr::new(192, 0, 2, 1),
+            port: 554,
+            sdp: format!(
+                "v=0\r\no=- 9 1 IN IP4 192.0.2.1\r\ns=x\r\nt=0 0\r\n\
+                 m=audio 5004 RTP/SAVP 97\r\n\
+                 a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:{key}\r\n"
+            ),
+            streams: Vec::new(),
+            left_out: Vec::new(),
+        };
+        for shown in [format!("{session:?}"), format!("{session:#?}")] {
+            assert!(!shown.contains(key), "{shown}");
+            assert!(shown.contains("inline:<redacted>"), "{shown}");
+        }
+        let event = RavennaEvent::Added(session);
+        assert!(!format!("{event:#?}").contains(key));
+    }
 
     const DEVICE: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 20);
 

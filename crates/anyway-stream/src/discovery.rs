@@ -12,8 +12,11 @@ use anyway_stream_proto::sdp::{LeftOut, Sdp, StreamInfo};
 /// this long is taken to have gone.
 pub const EXPIRY_NS: i64 = 300_000_000_000;
 
-#[derive(Debug, Clone)]
 /// One SAP-announced session held in a [`Directory`].
+///
+/// Its `Debug` output shows the description with the keys of any
+/// `a=crypto` line (RFC 4568 `inline:` key and salt) left out.
+#[derive(Clone)]
 #[non_exhaustive]
 pub struct Session {
     /// The address of the host that announced it (the SAP origin).
@@ -32,6 +35,52 @@ pub struct Session {
     /// When it was last heard, in nanoseconds of the local clock
     /// ([`crate::net::local_now_ns`]).
     pub last_seen_ns: i64,
+}
+
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Session")
+            .field("origin", &self.origin)
+            .field("id_hash", &self.id_hash)
+            .field("sdp", &sdp_without_inline_keys(&self.sdp))
+            .field("streams", &self.streams)
+            .field("left_out", &self.left_out)
+            .field("last_seen_ns", &self.last_seen_ns)
+            .finish()
+    }
+}
+
+/// `sdp` with each `inline:` key and salt of its `a=crypto` lines (RFC
+/// 4568 6.1, up to its `|` lifetime, `;` or the next blank) replaced by
+/// `<redacted>`: for `Debug` output, which must not give keys away.
+pub(crate) fn sdp_without_inline_keys(sdp: &str) -> String {
+    const INLINE: &[u8] = b"inline:";
+    let mut out = String::with_capacity(sdp.len());
+    for line in sdp.split_inclusive('\n') {
+        let crypto = line
+            .get(..9)
+            .is_some_and(|start| start.eq_ignore_ascii_case("a=crypto:"));
+        if !crypto {
+            out.push_str(line);
+            continue;
+        }
+        let mut rest = line;
+        while let Some(at) = rest
+            .as_bytes()
+            .windows(INLINE.len())
+            .position(|w| w.eq_ignore_ascii_case(INLINE))
+        {
+            out.push_str(&rest[..at + INLINE.len()]);
+            rest = &rest[at + INLINE.len()..];
+            let end = rest
+                .find(|c: char| c == '|' || c == ';' || c.is_whitespace())
+                .unwrap_or(rest.len());
+            out.push_str("<redacted>");
+            rest = &rest[end..];
+        }
+        out.push_str(rest);
+    }
+    out
 }
 
 impl Session {
@@ -267,6 +316,42 @@ mod tests {
     use super::*;
     use anyway_stream_proto::sap;
     use std::net::Ipv4Addr;
+
+    #[test]
+    fn debug_output_leaves_out_inline_keys() {
+        let key = "d0RmdmcmVCspeEc3QGZiNWpVLFJhQX1cfHAwJSoj";
+        let sdp = format!(
+            "v=0\r\no=- 9 1 IN IP4 192.0.2.1\r\ns=x\r\nt=0 0\r\n\
+             m=audio 5004 RTP/SAVP 97\r\n\
+             a=Crypto:1 AES_CM_128_HMAC_SHA1_80 inline:{key}|2^20;inline:{key}\r\n\
+             a=fmtp:97 inline:kept\r\n"
+        );
+        let redacted = sdp_without_inline_keys(&sdp);
+        assert!(!redacted.contains(key), "{redacted}");
+        assert!(
+            redacted.contains(
+                "a=Crypto:1 AES_CM_128_HMAC_SHA1_80 inline:<redacted>|2^20;inline:<redacted>\r\n"
+            ),
+            "{redacted}"
+        );
+        assert!(redacted.contains("a=fmtp:97 inline:kept\r\n"), "{redacted}");
+        assert_eq!(
+            sdp_without_inline_keys("a=crypto:1 x inline:"),
+            "a=crypto:1 x inline:<redacted>"
+        );
+        let session = Session {
+            origin: IpAddr::from([192, 0, 2, 1]),
+            id_hash: 1,
+            sdp,
+            streams: Vec::new(),
+            left_out: Vec::new(),
+            last_seen_ns: 0,
+        };
+        for shown in [format!("{session:?}"), format!("{session:#?}")] {
+            assert!(!shown.contains(key), "{shown}");
+            assert!(shown.contains("inline:<redacted>"), "{shown}");
+        }
+    }
 
     const ORIGIN: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 5);
 
