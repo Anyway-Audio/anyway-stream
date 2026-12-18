@@ -12,6 +12,12 @@ under them and stay as written.
 
 ## Unreleased
 
+### Removed
+
+- The `legacy/` pointer crates and their CI checks and scripts. The old
+  `paradiso-*` crate names were retired and removed from crates.io, so
+  nothing re-exports the new crates under them.
+
 ### Renamed
 
 | Old | New |
@@ -72,7 +78,7 @@ enum or struct). Beyond the crate names, they differ from the old crates in:
   `anyway-card-bridge`, `anyway-cli`): the changes listed in this section and
   in the README's "Changes", since 0.1.0-beta.2 of the old crates.
 
-The old crates will get a last release that re-exports the new ones.
+The old crates were retired and removed from crates.io; they get no last release.
 `docs/migrating-to-1.0.md` has a "Renamed" section for callers.
 
 ### Changed (the rename: what other equipment or installed copies can see)

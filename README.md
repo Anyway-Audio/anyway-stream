@@ -3,7 +3,8 @@
 Anyway Stream, with its sound card Anyway Card, was called Paradiso until
 2026-12. The crates, the `anyway` command and the sound card's names changed
 with it; see "Renamed" under "Changes" and
-[docs/migrating-to-1.0.md](docs/migrating-to-1.0.md).
+[docs/migrating-to-1.0.md](docs/migrating-to-1.0.md). The old `paradiso-*`
+crate names were retired and removed from crates.io.
 
 AES67 audio over IP in Rust: an open, full-stack implementation of the
 standard, built to be a library first. Early days; see State below.
