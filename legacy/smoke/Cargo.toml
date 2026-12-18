@@ -1,0 +1,23 @@
+[package]
+name = "legacy-smoke"
+version = "0.0.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+publish = false
+description = "Consumer of the legacy shims by their old names; not published."
+
+# A consumer that names the old crates only (and the new ones, to show
+# the types are the same). Run by `cargo test` in legacy/.
+[dependencies]
+paradiso = { path = "../paradiso", version = "=0.1.0-beta.3", features = ["srtp", "test-hooks"] }
+paradiso-proto = { path = "../paradiso-proto", version = "=0.1.0-beta.3" }
+paradiso-dns = { path = "../paradiso-dns", version = "=0.1.0-beta.2", features = ["std"] }
+paradiso-audio = { path = "../paradiso-audio", version = "=0.1.0-beta.3" }
+paradiso-card-bridge = { path = "../paradiso-card-bridge", version = "=0.1.0-beta.3", features = ["test-support"] }
+paradiso-card-layout = { path = "../paradiso-card-layout", version = "=0.1.0-alpha.5" }
+anyway-stream = { path = "../../crates/anyway-stream", version = "=0.1.0-beta.3" }
+anyway-dns = { path = "../../crates/anyway-dns", version = "=0.1.0-beta.2" }
+anyway-card-bridge = { path = "../../crates/anyway-card-bridge", version = "=0.1.0-beta.3" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+paradiso-card = { path = "../paradiso-card", version = "=0.1.0-alpha.6" }

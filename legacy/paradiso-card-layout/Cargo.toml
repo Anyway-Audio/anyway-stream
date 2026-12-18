@@ -1,0 +1,18 @@
+[package]
+name = "paradiso-card-layout"
+version = "0.1.0-alpha.5"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+description = "DEPRECATED: renamed to anyway-card-layout. Shared-memory layout of the Anyway Card, now `anyway-card-layout`."
+repository = "https://github.com/Anyway-Audio/anyway-stream"
+homepage = "https://anyway.audio"
+readme = "README.md"
+keywords = ["deprecated", "aes67"]
+
+# docs.rs builds on Linux by default; this crate is for macOS.
+[package.metadata.docs.rs]
+default-target = "aarch64-apple-darwin"
+targets = ["aarch64-apple-darwin", "x86_64-apple-darwin"]
+
+[dependencies]
+anyway-card-layout = { path = "../../macos-driver/layout", version = "=0.1.0-alpha.5" }

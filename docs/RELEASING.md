@@ -102,6 +102,63 @@ crates (`anyway-card-layout`, `anyway-card`) are published from a Mac, and
 steps 7 and 8 are best run there too; 0.1.0-alpha.3 published the Mac crates
 from Linux with `--no-verify`.
 
+## Legacy shims
+
+The old names (`paradiso`, `paradiso-proto`, `paradiso-audio`,
+`paradiso-card-bridge`, `paradiso-dns`, `paradiso-card-layout`,
+`paradiso-card`, `paradiso-cli`) get one last release each, from
+[`legacy/`](../legacy/README.md): a shim of the new crate at the same
+version, pinned exactly. They are published **after all the new crates**
+(they need `anyway-*` of the same version on crates.io), by the owner,
+in dependency order, from the commit that holds `legacy/` on `main`. Nothing
+is yanked. The token is never pasted into a log or chat.
+
+1. Every `anyway-*` crate is on crates.io at the version in `legacy/*/Cargo.toml`
+   pins: `git grep -n 'version = "=' -- 'legacy/*/Cargo.toml'`.
+2. `legacy/sync-paradiso-cli.sh --check` and `cargo test --locked
+   --manifest-path legacy/Cargo.toml` pass.
+3. In this order (a shim needs the new crate it points to, not the other
+   shims; the order only keeps the lists alike). One block, which stops at
+   the first failed command (`set -e`): every dry run first, then the
+   publishes, so nothing is published after a failed dry run:
+
+       cd legacy
+       (
+         set -e
+         for c in paradiso-dns paradiso-proto paradiso paradiso-audio \
+                  paradiso-card-bridge paradiso-cli; do
+           cargo publish --dry-run -p "$c"
+         done
+         for c in paradiso-dns paradiso-proto paradiso paradiso-audio \
+                  paradiso-card-bridge paradiso-cli; do
+           cargo publish -p "$c"
+         done
+       )
+
+   `paradiso-cli` last: `cargo install paradiso-cli` pulls the others'
+   new crates, so its `--dry-run` passes only once `anyway-cli`'s
+   dependencies (`anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge`
+   and, on macOS, `anyway-card`) are on crates.io.
+4. The two Mac shims, from a Mac, after `anyway-card-layout` and `anyway-card`
+   are on crates.io (`paradiso-card` needs `anyway-card`, whose dependency
+   `anyway-card-layout` is published first):
+
+       cd legacy
+       (
+         set -e
+         cargo publish --dry-run -p paradiso-card-layout
+         cargo publish --dry-run -p paradiso-card
+         cargo publish -p paradiso-card-layout
+         cargo publish -p paradiso-card
+       )
+
+5. Tag the commit `legacy-v0.1.0-beta.3` (signed, as in "Tags") and check
+   from a clean account: `cargo install paradiso-cli` builds and prints
+   the notice; a scratch project that depends on `paradiso-dns` builds.
+6. Then delete `legacy/` and the "legacy shims" steps of the `fuzz`
+   job in `ci.yml` in one pull request: the new crates move on from the
+   pinned versions and the exact pins would no longer match the tree.
+
 ## The `=` pins
 
 The project's crates require each other at exact versions
