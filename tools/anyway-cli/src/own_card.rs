@@ -138,12 +138,14 @@ mod system {
     /// [`after_run`]'s words.
     pub fn stats_line(stats: &anyway_card_bridge::WinCardStats) -> String {
         let margin = match stats.least_output_margin {
-            Some(frames) => format!("{frames} frames"),
-            None => "no full read".into(),
+            Some(frames) => {
+                format!("output read at least {frames} frames behind the driver's writes")
+            }
+            None => "no output read was filled (nothing played into the card)".into(),
         };
         format!(
             "Card clock: local - counter {} ns at the start, {} ns at the end ({} to {} ns), \
-             {} jumps; output read at least {margin} ahead of the driver's writes.",
+             {} jumps; {margin}.",
             stats.offset_first_ns,
             stats.offset_last_ns,
             stats.offset_least_ns,
@@ -704,11 +706,11 @@ mod tests {
         assert_eq!(
             line,
             "Card clock: local - counter -20012300 ns at the start, -20012250 ns at the end \
-             (-20012400 to -20012200 ns), 0 jumps; output read at least 312 frames ahead of the \
+             (-20012400 to -20012200 ns), 0 jumps; output read at least 312 frames behind the \
              driver's writes."
         );
         let none = super::system::stats_line(&anyway_card_bridge::WinCardStats::default());
-        assert!(none.contains("no full read"), "{none}");
+        assert!(none.contains("no output read was filled"), "{none}");
     }
 
     #[test]

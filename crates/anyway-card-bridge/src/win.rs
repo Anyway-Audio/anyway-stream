@@ -61,12 +61,13 @@ const MOST_CHANNELS: usize = MAX_CHANNELS as usize;
 /// copy thread reads the input ring for the frames its tick has passed,
 /// and the bridge's pass can come late on a busy machine (its thread is in
 /// MMCSS, which is not a deadline); a frame written after the driver read
-/// it is missed. Measured on the bench (two 600 s runs): the least lead
-/// left when the driver read was 113 to 167 frames of these 240, so passes
-/// took up to about 127 frames of it; at the driver's 144 the margin
-/// would have been about 17 frames. Receives are then read at least this
-/// plus 3 ms (a packet and 2 ms) behind their timestamps: 8 ms, under the
-/// command's default link offset of 10 ms.
+/// it is missed. Measured on the bench (`anyway card` status, each second
+/// of two 660 s runs): the least the bridge's input writes stayed ahead of
+/// the card's clock was 90 and 76 frames of these 240, so passes took up
+/// to 164 frames of it; at the driver's 144 input would have been missed.
+/// Receives are then read at least this plus 3 ms (a packet and 2 ms)
+/// behind their timestamps: 8 ms, under the command's default link offset
+/// of 10 ms.
 pub const WIN_INPUT_LEAD: u32 = 240;
 
 /// The least output lag the bridge keeps on the Windows card, in frames
@@ -75,10 +76,12 @@ pub const WIN_INPUT_LEAD: u32 = 240;
 /// thread's tick passes them; a tick late by more than the lag would leave
 /// the bridge reading frames not yet written, which it reads once, as
 /// silence. The driver counts ticks more than 2 ms apart (`late_ticks`:
-/// 389 of 643,384 in a 600 s bench run) but not the worst gap, so this is
-/// a margin, not a measured need: the least margin this side saw at its
-/// reads is in [`win_card_stats`] (`least_output_margin`), for sizing it.
-/// A send is cut this much later than the card played it.
+/// 389 of 643,384 in a 600 s bench run) but not the worst gap; this side
+/// measures it at its reads ([`win_card_stats`], `least_output_margin`):
+/// in a 660 s bench run the least was 90 frames of these 480, so the
+/// driver's writes trailed by up to 390 frames (8.1 ms), and the driver's
+/// 144 would have read silence. A send is cut this much later than the
+/// card played it.
 pub const WIN_OUTPUT_LAG: u32 = 480;
 
 /// How long the driver may take to show that it kept an ATTACH.
