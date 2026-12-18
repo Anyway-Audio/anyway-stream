@@ -516,7 +516,7 @@ fn run_part(args: &[OsString]) -> Result<()> {
             let near = <Cli as clap::CommandFactory>::command()
                 .get_subcommands()
                 .map(|c| c.get_name().to_string())
-                .find(|c| edit_distance(c, &name) <= 2);
+                .find(|c| is_near(c, &name));
             let hint = near
                 .map(|c| format!("; did you mean `{c}`?"))
                 .unwrap_or_default();
@@ -528,6 +528,14 @@ fn run_part(args: &[OsString]) -> Result<()> {
         }
         Err(error) => Err(format!("could not run `{program}`: {error}").into()),
     }
+}
+
+/// Whether `typed` is close enough to the built-in `command` to suggest it:
+/// within 2 edits, or within 1 when the command has 4 letters or fewer (a
+/// short name is within 2 edits of almost any short word).
+fn is_near(command: &str, typed: &str) -> bool {
+    let limit = if command.chars().count() <= 4 { 1 } else { 2 };
+    edit_distance(command, typed) <= limit
 }
 
 /// Levenshtein distance between two short words.
@@ -5741,5 +5749,10 @@ mod tests {
         assert_eq!(edit_distance("recieve", "receive"), 2);
         assert_eq!(edit_distance("route", "route"), 0);
         assert!(edit_distance("route", "receive") > 2);
+        assert!(is_near("receive", "recieve"));
+        // Short names: one edit suggests, two do not.
+        assert!(is_near("ptp", "ptq"));
+        assert!(!is_near("ptp", "abc"));
+        assert!(!is_near("send", "abcd"));
     }
 }

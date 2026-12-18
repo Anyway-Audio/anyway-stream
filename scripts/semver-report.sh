@@ -65,7 +65,8 @@ is_alpha() { case $1 in *-alpha*) return 0 ;; *) return 1 ;; esac; }
 # A crate that depends on renamed siblings still resolves the old sibling
 # names from crates.io, so the types it re-exports have other paths in the
 # baseline: a break reported for that reason is a false one. So while the
-# map is used for a crate, its result is a report and never blocks; the
+# map is used for a crate, its result is a report and never blocks, except
+# anyway-dns, which has no renamed sibling and blocks (see map_blocks); the
 # first release under the new name is checked by hand (a rustdoc JSON
 # comparison, with the old crate name rewritten to the new one). Delete this
 # map, old_baseline and the "via_map" lines after the first release of the

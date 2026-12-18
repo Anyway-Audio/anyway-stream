@@ -437,9 +437,11 @@ their own crates.io token:
    `main` at the release commit: `anyway-dns`, `anyway-stream-proto`,
    `anyway-stream`, `anyway-stream-audio`, `anyway-card-layout`,
    `anyway-card`, `anyway-card-bridge`, `anyway-cli`. Each is
-   `cargo publish -p NAME` (`--manifest-path macos-driver/card/Cargo.toml`
-   for the crates of `macos-driver/`). `cargo publish` waits for each to
-   reach the index. A dependent cannot be dry-run before its dependency is
+   `cargo publish -p NAME` (for `anyway-card-layout` and `anyway-card`, the
+   crates of `macos-driver/`: `cargo publish -p NAME --manifest-path
+   macos-driver/Cargo.toml`). That `cargo publish` waits for each crate to
+   reach the index before it returns is UNVERIFIED (no cargo documentation
+   cited): if a dependent fails to resolve, wait and run it again. A dependent cannot be dry-run before its dependency is
    on crates.io, so those dry runs happen in this sequence.
 5. Then each crate's trusted publisher is added (step 5 above), the token
    is revoked, and later releases go through `publish.yml`.
