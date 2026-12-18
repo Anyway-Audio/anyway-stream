@@ -10,7 +10,10 @@ received stream's own clock, or this machine's). Part of
 - `Bridge` and `Owned` drive any card that implements `CardHost` (its
   owner side) and `line::CardIo` (its real-time side), on every system.
   On macOS the crate has the Anyway Card, `MacCard`
-  (`MacBridge`). On Linux, with the feature `pipewire` (PipeWire 0.3.50
+  (`MacBridge`). On Windows it has the Anyway Card for Windows (the
+  kernel driver of `windows-driver/`, test-signed, alpha), `WinCard`
+  (`WinBridge`): owned through its control device, which needs an
+  elevated process; the card is sized by its driver, not by the host. On Linux, with the feature `pipewire` (PipeWire 0.3.50
   or later and libclang to build), it has a card in PipeWire,
   `pipewire::PwCard`, not yet run on a bench.
 - The real-time thread never allocates, frees, locks or prints.

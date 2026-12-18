@@ -6,7 +6,9 @@
 //! outputs as streams, with the card following the network's clock. The
 //! card is a system's, through [`CardHost`] (its owner side) and
 //! [`line::CardIo`] (its real-time side); on macOS the crate has the
-//! Anyway Card, `MacCard`, driven by `MacBridge`.
+//! Anyway Card, `MacCard`, driven by `MacBridge`, and on Windows the
+//! Anyway Card for Windows (the kernel driver of `windows-driver/`),
+//! `WinCard`, driven by `WinBridge`.
 //!
 //! What a host does, in order:
 //!
@@ -78,9 +80,10 @@
 //!
 //! [`Bridge`] and [`Owned`] are built on every system, for any card that
 //! implements [`CardHost`]; the Mac's card (`MacCard`, and the names
-//! `MacBridge` and `MacOwned`) is macOS only: the documentation built
-//! for macOS has them (plain names here, so that it builds for every
-//! system).
+//! `MacBridge` and `MacOwned`) is macOS only, and the Windows card's
+//! (`WinCard`, `WinIo`, `WinBridge`, `WinOwned`) Windows only: the
+//! documentation built for each system has them (plain names here, so
+//! that it builds for every system).
 //!
 //! The types of the `anyway-stream` library this crate's own types carry are
 //! re-exported here ([`StreamInfo`], [`ClockStatus`], [`Why`]), and so is
@@ -135,6 +138,8 @@ pub mod pipewire;
 mod rt;
 mod rules;
 mod state;
+#[cfg(windows)]
+mod win;
 
 pub use bridge::{Bridge, Owned};
 pub use host::{CardError, CardHost, CardNews, OwnError};
@@ -149,6 +154,8 @@ pub use state::{
     BridgeConfig, BridgeError, BridgeState, BridgeThread, ClockPolicy, ClockState, Event, FeedId,
     FeedSpec, FeedState, SendId, SendSpec, SendState, Waiting,
 };
+#[cfg(windows)]
+pub use win::{WinCard, WinIo, WIN_INPUT_LEAD, WIN_OUTPUT_LAG};
 
 /// The bridge on the Anyway Card for macOS.
 #[cfg(target_os = "macos")]
@@ -156,6 +163,12 @@ pub type MacBridge = Bridge<MacCard>;
 /// The Anyway Card for macOS, owned and not yet bridged.
 #[cfg(target_os = "macos")]
 pub type MacOwned = Owned<MacCard>;
+/// The bridge on the Anyway Card for Windows.
+#[cfg(windows)]
+pub type WinBridge = Bridge<WinCard>;
+/// The Anyway Card for Windows, owned and not yet bridged.
+#[cfg(windows)]
+pub type WinOwned = Owned<WinCard>;
 
 /// The browser that finds streams on the network by name (from
 /// `anyway_stream::browse`), for a feed's description

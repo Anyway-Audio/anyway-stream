@@ -155,9 +155,11 @@ name = "anyway-card-bridge"
 version = "0.1.0-beta.3"
 dependencies = [
  "anyway-card",
+ "anyway-card-layout",
  "anyway-stream",
  "libc",
  "pipewire",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
