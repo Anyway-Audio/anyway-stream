@@ -1462,6 +1462,11 @@ pub struct Follower {
     /// Windows in a row whose scatter asked for a narrower bound.
     narrow_windows: u32,
     far_windows: u32,
+    /// The time residuals of the master followed while locked, one a
+    /// second, for this clock's steadiness ([`Follower::variance_s2`]).
+    residuals: crate::steadiness::Residuals,
+    /// How far the last Sync taken was from the fit, ns.
+    last_offset_ns: Option<i64>,
     /// How far off the fit the measurement was that showed a lock false
     /// (see [`LOCK_TRIAL_NS`]), until [`Follower::take_failed_lock`] reads it.
     failed_lock: Option<i64>,
@@ -1540,6 +1545,8 @@ impl Follower {
             window_offs: Vec::new(),
             narrow_windows: 0,
             far_windows: 0,
+            residuals: Default::default(),
+            last_offset_ns: None,
             failed_lock: None,
             syncs_refused: 0,
             duplicate_syncs: 0,
@@ -2107,6 +2114,8 @@ impl Follower {
         self.agreed_at = None;
         self.ever_agreed = false;
         self.unlocked_samples = 0;
+        self.residuals.clear();
+        self.last_offset_ns = None;
         self.window_fill = 0;
         self.window_far = 0;
         self.window_above = 0;
@@ -2431,6 +2440,28 @@ impl Follower {
         }
         self.fit = Some(self.compute_fit());
         self.judge_agreement(rx_ns);
+        if let Some(fit) = &self.fit {
+            self.last_offset_ns = Some(y.saturating_sub(fit.at(rx_ns)));
+        }
+        if self.locked() {
+            self.residuals.add(rx_ns, y);
+        }
+    }
+
+    /// The PTP variance (IEEE 1588-2019 7.6.3.2, s², at τ = 1 s) of this
+    /// machine's clock against the master followed, measured while locked
+    /// to it: `None` until half a minute of it is measured (see
+    /// [`crate::steadiness`]). Forgotten when the master changes or its
+    /// time moves.
+    pub fn variance_s2(&self) -> Option<f64> {
+        self.residuals.variance_s2()
+    }
+
+    /// How far the last Sync taken from the master was from the time the
+    /// follower gives (the fit), ns: what other PTP software calls the
+    /// offset from master. `None` before a fit.
+    pub fn last_offset_ns(&self) -> Option<i64> {
+        self.last_offset_ns
     }
 
     /// The least-squares line through the samples held, then again

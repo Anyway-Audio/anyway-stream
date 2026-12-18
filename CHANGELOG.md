@@ -12,6 +12,34 @@ under them and stay as written.
 
 ## Unreleased
 
+### Added: PTP, this machine's steadiness
+
+A computer following a better clock (one ahead of it on priority1,
+clockClass or clockAccuracy: a device at 249, a GPS-locked grandmaster)
+now measures how steady its own clock is against it, as IEEE 1588-2019
+7.6.3.2's PTP variance at τ = 1 s over the last two minutes, and once
+half a minute is measured announces it as offsetScaledLogVariance
+(7.6.3.3: scaled log2, rounded up, with the 2^7 hysteresis). Until then,
+and when it has only followed peers, it announces 0xFFFF (not computed)
+as before. It keeps the value for the rest of the run, while serving
+too, so that among computers at priority1 250 the steadier one, as
+measured against the same better clock, leads once that clock goes. A
+measurement against a peer is not announced: it says as much about the
+peer. clockAccuracy stays 0xFE: no timestamps here are taken on the
+network card, so no bound on the error can be justified. Simulated in
+the library's tests, not measured on the bench.
+
+- **`anyway-stream`** (additions only): `steadiness` (the estimator and
+  the representation); `ordinary_clock::Steadiness`, and in `ClockStatus`
+  the fields `quality` (as announced now), `steadiness` and `offset_ns`;
+  `OrdinaryClock::quality`, `OrdinaryClock::set_utc_offset_valid`;
+  `follower::Follower::variance_s2` and `last_offset_ns`;
+  `ptp_service::ClockProperty`, `Timestamping` and
+  `PtpService::clock_property()`, what a Route engine reports as its
+  clock property (role, leader, offset, path delay, jitter, steadiness,
+  timestamping, advertised). `PtpService::advertised()` now gives the
+  variance as announced at the time asked (was: fixed at start).
+
 ### Changed: PTP, the best clock leads
 
 What other equipment sees: by default an Anyway clock now serves whenever

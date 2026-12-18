@@ -429,7 +429,10 @@ impl ClockQuality {
     /// timescale, 13 and 14 the same for an application-specific source
     /// on the ARB timescale: IEEE 1588-2019 7.6.2.5, Table 4),
     /// accuracy unknown (0xFE: no estimate can be made), variance not
-    /// computed (0xFFFF), time source internal oscillator (0xA0). It says
+    /// computed (0xFFFF; a clock configured so announces the variance it
+    /// measures once it has followed a better clock, see
+    /// [`OrdinaryClock::quality`]), time source internal oscillator
+    /// (0xA0). It says
     /// the same after carrying on from a master it followed: such a clock
     /// is not designed to hold that master's quality. Any clock that knows
     /// better, a GPS-locked grandmaster (class 6) above all, outranks it
@@ -1239,6 +1242,34 @@ pub struct ClockStatus {
     /// that, a new one is answered from the shared total alone
     /// (`DELAY_REQ_RATE` and those after it, in this module).
     pub delay_reqs_refused: u64,
+    /// The quality this clock announces now ([`OrdinaryClock::quality`]):
+    /// the offsetScaledLogVariance is measured once the clock has followed
+    /// a better clock for half a minute.
+    pub quality: ClockQuality,
+    /// How steady this machine's clock is, as measured.
+    pub steadiness: Steadiness,
+    /// How far the last Sync taken was from the time followed, ns (the
+    /// offset from master); `None` when not following.
+    pub offset_ns: Option<i64>,
+}
+
+/// How steady this machine's own clock is: its PTP variance at τ = 1 s
+/// (IEEE 1588-2019 7.6.3.2), in s², as [`crate::steadiness`] measures it.
+/// The square root is the typical variation in seconds over a second. More
+/// fields may come.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[non_exhaustive]
+pub struct Steadiness {
+    /// Against the master followed now, whatever it is; `None` until half
+    /// a minute locked to it.
+    pub variance_s2: Option<f64>,
+    /// The last measured against a better clock: what the announced
+    /// offsetScaledLogVariance is from (with 7.6.3.3's hysteresis).
+    /// `None` until one was followed for half a minute; then kept, while
+    /// following a peer and while serving, for the rest of the run.
+    pub kept_s2: Option<f64>,
+    /// The grandmaster `kept_s2` was measured against.
+    pub measured_against: Option<ClockIdentity>,
 }
 
 impl ClockStatus {
@@ -1301,6 +1332,11 @@ pub struct OrdinaryClock {
     /// [`OrdinaryClock::resumed`]), so that a better clock joining never
     /// steps the network's time.
     rejoining: bool,
+    /// This clock's steadiness as last measured against a better clock
+    /// (s², with the grandmaster it was measured against), and the
+    /// offsetScaledLogVariance reported from it ([`crate::steadiness`]).
+    steadiness: Option<(f64, ClockIdentity)>,
+    reported_variance: crate::steadiness::Reported,
     /// The master and grandmaster followed when last looked at.
     seen_master: Option<(PortIdentity, ClockIdentity)>,
     events: VecDeque<Timed>,
@@ -1418,6 +1454,8 @@ impl OrdinaryClock {
             // a sleep. A clock given a lower priority1 (served by
             // preference) brings its own time, as before.
             rejoining: config.master_capable && config.priority1 >= COMPUTER_PRIORITY1,
+            steadiness: None,
+            reported_variance: Default::default(),
             delay_reqs: DelayReqLimit::default(),
             message_source: None,
             seen_master: None,
@@ -1514,11 +1552,50 @@ impl OrdinaryClock {
             priority1: self.config.priority1,
             clock_class: self.config.quality.clock_class,
             clock_accuracy: self.config.quality.clock_accuracy,
-            variance: self.config.quality.offset_scaled_log_variance,
+            variance: self.quality().offset_scaled_log_variance,
             priority2: self.config.priority2,
             grandmaster: self.config.identity.clock,
             steps_removed: 0,
             time_source: self.config.quality.time_source,
+        }
+    }
+
+    /// The quality this clock announces now: the one configured, with,
+    /// when that leaves the variance not computed (0xFFFF), the one
+    /// measured against a better clock it followed (see
+    /// [`crate::steadiness`] and [`ClockStatus::steadiness`]).
+    pub fn quality(&self) -> ClockQuality {
+        let mut quality = self.config.quality;
+        if quality.offset_scaled_log_variance == crate::steadiness::NOT_COMPUTED {
+            quality.offset_scaled_log_variance = self.reported_variance.value();
+        }
+        quality
+    }
+
+    /// While locked to a master better than this clock on everything the
+    /// best master clock algorithm compares before the variance
+    /// (priority1, clockClass, clockAccuracy: a suitable reference, IEEE
+    /// 1588-2019 7.6.3.5), takes the steadiness measured against it as
+    /// this clock's own. Measured against a peer it says as much about
+    /// the peer, so it is not taken; against a worse clock neither. The
+    /// last value taken is kept while following a peer and while serving,
+    /// and is what the Announce states from then on.
+    fn measure_steadiness(&mut self) {
+        if self.role != Role::Follower || !self.follower.locked() {
+            return;
+        }
+        let Some(master) = self.follower.status().announce else {
+            return;
+        };
+        let own = self.own_announce();
+        let better = (master.priority1, master.clock_class, master.clock_accuracy)
+            < (own.priority1, own.clock_class, own.clock_accuracy);
+        if !better {
+            return;
+        }
+        if let Some(variance) = self.follower.variance_s2() {
+            self.steadiness = Some((variance, master.grandmaster));
+            self.reported_variance.update(variance);
         }
     }
 
@@ -1685,6 +1762,7 @@ impl OrdinaryClock {
             self.next_sync = now_ns;
         }
         self.role = role;
+        self.measure_steadiness();
         self.observe(now_ns, before, carried_on);
         if self.held && !was_held {
             self.push(now_ns, PtpEvent::NotServing(NotServing::HeardBetterClock));
@@ -2074,6 +2152,16 @@ impl OrdinaryClock {
                 _ => None,
             },
             delay_reqs_refused: self.delay_reqs.refused,
+            quality: self.quality(),
+            steadiness: Steadiness {
+                variance_s2: self.follower.variance_s2(),
+                kept_s2: self.steadiness.map(|(variance, _)| variance),
+                measured_against: self.steadiness.map(|(_, grandmaster)| grandmaster),
+            },
+            offset_ns: match self.role {
+                Role::Follower => self.follower.last_offset_ns(),
+                _ => None,
+            },
             off_link_discarded: 0,
             arrivals_unchecked: 0,
             not_serving: if self.clash {
@@ -3404,6 +3492,69 @@ mod tests {
             (network.role(0), network.role(1)),
             (Role::Follower, Role::Master)
         );
+    }
+
+    #[test]
+    fn a_computer_measures_its_steadiness_against_a_better_clock_and_keeps_it_when_it_leads() {
+        // A grandmaster at priority1 128, and a computer serving by
+        // quality.
+        let mut network = Network::new(vec![clock(1, true, 128, 1_000), by_quality(2, 5_000)]);
+        network.run(15.0);
+        assert_eq!(network.role(1), Role::Follower);
+        // Not measured yet: not computed.
+        assert_eq!(
+            network.clocks[1].quality().offset_scaled_log_variance,
+            0xffff
+        );
+        assert_eq!(network.clocks[1].status().steadiness.kept_s2, None);
+        network.run(60.0);
+        let status = network.clocks[1].status();
+        let measured = status.quality.offset_scaled_log_variance;
+        assert!(measured < 0x8000, "{measured:#x}");
+        assert_eq!(status.steadiness.measured_against, Some(identity(1).clock));
+        let kept = status.steadiness.kept_s2.unwrap();
+        assert!(kept < 1e-15, "{kept}");
+        assert_eq!(
+            measured,
+            crate::steadiness::offset_scaled_log_variance(kept)
+        );
+        assert!(status.offset_ns.is_some());
+        // The grandmaster goes: the computer leads, and announces the
+        // steadiness it measured.
+        network.running[0] = false;
+        network.run(30.0);
+        assert_eq!(network.role(1), Role::Master);
+        assert_eq!(network.clocks[1].own_announce().variance, measured);
+        assert_eq!(network.clocks[1].status().steadiness.kept_s2, Some(kept));
+        assert_eq!(network.clocks[1].status().offset_ns, None);
+    }
+
+    #[test]
+    fn steadiness_measured_against_a_peer_is_not_announced() {
+        let mut network = Network::new(vec![by_quality(1, 1_000), by_quality(2, 5_000)]);
+        network.running[1] = false;
+        network.run(10.0);
+        network.running[1] = true;
+        network.run(90.0);
+        assert_eq!(network.role(1), Role::Follower);
+        let status = network.clocks[1].status();
+        // Measured, as it is against any master, but no evidence that it
+        // is the steadier of the two: not announced.
+        assert!(status.steadiness.variance_s2.is_some());
+        assert_eq!(status.steadiness.kept_s2, None);
+        assert_eq!(status.quality.offset_scaled_log_variance, 0xffff);
+        assert_eq!(network.role(0), Role::Master);
+    }
+
+    #[test]
+    fn a_variance_configured_is_announced_as_configured() {
+        let mut config = ClockConfig::by_quality(0, identity(2), false);
+        config.quality.offset_scaled_log_variance = 0x4e5d;
+        let computer = OrdinaryClock::new(config, ClockModel::fixed(0, 5_000_000_000_000));
+        let mut network = Network::new(vec![clock(1, true, 128, 1_000), computer]);
+        network.run(80.0);
+        assert!(network.clocks[1].status().steadiness.kept_s2.is_some());
+        assert_eq!(network.clocks[1].own_announce().variance, 0x4e5d);
     }
 
     #[test]

@@ -81,7 +81,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, O
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use anyway_stream_proto::ptp::{self, ClockIdentity, PortIdentity};
+use anyway_stream_proto::ptp::{self, Announce, ClockIdentity, PortIdentity};
 use socket2::SockRef;
 
 use crate::clock::{ClockModel, ClockSource};
@@ -90,7 +90,7 @@ use crate::link::{LinkChange, Membership, Retry};
 use crate::net::{self, local_now_ns, LinkKind};
 pub use crate::ordinary_clock::ClockQuality;
 use crate::ordinary_clock::{
-    ClockConfig, ClockStatus, NotServing, OrdinaryClock, Port, Timed, Transmit,
+    ClockConfig, ClockStatus, NotServing, OrdinaryClock, Port, Role, Steadiness, Timed, Transmit,
 };
 use crate::ring::Snapshot;
 use crate::sleep::{self, SleepCursor, SleepMonitor};
@@ -1021,6 +1021,53 @@ pub struct Advertised {
     pub quality: ClockQuality,
 }
 
+/// How the arrival of a PTP message is timestamped. Departures are
+/// always stamped in software, after the send returns. More kinds may
+/// come.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Timestamping {
+    /// The receiving thread reads the clock as the message is read: the
+    /// stamp carries the thread's wake-up delay.
+    Software,
+    /// The kernel stamps each message as it takes it in from the network
+    /// card (`SO_TIMESTAMPNS` on Linux and macOS): free of the thread's
+    /// delay, not of the network card's and the driver's.
+    Kernel,
+}
+
+/// What a host shows of this machine's PTP clock, and what an Anyway Route
+/// engine reports as its clock property: the role, the clock followed,
+/// how close and how steady, how timed. More fields may come.
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub struct ClockProperty {
+    /// What the clock is doing.
+    pub role: Role,
+    /// This clock's identity.
+    pub identity: ClockIdentity,
+    /// The last Announce of the master followed (its grandmaster's
+    /// identity, priorities, quality and steps removed); `None` when not
+    /// following.
+    pub leader: Option<Announce>,
+    /// The port of the master followed.
+    pub master: Option<PortIdentity>,
+    /// How far the last Sync taken was from the time followed, ns
+    /// ([`ClockStatus::offset_ns`]).
+    pub offset_ns: Option<i64>,
+    /// The one-way network delay to the master, ns.
+    pub path_delay_ns: Option<i64>,
+    /// The scatter of Sync arrivals around the time followed, ns RMS.
+    pub jitter_ns: Option<f64>,
+    /// How steady this machine's clock is, as measured
+    /// ([`crate::ordinary_clock::Steadiness`]).
+    pub steadiness: Steadiness,
+    /// How arrivals are timestamped.
+    pub timestamping: Timestamping,
+    /// What it announces when it serves, as [`PtpService::advertised`].
+    pub advertised: Option<Advertised>,
+}
+
 impl Advertised {
     /// What a clock run as `config` announces, or `None` when it never
     /// serves (follow-only, by its configuration or its profile).
@@ -1923,9 +1970,39 @@ impl PtpService {
     /// quality, as its Announce states them. `None` when it only follows:
     /// asked to ([`Serve::Never`]), under a follow-only profile, or because
     /// its link is not known to be wired ([`ClockStatus::not_serving`]
-    /// says which). Fixed for the run.
+    /// says which). The priorities and the class, accuracy and time source
+    /// are fixed for the run; the offsetScaledLogVariance is 0xFFFF (not
+    /// computed) until measured against a better clock, then as measured
+    /// ([`OrdinaryClock::quality`]).
     pub fn advertised(&self) -> Option<Advertised> {
-        self.advertised
+        let quality = recover(&self.clock.clock).quality();
+        self.advertised.map(|advertised| Advertised {
+            quality,
+            ..advertised
+        })
+    }
+
+    /// What a host shows of this clock, and what an Anyway Route engine
+    /// reports as its clock property ([`ClockProperty`]).
+    pub fn clock_property(&self) -> ClockProperty {
+        let status = self.status();
+        let following = status.role == Role::Follower;
+        ClockProperty {
+            role: status.role,
+            identity: status.identity,
+            leader: status.follower.announce.filter(|_| following),
+            master: status.follower.master.filter(|_| following),
+            offset_ns: status.offset_ns,
+            path_delay_ns: status.follower.path_delay_ns.filter(|_| following),
+            jitter_ns: following.then_some(status.follower.jitter_ns),
+            steadiness: status.steadiness,
+            timestamping: if self.kernel_timestamps {
+                Timestamping::Kernel
+            } else {
+                Timestamping::Software
+            },
+            advertised: self.advertised(),
+        }
     }
 
     /// Why this clock's packets go out without the DSCP marking AES67
@@ -2700,6 +2777,33 @@ mod tests {
             on_link_warning: None,
             advertised: None,
         }
+    }
+
+    #[test]
+    fn the_clock_property_says_how_this_clock_stands_before_any_master() {
+        let plan = Plan::new(
+            &PtpConfig::serve_by_quality(0),
+            LinkKind::Wired,
+            port_identity(5),
+            false,
+        );
+        let advertised = Advertised::of(&plan.clock);
+        let mut service = by_hand(plan);
+        service.advertised = advertised;
+        let property = service.clock_property();
+        assert_eq!(property.role, Role::Listening);
+        assert_eq!(property.identity, port_identity(5).clock);
+        assert!(property.leader.is_none() && property.master.is_none());
+        assert_eq!((property.offset_ns, property.jitter_ns), (None, None));
+        assert_eq!(property.steadiness, Steadiness::default());
+        assert_eq!(property.timestamping, Timestamping::Software);
+        let advertised = property.advertised.unwrap();
+        assert_eq!((advertised.priority1, advertised.priority2), (250, 128));
+        // Not measured: not computed; accuracy unknown (no hardware
+        // timestamps).
+        assert_eq!(advertised.quality, ClockQuality::free_running());
+        service.kernel_timestamps = true;
+        assert_eq!(service.clock_property().timestamping, Timestamping::Kernel);
     }
 
     /// Polls the service's clock every 100 ms for `seconds`, from `*now`.
