@@ -281,6 +281,8 @@ fuzz_target!(|data: &[u8]| {
             && rb != PairReason::PartnerCarriesData
             && ra != PairReason::PartnerCarriesData
             && !(rb == PairReason::NonAudio && ra == PairReason::NonAudioUnverified);
+        // The count before this packet's restarts, for the fallback check.
+        let heard_prev = heard_in_mute;
         if !in_mute || evidence_change || reader.counts().st337_bursts > bursts_before {
             heard_in_mute = 0;
         } else if !stale && !behind {
@@ -314,18 +316,28 @@ fuzz_target!(|data: &[u8]| {
         // While a signal's published state is a data reason throughout, a
         // fallback counted for it must come from release (ii): it had
         // been data-muted for 576 frames heard since its last evidence,
-        // which came no earlier than the packet its mute began in, or its
-        // last confirmed ST 337 match. (Release and a new mute in one
-        // packet leave the published state as it was.)
+        // which came no earlier than the last packet that restarted the
+        // count: the one its mute began in, one with a confirmed ST 337
+        // match, or one whose reason changed by evidence (a hold starting
+        // or ending, a block verifying data). (Release and a new mute in
+        // one packet leave the published state as it was.)
+        //
+        // Checked against the count from before this packet's restarts,
+        // plus this packet: evidence in the fallback's own packet came
+        // after the release (evidence before it would have stood in the
+        // way of 576 quiet frames), so it cannot bound the release. A
+        // confirmed burst that re-mutes after the release would otherwise
+        // zero the count and report a correct release as early.
         if pairs == 1 && reader.counts().fallbacks > fallbacks_before {
             let (b, a) = (&states_before[0], &states_after[0]);
             if data_reason(b) && a == b {
+                let heard = heard_prev + u64::from(frames_in);
                 assert!(
                     // (Up to a packet, 64 frames, of the evidence's own
                     // packet came after it, before the state was seen; a
                     // hold's last frame may be the one before that packet.)
-                    heard_in_mute + 64 >= FALLBACK_FRAMES as u64,
-                    "a fallback while muted for data: {b:?}, {heard_in_mute} frames heard"
+                    heard + 64 >= FALLBACK_FRAMES as u64,
+                    "a fallback while muted for data: {b:?}, {heard} frames heard"
                 );
             }
         }

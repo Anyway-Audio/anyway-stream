@@ -250,8 +250,8 @@ impl Default for Pair {
 /// dropped, the lost time counts); one behind (a duplicate, a reordered or
 /// late packet, a repair) is decoded under the current mute and changes no
 /// state and no counter, except that a preamble in it refreshes an ST 337
-/// hold that already stands (it never starts one). [`Am824Reader::reset`] starts again, muted, for a
-/// sender that restarted.
+/// hold that already stands (it never starts one). [`Am824Reader::reset`]
+/// starts again, muted, for a sender that restarted.
 ///
 /// Each sequence (subframe 1 or 2 of an AES3 signal) follows its own block
 /// starts once it has shown one, and its partner's otherwise, as AES3

@@ -783,6 +783,33 @@ fn release_ii_waits_576_frames_after_an_st337_hold_ends() {
     assert_eq!(rig.counts().fallbacks, 1);
 }
 
+/// A signal muted only by an ST 337 hold, with no block start (so no
+/// channel status): the hold ends, the reason stays "ST 337", and 576
+/// frames later release (ii) and the fallback come in one packet, with a
+/// burst later in it muting again. The packet stays silent and the
+/// published state is unchanged (the shape of the fuzz target's seed
+/// `burst_after_release_in_fallback_packet`).
+#[test]
+fn a_burst_after_release_ii_in_the_fallback_packet() {
+    let mut g = Gen::conforming(2);
+    g.b_on = vec![false; 2];
+    // Pc at frame 2: held to 2 + 4095 = 4097, released at 4673.
+    g.subframe_burst(0, 0, 0x96_f872, 0xa5_4e1f, 2);
+    // Pc at frame 4682, in the packet of frames 4672 to 4735.
+    g.subframe_burst(4_680, 0, 0x96_f872, 0xa5_4e1f, 2);
+    let mut rig = Rig::new(2);
+    let mut frames = rig.play(&g, 0, 4_672, 64, |_| false);
+    let held = rig.pair(0);
+    assert_eq!(held.reason, PairReason::St337);
+    assert_eq!(rig.counts().fallbacks, 0);
+    assert_eq!(rig.counts().st337_bursts, 1);
+    frames.extend(rig.play(&g, 4_672, 4_736, 64, |_| false));
+    assert_eq!(rig.counts().fallbacks, 1);
+    assert_eq!(rig.counts().st337_bursts, 2);
+    assert_eq!(rig.pair(0), held);
+    assert!(frames.iter().flatten().flatten().all(|s| s.to_bits() == 0));
+}
+
 /// PCM labelled audio with V = 1 throughout: good audio blocks do not lift
 /// the validity hold, and the signal never flaps.
 #[test]
