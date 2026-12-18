@@ -1708,6 +1708,29 @@ mod tests {
     use anyway_stream_proto::dns::Record;
     use std::net::TcpListener;
 
+    #[test]
+    fn debug_output_leaves_out_inline_keys() {
+        let key = "d0RmdmcmVCspeEc3QGZiNWpVLFJhQX1cfHAwJSoj";
+        let session = RavennaSession {
+            name: "x".into(),
+            address: Ipv4Addr::new(192, 0, 2, 1),
+            port: 554,
+            sdp: format!(
+                "v=0\r\no=- 9 1 IN IP4 192.0.2.1\r\ns=x\r\nt=0 0\r\n\
+                 m=audio 5004 RTP/SAVP 97\r\n\
+                 a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:{key}\r\n"
+            ),
+            streams: Vec::new(),
+            left_out: Vec::new(),
+        };
+        for shown in [format!("{session:?}"), format!("{session:#?}")] {
+            assert!(!shown.contains(key), "{shown}");
+            assert!(shown.contains("inline:<redacted>"), "{shown}");
+        }
+        let event = RavennaEvent::Added(session);
+        assert!(!format!("{event:#?}").contains(key));
+    }
+
     const DEVICE: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 20);
 
     fn record(name: &Name, ttl: u32, data: RecordData) -> Record {

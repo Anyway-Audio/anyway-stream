@@ -228,6 +228,24 @@ impl fmt::Debug for Attribute {
     }
 }
 
+/// Description text with each `inline:` key and salt of its `a=crypto`
+/// lines replaced by `<redacted>`, as [`without_inline_keys`] does: for
+/// `Debug` output of types that hold a description as text.
+pub(crate) fn text_without_inline_keys(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let crypto = line
+            .get(..9)
+            .is_some_and(|start| start.eq_ignore_ascii_case("a=crypto:"));
+        if crypto {
+            out.push_str(&without_inline_keys(line));
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
 /// `value` of an `a=crypto` line with each `inline:` key and salt (RFC
 /// 4568 6.1, up to its `|` lifetime, `;` or the next blank) replaced by
 /// `<redacted>`.
@@ -2145,16 +2163,27 @@ mod tests {
             ),
         );
         let sdp = Sdp::parse(&text).unwrap();
-        let shown = format!("{sdp:?}");
-        assert!(!shown.contains(key), "{shown}");
+        for shown in [format!("{sdp:?}"), format!("{sdp:#?}")] {
+            assert!(!shown.contains(key), "{shown}");
+            assert!(
+                shown.contains(
+                    "1 AES_CM_128_HMAC_SHA1_80 inline:<redacted>|2^20|1:4;INLINE:<redacted> KDR=1"
+                ),
+                "{shown}"
+            );
+            // Only a=crypto values are changed, and the value itself is kept.
+            assert!(shown.contains("inline:shown"), "{shown}");
+        }
+        let redacted = text_without_inline_keys(&text);
+        assert!(!redacted.contains(key), "{redacted}");
         assert!(
-            shown.contains(
-                "1 AES_CM_128_HMAC_SHA1_80 inline:<redacted>|2^20|1:4;INLINE:<redacted> KDR=1"
-            ),
-            "{shown}"
+            redacted.contains("a=fmtp:97 inline:shown\r\n"),
+            "{redacted}"
         );
-        // Only a=crypto values are changed, and the value itself is kept.
-        assert!(shown.contains("inline:shown"), "{shown}");
+        assert_eq!(
+            redacted.len(),
+            text.len() - 2 * key.len() + 2 * "<redacted>".len()
+        );
         let crypto = sdp.media[0]
             .attributes
             .iter()

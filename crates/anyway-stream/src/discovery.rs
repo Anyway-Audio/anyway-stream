@@ -347,9 +347,10 @@ mod tests {
             left_out: Vec::new(),
             last_seen_ns: 0,
         };
-        let shown = format!("{session:?}");
-        assert!(!shown.contains(key), "{shown}");
-        assert!(shown.contains("inline:<redacted>"), "{shown}");
+        for shown in [format!("{session:?}"), format!("{session:#?}")] {
+            assert!(!shown.contains(key), "{shown}");
+            assert!(shown.contains("inline:<redacted>"), "{shown}");
+        }
     }
 
     const ORIGIN: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 5);
