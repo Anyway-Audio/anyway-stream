@@ -977,13 +977,16 @@ impl ClockConfig {
     ///   device). That is cheaper than forging this clock's identity (two
     ///   packets every 4 s).
     /// - **Joining a network already served by a worse clock** (a computer
-    ///   with a higher identity, a clock of last resort), this clock
-    ///   first follows it, worse or not, until locked and done listening
+    ///   with a higher identity, a clock of last resort), a clock at
+    ///   priority1 250 or more (by quality, or a last resort) first
+    ///   follows it, worse or not, until locked and done listening
     ///   (6 s), then takes the role over carrying the time it followed on:
     ///   the worse clock and everything following it yield to the same
     ///   time, with no step (simulated: the followers keep their
     ///   generation, and the three clocks agree within 0.1 ms). A better
-    ///   clock is followed as ever. Before 0.1.0-beta.4 it served its own
+    ///   clock is followed as ever. A clock serving by preference (a
+    ///   lower priority1, `--grandmaster`) still brings its own time, and
+    ///   the network steps to it. Before 0.1.0-beta.4 it served its own
     ///   time at once and the network stepped.
     /// - **Joining a network whose master announces less often than this
     ///   clock listens (6 s)**, it may serve before it hears that master,
@@ -1291,7 +1294,8 @@ pub struct OrdinaryClock {
     resumes: u64,
     /// Set by a sleep: the next time given is a step, whatever its size.
     step_on_lock: bool,
-    /// Set at the start and by a sleep, for a clock that may serve: it
+    /// Set at the start (for a clock at priority1 [`COMPUTER_PRIORITY1`]
+    /// or more) and by a sleep, for a clock that may serve: it
     /// follows any master it hears, worse ones too, and takes the role
     /// from a worse one only by carrying its time on (see
     /// [`OrdinaryClock::resumed`]), so that a better clock joining never
@@ -1407,10 +1411,13 @@ impl OrdinaryClock {
             generation: 0,
             resumes: 0,
             step_on_lock: false,
-            // Joining: a clock that may serve follows whoever serves,
-            // worse ones too, until locked, and takes the role from a
-            // worse one only by carrying its time on, as after a sleep.
-            rejoining: config.master_capable,
+            // Joining: a computer's clock or a clock of last resort
+            // (priority1 250 or more, no reference of its own) follows
+            // whoever serves, worse ones too, until locked, and takes the
+            // role from a worse one only by carrying its time on, as after
+            // a sleep. A clock given a lower priority1 (served by
+            // preference) brings its own time, as before.
+            rejoining: config.master_capable && config.priority1 >= COMPUTER_PRIORITY1,
             delay_reqs: DelayReqLimit::default(),
             message_source: None,
             seen_master: None,
