@@ -843,7 +843,10 @@ pub fn ask_over_tcp(server: SocketAddrV4, query: &[u8], timeout: Duration) -> io
 }
 
 /// A session found on the network, with its description.
-#[derive(Debug, Clone)]
+///
+/// Its `Debug` output shows the description with the keys of any
+/// `a=crypto` line (RFC 4568 `inline:` key and salt) left out.
+#[derive(Clone)]
 #[non_exhaustive]
 pub struct RavennaSession {
     /// The name the device lists the session under.
@@ -858,6 +861,19 @@ pub struct RavennaSession {
     pub streams: Vec<StreamInfo>,
     /// Its streams over a limit ([`Sdp::left_out`]): not offered, but said.
     pub left_out: Vec<LeftOut>,
+}
+
+impl std::fmt::Debug for RavennaSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RavennaSession")
+            .field("name", &self.name)
+            .field("address", &self.address)
+            .field("port", &self.port)
+            .field("sdp", &crate::discovery::sdp_without_inline_keys(&self.sdp))
+            .field("streams", &self.streams)
+            .field("left_out", &self.left_out)
+            .finish()
+    }
 }
 
 /// A change in the sessions found, once their descriptions are fetched.
