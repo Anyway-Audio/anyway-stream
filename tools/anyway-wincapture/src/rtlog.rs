@@ -204,7 +204,10 @@ impl Logger {
         let deadline = std::time::Instant::now() + wait;
         while !thread.is_finished() {
             if std::time::Instant::now() >= deadline {
-                // Detached: the process may exit with it still blocked.
+                // Detached: the process may exit with it still blocked,
+                // perhaps holding the log file's lock or stdout's: from
+                // now on `line` must not wait for either.
+                LOGGER_STUCK.store(true, Ordering::Release);
                 return Err(format!(
                     "the logger thread did not finish within {:.1} s (output stalled?); lines still queued are lost",
                     wait.as_secs_f64()
@@ -240,6 +243,9 @@ pub fn set_log_file(path: &std::path::Path) -> Result<(), String> {
 /// Writes one line to the log file, or to stdout. Not for real-time
 /// threads (it may block); they queue an event instead.
 pub fn line(args: fmt::Arguments<'_>) {
+    if LOGGER_STUCK.load(Ordering::Acquire) {
+        return line_without_waiting(args);
+    }
     let mut file = LOG_FILE.lock().unwrap_or_else(|e| e.into_inner());
     let written = match file.as_mut() {
         Some(f) => writeln!(f, "{args}"),
@@ -248,6 +254,26 @@ pub fn line(args: fmt::Arguments<'_>) {
     if let Err(e) = written {
         write_failed("output", &e);
     }
+}
+
+/// Set when a logger thread was left behind blocked (see `stop_and_join`).
+static LOGGER_STUCK: AtomicBool = AtomicBool::new(false);
+
+/// `line` once a logger is stuck: the log file only if its lock is free
+/// at once, else stderr (stdout may be what the logger is stuck on).
+fn line_without_waiting(args: fmt::Arguments<'_>) {
+    if let Some(mut file) = match LOG_FILE.try_lock() {
+        Ok(g) => Some(g),
+        Err(std::sync::TryLockError::Poisoned(p)) => Some(p.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    } {
+        if let Some(f) = file.as_mut() {
+            if writeln!(f, "{args}").is_ok() {
+                return;
+            }
+        }
+    }
+    eprintln!("{args}");
 }
 
 static WRITE_FAILED: AtomicBool = AtomicBool::new(false);
@@ -321,6 +347,22 @@ mod tests {
             .expect_err("the logger is stuck in show");
         assert!(e.contains("did not finish within 0.1 s"), "{e}");
         release.store(true, Ordering::Relaxed);
+    }
+
+    /// Once a logger is stuck (holding the log file's lock), `line` goes to
+    /// stderr instead of waiting for the lock.
+    #[test]
+    fn output_after_a_stuck_logger_does_not_wait() {
+        LOGGER_STUCK.store(true, Ordering::Release);
+        let held = LOG_FILE.lock().unwrap_or_else(|e| e.into_inner());
+        let writer = std::thread::spawn(|| line(format_args!("summary line (test)")));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !writer.is_finished() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(writer.is_finished(), "line() waited for the held lock");
+        drop(held);
+        writer.join().unwrap();
     }
 
     #[test]

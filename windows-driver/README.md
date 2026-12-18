@@ -548,15 +548,28 @@ of wrong frames** with what it holds, for example "whole pattern frames
 later)", judged on every frame of the run, with a verdict; and capture
 and render passes longer than 40 ms and 30 ms. The verdict is
 "consistent with a late client" only when every frame of the run is a
-whole pattern frame exactly one buffer later, the run lies in the packet
-of a position jump, the capture pass before that packet was at least one
-buffer long, and the jump plus one buffer equals that pass (within one
-packet and one 10 ms poll): a client away that long finds WASAPI resumed
-one buffer behind the device, and its first frames already hold the
-device's next lap. Anything else is "UNEXPLAINED, possible driver fault"
-(a driver that moved its position by a buffer gives the same data
-signature with no stall before it); if more jumps happened than the
-1,024 kept, a run with no listed jump is "not classified".
+whole pattern frame exactly one buffer later, the run starts in the
+packet of a position jump or less than one buffer after it, the client
+was away for at least one buffer before that packet, and the jump plus
+one buffer equals the time away. "Away" is the larger of the pass's
+wake-to-wake gap and the time since the previous `ReleaseBuffer`, so a
+stall between two packets of one pass counts. Anything else is
+"UNEXPLAINED, possible driver fault" (a driver that moved its position by
+a buffer gives the same data signature with no stall before it); if more
+jumps happened than the 1,024 kept, a run with no listed jump is "not
+classified".
+
+The model and its tolerance are empirical, not from Microsoft's
+documentation: that a client away for G frames finds WASAPI resumed one
+buffer behind the device (a jump of G minus one buffer) rests on one
+bench run (709.17 ms away, a 10,240-frame buffer, a jump of +23,631
+against +23,800 predicted) and fits the 64-channel run roughly. The
+match is allowed one packet plus 10 ms of frames: the time away is
+measured on the client's side, to within one 10 ms poll, and the device
+position WASAPI resumes at is known to within one packet. With large
+packets (in exclusive mode up to half a buffer) the window is wide (about
+5,600 frames at a 10,240-frame buffer), so a driver jump near the
+prediction would pass.
 
 The stage 2 gate (design note, "Gate 2") with these tools. Run in the
 Hyper-V VM with Driver Verifier and HVCI on; the figures are kept outside

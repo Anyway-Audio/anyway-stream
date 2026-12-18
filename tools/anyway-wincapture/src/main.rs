@@ -207,7 +207,7 @@ fn print_report(report: &analysis::Report, args: &Args, rate_hz: f64) -> i32 {
 #[cfg(windows)]
 mod wasapi {
     use super::analysis::{Analyser, Settings};
-    use super::jumps::{self, Jump, Jumps};
+    use super::jumps::{self, Away, Jump, Jumps};
     use super::pattern::{self, Check};
     use super::rate::{Rate, Window};
     use super::rtlog::{self, Logger, Producer};
@@ -289,12 +289,23 @@ mod wasapi {
             clock_qpc: u64,
             clock_position: u64,
         },
-        /// The run is over: flush the CSV (and report a failure).
-        CsvFlush,
+    }
+
+    /// `rate --csv`, owned by the logger thread's `show`. It is flushed when
+    /// the logger thread ends (the closure is dropped there), and a failed
+    /// flush is reported, so a full queue cannot lose the flush.
+    struct Csv(std::io::BufWriter<std::fs::File>);
+
+    impl Drop for Csv {
+        fn drop(&mut self) {
+            if let Err(e) = self.0.flush() {
+                rtlog::write_failed("CSV", &e);
+            }
+        }
     }
 
     /// The logger thread's side: one event, one line.
-    fn show(e: Event, rate: u32, csv: &mut Option<std::io::BufWriter<std::fs::File>>) {
+    fn show(e: Event, rate: u32, csv: &mut Option<Csv>) {
         match e {
             Event::Progress {
                 frames,
@@ -340,26 +351,17 @@ mod wasapi {
                 clock_position,
             } => {
                 if let Some(w) = csv.as_mut() {
-                    if let Err(e) = writeln!(w, "{qpc},{position},{clock_qpc},{clock_position}") {
+                    if let Err(e) = writeln!(w.0, "{qpc},{position},{clock_qpc},{clock_position}") {
                         rtlog::write_failed("CSV", &e);
                     }
                 }
             }
-            Event::CsvFlush => {
-                if let Some(w) = csv.as_mut() {
-                    if let Err(e) = w.flush() {
-                        rtlog::write_failed("CSV", &e);
-                    }
-                }
-            }
+
         }
     }
 
     /// A logger for one real-time thread's events.
-    fn start_logger(
-        rate: u32,
-        mut csv: Option<std::io::BufWriter<std::fs::File>>,
-    ) -> (Producer<Event>, Logger) {
+    fn start_logger(rate: u32, mut csv: Option<Csv>) -> (Producer<Event>, Logger) {
         rtlog::spawn(LOG_EVENTS, move |e| show(e, rate, &mut csv))
     }
 
@@ -700,6 +702,10 @@ mod wasapi {
         let start = Instant::now();
         let duration = Duration::from_secs(seconds);
         let mut last_wake = Instant::now();
+        // Time away before each packet (jumps.rs `Away`), in 100 ns from
+        // `start`: timing reads only.
+        let mut away = Away::default();
+        let now_100ns = || (start.elapsed().as_nanos() / 100) as u64;
         let (mut work, mut slept, mut longest_gap) =
             (Duration::ZERO, Duration::ZERO, Duration::ZERO);
         while start.elapsed() < duration {
@@ -718,9 +724,7 @@ mod wasapi {
             longest_gap = longest_gap.max(gap);
             last_wake = woke;
             slept = woke - asleep;
-            // How long the client was away before this pass's packets
-            // (a jump is checked against it, jumps.rs `Jump::cause`).
-            let pass_gap_100ns = (gap.as_nanos() / 100) as u64;
+            away.wake(now_100ns());
             while capture
                 .GetNextPacketSize()
                 .map_err(err("GetNextPacketSize"))?
@@ -731,6 +735,7 @@ mod wasapi {
                 let mut flags = 0u32;
                 let mut position = 0u64;
                 let mut qpc = 0u64;
+                let away_100ns = away.before_packet(now_100ns());
                 capture
                     .GetBuffer(
                         &mut data,
@@ -741,7 +746,7 @@ mod wasapi {
                     )
                     .map_err(err("GetBuffer"))?;
                 let n = frames as usize;
-                if let Some(jump) = jumps.packet(position, n as u64, flags, qpc, pass_gap_100ns) {
+                if let Some(jump) = jumps.packet(position, n as u64, flags, qpc, away_100ns) {
                     log.push(Event::Jump(jump));
                 }
                 let bytes: &[u8] = if data.is_null() || n == 0 {
@@ -753,6 +758,7 @@ mod wasapi {
                 capture
                     .ReleaseBuffer(frames)
                     .map_err(err("ReleaseBuffer"))?;
+                away.released(now_100ns());
             }
             work = woke.elapsed();
         }
@@ -1087,9 +1093,9 @@ mod wasapi {
     unsafe fn rate(args: &Args, client: &IAudioClient, format: &Format) -> Result<i32, String> {
         let mut rate = Rate::new(args.window);
         let csv = match &args.csv {
-            Some(p) => Some(std::io::BufWriter::new(
+            Some(p) => Some(Csv(std::io::BufWriter::new(
                 std::fs::File::create(p).map_err(|e| format!("{}: {e}", p.display()))?,
-            )),
+            ))),
             None => None,
         };
         let want_csv = csv.is_some();
@@ -1150,7 +1156,6 @@ mod wasapi {
                 shown = rate.windows.len();
             },
         );
-        log.push(Event::CsvFlush);
         finish(logger, "capture");
         let stats = stats?;
         rate.finish();

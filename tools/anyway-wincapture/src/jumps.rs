@@ -32,12 +32,13 @@ pub struct Jump {
     /// Frames in the packet.
     pub frames: u64,
     pub flags: u32,
-    /// The capture pass gap (wake to wake, 100 ns) of the pass that read
-    /// this packet: how long the client was away before it.
-    pub pass_gap_100ns: u64,
+    /// How long the client was away before this packet (100 ns): the
+    /// larger of its pass's wake-to-wake gap and the time since the
+    /// previous ReleaseBuffer ([`Away`]), so a stall inside a pass counts.
+    pub away_100ns: u64,
 }
 
-/// What a jump, checked against the capture pass gap before it, is
+/// What a jump, checked against the time the client was away before it, is
 /// consistent with.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Cause {
@@ -65,12 +66,12 @@ impl Jump {
     /// wake, so the match is allowed one packet plus one 10 ms poll.
     pub fn cause(&self, buffer: u64, rate: u32) -> Cause {
         let rate = u64::from(rate.max(1));
-        let gap_frames = self.pass_gap_100ns * rate / 10_000_000;
-        let gap_ms = self.pass_gap_100ns as f64 / 1e4;
+        let gap_frames = self.away_100ns * rate / 10_000_000;
+        let gap_ms = self.away_100ns as f64 / 1e4;
         let buffer_ms = buffer as f64 * 1e3 / rate as f64;
         if gap_frames < buffer {
             return Cause::Unexplained(format!(
-                "no capture stall preceded it: the pass before it was {gap_ms:.2} ms, less than the {buffer_ms:.1} ms buffer"
+                "no capture stall preceded it: the client was away {gap_ms:.2} ms before it, less than the {buffer_ms:.1} ms buffer"
             ));
         }
         let predicted = (gap_frames - buffer) as i64;
@@ -80,7 +81,7 @@ impl Jump {
             Cause::LateClient { gap_ms }
         } else {
             Cause::Unexplained(format!(
-                "the {gap_ms:.2} ms capture pass gap before it predicts a jump of {predicted:+} frames (gap minus one {buffer}-frame buffer, within {tolerance}), not {d:+}"
+                "{gap_ms:.2} ms away before it predicts a jump of {predicted:+} frames (gap minus one {buffer}-frame buffer, within {tolerance}), not {d:+}"
             ))
         }
     }
@@ -89,7 +90,7 @@ impl Jump {
     pub fn line(&self, rate: u32) -> String {
         let d = self.delta();
         format!(
-            "capture position jump #{} at qpc100ns {}: position {}, expected {} ({d:+} frames, {:+.2} ms), packet {} frames, flags {:#x}, after a {:.2} ms capture pass, DATA_DISCONTINUITY {}",
+            "capture position jump #{} at qpc100ns {}: position {}, expected {} ({d:+} frames, {:+.2} ms), packet {} frames, flags {:#x}, after {:.2} ms away, DATA_DISCONTINUITY {}",
             self.number,
             self.qpc,
             self.position,
@@ -97,13 +98,44 @@ impl Jump {
             d as f64 * 1e3 / f64::from(rate.max(1)),
             self.frames,
             self.flags,
-            self.pass_gap_100ns as f64 / 1e4,
+            self.away_100ns as f64 / 1e4,
             if self.discontinuity_flag() {
                 "set"
             } else {
                 "not set"
             }
         )
+    }
+}
+
+/// How long the capture client was away before each packet, in 100 ns:
+/// the larger of the wake-to-wake gap of the pass and the time since the
+/// previous ReleaseBuffer. The wake gap alone misses a stall between two
+/// GetBuffer calls of one pass (the next packet is then read in the same
+/// pass, after a short wake gap).
+#[derive(Debug, Default)]
+pub struct Away {
+    last_wake: Option<u64>,
+    last_release: Option<u64>,
+    wake_gap: u64,
+}
+
+impl Away {
+    /// The thread woke for a pass at `now`.
+    pub fn wake(&mut self, now: u64) {
+        self.wake_gap = self.last_wake.map_or(0, |w| now.saturating_sub(w));
+        self.last_wake = Some(now);
+    }
+
+    /// Time away before a packet read at `now`.
+    pub fn before_packet(&self, now: u64) -> u64 {
+        let since_release = self.last_release.map_or(0, |r| now.saturating_sub(r));
+        self.wake_gap.max(since_release)
+    }
+
+    /// A packet was released at `now`.
+    pub fn released(&mut self, now: u64) {
+        self.last_release = Some(now);
     }
 }
 
@@ -137,15 +169,16 @@ impl Default for Jumps {
 }
 
 impl Jumps {
-    /// One packet, read in a pass that began `pass_gap_100ns` after the
-    /// one before; the jump, if its position is not where the last ended.
+    /// One packet, read `away_100ns` after the client last attended to
+    /// the stream ([`Away`]); the jump, if its position is not where the
+    /// last ended.
     pub fn packet(
         &mut self,
         position: u64,
         frames: u64,
         flags: u32,
         qpc: u64,
-        pass_gap_100ns: u64,
+        away_100ns: u64,
     ) -> Option<Jump> {
         self.packets += 1;
         if self.first_packet_flags.is_none() {
@@ -165,7 +198,7 @@ impl Jumps {
             expected,
             frames,
             flags,
-            pass_gap_100ns,
+            away_100ns,
         };
         if jump.discontinuity_flag() {
             self.flagged += 1;
@@ -176,12 +209,15 @@ impl Jumps {
         Some(jump)
     }
 
-    /// The jump whose packet `[position, position + frames)` holds
-    /// `position` (a wrong run can start a few frames into it).
-    pub fn containing(&self, position: u64) -> Option<&Jump> {
-        self.list
-            .iter()
-            .find(|j| (j.position..j.position + j.frames.max(1)).contains(&position))
+    /// The jump a wrong run at `position` belongs to: the latest jump at
+    /// or before it whose packet holds it, or that is less than one
+    /// `buffer` before it (the first frames after a jump can still match,
+    /// so the wrong ones can begin in a later packet). The flag says
+    /// whether it is in the jump's own packet.
+    pub fn paired(&self, position: u64, buffer: u64) -> Option<(&Jump, bool)> {
+        let j = self.list.iter().rev().find(|j| j.position <= position)?;
+        let inside = position < j.position + j.frames.max(1);
+        (inside || position < j.position + buffer).then_some((j, inside))
     }
 
     /// More jumps happened than were kept.
@@ -198,7 +234,7 @@ impl Jumps {
 /// the jump list overflowed).
 pub fn verdict(run: &WrongRun, jumps: &Jumps, buffer: u64, rate: u32) -> String {
     let unexplained = |why: String| format!("UNEXPLAINED, possible driver fault: {why}");
-    let Some(jump) = jumps.containing(run.start) else {
+    let Some((jump, inside)) = jumps.paired(run.start, buffer) else {
         if jumps.full() {
             return format!(
                 "not classified: jump list full ({} kept of {}), the jump before this run may not be listed",
@@ -206,20 +242,30 @@ pub fn verdict(run: &WrongRun, jumps: &Jumps, buffer: u64, rate: u32) -> String 
                 jumps.count
             );
         }
-        return unexplained("not in the packet of a capture position jump".into());
+        return unexplained(format!(
+            "not within one buffer ({buffer} frames) after a capture position jump"
+        ));
+    };
+    let after = if inside {
+        String::new()
+    } else {
+        format!(
+            " (the run starts {} frames after the jump packet)",
+            run.start - (jump.position + jump.frames)
+        )
     };
     if run.whole_offset() != Some(buffer as i64) {
         return unexplained(format!(
-            "at jump #{}, but not every frame is a whole pattern frame exactly one buffer ({buffer} frames) later",
+            "after jump #{}{after}, but not every frame is a whole pattern frame exactly one buffer ({buffer} frames) later",
             jump.number
         ));
     }
     match jump.cause(buffer, rate) {
         Cause::LateClient { gap_ms } => format!(
-            "consistent with a late client: jump #{} followed a {gap_ms:.2} ms capture pass gap, and jump + one buffer matches it",
+            "consistent with a late client: jump #{} followed {gap_ms:.2} ms away{after}, and jump + one buffer matches it",
             jump.number
         ),
-        Cause::Unexplained(why) => unexplained(format!("jump #{}: {why}", jump.number)),
+        Cause::Unexplained(why) => unexplained(format!("jump #{}{after}: {why}", jump.number)),
     }
 }
 
@@ -248,7 +294,7 @@ mod tests {
         assert!(!jump.discontinuity_flag());
         assert_eq!(
             jump.line(48_000),
-            "capture position jump #1 at qpc100ns 27173988323: position 983151, expected 959520 (+23631 frames, +492.31 ms), packet 480 frames, flags 0x0, after a 709.17 ms capture pass, DATA_DISCONTINUITY not set"
+            "capture position jump #1 at qpc100ns 27173988323: position 983151, expected 959520 (+23631 frames, +492.31 ms), packet 480 frames, flags 0x0, after 709.17 ms away, DATA_DISCONTINUITY not set"
         );
         // The first packet's flag is shown apart, not counted.
         assert_eq!(j.first_packet_flags, Some(FLAG_DATA_DISCONTINUITY));
@@ -258,11 +304,16 @@ mod tests {
             .unwrap();
         assert!(again
             .line(48_000)
-            .ends_with("flags 0x1, after a 10.00 ms capture pass, DATA_DISCONTINUITY set"));
+            .ends_with("flags 0x1, after 10.00 ms away, DATA_DISCONTINUITY set"));
         assert_eq!((j.count, j.flagged, j.discontinuity_packets), (2, 1, 1));
-        assert_eq!(j.containing(983_151).map(|x| x.number), Some(1));
-        assert_eq!(j.containing(983_630).map(|x| x.number), Some(1));
-        assert!(j.containing(983_631).is_none());
+        let pair = |p: u64| j.paired(p, 10_240).map(|(x, inside)| (x.number, inside));
+        assert_eq!(pair(983_151), Some((1, true)));
+        assert_eq!(pair(983_630), Some((1, true)));
+        assert_eq!(pair(983_631), Some((1, false)));
+        assert_eq!(pair(989_999), Some((1, false)));
+        assert_eq!(pair(990_100), Some((2, true)));
+        assert_eq!(pair(990_000 + 10_240), None);
+        assert_eq!(pair(983_150), None);
     }
 
     #[test]
@@ -317,7 +368,45 @@ mod tests {
         let (run, j) = lapped(7_091_700, 0);
         let v = verdict(&run, &j, 10_240, 48_000);
         assert!(
-            v.starts_with("consistent with a late client: jump #1 followed a 709.17 ms"),
+            v.starts_with("consistent with a late client: jump #1 followed 709.17 ms away"),
+            "{v}"
+        );
+    }
+
+    /// A stall between two GetBuffer calls of one pass: the wake gap is
+    /// 10 ms, but 709 ms passed since the previous ReleaseBuffer.
+    #[test]
+    fn a_stall_inside_a_pass_counts_as_time_away() {
+        let mut a = Away::default();
+        a.wake(0);
+        a.wake(100_000); // 10 ms later
+        assert_eq!(a.before_packet(100_100), 100_000);
+        a.released(100_500);
+        // The packet closure stalls; the next packet of the same pass.
+        let away = a.before_packet(100_500 + 7_091_700);
+        assert_eq!(away, 7_091_700);
+        a.released(7_192_300);
+        // The next pass, after a normal sleep: back to the wake gap.
+        a.wake(7_292_300);
+        assert_eq!(a.before_packet(7_292_400), 7_192_300);
+        // With that time away, the bench jump is a late client.
+        let mut j = Jumps::default();
+        j.packet(959_040, 480, 0, 1, 100_000);
+        let jump = j.packet(983_151, 480, 0, 2, away).unwrap();
+        assert_eq!(
+            jump.cause(10_240, 48_000),
+            Cause::LateClient { gap_ms: 709.17 }
+        );
+    }
+
+    /// The jump packet's first 600 frames happened to match: the wrong
+    /// run starts in the next packet and is still paired with the jump.
+    #[test]
+    fn a_run_starting_after_the_jump_packet_is_paired_within_a_buffer() {
+        let (run, j) = lapped(7_091_700, 600);
+        let v = verdict(&run, &j, 10_240, 48_000);
+        assert!(
+            v.starts_with("consistent with a late client: jump #1 followed 709.17 ms away (the run starts 120 frames after the jump packet)"),
             "{v}"
         );
     }
@@ -335,7 +424,7 @@ mod tests {
     fn the_same_signature_without_a_stall_is_unexplained() {
         let (run, j) = lapped(100_000, 0);
         let v = verdict(&run, &j, 10_240, 48_000);
-        assert!(v.starts_with("UNEXPLAINED, possible driver fault: jump #1: no capture stall preceded it: the pass before it was 10.00 ms"), "{v}");
+        assert!(v.starts_with("UNEXPLAINED, possible driver fault: jump #1: no capture stall preceded it: the client was away 10.00 ms before it"), "{v}");
     }
 
     /// A stall, but one that does not account for the jump's size.
@@ -355,7 +444,7 @@ mod tests {
         let empty = Jumps::default();
         assert_eq!(
             verdict(&run, &empty, 10_240, 48_000),
-            "UNEXPLAINED, possible driver fault: not in the packet of a capture position jump"
+            "UNEXPLAINED, possible driver fault: not within one buffer (10240 frames) after a capture position jump"
         );
         let mut full = Jumps::default();
         let mut p = 0;
