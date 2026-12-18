@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/*", "tools/*"]
 # The Mac sound card's crates are a workspace of their own; anyway-cli
 # depends on two of them on macOS only.
-exclude = ["macos-driver"]
+exclude = ["macos-driver", "legacy"]
 
 [workspace.package]
 edition = "2021"

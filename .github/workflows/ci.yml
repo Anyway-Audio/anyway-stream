@@ -293,6 +293,15 @@ jobs:
           cargo clippy -p anyway-card-bridge --all-targets --features test-hooks -- -D warnings
       - name: Build
         run: cargo build -p anyway-stream-proto -p anyway-dns -p anyway-stream -p anyway-stream-audio -p anyway-card-bridge -p anyway-cli -p anyway-bench
+      # legacy/ holds the last releases of the old paradiso-* names (a
+      # workspace of its own, see legacy/README.md). Here, in a job that is
+      # not required, so that a later version bump of a new crate (which
+      # breaks the shims' exact pins) is noticed without blocking a merge:
+      # then delete legacy/.
+      - name: The legacy shims, the copy of anyway-cli is current
+        run: legacy/sync-paradiso-cli.sh --check
+      - name: The legacy shims, build and tests
+        run: cargo test --locked --manifest-path legacy/Cargo.toml
       - name: anyway-dns builds without the standard library
         run: cargo build -p anyway-dns
       # Each test step runs even after another failed (the job still
