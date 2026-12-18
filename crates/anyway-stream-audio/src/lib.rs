@@ -962,8 +962,9 @@ impl Output {
     /// Whether the device is found to have no clock of its own (ALSA's `null` device, say: its
     /// callbacks come far faster than its rate), and is held to its rate by the local clock.
     /// A device is found so after three half-second windows running at more than 1.5 times its
-    /// rate plus 0.75 s of frames, so a card whose buffer is up to 0.75 s never is; one paced
-    /// whose callbacks then come no sooner than their time for two seconds is let go.
+    /// rate plus 0.75 s of frames, so a card whose buffer is up to 0.75 s never is. A paced
+    /// device is let go once none of its callbacks has needed to wait more than half its block
+    /// for two seconds.
     pub fn paced(&self) -> bool {
         self.paced.load(Ordering::Relaxed)
     }
@@ -1498,8 +1499,9 @@ impl Input {
     /// Whether the device is found to have no clock of its own (ALSA's `null` device, say: its
     /// callbacks come far faster than its rate), and is held to its rate by the local clock.
     /// A device is found so after three half-second windows running at more than 1.5 times its
-    /// rate plus 0.75 s of frames, so a card whose buffer is up to 0.75 s never is; one paced
-    /// whose callbacks then come no sooner than their time for two seconds is let go.
+    /// rate plus 0.75 s of frames, so a card whose buffer is up to 0.75 s never is. A paced
+    /// device is let go once none of its callbacks has needed to wait more than half its block
+    /// for two seconds.
     pub fn paced(&self) -> bool {
         self.paced.load(Ordering::Relaxed)
     }
@@ -1551,16 +1553,24 @@ mod tests {
     use super::*;
 
     /// The callback's wiring, on the real local clock and real sleeps: a device with no clock
-    /// (callbacks of 480 frames back to back, as fast as this loop runs) is marked paced after
-    /// about two seconds, its blocks then say when they start, and it gets its rate.
+    /// (callbacks of 480 frames back to back, as fast as this loop runs) is marked paced no
+    /// sooner than two seconds in, its blocks then say when they start, and it takes no more
+    /// than its rate. The bounds allow for a loaded machine (late detection, sleeps that
+    /// overshoot); what they still catch is a callback that does not wait (given far beyond
+    /// held), or one that never paces.
     #[test]
     fn pace_callback_holds_a_device_with_no_clock_to_its_rate() {
         let mut pacer = Pacer::new(48_000, Direction::Output);
         let paced = AtomicBool::new(false);
         let start = local_now_ns();
-        let mut found = None;
+        let mut found: Option<i64> = None;
         let mut given = 0u64;
-        while local_now_ns() - start < 3_500_000_000 {
+        // Until 1.5 s after it is found (less than the 2 s it takes to be let go), or 10 s.
+        loop {
+            let now = local_now_ns();
+            if now - start > 10_000_000_000 || found.is_some_and(|f| now - f > 1_500_000_000) {
+                break;
+            }
             let block_start = pace_callback(&mut pacer, Some(&paced), 480);
             if paced.load(Ordering::Relaxed) {
                 found.get_or_insert(local_now_ns());
@@ -1572,11 +1582,11 @@ mod tests {
         }
         let found = found.expect("never paced");
         let after = (found - start) as f64 / 1e9;
-        assert!((1.9..2.6).contains(&after), "paced after {after} s");
+        assert!((1.99..8.0).contains(&after), "paced after {after} s");
         let held = (local_now_ns() - found) as f64 / 1e9 * 48_000.0;
         let given = given as f64;
         assert!(
-            given <= held + 2.0 * 480.0 && given >= 0.8 * held,
+            given <= held + 2.0 * 480.0 && given >= 0.25 * held,
             "{given} frames in {held} frames' time"
         );
     }

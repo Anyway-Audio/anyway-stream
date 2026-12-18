@@ -53,6 +53,11 @@ pub const FAST_WINDOWS: u8 = 3;
 /// has a clock after all (its callbacks come when its converter needs them), and is let go.
 pub const UNPACED_AFTER_NS: i64 = 2_000_000_000;
 
+/// A paced device is retimed from now only when behind its time by more than this and more
+/// than its block: less is caught up, so that a scheduler's jitter on small blocks loses no
+/// time (each retime loses the lateness, and frequent ones would run the device slow).
+pub const RETIME_NS: i64 = 20_000_000;
+
 /// The longest one callback is made to wait. A block longer than this (a device asking for
 /// seconds at once) is waited for over the callbacks after it: each of them waits this long,
 /// one block per this time, until the device is back to its time.
@@ -140,9 +145,11 @@ impl Pacer {
             let (from_ns, from_frames) = paced.from;
             let due = from_ns + self.frames_ns(counted.saturating_sub(from_frames));
             let mut wait = due - now_ns;
-            if -wait > block_ns {
-                // More than a block behind (the machine was busy, or slept): timed from now on,
-                // with no burst of callbacks to catch up. Being late is no sign of a clock.
+            if -wait > block_ns.max(RETIME_NS) {
+                // More than a block behind, and more than RETIME_NS (the machine was busy, or
+                // slept): timed from now on, with no burst of callbacks to catch up. Less is
+                // caught up, so that ordinary jitter loses no time. Being late is no sign of a
+                // clock.
                 paced.from = (now_ns, counted);
                 paced.unneeded_since = now_ns;
                 wait = 0;
@@ -512,6 +519,32 @@ mod tests {
         assert_eq!(dev.callback(BLOCK, 10_000), 0);
         let wait = dev.callback(BLOCK, 10_000);
         assert!((9_000_000..=10_100_000).contains(&wait), "{wait}");
+    }
+
+    #[test]
+    fn a_paced_device_of_small_blocks_is_not_retimed_by_jitter() {
+        // 64-frame blocks (1.3 ms), paced; every tenth callback comes 3 ms late, more than a
+        // block but less than RETIME_NS. It catches up: no time is lost, and every second
+        // still takes the rate.
+        let mut dev = Device::new(Direction::Output);
+        dev.fast(7.0, 3.0);
+        assert!(dev.pacer.paced());
+        for second in 0..10 {
+            let frames = dev.frames;
+            let end = dev.now + 1_000_000_000;
+            let mut n = 0u64;
+            while dev.now < end {
+                n += 1;
+                let late = if n.is_multiple_of(10) { 3_000_000 } else { 0 };
+                dev.callback(64, 10_000 + late);
+            }
+            let took = dev.frames - frames;
+            assert!(
+                (48_000 - 2 * 64..=48_000 + 2 * 64).contains(&took),
+                "second {second}: {took} frames"
+            );
+        }
+        assert!(dev.pacer.paced());
     }
 
     #[test]

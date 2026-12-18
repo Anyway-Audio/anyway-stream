@@ -31,7 +31,8 @@ under them and stay as written.
   frames (one buffer of slack), and three fast windows running mean the
   device has no clock: from then on each of its callbacks waits until the
   local clock reaches its block's time (at most 100 ms a wait), a device more
-  than a block behind is retimed from now with no burst, and a paced capture
+  than a block and 20 ms behind is retimed from now with no burst (less is
+  caught up, so jitter on small blocks loses no time), and a paced capture
   block is stamped with its first frame's time (cpal's stamp for `null` was
   one block late, 10.7 to 11.4 ms measured). It is found in about two
   seconds, and resyncs only then. A device that runs under three times its
