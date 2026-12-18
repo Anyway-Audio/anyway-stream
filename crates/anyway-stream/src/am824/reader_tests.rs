@@ -714,7 +714,8 @@ fn an_unconfirmed_st337_match_does_not_restart_release_ii() {
     assert_ne!(flagged, muted);
     assert_eq!(rig.counts().fallbacks, 0);
     // Frames 1122 to 1170: heard 583 at frame 1129 releases (ii) and falls
-    // back (343 frames heard since the flag); block 6 starts at 1152 and its
+    // back (377 frames heard after the match's Pc at heard 206, 343 after
+    // the packet that published the flag); block 6 starts at 1152 and its
     // byte 0 mutes again at 1159.
     let last = rig.packet(&g, 6 * B - 30, 48);
     assert_eq!(rig.counts().fallbacks, 1);
@@ -722,6 +723,64 @@ fn an_unconfirmed_st337_match_does_not_restart_release_ii() {
     // Fails closed: not one sample of the stream was heard.
     out.extend(last.chunks(2).map(<[f32]>::to_vec));
     assert!(out.iter().flatten().all(|s| s.to_bits() == 0));
+}
+
+/// Byte 0 says "not PCM" in blocks 0 and 1 (complete at frames 7 and
+/// 199); from frame 384, PCM whose CRCC fails, so no block is good and
+/// release (i) cannot come. Returns each frame heard, to `to`.
+fn stale_data_then_bad_pcm(rig: &mut Rig, g: &mut Gen, to: i64) -> Vec<Option<Vec<f32>>> {
+    g.status = vec![bad_crc(data_status()); 2];
+    let mut frames = rig.play(g, 0, 2 * B, 8, |_| false);
+    assert_eq!(rig.pair(0).reason, PairReason::NonAudioUnverified);
+    g.status = vec![bad_crc(pcm_status()); 2];
+    frames.extend(rig.play(g, 2 * B, to, 8, |_| false));
+    frames
+}
+
+/// Release (ii) counts its 576 frames from the last frame a hold stood, not
+/// only from the last "not PCM" byte 0: under stale byte-0 evidence, a
+/// validity hold that ends long after frame 199 + 576 keeps the signal
+/// muted until 576 frames after its last frame, and it plays (a fallback)
+/// then.
+#[test]
+fn release_ii_waits_576_frames_after_a_validity_hold_ends() {
+    // V = 1 on frames 384 to 1343: the hold stands from frame 575 (192 in
+    // a run) to 1534; frame 1535 ends the run of 192 V = 0 that clears it.
+    let mut g = Gen::conforming(2);
+    g.v = |f, _| (2 * B..7 * B).contains(&f);
+    let mut rig = Rig::new(2);
+    let mut frames = stale_data_then_bad_pcm(&mut rig, &mut g, 1_400);
+    assert_eq!(rig.pair(0).reason, PairReason::NonAudioValidity);
+    frames.extend(rig.play(&g, 1_400, 2_400, 8, |_| false));
+    let due = 1_534 + FALLBACK_FRAMES as usize;
+    let first = audible_from(&frames, &g, 0, 0).unwrap();
+    // Released at frame `due`, heard from the next packet.
+    assert!((due + 1..=due + 8).contains(&first), "{first}, due {due}");
+    assert_eq!(
+        rig.pair(0).reason,
+        PairReason::Fallback(FallbackReason::CrcFailing)
+    );
+    assert_eq!(rig.counts().fallbacks, 1);
+}
+
+/// The same for an ST 337 hold: 576 frames after its last frame.
+#[test]
+fn release_ii_waits_576_frames_after_an_st337_hold_ends() {
+    // A 24-bit burst whose Pc is frame 1002: the hold stands to frame
+    // 1002 + 4095.
+    let mut g = Gen::conforming(2);
+    g.subframe_burst(1_000, 0, 0x96_f872, 0xa5_4e1f, 2);
+    let mut rig = Rig::new(2);
+    let frames = stale_data_then_bad_pcm(&mut rig, &mut g, 6_400);
+    assert_eq!(rig.counts().st337_bursts, 1);
+    let due = 1_002 + ST337_HOLD_FRAMES as usize - 1 + FALLBACK_FRAMES as usize;
+    let first = audible_from(&frames, &g, 0, 0).unwrap();
+    assert!((due + 1..=due + 8).contains(&first), "{first}, due {due}");
+    assert_eq!(
+        rig.pair(0).reason,
+        PairReason::Fallback(FallbackReason::CrcFailing)
+    );
+    assert_eq!(rig.counts().fallbacks, 1);
 }
 
 /// PCM labelled audio with V = 1 throughout: good audio blocks do not lift

@@ -15,8 +15,8 @@
 //! muted before or after a packet, and every sample of a stale packet, is
 //! exactly +0.0; a packet behind or stale changes no state and counts no
 //! fallback; and a fallback while a signal stays muted for data comes
-//! only after 576 frames heard since that mute began or a confirmed ST
-//! 337 match (release (ii)).
+//! only after 576 frames heard since that mute began, a confirmed ST 337
+//! match, or a hold starting or ending (release (ii)).
 
 #![no_main]
 
@@ -267,13 +267,21 @@ fuzz_target!(|data: &[u8]| {
         assert!(reader.counts().muted_pairs <= pairs as u64);
         // Fails closed.
         let states_after: Vec<PairState> = (0..pairs).map(|k| status.pair(k)).collect();
-        // Frames heard since signal 0's data mute began, or a confirmed ST
-        // 337 match (new evidence) came. Not since any change of its state:
-        // a change need not be evidence (an unconfirmed match's flag, or
-        // a partner's good audio block making the reason the partner's),
+        // Frames heard since signal 0's data mute began, a confirmed ST 337
+        // match came, or its data reason changed in a way that only
+        // evidence makes: a hold starting or ending (its last frame at
+        // most one before this packet), or a block verifying data. Not
+        // since any change of its state: a change need not be evidence (an
+        // unconfirmed match's flag; a partner's good audio block making the
+        // reason the partner's, or turning "non-audio" to "unverified"),
         // and release (ii) counts from evidence only.
+        let (rb, ra) = (states_before[0].reason, states_after[0].reason);
         let in_mute = data_reason(&states_before[0]) && data_reason(&states_after[0]);
-        if !in_mute || reader.counts().st337_bursts > bursts_before {
+        let evidence_change = rb != ra
+            && rb != PairReason::PartnerCarriesData
+            && ra != PairReason::PartnerCarriesData
+            && !(rb == PairReason::NonAudio && ra == PairReason::NonAudioUnverified);
+        if !in_mute || evidence_change || reader.counts().st337_bursts > bursts_before {
             heard_in_mute = 0;
         } else if !stale && !behind {
             heard_in_mute += u64::from(frames_in);
@@ -314,7 +322,8 @@ fuzz_target!(|data: &[u8]| {
             if data_reason(b) && a == b {
                 assert!(
                     // (Up to a packet, 64 frames, of the evidence's own
-                    // packet came after it, before the state was seen.)
+                    // packet came after it, before the state was seen; a
+                    // hold's last frame may be the one before that packet.)
                     heard_in_mute + 64 >= FALLBACK_FRAMES as u64,
                     "a fallback while muted for data: {b:?}, {heard_in_mute} frames heard"
                 );
