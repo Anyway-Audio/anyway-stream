@@ -37,15 +37,22 @@ Read them before running the command on a network that carries live audio.
   priority2 128 and its true quality: clockClass 248 (no outside time
   reference), clockAccuracy unknown (0xFE), offsetScaledLogVariance not
   computed (0xFFFF). A computer's software-timestamped, free-running clock
-  is not more accurate than a device's hardware clock, so priority1 250
-  ranks it behind any device: a Dante unit in AES67 mode (249 on our
-  bench, see "Clocks with Dante gear" below) and any clock left at the
-  default 128, such as a GPS-locked grandmaster (class 6). It ranks ahead
-  of a clock of last resort (255). Among computers running Anyway the
-  quality, then the lower clock identity, decides. Pass `--no-serve` to
+  is not more accurate than a device's hardware clock, so it announces
+  priority1 250. The algorithm compares priority1 first: a clock at 250
+  ranks behind any clock announcing 249 or less (the Dante AVIO measured
+  on our bench announces 249, see "Clocks with Dante gear" below; a
+  GPS-locked grandmaster left at the default 128), and leads any clock
+  announcing 251 to 255 (a clock of last resort, at 255, included). At
+  250, the quality decides, then priority2, then the identity: among
+  computers running Anyway, which state the same quality, the lower
+  identity. A device
+  announcing 250 or more is led by a computer. All of this is simulated
+  in the library's tests; only the AVIO has been measured, and no
+  computer has served beside it on the bench yet. Pass `--no-serve` to
   only follow. `--grandmaster` instead serves at `--priority1` (default
-  250, priority2 128) with an identity from the network card. None of them serves on a wifi link or a link of
-  unknown kind. The exact rules are in the table below.
+  250, priority2 128) with an identity from the network card. None of
+  them serves on a wifi link or a link of unknown kind. The exact rules
+  are in the table below.
 * `discover`, `interfaces` and `devices` never send PTP. `send --free-run`
   sends none either.
 
@@ -69,12 +76,12 @@ Read them before running the command on a network that carries live audio.
 Where each rule is in the code: serving by quality is `serve_by_quality`
 unless `--no-serve` (`ptp_config` in `tools/anyway-cli/src/main.rs`; for
 `card`, `BridgeConfig::serve_by_quality` in `anyway-card-bridge`); ST 2059-2
-forces follow-only (`main.rs:733`); the 6 s listen is `LISTEN_NS`
-(`crates/anyway-stream/src/ordinary_clock.rs:44`); `send` waits 15 s for a time
-and errors (`main.rs:2614-2625`); `receive` starts PTP only under the three
-conditions above and takes the domain from the description
-(`main.rs:1661-1669`), and does not stop when the 15 s wait ends
-(`main.rs:1673-1675`).
+forces follow-only (`ptp_config_with_profile` in `main.rs`); the 6 s
+listen is `LISTEN_NS` (`crates/anyway-stream/src/ordinary_clock.rs`);
+`send` waits 15 s for a time and errors (`send` and `wait_for_lock` in
+`main.rs`); `receive` starts PTP only under the three conditions above,
+takes the domain from the description, and does not stop when the 15 s
+wait ends (`receive` in `main.rs`).
 * Other traffic: `send` sends the stream's RTP to its group (UDP, `--port`)
   and announces it over SAP to 239.255.255.255 port 9875 (not for a
   unicast `--dest`). `discover` and `receive` by name send multicast DNS
@@ -107,7 +114,7 @@ such a unit: do so only on purpose.
 |---|---|---|
 | `--interface <ADDR>` | the first interface with an IPv4 address; the command says which | IPv4 address of the interface to use. `anyway interfaces` lists them. |
 | `--domain <N>` | 0; 127 with `--ptp-profile st2059-2` | **PTP.** PTP domain (0 to 255; 0 to 127 with `st2059-2`). Domain 0 is where AES67 devices usually are. **By default, without `--no-serve`, a wired machine serves whenever its clock is the best on the network** (priority1 250, its true quality: see above). `receive` uses the domain in the stream's description instead. |
-| `--grandmaster` | off | **PTP, serves time.** Serve as PTP grandmaster at `--priority1` when no better clock is on the network, on a wired link only, with an identity from the network card (the same each run). Without it, the command still serves whenever its clock is the best on the network, at priority1 250 (behind any device) with its true quality, on a wired link only. Conflicts with `--no-serve`. |
+| `--grandmaster` | off | **PTP, serves time.** Serve as PTP grandmaster at `--priority1` when no better clock is on the network, on a wired link only, with an identity from the network card (the same each run). Without it, the command still serves whenever its clock is the best on the network, at priority1 250 (behind any clock announcing 249 or less, such as the Dante AVIO measured on our bench; simulated) with its true quality, on a wired link only. Conflicts with `--no-serve`. |
 | `--no-serve` | off | **PTP.** Follow PTP only; never serve time, even when no master is heard. For every command that runs PTP, `card` included. Conflicts with `--grandmaster`. |
 | `--priority1 <N>` | 250 | **PTP.** Election priority (0 to 255) when `--grandmaster` is given. Lower wins. The default is a computer's: behind a Dante unit (249) and any device left at 128. 248 or less leads a Dante unit; 127 or less leads devices at 128 whatever their quality. |
 | `--ptp-minor-version <0\|1>` | 1 | **PTP.** Minor version written in every PTP message sent. 1 is IEEE 1588-2019 (PTP 2.1). 0 is IEEE 1588-2008 (PTP 2.0), for older gear that refuses 2.1. Messages of either are accepted. For `ptp`, `receive` and `send`; `card` writes 2.0 and refuses 1. |
@@ -225,7 +232,8 @@ plug-in, which `cargo install` does not provide
 On other systems it stops with an error.
 
 Its PTP clock serves as the other commands' does: whenever it is the best
-clock on the network, at priority1 250 (behind any device) with its true quality, on
+clock on the network, at priority1 250 (behind any clock announcing 249
+or less; simulated) with its true quality, on
 a wired link only; `--no-serve` to only follow, `--grandmaster` to serve
 at `--priority1`. It writes PTP 2.0 (minorVersionPTP 0), as it always has.
 Its identity is made up for the run unless `--grandmaster` or

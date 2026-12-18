@@ -163,10 +163,12 @@ it a slave-only ordinary clock in IEEE 1588's terms (2019, 9.2.2.1).
 Without `--no-serve`, Anyway Stream serves time on a wired link whenever its
 clock is the best on the network, as PTP's best master clock algorithm
 decides: it announces priority1 250 and its true quality (clockClass
-248: no outside time reference; accuracy unknown), which ranks it behind
-any device, a Dante device in AES67 mode (249 on our bench) or a
-GPS-locked grandmaster (128), so those stay the clock. It never serves
-on Wi-Fi. On this page only following is needed, so `--no-serve` keeps
+248: no outside time reference; accuracy unknown). That ranks it behind
+any clock announcing priority1 249 or less, such as the Dante device in
+AES67 mode measured on our bench (249) or a GPS-locked grandmaster left
+at 128, which then stay the clock (simulated; only that Dante device has
+been measured). A device announcing 250 or more would follow the
+computer. It never serves on Wi-Fi. On this page only following is needed, so `--no-serve` keeps
 it simple. If the commands above say `PTP no
 master` for more than a few seconds, drop `--no-serve` and try again.
 

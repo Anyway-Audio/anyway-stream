@@ -21,13 +21,16 @@ priority1 250 and priority2 128 (was 255 and 255) and its true quality, as
 before: clockClass 248 (no outside time reference), clockAccuracy unknown
 (0xFE), offsetScaledLogVariance not computed (0xFFFF), timeSource internal
 oscillator. A computer's software-timestamped, free-running clock is not
-more accurate than a device's hardware clock, so priority1 250 ranks it
-behind any device: a Dante AVIO in AES67 mode (priority1 249 on our
-bench) leads it, and a disciplined grandmaster left at the default 128
-(a GPS-locked appliance) leads both. It ranks ahead of a clock of last
-resort (255, older Anyway Route engines). Among computers running Anyway
-the quality, then the lower clock identity, decides. Simulated in the
-library's tests, not yet tried on the bench with a computer serving.
+more accurate than a device's hardware clock, so it announces priority1
+250. priority1 is compared first: any clock announcing 249 or less leads
+it (the Dante AVIO measured on our bench announces 249; a disciplined
+grandmaster left at the default 128, such as a GPS-locked appliance,
+leads both), and it leads any clock announcing 251 to 255 (a clock of
+last resort, 255, as in older Anyway Route engines). At 250 the quality
+decides, then priority2, then the identity; a device announcing 250 or
+more is led by a computer. Simulated in the library's tests; only the
+AVIO has been measured, and no computer has served beside it on the
+bench.
 Serving stays refused on Wi-Fi and on a link not known to be wired.
 
 - **`anyway` command** (**Breaking** for scripts that relied on the old
@@ -52,7 +55,8 @@ Serving stays refused on Wi-Fi and on a link not known to be wired.
   now states; `ptp_service::Advertised` and `PtpService::advertised()`,
   what the clock announces when it serves. `PtpConfig::serve_if_alone`
   and `ClockConfig::last_resort` keep their meaning (255/255).
-- **`anyway-card-bridge`**: `BridgeConfig::serve_by_quality`, on by
+- **`anyway-card-bridge`** (**Breaking** on the wire for a library user
+  who upgrades with no code change): `BridgeConfig::serve_by_quality`, on by
   default: under a PTP policy with no grandmaster priority the card's
   clock serves by quality (was: followed only); off, it follows only. The
   bridge's PTP service is now started with `PtpService::start_with`.

@@ -141,19 +141,21 @@ struct Cli {
     /// the network, with an identity from the network card that is the
     /// same each run (only on a wired link). Without it this machine
     /// still serves whenever its clock is the best on the network: at
-    /// priority1 250 with its true quality (class 248, accuracy unknown),
-    /// so a device's clock leads it (a Dante unit at 249, a GPS-locked
-    /// grandmaster at 128); on a wired link only, never on Wi-Fi; see
-    /// --no-serve
+    /// priority1 250 with its true quality (class 248, accuracy unknown):
+    /// any clock announcing priority1 249 or less leads it (a Dante unit
+    /// measured at 249, a GPS-locked grandmaster at 128), and it leads one
+    /// at 251 or more (simulated); on a wired link only, never on Wi-Fi;
+    /// see --no-serve
     #[arg(long, global = true)]
     grandmaster: bool,
     /// Only follow PTP: never serve time, even when no master is heard
     #[arg(long, global = true, conflicts_with = "grandmaster")]
     no_serve: bool,
     /// Election priority when --grandmaster is given; lower wins. The
-    /// default, 250, is a computer's: behind a Dante unit (249) and any
-    /// device left at 128; 248 or less leads a Dante unit, 127 or less
-    /// leads devices at 128 whatever their quality
+    /// default, 250, is a computer's: behind any clock at 249 or less (a
+    /// Dante unit measured at 249, devices left at 128); 248 or less
+    /// leads such a Dante unit, 127 or less devices at 128 whatever their
+    /// quality
     #[arg(long, global = true, default_value_t = COMPUTER_PRIORITY1)]
     priority1: u8,
     /// PTP minor version written in every PTP message sent (for `ptp`,

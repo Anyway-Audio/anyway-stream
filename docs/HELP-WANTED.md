@@ -66,9 +66,10 @@ every command as `--interface ADDRESS`.
 mean to.** Add `--no-serve` to every command below: it then only follows
 the network's clock. Without it, on a wired link, an `anyway` command
 serves time whenever its clock is the best on the network, at priority1
-250 with its true quality: behind any device that serves (a Dante unit
-in AES67 mode announced 249 on our bench), so it leads only when none
-does.
+250 with its true quality: behind any clock announcing priority1 249 or
+less (a Dante unit in AES67 mode announced 249 on our bench), ahead of a
+device announcing 251 or more (simulated; only that Dante unit has been
+measured).
 
 1. **The clock**, two minutes:
 

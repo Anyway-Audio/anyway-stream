@@ -939,11 +939,14 @@ this machine's clock is the best on the network, unless given
 `--no-serve`: they announce priority1 250, priority2 128 and the clock's
 true quality (clockClass 248, accuracy unknown). A computer's
 free-running, software-timestamped clock is not more accurate than a
-device's, so 250 ranks it behind any device: a Dante AVIO in AES67 mode
-(priority1 249 on our bench) or a GPS-locked grandmaster (128) leads,
-and computers lead only when no device serves. (From
-0.1.0-alpha.5 to 0.1.0-beta.2 they served only as a clock of last resort,
-priority 255, and `card` only with `--grandmaster`.)
+device's, so priority1 250 ranks it behind any clock announcing 249 or
+less: the Dante AVIO in AES67 mode measured on our bench (249) or a
+GPS-locked grandmaster left at 128 leads. A device announcing 250 or more
+is led by a computer (at 250, quality, then priority2, then identity
+decide). Simulated in the library's tests; only the AVIO has been
+measured. (From 0.1.0-alpha.5 to 0.1.0-beta.3 they served only as a
+clock of last resort, priority 255, and `card` only with
+`--grandmaster`.)
 
 Under an SMPTE ST 2059-2 grandmaster, `--ptp-profile st2059-2` (for
 `ptp`, `receive` and `send`; the default is `aes67`) follows by that
@@ -1729,9 +1732,10 @@ What Anyway Stream bounds:
   prevent this; it says when the master looks contested.
 - PTP serving is refused on Wi-Fi and on a link not known to be wired.
   Otherwise it serves whenever its clock is the best on the network, at
-  priority1 250 with its true quality, behind any device. Known gap: on macOS an Android phone tethering over USB
-  probably reads as wired (not verified), as a tether on `cdc_ether`
-  does on Linux.
+  priority1 250 with its true quality: behind any clock announcing 249
+  or less, ahead of any announcing 251 or more (simulated). Known gap:
+  on macOS an Android phone tethering over USB probably reads as wired
+  (not verified), as a tether on `cdc_ether` does on Linux.
 - What was dropped or left out is counted.
 
 ST 2022-7 receive (`ReceiveSession::start_redundant`, library only)

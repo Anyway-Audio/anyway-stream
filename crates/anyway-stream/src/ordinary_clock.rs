@@ -424,8 +424,10 @@ pub struct ClockQuality {
 impl ClockQuality {
     /// The true quality of a clock run by this library: a computer's own
     /// oscillator with no outside time reference, so class 248 (the class
-    /// for a clock no other class fits; 6, 7, 13 and 14 are for a clock
-    /// locked to, or designed to hold over from, a primary reference),
+    /// for a clock no other class fits; 6 and 7 are for a clock locked
+    /// to, or designed to hold over from, a primary reference on the PTP
+    /// timescale, 13 and 14 the same for an application-specific source
+    /// on the ARB timescale: IEEE 1588-2019 7.6.2.5, Table 4),
     /// accuracy unknown (0xFE: no estimate can be made), variance not
     /// computed (0xFFFF), time source internal oscillator (0xA0). It says
     /// the same after carrying on from a master it followed: such a clock
@@ -785,11 +787,13 @@ pub const DEFAULT_PRIORITY: u8 = 128;
 /// ([`ClockConfig::by_quality`]): 250. A clock this library runs is
 /// software-timestamped and free-running, so it is not more accurate than
 /// a device's hardware clock, and priority1 is compared before the quality
-/// (IEEE 1588-2019 9.3.4). At 250 it ranks behind a Dante unit in AES67
-/// mode (249 as measured on our bench) and behind any clock left at the
-/// default (128), a disciplined grandmaster above all, and ahead of a
-/// clock of last resort (255). Computers alike are ranked by quality, then
-/// identity.
+/// (IEEE 1588-2019 9.3.4). At 250 it ranks behind any clock announcing
+/// 249 or less (a Dante unit in AES67 mode, 249 as measured on our bench;
+/// a clock left at the default 128, a disciplined grandmaster above all)
+/// and ahead of any announcing 251 to 255 (a clock of last resort, 255).
+/// Clocks at 250 are ranked by quality, then priority2, then identity, so
+/// a device announcing 250 with no better quality than this, or 251 or
+/// more, is led by it.
 pub const COMPUTER_PRIORITY1: u8 = 250;
 
 /// How a clock takes part. Build one with [`ClockConfig::by_quality`],
@@ -1874,6 +1878,13 @@ impl OrdinaryClock {
             self.follower.forget_master();
             self.rejoining = false;
         }
+    }
+
+    /// Whether the Announces from now on state the UTC offset as valid
+    /// ([`ClockConfig::utc_offset_valid`]): for a host that asks again
+    /// whether its system clock is kept to UTC.
+    pub fn set_utc_offset_valid(&mut self, valid: bool) {
+        self.config.utc_offset_valid = valid;
     }
 
     /// Returns what is due to be sent. Call every few milliseconds.
@@ -3253,6 +3264,29 @@ mod tests {
         ] {
             assert_eq!(config.quality, free);
         }
+    }
+
+    #[test]
+    fn the_utc_offset_validity_follows_the_host_as_it_changes() {
+        let mut master = OrdinaryClock::new(
+            ClockConfig::by_quality(0, identity(1), true),
+            ClockModel::fixed(0, 0),
+        );
+        let (header, _) = first_announce(&mut master);
+        assert_eq!(header.flags, 0x0008 | 0x0004);
+        // The system clock stopped being kept: the next Announce says so.
+        master.set_utc_offset_valid(false);
+        let mut flags = None;
+        let mut now = LISTEN_NS;
+        while flags.is_none() {
+            now += TICK_NS;
+            for transmit in master.poll(now) {
+                if let Ok((header, Message::Announce(_))) = ptp::parse(&transmit.bytes) {
+                    flags = Some(header.flags);
+                }
+            }
+        }
+        assert_eq!(flags, Some(0x0008));
     }
 
     #[test]

@@ -229,7 +229,14 @@ pub struct PtpConfig {
     /// The UTC offset (currentUtcOffsetValid) is announced as valid only
     /// when serving the system's time and the system says its clock is
     /// kept by a time service (on Linux with glibc and on macOS, the
-    /// kernel's NTP state); never for a time given here.
+    /// kernel's NTP state, asked again each second); never for a time
+    /// given here. Known limits: the offset announced is the constant 37 s
+    /// and the leap59/leap61 flags are never set (a pending leap second in
+    /// the kernel is not read), where IEEE 1588-2019 9.4 asks that both
+    /// come from the reference providing UTC; whether macOS reports its
+    /// clock as kept while `timed` keeps it has not been checked (if not,
+    /// a Mac never announces the offset as valid); on Windows and other
+    /// systems it is never announced as valid.
     pub own_time: Option<ClockModel>,
     /// minorVersionPTP to write in every message sent: 1 (IEEE 1588-2019,
     /// PTP 2.1, the default) or 0 (IEEE 1588-2008, PTP 2.0, for older gear
@@ -311,7 +318,16 @@ struct Plan {
     link: LinkKind,
     /// [`PtpConfig::on_link_only`].
     on_link_only: bool,
+    /// Whether the UTC offset is announced as valid by whether the system
+    /// clock is kept by a time service, read again each second
+    /// ([`SYNC_RECHECK_NS`]): when the clock serves the system's time.
+    tracks_system_sync: bool,
 }
+
+/// How often a clock serving the system's time asks again whether the
+/// system clock is kept by a time service: once a second. The call
+/// (`ntp_adjtime` where there is one) costs a system call and nothing else.
+const SYNC_RECHECK_NS: i64 = 1_000_000_000;
 
 /// The system clock's time now, on the PTP timescale, as a model.
 fn system_time() -> ClockModel {
@@ -341,6 +357,7 @@ impl Plan {
             // serves the system clock's idea of the time.
             own_time: system_time(),
             on_link_only: false,
+            tracks_system_sync: false,
         }
     }
 
@@ -374,6 +391,7 @@ impl Plan {
             link,
             own_time: config.own_time.unwrap_or_else(system_time),
             on_link_only: config.on_link_only,
+            tracks_system_sync: config.own_time.is_none(),
         }
     }
 }
@@ -1015,13 +1033,6 @@ impl Advertised {
     }
 }
 
-/// This clock's identity on the network: the one `given`, else, when
-/// `from_card`, a lasting one (from `card`, see
-/// [`net::clock_card_address`]: the network card's hardware address, or
-/// on a Mac's link that is not wired one made from the machine's hardware
-/// UUID and the interface's name), else one unique to this run. With it,
-/// whether a lasting one was wanted and could not be had, so that the
-/// one unique to this run stands in for it.
 /// Whether a clock asked to `serve` so takes its identity from the
 /// network card, the same each run, when none is given: only one serving
 /// by preference. Any other, serving by quality or as a last resort
@@ -1031,6 +1042,13 @@ fn lasting_identity(serve: Serve) -> bool {
     matches!(serve, Serve::Prefer { .. })
 }
 
+/// This clock's identity on the network: the one `given`, else, when
+/// `from_card`, a lasting one (from `card`, see
+/// [`net::clock_card_address`]: the network card's hardware address, or
+/// on a Mac's link that is not wired one made from the machine's hardware
+/// UUID and the interface's name), else one unique to this run. With it,
+/// whether a lasting one was wanted and could not be had, so that the
+/// one unique to this run stands in for it.
 fn identity_for(
     given: Option<ClockIdentity>,
     from_card: bool,
@@ -1536,6 +1554,7 @@ impl PtpService {
         }
         let arrivals = Arrivals::on(interface, plan.on_link_only);
         let on_link_warning = arrivals.unmasked_warning();
+        let tracks_system_sync = plan.tracks_system_sync;
         // Only event messages are timed, but stamping both costs nothing.
         let kernel_timestamps = net::enable_rx_timestamps(&event);
         net::enable_rx_timestamps(&general);
@@ -1609,7 +1628,15 @@ impl PtpService {
                     // it works. Away until then.
                     let mut reset_due = false;
                     let mut retry = Retry::new();
+                    let mut sync_checked = local_now_ns();
                     while !stop.load(Ordering::Relaxed) {
+                        if tracks_system_sync
+                            && local_now_ns().saturating_sub(sync_checked) >= SYNC_RECHECK_NS
+                        {
+                            sync_checked = local_now_ns();
+                            let synchronised = net::system_clock_synchronised();
+                            clock.with(|clock| clock.set_utc_offset_valid(synchronised));
+                        }
                         let due = clock.with(|clock| clock.poll(local_now_ns()));
                         sockets.send(&clock, due, None);
                         let now = local_now_ns();
@@ -2493,7 +2520,7 @@ mod tests {
     }
 
     #[test]
-    fn serving_by_quality_is_at_the_default_priorities_with_the_true_quality() {
+    fn serving_by_quality_is_at_the_computer_priority1_with_the_true_quality() {
         use crate::ordinary_clock::{COMPUTER_PRIORITY1, DEFAULT_PRIORITY};
         let config = PtpConfig::serve_by_quality(7);
         assert_eq!(config.serve, Serve::ByQuality);
@@ -2506,7 +2533,7 @@ mod tests {
             (plan.clock.priority1, plan.clock.priority2),
             (COMPUTER_PRIORITY1, DEFAULT_PRIORITY)
         );
-        assert_eq!((plan.clock.priority1, plan.clock.priority2), (250, 128));
+        assert_eq!((COMPUTER_PRIORITY1, DEFAULT_PRIORITY), (250, 128));
         assert_eq!(plan.clock.quality, ClockQuality::free_running());
         assert_eq!(plan.refused, None);
         assert_eq!(

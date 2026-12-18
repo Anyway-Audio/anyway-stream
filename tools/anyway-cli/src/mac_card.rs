@@ -223,11 +223,13 @@ pub fn run(
     let capacity =
         Capacity::new(mapping.receives.len(), mapping.sends.len()).map_err(bridge_words)?;
     let mut config = BridgeConfig::new(interface, clocked.policy, capacity);
-    config.domain = options.domain;
-    config.clock_id = options.identity.map(|identity| identity.0);
     // Serves whenever this machine's clock is the best on the network,
     // unless --no-serve (with --grandmaster, at --priority1 instead).
-    config.serve_by_quality = !crate::NO_SERVE.load(std::sync::atomic::Ordering::Relaxed);
+    crate::card_report::set_card_ptp(
+        &mut config,
+        &options,
+        crate::NO_SERVE.load(std::sync::atomic::Ordering::Relaxed),
+    );
     config.link_offset_ms = args.link_offset_ms;
     config.hold_delay = args.hold_delay;
     config.card_headroom = args.card_headroom;

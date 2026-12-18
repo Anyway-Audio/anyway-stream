@@ -8,9 +8,10 @@
 use std::fmt;
 
 use anyway_card_bridge::{
-    BridgeState, CardClock, ClockPolicy, ClockState, FeedId, FeedState, MatchRefusal, SendId,
-    SettleWhy, Silence, Stopped, Told,
+    BridgeConfig, BridgeState, CardClock, ClockPolicy, ClockState, FeedId, FeedState, MatchRefusal,
+    SendId, SettleWhy, Silence, Stopped, Told,
 };
+use anyway_stream::ptp_service::PtpOptions;
 
 use crate::mapping::Range;
 use anyway_stream::output_guard::{guard_words, GuardCounts};
@@ -572,6 +573,16 @@ pub struct Clocking {
 /// How long the command waits for a PTP lock as it starts.
 pub const LOCK_WAIT_SECS: u64 = 15;
 
+/// Sets the card's PTP from the flags: the domain, the clock identity
+/// (`--clock-id`), and whether its clock serves by quality: unless
+/// `no_serve` (`--no-serve`). With `--grandmaster` the policy's priority
+/// ([`clocking`]) has it serve at `--priority1` instead.
+pub fn set_card_ptp(config: &mut BridgeConfig, options: &PtpOptions, no_serve: bool) {
+    config.domain = options.domain;
+    config.clock_id = options.identity.map(|identity| identity.0);
+    config.serve_by_quality = !no_serve;
+}
+
 /// The clocking for `--free-run`, `--stream-clock`, whether the mapping
 /// has sends, and the grandmaster priority (`--grandmaster`, then
 /// `--priority1`). With --stream-clock PTP is started only for sends
@@ -800,6 +811,47 @@ pub const NOT_MACOS: &str = "anyway card is for the Anyway Card on macOS. On Lin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_cards_ptp_serves_by_quality_unless_no_serve_and_at_priority1_with_grandmaster() {
+        use anyway_card_bridge::{BridgeConfig, Capacity};
+        use anyway_stream::proto::ptp::ClockIdentity;
+        use anyway_stream::ptp_service::Serve;
+        use std::net::Ipv4Addr;
+        let interface = Ipv4Addr::new(192, 0, 2, 1);
+        let mut options = PtpOptions::follow(5);
+        options.identity = Some(ClockIdentity([3; 8]));
+        // As `anyway card` builds it: the policy from `clocking`, then the
+        // PTP flags, read as the bridge will start its service.
+        for (sends, free_run) in [(true, false), (false, false), (true, true)] {
+            for (no_serve, serve) in [(false, Serve::ByQuality), (true, Serve::Never)] {
+                let clocked = clocking(free_run, false, sends, None);
+                let capacity = Capacity::new(1, 1).unwrap();
+                let mut config = BridgeConfig::new(interface, clocked.policy, capacity);
+                set_card_ptp(&mut config, &options, no_serve);
+                let ptp = config.ptp_config().expect("PTP is started");
+                assert_eq!(ptp.serve, serve, "--no-serve {no_serve}");
+                assert_eq!(ptp.domain, 5);
+                assert_eq!(ptp.identity, Some(ClockIdentity([3; 8])));
+            }
+        }
+        // --grandmaster --priority1 100: by preference.
+        options.grandmaster = true;
+        options.priority1 = 100;
+        let clocked = clocking(
+            false,
+            false,
+            true,
+            options.grandmaster.then_some(options.priority1),
+        );
+        let capacity = Capacity::new(1, 1).unwrap();
+        let mut config = BridgeConfig::new(interface, clocked.policy, capacity);
+        set_card_ptp(&mut config, &options, false);
+        assert_eq!(
+            config.ptp_config().unwrap().serve,
+            Serve::Prefer { priority1: 100 }
+        );
+    }
 
     #[test]
     fn a_receive_whose_name_is_ambiguous_says_so_once_and_takes_nothing() {

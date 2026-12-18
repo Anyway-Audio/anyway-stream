@@ -1120,6 +1120,17 @@ fn ptp_config(config: &BridgeConfig) -> Option<(PtpConfig, bool)> {
     Some((ptp, optional))
 }
 
+impl BridgeConfig {
+    /// The PTP service this configuration starts, as
+    /// `anyway_stream::ptp_service::PtpService::start_with` is given it, or
+    /// `None` when its policy starts none: with a grandmaster priority it
+    /// serves by preference at it, otherwise by quality
+    /// ([`BridgeConfig::serve_by_quality`]) or follows only.
+    pub fn ptp_config(&self) -> Option<PtpConfig> {
+        ptp_config(self).map(|(ptp, _)| ptp)
+    }
+}
+
 /// The PTP service the policy asks for ([`ptp_config`]); one that
 /// cannot start is done without when the policy allows.
 /// Gives the service, and why it could not start when done without.
