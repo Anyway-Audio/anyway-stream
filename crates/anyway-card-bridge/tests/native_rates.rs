@@ -286,11 +286,11 @@ const MOST_UNWRITTEN_MS: u64 = 120;
 /// The most packets, in hundredths of those the feed took over the same
 /// span, counted late when the sender skipped none. Read 250 ms behind
 /// (see below), a packet is late only after a stall of the receive thread
-/// longer than that; none was in 200 runs on GitHub's macOS runners. So
+/// longer than that; none was in 300 runs on GitHub's macOS runners. So
 /// this is no allowance for stalls seen: it guards against a feed read
-/// at about the card's least delay, which had about 40 % of its packets
-/// late on those runners (a mutant, 6 runs), while 5 % still lets one
-/// receive stall of about 300 ms through. The stretches of silence
+/// at about the card's least delay, which had 23 to 37 % of the packets
+/// it took late on those runners (a mutant, 3 runs), while 5 % still lets
+/// one receive stall of about 300 ms through. The stretches of silence
 /// ([`SILENT_RUNS`]) are the main guard; a single stall does not scatter.
 const MOST_LATE_PERCENT: u64 = 5;
 
