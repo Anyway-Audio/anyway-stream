@@ -4,16 +4,16 @@
 //! `anyway-stream`: discover streams, check the PTP clock, receive to a WAV file,
 //! and send a test tone.
 
-// The Mac sound card command's parts; only macOS has the card, but they
-// are built and tested everywhere.
+// The sound card command's parts; only macOS and Windows have the card,
+// but they are built and tested everywhere.
 mod card;
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 mod card_report;
 mod delivery_report;
-#[cfg(target_os = "macos")]
-mod mac_card;
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 mod mapping;
+#[cfg(any(target_os = "macos", windows))]
+mod own_card;
 mod rate_match;
 mod wav;
 
@@ -407,14 +407,16 @@ enum Command {
         #[arg(long, value_name = "FILE")]
         sdp_out: Option<std::path::PathBuf>,
     },
-    /// Put streams on the Mac sound card's inputs and send its outputs,
-    /// with the card on the network's clock (macOS)
+    /// Put streams on the Anyway Card's inputs and send its outputs, with
+    /// the card on the network's clock (macOS and Windows)
     ///
-    /// Needs the Anyway Card plug-in, which `cargo install` does not
-    /// provide. In a clone of the repository run macos-driver/build.sh, then
-    /// sudo macos-driver/install.sh (it restarts Core Audio). Then, for
-    /// example: anyway card --send "Mac Out@1-2". The whole of it is in
-    /// macos-driver/docs/sound-card.md.
+    /// Needs the Anyway Card, which `cargo install` does not provide. On
+    /// macOS, in a clone of the repository run macos-driver/build.sh, then
+    /// sudo macos-driver/install.sh (it restarts Core Audio); the whole of
+    /// it is in macos-driver/docs/sound-card.md. On Windows the card's
+    /// driver is installed as windows-driver/README.md says, and `anyway
+    /// card` runs from an elevated prompt. Then, for example: anyway card
+    /// --send "Out@1-2".
     Card {
         /// A mapping file (TOML) of the streams and the card's size
         #[arg(long)]
@@ -769,7 +771,7 @@ fn run(cli: Cli) -> Result<()> {
                 sdp_out,
             )
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         Command::Card {
             file,
             receive,
@@ -784,11 +786,11 @@ fn run(cli: Cli) -> Result<()> {
             card_headroom,
             rate_mismatch,
             ..
-        } => mac_card::run(
+        } => own_card::run(
             interface,
             options,
             lookup,
-            mac_card::CardArgs {
+            own_card::CardArgs {
                 file,
                 receives: receive,
                 sends: send,
@@ -803,7 +805,7 @@ fn run(cli: Cli) -> Result<()> {
                 rate_mismatch: rate_mismatch.map(RateMismatch::from),
             },
         ),
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", windows)))]
         Command::Card { .. } => Err(card_report::NOT_MACOS.into()),
     }
 }

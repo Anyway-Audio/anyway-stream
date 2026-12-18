@@ -230,7 +230,7 @@ pub fn silence_words(silence: &Silence) -> String {
             "it would be timed by its own packets ({}) while the card follows PTP; that needs resampling",
             crate::why_words(why)
         ),
-        Silence::MacClock => "the card runs on this Mac's clock (--free-run), which no received stream is timed by".to_string(),
+        Silence::MacClock => format!("the card runs on {LOCAL_CLOCK} (--free-run), which no received stream is timed by"),
         Silence::SecondStreamClock => "another stream's own clock times the card; a second one would need resampling".to_string(),
         Silence::ClockSettling => "its clock is settling; the card will follow it".to_string(),
         Silence::Stopped => "its packets stopped; it is joined again when it returns".to_string(),
@@ -297,12 +297,20 @@ pub fn stopped_words(stopped: &Stopped) -> String {
     }
 }
 
+/// This machine's own clock, in words (`CardClock::Mac` is the local
+/// clock, whatever the system).
+const LOCAL_CLOCK: &str = if cfg!(windows) {
+    "this PC's clock"
+} else {
+    "this Mac's clock"
+};
+
 /// What the card's clock follows, in words.
 fn clock_words(clock: CardClock) -> &'static str {
     match clock {
         CardClock::Waiting => "no clock yet",
         CardClock::Ptp => "PTP",
-        CardClock::Mac => "this Mac's clock",
+        CardClock::Mac => LOCAL_CLOCK,
         CardClock::Stream => "a stream's own clock",
         _ => "another clock",
     }
@@ -792,9 +800,9 @@ pub fn chosen_feed<E: fmt::Display>(
     }
 }
 
-/// What `anyway card` says on a system other than macOS.
-#[cfg(not(target_os = "macos"))]
-pub const NOT_MACOS: &str = "anyway card is for the Anyway Card on macOS. On Linux, \
+/// What `anyway card` says on a system other than macOS and Windows.
+#[cfg(not(any(target_os = "macos", windows)))]
+pub const NOT_MACOS: &str = "anyway card is for the Anyway Card on macOS and Windows. On Linux, \
      use anyway send --card and anyway receive --card (builds with the pipewire feature).";
 
 #[cfg(test)]
@@ -1412,9 +1420,11 @@ mod tests {
         free_running.feeds = vec![(FeedId::for_tests(3), FeedState::Silent(Silence::MacClock))];
         assert_eq!(
             free.status_line(&free_running, None),
-            "free-running | resyncs 0 | card: waiting for the card to come back | \"Atmos \
-             9-16\" in 9-16: silent: the card runs on this Mac's clock (--free-run), which no \
-             received stream is timed by"
+            format!(
+                "free-running | resyncs 0 | card: waiting for the card to come back | \"Atmos \
+                 9-16\" in 9-16: silent: the card runs on {LOCAL_CLOCK} (--free-run), which no \
+                 received stream is timed by"
+            )
         );
         // Each clock state as the status line gave it.
         let line = |clock: ClockState, ptp: Option<&str>| {
@@ -1444,7 +1454,7 @@ mod tests {
             "stream-timed by \"Wi-Fi mix\""
         );
         let settling = ClockState::settling(CardClock::Mac, 3_000_000_000, None);
-        assert_eq!(line(settling, None), "settling on this Mac's clock");
+        assert_eq!(line(settling, None), format!("settling on {LOCAL_CLOCK}"));
         let ptp = ClockState::ptp("gm", 0.0);
         assert_eq!(line(ptp.clone(), Some("PTP locked gm")), "PTP locked gm");
         assert_eq!(line(ptp, None), "settling on PTP");
@@ -1513,10 +1523,20 @@ mod tests {
     }
 
     #[test]
+    fn the_local_clock_is_named_for_the_system() {
+        let words = if cfg!(windows) {
+            "this PC's clock"
+        } else {
+            "this Mac's clock"
+        };
+        assert_eq!(clock_words(CardClock::Mac), words);
+    }
+
+    #[test]
     fn the_unsteady_late_lock_says_its_jitter_and_the_clock_kept() {
         let text = late_lock_too_noisy(15.3e6, CardClock::Mac);
         assert!(text.contains("PTP jitter 15.3 ms"), "{text}");
-        assert!(text.contains("this Mac's clock"), "{text}");
+        assert!(text.contains(LOCAL_CLOCK), "{text}");
     }
 
     /// T9: what a stream at another rate says under keep.
