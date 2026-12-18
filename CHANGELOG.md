@@ -68,15 +68,16 @@ leads both), and it leads any clock announcing 251 to 255 (a clock of
 last resort, 255, as in older Anyway Route engines). At 250 the quality
 decides, then priority2, then the identity: a device at 250 with a
 better quality or priority2 leads, one stating no better quality
-follows; a device announcing 251 or more is led by a computer. Simulated in the library's tests; only the
+follows; a device announcing 251 or more is led by a computer. Simulated
+in the library's tests; only the
 AVIO has been measured, and no computer has served beside it on the
 bench.
 Serving stays refused on Wi-Fi and on a link not known to be wired.
 
 A clock serving by quality or as a last resort (priority1 250 or more)
 that joins a network already served by a worse clock (a computer with a
-higher identity, a clock of last resort) now first follows that clock until locked, then takes over carrying the time
-it followed on, so the old master and everything following it keep the
+higher identity, a clock of last resort) now first follows that clock
+until locked, then takes over carrying the time it followed on, so the old master and everything following it keep the
 same time and nothing steps (was: it served its own time once its 6 s
 listen ended, and the network stepped to it). A clock serving by
 preference (`--grandmaster`, a lower priority1) still brings its own

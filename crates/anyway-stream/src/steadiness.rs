@@ -39,7 +39,8 @@
 //! doubled (the outbound path from stamp to wire is taken as no quieter
 //! than the inbound path from wire to stamp, which is measured), and the
 //! mean square of half of each recent send call (the most a stamp at the
-//! call's middle can be off from the call alone) is added.
+//! call's middle can be off from the call alone) is added. The doubling
+//! is a model: the outbound path has not been measured on the bench.
 //!
 //! The estimate is reported per 7.6.3.3: log2 of the variance in s²,
 //! scaled by 2^8 and rounded up (a conservative estimate, which 7.6.3.2

@@ -943,7 +943,8 @@ device's, so priority1 250 ranks it behind any clock announcing 249 or
 less: the Dante AVIO in AES67 mode measured on our bench (249) or a
 GPS-locked grandmaster left at 128 leads. A device announcing 251 or
 more is led by a computer; at 250, quality, then priority2, then
-identity decide, so a device there with a better quality leads. Simulated in the library's tests; only the AVIO has been
+identity decide, so a device there with a better quality leads.
+Simulated in the library's tests; only the AVIO has been
 measured. (From 0.1.0-alpha.5 to 0.1.0-beta.3 they served only as a
 clock of last resort, priority 255, and `card` only with
 `--grandmaster`.)
