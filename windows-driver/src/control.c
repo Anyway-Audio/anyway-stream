@@ -34,11 +34,19 @@
 //
 // The claim is the card's attachment slot (AnywayCard.Slot, the Rust
 // core's slot.rs), stepped only under the card lock. It records the file
-// object the ATTACH came through. If that handle is closed while the
-// ATTACH writes the header, its cleanup finds no attachment to end; it
-// marks the claim instead, and the keep then refuses the ATTACH
-// (STATUS_CANCELLED) and frees the card (review N-1). Otherwise the
-// request would stay pending, holding the card, until its thread ended.
+// object the ATTACH came through. The handle can be closed at any point
+// of an ATTACH: IRP_MJ_CLEANUP comes when "the last handle for a file
+// object ... has been closed (but, due to outstanding I/O requests, might
+// not have been released)" (Learn, IRP_MJ_CLEANUP), so before the request
+// reaches the driver (while the I/O manager locks its buffer), between
+// the claim and the keep, or after. The cleanup sets the file object's
+// Closed flag (its WDF context, ANYWAY_FILE_CONTEXT) and ends an
+// attachment through it, in one hold of the card lock; the claim and the
+// keep, under the same lock, refuse a closed file with STATUS_CANCELLED
+// and leave the card free (review N-1, C-1). Otherwise the request would
+// stay pending, holding the card, until its thread ended. The I/O
+// manager's own FO_CLEANUP_COMPLETE is not used: it is set outside the
+// card lock.
 //
 // Cancel safety follows the WdfRequestUnmarkCancelable page: the cancel
 // callback always completes the request (through the copy thread); any
@@ -75,6 +83,7 @@ AnywayControlCreate(_In_ WDFDRIVER Driver, _Out_ WDFDEVICE *Control)
     PWDFDEVICE_INIT init;
     WDF_FILEOBJECT_CONFIG fileConfig;
     WDF_OBJECT_ATTRIBUTES attributes;
+    WDF_OBJECT_ATTRIBUTES fileAttributes;
     WDF_IO_QUEUE_CONFIG queueConfig;
     WDFDEVICE control;
     DECLARE_UNICODE_STRING_SIZE(name, 64);
@@ -98,7 +107,10 @@ AnywayControlCreate(_In_ WDFDRIVER Driver, _Out_ WDFDEVICE *Control)
     }
     WDF_FILEOBJECT_CONFIG_INIT(&fileConfig, WDF_NO_EVENT_CALLBACK, WDF_NO_EVENT_CALLBACK,
                                AnywayEvtControlFileCleanup);
-    WdfDeviceInitSetFileObjectConfig(init, &fileConfig, WDF_NO_OBJECT_ATTRIBUTES);
+    // Context space for each file object (Learn, "Framework Object Context
+    // Space"): the Closed flag.
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&fileAttributes, ANYWAY_FILE_CONTEXT);
+    WdfDeviceInitSetFileObjectConfig(init, &fileConfig, &fileAttributes);
 
     // Every callback at PASSIVE_LEVEL, so the IOCTL handler may map memory
     // and the file cleanup may wait.
@@ -153,15 +165,22 @@ AnywayQueueCompletionLocked(_In_ WDFREQUEST Request, _In_ NTSTATUS Status)
 
 // Ends the attachment, if there is one (and, with OnlyFile, if it was made
 // through that file object); its ATTACH request is completed with Status by
-// the copy thread. Returns TRUE if it ended one. IRQL <= DISPATCH_LEVEL.
-BOOLEAN
-AnywayDetach(_In_ NTSTATUS Status, _In_opt_ WDFFILEOBJECT OnlyFile)
+// the copy thread. With Closing (OnlyFile's cleanup), first marks OnlyFile
+// closed, in the same hold of the lock. Returns TRUE if it ended one.
+// IRQL <= DISPATCH_LEVEL.
+static BOOLEAN
+AnywayDetachEx(_In_ NTSTATUS Status, _In_opt_ WDFFILEOBJECT OnlyFile, _In_ BOOLEAN Closing)
 {
     KIRQL irql;
     WDFREQUEST request = NULL;
     BOOLEAN completeHere = FALSE;
+    PANYWAY_FILE_CONTEXT file =
+        (Closing && OnlyFile != NULL) ? AnywayGetFileContext(OnlyFile) : NULL;
 
     KeAcquireSpinLock(&AnywayCard.Lock, &irql);
+    if (file != NULL) {
+        file->Closed = TRUE; // no claim or keep on this file from here on
+    }
     // ATTACHED to DRAINING: no tick takes the region from here on.
     if (pk_slot_detach(&AnywayCard.Slot, (ULONG_PTR)OnlyFile) != 0) {
         request = AnywayCard.AttachRequest;
@@ -184,6 +203,12 @@ AnywayDetach(_In_ NTSTATUS Status, _In_opt_ WDFFILEOBJECT OnlyFile)
     return request != NULL;
 }
 
+BOOLEAN
+AnywayDetach(_In_ NTSTATUS Status, _In_opt_ WDFFILEOBJECT OnlyFile)
+{
+    return AnywayDetachEx(Status, OnlyFile, FALSE);
+}
+
 // The pending ATTACH was cancelled: the owner cancelled it, or its thread
 // or process ended (IRP cancellation). Always completes the request,
 // through the copy thread.
@@ -194,6 +219,9 @@ AnywayEvtAttachCancel(_In_ WDFREQUEST Request)
     BOOLEAN completeHere;
 
     KeAcquireSpinLock(&AnywayCard.Lock, &irql);
+    // A claim is never in progress here: DRAINING lasts until this callback
+    // has queued its request (review M-1).
+    NT_ASSERT(AnywayCard.Slot.State != PK_SLOT_CLAIMING);
     if (AnywayCard.AttachRequest == Request) {
         AnywayCard.AttachRequest = NULL;
         AnywayCard.OwnerPid = 0;
@@ -212,21 +240,13 @@ AnywayEvtAttachCancel(_In_ WDFREQUEST Request)
     }
 }
 
-// The last handle to FileObject was closed. An ATTACH through it that is
-// still between its claim and its keep is marked, so that its keep
-// refuses; an attachment through it ends.
+// The last handle to FileObject was closed. Its Closed flag is set, so an
+// ATTACH through it that has not yet claimed or kept is refused; an
+// attachment through it ends. One hold of the card lock.
 static VOID
 AnywayEvtControlFileCleanup(_In_ WDFFILEOBJECT FileObject)
 {
-    KIRQL irql;
-    ULONG attached;
-
-    KeAcquireSpinLock(&AnywayCard.Lock, &irql);
-    attached = pk_slot_file_closed(&AnywayCard.Slot, (ULONG_PTR)FileObject);
-    KeReleaseSpinLock(&AnywayCard.Lock, irql);
-    if (attached != 0) {
-        (VOID)AnywayDetach(STATUS_CANCELLED, FileObject);
-    }
+    (VOID)AnywayDetachEx(STATUS_CANCELLED, FileObject, TRUE);
 }
 
 static NTSTATUS
@@ -303,6 +323,10 @@ AnywayAttach(_In_ WDFREQUEST Request, _In_ size_t OutputLength, _In_ size_t Inpu
     ULONG pid = 0;
     ULONG serial = 0;
     LONGLONG now;
+    WDFFILEOBJECT fileObject;
+    PANYWAY_FILE_CONTEXT file;
+    ULONG claim;
+    ULONG keep;
 
     RtlZeroMemory(&init, sizeof(init));
     RtlZeroMemory(&view, sizeof(view));
@@ -333,16 +357,27 @@ AnywayAttach(_In_ WDFREQUEST Request, _In_ size_t OutputLength, _In_ size_t Inpu
         return STATUS_INVALID_PARAMETER;
     }
 
+    // The file object it came through (every request on this control
+    // device has one: it has a file object configuration).
+    fileObject = WdfRequestGetFileObject(Request);
+    if (fileObject == NULL) {
+        return STATUS_INVALID_DEVICE_REQUEST;
+    }
+    file = AnywayGetFileContext(fileObject);
+
     // 1. The claim, under the lock: from here on every other ATTACH is
     // refused (CLAIMING), and the configuration is the one this start read.
+    // A file whose cleanup has already run is refused (review C-1).
     KeAcquireSpinLock(&AnywayCard.Lock, &irql);
     if (!AnywayCard.Started) {
         status = STATUS_DEVICE_NOT_READY;
-    } else if (pk_slot_claim(&AnywayCard.Slot, (ULONG_PTR)WdfRequestGetFileObject(Request)) !=
-               PK_SLOT_OK) {
-        status = STATUS_DEVICE_BUSY;
     } else {
-        status = STATUS_SUCCESS;
+        claim = pk_slot_claim(&AnywayCard.Slot, (ULONG_PTR)fileObject, file->Closed);
+        status = claim == PK_SLOT_OK       ? STATUS_SUCCESS
+                 : claim == PK_SLOT_CLOSED ? STATUS_CANCELLED
+                                           : STATUS_DEVICE_BUSY;
+    }
+    if (NT_SUCCESS(status)) {
         serial = AnywayCard.StartSerial;
         init.Inputs = AnywayCard.Inputs;
         init.Outputs = AnywayCard.Outputs;
@@ -379,10 +414,10 @@ AnywayAttach(_In_ WDFREQUEST Request, _In_ size_t OutputLength, _In_ size_t Inpu
     if (NT_SUCCESS(status)) {
         if (!AnywayCard.Started || AnywayCard.StartSerial != serial) {
             status = STATUS_DEVICE_NOT_READY; // stopped, or restarted with a new configuration
-        } else if (pk_slot_keep_check(&AnywayCard.Slot) != PK_SLOT_OK) {
+        } else if (pk_slot_keep_check(&AnywayCard.Slot, file->Closed) != PK_SLOT_OK) {
             // The handle this ATTACH came through was closed after the
-            // claim (its cleanup marked the claim): nobody is left to
-            // cancel a kept request, so it is not kept (review N-1).
+            // claim (its cleanup set Closed): nobody is left to cancel a
+            // kept request, so it is not kept (review N-1).
             status = STATUS_CANCELLED;
         } else {
             // Under the lock: a cancel callback cannot run before the request
@@ -392,8 +427,10 @@ AnywayAttach(_In_ WDFREQUEST Request, _In_ size_t OutputLength, _In_ size_t Inpu
         }
         if (NT_SUCCESS(status)) {
             // CLAIMING to ATTACHED; cannot refuse: checked above under the
-            // same hold of the lock.
-            (VOID)pk_slot_keep(&AnywayCard.Slot);
+            // same hold of the lock (review M-2: asserted).
+            keep = pk_slot_keep(&AnywayCard.Slot, file->Closed);
+            NT_ASSERT(keep == PK_SLOT_OK);
+            UNREFERENCED_PARAMETER(keep);
             AnywayCard.AttachRequest = Request;
             AnywayCard.View = view;
             AnywayCard.CopyView = view; // no copy uses it: not attached, not draining

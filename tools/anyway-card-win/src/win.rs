@@ -39,6 +39,8 @@ const ERROR_NOT_READY: u32 = 21;
 const ERROR_BUSY: u32 = 170;
 const ERROR_OPERATION_ABORTED: u32 = 995;
 const ERROR_DEVICE_REMOVED: u32 = 1617;
+/// Not a Win32 code: a thread that sent a request panicked (review M-5).
+const SENDER_PANICKED: u32 = u32::MAX;
 
 pub fn qpc() -> u64 {
     let mut v = 0i64;
@@ -1199,7 +1201,7 @@ fn ioctl_fuzzer(seed: u64, stop: &AtomicBool) -> Tally {
                     }
                 })
                 .join()
-                .unwrap_or(0);
+                .unwrap_or(SENDER_PANICKED);
                 if sent == ERROR_IO_PENDING.0 {
                     // SAFETY: the OVERLAPPED of that request.
                     let done = unsafe { WaitForSingleObject(event.0, 2000) }.0 == 0;
@@ -1226,6 +1228,11 @@ fn ioctl_fuzzer(seed: u64, stop: &AtomicBool) -> Tally {
                     }
                 } else {
                     tally.add("ATTACH from an exiting thread", sent);
+                    if sent == SENDER_PANICKED {
+                        tally
+                            .wrong
+                            .push("ATTACH from an exiting thread: sender panicked".into());
+                    }
                     if sent == ERROR_SUCCESS {
                         tally
                             .wrong
@@ -1355,12 +1362,27 @@ fn ioctl_fuzzer(seed: u64, stop: &AtomicBool) -> Tally {
                 }
             }
             13 => {
-                // ATTACH with its only handle closed meanwhile, from another
-                // thread (review N-1): the cleanup can run while the driver
-                // is between the claim and the keep. Whatever the order,
-                // the ATTACH must end once the handle is gone (refused,
-                // or kept and then ended by the cleanup), never stay
-                // pending with the card claimed.
+                // ATTACH with its only handle closed meanwhile (review N-1,
+                // C-1, I-1, I-2). The cleanup can run before the request
+                // reaches the driver (while the I/O manager locks the
+                // 16 MiB buffer), between the claim and the keep, or after
+                // the keep. Whatever the order, the ATTACH must end once
+                // the handle is gone, never stay pending with the card
+                // claimed.
+                //
+                // This (long-lived) thread sends the ATTACH: a thread's
+                // exit cancels its I/O, which would hide a stuck request
+                // (I-1). A helper thread closes the handle. The handle is
+                // this case's own, opened for it and closed only by the
+                // helper, after this thread signals that it is about to
+                // call DeviceIoControl and the system has marked the
+                // OVERLAPPED pending (Learn, OVERLAPPED: "When the request
+                // is issued, the system sets this member to
+                // STATUS_PENDING"), plus at least 20 us, so that no other
+                // thread can be given the same handle value before the
+                // call has looked it up (I-2; a close that still came
+                // first fails the call with ERROR_INVALID_HANDLE, counted
+                // as neutral).
                 let case = "ATTACH, handle closed meanwhile";
                 let Ok(c6) = Card::open() else {
                     continue;
@@ -1381,58 +1403,63 @@ fn ioctl_fuzzer(seed: u64, stop: &AtomicBool) -> Tally {
                     abi: abi::ABI,
                     flags: 0,
                 };
-                // This thread closes the handle itself, below.
+                // The helper closes the handle: take it out of c6.
                 let h = c6.handle().0 as usize;
                 std::mem::forget(c6);
-                let (buf, ovp) = (pages.ptr as usize, &*ov as *const OVERLAPPED as usize);
-                let sender = std::thread::spawn(move || {
-                    // SAFETY: the pages and OVERLAPPED outlive the request:
-                    // the caller waits for it before dropping them.
-                    let r = unsafe {
-                        DeviceIoControl(
-                            HANDLE(h as *mut c_void),
-                            abi::IOCTL_ATTACH,
-                            Some((&input as *const AttachIn).cast()),
-                            abi::ATTACH_IN_BYTES as u32,
-                            Some(buf as *mut c_void),
-                            REGION_BYTES as u32,
-                            None,
-                            Some(ovp as *mut OVERLAPPED),
-                        )
-                    };
-                    match r {
-                        Ok(()) => ERROR_SUCCESS,
-                        Err(e) => win32(&e),
+                let internal = &ov.Internal as *const usize as usize;
+                let delay_us = 20 + rng.below(3000);
+                let go = Arc::new(std::sync::Barrier::new(2));
+                let go2 = go.clone();
+                let closer = std::thread::spawn(move || {
+                    go2.wait();
+                    let internal = internal as *const usize;
+                    let spin_until = Instant::now() + Duration::from_millis(100);
+                    // SAFETY: the OVERLAPPED outlives this thread (joined
+                    // below before it can be dropped).
+                    while unsafe { internal.read_volatile() } != 0x103
+                        && Instant::now() < spin_until
+                    {
+                        std::hint::spin_loop();
                     }
+                    let t0 = Instant::now();
+                    while t0.elapsed() < Duration::from_micros(delay_us) {
+                        std::hint::spin_loop();
+                    }
+                    // SAFETY: the handle opened above for this case only,
+                    // closed once, here.
+                    let _ = unsafe { CloseHandle(HANDLE(h as *mut c_void)) };
                 });
-                // DeviceIoControl stores STATUS_PENDING in Internal before
-                // it enters the kernel (unverified: observed behaviour, not
-                // documented), so wait for that, then close after a random
-                // delay that spans the driver's claim-to-keep window (the
-                // I/O manager locks 16 MiB first). A close before the
-                // request reached the driver just fails it (invalid handle).
-                let internal = &ov.Internal as *const usize;
-                let spin_until = Instant::now() + Duration::from_millis(100);
-                // SAFETY: reads a field of the OVERLAPPED this thread owns.
-                while unsafe { internal.read_volatile() } != 0x103 && Instant::now() < spin_until {
-                    std::hint::spin_loop();
+                go.wait();
+                // SAFETY: the pages and OVERLAPPED outlive the request: it
+                // is waited for below before they are dropped (or they are
+                // leaked if it never ends).
+                let sent = match unsafe {
+                    DeviceIoControl(
+                        HANDLE(h as *mut c_void),
+                        abi::IOCTL_ATTACH,
+                        Some((&input as *const AttachIn).cast()),
+                        abi::ATTACH_IN_BYTES as u32,
+                        Some(pages.ptr.cast()),
+                        REGION_BYTES as u32,
+                        None,
+                        Some(&*ov as *const OVERLAPPED as *mut OVERLAPPED),
+                    )
+                } {
+                    Ok(()) => ERROR_SUCCESS,
+                    Err(e) => win32(&e),
+                };
+                if closer.join().is_err() {
+                    tally.wrong.push(format!("{case}: closing thread panicked"));
                 }
-                let delay = Duration::from_micros(rng.below(3000));
-                let t0 = Instant::now();
-                while t0.elapsed() < delay {
-                    std::hint::spin_loop();
-                }
-                // SAFETY: the handle opened above, closed once, here.
-                let _ = unsafe { CloseHandle(HANDLE(h as *mut c_void)) };
-                let sent = sender.join().unwrap_or(0);
                 if sent == ERROR_IO_PENDING.0 {
                     // SAFETY: the event of that request.
                     let done = unsafe { WaitForSingleObject(event.0, 2000) }.0 == 0;
                     if !done {
-                        tally
-                            .wrong
-                            .push("ATTACH outlived its closed handle by 2 s (N-1)".into());
-                        // Nothing can cancel it now but this thread's exit:
+                        tally.wrong.push(format!(
+                            "{case}: ATTACH outlived its closed handle by 2 s \
+                             (card left claimed; close after {delay_us} us)"
+                        ));
+                        // Nothing can end it now but this thread's exit:
                         // keep its buffers for the rest of the run.
                         std::mem::forget(pages);
                         std::mem::forget(ov);
@@ -1440,12 +1467,14 @@ fn ioctl_fuzzer(seed: u64, stop: &AtomicBool) -> Tally {
                         continue;
                     }
                     // SAFETY: as above; the request is complete.
-                    let status = unsafe { internal.read_volatile() } as u32;
+                    let status = unsafe { (internal as *const usize).read_volatile() } as u32;
                     tally.add("ATTACH, handle closed: NTSTATUS", status);
                     if status == 0 {
                         tally.wrong.push(format!("{case}: completed with success"));
                     }
                 } else {
+                    // At once: refused (busy, not ready, cancelled for a
+                    // closed file) or invalid handle (closed first).
                     tally.add(case, sent);
                     if sent == ERROR_SUCCESS {
                         tally.wrong.push(format!("{case}: success at once"));

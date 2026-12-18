@@ -5,21 +5,26 @@
 //! state machine the driver steps under its card lock (control.c).
 //!
 //! ```text
-//!            claim                 keep (handle still open)
+//!            claim (file open)     keep (file still open)
 //!   Free ------------> Claiming ---------------------------> Attached
 //!    ^                  |   |                                    |
-//!    |   abandon, or    |   | the claiming handle's cleanup:     | detach, cancel
-//!    +------------------+   | keep refuses (Closed), slot Free   v
+//!    |   abandon, or    |   | file closed: keep refuses          | detach, cancel
+//!    +------------------+   | (Closed), slot Free                v
 //!    |                                                       Draining
 //!    +------------------------- drained -------------------------+
 //! ```
 //!
 //! An ATTACH claims the card, writes the region's header with no lock
 //! held, then keeps its request. The handle it came through can be closed
-//! in between (stage-3 review item N-1): its cleanup then finds no
-//! attachment to end, and a keep that did not know would leave the card
-//! claimed by a request nobody will cancel. So the cleanup marks the claim
-//! (`file_closed`) and the keep refuses it, which frees the slot.
+//! at any point of that: before the request reaches the driver (while the
+//! I/O manager locks the buffer), between the claim and the keep, or
+//! after the keep (stage-3 review items N-1 and C-1). Whether the file
+//! object's cleanup has run is a flag the driver keeps per file object
+//! (its WDF context), set by the cleanup under the card lock; the driver
+//! passes it to `claim` and `keep`, which refuse a closed file
+//! (`PK_SLOT_CLOSED`). So a request is never kept on a file whose
+//! cleanup has run: either the cleanup came first and the ATTACH is
+//! refused, or the keep came first and the cleanup ends the attachment.
 //!
 //! `file` is the WDFFILEOBJECT handle the ATTACH came through, compared
 //! only. The functions take no lock: the caller holds the card lock.
@@ -39,7 +44,7 @@ pub const PK_SLOT_DRAINING: u32 = 3;
 pub const PK_SLOT_OK: u32 = 0;
 /// Claim refused: the slot is not free.
 pub const PK_SLOT_BUSY: u32 = 1;
-/// Keep refused: the claiming handle was closed meanwhile.
+/// Claim or keep refused: the file was closed (its cleanup has run).
 pub const PK_SLOT_CLOSED: u32 = 2;
 /// Keep refused: there is no claim to keep.
 pub const PK_SLOT_NOT_CLAIMING: u32 = 3;
@@ -50,8 +55,8 @@ pub const PK_SLOT_NOT_CLAIMING: u32 = 3;
 pub struct Slot {
     /// One of `PK_SLOT_FREE` .. `PK_SLOT_DRAINING`.
     pub state: u32,
-    /// `Claiming` only: 1 once the claiming handle's cleanup has run.
-    pub file_closed: u32,
+    /// Zero; keeps `file` at offset 8 on every target.
+    pub reserved: u32,
     /// The file object of the claim or attachment; 0 when `Free` or
     /// `Draining`.
     pub file: usize,
@@ -62,35 +67,40 @@ impl Slot {
     pub const fn new() -> Slot {
         Slot {
             state: PK_SLOT_FREE,
-            file_closed: 0,
+            reserved: 0,
             file: 0,
         }
     }
 
     fn clear(&mut self, state: u32) {
         self.state = state;
-        self.file_closed = 0;
+        self.reserved = 0;
         self.file = 0;
     }
 
-    /// An ATTACH through `file` claims the card: `PK_SLOT_OK` (now
-    /// `Claiming`) or `PK_SLOT_BUSY` (claimed, attached or draining).
-    pub fn claim(&mut self, file: usize) -> u32 {
+    /// An ATTACH through `file` claims the card. `closed`: that file's
+    /// cleanup has run. Returns `PK_SLOT_OK` (now `Claiming`),
+    /// `PK_SLOT_CLOSED` or `PK_SLOT_BUSY` (claimed, attached or draining);
+    /// a refusal changes nothing.
+    pub fn claim(&mut self, file: usize, closed: bool) -> u32 {
+        if closed {
+            return PK_SLOT_CLOSED;
+        }
         if self.state != PK_SLOT_FREE {
             return PK_SLOT_BUSY;
         }
         self.state = PK_SLOT_CLAIMING;
-        self.file_closed = 0;
         self.file = file;
         PK_SLOT_OK
     }
 
-    /// Whether the claim may be kept now, without changing anything:
-    /// `PK_SLOT_OK`, `PK_SLOT_CLOSED` or `PK_SLOT_NOT_CLAIMING`.
-    pub fn keep_check(&self) -> u32 {
+    /// Whether the claim may be kept now (`closed`: the claiming file's
+    /// cleanup has run), without changing anything: `PK_SLOT_OK`,
+    /// `PK_SLOT_CLOSED` or `PK_SLOT_NOT_CLAIMING`.
+    pub fn keep_check(&self, closed: bool) -> u32 {
         if self.state != PK_SLOT_CLAIMING {
             PK_SLOT_NOT_CLAIMING
-        } else if self.file_closed != 0 {
+        } else if closed {
             PK_SLOT_CLOSED
         } else {
             PK_SLOT_OK
@@ -98,10 +108,10 @@ impl Slot {
     }
 
     /// Keeps the claim (`Attached`) if `keep_check` allows it, and returns
-    /// what `keep_check` returned. A claim whose handle was closed is
+    /// what `keep_check` returned. A claim whose file was closed is
     /// dropped (`Free`).
-    pub fn keep(&mut self) -> u32 {
-        let r = self.keep_check();
+    pub fn keep(&mut self, closed: bool) -> u32 {
+        let r = self.keep_check(closed);
         if r == PK_SLOT_OK {
             self.state = PK_SLOT_ATTACHED;
         } else if r == PK_SLOT_CLOSED {
@@ -118,21 +128,6 @@ impl Slot {
         }
     }
 
-    /// The handle `file` was cleaned up (its last user handle closed). A
-    /// claim through it is marked so that its keep refuses. Returns true if
-    /// an attachment through it is to be ended (the caller detaches).
-    pub fn file_closed(&mut self, file: usize) -> bool {
-        if self.file != file {
-            return false;
-        }
-        if self.state == PK_SLOT_CLAIMING {
-            self.file_closed = 1;
-            false
-        } else {
-            self.state == PK_SLOT_ATTACHED
-        }
-    }
-
     /// Ends the attachment, if there is one and it was made through `file`
     /// (or `file` is 0: any). Returns true if it ended one (now
     /// `Draining`).
@@ -146,7 +141,7 @@ impl Slot {
 
     /// The kept request was cancelled and goes to be completed: `Draining`
     /// (from `Attached`, or staying so after a detach). A claim in progress
-    /// is left alone.
+    /// is left alone (no path reaches it; the driver asserts so).
     pub fn cancelled(&mut self) {
         if self.state != PK_SLOT_CLAIMING {
             self.clear(PK_SLOT_DRAINING);
@@ -169,14 +164,16 @@ impl Default for Slot {
 }
 
 // The C surface: each takes the slot pointer and does nothing for null.
+// `closed` is a C BOOLEAN: any non-zero value is true.
 
 /// `Slot::claim`; `PK_SLOT_BUSY` for null.
 ///
 /// # Safety
 /// `slot` is null or points to a `PK_SLOT`.
 #[no_mangle]
-pub unsafe extern "C" fn pk_slot_claim(slot: *mut Slot, file: usize) -> u32 {
-    slot.as_mut().map_or(PK_SLOT_BUSY, |s| s.claim(file))
+pub unsafe extern "C" fn pk_slot_claim(slot: *mut Slot, file: usize, closed: u8) -> u32 {
+    slot.as_mut()
+        .map_or(PK_SLOT_BUSY, |s| s.claim(file, closed != 0))
 }
 
 /// `Slot::keep_check`; `PK_SLOT_NOT_CLAIMING` for null.
@@ -184,9 +181,9 @@ pub unsafe extern "C" fn pk_slot_claim(slot: *mut Slot, file: usize) -> u32 {
 /// # Safety
 /// As `pk_slot_claim`.
 #[no_mangle]
-pub unsafe extern "C" fn pk_slot_keep_check(slot: *const Slot) -> u32 {
+pub unsafe extern "C" fn pk_slot_keep_check(slot: *const Slot, closed: u8) -> u32 {
     slot.as_ref()
-        .map_or(PK_SLOT_NOT_CLAIMING, |s| s.keep_check())
+        .map_or(PK_SLOT_NOT_CLAIMING, |s| s.keep_check(closed != 0))
 }
 
 /// `Slot::keep`; `PK_SLOT_NOT_CLAIMING` for null.
@@ -194,8 +191,9 @@ pub unsafe extern "C" fn pk_slot_keep_check(slot: *const Slot) -> u32 {
 /// # Safety
 /// As `pk_slot_claim`.
 #[no_mangle]
-pub unsafe extern "C" fn pk_slot_keep(slot: *mut Slot) -> u32 {
-    slot.as_mut().map_or(PK_SLOT_NOT_CLAIMING, |s| s.keep())
+pub unsafe extern "C" fn pk_slot_keep(slot: *mut Slot, closed: u8) -> u32 {
+    slot.as_mut()
+        .map_or(PK_SLOT_NOT_CLAIMING, |s| s.keep(closed != 0))
 }
 
 /// `Slot::abandon`.
@@ -207,16 +205,6 @@ pub unsafe extern "C" fn pk_slot_abandon(slot: *mut Slot) {
     if let Some(s) = slot.as_mut() {
         s.abandon();
     }
-}
-
-/// `Slot::file_closed`: 1 if the caller is to end an attachment through
-/// `file`, else 0.
-///
-/// # Safety
-/// As `pk_slot_claim`.
-#[no_mangle]
-pub unsafe extern "C" fn pk_slot_file_closed(slot: *mut Slot, file: usize) -> u32 {
-    slot.as_mut().map_or(0, |s| s.file_closed(file) as u32)
 }
 
 /// `Slot::detach`: 1 if it ended an attachment, else 0.

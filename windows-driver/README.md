@@ -122,11 +122,15 @@ linked into the driver).
   until then a new ATTACH is refused as busy. Who holds the claim (free,
   claiming, attached, draining, and the handle it came through) is a small
   state machine in the Rust core (`core/src/slot.rs`, `pk_slot_*`), stepped
-  under the card lock and tested on its own. If the ATTACH's handle is
-  closed between the claim and the keep, the handle's cleanup finds nothing
-  to end, so it marks the claim and the keep refuses the ATTACH with
-  `STATUS_CANCELLED`, freeing the card (review N-1; before, the request
-  stayed pending and the card claimed until the sending thread ended). The kernel never reads back what it wrote to the
+  under the card lock and tested on its own. The ATTACH's handle can be
+  closed at any point: Windows sends the cleanup when the last handle is
+  closed even with requests outstanding, so possibly before the request
+  reaches the driver, between the claim and the keep, or after. The
+  cleanup sets a "closed" flag in the file object's context and ends an
+  attachment through it, in one hold of the card lock; the claim and the
+  keep refuse a closed file with `STATUS_CANCELLED`, leaving the card free
+  (review N-1, C-1; before, the request could stay pending and the card
+  claimed until the sending thread ended). The kernel never reads back what it wrote to the
   region; every field the owner can write is read once and validated
   (design §4).
 - **Control device.** A KMDF control device made at device add and deleted

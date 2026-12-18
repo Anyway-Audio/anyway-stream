@@ -160,7 +160,7 @@ typedef struct _PK_VIEW {
 // be read directly under the same lock. All zero is PK_SLOT_FREE.
 typedef struct _PK_SLOT {
     ULONG State;      // PK_SLOT_FREE .. PK_SLOT_DRAINING
-    ULONG FileClosed; // claiming only: the claiming handle was cleaned up
+    ULONG Reserved;   // zero
     ULONG_PTR File;   // the WDFFILEOBJECT of the claim or attachment
 } PK_SLOT, *PPK_SLOT;
 
@@ -239,16 +239,15 @@ void pk_render(PPK_VIEW View, ULONGLONG Frame, const UCHAR *Source, ULONG Frames
 ULONG pk_capture(PPK_VIEW View, ULONGLONG Frame, PUCHAR Destination, ULONG Frames,
                  ULONG Format, ULONG Channels);
 // The attachment slot (slot.rs), each called with the card lock held.
-// Claim: PK_SLOT_OK or PK_SLOT_BUSY. Keep: PK_SLOT_OK (now attached),
-// PK_SLOT_CLOSED (the claiming handle was closed; the slot is free again)
-// or PK_SLOT_NOT_CLAIMING; keep_check answers the same without a change.
-// FileClosed: marks a claim through File, and returns 1 if an attachment
-// through File is to be ended. Detach (File 0: any): 1 if it ended one.
-ULONG pk_slot_claim(PPK_SLOT Slot, ULONG_PTR File);
-ULONG pk_slot_keep_check(const PK_SLOT *Slot);
-ULONG pk_slot_keep(PPK_SLOT Slot);
+// Closed is the file object's "cleanup has run" flag (its context).
+// Claim: PK_SLOT_OK, PK_SLOT_CLOSED or PK_SLOT_BUSY (a refusal changes
+// nothing). Keep: PK_SLOT_OK (now attached), PK_SLOT_CLOSED (the slot is
+// free again) or PK_SLOT_NOT_CLAIMING; keep_check answers the same
+// without a change. Detach (File 0: any): 1 if it ended one.
+ULONG pk_slot_claim(PPK_SLOT Slot, ULONG_PTR File, BOOLEAN Closed);
+ULONG pk_slot_keep_check(const PK_SLOT *Slot, BOOLEAN Closed);
+ULONG pk_slot_keep(PPK_SLOT Slot, BOOLEAN Closed);
 void pk_slot_abandon(PPK_SLOT Slot);
-ULONG pk_slot_file_closed(PPK_SLOT Slot, ULONG_PTR File);
 ULONG pk_slot_detach(PPK_SLOT Slot, ULONG_PTR File);
 void pk_slot_cancelled(PPK_SLOT Slot);
 void pk_slot_drained(PPK_SLOT Slot);

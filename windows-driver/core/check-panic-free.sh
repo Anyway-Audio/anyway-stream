@@ -25,7 +25,7 @@ if printf '%s\n' "$syms" | grep -Eq 'U (__chkstk|__rust_probestack)'; then
     exit 1
 fi
 for f in pk_clock_init pk_clock_advance pk_frame_at pk_qpc_at pk_attach_init pk_attach_publish \
-         pk_slot_claim pk_slot_keep_check pk_slot_keep pk_slot_abandon pk_slot_file_closed \
+         pk_slot_claim pk_slot_keep_check pk_slot_keep pk_slot_abandon \
          pk_slot_detach pk_slot_cancelled pk_slot_drained \
          pk_publish_card_time pk_publish_status pk_publish_timing pk_input_missing \
          pk_render pk_capture; do

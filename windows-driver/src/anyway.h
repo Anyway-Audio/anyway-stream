@@ -139,8 +139,9 @@ typedef struct _ANYWAY_CARD {
     // header (other ATTACHes are refused), ATTACHED exactly while
     // AttachRequest is set, DRAINING from a detach until the copy thread
     // has completed the request. It also holds the file object the claim
-    // or attachment came through: that handle's cleanup ends the
-    // attachment, or makes the claim's keep refuse (review N-1).
+    // or attachment came through. That handle's cleanup sets the file's
+    // Closed flag (ANYWAY_FILE_CONTEXT) and ends an attachment through
+    // it; a claim or keep on a closed file is refused (review N-1, C-1).
     // View is used under Lock (publishing the card time); CopyView, a copy
     // made at attach, only by the copy thread, outside Lock. A detach
     // leaves ATTACHED under Lock and hands the request to the copy thread
@@ -186,6 +187,16 @@ extern ANYWAY_CARD AnywayCard;
 
 // Whether an owner is attached (the card lock held).
 #define ANYWAY_ATTACHED() (AnywayCard.Slot.State == PK_SLOT_ATTACHED)
+
+// The context of each of the control device's file objects (one per
+// open handle; WdfDeviceInitSetFileObjectConfig in control.c). Closed is
+// set by EvtFileCleanup under the card lock and read under it by ATTACH:
+// a request on a file whose cleanup has run is never kept (review C-1).
+typedef struct _ANYWAY_FILE_CONTEXT {
+    BOOLEAN Closed;          // [lock]
+} ANYWAY_FILE_CONTEXT, *PANYWAY_FILE_CONTEXT;
+
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(ANYWAY_FILE_CONTEXT, AnywayGetFileContext)
 
 typedef struct _ANYWAY_DEVICE_CONTEXT {
     ACXCIRCUIT Render;
