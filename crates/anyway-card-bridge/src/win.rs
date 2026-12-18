@@ -25,10 +25,12 @@
 use std::cell::Cell;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use anyway_card_layout::{
-    CardTime, ClockTarget, OpenError, Region, HOST_CLOCK_QPC, MAX_CHANNELS, REGION_BYTES,
+    CardTime, ClockTarget, OpenError, Region, HOST_CLOCK_QPC, LAYOUT_VERSION, MAX_CHANNELS,
+    REGION_BYTES,
 };
 use anyway_stream::net::local_now_ns;
 use windows_sys::Win32::Foundation::{
@@ -57,11 +59,14 @@ const MOST_CHANNELS: usize = MAX_CHANNELS as usize;
 /// The least input lead the bridge keeps on the Windows card, in frames
 /// (5 ms): more than the driver asks for by default (144). The driver's
 /// copy thread reads the input ring for the frames its tick has passed,
-/// and the bridge's pass can come a few milliseconds late on a busy
-/// machine (its thread is in MMCSS, which is not a deadline); a frame
-/// written after the driver read it is missed. Receives are then read at
-/// least this plus 3 ms (a packet and 2 ms) behind their timestamps: 8 ms,
-/// under the command's default link offset of 10 ms.
+/// and the bridge's pass can come late on a busy machine (its thread is in
+/// MMCSS, which is not a deadline); a frame written after the driver read
+/// it is missed. Measured on the bench (two 600 s runs): the least lead
+/// left when the driver read was 113 to 167 frames of these 240, so passes
+/// took up to about 127 frames of it; at the driver's 144 the margin
+/// would have been about 17 frames. Receives are then read at least this
+/// plus 3 ms (a packet and 2 ms) behind their timestamps: 8 ms, under the
+/// command's default link offset of 10 ms.
 pub const WIN_INPUT_LEAD: u32 = 240;
 
 /// The least output lag the bridge keeps on the Windows card, in frames
@@ -69,9 +74,11 @@ pub const WIN_INPUT_LEAD: u32 = 240;
 /// writes the render stream's frames to the output ring when its copy
 /// thread's tick passes them; a tick late by more than the lag would leave
 /// the bridge reading frames not yet written, which it reads once, as
-/// silence. Ticks more than 2 ms apart are counted by the driver
-/// (`late_ticks`) and were a few hundred in 11 minutes on the bench. A
-/// send is then cut this much later than the card played it.
+/// silence. The driver counts ticks more than 2 ms apart (`late_ticks`:
+/// 389 of 643,384 in a 600 s bench run) but not the worst gap, so this is
+/// a margin, not a measured need: the least margin this side saw at its
+/// reads is in [`win_card_stats`] (`least_output_margin`), for sizing it.
+/// A send is cut this much later than the card played it.
 pub const WIN_OUTPUT_LAG: u32 = 480;
 
 /// How long the driver may take to show that it kept an ATTACH.
@@ -103,7 +110,6 @@ mod abi {
     );
 
     /// QUERY's status bit for a started device (checked with the header).
-    #[cfg(test)]
     pub const STATUS_STARTED: u32 = 0x1;
     pub const CARD_INFO_BYTES: usize = 152;
     pub const ATTACH_IN_BYTES: usize = 8;
@@ -290,43 +296,63 @@ fn read_pair() -> (i64, u64, i64) {
 /// A pair whose two local readings are further apart than this is not
 /// taken: the counter was read somewhere in the bracket, so its midpoint
 /// may be off by half of it (the thread was interrupted in the middle).
-/// On the bench the widest of 30 s of pairs read 1 ms apart was 1.8 us;
-/// one 9 us wide put the difference 2.7 us off.
+/// On the bench the widest of 30 s of pairs read 1 ms apart was 1.8 us,
+/// and a first pair read with no limit put the difference 2.7 us off.
 const PAIR_BRACKET_NS: i64 = 2_000;
 
-/// Two pairs within [`PAIR_BRACKET_NS`] differ by at most half of it each,
-/// plus the rounding of two 100 ns counts: a move of less than this is
-/// theirs, and kept out. A larger move is taken at once (a step: the
-/// machine slept, and unbiased interrupt time left the sleep out). On the
-/// bench the difference stayed within 600 ns over 30 s.
-const OFFSET_STEP_NS: i64 = 3_000;
+/// A move of the difference larger than this is a jump, taken at once and
+/// counted: the machine slept, and unbiased interrupt time left the sleep
+/// out (a sleep is seconds; the readings' own scatter is under 1 us).
+const OFFSET_JUMP_NS: i64 = 100_000;
+
+/// Smaller moves are followed slowly: each narrow pair moves the held
+/// difference by 1/2^this of its distance from it. A pair comes once a
+/// pass (1 ms), so the held difference follows a drift with a time
+/// constant of about 4 s, and the pairs' scatter (600 ns over 30 s on the
+/// bench) moves it by a few nanoseconds: under 0.01 ppm, against the
+/// card's 1 ppm settling rule.
+const FILTER_SHIFT: u32 = 12;
+
+/// Fraction bits of the held difference, so that the filter's small moves
+/// add up.
+const FRACTION_BITS: u32 = 16;
 
 /// Pairs read when the clock is made, the narrowest taken: the first
-/// difference is kept from then on, so it is read with care.
+/// difference is where the filter starts.
 const FIRST_PAIRS: usize = 32;
 
 /// The library's local clock (unbiased interrupt time) against the
 /// performance counter the card's times are in: `local - counter`, in
 /// nanoseconds, read side by side each pass ([`QpcClock::refresh`]).
 ///
-/// The difference is kept until it moves by more than [`OFFSET_STEP_NS`],
-/// so that the rounding of two 100 ns counts does not shake the card's
-/// line from pass to pass. (Whether the two clocks drift apart at all
-/// while the machine is awake is not documented; the bench test
-/// `the_local_clock_and_the_counter_keep_their_difference` measures it.)
+/// The difference follows slow drift through a filter
+/// ([`FILTER_SHIFT`]), so that neither the pairs' scatter nor a drift
+/// makes a step in the card's line, and takes a jump
+/// ([`OFFSET_JUMP_NS`]) at once. (Whether the two clocks drift apart at
+/// all while the machine is awake is not documented; the bench test
+/// `the_local_clock_and_the_counter_keep_their_difference` measures it,
+/// and [`win_card_stats`] says what a run saw.)
 pub(crate) struct QpcClock {
     per_second: u64,
-    offset_ns: Cell<i64>,
+    /// The held difference, in nanoseconds << [`FRACTION_BITS`].
+    held: Cell<i128>,
+    /// Jumps taken.
+    jumps: Cell<u64>,
     /// The local clock, the counter, the local clock again.
     read: fn() -> (i64, u64, i64),
     /// The counter alone.
     now: fn() -> u64,
+    /// This machine's clocks: what they do is told in [`win_card_stats`].
+    system: bool,
 }
 
 impl QpcClock {
     /// This machine's clocks.
     fn system() -> QpcClock {
-        QpcClock::new(qpc_frequency(), read_pair, qpc_now)
+        let mut clock = QpcClock::new(qpc_frequency(), read_pair, qpc_now);
+        clock.system = true;
+        stats::started(clock.offset_ns());
+        clock
     }
 
     /// Clocks read by `read` (local before, counter, local after) and
@@ -339,9 +365,11 @@ impl QpcClock {
     ) -> QpcClock {
         let clock = QpcClock {
             per_second: per_second.max(1),
-            offset_ns: Cell::new(0),
+            held: Cell::new(0),
+            jumps: Cell::new(0),
             read,
             now,
+            system: false,
         };
         // The narrowest of the first pairs (any, if none is in order).
         let first = (0..FIRST_PAIRS)
@@ -349,10 +377,18 @@ impl QpcClock {
             .filter(|&(before, _, after)| after >= before)
             .min_by_key(|&(before, _, after)| after - before)
             .unwrap_or_else(|| (clock.read)());
+        clock.hold(clock.offset_of(first.0, first.1, first.2));
         clock
-            .offset_ns
-            .set(clock.offset_of(first.0, first.1, first.2));
-        clock
+    }
+
+    /// Holds `offset_ns` as the difference.
+    fn hold(&self, offset_ns: i64) {
+        self.held.set(i128::from(offset_ns) << FRACTION_BITS);
+    }
+
+    /// The held difference, to the nearest nanosecond.
+    pub(crate) fn offset_ns(&self) -> i64 {
+        ((self.held.get() + (1 << (FRACTION_BITS - 1))) >> FRACTION_BITS) as i64
     }
 
     /// Counter ticks in nanoseconds.
@@ -366,26 +402,121 @@ impl QpcClock {
         before + (after - before) / 2 - self.ticks_to_ns(ticks)
     }
 
-    /// Reads the pair again (once a pass, on the real-time thread: two
-    /// reads of the local clock and one of the counter, no system call
-    /// that blocks) and takes a difference that moved by more than
-    /// [`OFFSET_STEP_NS`].
+    /// Reads the pair again, once a pass on the real-time thread: two
+    /// reads of the local clock (QueryUnbiasedInterruptTimePrecise) and
+    /// one of the counter (QueryPerformanceCounter). Microsoft's pages say
+    /// these read the timer hardware, not that they never block; they take
+    /// no lock of this program's and allocate nothing. A pair within
+    /// [`PAIR_BRACKET_NS`] moves the held difference toward it
+    /// ([`FILTER_SHIFT`]), or to it at once when it jumped by more than
+    /// [`OFFSET_JUMP_NS`].
     pub(crate) fn refresh(&self) {
         let (before, ticks, after) = (self.read)();
         if after < before || after - before > PAIR_BRACKET_NS {
             return;
         }
         let offset = self.offset_of(before, ticks, after);
-        if (offset - self.offset_ns.get()).abs() > OFFSET_STEP_NS {
-            self.offset_ns.set(offset);
+        if (offset - self.offset_ns()).abs() > OFFSET_JUMP_NS {
+            self.hold(offset);
+            self.jumps.set(self.jumps.get() + 1);
+            if self.system {
+                stats::jumped();
+            }
+        } else {
+            let target = i128::from(offset) << FRACTION_BITS;
+            let held = self.held.get();
+            self.held.set(held + ((target - held) >> FILTER_SHIFT));
+        }
+        if self.system {
+            stats::held(self.offset_ns());
         }
     }
 
     /// The counter's tick at local time `local_ns`, to the nearest.
     pub(crate) fn ticks_at(&self, local_ns: i64) -> u64 {
-        let ns = (local_ns - self.offset_ns.get()).max(0) as i128;
+        let ns = (local_ns - self.offset_ns()).max(0) as i128;
         let ticks = (ns * self.per_second as i128 + 500_000_000) / 1_000_000_000;
         ticks.min(u64::MAX as i128) as u64
+    }
+}
+
+/// What the Windows card's clock and output ring did in this process so
+/// far, for a host to tell after a run ([`win_card_stats`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WinCardStats {
+    /// Jumps of the difference between the local clock and the counter
+    /// taken at once (a sleep, say), not followed by the filter.
+    pub clock_jumps: u64,
+    /// The held difference (local clock minus counter, in nanoseconds)
+    /// when the first card clock was made.
+    pub offset_first_ns: i64,
+    /// The held difference last.
+    pub offset_last_ns: i64,
+    /// The least the held difference was.
+    pub offset_least_ns: i64,
+    /// The most the held difference was.
+    pub offset_most_ns: i64,
+    /// The fewest frames the driver had written past the end of an output
+    /// read that it filled (None: no read was filled).
+    pub least_output_margin: Option<u64>,
+}
+
+/// What the Windows card's clock and output ring did in this process so
+/// far: atomics the real-time side stores, read from any thread.
+pub fn win_card_stats() -> WinCardStats {
+    stats::now()
+}
+
+/// The process's [`WinCardStats`]: one card per process, so plain statics.
+mod stats {
+    use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::Relaxed};
+
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    static JUMPS: AtomicU64 = AtomicU64::new(0);
+    static FIRST: AtomicI64 = AtomicI64::new(0);
+    static LAST: AtomicI64 = AtomicI64::new(0);
+    static LEAST: AtomicI64 = AtomicI64::new(i64::MAX);
+    static MOST: AtomicI64 = AtomicI64::new(i64::MIN);
+    static MARGIN: AtomicU64 = AtomicU64::new(u64::MAX);
+
+    /// A card clock was made with difference `offset_ns`.
+    pub(super) fn started(offset_ns: i64) {
+        if !STARTED.swap(true, Relaxed) {
+            FIRST.store(offset_ns, Relaxed);
+        }
+        held(offset_ns);
+    }
+
+    /// The difference held now (real-time thread: stores only).
+    pub(super) fn held(offset_ns: i64) {
+        LAST.store(offset_ns, Relaxed);
+        LEAST.fetch_min(offset_ns, Relaxed);
+        MOST.fetch_max(offset_ns, Relaxed);
+    }
+
+    pub(super) fn jumped() {
+        JUMPS.fetch_add(1, Relaxed);
+    }
+
+    /// An output read filled with `margin` frames written past its end.
+    pub(super) fn output_margin(margin: u64) {
+        MARGIN.fetch_min(margin, Relaxed);
+    }
+
+    pub(super) fn now() -> super::WinCardStats {
+        let started = STARTED.load(Relaxed);
+        let or_zero = |v: i64| if started { v } else { 0 };
+        super::WinCardStats {
+            clock_jumps: JUMPS.load(Relaxed),
+            offset_first_ns: FIRST.load(Relaxed),
+            offset_last_ns: LAST.load(Relaxed),
+            offset_least_ns: or_zero(LEAST.load(Relaxed)),
+            offset_most_ns: or_zero(MOST.load(Relaxed)),
+            least_output_margin: match MARGIN.load(Relaxed) {
+                u64::MAX => None,
+                margin => Some(margin),
+            },
+        }
     }
 }
 
@@ -524,30 +655,128 @@ impl Drop for Pages {
 unsafe impl Send for Pages {}
 
 /// `HasOverlappedIoCompleted` (winbase.h's macro): `Internal` is no longer
-/// `STATUS_PENDING`. The I/O manager writes it on completion, hence the
-/// volatile read. One load: for the real-time thread.
-fn completed(ov: &OVERLAPPED) -> bool {
+/// `STATUS_PENDING`. The I/O manager writes it on completion, behind this
+/// program's back, so it is read through a raw pointer (never a reference
+/// to the OVERLAPPED while the request is pending) and volatile. One load:
+/// for the real-time thread.
+///
+/// # Safety
+/// `ov` points to a live OVERLAPPED.
+unsafe fn completed(ov: *const OVERLAPPED) -> bool {
     const STATUS_PENDING: usize = 0x103;
-    // SAFETY: a plain read of a field of a live OVERLAPPED.
-    unsafe { std::ptr::addr_of!(ov.Internal).read_volatile() != STATUS_PENDING }
+    // SAFETY: the caller's; a field read through the raw pointer.
+    unsafe { std::ptr::addr_of!((*ov).Internal).read_volatile() != STATUS_PENDING }
 }
 
 /// Why an ATTACH did not give the card.
 #[derive(Debug, PartialEq, Eq)]
 enum AttachError {
     /// The driver refused it: the Win32 status (`ERROR_BUSY`: another
-    /// program has the card).
+    /// program has the card, or the last attachment is still ending).
     Refused(u32),
     /// Anything else, in words.
     Other(String),
 }
 
-/// The pending ATTACH, the memory it handed the driver, and the region in
-/// that memory: this process's claim on the card while it lasts.
+/// What the holder thread says of the ATTACH it sent: pending (0), the
+/// driver's refusal (the Win32 error), or this (completed at once, which
+/// the driver never does).
+const SENT_COMPLETED: u32 = u32::MAX;
+
+/// Values the holder thread is given: a handle and two pointers, which
+/// stay valid until the thread is let go (the Attachment holds them).
+struct ForHolder {
+    device: HANDLE,
+    ov: *mut OVERLAPPED,
+    pages: *mut u8,
+}
+
+// SAFETY: the handle and the memory are the Attachment's, which outlives
+// the thread (it joins it); the thread only passes them to DeviceIoControl.
+unsafe impl Send for ForHolder {}
+
+/// The thread that sent the ATTACH, kept until the request has ended:
+/// Windows cancels a thread's pending I/O when the thread exits (ioctl.h:
+/// ATTACH is sent "from a thread that lives as long as the attachment").
+/// Dropping `release` lets it end.
+struct Holder {
+    release: Option<mpsc::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Holder {
+    /// Spawns the thread, which sends ATTACH and says what came of it.
+    fn send_attach(to: ForHolder) -> Result<(Holder, u32), String> {
+        let (sent_tx, sent_rx) = mpsc::sync_channel::<u32>(1);
+        let (release, held) = mpsc::channel::<()>();
+        let thread = std::thread::Builder::new()
+            .name("anyway-card-attach".into())
+            .spawn(move || {
+                let to = to;
+                let input = abi::AttachIn {
+                    abi: abi::ABI,
+                    flags: 0,
+                };
+                // SAFETY: the input is copied by the I/O manager
+                // (buffered); the handle, the pages and the OVERLAPPED are
+                // the Attachment's, alive until the request has ended and
+                // this thread was joined.
+                let sent = unsafe {
+                    DeviceIoControl(
+                        to.device,
+                        abi::IOCTL_ATTACH,
+                        (&input as *const abi::AttachIn).cast::<c_void>(),
+                        abi::ATTACH_IN_BYTES as u32,
+                        to.pages.cast::<c_void>(),
+                        REGION_BYTES as u32,
+                        null_mut(),
+                        to.ov,
+                    )
+                };
+                let said = match sent {
+                    0 => match last_error() {
+                        ERROR_IO_PENDING => 0,
+                        code => code,
+                    },
+                    _ => SENT_COMPLETED,
+                };
+                let _ = sent_tx.send(said);
+                if said == 0 {
+                    // Lives while the request does: until let go.
+                    let _ = held.recv();
+                }
+            })
+            .map_err(|e| format!("could not start the card's attach thread: {e}"))?;
+        let holder = Holder {
+            release: Some(release),
+            thread: Some(thread),
+        };
+        match sent_rx.recv() {
+            Ok(said) => Ok((holder, said)),
+            Err(_) => Err("the card's attach thread ended without a word".into()),
+        }
+    }
+
+    /// Lets the thread end and waits for it. Only once the request ended.
+    fn let_go(&mut self) {
+        self.release.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// The pending ATTACH, the thread that sent it, the memory it handed the
+/// driver, and the region in that memory: this process's claim on the
+/// card while it lasts. Made and dropped on any thread.
 struct Attachment {
-    // Drop ends the request first (`Drop`), then the fields go in this
-    // order: the memory is released only once the driver let it go.
-    ov: Box<OVERLAPPED>,
+    /// From `Box::into_raw`: written by the I/O manager while the request
+    /// is pending, so never borrowed then; freed in Drop once it ended.
+    ov: *mut OVERLAPPED,
+    holder: Option<Holder>,
+    // Drop ends the request and lets the holder go first (`Drop`), then
+    // the fields go in this order: the memory is released only once the
+    // driver let it go.
     _event: Handle,
     pages: Pages,
     device: Device,
@@ -557,10 +786,12 @@ struct Attachment {
 }
 
 impl Attachment {
-    /// Sends ATTACH on `device` and waits (up to [`ATTACH_WAIT`]) for the
-    /// driver to show it kept it: the region's mark, then QUERY naming
-    /// this attach and this process (the success rule of `ioctl.h`: a
-    /// pending request alone does not mean the driver kept it).
+    /// Sends ATTACH on `device`, from a thread of the attachment's own
+    /// (so the caller's thread may end while the card is owned), and waits
+    /// (up to [`ATTACH_WAIT`]) for the driver to show it kept it: the
+    /// region's mark, then QUERY naming this attach and this process (the
+    /// success rule of `ioctl.h`: a pending request alone does not mean
+    /// the driver kept it).
     fn attach(device: Device) -> Result<Attachment, AttachError> {
         let pages = Pages::new().map_err(AttachError::Other)?;
         let event = event()
@@ -568,45 +799,35 @@ impl Attachment {
         // SAFETY: an OVERLAPPED of all zeros is a valid one.
         let mut ov: Box<OVERLAPPED> = Box::new(unsafe { std::mem::zeroed() });
         ov.hEvent = event.0;
-        let input = abi::AttachIn {
-            abi: abi::ABI,
-            flags: 0,
-        };
-        // SAFETY: the input is copied by the I/O manager (buffered); the
-        // pages and the OVERLAPPED live in the Attachment until the request
-        // has ended (its Drop).
-        let sent = unsafe {
-            DeviceIoControl(
-                device.handle(),
-                abi::IOCTL_ATTACH,
-                (&input as *const abi::AttachIn).cast::<c_void>(),
-                abi::ATTACH_IN_BYTES as u32,
-                pages.0.cast::<c_void>(),
-                REGION_BYTES as u32,
-                null_mut(),
-                &mut *ov,
-            )
-        };
-        if sent != 0 {
-            return Err(AttachError::Other(
-                "the Anyway Card completed ATTACH at once, which its driver never does".into(),
-            ));
-        }
-        match last_error() {
-            ERROR_IO_PENDING => {}
-            code => return Err(AttachError::Refused(code)),
-        }
         // SAFETY: REGION_BYTES of page-aligned memory, alive as long as the
         // Attachment; read only once the mark is seen below.
         let region = unsafe { Region::from_init(pages.0) };
         let mut attachment = Attachment {
-            ov,
+            ov: Box::into_raw(ov),
+            holder: None,
             _event: event,
             pages,
             device,
             region,
-            done: None,
+            // Nothing sent yet: nothing to end.
+            done: Some(0),
         };
+        let (holder, said) = Holder::send_attach(ForHolder {
+            device: attachment.device.handle(),
+            ov: attachment.ov,
+            pages: attachment.pages.0,
+        })
+        .map_err(AttachError::Other)?;
+        attachment.holder = Some(holder);
+        match said {
+            0 => attachment.done = None,
+            SENT_COMPLETED => {
+                return Err(AttachError::Other(
+                    "the Anyway Card completed ATTACH at once, which its driver never does".into(),
+                ))
+            }
+            code => return Err(AttachError::Refused(code)),
+        }
         let waited = Instant::now();
         loop {
             if let Some(code) = attachment.finished() {
@@ -649,16 +870,19 @@ impl Attachment {
     /// Whether the request has ended (the attachment with it): one load,
     /// for the real-time thread.
     fn ended(&self) -> bool {
-        self.done.is_some() || completed(&self.ov)
+        // SAFETY: the OVERLAPPED lives until Drop.
+        self.done.is_some() || unsafe { completed(self.ov) }
     }
 
     /// The request's Win32 status if it has ended. Off the real-time
     /// thread (`GetOverlappedResult` once it has).
     fn finished(&mut self) -> Option<u32> {
-        if self.done.is_none() && completed(&self.ov) {
+        // SAFETY: the OVERLAPPED lives until Drop.
+        if self.done.is_none() && unsafe { completed(self.ov) } {
             let mut bytes = 0u32;
-            // SAFETY: the OVERLAPPED of the request sent on this handle.
-            match unsafe { GetOverlappedResult(self.device.handle(), &*self.ov, &mut bytes, 0) } {
+            // SAFETY: the OVERLAPPED of the request sent on this handle,
+            // which has ended: the I/O manager no longer writes it.
+            match unsafe { GetOverlappedResult(self.device.handle(), self.ov, &mut bytes, 0) } {
                 0 if last_error() == ERROR_IO_INCOMPLETE => {}
                 0 => self.done = Some(last_error()),
                 _ => self.done = Some(0),
@@ -667,33 +891,41 @@ impl Attachment {
         self.done
     }
 
-    /// Cancels the request (if still pending) and waits for it to end.
+    /// Cancels the request (if still pending), waits for it to end, then
+    /// lets its thread go. CancelIoEx cancels the process's I/O on the
+    /// handle with this OVERLAPPED, whichever thread sent it.
     fn end(&mut self) {
-        if self.finished().is_some() {
-            return;
+        if self.finished().is_none() {
+            let mut bytes = 0u32;
+            // SAFETY: the request sent on this handle; waited for until done.
+            let status = unsafe {
+                CancelIoEx(self.device.handle(), self.ov);
+                match GetOverlappedResult(self.device.handle(), self.ov, &mut bytes, 1) {
+                    0 => last_error(),
+                    _ => 0,
+                }
+            };
+            self.done = Some(status);
         }
-        let mut bytes = 0u32;
-        // SAFETY: the request sent on this handle; waited for until done.
-        let status = unsafe {
-            CancelIoEx(self.device.handle(), &*self.ov);
-            match GetOverlappedResult(self.device.handle(), &*self.ov, &mut bytes, 1) {
-                0 => last_error(),
-                _ => 0,
-            }
-        };
-        self.done = Some(status);
+        if let Some(holder) = self.holder.as_mut() {
+            holder.let_go();
+        }
     }
 }
 
 impl Drop for Attachment {
     fn drop(&mut self) {
         self.end();
+        // SAFETY: from Box::into_raw in `attach`; the request has ended and
+        // its thread was joined, so nothing else uses it.
+        drop(unsafe { Box::from_raw(self.ov) });
     }
 }
 
 // SAFETY: the OVERLAPPED and the region are used by one thread at a time,
-// the one that owns the Attachment; the driver writes only the memory and
-// the OVERLAPPED's status, which are read with atomics and volatile loads.
+// the one that owns the Attachment (and the holder only to send the
+// request); the driver writes only the memory and the OVERLAPPED's status,
+// which are read with atomics and volatile loads.
 unsafe impl Send for Attachment {}
 
 /// Why the card could not be attached.
@@ -703,12 +935,53 @@ enum Refusal {
     /// driver is not installed or the device not started, 5 for a process
     /// that is not elevated).
     Open(u32),
+    /// The device is there, but its driver is not one this program
+    /// attaches to, or it is not started: in words.
+    Device(String),
     /// The ATTACH did not give the card; `owner`, from a QUERY, when the
-    /// driver said another program has it (0 for none).
+    /// driver said BUSY (0 for none named).
     Attach {
         error: AttachError,
         owner: Option<u32>,
     },
+}
+
+impl Refusal {
+    /// BUSY with no owner named: the driver has not finished ending the
+    /// last attachment yet (ioctl.h: retry before taking BUSY to mean that
+    /// another owner holds the card).
+    fn ending(&self) -> bool {
+        matches!(
+            self,
+            Refusal::Attach {
+                error: AttachError::Refused(ERROR_BUSY),
+                owner: None | Some(0),
+            }
+        )
+    }
+}
+
+/// How long `own()` tries again while the card is BUSY with no owner.
+const ENDING_WAIT: Duration = Duration::from_secs(2);
+/// Between those tries.
+const ENDING_PAUSE: Duration = Duration::from_millis(50);
+
+/// `attempt` until it is not [`Refusal::ending`], or `within` has gone by
+/// (then its last answer), `pause` between tries.
+fn past_ending<T>(
+    mut attempt: impl FnMut() -> Result<T, Refusal>,
+    within: Duration,
+    pause: Duration,
+) -> Result<T, Refusal> {
+    let start = Instant::now();
+    loop {
+        match attempt() {
+            Err(refusal) if refusal.ending() && start.elapsed() < within => {
+                std::thread::sleep(pause)
+            }
+            answer => return answer,
+        }
+    }
 }
 
 /// What `own()` gives for a refusal.
@@ -723,6 +996,7 @@ fn own_error(refusal: Refusal) -> OwnError {
         Refusal::Open(code) => OwnError::Other(format!(
             "the Anyway Card's control device could not be opened (Win32 error {code})"
         )),
+        Refusal::Device(words) => OwnError::Other(words),
         Refusal::Attach {
             error: AttachError::Refused(ERROR_BUSY),
             owner,
@@ -740,16 +1014,16 @@ fn own_error(refusal: Refusal) -> OwnError {
     }
 }
 
-/// What a reattach gives for a refusal: another program has the card
-/// ([`Reattached::Busy`]), or it is not there for now (the device
-/// restarting after a channel change, say: [`Reattached::Unavailable`],
-/// tried again).
+/// What a reattach gives for a refusal: another program, named, has the
+/// card ([`Reattached::Busy`]), or it is not there for now (the device
+/// restarting after a channel change, the last attachment still ending:
+/// [`Reattached::Unavailable`], tried again).
 fn reattach_refused(refusal: Refusal) -> Reattached {
     match refusal {
         Refusal::Attach {
             error: AttachError::Refused(ERROR_BUSY),
-            owner,
-        } => Reattached::Busy(owner.filter(|pid| *pid != 0)),
+            owner: Some(pid),
+        } if pid != 0 => Reattached::Busy(Some(pid)),
         _ => Reattached::Unavailable,
     }
 }
@@ -760,30 +1034,67 @@ fn owner_now() -> Option<u32> {
     Device::open().ok()?.query().ok().map(|info| info.owner_pid)
 }
 
-/// Opens the control device and attaches.
-fn attach_card() -> Result<Attachment, Refusal> {
+/// What QUERY says that rules out attaching: a device not started, or a
+/// region this program does not read.
+fn unattachable(info: &abi::CardInfo) -> Option<String> {
+    if info.status & abi::STATUS_STARTED == 0 {
+        return Some(
+            "the Anyway Card's device is not started (Device Manager: Sound, video and game \
+             controllers)"
+                .into(),
+        );
+    }
+    if info.layout_version != LAYOUT_VERSION || info.region_bytes != REGION_BYTES as u64 {
+        return Some(format!(
+            "the Anyway Card's driver shares region layout {} of {} bytes; this program reads \
+             layout {LAYOUT_VERSION} of {REGION_BYTES}: install the driver built from the same \
+             source",
+            info.layout_version, info.region_bytes
+        ));
+    }
+    None
+}
+
+/// Opens the control device, checks what QUERY says of it, and attaches.
+/// Gives the card's rate (QUERY's) with the attachment.
+fn attach_card() -> Result<(Attachment, u32), Refusal> {
     let device = Device::open().map_err(Refusal::Open)?;
-    Attachment::attach(device).map_err(|error| {
+    let info = device.query().map_err(Refusal::Device)?;
+    if let Some(words) = unattachable(&info) {
+        return Err(Refusal::Device(words));
+    }
+    let attachment = Attachment::attach(device).map_err(|error| {
         let owner = match error {
             AttachError::Refused(ERROR_BUSY) => owner_now(),
             _ => None,
         };
         Refusal::Attach { error, owner }
-    })
+    })?;
+    Ok((attachment, info.sample_rate))
 }
 
 /// The Anyway Card for Windows, owned by this process: the [`CardHost`]
 /// of [`WinBridge`](crate::WinBridge).
 ///
 /// It holds the attachment (the claim) until [`CardHost::io`] hands it to
-/// the real-time side. The card's size is the driver's (its `Parameters`
-/// registry key, read when the device starts): this host does not change
-/// it, and refuses a resize. Channel names are kept by the host and shown
-/// nowhere yet (Windows endpoints have no per-channel names to give them).
+/// the real-time side. The ATTACH that is the claim is sent from a thread
+/// the attachment owns and keeps until the claim ends, so `own()` may be
+/// called from any thread, a short-lived one included: Windows cancels a
+/// thread's pending I/O when the thread exits, and the thread that exits
+/// is never the claim's.
+///
+/// The card's size is the driver's (its `Parameters` registry key, read
+/// when the device starts): this host does not change it, and refuses a
+/// resize (the design had the host write the key and restart the device;
+/// see `windows-driver/README.md`). Channel names are accepted and kept
+/// nowhere: the driver takes no channel names (its control device has no
+/// request for them), so its endpoints show none.
 pub struct WinCard {
     attached: Option<Attachment>,
     /// The card's (inputs, outputs) when it was handed over.
     handed: (usize, usize),
+    /// The card's rate, as QUERY gave it.
+    rate: u32,
 }
 
 impl WinCard {
@@ -800,13 +1111,22 @@ impl CardHost for WinCard {
     type Io = WinIo;
 
     /// [`OwnError::Missing`] when the control device is not there (the
-    /// driver not installed, or the device disabled).
+    /// driver not installed, or the device disabled). A BUSY with no owner
+    /// named (the last attachment still ending) is tried again for up to
+    /// [`ENDING_WAIT`] before it is told as the card being owned.
     fn own() -> Result<WinCard, OwnError> {
-        let attachment = attach_card().map_err(own_error)?;
+        let (attachment, rate) =
+            past_ending(attach_card, ENDING_WAIT, ENDING_PAUSE).map_err(own_error)?;
         Ok(WinCard {
             attached: Some(attachment),
             handed: (0, 0),
+            rate,
         })
+    }
+
+    /// The rate QUERY gave.
+    fn rate(&self) -> u32 {
+        self.rate
     }
 
     /// After [`CardHost::io`]: the channels it had then.
@@ -828,8 +1148,7 @@ impl CardHost for WinCard {
         }
     }
 
-    /// Accepted and kept nowhere: the card's endpoints have no channel
-    /// names.
+    /// Accepted and kept nowhere: the driver takes no channel names.
     fn set_names(&mut self, _: &[(u32, String)], _: &[(u32, String)]) -> Result<(), CardError> {
         Ok(())
     }
@@ -972,10 +1291,19 @@ impl CardIo for RegionIo {
             .map_err(|_| Stale)
     }
 
+    /// Also notes, for a read the ring filled, how many frames the driver
+    /// had written past its end ([`WinCardStats::least_output_margin`]).
     fn read_output(&self, frame: u64, out: &mut [f32]) -> Result<usize, Stale> {
-        self.region
+        let held = self
+            .region
             .take_output(self.gen, frame, out)
-            .map_err(|_| Stale)
+            .map_err(|_| Stale)?;
+        let frames = out.len() / self.channels.1.max(1);
+        if frames > 0 && held == frames {
+            let end = frame + frames as u64;
+            stats::output_margin(self.region.output_head().saturating_sub(end));
+        }
+        Ok(held)
     }
 
     /// The input frames the driver missed since this side took the
@@ -1019,7 +1347,7 @@ impl Reattach for WinIo {
     fn reattach(&mut self) -> Reattached {
         self.attachment.end();
         let attachment = match attach_card() {
-            Ok(attachment) => attachment,
+            Ok((attachment, _)) => attachment,
             Err(refusal) => return reattach_refused(refusal),
         };
         match RegionIo::new(attachment.region, QpcClock::system()) {
@@ -1188,30 +1516,133 @@ mod tests {
         pairs.extend((1..FIRST_PAIRS as i64).map(|k| pair(1_000_000_000 + k * 1_000, 0, 400)));
         PAIRS.set(pairs);
         let clock = QpcClock::new(TPS, scripted, counter);
-        assert_eq!(clock.offset_ns.get(), 0);
+        assert_eq!(clock.offset_ns(), 0);
     }
 
     #[test]
-    fn a_wide_pair_moves_nothing_and_a_narrow_one_within_the_step_neither() {
+    fn a_wide_pair_moves_nothing_and_a_narrow_one_moves_the_difference_a_little() {
         PAIRS.set(vec![pair(1_000_000_000, 0, 200)]);
         let clock = QpcClock::new(TPS, scripted, counter);
-        assert_eq!(clock.offset_ns.get(), 0);
+        assert_eq!(clock.offset_ns(), 0);
         // Under the old 20 us bracket, 3 us off: not taken.
         PAIRS.set(vec![pair(1_001_000_000, 3_000, 8_000)]);
         clock.refresh();
-        assert_eq!(clock.offset_ns.get(), 0);
-        // Narrow, and as far off as two narrow readings can be: kept.
-        PAIRS.set(vec![pair(
-            1_002_000_000,
-            OFFSET_STEP_NS - 100,
-            PAIR_BRACKET_NS,
-        )]);
+        assert_eq!(clock.offset_ns(), 0);
+        // Narrow and 4 us off: 1/4096 of the way, 1 ns; no jump.
+        PAIRS.set(vec![pair(1_002_000_000, 4_096, PAIR_BRACKET_NS)]);
         clock.refresh();
-        assert_eq!(clock.offset_ns.get(), 0);
-        // Narrow and further off: a step, taken.
-        PAIRS.set(vec![pair(1_003_000_000, 5_000, 200)]);
+        assert_eq!(clock.offset_ns(), 1);
+        assert_eq!(clock.jumps.get(), 0);
+    }
+
+    #[test]
+    fn a_slow_drift_is_followed_without_a_step_and_a_jump_is_taken_at_once() {
+        PAIRS.set(vec![pair(1_000_000_000, 0, 200)]);
+        let clock = QpcClock::new(TPS, scripted, counter);
+        // The clocks drift 1 us a second (1 ppm, far more than measured),
+        // a pair a millisecond: the held difference never moves by more
+        // than a nanosecond a pass, and keeps within a few us of the pairs.
+        let mut previous = clock.offset_ns();
+        let mut biggest_move = 0;
+        for ms in 1..=20_000i64 {
+            PAIRS.set(vec![pair(1_000_000_000 + ms * 1_000_000, ms, 200)]);
+            clock.refresh();
+            biggest_move = biggest_move.max((clock.offset_ns() - previous).abs());
+            previous = clock.offset_ns();
+        }
+        assert!(biggest_move <= 1, "{biggest_move} ns in a pass");
+        // 20 us of drift, followed about 4 s (4 us) behind.
+        let behind = 20_000 - clock.offset_ns();
+        assert!((3_000..=5_000).contains(&behind), "{behind} ns behind");
+        assert_eq!(clock.jumps.get(), 0);
+        // A sleep of 2 s: taken at once, and counted.
+        PAIRS.set(vec![pair(1_030_000_000, 2_000_000_000, 200)]);
         clock.refresh();
-        assert_eq!(clock.offset_ns.get(), 5_000);
+        assert_eq!(clock.offset_ns(), 2_000_000_000);
+        assert_eq!(clock.jumps.get(), 1);
+    }
+
+    #[test]
+    fn a_busy_card_with_no_owner_is_tried_again_and_one_with_an_owner_is_not() {
+        let busy = |owner| Refusal::Attach {
+            error: AttachError::Refused(ERROR_BUSY),
+            owner,
+        };
+        // Ending (owner 0, or none named): tried until it gives the card.
+        let mut tries = 0;
+        let got = past_ending(
+            || {
+                tries += 1;
+                match tries {
+                    1 => Err(busy(Some(0))),
+                    2 => Err(busy(None)),
+                    _ => Ok("card"),
+                }
+            },
+            Duration::from_secs(5),
+            Duration::from_millis(1),
+        );
+        assert_eq!((got, tries), (Ok("card"), 3));
+        // Owned by a named process: said at once.
+        let mut tries = 0;
+        let got: Result<(), _> = past_ending(
+            || {
+                tries += 1;
+                Err(busy(Some(4242)))
+            },
+            Duration::from_secs(5),
+            Duration::from_millis(1),
+        );
+        assert_eq!((got, tries), (Err(busy(Some(4242))), 1));
+        // Ending for longer than the wait: its last answer, after the wait.
+        let start = Instant::now();
+        let got: Result<(), _> = past_ending(
+            || Err(busy(Some(0))),
+            Duration::from_millis(30),
+            Duration::from_millis(5),
+        );
+        assert_eq!(got, Err(busy(Some(0))));
+        assert!(start.elapsed() >= Duration::from_millis(30));
+        // Another refusal: said at once.
+        let mut tries = 0;
+        let got: Result<(), _> = past_ending(
+            || {
+                tries += 1;
+                Err(Refusal::Open(ERROR_FILE_NOT_FOUND))
+            },
+            Duration::from_secs(5),
+            Duration::from_millis(1),
+        );
+        assert_eq!((got, tries), (Err(Refusal::Open(ERROR_FILE_NOT_FOUND)), 1));
+    }
+
+    #[test]
+    fn query_rules_out_a_stopped_device_and_another_layout() {
+        let card = abi::CardInfo {
+            abi: abi::ABI,
+            layout_version: LAYOUT_VERSION,
+            region_bytes: REGION_BYTES as u64,
+            status: abi::STATUS_STARTED,
+            sample_rate: 48_000,
+            ..abi::CardInfo::default()
+        };
+        assert_eq!(unattachable(&card), None);
+        let stopped = abi::CardInfo { status: 0, ..card };
+        assert!(unattachable(&stopped).unwrap().contains("not started"));
+        let other = abi::CardInfo {
+            layout_version: LAYOUT_VERSION + 1,
+            ..card
+        };
+        assert!(unattachable(&other).unwrap().contains("layout"));
+        let bigger = abi::CardInfo {
+            region_bytes: REGION_BYTES as u64 * 2,
+            ..card
+        };
+        assert!(unattachable(&bigger).unwrap().contains("bytes"));
+        let OwnError::Other(words) = own_error(Refusal::Device("the words".into())) else {
+            panic!("said in words");
+        };
+        assert_eq!(words, "the words");
     }
 
     /// A region in fresh pages as the driver sets one up at ATTACH, with
@@ -1372,12 +1803,15 @@ mod tests {
         };
         assert!(words.contains("Win32 error 21"), "{words}");
 
-        // Attaching again: busy is busy, anything else is tried again.
+        // Attaching again: busy with an owner named is busy; busy with
+        // none (the last attachment still ending) and anything else is
+        // tried again.
         assert_eq!(
             reattach_refused(busy(Some(4242))),
             Reattached::Busy(Some(4242))
         );
-        assert_eq!(reattach_refused(busy(Some(0))), Reattached::Busy(None));
+        assert_eq!(reattach_refused(busy(Some(0))), Reattached::Unavailable);
+        assert_eq!(reattach_refused(busy(None)), Reattached::Unavailable);
         assert_eq!(
             reattach_refused(Refusal::Open(ERROR_FILE_NOT_FOUND)),
             Reattached::Unavailable
@@ -1396,6 +1830,7 @@ mod tests {
         let mut card = WinCard {
             attached: None,
             handed: (2, 2),
+            rate: 48_000,
         };
         assert_eq!(card.set_channels(2, 2), Ok(()));
         let Err(CardError::Refused(words)) = card.set_channels(8, 2) else {
@@ -1407,6 +1842,7 @@ mod tests {
         assert_eq!(card.set_names(&[(1, "Left".into())], &[]), Ok(()));
         assert_eq!(card.clear_names(), Ok(()));
         assert_eq!(card.most_channels(), 256);
+        assert_eq!(card.rate(), 48_000);
     }
 
     // The tests below need the card installed, started and not owned, and
@@ -1449,8 +1885,27 @@ mod tests {
         assert!(io.read_output(f1 as u64, &mut out).is_ok());
         drop(io);
         drop(card);
-        // Released: the next owner gets it.
+        // Released: the next owner gets it, even at once (a BUSY while the
+        // last attachment ends is tried again).
         drop(WinCard::own().expect("the card again"));
+    }
+
+    #[test]
+    #[ignore = "needs the installed Anyway Card and an elevated process"]
+    fn the_claim_outlives_the_thread_that_owned_the_card() {
+        // Owned on a thread that then ends: the ATTACH is the attachment's
+        // own thread's, so the claim holds.
+        let card = std::thread::spawn(|| WinCard::own().expect("the card"))
+            .join()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        let mut card = card;
+        let io = card.io().unwrap();
+        assert!(!io.attachment.ended(), "the claim ended with the thread");
+        assert_eq!(owner_now(), Some(std::process::id()));
+        drop(io);
+        drop(card);
+        assert_eq!(owner_now(), Some(0));
     }
 
     #[test]
@@ -1462,8 +1917,9 @@ mod tests {
             .unwrap_or(5);
         let clock = QpcClock::system();
         let per_second = clock.per_second;
-        let first = clock.offset_ns.get();
-        let (mut least, mut most, mut widest) = (i64::MAX, i64::MIN, 0);
+        let first = clock.offset_ns();
+        let (mut least, mut most, mut widest, mut wide) = (i64::MAX, i64::MIN, 0, 0u64);
+        let (mut held_least, mut held_most) = (first, first);
         let start = Instant::now();
         let mut last = first;
         while start.elapsed() < Duration::from_secs(seconds) {
@@ -1473,15 +1929,27 @@ mod tests {
                 last = clock.offset_of(before, ticks, after);
                 least = least.min(last);
                 most = most.max(last);
+            } else {
+                wide += 1;
             }
+            clock.refresh();
+            held_least = held_least.min(clock.offset_ns());
+            held_most = held_most.max(clock.offset_ns());
             std::thread::sleep(Duration::from_millis(1));
         }
         eprintln!(
             "counter {per_second} Hz; local - counter over {seconds} s: first {first} ns, \
-             spread {} ns, last - first {} ns; widest bracket {widest} ns",
+             pairs' spread {} ns, last pair - first {} ns; held difference {} to {} ns \
+             ({} ns), ending {} ns; {} jumps; widest bracket {widest} ns, {wide} pairs over \
+             {PAIR_BRACKET_NS} ns",
             most - least,
-            last - first
+            last - first,
+            held_least,
+            held_most,
+            held_most - held_least,
+            clock.offset_ns(),
+            clock.jumps.get()
         );
-        assert!(most - least <= OFFSET_STEP_NS, "{} ns", most - least);
+        assert_eq!(clock.jumps.get(), 0);
     }
 }
