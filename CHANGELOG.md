@@ -5,7 +5,119 @@ What a user of each crate will notice, release by release. The README's
 0.1.0-beta.1 are alphas: any release may break the API, and each break is
 marked **Breaking**. From beta 1 see "What beta means" below.
 
+Paradiso was renamed Anyway Stream (the library and the `anyway` command)
+and Anyway Card (the sound cards) on 2026-12-17. Entries below this note
+that name `paradiso`, `paradiso-proto` and the other old names were written
+under them and stay as written.
+
 ## Unreleased
+
+### Renamed
+
+| Old | New |
+|---|---|
+| `paradiso` | `anyway-stream` (lib `anyway_stream`) |
+| `paradiso-proto` | `anyway-stream-proto` (`anyway_stream_proto`), still frozen |
+| `paradiso-dns` | `anyway-dns` (`anyway_dns`), still frozen |
+| `paradiso-audio` | `anyway-stream-audio` (`anyway_stream_audio`) |
+| `paradiso-card-bridge` | `anyway-card-bridge` (`anyway_card_bridge`) |
+| `paradiso-card-layout` | `anyway-card-layout` (`anyway_card_layout`) |
+| `paradiso-card` | `anyway-card` (`anyway_card`) |
+| `paradiso-card-plugin` (not published) | `anyway-card-plugin` |
+| `paradiso-card-tool` (not published), command `paradiso-card` | `anyway-card-tool`, command `anyway-card` |
+| `paradiso-cli`, command `paradiso` | `anyway-cli`, command `anyway` |
+| `paradiso-bench`, `paradiso-wincapture`, `paradiso-fuzz` (not published) | `anyway-bench`, `anyway-wincapture`, `anyway-stream-fuzz` |
+| repository `TheChaseFiore/paradiso` | `Anyway-Audio/anyway-stream` (after the transfer) |
+
+`anyway-stream-proto` and `anyway-dns` continue `paradiso-proto` and
+`paradiso-dns`: the frozen API of beta.1 and beta.2 carries over unchanged,
+and the only differences are the crate names and the values listed under
+"Changed" below. The old crates will get a last release that re-exports the
+new ones. `docs/migrating-to-1.0.md` has a "Renamed" section for callers.
+
+### Changed (the rename: what other equipment or installed copies can see)
+
+Each of these changes a string or a default that was visible outside the
+source. "Still read" means the old form is accepted, so nothing breaks for
+a tester who has not updated the other end.
+
+- **SDP encoding name of 32-bit float** (`anyway-stream-proto`, frozen crate,
+  a changed value of a released const): `F32_NAME` is now `x.anyway-F32`,
+  was `x.paradiso-F32`. `Encoding::from_name` still reads the old name, in
+  any case (new const `F32_NAME_LEGACY`, an addition); only the new one is
+  written. A receiver of an earlier beta refuses a stream from this
+  version's sender that uses F32 (other makers already refuse it).
+- **SDP authentication attribute** (feature `srtp`, not reachable by default):
+  `a=x-paradiso-sdp-auth` is now `a=x-anyway-sdp-auth`; `SDP_AUTH_ATTRIBUTE`
+  changed value. Not read under the old name: nothing shipped uses it. The key
+  file's first line is `anyway-key 1`, was `paradiso-key 1`, likewise.
+- **Kept on purpose:** the HKDF label `paradiso sdp-auth 1` (changing it would
+  derive different keys for no gain) and the PTP clock identity label
+  `paradiso clock identity 1` (changing it would change every Mac's PTP clock
+  identity once).
+- **Default stream names** (SAP/SDP `s=`, as other makers' controllers show
+  them): `anyway send` is `Anyway` (was `Paradiso`), `--name` for the tone is
+  `Anyway tone` (was `Paradiso tone`), `anyway receive --card` is `Anyway in`
+  (was `Paradiso in`). Anything that subscribes by the old default name must
+  say it. Bench streams are `anyway-bench A <id>` and `B`.
+- **The command** is `anyway` (was `paradiso`); `anyway NAME ...` runs
+  `anyway-NAME ...` from PATH (`anyway route`, `anyway control`). The bench
+  report file is `anyway-bench-report.txt` (was `paradiso-bench-report.txt`).
+- **PipeWire card names** (Linux): the card is "Anyway Card" (was "Paradiso
+  bridge"), its streams `anyway-card` (was `paradiso-bridge`), the `send
+  --card` node `anyway` (was `paradiso`). WirePlumber rules, `pw-link`
+  scripts and saved DAW connections that name the old nodes stop matching.
+  The shared-graph survey recognises this process's nodes by process id, not
+  name, so it treats another program's card under either name alike.
+- **macOS Anyway Card** (installed Macs; see `macos-driver/docs/sound-card.md`):
+  bundle `Anyway.driver` (was `Paradiso.driver`), identifier `audio.anyway.card`
+  (was `audio.paradiso.card`), factory `AnywayCard_Create`, device "Anyway
+  Card" by "Anyway Audio", channels "Anyway Card 1" to "Anyway Card 64", model
+  UID `AnywayCard_Model`, shared memory `/anyway-card` and layout version 3
+  (was `/paradiso-card`, 1; see `anyway-card-layout` below). **The device UID `ParadisoCard_UID` is kept** for
+  one release so that default devices, aggregates and per-app choices survive.
+  `install.sh` removes an installed `Paradiso.driver` (otherwise Core Audio
+  shows two cards) and `uninstall.sh` removes both; a program of the first
+  generation looks for `/paradiso-card`, so it reports the card as not
+  installed (installing the matching `anyway` fixes it); layout 3 guards
+  against a mismatched region. The install script's test-seam
+  variables are `ANYWAY_CARD_TEST_*`.
+- **Windows Anyway Card** (stage 1, never installed anywhere): hardware ID
+  `Root\AnywayCard`, service and driver file `AnywayCard`, endpoint circuits
+  `AnywayRender` and `AnywayCapture`, names "Anyway Card" by "Anyway Audio",
+  C prefix `Anyway` and macros `ANYWAY_*`. `anyway-wincapture` filters on
+  "Anyway Card".
+- **Environment variables:** every `PARADISO_*` is now `ANYWAY_STREAM_*`
+  (`ANYWAY_STREAM_TEST_INTERFACE`, `ANYWAY_STREAM_PTP_TESTS`,
+  `ANYWAY_STREAM_MDNS_TESTS`, `ANYWAY_STREAM_PRIVACY_DENYLIST`, ...). The old
+  name is still read, with a note on stderr, for one release, by the
+  privacy-scan and by the tests that read one; the macOS installer's test
+  hooks are `ANYWAY_CARD_TEST_*` and have no fallback (they exist only for
+  `macos-driver/tests/install_sandbox.sh`).
+- **CI:** the two required job names, "MSRV, Linux (1.88; paradiso-dns 1.85)"
+  and "Semver (blocking for paradiso-proto and paradiso-dns from beta)", are
+  unchanged on purpose: the owner renames them with the ruleset, last.
+  `scripts/semver-report.sh` takes the baseline of a crate that is not yet on
+  crates.io under its new name from the old crate, renamed, and reports (does
+  not block) while it does.
+
+### Changed (licence)
+
+- **From this release on, Paradiso is licensed under AGPL-3.0-or-later**
+  (the GNU Affero General Public License, version 3 or later), not MPL-2.0:
+  every crate of this repository (`paradiso`, `paradiso-audio`,
+  `paradiso-proto`, `paradiso-dns`, `paradiso-card-bridge`, `paradiso-cli`,
+  and the Mac card's `paradiso-card` and `paradiso-card-layout`). Versions
+  already published keep the licence they were published under (MPL-2.0
+  from 0.1.0-alpha.3 to 0.1.0-beta.2); nothing changes for them. What the
+  AGPL asks of someone who ships Paradiso or serves a changed version over
+  a network: the README's "Licence". Commercial licences, under conditions
+  that keep AES70 control open: `COMMERCIAL.md`. New: `CLA.md` (a
+  contributor licence agreement, signed by adding a GitHub login to
+  `CLA-SIGNATURES`, checked by a new CI job, "CLA signatures"),
+  `TRADEMARKS.md` (what "Paradiso compatible" requires). Every source file's
+  header is now `SPDX-License-Identifier: AGPL-3.0-or-later` and a copyright
+  line; `scripts/check-mpl-notice.sh` is now `scripts/check-licence-notice.sh`.
 
 Sound cards at the stream's own rate (F-1). Rates other than 48 kHz are
 tested on loopback, and with PipeWire 1.6.12 on one machine, only. The
@@ -15,20 +127,34 @@ headers); the build says so plainly when pkg-config finds an older one.
 Batch 1 of the encodings work (L20 and 32-bit float): see
 `paradiso-proto`'s `pcm` for the wire formats.
 
+Batch 2 of the encodings work: SMPTE ST 2110-31 (AM824, AES3), sent and
+received, each AES3 signal muted unless its channel status says PCM.
+
 **Breaking**, `paradiso-card-bridge` (on the sound cards' alpha track):
 `Silence::Rate` gains `card`, the rate the card runs at, and the
 test-support constructor `Silence::rate` takes it.
 
-**Breaking**, `paradiso-card-layout` 0.2.0-alpha.1 (layout version 2,
-shared by the Mac card and the Windows kernel card): `LAYOUT_VERSION` is 2,
-and a version 1 region is refused. `OpenError` gains `Geometry` and
-`HostClock`, so an exhaustive `match` needs two more arms. New: `Init`,
-`InitError`, `Timing`, `KernelView` (the Windows driver's side),
-`Region::init_with`, `Region::init_unpublished` and `Region::publish`
-(the header without its mark, then the mark), and the host clock, timing
-and flags fields. Without the default `std` feature the crate now needs
-its new `libm` feature; with `std`, `libm` is no longer a dependency.
-`paradiso-card` 0.1.0-alpha.6 and the Mac plug-in pin 0.2.0-alpha.1.
+**Breaking**, `paradiso` (beta, not frozen until the 1.0 release
+candidate), and through it `paradiso-audio`'s callers:
+`resample::TAPS` changed value, from 64 to 96. It is the resampler's
+reach and `SincKernel::interpolate`'s slice contract: the caller passes
+`TAPS` interleaved frames (fewer now panic, whatever the kernel), read
+from frame `TAPS / 2 - 1`, now 47 (was 31). Code that sizes a buffer or a
+margin by `TAPS` follows by recompiling; code that wrote 64, 32 or 31 for
+it does not. See "Fixed: the 44.1 kHz top octave" below.
+
+**Breaking**, `anyway-card-layout` 0.2.0-alpha.1 (layout version 3,
+shared by the Mac card and the Windows kernel card): `LAYOUT_VERSION` is 3,
+and a region of any other version is refused (version 2, the renamed
+region with the version 1 header, was never released). `OpenError` gains
+`Geometry` and `HostClock`, so an exhaustive `match` needs two more arms.
+New: `Init`, `InitError`, `Timing`, `KernelView` (the Windows driver's
+side), `Region::init_with`, `Region::init_unpublished` and
+`Region::publish` (the header without its mark, then the mark), and the
+host clock, timing and flags fields. Without the default `std` feature the
+crate now needs its new `libm` feature; with `std`, `libm` is no longer a
+dependency. `anyway-card` 0.1.0-alpha.6 and the Mac plug-in pin
+0.2.0-alpha.1.
 
 ### Fixed: safety, what reaches a sound card
 
@@ -68,6 +194,150 @@ its new `libm` feature; with `std`, `libm` is no longer a dependency.
   opened) when either is not nought: on `receive` in the card's part, and
   on `paradiso card` in the card's part.
 
+### Fixed: the 44.1 kHz top octave
+
+- **At a 44.1 kHz output, a tone near 20 kHz left an image up to
+  -57 dBFS.** The resampler's 64-tap kernel reaches 20 kHz at 0.907 of
+  Nyquist there, too close to its transition band: a tone 1 dB below full
+  scale, read at a position drifting by +100 or -1,000 ppm, left -98 dBFS
+  at 19.5 kHz, -73 at 19.75 kHz and -57 at 20 kHz, and its level was
+  -0.0136 dB at 20 kHz. Outputs at 44.1 kHz are a card (`receive --play`,
+  `--device`) at 44.1 kHz, and a 44.1 kHz stream sent from an input
+  (`send --input`). The kernel for a 44.1 kHz output now has 96 taps:
+  measured the same way, flat (0.0000 dB) from 997 Hz to 20 kHz, and the
+  worst left over -121.3 dBFS (at 19.5 kHz). The 48 and 96 kHz kernels
+  keep their 64 taps and compute exactly what they did, bit for bit
+  (tested against a frozen copy, and by the pinned playout hashes); a
+  44.1 kHz output does 1.5 times the resampler's arithmetic.
+- A 44.1 kHz source played at 48 kHz (a 44.1 kHz stream on a 48 kHz card,
+  or a 44.1 kHz input sent as a 48 kHz stream) keeps the 64-tap kernel, as
+  every 48 kHz output does. Measured the same way: flat to 19.5 kHz
+  (-0.0001 dB), -0.0136 dB at 20 kHz, and the image of a 20 kHz tone at
+  23.9 kHz, -57.1 dBFS (tone 1 dB below full scale), above the audible
+  band; with that image left out,
+  the worst left over is -130.2 dBFS.
+- The resampler's reach, `resample::TAPS`, is 96 frames at every rate (the
+  64-tap kernels sit in its middle 64), so it reads 48 frames ahead of the
+  play position, not 32. What adds that look-ahead grows: the delay to a
+  card when playing (`--link-offset-ms`'s default), and what a capture
+  delay must cover, by 0.36 ms at 44.1 kHz, 0.33 ms at 48 kHz and 0.17 ms
+  at 96 kHz. `SincKernel::for_rates` is new and picks the kernel for a
+  source and an output rate; `SincKernel::taps` says how many are not
+  zero; `resample::SHORT_TAPS` (64) is new, the non-zero taps of every
+  kernel but the 44.1 kHz output's.
+
+### Fixed: a source at about twice the output's rate or more
+
+- **A fast source drooped and folded into the top of the audible band.**
+  The kernel read a source at twice the output's rate or more on its own,
+  at a cutoff where its taps are few. Measured through the playout (tone
+  1 dB below full scale, read 100 ppm fast and 1,000 ppm slow, least
+  squares at each tone), at 20 kHz and for the worst that folds below
+  20 kHz: 96 to 48 kHz -0.043 dB and -48.1 dBFS; 192 to 48 kHz -1.03 dB
+  and -20.2 dBFS; 88.2 to 44.1 kHz -0.156 dB and -37.2 dBFS; 176.4 to
+  44.1 kHz -1.47 dB and -17.5 dBFS; 96 to 44.1 kHz -0.245 dB and
+  -33.1 dBFS; 192 to 44.1 kHz -1.69 dB and -16.4 dBFS. Capture from a
+  card faster still was worse: 384 to 48 kHz -2.78 dB and -12.3 dBFS, 768
+  to 44.1 kHz -4.51 dB and -8.8 dBFS.
+- `Playout` now halves such a source with Kaiser-windowed halfband
+  filters before the kernel, once for each halving that leaves it at least
+  44.1/48 of the output's rate, so the kernel works near 1:1. Measured the
+  same way, all 36 pairs from 44.1 to 768 kHz in and 44.1 to 192 kHz out
+  (source at least 1.5 times the output) are flat to 20 kHz (0.0000 dB)
+  and the worst that folds below 20 kHz is -116.1 dBFS; tested in the
+  library for every pair, at both drifts. A 44.1 kHz family source on a
+  48 kHz output is halved to 44.1 kHz and read by the 44.1 to 48 kHz
+  kernel, at -0.0136 dB at 20 kHz.
+- Each block halves what it reads from the stream's ring (no filter
+  state), so a jump or a late packet needs nothing new. Streams at the
+  output's rate and a 44.1 kHz stream on a 48 kHz output play exactly what
+  they did; the seven pinned pairs that halve now play the new filter.
+- The look-ahead of a halved source grows: `Playout::reach_ahead` (new)
+  is 141 frames for 96 kHz (1.47 ms, was 48 frames, 0.50 ms), 295 for
+  192 kHz (1.54 ms), 177 for 88.2 kHz (2.01 ms) and 367 for 176.4 kHz
+  (2.08 ms); at a 96 kHz output, 109 for 192 kHz (0.57 ms). The delay to
+  a card grows by as much. Code that added `TAPS / 2` for the look-ahead
+  should call `reach_ahead`.
+- What a halved frame is made from is kept from one block to the next
+  where it is final (every source frame it was made from had come, with
+  none near it missing or still to come), so each block halves only what
+  is new; it is made again until it is final, so late audio filling a gap
+  is always used. Output is bit for bit what halving every block afresh
+  gives (tested with packets lost and coming back out of order). The cost
+  measured (release, 64 channels, one core of an AMD Ryzen AI 5 340, 3.4
+  and 4.9 GHz cores, time per block over the block's period), 768 to
+  44.1 kHz: median 9 to 12%, p99 14 to 15% at 32-frame blocks; 8 to 11%
+  and 11 to 14% at 1,024; 192 to 48 kHz: 3 to 5% and 4 to 6% at 32, 256
+  and 1,024. On a busier machine p99 reached 21% (768 to 44.1 kHz, 32
+  frames). The kernel alone at those rates took 3 to 5%.
+- New, `paradiso`: `FrameSource::newest` (one past the newest frame a
+  source holds), `FrameSource::generation` (a sequence lock's count over
+  changes to audio the source held: odd while one is under way, moved by
+  two for each), both `None` by default, and
+  `FrameSource::read_marks` (the marks of `read_frames_marked` without
+  the audio, by default every frame audio). `RingReader` gives all three,
+  `CaptureReader` the first two; `RingReader::marks` and
+  `RingReader::generation` are new. The ring's generation goes odd before
+  `RingWriter::reset` clears the head, and before a put stores other
+  audio for a frame it held (not for a duplicate of the same audio), and
+  even again once the head is cleared or after the put's last store; an
+  in-order put does not touch it. Kept halved audio is dropped when the
+  generation moves or the newest frame goes back; a block that finds it
+  odd before its reads, or moved after them, keeps nothing and halves
+  afresh, and counts each underrun once. A source without
+  `newest` and `generation` is halved afresh every block, as before, at
+  about three times the cost for 768 to 44.1 kHz in 32-frame blocks.
+- Changed, `paradiso`: a playout writes its buffers once when it is made
+  (`Playout::new`, `Playout::with_max_block`), so that the audio thread
+  does not take a page fault on a buffer's first use. Room is for blocks
+  of up to `MAX_BLOCK_FRAMES` (8,192) frames, so this memory is resident
+  from the start: 4.0 MiB for 64 channels at 48 kHz to 48 kHz, 15.9 MiB
+  for 64 channels at 192 to 44.1 kHz, 17.4 MiB for 32 channels at 384 to
+  44.1 kHz. It is capped at `MAX_TOUCHED_BYTES` (32 MiB): past that, the
+  same share of each buffer is written, from its start, and the rest
+  faults in when first used. Paths over the cap are those to cards under
+  44.1 kHz: the most room a receiver's feed reserves is 100.5 MiB, for
+  32 channels at 384 kHz to an 8 kHz card (the most channels its ring
+  allows at 384 kHz), and 85.9 MiB for 256 channels at 48 to 8 kHz.
+- Fixed in passing: after a jump, a lost run just behind the new read
+  position that only the halfbands read (not the kernel) was counted in
+  `PlayoutStats::gaps` though never played; counting starts where the
+  kernel reads from, as with no halving.
+
+### Fixed: real-time, a playout allocating on large blocks
+
+- **A playout's 16,384-frame reserve was too small for a 4,096-frame
+  block of a 192 kHz stream on a 48 kHz card, or of a 176.4 or 192 kHz
+  stream on a 44.1 kHz card,** so the sound card's thread allocated (three
+  times on the first such block, by test). The reserve is now sized from
+  the largest block at the pair of rates: `Playout::new` covers blocks up
+  to `playout::MAX_BLOCK_FRAMES` (8,192, new), `Playout::with_max_block`
+  (new) any other; capture uses its packet size.
+
+### Fixed: a card bridge's late receives went uncounted
+
+- The card bridge reads each received stream's buffer itself, and never
+  said how far it had read. A packet that arrived after the bridge had
+  already given its frames to the card (as silence) was stored without a
+  word, so a feed's `late` count stayed at 0 while the card heard short
+  runs of silence. Each read now marks what it has read, and
+  `FeedState::Receiving`'s `late` counts those packets as well as the ones
+  too old to store.
+- **A card bridge's receives are read 2 ms after a packet's last frame,
+  at least**, the packet being the card's or, when longer, the feed's
+  own (its description's `ptime`): a 4 ms feed at 48 kHz on PipeWire's
+  card is read 624 frames behind (13 ms) rather than 480, which read
+  every packet 48 frames before it had all come. A feed's kept-late
+  count stays put between a restart of its stream and its next
+  description. The least delay was the card's input lead and two packets,
+  which leaves 1 ms for a 1 ms packet to be late by. On PipeWire's card
+  (a lead of 336 frames) a feed at 44.1 kHz and the default 10 ms was read
+  1.3 ms after its packets' last frames, and short runs of silence were
+  heard; 48 kHz (2 ms) heard none. The least delay is now the input lead,
+  a packet and 2 ms: 473 frames at 44.1 kHz on PipeWire's card (10.7 ms,
+  above the default), 480 at 48 kHz (unchanged), and 288 frames (6 ms) on
+  the Mac's card, whose `--link-offset-ms` is now raised to 6 (was 5).
+
 ### Fixed: the PTP domain a received stream names
 
 - **The library timed a stream naming PTP in another domain by its PTP
@@ -85,6 +355,79 @@ its new `libm` feature; with `std`, `libm` is no longer a dependency.
   accepted whatever the grandmaster followed announces; checking that
   waits for detection of a synchronisation failure, since on its own it
   would silence streams that play correctly during a GNSS loss.
+
+### Added: synchronisation failure detected (AES67 PICS 8.2-6)
+
+- **A stream timed by PTP whose sender's clock is not this network's PTP
+  time is now detected** (AES67-2023 clause 8.2; PICS 8.2-6 asks a
+  receiver that connects on a grandmaster or traceability mismatch to be
+  ready for this). Until now nothing was noticed until the timestamps were
+  a second out and playback held. What is measured: each packet's transit
+  by PTP (arrival on the PTP clock, less its timestamp's PTP time); the
+  smallest of each second; the median of the slopes between seconds 30
+  apart, over a full history of 120 seconds, leaving out slopes across a
+  change of route (a jump of the floor of more than 1 ms, three seconds in
+  a row) and deciding only with at least 60 left. A failure is declared
+  when the median slope is over **10 ppm** and the floor has moved more
+  than **2 ms** since the history began, the same way, three seconds in a
+  row. The history starts again on a PTP step or relock, a loss of lock or
+  a new grandmaster (then nothing is counted for 60 s while the servo
+  settles), a sender restart or a re-anchor; seconds while the lock's
+  jitter is over 1 ms (the `NoisyLock` limit) are left out. At 50 ppm it
+  is found about 122 s after the history began, before the first late
+  audio at a 10 ms allowance (about 200 s); at 11 ppm about 184 s; under
+  10 ppm never. **The thresholds (10 ppm, 2 ms, the 1 ms step band and
+  the 60 s hold) are provisional**, set for a LAN, to be measured on wide
+  area paths (constants in `paradiso::sync_watch`). Tested by simulation
+  (50, 200, 11 and 8 ppm; 3 ms route steps at 60 to 150 s; two steps the
+  same way; relock, loss of lock, a new grandmaster, a noisy lock) and
+  end to end on loopback with a host clock run 200 ppm fast; not on a
+  network with two grandmasters.
+- What happens: `ReceiveEvent::SyncFailure { ppm, retimed }` is said
+  (`Sync failure: the sender's clock runs +x.x ppm from this network's
+  PTP time; ...`) and counted for the session
+  (`ReceiveSession::sync_failures`). By default
+  (`ReceiveOptions::on_sync_failure`, `OnSyncFailure::Retime`) the
+  stream is then timed from its own packets (`Why::SyncFailure { ppm }`)
+  with the stream clock that has followed it beside PTP all along, so
+  there is one discontinuity and no wait for a clock to settle. This is
+  what `paradiso receive` (`--play`, `--wav`, `--card`) and a
+  `paradiso-audio` mixer fed by the session's clock get.
+  `OnSyncFailure::Report` (`receive --sync-failure report`) only says it.
+  It is timed by PTP again only on a changed description from its sender
+  (any field of it: a new version after a grandmaster change, say) or
+  when asked (`ReceiveSession::return_to_ptp`), never because the
+  clocks seem to agree again.
+- `paradiso-card-bridge`: a receive's sync failure is not acted on; the
+  stream stays timed by PTP (`BridgeConfig::retime_on_sync_failure`, off
+  by default), because a receive timed from its packets is silent on the
+  card until the card resamples each feed (stage W7a), so a false alarm
+  would silence a stream that played correctly. The receive session
+  records the failure (its event and count); the bridge does not yet
+  surface it to its host, so a bridge user sees no sign of it. Surfacing
+  it (a bridge event) is left to W7a.
+- The way back by hand, `ReceiveSession::return_to_ptp`, returns false
+  for a stream not retimed for a sync failure; asked, the session still
+  refuses while the stream is held or silent for a protected
+  description, without a PTP lock it trusts, or when the packets do not
+  follow PTP at the offset, and says why
+  (`ReceiveEvent::ReturnToPtpRefused`). The same guards apply to the way
+  back on a changed description.
+- A sound card's automatic link offset follows a retime: a stream
+  retimed from its own packets (for a sync failure, or for any other
+  reason) is played with the allowance of one begun so, 60 ms for the
+  network and told how late packets run (`LinkOffset::follow_timing`,
+  read through `ClockSource::stream_timed`), where before the card kept
+  the 10 ms it began with. Back by PTP, late audio is weighed again; the
+  offset is not lowered. A given (`--link-offset-ms`) or redundant offset is
+  left alone.
+- A PTP service's lock starts the 60 s settling hold too, so a stream
+  received just after a lock is not judged on the servo's settling.
+- Not in this change: the `traceable` rule (a stream naming only
+  traceable time is still accepted whatever the grandmaster followed
+  announces); a second, signal-only trigger for drift under 10 ppm; an
+  operator command in `paradiso receive` for the way back (the library
+  call exists).
 
 ### Changes
 
@@ -139,6 +482,155 @@ its new `libm` feature; with `std`, `libm` is no longer a dependency.
   This is 0.1.0-beta.2's behaviour too (a stream not at 48 kHz was
   silent); the README of 0.1.0-beta.2 said it was resampled, which was
   wrong, and is corrected.
+- `paradiso-card-bridge` (`paradiso card`): a feed's clock is judged
+  before its rate. A feed that is both off the card's clock and at
+  another rate now says the clock reason (what to change first), not the
+  rate. A feed at another rate that met PTP not yet locked used to be
+  silent at once with the rate reason. It now waits for PTP to lock, then
+  is silent with the rate reason.
+- `paradiso-card-bridge`: `BridgeConfig::rate_mismatch` (`RateMismatch`:
+  `Keep`, the default and the behaviour so far, or `Match`), and
+  `MatchRefusal`. Under `Match` the card's rate is chosen once a run, by
+  the first feed the card's clock can carry; a feed whose rate the card
+  will not take is silent with the reason (`Silence::Rate` gains
+  `refused`), told as `Told::MatchRefused` and counted in
+  `BridgeState::match_refusals`.
+- `paradiso-card-bridge`, under `Match`: when the first feed the card's
+  clock can carry is at another rate and no send is running, the bridge
+  stops the card's real-time thread, asks the card for the rate
+  (`CardHost::set_rate`, now also called while the bridge is stopped for
+  this re-rate), and starts again at it: `Told::Matched`,
+  `BridgeState::rerates`, and `Bridge::format` gives the new rate; the
+  resync count carries on, and `--link-offset-ms` is counted again in
+  the new rate's frames. The gap is one settle of the card. A card with a
+  running send (added and not removed) is never moved:
+  `MatchRefusal::Sends`, naming them. A rate the card does not offer
+  (`CardHost::offers`, new, by default only its own rate) is refused at
+  once, `MatchRefusal::NotOffered`, without stopping the real-time
+  thread; a card that offers the rate and then refuses it gives the same.
+  The Mac's card offers 48 kHz only, so on the Mac match always refuses,
+  and never stops its thread for it. Either way the rate is then fixed
+  for the run. The fake card (`test-support`) takes a rate after start
+  only when a test allows it (`FakeCardHandle::allow_rerates`), never
+  while its real-time side runs, and can refuse rates it offers
+  (`FakeCardHandle::refuse_rates`, `rates_asked`); the network in memory
+  can have a PTP service and streams (`FakeNet::serve_ptp`,
+  `FakeNet::with_streams`).
+- `paradiso card`: `--rate-mismatch <keep|match>` (default `keep`), and
+  `rate_mismatch = "keep" | "match"` in the mapping file, for the whole
+  card (the flag replaces the file's). Under `match` a stream that cannot
+  be matched says why, once: `"Stage": silent: the stream runs at 44100
+  Hz; the card at 48000 Hz, and could not be matched: the card does not
+  offer 44100 Hz.` (the Mac's card), or that the card is sending, naming
+  the sends; a card moved says `The card moved from 48000 Hz to 96000 Hz
+  to match "Stage".` `--force-shared-rate` is refused on `card`: there is
+  no shared graph on this card. `Told::MatchRefused` carries the card's
+  rate (`card`).
+- `paradiso-card-bridge`: `MatchRefusal::shared_graph`, `forced_by_user`
+  and `not_taken` are public (they were test-support only), for a host or
+  command that surveys its sound server. `CardHost::offers` says that a
+  host overriding `set_rate` must override it too.
+- `paradiso` (the command), Linux with `pipewire`: the PipeWire survey
+  behind `--rate-mismatch match` (resampler-design §5.2): it binds every
+  node and the `settings` metadata, waits for two round trips, and
+  judges whether anything else uses the graph. Pure rules: a running
+  stream, a running node of no or unknown class, a node whose state never
+  came, and any other node with `node.force-rate` (0 included, in any
+  state) count; Paradiso's own nodes, driver-only nodes and devices
+  running alone do not; the settings' `clock.force-rate` refuses even
+  with `--force-shared-rate`. It writes nothing to PipeWire.
+- `paradiso receive --card` and `send --card`: `--rate-mismatch
+  <keep|match>` (default `keep`: PipeWire converts, as before) and
+  `--force-shared-rate`. Under `match`, when the survey allows, the card
+  is made with `node.force-rate` at the stream's rate (`send`: `--rate`);
+  if PipeWire's graph is not there within 2 s, the card is made again
+  without the force, said and counted (`made again` on the status line,
+  and at the end); a match lost and regained is said; the status line
+  says `matched`, `match lost` or `not driving` (50 cycles in a row on
+  which the card did not drive PipeWire's graph). When it cannot match it
+  says why and PipeWire converts. The survey leaves out this process's
+  own nodes by process id only (another card of the same name counts),
+  and settings it cannot read fail closed. A forced node that has not
+  streamed within 5 s is made again without the force. The card's stream
+  is taken down as disconnect, listener, stream, so the real-time
+  callback never runs on what is freed. `receive --play`, `--device` and `send
+  --input`, `--input-device` refuse both options: `this command resamples
+  (its card runs on its own clock); --rate-mismatch is for the card
+  commands.`; without `--card` they are refused, and
+  `--force-shared-rate` needs `match`. Not yet run on a bench; see
+  `docs/linux-sound-card.md`.
+- `paradiso-card-bridge`: what a host whose card sits in a shared sound
+  server needs under match (resampler-design §4.2, §5.3 to §5.5), with no
+  such host yet: `CardHost::may_move` (the server surveyed again at each
+  re-rate; its refusal, `SharedGraph` or `ForcedByUser`, keeps the rate
+  with the real-time thread running), `CardHost::remakes` (shown as
+  `BridgeState::remakes`; `Told::Matched::remade` when the move made the
+  card again, said as `Programs using the card were disconnected.`), and
+  `CardHost::news` with `CardNews` (`NotTaken`, `MatchLost`,
+  `MatchRegained`, `NotDriving`), told as `Told::GraphStayed`,
+  `Told::MatchLost`, `Told::MatchRegained` and `Told::NotDriving`
+  (counted as `BridgeState::not_driving`). The
+  fake card can make itself again on a move, have a program connected,
+  and tell news (`FakeCardHandle::remake_on_rerate`, `connect_program`,
+  `surveys`, `tell`, `remakes`).
+- `paradiso-card-bridge`: the Linux bridge host, `pipewire::PwCard`
+  (Linux, new feature `pipewire`; `paradiso-cli`'s own `pipewire` turns it
+  on): a `CardHost` whose card exists only in PipeWire, two streams in
+  one node group (its inputs an `Audio/Source` that drives the group,
+  its outputs an `Audio/Sink`), its cycles started by the bridge's
+  real-time thread from the line the bridge publishes, 5 packets a cycle.
+  Under match it offers every rate a stream is sent at, surveys PipeWire
+  on a thread of its own at each move, makes its streams again with
+  `node.force-rate` at a move (which disconnects every program using the
+  card: `pipewire::MATCH_DISCONNECTS` is the start line's words), probes
+  the force (2 s; 5 s to start) and is made again without it when it was
+  not taken, and tells a match lost and regained and a card not driving
+  its graph, and what `force_shared_rate` went ahead over
+  (`CardNews::SharedGraphOverridden`, told as
+  `Told::SharedGraphOverridden`). While the bridge's real-time thread is
+  off the card it starts the cycles itself, so its group is never left
+  without (one side at a time, by a claim neither waits for); a card whose thread does not answer within 5 s is given up and
+  taken down, and `PwCard::new` that gives up leaves nothing in PipeWire.
+  With `test-support`, outside the stability promise, `PwCard::hooks`
+  gives a bench a handle that outlives the card's move into a bridge
+  (`PwCardHooks`: the fallback's cycle count, and `ask_remake`, which
+  makes the card again without a force, with the bridge parked, as after
+  a force not taken).
+  It shows no channel names yet, does not come back after
+  PipeWire restarts, and writes no driver clock. **Not run against
+  PipeWire**: one test that makes nodes is ignored, and
+  `examples/linux_bridge.rs` runs the bridge on it for the bench (see
+  `docs/linux-sound-card.md`).
+- `paradiso-card-bridge`: the survey of PipeWire's graph and the probe of
+  a forced rate moved from `paradiso-cli` into the bridge's new public
+  module `pipewire` (`evaluate`, `SurveyReader`, `judge`, `MatchProbe`,
+  `NotDriving` and their constants), for the host; the reader that talks
+  to PipeWire needs the feature. Nothing changes in what they do.
+- `paradiso-card-bridge`: `CardHost::may_move` (above, not yet released)
+  answers `Poll<Result<(), MatchRefusal>>`: a host
+  whose survey takes a while answers `Pending`, and the bridge asks again
+  on a later pass, applying every rule afresh then (a send started
+  meanwhile refuses the move), so its main thread never waits for a
+  survey. New `CardHost::remake_due` and `CardHost::remake`: a host that
+  must make its card again (a force its server did not take) is made
+  again by the bridge with its real-time thread parked off the card, then
+  going on with its sends and feeds. `MatchRefusal::Failed` (with
+  `MatchRefusal::failed`): a `set_rate` that fails other than by refusing
+  the rate, or a survey that could not be made, is refused in its own
+  words, said `the card could not be moved (...)`;
+  `CardError::Refused` still gives `NotOffered`. `CardNews::NotStarted`
+  and `Told::NotStarted`: the card made with a forced rate did not start
+  within 5 s and was made again without the force. The fake card's
+  survey can take passes (`FakeCardHandle::survey_takes`), its moves can
+  fail (`fail_rates`), a `NotTaken` or `NotStarted` told asks for a
+  remake, made through the bridge, and `remakes_while_running` counts
+  remakes made while its real-time side was in use.
+- `paradiso-card-bridge`: `CardIo::off_card` (default: nothing), called on
+  the real-time thread when the engine stops calling the card for a
+  while: a park, a reattach, the end of its run.
+- `paradiso receive --card` and `send --card`: the graph's rate is
+  cleared on the card's own thread before a stream is made again, so the
+  new stream's first reading is never wiped.
 - `paradiso`: `CaptureSource::for_stream` reads a card into a stream at
   any rate and packet a stream is sent in (`new` stays 48 kHz, 1 ms).
 - `paradiso-audio`: `Input::open_at_rate`, and `choose_input_config` with
@@ -186,6 +678,9 @@ its new `libm` feature; with `std`, `libm` is no longer a dependency.
 
 ### Added
 
+- `paradiso`: `RingReader::restarts_settled`, the ring's restart count
+  waiting out a write under way, where `restarts` (which never waits)
+  gives its last answer again; off real-time threads.
 - `paradiso`: `send_session::check_destination(destination, interface)` and
   `send_session::kept_group(group)` are public, for a host that checks a
   destination when it is typed in, before a send is opened (Cielo).
@@ -298,6 +793,33 @@ its new `libm` feature; with `std`, `libm` is no longer a dependency.
 - `paradiso-cli`: `paradiso card` labels an F32 or L20 stream on its
   "Receiving ... onto inputs" line, as `discover` does.
 
+- `paradiso-proto` (additions only): `pcm::Encoding::Am824` (`AM824`,
+  SMPTE ST 2110-31; 4 bytes a subframe, payload type 121 by default, not
+  AES67; `pcm` neither decodes nor encodes it), `am824::Subframe` (the
+  word layout of ST 2110-31 5.4, no meanings), and SDP `a=ptime` for AM824
+  as ST 2110-31 Table 1 writes it. Behaviour: `Encoding::from_name("AM824")`
+  is now `Some`, so `Sdp::streams()` returns AM824 sections that were
+  left out before (dropped at beta.2); `pcm::decode_f32` and `encode_f32` give 0
+  samples for it.
+- `paradiso` (additions): `paradiso::am824`: `ChannelStatus` (AES3-2
+  channel status, with `crcc` and `parity_ok`), `Am824Writer`,
+  `Am824Reader` (fail-closed muting per AES3 signal: channel status,
+  validity and ST 337 preambles), `Am824Counts`, `StatusBoard`,
+  `StatusReader`, `PairState`, `PairReason`, `FallbackReason` and
+  `SequenceStatus`. `ReceiveCounts::am824` (its publication grows from
+  20 to 32 words), `Receiver::status_reader` and
+  `ReceiveSession::status_reader` (retired when the session ends or
+  stops), `Packetizer::packet_at` and `Packetizer::with_channel_status`.
+  `SendSession` sends AM824 at 44.1, 48 or 96 kHz, in 1 ms or 125 µs
+  packets, with an even channel count; anything else is a
+  `SendError::Format`.
+- `paradiso-cli`: `send --encoding AM824` (either case; payload type 121
+  unless `--payload-type` is given), `discover` labels `[AM824 n×AES3]`,
+  and `receive` shows each AES3 signal's state and channel status as they
+  change, a fallback as a warning, and the AES3 counts on its status
+  line.
+- Fuzzing: `am824_reader` and `receiver` targets.
+
 - `paradiso` (additions; the library is not frozen): receiving one stream
   sent on two to four legs (SMPTE ST 2022-7), in the library only; the
   command does not take a second leg for `receive` yet.
@@ -337,6 +859,19 @@ now plays as 2147483520 rather than `i32::MAX`. `paradiso-card-bridge`:
 what the bridge writes to a card's inputs (`CardIo::write_input`) is
 within -1.0..=1.0 and a number unless `BridgeConfig::card_headroom`.
 No signature changed: nothing here is breaking.
+
+### Documentation and checks (no crate's API changed)
+
+- `docs/migrating-to-1.0.md`: every public API break from 0.1.0-beta.1
+  and 0.1.0-beta.2 to `main`, with code before and after, and the
+  behaviour changes. Not final: `paradiso` and `paradiso-audio` may still
+  break before the release candidate.
+- `CONTRIBUTING.md` and `docs/stability.md` state the MSRV and deprecation
+  policies (ruled 2026-12-17) and the severity scale. New checks:
+  `scripts/check-msrv.sh` (in the Linux MSRV job) and
+  `scripts/check-deprecations.sh` (in the "Privacy scan and licence
+  notices" job). The semver report has a table of each crate's baseline,
+  and `SEMVER_BLOCKING` names the crates whose break blocks.
 
 ### Fixed (encodings)
 

@@ -1,6 +1,5 @@
-# This Source Code Form is subject to the terms of the Mozilla Public
-# License, v. 2.0. If a copy of the MPL was not distributed with this
-# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Chase Fiore
 
 # cargo-deny's configuration (`cargo deny check`), for this workspace and
 # for macos-driver/'s (`--manifest-path macos-driver/Cargo.toml --config
@@ -29,18 +28,22 @@ yanked = "deny"
 ignore = []
 
 [licenses]
-# Every licence in Cargo.lock, each compatible with MPL-2.0 (a file-level
-# copyleft that may be combined with permissive code). A crate under
-# "A OR B" passes when one of them is here, so Unlicense, Zlib and
-# BSD-2-Clause, which appear only beside MIT, are not listed. No GPL, LGPL
-# or AGPL. A new licence is added here only after it is read.
+# Every licence in Cargo.lock, each one that code under AGPL-3.0-or-later
+# (this project's licence) may be combined with: permissive licences, and
+# MPL-2.0, whose section 3.3 allows it (no MPL-2.0 crate at present, so it
+# is not listed; add it when one comes). A crate under "A OR B" passes when
+# one of them is here, so Unlicense, Zlib and BSD-2-Clause, which appear
+# only beside MIT, are not listed. Never GPL-2.0-only, LGPL-2.1-only or a
+# licence that forbids combination with the GPL family (e.g. Apache-1.1,
+# BSD-4-Clause, SSPL); never a "commercial use" restriction. A new licence
+# is added here only after it is read.
 allow = [
+    "AGPL-3.0-or-later",               # this project's own crates
     "Apache-2.0",                      # cpal, clang-sys; and with MIT in most crates
     "Apache-2.0 WITH LLVM-exception",  # target-lexicon (a build dependency of the PipeWire bindings)
     "BSD-3-Clause",                    # bindgen (a build dependency of the PipeWire bindings)
     "ISC",                             # libloading (a build dependency, through clang-sys)
     "MIT",                             # many, alone or as one choice
-    "MPL-2.0",                         # this project's own crates
     "Unicode-3.0",                     # unicode-ident: "(MIT OR Apache-2.0) AND Unicode-3.0"
 ]
 confidence-threshold = 0.93

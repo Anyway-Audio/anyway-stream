@@ -1,9 +1,8 @@
-// This Source Code Form is subject to the terms of the Mozilla Public
-// License, v. 2.0. If a copy of the MPL was not distributed with this
-// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Chase Fiore
 
-// The shared region (layout version 2) and the Rust kernel core's C
-// surface (windows-driver/core, linked as paradiso_card_kcore.lib).
+// The shared region (layout version 3) and the Rust kernel core's C
+// surface (windows-driver/core, linked as anyway_card_kcore.lib).
 //
 // Every number here is checked against the Rust definitions on Linux:
 // windows-driver/core/src/tests.rs parses this file and compares each
@@ -14,10 +13,10 @@
 //
 // Include after ntddk.h (ULONG, ULONGLONG, PUCHAR).
 
-#ifndef PARADISO_LAYOUT_H
-#define PARADISO_LAYOUT_H
+#ifndef ANYWAY_LAYOUT_H
+#define ANYWAY_LAYOUT_H
 
-#define PK_LAYOUT_VERSION 2
+#define PK_LAYOUT_VERSION 3
 #define PK_SAMPLE_RATE 48000
 #define PK_RING_FRAMES 8192
 #define PK_MIN_CHANNELS 2
@@ -221,4 +220,4 @@ ULONG pk_capture(PPK_VIEW View, ULONGLONG Frame, PUCHAR Destination, ULONG Frame
 }
 #endif
 
-#endif // PARADISO_LAYOUT_H
+#endif // ANYWAY_LAYOUT_H

@@ -1,6 +1,5 @@
-// This Source Code Form is subject to the terms of the Mozilla Public
-// License, v. 2.0. If a copy of the MPL was not distributed with this
-// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Chase Fiore
 
 //! The ticker: a plain thread, started at Initialize, that steps the card's
 //! clock while no program runs IO, so the card time, the rate following
@@ -19,7 +18,7 @@
 //! entry (its Release does nothing and the region is never let go), so in
 //! Core Audio's helper the thread lives as long as the process.
 use crate::io;
-use paradiso_card_layout::{SAMPLE_RATE, ZERO_PERIOD};
+use anyway_card_layout::{SAMPLE_RATE, ZERO_PERIOD};
 #[cfg(feature = "test-hooks")]
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -81,7 +80,7 @@ fn spawn(f: impl FnOnce() + Send + 'static) -> std::io::Result<JoinHandle<()>> {
         return Err(std::io::Error::other("refused for a test"));
     }
     std::thread::Builder::new()
-        .name("paradiso-card-clock".into())
+        .name("anyway-card-clock".into())
         .spawn(f)
 }
 

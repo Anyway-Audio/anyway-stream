@@ -1,6 +1,5 @@
-// This Source Code Form is subject to the terms of the Mozilla Public
-// License, v. 2.0. If a copy of the MPL was not distributed with this
-// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Chase Fiore
 
 //! The card's state. Counts, the host and the region live in atomics, so
 //! the audio thread can read them; the status text, the region's name and
@@ -10,8 +9,8 @@ use crate::abi::{
 };
 use crate::props::{Names, Snapshot, DEVICE, SEL_NAMES};
 use crate::{io, shm, ticker};
-use paradiso_card_layout::names::{parse_edit, NamesEdit};
-use paradiso_card_layout::{valid_channels, Region, REGION_BYTES, SHM_NAME};
+use anyway_card_layout::names::{parse_edit, NamesEdit};
+use anyway_card_layout::{valid_channels, Region, REGION_BYTES, SHM_NAME};
 use std::alloc::{alloc_zeroed, dealloc, handle_alloc_error, Layout};
 use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering::*};
 use std::sync::Mutex;
@@ -237,7 +236,7 @@ pub fn request_channels(text: &str) -> Result<(), Refused> {
     // Not from inside the property call: Core Audio may perform the change
     // on the calling thread, and the property call holds its locks.
     let asked = std::thread::Builder::new()
-        .name("paradiso-card-config".into())
+        .name("anyway-card-config".into())
         .spawn(move || {
             let host = host as Host;
             // SAFETY: the host interface Core Audio gave at Initialize lives as long as the plug-in.

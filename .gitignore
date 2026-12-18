@@ -2,7 +2,9 @@ target/
 .DS_Store
 .superpowers/
 *.wav
-# paradiso-bench reports hold addresses and clock identities.
+# anyway-bench reports hold addresses and clock identities.
+anyway-bench-report*.txt
+# the name before the rename
 paradiso-bench-report*.txt
 # The Windows card's build output (windows-driver/build.cmd, msbuild).
 windows-driver/build/

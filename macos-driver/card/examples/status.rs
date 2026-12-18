@@ -1,12 +1,11 @@
-// This Source Code Form is subject to the terms of the Mozilla Public
-// License, v. 2.0. If a copy of the MPL was not distributed with this
-// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Chase Fiore
 
 //! Prints what the installed card is doing: its shared memory, as a
 //! watcher sees it, and the plug-in's own status text through Core Audio.
 //!     cargo run --example status
-use paradiso_card::control::plugin_status;
-use paradiso_card::Card;
+use anyway_card::control::plugin_status;
+use anyway_card::Card;
 
 fn main() {
     match Card::watch() {

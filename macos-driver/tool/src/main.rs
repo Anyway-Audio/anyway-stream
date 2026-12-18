@@ -1,16 +1,15 @@
-// This Source Code Form is subject to the terms of the Mozilla Public
-// License, v. 2.0. If a copy of the MPL was not distributed with this
-// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Chase Fiore
 
-//! `paradiso-card`: bench tool for the installed Paradiso sound card.
+//! `anyway-card`: bench tool for the installed Anyway Card.
 
-use paradiso_card::control::{
+use anyway_card::control::{
     clear_names, names_raw, plugin_status, plugin_version, set_channels, set_names, ControlError,
     NameLists,
 };
-use paradiso_card::names::parse_line;
-use paradiso_card::{AttachError, Card, Reconfigured, DEFAULT_INPUT_LEAD, DEFAULT_OUTPUT_LAG};
-use paradiso_card_tool::{
+use anyway_card::names::parse_line;
+use anyway_card::{AttachError, Card, Reconfigured, DEFAULT_INPUT_LEAD, DEFAULT_OUTPUT_LAG};
+use anyway_card_tool::{
     db, guard_block, make_thread_real_time, make_thread_standard, peak, tone_block, Peaks,
     MAX_CHANNELS,
 };
@@ -19,15 +18,15 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const USAGE: &str = "usage:
-  paradiso-card status
-  paradiso-card channels <in> <out>
-  paradiso-card names                (print the channel names)
-  paradiso-card names clear
-  paradiso-card names i1=L o2=Sub    (i = input, o = output, channels from 1; an empty name clears one)
-  paradiso-card tone [--level <dBFS, default -20>] [--hz <default 1000>] [--channel <n from 1, default all>]
-  paradiso-card meter                (read-only: works beside another program that owns the card)
-  paradiso-card loop
-  paradiso-card clock <ppm, -1000 to 1000>";
+  anyway-card status
+  anyway-card channels <in> <out>
+  anyway-card names                (print the channel names)
+  anyway-card names clear
+  anyway-card names i1=L o2=Sub    (i = input, o = output, channels from 1; an empty name clears one)
+  anyway-card tone [--level <dBFS, default -20>] [--hz <default 1000>] [--channel <n from 1, default all>]
+  anyway-card meter                (read-only: works beside another program that owns the card)
+  anyway-card loop
+  anyway-card clock <ppm, -1000 to 1000>";
 
 /// Most frames one pass of the loop handles; a longer stall catches up over
 /// several passes.

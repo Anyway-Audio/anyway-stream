@@ -1,7 +1,6 @@
 <!--
-This Source Code Form is subject to the terms of the Mozilla Public
-License, v. 2.0. If a copy of the MPL was not distributed with this
-file, You can obtain one at https://mozilla.org/MPL/2.0/.
+SPDX-License-Identifier: AGPL-3.0-or-later
+Copyright (C) 2026 Chase Fiore
 -->
 
 # Severity of defects
@@ -9,13 +8,16 @@ file, You can obtain one at https://mozilla.org/MPL/2.0/.
 Every defect that is reported or found gets one of three levels. The level
 decides what it blocks. This page is a policy: nothing in CI reads it.
 
-Status: written for the 1.0 gates. It is the scale the maintainer uses
-for triage from now on. Whether issues carry a label for it is listed
-under "Not set up yet" below.
+Status: written for the 1.0 gates, and in force. The wording of S1 was
+confirmed by the maintainer on 2026-12-17 (D17). It is the scale the
+maintainer uses for triage. The issue tracker has the labels `S1`, `S2`
+and `S3` (created 2026-12-17); the maintainer sets one on each confirmed
+bug. The bug-report form has a "How bad it is, in your view" field; the
+maintainer's rating replaces the reporter's.
 
 ## The levels
 
-**S1.** Paradiso does one of these and does not say so:
+**S1.** Anyway Stream does one of these and does not say so:
 
 - It loses audio silently: samples are dropped, replaced by silence,
   repeated or played at the wrong time, and the counts and messages show
@@ -25,7 +27,7 @@ under "Not set up yet" below.
 - It reports wrong counts: lost, late, reordered, duplicate, resync or
   sent figures that differ from what happened.
 
-**S2.** Paradiso fails loudly, or needs a restart to recover:
+**S2.** Anyway Stream fails loudly, or needs a restart to recover:
 
 - It stops with an error, a panic or a hang that it reports.
 - A stream or the clock does not come back after the cause is gone (a link
@@ -67,7 +69,5 @@ S1 fix in it, so a beta that carries an S1 fix is not that beta.
 
 ## Not set up yet
 
-- Labels `S1`, `S2` and `S3` on the issue tracker, and a line on the
-  bug-report template asking for a level. Neither exists today.
 - A check that no S1 issue is open on the release commit. Today the
   maintainer reads the tracker.

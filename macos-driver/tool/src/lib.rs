@@ -1,6 +1,5 @@
-// This Source Code Form is subject to the terms of the Mozilla Public
-// License, v. 2.0. If a copy of the MPL was not distributed with this
-// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Chase Fiore
 
 //! Helpers for the bench tool: a test tone, a peak meter, and real-time
 //! scheduling for its loop.
@@ -12,8 +11,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 const RATE: f64 = 48_000.0;
 
 /// Guards a block on its way back to the card's inputs, in place, as
-/// `paradiso::output_guard` does for a float card (this crate does not
-/// depend on `paradiso`): a sample that is not a number becomes 0.0, one
+/// `anyway_stream::output_guard` does for a float card (this crate does not
+/// depend on `anyway-stream`): a sample that is not a number becomes 0.0, one
 /// beyond -1.0..=1.0 is clamped to it, a subnormal becomes 0.0. Gives
 /// (clamped, not numbers). Asks for no memory and takes no lock.
 pub fn guard_block(samples: &mut [f32]) -> (u64, u64) {

@@ -1,10 +1,9 @@
-// This Source Code Form is subject to the terms of the Mozilla Public
-// License, v. 2.0. If a copy of the MPL was not distributed with this
-// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Chase Fiore
 
-//! Layout of the memory region shared by the Paradiso sound card (the Core
+//! Layout of the memory region shared by the Anyway Card (the Core
 //! Audio plug-in on macOS, the kernel driver on Windows) and an ordinary
-//! program. Plain numbers only; no dependency on the paradiso crates.
+//! program. Plain numbers only; no dependency on the anyway-stream crates.
 //!
 //! Without the default `std` feature the crate is `no_std`: the rings, the
 //! clock and [`KernelView`] remain (the Windows driver links them);
@@ -15,7 +14,7 @@
 // With `std` the clock's floor and sqrt are std's; without it they are
 // libm's, behind the `libm` feature.
 #[cfg(not(any(feature = "std", feature = "libm")))]
-compile_error!("paradiso-card-layout needs the `std` feature or, without it, `libm`");
+compile_error!("anyway-card-layout needs the `std` feature or, without it, `libm`");
 #[cfg(all(feature = "std", feature = "libm"))]
 use libm as _;
 

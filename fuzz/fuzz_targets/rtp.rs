@@ -1,13 +1,12 @@
-// This Source Code Form is subject to the terms of the Mozilla Public
-// License, v. 2.0. If a copy of the MPL was not distributed with this
-// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Chase Fiore
 
-//! `paradiso_proto::rtp::RtpPacket::parse`, with a header round trip.
+//! `anyway_stream_proto::rtp::RtpPacket::parse`, with a header round trip.
 
 #![no_main]
 
+use anyway_stream_proto::rtp::{RtpPacket, HEADER_LEN};
 use libfuzzer_sys::fuzz_target;
-use paradiso_proto::rtp::{RtpPacket, HEADER_LEN};
 
 fuzz_target!(|data: &[u8]| {
     let Ok(packet) = RtpPacket::parse(data) else {

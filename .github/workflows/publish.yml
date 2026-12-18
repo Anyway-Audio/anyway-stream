@@ -1,6 +1,5 @@
-# This Source Code Form is subject to the terms of the Mozilla Public
-# License, v. 2.0. If a copy of the MPL was not distributed with this
-# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Chase Fiore
 
 # DRAFT: publishing to crates.io by trusted publishing (OIDC), by hand.
 #
@@ -16,8 +15,8 @@
 #
 # The publish job cannot get a token until the owner has added a trusted
 # publisher to each crate on crates.io. One macOS job publishes in the
-# order given, so the Mac-only dependencies of paradiso-card-bridge and
-# paradiso-cli are built for real and the two workspaces are one run. The
+# order given, so the Mac-only dependencies of anyway-card-bridge and
+# anyway-cli are built for real and the two workspaces are one run. The
 # token lives 30 minutes (crates.io docs); a long list may need two runs.
 name: Publish
 
@@ -28,7 +27,7 @@ on:
         description: >-
           Crates to publish, space separated, each name@version, in the
           publish order of docs/RELEASING.md; each version must be the
-          manifest's (e.g. "paradiso-card-layout@0.1.0-alpha.5 paradiso-card@0.1.0-alpha.5").
+          manifest's (e.g. "anyway-card-layout@0.1.0-alpha.5 anyway-card@0.1.0-alpha.5").
         required: true
         type: string
       trusted_publishing_configured:

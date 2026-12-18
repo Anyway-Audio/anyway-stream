@@ -1,7 +1,6 @@
 <!--
-This Source Code Form is subject to the terms of the Mozilla Public
-License, v. 2.0. If a copy of the MPL was not distributed with this
-file, You can obtain one at https://mozilla.org/MPL/2.0/.
+SPDX-License-Identifier: AGPL-3.0-or-later
+Copyright (C) 2026 Chase Fiore
 -->
 
 # Stability
@@ -12,23 +11,27 @@ rules for the Rust version and for deprecation.
 Each rule below is marked as one of:
 
 - **In force**: true today, and checked where this page says so.
-- **Proposed**: written down, not yet checked by anything. Proposals are in
-  force from 1.0 unless the maintainer rules otherwise.
+- **Proposed**: written down, not yet ruled. It stays a proposal until the
+  maintainer rules.
 
 Where this page says CI checks something, the job is named. Where it does
 not, nothing checks it.
 
 ## The stages
 
-The path: `0.1.0-alpha.N`, then `0.1.0-beta.N` (beta 1 is out), then
+The path: `0.1.0-alpha.N`, then `0.1.0-beta.N` (betas 1 and 2 are out), then
 release candidates, then 1.0. 1.0 requires ST 2110-30, ST 2022-7 and
-Windows support. None of the three is built yet.
+Windows support. ST 2022-7 is built: `anyway send` sends on two legs, and
+the library receives on two to four legs, tested on loopback only (README,
+"Sending on two networks (ST 2022-7)" and "Receiving on two networks (ST
+2022-7), library only"). ST 2110-30 does not yet meet every clause, and
+Windows support is still in flight.
 
 | Stage | What it promises |
 |---|---|
 | Alpha | Nothing. Any release may break any API, and each break is marked **Breaking** in the README's change list. |
-| Beta | Wire behaviour and the `paradiso` command are what testers can rely on. Two crates are frozen (below). The rest may still change. A change to the command's flags or exit codes is named in the CHANGELOG. |
-| 1.0 | The crates named as stable follow semver: a break needs a new major version. The command's flags and exit codes freeze. Which crates are stable is decided before 1.0 and written here. |
+| Beta | Wire behaviour and the `anyway` command are what testers can rely on. Two crates are frozen (below). The rest may still change. A change to the command's flags or exit codes is named in the CHANGELOG. |
+| 1.0 | The crates named as stable follow semver: a break needs a new major version. The command's flags and exit codes freeze (at the 1.0 release candidate). The stable crates are `anyway-stream-proto`, `anyway-dns`, `anyway-stream` and `anyway-stream-audio` (ruled 2026-12-17, D18). |
 
 "Frozen" before 1.0 means semver's pre-release rules: a breaking change
 needs a new minor version (`0.2.0`), and there is none between betas.
@@ -37,20 +40,29 @@ needs a new minor version (`0.2.0`), and there is none between betas.
 
 | Crate or part | State today |
 |---|---|
-| `paradiso-proto` | Frozen since `0.1.0-beta.1`: additions only. **Checked**: the CI job "Semver (blocking for paradiso-proto and paradiso-dns from beta)" fails on a breaking change once the crate's version and its baseline on crates.io are both beta or later (`scripts/semver-report.sh`). |
-| `paradiso-dns` | Frozen, as `paradiso-proto`. |
-| `paradiso` (the session API) | Not frozen. It may change until the 1.0 release candidate. The semver job reports its breaks and does not fail on them. |
-| `paradiso-audio` | Not frozen, as `paradiso`. |
-| `paradiso-cli` (the `paradiso` command) | See "The command" below. |
-| `paradiso-card`, `paradiso-card-layout`, `paradiso-card-bridge`, and the PipeWire card | Alpha, on the sound cards' own track. They change on their own schedule. The version number of `paradiso-card-bridge` is the workspace's, and does not make it beta. |
-| `paradiso-bench` | Not published, not covered. |
+| `anyway-stream-proto` | Frozen since `0.1.0-beta.1`: additions only. **Checked**: the CI job "Semver (blocking for paradiso-proto and paradiso-dns from beta)" (the job keeps its old name until the owner renames it in the ruleset) fails on a breaking change once the crate's version and its baseline on crates.io are both beta or later (`scripts/semver-report.sh`). |
+| `anyway-dns` | Frozen, as `anyway-stream-proto`. |
+| `anyway-stream` (the session API) | Not frozen. It may change until the 1.0 release candidate. The semver job reports its breaks and does not fail on them. |
+| `anyway-stream-audio` | Not frozen, as `anyway-stream`. |
+| `anyway-cli` (the `anyway` command) | See "The command" below. |
+| `anyway-card`, `anyway-card-layout`, `anyway-card-bridge`, and the PipeWire card | Alpha, on the sound cards' own track. They change on their own schedule. The version number of `anyway-card-bridge` is the workspace's, and does not make it beta. |
+| `anyway-bench` | Not published, not covered. |
 | Windows | Planned, not yet supported. CI builds, lints and tests the workspace there. Its tests pass on one real Windows 11 machine, on loopback only (2026-12-16); nothing has run there on a real network. |
 
 Not covered at any stage:
 
-- The low-level modules of `paradiso`.
+- The low-level modules of `anyway-stream`.
 - The features `test-hooks` and `test-support`.
 - The text the command prints. It may change in any release.
+
+`anyway-stream-proto` and `anyway-dns` continue `paradiso-proto` and
+`paradiso-dns`: the frozen API carries over, and the rename changed only
+the crate names and the values the CHANGELOG lists under "Changed". While
+the new names have no release on crates.io, the semver job compares each
+against the old crate renamed (`scripts/semver-report.sh`); that check
+blocks for `anyway-dns` and only reports for `anyway-stream-proto`, whose
+check can show false breaks from renamed siblings. The by-hand rustdoc JSON
+comparison of design 3.2 step 2 is still to do before the first release.
 
 Both frozen crates carry `#![deny(missing_docs)]`, and the CHANGELOG
 records that 20 of their public types are `#[non_exhaustive]`, so that
@@ -59,8 +71,9 @@ variants and fields can be added without a break. A new variant or field is an a
 ## The command
 
 The owner's ruling of 2026-12-16: the flags and exit codes of the
-`paradiso` command may change during beta. Each such change is named in the
-CHANGELOG, in the release that makes it. They freeze at 1.0.
+`anyway` command may change during beta. Each such change is named in the
+CHANGELOG, in the release that makes it. They freeze at the 1.0 release
+candidate (the ruling of 2026-12-17: they did not freeze at beta 1).
 
 [COMMAND.md](COMMAND.md) lists every flag and exit code as the code has
 them today. Nothing in CI compares that page with the program, so it can
@@ -73,41 +86,43 @@ own track until the owner says otherwise. Their crates may break their API
 in any release. Beta for the library and the command does not make them
 beta. A Windows sound card, when it exists, joins this track.
 
-## Minimum supported Rust version (proposed)
+## Minimum supported Rust version
 
-Proposed; in force from 1.0 unless the maintainer rules otherwise.
+In force (ruled 2026-12-17, D19).
 
-What is in force today, from the manifests and CI:
+What is declared, from the manifests and CI:
 
 | Crate | `rust-version` | Where |
 |---|---|---|
-| Every crate of the workspace except `paradiso-dns` | 1.88 | `[workspace.package]` in `Cargo.toml` |
-| `paradiso-dns` | 1.85 | its own `Cargo.toml`, so that crates held to 1.85 can use it |
-| `paradiso-card-layout`, `paradiso-card` | none declared | `macos-driver/` is a workspace of its own |
+| Every crate of the workspace except `anyway-dns` | 1.88 | `[workspace.package]` in `Cargo.toml` |
+| `anyway-dns` | 1.85 | its own `Cargo.toml`, so that crates held to 1.85 can use it |
+| `anyway-card-layout`, `anyway-card` | none declared | `macos-driver/` is a workspace of its own |
+
+The rules:
+
+1. The MSRV is no newer than the stable Rust that was current six months
+   before the release that sets it.
+2. A raise of any crate's MSRV is a minor release, never a patch release.
+3. A raise is named in the CHANGELOG, under "Changes".
+4. A raise moves `rust-version` and the toolchain in the CI jobs below in
+   the same pull request.
 
 Checked: the CI jobs "MSRV, Linux (1.88; paradiso-dns 1.85)" and "MSRV,
 macOS (1.88, with the Mac card)" build the workspace on 1.88 and
-`paradiso-dns` on 1.85, both required checks. Nothing checks that the
-CHANGELOG records a raise.
+`anyway-dns` on 1.85, both required checks. The Linux job's step "The
+Rust-version policy" (`scripts/check-msrv.sh`) fails if a manifest's
+`rust-version` and the toolchain in either MSRV job of `ci.yml` differ
+(rule 4), or if the
+version's compiler was built less than 183 days ago (rule 1, with the
+compiler's commit date as the date). Nothing checks rules 2 and 3.
+Today: 1.88's compiler was built 2025-06-23 and 1.85.1's 2025-03-15
+(`rustc -V -v`), both far outside six months.
 
-The proposal:
+## Deprecation
 
-1. A raise of any crate's MSRV is a minor release, never a patch release.
-2. A raise is named in the CHANGELOG, under "Changes".
-3. The MSRV is no newer than the stable Rust that was current six months
-   before the release.
-4. A raise moves `rust-version` and the toolchain in the CI jobs above in
-   the same pull request.
-
-Today's values against rule 3 are not checked here: the releases of
-1.85 and 1.88 are dated in Rust's own release notes, not in this
-repository.
-
-## Deprecation (proposed)
-
-Proposed; in force from 1.0 unless the maintainer rules otherwise. Before
-1.0 nothing is promised: an alpha or beta item may go without notice, and
-a frozen crate removes nothing at all.
+In force from 1.0 (ruled 2026-12-17, D19). Before 1.0 nothing is promised:
+an alpha or beta item may go without notice, and a frozen crate removes
+nothing at all.
 
 1. An item to be removed is marked `#[deprecated(since = "...", note =
    "...")]`, and the note names its replacement.
@@ -116,21 +131,26 @@ a frozen crate removes nothing at all.
 4. The CHANGELOG names it when it is deprecated and when it is removed.
 5. Deprecating is not a break; `cargo semver-checks` does not report it.
 
-Nothing checks rules 1 to 4 today. CI's `cargo clippy -- -D warnings`
-fails on the project's own use of a deprecated item, which keeps the
-crates off their own deprecated names.
+Checked: `scripts/check-deprecations.sh` (in the CI job "Privacy scan and
+licence notices") fails on a `#[deprecated]` with no `since`, no `note`,
+or a note with no backticked replacement (rule 1). Nothing checks rules 2 to 4
+today. CI's `cargo clippy -- -D warnings` fails on the project's own use
+of a deprecated item, which keeps the crates off their own deprecated
+names. No item is deprecated today.
 
 ## What these rules need in the code (not done)
 
-- 1.0 names which crates are stable. The proposal is `paradiso-proto`,
-  `paradiso-dns`, `paradiso` and `paradiso-audio`, and the command's flags
-  and exit codes. For `paradiso` and `paradiso-audio` that needs
-  `#![deny(missing_docs)]` (neither has it today) and a decision on
-  `#[non_exhaustive]` for their public types.
-- A job that fails on a missing MSRV note or on an MSRV newer than the
-  six-month rule does not exist.
-- The semver job blocks only for two crates; for the others it must be
-  made blocking at 1.0.
+- The stable crates are ruled (D18). `anyway-stream` and `anyway-stream-audio` now
+  carry `#![deny(missing_docs)]` and `#[non_exhaustive]` on the public
+  types that will grow (CHANGELOG, "Unreleased"); what is left is the
+  release-candidate freeze itself.
+- A job that fails on a raise of the MSRV with no CHANGELOG note does not
+  exist; the six-month rule is checked (`scripts/check-msrv.sh`).
+- The semver job blocks only for two crates. Ruled, a planned step: when
+  the release candidate is cut, `SEMVER_BLOCKING` becomes all four stable
+  crates (`anyway-stream-proto anyway-dns anyway-stream anyway-stream-audio`; see
+  `scripts/semver-report.sh`) and the job becomes a required check. Neither
+  is done yet.
 
 How releases are made, and when one is yanked: [RELEASING.md](RELEASING.md).
 How the semver check is run: "Semver checks" in

@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# This Source Code Form is subject to the terms of the Mozilla Public
-# License, v. 2.0. If a copy of the MPL was not distributed with this
-# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Chase Fiore
 
 # Checks a list of crate@version before anything is published: every name
 # is one of the eight published crates, the names are in the publish order
@@ -18,14 +17,14 @@ cd "$(git rev-parse --show-toplevel)"
 
 # Publish order, as in docs/RELEASING.md. Keep the two in step.
 order=(
-  "paradiso-dns crates/paradiso-dns/Cargo.toml"
-  "paradiso-proto crates/paradiso-proto/Cargo.toml"
-  "paradiso crates/paradiso/Cargo.toml"
-  "paradiso-audio crates/paradiso-audio/Cargo.toml"
-  "paradiso-card-layout macos-driver/layout/Cargo.toml"
-  "paradiso-card macos-driver/card/Cargo.toml"
-  "paradiso-card-bridge crates/paradiso-card-bridge/Cargo.toml"
-  "paradiso-cli tools/paradiso-cli/Cargo.toml"
+  "anyway-dns crates/anyway-dns/Cargo.toml"
+  "anyway-stream-proto crates/anyway-stream-proto/Cargo.toml"
+  "anyway-stream crates/anyway-stream/Cargo.toml"
+  "anyway-stream-audio crates/anyway-stream-audio/Cargo.toml"
+  "anyway-card-layout macos-driver/layout/Cargo.toml"
+  "anyway-card macos-driver/card/Cargo.toml"
+  "anyway-card-bridge crates/anyway-card-bridge/Cargo.toml"
+  "anyway-cli tools/anyway-cli/Cargo.toml"
 )
 
 if [ "$#" -eq 0 ]; then

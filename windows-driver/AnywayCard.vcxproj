@@ -1,0 +1,102 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  This Source Code Form is subject to the terms of the Mozilla Public
+  License, v. 2.0. If a copy of the MPL was not distributed with this
+  file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+  Anyway Card for Windows, STAGE 2: builds with the EWDK; gate 2 in
+  progress, the DPC item open (README.md); not yet released.
+
+  The KMDF/ACX driver project, built with the EWDK's msbuild (build.cmd).
+  x64 only. Signing is off here: README.md has the test-signing steps.
+  The ACX include and library paths below were checked against the EWDK
+  10.0.28000 tree (km\acx\km\1.1\acx.h, km\x64\acx\km\1.1\acxstub.lib).
+-->
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|x64">
+      <Configuration>Debug</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release|x64">
+      <Configuration>Release</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+  </ItemGroup>
+
+  <PropertyGroup Label="Globals">
+    <ProjectGuid>{917AC40E-55A7-4759-B828-AA1FD0843148}</ProjectGuid>
+    <RootNamespace>AnywayCard</RootNamespace>
+    <Configuration Condition="'$(Configuration)' == ''">Release</Configuration>
+    <Platform Condition="'$(Platform)' == ''">x64</Platform>
+    <!-- ACX 1.1: Windows 10 version 2004 and later, KMDF 1.31 (ACX version page). -->
+    <ACX_VERSION_MAJOR>1</ACX_VERSION_MAJOR>
+    <ACX_VERSION_MINOR>1</ACX_VERSION_MINOR>
+  </PropertyGroup>
+
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+
+  <PropertyGroup Label="Configuration">
+    <TargetVersion>Windows10</TargetVersion>
+    <PlatformToolset>WindowsKernelModeDriver10.0</PlatformToolset>
+    <ConfigurationType>Driver</ConfigurationType>
+    <DriverType>KMDF</DriverType>
+    <DriverTargetPlatform>Universal</DriverTargetPlatform>
+    <KMDF_VERSION_MAJOR>1</KMDF_VERSION_MAJOR>
+    <KMDF_VERSION_MINOR>31</KMDF_VERSION_MINOR>
+    <UseDebugLibraries Condition="'$(Configuration)' == 'Debug'">true</UseDebugLibraries>
+    <UseDebugLibraries Condition="'$(Configuration)' == 'Release'">false</UseDebugLibraries>
+    <!-- Signed by hand (README.md), not by the WDK's automatic test certificate. -->
+    <SignMode>Off</SignMode>
+    <!-- DrvCat (adds a WdkVersion attribute to the catalog) fails in this EWDK
+         (10.0.28000): its task cannot load Microsoft.Kits.Logger. The catalog
+         is remade after signing anyway (README.md, "Test signing"). -->
+    <DriverCatalog_Enable>false</DriverCatalog_Enable>
+  </PropertyGroup>
+
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+
+  <PropertyGroup>
+    <TargetName>AnywayCard</TargetName>
+    <!-- The Rust core (core\, anyway-card-kcore), built by build.cmd with
+         cargo before msbuild runs. Override on the msbuild command line to
+         link a core built elsewhere. -->
+    <AnywayKcoreLib Condition="'$(AnywayKcoreLib)' == ''">$(MSBuildThisFileDirectory)core\target\x86_64-pc-windows-msvc\release\anyway_card_kcore.lib</AnywayKcoreLib>
+  </PropertyGroup>
+
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <PreprocessorDefinitions>ACX_VERSION_MAJOR=$(ACX_VERSION_MAJOR);ACX_VERSION_MINOR=$(ACX_VERSION_MINOR);%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <AdditionalIncludeDirectories>$(DDK_INC_PATH)\acx\km\$(ACX_VERSION_MAJOR).$(ACX_VERSION_MINOR);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <WarningLevel>Level4</WarningLevel>
+      <TreatWarningAsError>true</TreatWarningAsError>
+    </ClCompile>
+    <Link>
+      <AdditionalDependencies>$(DDK_LIB_PATH)\acx\km\$(ACX_VERSION_MAJOR).$(ACX_VERSION_MINOR)\acxstub.lib;$(AnywayKcoreLib);%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
+  </ItemDefinitionGroup>
+
+  <ItemGroup>
+    <ClCompile Include="src\driver.c" />
+    <ClCompile Include="src\circuit.c" />
+    <ClCompile Include="src\stream.c" />
+    <ClCompile Include="src\card.c" />
+    <ClCompile Include="src\control.c" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="src\anyway.h" />
+    <ClInclude Include="src\layout.h" />
+    <ClInclude Include="src\ioctl.h" />
+  </ItemGroup>
+  <ItemGroup>
+    <Inf Include="AnywayCard.inf" />
+  </ItemGroup>
+  <!-- The WDK's packaging step (WindowsDriver.common.targets, GetPackageFiles)
+       adds only the stamped INF by itself; the driver binary has to be listed,
+       or its Inf2Cat step fails with 22.9.1 (AnywayCard.sys missing). -->
+  <ItemGroup>
+    <FilesToPackage Include="$(TargetPath)" />
+  </ItemGroup>
+
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+</Project>

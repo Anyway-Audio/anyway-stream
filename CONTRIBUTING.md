@@ -3,26 +3,61 @@
 Contributions are welcome: bug reports, fixes, tests against real hardware,
 and new features.
 
+For now, though, **outside code contributions (fixes, features) are on
+hold** until the CLA is final: it is a draft, pending legal review. Issues,
+discussions, bug reports and test results are welcome now. The rest of this
+file describes how code contributions will work.
+
 ## Licence of contributions
 
-This project is licensed under the Mozilla Public License, version 2.0
-([LICENSE](LICENSE)). By contributing you agree that your contribution is
-licensed under the same terms.
+This project is licensed under the GNU Affero General Public License,
+version 3 or later (AGPL-3.0-or-later; [LICENSE](LICENSE)), from the next
+release on. Releases already published keep their licence (MPL-2.0 from
+`0.1.0-alpha.3` to `0.1.0-beta.2`), and so does the source on main before
+the relicensing commit; see the README's "Licence".
 
-Every source file starts with the MPL notice:
+Two things go with every contribution:
 
-    This Source Code Form is subject to the terms of the Mozilla Public
-    License, v. 2.0. If a copy of the MPL was not distributed with this
-    file, You can obtain one at https://mozilla.org/MPL/2.0/.
+1. **The Contributor Licence Agreement ([CLA.md](CLA.md)), once.** It lets
+   the maintainer offer your contribution under the AGPL and, for the
+   commercial licences ([COMMERCIAL.md](COMMERCIAL.md)), under other terms
+   too, and it carries a patent licence. You keep the copyright in your
+   work. To sign it, add a line to [CLA-SIGNATURES](CLA-SIGNATURES) in a
+   commit of your first pull request, a commit you author yourself: your
+   GitHub login, the CLA version (it is at the top of CLA.md) and the date,
+   e.g. `octocat 0.1 2027-01-15`. You sign the text of that version as
+   published on the main branch, identified by the SHA-256 that
+   CLA-SIGNATURES records for it, not any text a pull request proposes.
+   Author your commits with an email address linked to your GitHub account
+   (the `users.noreply.github.com` address will do).
 
-New files need it too.
+   CI's "CLA signatures" job is a reminder and a record, not proof of
+   identity. A pull request opened by the maintainer or by Dependabot is
+   exempt; in any other, it fails unless whoever opened it and the author
+   of every commit are in CLA-SIGNATURES. GitHub names a commit's author
+   from its email address, which anyone can set, so a maintainer confirms
+   that a login added to CLA-SIGNATURES is that person's own, in a commit
+   they authored, before merging.
+2. **A `Signed-off-by` line on every commit** (the DCO, next section).
+
+Every source file starts with the licence header, in the file's comment
+style:
+
+    SPDX-License-Identifier: AGPL-3.0-or-later
+    Copyright (C) 2026 Chase Fiore
+
+New files need it too (`scripts/check-licence-notice.sh` checks the first
+ten lines). In a file you create, you may name yourself as the copyright
+holder on the `Copyright` line, or add a line of your own beside it.
 
 ## Sign your commits off
 
 Each commit must carry a `Signed-off-by` line (`git commit -s`). With it you
 certify the Developer Certificate of Origin, version 1.1
 (https://developercertificate.org/): that you wrote the change or otherwise
-have the right to submit it under this project's licence.
+have the right to submit it under this project's licence. The DCO and the
+CLA work together: the sign-off says where each change came from; the CLA
+says what the project may do with it.
 
 ## Sources
 
@@ -49,31 +84,124 @@ fails on a file it cannot read. What it finds that is not private goes in
 `scripts/privacy-allowlist.txt` with its exact count and a reason; a new
 occurrence then fails until the count is raised.
 
+## Minimum supported Rust version
+
+Each published crate builds on the `rust-version` its manifest declares:
+1.88 for the workspace (`[workspace.package]` in `Cargo.toml`), and 1.85
+for `anyway-dns` (its own manifest, so that crates held to 1.85 can use
+it). The `macos-driver/` crates declare none.
+
+The policy:
+
+1. The MSRV is no newer than the stable Rust that was current six months
+   before the release that sets it.
+2. A raise of any crate's MSRV is a minor release, never a patch release.
+3. A raise is named in the CHANGELOG, under "Changes".
+4. A raise moves `rust-version` and the toolchain in the CI jobs "MSRV,
+   Linux" (ci.yml) and "MSRV, macOS" (msrv-macos.yml) in the same pull
+   request.
+
+Checked: the Linux MSRV job builds the workspace on 1.88 and
+`anyway-dns` on 1.85 (a required check), the macOS MSRV job builds the
+workspace on 1.88 on every push to `main` and nightly (not on pull
+requests, to spare GitHub's scarce macOS runners), and the Linux job's step "The Rust-version
+policy" runs `scripts/check-msrv.sh`, which fails if the manifests and
+`ci.yml` (the Linux job) and `msrv-macos.yml` (for the workspace) name
+different versions, or if a version's compiler was built
+less than 183 days ago (the compiler's commit date, a few days before its
+release). Not checked: rules 2 and 3, which are for review.
+[docs/stability.md](docs/stability.md) says the same under "Minimum
+supported Rust version".
+
+## Deprecation
+
+From 1.0, for the crates named stable (ruled 2026-12-17, D18:
+`anyway-stream-proto`, `anyway-dns`, `anyway-stream` and `anyway-stream-audio`, and the
+command's flags and exit codes):
+
+1. An item to be removed is marked `#[deprecated(since = "...", note =
+   "...")]`, and the note names its replacement in backticks (``use
+   `new_name` ``).
+2. It stays for at least one minor release.
+3. It is removed only in a major release.
+4. The CHANGELOG names it when it is deprecated and when it is removed.
+5. Deprecating is not a break: `cargo semver-checks` does not report it.
+   Removing it is, and the semver job reports that.
+
+A command flag is deprecated the same way: it keeps working, and prints a
+warning that names its replacement, for at least one minor release.
+
+Before 1.0 nothing is promised: an alpha or beta item may go without
+notice, and each break is marked "Breaking" (see
+[docs/migrating-to-1.0.md](docs/migrating-to-1.0.md)). The alpha sound-card
+crates keep that freedom after 1.0.
+
+Checked: `scripts/check-deprecations.sh` (CI job "Privacy scan and licence
+notices") fails on a `#[deprecated]` with no `since`, no `note`, or a note
+that names no replacement (rule 1); the semver job reports a removal
+(rule 3). Not checked: rules 2 and 4, and the command's flag warnings;
+they are for review. Today the code has no `#[deprecated]` item, so
+nothing has yet been deprecated under this policy. CI's `cargo clippy -D
+warnings` fails on the project's own use of a deprecated item.
+[docs/stability.md](docs/stability.md) says the same under "Deprecation".
+
 ## Semver checks
 
 `scripts/semver-report.sh` runs `cargo semver-checks` on each published
-library crate against its latest version on crates.io. Only `paradiso-proto`
-and `paradiso-dns` freeze their API at beta 1: for them the CI job "Semver"
+library crate against its latest version on crates.io. Only `anyway-stream-proto`
+and `anyway-dns` freeze their API at beta 1: for them the CI job "Semver"
 blocks a breaking change once the crate's version and its baseline's (the
 latest on crates.io) are both beta or later (a breaking change then needs a
 new major, or before 1.0 minor, version). Until then, and for the other
 crates, any release may break the API: a break found is a warning in the
 run's summary and must be marked "Breaking" in the README's change list. A
 check that could not run fails the job.
+
+The run's summary has one row per crate: its version in the tree, its
+baseline (the latest version on crates.io, so the last beta until a
+release candidate is published) and the result. The crates that block are
+those in `SEMVER_BLOCKING` (default `anyway-stream-proto anyway-dns`). For the
+release candidates and after 1.0.0, set it to the crates named stable
+(ruled 2026-12-17, D18: `anyway-stream-proto anyway-dns anyway-stream
+anyway-stream-audio`), so that a break in any of them fails the job; the job is
+then made a required check. Until that is done a break in `anyway-stream` or
+`anyway-stream-audio` is reported, not blocked, and is listed in
+[docs/migrating-to-1.0.md](docs/migrating-to-1.0.md).
+
+## Severity of defects
+
+Every defect that is reported or found is rated S1, S2 or S3
+([docs/SEVERITY.md](docs/SEVERITY.md) has the full text, the triage steps
+and what each level blocks):
+
+- **S1**: loses audio silently, harms the network (serves a clock or joins
+  a group it should not), or reports wrong counts. Always blocks a
+  release.
+- **S2**: fails loudly, or needs a restart to recover. Blocks a release
+  unless waived in writing, with the reason.
+- **S3**: the rest. Never blocks.
+
+A defect that fits two levels takes the higher. The maintainer rates a
+report, says the level and the reason in one line, and changes it only in
+the open. The bug-report form asks for your own view of the level; it is a
+hint, not the rating. A security hole goes through [SECURITY.md](SECURITY.md)
+and counts as S1. The labels `S1`, `S2` and `S3` on the tracker are the
+rating's form. The S1 wording was confirmed on 2026-12-17.
+
 How releases are made: [docs/RELEASING.md](docs/RELEASING.md).
-What each stage promises, and the Rust-version and deprecation rules: [docs/stability.md](docs/stability.md). How defects are rated: [docs/SEVERITY.md](docs/SEVERITY.md).
+What each stage promises, and the Rust-version and deprecation rules: [docs/stability.md](docs/stability.md).
 
 ## Before you open a pull request
 
-    cargo fmt --check -p paradiso-dns -p paradiso-proto -p paradiso -p paradiso-audio -p paradiso-cli -p paradiso-card-bridge -p paradiso-bench
+    cargo fmt --check -p anyway-dns -p anyway-stream-proto -p anyway-stream -p anyway-stream-audio -p anyway-cli -p anyway-card-bridge -p anyway-bench
     cargo clippy --workspace --all-targets -- -D warnings
     cargo test --workspace
 
 On Linux, also with the PipeWire sound card (it needs `pipewire-devel` and
 `clang-devel`, or your distribution's names for them):
 
-    cargo clippy --workspace --all-targets --features paradiso-cli/pipewire -- -D warnings
-    cargo test --workspace --features paradiso-cli/pipewire
+    cargo clippy --workspace --all-targets --features anyway-cli/pipewire -- -D warnings
+    cargo test --workspace --features anyway-cli/pipewire
 
 On macOS, also the sound card's own workspace:
 
@@ -83,53 +211,57 @@ On macOS, also the sound card's own workspace:
 
 The lints and tests behind the test hooks, as the Linux job runs them:
 
-    cargo clippy -p paradiso --all-targets --features test-hooks -- -D warnings
-    cargo clippy -p paradiso-dns --all-targets --features test-hooks -- -D warnings
-    cargo clippy -p paradiso-audio --all-targets --features test-hooks -- -D warnings
-    cargo clippy -p paradiso-bench --all-targets --features test-hooks -- -D warnings
-    PARADISO_TEST_INTERFACE=127.0.0.1 cargo test -p paradiso-audio --features test-hooks --test restart --test no_alloc
-    PARADISO_TEST_INTERFACE=127.0.0.1 cargo test -p paradiso --features test-hooks --test interface_away
+    cargo clippy -p anyway-stream --all-targets --features test-hooks -- -D warnings
+    cargo clippy -p anyway-dns --all-targets --features test-hooks -- -D warnings
+    cargo clippy -p anyway-stream-audio --all-targets --features test-hooks -- -D warnings
+    cargo clippy -p anyway-bench --all-targets --features test-hooks -- -D warnings
+    ANYWAY_STREAM_TEST_INTERFACE=127.0.0.1 cargo test -p anyway-stream-audio --features test-hooks --test restart --test no_alloc
+    ANYWAY_STREAM_TEST_INTERFACE=127.0.0.1 cargo test -p anyway-stream --features test-hooks --test interface_away
 
 Then PTP and multicast DNS between processes, on loopback only (high
 ports, groups of the tests' own, multicast time to live 0), about three
 minutes: the commands of the Linux job's step "PTP between two processes,
-on loopback" in `.github/workflows/ci.yml`, with `PARADISO_PTP_TESTS=1` and
-`PARADISO_MDNS_TESTS=1` set so that they fail, not skip, where loopback
-multicast does not work. And `paradiso-dns` with no standard library:
+on loopback" in `.github/workflows/ci.yml`, with `ANYWAY_STREAM_PTP_TESTS=1` and
+`ANYWAY_STREAM_MDNS_TESTS=1` set so that they fail, not skip, where loopback
+multicast does not work. And `anyway-dns` with no standard library:
 
     rustup target add thumbv7em-none-eabihf
-    cargo build -p paradiso-dns --target thumbv7em-none-eabihf
+    cargo build -p anyway-dns --target thumbv7em-none-eabihf
 
 The docs, with warnings as errors:
 
-    RUSTDOCFLAGS="-D warnings" cargo doc -p paradiso --no-deps
-    RUSTDOCFLAGS="-D warnings" cargo doc -p paradiso-dns --no-deps --features std
+    RUSTDOCFLAGS="-D warnings" cargo doc -p anyway-stream --no-deps
+    RUSTDOCFLAGS="-D warnings" cargo doc -p anyway-dns --no-deps --features std
 
 The release checks, each a job of its own in CI (the privacy scan needs
 Python 3.11 or later as `python3`):
 
     scripts/test-privacy-scan.sh     # the scan's own tests
     scripts/privacy-scan.sh          # tracked files and packaged crates
-    scripts/check-mpl-notice.sh      # the MPL notice in every source file
+    scripts/check-licence-notice.sh  # the licence header in every source file
     scripts/check-packages.sh        # LICENSE and README.md in every packaged crate
+    scripts/check-deprecations.sh    # every #[deprecated] has since and a note naming its replacement
+    scripts/check-msrv.sh            # rust-version, the CI jobs and the six-month rule
     cargo +1.88 check --workspace --all-targets --all-features      # MSRV (on a Mac, without --all-features)
-    cargo +1.85 check -p paradiso-dns --all-targets --all-features  # paradiso-dns's MSRV
+    cargo +1.85 check -p anyway-dns --all-targets --all-features  # anyway-dns's MSRV
     cargo deny check                 # advisories, licences, bans, sources
     cargo deny --manifest-path macos-driver/Cargo.toml check --config deny.toml
     scripts/semver-report.sh         # breaking changes against crates.io (a report)
 
 The MSRV is `rust-version` in the workspace's `Cargo.toml` (1.88), and
-paradiso-dns's own (1.85); `rustup toolchain install 1.88 1.85` first.
+anyway-dns's own (1.85); `rustup toolchain install 1.88 1.85` first.
 CI installs `cargo-deny` and `cargo-semver-checks` at pinned versions;
 the same versions locally:
 
     cargo install --locked cargo-deny@0.22.3 cargo-semver-checks@0.52.0
 
-A new dependency must be under a licence in `deny.toml`'s list; a new
-licence is added there only after it is read, and never a GPL.
+A new dependency must be under a licence in `deny.toml`'s list, each one
+that may be combined with AGPL-3.0-or-later code; a new licence is added
+there only after it is read, and never GPL-2.0-only, nor one that bars
+combination with the GPL family.
 
 The tests that send multicast run on the loopback interface; to run them on
-a real one, set `PARADISO_TEST_INTERFACE` to its IPv4 address (see
+a real one, set `ANYWAY_STREAM_TEST_INTERFACE` to its IPv4 address (see
 [docs/hardware-testing.md](docs/hardware-testing.md)).
 
 A pull request runs all of these on both systems (`.github/workflows/ci.yml`),
@@ -139,6 +271,6 @@ workspace's tests there, the loopback `test-hooks` tests included; it is not
 yet a required check (Windows support is in flight: #25). On Linux, without a Windows machine, the same
 lints can be had with `rustup target add x86_64-pc-windows-msvc` and
 
-    cargo clippy --target x86_64-pc-windows-msvc -p paradiso-proto -p paradiso-dns -p paradiso -p paradiso-audio -p paradiso-card-bridge -p paradiso-cli -p paradiso-bench --all-targets -- -D warnings
+    cargo clippy --target x86_64-pc-windows-msvc -p anyway-stream-proto -p anyway-dns -p anyway-stream -p anyway-stream-audio -p anyway-card-bridge -p anyway-cli -p anyway-bench --all-targets -- -D warnings
 
 which type-checks without linking.

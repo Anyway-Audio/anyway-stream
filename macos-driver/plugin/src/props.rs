@@ -1,12 +1,11 @@
-// This Source Code Form is subject to the terms of the Mozilla Public
-// License, v. 2.0. If a copy of the MPL was not distributed with this
-// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Chase Fiore
 
 //! What the card answers to each property question, as plain values. The
 //! property set is the trial plug-in's, which Core Audio on macOS 27.2.1 loaded
 //! and listed.
 use crate::abi::{fcc, Addr};
-use paradiso_card_layout::{LAYOUT_VERSION, SAMPLE_RATE};
+use anyway_card_layout::{LAYOUT_VERSION, SAMPLE_RATE};
 use std::collections::BTreeMap;
 
 pub const PLUGIN: u32 = 1;
@@ -14,10 +13,14 @@ pub const DEVICE: u32 = 2;
 pub const STREAM_IN: u32 = 3;
 pub const STREAM_OUT: u32 = 4;
 
-pub const NAME: &str = "Paradiso";
-pub const MAKER: &str = "Paradiso";
+pub const NAME: &str = "Anyway Card";
+pub const MAKER: &str = "Anyway Audio";
+// Kept from before the rename, on purpose: Core Audio, DAWs and aggregate
+// devices remember a device by this identifier, so changing it would drop
+// every user's selection. It is opaque (nobody sees it) and is renamed in
+// the release after the first one under the new name.
 pub const DEVICE_UID: &str = "ParadisoCard_UID";
-pub const MODEL_UID: &str = "ParadisoCard_Model";
+pub const MODEL_UID: &str = "AnywayCard_Model";
 
 /// Channels as "in,out"; settable.
 pub const SEL_CHANNELS: u32 = fcc(b"pdCh");
@@ -219,7 +222,7 @@ pub fn value(obj: u32, addr: &Addr, qualifier: Option<&str>, s: &Snapshot) -> Op
                 (1..=count).contains(&addr.elem).then(|| {
                     let stored = s.names.get(scope == *b"inpt", addr.elem);
                     Val::Text(
-                        stored.map_or_else(|| format!("Paradiso {}", addr.elem), str::to_string),
+                        stored.map_or_else(|| format!("Anyway Card {}", addr.elem), str::to_string),
                     )
                 })
             }
@@ -334,10 +337,10 @@ mod tests {
                 Some(Val::Bytes(_)) => panic!("lchn is text"),
                 None => None,
             };
-        assert_eq!(name(b"inpt", 1).as_deref(), Some("Paradiso 1"));
-        assert_eq!(name(b"inpt", 64).as_deref(), Some("Paradiso 64"));
+        assert_eq!(name(b"inpt", 1).as_deref(), Some("Anyway Card 1"));
+        assert_eq!(name(b"inpt", 64).as_deref(), Some("Anyway Card 64"));
         assert_eq!(name(b"inpt", 65), None);
-        assert_eq!(name(b"outp", 16).as_deref(), Some("Paradiso 16"));
+        assert_eq!(name(b"outp", 16).as_deref(), Some("Anyway Card 16"));
         assert_eq!(name(b"outp", 17), None);
         assert_eq!(name(b"inpt", 0), None);
         assert_eq!(name(b"glob", 1), None);
@@ -355,10 +358,10 @@ mod tests {
                 _ => None,
             };
         assert_eq!(name(b"inpt", 2).as_deref(), Some("Left"));
-        assert_eq!(name(b"inpt", 3).as_deref(), Some("Paradiso 3"));
+        assert_eq!(name(b"inpt", 3).as_deref(), Some("Anyway Card 3"));
         assert_eq!(name(b"inpt", 9), None);
         assert_eq!(name(b"outp", 1).as_deref(), Some("Main"));
-        assert_eq!(name(b"outp", 2).as_deref(), Some("Paradiso 2"));
+        assert_eq!(name(b"outp", 2).as_deref(), Some("Anyway Card 2"));
         let text = match value(DEVICE, &addr(b"pdNm", b"glob", 0), None, &s) {
             Some(Val::Text(t)) => t,
             _ => panic!("pdNm is text"),

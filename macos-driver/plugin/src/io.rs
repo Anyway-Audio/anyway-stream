@@ -1,6 +1,5 @@
-// This Source Code Form is subject to the terms of the Mozilla Public
-// License, v. 2.0. If a copy of the MPL was not distributed with this
-// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Chase Fiore
 
 //! The audio thread's side of the card: the clock and the copy between Core
 //! Audio's buffers and the shared rings.
@@ -47,7 +46,7 @@
 use crate::abi::{now_ticks, CycleInfo, OP_READ_INPUT, OP_WRITE_MIX};
 use crate::props::{STREAM_IN, STREAM_OUT};
 use crate::state;
-use paradiso_card_layout::{CardClock, CardTime, Region, SAMPLE_RATE, ZERO_PERIOD};
+use anyway_card_layout::{CardClock, CardTime, Region, SAMPLE_RATE, ZERO_PERIOD};
 use std::cell::UnsafeCell;
 use std::ffi::c_void;
 use std::sync::atomic::{fence, AtomicBool, AtomicU64, Ordering};

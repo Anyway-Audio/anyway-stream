@@ -1,8 +1,7 @@
-// This Source Code Form is subject to the terms of the Mozilla Public
-// License, v. 2.0. If a copy of the MPL was not distributed with this
-// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Chase Fiore
 
-// Paradiso Windows sound card, STAGE 2.
+// Anyway Card for Windows, STAGE 2.
 //
 // Driver and device: DriverEntry, EvtDriverDeviceAdd, and the device's
 // prepare/release hardware callbacks, which start and stop the card
@@ -11,7 +10,7 @@
 // enumeration" page for a static device. The device add also makes the
 // control device (control.c); the device's cleanup deletes it.
 
-#include "paradiso.h"
+#include "anyway.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -21,10 +20,10 @@ DRIVER_INITIALIZE DriverEntry;
 }
 #endif
 
-static EVT_WDF_DRIVER_DEVICE_ADD ParadisoEvtDeviceAdd;
-static EVT_WDF_DEVICE_PREPARE_HARDWARE ParadisoEvtDevicePrepareHardware;
-static EVT_WDF_DEVICE_RELEASE_HARDWARE ParadisoEvtDeviceReleaseHardware;
-static EVT_WDF_OBJECT_CONTEXT_CLEANUP ParadisoEvtDeviceCleanup;
+static EVT_WDF_DRIVER_DEVICE_ADD AnywayEvtDeviceAdd;
+static EVT_WDF_DEVICE_PREPARE_HARDWARE AnywayEvtDevicePrepareHardware;
+static EVT_WDF_DEVICE_RELEASE_HARDWARE AnywayEvtDeviceReleaseHardware;
+static EVT_WDF_OBJECT_CONTEXT_CLEANUP AnywayEvtDeviceCleanup;
 
 #ifdef __cplusplus
 extern "C"
@@ -38,9 +37,9 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
     WDFDRIVER driver;
     ACX_DRIVER_CONFIG acxConfig;
 
-    ParadisoCardInitialize();
+    AnywayCardInitialize();
 
-    WDF_DRIVER_CONFIG_INIT(&config, ParadisoEvtDeviceAdd);
+    WDF_DRIVER_CONFIG_INIT(&config, AnywayEvtDeviceAdd);
     WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
 
     status = WdfDriverCreate(DriverObject, RegistryPath, &attributes, &config, &driver);
@@ -54,7 +53,7 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
 }
 
 static NTSTATUS
-ParadisoEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceInit)
+AnywayEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceInit)
 {
     NTSTATUS status;
     WDF_PNPPOWER_EVENT_CALLBACKS pnpPower;
@@ -62,13 +61,13 @@ ParadisoEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceInit)
     WDF_OBJECT_ATTRIBUTES attributes;
     WDFDEVICE device;
     ACX_DEVICE_CONFIG deviceConfig;
-    PPARADISO_DEVICE_CONTEXT deviceContext;
+    PANYWAY_DEVICE_CONTEXT deviceContext;
 
     UNREFERENCED_PARAMETER(Driver);
 
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnpPower);
-    pnpPower.EvtDevicePrepareHardware = ParadisoEvtDevicePrepareHardware;
-    pnpPower.EvtDeviceReleaseHardware = ParadisoEvtDeviceReleaseHardware;
+    pnpPower.EvtDevicePrepareHardware = AnywayEvtDevicePrepareHardware;
+    pnpPower.EvtDeviceReleaseHardware = AnywayEvtDeviceReleaseHardware;
     WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &pnpPower);
 
     // ACX adds what it needs to the device before it is created.
@@ -78,8 +77,8 @@ ParadisoEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceInit)
         return status;
     }
 
-    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, PARADISO_DEVICE_CONTEXT);
-    attributes.EvtCleanupCallback = ParadisoEvtDeviceCleanup;
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, ANYWAY_DEVICE_CONTEXT);
+    attributes.EvtCleanupCallback = AnywayEvtDeviceCleanup;
     status = WdfDeviceCreate(&DeviceInit, &attributes, &device);
     if (!NT_SUCCESS(status)) {
         return status;
@@ -91,17 +90,17 @@ ParadisoEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceInit)
         return status;
     }
 
-    deviceContext = ParadisoGetDeviceContext(device);
+    deviceContext = AnywayGetDeviceContext(device);
     deviceContext->Render = NULL;
     deviceContext->Capture = NULL;
 
-    return ParadisoCardDeviceAdd(device);
+    return AnywayCardDeviceAdd(device);
 }
 
 static VOID
-ParadisoEvtDeviceCleanup(_In_ WDFOBJECT Object)
+AnywayEvtDeviceCleanup(_In_ WDFOBJECT Object)
 {
-    ParadisoCardDeviceCleanup((WDFDEVICE)Object);
+    AnywayCardDeviceCleanup((WDFDEVICE)Object);
 }
 
 // AcxDeviceAddCircuit may only be called from here, and AcxDeviceRemoveCircuit
@@ -109,7 +108,7 @@ ParadisoEvtDeviceCleanup(_In_ WDFOBJECT Object)
 // on each prepare and removed on each release: the "always destroy and
 // recreate" choice the ACX device enumeration page allows for rebalance.
 static NTSTATUS
-ParadisoEvtDevicePrepareHardware(_In_ WDFDEVICE Device,
+AnywayEvtDevicePrepareHardware(_In_ WDFDEVICE Device,
                                  _In_ WDFCMRESLIST ResourcesRaw,
                                  _In_ WDFCMRESLIST ResourcesTranslated)
 {
@@ -121,24 +120,24 @@ ParadisoEvtDevicePrepareHardware(_In_ WDFDEVICE Device,
     // The card first: it reads the channel counts the circuits are made with,
     // and starts the clock at frame 0 (design §2: the card frame count runs
     // from each device start).
-    status = ParadisoCardStart(Device);
+    status = AnywayCardStart(Device);
     if (!NT_SUCCESS(status)) {
         return status;
     }
-    status = ParadisoCreateCircuits(Device);
+    status = AnywayCreateCircuits(Device);
     if (!NT_SUCCESS(status)) {
-        ParadisoCardStop();
+        AnywayCardStop();
     }
     return status;
 }
 
 static NTSTATUS
-ParadisoEvtDeviceReleaseHardware(_In_ WDFDEVICE Device,
+AnywayEvtDeviceReleaseHardware(_In_ WDFDEVICE Device,
                                  _In_ WDFCMRESLIST ResourcesTranslated)
 {
     UNREFERENCED_PARAMETER(ResourcesTranslated);
 
-    ParadisoRemoveCircuits(Device);
-    ParadisoCardStop();
+    AnywayRemoveCircuits(Device);
+    AnywayCardStop();
     return STATUS_SUCCESS;
 }

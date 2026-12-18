@@ -1,16 +1,16 @@
 [package]
-name = "paradiso-card-plugin"
+name = "anyway-card-plugin"
 version = "0.1.0"
 edition = "2021"
-license = "MPL-2.0"
-description = "Core Audio plug-in of the Paradiso virtual sound card"
+license = "AGPL-3.0-or-later"
+description = "Core Audio plug-in of the Anyway Card"
 publish = false
 
 [lib]
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-paradiso-card-layout = { path = "../layout", version = "=0.2.0-alpha.1" }
+anyway-card-layout = { path = "../layout", version = "=0.2.0-alpha.1" }
 libc = "0.2"
 
 [features]
@@ -20,4 +20,4 @@ test-hooks = []
 
 [dev-dependencies]
 # The in-process tests build this package with its test hooks.
-paradiso-card-plugin = { path = ".", features = ["test-hooks"] }
+anyway-card-plugin = { path = ".", features = ["test-hooks"] }

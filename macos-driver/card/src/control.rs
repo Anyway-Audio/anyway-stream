@@ -1,6 +1,5 @@
-// This Source Code Form is subject to the terms of the Mozilla Public
-// License, v. 2.0. If a copy of the MPL was not distributed with this
-// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Chase Fiore
 
 //! Talks to the installed card through Core Audio: is it there, change its
 //! channel counts, read what the plug-in says it is doing.
@@ -10,11 +9,15 @@
 //! apply the counts and start it again; an owner then sees `Reconfigured`.
 //! Not for a real-time thread.
 
-use paradiso_card_layout::names::{self, parse_line, MAX_LINES, MAX_NAMED_CHANNEL, MAX_NAME_BYTES};
-use paradiso_card_layout::{valid_channels, MAX_CHANNELS, MIN_CHANNELS};
+use anyway_card_layout::names::{self, parse_line, MAX_LINES, MAX_NAMED_CHANNEL, MAX_NAME_BYTES};
+use anyway_card_layout::{valid_channels, MAX_CHANNELS, MIN_CHANNELS};
 use std::ffi::{c_char, c_void, CStr, CString};
 
 /// The card's device UID.
+// Kept from before the rename, on purpose: Core Audio, DAWs and aggregate
+// devices remember a device by this identifier, so changing it would drop
+// every user's selection. It is opaque (nobody sees it) and is renamed in
+// the release after the first one under the new name.
 pub const DEVICE_UID: &str = "ParadisoCard_UID";
 
 /// Why a control call failed.
@@ -37,7 +40,7 @@ impl std::fmt::Display for ControlError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ControlError::NotInstalled => {
-                f.write_str("The Paradiso sound card is not installed (run macos-driver/install.sh).")
+                f.write_str("The Anyway Card is not installed (run macos-driver/install.sh).")
             }
             ControlError::BadChannels { inputs, outputs } => write!(
                 f,
@@ -76,7 +79,7 @@ pub type NameLists = (Vec<(u32, String)>, Vec<(u32, String)>);
 /// The text the card's names property takes: one line "i<N>=<name>" or
 /// "o<N>=<name>" per entry, inputs first, channels from 1; names are trimmed
 /// and an empty name clears the channel. Each line goes through the rules
-/// the plug-in uses (paradiso_card_layout::names), so nothing is built that
+/// the plug-in uses (anyway_card_layout::names), so nothing is built that
 /// the card would refuse.
 pub fn names_text(
     inputs: &[(u32, String)],

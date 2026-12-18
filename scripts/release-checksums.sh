@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# This Source Code Form is subject to the terms of the Mozilla Public
-# License, v. 2.0. If a copy of the MPL was not distributed with this
-# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Chase Fiore
 
 # Downloads the published .crate file of each crate@version given, checks
 # its SHA-256 against the `cksum` in the registry's sparse index, and
@@ -9,7 +8,7 @@
 # page. Fails, and writes nothing, if any file differs from the index.
 #
 # Usage: scripts/release-checksums.sh [-o DIR] crate@version ...
-#   e.g. scripts/release-checksums.sh paradiso-proto@0.1.0-beta.2 paradiso@0.1.0-beta.2
+#   e.g. scripts/release-checksums.sh anyway-stream-proto@0.1.0-beta.2 anyway-stream@0.1.0-beta.2
 #
 # Environment:
 #   CRATES_INDEX_URL  sparse index root (default https://index.crates.io)

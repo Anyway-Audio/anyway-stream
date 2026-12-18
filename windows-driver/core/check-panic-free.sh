@@ -1,24 +1,23 @@
 #!/bin/sh
-# This Source Code Form is subject to the terms of the Mozilla Public
-# License, v. 2.0. If a copy of the MPL was not distributed with this
-# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Chase Fiore
 #
 # Builds the kernel core's release staticlib for the host (Linux) and checks
 # that no panic path survived: the panic handler calls the undefined symbol
-# paradiso_rust_panic, so any reference to it means some extern "C"
+# anyway_rust_panic, so any reference to it means some extern "C"
 # function can still panic (design note section 8 item 6). Also checks
 # that every function the driver calls is exported, and that no stack
 # probe is referenced. The driver's own link (EWDK) makes the same check
-# for x86_64-pc-windows-msvc: it defines no paradiso_rust_panic.
+# for x86_64-pc-windows-msvc: it defines no anyway_rust_panic.
 set -eu
 cd "$(dirname "$0")"
 cargo build --release --locked
 dir="${CARGO_TARGET_DIR:-target}/release"
-lib="$dir/libparadiso_card_kcore.a"
+lib="$dir/libanyway_card_kcore.a"
 syms=$(nm -A "$lib" 2>/dev/null)
-if printf '%s\n' "$syms" | grep -q 'U paradiso_rust_panic'; then
+if printf '%s\n' "$syms" | grep -q 'U anyway_rust_panic'; then
     echo "check-panic-free: a panic path survived; the panic handler is referenced:" >&2
-    printf '%s\n' "$syms" | grep 'paradiso_rust_panic' >&2
+    printf '%s\n' "$syms" | grep 'anyway_rust_panic' >&2
     exit 1
 fi
 if printf '%s\n' "$syms" | grep -Eq 'U (__chkstk|__rust_probestack)'; then
@@ -44,10 +43,10 @@ echo "check-panic-free: no panic path, no stack probe, all functions exported"
 # calls it directly) and no AVX register (ymm/zmm), whose state kernel
 # code must save first.
 cargo build --release --locked --target x86_64-pc-windows-msvc
-lib="${CARGO_TARGET_DIR:-target}/x86_64-pc-windows-msvc/release/paradiso_card_kcore.lib"
+lib="${CARGO_TARGET_DIR:-target}/x86_64-pc-windows-msvc/release/anyway_card_kcore.lib"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-members=$(ar t "$lib" | grep '^paradiso_card_kcore')
+members=$(ar t "$lib" | grep '^anyway_card_kcore')
 if [ -z "$members" ]; then
     echo "check-panic-free: no core object in $lib" >&2
     exit 1
@@ -56,9 +55,9 @@ lib_abs=$(cd "$(dirname "$lib")" && pwd)/$(basename "$lib")
 (cd "$work" && ar x "$lib_abs" $members)
 for m in $members; do
     o="$work/$m"
-    if nm "$o" | grep -Eq 'U (paradiso_rust_panic|__chkstk|__rust_probestack|__CxxFrameHandler3)$'; then
+    if nm "$o" | grep -Eq 'U (anyway_rust_panic|__chkstk|__rust_probestack|__CxxFrameHandler3)$'; then
         echo "check-panic-free: $m (msvc) references a panic, stack probe or C++ handler:" >&2
-        nm "$o" | grep -E 'U (paradiso_rust_panic|__chkstk|__rust_probestack|__CxxFrameHandler3)$' >&2
+        nm "$o" | grep -E 'U (anyway_rust_panic|__chkstk|__rust_probestack|__CxxFrameHandler3)$' >&2
         exit 1
     fi
     dis=$(objdump -d "$o")

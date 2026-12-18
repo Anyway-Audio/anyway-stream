@@ -1,0 +1,233 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Chase Fiore
+
+//! UDP sockets on Windows. Reading what is queued without waiting, as
+//! Windows has no `MSG_DONTWAIT`: `ioctlsocket(FIONREAD)` says how many
+//! bytes are pending, and a read made only while some are cannot wait.
+//! The socket's blocking mode, shared with every thread that uses it, is
+//! left alone. And the two read errors that are one datagram's, not the
+//! socket's (WSAEMSGSIZE, WSAECONNRESET), and turning the second off.
+//!
+//! Its tests pass on one real Windows 11 machine (2026-12-16), on
+//! loopback; never run on a real network.
+
+use std::io;
+use std::net::UdpSocket;
+use std::os::windows::io::AsRawSocket;
+
+use windows_sys::Win32::Networking::WinSock::{
+    ioctlsocket, WSAGetLastError, WSAIoctl, FIONREAD, SIO_UDP_CONNRESET, SOCKET, SOCKET_ERROR,
+    WSAECONNRESET, WSAEMSGSIZE,
+};
+
+/// Why a read failed for one datagram, not for the socket: the read is
+/// to be made again at once, with no pause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DatagramError {
+    /// WSAEMSGSIZE (10040): a datagram longer than the buffer. Windows
+    /// fills the buffer with its start and discards the rest; the read
+    /// reports an error, not a length.
+    TooLong,
+    /// WSAECONNRESET (10054): an ICMP port-unreachable for a datagram
+    /// this socket sent earlier, reported on a later read. Not expected
+    /// once [`ignore_port_unreachable`] has been called.
+    PortUnreachable,
+}
+
+/// What `error`, from a read of a UDP socket, says about one datagram.
+pub(crate) fn datagram_error(error: &io::Error) -> Option<DatagramError> {
+    match error.raw_os_error() {
+        Some(WSAEMSGSIZE) => Some(DatagramError::TooLong),
+        Some(WSAECONNRESET) => Some(DatagramError::PortUnreachable),
+        _ => None,
+    }
+}
+
+/// Turns `SIO_UDP_CONNRESET` off on `socket`: an ICMP port-unreachable
+/// answering one of its sends is then no longer reported as WSAECONNRESET
+/// on a later read, which would otherwise look like a broken socket.
+pub(crate) fn ignore_port_unreachable(socket: &impl AsRawSocket) -> io::Result<()> {
+    let off: u32 = 0;
+    let mut returned = 0u32;
+    // SAFETY: the socket is open for as long as it is borrowed; the input
+    // buffer is `off`, a BOOL-sized value that outlives the call, and no
+    // output buffer is given; the call is synchronous (no OVERLAPPED).
+    let result = unsafe {
+        WSAIoctl(
+            socket.as_raw_socket() as SOCKET,
+            SIO_UDP_CONNRESET,
+            &off as *const u32 as *const core::ffi::c_void,
+            core::mem::size_of_val(&off) as u32,
+            core::ptr::null_mut(),
+            0,
+            &mut returned,
+            core::ptr::null_mut(),
+            None,
+        )
+    };
+    if result == SOCKET_ERROR {
+        // SAFETY: no arguments; reads this thread's last socket error.
+        return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
+    }
+    Ok(())
+}
+
+/// Whether a datagram is queued on `socket` (FIONREAD above 0). An empty
+/// datagram is not seen, nor is anything if the call fails.
+fn queued(socket: &UdpSocket) -> bool {
+    let mut pending = 0u32;
+    // SAFETY: the socket is open for as long as `socket` is borrowed;
+    // FIONREAD only writes the u32 given.
+    let result = unsafe { ioctlsocket(socket.as_raw_socket() as SOCKET, FIONREAD, &mut pending) };
+    result == 0 && pending > 0
+}
+
+/// Discards what is queued on `socket` without waiting, up to `limit`
+/// datagrams; gives how many. Meant for the one thread that reads the
+/// socket: another reading it meanwhile could take a datagram between the
+/// look and the read, and that read would then wait for the next.
+pub(crate) fn drain_queued(socket: &UdpSocket, limit: u64) -> u64 {
+    let mut buf = [0u8; 1500];
+    let mut discarded = 0;
+    let mut tries = 0;
+    while tries < limit && queued(socket) {
+        tries += 1;
+        match socket.recv_from(&mut buf) {
+            Ok(_) => discarded += 1,
+            // WSAEMSGSIZE: a datagram longer than the buffer, discarded
+            // all the same.
+            Err(error) if datagram_error(&error) == Some(DatagramError::TooLong) => discarded += 1,
+            // Not a datagram taken (an ICMP report, as WSAECONNRESET):
+            // counted against the limit only, so this cannot spin.
+            Err(_) => {}
+        }
+    }
+    discarded
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// A loopback socket that reads with a short wait.
+    fn reader() -> UdpSocket {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        socket
+    }
+
+    /// A loopback address and port that nothing holds.
+    fn closed_port() -> std::net::SocketAddr {
+        let closed = UdpSocket::bind("127.0.0.1:0").unwrap();
+        closed.local_addr().unwrap()
+    }
+
+    #[test]
+    fn a_datagram_longer_than_the_buffer_is_its_own_error_and_the_next_is_read() {
+        let socket = reader();
+        let to = socket.local_addr().unwrap();
+        socket.send_to(&[1u8; 2000], to).unwrap();
+        socket.send_to(b"next", to).unwrap();
+        let mut buf = [0u8; 1500];
+        let error = socket.recv_from(&mut buf).unwrap_err();
+        assert_eq!(
+            datagram_error(&error),
+            Some(DatagramError::TooLong),
+            "{error:?}"
+        );
+        let (length, _) = socket.recv_from(&mut buf).unwrap();
+        assert_eq!(&buf[..length], b"next");
+    }
+
+    /// Measured, not assumed: with `SIO_UDP_CONNRESET` on (Windows'
+    /// default), a send to a closed port on loopback makes the next read
+    /// fail with WSAECONNRESET; with it off, the read only waits.
+    #[test]
+    fn a_closed_port_answers_a_later_read_unless_told_not_to() {
+        let mut buf = [0u8; 16];
+        let reporting = reader();
+        reporting.send_to(b"to nobody", closed_port()).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        let error = reporting.recv_from(&mut buf).unwrap_err();
+        assert_eq!(
+            datagram_error(&error),
+            Some(DatagramError::PortUnreachable),
+            "{error:?}"
+        );
+
+        let quiet = reader();
+        ignore_port_unreachable(&quiet).unwrap();
+        quiet.send_to(b"to nobody", closed_port()).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        let error = quiet.recv_from(&mut buf).unwrap_err();
+        assert_eq!(datagram_error(&error), None, "{error:?}");
+        assert!(crate::net::is_timeout(&error), "{error:?}");
+    }
+
+    #[test]
+    fn the_library_opens_its_sockets_with_port_unreachable_off() {
+        let mut buf = [0u8; 16];
+        let receiver = crate::net::open_receiver(
+            std::net::Ipv4Addr::LOCALHOST,
+            0,
+            std::net::Ipv4Addr::LOCALHOST,
+            false,
+        )
+        .unwrap();
+        receiver.send_to(b"to nobody", closed_port()).unwrap();
+        let sender = crate::net::open_sender(std::net::Ipv4Addr::LOCALHOST, 1, 0).unwrap();
+        sender.send_to(b"to nobody", closed_port()).unwrap();
+        sender
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        for socket in [&receiver, &sender] {
+            let error = socket.recv_from(&mut buf).unwrap_err();
+            assert!(crate::net::is_timeout(&error), "{error:?}");
+        }
+    }
+
+    /// On loopback a receiver is bound to 127.0.0.1, not 0.0.0.0, so that
+    /// nothing from another machine reaches it, and it still hears a
+    /// group sent to on loopback.
+    #[test]
+    fn a_receiver_on_loopback_is_bound_to_loopback_and_hears_its_group() {
+        use std::net::{Ipv4Addr, SocketAddr};
+        let group = Ipv4Addr::new(239, 69, 250, 90);
+        let receiver = crate::net::open_receiver(group, 0, Ipv4Addr::LOCALHOST, false).unwrap();
+        let bound = receiver.local_addr().unwrap();
+        assert_eq!(bound.ip(), std::net::IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let sender = crate::net::open_sender(Ipv4Addr::LOCALHOST, 0, 0).unwrap();
+        sender.send_to(b"heard", (group, bound.port())).unwrap();
+        let mut buf = [0u8; 16];
+        let (length, from) = receiver.recv_from(&mut buf).unwrap();
+        assert_eq!(&buf[..length], b"heard");
+        assert!(matches!(from, SocketAddr::V4(from) if from.ip().is_loopback()));
+    }
+
+    #[test]
+    fn what_is_queued_is_discarded_and_then_nothing_waits() {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let to = socket.local_addr().unwrap();
+        assert!(!queued(&socket));
+        assert_eq!(drain_queued(&socket, 256), 0, "nothing queued");
+        for _ in 0..5 {
+            socket.send_to(b"stale", to).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(queued(&socket));
+        assert_eq!(drain_queued(&socket, 3), 3, "held to the limit");
+        assert_eq!(drain_queued(&socket, 256), 2);
+        assert!(!queued(&socket));
+        socket
+            .set_read_timeout(Some(Duration::from_millis(20)))
+            .unwrap();
+        assert!(
+            socket.recv_from(&mut [0; 16]).is_err(),
+            "drained to the last"
+        );
+    }
+}

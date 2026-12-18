@@ -1,13 +1,12 @@
-// This Source Code Form is subject to the terms of the Mozilla Public
-// License, v. 2.0. If a copy of the MPL was not distributed with this
-// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Chase Fiore
 
-//! `paradiso_proto::rtsp::Response::parse`.
+//! `anyway_stream_proto::rtsp::Response::parse`.
 
 #![no_main]
 
+use anyway_stream_proto::rtsp::Response;
 use libfuzzer_sys::fuzz_target;
-use paradiso_proto::rtsp::Response;
 
 fuzz_target!(|data: &[u8]| {
     let Ok(Some((response, used))) = Response::parse(data) else {

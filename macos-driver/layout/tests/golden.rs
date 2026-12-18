@@ -1,6 +1,5 @@
-// This Source Code Form is subject to the terms of the Mozilla Public
-// License, v. 2.0. If a copy of the MPL was not distributed with this
-// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Chase Fiore
 
 //! Golden vectors for `CardClock::advance`, in `tests/golden/clock_advance.txt`.
 //!
@@ -17,9 +16,9 @@
 //!
 //! Run with and without the default `std` feature: without it the clock's
 //! floor and sqrt come from `libm`, and the file must still match.
-//! `PARADISO_BLESS_GOLDEN=1` rewrites the file.
+//! `ANYWAY_CARD_BLESS_GOLDEN=1` rewrites the file.
 
-use paradiso_card_layout::{CardClock, ClockTarget};
+use anyway_card_layout::{CardClock, ClockTarget};
 
 /// xorshift64*.
 fn rng(mut s: u64) -> impl FnMut() -> u64 {
@@ -131,7 +130,7 @@ fn clock_matches_the_golden_vectors() {
         "/tests/golden/clock_advance.txt"
     );
     let got = generate();
-    if std::env::var_os("PARADISO_BLESS_GOLDEN").is_some() {
+    if std::env::var_os("ANYWAY_CARD_BLESS_GOLDEN").is_some() {
         std::fs::write(path, &got).unwrap();
         return;
     }

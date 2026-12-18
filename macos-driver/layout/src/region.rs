@@ -1,6 +1,5 @@
-// This Source Code Form is subject to the terms of the Mozilla Public
-// License, v. 2.0. If a copy of the MPL was not distributed with this
-// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Chase Fiore
 
 //! The header of the shared region.
 //!
@@ -13,7 +12,7 @@
 //! changing them, even when they are stable. Readers take the counts only if
 //! the generation was the same even value before and after reading them.
 //!
-//! Layout version 2 (shared by the Mac card and the Windows card) appends
+//! Layout version 3 (shared by the Mac card and the Windows card) appends
 //! the fields after `card_ticks_per_frame`: which host clock the region's
 //! ticks are on and its rate, the geometry (sample rate, ring frames, most
 //! channels) that [`Region::open`] checks against this build's constants,
@@ -22,12 +21,17 @@
 
 use core::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
 
-pub const LAYOUT_VERSION: u32 = 2;
+/// Version 2 came with the rename to Anyway Card (the region is now
+/// `/anyway-card`, the header as in version 1); version 3 is that region
+/// with the fields described above. A program of the first version meets no
+/// region at all, and one that finds a region of another version says to
+/// reinstall.
+pub const LAYOUT_VERSION: u32 = 3;
 pub const SAMPLE_RATE: u32 = 48_000;
 pub const RING_FRAMES: usize = 8_192;
 pub const MAX_CHANNELS: u32 = 256;
 pub const MIN_CHANNELS: u32 = 2;
-pub const SHM_NAME: &str = "/paradiso-card";
+pub const SHM_NAME: &str = "/anyway-card";
 
 /// `host_clock`: the region's host ticks are Mach absolute time (macOS).
 pub const HOST_CLOCK_MACH: u32 = 1;
@@ -40,7 +44,7 @@ pub const HOST_CLOCK_QPC: u32 = 2;
 pub const FLAG_KERNEL_CLAIM: u32 = 1;
 
 /// The Mac plug-in's input lead and output lag, in frames: what the bridge
-/// assumed before layout version 2 carried them.
+/// assumed before layout version 3 carried them.
 pub const MAC_INPUT_LEAD: u32 = 144;
 pub const MAC_OUTPUT_LAG: u32 = 48;
 
@@ -98,13 +102,13 @@ pub(crate) struct Header {
     /// f64 bits.
     pub(crate) card_ticks_per_frame: AtomicU64,
 
-    // Layout version 2. Written by the plug-in or driver at init.
+    // Layout version 3. Written by the plug-in or driver at init.
     /// [`HOST_CLOCK_MACH`] or [`HOST_CLOCK_QPC`].
     pub(crate) host_clock: AtomicU32,
     /// [`SAMPLE_RATE`].
     pub(crate) sample_rate: AtomicU32,
     /// Host ticks per second; 0 when the writer does not state it (the
-    /// reader then derives it, as before version 2).
+    /// reader then derives it, as before version 3).
     pub(crate) ticks_per_second: AtomicU64,
     /// [`RING_FRAMES`].
     pub(crate) ring_frames: AtomicU32,
@@ -593,12 +597,12 @@ mod tests {
     fn open_rejects_other_version() {
         let b = Buf::new();
         let r = unsafe { Region::init(b.0, 2, 2, 7) };
-        r.set_version_for_tests(1);
+        r.set_version_for_tests(2);
         assert_eq!(
             unsafe { Region::open(b.0) }.err(),
             Some(OpenError::Version {
-                found: 1,
-                expected: 2
+                found: 2,
+                expected: 3
             })
         );
     }
@@ -634,7 +638,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod v2_tests {
+mod v3_tests {
     use super::test_support::Buf;
     use super::*;
 
@@ -670,7 +674,7 @@ mod v2_tests {
     }
 
     #[test]
-    fn v2_init_then_open_round_trip() {
+    fn v3_init_then_open_round_trip() {
         let b = Buf::new();
         unsafe { Region::init_with(b.0, REGION_BYTES, &qpc_init()) }.unwrap();
         let r = unsafe { Region::open_with_clock(b.0, HOST_CLOCK_QPC) }.unwrap();
@@ -689,7 +693,7 @@ mod v2_tests {
             })
         );
         let h = r.header();
-        assert_eq!(h.version.load(Ordering::Relaxed), 2);
+        assert_eq!(h.version.load(Ordering::Relaxed), 3);
         assert_eq!(h.sample_rate.load(Ordering::Relaxed), SAMPLE_RATE);
         assert_eq!(h.ring_frames.load(Ordering::Relaxed), RING_FRAMES as u32);
         assert_eq!(h.max_channels.load(Ordering::Relaxed), MAX_CHANNELS);
@@ -753,7 +757,7 @@ mod v2_tests {
             unsafe { Region::open(b.0) }.err(),
             Some(OpenError::Version {
                 found: 1,
-                expected: 2
+                expected: 3
             })
         );
     }
@@ -822,7 +826,7 @@ mod v2_tests {
     }
 
     #[test]
-    fn layout_version_2_keeps_the_version_1_fields_in_place() {
+    fn layout_version_3_keeps_the_version_1_fields_in_place() {
         // The ring offsets and every version 1 field stay where version 1
         // had them, so only the version number tells the two apart.
         assert_eq!(offsets::MARK, 0);

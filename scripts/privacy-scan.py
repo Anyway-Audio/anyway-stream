@@ -1,6 +1,5 @@
-# This Source Code Form is subject to the terms of the Mozilla Public
-# License, v. 2.0. If a copy of the MPL was not distributed with this
-# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Chase Fiore
 
 """The privacy scan; run it through scripts/privacy-scan.sh.
 
@@ -37,7 +36,8 @@ fails, or a malformed allow-list stops the scan with status 2.
     listed by name.
 (b) An optional private deny-list: a file of fixed strings, one per line
     (`#` starts a comment), matched without regard to case. Its path is
-    given in PARADISO_PRIVACY_DENYLIST; it is never committed. A match is
+    given in ANYWAY_STREAM_PRIVACY_DENYLIST (PARADISO_PRIVACY_DENYLIST, its old
+    name, is read when the new one is empty or unset); it is never committed. A match is
     reported by file and line only, never by the text matched. Host
     names of real machines, SSIDs and serial numbers are found by the
     deny-list only.
@@ -334,13 +334,19 @@ def main(argv):
     raw, binaries = [], []
     deny_entries = None
     deny_hits = []
-    deny_path = os.environ.get("PARADISO_PRIVACY_DENYLIST", "")
+    deny_var = "ANYWAY_STREAM_PRIVACY_DENYLIST"
+    deny_path = os.environ.get(deny_var, "")
+    if not deny_path and os.environ.get("PARADISO_PRIVACY_DENYLIST", ""):
+        deny_var = "PARADISO_PRIVACY_DENYLIST"
+        deny_path = os.environ[deny_var]
+        print("warning: PARADISO_PRIVACY_DENYLIST is the old name of ANYWAY_STREAM_PRIVACY_DENYLIST;"
+              " set the new one (the old is read for one release)", file=sys.stderr)
     if deny_path:
         try:
             with open(deny_path, encoding="utf-8") as f:
                 deny_entries = [l.strip().lower() for l in f if l.strip() and not l.lstrip().startswith("#")]
         except OSError:
-            fail("PARADISO_PRIVACY_DENYLIST names no readable file")
+            fail(deny_var + " names no readable file")
 
     def scan_text(rel, text):
         for n, line in enumerate(text.split("\n"), 1):

@@ -1,12 +1,11 @@
-// This Source Code Form is subject to the terms of the Mozilla Public
-// License, v. 2.0. If a copy of the MPL was not distributed with this
-// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Chase Fiore
 
-// Paradiso Windows sound card, STAGE 2: the control device (design note
+// Anyway Card for Windows, STAGE 2: the control device (design note
 // §1.2-§1.4, §4).
 //
-// A KMDF control device, \Device\ParadisoCard<n> with the symbolic link
-// \DosDevices\ParadisoCard, created in the order of Learn's "Using Control
+// A KMDF control device, \Device\AnywayCard<n> with the symbolic link
+// \DosDevices\AnywayCard, created in the order of Learn's "Using Control
 // Device Objects": WdfControlDeviceInitAllocate with the SDDL string
 // (SYSTEM, Administrators and the engine service's SID only), the name, a
 // file object configuration for the cleanup callback, WdfDeviceCreate, a
@@ -40,29 +39,29 @@
 // return STATUS_CANCELLED. The cancel callback takes the same lock, so it
 // cannot act between another path taking the request and unmarking it.
 
-#include "paradiso.h"
+#include "anyway.h"
 #include <ntstrsafe.h>
 
-// Each control device gets a new kernel name, \Device\ParadisoCard<n>:
+// Each control device gets a new kernel name, \Device\AnywayCard<n>:
 // a program can still hold a handle to the previous one (deleted at a
 // device restart) while the new one is created, and the old name lasts as
 // long as such a handle. The symbolic link, which is what programs open,
 // is always the same and is the deleted device's no longer.
-static LONG ParadisoControlSerial;
-DECLARE_CONST_UNICODE_STRING(ParadisoControlLink, L"\\DosDevices\\ParadisoCard");
-DECLARE_CONST_UNICODE_STRING(ParadisoControlSddl, PARADISO_CONTROL_SDDL);
+static LONG AnywayControlSerial;
+DECLARE_CONST_UNICODE_STRING(AnywayControlLink, L"\\DosDevices\\AnywayCard");
+DECLARE_CONST_UNICODE_STRING(AnywayControlSddl, ANYWAY_CONTROL_SDDL);
 
 // Declared in ntifs.h (its Learn reference page, "IoGetRequestorProcessId
 // function (ntifs.h)"), which this driver does not otherwise include;
 // exported by the kernel. The ID of the process that sent the IRP.
 NTKERNELAPI ULONG IoGetRequestorProcessId(_In_ PIRP Irp);
 
-static EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL ParadisoEvtControlIoctl;
-static EVT_WDF_FILE_CLEANUP ParadisoEvtControlFileCleanup;
-static EVT_WDF_REQUEST_CANCEL ParadisoEvtAttachCancel;
+static EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL AnywayEvtControlIoctl;
+static EVT_WDF_FILE_CLEANUP AnywayEvtControlFileCleanup;
+static EVT_WDF_REQUEST_CANCEL AnywayEvtAttachCancel;
 
 NTSTATUS
-ParadisoControlCreate(_In_ WDFDRIVER Driver, _Out_ WDFDEVICE *Control)
+AnywayControlCreate(_In_ WDFDRIVER Driver, _Out_ WDFDEVICE *Control)
 {
     NTSTATUS status;
     PWDFDEVICE_INIT init;
@@ -74,13 +73,13 @@ ParadisoControlCreate(_In_ WDFDRIVER Driver, _Out_ WDFDEVICE *Control)
 
     *Control = NULL;
 
-    status = RtlUnicodeStringPrintf(&name, L"\\Device\\ParadisoCard%ld",
-                                    InterlockedIncrement(&ParadisoControlSerial));
+    status = RtlUnicodeStringPrintf(&name, L"\\Device\\AnywayCard%ld",
+                                    InterlockedIncrement(&AnywayControlSerial));
     if (!NT_SUCCESS(status)) {
         return status;
     }
 
-    init = WdfControlDeviceInitAllocate(Driver, &ParadisoControlSddl);
+    init = WdfControlDeviceInitAllocate(Driver, &AnywayControlSddl);
     if (init == NULL) {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -90,7 +89,7 @@ ParadisoControlCreate(_In_ WDFDRIVER Driver, _Out_ WDFDEVICE *Control)
         return status;
     }
     WDF_FILEOBJECT_CONFIG_INIT(&fileConfig, WDF_NO_EVENT_CALLBACK, WDF_NO_EVENT_CALLBACK,
-                               ParadisoEvtControlFileCleanup);
+                               AnywayEvtControlFileCleanup);
     WdfDeviceInitSetFileObjectConfig(init, &fileConfig, WDF_NO_OBJECT_ATTRIBUTES);
 
     // Every callback at PASSIVE_LEVEL, so the IOCTL handler may map memory
@@ -106,7 +105,7 @@ ParadisoControlCreate(_In_ WDFDRIVER Driver, _Out_ WDFDEVICE *Control)
     }
 
     WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&queueConfig, WdfIoQueueDispatchParallel);
-    queueConfig.EvtIoDeviceControl = ParadisoEvtControlIoctl;
+    queueConfig.EvtIoDeviceControl = AnywayEvtControlIoctl;
     queueConfig.PowerManaged = WdfFalse; // control devices have no power management
     status = WdfIoQueueCreate(control, &queueConfig, WDF_NO_OBJECT_ATTRIBUTES, WDF_NO_HANDLE);
     if (!NT_SUCCESS(status)) {
@@ -114,7 +113,7 @@ ParadisoControlCreate(_In_ WDFDRIVER Driver, _Out_ WDFDEVICE *Control)
         return status;
     }
 
-    status = WdfDeviceCreateSymbolicLink(control, &ParadisoControlLink);
+    status = WdfDeviceCreateSymbolicLink(control, &AnywayControlLink);
     if (!NT_SUCCESS(status)) {
         WdfObjectDelete(control);
         return status;
@@ -129,18 +128,18 @@ ParadisoControlCreate(_In_ WDFDRIVER Driver, _Out_ WDFDEVICE *Control)
 // completes it here when there is no copy thread (then no copy can be using
 // the region). Called with the card lock held; returns TRUE if the caller
 // must complete Request itself after releasing the lock.
-_Requires_lock_held_(ParadisoCard.Lock)
+_Requires_lock_held_(AnywayCard.Lock)
 static BOOLEAN
-ParadisoQueueCompletionLocked(_In_ WDFREQUEST Request, _In_ NTSTATUS Status)
+AnywayQueueCompletionLocked(_In_ WDFREQUEST Request, _In_ NTSTATUS Status)
 {
-    if (ParadisoCard.Worker == NULL) {
-        ParadisoCard.Draining = FALSE;
+    if (AnywayCard.Worker == NULL) {
+        AnywayCard.Draining = FALSE;
         return TRUE;
     }
     // One slot: a new ATTACH is refused while Draining, so at most one
     // detached request is ever waiting.
-    ParadisoCard.CompleteRequest = Request;
-    ParadisoCard.CompleteStatus = Status;
+    AnywayCard.CompleteRequest = Request;
+    AnywayCard.CompleteStatus = Status;
     return FALSE;
 }
 
@@ -148,34 +147,34 @@ ParadisoQueueCompletionLocked(_In_ WDFREQUEST Request, _In_ NTSTATUS Status)
 // through that file object); its ATTACH request is completed with Status by
 // the copy thread. Returns TRUE if it ended one. IRQL <= DISPATCH_LEVEL.
 BOOLEAN
-ParadisoDetach(_In_ NTSTATUS Status, _In_opt_ WDFFILEOBJECT OnlyFile)
+AnywayDetach(_In_ NTSTATUS Status, _In_opt_ WDFFILEOBJECT OnlyFile)
 {
     KIRQL irql;
     WDFREQUEST request = NULL;
     BOOLEAN completeHere = FALSE;
 
-    KeAcquireSpinLock(&ParadisoCard.Lock, &irql);
-    if (ParadisoCard.AttachRequest != NULL &&
-        (OnlyFile == NULL || ParadisoCard.AttachFile == OnlyFile)) {
-        request = ParadisoCard.AttachRequest;
-        ParadisoCard.AttachRequest = NULL;
-        ParadisoCard.AttachFile = NULL;
-        ParadisoCard.Attached = FALSE; // no tick takes the region from here on
-        ParadisoCard.OwnerPid = 0;
-        ParadisoCard.Instance = 0;
-        ParadisoCard.Draining = TRUE;
+    KeAcquireSpinLock(&AnywayCard.Lock, &irql);
+    if (AnywayCard.AttachRequest != NULL &&
+        (OnlyFile == NULL || AnywayCard.AttachFile == OnlyFile)) {
+        request = AnywayCard.AttachRequest;
+        AnywayCard.AttachRequest = NULL;
+        AnywayCard.AttachFile = NULL;
+        AnywayCard.Attached = FALSE; // no tick takes the region from here on
+        AnywayCard.OwnerPid = 0;
+        AnywayCard.Instance = 0;
+        AnywayCard.Draining = TRUE;
         // STATUS_CANCELLED: the cancel callback owns the request and will
         // hand it to the copy thread itself.
         if (WdfRequestUnmarkCancelable(request) != STATUS_CANCELLED) {
-            completeHere = ParadisoQueueCompletionLocked(request, Status);
+            completeHere = AnywayQueueCompletionLocked(request, Status);
         }
     }
-    KeReleaseSpinLock(&ParadisoCard.Lock, irql);
+    KeReleaseSpinLock(&AnywayCard.Lock, irql);
 
     if (completeHere) {
         WdfRequestComplete(request, Status);
     } else if (request != NULL) {
-        ParadisoCardWake();
+        AnywayCardWake();
     }
     return request != NULL;
 }
@@ -184,103 +183,103 @@ ParadisoDetach(_In_ NTSTATUS Status, _In_opt_ WDFFILEOBJECT OnlyFile)
 // or process ended (IRP cancellation). Always completes the request,
 // through the copy thread.
 static VOID
-ParadisoEvtAttachCancel(_In_ WDFREQUEST Request)
+AnywayEvtAttachCancel(_In_ WDFREQUEST Request)
 {
     KIRQL irql;
     BOOLEAN completeHere;
 
-    KeAcquireSpinLock(&ParadisoCard.Lock, &irql);
-    if (ParadisoCard.AttachRequest == Request) {
-        ParadisoCard.AttachRequest = NULL;
-        ParadisoCard.AttachFile = NULL;
-        ParadisoCard.Attached = FALSE;
-        ParadisoCard.OwnerPid = 0;
-        ParadisoCard.Instance = 0;
+    KeAcquireSpinLock(&AnywayCard.Lock, &irql);
+    if (AnywayCard.AttachRequest == Request) {
+        AnywayCard.AttachRequest = NULL;
+        AnywayCard.AttachFile = NULL;
+        AnywayCard.Attached = FALSE;
+        AnywayCard.OwnerPid = 0;
+        AnywayCard.Instance = 0;
     }
     // Detached already (its unmark returned STATUS_CANCELLED) or just now:
     // either way Draining is set until the copy thread completes it.
-    ParadisoCard.Draining = TRUE;
-    completeHere = ParadisoQueueCompletionLocked(Request, STATUS_CANCELLED);
-    KeReleaseSpinLock(&ParadisoCard.Lock, irql);
+    AnywayCard.Draining = TRUE;
+    completeHere = AnywayQueueCompletionLocked(Request, STATUS_CANCELLED);
+    KeReleaseSpinLock(&AnywayCard.Lock, irql);
 
     if (completeHere) {
         WdfRequestComplete(Request, STATUS_CANCELLED);
     } else {
-        ParadisoCardWake();
+        AnywayCardWake();
     }
 }
 
 static VOID
-ParadisoEvtControlFileCleanup(_In_ WDFFILEOBJECT FileObject)
+AnywayEvtControlFileCleanup(_In_ WDFFILEOBJECT FileObject)
 {
-    (VOID)ParadisoDetach(STATUS_CANCELLED, FileObject);
+    (VOID)AnywayDetach(STATUS_CANCELLED, FileObject);
 }
 
 static NTSTATUS
-ParadisoQuery(_In_ WDFREQUEST Request, _In_ size_t OutputLength, _In_ size_t InputLength)
+AnywayQuery(_In_ WDFREQUEST Request, _In_ size_t OutputLength, _In_ size_t InputLength)
 {
     NTSTATUS status;
-    PARADISO_CARD_INFO *info;
+    ANYWAY_CARD_INFO *info;
     size_t length;
     KIRQL irql;
     LONGLONG now;
 
-    if (InputLength != 0 || OutputLength != sizeof(PARADISO_CARD_INFO)) {
+    if (InputLength != 0 || OutputLength != sizeof(ANYWAY_CARD_INFO)) {
         return STATUS_INVALID_PARAMETER;
     }
-    status = WdfRequestRetrieveOutputBuffer(Request, sizeof(PARADISO_CARD_INFO),
+    status = WdfRequestRetrieveOutputBuffer(Request, sizeof(ANYWAY_CARD_INFO),
                                             (PVOID *)&info, &length);
     if (!NT_SUCCESS(status)) {
         return status;
     }
-    if (length != sizeof(PARADISO_CARD_INFO)) {
+    if (length != sizeof(ANYWAY_CARD_INFO)) {
         return STATUS_INVALID_PARAMETER;
     }
     RtlZeroMemory(info, sizeof(*info));
-    info->Abi = PARADISO_ABI;
+    info->Abi = ANYWAY_ABI;
     info->LayoutVersion = PK_LAYOUT_VERSION;
     info->RegionBytes = PK_REGION_BYTES;
-    info->SampleRate = PARADISO_SAMPLE_RATE;
-    info->Formats = PARADISO_FORMATS_ALL;
-    info->QpcFrequency = (ULONGLONG)ParadisoCard.QpcFrequency;
+    info->SampleRate = ANYWAY_SAMPLE_RATE;
+    info->Formats = ANYWAY_FORMATS_ALL;
+    info->QpcFrequency = (ULONGLONG)AnywayCard.QpcFrequency;
 
-    KeAcquireSpinLock(&ParadisoCard.Lock, &irql);
-    info->Inputs = ParadisoCard.Inputs;
-    info->Outputs = ParadisoCard.Outputs;
-    info->InputLead = ParadisoCard.InputLead;
-    info->OutputLag = ParadisoCard.OutputLag;
-    info->RenderState = ParadisoCard.RenderState;
-    info->CaptureState = ParadisoCard.CaptureState;
-    info->OwnerPid = ParadisoCard.Attached ? ParadisoCard.OwnerPid : 0;
-    info->Status = ParadisoCard.Started ? PARADISO_STATUS_STARTED : 0;
-    info->Instance = ParadisoCard.Attached ? ParadisoCard.Instance : 0;
-    info->LateTicks = ParadisoCard.LateTicks;
-    info->Ticks = ParadisoCard.Ticks;
-    info->MaxTickQpc = ParadisoCard.MaxTickQpc;
-    info->InputMissing = ParadisoCard.Attached ? ParadisoCard.InputMissing : 0;
-    info->MaxDpcQpc = ParadisoCard.MaxDpcQpc;
-    info->SkippedFrames = ParadisoCard.SkippedFrames;
-    info->DpcCalls = ParadisoCard.DpcCalls;
-    info->DpcSlow = ParadisoCard.DpcSlow;
-    info->Attaches = ParadisoCard.Attaches;
-    if (ParadisoCard.Started) {
+    KeAcquireSpinLock(&AnywayCard.Lock, &irql);
+    info->Inputs = AnywayCard.Inputs;
+    info->Outputs = AnywayCard.Outputs;
+    info->InputLead = AnywayCard.InputLead;
+    info->OutputLag = AnywayCard.OutputLag;
+    info->RenderState = AnywayCard.RenderState;
+    info->CaptureState = AnywayCard.CaptureState;
+    info->OwnerPid = AnywayCard.Attached ? AnywayCard.OwnerPid : 0;
+    info->Status = AnywayCard.Started ? ANYWAY_STATUS_STARTED : 0;
+    info->Instance = AnywayCard.Attached ? AnywayCard.Instance : 0;
+    info->LateTicks = AnywayCard.LateTicks;
+    info->Ticks = AnywayCard.Ticks;
+    info->MaxTickQpc = AnywayCard.MaxTickQpc;
+    info->InputMissing = AnywayCard.Attached ? AnywayCard.InputMissing : 0;
+    info->MaxDpcQpc = AnywayCard.MaxDpcQpc;
+    info->SkippedFrames = AnywayCard.SkippedFrames;
+    info->DpcCalls = AnywayCard.DpcCalls;
+    info->DpcSlow = AnywayCard.DpcSlow;
+    info->Attaches = AnywayCard.Attaches;
+    if (AnywayCard.Started) {
         now = KeQueryPerformanceCounter(NULL).QuadPart;
-        ParadisoCardAdvanceLocked(now);
-        info->CardFrame = (ULONGLONG)ParadisoCardFrameAtLocked(now);
+        AnywayCardAdvanceLocked(now);
+        info->CardFrame = (ULONGLONG)AnywayCardFrameAtLocked(now);
     }
-    KeReleaseSpinLock(&ParadisoCard.Lock, irql);
+    KeReleaseSpinLock(&AnywayCard.Lock, irql);
 
-    WdfRequestSetInformation(Request, sizeof(PARADISO_CARD_INFO));
+    WdfRequestSetInformation(Request, sizeof(ANYWAY_CARD_INFO));
     return STATUS_SUCCESS;
 }
 
 // Returns STATUS_PENDING when the request was kept (the attachment); any
 // other status is the caller's to complete the request with.
 static NTSTATUS
-ParadisoAttach(_In_ WDFREQUEST Request, _In_ size_t OutputLength, _In_ size_t InputLength)
+AnywayAttach(_In_ WDFREQUEST Request, _In_ size_t OutputLength, _In_ size_t InputLength)
 {
     NTSTATUS status;
-    PARADISO_ATTACH_IN *in;
+    ANYWAY_ATTACH_IN *in;
     size_t length;
     PMDL mdl;
     PUCHAR base;
@@ -293,7 +292,7 @@ ParadisoAttach(_In_ WDFREQUEST Request, _In_ size_t OutputLength, _In_ size_t In
 
     RtlZeroMemory(&init, sizeof(init));
     RtlZeroMemory(&view, sizeof(view));
-    if (InputLength != sizeof(PARADISO_ATTACH_IN) || OutputLength != PK_REGION_BYTES) {
+    if (InputLength != sizeof(ANYWAY_ATTACH_IN) || OutputLength != PK_REGION_BYTES) {
         return STATUS_INVALID_PARAMETER;
     }
     // The owner is a user-mode program (design §4 rule 1: requestor mode
@@ -301,13 +300,13 @@ ParadisoAttach(_In_ WDFREQUEST Request, _In_ size_t OutputLength, _In_ size_t In
     if (WdfRequestGetRequestorMode(Request) != UserMode) {
         return STATUS_ACCESS_DENIED;
     }
-    status = WdfRequestRetrieveInputBuffer(Request, sizeof(PARADISO_ATTACH_IN), (PVOID *)&in,
+    status = WdfRequestRetrieveInputBuffer(Request, sizeof(ANYWAY_ATTACH_IN), (PVOID *)&in,
                                            &length);
     if (!NT_SUCCESS(status)) {
         return status;
     }
     // Read once each from the system buffer.
-    if (length != sizeof(PARADISO_ATTACH_IN) || in->Abi != PARADISO_ABI || in->Flags != 0) {
+    if (length != sizeof(ANYWAY_ATTACH_IN) || in->Abi != ANYWAY_ABI || in->Flags != 0) {
         return STATUS_INVALID_PARAMETER;
     }
 
@@ -322,23 +321,23 @@ ParadisoAttach(_In_ WDFREQUEST Request, _In_ size_t OutputLength, _In_ size_t In
 
     // 1. The claim, under the lock: from here on every other ATTACH is
     // refused (Claiming), and the configuration is the one this start read.
-    KeAcquireSpinLock(&ParadisoCard.Lock, &irql);
-    if (!ParadisoCard.Started) {
+    KeAcquireSpinLock(&AnywayCard.Lock, &irql);
+    if (!AnywayCard.Started) {
         status = STATUS_DEVICE_NOT_READY;
-    } else if (ParadisoCard.AttachRequest != NULL || ParadisoCard.Claiming ||
-               ParadisoCard.Draining) {
+    } else if (AnywayCard.AttachRequest != NULL || AnywayCard.Claiming ||
+               AnywayCard.Draining) {
         status = STATUS_DEVICE_BUSY;
     } else {
         status = STATUS_SUCCESS;
-        ParadisoCard.Claiming = TRUE;
-        serial = ParadisoCard.StartSerial;
-        init.Inputs = ParadisoCard.Inputs;
-        init.Outputs = ParadisoCard.Outputs;
-        init.InputLead = ParadisoCard.InputLead;
-        init.OutputLag = ParadisoCard.OutputLag;
-        init.TicksPerSecond = (ULONGLONG)ParadisoCard.QpcFrequency;
+        AnywayCard.Claiming = TRUE;
+        serial = AnywayCard.StartSerial;
+        init.Inputs = AnywayCard.Inputs;
+        init.Outputs = AnywayCard.Outputs;
+        init.InputLead = AnywayCard.InputLead;
+        init.OutputLag = AnywayCard.OutputLag;
+        init.TicksPerSecond = (ULONGLONG)AnywayCard.QpcFrequency;
     }
-    KeReleaseSpinLock(&ParadisoCard.Lock, irql);
+    KeReleaseSpinLock(&AnywayCard.Lock, irql);
     if (!NT_SUCCESS(status)) {
         return status;
     }
@@ -363,50 +362,50 @@ ParadisoAttach(_In_ WDFREQUEST Request, _In_ size_t OutputLength, _In_ size_t In
 
     // 3. Keep the request, then publish: the mark is stored only once
     // nothing can refuse this ATTACH any more.
-    KeAcquireSpinLock(&ParadisoCard.Lock, &irql);
+    KeAcquireSpinLock(&AnywayCard.Lock, &irql);
     if (NT_SUCCESS(status)) {
-        if (!ParadisoCard.Started || ParadisoCard.StartSerial != serial) {
+        if (!AnywayCard.Started || AnywayCard.StartSerial != serial) {
             status = STATUS_DEVICE_NOT_READY; // stopped, or restarted with a new configuration
         } else {
             // Under the lock: a cancel callback cannot run before the request
             // is recorded as the attachment. If it was already cancelled, the
             // Ex form returns STATUS_CANCELLED without calling the callback.
-            status = WdfRequestMarkCancelableEx(Request, ParadisoEvtAttachCancel);
+            status = WdfRequestMarkCancelableEx(Request, AnywayEvtAttachCancel);
         }
         if (NT_SUCCESS(status)) {
-            ParadisoCard.AttachRequest = Request;
-            ParadisoCard.AttachFile = WdfRequestGetFileObject(Request);
-            ParadisoCard.View = view;
-            ParadisoCard.CopyView = view; // no copy uses it: not attached, not draining
-            ParadisoCard.OwnerPid = pid;
-            ParadisoCard.Instance = init.Instance;
-            ParadisoCard.InputMissing = 0;
-            pk_attach_publish(&ParadisoCard.View);
-            ParadisoCard.Attached = TRUE;
-            ParadisoCard.Attaches++;
+            AnywayCard.AttachRequest = Request;
+            AnywayCard.AttachFile = WdfRequestGetFileObject(Request);
+            AnywayCard.View = view;
+            AnywayCard.CopyView = view; // no copy uses it: not attached, not draining
+            AnywayCard.OwnerPid = pid;
+            AnywayCard.Instance = init.Instance;
+            AnywayCard.InputMissing = 0;
+            pk_attach_publish(&AnywayCard.View);
+            AnywayCard.Attached = TRUE;
+            AnywayCard.Attaches++;
             // The owner sees the card's time at once.
-            ParadisoCardAdvanceLocked(KeQueryPerformanceCounter(NULL).QuadPart);
+            AnywayCardAdvanceLocked(KeQueryPerformanceCounter(NULL).QuadPart);
             status = STATUS_PENDING;
         }
     }
-    ParadisoCard.Claiming = FALSE;
-    KeReleaseSpinLock(&ParadisoCard.Lock, irql);
+    AnywayCard.Claiming = FALSE;
+    KeReleaseSpinLock(&AnywayCard.Lock, irql);
     return status;
 }
 
 static NTSTATUS
-ParadisoDetachRequest(_In_ WDFREQUEST Request, _In_ size_t OutputLength, _In_ size_t InputLength)
+AnywayDetachRequest(_In_ WDFREQUEST Request, _In_ size_t OutputLength, _In_ size_t InputLength)
 {
     if (InputLength != 0 || OutputLength != 0) {
         return STATUS_INVALID_PARAMETER;
     }
-    return ParadisoDetach(STATUS_SUCCESS, WdfRequestGetFileObject(Request))
+    return AnywayDetach(STATUS_SUCCESS, WdfRequestGetFileObject(Request))
                ? STATUS_SUCCESS
                : STATUS_INVALID_DEVICE_STATE;
 }
 
 static VOID
-ParadisoEvtControlIoctl(_In_ WDFQUEUE Queue,
+AnywayEvtControlIoctl(_In_ WDFQUEUE Queue,
                         _In_ WDFREQUEST Request,
                         _In_ size_t OutputBufferLength,
                         _In_ size_t InputBufferLength,
@@ -417,17 +416,17 @@ ParadisoEvtControlIoctl(_In_ WDFQUEUE Queue,
     UNREFERENCED_PARAMETER(Queue);
 
     switch (IoControlCode) {
-    case PARADISO_IOCTL_QUERY:
-        status = ParadisoQuery(Request, OutputBufferLength, InputBufferLength);
+    case ANYWAY_IOCTL_QUERY:
+        status = AnywayQuery(Request, OutputBufferLength, InputBufferLength);
         break;
-    case PARADISO_IOCTL_ATTACH:
-        status = ParadisoAttach(Request, OutputBufferLength, InputBufferLength);
+    case ANYWAY_IOCTL_ATTACH:
+        status = AnywayAttach(Request, OutputBufferLength, InputBufferLength);
         if (status == STATUS_PENDING) {
             return; // kept: completed by detach or cancel
         }
         break;
-    case PARADISO_IOCTL_DETACH:
-        status = ParadisoDetachRequest(Request, OutputBufferLength, InputBufferLength);
+    case ANYWAY_IOCTL_DETACH:
+        status = AnywayDetachRequest(Request, OutputBufferLength, InputBufferLength);
         break;
     default:
         status = STATUS_INVALID_DEVICE_REQUEST;

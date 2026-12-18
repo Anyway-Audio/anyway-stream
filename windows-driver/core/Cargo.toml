@@ -1,14 +1,14 @@
-# This Source Code Form is subject to the terms of the Mozilla Public
-# License, v. 2.0. If a copy of the MPL was not distributed with this
-# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Chase Fiore
 
 [package]
-name = "paradiso-card-kcore"
+name = "anyway-card-kcore"
 version = "0.1.0"
 edition = "2021"
-license = "MPL-2.0"
-description = "The Paradiso Windows sound card's Rust core: the card clock, the rings and sample conversion, no_std, linked into the kernel driver"
-repository = "https://github.com/TheChaseFiore/paradiso"
+license = "AGPL-3.0-or-later"
+description = "The Rust core of the Anyway Card for Windows: the card clock, the rings and sample conversion, no_std, linked into the kernel driver"
+repository = "https://github.com/Anyway-Audio/anyway-stream"
+homepage = "https://anyway.audio"
 publish = false
 
 # A workspace of its own: it builds a staticlib with panic = "abort" for
@@ -20,7 +20,7 @@ crate-type = ["staticlib"]
 path = "src/lib.rs"
 
 [dependencies]
-paradiso-card-layout = { path = "../../macos-driver/layout", default-features = false, features = ["libm"] }
+anyway-card-layout = { path = "../../macos-driver/layout", default-features = false, features = ["libm"] }
 
 [profile.dev]
 panic = "abort"

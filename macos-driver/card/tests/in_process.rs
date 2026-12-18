@@ -1,13 +1,14 @@
-// This Source Code Form is subject to the terms of the Mozilla Public
-// License, v. 2.0. If a copy of the MPL was not distributed with this
-// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Chase Fiore
 
 //! The card library against shared memory made here, set up the way the
 //! plug-in sets it up (named object, `Region::init`).
 
-use paradiso_card::control::{set_channels, ControlError};
-use paradiso_card::{AttachError, Card};
-use paradiso_card_layout::{CardTime, ClockTarget, Reconfigured, Region, REGION_BYTES};
+use anyway_card::control::{set_channels, ControlError};
+use anyway_card::{AttachError, Card};
+use anyway_card_layout::{
+    CardTime, ClockTarget, Reconfigured, Region, LAYOUT_VERSION, REGION_BYTES,
+};
 use std::ffi::CString;
 
 /// A named shared memory object holding an initialised region, unlinked and
@@ -106,13 +107,13 @@ fn me() -> u32 {
 #[test]
 fn not_installed() {
     assert!(matches!(
-        Card::watch_named("/paradiso-card-none"),
+        Card::watch_named("/anyway-card-none"),
         Err(AttachError::NotInstalled)
     ));
     let msg = AttachError::NotInstalled.to_string();
     assert_eq!(
         msg,
-        "The Paradiso sound card is not installed (run macos-driver/install.sh)."
+        "The Anyway Card is not installed (run macos-driver/install.sh)."
     );
 }
 
@@ -120,7 +121,7 @@ fn not_installed() {
 fn version_mismatch() {
     let p = Plugin::new("ver");
     // The header's version field: a u32 right after the 8-byte mark.
-    unsafe { (p.ptr.add(8) as *mut u32).write_volatile(2) };
+    unsafe { (p.ptr.add(8) as *mut u32).write_volatile(1) };
     let e = Card::watch_named(p.name())
         .err()
         .expect("attached to another version");
@@ -128,8 +129,8 @@ fn version_mismatch() {
         matches!(
             e,
             AttachError::Version {
-                found: 2,
-                expected: 1
+                found: 1,
+                expected: LAYOUT_VERSION
             }
         ),
         "{e:?}"
@@ -169,7 +170,7 @@ fn wrong_size_is_refused() {
             e,
             AttachError::Version {
                 found: 0,
-                expected: 1
+                expected: LAYOUT_VERSION
             }
         ),
         "{e:?}"
@@ -210,7 +211,7 @@ fn second_owner_is_busy_and_watchers_are_welcome() {
     let msg = AttachError::Busy { pid: 42 }.to_string();
     assert_eq!(
         msg,
-        "Another program (process 42) is using the Paradiso sound card."
+        "Another program (process 42) is using the Anyway Card."
     );
     drop(first);
     assert_eq!(watcher.status().owner, None);

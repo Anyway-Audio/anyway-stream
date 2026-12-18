@@ -32,7 +32,7 @@ The crates.io token is never pasted into a terminal log or chat.
 ## Branch and tags
 
 Read from the repository's rulesets on 2026-12-16
-(`env -u GH_TOKEN gh api repos/TheChaseFiore/paradiso/rulesets`):
+(`env -u GH_TOKEN gh api repos/Anyway-Audio/anyway-stream/rulesets`):
 
 - `main` has no force-push and no deletion, and has no bypass actors.
 - `main` takes changes only by pull request. The ruleset requires zero
@@ -40,9 +40,11 @@ Read from the repository's rulesets on 2026-12-16
 - These status checks must pass: "Linux (with the PipeWire card)", "macOS
   (with the sound card)", "Commits are signed off", "Privacy scan and
   licence notices", "Dependency audit (cargo-deny)", "MSRV, Linux (1.88;
-  paradiso-dns 1.85)", "MSRV, macOS (1.88, with the Mac card)" and
-  "Semver (blocking for paradiso-proto and paradiso-dns from beta)". The
-  Windows job is not required.
+  paradiso-dns 1.85)" and "Semver (blocking for paradiso-proto and
+  paradiso-dns from beta)" (these two job names still carry the old crate
+  names; the owner renames them last, in the ruleset and the workflow together). The Windows job is not required. "MSRV, macOS
+  (1.88, with the Mac card)" runs on pushes to `main` and nightly
+  (`msrv-macos.yml`), not on pull requests, so it is not required.
 - Tags matching `v*` and `*-v*` cannot be moved or deleted (see "Tags").
 
 So a release commit is a commit of `main`, reached by a pull request with
@@ -53,39 +55,39 @@ commit that `main` does not hold.
 
 | Crate | Where | Version line | On crates.io (after 0.1.0-beta.1) |
 |---|---|---|---|
-| `paradiso-dns` | `crates/paradiso-dns` | its own (`version` in its Cargo.toml): released only when it changes, because Paradiso and Primo Mobile both pin it | 0.1.0-beta.1 |
-| `paradiso-proto` | `crates/paradiso-proto` | its own: held at the last published version until it changes | 0.1.0-beta.1 |
-| `paradiso` | `crates/paradiso` | the workspace's (`[workspace.package] version`) | 0.1.0-beta.1 |
-| `paradiso-audio` | `crates/paradiso-audio` | the workspace's | 0.1.0-beta.1 |
-| `paradiso-card-layout` | `macos-driver/layout` | its own (macos-driver/ is a workspace of its own) | 0.1.0-alpha.4 (next: 0.2.0-alpha.1, unreleased: layout v2, breaking) |
-| `paradiso-card` | `macos-driver/card` | its own, kept equal to the workspace's when it is released (the sound cards stay alpha on their own track, so it went to 0.1.0-alpha.5 while the workspace went to 0.1.0-beta.1) | 0.1.0-alpha.5 (next: 0.1.0-alpha.6, unreleased: pins layout 0.2.0-alpha.1) |
-| `paradiso-card-bridge` | `crates/paradiso-card-bridge` | the workspace's | 0.1.0-beta.1 (the sound cards stay alpha whatever this number says) |
-| `paradiso-cli` (the `paradiso` command) | `tools/paradiso-cli` | the workspace's | 0.1.0-beta.1 |
+| `anyway-dns` | `crates/anyway-dns` | its own (`version` in its Cargo.toml): released only when it changes, because Anyway Stream and Anyway Control both pin it | 0.1.0-beta.1 |
+| `anyway-stream-proto` | `crates/anyway-stream-proto` | its own: held at the last published version until it changes | 0.1.0-beta.1 |
+| `anyway-stream` | `crates/anyway-stream` | the workspace's (`[workspace.package] version`) | 0.1.0-beta.1 |
+| `anyway-stream-audio` | `crates/anyway-stream-audio` | the workspace's | 0.1.0-beta.1 |
+| `anyway-card-layout` | `macos-driver/layout` | its own (macos-driver/ is a workspace of its own) | 0.1.0-alpha.4 (next: 0.2.0-alpha.1, unreleased: layout v3, breaking) |
+| `anyway-card` | `macos-driver/card` | its own, kept equal to the workspace's when it is released (the sound cards stay alpha on their own track, so it went to 0.1.0-alpha.5 while the workspace went to 0.1.0-beta.1) | 0.1.0-alpha.5 (next: 0.1.0-alpha.6, unreleased: pins layout 0.2.0-alpha.1) |
+| `anyway-card-bridge` | `crates/anyway-card-bridge` | the workspace's | 0.1.0-beta.1 (the sound cards stay alpha whatever this number says) |
+| `anyway-cli` (the `anyway` command) | `tools/anyway-cli` | the workspace's | 0.1.0-beta.1 |
 
-Not published (`publish = false`): `paradiso-bench`, `paradiso-card-plugin`,
-`paradiso-card-tool`.
+Not published (`publish = false`): `anyway-bench`, `anyway-card-plugin`,
+`anyway-card-tool`.
 
 ## Publish order
 
 Each crate is published after every crate it depends on, read from the
 Cargo.toml files:
 
-1. `paradiso-dns`: depends on none of the project's crates.
-2. `paradiso-proto`: on `paradiso-dns`.
-3. `paradiso`: on `paradiso-proto` and `paradiso-dns`.
-4. `paradiso-audio`: on `paradiso`.
-5. `paradiso-card-layout`: on none (from macos-driver/).
-6. `paradiso-card`: on `paradiso-card-layout` (from macos-driver/).
-7. `paradiso-card-bridge`: on `paradiso`, and on `paradiso-card` on macOS.
-8. `paradiso-cli`: on `paradiso`, `paradiso-audio`, `paradiso-card-bridge`,
-   and on `paradiso-card` on macOS.
+1. `anyway-dns`: depends on none of the project's crates.
+2. `anyway-stream-proto`: on `anyway-dns`.
+3. `anyway-stream`: on `anyway-stream-proto` and `anyway-dns`.
+4. `anyway-stream-audio`: on `anyway-stream`.
+5. `anyway-card-layout`: on none (from macos-driver/).
+6. `anyway-card`: on `anyway-card-layout` (from macos-driver/).
+7. `anyway-card-bridge`: on `anyway-stream`, and on `anyway-card` on macOS.
+8. `anyway-cli`: on `anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge`,
+   and on `anyway-card` on macOS.
 
 Steps 5 and 6 depend on nothing in 1 to 4 and may go first, but must be
 on crates.io before 7. A crate whose version did not change is skipped:
 its pin already names a published version. Cargo resolves every
 dependency, the macOS-only ones included, when it packages a crate on
 Linux, so the bridge and the command cannot be packaged until the
-`paradiso-card` they pin is on crates.io. Prefer a Mac for steps 5 to 8;
+`anyway-card` they pin is on crates.io. Prefer a Mac for steps 5 to 8;
 0.1.0-alpha.3 published the Mac crates from Linux with `--no-verify`.
 
 ## The `=` pins
@@ -100,21 +102,21 @@ version bump fails at once.
 A version bump moves:
 
 - the workspace's line: `[workspace.package] version` in `Cargo.toml`,
-  and every pin on `paradiso`, `paradiso-audio` and `paradiso-card-bridge`
-  (in `crates/paradiso-audio`, `crates/paradiso-card-bridge`,
-  `tools/paradiso-cli`, `tools/paradiso-bench`);
-- `paradiso-card`'s version in `macos-driver/card/Cargo.toml`, kept equal
-  to the workspace's, and its pins (in `crates/paradiso-card-bridge`,
-  `tools/paradiso-cli`, `macos-driver/tool`);
-- an own line (`paradiso-dns`, `paradiso-proto`, `paradiso-card-layout`):
-  its own `version`, and its pins (`paradiso-dns` in `crates/paradiso-proto`
-  and `crates/paradiso`; `paradiso-proto` in `crates/paradiso`;
-  `paradiso-card-layout` in `macos-driver/card` and `macos-driver/plugin`);
+  and every pin on `anyway-stream`, `anyway-stream-audio` and `anyway-card-bridge`
+  (in `crates/anyway-stream-audio`, `crates/anyway-card-bridge`,
+  `tools/anyway-cli`, `tools/anyway-bench`);
+- `anyway-card`'s version in `macos-driver/card/Cargo.toml`, kept equal
+  to the workspace's, and its pins (in `crates/anyway-card-bridge`,
+  `tools/anyway-cli`, `macos-driver/tool`);
+- an own line (`anyway-dns`, `anyway-stream-proto`, `anyway-card-layout`):
+  its own `version`, and its pins (`anyway-dns` in `crates/anyway-stream-proto`
+  and `crates/anyway-stream`; `anyway-stream-proto` in `crates/anyway-stream`;
+  `anyway-card-layout` in `macos-driver/card` and `macos-driver/plugin`);
 - `Cargo.lock` and `macos-driver/Cargo.lock` (`cargo update -w`, and in
   macos-driver/ `cargo update -w`).
 
-`git grep -n 'version = "=' -- '*Cargo.toml'` lists every pin. Primo
-Mobile pins `paradiso-dns` too: a new `paradiso-dns` is a change there.
+`git grep -n 'version = "=' -- '*Cargo.toml'` lists every pin. Anyway
+Control pins `anyway-dns` too: a new `anyway-dns` is a change there.
 
 ## Before publishing
 
@@ -126,7 +128,7 @@ On the release commit, on `main` with CI green:
    true on the commit.
 2. The privacy scan, with the private deny-list:
 
-       PARADISO_PRIVACY_DENYLIST=/path/outside/the/repository scripts/privacy-scan.sh
+       ANYWAY_STREAM_PRIVACY_DENYLIST=/path/outside/the/repository scripts/privacy-scan.sh
 
    It scans the tracked files and the files of every crate
    `cargo package --list` would put in a `.crate`, in both workspaces.
@@ -140,8 +142,8 @@ On the release commit, on `main` with CI green:
 3. The dry run, crate by crate in the order above, each after the one
    before is on crates.io:
 
-       cargo publish --dry-run -p paradiso-dns
-       cargo publish --dry-run -p paradiso-proto
+       cargo publish --dry-run -p anyway-dns
+       cargo publish --dry-run -p anyway-stream-proto
        ...
        cargo publish --dry-run --manifest-path macos-driver/card/Cargo.toml
 
@@ -156,10 +158,10 @@ On the release commit, on `main` with CI green:
    exactly these).
 6. The docs build with warnings as errors, as the CI steps "Docs" and
    "Docs, the card bridge" run it: `RUSTDOCFLAGS="-D warnings" cargo doc
-   --no-deps` for each published crate (`paradiso-dns` with and without
-   `--features std`, `paradiso-cli` with `--features pipewire`).
-7. The MSRV jobs are green on the commit: the workspace on 1.88,
-   `paradiso-dns` on 1.85 (see [stability.md](stability.md)).
+   --no-deps` for each published crate (`anyway-dns` with and without
+   `--features std`, `anyway-cli` with `--features pipewire`).
+7. The MSRV jobs (the macOS one runs on `main`, not on pull requests) are green on the commit: the workspace on 1.88,
+   `anyway-dns` on 1.85 (see [stability.md](stability.md)).
 8. The hardware checks below are run on the release commit, or the
    release note says they were not.
 
@@ -193,10 +195,10 @@ On a machine that has never built the project (a clean account or a
 clean container, with no `target/` directory and no `~/.cargo/registry`
 from earlier work):
 
-1. `cargo install paradiso-cli@<version>` from crates.io builds and
-   `paradiso --version` prints that version.
+1. `cargo install anyway-cli@<version>` from crates.io builds and
+   `anyway --version` prints that version.
 2. A scratch project that depends on the published library crates builds.
-3. `paradiso interfaces` and `paradiso --help` run. (Nothing that sends
+3. `anyway interfaces` and `anyway --help` run. (Nothing that sends
    or serves is run on a shared network.)
 
 On Linux and on a Mac. The output goes in the release issue. The docs.rs
@@ -244,11 +246,11 @@ published, and the tag is the record of where it came from. A mistake is
 fixed by a new version and a new tag.
 
 What enforces it, read from the repository's rulesets on 2026-12-16
-(`gh api repos/TheChaseFiore/paradiso/rulesets`): the tag ruleset
+(`gh api repos/Anyway-Audio/anyway-stream/rulesets`): the tag ruleset
 "release tags: no move, no deletion" is active, has no bypass actors,
 and forbids deletion, update and non-fast-forward of tags matching
 `refs/tags/v*` and `refs/tags/*-v*`, so the per-crate tags
-(`paradiso-dns-v*` and the others) are covered as well as the
+(`anyway-dns-v*` and the others; the old `paradiso-dns-v*` tags are protected the same way) are covered as well as the
 workspace's.
 
 ### Signing a tag
@@ -262,7 +264,7 @@ SSH verification needs Git 2.34 or later).
 The signing key is one the owner creates and registers once; the commands
 are in "Owner setup" below. Then, on the release commit of `main`:
 
-    git tag -s v<version> -m "Paradiso <version>" <commit>
+    git tag -s v<version> -m "Anyway Stream <version>" <commit>
     git tag -v v<version>        # needs gpg.ssh.allowedSignersFile, below
     git push origin v<version>
 
@@ -282,8 +284,8 @@ Existing tags stay as they are: unsigned, immutable.
 `scripts/release-checksums.sh` makes `SHA256SUMS` for a release:
 
     scripts/release-checksums.sh -o release-assets \
-        paradiso-proto@<v> paradiso@<v> paradiso-audio@<v> \
-        paradiso-card-bridge@<v> paradiso-cli@<v>
+        anyway-stream-proto@<v> anyway-stream@<v> anyway-stream-audio@<v> \
+        anyway-card-bridge@<v> anyway-cli@<v>
 
 What it checksums is the `.crate` files as crates.io serves them after the
 publish (`https://static.crates.io/crates/<name>/<name>-<version>.crate`,
@@ -303,8 +305,8 @@ unsigned, and a release asset is not cryptographically bound to the signed
 tag. The check is of the download against the index, both served by
 crates.io: it finds a corrupted or mismatched download, not a compromise of
 crates.io. As of 2026-12-16 the script was run against the five crates
-published for 0.1.0-beta.2 (paradiso-proto, paradiso, paradiso-audio,
-paradiso-card-bridge, paradiso-cli), and all five matched the index.
+published for 0.1.0-beta.2 (anyway-stream-proto, anyway-stream, anyway-stream-audio,
+anyway-card-bridge, anyway-cli), and all five matched the index.
 
 ## Publishing from CI
 
@@ -320,13 +322,26 @@ https://blog.rust-lang.org/2025/07/11/crates-io-development-update-2025-07/.
 
 What fits and what does not:
 
-- The feature is available, for GitHub Actions and GitLab CI. A crate must
-  already be on crates.io (the first publish needs a token); all eight were
-  on 2026-12-16 (`cargo owner --list` was not read: TO CONFIRM 1).
+- The feature is available, for GitHub Actions and GitLab CI. Whether a
+  trusted publisher can be set up for a crate that has **never been
+  published**: the RFC (3691) says "A Trusted Publisher Configuration can
+  only be created after an initial manual publishing of a crate", and lists
+  creating one in a pending state, before the first publish, only as a
+  future possibility. The crates.io page itself could not be read when this
+  was written, so whether crates.io has added pending publishers since is
+  **UNVERIFIED**; the owner looks at "Settings, Trusted Publishing" of
+  crates.io before the first publish. Until then, the first publish of a
+  new crate name needs a token ("First publish of the `anyway-*` names").
+- None of the eight `anyway-*` names is on crates.io yet (the plan, not a
+  fact read from the registry: UNVERIFIED until the owner has published).
+  The eight old names (`paradiso`, `paradiso-proto`, `paradiso-dns`, ...)
+  were published on 2026-12-16 (`cargo owner --list` was not read: TO
+  CONFIRM 1); a trusted publisher set up for an old name does not carry to
+  a new one.
 - It is configured per crate, not per workspace. For each of the eight
-  crates, crates.io "Settings, Trusted Publishing, Add, GitHub": repository
-  owner `TheChaseFiore`, repository name `paradiso`, workflow filename
-  `publish.yml`, environment `release`.
+  crates, once the crate exists: crates.io "Settings, Trusted Publishing,
+  Add, GitHub": repository owner `Anyway-Audio`, repository name
+  `anyway-stream`, workflow filename `publish.yml`, environment `release`.
 - Two jobs. `check` has no environment and no id-token: it runs
   `scripts/check-publish-list.sh` and `cargo package --list` for each crate.
   `publish` needs `check`, runs only for `dry_run` false and the input
@@ -351,7 +366,7 @@ What fits and what does not:
   the first real run.
 - Two workspaces: the list's order picks each crate's manifest, so the root
   workspace and `macos-driver/` go in one run. A macOS runner is used so
-  `paradiso-card`, and the bridge and command that depend on it on macOS,
+  `anyway-card`, and the bridge and command that depend on it on macOS,
   are built for real.
 - The 30-minute token limit bounds one run; a long list may need two.
 - It does not tag, sign or make the release: signing needs the owner's key,
@@ -370,7 +385,7 @@ workflow names it, so the environment comes before the crates.io publishers.
    `.github/workflows/`, so the file's name cannot be reused by a branch.)
 2. A signing key (a new one, used for nothing else; give it a passphrase):
 
-       ssh-keygen -t ed25519 -f ~/.ssh/paradiso_signing -C "paradiso release signing"
+       ssh-keygen -t ed25519 -f ~/.ssh/paradiso_signing -C "anyway release signing"
 
    GitHub's own page shows `ed25519-sk` (a hardware key) and ECDSA; plain
    `ed25519` is from `ssh-keygen(1)`; that GitHub accepts it as a signing
@@ -379,7 +394,7 @@ workflow names it, so the environment comes before the crates.io publishers.
 3. Register it on GitHub as a signing key (Settings, SSH and GPG keys, New
    SSH key, key type "Signing key"), or:
 
-       gh ssh-key add ~/.ssh/paradiso_signing.pub --type signing --title "paradiso release signing"
+       gh ssh-key add ~/.ssh/paradiso_signing.pub --type signing --title "anyway release signing"
 
 4. Tell git, in the repository (or `--global`), the no-reply address being
    the owner's existing one:
@@ -391,8 +406,47 @@ workflow names it, so the environment comes before the crates.io publishers.
    To verify tags locally (`git tag -v`), an allowed-signers file holding
    `<that email> <contents of paradiso_signing.pub>` and
    `git config gpg.ssh.allowedSignersFile <that file>`.
-5. crates.io, only after step 1: add the trusted publisher to each of the
-   eight crates, as in "Publishing from CI".
+5. crates.io, after the first publish of each name (next section) and after
+   step 1: add the trusted publisher to each of the eight crates, as in
+   "Publishing from CI" (owner `Anyway-Audio`).
+
+## First publish of the `anyway-*` names (B4)
+
+Irreversible: a published version of a crate name can be yanked but never
+removed, and the name is then taken. The crates are new names, so trusted
+publishing cannot do it (see "Publishing from CI"; UNVERIFIED if crates.io
+has changed that). The owner publishes them from their own machine with
+their own crates.io token:
+
+1. The crates.io account that publishes has a verified email and is the one
+   the crates are to belong to. Whether a GitHub organisation team
+   (`github:Anyway-Audio:<team>`) is added as co-owner afterwards, so that
+   the organisation holds the names, is the owner's call (`cargo owner
+   --add`): UNVERIFIED here.
+2. The owner makes a token in crates.io "Account Settings, API Tokens"
+   limited to "publish-new" (and "publish-update" for later versions) and,
+   if the page offers it, to the crate names `anyway-*`. The token is the
+   owner's alone: **the implementer, the project manager and any agent
+   never touch or read it**, and it is never pasted into a terminal log,
+   a chat, an issue or a file. It goes in through `cargo login` (it
+   prompts) or the `CARGO_REGISTRY_TOKEN` variable of the owner's own
+   shell. Afterwards the owner revokes it.
+3. Everything in "Before publishing" is done first (the privacy scan, the
+   dry runs that can run, the pins).
+4. In dependency order, one at a time, from the owner's checkout of
+   `main` at the release commit: `anyway-dns`, `anyway-stream-proto`,
+   `anyway-stream`, `anyway-stream-audio`, `anyway-card-layout`,
+   `anyway-card`, `anyway-card-bridge`, `anyway-cli`. Each is
+   `cargo publish -p NAME` (for `anyway-card-layout` and `anyway-card`, the
+   crates of `macos-driver/`: `cargo publish -p NAME --manifest-path
+   macos-driver/Cargo.toml`). That `cargo publish` waits for each crate to
+   reach the index before it returns is UNVERIFIED (no cargo documentation
+   cited): if a dependent fails to resolve, wait and run it again. A dependent cannot be dry-run before its dependency is
+   on crates.io, so those dry runs happen in this sequence.
+5. Then each crate's trusted publisher is added (step 5 above), the token
+   is revoked, and later releases go through `publish.yml`.
+6. The old crates' last release (re-exporting the new ones) is a separate
+   step and is not in this list.
 
 ## TO CONFIRM
 

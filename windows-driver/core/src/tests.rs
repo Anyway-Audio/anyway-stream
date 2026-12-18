@@ -1,9 +1,8 @@
-// This Source Code Form is subject to the terms of the Mozilla Public
-// License, v. 2.0. If a copy of the MPL was not distributed with this
-// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Chase Fiore
 
 use super::*;
-use paradiso_card_layout::{Region, FLAG_KERNEL_CLAIM, HOST_CLOCK_QPC};
+use anyway_card_layout::{Region, FLAG_KERNEL_CLAIM, HOST_CLOCK_QPC};
 use std::alloc::{alloc_zeroed, dealloc, Layout};
 
 struct Buf(*mut u8, Layout);
@@ -39,7 +38,7 @@ fn attach(b: &Buf, inputs: u32, outputs: u32) -> (Box<KernelView>, Region) {
     // Not a card until published: what a refused ATTACH leaves.
     assert_eq!(
         unsafe { Region::open_with_clock(b.0, HOST_CLOCK_QPC) }.err(),
-        Some(paradiso_card_layout::OpenError::NotACard)
+        Some(anyway_card_layout::OpenError::NotACard)
     );
     unsafe { pk_attach_publish(view.as_ptr()) };
     let owner = unsafe { Region::open_with_clock(b.0, HOST_CLOCK_QPC) }.unwrap();
@@ -261,7 +260,7 @@ fn clock_steps_toward_the_owners_target() {
         ticks_per_frame: 0.0,
     };
     owner.publish_target(
-        paradiso_card_layout::ClockTarget {
+        anyway_card_layout::ClockTarget {
             host_ticks: 0,
             frame: 0.0,
             ratio: 1.0005,
@@ -273,7 +272,7 @@ fn clock_steps_toward_the_owners_target() {
         now += 1_000_000;
         // Keep the owner's heartbeat fresh.
         owner.publish_target(
-            paradiso_card_layout::ClockTarget {
+            anyway_card_layout::ClockTarget {
                 host_ticks: now,
                 frame: t.frame_at(now),
                 ratio: 1.0005,
@@ -302,8 +301,8 @@ fn header_defines() -> std::collections::HashMap<String, i64> {
 
 #[test]
 fn the_c_header_agrees_with_the_layout_crate() {
-    use paradiso_card_layout as l;
-    use paradiso_card_layout::offsets as o;
+    use anyway_card_layout as l;
+    use anyway_card_layout::offsets as o;
     let d = header_defines();
     let want: &[(&str, i64)] = &[
         ("PK_LAYOUT_VERSION", l::LAYOUT_VERSION as i64),

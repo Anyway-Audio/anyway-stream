@@ -1,14 +1,13 @@
-// This Source Code Form is subject to the terms of the Mozilla Public
-// License, v. 2.0. If a copy of the MPL was not distributed with this
-// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Chase Fiore
 
 // The control device's I/O controls, ABI version 1 (design note §1.3).
 //
-// User mode opens \\.\ParadisoCard (Administrators, SYSTEM and the engine
+// User mode opens \\.\AnywayCard (Administrators, SYSTEM and the engine
 // service's SID only) and sends:
 //
-//   QUERY   in: nothing              out: PARADISO_CARD_INFO, exactly
-//   ATTACH  in: PARADISO_ATTACH_IN   out: the region, exactly PK_REGION_BYTES,
+//   QUERY   in: nothing              out: ANYWAY_CARD_INFO, exactly
+//   ATTACH  in: ANYWAY_ATTACH_IN   out: the region, exactly PK_REGION_BYTES,
 //                                         page aligned (METHOD_OUT_DIRECT);
 //           kept pending while attached: it completes with STATUS_CANCELLED
 //           (cancelled, handle closed, process exit), STATUS_SUCCESS
@@ -40,56 +39,56 @@
 //
 // Every length must be exactly the size given (not merely enough), no
 // structure carries a pointer, and reserved fields and flags must be zero.
-// The Rust mirror is tools/paradiso-card-win/src/abi.rs; a Linux test there
+// The Rust mirror is tools/anyway-card-win/src/abi.rs; a Linux test there
 // parses this file and checks the numbers.
 //
 // Include after ntddk.h (or windows.h + winioctl.h in user mode).
 
-#ifndef PARADISO_IOCTL_H
-#define PARADISO_IOCTL_H
+#ifndef ANYWAY_IOCTL_H
+#define ANYWAY_IOCTL_H
 
-#define PARADISO_ABI 1
+#define ANYWAY_ABI 1
 
 // Device type in the vendor range (Learn, "Defining I/O Control Codes":
 // values below 0x8000 are Microsoft's; function codes below 0x800 too).
-#define PARADISO_DEVICE_TYPE 0x8A3D
+#define ANYWAY_DEVICE_TYPE 0x8A3D
 
-// CTL_CODE(PARADISO_DEVICE_TYPE, function, method, access), written out
+// CTL_CODE(ANYWAY_DEVICE_TYPE, function, method, access), written out
 // so that the numbers are checkable without the Windows headers:
 // (type << 16) | (access << 14) | (function << 2) | method.
 // QUERY:  function 0x800, METHOD_BUFFERED (0),   FILE_READ_ACCESS (1)
 // ATTACH: function 0x801, METHOD_OUT_DIRECT (2), FILE_READ_ACCESS | FILE_WRITE_ACCESS (3)
 // DETACH: function 0x802, METHOD_BUFFERED (0),   FILE_READ_ACCESS | FILE_WRITE_ACCESS (3)
-#define PARADISO_IOCTL_QUERY 0x8A3D6000
-#define PARADISO_IOCTL_ATTACH 0x8A3DE006
-#define PARADISO_IOCTL_DETACH 0x8A3DE008
+#define ANYWAY_IOCTL_QUERY 0x8A3D6000
+#define ANYWAY_IOCTL_ATTACH 0x8A3DE006
+#define ANYWAY_IOCTL_DETACH 0x8A3DE008
 
-// Bits of PARADISO_CARD_INFO.Formats: 1 << PK_FORMAT_*.
-#define PARADISO_FORMATS_ALL 0x7
+// Bits of ANYWAY_CARD_INFO.Formats: 1 << PK_FORMAT_*.
+#define ANYWAY_FORMATS_ALL 0x7
 
-// Stream states in PARADISO_CARD_INFO.
-#define PARADISO_STREAM_NONE 0    // no stream open
-#define PARADISO_STREAM_STOPPED 1 // open, not running
-#define PARADISO_STREAM_RUNNING 2
+// Stream states in ANYWAY_CARD_INFO.
+#define ANYWAY_STREAM_NONE 0    // no stream open
+#define ANYWAY_STREAM_STOPPED 1 // open, not running
+#define ANYWAY_STREAM_RUNNING 2
 
-// PARADISO_CARD_INFO.Status bits.
-#define PARADISO_STATUS_STARTED 0x1 // the device is started: ATTACH can succeed
+// ANYWAY_CARD_INFO.Status bits.
+#define ANYWAY_STATUS_STARTED 0x1 // the device is started: ATTACH can succeed
 
-#define PARADISO_CARD_INFO_BYTES 152
-#define PARADISO_ATTACH_IN_BYTES 8
+#define ANYWAY_CARD_INFO_BYTES 152
+#define ANYWAY_ATTACH_IN_BYTES 8
 
-typedef struct _PARADISO_CARD_INFO {
-    ULONG Abi;            // PARADISO_ABI
+typedef struct _ANYWAY_CARD_INFO {
+    ULONG Abi;            // ANYWAY_ABI
     ULONG LayoutVersion;  // PK_LAYOUT_VERSION
     ULONGLONG RegionBytes; // PK_REGION_BYTES
     ULONG Inputs;         // capture channels (the input ring's)
     ULONG Outputs;        // render channels (the output ring's)
     ULONG SampleRate;
-    ULONG Formats;        // PARADISO_FORMATS_ALL
-    ULONG RenderState;    // PARADISO_STREAM_*
+    ULONG Formats;        // ANYWAY_FORMATS_ALL
+    ULONG RenderState;    // ANYWAY_STREAM_*
     ULONG CaptureState;
     ULONG OwnerPid;       // 0: not attached
-    ULONG Status;         // PARADISO_STATUS_*
+    ULONG Status;         // ANYWAY_STATUS_*
     ULONGLONG QpcFrequency;
     ULONG InputLead;      // frames
     ULONG OutputLag;      // frames
@@ -104,14 +103,14 @@ typedef struct _PARADISO_CARD_INFO {
     ULONGLONG SkippedFrames; // stream frames passed over uncopied (a tick capped), since start
     ULONGLONG DpcCalls;   // stream timer callbacks, since start
     ULONGLONG DpcSlow;    // of those, how many took more than 100 µs (Learn's DPC guideline)
-} PARADISO_CARD_INFO;
+} ANYWAY_CARD_INFO;
 
-typedef struct _PARADISO_ATTACH_IN {
-    ULONG Abi;   // PARADISO_ABI
+typedef struct _ANYWAY_ATTACH_IN {
+    ULONG Abi;   // ANYWAY_ABI
     ULONG Flags; // 0
-} PARADISO_ATTACH_IN;
+} ANYWAY_ATTACH_IN;
 
-C_ASSERT(sizeof(PARADISO_CARD_INFO) == PARADISO_CARD_INFO_BYTES);
-C_ASSERT(sizeof(PARADISO_ATTACH_IN) == PARADISO_ATTACH_IN_BYTES);
+C_ASSERT(sizeof(ANYWAY_CARD_INFO) == ANYWAY_CARD_INFO_BYTES);
+C_ASSERT(sizeof(ANYWAY_ATTACH_IN) == ANYWAY_ATTACH_IN_BYTES);
 
-#endif // PARADISO_IOCTL_H
+#endif // ANYWAY_IOCTL_H

@@ -1,8 +1,8 @@
 # Troubleshooting
 
-What the `paradiso` command prints when something is wrong, and what to
+What the `anyway` command prints when something is wrong, and what to
 do. Every quoted line is the command's own text (from
-`tools/paradiso-cli/src/` and the library); `{...}` stands for what it
+`tools/anyway-cli/src/` and the library); `{...}` stands for what it
 fills in. The fixes are what was found on the test bench (one Linux
 laptop, one Mac, one Dante device in AES67 mode, one managed switch); a
 fix marked "not tried" is reasoning only. If none of this helps, open an
@@ -12,7 +12,7 @@ This page describes 0.1.0-alpha.5 and later. 0.1.0-alpha.4 lacks
 `--no-serve`, serving as a clock of last resort by default, the
 `Counted:` and `Played:` lines, the `!` lines, `NAME@ADDRESS`, and the
 messages about sleep and about a master sending no Sync: install
-0.1.0-alpha.5 (see [HELP-WANTED.md](HELP-WANTED.md), "What to run").
+0.1.0-beta.2 (see [HELP-WANTED.md](HELP-WANTED.md), "What to run").
 
 Before anything else: which interface is in use? Without `--interface`
 the command takes the first interface with an IPv4 address and says
@@ -21,7 +21,7 @@ the command takes the first interface with an IPv4 address and says
 
 If that is not the interface on the audio network (a laptop with Wi-Fi
 and a wired adapter, a VPN, a container bridge), nothing below will
-work. `paradiso interfaces` lists the choices, one `{name}  {address}  {link}`
+work. `anyway interfaces` lists the choices, one `{name}  {address}  {link}`
 line each, the link being `wired`, `wifi` or `unknown`; give the
 address: `--interface 192.0.2.10`.
 
@@ -33,11 +33,11 @@ Anything that follows or serves PTP (`ptp`, and `receive` or `send` of
 a PTP stream) needs these ports. Give the binary both permissions at
 once:
 
-    sudo setcap cap_net_bind_service,cap_sys_nice+ep target/release/paradiso
+    sudo setcap cap_net_bind_service,cap_sys_nice+ep target/release/anyway
 
 **A rebuild removes them**, and a second `setcap` replaces the first
 rather than adding to it: build, then run `setcap` once with both. After
-`cargo install`, the binary is `~/.cargo/bin/paradiso`. macOS does not
+`cargo install`, the binary is `~/.cargo/bin/anyway`. macOS does not
 ask for this.
 
 ## Real-time scheduling refused
@@ -178,12 +178,12 @@ sending Syncs as master {identity} port {n}` means messages came under
 one master's identity that no single master sends: one sequence number
 with two different contents, two numberings advancing at once, or many
 numberings begun. A misconfigured device cloned from another does this,
-or a host sending PTP in its name. PTP is unauthenticated: Paradiso
+or a host sending PTP in its name. PTP is unauthenticated: Anyway Stream
 cannot tell which is the master's, and the time given can be pulled by
 the other (`docs/robustness.md`). Find the second sender (a capture of
 port 319 shows the Syncs of one clock identity from two addresses).
 
-**PTP counts.** `paradiso ptp` prints a line beginning `counted:` when
+**PTP counts.** `anyway ptp` prints a line beginning `counted:` when
 any of these counts changes: Syncs dropped beyond 512 measurements and
 512 exact copies a second (`syncs_refused`), exact copies of a Sync
 (`duplicate_syncs`: a network delivering packets twice, not an attack,
@@ -207,12 +207,12 @@ subnet: leave the flag off.
 The stream's description says which clock its sender follows. If the
 two differ, sender and receiver are not on one clock: there are two
 masters, or the sender was started before the master changed and has
-not announced again. Find out which device is the master (`paradiso ptp
+not announced again. Find out which device is the master (`anyway ptp
 --no-serve --seconds 30`).
 
-**A device ignores Paradiso's PTP.** Paradiso writes PTP version 2.1
+**A device ignores Anyway Stream's PTP.** Anyway Stream writes PTP version 2.1
 (IEEE 1588-2019) by default. A device that does not answer it, or never
-shows Paradiso as a master or follower, may refuse 2.1: try
+shows Anyway Stream as a master or follower, may refuse 2.1: try
 `--ptp-minor-version 0` (PTP 2.0, IEEE 1588-2008) on `ptp`, `receive`
 or `send`.
 
@@ -231,7 +231,7 @@ from its packets:
 
     Timing from the stream's own packets: its description says its media clock is the sender's own (mediaclk:sender), not derived from PTP.
 
-That is expected, not a fault. A `mediaclk` form Paradiso does not know
+That is expected, not a fault. A `mediaclk` form Anyway Stream does not know
 is timed the same way, and says so. If a receive that started by PTP
 later reads the stream's description again and it says `mediaclk:sender`
 (after the sender restarted), it says `The stream's description changed
@@ -252,7 +252,7 @@ again to play it by PTP.`
 
 ## Nothing is found
 
-`paradiso discover` listens for 35 s (`--seconds` to change it) and
+`anyway discover` listens for 35 s (`--seconds` to change it) and
 prints one line per stream:
 
     + {stream}  from {address}
@@ -296,7 +296,7 @@ If nothing is heard:
 ## A stream starts, then stops after about a minute
 
 The status line shows `0 pkt/s`, PTP stays locked, nothing is counted
-lost. This is multicast being cut off by the network, not Paradiso:
+lost. This is multicast being cut off by the network, not Anyway Stream:
 
 - **The machine's firewall drops IGMP.** The switch or router asks every
   so often who still wants each multicast group; if the question is
@@ -327,7 +327,7 @@ restart.
 Receiving over Wi-Fi works only for listening or measuring, and only
 with the stream timed from its own packets:
 
-    paradiso receive "name" --interface {wifi address} --stream-clock --play
+    anyway receive "name" --interface {wifi address} --stream-clock --play
 
 It says `Timing from the stream's own packets: --stream-clock.`, and the
 status line reads `stream-timed`. What was measured on one network (one
@@ -368,7 +368,7 @@ A stream can also be marked as protected:
     ! "{name}" (port {port}) left out: protected (SRTP): this build cannot read it
 
 Its media line names a secure profile (`RTP/SAVP`, `RTP/SAVPF`), or its
-description has an `a=crypto` or `a=key-mgmt` line: its audio is encrypted, and Paradiso cannot decrypt it. It is not
+description has an `a=crypto` or `a=key-mgmt` line: its audio is encrypted, and Anyway Stream cannot decrypt it. It is not
 offered, and `receive` of it stops with `error: the stream ...; refusing
 to receive it`, rather than play noise. Turn the sender's encryption
 off to receive it. A stream playing when its description turns
@@ -378,7 +378,7 @@ or the stream stops, the session ends. A media line naming another profile than 
 that is not secure (`RTP/AVPF`) is marked `! ... left out: transport
 profile "RTP/AVPF" is one this build cannot read`.
 
-Paradiso does not take streams beyond its limits: sample rates above
+Anyway Stream does not take streams beyond its limits: sample rates above
 384 kHz, and streams whose receive buffer would pass 64 MiB (more than
 256 channels at 48 kHz, 128 at 96 kHz, 64 at 192 kHz, 32 at 352.8 or
 384 kHz). The stream is listed so you know it is there, and
@@ -393,14 +393,14 @@ and the same words as the `!` line. These limits are fixed in this version
 
 `receive` matches part of a name, and never picks the first of several.
 Give the whole name as `discover` prints it, or the name and the
-sender's address: `paradiso receive "Mix@192.0.2.20"`. Names from the
+sender's address: `anyway receive "Mix@192.0.2.20"`. Names from the
 network are printed escaped, so a name with control characters shows
 them as escapes; either form matches.
 
 ## Crunchy or stuttering audio at a Dante device playing our stream
 
 The device plays the stream with crackles or breaks, and Dante
-Controller shows latency peaks of tens of milliseconds, while `paradiso
+Controller shows latency peaks of tens of milliseconds, while `anyway-stream
 send` reports its packets on time and PTP locked, but with a jitter
 above about 10 µs on a wired link (the `PTP locked ... jitter ... µs`
 line). The switch is interfering with PTP. `receive`, `send` and `ptp` say
@@ -491,7 +491,7 @@ yet tested.
 After a wake the system clock is often a second or more wrong, and an NTP
 daemon (chrony, `journalctl -u chronyd`: `System clock wrong by ...`)
 then slews it, by default at up to 8 % for some 15 s. On Linux
-Paradiso times by `CLOCK_MONOTONIC_RAW`, which no NTP daemon moves, so
+Anyway Stream times by `CLOCK_MONOTONIC_RAW`, which no NTP daemon moves, so
 that correction does not move PTP's time (fixed on `main`, not yet tried
 on hardware; up to 0.1.0-alpha.5 it timed by `CLOCK_MONOTONIC`, slewed
 with the system clock, and a lock was withdrawn and took some 15 s to
@@ -501,14 +501,14 @@ For a long run, keep the machine awake, and on mains power if you can:
 waking also restarts what the machine powers over USB (a USB network
 adapter, or a device powered from it).
 
-    systemd-inhibit --what=sleep:idle paradiso receive "name" --seconds 3600     # Linux
-    caffeinate -i paradiso receive "name" --seconds 3600                          # macOS
+    systemd-inhibit --what=sleep:idle anyway receive "name" --seconds 3600     # Linux
+    caffeinate -i anyway receive "name" --seconds 3600                          # macOS
 
 `--seconds` counts real time, any time asleep included.
 
 ## Dante specifics
 
-- **Dante Controller does not list Paradiso's stream (Mac).** On a Mac
+- **Dante Controller does not list Anyway Stream's stream (Mac).** On a Mac
   with both Wi-Fi and a wired adapter up, Dante Controller was seen to
   join the announcement group (SAP, 239.255.255.255 port 9875) on Wi-Fi
   only, so it never heard announcements on the wired network. Put Dante

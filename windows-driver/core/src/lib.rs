@@ -1,8 +1,7 @@
-// This Source Code Form is subject to the terms of the Mozilla Public
-// License, v. 2.0. If a copy of the MPL was not distributed with this
-// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Chase Fiore
 
-//! The Windows sound card's Rust core, linked into `ParadisoCard.sys` as a
+//! The Windows sound card's Rust core, linked into `AnywayCard.sys` as a
 //! static library (design note §1.5, §8 items 2, 3 and 6).
 //!
 //! It wraps the layout crate's `CardClock` and `KernelView` (built
@@ -12,7 +11,7 @@
 //! or below: none locks, allocates, makes a system call or panics.
 //!
 //! Panic freedom is checked at link time: the panic handler calls
-//! `paradiso_rust_panic`, which nothing defines. If any panic path survives
+//! `anyway_rust_panic`, which nothing defines. If any panic path survives
 //! optimisation, the driver fails to link (and the Linux CI's `nm` check
 //! of the release staticlib fails). Stack frames stay below one page, so
 //! no stack probe (`__chkstk`) is emitted.
@@ -22,7 +21,7 @@
 use core::mem::size_of;
 use core::ptr;
 
-use paradiso_card_layout::{
+use anyway_card_layout::{
     CardClock, CardTime, Init, InitError, KernelView, KERNEL_VIEW_BYTES, REGION_BYTES,
 };
 
@@ -50,9 +49,9 @@ const CHUNK: usize = 512;
 fn panic(_: &core::panic::PanicInfo) -> ! {
     extern "C" {
         // Deliberately defined nowhere: see the crate notes.
-        fn paradiso_rust_panic() -> !;
+        fn anyway_rust_panic() -> !;
     }
-    unsafe { paradiso_rust_panic() }
+    unsafe { anyway_rust_panic() }
 }
 
 /// Starts a clock at frame 0 at `now`, running at 48 kHz on a host clock of

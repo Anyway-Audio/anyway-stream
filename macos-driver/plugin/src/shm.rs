@@ -1,11 +1,10 @@
-// This Source Code Form is subject to the terms of the Mozilla Public
-// License, v. 2.0. If a copy of the MPL was not distributed with this
-// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Chase Fiore
 
 //! The named shared memory that holds the card's region.
 //!
 //! Not for the audio thread: everything here makes system calls.
-use paradiso_card_layout::REGION_BYTES;
+use anyway_card_layout::REGION_BYTES;
 use std::ffi::CString;
 
 // The reuse check compares sizes, and macOS reports a shared memory object's

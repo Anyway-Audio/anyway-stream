@@ -1,19 +1,18 @@
-// This Source Code Form is subject to the terms of the Mozilla Public
-// License, v. 2.0. If a copy of the MPL was not distributed with this
-// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Chase Fiore
 
-//! Bench client for the installed Paradiso card: plays and records through
+//! Bench client for the installed Anyway Card: plays and records through
 //! Core Audio the way any program would, and checks what comes back.
 //!
-//!     cargo run --release -p paradiso-card --example bench -- <mode> [options]
+//!     cargo run --release -p anyway-card --example bench -- <mode> [options]
 //!
 //! Modes:
 //!   play    output only: a pseudo-random signal at -80 dBFS. Reports the
 //!           card's rate by Core Audio's timestamps and the gaps between
 //!           callbacks.
-//!   loop    plays the signal and records. With paradiso-card loop running,
+//!   loop    plays the signal and records. With anyway-card loop running,
 //!           checks that every recorded frame is a frame played, bit for
-//!           bit, and reports the round-trip delay. With `paradiso card`
+//!           bit, and reports the round-trip delay. With `anyway card`
 //!           looping streams, use --steps24 and --play/--expect.
 //!   record  input only: the peak of each channel recorded.
 //!   who     opens nothing: says whether the card is the default input or
@@ -33,12 +32,12 @@
 //!                  --play ranges on the same inputs; with neither flag,
 //!                  every output on the input of its number
 //!
-//! Opens only the device whose UID is the Paradiso card's, and changes no
+//! Opens only the device whose UID is the Anyway Card's, and changes no
 //! default device. Every sample it plays is within -80 dBFS (1e-4).
 #![allow(clippy::missing_safety_doc)]
 
-use paradiso_card::control::DEVICE_UID;
-use paradiso_card::Card;
+use anyway_card::control::DEVICE_UID;
+use anyway_card::Card;
 use std::cell::UnsafeCell;
 use std::ffi::{c_char, c_void, CString};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::*};
@@ -162,7 +161,7 @@ struct Counts {
 struct Checker {
     signal: Signal,
     /// None: every output channel the card has comes back on the input of
-    /// the same number (the default, for paradiso-card loop).
+    /// the same number (the default, for anyway-card loop).
     routes: Option<([Route; MAX_ROUTES], usize)>,
     delays: [Option<u64>; MAX_ROUTES],
     pending: [Option<Pending>; MAX_ROUTES],
@@ -623,8 +622,8 @@ unsafe fn get_string(obj: u32, sel: u32) -> String {
         .into_owned()
 }
 
-/// The Paradiso card's device id, found by its UID and nothing else.
-unsafe fn paradiso_device() -> Option<u32> {
+/// The Anyway Card's device id, found by its UID and nothing else.
+unsafe fn anyway_device() -> Option<u32> {
     let c = CString::new(DEVICE_UID).unwrap();
     let uid = CFStringCreateWithCString(std::ptr::null(), c.as_ptr(), 0x0800_0100);
     let a = Addr {
@@ -1048,7 +1047,7 @@ fn main() {
 
 unsafe fn run(args: Args) {
     let tps = ticks_per_second();
-    let Some(dev) = paradiso_device() else {
+    let Some(dev) = anyway_device() else {
         eprintln!("Core Audio lists no device with UID {DEVICE_UID}: not opening anything.");
         std::process::exit(1);
     };
@@ -1495,7 +1494,7 @@ unsafe fn who(dev: u32) {
         println!(
             "{what}: {}",
             match d {
-                Ok(d) if d == dev => "the Paradiso card".to_string(),
+                Ok(d) if d == dev => "the Anyway Card".to_string(),
                 Ok(_) => "another device".to_string(),
                 Err(st) => format!("unknown ({})", four(st as u32)),
             }
