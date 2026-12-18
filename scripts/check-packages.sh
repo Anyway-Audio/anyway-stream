@@ -4,6 +4,8 @@
 
 # Fails unless the file list of every crate `cargo publish` would upload
 # (`cargo package --list`, both workspaces) holds LICENSE and a README.
+# legacy/ is left out: its shims pin the new crates exactly, so no required
+# job may package them (CI checks them in a job that is not required).
 
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
@@ -21,6 +23,6 @@ while IFS= read -r -d '' manifest; do
       bad=1
     fi
   done
-done < <(git ls-files -z -- 'Cargo.toml' '*/Cargo.toml')
+done < <(git ls-files -z -- 'Cargo.toml' '*/Cargo.toml' ':!legacy/')
 if [ "$bad" = 1 ]; then exit 1; fi
 echo "check-packages: all $count packaged crates hold LICENSE and README.md"

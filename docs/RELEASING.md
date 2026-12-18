@@ -117,22 +117,23 @@ is yanked. The token is never pasted into a log or chat.
    pins: `git grep -n 'version = "=' -- 'legacy/*/Cargo.toml'`.
 2. `legacy/sync-paradiso-cli.sh --check` and `cargo test --locked
    --manifest-path legacy/Cargo.toml` pass.
-3. From the repository root, in this order (a shim needs the new crate
-   it points to, not the other shims; the order only keeps the lists
-   alike). Each `cargo publish` verifies the build against crates.io, so
-   run `--dry-run` first:
+3. In this order (a shim needs the new crate it points to, not the other
+   shims; the order only keeps the lists alike). One block, which stops at
+   the first failed command (`set -e`): every dry run first, then the
+   publishes, so nothing is published after a failed dry run:
 
        cd legacy
-       for c in paradiso-dns paradiso-proto paradiso paradiso-audio \
-                paradiso-card-bridge paradiso-cli; do
-         cargo publish --dry-run -p "$c" || break
-       done
-       cargo publish -p paradiso-dns
-       cargo publish -p paradiso-proto
-       cargo publish -p paradiso
-       cargo publish -p paradiso-audio
-       cargo publish -p paradiso-card-bridge
-       cargo publish -p paradiso-cli
+       (
+         set -e
+         for c in paradiso-dns paradiso-proto paradiso paradiso-audio \
+                  paradiso-card-bridge paradiso-cli; do
+           cargo publish --dry-run -p "$c"
+         done
+         for c in paradiso-dns paradiso-proto paradiso paradiso-audio \
+                  paradiso-card-bridge paradiso-cli; do
+           cargo publish -p "$c"
+         done
+       )
 
    `paradiso-cli` last: `cargo install paradiso-cli` pulls the others'
    new crates, so its `--dry-run` passes only once `anyway-cli`'s
@@ -143,13 +144,18 @@ is yanked. The token is never pasted into a log or chat.
    `anyway-card-layout` is published first):
 
        cd legacy
-       cargo publish -p paradiso-card-layout
-       cargo publish -p paradiso-card
+       (
+         set -e
+         cargo publish --dry-run -p paradiso-card-layout
+         cargo publish --dry-run -p paradiso-card
+         cargo publish -p paradiso-card-layout
+         cargo publish -p paradiso-card
+       )
 
 5. Tag the commit `legacy-v0.1.0-beta.3` (signed, as in "Tags") and check
    from a clean account: `cargo install paradiso-cli` builds and prints
    the notice; a scratch project that depends on `paradiso-dns` builds.
-6. Then delete `legacy/` and the two "legacy shims" steps of the Windows
+6. Then delete `legacy/` and the "legacy shims" steps of the `fuzz`
    job in `ci.yml` in one pull request: the new crates move on from the
    pinned versions and the exact pins would no longer match the tree.
 

@@ -11,7 +11,8 @@
 # cannot be depended on, so `cargo install paradiso-cli` can only keep
 # working if the shim holds the code. A file outside a crate's directory
 # is not in its package, so the copy is real files, kept in step by this
-# script. Run it again after any change to tools/anyway-cli, until the
+# script (the manifest is edited by hand; `--check` also compares its
+# dependency, feature and target tables). Run it again after any change to tools/anyway-cli, until the
 # shims are published; then delete legacy/ (see legacy/README.md).
 
 set -euo pipefail
@@ -30,7 +31,7 @@ for f in "$src"/src/*.rs; do
   if [ "$b" = main.rs ]; then
     # The first line of `fn main()`, before the arguments are parsed, so
     # that --help and --version say it too.
-    awk -v n="$notice" '{print} /^fn main\(\) \{$/ && !done {print n; done=1} END {if (!done) exit 3}' "$f" >"$out/src/$b"
+    awk -v n="$notice" '{print} /^fn main\(\) \{\r?$/ && !done {print n; done=1} END {if (!done) exit 3}' "$f" >"$out/src/$b"
   else
     cp "$f" "$out/src/$b"
   fi
@@ -38,6 +39,17 @@ done
 if [ "$mode" = "--check" ]; then
   ok=0
   diff -r -x Cargo.toml -x README.md -x target "$out" "$dst" >/dev/null || ok=1
+  # The manifest too: the tables that say what is built (dependencies,
+  # features, target tables), not the package, bin and readme keys.
+  python3 -I - "$src/Cargo.toml" "$dst/Cargo.toml" <<'PY' || ok=1
+import sys, tomllib
+keep = ("dependencies", "dev-dependencies", "build-dependencies", "features", "target")
+a, b = (tomllib.load(open(p, "rb")) for p in sys.argv[1:3])
+bad = [k for k in keep if a.get(k) != b.get(k)]
+if bad:
+    print("sync-paradiso-cli: Cargo.toml differs in: " + ", ".join(bad))
+    sys.exit(1)
+PY
   rm -rf "$out"
   if [ "$ok" = 1 ]; then
     echo "sync-paradiso-cli: $dst is not a copy of $src; run legacy/sync-paradiso-cli.sh"
