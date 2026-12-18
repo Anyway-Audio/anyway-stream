@@ -22,27 +22,31 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
         with:
           toolchain: stable
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Mutant, the bridge reading feeds at the card's lead alone
+      - name: Mutants, the bridge reading feeds too soon
         run: |
-          python3 - <<'EOF'
-          p = 'crates/anyway-card-bridge/src/rt.rs'
-          old = """    input_lead
-                  .saturating_add(format.packet_frames())
-                  .saturating_add(format.rate().div_ceil(500))
-          }"""
-          new = """    let _ = format;
-              input_lead
-          }"""
-          s = open(p).read()
-          assert s.count(old) == 1
-          open(p, 'w').write(s.replace(old, new))
+          cat > mutate.py <<'EOF'
+          import sys
+          which = sys.argv[1]
+          def sub(p, old, new):
+              s = open(p).read()
+              assert s.count(old) == 1, (p, old)
+              open(p, 'w').write(s.replace(old, new))
+          # Read at the card's least delay alone, not the feed's own delay.
+          sub('crates/anyway-card-bridge/src/line.rs',
+              ".wrapping_sub(feed.delay_frames.max(feed_least_delay(",
+              ".wrapping_sub(feed.delay_frames.min(0).max(feed_least_delay(")
+          if which == 'lead-only':
+              tail = ".saturating_add(format.packet_frames())\n        .saturating_add(format.rate().div_ceil(500))"
+          else:
+              tail = ".saturating_add(format.rate().div_ceil(500))"
+          sub('crates/anyway-card-bridge/src/rt.rs', tail, "")
           EOF
-          git diff --stat
           run() {
             pass=0; fail=0
             for i in 1 2 3; do
@@ -51,13 +55,19 @@ jobs:
               else
                 fail=$((fail+1)); echo "--- run $i failed"; grep -E "panicked|Hz:" out.txt | head -8
               fi
+              grep -h "^silent frames" out.txt | head -4 || true
             done
-            echo "NATIVE_RATES lead-only $1 pass=$pass fail=$fail"
+            echo "NATIVE_RATES $1 pass=$pass fail=$fail"
           }
-          run these-tests
-          git checkout cdb8c65f2d182e1e7948ad6c0bfbc3c3721b1777 -- crates/anyway-card-bridge/tests/native_rates.rs
-          run main-tests
-          git checkout HEAD -- crates/anyway-card-bridge/tests/native_rates.rs crates/anyway-card-bridge/src/rt.rs
+          for m in no-2-ms lead-only; do
+            python3 mutate.py $m
+            git diff --stat
+            run "$m these-tests"
+            git checkout cdb8c65f2d182e1e7948ad6c0bfbc3c3721b1777 -- crates/anyway-card-bridge/tests/native_rates.rs
+            run "$m main-tests"
+            git checkout HEAD -- crates/anyway-card-bridge
+          done
+          rm mutate.py
           git status --short
       - name: Clippy
         run: |
