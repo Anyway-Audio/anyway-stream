@@ -15,5 +15,5 @@ name = "anyway-card"
 path = "src/main.rs"
 
 [dependencies]
-anyway-card = { path = "../card", version = "=0.1.0-alpha.5" }
+anyway-card = { path = "../card", version = "=0.1.0-alpha.6" }
 libc = "0.2"
