@@ -10,7 +10,20 @@ and Anyway Card (the sound cards) on 2026-12-17. Entries below this note
 that name `paradiso`, `paradiso-proto` and the other old names were written
 under them and stay as written.
 
-## Unreleased
+## Anyway Stream 0.1.0-beta.4 and the crates released with it (2026-12-19)
+
+### Versions of this release
+
+| Crate | Previous | This release |
+|---|---|---|
+| `anyway-stream` | 0.1.0-beta.3 | 0.1.0-beta.4 |
+| `anyway-stream-audio` | 0.1.0-beta.3 | 0.1.0-beta.4 |
+| `anyway-stream-proto` | 0.1.0-beta.3 | 0.1.0-beta.4 (additions-only line kept; the change is `Debug` output, below) |
+| `anyway-card-bridge` | 0.1.0-beta.3 | 0.1.0-beta.4 |
+| `anyway-cli` | 0.1.0-beta.3 | 0.1.0-beta.4 |
+| `anyway-dns` | 0.1.0-beta.2 | unchanged (one condition rewritten for a newer clippy, same behaviour) |
+| `anyway-card-layout` | 0.1.0-alpha.5 | unchanged |
+| `anyway-card` | 0.1.0-alpha.6 | unchanged |
 
 ### Added: `anyway doctor` (`anyway-cli`)
 
@@ -37,8 +50,8 @@ depends on `libc` and `socket2` on Unix (both already in the tree).
 ### Added (release tooling; no crate changes)
 
 These change no published crate. They were merged after the 0.1.0-beta.4
-crates were prepared, and their first run is the `v0.1.0-beta.4` tag,
-pushed after them: that release page is the first with binaries.
+release commit (#99) and before the publish, and their first run is the
+`v0.1.0-beta.4` tag: that release page is the first with binaries.
 
 - Prebuilt `anyway` commands: a release workflow
   (`.github/workflows/release.yml`) run by a pushed `v<version>` tag builds
@@ -54,21 +67,6 @@ pushed after them: that release page is the first with binaries.
   prefix. It never runs `sudo`; on Linux it prints the `setcap` line the
   command needs. README "Install" and docs/RELEASING.md "Binaries" describe
   both.
-
-## Anyway Stream 0.1.0-beta.4 and the crates released with it (2026-12-18)
-
-### Versions of this release
-
-| Crate | Previous | This release |
-|---|---|---|
-| `anyway-stream` | 0.1.0-beta.3 | 0.1.0-beta.4 |
-| `anyway-stream-audio` | 0.1.0-beta.3 | 0.1.0-beta.4 |
-| `anyway-stream-proto` | 0.1.0-beta.3 | 0.1.0-beta.4 (additions-only line kept; the change is `Debug` output, below) |
-| `anyway-card-bridge` | 0.1.0-beta.3 | 0.1.0-beta.4 |
-| `anyway-cli` | 0.1.0-beta.3 | 0.1.0-beta.4 |
-| `anyway-dns` | 0.1.0-beta.2 | unchanged (one condition rewritten for a newer clippy, same behaviour) |
-| `anyway-card-layout` | 0.1.0-alpha.5 | unchanged |
-| `anyway-card` | 0.1.0-alpha.6 | unchanged |
 
 ### Added: PTP, this machine's steadiness
 
