@@ -370,6 +370,18 @@ the Mac plug-in pin 0.2.0-alpha.1; `anyway-card-bridge`, `anyway-cli` and
   to `playout::MAX_BLOCK_FRAMES` (8,192, new), `Playout::with_max_block`
   (new) any other; capture uses its packet size.
 
+### Fixed: a card bridge's stall cost a whole input lead of silence
+
+- `anyway-card-bridge` (every card: the Mac's, the Windows card, PipeWire's):
+  when the card's thread came late enough that the card had read inputs
+  it had not written yet (a stall longer than the input lead), it began
+  writing again a whole lead ahead of the card, so the frames between the
+  card's frame and that lead, which the card had not read yet, were never
+  written either: each stall cost the deficit plus a lead of silence (240
+  frames on the Windows card, 144 on the Mac's). It now begins again a
+  packet past the card's frame: the card reads the deficit and at most a
+  packet unwritten. The stalls themselves are not changed.
+
 ### Fixed: a card bridge's late receives went uncounted
 
 - The card bridge reads each received stream's buffer itself, and never

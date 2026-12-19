@@ -353,8 +353,8 @@ pub(crate) struct Shared {
     pub(crate) lead_min: AtomicI64,
     /// Passes that found the card's inputs already read past what was
     /// written (a stall of this thread, or the card's frame running ahead
-    /// of its line), since the start: each begins again a lead ahead, and
-    /// is not in `lead_min`.
+    /// of its line), since the start: each begins again a packet past the
+    /// card's frame, and is not in `lead_min`.
     pub(crate) input_behind: AtomicU64,
     /// The largest of those deficits (the card's frame less the next frame
     /// to write), in frames, since the start.
@@ -1010,16 +1010,20 @@ impl<C: CardIo, S> Engine<C, S> {
         let mut from = self.next_in.unwrap_or(to);
         if from <= present || to.saturating_sub(from) > self.skip_gap() {
             // Fell behind the card (a stall, or settling): what is past
-            // cannot be delivered; begin again a lead ahead. Counted, with
-            // the deficit, when the pass before wrote too: the least lead
-            // below cannot see these passes.
+            // cannot be delivered. Begin again a packet past the present
+            // frame, not a lead ahead: the card has not read the frames
+            // after it yet, so what it reads unwritten is the deficit and
+            // at most that packet, not the deficit and a whole lead.
+            // Counted, with the deficit, when the pass before wrote too:
+            // the least lead below cannot see these passes.
             if self.wrote_inputs && from <= present {
                 self.shared.input_behind.fetch_add(1, Ordering::Relaxed);
                 self.shared
                     .input_deficit_most
                     .fetch_max(present - from, Ordering::Relaxed);
             }
-            from = from.max(to);
+            let restart = (present + self.format.packet_frames() as u64).min(to);
+            from = from.max(restart);
         } else {
             // How far ahead of the card the input still was when this pass
             // came: the margin the last pass left.
@@ -2598,6 +2602,47 @@ mod tests {
         assert_eq!(bench.shared.input_behind.load(Ordering::Relaxed), 1);
         assert_eq!(bench.shared.pass_gap_ns.load(Ordering::Relaxed), MS);
         assert!(bench.shared.lead_min.load(Ordering::Relaxed) > 0);
+    }
+
+    #[test]
+    fn a_stall_leaves_unwritten_only_its_deficit_and_a_packet_not_a_lead() {
+        let packet = CardFormat::DEFAULT.packet_frames() as u64;
+        // The Mac card's lead, and the Windows card's host lead.
+        for lead in [MAC_LEAD, 240] {
+            let card = FakeCard::with_delays(6, 4, lead, MAC_LAG);
+            let capacity = Capacity { feeds: 0, sends: 0 };
+            let mut bench: Bench = Bench::on(card, Clock::Fixed(model(0.0)), capacity);
+            bench.settle(None);
+            for stall_ms in [6, 10, 20] {
+                bench.run(100, None);
+                let end = assert_forward(&bench.engine.card.take_writes(), 6, None);
+                bench.shared.input_deficit_most.store(0, Ordering::Relaxed);
+                // The pass comes stall_ms + 1 ms after the last.
+                bench.now += stall_ms * MS;
+                bench.run(1, None);
+                let deficit = bench.shared.input_deficit_most.load(Ordering::Relaxed);
+                assert!(deficit > 0, "lead {lead}, stall {stall_ms} ms: not behind");
+                // The first frame written from then on (a restart a lead
+                // ahead writes nothing in that pass, only in the next).
+                bench.run(1, None);
+                let writes = bench.engine.card.take_writes();
+                let first = writes.first().expect("written after it").0;
+                // What the card read unwritten: the deficit and at most a
+                // packet more, not the deficit and a whole lead.
+                let unwritten = first - end;
+                assert!(
+                    (deficit..=deficit + packet).contains(&unwritten),
+                    "lead {lead}, stall {stall_ms} ms: {unwritten} unwritten, deficit {deficit}"
+                );
+                // Then written forward, up to the lead again.
+                let next = assert_forward(&writes, 6, Some(first));
+                bench.shared.lead_min.store(i64::MAX, Ordering::Relaxed);
+                bench.run(5, None);
+                assert_forward(&bench.engine.card.take_writes(), 6, Some(next));
+                let ahead = bench.shared.lead_min.load(Ordering::Relaxed);
+                assert!(ahead > packet as i64, "lead {lead}: {ahead} ahead after it");
+            }
+        }
     }
 
     #[test]
@@ -4484,9 +4529,11 @@ mod tests {
         assert_eq!(gaps[gaps.len() - 1], 3 * MS, "{gaps:?}");
         assert!(gaps[..gaps.len() - 1].iter().all(|&g| g == MS));
         // 3 ms is the card's whole input lead (144 frames): the pass finds
-        // the card at the frame it had written to, and begins again a lead
-        // ahead, so those 144 frames are never written.
-        assert!(p.bench.rows().is_empty());
+        // the card at the frame it had written to, and begins again a
+        // packet past it, so that packet (48 frames) is never written; the
+        // rest of the lead is, in this pass.
+        let rows = p.bench.rows();
+        assert_eq!(rows[0].0, end + 48);
         assert_eq!(p.bench.engine.next_in, Some(end + 144));
         p.passes(5);
         assert_eq!(p.bench.rows()[0].0, end + 144);

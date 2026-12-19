@@ -1345,7 +1345,9 @@ before it is handed over: its first packet (silent) and first announcement
 are sent there, so its next packet is due within a packet, by the time the
 running sends' is, and the loop never waits for it. Tests with a fake card
 and sends timed as the library times them show the 3 ms pass and the
-144-frame hole for a send handed over unprimed, and none (every tick 1 ms
+144-frame hole for a send handed over unprimed (48 frames since a pass
+that finds itself behind begins again a packet past the card's frame, not
+a lead ahead, 2026-12-18), and none (every tick 1 ms
 apart, every frame written once) for a primed send added, a send removed,
 and the first send taking the pace from the loop's own millisecond.
 
