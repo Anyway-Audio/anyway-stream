@@ -500,9 +500,27 @@ pub(crate) fn hardware_address(address: Ipv4Addr) -> Option<[u8; 6]> {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+/// On Windows from the adapter's `PhysicalAddress`
+/// ([`crate::windows::link::hardware_address`]); until 0.1.0-beta.5 it
+/// was not read there, and every clock there took an identity made up
+/// for its run.
+#[cfg(windows)]
+pub(crate) fn hardware_address(address: Ipv4Addr) -> Option<[u8; 6]> {
+    crate::windows::link::hardware_address(address)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub(crate) fn hardware_address(_address: Ipv4Addr) -> Option<[u8; 6]> {
     None
+}
+
+/// A hardware address from the bytes a system gives, when it is one a
+/// clock identity may be made from: six bytes, not all zero, and not the
+/// placeholder macOS shows (`02:00:00:00:00:00`).
+#[cfg(any(windows, test))]
+pub(crate) fn usable_hardware_address(bytes: &[u8]) -> Option<[u8; 6]> {
+    let mac: [u8; 6] = bytes.try_into().ok()?;
+    (mac != [0; 6] && mac != [2, 0, 0, 0, 0, 0]).then_some(mac)
 }
 
 /// What kind of link an interface is on. AES67 over Wi-Fi stalls for
@@ -3035,6 +3053,53 @@ mod tests {
             .parse()
             .expect("ANYWAY_STREAM_WIFI_ADDRESS is an IPv4 address");
         assert_eq!(link_kind(address), LinkKind::Wireless);
+    }
+
+    #[test]
+    fn the_loopback_has_no_hardware_address() {
+        // On every system the loopback interface has none (or all zero),
+        // which a clock identity must never be made from.
+        assert_eq!(hardware_address(Ipv4Addr::LOCALHOST), None);
+    }
+
+    #[test]
+    fn a_hardware_address_is_six_bytes_that_are_not_nothing() {
+        assert_eq!(
+            usable_hardware_address(&[0x00, 0x1b, 0x21, 1, 2, 3]),
+            Some([0x00, 0x1b, 0x21, 1, 2, 3])
+        );
+        // Windows gives 8 bytes for some adapters (tunnels, InfiniBand),
+        // none for others (loopback): neither is a card's address.
+        assert_eq!(usable_hardware_address(&[0; 8]), None);
+        assert_eq!(usable_hardware_address(&[]), None);
+        assert_eq!(usable_hardware_address(&[0x00, 0x1b, 0x21, 1, 2]), None);
+        assert_eq!(usable_hardware_address(&[0; 6]), None);
+        assert_eq!(usable_hardware_address(&[2, 0, 0, 0, 0, 0]), None);
+    }
+
+    /// Prints, for each interface with an IPv4 address, the lasting clock
+    /// identity a serving clock would take from it. Reads only: no lock
+    /// file made, no PTP port opened, nothing sent.
+    ///
+    /// `cargo test -p anyway-stream --lib derived_clock_identity_of_every_interface -- --ignored --nocapture`
+    #[test]
+    #[ignore = "prints this machine's interfaces; run by hand"]
+    fn derived_clock_identity_of_every_interface() {
+        let all = if_addrs::get_if_addrs().expect("the interfaces are listed");
+        for interface in all {
+            if let std::net::IpAddr::V4(address) = interface.ip() {
+                let identity = clock_card_address(address)
+                    .map(anyway_stream_proto::ptp::ClockIdentity::from_mac);
+                println!(
+                    "{:<24} {:<15} {:?} identity {}",
+                    interface.name,
+                    address,
+                    link_kind(address),
+                    identity.map_or("none (made up for the run)".to_string(), |id| id
+                        .to_string())
+                );
+            }
+        }
     }
 
     /// Not a check: prints what [`link_kind`] says of every interface, to
