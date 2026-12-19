@@ -17,6 +17,12 @@
 //! * [`rtsp`]: fetching a session description over RTSP (RFC 2326)
 
 #![deny(missing_docs)]
+#![cfg_attr(not(test), no_std)]
+
+#[macro_use]
+extern crate alloc;
+#[cfg(test)]
+extern crate std;
 
 /// The module moved to the crate `anyway-dns`; it is the same module,
 /// so its types are the same types.
@@ -30,3 +36,74 @@ pub mod rtsp;
 pub mod sap;
 pub mod sdp;
 pub use anyway_dns::text;
+
+/// `f32::round` and `f64::round` (halves away from zero) for `no_std`,
+/// where `core` has no float rounding before Rust 1.90. A float at or
+/// above 2^23 (2^52 for `f64`) is already whole, so it is returned as it
+/// is (as is NaN); below that the truncation to `i64` is exact. The result
+/// equals `round`'s (a test compares them).
+pub(crate) fn round_f32(x: f32) -> f32 {
+    if x.abs() >= 8_388_608.0 || x.is_nan() {
+        return x;
+    }
+    let t = x as i64 as f32;
+    let d = x - t;
+    if d >= 0.5 {
+        t + 1.0
+    } else if d <= -0.5 {
+        t - 1.0
+    } else {
+        t
+    }
+}
+
+/// See [`round_f32`].
+pub(crate) fn round_f64(x: f64) -> f64 {
+    if x.abs() >= 4_503_599_627_370_496.0 || x.is_nan() {
+        return x;
+    }
+    let t = x as i64 as f64;
+    let d = x - t;
+    if d >= 0.5 {
+        t + 1.0
+    } else if d <= -0.5 {
+        t - 1.0
+    } else {
+        t
+    }
+}
+
+#[cfg(test)]
+mod round_tests {
+    use super::{round_f32, round_f64};
+
+    #[test]
+    fn matches_std_round() {
+        let mut vals = std::vec![
+            0.0f64,
+            -0.0,
+            0.5,
+            -0.5,
+            1.5,
+            -1.5,
+            2.5,
+            0.49999999999999994,
+            8_388_607.5,
+            4_503_599_627_370_497.0,
+            1e30,
+            -1e30
+        ];
+        let mut s = 0x2545F4914F6CDD1Du64;
+        for _ in 0..100_000 {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            vals.push((s >> 11) as f64 / (1u64 << 53) as f64 * 2_000_000.0 - 1_000_000.0);
+            vals.push(((s >> 40) as i64 - (1 << 23)) as f64 / 2.0);
+        }
+        for v in vals {
+            assert_eq!(round_f64(v), v.round(), "f64 {v}");
+            assert_eq!(round_f32(v as f32), (v as f32).round(), "f32 {v}");
+        }
+    }
+}

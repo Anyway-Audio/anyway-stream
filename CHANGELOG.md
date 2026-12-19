@@ -13,6 +13,17 @@ under them and stay as written.
 
 ## Unreleased
 
+### Changed: anyway-stream-proto builds without the standard library
+
+`anyway-stream-proto` is now `#![no_std]` with `alloc` (as `anyway-dns`
+already is): RTP, PCM and AM824, SDP, SAP, the PTP messages, and the RTSP
+and `fmtp` parsing build for a target with no `std`, such as
+`thumbv7em-none-eabihf`, and CI builds them there. The public API is
+unchanged: the address types and the error trait are `core`'s, the same
+types the standard library re-exports. There is no `std` feature, since
+nothing in the crate needs one. This is groundwork for a microcontroller
+device (F41); nothing else about the crate changes.
+
 ### Fixed: every serving clock has a lasting identity
 
 A clock that serves takes its identity from the network card's hardware
