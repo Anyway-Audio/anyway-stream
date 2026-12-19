@@ -479,7 +479,8 @@ pub struct BridgeState {
     /// Passes of the card's thread that found the card had read its inputs
     /// past what was written (a stall of the thread, or the card's frame
     /// running ahead of its line), since the start. Each begins writing
-    /// again a lead ahead.
+    /// again a packet past the card's frame, so the card reads the deficit
+    /// and at most a packet unwritten.
     pub input_behind: u64,
     /// The largest of those deficits, in frames (the card's frame less the
     /// next frame to write), since the start.
