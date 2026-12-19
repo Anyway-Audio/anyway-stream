@@ -32,9 +32,13 @@ unsafe fn wide(text: *const u16) -> String {
     String::from_utf16_lossy(std::slice::from_raw_parts(text, len))
 }
 
-/// `Absent` when no adapter holds `address`; `Unknown` when the adapters
-/// cannot be listed.
-pub(crate) fn link_kind(address: Ipv4Addr) -> LinkKind {
+/// Lists the IPv4 adapters and calls `read` on the one that holds
+/// `address`: `Ok(None)` when none does, `Err` when the adapters cannot
+/// be listed.
+fn with_adapter<R>(
+    address: Ipv4Addr,
+    read: impl FnOnce(&IP_ADAPTER_ADDRESSES_LH) -> R,
+) -> Result<Option<R>, ()> {
     let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
     // The list is variable-sized; a u64 buffer keeps it aligned. The
     // adapter set can change between calls, so retry a few times.
@@ -58,11 +62,11 @@ pub(crate) fn link_kind(address: Ipv4Addr) -> LinkKind {
             break;
         }
         if result != ERROR_BUFFER_OVERFLOW {
-            return LinkKind::Unknown;
+            return Err(());
         }
     }
     if !listed {
-        return LinkKind::Unknown;
+        return Err(());
     }
     let mut adapter = buffer.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
     // SAFETY: the list was written by the call above into `buffer`, which
@@ -71,24 +75,51 @@ pub(crate) fn link_kind(address: Ipv4Addr) -> LinkKind {
         while !adapter.is_null() {
             let a = &*adapter;
             if holds(a, address) {
-                let mut row: MIB_IF_ROW2 = std::mem::zeroed();
-                row.InterfaceLuid = a.Luid;
-                row.InterfaceIndex = a.Anonymous1.Anonymous.IfIndex;
-                let read = GetIfEntry2(&mut row) == NO_ERROR;
-                let name = wide(a.FriendlyName);
-                let description = wide(a.Description);
-                return windows_adapter_kind(&AdapterFacts {
-                    if_type: a.IfType,
-                    medium: read.then_some(row.PhysicalMediumType as i32),
-                    hardware: read.then_some(row.InterfaceAndOperStatusFlags._bitfield & 1 != 0),
-                    name: &name,
-                    description: &description,
-                });
+                return Ok(Some(read(a)));
             }
             adapter = a.Next;
         }
     }
-    LinkKind::Absent
+    Ok(None)
+}
+
+/// `Absent` when no adapter holds `address`; `Unknown` when the adapters
+/// cannot be listed.
+pub(crate) fn link_kind(address: Ipv4Addr) -> LinkKind {
+    match with_adapter(address, |a| {
+        // SAFETY: `a` is an entry of a list `GetAdaptersAddresses` wrote.
+        unsafe {
+            let mut row: MIB_IF_ROW2 = std::mem::zeroed();
+            row.InterfaceLuid = a.Luid;
+            row.InterfaceIndex = a.Anonymous1.Anonymous.IfIndex;
+            let read = GetIfEntry2(&mut row) == NO_ERROR;
+            let name = wide(a.FriendlyName);
+            let description = wide(a.Description);
+            windows_adapter_kind(&AdapterFacts {
+                if_type: a.IfType,
+                medium: read.then_some(row.PhysicalMediumType as i32),
+                hardware: read.then_some(row.InterfaceAndOperStatusFlags._bitfield & 1 != 0),
+                name: &name,
+                description: &description,
+            })
+        }
+    }) {
+        Ok(Some(kind)) => kind,
+        Ok(None) => LinkKind::Absent,
+        Err(()) => LinkKind::Unknown,
+    }
+}
+
+/// The hardware (MAC) address of the adapter holding `address`
+/// (`PhysicalAddress` of `GetAdaptersAddresses`), when it has a usable
+/// one ([`crate::net::usable_hardware_address`]). Reads only.
+pub(crate) fn hardware_address(address: Ipv4Addr) -> Option<[u8; 6]> {
+    with_adapter(address, |a| {
+        let length = (a.PhysicalAddressLength as usize).min(a.PhysicalAddress.len());
+        crate::net::usable_hardware_address(&a.PhysicalAddress[..length])
+    })
+    .ok()
+    .flatten()
 }
 
 /// Whether `adapter` has `address` among its IPv4 unicast addresses.

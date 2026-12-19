@@ -13,6 +13,22 @@ under them and stay as written.
 
 ## Unreleased
 
+### Fixed: every serving clock has a lasting identity
+
+A clock that serves takes its identity from the network card's hardware
+address in every mode (by quality, when alone, by preference), the same on
+each run, and `--clock-id` still overrides. Before, only a clock serving by
+preference did; the default (by quality) made one up for each run, so a
+pinned grandmaster would have looked like a new clock to Dante and other
+gear at every restart. On Windows the card's address was not read at all
+(every clock there had a made-up identity, even on a wired Intel or Realtek
+card); it is now, from `GetAdaptersAddresses`. Two programs on one machine
+and card never share an identity: the first holds a lock on a small file in
+the temporary directory and takes the card's own identity, the next takes
+the next lasting identity made from the same card (FF-FD, FF-FC, ... in
+place of FF-FE; up to 16). A clock that only follows, and one with no card
+address to use, still takes one made up for its run (the second says so).
+
 ### Added: priority1 changed at run time (clock pinning)
 
 `PtpService::set_priority1` and `OrdinaryClock::set_priority1` change the
