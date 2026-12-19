@@ -1,6 +1,6 @@
 [package]
 name = "anyway-card-layout"
-version = "0.1.0-alpha.5"
+version = "0.2.0-alpha.1"
 edition = "2021"
 license = "AGPL-3.0-or-later"
 description = "Shared-memory layout of the Anyway Card"
@@ -13,4 +13,12 @@ readme = "../../README.md"
 default-target = "aarch64-apple-darwin"
 targets = ["aarch64-apple-darwin", "x86_64-apple-darwin"]
 
+[features]
+default = ["std"]
+# Without it the crate is no_std (the Windows driver's Rust core), which
+# then needs `libm` for the clock's floor and sqrt.
+std = []
+libm = ["dep:libm"]
+
 [dependencies]
+libm = { version = "0.2", optional = true }

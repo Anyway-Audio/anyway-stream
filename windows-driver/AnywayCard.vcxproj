@@ -1,9 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  SPDX-License-Identifier: AGPL-3.0-or-later
-  Copyright (C) 2026 Chase Fiore
+  This Source Code Form is subject to the terms of the Mozilla Public
+  License, v. 2.0. If a copy of the MPL was not distributed with this
+  file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-  Anyway Card for Windows, STAGE 1: builds with the EWDK; not yet loaded.
+  Anyway Card for Windows, STAGE 2: builds with the EWDK; gate 2 in
+  progress, the DPC item open (README.md); not yet released.
 
   The KMDF/ACX driver project, built with the EWDK's msbuild (build.cmd).
   x64 only. Signing is off here: README.md has the test-signing steps.
@@ -56,6 +58,10 @@
 
   <PropertyGroup>
     <TargetName>AnywayCard</TargetName>
+    <!-- The Rust core (core\, anyway-card-kcore), built by build.cmd with
+         cargo before msbuild runs. Override on the msbuild command line to
+         link a core built elsewhere. -->
+    <AnywayKcoreLib Condition="'$(AnywayKcoreLib)' == ''">$(MSBuildThisFileDirectory)core\target\x86_64-pc-windows-msvc\release\anyway_card_kcore.lib</AnywayKcoreLib>
   </PropertyGroup>
 
   <ItemDefinitionGroup>
@@ -66,7 +72,7 @@
       <TreatWarningAsError>true</TreatWarningAsError>
     </ClCompile>
     <Link>
-      <AdditionalDependencies>$(DDK_LIB_PATH)\acx\km\$(ACX_VERSION_MAJOR).$(ACX_VERSION_MINOR)\acxstub.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>$(DDK_LIB_PATH)\acx\km\$(ACX_VERSION_MAJOR).$(ACX_VERSION_MINOR)\acxstub.lib;$(AnywayKcoreLib);%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
 
@@ -74,11 +80,13 @@
     <ClCompile Include="src\driver.c" />
     <ClCompile Include="src\circuit.c" />
     <ClCompile Include="src\stream.c" />
-    <ClCompile Include="src\clock.c" />
-    <ClCompile Include="src\tone.c" />
+    <ClCompile Include="src\card.c" />
+    <ClCompile Include="src\control.c" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="src\anyway.h" />
+    <ClInclude Include="src\layout.h" />
+    <ClInclude Include="src\ioctl.h" />
   </ItemGroup>
   <ItemGroup>
     <Inf Include="AnywayCard.inf" />

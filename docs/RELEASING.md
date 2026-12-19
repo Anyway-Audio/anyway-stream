@@ -82,6 +82,13 @@ crates.io. Since then the numbers are: `anyway-stream`, `anyway-stream-audio`,
 The two Mac crates also differ from the old ones (rename, layout version 2,
 licence), so they take the next alpha numbers, as the project manager ruled.
 
+Next on the card line (unreleased, from the Windows card's stage 2):
+`anyway-card-layout` 0.2.0-alpha.1 (layout version 3, breaking) and
+`anyway-card` 0.1.0-alpha.7, which pins it. `anyway-card-bridge`,
+`anyway-cli` and `anyway-card-tool` pin `anyway-card` =0.1.0-alpha.7, so
+the bridge and the CLI need new numbers of their own before they are
+published again.
+
 Not published (`publish = false`): `anyway-bench`, `anyway-card-plugin`,
 `anyway-card-tool`.
 

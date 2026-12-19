@@ -231,7 +231,7 @@ pub fn silence_words(silence: &Silence) -> String {
             "it would be timed by its own packets ({}) while the card follows PTP; that needs resampling",
             crate::why_words(why)
         ),
-        Silence::MacClock => "the card runs on this Mac's clock (--free-run), which no received stream is timed by".to_string(),
+        Silence::MacClock => format!("the card runs on {LOCAL_CLOCK} (--free-run), which no received stream is timed by"),
         Silence::SecondStreamClock => "another stream's own clock times the card; a second one would need resampling".to_string(),
         Silence::ClockSettling => "its clock is settling; the card will follow it".to_string(),
         Silence::Stopped => "its packets stopped; it is joined again when it returns".to_string(),
@@ -298,12 +298,20 @@ pub fn stopped_words(stopped: &Stopped) -> String {
     }
 }
 
+/// This machine's own clock, in words (`CardClock::Mac` is the local
+/// clock, whatever the system).
+const LOCAL_CLOCK: &str = if cfg!(windows) {
+    "this PC's clock"
+} else {
+    "this Mac's clock"
+};
+
 /// What the card's clock follows, in words.
 fn clock_words(clock: CardClock) -> &'static str {
     match clock {
         CardClock::Waiting => "no clock yet",
         CardClock::Ptp => "PTP",
-        CardClock::Mac => "this Mac's clock",
+        CardClock::Mac => LOCAL_CLOCK,
         CardClock::Stream => "a stream's own clock",
         _ => "another clock",
     }
@@ -402,6 +410,13 @@ pub struct CardLine {
     /// The least the command's input stayed ahead of the card in the last
     /// second, in frames; none when it wrote nothing.
     pub lead_frames: Option<i64>,
+    /// Passes that found the card had read past what was written, since
+    /// it started, and the largest deficit in frames.
+    pub input_behind: u64,
+    pub input_deficit_most: u64,
+    /// The longest time between two passes of the card's thread in the
+    /// last second, in nanoseconds.
+    pub pass_gap_ns: Option<i64>,
     /// Feeds left silent because a read buffer could not hold one frame.
     pub feeds_too_wide: u64,
     /// What the guard on the card's inputs changed since it started.
@@ -486,6 +501,15 @@ pub fn status_line(card: &CardLine, streams: &[StreamLine]) -> String {
             " | card: input frames missing {}, lead {lead}",
             card.input_missing
         ));
+        if card.input_behind > 0 {
+            line.push_str(&format!(
+                ", fell behind {} (most {} frames)",
+                card.input_behind, card.input_deficit_most
+            ));
+        }
+        if let Some(gap) = card.pass_gap_ns {
+            line.push_str(&format!(", pass gap {:.2} ms", gap as f64 / 1e6));
+        }
     }
     if card.feeds_too_wide > 0 {
         line.push_str(&format!(
@@ -698,6 +722,9 @@ impl Streams {
             resyncs: state.resyncs,
             input_missing: state.input_missing,
             lead_frames: state.lead_frames,
+            input_behind: state.input_behind,
+            input_deficit_most: state.input_deficit_most,
+            pass_gap_ns: state.pass_gap_ns,
             feeds_too_wide: state.feeds_too_wide,
             guarded: GuardCounts::new(state.inputs_clamped, state.inputs_non_finite),
             waiting_for_card: state.waiting_for_card,
@@ -803,9 +830,9 @@ pub fn chosen_feed<E: fmt::Display>(
     }
 }
 
-/// What `anyway card` says on a system other than macOS.
-#[cfg(not(target_os = "macos"))]
-pub const NOT_MACOS: &str = "anyway card is for the Anyway Card on macOS. On Linux, \
+/// What `anyway card` says on a system other than macOS and Windows.
+#[cfg(not(any(target_os = "macos", windows)))]
+pub const NOT_MACOS: &str = "anyway card is for the Anyway Card on macOS and Windows. On Linux, \
      use anyway send --card and anyway receive --card (builds with the pipewire feature).";
 
 #[cfg(test)]
@@ -890,6 +917,9 @@ mod tests {
             resyncs: 0,
             input_missing: 0,
             lead_frames: None,
+            input_behind: 0,
+            input_deficit_most: 0,
+            pass_gap_ns: None,
             feeds_too_wide: 0,
             guarded: GuardCounts::default(),
             waiting_for_card: false,
@@ -1102,6 +1132,9 @@ mod tests {
             resyncs: 0,
             input_missing: 12,
             lead_frames: Some(144),
+            input_behind: 0,
+            input_deficit_most: 0,
+            pass_gap_ns: None,
             feeds_too_wide: 0,
             guarded: GuardCounts::default(),
             waiting_for_card: false,
@@ -1137,6 +1170,24 @@ mod tests {
         line.driven = false;
         let text = status_line(&line, &[]);
         assert!(text.contains("not driven"), "{text}");
+    }
+
+    #[test]
+    fn the_status_line_gives_the_passes_behind_and_the_longest_pass_gap() {
+        let mut line = card(ClockLine::FreeRunning);
+        line.pass_gap_ns = Some(1_234_000);
+        assert_eq!(
+            status_line(&line, &[]),
+            "free-running | resyncs 0 | card: input frames missing 12, lead 144 frames, \
+             pass gap 1.23 ms"
+        );
+        line.input_behind = 3;
+        line.input_deficit_most = 409;
+        let text = status_line(&line, &[]);
+        assert!(
+            text.ends_with("lead 144 frames, fell behind 3 (most 409 frames), pass gap 1.23 ms"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -1464,9 +1515,11 @@ mod tests {
         free_running.feeds = vec![(FeedId::for_tests(3), FeedState::Silent(Silence::MacClock))];
         assert_eq!(
             free.status_line(&free_running, None),
-            "free-running | resyncs 0 | card: waiting for the card to come back | \"Atmos \
-             9-16\" in 9-16: silent: the card runs on this Mac's clock (--free-run), which no \
-             received stream is timed by"
+            format!(
+                "free-running | resyncs 0 | card: waiting for the card to come back | \"Atmos \
+                 9-16\" in 9-16: silent: the card runs on {LOCAL_CLOCK} (--free-run), which no \
+                 received stream is timed by"
+            )
         );
         // Each clock state as the status line gave it.
         let line = |clock: ClockState, ptp: Option<&str>| {
@@ -1496,7 +1549,7 @@ mod tests {
             "stream-timed by \"Wi-Fi mix\""
         );
         let settling = ClockState::settling(CardClock::Mac, 3_000_000_000, None);
-        assert_eq!(line(settling, None), "settling on this Mac's clock");
+        assert_eq!(line(settling, None), format!("settling on {LOCAL_CLOCK}"));
         let ptp = ClockState::ptp("gm", 0.0);
         assert_eq!(line(ptp.clone(), Some("PTP locked gm")), "PTP locked gm");
         assert_eq!(line(ptp, None), "settling on PTP");
@@ -1565,10 +1618,20 @@ mod tests {
     }
 
     #[test]
+    fn the_local_clock_is_named_for_the_system() {
+        let words = if cfg!(windows) {
+            "this PC's clock"
+        } else {
+            "this Mac's clock"
+        };
+        assert_eq!(clock_words(CardClock::Mac), words);
+    }
+
+    #[test]
     fn the_unsteady_late_lock_says_its_jitter_and_the_clock_kept() {
         let text = late_lock_too_noisy(15.3e6, CardClock::Mac);
         assert!(text.contains("PTP jitter 15.3 ms"), "{text}");
-        assert!(text.contains("this Mac's clock"), "{text}");
+        assert!(text.contains(LOCAL_CLOCK), "{text}");
     }
 
     /// T9: what a stream at another rate says under keep.

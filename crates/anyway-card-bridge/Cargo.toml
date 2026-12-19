@@ -56,5 +56,20 @@ libc = "0.2"
 # 0.3.50 (as anyway-cli's own dependency on it).
 pipewire = { version = "0.10", optional = true, features = ["v0_3_49"] }
 
+# The Anyway Card for Windows: its region's layout (the Mac card's crate)
+# and the control device (CreateFileW, DeviceIoControl, VirtualAlloc, the
+# performance counter), at the windows-sys version anyway-stream uses.
+[target.'cfg(windows)'.dependencies]
+anyway-card-layout = { path = "../../macos-driver/layout", version = "=0.2.0-alpha.1" }
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Memory",
+    "Win32_System_Performance",
+    "Win32_System_Threading",
+] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
-anyway-card = { path = "../../macos-driver/card", version = "=0.1.0-alpha.6" }
+anyway-card = { path = "../../macos-driver/card", version = "=0.1.0-alpha.7" }

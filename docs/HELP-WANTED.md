@@ -7,6 +7,10 @@ or barely tested, and a report from any of it, working or not, is the
 most useful thing you can send. Use the
 [hardware report form](https://github.com/Anyway-Audio/anyway-stream/issues/new?template=hardware-report.yml).
 
+To install the command and the sound cards (macOS, Linux, and the
+test-signed Windows driver) step by step, and undo it afterwards:
+[testers/INSTALL.md](testers/INSTALL.md).
+
 ## What we would most like reports for
 
 | Hardware or setup | Why | What to run (see below) |
@@ -20,7 +24,7 @@ most useful thing you can send. Use the
 | **Sample rates other than 48 kHz** (44.1, 96 kHz and up) and more than 2 channels from hardware | All hardware streams so far were 48 kHz, 2 channels | 2, 3 |
 | **Linux distributions** other than Fedora 44 and 45, other kernels and PipeWire versions, ARM machines | One distribution and kernel tried | 1, 3, and the PipeWire sound card if built |
 | **macOS** versions other than 27.2.1, **Intel Macs** (never run) | One Mac, Apple silicon | 1, 2, 3 |
-| **Windows machines** | Windows is planned, not yet supported: CI builds and tests it, and its tests pass on one Windows 11 machine on loopback; it has never run on a real network (#25) | 1 and 2, as a first sign of life; expect problems |
+| **Windows machines** | Windows is planned, not yet supported: CI builds and tests it, and its tests pass on one Windows 11 machine on loopback; on a real network it has run only on the maintainer's bench, as the Windows card's host (#25) | 1 and 2, as a first sign of life; expect problems |
 | **Two machines running Anyway Stream**, other systems and switches | The bench tool's standard plan has passed between one Linux laptop and one Mac over a wired link; nowhere else | 4 |
 | **Take-over and hand-back between two Anyway Stream clocks** on a network with no other master | Shown on loopback only, never on a wire | `anyway ptp --seconds 600` on both, stop one after a minute, start it again |
 | **Long runs**: an hour and more each way between two machines, a device's stream for hours on macOS | One 8-hour receive of a device's stream on Linux; nothing longer than ten minutes between two machines | 3 with `--seconds 3600` or more; 4 with the soak plan, as shown under 4 |

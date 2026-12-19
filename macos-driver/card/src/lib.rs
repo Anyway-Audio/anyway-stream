@@ -218,6 +218,12 @@ impl Card {
                     OpenError::Version { found, expected } => {
                         AttachError::Version { found, expected }
                     }
+                    // Layout version 3: another geometry or host clock is
+                    // memory laid out for another card build.
+                    OpenError::Geometry | OpenError::HostClock { .. } => AttachError::Version {
+                        found: 0,
+                        expected: LAYOUT_VERSION,
+                    },
                 });
             }
         };

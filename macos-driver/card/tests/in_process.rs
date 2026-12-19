@@ -137,7 +137,9 @@ fn version_mismatch() {
     );
     let msg = e.to_string();
     assert!(msg.contains("reinstall"), "{msg}");
-    assert!(msg.contains('2') && msg.contains('1'), "{msg}");
+    // The written version and the one this build needs, whatever it is now.
+    assert!(msg.contains(&LAYOUT_VERSION.to_string()), "{msg}");
+    assert!(msg.contains('1'), "{msg}");
 }
 
 #[test]

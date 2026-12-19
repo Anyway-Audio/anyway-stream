@@ -10,7 +10,7 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-anyway-card-layout = { path = "../layout", version = "=0.1.0-alpha.5" }
+anyway-card-layout = { path = "../layout", version = "=0.2.0-alpha.1" }
 libc = "0.2"
 
 [features]

@@ -126,7 +126,7 @@ then, for example, `anyway card --send "Mac Out@1-2"`. More in
 |---|---|---|---|
 | Linux | In beta 1. Run on real hardware on one machine, an x86-64 laptop with a USB network adapter, kernel 7.3, PipeWire 1.6: on Fedora 44 for the checks of 2026-12-12, on Fedora 45 from 2026-12-13 (the 8-hour receive included). CI: the container image `fedora:45` (pinned by digest), on x86-64. A Raspberry Pi 5 (Debian 13, aarch64, kernel 6.18) has received a hardware sender's stream for ten minutes and a Anyway Stream stream for five with nothing lost (receive only so far). | In beta 1, as the library. | The PipeWire card (`send --card`, `receive --card`, build feature `pipewire`): on its own track, first version, tried on that one machine. |
 | macOS | In beta 1. Run on real hardware on one Mac, on macOS 27.2.1 and 27.3, Apple silicon. Intel Macs never run. CI: GitHub's macOS runner. | In beta 1, as the library. | The Core Audio card (`anyway card`, plug-in in `macos-driver/`): on its own track, single-user Macs only for now. |
-| Windows | Planned, not yet supported (#25). The workspace's tests, the loopback PTP and multicast DNS tests included, pass on one real machine (Windows 11 Pro, x86-64, MSVC toolchain, 2026-12-16), on loopback only; CI runs the same. Never run on a real network. | Planned, not yet supported. Sent and received a stream on loopback on that machine (2026-12-16); never run on a real network. | Planned. Stage 1 of the kernel driver (`windows-driver/`) builds with the EWDK and passed its first gate in a test-signed virtual machine (2026-12-17: loaded, 10 min render and capture, 20 install cycles, Driver Verifier on); not signed for release, no link to the engine yet. |
+| Windows | Planned, not yet supported (#25). The workspace's tests, the loopback PTP and multicast DNS tests included, pass on one real machine (Windows 11 Pro, x86-64, MSVC toolchain, 2026-12-16), on loopback only; CI runs the same. | Planned, not yet supported. Sent and received a stream on loopback on that machine (2026-12-16); since then run on a real network on the maintainer's bench as the Windows card's host, sending and receiving (see "Windows"). | Planned. Stage 1 of the kernel driver (`windows-driver/`) builds with the EWDK and passed its first gate in a test-signed virtual machine (2026-12-17: loaded, 10 min render and capture, 20 install cycles, Driver Verifier on); not signed for release, no link to the engine yet. |
 
 Other Linux distributions: the code builds there in principle, but none has
 been tried. Windows is planned and not yet supported. Intel Macs have never
@@ -159,7 +159,9 @@ devices, other makers' AES67 devices, IGMP-snooping or PTP-aware
 switches, boundary clocks, 96 kHz and up, other Linux distributions and
 macOS versions, Intel Macs, Windows machines), a report helps more than
 anything: [docs/HELP-WANTED.md](docs/HELP-WANTED.md) says what to run and
-what to send. Anyway Stream cannot play encrypted (SRTP) streams: one is
+what to send. To install today's builds of the command and the three sound
+cards (macOS, Linux, and the test-signed Windows driver) and report back:
+[docs/testers/INSTALL.md](docs/testers/INSTALL.md). Anyway Stream cannot play encrypted (SRTP) streams: one is
 marked `!` in `discover` and refused by `receive`, not played as noise.
 When something does not work:
 [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md). Bugs and hardware
@@ -1736,8 +1738,11 @@ What exists today:
 
 What does not exist yet:
 
-- The command has not been run on Windows on a real network: no stream
-  has been sent, received or timed there except on loopback. On
+- The command has run on a real network on Windows only on the
+  maintainer's bench, as the host of the Windows card (`anyway card`,
+  not in a published release yet), sending and receiving, and with
+  the input-gap issue below on a physical network interface. Nothing else
+  of the command has been run on a real network there. On
   loopback, Windows may refuse a send to a multicast group that no
   socket of the machine has joined: the send fails with
   `WSAENETUNREACH` (10051), which Anyway Stream reads as a gone interface.
@@ -1748,8 +1753,36 @@ What does not exist yet:
   changes nothing for that sender. That is not proven until a real
   Windows machine sends on a real network. Arrival times are read by
   the program, not stamped by the system.
-- No sound card. An ASIO driver (for programs that use ASIO), then a
-  kernel driver (a card every program sees), are planned and not started.
+- A sound card in alpha: the kernel driver in `windows-driver/`
+  (test-signed, not signed for release) and `anyway card`, which owns it
+  from an elevated prompt. An ASIO driver is planned and not started.
+- Receivers of a stream sent from the Windows card need a link offset of
+  at least 15 ms (`--link-offset-ms 15`, or the same on the receiving
+  device), for now. That figure is worked out from the card's stamp and a
+  receiver's least delay; no receiver on PTP has checked it yet. The card
+  stamps each packet with the time its audio was taken, its output lag
+  plus the engine's margin (288 frames, 6 ms at 48 kHz) before the packet
+  leaves. A receiver that is a sound card adds its own least delay on top
+  (the Windows card's input lead, a packet and 2 ms: 8 ms), so the
+  default of 10 ms has every packet arrive too late for one, and the
+  stream is connected and silent. When the driver's output writes stall
+  (a stall of its copy thread or of the whole machine), the card waits
+  for them, out to 480 frames (10 ms) behind its present frame. The sends
+  that need them leave late, with the audio, by at most the wait less the
+  stamp (192 frames, 4 ms) and the passes that send them: up to about
+  6 ms. 20 ms covers those too, worked out the same way and not yet
+  checked either. If the card's frame itself stops with its writes behind,
+  one packet can wait about 7 ms and a pass before the card is read on
+  with silence.
+- `anyway card --receive` on Windows is known to drop short runs of input
+  frames on a physical network interface, with or without PTP. Each run
+  comes with a stall of the card's thread longer than its input lead
+  (5 ms): the status line shows it as "fell behind" and a "pass gap" over
+  5 ms. The cause of the stalls is still being found. After such a stall
+  the card's thread starts writing again at most one packet (1 ms) past
+  the card's present frame, so a run is the stall's deficit plus at most
+  that packet. That is shown by the bridge's tests with a simulated card;
+  it has not yet been measured on a real one.
 
 ## Measured
 

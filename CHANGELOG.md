@@ -231,6 +231,32 @@ time. Simulated in the library's tests.
 
 - CI: the MSRV and semver jobs are renamed to the new crate names, and the
   semver transition map is dropped. (#92.)
+- **The Windows card stamps its sends 6 ms back, not 12 ms**
+  (`anyway-card-bridge`). The bridge read the card's outputs 480 frames
+  behind its present frame, to cover a late tick of the driver's copy
+  thread, and stamped each packet that and the engine's 2 ms margin back
+  (576 frames). The driver's writes trail by a tick or two while the
+  machine runs as it should; the long trails came from stalls. The least
+  output lag is now 192 frames (`WIN_OUTPUT_LAG`), and a send is stamped
+  288 frames (6 ms at 48 kHz) back. Out to 480 frames
+  (`WIN_OUTPUT_REACH`) the bridge waits for frames the driver has not
+  written yet: a read stops at the driver's output head, and a send whose
+  packet needs the rest leaves late, with the audio, instead of on time
+  with silence, up to about 6 ms late (the wait less the stamp, 192
+  frames, and the passes that send it). A stall past 480 frames still
+  silences a send, as before. A head that stops moving is also waited for
+  no longer than the wait's frames take at the card's rate and a pass
+  (7 ms at 48 kHz), counted from its last move, for a card whose frame
+  stops too: then one packet can leave about 7 ms and a pass late before
+  the read goes on with silence.
+  `CardIo::output_wait` and `CardIo::output_written` (default 0 and None:
+  the Mac's and PipeWire's cards are unchanged) say how far a card may be
+  waited for; `BridgeState` counts the waits (`output_short`,
+  `output_short_most`, `sends_put_off` in packets,
+  `output_waits_given_up`) and `anyway card` says them after a run. The
+  README's link offsets for receivers of the Windows card (15 ms, 20 ms
+  with the late sends) are worked out from the stamp, not yet checked by a
+  receiver on PTP.
 
 ## Anyway Stream 0.1.0-beta.3 and the crates released with it (2026-12-18)
 
@@ -338,13 +364,13 @@ a tester who has not updated the other end.
   bundle `Anyway.driver` (was `Paradiso.driver`), identifier `audio.anyway.card`
   (was `audio.paradiso.card`), factory `AnywayCard_Create`, device "Anyway
   Card" by "Anyway Audio", channels "Anyway Card 1" to "Anyway Card 64", model
-  UID `AnywayCard_Model`, shared memory `/anyway-card` and layout version 2
-  (was `/paradiso-card`, 1). **The device UID `ParadisoCard_UID` is kept** for
+  UID `AnywayCard_Model`, shared memory `/anyway-card` and layout version 3
+  (was `/paradiso-card`, 1; see `anyway-card-layout` below). **The device UID `ParadisoCard_UID` is kept** for
   one release so that default devices, aggregates and per-app choices survive.
   `install.sh` removes an installed `Paradiso.driver` (otherwise Core Audio
   shows two cards) and `uninstall.sh` removes both; a program of the first
   generation looks for `/paradiso-card`, so it reports the card as not
-  installed (installing the matching `anyway` fixes it); layout 2 guards
+  installed (installing the matching `anyway` fixes it); layout 3 guards
   against a mismatched region. The install script's test-seam
   variables are `ANYWAY_CARD_TEST_*`.
 - **Windows Anyway Card** (stage 1, never installed anywhere): hardware ID
@@ -412,6 +438,21 @@ reach and `SincKernel::interpolate`'s slice contract: the caller passes
 from frame `TAPS / 2 - 1`, now 47 (was 31). Code that sizes a buffer or a
 margin by `TAPS` follows by recompiling; code that wrote 64, 32 or 31 for
 it does not. See "Fixed: the 44.1 kHz top octave" below.
+
+**Breaking**, `anyway-card-layout` 0.2.0-alpha.1 (layout version 3,
+shared by the Mac card and the Windows kernel card): `LAYOUT_VERSION` is 3,
+and a region of any other version is refused (version 2, the renamed
+region with the version 1 header, is the one `anyway-card-layout`
+0.1.0-alpha.5 and `anyway-card` 0.1.0-alpha.6 shipped). `OpenError` gains
+`Geometry` and `HostClock`, so an exhaustive `match` needs two more arms.
+New: `Init`, `InitError`, `Timing`, `KernelView` (the Windows driver's
+side), `Region::init_with`, `Region::init_unpublished` and
+`Region::publish` (the header without its mark, then the mark), and the
+host clock, timing and flags fields. Without the default `std` feature the
+crate now needs its new `libm` feature; with `std`, `libm` is no longer a
+dependency. `anyway-card` 0.1.0-alpha.7 (its only change: this pin) and
+the Mac plug-in pin 0.2.0-alpha.1; `anyway-card-bridge`, `anyway-cli` and
+`anyway-card-tool` pin `anyway-card` 0.1.0-alpha.7.
 
 ### Fixed: safety, what reaches a sound card
 
@@ -570,6 +611,24 @@ it does not. See "Fixed: the 44.1 kHz top octave" below.
   the largest block at the pair of rates: `Playout::new` covers blocks up
   to `playout::MAX_BLOCK_FRAMES` (8,192, new), `Playout::with_max_block`
   (new) any other; capture uses its packet size.
+
+### Fixed: a card bridge's stall cost a whole input lead of silence
+
+- `anyway-card-bridge` (every card: the Mac's, the Windows card, PipeWire's):
+  when the card's thread came late enough that the card had read inputs
+  it had not written yet (a stall longer than the input lead), it began
+  writing again a whole lead ahead of the card, so the frames between the
+  card's frame and that lead, which the card had not read yet, were never
+  written either: each stall cost the deficit plus a lead of silence (240
+  frames on the Windows card, 144 on the Mac's, 336 on PipeWire's at
+  48 kHz). It now begins again a packet past the card's frame (at most the
+  lead): what the bridge leaves unwritten is the deficit and that packet.
+  On the Windows and Mac cards, which read their inputs at the frame of
+  each tick, that is what the card reads as silence; a PipeWire cycle that
+  had already been handed its frames reads what was written before it, as
+  before. On the Windows card's bench (2026-12-18, before this change) every
+  input zero run was the deficit plus the lead. The stalls themselves are
+  not changed.
 
 ### Fixed: a card bridge's late receives went uncounted
 
@@ -935,6 +994,15 @@ it does not. See "Fixed: the 44.1 kHz top octave" below.
 
 ### Added
 
+- `anyway-card-bridge`: four public fields on `BridgeState` (it is
+  `#[non_exhaustive]`): `input_behind`, the passes of the card's thread
+  that found the card had read its inputs past what was written, since the
+  start; `input_deficit_most`, the largest of those deficits in frames;
+  `pass_gap_ns`, the longest time between two passes since the state was
+  last taken; `pass_gap_most_ns`, the same since the start. `anyway card`
+  shows them on its status line ("fell behind", "pass gap", the latter
+  every second on every system) and after the run ("Card thread: ...").
+  Additions only.
 - `paradiso`: `RingReader::restarts_settled`, the ring's restart count
   waiting out a write under way, where `restarts` (which never waits)
   gives its last answer again; off real-time threads.
