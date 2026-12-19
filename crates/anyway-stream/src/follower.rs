@@ -841,6 +841,18 @@ impl GrandmasterQuality {
         }
     }
 
+    /// Whether a stream timed by this grandmaster is to be described as
+    /// traceable (`a=ts-refclk:ptp=IEEE1588-2008:traceable`), as SMPTE ST
+    /// 2110-10 clause 8.2 has it: the PTP timescale in use (flagField
+    /// ptpTimescale), timeTraceable set, and clockAccuracy 250 ns or
+    /// better. The accuracy codes are IEEE 1588-2019's (Table 5: 0x17,
+    /// 1 ps, to 0x22, 250 ns); IEEE 1588-2008, which clause 8.2 cites,
+    /// is not held here, and its codes for 25 ns to 250 ns (0x20 to 0x22)
+    /// are read as the same.
+    pub fn signals_traceable(&self) -> bool {
+        self.ptp_timescale && self.time_traceable && (0x17..=0x22).contains(&self.clock_accuracy)
+    }
+
     /// Packed into one word, for a snapshot read without a lock.
     pub(crate) fn to_word(self) -> u64 {
         let flags = u64::from(self.time_traceable)
@@ -7138,6 +7150,58 @@ pub(crate) mod tests {
             assert!(quality.ptp_timescale && !quality.utc_offset_valid);
             assert_eq!((quality.clock_class, quality.utc_offset), (248, -5));
             assert_eq!(GrandmasterQuality::from_word(quality.to_word()), quality);
+        }
+
+        /// SMPTE ST 2110-10 clause 8.2: traceable only with the PTP
+        /// timescale, timeTraceable, and clockAccuracy of 250 ns or better;
+        /// each condition missing alone is enough to name the grandmaster.
+        #[test]
+        fn traceable_needs_the_timescale_the_flag_and_250_ns() {
+            let gnss = GrandmasterQuality {
+                time_traceable: true,
+                frequency_traceable: true,
+                ptp_timescale: true,
+                utc_offset_valid: true,
+                utc_offset: 37,
+                clock_class: 6,
+                clock_accuracy: 0x22,
+                time_source: 0x20,
+            };
+            assert!(gnss.signals_traceable());
+            // Every accuracy code from 1 ps (0x17) to 250 ns (0x22).
+            for accuracy in 0x17..=0x22 {
+                let q = GrandmasterQuality {
+                    clock_accuracy: accuracy,
+                    ..gnss
+                };
+                assert!(q.signals_traceable(), "{accuracy:#x}");
+            }
+            // 1 µs, unknown, and the reserved codes below 0x17.
+            for accuracy in [0x23, 0x2f, 0xfe, 0xff, 0x00, 0x16] {
+                let q = GrandmasterQuality {
+                    clock_accuracy: accuracy,
+                    ..gnss
+                };
+                assert!(!q.signals_traceable(), "{accuracy:#x}");
+            }
+            let no_flag = GrandmasterQuality {
+                time_traceable: false,
+                ..gnss
+            };
+            assert!(!no_flag.signals_traceable());
+            // An arbitrary timescale (ARB) is never traceable time.
+            let arb = GrandmasterQuality {
+                ptp_timescale: false,
+                ..gnss
+            };
+            assert!(!arb.signals_traceable());
+            // frequencyTraceable alone does not count.
+            let frequency_only = GrandmasterQuality {
+                time_traceable: false,
+                frequency_traceable: true,
+                ..gnss
+            };
+            assert!(!frequency_only.signals_traceable());
         }
     }
 }

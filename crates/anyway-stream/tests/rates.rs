@@ -87,10 +87,17 @@ fn stream(origin: Ipv4Addr, destination: Ipv4Addr) -> StreamInfo {
 }
 
 /// Waits until `done`, or 10 s: a deadline, not a sleep, so that a slow
-/// machine only takes longer.
-fn wait_for(mut done: impl FnMut() -> bool) {
+/// machine only takes longer. Whether `done` came: a caller that needs it
+/// asserts it, or (as [`loop_back`]) counts what did not come.
+fn wait_for(mut done: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !done() && Instant::now() < deadline {
+    loop {
+        if done() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
         std::thread::sleep(Duration::from_millis(5));
     }
 }
@@ -1035,6 +1042,153 @@ fn level_c_and_cx_streams_of_up_to_64_and_32_channels_are_exact() {
         };
         loop_back(Ipv4Addr::new(239, 69, 244, group), widest, 0.3);
         group += 1;
+    }
+}
+
+/// SMPTE ST 2110-30 clause 7, Table 3: a receiver of a level supports
+/// every combination of rate, packet time and channel count in its rows.
+/// The rows of all six levels together are 48 kHz at 1 ms (1 to 8
+/// channels), 96 kHz at 1 ms (1 to 4), 48 kHz at 125 µs (1 to 64) and
+/// 96 kHz at 125 µs (1 to 32): each of these 108 combinations is sent
+/// from a [`SendSession`] (so Table 2's sender points are among them) and
+/// received bit for bit, in L24, four at a time. On loopback, timed from
+/// the stream's packets.
+#[test]
+fn every_combination_of_table_3_is_received_exact() {
+    if interface().is_none() {
+        return;
+    }
+    // (rate, packet time, most channels), each row of Table 3 once.
+    let rows = [
+        (48_000, 1000, 8),
+        (96_000, 1000, 4),
+        (48_000, 125, 64),
+        (96_000, 125, 32),
+    ];
+    let modes: Vec<Mode> = rows
+        .iter()
+        .flat_map(|&(rate, packet_us, most)| {
+            (1..=most).map(move |channels| Mode {
+                rate,
+                encoding: Encoding::L24,
+                channels,
+                packet_us,
+            })
+        })
+        .collect();
+    assert_eq!(modes.len(), 8 + 4 + 64 + 32);
+    // Every packet sent is received: none lost. Loopback drops a packet
+    // only when the machine is starved (a socket buffer overrun), not for
+    // anything the stream does, so a combination that lost any is sent
+    // once more, and must lose none then; what the first try lost is
+    // printed.
+    let lost_on_a_try = |group: Ipv4Addr, mode: Mode| {
+        let mut received = 0;
+        let (_, _, sent) = loop_back_checking(group, mode, 0.2, |receiver| {
+            received = receiver.counts().packets;
+        });
+        sent.saturating_sub(received)
+    };
+    for (chunk, modes) in modes.chunks(4).enumerate() {
+        std::thread::scope(|scope| {
+            for (i, &mode) in modes.iter().enumerate() {
+                let group = Ipv4Addr::new(239, 69, 230, (chunk * 4 + i) as u8);
+                scope.spawn(move || {
+                    let lost = lost_on_a_try(group, mode);
+                    if lost > 0 {
+                        println!("measured: {mode:?}: {lost} lost on the first try");
+                        let lost = lost_on_a_try(group, mode);
+                        assert_eq!(lost, 0, "{mode:?}: packets lost on two tries");
+                    }
+                });
+            }
+        });
+    }
+}
+
+/// AES67 clause 7.5 (which ST 2110-30 clause 6.2.1 makes binding): a
+/// receiver holds at least 3 packet times, and should hold 20 or 20 ms,
+/// whichever is less; a sender may vary its timing by up to 17 packet
+/// times. At 125 µs (levels B to CX), packets that arrive up to 19 packet
+/// times out of their order, and a run of 17 held back and sent at once,
+/// are all placed: none lost, none refused, the audio bit for bit.
+#[test]
+fn packets_up_to_20_packet_times_out_of_place_at_125_us_are_all_placed() {
+    let Some(interface) = interface() else { return };
+    let group = Ipv4Addr::new(239, 69, 230, 200);
+    let mut info = stream(interface, group);
+    info.channels = 8;
+    info.frames_per_packet = 6;
+    let receiver =
+        ReceiveSession::start(interface, &info, None, stream_timed()).expect("the receiver starts");
+    let socket = net::open_sender(interface, 1, 0).expect("a sender socket");
+    let channels = 8usize;
+    let packet = |n: u32| {
+        let mut bytes = vec![0u8; 12 + 6 * channels * 3];
+        anyway_stream::proto::rtp::RtpHeader {
+            marker: false,
+            payload_type: 97,
+            sequence: n as u16,
+            timestamp: 60_000 + n * 6,
+            ssrc: 0x2110_0030,
+        }
+        .write(&mut bytes);
+        for (k, sample) in bytes[12..].as_chunks_mut::<3>().0.iter_mut().enumerate() {
+            let (frame, c) = (n * 6 + (k / channels) as u32, k % channels);
+            let value = pattern(Encoding::L24, frame, c);
+            *sample = [(value >> 16) as u8, (value >> 8) as u8, value as u8];
+        }
+        bytes
+    };
+    // The first packet alone, so that the stream starts from it.
+    let send = |n: u32| {
+        socket
+            .send_to(&packet(n), (group, info.port))
+            .expect("sent");
+    };
+    send(0);
+    let reader = receiver.reader();
+    wait_for(|| reader.head().is_some());
+    // Blocks of 20 packets (2.5 ms), each sent last to first: the first
+    // of a block is 19 packet times behind where it belongs.
+    let mut order: Vec<u32> = Vec::new();
+    for block in 0..10u32 {
+        order.extend((1 + block * 20..1 + (block + 1) * 20).rev());
+    }
+    // Then 17 held back and sent at once, a packet time apart before.
+    order.extend(201..201 + 17);
+    for (i, &n) in order.iter().enumerate() {
+        send(n);
+        // Paced at about the packet time, so that the socket buffer is
+        // never what is tested (a few at a time).
+        if i % 4 == 3 && n <= 200 {
+            std::thread::sleep(Duration::from_micros(500));
+        }
+    }
+    let last = 217u32;
+    wait_for(|| receiver.counts().packets > u64::from(last));
+    let counts = receiver.counts();
+    assert_eq!(counts.packets, u64::from(last) + 1, "{counts:?}");
+    assert_eq!(
+        (
+            counts.lost,
+            counts.rejected,
+            counts.too_late,
+            counts.duplicates
+        ),
+        (0, 0, 0, 0),
+        "{counts:?}"
+    );
+    assert!(counts.reordered >= 10 * 19, "{counts:?}");
+    let mut reader = receiver.reader();
+    let frames = (last as usize + 1) * 6;
+    let mut audio = vec![0f32; frames * channels];
+    reader.read(60_000, &mut audio);
+    for (frame, samples) in audio.chunks_exact(channels).enumerate() {
+        for (c, sample) in samples.iter().enumerate() {
+            let want = pattern(Encoding::L24, frame as u32, c) as f32 / scale(Encoding::L24);
+            assert_eq!(*sample, want, "frame {frame} channel {c}");
+        }
     }
 }
 

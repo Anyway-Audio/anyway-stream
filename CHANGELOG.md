@@ -80,6 +80,63 @@ To send 2.0, for older gear that drops 2.1: `--ptp-minor-version 0`, or
   either version joining a network of the other takes the lead), and the
   fields of every message type at each version.
 
+### Added: SMPTE ST 2110-30 descriptions
+
+- **Traceable time is said** (ST 2110-10 clause 8.2). A stream timed by
+  a grandmaster whose Announce says its time is traceable (PTP
+  timescale, timeTraceable, clockAccuracy 250 ns or better) now has a
+  second line, `a=ts-refclk:ptp=IEEE1588-2008:traceable`, after the one
+  naming its grandmaster and domain (kept, as AES67-2018 clause 8.2
+  requires), dropped once that ends: each change is a new version of the
+  description, announced at once. With an AES67 device or a computer as
+  grandmaster nothing changes (they do not say traceable).
+  `send --name-grandmaster` (`SendConfig::name_grandmaster`) leaves the
+  second line out, for receivers that take only one. Tested on loopback
+  with this program's own clock announcing traceable time (a test hook);
+  no real traceable grandmaster has been tried.
+- **Channel order, timestamp mode** (ST 2110-30 clause 6.2.2, ST 2110-10
+  clause 8.7): `send --channel-order 51,ST` declares how the channels
+  group, in an `a=fmtp` line in the `SMPTE2110` convention, and
+  `send --timestamp-mode` says `TSMODE=NEW` and `TSDELAY` (the packet
+  time, and with `--input` the capture delay too; refused with `--card`). Neither is written by default, so the description is as before.
+- **`anyway-stream-proto`** (additions only): the module `fmtp`
+  (`FormatParameters`, `ChannelOrder`, `ChannelGroup`,
+  `ChannelOrderError`, `TimestampMode`, `MAX_GROUPS`, `SMPTE2110`),
+  `StreamInfo::write_sdp_with`, `Duplicates::write_sdp_with`,
+  `StreamInfo::write_sdp_traceable`, `Duplicates::write_sdp_traceable`
+  and `Sdp::format_parameters`. A receiver reading a description without the
+  line gets what ST 2110 says: every channel Undefined, timestamps `NEW`,
+  datagrams up to 1,460 octets. **Changed behaviour:** the 2017 form
+  `a=ts-refclk:ptp=traceable` is now read as traceable time (ST 2110-10
+  clause 8.2, note 2), not as another clock.
+- **`anyway-stream`** (additions): `SendConfig::format_parameters`,
+  `SendConfig::name_grandmaster`, `SendSession::format_parameters`,
+  `SendError::ChannelOrder`, `GrandmasterQuality::signals_traceable`,
+  `capture::delay_frames`.
+- Tests: every combination of rate, packet time and channel count of ST
+  2110-30 Table 3 (108) sent and received bit for bit, none lost, on
+  loopback; the corners of each level PTP-timed under the ST 2059-2
+  follower profile in domain 127 (two processes on loopback); a live
+  two-leg sender's description following a grandmaster's traceable time
+  as it starts and stops (two processes on loopback); packets up to 20
+  packet times out of place at 125 µs all placed (AES67 clause 7.5), by
+  a receiver timed from the stream.
+
+## Anyway Stream 0.1.0-beta.4 and the crates released with it (2026-12-19)
+
+### Versions of this release
+
+| Crate | Previous | This release |
+|---|---|---|
+| `anyway-stream` | 0.1.0-beta.3 | 0.1.0-beta.4 |
+| `anyway-stream-audio` | 0.1.0-beta.3 | 0.1.0-beta.4 |
+| `anyway-stream-proto` | 0.1.0-beta.3 | 0.1.0-beta.4 (additions-only line kept; the change is `Debug` output, below) |
+| `anyway-card-bridge` | 0.1.0-beta.3 | 0.1.0-beta.4 |
+| `anyway-cli` | 0.1.0-beta.3 | 0.1.0-beta.4 |
+| `anyway-dns` | 0.1.0-beta.2 | unchanged (one condition rewritten for a newer clippy, same behaviour) |
+| `anyway-card-layout` | 0.1.0-alpha.5 | unchanged |
+| `anyway-card` | 0.1.0-alpha.6 | unchanged |
+
 ### Added: `anyway doctor` (`anyway-cli`)
 
 A new subcommand that checks this computer and its network for the usual
@@ -105,8 +162,8 @@ depends on `libc` and `socket2` on Unix (both already in the tree).
 ### Added (release tooling; no crate changes)
 
 These change no published crate. They were merged after the 0.1.0-beta.4
-crates were prepared, and their first run is the `v0.1.0-beta.4` tag,
-pushed after them: that release page is the first with binaries.
+release commit (#99) and before the publish, and their first run is the
+`v0.1.0-beta.4` tag: that release page is the first with binaries.
 
 - Prebuilt `anyway` commands: a release workflow
   (`.github/workflows/release.yml`) run by a pushed `v<version>` tag builds
@@ -122,21 +179,6 @@ pushed after them: that release page is the first with binaries.
   prefix. It never runs `sudo`; on Linux it prints the `setcap` line the
   command needs. README "Install" and docs/RELEASING.md "Binaries" describe
   both.
-
-## Anyway Stream 0.1.0-beta.4 and the crates released with it (2026-12-18)
-
-### Versions of this release
-
-| Crate | Previous | This release |
-|---|---|---|
-| `anyway-stream` | 0.1.0-beta.3 | 0.1.0-beta.4 |
-| `anyway-stream-audio` | 0.1.0-beta.3 | 0.1.0-beta.4 |
-| `anyway-stream-proto` | 0.1.0-beta.3 | 0.1.0-beta.4 (additions-only line kept; the change is `Debug` output, below) |
-| `anyway-card-bridge` | 0.1.0-beta.3 | 0.1.0-beta.4 |
-| `anyway-cli` | 0.1.0-beta.3 | 0.1.0-beta.4 |
-| `anyway-dns` | 0.1.0-beta.2 | unchanged (one condition rewritten for a newer clippy, same behaviour) |
-| `anyway-card-layout` | 0.1.0-alpha.5 | unchanged |
-| `anyway-card` | 0.1.0-alpha.6 | unchanged |
 
 ### Added: PTP, this machine's steadiness
 

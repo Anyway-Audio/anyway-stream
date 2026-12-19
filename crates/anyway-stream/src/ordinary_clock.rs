@@ -387,6 +387,40 @@ const FLAG_UTC_OFFSET_VALID: u16 = 0x0004;
 /// against it.
 #[cfg(test)]
 const FLAGS_ANNOUNCE: u16 = FLAG_PTP_TIMESCALE | FLAG_UTC_OFFSET_VALID;
+/// Test hook (`test-hooks` builds only): what every clock of this process
+/// announces in place of its own, so that a test can be a grandmaster
+/// whose time is traceable (SMPTE ST 2110-10 clause 8.2). 0 for nothing;
+/// else bit 31 set, the flags to add in bits 0 to 15 and the
+/// clockAccuracy in bits 16 to 23. Set with [`set_announce_for_tests`].
+#[cfg(feature = "test-hooks")]
+static ANNOUNCE_FOR_TESTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Test hook (`test-hooks` builds only): every clock of this process adds
+/// `flags` to its Announce's flagField and states `accuracy` as its
+/// clockAccuracy, from its next Announce on; `None` goes back to its own.
+/// The flags of a grandmaster whose time is traceable are 0x0010
+/// (timeTraceable) and 0x0020 (frequencyTraceable).
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn set_announce_for_tests(said: Option<(u16, u8)>) {
+    let word = said.map_or(0, |(flags, accuracy)| {
+        1 << 31 | u32::from(accuracy) << 16 | u32::from(flags)
+    });
+    ANNOUNCE_FOR_TESTS.store(word, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// What [`set_announce_for_tests`] set: the flags to add and the accuracy.
+fn announce_for_tests() -> Option<(u16, u8)> {
+    #[cfg(feature = "test-hooks")]
+    {
+        let word = ANNOUNCE_FOR_TESTS.load(std::sync::atomic::Ordering::Relaxed);
+        if word & 1 << 31 != 0 {
+            return Some((word as u16, (word >> 16) as u8));
+        }
+    }
+    None
+}
+
 /// TAI − UTC, unchanged since 2017.
 const UTC_OFFSET_S: i16 = 37;
 /// clockClass for a clock that may be master but has no outside reference:
@@ -1062,11 +1096,12 @@ impl ClockConfig {
     /// The flags this clock's Announce carries: never traceable, never a
     /// leap second.
     fn announce_flags(&self) -> u16 {
-        if self.utc_offset_valid {
+        let flags = if self.utc_offset_valid {
             FLAG_PTP_TIMESCALE | FLAG_UTC_OFFSET_VALID
         } else {
             FLAG_PTP_TIMESCALE
-        }
+        };
+        flags | announce_for_tests().map_or(0, |(added, _)| added)
     }
 }
 
@@ -1575,7 +1610,8 @@ impl OrdinaryClock {
             utc_offset: UTC_OFFSET_S,
             priority1: self.config.priority1,
             clock_class: self.config.quality.clock_class,
-            clock_accuracy: self.config.quality.clock_accuracy,
+            clock_accuracy: announce_for_tests()
+                .map_or(self.config.quality.clock_accuracy, |(_, accuracy)| accuracy),
             variance: self.quality().offset_scaled_log_variance,
             priority2: self.config.priority2,
             grandmaster: self.config.identity.clock,

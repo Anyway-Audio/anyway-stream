@@ -144,11 +144,25 @@ fn serving_child() {
     let (identity, base, seconds) = (words[0] as u8, words[1] as u16, words[2] as i64);
     // The domain, if given (0 otherwise, as before it could be).
     let domain = words.get(3).map_or(0, |&d| d as u8);
+    // For how many seconds, if any, its Announce says its time is
+    // traceable: PTP timescale (always), timeTraceable and
+    // frequencyTraceable, accuracy 100 ns (0x21).
+    let traceable_s = words.get(4).map_or(0, |&s| s as i64);
+    if traceable_s > 0 {
+        anyway_stream::ordinary_clock::set_announce_for_tests(Some((0x0030, 0x21)));
+    }
     let delta = local_to_mono();
     let service = start(base, PtpConfig::serve_if_alone(domain), identity);
     let until = local_now_ns() + seconds * SECOND;
+    let traceable_until = local_now_ns() + traceable_s * SECOND;
+    let mut traceable = traceable_s > 0;
     let mut cursor = 0;
     while local_now_ns() < until {
+        if traceable && local_now_ns() >= traceable_until {
+            anyway_stream::ordinary_clock::set_announce_for_tests(None);
+            traceable = false;
+            println!("ptp-child-event no longer traceable");
+        }
         for timed in service.events(&mut cursor) {
             println!("ptp-child-event {:?}", timed.event);
         }
@@ -189,6 +203,18 @@ impl Server {
 
     /// As [`Server::spawn`], serving in `domain`.
     fn spawn_in(identity: u8, base: u16, seconds: u64, domain: u8) -> Server {
+        Server::spawn_traceable(identity, base, seconds, domain, 0)
+    }
+
+    /// As [`Server::spawn_in`], its Announce saying its time is traceable
+    /// for the first `traceable_s` seconds.
+    fn spawn_traceable(
+        identity: u8,
+        base: u16,
+        seconds: u64,
+        domain: u8,
+        traceable_s: u64,
+    ) -> Server {
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args([
                 "serving_child",
@@ -197,7 +223,10 @@ impl Server {
                 "--nocapture",
                 "--test-threads=1",
             ])
-            .env(CHILD, format!("{identity},{base},{seconds},{domain}"))
+            .env(
+                CHILD,
+                format!("{identity},{base},{seconds},{domain},{traceable_s}"),
+            )
             .stdout(Stdio::piped())
             .spawn()
             .expect("the serving child starts");
@@ -815,4 +844,269 @@ fn an_st_2059_2_follower_locks_in_domain_127_and_loses_the_master_after_3_to_4_a
         "{after:?}"
     );
     assert!(!follower.status().serving());
+}
+
+/// SMPTE ST 2110-30 clause 7, Tables 2 and 3, PTP-timed: under the ST
+/// 2059-2 follower profile in domain 127 (the configuration a claim names),
+/// a sender and a receiver in this process both follow this program's own
+/// clock served by the child, and at each level's corners (its rate and
+/// packet time, at the fewest and most channels of its row) the stream is
+/// timed by PTP at the receiver, received bit for bit, and its newest
+/// timestamp is the PTP time of now to within 20 ms. One second each.
+#[test]
+#[ignore = "two processes serving PTP on loopback; set ANYWAY_STREAM_PTP_TESTS=1 and pass --ignored"]
+fn every_level_is_sent_and_received_exact_when_timed_by_st_2059_2_ptp() {
+    use anyway_stream::clock::MediaClock;
+    use anyway_stream::proto::sdp::{RefClock, Sdp};
+    use anyway_stream::receive_session::{ReceiveOptions, ReceiveSession, Timing};
+    use anyway_stream::send_session::{self, PacketSource, SendConfig, SendSession};
+    if !enabled() {
+        return;
+    }
+    let base = 41990;
+    let server = Server::spawn_in(SERVER, base, 180, 127);
+    server.wait_serving(15);
+    let mut config = PtpConfig::follow(PtpProfile::St2059_2.default_domain());
+    config.profile = PtpProfile::St2059_2;
+    let follower = Arc::new(start(base, config, FOLLOWER));
+    wait_locked(&follower, 10).expect("locked within 10 s");
+
+    /// Each channel a ramp of its own, so every sample is told apart.
+    struct Ramp {
+        channels: usize,
+    }
+    impl PacketSource for Ramp {
+        fn fill(&mut self, frame: i64, _: &ClockModel, _: &MediaClock, samples: &mut [f32]) -> i64 {
+            for (i, frame_samples) in samples.chunks_exact_mut(self.channels).enumerate() {
+                for (c, sample) in frame_samples.iter_mut().enumerate() {
+                    *sample = ramp(frame + i as i64, c);
+                }
+            }
+            frame
+        }
+    }
+    /// The sample of channel `c` at media frame `n`, exact in L24.
+    fn ramp(n: i64, c: usize) -> f32 {
+        let value = (n + c as i64 * 100_003).rem_euclid(1 << 22) - (1 << 21);
+        value as f32 / 8_388_608.0
+    }
+
+    // (level, rate, packet time, channel counts)
+    let corners: [(&str, u32, u32, [u16; 2]); 6] = [
+        ("A", 48_000, 1000, [1, 8]),
+        ("AX", 96_000, 1000, [1, 4]),
+        ("B", 48_000, 125, [1, 8]),
+        ("BX", 96_000, 125, [1, 8]),
+        ("C", 48_000, 125, [9, 64]),
+        ("CX", 96_000, 125, [9, 32]),
+    ];
+    let mut group = 0u8;
+    for (level, rate, packet_us, counts) in corners {
+        for channels in counts {
+            let at = format!("level {level}, {rate} Hz, {packet_us} µs, {channels} ch");
+            let frames = send_session::frames_for_packet_time(rate, packet_us).unwrap();
+            let mut send = SendConfig::new(format!("level {level}"), channels);
+            send.destination = Some(Ipv4Addr::new(239, 69, 231, group));
+            group += 1;
+            send.domain = 127;
+            send.sample_rate = rate;
+            send.frames_per_packet = frames;
+            let model = follower.clock().expect("locked");
+            let mut sender =
+                SendSession::open(Ipv4Addr::LOCALHOST, send, Some(follower.clone()), model)
+                    .unwrap_or_else(|e| panic!("{at}: {e}"));
+            let described = Sdp::parse(sender.description())
+                .expect("the SDP parses")
+                .streams()
+                .remove(0);
+            assert_eq!(
+                described.ref_clock,
+                RefClock::Ptp {
+                    grandmaster: ClockIdentity([SERVER; 8]),
+                    domain: 127
+                },
+                "{at}"
+            );
+            let receiver = ReceiveSession::start(
+                Ipv4Addr::LOCALHOST,
+                &described,
+                Some(follower.clone()),
+                ReceiveOptions::default(),
+            )
+            .unwrap_or_else(|e| panic!("{at}: {e}"));
+            assert_eq!(receiver.timing(), &Timing::Ptp, "{at}");
+            let mut source = Ramp {
+                channels: channels as usize,
+            };
+            let until = local_now_ns() + SECOND;
+            while local_now_ns() < until {
+                let sent = sender.send_next(&mut source);
+                assert!(!sent.failed, "{at}: {sent:?}");
+            }
+            // The PTP time sending ended at, and its media frame.
+            let ended = follower.clock().unwrap().ptp_ns(local_now_ns());
+            let sent = sender.sent();
+            let began = mono_ns();
+            while receiver.counts().packets < sent && mono_ns() - began < 5 * SECOND {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let counts = receiver.counts();
+            assert!(
+                counts.packets * 100 >= sent * 99,
+                "{at}: {counts:?}, {sent} sent"
+            );
+            assert_eq!(
+                (
+                    counts.rejected,
+                    counts.timestamp_jumps,
+                    counts.sequence_restarts
+                ),
+                (0, 0, 0),
+                "{at}: {counts:?}"
+            );
+            // The newest audio is now's, on the PTP clock both follow.
+            let media = MediaClock {
+                sample_rate: rate,
+                offset: 0,
+            };
+            let mut reader = receiver.reader();
+            let head = reader.head().expect("audio arrived");
+            let now = media.timestamp_at(ended);
+            let behind = now.wrapping_sub(head) as i32;
+            assert!(
+                (-(frames as i32)..rate as i32 / 50).contains(&behind),
+                "{at}: the newest timestamp is {behind} frames behind PTP time when sending ended"
+            );
+            // The last 100 ms bit for bit (a lost packet's frames silent).
+            let window = rate as usize / 10;
+            let c = channels as usize;
+            let mut audio = vec![0f32; window * c];
+            let first = head.wrapping_sub(window as u32);
+            reader.read(first, &mut audio);
+            // Media frame of `first`: the timestamp is the frame mod 2^32.
+            let frame0 = media.frame(ended) - i64::from(now.wrapping_sub(first));
+            let mut silent = 0u64;
+            for (i, samples) in audio.chunks_exact(c).enumerate() {
+                let want: Vec<f32> = (0..c).map(|k| ramp(frame0 + i as i64, k)).collect();
+                if samples == want.as_slice() {
+                    continue;
+                }
+                assert!(samples.iter().all(|s| *s == 0.0), "{at}: frame {i}");
+                silent += 1;
+            }
+            assert!(
+                silent <= counts.lost * u64::from(frames),
+                "{at}: {silent} frames silent, {} lost",
+                counts.lost
+            );
+            println!(
+                "measured: {at}: {sent} packets sent, {} received, {} lost, newest {behind} \
+                 frames behind PTP time when sending ended",
+                counts.packets, counts.lost
+            );
+        }
+    }
+}
+
+/// SMPTE ST 2110-10 clause 8.2, end to end: a sender following, under the
+/// ST 2059-2 profile, a grandmaster whose Announce says its time is
+/// traceable (PTP timescale, timeTraceable, accuracy 100 ns) describes the
+/// stream on both legs by the grandmaster and domain, then traceable time;
+/// when the grandmaster stops saying so, a new version names it only. With
+/// `name_grandmaster`, a second session never says traceable.
+#[test]
+#[ignore = "two processes serving PTP on loopback; set ANYWAY_STREAM_PTP_TESTS=1 and pass --ignored"]
+fn a_live_sender_says_traceable_time_while_its_grandmaster_does_on_both_legs() {
+    use anyway_stream::send_session::{SecondaryLeg, SendConfig, SendSession, Tone};
+    if !enabled() {
+        return;
+    }
+    let base = 42010;
+    // Traceable for its first 30 s, longer than the waits before the
+    // first check (15 s serving, 10 s lock, 5 s) on a slow runner.
+    let server = Server::spawn_traceable(SERVER, base, 90, 127, 30);
+    server.wait_serving(15);
+    let mut config = PtpConfig::follow(PtpProfile::St2059_2.default_domain());
+    config.profile = PtpProfile::St2059_2;
+    let follower = Arc::new(start(base, config, FOLLOWER));
+    wait_locked(&follower, 10).expect("locked within 10 s");
+
+    let open = |name_grandmaster: bool, last: u8| {
+        let mut send = SendConfig::new("refclk test", 2);
+        send.destination = Some(Ipv4Addr::new(239, 69, 232, last));
+        let mut leg = SecondaryLeg::new(Ipv4Addr::LOCALHOST);
+        leg.destination = Some(Ipv4Addr::new(239, 69, 232, last + 100));
+        send.secondary = Some(leg);
+        send.domain = 127;
+        send.name_grandmaster = name_grandmaster;
+        let model = follower.clock().expect("locked");
+        SendSession::open(Ipv4Addr::LOCALHOST, send, Some(follower.clone()), model)
+            .expect("a two-leg session opens on the follower's clock")
+    };
+    let named = format!(
+        "a=ts-refclk:ptp=IEEE1588-2008:{}:127\r\n",
+        ClockIdentity([SERVER; 8])
+    );
+    let traceable = "a=ts-refclk:ptp=IEEE1588-2008:traceable\r\n";
+    let both = format!("{named}{traceable}");
+    let mut session = open(false, 1);
+    let mut named_only = open(true, 2);
+    let mut tone = Tone::new(1000.0, -20.0, 48_000, 2);
+    // Sends on both sessions until `done` says so of the first, or `limit_s`.
+    let mut send_until = |session: &mut SendSession,
+                          other: &mut SendSession,
+                          limit_s: i64,
+                          done: &dyn Fn(&str) -> bool| {
+        let until = local_now_ns() + limit_s * SECOND;
+        let mut changed = 0;
+        while local_now_ns() < until && !done(session.description()) {
+            changed += session.send_next(&mut tone).grandmaster_changed as u32;
+            other.send_next(&mut tone);
+        }
+        changed
+    };
+    // Traceable: said, after the named line, on each leg; at open, or
+    // once the follower has read the master's Announce.
+    send_until(&mut session, &mut named_only, 5, &|d| {
+        d.matches(&both).count() == 2
+    });
+    let description = session.description().to_string();
+    assert_eq!(
+        description.matches(&both).count(),
+        2,
+        "named then traceable on each leg:\n{description}"
+    );
+    assert_eq!(description.matches("a=ts-refclk:").count(), 4);
+    let version = |d: &str| {
+        d.lines()
+            .find_map(|l| l.strip_prefix("o=- "))
+            .and_then(|l| l.split(' ').nth(1))
+            .and_then(|v| v.parse::<u64>().ok())
+            .expect("an o= line")
+    };
+    let traceable_version = version(&description);
+    assert!(
+        !named_only.description().contains(traceable),
+        "name_grandmaster: never traceable"
+    );
+    assert_eq!(named_only.description().matches(&named).count(), 2);
+
+    // The master stops saying so (30 s after it started): a new version,
+    // naming it only, on both legs.
+    let changed = send_until(&mut session, &mut named_only, 40, &|d| {
+        !d.contains(traceable)
+    });
+    let description = session.description().to_string();
+    assert!(
+        !description.contains(traceable),
+        "no longer traceable within 40 s:\n{description}"
+    );
+    assert_eq!(description.matches(&named).count(), 2, "{description}");
+    assert!(version(&description) > traceable_version);
+    assert!(changed >= 1, "said as a change of the description");
+    println!(
+        "measured: traceable at version {traceable_version}, named only at version {}",
+        version(&description)
+    );
+    drop(server);
 }
