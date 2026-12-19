@@ -303,7 +303,9 @@ Existing tags stay as they are: unsigned, immutable.
   `Cargo.toml` on the tagged commit. By hand (Actions, "Release", "Run
   workflow", any branch) it is a **dry run**: the same builds, kept as the
   run's artifacts (`release-<version>` holds everything), and no release.
-  Do a dry run on the release-prep branch before tagging.
+  Do a dry run on the release-prep branch before tagging. A pull request
+  that changes `release.yml`, `scripts/install.sh` or
+  `scripts/third-party-notices.py` runs the same dry run by itself.
 - **What:** `cargo build --release --locked -p anyway-cli` for
   `x86_64-unknown-linux-gnu` (on Ubuntu 22.04, for glibc 2.35),
   `aarch64-unknown-linux-gnu` (GitHub's Ubuntu 22.04 arm64 runner),

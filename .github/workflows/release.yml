@@ -14,8 +14,9 @@
 # the release if it already exists. It does not publish to crates.io
 # (publish.yml does) and does not tag (the tag is signed by hand).
 #
-# By hand (workflow_dispatch), on any branch, it is a dry run: the same
-# builds and SHA256SUMS, kept as the run's artifacts, and no release.
+# By hand (workflow_dispatch), on any branch, and on a pull request that
+# changes this file, install.sh or third-party-notices.py, it is a dry run:
+# the same builds and SHA256SUMS, kept as the run's artifacts, and no release.
 #
 # Only the `release` job can write, and only to this repository's contents
 # (the release and its files), and only on a tag push. No secrets are used.
@@ -26,6 +27,14 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+  # A pull request that changes the release machinery runs the same dry
+  # run, so it is tried before it is merged (workflow_dispatch works only
+  # once the file is on the default branch).
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - scripts/install.sh
+      - scripts/third-party-notices.py
 
 permissions:
   contents: read
