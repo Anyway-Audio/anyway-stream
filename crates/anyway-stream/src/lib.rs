@@ -23,6 +23,8 @@
 //! * [`browse`]: looks for streams over SAP and RAVENNA, as one stream of events
 //! * [`discovery`]: tracks the streams announced over SAP
 //! * [`ravenna`]: finds the streams RAVENNA devices list over DNS-SD and RTSP
+//! * [`describe_server`]: serves this host's own stream descriptions over
+//!   HTTP and RTSP, and lists them the RAVENNA way
 //! * [`ring`]: shares audio with a sound card's callback without locks
 //! * [`stream_clock`]: recovers a stream's clock from its own packets, for a
 //!   receiver that cannot follow PTP
@@ -45,6 +47,7 @@ pub mod browse;
 pub mod capture;
 pub mod clock;
 pub mod delivery;
+pub mod describe_server;
 pub mod discovery;
 pub mod follower;
 mod identity_claim;

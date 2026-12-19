@@ -170,6 +170,7 @@ version = "0.1.0-beta.4"
 dependencies = [
  "anyway-card",
  "anyway-card-bridge",
+ "anyway-dns",
  "anyway-stream",
  "anyway-stream-audio",
  "clap",

@@ -1,0 +1,7 @@
+OPTIONS * RTSP/1.0
+CSeq: 1
+
+DESCRIBE rtsp://192.0.2.1:8554/by-name/A RTSP/1.0
+CSeq: 2
+Accept: application/sdp
+
