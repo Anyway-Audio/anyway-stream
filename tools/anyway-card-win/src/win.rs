@@ -4,9 +4,9 @@
 //! The control device, the attachment and the three owner modes.
 
 use crate::abi::{self, AttachIn, CardInfo};
+use crate::lagstat::{LagStats, Sample};
 use crate::plan::{copy_from, Rng, Schedule};
 use crate::rtlog::{self, Producer};
-use crate::lagstat::{LagStats, Sample};
 use crate::{FuzzArgs, LagArgs, LoopArgs};
 use anyway_card_layout::{
     offsets, ClockTarget, OpenError, Region, HOST_CLOCK_QPC, REGION_BYTES, RING_FRAMES, SAMPLE_RATE,

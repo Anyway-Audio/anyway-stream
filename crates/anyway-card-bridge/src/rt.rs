@@ -1388,7 +1388,14 @@ impl<C: CardIo, S: Sending> Engine<C, S> {
             };
             let next = counters.last_cut.load(Ordering::Relaxed) + packet;
             if self.out_short > 0
-                && waits_for_output(&self.line, self.next_out, next, behind, packet, self.output_wait)
+                && waits_for_output(
+                    &self.line,
+                    self.next_out,
+                    next,
+                    behind,
+                    packet,
+                    self.output_wait,
+                )
             {
                 self.shared.sends_put_off.fetch_add(1, Ordering::Relaxed);
                 continue;
@@ -4777,14 +4784,22 @@ mod tests {
         p.writing_for(100 * MS, Some(60));
         let sent = p.sent_from(from);
         assert!(sent.len() >= 100, "{}", sent.len());
-        assert!(sent.iter().all(|&(_, silent)| !silent), "a packet with silence");
+        assert!(
+            sent.iter().all(|&(_, silent)| !silent),
+            "a packet with silence"
+        );
         let late = sent.iter().map(|&(late, _)| late).max().unwrap();
         assert!((MS..=8 * MS).contains(&late), "latest {late} ns");
         // On time again once the card has caught up.
-        assert!(sent[sent.len() - 50..].iter().all(|&(late, _)| late < PACKET_NS));
+        assert!(sent[sent.len() - 50..]
+            .iter()
+            .all(|&(late, _)| late < PACKET_NS));
         // Stamped the lag and the margin back, throughout.
         let send = p.bench.engine.sends[0].as_ref().unwrap();
-        assert!(send.packets.iter().all(|&(_, frame, stamp)| frame - stamp == 192 + 96));
+        assert!(send
+            .packets
+            .iter()
+            .all(|&(_, frame, stamp)| frame - stamp == 192 + 96));
         let shared = &p.bench.shared;
         assert!(shared.output_short.load(Ordering::Relaxed) > 0);
         let most = shared.output_short_most.load(Ordering::Relaxed);
@@ -4820,7 +4835,9 @@ mod tests {
         let late = sent.iter().map(|&(late, _)| late).max().unwrap();
         assert!(late <= 8 * MS, "latest {late} ns");
         let last = &sent[sent.len() - 100..];
-        assert!(last.iter().all(|&(late, silent)| late < PACKET_NS && silent));
+        assert!(last
+            .iter()
+            .all(|&(late, silent)| late < PACKET_NS && silent));
         assert!(p.bench.shared.output_short_most.load(Ordering::Relaxed) <= 288);
     }
 
