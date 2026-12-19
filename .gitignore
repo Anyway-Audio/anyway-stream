@@ -9,3 +9,4 @@ paradiso-bench-report*.txt
 # The Windows card's build output (windows-driver/build.cmd, msbuild).
 windows-driver/build/
 windows-driver/x64/
+__pycache__/
