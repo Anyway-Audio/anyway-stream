@@ -35,6 +35,13 @@ anyway-card-bridge = { path = "../../crates/anyway-card-bridge", version = "=0.1
 # and libclang to build.
 pipewire = ["dep:pipewire", "anyway-card-bridge/pipewire"]
 
+# `anyway doctor` on Linux and macOS: the received DSCP (IP_RECVTOS), the
+# kernel's clock state, the process's permissions, and a raw socket to
+# hear IGMP queries. The versions the library already brings in.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+socket2 = { version = "0.5", features = ["all"] }
+
 # The Mac sound card (`anyway card`): the library of the program that owns it.
 [target.'cfg(target_os = "macos")'.dependencies]
 anyway-card = { path = "../../macos-driver/card", version = "=0.1.0-alpha.6" }
