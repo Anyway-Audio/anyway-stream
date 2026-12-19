@@ -10,6 +10,7 @@ mod card;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod card_report;
 mod delivery_report;
+mod doctor;
 #[cfg(target_os = "macos")]
 mod mac_card;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -216,6 +217,28 @@ enum Command {
         /// 30 s
         #[arg(long, default_value_t = 35)]
         seconds: u64,
+    },
+    /// Check this computer and its network for the usual audio-over-IP
+    /// problems, and print a plain report: each check OK, WARN, FAIL or
+    /// SKIP (not checked), with a fix. Exit status 0 when nothing is
+    /// wrong, 3 with a warning, 4 with a failure. It joins one test group
+    /// and sends a small packet to it each second, asks for RAVENNA
+    /// sessions as `discover` does, and otherwise only listens: no PTP is
+    /// sent and no setting is changed
+    Doctor {
+        /// Listen this many seconds of real time, 1 to 600 [default: 5;
+        /// 130 with --long]
+        #[arg(long, conflicts_with = "long",
+              value_parser = clap::value_parser!(u64).range(1..=600))]
+        seconds: Option<u64>,
+        /// Listen 130 s: long enough for an IGMP querier, which asks every
+        /// 125 s by default, and for devices' SAP announcements (about
+        /// every 30 s)
+        #[arg(long)]
+        long: bool,
+        /// Print the report as one JSON object on standard output
+        #[arg(long)]
+        json: bool,
     },
     /// Follow the PTP grandmaster and report how well
     Ptp {
@@ -645,6 +668,25 @@ fn run(cli: Cli) -> Result<()> {
     };
     match cli.command {
         Command::Interfaces | Command::Devices | Command::Part(_) => Ok(()),
+        Command::Doctor {
+            seconds,
+            long,
+            json,
+        } => {
+            let code = doctor::run(doctor::Options {
+                interface,
+                domain,
+                seconds: doctor::listen_seconds(seconds, long),
+                json,
+                lookup: &lookup,
+            });
+            if code != 0 {
+                use std::io::Write as _;
+                let _ = std::io::stdout().flush();
+                std::process::exit(code);
+            }
+            Ok(())
+        }
         Command::Discover { seconds } => discover(interface, seconds, &lookup),
         Command::Ptp { seconds } => ptp(interface, options, seconds),
         Command::Receive {

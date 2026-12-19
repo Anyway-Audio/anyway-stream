@@ -58,8 +58,8 @@ Read them before running the command on a network that carries live audio.
   250, priority2 128) with an identity from the network card. None of
   them serves on a wifi link or a link of unknown kind. The exact rules
   are in the table below.
-* `discover`, `interfaces` and `devices` never send PTP. `send --free-run`
-  sends none either.
+* `discover`, `interfaces`, `devices` and `doctor` never send PTP. `send
+  --free-run` sends none either.
 
 | Command and flags | With a master heard | With no master heard | Errors |
 |---|---|---|---|
@@ -92,6 +92,10 @@ wait ends (`receive` in `main.rs`).
   unicast `--dest`). `discover` and `receive` by name send multicast DNS
   queries to 224.0.0.251 port 5353, or, with `--dns-domain`, unicast DNS
   and RTSP to the addresses the DNS server gives.
+  `doctor` joins the test group 239.255.65.68 and sends it one small UDP
+  packet a second (port 50867, time to live 1, marked DSCP 34), joins
+  the PTP, SAP and multicast DNS groups to listen, and asks for RAVENNA
+  sessions as `discover` does; the rest of what it does is listening.
 
 Usage: `anyway-stream [OPTIONS] <COMMAND>`. The options of the next section may
 come before or after the subcommand.
@@ -133,7 +137,7 @@ such a unit: do so only on purpose.
 
 The global options mean nothing to `interfaces` and `devices`, which
 read none of them. `discover` reads `--interface`, `--dns-domain` and
-`--dns-server` only.
+`--dns-server` only; `doctor` reads those and `--domain`.
 
 ## `anyway interfaces`
 
@@ -263,10 +267,110 @@ on the same Mac.
 | `--rate-mismatch <keep\|match>` | `keep`, or the mapping file's `rate_mismatch` | What the card does about a stream at another rate than its own. `keep`: the card keeps its rate. On the bridge a stream at another rate is silent, with both rates. On the PipeWire cards PipeWire converts as today. `match`: the first stream the card's clock can carry chooses the card's rate, once a run: the card is moved to it if no send is running (added and not removed) and the card offers the rate; otherwise that stream, and any later one at another rate, is silent and says why it `could not be matched`. The Mac's card runs at 48000 Hz only, so under `match` a stream at 44100 Hz says `could not be matched: the card does not offer 44100 Hz`, and the card's real-time thread is not stopped to ask it. In a mapping file: `rate_mismatch = "keep"` or `"match"`, for the whole card only; the flag replaces the file's. |
 | `--force-shared-rate` | off | For the PipeWire cards only. Refused here: `--force-shared-rate: there is no shared graph on this card`. |
 
+## `anyway doctor`
+
+New after 0.1.0-beta.4 (not in that release: build from `main`). Checks
+this computer and the network it is on for the usual audio-over-IP
+problems, and prints one line per check: `OK`, `WARN`, `FAIL`, or `SKIP`
+(not checked or not judged, with why), each with the lines it saw and a
+one-line fix. Paste its output into a report: it answers most of what we
+would ask first.
+
+It reads only, and every check is bounded: the whole run takes the
+listen (5 s by default), or longer only if the system's own tools are
+slower to answer, and each of those is cut off (after 3 s; PowerShell on
+Windows after 8 s). What it sends: a join of the test group
+239.255.65.68 and one small packet a second to it (UDP port 50867, time
+to live 1, so no router passes it on); joins of the PTP group
+224.0.1.129, the SAP group 239.255.255.255 and the multicast DNS group
+224.0.0.251, to listen; and multicast DNS queries for RAVENNA sessions
+and a description from each device that lists one, as `discover` does.
+It sends no PTP (no Delay_Req either, so no path delay is measured), and
+changes no setting: no firewall rule, no interface setting, no clock.
+The test packets go to the switch like any multicast; two machines
+running `doctor` at the same time hear each other's, which shows
+multicast crossing the network between them. On Windows, the first run
+of a new build may bring up the firewall's question whether to let it
+receive; and as on Windows the PTP sockets are opened shared
+(`SO_REUSEADDR`), a PTP datagram sent to this machine alone may reach
+`doctor` instead of another PTP program during the listen.
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--seconds <N>` | 5 | How long to listen, 1 to 600 s of real time. Conflicts with `--long`. |
+| `--long` | off | Listen 130 s: an IGMP querier asks every 125 s by default, and devices repeat SAP announcements about every 30 s, so a short run often misses both. |
+| `--json` | off | Print the report as one JSON object on standard output instead of text (the notice of what is sent still goes to standard error). |
+
+It reads `--interface`, `--domain` (the domain whose master it judges;
+it hears every domain), and `--dns-domain` and `--dns-server` (where to
+look for sessions). Other global flags mean nothing to it.
+
+The checks, always all of them, in this order:
+
+| Check | What it looks at | OK, WARN, FAIL |
+|---|---|---|
+| `interface` | whether the interface is wired or Wi-Fi | WARN on Wi-Fi, or a link not known to be either (VPN, virtual device, tether) |
+| `link` | speed, duplex, MTU | on a wired link: FAIL under 100 Mb/s or at half duplex, WARN with an MTU under 1500. On any other link SKIP, with what was read |
+| `eee` | Energy-Efficient Ethernet on this port | WARN when on (and, on Linux, in use); its sleep and wake add varying delay |
+| `multicast` | the test group: joined, and its packets heard coming back; other machines running `doctor` heard | FAIL when the join is refused or nothing comes back. OK alone shows this machine's own multicast works, not the switch: it says so unless another machine was heard |
+| `igmp` | IGMP queries arriving on this interface (the socket is tied to it), with the querier's address and version | WARN when none is heard; on a run shorter than 125 s it says to use `--long` |
+| `ptp` | every PTP clock heard, on every domain; which leads on `--domain` by the best master clock comparison; the version each writes (2.0 or 2.1); followers heard | WARN when no master is heard, or when two clocks keep announcing as grandmaster; FAIL when masters are only on another domain (and it names the `--domain` to pass) |
+| `ptp-identity` | one port identity (clock identity and port number) sent from more than one address | FAIL: two machines share an identity (a cloned image, or one `--clock-id`). One clock whose ports send from several addresses is fine, and said |
+| `dscp` | the DSCP the leader's Syncs arrive with; and, from another machine running `doctor`, whether its marked test packets keep their mark | OK when the leader's Syncs are marked (46, EF, as AES67 asks, or another mark, which is said), or a peer's 34 arrives as 34; WARN when they arrive unmarked (0) or a peer's mark is changed. From the leader alone it cannot tell a device that does not mark from a switch that clears marks, and says so |
+| `time` | whether this machine's clock is kept by a time service; on Linux, which time programs run (chronyd, ptp4l, phc2sys, ...); the leader's time against this machine's clock, its UTC offset and timescale flags | OK, with the fix as a note, when no time service keeps the clock (audio does not need one); SKIP when it cannot be told (macOS, or a clock kept by phc2sys); WARN when the leader states a UTC offset other than 37 s as valid, or when both say they keep true time on the PTP timescale and are more than a second apart |
+| `sessions` | the streams announced over SAP or listed by RAVENNA devices, and problems in their descriptions: two senders on one multicast address and port (FAIL), one name from two senders, no reference clock, a reference clock that is not the domain's leader or is on a domain with no master, an encoding outside AES67 (L20, F32), a stream left out (protected, or an encoding this build cannot read). One device announcing a stream over SAP and listing it for RAVENNA, or again after a restart, is one sender. Settings only some AES67 devices take (not 48 kHz, not 1 ms packets, more than 8 channels) are listed as notes, not graded | SKIP when none is heard on a run under 35 s; OK, saying so, when none is heard in 35 s or more |
+| `ports` | UDP 319, 320, 5004, 9875 and 5353: free, shared with another program, or held by one that does not share | FAIL when held: on 319 or 320 that is another PTP program (ptp4l or a vendor's service), which matters if Anyway is to take part in PTP on this machine |
+| `firewall` | the firewall's settings, as far as they can be read without root | see the table below |
+| `permissions` | Linux only: whether this program may use ports 319 and 320 (`cap_net_bind_service`, or `net.ipv4.ip_unprivileged_port_start` at 319 or less) | FAIL without; the fix is the `setcap` line with this program's path. SKIP when run as root, which has every permission, with the `setcap` line; SKIP on other systems, which need none |
+| `realtime` | a short-lived thread asks for real-time scheduling as the sending thread does | WARN when refused |
+
+What is not available where:
+
+| Check | Linux | macOS | Windows |
+|---|---|---|---|
+| `interface` | sysfs | system's list of ports | PowerShell, the adapter's media type |
+| `link` | sysfs | `ifconfig` | PowerShell (`Get-NetAdapter`, `Get-NetIPInterface`) |
+| `eee` | `ethtool --show-eee`, wired ports only; SKIP without `ethtool` | the `energy-efficient-ethernet` media option, wired ports only | the adapter's advanced property, where its driver shows one |
+| `igmp` | needs root or `CAP_NET_RAW`; SKIP without | needs root; SKIP without | not built: SKIP |
+| `dscp` | yes | yes | SKIP: the received DSCP is not read on Windows |
+| `time` | the kernel's clock state (glibc builds) | SKIP: whether macOS's time service shows in the kernel's state is not verified | `w32tm /query /status` |
+| `firewall` | firewalld only (`firewall-cmd`): the interface's zone, its ports, services (`ptp`, `mdns`), protocols (`igmp`) and simple rich rules; SKIP, not judged, when the zone has rich rules it does not read (with a source, a limit, and the like), and for other firewalls, which need root to read | the application firewall (`socketfilterfw`): off, on, or blocking all | the profile for this network's category: OK when off; SKIP when on, as whether a rule allows `anyway` is not read |
+| `permissions` | yes | SKIP: not needed | SKIP: not needed |
+
+Not checked anywhere: two machines with the same host name, a switch's
+own settings (snooping, QoS profile), and anything that would need a
+packet capture.
+
+Exit status: 0 when nothing is WARN or FAIL (SKIP does not count), 3
+with at least one WARN and no FAIL, 4 with at least one FAIL; 1 when the
+run could not start (no interface), 2 for refused arguments. A run as
+root says so in its head line (`, run as root`).
+
+The JSON object, for scripts:
+
+    {"schema_version":1,"tool":"anyway doctor","version":"...","os":"linux",
+     "root":false,"interface":{"name":"eth0","address":"192.0.2.10"},
+     "domain":0,"seconds":5,"exit_status":3,
+     "checks":[{"id":"interface","status":"ok","summary":"eth0: wired",
+                "fix":null,"details":[]}, ...],
+     "counts":{"ok":9,"warn":1,"fail":0,"skip":4}}
+
+`schema_version` is raised only if a field is renamed or removed; fields
+and check ids are only added. `checks` holds every id of the table above,
+once each, in that order: a check that is not made on this system, or
+whose part of the run did not come back, is there as `skip`. `status` is
+`ok`, `warn`, `fail` or `skip`; `fix` is a string or `null`; `details` is
+a list of lines. `seconds` is the time actually listened (shorter after
+Ctrl-C). `exit_status` is the process's exit status. The ids are fixed;
+the wording of the lines is not.
+
+The output holds addresses, clock identities and stream names: see
+"What not to paste" in [HELP-WANTED.md](HELP-WANTED.md) before posting it.
+
 ## Exit codes
 
 From `main` in `tools/anyway-cli/src/main.rs`, and from running the
-program with bad arguments:
+program with bad arguments (`doctor` adds 3 and 4, above):
 
 | Code | When |
 |---|---|
@@ -303,6 +407,11 @@ on the network: run them on a test network first.
 anyway interfaces
 anyway devices
 anyway discover --interface 192.0.2.10 --seconds 10
+
+# Check this machine and the network, for 5 s, then for 130 s with root
+# (to hear an IGMP querier); exit status 0, 3 (warnings) or 4 (failures)
+anyway doctor --interface 192.0.2.10
+sudo anyway doctor --interface 192.0.2.10 --long --json > doctor.json
 
 # Follow PTP for a minute and never serve time
 anyway ptp --interface 192.0.2.10 --no-serve --seconds 60

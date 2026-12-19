@@ -25,6 +25,19 @@ work. `anyway interfaces` lists the choices, one `{name}  {address}  {link}`
 line each, the link being `wired`, `wifi` or `unknown`; give the
 address: `--interface 192.0.2.10`.
 
+**Then run `anyway doctor`** (after 0.1.0-beta.4: build from `main`). In
+5 s it checks most of what this page covers: wired or Wi-Fi, link speed,
+Energy-Efficient Ethernet, multicast, an IGMP querier (with root, and
+`--long` to wait out a querier's 125 s), the PTP clocks on every domain
+and which leads, two clocks with one identity, DSCP, the time service,
+the sessions announced and the problems in their descriptions, the ports,
+the firewall's settings, the `setcap` step and real-time scheduling. Each
+line is OK, WARN, FAIL or SKIP with a fix; some name the section here
+to read. It only listens, apart from a test group it joins
+and a small packet a second to it; it sends no PTP and changes no
+setting. Every check and what it can see on each system is in
+[COMMAND.md](COMMAND.md#anyway-doctor).
+
 ## Linux: permission for PTP's ports
 
     error: PTP needs UDP ports 319 and 320, and this system refused port 319: ports below 1024 are reserved. Give this program leave to use them, again after each rebuild: sudo setcap cap_net_bind_service+ep <path to this program> (add ,cap_sys_nice before +ep to keep real-time scheduling).

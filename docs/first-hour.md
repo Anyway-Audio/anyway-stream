@@ -22,6 +22,19 @@ it names. Where a step has a known problem, a link goes to
 
 ## Install
 
+From 0.1.0-beta.4 on, Linux (x86-64, arm64) and Apple silicon Macs can
+skip steps 1 to 3 and install a prebuilt `anyway` into `~/.local/bin`:
+
+    curl -fsSL https://raw.githubusercontent.com/Anyway-Audio/anyway-stream/main/scripts/install.sh -o install.sh
+    less install.sh      # read it first
+    sh install.sh
+
+If `~/.local/bin` is not on your `PATH` (the script says so), add it:
+`export PATH="$HOME/.local/bin:$PATH"` in `~/.profile`, then open a new
+terminal (some systems need a new login). Then go on with step 4. On
+Linux, the `setcap` line below names `~/.local/bin/anyway`, which the
+script prints. More, and what the binaries leave out: README, "Install".
+
 1. Install Rust with rustup (version 1.88 or later):
 
        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
@@ -175,6 +188,10 @@ master` for more than a few seconds, drop `--no-serve` and try again.
 
 ## Five likely problems
 
+`anyway doctor --interface ADDRESS` (after 0.1.0-beta.4) checks for
+most of these at once, and says what to do for each one it finds
+([COMMAND.md](COMMAND.md#anyway-doctor)).
+
 1. **`error: PTP needs UDP ports 319 and 320 ...`** (Linux): the `setcap`
    line, repeated after the install.
    [Linux: permission for PTP's ports](TROUBLESHOOTING.md#linux-permission-for-ptps-ports)
@@ -191,8 +208,9 @@ master` for more than a few seconds, drop `--no-serve` and try again.
 
 ## Reporting a problem
 
-Say which section of this page or of TROUBLESHOOTING.md you tried, then
-open an issue with the bug report form at
+Say which section of this page or of TROUBLESHOOTING.md you tried, and
+paste the output of `anyway doctor --interface ADDRESS` if your version
+has it, then open an issue with the bug report form at
 <https://github.com/Anyway-Audio/anyway-stream/issues/new/choose>. It asks for
 the version, the system, the network, the command and its closing lines.
 Replace addresses, host names and clock identities you want to keep

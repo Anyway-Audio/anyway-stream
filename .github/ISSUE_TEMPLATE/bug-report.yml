@@ -66,6 +66,14 @@ body:
       render: text
     validations:
       required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of anyway doctor (if your version has it)
+      description: "`anyway doctor --interface ADDRESS` on the machine with the problem (after 0.1.0-beta.4). It checks the link, multicast, PTP, the firewall and the permissions in 5 s. Redacted as above."
+      render: text
+    validations:
+      required: false
   - type: dropdown
     id: severity
     attributes:
