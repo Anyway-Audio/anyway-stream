@@ -2063,6 +2063,7 @@ fn receive(
     // the sender restart on a new media clock offset. A stream found by
     // name is joined for any source, its media clock read from the
     // description it was heard in.
+    let named = matches!(source, StreamSource::Named(..));
     let (mut stream, mut described, text) = match source {
         StreamSource::SdpFile(path) => {
             let text = std::fs::read_to_string(&path)?;
@@ -2082,21 +2083,34 @@ fn receive(
         StreamSource::Named(name, lookup) => find_stream(interface, &name, &lookup)?,
     };
     // A stream sent twice (ST 2022-7) is received on each of its legs.
+    // Found by name, a leg is joined for any source, as one leg is, unless
+    // its sources are what tell it from another leg.
+    let sdp = Sdp::parse(&text)?;
     let plan = redundant::plan(
-        &Sdp::parse(&text)?,
+        &sdp,
         &stream,
         interface,
         two_legs.secondary,
         two_legs.primary_only,
+        named,
     );
     if let Some(note) = &plan.note {
         eprintln!("{note}");
     }
-    let legs = plan.legs;
-    if let Some(legs) = &legs {
-        // The primary leg's stream; each leg's sources are its own, so
-        // the description's are not taken for the session.
-        stream = legs[0].stream.clone();
+    // The group's first leg, where the stream chosen is another of its
+    // legs: what is received alone, and what a fallback to one leg takes.
+    if let Some(primary) = plan.primary.filter(|p| *p != stream) {
+        if !named {
+            described =
+                described.sources(sdp.include_sources(primary.destination).unwrap_or_default());
+        }
+        stream = primary;
+    }
+    let one_leg = (stream.clone(), described.clone());
+    let mut legs = plan.legs;
+    if legs.is_some() {
+        // Each leg's sources are its own, so the description's are not
+        // taken for the session.
         described = described.sources(Vec::new());
     }
     eprintln!("Receiving {stream}");
@@ -2141,14 +2155,31 @@ fn receive(
         options
     };
     let redundancy = RedundancyOptions::new(two_legs.class);
-    let session = match &legs {
-        Some(legs) => ReceiveSession::start_redundant(
-            legs,
+    let two = match &legs {
+        Some(each) => match ReceiveSession::start_redundant(
+            each,
             ReceiveClock::Ptp(ptp.clone()),
             receive_options,
             redundancy,
-            described,
-        )?,
+            described.clone(),
+        ) {
+            Ok(session) => Some(session),
+            Err(error) => {
+                // Played on one leg, as before ST 2022-7, rather than not
+                // at all.
+                eprintln!(
+                    "receive: the stream's legs cannot be received together ({error}); \
+                     receiving its first leg alone (--primary-only says so from the start)."
+                );
+                legs = None;
+                (stream, described) = one_leg.clone();
+                None
+            }
+        },
+        None => None,
+    };
+    let session = match two {
+        Some(session) => session,
         None => ReceiveSession::start_with(
             ReceiveTarget::one(interface, &stream),
             ReceiveClock::Ptp(ptp.clone()),
@@ -2399,6 +2430,11 @@ fn receive(
                         link_offset_ms.map(ms_to_frames),
                         ms_to_frames,
                     );
+                    if legs.is_some() && !stream_timed && link_offset_ms.is_none() {
+                        // Timed by PTP again: the class's allowance, so
+                        // the slower leg's repairs are in time.
+                        link_offset = ms_to_frames(redundancy.network_allowance_ms());
+                    }
                     card_delay = link_offset;
                     card_delay_grows = stream_timed && link_offset_ms.is_none();
                     awaiting_lock = false;

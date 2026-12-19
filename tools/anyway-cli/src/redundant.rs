@@ -43,6 +43,10 @@ pub struct Plan {
     pub legs: Option<Vec<Leg>>,
     /// What to say first, if anything.
     pub note: Option<String>,
+    /// The group's first leg, for a stream sent twice: what is received
+    /// alone (`--primary-only`, or when the legs cannot be received
+    /// together).
+    pub primary: Option<StreamInfo>,
 }
 
 /// The legs of the stream sent twice that `stream` is a leg of, as
@@ -53,13 +57,17 @@ pub struct Plan {
 /// alone, as before ST 2022-7. A stream in no DUP group is received on
 /// one leg, and `secondary` is then said to be unused. A DUP group that
 /// cannot be read as one stream (legs that differ, a missing mid) is said
-/// and its first leg received alone.
+/// and its first leg received alone. `any_source` (a stream found by
+/// name, which one leg receives from any source): a leg whose group and
+/// port no other leg shares is joined for any source, not its section's
+/// sources, so a stale source filter does not silence it.
 pub fn plan(
     sdp: &Sdp,
     stream: &StreamInfo,
     interface: Ipv4Addr,
     secondary: Option<Ipv4Addr>,
     primary_only: bool,
+    any_source: bool,
 ) -> Plan {
     let is_leg = |s: &StreamInfo| (s.destination, s.port) == (stream.destination, stream.port);
     let mut broken = None;
@@ -89,8 +97,13 @@ pub fn plan(
             ),
             (None, None) => None,
         };
-        return Plan { legs: None, note };
+        return Plan {
+            legs: None,
+            note,
+            primary: None,
+        };
     };
+    let primary = Some(pair.streams()[0].clone());
     if primary_only {
         return Plan {
             legs: None,
@@ -99,6 +112,7 @@ pub fn plan(
                  receiving the first alone.",
                 pair.streams().len()
             )),
+            primary,
         };
     }
     let count = pair.streams().len();
@@ -113,7 +127,17 @@ pub fn plan(
             } else {
                 secondary.unwrap_or(interface)
             };
-            Leg::from_sdp(on, sdp, leg)
+            let shared = pair
+                .streams()
+                .iter()
+                .filter(|s| (s.destination, s.port) == (leg.destination, leg.port))
+                .count()
+                > 1;
+            if any_source && !shared {
+                Leg::new(on, leg)
+            } else {
+                Leg::from_sdp(on, sdp, leg)
+            }
         })
         .collect();
     let note = (count > MOST_LEGS).then(|| {
@@ -122,6 +146,7 @@ pub fn plan(
     Plan {
         legs: Some(legs),
         note,
+        primary,
     }
 }
 
@@ -163,7 +188,9 @@ pub fn start_line(legs: &[Leg], class: ReceiverClass, allowance_ms: f64) -> Stri
 }
 
 /// The packets of the stream a leg did not bring: its own loss, and what
-/// it missed while silent or while its interface was away.
+/// it missed while silent or while its interface was away. A silence is
+/// booked when the leg is heard again, so a leg silent now shows what it
+/// missed up to its last silence (its state says it is silent).
 pub fn missed(counts: &LegCounts) -> u64 {
     counts.lost + counts.silent + counts.away
 }
@@ -308,7 +335,7 @@ mod tests {
     #[test]
     fn a_dup_description_is_received_on_both_legs_each_on_its_interface() {
         let sdp = Sdp::parse(&pair_text()).unwrap();
-        let plan = plan(&sdp, &first(&sdp), HERE, Some(THERE), false);
+        let plan = plan(&sdp, &first(&sdp), HERE, Some(THERE), false, false);
         let legs = plan.legs.expect("two legs");
         assert_eq!(plan.note, None);
         assert_eq!(legs.len(), 2);
@@ -332,25 +359,60 @@ mod tests {
         assert_eq!(legs[0].sources, [Ipv4Addr::new(192, 0, 2, 5)]);
         assert_eq!(legs[1].sources, [Ipv4Addr::new(198, 51, 100, 5)]);
         // No second interface: both legs on the one (design ruling 6).
-        let plan = super::plan(&sdp, &first(&sdp), HERE, None, false);
+        let plan = super::plan(&sdp, &first(&sdp), HERE, None, false, false);
         let legs = plan.legs.unwrap();
         assert_eq!((legs[0].interface, legs[1].interface), (HERE, HERE));
         // Found by its second leg: the same pair, primary first.
         let second = sdp.streams().remove(1);
-        let legs = super::plan(&sdp, &second, HERE, None, false).legs.unwrap();
+        let legs = super::plan(&sdp, &second, HERE, None, false, false)
+            .legs
+            .unwrap();
         assert_eq!(legs[0].stream.destination, Ipv4Addr::new(239, 69, 0, 5));
+    }
+
+    #[test]
+    fn found_by_name_a_leg_of_its_own_group_takes_any_source() {
+        let sdp = Sdp::parse(&pair_text()).unwrap();
+        let legs = plan(&sdp, &first(&sdp), HERE, None, false, true)
+            .legs
+            .unwrap();
+        assert!(legs[0].sources.is_empty() && legs[1].sources.is_empty());
+        // Two legs on one group and port: their sources tell them apart.
+        let text = pair_text()
+            .replace("239.70.0.6", "239.69.0.5")
+            .replace("m=audio 5006", "m=audio 5004");
+        let sdp = Sdp::parse(&text).unwrap();
+        let legs = plan(&sdp, &first(&sdp), HERE, None, false, true)
+            .legs
+            .unwrap();
+        assert_eq!(legs[0].sources, [Ipv4Addr::new(192, 0, 2, 5)]);
+        assert_eq!(legs[1].sources, [Ipv4Addr::new(198, 51, 100, 5)]);
+    }
+
+    #[test]
+    fn the_primary_is_the_groups_first_leg_whatever_the_section_order() {
+        let text = pair_text().replace(
+            "a=group:DUP primary secondary",
+            "a=group:DUP secondary primary",
+        );
+        let sdp = Sdp::parse(&text).unwrap();
+        let plan = plan(&sdp, &first(&sdp), HERE, None, true, false);
+        assert_eq!(
+            plan.primary.unwrap().destination,
+            Ipv4Addr::new(239, 70, 0, 6)
+        );
     }
 
     #[test]
     fn primary_only_and_a_stream_sent_once_take_one_leg_and_say_why() {
         let sdp = Sdp::parse(&pair_text()).unwrap();
-        let plan = plan(&sdp, &first(&sdp), HERE, Some(THERE), true);
+        let plan = plan(&sdp, &first(&sdp), HERE, Some(THERE), true, false);
         assert!(plan.legs.is_none());
         assert!(plan.note.unwrap().contains("--primary-only"));
         let sdp = Sdp::parse(&one_text()).unwrap();
-        let plan = super::plan(&sdp, &first(&sdp), HERE, None, false);
+        let plan = super::plan(&sdp, &first(&sdp), HERE, None, false, false);
         assert!(plan.legs.is_none() && plan.note.is_none());
-        let plan = super::plan(&sdp, &first(&sdp), HERE, Some(THERE), false);
+        let plan = super::plan(&sdp, &first(&sdp), HERE, Some(THERE), false, false);
         assert!(plan.legs.is_none());
         assert!(plan.note.unwrap().contains("not sent twice"));
     }
@@ -365,7 +427,7 @@ mod tests {
             1,
         );
         let sdp = Sdp::parse(&text).unwrap();
-        let plan = plan(&sdp, &first(&sdp), HERE, None, false);
+        let plan = plan(&sdp, &first(&sdp), HERE, None, false, false);
         assert!(plan.legs.is_none());
         let note = plan.note.unwrap();
         assert!(note.contains("cannot be received as one stream"), "{note}");
@@ -384,7 +446,7 @@ mod tests {
             ));
         }
         let sdp = Sdp::parse(&text).unwrap();
-        let plan = plan(&sdp, &first(&sdp), HERE, None, false);
+        let plan = plan(&sdp, &first(&sdp), HERE, None, false, false);
         assert_eq!(plan.legs.unwrap().len(), MOST_LEGS);
         assert!(plan.note.unwrap().contains("first 4"));
     }
@@ -399,7 +461,7 @@ mod tests {
     #[test]
     fn the_start_line_names_each_leg_its_interface_and_the_class() {
         let sdp = Sdp::parse(&pair_text()).unwrap();
-        let legs = plan(&sdp, &first(&sdp), HERE, Some(THERE), false)
+        let legs = plan(&sdp, &first(&sdp), HERE, Some(THERE), false, false)
             .legs
             .unwrap();
         assert_eq!(

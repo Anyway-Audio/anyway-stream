@@ -714,7 +714,7 @@ mod tests {
                 session_id: 78
             }
         );
-        // Withdrawn: no longer found by its key.
+        // Another session's key finds nothing.
         let gone = SessionKey::Sap {
             origin: IpAddr::V4(origin),
             session_id: 79,

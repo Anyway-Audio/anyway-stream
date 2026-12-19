@@ -209,3 +209,44 @@ fn discover_shows_a_pair_once() {
         ours[0]
     );
 }
+
+/// A second leg that cannot be opened (its interface is no address of
+/// this machine: a documentation address, never sent to): the stream is
+/// received on the first leg alone, saying why, rather than not at all.
+#[test]
+fn legs_that_cannot_be_received_together_fall_back_to_the_first() {
+    if !loopback_multicast() {
+        return;
+    }
+    let dir = scratch("fallback");
+    let sdp = dir.join("pair.sdp");
+    std::fs::write(
+        &sdp,
+        "v=0\r\no=- 81 1 IN IP4 127.0.0.1\r\ns=Fallback\r\nt=0 0\r\n\
+         a=group:DUP primary secondary\r\n\
+         m=audio 5004 RTP/AVP 97\r\nc=IN IP4 239.69.250.117/0\r\n\
+         a=rtpmap:97 L24/48000/2\r\na=ptime:1\r\na=mediaclk:direct=0\r\na=mid:primary\r\n\
+         m=audio 5004 RTP/AVP 97\r\nc=IN IP4 239.69.250.118/0\r\n\
+         a=rtpmap:97 L24/48000/2\r\na=ptime:1\r\na=mediaclk:direct=0\r\na=mid:secondary\r\n",
+    )
+    .unwrap();
+    let output = anyway(&[
+        "receive",
+        "--sdp",
+        sdp.to_str().unwrap(),
+        "--seconds",
+        "1",
+        "--secondary-interface",
+        "192.0.2.77",
+    ])
+    .output()
+    .expect("receive runs");
+    std::fs::remove_dir_all(&dir).ok();
+    let (out, err) = text(&output);
+    assert!(output.status.success(), "{err}");
+    assert!(
+        err.contains("cannot be received together") && err.contains("first leg alone"),
+        "{err}"
+    );
+    assert!(!out.contains("| legs "), "{out}");
+}
