@@ -4770,15 +4770,16 @@ mod tests {
         let mut p = writing_card(288);
         p.writing_for(100 * MS, Some(60));
         let from = p.cuts();
-        // The card's writes stop for 8 ms (384 frames), past the lag of
-        // 192 but within the lag and the wait (480).
-        p.writing_for(8 * MS, None);
+        // The card's writes stop for 6 ms (288 frames): with the 60 they
+        // trailed by and up to a pass more, past the lag of 192 but within
+        // the lag and the wait (480).
+        p.writing_for(6 * MS, None);
         p.writing_for(100 * MS, Some(60));
         let sent = p.sent_from(from);
         assert!(sent.len() >= 100, "{}", sent.len());
         assert!(sent.iter().all(|&(_, silent)| !silent), "a packet with silence");
         let late = sent.iter().map(|&(late, _)| late).max().unwrap();
-        assert!(late >= 3 * MS && late <= 10 * MS, "latest {late} ns");
+        assert!(late >= MS && late <= 8 * MS, "latest {late} ns");
         // On time again once the card has caught up.
         assert!(sent[sent.len() - 50..].iter().all(|&(late, _)| late < PACKET_NS));
         // Stamped the lag and the margin back, throughout.
@@ -4798,7 +4799,7 @@ mod tests {
         let mut p = writing_card(0);
         p.writing_for(100 * MS, Some(60));
         let from = p.cuts();
-        p.writing_for(8 * MS, None);
+        p.writing_for(6 * MS, None);
         p.writing_for(100 * MS, Some(60));
         let sent = p.sent_from(from);
         assert!(sent.iter().any(|&(_, silent)| silent));
