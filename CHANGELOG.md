@@ -10,20 +10,7 @@ and Anyway Card (the sound cards) on 2026-12-17. Entries below this note
 that name `paradiso`, `paradiso-proto` and the other old names were written
 under them and stay as written.
 
-## Anyway Stream 0.1.0-beta.4 and the crates released with it (2026-12-19)
-
-### Versions of this release
-
-| Crate | Previous | This release |
-|---|---|---|
-| `anyway-stream` | 0.1.0-beta.3 | 0.1.0-beta.4 |
-| `anyway-stream-audio` | 0.1.0-beta.3 | 0.1.0-beta.4 |
-| `anyway-stream-proto` | 0.1.0-beta.3 | 0.1.0-beta.4 (additions-only line kept; the change is `Debug` output, below) |
-| `anyway-card-bridge` | 0.1.0-beta.3 | 0.1.0-beta.4 |
-| `anyway-cli` | 0.1.0-beta.3 | 0.1.0-beta.4 |
-| `anyway-dns` | 0.1.0-beta.2 | unchanged (one condition rewritten for a newer clippy, same behaviour) |
-| `anyway-card-layout` | 0.1.0-alpha.5 | unchanged |
-| `anyway-card` | 0.1.0-alpha.6 | unchanged |
+## Unreleased
 
 ### Added: SMPTE ST 2110-30 descriptions
 
@@ -66,6 +53,21 @@ under them and stay as written.
   as it starts and stops (two processes on loopback); packets up to 20
   packet times out of place at 125 µs all placed (AES67 clause 7.5), by
   a receiver timed from the stream.
+
+## Anyway Stream 0.1.0-beta.4 and the crates released with it (2026-12-19)
+
+### Versions of this release
+
+| Crate | Previous | This release |
+|---|---|---|
+| `anyway-stream` | 0.1.0-beta.3 | 0.1.0-beta.4 |
+| `anyway-stream-audio` | 0.1.0-beta.3 | 0.1.0-beta.4 |
+| `anyway-stream-proto` | 0.1.0-beta.3 | 0.1.0-beta.4 (additions-only line kept; the change is `Debug` output, below) |
+| `anyway-card-bridge` | 0.1.0-beta.3 | 0.1.0-beta.4 |
+| `anyway-cli` | 0.1.0-beta.3 | 0.1.0-beta.4 |
+| `anyway-dns` | 0.1.0-beta.2 | unchanged (one condition rewritten for a newer clippy, same behaviour) |
+| `anyway-card-layout` | 0.1.0-alpha.5 | unchanged |
+| `anyway-card` | 0.1.0-alpha.6 | unchanged |
 
 ### Added: `anyway doctor` (`anyway-cli`)
 
