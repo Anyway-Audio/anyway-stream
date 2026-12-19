@@ -77,7 +77,9 @@ names, under AGPL-3.0-or-later: `anyway-stream`, `anyway-stream-audio`,
 and the Mac card crates stay as they are. Its changes: the best clock leads
 (an Anyway clock serves by quality at priority1 250, and announces its
 measured steadiness), a sound device with no clock of its own is held to its
-rate, and `a=crypto` keys are left out of `Debug` output. The release,
+rate, and `a=crypto` keys are left out of `Debug` output. `anyway doctor`
+(#102, `anyway-cli` only) was merged after #99 and ships in 0.1.0-beta.4,
+which is published from `main` by `publish.yml`. The release,
 its tag and the hardware checks of RELEASING.md are still to do.
 
 ## The sound cards' own track
