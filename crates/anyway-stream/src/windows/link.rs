@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Chase Fiore
+
 //! The kind of link of the adapter holding an IPv4 address, from
 //! `GetAdaptersAddresses` and `GetIfEntry2`. The rules are
 //! [`crate::net::windows_adapter_kind`]; this is the thin layer that reads
