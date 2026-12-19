@@ -12,9 +12,13 @@ What is different about it:
   AES67 stream (`anyway receive "name" --stream-clock`; see "State").
   Sending, and following PTP, stay on a wired link.
 - **It is written against the text of the standards.** The code has been
-  read clause by clause against AES67-2023, SMPTE ST 2110-30 (Level A) and
-  ST 2059-2, and IEEE 1588-2019. Nobody has certified it, it does not meet
-  every clause yet, and what is not built is listed under "State".
+  read clause by clause against AES67-2023, SMPTE ST 2110-30, ST 2110-10
+  and ST 2059-2, and IEEE 1588-2019. For ST 2110-30 it implements levels
+  A to CX, shown against hardware at Level A only and on loopback for the
+  rest: [docs/st2110-30.md](docs/st2110-30.md) says clause by clause what
+  is met, how it is shown, and what is not covered. Nobody has certified
+  it, it does not meet every clause yet, and what is not built is listed
+  under "State".
 - **It is tested against real hardware:** Dante devices in AES67 mode, with
   the figures under "Measured".
 - **It is a library first,** with a command and a sound card (macOS and
@@ -93,9 +97,12 @@ and [docs/linux-sound-card.md](docs/linux-sound-card.md).
 
 **Versions.** The path was alpha.N, now `0.1.0-beta.4`, then release
 candidates, then 1.0. 1.0 needs ST 2110-30, ST 2022-7 and Windows support.
-Of these, ST 2022-7 is built so far for sending and, in the library only,
-for receiving, tested on loopback only (see "Sending on two networks"
-below). What is frozen at beta 1:
+ST 2110-30 is built: levels A to CX for sending and receiving, with the
+ST 2059-2 follower profile, against hardware at Level A only (48 kHz,
+1 ms) and on loopback for the rest; what is met and what is not is in
+[docs/st2110-30.md](docs/st2110-30.md). ST 2022-7 is built for sending
+and, in the library only, for receiving, tested on loopback only (see
+"Sending on two networks" below). What is frozen at beta 1:
 [docs/stability.md](docs/stability.md). Severity of defects: [docs/SEVERITY.md](docs/SEVERITY.md). Every command and flag: [docs/COMMAND.md](docs/COMMAND.md).
 
 ## Help wanted: hardware and setups we could not test
@@ -1299,8 +1306,23 @@ failure, but the bridge does not yet surface it to its host, and does not
 retime (`BridgeConfig::retime_on_sync_failure` is off by default), since
 timed from its packets a receive is silent on the card until W7a. Tested by simulation
 and on loopback with a host clock run 200 ppm fast; not yet with two real
-grandmasters. A stream naming only traceable time (`ptp=…:traceable`) is
-still accepted whatever the grandmaster followed announces.
+grandmasters. A stream naming only traceable time (`ptp=…:traceable`, or
+the 2017 form `ptp=traceable`) is still accepted whatever the grandmaster
+followed announces.
+
+A sender says traceable time when its grandmaster does (SMPTE ST 2110-10
+clause 8.2): while the followed grandmaster's Announce says the PTP
+timescale, timeTraceable and a clockAccuracy of 250 ns or better, the
+description has `a=ts-refclk:ptp=IEEE1588-2008:traceable` in place of
+the grandmaster and domain, and names them again when that ends; each
+change is a new version, announced at once (and written again by
+`--sdp-out`). AES67 devices and computers do not say traceable, so with
+them nothing changes. `send --name-grandmaster` keeps the named form.
+Tested with simulated Announces only; no traceable grandmaster has been
+tried. `send --channel-order` (ST 2110-30 clause 6.2.2, for example
+`51,ST`) and `send --timestamp-mode` (`TSMODE=NEW` and `TSDELAY`, ST
+2110-10 clause 8.7) add an `a=fmtp` line; neither is written by default,
+and no device's reaction to one has been tried.
 
 RAVENNA sessions are found over multicast DNS and their descriptions
 fetched over RTSP, so `discover` and `receive` see devices that do not
@@ -1470,7 +1492,7 @@ only, so only 48 kHz L24 1 ms has been tried against hardware.
 | L20 (RFC 3190, not AES67), the same rates and packet times | loopback, bit for bit (20-bit values); a packet whose odd sample count leaves the last byte half used is unit-tested only (Anyway Stream never sends one) | loopback, bit for bit; `--payload-type` 120 by default |
 | F32, Anyway Stream's 32-bit float (`x.anyway-F32`): Anyway Stream to Anyway Stream only | loopback, bit for bit at 48, 96 and 192 kHz, 125 µs and 1 ms | loopback, bit for bit; payload type 122 by default |
 | AM824 (SMPTE ST 2110-31, AES3), 44.1, 48, 96 kHz, 1 ms or 125 µs, whole AES3 signals | loopback, bit for bit (24-bit values) once each signal plays; muted while its channel status says it is not PCM (see below) | loopback; payload type 121 by default; other rates, packet times and odd channel counts refused |
-| 125 µs, more than 8 channels (ST 2110-30 levels C, CX) | taken up to 1,440 bytes of audio a packet; tested at 9, 32 and 64 channels at 48 kHz and 9, 16 and 32 at 96 kHz | the same; pacing measured by hand (an ignored test): lateness about 39 µs on average, up to 0.2 to 1.8 ms without real-time priority |
+| 125 µs, more than 8 channels (the formats of ST 2110-30 levels C, CX) | every count from 1 to 64 at 48 kHz and 1 to 32 at 96 kHz received bit for bit (with the 1 ms counts of Table 3: every combination of its rows); datagrams up to 8,952 bytes taken | the same counts, from 1,440 bytes of audio a packet at most; pacing measured by hand (an ignored test): lateness about 39 µs on average, up to 0.2 to 1.8 ms without real-time priority |
 | 352.8, 384 kHz | taken, untested | refused |
 | more than 1,440 bytes of audio a packet | taken up to 8,952 bytes of UDP payload, untested | refused (AES67 clause 6.3) |
 

@@ -409,7 +409,8 @@ enum Command {
         secondary_port: Option<u16>,
         /// Write the stream's description (SDP) to this file, or to
         /// standard output for `-`, when the stream starts and again at
-        /// each new version (a new grandmaster). A file is replaced whole
+        /// each new version (a new grandmaster, or its time becoming or
+        /// ceasing to be traceable). A file is replaced whole
         /// (written beside it, then renamed over it). With `-` standard
         /// output carries the description only, and the status lines go
         /// to standard error. For a receiver given the description by
