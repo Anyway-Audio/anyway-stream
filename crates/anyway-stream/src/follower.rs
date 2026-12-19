@@ -966,9 +966,8 @@ struct Heard {
     rank: Rank,
 }
 
-/// What the best master clock algorithm compares, as [`Announce::rank`]
-/// gives it.
-pub(crate) type Rank = (u8, u8, u8, u16, u8, ClockIdentity);
+// What the best master clock algorithm compares, as `Announce::rank` gives it.
+pub(crate) use anyway_stream_proto::ptp::Rank;
 
 impl Heard {
     /// How long after its last Announce it may still be there: never less

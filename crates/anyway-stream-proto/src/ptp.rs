@@ -214,6 +214,11 @@ pub struct Announce {
     pub time_source: u8,
 }
 
+/// What [`Announce::rank`] gives, compared as a tuple: lower is better.
+/// priority1, clockClass, clockAccuracy, offsetScaledLogVariance,
+/// priority2, grandmaster identity.
+pub type Rank = (u8, u8, u8, u16, u8, ClockIdentity);
+
 impl Announce {
     /// Ordering key for the best master clock comparison: lower is better.
     ///
@@ -224,7 +229,7 @@ impl Announce {
     /// rule that an Announce with stepsRemoved of 255 or more is not
     /// considered at all (9.3.2.5; TO VERIFY), which callers apply
     /// themselves.
-    pub fn rank(&self) -> (u8, u8, u8, u16, u8, ClockIdentity) {
+    pub fn rank(&self) -> Rank {
         (
             self.priority1,
             self.clock_class,

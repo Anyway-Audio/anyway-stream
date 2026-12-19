@@ -23,12 +23,18 @@ new value at its next pass (every 2 ms), not at the next interval; a
 follower the change makes better than its master takes the role over
 carrying the master's time on (`Serving { carried_on: true }`), so nothing
 steps; a clock lowered behind another yields to it once that one
-qualifies. A better clock that was following it is not told: it takes
-over at its receipt time-out, carrying the time on (simulated: 5.0 s
-after the change, with both serving the same time for 1.0 s). Refused, with the reason, for a clock
-that only follows. `PtpService::advertised` gives the new value at once,
+qualifies. A better clock that was following it hears the worse Announce
+and takes the role over carrying the time on: at once if locked, else once
+locked, following on meanwhile (simulated: within 5 ms, or 830 ms when not
+yet locked; both serve the same time for 1.0 s; nothing steps). A clock
+that announces worse than it did is also forgotten as one that holds a
+clock back from serving. Refused, with the reason, by `PtpService` for a
+clock that only follows; `OrdinaryClock::set_priority1` does nothing to
+one. `PtpService::advertised` gives the new value at once,
 `PtpEvent::Priority1Changed` says it, and `OrdinaryClock::priority1`
 reads it. `PtpEvent` gains that variant (it is `#[non_exhaustive]`).
+`anyway-stream-proto` adds `ptp::Rank`, the type `Announce::rank`
+returns (the same tuple, now named).
 
 ### Fixed: `anyway` stops on SIGTERM, SIGHUP and (Windows) console close
 

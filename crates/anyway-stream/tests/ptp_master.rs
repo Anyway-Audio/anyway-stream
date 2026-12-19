@@ -613,6 +613,29 @@ fn a_follower_pinned_at_run_time_leads_carrying_the_time_without_restarting() {
     assert_eq!(clock.status().role, Role::Master);
     println!("measured: {before} ns from the child's time when pinned");
     assert!(before.abs() < 1_000_000, "{before}");
+    // Nothing stepped on either side: not this clock as it took over, not
+    // the child as it yielded and followed.
+    let ours: Vec<PtpEvent> = clock
+        .events(&mut cursor)
+        .into_iter()
+        .map(|t| t.event)
+        .chain(events)
+        .collect();
+    assert!(
+        !ours
+            .iter()
+            .any(|e| matches!(e, PtpEvent::TimeStepped { .. })),
+        "{ours:?}"
+    );
+    let theirs = server.heard.lock().unwrap().events.clone();
+    assert!(
+        !theirs.iter().any(|e| e.starts_with("TimeStepped")),
+        "{theirs:?}"
+    );
+    // The child, following, now gives the time this clock serves.
+    let after = offset_now(&clock, &server, delta).expect("both give a time");
+    println!("measured: {after} ns from the child's time after it yielded");
+    assert!(after.abs() < 1_000_000, "{after}");
 }
 
 /// Waits until `until` holds of the service's snapshot, at most
