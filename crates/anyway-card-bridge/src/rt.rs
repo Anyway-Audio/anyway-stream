@@ -4837,10 +4837,15 @@ mod tests {
                 let Some(card) = self.bench.engine.line.card_frame(*stamp) else {
                     return false;
                 };
-                samples.as_chunks::<2>().0.iter().enumerate().all(|(i, row)| {
-                    let at = (card + i as i64) as u64;
-                    *row == [output(at, 0), output(at, 1)]
-                })
+                samples
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .enumerate()
+                    .all(|(i, row)| {
+                        let at = (card + i as i64) as u64;
+                        *row == [output(at, 0), output(at, 1)]
+                    })
             })
         }
     }
