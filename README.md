@@ -34,8 +34,9 @@ The sound cards stay alpha. The path is beta, then release candidates, then
 
 On main, not yet released ([CHANGELOG.md](CHANGELOG.md), "Unreleased"):
 every PTP clock now sends PTP version 2.1 by default (**Breaking** on the
-wire; `--ptp-minor-version 0` sends 2.0), and senders can say traceable
-time, channel order and timestamp mode in their descriptions (ST 2110-30).
+wire; `--ptp-minor-version 0` sends 2.0); a sender's description says
+traceable time when its grandmaster does, and can declare channel order and
+timestamp mode (`send --channel-order`, `--timestamp-mode`; ST 2110-30).
 
 ## Install
 
