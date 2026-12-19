@@ -962,7 +962,13 @@ struct Heard {
     last_ns: i64,
     gaps: Gaps,
     stated_log: i8,
+    /// How its last Announce ranks ([`Announce::rank`]).
+    rank: Rank,
 }
+
+/// What the best master clock algorithm compares, as [`Announce::rank`]
+/// gives it.
+pub(crate) type Rank = (u8, u8, u8, u16, u8, ClockIdentity);
 
 impl Heard {
     /// How long after its last Announce it may still be there: never less
@@ -1021,6 +1027,7 @@ impl ServeGuard {
             record.gaps.push(now_ns.saturating_sub(record.last_ns));
             record.last_ns = now_ns;
             record.stated_log = stated_log;
+            record.rank = announce.rank();
             return;
         }
         // Full: a clock heard fewest times goes, the one heard longest ago
@@ -1039,6 +1046,7 @@ impl ServeGuard {
             last_ns: now_ns,
             gaps: Gaps::default(),
             stated_log,
+            rank: announce.rank(),
         });
     }
 
@@ -1054,6 +1062,13 @@ impl ServeGuard {
     fn forget(&mut self, now_ns: i64) {
         self.heard
             .retain(|h| now_ns.saturating_sub(h.last_ns) <= RECORD_KEPT_NS);
+    }
+
+    /// Forgets every clock whose last Announce does not rank better than
+    /// `own`: for a clock whose own rank just changed (a new priority1),
+    /// so that a clock it now outranks does not hold it back.
+    pub(crate) fn forget_not_better_than(&mut self, own: Rank) {
+        self.heard.retain(|h| h.rank < own);
     }
 
     /// Forgets `port`: a master found unusable ([`Follower::barred`]),

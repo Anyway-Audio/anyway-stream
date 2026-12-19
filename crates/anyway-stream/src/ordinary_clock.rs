@@ -773,6 +773,14 @@ pub enum PtpEvent {
         /// The longest send among them, in nanoseconds.
         slowest_send_ns: i64,
     },
+    /// The priority1 this clock announces was changed while it ran
+    /// ([`OrdinaryClock::set_priority1`]), from `from` to `to`.
+    Priority1Changed {
+        /// The priority1 announced before.
+        from: u8,
+        /// The priority1 announced from now on.
+        to: u8,
+    },
 }
 
 /// An event, when it happened, and its number.
@@ -2038,6 +2046,57 @@ impl OrdinaryClock {
             self.follower.forget_master();
             self.rejoining = false;
         }
+    }
+
+    /// The priority1 this clock announces now: [`ClockConfig::priority1`],
+    /// or the last [`OrdinaryClock::set_priority1`].
+    pub fn priority1(&self) -> u8 {
+        self.config.priority1
+    }
+
+    /// Announces `priority1` from now on, without starting over: for a
+    /// host that pins this clock to lead (or to stand behind the one that
+    /// does) while it runs, or unpins it. Says
+    /// [`PtpEvent::Priority1Changed`]; the same value again does nothing.
+    ///
+    /// - **Serving**: the next [`OrdinaryClock::poll`] sends an Announce
+    ///   with the new value at once, not at the next interval, so the
+    ///   network hears it within one poll. If the change makes a clock it
+    ///   hears better than this one, it yields to that clock once it
+    ///   qualifies, as to any better clock.
+    /// - **Following a master this now outranks**: it takes the role over
+    ///   carrying the followed time on ([`PtpEvent::Serving`] with
+    ///   `carried_on`), as a clock back from a sleep does, at the next poll
+    ///   if it is locked and has listened, else once it has; the old master
+    ///   hears the better Announce and yields to the same time. No step.
+    /// - **Following a master still better**: it goes on following.
+    ///
+    /// Better clocks remembered for holding this clock back from serving
+    /// ([`NotServing::HeardBetterClock`]) that it now outranks are
+    /// forgotten. A clock that only follows ([`ClockConfig::master_capable`]
+    /// false) takes the value but never announces it.
+    pub fn set_priority1(&mut self, priority1: u8, now_ns: i64) {
+        let from = self.config.priority1;
+        if priority1 == from {
+            return;
+        }
+        self.config.priority1 = priority1;
+        self.guard
+            .forget_not_better_than(self.own_announce().rank());
+        if priority1 < from && self.config.master_capable {
+            self.rejoining = true;
+        }
+        if self.role == Role::Master {
+            self.next_announce = now_ns;
+        }
+        self.push(
+            now_ns,
+            PtpEvent::Priority1Changed {
+                from,
+                to: priority1,
+            },
+        );
+        self.update_role(now_ns);
     }
 
     /// Whether the Announces from now on state the UTC offset as valid
@@ -5276,6 +5335,145 @@ mod tests {
     /// give the figure the review measured on that commit, with a master
     /// sending Sync every 0.125 s. Anything that changes these changes
     /// what a follow-only user sees.
+    /// The Announce priority1s clock `index` sent in `sent[from..]`.
+    fn announced_priority1(network: &Network, from: usize, index: u8) -> Vec<u8> {
+        network.sent[from..]
+            .iter()
+            .filter_map(|bytes| match ptp::parse(bytes) {
+                Ok((header, Message::Announce(announce))) if header.source == identity(index) => {
+                    Some(announce.priority1)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_serving_clock_announces_a_new_priority1_at_the_next_poll() {
+        let mut network = Network::new(vec![clock(1, true, COMPUTER_PRIORITY1, 1_000)]);
+        network.run(8.5);
+        assert_eq!(network.role(0), Role::Master);
+        // Mid-interval: the last Announce went less than a second ago.
+        let sent = network.sent.len();
+        let now = network.now;
+        network.clocks[0].set_priority1(2, now);
+        let due = network.clocks[0].poll(now);
+        let announce = due
+            .iter()
+            .find_map(|t| match ptp::parse(&t.bytes) {
+                Ok((_, Message::Announce(a))) => Some(a),
+                _ => None,
+            })
+            .expect("an Announce at once");
+        assert_eq!(announce.priority1, 2);
+        assert_eq!(network.clocks[0].priority1(), 2);
+        assert_eq!(network.sent.len(), sent);
+        assert_eq!(
+            all_events(&network.clocks[0]).last(),
+            Some(&PtpEvent::Priority1Changed { from: 250, to: 2 })
+        );
+        // The same value again changes nothing and says nothing.
+        let events = all_events(&network.clocks[0]).len();
+        network.clocks[0].set_priority1(2, now);
+        assert_eq!(all_events(&network.clocks[0]).len(), events);
+    }
+
+    #[test]
+    fn a_follower_pinned_above_its_master_takes_over_carrying_its_time() {
+        // Two computers by quality: the lower identity leads.
+        let mut network = Network::new(vec![
+            clock(1, true, COMPUTER_PRIORITY1, 1_000),
+            clock(2, true, COMPUTER_PRIORITY1, 5_000),
+        ]);
+        network.run(20.0);
+        assert_eq!(
+            (network.role(0), network.role(1)),
+            (Role::Master, Role::Follower)
+        );
+        let generation = network.clocks[0].status().generation;
+
+        let now = network.now;
+        network.clocks[1].set_priority1(2, now);
+        // Locked and done listening: it leads at the next poll, without
+        // waiting out the old master it now outranks.
+        let jump_1 = run_watching(&mut network, 1, 0.1);
+        assert_eq!(network.role(1), Role::Master);
+        assert!(all_events(&network.clocks[1]).contains(&PtpEvent::Serving { carried_on: true }));
+        let jump_0 = run_watching(&mut network, 0, 15.0);
+        assert_eq!(
+            (network.role(0), network.role(1)),
+            (Role::Follower, Role::Master)
+        );
+        assert!(
+            jump_0.abs() < 1_000 && jump_1.abs() < 1_000,
+            "{jump_0} {jump_1}"
+        );
+        assert!((network.time(0) - network.time(1)).abs() < 1_000);
+        // The old leader yielded to the same time: no step.
+        assert_eq!(network.clocks[0].status().generation, generation);
+        assert_eq!(announced_priority1(&network, 0, 2).last(), Some(&2));
+    }
+
+    #[test]
+    fn a_pinned_leader_unpinned_behind_another_hands_over_without_a_step() {
+        let mut network = Network::new(vec![
+            clock(1, true, 2, 1_000),
+            clock(2, true, COMPUTER_PRIORITY1, 5_000),
+        ]);
+        network.run(20.0);
+        assert_eq!(
+            (network.role(0), network.role(1)),
+            (Role::Master, Role::Follower)
+        );
+        let now = network.now;
+        // Behind the other now, whatever the identities.
+        network.clocks[0].set_priority1(251, now);
+        let jump_1 = run_watching(&mut network, 1, 30.0);
+        assert_eq!(
+            (network.role(0), network.role(1)),
+            (Role::Follower, Role::Master)
+        );
+        assert!(all_events(&network.clocks[1]).contains(&PtpEvent::Serving { carried_on: true }));
+        assert!(jump_1.abs() < 1_000, "{jump_1}");
+        assert!((network.time(0) - network.time(1)).abs() < 1_000);
+    }
+
+    #[test]
+    fn a_pinned_primary_and_backup_lead_in_turn_over_clocks_by_quality() {
+        // Primary 2, backup 3, two computers by quality at 250; the
+        // computers have the better identities, which must not matter.
+        let mut network = Network::new(vec![
+            clock(1, true, COMPUTER_PRIORITY1, 1_000),
+            clock(2, true, COMPUTER_PRIORITY1, 2_000),
+            clock(8, true, 3, 3_000),
+            clock(9, true, 2, 4_000),
+        ]);
+        network.run(20.0);
+        let roles = |n: &Network| (0..4).map(|i| n.role(i)).collect::<Vec<_>>();
+        use Role::{Follower as F, Master as M};
+        assert_eq!(roles(&network), [F, F, F, M]);
+        // The primary goes: the backup leads, carrying its time.
+        network.running[3] = false;
+        network.run(20.0);
+        assert_eq!(roles(&network)[..3], [F, F, M]);
+        assert!(all_events(&network.clocks[2]).contains(&PtpEvent::Serving { carried_on: true }));
+    }
+
+    #[test]
+    fn a_clock_that_only_follows_takes_a_priority1_but_never_serves() {
+        let leader = clock(1, true, COMPUTER_PRIORITY1, 1_000);
+        let mut network = Network::new(vec![leader, clock(2, false, 0, 5_000)]);
+        network.run(15.0);
+        let now = network.now;
+        network.clocks[1].set_priority1(1, now);
+        network.run(15.0);
+        assert_eq!(
+            (network.role(0), network.role(1)),
+            (Role::Master, Role::Follower)
+        );
+        assert!(announced_priority1(&network, 0, 2).is_empty());
+    }
+
     mod against_alpha4 {
         use super::*;
 

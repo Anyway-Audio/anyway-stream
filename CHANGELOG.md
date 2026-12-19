@@ -12,6 +12,21 @@ under them and stay as written.
 
 ## Unreleased
 
+### Added: priority1 changed at run time (clock pinning)
+
+`PtpService::set_priority1` and `OrdinaryClock::set_priority1` change the
+priority1 a clock announces while it runs, without restarting PTP: for a
+host that pins a clock to lead (or to stand behind the one that does), as
+Anyway Route's clock roles will. A serving clock sends an Announce with the
+new value at its next pass (every 2 ms), not at the next interval; a
+follower the change makes better than its master takes the role over
+carrying the master's time on (`Serving { carried_on: true }`), so nothing
+steps; a clock lowered behind another yields to it once that one
+qualifies, as to any better clock. Refused, with the reason, for a clock
+that only follows. `PtpService::advertised` gives the new value at once,
+`PtpEvent::Priority1Changed` says it, and `OrdinaryClock::priority1`
+reads it. `PtpEvent` gains that variant (it is `#[non_exhaustive]`).
+
 ### Changed: PTP 2.1 is sent everywhere by default
 
 What other equipment sees (**Breaking** on the wire for every PTP clock
