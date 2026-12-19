@@ -12,6 +12,74 @@ under them and stay as written.
 
 ## Unreleased
 
+### Changed: PTP 2.1 is sent everywhere by default
+
+What other equipment sees (**Breaking** on the wire for every PTP clock
+at its defaults: at 2.1 controlField is now 0, in every command and API,
+`ptp`, `receive`, `send`, `card`, `PtpService::start_with`,
+`PtpService::start`, `PtpConfig`, `ClockConfig` and the card bridge; and
+`card`, the card bridge and `PtpService::start` now send 2.1, not 2.0):
+every PTP clock in this workspace now sends PTP version 2.1 (IEEE 1588-2019,
+minorVersionPTP 1, header octet 1 0x12) unless told to send 2.0. `ptp`,
+`receive`, `send` and `PtpService::start_with` already did; `card`, the
+card bridge and `PtpService::start` (from `PtpOptions`) sent 2.0 and now
+send 2.1 too. Receiving is unchanged: any minor version of PTP 2 is
+accepted (IEEE 1588-2019 19.2) and any other versionPTP dropped, and the
+best master clock algorithm compares the data sets alone, so the better
+clock leads whatever its version.
+
+Every message and field sent was checked against IEEE 1588-2019 13.3 to
+13.8 (header, suffix and the five message bodies): one changes. At 2.1,
+controlField (header octet 32) is now 0 in every message (13.3.2.13: the
+2008 values are kept only for the version 1 hardware option of C.4.2,
+which is not offered; 1588-2019 receivers ignore it, older gear might
+not, and the planned checks below cover that only in part); at 2.0 it
+keeps the 2008 values (0 Sync, 1 Delay_Req, 2 Follow_Up, 3 Delay_Resp,
+5 Announce). Unchanged and as 2019 asks: majorSdoId and
+minorSdoId 0, messageTypeSpecific 0, the reserved Announce octet 0,
+Announce correctionField 0, Delay_Req logMessageInterval 0x7F, flag bits
+not in use FALSE (octet 0 bit 7, the 2008 security bit; the
+profile-specific bits; alternateMasterFlag; synchronizationUncertain,
+new in 2019 and optional, not implemented). No TLV is sent.
+
+Tried against hardware: a 2008-only device has followed our 2.1
+messages with the 2008 controlField values (see 0.1.0-beta.2). With
+controlField 0 at 2.1, only our Delay_Req path to a 2008-only device is
+to be tried (the device leads and answers it; that check has not run
+yet). A 2008-only device following our Sync, Follow_Up and Announce
+with controlField 0 is untried, until an optional check run with the
+owner present.
+
+To send 2.0, for older gear that drops 2.1: `--ptp-minor-version 0`, or
+`ptp_minor_version = 0` in `PtpConfig`, `PtpOptions`, `BridgeConfig` or
+`ClockConfig`.
+
+- **`anyway` command**: `card` takes `--ptp-minor-version 0|1` (default
+  1) as `ptp`, `receive` and `send` do (it refused 1). Every command that
+  runs PTP says which version it sends as it starts (`PTP: sends version
+  2.1 (IEEE 1588-2019); ...` or `PTP: sends version 2.0 (IEEE 1588-2008),
+  as --ptp-minor-version 0 asks; ...`), and the grandmaster line ends with
+  it: `PTP grandmaster (this machine) <id> (v2.1)` (was: no version).
+- **`anyway-stream`** (additions, and changes of behaviour):
+  `PtpOptions::ptp_minor_version` (default 1) and
+  `ClockStatus::ptp_minor_version` (the version this clock sends).
+  **Changed behaviour:** `PtpService::start` writes 2.1 by default (was
+  2.0); at minor version 1 `OrdinaryClock` writes controlField 0 (was the
+  2008 values).
+- **`anyway-card-bridge`** (addition, and a change of behaviour):
+  `BridgeConfig::ptp_minor_version` (default 1); the card's clock writes
+  2.1 by default (was 2.0).
+- `anyway-stream-proto` is unchanged: `ptp::write` still writes 2008
+  headers, which the clock rewrites as above.
+- Tests: mixed 2.0 and 2.1 networks in the library's simulation, with
+  Anyway clocks sending 2.0 and 2.1 (not third-party 2008 parsers): the
+  election and the take-over do not depend on the version (two
+  computers serving by quality and a follower, in every mix of versions:
+  the lower identity leads, the other takes over when it goes, carrying
+  the time on, and each sends at its own version; a better clock of
+  either version joining a network of the other takes the lead), and the
+  fields of every message type at each version.
+
 ### Added: SMPTE ST 2110-30 descriptions
 
 - **Traceable time is said** (ST 2110-10 clause 8.2). A stream timed by
