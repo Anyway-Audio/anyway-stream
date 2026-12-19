@@ -2432,7 +2432,7 @@ mod tests {
         );
         assert!(
             text.contains(&format!("{rtpmap}{fmtp}")),
-            "after rtpmap: {text}"
+            "the fmtp line follows the rtpmap line"
         );
         let sdp = Sdp::parse(&text).unwrap();
         let read = sdp.streams().remove(0);
@@ -2476,7 +2476,7 @@ mod tests {
         };
         let mut text = String::new();
         legs.write_sdp_with(&mut text, &parameters).unwrap();
-        assert_eq!(text.matches("a=fmtp:").count(), 2, "{text}");
+        assert_eq!(text.matches("a=fmtp:").count(), 2, "one fmtp line a leg");
         let sdp = Sdp::parse(&text).unwrap();
         let read = sdp.duplicates().remove(0).unwrap();
         assert_eq!(read, legs, "the legs read back the same");
