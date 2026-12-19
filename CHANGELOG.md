@@ -378,9 +378,15 @@ the Mac plug-in pin 0.2.0-alpha.1; `anyway-card-bridge`, `anyway-cli` and
   writing again a whole lead ahead of the card, so the frames between the
   card's frame and that lead, which the card had not read yet, were never
   written either: each stall cost the deficit plus a lead of silence (240
-  frames on the Windows card, 144 on the Mac's). It now begins again a
-  packet past the card's frame: the card reads the deficit and at most a
-  packet unwritten. The stalls themselves are not changed.
+  frames on the Windows card, 144 on the Mac's, 336 on PipeWire's at
+  48 kHz). It now begins again a packet past the card's frame (at most the
+  lead): what the bridge leaves unwritten is the deficit and that packet.
+  On the Windows and Mac cards, which read their inputs at the frame of
+  each tick, that is what the card reads as silence; a PipeWire cycle that
+  had already been handed its frames reads what was written before it, as
+  before. On the Windows card's bench (2026-12-18, before this change) every
+  input zero run was the deficit plus the lead. The stalls themselves are
+  not changed.
 
 ### Fixed: a card bridge's late receives went uncounted
 
