@@ -36,6 +36,7 @@ the two values must be equal.
 | `sap` | `sap::SapPacket::parse` | `sap::write` (IPv4 origins) |
 | `ptp` | `ptp::parse` | `ptp::write` (not `Message::Other`) |
 | `rtsp` | `rtsp::Response::parse` | none (no writer) |
+| `describe_request` | `anyway_stream::describe_server::protocol::parse_head`, then `answer` or `refusal`, up to 16 requests in a row | none; a head never takes more than `MAX_HEAD` bytes or `MAX_HEADERS` lines, answers stay small |
 | `dns_wire` | `dns::Message::parse_counting_skipped` (anyway-dns `wire`) | `Message::write` |
 | `dns_message` | `anyway_dns::Message::parse` | `Message::write` |
 | `am824_reader` | `anyway_stream::am824::Am824Reader::read`, with resets, at any timestamps | none; counters never go down, samples are finite PCM, nothing allocates |

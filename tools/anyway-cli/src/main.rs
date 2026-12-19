@@ -27,11 +27,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyway_card_bridge::RateMismatch;
+use anyway_dns::driver::{InterfaceChoice, Mdns, MdnsConfig};
 use anyway_stream::am824::{Am824Counts, FallbackReason, PairReason, PairState, SequenceStatus};
 use anyway_stream::anchor::ReceiveEvent;
 use anyway_stream::browse::{Browser, Lookup, SessionKey, StreamEvent, Via};
 use anyway_stream::capture::{self, CaptureSource, DEFAULT_CAPTURE_DELAY_MS};
 use anyway_stream::clock::{ClockModel, MediaClock};
+use anyway_stream::describe_server::{
+    self, Advertised, Catalogue, DescribeServer, Described, Prefix, ServerConfig, ServerStats,
+};
 use anyway_stream::follower::LockState;
 use anyway_stream::net::{self, local_now_ns, LinkKind};
 use anyway_stream::ordinary_clock::{ClockStatus, NotServing, PtpEvent, Role, COMPUTER_PRIORITY1};
@@ -462,6 +466,30 @@ enum Command {
         /// as SMPTE ST 2110-10 clause 8.2 requires
         #[arg(long)]
         name_grandmaster: bool,
+        /// Serve the stream's description (SDP) on this machine's
+        /// --interface address, at /sdp/SESSION-ID.sdp and
+        /// /by-name/NAME, over HTTP (GET) and RTSP (DESCRIBE) alike,
+        /// both on --sdp-port (ST 2110-10 clause 8.1); and list the stream
+        /// the RAVENNA way, as an _rtsp._tcp service of subtype
+        /// _ravenna_session over multicast DNS on that interface. Only
+        /// loopback, that interface's subnet and --sdp-allow may connect.
+        /// Off by default
+        #[arg(long)]
+        serve_sdp: bool,
+        /// The TCP port --serve-sdp listens on, for HTTP and RTSP alike
+        /// (554, RTSP's own, needs the privilege to bind it)
+        #[arg(
+            long,
+            value_name = "PORT",
+            default_value_t = 8554,
+            requires = "serve_sdp"
+        )]
+        sdp_port: u16,
+        /// Let --serve-sdp answer this address or prefix too (such as
+        /// 203.0.113.0/24; /8 or longer), besides loopback and the
+        /// interface's subnet. May be given more than once
+        #[arg(long, value_name = "PREFIX", requires = "serve_sdp")]
+        sdp_allow: Vec<Prefix>,
     },
     /// Put streams on the Mac sound card's inputs and send its outputs,
     /// with the card on the network's clock (macOS)
@@ -794,11 +822,18 @@ fn run(cli: Cli) -> Result<()> {
             channel_order,
             timestamp_mode,
             name_grandmaster,
+            serve_sdp,
+            sdp_port,
+            sdp_allow,
         } => {
             let describing = Describing {
                 channel_order,
                 timestamp_mode,
                 name_grandmaster,
+                serving: serve_sdp.then_some(ServeSdp {
+                    port: sdp_port,
+                    allow: sdp_allow,
+                }),
             };
             let secondary = secondary_leg(
                 interface,
@@ -3397,6 +3432,209 @@ struct Describing {
     channel_order: Option<ChannelOrder>,
     timestamp_mode: bool,
     name_grandmaster: bool,
+    /// `--serve-sdp`.
+    serving: Option<ServeSdp>,
+}
+
+/// `--serve-sdp`, its port and the prefixes let in.
+#[derive(Debug, Clone)]
+struct ServeSdp {
+    port: u16,
+    allow: Vec<Prefix>,
+}
+
+/// The stream's description served over HTTP and RTSP and listed the
+/// RAVENNA way (`--serve-sdp`). The sending thread only offers new
+/// versions; a thread of its own runs the listing and says what the server
+/// refused, once a second.
+struct ServingSdp {
+    described: Described,
+    /// Dropped to stop the reporter, which owns the server and the listing.
+    stop: Option<std::sync::mpsc::Sender<()>>,
+    reporter: Option<std::thread::JoinHandle<()>>,
+}
+
+/// What the reporter thread watches.
+struct SdpReporter {
+    server: DescribeServer,
+    catalogue: Catalogue,
+    /// `None` if multicast DNS could not be started: served all the same.
+    listing: Option<(Mdns, Advertised)>,
+    told: ServerStats,
+    told_overflows: u64,
+}
+
+impl ServingSdp {
+    fn start(interface: Ipv4Addr, ask: &ServeSdp, session: &SendSession) -> Result<ServingSdp> {
+        let catalogue = Catalogue::new(1);
+        let stream = session.stream();
+        let described = catalogue.add(stream.session_id, &stream.name, session.description())?;
+        let mut config = ServerConfig::new(SocketAddrV4::new(interface, ask.port));
+        config.allow = ask.allow.clone();
+        // Names in .local: this machine's over multicast DNS, which a host
+        // on this link only can claim (RFC 6762).
+        config.host_names = vec!["*.local".to_string()];
+        let server = DescribeServer::start(catalogue.clone(), config).map_err(|error| {
+            format!(
+                "--serve-sdp could not listen on {interface}:{}: {error}",
+                ask.port
+            )
+        })?;
+        let address = server.local_addr();
+        eprintln!(
+            "Serving the description at http://{address}{} and rtsp://{address}{} (from \
+             loopback, this interface's subnet{})",
+            described.id_path(),
+            described.name_path(),
+            if ask.allow.is_empty() {
+                String::new()
+            } else {
+                let allowed: Vec<String> = ask.allow.iter().map(Prefix::to_string).collect();
+                format!(" and {}", allowed.join(", "))
+            }
+        );
+        let mut mdns_config = MdnsConfig::default();
+        mdns_config.interfaces = InterfaceChoice::Addresses(vec![interface]);
+        mdns_config.include_loopback = interface.is_loopback();
+        let listing = match Mdns::start(mdns_config) {
+            Ok(mdns) => match describe_server::advertise(&mdns, &described, address.port()) {
+                Ok(advertised) => Some((mdns, advertised)),
+                Err(error) => {
+                    eprintln!("The stream is not listed the RAVENNA way: {error}.");
+                    None
+                }
+            },
+            Err(error) => {
+                eprintln!(
+                    "The stream is not listed the RAVENNA way: multicast DNS could not start \
+                     ({error})."
+                );
+                None
+            }
+        };
+        let mut reporter = SdpReporter {
+            server,
+            catalogue,
+            listing,
+            told: ServerStats::default(),
+            told_overflows: 0,
+        };
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        let reporter = std::thread::Builder::new()
+            .name("serve-sdp".to_string())
+            .spawn(move || {
+                while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                    stopped.recv_timeout(Duration::from_secs(1))
+                {
+                    for line in reporter.report() {
+                        eprintln!("{line}");
+                    }
+                }
+                // The listing's goodbye goes, and the server stops, here.
+            })?;
+        Ok(ServingSdp {
+            described,
+            stop: Some(stop),
+            reporter: Some(reporter),
+        })
+    }
+
+    /// Hands a new version to the server, from the sending thread (no
+    /// wait, no allocation).
+    fn offer(&mut self, text: &str) {
+        self.described.offer(text);
+    }
+
+    fn owed(&self) -> bool {
+        self.described.owed()
+    }
+}
+
+impl Drop for ServingSdp {
+    fn drop(&mut self) {
+        drop(self.stop.take());
+        if let Some(reporter) = self.reporter.take() {
+            let _ = reporter.join();
+        }
+    }
+}
+
+impl SdpReporter {
+    /// What changed to say: a rename of the listing, what was refused,
+    /// cut off or could not be served.
+    fn report(&mut self) -> Vec<String> {
+        let renamed = self
+            .listing
+            .as_ref()
+            .and_then(|(_, advertised)| advertised.poll());
+        let now = self.server.stats();
+        let overflows = self.catalogue.overflows();
+        let said = sdp_report(&self.told, &now, overflows - self.told_overflows, renamed);
+        self.told = now;
+        self.told_overflows = overflows;
+        said
+    }
+}
+
+/// The lines `--serve-sdp` says from `told` to `now`.
+fn sdp_report(
+    told: &ServerStats,
+    now: &ServerStats,
+    new_overflows: u64,
+    renamed: Option<(String, String)>,
+) -> Vec<String> {
+    let mut said = Vec::new();
+    if let Some((from, to)) = renamed {
+        said.push(format!(
+            "Another device lists the name \"{}\" over multicast DNS: this stream is listed as \
+             \"{}\" instead (and served under both names).",
+            shown(&from),
+            shown(&to)
+        ));
+    }
+    let more = |now: u64, then: u64| now.saturating_sub(then);
+    let n = more(now.refused_peers, told.refused_peers);
+    if n > 0 {
+        said.push(format!(
+            "--serve-sdp refused {n} connection(s) from outside the allowed addresses (the last \
+             from {}); --sdp-allow lets one in.",
+            now.last_refused_peer
+                .map_or_else(|| "?".to_string(), |peer| peer.to_string())
+        ));
+    }
+    let n = more(now.refused_hosts, told.refused_hosts);
+    if n > 0 {
+        said.push(format!(
+            "--serve-sdp refused {n} HTTP request(s) naming a host other than an IP address, \
+             localhost or a .local name (a DNS rebinding attempt, or a name it does not know)."
+        ));
+    }
+    let n = more(now.bad_requests, told.bad_requests);
+    if n > 0 {
+        said.push(format!(
+            "--serve-sdp refused {n} request(s) it could not read."
+        ));
+    }
+    let n = more(now.refused_busy, told.refused_busy);
+    if n > 0 {
+        said.push(format!(
+            "--serve-sdp dropped {n} connection(s): too many open at once, or from one address."
+        ));
+    }
+    let n = more(now.timed_out, told.timed_out);
+    if n > 0 {
+        said.push(format!(
+            "--serve-sdp cut off {n} connection(s) at its time limit (5 s)."
+        ));
+    }
+    if new_overflows > 0 {
+        said.push(
+            "--serve-sdp: a new version of the description was too long to serve; the one \
+             before is served still."
+                .to_string(),
+        );
+    }
+    said
 }
 
 impl Describing {
@@ -3524,6 +3762,10 @@ fn send(
         }
         None => None,
     };
+    let mut serving = match &describing.serving {
+        Some(ask) => Some(ServingSdp::start(interface, ask, &session)?),
+        None => None,
+    };
     let two_legs = session.leg_count() > 1;
 
     let mut feeding = match source {
@@ -3614,6 +3856,13 @@ fn send(
         let away_before = session.interface_away();
         let legs_away_before = [session.leg_away(0), session.leg_away(1)];
         let sent = session.send_next(source);
+        // Before anything that may `continue`: a new version is never
+        // left unserved.
+        if let Some(serving) = &mut serving {
+            if sent.grandmaster_changed || serving.owed() {
+                serving.offer(session.description());
+            }
+        }
         if two_legs {
             for (leg, (was, name)) in legs_away_before
                 .into_iter()
@@ -3783,6 +4032,8 @@ fn send(
     }
 
     session.withdraw();
+    // The listing's goodbye, and the server stops.
+    drop(serving);
     if let Some(writer) = &mut description_writer {
         if writer.owed() {
             writer.offer(session.description());
@@ -4025,6 +4276,73 @@ fn send_failed_entirely(sent: u64, failed: u64) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn serve_sdp_is_off_by_default_and_takes_a_port_and_prefixes() {
+        let send = |args: &[&str]| {
+            let cli = Cli::try_parse_from([&["anyway", "send"], args].concat())?;
+            let Command::Send {
+                serve_sdp,
+                sdp_port,
+                sdp_allow,
+                ..
+            } = cli.command
+            else {
+                panic!("not send");
+            };
+            Ok::<_, clap::Error>((serve_sdp, sdp_port, sdp_allow))
+        };
+        assert_eq!(send(&[]).unwrap(), (false, 8554, vec![]));
+        assert_eq!(send(&["--serve-sdp"]).unwrap(), (true, 8554, vec![]));
+        let (on, port, allow) = send(&[
+            "--serve-sdp",
+            "--sdp-port",
+            "9000",
+            "--sdp-allow",
+            "203.0.113.0/24",
+            "--sdp-allow",
+            "203.0.113.7",
+        ])
+        .unwrap();
+        assert!(on);
+        assert_eq!(port, 9000);
+        assert_eq!(
+            allow,
+            vec![
+                "203.0.113.0/24".parse::<Prefix>().unwrap(),
+                "203.0.113.7/32".parse::<Prefix>().unwrap()
+            ]
+        );
+        // Neither means anything without --serve-sdp.
+        assert!(send(&["--sdp-port", "9000"]).is_err());
+        assert!(send(&["--sdp-allow", "198.0.0.0/8"]).is_err());
+        assert!(send(&["--serve-sdp", "--sdp-allow", "198.0.0.0/40"]).is_err());
+    }
+
+    #[test]
+    fn serve_sdp_says_what_changed_and_only_that() {
+        let none = ServerStats::default();
+        assert!(sdp_report(&none, &none, 0, None).is_empty());
+        let mut now = none;
+        now.refused_peers = 2;
+        now.last_refused_peer = Some(Ipv4Addr::new(192, 0, 2, 9));
+        now.refused_hosts = 1;
+        now.bad_requests = 1;
+        now.refused_busy = 1;
+        now.timed_out = 3;
+        let said = sdp_report(
+            &none,
+            &now,
+            1,
+            Some(("Anyway tone".to_string(), "Anyway tone (2)".to_string())),
+        );
+        assert_eq!(said.len(), 7, "{said:#?}");
+        assert!(said[0].contains("\"Anyway tone (2)\""), "{}", said[0]);
+        assert!(said[1].contains("refused 2 connection(s)") && said[1].contains("192.0.2.9"));
+        assert!(said[5].contains("cut off 3 connection(s)"));
+        // Nothing new, nothing said.
+        assert!(sdp_report(&now, &now, 0, None).is_empty());
+    }
+
     use super::*;
     use anyway_stream::output_guard::GuardCounts;
     use anyway_stream::ptp_service::Serve;
@@ -5606,6 +5924,7 @@ mod tests {
                 channel_order,
                 timestamp_mode,
                 name_grandmaster,
+                serving: None,
             }
         };
         let format = |rate, frames| SendFormat {

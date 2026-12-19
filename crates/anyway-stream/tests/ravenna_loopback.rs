@@ -121,3 +121,58 @@ fn a_registered_session_is_added_then_removed() {
     drop(device);
     println!("stopped in {} ms", start.elapsed().as_millis());
 }
+
+/// Anyway Stream's own listing and describe server, found and read by its
+/// own RAVENNA browser: the whole of RAVENNA discovery, both ends ours.
+#[test]
+#[ignore]
+fn our_own_listing_is_found_and_described() {
+    use anyway_stream::describe_server::{self, Catalogue, DescribeServer, ServerConfig};
+    use std::net::SocketAddrV4;
+
+    if !env_alias::var("ANYWAY_STREAM_MDNS_TESTS").is_ok_and(|v| v == "1") {
+        eprintln!("skipped: set ANYWAY_STREAM_MDNS_TESTS=1 to run");
+        return;
+    }
+    let sdp = SDP
+        .replace("o=- 77 ", "o=- 78 ")
+        .replace("Stage Left", "Desk Mix");
+    let catalogue = Catalogue::new(4);
+    let described = catalogue.add(78, "Desk Mix", &sdp).unwrap();
+    let server = DescribeServer::start(
+        catalogue,
+        ServerConfig::new(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)),
+    )
+    .unwrap();
+    let port = server.local_addr().port();
+
+    // Its own group and port: started after the other test's, if both run.
+    let network = TestNetwork {
+        group: Ipv4Addr::new(239, 255, 83, 41),
+        port: 47341,
+    };
+    let browser = RavennaBrowser::start_for_test(network).unwrap();
+    let mut config = MdnsConfig::default();
+    config.host = Some(Name::new("anyway-send-test.local").unwrap());
+    config.seed = Some(41);
+    let device = Mdns::start_for_test(config, network).unwrap();
+    let advertised = describe_server::advertise(&device, &described, port).unwrap();
+
+    let (event, after) = next(&browser, Duration::from_secs(10)).expect("added");
+    println!("added after {} ms", after.as_millis());
+    let RavennaEvent::Added(session) = event else {
+        panic!("not added: {event:?}");
+    };
+    assert_eq!(session.name, "Desk Mix");
+    assert_eq!(session.port, port);
+    assert_eq!(session.sdp, sdp);
+    assert!(advertised.poll().is_none());
+    assert!(server.stats().served >= 1);
+
+    drop(advertised);
+    let (event, _) = next(&browser, Duration::from_secs(5)).expect("removed");
+    assert!(
+        matches!(event, RavennaEvent::Removed { ref name, .. } if name == "Desk Mix"),
+        "{event:?}"
+    );
+}

@@ -306,7 +306,7 @@ have been built for but not run.
 Not built yet: encodings other than L16, L24, L20, AM824 and Anyway Stream's
 F32 (32-bit integer samples, and a registered float payload, of which
 there is none), sending data (non-PCM) in AM824, sending at 352.8 or 384 kHz, the Mac sound card
-at a rate other than 48 kHz, listing its own streams the RAVENNA way, unicast stream
+at a rate other than 48 kHz, unicast stream
 setup and unicast PTP, following PTP over Wi-Fi, kernel or hardware
 transmit timestamps, receiving redundant streams from the command
 (ST 2022-7; sending is built, and receiving in the library: see "Sending

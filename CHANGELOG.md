@@ -24,6 +24,57 @@ types the standard library re-exports. There is no `std` feature, since
 nothing in the crate needs one. This is groundwork for a microcontroller
 device (F41); nothing else about the crate changes.
 
+## Anyway Stream 0.1.0-beta.5 and the crates released with it (2026-12-19)
+
+### Versions of this release
+
+| Crate | Previous | This release |
+|---|---|---|
+| `anyway-stream` | 0.1.0-beta.4 | 0.1.0-beta.5 |
+| `anyway-stream-audio` | 0.1.0-beta.4 | 0.1.0-beta.5 (no change of its own; it follows `anyway-stream`) |
+| `anyway-stream-proto` | 0.1.0-beta.4 | 0.1.0-beta.5 (additions only: the `fmtp` module, SDP writers, `ptp::Rank`) |
+| `anyway-card-bridge` | 0.1.0-beta.4 | 0.1.0-beta.5 |
+| `anyway-cli` | 0.1.0-beta.4 | 0.1.0-beta.5 |
+| `anyway-dns` | 0.1.0-beta.2 | unchanged (`anyway-cli` now depends on it directly) |
+| `anyway-card-layout` | 0.1.0-alpha.5 | unchanged |
+| `anyway-card` | 0.1.0-alpha.6 | unchanged |
+
+Pull requests since 0.1.0-beta.4: #100 (PTP 2.1 by default), #101 (SMPTE
+ST 2110-30), #106 (Windows link kind), #107 (docs moved out of the
+README), #108 (SIGTERM and SIGHUP), #109 (SDP over HTTP and RTSP), #110
+(priority1 at run time), #111 (a lasting clock identity).
+
+### Tested on hardware: PTP 2.1 by default
+
+Ten-minute runs of this release's code (main at 3a9a596), every PTP
+message we sent at 2.1 with controlField 0, on a wired switch:
+
+| Run | Machines | Packets | Lost, late | PTP |
+|---|---|---|---|---|
+| Receive a Dante unit's AES67 stream, following its grandmaster | Linux (Raspberry Pi 5) | 599,982 in 600 s | 0, 0 | locked 600 s; path delay shown, so the unit answered our 2.1 Delay_Req |
+| The same | macOS | 599,985 in 600 s | 0, 0 | the same |
+| Send; received by another Anyway machine following our clock (domain 100) | Linux to Linux | 599,971 in 600 s | 0, 0 | sender grandmaster at 2.1 throughout, receiver locked 600 s |
+| Send; the same (domain 102) | macOS to Linux | 599,973 in 600 s | 0, 0 | the same; the receiver warned once that PTP jitter stayed above 10 µs for 60 s (the Mac's USB network adapter as grandmaster) |
+
+A Dante unit also followed our clock at 2.1 with controlField 0 (2026-12-19,
+on an isolated network): its Dante Syncs named our clock as grandmaster,
+as at 2.0. It sent no v2 Delay_Req at either version.
+
+### Added: each stream's description served over HTTP and RTSP, and listed the RAVENNA way
+
+`anyway send --serve-sdp` (off by default) serves the stream's SDP on
+`--sdp-port` (8554) of the `--interface` address: HTTP `GET`/`HEAD` of
+`/sdp/<session id>.sdp` and `/by-name/<name>`, RTSP `DESCRIBE` and
+`OPTIONS` on the same port. It lists the stream over multicast DNS as an
+`_rtsp._tcp` service of subtype `_ravenna_session`. Loopback, the
+interface's subnet and `--sdp-allow` prefixes only; bounded connections,
+request heads and time. This is ST 2110-10 clause 8.1's "management API"
+for SDP. Library (`anyway-stream`, additions only): the module
+`describe_server` (`Catalogue`, `Described`, `DescribeServer`,
+`advertise`, and the I/O-free `protocol`). A fuzz target,
+`describe_request`. `anyway-cli` now depends on `anyway-dns` directly (the
+version already in the build).
+
 ### Fixed: every serving clock has a lasting identity
 
 A clock that serves takes its identity from the network card's hardware
@@ -104,12 +155,10 @@ profile-specific bits; alternateMasterFlag; synchronizationUncertain,
 new in 2019 and optional, not implemented). No TLV is sent.
 
 Tried against hardware: a 2008-only device has followed our 2.1
-messages with the 2008 controlField values (see 0.1.0-beta.2). With
-controlField 0 at 2.1, only our Delay_Req path to a 2008-only device is
-to be tried (the device leads and answers it; that check has not run
-yet). A 2008-only device following our Sync, Follow_Up and Announce
-with controlField 0 is untried, until an optional check run with the
-owner present.
+messages with the 2008 controlField values (see 0.1.0-beta.2), and with
+controlField 0 it has both answered our Delay_Req (it leads) and followed
+our Sync, Follow_Up and Announce (we lead): see "Tested on hardware"
+above.
 
 To send 2.0, for older gear that drops 2.1: `--ptp-minor-version 0`, or
 `ptp_minor_version = 0` in `PtpConfig`, `PtpOptions`, `BridgeConfig` or
@@ -2295,16 +2344,25 @@ Older entries below use the names of their time (`paradiso`, `paradiso-proto`,
 `paradiso-dns`, `paradiso-audio`, the `paradiso` command); the names are
 listed under "Renamed" in [CHANGELOG.md](CHANGELOG.md).
 
-### Unreleased
+### 0.1.0-beta.5
 
-Unreleased (see "Unreleased" above):
+What changed in 0.1.0-beta.5 (see [CHANGELOG.md](CHANGELOG.md); `anyway-dns` and the Mac card crates are unchanged):
 
 - **Breaking** on the wire: PTP version 2.1 (IEEE 1588-2019) is now sent
   by every PTP clock by default: `card`, the card bridge and
   `PtpService::start` too (they sent 2.0). At 2.1 controlField is 0.
   `--ptp-minor-version 0` (which `card` now takes) or
   `ptp_minor_version = 0` sends 2.0. Each command says which version it
-  sends. 2.0 and 2.1 are both heard as before.
+  sends. 2.0 and 2.1 are both heard as before (#100).
+- Added: SMPTE ST 2110-30 descriptions: traceable time, channel order,
+  timestamp mode, levels A to CX and the ST 2059-2 follower profile (#101).
+- Added: `send --serve-sdp` serves a stream's description over HTTP and
+  RTSP and lists it as a RAVENNA session (#109).
+- Added: a clock's priority1 changed while it runs
+  (`PtpService::set_priority1`), for pinned clocks (#110).
+- Fixed: every serving clock takes a lasting identity from the network
+  card, Windows included (#111); the link kind is read on Windows (#106).
+- Fixed: `anyway` stops on SIGTERM and SIGHUP as on Ctrl-C (#108).
 
 ### 0.1.0-beta.4
 

@@ -34,10 +34,10 @@ run (the lines the command printed) is welcome too.
 
 ## What to run
 
-**Use 0.1.0-beta.4 (the current release) or later.** 0.1.0-alpha.4 does not have
+**Use 0.1.0-beta.5 (the current release) or later.** 0.1.0-alpha.4 does not have
 `--no-serve` and prints no `Counted:` line, so the commands below would
 be refused by it. Install the command with
-`cargo install anyway-cli@0.1.0-beta.4`; the bench tool is not
+`cargo install anyway-cli@0.1.0-beta.5`; the bench tool is not
 published, so build it (and, if you like, the command) from a checkout:
 
     git clone https://github.com/Anyway-Audio/anyway-stream && cd anyway-stream
