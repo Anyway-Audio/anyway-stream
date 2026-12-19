@@ -58,6 +58,9 @@ Read them before running the command on a network that carries live audio.
   250, priority2 128) with an identity from the network card. None of
   them serves on a wifi link or a link of unknown kind. The exact rules
   are in the table below.
+  (From 0.1.0-alpha.5 to 0.1.0-beta.3 they served only as a
+  clock of last resort, priority 255, and `card` only with
+  `--grandmaster`.)
 * `discover`, `interfaces`, `devices` and `doctor` never send PTP. `send
   --free-run` sends none either.
 
@@ -116,6 +119,81 @@ AVIOs have been seen; other Dante devices, and what a unit set as
 Preferred Leader in Dante Controller announces, have not been measured.
 `--grandmaster --priority1 248` or less would put a computer ahead of
 such a unit: do so only on purpose.
+
+## Trying it against hardware
+
+Use a wired interface on the same switch as the devices (`anyway interfaces`
+lists addresses; pass one with `--interface`). Dante devices need AES67 mode
+switched on in Dante Controller.
+
+### PTP version 2.1, and 2.0 for older gear
+
+Every PTP message they send is PTP version 2.1 (IEEE 1588-2019:
+minorVersionPTP 1, controlField 0); each command says so as it starts
+(`PTP: sends version 2.1 (IEEE 1588-2019) ...`) and when it serves
+(`PTP grandmaster (this machine) <id> (v2.1)`). Messages of version 2.0
+(IEEE 1588-2008) and 2.1 are both heard, as IEEE 1588-2019 19.2 asks, and
+the best clock leads whatever its version, which the library's tests
+simulate with Anyway clocks sending 2.0 and 2.1, both ways round (they
+do not exercise other makers' 2008 parsers). A 2008-only device has
+followed our 2.1 messages with the 2008 controlField values. With
+controlField 0, only our Delay_Req path to a 2008-only device is to be
+tried (it has not run yet); a 2008-only device following our Sync,
+Follow_Up and Announce with controlField 0 is untried. For older gear that drops 2.1 messages,
+`--ptp-minor-version 0` (or `ptp_minor_version = 0` in `PtpConfig`,
+`PtpOptions` or the card bridge's `BridgeConfig`) sends 2.0 with the
+2008 edition's header values. The follower shows the version of the
+master it follows, `(v2.0)` or `(v2.1)`. (Up to 0.1.0-beta.4, `card`,
+the card bridge and `PtpService::start` sent 2.0.)
+
+### Following an SMPTE ST 2059-2 grandmaster
+
+Under an SMPTE ST 2059-2 grandmaster, `--ptp-profile st2059-2` (for
+`ptp`, `receive` and `send`; the default is `aes67`) follows by that
+profile: domain 127 unless `--domain` says otherwise (0 to 127 only), a
+master qualified by two Announces within four of its intervals before it
+is followed, and dropped three to four of its stated Announce intervals
+after its last Announce (three, and a random part of up to one, as IEEE
+1588-2019 9.2.6.12 asks; log -3 to +1 taken as stated, no 6 s floor; a
+shorter interval than the one held, or than the 1 s default for a master
+just followed, only once stated in every Announce for a whole time-out).
+It only
+follows: `--grandmaster` is refused, and it never serves when alone.
+Delay_Req goes, on average, no faster than the master allows and at most
+8 a second, as under AES67. Its limits: tried only in simulation and on loopback
+against this program's own clock; no ST 2059-2 grandmaster has been
+tried, and the profile's management messages and its synchronization
+metadata TLV are not read.
+
+```
+target/release/anyway ptp --ptp-profile st2059-2     # follow an ST 2059-2 grandmaster in domain 127
+```
+
+### From a build in the clone
+
+The same commands run from `target/release/` after `cargo build --release`:
+
+```
+cargo build --release
+target/release/anyway discover                      # streams announced over SAP or listed by RAVENNA devices
+target/release/anyway ptp                           # follow the grandmaster
+target/release/anyway receive "name" --wav out.wav  # record a stream, report its health
+target/release/anyway send                           # announce and send a 1 kHz tone
+target/release/anyway devices                        # sound card inputs and outputs
+target/release/anyway receive "name" --play          # play a stream on the default output
+target/release/anyway send --input                   # send the default input
+target/release/anyway send --grandmaster             # also serve the PTP clock if nothing better does
+target/release/anyway card --send "Anyway Mac@1-2" --receive "name@3-4"   # streams on the Mac sound card (macOS)
+```
+
+On a network that keeps multicast down, streams can be found without it:
+
+```
+target/release/anyway discover --dns-domain audio.example.com         # ask the DNS server for the sessions in a domain
+target/release/anyway receive "name" --dns-domain audio.example.com   # the same, then receive one
+target/release/anyway receive --rtsp rtsp://192.0.2.20/by-name/Mix    # no searching: ask the device itself
+target/release/anyway receive --sdp stream.sdp                        # no network at all: a description on file
+```
 
 ## Options for every subcommand
 

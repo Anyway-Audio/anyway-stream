@@ -1,0 +1,314 @@
+<!--
+SPDX-License-Identifier: AGPL-3.0-or-later
+Copyright (C) 2026 Chase Fiore
+-->
+
+# How it works: design notes and limits
+
+Moved here from the README on 2026-12-19, unchanged but for links. The README's former "State" section, less the parts now in [formats.md](formats.md), [sound-cards.md](sound-cards.md) and [hardware-results.md](hardware-results.md).
+
+## Playout and the sound card's clock
+
+Working and tested without hardware: every wire format, the PTP follower
+against a simulated master, the receiver under loss and reordering, a
+send → discover → receive loop on one machine, playing a received stream
+on a real sound card, and a PTP-timed stream between two processes with
+one serving as grandmaster. Sound card clocks are matched to the network
+by reading at a steered fractional rate through a windowed sinc (96 taps
+for a 44.1 kHz output, 64 for the others; flat within 0.01 dB to 20 kHz,
+and what is left of a tone up to 20 kHz read at a drifting position below
+-120 dBFS at 44.1 and 48 kHz), so no sample is ever skipped or repeated.
+A source at about 1.84 times the card's rate or more (twice, or 44.1/48
+of that) is first halved by halfband
+filters (flat to 20 kHz, folding nothing below 20 kHz above -116 dBFS).
+It reads 48 frames ahead of the play position (1.09 ms at 44.1 kHz,
+1.00 ms at 48 kHz); a halved source more (`Playout::reach_ahead`: 1.47 ms
+for a 96 kHz stream on a 48 or 44.1 kHz card, 1.54 ms for a 192 kHz one,
+2.01 ms for 88.2 kHz, 2.08 ms for 176.4 kHz), which the delay to the card
+includes.
+The sound card's callback takes no lock: it shares the audio and the clock
+with the network threads through atomics, so it never waits on them.
+Sound cards with 16-, 24- or 32-bit integer samples work as well as float
+ones (tried on one 32-bit card on Linux; 16- and 24-bit by test only).
+
+## Receiving without PTP, and the media clock
+
+A stream can be received without PTP, which is what a laptop on Wi-Fi
+needs: `anyway receive "name" --stream-clock` times the stream from its
+own packets, following the earliest arrivals, and plays or records it at
+a delay that is steady but not tied to the network's clock. It will not
+play in step with other devices, and does not try to. The same clock is
+used on its own account when a stream names no PTP clock, or PTP in
+another domain than the PTP service given to the library
+(`PtpService::domain`; `receive` starts PTP in the stream's own domain,
+and the card bridge silences a stream in another), when no lock
+comes, when the lock is too noisy to trust, or when the stream's
+description says its media clock is the sender's own (`a=mediaclk:sender`,
+ST 2110-10 clause 8.3: the sender's clock is not locked to the reference
+clock, so no offset turns PTP time into its timestamps, whatever
+`ts-refclk` it names). `receive` says which, and why, when it starts
+(`Timing from the stream's own packets: its description says its media
+clock is the sender's own (mediaclk:sender), not derived from PTP.`).
+With `mediaclk:direct=` the stream is played by PTP at that offset, as
+before. A `mediaclk` form Anyway Stream does not know is played from arrival
+too, as `sender` is (`Why::OtherMediaClock`). A description with no
+`mediaclk` line is played as `direct=0`, as it always was: ST 2110-10
+and AES67 (clause 8.3 of each) oblige senders to include the line and
+set no default for a receiver, so this is an interoperability choice for
+senders that leave it out, not something either standard requires. A
+stream whose description is read again (SAP or RTSP) and now says the
+other kind is re-anchored the other way under the same rule as a changed
+offset (from its sender, after a restart or while held: see
+`crate::anchor`), and only if its packets agree: to arrival only if the
+stream is held or its newest packets cannot be read at the offset in
+use; to PTP only if the receive has a PTP lock it trusts (locked, jitter
+low enough) and the packets can be read at the new offset (`Its
+description says mediaclk:sender ...: played from its packets' arrival
+from here.`, or `... derived from PTP again: played by PTP at media clock
+offset N from here.`). Otherwise it is left as it plays and the change is
+reported as ignored. `receive` does not start PTP for a stream not
+clocked by PTP, so such a stream stays on arrival and says so; when it
+is re-timed, `receive` reads it at the delay it would have used had it
+started that way (`Now reading the stream N ms behind its clock.`), and
+its status line follows. A stream found by name (SAP or RAVENNA) takes
+its media clock from the description it was heard in. A unicast
+description whose destination is not one of this machine's addresses is
+received on its port all the same, and said at the start
+(`ReceiveEvent::NotThisMachinesAddress`). Tested on loopback only, with a
+stand-in sender and RTSP server; no device that sends `mediaclk:sender`
+has been tried. Lost audio is faded at
+its edges rather than cut, and counted. Tested by simulation (jitter,
+bursts, bunched delivery, loss, a sender that pauses or steps) and across
+real Wi-Fi from one device to one laptop's speakers: five minutes on
+6 GHz with no packet lost, at a delay of 120 to 230 ms. It needs the 5 or
+6 GHz band and an access point that sends multicast to each client
+separately; see [hardware-testing.md](hardware-testing.md).
+Runs of an hour, and measurement through it, are untried.
+
+## Synchronisation failure
+
+A stream timed by PTP is watched for a synchronisation failure: a sender
+whose clock is not this network's PTP time, as when it follows another
+grandmaster in the same domain (AES67 clause 8.2 lets a receiver take
+such a stream; its PICS row 8.2-6 asks it to be ready for this). Each
+packet's transit by PTP is taken (arrival on the PTP clock less its
+timestamp's PTP time), and the smallest of each second kept. With a
+common clock that floor is flat but for route changes; with a wrong one
+it ramps. A failure is declared when, over a full history of 120 s, the
+median of the slopes between seconds 30 apart is over 10 ppm and the
+floor has moved more than 2 ms since the history began, the same way,
+three seconds in a row. Slopes across a change of route (the floor
+jumping more than 1 ms for three seconds) are left out, and nothing is
+decided with fewer than 60 left. The history starts again when the PTP
+time steps or relocks, the lock is lost or the grandmaster changes (then
+nothing is counted for 60 s), when the sender restarts and when the
+stream is re-anchored; a second during which the lock's jitter is over
+1 ms is left out. At 50 ppm that is about 122 s, before audio is late at
+a 10 ms allowance (about 200 s); a drift under 10 ppm is not reported.
+These thresholds are provisional, chosen for a LAN and not yet measured
+on wide-area paths (`anyway_stream::sync_watch`). On a failure, `receive`
+says `Sync failure: the sender's clock runs -50.0 ppm from this network's
+PTP time; played from its own packets from here, until its description
+changes`, and plays or records the stream from its own packets with the
+stream clock that has followed it beside PTP all along: one jump, no
+silence while a clock settles. `--sync-failure report` says it and stays
+on PTP. Back to PTP only when the sender gives a changed description, or
+in the library when asked (`ReceiveSession::return_to_ptp`); never
+because the clocks seem to agree again (and the call is refused while
+the stream is held, without a trusted PTP lock, or when its packets do not
+fit the offset). On the card bridge the receive session records the
+failure, but the bridge does not yet surface it to its host, and does not
+retime (`BridgeConfig::retime_on_sync_failure` is off by default), since
+timed from its packets a receive is silent on the card until W7a. Tested by simulation
+and on loopback with a host clock run 200 ppm fast; not yet with two real
+grandmasters. A stream naming only traceable time (`ptp=…:traceable`, or
+the 2017 form `ptp=traceable`) is still accepted whatever the grandmaster
+followed announces.
+
+## Traceable time, channel order and timestamp mode
+
+A sender says traceable time when its grandmaster does (SMPTE ST 2110-10
+clause 8.2): while the followed grandmaster's Announce says the PTP
+timescale, timeTraceable and a clockAccuracy of 250 ns or better, the
+description has a second line, `a=ts-refclk:ptp=IEEE1588-2008:traceable`,
+after the one naming the grandmaster and domain (which AES67-2018 clause
+8.2 requires, and receivers built to it read), and drops it when that
+ends; each change is a new version, announced at once (and written again
+by `--sdp-out`). AES67 devices and computers do not say traceable, so
+with them nothing changes. `send --name-grandmaster` leaves the second
+line out, for receivers that take only one. Tested on loopback, with
+this program's own clock announcing traceable time through a test hook;
+no real traceable grandmaster has been tried. `send --channel-order` (ST 2110-30 clause 6.2.2, for example
+`51,ST`) and `send --timestamp-mode` (`TSMODE=NEW` and `TSDELAY`, ST
+2110-10 clause 8.7: the packet time, and with `--input` the capture
+delay too; refused with `--card`) add an `a=fmtp` line; neither is written by default,
+and no device's reaction to one has been tried.
+
+## Finding streams: RAVENNA, DNS servers and unicast
+
+RAVENNA sessions are found over multicast DNS and their descriptions
+fetched over RTSP, so `discover` and `receive` see devices that do not
+announce over SAP. This was tried against macOS's own DNS responder
+and a stand-in RTSP server, not yet against a RAVENNA device, before the
+multicast DNS side moved onto `anyway-dns`'s driver; since that move
+it has been run on Linux loopback only, against `anyway-dns`'s own
+responder. Anyway Stream's own streams are still announced over SAP only.
+
+Fetching descriptions is bounded so that sessions that never answer
+cannot hold back one that does: at most 16 fetches run at once, each
+attempt tries at most 2 of a session's addresses at once for 2 s (the
+next attempt the next ones), a session that fails waits 1 to 8 s between
+its 5 tries, and a session heard again, or withdrawn and listed again
+within 60 s, keeps its place and its tries. A session found is described
+within 22 rounds of 2 s (about 45 s) even with all 256 sessions the
+multicast DNS browser holds unanswering, 70 rounds (about 144 s) with a
+DNS server's 1024, as long as its own records are not forged. Found over
+multicast DNS, a description is fetched only from an address on a subnet
+of the interface browsed or a link-local one, never from one of this
+host's own addresses, a loopback (unless loopback is browsed),
+unspecified, multicast or broadcast address, nor from port 0; through a
+DNS server, from any address but those. A forged record can still point
+a fetch at another host or port on the link, which then receives one
+fixed-format DESCRIBE.
+
+Finding streams does not need multicast. With `--dns-domain` the same
+session records are asked of an ordinary DNS server (wide-area DNS-SD),
+over UDP and over TCP when the answer is long, and with `--rtsp` a device
+is asked directly; in both cases nothing is sent to or heard from a
+multicast group. Tried against a real DNS server on the internet and an
+independent DNS server (dnslib) holding session records. The audio and
+the clock are another matter: a stream described as unicast is received
+as it is, and `anyway send --dest` takes a unicast address (tested on
+loopback only; such a stream is not announced over SAP, so give its
+receiver the description from `--sdp-out`: a file is replaced whole, and
+with `--sdp-out -` standard output carries only the description, the
+status lines going to standard error), but asking a device to send
+unicast (RTSP SETUP or SIP), and unicast PTP, are not built. Unicast
+receive (a description whose connection address is not a multicast
+group: nothing is joined, the port is bound on every address) is tested
+on loopback only, from a description file and over RTSP, bit for bit; a
+description read again that names another source in its source filter is
+followed with no group to join (before, that change was attempted as a
+multicast join and failed). Only one receiver per unicast port on a
+machine: the port is bound for sharing, as for multicast, and the system
+would share a unicast stream's packets between two such receivers rather
+than copy them. Untried with a device.
+
+## The grandmaster's identity, and timestamps
+
+`--grandmaster` serves at `--priority1` (default 250, a computer's; 248 or
+less leads a Dante unit at 249).
+Its identity comes from the network card, so it is the same clock each
+run (except over Wi-Fi on macOS, which hides the card's address;
+`--clock-id` sets one by hand). When the grandmaster changes, a sender
+announces a new version of its stream that names the new one.
+
+Arrival times come from the kernel, on macOS and on Linux. Departure times are still read by the program, which is
+now the larger share of the clock's noise.
+
+## When the machine sleeps
+
+**When the machine sleeps** (a laptop's lid closed, suspend, macOS
+sleep), the clock Anyway Stream times everything by stops, while the network's
+time runs on. Anyway Stream notices on waking (Linux: `CLOCK_BOOTTIME` against
+`CLOCK_MONOTONIC`; macOS: `CLOCK_MONOTONIC_RAW` against
+`CLOCK_UPTIME_RAW`; Windows, untested on a real machine: interrupt time
+against unbiased interrupt time; elsewhere nothing is noticed) and stops trusting what
+it measured before. Following PTP, it gives no time until it has relocked
+(about a second), then says the time stepped; serving PTP, it stops at
+once and listens again for 6 s as at start. If it hears a master then
+(one that took over while it slept), it follows it and takes the role
+back, if it ranks better, carrying that time on, so no clock on the
+network steps; hearing none, it serves on with its time moved on by the
+sleep. Whatever it measured before is discarded, queued messages
+included. A send holds, sending nothing (not even the packet it was
+waiting to send when the machine slept), until PTP has a time given
+after the sleep, then times the stream afresh, and says so; free-running,
+it carries on with its time moved on by the sleep. A false report of a
+sleep (unlikely: see `anyway_stream::sleep`) costs a following machine a
+second's relock and a serving one 6 s of silence, in which its followers
+lose it. `anyway ptp` prints
+each such event as it happens (took over, yielded, stepped or slewed,
+resumed after sleeping, lock lost and regained), and `--seconds` counts
+real time, the time asleep included (except `anyway card`, which still
+counts awake time). A receive holds its playout from the sleep (silence
+counted as the sleep's, and the packets missed then as `slept`, not
+lost), and once PTP has a time after it checks the stream's timestamps
+against it: a sender that carried on plays again at once, one that
+restarted meanwhile on a new offset is re-anchored as after any restart.
+All of this is
+tested in simulation and with a faked sleep on loopback; no machine has
+been suspended with it, on Linux or on a Mac, and the macOS reading has
+never run.
+
+## When the network interface goes away
+
+**When the network interface goes away** (an adapter unplugged and put
+back), a receive holds its playout (silence counted as `the network
+interface was away`, the packets missed as `missed away`, not lost) and
+joins the stream's group again once the interface's address is back,
+within about a second; PTP and SAP rejoin their groups the same way. A
+send holds its packets, keeping the stream's time, says so, and
+announces the stream again once it can send. Tested on loopback with a
+faked loss only (see `anyway_stream::link` for what that cannot prove).
+Until the interface is seen gone (two looks, up to about 1.25 s), the
+silence is counted missing. Needs hardware, not seen: on Linux, the
+memberships of an unplugged adapter may outlive it (the leave by address
+before a rejoin cannot remove a socket's entry for the old interface
+index), so over many plug cycles a long-running socket could reach the
+system's limit (`igmp_max_memberships`) and a join fail with `ENOBUFS`;
+the receive's health then says so, with that cause. PTP is unchanged by
+an outage: a follower carries its fit through it until it loses the
+master (6 s), then starts again as after any loss.
+
+## Reading a stream's description again
+
+Known limits of reading a stream's description again. One forged RTP
+packet with the stream's SSRC and a far timestamp, followed by a forged
+announcement of another offset, can move a stream that plays well onto
+that offset for as long as it takes the sender's next real announcement
+to come (up to about 30 s), after which it is re-anchored on the real one.
+A sender that changes format but keeps its payload type and a packet size
+the receiver accepts (L24 to L16 on one channel, 48 frames, for example)
+and its offset is neither refused nor impossible, so it plays as wrong
+audio until the session is restarted.
+
+## Source filters
+
+A stream whose description has an include-mode source filter naming IPv4
+addresses is joined for those sources only (IGMPv3
+`IP_ADD_SOURCE_MEMBERSHIP`), so a network that honours it delivers nothing
+from other senders, and packets from other addresses are dropped on arrival
+as well. Where the system refuses the join, or more than 8 sources are
+named, the group is joined for any source, as for a stream without a
+filter, and `ReceiveSession::source_warning` (printed by `anyway-stream
+receive`) says so. More than 64 sources (`MAX_SOURCES`) are not taken:
+such a description is refused at start, and one read again is not
+followed (counted in `ReceiveSession::refused_source_lists`). A filter in
+exclude mode, or one naming a source by host
+name, is not acted on: the group is joined for any source and nothing is
+dropped on arrival. `anyway receive` takes the filter from a description
+file or one fetched over RTSP, not from a stream found by name. A
+description read again (PTP-timed streams only) that names other sources
+makes the receiver join for them, if it was announced from the address the
+stream's packets are arriving from (as for any announcement of the stream;
+nothing is followed before the first packet) or fetched from the device. A
+sender that moves to a new address is therefore followed only if the old
+address announces the move; otherwise the receiver reports the silent sender
+and stays as it is. Where both a media-level and a session-level filter
+cover the group, the media-level one is read alone (RFC 4570, section 3.1). This has been tested on loopback only
+(on Linux the kernel gave the socket nothing from a second loopback source);
+no routed network with IGMPv3 snooping has been tried, and macOS and Windows
+have been built for but not run.
+
+## Not built yet
+
+Not built yet: encodings other than L16, L24, L20, AM824 and Anyway Stream's
+F32 (32-bit integer samples, and a registered float payload, of which
+there is none), sending data (non-PCM) in AM824, sending at 352.8 or 384 kHz, the Mac sound card
+at a rate other than 48 kHz, listing its own streams the RAVENNA way, unicast stream
+setup and unicast PTP, following PTP over Wi-Fi, kernel or hardware
+transmit timestamps, receiving redundant streams from the command
+(ST 2022-7; sending is built, and receiving in the library: see "Sending
+on two networks"), control (AES70, NMOS),
+and Windows support, which is planned and in flight (see [platforms.md](platforms.md#windows)).

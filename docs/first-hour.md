@@ -33,7 +33,7 @@ If `~/.local/bin` is not on your `PATH` (the script says so), add it:
 `export PATH="$HOME/.local/bin:$PATH"` in `~/.profile`, then open a new
 terminal (some systems need a new login). Then go on with step 4. On
 Linux, the `setcap` line below names `~/.local/bin/anyway`, which the
-script prints. More, and what the binaries leave out: README, "Install".
+script prints. More, and what the binaries leave out: [install.md](install.md).
 
 1. Install Rust with rustup (version 1.88 or later):
 
@@ -164,7 +164,7 @@ With two network interfaces, `--secondary-interface ADDR_B` sends every
 packet on the second network too (SMPTE ST 2022-7), announced as one
 stream of two legs; PTP stays on `--interface`. This has been tested on
 loopback only, against Anyway Stream only, and never on hardware: see
-"Sending on two networks" in the README.
+[st2022-7.md](st2022-7.md).
 
 ## What `--no-serve` means
 

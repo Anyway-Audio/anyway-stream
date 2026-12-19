@@ -4,8 +4,8 @@
 > page and a signed agreement or the licence differ, those govern.
 
 Paradiso is licensed under the GNU Affero General Public License, version 3 or
-later (AGPL-3.0-or-later; see [LICENSE](LICENSE) and the README's
-"Licence"), from the next release on. Versions already published keep the
+later (AGPL-3.0-or-later; see [LICENSE](LICENSE) and
+[docs/licensing.md](docs/licensing.md)), from the next release on. Versions already published keep the
 licence they were published under. Most users need nothing more than that
 licence.
 

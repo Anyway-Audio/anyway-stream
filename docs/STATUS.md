@@ -533,7 +533,7 @@ new crate, `crates/anyway-dns`, with its own version line
   - `RavennaBrowser::start` now runs on it (with `anyway_dns`'s
     browser for `_rtsp._tcp` / `_ravenna_session`); its API, and the DNS
     server path, are unchanged; its existing tests pass unmodified. Its
-    behaviour differences are listed in the README's changes.
+    behaviour differences are listed in the CHANGELOG's long form (once the README's changes).
   - Loopback multicast on Linux (the study's TO VERIFY): `lo` here has
     flags 0x9 (UP, LOOPBACK; no MULTICAST), and still joining a group on
     it, sending with `IP_MULTICAST_IF` 127.0.0.1 and a multicast time to
@@ -830,7 +830,7 @@ research behind the route is not in the repository.
   follower then gets no Delay_Resp for it. Multicast requests reach both.
   Known; no fix planned yet (a single PTP service per host would).
 - PTP serving and `net::link_kind`: serving needs a link read as `Wired`,
-  which now takes evidence (see the README's behaviour change). On Linux
+  which now takes evidence (see the behaviour change in the CHANGELOG's long form). On Linux
   that is a heuristic for USB tethers (`rndis_host` and `ipheth` are
   `Unknown`; a tether on `cdc_ether` reads `Wired`). On macOS `Wired`
   takes the Ethernet media type, an `en` name, a listed hardware port of

@@ -14,7 +14,7 @@ This project is licensed under the GNU Affero General Public License,
 version 3 or later (AGPL-3.0-or-later; [LICENSE](LICENSE)), from the next
 release on. Releases already published keep their licence (MPL-2.0 from
 `0.1.0-alpha.3` to `0.1.0-beta.2`), and so does the source on main before
-the relicensing commit; see the README's "Licence".
+the relicensing commit; see [docs/licensing.md](docs/licensing.md).
 
 Two things go with every contribution:
 
@@ -154,7 +154,7 @@ blocks a breaking change once the crate's version and its baseline's (the
 latest on crates.io) are both beta or later (a breaking change then needs a
 new major, or before 1.0 minor, version). Until then, and for the other
 crates, any release may break the API: a break found is a warning in the
-run's summary and must be marked "Breaking" in the README's change list. A
+run's summary and must be marked "Breaking" in CHANGELOG.md. A
 check that could not run fails the job.
 
 The run's summary has one row per crate: its version in the tree, its
