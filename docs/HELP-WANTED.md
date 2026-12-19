@@ -18,6 +18,7 @@ most useful thing you can send. Use the
 | **PTP-aware switches and boundary clocks** | Anyway Stream has only followed a device's clock through an ordinary switch | 1, for ten minutes |
 | **Other grandmasters**: a dedicated PTP grandmaster, `ptp4l`, another vendor's device as master | Only one real master has been followed | 1 |
 | **Sample rates other than 48 kHz** (44.1, 96 kHz and up) and more than 2 channels from hardware | All hardware streams so far were 48 kHz, 2 channels | 2, 3 |
+| **SMPTE ST 2110-30 devices**, and an **ST 2059-2 grandmaster** (one that says its time is traceable, in particular) | Levels AX to CX (96 kHz, 125 µs, up to 64 channels) and the ST 2059-2 profile are shown on loopback only ([st2110-30.md](st2110-30.md)) | 1 with `--ptp-profile st2059-2`, then 2 and 3 at the device's level |
 | **Linux distributions** other than Fedora 44 and 45, other kernels and PipeWire versions, ARM machines | One distribution and kernel tried | 1, 3, and the PipeWire sound card if built |
 | **macOS** versions other than 27.2.1, **Intel Macs** (never run) | One Mac, Apple silicon | 1, 2, 3 |
 | **Windows machines** | Windows is planned, not yet supported: CI builds and tests it, and its tests pass on one Windows 11 machine on loopback; it has never run on a real network (#25) | 1 and 2, as a first sign of life; expect problems |

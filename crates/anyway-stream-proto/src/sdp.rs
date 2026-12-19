@@ -11,6 +11,7 @@
 use core::fmt;
 use std::net::Ipv4Addr;
 
+use crate::fmtp::FormatParameters;
 use crate::pcm::Encoding;
 use crate::ptp::ClockIdentity;
 use crate::text::shown;
@@ -694,6 +695,12 @@ impl RefClock {
             return RefClock::Local;
         }
         if let Some(ptp) = value.strip_prefix("ptp=") {
+            // The 2017 edition of SMPTE ST 2110-10 wrote traceable time
+            // without the version (`ptp=traceable`); the 2022 edition
+            // corrects it and lets receivers tolerate it (8.2, note 2).
+            if ptp == "traceable" {
+                return RefClock::PtpTraceable;
+            }
             // <version>:<grandmaster>[:<domain>]  or  <version>:traceable
             let mut parts = ptp.split(':');
             let _version = parts.next();
@@ -858,12 +865,75 @@ impl StreamInfo {
     /// piece by piece: into a fixed buffer, it needs no allocation. Stops
     /// with an error, leaving a part written, if `out` does.
     pub fn write_sdp(&self, out: &mut dyn fmt::Write) -> fmt::Result {
-        self.write_sdp_profile(out, "RTP/AVP")
+        self.write_sdp_profile(out, "RTP/AVP", None, false)
+    }
+
+    /// [`StreamInfo::write_sdp`] with an `a=fmtp` line for the stream's
+    /// payload type carrying `parameters` ([`FormatParameters`]: the ST
+    /// 2110 `channel-order`, `TSMODE` and `TSDELAY`), written after the
+    /// `a=rtpmap` line. With no parameters it writes what
+    /// [`StreamInfo::write_sdp`] writes, byte for byte. No allocation.
+    pub fn write_sdp_with(
+        &self,
+        out: &mut dyn fmt::Write,
+        parameters: &FormatParameters,
+    ) -> fmt::Result {
+        self.write_sdp_profile(out, "RTP/AVP", Some(parameters), false)
+    }
+
+    /// [`StreamInfo::write_sdp_with`] for a stream whose time is also
+    /// traceable (SMPTE ST 2110-10 clause 8.2): when its clock names a PTP
+    /// grandmaster ([`RefClock::Ptp`]), a second `a=ts-refclk` line,
+    /// `ptp=IEEE1588-2008:traceable`, follows the one naming it. RFC 7273
+    /// allows several reference clocks; with both, a receiver that reads
+    /// the grandmaster and its domain (AES67-2018 clause 8.2) finds them
+    /// first, and one that looks for traceable time (ST 2110-10, AES67-2023
+    /// clause 8.2) finds that. [`Sdp::streams`] reads the first line, the
+    /// named one. Any other clock is written as by
+    /// [`StreamInfo::write_sdp_with`]. No allocation.
+    pub fn write_sdp_traceable(
+        &self,
+        out: &mut dyn fmt::Write,
+        parameters: &FormatParameters,
+    ) -> fmt::Result {
+        self.write_sdp_profile(out, "RTP/AVP", Some(parameters), true)
+    }
+
+    /// The stream's `a=ts-refclk` lines: its clock, and after a named PTP
+    /// grandmaster traceable time when `traceable`.
+    fn write_ref_clock(&self, out: &mut dyn fmt::Write, traceable: bool) -> fmt::Result {
+        if self.ref_clock != RefClock::Unknown {
+            write!(out, "a=ts-refclk:{}\r\n", self.ref_clock)?;
+        }
+        if traceable && matches!(self.ref_clock, RefClock::Ptp { .. }) {
+            write!(out, "a=ts-refclk:{}\r\n", RefClock::PtpTraceable)?;
+        }
+        Ok(())
+    }
+
+    /// The `a=fmtp` line of `parameters`, if there is anything to write.
+    fn write_fmtp(
+        &self,
+        out: &mut dyn fmt::Write,
+        parameters: Option<&FormatParameters>,
+    ) -> fmt::Result {
+        match parameters {
+            Some(parameters) if !parameters.is_empty() => {
+                write!(out, "a=fmtp:{} {parameters}\r\n", self.payload_type)
+            }
+            _ => Ok(()),
+        }
     }
 
     /// [`StreamInfo::write_sdp`] with the media line's transport profile
-    /// given.
-    fn write_sdp_profile(&self, out: &mut dyn fmt::Write, profile: &str) -> fmt::Result {
+    /// given, and any format parameters.
+    fn write_sdp_profile(
+        &self,
+        out: &mut dyn fmt::Write,
+        profile: &str,
+        parameters: Option<&FormatParameters>,
+        traceable: bool,
+    ) -> fmt::Result {
         write!(out, "v=0\r\n")?;
         write!(
             out,
@@ -886,13 +956,12 @@ impl StreamInfo {
             self.sample_rate,
             self.channels
         )?;
+        self.write_fmtp(out, parameters)?;
         write!(out, "a=recvonly\r\n")?;
         write!(out, "a=ptime:")?;
         self.write_ptime(out)?;
         write!(out, "\r\n")?;
-        if self.ref_clock != RefClock::Unknown {
-            write!(out, "a=ts-refclk:{}\r\n", self.ref_clock)?;
-        }
+        self.write_ref_clock(out, traceable)?;
         if let Some(offset) = self.media_clock_offset {
             write!(out, "a=mediaclk:direct={offset}\r\n")?;
         }
@@ -1440,6 +1509,39 @@ impl Duplicates {
     /// [`Duplicates`] holds only what that accepts. It stops with an error,
     /// leaving a part written, if `out` does.
     pub fn write_sdp(&self, out: &mut dyn fmt::Write) -> fmt::Result {
+        self.write_legs(out, None, false)
+    }
+
+    /// [`Duplicates::write_sdp`] with an `a=fmtp` line carrying
+    /// `parameters` in each leg's section, after its `a=rtpmap` (as
+    /// [`StreamInfo::write_sdp_with`]). With no parameters it writes what
+    /// [`Duplicates::write_sdp`] writes. No allocation.
+    pub fn write_sdp_with(
+        &self,
+        out: &mut dyn fmt::Write,
+        parameters: &FormatParameters,
+    ) -> fmt::Result {
+        self.write_legs(out, Some(parameters), false)
+    }
+
+    /// [`Duplicates::write_sdp_with`] with each leg's clock written as
+    /// [`StreamInfo::write_sdp_traceable`] writes it: a leg naming a PTP
+    /// grandmaster says traceable time too, on a second `a=ts-refclk`
+    /// line. No allocation.
+    pub fn write_sdp_traceable(
+        &self,
+        out: &mut dyn fmt::Write,
+        parameters: &FormatParameters,
+    ) -> fmt::Result {
+        self.write_legs(out, Some(parameters), true)
+    }
+
+    fn write_legs(
+        &self,
+        out: &mut dyn fmt::Write,
+        parameters: Option<&FormatParameters>,
+        traceable: bool,
+    ) -> fmt::Result {
         let first = &self.streams[0];
         write!(out, "v=0\r\n")?;
         write!(
@@ -1465,13 +1567,12 @@ impl Duplicates {
                 s.sample_rate,
                 s.channels
             )?;
+            s.write_fmtp(out, parameters)?;
             write!(out, "a=recvonly\r\n")?;
             write!(out, "a=ptime:")?;
             s.write_ptime(out)?;
             write!(out, "\r\n")?;
-            if s.ref_clock != RefClock::Unknown {
-                write!(out, "a=ts-refclk:{}\r\n", s.ref_clock)?;
-            }
+            s.write_ref_clock(out, traceable)?;
             if let Some(offset) = s.media_clock_offset {
                 write!(out, "a=mediaclk:direct={offset}\r\n")?;
             }
@@ -1580,6 +1681,28 @@ impl Sdp {
             .or_else(|| find(&self.attributes, name))
             .and_then(|a| a.value.as_deref())
     }
+
+    /// The format parameters of `stream` ([`FormatParameters`]): read from
+    /// the first `a=fmtp` line of its media section whose format is the
+    /// stream's payload type. None given (the default) when there is no
+    /// such line, or the description does not offer the stream: a
+    /// receiver then takes every channel as Undefined (SMPTE ST 2110-30
+    /// clause 6.2.2) and the timestamps as `NEW` (ST 2110-10 clause 8.7).
+    pub fn format_parameters(&self, stream: &StreamInfo) -> FormatParameters {
+        let Some(media) = self.media_of(stream) else {
+            return FormatParameters::default();
+        };
+        media
+            .attributes
+            .iter()
+            .filter(|a| a.name == "fmtp")
+            .filter_map(|a| a.value.as_deref())
+            .find_map(|value| {
+                let (format, parameters) = value.trim_start().split_once(char::is_whitespace)?;
+                (format.parse::<u8>().ok()? == stream.payload_type).then_some(parameters)
+            })
+            .map_or_else(FormatParameters::default, FormatParameters::parse)
+    }
 }
 
 /// Whether `text` is one or more characters of the base64 alphabet (RFC
@@ -1616,7 +1739,7 @@ impl StreamInfo {
         if !is_base64(mikey) || !is_base64(sdp_auth) {
             return Err(fmt::Error);
         }
-        self.write_sdp_profile(out, SECURE_PROFILE)?;
+        self.write_sdp_profile(out, SECURE_PROFILE, None, false)?;
         write!(out, "a=key-mgmt:mikey {mikey}\r\n")?;
         write!(out, "a={SDP_AUTH_ATTRIBUTE}:{sdp_auth}\r\n")
     }
@@ -2301,6 +2424,149 @@ mod tests {
             RefClock::Other("localmac=00-11-22-33-44-55".into())
         );
         assert_eq!(s.media_clock_offset, None);
+    }
+
+    /// SMPTE ST 2110-10 clause 8.2, note 2: the 2017 edition's
+    /// `ptp=traceable`, without the version, is read as traceable time.
+    #[test]
+    fn the_2017_form_of_traceable_time_is_tolerated() {
+        let text = DANTE.replace(
+            "a=ts-refclk:ptp=IEEE1588-2008:00-1D-C1-FF-FE-12-34-56:0",
+            "a=ts-refclk:ptp=traceable",
+        );
+        assert_ne!(text, DANTE, "the line was replaced");
+        let s = Sdp::parse(&text).unwrap().streams().remove(0);
+        assert_eq!(s.ref_clock, RefClock::PtpTraceable);
+        // Written back in the 2022 form.
+        assert!(s
+            .to_sdp()
+            .contains("a=ts-refclk:ptp=IEEE1588-2008:traceable\r\n"));
+    }
+
+    #[test]
+    fn traceable_time_is_written_after_the_named_grandmaster_on_every_leg() {
+        let stream = Sdp::parse(DANTE).unwrap().streams().remove(0);
+        let named = "a=ts-refclk:ptp=IEEE1588-2008:00-1D-C1-FF-FE-12-34-56:0\r\n";
+        let traceable = "a=ts-refclk:ptp=IEEE1588-2008:traceable\r\n";
+        let mut text = String::new();
+        stream
+            .write_sdp_traceable(&mut text, &FormatParameters::default())
+            .unwrap();
+        assert!(
+            text.contains(&format!("{named}{traceable}")),
+            "named, then traceable"
+        );
+        assert_eq!(text.matches("a=ts-refclk:").count(), 2);
+        // Otherwise the text of write_sdp, and read back the same stream:
+        // the first line, naming the grandmaster and its domain.
+        assert_eq!(text.replace(traceable, ""), stream.to_sdp());
+        assert_eq!(Sdp::parse(&text).unwrap().streams().remove(0), stream);
+
+        // A clock that names no grandmaster gets no second line.
+        for clock in [RefClock::PtpTraceable, RefClock::Unknown] {
+            let mut other = stream.clone();
+            other.ref_clock = clock;
+            let (mut plain, mut asked) = (String::new(), String::new());
+            other.write_sdp(&mut plain).unwrap();
+            other
+                .write_sdp_traceable(&mut asked, &FormatParameters::default())
+                .unwrap();
+            assert_eq!(asked, plain, "{:?}", other.ref_clock);
+        }
+
+        // Two legs: both lines on each.
+        let mut second = stream.clone();
+        second.destination = Ipv4Addr::new(239, 69, 1, 2);
+        let legs =
+            Duplicates::new(vec!["a".into(), "b".into()], vec![stream.clone(), second]).unwrap();
+        let mut text = String::new();
+        legs.write_sdp_traceable(&mut text, &FormatParameters::default())
+            .unwrap();
+        assert_eq!(text.matches(&format!("{named}{traceable}")).count(), 2);
+        let read = Sdp::parse(&text).unwrap().duplicates().remove(0).unwrap();
+        assert_eq!(read, legs);
+    }
+
+    /// The `a=fmtp` line of ST 2110-30 clause 6.2.2 and ST 2110-10 clause
+    /// 8.7: written after `a=rtpmap` for the stream's payload type, read
+    /// back as written, and absent (the text of `write_sdp`, byte for
+    /// byte) when there is nothing to say.
+    #[test]
+    fn format_parameters_are_written_for_the_payload_type_and_read_back() {
+        use crate::fmtp::{ChannelOrder, TimestampMode};
+        let stream = Sdp::parse(DANTE).unwrap().streams().remove(0);
+        let mut none = String::new();
+        stream
+            .write_sdp_with(&mut none, &FormatParameters::default())
+            .unwrap();
+        assert_eq!(none, stream.to_sdp());
+
+        let parameters = FormatParameters {
+            channel_order: Some(ChannelOrder::parse("ST").unwrap()),
+            timestamp_mode: Some(TimestampMode::New),
+            timestamp_delay_us: Some(1000),
+            ..FormatParameters::default()
+        };
+        let mut text = String::new();
+        stream.write_sdp_with(&mut text, &parameters).unwrap();
+        let rtpmap = format!("a=rtpmap:{} L24/48000/2\r\n", stream.payload_type);
+        let fmtp = format!(
+            "a=fmtp:{} channel-order=SMPTE2110.(ST); TSMODE=NEW; TSDELAY=1000\r\n",
+            stream.payload_type
+        );
+        assert!(
+            text.contains(&format!("{rtpmap}{fmtp}")),
+            "the fmtp line follows the rtpmap line"
+        );
+        let sdp = Sdp::parse(&text).unwrap();
+        let read = sdp.streams().remove(0);
+        assert_eq!(read, stream, "the rest is unchanged");
+        assert_eq!(sdp.format_parameters(&read), parameters);
+
+        // A line for another payload type is not the stream's.
+        let other = text.replace(&format!("a=fmtp:{} ", stream.payload_type), "a=fmtp:127 ");
+        let sdp = Sdp::parse(&other).unwrap();
+        let read = sdp.streams().remove(0);
+        assert_eq!(sdp.format_parameters(&read), FormatParameters::default());
+        // No line: every channel Undefined, timestamps NEW.
+        let plain = Sdp::parse(DANTE).unwrap();
+        let fp = plain.format_parameters(&plain.streams()[0]);
+        assert_eq!(fp.timestamp_mode_or_default(), TimestampMode::New);
+        assert_eq!(
+            fp.channel_groups(2),
+            [crate::fmtp::ChannelGroup::Undefined(2)]
+        );
+    }
+
+    #[test]
+    fn duplicated_legs_each_carry_the_format_parameters() {
+        use crate::fmtp::ChannelOrder;
+        let first = Sdp::parse(DANTE).unwrap().streams().remove(0);
+        let mut second = first.clone();
+        second.destination = Ipv4Addr::new(239, 69, 9, 9);
+        let legs = Duplicates::new(
+            vec!["primary".into(), "secondary".into()],
+            vec![first, second],
+        )
+        .unwrap();
+        let mut none = String::new();
+        legs.write_sdp_with(&mut none, &FormatParameters::default())
+            .unwrap();
+        assert_eq!(none, legs.to_sdp());
+
+        let parameters = FormatParameters {
+            channel_order: Some(ChannelOrder::parse("DM").unwrap()),
+            ..FormatParameters::default()
+        };
+        let mut text = String::new();
+        legs.write_sdp_with(&mut text, &parameters).unwrap();
+        assert_eq!(text.matches("a=fmtp:").count(), 2, "one fmtp line a leg");
+        let sdp = Sdp::parse(&text).unwrap();
+        let read = sdp.duplicates().remove(0).unwrap();
+        assert_eq!(read, legs, "the legs read back the same");
+        for stream in read.streams() {
+            assert_eq!(sdp.format_parameters(stream), parameters);
+        }
     }
 
     #[test]
