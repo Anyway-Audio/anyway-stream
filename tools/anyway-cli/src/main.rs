@@ -467,8 +467,8 @@ enum Command {
         #[arg(long)]
         name_grandmaster: bool,
         /// Serve the stream's description (SDP) on this machine's
-        /// --interface address, at /sdp/<session id>.sdp and
-        /// /by-name/<name>, over HTTP (GET) and RTSP (DESCRIBE) alike,
+        /// --interface address, at /sdp/SESSION-ID.sdp and
+        /// /by-name/NAME, over HTTP (GET) and RTSP (DESCRIBE) alike,
         /// both on --sdp-port (ST 2110-10 clause 8.1); and list the stream
         /// the RAVENNA way, as an _rtsp._tcp service of subtype
         /// _ravenna_session over multicast DNS on that interface. Only
