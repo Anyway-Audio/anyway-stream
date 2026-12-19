@@ -7,6 +7,10 @@ or barely tested, and a report from any of it, working or not, is the
 most useful thing you can send. Use the
 [hardware report form](https://github.com/Anyway-Audio/anyway-stream/issues/new?template=hardware-report.yml).
 
+To install the command and the sound cards (macOS, Linux, and the
+test-signed Windows driver) step by step, and undo it afterwards:
+[testers/INSTALL.md](testers/INSTALL.md).
+
 ## What we would most like reports for
 
 | Hardware or setup | Why | What to run (see below) |

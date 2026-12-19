@@ -109,7 +109,9 @@ devices, other makers' AES67 devices, IGMP-snooping or PTP-aware
 switches, boundary clocks, 96 kHz and up, other Linux distributions and
 macOS versions, Intel Macs, Windows machines), a report helps more than
 anything: [docs/HELP-WANTED.md](docs/HELP-WANTED.md) says what to run and
-what to send. Anyway Stream cannot play encrypted (SRTP) streams: one is
+what to send. To install today's builds of the command and the three sound
+cards (macOS, Linux, and the test-signed Windows driver) and report back:
+[docs/testers/INSTALL.md](docs/testers/INSTALL.md). Anyway Stream cannot play encrypted (SRTP) streams: one is
 marked `!` in `discover` and refused by `receive`, not played as noise.
 When something does not work:
 [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md). Bugs and hardware
