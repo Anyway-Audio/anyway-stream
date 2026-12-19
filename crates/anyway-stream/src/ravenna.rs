@@ -2451,18 +2451,37 @@ mod tests {
         for _ in 0..2 {
             let fetches = sessions.start_due(now);
             assert_eq!(fetches[0].candidates.len(), MAX_CANDIDATES);
-            let began = std::time::Instant::now();
+            // Each fetch waits until every one of the attempt has started:
+            // they can only all have started if they run at once. A fetch
+            // run after another would never see the rest begin, and gives
+            // up at the bound, which is long enough for a loaded machine
+            // and is no part of what is judged.
+            let started = (std::sync::Mutex::new(0usize), std::sync::Condvar::new());
+            let together = std::sync::atomic::AtomicUsize::new(0);
             let fetched = fetches[0].run(
                 &|address, _port, _name, timeout| {
                     tried.lock().unwrap().push((address, timeout));
-                    // An address that never answers takes all its time.
-                    std::thread::sleep(timeout);
+                    let (count, signal) = &started;
+                    let mut count = count.lock().unwrap();
+                    *count += 1;
+                    signal.notify_all();
+                    let (count, waited) = signal
+                        .wait_timeout_while(count, Duration::from_secs(10), |n| *n < MAX_CANDIDATES)
+                        .unwrap();
+                    if !waited.timed_out() && *count == MAX_CANDIDATES {
+                        together.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    // An address that never answers.
                     None
                 },
                 budget,
             );
             // At once, not one after the other.
-            assert!(began.elapsed() < budget * 7 / 4, "{:?}", began.elapsed());
+            assert_eq!(
+                together.load(std::sync::atomic::Ordering::SeqCst),
+                MAX_CANDIDATES,
+                "the fetches of one attempt did not run at once"
+            );
             sessions.finished(fetches[0].id, fetched, now);
             now += 10 * SECOND_NS;
         }
