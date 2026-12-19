@@ -77,16 +77,15 @@ before: clockClass 248 (no outside time reference), clockAccuracy unknown
 oscillator. A computer's software-timestamped, free-running clock is not
 more accurate than a device's hardware clock, so it announces priority1
 250. priority1 is compared first: any clock announcing 249 or less leads
-it (the Dante AVIO measured on our bench announces 249; a disciplined
+it (a hardware audio device announcing 249; a disciplined
 grandmaster left at the default 128, such as a GPS-locked appliance,
 leads both), and it leads any clock announcing 251 to 255 (a clock of
 last resort, 255, as in older Anyway Route engines). At 250 the quality
 decides, then priority2, then the identity: a device at 250 with a
 better quality or priority2 leads, one stating no better quality
 follows; a device announcing 251 or more is led by a computer. Simulated
-in the library's tests; only the
-AVIO has been measured, and no computer has served beside it on the
-bench.
+in the library's tests, not
+measured beside a hardware device.
 Serving stays refused on Wi-Fi and on a link not known to be wired.
 
 A clock serving by quality or as a last resort (priority1 250 or more)
@@ -166,16 +165,9 @@ time. Simulated in the library's tests.
     has needed to wait more than half its block for two seconds. Not
     measured on any card.
 
-### Removed
-
-- The `legacy/` pointer crates and their CI checks and scripts. The old
-  `paradiso-*` crate names were retired and removed from crates.io, so
-  nothing re-exports the new crates under them.
-
-### Fixed
-
-- `anyway-stream-proto`, `anyway-stream`: the `Debug` output of `SapPacket`
-  and of `rtsp::Response` redacts `a=crypto` inline keys, so a log line
+- `anyway-stream-proto`, `anyway-stream`: the `Debug` output of `Attribute`
+  (so of `Sdp`), `SapPacket`, `rtsp::Response` and the sessions the library
+  discovers redacts `a=crypto` inline keys, so a log line
   cannot carry a stream's key. (CodeQL triage, #90.)
 - `anyway-bench` and the Mac plug-in: two raw-pointer reads tightened, and
   the loopback mask check is skipped where loopback is down. (#90.)
@@ -185,6 +177,12 @@ time. Simulated in the library's tests.
   counts from the start of the data mute or a confirmed match. The reader
   is unchanged; a unit test and the crash input (corpus
   `fallback_after_unconfirmed_st337`) pin its behaviour. (#94.)
+
+### Removed
+
+- The `legacy/` pointer crates and their CI checks and scripts. The old
+  `paradiso-*` crate names were retired and removed from crates.io, so
+  nothing re-exports the new crates under them.
 
 ### Changed
 

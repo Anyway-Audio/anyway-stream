@@ -31,13 +31,13 @@ It is one of three open projects that fit together:
 The name: Dante wrote the *Inferno* first. This is the other end of the poem.
 
 Licensed under the [GNU Affero General Public License, version 3 or
-later](LICENSE) (AGPL-3.0-or-later) from the next release on, the first after
-`0.1.0-beta.2`. Releases already published keep their licence: MPL-2.0 from
+later](LICENSE) (AGPL-3.0-or-later) from `0.1.0-beta.3` on, the first
+release after the old crates' `0.1.0-beta.2`. Releases already published under the old names keep their licence: MPL-2.0 from
 `0.1.0-alpha.3` to `0.1.0-beta.2`, MIT or Apache-2.0 before that. Commercial
 licences are offered too ([COMMERCIAL.md](COMMERCIAL.md)); see "Licence" at
 the end.
 
-On crates.io as beta 1 while it is tested against hardware: `anyway-stream-proto`
+On crates.io as a beta while it is tested against hardware: `anyway-stream-proto`
 and `anyway-dns` are frozen, while `anyway-stream` and `anyway-stream-audio` may
 still change before the 1.0 release candidate (see
 [docs/stability.md](docs/stability.md)); the sound cards stay alpha. The
@@ -120,6 +120,13 @@ listed under "Renamed" in [CHANGELOG.md](CHANGELOG.md).
 
 What changed in 0.1.0-beta.4 (see [CHANGELOG.md](CHANGELOG.md); `anyway-dns` and the Mac card crates are unchanged):
 
+- **Breaking** for scripts, the `anyway` command: `ptp`, `receive` and
+  `send` serve by quality by default (were: a clock of last resort at
+  255/255), `card` does too (was: follow only unless `--grandmaster`) and
+  takes `--no-serve`, `--priority1` defaults to 250 (was 254), and the status
+  words read `(following; serves if it becomes the best clock)` and `(serves
+  if no better clock is heard)` (were `serves if the master goes` and
+  `serves if no master is heard`) (#95).
 - Changed: by default an Anyway clock now serves whenever it is the best
   clock on the network, announcing priority1 250 and priority2 128 with its
   true quality, so a device at 249 or better leads it; the card bridge does
