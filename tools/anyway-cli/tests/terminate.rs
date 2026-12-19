@@ -84,12 +84,22 @@ fn spawn(name: &str, group: &str) -> Child {
         .expect("the anyway binary starts")
 }
 
+/// Kills the child if a test fails before it has gone.
+struct Reap(Child);
+
+impl Drop for Reap {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 fn stops_cleanly_on(signal: libc::c_int, name: &str, group: &str) {
     let Some(socket) = listener() else {
         eprintln!("skipped: no multicast on the loopback interface here");
         return;
     };
-    let mut child = spawn(name, group);
+    let mut child = Reap(spawn(name, group));
     let first = next(&socket, name, Instant::now() + Duration::from_secs(10));
     assert_eq!(
         first,
@@ -97,7 +107,10 @@ fn stops_cleanly_on(signal: libc::c_int, name: &str, group: &str) {
         "announced before the signal"
     );
     // SAFETY: a signal to the child this test started.
-    assert_eq!(unsafe { libc::kill(child.id() as libc::pid_t, signal) }, 0);
+    assert_eq!(
+        unsafe { libc::kill(child.0.id() as libc::pid_t, signal) },
+        0
+    );
     // The deletion goes out (the process sends it three times).
     let mut deleted = false;
     let until = Instant::now() + Duration::from_secs(5);
@@ -113,11 +126,10 @@ fn stops_cleanly_on(signal: libc::c_int, name: &str, group: &str) {
     );
     let started = Instant::now();
     let status = loop {
-        if let Some(status) = child.try_wait().unwrap() {
+        if let Some(status) = child.0.try_wait().unwrap() {
             break status;
         }
         if started.elapsed() > Duration::from_secs(5) {
-            let _ = child.kill();
             panic!("still running 5 s after the deletion");
         }
         std::thread::sleep(Duration::from_millis(20));

@@ -16,8 +16,9 @@ under them and stay as written.
 
 `anyway` ignored SIGTERM, so a supervisor (systemd, launchd) that stopped a
 `send` left its SAP announcement to expire on its own. SIGTERM and SIGHUP
-on Linux and macOS, and Ctrl-Break and console close on Windows, now stop
-the command the way Ctrl-C does: the SAP announcement is withdrawn (a
+on Linux and macOS now stop the command the way Ctrl-C does (Ctrl-Break on
+Windows already did; closing the console is asked for the same stop, but
+Windows ends the process a few seconds after it, so it is best effort): the SAP announcement is withdrawn (a
 deletion packet), the groups are left and the exit status is 0. The
 `termination` feature of the `ctrlc` crate the command already used.
 

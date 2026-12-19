@@ -377,7 +377,7 @@ program with bad arguments (`doctor` adds 3 and 4, above):
 
 | Code | When |
 |---|---|
-| 0 | The command finished: it ran to `--seconds`, or was stopped with Ctrl-C (SIGINT), SIGTERM or SIGHUP (on Windows Ctrl-C, Ctrl-Break or closing the console), or was a listing (`interfaces`, `devices`, `discover`), or was `--help` or `--version`. |
+| 0 | The command finished: it ran to `--seconds`, or was stopped with Ctrl-C (SIGINT), SIGTERM or SIGHUP (on Windows Ctrl-C or Ctrl-Break), or was a listing (`interfaces`, `devices`, `discover`), or was `--help` or `--version`. |
 | 1 | Any error. The command prints `error: <reason>` on standard error. |
 | 2 | The arguments were refused before anything ran: an unknown flag, a missing value, a value out of range, two flags that conflict. Printed by the argument parser (clap), which uses 2. |
 
@@ -395,8 +395,10 @@ There is no separate code for "a stream had losses": in the code read,
 `receive` reports lost and late packets in its output and returns an
 error only for the reasons above.
 
-Only SIGINT is handled. SIGTERM and SIGHUP end the process the usual way
-for the shell (a status above 128), without the final summary.
+SIGINT, SIGTERM and SIGHUP (on Windows Ctrl-C and Ctrl-Break) all stop a
+command the same way, with the final summary and status 0. On Windows,
+closing the console is the same request, but Windows ends the process a
+few seconds after it, so it is best effort and not tested.
 
 ## Examples
 
