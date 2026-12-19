@@ -1972,16 +1972,42 @@ impl PtpService {
     /// quality, as its Announce states them. `None` when it only follows:
     /// asked to ([`Serve::Never`]), under a follow-only profile, or because
     /// its link is not known to be wired ([`ClockStatus::not_serving`]
-    /// says which). The priorities and the class, accuracy and time source
-    /// are fixed for the run; the offsetScaledLogVariance is 0xFFFF (not
-    /// computed) until measured against a better clock, then as measured
-    /// ([`OrdinaryClock::quality`]).
+    /// says which). priority1 is as started, or as last set by
+    /// [`PtpService::set_priority1`]; priority2 and the class, accuracy
+    /// and time source are fixed for the run; the offsetScaledLogVariance
+    /// is 0xFFFF (not computed) until measured against a better clock,
+    /// then as measured ([`OrdinaryClock::quality`]).
     pub fn advertised(&self) -> Option<Advertised> {
-        let quality = recover(&self.clock.clock).quality();
+        let clock = recover(&self.clock.clock);
+        let (quality, priority1) = (clock.quality(), clock.priority1());
+        drop(clock);
         self.advertised.map(|advertised| Advertised {
             quality,
+            priority1,
             ..advertised
         })
+    }
+
+    /// Announces `priority1` from now on, without restarting PTP: for a
+    /// host that pins this clock to lead, or to stand behind the clock
+    /// that does, while it runs (Anyway Route's clock roles), and unpins
+    /// it. A serving clock sends an Announce with it at its next pass (a
+    /// pass runs every 2 ms); a follower this makes better than its
+    /// master takes the role over carrying the master's time on, so
+    /// nothing steps. [`OrdinaryClock::set_priority1`] gives the details;
+    /// [`PtpEvent::Priority1Changed`](crate::ordinary_clock::PtpEvent::Priority1Changed)
+    /// is said. [`PtpService::advertised`] gives the new value at once.
+    ///
+    /// Refused, with the reason and nothing changed, for a clock that
+    /// only follows ([`PtpService::advertised`] is `None`): asked to, under
+    /// a follow-only profile, or on a link not known to be wired.
+    pub fn set_priority1(&self, priority1: u8) -> Result<(), NotServing> {
+        if self.advertised.is_none() {
+            return Err(self.refused.unwrap_or(NotServing::FollowOnly));
+        }
+        self.clock
+            .with(|clock| clock.set_priority1(priority1, local_now_ns()));
+        Ok(())
     }
 
     /// What a host shows of this clock, and what an Anyway Route engine
@@ -2512,6 +2538,37 @@ mod tests {
             clock: ClockIdentity([byte; 8]),
             port: 1,
         }
+    }
+
+    #[test]
+    fn priority1_is_set_at_run_time_only_on_a_clock_that_may_serve() {
+        let follower = PtpService::unstarted(0);
+        assert_eq!(follower.set_priority1(2), Err(NotServing::FollowOnly));
+        let mut refused = PtpService::unstarted(0);
+        refused.refused = Some(NotServing::Wireless);
+        assert_eq!(refused.set_priority1(2), Err(NotServing::Wireless));
+
+        let plan = Plan::new(
+            &PtpConfig::serve_by_quality(0),
+            LinkKind::Wired,
+            port_identity(3),
+            true,
+        );
+        let mut serving = PtpService::unstarted(0);
+        serving.clock = Arc::new(Shared::new(
+            OrdinaryClock::new(plan.clock, ClockModel::fixed(0, 0)),
+            0,
+        ));
+        serving.advertised = Advertised::of(&plan.clock);
+        assert_eq!(serving.advertised().map(|a| a.priority1), Some(250));
+        assert_eq!(serving.set_priority1(2), Ok(()));
+        assert_eq!(serving.advertised().map(|a| a.priority1), Some(2));
+        assert_eq!(serving.advertised().map(|a| a.priority2), Some(128));
+        let mut cursor = 0;
+        assert!(serving
+            .events(&mut cursor)
+            .iter()
+            .any(|t| t.event == PtpEvent::Priority1Changed { from: 250, to: 2 }));
     }
 
     #[test]

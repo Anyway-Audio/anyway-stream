@@ -543,6 +543,101 @@ fn a_clock_serving_by_quality_leads_a_clock_of_last_resort_with_a_better_identit
     assert_eq!(by_quality.status().role, Role::Master);
 }
 
+#[test]
+#[ignore = "two processes serving PTP on loopback; set ANYWAY_STREAM_PTP_TESTS=1 and pass --ignored"]
+fn a_follower_pinned_at_run_time_leads_carrying_the_time_without_restarting() {
+    if !enabled() {
+        return;
+    }
+    let base = 42030;
+    // The child, a clock of last resort with the better identity, serves;
+    // this one, at the same priorities, follows it.
+    let server = Server::spawn(SERVER, base, 60);
+    server.wait_serving(15);
+    let delta = local_to_mono();
+    let clock = start(base, PtpConfig::serve_if_alone(0), FOLLOWER);
+    wait_locked(&clock, 20).expect("it follows the child");
+    // Locked, then done listening (6 s from its start).
+    std::thread::sleep(Duration::from_secs(7));
+    assert_eq!(clock.status().role, Role::Follower);
+    let before = offset_now(&clock, &server, delta).expect("both give a time");
+    let mut cursor = 0;
+    clock.events(&mut cursor);
+
+    // Pinned as primary, at run time: no restart.
+    clock.set_priority1(2).expect("it may serve here");
+    assert_eq!(clock.advertised().map(|a| a.priority1), Some(2));
+    let pinned = mono_ns();
+    while !clock.status().serving() {
+        assert!(mono_ns() - pinned < 5 * SECOND, "did not lead within 5 s");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    println!(
+        "measured: led {:.3} s after being pinned",
+        (mono_ns() - pinned) as f64 / 1e9
+    );
+    let events: Vec<PtpEvent> = clock
+        .events(&mut cursor)
+        .into_iter()
+        .map(|t| t.event)
+        .collect();
+    assert!(
+        events.contains(&PtpEvent::Priority1Changed { from: 255, to: 2 }),
+        "{events:?}"
+    );
+    assert!(
+        events.contains(&PtpEvent::Serving { carried_on: true }),
+        "{events:?}"
+    );
+    // The child yields to it and follows the same time: no step.
+    let started = mono_ns();
+    loop {
+        let yielded = server
+            .heard
+            .lock()
+            .unwrap()
+            .events
+            .iter()
+            .any(|e| e.starts_with("Locked"));
+        if yielded {
+            break;
+        }
+        assert!(
+            mono_ns() - started < 20 * SECOND,
+            "the child did not follow"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // And it keeps leading: the child does not take the role back.
+    std::thread::sleep(Duration::from_secs(8));
+    assert_eq!(clock.status().role, Role::Master);
+    println!("measured: {before} ns from the child's time when pinned");
+    assert!(before.abs() < 1_000_000, "{before}");
+    // Nothing stepped on either side: not this clock as it took over, not
+    // the child as it yielded and followed.
+    let ours: Vec<PtpEvent> = clock
+        .events(&mut cursor)
+        .into_iter()
+        .map(|t| t.event)
+        .chain(events)
+        .collect();
+    assert!(
+        !ours
+            .iter()
+            .any(|e| matches!(e, PtpEvent::TimeStepped { .. })),
+        "{ours:?}"
+    );
+    let theirs = server.heard.lock().unwrap().events.clone();
+    assert!(
+        !theirs.iter().any(|e| e.starts_with("TimeStepped")),
+        "{theirs:?}"
+    );
+    // The child, following, now gives the time this clock serves.
+    let after = offset_now(&clock, &server, delta).expect("both give a time");
+    println!("measured: {after} ns from the child's time after it yielded");
+    assert!(after.abs() < 1_000_000, "{after}");
+}
+
 /// Waits until `until` holds of the service's snapshot, at most
 /// `limit_ms`; gives how long it took in ms, sampling every millisecond.
 fn snapshot_until(
