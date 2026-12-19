@@ -500,9 +500,27 @@ pub(crate) fn hardware_address(address: Ipv4Addr) -> Option<[u8; 6]> {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+/// On Windows from the adapter's `PhysicalAddress`
+/// ([`crate::windows::link::hardware_address`]); until 0.1.0-beta.5 it
+/// was not read there, and every clock there took an identity made up
+/// for its run.
+#[cfg(windows)]
+pub(crate) fn hardware_address(address: Ipv4Addr) -> Option<[u8; 6]> {
+    crate::windows::link::hardware_address(address)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub(crate) fn hardware_address(_address: Ipv4Addr) -> Option<[u8; 6]> {
     None
+}
+
+/// A hardware address from the bytes a system gives, when it is one a
+/// clock identity may be made from: six bytes, not all zero, and not the
+/// placeholder macOS shows (`02:00:00:00:00:00`).
+#[cfg(any(windows, test))]
+pub(crate) fn usable_hardware_address(bytes: &[u8]) -> Option<[u8; 6]> {
+    let mac: [u8; 6] = bytes.try_into().ok()?;
+    (mac != [0; 6] && mac != [2, 0, 0, 0, 0, 0]).then_some(mac)
 }
 
 /// What kind of link an interface is on. AES67 over Wi-Fi stalls for
@@ -575,8 +593,32 @@ pub enum LinkKind {
 /// had is `Absent`. The ignored test `link_kind_of_every_interface`
 /// prints what each interface reads and the facts read for it.
 ///
+/// On Windows, the adapter is found by its IPv4 address
+/// (`GetAdaptersAddresses`) and classified by `windows_adapter_kind` in
+/// the source: `Wired` only for an Ethernet adapter (IfType 6) that
+/// `GetIfEntry2` flags as a hardware interface, with physical medium 802.3
+/// or unspecified; `Wireless` for IfType 71 or an 802.11 medium; and
+/// `Unknown` for virtual adapters (Hyper-V `vEthernet`, VPN and tunnel
+/// types and names), Bluetooth, mobile broadband, phone tethers (RNDIS,
+/// Apple Mobile Device Ethernet), Thunderbolt host-to-host networking, and
+/// any adapter whose interface row cannot be read. Limits: the name
+/// markers are English driver and adapter names; an Android phone
+/// tethering over USB NCM probably reads `Wired`, not tried. Run on one
+/// Windows desktop: its two Ethernet cards `Wired`, its Hyper-V
+/// `vEthernet` `Unknown`. NOT YET SEEN: a VPN, a Wi-Fi card, a tether.
+///
 /// Elsewhere `Unknown` for any interface that holds the address.
 pub fn link_kind(address: Ipv4Addr) -> LinkKind {
+    #[cfg(windows)]
+    {
+        crate::windows::link::link_kind(address)
+    }
+    #[cfg(not(windows))]
+    link_kind_by_name(address)
+}
+
+#[cfg(not(windows))]
+fn link_kind_by_name(address: Ipv4Addr) -> LinkKind {
     let listing = if_addrs::get_if_addrs()
         .map(|all| all.into_iter().map(|i| (i.name.clone(), i.ip())).collect());
     held_link_kind(listing, address, interface_link_kind)
@@ -585,6 +627,7 @@ pub fn link_kind(address: Ipv4Addr) -> LinkKind {
 /// The kind of link of the interface holding `address` in `listing`
 /// (names and addresses), as `kind_of` tells it by name. A listing that
 /// failed says nothing about the address: `Unknown`, not `Absent`.
+#[cfg_attr(windows, allow(dead_code))]
 fn held_link_kind(
     listing: io::Result<Vec<(String, std::net::IpAddr)>>,
     address: Ipv4Addr,
@@ -613,8 +656,102 @@ fn interface_link_kind(name: &str) -> LinkKind {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg_attr(windows, allow(dead_code))]
 fn interface_link_kind(_name: &str) -> LinkKind {
     LinkKind::Unknown
+}
+
+/// What Windows says of an adapter (`GetAdaptersAddresses` and
+/// `GetIfEntry2`), as the facts [`windows_adapter_kind`] rules on.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AdapterFacts<'a> {
+    /// `IfType`: 6 Ethernet, 71 IEEE 802.11, 131 tunnel, 24 loopback.
+    pub if_type: u32,
+    /// `NDIS_PHYSICAL_MEDIUM` when read: 14 is 802.3, 9 native 802.11.
+    pub medium: Option<i32>,
+    /// The `HardwareInterface` flag of the interface row, when read.
+    pub hardware: Option<bool>,
+    /// The adapter's friendly name ("Ethernet 3", "vEthernet (Default)").
+    pub name: &'a str,
+    /// The adapter's description (the driver's name for the card).
+    pub description: &'a str,
+}
+
+const IF_TYPE_ETHERNET_CSMACD: u32 = 6;
+const IF_TYPE_IEEE80211: u32 = 71;
+const MEDIUM_UNSPECIFIED: i32 = 0;
+const MEDIUM_WIRELESS_LAN: i32 = 1;
+const MEDIUM_NATIVE_802_11: i32 = 9;
+const MEDIUM_802_3: i32 = 14;
+
+/// Names and descriptions of adapters that are not a card's LAN port:
+/// Hyper-V and other virtual switches and machines, VPNs and tunnels,
+/// Bluetooth and mobile broadband, miniports and loopback.
+#[cfg_attr(not(windows), allow(dead_code))]
+const VIRTUAL_ADAPTER_MARKERS: [&str; 21] = [
+    "vethernet",
+    "hyper-v",
+    "virtual",
+    "vmware",
+    "vmnet",
+    "virtualbox",
+    "tap-windows",
+    "wireguard",
+    "vpn",
+    "tunnel",
+    "wintun",
+    "tailscale",
+    "zerotier",
+    "npcap",
+    "miniport",
+    "bluetooth",
+    "loopback",
+    // Phone tethers and Thunderbolt host-to-host links, as on Linux and
+    // macOS: not a LAN port.
+    "remote ndis",
+    "rndis",
+    "apple mobile device",
+    "thunderbolt(tm) networking",
+];
+
+/// The kind of link of a Windows adapter. `Wireless` for IfType 71 or an
+/// 802.11 physical medium. `Wired` only for IfType 6 (Ethernet) flagged as
+/// a hardware interface, with physical medium 802.3 or unspecified: an
+/// adapter whose row was not read (`hardware` is `None`) is never wired,
+/// whatever its medium. Everything else, and any adapter whose
+/// name or description marks it virtual, a VPN or a tunnel (Hyper-V
+/// `vEthernet`, TAP, WireGuard, tunnel IfType 131 and so on), is
+/// `Unknown`, as are Bluetooth (medium 10) and mobile broadband (8).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn windows_adapter_kind(facts: &AdapterFacts<'_>) -> LinkKind {
+    let text = format!("{} {}", facts.name, facts.description).to_lowercase();
+    if VIRTUAL_ADAPTER_MARKERS
+        .iter()
+        .any(|marker| text.contains(marker))
+    {
+        return LinkKind::Unknown;
+    }
+    if facts.hardware == Some(false) {
+        return LinkKind::Unknown;
+    }
+    if facts.if_type == IF_TYPE_IEEE80211
+        || matches!(
+            facts.medium,
+            Some(MEDIUM_WIRELESS_LAN | MEDIUM_NATIVE_802_11)
+        )
+    {
+        return LinkKind::Wireless;
+    }
+    if facts.if_type != IF_TYPE_ETHERNET_CSMACD {
+        return LinkKind::Unknown;
+    }
+    match facts.medium {
+        Some(MEDIUM_802_3 | MEDIUM_UNSPECIFIED) | None if facts.hardware == Some(true) => {
+            LinkKind::Wired
+        }
+        _ => LinkKind::Unknown,
+    }
 }
 
 /// How far below the interface asked about its lower devices are
@@ -2286,6 +2423,149 @@ mod tests {
         }
     }
 
+    fn facts<'a>(
+        if_type: u32,
+        medium: Option<i32>,
+        hardware: Option<bool>,
+        name: &'a str,
+        description: &'a str,
+    ) -> AdapterFacts<'a> {
+        AdapterFacts {
+            if_type,
+            medium,
+            hardware,
+            name,
+            description,
+        }
+    }
+
+    #[test]
+    fn windows_wired_cards_read_wired() {
+        for (name, description) in [
+            ("Ethernet 3", "Intel(R) Ethernet Controller I225-LM"),
+            ("Ethernet 4", "Realtek PCIe GbE Family Controller"),
+        ] {
+            let real = facts(6, Some(14), Some(true), name, description);
+            assert_eq!(windows_adapter_kind(&real), LinkKind::Wired, "{name}");
+            let unspecified = facts(6, Some(0), Some(true), name, description);
+            assert_eq!(
+                windows_adapter_kind(&unspecified),
+                LinkKind::Wired,
+                "{name}"
+            );
+            let no_medium = facts(6, None, Some(true), name, description);
+            assert_eq!(windows_adapter_kind(&no_medium), LinkKind::Wired, "{name}");
+        }
+    }
+
+    #[test]
+    fn windows_wifi_reads_wireless() {
+        let wifi = facts(71, Some(9), Some(true), "Wi-Fi", "Intel(R) Wi-Fi 6E AX211");
+        assert_eq!(windows_adapter_kind(&wifi), LinkKind::Wireless);
+        let by_type = facts(71, None, None, "Wi-Fi", "Some Card");
+        assert_eq!(windows_adapter_kind(&by_type), LinkKind::Wireless);
+        let by_medium = facts(6, Some(9), Some(true), "WLAN", "Some Card");
+        assert_eq!(windows_adapter_kind(&by_medium), LinkKind::Wireless);
+    }
+
+    #[test]
+    fn windows_virtual_and_other_links_read_unknown() {
+        let unknown = [
+            facts(
+                6,
+                Some(14),
+                Some(false),
+                "vEthernet (Default Switch)",
+                "Hyper-V Virtual Ethernet Adapter",
+            ),
+            facts(
+                6,
+                Some(0),
+                Some(false),
+                "vEthernet (WSL)",
+                "Hyper-V Virtual Ethernet Adapter #2",
+            ),
+            facts(
+                6,
+                Some(14),
+                Some(true),
+                "Ethernet 5",
+                "TAP-Windows Adapter V9",
+            ),
+            facts(6, None, None, "Ethernet 6", "Intel I225-LM"),
+            facts(6, Some(0), Some(false), "Ethernet 7", "Intel I225-LM"),
+            facts(
+                131,
+                None,
+                None,
+                "Tunnel",
+                "Teredo Tunneling Pseudo-Interface",
+            ),
+            facts(24, None, None, "Loopback", "Software Loopback Interface 1"),
+            facts(53, None, None, "Proxy", "Some proxy"),
+            facts(
+                6,
+                Some(10),
+                Some(true),
+                "Bluetooth Network Connection",
+                "Bluetooth Device (PAN)",
+            ),
+            facts(
+                6,
+                Some(8),
+                Some(true),
+                "Cellular",
+                "Mobile Broadband Adapter",
+            ),
+            facts(23, None, Some(true), "VPN", "WAN Miniport (PPP)"),
+            facts(6, Some(14), Some(true), "Tailscale", "Tailscale Tunnel"),
+            // An 802.3 medium without the hardware flag read is not wired.
+            facts(6, Some(14), None, "Ethernet 3", "Intel I225-LM"),
+            facts(
+                6,
+                Some(14),
+                Some(true),
+                "Ethernet 8",
+                "Remote NDIS based Internet Sharing Device",
+            ),
+            facts(
+                6,
+                Some(14),
+                Some(true),
+                "Ethernet 9",
+                "Apple Mobile Device Ethernet",
+            ),
+            facts(
+                6,
+                Some(0),
+                Some(true),
+                "Ethernet 10",
+                "Thunderbolt(TM) Networking",
+            ),
+            facts(
+                6,
+                Some(14),
+                Some(true),
+                "OpenVPN",
+                "OpenVPN Data Channel Offload",
+            ),
+            facts(
+                6,
+                Some(14),
+                Some(true),
+                "Ethernet 11",
+                "Fortinet SSL VPN Virtual Ethernet Adapter",
+            ),
+        ];
+        for adapter in unknown {
+            assert_eq!(
+                windows_adapter_kind(&adapter),
+                LinkKind::Unknown,
+                "{adapter:?}"
+            );
+        }
+    }
+
     #[test]
     fn a_failed_interface_listing_is_unknown_not_absent() {
         let here = Ipv4Addr::new(192, 0, 2, 7);
@@ -2773,6 +3053,53 @@ mod tests {
             .parse()
             .expect("ANYWAY_STREAM_WIFI_ADDRESS is an IPv4 address");
         assert_eq!(link_kind(address), LinkKind::Wireless);
+    }
+
+    #[test]
+    fn the_loopback_has_no_hardware_address() {
+        // On every system the loopback interface has none (or all zero),
+        // which a clock identity must never be made from.
+        assert_eq!(hardware_address(Ipv4Addr::LOCALHOST), None);
+    }
+
+    #[test]
+    fn a_hardware_address_is_six_bytes_that_are_not_nothing() {
+        assert_eq!(
+            usable_hardware_address(&[0x00, 0x1b, 0x21, 1, 2, 3]),
+            Some([0x00, 0x1b, 0x21, 1, 2, 3])
+        );
+        // Windows gives 8 bytes for some adapters (tunnels, InfiniBand),
+        // none for others (loopback): neither is a card's address.
+        assert_eq!(usable_hardware_address(&[0; 8]), None);
+        assert_eq!(usable_hardware_address(&[]), None);
+        assert_eq!(usable_hardware_address(&[0x00, 0x1b, 0x21, 1, 2]), None);
+        assert_eq!(usable_hardware_address(&[0; 6]), None);
+        assert_eq!(usable_hardware_address(&[2, 0, 0, 0, 0, 0]), None);
+    }
+
+    /// Prints, for each interface with an IPv4 address, the lasting clock
+    /// identity a serving clock would take from it. Reads only: no lock
+    /// file made, no PTP port opened, nothing sent.
+    ///
+    /// `cargo test -p anyway-stream --lib derived_clock_identity_of_every_interface -- --ignored --nocapture`
+    #[test]
+    #[ignore = "prints this machine's interfaces; run by hand"]
+    fn derived_clock_identity_of_every_interface() {
+        let all = if_addrs::get_if_addrs().expect("the interfaces are listed");
+        for interface in all {
+            if let std::net::IpAddr::V4(address) = interface.ip() {
+                let identity = clock_card_address(address)
+                    .map(anyway_stream_proto::ptp::ClockIdentity::from_mac);
+                println!(
+                    "{:<24} {:<15} {:?} identity {}",
+                    interface.name,
+                    address,
+                    link_kind(address),
+                    identity.map_or("none (made up for the run)".to_string(), |id| id
+                        .to_string())
+                );
+            }
+        }
     }
 
     /// Not a check: prints what [`link_kind`] says of every interface, to

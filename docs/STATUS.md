@@ -872,8 +872,8 @@ research behind the route is not in the repository.
   outside the bridge, an iPhone USB tether, Internet Sharing's bridge,
   a third-party USB Wi-Fi driver.
 - PTP serving by default in the command: two `anyway` commands on one
-  machine with no master both serve when alone, each under an identity
-  unique to the run; the lower one wins and the other follows it. The
+  machine with no master both serve when alone, each under its own identity
+  from the card (the second takes the next lasting one); the lower one wins and the other follows it. The
   card bridge and Cielo still start PTP as before (task 8).
 - PTP serve-when-alone: anyone on the network can send Announces with an
   endpoint's own clock identity and keep it from serving (it takes them

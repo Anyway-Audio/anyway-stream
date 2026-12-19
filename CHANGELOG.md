@@ -28,6 +28,45 @@ for SDP. Library (`anyway-stream`, additions only): the module
 `describe_request`. `anyway-cli` now depends on `anyway-dns` directly (the
 version already in the build).
 
+### Fixed: every serving clock has a lasting identity
+
+A clock that serves takes its identity from the network card's hardware
+address in every mode (by quality, when alone, by preference), the same on
+each run, and `--clock-id` still overrides. Before, only a clock serving by
+preference did; the default (by quality) made one up for each run, so a
+pinned grandmaster would have looked like a new clock to Dante and other
+gear at every restart. On Windows the card's address was not read at all
+(every clock there had a made-up identity, even on a wired Intel or Realtek
+card); it is now, from `GetAdaptersAddresses`. Two programs on one machine
+and card never share an identity: the first holds a lock on a small file in
+the temporary directory and takes the card's own identity, the next takes
+the next lasting identity made from the same card (FF-FD, FF-FC, ... in
+place of FF-FE; up to 16). A clock that only follows, and one with no card
+address to use, still takes one made up for its run (the second says so).
+
+### Added: priority1 changed at run time (clock pinning)
+
+`PtpService::set_priority1` and `OrdinaryClock::set_priority1` change the
+priority1 a clock announces while it runs, without restarting PTP: for a
+host that pins a clock to lead (or to stand behind the one that does), as
+Anyway Route's clock roles will. A serving clock sends an Announce with the
+new value at its next pass (every 2 ms), not at the next interval; a
+follower the change makes better than its master takes the role over
+carrying the master's time on (`Serving { carried_on: true }`), so nothing
+steps; a clock lowered behind another yields to it once that one
+qualifies. A better clock that was following it hears the worse Announce
+and takes the role over carrying the time on: at once if locked, else once
+locked, following on meanwhile (simulated: within 5 ms, or 830 ms when not
+yet locked; both serve the same time for 1.0 s; nothing steps). A clock
+that announces worse than it did is also forgotten as one that holds a
+clock back from serving. Refused, with the reason, by `PtpService` for a
+clock that only follows; `OrdinaryClock::set_priority1` does nothing to
+one. `PtpService::advertised` gives the new value at once,
+`PtpEvent::Priority1Changed` says it, and `OrdinaryClock::priority1`
+reads it. `PtpEvent` gains that variant (it is `#[non_exhaustive]`).
+`anyway-stream-proto` adds `ptp::Rank`, the type `Announce::rank`
+returns (the same tuple, now named).
+
 ### Fixed: `anyway` stops on SIGTERM, SIGHUP and (Windows) console close
 
 `anyway` ignored SIGTERM, so a supervisor (systemd, launchd) that stopped a

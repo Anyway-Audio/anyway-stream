@@ -50,6 +50,7 @@ pub mod delivery;
 pub mod describe_server;
 pub mod discovery;
 pub mod follower;
+mod identity_claim;
 mod leg_watch;
 pub mod link;
 pub mod media_clock;

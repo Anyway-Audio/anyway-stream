@@ -205,7 +205,7 @@ target/release/anyway receive --sdp stream.sdp                        # no netwo
 | `--no-serve` | off | **PTP.** Follow PTP only; never serve time, even when no master is heard. For every command that runs PTP, `card` included. Conflicts with `--grandmaster`. |
 | `--priority1 <N>` | 250 | **PTP.** Election priority (0 to 255) when `--grandmaster` is given. Lower wins. The default is a computer's: behind a Dante unit (249) and any device left at 128. 248 or less leads a Dante unit; 127 or less leads devices at 128 whatever their quality. |
 | `--ptp-minor-version <0\|1>` | 1 | **PTP.** Minor version written in every PTP message sent, by every command that runs PTP (`ptp`, `receive`, `send`, `card`). 1 is IEEE 1588-2019 (PTP 2.1): header octet 1 is 0x12 and controlField is 0. 0 is IEEE 1588-2008 (PTP 2.0): octet 1 is 0x02 and controlField has the 2008 values, for older gear that drops 2.1. Messages of either are accepted whatever this is, and the best clock leads whatever its version. Each command says which it sends as it starts (`PTP: sends version 2.1 (IEEE 1588-2019) ...`), and the grandmaster line says it too: `PTP grandmaster (this machine) <id> (v2.1)`. `card` wrote 2.0 and refused 1 up to 0.1.0-beta.4. |
-| `--clock-id <ID>` | from the network card when `--grandmaster` is given; otherwise made up for the run | **PTP.** This machine's PTP clock identity as eight hex bytes, for example `02-00-00-FF-FE-00-00-01`. Set it to run two such clocks on one machine. |
+| `--clock-id <ID>` | from the network card's hardware address whenever this clock may serve (the next lasting one if another program here holds it); made up for the run only when the system gives no card address, or the clock only follows | **PTP.** This machine's PTP clock identity as eight hex bytes, for example `02-00-00-FF-FE-00-00-01`. Set it to run clocks that cannot see each other's lock files (other users, containers, a service with a private temp directory). |
 | `--ptp-profile <aes67\|st2059-2>` | `aes67` | **PTP.** The profile to follow by, for `ptp`, `receive` and `send` (`card` refuses `st2059-2`). `st2059-2` is SMPTE ST 2059-2: follow only (`--grandmaster` is refused), domain 127 by default, and the master is dropped 3 of its stated Announce intervals after its last Announce. It has been tried on loopback only, not against an ST 2059-2 grandmaster. |
 | `--ptp-on-link-only` | off | **PTP, receive side.** For `ptp`, `receive` and `send`: hear PTP only from addresses on the subnets of the interface's own addresses, or link-local ones. By default a master routed from another subnet is heard. PTP that came in on another interface is never heard, with or without this. |
 | `--dns-domain <DOMAIN>` | off (multicast discovery) | Find streams by asking a DNS server for the RAVENNA sessions of this domain. SAP and multicast DNS are then not used. |
@@ -375,9 +375,13 @@ a wired link only; `--no-serve` to only follow, `--grandmaster` to serve
 at `--priority1`. It writes PTP 2.1 (IEEE 1588-2019) as the other commands
 do; `--ptp-minor-version 0` writes 2.0 (up to 0.1.0-beta.4 it wrote 2.0
 always and refused `--ptp-minor-version 1`).
-Its identity is made up for the run unless `--grandmaster` or
-`--clock-id` is given, so it never shares one with an Anyway Route engine
-on the same Mac.
+Its identity, when it may serve, is the network card's, the same on each
+run (Windows included since 0.1.0-beta.5; before, it was read only on
+Linux and macOS). A second program on the same machine and card (an
+Anyway Route engine, another `anyway`) finds the first's identity held
+and takes the next lasting one made from the same card, so they never
+share one; `--clock-id` overrides. A clock that only follows, or has no
+card address to use, takes one made up for the run.
 
 | Flag | Default | Meaning |
 |---|---|---|

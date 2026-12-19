@@ -82,6 +82,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, O
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use crate::identity_claim;
 use anyway_stream_proto::ptp::{self, Announce, ClockIdentity, PortIdentity};
 use socket2::SockRef;
 
@@ -120,9 +121,9 @@ pub struct PtpOptions {
     /// network card, as devices do, so that it is the same clock each
     /// time it runs; a clock that only follows is never named by anyone
     /// and takes an identity unique to this run, as does any clock whose
-    /// card's address the system will not give (Wi-Fi on macOS). Two clocks on one
-    /// network must not share an identity, so give one here when running
-    /// two grandmaster-capable clocks on one network card.
+    /// card's address the system will not give. A second clock on one
+    /// card on this machine takes the next lasting identity of that card
+    /// made from it, never the first's.
     pub identity: Option<ClockIdentity>,
     /// minorVersionPTP to write in every message sent: 1 (IEEE 1588-2019,
     /// PTP 2.1, the default) or 0 (IEEE 1588-2008, PTP 2.0, for older gear
@@ -182,8 +183,8 @@ pub enum Serve {
     /// 248, accuracy unknown, variance not computed). Any clock at a lower
     /// priority1 leads; among computers running this library, the quality,
     /// then the lower identity. Only on a link known to be wired,
-    /// as for [`Serve::IfAlone`]; its identity is unique to the run, as a
-    /// clock of last resort's is, unless one is given
+    /// as for [`Serve::IfAlone`]; its identity is the network card's, the
+    /// same each run, as any serving clock's is, unless one is given
     /// ([`PtpConfig::identity`]). What the `anyway` command does by
     /// default.
     ByQuality,
@@ -217,11 +218,12 @@ pub struct PtpConfig {
     /// Whether, and how, this clock may serve time.
     pub serve: Serve,
     /// This clock's identity, when the default will not do. By default a
-    /// clock that serves by preference ([`Serve::Prefer`]) takes it from
-    /// the network card, as [`PtpOptions::identity`] describes, so that it
-    /// is the same clock each run. Any other clock, a clock of last resort
-    /// included, takes an identity unique to this run, so that two programs
-    /// on one network card never share one ([`NotServing::IdentityClash`]).
+    /// clock that may serve, in any mode but [`Serve::Never`], takes it
+    /// from the network card, as [`PtpOptions::identity`] describes, so
+    /// that it is the same clock each run. A second program on this
+    /// machine and card takes the next lasting identity made from the same
+    /// card, so that two never share one. A clock that only follows takes
+    /// an identity unique to its run.
     pub identity: Option<ClockIdentity>,
     /// The time to serve on becoming master with no followed time to carry
     /// on from. By default the system clock on the PTP timescale (TAI, the
@@ -1000,6 +1002,9 @@ pub struct PtpService {
     resets: Arc<Resets>,
     /// See [`PtpService::identity_is_for_this_run_only`].
     identity_this_run_only: bool,
+    /// The hold on this clock's lasting identity, so that no other program
+    /// on this machine takes it while this one runs.
+    identity_claim: Option<identity_claim::Claim>,
     /// See [`PtpService::dscp_warning`].
     dscp_warning: Option<String>,
     /// See [`PtpService::on_link_warning`].
@@ -1082,31 +1087,36 @@ impl Advertised {
     }
 }
 
-/// Whether a clock asked to `serve` so takes its identity from the
-/// network card, the same each run, when none is given: only one serving
-/// by preference. Any other, serving by quality or as a last resort
-/// included, takes one unique to the run, so that two programs on one
-/// card (`anyway card` and an Anyway Route engine) never share one.
-fn lasting_identity(serve: Serve) -> bool {
-    matches!(serve, Serve::Prefer { .. })
+/// Whether a clock asked to `serve` on a link of kind `link` takes its
+/// identity from the network card: every one that may serve, in any mode.
+/// One that only follows is never named and takes one for its run, so
+/// that it does not hold a card's identity another program serving from
+/// the same card would then lose.
+fn takes_card_identity(serve: Serve, link: LinkKind) -> bool {
+    refusal(serve, link).is_none()
 }
 
 /// This clock's identity on the network: the one `given`, else, when
-/// `from_card`, a lasting one (from `card`, see
+/// `from_card` (the clock may serve), a lasting one (from `card`, see
 /// [`net::clock_card_address`]: the network card's hardware address, or
 /// on a Mac's link that is not wired one made from the machine's hardware
-/// UUID and the interface's name), else one unique to this run. With it,
-/// whether a lasting one was wanted and could not be had, so that the
-/// one unique to this run stands in for it.
+/// UUID and the interface's name), shared out between the programs on
+/// this machine by [`identity_claim::claim_in`] with `dir` for its lock
+/// files, else one unique to this run. With it, whether a lasting one
+/// was wanted and could not be had, so that the one unique to this run
+/// stands in for it, and the claim that keeps the lasting one this
+/// program's alone while the claim lives.
 fn identity_for(
     given: Option<ClockIdentity>,
     from_card: bool,
     card: impl FnOnce() -> Option<[u8; 6]>,
-) -> (PortIdentity, bool) {
-    let lasting = if given.is_none() && from_card {
-        card().map(ClockIdentity::from_mac)
-    } else {
-        None
+    dir: &std::path::Path,
+) -> (PortIdentity, bool, Option<identity_claim::Claim>) {
+    let (lasting, claim) = match given {
+        None if from_card => card()
+            .and_then(|mac| identity_claim::claim_in(dir, mac))
+            .unzip(),
+        _ => (None, None),
     };
     let stands_in = given.is_none() && from_card && lasting.is_none();
     let clock = given.or(lasting).unwrap_or_else(|| {
@@ -1118,7 +1128,7 @@ fn identity_for(
         id[4] = 0xfe;
         ClockIdentity(id)
     });
-    (PortIdentity { clock, port: 1 }, stands_in)
+    (PortIdentity { clock, port: 1 }, stands_in, claim)
 }
 
 /// What a PTP message must have come by to be heard. Always: the
@@ -1485,13 +1495,17 @@ impl PtpService {
     /// [`PtpService::start_with`]. Like a [`PtpConfig`], it writes PTP 2.1
     /// unless [`PtpOptions::ptp_minor_version`] asks for 2.0.
     pub fn start(interface: Ipv4Addr, options: PtpOptions) -> io::Result<Self> {
-        let (identity, stands_in) = identity_for(options.identity, options.grandmaster, || {
-            net::clock_card_address(interface)
-        });
+        let (identity, stands_in, claim) = identity_for(
+            options.identity,
+            options.grandmaster,
+            || net::clock_card_address(interface),
+            &std::env::temp_dir(),
+        );
         let mut plan = Plan::legacy(&options, identity);
         plan.link = net::link_kind(interface);
         let mut service = Self::launch(interface, plan, PTP_NETWORK, sleep::monitor())?;
         service.identity_this_run_only = stands_in;
+        service.identity_claim = claim;
         Ok(service)
     }
 
@@ -1564,14 +1578,16 @@ impl PtpService {
         if let Some(why) = profile_refusal(&config) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, why));
         }
-        let may_serve = refusal(config.serve, link).is_none();
-        let from_card = may_serve && lasting_identity(config.serve);
-        let (identity, stands_in) = identity_for(config.identity, from_card, || {
-            net::clock_card_address(interface)
-        });
+        let (identity, stands_in, claim) = identity_for(
+            config.identity,
+            takes_card_identity(config.serve, link),
+            || net::clock_card_address(interface),
+            &std::env::temp_dir(),
+        );
         let plan = Plan::new(&config, link, identity, net::system_clock_synchronised());
         let mut service = Self::launch(interface, plan, network, monitor)?;
         service.identity_this_run_only = stands_in;
+        service.identity_claim = claim;
         Ok(service)
     }
 
@@ -1735,6 +1751,7 @@ impl PtpService {
             rejoins,
             resets,
             identity_this_run_only: false,
+            identity_claim: None,
             dscp_warning,
             on_link_warning,
             advertised: Advertised::of(&config),
@@ -1959,7 +1976,7 @@ impl PtpService {
     }
 
     /// Whether this clock was to have the same identity on every run (one
-    /// that may be preferred as master, with no identity given) and the
+    /// that may serve, with no identity given) and the
     /// system gave nothing lasting to make it from, so that it has one
     /// made up for this run: a host should say so, as other devices will
     /// see a new clock at each start. `false` for an identity that was
@@ -1972,16 +1989,42 @@ impl PtpService {
     /// quality, as its Announce states them. `None` when it only follows:
     /// asked to ([`Serve::Never`]), under a follow-only profile, or because
     /// its link is not known to be wired ([`ClockStatus::not_serving`]
-    /// says which). The priorities and the class, accuracy and time source
-    /// are fixed for the run; the offsetScaledLogVariance is 0xFFFF (not
-    /// computed) until measured against a better clock, then as measured
-    /// ([`OrdinaryClock::quality`]).
+    /// says which). priority1 is as started, or as last set by
+    /// [`PtpService::set_priority1`]; priority2 and the class, accuracy
+    /// and time source are fixed for the run; the offsetScaledLogVariance
+    /// is 0xFFFF (not computed) until measured against a better clock,
+    /// then as measured ([`OrdinaryClock::quality`]).
     pub fn advertised(&self) -> Option<Advertised> {
-        let quality = recover(&self.clock.clock).quality();
+        let clock = recover(&self.clock.clock);
+        let (quality, priority1) = (clock.quality(), clock.priority1());
+        drop(clock);
         self.advertised.map(|advertised| Advertised {
             quality,
+            priority1,
             ..advertised
         })
+    }
+
+    /// Announces `priority1` from now on, without restarting PTP: for a
+    /// host that pins this clock to lead, or to stand behind the clock
+    /// that does, while it runs (Anyway Route's clock roles), and unpins
+    /// it. A serving clock sends an Announce with it at its next pass (a
+    /// pass runs every 2 ms); a follower this makes better than its
+    /// master takes the role over carrying the master's time on, so
+    /// nothing steps. [`OrdinaryClock::set_priority1`] gives the details;
+    /// [`PtpEvent::Priority1Changed`](crate::ordinary_clock::PtpEvent::Priority1Changed)
+    /// is said. [`PtpService::advertised`] gives the new value at once.
+    ///
+    /// Refused, with the reason and nothing changed, for a clock that
+    /// only follows ([`PtpService::advertised`] is `None`): asked to, under
+    /// a follow-only profile, or on a link not known to be wired.
+    pub fn set_priority1(&self, priority1: u8) -> Result<(), NotServing> {
+        if self.advertised.is_none() {
+            return Err(self.refused.unwrap_or(NotServing::FollowOnly));
+        }
+        self.clock
+            .with(|clock| clock.set_priority1(priority1, local_now_ns()));
+        Ok(())
     }
 
     /// What a host shows of this clock, and what an Anyway Route engine
@@ -2052,6 +2095,7 @@ impl PtpService {
             rejoins: Arc::default(),
             resets: Arc::default(),
             identity_this_run_only: false,
+            identity_claim: None,
             dscp_warning: None,
             on_link_warning: None,
             advertised: None,
@@ -2471,6 +2515,7 @@ mod tests {
             rejoins: Arc::default(),
             resets: Arc::default(),
             identity_this_run_only: false,
+            identity_claim: None,
             dscp_warning: None,
             on_link_warning: None,
             advertised: None,
@@ -2512,6 +2557,37 @@ mod tests {
             clock: ClockIdentity([byte; 8]),
             port: 1,
         }
+    }
+
+    #[test]
+    fn priority1_is_set_at_run_time_only_on_a_clock_that_may_serve() {
+        let follower = PtpService::unstarted(0);
+        assert_eq!(follower.set_priority1(2), Err(NotServing::FollowOnly));
+        let mut refused = PtpService::unstarted(0);
+        refused.refused = Some(NotServing::Wireless);
+        assert_eq!(refused.set_priority1(2), Err(NotServing::Wireless));
+
+        let plan = Plan::new(
+            &PtpConfig::serve_by_quality(0),
+            LinkKind::Wired,
+            port_identity(3),
+            true,
+        );
+        let mut serving = PtpService::unstarted(0);
+        serving.clock = Arc::new(Shared::new(
+            OrdinaryClock::new(plan.clock, ClockModel::fixed(0, 0)),
+            0,
+        ));
+        serving.advertised = Advertised::of(&plan.clock);
+        assert_eq!(serving.advertised().map(|a| a.priority1), Some(250));
+        assert_eq!(serving.set_priority1(2), Ok(()));
+        assert_eq!(serving.advertised().map(|a| a.priority1), Some(2));
+        assert_eq!(serving.advertised().map(|a| a.priority2), Some(128));
+        let mut cursor = 0;
+        assert!(serving
+            .events(&mut cursor)
+            .iter()
+            .any(|t| t.event == PtpEvent::Priority1Changed { from: 250, to: 2 }));
     }
 
     #[test]
@@ -2649,12 +2725,10 @@ mod tests {
             assert_eq!(plan.refused, Some(why));
             assert_eq!(Advertised::of(&plan.clock), None);
         }
-        // Its identity is the run's own, as a last resort's; only a clock
-        // serving by preference takes a lasting one from the card.
-        assert!(!lasting_identity(Serve::ByQuality));
-        assert!(!lasting_identity(Serve::IfAlone));
-        assert!(!lasting_identity(Serve::Never));
-        assert!(lasting_identity(Serve::Prefer { priority1: 128 }));
+        // Its identity is the card's, as any serving clock's.
+        assert!(takes_card_identity(Serve::ByQuality, LinkKind::Wired));
+        assert!(takes_card_identity(Serve::IfAlone, LinkKind::Wired));
+        assert!(!takes_card_identity(Serve::Never, LinkKind::Wired));
         // Follow-only clocks advertise nothing.
         let never = Plan::new(
             &PtpConfig::follow(0),
@@ -2740,27 +2814,75 @@ mod tests {
         assert_eq!(plan.refused, None);
     }
 
+    fn claim_dir(name: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("anyway-ptp-id-test-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     #[test]
-    fn only_a_preferred_clock_takes_the_cards_identity() {
+    fn a_clock_that_may_serve_takes_the_cards_identity() {
+        let dir = claim_dir("modes");
         let card = || Some([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
         let from_card = ClockIdentity::from_mac([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
-        assert_eq!(identity_for(None, true, card).0.clock, from_card);
-        assert_ne!(identity_for(None, false, card).0.clock, from_card);
+        let (id, stands_in, _claim) = identity_for(None, true, card, &dir);
+        assert_eq!(id.clock, from_card);
+        assert!(!stands_in);
+        // One that only follows is never named, and takes one for the run.
+        assert_ne!(identity_for(None, false, card, &dir).0.clock, from_card);
         let given = ClockIdentity([9; 8]);
-        assert_eq!(identity_for(Some(given), true, card).0.clock, given);
-        assert_eq!(identity_for(Some(given), false, card).0.clock, given);
+        assert_eq!(identity_for(Some(given), true, card, &dir).0.clock, given);
+        assert_eq!(identity_for(Some(given), false, card, &dir).0.clock, given);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn serving_modes_take_the_cards_identity_and_following_does_not() {
+        for (serve, link, takes) in [
+            (Serve::ByQuality, LinkKind::Wired, true),
+            (Serve::IfAlone, LinkKind::Wired, true),
+            (Serve::Prefer { priority1: 1 }, LinkKind::Wired, true),
+            (Serve::Never, LinkKind::Wired, false),
+            (Serve::ByQuality, LinkKind::Wireless, false),
+            (Serve::ByQuality, LinkKind::Unknown, false),
+        ] {
+            assert_eq!(
+                takes_card_identity(serve, link),
+                takes,
+                "{serve:?} {link:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn two_clocks_on_one_card_never_share_an_identity() {
+        let dir = claim_dir("two");
+        let card = || Some([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
+        let (one, _, held_one) = identity_for(None, true, card, &dir);
+        let (two, stands_in, held_two) = identity_for(None, true, card, &dir);
+        assert_ne!(one.clock, two.clock);
+        // The second is lasting too, so it is not told as made up.
+        assert!(!stands_in);
+        assert!(held_one.is_some() && held_two.is_some());
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
     fn a_run_identity_standing_in_for_a_lasting_one_is_told() {
+        let dir = claim_dir("stands");
         let none = || None;
         let card = || Some([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
         // Wanted and not to be had: told.
-        assert!(identity_for(None, true, none).1);
+        assert!(identity_for(None, true, none, &dir).1);
         // Had, given, or not wanted: nothing to tell.
-        assert!(!identity_for(None, true, card).1);
-        assert!(!identity_for(Some(ClockIdentity([9; 8])), true, none).1);
-        assert!(!identity_for(None, false, none).1);
+        assert!(!identity_for(None, true, card, &dir).1);
+        assert!(!identity_for(Some(ClockIdentity([9; 8])), true, none, &dir).1);
+        assert!(!identity_for(None, false, none, &dir).1);
+        // Wanted, a card address given, but no slot can be checked: told.
+        let missing = dir.join("not-there");
+        assert!(identity_for(None, true, card, &missing).1);
+        std::fs::remove_dir_all(dir).ok();
     }
 
     /// A service with no sockets and no threads, run by hand.
@@ -2785,6 +2907,7 @@ mod tests {
             rejoins: Arc::default(),
             resets: Arc::default(),
             identity_this_run_only: false,
+            identity_claim: None,
             dscp_warning: None,
             on_link_warning: None,
             advertised: None,
@@ -3330,7 +3453,10 @@ mod tests {
     #[test]
     fn a_run_unique_identity_is_locally_administered_and_not_a_group() {
         for _ in 0..64 {
-            let id = identity_for(None, false, || None).0.clock.0;
+            let id = identity_for(None, false, || None, &std::env::temp_dir())
+                .0
+                .clock
+                .0;
             assert_eq!(id[0] & 0x03, 0x02, "{id:02x?}");
             assert_eq!((id[3], id[4]), (0xff, 0xfe));
         }

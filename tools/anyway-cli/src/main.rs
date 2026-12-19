@@ -1130,8 +1130,8 @@ fn start_ptp(interface: Ipv4Addr, options: PtpOptions) -> std::io::Result<PtpSer
     if ptp.identity_is_for_this_run_only() {
         eprintln!(
             "PTP: this clock's identity is made up for this run, as the system gave \
-             nothing lasting to make it from; other devices will see a new clock at \
-             each start (give one with --clock-id)"
+             no card address to make it from (or none could be held); other devices \
+             will see a new clock at each start (give one with --clock-id)"
         );
     }
     if let Some(warning) = ptp.dscp_warning() {
