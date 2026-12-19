@@ -1,0 +1,9 @@
+v=0
+o=- 77 5 IN IPs=Pai;
+t=0 0
+a=group:DUP 
+m=audio 5004 SAVPR֯оVP 97
+c=IN IP4 239.69.1.1/32
+a=rtpmap:97 L24/4800
+a=pti
+a=

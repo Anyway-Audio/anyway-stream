@@ -1,0 +1,18 @@
+v=0
+o=- 5 7 IN IP4 15
+a=source-filter: incl IN IP4 239.1.2.3 198.51.100.9
+a=rtpo=- 5 7 IN IP4 15
+a=source-filter: incl IN IP4 239.1.2.3 198.51.100.9
+a=rtp
+i=source-filter:  IP4 15
+a=source-filter: incl IN IP4 239.1.2.3 198.51.100.9
+a=rtp
+a=s 198.
+o=- 5 7 IN IP4 15
+a=source-filter: incl IN IP4 239.1.2.3 198.51.100.9
+a=rtp
+a=sourca=rtp
+i=so=- 5 7 IN IP4 15
+a=source-filter: incl IN IP4 239.1.2.3 198.51.100.9
+a=rtp
+i=source-fil=

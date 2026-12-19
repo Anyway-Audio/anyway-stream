@@ -306,7 +306,6 @@ mod tests {
             ask.poll(48_000, 11 + SURVEY_FRESH_NS, &mut start),
             Poll::Pending
         );
-        drop(start);
         assert_eq!(started, 4);
     }
 

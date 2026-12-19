@@ -1,0 +1,8 @@
+v=0
+o=- 1311 1311738121 IN IP4 192.0.2.508
+m=audio 5004 RTP/AVP 97
+i=2:p'p=IEEE2008:01--923:a6-4n-Dte
+m=auo 5004 RTP/AVP 97
+i=2 cec
+m=audio 5004 RTP/AVP 98
+i=2 chann4 192.0

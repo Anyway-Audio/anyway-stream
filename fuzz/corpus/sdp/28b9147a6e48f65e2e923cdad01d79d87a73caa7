@@ -1,0 +1,27 @@
+v=0
+o=- 77 5 IN IP4 192.0.2ry
+m=audio 2502 RTP/AVP 97
+c=IN IP4 239.69.1.1/33
+a=rtpmap:97 L24/48000/2
+a=ptime:11000
+a=
+a=sou
+a=ts-=- 35 5 IN IP4 19
+t=2304 130
+a=g
+a=me6 ]d23.99
+a=group
+a=me6 4 19
+t=230
+a=Aroup
+a=megroup
+
+to=- 77 5 IN 0
+a=g
+a=me6oup
+a=me6 4 19
+t=230
+a=Aroup
+a=megroup
+a=me69.2ilter: incl INPI  2439.69.2.1 198.51.100.50
+a=mid:se Indary

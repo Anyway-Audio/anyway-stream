@@ -1,0 +1,11 @@
+v=0
+o=- 1311738121 1311738121 IN IP4 192.0.2.50
+s=Stagebox : 2
+c=IN IP4 239.69.83.67/32
+=keywds:Dante
+m=audio 5004 RTP/AVP 97
+i=2 channels: Left, Rt
+a=recvonly
+a=rtpmap:97 L24/48000/2
+a=ptime:1
+a=ts-refclk:ptp=IEEE1587-2008:00-2-C1-FF-FEi=071205rect=071205358v

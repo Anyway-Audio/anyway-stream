@@ -254,19 +254,43 @@ fn wait_for(mut done: impl FnMut() -> bool) -> bool {
     done()
 }
 
+/// How far behind where the clock says the stream is the audio checked by
+/// [`played`] ends: 10 ms.
+const CHECKED_BEHIND: u32 = RATE / 100;
+
 /// How a session plays its stream now: the frames its newest audio is
 /// ahead of where its clock and offset say the stream is (what a playout
 /// reads, less its link offset), after checking that the 100 ms before
 /// that point, 10 ms behind it, is the pattern sent, bit for bit (a frame
 /// lost on a busy loopback may be silent, no more than the loss counted).
+///
+/// The 10 ms take the newest packet stored to be no older than that, and
+/// on GitHub's macOS runners it was now and then 12 to 133 ms old (577 to
+/// 6,385 frames), in every test here, every frame up to it exact and none
+/// lost: the sender's or the receive thread descheduled for a moment. In
+/// one look that is not told from a clock that puts the stream's time too
+/// far on (the ring is addressed by timestamp, so either reads frames not
+/// yet stored); what tells them apart is that a stall passes and a wrong
+/// clock does not. So newest audio more than those 10 ms behind is looked
+/// at again, every 10 ms for up to a second (the clock read afresh each
+/// time: a stream timed from its packets has its model published anew on
+/// every packet), and then judged by the same 10 ms as ever.
 fn played(session: &ReceiveSession) -> i32 {
-    let model = session.clock().clock().expect("the clock has a time");
-    let now = session.media().timestamp_at(model.ptp_ns(local_now_ns()));
     let mut reader = session.reader();
-    let head = reader.head().expect("audio arrived");
-    let ahead = head.wrapping_sub(now) as i32;
+    let mut looks = 0;
+    let (now, ahead) = loop {
+        let model = session.clock().clock().expect("the clock has a time");
+        let now = session.media().timestamp_at(model.ptp_ns(local_now_ns()));
+        let head = reader.head().expect("audio arrived");
+        let ahead = head.wrapping_sub(now) as i32;
+        looks += 1;
+        if ahead >= -(CHECKED_BEHIND as i32) || looks == 100 {
+            break (now, ahead);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
     let window = RATE as usize / 10;
-    let from = now.wrapping_sub(480 + window as u32);
+    let from = now.wrapping_sub(CHECKED_BEHIND + window as u32);
     let mut audio = vec![0f32; window * CHANNELS];
     reader.read(from, &mut audio);
     let mut silent = 0u64;

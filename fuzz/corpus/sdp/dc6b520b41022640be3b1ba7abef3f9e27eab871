@@ -1,0 +1,6 @@
+v=0
+o=- 5 7 IN IP4 198.51.10/
+m=audio 2502/0 RTP/AVP 90/1
+m=audio 2502/1 RTP/AVP 98nte
+m=audio 4901 VP 100
+a=rtpmap:100 raw/90000

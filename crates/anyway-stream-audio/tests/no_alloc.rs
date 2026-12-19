@@ -513,3 +513,41 @@ fn the_guard_at_the_card_allocates_nothing() {
     let counts = counters.read();
     assert!(counts.clamped > 0 && counts.non_finite > 0, "{counts:?}");
 }
+
+/// The pacer every device callback passes through, as a card (never paced) and as a device
+/// with no clock (found, then paced, then let go when it turns out to have one), for output and
+/// input: no memory asked for or given back.
+#[test]
+fn pacing_a_callback_allocates_nothing() {
+    use anyway_stream_audio::pace::{Direction, Pacer};
+    for direction in [Direction::Output, Direction::Input] {
+        let mut pacer = Pacer::new(48_000, direction);
+        let mut now = 1_000_000_000i64;
+        let mut paced = 0;
+        let made = counted(|| {
+            // A card: a block every 10 ms for five seconds.
+            for _ in 0..500 {
+                now += pacer.wait_ns(now, 480) + 10_000_000;
+            }
+            // No clock: blocks back to back until found, then a thousand paced ones.
+            while !pacer.paced() {
+                now += pacer.wait_ns(now, 480) + 10_000;
+            }
+            for _ in 0..1_000 {
+                now += pacer.wait_ns(now, 480) + 10_000;
+                paced += usize::from(pacer.block_start_ns().is_some());
+            }
+            // A clock after all: blocks no sooner than their time, until let go.
+            for _ in 0..500 {
+                now += pacer.wait_ns(now, 480) + 10_000_000;
+            }
+        });
+        assert_eq!(
+            made,
+            (0, 0),
+            "{direction:?}: the pacer allocated or freed memory"
+        );
+        assert_eq!(paced, 1_000, "{direction:?}");
+        assert!(!pacer.paced(), "{direction:?}: not let go");
+    }
+}

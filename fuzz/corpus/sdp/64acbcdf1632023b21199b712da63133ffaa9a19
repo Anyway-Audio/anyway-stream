@@ -1,0 +1,11 @@
+v=0
+o=- 78 5 IN IP4 192.0.2.50
+saP=ir
+t=0 0
+a=group:DUP p0
+a=group:DUP 
+o=- 77 5 IN IP4 192.0
+a=group:DUP p0
+a=group:DUP pm=aP 99
+a=sour.9
+a=condary

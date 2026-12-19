@@ -1,0 +1,8 @@
+v=0
+o=- 77 5 IN IP4 192.0
+=0 0
+a=group:DUP :pimargrou-y
+m=audio 5006 RTP/AVP 97
+
+a=rtpmap:t=0 0
+

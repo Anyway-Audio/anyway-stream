@@ -1,0 +1,6 @@
+v=0
+o=- 77 5 IN IP45 0
+a=group:DUP primpy secondary
+m=audio 5004 .RTP/AVP 9732
+a=rtpmap:97 L24/+
+a=80mai primsourca

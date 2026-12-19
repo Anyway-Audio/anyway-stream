@@ -1,0 +1,16 @@
+v=0
+o=- 77 6 IN IP4 192.
+m=audio 5004/1 RTP/AVP 9*
+c=IN IP4 239.1.2.3/151
+a=s
+a=syne:0
+m=video 60 1 RTP/AVG 99
+c=IN IP4 239.1.2.3/151
+a=slllllcondary p
+m=audio 2915/1 RTP/AV 99
+c=IN IP4 239.1.2.3/151
+a=s
+a=syne:0
+m=video 6000 RTP/AVP  RTP/AVG 99
+c=IN IP4 239.1.2.3/151
+a=sllllllllllllllllllllll0lllllllllllllecondary

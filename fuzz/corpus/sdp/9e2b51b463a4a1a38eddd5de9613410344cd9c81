@@ -1,0 +1,5 @@
+v=0
+o=- 77 5 IN IP4 1:92000
+a=source-filter: incl IN IP4 239.69.2.1 36
+a=rt1000
+a=source-filter: incl IN IP4 239.69.2.1 198condary

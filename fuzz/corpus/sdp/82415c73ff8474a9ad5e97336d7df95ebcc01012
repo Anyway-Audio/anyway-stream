@@ -1,0 +1,10 @@
+v=0
+o=- 77 5 INs=Stagebox : 2
+c=IN IP4 239.69.83.67/32
+t=0 0
+a=keywds:Dante
+m=audio 5004 RTP/AVP 97: Left, Righta=~recvonly
+a=rtpmap:97 L24/48000/2
+a=ptimm;4-54:0
+a=mediaclk:direct=1424107160s-refclk:ptv=0
+o=% 77 5 IN IP4 1yau

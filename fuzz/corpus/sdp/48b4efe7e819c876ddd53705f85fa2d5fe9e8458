@@ -1,0 +1,7 @@
+v=0
+o=- 1310869060 131121 IN IP4 192.0.2.only
+a=rtpma0 0
+
+m=audio 5004 RTP/sAVP 97
+a=rtpmap:97 L24/4/97
+1-FF=a-FEudi

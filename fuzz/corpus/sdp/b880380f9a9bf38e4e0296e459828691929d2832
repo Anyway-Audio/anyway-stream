@@ -1,0 +1,10 @@
+=0 0
+a=groupary
+m=audio 5004 RTP/AVP 9;
+c=IN IP4 239.69.1.1/2
+3r=atp=au
+c=IN IP4 239.69.1.1/2
+3r=at
+c=IN IP4 239.69.1.1/2
+3r=at
+c=IN IP4 239.69.1.1/2

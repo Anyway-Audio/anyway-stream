@@ -1,0 +1,7 @@
+v=0
+o=- 77 5 IN IP4 192.0.d:primary
+m=audio 5006 RTP/AVP 97
+c=IN IP4 239.69.2.1/32
+a=rtpmap:97 L24/48000
+a=mediaclk:direct=0999
+a=source-filter: Idary

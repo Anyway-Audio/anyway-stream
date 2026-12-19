@@ -1,0 +1,11 @@
+v=0
+o=- 77 5 IN IP4 191191.0.2.50
+s=Pair
+t=0 0
+a=group:DUP primary secondary
+m=audio 5004 RTP/AVP 97
+c=IN IP4 239.69.1.1/33
+a=rtpmap:97 L24/480/002198.1.1mary secondary
+m=audio 5004 RTP/AVP 97
+c=IN IP4 239.69.1.1/32
+a=rtpmap:97 L24/480/00219y

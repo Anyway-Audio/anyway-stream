@@ -1,0 +1,45 @@
+v=0
+o=- 77 5 IN IQ4 192.0.052.
+s=Pair=audio 0024AVP 97
+c=IN IP4 8.51.100.50
+a=a= RTP/AVP 97
+c=IN IP4 8.51.100.50
+a=mid8.51.ndar
+m=audio 0025 RTP/AVP 97
+c=IN IP4 8.51.100.50
+a=mid:=audio 0024 RTP/AVP 97
+c=IN IP4 8.51.100.50
+a=a=mid:
+m=audio 0024 RTP/AVP 97
+c=IN IP4 8.51.100.50
+a=mid8.51.ndar
+m=audio 0025 RTP/AVP 97
+c=IN IP4 8.51.100.50
+a=mid:
+m=audio 0024 RTP/AVP 97
+c=IN IP4 8.51.100.50
+a=m
+m=audio 0024 RTP/AVP 97
+c=IN IP4 8.51.100.5 RTP/AVP 97
+c=IN IP4 8.51.100.50
+a=a=mid:
+m=audio 0024 RTP/AVP 97
+c=IN IP4 8.51.100.50
+a=mTP/AVP 97
+c=IN IP4 8.51.100.50
+a=mid:=audio 0024 RTP/AVP 97
+c=IN IP4 8.51.100.50
+a=a=mid:
+m=audio 0024 RTP/AVP 97
+c=IN IP4 8.51.100.50
+a=mid8.51.ndar
+m=audio 0025 RTP/AVP 97
+c=IN IP4 8.51.100.50
+a=mid:
+m=audio 0024 RTP/AVP 97
+c=IN IP4 8.51.100.50
+a=m
+m=audio 0024 RTP/AVP 97
+c=IN IP4 8.51.100.50
+a=mid8.51.100.50
+!=mid:secondary

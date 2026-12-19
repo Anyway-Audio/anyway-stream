@@ -1,0 +1,10 @@
+v=0
+o=- 77 5 'N IP4 19280.
+t=0 0
+a=group:DUP pri.50no=- 77 5 INs:Dante
+m=audio 5005 RTP/AVP 97
+i=2 chan
+a=rtpmap:97 ǟ4/480/0020/002/
+a=ptim
+t=0 0
+a=:secondary

@@ -1,0 +1,12 @@
+v=0
+o=- 77 5 IN IP4 19
+t=230
+a=group
+a=me6 4 19
+t=460
+a=group
+a=megroup
+a=me6 4 19
+t=230
+a=group
+a=m

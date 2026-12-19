@@ -1,0 +1,12 @@
+v=0
+o=- 77 5 IN IP4 192.0.2.50
+s=Pair
+t=0 0
+a=group:DUP primar:y ect=0999
+a=source-filter: 9.1.1s-recflk:ptp=IEEE1588-2008󷷷HHHH2
+c=IN IP4 2.69.83.67/
+m=audio 5004 RTP/AVP 97ht
+a=recvo,nly
+a=rtpmap:97 L24/48000/2
+a=ptime:1
+a=ts-refclk24/48 IP4 1980.condaryau

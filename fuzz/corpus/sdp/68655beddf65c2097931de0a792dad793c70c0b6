@@ -1,0 +1,11 @@
+v=0
+o=- 77 5 IN IP4 19Pair
+
+a=group:DUP pri
+a=keywds:Dante
+m=audio 5004 RTP/AVP 97
+i=only
+a=rtpmap:97 L24/48000/2
+a=ptime:1
+a=ts-refclk:ptp=IEEE1588-2008:00-+D-C1-74
+c=IN IP4 236.69.2.1/31

@@ -1,0 +1,6 @@
+v=0
+o=- +5 7 IN YP4 19lock071
+m=audio 5004/1 ZT#P/AVP 98
+c=IN IP4 239.1.2.3/8.511.100.9
+a=rtpmap:98 L24/48000/8
+a=fre:0.12ra.1 

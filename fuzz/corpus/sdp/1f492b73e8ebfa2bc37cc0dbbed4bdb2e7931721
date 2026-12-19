@@ -1,0 +1,5 @@
+v=0
+o=- 77 5 IN] IP4 1ary
+m=audio 2502 RTP/AVP 097
+c=IN IP4 239.69.1.1/3
+a=rtpmap:97 L24/48000

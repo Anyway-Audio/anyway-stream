@@ -1,0 +1,5 @@
+v=0
+o=- 5 7 IN IP4 198.51.100lock-=1
+m=audio 1179/1 ZmidTP/AVP 98r:98.51.100.9
+a=rtpmap:98 L24/48000/8
+a=frameco.1 

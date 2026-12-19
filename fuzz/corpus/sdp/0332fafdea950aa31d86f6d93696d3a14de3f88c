@@ -1,0 +1,7 @@
+v=0
+o=- 77 5 IN IP2 192.0.250
+sir=0 
+a=group:D30
+a=group:DPI 
+a=group:DP0
+a=group:DPI =gr

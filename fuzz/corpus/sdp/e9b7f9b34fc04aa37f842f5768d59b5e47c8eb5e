@@ -1,0 +1,5 @@
+v=0
+o=- 77 5 IN IP4 2.50
+a=source-filter: i INPI9.
+a=source-filter: cl INP:act=1001
+a=source-filter: 0dary

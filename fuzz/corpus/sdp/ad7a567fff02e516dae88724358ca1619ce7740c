@@ -1,0 +1,12 @@
+v=0
+o=- 77 5 IN IP4 192.0.2.
+a=group:DUP primary secoStag 2
+c=IN IP4 239.69.83.67/32
+t=0 0
+a=keywds:Dan
+m=audio 5004 RTP/AVP 97
+i=2 channs: Left, Right
+a=rely
+a=rtpmap:97 L24/48000/2
+a=ptime:1
+a=ts-refclk:ptp==EEE1588-2008:00-1D-S1-FF-FE=ts-refptp=IE2ct=14241ondaryau

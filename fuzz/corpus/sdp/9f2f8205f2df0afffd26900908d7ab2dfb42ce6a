@@ -1,0 +1,9 @@
+v=0
+o=- 5 7 IN IP4 198.0.9
+a=source-filter: incl' IN IP4 239.1.2.3 
+a=mect=
+a=source-filter: incl IN IP/
+s=le
+a=med=
+a=source-filter: incl IN IP/
+s=Cons=m0
