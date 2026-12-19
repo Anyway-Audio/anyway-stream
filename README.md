@@ -41,11 +41,11 @@ On crates.io as beta 1 while it is tested against hardware: `anyway-stream-proto
 and `anyway-dns` are frozen, while `anyway-stream` and `anyway-stream-audio` may
 still change before the 1.0 release candidate (see
 [docs/stability.md](docs/stability.md)); the sound cards stay alpha. The
-library: `anyway-stream = "0.1.0-beta.2"` (with `anyway-stream-audio` 0.1.0-beta.2,
-`anyway-stream-proto` 0.1.0-beta.2 and `anyway-dns` 0.1.0-beta.1). What changed, crate by crate:
+library: `anyway-stream = "0.1.0-beta.4"` (with `anyway-stream-audio` 0.1.0-beta.4,
+`anyway-stream-proto` 0.1.0-beta.4 and `anyway-dns` 0.1.0-beta.2). What changed, crate by crate:
 [CHANGELOG.md](CHANGELOG.md).
 
-The command: `cargo install anyway-cli@0.1.0-beta.2`, or build it from
+The command: `cargo install anyway-cli@0.1.0-beta.4`, or build it from
 this repository with `cargo build --release -p anyway-cli` (the program
 is `target/release/anyway`). The first `cargo install` takes minutes: it
 downloads the crates and the crates.io index. The compile itself takes
@@ -91,7 +91,7 @@ the command: they stay alpha, and change on their own schedule. How to
 build and use them is unchanged: [macos-driver/docs/sound-card.md](macos-driver/docs/sound-card.md)
 and [docs/linux-sound-card.md](docs/linux-sound-card.md).
 
-**Versions.** The path was alpha.N, now `0.1.0-beta.2`, then release
+**Versions.** The path was alpha.N, now `0.1.0-beta.4`, then release
 candidates, then 1.0. 1.0 needs ST 2110-30, ST 2022-7 and Windows support.
 Of these, ST 2022-7 is built so far for sending and, in the library only,
 for receiving, tested on loopback only (see "Sending on two networks"
@@ -118,7 +118,26 @@ Older entries below use the names of their time (`paradiso`, `paradiso-proto`,
 `paradiso-dns`, `paradiso-audio`, the `paradiso` command); the names are
 listed under "Renamed" in [CHANGELOG.md](CHANGELOG.md).
 
-Since the old crates' 0.1.0-beta.2, in 0.1.0-beta.3 (unreleased; see [CHANGELOG.md](CHANGELOG.md)):
+What changed in 0.1.0-beta.4 (see [CHANGELOG.md](CHANGELOG.md); `anyway-dns` and the Mac card crates are unchanged):
+
+- Changed: by default an Anyway clock now serves whenever it is the best
+  clock on the network, announcing priority1 250 and priority2 128 with its
+  true quality, so a device at 249 or better leads it; the card bridge does
+  the same (**Breaking** on the wire for a library user who upgrades with no
+  code change). A computer joining a better clock follows it first, so
+  nothing steps (#95).
+- Added: a machine measures how steady its own clock is against a better
+  one and announces it as offsetScaledLogVariance; `PtpService::clock_property()`
+  reports the clock property (#95).
+- Fixed: a sound device with no clock of its own (ALSA `null`) is found and
+  held to its rate instead of resyncing every few blocks;
+  `Output::paced` and `Input::paced` say whether it was (#97).
+- Fixed: `Debug` output of `SapPacket`, `rtsp::Response` and discovered
+  sessions leaves `a=crypto` inline keys out (#90).
+- Removed: the `legacy/` pointer crates (#91). CI job renames (#92); lint,
+  docs and fuzz-oracle fixes (#94).
+
+What changed in 0.1.0-beta.3 (the old crates' 0.1.0-beta.2 to the first `anyway-*` release):
 
 - Renamed: Paradiso is now Anyway Stream, and its sound card Anyway Card.
   Crates: `paradiso` to `anyway-stream`, `paradiso-proto` to

@@ -12,6 +12,21 @@ under them and stay as written.
 
 ## Unreleased
 
+## Anyway Stream 0.1.0-beta.4 and the crates released with it (2026-12-18)
+
+### Versions of this release
+
+| Crate | Previous | This release |
+|---|---|---|
+| `anyway-stream` | 0.1.0-beta.3 | 0.1.0-beta.4 |
+| `anyway-stream-audio` | 0.1.0-beta.3 | 0.1.0-beta.4 |
+| `anyway-stream-proto` | 0.1.0-beta.3 | 0.1.0-beta.4 (additions-only line kept; the change is `Debug` output, below) |
+| `anyway-card-bridge` | 0.1.0-beta.3 | 0.1.0-beta.4 |
+| `anyway-cli` | 0.1.0-beta.3 | 0.1.0-beta.4 |
+| `anyway-dns` | 0.1.0-beta.2 | unchanged (one condition rewritten for a newer clippy, same behaviour) |
+| `anyway-card-layout` | 0.1.0-alpha.5 | unchanged |
+| `anyway-card` | 0.1.0-alpha.6 | unchanged |
+
 ### Added: PTP, this machine's steadiness
 
 A computer following a better clock (one ahead of it on priority1,
@@ -133,8 +148,8 @@ time. Simulated in the library's tests.
   first callback. A window is fast past 1.5 times the rate plus 0.75 s of
   frames (one buffer of slack), and three fast windows running mean the
   device has no clock: from then on each of its callbacks waits until the
-  local clock reaches its block's time (at most 100 ms a wait), a device more
-  than a block and 20 ms behind is retimed from now with no burst (less is
+  local clock reaches its block's time (at most 100 ms a wait), a device
+  more than one block plus 20 ms behind is retimed from now with no burst (less is
   caught up, so jitter on small blocks loses no time), and a paced capture
   block is stamped with its first frame's time (cpal's stamp for `null` was
   one block late, 10.7 to 11.4 ms measured). It is found in about two
