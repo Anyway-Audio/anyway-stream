@@ -36,9 +36,12 @@ const MAX_CLOCKS: usize = 256;
 /// What one clock (one sending port identity's clock) was heard to send.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Clock {
-    /// The addresses its messages came from: more than one means two
-    /// devices use this identity.
+    /// The addresses its messages came from (a clock with two ports, on
+    /// two network cards, sends from two).
     pub(crate) addresses: BTreeSet<Ipv4Addr>,
+    /// The addresses each of its port numbers sent from: one port
+    /// identity from two addresses means two devices use this identity.
+    pub(crate) ports: BTreeMap<u16, BTreeSet<Ipv4Addr>>,
     /// Its last Announce, and how many.
     pub(crate) announce: Option<(Announce, u16)>,
     pub(crate) announces: u32,
@@ -92,6 +95,13 @@ impl Heard {
         }
         let clock = self.clocks.entry(key).or_default();
         clock.addresses.insert(from);
+        if clock.ports.len() < 16 || clock.ports.contains_key(&header.source.port) {
+            clock
+                .ports
+                .entry(header.source.port)
+                .or_default()
+                .insert(from);
+        }
         clock.minor_versions.insert(minor);
         let event = matches!(message, Message::Sync { .. } | Message::DelayReq { .. });
         if let (true, Some(dscp)) = (event, dscp) {
@@ -238,9 +248,9 @@ pub(crate) fn checks(
                          not share it ({error})"
                     ),
                     Some(
-                        "another PTP program runs on this machine (ptp4l, a Dante or vendor \
-                         service): only one should take part in PTP; stop it, or use it as the \
-                         clock and do not run Anyway's"
+                        "another PTP program runs on this machine (ptp4l or a vendor's \
+                         service): only one should take part in PTP; if you mean to run \
+                         Anyway's PTP here, stop the other, or else follow its time"
                             .to_string(),
                     ),
                 ),
@@ -390,12 +400,26 @@ fn leader_check(heard: &Heard, domain: u8, seconds: u64) -> Check {
 }
 
 fn identity_check(heard: &Heard, seconds: u64) -> Check {
-    let shared: Vec<String> = heard
-        .clocks
-        .iter()
-        .filter(|(_, c)| c.addresses.len() > 1)
-        .map(|((d, id), c)| format!("{id} on domain {d} from {}", addresses_words(&c.addresses)))
-        .collect();
+    let mut shared: Vec<String> = Vec::new();
+    let mut multi_port: Vec<String> = Vec::new();
+    for ((d, id), c) in &heard.clocks {
+        let before = shared.len();
+        for (port, addresses) in &c.ports {
+            if addresses.len() > 1 {
+                shared.push(format!(
+                    "{id} port {port} on domain {d} from {}",
+                    addresses_words(addresses)
+                ));
+            }
+        }
+        if shared.len() == before && c.addresses.len() > 1 {
+            multi_port.push(format!(
+                "{id} on domain {d}: {} ports from {} (one clock with several ports)",
+                c.ports.len(),
+                addresses_words(&c.addresses)
+            ));
+        }
+    }
     let count = heard.clocks.len();
     if shared.is_empty() {
         return Check::new(
@@ -404,15 +428,16 @@ fn identity_check(heard: &Heard, seconds: u64) -> Check {
             if count == 0 {
                 format!("no PTP clock heard in {seconds} s, so none shares an identity")
             } else {
-                format!("{count} PTP clock(s) heard, each identity from one address")
+                format!("{count} PTP clock(s) heard, each port identity from one address")
             },
-        );
+        )
+        .details(multi_port);
     }
     Check::new(
         "ptp-identity",
         Status::Fail,
         format!(
-            "{} PTP clock identit(ies) sent from more than one address",
+            "{} PTP port identit(ies) sent from more than one address",
             shared.len()
         ),
     )
@@ -457,6 +482,17 @@ fn dscp_check(heard: &Heard, domain: u8, dscp_readable: bool) -> Check {
             ),
         );
     }
+    if !clock.event_dscp.contains(&0) {
+        return Check::new(
+            "dscp",
+            Status::Ok,
+            format!(
+                "the leader's Syncs arrive marked DSCP {}, which differs from AES67's \
+                 {DSCP_CLOCK} (EF) but is marked: a switch that trusts DSCP prioritises it",
+                seen.join(", ")
+            ),
+        );
+    }
     Check::new(
         "dscp",
         Status::Warn,
@@ -493,6 +529,8 @@ pub(crate) fn time_lines(
     let mut lines = Vec::new();
     let mut status = Status::Ok;
     let mut fix = None;
+    // TAI − UTC has been 37 s since 2017; this needs changing after the
+    // next leap second, should one be announced.
     if flags & FLAG_UTC_OFFSET_VALID != 0
         && announce.utc_offset != anyway_stream::net::TAI_OFFSET_S as i16
     {
@@ -525,7 +563,11 @@ pub(crate) fn time_lines(
             ""
         }
     ));
-    if traceable && system_synchronised == Some(true) && offset.unsigned_abs() > 1_000_000_000 {
+    if traceable
+        && flags & FLAG_PTP_TIMESCALE != 0
+        && system_synchronised == Some(true)
+        && offset.unsigned_abs() > 1_000_000_000
+    {
         status = Status::Warn;
         lines.push(
             "both say they keep true time, yet they are more than a second apart: one of them \
@@ -679,7 +721,22 @@ mod tests {
         let checks = checks(Ok(&heard), 0, 5, true);
         assert_eq!(checks[1].id, "ptp-identity");
         assert_eq!(checks[1].status, Status::Fail);
-        assert!(checks[1].details[0].contains("192.0.2.5, 192.0.2.6"));
+        assert!(checks[1].details[0].contains("port 1 on domain 0 from 192.0.2.5, 192.0.2.6"));
+    }
+
+    #[test]
+    fn one_clock_with_two_ports_on_two_addresses_is_fine() {
+        let mut heard = Heard::default();
+        let req = Message::DelayReq { origin_ns: 0 };
+        let mut one = header(0, id(7), 1, 0);
+        one.message_type = ptp::DELAY_REQ;
+        let mut two = one;
+        two.source.port = 2;
+        heard.record(from(5), &bytes(one, req, 1), 0, 0, None);
+        heard.record(from(6), &bytes(two, req, 1), 0, 0, None);
+        let checks = checks(Ok(&heard), 0, 5, true);
+        assert_eq!(checks[1].status, Status::Ok, "{:?}", checks[1]);
+        assert!(checks[1].details[0].contains("2 ports"));
     }
 
     #[test]
@@ -702,6 +759,30 @@ mod tests {
         assert_eq!(dscp.status, Status::Warn);
         assert!(dscp.summary.contains("DSCP 0, 46"));
         assert_eq!(checks(Ok(&heard), 0, 5, false)[2].status, Status::Skip);
+    }
+
+    #[test]
+    fn another_mark_than_ef_is_not_a_warning() {
+        let mut heard = Heard::default();
+        heard.record(
+            from(1),
+            &bytes(header(0, id(1), 1, 0), announce(id(1), 249), 1),
+            0,
+            0,
+            None,
+        );
+        let mut sync = header(0, id(1), 2, 0);
+        sync.message_type = ptp::SYNC;
+        heard.record(
+            from(1),
+            &bytes(sync, Message::Sync { origin_ns: 1 }, 1),
+            0,
+            0,
+            Some(48),
+        );
+        let dscp = &checks(Ok(&heard), 0, 5, true)[2];
+        assert_eq!(dscp.status, Status::Ok);
+        assert!(dscp.summary.contains("differs from AES67's 46"));
     }
 
     #[test]

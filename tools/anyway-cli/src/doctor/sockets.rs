@@ -96,16 +96,80 @@ pub(crate) fn recv(
     }
 }
 
-/// A raw socket that hears IGMP, on Linux and macOS: `Err` with
-/// `PermissionDenied` without root (or CAP_NET_RAW).
+/// A raw socket that hears IGMP arriving on the interface `name` only
+/// (`SO_BINDTODEVICE` on Linux, `IP_BOUND_IF` on macOS), so that a querier
+/// on another interface is not taken for one on this network. `Err` with
+/// `PermissionDenied` without root (or CAP_NET_RAW); an error when the
+/// socket cannot be tied to the interface.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) fn igmp_socket() -> io::Result<socket2::Socket> {
+pub(crate) fn igmp_socket(name: &str) -> io::Result<socket2::Socket> {
     use socket2::{Domain, Protocol, Socket, Type};
     let socket = Socket::new(
         Domain::IPV4,
         Type::RAW,
         Some(Protocol::from(super::igmp::PROTOCOL)),
     )?;
+    #[cfg(target_os = "linux")]
+    socket.bind_device(Some(name.as_bytes()))?;
+    #[cfg(target_os = "macos")]
+    {
+        let c_name = std::ffi::CString::new(name)
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        // SAFETY: a NUL-terminated name; the call only reads it.
+        let index = unsafe { libc::if_nametoindex(c_name.as_ptr()) };
+        let index = std::num::NonZeroU32::new(index)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such interface"))?;
+        socket.bind_device_by_index_v4(Some(index))?;
+    }
     socket.set_read_timeout(Some(std::time::Duration::from_millis(100)))?;
     Ok(socket)
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recv_gives_the_sender_and_the_dscp() {
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver
+            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        assert!(enable_tos(&receiver));
+        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket2::SockRef::from(&sender).set_tos(46 << 2).unwrap();
+        sender
+            .send_to(b"marked", receiver.local_addr().unwrap())
+            .unwrap();
+        let mut buf = [0u8; 64];
+        let (n, from, dscp) = recv(&receiver, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"marked");
+        assert_eq!(from, Some(Ipv4Addr::LOCALHOST));
+        assert_eq!(dscp, Some(46));
+    }
+
+    #[test]
+    fn recv_without_tos_asked_gives_none() {
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver
+            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sender
+            .send_to(b"x", receiver.local_addr().unwrap())
+            .unwrap();
+        let mut buf = [0u8; 8];
+        let (n, _, dscp) = recv(&receiver, &mut buf).unwrap();
+        assert_eq!((n, dscp), (1, None));
+    }
+
+    #[test]
+    fn recv_times_out_as_a_timeout() {
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver
+            .set_read_timeout(Some(std::time::Duration::from_millis(50)))
+            .unwrap();
+        let error = recv(&receiver, &mut [0u8; 8]).unwrap_err();
+        assert!(anyway_stream::net::is_timeout(&error), "{error:?}");
+    }
 }

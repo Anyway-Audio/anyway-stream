@@ -25,10 +25,12 @@ pub(crate) fn run_bounded(program: &str, args: &[&str], limit: Duration) -> Opti
         .spawn()
         .ok()?;
     let mut stdout = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
+    let (send, received) = std::sync::mpsc::channel();
+    // Not joined: a grandchild that keeps the pipe open would hold it.
+    std::thread::spawn(move || {
         let mut text = Vec::new();
         let _ = stdout.read_to_end(&mut text);
-        text
+        let _ = send.send(text);
     });
     let start = Instant::now();
     let status = loop {
@@ -42,7 +44,12 @@ pub(crate) fn run_bounded(program: &str, args: &[&str], limit: Duration) -> Opti
             }
         }
     };
-    let text = reader.join().ok()?;
+    // The output once the program has ended; a grandchild still holding
+    // the pipe is not waited for past the limit.
+    let left = limit
+        .saturating_sub(start.elapsed())
+        .max(Duration::from_millis(100));
+    let text = received.recv_timeout(left).unwrap_or_default();
     Some((
         status.code().unwrap_or(-1),
         String::from_utf8_lossy(&text).into_owned(),
@@ -85,16 +92,20 @@ pub(crate) struct LinuxPermissions {
 /// The `permissions` check on Linux.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn linux_permissions_check(p: &LinuxPermissions, exe: &str) -> Check {
-    let setcap = format!("sudo setcap cap_net_bind_service,cap_sys_nice+ep {exe}");
+    let quoted = if exe.contains([' ', '\'', '"', '$', '\\']) {
+        format!("'{}'", exe.replace('\'', "'\\''"))
+    } else {
+        exe.to_string()
+    };
+    let setcap = format!("sudo setcap cap_net_bind_service,cap_sys_nice+ep {quoted}");
     if p.root {
         return Check::new(
             "permissions",
-            Status::Warn,
-            "running as root: every permission is there now, but not when run as yourself",
+            Status::Skip,
+            "not checked: running as root, which has every permission; run once without sudo \
+             to check the setcap step",
         )
-        .fix(format!(
-            "run without sudo to check the setcap step; it is: {setcap}"
-        ));
+        .detail(format!("the step is: {setcap}"));
     }
     if let Some(start) = p.unprivileged_port_start {
         if start <= 319 {
@@ -198,7 +209,7 @@ pub(crate) fn realtime_check(granted: bool, os: &str) -> Check {
         );
     }
     let fix = match os {
-        "linux" => "give the program cap_sys_nice with the setcap line of the `permissions` check (both at once: a second setcap replaces the first)",
+        "linux" => "give the program cap_sys_nice with the setcap line of the `permissions` check (both at once: a second setcap replaces the first); a real-time limit for the user (`rtprio` in /etc/security/limits.d, as audio groups often have) also grants it",
         "windows" => "the Multimedia Class Scheduler service (MMCSS) refused: check that the service is running",
         _ => "nothing known to fix on this system",
     };
@@ -222,24 +233,27 @@ pub(crate) fn realtime_granted() -> bool {
 /// (`ntp_adjtime`, which asks for no change). `None` where it does not
 /// say.
 pub(crate) fn clock_synchronised() -> Option<bool> {
-    #[cfg(any(all(target_os = "linux", target_env = "gnu"), target_os = "macos"))]
+    // macOS: whether its time service clears the kernel's unsynchronised
+    // flag is not verified, so it is not asked (the check is SKIP there).
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
         // SAFETY: an all-zero timex asks for no change (modes 0); the call
         // only fills it in.
         let mut timex: libc::timex = unsafe { std::mem::zeroed() };
         let state = unsafe { libc::ntp_adjtime(&mut timex) };
-        Some(state >= 0 && state != libc::TIME_ERROR && timex.status & libc::STA_UNSYNC == 0)
+        if state < 0 {
+            return None;
+        }
+        Some(state != libc::TIME_ERROR && timex.status & libc::STA_UNSYNC == 0)
     }
     #[cfg(windows)]
     {
-        let (_, text) = run_bounded("w32tm", &["/query", "/status"], Duration::from_secs(3))?;
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let w32tm = format!(r"{root}\System32\w32tm.exe");
+        let (_, text) = run_bounded(&w32tm, &["/query", "/status"], Duration::from_secs(3))?;
         windows_time_synchronised(&text)
     }
-    #[cfg(not(any(
-        all(target_os = "linux", target_env = "gnu"),
-        target_os = "macos",
-        windows
-    )))]
+    #[cfg(not(any(all(target_os = "linux", target_env = "gnu"), windows)))]
     {
         None
     }
@@ -266,19 +280,33 @@ pub(crate) fn time_service_words(
     } else {
         format!(" ({} running)", programs.join(", "))
     };
+    // ptp4l with phc2sys can keep the clock without the kernel's flag
+    // showing it: not judged then.
+    let by_ptp = programs.iter().any(|p| p == "phc2sys" || p == "timemaster");
     match synchronised {
+        Some(false) if by_ptp => (
+            Status::Skip,
+            format!(
+                "not judged: the kernel says the clock is not synchronised, but{running} may \
+                 keep it without saying so"
+            ),
+            None,
+        ),
         Some(true) => (
             Status::Ok,
             format!("this machine's clock is kept by a time service{running}"),
             None,
         ),
         Some(false) => (
-            Status::Warn,
-            format!("this machine's clock is not kept by a time service{running}"),
+            Status::Ok,
+            format!(
+                "this machine's clock is not kept by a time service{running}; audio does not \
+                 need one"
+            ),
             Some(
                 format!(
-                    "turn on network time ({}). Audio does not need it, but when this machine \
-                     serves PTP its time and UTC offset are then marked as not traceable",
+                    "to keep it, turn on network time ({}): when this machine serves PTP, its \
+                     time and UTC offset are otherwise marked as not traceable",
                     match std::env::consts::OS {
                         "linux" => "timedatectl set-ntp true",
                         "macos" => "System Settings, General, Date & Time: Set time automatically",
@@ -316,18 +344,73 @@ pub(crate) struct Zone {
     pub(crate) services: Vec<String>,
     pub(crate) ports: Vec<String>,
     pub(crate) protocols: Vec<String>,
+    /// Rich rules not read (with a source or destination, a limit, or a
+    /// form this check does not know): what they let in is not known.
+    pub(crate) unread_rules: Vec<String>,
+}
+
+/// Reads a simple rich rule that accepts from anywhere into what it opens:
+/// a port, a protocol or a service. `false` for any other rule.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn read_rich_rule(rule: &str, zone: &mut Zone) -> bool {
+    let value = |key: &str| {
+        let at = rule.find(key)? + key.len();
+        let rest = &rule[at..];
+        Some(rest[..rest.find('"')?].to_string())
+    };
+    let words: Vec<&str> = rule.split_whitespace().collect();
+    if words.last() != Some(&"accept")
+        || ["source", "destination", "limit", "log", "audit", "not"]
+            .iter()
+            .any(|w| words.contains(w))
+    {
+        return false;
+    }
+    if words.contains(&"port") {
+        match (value("port port=\""), value("protocol=\"")) {
+            (Some(port), Some(proto)) => zone.ports.push(format!("{port}/{proto}")),
+            _ => return false,
+        }
+    } else if words.contains(&"protocol") {
+        match value("protocol value=\"") {
+            Some(proto) => zone.protocols.push(proto),
+            None => return false,
+        }
+    } else if words.contains(&"service") {
+        match value("service name=\"") {
+            Some(name) => zone.services.push(name),
+            None => return false,
+        }
+    } else {
+        return false;
+    }
+    true
 }
 
 /// Reads `firewall-cmd --list-all` (or `--zone=Z --list-all`).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn firewalld_zone(text: &str) -> Zone {
     let mut zone = Zone::default();
+    let mut rules = Vec::new();
+    let mut in_rules = false;
     for (i, line) in text.lines().enumerate() {
         if i == 0 {
             zone.name = line.split_whitespace().next().unwrap_or("").to_string();
             continue;
         }
-        let Some((key, value)) = line.trim().split_once(':') else {
+        let trimmed = line.trim();
+        if in_rules && trimmed.starts_with("rule") {
+            rules.push(trimmed.to_string());
+            continue;
+        }
+        if let Some(first) = trimmed.strip_prefix("rich rules:") {
+            in_rules = true;
+            if first.trim().starts_with("rule") {
+                rules.push(first.trim().to_string());
+            }
+            continue;
+        }
+        let Some((key, value)) = trimmed.split_once(':') else {
             continue;
         };
         let words = || value.split_whitespace().map(str::to_string).collect();
@@ -337,6 +420,11 @@ pub(crate) fn firewalld_zone(text: &str) -> Zone {
             "ports" => zone.ports = words(),
             "protocols" => zone.protocols = words(),
             _ => {}
+        }
+    }
+    for rule in rules {
+        if !read_rich_rule(&rule, &mut zone) {
+            zone.unread_rules.push(rule);
         }
     }
     zone
@@ -405,6 +493,23 @@ pub(crate) fn firewalld_check(zone: &Zone) -> Check {
         .iter()
         .map(|(port, what)| format!("UDP {port} ({what}) is not let in"))
         .collect();
+    if !zone.unread_rules.is_empty() {
+        if !igmp {
+            lines.push("IGMP is not let in".into());
+        }
+        return Check::new(
+            "firewall",
+            Status::Skip,
+            format!(
+                "not judged: firewalld zone {} has {} rich rule(s) this check does not read, \
+                 which may let in what looks kept out",
+                zone.name,
+                zone.unread_rules.len()
+            ),
+        )
+        .details(lines)
+        .detail("let in UDP 319, 320, 5004, 9875 and 5353, and IGMP");
+    }
     let mut fixes: Vec<String> = closed
         .iter()
         .map(|(port, _)| {
@@ -415,7 +520,9 @@ pub(crate) fn firewalld_check(zone: &Zone) -> Check {
         })
         .collect();
     if !igmp {
-        lines.push("IGMP is not let in: streams stop after about a minute".into());
+        lines.push(
+            "IGMP is not let in: streams are then likely to stop after about a minute".into(),
+        );
         fixes.push(format!(
             "sudo firewall-cmd --zone={} --add-protocol=igmp",
             zone.name
@@ -502,12 +609,15 @@ pub(crate) fn windows_firewall_check(
         Some((name, false, _)) => Check::new("firewall", Status::Ok, format!("the Windows firewall is off for this network ({name})")),
         Some((name, true, _)) => Check::new(
             "firewall",
-            Status::Warn,
-            format!("the Windows firewall is on for this network ({name} profile)"),
+            Status::Skip,
+            format!(
+                "not checked: the Windows firewall is on for this network ({name} profile), and \
+                 whether it allows `anyway` is not read"
+            ),
         )
         .detail("Windows asks once per program whether to let it receive; until allowed, PTP, SAP and audio are dropped")
-        .fix("allow `anyway` for this network when Windows asks, or in Windows Security, Firewall, Allow an app; a Public network allows the least"),
-        None => Check::new("firewall", Status::Warn, "the Windows firewall's profile for this network is not known"),
+        .fix("if nothing is heard, allow `anyway` for this network in Windows Security, Firewall, Allow an app; a Public network allows the least"),
+        None => Check::new("firewall", Status::Skip, "not checked: the Windows firewall's profile for this network is not known"),
     };
     check.details(shown)
 }
@@ -564,7 +674,7 @@ pub(crate) fn ports_check(states: &[(u16, &str, PortState)]) -> Check {
             PortState::Held => {
                 status = Status::Fail;
                 fix = Some(if *port == 319 || *port == 320 {
-                    "another PTP program holds the port (ptp4l, a Dante or vendor service): only one program should take part in PTP on a machine; stop the other, or follow its time".to_string()
+                    "another PTP program holds the port (ptp4l or a vendor's service): only one program should take part in PTP on a machine; if you mean to run Anyway's PTP here, stop the other, or else follow its time".to_string()
                 } else {
                     format!("stop the program that holds UDP {port}, or use another port where Anyway lets you choose")
                 });
@@ -626,7 +736,12 @@ mod tests {
         };
         assert_eq!(linux_permissions_check(&open, "x").status, Status::Ok);
         let root = LinuxPermissions { root: true, ..none };
-        assert_eq!(linux_permissions_check(&root, "x").status, Status::Warn);
+        assert_eq!(linux_permissions_check(&root, "x").status, Status::Skip);
+        let spaced = linux_permissions_check(&none, "/opt/my tools/anyway");
+        assert_eq!(
+            spaced.fix.as_deref(),
+            Some("sudo setcap cap_net_bind_service,cap_sys_nice+ep '/opt/my tools/anyway'")
+        );
     }
 
     #[test]
@@ -653,6 +768,7 @@ mod tests {
             services: vec!["ptp".into()],
             ports: vec!["5004/udp".into(), "9875/udp".into(), "5353/udp".into()],
             protocols: vec!["igmp".into()],
+            ..Zone::default()
         };
         assert_eq!(firewalld_check(&open).status, Status::Ok);
         let trusted = Zone {
@@ -660,6 +776,21 @@ mod tests {
             ..Zone::default()
         };
         assert_eq!(firewalld_check(&trusted).status, Status::Ok);
+        let ruled = firewalld_zone(
+            "z (active)\n  target: default\n  services: ptp\n  ports: 5004/udp 9875/udp 5353/udp\n  \
+             protocols: \n  rich rules: \n\trule protocol value=\"igmp\" accept\n",
+        );
+        assert_eq!(ruled.protocols, vec!["igmp"]);
+        assert_eq!(firewalld_check(&ruled).status, Status::Ok, "{ruled:?}");
+        let ported = firewalld_zone(
+            "z\n  rich rules: rule family=\"ipv4\" port port=\"319-320\" protocol=\"udp\" accept\n",
+        );
+        assert_eq!(ported.ports, vec!["319-320/udp"]);
+        let limited = firewalld_zone(
+            "z\n  ports: \n  rich rules: \n\trule family=\"ipv4\" source address=\"192.0.2.0/24\" accept\n",
+        );
+        assert_eq!(limited.unread_rules.len(), 1);
+        assert_eq!(firewalld_check(&limited).status, Status::Skip);
         let some = Zone {
             ports: vec!["319-320/udp".into()],
             protocols: vec!["igmp".into()],
@@ -693,11 +824,11 @@ mod tests {
         );
         assert_eq!(
             windows_firewall_check(&profiles, Some("Public")).status,
-            Status::Warn
+            Status::Skip
         );
         assert_eq!(
             windows_firewall_check(&profiles, Some("DomainAuthenticated")).status,
-            Status::Warn
+            Status::Skip
         );
         assert_eq!(windows_firewall_check(&[], None).status, Status::Skip);
     }
@@ -732,6 +863,36 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn a_program_past_its_limit_is_killed() {
+        let start = Instant::now();
+        assert_eq!(
+            run_bounded("sleep", &["30"], Duration::from_millis(200)),
+            None
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            start.elapsed()
+        );
+        let done = run_bounded("sh", &["-c", "echo out; exit 3"], Duration::from_secs(5));
+        assert_eq!(done, Some((3, "out\n".to_string())));
+        // A grandchild holding the output open does not hold the caller.
+        let start = Instant::now();
+        let held = run_bounded(
+            "sh",
+            &["-c", "sleep 30 & echo held"],
+            Duration::from_millis(500),
+        );
+        assert_eq!(held.map(|(code, _)| code), Some(0));
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
     fn a_bounded_run_is_cut_off() {
         // A program that does not exist is not run.
         assert_eq!(
@@ -749,7 +910,12 @@ mod tests {
         assert!(time_service_words(Some(true), &["chronyd".into()])
             .1
             .contains("(chronyd running)"));
-        assert_eq!(time_service_words(Some(false), &[]).0, Status::Warn);
+        assert_eq!(time_service_words(Some(false), &[]).0, Status::Ok);
+        assert!(time_service_words(Some(false), &[]).2.is_some());
+        assert_eq!(
+            time_service_words(Some(false), &["phc2sys".into(), "ptp4l".into()]).0,
+            Status::Skip
+        );
         assert_eq!(time_service_words(None, &[]).0, Status::Skip);
     }
 }

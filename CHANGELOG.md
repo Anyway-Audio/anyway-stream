@@ -25,8 +25,9 @@ identities, PTP 2.0 or 2.1, the leader's time and UTC offset; whether
 DSCP marks arrive; the time service; the SAP and RAVENNA sessions and
 the problems in their descriptions; the ports in use; the firewall's
 settings where they can be read without root; the Linux `setcap` step;
-real-time scheduling. `--long` listens 130 s instead of 5, `--json`
-prints one JSON object. Exit status 0, 3 with a warning, 4 with a
+real-time scheduling. Every check is always listed, a check not made on
+this system as SKIP. `--long` listens 130 s instead of 5, `--json`
+prints one JSON object (with a `schema_version`, 1). Exit status 0, 3 with a warning, 4 with a
 failure. It sends no PTP and changes no setting; it joins one test group
 and sends a small packet a second to it, and asks for RAVENNA sessions as
 `discover` does. What each check can see on Linux, macOS and Windows is

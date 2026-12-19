@@ -143,8 +143,11 @@ measured).
    warnings), and whether the tone played without breaks.
 
 With each report, paste the output of `anyway doctor --interface
-ADDRESS --long` (run once with `sudo` on Linux and macOS, so that the
-IGMP querier is checked too; versions after 0.1.0-beta.4): it answers
+ADDRESS` run as yourself, and on Linux and macOS of `sudo anyway doctor
+--interface ADDRESS --long` too, which is the run that checks for an
+IGMP querier (versions after 0.1.0-beta.4). Under `sudo` the
+`permissions` check is skipped, as root has every permission: the first
+run is the one that checks the `setcap` step. Between them they answer
 most of the questions below. It holds addresses and clock identities:
 see the next section. Then say: the version (`anyway --version`) or commit; the
 system and its version, the machine (Apple silicon or Intel, x86-64 or

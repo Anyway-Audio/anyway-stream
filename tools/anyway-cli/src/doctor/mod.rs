@@ -110,14 +110,19 @@ fn listen_ptp(interface: Ipv4Addr, start: Instant, seconds: u64) -> PtpResult {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn listen_igmp(start: Instant, seconds: u64) -> igmp::Listened {
+fn listen_igmp(name: &str, start: Instant, seconds: u64) -> igmp::Listened {
     use std::io::Read;
-    let socket = match sockets::igmp_socket() {
+    let socket = match sockets::igmp_socket(name) {
         Ok(socket) => socket,
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
             return igmp::Listened::NoPermission
         }
-        Err(e) => return igmp::Listened::Failed(e.to_string()),
+        Err(e) => {
+            return igmp::Listened::Failed(format!(
+                "could not listen on {name} alone ({e}); a query from another interface would \
+                 have counted"
+            ))
+        }
     };
     let done = stop_at(start, seconds);
     let mut queries = Vec::new();
@@ -139,7 +144,7 @@ fn listen_igmp(start: Instant, seconds: u64) -> igmp::Listened {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn listen_igmp(_start: Instant, _seconds: u64) -> igmp::Listened {
+fn listen_igmp(_name: &str, _start: Instant, _seconds: u64) -> igmp::Listened {
     igmp::Listened::NotHere
 }
 
@@ -307,7 +312,6 @@ impl SystemFacts {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const ASK_LIMIT: Duration = Duration::from_secs(3);
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn wired(interface: Ipv4Addr) -> Option<bool> {
     match net::link_kind(interface) {
         net::LinkKind::Wired => Some(true),
@@ -397,8 +401,10 @@ fn system_facts(name: &str, interface: Ipv4Addr) -> SystemFacts {
     let _ = name;
     let mut out = SystemFacts::unread();
     let script = link::windows_script(interface);
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    let powershell = format!(r"{root}\System32\WindowsPowerShell\v1.0\powershell.exe");
     match host::run_bounded(
-        "powershell",
+        &powershell,
         &["-NoProfile", "-NonInteractive", "-Command", &script],
         Duration::from_secs(8),
     ) {
@@ -419,6 +425,9 @@ fn system_facts(name: &str, interface: Ipv4Addr) -> SystemFacts {
             );
         }
         None => out.link.eee_unread = Some("PowerShell did not answer in time".into()),
+    }
+    if out.link.wired.is_none() {
+        out.link.wired = wired(interface);
     }
     out
 }
@@ -475,6 +484,18 @@ fn linux_firewall(name: &str) -> Check {
     }
 }
 
+fn running_as_root() -> bool {
+    #[cfg(unix)]
+    {
+        // SAFETY: geteuid has no preconditions.
+        unsafe { libc::geteuid() == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
 /// Runs the checks and prints the report. Returns the exit status.
 pub(crate) fn run(options: Options<'_>) -> i32 {
     let Options {
@@ -490,11 +511,16 @@ pub(crate) fn run(options: Options<'_>) -> i32 {
         .map(|(n, _)| n)
         .unwrap_or_else(|| interface.to_string());
     eprintln!(
-        "Checking this computer and its network for {seconds} s. Sent: one join of the test group \
-         {} and a small test packet to it each second; multicast DNS queries for RAVENNA sessions, \
-         as `discover` asks, and a description from each device that lists one. No PTP is sent and \
-         no setting is changed.",
-        loopback::GROUP
+        "Checking this computer and its network for {seconds} s. Sent: a join of the test group \
+         {} and a small test packet to it each second; joins of the PTP, SAP and multicast DNS \
+         groups to listen; multicast DNS queries for RAVENNA sessions, as `discover` asks, and a \
+         description from each device that lists one. No PTP is sent and no setting is changed.{}",
+        loopback::GROUP,
+        if cfg!(windows) {
+            " Windows may ask once whether to let this program receive."
+        } else {
+            ""
+        }
     );
     // The ports first, before this run's own listeners hold them.
     let port_states: Vec<(u16, &str, host::PortState)> = host::PORTS
@@ -504,7 +530,7 @@ pub(crate) fn run(options: Options<'_>) -> i32 {
     let start = Instant::now();
     let (ptp_heard, igmp_heard, loop_outcome, sessions_heard, host) = std::thread::scope(|scope| {
         let ptp = scope.spawn(|| listen_ptp(interface, start, seconds));
-        let igmp = scope.spawn(|| listen_igmp(start, seconds));
+        let igmp = scope.spawn(|| listen_igmp(&name, start, seconds));
         let mcast = scope.spawn(|| multicast_test(interface, start, seconds));
         let sessions = scope.spawn(|| listen_sessions(interface, lookup, start, seconds));
         let host = scope.spawn(|| host_facts(&name, interface));
@@ -614,12 +640,24 @@ pub(crate) fn run(options: Options<'_>) -> i32 {
         interface_address: interface.to_string(),
         domain,
         seconds: listened,
+        root: running_as_root(),
     };
-    if json {
-        print!("{}", report::json(&facts, &checks));
+    let checks = report::complete(checks, |id| match id {
+        "permissions" => {
+            "not needed on this system: only Linux asks for a permission for PTP's ports"
+                .to_string()
+        }
+        _ => "not checked: this part of the run did not come back".to_string(),
+    });
+    let text = if json {
+        report::json(&facts, &checks)
     } else {
-        print!("{}", report::text(&facts, &checks));
-    }
+        report::text(&facts, &checks)
+    };
+    // A closed standard output (a pipe into `head`) is not an error here.
+    use std::io::Write as _;
+    let mut out = std::io::stdout().lock();
+    let _ = out.write_all(text.as_bytes()).and_then(|_| out.flush());
     report::exit_status(&checks)
 }
 
@@ -632,5 +670,31 @@ mod tests {
         assert_eq!(listen_seconds(None, false), DEFAULT_SECONDS);
         assert_eq!(listen_seconds(None, true), LONG_SECONDS);
         assert_eq!(listen_seconds(Some(20), false), 20);
+    }
+
+    fn parse(args: &[&str]) -> Result<crate::Cli, clap::Error> {
+        <crate::Cli as clap::Parser>::try_parse_from(args)
+    }
+
+    #[test]
+    fn the_flags_are_bounded() {
+        let crate::Command::Doctor {
+            seconds,
+            long,
+            json,
+        } = parse(&["anyway", "doctor", "--seconds", "600", "--json"])
+            .unwrap()
+            .command
+        else {
+            panic!("not doctor");
+        };
+        assert_eq!((seconds, long, json), (Some(600), false, true));
+        assert!(parse(&["anyway", "doctor", "--seconds", "0"]).is_err());
+        assert!(parse(&["anyway", "doctor", "--seconds", "601"]).is_err());
+        let both = parse(&["anyway", "doctor", "--seconds", "9", "--long"]);
+        assert_eq!(
+            both.err().map(|e| e.kind()),
+            Some(clap::error::ErrorKind::ArgumentConflict)
+        );
     }
 }

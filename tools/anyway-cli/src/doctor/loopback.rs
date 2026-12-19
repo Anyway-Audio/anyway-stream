@@ -12,8 +12,8 @@ use std::net::Ipv4Addr;
 
 use super::report::{Check, Status};
 
-/// The test group: in the organisation-local scope (RFC 2365), away
-/// from the 239.69.0.0/16 that AES67 devices commonly use.
+/// The test group: in the IPv4 Local Scope, 239.255.0.0/16 (RFC 2365
+/// 6.1), away from the 239.69.0.0/16 that AES67 devices commonly use.
 pub(crate) const GROUP: Ipv4Addr = Ipv4Addr::new(239, 255, 65, 68);
 /// The test port: away from the audio's 5004 and 5005, so that no
 /// receiver of a stream takes a test packet for audio.
@@ -129,15 +129,28 @@ pub(crate) fn check(outcome: &Outcome, interface: &str) -> Check {
             "this system or its firewall drops multicast on this interface: let in UDP {PORT} to try again, and the ports of the `firewall` check"
         ));
     }
-    Check::new(
-        "multicast",
-        Status::Ok,
+    if !outcome.own_dscp.is_empty() && !outcome.own_dscp.contains(&DSCP) {
+        let seen: Vec<String> = outcome.own_dscp.iter().map(|d| d.to_string()).collect();
+        details.push(format!(
+            "this machine's own test packets came back marked {} instead of {DSCP}: the system \
+             did not apply the mark",
+            seen.join(", ")
+        ));
+    }
+    let summary = if outcome.peers.is_empty() {
         format!(
-            "joined the test group {GROUP} and heard {} of {} test packet(s) come back",
+            "this machine's own multicast works: joined the test group {GROUP} and heard {} of \
+             {} test packet(s) come back (the switch is not tested by this alone)",
             outcome.heard_back, outcome.sent
-        ),
-    )
-    .details(details)
+        )
+    } else {
+        format!(
+            "multicast works here and across the network: heard {} of {} own test packet(s) \
+             and another machine's",
+            outcome.heard_back, outcome.sent
+        )
+    };
+    Check::new("multicast", Status::Ok, summary).details(details)
 }
 
 /// The `dscp` check from other machines' test packets, when any were

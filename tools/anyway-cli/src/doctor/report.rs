@@ -102,6 +102,43 @@ pub(crate) fn exit_status(checks: &[Check]) -> i32 {
     }
 }
 
+/// The version of the JSON object's layout: raised only if a field is
+/// renamed or removed; fields and check ids are only ever added.
+pub(crate) const SCHEMA_VERSION: u32 = 1;
+
+/// Every check, in the order printed. Each run lists every one; a check
+/// that could not run on this system is there as SKIP.
+pub(crate) const CHECK_IDS: [&str; 14] = [
+    "interface",
+    "link",
+    "eee",
+    "multicast",
+    "igmp",
+    "ptp",
+    "ptp-identity",
+    "dscp",
+    "time",
+    "sessions",
+    "ports",
+    "firewall",
+    "permissions",
+    "realtime",
+];
+
+/// The checks in [`CHECK_IDS`]'s order, each once: a check missing (its
+/// part of the run did not come back, or it is not made on this system)
+/// is put in as SKIP saying why.
+pub(crate) fn complete(mut checks: Vec<Check>, why_missing: impl Fn(&str) -> String) -> Vec<Check> {
+    let mut out = Vec::with_capacity(CHECK_IDS.len());
+    for id in CHECK_IDS {
+        match checks.iter().position(|c| c.id == id) {
+            Some(at) => out.push(checks.remove(at)),
+            None => out.push(Check::new(id, Status::Skip, why_missing(id))),
+        }
+    }
+    out
+}
+
 /// Where and how long the run was, for the head of the report.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RunFacts {
@@ -110,7 +147,11 @@ pub(crate) struct RunFacts {
     pub(crate) interface_name: String,
     pub(crate) interface_address: String,
     pub(crate) domain: u8,
+    /// The seconds actually listened (shorter after Ctrl-C).
     pub(crate) seconds: u64,
+    /// Whether it ran as root (Linux and macOS), which hides missing
+    /// permissions.
+    pub(crate) root: bool,
 }
 
 fn counts(checks: &[Check]) -> [usize; 4] {
@@ -131,13 +172,14 @@ pub(crate) fn text(facts: &RunFacts, checks: &[Check]) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "anyway doctor {} on {}: interface {} ({}), PTP domain {}, listened {} s",
+        "anyway doctor {} on {}: interface {} ({}), PTP domain {}, listened {} s{}",
         facts.version,
         facts.os,
         facts.interface_name,
         facts.interface_address,
         facts.domain,
-        facts.seconds
+        facts.seconds,
+        if facts.root { ", run as root" } else { "" }
     );
     out.push('\n');
     let width = checks.iter().map(|c| c.id.len()).max().unwrap_or(0);
@@ -192,11 +234,12 @@ pub(crate) fn json(facts: &RunFacts, checks: &[Check]) -> String {
     let mut out = String::new();
     let _ = write!(
         out,
-        "{{\"tool\":\"anyway doctor\",\"version\":{},\"os\":{},\
+        "{{\"schema_version\":{SCHEMA_VERSION},\"tool\":\"anyway doctor\",\"version\":{},\"os\":{},\"root\":{},\
          \"interface\":{{\"name\":{},\"address\":{}}},\"domain\":{},\"seconds\":{},\
          \"exit_status\":{},\"checks\":[",
         json_string(facts.version),
         json_string(facts.os),
+        facts.root,
         json_string(&facts.interface_name),
         json_string(&facts.interface_address),
         facts.domain,
@@ -247,6 +290,7 @@ mod tests {
             interface_address: "192.0.2.10".into(),
             domain: 0,
             seconds: 5,
+            root: false,
         }
     }
 
@@ -282,6 +326,40 @@ mod tests {
     }
 
     #[test]
+    fn every_check_is_listed_once_in_a_fixed_order() {
+        assert_eq!(
+            CHECK_IDS,
+            [
+                "interface",
+                "link",
+                "eee",
+                "multicast",
+                "igmp",
+                "ptp",
+                "ptp-identity",
+                "dscp",
+                "time",
+                "sessions",
+                "ports",
+                "firewall",
+                "permissions",
+                "realtime"
+            ]
+        );
+        let given = vec![
+            Check::new("realtime", Status::Ok, "granted"),
+            Check::new("ptp", Status::Warn, "none"),
+        ];
+        let all = complete(given, |id| format!("{id} not made here"));
+        let ids: Vec<&str> = all.iter().map(|c| c.id).collect();
+        assert_eq!(ids, CHECK_IDS);
+        assert_eq!(all[5].status, Status::Warn);
+        assert_eq!(all[13].status, Status::Ok);
+        assert_eq!(all[0].status, Status::Skip);
+        assert_eq!(all[0].summary, "interface not made here");
+    }
+
+    #[test]
     fn json_strings_are_escaped() {
         assert_eq!(json_string("plain"), "\"plain\"");
         assert_eq!(json_string("a\"b\\c"), "\"a\\\"b\\\\c\"");
@@ -299,7 +377,9 @@ mod tests {
             Check::new("igmp", Status::Skip, "needs root"),
         ];
         let json = json(&facts(), &checks);
-        assert!(json.starts_with("{\"tool\":\"anyway doctor\",\"version\":\"0.0.0\""));
+        assert!(json.starts_with(
+            "{\"schema_version\":1,\"tool\":\"anyway doctor\",\"version\":\"0.0.0\",\"os\":\"linux\",\"root\":false,"
+        ));
         assert!(json.contains("\"interface\":{\"name\":\"eth0\",\"address\":\"192.0.2.10\"}"));
         assert!(json.contains("\"exit_status\":4"));
         assert!(json.contains(

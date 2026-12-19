@@ -227,7 +227,7 @@ pub(crate) fn checks(name: &str, facts: &Facts, eee_fix: Option<String>) -> Vec<
             parts.push(format!("{speed} Mb/s"));
             if speed < 100 {
                 status = Status::Fail;
-                fix = Some("10 Mb/s carries barely one stream: check the cable (all four pairs) and the switch port".to_string());
+                fix = Some(format!("{speed} Mb/s carries barely one stream: check the cable (all four pairs) and the switch port"));
             } else if speed < 1000 {
                 parts.push("(100 Mb/s carries a few streams; gigabit is usual)".into());
             }
@@ -259,16 +259,27 @@ pub(crate) fn checks(name: &str, facts: &Facts, eee_fix: Option<String>) -> Vec<
     }
     let all_unknown =
         facts.speed_mbps.is_none() && facts.mtu.is_none() && facts.full_duplex.is_none();
-    let mut link = Check::new(
-        "link",
-        if all_unknown { Status::Skip } else { status },
-        if all_unknown {
-            "speed, duplex and MTU are not shown for this interface".to_string()
-        } else {
-            parts.join(", ")
-        },
-    );
-    link.fix = fix;
+    let mut link = if all_unknown {
+        Check::new(
+            "link",
+            Status::Skip,
+            "speed, duplex and MTU are not shown for this interface",
+        )
+    } else if facts.wired != Some(true) {
+        // Speed and duplex grade a cable; what a Wi-Fi or virtual
+        // adapter reports for them is not that (see `interface`).
+        Check::new(
+            "link",
+            Status::Skip,
+            "speed and duplex are graded on a wired link only (see `interface`)",
+        )
+        .detail(parts.join(", "))
+    } else {
+        Check::new("link", status, parts.join(", "))
+    };
+    if facts.wired == Some(true) && !all_unknown {
+        link.fix = fix;
+    }
     out.push(link);
     // Energy-Efficient Ethernet.
     out.push(match facts.eee {
@@ -398,7 +409,7 @@ mod tests {
         assert_eq!(found[1].summary, "1000 Mb/s, full duplex, MTU 1500");
 
         let bad = Facts {
-            wired: Some(false),
+            wired: Some(true),
             speed_mbps: Some(10),
             full_duplex: Some(false),
             mtu: Some(1280),
@@ -410,8 +421,17 @@ mod tests {
             &bad,
             Some("sudo ethtool --set-eee wlan0 eee off".into()),
         );
-        assert_eq!(found[0].status, Status::Warn);
+        assert_eq!(found[0].status, Status::Ok);
         assert_eq!(found[1].status, Status::Fail);
+        assert!(found[1].fix.as_deref().unwrap().contains("half duplex"));
+        let wifi = Facts {
+            wired: Some(false),
+            ..bad.clone()
+        };
+        let found_wifi = checks("wlan0", &wifi, None);
+        assert_eq!(found_wifi[0].status, Status::Warn);
+        assert_eq!(found_wifi[1].status, Status::Skip);
+        assert_eq!(found_wifi[1].details[0], "10 Mb/s, half duplex, MTU 1280");
         assert_eq!(found[2].status, Status::Warn);
         assert_eq!(
             found[2].fix.as_deref(),
