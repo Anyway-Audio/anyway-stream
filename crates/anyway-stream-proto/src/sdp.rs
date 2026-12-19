@@ -2398,7 +2398,9 @@ mod tests {
         let s = Sdp::parse(&text).unwrap().streams().remove(0);
         assert_eq!(s.ref_clock, RefClock::PtpTraceable);
         // Written back in the 2022 form.
-        assert!(s.to_sdp().contains("a=ts-refclk:ptp=IEEE1588-2008:traceable\r\n"));
+        assert!(s
+            .to_sdp()
+            .contains("a=ts-refclk:ptp=IEEE1588-2008:traceable\r\n"));
     }
 
     /// The `a=fmtp` line of ST 2110-30 clause 6.2.2 and ST 2110-10 clause
@@ -2415,10 +2417,12 @@ mod tests {
             .unwrap();
         assert_eq!(none, stream.to_sdp());
 
-        let mut parameters = FormatParameters::default();
-        parameters.channel_order = Some(ChannelOrder::parse("ST").unwrap());
-        parameters.timestamp_mode = Some(TimestampMode::New);
-        parameters.timestamp_delay_us = Some(1000);
+        let parameters = FormatParameters {
+            channel_order: Some(ChannelOrder::parse("ST").unwrap()),
+            timestamp_mode: Some(TimestampMode::New),
+            timestamp_delay_us: Some(1000),
+            ..FormatParameters::default()
+        };
         let mut text = String::new();
         stream.write_sdp_with(&mut text, &parameters).unwrap();
         let rtpmap = format!("a=rtpmap:{} L24/48000/2\r\n", stream.payload_type);
@@ -2436,10 +2440,7 @@ mod tests {
         assert_eq!(sdp.format_parameters(&read), parameters);
 
         // A line for another payload type is not the stream's.
-        let other = text.replace(
-            &format!("a=fmtp:{} ", stream.payload_type),
-            "a=fmtp:127 ",
-        );
+        let other = text.replace(&format!("a=fmtp:{} ", stream.payload_type), "a=fmtp:127 ");
         let sdp = Sdp::parse(&other).unwrap();
         let read = sdp.streams().remove(0);
         assert_eq!(sdp.format_parameters(&read), FormatParameters::default());
@@ -2469,8 +2470,10 @@ mod tests {
             .unwrap();
         assert_eq!(none, legs.to_sdp());
 
-        let mut parameters = FormatParameters::default();
-        parameters.channel_order = Some(ChannelOrder::parse("DM").unwrap());
+        let parameters = FormatParameters {
+            channel_order: Some(ChannelOrder::parse("DM").unwrap()),
+            ..FormatParameters::default()
+        };
         let mut text = String::new();
         legs.write_sdp_with(&mut text, &parameters).unwrap();
         assert_eq!(text.matches("a=fmtp:").count(), 2, "{text}");

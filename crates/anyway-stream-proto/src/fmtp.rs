@@ -449,7 +449,9 @@ mod tests {
             assert_eq!(group.to_string(), symbol);
         }
         // Not symbols: wrong case, no leading zero, out of range, unknown.
-        for bad in ["st", "m", "U2", "U00", "U65", "U100", "U0x", "51.1", "", "LTRT"] {
+        for bad in [
+            "st", "m", "U2", "U00", "U65", "U100", "U0x", "51.1", "", "LTRT",
+        ] {
             assert_eq!(ChannelGroup::parse(bad), None, "{bad}");
         }
     }
@@ -464,7 +466,10 @@ mod tests {
         assert_eq!(order.channels(), 8);
         assert_eq!(order.groups()[4], ChannelGroup::Stereo);
         // A list alone, as a user gives one.
-        assert_eq!(ChannelOrder::parse("51, ST").unwrap().to_string(), "SMPTE2110.(51,ST)");
+        assert_eq!(
+            ChannelOrder::parse("51, ST").unwrap().to_string(),
+            "SMPTE2110.(51,ST)"
+        );
     }
 
     #[test]
@@ -513,7 +518,8 @@ mod tests {
 
     #[test]
     fn parameters_read_as_clause_8_7_and_6_2_2_give_them_and_defaults_otherwise() {
-        let read = FormatParameters::parse("channel-order=SMPTE2110.(ST); TSMODE=SAMP; TSDELAY=1250");
+        let read =
+            FormatParameters::parse("channel-order=SMPTE2110.(ST); TSMODE=SAMP; TSDELAY=1250");
         assert_eq!(read.channel_order, Some(ChannelOrder::parse("ST").unwrap()));
         assert_eq!(read.timestamp_mode, Some(TimestampMode::Sampling));
         assert_eq!(read.timestamp_delay_us, Some(1250));

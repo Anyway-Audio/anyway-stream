@@ -5515,7 +5515,12 @@ mod tests {
         assert!(plain.parameters(format(48_000, 48)).is_empty());
         assert!(!plain.name_grandmaster);
 
-        let asked = parsed(&["--channel-order", "51,ST", "--timestamp-mode", "--name-grandmaster"]);
+        let asked = parsed(&[
+            "--channel-order",
+            "51,ST",
+            "--timestamp-mode",
+            "--name-grandmaster",
+        ]);
         assert!(asked.name_grandmaster);
         let parameters = asked.parameters(format(48_000, 48));
         assert_eq!(

@@ -1144,7 +1144,12 @@ fn packets_up_to_20_packet_times_out_of_place_at_125_us_are_all_placed() {
     let counts = receiver.counts();
     assert_eq!(counts.packets, u64::from(last) + 1, "{counts:?}");
     assert_eq!(
-        (counts.lost, counts.rejected, counts.too_late, counts.duplicates),
+        (
+            counts.lost,
+            counts.rejected,
+            counts.too_late,
+            counts.duplicates
+        ),
         (0, 0, 0, 0),
         "{counts:?}"
     );

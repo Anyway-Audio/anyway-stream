@@ -828,7 +828,6 @@ fn an_st_2059_2_follower_locks_in_domain_127_and_loses_the_master_after_3_to_4_a
 #[ignore = "two processes serving PTP on loopback; set ANYWAY_STREAM_PTP_TESTS=1 and pass --ignored"]
 fn every_level_is_sent_and_received_exact_when_timed_by_st_2059_2_ptp() {
     use anyway_stream::clock::MediaClock;
-    use anyway_stream::proto::pcm::Encoding;
     use anyway_stream::proto::sdp::{RefClock, Sdp};
     use anyway_stream::receive_session::{ReceiveOptions, ReceiveSession, Timing};
     use anyway_stream::send_session::{self, PacketSource, SendConfig, SendSession};
@@ -848,13 +847,7 @@ fn every_level_is_sent_and_received_exact_when_timed_by_st_2059_2_ptp() {
         channels: usize,
     }
     impl PacketSource for Ramp {
-        fn fill(
-            &mut self,
-            frame: i64,
-            _: &ClockModel,
-            _: &MediaClock,
-            samples: &mut [f32],
-        ) -> i64 {
+        fn fill(&mut self, frame: i64, _: &ClockModel, _: &MediaClock, samples: &mut [f32]) -> i64 {
             for (i, frame_samples) in samples.chunks_exact_mut(self.channels).enumerate() {
                 for (c, sample) in frame_samples.iter_mut().enumerate() {
                     *sample = ramp(frame + i as i64, c);
@@ -897,16 +890,13 @@ fn every_level_is_sent_and_received_exact_when_timed_by_st_2059_2_ptp() {
                 .expect("the SDP parses")
                 .streams()
                 .remove(0);
-            assert!(
-                matches!(
-                    described.ref_clock,
-                    RefClock::Ptp {
-                        grandmaster: ClockIdentity([SERVER; 8]),
-                        domain: 127
-                    }
-                ),
-                "{at}: {:?}",
-                described.ref_clock
+            assert_eq!(
+                described.ref_clock,
+                RefClock::Ptp {
+                    grandmaster: ClockIdentity([SERVER; 8]),
+                    domain: 127
+                },
+                "{at}"
             );
             let receiver = ReceiveSession::start(
                 Ipv4Addr::LOCALHOST,
@@ -932,9 +922,16 @@ fn every_level_is_sent_and_received_exact_when_timed_by_st_2059_2_ptp() {
                 std::thread::sleep(Duration::from_millis(5));
             }
             let counts = receiver.counts();
-            assert!(counts.packets * 100 >= sent * 99, "{at}: {counts:?}, {sent} sent");
+            assert!(
+                counts.packets * 100 >= sent * 99,
+                "{at}: {counts:?}, {sent} sent"
+            );
             assert_eq!(
-                (counts.rejected, counts.timestamp_jumps, counts.sequence_restarts),
+                (
+                    counts.rejected,
+                    counts.timestamp_jumps,
+                    counts.sequence_restarts
+                ),
                 (0, 0, 0),
                 "{at}: {counts:?}"
             );

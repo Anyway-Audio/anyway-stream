@@ -15,11 +15,11 @@ use std::time::Duration;
 use crate::am824::ChannelStatus;
 use crate::clock::{ClockModel, MediaClock};
 use crate::net::{self, local_now_ns};
+use crate::proto::fmtp::FormatParameters;
 use crate::proto::pcm::Encoding;
 use crate::proto::ptp::ClockIdentity;
 use crate::proto::rtp::HEADER_LEN as RTP_HEADER_LEN;
 use crate::proto::sap;
-use crate::proto::fmtp::FormatParameters;
 use crate::proto::sdp::{DupError, Duplicates, RefClock, StreamInfo};
 use crate::ptp_service::{GrandmasterQuality, PtpService, StatusSnapshot};
 use crate::ring::Snapshot;
@@ -996,7 +996,13 @@ impl Announcement {
         stream: StreamInfo,
         capacity: usize,
     ) -> Option<Announcement> {
-        Announcement::make(interface, stream, None, FormatParameters::default(), capacity)
+        Announcement::make(
+            interface,
+            stream,
+            None,
+            FormatParameters::default(),
+            capacity,
+        )
     }
 
     fn make(
@@ -1789,7 +1795,9 @@ impl SendSession {
             .cursor();
         let mut announcement =
             Announcement::described(interface, stream, legs, config.format_parameters);
-        let quality = ptp.as_ref().and_then(|ptp| ptp.try_grandmaster_quality().flatten());
+        let quality = ptp
+            .as_ref()
+            .and_then(|ptp| ptp.try_grandmaster_quality().flatten());
         let traceable = describe_traceable(quality, config.name_grandmaster);
         if traceable {
             announcement.traceable_from_the_start();
@@ -2427,7 +2435,11 @@ impl SendSession {
             .as_ref()
             .and_then(|ptp| ptp.try_status_snapshot())
             .and_then(|status| status.grandmaster);
-        if let Some(quality) = self.ptp.as_ref().and_then(|ptp| ptp.try_grandmaster_quality()) {
+        if let Some(quality) = self
+            .ptp
+            .as_ref()
+            .and_then(|ptp| ptp.try_grandmaster_quality())
+        {
             self.traceable = describe_traceable(quality, self.name_grandmaster);
         }
         let traceable = self.traceable;
@@ -3160,7 +3172,10 @@ pub(crate) mod tests {
         assert_eq!(announcement.stream.session_version, 42);
         assert_eq!(announcement.stream.ref_clock, RefClock::PtpTraceable);
         let sdp = std::str::from_utf8(&announcement.packet()[sap::HEADER_LEN..]).unwrap();
-        assert!(sdp.contains("a=ts-refclk:ptp=IEEE1588-2008:traceable\r\n"), "{sdp}");
+        assert!(
+            sdp.contains("a=ts-refclk:ptp=IEEE1588-2008:traceable\r\n"),
+            "{sdp}"
+        );
         assert!(!sdp.contains("01-01-01-01"), "{sdp}");
 
         // Another traceable grandmaster: the description is the same.
@@ -3209,7 +3224,12 @@ pub(crate) mod tests {
         announcement.traceable_from_the_start();
         assert_eq!(announcement.stream.session_version, 41);
         let sdp = std::str::from_utf8(&announcement.packet()[sap::HEADER_LEN..]).unwrap();
-        assert_eq!(sdp.matches("a=ts-refclk:ptp=IEEE1588-2008:traceable").count(), 2, "{sdp}");
+        assert_eq!(
+            sdp.matches("a=ts-refclk:ptp=IEEE1588-2008:traceable")
+                .count(),
+            2,
+            "{sdp}"
+        );
         let before = EVENTS.with(Cell::get);
         COUNTING.with(|c| c.set(true));
         let record = AtomicU64::new(0);
@@ -3684,15 +3704,14 @@ pub(crate) mod tests {
     fn a_duplicated_description_that_does_not_fit_leaves_both_legs_as_announced() {
         let (stream, legs) = two_leg_stream(1, 9);
         let exact = legs.to_sdp().len();
-        let mut announcement =
-            Announcement::make(
-                stream.origin,
-                stream,
-                Some(legs.clone()),
-                FormatParameters::default(),
-                exact,
-            )
-            .unwrap();
+        let mut announcement = Announcement::make(
+            stream.origin,
+            stream,
+            Some(legs.clone()),
+            FormatParameters::default(),
+            exact,
+        )
+        .unwrap();
         let before = announcement.packet().to_vec();
         assert!(!announcement.follow_grandmaster(ClockIdentity([2; 8]), &AtomicU64::new(0)));
         assert_eq!(announcement.overflows, 1);
