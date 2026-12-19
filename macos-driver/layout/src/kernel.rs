@@ -27,7 +27,7 @@ use crate::ring::Dir;
 #[repr(C)]
 #[derive(Debug)]
 pub struct KernelView {
-    base: *mut u8,
+    base: core::ptr::NonNull<u8>,
     gen: u32,
     inputs: u32,
     outputs: u32,
@@ -65,9 +65,9 @@ impl KernelView {
         len: usize,
         init: &Init,
     ) -> Result<KernelView, InitError> {
-        Region::init_unpublished(ptr, len, init)?;
+        let region = Region::init_unpublished(ptr, len, init)?;
         Ok(KernelView {
-            base: ptr,
+            base: region.ptr,
             gen: 2,
             inputs: init.inputs,
             outputs: init.outputs,
@@ -85,11 +85,7 @@ impl KernelView {
     }
 
     fn region(&self) -> Region {
-        // `base` passed Region::init_unpublished's null and alignment checks.
-        match core::ptr::NonNull::new(self.base) {
-            Some(ptr) => Region { ptr },
-            None => unreachable!("KernelView base is null"),
-        }
+        Region { ptr: self.base }
     }
 
     /// The counts this view was made with: `(inputs, outputs)`.
