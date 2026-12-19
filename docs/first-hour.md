@@ -22,6 +22,19 @@ it names. Where a step has a known problem, a link goes to
 
 ## Install
 
+From 0.1.0-beta.4 on, Linux (x86-64, arm64) and Apple silicon Macs can
+skip steps 1 to 3 and install a prebuilt `anyway` into `~/.local/bin`:
+
+    curl -fsSL https://raw.githubusercontent.com/Anyway-Audio/anyway-stream/main/scripts/install.sh -o install.sh
+    less install.sh      # read it first
+    sh install.sh
+
+If `~/.local/bin` is not on your `PATH` (the script says so), add it:
+`export PATH="$HOME/.local/bin:$PATH"` in `~/.profile`, then open a new
+terminal (some systems need a new login). Then go on with step 4. On
+Linux, the `setcap` line below names `~/.local/bin/anyway`, which the
+script prints. More, and what the binaries leave out: README, "Install".
+
 1. Install Rust with rustup (version 1.88 or later):
 
        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
