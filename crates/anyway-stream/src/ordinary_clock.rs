@@ -2077,6 +2077,14 @@ impl OrdinaryClock {
     ///   hears the better Announce and yields to the same time. No step.
     /// - **Following a master still better**: it goes on following.
     ///
+    /// So a host whose pinned leader comes back while another clock serves
+    /// should start it at its automatic priority1, wait for
+    /// [`LockState::Locked`](crate::follower::LockState::Locked) (or for it
+    /// to serve, if it hears no one), and only then pin it: it takes the
+    /// lead carrying the serving clock's time, and nothing on the network
+    /// steps. Pinned from the start, it would lead before locking and step
+    /// every follower to its own time.
+    ///
     /// Better clocks remembered for holding this clock back from serving
     /// ([`NotServing::HeardBetterClock`]) that it now outranks are
     /// forgotten. A clock that only follows ([`ClockConfig::master_capable`]
