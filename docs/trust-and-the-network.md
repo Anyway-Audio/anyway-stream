@@ -41,6 +41,11 @@ What Anyway Stream bounds:
   on macOS an Android phone tethering over USB probably reads as wired
   (not verified), as a tether on `cdc_ether` does on Linux.
 - What was dropped or left out is counted.
+- `send --serve-sdp` listens on one TCP port of one interface, for
+  loopback, that interface's subnet and `--sdp-allow` only, with bounded
+  connections, request size and time; it serves descriptions only, with
+  no TLS and no authentication (see [COMMAND.md](COMMAND.md), "Serving a
+  stream's description").
 
 ST 2022-7 receive (`ReceiveSession::start_redundant`, and `anyway receive` of a
 duplicated stream)

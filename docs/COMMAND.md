@@ -6,7 +6,7 @@ Copyright (C) 2026 Chase Fiore
 # The `anyway` command
 
 A reference for every subcommand, flag, default and exit code of the
-`anyway` command (crate `anyway-cli`), version 0.1.0-beta.4.
+`anyway` command (crate `anyway-cli`), version 0.1.0-beta.5.
 
 **The flags are not frozen during beta.** By the owner's ruling of
 2026-12-16 they may change in any beta, each time with a note in the
@@ -308,6 +308,9 @@ or a sound card input, or what programs play to a PipeWire card.
 | `--channel-order <ORDER>` | none | Declare how the channels group, in an `a=fmtp` line (SMPTE ST 2110-30 clause 6.2.2, the `SMPTE2110` convention): Table 1's symbols separated by commas, first channel first, covering every channel (`M`, `DM`, `ST`, `LtRt`, `51`, `71`, `222`, `SGRP`, or `U01` to `U64` for channels of no defined group). For example `ST`, or `51,ST` for 8 channels. Without it, receivers take every channel as undefined. |
 | `--timestamp-mode` | off | Say in an `a=fmtp` line that the timestamps are made anew when sent (`TSMODE=NEW`) and the transmission delay in µs (`TSDELAY`): the packet time, and with `--input` the `--capture-delay-ms` too, as a captured packet is stamped with its capture instant (SMPTE ST 2110-10 clauses 7.8, 8.7). Refused with `--card`, where the delay from a program's playing is not known. Without it, receivers presume `NEW`. |
 | `--name-grandmaster` | off | Name the PTP grandmaster only. Without it, a stream timed by a grandmaster whose time is traceable (PTP timescale, timeTraceable, clockAccuracy 250 ns or better) is described by the grandmaster and domain and then, on a second `a=ts-refclk` line, as `ptp=IEEE1588-2008:traceable`, as ST 2110-10 clause 8.2 requires. For receivers that take only one `ts-refclk` line. |
+| `--serve-sdp` | off | Serve the stream's description and list it the RAVENNA way: see "Serving a stream's description" below. |
+| `--sdp-port <N>` | 8554 | With `--serve-sdp`, the TCP port for HTTP and RTSP alike. 554, RTSP's own, needs the privilege to bind it. |
+| `--sdp-allow <PREFIX>` | none | With `--serve-sdp`, let this address or prefix connect too (such as `203.0.113.0/24`; /8 or longer), besides loopback and the interface's subnet. Repeatable. |
 | `--seconds <N>` | until Ctrl-C | Stop after this many seconds of real time. |
 
 Without a PTP master, `send` by default listens 6 s, then (on a wired link)
@@ -315,6 +318,50 @@ serves, as the best clock heard, and carries on. It waits up to 15 s for a
 time and stops with an error that names `--grandmaster` and `--free-run` only
 when it cannot serve: with `--no-serve`, `--ptp-profile st2059-2`, or on a
 wifi or unknown link.
+
+### Serving a stream's description (`--serve-sdp`)
+
+`anyway send --serve-sdp` serves the stream's description (SDP) to whoever
+asks, as SMPTE ST 2110-10 clause 8.1 wants it obtainable, and lists the
+stream the RAVENNA way, so that RAVENNA browsers (and `anyway discover`)
+find it without SAP:
+
+```
+target/release/anyway --interface 192.0.2.10 send --serve-sdp
+curl http://192.0.2.10:8554/sdp/<session id>.sdp      # both paths are printed at start
+curl http://192.0.2.10:8554/by-name/Anyway%20tone
+target/release/anyway receive --rtsp rtsp://192.0.2.10:8554/by-name/Anyway%20tone
+```
+
+- One TCP port (`--sdp-port`) answers HTTP `GET` and `HEAD` and RTSP
+  `DESCRIBE` and `OPTIONS` of `/sdp/<session id>.sdp` and
+  `/by-name/<name>`, on the `--interface` address only, never `0.0.0.0`.
+  The answer is `application/sdp` with `Cache-Control: no-cache`: the
+  same text SAP announces, each new version (a new grandmaster, traceable
+  time) as it is made.
+- The listing is an `_rtsp._tcp` service of subtype `_ravenna_session`,
+  named as the stream, over multicast DNS on that interface. A name
+  another device holds is renamed (`Anyway tone (2)`), said, and served
+  under both names.
+- Only loopback, the interface's own subnet and the prefixes given with
+  `--sdp-allow` may connect; others are dropped and said. At most 8
+  connections at once and 4 from one address, a request head of 4 KiB,
+  5 s a connection. HTTP requests must name an IP address, `localhost` or
+  a `.local` name as their `Host` (against DNS rebinding: a `.local` name
+  is one a host on the same link claims), and no CORS header is sent.
+  Refusals, connections cut off at the time limit and a description too
+  long to serve are said once a second, off the sending thread. There is
+  no TLS and no authentication, and nothing can be changed through it.
+- Tested on loopback only: the tests use plain sockets and Anyway
+  Stream's own RAVENNA browser and client, and `curl` was tried by hand.
+  No RAVENNA controller (ANEMAN, Merging) has been tried; whether one
+  takes a port other than 554 from the listing, or wants TXT data in it
+  (none is sent), is not known.
+
+The library part is `anyway_stream::describe_server`: a catalogue of
+descriptions that a sending thread updates without waiting, the server,
+and the listing. NMOS IS-05's transport file will be served from the same
+catalogue.
 
 ## `anyway card`
 

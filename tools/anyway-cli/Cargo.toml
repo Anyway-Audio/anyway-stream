@@ -16,17 +16,20 @@ name = "anyway"
 path = "src/main.rs"
 
 [dependencies]
-anyway-stream = { path = "../../crates/anyway-stream", version = "=0.1.0-beta.4" }
+anyway-stream = { path = "../../crates/anyway-stream", version = "=0.1.0-beta.5" }
+# Multicast DNS for `send --serve-sdp`'s RAVENNA listing: the version the
+# library already pins, with its socket driver.
+anyway-dns = { path = "../../crates/anyway-dns", version = "=0.1.0-beta.2", features = ["std"] }
 clap = { version = "4", features = ["derive"] }
 ctrlc = { version = "3", features = ["termination"] }
 toml = "0.8"
 serde = { version = "1", features = ["derive"] }
-anyway-card-bridge = { path = "../../crates/anyway-card-bridge", version = "=0.1.0-beta.4" }
-anyway-stream-audio = { path = "../../crates/anyway-stream-audio", version = "=0.1.0-beta.4" }
+anyway-card-bridge = { path = "../../crates/anyway-card-bridge", version = "=0.1.0-beta.5" }
+anyway-stream-audio = { path = "../../crates/anyway-stream-audio", version = "=0.1.0-beta.5" }
 
 [dev-dependencies]
 # Constructors of the bridge's values, for the tests of `anyway card`.
-anyway-card-bridge = { path = "../../crates/anyway-card-bridge", version = "=0.1.0-beta.4", features = ["test-support"] }
+anyway-card-bridge = { path = "../../crates/anyway-card-bridge", version = "=0.1.0-beta.5", features = ["test-support"] }
 
 [features]
 # Sound cards in PipeWire that run at the network's rate: one programs

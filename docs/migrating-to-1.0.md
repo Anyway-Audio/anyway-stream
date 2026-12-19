@@ -203,7 +203,7 @@ After:
 
 `PtpOptions` is not deprecated: `PtpService::start` (with `PtpOptions`)
 and `PtpService::start_with` (with `PtpConfig`) are both ways to start PTP.
-Both write PTP 2.1 by default since the release after 0.1.0-beta.4
+Both write PTP 2.1 by default since 0.1.0-beta.5
 (`PtpService::start` wrote 2.0 before); set `ptp_minor_version = 0` on
 either for 2.0.
 
@@ -251,7 +251,7 @@ need a look. Each is described in the CHANGELOG.
   `PtpConfig::ptp_minor_version` and `ClockConfig::ptp_minor_version`.
   For older gear that drops 2.1 messages: `--ptp-minor-version 0`, or
   `ptp_minor_version = 0`. `PtpService::start` and the card still write
-  2.0 (until the release after 0.1.0-beta.4: see D3).
+  2.0 (until 0.1.0-beta.5: see D3).
 - `SendError::NotMulticast` no longer refuses every unicast address; a
   stream can be sent to an IPv4 unicast address.
 - A protected (SRTP) stream, and one with `a=mediaclk:sender`, are no
@@ -294,7 +294,7 @@ need a look. Each is described in the CHANGELOG.
   are still free to change until the 1.0 release candidate
   ([stability.md](stability.md)).
 
-### D3. beta.4 to main
+### D3. beta.4 to beta.5
 
 - **PTP 2.1 everywhere by default.** `PtpService::start` (from
   `PtpOptions`), the card bridge (`BridgeConfig`) and `anyway card` now
