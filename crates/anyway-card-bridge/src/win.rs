@@ -466,7 +466,10 @@ pub struct WinCardStats {
     /// The most the held difference was.
     pub offset_most_ns: i64,
     /// The fewest frames the driver had written past the end of an output
-    /// read that it filled (None: no read was filled).
+    /// read that it filled (None: no read was filled). A read that waited
+    /// for the driver's writes ([`WIN_OUTPUT_REACH`]) stops at its output
+    /// head, so this is 0 once any read has waited: then it no longer
+    /// shows the driver's margin over the lag.
     pub least_output_margin: Option<u64>,
 }
 

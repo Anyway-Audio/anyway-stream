@@ -336,6 +336,9 @@ pub(crate) struct SendCounters {
     /// The media frame of the latest packet cut (on the real-time thread):
     /// how far a send that catches up may go ([`Engine::send_all`]).
     pub(crate) last_cut: AtomicI64,
+    /// The media frame of the latest packet put off for the card's output
+    /// ([`Engine::send_all`]), so each is counted once.
+    pub(crate) put_off_at: AtomicI64,
     /// Its interface is away, and the packets not sent for that, in all
     /// ([`Sending::interface_away`]).
     pub(crate) away: AtomicBool,
@@ -370,9 +373,15 @@ pub(crate) struct Shared {
     pub(crate) output_short: AtomicU64,
     /// The most frames such a read stopped short, since the start.
     pub(crate) output_short_most: AtomicU64,
-    /// Times a send's packet was put off a pass for card output not read
-    /// yet (within the card's wait), since the start.
+    /// Packets of a send put off for card output not read yet (within the
+    /// card's wait), since the start: each once, however many passes it
+    /// waited. The packets after it in the same wait leave late in its
+    /// catch-up and are not counted.
     pub(crate) sends_put_off: AtomicU64,
+    /// Waits for the card's output given up in local time, since the
+    /// start: the read stopped short for longer than the wait takes at
+    /// the card's rate (its frame not moving), and read on with silence.
+    pub(crate) output_waits_given_up: AtomicU64,
     pub(crate) too_wide: AtomicU64,
     /// What the guard on the card's inputs changed: samples beyond full
     /// scale clamped, samples that were not numbers silenced.
@@ -456,6 +465,7 @@ impl Shared {
             output_short: AtomicU64::new(0),
             output_short_most: AtomicU64::new(0),
             sends_put_off: AtomicU64::new(0),
+            output_waits_given_up: AtomicU64::new(0),
             too_wide: AtomicU64::new(0),
             card_guard: GuardCounters::new(),
             card_headroom: AtomicBool::new(false),
@@ -629,6 +639,11 @@ pub(crate) struct Engine<C: CardIo, S = SendSlot> {
     /// Frames the last output read stopped short of the lag, waiting for
     /// the card to write them (0: it read to the lag).
     out_short: u64,
+    /// The local time the reads began to stop short, while they still do
+    /// (or while a wait given up lasts): the wait is bounded in time too.
+    out_short_since: Option<i64>,
+    /// That wait was given up (counted once).
+    out_gave_up: bool,
     /// The card's timing epoch they were read at.
     timing_epoch: u32,
     /// The most channels a side of the card has: what the buffers below
@@ -703,6 +718,8 @@ impl<C: CardIo, S> Engine<C, S> {
             output_lag,
             output_wait,
             out_short: 0,
+            out_short_since: None,
+            out_gave_up: false,
             timing_epoch,
             most_channels,
             first_send: 0,
@@ -743,6 +760,8 @@ impl<C: CardIo, S> Engine<C, S> {
         self.next_in = None;
         self.next_out = None;
         self.out_short = 0;
+        self.out_short_since = None;
+        self.out_gave_up = false;
         self.timing_epoch = self.card.timing_epoch();
         self.take_timing();
         let resyncs = self.line.resyncs();
@@ -1100,6 +1119,10 @@ impl<C: CardIo, S> Engine<C, S> {
 
     fn read_outputs(&mut self, now: i64) -> Result<(), Stale> {
         let Some(present) = self.present(now) else {
+            // Nothing read: no send waits on this pass's read.
+            self.out_short = 0;
+            self.out_short_since = None;
+            self.out_gave_up = false;
             return Ok(());
         };
         let mut to = present.saturating_sub(self.output_lag as u64);
@@ -1110,20 +1133,40 @@ impl<C: CardIo, S> Engine<C, S> {
         // A card that can be late writing its outputs: stop at its last
         // written frame, if that is within its wait, and read on from
         // there in a later pass. Further behind (a longer stall, or no
-        // program playing) it is read as with no wait.
+        // program playing) it is read as with no wait. The wait is also
+        // bounded in local time (its frames at the card's rate, and a
+        // pass), for a card whose frame stops moving: past that the read
+        // goes on with silence, counted, until a read no longer stops.
         self.out_short = 0;
+        let mut short_now = false;
         if self.output_wait > 0 {
             if let Some(written) = self.card.output_written() {
                 let short = to.saturating_sub(written.max(from));
                 if short > 0 && to - written <= self.output_wait as u64 {
-                    to -= short;
-                    self.out_short = short;
-                    self.shared.output_short.fetch_add(1, Ordering::Relaxed);
-                    self.shared
-                        .output_short_most
-                        .fetch_max(short, Ordering::Relaxed);
+                    short_now = true;
+                    let since = *self.out_short_since.get_or_insert(now);
+                    let wait_ns = i64::from(self.output_wait) * 1_000_000_000
+                        / i64::from(self.format.rate())
+                        + TICK_NS;
+                    if now - since <= wait_ns {
+                        to -= short;
+                        self.out_short = short;
+                        self.shared.output_short.fetch_add(1, Ordering::Relaxed);
+                        self.shared
+                            .output_short_most
+                            .fetch_max(short, Ordering::Relaxed);
+                    } else if !self.out_gave_up {
+                        self.out_gave_up = true;
+                        self.shared
+                            .output_waits_given_up
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
                 }
             }
+        }
+        if !short_now {
+            self.out_short_since = None;
+            self.out_gave_up = false;
         }
         let outputs = self.card.channels().1;
         if outputs > self.most_channels {
@@ -1397,7 +1440,9 @@ impl<C: CardIo, S: Sending> Engine<C, S> {
                     self.output_wait,
                 )
             {
-                self.shared.sends_put_off.fetch_add(1, Ordering::Relaxed);
+                if counters.put_off_at.swap(next, Ordering::Relaxed) != next {
+                    self.shared.sends_put_off.fetch_add(1, Ordering::Relaxed);
+                }
                 continue;
             }
             called = true;
@@ -2141,6 +2186,8 @@ mod tests {
         /// ([`CardIo::output_written`]); frames from there on read as
         /// silence.
         written: Option<u64>,
+        /// Its frame count stopped at this frame, if it did.
+        frozen: Option<f64>,
     }
 
     /// The Mac card's input lead and output lag, the fake card's by default
@@ -2175,6 +2222,7 @@ mod tests {
                     epoch: 0,
                     wait: 0,
                     written: None,
+                    frozen: None,
                 }),
             }
         }
@@ -2201,6 +2249,12 @@ mod tests {
         fn with_wait(self, wait: u32) -> FakeCard {
             self.state.borrow_mut().wait = wait;
             self
+        }
+
+        /// Its frame count stops where it is at local time `now`.
+        fn freeze(&self, now: i64) {
+            let frame = self.frame_at(now);
+            self.state.borrow_mut().frozen = Some(frame);
         }
 
         /// Has written its outputs up to (not including) card frame `head`.
@@ -2266,6 +2320,9 @@ mod tests {
         }
         fn frame_at(&self, local_ns: i64) -> f64 {
             let state = self.state.borrow();
+            if let Some(frame) = state.frozen {
+                return frame;
+            }
             match state.line {
                 Some((at, frame, ratio)) => frame + (local_ns - at) as f64 * state.per_ns * ratio,
                 None => 2_000_000.0 + (local_ns - START) as f64 * state.per_ns,
@@ -4770,7 +4827,29 @@ mod tests {
         fn cuts(&self) -> usize {
             self.bench.engine.sends[0].as_ref().unwrap().cuts.len()
         }
+
+        /// Whether each packet of send 0 from the `from`th on carries the
+        /// card's output (`output`) of the frames its stamp names, on
+        /// outputs 0 and 1.
+        fn carries_its_stamped_frames(&self, from: usize) -> bool {
+            let send = self.bench.engine.sends[0].as_ref().unwrap();
+            send.cuts[from..].iter().all(|(stamp, samples)| {
+                let Some(card) = self.bench.engine.line.card_frame(*stamp) else {
+                    return false;
+                };
+                samples.chunks_exact(2).enumerate().all(|(i, row)| {
+                    let at = (card + i as i64) as u64;
+                    row == [output(at, 0), output(at, 1)]
+                })
+            })
+        }
     }
+
+    /// How late the wait can make a packet: the wait reaches 480 frames
+    /// behind the card's present, and a packet is due once its last frame
+    /// is 288 behind, so (480 - 288) frames, 4 ms at 48 kHz, and the passes
+    /// that see the frames come and send the packets (two packets' time).
+    const MOST_PUT_OFF_NS: i64 = 4 * MS + 2 * PACKET_NS;
 
     #[test]
     fn a_card_whose_output_writes_stall_within_its_wait_sends_them_late_not_silent() {
@@ -4788,8 +4867,10 @@ mod tests {
             sent.iter().all(|&(_, silent)| !silent),
             "a packet with silence"
         );
+        // Each carries the frames its stamp names, late or not.
+        assert!(p.carries_its_stamped_frames(from));
         let late = sent.iter().map(|&(late, _)| late).max().unwrap();
-        assert!((MS..=8 * MS).contains(&late), "latest {late} ns");
+        assert!((MS..=MOST_PUT_OFF_NS).contains(&late), "latest {late} ns");
         // On time again once the card has caught up.
         assert!(sent[sent.len() - 50..]
             .iter()
@@ -4804,7 +4885,9 @@ mod tests {
         assert!(shared.output_short.load(Ordering::Relaxed) > 0);
         let most = shared.output_short_most.load(Ordering::Relaxed);
         assert!(most > 0 && most <= 288, "{most}");
-        assert!(shared.sends_put_off.load(Ordering::Relaxed) > 0);
+        // One packet put off (the ones after it wait in its catch-up).
+        assert_eq!(shared.sends_put_off.load(Ordering::Relaxed), 1);
+        assert_eq!(shared.output_waits_given_up.load(Ordering::Relaxed), 0);
     }
 
     #[test]
@@ -4832,13 +4915,38 @@ mod tests {
         let from = p.cuts();
         p.writing_for(200 * MS, None);
         let sent = p.sent_from(from);
+        // The whole wait, once: near the bound, not past it.
         let late = sent.iter().map(|&(late, _)| late).max().unwrap();
-        assert!(late <= 8 * MS, "latest {late} ns");
+        assert!(
+            (3 * MS..=MOST_PUT_OFF_NS).contains(&late),
+            "latest {late} ns"
+        );
         let last = &sent[sent.len() - 100..];
         assert!(last
             .iter()
             .all(|&(late, silent)| late < PACKET_NS && silent));
         assert!(p.bench.shared.output_short_most.load(Ordering::Relaxed) <= 288);
+    }
+
+    #[test]
+    fn a_card_whose_frame_stops_while_its_writes_are_short_is_waited_for_no_longer_than_the_wait_takes(
+    ) {
+        // The card's frame stops moving with its writes short of the lag:
+        // in card frames the wait never runs out, so it is bounded in local
+        // time (288 frames at 48 kHz and a pass, 7 ms), then the sends go
+        // on, counted.
+        let mut p = writing_card(288);
+        p.writing_for(100 * MS, Some(60));
+        let now = p.clock.get();
+        let present = p.bench.engine.card.frame_at(now) as u64;
+        p.bench.engine.card.write_to(present - 250);
+        p.bench.engine.card.freeze(now);
+        let before = p.cuts();
+        p.writing_for(50 * MS, None);
+        let shared = &p.bench.shared;
+        assert_eq!(shared.output_waits_given_up.load(Ordering::Relaxed), 1);
+        // Put off for at most the 7 ms, then a packet each millisecond.
+        assert!(p.cuts() - before >= 40, "{} sent", p.cuts() - before);
     }
 
     #[test]

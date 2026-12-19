@@ -1718,6 +1718,7 @@ where
             output_short: shared.output_short.load(Ordering::Relaxed),
             output_short_most: shared.output_short_most.load(Ordering::Relaxed),
             sends_put_off: shared.sends_put_off.load(Ordering::Relaxed),
+            output_waits_given_up: shared.output_waits_given_up.load(Ordering::Relaxed),
             feeds,
             sends,
             waiting_for_card,

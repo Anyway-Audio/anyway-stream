@@ -416,10 +416,10 @@ fn engine_line(state: &anyway_card_bridge::BridgeState) -> String {
     };
     let waited = match (state.output_short, state.sends_put_off) {
         (0, 0) => String::new(),
-        (reads, sends) => format!(
-            " Waited for the card's output writes in {reads} passes (most {} frames); sends \
-             put off {sends} times.",
-            state.output_short_most
+        (reads, packets) => format!(
+            " Waited for the card's output writes in {reads} passes (most {} frames); {packets} \
+             packets put off, {} waits given up.",
+            state.output_short_most, state.output_waits_given_up
         ),
     };
     format!(
@@ -786,11 +786,12 @@ mod tests {
         state.output_short = 3;
         state.output_short_most = 210;
         state.sends_put_off = 7;
+        state.output_waits_given_up = 1;
         assert_eq!(
             engine_line(&state),
             "Card thread: fell behind the card's inputs 6 times (most 553 frames); longest gap \
              between passes 15.50 ms. Waited for the card's output writes in 3 passes (most 210 \
-             frames); sends put off 7 times."
+             frames); 7 packets put off, 1 waits given up."
         );
     }
 

@@ -83,12 +83,18 @@ under them and stay as written.
   (`WIN_OUTPUT_REACH`) the bridge waits for frames the driver has not
   written yet: a read stops at the driver's output head, and a send whose
   packet needs the rest leaves late, with the audio, instead of on time
-  with silence. A stall past 480 frames still silences a send, as before.
+  with silence, at most about 5 ms late (the wait less the stamp, 192
+  frames, and a pass). A stall past 480 frames still silences a send, as
+  before, and so does a wait that lasts longer than its frames take at
+  the card's rate (a card whose frame stops moving).
   `CardIo::output_wait` and `CardIo::output_written` (default 0 and None:
   the Mac's and PipeWire's cards are unchanged) say how far a card may be
   waited for; `BridgeState` counts the waits (`output_short`,
-  `output_short_most`, `sends_put_off`) and `anyway card` says them after
-  a run.
+  `output_short_most`, `sends_put_off` in packets,
+  `output_waits_given_up`) and `anyway card` says them after a run. The
+  README's link offsets for receivers of the Windows card (15 ms, 20 ms
+  with the late sends) are worked out from the stamp, not yet checked by a
+  receiver on PTP.
 
 ## Anyway Stream 0.1.0-beta.3 and the crates released with it (2026-12-18)
 

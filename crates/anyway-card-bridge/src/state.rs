@@ -498,9 +498,15 @@ pub struct BridgeState {
     pub output_short: u64,
     /// The most frames such a read stopped short, since the start.
     pub output_short_most: u64,
-    /// Times a send's packet was put off a pass for those frames, since the
-    /// start: it left later, with the audio.
+    /// Packets of a send put off for those frames, since the start: each
+    /// once, however many passes it waited (the packets after it in the
+    /// same wait leave late in its catch-up, not counted). It left later,
+    /// with the audio.
     pub sends_put_off: u64,
+    /// Waits for the card's output given up because the card's frame did
+    /// not move on in the time the wait takes, since the start: the read
+    /// went on with silence.
+    pub output_waits_given_up: u64,
     /// Each feed.
     pub feeds: Vec<(FeedId, FeedState)>,
     /// Each send.
@@ -559,6 +565,7 @@ impl Default for BridgeState {
             output_short: 0,
             output_short_most: 0,
             sends_put_off: 0,
+            output_waits_given_up: 0,
             feeds: Vec::new(),
             sends: Vec::new(),
             waiting_for_card: false,

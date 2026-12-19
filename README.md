@@ -1667,16 +1667,19 @@ What does not exist yet:
   from an elevated prompt. An ASIO driver is planned and not started.
 - Receivers of a stream sent from the Windows card need a link offset of
   at least 15 ms (`--link-offset-ms 15`, or the same on the receiving
-  device), for now: the card stamps each packet with the time its audio
-  was taken, its output lag plus the engine's margin (288 frames, 6 ms at
-  48 kHz) before the packet leaves. A receiver that is a sound card adds
-  its own least delay on top (the Windows card's input lead, a packet and
-  2 ms: 8 ms), so the default of 10 ms has every packet arrive too late
-  for one, and the stream is connected and silent. When the driver's
-  output writes stall (a stall of its copy thread or of the whole
-  machine), the card waits for them, out to 480 frames (10 ms) behind its
-  present frame, and the sends that need them leave up to 6 ms late, with
-  the audio: 20 ms covers those too.
+  device), for now. That figure is worked out from the card's stamp and a
+  receiver's least delay; no receiver on PTP has checked it yet. The card
+  stamps each packet with the time its audio was taken, its output lag
+  plus the engine's margin (288 frames, 6 ms at 48 kHz) before the packet
+  leaves. A receiver that is a sound card adds its own least delay on top
+  (the Windows card's input lead, a packet and 2 ms: 8 ms), so the
+  default of 10 ms has every packet arrive too late for one, and the
+  stream is connected and silent. When the driver's output writes stall
+  (a stall of its copy thread or of the whole machine), the card waits
+  for them, out to 480 frames (10 ms) behind its present frame. The sends
+  that need them leave late, with the audio, by at most the wait less the
+  stamp (192 frames, 4 ms) and a pass, about 5 ms. 20 ms covers those
+  too, worked out the same way and not yet checked either.
 - `anyway card --receive` on Windows is known to drop short runs of input
   frames on a physical network interface, with or without PTP. Each run
   comes with a stall of the card's thread longer than its input lead
