@@ -2,8 +2,8 @@
 
 Kept by the project manager session (the Linux laptop). Every session
 working on any of the three repositories reads this first and says here,
-through a pull request, what it has in flight. Last updated 2026-12-18
-(at main fb32716, the base of the release commit for 0.1.0-beta.4).
+through a pull request, what it has in flight. Last updated 2026-12-19
+(at main d672aa6, after #101 and #100).
 
 ## Who owns what
 
@@ -36,13 +36,20 @@ through a pull request, what it has in flight. Last updated 2026-12-18
 
 ## In flight
 
-What git shows at `fb32716` (main after #95 and #97, the base of the
-release commit for `0.1.0-beta.4`). There are no open pull requests other
-than the release's own (#99). The repository was recreated; its pull
+What git shows at `d672aa6` (main after #101 and #100, which follow
+`v0.1.0-beta.4` at `270d641`). The one open pull request is #93, the
+Windows card stage 2 and the claim/close fix (a draft), blocked on finding
+the cause of a receive stall. The repository was recreated; its pull
 requests are numbered from #1 again, and the numbers #38 to #46 in older
 notes are those of the repository before.
 
-Merged since `v0.1.0-beta.3` (#89): #90 `codeql-triage`, #91 `drop-legacy`,
+Merged since `v0.1.0-beta.4` (published from `270d641`), on main and not
+yet released: #101, SMPTE ST 2110-30 (levels A to CX, descriptions and
+the ST 2059-2 follower profile), and #100, PTP 2.1 sent everywhere by
+default (2.0 on request). The 2.1 default still needs its soak before it
+ships in a beta.
+
+Merged between `v0.1.0-beta.3` (#89) and `v0.1.0-beta.4`: #90 `codeql-triage`, #91 `drop-legacy`,
 #92 `rename-check-names`, #94 `housekeeping`, #97 `null-sink-pace` and #95
 `clock-quality`. Before that, since `v0.1.0-beta.1`: #53 to #62, #69 to #72,
 the Beta 2 batch, and #73 to #89 (the batches of 2026-12-17, the licence
@@ -71,7 +78,8 @@ names, under AGPL-3.0-or-later: `anyway-stream`, `anyway-stream-audio`,
 `anyway-card-bridge`, `anyway-cli` and `anyway-stream-proto` at 0.1.0-beta.3,
 `anyway-dns` 0.1.0-beta.2, `anyway-card-layout` 0.1.0-alpha.5 and
 `anyway-card` 0.1.0-alpha.6; tag `v0.1.0-beta.3` is on origin.
-`0.1.0-beta.4` is prepared in #99 and not yet published: `anyway-stream`,
+`0.1.0-beta.4` was published on 2026-12-19 from `270d641`, with tag `v0.1.0-beta.4` and
+binaries on its release page: `anyway-stream`,
 `anyway-stream-audio`, `anyway-card-bridge`, `anyway-cli` and
 `anyway-stream-proto` move to 0.1.0-beta.4; `anyway-dns` stays 0.1.0-beta.2
 and the Mac card crates stay as they are. Its changes: the best clock leads
@@ -79,8 +87,7 @@ and the Mac card crates stay as they are. Its changes: the best clock leads
 measured steadiness), a sound device with no clock of its own is held to its
 rate, and `a=crypto` keys are left out of `Debug` output. `anyway doctor`
 (#102, `anyway-cli` only) was merged after #99 and ships in 0.1.0-beta.4,
-which is published from `main` by `publish.yml`. The release,
-its tag and the hardware checks of RELEASING.md are still to do.
+which was published from `main` by `publish.yml`.
 
 ## The sound cards' own track
 
@@ -533,7 +540,7 @@ new crate, `crates/anyway-dns`, with its own version line
   - `RavennaBrowser::start` now runs on it (with `anyway_dns`'s
     browser for `_rtsp._tcp` / `_ravenna_session`); its API, and the DNS
     server path, are unchanged; its existing tests pass unmodified. Its
-    behaviour differences are listed in the README's changes.
+    behaviour differences are listed in the CHANGELOG's long form (once the README's changes).
   - Loopback multicast on Linux (the study's TO VERIFY): `lo` here has
     flags 0x9 (UP, LOOPBACK; no MULTICAST), and still joining a group on
     it, sending with `IP_MULTICAST_IF` 127.0.0.1 and a multicast time to
@@ -830,7 +837,7 @@ research behind the route is not in the repository.
   follower then gets no Delay_Resp for it. Multicast requests reach both.
   Known; no fix planned yet (a single PTP service per host would).
 - PTP serving and `net::link_kind`: serving needs a link read as `Wired`,
-  which now takes evidence (see the README's behaviour change). On Linux
+  which now takes evidence (see the behaviour change in the CHANGELOG's long form). On Linux
   that is a heuristic for USB tethers (`rndis_host` and `ipheth` are
   `Unknown`; a tether on `cdc_ether` reads `Wired`). On macOS `Wired`
   takes the Ethernet media type, an `en` name, a listed hardware port of
