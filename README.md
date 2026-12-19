@@ -1653,7 +1653,7 @@ What does not exist yet:
 
 - The command has run on a real network on Windows only on the
   maintainer's bench, as the host of the Windows card (`anyway card`,
-  from the `windows-card-host` branch), sending and receiving, and with
+  not in a published release yet), sending and receiving, and with
   the input-gap issue below on a physical network interface. Nothing else
   of the command has been run on a real network there. On
   loopback, Windows may refuse a send to a multicast group that no

@@ -149,8 +149,9 @@ Use this for the sound cards, and for anything newer than the last release:
 The program is `target/release/anyway` (`target\release\anyway.exe` on
 Windows). Note the commit for your report: `git rev-parse --short HEAD`.
 
-Until it is merged into `main`, the Windows card and the command's Windows
-support for it are on the branch `windows-card-host`:
+If your checkout has no `windows-driver/` folder, check out the branch
+`windows-card-host`, which holds the Windows card and the command's
+Windows support for it:
 
     git checkout windows-card-host
 
@@ -255,9 +256,12 @@ card's own notes: [macos-driver/docs/sound-card.md](../../macos-driver/docs/soun
 
 **Run the card's shared-input test from Terminal.app at the Mac's own
 console, not over ssh.** That is any test where a program records from the
-card's inputs. macOS privacy controls give programs started over ssh silent
-microphone input, so over ssh the recording is silent and the test looks
-failed when the card is not.
+card's inputs. Recording from a sound card's inputs needs macOS's
+Microphone privacy permission (System Settings > Privacy & Security >
+Microphone), which is given to the app you run the test from, such as
+Terminal. A program started over ssh gets silence from the inputs instead;
+we saw this on our own bench. Over ssh the recording is silent, and the
+test looks failed when the card is not.
 
 ### Uninstall
 
@@ -301,8 +305,8 @@ the system. From [docs/linux-sound-card.md](../linux-sound-card.md):
 
        target/release/anyway send --card --interface ADDRESS
 
-   "Anyway Card" appears as an output in every program. `--card "Studio"`
-   names it.
+   A card named "Anyway" appears as an output in every program.
+   `--card "Studio"` names it.
 5. A card programs record a stream from:
 
        target/release/anyway receive "NAME" --card --interface ADDRESS
@@ -317,7 +321,8 @@ at once is not yet checked on a clean machine.
 A kernel-mode ACX driver that shows Windows a sound card, "Anyway Card":
 one output and one input, 48 kHz. `anyway card`, run from an elevated
 prompt, owns it and puts streams on it. The code and scripts are in
-`windows-driver/` on the branch `windows-card-host`. Every step below is
+`windows-driver/` (if your checkout has no `windows-driver/` folder,
+check out the branch `windows-card-host`). Every step below is
 from [windows-driver/README.md](../../windows-driver/README.md) or from
 Microsoft's own pages, cited in each step.
 
@@ -326,6 +331,24 @@ test signing turned on, which weakens the machine's protection against
 unsigned kernel code. **Use a spare machine, or a Hyper-V virtual machine
 (Generation 2) with Secure Boot off.** The maintainer's tests ran in such a
 VM. Microsoft signing is planned; until then this is the only way.
+Hyper-V needs Windows 10 or 11 Pro or Enterprise: it cannot be installed on
+Windows 10 Home or Windows 11 Home
+([Install Hyper-V](https://learn.microsoft.com/en-us/windows-server/virtualization/hyper-v/get-started/install-hyper-v)).
+
+**The risks, plainly:**
+
+- The card is a kernel driver, and it is beta. A fault in a kernel driver
+  can stop the whole machine with a blue screen, and anything not saved is
+  lost. Save your work, and close other programs, before you install or
+  use it.
+- To install it you trust your own test certificate in the machine's
+  Trusted Root and Trusted Publishers stores. While test signing is on,
+  anything signed with that certificate's key can load as a driver on that
+  machine. Keep the key on the build machine only, share it with no one,
+  and remove the certificate from both machines when you are done ("Undo
+  the security changes", step 4).
+- While Test Mode is on, some games' anti-cheat software may refuse to run
+  (reported by users; not from Microsoft's documentation).
 
 There is no download: you build and sign the driver yourself. That needs
 the Enterprise WDK (EWDK) ISO from Microsoft, whose licence you accept.
@@ -334,6 +357,35 @@ the Enterprise WDK (EWDK) ISO from Microsoft, whose licence you accept.
 
 From Microsoft's
 [Loading Test Signed Code](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/the-testsigning-boot-configuration-option):
+
+On a physical machine, **first read about BitLocker**. Microsoft lists
+"Changes to the boot manager" and firmware changes among the events that
+make a BitLocker-protected machine ask for its recovery key at the next
+start
+([BitLocker recovery overview](https://learn.microsoft.com/en-us/windows/security/operating-system-security/data-protection/bitlocker/recovery-overview)).
+Before you change any boot setting or Secure Boot:
+
+1. Check whether BitLocker is on, and save your recovery key somewhere
+   that is not this machine (printed, on another device, or in your
+   Microsoft account). In an elevated Command Prompt
+   ([BitLocker operations guide](https://learn.microsoft.com/en-us/windows/security/operating-system-security/data-protection/bitlocker/operations-guide)):
+
+       manage-bde -status
+       manage-bde -protectors -get C:
+
+   The "Numerical Password" listed is the recovery password. Microsoft
+   also says planned changes can be made without a recovery prompt by
+   suspending BitLocker first (same page, "Suspend and resume"); it
+   resumes by itself at the next restart.
+2. Back up the boot store, so the boot settings can be put back exactly
+   ([BCDEdit Command-Line Options](https://learn.microsoft.com/en-us/windows-hardware/manufacture/desktop/bcdedit-command-line-options)):
+
+       bcdedit /export C:\bcd-backup
+
+   `bcdedit /import C:\bcd-backup` restores it; it deletes the entries in
+   the store first.
+
+Then:
 
 1. **Secure Boot must be off.** If `bcdedit` says "The value is protected by
    Secure Boot policy and cannot be modified or deleted", restart into the
@@ -352,8 +404,11 @@ From Microsoft's
    desktop. That is expected.
 
 **Memory integrity** (Windows Security > Device security > Core isolation
-details > Memory integrity) can stay on: the driver was built for it and
-ran with it on in the maintainer's VM. With memory integrity on, a driver
+details > Memory integrity) can stay on in a Hyper-V VM: the driver was
+built for it and ran with it on in the maintainer's VM. That was checked in
+a VM only. On a physical machine with Secure Boot off, whether memory
+integrity runs at all is not checked (the driver README marks it
+unverified). With memory integrity on, a driver
 must be test-signed; an unsigned one is not supported (Microsoft, same
 page). Microsoft says some drivers are incompatible with memory integrity
 and may be blocked
@@ -452,7 +507,9 @@ original name is `AnywayCard.inf` and use its `oem<NN>.inf` name.
 
 ### Undo the security changes
 
-Do these on the test machine once you are done with the card:
+Do these on the test machine once you are done with the card. On a
+physical machine, have the BitLocker recovery key at hand again first:
+these are boot and firmware changes too.
 
 1. Turn test signing off, then restart; the "Test Mode" watermark goes
    ([Loading Test Signed Code](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/the-testsigning-boot-configuration-option)):
@@ -466,11 +523,28 @@ Do these on the test machine once you are done with the card:
 
 3. If you turned memory integrity off, turn it back on in Windows Security >
    Device security > Core isolation details > Memory integrity, and restart.
-4. Remove the test certificate from the machine's Root and TrustedPublisher
-   stores, for example in `certlm.msc` under "Trusted Root Certification
-   Authorities" and "Trusted Publishers", the certificate issued to "Anyway
-   Test" (not yet checked on a clean machine). On the build machine, remove
-   it from the machine's Personal store the same way.
+4. Remove the test certificate. On the test machine (elevated PowerShell),
+   from both stores it was imported into:
+
+       Get-ChildItem Cert:\LocalMachine\Root, Cert:\LocalMachine\TrustedPublisher |
+           Where-Object Subject -eq 'CN=Anyway Test' | Remove-Item
+
+   On the build machine, the certificate and its private key (elevated
+   PowerShell; `-DeleteKey` deletes the key with it):
+
+       Get-ChildItem Cert:\LocalMachine\My |
+           Where-Object Subject -eq 'CN=Anyway Test' | Remove-Item -DeleteKey
+
+   Then check that nothing is left:
+
+       Get-ChildItem Cert:\LocalMachine\Root, Cert:\LocalMachine\TrustedPublisher, Cert:\LocalMachine\My |
+           Where-Object Subject -eq 'CN=Anyway Test'
+
+   (`Remove-Item` and `-DeleteKey` on the `Cert:` drive:
+   [about_Certificate_Provider](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.security/about/about_certificate_provider).
+   Not yet checked on a clean machine.) Delete `AnywayTest.cer` too.
+5. If you exported the boot store, keep the file until the machine starts
+   normally, then delete it.
 
 ## 6. How to report
 
