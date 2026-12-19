@@ -816,3 +816,168 @@ fn an_st_2059_2_follower_locks_in_domain_127_and_loses_the_master_after_3_to_4_a
     );
     assert!(!follower.status().serving());
 }
+
+/// SMPTE ST 2110-30 clause 7, Tables 2 and 3, PTP-timed: under the ST
+/// 2059-2 follower profile in domain 127 (the configuration a claim names),
+/// a sender and a receiver in this process both follow this program's own
+/// clock served by the child, and at each level's corners (its rate and
+/// packet time, at the fewest and most channels of its row) the stream is
+/// timed by PTP at the receiver, received bit for bit, and its newest
+/// timestamp is the PTP time of now to within 20 ms. One second each.
+#[test]
+#[ignore = "two processes serving PTP on loopback; set ANYWAY_STREAM_PTP_TESTS=1 and pass --ignored"]
+fn every_level_is_sent_and_received_exact_when_timed_by_st_2059_2_ptp() {
+    use anyway_stream::clock::MediaClock;
+    use anyway_stream::proto::pcm::Encoding;
+    use anyway_stream::proto::sdp::{RefClock, Sdp};
+    use anyway_stream::receive_session::{ReceiveOptions, ReceiveSession, Timing};
+    use anyway_stream::send_session::{self, PacketSource, SendConfig, SendSession};
+    if !enabled() {
+        return;
+    }
+    let base = 41990;
+    let server = Server::spawn_in(SERVER, base, 180, 127);
+    server.wait_serving(15);
+    let mut config = PtpConfig::follow(PtpProfile::St2059_2.default_domain());
+    config.profile = PtpProfile::St2059_2;
+    let follower = Arc::new(start(base, config, FOLLOWER));
+    wait_locked(&follower, 10).expect("locked within 10 s");
+
+    /// Each channel a ramp of its own, so every sample is told apart.
+    struct Ramp {
+        channels: usize,
+    }
+    impl PacketSource for Ramp {
+        fn fill(
+            &mut self,
+            frame: i64,
+            _: &ClockModel,
+            _: &MediaClock,
+            samples: &mut [f32],
+        ) -> i64 {
+            for (i, frame_samples) in samples.chunks_exact_mut(self.channels).enumerate() {
+                for (c, sample) in frame_samples.iter_mut().enumerate() {
+                    *sample = ramp(frame + i as i64, c);
+                }
+            }
+            frame
+        }
+    }
+    /// The sample of channel `c` at media frame `n`, exact in L24.
+    fn ramp(n: i64, c: usize) -> f32 {
+        let value = (n + c as i64 * 100_003).rem_euclid(1 << 22) - (1 << 21);
+        value as f32 / 8_388_608.0
+    }
+
+    // (level, rate, packet time, channel counts)
+    let corners: [(&str, u32, u32, [u16; 2]); 6] = [
+        ("A", 48_000, 1000, [1, 8]),
+        ("AX", 96_000, 1000, [1, 4]),
+        ("B", 48_000, 125, [1, 8]),
+        ("BX", 96_000, 125, [1, 8]),
+        ("C", 48_000, 125, [9, 64]),
+        ("CX", 96_000, 125, [9, 32]),
+    ];
+    let mut group = 0u8;
+    for (level, rate, packet_us, counts) in corners {
+        for channels in counts {
+            let at = format!("level {level}, {rate} Hz, {packet_us} µs, {channels} ch");
+            let frames = send_session::frames_for_packet_time(rate, packet_us).unwrap();
+            let mut send = SendConfig::new(format!("level {level}"), channels);
+            send.destination = Some(Ipv4Addr::new(239, 69, 231, group));
+            group += 1;
+            send.domain = 127;
+            send.sample_rate = rate;
+            send.frames_per_packet = frames;
+            let model = follower.clock().expect("locked");
+            let mut sender =
+                SendSession::open(Ipv4Addr::LOCALHOST, send, Some(follower.clone()), model)
+                    .unwrap_or_else(|e| panic!("{at}: {e}"));
+            let described = Sdp::parse(sender.description())
+                .expect("the SDP parses")
+                .streams()
+                .remove(0);
+            assert!(
+                matches!(
+                    described.ref_clock,
+                    RefClock::Ptp {
+                        grandmaster: ClockIdentity([SERVER; 8]),
+                        domain: 127
+                    }
+                ),
+                "{at}: {:?}",
+                described.ref_clock
+            );
+            let receiver = ReceiveSession::start(
+                Ipv4Addr::LOCALHOST,
+                &described,
+                Some(follower.clone()),
+                ReceiveOptions::default(),
+            )
+            .unwrap_or_else(|e| panic!("{at}: {e}"));
+            assert_eq!(receiver.timing(), &Timing::Ptp, "{at}");
+            let mut source = Ramp {
+                channels: channels as usize,
+            };
+            let until = local_now_ns() + SECOND;
+            while local_now_ns() < until {
+                let sent = sender.send_next(&mut source);
+                assert!(!sent.failed, "{at}: {sent:?}");
+            }
+            // The PTP time sending ended at, and its media frame.
+            let ended = follower.clock().unwrap().ptp_ns(local_now_ns());
+            let sent = sender.sent();
+            let began = mono_ns();
+            while receiver.counts().packets < sent && mono_ns() - began < 5 * SECOND {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let counts = receiver.counts();
+            assert!(counts.packets * 100 >= sent * 99, "{at}: {counts:?}, {sent} sent");
+            assert_eq!(
+                (counts.rejected, counts.timestamp_jumps, counts.sequence_restarts),
+                (0, 0, 0),
+                "{at}: {counts:?}"
+            );
+            // The newest audio is now's, on the PTP clock both follow.
+            let media = MediaClock {
+                sample_rate: rate,
+                offset: 0,
+            };
+            let mut reader = receiver.reader();
+            let head = reader.head().expect("audio arrived");
+            let now = media.timestamp_at(ended);
+            let behind = now.wrapping_sub(head) as i32;
+            assert!(
+                (-(frames as i32)..rate as i32 / 50).contains(&behind),
+                "{at}: the newest timestamp is {behind} frames behind PTP time when sending ended"
+            );
+            // The last 100 ms bit for bit (a lost packet's frames silent).
+            let window = rate as usize / 10;
+            let c = channels as usize;
+            let mut audio = vec![0f32; window * c];
+            let first = head.wrapping_sub(window as u32);
+            reader.read(first, &mut audio);
+            // Media frame of `first`: the timestamp is the frame mod 2^32.
+            let frame0 = media.frame(ended) - i64::from(now.wrapping_sub(first));
+            let mut silent = 0u64;
+            for (i, samples) in audio.chunks_exact(c).enumerate() {
+                let want: Vec<f32> = (0..c).map(|k| ramp(frame0 + i as i64, k)).collect();
+                if samples == want.as_slice() {
+                    continue;
+                }
+                assert!(samples.iter().all(|s| *s == 0.0), "{at}: frame {i}");
+                silent += 1;
+            }
+            assert!(
+                silent <= counts.lost * u64::from(frames),
+                "{at}: {silent} frames silent, {} lost",
+                counts.lost
+            );
+            println!(
+                "measured: {at}: {sent} packets sent, {} received, {} lost, newest {behind} \
+                 frames behind PTP time when sending ended",
+                counts.packets, counts.lost
+            );
+        }
+    }
+}

@@ -19,8 +19,9 @@ use crate::proto::pcm::Encoding;
 use crate::proto::ptp::ClockIdentity;
 use crate::proto::rtp::HEADER_LEN as RTP_HEADER_LEN;
 use crate::proto::sap;
+use crate::proto::fmtp::FormatParameters;
 use crate::proto::sdp::{DupError, Duplicates, RefClock, StreamInfo};
-use crate::ptp_service::{PtpService, StatusSnapshot};
+use crate::ptp_service::{GrandmasterQuality, PtpService, StatusSnapshot};
 use crate::ring::Snapshot;
 use crate::sender::Packetizer;
 use crate::sleep::{self, SleepCursor};
@@ -394,6 +395,22 @@ pub struct SendConfig {
     /// receiver set up by hand for L24 from playing another format whose
     /// packets are the same length.
     pub payload_type: Option<u8>,
+    /// The `a=fmtp` parameters of the description: a channel order (SMPTE
+    /// ST 2110-30 clause 6.2.2), and the timestamp mode and transmission
+    /// delay (ST 2110-10 clause 8.7). None unless changed: no `a=fmtp`
+    /// line is written, as before. A channel order must declare as many
+    /// channels as the stream has ([`SendError::ChannelOrder`]).
+    pub format_parameters: FormatParameters,
+    /// Always name the grandmaster in the description, even when its
+    /// time is traceable. `false` unless changed: a stream timed by a
+    /// grandmaster whose Announce says its time is traceable (ST 2110-10
+    /// clause 8.2: PTP timescale, timeTraceable, clockAccuracy 250 ns or
+    /// better; [`GrandmasterQuality::signals_traceable`]) is described
+    /// `a=ts-refclk:ptp=IEEE1588-2008:traceable`, as clause 8.2 requires,
+    /// and otherwise by its grandmaster and domain. `true` keeps the
+    /// grandmaster form whatever the grandmaster says, for receivers that
+    /// need one named.
+    pub name_grandmaster: bool,
 }
 
 /// The second leg of a stream sent twice, as SMPTE ST 2022-7 (clause 6)
@@ -457,6 +474,8 @@ impl SendConfig {
             frames_per_packet: FRAMES_PER_PACKET,
             secondary: None,
             payload_type: None,
+            format_parameters: FormatParameters::default(),
+            name_grandmaster: false,
         }
     }
 }
@@ -510,6 +529,15 @@ pub enum SendError {
     /// A payload type ([`SendConfig::payload_type`]) outside 96 to 127,
     /// the range for dynamic payload types (RFC 3551 6).
     PayloadType(u8),
+    /// A channel order ([`SendConfig::format_parameters`]) that does not
+    /// declare the stream's channels, one for one (SMPTE ST 2110-30
+    /// clause 6.2.2): the channels it declares, and the stream's.
+    ChannelOrder {
+        /// The channels the order declares.
+        declared: u32,
+        /// The stream's channels.
+        channels: u16,
+    },
 }
 
 impl fmt::Display for SendError {
@@ -559,6 +587,12 @@ impl fmt::Display for SendError {
                 f,
                 "payload type {pt} is out of range: it must be 96 to 127 (dynamic, RFC 3551 \
                  section 6)"
+            ),
+            SendError::ChannelOrder { declared, channels } => write!(
+                f,
+                "the channel order declares {declared} channels and the stream has {channels}: \
+                 declare each channel once, as an Undefined group (Unn) where it is in none \
+                 (SMPTE ST 2110-30 clause 6.2.2)"
             ),
         }
     }
@@ -699,8 +733,9 @@ pub struct Sent {
     /// that holds also adds one to [SendSession::held], which tells holds
     /// apart from resyncs.
     pub resynced: bool,
-    /// The clock service follows another grandmaster now; the stream's
-    /// description names it and has been announced again.
+    /// The clock service follows another grandmaster now, or its time
+    /// became or ceased to be traceable (ST 2110-10 clause 8.2): the
+    /// stream's description says so, and has been announced again.
     pub grandmaster_changed: bool,
     /// The packet could not be handed to the network, and was not counted
     /// in [SendSession::sent].
@@ -840,9 +875,14 @@ struct Announcement {
     hash: u16,
     /// How many new descriptions did not fit, and were not announced.
     overflows: u64,
-    /// The grandmaster whose description did not fit, so that it is not
-    /// tried (and counted, and a version taken) again on every packet.
-    refused: Option<ClockIdentity>,
+    /// The clock whose description did not fit, so that it is not tried
+    /// (and counted, and a version taken) again on every packet.
+    refused: Option<RefClock>,
+    /// The PTP domain a grandmaster is named in, kept while the stream is
+    /// described as traceable (which names none).
+    domain: u8,
+    /// The `a=fmtp` parameters, written into every description.
+    parameters: FormatParameters,
 }
 
 /// Takes the time to live off each `c=` line of the description in
@@ -880,6 +920,19 @@ fn drop_unicast_ttl(sdp: &mut [u8], mut len: usize) -> usize {
     len
 }
 
+/// Whether a stream is timed by PTP: named by its grandmaster, or as
+/// traceable time.
+fn is_ptp(clock: &RefClock) -> bool {
+    matches!(clock, RefClock::Ptp { .. } | RefClock::PtpTraceable)
+}
+
+/// Whether a stream timed by a grandmaster of `quality` is to be described
+/// as traceable: [`GrandmasterQuality::signals_traceable`], unless the
+/// grandmaster is always to be named.
+fn describe_traceable(quality: Option<GrandmasterQuality>, name_grandmaster: bool) -> bool {
+    !name_grandmaster && quality.is_some_and(|q| q.signals_traceable())
+}
+
 /// `stream` as the largest description it can come to have: the longest
 /// version number, and a PTP grandmaster in place of any other named
 /// clock's text.
@@ -897,43 +950,67 @@ impl Announcement {
     /// An announcement with room for the largest description the stream
     /// can come to have: the longest version number, and a PTP
     /// grandmaster in place of any other named clock's text.
+    #[cfg(test)]
     fn new(interface: Ipv4Addr, stream: StreamInfo) -> Announcement {
-        let mut biggest = stream.clone();
-        largest(&mut biggest);
-        let mut length = Length(0);
-        let _ = biggest.write_sdp(&mut length);
-        Announcement::with_capacity(interface, stream, length.0)
-            .expect("the description fits the largest it can come to be")
+        Announcement::described(interface, stream, None, FormatParameters::default())
     }
 
     /// As [`Announcement::new`], for a stream sent on the legs given,
     /// described together; `stream` is the first leg's.
+    #[cfg(test)]
     fn duplicated(interface: Ipv4Addr, stream: StreamInfo, legs: Duplicates) -> Announcement {
-        let (mids, mut streams) = legs.clone().into_parts();
-        streams.iter_mut().for_each(largest);
-        let biggest = Duplicates::new(mids, streams).expect("the same legs, larger");
+        Announcement::described(interface, stream, Some(legs), FormatParameters::default())
+    }
+
+    /// As [`Announcement::new`], for a stream sent on the legs given
+    /// (`stream` the first leg's, described together) or once, with the
+    /// `a=fmtp` parameters given.
+    fn described(
+        interface: Ipv4Addr,
+        stream: StreamInfo,
+        legs: Option<Duplicates>,
+        parameters: FormatParameters,
+    ) -> Announcement {
         let mut length = Length(0);
-        let _ = biggest.write_sdp(&mut length);
-        Announcement::make(interface, stream, Some(legs), length.0)
+        match &legs {
+            Some(legs) => {
+                let (mids, mut streams) = legs.clone().into_parts();
+                streams.iter_mut().for_each(largest);
+                let biggest = Duplicates::new(mids, streams).expect("the same legs, larger");
+                let _ = biggest.write_sdp_with(&mut length, &parameters);
+            }
+            None => {
+                let mut biggest = stream.clone();
+                largest(&mut biggest);
+                let _ = biggest.write_sdp_with(&mut length, &parameters);
+            }
+        }
+        Announcement::make(interface, stream, legs, parameters, length.0)
             .expect("the description fits the largest it can come to be")
     }
 
     /// `None` if the description does not fit `capacity` bytes.
+    #[cfg(test)]
     fn with_capacity(
         interface: Ipv4Addr,
         stream: StreamInfo,
         capacity: usize,
     ) -> Option<Announcement> {
-        Announcement::make(interface, stream, None, capacity)
+        Announcement::make(interface, stream, None, FormatParameters::default(), capacity)
     }
 
     fn make(
         interface: Ipv4Addr,
         stream: StreamInfo,
         legs: Option<Duplicates>,
+        parameters: FormatParameters,
         capacity: usize,
     ) -> Option<Announcement> {
         let size = sap::HEADER_LEN + capacity;
+        let domain = match stream.ref_clock {
+            RefClock::Ptp { domain, .. } => domain,
+            _ => 0,
+        };
         let mut announcement = Announcement {
             interface,
             stream,
@@ -944,6 +1021,8 @@ impl Announcement {
             hash: 0,
             overflows: 0,
             refused: None,
+            domain,
+            parameters,
         };
         announcement.render().then_some(announcement)
     }
@@ -956,8 +1035,8 @@ impl Announcement {
             len: 0,
         };
         let written = match &self.legs {
-            Some(legs) => legs.write_sdp(&mut writer),
-            None => self.stream.write_sdp(&mut writer),
+            Some(legs) => legs.write_sdp_with(&mut writer, &self.parameters),
+            None => self.stream.write_sdp_with(&mut writer, &self.parameters),
         };
         if written.is_err() {
             return false;
@@ -971,9 +1050,10 @@ impl Announcement {
         true
     }
 
-    /// Gives every leg the stream's session version and grandmaster. No
-    /// allocation: the legs are taken apart and put back together, and
-    /// nothing they are checked for changes.
+    /// Gives every leg the stream's session version and PTP clock (its
+    /// grandmaster, or traceable time). No allocation: the legs are taken
+    /// apart and put back together, and nothing they are checked for
+    /// changes.
     fn copy_to_legs(&mut self) {
         let Some(legs) = self.legs.take() else {
             return;
@@ -981,14 +1061,9 @@ impl Announcement {
         let (mids, mut streams) = legs.into_parts();
         for leg in &mut streams {
             leg.session_version = self.stream.session_version;
-            if let (
-                RefClock::Ptp { grandmaster, .. },
-                RefClock::Ptp {
-                    grandmaster: now, ..
-                },
-            ) = (&mut leg.ref_clock, &self.stream.ref_clock)
-            {
-                *grandmaster = *now;
+            if is_ptp(&leg.ref_clock) && is_ptp(&self.stream.ref_clock) {
+                // A `Ptp` or `PtpTraceable`: no allocation to clone.
+                leg.ref_clock = self.stream.ref_clock.clone();
             }
         }
         self.legs = Duplicates::new(mids, streams).ok();
@@ -998,33 +1073,67 @@ impl Announcement {
     /// Records that the stream's clock now comes from `grandmaster`, as a
     /// new version of the description. False if that changed nothing, or
     /// the new description did not fit (the old one is kept, and counted).
+    #[cfg(test)]
     fn follow_grandmaster(&mut self, grandmaster: ClockIdentity, record: &AtomicU64) -> bool {
-        let RefClock::Ptp {
-            grandmaster: named, ..
-        } = &mut self.stream.ref_clock
-        else {
-            return false;
-        };
-        if *named == grandmaster || self.refused == Some(grandmaster) {
+        self.follow_clock(grandmaster, false, record)
+    }
+
+    /// Records the stream's PTP clock as the service now has it: named by
+    /// `grandmaster` (in the stream's domain), or, when `traceable`,
+    /// described as traceable time (SMPTE ST 2110-10 clause 8.2), which
+    /// names no grandmaster. A change is a new version of the
+    /// description. False if that changed nothing, the stream is not
+    /// timed by PTP, or the new description did not fit (the old one is
+    /// kept, and counted). No allocation.
+    fn follow_clock(
+        &mut self,
+        grandmaster: ClockIdentity,
+        traceable: bool,
+        record: &AtomicU64,
+    ) -> bool {
+        if !is_ptp(&self.stream.ref_clock) {
             return false;
         }
-        let (before, version) = (*named, self.stream.session_version);
-        *named = grandmaster;
+        let wanted = if traceable {
+            RefClock::PtpTraceable
+        } else {
+            RefClock::Ptp {
+                grandmaster,
+                domain: self.domain,
+            }
+        };
+        if self.stream.ref_clock == wanted || self.refused.as_ref() == Some(&wanted) {
+            return false;
+        }
+        let version = self.stream.session_version;
+        let before = std::mem::replace(&mut self.stream.ref_clock, wanted.clone());
         self.stream.session_version = raise(record, version);
         self.copy_to_legs();
         if self.render() {
             self.refused = None;
             return true;
         }
-        self.refused = Some(grandmaster);
+        self.refused = Some(wanted);
         // Back to what is announced (the version taken is left unused).
-        if let RefClock::Ptp { grandmaster, .. } = &mut self.stream.ref_clock {
-            *grandmaster = before;
-        }
+        self.stream.ref_clock = before;
         self.stream.session_version = version;
         self.copy_to_legs();
         self.overflows += 1;
         false
+    }
+
+    /// Describes the stream as traceable from the start, before it is
+    /// first announced: the same version, as nothing was announced yet.
+    /// A traceable description is shorter than any naming a grandmaster,
+    /// so it fits.
+    fn traceable_from_the_start(&mut self) {
+        if !is_ptp(&self.stream.ref_clock) {
+            return;
+        }
+        self.stream.ref_clock = RefClock::PtpTraceable;
+        self.copy_to_legs();
+        let fitted = self.render();
+        debug_assert!(fitted, "a traceable description fits");
     }
 
     fn packet(&self) -> &[u8] {
@@ -1365,6 +1474,12 @@ pub struct SendSession {
     packetizer: Packetizer,
     media: MediaClock,
     ptp: Option<Arc<PtpService>>,
+    /// [`SendConfig::name_grandmaster`].
+    name_grandmaster: bool,
+    /// Whether the grandmaster followed was last read as traceable
+    /// ([`describe_traceable`]): kept for a packet whose read of it found
+    /// it being written.
+    traceable: bool,
     model: ClockModel,
     /// The first frame of the next packet, once the first has been timed.
     frame: Option<i64>,
@@ -1550,6 +1665,14 @@ impl SendSession {
         if !(96..=127).contains(&payload_type) {
             return Err(SendError::PayloadType(payload_type));
         }
+        if let Some(order) = &config.format_parameters.channel_order {
+            if order.channels() != u32::from(config.channels) {
+                return Err(SendError::ChannelOrder {
+                    declared: order.channels(),
+                    channels: config.channels,
+                });
+            }
+        }
         // The same session every run, so that a receiver takes a restart as
         // a new version of the stream it knows and not as another stream.
         // The version is the time, so each run's is higher than the last.
@@ -1664,10 +1787,13 @@ impl SendSession {
             .as_ref()
             .map_or_else(sleep::monitor, |ptp| ptp.sleep_monitor())
             .cursor();
-        let announcement = match legs {
-            Some(legs) => Announcement::duplicated(interface, stream, legs),
-            None => Announcement::new(interface, stream),
-        };
+        let mut announcement =
+            Announcement::described(interface, stream, legs, config.format_parameters);
+        let quality = ptp.as_ref().and_then(|ptp| ptp.try_grandmaster_quality().flatten());
+        let traceable = describe_traceable(quality, config.name_grandmaster);
+        if traceable {
+            announcement.traceable_from_the_start();
+        }
         Ok(SendSession {
             announcement,
             announced_version,
@@ -1680,6 +1806,8 @@ impl SendSession {
                 offset: 0,
             },
             ptp,
+            name_grandmaster: config.name_grandmaster,
+            traceable,
             model,
             frame: None,
             next_sap: 0,
@@ -1713,6 +1841,13 @@ impl SendSession {
     /// The stream as it is announced now.
     pub fn stream(&self) -> &StreamInfo {
         &self.announcement.stream
+    }
+
+    /// The `a=fmtp` parameters of its description
+    /// ([`SendConfig::format_parameters`]), which [`SendSession::stream`]
+    /// does not hold: [`SendSession::description`] has them.
+    pub fn format_parameters(&self) -> &FormatParameters {
+        &self.announcement.parameters
     }
 
     /// How many times a changed description did not fit the room made for
@@ -2282,17 +2417,23 @@ impl SendSession {
 
         let now = local_now_ns();
         let mut grandmaster_changed = false;
-        // The description names the grandmaster, so a new one means a new
-        // version of the session, announced straight away. Looked at on
-        // every packet: a few atomic loads.
+        // The description names the grandmaster, or says its time is
+        // traceable (ST 2110-10 clause 8.2), so a new one, or a change of
+        // what its Announce says, means a new version of the session,
+        // announced straight away. Looked at on every packet: a few atomic
+        // loads.
         let grandmaster = self
             .ptp
             .as_ref()
             .and_then(|ptp| ptp.try_status_snapshot())
             .and_then(|status| status.grandmaster);
+        if let Some(quality) = self.ptp.as_ref().and_then(|ptp| ptp.try_grandmaster_quality()) {
+            self.traceable = describe_traceable(quality, self.name_grandmaster);
+        }
+        let traceable = self.traceable;
         if grandmaster.is_some_and(|g| {
             self.announcement
-                .follow_grandmaster(g, &self.announced_version)
+                .follow_clock(g, traceable, &self.announced_version)
         }) {
             self.announced_version
                 .fetch_max(self.announcement.stream.session_version, Ordering::Relaxed);
@@ -2998,6 +3139,153 @@ pub(crate) mod tests {
         assert_eq!(announcement.hash, sap::id_hash(&sdp));
     }
 
+    /// ST 2110-10 clause 8.2: a grandmaster whose time is traceable is
+    /// described as traceable time, which names none; when it no longer
+    /// is, the grandmaster and the domain are named again. Each change is
+    /// a new version; a new grandmaster while traceable changes nothing.
+    #[test]
+    fn traceable_time_is_described_as_such_and_named_again_when_it_ends() {
+        let mut stream = ptp_stream(1, 41);
+        stream.ref_clock = RefClock::Ptp {
+            grandmaster: ClockIdentity([1; 8]),
+            domain: 127,
+        };
+        let mut announcement = Announcement::new(stream.origin, stream);
+        let record = AtomicU64::new(0);
+        // Not traceable, the same grandmaster: nothing.
+        assert!(!announcement.follow_clock(ClockIdentity([1; 8]), false, &record));
+        assert_eq!(announcement.stream.session_version, 41);
+
+        assert!(announcement.follow_clock(ClockIdentity([1; 8]), true, &record));
+        assert_eq!(announcement.stream.session_version, 42);
+        assert_eq!(announcement.stream.ref_clock, RefClock::PtpTraceable);
+        let sdp = std::str::from_utf8(&announcement.packet()[sap::HEADER_LEN..]).unwrap();
+        assert!(sdp.contains("a=ts-refclk:ptp=IEEE1588-2008:traceable\r\n"), "{sdp}");
+        assert!(!sdp.contains("01-01-01-01"), "{sdp}");
+
+        // Another traceable grandmaster: the description is the same.
+        assert!(!announcement.follow_clock(ClockIdentity([2; 8]), true, &record));
+        assert_eq!(announcement.stream.session_version, 42);
+
+        // No longer traceable: named again, in the stream's own domain.
+        assert!(announcement.follow_clock(ClockIdentity([2; 8]), false, &record));
+        assert_eq!(announcement.stream.session_version, 43);
+        assert_eq!(
+            announcement.stream.ref_clock,
+            RefClock::Ptp {
+                grandmaster: ClockIdentity([2; 8]),
+                domain: 127
+            }
+        );
+        let sdp = std::str::from_utf8(&announcement.packet()[sap::HEADER_LEN..]).unwrap();
+        assert!(sdp.contains("02-02-02-02-02-02-02-02:127\r\n"), "{sdp}");
+        assert_eq!(announcement.overflows, 0);
+    }
+
+    #[test]
+    fn a_free_running_stream_is_never_described_as_traceable() {
+        let mut stream = ptp_stream(1, 3);
+        stream.ref_clock = RefClock::Local;
+        let mut announcement = Announcement::new(stream.origin, stream);
+        announcement.traceable_from_the_start();
+        assert!(!announcement.follow_clock(ClockIdentity([2; 8]), true, &AtomicU64::new(0)));
+        assert_eq!(announcement.stream.ref_clock, RefClock::Local);
+        assert_eq!(announcement.stream.session_version, 3);
+    }
+
+    /// Opened under a traceable grandmaster: described as traceable before
+    /// its first announcement, at the version it opened with, on both
+    /// legs; and the changes after allocate nothing.
+    #[test]
+    fn a_stream_opened_under_traceable_time_says_so_on_every_leg_without_allocating() {
+        use counting::{COUNTING, EVENTS};
+        let (stream, legs) = two_leg_stream(1, 41);
+        let mut announcement = Announcement::described(
+            stream.origin,
+            stream,
+            Some(legs),
+            FormatParameters::default(),
+        );
+        announcement.traceable_from_the_start();
+        assert_eq!(announcement.stream.session_version, 41);
+        let sdp = std::str::from_utf8(&announcement.packet()[sap::HEADER_LEN..]).unwrap();
+        assert_eq!(sdp.matches("a=ts-refclk:ptp=IEEE1588-2008:traceable").count(), 2, "{sdp}");
+        let before = EVENTS.with(Cell::get);
+        COUNTING.with(|c| c.set(true));
+        let record = AtomicU64::new(0);
+        for n in 2..=51u8 {
+            assert!(announcement.follow_clock(ClockIdentity([n; 8]), false, &record));
+            assert!(announcement.follow_clock(ClockIdentity([n; 8]), true, &record));
+        }
+        COUNTING.with(|c| c.set(false));
+        assert_eq!(EVENTS.with(Cell::get) - before, 0, "no allocation");
+        for leg in announcement.legs.as_ref().unwrap().streams() {
+            assert_eq!(leg.ref_clock, RefClock::PtpTraceable);
+            assert_eq!(leg.session_version, 141);
+        }
+        assert!(announcement.follow_clock(ClockIdentity([9; 8]), false, &record));
+        for leg in announcement.legs.as_ref().unwrap().streams() {
+            assert_eq!(
+                leg.ref_clock,
+                RefClock::Ptp {
+                    grandmaster: ClockIdentity([9; 8]),
+                    domain: 0
+                }
+            );
+        }
+        assert_eq!(announcement.overflows, 0);
+    }
+
+    #[test]
+    fn traceable_is_described_only_when_the_grandmaster_qualifies_and_naming_is_not_asked() {
+        let mut quality = crate::follower::GrandmasterQuality::of(
+            &crate::proto::ptp::Announce {
+                origin_ns: 0,
+                utc_offset: 37,
+                priority1: 128,
+                clock_class: 6,
+                clock_accuracy: 0x21,
+                variance: 0x4e5d,
+                priority2: 128,
+                grandmaster: ClockIdentity([1; 8]),
+                steps_removed: 0,
+                time_source: 0x20,
+            },
+            0x0018, // ptpTimescale, timeTraceable
+        );
+        assert!(describe_traceable(Some(quality), false));
+        assert!(!describe_traceable(Some(quality), true), "named when asked");
+        assert!(!describe_traceable(None, false), "no master followed");
+        quality.clock_accuracy = 0xfe;
+        assert!(!describe_traceable(Some(quality), false));
+    }
+
+    /// SMPTE ST 2110-30 clause 6.2.2 and ST 2110-10 clause 8.7: the
+    /// `a=fmtp` parameters given are in every description, and room is
+    /// made for them as the grandmaster changes.
+    #[test]
+    fn format_parameters_are_in_every_description_announced() {
+        use crate::proto::fmtp::{ChannelOrder, TimestampMode};
+        let mut parameters = FormatParameters::default();
+        parameters.channel_order = Some(ChannelOrder::parse("ST").unwrap());
+        parameters.timestamp_mode = Some(TimestampMode::New);
+        parameters.timestamp_delay_us = Some(1000);
+        let stream = ptp_stream(1, 9);
+        let mut announcement =
+            Announcement::described(stream.origin, stream, None, parameters.clone());
+        let line = "a=fmtp:97 channel-order=SMPTE2110.(ST); TSMODE=NEW; TSDELAY=1000\r\n";
+        for n in 2..=20u8 {
+            let sdp = std::str::from_utf8(&announcement.packet()[sap::HEADER_LEN..]).unwrap();
+            assert!(sdp.contains(line), "{sdp}");
+            let parsed = crate::proto::sdp::Sdp::parse(sdp).unwrap();
+            assert_eq!(parsed.format_parameters(&parsed.streams()[0]), parameters);
+            assert!(announcement.follow_grandmaster(ClockIdentity([n; 8]), &AtomicU64::new(0)));
+        }
+        announcement.stream.session_version = u64::MAX - 1;
+        assert!(announcement.follow_grandmaster(ClockIdentity([0xff; 8]), &AtomicU64::new(0)));
+        assert_eq!(announcement.overflows, 0);
+    }
+
     #[test]
     fn a_stream_that_names_no_grandmaster_is_left_alone() {
         let mut stream = ptp_stream(1, 3);
@@ -3397,7 +3685,14 @@ pub(crate) mod tests {
         let (stream, legs) = two_leg_stream(1, 9);
         let exact = legs.to_sdp().len();
         let mut announcement =
-            Announcement::make(stream.origin, stream, Some(legs.clone()), exact).unwrap();
+            Announcement::make(
+                stream.origin,
+                stream,
+                Some(legs.clone()),
+                FormatParameters::default(),
+                exact,
+            )
+            .unwrap();
         let before = announcement.packet().to_vec();
         assert!(!announcement.follow_grandmaster(ClockIdentity([2; 8]), &AtomicU64::new(0)));
         assert_eq!(announcement.overflows, 1);

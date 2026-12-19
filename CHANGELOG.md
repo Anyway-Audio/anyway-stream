@@ -12,6 +12,41 @@ under them and stay as written.
 
 ## Unreleased
 
+### Added: SMPTE ST 2110-30 descriptions
+
+- **Traceable time is said** (ST 2110-10 clause 8.2). A stream timed by
+  a grandmaster whose Announce says its time is traceable (PTP
+  timescale, timeTraceable, clockAccuracy 250 ns or better) is now
+  described `a=ts-refclk:ptp=IEEE1588-2008:traceable`, and by its
+  grandmaster and domain again once that ends: each change is a new
+  version of the description, announced at once. With an AES67 device or
+  a computer as grandmaster nothing changes (they do not say traceable).
+  `send --name-grandmaster` (`SendConfig::name_grandmaster`) keeps the
+  grandmaster form for receivers that need one named. Tested with
+  simulated Announces; no traceable grandmaster has been tried.
+- **Channel order, timestamp mode** (ST 2110-30 clause 6.2.2, ST 2110-10
+  clause 8.7): `send --channel-order 51,ST` declares how the channels
+  group, in an `a=fmtp` line in the `SMPTE2110` convention, and
+  `send --timestamp-mode` says `TSMODE=NEW` and `TSDELAY` (the packet
+  time). Neither is written by default, so the description is as before.
+- **`anyway-stream-proto`** (additions only): the module `fmtp`
+  (`FormatParameters`, `ChannelOrder`, `ChannelGroup`,
+  `ChannelOrderError`, `TimestampMode`, `MAX_GROUPS`, `SMPTE2110`),
+  `StreamInfo::write_sdp_with`, `Duplicates::write_sdp_with` and
+  `Sdp::format_parameters`. A receiver reading a description without the
+  line gets what ST 2110 says: every channel Undefined, timestamps `NEW`,
+  datagrams up to 1,460 octets. **Changed behaviour:** the 2017 form
+  `a=ts-refclk:ptp=traceable` is now read as traceable time (ST 2110-10
+  clause 8.2, note 2), not as another clock.
+- **`anyway-stream`** (additions): `SendConfig::format_parameters`,
+  `SendConfig::name_grandmaster`, `SendSession::format_parameters`,
+  `SendError::ChannelOrder`, `GrandmasterQuality::signals_traceable`.
+- Tests: every combination of rate, packet time and channel count of ST
+  2110-30 Table 3 (108) sent and received bit for bit on loopback; the
+  corners of each level PTP-timed under the ST 2059-2 follower profile
+  in domain 127 (two processes on loopback); packets up to 20 packet
+  times out of place at 125 µs all placed (AES67 clause 7.5).
+
 ## Anyway Stream 0.1.0-beta.4 and the crates released with it (2026-12-18)
 
 ### Versions of this release

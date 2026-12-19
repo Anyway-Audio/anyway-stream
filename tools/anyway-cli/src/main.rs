@@ -36,6 +36,7 @@ use anyway_stream::net::{self, local_now_ns, LinkKind};
 use anyway_stream::ordinary_clock::{ClockStatus, NotServing, PtpEvent, Role, COMPUTER_PRIORITY1};
 use anyway_stream::playout::LinkOffset;
 use anyway_stream::proto::dns;
+use anyway_stream::proto::fmtp::{ChannelOrder, FormatParameters, TimestampMode};
 use anyway_stream::proto::pcm::Encoding;
 use anyway_stream::proto::ptp::ClockIdentity;
 use anyway_stream::proto::sdp::{LeftOut, Limit, RefClock, Sdp, StreamInfo};
@@ -415,6 +416,27 @@ enum Command {
         /// hand, such as with `receive --sdp`
         #[arg(long, value_name = "FILE")]
         sdp_out: Option<std::path::PathBuf>,
+        /// Declare how the channels group, in an a=fmtp line (SMPTE ST
+        /// 2110-30 clause 6.2.2): grouping symbols separated by commas,
+        /// first channel first, covering every channel: M (mono), DM (dual
+        /// mono), ST (stereo), LtRt, 51, 71, 222, SGRP, or Unn for nn
+        /// channels of no defined group (U01 to U64). For example ST, or
+        /// 51,ST for 8 channels. Not declared by default (receivers then
+        /// take every channel as undefined)
+        #[arg(long, value_name = "ORDER", value_parser = parse_channel_order)]
+        channel_order: Option<ChannelOrder>,
+        /// Say in an a=fmtp line that the timestamps are made anew when
+        /// sent (TSMODE=NEW) and the transmission delay, the packet time
+        /// (TSDELAY, in µs) (SMPTE ST 2110-10 clause 8.7). Not said by
+        /// default (receivers then presume NEW)
+        #[arg(long)]
+        timestamp_mode: bool,
+        /// Always name the PTP grandmaster in the description. By default
+        /// a stream timed by a grandmaster whose time is traceable (PTP
+        /// timescale, timeTraceable, accuracy 250 ns or better) is
+        /// described as traceable, as SMPTE ST 2110-10 clause 8.2 requires
+        #[arg(long)]
+        name_grandmaster: bool,
     },
     /// Put streams on the Mac sound card's inputs and send its outputs,
     /// with the card on the network's clock (macOS)
@@ -727,7 +749,15 @@ fn run(cli: Cli) -> Result<()> {
             secondary_dest,
             secondary_port,
             sdp_out,
+            channel_order,
+            timestamp_mode,
+            name_grandmaster,
         } => {
+            let describing = Describing {
+                channel_order,
+                timestamp_mode,
+                name_grandmaster,
+            };
             let secondary = secondary_leg(
                 interface,
                 secondary_interface,
@@ -767,6 +797,7 @@ fn run(cli: Cli) -> Result<()> {
                 seconds,
                 secondary,
                 sdp_out,
+                describing,
             )
         }
         #[cfg(target_os = "macos")]
@@ -3309,6 +3340,39 @@ fn legs_of(session: &SendSession) -> Vec<(u64, u64, bool)> {
         .collect()
 }
 
+/// What `send` says of its stream beyond the format: the `a=fmtp`
+/// parameters asked for, and whether the grandmaster is always named.
+#[derive(Debug, Clone, Default)]
+struct Describing {
+    channel_order: Option<ChannelOrder>,
+    timestamp_mode: bool,
+    name_grandmaster: bool,
+}
+
+impl Describing {
+    /// The `a=fmtp` parameters: the channel order given; with
+    /// `--timestamp-mode`, TSMODE=NEW and TSDELAY the packet time in whole
+    /// µs, rounded up. A packet leaves when its last frame is due, so its
+    /// timestamp (its first frame's) is about one packet time before it
+    /// leaves; the lateness of the send itself, tens of µs, is not
+    /// counted.
+    fn parameters(&self, format: SendFormat) -> FormatParameters {
+        let mut parameters = FormatParameters::default();
+        parameters.channel_order = self.channel_order.clone();
+        if self.timestamp_mode {
+            parameters.timestamp_mode = Some(TimestampMode::New);
+            let us = (u64::from(format.frames) * 1_000_000).div_ceil(u64::from(format.rate));
+            parameters.timestamp_delay_us = Some(us as u32);
+        }
+        parameters
+    }
+}
+
+/// `--channel-order`: [`ChannelOrder::parse`].
+fn parse_channel_order(text: &str) -> std::result::Result<ChannelOrder, String> {
+    ChannelOrder::parse(text).map_err(|error| error.to_string())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn send(
     interface: Ipv4Addr,
@@ -3324,8 +3388,18 @@ fn send(
     seconds: Option<u64>,
     secondary: Option<SecondaryLeg>,
     sdp_out: Option<std::path::PathBuf>,
+    describing: Describing,
 ) -> Result<()> {
     send_session::check_format(format.rate, format.encoding, channels, format.frames)?;
+    // Refused before waiting for a lock, as the session would refuse it.
+    if let Some(order) = &describing.channel_order {
+        if order.channels() != u32::from(channels) {
+            Err(send_session::SendError::ChannelOrder {
+                declared: order.channels(),
+                channels,
+            })?;
+        }
+    }
 
     // The clock the stream is timed by.
     let ptp = if free_run {
@@ -3351,6 +3425,8 @@ fn send(
     config.frames_per_packet = format.frames;
     config.secondary = secondary;
     config.payload_type = payload_type;
+    config.format_parameters = describing.parameters(format);
+    config.name_grandmaster = describing.name_grandmaster;
     let packet_ns = i64::from(format.frames) * 1_000_000_000 / i64::from(format.rate);
     let mut session = SendSession::open(interface, config, ptp.clone(), model)?;
     if let Some(warning) = session.dscp_warning() {
@@ -5404,6 +5480,66 @@ mod tests {
             "198.51.100.10"
         ])
         .is_err());
+    }
+
+    /// SMPTE ST 2110-30 clause 6.2.2 and ST 2110-10 clauses 8.2 and 8.7:
+    /// `--channel-order`, `--timestamp-mode` and `--name-grandmaster`, and
+    /// what they put in the description's parameters.
+    #[test]
+    fn send_declares_a_channel_order_and_the_timestamp_mode_when_asked() {
+        let parsed = |args: &[&str]| {
+            let cli = Cli::try_parse_from([&["anyway", "send"], args].concat()).unwrap();
+            let Command::Send {
+                channel_order,
+                timestamp_mode,
+                name_grandmaster,
+                ..
+            } = cli.command
+            else {
+                panic!("not send");
+            };
+            Describing {
+                channel_order,
+                timestamp_mode,
+                name_grandmaster,
+            }
+        };
+        let format = |rate, frames| SendFormat {
+            rate,
+            encoding: Encoding::L24,
+            frames,
+        };
+        // By default: nothing written, the grandmaster's form chosen by
+        // traceability.
+        let plain = parsed(&[]);
+        assert!(plain.parameters(format(48_000, 48)).is_empty());
+        assert!(!plain.name_grandmaster);
+
+        let asked = parsed(&["--channel-order", "51,ST", "--timestamp-mode", "--name-grandmaster"]);
+        assert!(asked.name_grandmaster);
+        let parameters = asked.parameters(format(48_000, 48));
+        assert_eq!(
+            parameters.to_string(),
+            "channel-order=SMPTE2110.(51,ST); TSMODE=NEW; TSDELAY=1000"
+        );
+        // TSDELAY is the packet time, rounded up to whole µs.
+        assert_eq!(
+            asked.parameters(format(48_000, 6)).timestamp_delay_us,
+            Some(125)
+        );
+        assert_eq!(
+            asked.parameters(format(44_100, 48)).timestamp_delay_us,
+            Some(1089)
+        );
+        // The convention may be written out; a symbol not in Table 1 is
+        // refused at parse.
+        let written = parsed(&["--channel-order", "SMPTE2110.(M,M)"]);
+        assert_eq!(written.channel_order.unwrap().channels(), 2);
+        let error = Cli::try_parse_from(["anyway", "send", "--channel-order", "ST,5.1"])
+            .err()
+            .expect("refused")
+            .to_string();
+        assert!(error.contains("Table 1"), "{error}");
     }
 
     #[test]
