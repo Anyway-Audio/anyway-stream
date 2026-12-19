@@ -22,7 +22,7 @@ it names. Where a step has a known problem, a link goes to
 
 ## Install
 
-From the first release with binaries on (after 0.1.0-beta.3), Linux and
+From 0.1.0-beta.4 on, Linux and
 Apple silicon Macs can skip steps 1 to 3: `scripts/install.sh` installs a
 prebuilt `anyway` into `~/.local/bin` (README, "Install"). On Linux, the
 `setcap` line below then names `~/.local/bin/anyway`.
@@ -40,7 +40,7 @@ prebuilt `anyway` into `~/.local/bin` (README, "Install"). On Linux, the
    (`cargo install` skips pre-releases otherwise) (the current one is at
    the top of the [README](../README.md)):
 
-       cargo install anyway-cli@0.1.0-beta.2
+       cargo install anyway-cli@0.1.0-beta.4
 
    The first install takes minutes: it downloads the crates and the
    crates.io index. The program is `~/.cargo/bin/anyway`.
@@ -165,12 +165,18 @@ a device on the network is the clock and Anyway Stream only follows it. With
 `--no-serve`, Anyway Stream only ever follows: it never offers time, which makes
 it a slave-only ordinary clock in IEEE 1588's terms (2019, 9.2.2.1).
 
-Leave `--no-serve` off when no other PTP clock is on the network. Then
-Anyway Stream serves time as a clock of last resort (the lowest priority, 255),
-but only on a wired link, and only if it hears no master at all. A Dante
-device with AES67 mode on normally is the clock, so on this page
-`--no-serve` is the safe choice. If the commands above say `PTP no master`
-for more than a few seconds, drop `--no-serve` and try again.
+Without `--no-serve`, Anyway Stream serves time on a wired link whenever its
+clock is the best on the network, as PTP's best master clock algorithm
+decides: it announces priority1 250 and its true quality (clockClass
+248: no outside time reference; accuracy unknown). That ranks it behind
+any clock announcing priority1 249 or less, such as the Dante device in
+AES67 mode measured on our bench (249) or a GPS-locked grandmaster left
+at 128, which then stay the clock (simulated; only that Dante device has
+been measured). A device announcing 251 or more would follow the
+computer, and one at 250 would unless its quality is better. It never
+serves on Wi-Fi. On this page only following is needed, so `--no-serve`
+keeps it simple. If the commands above say `PTP no
+master` for more than a few seconds, drop `--no-serve` and try again.
 
 ## Five likely problems
 

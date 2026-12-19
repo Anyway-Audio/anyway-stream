@@ -2,8 +2,8 @@
 
 Kept by the project manager session (the Linux laptop). Every session
 working on any of the three repositories reads this first and says here,
-through a pull request, what it has in flight. Last updated 2026-12-17
-(at main aec80cd, the Beta 2 batch).
+through a pull request, what it has in flight. Last updated 2026-12-18
+(at main fb32716, the base of the release commit for 0.1.0-beta.4).
 
 ## Who owns what
 
@@ -36,18 +36,17 @@ through a pull request, what it has in flight. Last updated 2026-12-17
 
 ## In flight
 
-What git shows at `aec80cd` (main after the Beta 2 batch, the base of
-the release commit for `0.1.0-beta.2`). There are no open pull requests
-at the batch other than the release's own. The repository was recreated;
-its pull requests are numbered from #1 again, and the numbers #38 to #46
-in older notes are those of the repository before.
+What git shows at `fb32716` (main after #95 and #97, the base of the
+release commit for `0.1.0-beta.4`). There are no open pull requests other
+than the release's own (#99). The repository was recreated; its pull
+requests are numbered from #1 again, and the numbers #38 to #46 in older
+notes are those of the repository before.
 
-Merged since `v0.1.0-beta.1` (by branch name): #53 `receive-follow-ups`,
-#54 `level-a-evidence`, #55 `ptp-2059-rates`, #56 `ptp-1588-wire`,
-#57 `clock-identity-rule`, #58 `funding`, #59 `community-files`,
-#60 `readme-family`, #61 `aes67-small-gaps`, #62 `ptp-v21`, and the
-batches #69 `batch-2026-12-16`, #70 `batch-2026-12-16b`, #71
-`batch-2026-12-17` and #72 `batch-2026-12-17b`, then the Beta 2 batch.
+Merged since `v0.1.0-beta.3` (#89): #90 `codeql-triage`, #91 `drop-legacy`,
+#92 `rename-check-names`, #94 `housekeeping`, #97 `null-sink-pace` and #95
+`clock-quality`. Before that, since `v0.1.0-beta.1`: #53 to #62, #69 to #72,
+the Beta 2 batch, and #73 to #89 (the batches of 2026-12-17, the licence
+change, the rename and the first `anyway-*` publish).
 
 | Repository | Branch or pull request | What | State |
 |---|---|---|---|
@@ -66,11 +65,20 @@ Published: `0.1.0-beta.1` on 2026-12-16 (`anyway-stream`, `anyway-stream-audio`,
 0.1.0-alpha.5 and `anyway-card-layout` 0.1.0-alpha.4. Tags `v0.1.0-beta.1`,
 `paradiso-dns-v0.1.0-beta.1`, `paradiso-proto-v0.1.0-beta.1`,
 `paradiso-card-v0.1.0-alpha.5` and `paradiso-card-layout-v0.1.0-alpha.4`.
-`0.1.0-beta.2` is released (2026-12-17; CHANGELOG): `anyway-stream`, `anyway-stream-audio`,
-`anyway-card-bridge`, `anyway-cli` and `anyway-stream-proto` at 0.1.0-beta.2;
-`anyway-dns` stays 0.1.0-beta.1, the Mac card crates stay as they are.
-Tags `v0.1.0-beta.2` and `paradiso-proto-v0.1.0-beta.2` are on origin, and
-`cargo search anyway-cli` shows 0.1.0-beta.2 on crates.io.
+`0.1.0-beta.2` was released on 2026-12-17 under the old names (CHANGELOG).
+`0.1.0-beta.3` (2026-12-18) was the first publish under the `anyway-*`
+names, under AGPL-3.0-or-later: `anyway-stream`, `anyway-stream-audio`,
+`anyway-card-bridge`, `anyway-cli` and `anyway-stream-proto` at 0.1.0-beta.3,
+`anyway-dns` 0.1.0-beta.2, `anyway-card-layout` 0.1.0-alpha.5 and
+`anyway-card` 0.1.0-alpha.6; tag `v0.1.0-beta.3` is on origin.
+`0.1.0-beta.4` is prepared in #99 and not yet published: `anyway-stream`,
+`anyway-stream-audio`, `anyway-card-bridge`, `anyway-cli` and
+`anyway-stream-proto` move to 0.1.0-beta.4; `anyway-dns` stays 0.1.0-beta.2
+and the Mac card crates stay as they are. Its changes: the best clock leads
+(an Anyway clock serves by quality at priority1 250, and announces its
+measured steadiness), a sound device with no clock of its own is held to its
+rate, and `a=crypto` keys are left out of `Debug` output. The release,
+its tag and the hardware checks of RELEASING.md are still to do.
 
 ## The sound cards' own track
 

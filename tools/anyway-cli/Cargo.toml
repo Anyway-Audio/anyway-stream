@@ -16,17 +16,17 @@ name = "anyway"
 path = "src/main.rs"
 
 [dependencies]
-anyway-stream = { path = "../../crates/anyway-stream", version = "=0.1.0-beta.3" }
+anyway-stream = { path = "../../crates/anyway-stream", version = "=0.1.0-beta.4" }
 clap = { version = "4", features = ["derive"] }
 ctrlc = "3"
 toml = "0.8"
 serde = { version = "1", features = ["derive"] }
-anyway-card-bridge = { path = "../../crates/anyway-card-bridge", version = "=0.1.0-beta.3" }
-anyway-stream-audio = { path = "../../crates/anyway-stream-audio", version = "=0.1.0-beta.3" }
+anyway-card-bridge = { path = "../../crates/anyway-card-bridge", version = "=0.1.0-beta.4" }
+anyway-stream-audio = { path = "../../crates/anyway-stream-audio", version = "=0.1.0-beta.4" }
 
 [dev-dependencies]
 # Constructors of the bridge's values, for the tests of `anyway card`.
-anyway-card-bridge = { path = "../../crates/anyway-card-bridge", version = "=0.1.0-beta.3", features = ["test-support"] }
+anyway-card-bridge = { path = "../../crates/anyway-card-bridge", version = "=0.1.0-beta.4", features = ["test-support"] }
 
 [features]
 # Sound cards in PipeWire that run at the network's rate: one programs

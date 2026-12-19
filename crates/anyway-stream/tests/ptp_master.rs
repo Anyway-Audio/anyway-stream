@@ -471,6 +471,49 @@ fn a_second_server_at_higher_identity_yields_once() {
     );
 }
 
+#[test]
+#[ignore = "two processes serving PTP on loopback; set ANYWAY_STREAM_PTP_TESTS=1 and pass --ignored"]
+fn a_clock_serving_by_quality_leads_a_clock_of_last_resort_with_a_better_identity() {
+    if !enabled() {
+        return;
+    }
+    let base = 42010;
+    // The child, a clock of last resort (255/255) with the better
+    // identity, serves first, alone.
+    let last_resort = Server::spawn(SERVER, base, 60);
+    last_resort.wait_serving(15);
+    // This one serves by quality (250/128, class 248): priority1 250
+    // outranks 255, whatever the identities.
+    let by_quality = start(base, PtpConfig::serve_by_quality(0), FOLLOWER);
+    let advertised = by_quality.advertised().expect("it may serve here");
+    assert_eq!((advertised.priority1, advertised.priority2), (250, 128));
+    assert_eq!(
+        (
+            advertised.quality.clock_class,
+            advertised.quality.clock_accuracy,
+            advertised.quality.offset_scaled_log_variance
+        ),
+        (248, 0xfe, 0xffff)
+    );
+    let joined = mono_ns();
+    while !by_quality.status().serving() {
+        assert!(
+            mono_ns() - joined < 20 * SECOND,
+            "did not lead within 20 s: {:?}",
+            by_quality.status().role
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    println!(
+        "measured: led {:.2} s after starting beside a clock of last resort",
+        (mono_ns() - joined) as f64 / 1e9
+    );
+    // And keeps leading: the child yields rather than taking it back.
+    std::thread::sleep(Duration::from_secs(8));
+    assert!(by_quality.status().serving());
+    assert_eq!(by_quality.status().role, Role::Master);
+}
+
 /// Waits until `until` holds of the service's snapshot, at most
 /// `limit_ms`; gives how long it took in ms, sampling every millisecond.
 fn snapshot_until(

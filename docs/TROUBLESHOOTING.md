@@ -12,7 +12,7 @@ This page describes 0.1.0-alpha.5 and later. 0.1.0-alpha.4 lacks
 `--no-serve`, serving as a clock of last resort by default, the
 `Counted:` and `Played:` lines, the `!` lines, `NAME@ADDRESS`, and the
 messages about sleep and about a master sending no Sync: install
-0.1.0-beta.2 (see [HELP-WANTED.md](HELP-WANTED.md), "What to run").
+0.1.0-beta.4 (see [HELP-WANTED.md](HELP-WANTED.md), "What to run").
 
 Before anything else: which interface is in use? Without `--interface`
 the command takes the first interface with an IPv4 address and says
@@ -91,15 +91,22 @@ interface is on Wi-Fi)`; under `--ptp-profile st2059-2` the reason is
    network (VLAN): PTP here is multicast and is not routed.
 
 **This machine took over when you expected it to follow.** On a wired
-link the command serves time when it hears no master at all, as a clock
-of last resort (priority 255, which every configured device outranks),
-and says so:
+link the command serves time whenever its clock is the best on the
+network: it announces priority1 250, priority2 128 and its true quality
+(clockClass 248, accuracy unknown), which ranks it behind any clock
+announcing priority1 249 or less (simulated), and says so:
 
     PTP: took over as grandmaster, serving its own time
 
-If a device should have been the master, it was not heard (see the list
-above). Add `--no-serve` to only follow: then it never serves. When a
-real master appears it is followed and this machine yields:
+A device should have been the master but was not heard (see the list
+above), or it announces priority1 251 or more, or 250 with a quality or
+priority2 no better than this machine's (the best master clock algorithm
+compares priority1 first, then quality, then priority2; a Dante AVIO in
+AES67 mode announced 249 on our bench, and is followed in simulation).
+Add `--no-serve` to only follow: then it never serves. When a better
+clock appears (a lower
+priority1, such as a Dante unit or a GPS-locked grandmaster, or better
+quality at the same priority1) it is followed and this machine yields:
 `PTP: yielded to {grandmaster}`.
 
 **A master is heard but sends no Sync.** A master that announces itself

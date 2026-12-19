@@ -50,7 +50,7 @@ use anyway_stream::net::{self, local_now_ns};
 use anyway_stream::ordinary_clock::ClockStatus;
 use anyway_stream::proto::ptp::ClockIdentity;
 use anyway_stream::proto::sdp::StreamInfo;
-use anyway_stream::ptp_service::{PtpOptions, PtpService};
+use anyway_stream::ptp_service::{PtpConfig, PtpService};
 use anyway_stream::receive_session::{OnSyncFailure, ReceiveOptions, ReceiveSession};
 use anyway_stream::send_session::{SendConfig, SendSession};
 
@@ -1101,21 +1101,46 @@ impl<H: CardHost> Drop for Bridge<H> {
     }
 }
 
-/// The PTP service the policy asks for ([`ptp_to_start`]); one that
+/// The PTP service `config` asks for, and whether the bridge may do
+/// without it ([`ptp_to_start`]); `None` when its policy starts none. With
+/// a grandmaster priority it serves by preference at it; otherwise it
+/// serves by quality ([`BridgeConfig::serve_by_quality`]) or only
+/// follows. Either way only on a link known to be wired: on Wi-Fi it
+/// follows ([`anyway_stream::ptp_service::PtpService::start_with`]). It
+/// writes PTP 2.0, as the card always has.
+fn ptp_config(config: &BridgeConfig) -> Option<(PtpConfig, bool)> {
+    let (priority, optional) = ptp_to_start(config.policy)?;
+    let mut ptp = match priority {
+        Some(priority1) => PtpConfig::prefer(config.domain, priority1),
+        None if config.serve_by_quality => PtpConfig::serve_by_quality(config.domain),
+        None => PtpConfig::follow(config.domain),
+    };
+    ptp.identity = config.clock_id.map(ClockIdentity);
+    ptp.ptp_minor_version = 0;
+    Some((ptp, optional))
+}
+
+impl BridgeConfig {
+    /// The PTP service this configuration starts, as
+    /// `anyway_stream::ptp_service::PtpService::start_with` is given it, or
+    /// `None` when its policy starts none: with a grandmaster priority it
+    /// serves by preference at it, otherwise by quality
+    /// ([`BridgeConfig::serve_by_quality`]) or follows only.
+    pub fn ptp_config(&self) -> Option<PtpConfig> {
+        ptp_config(self).map(|(ptp, _)| ptp)
+    }
+}
+
+/// The PTP service the policy asks for ([`ptp_config`]); one that
 /// cannot start is done without when the policy allows.
 /// Gives the service, and why it could not start when done without.
 fn start_ptp(
     config: &BridgeConfig,
 ) -> Result<(Option<Arc<PtpService>>, Option<String>), BridgeError> {
-    let Some((priority, optional)) = ptp_to_start(config.policy) else {
+    let Some((ptp, optional)) = ptp_config(config) else {
         return Ok((None, None));
     };
-    let mut options = PtpOptions::default();
-    options.domain = config.domain;
-    options.grandmaster = priority.is_some();
-    options.priority1 = priority.unwrap_or(255);
-    options.identity = config.clock_id.map(ClockIdentity);
-    match PtpService::start(config.interface, options) {
+    match PtpService::start_with(config.interface, ptp) {
         Ok(ptp) => Ok((Some(Arc::new(ptp)), None)),
         Err(error) if optional => Ok((None, Some(error.to_string()))),
         Err(error) => Err(BridgeError::Ptp(error.to_string())),
@@ -2292,6 +2317,52 @@ mod tests {
         let interface = Ipv4Addr::new(192, 0, 2, 1);
         let config = BridgeConfig::new(interface, ClockPolicy::Mac, Capacity::new(2, 2).unwrap());
         owned.start_in_memory(config, net).unwrap()
+    }
+
+    #[test]
+    fn the_card_serves_by_quality_unless_told_to_follow_or_given_a_priority() {
+        use anyway_stream::ptp_service::Serve;
+        let interface = Ipv4Addr::new(192, 0, 2, 1);
+        let capacity = Capacity::new(2, 2).unwrap();
+        // By default the card's clock serves whenever it is the best on
+        // the network (250/128, its true quality), under each PTP policy.
+        for policy in [
+            ClockPolicy::ptp(None),
+            ClockPolicy::ptp_or_stream(None),
+            ClockPolicy::ptp_or_mac(None),
+        ] {
+            let mut config = BridgeConfig::new(interface, policy, capacity);
+            assert!(config.serve_by_quality);
+            config.domain = 5;
+            config.clock_id = Some([3; 8]);
+            let (ptp, _) = ptp_config(&config).expect("PTP is started");
+            assert_eq!(ptp.serve, Serve::ByQuality, "{policy:?}");
+            assert_eq!(ptp.domain, 5);
+            assert_eq!(ptp.identity, Some(ClockIdentity([3; 8])));
+            // As the card has always written: PTP 2.0.
+            assert_eq!(ptp.ptp_minor_version, 0);
+            // Told only to follow (`--no-serve`).
+            config.serve_by_quality = false;
+            let (ptp, _) = ptp_config(&config).unwrap();
+            assert_eq!(ptp.serve, Serve::Never, "{policy:?}");
+        }
+        // A grandmaster priority asks to serve by preference at it,
+        // whatever `serve_by_quality` says.
+        for serve_by_quality in [true, false] {
+            let mut config = BridgeConfig::new(interface, ClockPolicy::ptp(Some(100)), capacity);
+            config.serve_by_quality = serve_by_quality;
+            let (ptp, optional) = ptp_config(&config).unwrap();
+            assert_eq!(ptp.serve, Serve::Prefer { priority1: 100 });
+            assert!(!optional);
+        }
+        // Optional where the policy can do without PTP.
+        let config = BridgeConfig::new(interface, ClockPolicy::ptp_or_mac(None), capacity);
+        assert!(ptp_config(&config).unwrap().1);
+        // No PTP at all.
+        for policy in [ClockPolicy::Mac, ClockPolicy::StreamClock] {
+            let config = BridgeConfig::new(interface, policy, capacity);
+            assert!(ptp_config(&config).is_none());
+        }
     }
 
     #[test]

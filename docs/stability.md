@@ -19,7 +19,7 @@ not, nothing checks it.
 
 ## The stages
 
-The path: `0.1.0-alpha.N`, then `0.1.0-beta.N` (betas 1 and 2 are out), then
+The path: `0.1.0-alpha.N`, then `0.1.0-beta.N` (betas 1 to 3 are out, beta 4 is prepared), then
 release candidates, then 1.0. 1.0 requires ST 2110-30, ST 2022-7 and
 Windows support. ST 2022-7 is built: `anyway send` sends on two legs, and
 the library receives on two to four legs, tested on loopback only (README,
