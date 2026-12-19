@@ -4597,10 +4597,16 @@ mod tests {
         };
         // As it starts.
         let sends = ptp_sends_line(1);
-        assert!(sends.contains("sends version 2.1 (IEEE 1588-2019)"), "{sends}");
+        assert!(
+            sends.contains("sends version 2.1 (IEEE 1588-2019)"),
+            "{sends}"
+        );
         assert!(sends.contains("--ptp-minor-version 0"), "{sends}");
         let sends = ptp_sends_line(0);
-        assert!(sends.contains("sends version 2.0 (IEEE 1588-2008)"), "{sends}");
+        assert!(
+            sends.contains("sends version 2.0 (IEEE 1588-2008)"),
+            "{sends}"
+        );
         // While serving: its own version, as a follower shows its master's.
         for minor in [0, 1] {
             let mut config = ClockConfig::by_quality(0, own, false);
@@ -4609,7 +4615,10 @@ mod tests {
             let mut status = clock.status();
             status.role = Role::Master;
             let line = ptp_line(&status);
-            assert!(line.starts_with("PTP grandmaster (this machine) "), "{line}");
+            assert!(
+                line.starts_with("PTP grandmaster (this machine) "),
+                "{line}"
+            );
             assert!(line.ends_with(&format!(" (v2.{minor})")), "{line}");
         }
     }

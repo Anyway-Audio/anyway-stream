@@ -5744,8 +5744,8 @@ mod tests {
                 network.running[3] = true;
                 network.run(30.0);
                 assert_eq!(network.role(3), Role::Master, "{what}");
-                for index in 0..3 {
-                    let status = network.clocks[index].status();
+                for (index, clock) in network.clocks.iter().take(3).enumerate() {
+                    let status = clock.status();
                     assert_eq!(status.role, Role::Follower, "{what}: clock {index}");
                     assert!(status.locked(), "{what}: clock {index}");
                     assert_eq!(status.grandmaster(), Some(identity(9).clock), "{what}");
