@@ -4964,7 +4964,10 @@ mod tests {
         assert!(shared.output_short.load(Ordering::Relaxed) >= 30);
         assert_eq!(shared.output_waits_given_up.load(Ordering::Relaxed), 0);
         let sent = p.sent_from(from);
-        assert!(sent.iter().all(|&(_, silent)| !silent), "a packet with silence");
+        assert!(
+            sent.iter().all(|&(_, silent)| !silent),
+            "a packet with silence"
+        );
         assert!(p.carries_its_stamped_frames(from));
         let late = sent.iter().map(|&(late, _)| late).max().unwrap();
         assert!(late <= MOST_PUT_OFF_NS, "latest {late} ns");
