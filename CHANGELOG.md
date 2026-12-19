@@ -12,6 +12,166 @@ under them and stay as written.
 
 ## Unreleased
 
+### Added: `anyway doctor` (`anyway-cli`)
+
+A new subcommand that checks this computer and its network for the usual
+audio-over-IP problems and prints a plain report, one line per check
+(OK, WARN, FAIL, or SKIP when it cannot be checked here), each with a
+fix: wired or Wi-Fi, link speed, duplex and MTU, Energy-Efficient
+Ethernet; a multicast test group joined and its packets heard back (and
+another machine running `doctor` heard); an IGMP querier (needs root);
+the PTP clocks heard on every domain, the leader, duplicate clock
+identities, PTP 2.0 or 2.1, the leader's time and UTC offset; whether
+DSCP marks arrive; the time service; the SAP and RAVENNA sessions and
+the problems in their descriptions; the ports in use; the firewall's
+settings where they can be read without root; the Linux `setcap` step;
+real-time scheduling. Every check is always listed, a check not made on
+this system as SKIP. `--long` listens 130 s instead of 5, `--json`
+prints one JSON object (with a `schema_version`, 1). Exit status 0, 3 with a warning, 4 with a
+failure. It sends no PTP and changes no setting; it joins one test group
+and sends a small packet a second to it, and asks for RAVENNA sessions as
+`discover` does. What each check can see on Linux, macOS and Windows is
+in [docs/COMMAND.md](docs/COMMAND.md#anyway-doctor). `anyway-cli` now
+depends on `libc` and `socket2` on Unix (both already in the tree).
+
+### Added (release tooling; no crate changes)
+
+These change no published crate. They were merged after the 0.1.0-beta.4
+crates were prepared, and their first run is the `v0.1.0-beta.4` tag,
+pushed after them: that release page is the first with binaries.
+
+- Prebuilt `anyway` commands: a release workflow
+  (`.github/workflows/release.yml`) run by a pushed `v<version>` tag builds
+  the command for Linux x86-64 and arm64, macOS on Apple silicon and
+  Windows x86-64 (not supported yet), packs each with the licence and the
+  third-party notices (`scripts/third-party-notices.py`), writes
+  `SHA256SUMS`, and creates the tag's GitHub release, a pre-release for a
+  pre-release version. Run by hand it is a dry run that makes no release.
+  The macOS binary is not signed with a Developer ID or notarized yet.
+- `scripts/install.sh` (Linux and macOS): downloads the archive for the
+  machine from the newest or a given release, checks it against
+  `SHA256SUMS`, and installs `anyway` into `~/.local/bin` or a given
+  prefix. It never runs `sudo`; on Linux it prints the `setcap` line the
+  command needs. README "Install" and docs/RELEASING.md "Binaries" describe
+  both.
+
+## Anyway Stream 0.1.0-beta.4 and the crates released with it (2026-12-18)
+
+### Versions of this release
+
+| Crate | Previous | This release |
+|---|---|---|
+| `anyway-stream` | 0.1.0-beta.3 | 0.1.0-beta.4 |
+| `anyway-stream-audio` | 0.1.0-beta.3 | 0.1.0-beta.4 |
+| `anyway-stream-proto` | 0.1.0-beta.3 | 0.1.0-beta.4 (additions-only line kept; the change is `Debug` output, below) |
+| `anyway-card-bridge` | 0.1.0-beta.3 | 0.1.0-beta.4 |
+| `anyway-cli` | 0.1.0-beta.3 | 0.1.0-beta.4 |
+| `anyway-dns` | 0.1.0-beta.2 | unchanged (one condition rewritten for a newer clippy, same behaviour) |
+| `anyway-card-layout` | 0.1.0-alpha.5 | unchanged |
+| `anyway-card` | 0.1.0-alpha.6 | unchanged |
+
+### Added: PTP, this machine's steadiness
+
+A computer following a better clock (one ahead of it on priority1,
+clockClass or clockAccuracy: a device at 249, a GPS-locked grandmaster,
+or a computer told to serve at a lower priority1) now measures how steady
+its own clock is against it, as IEEE 1588-2019 7.6.3.2's PTP variance at
+τ = 1 s over the last two minutes, and once half a minute is measured
+announces it as offsetScaledLogVariance (7.6.3.3: scaled log2, rounded
+up, with the 2^7 hysteresis). What is measured is the receive path, every
+Sync taken while locked counted, outliers too; what is stated is twice
+that (the unseen path from a departure's software stamp to the wire is
+taken as no quieter than the measured inbound one) plus the error of its
+own departure stamps from the length of each send call. τ = 1 s is this
+library's choice (AES67 sets none), so the values are not comparable
+with other vendors' clocks. Until then,
+and when it has only followed peers, it announces 0xFFFF (not computed)
+as before. It keeps the value for the rest of the run, while serving
+too, so that among computers at priority1 250 the steadier one, as
+measured against the same better clock, leads once that clock goes. A
+measurement against a peer is not announced: it says as much about the
+peer. clockAccuracy stays 0xFE: no timestamps here are taken on the
+network card, so no bound on the error can be justified. Simulated in
+the library's tests (two computers, one with noisier arrivals: the
+steadier leads when the better clock goes, they never swap, and nothing
+steps), not measured on the bench.
+
+- **`anyway-stream`** (additions, and one change of behaviour):
+  `steadiness` (the estimator and
+  the representation); `ordinary_clock::Steadiness`, and in `ClockStatus`
+  the fields `quality` (as announced now), `steadiness` and `offset_ns`;
+  `OrdinaryClock::quality`, `OrdinaryClock::set_utc_offset_valid`;
+  `follower::Follower::variance_s2` and `last_offset_ns`;
+  `ptp_service::ClockProperty`, `Timestamping` and
+  `PtpService::clock_property()`, what a Route engine reports as its
+  clock property (role, leader, offset, path delay, jitter, steadiness,
+  timestamping, advertised). **Changed behaviour:**
+  `PtpService::advertised()` now gives the
+  variance as announced at the time asked (was: fixed at start).
+
+### Changed: PTP, the best clock leads
+
+What other equipment sees: by default an Anyway clock now serves whenever
+it is the best clock on the network by the best master clock algorithm
+(IEEE 1588-2019 9.3), not only when it hears no master. It announces
+priority1 250 and priority2 128 (was 255 and 255) and its true quality, as
+before: clockClass 248 (no outside time reference), clockAccuracy unknown
+(0xFE), offsetScaledLogVariance not computed (0xFFFF), timeSource internal
+oscillator. A computer's software-timestamped, free-running clock is not
+more accurate than a device's hardware clock, so it announces priority1
+250. priority1 is compared first: any clock announcing 249 or less leads
+it (a hardware audio device announcing 249; a disciplined
+grandmaster left at the default 128, such as a GPS-locked appliance,
+leads both), and it leads any clock announcing 251 to 255 (a clock of
+last resort, 255, as in older Anyway Route engines). At 250 the quality
+decides, then priority2, then the identity: a device at 250 with a
+better quality or priority2 leads, one stating no better quality
+follows; a device announcing 251 or more is led by a computer. Simulated
+in the library's tests, not
+measured beside a hardware device.
+Serving stays refused on Wi-Fi and on a link not known to be wired.
+
+A clock serving by quality or as a last resort (priority1 250 or more)
+that joins a network already served by a worse clock (a computer with a
+higher identity, a clock of last resort) now first follows that clock
+until locked, then takes over carrying the time it followed on, so the old master and everything following it keep the
+same time and nothing steps (was: it served its own time once its 6 s
+listen ended, and the network stepped to it). A clock serving by
+preference (`--grandmaster`, a lower priority1) still brings its own
+time. Simulated in the library's tests.
+
+- **`anyway` command** (**Breaking** for scripts that relied on the old
+  defaults): `ptp`, `receive` and `send` serve by quality by default
+  (were: a clock of last resort at 255/255). `card` now does too (was:
+  follow only unless `--grandmaster`), and takes `--no-serve` (was
+  refused). `--priority1` defaults to 250 (was 254). Status words: `(following;
+  serves if it becomes the best clock)` and `(serves if no better clock is
+  heard)` (were `serves if the master goes` and `serves if no master is
+  heard`).
+- **`card` and `--grandmaster` on Wi-Fi**: `card` now starts its clock
+  through `PtpService::start_with`, so `card --grandmaster` on Wi-Fi or on
+  a link not known to be wired follows instead of serving, as the other
+  commands always have; and its clock announces the UTC offset as valid
+  only when the system clock is kept by a time service (was: always). It
+  still writes PTP 2.0.
+- **`anyway-stream`** (additions, and one change of behaviour):
+  `ptp_service::Serve::ByQuality`
+  and `PtpConfig::serve_by_quality(domain)`, what a host should normally
+  use; `ordinary_clock::ClockConfig::by_quality`, `COMPUTER_PRIORITY1`
+  (250), `DEFAULT_PRIORITY` (128), `ClockQuality` (`free_running()`, re-exported from
+  `ptp_service`) and the field `ClockConfig::quality`, which the Announce
+  now states; `ptp_service::Advertised` and `PtpService::advertised()`,
+  what the clock announces when it serves. `PtpConfig::serve_if_alone`
+  and `ClockConfig::last_resort` keep their priorities (255/255).
+  **Changed behaviour:** a clock run so (or by quality) now joins by
+  following a worse clock already serving and carrying its time on, as
+  above (was: it served its own time when its listen ended).
+- **`anyway-card-bridge`** (**Breaking** on the wire for a library user
+  who upgrades with no code change): `BridgeConfig::serve_by_quality`, on by
+  default: under a PTP policy with no grandmaster priority the card's
+  clock serves by quality (was: followed only); off, it follows only. The
+  bridge's PTP service is now started with `PtpService::start_with`.
+
 ### Added
 
 - `Output::paced` and `Input::paced` (`anyway-stream-audio`): whether the
@@ -30,8 +190,8 @@ under them and stay as written.
   first callback. A window is fast past 1.5 times the rate plus 0.75 s of
   frames (one buffer of slack), and three fast windows running mean the
   device has no clock: from then on each of its callbacks waits until the
-  local clock reaches its block's time (at most 100 ms a wait), a device more
-  than a block and 20 ms behind is retimed from now with no burst (less is
+  local clock reaches its block's time (at most 100 ms a wait), a device
+  more than one block plus 20 ms behind is retimed from now with no burst (less is
   caught up, so jitter on small blocks loses no time), and a paced capture
   block is stamped with its first frame's time (cpal's stamp for `null` was
   one block late, 10.7 to 11.4 ms measured). It is found in about two
@@ -48,16 +208,9 @@ under them and stay as written.
     has needed to wait more than half its block for two seconds. Not
     measured on any card.
 
-### Removed
-
-- The `legacy/` pointer crates and their CI checks and scripts. The old
-  `paradiso-*` crate names were retired and removed from crates.io, so
-  nothing re-exports the new crates under them.
-
-### Fixed
-
-- `anyway-stream-proto`, `anyway-stream`: the `Debug` output of `SapPacket`
-  and of `rtsp::Response` redacts `a=crypto` inline keys, so a log line
+- `anyway-stream-proto`, `anyway-stream`: the `Debug` output of `Attribute`
+  (so of `Sdp`), `SapPacket`, `rtsp::Response` and the sessions the library
+  discovers redacts `a=crypto` inline keys, so a log line
   cannot carry a stream's key. (CodeQL triage, #90.)
 - `anyway-bench` and the Mac plug-in: two raw-pointer reads tightened, and
   the loopback mask check is skipped where loopback is down. (#90.)
@@ -67,6 +220,12 @@ under them and stay as written.
   counts from the start of the data mute or a confirmed match. The reader
   is unchanged; a unit test and the crash input (corpus
   `fallback_after_unconfirmed_st337`) pin its behaviour. (#94.)
+
+### Removed
+
+- The `legacy/` pointer crates and their CI checks and scripts. The old
+  `paradiso-*` crate names were retired and removed from crates.io, so
+  nothing re-exports the new crates under them.
 
 ### Changed
 

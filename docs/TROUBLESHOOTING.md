@@ -12,7 +12,7 @@ This page describes 0.1.0-alpha.5 and later. 0.1.0-alpha.4 lacks
 `--no-serve`, serving as a clock of last resort by default, the
 `Counted:` and `Played:` lines, the `!` lines, `NAME@ADDRESS`, and the
 messages about sleep and about a master sending no Sync: install
-0.1.0-beta.2 (see [HELP-WANTED.md](HELP-WANTED.md), "What to run").
+0.1.0-beta.4 (see [HELP-WANTED.md](HELP-WANTED.md), "What to run").
 
 Before anything else: which interface is in use? Without `--interface`
 the command takes the first interface with an IPv4 address and says
@@ -24,6 +24,19 @@ and a wired adapter, a VPN, a container bridge), nothing below will
 work. `anyway interfaces` lists the choices, one `{name}  {address}  {link}`
 line each, the link being `wired`, `wifi` or `unknown`; give the
 address: `--interface 192.0.2.10`.
+
+**Then run `anyway doctor`** (after 0.1.0-beta.4: build from `main`). In
+5 s it checks most of what this page covers: wired or Wi-Fi, link speed,
+Energy-Efficient Ethernet, multicast, an IGMP querier (with root, and
+`--long` to wait out a querier's 125 s), the PTP clocks on every domain
+and which leads, two clocks with one identity, DSCP, the time service,
+the sessions announced and the problems in their descriptions, the ports,
+the firewall's settings, the `setcap` step and real-time scheduling. Each
+line is OK, WARN, FAIL or SKIP with a fix; some name the section here
+to read. It only listens, apart from a test group it joins
+and a small packet a second to it; it sends no PTP and changes no
+setting. Every check and what it can see on each system is in
+[COMMAND.md](COMMAND.md#anyway-doctor).
 
 ## Linux: permission for PTP's ports
 
@@ -91,15 +104,22 @@ interface is on Wi-Fi)`; under `--ptp-profile st2059-2` the reason is
    network (VLAN): PTP here is multicast and is not routed.
 
 **This machine took over when you expected it to follow.** On a wired
-link the command serves time when it hears no master at all, as a clock
-of last resort (priority 255, which every configured device outranks),
-and says so:
+link the command serves time whenever its clock is the best on the
+network: it announces priority1 250, priority2 128 and its true quality
+(clockClass 248, accuracy unknown), which ranks it behind any clock
+announcing priority1 249 or less (simulated), and says so:
 
     PTP: took over as grandmaster, serving its own time
 
-If a device should have been the master, it was not heard (see the list
-above). Add `--no-serve` to only follow: then it never serves. When a
-real master appears it is followed and this machine yields:
+A device should have been the master but was not heard (see the list
+above), or it announces priority1 251 or more, or 250 with a quality or
+priority2 no better than this machine's (the best master clock algorithm
+compares priority1 first, then quality, then priority2; a Dante AVIO in
+AES67 mode announced 249 on our bench, and is followed in simulation).
+Add `--no-serve` to only follow: then it never serves. When a better
+clock appears (a lower
+priority1, such as a Dante unit or a GPS-locked grandmaster, or better
+quality at the same priority1) it is followed and this machine yields:
 `PTP: yielded to {grandmaster}`.
 
 **A master is heard but sends no Sync.** A master that announces itself

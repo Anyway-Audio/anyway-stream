@@ -10,6 +10,7 @@ mod card;
 #[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 mod card_report;
 mod delivery_report;
+mod doctor;
 #[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 mod mapping;
 #[cfg(any(target_os = "macos", windows))]
@@ -33,7 +34,7 @@ use anyway_stream::capture::{CaptureSource, DEFAULT_CAPTURE_DELAY_MS};
 use anyway_stream::clock::{ClockModel, MediaClock};
 use anyway_stream::follower::LockState;
 use anyway_stream::net::{self, local_now_ns, LinkKind};
-use anyway_stream::ordinary_clock::{ClockStatus, NotServing, PtpEvent, Role};
+use anyway_stream::ordinary_clock::{ClockStatus, NotServing, PtpEvent, Role, COMPUTER_PRIORITY1};
 use anyway_stream::playout::LinkOffset;
 use anyway_stream::proto::dns;
 use anyway_stream::proto::pcm::Encoding;
@@ -79,8 +80,8 @@ static PTP_ON_LINK_ONLY: AtomicBool = AtomicBool::new(false);
 /// The PTP profiles `--ptp-profile` takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum ProfileArg {
-    /// The AES67 media profile: domain 0 by default; serves when alone
-    /// or with --grandmaster
+    /// The AES67 media profile: domain 0 by default; serves when this
+    /// machine's clock is the best on the network, or with --grandmaster
     Aes67,
     /// SMPTE ST 2059-2, follow only: domain 127 by default (0 to 127);
     /// the master is dropped 3 of its stated Announce intervals after its
@@ -138,18 +139,27 @@ struct Cli {
     #[arg(long, global = true)]
     domain: Option<u8>,
     /// Serve as PTP grandmaster at --priority1 when no better clock is on
-    /// the network (only on a wired link). Without it this machine still
-    /// serves when it hears no master at all, as a clock of last resort
-    /// (priority 255), on a wired link only; see --no-serve
+    /// the network, with an identity from the network card that is the
+    /// same each run (only on a wired link). With --priority1 249 or
+    /// less, taking over from any clock already serving steps the
+    /// network's time to this machine's own. Without it this machine
+    /// still serves whenever its clock is the best on the network: at
+    /// priority1 250 with its true quality (class 248, accuracy unknown):
+    /// any clock announcing priority1 249 or less leads it (a Dante unit
+    /// measured at 249, a GPS-locked grandmaster at 128), and it leads one
+    /// at 251 or more (simulated); on a wired link only, never on Wi-Fi;
+    /// see --no-serve
     #[arg(long, global = true)]
     grandmaster: bool,
     /// Only follow PTP: never serve time, even when no master is heard
-    /// (for `ptp`, `receive` and `send`)
     #[arg(long, global = true, conflicts_with = "grandmaster")]
     no_serve: bool,
-    /// Election priority when --grandmaster is given; lower wins, and
-    /// devices default to 128, so the default here yields to any of them
-    #[arg(long, global = true, default_value_t = 254)]
+    /// Election priority when --grandmaster is given; lower wins. The
+    /// default, 250, is a computer's: behind any clock at 249 or less (a
+    /// Dante unit measured at 249, devices left at 128); 248 or less
+    /// leads such a Dante unit, 127 or less devices at 128 whatever their
+    /// quality
+    #[arg(long, global = true, default_value_t = COMPUTER_PRIORITY1)]
     priority1: u8,
     /// PTP minor version written in every PTP message sent (for `ptp`,
     /// `receive` and `send`): 1 (the default) is IEEE 1588-2019, PTP 2.1;
@@ -208,6 +218,28 @@ enum Command {
         /// 30 s
         #[arg(long, default_value_t = 35)]
         seconds: u64,
+    },
+    /// Check this computer and its network for the usual audio-over-IP
+    /// problems, and print a plain report: each check OK, WARN, FAIL or
+    /// SKIP (not checked), with a fix. Exit status 0 when nothing is
+    /// wrong, 3 with a warning, 4 with a failure. It joins one test group
+    /// and sends a small packet to it each second, asks for RAVENNA
+    /// sessions as `discover` does, and otherwise only listens: no PTP is
+    /// sent and no setting is changed
+    Doctor {
+        /// Listen this many seconds of real time, 1 to 600 [default: 5;
+        /// 130 with --long]
+        #[arg(long, conflicts_with = "long",
+              value_parser = clap::value_parser!(u64).range(1..=600))]
+        seconds: Option<u64>,
+        /// Listen 130 s: long enough for an IGMP querier, which asks every
+        /// 125 s by default, and for devices' SAP announcements (about
+        /// every 30 s)
+        #[arg(long)]
+        long: bool,
+        /// Print the report as one JSON object on standard output
+        #[arg(long)]
+        json: bool,
     },
     /// Follow the PTP grandmaster and report how well
     Ptp {
@@ -600,15 +632,6 @@ fn run(cli: Cli) -> Result<()> {
     options.grandmaster = cli.grandmaster;
     options.priority1 = cli.priority1;
     options.identity = identity;
-    if cli.no_serve && matches!(cli.command, Command::Card { .. }) {
-        return Err(
-            "--no-serve is for `ptp`, `receive` and `send`. `card` does not \
-                    take it: its PTP is started by its own session, which follows only, \
-                    or serves with --grandmaster; serving when alone is not offered \
-                    there yet"
-                .into(),
-        );
-    }
     if let Some(refusal) = card_minor_version_refused(&cli) {
         return Err(refusal.into());
     }
@@ -650,6 +673,25 @@ fn run(cli: Cli) -> Result<()> {
     };
     match cli.command {
         Command::Interfaces | Command::Devices | Command::Part(_) => Ok(()),
+        Command::Doctor {
+            seconds,
+            long,
+            json,
+        } => {
+            let code = doctor::run(doctor::Options {
+                interface,
+                domain,
+                seconds: doctor::listen_seconds(seconds, long),
+                json,
+                lookup: &lookup,
+            });
+            if code != 0 {
+                use std::io::Write as _;
+                let _ = std::io::stdout().flush();
+                std::process::exit(code);
+            }
+            Ok(())
+        }
         Command::Discover { seconds } => discover(interface, seconds, &lookup),
         Command::Ptp { seconds } => ptp(interface, options, seconds),
         Command::Receive {
@@ -880,7 +922,8 @@ fn ptp_line(status: &ClockStatus) -> String {
 
 /// How the flags ask this machine to take part in PTP: preferred with
 /// --grandmaster, never serving with --no-serve, and otherwise serving
-/// when it hears no master, on a wired link; writing minorVersionPTP
+/// whenever its clock is the best on the network (priority1 250,
+/// true quality), on a wired link; writing minorVersionPTP
 /// `minor_version`.
 fn ptp_config(options: PtpOptions, no_serve: bool, minor_version: u8) -> PtpConfig {
     let mut config = if options.grandmaster {
@@ -888,7 +931,7 @@ fn ptp_config(options: PtpOptions, no_serve: bool, minor_version: u8) -> PtpConf
     } else if no_serve {
         PtpConfig::follow(options.domain)
     } else {
-        PtpConfig::serve_if_alone(options.domain)
+        PtpConfig::serve_by_quality(options.domain)
     };
     config.identity = options.identity;
     config.ptp_minor_version = minor_version;
@@ -1067,12 +1110,12 @@ fn ptp_serve_line(status: &ClockStatus, link: LinkKind) -> String {
             format!("serving; {} slow Sync sends", status.late_sync_stamps)
         }
         (true, ..) => "serving".to_string(),
-        (_, Role::Follower, None) => "following; serves if the master goes".to_string(),
+        (_, Role::Follower, None) => "following; serves if it becomes the best clock".to_string(),
         (_, Role::Follower, Some(why)) => {
             format!("following; not serving: {}", why_not_serving(why, link))
         }
         (_, _, None) if status.lesser_heard.is_some() => "not following it".to_string(),
-        (_, _, None) => "serves if no master is heard".to_string(),
+        (_, _, None) => "serves if no better clock is heard".to_string(),
         (_, _, Some(why)) => format!("not serving: {}", why_not_serving(why, link)),
     };
     format!("{}  ({serving})", ptp_line(status))
@@ -4328,7 +4371,7 @@ mod tests {
         let mut options = PtpOptions::follow(3);
         options.identity = Some(ClockIdentity([7; 8]));
         let by_default = ptp_config(options, false, 0);
-        assert_eq!(by_default.serve, Serve::IfAlone);
+        assert_eq!(by_default.serve, Serve::ByQuality);
         assert_eq!(by_default.domain, 3);
         assert_eq!(by_default.identity, Some(ClockIdentity([7; 8])));
         assert_eq!(ptp_config(options, true, 0).serve, Serve::Never);
@@ -4338,6 +4381,32 @@ mod tests {
             ptp_config(options, false, 0).serve,
             Serve::Prefer { priority1: 100 }
         );
+    }
+
+    #[test]
+    fn grandmaster_is_at_the_computer_priority_unless_asked_and_every_command_takes_no_serve() {
+        let parsed = |args: &[&str]| Cli::try_parse_from([&["anyway"], args].concat());
+        let cli = parsed(&["--grandmaster", "ptp"]).unwrap();
+        assert_eq!(cli.priority1, 250);
+        let mut options = PtpOptions::follow(0);
+        options.grandmaster = cli.grandmaster;
+        options.priority1 = cli.priority1;
+        assert_eq!(
+            ptp_config(options, false, 1).serve,
+            Serve::Prefer { priority1: 250 }
+        );
+        assert_eq!(
+            parsed(&["--grandmaster", "--priority1", "100", "ptp"])
+                .unwrap()
+                .priority1,
+            100
+        );
+        // `card` takes --no-serve as the others do.
+        for command in [&["card"][..], &["ptp"], &["receive", "x"], &["send"]] {
+            let cli = parsed(&[&["--no-serve"], command].concat()).unwrap();
+            assert!(cli.no_serve, "{command:?}");
+        }
+        assert!(parsed(&["--no-serve", "--grandmaster", "card"]).is_err());
     }
 
     #[test]
@@ -4521,7 +4590,7 @@ mod tests {
         }
         // AES67 as before.
         let config = ptp_config_with_profile(options, false, 0, PtpProfile::Aes67Media);
-        assert_eq!(config.serve, Serve::IfAlone);
+        assert_eq!(config.serve, Serve::ByQuality);
         assert_eq!(config.profile, PtpProfile::Aes67Media);
         assert_eq!(follow_only_words(false), "--no-serve given");
         assert!(follow_only_words(true).contains("st2059-2"));

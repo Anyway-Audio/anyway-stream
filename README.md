@@ -31,35 +31,89 @@ It is one of three open projects that fit together:
 The name: Dante wrote the *Inferno* first. This is the other end of the poem.
 
 Licensed under the [GNU Affero General Public License, version 3 or
-later](LICENSE) (AGPL-3.0-or-later) from the next release on, the first after
-`0.1.0-beta.2`. Releases already published keep their licence: MPL-2.0 from
+later](LICENSE) (AGPL-3.0-or-later) from `0.1.0-beta.3` on, the first
+release after the old crates' `0.1.0-beta.2`. Releases already published under the old names keep their licence: MPL-2.0 from
 `0.1.0-alpha.3` to `0.1.0-beta.2`, MIT or Apache-2.0 before that. Commercial
 licences are offered too ([COMMERCIAL.md](COMMERCIAL.md)); see "Licence" at
 the end.
 
-On crates.io as beta 1 while it is tested against hardware: `anyway-stream-proto`
+On crates.io as a beta while it is tested against hardware: `anyway-stream-proto`
 and `anyway-dns` are frozen, while `anyway-stream` and `anyway-stream-audio` may
 still change before the 1.0 release candidate (see
 [docs/stability.md](docs/stability.md)); the sound cards stay alpha. The
-library: `anyway-stream = "0.1.0-beta.2"` (with `anyway-stream-audio` 0.1.0-beta.2,
-`anyway-stream-proto` 0.1.0-beta.2 and `anyway-dns` 0.1.0-beta.1). What changed, crate by crate:
+library: `anyway-stream = "0.1.0-beta.4"` (with `anyway-stream-audio` 0.1.0-beta.4,
+`anyway-stream-proto` 0.1.0-beta.4 and `anyway-dns` 0.1.0-beta.2). What changed, crate by crate:
 [CHANGELOG.md](CHANGELOG.md).
 
-The command: `cargo install anyway-cli@0.1.0-beta.3`, or build it from
-this repository with `cargo build --release -p anyway-cli` (the program
-is `target/release/anyway`). The first `cargo install` takes minutes: it
-downloads the crates and the crates.io index. The compile itself takes
-under a minute on a recent machine. The project's own crates are held to exact
-versions, so a later library cannot break an earlier command.
+The command, `anyway`: see "Install" below.
 
 New to it? [docs/first-hour.md](docs/first-hour.md) goes from a fresh account to
 hearing a device and sending it a tone.
 
-`anyway card` on macOS also needs the sound card's plug-in, which
-`cargo install` does not provide. It is built and installed from a clone
-of this repository:
+## Install
+
+Three ways to get the `anyway` command, the first needing no Rust.
+
+**1. A prebuilt binary.** From 0.1.0-beta.4 on, each release's page has the
+command for Linux on x86-64 and arm64 (built on Ubuntu 22.04, so for
+glibc 2.35 or later: Debian 12 and Raspberry Pi OS 64-bit of the same
+date or later, current Fedora; run on those UNVERIFIED until the first
+release), macOS on Apple silicon, and Windows on x86-64, with a
+`SHA256SUMS` file. On Linux and
+macOS, `scripts/install.sh` picks the right archive, checks it against
+`SHA256SUMS`, and installs `anyway` into `~/.local/bin`:
+
+    curl -fsSL https://raw.githubusercontent.com/Anyway-Audio/anyway-stream/main/scripts/install.sh -o install.sh
+    less install.sh                   # read it first
+    sh install.sh                     # or: sh install.sh --version 0.1.0-beta.4 --prefix ~/apps/anyway
+
+`--version` picks a release (default: the newest that has a binary for
+the machine, pre-releases included), `--prefix DIR` installs into
+`DIR/bin`. The script never runs `sudo`. On Linux it ends by printing the
+one line it leaves to you (see "On a fresh Linux machine" for why):
+
+    sudo setcap cap_net_bind_service,cap_sys_nice+ep ~/.local/bin/anyway
+
+Run it again after each reinstall or update. What the binaries leave out
+and how they are labelled:
+
+- They are built without the PipeWire sound card (`send --card`,
+  `receive --card`), which needs the build below with `--features pipewire`.
+- macOS: not signed with a Developer ID or notarized yet. Installed by the
+  script it runs as it is (curl does not mark it as downloaded); a copy
+  fetched with a browser is stopped by Gatekeeper until
+  `xattr -d com.apple.quarantine anyway`. Intel Macs: build from source.
+- Windows: a `.zip` on the release page, **not supported yet** (see
+  "Platforms"): it is built and tested on loopback only.
+- By hand instead of the script: download the archive and `SHA256SUMS`,
+  check it with `grep ' anyway-<version>-<target>' SHA256SUMS | sha256sum -c`
+  (macOS: `shasum -a 256 -c`), unpack it, and copy `anyway` onto your
+  `PATH`. Each archive holds `LICENSE`, `README.md`, `CHANGELOG.md`,
+  `COMMERCIAL.md`, `TRADEMARKS.md` and `THIRD-PARTY-NOTICES.txt` (the
+  licences of the crates linked in).
+
+**2. From crates.io**, with Rust 1.88 or later and, on Linux, the ALSA
+development files (`alsa-lib-devel` on Fedora, `libasound2-dev` on Debian
+and Ubuntu). While the project is in pre-release the version must be named:
+
+    cargo install anyway-cli@0.1.0-beta.4
+
+The first `cargo install` takes minutes: it downloads the crates and the
+crates.io index. The compile itself takes under a minute on a recent
+machine. The program is `~/.cargo/bin/anyway`; on Linux it needs the same
+`setcap` line, with that path. The project's own crates are held to exact
+versions, so a later library cannot break an earlier command.
+
+**3. From source**, from a clone of this repository:
 
     git clone https://github.com/Anyway-Audio/anyway-stream && cd anyway-stream
+    cargo build --release -p anyway-cli                       # target/release/anyway
+    cargo build --release -p anyway-cli --features pipewire   # Linux, with the PipeWire card
+
+`anyway card` on macOS also needs the sound card's plug-in, which neither
+the binaries nor `cargo install` provide. It is built and installed from
+the clone:
+
     macos-driver/build.sh
     sudo macos-driver/install.sh      # restarts Core Audio: all sound stops for a moment
 
@@ -91,7 +145,7 @@ the command: they stay alpha, and change on their own schedule. How to
 build and use them is unchanged: [macos-driver/docs/sound-card.md](macos-driver/docs/sound-card.md)
 and [docs/linux-sound-card.md](docs/linux-sound-card.md).
 
-**Versions.** The path was alpha.N, now `0.1.0-beta.2`, then release
+**Versions.** The path was alpha.N, now `0.1.0-beta.4`, then release
 candidates, then 1.0. 1.0 needs ST 2110-30, ST 2022-7 and Windows support.
 Of these, ST 2022-7 is built so far for sending and, in the library only,
 for receiving, tested on loopback only (see "Sending on two networks"
@@ -120,7 +174,33 @@ Older entries below use the names of their time (`paradiso`, `paradiso-proto`,
 `paradiso-dns`, `paradiso-audio`, the `paradiso` command); the names are
 listed under "Renamed" in [CHANGELOG.md](CHANGELOG.md).
 
-Since the old crates' 0.1.0-beta.2, in 0.1.0-beta.3 (unreleased; see [CHANGELOG.md](CHANGELOG.md)):
+What changed in 0.1.0-beta.4 (see [CHANGELOG.md](CHANGELOG.md); `anyway-dns` and the Mac card crates are unchanged):
+
+- **Breaking** for scripts, the `anyway` command: `ptp`, `receive` and
+  `send` serve by quality by default (were: a clock of last resort at
+  255/255), `card` does too (was: follow only unless `--grandmaster`) and
+  takes `--no-serve`, `--priority1` defaults to 250 (was 254), and the status
+  words read `(following; serves if it becomes the best clock)` and `(serves
+  if no better clock is heard)` (were `serves if the master goes` and
+  `serves if no master is heard`) (#95).
+- Changed: by default an Anyway clock now serves whenever it is the best
+  clock on the network, announcing priority1 250 and priority2 128 with its
+  true quality, so a device at 249 or better leads it; the card bridge does
+  the same (**Breaking** on the wire for a library user who upgrades with no
+  code change). A computer joining a better clock follows it first, so
+  nothing steps (#95).
+- Added: a machine measures how steady its own clock is against a better
+  one and announces it as offsetScaledLogVariance; `PtpService::clock_property()`
+  reports the clock property (#95).
+- Fixed: a sound device with no clock of its own (ALSA `null`) is found and
+  held to its rate instead of resyncing every few blocks;
+  `Output::paced` and `Input::paced` say whether it was (#97).
+- Fixed: `Debug` output of `SapPacket`, `rtsp::Response` and discovered
+  sessions leaves `a=crypto` inline keys out (#90).
+- Removed: the `legacy/` pointer crates (#91). CI job renames (#92); lint,
+  docs and fuzz-oracle fixes (#94).
+
+What changed in 0.1.0-beta.3 (the old crates' 0.1.0-beta.2 to the first `anyway-*` release):
 
 - Renamed: Paradiso is now Anyway Stream, and its sound card Anyway Card.
   Crates: `paradiso` to `anyway-stream`, `paradiso-proto` to
@@ -932,9 +1012,20 @@ Use a wired interface on the same switch as the devices (`anyway interfaces`
 lists addresses; pass one with `--interface`). Dante devices need AES67 mode
 switched on in Dante Controller.
 
-Since 0.1.0-alpha.5, `ptp`, `receive` and `send` serve PTP as a clock of
-last resort on a wired link when no master is heard, unless given
-`--no-serve`; 0.1.0-alpha.4 served only with `--grandmaster`.
+`ptp`, `receive`, `send` and `card` serve PTP on a wired link whenever
+this machine's clock is the best on the network, unless given
+`--no-serve`: they announce priority1 250, priority2 128 and the clock's
+true quality (clockClass 248, accuracy unknown). A computer's
+free-running, software-timestamped clock is not more accurate than a
+device's, so priority1 250 ranks it behind any clock announcing 249 or
+less: the Dante AVIO in AES67 mode measured on our bench (249) or a
+GPS-locked grandmaster left at 128 leads. A device announcing 251 or
+more is led by a computer; at 250, quality, then priority2, then
+identity decide, so a device there with a better quality leads.
+Simulated in the library's tests; only the AVIO has been
+measured. (From 0.1.0-alpha.5 to 0.1.0-beta.3 they served only as a
+clock of last resort, priority 255, and `card` only with
+`--grandmaster`.)
 
 Under an SMPTE ST 2059-2 grandmaster, `--ptp-profile st2059-2` (for
 `ptp`, `receive` and `send`; the default is `aes67`) follows by that
@@ -1330,8 +1421,8 @@ RAVENNA device, a stream sent from macOS played by the adapter. A stream
 sent over Wi-Fi reaches a Dante receiver in pieces. The record is in
 [docs/hardware-testing.md](docs/hardware-testing.md).
 
-`--grandmaster` is a clock of last resort: its default priority (254)
-yields to any real device, and it never serves time unless asked to.
+`--grandmaster` serves at `--priority1` (default 250, a computer's; 248 or
+less leads a Dante unit at 249).
 Its identity comes from the network card, so it is the same clock each
 run (except over Wi-Fi on macOS, which hides the card's address;
 `--clock-id` sets one by hand). When the grandmaster changes, a sender
@@ -1750,10 +1841,11 @@ What Anyway Stream bounds:
   the grandmaster's identity can pull the time given. Anyway Stream does not
   prevent this; it says when the master looks contested.
 - PTP serving is refused on Wi-Fi and on a link not known to be wired.
-  Otherwise it serves only as a clock of last resort (priority 255/255)
-  unless asked. Known gap: on macOS an Android phone tethering over USB
-  probably reads as wired (not verified), as a tether on `cdc_ether`
-  does on Linux.
+  Otherwise it serves whenever its clock is the best on the network, at
+  priority1 250 with its true quality: behind any clock announcing 249
+  or less, ahead of any announcing 251 or more (simulated). Known gap:
+  on macOS an Android phone tethering over USB probably reads as wired
+  (not verified), as a tether on `cdc_ether` does on Linux.
 - What was dropped or left out is counted.
 
 ST 2022-7 receive (`ReceiveSession::start_redundant`, library only)

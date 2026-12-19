@@ -21,7 +21,7 @@ body:
     attributes:
       label: Version or commit
       description: "`anyway --version`, the crate version from Cargo.lock, or `git rev-parse --short HEAD` if built from this repository."
-      placeholder: anyway-stream 0.1.0-beta.3, or commit 1a2b3c4
+      placeholder: anyway-stream 0.1.0-beta.4, or commit 1a2b3c4
     validations:
       required: true
   - type: input
@@ -66,6 +66,14 @@ body:
       render: text
     validations:
       required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of anyway doctor (if your version has it)
+      description: "`anyway doctor --interface ADDRESS` on the machine with the problem (after 0.1.0-beta.4). It checks the link, multicast, PTP, the firewall and the permissions in 5 s. Redacted as above."
+      render: text
+    validations:
+      required: false
   - type: dropdown
     id: severity
     attributes:

@@ -37,10 +37,10 @@ run (the lines the command printed) is welcome too.
 
 ## What to run
 
-**Use 0.1.0-beta.3 (the current release) or later.** 0.1.0-alpha.4 does not have
+**Use 0.1.0-beta.4 (the current release) or later.** 0.1.0-alpha.4 does not have
 `--no-serve` and prints no `Counted:` line, so the commands below would
 be refused by it. Install the command with
-`cargo install anyway-cli@0.1.0-beta.3`; the bench tool is not
+`cargo install anyway-cli@0.1.0-beta.4`; the bench tool is not
 published, so build it (and, if you like, the command) from a checkout:
 
     git clone https://github.com/Anyway-Audio/anyway-stream && cd anyway-stream
@@ -68,8 +68,12 @@ every command as `--interface ADDRESS`.
 
 **Do not let Anyway Stream serve time on a network with other gear unless you
 mean to.** Add `--no-serve` to every command below: it then only follows
-the network's clock. Without it, on a wired link with no master heard, a
-`anyway` command serves time as a clock of last resort.
+the network's clock. Without it, on a wired link, an `anyway` command
+serves time whenever its clock is the best on the network, at priority1
+250 with its true quality: behind any clock announcing priority1 249 or
+less (a Dante unit in AES67 mode announced 249 on our bench), ahead of a
+device announcing 251 or more (simulated; only that Dante unit has been
+measured).
 
 1. **The clock**, two minutes:
 
@@ -142,7 +146,14 @@ the network's clock. Without it, on a wired link with no master heard, a
    `Stopped after`), what the device's software showed (latency, clock
    warnings), and whether the tone played without breaks.
 
-With each report, say: the version (`anyway --version`) or commit; the
+With each report, paste the output of `anyway doctor --interface
+ADDRESS` run as yourself, and on Linux and macOS of `sudo anyway doctor
+--interface ADDRESS --long` too, which is the run that checks for an
+IGMP querier (versions after 0.1.0-beta.4). Under `sudo` the
+`permissions` check is skipped, as root has every permission: the first
+run is the one that checks the `setcap` step. Between them they answer
+most of the questions below. It holds addresses and clock identities:
+see the next section. Then say: the version (`anyway --version`) or commit; the
 system and its version, the machine (Apple silicon or Intel, x86-64 or
 ARM) and its network adapter; the devices (maker, model, firmware, mode),
 which one is the PTP master, and the switch (maker, model, IGMP

@@ -22,6 +22,19 @@ it names. Where a step has a known problem, a link goes to
 
 ## Install
 
+From 0.1.0-beta.4 on, Linux (x86-64, arm64) and Apple silicon Macs can
+skip steps 1 to 3 and install a prebuilt `anyway` into `~/.local/bin`:
+
+    curl -fsSL https://raw.githubusercontent.com/Anyway-Audio/anyway-stream/main/scripts/install.sh -o install.sh
+    less install.sh      # read it first
+    sh install.sh
+
+If `~/.local/bin` is not on your `PATH` (the script says so), add it:
+`export PATH="$HOME/.local/bin:$PATH"` in `~/.profile`, then open a new
+terminal (some systems need a new login). Then go on with step 4. On
+Linux, the `setcap` line below names `~/.local/bin/anyway`, which the
+script prints. More, and what the binaries leave out: README, "Install".
+
 1. Install Rust with rustup (version 1.88 or later):
 
        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
@@ -35,7 +48,7 @@ it names. Where a step has a known problem, a link goes to
    (`cargo install` skips pre-releases otherwise) (the current one is at
    the top of the [README](../README.md)):
 
-       cargo install anyway-cli@0.1.0-beta.3
+       cargo install anyway-cli@0.1.0-beta.4
 
    The first install takes minutes: it downloads the crates and the
    crates.io index. The program is `~/.cargo/bin/anyway`.
@@ -160,14 +173,24 @@ a device on the network is the clock and Anyway Stream only follows it. With
 `--no-serve`, Anyway Stream only ever follows: it never offers time, which makes
 it a slave-only ordinary clock in IEEE 1588's terms (2019, 9.2.2.1).
 
-Leave `--no-serve` off when no other PTP clock is on the network. Then
-Anyway Stream serves time as a clock of last resort (the lowest priority, 255),
-but only on a wired link, and only if it hears no master at all. A Dante
-device with AES67 mode on normally is the clock, so on this page
-`--no-serve` is the safe choice. If the commands above say `PTP no master`
-for more than a few seconds, drop `--no-serve` and try again.
+Without `--no-serve`, Anyway Stream serves time on a wired link whenever its
+clock is the best on the network, as PTP's best master clock algorithm
+decides: it announces priority1 250 and its true quality (clockClass
+248: no outside time reference; accuracy unknown). That ranks it behind
+any clock announcing priority1 249 or less, such as the Dante device in
+AES67 mode measured on our bench (249) or a GPS-locked grandmaster left
+at 128, which then stay the clock (simulated; only that Dante device has
+been measured). A device announcing 251 or more would follow the
+computer, and one at 250 would unless its quality is better. It never
+serves on Wi-Fi. On this page only following is needed, so `--no-serve`
+keeps it simple. If the commands above say `PTP no
+master` for more than a few seconds, drop `--no-serve` and try again.
 
 ## Five likely problems
+
+`anyway doctor --interface ADDRESS` (after 0.1.0-beta.4) checks for
+most of these at once, and says what to do for each one it finds
+([COMMAND.md](COMMAND.md#anyway-doctor)).
 
 1. **`error: PTP needs UDP ports 319 and 320 ...`** (Linux): the `setcap`
    line, repeated after the install.
@@ -185,8 +208,9 @@ for more than a few seconds, drop `--no-serve` and try again.
 
 ## Reporting a problem
 
-Say which section of this page or of TROUBLESHOOTING.md you tried, then
-open an issue with the bug report form at
+Say which section of this page or of TROUBLESHOOTING.md you tried, and
+paste the output of `anyway doctor --interface ADDRESS` if your version
+has it, then open an issue with the bug report form at
 <https://github.com/Anyway-Audio/anyway-stream/issues/new/choose>. It asks for
 the version, the system, the network, the command and its closing lines.
 Replace addresses, host names and clock identities you want to keep

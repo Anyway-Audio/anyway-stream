@@ -16,17 +16,17 @@ name = "anyway"
 path = "src/main.rs"
 
 [dependencies]
-anyway-stream = { path = "../../crates/anyway-stream", version = "=0.1.0-beta.3" }
+anyway-stream = { path = "../../crates/anyway-stream", version = "=0.1.0-beta.4" }
 clap = { version = "4", features = ["derive"] }
 ctrlc = "3"
 toml = "0.8"
 serde = { version = "1", features = ["derive"] }
-anyway-card-bridge = { path = "../../crates/anyway-card-bridge", version = "=0.1.0-beta.3" }
-anyway-stream-audio = { path = "../../crates/anyway-stream-audio", version = "=0.1.0-beta.3" }
+anyway-card-bridge = { path = "../../crates/anyway-card-bridge", version = "=0.1.0-beta.4" }
+anyway-stream-audio = { path = "../../crates/anyway-stream-audio", version = "=0.1.0-beta.4" }
 
 [dev-dependencies]
 # Constructors of the bridge's values, for the tests of `anyway card`.
-anyway-card-bridge = { path = "../../crates/anyway-card-bridge", version = "=0.1.0-beta.3", features = ["test-support"] }
+anyway-card-bridge = { path = "../../crates/anyway-card-bridge", version = "=0.1.0-beta.4", features = ["test-support"] }
 
 [features]
 # Sound cards in PipeWire that run at the network's rate: one programs
@@ -34,6 +34,13 @@ anyway-card-bridge = { path = "../../crates/anyway-card-bridge", version = "=0.1
 # (`anyway receive --card`). Linux only; needs PipeWire's development files
 # and libclang to build.
 pipewire = ["dep:pipewire", "anyway-card-bridge/pipewire"]
+
+# `anyway doctor` on Linux and macOS: the received DSCP (IP_RECVTOS), the
+# kernel's clock state, the process's permissions, and a raw socket to
+# hear IGMP queries. The versions the library already brings in.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+socket2 = { version = "0.5", features = ["all"] }
 
 # The Mac sound card (`anyway card`): the library of the program that owns it.
 [target.'cfg(target_os = "macos")'.dependencies]

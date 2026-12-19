@@ -6,7 +6,7 @@ Copyright (C) 2026 Chase Fiore
 # The `anyway` command
 
 A reference for every subcommand, flag, default and exit code of the
-`anyway` command (crate `anyway-cli`), version 0.1.0-beta.2.
+`anyway` command (crate `anyway-cli`), version 0.1.0-beta.4.
 
 **The flags are not frozen during beta.** By the owner's ruling of
 2026-12-16 they may change in any beta, each time with a note in the
@@ -29,60 +29,103 @@ Read them before running the command on a network that carries live audio.
 * A command that follows PTP (`ptp`, `receive` of a stream that names a
   PTP clock, `send` without `--free-run`, `card`) **sends Delay_Req** to
   the master it follows.
-* **By default these commands can also serve time.** With no PTP master
-  heard for 6 s (three Announce intervals), a command that can serve takes
-  the role of a clock of last resort (priority1 and priority2 255), on a
-  wired link only, and sends Announce, Sync and Follow_Up. Pass
-  `--no-serve` on any network with other PTP gear (Dante, AES67 devices):
-  then it only follows. `--grandmaster` instead serves at `--priority1`
-  (default 254, priority2 128) when no better clock is heard. Neither
-  serves on a wifi link or a link of unknown kind. The exact rules are in
-  the table below.
-* `discover`, `interfaces` and `devices` never send PTP. `send --free-run`
-  sends none either.
+* **By default these commands can also serve time, and the best clock
+  leads.** A command that can serve listens 6 s (three Announce
+  intervals); then, on a wired link only, it serves whenever its clock is
+  the best on the network by PTP's best master clock algorithm (IEEE
+  1588-2019 9.3), and follows any better one. It announces priority1 250,
+  priority2 128 and its true quality: clockClass 248 (no outside time
+  reference), clockAccuracy unknown (0xFE), and offsetScaledLogVariance
+  not computed (0xFFFF) until it has followed a better clock for half a
+  minute, then its steadiness as measured against it (see the CHANGELOG,
+  "PTP, this machine's steadiness"). A computer's software-timestamped,
+  free-running clock
+  is not more accurate than a device's hardware clock, so it announces
+  priority1 250. The algorithm compares priority1 first: a clock at 250
+  ranks behind any clock announcing 249 or less (the Dante AVIO measured
+  on our bench announces 249, see "Clocks with Dante gear" below; a
+  GPS-locked grandmaster left at the default 128), and leads any clock
+  announcing 251 to 255 (a clock of last resort, at 255, included). At
+  250, the quality decides, then priority2, then the identity: a device
+  at 250 with a better class, accuracy, variance or priority2 leads, one
+  stating no better quality (variance 0xFFFF against a computer's
+  measured one) follows; among computers running Anyway, the steadier as
+  measured against a better clock, then the lower identity. A device
+  announcing 251 or more is led by a computer. All of this is simulated
+  in the library's tests; only the AVIO has been measured, and no
+  computer has served beside it on the bench yet. Pass `--no-serve` to
+  only follow. `--grandmaster` instead serves at `--priority1` (default
+  250, priority2 128) with an identity from the network card. None of
+  them serves on a wifi link or a link of unknown kind. The exact rules
+  are in the table below.
+* `discover`, `interfaces`, `devices` and `doctor` never send PTP. `send
+  --free-run` sends none either.
 
 | Command and flags | With a master heard | With no master heard | Errors |
 |---|---|---|---|
-| `ptp` | follows (sends Delay_Req) | after 6 s serves as last resort, domain `--domain` (default 0), if wired | none: it reports and goes on |
+| `ptp` | follows a better clock (sends Delay_Req); serves if its own is better | after 6 s serves, domain `--domain` (default 0), if wired | none: it reports and goes on |
 | `ptp --no-serve` | follows | listens, never serves | none |
-| `ptp --grandmaster` | follows if the master is better than `--priority1`, else serves | after 6 s serves at `--priority1`, if wired | none |
+| `ptp --grandmaster` | follows if the master is better at `--priority1`, else serves | after 6 s serves at `--priority1`, if wired | none |
 | `ptp --ptp-profile st2059-2` | follows | listens, never serves (`--no-serve` is implied) | `--grandmaster` and a domain over 127 are refused |
-| `send` | follows | after 6 s serves as last resort, if wired, and the stream goes out on that time | on wifi or an unknown link: after 15 s, no time, error |
+| `send` | follows a better clock, else serves | after 6 s serves, if wired, and the stream goes out on that time | on wifi or an unknown link: after 15 s, no time, error |
 | `send --no-serve` | follows | listens 15 s, then stops with an error that names `--grandmaster` and `--free-run` | yes, as stated |
 | `send --grandmaster` | follows if better | after 6 s serves at `--priority1`, if wired | on wifi or unknown: as `send` |
 | `send --ptp-profile st2059-2` | follows | error after 15 s, as `--no-serve` | yes |
 | `send --free-run` | no PTP is started | no PTP is started | none |
-| `receive` (stream names a PTP clock, no `--stream-clock`, media clock derived from the reference) | follows | after 6 s serves as last resort, **on the domain written in the stream's description, not `--domain`** (when it names one), if wired | none: it waits up to 15 s for a time, then goes on |
+| `receive` (stream names a PTP clock, no `--stream-clock`, media clock derived from the reference) | follows a better clock, else serves | after 6 s serves, **on the domain written in the stream's description, not `--domain`** (when it names one), if wired | none: it waits up to 15 s for a time, then goes on |
 | `receive --no-serve` or `--ptp-profile st2059-2` | follows | listens, never serves | none |
 | `receive` with `--stream-clock`, a stream that names no PTP clock, or a media clock that is the sender's own (`mediaclk:sender`) | no PTP is started | no PTP is started | none |
-| `card` (macOS) | follows | does not serve unless `--grandmaster` | `--no-serve`, `--ptp-minor-version 1`, `--ptp-profile st2059-2` refused |
+| `card` (macOS) | follows a better clock, else serves | after 6 s serves, if wired | `--ptp-minor-version 1`, `--ptp-profile st2059-2` refused |
+| `card --no-serve` | follows | listens, never serves; sends wait 15 s for a lock, then stop with an error | yes, as stated |
 
-Where each rule is in the code: serving when alone is `serve_if_alone`
-unless `--no-serve` (`tools/anyway-cli/src/main.rs:672-679`); ST 2059-2
-forces follow-only (`main.rs:733`); the 6 s listen is `LISTEN_NS`
-(`crates/anyway-stream/src/ordinary_clock.rs:44`); `send` waits 15 s for a time
-and errors (`main.rs:2614-2625`); `receive` starts PTP only under the three
-conditions above and takes the domain from the description
-(`main.rs:1661-1669`), and does not stop when the 15 s wait ends
-(`main.rs:1673-1675`).
+Where each rule is in the code: serving by quality is `serve_by_quality`
+unless `--no-serve` (`ptp_config` in `tools/anyway-cli/src/main.rs`; for
+`card`, `BridgeConfig::serve_by_quality` in `anyway-card-bridge`); ST 2059-2
+forces follow-only (`ptp_config_with_profile` in `main.rs`); the 6 s
+listen is `LISTEN_NS` (`crates/anyway-stream/src/ordinary_clock.rs`);
+`send` waits 15 s for a time and errors (`send` and `wait_for_lock` in
+`main.rs`); `receive` starts PTP only under the three conditions above,
+takes the domain from the description, and does not stop when the 15 s
+wait ends (`receive` in `main.rs`).
 * Other traffic: `send` sends the stream's RTP to its group (UDP, `--port`)
   and announces it over SAP to 239.255.255.255 port 9875 (not for a
   unicast `--dest`). `discover` and `receive` by name send multicast DNS
   queries to 224.0.0.251 port 5353, or, with `--dns-domain`, unicast DNS
   and RTSP to the addresses the DNS server gives.
+  `doctor` joins the test group 239.255.65.68 and sends it one small UDP
+  packet a second (port 50867, time to live 1, marked DSCP 34), joins
+  the PTP, SAP and multicast DNS groups to listen, and asks for RAVENNA
+  sessions as `discover` does; the rest of what it does is listening.
 
 Usage: `anyway-stream [OPTIONS] <COMMAND>`. The options of the next section may
 come before or after the subcommand.
+
+### Clocks with Dante gear
+
+Measured on our bench (`docs/hardware-testing.md`): a Dante AVIO in
+AES67 mode announces priority1 249, priority2 120, clockClass 248 and
+clockAccuracy unknown, the same quality as a computer. The best master
+clock algorithm compares priority1 first (IEEE 1588-2019 9.3.4), so an
+Anyway clock at 250 ranks behind such a unit, and the unit leads; the
+computers follow it (simulated in the library's tests; not yet tried on
+the bench with a computer serving). A disciplined grandmaster left at
+the default 128, such as a GPS-locked appliance, ranks ahead of both: at
+128 against 249 it leads the Dante unit on priority1 alone, whatever
+its quality (also simulated, not yet tried on the bench). Only those
+AVIOs have been seen; other Dante devices, and what a unit set as
+Preferred Leader in Dante Controller announces, have not been measured.
+`--grandmaster --priority1 248` or less would put a computer ahead of
+such a unit: do so only on purpose.
 
 ## Options for every subcommand
 
 | Flag | Default | Meaning |
 |---|---|---|
 | `--interface <ADDR>` | the first interface with an IPv4 address; the command says which | IPv4 address of the interface to use. `anyway interfaces` lists them. |
-| `--domain <N>` | 0; 127 with `--ptp-profile st2059-2` | **PTP.** PTP domain (0 to 255; 0 to 127 with `st2059-2`). Domain 0 is where AES67 devices usually are. **By default, on domain 0 and without `--no-serve`, a wired machine that hears no master serves as a clock of last resort** (see the table above); pass `--no-serve` on a network with other gear. `receive` uses the domain in the stream's description instead. |
-| `--grandmaster` | off | **PTP, serves time.** Serve as PTP grandmaster at `--priority1` when no better clock is on the network, on a wired link only. Without it, the command still serves when it hears no master at all, as a clock of last resort (priority 255), on a wired link only. Conflicts with `--no-serve`. |
-| `--no-serve` | off | **PTP.** Follow PTP only; never serve time, even when no master is heard. For `ptp`, `receive` and `send`; `card` refuses it. Conflicts with `--grandmaster`. |
-| `--priority1 <N>` | 254 | **PTP.** Election priority (0 to 255) when `--grandmaster` is given. Lower wins; devices default to 128, so the default yields to any of them. |
+| `--domain <N>` | 0; 127 with `--ptp-profile st2059-2` | **PTP.** PTP domain (0 to 255; 0 to 127 with `st2059-2`). Domain 0 is where AES67 devices usually are. **By default, without `--no-serve`, a wired machine serves whenever its clock is the best on the network** (priority1 250, its true quality: see above). `receive` uses the domain in the stream's description instead. |
+| `--grandmaster` | off | **PTP, serves time.** Serve as PTP grandmaster at `--priority1` when no better clock is on the network, on a wired link only, with an identity from the network card (the same each run). With `--priority1` 249 or less, taking over from any clock already serving steps the network's time to this machine's own. Without it, the command still serves whenever its clock is the best on the network, at priority1 250 (behind any clock announcing 249 or less, such as the Dante AVIO measured on our bench; simulated) with its true quality, on a wired link only. Conflicts with `--no-serve`. |
+| `--no-serve` | off | **PTP.** Follow PTP only; never serve time, even when no master is heard. For every command that runs PTP, `card` included. Conflicts with `--grandmaster`. |
+| `--priority1 <N>` | 250 | **PTP.** Election priority (0 to 255) when `--grandmaster` is given. Lower wins. The default is a computer's: behind a Dante unit (249) and any device left at 128. 248 or less leads a Dante unit; 127 or less leads devices at 128 whatever their quality. |
 | `--ptp-minor-version <0\|1>` | 1 | **PTP.** Minor version written in every PTP message sent. 1 is IEEE 1588-2019 (PTP 2.1). 0 is IEEE 1588-2008 (PTP 2.0), for older gear that refuses 2.1. Messages of either are accepted. For `ptp`, `receive` and `send`; `card` writes 2.0 and refuses 1. |
 | `--clock-id <ID>` | from the network card when `--grandmaster` is given; otherwise made up for the run | **PTP.** This machine's PTP clock identity as eight hex bytes, for example `02-00-00-FF-FE-00-00-01`. Set it to run two such clocks on one machine. |
 | `--ptp-profile <aes67\|st2059-2>` | `aes67` | **PTP.** The profile to follow by, for `ptp`, `receive` and `send` (`card` refuses `st2059-2`). `st2059-2` is SMPTE ST 2059-2: follow only (`--grandmaster` is refused), domain 127 by default, and the master is dropped 3 of its stated Announce intervals after its last Announce. It has been tried on loopback only, not against an ST 2059-2 grandmaster. |
@@ -94,7 +137,7 @@ come before or after the subcommand.
 
 The global options mean nothing to `interfaces` and `devices`, which
 read none of them. `discover` reads `--interface`, `--dns-domain` and
-`--dns-server` only.
+`--dns-server` only; `doctor` reads those and `--domain`.
 
 ## `anyway interfaces`
 
@@ -184,7 +227,7 @@ or a sound card input, or what programs play to a PipeWire card.
 | `--seconds <N>` | until Ctrl-C | Stop after this many seconds of real time. |
 
 Without a PTP master, `send` by default listens 6 s, then (on a wired link)
-serves as a clock of last resort and carries on. It waits up to 15 s for a
+serves, as the best clock heard, and carries on. It waits up to 15 s for a
 time and stops with an error that names `--grandmaster` and `--free-run` only
 when it cannot serve: with `--no-serve`, `--ptp-profile st2059-2`, or on a
 wifi or unknown link.
@@ -202,6 +245,15 @@ an elevated prompt ([windows-driver/README.md](../windows-driver/README.md),
 [testers/INSTALL.md](testers/INSTALL.md)). On other systems it stops with
 an error.
 
+Its PTP clock serves as the other commands' does: whenever it is the best
+clock on the network, at priority1 250 (behind any clock announcing 249
+or less; simulated) with its true quality, on
+a wired link only; `--no-serve` to only follow, `--grandmaster` to serve
+at `--priority1`. It writes PTP 2.0 (minorVersionPTP 0), as it always has.
+Its identity is made up for the run unless `--grandmaster` or
+`--clock-id` is given, so it never shares one with an Anyway Route engine
+on the same Mac.
+
 | Flag | Default | Meaning |
 |---|---|---|
 | `--file <FILE>` | none | A mapping file (TOML) of the streams and the card's size. |
@@ -218,10 +270,110 @@ an error.
 | `--rate-mismatch <keep\|match>` | `keep`, or the mapping file's `rate_mismatch` | What the card does about a stream at another rate than its own. `keep`: the card keeps its rate. On the bridge a stream at another rate is silent, with both rates. On the PipeWire cards PipeWire converts as today. `match`: the first stream the card's clock can carry chooses the card's rate, once a run: the card is moved to it if no send is running (added and not removed) and the card offers the rate; otherwise that stream, and any later one at another rate, is silent and says why it `could not be matched`. The Mac's card runs at 48000 Hz only, so under `match` a stream at 44100 Hz says `could not be matched: the card does not offer 44100 Hz`, and the card's real-time thread is not stopped to ask it. In a mapping file: `rate_mismatch = "keep"` or `"match"`, for the whole card only; the flag replaces the file's. |
 | `--force-shared-rate` | off | For the PipeWire cards only. Refused here: `--force-shared-rate: there is no shared graph on this card`. |
 
+## `anyway doctor`
+
+New after 0.1.0-beta.4 (not in that release: build from `main`). Checks
+this computer and the network it is on for the usual audio-over-IP
+problems, and prints one line per check: `OK`, `WARN`, `FAIL`, or `SKIP`
+(not checked or not judged, with why), each with the lines it saw and a
+one-line fix. Paste its output into a report: it answers most of what we
+would ask first.
+
+It reads only, and every check is bounded: the whole run takes the
+listen (5 s by default), or longer only if the system's own tools are
+slower to answer, and each of those is cut off (after 3 s; PowerShell on
+Windows after 8 s). What it sends: a join of the test group
+239.255.65.68 and one small packet a second to it (UDP port 50867, time
+to live 1, so no router passes it on); joins of the PTP group
+224.0.1.129, the SAP group 239.255.255.255 and the multicast DNS group
+224.0.0.251, to listen; and multicast DNS queries for RAVENNA sessions
+and a description from each device that lists one, as `discover` does.
+It sends no PTP (no Delay_Req either, so no path delay is measured), and
+changes no setting: no firewall rule, no interface setting, no clock.
+The test packets go to the switch like any multicast; two machines
+running `doctor` at the same time hear each other's, which shows
+multicast crossing the network between them. On Windows, the first run
+of a new build may bring up the firewall's question whether to let it
+receive; and as on Windows the PTP sockets are opened shared
+(`SO_REUSEADDR`), a PTP datagram sent to this machine alone may reach
+`doctor` instead of another PTP program during the listen.
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--seconds <N>` | 5 | How long to listen, 1 to 600 s of real time. Conflicts with `--long`. |
+| `--long` | off | Listen 130 s: an IGMP querier asks every 125 s by default, and devices repeat SAP announcements about every 30 s, so a short run often misses both. |
+| `--json` | off | Print the report as one JSON object on standard output instead of text (the notice of what is sent still goes to standard error). |
+
+It reads `--interface`, `--domain` (the domain whose master it judges;
+it hears every domain), and `--dns-domain` and `--dns-server` (where to
+look for sessions). Other global flags mean nothing to it.
+
+The checks, always all of them, in this order:
+
+| Check | What it looks at | OK, WARN, FAIL |
+|---|---|---|
+| `interface` | whether the interface is wired or Wi-Fi | WARN on Wi-Fi, or a link not known to be either (VPN, virtual device, tether) |
+| `link` | speed, duplex, MTU | on a wired link: FAIL under 100 Mb/s or at half duplex, WARN with an MTU under 1500. On any other link SKIP, with what was read |
+| `eee` | Energy-Efficient Ethernet on this port | WARN when on (and, on Linux, in use); its sleep and wake add varying delay |
+| `multicast` | the test group: joined, and its packets heard coming back; other machines running `doctor` heard | FAIL when the join is refused or nothing comes back. OK alone shows this machine's own multicast works, not the switch: it says so unless another machine was heard |
+| `igmp` | IGMP queries arriving on this interface (the socket is tied to it), with the querier's address and version | WARN when none is heard; on a run shorter than 125 s it says to use `--long` |
+| `ptp` | every PTP clock heard, on every domain; which leads on `--domain` by the best master clock comparison; the version each writes (2.0 or 2.1); followers heard | WARN when no master is heard, or when two clocks keep announcing as grandmaster; FAIL when masters are only on another domain (and it names the `--domain` to pass) |
+| `ptp-identity` | one port identity (clock identity and port number) sent from more than one address | FAIL: two machines share an identity (a cloned image, or one `--clock-id`). One clock whose ports send from several addresses is fine, and said |
+| `dscp` | the DSCP the leader's Syncs arrive with; and, from another machine running `doctor`, whether its marked test packets keep their mark | OK when the leader's Syncs are marked (46, EF, as AES67 asks, or another mark, which is said), or a peer's 34 arrives as 34; WARN when they arrive unmarked (0) or a peer's mark is changed. From the leader alone it cannot tell a device that does not mark from a switch that clears marks, and says so |
+| `time` | whether this machine's clock is kept by a time service; on Linux, which time programs run (chronyd, ptp4l, phc2sys, ...); the leader's time against this machine's clock, its UTC offset and timescale flags | OK, with the fix as a note, when no time service keeps the clock (audio does not need one); SKIP when it cannot be told (macOS, or a clock kept by phc2sys); WARN when the leader states a UTC offset other than 37 s as valid, or when both say they keep true time on the PTP timescale and are more than a second apart |
+| `sessions` | the streams announced over SAP or listed by RAVENNA devices, and problems in their descriptions: two senders on one multicast address and port (FAIL), one name from two senders, no reference clock, a reference clock that is not the domain's leader or is on a domain with no master, an encoding outside AES67 (L20, F32), a stream left out (protected, or an encoding this build cannot read). One device announcing a stream over SAP and listing it for RAVENNA, or again after a restart, is one sender. Settings only some AES67 devices take (not 48 kHz, not 1 ms packets, more than 8 channels) are listed as notes, not graded | SKIP when none is heard on a run under 35 s; OK, saying so, when none is heard in 35 s or more |
+| `ports` | UDP 319, 320, 5004, 9875 and 5353: free, shared with another program, or held by one that does not share | FAIL when held: on 319 or 320 that is another PTP program (ptp4l or a vendor's service), which matters if Anyway is to take part in PTP on this machine |
+| `firewall` | the firewall's settings, as far as they can be read without root | see the table below |
+| `permissions` | Linux only: whether this program may use ports 319 and 320 (`cap_net_bind_service`, or `net.ipv4.ip_unprivileged_port_start` at 319 or less) | FAIL without; the fix is the `setcap` line with this program's path. SKIP when run as root, which has every permission, with the `setcap` line; SKIP on other systems, which need none |
+| `realtime` | a short-lived thread asks for real-time scheduling as the sending thread does | WARN when refused |
+
+What is not available where:
+
+| Check | Linux | macOS | Windows |
+|---|---|---|---|
+| `interface` | sysfs | system's list of ports | PowerShell, the adapter's media type |
+| `link` | sysfs | `ifconfig` | PowerShell (`Get-NetAdapter`, `Get-NetIPInterface`) |
+| `eee` | `ethtool --show-eee`, wired ports only; SKIP without `ethtool` | the `energy-efficient-ethernet` media option, wired ports only | the adapter's advanced property, where its driver shows one |
+| `igmp` | needs root or `CAP_NET_RAW`; SKIP without | needs root; SKIP without | not built: SKIP |
+| `dscp` | yes | yes | SKIP: the received DSCP is not read on Windows |
+| `time` | the kernel's clock state (glibc builds) | SKIP: whether macOS's time service shows in the kernel's state is not verified | `w32tm /query /status` |
+| `firewall` | firewalld only (`firewall-cmd`): the interface's zone, its ports, services (`ptp`, `mdns`), protocols (`igmp`) and simple rich rules; SKIP, not judged, when the zone has rich rules it does not read (with a source, a limit, and the like), and for other firewalls, which need root to read | the application firewall (`socketfilterfw`): off, on, or blocking all | the profile for this network's category: OK when off; SKIP when on, as whether a rule allows `anyway` is not read |
+| `permissions` | yes | SKIP: not needed | SKIP: not needed |
+
+Not checked anywhere: two machines with the same host name, a switch's
+own settings (snooping, QoS profile), and anything that would need a
+packet capture.
+
+Exit status: 0 when nothing is WARN or FAIL (SKIP does not count), 3
+with at least one WARN and no FAIL, 4 with at least one FAIL; 1 when the
+run could not start (no interface), 2 for refused arguments. A run as
+root says so in its head line (`, run as root`).
+
+The JSON object, for scripts:
+
+    {"schema_version":1,"tool":"anyway doctor","version":"...","os":"linux",
+     "root":false,"interface":{"name":"eth0","address":"192.0.2.10"},
+     "domain":0,"seconds":5,"exit_status":3,
+     "checks":[{"id":"interface","status":"ok","summary":"eth0: wired",
+                "fix":null,"details":[]}, ...],
+     "counts":{"ok":9,"warn":1,"fail":0,"skip":4}}
+
+`schema_version` is raised only if a field is renamed or removed; fields
+and check ids are only added. `checks` holds every id of the table above,
+once each, in that order: a check that is not made on this system, or
+whose part of the run did not come back, is there as `skip`. `status` is
+`ok`, `warn`, `fail` or `skip`; `fix` is a string or `null`; `details` is
+a list of lines. `seconds` is the time actually listened (shorter after
+Ctrl-C). `exit_status` is the process's exit status. The ids are fixed;
+the wording of the lines is not.
+
+The output holds addresses, clock identities and stream names: see
+"What not to paste" in [HELP-WANTED.md](HELP-WANTED.md) before posting it.
+
 ## Exit codes
 
 From `main` in `tools/anyway-cli/src/main.rs`, and from running the
-program with bad arguments:
+program with bad arguments (`doctor` adds 3 and 4, above):
 
 | Code | When |
 |---|---|
@@ -258,6 +410,11 @@ on the network: run them on a test network first.
 anyway interfaces
 anyway devices
 anyway discover --interface 192.0.2.10 --seconds 10
+
+# Check this machine and the network, for 5 s, then for 130 s with root
+# (to hear an IGMP querier); exit status 0, 3 (warnings) or 4 (failures)
+anyway doctor --interface 192.0.2.10
+sudo anyway doctor --interface 192.0.2.10 --long --json > doctor.json
 
 # Follow PTP for a minute and never serve time
 anyway ptp --interface 192.0.2.10 --no-serve --seconds 60

@@ -132,7 +132,7 @@ dependencies = [
 
 [[package]]
 name = "anyway-bench"
-version = "0.1.0-beta.3"
+version = "0.1.0-beta.4"
 dependencies = [
  "anyway-stream",
  "clap",
@@ -152,7 +152,7 @@ dependencies = [
 
 [[package]]
 name = "anyway-card-bridge"
-version = "0.1.0-beta.3"
+version = "0.1.0-beta.4"
 dependencies = [
  "anyway-card",
  "anyway-card-layout",
@@ -168,7 +168,7 @@ version = "0.2.0-alpha.1"
 
 [[package]]
 name = "anyway-card-win"
-version = "0.1.0-beta.3"
+version = "0.1.0-beta.4"
 dependencies = [
  "anyway-card-layout",
  "clap",
@@ -177,7 +177,7 @@ dependencies = [
 
 [[package]]
 name = "anyway-cli"
-version = "0.1.0-beta.3"
+version = "0.1.0-beta.4"
 dependencies = [
  "anyway-card",
  "anyway-card-bridge",
@@ -185,8 +185,10 @@ dependencies = [
  "anyway-stream-audio",
  "clap",
  "ctrlc",
+ "libc",
  "pipewire",
  "serde",
+ "socket2",
  "toml 0.8.23",
 ]
 
@@ -202,7 +204,7 @@ dependencies = [
 
 [[package]]
 name = "anyway-stream"
-version = "0.1.0-beta.3"
+version = "0.1.0-beta.4"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -222,7 +224,7 @@ dependencies = [
 
 [[package]]
 name = "anyway-stream-audio"
-version = "0.1.0-beta.3"
+version = "0.1.0-beta.4"
 dependencies = [
  "anyway-stream",
  "cpal",
@@ -230,14 +232,14 @@ dependencies = [
 
 [[package]]
 name = "anyway-stream-proto"
-version = "0.1.0-beta.3"
+version = "0.1.0-beta.4"
 dependencies = [
  "anyway-dns",
 ]
 
 [[package]]
 name = "anyway-wincapture"
-version = "0.1.0-beta.3"
+version = "0.1.0-beta.4"
 dependencies = [
  "clap",
  "windows",
