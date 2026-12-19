@@ -54,6 +54,49 @@ under them and stay as written.
   packet times out of place at 125 µs all placed (AES67 clause 7.5), by
   a receiver timed from the stream.
 
+### Added: `anyway doctor` (`anyway-cli`)
+
+A new subcommand that checks this computer and its network for the usual
+audio-over-IP problems and prints a plain report, one line per check
+(OK, WARN, FAIL, or SKIP when it cannot be checked here), each with a
+fix: wired or Wi-Fi, link speed, duplex and MTU, Energy-Efficient
+Ethernet; a multicast test group joined and its packets heard back (and
+another machine running `doctor` heard); an IGMP querier (needs root);
+the PTP clocks heard on every domain, the leader, duplicate clock
+identities, PTP 2.0 or 2.1, the leader's time and UTC offset; whether
+DSCP marks arrive; the time service; the SAP and RAVENNA sessions and
+the problems in their descriptions; the ports in use; the firewall's
+settings where they can be read without root; the Linux `setcap` step;
+real-time scheduling. Every check is always listed, a check not made on
+this system as SKIP. `--long` listens 130 s instead of 5, `--json`
+prints one JSON object (with a `schema_version`, 1). Exit status 0, 3 with a warning, 4 with a
+failure. It sends no PTP and changes no setting; it joins one test group
+and sends a small packet a second to it, and asks for RAVENNA sessions as
+`discover` does. What each check can see on Linux, macOS and Windows is
+in [docs/COMMAND.md](docs/COMMAND.md#anyway-doctor). `anyway-cli` now
+depends on `libc` and `socket2` on Unix (both already in the tree).
+
+### Added (release tooling; no crate changes)
+
+These change no published crate. They were merged after the 0.1.0-beta.4
+crates were prepared, and their first run is the `v0.1.0-beta.4` tag,
+pushed after them: that release page is the first with binaries.
+
+- Prebuilt `anyway` commands: a release workflow
+  (`.github/workflows/release.yml`) run by a pushed `v<version>` tag builds
+  the command for Linux x86-64 and arm64, macOS on Apple silicon and
+  Windows x86-64 (not supported yet), packs each with the licence and the
+  third-party notices (`scripts/third-party-notices.py`), writes
+  `SHA256SUMS`, and creates the tag's GitHub release, a pre-release for a
+  pre-release version. Run by hand it is a dry run that makes no release.
+  The macOS binary is not signed with a Developer ID or notarized yet.
+- `scripts/install.sh` (Linux and macOS): downloads the archive for the
+  machine from the newest or a given release, checks it against
+  `SHA256SUMS`, and installs `anyway` into `~/.local/bin` or a given
+  prefix. It never runs `sudo`; on Linux it prints the `setcap` line the
+  command needs. README "Install" and docs/RELEASING.md "Binaries" describe
+  both.
+
 ## Anyway Stream 0.1.0-beta.4 and the crates released with it (2026-12-18)
 
 ### Versions of this release

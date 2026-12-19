@@ -174,8 +174,10 @@ dependencies = [
  "anyway-stream-audio",
  "clap",
  "ctrlc",
+ "libc",
  "pipewire",
  "serde",
+ "socket2",
  "toml 0.8.23",
 ]
 

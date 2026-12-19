@@ -279,7 +279,14 @@ fn a_senders_rejoin_after_a_stall_is_counted_as_loss_and_its_silence_said() {
     assert_eq!(run.cause, SilenceCause::Missing, "{run:?}");
     assert_eq!(run.frames, run.media_frames as u64);
     let ms = run.frames as f64 / 48.0;
-    assert!((200.0..400.0).contains(&ms), "{ms} ms of silence");
+    // The run is the packets not sent, one packet time each: no more than
+    // the lost count says (the stall itself is about 250 ms, and a loaded
+    // machine adds to both alike).
+    assert!(
+        ms >= 200.0 && ms <= got.lost as f64 + 20.0,
+        "{ms} ms of silence, {} packets lost",
+        got.lost
+    );
 }
 
 #[test]
