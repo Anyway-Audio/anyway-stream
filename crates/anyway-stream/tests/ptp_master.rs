@@ -1031,7 +1031,7 @@ fn a_live_sender_says_traceable_time_while_its_grandmaster_does_on_both_legs() {
     wait_locked(&follower, 10).expect("locked within 10 s");
 
     let open = |name_grandmaster: bool, last: u8| {
-        let mut send = SendConfig::new("traceable test", 2);
+        let mut send = SendConfig::new("refclk test", 2);
         send.destination = Some(Ipv4Addr::new(239, 69, 232, last));
         let mut leg = SecondaryLeg::new(Ipv4Addr::LOCALHOST);
         leg.destination = Some(Ipv4Addr::new(239, 69, 232, last + 100));
@@ -1085,7 +1085,7 @@ fn a_live_sender_says_traceable_time_while_its_grandmaster_does_on_both_legs() {
     };
     let traceable_version = version(&description);
     assert!(
-        !named_only.description().contains("traceable"),
+        !named_only.description().contains(traceable),
         "name_grandmaster: never traceable"
     );
     assert_eq!(named_only.description().matches(&named).count(), 2);
@@ -1093,11 +1093,11 @@ fn a_live_sender_says_traceable_time_while_its_grandmaster_does_on_both_legs() {
     // The master stops saying so (12 s after it started): a new version,
     // naming it only, on both legs.
     let changed = send_until(&mut session, &mut named_only, 20, &|d| {
-        !d.contains("traceable")
+        !d.contains(traceable)
     });
     let description = session.description().to_string();
     assert!(
-        !description.contains("traceable"),
+        !description.contains(traceable),
         "no longer traceable within 20 s:\n{description}"
     );
     assert_eq!(description.matches(&named).count(), 2, "{description}");
