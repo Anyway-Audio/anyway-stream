@@ -987,10 +987,11 @@ minorVersionPTP 1, controlField 0); each command says so as it starts
 (IEEE 1588-2008) and 2.1 are both heard, as IEEE 1588-2019 19.2 asks, and
 the best clock leads whatever its version, which the library's tests
 simulate with Anyway clocks sending 2.0 and 2.1, both ways round (they
-do not exercise other makers' 2008 parsers). Against a 2008-only device,
-only our Delay_Req path at 2.1 is to be tried (the device leads and
-answers it); such a device following our Sync, Follow_Up and Announce at
-2.1 with controlField 0 is untried. For older gear that drops 2.1 messages,
+do not exercise other makers' 2008 parsers). A 2008-only device has
+followed our 2.1 messages with the 2008 controlField values. With
+controlField 0, only our Delay_Req path to a 2008-only device is to be
+tried (it has not run yet); a 2008-only device following our Sync,
+Follow_Up and Announce with controlField 0 is untried. For older gear that drops 2.1 messages,
 `--ptp-minor-version 0` (or `ptp_minor_version = 0` in `PtpConfig`,
 `PtpOptions` or the card bridge's `BridgeConfig`) sends 2.0 with the
 2008 edition's header values. The follower shows the version of the

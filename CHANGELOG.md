@@ -41,12 +41,13 @@ not in use FALSE (octet 0 bit 7, the 2008 security bit; the
 profile-specific bits; alternateMasterFlag; synchronizationUncertain,
 new in 2019 and optional, not implemented). No TLV is sent.
 
-Tried against hardware: with controlField 0, nothing yet. The planned
-check against a 2008-only device covers only our Delay_Req path at 2.1
-(the device leads and answers it); a 2008 device following our Sync,
-Follow_Up and Announce at 2.1 with controlField 0 is not tried, and is
-an optional check run only with the owner present. 2.1 with the 2008
-controlField values was tried (see 0.1.0-beta.2).
+Tried against hardware: a 2008-only device has followed our 2.1
+messages with the 2008 controlField values (see 0.1.0-beta.2). With
+controlField 0 at 2.1, only our Delay_Req path to a 2008-only device is
+to be tried (the device leads and answers it; that check has not run
+yet). A 2008-only device following our Sync, Follow_Up and Announce
+with controlField 0 is untried, until an optional check run with the
+owner present.
 
 To send 2.0, for older gear that drops 2.1: `--ptp-minor-version 0`, or
 `ptp_minor_version = 0` in `PtpConfig`, `PtpOptions`, `BridgeConfig` or
