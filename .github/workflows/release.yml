@@ -1,0 +1,308 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Chase Fiore
+
+# Prebuilt `anyway` commands for a release (docs/RELEASING.md, "Binaries").
+#
+# On a pushed tag `v<version>` (the workspace's line; per-crate tags such as
+# `anyway-dns-v...` do not start with `v` and do not run this), it checks
+# the tag against `[workspace.package] version`, builds `anyway` for four
+# targets, each on a native runner, packs each with LICENSE, README.md,
+# CHANGELOG.md, COMMERCIAL.md, TRADEMARKS.md and the third-party licence
+# notices, writes SHA256SUMS, runs scripts/install.sh against those files
+# on Linux (x86-64, arm64) and macOS, and creates the tag's GitHub release (a
+# pre-release when the version has a pre-release part) or adds the files to
+# the release if it already exists. It does not publish to crates.io
+# (publish.yml does) and does not tag (the tag is signed by hand).
+#
+# By hand (workflow_dispatch), on any branch, it is a dry run: the same
+# builds and SHA256SUMS, kept as the run's artifacts, and no release.
+#
+# Only the `release` job can write, and only to this repository's contents
+# (the release and its files), and only on a tag push. No secrets are used.
+# No build cache: a release is built from nothing.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    name: Version and tag
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      prerelease: ${{ steps.v.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Read the version; on a tag, check the tag against it
+        id: v
+        env:
+          EVENT: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version=$(python3 -I -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::workspace version '$version' is not a SemVer version"
+            exit 1
+          fi
+          if [ "$EVENT" = push ]; then
+            if [ "$REF_TYPE" != tag ] || [ "$REF_NAME" != "v$version" ]; then
+              echo "::error::tag '$REF_NAME' is not v$version, the workspace's version in Cargo.toml"
+              exit 1
+            fi
+          fi
+          core=${version%%+*}
+          if [[ "$core" == *-* ]]; then prerelease=true; else prerelease=false; fi
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+          echo "prerelease=$prerelease" >>"$GITHUB_OUTPUT"
+          echo "version $version, pre-release $prerelease, event $EVENT"
+
+  build:
+    name: Build ${{ matrix.target }}
+    needs: version
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Ubuntu 22.04 (glibc 2.35), so the binary also runs on older
+          # systems than the build machine: Debian 12 and Raspberry Pi OS
+          # (glibc 2.36), Fedora. scripts/install.sh checks for glibc 2.35.
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+            archive: tar.gz
+          # GitHub's arm64 Linux runner, so it is built and run natively.
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-22.04-arm
+            archive: tar.gz
+          # Apple silicon. Intel Macs: build from source (no runner here).
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            archive: tar.gz
+          # Built and run on loopback in CI, never on a real network:
+          # "not supported yet" (README, Platforms). The C runtime is linked
+          # in, so no Visual C++ redistributable is needed.
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive: zip
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      TARGET: ${{ matrix.target }}
+      ARCHIVE: ${{ matrix.archive }}
+    steps:
+      - name: Packages (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+      - name: Build
+        env:
+          RUSTFLAGS: ${{ runner.os == 'Windows' && '-C target-feature=+crt-static' || '' }}
+        run: cargo build --release --locked -p anyway-cli --target "$TARGET"
+      - name: The binary runs and says its version
+        run: |
+          set -euo pipefail
+          exe=""; [ "$RUNNER_OS" = Windows ] && exe=".exe"
+          bin="target/$TARGET/release/anyway$exe"
+          out=$("$bin" --version)
+          echo "$out"
+          if [ "$out" != "anyway $VERSION" ]; then
+            echo "::error::'$bin --version' said '$out', not 'anyway $VERSION'"
+            exit 1
+          fi
+          "$bin" --help >/dev/null
+
+      # TODO(G2, macOS Developer ID signing and notarization): not done yet,
+      # so the Mac binary is unsigned beyond the linker's ad-hoc signature,
+      # and a copy downloaded by a browser is quarantined by Gatekeeper
+      # (README, "Install"). Where the keys live is the owner's ruling
+      # (beta plan G2; recommendation: the Mac's keychain, signing by hand).
+      # If it is done here instead, this step becomes, with the certificate
+      # (.p12) and an App Store Connect API key in the `release` environment
+      # and imported into a temporary keychain:
+      #   codesign --force --options runtime --timestamp \
+      #     --sign "Developer ID Application: <name> (<team id>)" "$bin"
+      #   ditto -c -k --keepParent "$bin" anyway-notarize.zip
+      #   xcrun notarytool submit anyway-notarize.zip --key ... --key-id ... \
+      #     --issuer ... --wait
+      # A bare executable cannot be stapled (stapler takes apps, pkgs and
+      # disk images), so Gatekeeper looks the ticket up online; the signed
+      # pkg of G2 can be stapled. Signing must come after the build and
+      # before packing, so the archive's checksum is of the signed file.
+      - name: macOS signing (not yet; track G2)
+        if: runner.os == 'macOS'
+        run: echo "::notice::the macOS binary is not Developer ID signed or notarized yet (track G2)"
+
+      - name: Third-party licence notices
+        run: |
+          set -euo pipefail
+          py=python3; [ "$RUNNER_OS" = Windows ] && py=python
+          "$py" -I scripts/third-party-notices.py --target "$TARGET" -o THIRD-PARTY-NOTICES.txt
+      - name: Pack
+        id: pack
+        run: |
+          set -euo pipefail
+          exe=""; [ "$RUNNER_OS" = Windows ] && exe=".exe"
+          name="anyway-$VERSION-$TARGET"
+          mkdir -p "dist/$name"
+          cp "target/$TARGET/release/anyway$exe" "dist/$name/"
+          cp LICENSE README.md CHANGELOG.md COMMERCIAL.md TRADEMARKS.md THIRD-PARTY-NOTICES.txt "dist/$name/"
+          cd dist
+          if [ "$ARCHIVE" = zip ]; then
+            7z a -tzip -bd "$name.zip" "$name" >/dev/null
+          else
+            # COPYFILE_DISABLE: no macOS ._ files in the archive.
+            COPYFILE_DISABLE=1 tar -czf "$name.tar.gz" "$name"
+          fi
+          rm -rf "$name"
+          ls -l
+          echo "file=$name.$ARCHIVE" >>"$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: anyway-${{ matrix.target }}
+          path: dist/${{ steps.pack.outputs.file }}
+          if-no-files-found: error
+
+  checksums:
+    name: SHA256SUMS
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: anyway-*
+          path: dist
+          merge-multiple: true
+      - name: Write and check SHA256SUMS
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          cd dist
+          for t in x86_64-unknown-linux-gnu.tar.gz aarch64-unknown-linux-gnu.tar.gz \
+                   aarch64-apple-darwin.tar.gz x86_64-pc-windows-msvc.zip; do
+            [ -f "anyway-$VERSION-$t" ] || { echo "::error::missing anyway-$VERSION-$t"; exit 1; }
+          done
+          LC_ALL=C sha256sum anyway-* | LC_ALL=C sort -k2 >SHA256SUMS
+          sha256sum -c SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ needs.version.outputs.version }}
+          path: dist/
+          if-no-files-found: error
+
+  # scripts/install.sh run (by /bin/sh: dash on Ubuntu) against this run's
+  # own archives and SHA256SUMS, laid out as a release's download folder,
+  # on each system it supports. Into a temporary prefix; no setcap.
+  install-script:
+    name: install.sh on ${{ matrix.os }}
+    needs: [version, checksums]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-22.04-arm, macos-latest]
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-${{ needs.version.outputs.version }}
+          path: ${{ runner.temp }}/releases/v${{ needs.version.outputs.version }}
+      - name: Install from the archives, then run it
+        run: |
+          set -eu
+          ANYWAY_RELEASES_URL="file://$RUNNER_TEMP/releases" \
+            sh scripts/install.sh --version "$VERSION" --prefix "$RUNNER_TEMP/prefix"
+          out=$("$RUNNER_TEMP/prefix/bin/anyway" --version)
+          [ "$out" = "anyway $VERSION" ] || { echo "::error::installed anyway says '$out'"; exit 1; }
+          ls "$RUNNER_TEMP/prefix/share/doc/anyway-stream/"
+          test -s "$RUNNER_TEMP/prefix/share/doc/anyway-stream/THIRD-PARTY-NOTICES.txt"
+      - name: A changed archive is refused, and nothing is installed
+        run: |
+          set -eu
+          dir="$RUNNER_TEMP/releases/v$VERSION"
+          for f in "$dir"/anyway-*.tar.gz; do printf 'x' >>"$f"; done
+          if ANYWAY_RELEASES_URL="file://$RUNNER_TEMP/releases" \
+            sh scripts/install.sh --version "$VERSION" --prefix "$RUNNER_TEMP/bad"; then
+            echo "::error::install.sh accepted an archive that does not match SHA256SUMS"
+            exit 1
+          fi
+          [ ! -e "$RUNNER_TEMP/bad/bin/anyway" ]
+
+  release:
+    name: GitHub release
+    needs: [version, checksums, install-script]
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # create the release and upload its files
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-${{ needs.version.outputs.version }}
+          path: dist
+      - name: Create the release, or add the files to it
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.version.outputs.version }}
+          PRERELEASE: ${{ needs.version.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum -c SHA256SUMS
+          files=(anyway-* SHA256SUMS)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            # Made by hand first (docs/RELEASING.md): add the files, never
+            # replace one already there.
+            gh release upload "$TAG" "${files[@]}"
+          else
+            notes=$(mktemp)
+            cat >"$notes" <<EOF
+          Anyway Stream $VERSION. What changed: [CHANGELOG.md](https://github.com/$GH_REPO/blob/$TAG/CHANGELOG.md). The hardware checks run and not run are added to this note by the maintainer (docs/RELEASING.md).
+
+          The \`anyway\` command, prebuilt:
+
+          - Linux x86-64 and arm64 (glibc 2.35 or later), macOS on Apple silicon: \`scripts/install.sh\` downloads, checks and installs it (README, "Install").
+          - The macOS binary is not signed with a Developer ID or notarized yet.
+          - Windows x86-64: built and tested on loopback only, **not supported yet**.
+
+          Check a download against SHA256SUMS: \`grep ' anyway-$VERSION-<target>' SHA256SUMS | sha256sum -c\` (macOS: \`shasum -a 256 -c\` in place of \`sha256sum -c\`).
+          EOF
+            args=(--verify-tag --title "$VERSION" --notes-file "$notes")
+            [ "$PRERELEASE" = true ] && args+=(--prerelease)
+            gh release create "$TAG" "${args[@]}" "${files[@]}"
+          fi

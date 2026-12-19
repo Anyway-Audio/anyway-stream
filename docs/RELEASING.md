@@ -22,12 +22,15 @@ The crates.io token is never pasted into a terminal log or chat.
 4. On the merge commit: the checks of "Before publishing", and the
    hardware checks.
 5. Publish in dependency order (see "Publish order").
-6. Tag, signed (see "Tags").
-7. Verify from crates.io (see "After publishing"), and make the checksum
-   file (see "Checksums").
-8. Write the release note: what changed, the hardware checks run, and the
-   hardware checks not run. Attach the checksum file to the GitHub release
-   of the tag.
+6. Tag, signed (see "Tags"), and push the tag. The push runs
+   `.github/workflows/release.yml`, which builds the `anyway` binaries and
+   creates the tag's GitHub release with them (see "Binaries"). Check that
+   its run is green.
+7. Verify from crates.io (see "After publishing"), and make the crates'
+   checksum file (see "Checksums").
+8. Write the release note on the release page the workflow made: what
+   changed, the hardware checks run, and the hardware checks not run.
+   Attach the crates' checksum file to it as `SHA256SUMS-crates`.
 
 ## Branch and tags
 
@@ -290,6 +293,62 @@ above), but by a new version.
 
 Existing tags stay as they are: unsigned, immutable.
 
+## Binaries
+
+`.github/workflows/release.yml` makes the prebuilt `anyway` commands.
+
+- **When:** on a pushed tag `v<version>` (the workspace's line only: the
+  per-crate tags `<crate>-v<version>` do not start with `v`). It fails at
+  once unless the tag is `v` followed by `[workspace.package] version` of
+  `Cargo.toml` on the tagged commit. By hand (Actions, "Release", "Run
+  workflow", any branch) it is a **dry run**: the same builds, kept as the
+  run's artifacts (`release-<version>` holds everything), and no release.
+  Do a dry run on the release-prep branch before tagging.
+- **What:** `cargo build --release --locked -p anyway-cli` for
+  `x86_64-unknown-linux-gnu` (on Ubuntu 22.04, for glibc 2.35),
+  `aarch64-unknown-linux-gnu` (GitHub's Ubuntu 22.04 arm64 runner),
+  `aarch64-apple-darwin` (macOS, Apple silicon) and
+  `x86_64-pc-windows-msvc` (the C runtime linked in), each on a native
+  runner, with the default features (no PipeWire card). Each binary must
+  print `anyway <version>` for `--version`. No build cache is used.
+- **Archives:** `anyway-<version>-<target>.tar.gz` (`.zip` for Windows),
+  each a folder `anyway-<version>-<target>/` holding `anyway`, `LICENSE`,
+  `README.md`, `CHANGELOG.md`, `COMMERCIAL.md`, `TRADEMARKS.md` and
+  `THIRD-PARTY-NOTICES.txt`. The last is written by
+  `scripts/third-party-notices.py --target <target>`: every crate linked
+  into the command for that target (normal dependencies of `anyway-cli`,
+  without proc-macro crates), its licence expression, and the text of each
+  licence file in its package.
+- **`SHA256SUMS`:** of the four archives, in the `sha256sum -c` format.
+  It is unsigned, like the crates' file; it finds a damaged download, not a
+  compromised release page.
+- **Install check:** `scripts/install.sh` is run (by `/bin/sh`) against
+  the run's own files on Linux x86-64, Linux arm64 and macOS, and must
+  install a binary that prints the version, and refuse an archive that
+  does not match `SHA256SUMS`. The release is only made after it passes.
+- **Release:** if the tag has no release yet, the workflow creates it,
+  titled with the version, marked a pre-release when the version has a
+  pre-release part (`-alpha.N`, `-beta.N`, `-rc.N`), with a short note
+  pointing at the CHANGELOG; the maintainer then edits the note (step 8).
+  If a release was made by hand first, the files are added to it; a file
+  of the same name already there makes the step fail rather than be
+  replaced. Only this job has write access (`contents: write`), and no
+  secret is used.
+- **macOS signing:** not done yet (track G2). The Mac binary carries only
+  the linker's ad-hoc signature; the release note and the README say it
+  is not notarized. The workflow has a marked place for `codesign` and
+  `notarytool` before the archive is made. A bare executable cannot be
+  stapled, so a notarized binary is checked by Gatekeeper online; the
+  signed installer package of G2 can be stapled.
+- **Windows** binaries are labelled "not supported yet" in the release
+  note until Windows is supported (README, "Platforms").
+
+A release that went wrong is not fixed by deleting or moving the tag
+(see "Tags"). A failure of the runner, not of the code, is re-run
+(Actions, the tag's run, "Re-run failed jobs"). Otherwise fix it on `main`
+and make a new version; files already on the release page that are wrong
+are deleted from it, and the release note says so.
+
 ## Checksums
 
 `scripts/release-checksums.sh` makes `SHA256SUMS` for a release:
@@ -310,7 +369,12 @@ script writes nothing and exits 1. The index and download hosts are
 `CRATES_INDEX_URL` and `CRATES_DL_URL`.
 
 `SHA256SUMS` (the `sha256sum -c` format, one line per `.crate`) is attached
-to the GitHub release of the tag, with the `.crate` files if wanted. A
+to the GitHub release of the tag renamed `SHA256SUMS-crates`, with the
+`.crate` files if wanted, because the release's `SHA256SUMS` is the
+binaries' (see "Binaries"):
+
+    cp release-assets/SHA256SUMS release-assets/SHA256SUMS-crates
+    gh release upload v<version> release-assets/SHA256SUMS-crates A
 reader checks it with `sha256sum -c SHA256SUMS`. The file is itself
 unsigned, and a release asset is not cryptographically bound to the signed
 tag. The check is of the download against the index, both served by
@@ -489,7 +553,9 @@ before it is written above as a rule.
 3. Whether the tag is made before or after `cargo publish`. The tags exist
    and point at `main`; their order against the publish is not recorded.
 4. Whether a GitHub release page is made for each tag. D24 puts the
-   checksum file on it ("Checksums"); the rest of what it holds is open.
+   checksum file on it ("Checksums"); since the release workflow, every
+   `v<version>` tag gets one with the binaries ("Binaries"); whether the
+   per-crate tags get one too is open.
 5. Settled by the owner's ruling D24: tags are signed and a checksum file
    is made per release (see "Tags" and "Checksums"). Open: whether GitHub
    shows the first SSH-signed tag as Verified with the no-reply tagger

@@ -22,6 +22,11 @@ it names. Where a step has a known problem, a link goes to
 
 ## Install
 
+From the first release with binaries on (after 0.1.0-beta.3), Linux and
+Apple silicon Macs can skip steps 1 to 3: `scripts/install.sh` installs a
+prebuilt `anyway` into `~/.local/bin` (README, "Install"). On Linux, the
+`setcap` line below then names `~/.local/bin/anyway`.
+
 1. Install Rust with rustup (version 1.88 or later):
 
        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh

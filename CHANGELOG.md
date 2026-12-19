@@ -12,6 +12,23 @@ under them and stay as written.
 
 ## Unreleased
 
+### Added
+
+- Prebuilt `anyway` commands from the next release on: a release workflow
+  (`.github/workflows/release.yml`) run by a pushed `v<version>` tag builds
+  the command for Linux x86-64 and arm64, macOS on Apple silicon and
+  Windows x86-64 (not supported yet), packs each with the licence and the
+  third-party notices (`scripts/third-party-notices.py`), writes
+  `SHA256SUMS`, and creates the tag's GitHub release, a pre-release for a
+  pre-release version. Run by hand it is a dry run that makes no release.
+  The macOS binary is not signed with a Developer ID or notarized yet.
+- `scripts/install.sh` (Linux and macOS): downloads the archive for the
+  machine from the newest or a given release, checks it against
+  `SHA256SUMS`, and installs `anyway` into `~/.local/bin` or a given
+  prefix. It never runs `sudo`; on Linux it prints the `setcap` line the
+  command needs. README "Install" and docs/RELEASING.md "Binaries" describe
+  both.
+
 ### Removed
 
 - The `legacy/` pointer crates and their CI checks and scripts. The old
