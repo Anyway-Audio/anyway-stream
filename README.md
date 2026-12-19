@@ -1666,13 +1666,23 @@ What does not exist yet:
   (test-signed, not signed for release) and `anyway card`, which owns it
   from an elevated prompt. An ASIO driver is planned and not started.
 - Receivers of a stream sent from the Windows card need a link offset of
-  at least 25 ms (`--link-offset-ms 25`, or the same on the receiving
-  device), for now: the card stamps each packet with the time its audio
-  was taken, its output lag plus the engine's margin (576 frames, 12 ms
-  at 48 kHz) before the packet leaves, and the default of 10 ms has every
-  packet arrive too late, so the stream is connected and silent. 25 ms
-  leaves room for a receiver that is itself a Windows card (its input
-  lead, a packet and the transit on top of the 12 ms).
+  at least 15 ms (`--link-offset-ms 15`, or the same on the receiving
+  device), for now. That figure is worked out from the card's stamp and a
+  receiver's least delay; no receiver on PTP has checked it yet. The card
+  stamps each packet with the time its audio was taken, its output lag
+  plus the engine's margin (288 frames, 6 ms at 48 kHz) before the packet
+  leaves. A receiver that is a sound card adds its own least delay on top
+  (the Windows card's input lead, a packet and 2 ms: 8 ms), so the
+  default of 10 ms has every packet arrive too late for one, and the
+  stream is connected and silent. When the driver's output writes stall
+  (a stall of its copy thread or of the whole machine), the card waits
+  for them, out to 480 frames (10 ms) behind its present frame. The sends
+  that need them leave late, with the audio, by at most the wait less the
+  stamp (192 frames, 4 ms) and the passes that send them: up to about
+  6 ms. 20 ms covers those too, worked out the same way and not yet
+  checked either. If the card's frame itself stops with its writes behind,
+  one packet can wait about 7 ms and a pass before the card is read on
+  with silence.
 - `anyway card --receive` on Windows is known to drop short runs of input
   frames on a physical network interface, with or without PTP. Each run
   comes with a stall of the card's thread longer than its input lead

@@ -155,7 +155,9 @@ pub use state::{
     FeedSpec, FeedState, SendId, SendSpec, SendState, Waiting,
 };
 #[cfg(windows)]
-pub use win::{win_card_stats, WinCard, WinCardStats, WinIo, WIN_INPUT_LEAD, WIN_OUTPUT_LAG};
+pub use win::{
+    win_card_stats, WinCard, WinCardStats, WinIo, WIN_INPUT_LEAD, WIN_OUTPUT_LAG, WIN_OUTPUT_REACH,
+};
 
 /// The bridge on the Anyway Card for macOS.
 #[cfg(target_os = "macos")]

@@ -83,6 +83,25 @@ pub trait CardIo {
     /// How far behind the card's present frame its outputs are read, in
     /// frames. A plain load (see [`CardIo::timing_epoch`]).
     fn output_lag(&self) -> u32;
+    /// How many frames further than [`CardIo::output_lag`] the engine may
+    /// wait for outputs the card has not written yet
+    /// ([`CardIo::output_written`]), for a card that writes its outputs on
+    /// a thread of its own, which can be late. Within it, a read stops at
+    /// the last frame written and goes on in a later pass, and a send whose
+    /// packet needs frames not read yet is put off until they are: its
+    /// packets leave later, with the audio, rather than on time with
+    /// silence. Frames further behind than that are read as they are
+    /// (silence where unwritten), as with no wait. A plain load, read with
+    /// the lag. By default 0: no wait, and `output_written` is not read.
+    fn output_wait(&self) -> u32 {
+        0
+    }
+    /// One past the newest output frame the card has written, if it can
+    /// tell (see [`CardIo::output_wait`]); read once a pass, on the
+    /// real-time thread. By default None.
+    fn output_written(&self) -> Option<u64> {
+        None
+    }
     /// Read by the engine once a pass. When it differs from the value the
     /// engine last read, the engine reads [`CardIo::input_lead`] and
     /// [`CardIo::output_lag`] again in that pass, on the real-time thread,

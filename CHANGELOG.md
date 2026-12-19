@@ -72,6 +72,32 @@ under them and stay as written.
 
 - CI: the MSRV and semver jobs are renamed to the new crate names, and the
   semver transition map is dropped. (#92.)
+- **The Windows card stamps its sends 6 ms back, not 12 ms**
+  (`anyway-card-bridge`). The bridge read the card's outputs 480 frames
+  behind its present frame, to cover a late tick of the driver's copy
+  thread, and stamped each packet that and the engine's 2 ms margin back
+  (576 frames). The driver's writes trail by a tick or two while the
+  machine runs as it should; the long trails came from stalls. The least
+  output lag is now 192 frames (`WIN_OUTPUT_LAG`), and a send is stamped
+  288 frames (6 ms at 48 kHz) back. Out to 480 frames
+  (`WIN_OUTPUT_REACH`) the bridge waits for frames the driver has not
+  written yet: a read stops at the driver's output head, and a send whose
+  packet needs the rest leaves late, with the audio, instead of on time
+  with silence, up to about 6 ms late (the wait less the stamp, 192
+  frames, and the passes that send it). A stall past 480 frames still
+  silences a send, as before. A head that stops moving is also waited for
+  no longer than the wait's frames take at the card's rate and a pass
+  (7 ms at 48 kHz), counted from its last move, for a card whose frame
+  stops too: then one packet can leave about 7 ms and a pass late before
+  the read goes on with silence.
+  `CardIo::output_wait` and `CardIo::output_written` (default 0 and None:
+  the Mac's and PipeWire's cards are unchanged) say how far a card may be
+  waited for; `BridgeState` counts the waits (`output_short`,
+  `output_short_most`, `sends_put_off` in packets,
+  `output_waits_given_up`) and `anyway card` says them after a run. The
+  README's link offsets for receivers of the Windows card (15 ms, 20 ms
+  with the late sends) are worked out from the stamp, not yet checked by a
+  receiver on PTP.
 
 ## Anyway Stream 0.1.0-beta.3 and the crates released with it (2026-12-18)
 

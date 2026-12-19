@@ -1,6 +1,6 @@
 [package]
 name = "anyway-card-win"
-description = "Test owner for the Anyway Card for Windows: attaches the card's shared region through the control device and loops, steers or fuzzes it (stage 2 gate)."
+description = "Test owner for the Anyway Card for Windows: attaches the card's shared region through the control device and loops, steers or fuzzes it (stage 2 gate), or measures how far its output writes trail."
 edition.workspace = true
 license.workspace = true
 version.workspace = true

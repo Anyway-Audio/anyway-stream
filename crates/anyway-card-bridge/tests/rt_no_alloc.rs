@@ -299,6 +299,14 @@ fn packets(bridge: &Bridge<FakeHost>) -> (u64, u64, bool, bool) {
 
 /// Runs one bridge at `rate` as the module's comment says, counting.
 fn steady_state_allocates_nothing(rate: u32, timing: Timing, group: u8) {
+    steady_state_allocates_nothing_on(rate, timing, group, false);
+}
+
+/// As [`steady_state_allocates_nothing`]; with `late_writes`, the card
+/// writes its outputs late and stalls them every half second for 6 ms
+/// (within its wait), so the engine's reads wait for them and its send is
+/// put off ([`CardIo::output_wait`](anyway_card_bridge::line::CardIo::output_wait)).
+fn steady_state_allocates_nothing_on(rate: u32, timing: Timing, group: u8, late_writes: bool) {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
     on_real_time_thread(this_is_the_real_time_thread);
     let lo = interface();
@@ -361,6 +369,12 @@ fn steady_state_allocates_nothing(rate: u32, timing: Timing, group: u8) {
     card.record_inputs(false);
     // A lead the debug build of a loaded runner can keep to.
     card.set_timing(rate * 50 / 1000, rate / 1000);
+    if late_writes {
+        // A wait of 10 ms, writes 0.5 ms behind, stopped for 6 ms at the
+        // start of each half second.
+        let rate = u64::from(rate);
+        card.write_outputs_late((rate / 100) as u32, rate / 2000, rate / 2, rate * 6 / 1000);
+    }
     let mut owned = Owned::new(host);
     owned.set_channels(2, 2).unwrap();
     let policy = match timing {
@@ -434,6 +448,17 @@ fn steady_state_allocates_nothing(rate: u32, timing: Timing, group: u8) {
         (0, 0),
         "{rate} Hz: steady state, (allocations, frees)"
     );
+    if late_writes {
+        // The wait ran in that time: reads stopped short, the send was put
+        // off.
+        let state = bridge.state();
+        assert!(
+            state.output_short > 0 && state.sends_put_off > 0,
+            "{rate} Hz: reads short {}, packets put off {}",
+            state.output_short,
+            state.sends_put_off
+        );
+    }
 
     // The feed's stream falls silent for a while and comes back.
     let silent_and_back = counted(|| {
@@ -544,6 +569,11 @@ fn the_real_time_thread_allocates_nothing_on_this_machines_clock_at_48_96_and_44
     for (rate, group) in [(48_000, 1), (96_000, 2), (44_100, 3)] {
         steady_state_allocates_nothing(rate, Timing::Local, group);
     }
+}
+
+#[test]
+fn the_real_time_thread_allocates_nothing_waiting_for_a_cards_late_output_writes() {
+    steady_state_allocates_nothing_on(48_000, Timing::Local, 7, true);
 }
 
 #[test]

@@ -71,18 +71,24 @@ const MOST_CHANNELS: usize = MAX_CHANNELS as usize;
 pub const WIN_INPUT_LEAD: u32 = 240;
 
 /// The least output lag the bridge keeps on the Windows card, in frames
-/// (10 ms): more than the driver asks for by default (144). The driver
-/// writes the render stream's frames to the output ring when its copy
-/// thread's tick passes them; a tick late by more than the lag would leave
-/// the bridge reading frames not yet written, which it reads once, as
-/// silence. The driver counts ticks more than 2 ms apart (`late_ticks`:
-/// 389 of 643,384 in a 600 s bench run) but not the worst gap; this side
-/// measures it at its reads ([`win_card_stats`], `least_output_margin`):
-/// in a 660 s bench run the least was 90 frames of these 480, so the
-/// driver's writes trailed by up to 390 frames (8.1 ms), and the driver's
-/// 144 would have read silence. A send is cut this much later than the
-/// card played it.
-pub const WIN_OUTPUT_LAG: u32 = 480;
+/// (4 ms): a send is stamped this and the engine's margin (2 ms) before it
+/// leaves. The driver writes the render stream's frames to the output ring
+/// when its copy thread's tick passes them, and that thread is woken by a
+/// timer that comes up to a millisecond late, so its writes trail the
+/// card's present frame by a tick or two while the machine runs as it
+/// should. A longer delay (a stall of the copy thread, or of the whole
+/// machine) is covered by [`WIN_OUTPUT_REACH`], not by stamping every
+/// packet later.
+pub const WIN_OUTPUT_LAG: u32 = 192;
+
+/// How far behind the card's present frame, in frames (10 ms), the bridge
+/// still waits for output the driver has not written
+/// ([`CardIo::output_wait`] is this less the lag): a read stops at the
+/// driver's output head, and a send that needs the frames after it leaves
+/// once they are written, late, rather than on time with silence. Beyond
+/// it, unwritten frames are read as silence. The driver's head is not a
+/// promise: a stall longer than this still silences a send.
+pub const WIN_OUTPUT_REACH: u32 = 480;
 
 /// How long the driver may take to show that it kept an ATTACH.
 const ATTACH_WAIT: Duration = Duration::from_secs(1);
@@ -460,7 +466,10 @@ pub struct WinCardStats {
     /// The most the held difference was.
     pub offset_most_ns: i64,
     /// The fewest frames the driver had written past the end of an output
-    /// read that it filled (None: no read was filled).
+    /// read that it filled (None: no read was filled). A read that waited
+    /// for the driver's writes ([`WIN_OUTPUT_REACH`]) stops at its output
+    /// head, so this is 0 once any read has waited: then it no longer
+    /// shows the driver's margin over the lag.
     pub least_output_margin: Option<u64>,
 }
 
@@ -1258,6 +1267,15 @@ impl CardIo for RegionIo {
         self.lag.get()
     }
 
+    fn output_wait(&self) -> u32 {
+        WIN_OUTPUT_REACH.saturating_sub(self.lag.get())
+    }
+
+    /// The driver's output head.
+    fn output_written(&self) -> Option<u64> {
+        Some(self.region.output_head())
+    }
+
     fn timing_epoch(&self) -> u32 {
         self.take_timing(false);
         self.epoch.get()
@@ -1377,6 +1395,14 @@ impl CardIo for WinIo {
 
     fn output_lag(&self) -> u32 {
         self.io.output_lag()
+    }
+
+    fn output_wait(&self) -> u32 {
+        self.io.output_wait()
+    }
+
+    fn output_written(&self) -> Option<u64> {
+        self.io.output_written()
     }
 
     fn timing_epoch(&self) -> u32 {

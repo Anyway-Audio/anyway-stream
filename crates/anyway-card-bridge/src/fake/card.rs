@@ -58,6 +58,9 @@ struct State {
     line: Option<(i64, f64, f64)>,
     /// (input lead, output lag), and the timing epoch they came with.
     timing: (u32, u32),
+    /// It says it writes its outputs late, and how
+    /// ([`FakeCardHandle::write_outputs_late`]).
+    late_writes: Option<LateWrites>,
     epoch: u32,
     health: CardHealth,
     trouble: Option<CardError>,
@@ -108,6 +111,27 @@ struct State {
     /// Remakes ([`CardHost::remake`]) during which its real-time side was
     /// called.
     remakes_while_running: u64,
+}
+
+/// How a fake card says it writes its outputs
+/// ([`FakeCardHandle::write_outputs_late`]).
+#[derive(Clone, Copy)]
+struct LateWrites {
+    wait: u32,
+    trail: u64,
+    period: u64,
+    stall: u64,
+}
+
+impl State {
+    /// Its frame count at `local_ns`, as its real-time side answers it.
+    fn frame_on(&self, local_ns: i64) -> f64 {
+        let per_ns = self.rate as f64 * 1e-9;
+        match self.line {
+            Some((at, frame, ratio)) => frame + (local_ns - at) as f64 * per_ns * ratio,
+            None => 1_000_000.0 + (local_ns - self.origin) as f64 * per_ns,
+        }
+    }
 }
 
 struct Shared {
@@ -237,6 +261,7 @@ impl FakeCardHandle {
                 origin: local_now_ns(),
                 line: None,
                 timing: (144, 48),
+                late_writes: None,
                 epoch: 0,
                 health: CardHealth::default(),
                 trouble: None,
@@ -581,11 +606,23 @@ impl CardIo for FakeIo {
         let mut state = self.shared.state();
         state.io_calls += 1;
         state.off = false;
-        let per_ns = state.rate as f64 * 1e-9;
-        match state.line {
-            Some((at, frame, ratio)) => frame + (local_ns - at) as f64 * per_ns * ratio,
-            None => 1_000_000.0 + (local_ns - state.origin) as f64 * per_ns,
-        }
+        state.frame_on(local_ns)
+    }
+
+    /// 0, until [`FakeCardHandle::write_outputs_late`].
+    fn output_wait(&self) -> u32 {
+        self.shared.state().late_writes.map_or(0, |late| late.wait)
+    }
+
+    /// None, until [`FakeCardHandle::write_outputs_late`]: then its present
+    /// frame less the trail, held through each stall.
+    fn output_written(&self) -> Option<u64> {
+        let state = self.shared.state();
+        let late = state.late_writes?;
+        let present = state.frame_on(local_now_ns()).max(0.0) as u64;
+        let into = present % late.period.max(1);
+        let held = if into < late.stall { into } else { 0 };
+        Some(present.saturating_sub(late.trail + held))
     }
 
     fn publish_line(&self, local_ns: i64, frame: f64, ratio: f64) {
@@ -820,6 +857,22 @@ impl FakeCardHandle {
         let mut state = self.state();
         state.timing = (lead, lag);
         state.epoch = state.epoch.wrapping_add(1);
+    }
+
+    /// The card says it writes its outputs on a thread of its own, late
+    /// ([`CardIo::output_wait`], [`CardIo::output_written`]): it may be
+    /// waited for `wait` frames past its lag; its writes trail its present
+    /// frame by `trail` frames, and stop for `stall` frames at the start of
+    /// every `period` frames of its count. What it plays is not changed
+    /// (its outputs read as [`FakeCardHandle::play_outputs`] says, written
+    /// or not): this drives the engine's wait, it does not check it.
+    pub fn write_outputs_late(&self, wait: u32, trail: u64, period: u64, stall: u64) {
+        self.state().late_writes = Some(LateWrites {
+            wait,
+            trail,
+            period,
+            stall,
+        });
     }
 
     /// What the card says is wrong with it from now on
