@@ -1,0 +1,25 @@
+v=0
+o=- 77 5 IN IP4 192.0.2.50
+s=Pair
+t=0 0
+a=group:DUP IN I 239.1 192.0.2.50
+a=mid:primary
+m=audio 5006 RTP/AVP 97
+c=IN IP4 239.69.2.13/2
+a=rtpmap:97 L24/48000/2
+a=
+m=audio 5006 RTP/AVP 97
+c=IN IP4 239.69.2.13/2
+a=rtpmap:97 L24/48000/2
+a=ptime=mid:primary
+m=audio 5006 RTP/AVP 97
+c=IN IP4 239.69.2.13/2
+a=rtpmap:97 L24/48000/2
+a=
+m=audio 5006 RTP/AVP 97
+c=IN IP4 239.69.2.13/2
+a=rtpmap:97 L24/48000/2
+a=ptime:1
+a=medt=1000
+a=source-filter: incl IN9.2.1 1grou#.100.50
+a=mid:secondary

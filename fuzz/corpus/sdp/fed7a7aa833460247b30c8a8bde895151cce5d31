@@ -1,0 +1,9 @@
+v=0
+o=- 77 5 Igro}pgroup:DUP primary secodary
+m=audio 2502 RTP/AVP 97
+c=IN IP4 239.69.1.1/32
+a=rtpmap:97 L24/4800
+a=ptime:1
+a=ts-refclk:ptp=IEEE1588-2008:00-1D-C1-FF-FE-12-34-
+:50'6a=98.51.100.50
+a=mid:secondary

@@ -1,0 +1,13 @@
+v=0
+o=- 77 5 IN IP4ary secondary
+m=audio 5004 RTP/AVP 97
+c=IN IP4 239.69.1.1/320.2.50
+a=mecvonly
+a=rtpmap:97 L24/48000/-
+a=ptime:y
+m=audio 5004 RTP/AVP 97
+c=IN IP4 239.69.1.1/320.2.50
+a=mhd:ht
+a=recvonly
+a=rtpmap:97 L24/48000/-
+a=ptrefcl:secondary

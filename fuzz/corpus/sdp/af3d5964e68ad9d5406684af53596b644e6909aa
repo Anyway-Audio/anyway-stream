@@ -1,0 +1,22 @@
+v=0
+o=- 77 5 IN IP4 192.0.2.50
+s=Pair
+t=0 0
+a=group:DUP primary secondary
+'=audio 5004 RT
+c=IN IP4 239.69.83.67/32
+t=0 0
+a=keywds:Dante
+m=audio 5004 RTP/AVP 97
+i=2 ch
+a=rtpmap:97 L24/48000/2
+a=pti#e:1
+a=ts-refclk:pry
+'=audio 5004 RT
+c=IN IP4 39.69.83.67/3192.0.2.50
+a=mid:primary
+m=audio 5006 RTP/AVP 97
+c=IN IP4 239.69.2.1/32
+a=rtpmap:97 L24/48000/2
+a=ptime:1 19
+a=mid:secondary

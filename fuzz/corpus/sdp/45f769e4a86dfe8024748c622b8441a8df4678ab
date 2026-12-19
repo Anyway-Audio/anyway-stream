@@ -1,0 +1,7 @@
+v=0
+m=audio 5005 RTP/AVP 97
+c=IN IP4 239.69.2.1/"2
+a=rtpmap:97 L24/48000/2
+a=ptimi$:pritime:1
+a=ts-refclk:local
+o=- 77 5 IN IP4 19condaryau

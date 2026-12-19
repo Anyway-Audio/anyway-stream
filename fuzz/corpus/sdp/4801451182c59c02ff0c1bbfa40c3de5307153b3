@@ -1,0 +1,10 @@
+v=0
+o=- 77 5 IN IP4 192.0.
+t=0 inndary
+m=audio 2501 RTP/AVP 97
+c=IN IP4 239.69.1.1/32
+a=rtpmap:97 L24/4805
+a=ts-refclk:ptp=IEEE1588-2008:00-1D-C1-FF-FE-12-34-56:'0
+a=0.50
+a=mid:sonda0
+a=ry

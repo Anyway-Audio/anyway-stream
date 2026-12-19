@@ -1,0 +1,15 @@
+v=0
+o=- 5 7 IN IP4 198.5
+a=t!-refclk:ptzp008:traceable
+a=mediaclk:diE100.9
+s=C41:trclk:dire(ct=
+a=source-filter: incl IN IP4 239.1.2.3 
+a=mediaclk:traceable
+a=t=
+a=source-filter: incl IN IP4 239.1.2.3 
+a=
+a=source-filter: incl IN IP4 239.1.2.3 
+a=me
+a=mediaclk:direct=
+a=source-filter: incl IN IP4 239.1.2.3 
+a=ediaclk:d0

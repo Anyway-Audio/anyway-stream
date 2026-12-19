@@ -1,0 +1,9 @@
+v=0
+o=- 77 5 IN IP4 192.0.2.50
+s=Pair=0 0
+a=group:DUP p/rry secondary
+m=audio 5004 RTA/PVP 97
+c=IN IP4 239.69.1.1/32Ja=rtpm.1 192.0d:primary
+m=audio 5006 RTP/AVP 97c=IN IP4 239.39.2.1/32
+a=rtpmap:97 L20/2
+a=ptime:1dary

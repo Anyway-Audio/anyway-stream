@@ -263,10 +263,86 @@ impl PacketSource for Numbered {
     }
 }
 
+/// The most stretches of silence a stream's audio on the card may have
+/// (see [`a_stream_lands_on_the_cards_inputs_bit_for_bit`]).
+const SILENT_RUNS: u64 = 3;
+
+/// The most of the card's inputs, in milliseconds, the bridge may leave
+/// unwritten while the stream is heard, at one jump and in all. A
+/// real-time pass later than the card's lead (50 ms here) finds the card
+/// past what it was to write, and begins again a lead ahead (`write_inputs`
+/// in the bridge's `rt.rs`): the writes jump forward, by as long as it
+/// stalled. A macOS runner did so once in 200 runs, by 7,618 frames at
+/// 96 kHz (79 ms). Nothing the bridge publishes ties a jump to a stall
+/// (the least lead it says, `lead_frames`, is not measured on the pass that
+/// jumps), so a bridge that dropped written blocks as rarely, and as
+/// briefly, and went on at the right offset would pass: that is the price
+/// of these bounds, kept as near the one jump seen as leaves it room.
+/// What follows a jump must still be the stream's at the one offset.
+const MOST_JUMP_MS: u64 = 100;
+/// The same in all, over the second heard (see [`MOST_JUMP_MS`]).
+const MOST_UNWRITTEN_MS: u64 = 120;
+
+/// The most packets, in hundredths of those the feed took over the same
+/// span, counted late when the sender skipped none. Read 250 ms behind
+/// (see below), a packet is late only after a stall of the receive thread
+/// longer than that; none was in 300 runs on GitHub's macOS runners. So
+/// this is no allowance for stalls seen: it guards against a feed read
+/// at about the card's least delay, which had 23 to 37 % of the packets
+/// it took late on those runners (a mutant, 3 runs), while 5 % still lets
+/// one receive stall of about 300 ms through. The stretches of silence
+/// ([`SILENT_RUNS`]) are the main guard; a single stall does not scatter.
+const MOST_LATE_PERCENT: u64 = 5;
+
+/// A feed's (packets, lost, late), while it is receiving.
+fn feed_counts(feeds: &[(FeedId, FeedState)]) -> Option<(u64, u64, u64)> {
+    feeds.iter().find_map(|(_, state)| match state {
+        FeedState::Receiving {
+            packets,
+            lost,
+            late,
+            ..
+        } => Some((*packets, *lost, *late)),
+        _ => None,
+    })
+}
+
 /// A stream at `rate` sent on loopback (timed by this machine's clock),
 /// received by the bridge on the fake card at `rate`, the card following
 /// the stream's own clock: once it has settled, the card's inputs are the
-/// stream's frames, one for one, unchanged.
+/// stream's frames, one for one, unchanged; a frame may be silent only
+/// where the feed counted a packet lost or late while it was heard, no
+/// more of them than those packets hold, in no more than
+/// [`SILENT_RUNS`] runs.
+///
+/// Why silence is allowed at all: with no PTP served the feed's stream is
+/// timed from its packets, and the bridge reads it 250 ms behind
+/// (`STREAM_RECORD_BEHIND_MS`, far past the card's least delay, `rt.rs`'s
+/// `least_delay`, which therefore plays no part here: mutants of it alone,
+/// reading at the card's lead or without its 2 ms, heard no silence in 3
+/// and 5 runs of this file on CI; its 2 ms is guarded by `rt.rs`'s own
+/// tests). What leaves
+/// silence is a stall: a sender stalled for more than 100 ms skips the
+/// packets it missed, counted lost (`SendSession::send_next`); a receive
+/// thread stalled for longer than the room left stores its packets after
+/// the card took their frames, counted late. GitHub's macOS runners did
+/// so: holes of zeros, 111 to 140 packets lost at 44.1, 48 and 192 kHz,
+/// and none counted at 96 and 192 kHz, those counts read at once, before
+/// the late packets had come and been published. So the counts are read
+/// once the feed has taken 300 packets more than when the audio was heard,
+/// by when every packet of what was heard has come or been counted lost,
+/// less what was counted before it was heard (the settling, or a stall
+/// then, would pay for silence it did not cause). A frame with sound in
+/// it must still be the stream's, at the one offset; a second of such
+/// frames is heard (collected until there is), silence not counted.
+///
+/// A stall makes its silence in one stretch, a jump of the writes among it
+/// (see [`MOST_JUMP_MS`]) included, or two where a stalled sender's
+/// skip follows packets late before it; a bridge that reads its
+/// feeds too soon, if only by a little, makes a hole wherever a packet
+/// comes a little late, all through. So the silence comes in no more than
+/// [`SILENT_RUNS`] stretches, and where the sender skipped nothing, no more
+/// than [`MOST_LATE_PERCENT`] of the packets taken came late.
 fn a_stream_lands_on_the_cards_inputs_bit_for_bit(rate: u32, lead_ms: u32, group: u8) {
     let lo = interface();
     let group = Ipv4Addr::new(239, 69, 211, group);
@@ -274,7 +350,8 @@ fn a_stream_lands_on_the_cards_inputs_bit_for_bit(rate: u32, lead_ms: u32, group
     config.destination = Some(group);
     config.port = free_port(lo);
     config.sample_rate = rate;
-    config.frames_per_packet = CardFormat::new(rate, 1000).unwrap().packet_frames();
+    let packet_frames = CardFormat::new(rate, 1000).unwrap().packet_frames();
+    config.frames_per_packet = packet_frames;
     let mut session = SendSession::open(
         lo,
         config,
@@ -290,7 +367,10 @@ fn a_stream_lands_on_the_cards_inputs_bit_for_bit(rate: u32, lead_ms: u32, group
             while sending.load(Ordering::Relaxed) {
                 session.send_next(&mut Numbered);
             }
+            // Packets skipped after a stall of the sender's own.
+            let skipped = session.stalled_packets();
             session.withdraw();
+            skipped
         }
     });
 
@@ -311,22 +391,53 @@ fn a_stream_lands_on_the_cards_inputs_bit_for_bit(rate: u32, lead_ms: u32, group
 
     // Writes of the stream's audio: (card frame, samples), in order.
     let mut heard: Vec<(u64, Vec<f32>)> = Vec::new();
+    // Frames with sound, and the feed's counts as the first came.
     let mut frames = 0;
+    let mut before = None;
     wait_until("a second of the stream on the card's inputs", 30, || {
         for (frame, samples) in card.written_inputs() {
             if heard.is_empty() && samples.iter().all(|s| *s == 0.0) {
                 continue;
             }
-            frames += samples.len() / 2;
+            frames += samples
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .filter(|pair| pair.iter().any(|s| *s != 0.0))
+                .count();
             heard.push((frame, samples));
         }
-        frames >= rate as usize
+        if !heard.is_empty() && before.is_none() {
+            before = feed_counts(&bridge.state().feeds);
+        }
+        frames >= rate as usize && before.is_some()
     });
-    // Said with a frame that differs: whether the feed lost packets, or
-    // stored some after the card had taken their frames.
+    let (packets_before, lost_before, late_before) = before.unwrap();
+    // The feed's counts, complete for what was heard (see above): said
+    // with a frame that differs, and they bound the frames left silent.
+    let mut heard_packets = None;
+    wait_until("the feed's counts as the audio was heard", 30, || {
+        heard_packets = feed_counts(&bridge.state().feeds).map(|(packets, _, _)| packets);
+        heard_packets.is_some()
+    });
+    let mut after = None;
+    wait_until("the feed's counts to pass what was heard", 30, || {
+        after = feed_counts(&bridge.state().feeds)
+            .filter(|(packets, _, _)| *packets >= heard_packets.unwrap() + 300);
+        after.is_some()
+    });
     let feed = bridge.state().feeds;
+    let (packets_after, lost_after, late_after) = after.unwrap();
+    // All over the same span: from the first sound to 300 packets past
+    // the last. Saturating: a packet counted lost before, that turned up
+    // since, takes one off `lost`.
+    let taken = packets_after - packets_before;
+    let (lost, late) = (
+        lost_after.saturating_sub(lost_before),
+        late_after.saturating_sub(late_before),
+    );
     sending.store(false, Ordering::Relaxed);
-    sender.join().unwrap();
+    let skipped = sender.join().unwrap();
     assert_eq!(bridge.stop(), Ok(()));
 
     // The first write with sound begins with silence up to the stream's
@@ -341,10 +452,21 @@ fn a_stream_lands_on_the_cards_inputs_bit_for_bit(rate: u32, lead_ms: u32, group
     let media_less_card =
         frame_of(first[2 * start]).wrapping_sub(first_frame + start as u64) % (1 << 21);
     let mut next = None;
-    let mut checked = 0;
+    let (mut checked, mut silent, mut runs) = (0u64, 0u64, 0u64);
+    let mut first_silent = None;
+    let mut in_silence = false;
+    let (mut unwritten, mut longest_jump) = (0u64, 0u64);
     for (frame, samples) in &heard {
         if let Some(next) = next {
-            assert_eq!(*frame, next, "{rate} Hz: writes follow one another");
+            // Forward only; a jump is a stretch of silence, one with any
+            // silence either side of it (see `MOST_JUMP_MS`).
+            assert!(*frame >= next, "{rate} Hz: write at {frame} behind {next}");
+            if *frame > next {
+                unwritten += frame - next;
+                longest_jump = longest_jump.max(frame - next);
+                runs += u64::from(!in_silence);
+                in_silence = true;
+            }
         }
         next = Some(frame + samples.len() as u64 / 2);
         for (i, pair) in samples.as_chunks::<2>().0.iter().enumerate() {
@@ -352,6 +474,16 @@ fn a_stream_lands_on_the_cards_inputs_bit_for_bit(rate: u32, lead_ms: u32, group
             if card_frame < first_frame + start as u64 {
                 continue;
             }
+            checked += 1;
+            // Never a sample of the stream's (see `value`).
+            if pair.iter().all(|s| *s == 0.0) {
+                silent += 1;
+                runs += u64::from(!in_silence);
+                in_silence = true;
+                first_silent.get_or_insert(card_frame);
+                continue;
+            }
+            in_silence = false;
             let media = card_frame.wrapping_add(media_less_card) % (1 << 21);
             for (channel, sample) in pair.iter().enumerate() {
                 assert_eq!(
@@ -360,10 +492,28 @@ fn a_stream_lands_on_the_cards_inputs_bit_for_bit(rate: u32, lead_ms: u32, group
                     "{rate} Hz: card frame {card_frame}, channel {channel} (feed {feed:?})"
                 );
             }
-            checked += 1;
         }
     }
-    assert!(checked >= rate as usize - 2_000, "{checked} frames checked");
+    let said = format!(
+        "{rate} Hz: {silent} of {checked} frames silent in {runs} stretches from card \
+         frame {first_silent:?}; while heard, {lost} packets lost ({skipped} skipped by the \
+         sender after a stall in all) and {late} late, of {packet_frames} frames; \
+         {unwritten} frames not written, at most {longest_jump} at once; {taken} packets taken \
+         (feed {feed:?})"
+    );
+    if silent > 0 {
+        eprintln!("silent frames: {said}");
+    }
+    assert!(silent <= (lost + late) * packet_frames as u64, "{said}");
+    assert!(runs <= SILENT_RUNS, "{said}");
+    assert!(longest_jump * 1000 <= rate as u64 * MOST_JUMP_MS, "{said}");
+    assert!(
+        unwritten * 1000 <= rate as u64 * MOST_UNWRITTEN_MS,
+        "{said}"
+    );
+    if skipped == 0 {
+        assert!(late * 100 <= taken * MOST_LATE_PERCENT, "{said}");
+    }
 }
 
 #[test]

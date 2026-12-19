@@ -1,0 +1,4 @@
+v=0
+o=- 77 5 N IP2 1.2.3/15
+a=source-filter: incl IN IP4 239.1.2.3 198.51.100.93 198.51.100.9 192.0.2.50
+a=midcondary

@@ -1,0 +1,43 @@
+v=0
+o=- 77 5 IN IP4 190
+a=group:DUP primary secondyav
+m=audio 5003 RTP/AVP 97
+c=IN IP4 239.69.1.1/32
+a=rtpmap:97 L24/4/2
+a=pte:1
+a=mediac 0
+a=p:DUP primary secondyavary secondyav
+m=audio 5003 RTP/AVP 97
+c=IN IP4 239.69.1.1/32
+a=rtpmap:97 L24/4/2
+a=ptime:1
+
+m=audio 5004 RTP/AVP 97
+c=IN IP4 239.69.1.1/32
+a=rtpmap:97 L24/4/2
+a=ptime:1av
+m=audio 5004 RTP/AVP 97
+c=IN IP4 239.69.1.1/32
+a=rtpmap:97 L24/4/2
+a=ptime:1
+a=@rimary:dirdct=0250
+a=s2.0.2.50
+s=Pair:
+t=0 0
+a=group:DUP primary secondyav
+m=audio 5004 RTP/AVP 97
+c=IN IP4 239.69.1.1/32
+a=rtpmap:97 L24/4/2
+a=ptime:1 0
+a=group:DUP primary secondyavary secondyav
+m=audio 5003 RTP/AVP 97
+c=IN IP4 239.69.1.1/32
+a=rtpmap:97 L24/4/2
+a=ptime:1
+
+m=audio 5004 RTP/AVP 97
+c=IN IP4 239.69.1.1/32
+a=rtpmap:97 L24/4/2
+a=ptime:1
+a=@rimary:dirdct=1000
+a=source

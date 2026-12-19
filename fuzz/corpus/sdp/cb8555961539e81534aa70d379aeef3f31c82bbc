@@ -1,0 +1,29 @@
+v=0
+o=- 77 5 IN IP4 192.0.2.50
+siraP=
+0 = secondary
+m=audio 5004 RKP/AVP 97
+c=IN IP4 239.69.1.1/32
+a=rtpmap:97 L24/4800
+a=mediaclk:direct=1000pmap:97 L24/4rimary
+m=audio 5006 RTP/AVP 97
+c=IN IP4 239.69.2.1/32
+a=rtpmap:97 L24/48000/2
+a=ptimy
+m=audio 5006 RTP/AVP 97
+c=IN IP4 239.69.2.1/32
+a=rtpmap:97 L24/48000/2
+a=ptime:1=sour=rtpmae:1=sour=rtpmap:97 L24/48000/2
+a=ptime:1
+a=@rimary
+m=audio 5006 RTP/AVP 97
+c=IN IP4 239.69.2.1/32
+a=rtpmap:97 L24/48000/2
+a=ptime:1=soIP4 239.69.2.1/32
+a=rtpmap97 L24/48000/2
+a=ptimy
+m=audio 5006 RTP/AVP 97
+c=IN IP4 239.69.2.1/32
+a=rtpmap:97 L24/48000/2
+a=our=ptpv=0
+omap:9=- 5 7 7 

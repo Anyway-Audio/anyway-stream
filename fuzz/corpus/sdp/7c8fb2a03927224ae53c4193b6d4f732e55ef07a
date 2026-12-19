@@ -1,0 +1,7 @@
+v=0
+o=- 2 7 IN IP4 198.51.00/1
+m=audio 5004/1 RT/PAVP+ 989
+a=rtpmap:- .51.100.9
+a=rtpmap:- .3 rce-f1.100.9
+a=rtpmap:- .3 19.8.51.100.8
+a=rtpmap:- .3 1951.100.9un

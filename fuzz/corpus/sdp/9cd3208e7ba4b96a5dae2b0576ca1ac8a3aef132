@@ -1,0 +1,13 @@
+v=0
+o=- 77 5 IN IP4 Pqir
+t=0 0
+a=group:condary
+m=audio 5/04 RTP/AVP 97/ARPN IP4 239.69.0.1/32
+a=rtpmap:97 L24/480500
+a=sourceilf-tercl Iry
+m=audio 5006 RTP/AVP 97
+c=IN IP4 239.69.2.1/32
+a=rtpmap:97 L24/48000/1
+a=sourcePv2 0
+a=ts-refclk:ptp=I0851.100.50
+a=mid:secondary

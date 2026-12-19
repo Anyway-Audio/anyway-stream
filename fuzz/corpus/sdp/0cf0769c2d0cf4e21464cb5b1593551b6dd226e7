@@ -1,0 +1,6 @@
+v=0
+o=- 77 5 IN IP4 192.0.2.5
+a=group:DUP primary seconmary
+m=audio 5006 RT 97
+c=IN IP4 239.69.2.1/32
+a=rtpmap:97 L24/48000/2RTP/

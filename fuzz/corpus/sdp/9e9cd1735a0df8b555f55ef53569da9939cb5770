@@ -1,0 +1,9 @@
+v=0
+o=- 77 5 IN IP4 192
+a= secondary
+m=audio 0723 RTP/AVP 97
+c=IN IP4 239.69.1.1/32
+a=rtpmap:97 L24/48000
+j=s=rtpmap:time:1
+a=ts-refclk:ptp=IEEE 1588-2008:00        
+a=ptime:10      r  

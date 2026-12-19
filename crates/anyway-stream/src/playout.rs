@@ -2401,8 +2401,9 @@ mod response {
             for r in 0..m {
                 if r != c {
                     let f = a[r][c] / a[c][c];
-                    for k in c..=m {
-                        a[r][k] -= f * a[c][k];
+                    let pivot = a[c].clone();
+                    for (v, &pv) in a[r].iter_mut().zip(&pivot).take(m + 1).skip(c) {
+                        *v -= f * pv;
                     }
                 }
             }

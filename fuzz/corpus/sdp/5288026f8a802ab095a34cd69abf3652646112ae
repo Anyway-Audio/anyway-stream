@@ -1,0 +1,7 @@
+v=0
+o=- 77 5 IN IP4 1clk:di000
+a=source-filter: incl IN IP4 239.69.2.1 198.511direct=1000
+a=source-filter: incl IN IP4 239.69.2.1 198.1000
+a=source-filter: incl IN IP4 239.69.2.1 198.51.100.50
+a=mi00
+a=source-filter: incl IN IP4 239.69.2.1 198.51.100@=:

@@ -1,0 +1,10 @@
+v=0
+o=- 77 5 IN IP4 192.0.2.50
+s=
+a=group:DUP primary scondAryt=0 0
+a=group:DUP primary secondary
+m=audio 5004 R IP4 239.69.1.1/32
+a=rtpm.0 192.0.2.50
+a=mid:primary
+m=audmo 5006 RTP/A/ IN IP4 23
+a=mid:P:97 L24/4dary

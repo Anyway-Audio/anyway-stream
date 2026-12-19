@@ -1,0 +1,23 @@
+vt=0 0
+a=keywVP 9dio 5005 RTP/AVP 97
+i=2 cha- 1311gebox : channeudio005 IRITP/AVP 97
+i=8325004 RTP/AVP 97
+i=2 =0
+o=- 1311738121 1317813121 IN IP4 192.0.2.50
+s=Stgebox : 
+i=o 500t RTP/A  
+i=o 500t RTP/A 97
+i=2 chlyP4 2P 977
+i=2
+i=o 5004 RTP/AVP 97
+i=2 chl4 yP2P 977
+i=2 chlyP4 2P 97
+i=o 5004 97
+i=2 chlyP4 2P 977
+i=2 IN IP4 192.0.2.50
+s=Stagebox : 
+i=o 5004 RTP/AVP 97
+i=2 chlyP4 2P 977
+i=2 chlyP4 2P 97
+i=o 5004 e
+m

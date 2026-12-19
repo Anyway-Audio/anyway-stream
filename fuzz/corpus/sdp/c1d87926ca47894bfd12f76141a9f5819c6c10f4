@@ -1,0 +1,4 @@
+v=0
+o=- 77 5 IN IP4 1r
+m=audio 5006 TP/AVP 97,ry
+m=audio 5006 RTP/AVP 48,

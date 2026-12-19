@@ -1,0 +1,10 @@
+v=0
+o=- 5 7 IN IP4 198.51.100
+a=rect=
+a=source-filter: incl IN IP4 239.1.2.3 
+a=mediaclk:direc88-2:=
+a=source-filter: 
+a=med=
+a=source-filter: 
+a=e-fct=
+a=source-filter: 

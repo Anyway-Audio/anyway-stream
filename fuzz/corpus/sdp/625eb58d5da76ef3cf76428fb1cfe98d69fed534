@@ -1,0 +1,18 @@
+v=0
+o=- 1311738121 1121 IN IP4 192.0.2.50
+s=Stageb@ox : 2
+c=IN IP4 239.69.83.67/32
+t=0te
+m=audio 5004 RTP/AVP 97
+i=2 ch?annels: Left, Right
+a=re
+a=rtpmap:97 L24/48000/2
+a=ptime:1
+a=ts-refclk:ptp=IEEE15ante
+m=audio 5004 RTP/AVP 97
+i=2 channels: Left, Right
+a=recvonly
+a=rtpmap:97 L24/48000/2
+a=ptime:1
+a=ts-refclk:ptp=0
+a=mediaclk:direct=142410716

@@ -1,0 +1,11 @@
+v=0
+o=- 77 5 IN IP4 192.0y
+m=audio 2502 RTP/AVP 97
+c=IN IP4 239.69.1.1/32
+a=rtpmap:97 L24/48000/2
+a=p12
+a=ptL244/804 23
+a=:1
+a=ts-refclk:ptp=IEEE1588-2008:00-1D-C1-FF-FT=/A
+a=98.51.#100.50
+a=mid:se!ondary

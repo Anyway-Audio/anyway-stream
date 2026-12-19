@@ -14,8 +14,9 @@
 //! the reader is made. And it fails closed: every sample of a signal
 //! muted before or after a packet, and every sample of a stale packet, is
 //! exactly +0.0; a packet behind or stale changes no state and counts no
-//! fallback; and a fallback while a signal's data state is unchanged
-//! comes only after 576 frames heard in it (release (ii)).
+//! fallback; and a fallback while a signal stays muted for data comes
+//! only after 576 frames heard since that mute began, a confirmed ST 337
+//! match, or a hold starting or ending (release (ii)).
 
 #![no_main]
 
@@ -148,7 +149,7 @@ fuzz_target!(|data: &[u8]| {
     let mut synth = vec![0u8; 64 * channels * 4];
     let mut timestamp = 0u32;
     let mut expected: Option<u32> = None;
-    let mut heard_since_change = 0u64;
+    let mut heard_in_mute = 0u64;
     let mut before = counters(&reader.counts());
     let mut rest = rest;
     // Records: a control byte, a timestamp step (two bytes, signed), a
@@ -236,6 +237,7 @@ fuzz_target!(|data: &[u8]| {
         COUNTING.with(|c| c.set(false));
         let states_before: Vec<PairState> = (0..pairs).map(|k| status.pair(k)).collect();
         let fallbacks_before = reader.counts().fallbacks;
+        let bursts_before = reader.counts().st337_bursts;
         COUNTING.with(|c| c.set(true));
         let stale = control & 0x20 != 0;
         let frames_in = (payload.len() / (4 * channels)).min(64) as u32;
@@ -265,10 +267,26 @@ fuzz_target!(|data: &[u8]| {
         assert!(reader.counts().muted_pairs <= pairs as u64);
         // Fails closed.
         let states_after: Vec<PairState> = (0..pairs).map(|k| status.pair(k)).collect();
-        if states_after != states_before {
-            heard_since_change = 0;
+        // Frames heard since signal 0's data mute began, a confirmed ST 337
+        // match came, or its data reason changed in a way that only
+        // evidence makes: a hold starting or ending (its last frame at
+        // most one before this packet), or a block verifying data. Not
+        // since any change of its state: a change need not be evidence (an
+        // unconfirmed match's flag; a partner's good audio block making the
+        // reason the partner's, or turning "non-audio" to "unverified"),
+        // and release (ii) counts from evidence only.
+        let (rb, ra) = (states_before[0].reason, states_after[0].reason);
+        let in_mute = data_reason(&states_before[0]) && data_reason(&states_after[0]);
+        let evidence_change = rb != ra
+            && rb != PairReason::PartnerCarriesData
+            && ra != PairReason::PartnerCarriesData
+            && !(rb == PairReason::NonAudio && ra == PairReason::NonAudioUnverified);
+        // The count before this packet's restarts, for the fallback check.
+        let heard_prev = heard_in_mute;
+        if !in_mute || evidence_change || reader.counts().st337_bursts > bursts_before {
+            heard_in_mute = 0;
         } else if !stale && !behind {
-            heard_since_change += u64::from(frames_in);
+            heard_in_mute += u64::from(frames_in);
         }
         for (at, sample) in out[..written].iter().enumerate() {
             let k = at % channels / 2;
@@ -298,16 +316,28 @@ fuzz_target!(|data: &[u8]| {
         // While a signal's published state is a data reason throughout, a
         // fallback counted for it must come from release (ii): it had
         // been data-muted for 576 frames heard since its last evidence,
-        // which came no earlier than the packet its state changed in. (Release and a new mute in one packet leave the
-        // published state as it was.)
+        // which came no earlier than the last packet that restarted the
+        // count: the one its mute began in, one with a confirmed ST 337
+        // match, or one whose reason changed by evidence (a hold starting
+        // or ending, a block verifying data). (Release and a new mute in
+        // one packet leave the published state as it was.)
+        //
+        // Checked against the count from before this packet's restarts,
+        // plus this packet: evidence in the fallback's own packet came
+        // after the release (evidence before it would have stood in the
+        // way of 576 quiet frames), so it cannot bound the release. A
+        // confirmed burst that re-mutes after the release would otherwise
+        // zero the count and report a correct release as early.
         if pairs == 1 && reader.counts().fallbacks > fallbacks_before {
             let (b, a) = (&states_before[0], &states_after[0]);
             if data_reason(b) && a == b {
+                let heard = heard_prev + u64::from(frames_in);
                 assert!(
                     // (Up to a packet, 64 frames, of the evidence's own
-                    // packet came after it, before the state was seen.)
-                    heard_since_change + 64 >= FALLBACK_FRAMES as u64,
-                    "a fallback while muted for data: {b:?}, {heard_since_change} frames heard"
+                    // packet came after it, before the state was seen; a
+                    // hold's last frame may be the one before that packet.)
+                    heard + 64 >= FALLBACK_FRAMES as u64,
+                    "a fallback while muted for data: {b:?}, {heard} frames heard"
                 );
             }
         }

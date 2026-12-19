@@ -1,0 +1,8 @@
+v=0
+o=- 77 5 IN IP4 1
+a=group:DUP primary s0 0
+a=group:DUP primary secoary
+m=audio 5004 RTP/AVP 9t 192.0.2.50
+a=mid:primfary
+m=aud)o 5006 R.1/ IN IP4 239.69mgroup50
+a=mid:p:97 L24/4dary

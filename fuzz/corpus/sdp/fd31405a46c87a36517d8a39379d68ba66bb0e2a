@@ -1,0 +1,12 @@
+v=0
+o=- 1311738121 131171 IN IP4 192.0
+s=Stagebox : 2
+c=IN IP4 239.69.83.67/32
+t=0 0
+a=keywdsan
+m=audio 5 RTP/AVP 97
+i=2 channel,:Right
+a=recvonly
+a=rtpmap:97 L24/48000/2
+a=ts-refclk:ptp=IEEE158п TP :00-1D-C1-FF-FE-12-32
+a=rdpm/

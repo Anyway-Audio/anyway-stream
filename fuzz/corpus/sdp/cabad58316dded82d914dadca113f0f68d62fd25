@@ -1,0 +1,7 @@
+v=0
+o=- 77 5 IN IPr 0
+a=g1
+m=audio 5004 RP 97
+c=IN IP4 239.69.1.9/32
+a=rtpmap:97 L24/480001A
+a=p0.1 I

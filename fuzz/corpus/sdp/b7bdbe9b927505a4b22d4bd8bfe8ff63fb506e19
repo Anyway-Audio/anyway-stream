@@ -1,0 +1,10 @@
+v=0
+o=- 6 7 IN IP4 198.51.110.9rect=
+a=source-filter: incl IN IP4 239.1.2.3 
+k:direct=
+a=source-filter
+a=sour.2 act=
+a=source-filter
+ourerlter38ect=
+a=source-filter
+a=s^ource-filter: 0000
