@@ -734,6 +734,15 @@ the Mac plug-in pin 0.2.0-alpha.1; `anyway-card-bridge`, `anyway-cli` and
 
 ### Added
 
+- `anyway-card-bridge`: four public fields on `BridgeState` (it is
+  `#[non_exhaustive]`): `input_behind`, the passes of the card's thread
+  that found the card had read its inputs past what was written, since the
+  start; `input_deficit_most`, the largest of those deficits in frames;
+  `pass_gap_ns`, the longest time between two passes since the state was
+  last taken; `pass_gap_most_ns`, the same since the start. `anyway card`
+  shows them on its status line ("fell behind", "pass gap", the latter
+  every second on every system) and after the run ("Card thread: ...").
+  Additions only.
 - `paradiso`: `RingReader::restarts_settled`, the ring's restart count
   waiting out a write under way, where `restarts` (which never waits)
   gives its last answer again; off real-time threads.

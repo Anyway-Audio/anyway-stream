@@ -1665,15 +1665,18 @@ What does not exist yet:
   (test-signed, not signed for release) and `anyway card`, which owns it
   from an elevated prompt. An ASIO driver is planned and not started.
 - Receivers of a stream sent from the Windows card need a link offset of
-  at least 20 ms (`--link-offset-ms 20`, or the same on the receiving
+  at least 25 ms (`--link-offset-ms 25`, or the same on the receiving
   device), for now: the card stamps each packet with the time its audio
   was taken, its output lag plus the engine's margin (576 frames, 12 ms
   at 48 kHz) before the packet leaves, and the default of 10 ms has every
-  packet arrive too late, so the stream is connected and silent.
-- `anyway card --receive` on Windows is known to drop runs of input
-  frames while following PTP. Not yet explained; the status line counts
-  the passes that fell behind the card ("fell behind") and the longest
-  gap between passes ("pass gap") to find it.
+  packet arrive too late, so the stream is connected and silent. 25 ms
+  leaves room for a receiver that is itself a Windows card (its input
+  lead, a packet and the transit on top of the 12 ms).
+- `anyway card --receive` on Windows is known to drop short runs of input
+  frames on a physical network interface, with or without PTP. Each run
+  comes with a stall of the card's thread longer than its input lead
+  (5 ms): the status line shows it as "fell behind" and a "pass gap" over
+  5 ms. The cause of the stalls is still being found.
 
 ## Measured
 
