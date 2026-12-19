@@ -142,7 +142,11 @@ measured).
    `Stopped after`), what the device's software showed (latency, clock
    warnings), and whether the tone played without breaks.
 
-With each report, say: the version (`anyway --version`) or commit; the
+With each report, paste the output of `anyway doctor --interface
+ADDRESS --long` (run once with `sudo` on Linux and macOS, so that the
+IGMP querier is checked too; versions after 0.1.0-beta.4): it answers
+most of the questions below. It holds addresses and clock identities:
+see the next section. Then say: the version (`anyway --version`) or commit; the
 system and its version, the machine (Apple silicon or Intel, x86-64 or
 ARM) and its network adapter; the devices (maker, model, firmware, mode),
 which one is the PTP master, and the switch (maker, model, IGMP
