@@ -64,9 +64,9 @@ and [windows-driver/README.md](../../windows-driver/README.md):
 - Never tried: Intel Macs, Linux distributions other than Fedora (and
   Debian on the Pi), RAVENNA devices, any other maker's AES67 gear,
   PTP-aware switches, and versions older than those above.
-- Windows is planned, not yet supported. The README says no stream has
-  been sent, received or timed by the command on Windows except on
-  loopback.
+- Windows is planned, not yet supported. On a real network the command
+  has run on Windows only on the maintainer's bench, as the Windows card's
+  host, sending and receiving.
 - Encrypted (SRTP) streams cannot be played: `discover` marks them `!` and
   `receive` refuses them.
 - Sending, and following PTP, need a wired link. On Wi-Fi a stream can only
