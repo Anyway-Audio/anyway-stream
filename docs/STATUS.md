@@ -3,7 +3,7 @@
 Kept by the project manager session (the Linux laptop). Every session
 working on any of the three repositories reads this first and says here,
 through a pull request, what it has in flight. Last updated 2026-12-19
-(at main d672aa6, after #101 and #100).
+(at main 3a9a596, after #109, for the 0.1.0-beta.5 release).
 
 ## Who owns what
 
@@ -36,18 +36,20 @@ through a pull request, what it has in flight. Last updated 2026-12-19
 
 ## In flight
 
-What git shows at `d672aa6` (main after #101 and #100, which follow
+What git shows at `3a9a596` (main after #109, which follows
 `v0.1.0-beta.4` at `270d641`). The one open pull request is #93, the
 Windows card stage 2 and the claim/close fix (a draft), blocked on finding
 the cause of a receive stall. The repository was recreated; its pull
 requests are numbered from #1 again, and the numbers #38 to #46 in older
 notes are those of the repository before.
 
-Merged since `v0.1.0-beta.4` (published from `270d641`), on main and not
-yet released: #101, SMPTE ST 2110-30 (levels A to CX, descriptions and
-the ST 2059-2 follower profile), and #100, PTP 2.1 sent everywhere by
-default (2.0 on request). The 2.1 default still needs its soak before it
-ships in a beta.
+Merged between `v0.1.0-beta.4` and `v0.1.0-beta.5`: #101, SMPTE ST
+2110-30 (levels A to CX, descriptions and the ST 2059-2 follower
+profile); #100, PTP 2.1 sent everywhere by default (2.0 on request; its
+ten-minute receive and send runs on Linux and macOS passed with nothing
+lost, CHANGELOG "Tested on hardware"); #105 and #107 (docs); #106,
+Windows link kind; #108, SIGTERM and SIGHUP; #110, priority1 at run time;
+#111, a lasting clock identity; #109, SDP over HTTP and RTSP.
 
 Merged between `v0.1.0-beta.3` (#89) and `v0.1.0-beta.4`: #90 `codeql-triage`, #91 `drop-legacy`,
 #92 `rename-check-names`, #94 `housekeeping`, #97 `null-sink-pace` and #95
@@ -88,6 +90,12 @@ measured steadiness), a sound device with no clock of its own is held to its
 rate, and `a=crypto` keys are left out of `Debug` output. `anyway doctor`
 (#102, `anyway-cli` only) was merged after #99 and ships in 0.1.0-beta.4,
 which was published from `main` by `publish.yml`.
+`0.1.0-beta.5` (2026-12-19) moves the same five crates to 0.1.0-beta.5
+(`anyway-stream-proto` with additions only); `anyway-dns` stays
+0.1.0-beta.2 and the Mac card crates stay as they are. It is published
+from `main` by `publish.yml` and tagged `v0.1.0-beta.5` on the commit
+published. Its changes: PTP 2.1 by default, ST 2110-30, SDP over HTTP and
+RTSP, priority1 at run time, a lasting clock identity, SIGTERM and SIGHUP.
 
 ## The sound cards' own track
 
