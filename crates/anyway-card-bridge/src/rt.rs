@@ -639,11 +639,15 @@ pub(crate) struct Engine<C: CardIo, S = SendSlot> {
     /// Frames the last output read stopped short of the lag, waiting for
     /// the card to write them (0: it read to the lag).
     out_short: u64,
-    /// The local time the reads began to stop short, while they still do
-    /// (or while a wait given up lasts): the wait is bounded in time too.
+    /// The local time the card's head was last seen to move while the
+    /// reads stop short (or while a wait given up lasts): a head that
+    /// stops is waited for no longer than the wait takes in time.
     out_short_since: Option<i64>,
     /// That wait was given up (counted once).
     out_gave_up: bool,
+    /// The card's written head at the last short read: the time bound
+    /// counts from when it last moved.
+    out_written_last: Option<u64>,
     /// The card's timing epoch they were read at.
     timing_epoch: u32,
     /// The most channels a side of the card has: what the buffers below
@@ -720,6 +724,7 @@ impl<C: CardIo, S> Engine<C, S> {
             out_short: 0,
             out_short_since: None,
             out_gave_up: false,
+            out_written_last: None,
             timing_epoch,
             most_channels,
             first_send: 0,
@@ -762,6 +767,7 @@ impl<C: CardIo, S> Engine<C, S> {
         self.out_short = 0;
         self.out_short_since = None;
         self.out_gave_up = false;
+        self.out_written_last = None;
         self.timing_epoch = self.card.timing_epoch();
         self.take_timing();
         let resyncs = self.line.resyncs();
@@ -1123,6 +1129,7 @@ impl<C: CardIo, S> Engine<C, S> {
             self.out_short = 0;
             self.out_short_since = None;
             self.out_gave_up = false;
+            self.out_written_last = None;
             return Ok(());
         };
         let mut to = present.saturating_sub(self.output_lag as u64);
@@ -1133,10 +1140,11 @@ impl<C: CardIo, S> Engine<C, S> {
         // A card that can be late writing its outputs: stop at its last
         // written frame, if that is within its wait, and read on from
         // there in a later pass. Further behind (a longer stall, or no
-        // program playing) it is read as with no wait. The wait is also
-        // bounded in local time (its frames at the card's rate, and a
-        // pass), for a card whose frame stops moving: past that the read
-        // goes on with silence, counted, until a read no longer stops.
+        // program playing) it is read as with no wait. A head that stops
+        // moving is also waited for no longer than the wait takes in
+        // local time (its frames at the card's rate, and a pass: for a card
+        // whose frame stops too); past that the read goes on with silence,
+        // counted, until the head moves or a read no longer stops.
         self.out_short = 0;
         let mut short_now = false;
         if self.output_wait > 0 {
@@ -1144,6 +1152,13 @@ impl<C: CardIo, S> Engine<C, S> {
                 let short = to.saturating_sub(written.max(from));
                 if short > 0 && to - written <= self.output_wait as u64 {
                     short_now = true;
+                    // The time bound is for a head that has stopped: it
+                    // starts again each time the card writes on.
+                    if self.out_written_last != Some(written) {
+                        self.out_written_last = Some(written);
+                        self.out_short_since = Some(now);
+                        self.out_gave_up = false;
+                    }
                     let since = *self.out_short_since.get_or_insert(now);
                     let wait_ns = i64::from(self.output_wait) * 1_000_000_000
                         / i64::from(self.format.rate())
@@ -1167,6 +1182,7 @@ impl<C: CardIo, S> Engine<C, S> {
         if !short_now {
             self.out_short_since = None;
             self.out_gave_up = false;
+            self.out_written_last = None;
         }
         let outputs = self.card.channels().1;
         if outputs > self.most_channels {
@@ -4931,6 +4947,27 @@ mod tests {
             .iter()
             .all(|&(late, silent)| late < PACKET_NS && silent));
         assert!(p.bench.shared.output_short_most.load(Ordering::Relaxed) <= 288);
+    }
+
+    #[test]
+    fn a_head_that_moves_on_but_trails_past_the_lag_for_long_is_waited_for_not_given_up() {
+        // The card writes on every pass but 300 frames behind its present
+        // frame for 30 ms (past the lag of 192, within the reach of 480):
+        // every read stops short for far longer than the 7 ms time bound,
+        // but the head moves, so nothing is given up and nothing is silent.
+        let mut p = writing_card(288);
+        p.writing_for(100 * MS, Some(60));
+        let from = p.cuts();
+        p.writing_for(30 * MS, Some(300));
+        p.writing_for(100 * MS, Some(60));
+        let shared = &p.bench.shared;
+        assert!(shared.output_short.load(Ordering::Relaxed) >= 30);
+        assert_eq!(shared.output_waits_given_up.load(Ordering::Relaxed), 0);
+        let sent = p.sent_from(from);
+        assert!(sent.iter().all(|&(_, silent)| !silent), "a packet with silence");
+        assert!(p.carries_its_stamped_frames(from));
+        let late = sent.iter().map(|&(late, _)| late).max().unwrap();
+        assert!(late <= MOST_PUT_OFF_NS, "latest {late} ns");
     }
 
     #[test]

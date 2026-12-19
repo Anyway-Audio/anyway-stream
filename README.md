@@ -1678,8 +1678,11 @@ What does not exist yet:
   (a stall of its copy thread or of the whole machine), the card waits
   for them, out to 480 frames (10 ms) behind its present frame. The sends
   that need them leave late, with the audio, by at most the wait less the
-  stamp (192 frames, 4 ms) and a pass, about 5 ms. 20 ms covers those
-  too, worked out the same way and not yet checked either.
+  stamp (192 frames, 4 ms) and the passes that send them: up to about
+  6 ms. 20 ms covers those too, worked out the same way and not yet
+  checked either. If the card's frame itself stops with its writes behind,
+  one packet can wait about 7 ms and a pass before the card is read on
+  with silence.
 - `anyway card --receive` on Windows is known to drop short runs of input
   frames on a physical network interface, with or without PTP. Each run
   comes with a stall of the card's thread longer than its input lead

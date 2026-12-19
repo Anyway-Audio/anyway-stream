@@ -83,10 +83,13 @@ under them and stay as written.
   (`WIN_OUTPUT_REACH`) the bridge waits for frames the driver has not
   written yet: a read stops at the driver's output head, and a send whose
   packet needs the rest leaves late, with the audio, instead of on time
-  with silence, at most about 5 ms late (the wait less the stamp, 192
-  frames, and a pass). A stall past 480 frames still silences a send, as
-  before, and so does a wait that lasts longer than its frames take at
-  the card's rate (a card whose frame stops moving).
+  with silence, up to about 6 ms late (the wait less the stamp, 192
+  frames, and the passes that send it). A stall past 480 frames still
+  silences a send, as before. A head that stops moving is also waited for
+  no longer than the wait's frames take at the card's rate and a pass
+  (7 ms at 48 kHz), counted from its last move, for a card whose frame
+  stops too: then one packet can leave about 7 ms and a pass late before
+  the read goes on with silence.
   `CardIo::output_wait` and `CardIo::output_written` (default 0 and None:
   the Mac's and PipeWire's cards are unchanged) say how far a card may be
   waited for; `BridgeState` counts the waits (`output_short`,
