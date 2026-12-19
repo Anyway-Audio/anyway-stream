@@ -36,7 +36,9 @@ On main, not yet released ([CHANGELOG.md](CHANGELOG.md), "Unreleased"):
 every PTP clock now sends PTP version 2.1 by default (**Breaking** on the
 wire; `--ptp-minor-version 0` sends 2.0); a sender's description says
 traceable time when its grandmaster does, and can declare channel order and
-timestamp mode (`send --channel-order`, `--timestamp-mode`; ST 2110-30).
+timestamp mode (`send --channel-order`, `--timestamp-mode`; ST 2110-30);
+`send --serve-sdp` serves the stream's description over HTTP and RTSP and
+lists it the RAVENNA way ([docs/COMMAND.md](docs/COMMAND.md)).
 
 ## Install
 

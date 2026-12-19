@@ -13,6 +13,21 @@ under them and stay as written.
 
 ## Unreleased
 
+### Added: each stream's description served over HTTP and RTSP, and listed the RAVENNA way
+
+`anyway send --serve-sdp` (off by default) serves the stream's SDP on
+`--sdp-port` (8554) of the `--interface` address: HTTP `GET`/`HEAD` of
+`/sdp/<session id>.sdp` and `/by-name/<name>`, RTSP `DESCRIBE` and
+`OPTIONS` on the same port. It lists the stream over multicast DNS as an
+`_rtsp._tcp` service of subtype `_ravenna_session`. Loopback, the
+interface's subnet and `--sdp-allow` prefixes only; bounded connections,
+request heads and time. This is ST 2110-10 clause 8.1's "management API"
+for SDP. Library (`anyway-stream`, additions only): the module
+`describe_server` (`Catalogue`, `Described`, `DescribeServer`,
+`advertise`, and the I/O-free `protocol`). A fuzz target,
+`describe_request`. `anyway-cli` now depends on `anyway-dns` directly (the
+version already in the build).
+
 ### Fixed: `anyway` stops on SIGTERM, SIGHUP and (Windows) console close
 
 `anyway` ignored SIGTERM, so a supervisor (systemd, launchd) that stopped a

@@ -72,6 +72,7 @@ match desk-mdns.local crates/anyway-dns/src/driver.rs 2 -- synthetic host name i
 match mdns-host.local crates/anyway-dns/src/driver.rs 4 -- synthetic host name in the unit tests or the naming rule's docs
 match my-box-mdns.local crates/anyway-dns/src/driver.rs 1 -- synthetic host name in the unit tests or the naming rule's docs
 match rack-mdns.local crates/anyway-dns/src/driver.rs 1 -- synthetic host name in the unit tests or the naming rule's docs
+match anyway-send-test.local crates/anyway-stream/tests/ravenna_loopback.rs 1 -- synthetic multicast DNS host name of the loopback-only test responder (TTL 0, a test group and port)
 match a.local crates/anyway-dns/src/message.rs 4 -- synthetic host name in the unit tests or the naming rule's docs
 match example.local crates/anyway-dns/src/message.rs 16 -- synthetic host name in the unit tests or the naming rule's docs
 match myprinter.local crates/anyway-dns/src/message.rs 2 -- synthetic host name in the unit tests or the naming rule's docs
