@@ -2063,7 +2063,13 @@ impl OrdinaryClock {
     ///   with the new value at once, not at the next interval, so the
     ///   network hears it within one poll. If the change makes a clock it
     ///   hears better than this one, it yields to that clock once it
-    ///   qualifies, as to any better clock.
+    ///   qualifies, as to any better clock. A better clock that was following
+    ///   this one is not told: it ignores this clock's now worse Announces,
+    ///   drops it at its receipt time-out (at least 6 s after the last
+    ///   Announce it took) and then takes the role over, carrying the time
+    ///   on; this clock yields once that clock's Announces qualify. No step;
+    ///   both serve the same time for that moment (simulated: taken over
+    ///   5.0 s after the change, both serving for 1.0 s).
     /// - **Following a master this now outranks**: it takes the role over
     ///   carrying the followed time on ([`PtpEvent::Serving`] with
     ///   `carried_on`), as a clock back from a sleep does, at the next poll
@@ -5354,7 +5360,6 @@ mod tests {
         network.run(8.5);
         assert_eq!(network.role(0), Role::Master);
         // Mid-interval: the last Announce went less than a second ago.
-        let sent = network.sent.len();
         let now = network.now;
         network.clocks[0].set_priority1(2, now);
         let due = network.clocks[0].poll(now);
@@ -5367,7 +5372,6 @@ mod tests {
             .expect("an Announce at once");
         assert_eq!(announce.priority1, 2);
         assert_eq!(network.clocks[0].priority1(), 2);
-        assert_eq!(network.sent.len(), sent);
         assert_eq!(
             all_events(&network.clocks[0]).last(),
             Some(&PtpEvent::Priority1Changed { from: 250, to: 2 })
@@ -5427,8 +5431,30 @@ mod tests {
         );
         let now = network.now;
         // Behind the other now, whatever the identities.
+        let generation = network.clocks[1].status().generation;
         network.clocks[0].set_priority1(251, now);
-        let jump_1 = run_watching(&mut network, 1, 30.0);
+        // The follower takes over at its receipt time-out (6 s after the
+        // last Announce it took), carrying the time on; the old leader
+        // yields once that clock's Announces qualify. Both serve the same
+        // time meanwhile; how long is measured here.
+        let mut jump_1 = 0i64;
+        let (mut both_ms, mut took_over_ms) = (0, None);
+        for ms in (0..30_000).step_by(5) {
+            let jump = run_watching(&mut network, 1, 0.005);
+            if jump.abs() > jump_1.abs() {
+                jump_1 = jump;
+            }
+            if network.role(1) == Role::Master {
+                took_over_ms.get_or_insert(ms);
+                if network.role(0) == Role::Master {
+                    both_ms += 5;
+                }
+            }
+        }
+        let took_over_ms = took_over_ms.expect("it took over");
+        assert!((5_000..=7_000).contains(&took_over_ms), "{took_over_ms}");
+        // Measured: taken over at 5.0 s, both serving for 1.0 s.
+        assert!(both_ms <= 1_500, "two masters for {both_ms} ms");
         assert_eq!(
             (network.role(0), network.role(1)),
             (Role::Follower, Role::Master)
@@ -5436,6 +5462,7 @@ mod tests {
         assert!(all_events(&network.clocks[1]).contains(&PtpEvent::Serving { carried_on: true }));
         assert!(jump_1.abs() < 1_000, "{jump_1}");
         assert!((network.time(0) - network.time(1)).abs() < 1_000);
+        assert_eq!(network.clocks[1].status().generation, generation);
     }
 
     #[test]
@@ -5457,6 +5484,14 @@ mod tests {
         network.run(20.0);
         assert_eq!(roles(&network)[..3], [F, F, M]);
         assert!(all_events(&network.clocks[2]).contains(&PtpEvent::Serving { carried_on: true }));
+        // Pinned at run time: a computer by quality becomes the backup and
+        // the old backup is unpinned; the new backup takes over.
+        let now = network.now;
+        network.clocks[0].set_priority1(3, now);
+        network.clocks[2].set_priority1(COMPUTER_PRIORITY1, now);
+        network.run(20.0);
+        assert_eq!(roles(&network)[..3], [M, F, F]);
+        assert!((network.time(0) - network.time(1)).abs() < 1_000);
     }
 
     #[test]

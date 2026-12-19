@@ -22,7 +22,9 @@ new value at its next pass (every 2 ms), not at the next interval; a
 follower the change makes better than its master takes the role over
 carrying the master's time on (`Serving { carried_on: true }`), so nothing
 steps; a clock lowered behind another yields to it once that one
-qualifies, as to any better clock. Refused, with the reason, for a clock
+qualifies. A better clock that was following it is not told: it takes
+over at its receipt time-out, carrying the time on (simulated: 5.0 s
+after the change, with both serving the same time for 1.0 s). Refused, with the reason, for a clock
 that only follows. `PtpService::advertised` gives the new value at once,
 `PtpEvent::Priority1Changed` says it, and `OrdinaryClock::priority1`
 reads it. `PtpEvent` gains that variant (it is `#[non_exhaustive]`).
