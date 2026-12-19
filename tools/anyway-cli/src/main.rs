@@ -160,11 +160,10 @@ struct Cli {
     /// quality
     #[arg(long, global = true, default_value_t = COMPUTER_PRIORITY1)]
     priority1: u8,
-    /// PTP minor version written in every PTP message sent (for `ptp`,
-    /// `receive` and `send`): 1 (the default) is IEEE 1588-2019, PTP 2.1;
-    /// 0 is IEEE 1588-2008, PTP 2.0, for older gear that refuses 2.1.
-    /// Messages of either are accepted whatever this is. `card` writes
-    /// 2.0 and refuses 1
+    /// PTP minor version written in every PTP message sent: 1 (the
+    /// default) is IEEE 1588-2019, PTP 2.1; 0 is IEEE 1588-2008, PTP 2.0,
+    /// for older gear that refuses 2.1. Messages of either are accepted
+    /// whatever this is
     #[arg(long, global = true, value_name = "0|1",
           value_parser = clap::value_parser!(u8).range(0..=1))]
     ptp_minor_version: Option<u8>,
@@ -607,9 +606,7 @@ fn run(cli: Cli) -> Result<()> {
     options.grandmaster = cli.grandmaster;
     options.priority1 = cli.priority1;
     options.identity = identity;
-    if let Some(refusal) = card_minor_version_refused(&cli) {
-        return Err(refusal.into());
-    }
+    options.ptp_minor_version = cli.ptp_minor_version.unwrap_or(DEFAULT_PTP_MINOR_VERSION);
     if let Some(refusal) = card_force_shared_rate_refused(&cli) {
         return Err(refusal.into());
     }
@@ -842,7 +839,10 @@ fn ptp_line(status: &ClockStatus) -> String {
         .master_minor_version
         .map(|minor| format!("v2.{minor}"));
     match (status.role, follower.state) {
-        (Role::Master, _) => format!("PTP grandmaster (this machine) {grandmaster}"),
+        (Role::Master, _) => format!(
+            "PTP grandmaster (this machine) {grandmaster} (v2.{})",
+            status.ptp_minor_version
+        ),
         (Role::Listening, _) => match status.lesser_heard {
             Some(lesser) => format!(
                 "PTP hears {} (priority {}/{}), a lesser clock{}",
@@ -894,14 +894,18 @@ fn ptp_config(options: PtpOptions, no_serve: bool, minor_version: u8) -> PtpConf
     config
 }
 
-/// Why `card` cannot take the PTP minor version asked: only an explicit 1
-/// is refused (the card's own session writes PTP 2.0); absent or 0 is fine.
-fn card_minor_version_refused(cli: &Cli) -> Option<&'static str> {
-    (cli.ptp_minor_version == Some(1) && matches!(cli.command, Command::Card { .. })).then_some(
-        "--ptp-minor-version is for `ptp`, `receive` and `send`. `card` does not \
-         take it: its PTP is started by its own session, which writes \
-         IEEE 1588-2008 (minor version 0)",
-    )
+/// What this machine's PTP clock sends, said once as it starts: the
+/// version every message carries, and how to get the other.
+pub(crate) fn ptp_sends_line(minor_version: u8) -> String {
+    match minor_version {
+        0 => "PTP: sends version 2.0 (IEEE 1588-2008), as --ptp-minor-version 0 asks; \
+              2.0 and 2.1 are both heard"
+            .to_string(),
+        minor => format!(
+            "PTP: sends version 2.{minor} (IEEE 1588-2019); 2.0 and 2.1 are both heard. \
+             For older gear that drops 2.1, give --ptp-minor-version 0"
+        ),
+    }
 }
 
 /// Why `card` refuses `--force-shared-rate`: the Mac's card has no graph
@@ -1011,6 +1015,7 @@ fn start_ptp(interface: Ipv4Addr, options: PtpOptions) -> std::io::Result<PtpSer
             profile,
         ),
     )?;
+    eprintln!("{}", ptp_sends_line(ptp.status().ptp_minor_version));
     if ptp.identity_is_for_this_run_only() {
         eprintln!(
             "PTP: this clock's identity is made up for this run, as the system gave \
@@ -4389,15 +4394,11 @@ mod tests {
             0
         );
         assert!(parsed(&["ptp", "--ptp-minor-version", "2"]).is_err());
-        // `card` refuses an explicit 1, and only that.
-        let card_refuses = |args: &[&str]| {
-            let cli = Cli::try_parse_from([&["anyway"], args].concat()).unwrap();
-            card_minor_version_refused(&cli).is_some()
-        };
-        assert!(card_refuses(&["card", "--ptp-minor-version", "1"]));
-        assert!(!card_refuses(&["card"]));
-        assert!(!card_refuses(&["card", "--ptp-minor-version", "0"]));
-        assert!(!card_refuses(&["ptp", "--ptp-minor-version", "1"]));
+        // `card` takes it as the others do (it wrote 2.0 and refused 1 up
+        // to 0.1.0-beta.4).
+        assert_eq!(parsed(&["card"]).unwrap(), 1);
+        assert_eq!(parsed(&["card", "--ptp-minor-version", "1"]).unwrap(), 1);
+        assert_eq!(parsed(&["card", "--ptp-minor-version", "0"]).unwrap(), 0);
         let options = PtpOptions::follow(0);
         assert_eq!(ptp_config(options, false, 1).ptp_minor_version, 1);
         assert_eq!(ptp_config(options, true, 0).ptp_minor_version, 0);
@@ -4584,6 +4585,33 @@ mod tests {
         // Not known (no Announce read yet): nothing said.
         status.master_minor_version = None;
         assert!(!ptp_line(&status).contains("v2."));
+    }
+
+    #[test]
+    fn the_ptp_version_this_machine_sends_is_said() {
+        use anyway_stream::ordinary_clock::{ClockConfig, OrdinaryClock};
+        use anyway_stream::proto::ptp::PortIdentity;
+        let own = PortIdentity {
+            clock: ClockIdentity([2, 0, 0, 0xff, 0xfe, 0, 0, 1]),
+            port: 1,
+        };
+        // As it starts.
+        let sends = ptp_sends_line(1);
+        assert!(sends.contains("sends version 2.1 (IEEE 1588-2019)"), "{sends}");
+        assert!(sends.contains("--ptp-minor-version 0"), "{sends}");
+        let sends = ptp_sends_line(0);
+        assert!(sends.contains("sends version 2.0 (IEEE 1588-2008)"), "{sends}");
+        // While serving: its own version, as a follower shows its master's.
+        for minor in [0, 1] {
+            let mut config = ClockConfig::by_quality(0, own, false);
+            config.ptp_minor_version = minor;
+            let clock = OrdinaryClock::new(config, anyway_stream::clock::ClockModel::fixed(0, 0));
+            let mut status = clock.status();
+            status.role = Role::Master;
+            let line = ptp_line(&status);
+            assert!(line.starts_with("PTP grandmaster (this machine) "), "{line}");
+            assert!(line.ends_with(&format!(" (v2.{minor})")), "{line}");
+        }
     }
 
     #[test]

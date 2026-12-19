@@ -829,8 +829,9 @@ pub struct ClockConfig {
     /// still number apart. 0 by default.
     pub sequence_seed: u64,
     /// minorVersionPTP written in every message this clock sends: 1 (IEEE
-    /// 1588-2019, PTP 2.1, header octet 1 then 0x12; the default) or 0
-    /// (IEEE 1588-2008, PTP 2.0). A 2008-era device should ignore these
+    /// 1588-2019, PTP 2.1, header octet 1 then 0x12 and controlField 0;
+    /// the default) or 0 (IEEE 1588-2008, PTP 2.0, controlField by message
+    /// type as that edition asks). A 2008-era device should ignore these
     /// four bits (reserved in its edition), but one that reads the whole
     /// octet as the version would drop every message: for such gear, set 0.
     /// Only the low four bits are used. Messages received are accepted
@@ -1207,6 +1208,10 @@ pub struct ClockStatus {
     /// for IEEE 1588-2008, 1 for 1588-2019. `None` when not following, or
     /// until a newly followed master's first Announce after it is followed.
     pub master_minor_version: Option<u8>,
+    /// minorVersionPTP this clock writes in every message it sends
+    /// ([`ClockConfig::ptp_minor_version`]): 1 for IEEE 1588-2019 (PTP 2.1,
+    /// the default), 0 for 1588-2008 (PTP 2.0).
+    pub ptp_minor_version: u8,
     /// Syncs from the master followed dropped unmeasured since the start:
     /// beyond a bucket of 512 measurements and 512 exact copies a second,
     /// a bound on the work only
@@ -1407,13 +1412,23 @@ fn announce_hash(buf: &[u8]) -> u64 {
         })
 }
 
-/// A message as [`ptp::write`] gives it (minorVersionPTP 0), with
-/// minorVersionPTP `minor` instead: the high four bits of header octet 1,
-/// which `ptp::write` leaves 0 and `ptp::parse` does not read
-/// (IEEE 1588-2019 13.3.2.4 and 13.3.2.5; reserved in 1588-2008).
+/// A message as [`ptp::write`] gives it (IEEE 1588-2008: minorVersionPTP
+/// 0, controlField by message type), as the edition of `minor` writes it:
+/// minorVersionPTP `minor` in the high four bits of header octet 1, which
+/// `ptp::write` leaves 0 and `ptp::parse` does not read (IEEE 1588-2019
+/// 13.3.2.4 and 13.3.2.5; reserved in 1588-2008). From minor version 1
+/// controlField (octet 32) is also sent as 0: IEEE 1588-2019 13.3.2.13
+/// keeps the 2008 values only for the version 1 hardware option (C.4.2),
+/// which is not offered here, and says it is ignored on receipt. At minor
+/// version 0 it keeps the values the 2008 edition asks for.
 fn with_minor_version(mut bytes: Vec<u8>, minor: u8) -> Vec<u8> {
     if let Some(octet) = bytes.get_mut(1) {
         *octet = (minor & 0x0f) << 4 | (*octet & 0x0f);
+    }
+    if minor & 0x0f != 0 {
+        if let Some(control) = bytes.get_mut(32) {
+            *control = 0;
+        }
     }
     bytes
 }
@@ -2153,6 +2168,7 @@ impl OrdinaryClock {
                 Role::Follower => self.follower.master_minor_version(),
                 _ => None,
             },
+            ptp_minor_version: self.config.ptp_minor_version & 0x0f,
             syncs_refused: self.follower.syncs_refused(),
             duplicate_syncs: self.follower.duplicate_syncs(),
             delay_resps_refused: self.follower.delay_resps_refused(),
@@ -5529,6 +5545,79 @@ mod tests {
             }
         }
 
+        /// The fields IEEE 1588-2019 reserved, retired or changed, as each
+        /// message type is sent at `minor`: every one that is not in use
+        /// is 0, and controlField is as the edition asks.
+        fn assert_fields_of_the_edition(sent: &[Vec<u8>], minor: u8) {
+            let mut seen = std::collections::BTreeSet::new();
+            for bytes in sent {
+                let kind = bytes[0] & 0x0f;
+                seen.insert(kind);
+                let what = format!("minor {minor}, type {kind:#x}");
+                // majorSdoId (13.3.2.1) and minorSdoId (13.3.2.2): 0,
+                // the sdoId of the default and AES67 profiles.
+                assert_eq!(bytes[0] >> 4, 0, "{what}");
+                assert_eq!(bytes[5], 0, "{what}");
+                // messageTypeSpecific (13.3.2.10): sent as 0.
+                assert_eq!(&bytes[16..20], &[0; 4], "{what}");
+                // controlField (13.3.2.13): 0 at 2.1, which does not
+                // offer the version 1 hardware option (C.4.2); at 2.0
+                // the 2008 edition's values, as Table 41 still lists.
+                let control = match (minor, kind) {
+                    (1, _) => 0,
+                    (_, ptp::SYNC) => 0,
+                    (_, ptp::DELAY_REQ) => 1,
+                    (_, ptp::FOLLOW_UP) => 2,
+                    (_, ptp::DELAY_RESP) => 3,
+                    _ => 5,
+                };
+                assert_eq!(bytes[32], control, "{what}");
+                // flagField (13.3.2.8, Table 37): octet 0 bit 7 (the 2008
+                // security bit, now reserved), the profile-specific bits
+                // 5 and 6 and alternateMasterFlag are FALSE; only
+                // twoStepFlag (Sync) and unicastFlag are ever set there.
+                // Octet 1 is for Announce only, and of it
+                // synchronizationUncertain (bit 6, new in 2019, optional
+                // and not implemented) and bit 7 are FALSE.
+                let flags = u16::from_be_bytes([bytes[6], bytes[7]]);
+                let allowed = match kind {
+                    ptp::SYNC => 0x0200 | 0x0400,
+                    ptp::ANNOUNCE => 0x0400 | 0x003f,
+                    _ => 0x0400,
+                };
+                assert_eq!(flags & !allowed, 0, "{what}: flags {flags:#06x}");
+                // logMessageInterval (Table 42): 0x7F for Delay_Req.
+                if kind == ptp::DELAY_REQ {
+                    assert_eq!(bytes[33], 0x7f, "{what}");
+                }
+                if kind == ptp::ANNOUNCE {
+                    // correctionField zero (Table 38); the reserved octet
+                    // at offset 46 (Table 43) zero.
+                    assert_eq!(&bytes[8..16], &[0; 8], "{what}");
+                    assert_eq!(bytes[46], 0, "{what}");
+                }
+                // No TLV is appended to any message (13.4).
+                let length = u16::from_be_bytes([bytes[2], bytes[3]]) as usize;
+                let body = match kind {
+                    ptp::ANNOUNCE => 30,
+                    ptp::DELAY_RESP => 20,
+                    _ => 10,
+                };
+                assert_eq!((length, bytes.len()), (34 + body, 34 + body), "{what}");
+            }
+            assert_eq!(seen.len(), 5, "minor {minor}: {seen:?}");
+        }
+
+        #[test]
+        fn every_field_sent_is_as_its_edition_asks() {
+            for minor in [0, 1] {
+                let mut network = pair(minor, minor);
+                network.run(10.0);
+                assert!(network.clocks[1].status().locked(), "minor {minor}");
+                assert_fields_of_the_edition(&network.sent, minor);
+            }
+        }
+
         #[test]
         fn the_default_is_ieee_1588_2019() {
             let identity = identity(1);
@@ -5536,8 +5625,132 @@ mod tests {
                 ClockConfig::last_resort(0, identity, false),
                 ClockConfig::preferred(0, identity, 100, 128),
                 ClockConfig::follow_only(0, identity),
+                ClockConfig::by_quality(0, identity, false),
             ] {
                 assert_eq!(config.ptp_minor_version, 1);
+                let clock = OrdinaryClock::new(config, ClockModel::fixed(0, 0));
+                assert_eq!(clock.status().ptp_minor_version, 1);
+            }
+        }
+
+        #[test]
+        fn the_status_says_the_minor_version_sent() {
+            for minor in [0, 1] {
+                let network = pair(minor, minor);
+                for clock in &network.clocks {
+                    assert_eq!(clock.status().ptp_minor_version, minor);
+                }
+            }
+        }
+
+        /// Two computers serving by quality (identities 1 and 2, so the
+        /// first leads at equal quality) writing `first` and `second`, and
+        /// a follow-only clock writing `third`.
+        fn by_quality_trio(first: u8, second: u8, third: u8) -> Network {
+            let mut clocks = Vec::new();
+            for (last, minor) in [(1, first), (2, second)] {
+                let mut config = ClockConfig::by_quality(0, identity(last), false);
+                config.ptp_minor_version = minor;
+                clocks.push(OrdinaryClock::new(
+                    config,
+                    ClockModel::fixed(0, last as i64 * 1_000 * S),
+                ));
+            }
+            let mut follower = config(3, false, 128);
+            follower.ptp_minor_version = third;
+            clocks.push(OrdinaryClock::new(follower, ClockModel::fixed(0, 0)));
+            Network::new(clocks)
+        }
+
+        #[test]
+        fn on_a_mixed_network_the_best_clock_leads_whatever_its_minor_version() {
+            // Every mix of 2.0 and 2.1: the leader is chosen by the data
+            // sets alone (IEEE 1588-2019 9.3.4), never by the version.
+            for (first, second, third) in [
+                (0, 1, 1),
+                (1, 0, 0),
+                (0, 1, 0),
+                (1, 0, 1),
+                (0, 0, 1),
+                (1, 1, 0),
+            ] {
+                let what = format!("2.{first}, 2.{second}, follower 2.{third}");
+                let mut network = by_quality_trio(first, second, third);
+                network.run(20.0);
+                assert_eq!(
+                    (network.role(0), network.role(1), network.role(2)),
+                    (Role::Master, Role::Follower, Role::Follower),
+                    "{what}"
+                );
+                for index in [1, 2] {
+                    let status = network.clocks[index].status();
+                    assert!(status.locked(), "{what}: clock {index}");
+                    assert_eq!(status.grandmaster(), Some(identity(1).clock), "{what}");
+                    assert_eq!(status.master_minor_version, Some(first), "{what}");
+                }
+                assert!((network.time(1) - network.time(0)).abs() < 1_000, "{what}");
+                assert!((network.time(2) - network.time(0)).abs() < 1_000, "{what}");
+                // The leader goes: the other computer takes over, carrying
+                // the time on, and the follower follows it at its version.
+                let (before, stopped) = (network.time(2), network.now);
+                network.running[0] = false;
+                while network.role(1) != Role::Master {
+                    network.run(TICK_NS as f64 / 1e9);
+                    assert!(network.now - stopped < 120 * S, "{what}: never served");
+                }
+                network.run(10.0);
+                assert_eq!(network.role(1), Role::Master, "{what}");
+                let status = network.clocks[2].status();
+                assert_eq!(status.role, Role::Follower, "{what}");
+                assert!(status.locked(), "{what}");
+                assert_eq!(status.grandmaster(), Some(identity(2).clock), "{what}");
+                assert_eq!(status.master_minor_version, Some(second), "{what}");
+                let carried = network.time(2) - before - (network.now - stopped);
+                assert!(carried.abs() < 1_000_000, "{what}: stepped {carried} ns");
+                assert!((network.time(2) - network.time(1)).abs() < 1_000, "{what}");
+                // What each sent is as its own edition asks.
+                for (index, minor) in [(0, first), (1, second), (2, third)] {
+                    let own = identity(index as u8 + 1).clock.0;
+                    let sent: Vec<Vec<u8>> = network
+                        .sent
+                        .iter()
+                        .filter(|bytes| bytes[20..28] == own)
+                        .cloned()
+                        .collect();
+                    assert!(!sent.is_empty(), "{what}: clock {index}");
+                    for bytes in &sent {
+                        assert_eq!(bytes[1], minor << 4 | 2, "{what}: clock {index}");
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn a_better_clock_of_either_minor_version_takes_the_lead_from_the_other() {
+            // A preferred clock (priority1 100) joins a network led by a
+            // computer at 250 of the other version: it leads, and both
+            // others follow it.
+            for (leader, joiner) in [(0, 1), (1, 0)] {
+                let what = format!("led at 2.{leader}, joined at 2.{joiner}");
+                let mut network = by_quality_trio(leader, leader, leader);
+                let mut better = config(9, true, 100);
+                better.ptp_minor_version = joiner;
+                network
+                    .clocks
+                    .push(OrdinaryClock::new(better, ClockModel::fixed(0, 7_000 * S)));
+                network.running.push(false);
+                network.run(20.0);
+                assert_eq!(network.role(0), Role::Master, "{what}");
+                network.running[3] = true;
+                network.run(30.0);
+                assert_eq!(network.role(3), Role::Master, "{what}");
+                for index in 0..3 {
+                    let status = network.clocks[index].status();
+                    assert_eq!(status.role, Role::Follower, "{what}: clock {index}");
+                    assert!(status.locked(), "{what}: clock {index}");
+                    assert_eq!(status.grandmaster(), Some(identity(9).clock), "{what}");
+                    assert_eq!(status.master_minor_version, Some(joiner), "{what}");
+                }
             }
         }
 

@@ -1107,7 +1107,8 @@ impl<H: CardHost> Drop for Bridge<H> {
 /// serves by quality ([`BridgeConfig::serve_by_quality`]) or only
 /// follows. Either way only on a link known to be wired: on Wi-Fi it
 /// follows ([`anyway_stream::ptp_service::PtpService::start_with`]). It
-/// writes PTP 2.0, as the card always has.
+/// writes PTP 2.1 unless [`BridgeConfig::ptp_minor_version`] asks for 2.0
+/// (it wrote 2.0 up to 0.1.0-beta.4).
 fn ptp_config(config: &BridgeConfig) -> Option<(PtpConfig, bool)> {
     let (priority, optional) = ptp_to_start(config.policy)?;
     let mut ptp = match priority {
@@ -1116,7 +1117,7 @@ fn ptp_config(config: &BridgeConfig) -> Option<(PtpConfig, bool)> {
         None => PtpConfig::follow(config.domain),
     };
     ptp.identity = config.clock_id.map(ClockIdentity);
-    ptp.ptp_minor_version = 0;
+    ptp.ptp_minor_version = config.ptp_minor_version;
     Some((ptp, optional))
 }
 
@@ -2339,8 +2340,12 @@ mod tests {
             assert_eq!(ptp.serve, Serve::ByQuality, "{policy:?}");
             assert_eq!(ptp.domain, 5);
             assert_eq!(ptp.identity, Some(ClockIdentity([3; 8])));
-            // As the card has always written: PTP 2.0.
-            assert_eq!(ptp.ptp_minor_version, 0);
+            // PTP 2.1 by default; 2.0 when asked.
+            assert_eq!(config.ptp_minor_version, 1);
+            assert_eq!(ptp.ptp_minor_version, 1);
+            config.ptp_minor_version = 0;
+            assert_eq!(ptp_config(&config).unwrap().0.ptp_minor_version, 0);
+            config.ptp_minor_version = 1;
             // Told only to follow (`--no-serve`).
             config.serve_by_quality = false;
             let (ptp, _) = ptp_config(&config).unwrap();

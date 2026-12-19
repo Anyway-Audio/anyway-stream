@@ -107,6 +107,12 @@ pub struct BridgeConfig {
     /// link only (`anyway_stream`'s `Serve::ByQuality`). On by default;
     /// off, the card's clock only follows (`anyway card --no-serve`).
     pub serve_by_quality: bool,
+    /// minorVersionPTP the card's PTP clock writes in every message it
+    /// sends: 1 (IEEE 1588-2019, PTP 2.1, the default; 0.1.0-beta.4 and
+    /// earlier wrote 2.0) or 0 (IEEE 1588-2008, PTP 2.0, for older gear
+    /// that refuses 2.1; `anyway card --ptp-minor-version 0`). Messages of
+    /// either are accepted whatever this is.
+    pub ptp_minor_version: u8,
     /// The feeds and sends there is room for, fixed for the run.
     pub capacity: Capacity,
     /// How far behind their timestamps receives are read, in milliseconds,
@@ -165,7 +171,8 @@ pub struct BridgeConfig {
 impl BridgeConfig {
     /// The bridge on `interface`, its clock as `policy` says, with room
     /// for `capacity`; PTP domain 0, the default PTP clock identity,
-    /// serving by quality ([`BridgeConfig::serve_by_quality`]), each
+    /// serving by quality ([`BridgeConfig::serve_by_quality`]) at PTP 2.1
+    /// ([`BridgeConfig::ptp_minor_version`]), each
     /// receive read as far behind as its description asks and its delay
     /// free to move, a wait of [`BridgeConfig::LOCK_WAIT_SECS`] for a PTP
     /// lock where the policy waits, and receives timed by PTP or this Mac's
@@ -177,6 +184,7 @@ impl BridgeConfig {
             policy,
             clock_id: None,
             serve_by_quality: true,
+            ptp_minor_version: 1,
             capacity,
             link_offset_ms: None,
             hold_delay: false,
