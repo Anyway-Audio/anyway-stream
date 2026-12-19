@@ -102,3 +102,7 @@ required-features = ["test-hooks"]
 [[test]]
 name = "redundant_receive"
 required-features = ["test-hooks"]
+
+[[test]]
+name = "redundant_end_to_end"
+required-features = ["test-hooks"]

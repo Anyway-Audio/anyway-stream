@@ -254,6 +254,52 @@ Wi-Fi: give the description directly with `--rtsp` or `--sdp`. If no
 packets come, the access point may be holding multicast back; look for a
 setting that sends multicast to each client separately.
 
+### 6. ST 2022-7: one stream on two legs (not yet run)
+
+Anyway Stream to Anyway Stream: one machine sends on two legs, another
+receives both and plays each packet from whichever leg brings it first.
+Two forms; the first needs nothing beyond the bench, the second a second
+wired adapter on each machine (a USB Ethernet adapter will do) and, for
+two real networks, a second switch or a VLAN.
+
+- **Two groups on one network.** Sender S (address A) and receiver R
+  (address B), both wired. The legs are two multicast groups from one
+  interface: the copies share every cable, so this shows the merge and
+  the counts, not protection against a failed network.
+- **Two networks.** S has A1 and A2, R has B1 and B2, each pair on its own
+  network. On Linux set `rp_filter` loose on R's second adapter
+  (`sysctl net.ipv4.conf.<adapter>.rp_filter=2`) if both adapters are on
+  one subnet, or the kernel may drop leg B (not verified on these
+  machines).
+
+Impairment is `tc netem` on S's egress, one leg at a time, matched by the
+leg's destination group, and its counters are read on S
+(`tc -s qdisc show dev <adapter>`) to compare with R's per-leg counts:
+
+```
+sudo tc qdisc add dev <adapter> root handle 1: prio
+sudo tc qdisc add dev <adapter> parent 1:3 handle 30: netem loss 5%
+sudo tc filter add dev <adapter> parent 1:0 protocol ip u32 match ip dst <GROUP_A>/32 flowid 1:3
+# later: change the netem line to `delay 9ms` (inside Class A), `delay 15ms` (beyond it)
+sudo tc qdisc del dev <adapter> root      # always, at the end
+```
+
+| # | Do | Pass |
+|---|---|---|
+| 6.1 | S: `anyway send --interface A --name "Pair test" --secondary-dest 239.69.77.2 --level -20` (two networks: `--interface A1 --secondary-interface A2`). R: `anyway discover --interface B` | The stream is listed once, ending `[ST 2022-7, 2 legs; also secondary 239.69.77.2:5004]`. |
+| 6.2 | R: `anyway receive "Pair test" --interface B --wav pair.wav --seconds 600` (two networks: `--interface B1 --secondary-interface B2`) | Starts with `ST 2022-7: 2 legs, Class A ...` naming both legs. Every status line ends `legs A 0 missed / B 0 missed | ... | protected`; `lost 0`, `late 0`. |
+| 6.3 | 6.2 with netem loss 5 % on leg A, then on leg B | `lost 0` throughout; the leg's `missed` and the other leg's share of `filled in` grow with netem's dropped count. The WAV is an unbroken tone. |
+| 6.4 | 6.2 with netem `delay 9ms` on leg B, then leg A's netem at `loss 100%` for 30 s and removed | `lost 0`, `late 0`; `Leg A is silent`, `not protected`, then `Leg A is heard again after 30.x s` and `Protected again`. No `Delay raised` line, no resync. |
+| 6.5 | 6.4 with `delay 15ms` on leg B | `leg B's packets come 15.x ms behind the stream, more than the receiver class allows` is said, and `NOT protected`; with leg A cut, the cut plays as silence counted `late`, and the delay is not raised. |
+| 6.6 | Two networks only: pull R's first adapter's cable for 30 s, then S's second's | `Leg A's network interface went away; the other leg plays.`, then back; `lost 0`; playout never held. Each machine in turn. |
+| 6.7 | 6.2 with `--play` for an hour, every pull and netem step of 6.3 to 6.6 in it | The card's margin stays positive, resyncs 0, and the tone sounds unbroken through every cut. |
+
+Keep each run's first and last ten lines, the final `Leg A:` and `Leg B:`
+lines, and the netem counters. What this cannot show: another maker's
+ST 2022-7 sender or receiver (none on the bench), two physically separate
+networks if both legs share one switch, and Class B or a stream timed from
+its own packets on hardware.
+
 ## The Linux sound card driver
 
 The aim: Anyway Stream appears on Linux as a sound card, so any program can

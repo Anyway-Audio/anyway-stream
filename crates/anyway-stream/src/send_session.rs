@@ -1292,6 +1292,9 @@ struct LegOut {
     /// with (see [`SendSession::fail_next_sends_on_leg_for_tests`]).
     fail_sends_for_test: u32,
     fail_error_for_test: i32,
+    /// Sends still to drop silently for a test, as a network that loses
+    /// them (see [`SendSession::drop_next_packets_on_leg_for_tests`]).
+    drop_sends_for_test: u32,
 }
 
 /// What became of one packet on one leg.
@@ -1335,6 +1338,7 @@ impl LegOut {
             sockets_generation: crate::link::away_generation(),
             fail_sends_for_test: 0,
             fail_error_for_test: NETWORK_DOWN,
+            drop_sends_for_test: 0,
         };
         Ok((leg, warning, held))
     }
@@ -1345,7 +1349,14 @@ impl LegOut {
     fn send(&mut self, packet: &[u8], fail: bool, stale: bool) -> io::Result<usize> {
         let fail_here = self.fail_sends_for_test > 0;
         self.fail_sends_for_test = self.fail_sends_for_test.saturating_sub(1);
-        if fail_here {
+        let drop_here = !fail_here && self.drop_sends_for_test > 0;
+        self.drop_sends_for_test = self
+            .drop_sends_for_test
+            .saturating_sub(u32::from(drop_here));
+        if drop_here {
+            // Lost on the way: the send "worked", as a network's loss does.
+            Ok(packet.len())
+        } else if fail_here {
             Err(io::Error::from_raw_os_error(self.fail_error_for_test))
         } else if crate::link::away_for_test(self.interface) || fail {
             Err(io::Error::from_raw_os_error(NETWORK_DOWN))
@@ -2175,6 +2186,21 @@ impl SendSession {
     #[doc(hidden)]
     pub fn fail_next_sends_on_leg_for_tests(&mut self, leg: usize, sends: u32) {
         self.refuse_next_sends_on_leg_for_tests(leg, sends, NETWORK_DOWN);
+    }
+
+    /// For tests only, behind the `test-hooks` feature, not a stable
+    /// interface: the next `packets` packets on leg `leg` (0, the first;
+    /// 1, the second) are counted sent there and not handed to the
+    /// network, as if that leg's network had lost them; the other leg is
+    /// not touched, and nothing goes away or is opened again. Called
+    /// again, the count is replaced. A leg that is not there is ignored.
+    /// For a test of what a receiver of both legs makes of one leg's loss.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn drop_next_packets_on_leg_for_tests(&mut self, leg: usize, packets: u32) {
+        if let Some(leg) = self.legs.get_mut(leg) {
+            leg.drop_sends_for_test = packets;
+        }
     }
 
     /// For tests only, behind the `test-hooks` feature, not a stable

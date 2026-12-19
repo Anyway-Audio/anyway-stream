@@ -42,7 +42,8 @@ What Anyway Stream bounds:
   (not verified), as a tether on `cdc_ether` does on Linux.
 - What was dropped or left out is counted.
 
-ST 2022-7 receive (`ReceiveSession::start_redundant`, library only)
+ST 2022-7 receive (`ReceiveSession::start_redundant`, and `anyway receive` of a
+duplicated stream)
 needs both networks trusted: either leg can take over the stream. One
 lying leg can carry the stream ahead until the honest leg's packets are
 stale, and then take it anywhere for the rest of the session, or

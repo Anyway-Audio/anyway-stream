@@ -16,6 +16,7 @@ mod mac_card;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod mapping;
 mod rate_match;
+mod redundant;
 mod wav;
 
 use std::error::Error;
@@ -47,8 +48,8 @@ use anyway_stream::ptp_service::{
 };
 use anyway_stream::receive_session::{
     Health, OnSyncFailure, ReadCursor, ReceiveClock, ReceiveOptions, ReceiveSession, ReceiveTarget,
-    StreamDescription, Timing, Why, NETWORK_ALLOWANCE_MS, STREAM_ALLOWANCE_MS,
-    STREAM_RECORD_BEHIND_MS,
+    ReceiverClass, RedundancyOptions, StreamDescription, Timing, Why, NETWORK_ALLOWANCE_MS,
+    STREAM_ALLOWANCE_MS, STREAM_RECORD_BEHIND_MS,
 };
 use anyway_stream::receiver::ReceiverStats;
 use anyway_stream::redescribe::DescriptionSource;
@@ -325,6 +326,24 @@ enum Command {
         /// PipeWire's own clock.force-rate setting still wins
         #[arg(long)]
         force_shared_rate: bool,
+        /// For a stream sent twice (SMPTE ST 2022-7, a=group:DUP in its
+        /// description): the interface its second leg (and any later leg)
+        /// comes in on. Without it every leg is received on --interface
+        /// (two groups on one network). Each packet is played from
+        /// whichever leg brings it first. PTP runs on --interface only.
+        /// Tested on loopback, Anyway Stream to Anyway Stream only
+        #[arg(long, value_name = "ADDR")]
+        secondary_interface: Option<Ipv4Addr>,
+        /// For a stream sent twice: receive its first leg alone, as
+        /// before ST 2022-7
+        #[arg(long, conflicts_with = "secondary_interface")]
+        primary_only: bool,
+        /// For a stream sent twice: the receiver class (ST 2022-7 clause
+        /// 7), the largest difference between the legs' delays ridden
+        /// through: a, 10 ms (also meets d's 150 µs); b, 50 ms. The network
+        /// is allowed 10 ms more than the class's bound, fixed at the start
+        #[arg(long, value_name = "CLASS", default_value = "a", value_parser = ["a", "b", "d"])]
+        redundancy_class: String,
     },
     /// Send a test tone, a sound card input or a PipeWire card as an
     /// announced stream (by default L24, 48 kHz, 1 ms packets)
@@ -732,6 +751,9 @@ fn run(cli: Cli) -> Result<()> {
             card_headroom,
             rate_mismatch,
             force_shared_rate,
+            secondary_interface,
+            primary_only,
+            redundancy_class,
         } => {
             headroom_has_a_card(card_headroom, play || device.is_some() || card.is_some())?;
             let output = match (play, device) {
@@ -765,6 +787,11 @@ fn run(cli: Cli) -> Result<()> {
                     force_shared: force_shared_rate,
                 }),
                 card_headroom,
+                TwoLegs {
+                    secondary: secondary_interface,
+                    primary_only,
+                    class: redundant::class_of(&redundancy_class),
+                },
             )
         }
         Command::Send {
@@ -1246,7 +1273,22 @@ fn discover(interface: Ipv4Addr, seconds: u64, lookup: &Lookup) -> Result<()> {
     while running(until) {
         browser.poll(&mut events)?;
         for event in events.drain(..) {
-            println!("{}", discovery_line(&event));
+            // A stream sent twice (ST 2022-7) is one line, its first leg's,
+            // naming the others.
+            let pair = match &event {
+                StreamEvent::Found { stream, key, .. } => browser
+                    .description_of(key)
+                    .and_then(|text| redundant::leg_of(text, stream).zip(Some(text)))
+                    .map(|((leg, _), text)| (leg, redundant::discovery_note(text, stream))),
+                _ => None,
+            };
+            match pair {
+                Some((0, note)) => {
+                    println!("{}{}", discovery_line(&event), note.unwrap_or_default())
+                }
+                Some(_) => {}
+                None => println!("{}", discovery_line(&event)),
+            }
             match event {
                 StreamEvent::Found {
                     via: Via::Ravenna { .. },
@@ -1380,7 +1422,7 @@ fn find_stream(
     interface: Ipv4Addr,
     text: &str,
     lookup: &Lookup,
-) -> Result<(StreamInfo, StreamDescription)> {
+) -> Result<(StreamInfo, StreamDescription, String)> {
     let mut browser = start_browser(interface, lookup)?;
     let mut events = Vec::new();
     eprintln!(
@@ -1392,7 +1434,7 @@ fn find_stream(
         browser.poll(&mut events)?;
         events.clear();
         // Exactly one, or an exact name; never the first of several.
-        match browser.choose_described(text) {
+        match browser.choose_with_description(text) {
             Ok(Some(found)) => return Ok(found),
             Ok(None) => {}
             Err(ambiguous) => return Err(ambiguous.to_string().into()),
@@ -1980,6 +2022,16 @@ fn guard_note(counts: anyway_stream::output_guard::GuardCounts, before: &str) ->
         .unwrap_or_default()
 }
 
+/// `receive`'s choices for a stream sent twice (SMPTE ST 2022-7).
+struct TwoLegs {
+    /// `--secondary-interface`.
+    secondary: Option<Ipv4Addr>,
+    /// `--primary-only`.
+    primary_only: bool,
+    /// `--redundancy-class`.
+    class: ReceiverClass,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn receive(
     interface: Ipv4Addr,
@@ -1994,6 +2046,7 @@ fn receive(
     sync_failure: OnSyncFailure,
     card: Option<CardAsk>,
     card_headroom: bool,
+    two_legs: TwoLegs,
 ) -> Result<()> {
     // The first stream (a description that offers none readable is refused
     // with the reason), and what its description says beyond it: the
@@ -2010,8 +2063,12 @@ fn receive(
     // the sender restart on a new media clock offset. A stream found by
     // name is joined for any source, its media clock read from the
     // description it was heard in.
-    let (stream, described) = match source {
-        StreamSource::SdpFile(path) => first_stream(&std::fs::read_to_string(&path)?)?,
+    let (mut stream, mut described, text) = match source {
+        StreamSource::SdpFile(path) => {
+            let text = std::fs::read_to_string(&path)?;
+            let (stream, described) = first_stream(&text)?;
+            (stream, described, text)
+        }
         StreamSource::Rtsp(url) => {
             let sdp = anyway_stream::ravenna::describe_url(&url, Duration::from_secs(3))
                 .map_err(|error| format!("could not fetch {url}: {error}"))?;
@@ -2019,10 +2076,29 @@ fn receive(
             (
                 stream,
                 described.read_again_from(DescriptionSource::Rtsp { url }),
+                sdp,
             )
         }
         StreamSource::Named(name, lookup) => find_stream(interface, &name, &lookup)?,
     };
+    // A stream sent twice (ST 2022-7) is received on each of its legs.
+    let plan = redundant::plan(
+        &Sdp::parse(&text)?,
+        &stream,
+        interface,
+        two_legs.secondary,
+        two_legs.primary_only,
+    );
+    if let Some(note) = &plan.note {
+        eprintln!("{note}");
+    }
+    let legs = plan.legs;
+    if let Some(legs) = &legs {
+        // The primary leg's stream; each leg's sources are its own, so
+        // the description's are not taken for the session.
+        stream = legs[0].stream.clone();
+        described = described.sources(Vec::new());
+    }
     eprintln!("Receiving {stream}");
     if let Some(note) = encoding_note(stream.encoding) {
         eprintln!("receive: {note}.");
@@ -2056,19 +2132,41 @@ fn receive(
     let locked = ptp
         .as_ref()
         .is_some_and(|ptp| wait_for_lock(ptp, 15).is_some());
-    let session = ReceiveSession::start_with(
-        ReceiveTarget::one(interface, &stream),
-        ReceiveClock::Ptp(ptp.clone()),
-        {
-            let mut options = ReceiveOptions::default();
-            options.stream_clock = stream_clock;
-            options.hold_delay = hold_delay;
-            options.read_behind_frames = link_offset_ms.map(ms_to_frames);
-            options.on_sync_failure = sync_failure;
-            options
-        },
-        described,
-    )?;
+    let receive_options = {
+        let mut options = ReceiveOptions::default();
+        options.stream_clock = stream_clock;
+        options.hold_delay = hold_delay;
+        options.read_behind_frames = link_offset_ms.map(ms_to_frames);
+        options.on_sync_failure = sync_failure;
+        options
+    };
+    let redundancy = RedundancyOptions::new(two_legs.class);
+    let session = match &legs {
+        Some(legs) => ReceiveSession::start_redundant(
+            legs,
+            ReceiveClock::Ptp(ptp.clone()),
+            receive_options,
+            redundancy,
+            described,
+        )?,
+        None => ReceiveSession::start_with(
+            ReceiveTarget::one(interface, &stream),
+            ReceiveClock::Ptp(ptp.clone()),
+            receive_options,
+            described,
+        )?,
+    };
+    if let Some(legs) = &legs {
+        eprintln!(
+            "{}",
+            redundant::start_line(legs, two_legs.class, redundancy.network_allowance_ms())
+        );
+        for leg in 0..legs.len() {
+            if let Some(warning) = session.leg_source_warning(leg) {
+                eprintln!("receive: leg {}: {warning}", redundant::leg_name(leg));
+            }
+        }
+    }
     if let Some(warning) = session.source_warning() {
         eprintln!("receive: {warning}");
     }
@@ -2092,6 +2190,13 @@ fn receive(
         }
         // A way of timing a newer library added.
         other => eprintln!("Timing: {other:?}."),
+    }
+    if legs.is_some() && stream_timed {
+        eprintln!(
+            "receive: timed from its own packets, a stream sent twice is not yet seamless \
+             when its faster leg fails: the delay is raised to cover the slower leg then (a \
+             short gap). Timed by PTP it is."
+        );
     }
     if hold_delay && !stream_timed {
         eprintln!(
@@ -2144,6 +2249,13 @@ fn receive(
             let offset = match link_offset_ms {
                 Some(ms) => LinkOffset::fixed(rate, ms_to_frames(ms)),
                 None if stream_timed => LinkOffset::told(rate, ms_to_frames(STREAM_ALLOWANCE_MS)),
+                // Fixed at the start (ST 2022-7 clause 7): raised when a
+                // leg fails, it would be the gap the other leg prevents.
+                None if legs.is_some() => LinkOffset::redundant(
+                    rate,
+                    ms_to_frames(redundancy.network_allowance_ms()),
+                    ms_to_frames(anyway_stream::playout::MAX_OFFSET_MS as f64),
+                ),
                 None => LinkOffset::automatic(rate, ms_to_frames(NETWORK_ALLOWANCE_MS)),
             };
             let player = audio::start_playback_anchored_with(
@@ -2555,9 +2667,23 @@ fn receive(
                     eprintln!("{line}");
                 }
             }
+            let leg_status = match session.leg_count() {
+                0 | 1 => String::new(),
+                count => redundant::status_text(
+                    &(0..count)
+                        .map(|leg| {
+                            (
+                                session.leg_counts(leg).unwrap_or_default(),
+                                session.leg_state(leg),
+                            )
+                        })
+                        .collect::<Vec<_>>(),
+                    session.protected(),
+                ),
+            };
             println!(
                 "{timed} | {} pkt/s  lost {}  late {}  reordered {} | arrival jitter {:.3} ms | \
-                 transit {transit} | gaps {:.1} ms | peak {level}{card}{others}{fades}{recording}{float}{aes3}{delivered}",
+                 transit {transit} | gaps {:.1} ms | peak {level}{card}{others}{fades}{recording}{float}{aes3}{leg_status}{delivered}",
                 stats.packets - last.packets,
                 stats.lost,
                 stats.too_late,
@@ -2572,8 +2698,15 @@ fn receive(
                 wav.sync()?;
             }
             last_report_ns = now;
-            let interface_away =
-                interface_away || !anyway_stream::link::interface_present(interface);
+            // Every leg's interface, for a stream sent twice: one alone
+            // gone leaves the stream playing from the other.
+            let interface_away = interface_away
+                || match &legs {
+                    Some(legs) => legs
+                        .iter()
+                        .all(|leg| !anyway_stream::link::interface_present(leg.interface)),
+                    None => !anyway_stream::link::interface_present(interface),
+                };
             if let Some(line) = quiet.second(stats.packets - last.packets, interface_away) {
                 eprintln!("{line}");
             }
@@ -2612,6 +2745,14 @@ fn receive(
     );
     if last_faded > 0 {
         eprintln!("{last_faded} gaps in the audio played were faded at their edges.");
+    }
+    if session.leg_count() > 1 {
+        let counts: Vec<_> = (0..session.leg_count())
+            .map(|leg| session.leg_counts(leg).unwrap_or_default())
+            .collect();
+        for line in redundant::summary_lines(&counts) {
+            eprintln!("{line}");
+        }
     }
     // The dropouts not yet said, the part of a second since the last
     // status line, then the totals.
@@ -5575,15 +5716,52 @@ mod tests {
             (secondary_interface, secondary_dest, secondary_port),
             (Some(there), Some(group), Some(5006))
         );
-        // Not flags of receive.
-        assert!(Cli::try_parse_from([
+        // Receive takes the second leg's interface too, and the other
+        // flags of a stream sent twice; not its destination.
+        let cli = Cli::try_parse_from([
             "anyway",
             "receive",
             "x",
             "--secondary-interface",
-            "198.51.100.10"
+            "198.51.100.10",
+            "--redundancy-class",
+            "b",
         ])
-        .is_err());
+        .unwrap();
+        let Command::Receive {
+            secondary_interface,
+            primary_only,
+            redundancy_class,
+            ..
+        } = cli.command
+        else {
+            panic!("not receive");
+        };
+        assert_eq!(
+            (secondary_interface, primary_only, redundancy_class.as_str()),
+            (Some(there), false, "b")
+        );
+        let cli = Cli::try_parse_from(["anyway", "receive", "x", "--primary-only"]).unwrap();
+        let Command::Receive {
+            primary_only,
+            redundancy_class,
+            ..
+        } = cli.command
+        else {
+            panic!("not receive");
+        };
+        assert!(primary_only);
+        assert_eq!(redundancy_class, "a", "Class A by default");
+        for refused in [
+            &["--secondary-dest", "239.69.1.2"][..],
+            &["--redundancy-class", "c"],
+            &["--primary-only", "--secondary-interface", "198.51.100.10"],
+        ] {
+            assert!(
+                Cli::try_parse_from([&["anyway", "receive", "x"][..], refused].concat()).is_err(),
+                "{refused:?}"
+            );
+        }
     }
 
     /// SMPTE ST 2110-30 clause 6.2.2 and ST 2110-10 clauses 8.2 and 8.7:
@@ -6026,6 +6204,11 @@ mod tests {
             OnSyncFailure::Retime,
             None,
             false,
+            TwoLegs {
+                secondary: None,
+                primary_only: false,
+                class: ReceiverClass::A,
+            },
         );
         std::fs::remove_dir_all(&dir).ok();
         let said = result.unwrap_err().to_string();
