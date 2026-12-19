@@ -930,9 +930,20 @@ Use a wired interface on the same switch as the devices (`anyway interfaces`
 lists addresses; pass one with `--interface`). Dante devices need AES67 mode
 switched on in Dante Controller.
 
-Since 0.1.0-alpha.5, `ptp`, `receive` and `send` serve PTP as a clock of
-last resort on a wired link when no master is heard, unless given
-`--no-serve`; 0.1.0-alpha.4 served only with `--grandmaster`.
+`ptp`, `receive`, `send` and `card` serve PTP on a wired link whenever
+this machine's clock is the best on the network, unless given
+`--no-serve`: they announce priority1 250, priority2 128 and the clock's
+true quality (clockClass 248, accuracy unknown). A computer's
+free-running, software-timestamped clock is not more accurate than a
+device's, so priority1 250 ranks it behind any clock announcing 249 or
+less: the Dante AVIO in AES67 mode measured on our bench (249) or a
+GPS-locked grandmaster left at 128 leads. A device announcing 251 or
+more is led by a computer; at 250, quality, then priority2, then
+identity decide, so a device there with a better quality leads.
+Simulated in the library's tests; only the AVIO has been
+measured. (From 0.1.0-alpha.5 to 0.1.0-beta.3 they served only as a
+clock of last resort, priority 255, and `card` only with
+`--grandmaster`.)
 
 Under an SMPTE ST 2059-2 grandmaster, `--ptp-profile st2059-2` (for
 `ptp`, `receive` and `send`; the default is `aes67`) follows by that
@@ -1328,8 +1339,8 @@ RAVENNA device, a stream sent from macOS played by the adapter. A stream
 sent over Wi-Fi reaches a Dante receiver in pieces. The record is in
 [docs/hardware-testing.md](docs/hardware-testing.md).
 
-`--grandmaster` is a clock of last resort: its default priority (254)
-yields to any real device, and it never serves time unless asked to.
+`--grandmaster` serves at `--priority1` (default 250, a computer's; 248 or
+less leads a Dante unit at 249).
 Its identity comes from the network card, so it is the same clock each
 run (except over Wi-Fi on macOS, which hides the card's address;
 `--clock-id` sets one by hand). When the grandmaster changes, a sender
@@ -1717,10 +1728,11 @@ What Anyway Stream bounds:
   the grandmaster's identity can pull the time given. Anyway Stream does not
   prevent this; it says when the master looks contested.
 - PTP serving is refused on Wi-Fi and on a link not known to be wired.
-  Otherwise it serves only as a clock of last resort (priority 255/255)
-  unless asked. Known gap: on macOS an Android phone tethering over USB
-  probably reads as wired (not verified), as a tether on `cdc_ether`
-  does on Linux.
+  Otherwise it serves whenever its clock is the best on the network, at
+  priority1 250 with its true quality: behind any clock announcing 249
+  or less, ahead of any announcing 251 or more (simulated). Known gap:
+  on macOS an Android phone tethering over USB probably reads as wired
+  (not verified), as a tether on `cdc_ether` does on Linux.
 - What was dropped or left out is counted.
 
 ST 2022-7 receive (`ReceiveSession::start_redundant`, library only)

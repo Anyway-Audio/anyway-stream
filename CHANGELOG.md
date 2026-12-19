@@ -12,6 +12,109 @@ under them and stay as written.
 
 ## Unreleased
 
+### Added: PTP, this machine's steadiness
+
+A computer following a better clock (one ahead of it on priority1,
+clockClass or clockAccuracy: a device at 249, a GPS-locked grandmaster,
+or a computer told to serve at a lower priority1) now measures how steady
+its own clock is against it, as IEEE 1588-2019 7.6.3.2's PTP variance at
+τ = 1 s over the last two minutes, and once half a minute is measured
+announces it as offsetScaledLogVariance (7.6.3.3: scaled log2, rounded
+up, with the 2^7 hysteresis). What is measured is the receive path, every
+Sync taken while locked counted, outliers too; what is stated is twice
+that (the unseen path from a departure's software stamp to the wire is
+taken as no quieter than the measured inbound one) plus the error of its
+own departure stamps from the length of each send call. τ = 1 s is this
+library's choice (AES67 sets none), so the values are not comparable
+with other vendors' clocks. Until then,
+and when it has only followed peers, it announces 0xFFFF (not computed)
+as before. It keeps the value for the rest of the run, while serving
+too, so that among computers at priority1 250 the steadier one, as
+measured against the same better clock, leads once that clock goes. A
+measurement against a peer is not announced: it says as much about the
+peer. clockAccuracy stays 0xFE: no timestamps here are taken on the
+network card, so no bound on the error can be justified. Simulated in
+the library's tests (two computers, one with noisier arrivals: the
+steadier leads when the better clock goes, they never swap, and nothing
+steps), not measured on the bench.
+
+- **`anyway-stream`** (additions, and one change of behaviour):
+  `steadiness` (the estimator and
+  the representation); `ordinary_clock::Steadiness`, and in `ClockStatus`
+  the fields `quality` (as announced now), `steadiness` and `offset_ns`;
+  `OrdinaryClock::quality`, `OrdinaryClock::set_utc_offset_valid`;
+  `follower::Follower::variance_s2` and `last_offset_ns`;
+  `ptp_service::ClockProperty`, `Timestamping` and
+  `PtpService::clock_property()`, what a Route engine reports as its
+  clock property (role, leader, offset, path delay, jitter, steadiness,
+  timestamping, advertised). **Changed behaviour:**
+  `PtpService::advertised()` now gives the
+  variance as announced at the time asked (was: fixed at start).
+
+### Changed: PTP, the best clock leads
+
+What other equipment sees: by default an Anyway clock now serves whenever
+it is the best clock on the network by the best master clock algorithm
+(IEEE 1588-2019 9.3), not only when it hears no master. It announces
+priority1 250 and priority2 128 (was 255 and 255) and its true quality, as
+before: clockClass 248 (no outside time reference), clockAccuracy unknown
+(0xFE), offsetScaledLogVariance not computed (0xFFFF), timeSource internal
+oscillator. A computer's software-timestamped, free-running clock is not
+more accurate than a device's hardware clock, so it announces priority1
+250. priority1 is compared first: any clock announcing 249 or less leads
+it (the Dante AVIO measured on our bench announces 249; a disciplined
+grandmaster left at the default 128, such as a GPS-locked appliance,
+leads both), and it leads any clock announcing 251 to 255 (a clock of
+last resort, 255, as in older Anyway Route engines). At 250 the quality
+decides, then priority2, then the identity: a device at 250 with a
+better quality or priority2 leads, one stating no better quality
+follows; a device announcing 251 or more is led by a computer. Simulated
+in the library's tests; only the
+AVIO has been measured, and no computer has served beside it on the
+bench.
+Serving stays refused on Wi-Fi and on a link not known to be wired.
+
+A clock serving by quality or as a last resort (priority1 250 or more)
+that joins a network already served by a worse clock (a computer with a
+higher identity, a clock of last resort) now first follows that clock
+until locked, then takes over carrying the time it followed on, so the old master and everything following it keep the
+same time and nothing steps (was: it served its own time once its 6 s
+listen ended, and the network stepped to it). A clock serving by
+preference (`--grandmaster`, a lower priority1) still brings its own
+time. Simulated in the library's tests.
+
+- **`anyway` command** (**Breaking** for scripts that relied on the old
+  defaults): `ptp`, `receive` and `send` serve by quality by default
+  (were: a clock of last resort at 255/255). `card` now does too (was:
+  follow only unless `--grandmaster`), and takes `--no-serve` (was
+  refused). `--priority1` defaults to 250 (was 254). Status words: `(following;
+  serves if it becomes the best clock)` and `(serves if no better clock is
+  heard)` (were `serves if the master goes` and `serves if no master is
+  heard`).
+- **`card` and `--grandmaster` on Wi-Fi**: `card` now starts its clock
+  through `PtpService::start_with`, so `card --grandmaster` on Wi-Fi or on
+  a link not known to be wired follows instead of serving, as the other
+  commands always have; and its clock announces the UTC offset as valid
+  only when the system clock is kept by a time service (was: always). It
+  still writes PTP 2.0.
+- **`anyway-stream`** (additions, and one change of behaviour):
+  `ptp_service::Serve::ByQuality`
+  and `PtpConfig::serve_by_quality(domain)`, what a host should normally
+  use; `ordinary_clock::ClockConfig::by_quality`, `COMPUTER_PRIORITY1`
+  (250), `DEFAULT_PRIORITY` (128), `ClockQuality` (`free_running()`, re-exported from
+  `ptp_service`) and the field `ClockConfig::quality`, which the Announce
+  now states; `ptp_service::Advertised` and `PtpService::advertised()`,
+  what the clock announces when it serves. `PtpConfig::serve_if_alone`
+  and `ClockConfig::last_resort` keep their priorities (255/255).
+  **Changed behaviour:** a clock run so (or by quality) now joins by
+  following a worse clock already serving and carrying its time on, as
+  above (was: it served its own time when its listen ended).
+- **`anyway-card-bridge`** (**Breaking** on the wire for a library user
+  who upgrades with no code change): `BridgeConfig::serve_by_quality`, on by
+  default: under a PTP policy with no grandmaster priority the card's
+  clock serves by quality (was: followed only); off, it follows only. The
+  bridge's PTP service is now started with `PtpService::start_with`.
+
 ### Added
 
 - `Output::paced` and `Input::paced` (`anyway-stream-audio`): whether the

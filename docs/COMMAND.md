@@ -29,42 +29,64 @@ Read them before running the command on a network that carries live audio.
 * A command that follows PTP (`ptp`, `receive` of a stream that names a
   PTP clock, `send` without `--free-run`, `card`) **sends Delay_Req** to
   the master it follows.
-* **By default these commands can also serve time.** With no PTP master
-  heard for 6 s (three Announce intervals), a command that can serve takes
-  the role of a clock of last resort (priority1 and priority2 255), on a
-  wired link only, and sends Announce, Sync and Follow_Up. Pass
-  `--no-serve` on any network with other PTP gear (Dante, AES67 devices):
-  then it only follows. `--grandmaster` instead serves at `--priority1`
-  (default 254, priority2 128) when no better clock is heard. Neither
-  serves on a wifi link or a link of unknown kind. The exact rules are in
-  the table below.
+* **By default these commands can also serve time, and the best clock
+  leads.** A command that can serve listens 6 s (three Announce
+  intervals); then, on a wired link only, it serves whenever its clock is
+  the best on the network by PTP's best master clock algorithm (IEEE
+  1588-2019 9.3), and follows any better one. It announces priority1 250,
+  priority2 128 and its true quality: clockClass 248 (no outside time
+  reference), clockAccuracy unknown (0xFE), and offsetScaledLogVariance
+  not computed (0xFFFF) until it has followed a better clock for half a
+  minute, then its steadiness as measured against it (see the CHANGELOG,
+  "PTP, this machine's steadiness"). A computer's software-timestamped,
+  free-running clock
+  is not more accurate than a device's hardware clock, so it announces
+  priority1 250. The algorithm compares priority1 first: a clock at 250
+  ranks behind any clock announcing 249 or less (the Dante AVIO measured
+  on our bench announces 249, see "Clocks with Dante gear" below; a
+  GPS-locked grandmaster left at the default 128), and leads any clock
+  announcing 251 to 255 (a clock of last resort, at 255, included). At
+  250, the quality decides, then priority2, then the identity: a device
+  at 250 with a better class, accuracy, variance or priority2 leads, one
+  stating no better quality (variance 0xFFFF against a computer's
+  measured one) follows; among computers running Anyway, the steadier as
+  measured against a better clock, then the lower identity. A device
+  announcing 251 or more is led by a computer. All of this is simulated
+  in the library's tests; only the AVIO has been measured, and no
+  computer has served beside it on the bench yet. Pass `--no-serve` to
+  only follow. `--grandmaster` instead serves at `--priority1` (default
+  250, priority2 128) with an identity from the network card. None of
+  them serves on a wifi link or a link of unknown kind. The exact rules
+  are in the table below.
 * `discover`, `interfaces` and `devices` never send PTP. `send --free-run`
   sends none either.
 
 | Command and flags | With a master heard | With no master heard | Errors |
 |---|---|---|---|
-| `ptp` | follows (sends Delay_Req) | after 6 s serves as last resort, domain `--domain` (default 0), if wired | none: it reports and goes on |
+| `ptp` | follows a better clock (sends Delay_Req); serves if its own is better | after 6 s serves, domain `--domain` (default 0), if wired | none: it reports and goes on |
 | `ptp --no-serve` | follows | listens, never serves | none |
-| `ptp --grandmaster` | follows if the master is better than `--priority1`, else serves | after 6 s serves at `--priority1`, if wired | none |
+| `ptp --grandmaster` | follows if the master is better at `--priority1`, else serves | after 6 s serves at `--priority1`, if wired | none |
 | `ptp --ptp-profile st2059-2` | follows | listens, never serves (`--no-serve` is implied) | `--grandmaster` and a domain over 127 are refused |
-| `send` | follows | after 6 s serves as last resort, if wired, and the stream goes out on that time | on wifi or an unknown link: after 15 s, no time, error |
+| `send` | follows a better clock, else serves | after 6 s serves, if wired, and the stream goes out on that time | on wifi or an unknown link: after 15 s, no time, error |
 | `send --no-serve` | follows | listens 15 s, then stops with an error that names `--grandmaster` and `--free-run` | yes, as stated |
 | `send --grandmaster` | follows if better | after 6 s serves at `--priority1`, if wired | on wifi or unknown: as `send` |
 | `send --ptp-profile st2059-2` | follows | error after 15 s, as `--no-serve` | yes |
 | `send --free-run` | no PTP is started | no PTP is started | none |
-| `receive` (stream names a PTP clock, no `--stream-clock`, media clock derived from the reference) | follows | after 6 s serves as last resort, **on the domain written in the stream's description, not `--domain`** (when it names one), if wired | none: it waits up to 15 s for a time, then goes on |
+| `receive` (stream names a PTP clock, no `--stream-clock`, media clock derived from the reference) | follows a better clock, else serves | after 6 s serves, **on the domain written in the stream's description, not `--domain`** (when it names one), if wired | none: it waits up to 15 s for a time, then goes on |
 | `receive --no-serve` or `--ptp-profile st2059-2` | follows | listens, never serves | none |
 | `receive` with `--stream-clock`, a stream that names no PTP clock, or a media clock that is the sender's own (`mediaclk:sender`) | no PTP is started | no PTP is started | none |
-| `card` (macOS) | follows | does not serve unless `--grandmaster` | `--no-serve`, `--ptp-minor-version 1`, `--ptp-profile st2059-2` refused |
+| `card` (macOS) | follows a better clock, else serves | after 6 s serves, if wired | `--ptp-minor-version 1`, `--ptp-profile st2059-2` refused |
+| `card --no-serve` | follows | listens, never serves; sends wait 15 s for a lock, then stop with an error | yes, as stated |
 
-Where each rule is in the code: serving when alone is `serve_if_alone`
-unless `--no-serve` (`tools/anyway-cli/src/main.rs:672-679`); ST 2059-2
-forces follow-only (`main.rs:733`); the 6 s listen is `LISTEN_NS`
-(`crates/anyway-stream/src/ordinary_clock.rs:44`); `send` waits 15 s for a time
-and errors (`main.rs:2614-2625`); `receive` starts PTP only under the three
-conditions above and takes the domain from the description
-(`main.rs:1661-1669`), and does not stop when the 15 s wait ends
-(`main.rs:1673-1675`).
+Where each rule is in the code: serving by quality is `serve_by_quality`
+unless `--no-serve` (`ptp_config` in `tools/anyway-cli/src/main.rs`; for
+`card`, `BridgeConfig::serve_by_quality` in `anyway-card-bridge`); ST 2059-2
+forces follow-only (`ptp_config_with_profile` in `main.rs`); the 6 s
+listen is `LISTEN_NS` (`crates/anyway-stream/src/ordinary_clock.rs`);
+`send` waits 15 s for a time and errors (`send` and `wait_for_lock` in
+`main.rs`); `receive` starts PTP only under the three conditions above,
+takes the domain from the description, and does not stop when the 15 s
+wait ends (`receive` in `main.rs`).
 * Other traffic: `send` sends the stream's RTP to its group (UDP, `--port`)
   and announces it over SAP to 239.255.255.255 port 9875 (not for a
   unicast `--dest`). `discover` and `receive` by name send multicast DNS
@@ -74,15 +96,32 @@ conditions above and takes the domain from the description
 Usage: `anyway-stream [OPTIONS] <COMMAND>`. The options of the next section may
 come before or after the subcommand.
 
+### Clocks with Dante gear
+
+Measured on our bench (`docs/hardware-testing.md`): a Dante AVIO in
+AES67 mode announces priority1 249, priority2 120, clockClass 248 and
+clockAccuracy unknown, the same quality as a computer. The best master
+clock algorithm compares priority1 first (IEEE 1588-2019 9.3.4), so an
+Anyway clock at 250 ranks behind such a unit, and the unit leads; the
+computers follow it (simulated in the library's tests; not yet tried on
+the bench with a computer serving). A disciplined grandmaster left at
+the default 128, such as a GPS-locked appliance, ranks ahead of both: at
+128 against 249 it leads the Dante unit on priority1 alone, whatever
+its quality (also simulated, not yet tried on the bench). Only those
+AVIOs have been seen; other Dante devices, and what a unit set as
+Preferred Leader in Dante Controller announces, have not been measured.
+`--grandmaster --priority1 248` or less would put a computer ahead of
+such a unit: do so only on purpose.
+
 ## Options for every subcommand
 
 | Flag | Default | Meaning |
 |---|---|---|
 | `--interface <ADDR>` | the first interface with an IPv4 address; the command says which | IPv4 address of the interface to use. `anyway interfaces` lists them. |
-| `--domain <N>` | 0; 127 with `--ptp-profile st2059-2` | **PTP.** PTP domain (0 to 255; 0 to 127 with `st2059-2`). Domain 0 is where AES67 devices usually are. **By default, on domain 0 and without `--no-serve`, a wired machine that hears no master serves as a clock of last resort** (see the table above); pass `--no-serve` on a network with other gear. `receive` uses the domain in the stream's description instead. |
-| `--grandmaster` | off | **PTP, serves time.** Serve as PTP grandmaster at `--priority1` when no better clock is on the network, on a wired link only. Without it, the command still serves when it hears no master at all, as a clock of last resort (priority 255), on a wired link only. Conflicts with `--no-serve`. |
-| `--no-serve` | off | **PTP.** Follow PTP only; never serve time, even when no master is heard. For `ptp`, `receive` and `send`; `card` refuses it. Conflicts with `--grandmaster`. |
-| `--priority1 <N>` | 254 | **PTP.** Election priority (0 to 255) when `--grandmaster` is given. Lower wins; devices default to 128, so the default yields to any of them. |
+| `--domain <N>` | 0; 127 with `--ptp-profile st2059-2` | **PTP.** PTP domain (0 to 255; 0 to 127 with `st2059-2`). Domain 0 is where AES67 devices usually are. **By default, without `--no-serve`, a wired machine serves whenever its clock is the best on the network** (priority1 250, its true quality: see above). `receive` uses the domain in the stream's description instead. |
+| `--grandmaster` | off | **PTP, serves time.** Serve as PTP grandmaster at `--priority1` when no better clock is on the network, on a wired link only, with an identity from the network card (the same each run). With `--priority1` 249 or less, taking over from any clock already serving steps the network's time to this machine's own. Without it, the command still serves whenever its clock is the best on the network, at priority1 250 (behind any clock announcing 249 or less, such as the Dante AVIO measured on our bench; simulated) with its true quality, on a wired link only. Conflicts with `--no-serve`. |
+| `--no-serve` | off | **PTP.** Follow PTP only; never serve time, even when no master is heard. For every command that runs PTP, `card` included. Conflicts with `--grandmaster`. |
+| `--priority1 <N>` | 250 | **PTP.** Election priority (0 to 255) when `--grandmaster` is given. Lower wins. The default is a computer's: behind a Dante unit (249) and any device left at 128. 248 or less leads a Dante unit; 127 or less leads devices at 128 whatever their quality. |
 | `--ptp-minor-version <0\|1>` | 1 | **PTP.** Minor version written in every PTP message sent. 1 is IEEE 1588-2019 (PTP 2.1). 0 is IEEE 1588-2008 (PTP 2.0), for older gear that refuses 2.1. Messages of either are accepted. For `ptp`, `receive` and `send`; `card` writes 2.0 and refuses 1. |
 | `--clock-id <ID>` | from the network card when `--grandmaster` is given; otherwise made up for the run | **PTP.** This machine's PTP clock identity as eight hex bytes, for example `02-00-00-FF-FE-00-00-01`. Set it to run two such clocks on one machine. |
 | `--ptp-profile <aes67\|st2059-2>` | `aes67` | **PTP.** The profile to follow by, for `ptp`, `receive` and `send` (`card` refuses `st2059-2`). `st2059-2` is SMPTE ST 2059-2: follow only (`--grandmaster` is refused), domain 127 by default, and the master is dropped 3 of its stated Announce intervals after its last Announce. It has been tried on loopback only, not against an ST 2059-2 grandmaster. |
@@ -184,7 +223,7 @@ or a sound card input, or what programs play to a PipeWire card.
 | `--seconds <N>` | until Ctrl-C | Stop after this many seconds of real time. |
 
 Without a PTP master, `send` by default listens 6 s, then (on a wired link)
-serves as a clock of last resort and carries on. It waits up to 15 s for a
+serves, as the best clock heard, and carries on. It waits up to 15 s for a
 time and stops with an error that names `--grandmaster` and `--free-run` only
 when it cannot serve: with `--no-serve`, `--ptp-profile st2059-2`, or on a
 wifi or unknown link.
@@ -196,6 +235,15 @@ outputs, with the card on the network's clock. It needs the sound card's
 plug-in, which `cargo install` does not provide
 ([macos-driver/docs/sound-card.md](../macos-driver/docs/sound-card.md)).
 On other systems it stops with an error.
+
+Its PTP clock serves as the other commands' does: whenever it is the best
+clock on the network, at priority1 250 (behind any clock announcing 249
+or less; simulated) with its true quality, on
+a wired link only; `--no-serve` to only follow, `--grandmaster` to serve
+at `--priority1`. It writes PTP 2.0 (minorVersionPTP 0), as it always has.
+Its identity is made up for the run unless `--grandmaster` or
+`--clock-id` is given, so it never shares one with an Anyway Route engine
+on the same Mac.
 
 | Flag | Default | Meaning |
 |---|---|---|

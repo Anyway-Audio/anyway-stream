@@ -390,15 +390,69 @@ const FLAGS_ANNOUNCE: u16 = FLAG_PTP_TIMESCALE | FLAG_UTC_OFFSET_VALID;
 /// TAI − UTC, unchanged since 2017.
 const UTC_OFFSET_S: i16 = 37;
 /// clockClass for a clock that may be master but has no outside reference:
-/// the worst class that may still be master, 255 being slave-only
-/// (1588-2008 Table 5, "default"; TO VERIFY).
+/// the class to use when no other applies, 255 being slave-only
+/// (IEEE 1588-2019 7.6.2.5, Table 4; 1588-2008 Table 5).
 const CLASS_DEFAULT: u8 = 248;
-/// clockAccuracy "unknown" (1588-2008 Table 6; TO VERIFY).
+/// clockAccuracy "unknown", for when no estimate can be made (IEEE
+/// 1588-2019 7.6.2.6, Table 5; 1588-2008 Table 6).
 const ACCURACY_UNKNOWN: u8 = 0xfe;
-/// offsetScaledLogVariance when it has not been measured: the largest.
+/// offsetScaledLogVariance when it has not been computed: the largest
+/// (IEEE 1588-2019 7.6.2.7, 7.6.3.3).
 const VARIANCE_UNKNOWN: u16 = 0xffff;
-/// timeSource INTERNAL_OSCILLATOR (1588-2008 Table 7; TO VERIFY).
+/// timeSource INTERNAL_OSCILLATOR (IEEE 1588-2019 7.6.2.8, Table 6;
+/// 1588-2008 Table 7).
 const TIME_SOURCE_INTERNAL_OSCILLATOR: u8 = 0xa0;
+
+/// How good a clock says its time is, in its Announce: the clockQuality
+/// fields the best master clock algorithm compares after priority1
+/// (IEEE 1588-2019 9.3.4: clockClass, then clockAccuracy, then
+/// offsetScaledLogVariance, lower winning each), and the timeSource it
+/// states (not compared). More fields may come.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ClockQuality {
+    /// clockClass (IEEE 1588-2019 7.6.2.5).
+    pub clock_class: u8,
+    /// clockAccuracy (7.6.2.6).
+    pub clock_accuracy: u8,
+    /// offsetScaledLogVariance (7.6.2.7).
+    pub offset_scaled_log_variance: u16,
+    /// timeSource (7.6.2.8).
+    pub time_source: u8,
+}
+
+impl ClockQuality {
+    /// The true quality of a clock run by this library: a computer's own
+    /// oscillator with no outside time reference, so class 248 (the class
+    /// for a clock no other class fits; 6 and 7 are for a clock locked
+    /// to, or designed to hold over from, a primary reference on the PTP
+    /// timescale, 13 and 14 the same for an application-specific source
+    /// on the ARB timescale: IEEE 1588-2019 7.6.2.5, Table 4),
+    /// accuracy unknown (0xFE: no estimate can be made), variance not
+    /// computed (0xFFFF; a clock configured so announces the variance it
+    /// measures once it has followed a better clock, see
+    /// [`OrdinaryClock::quality`]), time source internal oscillator
+    /// (0xA0). It says
+    /// the same after carrying on from a master it followed: such a clock
+    /// is not designed to hold that master's quality. Any clock that knows
+    /// better, a GPS-locked grandmaster (class 6) above all, outranks it
+    /// at equal priority1.
+    pub const fn free_running() -> Self {
+        ClockQuality {
+            clock_class: CLASS_DEFAULT,
+            clock_accuracy: ACCURACY_UNKNOWN,
+            offset_scaled_log_variance: VARIANCE_UNKNOWN,
+            time_source: TIME_SOURCE_INTERNAL_OSCILLATOR,
+        }
+    }
+}
+
+impl Default for ClockQuality {
+    /// [`ClockQuality::free_running`].
+    fn default() -> Self {
+        ClockQuality::free_running()
+    }
+}
 
 /// The largest difference, between the time this clock was giving and the
 /// time of a master it has just locked to, that is closed by slewing rather
@@ -726,9 +780,29 @@ impl Slew {
 /// any clock that is configured at all outranks it.
 pub const LAST_RESORT_PRIORITY: u8 = 255;
 
-/// How a clock takes part. Build one with [`ClockConfig::last_resort`],
-/// [`ClockConfig::preferred`] or [`ClockConfig::follow_only`], then change
-/// fields if need be; more fields may come.
+/// The default priority1 and priority2: 128, the default of IEEE 1588's
+/// default profiles and of AES67's media profile, and so of devices left
+/// as they came. Two clocks at it are ranked by their quality
+/// ([`ClockQuality`]), then by their identity.
+pub const DEFAULT_PRIORITY: u8 = 128;
+
+/// priority1 of a computer's clock serving by quality
+/// ([`ClockConfig::by_quality`]): 250. A clock this library runs is
+/// software-timestamped and free-running, so it is not more accurate than
+/// a device's hardware clock, and priority1 is compared before the quality
+/// (IEEE 1588-2019 9.3.4). At 250 it ranks behind any clock announcing
+/// 249 or less (a Dante unit in AES67 mode, 249 as measured on our bench;
+/// a clock left at the default 128, a disciplined grandmaster above all)
+/// and ahead of any announcing 251 to 255 (a clock of last resort, 255).
+/// Clocks at 250 are ranked by quality, then priority2, then identity, so
+/// a device announcing 250 with no better quality than this, or 251 or
+/// more, is led by it.
+pub const COMPUTER_PRIORITY1: u8 = 250;
+
+/// How a clock takes part. Build one with [`ClockConfig::by_quality`],
+/// [`ClockConfig::last_resort`], [`ClockConfig::preferred`] or
+/// [`ClockConfig::follow_only`], then change fields if need be; more fields
+/// may come.
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
 pub struct ClockConfig {
@@ -769,9 +843,39 @@ pub struct ClockConfig {
     /// [`NotServing::FollowOnly`]; [`crate::ptp_service::PtpService`]
     /// refuses to be asked to serve under it, rather than not serving.
     pub profile: PtpProfile,
+    /// The quality its Announce states: [`ClockQuality::free_running`],
+    /// the truth for a clock this library runs, from every constructor.
+    /// Change it only for a clock that really has a better reference;
+    /// a better claim than the truth takes the network's clock from a
+    /// better clock.
+    pub quality: ClockQuality,
 }
 
 impl ClockConfig {
+    /// A clock that serves whenever it is the best clock the network has,
+    /// by the best master clock algorithm (IEEE 1588-2019 9.3), and follows
+    /// any better one: priority1 [`COMPUTER_PRIORITY1`] (250), priority2
+    /// [`DEFAULT_PRIORITY`] (128), and its true quality
+    /// ([`ClockQuality::free_running`]: class 248, accuracy unknown,
+    /// variance not computed). So any clock at a lower priority1 leads:
+    /// a disciplined grandmaster at the default 128 (a GPS-locked one,
+    /// class 6), a Dante unit in AES67 mode (249 measured). One at a
+    /// higher priority1 (a [`ClockConfig::last_resort`], at 255) follows
+    /// this one; among clocks alike (computers running this library) the
+    /// quality, then the lower identity, decides. `utc_offset_valid`
+    /// is as for [`ClockConfig::utc_offset_valid`]. Cannot fail.
+    ///
+    /// Waiting to serve, yielding and taking over work as
+    /// [`ClockConfig::last_resort`] describes, with its figures; only the
+    /// clocks it yields to differ.
+    pub fn by_quality(domain: u8, identity: PortIdentity, utc_offset_valid: bool) -> Self {
+        ClockConfig {
+            priority1: COMPUTER_PRIORITY1,
+            priority2: DEFAULT_PRIORITY,
+            ..ClockConfig::last_resort(domain, identity, utc_offset_valid)
+        }
+    }
+
     /// A clock that serves only when it hears no other master, and yields
     /// to any that it does hear: priority1 and priority2 are
     /// [`LAST_RESORT_PRIORITY`], and it describes itself as an
@@ -875,6 +979,18 @@ impl ClockConfig {
     ///   (at 47 or 48 s it serves 108 to 110 s of 600, then follows the
     ///   device). That is cheaper than forging this clock's identity (two
     ///   packets every 4 s).
+    /// - **Joining a network already served by a worse clock** (a computer
+    ///   with a higher identity, a clock of last resort), a clock at
+    ///   priority1 250 or more (by quality, or a last resort) first
+    ///   follows it, worse or not, until locked and done listening
+    ///   (6 s), then takes the role over carrying the time it followed on:
+    ///   the worse clock and everything following it yield to the same
+    ///   time, with no step (simulated: the followers keep their
+    ///   generation, and the three clocks agree within 0.1 ms). A better
+    ///   clock is followed as ever. A clock serving by preference (a
+    ///   lower priority1, `--grandmaster`) still brings its own time, and
+    ///   the network steps to it. Before 0.1.0-beta.4 it served its own
+    ///   time at once and the network stepped.
     /// - **Joining a network whose master announces less often than this
     ///   clock listens (6 s)**, it may serve before it hears that master,
     ///   then yield on its second Announce (its third, if it states a
@@ -899,6 +1015,7 @@ impl ClockConfig {
             sequence_seed: 0,
             ptp_minor_version: 1,
             profile: PtpProfile::Aes67Media,
+            quality: ClockQuality::free_running(),
         }
     }
 
@@ -920,6 +1037,7 @@ impl ClockConfig {
             sequence_seed: 0,
             ptp_minor_version: 1,
             profile: PtpProfile::Aes67Media,
+            quality: ClockQuality::free_running(),
         }
     }
 
@@ -936,6 +1054,7 @@ impl ClockConfig {
             sequence_seed: 0,
             ptp_minor_version: 1,
             profile: PtpProfile::Aes67Media,
+            quality: ClockQuality::free_running(),
         }
     }
 
@@ -1123,6 +1242,39 @@ pub struct ClockStatus {
     /// that, a new one is answered from the shared total alone
     /// (`DELAY_REQ_RATE` and those after it, in this module).
     pub delay_reqs_refused: u64,
+    /// The quality this clock announces now ([`OrdinaryClock::quality`]):
+    /// the offsetScaledLogVariance is measured once the clock has followed
+    /// a better clock for half a minute.
+    pub quality: ClockQuality,
+    /// How steady this machine's clock is, as measured.
+    pub steadiness: Steadiness,
+    /// How far the last Sync taken was from the time followed, ns: the
+    /// scatter of one measurement, mostly noise around 0, not a servo's
+    /// offset from master ([`crate::follower::Follower::last_offset_ns`]);
+    /// `None` when not following.
+    pub offset_ns: Option<i64>,
+}
+
+/// How steady this machine's own clock is: its PTP variance at τ = 1 s
+/// (IEEE 1588-2019 7.6.3.2), in s², as [`crate::steadiness`] measures it.
+/// The square root is the typical variation in seconds over a second. More
+/// fields may come.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[non_exhaustive]
+pub struct Steadiness {
+    /// The receive path's, against the master followed now, whatever it
+    /// is ([`crate::follower::Follower::variance_s2`]); `None` until half a
+    /// minute locked to it.
+    pub variance_s2: Option<f64>,
+    /// The variance this clock states, from the last measured against a
+    /// better clock: the receive path's doubled, plus its departure stamps'
+    /// own error ([`crate::steadiness`]). What the announced
+    /// offsetScaledLogVariance is from (with 7.6.3.3's hysteresis).
+    /// `None` until one was followed for half a minute; then kept, while
+    /// following a peer and while serving, for the rest of the run.
+    pub kept_s2: Option<f64>,
+    /// The grandmaster `kept_s2` was measured against.
+    pub measured_against: Option<ClockIdentity>,
 }
 
 impl ClockStatus {
@@ -1178,10 +1330,21 @@ pub struct OrdinaryClock {
     resumes: u64,
     /// Set by a sleep: the next time given is a step, whatever its size.
     step_on_lock: bool,
-    /// Set by a sleep, for a clock that may serve: it follows any master
-    /// it hears, worse ones too, and takes the role from a worse one only
-    /// by carrying its time on (see [`OrdinaryClock::resumed`]).
+    /// Set at the start (for a clock at priority1 [`COMPUTER_PRIORITY1`]
+    /// or more) and by a sleep, for a clock that may serve: it
+    /// follows any master it hears, worse ones too, and takes the role
+    /// from a worse one only by carrying its time on (see
+    /// [`OrdinaryClock::resumed`]), so that a better clock joining never
+    /// steps the network's time.
     rejoining: bool,
+    /// This clock's steadiness as last measured against a better clock
+    /// (s², with the grandmaster it was measured against), and the
+    /// offsetScaledLogVariance reported from it ([`crate::steadiness`]).
+    steadiness: Option<(f64, ClockIdentity)>,
+    reported_variance: crate::steadiness::Reported,
+    /// How long recent sends took, for the departure term of the
+    /// steadiness.
+    departures: crate::steadiness::Departures,
     /// The master and grandmaster followed when last looked at.
     seen_master: Option<(PortIdentity, ClockIdentity)>,
     events: VecDeque<Timed>,
@@ -1292,7 +1455,16 @@ impl OrdinaryClock {
             generation: 0,
             resumes: 0,
             step_on_lock: false,
-            rejoining: false,
+            // Joining: a computer's clock or a clock of last resort
+            // (priority1 250 or more, no reference of its own) follows
+            // whoever serves, worse ones too, until locked, and takes the
+            // role from a worse one only by carrying its time on, as after
+            // a sleep. A clock given a lower priority1 (served by
+            // preference) brings its own time, as before.
+            rejoining: config.master_capable && config.priority1 >= COMPUTER_PRIORITY1,
+            steadiness: None,
+            reported_variance: Default::default(),
+            departures: Default::default(),
             delay_reqs: DelayReqLimit::default(),
             message_source: None,
             seen_master: None,
@@ -1387,13 +1559,53 @@ impl OrdinaryClock {
             origin_ns: 0,
             utc_offset: UTC_OFFSET_S,
             priority1: self.config.priority1,
-            clock_class: CLASS_DEFAULT,
-            clock_accuracy: ACCURACY_UNKNOWN,
-            variance: VARIANCE_UNKNOWN,
+            clock_class: self.config.quality.clock_class,
+            clock_accuracy: self.config.quality.clock_accuracy,
+            variance: self.quality().offset_scaled_log_variance,
             priority2: self.config.priority2,
             grandmaster: self.config.identity.clock,
             steps_removed: 0,
-            time_source: TIME_SOURCE_INTERNAL_OSCILLATOR,
+            time_source: self.config.quality.time_source,
+        }
+    }
+
+    /// The quality this clock announces now: the one configured, with,
+    /// when that leaves the variance not computed (0xFFFF), the one
+    /// measured against a better clock it followed (see
+    /// [`crate::steadiness`] and [`ClockStatus::steadiness`]).
+    pub fn quality(&self) -> ClockQuality {
+        let mut quality = self.config.quality;
+        if quality.offset_scaled_log_variance == crate::steadiness::NOT_COMPUTED {
+            quality.offset_scaled_log_variance = self.reported_variance.value();
+        }
+        quality
+    }
+
+    /// While locked to a master better than this clock on everything the
+    /// best master clock algorithm compares before the variance
+    /// (priority1, clockClass, clockAccuracy: a suitable reference, IEEE
+    /// 1588-2019 7.6.3.5), takes the steadiness measured against it as
+    /// this clock's own. Measured against a peer it says as much about
+    /// the peer, so it is not taken; against a worse clock neither. The
+    /// last value taken is kept while following a peer and while serving,
+    /// and is what the Announce states from then on.
+    fn measure_steadiness(&mut self) {
+        if self.role != Role::Follower || !self.follower.locked() {
+            return;
+        }
+        let Some(master) = self.follower.status().announce else {
+            return;
+        };
+        let own = self.own_announce();
+        let better = (master.priority1, master.clock_class, master.clock_accuracy)
+            < (own.priority1, own.clock_class, own.clock_accuracy);
+        if !better {
+            return;
+        }
+        if let Some(receive) = self.follower.variance_s2() {
+            let stated = crate::steadiness::stated_variance(receive, self.departures.variance_s2());
+            self.steadiness = Some((stated, master.grandmaster));
+            self.reported_variance.update(stated);
         }
     }
 
@@ -1560,6 +1772,7 @@ impl OrdinaryClock {
             self.next_sync = now_ns;
         }
         self.role = role;
+        self.measure_steadiness();
         self.observe(now_ns, before, carried_on);
         if self.held && !was_held {
             self.push(now_ns, PtpEvent::NotServing(NotServing::HeardBetterClock));
@@ -1776,6 +1989,13 @@ impl OrdinaryClock {
         }
     }
 
+    /// Whether the Announces from now on state the UTC offset as valid
+    /// ([`ClockConfig::utc_offset_valid`]): for a host that asks again
+    /// whether its system clock is kept to UTC.
+    pub fn set_utc_offset_valid(&mut self, valid: bool) {
+        self.config.utc_offset_valid = valid;
+    }
+
     /// Returns what is due to be sent. Call every few milliseconds.
     pub fn poll(&mut self, now_ns: i64) -> Vec<Transmit> {
         let mut out = Vec::new();
@@ -1847,6 +2067,7 @@ impl OrdinaryClock {
     /// ([`PtpEvent::LateSyncStamps`]). This is what `PtpService` calls.
     pub fn sent_between(&mut self, what: Sent, before_ns: i64, after_ns: i64) -> Vec<Transmit> {
         let took_ns = after_ns.saturating_sub(before_ns);
+        self.departures.sent(took_ns);
         let out = self.sent(what, before_ns.saturating_add(took_ns / 2));
         if let (Sent::Sync(_), false, true) = (what, out.is_empty(), took_ns > LATE_SEND_NS) {
             self.late_sync_stamps += 1;
@@ -1942,6 +2163,16 @@ impl OrdinaryClock {
                 _ => None,
             },
             delay_reqs_refused: self.delay_reqs.refused,
+            quality: self.quality(),
+            steadiness: Steadiness {
+                variance_s2: self.follower.variance_s2(),
+                kept_s2: self.steadiness.map(|(variance, _)| variance),
+                measured_against: self.steadiness.map(|(_, grandmaster)| grandmaster),
+            },
+            offset_ns: match self.role {
+                Role::Follower => self.follower.last_offset_ns(),
+                _ => None,
+            },
             off_link_discarded: 0,
             arrivals_unchecked: 0,
             not_serving: if self.clash {
@@ -2040,6 +2271,10 @@ mod tests {
         no_sync: Vec<usize>,
         /// Every message delivered, as sent.
         sent: Vec<Vec<u8>>,
+        /// Clock `.0` stamps each arrival up to `.1` ns late (uniform,
+        /// from `seed`): a noisier machine.
+        rx_noise: Vec<(usize, i64)>,
+        seed: u64,
     }
 
     impl Network {
@@ -2059,7 +2294,21 @@ mod tests {
                 blocked: Vec::new(),
                 no_sync: Vec::new(),
                 sent: Vec::new(),
+                rx_noise: Vec::new(),
+                seed: 0x9e37_79b9_7f4a_7c15,
             }
+        }
+
+        /// How late clock `to` stamps the next arrival.
+        fn noise(&mut self, to: usize) -> i64 {
+            let Some(&(_, amplitude)) = self.rx_noise.iter().find(|(index, _)| *index == to) else {
+                return 0;
+            };
+            self.seed = self
+                .seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((self.seed >> 33) as i64) % (amplitude + 1)
         }
 
         fn deliver(&mut self, from: usize, transmits: Vec<Transmit>) {
@@ -2105,8 +2354,9 @@ mod tests {
                         && self.running[to]
                         && !self.blocked.contains(&(from, to))
                     {
-                        let replies =
-                            self.clocks[to].handle_message(&transmit.bytes, self.now + PATH_NS);
+                        let late = self.noise(to);
+                        let replies = self.clocks[to]
+                            .handle_message(&transmit.bytes, self.now + PATH_NS + late);
                         queue.extend(replies.into_iter().map(|t| (to, t)));
                     }
                 }
@@ -3102,6 +3352,388 @@ mod tests {
         );
         assert!(network.clocks[0].status().locked());
         assert!((network.time(0) - network.time(1)).abs() < 100);
+    }
+
+    /// A clock serving by quality, its own time starting at `epoch_s`.
+    fn by_quality(last: u8, epoch_s: i64) -> OrdinaryClock {
+        OrdinaryClock::new(
+            ClockConfig::by_quality(0, identity(last), false),
+            ClockModel::fixed(0, epoch_s * 1_000_000_000),
+        )
+    }
+
+    #[test]
+    fn a_clock_serving_by_quality_announces_its_true_quality_at_the_computer_priorities() {
+        assert_eq!((COMPUTER_PRIORITY1, DEFAULT_PRIORITY), (250, 128));
+        let free = ClockQuality::free_running();
+        assert_eq!(
+            (
+                free.clock_class,
+                free.clock_accuracy,
+                free.offset_scaled_log_variance,
+                free.time_source
+            ),
+            (248, 0xfe, 0xffff, 0xa0)
+        );
+        assert_eq!(ClockQuality::default(), free);
+        for (valid, flags) in [(false, 0x0008), (true, 0x0008 | 0x0004)] {
+            let config = ClockConfig::by_quality(4, identity(1), valid);
+            assert!(config.master_capable);
+            assert_eq!((config.domain, config.quality), (4, free));
+            let mut master = OrdinaryClock::new(config, ClockModel::fixed(0, 0));
+            let (header, announce) = first_announce(&mut master);
+            assert_eq!((header.flags, header.domain), (flags, 4));
+            assert_eq!(
+                (
+                    announce.priority1,
+                    announce.clock_class,
+                    announce.clock_accuracy,
+                    announce.variance,
+                    announce.priority2,
+                    announce.time_source,
+                ),
+                (250, 248, 0xfe, 0xffff, 128, 0xa0)
+            );
+        }
+        // Every constructor states the same, true, quality.
+        for config in [
+            ClockConfig::last_resort(0, identity(1), false),
+            ClockConfig::preferred(0, identity(1), 10, 20),
+            ClockConfig::follow_only(0, identity(1)),
+        ] {
+            assert_eq!(config.quality, free);
+        }
+    }
+
+    #[test]
+    fn the_utc_offset_validity_follows_the_host_as_it_changes() {
+        let mut master = OrdinaryClock::new(
+            ClockConfig::by_quality(0, identity(1), true),
+            ClockModel::fixed(0, 0),
+        );
+        let (header, _) = first_announce(&mut master);
+        assert_eq!(header.flags, 0x0008 | 0x0004);
+        // The system clock stopped being kept: the next Announce says so.
+        master.set_utc_offset_valid(false);
+        let mut flags = None;
+        let mut now = LISTEN_NS;
+        while flags.is_none() {
+            now += TICK_NS;
+            for transmit in master.poll(now) {
+                if let Ok((header, Message::Announce(_))) = ptp::parse(&transmit.bytes) {
+                    flags = Some(header.flags);
+                }
+            }
+        }
+        assert_eq!(flags, Some(0x0008));
+    }
+
+    #[test]
+    fn the_quality_announced_is_the_quality_configured() {
+        let mut config = ClockConfig::by_quality(0, identity(1), false);
+        config.quality = ClockQuality {
+            clock_class: 6,
+            clock_accuracy: 0x21,
+            offset_scaled_log_variance: 0x4e5d,
+            time_source: 0x20,
+        };
+        let mut master = OrdinaryClock::new(config, ClockModel::fixed(0, 0));
+        let (_, announce) = first_announce(&mut master);
+        assert_eq!(
+            (
+                announce.clock_class,
+                announce.clock_accuracy,
+                announce.variance,
+                announce.time_source
+            ),
+            (6, 0x21, 0x4e5d, 0x20)
+        );
+    }
+
+    #[test]
+    fn a_gps_grandmaster_at_128_leads_a_computer_whatever_the_identities() {
+        // A GPS-locked grandmaster: class 6, accuracy 100 ns, at 128/128,
+        // with a higher identity than the computer's (at 250/128).
+        let mut gps = config(200, true, DEFAULT_PRIORITY);
+        gps.quality = ClockQuality {
+            clock_class: 6,
+            clock_accuracy: 0x21,
+            offset_scaled_log_variance: 0x4e5d,
+            time_source: 0x20,
+        };
+        let gps = OrdinaryClock::new(gps, ClockModel::fixed(0, 7_000_000_000_000));
+        // The computer serves alone first, then yields once it hears it.
+        let mut network = Network::new(vec![by_quality(1, 1_000), gps]);
+        network.running[1] = false;
+        network.run(8.0);
+        assert_eq!(network.role(0), Role::Master);
+        network.running[1] = true;
+        network.run(12.0);
+        assert_eq!(
+            (network.role(0), network.role(1)),
+            (Role::Follower, Role::Master)
+        );
+        assert!(network.clocks[0].status().locked());
+        // The computer joining later never leads: it hears the grandmaster
+        // while it listens.
+        let mut gps = config(200, true, DEFAULT_PRIORITY);
+        gps.quality.clock_class = 6;
+        let gps = OrdinaryClock::new(gps, ClockModel::fixed(0, 7_000_000_000_000));
+        let mut network = Network::new(vec![by_quality(1, 1_000), gps]);
+        network.running[0] = false;
+        network.run(8.0);
+        network.running[0] = true;
+        for _ in 0..40 {
+            network.run(0.5);
+            assert_ne!(network.role(0), Role::Master);
+        }
+        assert_eq!(network.role(1), Role::Master);
+    }
+
+    #[test]
+    fn computers_serving_by_quality_split_on_identity_and_lead_clocks_of_last_resort() {
+        // Two alike: the lower identity leads.
+        let mut network = Network::new(vec![by_quality(2, 5_000), by_quality(1, 1_000)]);
+        network.run(12.0);
+        assert_eq!(
+            (network.role(0), network.role(1)),
+            (Role::Follower, Role::Master)
+        );
+        // At the same priority1, a better stated quality beats the lower
+        // identity.
+        let mut better = ClockConfig::by_quality(0, identity(2), false);
+        better.quality.clock_accuracy = 0x2b;
+        let better = OrdinaryClock::new(better, ClockModel::fixed(0, 5_000_000_000_000));
+        let mut network = Network::new(vec![better, by_quality(1, 1_000)]);
+        network.run(12.0);
+        assert_eq!(
+            (network.role(0), network.role(1)),
+            (Role::Master, Role::Follower)
+        );
+        // An older engine's clock of last resort (255/255) follows one
+        // serving by quality, even with the lower identity.
+        let last_resort = OrdinaryClock::new(
+            ClockConfig::last_resort(0, identity(1), false),
+            ClockModel::fixed(0, 1_000_000_000_000),
+        );
+        let mut network = Network::new(vec![last_resort, by_quality(2, 5_000)]);
+        network.run(12.0);
+        assert_eq!(
+            (network.role(0), network.role(1)),
+            (Role::Follower, Role::Master)
+        );
+    }
+
+    #[test]
+    fn a_computer_measures_its_steadiness_against_a_better_clock_and_keeps_it_when_it_leads() {
+        // A grandmaster at priority1 128, and a computer serving by
+        // quality.
+        let mut network = Network::new(vec![clock(1, true, 128, 1_000), by_quality(2, 5_000)]);
+        network.run(15.0);
+        assert_eq!(network.role(1), Role::Follower);
+        // Not measured yet: not computed.
+        assert_eq!(
+            network.clocks[1].quality().offset_scaled_log_variance,
+            0xffff
+        );
+        assert_eq!(network.clocks[1].status().steadiness.kept_s2, None);
+        network.run(60.0);
+        let status = network.clocks[1].status();
+        let measured = status.quality.offset_scaled_log_variance;
+        assert!(measured < 0x8000, "{measured:#x}");
+        assert_eq!(status.steadiness.measured_against, Some(identity(1).clock));
+        let kept = status.steadiness.kept_s2.unwrap();
+        assert!(kept < 1e-15, "{kept}");
+        assert_eq!(
+            measured,
+            crate::steadiness::offset_scaled_log_variance(kept)
+        );
+        assert!(status.offset_ns.is_some());
+        // The grandmaster goes: the computer leads, and announces the
+        // steadiness it measured.
+        network.running[0] = false;
+        network.run(30.0);
+        assert_eq!(network.role(1), Role::Master);
+        assert_eq!(network.clocks[1].own_announce().variance, measured);
+        assert_eq!(network.clocks[1].status().steadiness.kept_s2, Some(kept));
+        assert_eq!(network.clocks[1].status().offset_ns, None);
+    }
+
+    #[test]
+    fn the_steadier_computer_leads_when_the_better_clock_goes_and_they_never_swap() {
+        // A grandmaster at 128; two computers, the one with the better
+        // identity (2) stamping arrivals up to 200 µs late, the other (3)
+        // up to 5 µs; and a clock that only follows.
+        let mut network = Network::new(vec![
+            clock(1, true, 128, 1_000),
+            by_quality(2, 5_000),
+            by_quality(3, 7_000),
+            clock(9, false, 128, 3_000),
+        ]);
+        network.rx_noise = vec![(1, 200_000), (2, 5_000)];
+        network.run(90.0);
+        let noisy = network.clocks[1].status();
+        let steady = network.clocks[2].status();
+        let (noisy_v, steady_v) = (
+            noisy.quality.offset_scaled_log_variance,
+            steady.quality.offset_scaled_log_variance,
+        );
+        assert!(steady_v < noisy_v, "{steady_v:#x} {noisy_v:#x}");
+        assert!(noisy_v < 0xffff);
+        let follower_generation = network.clocks[3].status().generation;
+        // The grandmaster goes: the steadier computer leads, whatever its
+        // identity, and everything follows it without a step.
+        network.running[0] = false;
+        network.run(40.0);
+        assert_eq!(
+            (network.role(1), network.role(2), network.role(3)),
+            (Role::Follower, Role::Master, Role::Follower)
+        );
+        let follower = network.clocks[3].status();
+        assert_eq!(follower.grandmaster(), Some(identity(3).clock));
+        assert_eq!(
+            follower.generation, follower_generation,
+            "the follower stepped"
+        );
+        assert_eq!(network.clocks[2].status().generation, steady.generation);
+        assert!((network.time(3) - network.time(2)).abs() < 100_000);
+        // And it stays so: the noisy one, following a peer, takes no new
+        // value, and the leader's is frozen.
+        for _ in 0..10 {
+            network.run(30.0);
+            assert_eq!(network.role(2), Role::Master);
+            assert_eq!(network.role(1), Role::Follower);
+            assert_eq!(
+                network.clocks[1].quality().offset_scaled_log_variance,
+                noisy_v
+            );
+            assert_eq!(
+                network.clocks[2].quality().offset_scaled_log_variance,
+                steady_v
+            );
+        }
+        assert_eq!(network.clocks[3].status().generation, follower_generation);
+    }
+
+    #[test]
+    fn steadiness_measured_against_a_peer_is_not_announced() {
+        let mut network = Network::new(vec![by_quality(1, 1_000), by_quality(2, 5_000)]);
+        network.running[1] = false;
+        network.run(10.0);
+        network.running[1] = true;
+        network.run(90.0);
+        assert_eq!(network.role(1), Role::Follower);
+        let status = network.clocks[1].status();
+        // Measured, as it is against any master, but no evidence that it
+        // is the steadier of the two: not announced.
+        assert!(status.steadiness.variance_s2.is_some());
+        assert_eq!(status.steadiness.kept_s2, None);
+        assert_eq!(status.quality.offset_scaled_log_variance, 0xffff);
+        assert_eq!(network.role(0), Role::Master);
+    }
+
+    #[test]
+    fn a_variance_configured_is_announced_as_configured() {
+        let mut config = ClockConfig::by_quality(0, identity(2), false);
+        config.quality.offset_scaled_log_variance = 0x4e5d;
+        let computer = OrdinaryClock::new(config, ClockModel::fixed(0, 5_000_000_000_000));
+        let mut network = Network::new(vec![clock(1, true, 128, 1_000), computer]);
+        network.run(80.0);
+        assert!(network.clocks[1].status().steadiness.kept_s2.is_some());
+        assert_eq!(network.clocks[1].own_announce().variance, 0x4e5d);
+    }
+
+    #[test]
+    fn a_better_computer_joining_takes_over_carrying_the_time_on_so_nothing_steps() {
+        // An incumbent computer (identity 2) leads, a follow-only clock
+        // follows it; a computer with the better identity (1), whose own
+        // time is 4000 s away, joins.
+        let mut network = Network::new(vec![
+            by_quality(2, 5_000),
+            clock(9, false, 128, 3_000),
+            by_quality(1, 1_000),
+        ]);
+        network.running[2] = false;
+        network.run(15.0);
+        assert_eq!(network.role(0), Role::Master);
+        assert!(network.clocks[1].status().locked());
+        let before = network.clocks[1].status().generation;
+        network.running[2] = true;
+        // It follows the incumbent until locked, then takes over.
+        network.run(4.0);
+        assert_eq!(network.role(2), Role::Follower);
+        network.run(30.0);
+        assert_eq!(
+            (network.role(0), network.role(1), network.role(2)),
+            (Role::Follower, Role::Follower, Role::Master)
+        );
+        // Nobody stepped: the follow-only clock kept its generation, and
+        // all three give one time.
+        let follower = network.clocks[1].status();
+        assert!(follower.locked());
+        assert_eq!(follower.grandmaster(), Some(identity(1).clock));
+        assert_eq!(follower.generation, before, "the follower stepped");
+        assert_eq!(network.clocks[0].status().generation, 0);
+        assert!((network.time(1) - network.time(2)).abs() < 100_000);
+        assert!((network.time(0) - network.time(2)).abs() < 100_000);
+    }
+
+    #[test]
+    fn the_avio_description_leads_a_computer_serving_by_quality() {
+        // The AVIO as measured (docs/hardware-testing.md): priority 249/120,
+        // class 248, accuracy unknown. priority1 is compared before the
+        // quality (IEEE 1588-2019 9.3.4): a computer at 250 ranks behind
+        // it, whatever the identities (the computer's is the lower here).
+        let avio = || {
+            let mut avio_config = config(200, true, 249);
+            avio_config.priority2 = 120;
+            OrdinaryClock::new(avio_config, ClockModel::fixed(0, 7_000_000_000_000))
+        };
+        // The computer serves alone first, then yields once it hears it.
+        let mut network = Network::new(vec![by_quality(1, 1_000), avio()]);
+        network.running[1] = false;
+        network.run(8.0);
+        assert_eq!(network.role(0), Role::Master);
+        network.running[1] = true;
+        network.run(12.0);
+        assert_eq!(
+            (network.role(0), network.role(1)),
+            (Role::Follower, Role::Master)
+        );
+        assert!(network.clocks[0].status().locked());
+        // Joining a network the AVIO leads, it never leads.
+        let mut network = Network::new(vec![by_quality(1, 1_000), avio()]);
+        network.running[0] = false;
+        network.run(8.0);
+        network.running[0] = true;
+        for _ in 0..40 {
+            network.run(0.5);
+            assert_ne!(network.role(0), Role::Master);
+        }
+        assert_eq!(network.role(1), Role::Master);
+    }
+
+    #[test]
+    fn a_gps_grandmaster_at_128_leads_the_avio_description() {
+        let mut gps = config(200, true, DEFAULT_PRIORITY);
+        gps.quality.clock_class = 6;
+        gps.quality.clock_accuracy = 0x21;
+        let gps = OrdinaryClock::new(gps, ClockModel::fixed(0, 9_000_000_000_000));
+        // The AVIO has the lower identity, and leads until the appliance
+        // appears.
+        let mut avio_config = config(3, true, 249);
+        avio_config.priority2 = 120;
+        let avio = OrdinaryClock::new(avio_config, ClockModel::fixed(0, 7_000_000_000_000));
+        let mut network = Network::new(vec![avio, gps]);
+        network.running[1] = false;
+        network.run(8.0);
+        assert_eq!(network.role(0), Role::Master);
+        network.running[1] = true;
+        network.run(12.0);
+        assert_eq!(
+            (network.role(0), network.role(1)),
+            (Role::Follower, Role::Master)
+        );
     }
 
     #[test]
