@@ -19,18 +19,16 @@ not, nothing checks it.
 
 ## The stages
 
-The path: `0.1.0-alpha.N`, then `0.1.0-beta.N` (betas 1 to 3 are out, beta 4 is prepared), then
+The path: `0.1.0-alpha.N`, then `0.1.0-beta.N` (betas 1 to 4 are out), then
 release candidates, then 1.0. 1.0 requires ST 2110-30, ST 2022-7 and
 Windows support. ST 2022-7 is built: `anyway send` sends on two legs, and
-the library receives on two to four legs, tested on loopback only (README,
-"Sending on two networks (ST 2022-7)" and "Receiving on two networks (ST
-2022-7), library only"). ST 2110-30 is built, levels A to CX, against
+the library receives on two to four legs, tested on loopback only ([st2022-7.md](st2022-7.md)). ST 2110-30 is built, levels A to CX, against
 hardware at Level A only; [st2110-30.md](st2110-30.md) says what is met
 and what is not. Windows support is still in flight.
 
 | Stage | What it promises |
 |---|---|
-| Alpha | Nothing. Any release may break any API, and each break is marked **Breaking** in the README's change list. |
+| Alpha | Nothing. Any release may break any API, and each break is marked **Breaking** in the change list (now at the end of the CHANGELOG). |
 | Beta | Wire behaviour and the `anyway` command are what testers can rely on. Two crates are frozen (below). The rest may still change. A change to the command's flags or exit codes is named in the CHANGELOG. |
 | 1.0 | The crates named as stable follow semver: a break needs a new major version. The command's flags and exit codes freeze (at the 1.0 release candidate). The stable crates are `anyway-stream-proto`, `anyway-dns`, `anyway-stream` and `anyway-stream-audio` (ruled 2026-12-17, D18). |
 
