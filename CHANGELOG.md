@@ -12,6 +12,15 @@ under them and stay as written.
 
 ## Unreleased
 
+### Fixed: `anyway` stops on SIGTERM, SIGHUP and (Windows) console close
+
+`anyway` ignored SIGTERM, so a supervisor (systemd, launchd) that stopped a
+`send` left its SAP announcement to expire on its own. SIGTERM and SIGHUP
+on Linux and macOS, and Ctrl-Break and console close on Windows, now stop
+the command the way Ctrl-C does: the SAP announcement is withdrawn (a
+deletion packet), the groups are left and the exit status is 0. The
+`termination` feature of the `ctrlc` crate the command already used.
+
 ### Changed: PTP 2.1 is sent everywhere by default
 
 What other equipment sees (**Breaking** on the wire for every PTP clock

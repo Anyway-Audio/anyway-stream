@@ -377,7 +377,7 @@ program with bad arguments (`doctor` adds 3 and 4, above):
 
 | Code | When |
 |---|---|
-| 0 | The command finished: it ran to `--seconds`, or was stopped with Ctrl-C (SIGINT), or was a listing (`interfaces`, `devices`, `discover`), or was `--help` or `--version`. |
+| 0 | The command finished: it ran to `--seconds`, or was stopped with Ctrl-C (SIGINT), SIGTERM or SIGHUP (on Windows Ctrl-C, Ctrl-Break or closing the console), or was a listing (`interfaces`, `devices`, `discover`), or was `--help` or `--version`. |
 | 1 | Any error. The command prints `error: <reason>` on standard error. |
 | 2 | The arguments were refused before anything ran: an unknown flag, a missing value, a value out of range, two flags that conflict. Printed by the argument parser (clap), which uses 2. |
 
