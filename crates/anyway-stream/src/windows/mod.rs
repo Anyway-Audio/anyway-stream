@@ -7,6 +7,7 @@
 //! linted and unit-tested on CI's Windows runner only.
 
 pub(crate) mod clock;
+pub(crate) mod link;
 pub(crate) mod mmcss;
 pub(crate) mod socket;
 pub(crate) mod timer;
