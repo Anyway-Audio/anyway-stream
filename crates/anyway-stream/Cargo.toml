@@ -12,7 +12,7 @@ categories.workspace = true
 readme = "../../README.md"
 
 [dependencies]
-anyway-stream-proto = { path = "../anyway-stream-proto", version = "=0.1.0-beta.3" }
+anyway-stream-proto = { path = "../anyway-stream-proto", version = "=0.1.0-beta.4" }
 # Its socket driver, for RAVENNA browsing over multicast DNS.
 anyway-dns = { path = "../anyway-dns", version = "=0.1.0-beta.2", features = ["std"] }
 socket2 = { version = "0.5", features = ["all"] }

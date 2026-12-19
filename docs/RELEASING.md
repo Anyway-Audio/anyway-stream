@@ -52,7 +52,7 @@ commit that `main` does not hold.
 
 ## The crates and their version lines
 
-None of the `anyway-*` names is on crates.io yet (all eight returned 404 on
+None of the `anyway-*` names was on crates.io before beta 3 (all eight returned 404 on
 2026-12-17). Their first publish is the next release, not a re-publish of
 the old versions, so every crate whose content differs from its old
 published version takes a new number. "Old" is the latest of the old name
@@ -69,6 +69,12 @@ uploads.
 | `anyway-card` | `macos-driver/card` | its own; it is not kept equal to the workspace's (the sound cards stay alpha on their own track) | `paradiso-card` 0.1.0-alpha.5 | 0.1.0-alpha.6 (differs: rename, licence) |
 | `anyway-card-bridge` | `crates/anyway-card-bridge` | the workspace's | `paradiso-card-bridge` 0.1.0-beta.2 | 0.1.0-beta.3 (the sound cards stay alpha whatever this number says) |
 | `anyway-cli` (the `anyway` command) | `tools/anyway-cli` | the workspace's | `paradiso-cli` 0.1.0-beta.2 | 0.1.0-beta.3 |
+
+The table is the first publish, beta 3 (2026-12-18), which is on
+crates.io. Since then the numbers are: `anyway-stream`, `anyway-stream-audio`,
+`anyway-stream-proto`, `anyway-card-bridge` and `anyway-cli` at 0.1.0-beta.4
+(beta 4: proto's `Debug` output changed); `anyway-dns` stays 0.1.0-beta.2,
+`anyway-card-layout` 0.1.0-alpha.5 and `anyway-card` 0.1.0-alpha.6.
 
 The two Mac crates also differ from the old ones (rename, layout version 2,
 licence), so they take the next alpha numbers, as the project manager ruled.
