@@ -87,7 +87,7 @@ impl Region {
         // so the ring at `offset` (a multiple of 64) holds RING_SAMPLES u32s
         // then RING_FRAMES u64s, all within the region. Atomics may be shared.
         let (samples, stamps) = unsafe {
-            let base = self.ptr.add(offset);
+            let base = self.ptr.as_ptr().add(offset);
             (
                 core::slice::from_raw_parts(base as *const AtomicU32, RING_SAMPLES),
                 core::slice::from_raw_parts(

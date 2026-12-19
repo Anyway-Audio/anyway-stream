@@ -85,7 +85,11 @@ impl KernelView {
     }
 
     fn region(&self) -> Region {
-        Region { ptr: self.base }
+        // `base` passed Region::init_unpublished's null and alignment checks.
+        match core::ptr::NonNull::new(self.base) {
+            Some(ptr) => Region { ptr },
+            None => unreachable!("KernelView base is null"),
+        }
     }
 
     /// The counts this view was made with: `(inputs, outputs)`.

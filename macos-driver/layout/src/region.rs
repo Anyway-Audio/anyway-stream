@@ -19,6 +19,7 @@
 //! the input lead and output lag with their epoch, a late-tick counter and
 //! flags. Ring offsets did not move.
 
+use core::ptr::NonNull;
 use core::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
 
 /// Version 2 came with the rename to Anyway Card (the region is now
@@ -228,7 +229,8 @@ pub struct Timing {
 /// A view of the shared region. It does not own the memory.
 #[derive(Clone, Copy)]
 pub struct Region {
-    pub(crate) ptr: *mut u8,
+    /// Non-null and 64-aligned: every constructor checks it.
+    pub(crate) ptr: NonNull<u8>,
 }
 
 // SAFETY: every shared field is an atomic; the pointer is only a handle.
@@ -240,10 +242,19 @@ pub fn valid_channels(n: u32) -> bool {
     (MIN_CHANNELS..=MAX_CHANNELS).contains(&n)
 }
 
+/// `ptr` as a `NonNull`, if it is non-null and aligned to 64 bytes.
+fn checked(ptr: *mut u8) -> Option<NonNull<u8>> {
+    if !(ptr as usize).is_multiple_of(64) {
+        return None;
+    }
+    NonNull::new(ptr)
+}
+
 impl Region {
     pub(crate) fn header(&self) -> &Header {
-        // SAFETY: init/open require ptr to be REGION_BYTES long, 64-aligned.
-        unsafe { &*(self.ptr as *const Header) }
+        // SAFETY: every constructor checked that ptr is non-null and
+        // 64-aligned, and its caller promised REGION_BYTES that stay mapped.
+        unsafe { self.ptr.cast::<Header>().as_ref() }
     }
 
     /// The Mac plug-in's init: [`Region::init_with`] with the Mach host
@@ -306,9 +317,7 @@ impl Region {
         if len != REGION_BYTES {
             return Err(InitError::Length);
         }
-        if ptr.is_null() || !(ptr as usize).is_multiple_of(64) {
-            return Err(InitError::Alignment);
-        }
+        let ptr = checked(ptr).ok_or(InitError::Alignment)?;
         if !valid_channels(init.inputs) || !valid_channels(init.outputs) {
             return Err(InitError::Channels);
         }
@@ -358,6 +367,8 @@ impl Region {
     /// bytes, that stays mapped for as long as the returned value or any
     /// copy of it is used.
     pub unsafe fn open(ptr: *mut u8) -> Result<Region, OpenError> {
+        // Null or misaligned memory is no card; it is never read.
+        let ptr = checked(ptr).ok_or(OpenError::NotACard)?;
         let r = Region { ptr };
         let h = r.header();
         if h.mark.load(Ordering::Acquire) != MARK {
@@ -405,7 +416,10 @@ impl Region {
     /// `ptr` was returned through `init` in this process and stays mapped
     /// for as long as the returned value or any copy of it is used.
     pub unsafe fn from_init(ptr: *mut u8) -> Region {
-        Region { ptr }
+        match checked(ptr) {
+            Some(ptr) => Region { ptr },
+            None => panic!("Region::from_init: null or misaligned pointer"),
+        }
     }
 
     pub fn generation(&self) -> u32 {
@@ -582,6 +596,19 @@ mod tests {
         assert_eq!(r.channels(), Some((2, 2)));
         assert_eq!(r.generation(), 2);
         assert_eq!(r.instance(), 7);
+    }
+
+    #[test]
+    fn open_rejects_null_and_misaligned_pointers() {
+        assert_eq!(
+            unsafe { Region::open(std::ptr::null_mut()) }.err(),
+            Some(OpenError::NotACard)
+        );
+        let b = Buf::new();
+        assert_eq!(
+            unsafe { Region::open(b.0.wrapping_add(8)) }.err(),
+            Some(OpenError::NotACard)
+        );
     }
 
     #[test]
