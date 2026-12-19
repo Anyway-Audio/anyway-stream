@@ -191,11 +191,16 @@ wifi or unknown link.
 
 ## `anyway card`
 
-macOS only: puts streams on the Mac sound card's inputs and sends its
-outputs, with the card on the network's clock. It needs the sound card's
-plug-in, which `cargo install` does not provide
+Puts streams on the sound card's inputs and sends its outputs, with the
+card on the network's clock. On macOS it needs the sound card's plug-in,
+which `cargo install` does not provide
 ([macos-driver/docs/sound-card.md](../macos-driver/docs/sound-card.md)).
-On other systems it stops with an error.
+On Windows it runs from a checkout that has the `windows-driver/` folder
+(if yours has none, check out the branch `windows-card-host`), not from a
+published release yet, with the test-signed Windows card installed, from
+an elevated prompt ([windows-driver/README.md](../windows-driver/README.md),
+[testers/INSTALL.md](testers/INSTALL.md)). On other systems it stops with
+an error.
 
 | Flag | Default | Meaning |
 |---|---|---|
@@ -232,7 +237,7 @@ can read (L16, L24, L20 or F32), or a protected one; a name that fits several st
 within 15 s on `send` that cannot serve (`--no-serve`, `st2059-2`, wifi or
 unknown link; see the table); every packet failing to send; a
 receive that ends because its stream stopped ("stopped receiving: ...");
-and `card` on a system other than macOS.
+and `card` on a system other than macOS or Windows (on Windows, from a checkout with `windows-driver/` only).
 
 There is no separate code for "a stream had losses": in the code read,
 `receive` reports lost and late packets in its output and returns an

@@ -12,7 +12,8 @@
 //! pattern is all zeros and a zero frame always means "nothing was there".
 
 pub const SCALE: f32 = 8_388_608.0; // 2^23
-const WRAP: u64 = 1 << 23;
+/// Channel 0 carries the frame number modulo this.
+pub const WRAP: u64 = 1 << 23;
 const HALF: i64 = 1 << 22;
 
 fn mix(mut x: u64) -> u64 {

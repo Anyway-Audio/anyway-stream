@@ -35,7 +35,7 @@ it names. Where a step has a known problem, a link goes to
    (`cargo install` skips pre-releases otherwise) (the current one is at
    the top of the [README](../README.md)):
 
-       cargo install anyway-cli@0.1.0-beta.2
+       cargo install anyway-cli@0.1.0-beta.3
 
    The first install takes minutes: it downloads the crates and the
    crates.io index. The program is `~/.cargo/bin/anyway`.

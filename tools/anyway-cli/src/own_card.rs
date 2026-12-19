@@ -1,21 +1,21 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Chase Fiore
 
-//! `anyway card`: owns the Anyway Card on macOS and runs AES67
-//! receives onto its inputs and sends from its outputs at once, with the
-//! card following the network's clock.
+//! `anyway card`: owns the Anyway Card (on macOS, or the Anyway Card for
+//! Windows) and runs AES67 receives onto its inputs and sends from its
+//! outputs at once, with the card following the network's clock.
 //!
 //! The bridge between the card and the network is the library's
-//! (`anyway_card_bridge::MacBridge`); this is the command around it:
-//! the mapping, the card's size, the browser that finds the streams, the
-//! words, and the status line each second.
+//! (`anyway_card_bridge::MacBridge`, `anyway_card_bridge::WinBridge`);
+//! this is the command around it: the mapping, the card's size, the
+//! browser that finds the streams, the words, and the status line each
+//! second. What differs between the two systems is in [`system`].
 
 use std::collections::HashSet;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use anyway_card::{AttachError, DEFAULT_INPUT_LEAD};
 use anyway_stream::browse::Lookup;
 use anyway_stream::net::local_now_ns;
 use anyway_stream::proto::sdp::StreamInfo;
@@ -26,9 +26,134 @@ use crate::card_report::{
 };
 use crate::mapping::{self, Mapping, ReceiveMap, SendMap};
 use anyway_card_bridge::{
-    BridgeConfig, BridgeError, Capacity, CardClock, ClockPolicy, Event, FeedSpec, MacBridge,
-    RateMismatch, SendId, SendSpec, Told,
+    BridgeConfig, BridgeError, Capacity, CardClock, ClockPolicy, Event, FeedSpec, RateMismatch,
+    SendId, SendSpec, Told,
 };
+use system::{
+    after_run, busy_words, process_name, HostBridge, INPUT_LEAD, NAMES_SHOWN, NOT_INSTALLED,
+    THIS_MACHINE,
+};
+
+/// What `anyway card` does differently on each system that has the card.
+#[cfg(target_os = "macos")]
+mod system {
+    /// The bridge on the Mac's card.
+    pub type HostBridge = anyway_card_bridge::MacBridge;
+
+    /// The card's input lead (`anyway_card::DEFAULT_INPUT_LEAD`), in frames.
+    pub const INPUT_LEAD: u32 = anyway_card::DEFAULT_INPUT_LEAD as u32;
+
+    /// The machine whose clock a free-running card and its sends are on.
+    pub const THIS_MACHINE: &str = "this Mac";
+
+    /// What to say when the plug-in is not installed: someone who got the
+    /// command from `cargo install` has no checkout, so the words say where
+    /// the plug-in comes from and the commands that install it.
+    pub const NOT_INSTALLED: &str = "The Anyway Card is not installed. `cargo install` does \
+         not provide it: in a clone of https://github.com/Anyway-Audio/anyway-stream run \
+         macos-driver/build.sh, then sudo macos-driver/install.sh (it restarts Core Audio); see \
+         macos-driver/docs/sound-card.md.";
+
+    /// The card's words for another program (`pid`) owning it.
+    pub fn busy_words(pid: u32) -> String {
+        anyway_card::AttachError::Busy { pid }.to_string()
+    }
+
+    /// The name of process `pid`, as `ps` gives it (its last path part).
+    pub fn process_name(pid: u32) -> Option<String> {
+        let out = std::process::Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "comm="])
+            .output()
+            .ok()?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let name = text.trim().rsplit('/').next()?.to_string();
+        (!name.is_empty()).then_some(name)
+    }
+
+    /// The card shows channel names (Core Audio's per-channel names).
+    pub const NAMES_SHOWN: bool = true;
+
+    /// Nothing more to tell after a run.
+    pub fn after_run() {}
+}
+
+/// What `anyway card` does differently on each system that has the card.
+#[cfg(windows)]
+mod system {
+    /// The bridge on the Anyway Card for Windows.
+    pub type HostBridge = anyway_card_bridge::WinBridge;
+
+    /// The least input lead the bridge keeps on the card, in frames (the
+    /// driver may ask for more, in its registry key).
+    pub const INPUT_LEAD: u32 = anyway_card_bridge::WIN_INPUT_LEAD;
+
+    /// The machine whose clock a free-running card and its sends are on.
+    pub const THIS_MACHINE: &str = "this PC";
+
+    /// What to say when the card's control device is not there: the
+    /// driver is built and installed from a clone of the repository.
+    pub const NOT_INSTALLED: &str = "The Anyway Card for Windows is not installed, or its \
+         device is not started. `cargo install` does not provide it: in a clone of \
+         https://github.com/Anyway-Audio/anyway-stream see windows-driver/README.md for how \
+         to build, sign and install it.";
+
+    /// The words for another program (`pid`) owning the card, as the Mac's
+    /// card says them.
+    pub fn busy_words(pid: u32) -> String {
+        format!("Another program (process {pid}) is using the Anyway Card.")
+    }
+
+    /// The name of process `pid`, as `tasklist` gives it, without `.exe`.
+    pub fn process_name(pid: u32) -> Option<String> {
+        let filter = format!("PID eq {pid}");
+        let out = std::process::Command::new("tasklist")
+            .args(["/FI", &filter, "/FO", "CSV", "/NH"])
+            .output()
+            .ok()?;
+        tasklist_name(&String::from_utf8_lossy(&out.stdout))
+    }
+
+    /// The image name in `tasklist /FO CSV /NH`'s first line
+    /// (`"anyway-route.exe","4242",...`), without `.exe`; none for its
+    /// `INFO:` line when no process matched.
+    pub fn tasklist_name(text: &str) -> Option<String> {
+        let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+        let image = line.strip_prefix('"')?.split('"').next()?;
+        let name = match image.len().checked_sub(4) {
+            Some(at) if image[at..].eq_ignore_ascii_case(".exe") => &image[..at],
+            _ => image,
+        };
+        (!name.is_empty()).then(|| name.to_string())
+    }
+
+    /// The card's driver takes no channel names.
+    pub const NAMES_SHOWN: bool = false;
+
+    /// What the card's clock and output ring did in the run, for whoever
+    /// sizes the card's delays or looks into its clock.
+    pub fn after_run() {
+        eprintln!("{}", stats_line(&anyway_card_bridge::win_card_stats()));
+    }
+
+    /// [`after_run`]'s words.
+    pub fn stats_line(stats: &anyway_card_bridge::WinCardStats) -> String {
+        let margin = match stats.least_output_margin {
+            Some(frames) => {
+                format!("output read at least {frames} frames behind the driver's writes")
+            }
+            None => "no output read was filled (nothing played into the card)".into(),
+        };
+        format!(
+            "Card clock: local - counter {} ns at the start, {} ns at the end ({} to {} ns), \
+             {} jumps; {margin}.",
+            stats.offset_first_ns,
+            stats.offset_last_ns,
+            stats.offset_least_ns,
+            stats.offset_most_ns,
+            stats.clock_jumps
+        )
+    }
+}
 
 /// What the command was given.
 pub struct CardArgs {
@@ -57,23 +182,31 @@ fn ptp_unless_free_run(error: Option<&str>, free_run: bool) -> Result<Option<Str
         None => Ok(None),
         Some(error) if free_run => Ok(Some(format!(
             "PTP could not start ({error}); free-running without it: the card and the \
-             sends stay on this Mac's clock."
+             sends stay on {THIS_MACHINE}'s clock."
         ))),
         Some(error) => Err(error.to_string()),
     }
 }
 
-/// What to say when `--link-offset-ms` asks for less than the Mac card's
-/// least delay (its input lead, a packet and 2 ms: 288 frames, 6 ms), which
-/// receives are then read at.
+/// Whether the mapping names any channel itself (not only the names made
+/// from the streams').
+fn names_given(mapping: &Mapping) -> bool {
+    mapping.receives.iter().any(|r| r.names.is_some())
+        || mapping.sends.iter().any(|s| s.names.is_some())
+}
+
+/// What to say when `--link-offset-ms` asks for less than the card's
+/// least delay (its input lead, a packet and 2 ms: on the Mac 288 frames,
+/// 6 ms; on Windows 384, 8 ms), which receives are then read at.
 fn link_offset_raised(ms: f64) -> Option<String> {
     // A copy of the bridge's own least delay (`least_delay` in
     // anyway-card-bridge's rt.rs, not public): the card's input lead,
     // which only the card's real-time side knows, plus a packet (48) and
-    // 2 ms (96). The bridge's test
+    // 2 ms (96). The bridge's tests
     // `the_macs_card_reads_receives_at_least_288_frames_behind` (its
-    // mac.rs) pins the same 288 frames as this file's test.
-    let least = (DEFAULT_INPUT_LEAD as u32).saturating_add(48 + 96);
+    // mac.rs) and `the_least_lead_reads_receives_under_the_commands_default_link_offset`
+    // (its win.rs) pin the same frames as this file's tests.
+    let least = INPUT_LEAD.saturating_add(48 + 96);
     let frames = (ms * 48.0).round() as u32;
     (frames < least).then(|| {
         format!(
@@ -84,23 +217,12 @@ fn link_offset_raised(ms: f64) -> Option<String> {
     })
 }
 
-/// The name of process `pid`, as `ps` gives it (its last path part).
-fn process_name(pid: u32) -> Option<String> {
-    let out = std::process::Command::new("ps")
-        .args(["-p", &pid.to_string(), "-o", "comm="])
-        .output()
-        .ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    let name = text.trim().rsplit('/').next()?.to_string();
-    (!name.is_empty()).then_some(name)
-}
-
 /// The words for a card another program (`pid`, named `name` if known)
 /// owns; Anyway Route (called Cielo before the rename; a copy built before
 /// it still reports itself as `cielo`) is stopped with the Anyway Stream
 /// service.
 fn owned_words(pid: u32, name: Option<&str>) -> String {
-    let busy = AttachError::Busy { pid }.to_string();
+    let busy = busy_words(pid);
     match name {
         Some("cielo" | "anyway-route") => {
             format!("{busy} It is the Anyway Route engine: stop the Anyway Stream service first.")
@@ -108,14 +230,6 @@ fn owned_words(pid: u32, name: Option<&str>) -> String {
         _ => busy,
     }
 }
-
-/// What to say when the plug-in is not installed: someone who got the
-/// command from `cargo install` has no checkout, so the words say where
-/// the plug-in comes from and the commands that install it.
-const NOT_INSTALLED: &str = "The Anyway Card is not installed. `cargo install` does not \
-     provide it: in a clone of https://github.com/Anyway-Audio/anyway-stream run \
-     macos-driver/build.sh, then sudo macos-driver/install.sh (it restarts Core Audio); see \
-     macos-driver/docs/sound-card.md.";
 
 /// The command's words for the bridge refusing.
 fn bridge_words(error: BridgeError) -> String {
@@ -192,7 +306,7 @@ pub fn run(
     args: CardArgs,
 ) -> crate::Result<()> {
     let mapping = read_mapping(&args)?;
-    let mut owned = MacBridge::own().map_err(bridge_words)?;
+    let mut owned = HostBridge::own().map_err(bridge_words)?;
     // Sized as the mapping asks; the heartbeat is kept up by each call.
     let (inputs, outputs) = owned.channels();
     let want = mapping.card_size((inputs as u32, outputs as u32));
@@ -210,6 +324,8 @@ pub fn run(
         .and_then(|()| owned.set_names(&mapping.input_names(), &mapping.output_names()))
     {
         eprintln!("Channel names not set: {}", bridge_words(error));
+    } else if !NAMES_SHOWN && names_given(&mapping) {
+        eprintln!("Channel names are not shown: the Anyway Card for Windows takes none.");
     }
 
     // The clock (see `clocking`).
@@ -269,21 +385,38 @@ pub fn run(
             eprintln!("No PTP lock: the card follows the first stream's own clock{later}.")
         }
         CardClock::Mac => {
-            eprintln!("Free-running: the card and the sends on this Mac's clock{later}.")
+            eprintln!("Free-running: the card and the sends on {THIS_MACHINE}'s clock{later}.")
         }
         _ => {}
     }
 
     let result = bridge_run(&bridge, interface, &lookup, &mapping, &args);
+    let last = bridge.state();
     // The sends withdrawn, the streams left, the card released.
     match (bridge.stop(), result) {
         (Ok(()), Started::Ran(result)) => {
             eprintln!("Stopped: sends withdrawn, streams left, card released.");
+            eprintln!("{}", engine_line(&last));
+            after_run();
             result
         }
         (Ok(()), Started::Refused(error)) => Err(error.into()),
         (Err(error), _) => Err(bridge_words(error).into()),
     }
+}
+
+/// What the card's thread did in the run: the passes that found the card
+/// had read past the inputs written, and the longest gap between passes.
+fn engine_line(state: &anyway_card_bridge::BridgeState) -> String {
+    let gap = match state.pass_gap_most_ns {
+        Some(ns) => format!("{:.2} ms", ns as f64 / 1e6),
+        None => "n/a".into(),
+    };
+    format!(
+        "Card thread: fell behind the card's inputs {} times (most {} frames); longest gap \
+         between passes {gap}.",
+        state.input_behind, state.input_deficit_most
+    )
 }
 
 /// How the run went: refused before it ran (a send that could not open,
@@ -313,7 +446,7 @@ fn feed_spec(receive: &ReceiveMap) -> FeedSpec {
 /// Adds the mapping's sends and receives to the bridge, then prints what
 /// it tells and the status line each second until stopped.
 fn bridge_run(
-    bridge: &MacBridge,
+    bridge: &HostBridge,
     interface: Ipv4Addr,
     lookup: &Lookup,
     mapping: &Mapping,
@@ -358,7 +491,11 @@ fn bridge_run(
 /// Prints what the bridge told since last asked, in order; the stream it
 /// stopped for, if it did. A send opened again under PTP is printed just
 /// before the reopen is told of (reopened, or failed), where it came.
-fn say_events(bridge: &MacBridge, streams: &Streams, said: &mut HashSet<SendId>) -> Option<String> {
+fn say_events(
+    bridge: &HostBridge,
+    streams: &Streams,
+    said: &mut HashSet<SendId>,
+) -> Option<String> {
     for event in bridge.events() {
         let told = match event {
             Event::Told(told) => told,
@@ -389,7 +526,7 @@ fn say_events(bridge: &MacBridge, streams: &Streams, said: &mut HashSet<SendId>)
 }
 
 fn main_loop(
-    bridge: &MacBridge,
+    bridge: &HostBridge,
     mut browser: Option<&mut anyway_stream::browse::Browser>,
     streams: &mut Streams,
     args: &CardArgs,
@@ -446,7 +583,8 @@ fn main_loop(
         if !told_refused && state.realtime_refused {
             told_refused = true;
             eprintln!(
-                "Real-time scheduling was refused; the card may miss frames when the Mac is busy."
+                "Real-time scheduling was refused; the card may miss frames when {THIS_MACHINE} \
+                 is busy."
             );
         }
         let ptp = bridge.ptp_status().map(|status| crate::ptp_line(&status));
@@ -483,7 +621,7 @@ mod tests {
             )
         };
         // The bridge's own checks of a send, with nothing but the mapping
-        // (read before `MacBridge::own`, so the card is not touched).
+        // (read before the card is owned, so it is not touched).
         let refused = checked_mapping(Some(&mapping("port = 0")), &args).unwrap_err();
         assert_eq!(refused.to_string(), "send \"Program\" has port 0");
         let refused =
@@ -525,6 +663,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn a_link_offset_below_the_least_delay_is_said_to_be_raised() {
         let note = super::link_offset_raised(1.0).expect("1 ms is raised");
         assert!(note.contains("6 ms (288 frames)"), "{note}");
@@ -533,6 +672,109 @@ mod tests {
         assert_eq!(super::link_offset_raised(6.0), None);
         assert_eq!(super::link_offset_raised(10.0), None);
     }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_link_offset_below_the_windows_cards_least_delay_is_said_to_be_raised() {
+        let note = super::link_offset_raised(1.0).expect("1 ms is raised");
+        assert!(note.contains("8 ms (384 frames)"), "{note}");
+        assert!(super::link_offset_raised(7.9).is_some());
+        assert_eq!(super::link_offset_raised(8.0), None);
+        // The command's default, 10 ms, is not raised.
+        assert_eq!(super::link_offset_raised(10.0), None);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_process_is_named_from_tasklists_line() {
+        use super::system::tasklist_name;
+        assert_eq!(
+            tasklist_name("\r\n\"anyway-route.exe\",\"4242\",\"Services\",\"0\",\"9,876 K\"\r\n")
+                .as_deref(),
+            Some("anyway-route")
+        );
+        assert_eq!(
+            tasklist_name("\"CIELO.EXE\",\"7\",\"Console\",\"1\",\"1 K\"").as_deref(),
+            Some("CIELO")
+        );
+        assert_eq!(
+            tasklist_name("\"Registry\",\"120\",\"Services\",\"0\",\"1 K\"").as_deref(),
+            Some("Registry")
+        );
+        assert_eq!(
+            tasklist_name("INFO: No tasks are running which match the specified criteria.\r\n"),
+            None
+        );
+        assert_eq!(tasklist_name(""), None);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn the_cards_run_is_told_in_one_line() {
+        let line = super::system::stats_line(&anyway_card_bridge::WinCardStats {
+            clock_jumps: 0,
+            offset_first_ns: -20_012_300,
+            offset_last_ns: -20_012_250,
+            offset_least_ns: -20_012_400,
+            offset_most_ns: -20_012_200,
+            least_output_margin: Some(312),
+        });
+        assert_eq!(
+            line,
+            "Card clock: local - counter -20012300 ns at the start, -20012250 ns at the end \
+             (-20012400 to -20012200 ns), 0 jumps; output read at least 312 frames behind the \
+             driver's writes."
+        );
+        let none = super::system::stats_line(&anyway_card_bridge::WinCardStats::default());
+        assert!(none.contains("no output read was filled"), "{none}");
+    }
+
+    #[test]
+    fn names_given_are_told_apart_from_names_made() {
+        let args = CardArgs {
+            file: None,
+            receives: Vec::new(),
+            sends: vec!["Out@1-2".into()],
+            inputs: None,
+            outputs: None,
+            free_run: false,
+            stream_clock: false,
+            hold_delay: false,
+            link_offset_ms: None,
+            seconds: None,
+            card_headroom: false,
+            rate_mismatch: None,
+        };
+        let made = checked_mapping(None, &args).unwrap();
+        assert!(!names_given(&made));
+        let named = checked_mapping(
+            Some("[[send]]\nname = \"Out\"\nchannels = \"1-2\"\nnames = [\"L\", \"R\"]\n"),
+            &CardArgs {
+                sends: Vec::new(),
+                ..args
+            },
+        )
+        .unwrap();
+        assert!(names_given(&named));
+    }
+    #[test]
+    fn the_post_run_line_gives_the_passes_behind_and_the_longest_gap() {
+        let mut state = anyway_card_bridge::BridgeState::default();
+        assert_eq!(
+            engine_line(&state),
+            "Card thread: fell behind the card's inputs 0 times (most 0 frames); longest gap \
+             between passes n/a."
+        );
+        state.input_behind = 6;
+        state.input_deficit_most = 553;
+        state.pass_gap_most_ns = Some(15_500_000);
+        assert_eq!(
+            engine_line(&state),
+            "Card thread: fell behind the card's inputs 6 times (most 553 frames); longest gap \
+             between passes 15.50 ms."
+        );
+    }
+
     #[test]
     fn a_reopened_send_is_counted_from_zero_on_the_status_line() {
         // The status line's count for the second after.
@@ -606,15 +848,25 @@ mod tests {
             "the card did not grow to 16 in, 18 out within 5 s"
         );
         assert!(bridge_words(BridgeError::NoMaster).starts_with("no PTP master on this network;"));
-        // Not installed: the words name the repository and both commands.
         let words = bridge_words(BridgeError::NotInstalled);
-        assert!(words.starts_with("The Anyway Card is not installed."));
-        for needed in [
-            "cargo install",
-            "macos-driver/build.sh",
-            "sudo macos-driver/install.sh",
-        ] {
-            assert!(words.contains(needed), "{words}");
+        #[cfg(windows)]
+        {
+            assert!(words.starts_with("The Anyway Card for Windows is not installed"));
+            for needed in ["cargo install", "windows-driver/README.md"] {
+                assert!(words.contains(needed), "{words}");
+            }
+        }
+        // Not installed: the words name the repository and both commands.
+        #[cfg(target_os = "macos")]
+        {
+            assert!(words.starts_with("The Anyway Card is not installed."));
+            for needed in [
+                "cargo install",
+                "macos-driver/build.sh",
+                "sudo macos-driver/install.sh",
+            ] {
+                assert!(words.contains(needed), "{words}");
+            }
         }
     }
 

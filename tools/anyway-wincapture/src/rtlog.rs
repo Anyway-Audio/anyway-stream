@@ -19,8 +19,9 @@
 //! to stdout or, with `--log FILE`, to that file, opened with ordinary
 //! cached writes.
 //!
-//! This file is shared by `anyway-wincapture` and `anyway-card-win`
-//! (`#[path]`); both declare it as `mod rtlog`.
+//! `anyway-wincapture` and `anyway-card-win` each hold a copy of this
+//! file (`src/rtlog.rs`) and declare it as `mod rtlog`; the copies are
+//! kept byte-identical by `scripts/check-env-alias-copies.sh`.
 
 use std::cell::UnsafeCell;
 use std::fmt;

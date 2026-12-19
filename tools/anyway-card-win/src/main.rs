@@ -25,7 +25,6 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 #[macro_use]
-#[path = "../../anyway-wincapture/src/rtlog.rs"]
 mod rtlog;
 mod abi;
 mod plan;
