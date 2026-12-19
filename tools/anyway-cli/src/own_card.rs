@@ -406,15 +406,25 @@ pub fn run(
 }
 
 /// What the card's thread did in the run: the passes that found the card
-/// had read past the inputs written, and the longest gap between passes.
+/// had read past the inputs written, the longest gap between passes, and
+/// (when there were any) the reads that waited for the card's output
+/// writes and the sends put off for them.
 fn engine_line(state: &anyway_card_bridge::BridgeState) -> String {
     let gap = match state.pass_gap_most_ns {
         Some(ns) => format!("{:.2} ms", ns as f64 / 1e6),
         None => "n/a".into(),
     };
+    let waited = match (state.output_short, state.sends_put_off) {
+        (0, 0) => String::new(),
+        (reads, sends) => format!(
+            " Waited for the card's output writes in {reads} passes (most {} frames); sends \
+             put off {sends} times.",
+            state.output_short_most
+        ),
+    };
     format!(
         "Card thread: fell behind the card's inputs {} times (most {} frames); longest gap \
-         between passes {gap}.",
+         between passes {gap}.{waited}",
         state.input_behind, state.input_deficit_most
     )
 }
@@ -772,6 +782,15 @@ mod tests {
             engine_line(&state),
             "Card thread: fell behind the card's inputs 6 times (most 553 frames); longest gap \
              between passes 15.50 ms."
+        );
+        state.output_short = 3;
+        state.output_short_most = 210;
+        state.sends_put_off = 7;
+        assert_eq!(
+            engine_line(&state),
+            "Card thread: fell behind the card's inputs 6 times (most 553 frames); longest gap \
+             between passes 15.50 ms. Waited for the card's output writes in 3 passes (most 210 \
+             frames); sends put off 7 times."
         );
     }
 

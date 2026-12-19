@@ -490,6 +490,17 @@ pub struct BridgeState {
     pub pass_gap_ns: Option<i64>,
     /// The same since the start.
     pub pass_gap_most_ns: Option<i64>,
+    /// Passes whose read of the card's outputs stopped at the last frame
+    /// the card had written, short of its output lag, waiting for the rest
+    /// (a card that can be late writing them:
+    /// [`CardIo::output_wait`](crate::line::CardIo::output_wait)), since
+    /// the start.
+    pub output_short: u64,
+    /// The most frames such a read stopped short, since the start.
+    pub output_short_most: u64,
+    /// Times a send's packet was put off a pass for those frames, since the
+    /// start: it left later, with the audio.
+    pub sends_put_off: u64,
     /// Each feed.
     pub feeds: Vec<(FeedId, FeedState)>,
     /// Each send.
@@ -545,6 +556,9 @@ impl Default for BridgeState {
             input_deficit_most: 0,
             pass_gap_ns: None,
             pass_gap_most_ns: None,
+            output_short: 0,
+            output_short_most: 0,
+            sends_put_off: 0,
             feeds: Vec::new(),
             sends: Vec::new(),
             waiting_for_card: false,
