@@ -2443,10 +2443,6 @@ mod tests {
             .contains("a=ts-refclk:ptp=IEEE1588-2008:traceable\r\n"));
     }
 
-    /// The `a=fmtp` line of ST 2110-30 clause 6.2.2 and ST 2110-10 clause
-    /// 8.7: written after `a=rtpmap` for the stream's payload type, read
-    /// back as written, and absent (the text of `write_sdp`, byte for
-    /// byte) when there is nothing to say.
     #[test]
     fn traceable_time_is_written_after_the_named_grandmaster_on_every_leg() {
         let stream = Sdp::parse(DANTE).unwrap().streams().remove(0);
@@ -2491,6 +2487,10 @@ mod tests {
         assert_eq!(read, legs);
     }
 
+    /// The `a=fmtp` line of ST 2110-30 clause 6.2.2 and ST 2110-10 clause
+    /// 8.7: written after `a=rtpmap` for the stream's payload type, read
+    /// back as written, and absent (the text of `write_sdp`, byte for
+    /// byte) when there is nothing to say.
     #[test]
     fn format_parameters_are_written_for_the_payload_type_and_read_back() {
         use crate::fmtp::{ChannelOrder, TimestampMode};

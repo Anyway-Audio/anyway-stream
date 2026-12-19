@@ -1022,8 +1022,9 @@ fn a_live_sender_says_traceable_time_while_its_grandmaster_does_on_both_legs() {
         return;
     }
     let base = 42010;
-    // Traceable for its first 12 s.
-    let server = Server::spawn_traceable(SERVER, base, 60, 127, 12);
+    // Traceable for its first 30 s, longer than the waits before the
+    // first check (15 s serving, 10 s lock, 5 s) on a slow runner.
+    let server = Server::spawn_traceable(SERVER, base, 90, 127, 30);
     server.wait_serving(15);
     let mut config = PtpConfig::follow(PtpProfile::St2059_2.default_domain());
     config.profile = PtpProfile::St2059_2;
@@ -1090,15 +1091,15 @@ fn a_live_sender_says_traceable_time_while_its_grandmaster_does_on_both_legs() {
     );
     assert_eq!(named_only.description().matches(&named).count(), 2);
 
-    // The master stops saying so (12 s after it started): a new version,
+    // The master stops saying so (30 s after it started): a new version,
     // naming it only, on both legs.
-    let changed = send_until(&mut session, &mut named_only, 20, &|d| {
+    let changed = send_until(&mut session, &mut named_only, 40, &|d| {
         !d.contains(traceable)
     });
     let description = session.description().to_string();
     assert!(
         !description.contains(traceable),
-        "no longer traceable within 20 s:\n{description}"
+        "no longer traceable within 40 s:\n{description}"
     );
     assert_eq!(description.matches(&named).count(), 2, "{description}");
     assert!(version(&description) > traceable_version);
