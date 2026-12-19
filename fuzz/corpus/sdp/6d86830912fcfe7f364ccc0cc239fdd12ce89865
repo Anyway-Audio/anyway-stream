@@ -1,0 +1,3 @@
+v=0
+o=- 5 7 IN IP4 83/15
+a=source-filter: iclSA IN IP4 6 N ;IP5 1

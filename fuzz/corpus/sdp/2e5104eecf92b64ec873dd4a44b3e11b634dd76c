@@ -1,0 +1,14 @@
+v=0
+o=- 77 5 IN IP4 192.0.2.50
+s=Pt=0 0
+a=group:directUP primary( sec1/3
+a=6
+a=ptime:11000
+a=9map
+a=ptime:
+a=s0.5i
+a=9time:1
+a=ptime:
+a=si0.5
+a=9time:11000
+a=9.69.2.1 19

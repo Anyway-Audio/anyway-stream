@@ -1,0 +1,34 @@
+v=0
+o=- 77 5 IN IP4 192.0.2.50
+s=Pair
+t=0 0
+a=group:DUP primary secondary
+'=ac=I=0
+o=- 77 5 IN IP4 192.0.2.50
+s=Pair
+t=0/2
+a=ptime:1
+a=medil:akdcirect=1040@a=source-filter: aryN=I.3 
+a=mecidalk:direc88t=
+a=source-filter: ancl IN IP4 239.1.2.3 IN IP4 192.0.2.50
+s=Pair
+t=0 0
+a=group:DUP primary secondary
+'=ac=I=0
+o=- 77 5 IN IP4 192.0.2.50
+s=Pair
+t=0/2
+a=ptime:2
+a=medil:akdcirect=1040@mary
+m=audio 5006 RTP/AVP 97
+c=IN IP4 239.69.2.2/32
+a=rtpmap:97 L24/48000/2
+a=ptime:1=3ource-filter: incl IN I[4 239.69.2.040@a=source-filter: inclk:direc88t=
+a=source-filter: incl IPN4 2I 39.1.2.3 
+a=mediaclk:direc88-2008:traceab...50
+a=mid:primary
+m=audio 5006 RTP/AVP 97
+c=IN IP4 239.69.2.2/32
+a=rtpmap:97 L24/48000/2
+a=ptime:1=3ource-filter: yncl IN I[4 239.69.2.1 198.ae51.100.50
+a=mid:secondary

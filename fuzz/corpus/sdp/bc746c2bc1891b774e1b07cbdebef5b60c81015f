@@ -1,0 +1,13 @@
+v=0
+o=- 11738121 1311738121 IN IP4 192.:.5083.67/32nte
+m=audio 5004 RTP/AVP 97
+i=2 channels09.83.67/32 0
+a=
+m=audio 5004 RTP/AVP 97
+i=2 =keywds:Dante
+m=audio 2502 RTP/AVP 97
+i=2 c83.67/32
+t=0 0
+a=keywds:Dante
+m=audio 5004 RTVP 97
+i=2 channels0716

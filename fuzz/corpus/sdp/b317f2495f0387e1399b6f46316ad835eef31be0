@@ -1,0 +1,4 @@
+v=0
+o=- 78 5 IN IP4 192
+a=group:DUP precond6!ry
+m=audio 5004 RTP/0 198.50

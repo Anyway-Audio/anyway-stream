@@ -115,11 +115,68 @@ time. Simulated in the library's tests.
   clock serves by quality (was: followed only); off, it follows only. The
   bridge's PTP service is now started with `PtpService::start_with`.
 
+### Added
+
+- `Output::paced` and `Input::paced` (`anyway-stream-audio`): whether the
+  device is found to have no clock of its own and is held to its rate (see
+  "Fixed" below).
+
+### Fixed
+
+- **A sound device with no clock is held to its rate** (`anyway-stream-audio`).
+  ALSA's `null` device, and any device like it, runs its callbacks as fast as
+  the machine does: measured on Linux, a `null` output took 341 000 frames a
+  second at a nominal 48 kHz. A stream played to it resynced every few blocks
+  (hundreds a second, with every packet received), and a capture from it
+  jumped on every block. `Output`, `Input` and `start_capture` now measure
+  each device's rate over half-second windows, from half a second after its
+  first callback. A window is fast past 1.5 times the rate plus 0.75 s of
+  frames (one buffer of slack), and three fast windows running mean the
+  device has no clock: from then on each of its callbacks waits until the
+  local clock reaches its block's time (at most 100 ms a wait), a device more
+  than a block and 20 ms behind is retimed from now with no burst (less is
+  caught up, so jitter on small blocks loses no time), and a paced capture
+  block is stamped with its first frame's time (cpal's stamp for `null` was
+  one block late, 10.7 to 11.4 ms measured). It is found in about two
+  seconds, and resyncs only then. A device that runs under three times its
+  rate is not found.
+  - A card is not paced: a card whose buffer is up to 0.75 s never has a fast
+    window, since a refill cannot exceed the buffer, and one with a longer
+    buffer would need a refill in each of three windows running. Tests cover
+    a card 200 ppm off for an hour, a 0.5 s buffer refilled by an xrun every
+    3 s (none of its windows fast), a 0.95 s refill every 1.5 s, a 1.2 s
+    buffer's refill (one fast window, not paced), and devices just under and
+    just over the threshold.
+  - Should a card be paced even so, it is let go once none of its callbacks
+    has needed to wait more than half its block for two seconds. Not
+    measured on any card.
+
 ### Removed
 
 - The `legacy/` pointer crates and their CI checks and scripts. The old
   `paradiso-*` crate names were retired and removed from crates.io, so
   nothing re-exports the new crates under them.
+
+### Fixed
+
+- `anyway-stream-proto`, `anyway-stream`: the `Debug` output of `SapPacket`
+  and of `rtsp::Response` redacts `a=crypto` inline keys, so a log line
+  cannot carry a stream's key. (CodeQL triage, #90.)
+- `anyway-bench` and the Mac plug-in: two raw-pointer reads tightened, and
+  the loopback mask check is skipped where loopback is down. (#90.)
+- Fuzz target `am824_reader`: its release (ii) check counted 576 frames
+  from any change of a signal's published state, so an unconfirmed ST 337
+  match (a flag, not evidence) made a correct release look early. It now
+  counts from the start of the data mute or a confirmed match. The reader
+  is unchanged; a unit test and the crash input (corpus
+  `fallback_after_unconfirmed_st337`) pin its behaviour. (#94.)
+
+### Changed
+
+- CI: the MSRV and semver jobs are renamed to the new crate names, and the
+  semver transition map is dropped. (#92.)
+
+## Anyway Stream 0.1.0-beta.3 and the crates released with it (2026-12-18)
 
 ### Renamed
 

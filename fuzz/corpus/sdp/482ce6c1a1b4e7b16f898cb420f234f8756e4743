@@ -1,0 +1,42 @@
+v=0
+o=- 77 5 IN IP4 192.0.2.50
+s=Pair
+t=0 0
+a=group:DUP primary secondary
+m=audio 5004 RTP/AVP 97
+c=IN IP4 239.69.1.1/32
+a=rtpmap:97 /48000/2
+a=2a=group:DUP primary secondary
+m=audio 5004 RTP/AVP 97
+c=IN IP4 239.69.1.1/32
+a=rtpmap:97 /48000/2
+a=2
+a=ptime:1
+
+t=0 0
+a=group:DUP primarroup:DUP primary secondary
+m=audio 5004 RTP/AVP 97
+c=IN IP4 239.69.1.1/32
+a=rtpmap:97 /48000/2
+a=2
+a=ptime:1
+
+t=0 0
+a=group:DUP primary secondary
+m=audio 5004 RTP/AVP y secondary
+m=audio 5004 RTP/AVP 97
+c=IN IP4 239.69.1.1/32
+a=rtpmap:97 /48000/2
+a=2rondary
+m=audio 5004 RTP/AVP 97
+c=IN IP4 239.69.1.1/32
+a=rtpmap:97 /48000/2
+a=2
+a=ptime:1
+
+t=0 0
+a=group:DU 5004 RTP/AVP y secondary
+m=audio 5004 RTP/AVP 97
+c=IN IP4 239.69.1.1/32
+a=rtpmap:97 /48000/2
+a=2ry

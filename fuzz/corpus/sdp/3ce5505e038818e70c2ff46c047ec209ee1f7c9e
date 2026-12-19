@@ -1,0 +1,25 @@
+v=0
+o=- 5 7 IN IPle out
+0= t0
+p'p=a=clock-dn
+m=audio 5004 RTP/AVP 97
+c=IN IP4 239.69.1.1/io 5046 RTP/AVP 97
+c=IN IP4 239.69.2.1/31
+a=rtpmap:97 LP4 239.69z2.1/31
+a=rt4/48000/2
+a=pitmea=r00 raw/9000omain
+m=audio 5004 RTP/AVP 97
+c=IN IP4 239.69.1.1/ioVP 97
+c=IN IP4 239.69.2.1/
+a=rtpmap:97 LP4 239.69z2.1/31
+a=rtpmap:97 M24/48000/ IPle out
+0p=a=clock-dn
+m=audio 5004 RTP/AVP 97
+c=IN IP4 239.69.1.1/io IP4 239.69.2.1/#1
+a=rtpmap:97 LP4 239.69z2.1/31
+a=rtp000omain
+m=audio 5004 RTP/AVP 97
+c=IN IP4 239.69.1.1/io 5006 RTP/4 239.69.2.1/31
+a=rtpmap:97 LP4 239.69z2.6/31
+a=rtpmap:97 M20/48000/00 2
+a=pitmea=r00 raw/90000

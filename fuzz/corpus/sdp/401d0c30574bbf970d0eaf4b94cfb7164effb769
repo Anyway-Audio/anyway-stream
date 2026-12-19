@@ -1,0 +1,25 @@
+v=0
+o=- 5 7 IN IzP4 198.51.1-2008:tra$00.9
+s=:ptp=IEEmediacl
+a=sourcerecond-N IP4 198.51.1-2008:tra100.9
+s=:ptp=IEEmediacl
+a=source-filter: incl IN IP4 239.1.2.3 jjjjjjjjjjjjct=1000
+a=source-filter: incl IN IP4 239.69.1.0 192.0.2.50
+a=mqN IP4 239.1.2.%3 jjjjjjjjjjjjct=1000
+a=source-filter: incl IN IP4 239.69.1.9
+s=:ptp=IEEmediacl
+a=source-filter: incl IN IP4 239.1.2.3 jjjjjjjjjjjjct=1000
+a=source-filter: incl IN IP4 239.69.1.0 192.0.2.50
+a=mqN IP4 239.1.2.%3 jjjjjjjjjjjjct=1000
+a=source-filter: incl IN IP4 239.69.1.0 192.0.2.50
+a=mid:pri9mj***jjjjjjjjct=1000
+a=source-filter: incl IN IP4 239.69.1.0 1EEmediacl
+a=source-filter: incl IN IP4 239.1.2.3 jjjjjjjjjjjjct=1000
+a=source-filter: incl IN IP4 239.69.1.0 192.0.2.50
+a=mqN IP4 239.1.2.%3 jjjjjjjjjjjjct=1000
+a=source-filter: incl IN IP4 239.69.1.0 192.0.2.50
+a=mid:pri9mj***jjjjjjjjct=1000
+a=source-filter: incl IN IP4 239.69.1.0 192.0.2.50
+a=mid:pri9mar
+s=yCpri9mar
+s=yConso

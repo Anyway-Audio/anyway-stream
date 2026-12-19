@@ -1,0 +1,12 @@
+v=0
+o=- 77 5 IN IP4 192.0.2./0
+s=Pair
+t=0 0
+a=group:DU0
+
+s=Pair
+a=group:DU0
+a+group:Da=r.2./0
+t=0 0
+a=group:DU0
+a=group:DU# oa 7239.69.L24/4ary

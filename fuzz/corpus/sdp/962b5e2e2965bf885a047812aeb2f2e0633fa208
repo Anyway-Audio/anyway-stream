@@ -1,0 +1,7 @@
+v=0
+o=- 76 9 IN IPry secondary
+m=audio 5004 RTP/AVP 00000
+c=IN IP4 239.69.1.1/32
+a=1.1/32
+a=rtpmap:0000000000000000000000000000000000000000000 L24/48000/8
+a=irwdsmgroupil

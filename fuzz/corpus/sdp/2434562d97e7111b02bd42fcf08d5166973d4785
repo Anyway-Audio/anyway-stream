@@ -1,0 +1,50 @@
+v=0
+o== 77 5 IN IP4 192.0.2.50
+s=Pai;
+t=0 0:second
+m=audio 5004 RЯ/AVP 97
+c=IN IP4 239.69.1.1/32
+a=rtpmap:97 L24/48000/2
+a=ptim
+a=gro9.69.2.1
+m=audio 5004 RЯ/AVP 97
+c=IN IP4 239.69.1.1/32
+a=rtpmap:97 L24/48000/2
+a=ptim
+a=gro9.69.2.1 198.51.100.50
+a=mid:seco0
+o== 77 5 IN IP4 192.0.2.50
+s=Pai;
+t=0 0:second
+m=audio 5004 RЯ/AVP 97
+c=IN IP4 239.69.1.1/32
+a=rtpmap:97 L24/48000/2
+a=ptim
+a=gro9.69.2.1
+m=audio 5004 RЯ/AVP 97
+c=IN IP4 239.69.1.1/32
+a=rtpmap:97 L24/48000/2
+a=ptim
+a=gro9.69.2.1 198.51.100.50
+a=mid:second
+m=audio 500 RЯ/AVP 97
+c=IN IP4 239.69.1.1/32
+a=rtpmap:97 L24/48000/2
+a=ptime:00.50
+a=mid:second
+m=audio 5004 RЯ/AVP 97
+c=IN IP4 239.69.1.1/32
+a=rtpmap:97 L24/48000/2
+a=ptime:1
+a=mediacnd
+m=audio 500 RЯ/AVP 97
+c=IN IP4 239.69.1.1/32
+a=rtpmap:97 L24/48000/2
+a=ptime:1
+a=mediacar51.100.50
+a=mid:second
+m=audio 5004 RЯ/AVP 97
+c=IN IP4 239.69.1.1/32
+a=rtpmap:97 L24/48000/2
+a=ptime:1
+a=mediacary

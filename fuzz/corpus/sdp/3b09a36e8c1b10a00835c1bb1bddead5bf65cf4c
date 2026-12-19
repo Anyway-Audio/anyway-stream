@@ -1,0 +1,13 @@
+v=0
+=o- 77 54.0.2.50
+s=Pair
+t=0 0
+a=group:DUP pp
+o=- 77 5 IN IP4 192.0.2.0
+s=Pair
+t=0 0
+a=group:DUP pptime=s=Pair
+t=0 0
+a=group:DUP pptim.0999
+6t=1000me:1
+a=dfilte

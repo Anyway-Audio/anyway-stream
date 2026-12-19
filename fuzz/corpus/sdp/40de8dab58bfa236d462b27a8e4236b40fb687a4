@@ -1,0 +1,10 @@
+v=0
+o=- 77 5 IN IP4 192.0.2.50
+s=Pai 4ry
+m=audio 2502 RTP/AVP 00000000000000097group
+c=IN IP4 239.69.1.1/32
+a=rtpmap:97 L24/48000/2
+a=ptime:v=0
+o=- 77 5 IN IP4 1r
+t=1
+a=ts-refclk:

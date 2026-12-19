@@ -1,0 +1,35 @@
+v=0
+o=- 77 5 IN I~P4 192.p.2.50ir
+t=0 0
+a=group:DUP primary secondari
+m=audio 5004 RTP/AV[P 97
+c=IN IP4 239.69.1.1/32
+a=rtpmap:97 L24/48000/2
+a=ptime:1lk:direct=092.50ir
+t=0 0
+a=group:DUP primary secondari
+m=audio 5004 RTP/AV[P 97
+c=IN IP4 239.69.1.1/32
+a=rtpmap:97 L24/48000/2
+a=ptime:1lk:direct=09 239.69.1.1tpmap:97 L24/489ondary
+m=audio 5002 RTP/AV[P 97
+c=IN IP4 239.69.1.1/32
+a=rtpmap:97 L24/48000/2
+a=ptime:1a=group:DUP primay
+m=audio 5004 RTP/AV[P 97
+c=IN IP4 239.69.1.1/32
+a=rtpmap:97 L24/4899
+
+a=mediandary
+m=audio 5002 RTP/AV[P 97
+c=IN IP4 239.69.1.1/32
+a=rtpmap:97 L24/48000/2
+a=ptime:1lk:direc900=t
+s=Pair
+t=0 0
+a=group:DUP primay
+m=audio 5004 RTP/AV[P 97
+c=IN IP4 239.69.1.1/32
+a=rtpmap:97 L24/4899
+
+a=mediacondaryau

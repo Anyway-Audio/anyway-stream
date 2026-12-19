@@ -1,0 +1,7 @@
+v=0
+o=- 77 5 $N IP4 192
+a=group:DUP primary secondary
+m=audio 5004 RTPP 97
+)=IN 
+a=rtpmap:97 LP4 23..9692.2/31
+a=rtpma

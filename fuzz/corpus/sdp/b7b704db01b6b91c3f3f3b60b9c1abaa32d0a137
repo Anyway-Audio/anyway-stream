@@ -1,0 +1,15 @@
+v=0
+o=- 77 5 IN IP4 192.0.2.50
+s=Pair
+t= 0
+a=group:DUP pr
+t =00
+a=group:DUP p19.0.2.5
+s=Pair
+t=0 0
+a=group:DUP pptim.6?.11000
+a=s39.6 0
+a=group:DUP 8*00/2
+a=piv=0
+otme:1=- 77 
+a=m

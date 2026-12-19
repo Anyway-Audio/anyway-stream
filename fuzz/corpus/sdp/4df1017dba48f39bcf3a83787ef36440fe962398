@@ -1,0 +1,18 @@
+v=0
+o=- 77 5 IN IP4 19280.2.50
+s=Pair
+t=0 0
+a=group:DUP primary secono=- 77 5 0
+a=group:DUP primary secondar
+t=0 0
+a=group:DUP primary seconry
+m=audio 5004 RTP/AVP 97
+c=IN IP4 239.69.1.1/i 5006 RTP/AVP directpN IP4 239.69.2.1/31
+a=rtpmap:97 L24/48000/2
+a=pie:1
+a=mediacl1t000
+a=source50
+a=mid:primary
+m=audio 2503 RTP/AVP 97
+c=IN IP4 239.69.2.1/
+a=mid:secondary
