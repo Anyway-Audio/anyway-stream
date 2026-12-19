@@ -25,7 +25,7 @@ work. `anyway interfaces` lists the choices, one `{name}  {address}  {link}`
 line each, the link being `wired`, `wifi` or `unknown`; give the
 address: `--interface 192.0.2.10`.
 
-**Then run `anyway doctor`** (after 0.1.0-beta.4: build from `main`). In
+**Then run `anyway doctor`** (0.1.0-beta.4 and later). In
 5 s it checks most of what this page covers: wired or Wi-Fi, link speed,
 Energy-Efficient Ethernet, multicast, an IGMP querier (with root, and
 `--long` to wait out a querier's 125 s), the PTP clocks on every domain

@@ -188,7 +188,7 @@ master` for more than a few seconds, drop `--no-serve` and try again.
 
 ## Five likely problems
 
-`anyway doctor --interface ADDRESS` (after 0.1.0-beta.4) checks for
+`anyway doctor --interface ADDRESS` (0.1.0-beta.4 and later) checks for
 most of these at once, and says what to do for each one it finds
 ([COMMAND.md](COMMAND.md#anyway-doctor)).
 

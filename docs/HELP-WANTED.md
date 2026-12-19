@@ -146,7 +146,7 @@ measured).
 With each report, paste the output of `anyway doctor --interface
 ADDRESS` run as yourself, and on Linux and macOS of `sudo anyway doctor
 --interface ADDRESS --long` too, which is the run that checks for an
-IGMP querier (versions after 0.1.0-beta.4). Under `sudo` the
+IGMP querier (0.1.0-beta.4 and later). Under `sudo` the
 `permissions` check is skipped, as root has every permission: the first
 run is the one that checks the `setcap` step. Between them they answer
 most of the questions below. It holds addresses and clock identities:

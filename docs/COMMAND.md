@@ -350,7 +350,7 @@ on the same Mac.
 
 ## `anyway doctor`
 
-New after 0.1.0-beta.4 (not in that release: build from `main`). Checks
+New in 0.1.0-beta.4. Checks
 this computer and the network it is on for the usual audio-over-IP
 problems, and prints one line per check: `OK`, `WARN`, `FAIL`, or `SKIP`
 (not checked or not judged, with why), each with the lines it saw and a
