@@ -1676,7 +1676,11 @@ What does not exist yet:
   frames on a physical network interface, with or without PTP. Each run
   comes with a stall of the card's thread longer than its input lead
   (5 ms): the status line shows it as "fell behind" and a "pass gap" over
-  5 ms. The cause of the stalls is still being found.
+  5 ms. The cause of the stalls is still being found. After such a stall
+  the card's thread starts writing again at most one packet (1 ms) past
+  the card's present frame, so a run is the stall's deficit plus at most
+  that packet. That is shown by the bridge's tests with a simulated card;
+  it has not yet been measured on a real one.
 
 ## Measured
 
