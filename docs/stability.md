@@ -24,8 +24,9 @@ release candidates, then 1.0. 1.0 requires ST 2110-30, ST 2022-7 and
 Windows support. ST 2022-7 is built: `anyway send` sends on two legs, and
 the library receives on two to four legs, tested on loopback only (README,
 "Sending on two networks (ST 2022-7)" and "Receiving on two networks (ST
-2022-7), library only"). ST 2110-30 does not yet meet every clause, and
-Windows support is still in flight.
+2022-7), library only"). ST 2110-30 is built, levels A to CX, against
+hardware at Level A only; [st2110-30.md](st2110-30.md) says what is met
+and what is not. Windows support is still in flight.
 
 | Stage | What it promises |
 |---|---|
