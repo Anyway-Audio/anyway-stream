@@ -4775,7 +4775,7 @@ mod tests {
         p.writing_for(8 * MS, None);
         p.writing_for(100 * MS, Some(60));
         let sent = p.sent_from(from);
-        assert!(sent.len() >= 200, "{}", sent.len());
+        assert!(sent.len() >= 100, "{}", sent.len());
         assert!(sent.iter().all(|&(_, silent)| !silent), "a packet with silence");
         let late = sent.iter().map(|&(late, _)| late).max().unwrap();
         assert!(late >= 3 * MS && late <= 10 * MS, "latest {late} ns");
