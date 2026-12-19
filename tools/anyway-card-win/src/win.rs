@@ -6,7 +6,8 @@
 use crate::abi::{self, AttachIn, CardInfo};
 use crate::plan::{copy_from, Rng, Schedule};
 use crate::rtlog::{self, Producer};
-use crate::{FuzzArgs, LoopArgs};
+use crate::lagstat::{LagStats, Sample};
+use crate::{FuzzArgs, LagArgs, LoopArgs};
 use anyway_card_layout::{
     offsets, ClockTarget, OpenError, Region, HOST_CLOCK_QPC, REGION_BYTES, RING_FRAMES, SAMPLE_RATE,
 };
@@ -851,6 +852,142 @@ fn run_attached(a: &mut Attachment, run: &Run<'_>, log: &mut Producer<Line>) -> 
         std::thread::sleep(Duration::from_millis(1));
         t_sleep = qpc() - sleep_start;
     }
+}
+
+/// `lag`: own the card and sample, as fast as this thread runs, how far
+/// the driver's output head trails the card's present frame (the frame on
+/// the card's published line at the sample's QPC), and how far apart the
+/// head's moves come. Nothing is written to the input ring and no target
+/// is published: the card runs on its own clock. A program must play to
+/// the render endpoint for the head to move.
+pub fn lag(args: &LagArgs) -> Result<i32, String> {
+    if args.real_time {
+        real_time();
+    }
+    let freq = qpc_frequency();
+    let mut tries = 0;
+    let mut a = loop {
+        match Attachment::attach(Card::open()?) {
+            Ok(a) => break a,
+            Err(AttachError::Refused(c)) if tries > 30 => {
+                return Err(format!("ATTACH refused: Win32 error {c}"))
+            }
+            Err(AttachError::Refused(_)) => {}
+            Err(AttachError::Other(e)) => return Err(e),
+        }
+        tries += 1;
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let region = a.region;
+    let ms = |ticks: u64| ticks as f64 * 1e3 / freq as f64;
+    // Bins: 8 frames; 0.25 ms.
+    let tick_bin = (freq / 4000).max(1);
+    let mut all = LagStats::new(8, tick_bin);
+    let mut part = LagStats::new(8, tick_bin);
+    let late_at_start = region.late_ticks();
+    let mut late_before = late_at_start;
+    let start = Instant::now();
+    let mut report = Instant::now();
+    outln!(
+        "lag                 pid {}, output lag {} (driver), sampling for {} s{}",
+        std::process::id(),
+        a.info.output_lag,
+        args.seconds,
+        if args.real_time { ", real time" } else { "" }
+    );
+    while start.elapsed().as_secs() < args.seconds {
+        if let Some(code) = a.ended() {
+            return Err(format!("the attachment ended (Win32 status {code})"));
+        }
+        let ct = match region.card_time_rt() {
+            Some(ct) if ct.ticks_per_frame > 0.0 => ct,
+            _ => continue,
+        };
+        // The head first, then the time: a head read before its sample's
+        // QPC can only make the trail seem longer by the read's own time.
+        let head = region.output_head();
+        let now = qpc();
+        let present = ct.frame_at(now);
+        if !(present.is_finite() && present >= 0.0) {
+            continue;
+        }
+        let s = Sample {
+            qpc: now,
+            present: present.floor() as u64,
+            head,
+        };
+        all.add(s);
+        part.add(s);
+        if report.elapsed() >= Duration::from_secs(10) {
+            report = Instant::now();
+            let late = region.late_ticks();
+            outln!(
+                "10 s                t={:.0} s trail most {} p99.9 {} frames, head gap most {:.2} ms, >2 ms {}, sample gap most {:.2} ms, late ticks +{}",
+                start.elapsed().as_secs_f64(),
+                part.trail.most(),
+                part.trail.quantile(0.999).unwrap_or(0),
+                ms(part.head_gap.most()),
+                part.head_gap.at_least(8 * tick_bin),
+                ms(part.sample_gap.most()),
+                late - late_before
+            );
+            late_before = late;
+            part.clear();
+        }
+        std::hint::spin_loop();
+    }
+    let late = region.late_ticks() - late_at_start;
+    let code = a.end();
+    outln!("detached            ATTACH ended with {code}");
+    outln!(
+        "samples             {} ({} with the head ahead of the present)",
+        all.trail.total(),
+        all.ahead
+    );
+    let q = |h: &crate::lagstat::Histogram, x: f64| h.quantile(x).unwrap_or(0);
+    outln!(
+        "trail frames        p50 {} p99 {} p99.9 {} p99.99 {} most {}; >=144 {}, >=240 {}, >=336 {}, >=480 {}",
+        q(&all.trail, 0.5),
+        q(&all.trail, 0.99),
+        q(&all.trail, 0.999),
+        q(&all.trail, 0.9999),
+        all.trail.most(),
+        all.trail.at_least(144),
+        all.trail.at_least(240),
+        all.trail.at_least(336),
+        all.trail.at_least(480)
+    );
+    outln!(
+        "head gap ms         moves {} p50 {:.2} p99 {:.2} p99.9 {:.2} most {:.2}; >=2 ms {}, >=3 ms {}, >=5 ms {}",
+        all.head_gap.total(),
+        ms(q(&all.head_gap, 0.5)),
+        ms(q(&all.head_gap, 0.99)),
+        ms(q(&all.head_gap, 0.999)),
+        ms(all.head_gap.most()),
+        all.head_gap.at_least(8 * tick_bin),
+        all.head_gap.at_least(12 * tick_bin),
+        all.head_gap.at_least(20 * tick_bin)
+    );
+    outln!(
+        "head step frames    p50 {} p99 {} most {}",
+        q(&all.step, 0.5),
+        q(&all.step, 0.99),
+        all.step.most()
+    );
+    outln!(
+        "sample gap ms       p99.99 {:.3} most {:.2}; >=1 ms {}",
+        ms(q(&all.sample_gap, 0.9999)),
+        ms(all.sample_gap.most()),
+        all.sample_gap.at_least(4 * tick_bin)
+    );
+    outln!("late ticks          {late} (driver: more than 2 ms after the one before)");
+    for (from, count) in all.head_gap.bins() {
+        outln!("head gap bin        {:.2} ms {count}", ms(from));
+    }
+    for (from, count) in all.trail.bins() {
+        outln!("trail bin           {from} {count}");
+    }
+    Ok(0)
 }
 
 /// Outcome counts, by case and Win32 status.

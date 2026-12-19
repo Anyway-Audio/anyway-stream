@@ -13,6 +13,8 @@
 //!   the card ends the attachment (device restart, channel change);
 //! - `steer`: `loop`, while publishing the clock target at the given ratios
 //!   in turn and logging each zero timestamp the card publishes;
+//! - `lag`: samples how far the driver's output writes trail the card's
+//!   present frame, and how far apart they come;
 //! - `fuzz`: a hostile owner: random bytes over the whole region, and
 //!   malformed, repeated and cancelled I/O controls on other handles.
 //!
@@ -27,6 +29,7 @@
 #[macro_use]
 mod rtlog;
 mod abi;
+mod lagstat;
 mod plan;
 #[cfg(windows)]
 mod win;
@@ -54,6 +57,20 @@ pub enum Mode {
     Steer(SteerArgs),
     /// Hostile owner: random region writes and malformed I/O controls.
     Fuzz(FuzzArgs),
+    /// Sample how far the driver's output writes trail the card's present.
+    Lag(LagArgs),
+}
+
+#[derive(clap::Args, Debug, Clone)]
+pub struct LagArgs {
+    /// Seconds to sample.
+    #[arg(long, default_value_t = 60)]
+    pub seconds: u64,
+    /// Sample from a thread in MMCSS "Pro Audio" at time-critical priority
+    /// (by default the sampler runs at normal priority, so it cannot hold
+    /// off the driver's copy thread).
+    #[arg(long)]
+    pub real_time: bool,
 }
 
 #[derive(clap::Args, Debug, Clone)]
@@ -124,6 +141,7 @@ fn run(args: &Args) -> i32 {
             Err(e) => Err(e),
         },
         Mode::Fuzz(a) => win::fuzz(a),
+        Mode::Lag(a) => win::lag(a),
     };
     match result {
         Ok(code) => code,
