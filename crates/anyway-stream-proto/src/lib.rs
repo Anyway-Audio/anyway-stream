@@ -38,10 +38,11 @@ pub mod sdp;
 pub use anyway_dns::text;
 
 /// `f32::round` and `f64::round` (halves away from zero) for `no_std`,
-/// where `core` has no float rounding before Rust 1.90. A float at or
+/// where `core` has no float rounding on Rust 1.88 (this crate's minimum). A float at or
 /// above 2^23 (2^52 for `f64`) is already whole, so it is returned as it
-/// is (as is NaN); below that the truncation to `i64` is exact. The result
-/// equals `round`'s (a test compares them).
+/// is (as is NaN and an infinity); below that the truncation to `i64` is
+/// exact. The result equals `round`'s except that a zero result is always
+/// `+0.0` (a test compares them; every caller casts or clamps the result).
 pub(crate) fn round_f32(x: f32) -> f32 {
     if x.abs() >= 8_388_608.0 || x.is_nan() {
         return x;
@@ -101,6 +102,11 @@ mod round_tests {
             vals.push((s >> 11) as f64 / (1u64 << 53) as f64 * 2_000_000.0 - 1_000_000.0);
             vals.push(((s >> 40) as i64 - (1 << 23)) as f64 / 2.0);
         }
+        for v in [f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(round_f64(v), v);
+            assert_eq!(round_f32(v as f32), v as f32);
+        }
+        assert!(round_f64(f64::NAN).is_nan() && round_f32(f32::NAN).is_nan());
         for v in vals {
             assert_eq!(round_f64(v), v.round(), "f64 {v}");
             assert_eq!(round_f32(v as f32), (v as f32).round(), "f32 {v}");
