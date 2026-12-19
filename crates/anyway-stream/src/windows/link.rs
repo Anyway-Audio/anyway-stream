@@ -120,6 +120,7 @@ pub(crate) fn hardware_address(address: Ipv4Addr) -> Option<[u8; 6]> {
     })
     .ok()
     .flatten()
+    .flatten()
 }
 
 /// Whether `adapter` has `address` among its IPv4 unicast addresses.
