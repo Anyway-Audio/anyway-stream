@@ -3056,6 +3056,13 @@ mod tests {
     }
 
     #[test]
+    fn the_loopback_has_no_hardware_address() {
+        // On every system the loopback interface has none (or all zero),
+        // which a clock identity must never be made from.
+        assert_eq!(hardware_address(Ipv4Addr::LOCALHOST), None);
+    }
+
+    #[test]
     fn a_hardware_address_is_six_bytes_that_are_not_nothing() {
         assert_eq!(
             usable_hardware_address(&[0x00, 0x1b, 0x21, 1, 2, 3]),
