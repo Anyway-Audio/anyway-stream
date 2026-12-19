@@ -577,10 +577,17 @@ pub enum LinkKind {
 ///
 /// On Windows, the adapter is found by its IPv4 address
 /// (`GetAdaptersAddresses`) and classified by `windows_adapter_kind` in
-/// the source: `Wired` for a hardware Ethernet adapter (IfType 6, physical
-/// medium 802.3 where the system gives it), `Wireless` for IfType 71 or an
-/// 802.11 medium, and `Unknown` for virtual adapters (Hyper-V `vEthernet`,
-/// VPN and tunnel types and names), Bluetooth and mobile broadband.
+/// the source: `Wired` only for an Ethernet adapter (IfType 6) that
+/// `GetIfEntry2` flags as a hardware interface, with physical medium 802.3
+/// or unspecified; `Wireless` for IfType 71 or an 802.11 medium; and
+/// `Unknown` for virtual adapters (Hyper-V `vEthernet`, VPN and tunnel
+/// types and names), Bluetooth, mobile broadband, phone tethers (RNDIS,
+/// Apple Mobile Device Ethernet), Thunderbolt host-to-host networking, and
+/// any adapter whose interface row cannot be read. Limits: the name
+/// markers are English driver and adapter names; an Android phone
+/// tethering over USB NCM probably reads `Wired`, not tried. Run on one
+/// Windows desktop: its two Ethernet cards `Wired`, its Hyper-V
+/// `vEthernet` `Unknown`. NOT YET SEEN: a VPN, a Wi-Fi card, a tether.
 ///
 /// Elsewhere `Unknown` for any interface that holds the address.
 pub fn link_kind(address: Ipv4Addr) -> LinkKind {
@@ -664,7 +671,7 @@ const MEDIUM_802_3: i32 = 14;
 /// Hyper-V and other virtual switches and machines, VPNs and tunnels,
 /// Bluetooth and mobile broadband, miniports and loopback.
 #[cfg_attr(not(windows), allow(dead_code))]
-const VIRTUAL_ADAPTER_MARKERS: [&str; 17] = [
+const VIRTUAL_ADAPTER_MARKERS: [&str; 21] = [
     "vethernet",
     "hyper-v",
     "virtual",
@@ -682,13 +689,19 @@ const VIRTUAL_ADAPTER_MARKERS: [&str; 17] = [
     "miniport",
     "bluetooth",
     "loopback",
+    // Phone tethers and Thunderbolt host-to-host links, as on Linux and
+    // macOS: not a LAN port.
+    "remote ndis",
+    "rndis",
+    "apple mobile device",
+    "thunderbolt(tm) networking",
 ];
 
 /// The kind of link of a Windows adapter. `Wireless` for IfType 71 or an
-/// 802.11 physical medium. `Wired` for IfType 6 (Ethernet) that is a
-/// hardware interface and, where the system gives the physical medium, is
-/// 802.3; an Ethernet-type adapter whose medium is unspecified is wired
-/// only if flagged as hardware. Everything else, and any adapter whose
+/// 802.11 physical medium. `Wired` only for IfType 6 (Ethernet) flagged as
+/// a hardware interface, with physical medium 802.3 or unspecified: an
+/// adapter whose row was not read (`hardware` is `None`) is never wired,
+/// whatever its medium. Everything else, and any adapter whose
 /// name or description marks it virtual, a VPN or a tunnel (Hyper-V
 /// `vEthernet`, TAP, WireGuard, tunnel IfType 131 and so on), is
 /// `Unknown`, as are Bluetooth (medium 10) and mobile broadband (8).
@@ -716,8 +729,9 @@ pub(crate) fn windows_adapter_kind(facts: &AdapterFacts<'_>) -> LinkKind {
         return LinkKind::Unknown;
     }
     match facts.medium {
-        Some(MEDIUM_802_3) => LinkKind::Wired,
-        None | Some(MEDIUM_UNSPECIFIED) if facts.hardware == Some(true) => LinkKind::Wired,
+        Some(MEDIUM_802_3 | MEDIUM_UNSPECIFIED) | None if facts.hardware == Some(true) => {
+            LinkKind::Wired
+        }
         _ => LinkKind::Unknown,
     }
 }
@@ -2415,8 +2429,12 @@ mod tests {
         ] {
             let real = facts(6, Some(14), Some(true), name, description);
             assert_eq!(windows_adapter_kind(&real), LinkKind::Wired, "{name}");
-            let no_flag = facts(6, Some(14), None, name, description);
-            assert_eq!(windows_adapter_kind(&no_flag), LinkKind::Wired, "{name}");
+            let unspecified = facts(6, Some(0), Some(true), name, description);
+            assert_eq!(
+                windows_adapter_kind(&unspecified),
+                LinkKind::Wired,
+                "{name}"
+            );
             let no_medium = facts(6, None, Some(true), name, description);
             assert_eq!(windows_adapter_kind(&no_medium), LinkKind::Wired, "{name}");
         }
@@ -2483,6 +2501,43 @@ mod tests {
             ),
             facts(23, None, Some(true), "VPN", "WAN Miniport (PPP)"),
             facts(6, Some(14), Some(true), "Tailscale", "Tailscale Tunnel"),
+            // An 802.3 medium without the hardware flag read is not wired.
+            facts(6, Some(14), None, "Ethernet 3", "Intel I225-LM"),
+            facts(
+                6,
+                Some(14),
+                Some(true),
+                "Ethernet 8",
+                "Remote NDIS based Internet Sharing Device",
+            ),
+            facts(
+                6,
+                Some(14),
+                Some(true),
+                "Ethernet 9",
+                "Apple Mobile Device Ethernet",
+            ),
+            facts(
+                6,
+                Some(0),
+                Some(true),
+                "Ethernet 10",
+                "Thunderbolt(TM) Networking",
+            ),
+            facts(
+                6,
+                Some(14),
+                Some(true),
+                "OpenVPN",
+                "OpenVPN Data Channel Offload",
+            ),
+            facts(
+                6,
+                Some(14),
+                Some(true),
+                "Ethernet 11",
+                "Fortinet SSL VPN Virtual Ethernet Adapter",
+            ),
         ];
         for adapter in unknown {
             assert_eq!(
