@@ -18,10 +18,17 @@
 //! its slot.
 //!
 //! Limits: the lock files live in the system's temporary directory, so
-//! two users on a Windows or macOS machine (each has their own) do not
-//! see each other's; on Linux they do. A slot that cannot be checked
-//! (the directory is not writable) is not taken: the clock falls back to
-//! an identity unique to its run, and says so.
+//! programs with different temporary directories (two users on Windows
+//! or macOS, a service with a private `/tmp`, a container) do not see
+//! each other and may share an identity: give `--clock-id` there. On
+//! Linux with `fs.protected_regular` set (Fedora, systemd), a file made
+//! by another user cannot be opened, so that slot reads as held: safe,
+//! but the second user's identity is then not the same each run. A lock
+//! file removed while its program runs (a cleaner of `/tmp`, after days
+//! of age) frees its slot for the next program, which would then share
+//! the identity: not guarded against. A slot that cannot be checked is
+//! skipped; when none can be, the clock falls back to an
+//! identity unique to its run, and says so.
 
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -42,8 +49,8 @@ pub(crate) struct Claim {
 
 /// The identity of slot `slot` on the card with hardware address `mac`.
 /// Slot 0 is the card's own ([`ClockIdentity::from_mac`], FF-FE in the
-/// middle). Every other has FF-(FE - slot) there, a filler no device
-/// makes, so it cannot be mistaken for another card's.
+/// middle). Every other has FF-(FE - slot) there, a filler
+/// unlikely to collide with another card's.
 pub(crate) fn identity_in_slot(mac: [u8; 6], slot: u8) -> ClockIdentity {
     let mut id = ClockIdentity::from_mac(mac).0;
     id[4] = 0xfe - slot;
@@ -61,8 +68,10 @@ pub(crate) fn claim_in(dir: &Path, mac: [u8; 6]) -> Option<(ClockIdentity, Claim
         );
         match try_lock(&dir.join(name)) {
             Ok(Some(file)) => return Some((identity_in_slot(mac, slot), Claim { _file: file })),
-            Ok(None) => continue,
-            Err(_) => return None,
+            // Held, or a slot that cannot be used (a link or a directory
+            // left in its place, a full disk): the next one, so that one
+            // odd file does not take every lasting identity away.
+            Ok(None) | Err(_) => continue,
         }
     }
     None
@@ -110,23 +119,30 @@ fn try_lock(path: &Path) -> io::Result<Option<File>> {
 
     /// ERROR_SHARING_VIOLATION: another handle holds the file open.
     const SHARING_VIOLATION: i32 = 32;
-    match OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        // No sharing: while this handle is open, no other can be.
-        .share_mode(0)
-        .open(path)
-    {
-        Ok(file) => Ok(Some(file)),
-        Err(error)
-            if error.raw_os_error() == Some(SHARING_VIOLATION)
-                || error.kind() == io::ErrorKind::PermissionDenied =>
+    // A scanner or indexer may hold the file open for a moment: look a
+    // few times before taking the slot to be held by another clock.
+    for attempt in 0..5 {
+        match OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            // No sharing: while this handle is open, no other can be.
+            .share_mode(0)
+            .open(path)
         {
-            Ok(None)
+            Ok(file) => return Ok(Some(file)),
+            Err(error)
+                if error.raw_os_error() == Some(SHARING_VIOLATION)
+                    || error.kind() == io::ErrorKind::PermissionDenied =>
+            {
+                if attempt < 4 {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            }
+            Err(error) => return Err(error),
         }
-        Err(error) => Err(error),
     }
+    Ok(None)
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -195,6 +211,19 @@ mod tests {
         let held: Vec<_> = (0..SLOTS).map(|_| claim_in(&dir, MAC).unwrap()).collect();
         assert!(claim_in(&dir, MAC).is_none());
         drop(held);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_slot_with_a_directory_in_its_place_is_skipped() {
+        let dir = scratch("odd");
+        let name = format!(
+            "anyway-ptp-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}-0.lock",
+            MAC[0], MAC[1], MAC[2], MAC[3], MAC[4], MAC[5]
+        );
+        std::fs::create_dir(dir.join(name)).unwrap();
+        let (id, _claim) = claim_in(&dir, MAC).unwrap();
+        assert_eq!(id, identity_in_slot(MAC, 1));
         std::fs::remove_dir_all(dir).ok();
     }
 
