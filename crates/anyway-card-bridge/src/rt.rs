@@ -4755,7 +4755,7 @@ mod tests {
                     let due = self
                         .model
                         .local_ns(MEDIA.ptp_ns(frame + FRAMES_PER_PACKET as i64));
-                    (left - due, samples.iter().any(|&x| x == 0.0))
+                    (left - due, samples.contains(&0.0))
                 })
                 .collect()
         }
@@ -4779,7 +4779,7 @@ mod tests {
         assert!(sent.len() >= 100, "{}", sent.len());
         assert!(sent.iter().all(|&(_, silent)| !silent), "a packet with silence");
         let late = sent.iter().map(|&(late, _)| late).max().unwrap();
-        assert!(late >= MS && late <= 8 * MS, "latest {late} ns");
+        assert!((MS..=8 * MS).contains(&late), "latest {late} ns");
         // On time again once the card has caught up.
         assert!(sent[sent.len() - 50..].iter().all(|&(late, _)| late < PACKET_NS));
         // Stamped the lag and the margin back, throughout.
