@@ -1,0 +1,5 @@
+v=0
+o=- 78 5 INI P4s=Pa=0 0
+a=group:DUP secdyn=mid
+m=audio 5006 RTP/AVP 97
+a=rtpmap:97 L24/48000/29

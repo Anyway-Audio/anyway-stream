@@ -676,6 +676,140 @@ fn data_ending_under_a_bad_crcc_is_released_576_frames_after_the_last_non_audio_
     );
 }
 
+/// The `am824_reader` fuzz crash 77c225ee (PR #94): an unconfirmed 16-bit
+/// ST 337 match changes the published state (its flag) but is not
+/// evidence, so it does not restart release (ii). Data whose byte 0 is
+/// heard once and then lost to gaps is released 576 frames heard after
+/// that byte 0, though the flag came later; here the release, its
+/// fallback and a new "not PCM" byte 0 fall in one packet, which stays
+/// silent and leaves the published state as it was.
+#[test]
+fn an_unconfirmed_st337_match_does_not_restart_release_ii() {
+    let mut g = Gen::conforming(2);
+    g.status = vec![data_status(); 2];
+    // A 16-bit preamble in subframe 2, not after quiet words: unconfirmed.
+    g.subframe_burst(300, 1, 0xf8_7200, 0x4e_1f00, 0);
+    let mut rig = Rig::new(2);
+    let mut out = Vec::new();
+    // Block 0 to frame 144: byte 0 says "not PCM" at frame 7 (heard 7).
+    out.extend(rig.play(&g, 0, 144, 48, |_| false).into_iter().flatten());
+    let muted = rig.pair(0);
+    assert_eq!(muted.reason, PairReason::NonAudioUnverified);
+    assert!(!muted.unconfirmed_st337);
+    // Then only frames 48 to 144 of blocks 1 to 4, and 48 to 96 of block
+    // 5: no block start is heard, so no byte 0 either. 576 frames heard.
+    for n in 1..=5 {
+        let end = if n == 5 { 96 } else { 144 };
+        let frames = rig.play(&g, n * B + 48, n * B + end, 48, |_| false);
+        out.extend(frames.into_iter().flatten());
+        if n == 1 {
+            // The match at frame 300 sets the flag: a new published state.
+            assert_eq!(rig.counts().st337_unconfirmed, 1);
+            assert_eq!(rig.counts().st337_bursts, 0);
+        }
+    }
+    let flagged = rig.pair(0);
+    assert_eq!(flagged.reason, PairReason::NonAudioUnverified);
+    assert!(flagged.unconfirmed_st337);
+    assert_ne!(flagged, muted);
+    assert_eq!(rig.counts().fallbacks, 0);
+    // Frames 1122 to 1170: heard 583 at frame 1129 releases (ii) and falls
+    // back (377 frames heard after the match's Pc at heard 206, 343 after
+    // the packet that published the flag); block 6 starts at 1152 and its
+    // byte 0 mutes again at 1159.
+    let last = rig.packet(&g, 6 * B - 30, 48);
+    assert_eq!(rig.counts().fallbacks, 1);
+    assert_eq!(rig.pair(0), flagged);
+    // Fails closed: not one sample of the stream was heard.
+    out.extend(last.chunks(2).map(<[f32]>::to_vec));
+    assert!(out.iter().flatten().all(|s| s.to_bits() == 0));
+}
+
+/// Byte 0 says "not PCM" in blocks 0 and 1 (complete at frames 7 and
+/// 199); from frame 384, PCM whose CRCC fails, so no block is good and
+/// release (i) cannot come. Returns each frame heard, to `to`.
+fn stale_data_then_bad_pcm(rig: &mut Rig, g: &mut Gen, to: i64) -> Vec<Option<Vec<f32>>> {
+    g.status = vec![bad_crc(data_status()); 2];
+    let mut frames = rig.play(g, 0, 2 * B, 8, |_| false);
+    assert_eq!(rig.pair(0).reason, PairReason::NonAudioUnverified);
+    g.status = vec![bad_crc(pcm_status()); 2];
+    frames.extend(rig.play(g, 2 * B, to, 8, |_| false));
+    frames
+}
+
+/// Release (ii) counts its 576 frames from the last frame a hold stood, not
+/// only from the last "not PCM" byte 0: under stale byte-0 evidence, a
+/// validity hold that ends long after frame 199 + 576 keeps the signal
+/// muted until 576 frames after its last frame, and it plays (a fallback)
+/// then.
+#[test]
+fn release_ii_waits_576_frames_after_a_validity_hold_ends() {
+    // V = 1 on frames 384 to 1343: the hold stands from frame 575 (192 in
+    // a run) to 1534; frame 1535 ends the run of 192 V = 0 that clears it.
+    let mut g = Gen::conforming(2);
+    g.v = |f, _| (2 * B..7 * B).contains(&f);
+    let mut rig = Rig::new(2);
+    let mut frames = stale_data_then_bad_pcm(&mut rig, &mut g, 1_400);
+    assert_eq!(rig.pair(0).reason, PairReason::NonAudioValidity);
+    frames.extend(rig.play(&g, 1_400, 2_400, 8, |_| false));
+    let due = 1_534 + FALLBACK_FRAMES as usize;
+    let first = audible_from(&frames, &g, 0, 0).unwrap();
+    // Released at frame `due`, heard from the next packet.
+    assert!((due + 1..=due + 8).contains(&first), "{first}, due {due}");
+    assert_eq!(
+        rig.pair(0).reason,
+        PairReason::Fallback(FallbackReason::CrcFailing)
+    );
+    assert_eq!(rig.counts().fallbacks, 1);
+}
+
+/// The same for an ST 337 hold: 576 frames after its last frame.
+#[test]
+fn release_ii_waits_576_frames_after_an_st337_hold_ends() {
+    // A 24-bit burst whose Pc is frame 1002: the hold stands to frame
+    // 1002 + 4095.
+    let mut g = Gen::conforming(2);
+    g.subframe_burst(1_000, 0, 0x96_f872, 0xa5_4e1f, 2);
+    let mut rig = Rig::new(2);
+    let frames = stale_data_then_bad_pcm(&mut rig, &mut g, 6_400);
+    assert_eq!(rig.counts().st337_bursts, 1);
+    let due = 1_002 + ST337_HOLD_FRAMES as usize - 1 + FALLBACK_FRAMES as usize;
+    let first = audible_from(&frames, &g, 0, 0).unwrap();
+    assert!((due + 1..=due + 8).contains(&first), "{first}, due {due}");
+    assert_eq!(
+        rig.pair(0).reason,
+        PairReason::Fallback(FallbackReason::CrcFailing)
+    );
+    assert_eq!(rig.counts().fallbacks, 1);
+}
+
+/// A signal muted only by an ST 337 hold, with no block start (so no
+/// channel status): the hold ends, the reason stays "ST 337", and 576
+/// frames later release (ii) and the fallback come in one packet, with a
+/// burst later in it muting again. The packet stays silent and the
+/// published state is unchanged (the shape of the fuzz target's seed
+/// `burst_after_release_in_fallback_packet`).
+#[test]
+fn a_burst_after_release_ii_in_the_fallback_packet() {
+    let mut g = Gen::conforming(2);
+    g.b_on = vec![false; 2];
+    // Pc at frame 2: held to 2 + 4095 = 4097, released at 4673.
+    g.subframe_burst(0, 0, 0x96_f872, 0xa5_4e1f, 2);
+    // Pc at frame 4682, in the packet of frames 4672 to 4735.
+    g.subframe_burst(4_680, 0, 0x96_f872, 0xa5_4e1f, 2);
+    let mut rig = Rig::new(2);
+    let mut frames = rig.play(&g, 0, 4_672, 64, |_| false);
+    let held = rig.pair(0);
+    assert_eq!(held.reason, PairReason::St337);
+    assert_eq!(rig.counts().fallbacks, 0);
+    assert_eq!(rig.counts().st337_bursts, 1);
+    frames.extend(rig.play(&g, 4_672, 4_736, 64, |_| false));
+    assert_eq!(rig.counts().fallbacks, 1);
+    assert_eq!(rig.counts().st337_bursts, 2);
+    assert_eq!(rig.pair(0), held);
+    assert!(frames.iter().flatten().flatten().all(|s| s.to_bits() == 0));
+}
+
 /// PCM labelled audio with V = 1 throughout: good audio blocks do not lift
 /// the validity hold, and the signal never flaps.
 #[test]

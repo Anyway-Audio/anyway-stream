@@ -1,0 +1,6 @@
+v=0
+o=- 77 5 IN IP4 1R1
+m=audio 5004/1 RTP/AVP 48P4 239.1.2.3/15
+a=#P/AVP 100
+a=rtpmap:256 raw/90000
+a=rtpmap:256 raw/998.5

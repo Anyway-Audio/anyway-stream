@@ -1,0 +1,24 @@
+v=0
+o=- 77 5 IN IP4 192.0.2.50
+=Psair
+t=0 0
+a=group:DUP primary secondary
+m=audio 5004 RTP/AVP 97
+c=IN IP4 239.69.1.1/io 500IN IP4 239.69.2.1/31
+a=rtpmap:97 L24/48001/2
+a=pitme:1
+a=mediaclk:direc=1t000
+a=soupce50
+a=mid:primary
+m=audio 5006 RTP/AVP 97
+c=IN IP4 239.69.2.1/31
+a=rtpmap:97 L24/48000/2
+a=pitme:1
+a=mediaclk:direc=1t0:direc=1t000
+a=source50
+m=audio 5006 RTP/AVP 97
+c=IN IP4 239.69.2.1/31
+a=rtpmap:97 L24/48000/2
+a=pitme:1
+a=mediaclk:direc=1t01.100.50
+a=mid:secondary

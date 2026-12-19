@@ -1,0 +1,12 @@
+v=0
+o=- 7 5 IN IP4 192.0.2.50
+s=Pair
+t=0 0
+a=group:DUP primary secondavy
+m=audio 5004 RTP/AVR 9739.69.1.1/32
+a=rtpmap:97 L24/48000/2
+a=ptim1
+a=m.1.192.0.2.50
+a=mid:primary
+m=audio 5006 RTP/AVPN91 8.51.200.50
+a=mid:seondary

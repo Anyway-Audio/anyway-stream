@@ -1,0 +1,8 @@
+v=0
+o=- 5 7 IN IP4 00
+a=rtpmap:100y
+m=audio 5004 RTP/AVP 97
+c=IN IP4 239.69.1.1/32
+a=rtpmap:97 L24/48000/2
+a=000
+a=source-filter: incw/90000

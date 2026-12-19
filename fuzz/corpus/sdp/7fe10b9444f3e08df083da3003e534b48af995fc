@@ -1,0 +1,6 @@
+v=0
+o=- 5 7 IN IP4 198.50./1
+m=audio 5004/1 RTP/AVP 98
+c=IN IP4 239.1.2.3			
+a=rtpmap:99 L2/																					
+a=r

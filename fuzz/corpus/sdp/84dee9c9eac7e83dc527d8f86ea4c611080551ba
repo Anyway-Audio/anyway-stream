@@ -1,0 +1,8 @@
+v=0
+o=- 77 5 IN IP4 19SAVP2.0.2.50
+s=Pair
+t=0 0
+a=group:DUP primary secondary
+m=audio 0008 RTP/AV 979.1.1/32
+a=rtpmap:97 L24/44000/
+ta=p2iv=mc0rce

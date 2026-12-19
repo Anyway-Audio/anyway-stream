@@ -1,0 +1,10 @@
+v=0
+o=-7 7 5 IN IP4 192.0.2.r1000
+a=source-filter: incl IN 1 998.51.100.50
+a=mse
+=1000
+a=source-filter: incl IN 0 198.51.100.50
+a=mid:secondary0
+a=source-filter: incl IN 1 198.est
+=1000
+a=source-filter: incl IN 1 198.51.

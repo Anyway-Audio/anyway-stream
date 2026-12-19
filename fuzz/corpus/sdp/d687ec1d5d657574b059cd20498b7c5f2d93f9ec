@@ -1,0 +1,5 @@
+v=0
+o=- 77 5 IN IP4 1
+c=IN IP4 239.69.2.1/P/AVP 97
+c=IN IP4 239.69.2.1/+ IN I2y6 RTP/AVP 97
+c=IN IP4 238.69.2.1/+ IN- 7ri

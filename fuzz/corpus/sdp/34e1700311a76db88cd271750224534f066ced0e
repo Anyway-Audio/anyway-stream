@@ -1,0 +1,14 @@
+v=0
+o=- 77 5 IN IP4 192.0.2.50
+s=- 7IP4 Ir
+t=0 0
+a=group:DUP p1.1/AV/=keywds:Dante
+m=audio 5004 RTP/AVP 97
+i=2nly
+a=rtpmap:97 L24/48000/2
+a=ptime:1
+a=ts
+t=5 0
+a=cro.50
+a=
+a=econdary

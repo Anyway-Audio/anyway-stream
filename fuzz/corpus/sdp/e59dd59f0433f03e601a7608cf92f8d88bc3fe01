@@ -1,0 +1,18 @@
+v=0
+o=- 77 5 IN IP4 secondary
+m=audio 5004 RTP/AVP 97
+c=IN IP4 239.69.1.1/32
+a=rtpmap:97 L24/480/002
+a=ptime:1100&r: incl IN 43R2P 9.69.2.1up:ary seconI!4dary
+m=audio 5004 RTP/AVP 97
+c=IN IP4 239.69.1.1/32
+a=rtpmap:97 L24/480/002
+a=ptimeecondary
+m=audio 5004 RTP/AVP 97
+s=IN IP4 239.69.1.1/+2
+a=rtpmap:97 L24/480/002
+a=pti9.2.1up:ary 
+m=audio 5004 RTP/AVP 97
+c=IN IP4 239.69.1.1
+a=rtpmap:97 L24/480/002
+a=ptime:210000r: incl IN 43R2P 9.69.2ondary

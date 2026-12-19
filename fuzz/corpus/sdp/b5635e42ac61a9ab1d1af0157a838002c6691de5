@@ -1,0 +1,6 @@
+v=0
+o=- 77 5 IN `````````````=PAair:ary
+m=audio 2502 RTp/AVP 97
+c=IN IP4 239.69.7.1/.5ht
+a=
+a=rtpmap:97 L2-48000/-

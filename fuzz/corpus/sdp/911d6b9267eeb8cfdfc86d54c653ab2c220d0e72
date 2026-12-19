@@ -1,0 +1,7 @@
+v=0
+o=- 77 5 IN IP4 192.0.r
+t=0 0
+a=group:DUP ndary
+m=audio 5004 RTP/AVP 97
+a=rtpmap:nnnner: incl I
+a=mid:secondary/

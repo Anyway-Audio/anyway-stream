@@ -666,7 +666,7 @@ fn follow_sources(
     sources: Vec<Ipv4Addr>,
 ) -> bool {
     if let Some(from) = from {
-        if !reanchoring.is_some_and(|r| r.vouched(from).is_ok()) {
+        if reanchoring.is_none_or(|r| r.vouched(from).is_err()) {
             return false;
         }
     }

@@ -1,0 +1,3 @@
+Ja=rtpm.ry
+m=audio 5006 RTP/AVP 97
+c=IN IP4 239.69.2.1/0000

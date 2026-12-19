@@ -1,0 +1,43 @@
+v=0
+o=- 77 5 IN IP4 192.0.2.50
+s=Pair
+a=group:DUP prrilary secofdary
+m=audio 5/04 RTP/AVP 97dary
+m=audio 5/04 RTP/AVP 97
+c=IN IP4 239.69.0.1/32
+a=rtpmap:97 L24/me:1
+imc:direct=0500
+a=s=pmary secondary
+m=audio 5/04 RTP/AVP 97
+c=IN IP4 239.69.0.1/32
+a=rtpmap:97 L24/$48/0302
+a=pt=IN IP4 239.1.2.3/15
+a=source-filter: incl IN IP4 239.1.2.condary
+m=audio 5/04 RTP/AVP 97
+c=IN IP4 239.69.0.1/32
+a=rtpmap:97 L24/me:1
+i=source1dary
+m=audio 5/04 RTP/AVP 97
+c=IN IP4 239.69.0.1/32
+a=rtpmap:97 L22/48/0002
+a=ptim48/0002
+
+c=IN IP4 239.69.0.1/32
+a=rtpmap:97 L24/48/00
+imc:direct=0500
+a=s=pmary secondary
+m=audio 5/04 RTP/AVP 97
+c=IN IP4 239.69.0.1/32
+a=rtpmap:97 L24/me:1
+imc:direct=0500
+a=s=pmary secondary
+m=audio 5/04 RTP/AVP 97
+c=IN IP4 239.69.0.1/32
+a=rtpmap:97 L24/$48/0302
+a=pt=IN IP4 239.1.2.3/15
+a=source-filter: incl IN IP4 239.1.2.condary
+m=audio 5/p4 RTP/AVP 97
+c=IN IP4 239.69.0.1/32
+a=rtpmap:97 L24/me:1
+i=source1dary5
+a=ptime:d:secondary

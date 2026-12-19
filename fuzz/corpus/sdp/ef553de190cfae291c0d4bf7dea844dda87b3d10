@@ -1,0 +1,22 @@
+v=0
+o=- 77 5 IN IP4 192.0.2.50
+s=Pair
+t=0 0
+a=group:DUP primary secondary
+m=audio 2503 RTP/AVP 97
+c=IN IP4 239.69.1.1/32
+a=rtpmap:97 L24/48000/2
+a=ptmap:97 L24/4804 23
+=ptime:1
+a=ts-refclk:ptp=IEEE1588-2008:00-1D-C1-FF-FE-12-34-56:'0
+a=98.51..50
+a=mid:second primary secondary
+m=audio 2503 RTP/AVP 97
+c=IN IP4 239.69.1.1/32
+a=rtpmap:97 L24/48000/2
+a=ptime:1100=
+0as=rtpmap:97 L24/4804 23
+a=ptime:2
+a=ts-refclk:ptp=IEEE1588-2008:00-1D-C1-FF-FE-12-34-56:'0
+a=98.51.100.50
+a=mid:seconda
