@@ -15,8 +15,10 @@ The crates.io token is never pasted into a terminal log or chat.
 
 1. Decide the version of each crate that changes, and the tag names below.
 2. Bump versions and pins (next section), update `Cargo.lock` files, move
-   the CHANGELOG's "Unreleased" entries under the new version, and update
-   the README's change list and `docs/STATUS.md`. All in one pull request
+   the CHANGELOG's "Unreleased" entries under the new version, update the
+   README's "Status" and `docs/STATUS.md`. (Until 2026-12-19 the README
+   also held a long change list; it is now "The long form, release by
+   release" at the end of CHANGELOG.md.) All in one pull request
    (the beta 1 release was one: "Prepare 0.1.0-beta.1", merged as #52).
 3. Merge it with every required check green (see "Branch and tags").
 4. On the merge commit: the checks of "Before publishing", and the
@@ -142,9 +144,9 @@ Control pins `anyway-dns` too: a new `anyway-dns` is a change there.
 
 On the release commit, on `main` with CI green:
 
-1. The README's "Changes since" list covers every pull request merged
+1. The CHANGELOG's "Unreleased" entries cover every pull request merged
    since the last tag that touches a published crate, each break marked
-   "Breaking", and is renamed "What changed in X"; `docs/STATUS.md` is
+   "Breaking", and are moved under the new version; `docs/STATUS.md` is
    true on the commit.
 2. The privacy scan, with the private deny-list:
 
@@ -171,7 +173,7 @@ On the release commit, on `main` with CI green:
    `cargo publish --dry-run --workspace` (or `-p a -p b`) packages them
    together against each other, but not across the two workspaces.
 4. The semver report (`cargo semver-checks`, the "Semver report" CI job),
-   read: each break it finds is marked "Breaking" in the README's list.
+   read: each break it finds is marked "Breaking" in CHANGELOG.md.
 5. `cargo deny --locked check` and `cargo deny --manifest-path
    macos-driver/Cargo.toml --config deny.toml --locked check
    -A license-not-encountered` pass (the "Dependency audit" CI job runs
@@ -343,13 +345,13 @@ Existing tags stay as they are: unsigned, immutable.
   replaced. Only this job has write access (`contents: write`), and no
   secret is used.
 - **macOS signing:** not done yet (track G2). The Mac binary carries only
-  the linker's ad-hoc signature; the release note and the README say it
+  the linker's ad-hoc signature; the release note and docs/install.md say it
   is not notarized. The workflow has a marked place for `codesign` and
   `notarytool` before the archive is made. A bare executable cannot be
   stapled, so a notarized binary is checked by Gatekeeper online; the
   signed installer package of G2 can be stapled.
 - **Windows** binaries are labelled "not supported yet" in the release
-  note until Windows is supported (README, "Platforms").
+  note until Windows is supported ([platforms.md](platforms.md)).
 
 A release that went wrong is not fixed by deleting or moving the tag
 (see "Tags"). A failure of the runner, not of the code, is re-run
