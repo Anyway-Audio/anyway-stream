@@ -88,8 +88,9 @@ and how they are labelled:
 - By hand instead of the script: download the archive and `SHA256SUMS`,
   check it with `grep ' anyway-<version>-<target>' SHA256SUMS | sha256sum -c`
   (macOS: `shasum -a 256 -c`), unpack it, and copy `anyway` onto your
-  `PATH`. Each archive holds `LICENSE`, the README, the CHANGELOG and
-  `THIRD-PARTY-NOTICES.txt` (the licences of the crates linked in).
+  `PATH`. Each archive holds `LICENSE`, `README.md`, `CHANGELOG.md`,
+  `COMMERCIAL.md`, `TRADEMARKS.md` and `THIRD-PARTY-NOTICES.txt` (the
+  licences of the crates linked in).
 
 **2. From crates.io**, with Rust 1.88 or later and, on Linux, the ALSA
 development files (`alsa-lib-devel` on Fedora, `libasound2-dev` on Debian

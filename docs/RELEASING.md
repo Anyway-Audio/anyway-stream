@@ -382,8 +382,9 @@ to the GitHub release of the tag renamed `SHA256SUMS-crates`, with the
 binaries' (see "Binaries"):
 
     cp release-assets/SHA256SUMS release-assets/SHA256SUMS-crates
-    gh release upload v<version> release-assets/SHA256SUMS-crates A
-reader checks it with `sha256sum -c SHA256SUMS`. The file is itself
+    gh release upload v<version> release-assets/SHA256SUMS-crates
+
+A reader checks it with `sha256sum -c SHA256SUMS-crates`. The file is itself
 unsigned, and a release asset is not cryptographically bound to the signed
 tag. The check is of the download against the index, both served by
 crates.io: it finds a corrupted or mismatched download, not a compromise of

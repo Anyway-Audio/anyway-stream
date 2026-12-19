@@ -12,9 +12,13 @@ under them and stay as written.
 
 ## Unreleased
 
-### Added
+### Added (release tooling; no crate changes)
 
-- Prebuilt `anyway` commands, from the 0.1.0-beta.4 tag on: a release workflow
+These change no published crate. They were merged after the 0.1.0-beta.4
+crates were prepared, and their first run is the `v0.1.0-beta.4` tag,
+pushed after them: that release page is the first with binaries.
+
+- Prebuilt `anyway` commands: a release workflow
   (`.github/workflows/release.yml`) run by a pushed `v<version>` tag builds
   the command for Linux x86-64 and arm64, macOS on Apple silicon and
   Windows x86-64 (not supported yet), packs each with the licence and the
