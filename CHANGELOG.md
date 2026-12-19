@@ -33,8 +33,9 @@ Every message and field sent was checked against IEEE 1588-2019 13.3 to
 controlField (header octet 32) is now 0 in every message (13.3.2.13: the
 2008 values are kept only for the version 1 hardware option of C.4.2,
 which is not offered; 1588-2019 receivers ignore it, older gear might
-not, which the soak checks against a 2008 device); at 2.0 it keeps the 2008 values (0 Sync, 1 Delay_Req, 2 Follow_Up,
-3 Delay_Resp, 5 Announce). Unchanged and as 2019 asks: majorSdoId and
+not, and the planned checks below cover that only in part); at 2.0 it
+keeps the 2008 values (0 Sync, 1 Delay_Req, 2 Follow_Up, 3 Delay_Resp,
+5 Announce). Unchanged and as 2019 asks: majorSdoId and
 minorSdoId 0, messageTypeSpecific 0, the reserved Announce octet 0,
 Announce correctionField 0, Delay_Req logMessageInterval 0x7F, flag bits
 not in use FALSE (octet 0 bit 7, the 2008 security bit; the
