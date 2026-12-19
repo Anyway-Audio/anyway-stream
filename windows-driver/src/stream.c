@@ -1,34 +1,39 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Chase Fiore
 
-// Anyway Card for Windows, STAGE 1: builds with the EWDK; not yet loaded.
+// Anyway Card for Windows, STAGE 2: the RT packet stream of either
+// endpoint (ACX streaming page), and the copy loop.
 //
-// The RT packet stream of either endpoint (ACX streaming page).
-//
-// One periodic 1 ms high-resolution KMDF timer per running stream. Each tick
-// reads QPC, converts it to a card frame, and moves the stream position to
-// "card frame now minus the frame the run started at". Frames come from the
-// clock, not from counting ticks, so a late tick adds latency, never rate
-// error (design §2). Capture fills the frames it moved over, chosen by card
-// frame: the 1 kHz tone on the left, the frame ramp on the right; render
-// reads nothing (the audio is discarded).
+// One periodic 1 ms high-resolution KMDF timer per running stream. Its
+// callback (a DPC) only wakes the card's copy thread (card.c), which runs
+// every running stream's tick at PASSIVE_LEVEL and real-time priority. A
+// tick reads QPC, steps the card clock and converts QPC to a card frame on
+// the clock's line, and moves the stream position to "card frame now minus
+// the frame the run started at". Frames come from the clock, not from
+// counting ticks, so a late tick adds latency, never rate error (design §2).
+// The frames moved over are copied between the packet buffer and the rings
+// by the Rust core: render into the output ring, capture from the input
+// ring, each at its card frame (stream position + start frame). With no
+// owner attached, render is discarded and capture is silence. One tick
+// copies at most ANYWAY_MAX_TICK_FRAMES; frames due beyond that are
+// passed over (render unread, capture zeroed) and counted.
 // Each packet boundary crossed is reported with AcxRtStreamNotifyPacketComplete,
-// stamped with the QPC of the boundary itself (the clock inverted), not the
-// QPC of the tick.
+// stamped with the QPC of the boundary itself (the clock's line inverted),
+// not the QPC of the tick.
 //
-// Locking: the timer callback runs at DISPATCH_LEVEL; the ACX callbacks run
-// at PASSIVE_LEVEL (their reference pages). Shared fields are guarded by a
-// spin lock; ACX is called back (packet complete) only after it is released.
+// Locking: the ACX callbacks run at PASSIVE_LEVEL (their reference pages).
+// A stream's fields are guarded by its spin lock; the card's (clock,
+// attachment) by the card lock, always taken after a stream's. A tick takes
+// both to decide what to copy and to publish the new position, but copies
+// with neither held: the stream's TickRundown keeps its buffer, and the
+// copy thread's own completion of detached ATTACHes keeps the region,
+// alive meanwhile. ACX is called back (packet complete) with no lock held.
 
 #include "anyway.h"
 
 // KSSTREAM_HEADER_OPTIONSF_ENDOFSTREAM, as the EVT_ACX_STREAM_SET_RENDER_PACKET
 // page gives it.
 #define ANYWAY_EOS_FLAG 0x200u
-
-// Upper bound on a packet: one second of the largest format. Larger requests
-// are refused rather than allocated.
-#define ANYWAY_MAX_PACKET_BYTES (ANYWAY_SAMPLE_RATE * ANYWAY_CHANNELS * 4u)
 
 static const GUID AnywayModeRaw = {STATIC_AUDIO_SIGNALPROCESSINGMODE_RAW};
 static const GUID AnywayModeDefaultStream = {STATIC_AUDIO_SIGNALPROCESSINGMODE_DEFAULT};
@@ -49,9 +54,18 @@ static EVT_WDF_OBJECT_CONTEXT_DESTROY AnywayEvtStreamDestroy;
 static EVT_WDF_OBJECT_CONTEXT_CLEANUP AnywayEvtTimerCleanup;
 
 static ULONG
-AnywayBlockAlignOf(_In_ ANYWAY_FORMAT Format)
+AnywayBlockAlignOf(_In_ ANYWAY_FORMAT Format, _In_ ULONG Channels)
 {
-    return Format == AnywayFormatPcm16 ? ANYWAY_CHANNELS * 2u : ANYWAY_CHANNELS * 4u;
+    return Format == AnywayFormatPcm16 ? Channels * 2u : Channels * 4u;
+}
+
+// Upper bound on a packet: ANYWAY_MAX_PACKET_MS of the largest format.
+// Larger requests are refused rather than allocated.
+static ULONG
+AnywayMaxPacketBytes(_In_ ULONG Channels)
+{
+    // At most 9,600 * 256 * 4 bytes.
+    return (ANYWAY_SAMPLE_RATE / 1000u) * ANYWAY_MAX_PACKET_MS * Channels * 4u;
 }
 
 NTSTATUS
@@ -65,7 +79,6 @@ AnywayEvtCircuitCreateStream(_In_ WDFDEVICE Device,
 {
     NTSTATUS status;
     PANYWAY_CIRCUIT_CONTEXT circuitContext = AnywayGetCircuitContext(Circuit);
-    PANYWAY_DEVICE_CONTEXT deviceContext = AnywayGetDeviceContext(Device);
     PANYWAY_STREAM_CONTEXT streamContext;
     ACX_STREAM_CALLBACKS streamCallbacks;
     ACX_RT_STREAM_CALLBACKS rtCallbacks;
@@ -77,6 +90,7 @@ AnywayEvtCircuitCreateStream(_In_ WDFDEVICE Device,
 
     UNREFERENCED_PARAMETER(Pin); // one streaming pin per circuit, MaxStreams = 1
     UNREFERENCED_PARAMETER(VarArguments);
+    UNREFERENCED_PARAMETER(Device);
 
     // RtlEqualMemory, not IsEqualGUID: guiddef.h's IsEqualGUID takes
     // pointers in C and references in C++, and these files stay valid as both.
@@ -96,7 +110,8 @@ AnywayEvtCircuitCreateStream(_In_ WDFDEVICE Device,
     if (format == AnywayFormatCount) {
         return STATUS_NOT_SUPPORTED;
     }
-    if (AcxDataFormatGetBlockAlign(StreamFormat) != AnywayBlockAlignOf((ANYWAY_FORMAT)format)) {
+    if (AcxDataFormatGetBlockAlign(StreamFormat) !=
+        AnywayBlockAlignOf((ANYWAY_FORMAT)format, circuitContext->Channels)) {
         return STATUS_NOT_SUPPORTED;
     }
 
@@ -140,10 +155,12 @@ AnywayEvtCircuitCreateStream(_In_ WDFDEVICE Device,
     RtlZeroMemory(streamContext, sizeof(*streamContext));
     streamContext->IsCapture = circuitContext->IsCapture;
     streamContext->Format = (ANYWAY_FORMAT)format;
-    streamContext->BlockAlign = AnywayBlockAlignOf((ANYWAY_FORMAT)format);
-    streamContext->Clock = deviceContext->Clock;
+    streamContext->Channels = circuitContext->Channels;
+    streamContext->BlockAlign =
+        AnywayBlockAlignOf((ANYWAY_FORMAT)format, circuitContext->Channels);
     KeInitializeSpinLock(&streamContext->Lock);
     KeInitializeMutex(&streamContext->TimerMutex, 0);
+    ExInitializeRundownProtection(&streamContext->TickRundown);
 
     // A periodic high-resolution timer: TolerableDelay must be 0, and
     // WdfTimerStart must be given a negative (relative) due time
@@ -167,134 +184,213 @@ AnywayEvtCircuitCreateStream(_In_ WDFDEVICE Device,
     AnywayGetTimerContext(timer)->Stream = streamContext;
     streamContext->Timer = timer;
 
+    AnywayCardSetStreamState(streamContext->IsCapture, ANYWAY_STREAM_STOPPED);
     return STATUS_SUCCESS;
 }
 
-// The right channel's ramp value for ramp index 0..ANYWAY_RAMP_PERIOD-1, as
-// a signed 24-bit sample: (index - period/2) * step. It rises by exactly
-// ANYWAY_RAMP_STEP_24 per card frame and falls back once a period.
-static LONG
-AnywayRamp24(_In_ ULONG RampIndex)
+// What one tick copies, taken under the locks and used after them.
+typedef struct _ANYWAY_TICK {
+    PUCHAR Buffer;
+    ULONG FirstPacketOffset;
+    ULONG BlockAlign;
+    ULONG Channels;
+    ANYWAY_FORMAT Format;
+    BOOLEAN IsCapture;
+    ULONGLONG BufferFrames;
+    LONGLONG StartFrame;
+    PPK_VIEW View; // the copy thread's view, or NULL with no owner
+} ANYWAY_TICK;
+
+// Copies stream positions [From, To) between the packet buffer and the
+// rings, in pieces that do not cross the buffer's end. On the copy thread,
+// no lock held. Returns the input frames the ring did not hold.
+static ULONGLONG
+AnywayCopy(_In_ const ANYWAY_TICK *Tick, _In_ ULONGLONG From, _In_ ULONGLONG To)
 {
-    return ((LONG)RampIndex - (LONG)(ANYWAY_RAMP_PERIOD / 2u)) * (LONG)ANYWAY_RAMP_STEP_24;
-}
+    ULONGLONG position = From;
+    ULONGLONG missing = 0;
 
-// The IEEE 754 single-precision bit pattern of Value / 2^23, for |Value| <
-// 2^24, with integer operations only (the driver does no floating point).
-// Such values are exact in a float's 24-bit significand.
-static ULONG
-AnywayFloatBitsOf24(_In_ LONG Value)
-{
-    ULONG sign = Value < 0 ? 0x80000000u : 0u;
-    ULONG magnitude = (ULONG)(Value < 0 ? -Value : Value);
-    LONG top = 23; // bit index of the leading one
+    while (position < To) {
+        ULONGLONG inBuffer = position % Tick->BufferFrames;
+        ULONGLONG count = To - position;
+        PUCHAR at = Tick->Buffer + Tick->FirstPacketOffset + inBuffer * Tick->BlockAlign;
+        ULONGLONG cardFrame = (ULONGLONG)(Tick->StartFrame + (LONGLONG)position);
 
-    if (magnitude == 0) {
-        return 0;
-    }
-    while ((magnitude & (1u << top)) == 0) {
-        top--;
-    }
-    // value = 1.f * 2^(top - 23); exponent field = 127 + top - 23.
-    return sign | ((ULONG)(127 + top - 23) << 23) | ((magnitude << (23 - top)) & 0x007FFFFFu);
-}
-
-// Writes the capture signal for stream positions [From, To) into the packet buffer.
-// Called with the lock held, at DISPATCH_LEVEL. Integer stores only.
-static VOID
-AnywayFillCapture(_In_ PANYWAY_STREAM_CONTEXT Context,
-                    _In_ ULONGLONG From,
-                    _In_ ULONGLONG To)
-{
-    ULONGLONG position;
-
-    for (position = From; position < To; position++) {
-        ULONGLONG inBuffer = position % (Context->PacketFrames * Context->PacketCount);
-        PUCHAR frame = Context->Buffer + Context->FirstPacketOffset + inBuffer * Context->BlockAlign;
-        LONGLONG cardFrame = Context->StartFrame + (LONGLONG)position;
-        ULONG phase = (ULONG)(((cardFrame % (LONGLONG)ANYWAY_TONE_PERIOD) +
-                               (LONGLONG)ANYWAY_TONE_PERIOD) %
-                              (LONGLONG)ANYWAY_TONE_PERIOD);
-        ULONG rampIndex = (ULONG)(((cardFrame % (LONGLONG)ANYWAY_RAMP_PERIOD) +
-                                   (LONGLONG)ANYWAY_RAMP_PERIOD) %
-                                  (LONGLONG)ANYWAY_RAMP_PERIOD);
-        LONG ramp24 = AnywayRamp24(rampIndex);
-
-        // Left: the 1 kHz tone. Right: the frame ramp.
-        switch (Context->Format) {
-        case AnywayFormatFloat32:
-            ((ULONG *)frame)[0] = AnywayToneFloatBits[phase];
-            ((ULONG *)frame)[1] = AnywayFloatBitsOf24(ramp24);
-            break;
-        case AnywayFormatPcm24In32:
-            ((LONG *)frame)[0] = AnywayTonePcm24In32[phase];
-            ((LONG *)frame)[1] = ramp24 * 256; // 24 valid bits in the top three bytes
-            break;
-        default:
-            ((SHORT *)frame)[0] = AnywayTonePcm16[phase];
-            ((SHORT *)frame)[1] = (SHORT)(ramp24 / 256); // 16-bit: coarser than one step
-            break;
+        if (count > Tick->BufferFrames - inBuffer) {
+            count = Tick->BufferFrames - inBuffer;
         }
+        if (Tick->IsCapture) {
+            missing += pk_capture(Tick->View, cardFrame, at, (ULONG)count, (ULONG)Tick->Format,
+                                  Tick->Channels);
+        } else {
+            pk_render(Tick->View, cardFrame, at, (ULONG)count, (ULONG)Tick->Format,
+                      Tick->Channels);
+        }
+        position += count;
+    }
+    return missing;
+}
+
+// Capture positions [From, To) passed over by a capped tick: zeros, so
+// the engine reads silence rather than what the buffer held a lap ago.
+static VOID
+AnywayZero(_In_ const ANYWAY_TICK *Tick, _In_ ULONGLONG From, _In_ ULONGLONG To)
+{
+    ULONGLONG position = From;
+
+    while (position < To) {
+        ULONGLONG inBuffer = position % Tick->BufferFrames;
+        ULONGLONG count = To - position;
+
+        if (count > Tick->BufferFrames - inBuffer) {
+            count = Tick->BufferFrames - inBuffer;
+        }
+        RtlZeroMemory(Tick->Buffer + Tick->FirstPacketOffset + inBuffer * Tick->BlockAlign,
+                      (SIZE_T)(count * Tick->BlockAlign));
+        position += count;
     }
 }
 
+// The stream timer (DISPATCH_LEVEL): wakes the copy thread, nothing more.
 static VOID
 AnywayEvtStreamTimer(_In_ WDFTIMER Timer)
 {
-    PANYWAY_TIMER_CONTEXT timerContext = AnywayGetTimerContext(Timer);
-    ACXSTREAM stream = timerContext->StreamHandle;
-    PANYWAY_STREAM_CONTEXT context = timerContext->Stream;
+    LONGLONG start = KeQueryPerformanceCounter(NULL).QuadPart;
+    LONGLONG done;
+
+    UNREFERENCED_PARAMETER(Timer);
+
+    AnywayCardWake();
+
+    done = KeQueryPerformanceCounter(NULL).QuadPart - start;
+    KeAcquireSpinLockAtDpcLevel(&AnywayCard.Lock);
+    AnywayCard.DpcCalls++;
+    // More than 100 µs: Learn, "Guidelines for Writing DPC Routines".
+    if (done > AnywayCard.QpcFrequency / 10000) {
+        AnywayCard.DpcSlow++;
+    }
+    if (done > 0 && (ULONGLONG)done > AnywayCard.MaxDpcQpc) {
+        AnywayCard.MaxDpcQpc = (ULONGLONG)done;
+    }
+    KeReleaseSpinLockFromDpcLevel(&AnywayCard.Lock);
+}
+
+// One tick of a registered stream, on the copy thread (PASSIVE_LEVEL), with
+// the stream's TickRundown held: its buffer stays allocated throughout.
+VOID
+AnywayStreamTick(_In_ PANYWAY_STREAM_CONTEXT Context, _In_ ACXSTREAM Stream)
+{
     ULONGLONG notifyPacket[ANYWAY_MAX_NOTIFY_PER_TICK];
     LONGLONG notifyQpc[ANYWAY_MAX_NOTIFY_PER_TICK];
     ULONG notifyCount = 0;
     ULONG i;
+    KIRQL irql;
+    ANYWAY_TICK tick;
+    BOOLEAN work = FALSE;
+    ULONGLONG skipFrom = 0;
+    ULONGLONG from = 0;
+    ULONGLONG target = 0;
+    ULONGLONG missing;
     LONGLONG now = KeQueryPerformanceCounter(NULL).QuadPart;
+    LONGLONG done;
 
-    KeAcquireSpinLockAtDpcLevel(&context->Lock);
+    RtlZeroMemory(&tick, sizeof(tick));
 
-    if (context->Running && context->Buffer != NULL && context->PacketFrames != 0) {
-        LONGLONG elapsed = AnywayClockFrameAt(&context->Clock, now) - context->StartFrame;
-        ULONGLONG target = elapsed > 0 ? (ULONGLONG)elapsed : 0;
+    // 1. Under both locks: step the clock, decide [from, target).
+    KeAcquireSpinLock(&Context->Lock, &irql);
+    KeAcquireSpinLockAtDpcLevel(&AnywayCard.Lock);
 
-        if (target > context->Position) {
-            ULONGLONG bufferFrames = context->PacketFrames * context->PacketCount;
-            ULONGLONG from = context->Position;
-            ULONGLONG packetsNow;
-            ULONGLONG maxNotify = context->PacketCount < ANYWAY_MAX_NOTIFY_PER_TICK
-                                      ? context->PacketCount
-                                      : ANYWAY_MAX_NOTIFY_PER_TICK;
+    AnywayCardAdvanceLocked(now);
+    AnywayCard.Ticks++;
+    // A tick more than one period late (2 ms after the last one).
+    if (Context->LastTickQpc != 0 &&
+        now - Context->LastTickQpc > 2 * AnywayCard.QpcFrequency * ANYWAY_TICK_MS / 1000) {
+        AnywayCard.LateTicks++;
+    }
+    Context->LastTickQpc = now;
 
-            // After a very late tick only the newest buffer's worth matters.
-            if (target - from > bufferFrames) {
-                from = target - bufferFrames;
+    if (Context->Running && Context->Buffer != NULL && Context->PacketFrames != 0) {
+        LONGLONG elapsed = AnywayCardFrameAtLocked(now) - Context->StartFrame;
+
+        target = elapsed > 0 ? (ULONGLONG)elapsed : 0;
+        if (target > Context->Position) {
+            tick.BufferFrames = Context->PacketFrames * Context->PacketCount;
+            from = Context->Position;
+            // After a very late tick only the newest buffer's worth matters,
+            // and of that only ANYWAY_MAX_TICK_FRAMES is copied.
+            if (target - from > tick.BufferFrames) {
+                from = target - tick.BufferFrames;
             }
-            if (context->IsCapture) {
-                AnywayFillCapture(context, from, target);
+            skipFrom = from;
+            if (target - from > ANYWAY_MAX_TICK_FRAMES) {
+                from = target - ANYWAY_MAX_TICK_FRAMES;
             }
-            context->Position = target;
-
-            packetsNow = target / context->PacketFrames;
-            if (packetsNow - context->PacketsDone > maxNotify) {
-                context->PacketsDone = packetsNow - maxNotify;
-            }
-            while (context->PacketsDone < packetsNow && notifyCount < maxNotify) {
-                LONGLONG packetStart =
-                    context->StartFrame + (LONGLONG)(context->PacketsDone * context->PacketFrames);
-                context->LastPacketStartQpc = AnywayClockQpcAt(&context->Clock, packetStart);
-                notifyPacket[notifyCount] = context->PacketsDone;
-                notifyQpc[notifyCount] = AnywayClockQpcAt(
-                    &context->Clock, packetStart + (LONGLONG)context->PacketFrames);
-                notifyCount++;
-                context->PacketsDone++;
-            }
+            AnywayCard.SkippedFrames += (target - Context->Position) - (target - from);
+            tick.Buffer = Context->Buffer;
+            tick.FirstPacketOffset = Context->FirstPacketOffset;
+            tick.BlockAlign = Context->BlockAlign;
+            tick.Channels = Context->Channels;
+            tick.Format = Context->Format;
+            tick.IsCapture = Context->IsCapture;
+            tick.StartFrame = Context->StartFrame;
+            tick.View = ANYWAY_ATTACHED() ? &AnywayCard.CopyView : NULL;
+            work = TRUE;
         }
     }
 
-    KeReleaseSpinLockFromDpcLevel(&context->Lock);
+    KeReleaseSpinLockFromDpcLevel(&AnywayCard.Lock);
+    KeReleaseSpinLock(&Context->Lock, irql);
 
-    // Allowed at DISPATCH_LEVEL (AcxRtStreamNotifyPacketComplete page).
+    if (!work) {
+        return;
+    }
+
+    // 2. No lock held: the copy.
+    if (tick.IsCapture && skipFrom < from) {
+        AnywayZero(&tick, skipFrom, from);
+    }
+    missing = AnywayCopy(&tick, from, target);
+
+    // 3. Under both locks again: publish the position, then notify. Only
+    // this thread moves Position, and the stream cannot have been paused,
+    // released or re-allocated meanwhile (each unregisters the stream and
+    // waits for TickRundown first), so the run is the same one.
+    KeAcquireSpinLock(&Context->Lock, &irql);
+    KeAcquireSpinLockAtDpcLevel(&AnywayCard.Lock);
+    if (Context->Running && Context->Buffer == tick.Buffer && target > Context->Position) {
+        ULONGLONG packetsNow;
+        ULONGLONG maxNotify = Context->PacketCount < ANYWAY_MAX_NOTIFY_PER_TICK
+                                  ? Context->PacketCount
+                                  : ANYWAY_MAX_NOTIFY_PER_TICK;
+
+        Context->Position = target;
+        packetsNow = target / Context->PacketFrames;
+        if (packetsNow - Context->PacketsDone > maxNotify) {
+            Context->PacketsDone = packetsNow - maxNotify;
+        }
+        while (Context->PacketsDone < packetsNow && notifyCount < maxNotify) {
+            LONGLONG packetStart =
+                Context->StartFrame + (LONGLONG)(Context->PacketsDone * Context->PacketFrames);
+            Context->LastPacketStartQpc = AnywayCardQpcAtLocked(packetStart);
+            notifyPacket[notifyCount] = Context->PacketsDone;
+            notifyQpc[notifyCount] =
+                AnywayCardQpcAtLocked(packetStart + (LONGLONG)Context->PacketFrames);
+            notifyCount++;
+            Context->PacketsDone++;
+        }
+    }
+    if (tick.View != NULL && ANYWAY_ATTACHED()) {
+        AnywayCard.InputMissing += missing;
+    }
+    done = KeQueryPerformanceCounter(NULL).QuadPart - now;
+    if (done > 0 && (ULONGLONG)done > AnywayCard.MaxTickQpc) {
+        AnywayCard.MaxTickQpc = (ULONGLONG)done;
+    }
+    KeReleaseSpinLockFromDpcLevel(&AnywayCard.Lock);
+    KeReleaseSpinLock(&Context->Lock, irql);
+
     for (i = 0; i < notifyCount; i++) {
-        (VOID)AcxRtStreamNotifyPacketComplete(stream, notifyPacket[i], (ULONGLONG)notifyQpc[i]);
+        (VOID)AcxRtStreamNotifyPacketComplete(Stream, notifyPacket[i], (ULONGLONG)notifyQpc[i]);
     }
 }
 
@@ -319,7 +415,8 @@ AnywayUnlockTimer(_In_ PANYWAY_STREAM_CONTEXT Context)
     (VOID)KeReleaseMutex(&Context->TimerMutex, FALSE);
 }
 
-// Caller holds TimerMutex.
+// Caller holds TimerMutex. Also takes the stream off the copy thread's
+// list and waits until no tick of it runs.
 static VOID
 AnywayStopTimerLocked(_In_ PANYWAY_STREAM_CONTEXT Context)
 {
@@ -327,6 +424,7 @@ AnywayStopTimerLocked(_In_ PANYWAY_STREAM_CONTEXT Context)
         (VOID)WdfTimerStop(Context->Timer, TRUE);
     }
     Context->TimerArmed = FALSE;
+    AnywayCardUnregisterStream(Context);
 }
 
 static VOID
@@ -357,6 +455,7 @@ AnywayEvtTimerCleanup(_In_ WDFOBJECT Object)
     AnywayLockTimer(context);
     context->TimerArmed = FALSE;
     context->Timer = NULL;
+    AnywayCardUnregisterStream(context);
     AnywayUnlockTimer(context);
 }
 
@@ -392,7 +491,6 @@ AnywayEvtStreamRun(_In_ ACXSTREAM Stream)
 {
     PANYWAY_STREAM_CONTEXT context = AnywayGetStreamContext(Stream);
     KIRQL irql;
-    LONGLONG now;
 
     AnywayLockTimer(context);
     if (context->Timer == NULL || context->Buffer == NULL) {
@@ -403,10 +501,12 @@ AnywayEvtStreamRun(_In_ ACXSTREAM Stream)
     // Position continues from where a pause froze it: the run is re-based on
     // the card frame now (design §2, "Stream position vs card frame").
     KeAcquireSpinLock(&context->Lock, &irql);
-    now = KeQueryPerformanceCounter(NULL).QuadPart;
-    context->StartFrame = AnywayClockFrameAt(&context->Clock, now) - (LONGLONG)context->Position;
+    context->StartFrame = AnywayCardFrameNow(NULL) - (LONGLONG)context->Position;
+    context->LastTickQpc = 0;
     context->Running = TRUE;
     KeReleaseSpinLock(&context->Lock, irql);
+    AnywayCardSetStreamState(context->IsCapture, ANYWAY_STREAM_RUNNING);
+    AnywayCardRegisterStream(context, Stream);
 
     // Negative due time = relative; required for a high-resolution timer.
     // Started under TimerMutex, so no stop can run between the flag and the start.
@@ -427,17 +527,26 @@ AnywayEvtStreamPause(_In_ ACXSTREAM Stream)
     KeAcquireSpinLock(&context->Lock, &irql);
     context->Running = FALSE;
     KeReleaseSpinLock(&context->Lock, irql);
+    AnywayCardSetStreamState(context->IsCapture, ANYWAY_STREAM_STOPPED);
     return STATUS_SUCCESS;
 }
 
 static NTSTATUS
 AnywayEvtStreamGetHwLatency(_In_ ACXSTREAM Stream, _Out_ ULONG *FifoSize, _Out_ ULONG *Delay)
 {
-    UNREFERENCED_PARAMETER(Stream);
+    PANYWAY_STREAM_CONTEXT context = AnywayGetStreamContext(Stream);
 
-    // No FIFO; the delay is one timer tick, the time a frame can wait before
-    // the timer moves the position past it. In 100 ns units.
-    *FifoSize = 0;
+    // A FIFO of ANYWAY_FIFO_FRAMES: the amount of data the engine should
+    // keep written beyond the position (KSRTAUDIO_HWLATENCY: "the device
+    // reads data from memory and holds the data in the FIFO"). The timer
+    // reads at the position itself, so this is slack against a late audio
+    // engine: without it, gate 2 saw a timer-driven render stream read
+    // frames the engine had not written yet (stale data, a frame shift).
+    // A timer-driven buffer is made larger to match (see
+    // AnywayEvtStreamAllocateRtPackets). The delay is one timer tick, the
+    // time a frame can wait before the timer moves the position past it.
+    // In 100 ns.
+    *FifoSize = context->BlockAlign * ANYWAY_FIFO_FRAMES;
     *Delay = ANYWAY_TICK_MS * 10000u;
     return STATUS_SUCCESS;
 }
@@ -463,8 +572,9 @@ AnywayFreePacketMemory(_In_opt_ PACX_RTPACKET Packets, _In_opt_ PMDL Mdl, _In_op
 // packet 1 starts there, so the two are contiguous, and the second
 // ACX_RTPACKET carries no memory of its own (WdfMemoryDescriptorTypeInvalid)
 // with its offset just after packet 0 (EVT_ACX_STREAM_ALLOCATE_RTPACKETS
-// page). PacketCount = 1 (timer driven): one page-aligned, page-sized
-// buffer at offset 0, which ACX maps twice back to back (ACX streaming page);
+// page). PacketCount = 1 (timer driven): one page-aligned buffer of
+// ANYWAY_TIMER_BUFFER_FACTOR times the size asked, in whole pages,
+// at offset 0, which ACX maps twice back to back (ACX streaming page);
 // the packet is the whole buffer.
 //
 // The memory is POOL_FLAG_NON_PAGED (no-execute) and zeroed by ExAllocatePool2,
@@ -492,17 +602,25 @@ AnywayEvtStreamAllocateRtPackets(_In_ ACXSTREAM Stream,
         return STATUS_INVALID_DEVICE_STATE; // already allocated for this stream
     }
     if (PacketCount < 1 || PacketCount > 2 || PacketSize == 0 ||
-        PacketSize > ANYWAY_MAX_PACKET_BYTES || PacketSize % context->BlockAlign != 0) {
+        PacketSize > AnywayMaxPacketBytes(context->Channels) ||
+        PacketSize % context->BlockAlign != 0) {
         return STATUS_INVALID_PARAMETER;
     }
 
     halfBytes = (ULONG)ROUND_TO_PAGES(PacketSize); // cannot overflow: PacketSize is capped
     if (PacketCount == 1) {
-        bufferBytes = halfBytes;
-        packetBytes = halfBytes;
+        // ANYWAY_TIMER_BUFFER_FACTOR times the size asked, page rounded:
+        // the engine keeps the reported FIFO written ahead of the position
+        // and the timer can read up to a late tick behind it, so the
+        // cyclic buffer needs room for both (gate 2: with the size asked,
+        // 2,560 frames, and a 960-frame FIFO the engine lapped the reader).
+        bufferBytes = (ULONG)ROUND_TO_PAGES((ULONGLONG)PacketSize * ANYWAY_TIMER_BUFFER_FACTOR);
+        packetBytes = bufferBytes;
         firstOffset = 0;
-        // Every offered format's frame (4 or 8 bytes) divides a page, so the
-        // rounded-up packet is still a whole number of frames.
+        // The buffer is used as one cyclic packet, so it must hold whole
+        // frames: true when the frame size divides a page (any power-of-two
+        // channel count). Other counts are refused here; they can still
+        // stream with two packets.
         if (packetBytes % context->BlockAlign != 0) {
             return STATUS_INVALID_PARAMETER;
         }
@@ -654,6 +772,7 @@ AnywayEvtStreamDestroy(_In_ WDFOBJECT Object)
     PANYWAY_STREAM_CONTEXT context = AnywayGetStreamContext((ACXSTREAM)Object);
 
     AnywayClearAndFreePackets(context);
+    AnywayCardSetStreamState(context->IsCapture, ANYWAY_STREAM_NONE);
 }
 
 static NTSTATUS
@@ -677,7 +796,7 @@ AnywayEvtStreamSetRenderPacket(_In_ ACXSTREAM Stream,
     } else if (context->PacketFrames == 0) {
         status = STATUS_INVALID_DEVICE_STATE;
     } else {
-        // The packet being played now (stage 1 reads nothing from it). While
+        // The packet being played now (the timer reads it as it goes). While
         // paused, the current packet itself may still be written (preroll).
         // Bounds as in the EVT_ACX_STREAM_SET_RENDER_PACKET page: at most one
         // packet ahead of the one playing.
@@ -752,8 +871,9 @@ AnywayEvtStreamGetPresentationPosition(_In_ ACXSTREAM Stream,
     KeAcquireSpinLock(&context->Lock, &irql);
     *PositionInBlocks = context->Position;
     if (context->Running) {
-        qpc = AnywayClockQpcAt(&context->Clock,
-                                 context->StartFrame + (LONGLONG)context->Position);
+        KeAcquireSpinLockAtDpcLevel(&AnywayCard.Lock);
+        qpc = AnywayCardQpcAtLocked(context->StartFrame + (LONGLONG)context->Position);
+        KeReleaseSpinLockFromDpcLevel(&AnywayCard.Lock);
     } else {
         qpc = KeQueryPerformanceCounter(NULL).QuadPart;
     }

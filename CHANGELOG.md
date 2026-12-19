@@ -179,13 +179,13 @@ a tester who has not updated the other end.
   bundle `Anyway.driver` (was `Paradiso.driver`), identifier `audio.anyway.card`
   (was `audio.paradiso.card`), factory `AnywayCard_Create`, device "Anyway
   Card" by "Anyway Audio", channels "Anyway Card 1" to "Anyway Card 64", model
-  UID `AnywayCard_Model`, shared memory `/anyway-card` and layout version 2
-  (was `/paradiso-card`, 1). **The device UID `ParadisoCard_UID` is kept** for
+  UID `AnywayCard_Model`, shared memory `/anyway-card` and layout version 3
+  (was `/paradiso-card`, 1; see `anyway-card-layout` below). **The device UID `ParadisoCard_UID` is kept** for
   one release so that default devices, aggregates and per-app choices survive.
   `install.sh` removes an installed `Paradiso.driver` (otherwise Core Audio
   shows two cards) and `uninstall.sh` removes both; a program of the first
   generation looks for `/paradiso-card`, so it reports the card as not
-  installed (installing the matching `anyway` fixes it); layout 2 guards
+  installed (installing the matching `anyway` fixes it); layout 3 guards
   against a mismatched region. The install script's test-seam
   variables are `ANYWAY_CARD_TEST_*`.
 - **Windows Anyway Card** (stage 1, never installed anywhere): hardware ID
@@ -253,6 +253,21 @@ reach and `SincKernel::interpolate`'s slice contract: the caller passes
 from frame `TAPS / 2 - 1`, now 47 (was 31). Code that sizes a buffer or a
 margin by `TAPS` follows by recompiling; code that wrote 64, 32 or 31 for
 it does not. See "Fixed: the 44.1 kHz top octave" below.
+
+**Breaking**, `anyway-card-layout` 0.2.0-alpha.1 (layout version 3,
+shared by the Mac card and the Windows kernel card): `LAYOUT_VERSION` is 3,
+and a region of any other version is refused (version 2, the renamed
+region with the version 1 header, is the one `anyway-card-layout`
+0.1.0-alpha.5 and `anyway-card` 0.1.0-alpha.6 shipped). `OpenError` gains
+`Geometry` and `HostClock`, so an exhaustive `match` needs two more arms.
+New: `Init`, `InitError`, `Timing`, `KernelView` (the Windows driver's
+side), `Region::init_with`, `Region::init_unpublished` and
+`Region::publish` (the header without its mark, then the mark), and the
+host clock, timing and flags fields. Without the default `std` feature the
+crate now needs its new `libm` feature; with `std`, `libm` is no longer a
+dependency. `anyway-card` 0.1.0-alpha.7 (its only change: this pin) and
+the Mac plug-in pin 0.2.0-alpha.1; `anyway-card-bridge`, `anyway-cli` and
+`anyway-card-tool` pin `anyway-card` 0.1.0-alpha.7.
 
 ### Fixed: safety, what reaches a sound card
 

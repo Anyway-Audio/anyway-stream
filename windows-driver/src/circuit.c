@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Chase Fiore
 
-// Anyway Card for Windows, STAGE 1: builds with the EWDK; not yet loaded.
+// Anyway Card for Windows, STAGE 2.
 //
 // The two ACX circuits. Each is a whole single-circuit endpoint and the
 // streaming circuit for it (ACX streaming page): a streaming pin, which
 // takes the RT packet stream, and a bridge pin, which describes the
-// endpoint (a line connector). Both endpoints offer 48 kHz stereo in three
-// formats, for the RAW and DEFAULT signal processing modes.
+// endpoint (a line connector). Both endpoints offer 48 kHz in three
+// formats, for the RAW and DEFAULT signal processing modes, at the card's
+// channel counts (render: the output ring's, capture: the input ring's),
+// read from the registry at each start (card.c).
 
 #include "anyway.h"
 
@@ -34,17 +36,34 @@ static const GUID AnywaySpecifierWaveFormatEx = {STATIC_KSDATAFORMAT_SPECIFIER_W
 
 #define ANYWAY_WAVE_FORMAT_EXTENSIBLE 0xFFFEu
 
-// The KS descriptions of the three formats. Static storage, so they outlive
-// the ACXDATAFORMAT objects made from them whether or not ACX copies them.
-static KSDATAFORMAT_WAVEFORMATEXTENSIBLE AnywayKsFormats[AnywayFormatCount];
+// Speaker positions for the usual layouts (ksmedia.h's KSAUDIO_SPEAKER_*,
+// written out): stereo, quad, 5.1 and 7.1. Any other count has no positions
+// (mask 0: "direct out", design note §3).
+static ULONG
+AnywayChannelMask(_In_ ULONG Channels)
+{
+    switch (Channels) {
+    case 2:
+        return 0x3u;   // front left, front right
+    case 4:
+        return 0x33u;  // front left/right, back left/right
+    case 6:
+        return 0x3Fu;  // 5.1
+    case 8:
+        return 0x63Fu; // 7.1 (side left/right)
+    default:
+        return 0;
+    }
+}
 
 static VOID
 AnywayFillKsFormat(_Out_ KSDATAFORMAT_WAVEFORMATEXTENSIBLE *Format,
+                     _In_ ULONG Channels,
                      _In_ USHORT ContainerBits,
                      _In_ USHORT ValidBits,
                      _In_ BOOLEAN IsFloat)
 {
-    USHORT blockAlign = (USHORT)(ANYWAY_CHANNELS * (ContainerBits / 8u));
+    USHORT blockAlign = (USHORT)(Channels * (ContainerBits / 8u)); // at most 256 * 4
 
     RtlZeroMemory(Format, sizeof(*Format));
 
@@ -57,7 +76,7 @@ AnywayFillKsFormat(_Out_ KSDATAFORMAT_WAVEFORMATEXTENSIBLE *Format,
     Format->DataFormat.Specifier = AnywaySpecifierWaveFormatEx;
 
     Format->WaveFormatExt.Format.wFormatTag = ANYWAY_WAVE_FORMAT_EXTENSIBLE;
-    Format->WaveFormatExt.Format.nChannels = (USHORT)ANYWAY_CHANNELS;
+    Format->WaveFormatExt.Format.nChannels = (USHORT)Channels;
     Format->WaveFormatExt.Format.nSamplesPerSec = ANYWAY_SAMPLE_RATE;
     Format->WaveFormatExt.Format.nAvgBytesPerSec = ANYWAY_SAMPLE_RATE * blockAlign;
     Format->WaveFormatExt.Format.nBlockAlign = blockAlign;
@@ -65,16 +84,17 @@ AnywayFillKsFormat(_Out_ KSDATAFORMAT_WAVEFORMATEXTENSIBLE *Format,
     Format->WaveFormatExt.Format.cbSize =
         (USHORT)(sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX));
     Format->WaveFormatExt.Samples.wValidBitsPerSample = ValidBits;
-    Format->WaveFormatExt.dwChannelMask = ANYWAY_CHANNEL_MASK_STEREO;
+    Format->WaveFormatExt.dwChannelMask = AnywayChannelMask(Channels);
     Format->WaveFormatExt.SubFormat = IsFloat ? AnywaySubtypeFloat : AnywaySubtypePcm;
 }
 
 static VOID
-AnywayFillKsFormats(VOID)
+AnywayFillKsFormats(_Inout_ PANYWAY_CIRCUIT_CONTEXT Context)
 {
-    AnywayFillKsFormat(&AnywayKsFormats[AnywayFormatFloat32], 32, 32, TRUE);
-    AnywayFillKsFormat(&AnywayKsFormats[AnywayFormatPcm24In32], 32, 24, FALSE);
-    AnywayFillKsFormat(&AnywayKsFormats[AnywayFormatPcm16], 16, 16, FALSE);
+    AnywayFillKsFormat(&Context->KsFormats[AnywayFormatFloat32], Context->Channels, 32, 32, TRUE);
+    AnywayFillKsFormat(&Context->KsFormats[AnywayFormatPcm24In32], Context->Channels, 32, 24,
+                         FALSE);
+    AnywayFillKsFormat(&Context->KsFormats[AnywayFormatPcm16], Context->Channels, 16, 16, FALSE);
 }
 
 // Creates the circuit's three ACXDATAFORMAT objects and adds them to the
@@ -91,8 +111,9 @@ AnywayAddFormats(_In_ WDFDEVICE Device, _In_ ACXCIRCUIT Circuit, _In_ ACXPIN Str
     ACXDATAFORMATLIST defaultList;
     ULONG i;
 
+    AnywayFillKsFormats(circuitContext);
     for (i = 0; i < AnywayFormatCount; i++) {
-        ACX_DATAFORMAT_CONFIG_INIT_KS(&formatConfig, &AnywayKsFormats[i]);
+        ACX_DATAFORMAT_CONFIG_INIT_KS(&formatConfig, &circuitContext->KsFormats[i]);
         WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
         attributes.ParentObject = Circuit;
         status = AcxDataFormatCreate(Device, &attributes, &formatConfig,
@@ -228,7 +249,9 @@ AnywayCreateCircuit(_In_ WDFDEVICE Device, _In_ BOOLEAN IsCapture, _Out_ ACXCIRC
     }
 
     circuitContext = AnywayGetCircuitContext(circuit);
+    RtlZeroMemory(circuitContext, sizeof(*circuitContext));
     circuitContext->IsCapture = IsCapture;
+    circuitContext->Channels = IsCapture ? AnywayCard.Inputs : AnywayCard.Outputs;
 
     status = AnywayAddPins(Device, circuit, IsCapture);
     if (!NT_SUCCESS(status)) {
@@ -246,15 +269,6 @@ AnywayCreateCircuits(_In_ WDFDEVICE Device)
     NTSTATUS status;
     PANYWAY_DEVICE_CONTEXT deviceContext = AnywayGetDeviceContext(Device);
     ACXCIRCUIT circuit;
-
-    // Filled once: later prepares (rebalance) must not rewrite the formats
-    // that existing ACXDATAFORMAT objects were made from.
-    static BOOLEAN ksFormatsFilled = FALSE;
-
-    if (!ksFormatsFilled) {
-        AnywayFillKsFormats();
-        ksFormatsFilled = TRUE;
-    }
 
     if (deviceContext->Render == NULL) {
         status = AnywayCreateCircuit(Device, FALSE, &circuit);

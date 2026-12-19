@@ -144,7 +144,7 @@ dependencies = [
 
 [[package]]
 name = "anyway-card"
-version = "0.1.0-alpha.6"
+version = "0.1.0-alpha.7"
 dependencies = [
  "anyway-card-layout",
  "libc",
@@ -162,7 +162,16 @@ dependencies = [
 
 [[package]]
 name = "anyway-card-layout"
-version = "0.1.0-alpha.5"
+version = "0.2.0-alpha.1"
+
+[[package]]
+name = "anyway-card-win"
+version = "0.1.0-beta.3"
+dependencies = [
+ "anyway-card-layout",
+ "clap",
+ "windows",
+]
 
 [[package]]
 name = "anyway-cli"

@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Chase Fiore
 
-// Anyway Card for Windows, STAGE 1: builds with the EWDK; not yet loaded.
+// Anyway Card for Windows, STAGE 2.
 //
 // Driver and device: DriverEntry, EvtDriverDeviceAdd, and the device's
-// prepare/release hardware callbacks, which add and remove the two ACX
-// circuits (one render endpoint, one capture endpoint). The order follows
-// Microsoft Learn's "ACX device enumeration" page for a static device.
+// prepare/release hardware callbacks, which start and stop the card
+// (card.c) and add and remove the two ACX circuits (one render endpoint,
+// one capture endpoint). The order follows Microsoft Learn's "ACX device
+// enumeration" page for a static device. The device add also makes the
+// control device (control.c); the device's cleanup deletes it.
 
 #include "anyway.h"
 
@@ -21,6 +23,7 @@ DRIVER_INITIALIZE DriverEntry;
 static EVT_WDF_DRIVER_DEVICE_ADD AnywayEvtDeviceAdd;
 static EVT_WDF_DEVICE_PREPARE_HARDWARE AnywayEvtDevicePrepareHardware;
 static EVT_WDF_DEVICE_RELEASE_HARDWARE AnywayEvtDeviceReleaseHardware;
+static EVT_WDF_OBJECT_CONTEXT_CLEANUP AnywayEvtDeviceCleanup;
 
 #ifdef __cplusplus
 extern "C"
@@ -33,6 +36,8 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
     WDF_OBJECT_ATTRIBUTES attributes;
     WDFDRIVER driver;
     ACX_DRIVER_CONFIG acxConfig;
+
+    AnywayCardInitialize();
 
     WDF_DRIVER_CONFIG_INIT(&config, AnywayEvtDeviceAdd);
     WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
@@ -73,6 +78,7 @@ AnywayEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceInit)
     }
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, ANYWAY_DEVICE_CONTEXT);
+    attributes.EvtCleanupCallback = AnywayEvtDeviceCleanup;
     status = WdfDeviceCreate(&DeviceInit, &attributes, &device);
     if (!NT_SUCCESS(status)) {
         return status;
@@ -84,13 +90,17 @@ AnywayEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceInit)
         return status;
     }
 
-    // The card clock starts with the device and runs for its whole life, so
-    // its frame count never restarts while the device exists (design §2).
     deviceContext = AnywayGetDeviceContext(device);
-    AnywayClockInit(&deviceContext->Clock);
     deviceContext->Render = NULL;
     deviceContext->Capture = NULL;
-    return STATUS_SUCCESS;
+
+    return AnywayCardDeviceAdd(device);
+}
+
+static VOID
+AnywayEvtDeviceCleanup(_In_ WDFOBJECT Object)
+{
+    AnywayCardDeviceCleanup((WDFDEVICE)Object);
 }
 
 // AcxDeviceAddCircuit may only be called from here, and AcxDeviceRemoveCircuit
@@ -102,10 +112,23 @@ AnywayEvtDevicePrepareHardware(_In_ WDFDEVICE Device,
                                  _In_ WDFCMRESLIST ResourcesRaw,
                                  _In_ WDFCMRESLIST ResourcesTranslated)
 {
+    NTSTATUS status;
+
     UNREFERENCED_PARAMETER(ResourcesRaw);
     UNREFERENCED_PARAMETER(ResourcesTranslated);
 
-    return AnywayCreateCircuits(Device);
+    // The card first: it reads the channel counts the circuits are made with,
+    // and starts the clock at frame 0 (design §2: the card frame count runs
+    // from each device start).
+    status = AnywayCardStart(Device);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+    status = AnywayCreateCircuits(Device);
+    if (!NT_SUCCESS(status)) {
+        AnywayCardStop();
+    }
+    return status;
 }
 
 static NTSTATUS
@@ -115,5 +138,6 @@ AnywayEvtDeviceReleaseHardware(_In_ WDFDEVICE Device,
     UNREFERENCED_PARAMETER(ResourcesTranslated);
 
     AnywayRemoveCircuits(Device);
+    AnywayCardStop();
     return STATUS_SUCCESS;
 }

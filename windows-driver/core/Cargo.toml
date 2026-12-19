@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Chase Fiore
+
+[package]
+name = "anyway-card-kcore"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+description = "The Rust core of the Anyway Card for Windows: the card clock, the rings and sample conversion, no_std, linked into the kernel driver"
+repository = "https://github.com/Anyway-Audio/anyway-stream"
+homepage = "https://anyway.audio"
+publish = false
+
+# A workspace of its own: it builds a staticlib with panic = "abort" for
+# the driver, which the main workspace's profiles must not decide.
+[workspace]
+
+[lib]
+crate-type = ["staticlib"]
+path = "src/lib.rs"
+
+[dependencies]
+anyway-card-layout = { path = "../../macos-driver/layout", default-features = false, features = ["libm"] }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+lto = true
+codegen-units = 1
+opt-level = 3
+debug = 1

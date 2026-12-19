@@ -1,0 +1,34 @@
+[package]
+name = "anyway-card-win"
+description = "Test owner for the Anyway Card for Windows: attaches the card's shared region through the control device and loops, steers or fuzzes it (stage 2 gate)."
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories = ["multimedia::audio", "command-line-utilities"]
+publish = false
+
+[[bin]]
+name = "anyway-card-win"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+anyway-card-layout = { version = "=0.2.0-alpha.1", path = "../../macos-driver/layout" }
+
+# The control device is Windows only; elsewhere the tool builds (for the
+# workspace's checks) and says it needs Windows. The ABI mirror and its
+# check against windows-driver/src/ioctl.h run everywhere.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Memory",
+    "Win32_System_Performance",
+    "Win32_System_Threading",
+] }

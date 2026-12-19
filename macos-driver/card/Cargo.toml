@@ -1,6 +1,6 @@
 [package]
 name = "anyway-card"
-version = "0.1.0-alpha.6"
+version = "0.1.0-alpha.7"
 edition = "2021"
 license = "AGPL-3.0-or-later"
 description = "Library for the program that owns the Anyway Card sound card"
@@ -14,5 +14,5 @@ default-target = "aarch64-apple-darwin"
 targets = ["aarch64-apple-darwin", "x86_64-apple-darwin"]
 
 [dependencies]
-anyway-card-layout = { path = "../layout", version = "=0.1.0-alpha.5" }
+anyway-card-layout = { path = "../layout", version = "=0.2.0-alpha.1" }
 libc = "0.2"

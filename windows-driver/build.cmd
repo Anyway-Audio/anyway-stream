@@ -2,9 +2,10 @@
 rem SPDX-License-Identifier: AGPL-3.0-or-later
 rem Copyright (C) 2026 Chase Fiore
 rem
-rem Anyway Card for Windows, STAGE 1 (builds with the EWDK; not yet loaded).
+rem Anyway Card for Windows, STAGE 2.
 rem
-rem Builds AnywayCard.sys (x64), checks the INF with InfVerif /w and gathers
+rem Builds the Rust core (core\, a no_std staticlib) with cargo, then
+rem AnywayCard.sys (x64) linked with it, checks the INF with InfVerif /w and gathers
 rem the driver package (the .sys, the stamped .inf and the unsigned .cat) in
 rem build\<Configuration>\package. Run it inside an EWDK build environment
 rem (the ISO's LaunchBuildEnv.cmd), from any folder:
@@ -12,7 +13,8 @@ rem
 rem   build.cmd            Release
 rem   build.cmd debug      Debug
 rem
-rem Signing is not done here: README.md, "Test signing".
+rem cargo (stable Rust with the x86_64-pc-windows-msvc target) must be on
+rem PATH. Signing is not done here: README.md, "Test signing".
 
 setlocal
 cd /d "%~dp0"
@@ -25,6 +27,30 @@ if errorlevel 1 (
 
 set "CONFIG=Release"
 if /i "%~1"=="debug" set "CONFIG=Debug"
+
+where cargo >nul 2>nul
+if errorlevel 1 (
+    echo build.cmd: cargo is not on PATH.
+    exit /b 1
+)
+rem Always the release profile: panic=abort, LTO, and no panic path left
+rem (core\check-panic-free.sh). No control-flow-guard flag: the core needs
+rem no CFG metadata, since it makes no indirect call or jump and is never
+rem called indirectly (the C side calls it directly); check-panic-free.sh
+rem checks that in CI. With the flag the staticlib pulled in
+rem __CxxFrameHandler3, which a driver cannot link.
+rem Build scripts of dependencies (libm's) are user-mode programs: they
+rem need the SDK's user-mode libraries, which the EWDK environment does not
+rem put on LIB. Only for this step.
+set "CARGO_TARGET_DIR=%CD%\core\target"
+set "DRIVER_LIB=%LIB%"
+set "LIB=%LIB%;%WindowsSdkDir%Lib\%Version_Number%\um\x64;%WindowsSdkDir%Lib\%Version_Number%\ucrt\x64"
+cargo build --manifest-path core\Cargo.toml --locked --release --target x86_64-pc-windows-msvc
+if errorlevel 1 (
+    echo build.cmd: the Rust core failed to build.
+    exit /b 1
+)
+set "LIB=%DRIVER_LIB%"
 
 msbuild AnywayCard.vcxproj /nologo /m /p:Configuration=%CONFIG% /p:Platform=x64
 if errorlevel 1 (
