@@ -2079,7 +2079,7 @@ impl OrdinaryClock {
     ///
     /// So a host whose pinned leader comes back while another clock serves
     /// should start it at its automatic priority1, wait for
-    /// [`LockState::Locked`](crate::follower::LockState::Locked) (or for it
+    /// [`LockState::Locked`] (or for it
     /// to serve, if it hears no one), and only then pin it: it takes the
     /// lead carrying the serving clock's time, and nothing on the network
     /// steps. Pinned from the start, it would lead before locking and step
