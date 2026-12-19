@@ -4937,14 +4937,18 @@ mod tests {
         // on, counted.
         let mut p = writing_card(288);
         p.writing_for(100 * MS, Some(60));
-        let now = p.clock.get();
-        let present = p.bench.engine.card.frame_at(now) as u64;
-        p.bench.engine.card.write_to(present - 250);
-        p.bench.engine.card.freeze(now);
+        // The writes stall; 4 ms in, the reads stop short and the send is
+        // put off; then the card's frame stops too.
+        p.writing_for(4 * MS, None);
+        assert!(p.bench.engine.out_short > 0);
+        let put_off = p.bench.shared.sends_put_off.load(Ordering::Relaxed);
+        assert_eq!(put_off, 1);
+        p.bench.engine.card.freeze(p.clock.get());
         let before = p.cuts();
         p.writing_for(50 * MS, None);
         let shared = &p.bench.shared;
         assert_eq!(shared.output_waits_given_up.load(Ordering::Relaxed), 1);
+        assert_eq!(p.bench.engine.out_short, 0);
         // Put off for at most the 7 ms, then a packet each millisecond.
         assert!(p.cuts() - before >= 40, "{} sent", p.cuts() - before);
     }
