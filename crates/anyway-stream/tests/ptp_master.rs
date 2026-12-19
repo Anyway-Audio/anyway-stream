@@ -144,11 +144,25 @@ fn serving_child() {
     let (identity, base, seconds) = (words[0] as u8, words[1] as u16, words[2] as i64);
     // The domain, if given (0 otherwise, as before it could be).
     let domain = words.get(3).map_or(0, |&d| d as u8);
+    // For how many seconds, if any, its Announce says its time is
+    // traceable: PTP timescale (always), timeTraceable and
+    // frequencyTraceable, accuracy 100 ns (0x21).
+    let traceable_s = words.get(4).map_or(0, |&s| s as i64);
+    if traceable_s > 0 {
+        anyway_stream::ordinary_clock::set_announce_for_tests(Some((0x0030, 0x21)));
+    }
     let delta = local_to_mono();
     let service = start(base, PtpConfig::serve_if_alone(domain), identity);
     let until = local_now_ns() + seconds * SECOND;
+    let traceable_until = local_now_ns() + traceable_s * SECOND;
+    let mut traceable = traceable_s > 0;
     let mut cursor = 0;
     while local_now_ns() < until {
+        if traceable && local_now_ns() >= traceable_until {
+            anyway_stream::ordinary_clock::set_announce_for_tests(None);
+            traceable = false;
+            println!("ptp-child-event no longer traceable");
+        }
         for timed in service.events(&mut cursor) {
             println!("ptp-child-event {:?}", timed.event);
         }
@@ -189,6 +203,18 @@ impl Server {
 
     /// As [`Server::spawn`], serving in `domain`.
     fn spawn_in(identity: u8, base: u16, seconds: u64, domain: u8) -> Server {
+        Server::spawn_traceable(identity, base, seconds, domain, 0)
+    }
+
+    /// As [`Server::spawn_in`], its Announce saying its time is traceable
+    /// for the first `traceable_s` seconds.
+    fn spawn_traceable(
+        identity: u8,
+        base: u16,
+        seconds: u64,
+        domain: u8,
+        traceable_s: u64,
+    ) -> Server {
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args([
                 "serving_child",
@@ -197,7 +223,10 @@ impl Server {
                 "--nocapture",
                 "--test-threads=1",
             ])
-            .env(CHILD, format!("{identity},{base},{seconds},{domain}"))
+            .env(
+                CHILD,
+                format!("{identity},{base},{seconds},{domain},{traceable_s}"),
+            )
             .stdout(Stdio::piped())
             .spawn()
             .expect("the serving child starts");
@@ -977,4 +1006,106 @@ fn every_level_is_sent_and_received_exact_when_timed_by_st_2059_2_ptp() {
             );
         }
     }
+}
+
+/// SMPTE ST 2110-10 clause 8.2, end to end: a sender following, under the
+/// ST 2059-2 profile, a grandmaster whose Announce says its time is
+/// traceable (PTP timescale, timeTraceable, accuracy 100 ns) describes the
+/// stream on both legs by the grandmaster and domain, then traceable time;
+/// when the grandmaster stops saying so, a new version names it only. With
+/// `name_grandmaster`, a second session never says traceable.
+#[test]
+#[ignore = "two processes serving PTP on loopback; set ANYWAY_STREAM_PTP_TESTS=1 and pass --ignored"]
+fn a_live_sender_says_traceable_time_while_its_grandmaster_does_on_both_legs() {
+    use anyway_stream::send_session::{SecondaryLeg, SendConfig, SendSession, Tone};
+    if !enabled() {
+        return;
+    }
+    let base = 42010;
+    // Traceable for its first 12 s.
+    let server = Server::spawn_traceable(SERVER, base, 60, 127, 12);
+    server.wait_serving(15);
+    let mut config = PtpConfig::follow(PtpProfile::St2059_2.default_domain());
+    config.profile = PtpProfile::St2059_2;
+    let follower = Arc::new(start(base, config, FOLLOWER));
+    wait_locked(&follower, 10).expect("locked within 10 s");
+
+    let open = |name_grandmaster: bool, last: u8| {
+        let mut send = SendConfig::new("traceable test", 2);
+        send.destination = Some(Ipv4Addr::new(239, 69, 232, last));
+        let mut leg = SecondaryLeg::new(Ipv4Addr::LOCALHOST);
+        leg.destination = Some(Ipv4Addr::new(239, 69, 232, last + 100));
+        send.secondary = Some(leg);
+        send.domain = 127;
+        send.name_grandmaster = name_grandmaster;
+        let model = follower.clock().expect("locked");
+        SendSession::open(Ipv4Addr::LOCALHOST, send, Some(follower.clone()), model)
+            .expect("a two-leg session opens on the follower's clock")
+    };
+    let named = format!(
+        "a=ts-refclk:ptp=IEEE1588-2008:{}:127\r\n",
+        ClockIdentity([SERVER; 8])
+    );
+    let traceable = "a=ts-refclk:ptp=IEEE1588-2008:traceable\r\n";
+    let both = format!("{named}{traceable}");
+    let mut session = open(false, 1);
+    let mut named_only = open(true, 2);
+    let mut tone = Tone::new(1000.0, -20.0, 48_000, 2);
+    // Sends on both sessions until `done` says so of the first, or `limit_s`.
+    let mut send_until = |session: &mut SendSession,
+                          other: &mut SendSession,
+                          limit_s: i64,
+                          done: &dyn Fn(&str) -> bool| {
+        let until = local_now_ns() + limit_s * SECOND;
+        let mut changed = 0;
+        while local_now_ns() < until && !done(session.description()) {
+            changed += session.send_next(&mut tone).grandmaster_changed as u32;
+            other.send_next(&mut tone);
+        }
+        changed
+    };
+    // Traceable: said, after the named line, on each leg; at open, or
+    // once the follower has read the master's Announce.
+    send_until(&mut session, &mut named_only, 5, &|d| {
+        d.matches(&both).count() == 2
+    });
+    let description = session.description().to_string();
+    assert_eq!(
+        description.matches(&both).count(),
+        2,
+        "named then traceable on each leg:\n{description}"
+    );
+    assert_eq!(description.matches("a=ts-refclk:").count(), 4);
+    let version = |d: &str| {
+        d.lines()
+            .find_map(|l| l.strip_prefix("o=- "))
+            .and_then(|l| l.split(' ').nth(1))
+            .and_then(|v| v.parse::<u64>().ok())
+            .expect("an o= line")
+    };
+    let traceable_version = version(&description);
+    assert!(
+        !named_only.description().contains("traceable"),
+        "name_grandmaster: never traceable"
+    );
+    assert_eq!(named_only.description().matches(&named).count(), 2);
+
+    // The master stops saying so (12 s after it started): a new version,
+    // naming it only, on both legs.
+    let changed = send_until(&mut session, &mut named_only, 20, &|d| {
+        !d.contains("traceable")
+    });
+    let description = session.description().to_string();
+    assert!(
+        !description.contains("traceable"),
+        "no longer traceable within 20 s:\n{description}"
+    );
+    assert_eq!(description.matches(&named).count(), 2, "{description}");
+    assert!(version(&description) > traceable_version);
+    assert!(changed >= 1, "said as a change of the description");
+    println!(
+        "measured: traceable at version {traceable_version}, named only at version {}",
+        version(&description)
+    );
+    drop(server);
 }

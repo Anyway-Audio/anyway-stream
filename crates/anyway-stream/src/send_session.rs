@@ -405,11 +405,12 @@ pub struct SendConfig {
     /// time is traceable. `false` unless changed: a stream timed by a
     /// grandmaster whose Announce says its time is traceable (ST 2110-10
     /// clause 8.2: PTP timescale, timeTraceable, clockAccuracy 250 ns or
-    /// better; [`GrandmasterQuality::signals_traceable`]) is described
-    /// `a=ts-refclk:ptp=IEEE1588-2008:traceable`, as clause 8.2 requires,
-    /// and otherwise by its grandmaster and domain. `true` keeps the
-    /// grandmaster form whatever the grandmaster says, for receivers that
-    /// need one named.
+    /// better; [`GrandmasterQuality::signals_traceable`]) is described by
+    /// its grandmaster and domain (as AES67-2018 clause 8.2 requires) and
+    /// then, on a second line, `a=ts-refclk:ptp=IEEE1588-2008:traceable`
+    /// (as ST 2110-10 clause 8.2 requires); otherwise by its grandmaster
+    /// and domain only. `true` leaves out the traceable line whatever the
+    /// grandmaster says, for receivers that take only one `ts-refclk`.
     pub name_grandmaster: bool,
 }
 
@@ -875,12 +876,15 @@ struct Announcement {
     hash: u16,
     /// How many new descriptions did not fit, and were not announced.
     overflows: u64,
-    /// The clock whose description did not fit, so that it is not tried
-    /// (and counted, and a version taken) again on every packet.
-    refused: Option<RefClock>,
-    /// The PTP domain a grandmaster is named in, kept while the stream is
-    /// described as traceable (which names none).
+    /// The clock (and whether traceable) whose description did not fit,
+    /// so that it is not tried (and counted, and a version taken) again
+    /// on every packet.
+    refused: Option<(RefClock, bool)>,
+    /// The PTP domain a grandmaster is named in.
     domain: u8,
+    /// Whether the description says the stream's time is traceable too,
+    /// on a second `ts-refclk` line ([`StreamInfo::write_sdp_traceable`]).
+    traceable: bool,
     /// The `a=fmtp` parameters, written into every description.
     parameters: FormatParameters,
 }
@@ -920,15 +924,14 @@ fn drop_unicast_ttl(sdp: &mut [u8], mut len: usize) -> usize {
     len
 }
 
-/// Whether a stream is timed by PTP: named by its grandmaster, or as
-/// traceable time.
+/// Whether a stream is timed by PTP, named by its grandmaster.
 fn is_ptp(clock: &RefClock) -> bool {
-    matches!(clock, RefClock::Ptp { .. } | RefClock::PtpTraceable)
+    matches!(clock, RefClock::Ptp { .. })
 }
 
 /// Whether a stream timed by a grandmaster of `quality` is to be described
-/// as traceable: [`GrandmasterQuality::signals_traceable`], unless the
-/// grandmaster is always to be named.
+/// as traceable too: [`GrandmasterQuality::signals_traceable`], unless
+/// only the grandmaster is to be named.
 fn describe_traceable(quality: Option<GrandmasterQuality>, name_grandmaster: bool) -> bool {
     !name_grandmaster && quality.is_some_and(|q| q.signals_traceable())
 }
@@ -977,12 +980,12 @@ impl Announcement {
                 let (mids, mut streams) = legs.clone().into_parts();
                 streams.iter_mut().for_each(largest);
                 let biggest = Duplicates::new(mids, streams).expect("the same legs, larger");
-                let _ = biggest.write_sdp_with(&mut length, &parameters);
+                let _ = biggest.write_sdp_traceable(&mut length, &parameters);
             }
             None => {
                 let mut biggest = stream.clone();
                 largest(&mut biggest);
-                let _ = biggest.write_sdp_with(&mut length, &parameters);
+                let _ = biggest.write_sdp_traceable(&mut length, &parameters);
             }
         }
         Announcement::make(interface, stream, legs, parameters, length.0)
@@ -1028,6 +1031,7 @@ impl Announcement {
             overflows: 0,
             refused: None,
             domain,
+            traceable: false,
             parameters,
         };
         announcement.render().then_some(announcement)
@@ -1040,9 +1044,13 @@ impl Announcement {
             buf: &mut self.spare[sap::HEADER_LEN..],
             len: 0,
         };
-        let written = match &self.legs {
-            Some(legs) => legs.write_sdp_with(&mut writer, &self.parameters),
-            None => self.stream.write_sdp_with(&mut writer, &self.parameters),
+        let written = match (&self.legs, self.traceable) {
+            (Some(legs), false) => legs.write_sdp_with(&mut writer, &self.parameters),
+            (Some(legs), true) => legs.write_sdp_traceable(&mut writer, &self.parameters),
+            (None, false) => self.stream.write_sdp_with(&mut writer, &self.parameters),
+            (None, true) => self
+                .stream
+                .write_sdp_traceable(&mut writer, &self.parameters),
         };
         if written.is_err() {
             return false;
@@ -1057,7 +1065,7 @@ impl Announcement {
     }
 
     /// Gives every leg the stream's session version and PTP clock (its
-    /// grandmaster, or traceable time). No allocation: the legs are taken
+    /// grandmaster). No allocation: the legs are taken
     /// apart and put back together, and nothing they are checked for
     /// changes.
     fn copy_to_legs(&mut self) {
@@ -1068,7 +1076,7 @@ impl Announcement {
         for leg in &mut streams {
             leg.session_version = self.stream.session_version;
             if is_ptp(&leg.ref_clock) && is_ptp(&self.stream.ref_clock) {
-                // A `Ptp` or `PtpTraceable`: no allocation to clone.
+                // A `Ptp`: no allocation to clone.
                 leg.ref_clock = self.stream.ref_clock.clone();
             }
         }
@@ -1085,9 +1093,9 @@ impl Announcement {
     }
 
     /// Records the stream's PTP clock as the service now has it: named by
-    /// `grandmaster` (in the stream's domain), or, when `traceable`,
-    /// described as traceable time (SMPTE ST 2110-10 clause 8.2), which
-    /// names no grandmaster. A change is a new version of the
+    /// `grandmaster` (in the stream's domain), and, when `traceable`,
+    /// described as traceable time too (SMPTE ST 2110-10 clause 8.2), on a
+    /// second line. A change of either is a new version of the
     /// description. False if that changed nothing, the stream is not
     /// timed by PTP, or the new description did not fit (the old one is
     /// kept, and counted). No allocation.
@@ -1100,28 +1108,28 @@ impl Announcement {
         if !is_ptp(&self.stream.ref_clock) {
             return false;
         }
-        let wanted = if traceable {
-            RefClock::PtpTraceable
-        } else {
-            RefClock::Ptp {
-                grandmaster,
-                domain: self.domain,
-            }
+        let wanted = RefClock::Ptp {
+            grandmaster,
+            domain: self.domain,
         };
-        if self.stream.ref_clock == wanted || self.refused.as_ref() == Some(&wanted) {
+        if (self.stream.ref_clock == wanted && self.traceable == traceable)
+            || self.refused.as_ref() == Some(&(wanted.clone(), traceable))
+        {
             return false;
         }
         let version = self.stream.session_version;
         let before = std::mem::replace(&mut self.stream.ref_clock, wanted.clone());
+        let was_traceable = std::mem::replace(&mut self.traceable, traceable);
         self.stream.session_version = raise(record, version);
         self.copy_to_legs();
         if self.render() {
             self.refused = None;
             return true;
         }
-        self.refused = Some(wanted);
+        self.refused = Some((wanted, traceable));
         // Back to what is announced (the version taken is left unused).
         self.stream.ref_clock = before;
+        self.traceable = was_traceable;
         self.stream.session_version = version;
         self.copy_to_legs();
         self.overflows += 1;
@@ -1130,14 +1138,13 @@ impl Announcement {
 
     /// Describes the stream as traceable from the start, before it is
     /// first announced: the same version, as nothing was announced yet.
-    /// A traceable description is shorter than any naming a grandmaster,
-    /// so it fits.
+    /// The room made is for the largest description with the traceable
+    /// line, so it fits.
     fn traceable_from_the_start(&mut self) {
         if !is_ptp(&self.stream.ref_clock) {
             return;
         }
-        self.stream.ref_clock = RefClock::PtpTraceable;
-        self.copy_to_legs();
+        self.traceable = true;
         let fitted = self.render();
         debug_assert!(fitted, "a traceable description fits");
     }
@@ -3151,12 +3158,12 @@ pub(crate) mod tests {
         assert_eq!(announcement.hash, sap::id_hash(&sdp));
     }
 
-    /// ST 2110-10 clause 8.2: a grandmaster whose time is traceable is
-    /// described as traceable time, which names none; when it no longer
-    /// is, the grandmaster and the domain are named again. Each change is
-    /// a new version; a new grandmaster while traceable changes nothing.
+    /// ST 2110-10 clause 8.2 with AES67-2018 clause 8.2: a grandmaster
+    /// whose time is traceable is still named, with its domain, and the
+    /// traceable line follows; when it no longer is, the traceable line
+    /// goes. Each change, and each new grandmaster, is a new version.
     #[test]
-    fn traceable_time_is_described_as_such_and_named_again_when_it_ends() {
+    fn traceable_time_is_said_after_the_named_grandmaster_and_dropped_when_it_ends() {
         let mut stream = ptp_stream(1, 41);
         stream.ref_clock = RefClock::Ptp {
             grandmaster: ClockIdentity([1; 8]),
@@ -3170,21 +3177,31 @@ pub(crate) mod tests {
 
         assert!(announcement.follow_clock(ClockIdentity([1; 8]), true, &record));
         assert_eq!(announcement.stream.session_version, 42);
-        assert_eq!(announcement.stream.ref_clock, RefClock::PtpTraceable);
         let sdp = std::str::from_utf8(&announcement.packet()[sap::HEADER_LEN..]).unwrap();
         assert!(
-            sdp.contains("a=ts-refclk:ptp=IEEE1588-2008:traceable\r\n"),
-            "{sdp}"
+            sdp.contains(
+                "a=ts-refclk:ptp=IEEE1588-2008:01-01-01-01-01-01-01-01:127\r\n\
+                 a=ts-refclk:ptp=IEEE1588-2008:traceable\r\n"
+            ),
+            "named, then traceable"
         );
-        assert!(!sdp.contains("01-01-01-01"), "{sdp}");
-
-        // Another traceable grandmaster: the description is the same.
-        assert!(!announcement.follow_clock(ClockIdentity([2; 8]), true, &record));
+        // The same again: nothing.
+        assert!(!announcement.follow_clock(ClockIdentity([1; 8]), true, &record));
         assert_eq!(announcement.stream.session_version, 42);
 
-        // No longer traceable: named again, in the stream's own domain.
-        assert!(announcement.follow_clock(ClockIdentity([2; 8]), false, &record));
+        // Another traceable grandmaster: named, a new version.
+        assert!(announcement.follow_clock(ClockIdentity([2; 8]), true, &record));
         assert_eq!(announcement.stream.session_version, 43);
+        let sdp = std::str::from_utf8(&announcement.packet()[sap::HEADER_LEN..]).unwrap();
+        assert!(
+            sdp.contains("02-02-02-02-02-02-02-02:127\r\n"),
+            "the new one named"
+        );
+        assert!(sdp.contains(":traceable\r\n"), "still traceable");
+
+        // No longer traceable: the traceable line goes.
+        assert!(announcement.follow_clock(ClockIdentity([2; 8]), false, &record));
+        assert_eq!(announcement.stream.session_version, 44);
         assert_eq!(
             announcement.stream.ref_clock,
             RefClock::Ptp {
@@ -3193,7 +3210,8 @@ pub(crate) mod tests {
             }
         );
         let sdp = std::str::from_utf8(&announcement.packet()[sap::HEADER_LEN..]).unwrap();
-        assert!(sdp.contains("02-02-02-02-02-02-02-02:127\r\n"), "{sdp}");
+        assert!(sdp.contains("02-02-02-02-02-02-02-02:127\r\n"), "named");
+        assert!(!sdp.contains("traceable"), "no longer traceable");
         assert_eq!(announcement.overflows, 0);
     }
 
@@ -3228,8 +3246,9 @@ pub(crate) mod tests {
             sdp.matches("a=ts-refclk:ptp=IEEE1588-2008:traceable")
                 .count(),
             2,
-            "{sdp}"
+            "one traceable line a leg"
         );
+        assert_eq!(sdp.matches("a=ts-refclk:").count(), 4, "and one named");
         let before = EVENTS.with(Cell::get);
         COUNTING.with(|c| c.set(true));
         let record = AtomicU64::new(0);
@@ -3240,10 +3259,19 @@ pub(crate) mod tests {
         COUNTING.with(|c| c.set(false));
         assert_eq!(EVENTS.with(Cell::get) - before, 0, "no allocation");
         for leg in announcement.legs.as_ref().unwrap().streams() {
-            assert_eq!(leg.ref_clock, RefClock::PtpTraceable);
+            assert_eq!(
+                leg.ref_clock,
+                RefClock::Ptp {
+                    grandmaster: ClockIdentity([51; 8]),
+                    domain: 0
+                }
+            );
             assert_eq!(leg.session_version, 141);
         }
+        assert!(announcement.traceable);
         assert!(announcement.follow_clock(ClockIdentity([9; 8]), false, &record));
+        let sdp = std::str::from_utf8(&announcement.packet()[sap::HEADER_LEN..]).unwrap();
+        assert!(!sdp.contains("traceable"), "traceable no longer said");
         for leg in announcement.legs.as_ref().unwrap().streams() {
             assert_eq!(
                 leg.ref_clock,

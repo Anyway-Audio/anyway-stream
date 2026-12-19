@@ -87,10 +87,17 @@ fn stream(origin: Ipv4Addr, destination: Ipv4Addr) -> StreamInfo {
 }
 
 /// Waits until `done`, or 10 s: a deadline, not a sleep, so that a slow
-/// machine only takes longer.
-fn wait_for(mut done: impl FnMut() -> bool) {
+/// machine only takes longer. Whether `done` came: a caller that needs it
+/// asserts it, or (as [`loop_back`]) counts what did not come.
+fn wait_for(mut done: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !done() && Instant::now() < deadline {
+    loop {
+        if done() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
         std::thread::sleep(Duration::from_millis(5));
     }
 }
@@ -1070,11 +1077,30 @@ fn every_combination_of_table_3_is_received_exact() {
         })
         .collect();
     assert_eq!(modes.len(), 8 + 4 + 64 + 32);
+    // Every packet sent is received: none lost. Loopback drops a packet
+    // only when the machine is starved (a socket buffer overrun), not for
+    // anything the stream does, so a combination that lost any is sent
+    // once more, and must lose none then; what the first try lost is
+    // printed.
+    let lost_on_a_try = |group: Ipv4Addr, mode: Mode| {
+        let mut received = 0;
+        let (_, _, sent) = loop_back_checking(group, mode, 0.2, |receiver| {
+            received = receiver.counts().packets;
+        });
+        sent.saturating_sub(received)
+    };
     for (chunk, modes) in modes.chunks(4).enumerate() {
         std::thread::scope(|scope| {
             for (i, &mode) in modes.iter().enumerate() {
                 let group = Ipv4Addr::new(239, 69, 230, (chunk * 4 + i) as u8);
-                scope.spawn(move || loop_back(group, mode, 0.2));
+                scope.spawn(move || {
+                    let lost = lost_on_a_try(group, mode);
+                    if lost > 0 {
+                        println!("measured: {mode:?}: {lost} lost on the first try");
+                        let lost = lost_on_a_try(group, mode);
+                        assert_eq!(lost, 0, "{mode:?}: packets lost on two tries");
+                    }
+                });
             }
         });
     }

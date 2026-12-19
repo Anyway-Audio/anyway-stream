@@ -29,7 +29,7 @@ use anyway_card_bridge::RateMismatch;
 use anyway_stream::am824::{Am824Counts, FallbackReason, PairReason, PairState, SequenceStatus};
 use anyway_stream::anchor::ReceiveEvent;
 use anyway_stream::browse::{Browser, Lookup, SessionKey, StreamEvent, Via};
-use anyway_stream::capture::{CaptureSource, DEFAULT_CAPTURE_DELAY_MS};
+use anyway_stream::capture::{self, CaptureSource, DEFAULT_CAPTURE_DELAY_MS};
 use anyway_stream::clock::{ClockModel, MediaClock};
 use anyway_stream::follower::LockState;
 use anyway_stream::net::{self, local_now_ns, LinkKind};
@@ -427,15 +427,17 @@ enum Command {
         #[arg(long, value_name = "ORDER", value_parser = parse_channel_order)]
         channel_order: Option<ChannelOrder>,
         /// Say in an a=fmtp line that the timestamps are made anew when
-        /// sent (TSMODE=NEW) and the transmission delay, the packet time
-        /// (TSDELAY, in µs) (SMPTE ST 2110-10 clause 8.7). Not said by
+        /// sent (TSMODE=NEW) and the transmission delay (TSDELAY, in µs:
+        /// the packet time, and with --input the capture delay too)
+        /// (SMPTE ST 2110-10 clause 8.7). Not with --card. Not said by
         /// default (receivers then presume NEW)
         #[arg(long)]
         timestamp_mode: bool,
-        /// Always name the PTP grandmaster in the description. By default
-        /// a stream timed by a grandmaster whose time is traceable (PTP
-        /// timescale, timeTraceable, accuracy 250 ns or better) is
-        /// described as traceable, as SMPTE ST 2110-10 clause 8.2 requires
+        /// Name the PTP grandmaster only. By default a stream timed by a
+        /// grandmaster whose time is traceable (PTP timescale,
+        /// timeTraceable, accuracy 250 ns or better) is described by the
+        /// grandmaster and then, on a second ts-refclk line, as traceable,
+        /// as SMPTE ST 2110-10 clause 8.2 requires
         #[arg(long)]
         name_grandmaster: bool,
     },
@@ -3352,20 +3354,41 @@ struct Describing {
 
 impl Describing {
     /// The `a=fmtp` parameters: the channel order given; with
-    /// `--timestamp-mode`, TSMODE=NEW and TSDELAY the packet time in whole
-    /// µs, rounded up. A packet leaves when its last frame is due, so its
-    /// timestamp (its first frame's) is about one packet time before it
-    /// leaves; the lateness of the send itself, tens of µs, is not
-    /// counted.
-    fn parameters(&self, format: SendFormat) -> FormatParameters {
+    /// `--timestamp-mode`, TSMODE=NEW and TSDELAY in whole µs, rounded up:
+    /// the time from a packet's timestamp to its send (ST 2110-10 clause
+    /// 7.8). A packet leaves when its last frame is due, so for a tone that
+    /// is one packet time; a captured packet's timestamp is its capture
+    /// instant, and it is sent the capture delay later, so with `--input`
+    /// that delay is added ([`capture::delay_frames`]). The lateness of the
+    /// send itself, tens of µs, is not counted. With `--card` the time
+    /// from a program's playing to the send is not known here, and
+    /// `--timestamp-mode` is refused.
+    fn parameters(
+        &self,
+        format: SendFormat,
+        source: &Source,
+    ) -> std::result::Result<FormatParameters, &'static str> {
         let mut parameters = FormatParameters::default();
         parameters.channel_order = self.channel_order.clone();
         if self.timestamp_mode {
+            let held = match source {
+                Source::Tone { .. } => 0,
+                Source::Input { delay_ms, .. } => {
+                    capture::delay_frames(*delay_ms, format.rate).max(0) as u64
+                }
+                Source::Card(_) => {
+                    return Err(
+                        "--timestamp-mode cannot be used with --card: the delay from a \
+                         program's playing to the send (TSDELAY) is not known",
+                    )
+                }
+            };
             parameters.timestamp_mode = Some(TimestampMode::New);
-            let us = (u64::from(format.frames) * 1_000_000).div_ceil(u64::from(format.rate));
-            parameters.timestamp_delay_us = Some(us as u32);
+            let frames = u64::from(format.frames) + held;
+            let us = (frames * 1_000_000).div_ceil(u64::from(format.rate));
+            parameters.timestamp_delay_us = Some(u32::try_from(us).unwrap_or(u32::MAX));
         }
-        parameters
+        Ok(parameters)
     }
 }
 
@@ -3392,7 +3415,8 @@ fn send(
     describing: Describing,
 ) -> Result<()> {
     send_session::check_format(format.rate, format.encoding, channels, format.frames)?;
-    // Refused before waiting for a lock, as the session would refuse it.
+    // Refused before waiting for a lock, as the session would refuse them.
+    let format_parameters = describing.parameters(format, &source)?;
     if let Some(order) = &describing.channel_order {
         if order.channels() != u32::from(channels) {
             Err(send_session::SendError::ChannelOrder {
@@ -3426,7 +3450,7 @@ fn send(
     config.frames_per_packet = format.frames;
     config.secondary = secondary;
     config.payload_type = payload_type;
-    config.format_parameters = describing.parameters(format);
+    config.format_parameters = format_parameters;
     config.name_grandmaster = describing.name_grandmaster;
     let packet_ns = i64::from(format.frames) * 1_000_000_000 / i64::from(format.rate);
     let mut session = SendSession::open(interface, config, ptp.clone(), model)?;
@@ -5512,8 +5536,15 @@ mod tests {
         };
         // By default: nothing written, the grandmaster's form chosen by
         // traceability.
+        let tone = Source::Tone {
+            frequency: 1000.0,
+            level_db: -20.0,
+        };
         let plain = parsed(&[]);
-        assert!(plain.parameters(format(48_000, 48)).is_empty());
+        assert!(plain
+            .parameters(format(48_000, 48), &tone)
+            .unwrap()
+            .is_empty());
         assert!(!plain.name_grandmaster);
 
         let asked = parsed(&[
@@ -5523,20 +5554,43 @@ mod tests {
             "--name-grandmaster",
         ]);
         assert!(asked.name_grandmaster);
-        let parameters = asked.parameters(format(48_000, 48));
+        let parameters = asked.parameters(format(48_000, 48), &tone).unwrap();
         assert_eq!(
             parameters.to_string(),
             "channel-order=SMPTE2110.(51,ST); TSMODE=NEW; TSDELAY=1000"
         );
-        // TSDELAY is the packet time, rounded up to whole µs.
+        // For a tone TSDELAY is the packet time, rounded up to whole µs.
+        let delay =
+            |format, source: &Source| asked.parameters(format, source).unwrap().timestamp_delay_us;
+        assert_eq!(delay(format(48_000, 6), &tone), Some(125));
+        assert_eq!(delay(format(44_100, 48), &tone), Some(1089));
+        // Captured: the capture delay too (ST 2110-10 clause 7.8), as the
+        // capture source holds it back, in frames of the stream.
+        let input = |delay_ms| Source::Input {
+            device: None,
+            delay_ms,
+        };
         assert_eq!(
-            asked.parameters(format(48_000, 6)).timestamp_delay_us,
-            Some(125)
+            delay(format(48_000, 48), &input(DEFAULT_CAPTURE_DELAY_MS)),
+            Some(1000 + (DEFAULT_CAPTURE_DELAY_MS * 1000.0).round() as u32)
         );
-        assert_eq!(
-            asked.parameters(format(44_100, 48)).timestamp_delay_us,
-            Some(1089)
-        );
+        assert_eq!(delay(format(48_000, 6), &input(25.0)), Some(25_125));
+        // 2.5 ms at 44.1 kHz: 110 frames (110.25 rounded), with 44 of the
+        // packet, 154 frames: 3,492.06 µs, rounded up.
+        assert_eq!(delay(format(44_100, 44), &input(2.5)), Some(3493));
+        // From a card the delay is not known: refused, as the CLI says.
+        let card = Source::Card(CardAsk {
+            name: "Anyway".into(),
+            cycle_ms: 5,
+            mismatch: RateMismatch::Keep,
+            force_shared: false,
+        });
+        let error = asked.parameters(format(48_000, 48), &card).unwrap_err();
+        assert!(error.contains("--card"), "{error}");
+        // Without --timestamp-mode a card is fine.
+        assert!(parsed(&["--channel-order", "51,ST"])
+            .parameters(format(48_000, 48), &card)
+            .is_ok());
         // The convention may be written out; a symbol not in Table 1 is
         // refused at parse.
         let written = parsed(&["--channel-order", "SMPTE2110.(M,M)"]);

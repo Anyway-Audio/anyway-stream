@@ -271,7 +271,7 @@ impl CaptureSource {
             packet_frames,
             pick: pick.to_vec(),
             block: vec![0.0; packet_frames as usize * device_channels],
-            delay_frames: (delay_ms * stream_rate as f64 / 1000.0).round() as i64,
+            delay_frames: delay_frames(delay_ms, stream_rate),
             peak: 0.0,
             margin_frames: i32::MAX,
             mismatched: 0,
@@ -306,6 +306,15 @@ impl CaptureSource {
         let margin = std::mem::replace(&mut self.margin_frames, i32::MAX);
         (margin != i32::MAX).then(|| margin as f64 * 1000.0 / self.device_rate as f64)
     }
+}
+
+/// How many frames of the stream a [`CaptureSource`] made with a capture
+/// delay of `delay_ms` keeps between capture and send: each packet's
+/// timestamp is its first frame's capture instant, and it is sent this
+/// many frames after that (plus the packet time, as a packet leaves when
+/// its last frame is due).
+pub fn delay_frames(delay_ms: f64, stream_rate: u32) -> i64 {
+    (delay_ms * stream_rate as f64 / 1000.0).round() as i64
 }
 
 impl PacketSource for CaptureSource {

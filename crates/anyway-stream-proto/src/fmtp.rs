@@ -139,6 +139,9 @@ pub enum ChannelOrderError {
     TooMany,
     /// Not written `SMPTE2110.(<symbol>,...)`.
     Syntax,
+    /// A [`ChannelGroup::Undefined`] group of no channels or of more than
+    /// 64: Table 1 has `U01` to `U64` only (the count given).
+    UndefinedCount(u8),
 }
 
 impl fmt::Display for ChannelOrderError {
@@ -155,6 +158,10 @@ impl fmt::Display for ChannelOrderError {
             ChannelOrderError::Syntax => {
                 f.write_str("a channel order is written SMPTE2110.(<symbol>,<symbol>,...)")
             }
+            ChannelOrderError::UndefinedCount(n) => write!(
+                f,
+                "an undefined group of {n} channels: SMPTE ST 2110-30 Table 1 has U01 to U64"
+            ),
         }
     }
 }
@@ -169,6 +176,12 @@ impl ChannelOrder {
         }
         if groups.len() > MAX_GROUPS {
             return Err(ChannelOrderError::TooMany);
+        }
+        if let Some(&ChannelGroup::Undefined(n)) = groups
+            .iter()
+            .find(|g| matches!(g, ChannelGroup::Undefined(n) if !(1..=64).contains(n)))
+        {
+            return Err(ChannelOrderError::UndefinedCount(n));
         }
         Ok(ChannelOrder { groups })
     }
@@ -322,8 +335,9 @@ pub struct FormatParameters {
     /// 2110-10 clauses 7.8 and 8.7), when given.
     pub timestamp_delay_us: Option<u32>,
     /// `MAXUDP`: the largest UDP datagram in the stream, in octets, when
-    /// it may be over 1,460 (ST 2110-10 clauses 6.4 and 8.6). Read only:
-    /// this library never sends datagrams over 1,460 octets.
+    /// it may be over 1,460 (ST 2110-10 clauses 6.4 and 8.6). Written
+    /// when given, as given: this library's sender never sends datagrams
+    /// over 1,460 octets, so it has no need to give it.
     pub max_udp: Option<u16>,
 }
 
@@ -333,6 +347,7 @@ impl FormatParameters {
         self.channel_order.is_none()
             && self.timestamp_mode.is_none()
             && self.timestamp_delay_us.is_none()
+            && self.max_udp.is_none()
     }
 
     /// The timestamp mode a receiver takes: as given, or `NEW` when the
@@ -394,8 +409,8 @@ impl FormatParameters {
 
 impl fmt::Display for FormatParameters {
     /// The parameters as an `a=fmtp` line carries them after its format:
-    /// `channel-order=...; TSMODE=...; TSDELAY=...`, those given, in that
-    /// order. Empty when there are none. (`MAXUDP` is never written.)
+    /// `channel-order=...; TSMODE=...; TSDELAY=...; MAXUDP=...`, those
+    /// given, in that order. Empty when there are none.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut first = true;
         let mut separate = |f: &mut fmt::Formatter<'_>| {
@@ -418,6 +433,10 @@ impl fmt::Display for FormatParameters {
         if let Some(delay) = self.timestamp_delay_us {
             separate(f)?;
             write!(f, "TSDELAY={delay}")?;
+        }
+        if let Some(max) = self.max_udp {
+            separate(f)?;
+            write!(f, "MAXUDP={max}")?;
         }
         Ok(())
     }
@@ -558,5 +577,32 @@ mod tests {
             "channel-order=SMPTE2110.(M,M,U06); TSMODE=NEW; TSDELAY=1000"
         );
         assert_eq!(FormatParameters::parse(&text), written);
+        written.max_udp = Some(8960);
+        let text = written.to_string();
+        assert!(text.ends_with("; TSDELAY=1000; MAXUDP=8960"), "{text}");
+        assert_eq!(FormatParameters::parse(&text), written);
+        let only = FormatParameters {
+            max_udp: Some(1500),
+            ..FormatParameters::default()
+        };
+        assert!(!only.is_empty());
+        assert_eq!(only.to_string(), "MAXUDP=1500");
+    }
+
+    /// Table 1: an undefined group is `U01` to `U64`; one of no channels
+    /// or of more is refused when built, as when read.
+    #[test]
+    fn an_undefined_group_is_of_1_to_64_channels() {
+        for n in [1, 2, 64] {
+            assert!(ChannelOrder::new(vec![ChannelGroup::Undefined(n)]).is_ok());
+        }
+        for n in [0, 65, 80, 255] {
+            let error = ChannelOrder::new(vec![ChannelGroup::Stereo, ChannelGroup::Undefined(n)])
+                .unwrap_err();
+            assert_eq!(error, ChannelOrderError::UndefinedCount(n));
+            assert!(error.to_string().contains("U01 to U64"), "{error}");
+        }
+        assert!(ChannelOrder::parse("U00").is_err());
+        assert!(ChannelOrder::parse("U65").is_err());
     }
 }

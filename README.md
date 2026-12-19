@@ -14,7 +14,8 @@ What is different about it:
 - **It is written against the text of the standards.** The code has been
   read clause by clause against AES67-2023, SMPTE ST 2110-30, ST 2110-10
   and ST 2059-2, and IEEE 1588-2019. For ST 2110-30 it implements levels
-  A to CX, shown against hardware at Level A only and on loopback for the
+  A to CX, shown against hardware at Level A only (48 kHz, 1 ms, 2
+  channels) and on loopback for the
   rest: [docs/st2110-30.md](docs/st2110-30.md) says clause by clause what
   is met, how it is shown, and what is not covered. Nobody has certified
   it, it does not meet every clause yet, and what is not built is listed
@@ -99,7 +100,7 @@ and [docs/linux-sound-card.md](docs/linux-sound-card.md).
 candidates, then 1.0. 1.0 needs ST 2110-30, ST 2022-7 and Windows support.
 ST 2110-30 is built: levels A to CX for sending and receiving, with the
 ST 2059-2 follower profile, against hardware at Level A only (48 kHz,
-1 ms) and on loopback for the rest; what is met and what is not is in
+1 ms, 2 channels) and on loopback for the rest; what is met and what is not is in
 [docs/st2110-30.md](docs/st2110-30.md). ST 2022-7 is built for sending
 and, in the library only, for receiving, tested on loopback only (see
 "Sending on two networks" below). What is frozen at beta 1:
@@ -1313,15 +1314,18 @@ followed announces.
 A sender says traceable time when its grandmaster does (SMPTE ST 2110-10
 clause 8.2): while the followed grandmaster's Announce says the PTP
 timescale, timeTraceable and a clockAccuracy of 250 ns or better, the
-description has `a=ts-refclk:ptp=IEEE1588-2008:traceable` in place of
-the grandmaster and domain, and names them again when that ends; each
-change is a new version, announced at once (and written again by
-`--sdp-out`). AES67 devices and computers do not say traceable, so with
-them nothing changes. `send --name-grandmaster` keeps the named form.
-Tested with simulated Announces only; no traceable grandmaster has been
-tried. `send --channel-order` (ST 2110-30 clause 6.2.2, for example
+description has a second line, `a=ts-refclk:ptp=IEEE1588-2008:traceable`,
+after the one naming the grandmaster and domain (which AES67-2018 clause
+8.2 requires, and receivers built to it read), and drops it when that
+ends; each change is a new version, announced at once (and written again
+by `--sdp-out`). AES67 devices and computers do not say traceable, so
+with them nothing changes. `send --name-grandmaster` leaves the second
+line out, for receivers that take only one. Tested on loopback, with
+this program's own clock announcing traceable time through a test hook;
+no real traceable grandmaster has been tried. `send --channel-order` (ST 2110-30 clause 6.2.2, for example
 `51,ST`) and `send --timestamp-mode` (`TSMODE=NEW` and `TSDELAY`, ST
-2110-10 clause 8.7) add an `a=fmtp` line; neither is written by default,
+2110-10 clause 8.7: the packet time, and with `--input` the capture
+delay too; refused with `--card`) add an `a=fmtp` line; neither is written by default,
 and no device's reaction to one has been tried.
 
 RAVENNA sessions are found over multicast DNS and their descriptions
