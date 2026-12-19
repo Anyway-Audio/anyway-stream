@@ -4,6 +4,9 @@ How to check Anyway Stream against a real device, what has been checked so far,
 and how to carry on from another machine. Written so that someone (or an
 assistant) starting cold on a Linux laptop has everything needed.
 
+Testing on your own machines instead: [testers/INSTALL.md](testers/INSTALL.md)
+installs the command and the sound cards and says what to report.
+
 ## The bench
 
 - A Dante AVIO USB-C adapter: a 2-in/2-out Dante device with one network

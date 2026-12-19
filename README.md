@@ -49,7 +49,7 @@ library: `anyway-stream = "0.1.0-beta.2"` (with `anyway-stream-audio` 0.1.0-beta
 `anyway-stream-proto` 0.1.0-beta.2 and `anyway-dns` 0.1.0-beta.1). What changed, crate by crate:
 [CHANGELOG.md](CHANGELOG.md).
 
-The command: `cargo install anyway-cli@0.1.0-beta.2`, or build it from
+The command: `cargo install anyway-cli@0.1.0-beta.3`, or build it from
 this repository with `cargo build --release -p anyway-cli` (the program
 is `target/release/anyway`). The first `cargo install` takes minutes: it
 downloads the crates and the crates.io index. The compile itself takes
@@ -76,7 +76,7 @@ then, for example, `anyway card --send "Mac Out@1-2"`. More in
 |---|---|---|---|
 | Linux | In beta 1. Run on real hardware on one machine, an x86-64 laptop with a USB network adapter, kernel 7.3, PipeWire 1.6: on Fedora 44 for the checks of 2026-12-12, on Fedora 45 from 2026-12-13 (the 8-hour receive included). CI: the container image `fedora:45` (pinned by digest), on x86-64. A Raspberry Pi 5 (Debian 13, aarch64, kernel 6.18) has received a hardware sender's stream for ten minutes and a Anyway Stream stream for five with nothing lost (receive only so far). | In beta 1, as the library. | The PipeWire card (`send --card`, `receive --card`, build feature `pipewire`): on its own track, first version, tried on that one machine. |
 | macOS | In beta 1. Run on real hardware on one Mac, on macOS 27.2.1 and 27.3, Apple silicon. Intel Macs never run. CI: GitHub's macOS runner. | In beta 1, as the library. | The Core Audio card (`anyway card`, plug-in in `macos-driver/`): on its own track, single-user Macs only for now. |
-| Windows | Planned, not yet supported (#25). The workspace's tests, the loopback PTP and multicast DNS tests included, pass on one real machine (Windows 11 Pro, x86-64, MSVC toolchain, 2026-12-16), on loopback only; CI runs the same. Never run on a real network. | Planned, not yet supported. Sent and received a stream on loopback on that machine (2026-12-16); never run on a real network. | Planned. Stage 1 of the kernel driver (`windows-driver/`) builds with the EWDK and passed its first gate in a test-signed virtual machine (2026-12-17: loaded, 10 min render and capture, 20 install cycles, Driver Verifier on); not signed for release, no link to the engine yet. |
+| Windows | Planned, not yet supported (#25). The workspace's tests, the loopback PTP and multicast DNS tests included, pass on one real machine (Windows 11 Pro, x86-64, MSVC toolchain, 2026-12-16), on loopback only; CI runs the same. | Planned, not yet supported. Sent and received a stream on loopback on that machine (2026-12-16); since then run on a real network on the maintainer's bench as the Windows card's host, sending and receiving (see "Windows"). | Planned. Stage 1 of the kernel driver (`windows-driver/`) builds with the EWDK and passed its first gate in a test-signed virtual machine (2026-12-17: loaded, 10 min render and capture, 20 install cycles, Driver Verifier on); not signed for release, no link to the engine yet. |
 
 Other Linux distributions: the code builds there in principle, but none has
 been tried. Windows is planned and not yet supported. Intel Macs have never
@@ -109,7 +109,9 @@ devices, other makers' AES67 devices, IGMP-snooping or PTP-aware
 switches, boundary clocks, 96 kHz and up, other Linux distributions and
 macOS versions, Intel Macs, Windows machines), a report helps more than
 anything: [docs/HELP-WANTED.md](docs/HELP-WANTED.md) says what to run and
-what to send. Anyway Stream cannot play encrypted (SRTP) streams: one is
+what to send. To install today's builds of the command and the three sound
+cards (macOS, Linux, and the test-signed Windows driver) and report back:
+[docs/testers/INSTALL.md](docs/testers/INSTALL.md). Anyway Stream cannot play encrypted (SRTP) streams: one is
 marked `!` in `discover` and refused by `receive`, not played as noise.
 When something does not work:
 [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md). Bugs and hardware
@@ -1649,8 +1651,11 @@ What exists today:
 
 What does not exist yet:
 
-- The command has not been run on Windows on a real network: no stream
-  has been sent, received or timed there except on loopback. On
+- The command has run on a real network on Windows only on the
+  maintainer's bench, as the host of the Windows card (`anyway card`,
+  not in a published release yet), sending and receiving, and with
+  the input-gap issue below on a physical network interface. Nothing else
+  of the command has been run on a real network there. On
   loopback, Windows may refuse a send to a multicast group that no
   socket of the machine has joined: the send fails with
   `WSAENETUNREACH` (10051), which Anyway Stream reads as a gone interface.
