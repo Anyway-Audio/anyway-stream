@@ -51,6 +51,33 @@ It never runs sudo; on Linux it prints the setcap line to run.
 USAGE
 }
 
+# A version is MAJOR.MINOR.PATCH, digits only, with an optional
+# pre-release part after '-' (letters, digits, dots and hyphens, no empty
+# part): 0.1.0, 0.1.0-beta.4.
+valid_version() {
+  _v=$1
+  _core=${_v%%-*}
+  case "$_core" in
+    *[!0-9.]*|.*|*.|*..*) return 1 ;;
+    *.*.*.*) return 1 ;;
+    *.*.*) ;;
+    *) return 1 ;;
+  esac
+  if [ "$_core" != "$_v" ]; then
+    _pre=${_v#*-}
+    case "$_pre" in
+      ""|*[!0-9A-Za-z.-]*|.*|*.|*..*) return 1 ;;
+    esac
+  fi
+  return 0
+}
+
+# Single quotes around a value, for a line meant to be pasted into a shell.
+shell_quote() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
+
+# The whole script is this function, called on the last line, so that a
+# download cut short (`curl ... | sh`) runs nothing.
+main() {
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --version) [ "$#" -ge 2 ] || die "--version needs a value"; version="$2"; shift 2 ;;
@@ -63,12 +90,9 @@ while [ "$#" -gt 0 ]; do
 done
 
 version="${version#v}"
-case "$version" in
-  "") ;;
-  *[!0-9A-Za-z.+-]*) die "'$version' is not a version (want e.g. 0.1.0-beta.4)" ;;
-  [0-9]*.[0-9]*.[0-9]*) ;;
-  *) die "'$version' is not a version (want e.g. 0.1.0-beta.4)" ;;
-esac
+if [ -n "$version" ] && ! valid_version "$version"; then
+  die "'$version' is not a version (want e.g. 0.1.0-beta.4)"
+fi
 
 if [ -z "$prefix" ]; then
   [ -n "${HOME:-}" ] || die "HOME is not set; give --prefix"
@@ -134,11 +158,25 @@ if command -v curl >/dev/null 2>&1; then
   fetch_stdout() { curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --retry 3 \
     -H 'Accept: application/vnd.github+json' "$1"; }
 elif command -v wget >/dev/null 2>&1; then
-  fetch() { wget --quiet --https-only -O "$2" "$1"; }
-  fetch_stdout() { wget --quiet --https-only --header='Accept: application/vnd.github+json' -O - "$1"; }
+  # wget cannot be told to refuse a redirect to http as curl is; every URL
+  # given to it must be https (checked below), and --https-only is added
+  # where this wget has it (GNU wget; not BusyBox's).
+  if wget --help 2>&1 | grep -q -- '--https-only'; then wget_https="--https-only"; else wget_https=""; fi
+  # shellcheck disable=SC2086
+  fetch() { wget --quiet $wget_https -O "$2" "$1"; }
+  # shellcheck disable=SC2086
+  fetch_stdout() { wget --quiet $wget_https --header='Accept: application/vnd.github+json' -O - "$1"; }
+  case "$releases" in
+    https://*) ;;
+    *) die "with wget, ANYWAY_RELEASES_URL must be an https:// URL (got '$releases'); file:// needs curl" ;;
+  esac
 else
   die "needs curl or wget"
 fi
+case "$releases" in
+  https://*|file://*) ;;
+  *) die "ANYWAY_RELEASES_URL must be an https:// or file:// URL (got '$releases')" ;;
+esac
 
 if command -v sha256sum >/dev/null 2>&1; then
   sha256() { sha256sum "$1" | cut -d' ' -f1; }
@@ -164,6 +202,7 @@ if [ -z "$version" ]; then
   file=${url##*/}
   version=${file#anyway-}
   version=${version%-"$target".tar.gz}
+  valid_version "$version" || die "the release list gave '$version', which is not a version"
 fi
 
 tag="v$version"
@@ -199,18 +238,25 @@ mkdir -p "$bindir" 2>/dev/null || die "could not create $bindir; give a --prefix
 [ -w "$bindir" ] || die "$bindir is not writable by $(id -un 2>/dev/null || echo you); give a --prefix you can write to (this script never runs sudo)"
 # Copied beside the old one, then renamed over it: a running copy is not
 # disturbed, and a failed copy leaves the old one in place.
-cp "$src/anyway" "$bindir/.anyway.new.$$" || die "could not write into $bindir"
-chmod 755 "$bindir/.anyway.new.$$"
-mv -f "$bindir/.anyway.new.$$" "$bindir/anyway" || { rm -f "$bindir/.anyway.new.$$"; die "could not replace $bindir/anyway"; }
+new="$bindir/.anyway.new.$$"
+cp "$src/anyway" "$new" || { rm -f "$new"; die "could not write into $bindir"; }
+chmod 755 "$new" || { rm -f "$new"; die "could not make $new executable"; }
+mv -f "$new" "$bindir/anyway" || { rm -f "$new"; die "could not replace $bindir/anyway"; }
 
+docs_ok=no
 if mkdir -p "$docdir" 2>/dev/null; then
+  docs_ok=yes
   for f in LICENSE README.md CHANGELOG.md COMMERCIAL.md TRADEMARKS.md THIRD-PARTY-NOTICES.txt; do
-    if [ -f "$src/$f" ]; then cp "$src/$f" "$docdir/$f"; fi
+    if [ -f "$src/$f" ]; then cp "$src/$f" "$docdir/$f" || docs_ok=no; fi
   done
 fi
 
 say "Installed $bindir/anyway"
-say "  licence and notices: $docdir/"
+if [ "$docs_ok" = yes ]; then
+  say "  licence and notices: $docdir/"
+else
+  say "  (could not copy the licence and notices into $docdir; they are in the archive)"
+fi
 "$bindir/anyway" --version 2>/dev/null || say "  (note: $bindir/anyway --version did not run here)"
 
 case ":${PATH:-}:" in
@@ -218,7 +264,7 @@ case ":${PATH:-}:" in
   *)
     say ""
     say "$bindir is not on your PATH. Add it, for example in ~/.profile:"
-    say "  export PATH=\"$bindir:\$PATH\""
+    say "  export PATH=$(shell_quote "$bindir"):\"\$PATH\""
     ;;
 esac
 
@@ -226,7 +272,7 @@ if [ "$os" = Linux ]; then
   say ""
   say "One more step on Linux, which this script does not do for you:"
   say ""
-  say "  sudo setcap cap_net_bind_service,cap_sys_nice+ep $bindir/anyway"
+  say "  sudo setcap cap_net_bind_service,cap_sys_nice+ep $(shell_quote "$bindir/anyway")"
   say ""
   say "Why: PTP uses UDP ports 319 and 320, which Linux keeps for root"
   say "(cap_net_bind_service), and 'anyway send' wants real-time scheduling"
@@ -242,3 +288,6 @@ if [ "$os" = Darwin ]; then
   say "macOS: this build is not signed with a Developer ID or notarized yet."
   say "Downloaded by this script it is not quarantined and runs as it is."
 fi
+}
+
+main "$@"
