@@ -195,8 +195,14 @@ What changed in 0.1.0-beta.4 (see [CHANGELOG.md](CHANGELOG.md); `anyway-dns` and
   `Output::paced` and `Input::paced` say whether it was (#97).
 - Fixed: `Debug` output of `SapPacket`, `rtsp::Response` and discovered
   sessions leaves `a=crypto` inline keys out (#90).
+- Added: `anyway doctor` checks this computer and its network for the usual
+  audio-over-IP problems (link, multicast, IGMP querier, PTP clocks, DSCP,
+  sessions, ports, firewall, real-time scheduling) and prints one line per
+  check with a fix; `--json` and `--long`. It sends no PTP and changes no
+  setting. See [docs/COMMAND.md](docs/COMMAND.md#anyway-doctor) (#102).
 - Removed: the `legacy/` pointer crates (#91). CI job renames (#92); lint,
-  docs and fuzz-oracle fixes (#94).
+  docs and fuzz-oracle fixes (#94); two timing tests made independent of
+  the machine's load (#103).
 
 What changed in 0.1.0-beta.3 (the old crates' 0.1.0-beta.2 to the first `anyway-*` release):
 
