@@ -201,9 +201,11 @@ After:
     let mut options = ReceiveOptions::default();
     options.stream_clock = true;
 
-`PtpOptions` is not deprecated: `PtpService::start` (with `PtpOptions`,
-writes PTP 2.0) and `PtpService::start_with` (with `PtpConfig`, writes 2.1
-by default) are both ways to start PTP.
+`PtpOptions` is not deprecated: `PtpService::start` (with `PtpOptions`)
+and `PtpService::start_with` (with `PtpConfig`) are both ways to start PTP.
+Both write PTP 2.1 by default since the release after 0.1.0-beta.4
+(`PtpService::start` wrote 2.0 before); set `ptp_minor_version = 0` on
+either for 2.0.
 
 ### B3. Methods and functions
 
@@ -249,7 +251,7 @@ need a look. Each is described in the CHANGELOG.
   `PtpConfig::ptp_minor_version` and `ClockConfig::ptp_minor_version`.
   For older gear that drops 2.1 messages: `--ptp-minor-version 0`, or
   `ptp_minor_version = 0`. `PtpService::start` and the card still write
-  2.0.
+  2.0 (until the release after 0.1.0-beta.4: see D3).
 - `SendError::NotMulticast` no longer refuses every unicast address; a
   stream can be sent to an IPv4 unicast address.
 - A protected (SRTP) stream, and one with `a=mediaclk:sender`, are no
@@ -291,6 +293,18 @@ need a look. Each is described in the CHANGELOG.
   48 kHz but runs at 44.1 kHz is opened at 48 kHz. The command's flags
   are still free to change until the 1.0 release candidate
   ([stability.md](stability.md)).
+
+### D3. beta.4 to main
+
+- **PTP 2.1 everywhere by default.** `PtpService::start` (from
+  `PtpOptions`), the card bridge (`BridgeConfig`) and `anyway card` now
+  write PTP 2.1 (IEEE 1588-2019) as `PtpService::start_with` and `ptp`,
+  `receive` and `send` already did. For 2.0: `PtpOptions::ptp_minor_version
+  = 0`, `BridgeConfig::ptp_minor_version = 0`, or `--ptp-minor-version 0`
+  (which `card` now takes).
+- **controlField at 2.1.** Every message sent at 2.1 has controlField 0
+  (IEEE 1588-2019 13.3.2.13); at 2.0 it keeps the 2008 values. Receiving
+  never read it.
 
 ## What this page does not cover
 

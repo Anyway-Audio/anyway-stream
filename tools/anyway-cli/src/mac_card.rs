@@ -230,6 +230,10 @@ pub fn run(
         &options,
         crate::NO_SERVE.load(std::sync::atomic::Ordering::Relaxed),
     );
+    // Only when the policy starts PTP (not with --free-run).
+    if config.ptp_config().is_some() {
+        eprintln!("{}", crate::ptp_sends_line(config.ptp_minor_version));
+    }
     config.link_offset_ms = args.link_offset_ms;
     config.hold_delay = args.hold_delay;
     config.card_headroom = args.card_headroom;

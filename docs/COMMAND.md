@@ -75,7 +75,7 @@ Read them before running the command on a network that carries live audio.
 | `receive` (stream names a PTP clock, no `--stream-clock`, media clock derived from the reference) | follows a better clock, else serves | after 6 s serves, **on the domain written in the stream's description, not `--domain`** (when it names one), if wired | none: it waits up to 15 s for a time, then goes on |
 | `receive --no-serve` or `--ptp-profile st2059-2` | follows | listens, never serves | none |
 | `receive` with `--stream-clock`, a stream that names no PTP clock, or a media clock that is the sender's own (`mediaclk:sender`) | no PTP is started | no PTP is started | none |
-| `card` (macOS) | follows a better clock, else serves | after 6 s serves, if wired | `--ptp-minor-version 1`, `--ptp-profile st2059-2` refused |
+| `card` (macOS) | follows a better clock, else serves | after 6 s serves, if wired | `--ptp-profile st2059-2` refused |
 | `card --no-serve` | follows | listens, never serves; sends wait 15 s for a lock, then stop with an error | yes, as stated |
 
 Where each rule is in the code: serving by quality is `serve_by_quality`
@@ -122,7 +122,7 @@ such a unit: do so only on purpose.
 | `--grandmaster` | off | **PTP, serves time.** Serve as PTP grandmaster at `--priority1` when no better clock is on the network, on a wired link only, with an identity from the network card (the same each run). With `--priority1` 249 or less, taking over from any clock already serving steps the network's time to this machine's own. Without it, the command still serves whenever its clock is the best on the network, at priority1 250 (behind any clock announcing 249 or less, such as the Dante AVIO measured on our bench; simulated) with its true quality, on a wired link only. Conflicts with `--no-serve`. |
 | `--no-serve` | off | **PTP.** Follow PTP only; never serve time, even when no master is heard. For every command that runs PTP, `card` included. Conflicts with `--grandmaster`. |
 | `--priority1 <N>` | 250 | **PTP.** Election priority (0 to 255) when `--grandmaster` is given. Lower wins. The default is a computer's: behind a Dante unit (249) and any device left at 128. 248 or less leads a Dante unit; 127 or less leads devices at 128 whatever their quality. |
-| `--ptp-minor-version <0\|1>` | 1 | **PTP.** Minor version written in every PTP message sent. 1 is IEEE 1588-2019 (PTP 2.1). 0 is IEEE 1588-2008 (PTP 2.0), for older gear that refuses 2.1. Messages of either are accepted. For `ptp`, `receive` and `send`; `card` writes 2.0 and refuses 1. |
+| `--ptp-minor-version <0\|1>` | 1 | **PTP.** Minor version written in every PTP message sent, by every command that runs PTP (`ptp`, `receive`, `send`, `card`). 1 is IEEE 1588-2019 (PTP 2.1): header octet 1 is 0x12 and controlField is 0. 0 is IEEE 1588-2008 (PTP 2.0): octet 1 is 0x02 and controlField has the 2008 values, for older gear that drops 2.1. Messages of either are accepted whatever this is, and the best clock leads whatever its version. Each command says which it sends as it starts (`PTP: sends version 2.1 (IEEE 1588-2019) ...`), and the grandmaster line says it too: `PTP grandmaster (this machine) <id> (v2.1)`. `card` wrote 2.0 and refused 1 up to 0.1.0-beta.4. |
 | `--clock-id <ID>` | from the network card when `--grandmaster` is given; otherwise made up for the run | **PTP.** This machine's PTP clock identity as eight hex bytes, for example `02-00-00-FF-FE-00-00-01`. Set it to run two such clocks on one machine. |
 | `--ptp-profile <aes67\|st2059-2>` | `aes67` | **PTP.** The profile to follow by, for `ptp`, `receive` and `send` (`card` refuses `st2059-2`). `st2059-2` is SMPTE ST 2059-2: follow only (`--grandmaster` is refused), domain 127 by default, and the master is dropped 3 of its stated Announce intervals after its last Announce. It has been tried on loopback only, not against an ST 2059-2 grandmaster. |
 | `--ptp-on-link-only` | off | **PTP, receive side.** For `ptp`, `receive` and `send`: hear PTP only from addresses on the subnets of the interface's own addresses, or link-local ones. By default a master routed from another subnet is heard. PTP that came in on another interface is never heard, with or without this. |
@@ -240,7 +240,9 @@ Its PTP clock serves as the other commands' does: whenever it is the best
 clock on the network, at priority1 250 (behind any clock announcing 249
 or less; simulated) with its true quality, on
 a wired link only; `--no-serve` to only follow, `--grandmaster` to serve
-at `--priority1`. It writes PTP 2.0 (minorVersionPTP 0), as it always has.
+at `--priority1`. It writes PTP 2.1 (IEEE 1588-2019) as the other commands
+do; `--ptp-minor-version 0` writes 2.0 (up to 0.1.0-beta.4 it wrote 2.0
+always and refused `--ptp-minor-version 1`).
 Its identity is made up for the run unless `--grandmaster` or
 `--clock-id` is given, so it never shares one with an Anyway Route engine
 on the same Mac.
@@ -274,7 +276,7 @@ program with bad arguments:
 
 Errors that give exit 1 include: no interface with an IPv4 address; a bad
 `--clock-id` or `--dns-server`; `--dns-server` without `--dns-domain`;
-`--no-serve`, `--ptp-minor-version` 1 or `--ptp-profile st2059-2` with `card`; `--grandmaster` or a domain over 127 with `--ptp-profile st2059-2`; `receive` with no
+`--ptp-profile st2059-2` with `card`; `--grandmaster` or a domain over 127 with `--ptp-profile st2059-2`; `receive` with no
 stream, `--sdp` or `--rtsp`; a description with no audio stream this build
 can read (L16, L24, L20 or F32), or a protected one; a name that fits several streams; no PTP master
 within 15 s on `send` that cannot serve (`--no-serve`, `st2059-2`, wifi or

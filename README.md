@@ -118,6 +118,15 @@ Older entries below use the names of their time (`paradiso`, `paradiso-proto`,
 `paradiso-dns`, `paradiso-audio`, the `paradiso` command); the names are
 listed under "Renamed" in [CHANGELOG.md](CHANGELOG.md).
 
+Unreleased (see [CHANGELOG.md](CHANGELOG.md)):
+
+- **Breaking** on the wire: PTP version 2.1 (IEEE 1588-2019) is now sent
+  by every PTP clock by default: `card`, the card bridge and
+  `PtpService::start` too (they sent 2.0). At 2.1 controlField is 0.
+  `--ptp-minor-version 0` (which `card` now takes) or
+  `ptp_minor_version = 0` sends 2.0. Each command says which version it
+  sends. 2.0 and 2.1 are both heard as before.
+
 What changed in 0.1.0-beta.4 (see [CHANGELOG.md](CHANGELOG.md); `anyway-dns` and the Mac card crates are unchanged):
 
 - **Breaking** for scripts, the `anyway` command: `ptp`, `receive` and
@@ -970,6 +979,23 @@ Simulated in the library's tests; only the AVIO has been
 measured. (From 0.1.0-alpha.5 to 0.1.0-beta.3 they served only as a
 clock of last resort, priority 255, and `card` only with
 `--grandmaster`.)
+
+Every PTP message they send is PTP version 2.1 (IEEE 1588-2019:
+minorVersionPTP 1, controlField 0); each command says so as it starts
+(`PTP: sends version 2.1 (IEEE 1588-2019) ...`) and when it serves
+(`PTP grandmaster (this machine) <id> (v2.1)`). Messages of version 2.0
+(IEEE 1588-2008) and 2.1 are both heard, as IEEE 1588-2019 19.2 asks, and
+the best clock leads whatever its version, which the library's tests
+simulate with Anyway clocks sending 2.0 and 2.1, both ways round (they
+do not exercise other makers' 2008 parsers). Against a 2008-only device,
+only our Delay_Req path at 2.1 is to be tried (the device leads and
+answers it); such a device following our Sync, Follow_Up and Announce at
+2.1 with controlField 0 is untried. For older gear that drops 2.1 messages,
+`--ptp-minor-version 0` (or `ptp_minor_version = 0` in `PtpConfig`,
+`PtpOptions` or the card bridge's `BridgeConfig`) sends 2.0 with the
+2008 edition's header values. The follower shows the version of the
+master it follows, `(v2.0)` or `(v2.1)`. (Up to 0.1.0-beta.4, `card`,
+the card bridge and `PtpService::start` sent 2.0.)
 
 Under an SMPTE ST 2059-2 grandmaster, `--ptp-profile st2059-2` (for
 `ptp`, `receive` and `send`; the default is `aes67`) follows by that

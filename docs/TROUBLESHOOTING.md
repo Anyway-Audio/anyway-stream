@@ -71,7 +71,7 @@ The once-a-second line says where the clock is:
 | `PTP no master` | No master heard on this domain. |
 | `PTP locking to {grandmaster} ({n} syncs)` | A master is heard; not yet enough measurements. Locking takes about 1.4 s at 8 Syncs a second and about 9 s at one a second: 6 of the last 8 Syncs must agree within 1 ms, then a path delay is measured. A noisier link (Wi-Fi) waits 32 Syncs (4 s, or 32 s at one a second) and then locks within 4 times its scatter, at most 10 ms, with its jitter shown (not yet checked on real Wi-Fi). |
 | `PTP locked {grandmaster}  delay {d} µs  jitter {j} µs  drift {p} ppm` | Locked. |
-| `PTP grandmaster (this machine) {id}` | This machine is serving time. |
+| `PTP grandmaster (this machine) {id} (v2.1)` | This machine is serving time, sending PTP 2.1 (`(v2.0)` with `--ptp-minor-version 0`). |
 
 Each line ends with whether this machine serves, and why not, such as
 `(following; not serving: --no-serve given)` or `(not serving: the
@@ -220,8 +220,8 @@ not announced again. Find out which device is the master (`anyway ptp
 **A device ignores Anyway Stream's PTP.** Anyway Stream writes PTP version 2.1
 (IEEE 1588-2019) by default. A device that does not answer it, or never
 shows Anyway Stream as a master or follower, may refuse 2.1: try
-`--ptp-minor-version 0` (PTP 2.0, IEEE 1588-2008) on `ptp`, `receive`
-or `send`.
+`--ptp-minor-version 0` (PTP 2.0, IEEE 1588-2008) on `ptp`, `receive`,
+`send` or `card`. Each says which version it sends as it starts.
 
 **No lock in time for a receive.** `receive` waits up to 15 s, then
 times the stream from its own packets and says so:

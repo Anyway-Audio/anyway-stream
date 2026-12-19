@@ -574,11 +574,12 @@ pub struct Clocking {
 pub const LOCK_WAIT_SECS: u64 = 15;
 
 /// Sets the card's PTP from the flags: the domain, the clock identity
-/// (`--clock-id`), and whether its clock serves by quality: unless
+/// (`--clock-id`), the PTP version sent (`--ptp-minor-version`), and whether its clock serves by quality: unless
 /// `no_serve` (`--no-serve`). With `--grandmaster` the policy's priority
 /// ([`clocking`]) has it serve at `--priority1` instead.
 pub fn set_card_ptp(config: &mut BridgeConfig, options: &PtpOptions, no_serve: bool) {
     config.domain = options.domain;
+    config.ptp_minor_version = options.ptp_minor_version;
     config.clock_id = options.identity.map(|identity| identity.0);
     config.serve_by_quality = !no_serve;
 }
@@ -833,6 +834,12 @@ mod tests {
                 assert_eq!(ptp.serve, serve, "--no-serve {no_serve}");
                 assert_eq!(ptp.domain, 5);
                 assert_eq!(ptp.identity, Some(ClockIdentity([3; 8])));
+                // PTP 2.1 unless --ptp-minor-version 0.
+                assert_eq!(ptp.ptp_minor_version, 1);
+                let mut old_gear = options;
+                old_gear.ptp_minor_version = 0;
+                set_card_ptp(&mut config, &old_gear, no_serve);
+                assert_eq!(config.ptp_config().unwrap().ptp_minor_version, 0);
             }
         }
         // --grandmaster --priority1 100: by preference.
