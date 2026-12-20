@@ -1051,8 +1051,10 @@ fn level_c_and_cx_streams_of_up_to_64_and_32_channels_are_exact() {
 /// channels), 96 kHz at 1 ms (1 to 4), 48 kHz at 125 µs (1 to 64) and
 /// 96 kHz at 125 µs (1 to 32): each of these 108 combinations is sent
 /// from a [`SendSession`] (so Table 2's sender points are among them) and
-/// received bit for bit, in L24, four at a time. On loopback, timed from
-/// the stream's packets.
+/// received bit for bit, in L24 and in L16 (216 in all), four at a time.
+/// L16 as well because AES67-2023 7.1 (Annex G.4, R1 and R4), which ST
+/// 2110-30 clause 6.2.1 makes binding, asks receivers for both encodings
+/// at every count. On loopback, timed from the stream's packets.
 #[test]
 fn every_combination_of_table_3_is_received_exact() {
     if interface().is_none() {
@@ -1065,18 +1067,20 @@ fn every_combination_of_table_3_is_received_exact() {
         (48_000, 125, 64),
         (96_000, 125, 32),
     ];
-    let modes: Vec<Mode> = rows
-        .iter()
-        .flat_map(|&(rate, packet_us, most)| {
-            (1..=most).map(move |channels| Mode {
-                rate,
-                encoding: Encoding::L24,
-                channels,
-                packet_us,
+    let modes: Vec<Mode> = [Encoding::L24, Encoding::L16]
+        .into_iter()
+        .flat_map(|encoding| {
+            rows.iter().flat_map(move |&(rate, packet_us, most)| {
+                (1..=most).map(move |channels| Mode {
+                    rate,
+                    encoding,
+                    channels,
+                    packet_us,
+                })
             })
         })
         .collect();
-    assert_eq!(modes.len(), 8 + 4 + 64 + 32);
+    assert_eq!(modes.len(), 2 * (8 + 4 + 64 + 32));
     // Every packet sent is received: none lost. Loopback drops a packet
     // only when the machine is starved (a socket buffer overrun), not for
     // anything the stream does, so a combination that lost any is sent
@@ -1089,10 +1093,15 @@ fn every_combination_of_table_3_is_received_exact() {
         });
         sent.saturating_sub(received)
     };
+    // L24 in 239.69.230.x, L16 in 239.69.233.x: a group for each.
+    let group_of = |n: usize| {
+        let (octet, k) = if n < 108 { (230, n) } else { (233, n - 108) };
+        Ipv4Addr::new(239, 69, octet, k as u8)
+    };
     for (chunk, modes) in modes.chunks(4).enumerate() {
         std::thread::scope(|scope| {
             for (i, &mode) in modes.iter().enumerate() {
-                let group = Ipv4Addr::new(239, 69, 230, (chunk * 4 + i) as u8);
+                let group = group_of(chunk * 4 + i);
                 scope.spawn(move || {
                     let lost = lost_on_a_try(group, mode);
                     if lost > 0 {
@@ -1103,6 +1112,52 @@ fn every_combination_of_table_3_is_received_exact() {
                 });
             }
         });
+    }
+}
+
+/// AES67-2023 7.1, Annex G.4 R3: a receiver should take 44.1 kHz L16 in
+/// 1 ms packets at every count from 1 to 8 channels. Each is sent from a
+/// [`SendSession`] and received bit for bit, on loopback, timed from the
+/// stream's packets, in groups of its own (239.69.234.x).
+#[test]
+fn l16_at_44_1_khz_in_1_ms_packets_is_received_exact_at_every_count_to_8() {
+    if interface().is_none() {
+        return;
+    }
+    for channels in 1..=8u16 {
+        let mode = Mode {
+            rate: 44_100,
+            encoding: Encoding::L16,
+            channels,
+            packet_us: 1000,
+        };
+        loop_back(Ipv4Addr::new(239, 69, 234, channels as u8), mode, 0.3);
+    }
+}
+
+/// AES67-2023 6.1 (PICS 6.1-10): a stream may be sent to, and received
+/// from, any group in 239.0.0.0/8, not only 239.69.x.x where the other
+/// tests here sit. One at the bottom of the range, either side of its
+/// middle, and near its top (below the SAP group 239.255.255.255), each
+/// sent from a [`SendSession`] and received bit for bit, on loopback.
+#[test]
+fn streams_anywhere_in_239_slash_8_are_sent_and_received_exact() {
+    if interface().is_none() {
+        return;
+    }
+    for group in [
+        Ipv4Addr::new(239, 0, 0, 1),
+        Ipv4Addr::new(239, 127, 255, 1),
+        Ipv4Addr::new(239, 128, 0, 1),
+        Ipv4Addr::new(239, 255, 254, 1),
+    ] {
+        let mode = Mode {
+            rate: 48_000,
+            encoding: Encoding::L24,
+            channels: 2,
+            packet_us: 1000,
+        };
+        loop_back(group, mode, 0.3);
     }
 }
 
