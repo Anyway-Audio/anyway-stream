@@ -27,14 +27,39 @@ through readings of the card's clock (`PTP_SYS_OFFSET_PRECISE` or
   to stamp (`cap_net_admin`, or set up already) and `/dev/ptpN` readable;
   otherwise software stamps, as before, and `PtpService::hardware_refusal`
   says why. `required` does not start without them. macOS, iOS and
-  Windows keep the software path.
+  Windows keep the software path. A setting another program put on the
+  card is only kept or widened, a one-step one never replaced, and the
+  card is changed only after every other check passed.
+- **Self-healing**: when the card stops stamping, its setting is read and
+  set again; if it still does not, `auto` falls back to software stamps
+  until it stamps again (`required` reports it failing). Messages from
+  other PTP programs on the same machine are timed in software.
 - **Steering the card's clock** (opt-in, `PtpConfig::steer_card_clock`,
   `--ptp-steer-card-clock`): a PI servo holds it to the time followed, and
   the media clock is read from it while it agrees within 10 µs.
 - `PtpService::timestamping`, `PtpService::hardware_status`,
   `Timestamping::Hardware`, `net::Received::hardware_ns`, the
   `timestamping` module (capabilities, the choice, the servo interface),
-  and `anyway ptp --measure`. Additive. Not yet measured on hardware.
+  and `anyway ptp --measure`. Additive. Measured on a Raspberry Pi 5 following a house leader: |offset|
+  median 92 ns with the card's stamps against 227 ns in software.
+
+### Added: iOS builds (anyway-stream, anyway-stream-audio, anyway-dns)
+
+The library crates now build for `aarch64-apple-ios` and
+`aarch64-apple-ios-sim`, for Anyway Route's iPhone core. iOS takes the
+macOS path where the system is the same underneath: the local clock is
+the uptime clock (`CLOCK_UPTIME_RAW`), received datagrams carry the
+kernel's monotonic stamps (`SO_TIMESTAMP_MONOTONIC`), timing threads ask
+for the Mach time-constraint policy, sleeps are read from
+`CLOCK_MONOTONIC_RAW`, unicast is held to an interface with `IP_BOUND_IF`,
+and multicast DNS reads interface flags with `getifaddrs`. Where macOS uses
+something iOS does not have (System Configuration's list of hardware
+ports, the machine's hardware UUID, `ntp_adjtime`), iOS takes the
+portable path: the link kind reads unknown, a PTP clock identity is made
+up for the run, and the TAI offset is not announced as valid. Checked in
+CI (clippy, every feature) on Linux; linking needs the iOS SDK and is
+built on a Mac. In 0.1.0-beta.5 and before, building for iOS failed in
+anyway-stream (`SO_TIMESTAMPNS` is Linux's).
 
 ### Added: PTP controls from the SMPTE ER 1009 review
 
@@ -142,6 +167,21 @@ Measured on loopback (three runs):
 
 Under `--aes67-defaults`, the follower locks in 4.89 s, and a 2 s master
 is lost 5.43 to 5.45 s after the kill.
+
+### Changed: a sent stream's description gives `c=` in the media section too
+
+`anyway-stream-proto`: `StreamInfo::to_sdp` and the other plain
+single-stream writers (`write_sdp`, `write_sdp_with`,
+`write_sdp_traceable`) now write the `c=` line again right after `m=`,
+next to the `a=source-filter` line that was already there, and keep the
+session-level `c=`. RFC 8866 5.7 allows both; the media-level one
+governs, and it is the form ST 2110-10 8 shows. A reader that looks for
+`c=` only in the media section (the AMWA IS-05 test tool does) now finds
+it. `write_sdp_secure` is unchanged: a protected stream's
+authentication tag covers the one connection that applies to the
+section, so its description keeps a single `c=`, at session level.
+Descriptions of a stream sent twice (`Duplicates`) already wrote `c=`
+per section. What `Sdp::streams` reads back is unchanged. No API change.
 
 ### Changed: every `ts-refclk` line of a description is read
 

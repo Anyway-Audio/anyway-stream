@@ -177,7 +177,7 @@ fn flags(name: &str) -> Flags {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 #[allow(unsafe_code)]
 fn flags(name: &str) -> Flags {
     struct List(*mut libc::ifaddrs);
@@ -218,7 +218,7 @@ fn flags(name: &str) -> Flags {
     UNREAD
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "ios")))]
 fn flags(_name: &str) -> Flags {
     UNREAD
 }

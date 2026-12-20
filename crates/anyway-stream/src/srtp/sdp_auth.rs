@@ -368,6 +368,8 @@ mod tests {
                 "a=source-filter: incl IN IP4 239.69.1.2 192.0.2.99\r\n",
             ),
             ("a=ptime:1\r\n", "a=rtpmap:98 L16/48000/2\r\n"),
+            // A connection added in the section, which would govern.
+            ("RTP/SAVP 97\r\n", "c=IN IP4 239.69.1.3/32\r\n"),
         ] {
             let changed = text.replacen(after, &format!("{after}{line}"), 1);
             assert_eq!(

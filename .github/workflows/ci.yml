@@ -678,6 +678,32 @@ jobs:
       - name: cargo check
         run: cargo check --target x86_64-unknown-linux-musl -p anyway-stream -p anyway-card-bridge
 
+  # The library crates Anyway Route's iPhone core is built on, for the
+  # device and the Simulator. iOS is neither "macos" nor "linux" to
+  # `target_os`: this keeps the iOS branches (the uptime clock, the
+  # kernel's monotonic receive stamps, the Mach real-time policy) building.
+  # Check only, on Linux: none of these needs the iOS SDK to check (cpal
+  # reaches Core Audio through the objc2 crates, with no bindgen), but
+  # linking does, so building and running are the Mac's.
+  ios:
+    name: iOS check (aarch64-apple-ios, aarch64-apple-ios-sim)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+        with:
+          toolchain: stable
+          components: clippy
+          targets: aarch64-apple-ios, aarch64-apple-ios-sim
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: cargo clippy (libraries, every feature)
+        run: |
+          for target in aarch64-apple-ios aarch64-apple-ios-sim; do
+            cargo clippy --target "$target" -p anyway-stream-proto -p anyway-dns -p anyway-stream -p anyway-stream-audio --all-features -- -D warnings
+          done
+
   # cargo-semver-checks against the last version of each published library
   # crate on crates.io (scripts/semver-report.sh says which and why).
   # BLOCKING for anyway-stream-proto and anyway-dns, the two crates whose API
