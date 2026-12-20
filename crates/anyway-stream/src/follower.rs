@@ -134,10 +134,14 @@ const ST2059_2_DEFAULT_LOG_ANNOUNCE: i8 = 0;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum PtpProfile {
-    /// The AES67 media profile, as this program has always followed it:
-    /// domain 0 by default; a master is dropped four of its intervals
-    /// (stated, held to log 0 to 4, or measured, whichever is longer) and
-    /// at least 6 s after its last Announce; the first master heard is
+    /// The AES67 media profile with this program's defaults: domain 0 by
+    /// default; a master is dropped four of its intervals (stated, held to
+    /// log 0 to 4, or measured, whichever is longer) and at least 6 s
+    /// after its last Announce, and a random part of up to one interval
+    /// more (IEEE 1588-2019 9.2.6.12); a master is followed only once
+    /// qualified (9.3.2.5), the first one too. The four intervals and the
+    /// 6 s floor depart from AES67-2018 Annex A (three), deliberately; up
+    /// to 0.1.0-beta.5 there was no random part and the first master was
     /// followed on its first Announce. May serve.
     #[default]
     Aes67Media,
@@ -3160,11 +3164,33 @@ pub(crate) mod tests {
             }
         }
 
+        /// The master's Announce at `now`, numbered as [`Self::send_announce`]
+        /// numbers it, and the one before it heard just before: so that a
+        /// follower with no master has heard two with distinct
+        /// sequenceIds and the master qualifies at `now` (IEEE 1588-2019
+        /// 9.3.2.5) rather than one interval later.
+        fn send_qualifying_announces(&self, follower: &mut Follower, now: i64) {
+            let message = Message::Announce(announce(self.priority1, self.master));
+            let mut header = self.header(ptp::ANNOUNCE, (now / 1_000_000_000) as u16);
+            header.sequence_id = header.sequence_id.wrapping_sub(1);
+            header.log_interval = 0;
+            let bytes = ptp::write(&header, &message).unwrap();
+            follower.handle_message(&bytes, now);
+            self.send_announce(follower, now);
+        }
+
         /// Runs Sync at the stated rate (8 per second unless changed) from
-        /// `start` for `seconds`, with an Announce once a second.
+        /// `start` for `seconds`, with an Announce once a second. A
+        /// follower that follows no master when it starts hears the
+        /// master qualify at `start` ([`Self::send_qualifying_announces`]),
+        /// so that the Syncs from `start` on are measured; tests of
+        /// qualification send their Announces themselves.
         fn run(&mut self, follower: &mut Follower, start: i64, seconds: i64) -> i64 {
             let per_second = 1i64 << -self.log_sync;
             let mut now = start;
+            if follower.status().master.is_none() {
+                self.send_qualifying_announces(follower, now);
+            }
             for step in 0..seconds * per_second {
                 if step % per_second == 0 {
                     self.send_announce(follower, now);
@@ -3475,7 +3501,9 @@ pub(crate) mod tests {
     fn takes_over(first: (u8, u8, u16), other: (u8, u8, u16)) -> bool {
         let mut follower = Follower::new(0, port(99));
         // Priority 100 for both: the same grandmaster, the same data.
+        // Two Announces, so that it qualifies (IEEE 1588-2019 9.3.2.5).
         follower.handle_message(&announce_from(first.0, first.1, first.2, 100, 1), 0);
+        follower.handle_message(&announce_from(first.0, first.1, first.2, 100, 2), 1);
         assert_eq!(follower.status().master, Some(port(first.0)));
         let mut network = Network::new(port(first.0));
         let mut now = 0;
@@ -3516,7 +3544,9 @@ pub(crate) mod tests {
     /// too: (sender, grandmaster, steps, priority1).
     fn takes_over_with(first: (u8, u8, u16, u8), other: (u8, u8, u16, u8)) -> bool {
         let mut follower = Follower::new(0, port(99));
+        // Two Announces, so that it qualifies (IEEE 1588-2019 9.3.2.5).
         follower.handle_message(&announce_from(first.0, first.1, first.2, first.3, 1), 0);
+        follower.handle_message(&announce_from(first.0, first.1, first.2, first.3, 2), 1);
         assert_eq!(follower.status().master, Some(port(first.0)));
         let mut network = Network::new(port(first.0));
         let mut now = 0;
@@ -3549,11 +3579,24 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn an_unqualified_first_master_is_still_followed_on_its_first_announce() {
-        // Known departure from 9.3.2.5: kept for lock time.
+    fn the_first_master_is_followed_only_once_it_qualifies_under_aes67() {
+        // IEEE 1588-2019 9.3.2.5: the first master qualifies too (two
+        // Announces with distinct sequenceIds within its window). Up to
+        // 0.1.0-beta.5 the AES67 mode followed it on its first Announce.
         let mut follower = Follower::new(0, port(99));
         follower.handle_message(&announce_from(2, 2, 0, 100, 1), 0);
+        assert_eq!(follower.status().master, None);
+        // The same one again is not a second.
+        follower.handle_message(&announce_from(2, 2, 0, 100, 1), 500_000_000);
+        assert_eq!(follower.status().master, None);
+        follower.handle_message(&announce_from(2, 2, 0, 100, 2), 1_000_000_000);
         assert_eq!(follower.status().master, Some(port(2)));
+        // One whose second comes after its window (four intervals, at
+        // least 4 s) does not qualify by it.
+        let mut follower = Follower::new(0, port(99));
+        follower.handle_message(&announce_from(2, 2, 0, 100, 1), 0);
+        follower.handle_message(&announce_from(2, 2, 0, 100, 2), 4_000_000_001);
+        assert_eq!(follower.status().master, None);
     }
 
     #[test]
@@ -3815,10 +3858,12 @@ pub(crate) mod tests {
             follower.handle_message(&bytes, second * 1_000_000_000);
         }
         assert_eq!(follower.status().state, LockState::NoMaster);
-        // One step fewer is a master like any other.
+        // One step fewer is a master like any other, once qualified
+        // (9.3.2.5: two Announces with distinct sequenceIds).
         far.steps_removed = 254;
         let bytes = ptp::write(&header, &Message::Announce(far)).unwrap();
-        follower.handle_message(&bytes, 5_000_000_000);
+        follower.handle_message(&numbered(&bytes, 1), 5_000_000_000);
+        follower.handle_message(&numbered(&bytes, 2), 6_000_000_000);
         assert_eq!(follower.status().state, LockState::Locking);
     }
 
@@ -3856,11 +3901,52 @@ pub(crate) mod tests {
         .unwrap()
     }
 
+    /// The master followed: when its last Announce came, its receipt
+    /// time-out's fixed part (four intervals and at least 6 s under
+    /// AES67) and the random part drawn at that Announce (IEEE 1588-2019
+    /// 9.2.6.12 as amended: uniform from 0 to one interval).
+    fn receipt_timeout(follower: &Follower) -> (i64, i64, i64) {
+        let master = follower.master.as_ref().expect("a master is followed");
+        (
+            master.last_seen_ns,
+            master.timeout_ns,
+            master.receipt_extra_ns,
+        )
+    }
+
+    /// Checks that the master followed is kept up to its last Announce,
+    /// the fixed part `timeout_ns` and a random part below `interval_ns`,
+    /// and dropped 1 ns later. Gives the random part.
+    fn dropped_after(
+        follower: &mut Follower,
+        timeout_ns: i64,
+        interval_ns: i64,
+        case: &str,
+    ) -> i64 {
+        let (last, fixed, extra) = receipt_timeout(follower);
+        assert_eq!(fixed, timeout_ns, "{case}: fixed part");
+        assert!(
+            (0..interval_ns).contains(&extra),
+            "{case}: random part {extra}"
+        );
+        follower.poll_delay_req(last + fixed + extra);
+        assert_eq!(follower.status().state, LockState::Locking, "{case}: kept");
+        follower.poll_delay_req(last + fixed + extra + 1);
+        assert_eq!(
+            follower.status().state,
+            LockState::NoMaster,
+            "{case}: dropped"
+        );
+        extra
+    }
+
     #[test]
-    fn a_master_heard_once_is_timed_out_by_the_interval_it_states() {
-        // Nothing is measured yet, so four of the interval it states, and
-        // at least 6 s, as 0.1.0-alpha.4 had it: 6 s at log -3 and 0, 8 s
-        // at log 1, 16 s at log 2, 64 s at log 4.
+    fn a_master_heard_twice_is_timed_out_by_the_interval_it_states() {
+        // Heard twice, one stated interval apart (it qualifies, 9.3.2.5),
+        // so no gap longer than it states: four of the interval it
+        // states, and at least 6 s, as 0.1.0-alpha.4 had it (6 s at log
+        // -3 and 0, 8 s at log 1, 16 s at log 2, 64 s at log 4), and the
+        // random part of up to one interval (9.2.6.12).
         for (log, timeout_ns) in [
             (-3i8, 6_000_000_000i64),
             (0, 6_000_000_000),
@@ -3869,31 +3955,45 @@ pub(crate) mod tests {
             (4, 64_000_000_000),
         ] {
             let bytes = announce_bytes(log);
+            let stated = if log >= 0 {
+                1_000_000_000i64 << log
+            } else {
+                1_000_000_000 >> -log
+            };
             let mut follower = Follower::new(0, port(9));
-            follower.handle_message(&bytes, 0);
-            follower.poll_delay_req(timeout_ns);
-            assert_eq!(follower.status().state, LockState::Locking, "log {log}");
-            follower.poll_delay_req(timeout_ns + 1);
-            assert_eq!(follower.status().state, LockState::NoMaster, "log {log}");
+            follower.handle_message(&numbered(&bytes, 1), 0);
+            assert_eq!(
+                follower.status().state,
+                LockState::NoMaster,
+                "log {log}: once"
+            );
+            follower.handle_message(&numbered(&bytes, 2), stated);
+            let interval = stated.max(1_000_000_000);
+            dropped_after(&mut follower, timeout_ns, interval, &format!("log {log}"));
         }
-        // Gaps of 2 s and 5 s: the larger sets it to 20 s.
+        // Gaps of 2 s and 5 s: the larger sets it to 20 s, and the random
+        // part to up to 5 s.
         let bytes = announce_bytes(-3);
         let mut follower = Follower::new(0, port(9));
-        follower.handle_message(&bytes, 0);
-        follower.handle_message(&bytes, 2_000_000_000);
-        follower.handle_message(&bytes, 7_000_000_000);
-        follower.poll_delay_req(7_000_000_000 + 20_000_000_000);
-        assert_eq!(follower.status().state, LockState::Locking);
-        follower.poll_delay_req(7_000_000_000 + 20_000_000_001);
-        assert_eq!(follower.status().state, LockState::NoMaster);
+        follower.handle_message(&numbered(&bytes, 1), 0);
+        follower.handle_message(&numbered(&bytes, 2), 2_000_000_000);
+        follower.handle_message(&numbered(&bytes, 3), 7_000_000_000);
+        dropped_after(
+            &mut follower,
+            20_000_000_000,
+            5_000_000_000,
+            "gaps 2 s and 5 s",
+        );
     }
 
     #[test]
     fn a_master_back_from_an_outage_is_judged_by_its_gaps_since() {
         // A master announcing once a second goes quiet (and is dropped),
-        // comes back, announces a few more times and dies. Its gaps from
-        // before were short, so the outage is not taken for one of them:
-        // it is timed out as any 1 s master is, 6 s after its last.
+        // comes back, announces a few more times and dies. Back, it is
+        // followed once it qualifies again, on its second Announce
+        // (9.3.2.5). Its gaps from before were short, so the outage is not
+        // taken for one of them: it is timed out as any 1 s master is, 6 s
+        // after its last and the random part of up to 1 s (9.2.6.12).
         let bytes = announce_bytes(0);
         for outage_s in [10i64, 65, 200] {
             for more in 1..=4i64 {
@@ -3910,31 +4010,44 @@ pub(crate) mod tests {
                 for k in 0..more {
                     announced(&mut follower, &bytes, now + k * 1_000_000_000);
                 }
-                let last = now + (more - 1) * 1_000_000_000;
                 let case = format!("{outage_s} s out, {more} more");
-                follower.poll_delay_req(last + 6_000_000_000);
-                assert_eq!(follower.status().state, LockState::Locking, "{case}");
-                follower.poll_delay_req(last + 6_000_000_001);
-                assert_eq!(follower.status().state, LockState::NoMaster, "{case}");
+                if more == 1 {
+                    assert_eq!(follower.status().state, LockState::NoMaster, "{case}");
+                    continue;
+                }
+                dropped_after(&mut follower, 6_000_000_000, 1_000_000_000, &case);
             }
         }
     }
 
     #[test]
-    fn a_master_dropped_before_its_gaps_were_known_learns_them_on_return() {
-        // It says 1 s but sends every 8 s (or 16 s): dropped 6 s after its
-        // first Announce, the gap that brings it back is the first known of
-        // it, and counts: 4 x 8 s (4 x 16 s) from then on, no more drops.
+    fn a_master_slower_than_it_says_qualifies_once_a_gap_of_it_is_known() {
+        // It says 1 s but sends every 8 s (or 16 s). Its first two
+        // Announces are further apart than its window (four of the 1 s it
+        // states, at least 4 s), so it does not qualify on them
+        // (9.3.2.5); the gap between them is then known, and its window
+        // is four of that gap, so it qualifies on its third. From then on
+        // it is timed out by that gap: 4 x 8 s (4 x 16 s) and a random
+        // part of up to one gap (9.2.6.12), and never dropped.
         for (every_s, timeout_ns) in [(8i64, 32_000_000_000i64), (16, 64_000_000_000)] {
             let bytes = announce_bytes(0);
             let mut follower = Follower::new(0, port(9));
             let every = every_s * 1_000_000_000;
             announced(&mut follower, &bytes, 0);
-            follower.poll_delay_req(6_000_000_001);
-            assert_eq!(follower.status().state, LockState::NoMaster);
             announced(&mut follower, &bytes, every);
+            assert_eq!(
+                follower.status().state,
+                LockState::NoMaster,
+                "every {every_s} s"
+            );
+            announced(&mut follower, &bytes, 2 * every);
+            assert_eq!(
+                follower.status().state,
+                LockState::Locking,
+                "every {every_s} s"
+            );
             let mut drops = 0;
-            for k in 2..40 {
+            for k in 3..40 {
                 for t in [k * every - 1, k * every] {
                     follower.poll_delay_req(t);
                     if follower.status().state == LockState::NoMaster {
@@ -3944,11 +4057,12 @@ pub(crate) mod tests {
                 announced(&mut follower, &bytes, k * every);
             }
             assert_eq!(drops, 0, "every {every_s} s");
-            let last = 39 * every;
-            follower.poll_delay_req(last + timeout_ns);
-            assert_eq!(follower.status().state, LockState::Locking);
-            follower.poll_delay_req(last + timeout_ns + 1);
-            assert_eq!(follower.status().state, LockState::NoMaster);
+            dropped_after(
+                &mut follower,
+                timeout_ns,
+                every,
+                &format!("every {every_s} s"),
+            );
         }
     }
 
@@ -4168,11 +4282,12 @@ pub(crate) mod tests {
     fn a_master_that_never_syncs_is_followed_unlocked_while_no_other_is_known() {
         let network = Network::new(port(1));
         let mut follower = Follower::new(0, port(9));
-        // Followed at 0 on its first Announce; a Sync overdue at 8 s, the
-        // Announce at 9 s shows it there; said 2 s after that (an interval
-        // of 1 s taken while none is stated). Never barred, never left.
+        // Followed at 1 s, once it qualifies on its second Announce
+        // (IEEE 1588-2019 9.3.2.5); a Sync overdue at 9 s, the Announce at
+        // 10 s shows it there; said 2 s after that (an interval of 1 s
+        // taken while none is stated). Never barred, never left.
         let (said, barred) = announce_only(&network, &mut follower, 0, 120).expect("said");
-        assert_eq!((said, barred), (11_125_000_000, None));
+        assert_eq!((said, barred), (12_125_000_000, None));
         assert_eq!(follower.status().master, Some(port(1)));
         assert!(!follower.locked());
         assert!(follower.barred.is_empty());
@@ -4217,14 +4332,17 @@ pub(crate) mod tests {
     #[test]
     fn the_election_moves_on_from_a_master_that_sends_no_sync() {
         let mut follower = Follower::new(0, port(9));
-        // The best is heard first, and followed (no master yet), until its
-        // Syncs are said not to come; the backup, qualified long since, is
-        // followed at once and locks; the best is barred 10 s and not taken
-        // back meanwhile.
+        // The best is heard first, and followed once both qualify at 1 s
+        // (9.3.2.5), until its Syncs are said not to come; the backup,
+        // qualified long since, is followed at once and locks; the best is
+        // barred 10 s and not taken back meanwhile.
         let mut barred_from = None;
         let said = best_without_sync_and_a_backup(&mut follower, true, 21, |follower, now| {
             match barred_from {
                 None if follower.status().master == Some(port(2)) => barred_from = Some(now),
+                None if now < 1_000_000_000 => {
+                    assert_eq!(follower.status().master, None, "at {now}");
+                }
                 None => {
                     assert_eq!(follower.status().master, Some(port(1)), "at {now}");
                     assert!(!follower.locked());
@@ -4236,10 +4354,10 @@ pub(crate) mod tests {
                 Some(_) => {}
             }
         });
-        // Followed from 0; a Sync overdue at 8 s, its Announce at 9 s; 2 s
-        // more.
+        // Followed from 1 s; a Sync overdue at 9 s, its Announce at 10 s;
+        // 2 s more.
         let (at, first) = said[0];
-        assert!(at <= 11_250_000_000, "{at}");
+        assert!(at <= 12_250_000_000, "{at}");
         assert_eq!(first.barred_ns, Some(FIRST_BAR_NS));
         assert_eq!(Some(at), barred_from);
         assert_eq!(follower.status().master, Some(port(2)));
@@ -4248,11 +4366,15 @@ pub(crate) mod tests {
 
     #[test]
     fn a_healthy_master_is_not_left_for_a_better_one_that_sends_no_sync() {
-        // The backup is heard first and followed; the best qualifies on its
-        // second Announce, 1 s in, and waits for its first Sync, which never
-        // comes: the backup stays the parent, locked from when it first
-        // locked, and the best is barred 10 s (8 s, its next Announce, 2 s).
+        // The backup has qualified (9.3.2.5) by 0 and is followed; the
+        // best qualifies on its second Announce, 1 s in, and waits for its
+        // first Sync, which never comes: the backup stays the parent,
+        // locked from when it first locked, and the best is barred 10 s
+        // (8 s, its next Announce, 2 s).
         let mut follower = Follower::new(0, port(9));
+        let mut backup = Network::new(port(2));
+        backup.priority1 = 200;
+        backup.send_qualifying_announces(&mut follower, 0);
         let mut locked_since = None;
         let said = best_without_sync_and_a_backup(&mut follower, false, 21, |follower, now| {
             assert_eq!(follower.status().master, Some(port(2)), "at {now}");
@@ -4446,8 +4568,9 @@ pub(crate) mod tests {
         let better = Network::new(port(2));
         let mut follower = Follower::new(0, port(9));
         let start = master.run(&mut follower, 0, 10);
+        // Numbered by the second, so that it qualifies (9.3.2.5).
         let announce_better = |follower: &mut Follower, now: i64| {
-            let mut header = better.header(ptp::ANNOUNCE, 0);
+            let mut header = better.header(ptp::ANNOUNCE, (now / 1_000_000_000) as u16);
             header.log_interval = 0;
             let bytes = ptp::write(&header, &Message::Announce(announce(100, port(2)))).unwrap();
             follower.handle_message(&bytes, now);
@@ -4489,9 +4612,13 @@ pub(crate) mod tests {
             assert!(follower.locked());
             now += 125_000_000;
         }
-        // With no master followed, the first heard is followed at once.
+        // With no master followed, the first heard is not followed on one
+        // Announce either (IEEE 1588-2019 9.3.2.5), but on its second.
         let mut alone = Follower::new(0, port(9));
-        Network::new(port(3)).send_announce(&mut alone, 0);
+        let stranger = Network::new(port(3));
+        stranger.send_announce(&mut alone, 0);
+        assert_eq!(alone.status().master, None);
+        stranger.send_announce(&mut alone, 1_000_000_000);
         assert_eq!(alone.status().master, Some(port(3)));
     }
 
@@ -4611,7 +4738,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn receipt_timeout_is_four_announce_intervals_and_at_least_6_s() {
+    fn receipt_timeout_is_four_announce_intervals_and_at_least_6_s_and_a_random_part() {
         for (log_interval, interval_ns) in [(0i8, 1_000_000_000i64), (1, 2_000_000_000)] {
             let network = Network::new(port(1));
             let mut follower = Follower::new(0, port(9));
@@ -4622,24 +4749,19 @@ pub(crate) mod tests {
                 &Message::Announce(announce(network.priority1, port(1))),
             )
             .unwrap();
-            // As in 0.1.0-alpha.4: 6 s at 1 s, 8 s at 2 s.
+            // As in 0.1.0-alpha.4: 6 s at 1 s, 8 s at 2 s; and the random
+            // part of up to one interval (IEEE 1588-2019 9.2.6.12).
             let timeout_ns = (4 * interval_ns).max(6_000_000_000);
             let last = 10 * interval_ns;
-            follower.handle_message(&bytes, last - 2 * interval_ns);
-            follower.handle_message(&bytes, last - interval_ns);
-            follower.handle_message(&bytes, last);
+            follower.handle_message(&numbered(&bytes, 1), last - 2 * interval_ns);
+            follower.handle_message(&numbered(&bytes, 2), last - interval_ns);
+            follower.handle_message(&numbered(&bytes, 3), last);
             assert_eq!(follower.status().state, LockState::Locking);
-            follower.poll_delay_req(last + timeout_ns - 1_000_000);
-            assert_eq!(
-                follower.status().state,
-                LockState::Locking,
-                "dropped early (log {log_interval})"
-            );
-            follower.poll_delay_req(last + timeout_ns + 1_000_000);
-            assert_eq!(
-                follower.status().state,
-                LockState::NoMaster,
-                "kept too long (log {log_interval})"
+            dropped_after(
+                &mut follower,
+                timeout_ns,
+                interval_ns,
+                &format!("log {log_interval}"),
             );
         }
     }
@@ -4709,6 +4831,10 @@ pub(crate) mod tests {
         limit: usize,
     ) -> Option<(usize, i64)> {
         let mut now = start;
+        // Ticks are counted from when the master qualifies (9.3.2.5).
+        if follower.status().master.is_none() {
+            network.send_qualifying_announces(follower, now);
+        }
         for tick in 1..=limit {
             if tick % 8 == 1 {
                 network.send_announce(follower, now);
@@ -5140,7 +5266,12 @@ pub(crate) mod tests {
         let mut now = 0;
         let mut locked_at = None;
         for second in 0..40 {
-            network.send_announce(&mut follower, now);
+            // Qualified on the first (9.3.2.5), so that all 40 are measured.
+            if second == 0 {
+                network.send_qualifying_announces(&mut follower, now);
+            } else {
+                network.send_announce(&mut follower, now);
+            }
             network.tick(&mut follower, now);
             follower.poll_delay_req(now + 500_000_000);
             assert_eq!(follower.take_no_sync(), None, "at {second} s");
@@ -5158,7 +5289,7 @@ pub(crate) mod tests {
     fn follow_ups_read_early_are_bounded_and_go_stale() {
         let network = Network::new(port(1));
         let mut follower = Follower::new(0, port(9));
-        network.send_announce(&mut follower, 0);
+        network.send_qualifying_announces(&mut follower, 0);
         for sequence in 0..100u16 {
             let follow_up = ptp::write(
                 &network.header(ptp::FOLLOW_UP, sequence),
@@ -5773,7 +5904,8 @@ pub(crate) mod tests {
             // steps, 6 with a better priority1 on its (longer) path; 8 is a
             // worse grandmaster. By topology 7 wins.
             let mut follower = Follower::new(0, port(99));
-            follower.handle_message(&announce_from(1, 1, 0, 10, 1), 0);
+            follower.handle_message(&announce_from(1, 1, 0, 10, 0), 0);
+            follower.handle_message(&announce_from(1, 1, 0, 10, 1), 1);
             assert_eq!(follower.status().master, Some(port(1)));
             let mut now = 0;
             for n in 1..=3u16 {
@@ -5846,10 +5978,16 @@ pub(crate) mod tests {
             follower.handle_message(&announce_from(2, 2, 0, 200, 3), now + 2_000_000_000);
             assert_eq!(follower.status().master, Some(port(1)));
             // The master's last Announce was at `now - 1 s`; 4 intervals
-            // (AES67 profile) and at least 6 s later it is dropped.
+            // (AES67 profile) and at least 6 s later, and the random part
+            // of up to one interval (9.2.6.12), it is dropped.
             follower.poll_delay_req(now + 2_500_000_000);
             assert_eq!(follower.status().master, Some(port(1)));
-            assert!(follower.poll_delay_req(now + 5_000_000_001).is_none());
+            let (last, fixed, extra) = receipt_timeout(&follower);
+            assert_eq!(last + fixed, now + 5_000_000_000);
+            assert!((0..1_000_000_000).contains(&extra), "{extra}");
+            follower.poll_delay_req(last + fixed + extra);
+            assert_eq!(follower.status().master, Some(port(1)));
+            assert!(follower.poll_delay_req(last + fixed + extra + 1).is_none());
             assert_eq!(follower.take_lost(), Some(port(1).clock));
             assert_eq!(follower.status().master, Some(port(2)));
             assert_eq!(follower.status().state, LockState::Locking);
@@ -6058,17 +6196,27 @@ pub(crate) mod tests {
         }
 
         #[test]
-        fn the_aes67_follower_keeps_four_intervals_and_its_6_s_floor() {
-            // Unchanged by the profile's coming: log -3 to 0 are held to
-            // 1 s, so 6 s; at log 1, four of 2 s.
+        fn the_aes67_follower_keeps_four_intervals_and_its_6_s_floor_with_a_random_part() {
+            // log -3 to 0 are held to 1 s, so 6 s; at log 1, four of 2 s
+            // (deliberate departures, declared); since 0.1.0-beta.6, and a
+            // random part of up to one interval (9.2.6.12 as amended).
             for log in -3..=1i8 {
-                let expected = if log == 1 { 8 * S } else { 6 * S };
-                assert_eq!(
-                    lost_after(PtpProfile::Aes67Media, log, 4),
-                    expected,
-                    "log {log}"
+                let (fixed, interval) = if log == 1 { (8 * S, 2 * S) } else { (6 * S, S) };
+                let lost = lost_after(PtpProfile::Aes67Media, log, 4);
+                assert!(
+                    (fixed..fixed + interval).contains(&lost),
+                    "log {log}: {lost}"
                 );
             }
+            // Spread over the interval, by seed.
+            let lost: Vec<i64> = (0..16)
+                .map(|seed| lost_after_seeded(PtpProfile::Aes67Media, 0, 4, Some(seed)))
+                .collect();
+            let (low, high) = (*lost.iter().min().unwrap(), *lost.iter().max().unwrap());
+            assert!(
+                low >= 6 * S && high < 7 * S && high - low > S / 2,
+                "{lost:?}"
+            );
         }
 
         #[test]
@@ -6082,9 +6230,11 @@ pub(crate) mod tests {
             assert_eq!(follower.status().state, LockState::NoMaster, "a copy");
             follower.handle_message(&announce_in(127, 1, -3, 2), S / 4);
             assert_eq!(follower.status().master, Some(port(1)));
-            // The AES67 follower, as ever, on the first.
+            // The AES67 follower too, since 0.1.0-beta.6.
             let mut aes67 = Follower::new(127, port(99));
             aes67.handle_message(&announce_in(127, 1, -3, 1), 0);
+            assert_eq!(aes67.status().master, None);
+            aes67.handle_message(&announce_in(127, 1, -3, 2), S / 4);
             assert_eq!(aes67.status().master, Some(port(1)));
         }
 
@@ -7123,7 +7273,10 @@ pub(crate) mod tests {
             bytes[63] = 0x20; // timeSource
             let mut follower = Follower::new(0, port(99));
             assert_eq!(follower.grandmaster_quality(), None);
+            // Its next, numbered 8, qualifies it (9.3.2.5).
             follower.handle_message(&bytes, 1_000_000_000);
+            assert_eq!(follower.grandmaster_quality(), None);
+            follower.handle_message(&numbered(&bytes, 8), 2_000_000_000);
             let quality = follower.grandmaster_quality().expect("followed");
             assert_eq!(
                 quality,
@@ -7148,6 +7301,7 @@ pub(crate) mod tests {
             let bytes = ptp::write(&header, &Message::Announce(body)).unwrap();
             let mut follower = Follower::new(0, port(99));
             follower.handle_message(&bytes, 1_000_000_000);
+            follower.handle_message(&numbered(&bytes, 2), 2_000_000_000);
             let quality = follower.grandmaster_quality().unwrap();
             assert!(!quality.time_traceable && !quality.frequency_traceable);
             assert!(quality.ptp_timescale && !quality.utc_offset_valid);
