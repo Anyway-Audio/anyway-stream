@@ -294,11 +294,19 @@ ptp4l 4.4 on loopback). So the command also listens on the group's port
 320 when it can: on Linux that needs root or `CAP_NET_BIND_SERVICE` (as
 `setcap cap_net_bind_service=ep` gives the binary). When it cannot, it
 says so on standard error, and only answers sent back to its own port
-(as Anyway Stream's clocks send them) are heard.
+(as Anyway Stream's clocks send them) are heard. On Windows it never
+listens there: Windows cannot bind the group address, so the socket
+would be bound to 0.0.0.0:320 and could take unicast messages meant for
+a PTP engine on the same machine (management GETs, Delay_Resps). So on
+Windows only answers sent back to the command's own port are heard, and
+`ptp4l`'s are not.
 
-Every answer heard within `--timeout-ms` is printed, grouped by the
-clock that sent it (its address, clock identity and port, and PTP
-version), each field named as the data set names it (`priority1`,
+Only an answer addressed to the command's own port identity (1588-2019
+15.4.1.3), in the domain asked, carrying the sequenceId of one of its
+GETs and that GET's managementId, is taken. Every answer heard within
+`--timeout-ms` is printed, grouped by the clock that sent it (its
+address, clock identity and PTP version) and under it by port (`port 1`;
+a clock with several ports answers for each), each field named as the data set names it (`priority1`,
 `grandmasterIdentity`, `portState`), enumerations with their names
 (`0x06 (MASTER)`, `0xA0 (INTERNAL_OSCILLATOR)`), TimeIntervals in
 nanoseconds. A refusal (MANAGEMENT_ERROR_STATUS) is printed as
@@ -314,7 +322,7 @@ and exits 1.
 |---|---|---|
 | `--to <ADDR[:PORT]>` | the group 224.0.1.129, port 320 | Ask one clock at this address, by unicast (port 320 unless given). |
 | `--timeout-ms <MS>` | 1000 | How long to wait for answers after the GETs, 1 to 60 000. |
-| `--json` | off | Print one JSON object on standard output: `to`, `domain`, `sourcePort`, `asked`, and `responders`, each with `from`, `sourcePortIdentity`, `version` and `replies` (`data` with the fields, `error` with `id`, `name` and `display`, or `unread` in hex for one this command does not read). Enumerations are `{"value": N, "meaning": "..."}`, TimeIntervals numbers of nanoseconds. |
+| `--json` | off | Print one JSON object on standard output: `to`, `domain`, `sourcePort`, `asked`, and `responders`, one per clock, each with `from`, `clockIdentity`, `version` and `ports`, each port with `portNumber` and `replies` (`data` with the fields, `error` with `id`, `name` and `display`, or `unread` in hex for one this command does not read). Enumerations are `{"value": N, "meaning": "..."}`, TimeIntervals numbers of nanoseconds. |
 
 ```
 anyway ptp query                                   # every clock on domain 0, all six

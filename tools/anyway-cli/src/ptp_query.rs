@@ -146,17 +146,27 @@ pub(crate) struct Reply {
     pub(crate) body: Body,
 }
 
-/// A clock that answered, and its answers in the order asked.
+/// The answers of one PTP Port of a clock, in the order asked. A GET to
+/// all ports is answered once for each port (Table 55, Note 1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PortReplies {
+    /// sourcePortIdentity.portNumber of its answers.
+    pub(crate) port: u16,
+    /// Its answers.
+    pub(crate) replies: Vec<Reply>,
+}
+
+/// A clock that answered: its answers, port by port.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Responder {
     /// The address and port its first answer came from.
     pub(crate) from: SocketAddr,
-    /// sourcePortIdentity of its answers.
-    pub(crate) source: PortIdentity,
+    /// sourcePortIdentity.clockIdentity of its answers.
+    pub(crate) clock: ClockIdentity,
     /// versionPTP of its first answer: (major, minor).
     pub(crate) version: (u8, u8),
-    /// Its answers.
-    pub(crate) replies: Vec<Reply>,
+    /// Its ports, in the order first heard.
+    pub(crate) ports: Vec<PortReplies>,
 }
 
 /// What a query heard.
@@ -223,22 +233,23 @@ fn text(b: &[u8]) -> String {
     shown(&String::from_utf8_lossy(body)).to_string()
 }
 
-/// Takes `bytes` as an answer to `sent` (the first sequenceId and how
-/// many) from `me`, in `domain`; adds it to `responders`.
+/// Takes `bytes` as an answer to the GETs `me` sent in `domain`: the
+/// managementIds `asked`, the nth with sequenceId `first` + n. Taken only
+/// when it is a RESPONSE (Table 57) in that domain, addressed to `me`
+/// (15.4.1.3), with a sequenceId sent (15.4.1.2) and the managementId that
+/// GET asked; added to `responders` under its clock and port.
 fn take(
     responders: &mut Vec<Responder>,
     bytes: &[u8],
     from: SocketAddr,
     me: PortIdentity,
     domain: u8,
-    sent: (u16, u16),
+    (first, asked): (u16, &[u16]),
 ) {
     let Ok(m) = management::parse(bytes) else {
         return;
     };
-    let for_me = m.target == me || m.target.clock == PortIdentity::ALL.clock;
-    let ours = m.header.sequence_id.wrapping_sub(sent.0) < sent.1;
-    if m.action != action::RESPONSE || m.header.domain != domain || !for_me || !ours {
+    if m.action != action::RESPONSE || m.header.domain != domain || m.target != me {
         return;
     }
     let reply = match m.tlv {
@@ -255,22 +266,36 @@ fn take(
         },
         Tlv::Other { .. } => return,
     };
+    let n = usize::from(m.header.sequence_id.wrapping_sub(first));
+    if asked.get(n) != Some(&reply.id) {
+        return;
+    }
     let version = (bytes[1] & 0x0f, bytes[1] >> 4);
-    let at = match responders.iter().position(|r| r.source == m.header.source) {
-        Some(at) => at,
+    let source = m.header.source;
+    let r = match responders.iter().position(|r| r.clock == source.clock) {
+        Some(at) => &mut responders[at],
         None => {
             responders.push(Responder {
                 from,
-                source: m.header.source,
+                clock: source.clock,
                 version,
-                replies: Vec::new(),
+                ports: Vec::new(),
             });
-            responders.len() - 1
+            responders.last_mut().expect("just pushed")
         }
     };
-    let responder = &mut responders[at];
-    if !responder.replies.iter().any(|r| r.id == reply.id) {
-        responder.replies.push(reply);
+    let port = match r.ports.iter().position(|p| p.port == source.port) {
+        Some(at) => &mut r.ports[at],
+        None => {
+            r.ports.push(PortReplies {
+                port: source.port,
+                replies: Vec::new(),
+            });
+            r.ports.last_mut().expect("just pushed")
+        }
+    };
+    if !port.replies.iter().any(|x| x.id == reply.id) {
+        port.replies.push(reply);
     }
 }
 
@@ -283,6 +308,19 @@ pub(crate) fn run_query(query: &Query) -> std::io::Result<Outcome> {
     let multicast = query.to.ip().is_multicast();
     // 15.2: an answer may come to the group, on the general port.
     let (group, group_note) = match query.group {
+        // Windows cannot bind the group address: the socket would be bound
+        // to 0.0.0.0:320 with SO_REUSEADDR, and could take unicast
+        // general messages (GETs, hybrid Delay_Resps) meant for a PTP
+        // engine on this host. Not listened on there.
+        Some(at) if cfg!(windows) => (
+            None,
+            Some(format!(
+                "answers sent to the group {at} are not heard on Windows, where listening \
+                 there could take messages meant for a PTP engine on this machine; \
+                 linuxptp's ptp4l answers there. Answers sent back to this query's own \
+                 port are heard"
+            )),
+        ),
         Some(at) => match net::open_receiver(*at.ip(), at.port(), query.interface, true) {
             Ok(group) => {
                 group.set_read_timeout(Some(Duration::from_millis(20)))?;
@@ -301,7 +339,6 @@ pub(crate) fn run_query(query: &Query) -> std::io::Result<Outcome> {
         None => (None, None),
     };
     let first = (me.clock.0[7] as u16) << 8;
-    let count = query.ids.len() as u16;
     for (n, &asked) in query.ids.iter().enumerate() {
         let bytes = get(
             me,
@@ -325,17 +362,18 @@ pub(crate) fn run_query(query: &Query) -> std::io::Result<Outcome> {
                     from,
                     me,
                     query.domain,
-                    (first, count),
+                    (first, &query.ids),
                 ),
                 Err(error) if net::is_timeout(&error) || net::is_interrupted(&error) => {}
                 // A port unreachable from a host that runs no PTP, on some
-                // systems: no answer from it.
-                Err(_) => {}
+                // systems: no answer from it. A short wait, so that an error
+                // that comes back at once does not spin.
+                Err(_) => std::thread::sleep(Duration::from_millis(20)),
             }
         }
     }
-    for responder in &mut responders {
-        responder.replies.sort_by_key(|r| {
+    for port in responders.iter_mut().flat_map(|r| r.ports.iter_mut()) {
+        port.replies.sort_by_key(|r| {
             query
                 .ids
                 .iter()
@@ -702,46 +740,55 @@ pub(crate) fn fields(asked: u16, data: &[u8]) -> Option<Vec<(&'static str, Value
     })
 }
 
-/// The outcome as text, for standard output.
+/// One answer as text, at four spaces' indent.
+fn reply_text(out: &mut String, reply: &Reply) {
+    let name = id_name(reply.id);
+    match &reply.body {
+        Body::Error { error, display } => {
+            let _ = write!(
+                out,
+                "    {name}: error {} (0x{error:04X})",
+                error_name(*error)
+            );
+            if !display.is_empty() {
+                let _ = write!(out, ": {display}");
+            }
+            out.push('\n');
+        }
+        Body::Data(data) => match fields(reply.id, data) {
+            Some(fields) => {
+                let _ = writeln!(out, "    {name}");
+                let width = fields.iter().map(|(n, _)| n.len()).max().unwrap_or(0);
+                for (field, value) in fields {
+                    let _ = writeln!(out, "      {field:<width$}  {}", value.text());
+                }
+            }
+            None => {
+                let _ = writeln!(
+                    out,
+                    "    {name}: {} octets not read: {}",
+                    data.len(),
+                    hex(data, " ")
+                );
+            }
+        },
+    }
+}
+
+/// The outcome as text, for standard output: each clock, then each of
+/// its ports that answered, then that port's answers.
 pub(crate) fn render_text(outcome: &Outcome) -> String {
     let mut out = String::new();
     for r in &outcome.responders {
         let _ = writeln!(
             out,
-            "{}  clock {} port {}  (PTP {}.{})",
-            r.from, r.source.clock, r.source.port, r.version.0, r.version.1
+            "{}  clock {}  (PTP {}.{})",
+            r.from, r.clock, r.version.0, r.version.1
         );
-        for reply in &r.replies {
-            let name = id_name(reply.id);
-            match &reply.body {
-                Body::Error { error, display } => {
-                    let _ = write!(
-                        out,
-                        "  {name}: error {} (0x{error:04X})",
-                        error_name(*error)
-                    );
-                    if !display.is_empty() {
-                        let _ = write!(out, ": {display}");
-                    }
-                    out.push('\n');
-                }
-                Body::Data(data) => match fields(reply.id, data) {
-                    Some(fields) => {
-                        let _ = writeln!(out, "  {name}");
-                        let width = fields.iter().map(|(n, _)| n.len()).max().unwrap_or(0);
-                        for (field, value) in fields {
-                            let _ = writeln!(out, "    {field:<width$}  {}", value.text());
-                        }
-                    }
-                    None => {
-                        let _ = writeln!(
-                            out,
-                            "  {name}: {} octets not read: {}",
-                            data.len(),
-                            hex(data, " ")
-                        );
-                    }
-                },
+        for port in &r.ports {
+            let _ = writeln!(out, "  port {}", port.port);
+            for reply in &port.replies {
+                reply_text(&mut out, reply);
             }
         }
     }
@@ -753,6 +800,39 @@ pub(crate) fn render_text(outcome: &Outcome) -> String {
         outcome.domain
     );
     out
+}
+
+/// One answer as a JSON object.
+fn reply_json(out: &mut String, reply: &Reply) {
+    let _ = write!(
+        out,
+        "{{\"managementId\":{},\"id\":{},",
+        json_string(&id_name(reply.id)),
+        reply.id
+    );
+    match &reply.body {
+        Body::Error { error, display } => {
+            let _ = write!(
+                out,
+                "\"error\":{{\"id\":{error},\"name\":{},\"display\":{}}}",
+                json_string(error_name(*error)),
+                json_string(display)
+            );
+        }
+        Body::Data(data) => match fields(reply.id, data) {
+            Some(fields) => {
+                let body: Vec<String> = fields
+                    .iter()
+                    .map(|(f, v)| format!("{}:{}", json_string(f), v.json()))
+                    .collect();
+                let _ = write!(out, "\"data\":{{{}}}", body.join(","));
+            }
+            None => {
+                let _ = write!(out, "\"unread\":{}", json_string(&hex(data, "")));
+            }
+        },
+    }
+    out.push('}');
 }
 
 /// The outcome as one JSON object, for standard output.
@@ -781,47 +861,24 @@ pub(crate) fn render_json(outcome: &Outcome) -> String {
         }
         let _ = write!(
             out,
-            "{{\"from\":{},\"sourcePortIdentity\":{},\"version\":\"{}.{}\",\"replies\":[",
+            "{{\"from\":{},\"clockIdentity\":{},\"version\":\"{}.{}\",\"ports\":[",
             json_string(&r.from.to_string()),
-            Value::Port(r.source).json(),
+            json_string(&r.clock.to_string()),
             r.version.0,
             r.version.1
         );
-        for (k, reply) in r.replies.iter().enumerate() {
+        for (k, port) in r.ports.iter().enumerate() {
             if k > 0 {
                 out.push(',');
             }
-            let _ = write!(
-                out,
-                "{{\"managementId\":{},\"id\":{},",
-                json_string(&id_name(reply.id)),
-                reply.id
-            );
-            match &reply.body {
-                Body::Error { error, display } => {
-                    let _ = write!(
-                        out,
-                        "\"error\":{{\"id\":{error},\"name\":{},\"display\":{}}}",
-                        json_string(error_name(*error)),
-                        json_string(display)
-                    );
+            let _ = write!(out, "{{\"portNumber\":{},\"replies\":[", port.port);
+            for (j, reply) in port.replies.iter().enumerate() {
+                if j > 0 {
+                    out.push(',');
                 }
-                Body::Data(data) => match fields(reply.id, data) {
-                    Some(fields) => {
-                        out.push_str("\"data\":{");
-                        let body: Vec<String> = fields
-                            .iter()
-                            .map(|(f, v)| format!("{}:{}", json_string(f), v.json()))
-                            .collect();
-                        out.push_str(&body.join(","));
-                        out.push('}');
-                    }
-                    None => {
-                        let _ = write!(out, "\"unread\":{}", json_string(&hex(data, "")));
-                    }
-                },
+                reply_json(&mut out, reply);
             }
-            out.push('}');
+            out.push_str("]}");
         }
         out.push_str("]}");
     }
@@ -946,15 +1003,18 @@ mod tests {
         assert_eq!(outcome.group_note, None, "no group asked for");
         assert_eq!(outcome.responders.len(), 1, "{outcome:?}");
         let r = &outcome.responders[0];
-        assert_eq!(r.source, clock_identity());
+        assert_eq!(r.clock, clock_identity().clock);
         assert_eq!(r.from, SocketAddr::V4(at));
         assert_eq!(r.version, (2, 1), "our clock sends 2.1");
-        let got: Vec<u16> = r.replies.iter().map(|x| x.id).collect();
+        assert_eq!(r.ports.len(), 1, "one port");
+        assert_eq!(r.ports[0].port, clock_identity().port);
+        let replies = &r.ports[0].replies;
+        let got: Vec<u16> = replies.iter().map(|x| x.id).collect();
         let mut want = ALL.to_vec();
         want.push(id::PRIORITY1);
         assert_eq!(got, want, "every answer, in the order asked");
 
-        let data = |asked: u16| match &r.replies.iter().find(|x| x.id == asked).unwrap().body {
+        let data = |asked: u16| match &replies.iter().find(|x| x.id == asked).unwrap().body {
             Body::Data(d) => d.clone(),
             other => panic!("{other:?}"),
         };
@@ -977,7 +1037,7 @@ mod tests {
         assert_eq!(description.profile, AES67_PROFILE);
         assert_eq!(description.clock_type, management::CLOCK_TYPE_ORDINARY);
         assert_eq!(
-            r.replies.last().unwrap().body,
+            replies.last().unwrap().body,
             Body::Error {
                 error: error::NOT_SUPPORTED,
                 display: String::new()
@@ -986,14 +1046,18 @@ mod tests {
 
         let text = render_text(&outcome);
         assert!(
-            text.contains("    domainNumber             123\n"),
+            text.contains("      domainNumber             123\n"),
             "{text}"
         );
         assert!(
             text.contains("portState                0x06 (MASTER)"),
             "{text}"
         );
-        assert!(text.contains("  PRIORITY1: error NOT_SUPPORTED (0x0006)\n"));
+        assert!(
+            text.contains("\n  port 1\n    CLOCK_DESCRIPTION\n"),
+            "{text}"
+        );
+        assert!(text.contains("    PRIORITY1: error NOT_SUPPORTED (0x0006)\n"));
         assert!(text.ends_with("1 clock answered on domain 123.\n"));
     }
 
@@ -1059,9 +1123,9 @@ mod tests {
                 display: &display,
             },
         );
-        take(&mut responders, &bytes, from, me, 7, (100, 1));
+        take(&mut responders, &bytes, from, me, 7, (100, &[0x2fff]));
         assert_eq!(
-            responders[0].replies,
+            responders[0].ports[0].replies,
             [Reply {
                 id: 0x2fff,
                 body: Body::Error {
@@ -1082,8 +1146,9 @@ mod tests {
         let text = render_text(&outcome);
         assert_eq!(
             text,
-            "192.0.2.10:320  clock AA-00-00-FF-FE-00-00-42 port 1  (PTP 2.0)\n\
-             \x20 0x2FFF: error NO_SUCH_ID (0x0002): no \"such\" id\n\
+            "192.0.2.10:320  clock AA-00-00-FF-FE-00-00-42  (PTP 2.0)\n\
+             \x20 port 1\n\
+             \x20   0x2FFF: error NO_SUCH_ID (0x0002): no \"such\" id\n\
              1 clock answered on domain 7.\n"
         );
         let json = render_json(&outcome);
@@ -1099,77 +1164,74 @@ mod tests {
         assert_eq!(error_name(0x0008), "reserved");
     }
 
-    /// Only RESPONSEs to this node (15.4.1.3), in its domain, to its own
-    /// sequenceIds (15.4.1.2) are taken; a second answer to one
-    /// managementId from one clock is kept once.
+    /// Only RESPONSEs to this node exactly (15.4.1.3: not to all ones),
+    /// in its domain, to its own sequenceIds (15.4.1.2), each with the
+    /// managementId its GET asked, are taken; a second answer to one
+    /// managementId from one port is kept once. Ports of one clock are
+    /// listed under it.
     #[test]
     fn only_answers_to_this_query_are_taken() {
         let me = own_identity();
         let them = clock_identity();
         let from: SocketAddr = "192.0.2.10:320".parse().unwrap();
+        let time = id::TIME_PROPERTIES_DATA_SET;
         let tlv = Tlv::Management {
-            id: id::TIME_PROPERTIES_DATA_SET,
+            id: time,
             data: &[0, 37, 0x0c, 0xa0],
         };
-        let mut responders = Vec::new();
         let other = PortIdentity {
             clock: ClockIdentity([1; 8]),
             port: 1,
         };
-        take(
+        let asked: &[u16] = &[id::DEFAULT_DATA_SET, time];
+        let mut responders = Vec::new();
+        let give = |responders: &mut Vec<Responder>, bytes: &[u8], domain: u8, sent| {
+            take(responders, bytes, from, me, domain, sent);
+        };
+        give(
             &mut responders,
-            &response(them, other, 5, tlv),
-            from,
-            me,
+            &response(them, other, 6, tlv),
             7,
-            (5, 1),
+            (5, asked),
         );
-        take(
+        give(
             &mut responders,
-            &response(them, me, 9, tlv),
-            from,
-            me,
+            &response(them, PortIdentity::ALL, 6, tlv),
             7,
-            (5, 1),
+            (5, asked),
         );
-        take(
-            &mut responders,
-            &response(them, me, 5, tlv),
-            from,
-            me,
-            8,
-            (5, 1),
-        );
-        let mut get_back = response(them, me, 5, tlv);
+        give(&mut responders, &response(them, me, 9, tlv), 7, (5, asked));
+        give(&mut responders, &response(them, me, 6, tlv), 8, (5, asked));
+        // Its sequenceId was the GET of DEFAULT_DATA_SET's.
+        give(&mut responders, &response(them, me, 5, tlv), 7, (5, asked));
+        let mut get_back = response(them, me, 6, tlv);
         get_back[46] = action::GET;
-        take(&mut responders, &get_back, from, me, 7, (5, 1));
-        assert!(responders.is_empty());
-        take(
+        give(&mut responders, &get_back, 7, (5, asked));
+        assert!(responders.is_empty(), "{responders:?}");
+        give(&mut responders, &response(them, me, 6, tlv), 7, (5, asked));
+        give(&mut responders, &response(them, me, 6, tlv), 7, (5, asked));
+        let port_2 = PortIdentity { port: 2, ..them };
+        give(
             &mut responders,
-            &response(them, me, 5, tlv),
-            from,
-            me,
+            &response(port_2, me, 6, tlv),
             7,
-            (5, 1),
-        );
-        take(
-            &mut responders,
-            &response(them, me, 5, tlv),
-            from,
-            me,
-            7,
-            (5, 1),
+            (5, asked),
         );
         assert_eq!(responders.len(), 1);
-        assert_eq!(responders[0].replies.len(), 1);
+        let ports: Vec<(u16, usize)> = responders[0]
+            .ports
+            .iter()
+            .map(|p| (p.port, p.replies.len()))
+            .collect();
+        assert_eq!(ports, [(1, 1), (2, 1)]);
         // The sequenceIds asked may wrap.
         take(
             &mut responders,
-            &response(other, me, 1, tlv),
+            &response(other, me, 0, tlv),
             from,
             me,
             7,
-            (0xffff, 3),
+            (0xffff, asked),
         );
         assert_eq!(responders.len(), 2);
     }
@@ -1217,24 +1279,333 @@ mod tests {
             group_note: Some("a note".into()),
             responders: vec![Responder {
                 from: "192.0.2.10:320".parse().unwrap(),
-                source: clock_identity(),
+                clock: clock_identity().clock,
                 version: (2, 1),
-                replies: vec![Reply {
-                    id: id::PRIORITY1,
-                    body: Body::Data(vec![128, 0]),
+                ports: vec![PortReplies {
+                    port: 1,
+                    replies: vec![Reply {
+                        id: id::PRIORITY1,
+                        body: Body::Data(vec![128, 0]),
+                    }],
                 }],
             }],
         };
-        assert!(render_text(&outcome).contains("  PRIORITY1: 2 octets not read: 80 00\n"));
+        assert!(render_text(&outcome).contains("\n    PRIORITY1: 2 octets not read: 80 00\n"));
         assert_eq!(
             render_json(&outcome),
             "{\"to\":\"224.0.1.129:320\",\"domain\":0,\"sourcePort\":50000,\
              \"asked\":[\"PRIORITY1\"],\"note\":\"a note\",\"responders\":[{\
-             \"from\":\"192.0.2.10:320\",\"sourcePortIdentity\":{\"clockIdentity\":\
-             \"AA-00-00-FF-FE-00-00-42\",\"portNumber\":1},\"version\":\"2.1\",\
-             \"replies\":[{\"managementId\":\"PRIORITY1\",\"id\":8197,\
-             \"unread\":\"8000\"}]}]}\n"
+             \"from\":\"192.0.2.10:320\",\"clockIdentity\":\"AA-00-00-FF-FE-00-00-42\",\
+             \"version\":\"2.1\",\"ports\":[{\"portNumber\":1,\"replies\":[{\
+             \"managementId\":\"PRIORITY1\",\"id\":8197,\"unread\":\"8000\"}]}]}]}\n"
         );
+    }
+
+    /// A small JSON reader (RFC 8259), for the property below: whether
+    /// `text` is one JSON value and nothing else.
+    fn is_json(text: &str) -> bool {
+        fn ws(b: &[u8], i: &mut usize) {
+            while b.get(*i).is_some_and(|c| b" \t\n\r".contains(c)) {
+                *i += 1;
+            }
+        }
+        fn digits(b: &[u8], i: &mut usize) -> bool {
+            let at = *i;
+            while b.get(*i).is_some_and(u8::is_ascii_digit) {
+                *i += 1;
+            }
+            *i > at
+        }
+        fn string(b: &[u8], i: &mut usize) -> bool {
+            if b.get(*i) != Some(&b'"') {
+                return false;
+            }
+            *i += 1;
+            loop {
+                match b.get(*i) {
+                    None => return false,
+                    Some(b'"') => {
+                        *i += 1;
+                        return true;
+                    }
+                    Some(b'\\') => {
+                        *i += 1;
+                        match b.get(*i) {
+                            Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') => *i += 1,
+                            Some(b'u') => {
+                                let hex = b.get(*i + 1..*i + 5);
+                                if !hex.is_some_and(|h| h.iter().all(u8::is_ascii_hexdigit)) {
+                                    return false;
+                                }
+                                *i += 5;
+                            }
+                            _ => return false,
+                        }
+                    }
+                    Some(&c) if c < 0x20 => return false,
+                    Some(_) => *i += 1,
+                }
+            }
+        }
+        fn value(b: &[u8], i: &mut usize, depth: usize) -> bool {
+            if depth > 32 {
+                return false;
+            }
+            ws(b, i);
+            let ok = match b.get(*i) {
+                Some(b'{') => {
+                    *i += 1;
+                    ws(b, i);
+                    if b.get(*i) == Some(&b'}') {
+                        *i += 1;
+                        true
+                    } else {
+                        loop {
+                            ws(b, i);
+                            if !string(b, i) {
+                                break false;
+                            }
+                            ws(b, i);
+                            if b.get(*i) != Some(&b':') {
+                                break false;
+                            }
+                            *i += 1;
+                            if !value(b, i, depth + 1) {
+                                break false;
+                            }
+                            match b.get(*i) {
+                                Some(b',') => *i += 1,
+                                Some(b'}') => {
+                                    *i += 1;
+                                    break true;
+                                }
+                                _ => break false,
+                            }
+                        }
+                    }
+                }
+                Some(b'[') => {
+                    *i += 1;
+                    ws(b, i);
+                    if b.get(*i) == Some(&b']') {
+                        *i += 1;
+                        true
+                    } else {
+                        loop {
+                            if !value(b, i, depth + 1) {
+                                break false;
+                            }
+                            match b.get(*i) {
+                                Some(b',') => *i += 1,
+                                Some(b']') => {
+                                    *i += 1;
+                                    break true;
+                                }
+                                _ => break false,
+                            }
+                        }
+                    }
+                }
+                Some(b'"') => string(b, i),
+                Some(b't') if b[*i..].starts_with(b"true") => {
+                    *i += 4;
+                    true
+                }
+                Some(b'f') if b[*i..].starts_with(b"false") => {
+                    *i += 5;
+                    true
+                }
+                Some(b'n') if b[*i..].starts_with(b"null") => {
+                    *i += 4;
+                    true
+                }
+                Some(b'-' | b'0'..=b'9') => {
+                    if b[*i] == b'-' {
+                        *i += 1;
+                    }
+                    let int_at = *i;
+                    if !digits(b, i) || (b[int_at] == b'0' && *i - int_at > 1) {
+                        return false;
+                    }
+                    if b.get(*i) == Some(&b'.') {
+                        *i += 1;
+                        if !digits(b, i) {
+                            return false;
+                        }
+                    }
+                    if b.get(*i).is_some_and(|c| *c == b'e' || *c == b'E') {
+                        *i += 1;
+                        if b.get(*i).is_some_and(|c| *c == b'+' || *c == b'-') {
+                            *i += 1;
+                        }
+                        if !digits(b, i) {
+                            return false;
+                        }
+                    }
+                    true
+                }
+                _ => false,
+            };
+            ws(b, i);
+            ok
+        }
+        let b = text.as_bytes();
+        let mut i = 0;
+        value(b, &mut i, 0) && i == b.len()
+    }
+
+    #[test]
+    fn the_json_reader_reads_json() {
+        for good in [
+            "{}",
+            "[]",
+            "{\"a\":[1,-0.5,2e3,true,false,null,\"x\\u00e9\\n\"]}\n",
+        ] {
+            assert!(is_json(good), "{good}");
+        }
+        for bad in [
+            "",
+            "{",
+            "{\"a\":}",
+            "[1,]",
+            "\"\u{1}\"",
+            "01",
+            "{} {}",
+            "\"\\x\"",
+        ] {
+            assert!(!is_json(bad), "{bad}");
+        }
+    }
+
+    /// xorshift64*: the property's inputs, the same on every run.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+        fn bytes(&mut self, max: usize) -> Vec<u8> {
+            let n = self.below(max + 1);
+            (0..n).map(|_| self.next() as u8).collect()
+        }
+        /// Text with quotes, backslashes, controls and other symbols.
+        fn text(&mut self) -> String {
+            const POOL: [char; 12] = [
+                'a', '"', '\\', '\n', '\u{1}', '\u{7f}', 'é', '€', '\u{202e}', ';', ' ', '😀',
+            ];
+            (0..self.below(20))
+                .map(|_| POOL[self.below(POOL.len())])
+                .collect()
+        }
+    }
+
+    /// Whatever answers arrive, arbitrary bytes and arbitrary data and
+    /// texts in well-formed answers alike, `take` does not panic and
+    /// `render_json` gives JSON that reads (and `render_text` gives text).
+    /// A property test with its own generator, so as to add no
+    /// dependency.
+    #[test]
+    fn any_answers_give_json_that_reads() {
+        let me = own_identity();
+        let from: SocketAddr = "192.0.2.10:320".parse().unwrap();
+        let asked: Vec<u16> = ALL.iter().copied().chain([id::PRIORITY1, 0x7777]).collect();
+        let first: u16 = 0xfffe;
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        let mut taken = 0;
+        for _ in 0..300 {
+            let mut responders = Vec::new();
+            for _ in 0..rng.below(12) {
+                let n = rng.below(asked.len());
+                let source = PortIdentity {
+                    clock: ClockIdentity([rng.below(3) as u8; 8]),
+                    port: 1 + rng.below(3) as u16,
+                };
+                let description;
+                let random = rng.bytes(120);
+                let display = {
+                    let mut d = Vec::new();
+                    if rng.below(2) == 0 {
+                        management::push_text(&mut d, &rng.text(), 64);
+                    } else {
+                        d = rng.bytes(20);
+                    }
+                    d
+                };
+                let data: &[u8] = if asked[n] == id::CLOCK_DESCRIPTION && rng.below(2) == 0 {
+                    let texts: Vec<String> = (0..4).map(|_| rng.text()).collect();
+                    description = management::ClockDescription {
+                        clock_type: rng.next() as u16,
+                        physical_layer_protocol: &texts[0],
+                        physical_address: &random[..random.len().min(8)],
+                        network_protocol: rng.below(3) as u16,
+                        protocol_address: &random[..random.len().min(4)],
+                        manufacturer: [1, 2, 3],
+                        product_description: &texts[1],
+                        revision: &texts[2],
+                        user_description: &texts[3],
+                        profile: [rng.next() as u8; 6],
+                    }
+                    .to_bytes();
+                    &description
+                } else {
+                    &random
+                };
+                let tlv = if rng.below(4) == 0 {
+                    Tlv::Error {
+                        error: rng.next() as u16,
+                        id: asked[n],
+                        display: &display,
+                    }
+                } else {
+                    Tlv::Management { id: asked[n], data }
+                };
+                let mut bytes = response(source, me, first.wrapping_add(n as u16), tlv);
+                match rng.below(5) {
+                    // A few octets changed anywhere.
+                    0 => {
+                        for _ in 0..1 + rng.below(4) {
+                            let at = rng.below(bytes.len());
+                            bytes[at] = rng.next() as u8;
+                        }
+                    }
+                    // Cut short.
+                    1 => bytes.truncate(rng.below(bytes.len())),
+                    // Nothing like a PTP message.
+                    2 => bytes = rng.bytes(200),
+                    _ => {}
+                }
+                let before: usize = responders
+                    .iter()
+                    .flat_map(|r: &Responder| &r.ports)
+                    .map(|p| p.replies.len())
+                    .sum();
+                take(&mut responders, &bytes, from, me, 7, (first, &asked));
+                let after: usize = responders
+                    .iter()
+                    .flat_map(|r| &r.ports)
+                    .map(|p| p.replies.len())
+                    .sum();
+                taken += after - before;
+            }
+            let outcome = Outcome {
+                to: GROUP,
+                domain: 7,
+                asked: asked.clone(),
+                source_port: 50000,
+                group_note: Some(rng.text()),
+                responders,
+            };
+            let json = render_json(&outcome);
+            assert!(is_json(&json), "{json}");
+            let _ = render_text(&outcome);
+        }
+        assert!(taken > 300, "too few answers taken to mean much: {taken}");
     }
 
     #[test]
