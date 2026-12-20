@@ -171,6 +171,9 @@ struct Script {
     b_from: u32,
     /// On leg B, packet `i` goes after `i + 1` for each `i` here.
     swap_b: HashSet<u32>,
+    /// On leg B, packet `i` goes twice, one copy right after the other,
+    /// for each `i` here: a leg that repeats packets.
+    dup_b: HashSet<u32>,
     /// Whether every packet played must be exactly what was sent, or
     /// silent where no copy came in time; else only what is played is
     /// checked, and the gaps returned.
@@ -194,6 +197,7 @@ impl Script {
             b_timestamp_offset: 0,
             b_from: 0,
             swap_b: HashSet::new(),
+            dup_b: HashSet::new(),
             exact: true,
             b_first: false,
         }
@@ -313,6 +317,9 @@ impl Pair {
                 if i < script.n && script.b_sends(i) {
                     let (socket, to) = &self.sends[1];
                     let _ = socket.send_to(&b[i as usize], to);
+                    if script.dup_b.contains(&i) {
+                        let _ = socket.send_to(&b[i as usize], to);
+                    }
                     sent[i as usize][1] = Some(Instant::now());
                 }
             }
@@ -738,6 +745,83 @@ fn packets_swapped_on_one_leg_are_counted_reordered_and_play_in_order() {
     // At the receiver each swapped pair comes after the packet past it
     // (leg A's, in time): both are counted reordered there.
     assert_eq!(counts.reordered, 2 * swaps, "{counts:?}");
+}
+
+/// The difference between the legs at Class A's bound (10 ms), the
+/// earlier leg cut for a second: the later leg still fills every packet
+/// in time for a player at Class A's allowance (20 ms), and nothing is
+/// lost, held or restarted. Whether a leg exactly at the bound is said to
+/// be too late depends on this machine's timing of the two sends, so it
+/// is not judged here; that it still repairs is.
+#[test]
+fn a_leg_at_the_edge_of_class_a_fills_a_cut_of_the_other() {
+    let _turn = one_at_a_time();
+    if !can_run(false) {
+        return;
+    }
+    let Some(mut pair) = Pair::groups([group(31), group(32)], [LO, LO]) else {
+        return;
+    };
+    let n = 2500;
+    let mut script = Script::new(n, 10);
+    script.drop_a = (500..1500).collect();
+    assert_eq!(pair.send(&script), [], "no gap played");
+    let counts = pair.session.counts();
+    assert_eq!(counts.packets, n as u64, "{counts:?}");
+    assert_eq!(
+        (
+            counts.lost,
+            counts.late - pair.stalled.len() as u64,
+            counts.restarts(),
+            counts.away
+        ),
+        (0, 0, 0, 0),
+        "{counts:?}"
+    );
+    let [_, b] = pair.legs();
+    println!(
+        "measured: leg B {:.2} ms behind, {} copies beyond the bound",
+        b.lag_ns / 1e6,
+        b.beyond_bound
+    );
+    assert_eq!(b.outside_window, 0, "{b:?}");
+    assert_eq!(pair.restarts(), []);
+    assert!(pair.session.anchor().read().playing && !pair.session.anchor().away());
+}
+
+/// A leg that sends some packets twice: the repeat is counted on that
+/// leg as its own duplicate, never played twice, and the stream after
+/// the merge has no duplicates and no loss.
+#[test]
+fn a_leg_that_repeats_packets_counts_them_on_itself_and_plays_each_once() {
+    let _turn = one_at_a_time();
+    if !can_run(false) {
+        return;
+    }
+    let Some(mut pair) = Pair::groups([group(33), group(34)], [LO, LO]) else {
+        return;
+    };
+    let n = 2000;
+    let mut script = Script::new(n, 3);
+    script.dup_b = every(n, 20, 11);
+    // Some of the repeated ones are leg B's alone, so it plays them.
+    script.drop_a = every(n, 40, 11);
+    assert_eq!(pair.send(&script), [], "no gap played");
+    let counts = pair.session.counts();
+    assert_eq!(counts.packets, n as u64, "{counts:?}");
+    assert_eq!(
+        (
+            counts.lost,
+            counts.duplicates,
+            counts.late - pair.stalled.len() as u64
+        ),
+        (0, 0, 0),
+        "{counts:?}"
+    );
+    let [a, b] = pair.legs();
+    assert_eq!(b.duplicates, script.dup_b.len() as u64, "{b:?}");
+    assert_eq!(a.duplicates, 0, "{a:?}");
+    assert_eq!(a.first + b.first, n as u64, "each packet played once");
 }
 
 /// Design test 6.

@@ -86,8 +86,9 @@ jobs:
       # stream received on loopback through it, and the feed that plays it
       # allocating nothing meanwhile.
       # And the interface faked away and back (anyway_stream::link's hook), and
-      # a stream sent on two legs with one leg made to fail, on loopback
-      # only.
+      # a stream sent on two legs with one leg made to fail, and received on
+      # both with loss, cuts, delay and repeats on either (ST 2022-7), on
+      # loopback only.
       # And the card bridge's real-time thread, over its fake card, with a
       # feed and a send at 48, 96 and 44.1 kHz on this machine's clock and
       # on a stream's, a stream's silence and its return, and a send's
@@ -98,6 +99,7 @@ jobs:
           cargo test -p anyway-stream-audio --features test-hooks --test restart --test no_alloc
           cargo test -p anyway-stream --features test-hooks --test interface_away
           cargo test -p anyway-stream --features test-hooks --test send_two_legs
+          cargo test -p anyway-stream --features test-hooks --test redundant_receive --test redundant_end_to_end
           cargo test -p anyway-card-bridge --features test-hooks --test rt_no_alloc
         env:
           ANYWAY_STREAM_TEST_INTERFACE: 127.0.0.1
@@ -358,6 +360,7 @@ jobs:
           cargo test -p anyway-stream-audio --features test-hooks --test restart --test no_alloc
           cargo test -p anyway-stream --features test-hooks --test interface_away
           cargo test -p anyway-stream --features test-hooks --test send_two_legs
+          cargo test -p anyway-stream --features test-hooks --test redundant_receive --test redundant_end_to_end
       # As in the Linux job: PTP served and followed between two processes
       # on loopback (high ports, a group of their own, multicast time to
       # live 0; on Windows the sockets are bound to 127.0.0.1), multicast

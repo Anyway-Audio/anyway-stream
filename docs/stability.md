@@ -22,7 +22,7 @@ not, nothing checks it.
 The path: `0.1.0-alpha.N`, then `0.1.0-beta.N` (betas 1 to 4 are out), then
 release candidates, then 1.0. 1.0 requires ST 2110-30, ST 2022-7 and
 Windows support. ST 2022-7 is built: `anyway send` sends on two legs, and
-the library receives on two to four legs, tested on loopback only ([st2022-7.md](st2022-7.md)). ST 2110-30 is built, levels A to CX, against
+the library and `anyway receive` receive on two to four legs, tested on loopback only ([st2022-7.md](st2022-7.md)). ST 2110-30 is built, levels A to CX, against
 hardware at Level A only; [st2110-30.md](st2110-30.md) says what is met
 and what is not. Windows support is still in flight.
 

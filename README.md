@@ -113,8 +113,9 @@ network", before running them on a network that carries live audio.
 - **SMPTE ST 2110-30:** levels A to CX for sending and receiving, against
   hardware at Level A only (48 kHz, 1 ms, 2 channels), on loopback for the
   rest.
-- **SMPTE ST 2022-7:** sending is built, receiving in the library only;
-  tested on loopback only.
+- **SMPTE ST 2022-7:** sending and receiving both legs (`anyway send
+  --secondary-interface`, `anyway receive` of a duplicated stream), Class A
+  or B; tested on loopback only, Anyway Stream to Anyway Stream.
 - **The sound cards:** the Core Audio card on macOS (single-user Macs only
   for now) and the PipeWire card on Linux, alpha, on their own track; the
   Windows kernel driver is at stage 1, not linked to the engine.

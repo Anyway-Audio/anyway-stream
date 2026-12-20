@@ -13,6 +13,28 @@ under them and stay as written.
 
 ## Unreleased
 
+### Added: `anyway receive` takes both legs of a stream sent twice (ST 2022-7)
+
+A stream whose description holds an `a=group:DUP` (as `anyway send
+--secondary-interface` or `--secondary-dest` writes it) is received on
+every leg, two to four, and each packet played from whichever leg brings
+it first: a loss on one leg, or one leg's network failing and coming back,
+costs nothing while another leg brings the stream within the receiver
+class's bound. The first leg comes in on `--interface`, the others on the
+new `--secondary-interface` (or on `--interface` too). `--primary-only`
+takes the first leg alone, as before, and `--redundancy-class a|b` picks
+the class (A, 10 ms, by default; `d` is taken as `a`). It says the legs at
+the start, each leg's misses, the packets filled in and whether the stream
+is protected in every status line, and each leg's totals at the end. A
+sound card played to allows the class's network allowance (20 ms for
+Class A, 60 ms for Class B), fixed at the start, so a leg failing never
+raises the delay. `anyway discover` lists a stream sent twice once,
+naming its other legs. In the library: `Browser::choose_with_description`
+and `Browser::description_of` give the description text a stream was
+found in. Tested on loopback only, Anyway Stream to Anyway Stream; timed
+from the stream's own packets it is not yet seamless when the faster leg
+fails (said at the start), and the sound cards still take one leg.
+
 ### Changed: anyway-stream-proto builds without the standard library
 
 `anyway-stream-proto` is now `#![no_std]` with `alloc` (as `anyway-dns`

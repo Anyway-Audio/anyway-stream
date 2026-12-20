@@ -475,6 +475,19 @@ impl Browser {
         &self,
         text: &str,
     ) -> Result<Option<(StreamInfo, StreamDescription)>, Ambiguous> {
+        Ok(self
+            .choose_with_description(text)?
+            .map(|(stream, described, _)| (stream, described)))
+    }
+
+    /// [`Browser::choose_described`], with the text of the description the
+    /// stream was found in, as heard: for what else it says, such as
+    /// whether the stream is sent twice (`a=group:DUP`, read with
+    /// [`anyway_stream_proto::sdp::Sdp::duplicates`]).
+    pub fn choose_with_description(
+        &self,
+        text: &str,
+    ) -> Result<Option<(StreamInfo, StreamDescription, String)>, Ambiguous> {
         let mut named = self.named(text, None);
         if named.iter().any(|n| n.exact) {
             named.retain(|n| n.exact);
@@ -505,11 +518,29 @@ impl Browser {
                 let described = StreamDescription::of(&one.stream)
                     .media_clock(media_clock)
                     .read_again_from(one.source);
-                Ok(Some((one.stream, described)))
+                Ok(Some((one.stream, described, one.sdp.to_string())))
             }
             _ => Err(Ambiguous {
                 candidates: named.into_iter().map(|n| (n.stream.name, n.from)).collect(),
             }),
+        }
+    }
+
+    /// The text of the description of the session `key` names, as heard,
+    /// while it is on offer: a SAP announcement or a RAVENNA session.
+    pub fn description_of(&self, key: &SessionKey) -> Option<&str> {
+        match key {
+            SessionKey::Sap { origin, session_id } => self
+                .directory
+                .sessions()
+                .iter()
+                .find(|s| s.origin == *origin && s.session_id() == *session_id)
+                .map(|s| s.sdp.as_str()),
+            SessionKey::Ravenna { session, address } => self
+                .sessions
+                .iter()
+                .find(|s| s.name == *session && s.address == *address)
+                .map(|s| s.sdp.as_str()),
         }
     }
 
@@ -641,6 +672,54 @@ mod tests {
     fn announce(name: &str, origin: Ipv4Addr) -> Vec<u8> {
         let text = sdp(name, origin);
         sap::write(false, sap::id_hash(&text), origin, &text)
+    }
+
+    /// A stream sent twice (ST 2022-7), announced as one description of
+    /// two sections in a DUP group: chosen once by name, with the text it
+    /// came in, which names both legs; and the text found by its key.
+    #[test]
+    fn a_duplicated_stream_is_one_choice_with_its_description() {
+        let origin = Ipv4Addr::new(192, 0, 2, 5);
+        let text = format!(
+            "v=0\r\no=- 78 1 IN IP4 {origin}\r\ns=Pair\r\nt=0 0\r\n\
+             a=group:DUP primary secondary\r\n\
+             m=audio 5004 RTP/AVP 97\r\nc=IN IP4 239.69.0.5/32\r\n\
+             a=rtpmap:97 L24/48000/2\r\na=ptime:1\r\na=mid:primary\r\n\
+             m=audio 5004 RTP/AVP 97\r\nc=IN IP4 239.69.0.6/32\r\n\
+             a=rtpmap:97 L24/48000/2\r\na=ptime:1\r\na=mid:secondary\r\n"
+        );
+        let mut browser = browser();
+        let mut events = Vec::new();
+        let packet = sap::write(false, sap::id_hash(&text), origin, &text);
+        browser.take_sap(Some(&packet), 0, &mut events);
+        // Two streams found, one session.
+        let keys: Vec<&SessionKey> = events
+            .iter()
+            .filter(|e| matches!(e, StreamEvent::Found { .. }))
+            .map(StreamEvent::key)
+            .collect();
+        assert_eq!(keys.len(), 2);
+        assert_eq!(keys[0], keys[1]);
+        assert_eq!(browser.description_of(keys[0]), Some(text.as_str()));
+        let (stream, described, heard) = browser.choose_with_description("pair").unwrap().unwrap();
+        assert_eq!(stream.destination, Ipv4Addr::new(239, 69, 0, 5));
+        assert_eq!(heard, text);
+        let sdp = Sdp::parse(&heard).unwrap();
+        let pair = sdp.duplicates().remove(0).unwrap();
+        assert_eq!(pair.streams().len(), 2);
+        assert_eq!(
+            described.source,
+            DescriptionSource::Sap {
+                origin: IpAddr::V4(origin),
+                session_id: 78
+            }
+        );
+        // Another session's key finds nothing.
+        let gone = SessionKey::Sap {
+            origin: IpAddr::V4(origin),
+            session_id: 79,
+        };
+        assert_eq!(browser.description_of(&gone), None);
     }
 
     #[test]
