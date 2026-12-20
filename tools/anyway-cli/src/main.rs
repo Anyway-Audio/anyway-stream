@@ -39,7 +39,9 @@ use anyway_stream::describe_server::{
 };
 use anyway_stream::follower::LockState;
 use anyway_stream::net::{self, local_now_ns, LinkKind};
-use anyway_stream::ordinary_clock::{ClockStatus, NotServing, PtpEvent, Role, COMPUTER_PRIORITY1};
+use anyway_stream::ordinary_clock::{
+    ClockStatus, NotServing, PtpEvent, Role, COMPUTER_PRIORITY1, DEFAULT_PRIORITY,
+};
 use anyway_stream::playout::LinkOffset;
 use anyway_stream::proto::dns;
 use anyway_stream::proto::fmtp::{ChannelOrder, FormatParameters, TimestampMode};
@@ -78,8 +80,38 @@ static NO_SERVE: AtomicBool = AtomicBool::new(false);
 const DEFAULT_PTP_MINOR_VERSION: u8 = 1;
 /// Set from `--ptp-minor-version` once, before any PTP service starts.
 static PTP_MINOR_VERSION: AtomicU8 = AtomicU8::new(DEFAULT_PTP_MINOR_VERSION);
-/// Set from `--ptp-profile st2059-2` once, before any PTP service starts.
-static PTP_PROFILE_ST2059_2: AtomicBool = AtomicBool::new(false);
+/// Set from `--ptp-profile` and `--aes67-defaults` once, before any PTP
+/// service starts ([`store_profile`]).
+static PTP_PROFILE: AtomicU8 = AtomicU8::new(0);
+
+/// Keeps the profile the flags chose for every PTP service started.
+fn store_profile(profile: PtpProfile) {
+    let code = match profile {
+        PtpProfile::Aes67Defaults => 1,
+        PtpProfile::St2059_2 => 2,
+        _ => 0,
+    };
+    PTP_PROFILE.store(code, Ordering::Relaxed);
+}
+
+/// The profile [`store_profile`] kept: AES67 media unless set.
+fn stored_profile() -> PtpProfile {
+    match PTP_PROFILE.load(Ordering::Relaxed) {
+        1 => PtpProfile::Aes67Defaults,
+        2 => PtpProfile::St2059_2,
+        _ => PtpProfile::Aes67Media,
+    }
+}
+/// Set from `--ptp-management` once, before any PTP service starts.
+static PTP_MANAGEMENT: AtomicBool = AtomicBool::new(true);
+
+/// What `--ptp-management` takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum OnOff {
+    On,
+    Off,
+}
+
 /// Set from `--ptp-on-link-only` once, before any PTP service starts.
 static PTP_ON_LINK_ONLY: AtomicBool = AtomicBool::new(false);
 /// Set from `--ptp-max-step` once, before any PTP service starts, in
@@ -167,9 +199,9 @@ struct Cli {
     /// default, 250, is a computer's: behind any clock at 249 or less (a
     /// Dante unit measured at 249, devices left at 128); 248 or less
     /// leads such a Dante unit, 127 or less devices at 128 whatever their
-    /// quality
-    #[arg(long, global = true, default_value_t = COMPUTER_PRIORITY1)]
-    priority1: u8,
+    /// quality [default: 250; 128 with --aes67-defaults]
+    #[arg(long, global = true)]
+    priority1: Option<u8>,
     /// PTP minor version written in every PTP message sent: 1 (the
     /// default) is IEEE 1588-2019, PTP 2.1; 0 is IEEE 1588-2008, PTP 2.0,
     /// for older gear that refuses 2.1. Messages of either are accepted
@@ -181,6 +213,23 @@ struct Cli {
     /// st2059-2 this machine only follows: --grandmaster is refused
     #[arg(long, global = true, value_enum, default_value_t = ProfileArg::Aes67)]
     ptp_profile: ProfileArg,
+    /// Use exactly the AES67 media profile's default values (AES67 Annex
+    /// A; for `ptp`, `receive` and `send`): priority1 128 (also when
+    /// serving by quality), Announces every 2 s (logAnnounceInterval 1),
+    /// a master dropped 3 of its stated Announce intervals after its last
+    /// (announceReceiptTimeout 3, no 6 s floor), domain 0, 8 Syncs a
+    /// second, Delay_Req once a second. Without it this machine keeps its
+    /// own defaults: priority1 250, Announces every second, a master
+    /// dropped 4 intervals and at least 6 s after its last
+    #[arg(long, global = true)]
+    aes67_defaults: bool,
+    /// Answer PTP management messages (for `ptp`, `receive` and `send`):
+    /// on by default, as AES67 and ST 2059-2 ask. Read-only: data sets
+    /// are given, nothing can be changed, answers go by unicast to the
+    /// asker and are rate-limited. Off for a network that blocks PTP
+    /// management
+    #[arg(long, global = true, value_enum, default_value_t = OnOff::On)]
+    ptp_management: OnOff,
     /// Hear PTP only from addresses on the subnets of the interface's own
     /// addresses, or link-local ones (for `ptp`, `receive` and `send`).
     /// Off by default: a master routed from another subnet is heard. PTP
@@ -684,7 +733,7 @@ fn run(cli: Cli) -> Result<()> {
     if let Command::Devices = cli.command {
         return audio::list_devices();
     }
-    let profile = cli.ptp_profile.profile();
+    let profile = cli_profile(&cli);
     let domain = cli.domain.unwrap_or(profile.default_domain());
     if let Some(why) = profile_flags_refused(&cli, profile, domain) {
         return Err(why.into());
@@ -710,7 +759,7 @@ fn run(cli: Cli) -> Result<()> {
     let mut options = PtpOptions::default();
     options.domain = domain;
     options.grandmaster = cli.grandmaster;
-    options.priority1 = cli.priority1;
+    options.priority1 = priority1(&cli, profile);
     options.identity = identity;
     options.ptp_minor_version = cli.ptp_minor_version.unwrap_or(DEFAULT_PTP_MINOR_VERSION);
     if let Some(refusal) = card_force_shared_rate_refused(&cli) {
@@ -724,7 +773,8 @@ fn run(cli: Cli) -> Result<()> {
         cli.ptp_minor_version.unwrap_or(DEFAULT_PTP_MINOR_VERSION),
         Ordering::Relaxed,
     );
-    PTP_PROFILE_ST2059_2.store(profile == PtpProfile::St2059_2, Ordering::Relaxed);
+    store_profile(profile);
+    PTP_MANAGEMENT.store(cli.ptp_management == OnOff::On, Ordering::Relaxed);
     PTP_ON_LINK_ONLY.store(cli.ptp_on_link_only, Ordering::Relaxed);
     PTP_MAX_STEP_MS.store(cli.ptp_max_step.unwrap_or(0), Ordering::Relaxed);
     let lookup = match (cli.dns_domain, cli.dns_server) {
@@ -1105,22 +1155,59 @@ fn card_rate_flags_refused(cli: &Cli) -> Option<String> {
     }
 }
 
+/// The profile the flags ask for: `--ptp-profile`, with `--aes67-defaults`
+/// giving [`PtpProfile::Aes67Defaults`] under AES67.
+fn cli_profile(cli: &Cli) -> PtpProfile {
+    match cli.ptp_profile {
+        ProfileArg::Aes67 if cli.aes67_defaults => PtpProfile::Aes67Defaults,
+        other => other.profile(),
+    }
+}
+
+/// The priority1 asked for with --grandmaster: --priority1, else 128
+/// under `--aes67-defaults` (AES67-2018 A.2.2) and a computer's 250
+/// otherwise.
+fn priority1(cli: &Cli, profile: PtpProfile) -> u8 {
+    cli.priority1
+        .unwrap_or(if profile == PtpProfile::Aes67Defaults {
+            DEFAULT_PRIORITY
+        } else {
+            COMPUTER_PRIORITY1
+        })
+}
+
 /// Why the PTP flags cannot be taken together under `profile`, with
 /// the domain they come to: a domain over 127 under any profile (128 to
 /// 255 are reserved, IEEE 1588-2019 7.1.4); --grandmaster under the
-/// follow-only ST 2059-2 profile; or any profile but AES67 for `card`.
+/// follow-only ST 2059-2 profile; --aes67-defaults with another profile
+/// than AES67; `--ptp-management off` or any profile but AES67 for `card`.
 fn profile_flags_refused(cli: &Cli, profile: PtpProfile, domain: u8) -> Option<String> {
+    if cli.ptp_management == OnOff::Off && matches!(cli.command, Command::Card { .. }) {
+        return Some(
+            "--ptp-management off is for `ptp`, `receive` and `send`. `card` does not \
+             take it: its PTP answers management, read-only"
+                .into(),
+        );
+    }
+    if cli.aes67_defaults && cli.ptp_profile != ProfileArg::Aes67 {
+        return Some(
+            "--aes67-defaults gives the AES67 media profile's own values; it does not \
+             go with --ptp-profile st2059-2"
+                .into(),
+        );
+    }
     if profile == PtpProfile::Aes67Media {
         return domain_refused(profile, domain);
     }
     if matches!(cli.command, Command::Card { .. }) {
         return Some(
-            "--ptp-profile is for `ptp`, `receive` and `send`. `card` does not take \
-             it: its PTP is started by its own session, under the AES67 media profile"
+            "--ptp-profile and --aes67-defaults are for `ptp`, `receive` and `send`. \
+             `card` does not take them: its PTP is started by its own session, under \
+             the AES67 media profile with this program's defaults"
                 .into(),
         );
     }
-    if cli.grandmaster {
+    if cli.grandmaster && profile.follow_only() {
         return Some(format!(
             "the {} profile follows only: this version does not serve PTP under \
              it. Drop --grandmaster to follow, or serve under --ptp-profile aes67",
@@ -1153,6 +1240,7 @@ fn ptp_config_with_profile(
     config.profile = profile;
     config.on_link_only = PTP_ON_LINK_ONLY.load(Ordering::Relaxed);
     config.max_step_ns = max_step_ns(PTP_MAX_STEP_MS.load(Ordering::Relaxed));
+    config.answers_management = PTP_MANAGEMENT.load(Ordering::Relaxed);
     config
 }
 
@@ -1164,11 +1252,7 @@ fn max_step_ns(ms: u64) -> Option<i64> {
 
 /// Starts the PTP service the flags ask for (see [`ptp_config`]).
 fn start_ptp(interface: Ipv4Addr, options: PtpOptions) -> std::io::Result<PtpService> {
-    let profile = if PTP_PROFILE_ST2059_2.load(Ordering::Relaxed) {
-        PtpProfile::St2059_2
-    } else {
-        PtpProfile::Aes67Media
-    };
+    let profile = stored_profile();
     let ptp = PtpService::start_with(
         interface,
         ptp_config_with_profile(
@@ -1208,7 +1292,7 @@ fn follow_only_words(st2059_2: bool) -> &'static str {
 /// link that [`net::link_kind`] read as `link`.
 fn why_not_serving(why: NotServing, link: LinkKind) -> &'static str {
     match why {
-        NotServing::FollowOnly => follow_only_words(PTP_PROFILE_ST2059_2.load(Ordering::Relaxed)),
+        NotServing::FollowOnly => follow_only_words(stored_profile().follow_only()),
         NotServing::Wireless => "the interface is on Wi-Fi",
         NotServing::UnknownLink if link == LinkKind::Absent => {
             "no interface holds this address, so its link is not known to be wired"
@@ -5030,10 +5114,10 @@ mod tests {
     fn grandmaster_is_at_the_computer_priority_unless_asked_and_every_command_takes_no_serve() {
         let parsed = |args: &[&str]| Cli::try_parse_from([&["anyway"], args].concat());
         let cli = parsed(&["--grandmaster", "ptp"]).unwrap();
-        assert_eq!(cli.priority1, 250);
+        assert_eq!(priority1(&cli, cli_profile(&cli)), 250);
         let mut options = PtpOptions::follow(0);
         options.grandmaster = cli.grandmaster;
-        options.priority1 = cli.priority1;
+        options.priority1 = priority1(&cli, cli_profile(&cli));
         assert_eq!(
             ptp_config(options, false, 1).serve,
             Serve::Prefer { priority1: 250 }
@@ -5042,7 +5126,7 @@ mod tests {
             parsed(&["--grandmaster", "--priority1", "100", "ptp"])
                 .unwrap()
                 .priority1,
-            100
+            Some(100)
         );
         // `card` takes --no-serve as the others do.
         for command in [&["card"][..], &["ptp"], &["receive", "x"], &["send"]] {
@@ -5209,7 +5293,7 @@ mod tests {
         let parsed = |args: &[&str]| Cli::try_parse_from([&["anyway"], args].concat());
         let resolve = |args: &[&str]| {
             let cli = parsed(args).unwrap();
-            let profile = cli.ptp_profile.profile();
+            let profile = cli_profile(&cli);
             let domain = cli.domain.unwrap_or(profile.default_domain());
             (
                 profile,
@@ -5261,6 +5345,54 @@ mod tests {
         assert_eq!(config.profile, PtpProfile::Aes67Media);
         assert_eq!(follow_only_words(false), "--no-serve given");
         assert!(follow_only_words(true).contains("st2059-2"));
+    }
+
+    /// AES67-2018 A.2.2 through `--aes67-defaults`: the profile with
+    /// Annex A's values, priority1 128 unless asked, domain 0; refused
+    /// with st2059-2 and for `card`; the default keeps 250.
+    #[test]
+    fn aes67_defaults_asks_for_annex_a_values() {
+        let parsed = |args: &[&str]| Cli::try_parse_from([&["anyway"], args].concat()).unwrap();
+        let cli = parsed(&["--aes67-defaults", "--grandmaster", "ptp"]);
+        let profile = cli_profile(&cli);
+        assert_eq!(profile, PtpProfile::Aes67Defaults);
+        assert_eq!(cli.domain.unwrap_or(profile.default_domain()), 0);
+        assert_eq!(profile_flags_refused(&cli, profile, 0), None);
+        assert_eq!(priority1(&cli, profile), 128);
+        let cli = parsed(&["--aes67-defaults", "--priority1", "100", "send"]);
+        assert_eq!(priority1(&cli, cli_profile(&cli)), 100);
+        let cli = parsed(&["ptp"]);
+        assert_eq!(cli_profile(&cli), PtpProfile::Aes67Media);
+        assert_eq!(priority1(&cli, cli_profile(&cli)), 250);
+        // Serving by quality, as without --grandmaster: the library puts
+        // it at 128 under this profile (see ptp_service's tests).
+        let config =
+            ptp_config_with_profile(PtpOptions::follow(0), false, 1, PtpProfile::Aes67Defaults);
+        assert_eq!(config.serve, Serve::ByQuality);
+        assert_eq!(config.profile, PtpProfile::Aes67Defaults);
+        // Refused with another profile, and for `card`.
+        let cli = parsed(&["--aes67-defaults", "--ptp-profile", "st2059-2", "ptp"]);
+        let why = profile_flags_refused(&cli, cli_profile(&cli), 127).unwrap();
+        assert!(why.contains("does not go with"), "{why}");
+        let cli = parsed(&["--aes67-defaults", "card"]);
+        let why = profile_flags_refused(&cli, cli_profile(&cli), 0).unwrap();
+        assert!(why.contains("`card` does not take"), "{why}");
+    }
+
+    /// SMPTE ER 1009:2023 section 7 (backlog F62): management answering
+    /// can be turned off, for `ptp`, `receive` and `send`.
+    #[test]
+    fn ptp_management_is_on_unless_turned_off() {
+        let parsed = |args: &[&str]| Cli::try_parse_from([&["anyway"], args].concat());
+        assert_eq!(parsed(&["ptp"]).unwrap().ptp_management, OnOff::On);
+        let cli = parsed(&["--ptp-management", "off", "ptp"]).unwrap();
+        assert_eq!(cli.ptp_management, OnOff::Off);
+        assert_eq!(profile_flags_refused(&cli, cli_profile(&cli), 0), None);
+        let cli = parsed(&["--ptp-management", "off", "card"]).unwrap();
+        let why = profile_flags_refused(&cli, cli_profile(&cli), 0).unwrap();
+        assert!(why.contains("`card` does not take"), "{why}");
+        assert!(parsed(&["--ptp-management", "maybe", "ptp"]).is_err());
+        assert!(PtpConfig::follow(0).answers_management);
     }
 
     #[test]

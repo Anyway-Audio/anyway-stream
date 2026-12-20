@@ -824,8 +824,11 @@ research behind the route is not in the repository.
   `--features test-hooks`, `ANYWAY_STREAM_PTP_TESTS=1`, three runs; CI's Linux
   job runs it too): a clock of last resort serves
   6.0 s after it starts; a follower started beside it locks in 1.9 to
-  2.0 s; offset within 2.9 to 10.7 µs (largest, over 10 s); with the
-  server killed, the follower serves 5.1 to 5.4 s later, carrying the
+  2.0 s (2.87 to 2.88 s since the first master must qualify, measured
+  2026-12-20 in a network namespace); offset within 2.9 to 10.7 µs
+  (largest, over 10 s; 0.3 to 0.8 µs on 2026-12-20); with the
+  server killed, the follower serves 5.1 to 5.4 s later (5.47 s with the
+  receipt time-out's random part, 2026-12-20), carrying the
   time on (offset to the server's time 0.8 to 12.7 µs, no step); a
   better clock of last resort joining one already serving makes it yield
   once (by a 408 ns slew, in the run whose events were printed), and

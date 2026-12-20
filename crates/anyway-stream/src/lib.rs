@@ -59,6 +59,7 @@ pub mod net;
 pub mod ordinary_clock;
 pub mod output_guard;
 pub mod playout;
+mod ptp_management;
 pub mod ptp_service;
 pub mod ravenna;
 pub mod realtime;

@@ -140,12 +140,16 @@ own, to compare.
 **The lock comes and goes.** `PTP: lost grandmaster {grandmaster}`,
 `PTP: lock lost`, `PTP: lock regained`, `PTP: time stepped by {t}`. A
 master is taken as lost four of its announce intervals after its last
-Announce, and never sooner than 6 s: 6 s at one Announce a second, 8 s at
-one every 2 s, and longer if its Announces were seen to come further
-apart (the largest of its last four gaps counts; the interval is held to
-AES67's 1 to 16 s). A SMPTE ST 2059-2 master announcing 4 times a
-second is therefore taken as lost 6 s after its last Announce (measured
-against ptp4l on 2026-12-15: 6.04 s). With `--ptp-profile st2059-2` a
+Announce, never sooner than 6 s, plus a random part of up to one
+interval (IEEE 1588-2019 9.2.6.12): 6 to 7 s at one Announce a second,
+8 to 10 s at one every 2 s, and longer if its Announces were seen to
+come further apart (the largest of its last four gaps counts; the
+interval is held to AES67's 1 to 16 s). A SMPTE ST 2059-2 master
+announcing 4 times a second is therefore taken as lost 6 to 7 s after
+its last Announce (measured against ptp4l on 2026-12-15, before the
+random part: 6.04 s). With `--aes67-defaults` a master is taken as lost
+three of the intervals it states after its last Announce, plus the
+random part, with no 6 s floor: 6 to 8 s at one every 2 s. With `--ptp-profile st2059-2` a
 master is taken as lost three of the announce intervals it states after
 its last Announce, as ST 2059-2 asks, and a random part of up to one
 interval more (IEEE 1588-2019 9.2.6.12): 375 to 500 ms at 8 a second, 3

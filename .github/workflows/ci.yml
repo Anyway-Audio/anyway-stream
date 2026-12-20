@@ -37,10 +37,12 @@ jobs:
       # "Digest" (the multi-arch index), and change the release tag and digest
       # together. Packages installed by dnf below are still the current ones.
       image: fedora:45@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c
-      options: --cap-add=SYS_NICE --ulimit rtprio=99
+      # NET_ADMIN: the pmc step below adds an address to the container's own
+      # loopback (its network namespace; nothing outside it).
+      options: --cap-add=SYS_NICE --cap-add=NET_ADMIN --ulimit rtprio=99
     steps:
       - name: Packages
-        run: dnf install -y --setopt=install_weak_deps=False git curl gcc pkgconf-pkg-config alsa-lib-devel pipewire-devel clang-devel
+        run: dnf install -y --setopt=install_weak_deps=False git curl gcc pkgconf-pkg-config alsa-lib-devel pipewire-devel clang-devel linuxptp iproute
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
@@ -144,6 +146,22 @@ jobs:
           cargo test -p anyway-stream --features test-hooks --test ravenna_loopback -- --ignored --nocapture
           cargo test -p anyway-bench --features test-hooks --test loopback -- --ignored --nocapture --test-threads=1
           cargo test -p anyway-stream --test sync_failure -- --ignored --nocapture
+      # PTP management answers read by linuxptp's pmc (installed above), on
+      # PTP's own group and ports over loopback: the container is a network
+      # namespace of its own and runs as root, so nothing leaves it and the
+      # ports can be bound. About 15 s. Fails, not skips, with the variable.
+      # pmc sends from the first address of global scope, here the
+      # container's eth0 one; the answer goes by unicast to that address,
+      # which a socket bound to lo (as pmc's is) does not get. A
+      # documentation address on lo (192.0.2.1, RFC 5737) gives pmc a
+      # source on lo, as a pmc on a real interface has one on it.
+      - name: PTP management, against linuxptp's pmc
+        env:
+          ANYWAY_STREAM_PMC_TESTS: "1"
+        run: |
+          ip addr add 192.0.2.1/32 dev lo
+          cargo test -p anyway-stream --features test-hooks --test pmc_interop -- --ignored --nocapture --test-threads=1
+          ip addr del 192.0.2.1/32 dev lo
       # A Cortex-M4F target has no `std`, so a `std` use in either crate
       # (or in a dependency it gains) fails the build. Both need `alloc`.
       - name: anyway-dns and anyway-stream-proto build without the standard library
@@ -419,7 +437,7 @@ jobs:
       - name: Run each target for 60 s
         working-directory: fuzz
         run: |
-          for target in rtp sdp sap ptp rtsp describe_request dns_wire dns_message pcm_decode am824_reader receiver; do
+          for target in rtp sdp sap ptp ptp_management rtsp describe_request dns_wire dns_message pcm_decode am824_reader receiver; do
             mkdir -p "$RUNNER_TEMP/corpus/$target"
             cargo +nightly-2026-12-01 fuzz run "$target" "$RUNNER_TEMP/corpus/$target" "corpus/$target" -- -max_total_time=60
           done
