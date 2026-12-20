@@ -2275,10 +2275,10 @@ fn spawn_receiver(
                         }
                         let message = &buf[..received.length];
                         match clock.with_message(port, |clock| {
-                            clock.handle_message_from(
+                            clock.handle_datagram_from(
                                 message,
                                 received.arrival_ns,
-                                addressing.source.map(|from| *from.ip()),
+                                addressing.source,
                             )
                         }) {
                             Some(replies) => {
