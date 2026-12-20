@@ -31,7 +31,8 @@ pub fn local_now_ns() -> i64 {
     time.tv_sec * 1_000_000_000 + time.tv_nsec
 }
 
-/// The clock [`local_now_ns`] reads on Linux: `CLOCK_MONOTONIC_RAW`.
+/// The clock [`local_now_ns`] reads on Linux and Android (the same
+/// kernel, the same clocks): `CLOCK_MONOTONIC_RAW`.
 ///
 /// clock_gettime(2): it is "not subject to NTP adjustments or the
 /// incremental adjustments performed by adjtime(3)", and, like
@@ -42,11 +43,11 @@ pub fn local_now_ns() -> i64 {
 /// after a wake, when the wall clock is often a second or more off. A
 /// model on this clock does not move: only the crystal's own drift is
 /// left, which the fit follows.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub const LOCAL_CLOCK: libc::clockid_t = libc::CLOCK_MONOTONIC_RAW;
 
 /// This machine's monotonic clock, in nanoseconds. Only differences mean
-/// anything. On Linux it is [`LOCAL_CLOCK`], `CLOCK_MONOTONIC_RAW` as the
+/// anything. On Linux and Android it is [`LOCAL_CLOCK`], `CLOCK_MONOTONIC_RAW` as the
 /// system reads it, with no offset: it stops while the machine sleeps
 /// (see [`crate::sleep`]) and is neither stepped nor slewed by an NTP
 /// daemon. Another program, or a sound card's driver, on
@@ -54,13 +55,13 @@ pub const LOCAL_CLOCK: libc::clockid_t = libc::CLOCK_MONOTONIC_RAW;
 /// its times over: the two differ by an offset that a slew changes. The
 /// kernel's receive stamps (`SO_TIMESTAMPNS`) are on the wall clock and
 /// are brought to it by their age (see [`wall_stamp_to_local`]).
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn local_now_ns() -> i64 {
     read_clock(LOCAL_CLOCK)
 }
 
 /// One reading of a clock of `clock_gettime`, in nanoseconds.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 // The fields are 32 bits wide on some targets (32-bit Linux).
 #[allow(clippy::unnecessary_cast)]
 fn read_clock(clock: libc::clockid_t) -> i64 {
@@ -118,7 +119,7 @@ pub fn narrowest_reading(mut read: impl FnMut() -> ClockReading) -> ClockReading
 
 /// Reads the local clock, the wall clock and the local clock again, the
 /// narrowest of up to three tries (see [`narrowest_reading`]).
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn read_clocks() -> ClockReading {
     narrowest_reading(|| {
         let local_before_ns = local_now_ns();
@@ -157,8 +158,15 @@ pub fn wall_stamp_to_local(stamp_wall_ns: i64, reading: &ClockReading) -> Option
 }
 
 /// This machine's monotonic clock, in nanoseconds since first use: on
-/// systems other than Linux, macOS and Windows (`std::time::Instant`).
-#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "linux", windows)))]
+/// systems other than Linux, Android, macOS, iOS and Windows
+/// (`std::time::Instant`).
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "linux",
+    target_os = "android",
+    windows
+)))]
 pub fn local_now_ns() -> i64 {
     use std::sync::OnceLock;
     use std::time::Instant;
@@ -220,7 +228,7 @@ fn longest_nap_ns(states: impl IntoIterator<Item = (u64, u64)>) -> Option<i64> {
 
 /// The processor's sleep states, as [`longest_nap_ns`] takes them. Read
 /// from the first processor; the others are taken to be the same.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn sleep_states() -> Vec<(u64, u64)> {
     let read = |state: usize, file: &str| -> Option<u64> {
         let path = format!("/sys/devices/system/cpu/cpu0/cpuidle/state{state}/{file}");
@@ -233,7 +241,7 @@ fn sleep_states() -> Vec<(u64, u64)> {
 
 /// Elsewhere the system is not asked; real-time threads are woken on time
 /// on macOS.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 fn sleep_states() -> Vec<(u64, u64)> {
     Vec::new()
 }
@@ -270,7 +278,7 @@ pub(crate) fn sleep_in_naps(
 
 /// Whether naps are shortened (see [`sleep_in_naps`]): on Linux, where
 /// the local clock is not the one the system times a sleep by.
-const SHORTEN_NAPS: bool = cfg!(target_os = "linux");
+const SHORTEN_NAPS: bool = cfg!(any(target_os = "linux", target_os = "android"));
 /// A wait no longer than this is slept whole: 50 µs.
 pub(crate) const SHORTEN_ABOVE_NS: i64 = 50_000;
 
@@ -429,7 +437,7 @@ fn mac_clock_address(
 /// own address, not the private one macOS shows the network: not to be
 /// sent anywhere (a clock identity takes `clock_card_address`), which is
 /// why this is not part of the library's public interface.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "android"))]
 pub(crate) fn hardware_address(address: Ipv4Addr) -> Option<[u8; 6]> {
     use std::ffi::CStr;
 
@@ -473,7 +481,7 @@ pub(crate) fn hardware_address(address: Ipv4Addr) -> Option<[u8; 6]> {
             let data = std::ptr::addr_of!((*link).sdl_data) as *const u8;
             std::ptr::copy_nonoverlapping(data.add((*link).sdl_nlen as usize), mac.as_mut_ptr(), 6);
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         {
             let entry = entries().find(|entry| {
                 family(entry) == Some(libc::AF_PACKET) && CStr::from_ptr(entry.ifa_name) == name
@@ -509,7 +517,12 @@ pub(crate) fn hardware_address(address: Ipv4Addr) -> Option<[u8; 6]> {
     crate::windows::link::hardware_address(address)
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "linux",
+    target_os = "android",
+    windows
+)))]
 pub(crate) fn hardware_address(_address: Ipv4Addr) -> Option<[u8; 6]> {
     None
 }
@@ -645,7 +658,7 @@ fn held_link_kind(
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn interface_link_kind(name: &str) -> LinkKind {
     sysfs_link_kind(std::path::Path::new("/sys/class/net"), name)
 }
@@ -655,7 +668,7 @@ fn interface_link_kind(name: &str) -> LinkKind {
     media_link_kind(name)
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
 #[cfg_attr(windows, allow(dead_code))]
 fn interface_link_kind(_name: &str) -> LinkKind {
     LinkKind::Unknown
@@ -813,7 +826,7 @@ fn sysfs_devtype_kind(dir: &std::path::Path) -> Option<LinkKind> {
 ///   `Unknown`.
 /// - `Unknown` too when sysfs does not list it, a device under it has
 ///   gone, or its directory cannot be read (it went while being read).
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
 fn sysfs_link_kind(class_net: &std::path::Path, name: &str) -> LinkKind {
     sysfs_kind_at(class_net, name, 0)
 }
@@ -1851,7 +1864,7 @@ pub(crate) fn recv_addressed(
 /// Returns whether the system agreed; false elsewhere, where there is no
 /// such option (the socket hears the groups joined on its port).
 pub(crate) fn set_multicast_all(socket: &UdpSocket, on: bool) -> bool {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         use std::os::fd::AsRawFd;
         let value = libc::c_int::from(on);
@@ -1867,7 +1880,7 @@ pub(crate) fn set_multicast_all(socket: &UdpSocket, on: bool) -> bool {
         };
         result == 0
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
         let _ = (socket, on);
         false
@@ -2037,13 +2050,13 @@ mod stamps {
 
         /// The local clock, with the wall clock read beside it.
         pub fn now() -> ClockReading {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             {
                 crate::net::read_clocks()
             }
             // Other systems with this option: no seam to the wall clock
             // here, so stamps are not used (see `decode`).
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
             {
                 let local = crate::net::local_now_ns();
                 ClockReading {

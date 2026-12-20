@@ -81,6 +81,8 @@
 
 use std::collections::VecDeque;
 
+use crate::proto::ptp::quality;
+
 /// The observation interval τ: 1 s.
 pub const TAU_NS: i64 = 1_000_000_000;
 
@@ -95,11 +97,11 @@ pub const MIN_RESIDUALS: usize = 31;
 
 /// PTP_SCALED_LOG_VARIANCE_HYSTERESIS (IEEE 1588-2019 7.6.3.3): 2^7, half
 /// a step of log2 of the variance.
-pub const HYSTERESIS: i32 = 1 << 7;
+pub const HYSTERESIS: i32 = quality::VARIANCE_HYSTERESIS;
 
 /// The offsetScaledLogVariance that says the variance is not computed (or
-/// too large to state): 0xFFFF.
-pub const NOT_COMPUTED: u16 = 0xffff;
+/// too large to state): 0xFFFF ([`quality::VARIANCE_UNKNOWN`]).
+pub const NOT_COMPUTED: u16 = quality::VARIANCE_UNKNOWN;
 
 /// Arrivals kept for the scatter term of the receive path: at most this many,
 /// over at most two minutes (16 Syncs a second fill it in two minutes).
@@ -247,9 +249,15 @@ pub(crate) struct Reported {
 
 impl Reported {
     /// Takes a new estimate (s²): reported if it is 2^7 or more (scaled)
-    /// from the value reported, or the first.
+    /// from the value reported, or the first. An estimate with nothing
+    /// true to state (0 or less, not a number, too large:
+    /// [`quality::scaled_log_variance`]) withdraws the value reported:
+    /// the clock says not computed again, never the best figure.
     pub(crate) fn update(&mut self, variance_s2: f64) {
-        let actual = scaled_log(variance_s2);
+        let Some(actual) = quality::scaled_log_variance(variance_s2) else {
+            self.scaled = None;
+            return;
+        };
         match self.scaled {
             Some(now) if (actual - now).abs() < HYSTERESIS => {}
             _ => self.scaled = Some(actual),
@@ -259,31 +267,19 @@ impl Reported {
     /// The offsetScaledLogVariance to announce: [`NOT_COMPUTED`] until an
     /// estimate is reported.
     pub(crate) fn value(self) -> u16 {
-        self.scaled.map_or(NOT_COMPUTED, offset_scaled)
+        self.scaled.map_or(NOT_COMPUTED, quality::offset_scaled)
     }
-}
-
-/// log2 of `variance_s2` scaled by 2^8, rounded up, held to what an
-/// Integer16 holds (a variance of 0 or less as the least).
-fn scaled_log(variance_s2: f64) -> i32 {
-    if variance_s2.is_nan() || variance_s2 <= 0.0 {
-        return i32::from(i16::MIN);
-    }
-    let scaled = (variance_s2.log2() * 256.0).ceil();
-    scaled.clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i32
-}
-
-/// The scaled value offset by 0x8000 into a UInteger16, at most 0xFFFE
-/// (0xFFFF says not computed).
-fn offset_scaled(scaled: i32) -> u16 {
-    let offset = scaled.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) + 0x8000;
-    (offset as u16).min(0xfffe)
 }
 
 /// The offsetScaledLogVariance for a variance of `variance_s2` (s²), with
-/// no hysteresis: for display and tests.
+/// no hysteresis: for display and tests. 0xFFFF ([`NOT_COMPUTED`]) for a
+/// variance of 0 or less, not a number, or too large to be represented;
+/// up to 0.1.0-beta.6 a variance of 0 or less gave 0x0000, the best
+/// figure, and a too large one 0xFFFE. The encoding is
+/// [`quality::offset_scaled_log_variance`], shared with every Anyway
+/// clock.
 pub fn offset_scaled_log_variance(variance_s2: f64) -> u16 {
-    offset_scaled(scaled_log(variance_s2))
+    quality::offset_scaled_log_variance(variance_s2)
 }
 
 #[cfg(test)]
@@ -293,15 +289,17 @@ mod tests {
     #[test]
     fn the_representation_is_the_standards() {
         // 7.6.3.3's worked example: 1.414 × 2^−73 s² is 0x3780.
-        assert_eq!(
-            offset_scaled_log_variance(std::f64::consts::SQRT_2 * 2f64.powi(-73)),
-            0x3780
-        );
+        assert_eq!(offset_scaled_log_variance(1.414 * 2f64.powi(-73)), 0x3780);
         // The least it states is 2^−128 s², as 0x0000; the most 0xFFFE.
         assert_eq!(offset_scaled_log_variance(2f64.powi(-128)), 0x0000);
         assert_eq!(offset_scaled_log_variance(2f64.powi(-140)), 0x0000);
-        assert_eq!(offset_scaled_log_variance(2f64.powi(200)), 0xfffe);
-        assert_eq!(offset_scaled_log_variance(0.0), 0x0000);
+        assert_eq!(offset_scaled_log_variance(2f64.powf(127.99)), 0xfffe);
+        // Nothing true to state: not computed, never the best figure.
+        assert_eq!(offset_scaled_log_variance(2f64.powi(200)), NOT_COMPUTED);
+        assert_eq!(offset_scaled_log_variance(0.0), NOT_COMPUTED);
+        assert_eq!(offset_scaled_log_variance(-1.0), NOT_COMPUTED);
+        assert_eq!(offset_scaled_log_variance(f64::NAN), NOT_COMPUTED);
+        assert_eq!(offset_scaled_log_variance(f64::INFINITY), NOT_COMPUTED);
         // Rounded up: a little more than 2^−60 states more than 2^−60.
         assert_eq!(
             offset_scaled_log_variance(2f64.powi(-60)),
@@ -330,6 +328,9 @@ mod tests {
         assert!(reported.value() > first);
         reported.update(v / 1.5);
         assert!(reported.value() < first);
+        // A variance of 0 is no measurement: withdrawn, not the best.
+        reported.update(0.0);
+        assert_eq!(reported.value(), NOT_COMPUTED);
     }
 
     /// Residuals of a clock off by `offset` ns and running `rate` fast,

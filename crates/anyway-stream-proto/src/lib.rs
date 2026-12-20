@@ -11,7 +11,7 @@
 //! * [`fmtp`]: the SMPTE ST 2110 format-specific parameters of an audio stream
 //!   (`channel-order`, `TSMODE`, `TSDELAY`, `MAXUDP`)
 //! * [`sap`]: session announcements (RFC 2974)
-//! * [`ptp`]: IEEE 1588-2008 (PTPv2) messages
+//! * [`ptp`]: IEEE 1588-2008 (PTPv2) messages, and clock quality ([`ptp::quality`])
 //! * [`dns`]: multicast DNS messages, for finding RAVENNA sessions (RFC 6762, RFC 6763);
 //!   `anyway_dns::wire`, re-exported
 //! * [`describe`]: serving a session description over HTTP and RTSP: requests and
