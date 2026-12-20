@@ -45,7 +45,6 @@ const LISTEN_NS: i64 = 3 * if ANNOUNCE_INTERVAL_NS > PROFILE_ANNOUNCE_INTERVAL_N
 } else {
     PROFILE_ANNOUNCE_INTERVAL_NS
 };
-const ANNOUNCE_LOG_INTERVAL: i8 = 0;
 /// Eight Syncs a second, the AES67 media profile's default.
 const SYNC_INTERVAL_NS: i64 = 125_000_000;
 const SYNC_LOG_INTERVAL: i8 = -3;
@@ -1815,9 +1814,11 @@ impl OrdinaryClock {
         }
     }
 
-    /// logAnnounceInterval this clock states and sends at.
+    /// logAnnounceInterval this clock states and sends at: 0 (1 s) by
+    /// default, 1 (2 s) under [`PtpProfile::Aes67Defaults`] (AES67-2018
+    /// A.2.2).
     fn announce_log_interval(&self) -> i8 {
-        ANNOUNCE_LOG_INTERVAL
+        self.config.profile.announce_log_interval()
     }
 
     /// [`ptp::write`], with this clock's minorVersionPTP
@@ -2296,13 +2297,14 @@ impl OrdinaryClock {
         }
 
         if now_ns >= self.next_announce {
-            self.next_announce = now_ns + ANNOUNCE_INTERVAL_NS;
+            let log = self.announce_log_interval();
+            self.next_announce = now_ns + (1_000_000_000i64 << log.clamp(0, 4));
             self.announce_sequence = self.announce_sequence.wrapping_add(1);
             let header = self.header(
                 ptp::ANNOUNCE,
                 self.config.announce_flags(),
                 self.announce_sequence,
-                ANNOUNCE_LOG_INTERVAL,
+                log,
             );
             if let Some(bytes) = self.write(&header, &Message::Announce(self.own_announce())) {
                 if self.announced.len() >= ANNOUNCES_REMEMBERED {
@@ -2513,6 +2515,49 @@ mod tests {
         let mut aes67 = OrdinaryClock::new(config(1, true, 1), ClockModel::fixed(0, 0));
         assert!(aes67.poll(0).is_empty());
         assert!(!aes67.poll(LISTEN_NS).is_empty());
+    }
+
+    /// AES67-2018 A.2.2 under [`PtpProfile::Aes67Defaults`]: a clock
+    /// serving announces at logAnnounceInterval 1, every 2 s (IEEE
+    /// 1588-2019 7.7.2.2, 13.3.2.14), and its port data set says so, with
+    /// announceReceiptTimeout 3 (8.2.15.4). The default mode announces
+    /// every second.
+    #[test]
+    fn under_the_annex_a_defaults_a_master_announces_every_2_s() {
+        use ptp::management::{id, PortDs};
+        for (profile, log, every) in [
+            (PtpProfile::Aes67Defaults, 1i8, 2_000_000_000i64),
+            (PtpProfile::Aes67Media, 0, 1_000_000_000),
+        ] {
+            let mut asked = config(1, true, 128);
+            asked.profile = profile;
+            let mut clock = OrdinaryClock::new(asked, ClockModel::fixed(0, 0));
+            let mut announced = Vec::new();
+            let mut now = 0;
+            while now <= LISTEN_NS + 20_000_000_000 {
+                for sent in clock.poll(now) {
+                    let (header, message) = ptp::parse(&sent.bytes).unwrap();
+                    if let Message::Announce(_) = message {
+                        assert_eq!(header.log_interval, log, "{profile:?}");
+                        announced.push(now);
+                    }
+                }
+                now += 125_000_000;
+            }
+            assert_eq!(clock.status().role, Role::Master, "{profile:?}");
+            assert!(announced.len() > 5, "{profile:?}");
+            for pair in announced.windows(2) {
+                assert_eq!(pair[1] - pair[0], every, "{profile:?}");
+            }
+            let reply = clock.handle_message(&management_get(0, id::PORT_DATA_SET), now);
+            let port = PortDs::parse(&management_data(&reply, id::PORT_DATA_SET)).unwrap();
+            assert_eq!(port.log_announce_interval, log, "{profile:?}");
+            assert_eq!(
+                port.announce_receipt_timeout,
+                profile.announce_receipt_timeout(),
+                "{profile:?}"
+            );
+        }
     }
 
     /// A GET from a management node (`pmc`'s port identity here).

@@ -129,6 +129,14 @@ const ST2059_2_LOG_ANNOUNCE: std::ops::RangeInclusive<i8> = -3..=1;
 /// shorter interval than this ([`HeldInterval`]).
 const ST2059_2_DEFAULT_LOG_ANNOUNCE: i8 = 0;
 
+/// AES67-2018 A.2.2: portDS.announceReceiptTimeout defaults to 3.
+const AES67_ANNEX_A_RECEIPT_TIMEOUT: i64 = 3;
+/// AES67-2018 A.2.2: portDS.logAnnounceInterval ranges from 0 to 4 (1 s
+/// to 16 s).
+const AES67_ANNEX_A_LOG_ANNOUNCE: std::ops::RangeInclusive<i8> = 0..=4;
+/// AES67-2018 A.2.2: portDS.logAnnounceInterval defaults to 1 (2 s).
+const AES67_ANNEX_A_DEFAULT_LOG_ANNOUNCE: i8 = 1;
+
 /// The PTP profile a clock follows by: which defaults and ranges its
 /// election and Announce receipt time-out use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -145,6 +153,20 @@ pub enum PtpProfile {
     /// followed on its first Announce. May serve.
     #[default]
     Aes67Media,
+    /// The AES67 media profile with exactly its default values (AES67-2018
+    /// A.2.2): domain 0 by default; this clock announces every 2 s (log
+    /// 1); a master is dropped three of the announce intervals it states
+    /// (log 0 to 4 honoured as stated, no floor) after its last Announce,
+    /// and a random part of up to one interval more (IEEE 1588-2019
+    /// 9.2.6.12); a master is followed only once qualified (two Announces
+    /// within four of its intervals, 9.3.2.5). As under ST 2059-2, a
+    /// master first followed is timed by the profile's default interval
+    /// (2 s) until a shorter one has been stated for a whole time-out
+    /// ([`HeldInterval`]). A clock serving under it takes priority1 128
+    /// unless given one ([`crate::ptp_service::PtpService::start_with`]).
+    /// May serve. The best clock leads as in [`PtpProfile::Aes67Media`]
+    /// ([`ServeGuard`]): a departure from 9.3.3 that both share.
+    Aes67Defaults,
     /// SMPTE ST 2059-2:2021, as a follower only (slaveOnly; 6.5.2): domain
     /// 127 by default and 0 to 127 accepted; a master is dropped three of
     /// the announce intervals it states (log -3 to +1 honoured as stated)
@@ -163,7 +185,7 @@ impl PtpProfile {
     /// ST 2059-2 (6.5.2).
     pub fn default_domain(self) -> u8 {
         match self {
-            PtpProfile::Aes67Media => 0,
+            PtpProfile::Aes67Media | PtpProfile::Aes67Defaults => 0,
             PtpProfile::St2059_2 => 127,
         }
     }
@@ -172,7 +194,7 @@ impl PtpProfile {
     /// program has always taken it, 0 to 127 for ST 2059-2 (6.5.2).
     pub fn allows_domain(self, domain: u8) -> bool {
         match self {
-            PtpProfile::Aes67Media => true,
+            PtpProfile::Aes67Media | PtpProfile::Aes67Defaults => true,
             PtpProfile::St2059_2 => domain <= 127,
         }
     }
@@ -181,6 +203,7 @@ impl PtpProfile {
     pub fn name(self) -> &'static str {
         match self {
             PtpProfile::Aes67Media => "AES67 media",
+            PtpProfile::Aes67Defaults => "AES67 media (Annex A defaults)",
             PtpProfile::St2059_2 => "ST 2059-2",
         }
     }
@@ -191,20 +214,59 @@ impl PtpProfile {
     }
 
     /// Announce intervals without an Announce before the master followed
-    /// is dropped: 4 for AES67 (with a 6 s floor), 3 for ST 2059-2.
+    /// is dropped: 4 for AES67 (with a 6 s floor), 3 for AES67 with its
+    /// Annex A defaults and for ST 2059-2.
     pub fn announce_receipt_timeout(self) -> u8 {
         match self {
             PtpProfile::Aes67Media => ANNOUNCE_RECEIPT_TIMEOUT as u8,
+            PtpProfile::Aes67Defaults => AES67_ANNEX_A_RECEIPT_TIMEOUT as u8,
             PtpProfile::St2059_2 => ST2059_2_RECEIPT_TIMEOUT as u8,
         }
     }
 
+    /// The announce interval a clock serving under this profile states
+    /// and keeps, log seconds: 0 (1 s) for AES67 as this program has
+    /// always served it, 1 (2 s) for AES67 with its Annex A defaults.
+    /// ST 2059-2 does not serve here; 0 is its default (6.5.2).
+    pub fn announce_log_interval(self) -> i8 {
+        match self {
+            PtpProfile::Aes67Media => 0,
+            PtpProfile::Aes67Defaults => AES67_ANNEX_A_DEFAULT_LOG_ANNOUNCE,
+            PtpProfile::St2059_2 => ST2059_2_DEFAULT_LOG_ANNOUNCE,
+        }
+    }
+
+    /// The range of announce intervals honoured exactly as stated, if the
+    /// profile has one: log 0 to 4 for AES67 with its Annex A defaults,
+    /// -3 to +1 for ST 2059-2; none for AES67 as this program follows it
+    /// by default (held to 1 s at least, see [`announce_interval_ns`]).
+    fn exact_log_range(self) -> Option<std::ops::RangeInclusive<i8>> {
+        match self {
+            PtpProfile::Aes67Media => None,
+            PtpProfile::Aes67Defaults => Some(AES67_ANNEX_A_LOG_ANNOUNCE),
+            PtpProfile::St2059_2 => Some(ST2059_2_LOG_ANNOUNCE),
+        }
+    }
+
+    /// The default announce interval a master first followed is held to
+    /// until it has stated a shorter one for a whole time-out
+    /// ([`HeldInterval`]): none for AES67 by default, log 1 under its
+    /// Annex A defaults, log 0 under ST 2059-2.
+    fn held_default_log(self) -> Option<i8> {
+        match self {
+            PtpProfile::Aes67Media => None,
+            PtpProfile::Aes67Defaults => Some(AES67_ANNEX_A_DEFAULT_LOG_ANNOUNCE),
+            PtpProfile::St2059_2 => Some(ST2059_2_DEFAULT_LOG_ANNOUNCE),
+        }
+    }
+
     /// The shortest window a foreign master qualifies within: 4 s for
-    /// AES67, as ever; none beyond four intervals for ST 2059-2.
+    /// AES67, as ever; none beyond four intervals for AES67 with its
+    /// Annex A defaults and for ST 2059-2 (IEEE 1588-2019 9.3.2.4.5).
     fn min_foreign_window_ns(self) -> i64 {
         match self {
             PtpProfile::Aes67Media => MIN_FOREIGN_WINDOW_NS,
-            PtpProfile::St2059_2 => 0,
+            PtpProfile::Aes67Defaults | PtpProfile::St2059_2 => 0,
         }
     }
 }
@@ -754,10 +816,11 @@ struct Bar {
 /// never let two of them qualify it. Overstating only makes this slower to
 /// notice it gone.
 ///
-/// Under [`PtpProfile::St2059_2`] an interval stated within the profile's
-/// range (log -3 to +1) is taken as stated, so that the time-out is three
-/// of the master's own intervals; one stated outside it is held to the
-/// range and, as for AES67, lengthened by the gaps measured. For the
+/// Under [`PtpProfile::St2059_2`] and [`PtpProfile::Aes67Defaults`] an
+/// interval stated within the profile's range (log -3 to +1, log 0 to 4)
+/// is taken as stated, so that the time-out is three of the master's own
+/// intervals; one stated outside it is held to the range and, as for
+/// AES67, lengthened by the gaps measured. For the
 /// master followed, which stated interval counts is [`HeldInterval`]'s:
 /// a shorter one only once stated for a whole time-out.
 fn announce_interval_ns(profile: PtpProfile, stated_log: i8, measured_gap_ns: Option<i64>) -> i64 {
@@ -768,8 +831,8 @@ fn announce_interval_ns(profile: PtpProfile, stated_log: i8, measured_gap_ns: Op
             let stated = 1_000_000_000i64 << log;
             stated.max(ANNOUNCE_INTERVAL_NS).max(measured)
         }
-        PtpProfile::St2059_2 => {
-            let range = ST2059_2_LOG_ANNOUNCE;
+        PtpProfile::Aes67Defaults | PtpProfile::St2059_2 => {
+            let range = profile.exact_log_range().unwrap_or(ST2059_2_LOG_ANNOUNCE);
             let log = stated_log.clamp(*range.start(), *range.end());
             let stated = if log >= 0 {
                 1_000_000_000i64 << log
@@ -947,6 +1010,7 @@ impl Gaps {
             PtpProfile::Aes67Media => {
                 (ANNOUNCE_RECEIPT_TIMEOUT * interval).max(MIN_RECEIPT_TIMEOUT_NS)
             }
+            PtpProfile::Aes67Defaults => AES67_ANNEX_A_RECEIPT_TIMEOUT * interval,
             PtpProfile::St2059_2 => ST2059_2_RECEIPT_TIMEOUT * interval,
         }
     }
@@ -1084,7 +1148,8 @@ impl ServeGuard {
 /// The announce interval (as a stated log) a master followed, or waiting
 /// to be, is timed out by. Under [`PtpProfile::Aes67Media`] it is what its
 /// last Announce stated, as ever ([`announce_interval_ns`] floors it).
-/// Under [`PtpProfile::St2059_2`] (security review 2 part 3, F-26):
+/// Under [`PtpProfile::St2059_2`] and [`PtpProfile::Aes67Defaults`]
+/// (security review 2 part 3, F-26):
 ///
 /// - a longer interval stated is taken at once (only slower to notice the
 ///   master gone);
@@ -1095,7 +1160,8 @@ impl ServeGuard {
 ///   reset that, so forged Announces stating a short interval cannot
 ///   drop a master between two of its Announces;
 /// - when a master is first followed an interval shorter than the
-///   profile's default ([`ST2059_2_DEFAULT_LOG_ANNOUNCE`], 1 s) is held to
+///   profile's default (1 s under ST 2059-2, 2 s under AES67 Annex A;
+///   [`PtpProfile::held_default_log`]) is held to
 ///   the default until it has been stated so for a time-out.
 #[derive(Debug, Clone, Copy)]
 struct HeldInterval {
@@ -1111,10 +1177,9 @@ impl HeldInterval {
             log: stated_log,
             shorter: None,
         };
-        if profile != PtpProfile::St2059_2 {
+        let Some(default) = profile.held_default_log() else {
             return held;
-        }
-        let default = ST2059_2_DEFAULT_LOG_ANNOUNCE;
+        };
         if announce_interval_ns(profile, stated_log, None)
             < announce_interval_ns(profile, default, None)
         {
@@ -1130,7 +1195,7 @@ impl HeldInterval {
     /// time-out by the interval held being `timeout_ns`.
     fn stated(&mut self, profile: PtpProfile, stated_log: i8, now_ns: i64, timeout_ns: i64) {
         let interval = |log| announce_interval_ns(profile, log, None);
-        if profile != PtpProfile::St2059_2 || interval(stated_log) >= interval(self.log) {
+        if profile.held_default_log().is_none() || interval(stated_log) >= interval(self.log) {
             self.log = stated_log;
             self.shorter = None;
             return;
@@ -6257,6 +6322,92 @@ pub(crate) mod tests {
                     "log {log}, gap {gap}"
                 );
             }
+        }
+
+        /// AES67-2018 A.2.2 (announceReceiptTimeout 3, logAnnounceInterval
+        /// 0 to 4) under [`PtpProfile::Aes67Defaults`]: a master is lost
+        /// three of the intervals it states after its last Announce, with
+        /// no floor, and a random part of up to one interval more (IEEE
+        /// 1588-2019 7.7.3.1, 9.2.6.12 as amended by 1588a-2023).
+        #[test]
+        fn under_the_annex_a_defaults_a_master_is_lost_three_stated_intervals_after() {
+            let profile = PtpProfile::Aes67Defaults;
+            for log in 1..=4i8 {
+                let interval = interval_ns(log);
+                let lost = lost_after(profile, log, 4);
+                assert!(
+                    (3 * interval..4 * interval).contains(&lost),
+                    "log {log}: {lost}"
+                );
+            }
+            // Log 0, stated for longer than a time-out at the default 2 s
+            // (6 s): 3 s, where the default mode waits at least 6 s.
+            let lost = lost_after(profile, 0, 10);
+            assert!((3 * S..4 * S).contains(&lost), "log 0: {lost}");
+            assert!(lost_after(PtpProfile::Aes67Media, 0, 10) >= 6 * S);
+        }
+
+        /// As under ST 2059-2 (security review 2 part 3, F-26), with
+        /// AES67-2018 A.2.2's default logAnnounceInterval 1: a master
+        /// first followed stating 1 s is timed by 2 s until it has stated
+        /// 1 s for a whole time-out.
+        #[test]
+        fn under_the_annex_a_defaults_a_short_interval_is_held_to_2_s_at_first() {
+            let lost = lost_after(PtpProfile::Aes67Defaults, 0, 2);
+            assert!((6 * S..8 * S).contains(&lost), "{lost}");
+        }
+
+        /// IEEE 1588-2019 9.3.2.5 under [`PtpProfile::Aes67Defaults`]: two
+        /// Announces within four stated intervals (FOREIGN_MASTER_TIME_
+        /// WINDOW), the first master too.
+        #[test]
+        fn under_the_annex_a_defaults_the_window_is_four_stated_intervals() {
+            for (log, gap, qualifies) in [
+                (0, 4 * S, true),
+                (0, 4 * S + 1, false),
+                (1, 8 * S, true),
+                (1, 8 * S + 1, false),
+                (2, 16 * S, true),
+                (2, 16 * S + 1, false),
+            ] {
+                let mut follower = Follower::with_profile(0, port(99), PtpProfile::Aes67Defaults);
+                follower.handle_message(&announce_in(0, 1, log, 1), 0);
+                assert_eq!(follower.status().master, None, "log {log}: once");
+                follower.handle_message(&announce_in(0, 1, log, 2), gap);
+                assert_eq!(
+                    follower.status().master == Some(port(1)),
+                    qualifies,
+                    "log {log}, gap {gap}"
+                );
+            }
+        }
+
+        /// AES67-2018 A.2.2: an interval stated outside 0 to 4 is held to
+        /// that range and, as in the default mode, lengthened by the gaps
+        /// measured.
+        #[test]
+        fn under_the_annex_a_defaults_an_interval_outside_0_to_4_is_held_to_it() {
+            // Stated log -3 (125 ms), every 125 ms: held to 1 s (to 2 s for
+            // its first 6 s), so 3 s and up to 1 s more.
+            let lost = lost_after(PtpProfile::Aes67Defaults, -3, 80);
+            assert!((3 * S..4 * S).contains(&lost), "{lost}");
+        }
+
+        /// What [`PtpProfile::Aes67Defaults`] says of itself: AES67-2018
+        /// A.2.2's defaults.
+        #[test]
+        fn the_annex_a_defaults_profile_states_its_values() {
+            let profile = PtpProfile::Aes67Defaults;
+            assert_eq!(profile.default_domain(), 0);
+            assert!(profile.allows_domain(0));
+            assert!(!profile.follow_only());
+            assert_eq!(profile.announce_receipt_timeout(), 3);
+            assert_eq!(profile.announce_log_interval(), 1);
+            assert_eq!(profile.name(), "AES67 media (Annex A defaults)");
+            // The default mode keeps its declared departures.
+            let media = PtpProfile::Aes67Media;
+            assert_eq!(media.announce_receipt_timeout(), 4);
+            assert_eq!(media.announce_log_interval(), 0);
         }
 
         #[test]

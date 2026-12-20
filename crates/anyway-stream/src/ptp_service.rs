@@ -249,6 +249,9 @@ pub struct PtpConfig {
     /// version 2 are accepted whatever their minor version either way.
     pub ptp_minor_version: u8,
     /// The profile to follow by: [`PtpProfile::Aes67Media`] by default.
+    /// [`PtpProfile::Aes67Defaults`] gives AES67-2018 A.2.2's exact
+    /// default values: under it, [`Serve::ByQuality`] serves at priority1
+    /// 128 rather than 250, and the clock announces every 2 s.
     /// [`PtpProfile::St2059_2`] is follow-only here: with it, `serve` must
     /// be [`Serve::Never`] and `domain` 0 to 127, or the service refuses
     /// to start ([`PtpService::start_with`]). Give its default domain
@@ -375,7 +378,12 @@ impl Plan {
                 ClockConfig::last_resort(config.domain, identity, utc_offset_valid)
             }
             (Serve::ByQuality, None) => {
-                ClockConfig::by_quality(config.domain, identity, utc_offset_valid)
+                let mut clock = ClockConfig::by_quality(config.domain, identity, utc_offset_valid);
+                // AES67-2018 A.2.2: defaultDS.priority1 128 by default.
+                if config.profile == PtpProfile::Aes67Defaults {
+                    clock.priority1 = crate::ordinary_clock::DEFAULT_PRIORITY;
+                }
+                clock
             }
             (Serve::Prefer { priority1 }, None) => {
                 let mut clock = ClockConfig::preferred(config.domain, identity, priority1, 128);
@@ -2663,6 +2671,31 @@ mod tests {
             asked.serve = serve;
             assert_eq!(asked.profile, PtpProfile::Aes67Media);
             assert_eq!(profile_refusal(&asked), None);
+        }
+    }
+
+    /// AES67-2018 A.2.2: defaultDS.priority1 128 by default. Under
+    /// [`PtpProfile::Aes67Defaults`] serving by quality is at 128; the
+    /// default mode keeps a computer's 250 (a declared departure); asked
+    /// for a priority1, either takes it.
+    #[test]
+    fn under_the_annex_a_defaults_serving_by_quality_is_at_priority1_128() {
+        use crate::ordinary_clock::{COMPUTER_PRIORITY1, DEFAULT_PRIORITY};
+        for (profile, priority1) in [
+            (PtpProfile::Aes67Defaults, DEFAULT_PRIORITY),
+            (PtpProfile::Aes67Media, COMPUTER_PRIORITY1),
+        ] {
+            let mut config = PtpConfig::serve_by_quality(profile.default_domain());
+            config.profile = profile;
+            assert_eq!(profile_refusal(&config), None);
+            let plan = Plan::new(&config, LinkKind::Wired, port_identity(3), true);
+            assert_eq!(plan.clock.priority1, priority1, "{profile:?}");
+            assert_eq!(plan.clock.priority2, DEFAULT_PRIORITY, "{profile:?}");
+            assert_eq!(plan.clock.domain, 0, "{profile:?}");
+            assert!(plan.clock.master_capable, "{profile:?}");
+            config.serve = Serve::Prefer { priority1: 100 };
+            let plan = Plan::new(&config, LinkKind::Wired, port_identity(3), true);
+            assert_eq!(plan.clock.priority1, 100, "{profile:?}");
         }
     }
 
