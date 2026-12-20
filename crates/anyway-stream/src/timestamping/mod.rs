@@ -20,10 +20,16 @@
 //!
 //! **One clock for every stamp.** 1588-2019 7.3.4.3 asks that the stamps
 //! of all event messages come from one clock (the timestamping clock).
-//! With hardware stamps on, an event message that arrives without one is
-//! not used for timing, and a departure whose stamp does not come back is
-//! counted (see [`HardwareStatus`]); stamps from the
-//! card are never mixed with software ones in one measurement.
+//! With hardware stamps on, an event message from another machine that
+//! arrives without one is not used for timing, and a departure whose stamp
+//! does not come back is counted (see [`HardwareStatus`]). Messages
+//! between PTP programs on one machine never pass a card, so both ways of
+//! them are timed in software here. Not yet the other way: a follower on
+//! this machine of this clock serving with the card's stamps gets Syncs
+//! whose Follow_Ups carry the card's departure stamps, and Delay_Resps
+//! with software ones (a few microseconds of the card's latency, on that
+//! follower's offset). A stamp taken before a step of the card's clock is
+//! never converted after it.
 //!
 //! **One-step and two-step.** A one-step master has the card write the
 //! Sync's departure into the Sync itself (9.5.9.4); a two-step one sends
@@ -190,6 +196,49 @@ pub fn filter_covers(filter: u32, serving: bool) -> bool {
     }
 }
 
+/// Whether a card stamping arrivals under `wide` stamps every message it
+/// would under `narrow` too: the filters a setting already in place may be
+/// widened to without taking anything from the program that set it.
+/// [`FILTER_ALL`] includes every filter; [`FILTER_PTP_V2_EVENT`] every
+/// PTPv2 one, over UDP or Ethernet; [`FILTER_PTP_V2_L4_EVENT`] the PTPv2
+/// ones over UDP.
+pub fn filter_includes(wide: u32, narrow: u32) -> bool {
+    const L2_EVENT: u32 = 9;
+    const L2_SYNC: u32 = 10;
+    const L2_DELAY_REQ: u32 = 11;
+    narrow == FILTER_NONE
+        || wide == narrow
+        || wide == FILTER_ALL
+        || (wide == FILTER_PTP_V2_EVENT
+            && matches!(
+                narrow,
+                FILTER_PTP_V2_L4_EVENT
+                    | FILTER_PTP_V2_L4_SYNC
+                    | FILTER_PTP_V2_L4_DELAY_REQ
+                    | L2_EVENT
+                    | L2_SYNC
+                    | L2_DELAY_REQ
+                    | FILTER_PTP_V2_SYNC
+                    | FILTER_PTP_V2_DELAY_REQ
+            ))
+        || (wide == FILTER_PTP_V2_L4_EVENT
+            && matches!(narrow, FILTER_PTP_V2_L4_SYNC | FILTER_PTP_V2_L4_DELAY_REQ))
+}
+
+/// Whether a card stamping under `filter` is meant to stamp an arriving
+/// PTP message of type `message_type` (its low four bits of octet 0): an
+/// event message (Sync 0, Delay_Req 1, Pdelay_Req 2, Pdelay_Resp 3) the
+/// filter names. One it does not name coming unstamped is no fault of
+/// the card.
+pub fn filter_stamps(filter: u32, message_type: u8) -> bool {
+    match filter {
+        FILTER_ALL | FILTER_PTP_V2_L4_EVENT | FILTER_PTP_V2_EVENT => message_type <= 3,
+        FILTER_PTP_V2_L4_SYNC | FILTER_PTP_V2_SYNC => message_type == 0,
+        FILTER_PTP_V2_L4_DELAY_REQ | FILTER_PTP_V2_DELAY_REQ => message_type == 1,
+        _ => false,
+    }
+}
+
 /// Why hardware timestamps are not used, and software ones are.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -216,6 +265,11 @@ pub enum Refusal {
     /// The card's clock (`/dev/ptpN`) could not be opened or read (the
     /// error number): its file's permissions, most often.
     ClockUnreadable(Option<i32>),
+    /// The card is set up by another program in a way this clock cannot
+    /// use and must not change (the card's setting is the whole card's):
+    /// one-step stamping (kept for the program that asked for it), or a
+    /// filter that no wider filter the card has includes.
+    SetByAnotherProgram(CardSetting),
 }
 
 impl Refusal {
@@ -241,6 +295,11 @@ impl Refusal {
             Refusal::DriverRefused(errno) => format!(
                 "the card's driver refused to stamp PTP messages{}",
                 errno_words(errno)
+            ),
+            Refusal::SetByAnotherProgram(setting) => format!(
+                "the card is set up for timestamps by another program (transmit mode {}, \
+                 receive filter {}) in a way this clock cannot use, and it is left as it is",
+                setting.tx_type, setting.rx_filter
             ),
             Refusal::ClockUnreadable(errno) => format!(
                 "the card's PTP hardware clock could not be opened{}; allow this user to \
@@ -287,10 +346,19 @@ const FILTERS: [u32; 5] = [
 /// is set as `current` (when it could be read), for a clock that may serve
 /// (`serving`: Delay_Reqs must be stamped too) or only follows.
 ///
-/// A setting already in place that stamps departures and covers what is
-/// timed is kept: another program (ptp4l, say) may rely on it, and
-/// changing it could take the link down on some drivers. Nothing here
-/// turns stamping off again, as linuxptp does not.
+/// The card's setting is the whole card's, so one in place (anything but
+/// off) is another program's (ptp4l, chrony) as much as this one's:
+/// - it is kept as it is when it covers what this clock times;
+/// - a one-step setting is never replaced; a clock that only follows can
+///   use it (its Delay_Reqs are stamped as in two-step), one that may
+///   serve cannot (its Syncs' departures would not be given back);
+/// - otherwise it is widened only to a filter that includes it
+///   ([`filter_includes`]: [`FILTER_PTP_V2_EVENT`] or [`FILTER_ALL`]),
+///   with departures stamped ([`TX_ON`]), or left alone and refused
+///   ([`Refusal::SetByAnotherProgram`]).
+///
+/// A card that is off gets the best filter it has. Nothing here turns
+/// stamping off again, as linuxptp does not.
 pub fn plan(
     caps: Capabilities,
     current: Option<CardSetting>,
@@ -300,29 +368,65 @@ pub fn plan(
         return Err(Refusal::NotOffered);
     };
     let one_step_capable = caps.one_step_sync();
-    if let Some(current) = current {
-        if current.tx_type == TX_ON && filter_covers(current.rx_filter, serving) {
-            return Ok(Plan {
-                phc_index,
-                set: None,
-                rx_filter: current.rx_filter,
-                one_step_capable,
-            });
+    let plan = |set: Option<CardSetting>, rx_filter| Plan {
+        phc_index,
+        set,
+        rx_filter,
+        one_step_capable,
+    };
+    let in_place = current.filter(|c| !(c.tx_type == TX_OFF && c.rx_filter == FILTER_NONE));
+    if let Some(current) = in_place {
+        let covers = filter_covers(current.rx_filter, serving);
+        if current.tx_type == TX_ON && covers {
+            return Ok(plan(None, current.rx_filter));
         }
+        if current.tx_type != TX_ON && current.tx_type != TX_OFF {
+            // One-step (or a mode newer than this): kept.
+            return if covers && !serving {
+                Ok(plan(None, current.rx_filter))
+            } else {
+                Err(Refusal::SetByAnotherProgram(current))
+            };
+        }
+        if covers {
+            // Receive stamps only: departures turned on, the filter kept.
+            return Ok(plan(
+                Some(CardSetting {
+                    tx_type: TX_ON,
+                    rx_filter: current.rx_filter,
+                }),
+                current.rx_filter,
+            ));
+        }
+        let wider = [FILTER_PTP_V2_EVENT, FILTER_ALL]
+            .into_iter()
+            .find(|&filter| {
+                caps.supports_filter(filter)
+                    && filter_includes(filter, current.rx_filter)
+                    && filter_covers(filter, serving)
+            });
+        return match wider {
+            Some(filter) => Ok(plan(
+                Some(CardSetting {
+                    tx_type: TX_ON,
+                    rx_filter: filter,
+                }),
+                filter,
+            )),
+            None => Err(Refusal::SetByAnotherProgram(current)),
+        };
     }
     let rx_filter = FILTERS
         .into_iter()
         .find(|&filter| caps.supports_filter(filter) && filter_covers(filter, serving))
         .ok_or(Refusal::NoFilter)?;
-    Ok(Plan {
-        phc_index,
-        set: Some(CardSetting {
+    Ok(plan(
+        Some(CardSetting {
             tx_type: TX_ON,
             rx_filter,
         }),
         rx_filter,
-        one_step_capable,
-    })
+    ))
 }
 
 /// What the driver gave back for the setting asked: drivers may widen a
@@ -409,6 +513,15 @@ impl PhcMap {
             base: None,
             rate: 0.0,
         }
+    }
+
+    /// Forgets the readings, keeping the rate: after a step of the card's
+    /// clock, so that the next reading starts the map afresh whatever the
+    /// step's size (a servo steps by more than 20 µs, under
+    /// [`PhcMap::STEP_NS`]).
+    pub fn restart(&mut self) {
+        self.last = None;
+        self.base = None;
     }
 
     /// Takes a new reading.
@@ -638,33 +751,100 @@ mod tests {
         assert_eq!(plan(none, None, false), Err(Refusal::NoFilter));
     }
 
+    fn setting(tx_type: u32, rx_filter: u32) -> CardSetting {
+        CardSetting { tx_type, rx_filter }
+    }
+
     #[test]
-    fn a_setting_already_in_place_is_kept_when_it_covers_what_is_timed() {
-        let set = CardSetting {
-            tx_type: TX_ON,
-            rx_filter: FILTER_PTP_V2_EVENT,
-        };
-        let kept = plan(full(), Some(set), true).unwrap();
+    fn a_setting_in_place_that_covers_what_is_timed_is_kept() {
+        let kept = plan(full(), Some(setting(TX_ON, FILTER_PTP_V2_EVENT)), true).unwrap();
         assert_eq!(kept.set, None);
         assert_eq!(kept.rx_filter, FILTER_PTP_V2_EVENT);
-        // Off, or a filter too narrow for a master: set afresh.
-        let off = CardSetting {
-            tx_type: TX_OFF,
-            rx_filter: FILTER_NONE,
-        };
-        assert!(plan(full(), Some(off), true).unwrap().set.is_some());
-        let syncs = CardSetting {
-            tx_type: TX_ON,
-            rx_filter: FILTER_PTP_V2_L4_SYNC,
-        };
-        assert!(plan(full(), Some(syncs), true).unwrap().set.is_some());
+        let syncs = setting(TX_ON, FILTER_PTP_V2_L4_SYNC);
         assert_eq!(plan(full(), Some(syncs), false).unwrap().set, None);
-        // One-step in place is not two-step: set afresh.
-        let one_step = CardSetting {
-            tx_type: TX_ONESTEP_SYNC,
-            rx_filter: FILTER_PTP_V2_L4_EVENT,
+        // Off is nobody's: the best filter.
+        let off = setting(TX_OFF, FILTER_NONE);
+        assert_eq!(
+            plan(full(), Some(off), true).unwrap().set,
+            Some(setting(TX_ON, FILTER_PTP_V2_L4_EVENT))
+        );
+    }
+
+    #[test]
+    fn a_one_step_setting_is_never_replaced() {
+        for mode in [TX_ONESTEP_SYNC, 3, 4] {
+            let one_step = setting(mode, FILTER_PTP_V2_L4_EVENT);
+            // A follower uses it as it is; a clock that may serve is refused.
+            assert_eq!(plan(full(), Some(one_step), false).unwrap().set, None);
+            assert_eq!(
+                plan(full(), Some(one_step), true),
+                Err(Refusal::SetByAnotherProgram(one_step))
+            );
+            let narrow = setting(mode, FILTER_NONE);
+            assert_eq!(
+                plan(full(), Some(narrow), false),
+                Err(Refusal::SetByAnotherProgram(narrow))
+            );
+        }
+    }
+
+    #[test]
+    fn a_setting_in_place_is_only_widened_to_a_filter_that_includes_it() {
+        // Syncs only, for a master: widened to every PTPv2 event message.
+        let syncs = setting(TX_ON, FILTER_PTP_V2_L4_SYNC);
+        assert_eq!(
+            plan(full(), Some(syncs), true).unwrap().set,
+            Some(setting(TX_ON, FILTER_PTP_V2_EVENT))
+        );
+        // PTP over Ethernet (an L2 ptp4l): to V2 event, never narrowed to L4.
+        let l2 = setting(TX_ON, 9);
+        assert_eq!(
+            plan(full(), Some(l2), false).unwrap().set,
+            Some(setting(TX_ON, FILTER_PTP_V2_EVENT))
+        );
+        // chrony's NTP filter: only "all" includes it.
+        let ntp = setting(TX_ON, 15);
+        assert_eq!(
+            plan(full(), Some(ntp), false).unwrap().set,
+            Some(setting(TX_ON, FILTER_ALL))
+        );
+        // Receive stamps only (departures off): departures turned on too.
+        let rx_only = setting(TX_OFF, FILTER_ALL);
+        assert_eq!(
+            plan(full(), Some(rx_only), true).unwrap().set,
+            Some(setting(TX_ON, FILTER_ALL))
+        );
+        // A card without "all" cannot widen NTP's: refused, left alone.
+        let no_all = Capabilities {
+            rx_filters: 1 << FILTER_PTP_V2_EVENT | 1 << FILTER_PTP_V2_L4_EVENT,
+            ..full()
         };
-        assert!(plan(full(), Some(one_step), true).unwrap().set.is_some());
+        assert_eq!(
+            plan(no_all, Some(ntp), false),
+            Err(Refusal::SetByAnotherProgram(ntp))
+        );
+        // Every set asked for is a superset of what was there.
+        for filter in 0..16 {
+            if let Ok(Plan { set: Some(set), .. }) =
+                plan(full(), Some(setting(TX_ON, filter)), true)
+            {
+                assert!(
+                    filter_includes(set.rx_filter, filter),
+                    "{filter} -> {set:?}"
+                );
+                assert_eq!(set.tx_type, TX_ON);
+            }
+        }
+    }
+
+    #[test]
+    fn a_filter_stamps_the_messages_it_names() {
+        assert!(filter_stamps(FILTER_PTP_V2_L4_EVENT, 1));
+        assert!(filter_stamps(FILTER_ALL, 3));
+        assert!(filter_stamps(FILTER_PTP_V2_L4_SYNC, 0));
+        assert!(!filter_stamps(FILTER_PTP_V2_L4_SYNC, 1));
+        assert!(!filter_stamps(FILTER_PTP_V2_L4_DELAY_REQ, 0));
+        assert!(!filter_stamps(FILTER_ALL, 8));
     }
 
     #[test]
@@ -701,6 +881,10 @@ mod tests {
             Refusal::NotPermitted,
             Refusal::DriverRefused(Some(95)),
             Refusal::ClockUnreadable(Some(13)),
+            Refusal::SetByAnotherProgram(CardSetting {
+                tx_type: TX_ONESTEP_SYNC,
+                rx_filter: FILTER_ALL,
+            }),
         ] {
             assert!(refusal.explain().len() > 20, "{refusal:?}");
         }
