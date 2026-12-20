@@ -1336,9 +1336,12 @@ impl SendSlot {
 /// block or allocate: Linux's `SCHED_OTHER`, which takes priority 0.
 #[cfg(target_os = "linux")]
 fn leave_real_time() {
-    let param = libc::sched_param { sched_priority: 0 };
-    // SAFETY: sets the scheduling class of the calling thread only.
+    // SAFETY: `sched_param` is plain integers, so all-zero is a valid value
+    // (musl's has more fields than glibc's, so a struct literal would not
+    // compile there); sets the scheduling class of the calling thread only.
     unsafe {
+        let mut param: libc::sched_param = std::mem::zeroed();
+        param.sched_priority = 0;
         libc::pthread_setschedparam(libc::pthread_self(), libc::SCHED_OTHER, &param);
     }
 }

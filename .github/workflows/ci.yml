@@ -618,6 +618,24 @@ jobs:
       - name: macos-driver's workspace
         run: cargo deny --manifest-path macos-driver/Cargo.toml --config deny.toml --locked check -A license-not-encountered
 
+  # anyway-stream and anyway-card-bridge must still compile for musl (Alpine,
+  # static builds): libc's structs differ there (`sched_param` has more
+  # fields), so a struct literal that builds on glibc may not. Check only.
+  musl:
+    name: musl check (x86_64-unknown-linux-musl)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+        with:
+          toolchain: stable
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: cargo check
+        run: cargo check --target x86_64-unknown-linux-musl -p anyway-stream -p anyway-card-bridge
+
   # cargo-semver-checks against the last version of each published library
   # crate on crates.io (scripts/semver-report.sh says which and why).
   # BLOCKING for anyway-stream-proto and anyway-dns, the two crates whose API
