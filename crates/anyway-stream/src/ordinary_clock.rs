@@ -1742,8 +1742,6 @@ impl OrdinaryClock {
         self.port_addresses = (Some(address), hardware);
     }
 
-    /// The answer to a management message, if one is due
-    /// ([`crate::ptp_management`]).
     /// Whether an answer may go to `from` by unicast: an address of one
     /// host, never a group, the limited broadcast, 0.0.0.0 or loopback (a
     /// forged source would otherwise turn one request into an answer to
@@ -1758,6 +1756,8 @@ impl OrdinaryClock {
         loopback_port || !(from.is_unspecified() || from.is_loopback())
     }
 
+    /// The answer to a management message, if one is due
+    /// ([`crate::ptp_management`]).
     fn answer_management(&mut self, buf: &[u8], now_ns: i64) -> Vec<Transmit> {
         if !self.config.answers_management {
             self.management.counts.received += 1;
