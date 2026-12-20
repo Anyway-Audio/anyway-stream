@@ -19,7 +19,7 @@
 //! [`SleepCursor`] of its own, so that a PTP service and every stream timed
 //! by it agree on whether, and how often, the machine slept.
 //!
-//! - **Linux**: `CLOCK_BOOTTIME` less `CLOCK_MONOTONIC`. clock_gettime(2):
+//! - **Linux and Android**: `CLOCK_BOOTTIME` less `CLOCK_MONOTONIC`. clock_gettime(2):
 //!   `CLOCK_MONOTONIC` "does not count time that the system is
 //!   suspended", and `CLOCK_BOOTTIME` is "identical to CLOCK_MONOTONIC,
 //!   except that it also includes any time that the system is suspended".
@@ -89,7 +89,7 @@ const TIGHT_BRACKET_NS: i64 = 1_000_000;
 /// How long this machine has slept since it booted, in nanoseconds, as
 /// far as it can be told: the through-sleep clock less the local one (see
 /// the module's notes). Only its growth means anything. `None` where it
-/// cannot be read (any system but Linux, macOS and Windows).
+/// cannot be read (any system but Linux, Android, macOS and Windows).
 ///
 /// Cost: six clock reads at most (three normally), each through the vDSO
 /// on Linux and the commpage on macOS, without entering the kernel; no
@@ -118,7 +118,12 @@ pub fn through_sleep_ns() -> i64 {
     crate::net::local_now_ns().saturating_add(slept_ns().unwrap_or(0))
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+))]
 // The fields are 32 bits wide on some targets (32-bit Linux).
 #[allow(clippy::unnecessary_cast)]
 fn read(clock: libc::clockid_t) -> i64 {
@@ -135,7 +140,7 @@ fn read(clock: libc::clockid_t) -> i64 {
 }
 
 /// The local clock, the through-sleep clock, the local clock again.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn read_pair() -> Option<(i64, i64, i64)> {
     let before = read(libc::CLOCK_MONOTONIC);
     let through = read(libc::CLOCK_BOOTTIME);
@@ -158,7 +163,13 @@ fn read_pair() -> Option<(i64, i64, i64)> {
 #[cfg(windows)]
 use crate::windows::clock::read_pair;
 
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "ios", windows)))]
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios",
+    windows
+)))]
 fn read_pair() -> Option<(i64, i64, i64)> {
     None
 }

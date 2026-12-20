@@ -9,11 +9,20 @@
 //! Nothing is sent: no Delay_Req, so no path delay is measured, and the
 //! offset given is the master's time against this machine's clock with
 //! the path delay still in it (a LAN's is well under a millisecond).
+//!
+//! The leader named is the one Anyway's own follower would follow: every
+//! datagram heard is also given to an [`anyway_stream::follower::Follower`]
+//! per domain, which is only listened to (never asked for a Delay_Req).
+//! So the doctor applies the same rules as the engine: a clock is
+//! followed once qualified (two Announces within four of its intervals),
+//! messages of another majorSdoId or from an alternate master are not
+//! used, and a better master waiting takes over at its first Sync.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 
-use anyway_stream::proto::ptp::{self, Announce, ClockIdentity, Message};
+use anyway_stream::follower::Follower;
+use anyway_stream::proto::ptp::{self, Announce, ClockIdentity, Message, PortIdentity};
 
 use super::report::{Check, Status};
 
@@ -60,10 +69,31 @@ pub(crate) struct Clock {
     pub(crate) last_announce_ns: Option<i64>,
 }
 
+/// The port identity the doctor's followers listen as: port number 0,
+/// which no PTP port has (IEEE 1588-2019 7.5.2.3), so no message heard is
+/// taken for its own.
+const OBSERVER: PortIdentity = PortIdentity {
+    clock: ClockIdentity([0; 8]),
+    port: 0,
+};
+
+/// One follower per domain heard, only listened to: the engine's own
+/// choice of master ([`Heard::leader`]).
+#[derive(Default)]
+pub(crate) struct Selection(BTreeMap<u8, Follower>);
+
+impl std::fmt::Debug for Selection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_set().entries(self.0.keys()).finish()
+    }
+}
+
 /// Everything heard, by domain and clock.
 #[derive(Debug, Default)]
 pub(crate) struct Heard {
     pub(crate) clocks: BTreeMap<(u8, ClockIdentity), Clock>,
+    /// The follower's view of each domain.
+    selection: Selection,
     /// Two-step Syncs by (domain, clock, sequence): arrival as TAI and
     /// their correction.
     pending: Vec<((u8, ClockIdentity, u16), i64, i64)>,
@@ -88,6 +118,13 @@ impl Heard {
             return;
         };
         let minor = buf[1] >> 4;
+        // The follower is given every message, kept or not, at this
+        // run's time (only differences matter to it).
+        self.selection
+            .0
+            .entry(header.domain)
+            .or_insert_with(|| Follower::new(header.domain, OBSERVER))
+            .handle_message(buf, run_ns);
         let key = (header.domain, header.source.clock);
         if !self.clocks.contains_key(&key) && self.clocks.len() >= MAX_CLOCKS {
             self.not_kept += 1;
@@ -149,7 +186,9 @@ impl Heard {
 
     /// The clocks on `domain` that sent Announces naming a grandmaster
     /// within reach (stepsRemoved under 255), best first by the
-    /// comparison of IEEE 1588-2019 9.3.4 between grandmasters.
+    /// comparison of IEEE 1588-2019 9.3.4 between grandmasters. For the
+    /// list only: the leader is [`Heard::leader`], the follower's choice,
+    /// which also asks that a master qualify.
     pub(crate) fn masters(&self, domain: u8) -> Vec<(ClockIdentity, &Clock, Announce, u16)> {
         let mut out: Vec<_> = self
             .clocks
@@ -172,11 +211,13 @@ impl Heard {
             .collect()
     }
 
-    /// The leader on `domain`, if any Announce was heard there.
+    /// The leader on `domain`: the clock Anyway's follower follows after
+    /// all that was heard, and its last Announce. `None` when it follows
+    /// none: no Announce heard there, or none from a clock that
+    /// qualified.
     pub(crate) fn leader(&self, domain: u8) -> Option<(ClockIdentity, Announce)> {
-        self.masters(domain)
-            .first()
-            .map(|(id, _, announce, _)| (*id, *announce))
+        let status = self.selection.0.get(&domain)?.status();
+        Some((status.master?.clock, status.announce?))
     }
 }
 
@@ -317,7 +358,27 @@ fn leader_check(heard: &Heard, domain: u8, seconds: u64) -> Check {
     for ((d, id), clock) in &heard.clocks {
         details.push(format!("domain {d}: {}", clock_line(*id, clock)));
     }
-    let Some((leader_id, leader, announce, _)) = masters.first() else {
+    let leader = heard
+        .leader(domain)
+        .and_then(|(id, announce)| Some((id, heard.clocks.get(&(domain, id))?, announce)));
+    let Some((leader_id, leader, announce)) = leader else {
+        if !masters.is_empty() {
+            return Check::new(
+                "ptp",
+                Status::Warn,
+                format!(
+                    "domain {domain}: {} clock(s) announced, but none as a follower takes a \
+                     master in {seconds} s",
+                    masters.len()
+                ),
+            )
+            .details(details)
+            .fix(
+                "a follower takes a master once two of its Announces arrive within four of its \
+                 announce intervals, and not from an alternate master or another majorSdoId: \
+                 listen longer (--seconds), or check that the master announces steadily",
+            );
+        }
         if others.is_empty() {
             return Check::new(
                 "ptp",
@@ -355,7 +416,7 @@ fn leader_check(heard: &Heard, domain: u8, seconds: u64) -> Check {
         version_words(&leader.minor_versions),
         addresses_words(&leader.addresses)
     );
-    if announce.grandmaster != *leader_id {
+    if announce.grandmaster != leader_id {
         summary.push_str(&format!(", passed on by {leader_id}"));
     }
     let followers = heard
@@ -630,6 +691,99 @@ mod tests {
         Ipv4Addr::new(192, 0, 2, last)
     }
 
+    /// The Announce `message` under `header` twice, a second apart, with
+    /// sequenceIds 1000 apart: enough for a follower to take its sender
+    /// (two Announces within four of its intervals).
+    fn twice(heard: &mut Heard, from: Ipv4Addr, header: Header, message: Message, minor: u8) {
+        for k in 0..2u16 {
+            let mut header = header;
+            header.sequence_id = header.sequence_id.wrapping_add(1000 * k);
+            let run_ns = i64::from(k) * 1_000_000_000;
+            heard.record(from, &bytes(header, message, minor), 0, run_ns, None);
+        }
+    }
+
+    #[test]
+    fn the_leader_is_the_one_the_follower_would_follow() {
+        // The drift D12 of the one-base audit: the doctor ranked every
+        // Announce heard, where the follower takes only a qualified one,
+        // of majorSdoId 0, not from an alternate master.
+        let mut heard = Heard::default();
+        twice(
+            &mut heard,
+            from(1),
+            header(0, id(1), 1, 0),
+            announce(id(1), 249),
+            1,
+        );
+        // Better, but heard once: not qualified.
+        heard.record(
+            from(2),
+            &bytes(header(0, id(2), 1, 0), announce(id(2), 100), 1),
+            0,
+            0,
+            None,
+        );
+        // Better, twice, but of majorSdoId 1.
+        for k in 0..2u16 {
+            let mut other_sdo = bytes(header(0, id(3), 1 + k, 0), announce(id(3), 100), 1);
+            other_sdo[0] |= 0x10;
+            heard.record(from(3), &other_sdo, 0, i64::from(k) * 1_000_000_000, None);
+        }
+        // Better, twice, but an alternate master.
+        twice(
+            &mut heard,
+            from(4),
+            header(0, id(4), 1, 0x0100),
+            announce(id(4), 100),
+            1,
+        );
+        assert_eq!(heard.leader(0).map(|(id, _)| id), Some(id(1)));
+        // The list still ranks every Announce heard.
+        assert_eq!(heard.masters(0)[0].2.priority1, 100);
+        // Each announced twice as grandmaster: the warning names the one
+        // the follower takes.
+        let checks = checks(Ok(&heard), 0, 5, true);
+        assert!(
+            checks[0]
+                .summary
+                .contains(&format!("{} should lead", id(1))),
+            "{:?}",
+            checks[0]
+        );
+        // Once the better one qualifies, it leads.
+        heard.record(
+            from(2),
+            &bytes(header(0, id(2), 2, 0), announce(id(2), 100), 1),
+            0,
+            1_000_000_000,
+            None,
+        );
+        assert_eq!(heard.leader(0).map(|(id, _)| id), Some(id(2)));
+    }
+
+    #[test]
+    fn announces_none_qualified_is_a_warning() {
+        let mut heard = Heard::default();
+        heard.record(
+            from(1),
+            &bytes(header(0, id(1), 1, 0), announce(id(1), 249), 1),
+            0,
+            0,
+            None,
+        );
+        assert_eq!(heard.leader(0), None);
+        let checks = checks(Ok(&heard), 0, 5, true);
+        assert_eq!(checks[0].status, Status::Warn);
+        assert!(
+            checks[0]
+                .summary
+                .contains("none as a follower takes a master"),
+            "{:?}",
+            checks[0]
+        );
+    }
+
     #[test]
     fn the_best_announce_leads_and_versions_are_named() {
         let mut heard = Heard::default();
@@ -640,12 +794,12 @@ mod tests {
             0,
             None,
         );
-        heard.record(
+        twice(
+            &mut heard,
             from(2),
-            &bytes(header(0, id(2), 1, 0), announce(id(2), 128), 0),
+            header(0, id(2), 1, 0),
+            announce(id(2), 128),
             0,
-            0,
-            None,
         );
         let (leader, _) = heard.leader(0).unwrap();
         assert_eq!(leader, id(2));
@@ -688,12 +842,12 @@ mod tests {
     #[test]
     fn masters_only_on_another_domain_fail_and_name_it() {
         let mut heard = Heard::default();
-        heard.record(
+        twice(
+            &mut heard,
             from(1),
-            &bytes(header(1, id(1), 1, 0), announce(id(1), 249), 1),
-            0,
-            0,
-            None,
+            header(1, id(1), 1, 0),
+            announce(id(1), 249),
+            1,
         );
         let checks = checks(Ok(&heard), 0, 5, true);
         assert_eq!(checks[0].status, Status::Fail);
@@ -742,12 +896,12 @@ mod tests {
     #[test]
     fn the_leaders_marks_are_read() {
         let mut heard = Heard::default();
-        heard.record(
+        twice(
+            &mut heard,
             from(1),
-            &bytes(header(0, id(1), 1, 0), announce(id(1), 249), 1),
-            0,
-            0,
-            None,
+            header(0, id(1), 1, 0),
+            announce(id(1), 249),
+            1,
         );
         let mut sync = header(0, id(1), 2, 0);
         sync.message_type = ptp::SYNC;
@@ -764,12 +918,12 @@ mod tests {
     #[test]
     fn another_mark_than_ef_is_not_a_warning() {
         let mut heard = Heard::default();
-        heard.record(
+        twice(
+            &mut heard,
             from(1),
-            &bytes(header(0, id(1), 1, 0), announce(id(1), 249), 1),
-            0,
-            0,
-            None,
+            header(0, id(1), 1, 0),
+            announce(id(1), 249),
+            1,
         );
         let mut sync = header(0, id(1), 2, 0);
         sync.message_type = ptp::SYNC;
@@ -789,12 +943,12 @@ mod tests {
     fn the_masters_time_is_compared_one_step_and_two_step() {
         let mut heard = Heard::default();
         let flags = FLAG_PTP_TIMESCALE | FLAG_UTC_OFFSET_VALID;
-        heard.record(
+        twice(
+            &mut heard,
             from(1),
-            &bytes(header(0, id(1), 1, flags), announce(id(1), 249), 1),
-            0,
-            0,
-            None,
+            header(0, id(1), 1, flags),
+            announce(id(1), 249),
+            1,
         );
         // One-step: origin 10 s, arrival 9.999 s: the master is 1 ms ahead.
         let mut sync = header(0, id(1), 2, 0);
@@ -848,12 +1002,12 @@ mod tests {
     fn a_traceable_master_a_second_off_a_synchronised_clock_warns() {
         let mut heard = Heard::default();
         let flags = FLAG_PTP_TIMESCALE | FLAG_TIME_TRACEABLE;
-        heard.record(
+        twice(
+            &mut heard,
             from(1),
-            &bytes(header(0, id(1), 1, flags), announce(id(1), 128), 1),
-            0,
-            0,
-            None,
+            header(0, id(1), 1, flags),
+            announce(id(1), 128),
+            1,
         );
         let mut sync = header(0, id(1), 2, 0);
         sync.message_type = ptp::SYNC;
@@ -881,16 +1035,12 @@ mod tests {
             unreachable!()
         };
         a.utc_offset = 0;
-        heard.record(
+        twice(
+            &mut heard,
             from(1),
-            &bytes(
-                header(0, id(1), 1, FLAG_UTC_OFFSET_VALID),
-                Message::Announce(a),
-                1,
-            ),
-            0,
-            0,
-            None,
+            header(0, id(1), 1, FLAG_UTC_OFFSET_VALID),
+            Message::Announce(a),
+            1,
         );
         let (status, lines, _) = time_lines(Some(&heard), 0, None);
         assert_eq!(status, Status::Warn);
