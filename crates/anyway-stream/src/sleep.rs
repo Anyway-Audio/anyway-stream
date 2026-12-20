@@ -118,7 +118,12 @@ pub fn through_sleep_ns() -> i64 {
     crate::net::local_now_ns().saturating_add(slept_ns().unwrap_or(0))
 }
 
-#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+))]
 // The fields are 32 bits wide on some targets (32-bit Linux).
 #[allow(clippy::unnecessary_cast)]
 fn read(clock: libc::clockid_t) -> i64 {
@@ -145,7 +150,7 @@ fn read_pair() -> Option<(i64, i64, i64)> {
 
 /// The local clock, the through-sleep clock, the local clock again.
 /// UNVERIFIED: not run on a Mac.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 fn read_pair() -> Option<(i64, i64, i64)> {
     let before = read(libc::CLOCK_UPTIME_RAW);
     let through = read(libc::CLOCK_MONOTONIC_RAW);
@@ -162,6 +167,7 @@ use crate::windows::clock::read_pair;
     target_os = "linux",
     target_os = "android",
     target_os = "macos",
+    target_os = "ios",
     windows
 )))]
 fn read_pair() -> Option<(i64, i64, i64)> {
@@ -555,7 +561,7 @@ mod tests {
         assert_eq!(watch.observe(i64::MIN), None);
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
     #[test]
     fn the_system_reading_is_steady_while_awake() {
         // This machine does not sleep during the test (it would have to be

@@ -9,7 +9,7 @@
 /// Asks the system to schedule the calling thread as real-time work that
 /// recurs every `period_ns` and needs about `busy_ns` of processor time each
 /// period. Returns whether the system agreed; failure is safe to ignore.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub fn promote_current_thread(period_ns: u64, busy_ns: u64) -> bool {
     // The Mach time-constraint policy, declared here because the `libc`
     // crate has deprecated its copies of these.
@@ -87,6 +87,7 @@ pub fn promote_current_thread(_period_ns: u64, _busy_ns: u64) -> bool {
 /// Elsewhere: not asked, so false.
 #[cfg(not(any(
     target_os = "macos",
+    target_os = "ios",
     target_os = "linux",
     target_os = "android",
     windows

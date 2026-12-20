@@ -18,9 +18,9 @@ pub const DSCP_CLOCK: u8 = 46;
 pub const TAI_OFFSET_S: i64 = 37;
 
 /// This machine's monotonic clock, in nanoseconds. Only differences mean
-/// anything. On macOS it is the uptime clock, the one the kernel stamps
+/// anything. On macOS and iOS it is the uptime clock, the one the kernel stamps
 /// received packets with, so those stamps can be used as they are.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub fn local_now_ns() -> i64 {
     let mut time = libc::timespec {
         tv_sec: 0,
@@ -158,10 +158,11 @@ pub fn wall_stamp_to_local(stamp_wall_ns: i64, reading: &ClockReading) -> Option
 }
 
 /// This machine's monotonic clock, in nanoseconds since first use: on
-/// systems other than Linux, Android, macOS and Windows
+/// systems other than Linux, Android, macOS, iOS and Windows
 /// (`std::time::Instant`).
 #[cfg(not(any(
     target_os = "macos",
+    target_os = "ios",
     target_os = "linux",
     target_os = "android",
     windows
@@ -1542,7 +1543,7 @@ pub(crate) fn hold_unicast_to_interface(socket: &UdpSocket, index: u32) -> io::R
         }
         Ok(())
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     {
         socket2::SockRef::from(socket).bind_device_by_index_v4(std::num::NonZeroU32::new(index))
     }
@@ -1572,6 +1573,7 @@ pub(crate) fn hold_unicast_to_interface(socket: &UdpSocket, index: u32) -> io::R
         target_os = "linux",
         target_os = "android",
         target_os = "macos",
+        target_os = "ios",
         windows
     )))]
     {
@@ -1981,7 +1983,7 @@ mod stamps {
         ))
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     mod platform {
         use crate::net::ClockReading;
 
@@ -2040,7 +2042,7 @@ mod stamps {
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     mod platform {
         use crate::net::{wall_stamp_to_local, ClockReading};
 
@@ -2126,7 +2128,7 @@ mod stamps {
         if !set(socket, true) {
             return false;
         }
-        if cfg!(target_os = "macos") || arrivals_are_stamped() {
+        if cfg!(any(target_os = "macos", target_os = "ios")) || arrivals_are_stamped() {
             return true;
         }
         // Stamps that might be read times are worse than none: they
