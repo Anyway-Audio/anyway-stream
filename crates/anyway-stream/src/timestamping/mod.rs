@@ -270,6 +270,10 @@ pub enum Refusal {
     /// one-step stamping (kept for the program that asked for it), or a
     /// filter that no wider filter the card has includes.
     SetByAnotherProgram(CardSetting),
+    /// The card's setting could not be read (`SIOCGHWTSTAMP`, the error
+    /// number): it may be another program's, so it is not written over
+    /// unseen.
+    SettingUnreadable(Option<i32>),
 }
 
 impl Refusal {
@@ -300,6 +304,11 @@ impl Refusal {
                 "the card is set up for timestamps by another program (transmit mode {}, \
                  receive filter {}) in a way this clock cannot use, and it is left as it is",
                 setting.tx_type, setting.rx_filter
+            ),
+            Refusal::SettingUnreadable(errno) => format!(
+                "the card's timestamp setting could not be read{}, so it is left as it is \
+                 (another program may have set it); stamps are taken in software",
+                errno_words(errno)
             ),
             Refusal::ClockUnreadable(errno) => format!(
                 "the card's PTP hardware clock could not be opened{}; allow this user to \
@@ -881,6 +890,7 @@ mod tests {
             Refusal::NotPermitted,
             Refusal::DriverRefused(Some(95)),
             Refusal::ClockUnreadable(Some(13)),
+            Refusal::SettingUnreadable(Some(95)),
             Refusal::SetByAnotherProgram(CardSetting {
                 tx_type: TX_ONESTEP_SYNC,
                 rx_filter: FILTER_ALL,

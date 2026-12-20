@@ -29,11 +29,17 @@ through readings of the card's clock (`PTP_SYS_OFFSET_PRECISE` or
   says why. `required` does not start without them. macOS, iOS and
   Windows keep the software path. A setting another program put on the
   card is only kept or widened, a one-step one never replaced, and the
-  card is changed only after every other check passed.
+  card is changed only after every other check passed; a setting that
+  cannot be read is never written.
 - **Self-healing**: when the card stops stamping, its setting is read and
   set again; if it still does not, `auto` falls back to software stamps
   until it stamps again (`required` reports it failing). Messages from
   other PTP programs on the same machine are timed in software.
+- **Known gap:** a follower on the same machine as a clock serving with
+  the card's stamps gets Follow_Ups with the card's departure stamps but
+  Delay_Resps with software ones, so its offset carries the card's
+  latency (a few microseconds). Followers on other machines are not
+  affected.
 - **Steering the card's clock** (opt-in, `PtpConfig::steer_card_clock`,
   `--ptp-steer-card-clock`): a PI servo holds it to the time followed, and
   the media clock is read from it while it agrees within 10 µs.

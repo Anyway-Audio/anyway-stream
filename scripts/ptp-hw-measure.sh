@@ -41,7 +41,7 @@ Before running (as an administrator; this script never runs sudo):
   sudo setcap cap_net_bind_service,cap_sys_nice,cap_net_admin+ep PATH
   sudo setfacl -m u:$USER:r /dev/ptpN  # rw with --steer
 (cap_net_admin lets the program set the card up to stamp PTP messages;
-instead, set it up once with: sudo hwstamp_ctl -i IFACE -t 1 -r 1)
+instead, set it up once with: sudo hwstamp_ctl -i IFACE -t 1 -r 12)
 EOF
 }
 

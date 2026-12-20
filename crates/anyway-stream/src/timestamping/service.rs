@@ -92,6 +92,8 @@ pub struct HardwareStatus {
     pub fallen_back: bool,
     /// Times it fell back.
     pub fallbacks: u64,
+    /// Heals that could not read the card's setting and so left it.
+    pub setting_unreadable: u64,
     /// With `required`: the card stopped stamping and the service cannot
     /// fall back. Timing has stopped; say so loudly.
     pub failing: bool,
@@ -150,13 +152,25 @@ pub(crate) enum DepartureTime {
     Missed,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
-struct LastStep {
-    /// Steps so far: the card clock's generation.
-    epoch: u64,
-    /// The local time the last one ended.
-    ended_ns: i64,
+/// One direction's run of failures: heals tried in it (0: none yet), and
+/// whether `required` says it is failing. Arrivals and departures keep
+/// their own, so that stamped Syncs never hide Delay_Reqs whose stamps
+/// never come (two PTP programs on one card, for one).
+#[derive(Default)]
+struct Run {
+    tries: AtomicU32,
+    failing: AtomicBool,
 }
+
+impl Run {
+    fn clear(&self) {
+        self.tries.store(0, Ordering::Relaxed);
+        self.failing.store(false, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+type Between = Mutex<Option<Box<dyn FnMut(&Hardware) + Send>>>;
 
 pub(crate) struct Hardware {
     clock: Box<dyn StampClock>,
@@ -168,7 +182,18 @@ pub(crate) struct Hardware {
     pub(crate) keys: Mutex<TxKeys>,
     /// (local, card) times of arrivals stamped since the last step.
     arrivals: Mutex<VecDeque<(i64, i64)>>,
-    last_step: Mutex<Option<LastStep>>,
+    /// The card clock's generation, a sequence lock: twice the steps made,
+    /// odd while one is being made. A stamp is converted between two reads
+    /// of it, and dropped if it changed.
+    generation: AtomicU64,
+    /// The local time the last step ended (i64::MIN before any).
+    step_ended_ns: AtomicI64,
+    /// Serialises steps (the servo's lock does too; this is the step's own).
+    stepping: Mutex<()>,
+    /// Tests: called once inside `convert`, between the reads of the
+    /// generation.
+    #[cfg(test)]
+    between: Between,
     servo: Option<Mutex<Box<dyn Servo>>>,
     phc_index: u32,
     rx_filter: AtomicU32,
@@ -188,8 +213,10 @@ pub(crate) struct Hardware {
     fallbacks: AtomicU64,
     rx_in_a_row: AtomicU32,
     tx_in_a_row: AtomicU32,
-    /// Heals tried in this run of failures (0: none yet).
-    heal_tries: AtomicU32,
+    rx_run: Run,
+    tx_run: Run,
+    /// Heals that found the card's setting unreadable, and so left it.
+    setting_unreadable: AtomicU64,
     fallen_back: AtomicBool,
     /// While fallen back: card-stamped arrivals in a row, and whether the
     /// last departure tried with the card's stamp got one.
@@ -197,7 +224,6 @@ pub(crate) struct Hardware {
     tx_probe_ok: AtomicBool,
     probe_due: AtomicBool,
     last_retry_ns: AtomicI64,
-    failing: AtomicBool,
     steps: AtomicU64,
     steer_errors: AtomicU64,
     /// i64::MIN for none.
@@ -241,7 +267,11 @@ impl Hardware {
             map: Mutex::new(PhcMap::new()),
             keys: Mutex::new(TxKeys::default()),
             arrivals: Mutex::new(VecDeque::with_capacity(ARRIVALS_KEPT)),
-            last_step: Mutex::new(None),
+            generation: AtomicU64::new(0),
+            step_ended_ns: AtomicI64::new(i64::MIN),
+            stepping: Mutex::new(()),
+            #[cfg(test)]
+            between: Mutex::new(None),
             servo,
             phc_index: setup.phc_index,
             rx_filter: AtomicU32::new(setup.rx_filter),
@@ -258,13 +288,14 @@ impl Hardware {
             fallbacks: AtomicU64::new(0),
             rx_in_a_row: AtomicU32::new(0),
             tx_in_a_row: AtomicU32::new(0),
-            heal_tries: AtomicU32::new(0),
+            rx_run: Run::default(),
+            tx_run: Run::default(),
+            setting_unreadable: AtomicU64::new(0),
             fallen_back: AtomicBool::new(false),
             rearm_in_a_row: AtomicU32::new(0),
             tx_probe_ok: AtomicBool::new(true),
             probe_due: AtomicBool::new(false),
             last_retry_ns: AtomicI64::new(0),
-            failing: AtomicBool::new(false),
             steps: AtomicU64::new(0),
             steer_errors: AtomicU64::new(0),
             offset_ns: AtomicI64::new(i64::MIN),
@@ -290,24 +321,61 @@ impl Hardware {
     /// The card's stamp `raw` of something that arrived or was sent at
     /// local time `software_ns` (a software reading, a little after the
     /// card's stamp), on the local clock; `Err(())` when it may have been
-    /// taken before the last step of the card's clock (counted), `Ok(None)`
-    /// when the card's clock could not be read. Under the lock a step is
-    /// made under, so that no step comes between the check and the reading.
+    /// taken before a step of the card's clock, or a step came while it
+    /// was converted (counted); `Ok(None)` when the card's clock could not
+    /// be read. Lock-free against steps: the generation is read before
+    /// and after, and the stamp dropped if it changed.
     fn convert(&self, raw: i64, software_ns: i64) -> Result<Option<i64>, ()> {
-        let last = recover(&self.last_step);
-        if last.is_some_and(|step| software_ns < step.ended_ns + STEP_GUARD_NS) {
+        let before = self.generation.load(Ordering::SeqCst);
+        let ended = self.step_ended_ns.load(Ordering::SeqCst);
+        let across = before % 2 == 1
+            || (ended != i64::MIN && software_ns < ended.saturating_add(STEP_GUARD_NS));
+        let local = if across {
+            None
+        } else {
+            self.read_card().and_then(|map| map.to_local(raw))
+        };
+        #[cfg(test)]
+        {
+            let between = recover(&self.between).take();
+            if let Some(mut between) = between {
+                between(self);
+            }
+        }
+        if across || self.generation.load(Ordering::SeqCst) != before {
             self.across_step.fetch_add(1, Ordering::Relaxed);
             return Err(());
         }
-        let local = self.read_card().and_then(|map| map.to_local(raw));
-        drop(last);
         Ok(local)
+    }
+
+    /// Steps the card's clock by `by_ns` and sets its frequency: the
+    /// generation odd throughout, the map started again from a reading
+    /// after the step, and the arrivals kept forgotten (they are of the
+    /// old time), so that no stamp taken before it is converted after it.
+    fn step(&self, by_ns: i64, frequency_ppb: f64) -> std::io::Result<()> {
+        let _stepping = recover(&self.stepping);
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        let stepped = self
+            .clock
+            .step_ns(by_ns)
+            .and_then(|()| self.clock.set_frequency_ppb(frequency_ppb));
+        self.steps.fetch_add(1, Ordering::Relaxed);
+        recover(&self.map).restart();
+        recover(&self.arrivals).clear();
+        let ended = self
+            .read_card()
+            .and_then(|map| map.last())
+            .map_or_else(crate::net::local_now_ns, |reading| reading.local_ns);
+        self.step_ended_ns.store(ended, Ordering::SeqCst);
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        stepped
     }
 
     /// The card clock's generation: steps made so far.
     #[cfg(test)]
     pub(crate) fn epoch(&self) -> u64 {
-        recover(&self.last_step).map_or(0, |step| step.epoch)
+        self.generation.load(Ordering::SeqCst) / 2
     }
 
     /// Whether `address` is one of this machine's.
@@ -396,8 +464,7 @@ impl Hardware {
                 }
             }
             self.rx_in_a_row.store(0, Ordering::Relaxed);
-            self.heal_tries.store(0, Ordering::Relaxed);
-            self.failing.store(false, Ordering::Relaxed);
+            self.rx_run.clear();
             let Ok(Some(local)) = self.convert(raw, software_ns) else {
                 return ArrivalTime::Drop;
             };
@@ -437,11 +504,12 @@ impl Hardware {
     /// [`super::plan`] allows; the next, `auto` falls back to software
     /// stamps and `required` says it is failing.
     fn failed(&self, tx: bool) {
-        let tries = self.heal_tries.fetch_add(1, Ordering::Relaxed) + 1;
+        let run = if tx { &self.tx_run } else { &self.rx_run };
+        let tries = run.tries.fetch_add(1, Ordering::Relaxed) + 1;
         if tries == 1 || self.required {
             self.heal();
             if tries > 1 {
-                self.failing.store(true, Ordering::Relaxed);
+                run.failing.store(true, Ordering::Relaxed);
             }
             return;
         }
@@ -453,11 +521,15 @@ impl Hardware {
 
     /// Reads the card's setting again and sets it again if another program
     /// changed it (only as [`super::plan`] allows); whether it covers what
-    /// is timed now.
+    /// is timed now. A setting that cannot be read is left alone, counted:
+    /// it may be another program's, which is never overwritten unseen.
     fn heal(&self) -> bool {
         self.heals.fetch_add(1, Ordering::Relaxed);
-        let current = self.card.setting().ok();
-        match super::plan(self.caps, current, self.serving) {
+        let Ok(current) = self.card.setting() else {
+            self.setting_unreadable.fetch_add(1, Ordering::Relaxed);
+            return false;
+        };
+        match super::plan(self.caps, Some(current), self.serving) {
             Ok(plan) => match plan.set {
                 None => {
                     self.rx_filter.store(plan.rx_filter, Ordering::Relaxed);
@@ -485,7 +557,8 @@ impl Hardware {
         self.rearm_in_a_row.store(0, Ordering::Relaxed);
         self.rx_in_a_row.store(0, Ordering::Relaxed);
         self.tx_in_a_row.store(0, Ordering::Relaxed);
-        self.heal_tries.store(0, Ordering::Relaxed);
+        self.rx_run.clear();
+        self.tx_run.clear();
     }
 
     /// How a departure numbered `key` on `socket`, sent from local time
@@ -524,6 +597,7 @@ impl Hardware {
             return DepartureTime::Missed;
         };
         self.tx_in_a_row.store(0, Ordering::Relaxed);
+        self.tx_run.clear();
         match self.convert(raw, sent_ns) {
             Ok(Some(local)) => {
                 self.tx_stamped.fetch_add(1, Ordering::Relaxed);
@@ -602,32 +676,7 @@ impl Hardware {
             Steer::Step {
                 by_ns,
                 frequency_ppb,
-            } => {
-                // Under the lock that `before_step` reads, from before the
-                // step until the map is read again after it.
-                let mut last = recover(&self.last_step);
-                let stepped = self
-                    .clock
-                    .step_ns(by_ns)
-                    .and_then(|()| self.clock.set_frequency_ppb(frequency_ppb));
-                self.steps.fetch_add(1, Ordering::Relaxed);
-                // Stamps taken before the step are of the old time: the
-                // map starts again from a reading after it, and arrivals
-                // kept are forgotten so that no Sync measured later is
-                // taken on the old time.
-                recover(&self.map).restart();
-                recover(&self.arrivals).clear();
-                let ended_ns = self
-                    .read_card()
-                    .and_then(|map| map.last())
-                    .map_or_else(crate::net::local_now_ns, |reading| reading.local_ns);
-                *last = Some(LastStep {
-                    epoch: last.map_or(0, |step| step.epoch) + 1,
-                    ended_ns,
-                });
-                drop(last);
-                stepped
-            }
+            } => self.step(by_ns, frequency_ppb),
         };
         if applied.is_err() {
             self.steer_errors.fetch_add(1, Ordering::Relaxed);
@@ -696,7 +745,9 @@ impl Hardware {
             heals: self.heals.load(Ordering::Relaxed),
             fallen_back: self.fallen_back.load(Ordering::Relaxed),
             fallbacks: self.fallbacks.load(Ordering::Relaxed),
-            failing: self.failing.load(Ordering::Relaxed),
+            failing: self.rx_run.failing.load(Ordering::Relaxed)
+                || self.tx_run.failing.load(Ordering::Relaxed),
+            setting_unreadable: self.setting_unreadable.load(Ordering::Relaxed),
             steering: self.servo.is_some(),
             servo_locked: self.servo_locked.load(Ordering::Relaxed),
             offset_ns: (offset != i64::MIN).then_some(offset),
@@ -769,8 +820,12 @@ pub(crate) fn set_up(
     enable_socket: impl FnOnce() -> std::io::Result<()>,
 ) -> Result<Hardware, Refusal> {
     let errno = |error: std::io::Error| error.raw_os_error();
-    let current = card.setting().ok();
-    let plan = super::plan(caps, current, serving)?;
+    // A setting that cannot be read may be another program's: never
+    // written over unseen.
+    let current = card
+        .setting()
+        .map_err(|e| Refusal::SettingUnreadable(errno(e)))?;
+    let plan = super::plan(caps, Some(current), serving)?;
     let clock = open_clock(plan.phc_index).map_err(|e| Refusal::ClockUnreadable(errno(e)))?;
     enable_socket().map_err(|e| Refusal::DriverRefused(errno(e)))?;
     let rx_filter = match plan.set {
@@ -841,6 +896,8 @@ pub(crate) mod tests {
         pub rate: f64,
         pub adjust_ppb: f64,
         pub steps: Vec<i64>,
+        /// Local time that passes with each reading (0: none).
+        pub tick_ns: i64,
     }
 
     impl FakeState {
@@ -852,7 +909,8 @@ pub(crate) mod tests {
 
     impl StampClock for FakeCard {
         fn cross_stamp(&self) -> std::io::Result<CrossStamp> {
-            let state = recover(&self.state);
+            let mut state = recover(&self.state);
+            state.now_local += state.tick_ns;
             Ok(CrossStamp {
                 phc_ns: state.phc(state.now_local),
                 local_ns: state.now_local,
@@ -889,6 +947,18 @@ pub(crate) mod tests {
         pub setting: Arc<Mutex<Option<CardSetting>>>,
         pub sets: Arc<Mutex<Vec<CardSetting>>>,
         pub refuse: bool,
+    }
+
+    impl FakeControl {
+        /// A card whose stamping is off, readable.
+        pub fn off() -> FakeControl {
+            let control = FakeControl::default();
+            *recover(&control.setting) = Some(CardSetting {
+                tx_type: super::super::TX_OFF,
+                rx_filter: super::super::FILTER_NONE,
+            });
+            control
+        }
     }
 
     impl CardControl for FakeControl {
@@ -1209,7 +1279,7 @@ pub(crate) mod tests {
     fn required_never_falls_back_and_says_it_is_failing() {
         let control = FakeControl {
             refuse: true,
-            ..FakeControl::default()
+            ..FakeControl::off()
         };
         let (hardware, state) = with(
             1e12,
@@ -1324,7 +1394,7 @@ pub(crate) mod tests {
 
     #[test]
     fn nothing_changes_the_card_when_its_clock_cannot_be_opened() {
-        let control = FakeControl::default();
+        let control = FakeControl::off();
         let refused = set_up(
             caps(),
             Box::new(control.clone()),
@@ -1368,5 +1438,143 @@ pub(crate) mod tests {
             hardware.status().rx_filter,
             super::super::FILTER_PTP_V2_L4_EVENT
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stamped_syncs_do_not_hide_delay_reqs_whose_stamps_never_come() {
+        // A socket that asked for no stamps: no departure's stamp comes.
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        for required in [false, true] {
+            let (hardware, state) = with(
+                1e12,
+                0.0,
+                false,
+                super::super::FILTER_PTP_V2_L4_EVENT,
+                required,
+                FakeControl::off(),
+            );
+            let mut keys = TxKeys::default();
+            let mut t = 0;
+            for n in 0..80u16 {
+                let key = keys.sent(1, n, true);
+                let time = hardware.departure_time(&socket, &mut keys, key, t, false);
+                // Missed, until (in `auto`) fallen back to software stamps.
+                let fallen = hardware.status().fallen_back;
+                assert!(
+                    time == DepartureTime::Missed || (fallen && time == DepartureTime::Software),
+                    "{time:?}"
+                );
+                if n % 2 == 1 {
+                    // A Sync, stamped by the card, between each pair.
+                    t += 125_000_000;
+                    arrive(&hardware, &state, t, true, OTHER);
+                }
+            }
+            let status = hardware.status();
+            if required {
+                assert!(status.failing && !status.fallen_back, "{status:?}");
+            } else {
+                assert!(status.fallen_back, "{status:?}");
+                assert_eq!(status.heals, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn a_card_setting_that_cannot_be_read_is_never_written() {
+        // At the start: refused, the card left alone.
+        let control = FakeControl::default();
+        let refused = set_up(
+            caps(),
+            Box::new(control.clone()),
+            HardwareTimestamps::Auto,
+            true,
+            false,
+            |_| {
+                let state = Arc::new(Mutex::new(FakeState::default()));
+                Ok(Box::new(FakeCard { state }) as Box<dyn StampClock>)
+            },
+            || Ok(()),
+        );
+        assert!(matches!(refused.err(), Some(Refusal::SettingUnreadable(_))));
+        assert!(recover(&control.sets).is_empty());
+        // When healing: left alone, counted.
+        let (hardware, state) = with(
+            1e12,
+            0.0,
+            false,
+            super::super::FILTER_PTP_V2_L4_EVENT,
+            false,
+            control.clone(),
+        );
+        for n in 1..=(2 * HEAL_AFTER as i64) {
+            arrive(&hardware, &state, n * 125_000_000, false, OTHER);
+        }
+        let status = hardware.status();
+        assert_eq!((status.heals, status.setting_unreadable), (1, 1));
+        assert!(recover(&control.sets).is_empty());
+        assert!(status.fallen_back);
+    }
+
+    #[test]
+    fn a_servo_step_smaller_than_the_map_notices_still_restarts_it() {
+        // The card is 50 µs ahead of the master: over the servo's 20 µs,
+        // under the map's own step threshold of 100 µs.
+        let rate = 2e-6;
+        let ahead = 50_000.0;
+        assert!((ahead as i64) < PhcMap::STEP_NS);
+        let master = |local: i64| (1e12 + local as f64 * (1.0 + rate) - ahead).round() as i64;
+        let (hardware, state) = card(1e12, rate, true);
+        // Each reading a microsecond after the one before, as on a card.
+        recover(&state).tick_ns = 1_000;
+        let mut t = 0;
+        while t < 1_500_000_000 {
+            t += 125_000_000;
+            if let ArrivalTime::At(local) = arrive(&hardware, &state, t, true, OTHER) {
+                hardware.measured(SyncMeasurement {
+                    rx_local_ns: local,
+                    origin_ns: master(t),
+                    path_delay_ns: Some(0),
+                });
+            }
+        }
+        let stepped = recover(&state).steps.clone();
+        assert!(
+            stepped.len() == 1 && (stepped[0] + ahead as i64).abs() < 1_000,
+            "{stepped:?}"
+        );
+        // Measured on readings since the step alone, the rate is the
+        // card's; across the step it would be off by 50 µs a second.
+        let truth = rate + recover(&state).adjust_ppb * 1e-9;
+        let measured = recover(&hardware.map).rate();
+        assert!(
+            (measured - truth).abs() < 1e-6,
+            "{measured} against {truth}"
+        );
+    }
+
+    #[test]
+    fn a_step_made_while_a_stamp_is_converted_drops_the_stamp() {
+        let (hardware, state) = card(1e12, 0.0, true);
+        assert!(matches!(
+            arrive(&hardware, &state, 125_000_000, true, OTHER),
+            ArrivalTime::At(_)
+        ));
+        // Another thread's step lands between the generation's reads.
+        *recover(&hardware.between) = Some(Box::new(|hardware: &Hardware| {
+            hardware.step(1_000_000, 0.0).unwrap();
+        }));
+        assert_eq!(
+            arrive(&hardware, &state, 250_000_000, true, OTHER),
+            ArrivalTime::Drop
+        );
+        assert_eq!(hardware.epoch(), 1);
+        assert_eq!(hardware.status().across_step, 1);
+        // The next one, well after the step: converted.
+        assert!(matches!(
+            arrive(&hardware, &state, 375_000_000, true, OTHER),
+            ArrivalTime::At(_)
+        ));
     }
 }
