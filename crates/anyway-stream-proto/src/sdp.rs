@@ -980,6 +980,15 @@ impl StreamInfo {
             "m=audio {} {profile} {}\r\n",
             self.port, self.payload_type
         )?;
+        // The connection again at media level, where it governs (RFC 8866
+        // clause 5.7) and where ST 2110-10 clause 8 shows it next to the
+        // source filter; the session-level line above stays for receivers
+        // that read only that one. Not in a protected stream's description:
+        // its authentication tag covers the one connection that applies to
+        // the section, so a second line would go uncovered.
+        if profile != SECURE_PROFILE {
+            write!(out, "c=IN IP4 {}/{}\r\n", self.destination, self.ttl)?;
+        }
         write!(
             out,
             "a=rtpmap:{} {}/{}/{}\r\n",
@@ -1978,6 +1987,43 @@ mod tests {
         }
     }
 
+    /// The written description gives the connection in the media section
+    /// too, with the source filter there (RFC 8866 clause 5.7 allows `c=`
+    /// at either level or both; the media-level one governs), as ST
+    /// 2110-10 clause 8 shows and as a reader that looks only in the media
+    /// section (the AMWA IS-05 test tool) needs. The session-level `c=` is
+    /// kept, for receivers that read only that one. The assertions print
+    /// no description: the secure one carries key-management text.
+    #[test]
+    fn connection_and_source_filter_are_written_in_the_media_section() {
+        let stream = Sdp::parse(RAVENNA).unwrap().streams().remove(0);
+        let text = stream.to_sdp();
+        let lines: Vec<&str> = text.split("\r\n").filter(|l| !l.is_empty()).collect();
+        let m = lines.iter().position(|l| l.starts_with("m=")).unwrap();
+        let (session, media) = lines.split_at(m);
+        let connection = "c=IN IP4 239.1.2.3/15";
+        assert_eq!(session.iter().filter(|l| l.starts_with("c=")).count(), 1);
+        assert!(session.contains(&connection));
+        assert_eq!(media.iter().filter(|l| l.starts_with("c=")).count(), 1);
+        // RFC 8866 clause 5 order: m=, then i=, c=, b=, k=, then a=.
+        assert_eq!(media[1], connection);
+        assert!(media.contains(&"a=source-filter: incl IN IP4 239.1.2.3 198.51.100.9"));
+        assert!(!session.iter().any(|l| l.starts_with("a=source-filter")));
+        // Read back, the stream is the same one.
+        assert_eq!(Sdp::parse(&text).unwrap().streams().remove(0), stream);
+        // The secure form keeps one `c=`, at session level: its
+        // authentication tag covers the connection that applies to the
+        // section, and a second line would be left uncovered.
+        let mut secure = String::new();
+        stream
+            .write_sdp_secure(&mut secure, "QUJD", "QUJD")
+            .unwrap();
+        assert_eq!(secure.matches("\r\nc=").count(), 1);
+        let lines: Vec<&str> = secure.split("\r\n").collect();
+        let m = lines.iter().position(|l| l.starts_with("m=")).unwrap();
+        assert!(lines[..m].contains(&connection));
+    }
+
     #[test]
     fn packet_times_are_written_exactly() {
         let mut s = Sdp::parse(DANTE).unwrap().streams().remove(0);
@@ -2126,7 +2172,8 @@ mod tests {
                 stream.to_sdp(),
                 format!(
                     "v=0\r\no=- 7 3 IN IP4 192.0.2.1\r\ns=Mix\r\nc=IN IP4 239.69.0.1/32\r\n\
-                     t=0 0\r\nm=audio 5004 RTP/AVP 97\r\n{rtpmap}a=recvonly\r\na=ptime:1\r\n\
+                     t=0 0\r\nm=audio 5004 RTP/AVP 97\r\nc=IN IP4 239.69.0.1/32\r\n\
+                     {rtpmap}a=recvonly\r\na=ptime:1\r\n\
                      a=ts-refclk:ptp=IEEE1588-2008:00-1D-C1-FF-FE-12-34-56:0\r\n\
                      a=mediaclk:direct=0\r\n"
                 )
