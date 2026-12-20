@@ -3,7 +3,7 @@
 > **Draft, pending legal review.** Nothing here is legal advice; where this
 > page and a signed agreement or the licence differ, those govern.
 
-The code of Paradiso is free software under its licence (see
+The code of Anyway Stream is free software under its licence (see
 [LICENSE](LICENSE)). That licence covers copyright; it gives no right to the
 project's names, as section 7(e) of the AGPL allows. This page says how the
 names may be used. Its aim is simple: a name of this project on a product
@@ -15,10 +15,10 @@ can control openly.
 These names, and names confusingly like them, are used by Chase Fiore for
 three projects that fit together:
 
-- **Paradiso**: AES67 audio over IP (this project);
-- **Primo Mobile**: AES70 device control
-  (https://github.com/TheChaseFiore/primo-mobile);
-- **Cielo**: patching, built on both (https://github.com/TheChaseFiore/cielo).
+- **Anyway Stream**: AES67 audio over IP (this project);
+- **Anyway Control**: AES70 device control
+  (https://github.com/Anyway-Audio/anyway-control);
+- **Anyway Route**: patching, built on both (https://github.com/Anyway-Audio/anyway-route).
 
 None is a registered trademark at the time of writing, and none has yet
 been cleared against existing marks. There is no logo.
@@ -27,31 +27,31 @@ been cleared against existing marks. There is no logo.
 
 Without asking:
 
-- **Refer to the projects truthfully:** "built with Paradiso", "uses the
-  Primo Mobile crates", "tested against Cielo 0.1", in documentation,
+- **Refer to the projects truthfully:** "built with Anyway Stream", "uses the
+  Anyway Control crates", "tested against Anyway Route 0.1", in documentation,
   articles, talks, product descriptions and comparisons.
 - **Pass on unchanged copies** (source or packages, as published) under
-  the project's own names: an unchanged copy of Paradiso may be called
-  Paradiso.
+  the project's own names: an unchanged copy of Anyway Stream may be called
+  Anyway Stream.
 - **Name a changed version or fork** by a name of its own, and say what it
-  is: "based on Paradiso". A changed version that is published or shipped
+  is: "based on Anyway Stream". A changed version that is published or shipped
   does not use a project name as its own name, so that nobody mistakes it
   for the original.
 - **Name an add-on after what it works with,** with your own name first:
-  `acme-paradiso-bridge`, or "Acme bridge for Paradiso", as long as its
+  `acme-stream-bridge`, or "Acme bridge for Anyway Stream", as long as its
   description says it is not part of the project. A name that starts with
-  a project's name (`paradiso-…`, "Paradiso Bridge") looks like part of the
+  a project's name (`anyway-stream-…`, "Anyway Stream Bridge") looks like part of the
   project, and needs permission.
 
-## The "Paradiso compatible" label, and the other names alike
+## The "Anyway Stream compatible" label, and the other names alike
 
-"Paradiso compatible", "Primo Mobile compatible" and "Cielo compatible"
+"Anyway Stream compatible", "Anyway Control compatible" and "Anyway Route compatible"
 (and the same as a badge, label or heading) are reserved for products that
 keep the network open. A product may carry such a label only while:
 
 1. **It works with the project over the open standard** that the project
-   implements (AES67 for Paradiso; AES70 over OCP.1 for Primo Mobile;
-   AES67 and AES70 for Cielo), and has been tried with a released version.
+   implements (AES67 for Anyway Stream; AES70 over OCP.1 for Anyway Control;
+   AES67 and AES70 for Anyway Route), and has been tried with a released version.
 2. **It is controllable by any AES70 controller, without locks:** no
    approved-controller list, key, account or paid unlock stands between a
    controller and the functions the label is about. Access control that
@@ -62,7 +62,7 @@ keep the network open. A product may carry such a label only while:
 
 These conditions apply to the label. They do not limit what the licence
 lets anyone do with the code, nor a plain, true statement of fact such as
-"works with Paradiso 0.1" (see "What anyone may do"). A commercial licence
+"works with Anyway Stream 0.1" (see "What anyone may do"). A commercial licence
 ([COMMERCIAL.md](COMMERCIAL.md)) does not by itself give the right to the
 label; the same conditions apply.
 

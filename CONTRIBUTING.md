@@ -25,7 +25,7 @@ Two things go with every contribution:
    work. To sign it, add a line to [CLA-SIGNATURES](CLA-SIGNATURES) in a
    commit of your first pull request, a commit you author yourself: your
    GitHub login, the CLA version (it is at the top of CLA.md) and the date,
-   e.g. `octocat 0.1 2027-01-15`. You sign the text of that version as
+   e.g. `octocat 0.2 2027-01-15`. You sign the text of that version as
    published on the main branch, identified by the SHA-256 that
    CLA-SIGNATURES records for it, not any text a pull request proposes.
    Author your commits with an email address linked to your GitHub account
