@@ -1744,14 +1744,33 @@ impl OrdinaryClock {
 
     /// The answer to a management message, if one is due
     /// ([`crate::ptp_management`]).
+    /// Whether an answer may go to `from` by unicast: an address of one
+    /// host, never a group, the limited broadcast, 0.0.0.0 or loopback (a
+    /// forged source would otherwise turn one request into an answer to
+    /// every clock; SMPTE ER 1009:2023 5.8, 5.9). On a loopback port, as in
+    /// tests, loopback and 0.0.0.0 (linuxptp's `pmc` sends from it there)
+    /// are this host and are allowed.
+    fn may_answer_management_to(&self, from: Ipv4Addr) -> bool {
+        if from.is_multicast() || from.is_broadcast() {
+            return false;
+        }
+        let loopback_port = self.port_addresses.0.is_some_and(|a| a.is_loopback());
+        loopback_port || !(from.is_unspecified() || from.is_loopback())
+    }
+
     fn answer_management(&mut self, buf: &[u8], now_ns: i64) -> Vec<Transmit> {
         if !self.config.answers_management {
             self.management.counts.received += 1;
             self.management.counts.ignored += 1;
             return Vec::new();
         }
-        let own = self.config.identity;
         let source = self.message_source;
+        if source.is_some_and(|from| !self.may_answer_management_to(from)) {
+            self.management.counts.received += 1;
+            self.management.counts.ignored += 1;
+            return Vec::new();
+        }
+        let own = self.config.identity;
         let mut limit = std::mem::take(&mut self.management);
         let reply = crate::ptp_management::answer(buf, own, &mut limit, source, now_ns, || {
             self.data_sets()
@@ -2585,6 +2604,35 @@ mod tests {
                 (counts.answered, counts.ignored),
                 (u64::from(on), u64::from(!on))
             );
+        }
+    }
+
+    /// SMPTE ER 1009:2023 5.8, 5.9 (backlog F62): no answer goes to a
+    /// forged source that is not one host (a group, the broadcast,
+    /// 0.0.0.0 or loopback, but for a port on loopback).
+    #[test]
+    fn management_is_not_answered_to_a_source_that_is_not_one_host() {
+        use ptp::management::id;
+        let request = management_get(0, id::DEFAULT_DATA_SET);
+        for (port, from, answered) in [
+            (
+                Ipv4Addr::new(192, 0, 2, 1),
+                Ipv4Addr::new(192, 0, 2, 9),
+                true,
+            ),
+            (Ipv4Addr::new(192, 0, 2, 1), ptp::MULTICAST, false),
+            (Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::BROADCAST, false),
+            (Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::UNSPECIFIED, false),
+            (Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::LOCALHOST, false),
+            (Ipv4Addr::LOCALHOST, Ipv4Addr::UNSPECIFIED, true),
+            (Ipv4Addr::LOCALHOST, Ipv4Addr::LOCALHOST, true),
+            (Ipv4Addr::LOCALHOST, ptp::MULTICAST, false),
+        ] {
+            let mut clock = OrdinaryClock::new(config(1, true, 128), ClockModel::fixed(0, 0));
+            clock.set_port_addresses(port, None);
+            let reply = clock.handle_message_from(&request, 0, Some(from));
+            assert_eq!(reply.len(), usize::from(answered), "{port} {from}");
+            assert_eq!(clock.status().management.ignored, u64::from(!answered));
         }
     }
 

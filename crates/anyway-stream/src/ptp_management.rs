@@ -651,5 +651,12 @@ mod tests {
         for n in 0..bytes.len() {
             assert_eq!(ask(&bytes[..n]), None, "{n}");
         }
+        // A whole message whose TLV length (octets 50-51) says more, or an
+        // odd number, than it holds (IEEE 1588-2019 14.1.1; 15.5.2.1).
+        for length in [3u16, 4, 0x00ff, 0xfffe, 0xffff] {
+            let mut hostile = bytes.clone();
+            hostile[50..52].copy_from_slice(&length.to_be_bytes());
+            assert_eq!(ask(&hostile), None, "{length:#x}");
+        }
     }
 }

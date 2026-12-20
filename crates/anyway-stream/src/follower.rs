@@ -1040,7 +1040,13 @@ pub(crate) use anyway_stream_proto::ptp::Rank;
 
 impl Heard {
     /// How long after its last Announce it may still be there: never less
-    /// than a [`Follower`] that knew the same gaps would hold it.
+    /// than the fixed part of a [`Follower`]'s time-out for the same gaps.
+    /// The follower's random part (up to one more interval, IEEE 1588-2019
+    /// 9.2.6.12) is not added: a better clock still alive announces again
+    /// within an interval, well inside the four waited; the random part is
+    /// there to spread the followers' time-outs, and a follower still
+    /// holding a dead master for that part of an interval follows this
+    /// clock once it lets go.
     fn wait_ns(&self) -> i64 {
         // Only a clock that may serve has a guard, and only under AES67.
         let follower = self
