@@ -208,7 +208,8 @@ jobs:
             macos-driver
       - name: Lints
         run: cargo clippy --workspace --all-targets -- -D warnings
-      # Six tests in crates/anyway-stream/tests/sessions.rs, and the three of
+      # Six tests in crates/anyway-stream/tests/sessions.rs, the wire test of
+      # crates/anyway-stream/tests/sap_schedule.rs, and the three of
       # crates/anyway-stream-audio/tests/restart.rs, send a stream to a
       # multicast group and expect to hear it on the same interface. GitHub's
       # macOS runners do not deliver that, so they are left out here; the
@@ -231,6 +232,7 @@ jobs:
           --skip a_given_session_id_is_announced
           --skip a_sender_restarted_on_a_new_offset_is_waited_for_and_played_again
           --skip a_sender_restarted_with_no_new_description_is_held_quietly
+          --skip the_announcements_are_heard_on_the_wire
           --skip a_sender_restarted_in_another_format_ends_the_session
       # anyway-dns's driver on loopback, as the Linux job runs it: XNU's
       # IP_PKTINFO, joins and IP_MULTICAST_IF by address, on lo0 only, a
