@@ -279,6 +279,31 @@ need a look. Each is described in the CHANGELOG.
   (IEEE 1588-2019 13.3.2.13); at 2.0 it keeps the 2008 values. Receiving
   never read it.
 
+### D4. beta.5 to beta.6
+
+- **The first PTP master qualifies.** In the default AES67 mode a master
+  is followed only after two Announces (IEEE 1588-2019 9.3.2.5), the first
+  one too, and the Announce receipt time-out has a random part of up to
+  one interval: a follower locks about 1 s later than before (2.9 s on
+  loopback, was 1.9 to 2.0 s), and a 1 s master is lost 6 to 7 s after
+  its last Announce.
+- **A takeover needs two worse Announces.** A clock that may serve takes
+  over from a master that announces worse than it at the second such
+  Announce in a row, not the first: a leader lowered with
+  `set_priority1` is taken over about one announce interval later (was
+  within 5 ms).
+- **Domains 128 to 255** are refused under the AES67 profile as well as
+  ST 2059-2: `PtpService::start` and `start_with` fail with
+  `InvalidInput`.
+- **PTP management.** A clock now answers management GETs in its domain
+  (by unicast, rate-limited; SET and COMMAND get NOT_SUPPORTED).
+  `PtpConfig::answers_management = false` or `--ptp-management off`
+  turns it off.
+- **Descriptions.** The plain single-stream writers write `c=` in the
+  media section as well as the session; `Sdp::streams` reads every
+  `ts-refclk` line and picks the one a receiver can best act on.
+- **`PtpProfile` as an integer.** `St2059_2 as u8` is 2 (was 1).
+
 ## What this page does not cover
 
 - A break added after commit `b417247`: add it here when it merges.

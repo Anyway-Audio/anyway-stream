@@ -2,8 +2,8 @@
 
 Kept by the project manager session (the Linux laptop). Every session
 working on any of the three repositories reads this first and says here,
-through a pull request, what it has in flight. Last updated 2026-12-19
-(at main 3a9a596, after #109, for the 0.1.0-beta.5 release).
+through a pull request, what it has in flight. Last updated 2026-12-20
+(at main b029505, after #125, for the 0.1.0-beta.6 release).
 
 ## Who owns what
 
@@ -36,12 +36,23 @@ through a pull request, what it has in flight. Last updated 2026-12-19
 
 ## In flight
 
-What git shows at `3a9a596` (main after #109, which follows
-`v0.1.0-beta.4` at `270d641`). The one open pull request is #93, the
-Windows card stage 2 and the claim/close fix (a draft), blocked on finding
-the cause of a receive stall. The repository was recreated; its pull
+What git shows at `b029505` (main after #125, which follows
+`v0.1.0-beta.5` at `db73de1`). Open pull requests: #93, the Windows card
+stage 2 and the claim/close fix (a draft), blocked on finding the cause of
+a receive stall; #128, PTP hardware timestamps on Linux; #129, the
+`anyway-ptp-servo` servos; #137, the shared `ptp::quality` and the other
+audit fixes; and Dependabot's #130 to #136. The repository was recreated; its pull
 requests are numbered from #1 again, and the numbers #38 to #46 in older
 notes are those of the repository before.
+
+Merged between `v0.1.0-beta.5` and `v0.1.0-beta.6`: #112, proto without
+the standard library; #113, `anyway receive` of both ST 2022-7 legs; #116,
+the describe server's protocol in proto; #117, musl; #121, reserved PTP
+domains and every `ts-refclk` line; #122, PTP management GET,
+`--aes67-defaults` and the first master qualifying; #123, the PTP
+controls from SMPTE ER 1009; #124, the media-level `c=`; #125, iOS builds
+(closes #126); and, with no crate change, #115, #118, #119, #120 and
+#127.
 
 Merged between `v0.1.0-beta.4` and `v0.1.0-beta.5`: #101, SMPTE ST
 2110-30 (levels A to CX, descriptions and the ST 2059-2 follower
@@ -96,6 +107,14 @@ which was published from `main` by `publish.yml`.
 from `main` by `publish.yml` and tagged `v0.1.0-beta.5` on the commit
 published. Its changes: PTP 2.1 by default, ST 2110-30, SDP over HTTP and
 RTSP, priority1 at run time, a lasting clock identity, SIGTERM and SIGHUP.
+`0.1.0-beta.6` (2026-12-20) moves the same five crates to 0.1.0-beta.6
+(`anyway-stream-proto` with additions only) and `anyway-dns` to
+0.1.0-beta.3 (iOS interface flags, no API change); the Mac card crates
+stay as they are. It is published from `main` by `publish.yml` and tagged
+`v0.1.0-beta.6` (and `anyway-dns-v0.1.0-beta.3`) on the commit published.
+Its changes: PTP management GET, `--aes67-defaults`, the first master
+qualifying, the ER 1009 controls, both ST 2022-7 legs received, the
+media-level `c=`, proto without `std`, musl and iOS builds.
 
 ## The sound cards' own track
 
