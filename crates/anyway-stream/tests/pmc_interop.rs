@@ -222,6 +222,8 @@ fn pmc_reads_an_st_2059_2_follower() {
     assert_eq!(field(description, "profileId"), Some("68:97:e8:00:01:00"));
     let default = response(&text, me, "MANAGEMENT", "DEFAULT_DATA_SET").expect("DEFAULT_DATA_SET");
     assert_eq!(field(default, "slaveOnly"), Some("1"));
+    // A slave-only clock's class (IEEE 1588-2008 Table 5; 2019 Table 4).
+    assert_eq!(field(default, "clockClass"), Some("255"));
     assert_eq!(field(default, "domainNumber"), Some("127"));
     let port = response(&text, me, "MANAGEMENT", "PORT_DATA_SET").expect("PORT_DATA_SET");
     assert_eq!(field(port, "portState"), Some("LISTENING"));

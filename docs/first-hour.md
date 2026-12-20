@@ -48,7 +48,7 @@ script prints. More, and what the binaries leave out: [install.md](install.md).
    (`cargo install` skips pre-releases otherwise) (the current one is at
    the top of the [README](../README.md)):
 
-       cargo install anyway-cli@0.1.0-beta.5
+       cargo install anyway-cli@0.1.0-beta.6
 
    The first install takes minutes: it downloads the crates and the
    crates.io index. The program is `~/.cargo/bin/anyway`.
@@ -171,7 +171,9 @@ loopback only, against Anyway Stream only, and never on hardware: see
 PTP is the network's clock; AES67 needs everyone on the same one. Normally
 a device on the network is the clock and Anyway Stream only follows it. With
 `--no-serve`, Anyway Stream only ever follows: it never offers time, which makes
-it a slave-only ordinary clock in IEEE 1588's terms (2019, 9.2.2.1).
+it a slave-only ordinary clock in IEEE 1588's terms (2019, 9.2.2.1). It
+sends no Announce, and PTP management reads its clockClass as 255, the
+slave-only class.
 
 Without `--no-serve`, Anyway Stream serves time on a wired link whenever its
 clock is the best on the network, as PTP's best master clock algorithm
