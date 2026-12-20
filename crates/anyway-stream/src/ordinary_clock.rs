@@ -32,8 +32,9 @@ use anyway_stream_proto::ptp::{self, Announce, ClockIdentity, Header, Message, P
 use crate::clock::ClockModel;
 use crate::follower::{Follower, LockState, PtpProfile, ServeGuard, Status, ANNOUNCE_INTERVAL_NS};
 
-/// The AES67 media profile's default announce interval, 2 s (log 1;
-/// AES67-2018 Annex A, TO VERIFY). A real master may announce this slowly.
+/// The AES67 media profile's default announce interval, 2 s: AES67-2023
+/// A.2.2 gives a default portDS.logAnnounceInterval of 1. A real master may
+/// announce this slowly.
 const PROFILE_ANNOUNCE_INTERVAL_NS: i64 = 2_000_000_000;
 /// How long to listen for a better clock before becoming master: three
 /// announce intervals, of this clock's or the profile default's, whichever
@@ -378,10 +379,11 @@ impl DelayReqLimit {
 }
 
 /// Announce flag: the time is on the PTP timescale (TAI). Second octet of
-/// flagField, bit 3 (1588-2008 Table 20; TO VERIFY).
+/// flagField, bit 3 (1588-2008 Table 20; the same in 1588-2019 Table 37).
 const FLAG_PTP_TIMESCALE: u16 = 0x0008;
 /// Announce flag: the UTC offset announced is known to be right. Second
-/// octet of flagField, bit 2 (1588-2008 Table 20; TO VERIFY).
+/// octet of flagField, bit 2 (1588-2008 Table 20; the same in 1588-2019
+/// Table 37).
 const FLAG_UTC_OFFSET_VALID: u16 = 0x0004;
 /// Announce flags as this clock has always sent them; the tests compare
 /// against it.

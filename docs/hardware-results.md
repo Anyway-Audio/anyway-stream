@@ -18,7 +18,18 @@ given a better priority. On Linux its stream was received for eight
 hours on 2026-12-14 with no packet lost or late and the clock locked
 throughout (a build of main at ea01724, Fedora 45, the laptop busy with
 builds and test runs the whole time; the adapter sent silence, so the
-audio itself was not checked). Not yet: an hour of the adapter playing
+audio itself was not checked). On macOS its stream was received for
+eight hours twice: on 2026-12-17, 28,800,448 packets with none lost,
+late or reordered and no sender restart; and on 2026-12-20, with the
+0.1.0-beta.5 code, 28,799,719 packets with none lost or late, PTP locked
+on all 28,800 status lines and the highest PTP jitter 57 µs (silence
+again, so again the audio was not checked). On 2026-12-16 three
+computers running Anyway Stream (a Linux laptop and two Raspberry Pi 5)
+handed the clock between them in a PTP domain of their own on a shared
+switch: one served and the other two followed it; when it stopped,
+another took over carrying the time on, and the third followed the new
+master with one slew of about 10 µs and locked again. The same run with
+the three at a mix of PTP 2.0 and 2.1 passed too. Not yet: an hour of the adapter playing
 our stream, any other device, a
 RAVENNA device, a stream sent from macOS played by the adapter. A stream
 sent over Wi-Fi reaches a Dante receiver in pieces. The record is in
