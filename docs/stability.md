@@ -93,8 +93,8 @@ What is declared, from the manifests and CI:
 
 | Crate | `rust-version` | Where |
 |---|---|---|
-| Every crate of the workspace except `anyway-dns` | 1.88 | `[workspace.package]` in `Cargo.toml` |
-| `anyway-dns` | 1.85 | its own `Cargo.toml`, so that crates held to 1.85 can use it |
+| Every crate of the workspace except `anyway-dns` | 1.95 | `[workspace.package]` in `Cargo.toml` |
+| `anyway-dns` | 1.95 | its own `Cargo.toml` |
 | `anyway-card-layout`, `anyway-card` | none declared | `macos-driver/` is a workspace of its own |
 
 The rules:
@@ -106,16 +106,18 @@ The rules:
 4. A raise moves `rust-version` and the toolchain in the CI jobs below in
    the same pull request.
 
-Checked: the CI jobs "MSRV, Linux (1.88; anyway-dns 1.85)" and "MSRV,
-macOS (1.88, with the Mac card)" build the workspace on 1.88 and
-`anyway-dns` on 1.85, both required checks. The Linux job's step "The
+Checked: the CI jobs "MSRV, Linux (1.88; anyway-dns 1.85)" (a required
+check, whose name is kept until the owner renames it with the ruleset) and
+"MSRV, macOS (1.95, with the Mac card)" build the workspace and
+`anyway-dns` on 1.95, with Cargo.lock first re-resolved to the newest
+versions that support 1.95. The Linux job's step "The
 Rust-version policy" (`scripts/check-msrv.sh`) fails if a manifest's
 `rust-version` and the toolchain in either MSRV job of `ci.yml` differ
 (rule 4), or if the
 version's compiler was built less than 183 days ago (rule 1, with the
 compiler's commit date as the date). Nothing checks rules 2 and 3.
-Today: 1.88's compiler was built 2025-06-23 and 1.85.1's 2025-03-15
-(`rustc -V -v`), both far outside six months.
+Today: 1.95's compiler was built 2026-04-14 (`rustc -V -v`), outside
+six months.
 
 ## Deprecation
 
