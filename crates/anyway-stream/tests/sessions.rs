@@ -912,8 +912,10 @@ fn a_stream_sent_to_a_unicast_address_arrives_bit_for_bit() {
     )
     .expect("a stream to a unicast address opens");
     let description = sender.description().to_string();
-    assert!(
-        description.contains("\r\nc=IN IP4 127.0.0.1\r\n"),
+    // Both `c=` lines, session and media level, lose the time to live.
+    assert_eq!(
+        description.matches("\r\nc=IN IP4 127.0.0.1\r\n").count(),
+        2,
         "{description}"
     );
     let parsed = anyway_stream::proto::sdp::Sdp::parse(&description).unwrap();
