@@ -1,37 +1,59 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Chase Fiore
 
-//! A proportional-integral servo that behaves as linuxptp's `pi` servo
-//! with its defaults: the control for A-B-A comparisons, so that a
-//! difference between Anyway's stack and linuxptp's comes from the filter
-//! and not from the plumbing.
+//! A proportional-integral clock servo with linuxptp's documented `pi`
+//! gains, kept as the control for A-B-A comparisons with the Kalman servo.
 //!
-//! Written from the documented behaviour (ptp4l(8), options `pi_*`,
-//! `step_threshold`, `first_step_threshold`, `max_frequency`) and the Rust
-//! PTP study (section 5.3); no linuxptp code was used. The behaviour:
+//! # Provenance
 //!
-//! * Gains from the sync interval `I` (seconds):
-//!   `kp = min(kp_scale * I^kp_exponent, kp_norm_max / I)` and
-//!   `ki = min(ki_scale * I^ki_exponent, ki_norm_max / I)`, with
-//!   `kp_scale, ki_scale` = 0.7, 0.3 for hardware stamps and 0.1, 0.001 for
-//!   software, exponents -0.3 and 0.4, norm maxima 0.7 and 0.3.
-//! * First sample: kept, nothing done (unlocked).
-//! * Second sample: the frequency error is estimated from the two offsets
-//!   and their local times; then a step if the offset exceeds
-//!   `first_step_threshold` (or `step_threshold`), else locked.
-//! * Later: output = `kp * offset + integral + ki * offset`, clamped to
-//!   the maximum frequency; the integral takes `ki * offset` only when the
-//!   output was not clamped (no wind-up). An offset beyond
-//!   `step_threshold` (when set) starts over from the first sample.
+//! Written clean-room on 2026-12-20 from the ptp4l(8) documentation (the
+//! `pi_proportional_*`, `pi_integral_*`, `first_step_threshold`,
+//! `step_threshold` and `max_frequency` options and their defaults), from
+//! textbook PI control with conditional-integration anti-windup, and from
+//! the behaviour seen in real ptp4l logs (the state printed on each line,
+//! `s0` then `s1` or `s2`). No linuxptp source was read or used.
 //!
-//! Like linuxptp it works in "how fast the local clock runs" (positive
-//! when fast) and the adjustment it gives is the opposite; see the crate's
-//! sign conventions.
+//! # How it works
+//!
+//! The servo is in one of two phases (collecting, then tracking):
+//!
+//! 1. **Collecting.** It keeps the frequency already set and reports
+//!    [`ServoState::Unlocked`] while it gathers [`PiConfig::fit_samples`]
+//!    samples (2 by default, which gives ptp4l's observed one `s0` line).
+//! 2. On the last of those it **estimates**: a least-squares line through
+//!    the collected offsets against local time gives how fast the clock
+//!    runs against the leader, so the frequency that would hold it still
+//!    is the one set less that slope. That estimate seeds the integrator.
+//!    If the offset is then beyond `first_step_threshold` the decision is
+//!    [`ServoState::Jump`] (step the offset out, set the estimate);
+//!    otherwise the loop closes at once ([`ServoState::Locked`]).
+//! 3. **Tracking.** Each sample, with error `e` = the offset (ns):
+//!    `output = integrator - kp * e`, and the integrator takes `-ki * e`
+//!    unless the output is at the frequency limit and the update would push
+//!    it further in (conditional integration). An offset beyond
+//!    `step_threshold` (when set) steps the clock and keeps the integrator.
+//!
+//! # Gains
+//!
+//! As ptp4l(8) documents them, from the sync interval `T` in seconds:
+//! `kp = min(kp_scale * T^kp_exponent, kp_norm_max / T)` and
+//! `ki = min(ki_scale * T^ki_exponent, ki_norm_max / T)`, the scales
+//! defaulting by stamp source (0.7 and 0.3 for hardware, 0.1 and 0.001 for
+//! software). Both caps bound a product with `T`, so both gains are read
+//! here as rates per second: over one interval the proportional term takes
+//! out `kp * T` of the offset and each integrator step adds `ki * T` of it
+//! per interval, both dimensionless and at most 0.7 and 0.3. With the
+//! offset obeying `e[n+1] = e[n] - T * output[n]`, the loop's poles are the
+//! roots of `z^2 - (2 - kp*T - ki*T) z + (1 - kp*T)`; at the caps they lie
+//! at |z| = 0.55, well inside the unit circle.
 
 use crate::math::{abs, powf};
 use crate::{Decision, Estimate, Sample, Servo, ServoKind, ServoState, StampSource, StepPolicy};
 
-/// The PI servo's settings, named as ptp4l's options.
+/// The most samples the first frequency fit can take.
+pub const MAX_FIT_SAMPLES: usize = 16;
+
+/// The PI servo's settings: ptp4l's option names, with its defaults.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PiConfig {
     /// `pi_proportional_scale`; 0 means the default for the stamp source
@@ -50,6 +72,12 @@ pub struct PiConfig {
     pub ki_norm_max: f64,
     /// Steps and the frequency limit.
     pub steps: StepPolicy,
+    /// How many samples the first frequency estimate is fitted over (2 to
+    /// [`MAX_FIT_SAMPLES`]); the servo reports `Unlocked` and leaves the
+    /// frequency alone until it has them. 2, the default, matches the one
+    /// `s0` line ptp4l prints before its first `s1` or `s2`; more samples
+    /// give a better first estimate on noisy stamps, at one interval each.
+    pub fit_samples: usize,
 }
 
 impl Default for PiConfig {
@@ -62,173 +90,280 @@ impl Default for PiConfig {
             ki_exponent: 0.4,
             ki_norm_max: 0.3,
             steps: StepPolicy::default(),
+            fit_samples: 2,
         }
     }
 }
 
-/// linuxptp's PI servo, re-implemented. See the module documentation.
+/// Where the servo is in its life.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    /// Gathering samples for the first frequency estimate; the frequency is
+    /// left as it was.
+    Collecting,
+    /// The loop is closed.
+    Tracking,
+}
+
+/// The collected samples for the first estimate: seconds since the first
+/// one (local time), and the offset in ns. No allocation.
+#[derive(Clone, Copy, Debug)]
+struct Fit {
+    origin_ns: i64,
+    points: [(f64, f64); MAX_FIT_SAMPLES],
+    len: usize,
+}
+
+impl Fit {
+    fn new() -> Self {
+        Fit {
+            origin_ns: 0,
+            points: [(0.0, 0.0); MAX_FIT_SAMPLES],
+            len: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    /// Adds a sample; a time that does not move forward starts again from it.
+    fn push(&mut self, local_ns: i64, offset_ns: f64) {
+        if self.len == 0 {
+            self.origin_ns = local_ns;
+        }
+        let t = (local_ns - self.origin_ns) as f64 * 1e-9;
+        if self.len > 0 && t <= self.points[self.len - 1].0 {
+            self.len = 0;
+            self.origin_ns = local_ns;
+            self.points[0] = (0.0, offset_ns);
+            self.len = 1;
+            return;
+        }
+        if self.len < MAX_FIT_SAMPLES {
+            self.points[self.len] = (t, offset_ns);
+            self.len += 1;
+        }
+    }
+
+    /// The least-squares slope of offset against time, ns per second
+    /// (= ppb): how much faster than the leader the clock runs.
+    fn slope_ppb(&self) -> Option<f64> {
+        let pts = &self.points[..self.len];
+        if pts.len() < 2 {
+            return None;
+        }
+        let n = pts.len() as f64;
+        let (st, sx) = pts.iter().fold((0.0, 0.0), |(a, b), p| (a + p.0, b + p.1));
+        let (mt, mx) = (st / n, sx / n);
+        let (mut num, mut den) = (0.0, 0.0);
+        for p in pts {
+            num += (p.0 - mt) * (p.1 - mx);
+            den += (p.0 - mt) * (p.0 - mt);
+        }
+        if den > 0.0 {
+            Some(num / den)
+        } else {
+            None
+        }
+    }
+}
+
+/// A PI servo with linuxptp's documented gains, written from that
+/// documentation alone. See the module documentation.
 #[derive(Clone, Debug)]
 pub struct PiServo {
     cfg: PiConfig,
-    hardware: bool,
+    kp_scale: f64,
+    ki_scale: f64,
     interval_s: f64,
     kp: f64,
     ki: f64,
-    /// The integral term, ppb, "local runs fast" sign.
-    drift: f64,
-    /// The last output, "local runs fast" sign.
-    last: f64,
-    offsets: [f64; 2],
-    locals: [i64; 2],
-    count: u8,
-    first_update: bool,
-    last_offset: Option<f64>,
+    phase: Phase,
+    fit: Fit,
+    /// The frequency that would hold the clock at the leader's rate, ppb:
+    /// the integral term.
+    integrator_ppb: f64,
+    /// The frequency set now, ppb.
+    output_ppb: f64,
+    /// The offset after the last decision was applied, ns.
+    last_offset_ns: Option<f64>,
 }
 
 impl PiServo {
-    /// A servo for stamps from `source`, with the frequency now set on the
-    /// clock (`current_freq_ppb`, positive = running faster), as linuxptp
-    /// reads it from the clock at start.
+    /// A PI servo for stamps from `source`, starting with the frequency
+    /// adjustment `current_freq_ppb` already set on the clock. The sync
+    /// interval is 1 s until [`Servo::set_interval`] says otherwise.
     pub fn new(cfg: PiConfig, source: StampSource, current_freq_ppb: f64) -> Self {
-        let mut s = PiServo {
+        let hw = source.is_hardware();
+        let pick = |v: f64, hw_default: f64, sw_default: f64| {
+            if v > 0.0 {
+                v
+            } else if hw {
+                hw_default
+            } else {
+                sw_default
+            }
+        };
+        let cfg = PiConfig {
+            fit_samples: cfg.fit_samples.clamp(2, MAX_FIT_SAMPLES),
+            ..cfg
+        };
+        let mut servo = PiServo {
+            kp_scale: pick(cfg.kp_scale, 0.7, 0.1),
+            ki_scale: pick(cfg.ki_scale, 0.3, 0.001),
             cfg,
-            hardware: source.is_hardware(),
             interval_s: 1.0,
             kp: 0.0,
             ki: 0.0,
-            drift: -current_freq_ppb,
-            last: -current_freq_ppb,
-            offsets: [0.0; 2],
-            locals: [0; 2],
-            count: 0,
-            first_update: true,
-            last_offset: None,
+            phase: Phase::Collecting,
+            fit: Fit::new(),
+            integrator_ppb: current_freq_ppb,
+            output_ppb: current_freq_ppb,
+            last_offset_ns: None,
         };
-        s.set_interval(1.0);
-        s
+        servo.update_gains();
+        servo
     }
 
-    /// The proportional and integral gains in use.
+    /// The proportional and integral gains now in use, per second.
     pub fn gains(&self) -> (f64, f64) {
         (self.kp, self.ki)
     }
 
-    fn clamp(&self, v: f64) -> f64 {
+    fn update_gains(&mut self) {
+        let t = self.interval_s;
+        let c = &self.cfg;
+        self.kp = (self.kp_scale * powf(t, c.kp_exponent)).min(c.kp_norm_max / t);
+        self.ki = (self.ki_scale * powf(t, c.ki_exponent)).min(c.ki_norm_max / t);
+    }
+
+    /// The frequency limit, ppb (none when 0 or less).
+    fn limit(&self) -> f64 {
         let m = self.cfg.steps.max_freq_ppb;
+        if m > 0.0 {
+            m
+        } else {
+            f64::INFINITY
+        }
+    }
+
+    fn within_limit(&self, v: f64) -> f64 {
+        let m = self.limit();
         v.clamp(-m, m)
+    }
+
+    fn decide(
+        &mut self,
+        state: ServoState,
+        freq_ppb: f64,
+        step_ns: f64,
+        offset_ns: f64,
+    ) -> Decision {
+        self.output_ppb = freq_ppb;
+        self.last_offset_ns = Some(offset_ns + step_ns);
+        Decision {
+            state,
+            freq_ppb,
+            step_ns,
+        }
+    }
+
+    /// The last collected sample: fit, seed the integrator, step or close
+    /// the loop.
+    fn estimate_and_start(&mut self, offset_ns: f64) -> Decision {
+        let Some(slope) = self.fit.slope_ppb() else {
+            // Not enough spread in time to fit: keep collecting.
+            return self.decide(ServoState::Unlocked, self.output_ppb, 0.0, offset_ns);
+        };
+        self.integrator_ppb = self.within_limit(self.output_ppb - slope);
+        self.fit.clear();
+        self.phase = Phase::Tracking;
+        let first = self.cfg.steps.first_step_threshold_ns;
+        if first > 0.0 && abs(offset_ns) > first {
+            let f = self.integrator_ppb;
+            self.decide(ServoState::Jump, f, -offset_ns, offset_ns)
+        } else {
+            let f = self.within_limit(self.integrator_ppb - self.kp * offset_ns);
+            self.decide(ServoState::Locked, f, 0.0, offset_ns)
+        }
+    }
+
+    /// One closed-loop update.
+    fn track(&mut self, offset_ns: f64) -> Decision {
+        let threshold = self.cfg.steps.step_threshold_ns;
+        if threshold > 0.0 && abs(offset_ns) > threshold {
+            let f = self.within_limit(self.integrator_ppb);
+            return self.decide(ServoState::Jump, f, -offset_ns, offset_ns);
+        }
+        let push = -self.ki * offset_ns;
+        let candidate = self.integrator_ppb + push;
+        let wanted = candidate - self.kp * offset_ns;
+        let m = self.limit();
+        // Conditional integration: at the limit, integrate only towards it
+        // being lifted.
+        let winding_up = (wanted > m && push > 0.0) || (wanted < -m && push < 0.0);
+        if !winding_up {
+            self.integrator_ppb = self.within_limit(candidate);
+        }
+        let f = self.within_limit(self.integrator_ppb - self.kp * offset_ns);
+        self.decide(ServoState::Locked, f, 0.0, offset_ns)
     }
 }
 
 impl Servo for PiServo {
     fn sample(&mut self, s: &Sample) -> Decision {
-        let offset = s.offset_ns;
-        let steps = self.cfg.steps;
-        let mut out = self.last;
-        let mut step_ns = 0.0;
-        let state;
-        match self.count {
-            0 => {
-                self.offsets[0] = offset;
-                self.locals[0] = s.local_ns;
-                self.count = 1;
-                state = ServoState::Unlocked;
-            }
-            1 => {
-                self.offsets[1] = offset;
-                self.locals[1] = s.local_ns;
-                let dt = self.locals[1].saturating_sub(self.locals[0]);
-                if dt <= 0 {
-                    // A sample from the past: start again.
-                    self.count = 0;
-                    state = ServoState::Unlocked;
-                } else {
-                    // The two offsets were measured with the frequency
-                    // unchanged; their slope is the clock's frequency error
-                    // with it, scaled for the adjustment already in place.
-                    self.drift +=
-                        (1e9 - self.drift) * (self.offsets[1] - self.offsets[0]) / dt as f64;
-                    self.drift = self.clamp(self.drift);
-                    let big_first = self.first_update
-                        && steps.first_step_threshold_ns > 0.0
-                        && abs(offset) > steps.first_step_threshold_ns;
-                    let big =
-                        steps.step_threshold_ns > 0.0 && abs(offset) > steps.step_threshold_ns;
-                    if big_first || big {
-                        state = ServoState::Jump;
-                        step_ns = -offset;
-                    } else {
-                        state = ServoState::Locked;
-                    }
-                    self.first_update = false;
-                    out = self.drift;
-                    self.count = 2;
-                }
-            }
-            _ => {
-                if steps.step_threshold_ns > 0.0 && abs(offset) > steps.step_threshold_ns {
-                    self.count = 0;
-                    state = ServoState::Unlocked;
-                } else {
-                    let ki_term = self.ki * offset;
-                    let v = self.kp * offset + self.drift + ki_term;
-                    let m = steps.max_freq_ppb;
-                    if v < -m {
-                        out = -m;
-                    } else if v > m {
-                        out = m;
-                    } else {
-                        out = v;
-                        self.drift += ki_term;
-                    }
-                    state = ServoState::Locked;
-                }
-            }
+        if !s.offset_ns.is_finite() {
+            // Not a measurement: change nothing.
+            let state = match self.phase {
+                Phase::Collecting => ServoState::Unlocked,
+                Phase::Tracking => ServoState::Locked,
+            };
+            return Decision {
+                state,
+                freq_ppb: self.output_ppb,
+                step_ns: 0.0,
+            };
         }
-        self.last = out;
-        self.last_offset = Some(if state == ServoState::Jump {
-            0.0
-        } else {
-            offset
-        });
-        Decision {
-            state,
-            freq_ppb: -out,
-            step_ns,
+        match self.phase {
+            Phase::Collecting => {
+                self.fit.push(s.local_ns, s.offset_ns);
+                if self.fit.len >= self.cfg.fit_samples {
+                    self.estimate_and_start(s.offset_ns)
+                } else {
+                    let f = self.output_ppb;
+                    self.decide(ServoState::Unlocked, f, 0.0, s.offset_ns)
+                }
+            }
+            Phase::Tracking => self.track(s.offset_ns),
         }
     }
 
     fn set_interval(&mut self, interval_s: f64) {
-        if interval_s.is_nan() || interval_s <= 0.0 {
-            return;
+        if interval_s.is_finite() && interval_s > 0.0 {
+            self.interval_s = interval_s;
+            self.update_gains();
         }
-        self.interval_s = interval_s;
-        let (kp_scale, ki_scale) = match (self.cfg.kp_scale, self.cfg.ki_scale) {
-            (kp, ki) if kp > 0.0 && ki > 0.0 => (kp, ki),
-            _ if self.hardware => (0.7, 0.3),
-            _ => (0.1, 0.001),
-        };
-        self.kp = (kp_scale * powf(interval_s, self.cfg.kp_exponent))
-            .min(self.cfg.kp_norm_max / interval_s);
-        self.ki = (ki_scale * powf(interval_s, self.cfg.ki_exponent))
-            .min(self.cfg.ki_norm_max / interval_s);
     }
 
     fn reset(&mut self) {
-        self.count = 0;
-        self.drift = self.last;
-        self.last_offset = None;
+        self.phase = Phase::Collecting;
+        self.fit.clear();
+        self.integrator_ppb = self.output_ppb;
+        self.last_offset_ns = None;
     }
 
     fn freq_ppb(&self) -> f64 {
-        -self.last
+        self.output_ppb
     }
 
     fn estimate(&self) -> Option<Estimate> {
-        // A PI servo has no model of its error: the last offset and the
-        // integral term (its frequency estimate) are all it holds.
-        self.last_offset.map(|o| Estimate {
-            offset_ns: o,
-            freq_error_ppb: self.drift - self.last,
+        if self.phase != Phase::Tracking {
+            return None;
+        }
+        Some(Estimate {
+            offset_ns: self.last_offset_ns?,
+            freq_error_ppb: self.output_ppb - self.integrator_ppb,
             offset_std_ns: None,
             freq_std_ppb: None,
         })
@@ -247,7 +382,7 @@ impl Servo for PiServo {
 mod tests {
     use super::*;
 
-    fn sample(local_ns: i64, offset_ns: f64) -> Sample {
+    fn at(local_ns: i64, offset_ns: f64) -> Sample {
         Sample {
             local_ns,
             offset_ns,
@@ -256,53 +391,151 @@ mod tests {
         }
     }
 
-    #[test]
-    fn gains_follow_ptp4l_defaults() {
-        let mut pi = PiServo::new(PiConfig::default(), StampSource::Hardware, 0.0);
-        let (kp, ki) = pi.gains();
-        assert!((kp - 0.7).abs() < 1e-12 && (ki - 0.3).abs() < 1e-12);
-        // Hardware stamps at 8 per second: 0.7 * 0.125^-0.3 and
-        // 0.3 * 0.125^0.4 (computed, not yet seen from ptp4l).
-        pi.set_interval(0.125);
-        let (kp, ki) = pi.gains();
-        assert!((kp - 1.3062).abs() < 1e-3, "{kp}");
-        assert!((ki - 0.1306).abs() < 1e-3, "{ki}");
-        // Software, 1 s: ptp4l 4.4 printed "PI servo: sync interval 1.000
-        // kp 0.100 ki 0.001000" on a software-stamped port.
-        let sw = PiServo::new(PiConfig::default(), StampSource::Software, 0.0);
-        let (kp, ki) = sw.gains();
-        assert!((kp - 0.1).abs() < 1e-12 && (ki - 0.001).abs() < 1e-12);
-    }
-
-    #[test]
-    fn two_samples_estimate_frequency_then_step_if_far() {
-        let mut pi = PiServo::new(PiConfig::default(), StampSource::Hardware, 0.0);
-        // Local runs 10 ppm fast and is 1 ms ahead.
-        let d = pi.sample(&sample(0, 1_000_000.0));
-        assert_eq!(d.state, ServoState::Unlocked);
-        let d = pi.sample(&sample(1_000_000_000, 1_010_000.0));
-        assert_eq!(d.state, ServoState::Jump);
-        assert!((d.step_ns + 1_010_000.0).abs() < 1e-6);
-        assert!((d.freq_ppb + 10_000.0).abs() < 1e-6, "{}", d.freq_ppb);
-        let d = pi.sample(&sample(2_000_000_000, 0.0));
-        assert_eq!(d.state, ServoState::Locked);
-    }
-
-    #[test]
-    fn the_integral_stops_when_the_output_is_clamped() {
-        let cfg = PiConfig {
-            steps: StepPolicy {
-                max_freq_ppb: 1000.0,
-                ..StepPolicy::default()
+    fn hw(steps: StepPolicy) -> PiServo {
+        PiServo::new(
+            PiConfig {
+                steps,
+                ..PiConfig::default()
             },
-            ..PiConfig::default()
+            StampSource::Hardware,
+            0.0,
+        )
+    }
+
+    #[test]
+    fn the_gains_follow_the_documented_formula() {
+        let mut s = hw(StepPolicy::default());
+        let (kp, ki) = s.gains();
+        assert!((kp - 0.7).abs() < 1e-12 && (ki - 0.3).abs() < 1e-12);
+        s.set_interval(0.125);
+        let (kp, ki) = s.gains();
+        assert!((kp - 0.7 * 0.125f64.powf(-0.3)).abs() < 1e-9, "{kp}");
+        assert!((ki - 0.3 * 0.125f64.powf(0.4)).abs() < 1e-9, "{ki}");
+        // Long intervals hit the norm caps.
+        s.set_interval(16.0);
+        let (kp, ki) = s.gains();
+        assert!((kp - 0.7 / 16.0).abs() < 1e-12, "{kp}");
+        assert!((ki - (0.3 * 16f64.powf(0.4)).min(0.3 / 16.0)).abs() < 1e-12);
+        let sw = PiServo::new(PiConfig::default(), StampSource::Software, 0.0);
+        assert_eq!(sw.gains(), (0.1, 0.001));
+    }
+
+    #[test]
+    fn two_samples_estimate_the_frequency_then_step_when_far() {
+        let mut s = hw(StepPolicy::default());
+        // 100 µs off and 1000 ppb fast.
+        let d0 = s.sample(&at(0, 100_000.0));
+        assert_eq!(d0.state, ServoState::Unlocked);
+        assert_eq!(d0.freq_ppb, 0.0);
+        assert!(s.estimate().is_none());
+        let d1 = s.sample(&at(1_000_000_000, 101_000.0));
+        assert_eq!(d1.state, ServoState::Jump);
+        assert_eq!(d1.step_ns, -101_000.0);
+        assert!((d1.freq_ppb + 1000.0).abs() < 1e-6, "{d1:?}");
+        let e = s.estimate().unwrap();
+        assert_eq!(e.offset_ns, 0.0);
+        // Then it tracks.
+        let d2 = s.sample(&at(2_000_000_000, 0.0));
+        assert_eq!(d2.state, ServoState::Locked);
+    }
+
+    #[test]
+    fn a_small_first_offset_closes_the_loop_without_a_step() {
+        let mut s = hw(StepPolicy::default());
+        s.sample(&at(0, 500.0));
+        let d = s.sample(&at(1_000_000_000, 600.0));
+        assert_eq!(d.state, ServoState::Locked);
+        assert_eq!(d.step_ns, 0.0);
+        // The estimate (-100) less kp * 600.
+        assert!((d.freq_ppb - (-100.0 - 0.7 * 600.0)).abs() < 1e-6, "{d:?}");
+    }
+
+    #[test]
+    fn a_longer_fit_waits_and_averages() {
+        let mut s = PiServo::new(
+            PiConfig {
+                fit_samples: 4,
+                ..PiConfig::default()
+            },
+            StampSource::Hardware,
+            0.0,
+        );
+        // 50 ppb fast with ±10 ns of alternating noise.
+        let noisy = [0.0, 60.0, 90.0, 160.0];
+        for (k, x) in noisy.iter().enumerate() {
+            let d = s.sample(&at(k as i64 * 1_000_000_000, *x));
+            if k < 3 {
+                assert_eq!(d.state, ServoState::Unlocked);
+            } else {
+                assert_eq!(d.state, ServoState::Locked);
+            }
+        }
+        // Least squares through 0, 60, 90, 160 at 0..3 s: slope 51.
+        let est = s.estimate().unwrap();
+        assert!((s.freq_ppb() - (-51.0 - 0.7 * 160.0)).abs() < 1e-6);
+        assert!((est.freq_error_ppb + 0.7 * 160.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn the_loop_removes_a_frequency_error_and_its_offset() {
+        // A clock 20 ppm fast, 8 Syncs a second, decisions applied.
+        let mut s = hw(StepPolicy::default());
+        s.set_interval(0.125);
+        let natural = 20_000.0;
+        let mut offset = 3_000.0;
+        let mut t = 0i64;
+        for _ in 0..800 {
+            let d = s.sample(&at(t, offset));
+            if d.state == ServoState::Jump {
+                offset += d.step_ns;
+            }
+            offset += (natural + d.freq_ppb) * 0.125;
+            t += 125_000_000;
+        }
+        assert!(offset.abs() < 1e-3, "{offset}");
+        assert!((s.freq_ppb() + natural).abs() < 1e-3, "{}", s.freq_ppb());
+    }
+
+    #[test]
+    fn the_integral_stops_when_the_output_is_at_the_limit() {
+        let steps = StepPolicy {
+            first_step_threshold_ns: 0.0,
+            step_threshold_ns: 0.0,
+            max_freq_ppb: 1_000.0,
         };
-        let mut pi = PiServo::new(cfg, StampSource::Hardware, 0.0);
-        pi.sample(&sample(0, 0.0));
-        pi.sample(&sample(1_000_000_000, 0.0));
-        let d = pi.sample(&sample(2_000_000_000, 1e9));
-        assert_eq!(d.freq_ppb, -1000.0);
-        let d = pi.sample(&sample(3_000_000_000, 0.0));
-        assert_eq!(d.freq_ppb, 0.0, "no wind-up");
+        let mut s = hw(steps);
+        s.sample(&at(0, 0.0));
+        s.sample(&at(1_000_000_000, 0.0));
+        // A huge offset: the output sits at the limit, the integrator does
+        // not run away.
+        for k in 2..50 {
+            let d = s.sample(&at(k * 1_000_000_000, 1e7));
+            assert_eq!(d.freq_ppb, -1_000.0);
+        }
+        assert!(s.integrator_ppb.abs() <= 1_000.0);
+        // With the offset gone, the output leaves the limit at once.
+        let d = s.sample(&at(50_000_000_000, 0.0));
+        assert!(d.freq_ppb.abs() < 1_000.0, "{d:?}");
+    }
+
+    #[test]
+    fn a_later_step_keeps_the_frequency_and_reset_collects_again() {
+        let steps = StepPolicy {
+            step_threshold_ns: 1_000.0,
+            ..StepPolicy::default()
+        };
+        let mut s = hw(steps);
+        s.sample(&at(0, 0.0));
+        s.sample(&at(1_000_000_000, 200.0));
+        let i = s.integrator_ppb;
+        let d = s.sample(&at(2_000_000_000, 5_000.0));
+        assert_eq!(d.state, ServoState::Jump);
+        assert_eq!(d.step_ns, -5_000.0);
+        assert_eq!(d.freq_ppb, i);
+        s.reset();
+        assert!(s.estimate().is_none());
+        let d = s.sample(&at(3_000_000_000, 10.0));
+        assert_eq!(d.state, ServoState::Unlocked);
+        assert_eq!(d.freq_ppb, i);
     }
 }
