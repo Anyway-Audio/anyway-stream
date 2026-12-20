@@ -5,7 +5,8 @@
 //!
 //! Covers the messages an end-to-end ordinary clock exchanges: Announce,
 //! Sync, Follow_Up, Delay_Req and Delay_Resp. Other message types parse to
-//! [`Message::Other`]. Times are nanoseconds on the PTP timescale (TAI) held
+//! [`Message::Other`]; PTP management messages (IEEE 1588-2019 clause 15)
+//! are read and written by [`management`]. Times are nanoseconds on the PTP timescale (TAI) held
 //! in an `i64`, which is good until the year 2262.
 
 use alloc::vec::Vec;
@@ -34,6 +35,10 @@ pub const FOLLOW_UP: u8 = 0x8;
 pub const DELAY_RESP: u8 = 0x9;
 /// `messageType` of an Announce message.
 pub const ANNOUNCE: u8 = 0xb;
+/// `messageType` of a PTP management message (see [`management`]).
+pub const MANAGEMENT: u8 = 0xd;
+
+pub mod management;
 
 /// Why a PTP message could not be read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,7 +125,14 @@ pub struct PortIdentity {
 }
 
 impl PortIdentity {
-    fn read(b: &[u8]) -> Self {
+    /// Every bit set: "all ports" as a management message's target
+    /// (IEEE 1588-2019 15.4.1.3, Table 55).
+    pub const ALL: PortIdentity = PortIdentity {
+        clock: ClockIdentity([0xff; 8]),
+        port: 0xffff,
+    };
+
+    pub(crate) fn read(b: &[u8]) -> Self {
         let mut clock = [0u8; 8];
         clock.copy_from_slice(&b[..8]);
         PortIdentity {
@@ -129,7 +141,7 @@ impl PortIdentity {
         }
     }
 
-    fn write(&self, out: &mut [u8]) {
+    pub(crate) fn write(&self, out: &mut [u8]) {
         out[..8].copy_from_slice(&self.clock.0);
         out[8..10].copy_from_slice(&self.port.to_be_bytes());
     }
@@ -274,13 +286,9 @@ pub enum Message {
     Other,
 }
 
-/// Parses one PTPv2 message. Fails when it is shorter than its header or
-/// its stated length needs, is not version 2, or carries a timestamp out
-/// of range ([`PtpError::TimestampOutOfRange`]) that a receiver uses: a
-/// one-step Sync's, a Follow_Up's or a Delay_Resp's. An unused one out of
-/// range (an Announce's or Delay_Req's origin, a two-step Sync's) reads
-/// as 0.
-pub fn parse(buf: &[u8]) -> Result<(Header, Message), PtpError> {
+/// Reads the common header (IEEE 1588-2019 13.3), with the message's
+/// length as its `messageLength` states it, checked against `buf`.
+pub(crate) fn parse_header(buf: &[u8]) -> Result<(Header, usize), PtpError> {
     if buf.len() < HEADER_LEN {
         return Err(PtpError::Truncated);
     }
@@ -303,6 +311,17 @@ pub fn parse(buf: &[u8]) -> Result<(Header, Message), PtpError> {
         sequence_id: u16::from_be_bytes([buf[30], buf[31]]),
         log_interval: buf[33] as i8,
     };
+    Ok((header, length))
+}
+
+/// Parses one PTPv2 message. Fails when it is shorter than its header or
+/// its stated length needs, is not version 2, or carries a timestamp out
+/// of range ([`PtpError::TimestampOutOfRange`]) that a receiver uses: a
+/// one-step Sync's, a Follow_Up's or a Delay_Resp's. An unused one out of
+/// range (an Announce's or Delay_Req's origin, a two-step Sync's) reads
+/// as 0.
+pub fn parse(buf: &[u8]) -> Result<(Header, Message), PtpError> {
+    let (header, length) = parse_header(buf)?;
     let body = &buf[HEADER_LEN..length];
     let need = |n: usize| {
         if body.len() < n {

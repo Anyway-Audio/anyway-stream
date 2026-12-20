@@ -1628,11 +1628,10 @@ impl PtpService {
         // Two processes on one card that start in the same instant still
         // number their Announces apart.
         config.sequence_seed = RandomState::new().build_hasher().finish();
-        let clock = Arc::new(Shared::new_on(
-            OrdinaryClock::new(config, plan.own_time),
-            config.domain,
-            monitor,
-        ));
+        let mut ordinary = OrdinaryClock::new(config, plan.own_time);
+        // For CLOCK_DESCRIPTION (management): the port's addresses.
+        ordinary.set_port_addresses(interface, net::hardware_address(interface));
+        let clock = Arc::new(Shared::new_on(ordinary, config.domain, monitor));
         clock
             .interface_index
             .store(arrivals.index.unwrap_or(0), Ordering::Relaxed);

@@ -126,14 +126,14 @@ const DELAY_REQ_SOURCES: usize = 64;
 
 /// A token bucket: up to `burst` at once, `rate` a second after.
 #[derive(Debug, Clone, Copy)]
-struct Bucket {
+pub(crate) struct Bucket {
     /// Tokens, in billionths of one (one token is 1e9).
     tokens: i128,
     at_ns: i64,
 }
 
 impl Bucket {
-    fn full(burst: i64, at_ns: i64) -> Self {
+    pub(crate) fn full(burst: i64, at_ns: i64) -> Self {
         Bucket {
             tokens: i128::from(burst) * 1_000_000_000,
             at_ns,
@@ -142,20 +142,20 @@ impl Bucket {
 
     /// Refills to `now_ns`; whether one token was there to take (not
     /// taken).
-    fn ready(&mut self, rate: i64, burst: i64, now_ns: i64) -> bool {
+    pub(crate) fn ready(&mut self, rate: i64, burst: i64, now_ns: i64) -> bool {
         let gap = i128::from(now_ns.saturating_sub(self.at_ns).max(0));
         self.tokens = (self.tokens + gap * i128::from(rate)).min(i128::from(burst) * 1_000_000_000);
         self.at_ns = self.at_ns.max(now_ns);
         self.tokens >= 1_000_000_000
     }
 
-    fn take(&mut self) {
+    pub(crate) fn take(&mut self) {
         self.tokens -= 1_000_000_000;
     }
 
     /// Whether it would be full at `now_ns`: forgetting it then loses
     /// nothing, as it would be made again full.
-    fn full_at(&self, rate: i64, burst: i64, now_ns: i64) -> bool {
+    pub(crate) fn full_at(&self, rate: i64, burst: i64, now_ns: i64) -> bool {
         let gap = i128::from(now_ns.saturating_sub(self.at_ns).max(0));
         self.tokens + gap * i128::from(rate) >= i128::from(burst) * 1_000_000_000
     }
@@ -1362,6 +1362,11 @@ pub struct OrdinaryClock {
     message_source: Option<Ipv4Addr>,
     /// The rate Delay_Reqs are answered at while serving.
     delay_reqs: DelayReqLimit,
+    /// The rate management requests are answered at.
+    management: crate::ptp_management::ManagementLimit,
+    /// The port's address and hardware address, when the host gives them
+    /// ([`OrdinaryClock::set_port_addresses`]), for CLOCK_DESCRIPTION.
+    port_addresses: (Option<Ipv4Addr>, Option<[u8; 6]>),
     follower: Follower,
     role: Role,
     /// This clock's own time, used when master.
@@ -1524,6 +1529,8 @@ impl OrdinaryClock {
             reported_variance: Default::default(),
             departures: Default::default(),
             delay_reqs: DelayReqLimit::default(),
+            management: Default::default(),
+            port_addresses: (None, None),
             message_source: None,
             seen_master: None,
             events: VecDeque::new(),
@@ -1680,6 +1687,139 @@ impl OrdinaryClock {
         }
     }
 
+    /// The port's IPv4 address and hardware address, as CLOCK_DESCRIPTION
+    /// gives them (IEEE 1588-2019 15.5.3.1.2.4 and 15.5.3.1.2.5).
+    pub(crate) fn set_port_addresses(&mut self, address: Ipv4Addr, hardware: Option<[u8; 6]>) {
+        self.port_addresses = (Some(address), hardware);
+    }
+
+    /// Requests and answers to PTP management messages not answered for
+    /// their rate ([`crate::ptp_management::ManagementLimit`]).
+    pub fn management_refused(&self) -> u64 {
+        self.management.refused
+    }
+
+    /// The answer to a management message, if one is due
+    /// ([`crate::ptp_management`]).
+    fn answer_management(&mut self, buf: &[u8], now_ns: i64) -> Vec<Transmit> {
+        let own = self.config.identity;
+        let source = self.message_source;
+        let mut limit = std::mem::take(&mut self.management);
+        let reply = crate::ptp_management::answer(buf, own, &mut limit, source, now_ns, || {
+            self.data_sets()
+        });
+        self.management = limit;
+        reply
+            .map(|bytes| Transmit {
+                port: Port::General,
+                bytes: with_minor_version(bytes, self.config.ptp_minor_version),
+                report: None,
+            })
+            .into_iter()
+            .collect()
+    }
+
+    /// This clock's data sets as management gives them (IEEE 1588-2019
+    /// clause 8; 15.5.3).
+    fn data_sets(&self) -> crate::ptp_management::DataSets {
+        use crate::ptp_management::{DataSets, Description};
+        use ptp::management::{
+            port_state, time_interval, CurrentDs, DefaultDs, ParentDs, PortDs, TimePropertiesDs,
+            AES67_PROFILE, DELAY_MECHANISM_E2E, ST2059_2_PROFILE,
+        };
+        let quality = self.quality();
+        let own = self.own_announce();
+        let followed = match self.role {
+            Role::Follower => self.follower.master_announce(),
+            _ => None,
+        };
+        let status = self.follower.status();
+        let (parent, gm, flags) = match followed {
+            Some((port, announce, flags)) => (port, announce, flags),
+            None => (self.config.identity, own, self.config.announce_flags()),
+        };
+        let current = match followed {
+            Some((_, announce, _)) => CurrentDs {
+                steps_removed: announce.steps_removed.saturating_add(1),
+                offset_from_master: time_interval(self.follower.last_offset_ns().unwrap_or(0)),
+                mean_path_delay: time_interval(status.path_delay_ns.unwrap_or(0)),
+            },
+            None => CurrentDs {
+                steps_removed: 0,
+                offset_from_master: 0,
+                mean_path_delay: 0,
+            },
+        };
+        let state = match self.role {
+            Role::Master => port_state::MASTER,
+            Role::Follower if self.follower.locked() => port_state::SLAVE,
+            Role::Follower => port_state::UNCALIBRATED,
+            Role::Listening => port_state::LISTENING,
+        };
+        DataSets {
+            default: DefaultDs {
+                // Every Sync sent is two-step.
+                two_step: true,
+                slave_only: !self.config.master_capable,
+                number_ports: 1,
+                priority1: self.config.priority1,
+                clock_class: quality.clock_class,
+                clock_accuracy: quality.clock_accuracy,
+                variance: quality.offset_scaled_log_variance,
+                priority2: self.config.priority2,
+                identity: self.config.identity.clock,
+                domain: self.config.domain,
+            },
+            current,
+            parent: ParentDs {
+                parent,
+                parent_stats: false,
+                observed_variance: 0xffff,
+                observed_rate: 0x7fff_ffff,
+                grandmaster_priority1: gm.priority1,
+                grandmaster_class: gm.clock_class,
+                grandmaster_accuracy: gm.clock_accuracy,
+                grandmaster_variance: gm.variance,
+                grandmaster_priority2: gm.priority2,
+                grandmaster: gm.grandmaster,
+            },
+            time_properties: TimePropertiesDs {
+                utc_offset: gm.utc_offset,
+                flags: (flags & 0x3f) as u8,
+                time_source: gm.time_source,
+            },
+            port: PortDs {
+                identity: self.config.identity,
+                state,
+                log_min_delay_req_interval: DELAY_LOG_INTERVAL,
+                mean_link_delay: 0,
+                log_announce_interval: self.announce_log_interval(),
+                announce_receipt_timeout: self.config.profile.announce_receipt_timeout(),
+                log_sync_interval: SYNC_LOG_INTERVAL,
+                delay_mechanism: DELAY_MECHANISM_E2E,
+                log_min_pdelay_req_interval: 0,
+                version: 2,
+            },
+            description: Description {
+                physical_address: self.port_addresses.1.map_or(Vec::new(), |mac| mac.to_vec()),
+                protocol_address: self.port_addresses.0,
+                product_description: format!(
+                    "Anyway Audio;Anyway Stream;{}",
+                    self.config.identity.clock
+                ),
+                profile: match self.config.profile {
+                    PtpProfile::St2059_2 => ST2059_2_PROFILE,
+                    _ => AES67_PROFILE,
+                },
+            },
+        }
+    }
+
+    /// logAnnounceInterval this clock states and sends at.
+    fn announce_log_interval(&self) -> i8 {
+        ANNOUNCE_LOG_INTERVAL
+    }
+
     /// [`ptp::write`], with this clock's minorVersionPTP
     /// ([`ClockConfig::ptp_minor_version`]).
     fn write(&self, header: &Header, message: &Message) -> Option<Vec<u8>> {
@@ -1721,6 +1861,9 @@ impl OrdinaryClock {
         }
         if header.source == self.config.identity {
             return Vec::new();
+        }
+        if header.message_type == ptp::MANAGEMENT {
+            return self.answer_management(buf, rx_local_ns);
         }
         let mut out = Vec::new();
         match message {
@@ -2373,6 +2516,137 @@ mod tests {
         let mut aes67 = OrdinaryClock::new(config(1, true, 1), ClockModel::fixed(0, 0));
         assert!(aes67.poll(0).is_empty());
         assert!(!aes67.poll(LISTEN_NS).is_empty());
+    }
+
+    /// A GET from a management node (`pmc`'s port identity here).
+    fn management_get(domain: u8, asked: u16) -> Vec<u8> {
+        use ptp::management::{action, write, Management, Tlv, LOG_INTERVAL_NONE};
+        write(&Management {
+            header: Header {
+                message_type: ptp::MANAGEMENT,
+                domain,
+                flags: 0,
+                correction: 0,
+                source: identity(0x99),
+                sequence_id: 42,
+                log_interval: LOG_INTERVAL_NONE,
+            },
+            target: PortIdentity::ALL,
+            starting_boundary_hops: 1,
+            boundary_hops: 1,
+            action: action::GET,
+            tlv: Tlv::Management {
+                id: asked,
+                data: &[],
+            },
+        })
+        .unwrap()
+    }
+
+    fn management_data(reply: &[Transmit], asked: u16) -> Vec<u8> {
+        use ptp::management::{parse, Tlv};
+        assert_eq!(reply.len(), 1);
+        assert_eq!(reply[0].port, Port::General);
+        match parse(&reply[0].bytes).unwrap().tlv {
+            Tlv::Management { id, data } if id == asked => data.to_vec(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// IEEE 1588-2019 15.5.3 (data sets read through management, 8.2 for
+    /// their contents), 15.4.1.1 (the clock's domain only), 13.3.2.5 and
+    /// 13.3.2.13 (sent at this clock's minor version: 2.1 and controlField
+    /// 0); AES67-2023 A.2.1 and ST 2059-2:2021 6.1 (the profile identifier
+    /// in CLOCK_DESCRIPTION).
+    #[test]
+    fn management_reads_the_data_sets_of_a_follower_and_of_a_master() {
+        use ptp::management::{
+            id, parse_clock_description, port_state, CurrentDs, DefaultDs, ParentDs, PortDs,
+            TimePropertiesDs, AES67_PROFILE, ST2059_2_PROFILE,
+        };
+        let mut network =
+            Network::new(vec![clock(1, true, 100, 1_000), clock(2, true, 200, 5_000)]);
+        network.run(20.0);
+        let now = network.now;
+        let (master, follower) = network.clocks.split_at_mut(1);
+        let (master, follower) = (&mut master[0], &mut follower[0]);
+        assert_eq!(follower.status().role, Role::Follower);
+        assert!(follower.status().locked());
+
+        // Another domain's request is not answered.
+        assert!(follower
+            .handle_message(&management_get(5, id::DEFAULT_DATA_SET), now)
+            .is_empty());
+
+        let ask = |clock: &mut OrdinaryClock, asked| {
+            let reply = clock.handle_message(&management_get(0, asked), now);
+            // Sent as PTP 2.1: minor version 1, controlField 0.
+            assert_eq!(reply[0].bytes[1], 0x12);
+            assert_eq!(reply[0].bytes[32], 0);
+            management_data(&reply, asked)
+        };
+        let default = DefaultDs::parse(&ask(follower, id::DEFAULT_DATA_SET)).unwrap();
+        assert_eq!(default.priority1, 200);
+        assert_eq!(default.clock_class, 248);
+        assert_eq!(default.identity, identity(2).clock);
+        assert!(default.two_step && !default.slave_only);
+        assert_eq!(default.number_ports, 1);
+
+        let parent = ParentDs::parse(&ask(follower, id::PARENT_DATA_SET)).unwrap();
+        assert_eq!(parent.parent, identity(1));
+        assert_eq!(parent.grandmaster, identity(1).clock);
+        assert_eq!(parent.grandmaster_priority1, 100);
+        assert_eq!(
+            (parent.observed_variance, parent.observed_rate),
+            (0xffff, 0x7fff_ffff)
+        );
+
+        let current = CurrentDs::parse(&ask(follower, id::CURRENT_DATA_SET)).unwrap();
+        assert_eq!(current.steps_removed, 1);
+        // The simulated path is 80 µs.
+        assert_eq!(current.mean_path_delay >> 16, PATH_NS);
+
+        let time = TimePropertiesDs::parse(&ask(follower, id::TIME_PROPERTIES_DATA_SET)).unwrap();
+        assert_eq!(time.utc_offset, 37);
+        assert_eq!(time.flags, 0x0c, "PTP timescale and UTC offset valid");
+        assert_eq!(time.time_source, 0xa0);
+
+        let port = PortDs::parse(&ask(follower, id::PORT_DATA_SET)).unwrap();
+        assert_eq!(port.state, port_state::SLAVE);
+        assert_eq!(port.identity, identity(2));
+        assert_eq!(port.log_sync_interval, -3);
+        assert_eq!(port.log_announce_interval, 0);
+        assert_eq!(port.announce_receipt_timeout, 4);
+        assert_eq!(port.version, 2);
+
+        let description = ask(follower, id::CLOCK_DESCRIPTION);
+        assert_eq!(
+            parse_clock_description(&description).unwrap().profile,
+            AES67_PROFILE
+        );
+
+        // The master: its own data sets.
+        let port = PortDs::parse(&ask(master, id::PORT_DATA_SET)).unwrap();
+        assert_eq!(port.state, port_state::MASTER);
+        let parent = ParentDs::parse(&ask(master, id::PARENT_DATA_SET)).unwrap();
+        assert_eq!(parent.parent, identity(1));
+        let current = CurrentDs::parse(&ask(master, id::CURRENT_DATA_SET)).unwrap();
+        assert_eq!(current.steps_removed, 0);
+
+        // A follower under ST 2059-2 names that profile.
+        let mut asked = config(3, false, 255);
+        asked.profile = PtpProfile::St2059_2;
+        let mut st = OrdinaryClock::new(asked, ClockModel::fixed(0, 0));
+        let description = ask(&mut st, id::CLOCK_DESCRIPTION);
+        assert_eq!(
+            parse_clock_description(&description).unwrap().profile,
+            ST2059_2_PROFILE
+        );
+        let default = DefaultDs::parse(&ask(&mut st, id::DEFAULT_DATA_SET)).unwrap();
+        assert!(default.slave_only);
+        let port = PortDs::parse(&ask(&mut st, id::PORT_DATA_SET)).unwrap();
+        assert_eq!(port.state, port_state::LISTENING);
+        assert_eq!(port.announce_receipt_timeout, 3);
     }
 
     /// What a master sends first: its Announce, header and body.

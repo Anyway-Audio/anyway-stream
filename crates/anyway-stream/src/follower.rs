@@ -2922,6 +2922,14 @@ impl Follower {
         Some(GrandmasterQuality::of(&master.announce, master.flags))
     }
 
+    /// The master followed: its port, its last Announce and that
+    /// Announce's flagField, for the management data sets
+    /// ([`crate::ptp_management`]); `None` when no master is followed.
+    pub(crate) fn master_announce(&self) -> Option<(PortIdentity, Announce, u16)> {
+        let master = self.master.as_ref()?;
+        Some((master.port, master.announce, master.flags))
+    }
+
     /// How many times the master followed was found contested: messages
     /// under its one port identity that no single master sends (one
     /// sequenceId with two contents, two numberings advancing at once, or
