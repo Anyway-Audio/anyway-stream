@@ -1890,9 +1890,6 @@ impl OrdinaryClock {
                     self.guard
                         .heard(header.source, &announce, header.log_interval, rx_local_ns);
                 }
-                // While serving, a better clock must qualify before this
-                // one yields to it.
-                self.follower.set_qualify_first(self.role == Role::Master);
                 // Back from a sleep, a clock follows whoever serves, worse
                 // or not, to take the role back without a step.
                 if !(self.config.master_capable && worse) || self.rejoining {

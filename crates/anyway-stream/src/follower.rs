@@ -1155,7 +1155,7 @@ struct Master {
     /// The announce interval its time-out is reckoned by.
     interval: HeldInterval,
     /// The random part of the receipt time-out drawn at its last
-    /// Announce (see [`Follower::receipt_extra_ns`]); 0 under AES67.
+    /// Announce (see [`Follower::receipt_extra_ns`]), under every profile.
     receipt_extra_ns: i64,
     gaps: Gaps,
     /// Its Syncs: when the last was measured (or, before the first, when
@@ -1429,9 +1429,6 @@ pub struct Follower {
     /// for its Follow_Up. Meanwhile the master followed stays the parent,
     /// its lock kept.
     candidate: Option<(Master, Option<PendingSync>)>,
-    /// Whether a master must qualify even when none is followed; see
-    /// [`Follower::set_qualify_first`].
-    qualify_first: bool,
     /// A master whose Syncs did not come, until [`Follower::take_no_sync`]
     /// reads it.
     no_sync: Option<NoSync>,
@@ -1542,7 +1539,6 @@ impl Follower {
             foreign: Vec::new(),
             lost: None,
             candidate: None,
-            qualify_first: false,
             no_sync: None,
             barred: Vec::new(),
             pending_syncs: VecDeque::with_capacity(PENDING_SYNCS),
@@ -1691,16 +1687,6 @@ impl Follower {
             }
             _ => {}
         }
-    }
-
-    /// Whether a clock must qualify (see [`FOREIGN_MASTER_THRESHOLD`])
-    /// before it is followed even when no master is followed yet. A clock
-    /// that is itself serving sets this, so that one stray Announce does
-    /// not unseat it. Without it the first master heard is followed on its
-    /// first Announce, as before; switching from one master to a better one
-    /// always needs the better one to qualify.
-    pub(crate) fn set_qualify_first(&mut self, qualify: bool) {
-        self.qualify_first = qualify;
     }
 
     /// The grandmaster of the master last dropped at its receipt time-out,
@@ -1923,16 +1909,14 @@ impl Follower {
             if !is_better {
                 return;
             }
-            // A clock must qualify before it displaces the master followed
-            // (or, for a clock that is serving, before it is followed at
-            // all): so that a better identity heard once, as from a sender
-            // that changes its identity at each Announce, unseats nobody.
-            // Known departure from 9.3.2.5 under the AES67 profile: with no
-            // master yet, the first Announce heard is followed, for lock
-            // time. Under ST 2059-2 the first master qualifies too.
-            let must_qualify =
-                self.master.is_some() || self.qualify_first || self.profile.follow_only();
-            if must_qualify && !qualified {
+            // A clock must qualify before it is followed, the first master
+            // too (IEEE 1588-2019 9.3.2.5: only qualified Announces enter
+            // the comparison), under every profile: so that a better
+            // identity heard once, as from a sender that changes its
+            // identity at each Announce, unseats nobody. Up to
+            // 0.1.0-beta.5 the AES67 mode followed the first Announce heard
+            // when no master was followed, for lock time.
+            if !qualified {
                 return;
             }
             // What the record measured carries over; with only this one
@@ -2769,15 +2753,13 @@ impl Follower {
     }
 
     /// The random part of the Announce receipt time-out, drawn afresh each
-    /// time the time-out restarts (IEEE 1588-2019 9.2.6.12: uniform from 0
-    /// to one announce interval). Under ST 2059-2 only: the AES67 follower
-    /// keeps its fixed four intervals and 6 s floor, whose figures the
-    /// bench and its tests rely on, and already waits longer than the
-    /// standard's three to four intervals.
+    /// time the time-out restarts (IEEE 1588-2019 9.2.6.12 as amended by
+    /// 1588a-2023: uniform from 0 to one announce interval), under every
+    /// profile. Under AES67 it is added to the four intervals and over the
+    /// 6 s floor (deliberate departures, kept), so a 1 s master is dropped
+    /// 6 to 7 s after its last Announce; up to 0.1.0-beta.5 the AES67
+    /// mode had no random part.
     fn receipt_extra_ns(&mut self, stated_log: i8, gaps: &Gaps) -> i64 {
-        if self.profile != PtpProfile::St2059_2 {
-            return 0;
-        }
         let interval = announce_interval_ns(self.profile, stated_log, gaps.largest());
         self.receipt_rng = self.receipt_rng.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut x = self.receipt_rng;
@@ -3974,8 +3956,8 @@ pub(crate) mod tests {
     fn a_follower_switches_to_a_better_master_once_it_qualifies() {
         // 0.1.0-alpha.4 switched on the first Announce of a better clock;
         // now it must qualify (two Announces in its window) first, so that
-        // a better identity heard once unseats nobody. A clock that is
-        // serving (`set_qualify_first`) waits for it to qualify too.
+        // a better identity heard once unseats nobody. With no master yet
+        // the first must qualify too (9.3.2.5).
         let a = announce_bytes(0);
         let network = Network::new(port(2));
         let mut header = network.header(ptp::ANNOUNCE, 0);
@@ -3983,7 +3965,6 @@ pub(crate) mod tests {
         let b = ptp::write(&header, &Message::Announce(announce(1, port(2)))).unwrap();
         for serving in [false, true] {
             let mut follower = Follower::new(0, port(9));
-            follower.set_qualify_first(serving);
             if !serving {
                 follower.handle_message(&numbered(&a, 1), 0);
                 follower.handle_message(&numbered(&a, 2), 1_000_000_000);
