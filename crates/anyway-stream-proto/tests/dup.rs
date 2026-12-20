@@ -346,11 +346,12 @@ fn a_description_without_a_group_is_untouched() {
     assert!(sdp.groups().is_empty());
     assert!(sdp.duplicates().is_empty());
     assert_eq!(sdp.streams().len(), 1);
-    // The existing writer's bytes for a stream do not change.
+    // The single-stream writer's bytes: no group, no mid (the media-level
+    // `c=` repeats the session-level one).
     assert_eq!(
         sdp.streams()[0].to_sdp(),
         "v=0\r\no=- 1 1 IN IP4 192.0.2.1\r\ns=x\r\nc=IN IP4 239.69.0.1/32\r\nt=0 0\r\n\
-         m=audio 5004 RTP/AVP 97\r\na=rtpmap:97 L24/48000/2\r\na=recvonly\r\na=ptime:1\r\n"
+         m=audio 5004 RTP/AVP 97\r\nc=IN IP4 239.69.0.1/32\r\na=rtpmap:97 L24/48000/2\r\na=recvonly\r\na=ptime:1\r\n"
     );
 }
 

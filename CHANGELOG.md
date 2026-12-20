@@ -120,6 +120,21 @@ Measured on loopback (three runs):
 Under `--aes67-defaults`, the follower locks in 4.89 s, and a 2 s master
 is lost 5.43 to 5.45 s after the kill.
 
+### Changed: a sent stream's description gives `c=` in the media section too
+
+`anyway-stream-proto`: `StreamInfo::to_sdp` and the other plain
+single-stream writers (`write_sdp`, `write_sdp_with`,
+`write_sdp_traceable`) now write the `c=` line again right after `m=`,
+next to the `a=source-filter` line that was already there, and keep the
+session-level `c=`. RFC 8866 5.7 allows both; the media-level one
+governs, and it is the form ST 2110-10 8 shows. A reader that looks for
+`c=` only in the media section (the AMWA IS-05 test tool does) now finds
+it. `write_sdp_secure` is unchanged: a protected stream's
+authentication tag covers the one connection that applies to the
+section, so its description keeps a single `c=`, at session level.
+Descriptions of a stream sent twice (`Duplicates`) already wrote `c=`
+per section. What `Sdp::streams` reads back is unchanged. No API change.
+
 ### Changed: every `ts-refclk` line of a description is read
 
 `anyway-stream-proto`: `Sdp::streams` used to take a stream's first

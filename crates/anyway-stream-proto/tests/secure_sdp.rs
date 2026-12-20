@@ -180,8 +180,19 @@ fn the_secure_writer_reads_back_as_the_same_protected_stream() {
     assert_eq!(sdp.key_mgmt(&back[0]), vec![("mikey", MIKEY)]);
     assert_eq!(sdp.attribute_of(&back[0], SDP_AUTH_ATTRIBUTE), Some("QUJD"));
 
-    // Everything but the profile and the two lines is what write_sdp gives.
-    let plain = s.to_sdp();
+    // Everything but the profile and the two lines is what write_sdp gives,
+    // less write_sdp's media-level `c=`: a protected description keeps its
+    // one `c=` at session level, where the tag covers it.
+    let written = s.to_sdp();
+    let lines: Vec<&str> = written.lines().collect();
+    let m = lines.iter().position(|l| l.starts_with("m=")).unwrap();
+    assert!(lines[m + 1].starts_with("c="));
+    let plain: String = lines
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| i != m + 1)
+        .map(|(_, l)| format!("{l}\r\n"))
+        .collect();
     assert!(plain.contains("RTP/AVP 97") && !plain.contains("SAVP"));
     let stripped: String = text
         .replace("RTP/SAVP", "RTP/AVP")
