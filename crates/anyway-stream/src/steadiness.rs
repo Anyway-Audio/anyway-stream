@@ -274,7 +274,7 @@ impl Reported {
 /// The offsetScaledLogVariance for a variance of `variance_s2` (s²), with
 /// no hysteresis: for display and tests. 0xFFFF ([`NOT_COMPUTED`]) for a
 /// variance of 0 or less, not a number, or too large to be represented;
-/// up to 0.1.0-beta.5 a variance of 0 or less gave 0x0000, the best
+/// up to 0.1.0-beta.6 a variance of 0 or less gave 0x0000, the best
 /// figure, and a too large one 0xFFFE. The encoding is
 /// [`quality::offset_scaled_log_variance`], shared with every Anyway
 /// clock.

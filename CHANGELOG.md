@@ -51,6 +51,50 @@ From the one-base audit of 2026-12-20 (drifts D5, D6, D7 and D12).
   alternate master are not used, as in the engine. When clocks announce
   but none qualifies in the listen, the `ptp` check warns and says so.
 
+## Anyway Stream 0.1.0-beta.6 and the crates released with it (2026-12-20)
+
+### Versions of this release
+
+| Crate | Previous | This release |
+|---|---|---|
+| `anyway-stream` | 0.1.0-beta.5 | 0.1.0-beta.6 |
+| `anyway-stream-audio` | 0.1.0-beta.5 | 0.1.0-beta.6 (builds for iOS; it follows `anyway-stream`) |
+| `anyway-stream-proto` | 0.1.0-beta.5 | 0.1.0-beta.6 (additions only: `describe`, `ptp::management`; now `no_std` with `alloc`) |
+| `anyway-card-bridge` | 0.1.0-beta.5 | 0.1.0-beta.6 (the musl fix) |
+| `anyway-cli` | 0.1.0-beta.5 | 0.1.0-beta.6 |
+| `anyway-dns` | 0.1.0-beta.2 | 0.1.0-beta.3 (no API change: interface flags read with `getifaddrs` on iOS as on macOS) |
+| `anyway-card-layout` | 0.1.0-alpha.5 | unchanged |
+| `anyway-card` | 0.1.0-alpha.6 | unchanged |
+
+Pull requests since 0.1.0-beta.5: #112 (proto without the standard
+library), #113 (`anyway receive` of both ST 2022-7 legs), #116 (the
+describe server's protocol moved into proto), #117 (musl), #121 (reserved
+PTP domains, every `ts-refclk` line, docs), #122 (PTP management GET,
+`--aes67-defaults`, the first master qualifies), #123 (PTP controls from
+the SMPTE ER 1009 review), #124 (media-level `c=`), #125 (iOS builds).
+Repository only, no crate change: #115, #118, #119, #120, #127.
+
+Not tried on hardware for this release: a Dante device reading the
+media-level `c=` of a description, and the PTP changes of #122 and #123
+against a hardware grandmaster (they were measured on loopback, below).
+
+### The semver report, read
+
+`cargo semver-checks` 0.52.0 against crates.io (`scripts/semver-report.sh`):
+no break in `anyway-dns`, `anyway-stream-proto` or `anyway-stream-audio`.
+In `anyway-stream` it reports two things:
+
+- **Breaking**, for code that casts it to an integer only:
+  `PtpProfile::St2059_2 as u8` is now 2 (was 1), since `Aes67Defaults`
+  comes before it. `PtpProfile` is `#[non_exhaustive]` but has no `repr`,
+  so its discriminants were never promised; a match on it is unchanged.
+- `describe_server::protocol` and its items (`parse_head`, `answer`,
+  `refusal`, `HostRule`, `Lookup`, `MAX_HEAD` and the rest) reported as
+  removed: not a break. The module is now `pub use
+  anyway_stream_proto::describe as protocol`, the same items at the same
+  paths (#116), and the tool does not follow a re-export from another
+  crate.
+
 ### Added: iOS builds (anyway-stream, anyway-stream-audio, anyway-dns)
 
 The library crates now build for `aarch64-apple-ios` and
@@ -127,12 +171,17 @@ its domain, as AES67 A.2.3 and ST 2059-2 6.3 ask:
   CURRENT_DATA_SET, PARENT_DATA_SET, TIME_PROPERTIES_DATA_SET and
   PORT_DATA_SET gets a RESPONSE. CLOCK_DESCRIPTION carries the profile
   identifier (AES67 00-0B-5E-00-01-00, ST 2059-2 68-97-E8-00-01-00).
-- Any other GET, and every SET and COMMAND, gets NOT_SUPPORTED, so
-  nothing can be changed this way. Refusals of SET and COMMAND go at most
+- SET and COMMAND of NULL_MANAGEMENT get a RESPONSE and an ACKNOWLEDGE
+  with no data, as IEEE 1588 allows all three actions for it and nothing
+  changes (2008 and 2019 15.5.3.1.1).
+- Any other GET, and every other SET and COMMAND, gets NOT_SUPPORTED, so
+  nothing can be changed this way. Answers to SET and COMMAND go at most
   once a second.
 - Answers, errors and ST 2059-2's SM TLV get no answer.
 - Answers go by unicast to the asker, never to the group, at most 8 a
-  second to one address and 64 a second in all.
+  second to one address and 64 a second in all. They go to the UDP port
+  the request came from (1588-2008 D.2, 2019 C.2), so a manager need not
+  hold port 320.
 - `ClockStatus::management` (`ManagementCounts`) counts what was
   received, answered, refused, ignored and rate-limited.
 - `--ptp-management off` (`PtpConfig::answers_management`,
@@ -142,6 +191,15 @@ linuxptp's `pmc` reads them; CI checks this on loopback. In
 `anyway-stream-proto`, `ptp::management` has the message, its TLVs and
 the data sets' layouts (an addition). A new fuzz target,
 `ptp_management`, covers the parser and the responder.
+
+### Changed: a slave-only clock reports clockClass 255
+
+A clock that only follows (`--no-serve`, `PtpConfig::follow`, and every
+clock under `--ptp-profile st2059-2`) now reports clockClass 255, the
+class of a slave-only clock (IEEE 1588-2008 Table 5; 2019 Table 4), in
+its DEFAULT_DATA_SET, in its PARENT_DATA_SET while it follows no master,
+and in `ClockStatus::quality`. It reported its configured class (248)
+before. It sends no Announce, as before, so nothing on the wire changes.
 
 ### Added: `--aes67-defaults` and `PtpProfile::Aes67Defaults`
 
@@ -2578,6 +2636,31 @@ Moved here from the README's "Changes" section on 2026-12-19, unchanged but for 
 Older entries below use the names of their time (`paradiso`, `paradiso-proto`,
 `paradiso-dns`, `paradiso-audio`, the `paradiso` command); the names are
 listed under "Renamed" in [CHANGELOG.md](CHANGELOG.md).
+
+### 0.1.0-beta.6
+
+What changed in 0.1.0-beta.6 (see [CHANGELOG.md](CHANGELOG.md); `anyway-dns` moves to 0.1.0-beta.3 for iOS, and the Mac card crates are unchanged):
+
+- Added: PTP management GET answered, read-only (IEEE 1588-2019 clause
+  15), `--ptp-management off`; `--aes67-defaults` and
+  `PtpProfile::Aes67Defaults` (#122).
+- Changed: the first PTP master must qualify (two Announces) before it is
+  followed, and the Announce receipt time-out has a random part (#122).
+- Added: PTP controls from SMPTE ER 1009: a takeover needs two worse
+  Announces, a grandmaster allow-list and a step guard (both off by
+  default), and more counters in `ClockStatus` (#123).
+- Changed: PTP domains 128 to 255 are refused under the AES67 profile too;
+  every `ts-refclk` line of a description is read (#121).
+- Changed: a sent description writes `c=` in the media section as well as
+  the session (#124).
+- Added: `anyway receive` takes every leg of a stream sent twice
+  (ST 2022-7), `--secondary-interface`, `--primary-only`,
+  `--redundancy-class` (#113).
+- Added: `anyway-stream-proto` builds with no standard library (#112) and
+  holds the describe server's protocol, `describe` (#116).
+- Fixed: musl builds (#117); the library crates build for iOS (#125).
+- **Breaking** for code that casts it to an integer only:
+  `PtpProfile::St2059_2 as u8` is 2 (was 1) (#122).
 
 ### 0.1.0-beta.5
 
