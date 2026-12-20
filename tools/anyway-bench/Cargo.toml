@@ -23,7 +23,7 @@ libc = "0.2"
 socket2 = { version = "0.5", features = ["all"] }
 # The subnet mask where there is no getifaddrs (Windows), as anyway-stream
 # lists interfaces.
-if-addrs = "0.13"
+if-addrs = "0.16"
 
 [features]
 # For this tool's own tests only (tests/loopback.rs): runs PTP through the

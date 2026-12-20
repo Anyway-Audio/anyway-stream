@@ -16,7 +16,7 @@ anyway-stream-proto = { path = "../anyway-stream-proto", version = "=0.1.0-beta.
 # Its socket driver, for RAVENNA browsing over multicast DNS.
 anyway-dns = { path = "../anyway-dns", version = "=0.1.0-beta.3", features = ["std"] }
 socket2 = { version = "0.5", features = ["all"] }
-if-addrs = "0.13"
+if-addrs = "0.16"
 # The SRTP packet transform (feature `srtp`, off by default): AES-128-GCM
 # (RFC 7714) from RustCrypto, the AES block cipher for RFC 3711's key
 # derivation, keys wiped on drop, and the system's random source for each
