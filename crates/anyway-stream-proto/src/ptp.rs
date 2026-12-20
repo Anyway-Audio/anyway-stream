@@ -8,8 +8,9 @@
 //! [`Message::Other`]. Times are nanoseconds on the PTP timescale (TAI) held
 //! in an `i64`, which is good until the year 2262.
 
+use alloc::vec::Vec;
 use core::fmt;
-use std::net::Ipv4Addr;
+use core::net::Ipv4Addr;
 
 /// Port for event messages (Sync, Delay_Req), which are timestamped.
 pub const EVENT_PORT: u16 = 319;
@@ -63,7 +64,7 @@ impl fmt::Display for PtpError {
     }
 }
 
-impl std::error::Error for PtpError {}
+impl core::error::Error for PtpError {}
 
 /// An EUI-64 clock identity, shown as `00-1D-C1-FF-FE-12-34-56`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]

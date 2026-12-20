@@ -4,6 +4,10 @@
 //! The part of RTSP (RFC 2326) that fetches a session description: the
 //! DESCRIBE request and its response.
 
+use alloc::{
+    string::{String, ToString},
+    vec::Vec,
+};
 use core::fmt;
 
 /// Why an RTSP response could not be read.
@@ -20,7 +24,7 @@ impl fmt::Display for RtspError {
     }
 }
 
-impl std::error::Error for RtspError {}
+impl core::error::Error for RtspError {}
 
 /// The URL of a session a RAVENNA device offers under a name:
 /// `rtsp://host:port/by-name/<name>`, with the name escaped as URLs need.
