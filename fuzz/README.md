@@ -35,6 +35,7 @@ the two values must be equal.
 | `sdp` | `sdp::Sdp::parse`, then `streams`, `left_out`, `groups`, `duplicates`, `include_sources` | each `StreamInfo::to_sdp` |
 | `sap` | `sap::SapPacket::parse` | `sap::write` (IPv4 origins) |
 | `ptp` | `ptp::parse` | `ptp::write` (not `Message::Other`) |
+| `ptp_management` | `ptp::management::parse` and the data-field readers, then `OrdinaryClock::handle_message`, whose answers must be RESPONSE or ACKNOWLEDGE management messages to the request's sequenceId and source | `management::write`, written twice the same |
 | `rtsp` | `rtsp::Response::parse` | none (no writer) |
 | `describe_request` | `anyway_stream::describe_server::protocol::parse_head`, then `answer` or `refusal`, up to 16 requests in a row | none; a head never takes more than `MAX_HEAD` bytes or `MAX_HEADERS` lines, answers stay small |
 | `dns_wire` | `dns::Message::parse_counting_skipped` (anyway-dns `wire`) | `Message::write` |

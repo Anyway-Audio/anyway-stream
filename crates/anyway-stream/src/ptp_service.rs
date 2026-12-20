@@ -1329,10 +1329,12 @@ impl Arrivals {
 /// sent to the group, or one whose destination the system did not say, is
 /// answered to the group, as before.
 fn reply_to(message: &[u8], addressing: net::Addressing) -> Option<Ipv4Addr> {
-    let delay_req = message
+    // A Delay_Req is answered in its own mode (IEEE 1588-2019 9.5.12);
+    // a management request too (15.2 lets either be used).
+    let request = message
         .first()
-        .is_some_and(|byte| byte & 0x0f == ptp::DELAY_REQ);
-    match (delay_req, addressing.destination, addressing.source) {
+        .is_some_and(|byte| matches!(byte & 0x0f, ptp::DELAY_REQ | ptp::MANAGEMENT));
+    match (request, addressing.destination, addressing.source) {
         (true, Some(to), Some(from)) if !to.is_multicast() => Some(*from.ip()),
         _ => None,
     }
