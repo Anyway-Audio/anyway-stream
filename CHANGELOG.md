@@ -13,6 +13,24 @@ under them and stay as written.
 
 ## Unreleased
 
+### Changed: SAP sessions are held as long as their sender's interval asks
+
+`discovery::Directory` held a session for 300 s unheard, whatever its
+sender's interval. That is ten of the 30 s intervals Anyway Stream and the
+AES67 devices seen use. A sender that announces as RFC 2974 section 3.1
+says (every 300 s or more, varied by a third) was dropped between two
+announcements and found again at the next. Now each session's longest
+interval heard (`Session::interval_ns`, new) is kept, through new versions,
+and the session is held for ten of them, at least 300 s and at most an hour
+(`MAX_EXPIRY_NS`, RFC 2974 section 3.2's hour). A slow sender is dropped at
+most once, before its interval is known: the 256 sessions that went unheard
+most recently are remembered for the hour. Additive: `Session` is
+`#[non_exhaustive]`.
+
+The announce schedule of a send (with its first packet, then 1, 2, 4, 8 and
+16 s later, then every 30 s) is unchanged, and is now pinned by a test that
+hears it on the wire (`tests/sap_schedule.rs`).
+
 ### Added: PTP controls from the SMPTE ER 1009 review
 
 Four controls against the PTP threats SMPTE ER 1009:2023 lists. The two

@@ -8,9 +8,21 @@ use std::net::IpAddr;
 use anyway_stream_proto::sap::SapPacket;
 use anyway_stream_proto::sdp::{LeftOut, Sdp, StreamInfo};
 
-/// Announcements repeat about every 30 seconds; a session not heard for
-/// this long is taken to have gone.
+/// Announcements repeat about every 30 seconds (Anyway Stream's sends and
+/// the AES67 devices seen); a session not heard for this long, or for ten of
+/// its own intervals if those are longer ([`Session::expiry_ns`]), is taken
+/// to have gone.
 pub const EXPIRY_NS: i64 = 300_000_000_000;
+
+/// The longest a session is held unheard: RFC 2974 section 3.2's hour. A
+/// sender that announces as RFC 2974 section 3.1 says (every 300 s or more,
+/// varied by a third either way) is held for ten of its intervals up to this,
+/// so it is not dropped between two announcements.
+pub const MAX_EXPIRY_NS: i64 = 3_600_000_000_000;
+
+/// How many sessions that went unheard are remembered, so that the interval
+/// of one heard again is known ([`Directory::expire`]).
+const GONE_REMEMBERED: usize = 256;
 
 /// One SAP-announced session held in a [`Directory`].
 ///
@@ -35,6 +47,9 @@ pub struct Session {
     /// When it was last heard, in nanoseconds of the local clock
     /// ([`crate::net::local_now_ns`]).
     pub last_seen_ns: i64,
+    /// The longest time heard between two of its announcements (0 until a
+    /// repeat is heard), carried to a new version of it.
+    pub interval_ns: i64,
 }
 
 impl std::fmt::Debug for Session {
@@ -46,6 +61,7 @@ impl std::fmt::Debug for Session {
             .field("streams", &self.streams)
             .field("left_out", &self.left_out)
             .field("last_seen_ns", &self.last_seen_ns)
+            .field("interval_ns", &self.interval_ns)
             .finish()
     }
 }
@@ -84,6 +100,17 @@ pub(crate) fn sdp_without_inline_keys(sdp: &str) -> String {
 }
 
 impl Session {
+    /// How long it is held unheard: [`EXPIRY_NS`], or ten of its
+    /// [`Session::interval_ns`] when that is longer, at most
+    /// [`MAX_EXPIRY_NS`] (RFC 2974 section 3.2: ten times the announcement
+    /// interval or an hour, whichever is greater, here bounded by the hour so
+    /// that a stream that went without a deletion is not offered for longer).
+    pub fn expiry_ns(&self) -> i64 {
+        self.interval_ns
+            .saturating_mul(10)
+            .clamp(EXPIRY_NS, MAX_EXPIRY_NS)
+    }
+
     /// What the session counts against [`MAX_DIRECTORY_BYTES`]: its
     /// description and its streams' names.
     pub fn held_bytes(&self) -> usize {
@@ -149,6 +176,12 @@ pub const MAX_DIRECTORY_BYTES: usize = 4 << 20;
 /// (`now_ns`, nanoseconds of the local clock), so it needs no clock of its own.
 pub struct Directory {
     sessions: Vec<Session>,
+    /// Sessions that went unheard: origin, hash, when last heard and their
+    /// interval, for at most [`MAX_EXPIRY_NS`] and [`GONE_REMEMBERED`] of
+    /// them. One heard again is added again at once, and the time it was
+    /// unheard is taken as its interval, so a sender slower than
+    /// [`EXPIRY_NS`] is dropped once, not at every announcement.
+    gone: Vec<(IpAddr, u16, i64, i64)>,
     /// New sessions dropped because the directory was full.
     dropped: u64,
     /// The sum of the sessions' [`Session::held_bytes`].
@@ -208,7 +241,11 @@ impl Directory {
             });
         }
         if let Some(index) = known {
-            self.sessions[index].last_seen_ns = now_ns;
+            let session = &mut self.sessions[index];
+            session.interval_ns = session
+                .interval_ns
+                .max(now_ns.saturating_sub(session.last_seen_ns));
+            session.last_seen_ns = now_ns;
             return None;
         }
 
@@ -218,21 +255,35 @@ impl Directory {
         if streams.is_empty() && left_out.is_empty() {
             return None;
         }
-        let session = Session {
+        // Heard again after it went unheard: the time between is its interval.
+        let came_back = self
+            .gone
+            .iter()
+            .position(|g| g.0 == packet.origin && g.1 == packet.id_hash)
+            .map(|index| {
+                let (_, _, last_seen_ns, interval_ns) = self.gone.swap_remove(index);
+                interval_ns.max(now_ns.saturating_sub(last_seen_ns))
+            });
+        let mut session = Session {
             origin: packet.origin,
             id_hash: packet.id_hash,
             sdp: packet.payload.to_string(),
             streams,
             left_out,
             last_seen_ns: now_ns,
+            interval_ns: came_back.unwrap_or(0),
         };
         // A changed description arrives under a new hash; it replaces the
-        // old version of the same session rather than sitting beside it.
+        // old version of the same session rather than sitting beside it,
+        // and keeps its interval (the sender's own).
         let session_id = session.session_id();
         let replaced = self
             .sessions
             .iter()
             .position(|s| s.origin == packet.origin && s.session_id() == session_id);
+        if let Some(index) = replaced {
+            session.interval_ns = session.interval_ns.max(self.sessions[index].interval_ns);
+        }
         let freed = replaced.map_or(0, |index| self.sessions[index].held_bytes());
         let full = replaced.is_none() && self.sessions.len() >= MAX_SESSIONS;
         if full || self.held_bytes - freed + session.held_bytes() > MAX_DIRECTORY_BYTES {
@@ -255,14 +306,34 @@ impl Directory {
         Some(Event::Added(session))
     }
 
-    /// Drops sessions that have stopped announcing, returning them.
+    /// Drops sessions that have stopped announcing (unheard for longer than
+    /// [`Session::expiry_ns`]), returning them.
     pub fn expire(&mut self, now_ns: i64) -> Vec<Session> {
+        self.gone
+            .retain(|g| now_ns.saturating_sub(g.2) <= MAX_EXPIRY_NS);
+        if !self
+            .sessions
+            .iter()
+            .any(|s| now_ns.saturating_sub(s.last_seen_ns) > s.expiry_ns())
+        {
+            return Vec::new();
+        }
         let (alive, gone): (Vec<Session>, Vec<Session>) = self
             .sessions
             .drain(..)
-            .partition(|s| now_ns - s.last_seen_ns <= EXPIRY_NS);
+            .partition(|s| now_ns.saturating_sub(s.last_seen_ns) <= s.expiry_ns());
         self.sessions = alive;
         self.held_bytes = self.sessions.iter().map(Session::held_bytes).sum();
+        for s in &gone {
+            if self.gone.len() >= GONE_REMEMBERED {
+                // The one heard longest ago makes room.
+                if let Some(oldest) = (0..self.gone.len()).min_by_key(|&i| self.gone[i].2) {
+                    self.gone.swap_remove(oldest);
+                }
+            }
+            self.gone
+                .push((s.origin, s.id_hash, s.last_seen_ns, s.interval_ns));
+        }
         gone
     }
 
@@ -346,6 +417,7 @@ mod tests {
             streams: Vec::new(),
             left_out: Vec::new(),
             last_seen_ns: 0,
+            interval_ns: 0,
         };
         for shown in [format!("{session:?}"), format!("{session:#?}")] {
             assert!(!shown.contains(key), "{shown}");
@@ -364,6 +436,77 @@ mod tests {
 
     fn announce(text: &str) -> Vec<u8> {
         sap::write(false, sap::id_hash(text), ORIGIN, text)
+    }
+
+    const S: i64 = 1_000_000_000;
+
+    #[test]
+    fn a_session_announced_every_30_s_is_held_300_s_unheard() {
+        let mut directory = Directory::new();
+        let text = sdp("Stage", 1);
+        assert!(directory.handle_packet(&announce(&text), 0).is_some());
+        for at in [1, 3, 7, 15, 31, 61, 91] {
+            assert!(directory.handle_packet(&announce(&text), at * S).is_none());
+        }
+        assert_eq!(directory.sessions()[0].interval_ns, 30 * S);
+        assert_eq!(directory.sessions()[0].expiry_ns(), EXPIRY_NS);
+        assert!(directory.expire(91 * S + EXPIRY_NS).is_empty());
+        assert_eq!(directory.expire(91 * S + EXPIRY_NS + 1).len(), 1);
+    }
+
+    /// RFC 2974 section 3.1: an announcer with few sessions waits at least
+    /// 300 s, varied by up to a third. Section 3.2: a session is deleted
+    /// after ten intervals or an hour unheard. Such a sender is dropped at
+    /// most once, before its interval is known, and then held.
+    #[test]
+    fn a_session_announced_as_rfc_2974_says_is_not_dropped_between_announcements() {
+        let mut directory = Directory::new();
+        let text = sdp("Slow", 1);
+        assert!(directory.handle_packet(&announce(&text), 0).is_some());
+        // 400 s on (300 s and a third): dropped once, its interval not known yet.
+        assert_eq!(directory.expire(EXPIRY_NS + 1).len(), 1);
+        match directory.handle_packet(&announce(&text), 400 * S) {
+            Some(Event::Added(session)) => assert_eq!(session.interval_ns, 400 * S),
+            other => panic!("not added again: {other:?}"),
+        }
+        // Held from then on, through repeats 200 to 400 s apart.
+        let mut at = 400 * S;
+        for gap in [200, 400, 333, 400, 250] {
+            assert!(directory.expire(at + gap * S - 1).is_empty(), "at {at}");
+            at += gap * S;
+            assert!(directory.handle_packet(&announce(&text), at).is_none());
+        }
+        assert_eq!(directory.sessions()[0].expiry_ns(), MAX_EXPIRY_NS);
+        // Gone for good: dropped after the hour.
+        assert!(directory.expire(at + MAX_EXPIRY_NS).is_empty());
+        assert_eq!(directory.expire(at + MAX_EXPIRY_NS + 1).len(), 1);
+    }
+
+    #[test]
+    fn a_new_version_keeps_the_interval_heard() {
+        let mut directory = Directory::new();
+        let first = sdp("Stage", 1);
+        directory.handle_packet(&announce(&first), 0);
+        directory.handle_packet(&announce(&first), 600 * S);
+        match directory.handle_packet(&announce(&sdp("Stage", 2)), 601 * S) {
+            Some(Event::Added(session)) => assert_eq!(session.interval_ns, 600 * S),
+            other => panic!("not added: {other:?}"),
+        }
+        assert!(directory.expire(601 * S + EXPIRY_NS + 1).is_empty());
+    }
+
+    #[test]
+    fn sessions_remembered_unheard_are_bounded() {
+        let mut directory = Directory::new();
+        for n in 0..(GONE_REMEMBERED + 10) {
+            let text = sdp(&format!("S{n}"), 1).replace("o=- 77 ", &format!("o=- {} ", 1000 + n));
+            directory.handle_packet(&announce(&text), 0);
+        }
+        directory.expire(EXPIRY_NS + 1);
+        assert!(directory.sessions().is_empty());
+        assert_eq!(directory.gone.len(), GONE_REMEMBERED);
+        directory.expire(MAX_EXPIRY_NS + 1);
+        assert!(directory.gone.is_empty());
     }
 
     #[test]
