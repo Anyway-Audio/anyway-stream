@@ -1795,6 +1795,10 @@ pub struct Received {
     /// read after the receive call returned, which is later and noisier by
     /// however long this thread took to wake.
     pub kernel_stamped: bool,
+    /// The network card's own stamp of the arrival, on the card's clock
+    /// (its PTP hardware clock), when the socket asked for hardware stamps
+    /// and the card gave one (Linux; see [`crate::timestamping`]).
+    pub hardware_ns: Option<i64>,
 }
 
 /// Asks the kernel to stamp each datagram on arrival. Returns whether it
@@ -2187,9 +2191,9 @@ mod stamps {
         socket: &UdpSocket,
         buf: &mut [u8],
     ) -> io::Result<(Received, Addressing, Option<u32>)> {
-        // Room for the stamp's and the destination's control messages,
+        // Room for the stamps' and the destination's control messages,
         // aligned for their headers.
-        let mut control = [0u64; 16];
+        let mut control = [0u64; 32];
         // SAFETY: an all-zero sockaddr_in is valid; the kernel writes the
         // sender's address into it, within the length given.
         let mut name: libc::sockaddr_in = unsafe { std::mem::zeroed() };
@@ -2219,6 +2223,8 @@ mod stamps {
         let now = reading.local_after_ns;
 
         let mut stamp = None;
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let mut hardware_ns = None;
         let mut destination = None;
         let mut interface = None;
         // SAFETY: walks the control messages the kernel just wrote into
@@ -2234,6 +2240,19 @@ mod stamps {
                     interface = on;
                 }
                 stamp = stamp.or(platform::decode(level, kind, data, &reading));
+                // SO_TIMESTAMPING's: the software stamp (wall clock) and
+                // the card's.
+                #[cfg(target_os = "linux")]
+                if let Some([software, _, hardware]) =
+                    crate::timestamping::linux::timestamping(header)
+                {
+                    if hardware != 0 {
+                        hardware_ns = Some(hardware);
+                    }
+                    if software != 0 {
+                        stamp = stamp.or(crate::net::wall_stamp_to_local(software, &reading));
+                    }
+                }
                 header = libc::CMSG_NXTHDR(&message, header);
             }
         }
@@ -2251,6 +2270,7 @@ mod stamps {
                 length: length as usize,
                 arrival_ns: stamp.unwrap_or(now),
                 kernel_stamped: stamp.is_some(),
+                hardware_ns,
             },
             Addressing {
                 source,
@@ -2300,6 +2320,7 @@ mod stamps {
                 length,
                 arrival_ns: local_now_ns(),
                 kernel_stamped: false,
+                hardware_ns: None,
             },
             Addressing {
                 source,

@@ -1615,6 +1615,22 @@ pub struct Follower {
     /// logMessageInterval stated in the last Announce of the master
     /// followed, and that master.
     master_announce_log: Option<(PortIdentity, i8)>,
+    /// The last Sync taken from the master followed: its arrival (local)
+    /// and its origin with corrections, until
+    /// [`Follower::take_measurement`] reads it.
+    last_measurement: Option<(i64, i64)>,
+}
+
+/// One Sync of the master followed, as measured, for a servo steering a
+/// network card's clock ([`crate::timestamping::servo`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SyncMeasurement {
+    /// Its arrival, on the local clock, as given to the follower.
+    pub rx_local_ns: i64,
+    /// Its origin, with every correction (IEEE 1588-2019 11.3.2).
+    pub origin_ns: i64,
+    /// The path delay measured last, if one has been.
+    pub path_delay_ns: Option<i64>,
 }
 
 /// Delay_Reqs whose answers are watched for at once: more than are sent
@@ -1705,7 +1721,18 @@ impl Follower {
             counts: Counts::default(),
             outstanding: VecDeque::new(),
             master_announce_log: None,
+            last_measurement: None,
         }
+    }
+
+    /// The last Sync measured since this was last asked, if any.
+    pub(crate) fn take_measurement(&mut self) -> Option<SyncMeasurement> {
+        let (rx_local_ns, origin_ns) = self.last_measurement.take()?;
+        Some(SyncMeasurement {
+            rx_local_ns,
+            origin_ns,
+            path_delay_ns: self.delay_ns,
+        })
     }
 
     /// Feeds one message from either PTP port. `rx_local_ns` is when it
@@ -2521,6 +2548,7 @@ impl Follower {
     /// Records a Sync that left the master at `origin_ns` (PTP time) and
     /// arrived at `rx_ns` (local time).
     fn add_sample(&mut self, origin_ns: i64, rx_ns: i64) {
+        self.last_measurement = Some((rx_ns, origin_ns));
         if let Some(master) = self.master.as_mut() {
             master.sync.measured(rx_ns);
         }

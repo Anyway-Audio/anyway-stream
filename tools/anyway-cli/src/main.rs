@@ -50,7 +50,8 @@ use anyway_stream::proto::ptp::ClockIdentity;
 use anyway_stream::proto::sdp::{LeftOut, Limit, RefClock, Sdp, StreamInfo};
 use anyway_stream::proto::text::shown;
 use anyway_stream::ptp_service::{
-    GrandmasterQuality, PtpConfig, PtpOptions, PtpProfile, PtpService,
+    GrandmasterQuality, HardwareRefusal, HardwareTimestamps, PtpConfig, PtpOptions, PtpProfile,
+    PtpService, Timestamping,
 };
 use anyway_stream::receive_session::{
     Health, OnSyncFailure, ReadCursor, ReceiveClock, ReceiveOptions, ReceiveSession, ReceiveTarget,
@@ -117,6 +118,22 @@ static PTP_ON_LINK_ONLY: AtomicBool = AtomicBool::new(false);
 /// Set from `--ptp-max-step` once, before any PTP service starts, in
 /// milliseconds; 0 when not given (the step guard off).
 static PTP_MAX_STEP_MS: AtomicU64 = AtomicU64::new(0);
+/// Set from `--ptp-hardware-timestamps` once: 0 auto, 1 off, 2 required.
+static PTP_HARDWARE: AtomicU8 = AtomicU8::new(0);
+/// Set from `--ptp-steer-card-clock` once.
+static PTP_STEER_CARD: AtomicBool = AtomicBool::new(false);
+
+/// What `--ptp-hardware-timestamps` takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum HardwareArg {
+    /// Use the network card's stamps where it offers them and this
+    /// program may use them; software stamps otherwise
+    Auto,
+    /// Software stamps only
+    Off,
+    /// The card's stamps only: do not start without them
+    Required,
+}
 
 /// The PTP profiles `--ptp-profile` takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -244,6 +261,17 @@ struct Cli {
     #[arg(long, global = true, value_name = "MS",
           value_parser = clap::value_parser!(u64).range(1..=3_600_000))]
     ptp_max_step: Option<u64>,
+    /// Hardware timestamps (Linux: a card with a PTP hardware clock, such
+    /// as a Raspberry Pi 5 or an Intel i210/i226): auto uses them where the
+    /// card offers them and this program may set the card up (cap_net_admin,
+    /// or set up beforehand) and read /dev/ptpN
+    #[arg(long, global = true, value_enum, default_value = "auto")]
+    ptp_hardware_timestamps: HardwareArg,
+    /// Steer the card's PTP hardware clock to the time followed, and take
+    /// the media clock from it once held there (needs write access to
+    /// /dev/ptpN; do not use while ptp4l or phc2sys steers it)
+    #[arg(long, global = true)]
+    ptp_steer_card_clock: bool,
     /// This machine's PTP clock identity, as eight hex bytes
     /// (02-00-00-FF-FE-00-00-01). By default it comes from the network
     /// card when --grandmaster is given, so it is the same on every run
@@ -312,6 +340,12 @@ enum Command {
         /// sleeps included (default: until Ctrl-C)
         #[arg(long)]
         seconds: Option<u64>,
+        /// Also print one line a second of measurements, as key=value
+        /// pairs, for a script (the offset of the last Sync from the time
+        /// followed, the path delay, the jitter, and the card's, when its
+        /// stamps are used)
+        #[arg(long)]
+        measure: bool,
     },
     /// Receive a stream and report its health, optionally recording it
     Receive {
@@ -777,6 +811,15 @@ fn run(cli: Cli) -> Result<()> {
     PTP_MANAGEMENT.store(cli.ptp_management == OnOff::On, Ordering::Relaxed);
     PTP_ON_LINK_ONLY.store(cli.ptp_on_link_only, Ordering::Relaxed);
     PTP_MAX_STEP_MS.store(cli.ptp_max_step.unwrap_or(0), Ordering::Relaxed);
+    PTP_HARDWARE.store(
+        match cli.ptp_hardware_timestamps {
+            HardwareArg::Auto => 0,
+            HardwareArg::Off => 1,
+            HardwareArg::Required => 2,
+        },
+        Ordering::Relaxed,
+    );
+    PTP_STEER_CARD.store(cli.ptp_steer_card_clock, Ordering::Relaxed);
     let lookup = match (cli.dns_domain, cli.dns_server) {
         (Some(domain), server) => {
             let server = match server {
@@ -822,7 +865,7 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::Discover { seconds } => discover(interface, seconds, &lookup),
-        Command::Ptp { seconds } => ptp(interface, options, seconds),
+        Command::Ptp { seconds, measure } => ptp(interface, options, seconds, measure),
         Command::Receive {
             stream,
             sdp,
@@ -1241,6 +1284,12 @@ fn ptp_config_with_profile(
     config.on_link_only = PTP_ON_LINK_ONLY.load(Ordering::Relaxed);
     config.max_step_ns = max_step_ns(PTP_MAX_STEP_MS.load(Ordering::Relaxed));
     config.answers_management = PTP_MANAGEMENT.load(Ordering::Relaxed);
+    config.hardware_timestamps = match PTP_HARDWARE.load(Ordering::Relaxed) {
+        1 => HardwareTimestamps::Off,
+        2 => HardwareTimestamps::Required,
+        _ => HardwareTimestamps::Auto,
+    };
+    config.steer_card_clock = PTP_STEER_CARD.load(Ordering::Relaxed);
     config
 }
 
@@ -1275,6 +1324,19 @@ fn start_ptp(interface: Ipv4Addr, options: PtpOptions) -> std::io::Result<PtpSer
     }
     if let Some(warning) = ptp.on_link_warning() {
         eprintln!("PTP: {warning}");
+    }
+    match (ptp.hardware_status(), ptp.hardware_refusal()) {
+        (Some(card), _) => eprintln!(
+            "PTP: event messages stamped by the network card (/dev/ptp{}){}",
+            card.phc_index,
+            if card.steering {
+                ", its clock steered to the time followed"
+            } else {
+                ""
+            }
+        ),
+        (None, Some(HardwareRefusal::Off)) | (None, None) => {}
+        (None, Some(why)) => eprintln!("PTP: software timestamps: {}", why.explain()),
     }
     Ok(ptp)
 }
@@ -1877,7 +1939,12 @@ fn raised_delay(delay: u32, late: u32, spare: u32, ceiling: u32) -> Option<u32> 
 
 // --------------------------------------------------------------------- ptp
 
-fn ptp(interface: Ipv4Addr, options: PtpOptions, seconds: Option<u64>) -> Result<()> {
+fn ptp(
+    interface: Ipv4Addr,
+    options: PtpOptions,
+    seconds: Option<u64>,
+    measure: bool,
+) -> Result<()> {
     let service = start_ptp(interface, options)?;
     eprintln!(
         "PTP domain {}, arrivals stamped by {}",
@@ -1911,6 +1978,9 @@ fn ptp(interface: Ipv4Addr, options: PtpOptions, seconds: Option<u64>) -> Result
         }
         next_status = local_now_ns() + 1_000_000_000;
         println!("{}", ptp_serve_line(&status, service.link()));
+        if measure {
+            println!("{}", measure_line(&service, &status));
+        }
         // What the grandmaster says of its time, when it changes.
         if let Some(line) = status
             .grandmaster_quality
@@ -1936,6 +2006,40 @@ fn ptp(interface: Ipv4Addr, options: PtpOptions, seconds: Option<u64>) -> Result
         }
     }
     Ok(())
+}
+
+/// One line of `anyway ptp --measure`: key=value pairs, `-` for none.
+fn measure_line(service: &PtpService, status: &ClockStatus) -> String {
+    let some = |value: Option<i64>| value.map_or("-".to_string(), |v| v.to_string());
+    let stamping = match service.timestamping() {
+        Timestamping::Hardware => "hardware",
+        Timestamping::Kernel => "kernel",
+        _ => "software",
+    };
+    let mut line = format!(
+        "measure t_ns={} stamping={stamping} locked={} offset_ns={} delay_ns={} jitter_ns={:.0} drift_ppm={:.3}",
+        local_now_ns(),
+        status.locked(),
+        some(status.offset_ns),
+        some(status.follower.path_delay_ns),
+        status.follower.jitter_ns,
+        status.follower.drift_ppm,
+    );
+    if let Some(card) = service.hardware_status() {
+        line.push_str(&format!(
+            " card_offset_ns={} card_freq_ppb={:.1} card_locked={} card_steps={} tx_stamped={} tx_missed={} rx_unstamped={} cross_window_ns={} media_from_card={}",
+            some(card.offset_ns),
+            card.frequency_ppb,
+            card.servo_locked,
+            card.steps,
+            card.tx_stamped,
+            card.tx_missed,
+            card.rx_unstamped,
+            card.cross_window_ns,
+            card.media_from_card,
+        ));
+    }
+    line
 }
 
 /// What the followed grandmaster's Announce says of its time.
@@ -5134,6 +5238,31 @@ mod tests {
             assert!(cli.no_serve, "{command:?}");
         }
         assert!(parsed(&["--no-serve", "--grandmaster", "card"]).is_err());
+    }
+
+    #[test]
+    fn hardware_timestamps_are_auto_unless_asked_and_steering_is_opt_in() {
+        let parsed = |args: &[&str]| {
+            Cli::try_parse_from([&["anyway"], args].concat())
+                .map(|cli| (cli.ptp_hardware_timestamps, cli.ptp_steer_card_clock))
+        };
+        assert_eq!(parsed(&["ptp"]).unwrap(), (HardwareArg::Auto, false));
+        assert_eq!(
+            parsed(&["ptp", "--ptp-hardware-timestamps", "required"]).unwrap(),
+            (HardwareArg::Required, false)
+        );
+        assert_eq!(
+            parsed(&["--ptp-hardware-timestamps", "off", "receive", "x"]).unwrap(),
+            (HardwareArg::Off, false)
+        );
+        assert_eq!(
+            parsed(&["ptp", "--ptp-steer-card-clock", "--measure"]).unwrap(),
+            (HardwareArg::Auto, true)
+        );
+        assert!(parsed(&["ptp", "--ptp-hardware-timestamps", "on"]).is_err());
+        let config = PtpConfig::follow(0);
+        assert_eq!(config.hardware_timestamps, HardwareTimestamps::Auto);
+        assert!(!config.steer_card_clock);
     }
 
     #[test]

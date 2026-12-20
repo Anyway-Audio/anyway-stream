@@ -6,7 +6,10 @@
 //! The protocol logic is plain state machines with no I/O, so it can be
 //! tested without a network and driven from any runtime:
 //!
-//! * [`follower`]: follows a PTP grandmaster using software timestamps
+//! * [`follower`]: follows a PTP grandmaster, on timestamps taken in software
+//!   or by the network card
+//! * [`timestamping`]: whether a network card can stamp PTP messages in
+//!   hardware, bringing its stamps onto the local clock, and steering its clock
 //! * [`ordinary_clock`]: follows the best clock, or serves as grandmaster
 //! * [`clock`]: maps local time to PTP time, and PTP time to RTP timestamps
 //! * [`receiver`]: reorders packets and plays them out against the media clock
@@ -77,6 +80,7 @@ pub mod steadiness;
 mod srtp;
 pub mod stream_clock;
 pub mod sync_watch;
+pub mod timestamping;
 #[cfg(windows)]
 mod windows;
 

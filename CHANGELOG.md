@@ -13,6 +13,29 @@ under them and stay as written.
 
 ## Unreleased
 
+### Added: hardware PTP timestamps (Linux)
+
+On a network card with a PTP hardware clock (Raspberry Pi 5, CM4, CM5
+built-in ports; Intel i210, i226), PTP event messages are now stamped by
+the card both ways (`SO_TIMESTAMPING`, departures read back from the
+socket's error queue), and the stamps brought onto the local clock
+through readings of the card's clock (`PTP_SYS_OFFSET_PRECISE` or
+`PTP_SYS_OFFSET_EXTENDED`). Everything else runs as before.
+
+- **On by default where possible** (`PtpConfig::hardware_timestamps`,
+  `--ptp-hardware-timestamps auto|off|required`): the card must be set up
+  to stamp (`cap_net_admin`, or set up already) and `/dev/ptpN` readable;
+  otherwise software stamps, as before, and `PtpService::hardware_refusal`
+  says why. `required` does not start without them. macOS, iOS and
+  Windows keep the software path.
+- **Steering the card's clock** (opt-in, `PtpConfig::steer_card_clock`,
+  `--ptp-steer-card-clock`): a PI servo holds it to the time followed, and
+  the media clock is read from it while it agrees within 10 µs.
+- `PtpService::timestamping`, `PtpService::hardware_status`,
+  `Timestamping::Hardware`, `net::Received::hardware_ns`, the
+  `timestamping` module (capabilities, the choice, the servo interface),
+  and `anyway ptp --measure`. Additive. Not yet measured on hardware.
+
 ### Added: PTP controls from the SMPTE ER 1009 review
 
 Four controls against the PTP threats SMPTE ER 1009:2023 lists. The two
