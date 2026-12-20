@@ -19,17 +19,30 @@ under them and stay as written.
 sender's interval. That is ten of the 30 s intervals Anyway Stream and the
 AES67 devices seen use. A sender that announces as RFC 2974 section 3.1
 says (every 300 s or more, varied by a third) was dropped between two
-announcements and found again at the next. Now each session's longest
-interval heard (`Session::interval_ns`, new) is kept, through new versions,
-and the session is held for ten of them, at least 300 s and at most an hour
-(`MAX_EXPIRY_NS`, RFC 2974 section 3.2's hour). A slow sender is dropped at
-most once, before its interval is known: the 256 sessions that went unheard
-most recently are remembered for the hour. Additive: `Session` is
-`#[non_exhaustive]`.
+announcements and found again at the next.
+
+Now each session's interval (`Session::interval_ns`, new) is judged from its
+latest 8 gaps between announcements: their lower median, so that lost
+announcements or an outage do not lengthen it, and it comes back down when
+the sender is heard at its own pace again. It is carried to a new version,
+with the gap since the old version was last heard. A session is held for
+ten intervals (`Session::expiry_ns`, new), at least 300 s and at most an
+hour (`MAX_EXPIRY_NS`, new). The hour is a ceiling, a deliberate departure
+from RFC 2974 section 3.2, which makes it a floor (ten intervals or an
+hour, whichever is greater): with that floor an AES67 stream whose sender
+went without a deletion would stay on offer for an hour. The 256 sessions
+most recently gone unheard are remembered by origin and session id for the
+hour, so a slow sender is dropped at most once, before its interval is
+known, and a 30 s sender back after an outage is held for 300 s again.
+Additive: `Session` is `#[non_exhaustive]`.
 
 The announce schedule of a send (with its first packet, then 1, 2, 4, 8 and
-16 s later, then every 30 s) is unchanged, and is now pinned by a test that
-hears it on the wire (`tests/sap_schedule.rs`).
+16 s later, then every 30 s) is unchanged, and is now pinned by a test
+(`tests/sap_schedule.rs`): each gap timed around the calls that announced,
+so a loaded machine cannot fail it, and every announcement heard on the
+wire where multicast on the test interface is (failing, not skipping, when
+`ANYWAY_STREAM_TEST_INTERFACE` is set; left out on GitHub's macOS
+runners, which do not deliver it).
 
 ### Added: iOS builds (anyway-stream, anyway-stream-audio, anyway-dns)
 

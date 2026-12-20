@@ -285,8 +285,9 @@ impl Browser {
     }
 
     /// Waits at most 50 ms for a SAP announcement, then appends everything
-    /// new from both sources, including SAP sessions not heard for
-    /// [`EXPIRY_NS`](crate::discovery::EXPIRY_NS).
+    /// new from both sources, including SAP sessions unheard for longer than
+    /// they are held ([`Session::expiry_ns`](crate::discovery::Session::expiry_ns):
+    /// ten of their intervals, at least 300 s and at most an hour).
     pub fn poll(&mut self, events: &mut Vec<StreamEvent>) -> io::Result<()> {
         match &mut self.sap {
             None => std::thread::sleep(Duration::from_millis(50)),
