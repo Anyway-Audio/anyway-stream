@@ -97,14 +97,19 @@ summarise() {
       v = field("delay_ns"); if (v != "-") { d[++nd] = v; ds += v; dss += v * v }
       v = field("jitter_ns"); if (v != "-") j[++nj] = v
       v = field("card_offset_ns"); if (v != "-") c[++nc] = abs(v)
-      missed = field("tx_missed"); unstamped = field("rx_unstamped")
+      missed = field("tx_missed"); unstamped = field("rx_unstamped"); fallen = field("fallen_back")
     }
     END {
       if (n == 0) { printf "   %s: no locked measurements after %d s\n", name, settle; exit }
       sort(off, n); sort(d, nd); sort(j, nj)
-      mean = ds / nd; var = dss / nd - mean * mean; sd = sqrt(var > 0 ? var : 0)
-      printf "   %s (%s stamps, %d s): |offset| median %d ns, p99 %d ns; delay median %d ns, sd %.0f ns; jitter median %d ns\n",
-        name, stamping, n, pct(off, n, 0.5), pct(off, n, 0.99), pct(d, nd, 0.5), sd, pct(j, nj, 0.5)
+      printf "   %s (%s stamps, %d s): |offset| median %d ns, p99 %d ns", name, stamping, n, pct(off, n, 0.5), pct(off, n, 0.99)
+      if (nd > 0) {
+        mean = ds / nd; var = dss / nd - mean * mean; sd = sqrt(var > 0 ? var : 0)
+        printf "; delay median %d ns, sd %.0f ns", pct(d, nd, 0.5), sd
+      } else printf "; no path delay measured"
+      if (nj > 0) printf "; jitter median %d ns", pct(j, nj, 0.5)
+      printf "\n"
+      if (fallen == "true") printf "   %s: the card stopped stamping; fell back to software stamps\n", name
       if (nc > 0) {
         sort(c, nc)
         printf "   %s: card clock |offset from leader| median %d ns, p99 %d ns; tx stamps missed %s, rx unstamped %s\n",

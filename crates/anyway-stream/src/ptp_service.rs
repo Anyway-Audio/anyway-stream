@@ -28,8 +28,18 @@
 //! by the number the kernel gives each datagram. The card's stamps are
 //! brought onto the local clock through a reading of both clocks taken
 //! just after ([`crate::timestamping::PhcMap`]), so the clock below runs
-//! on the local clock as ever. An event message without the card's stamp
-//! is not used; a departure whose stamp does not come within 20 ms is
+//! on the local clock as ever. An event message from another machine
+//! without the card's stamp is not used; one from another PTP program on
+//! this machine (heard back over loopback, which no card stamps) is timed
+//! in software, and so is a Delay_Req to such a master, counted apart;
+//! one the card's filter is not meant to stamp is timed in software and
+//! not counted. When the card stops stamping (8 in a row), its setting is
+//! read and set again if another program changed it; if it still does
+//! not, `auto` falls back to software stamps until it stamps again
+//! (`required` keeps refusing and says it is failing). The card's setting
+//! is the whole card's: one in place is only kept or widened, a one-step
+//! one never replaced, and it is changed only after every other check has
+//! passed ([`crate::timestamping::plan`]). A departure whose stamp does not come within 20 ms is
 //! counted ([`PtpService::hardware_status`]), and a Sync's Follow_Up then
 //! carries its software stamp, as without (IEEE 1588-2019 7.3.8.3 asks
 //! for the Follow_Up; mixing the two clocks for that one Sync departs
@@ -115,7 +125,7 @@ use crate::ordinary_clock::{
 };
 use crate::ring::Snapshot;
 use crate::sleep::{self, SleepCursor, SleepMonitor};
-use crate::timestamping::service::Hardware;
+use crate::timestamping::service::{ArrivalTime, DepartureTime, Hardware};
 pub use crate::timestamping::{HardwareStatus, HardwareTimestamps, Refusal as HardwareRefusal};
 
 /// How often the sending thread looks for work.
@@ -1588,16 +1598,41 @@ impl Sockets {
                         .map_or(0, |b| u16::from_be_bytes([b[0], b[1]]));
                     let key = keys.sent(kind, sequence, transmit.report.is_some());
                     let Some(report) = transmit.report else {
+                        hardware.drain(socket, &mut keys);
                         continue;
                     };
-                    match hardware.departure(socket, &mut keys, key) {
-                        Some(left) => next.extend(clock.with(|clock| clock.sent(report, left))),
+                    // A Delay_Req to a master on this machine, whose Syncs
+                    // are timed in software (heard back over loopback), is
+                    // timed in software too, so that both ways are on one
+                    // clock.
+                    let to_local_master =
+                        matches!(report, crate::ordinary_clock::Sent::DelayReq(_))
+                            && hardware.any_local_source(after)
+                            && clock
+                                .with(|clock| clock.status().follower.master)
+                                .is_some_and(|master| {
+                                    let mut id = [0u8; 10];
+                                    id[..8].copy_from_slice(&master.clock.0);
+                                    id[8..].copy_from_slice(&master.port.to_be_bytes());
+                                    hardware.is_local_source(id, after)
+                                });
+                    match hardware.departure_time(socket, &mut keys, key, before, to_local_master) {
+                        DepartureTime::Card(left) => {
+                            next.extend(clock.with(|clock| clock.sent(report, left)))
+                        }
+                        DepartureTime::Software => next
+                            .extend(clock.with(|clock| clock.sent_between(report, before, after))),
                         // A Sync's Follow_Up must still go (IEEE 1588-2019
                         // 7.3.8.3): with the software stamp, counted. A
                         // Delay_Req's measurement is dropped.
-                        None if matches!(report, crate::ordinary_clock::Sent::Sync(_)) => next
-                            .extend(clock.with(|clock| clock.sent_between(report, before, after))),
-                        None => {}
+                        DepartureTime::Missed
+                            if matches!(report, crate::ordinary_clock::Sent::Sync(_)) =>
+                        {
+                            next.extend(
+                                clock.with(|clock| clock.sent_between(report, before, after)),
+                            )
+                        }
+                        DepartureTime::Missed => {}
                     }
                     continue;
                 }
@@ -1887,7 +1922,7 @@ impl PtpService {
                         if let Some(hardware) = &sockets.hardware {
                             if local_now_ns().saturating_sub(card_read) >= 125_000_000 {
                                 card_read = local_now_ns();
-                                hardware.refresh();
+                                hardware.refresh(card_read);
                             }
                         }
                         if tracks_system_sync
@@ -2421,17 +2456,21 @@ fn spawn_receiver(
                         }
                         let message = &buf[..received.length];
                         // With the card's stamps, an event message is timed
-                        // by the card's stamp alone (IEEE 1588-2019
-                        // 7.3.4.3), brought onto the local clock.
+                        // by the card's stamp (IEEE 1588-2019 7.3.4.3),
+                        // brought onto the local clock; one from a PTP
+                        // program on this machine, which no card stamps,
+                        // in software (see `Hardware::arrival_time`).
                         let arrival = match (&clock.hardware, port) {
-                            (Some(hardware), Port::Event) => {
-                                let local =
-                                    received.hardware_ns.and_then(|raw| hardware.arrival(raw));
-                                if local.is_none() && !clock.is_own(message) {
-                                    hardware.unstamped();
-                                }
-                                local
-                            }
+                            (Some(hardware), Port::Event) => match hardware.arrival_time(
+                                message,
+                                received.hardware_ns,
+                                received.arrival_ns,
+                                addressing.source.map(|from| *from.ip()),
+                                clock.is_own(message),
+                            ) {
+                                ArrivalTime::At(local) => Some(local),
+                                ArrivalTime::Drop => None,
+                            },
                             _ => Some(received.arrival_ns),
                         };
                         let Some(arrival) = arrival else {

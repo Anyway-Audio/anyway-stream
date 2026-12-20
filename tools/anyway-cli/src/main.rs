@@ -1961,6 +1961,7 @@ fn ptp(
     let mut next_status = local_now_ns() + 1_000_000_000;
     let mut counted = String::new();
     let mut quality_said = String::new();
+    let mut card_said = (false, false);
     while running(until) {
         std::thread::sleep(Duration::from_millis(50));
         // What happened, as it happens, then the lock it left.
@@ -1980,6 +1981,28 @@ fn ptp(
         println!("{}", ptp_serve_line(&status, service.link()));
         if measure {
             println!("{}", measure_line(&service, &status));
+        }
+        if let Some(card) = service.hardware_status() {
+            let now = (card.fallen_back, card.failing);
+            if now != card_said {
+                if card.failing {
+                    eprintln!(
+                        "PTP: ERROR: the network card stopped stamping PTP messages and \
+                         --ptp-hardware-timestamps required forbids software stamps: not timing \
+                         (setting read and set again {} times)",
+                        card.heals
+                    );
+                } else if card.fallen_back {
+                    eprintln!(
+                        "PTP: the network card stopped stamping PTP messages: software \
+                         timestamps until it stamps again (fallback {})",
+                        card.fallbacks
+                    );
+                } else if card_said.0 {
+                    eprintln!("PTP: the network card stamps again: hardware timestamps");
+                }
+                card_said = now;
+            }
         }
         // What the grandmaster says of its time, when it changes.
         if let Some(line) = status
@@ -2027,7 +2050,7 @@ fn measure_line(service: &PtpService, status: &ClockStatus) -> String {
     );
     if let Some(card) = service.hardware_status() {
         line.push_str(&format!(
-            " card_offset_ns={} card_freq_ppb={:.1} card_locked={} card_steps={} tx_stamped={} tx_missed={} rx_unstamped={} cross_window_ns={} media_from_card={}",
+            " card_offset_ns={} card_freq_ppb={:.1} card_locked={} card_steps={} tx_stamped={} tx_missed={} rx_unstamped={} rx_local_software={} across_step={} heals={} fallen_back={} cross_window_ns={} media_from_card={}",
             some(card.offset_ns),
             card.frequency_ppb,
             card.servo_locked,
@@ -2035,6 +2058,10 @@ fn measure_line(service: &PtpService, status: &ClockStatus) -> String {
             card.tx_stamped,
             card.tx_missed,
             card.rx_unstamped,
+            card.rx_local_software,
+            card.across_step,
+            card.heals,
+            card.fallen_back,
             card.cross_window_ns,
             card.media_from_card,
         ));
