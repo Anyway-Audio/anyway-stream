@@ -45,8 +45,8 @@
 //! `step_ns` if the state is `Jump`, and set the frequency to `freq_ppb`.
 //! The servo assumes every decision is applied; a caller that cannot steer
 //! (a clock that only maps time, as Stream's `ClockModel` does today) keeps
-//! the [`Servo::estimate`] instead. When samples stop, set
-//! [`Servo::holdover_freq_ppb`] and read [`Servo::uncertainty`] for the
+//! the [`Servo::estimate`] instead. When samples stop, call
+//! [`Servo::enter_holdover`], set the frequency it returns, and read [`Servo::uncertainty`] for the
 //! error bound to announce.
 
 #![cfg_attr(not(feature = "std"), no_std)]
@@ -108,6 +108,14 @@ pub struct Sample {
     pub delay_ns: Option<f64>,
     /// Which clock made the stamps.
     pub source: StampSource,
+}
+
+impl Sample {
+    /// True when the offset, and the delay if there is one, are finite
+    /// numbers. A servo refuses a sample that is not.
+    pub fn is_finite(&self) -> bool {
+        self.offset_ns.is_finite() && self.delay_ns.is_none_or(f64::is_finite)
+    }
 }
 
 /// The four timestamps of one delay request-response exchange (IEEE
@@ -244,6 +252,13 @@ pub trait Servo {
     /// By default the frequency set now (linuxptp's behaviour).
     fn holdover_freq_ppb(&self) -> f64 {
         self.freq_ppb()
+    }
+    /// Samples have stopped: returns the frequency to set (the same as
+    /// [`Servo::holdover_freq_ppb`]) and makes the servo's own model agree
+    /// that it is now set. Call it once, when the caller's Sync timeout
+    /// fires, and set the frequency it returns. By default only returns it.
+    fn enter_holdover(&mut self) -> f64 {
+        self.holdover_freq_ppb()
     }
     /// The servo's belief about the clock after the last sample, if it has
     /// had one.

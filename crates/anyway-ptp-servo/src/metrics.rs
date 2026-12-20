@@ -23,9 +23,15 @@ pub struct Summary {
     pub p99_ns: f64,
     /// Largest |time error| after warm-up, ns.
     pub max_ns: f64,
-    /// MTIE at [`TAUS_S`], ns.
+    /// The observation intervals MTIE and TDEV were measured at, seconds:
+    /// those of [`TAUS_S`] that the sample interval and the series' length
+    /// allow, each rounded to a whole number of sample intervals (see
+    /// [`measured_tau`]). A tau shorter than one interval is left out, not
+    /// labelled with a tau it did not measure.
+    pub taus_s: Vec<f64>,
+    /// MTIE at `taus_s`, ns.
     pub mtie_ns: Vec<f64>,
-    /// TDEV at [`TAUS_S`], ns.
+    /// TDEV at `taus_s`, ns.
     pub tdev_ns: Vec<f64>,
     /// Time from start until |error| stays under 1 µs, seconds; `None` if
     /// it never does before the first event.
@@ -68,8 +74,18 @@ pub fn summarize(
     } else {
         mags[((mags.len() - 1) as f64 * 0.99) as usize]
     };
-    let mtie_ns = TAUS_S.iter().map(|t| mtie(steady, dt_s, *t)).collect();
-    let tdev_ns = TAUS_S.iter().map(|t| tdev(steady, dt_s, *t)).collect();
+    let (mut taus_s, mut mtie_ns, mut tdev_ns) = (Vec::new(), Vec::new(), Vec::new());
+    for t in TAUS_S {
+        if let (Some(tau), Some(m), Some(d)) = (
+            measured_tau(dt_s, t),
+            mtie(steady, dt_s, t),
+            tdev(steady, dt_s, t),
+        ) {
+            taus_s.push(tau);
+            mtie_ns.push(m);
+            tdev_ns.push(d);
+        }
+    }
     let end = ((settle_end_s / dt_s) as usize).min(tie_ns.len());
     let fw = w.min(freq_ppb.len());
     let fsteps: Vec<f64> = freq_ppb[fw..].windows(2).map(|p| p[1] - p[0]).collect();
@@ -79,6 +95,7 @@ pub fn summarize(
         rms_ns,
         p99_ns,
         max_ns,
+        taus_s,
         mtie_ns,
         tdev_ns,
         lock_1us_s: lock_time(&tie_ns[..end], dt_s, 1_000.0),
@@ -125,12 +142,28 @@ pub fn recoveries(tie_ns: &[f64], dt_s: f64, from_s: &[f64]) -> Vec<(Option<f64>
         .collect()
 }
 
+/// The observation interval actually measured when `tau_s` is asked of a
+/// series sampled every `dt_s`: the nearest whole number of intervals,
+/// or `None` when `tau_s` is shorter than one interval (it cannot be
+/// measured; rounding it up would report a longer tau under its label).
+pub fn measured_tau(dt_s: f64, tau_s: f64) -> Option<f64> {
+    window(dt_s, tau_s).map(|n| n as f64 * dt_s)
+}
+
+fn window(dt_s: f64, tau_s: f64) -> Option<usize> {
+    if dt_s.is_nan() || dt_s <= 0.0 || tau_s < dt_s * (1.0 - 1e-9) {
+        return None;
+    }
+    Some((tau_s / dt_s + 0.5) as usize)
+}
+
 /// Maximum time interval error over windows of `tau_s` (largest peak to
-/// peak of the time error in any window), ns.
-pub fn mtie(x: &[f64], dt_s: f64, tau_s: f64) -> f64 {
-    let n = (tau_s / dt_s + 0.5) as usize;
-    if n == 0 || x.len() <= n {
-        return 0.0;
+/// peak of the time error in any window), ns; `None` if `tau_s` is
+/// shorter than the sample interval or the series shorter than `tau_s`.
+pub fn mtie(x: &[f64], dt_s: f64, tau_s: f64) -> Option<f64> {
+    let n = window(dt_s, tau_s)?;
+    if x.len() <= n {
+        return None;
     }
     let mut maxq: VecDeque<usize> = VecDeque::new();
     let mut minq: VecDeque<usize> = VecDeque::new();
@@ -155,16 +188,17 @@ pub fn mtie(x: &[f64], dt_s: f64, tau_s: f64) -> f64 {
             best = best.max(x[maxq[0]] - x[minq[0]]);
         }
     }
-    best
+    Some(best)
 }
 
 /// Time deviation at `tau_s` (the standard estimator from second
-/// differences of window sums), ns.
-pub fn tdev(x: &[f64], dt_s: f64, tau_s: f64) -> f64 {
-    let n = (tau_s / dt_s + 0.5) as usize;
+/// differences of window sums), ns; `None` if `tau_s` is shorter than the
+/// sample interval or the series shorter than three of it.
+pub fn tdev(x: &[f64], dt_s: f64, tau_s: f64) -> Option<f64> {
+    let n = window(dt_s, tau_s)?;
     let len = x.len();
-    if n == 0 || len < 3 * n + 1 {
-        return 0.0;
+    if len < 3 * n + 1 {
+        return None;
     }
     let mut prefix = Vec::with_capacity(len + 1);
     prefix.push(0.0);
@@ -180,7 +214,7 @@ pub fn tdev(x: &[f64], dt_s: f64, tau_s: f64) -> f64 {
         let d = window(j + 2 * n) - 2.0 * window(j + n) + window(j);
         sum += d * d;
     }
-    sqrt(sum / (6.0 * (n * n) as f64 * count as f64))
+    Some(sqrt(sum / (6.0 * (n * n) as f64 * count as f64)))
 }
 
 /// Several runs (seeds) of one scenario combined: RMS and TDEV as the root
@@ -204,6 +238,7 @@ pub fn combine(runs: &[Summary]) -> Summary {
         rms_ns: rms(&|r| r.rms_ns),
         p99_ns: runs.iter().map(|r| r.p99_ns).sum::<f64>() / n,
         max_ns: runs.iter().map(|r| r.max_ns).fold(0.0, f64::max),
+        taus_s: runs.first().map_or(Vec::new(), |r| r.taus_s.clone()),
         mtie_ns: (0..k)
             .map(|i| runs.iter().map(|r| r.mtie_ns[i]).fold(0.0, f64::max))
             .collect(),
@@ -223,9 +258,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_tau_shorter_than_the_interval_is_left_out_not_mislabelled() {
+        let x: Vec<f64> = (0..1000).map(|i| i as f64).collect();
+        // Every 2 s: 1 s cannot be measured; 10 s and 100 s can.
+        assert_eq!(measured_tau(2.0, 1.0), None);
+        assert_eq!(mtie(&x, 2.0, 1.0), None);
+        assert_eq!(tdev(&x, 2.0, 1.0), None);
+        let s = summarize(&x, &x, 2.0, 0.0, 2000.0);
+        assert_eq!(s.taus_s, vec![10.0, 100.0]);
+        assert_eq!(s.mtie_ns.len(), 2);
+        // A tau that is not a whole number of intervals is reported at
+        // the one measured.
+        assert!((measured_tau(0.3, 1.0).unwrap() - 0.9).abs() < 1e-12);
+    }
+
+    #[test]
     fn mtie_of_a_ramp_is_its_slope_times_tau() {
         let x: Vec<f64> = (0..1000).map(|i| i as f64 * 2.0).collect();
-        assert_eq!(mtie(&x, 1.0, 10.0), 20.0);
+        assert_eq!(mtie(&x, 1.0, 10.0), Some(20.0));
     }
 
     #[test]
@@ -235,8 +285,8 @@ mod tests {
         // White phase noise: TDEV(n) = sigma / sqrt(n), from the estimator's
         // definition (each second difference of n-sample sums has variance
         // 6 n sigma^2).
-        let t1 = tdev(&x, 1.0, 1.0);
-        let t100 = tdev(&x, 1.0, 100.0);
+        let t1 = tdev(&x, 1.0, 1.0).unwrap();
+        let t100 = tdev(&x, 1.0, 100.0).unwrap();
         assert!((t1 - 1.0).abs() < 0.03, "{t1}");
         assert!((t100 - 0.1).abs() < 0.02, "{t100}");
     }

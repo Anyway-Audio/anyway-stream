@@ -605,7 +605,7 @@ pub fn run(sc: &Scenario, servo: &mut dyn Servo, seed: u64) -> Trace {
             if outage_open.is_none() {
                 outage_open = Some(t);
                 // Samples stopped: what a caller does on its timeout.
-                adj = servo.holdover_freq_ppb();
+                adj = servo.enter_holdover();
             }
         } else {
             if let Some(from) = outage_open.take() {

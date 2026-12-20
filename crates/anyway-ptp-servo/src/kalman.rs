@@ -126,6 +126,10 @@ pub struct KalmanServo {
     lo_len: u32,
     bias: f64,
     gated: u64,
+    rejected: u64,
+    /// The measurement variance it started from, ns²: the floor of the
+    /// estimate is a hundredth of it.
+    r_config: f64,
     /// A slow average of the free oscillator's estimated frequency, and
     /// the variance of the estimate around it (ppb, ppb²).
     y_mean: f64,
@@ -157,6 +161,8 @@ impl KalmanServo {
             lo_len: 0,
             bias: 0.0,
             gated: 0,
+            rejected: 0,
+            r_config: Self::default_r(&cfg, source),
             y_mean: 0.0,
             y_var: 0.0,
         }
@@ -183,6 +189,17 @@ impl KalmanServo {
     /// Samples not used because they fell outside the gate.
     pub fn gated(&self) -> u64 {
         self.gated
+    }
+
+    /// Samples refused because their offset or delay was not a finite
+    /// number (NaN or infinite).
+    pub fn rejected(&self) -> u64 {
+        self.rejected
+    }
+
+    /// The lowest measurement variance the estimate may reach, ns².
+    fn r_floor(&self) -> f64 {
+        (self.r_config / 100.0).max(R_FLOOR)
     }
 
     fn q(&self, dt: f64) -> [[f64; 2]; 2] {
@@ -256,9 +273,20 @@ fn sq(x: f64) -> f64 {
 
 impl Servo for KalmanServo {
     fn sample(&mut self, s: &Sample) -> Decision {
+        if !s.is_finite() {
+            // One NaN or infinity would poison the state for good: refuse
+            // it, keep the frequency, count it.
+            self.rejected += 1;
+            return Decision {
+                state: ServoState::Unlocked,
+                freq_ppb: self.freq,
+                step_ns: 0.0,
+            };
+        }
         if s.source != self.source && self.count == 0 {
             self.source = s.source;
             self.r = Self::default_r(&self.cfg, s.source);
+            self.r_config = self.r;
         }
         if !self.started {
             self.start(s);
@@ -348,9 +376,12 @@ impl Servo for KalmanServo {
         if use_it {
             if !confirmed_change && self.count > 3 {
                 // Measurement noise from the innovations.
-                let alpha = 1.0 / ((self.count - 3) as f64).min(128.0);
+                // At most 1/16 per sample at first (one small innovation
+                // must not set R to its floor and gate the good samples
+                // after it), down to 1/128.
+                let alpha = 1.0 / ((self.count - 3) as f64).clamp(16.0, 128.0);
                 let r_obs = nu * nu - p_prior;
-                self.r = ((1.0 - alpha) * self.r + alpha * r_obs).max(R_FLOOR);
+                self.r = ((1.0 - alpha) * self.r + alpha * r_obs).max(self.r_floor());
             }
             self.update(nu);
         }
@@ -403,10 +434,21 @@ impl Servo for KalmanServo {
         self.count = 0;
         self.q_scale = 1.0;
         self.r = Self::default_r(&self.cfg, self.source);
+        self.r_config = self.r;
     }
 
     fn freq_ppb(&self) -> f64 {
         self.freq
+    }
+
+    fn enter_holdover(&mut self) -> f64 {
+        // Set the holdover frequency in the model too: the rate error it
+        // estimates becomes zero (less any part the limit keeps), so that
+        // when samples return its prediction matches the clock.
+        let new = self.holdover_freq_ppb();
+        self.omega += new - self.freq;
+        self.freq = new;
+        new
     }
 
     fn holdover_freq_ppb(&self) -> f64 {
@@ -475,6 +517,173 @@ mod tests {
         assert!(k.uncertainty(0.0).unwrap() < 20.0);
         // In holdover the bound grows.
         assert!(k.uncertainty(1000.0).unwrap() > k.uncertainty(10.0).unwrap());
+    }
+
+    /// A clock `freq_err_ppb` fast, measured every `dt_s` with white
+    /// noise of `noise_ns`, steered by `k` for `n` samples: the true
+    /// errors after the first `skip`.
+    fn steer_loop(
+        k: &mut KalmanServo,
+        seed: u64,
+        n: usize,
+        dt_s: f64,
+        noise_ns: f64,
+        freq_err_ppb: f64,
+    ) -> (Vec<f64>, f64) {
+        let mut rng = crate::sim::Rng::new(seed);
+        k.set_interval(dt_s);
+        let mut theta = 3_000.0;
+        let mut freq = 0.0;
+        let mut errs = Vec::new();
+        for i in 0..n {
+            let d = k.sample(&Sample {
+                local_ns: (i as f64 * dt_s * 1e9) as i64,
+                offset_ns: theta + noise_ns * rng.gauss(),
+                delay_ns: None,
+                source: StampSource::Hardware,
+            });
+            if d.state == ServoState::Jump {
+                theta += d.step_ns;
+            }
+            freq = d.freq_ppb;
+            theta += (freq_err_ppb + freq) * dt_s;
+            errs.push(theta);
+        }
+        (errs, freq)
+    }
+
+    #[test]
+    fn one_small_early_innovation_does_not_collapse_the_measurement_noise() {
+        // Measurement noise of 30 ns, the configured guess 20 ns: over 60
+        // seeds no run may gate more than 1 % of its samples or end with
+        // an RMS error above the noise. (With the noise estimate's first
+        // step weighted 1, one small innovation set it to its floor and
+        // the gate then refused good samples in a third of the seeds.)
+        for seed in 0..60 {
+            let mut k = KalmanServo::new(KalmanConfig::default(), StampSource::Hardware, 0.0);
+            let (errs, _) = steer_loop(&mut k, seed, 4_000, 0.125, 30.0, 12_000.0);
+            let tail = &errs[800..];
+            let rms = (tail.iter().map(|e| e * e).sum::<f64>() / tail.len() as f64).sqrt();
+            assert!(k.gated() < 40, "seed {seed}: {} gated", k.gated());
+            assert!(rms < 30.0, "seed {seed}: RMS {rms:.1} ns");
+            let r = k.measurement_std_ns();
+            assert!(
+                r > 15.0 && r < 45.0,
+                "seed {seed}: noise estimate {r:.1} ns"
+            );
+        }
+    }
+
+    #[test]
+    fn a_non_finite_sample_is_refused_and_changes_nothing() {
+        let mut k = KalmanServo::new(KalmanConfig::default(), StampSource::Hardware, 0.0);
+        let (_, freq) = steer_loop(&mut k, 1, 400, 0.125, 10.0, 5_000.0);
+        let before = k.estimate().unwrap();
+        for bad in [
+            Sample {
+                local_ns: 401 * 125_000_000,
+                offset_ns: f64::NAN,
+                delay_ns: None,
+                source: StampSource::Hardware,
+            },
+            Sample {
+                local_ns: 402 * 125_000_000,
+                offset_ns: f64::INFINITY,
+                delay_ns: None,
+                source: StampSource::Hardware,
+            },
+            Sample {
+                local_ns: 403 * 125_000_000,
+                offset_ns: 0.0,
+                delay_ns: Some(f64::NAN),
+                source: StampSource::Hardware,
+            },
+        ] {
+            let d = k.sample(&bad);
+            assert_eq!(d.state, ServoState::Unlocked);
+            assert_eq!(d.freq_ppb, freq);
+        }
+        assert_eq!(k.rejected(), 3);
+        assert_eq!(k.estimate().unwrap(), before);
+        // And it goes on steering with good samples.
+        let d = k.sample(&Sample {
+            local_ns: 404 * 125_000_000,
+            offset_ns: before.offset_ns,
+            delay_ns: None,
+            source: StampSource::Hardware,
+        });
+        assert_eq!(d.state, ServoState::Locked);
+        assert!(d.freq_ppb.is_finite());
+        assert!(k.estimate().unwrap().offset_ns.is_finite());
+    }
+
+    #[test]
+    fn entering_holdover_sets_the_models_frequency_to_the_one_applied() {
+        // Steer a large offset out (so the frequency set holds a large
+        // steering part, omega = -theta/tau), then lose the samples.
+        let mut k = KalmanServo::new(
+            KalmanConfig {
+                steps: StepPolicy {
+                    first_step_threshold_ns: 0.0,
+                    ..StepPolicy::default()
+                },
+                ..KalmanConfig::default()
+            },
+            StampSource::Hardware,
+            0.0,
+        );
+        k.set_interval(0.125);
+        // 15 µs off with no step allowed: a dozen samples in, most of the
+        // frequency set is still steering that offset out.
+        let mut theta = 15_000.0;
+        let mut t = 0i64;
+        let mut freq = 0.0;
+        let dt = 125_000_000i64;
+        for _ in 0..12 {
+            let d = k.sample(&Sample {
+                local_ns: t,
+                offset_ns: theta,
+                delay_ns: None,
+                source: StampSource::Hardware,
+            });
+            freq = d.freq_ppb;
+            theta += (2_000.0 + freq) * 0.125;
+            t += dt;
+        }
+        let omega = k.estimate().unwrap().freq_error_ppb;
+        assert!(
+            omega.abs() > 100.0,
+            "the test needs a large steering part: {omega}"
+        );
+        let hold = k.enter_holdover();
+        assert_eq!(k.freq_ppb(), hold);
+        assert!((hold - (freq - omega)).abs() < 1e-9);
+        let e = k.estimate().unwrap();
+        assert!(
+            e.freq_error_ppb.abs() < 1e-9,
+            "model rate error {}",
+            e.freq_error_ppb
+        );
+        // 60 s without samples at the holdover frequency, then samples
+        // again: the model's prediction matches the clock (no gated
+        // samples, no change detected, offset still small).
+        for _ in 0..480 {
+            theta += (2_000.0 + hold) * 0.125;
+            t += dt;
+        }
+        let gated = k.gated();
+        for _ in 0..40 {
+            let d = k.sample(&Sample {
+                local_ns: t,
+                offset_ns: theta,
+                delay_ns: None,
+                source: StampSource::Hardware,
+            });
+            theta += (2_000.0 + d.freq_ppb) * 0.125;
+            t += dt;
+        }
+        assert_eq!(k.gated(), gated, "samples after holdover were refused");
+        assert!(theta.abs() < 200.0, "{theta}");
     }
 
     #[test]

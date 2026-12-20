@@ -18,7 +18,7 @@
 //! anyway-servo log SCENARIO [--seed N]  a simulated PI run, as ptp4l prints it
 //! ```
 
-use anyway_ptp_servo::metrics::{Summary, TAUS_S};
+use anyway_ptp_servo::metrics::Summary;
 use anyway_ptp_servo::replay::{self, ReplayConfig};
 use anyway_ptp_servo::report;
 use anyway_ptp_servo::{KalmanConfig, KalmanServo, PiConfig, PiServo, StampSource};
@@ -50,15 +50,7 @@ fn sim(args: &[String]) -> Result<(), String> {
     if args.iter().any(|a| a == "--write") {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/RESULTS.md");
         let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
-        let (Some(b), Some(e)) = (text.find(report::BEGIN), text.find(report::END)) else {
-            return Err(format!("{path}: markers not found"));
-        };
-        let new = format!(
-            "{}{}{}",
-            &text[..b],
-            generated,
-            &text[e + report::END.len()..]
-        );
+        let new = report::splice(&text, &generated).ok_or(format!("{path}: markers not found"))?;
         std::fs::write(path, new).map_err(|e| format!("{path}: {e}"))?;
         println!("wrote {path}");
     } else {
@@ -143,56 +135,66 @@ fn replay_cmd(args: &[String]) -> Result<(), String> {
         "Error against a {} s two-sided line fit to the unsteered clock (the stand-in for the truth), after {warmup} s:",
         cfg.smooth_s
     );
-    header();
+    let mut runs = Vec::new();
     if !free.free_running {
-        row(
+        runs.push((
             "linuxptp (recorded)",
-            &replay::summarize_offsets(&free.recorded_error_ns, &rec_freq, i, warmup),
-        );
+            replay::summarize_offsets(&free.recorded_error_ns, &rec_freq, i, warmup),
+        ));
     }
-    row(
+    runs.push((
         "PI (replayed)",
-        &replay::summarize_offsets(&rp.error_ns, &rp.freq_ppb, i, warmup),
-    );
-    row(
+        replay::summarize_offsets(&rp.error_ns, &rp.freq_ppb, i, warmup),
+    ));
+    runs.push((
         "Kalman (replayed)",
-        &replay::summarize_offsets(&rk.error_ns, &rk.freq_ppb, i, warmup),
-    );
+        replay::summarize_offsets(&rk.error_ns, &rk.freq_ppb, i, warmup),
+    ));
+    table(&runs);
     println!();
     println!("Measured offsets (noise included; a servo that chases noise looks better here), after {warmup} s:");
-    header();
+    let mut runs = Vec::new();
     if !free.free_running {
-        row(
+        runs.push((
             "linuxptp (recorded)",
-            &replay::summarize_offsets(&free.recorded_ns, &rec_freq, i, warmup),
-        );
+            replay::summarize_offsets(&free.recorded_ns, &rec_freq, i, warmup),
+        ));
     }
-    row(
+    runs.push((
         "PI (replayed)",
-        &replay::summarize_offsets(&rp.offset_ns, &rp.freq_ppb, i, warmup),
-    );
-    row(
+        replay::summarize_offsets(&rp.offset_ns, &rp.freq_ppb, i, warmup),
+    ));
+    runs.push((
         "Kalman (replayed)",
-        &replay::summarize_offsets(&rk.offset_ns, &rk.freq_ppb, i, warmup),
-    );
+        replay::summarize_offsets(&rk.offset_ns, &rk.freq_ppb, i, warmup),
+    ));
+    table(&runs);
     Ok(())
 }
 
-fn header() {
-    println!(
-        "| Run | RMS ns | p99 ns | max ns | MTIE {} s ns | TDEV {} s ns | Δf RMS ppb |",
-        taus(),
-        taus()
-    );
-    println!("|---|---:|---:|---:|---:|---:|---:|");
+/// The runs of one replay share the interval and the length, so the
+/// first one's measured taus label the columns.
+fn table(runs: &[(&str, Summary)]) {
+    header(runs.first().map_or(&[][..], |r| r.1.taus_s.as_slice()));
+    for (name, s) in runs {
+        row(name, s);
+    }
 }
 
-fn taus() -> String {
-    TAUS_S
-        .iter()
-        .map(|t| format!("{t:.0}"))
-        .collect::<Vec<_>>()
-        .join("/")
+fn header(taus_s: &[f64]) {
+    let taus = if taus_s.is_empty() {
+        "(none measurable)".to_string()
+    } else {
+        taus_s
+            .iter()
+            .map(|t| format!("{t}"))
+            .collect::<Vec<_>>()
+            .join("/")
+    };
+    println!(
+        "| Run | RMS ns | p99 ns | max ns | MTIE {taus} s ns | TDEV {taus} s ns | Δf RMS ppb |"
+    );
+    println!("|---|---:|---:|---:|---:|---:|---:|");
 }
 
 fn row(name: &str, s: &Summary) {

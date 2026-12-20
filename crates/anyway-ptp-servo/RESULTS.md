@@ -43,29 +43,29 @@ this table against the code (`tests/scenarios.rs`), so it cannot go stale.
 | Scenario | Servo | RMS ns | p99 ns | max ns | MTIE 1/10/100 s ns | TDEV 1/10/100 s ns | lock 1 µs / 100 ns s | recovery 1 µs / 100 ns s | holdover error (1σ predicted) ns | Δf RMS ppb |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | `hw-tcxo-lan` | PI | 19.3 | 56.9 | 114 | 132 / 151 / 157 | 11.4 / 5.02 / 1.50 | 0.2 / 3.5 | – | – | 105 |
-| `hw-tcxo-lan` | Kalman | 4.41 | 10.5 | 13.6 | 2.60 / 7.88 / 17.1 | 0.24 / 0.84 / 2.20 | 0.2 / 3.1 | – | – | 0.55 |
+| `hw-tcxo-lan` | Kalman | 4.41 | 10.5 | 13.6 | 2.60 / 7.89 / 17.1 | 0.24 / 0.84 / 2.20 | 0.2 / 1.8 | – | – | 0.55 |
 | `hw-xo-lan` | PI | 19.3 | 57.0 | 114 | 132 / 150 / 158 | 11.4 / 5.02 / 1.50 | 0.2 / 3.5 | – | – | 105 |
-| `hw-xo-lan` | Kalman | 6.46 | 16.2 | 21.2 | 8.27 / 25.1 / 32.7 | 0.76 / 2.96 / 2.20 | 0.2 / 3.1 | – | – | 1.78 |
+| `hw-xo-lan` | Kalman | 6.46 | 16.2 | 21.2 | 8.27 / 25.1 / 32.7 | 0.76 / 2.96 / 2.20 | 0.2 / 1.8 | – | – | 1.78 |
 | `hw-xo-lan-told-tcxo` | PI | 19.3 | 57.0 | 114 | 132 / 150 / 158 | 11.4 / 5.02 / 1.50 | 0.2 / 3.5 | – | – | 105 |
-| `hw-xo-lan-told-tcxo` | Kalman | 14.3 | 36.3 | 79.2 | 102 / 103 / 103 | 1.11 / 2.88 / 9.78 | 0.2 / 3.1 | – | – | 4.42 |
+| `hw-xo-lan-told-tcxo` | Kalman | 14.3 | 36.3 | 79.2 | 102 / 103 / 103 | 1.11 / 2.88 / 9.78 | 0.2 / 1.8 | – | – | 4.42 |
 | `hw-xo-loaded` | PI | 4175 | 19746 | 61753 | 60118 / 73294 / 73294 | 2303 / 1237 / 337 | 3598.8 / never | – | – | 22350 |
 | `hw-xo-loaded` | Kalman | 136 | 317 | 376 | 60.5 / 167 / 429 | 4.61 / 16.8 / 63.8 | 10.1 / 1176.4 | – | – | 11.1 |
 | `sw-xo-lan` | PI | 315 | 747 | 1205 | 777 / 1181 / 1598 | 58.5 / 113 / 60.7 | 225.4 / never | – | – | 561 |
-| `sw-xo-lan` | Kalman | 172 | 373 | 496 | 126 / 372 / 680 | 5.41 / 18.9 / 58.8 | 98.2 / 1118.9 | – | – | 13.2 |
+| `sw-xo-lan` | Kalman | 168 | 356 | 419 | 53.5 / 178 / 444 | 4.72 / 16.7 / 57.0 | 17.4 / 1260.9 | – | – | 11.4 |
 | `hw-xo-temp` | PI | 19.2 | 56.8 | 114 | 132 / 150 / 158 | 11.4 / 5.02 / 1.53 | 0.2 / 3.5 | – | – | 105 |
-| `hw-xo-temp` | Kalman | 10.2 | 40.7 | 115 | 106 / 106 / 138 | 1.47 / 3.56 / 4.48 | 0.2 / 3.1 | – | – | 4.80 |
+| `hw-xo-temp` | Kalman | 10.2 | 39.7 | 115 | 106 / 106 / 138 | 1.48 / 3.55 / 4.41 | 0.2 / 1.8 | – | – | 4.94 |
 | `hw-xo-loss` | PI | 23.8 | 73.9 | 213 | 226 / 294 / 294 | 14.2 / 6.42 / 1.93 | 0.6 / 32.0 | – | – | 96.7 |
-| `hw-xo-loss` | Kalman | 7.59 | 19.4 | 33.8 | 10.9 / 33.5 / 47.3 | 0.88 / 3.23 / 2.80 | 0.6 / 0.6 | – | – | 2.00 |
+| `hw-xo-loss` | Kalman | 7.58 | 19.4 | 33.8 | 9.78 / 30.0 / 47.2 | 0.86 / 3.18 / 2.80 | 0.6 / 1.1 | – | – | 1.94 |
 | `hw-xo-delay-step` | PI | 99.1 | 58.8 | 6513 | 6514 / 7157 / 7157 | 57.7 / 33.1 / 10.4 | 0.2 / 3.5 | 2.0 / 5.8 | – | 155 |
-| `hw-xo-delay-step` | Kalman | 6.46 | 16.2 | 21.2 | 8.27 / 25.1 / 32.7 | 0.76 / 2.96 / 2.19 | 0.2 / 3.1 | 0.0 / 0.0 | – | 1.78 |
+| `hw-xo-delay-step` | Kalman | 6.46 | 16.2 | 21.2 | 8.27 / 25.1 / 32.7 | 0.76 / 2.96 / 2.20 | 0.2 / 1.8 | 0.0 / 0.0 | – | 1.78 |
 | `hw-xo-leader-step` | PI | 1126 | 60.3 | 100009 | 100333 / 124272 / 124272 | 734 / 194 / 20.3 | 0.2 / 3.5 | 7.0 / 8.6 | – | 922 |
-| `hw-xo-leader-step` | Kalman | 1942 | 19.1 | 99999 | 100002 / 100101 / 100101 | 1090 / 767 / 265 | 0.2 / 3.1 | 3.1 / 5.0 | – | 1316 |
+| `hw-xo-leader-step` | Kalman | 1942 | 18.4 | 99999 | 100002 / 100055 / 100055 | 1090 / 767 / 265 | 0.2 / 1.8 | 3.1 / 4.6 | – | 1316 |
 | `hw-xo-asym` | PI | 207 | 257 | 314 | 132 / 150 / 158 | 11.4 / 5.02 / 1.50 | 1.6 / never | – | – | 105 |
 | `hw-xo-asym` | Kalman | 203 | 216 | 221 | 8.27 / 25.1 / 32.7 | 0.76 / 2.96 / 2.20 | 0.2 / never | – | – | 1.78 |
 | `hw-tcxo-holdover` | PI | 58674 | 110994 | 224059 | 224805 / 278387 / 278387 | 856 / 3257 / 10282 | 0.2 / 3.5 | 7.8 / 11.4 | 224059, 58904, 56227 | 1263 |
-| `hw-tcxo-holdover` | Kalman | 370 | 847 | 1220 | 1091 / 1213 / 1219 | 5.17 / 21.1 / 70.8 | 0.2 / 3.1 | 0.1 / 1.1 | 138 (841), 1096 (810), 1220 (1072) | 12.4 |
+| `hw-tcxo-holdover` | Kalman | 370 | 847 | 1220 | 1092 / 1212 / 1219 | 5.25 / 21.2 / 71.1 | 0.2 / 1.8 | 0.1 / 12.6 | 138 (837), 1097 (831), 1220 (966) | 12.5 |
 | `pps-tcxo` | PI | 10.6 | 27.1 | 41.9 | 48.9 / 67.9 / 79.1 | 8.27 / 3.72 / 0.96 | 2.0 / 2.0 | – | – | 20.3 |
-| `pps-tcxo` | Kalman | 2.56 | 7.13 | 8.98 | 1.14 / 6.60 / 13.4 | 0.09 / 0.76 / 1.33 | 2.0 / 2.0 | – | – | 0.18 |
+| `pps-tcxo` | Kalman | 2.55 | 7.16 | 8.98 | 1.05 / 6.61 / 13.4 | 0.09 / 0.75 / 1.33 | 2.0 / 2.0 | – | – | 0.17 |
 
 - `hw-tcxo-lan`: TCXO, hardware stamps, one lightly loaded switch; 3600 s at 0.125 s intervals, warm-up 300 s, start 150 µs off.
 - `hw-xo-lan`: crystal, hardware stamps, one lightly loaded switch; 3600 s at 0.125 s intervals, warm-up 300 s, start 150 µs off.
@@ -102,13 +102,13 @@ this table against the code (`tests/scenarios.rs`), so it cannot go stale.
 - **Holdover.** After 30 minutes without packets (TCXO), PI, which keeps
   the last frequency it set as ptp4l does, is off by 56 to 224 µs; the
   Kalman servo, which holds its estimate of the leader's rate, by 0.14 to
-  1.2 µs. Its predicted one-sigma error (0.81 to 1.07 µs) covers the real
+  1.2 µs. Its predicted one-sigma error (0.83 to 0.97 µs) covers the real
   error to within 1.4 σ in each run; PI predicts nothing. That prediction
   is what truthful clockAccuracy (study 5.1 f) is built from.
 - **Lock.** Both step on the second sample (within 1 µs at once). PI
-  takes 3.5 s to stay within 100 ns, the Kalman servo 3.1 s; after a
+  takes 3.5 s to stay within 100 ns, the Kalman servo 1.8 s; after a
   100 µs leader step the Kalman servo is back within 1 µs in 3.1 s and
-  100 ns in 5.0 s (PI: 7.0 and 8.6 s, overshooting by about 24 µs).
+  100 ns in 4.6 s (PI: 7.0 and 8.6 s, overshooting by about 24 µs).
 - **What neither can see.** A 400 ns path asymmetry biases both by
   −200 ns (IEEE 1588-2019 11.3 assumes a symmetric path); only a
   measured `delayAsymmetry` correction removes it.
@@ -128,7 +128,7 @@ stays current. Figures are compared within 2 % and 1 ns.
 - **TDEV at 100 s.** PI's high gain follows slow wander more tightly. The
   margin is under 1 ns where the Kalman is told the right oscillator
   (2.20 against 1.50 ns on a LAN, 1.33 against 0.96 ns on a PPS), but
-  larger during a temperature step (4.48 against 1.53 ns) and when told
+  larger during a temperature step (4.41 against 1.53 ns) and when told
   a TCXO's stability while running on a crystal (9.78 against 1.50 ns):
   the stated Allan deviation should be the datasheet's, not better.
 
@@ -170,7 +170,10 @@ millisecond times instead of the Sync grid). It prints:
    fed to `PiServo` open loop, and the largest and RMS difference from the
    `freq` linuxptp printed. This is the gate "PI matches linuxptp within
    noise" (study 5.6, stage 4). On a simulated log it is 0.72 ppb at most
-   (the first frequency estimate, from millisecond times).
+   (the first frequency estimate, from millisecond times). The gate is
+   unproven until it is run on real logs with linuxptp's servo closing
+   the loop (the bench, 2026-12-22): the simulated log is our own PI's
+   output, and the one real log in the tests is free-running.
 2. **Error against a stand-in for the truth**: a bench has no second
    reference, so the error is taken against a straight line fitted over
    16 s on either side of each sample of the unsteered clock. No causal
@@ -196,7 +199,8 @@ future ts2phc) owns a `Box<dyn Servo>` and, per Sync with a known delay:
    or an `Exchange` through `DelayFilter` for ptp4l's moving median);
 2. calls `Servo::sample` and applies the `Decision`: on `Jump` step the
    clock by `step_ns`, then set `freq_ppb` (to `clock_adjtime` on the PHC);
-3. when Syncs stop, sets `holdover_freq_ppb()` and announces from
+3. when Syncs stop, calls `enter_holdover()` once, sets the frequency it
+   returns, and announces from
    `uncertainty(elapsed)`; on a new leader, `reset()`.
 
 A follower that maps time and steers nothing (Stream on a laptop today)
