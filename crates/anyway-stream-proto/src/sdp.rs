@@ -983,8 +983,12 @@ impl StreamInfo {
         // The connection again at media level, where it governs (RFC 8866
         // clause 5.7) and where ST 2110-10 clause 8 shows it next to the
         // source filter; the session-level line above stays for receivers
-        // that read only that one.
-        write!(out, "c=IN IP4 {}/{}\r\n", self.destination, self.ttl)?;
+        // that read only that one. Not in a protected stream's description:
+        // its authentication tag covers the one connection that applies to
+        // the section, so a second line would go uncovered.
+        if profile != SECURE_PROFILE {
+            write!(out, "c=IN IP4 {}/{}\r\n", self.destination, self.ttl)?;
+        }
         write!(
             out,
             "a=rtpmap:{} {}/{}/{}\r\n",
@@ -2009,14 +2013,17 @@ mod tests {
         assert!(!session.iter().any(|l| l.starts_with("a=source-filter")));
         // Read back, the stream is the same one.
         assert_eq!(Sdp::parse(&text).unwrap().streams().remove(0), stream);
-        // And so in the secure form, which writes the same lines.
+        // The secure form keeps one `c=`, at session level: its
+        // authentication tag covers the connection that applies to the
+        // section, and a second line would be left uncovered.
         let mut secure = String::new();
         stream
             .write_sdp_secure(&mut secure, "QUJD", "QUJD")
             .unwrap();
+        assert_eq!(secure.matches("\r\nc=").count(), 1, "{secure}");
         let lines: Vec<&str> = secure.split("\r\n").collect();
         let m = lines.iter().position(|l| l.starts_with("m=")).unwrap();
-        assert_eq!(lines[m + 1], connection, "{secure}");
+        assert!(lines[..m].contains(&connection), "{secure}");
     }
 
     #[test]

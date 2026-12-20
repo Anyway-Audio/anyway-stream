@@ -73,9 +73,11 @@ is lost 5.43 to 5.45 s after the kill.
 ### Changed: a sent stream's description gives `c=` in the media section too
 
 `anyway-stream-proto`: `StreamInfo::to_sdp` and the other single-stream
-writers (`write_sdp`, `write_sdp_with`, `write_sdp_traceable`,
-`write_sdp_secure`) now write the `c=` line again right after `m=`, next
-to the `a=source-filter` line that was already there. The session-level
+writers (`write_sdp`, `write_sdp_with`, `write_sdp_traceable`) now write
+the `c=` line again right after `m=`, next to the `a=source-filter` line
+that was already there. `write_sdp_secure` does not: a protected stream's
+authentication tag covers the one connection that applies to the
+section, so its description keeps a single `c=`, at session level. The session-level
 `c=` is kept. RFC 8866 5.7 allows both; the media-level one governs, and
 it is the form ST 2110-10 8 shows. A reader that looks for `c=` only in
 the media section (the AMWA IS-05 test tool does) now finds it.
