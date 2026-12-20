@@ -188,6 +188,8 @@ pub struct PiServo {
     output_ppb: f64,
     /// The offset after the last decision was applied, ns.
     last_offset_ns: Option<f64>,
+    /// Samples refused because their offset or delay was not finite.
+    rejected: u64,
 }
 
 impl PiServo {
@@ -221,6 +223,7 @@ impl PiServo {
             integrator_ppb: current_freq_ppb,
             output_ppb: current_freq_ppb,
             last_offset_ns: None,
+            rejected: 0,
         };
         servo.update_gains();
         servo
@@ -229,6 +232,12 @@ impl PiServo {
     /// The proportional and integral gains now in use, per second.
     pub fn gains(&self) -> (f64, f64) {
         (self.kp, self.ki)
+    }
+
+    /// Samples refused because their offset or delay was not a finite
+    /// number (NaN or infinite).
+    pub fn rejected(&self) -> u64 {
+        self.rejected
     }
 
     fn update_gains(&mut self) {
@@ -313,14 +322,13 @@ impl PiServo {
 
 impl Servo for PiServo {
     fn sample(&mut self, s: &Sample) -> Decision {
-        if !s.offset_ns.is_finite() {
-            // Not a measurement: change nothing.
-            let state = match self.phase {
-                Phase::Collecting => ServoState::Unlocked,
-                Phase::Tracking => ServoState::Locked,
-            };
+        if !s.is_finite() {
+            // A NaN or infinite offset or delay is not a measurement: one
+            // would poison the integrator for good. Refuse it, keep the
+            // frequency, count it.
+            self.rejected += 1;
             return Decision {
-                state,
+                state: ServoState::Unlocked,
                 freq_ppb: self.output_ppb,
                 step_ns: 0.0,
             };
@@ -537,5 +545,47 @@ mod tests {
         let d = s.sample(&at(3_000_000_000, 10.0));
         assert_eq!(d.state, ServoState::Unlocked);
         assert_eq!(d.freq_ppb, i);
+    }
+
+    #[test]
+    fn a_non_finite_sample_is_refused_and_changes_nothing() {
+        // A clock 20 ppm fast, 8 Syncs a second, steered until locked.
+        let mut s = hw(StepPolicy::default());
+        s.set_interval(0.125);
+        let natural = 20_000.0;
+        let mut offset = 3_000.0;
+        let mut freq = 0.0;
+        for k in 0..400 {
+            let d = s.sample(&at(k * 125_000_000, offset));
+            if d.state == ServoState::Jump {
+                offset += d.step_ns;
+            }
+            freq = d.freq_ppb;
+            offset += (natural + freq) * 0.125;
+        }
+        let before = s.estimate().unwrap();
+        let integrator = s.integrator_ppb;
+        for bad in [
+            at(401 * 125_000_000, f64::NAN),
+            at(402 * 125_000_000, f64::INFINITY),
+            Sample {
+                delay_ns: Some(f64::NAN),
+                ..at(403 * 125_000_000, 0.0)
+            },
+        ] {
+            let d = s.sample(&bad);
+            assert_eq!(d.state, ServoState::Unlocked);
+            assert_eq!(d.freq_ppb, freq);
+            assert_eq!(d.step_ns, 0.0);
+        }
+        assert_eq!(s.rejected(), 3);
+        assert_eq!(s.freq_ppb(), freq);
+        assert_eq!(s.integrator_ppb, integrator);
+        assert_eq!(s.estimate().unwrap(), before);
+        // And it goes on steering with good samples.
+        let d = s.sample(&at(404 * 125_000_000, offset));
+        assert_eq!(d.state, ServoState::Locked);
+        assert!(d.freq_ppb.is_finite());
+        assert!(s.estimate().unwrap().offset_ns.is_finite());
     }
 }
