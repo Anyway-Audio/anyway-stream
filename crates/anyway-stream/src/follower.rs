@@ -963,6 +963,8 @@ struct Heard {
     stated_log: i8,
     /// How its last Announce ranks ([`Announce::rank`]).
     rank: Rank,
+    /// The grandmaster its last Announce names.
+    grandmaster: ClockIdentity,
 }
 
 // What the best master clock algorithm compares, as `Announce::rank` gives it.
@@ -1026,6 +1028,7 @@ impl ServeGuard {
             record.last_ns = now_ns;
             record.stated_log = stated_log;
             record.rank = announce.rank();
+            record.grandmaster = announce.grandmaster;
             return;
         }
         // Full: a clock heard fewest times goes, the one heard longest ago
@@ -1045,6 +1048,7 @@ impl ServeGuard {
             gaps: Gaps::default(),
             stated_log,
             rank: announce.rank(),
+            grandmaster: announce.grandmaster,
         });
     }
 
@@ -1067,6 +1071,13 @@ impl ServeGuard {
     /// so that a clock it now outranks does not hold it back.
     pub(crate) fn forget_not_better_than(&mut self, own: Rank) {
         self.heard.retain(|h| h.rank < own);
+    }
+
+    /// Forgets every clock whose last Announce names a grandmaster
+    /// `allowed` refuses: for a host's allow-list, under which such a clock
+    /// does not hold this one back.
+    pub(crate) fn forget_unlisted(&mut self, allowed: impl Fn(ClockIdentity) -> bool) {
+        self.heard.retain(|h| allowed(h.grandmaster));
     }
 
     /// Forgets `port`: a master found unusable ([`Follower::barred`]),
@@ -1521,6 +1532,38 @@ pub struct Follower {
     contested_said_at: Option<i64>,
     /// Whether the master was contested at its last Sync.
     was_contested: bool,
+    /// See [`Follower::counts`].
+    counts: Counts,
+    /// The Delay_Reqs sent lately and not yet answered: sequence and
+    /// departure, at most [`OUTSTANDING_DELAY_REQS`], each counted
+    /// missing once [`DELAY_RESP_WINDOW_NS`] has passed unanswered.
+    outstanding: VecDeque<(u16, i64)>,
+    /// logMessageInterval stated in the last Announce of the master
+    /// followed, and that master.
+    master_announce_log: Option<(PortIdentity, i8)>,
+}
+
+/// Delay_Reqs whose answers are watched for at once: more than are sent
+/// in [`DELAY_RESP_WINDOW_NS`] at the fastest rate asked (8 a second, with
+/// waits drawn up to twice that), so none is dropped unjudged in practice.
+const OUTSTANDING_DELAY_REQS: usize = 32;
+
+/// What the follower counted since it started, for a host to compare the
+/// rates of the master followed with the ones it states (SMPTE ER 1009
+/// 5.4 to 5.7): see [`Follower::counts`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Counts {
+    /// Delay_Reqs sent ([`Follower::delay_req_sent`]).
+    pub delay_reqs_sent: u64,
+    /// Delay_Reqs that got no Delay_Resp from the master followed within
+    /// [`DELAY_RESP_WINDOW_NS`] (1 s).
+    pub delay_resps_missing: u64,
+    /// Syncs from the port of whichever master was followed when they
+    /// came, before any check of their content or rate.
+    pub master_syncs: u64,
+    /// Announces from the port of whichever master was followed when they
+    /// came.
+    pub master_announces: u64,
 }
 
 impl Follower {
@@ -1586,6 +1629,9 @@ impl Follower {
             contested_said: None,
             contested_said_at: None,
             was_contested: false,
+            counts: Counts::default(),
+            outstanding: VecDeque::new(),
+            master_announce_log: None,
         }
     }
 
@@ -1607,6 +1653,8 @@ impl Follower {
             if self.master.as_ref().map(|m| m.port) == Some(header.source) {
                 // `parse` read octet 1's low four bits as versionPTP 2.
                 self.master_minor = Some((header.source, buf[1] >> 4));
+                self.master_announce_log = Some((header.source, header.log_interval));
+                self.counts.master_announces += 1;
             }
             return;
         }
@@ -1619,6 +1667,7 @@ impl Follower {
         }
         match message {
             Message::Sync { origin_ns } => {
+                self.counts.master_syncs += 1;
                 let copy = self.watch(&header, origin_ns, rx_local_ns) == Arrival::Copy;
                 if let Some(master) = self.master.as_mut() {
                     master.sync.stated_log = Some(header.log_interval);
@@ -1670,6 +1719,14 @@ impl Follower {
             } => {
                 if requesting != self.identity {
                     return;
+                }
+                // Answered, for the count of those missing, whether or not
+                // it is used.
+                if let Some(index) = self.outstanding.iter().position(|&(sequence, tx)| {
+                    sequence == header.sequence_id
+                        && (0..=DELAY_RESP_WINDOW_NS).contains(&rx_local_ns.saturating_sub(tx))
+                }) {
+                    self.outstanding.remove(index);
                 }
                 let Some((sequence, tx)) = self.pending_delay else {
                     return;
@@ -2718,6 +2775,7 @@ impl Follower {
                 });
             }
         }
+        self.count_missing(now_local_ns);
         self.master.as_ref()?;
         if self.fit.is_none() || now_local_ns < self.next_delay_req_ns {
             return None;
@@ -2854,6 +2912,81 @@ impl Follower {
     /// Reports when the Delay_Req with this sequence number left.
     pub fn delay_req_sent(&mut self, sequence: u16, tx_local_ns: i64) {
         self.pending_delay = Some((sequence, tx_local_ns));
+        self.counts.delay_reqs_sent += 1;
+        self.count_missing(tx_local_ns);
+        if self.outstanding.len() >= OUTSTANDING_DELAY_REQS {
+            self.outstanding.pop_front();
+            self.counts.delay_resps_missing += 1;
+        }
+        self.outstanding.push_back((sequence, tx_local_ns));
+    }
+
+    /// Counts the Delay_Reqs sent over [`DELAY_RESP_WINDOW_NS`] before
+    /// `now_ns` and still unanswered as missing, and forgets them.
+    fn count_missing(&mut self, now_ns: i64) {
+        while self
+            .outstanding
+            .front()
+            .is_some_and(|&(_, tx)| now_ns.saturating_sub(tx) > DELAY_RESP_WINDOW_NS)
+        {
+            self.outstanding.pop_front();
+            self.counts.delay_resps_missing += 1;
+        }
+    }
+
+    /// What was counted since this follower started ([`Counts`]); the
+    /// missing Delay_Resps as of the last [`Follower::poll_delay_req`] or
+    /// [`Follower::delay_req_sent`].
+    pub(crate) fn counts(&self) -> Counts {
+        self.counts
+    }
+
+    /// logMessageInterval the master followed states in its Syncs and in
+    /// its Announces, from the last of each since it was followed: `None`
+    /// with no master, or until one comes.
+    pub(crate) fn master_log_intervals(&self) -> (Option<i8>, Option<i8>) {
+        let Some(master) = self.master.as_ref() else {
+            return (None, None);
+        };
+        let announce = self
+            .master_announce_log
+            .filter(|(port, _)| *port == master.port)
+            .map(|(_, log)| log);
+        (master.sync.stated_log, announce)
+    }
+
+    /// Stops following the master, as when it is no longer allowed
+    /// (a host's allow-list): follows the master waiting to take over, if
+    /// one is, or else the best other qualified master, at once. Nothing
+    /// is said lost.
+    pub(crate) fn leave_master(&mut self, now_ns: i64) {
+        if self.master.take().is_some() {
+            self.reset_measurements();
+            self.follow_next(now_ns);
+        }
+    }
+
+    /// Forgets the master waiting to take over, and every other clock
+    /// heard, whose last Announce names a grandmaster `allowed` refuses.
+    pub(crate) fn forget_unlisted(&mut self, allowed: impl Fn(ClockIdentity) -> bool) {
+        if self
+            .candidate
+            .as_ref()
+            .is_some_and(|(c, _)| !allowed(c.announce.grandmaster))
+        {
+            self.candidate = None;
+        }
+        self.foreign.retain(|f| allowed(f.announce.grandmaster));
+    }
+
+    /// Forgets the master waiting to take over, if one is.
+    pub(crate) fn forget_candidate(&mut self) {
+        self.candidate = None;
+    }
+
+    /// The port of the master waiting to take over, if one is.
+    pub(crate) fn candidate_port(&self) -> Option<PortIdentity> {
+        self.candidate.as_ref().map(|(c, _)| c.port)
     }
 
     /// The current map from local time to PTP time, once any Sync has been

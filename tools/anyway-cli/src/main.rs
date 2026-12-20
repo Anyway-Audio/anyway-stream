@@ -23,7 +23,7 @@ use std::error::Error;
 use std::ffi::OsString;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -82,6 +82,9 @@ static PTP_MINOR_VERSION: AtomicU8 = AtomicU8::new(DEFAULT_PTP_MINOR_VERSION);
 static PTP_PROFILE_ST2059_2: AtomicBool = AtomicBool::new(false);
 /// Set from `--ptp-on-link-only` once, before any PTP service starts.
 static PTP_ON_LINK_ONLY: AtomicBool = AtomicBool::new(false);
+/// Set from `--ptp-max-step` once, before any PTP service starts, in
+/// milliseconds; 0 when not given (the step guard off).
+static PTP_MAX_STEP_MS: AtomicU64 = AtomicU64::new(0);
 
 /// The PTP profiles `--ptp-profile` takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -184,6 +187,14 @@ struct Cli {
     /// that came in on another interface is never heard
     #[arg(long, global = true)]
     ptp_on_link_only: bool,
+    /// Step guard (for `ptp`, `receive` and `send`): while the grandmaster
+    /// stays the same, a jump in its time larger than this many
+    /// milliseconds is not followed; the time held runs on and the jump is
+    /// reported. Restart to follow it. Off by default: a real grandmaster's
+    /// step is followed
+    #[arg(long, global = true, value_name = "MS",
+          value_parser = clap::value_parser!(u64).range(1..=3_600_000))]
+    ptp_max_step: Option<u64>,
     /// This machine's PTP clock identity, as eight hex bytes
     /// (02-00-00-FF-FE-00-00-01). By default it comes from the network
     /// card when --grandmaster is given, so it is the same on every run
@@ -715,6 +726,7 @@ fn run(cli: Cli) -> Result<()> {
     );
     PTP_PROFILE_ST2059_2.store(profile == PtpProfile::St2059_2, Ordering::Relaxed);
     PTP_ON_LINK_ONLY.store(cli.ptp_on_link_only, Ordering::Relaxed);
+    PTP_MAX_STEP_MS.store(cli.ptp_max_step.unwrap_or(0), Ordering::Relaxed);
     let lookup = match (cli.dns_domain, cli.dns_server) {
         (Some(domain), server) => {
             let server = match server {
@@ -1140,7 +1152,14 @@ fn ptp_config_with_profile(
     let mut config = ptp_config(options, no_serve || profile.follow_only(), minor_version);
     config.profile = profile;
     config.on_link_only = PTP_ON_LINK_ONLY.load(Ordering::Relaxed);
+    config.max_step_ns = max_step_ns(PTP_MAX_STEP_MS.load(Ordering::Relaxed));
     config
+}
+
+/// The step guard for `--ptp-max-step` given as `ms` milliseconds: off
+/// for 0 (not given).
+fn max_step_ns(ms: u64) -> Option<i64> {
+    (ms > 0).then(|| ms as i64 * 1_000_000)
 }
 
 /// Starts the PTP service the flags ask for (see [`ptp_config`]).
@@ -1994,6 +2013,14 @@ impl PtpNarration {
                 if count == 1 { "" } else { "s" },
                 time_words(slowest_send_ns.unsigned_abs())
             ),
+            PtpEvent::StepHeld { grandmaster, by_ns } => format!(
+                "PTP: grandmaster {grandmaster}'s time jumped by {}, beyond --ptp-max-step; \
+                 held, not followed (restart to follow it)",
+                signed_time(by_ns)
+            ),
+            PtpEvent::GrandmasterRefused { grandmaster } => {
+                format!("PTP: grandmaster {grandmaster} is not on the allow-list; not followed")
+            }
             PtpEvent::Resumed { slept_ns } => {
                 let then = if self.serving {
                     "stopped serving, listening again"
@@ -4931,6 +4958,14 @@ mod tests {
             },
         );
         say(&mut said, PtpEvent::Following { grandmaster: gm });
+        say(
+            &mut said,
+            PtpEvent::StepHeld {
+                grandmaster: gm,
+                by_ns: 1_000_000_000,
+            },
+        );
+        say(&mut said, PtpEvent::GrandmasterRefused { grandmaster: gm });
         assert_eq!(
             lines,
             [
@@ -4947,6 +4982,9 @@ mod tests {
                 "PTP: resumed after sleeping 276.000 s; stopped serving, listening again",
                 "PTP: time stepped by +276.000 s",
                 "PTP: following 10-10-10-10-10-10-10-10",
+                "PTP: grandmaster 10-10-10-10-10-10-10-10's time jumped by +1.000 s, beyond \
+                 --ptp-max-step; held, not followed (restart to follow it)",
+                "PTP: grandmaster 10-10-10-10-10-10-10-10 is not on the allow-list; not followed",
             ]
         );
     }
@@ -5023,6 +5061,24 @@ mod tests {
         assert!(parsed(&["ptp", "--ptp-on-link-only"]).unwrap());
         assert!(parsed(&["--ptp-on-link-only", "receive", "x"]).unwrap());
         assert!(!PtpConfig::follow(0).on_link_only);
+    }
+
+    #[test]
+    fn the_ptp_step_guard_is_off_unless_asked() {
+        let parsed = |args: &[&str]| {
+            Cli::try_parse_from([&["anyway"], args].concat()).map(|cli| cli.ptp_max_step)
+        };
+        assert_eq!(parsed(&["ptp"]).unwrap(), None);
+        assert_eq!(parsed(&["ptp", "--ptp-max-step", "5"]).unwrap(), Some(5));
+        assert_eq!(
+            parsed(&["--ptp-max-step", "100", "receive", "x"]).unwrap(),
+            Some(100)
+        );
+        assert!(parsed(&["ptp", "--ptp-max-step", "0"]).is_err());
+        assert!(parsed(&["ptp", "--ptp-max-step", "-1"]).is_err());
+        assert_eq!(max_step_ns(0), None);
+        assert_eq!(max_step_ns(5), Some(5_000_000));
+        assert!(PtpConfig::follow(0).max_step_ns.is_none());
     }
 
     #[test]

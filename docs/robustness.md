@@ -87,6 +87,10 @@ states are not evidence of which network a packet came from there.
 | PTP signs of an identity twin | 2 (`CLASH_EVIDENCE`) | oldest dropped | only "two within 4 s" is asked |
 | PTP Sync samples, delays, gaps | 2048 (and 16 s: 16 s of Syncs at 128 a second, ST 2059-2's fastest), 16, 4 | oldest dropped | the fit's window |
 | PTP events kept | 64 | oldest dropped, gap shown in the sequence | readers poll often |
+| PTP grandmaster allow-list | `MAX_ALLOWED_GRANDMASTERS` = 64 identities, a fixed array (off by default) | `TooManyGrandmasters`, nothing changed | a network has a few grandmasters; fixed so `PtpConfig` stays `Copy` |
+| PTP grandmasters refused, shown | 8 (`REFUSED_KEPT`), each forgotten 60 s after it was last heard; `PtpEvent::GrandmasterRefused` at most once a minute per identity and 8 a minute in all | the one heard longest ago goes; events beyond the 8 a minute not said (still listed) | a flood of made-up identities fills neither the table nor the events |
+| PTP Delay_Reqs awaiting an answer, for `delay_resps_missing` | 32, each counted missing 1 s after it left unanswered | the oldest counted missing and dropped | the fastest rate asked (8 a second, waits up to twice that) sends fewer in 1 s |
+| PTP worse Announces from the master followed | 2 in a row (distinct sequenceIds, no better one between) before a clock that may serve takes the role over; the same for Announces naming an unlisted grandmaster before the master is left | one is counted, nothing changes | one stray or forged Announce changes nothing (SMPTE ER 1009 5.11) |
 | PTP Syncs measured | from the master followed: a token bucket of 512 a second (refilled steadily, holding a second's worth) for new Syncs and another for exact copies of Syncs already heard, spent when a measurement is made (a one-step Sync, or a two-step one once its Follow_Up pairs with it); up to 64 two-step Syncs held for their Follow_Ups at once, and 64 Follow_Ups read before their Syncs, paired by sequenceId (each list made once at its full size) | dropped and counted (`syncs_refused`) | a bound on the work a flood causes only: four times ST 2059-2's fastest rate, so a forger at 256 measurable Syncs a second, in a burst or spread out, leaves room for every Sync of an honest master at up to 128 a second; two-step Syncs that no Follow_Up completes spend nothing; it bounds measurements, not packets: each Sync or Follow_Up still costs a fixed amount of work to read and watch (a scan of at most 64 messages and 64 held); which Syncs are measured is otherwise as in 0.1.0-beta.1 |
 | PTP contest detection | 64 messages and 4 numberings remembered; contested on 4 conflicts (one sequenceId, two contents, within 100 ms), two numberings each advancing 8 times since the later began, or 16 numberings begun, within 2 s | the oldest forgotten | detection only: what is measured does not change |
 | PTP path delay | -1 ms to 10 ms, answer within 1 s of its request | not used, counted (`delay_resps_refused`) | one way across a LAN is under a ms to a few; 10 ms is the widest lock bound |
@@ -381,3 +385,57 @@ saying `NoSync`.
 
 The numbers (8 intervals; 10 s to 60 s; 10 minutes) are for the
 owner to confirm (release gate P-B-21).
+
+## Opt-in PTP controls (SMPTE ER 1009)
+
+Two controls are off by default, because each can stop a real
+grandmaster being followed; [trust-and-the-network.md](trust-and-the-network.md)
+says what they guard against and what they do not.
+
+**The allow-list** (`PtpConfig::allowed_grandmasters`) is checked on
+every Announce before anything else reads it: an Announce naming an
+unlisted grandmaster is not given to the follower (so it never
+qualifies, is never a master waiting to take over, and is never
+followed), not recorded by the guard that holds a clock back from
+serving, and not shown as a lesser clock. This clock's own identity
+always counts as listed. A master followed that names an unlisted
+grandmaster is left at its second such Announce in a row; one forged
+Announce changes nothing. When the list changes, the follower's records
+and the guard's that it refuses are forgotten, and a master followed that
+it refuses is left at once: the best other listed master already
+qualified is followed at once (measured afresh), or, with none, this
+clock serves carrying on the time it followed (if it was locked), once
+the guard lets it.
+
+**The step guard** (`PtpConfig::max_step_ns`) acts where a new time meets
+the one given before, the same place that decides between a slew and a
+`TimeStepped`. How it composes with the rules already there:
+
+- A measurement more than 50 ms from the fit is dropped unless three come
+  in a row (`STEP_STRIKES`); the third restarts the measurements, and
+  the follower locks again on the new time. A smaller step withdraws the
+  lock through the lock windows (one window of 8 all on one side). Either
+  way the time given stops, and the next lock is joined to the old time.
+  With the guard on, that join holds a change beyond the limit while
+  the grandmaster's identity is unchanged: `PtpEvent::StepHeld`, and the
+  old time is given on at the master's rate. So a step must first pass
+  the three strikes, then the guard.
+- A false lock (`PtpEvent::LockFailed`: two Syncs 50 ms or more off a
+  lock claimed within 16 s) withdraws the time in the same way; the next
+  lock is judged by the guard against the time given before, which may
+  be the false lock's own. A false lock that was itself a jump beyond the
+  limit was held when it was claimed, so it is never given.
+- While a step is held the follower keeps measuring. The hold ends
+  without a step if the master's time comes back within the limit (the
+  usual slew joins them); it ends with a `TimeStepped` when the host
+  accepts it (`PtpService::accept_step`), or when the guard is turned off
+  or raised past it. It ends, and the time is joined as usual, when the
+  grandmaster changes (a new grandmaster is followed as ever) or this
+  clock stops following (it then carries on the held time if it serves).
+- After a sleep the first time given is always a step (the local clock
+  stopped, not the master's), and the guard does not hold it.
+- Differences under 1 ms are slewed, never stepped, and the guard's
+  limit is taken as at least 1 ms.
+- `ClockStatus::locked` stays true while a step is held: the follower is
+  locked to its master; the time given is the held one.
+

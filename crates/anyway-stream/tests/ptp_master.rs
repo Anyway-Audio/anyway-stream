@@ -1205,3 +1205,53 @@ fn a_live_sender_says_traceable_time_while_its_grandmaster_does_on_both_legs() {
     );
     drop(server);
 }
+
+#[test]
+#[ignore = "two processes serving PTP on loopback; set ANYWAY_STREAM_PTP_TESTS=1 and pass --ignored"]
+fn a_clock_with_an_allow_list_does_not_follow_an_unlisted_master_until_the_list_is_off() {
+    if !enabled() {
+        return;
+    }
+    let base = 42050;
+    // The child serves, with the better identity.
+    let server = Server::spawn(SERVER, base, 40);
+    server.wait_serving(15);
+    let mut config = PtpConfig::serve_if_alone(0);
+    config.allowed_grandmasters =
+        Some(anyway_stream::ordinary_clock::AllowedGrandmasters::new(&[]).unwrap());
+    let clock = start(base, config, FOLLOWER);
+    // Not followed: this clock serves beside it, saying why.
+    let started = mono_ns();
+    while !clock.status().serving() {
+        assert!(mono_ns() - started < 15 * SECOND, "did not serve");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let child = ClockIdentity([SERVER; 8]);
+    let status = clock.status();
+    assert!(status
+        .refused_grandmasters
+        .iter()
+        .flatten()
+        .any(|refused| refused.grandmaster == child));
+    let mut cursor = 0;
+    let events: Vec<PtpEvent> = clock
+        .events(&mut cursor)
+        .into_iter()
+        .map(|t| t.event)
+        .collect();
+    assert!(
+        events.contains(&PtpEvent::GrandmasterRefused { grandmaster: child }),
+        "{events:?}"
+    );
+    // The list off: the child qualifies and is followed.
+    clock.set_allowed_grandmasters(None).unwrap();
+    let off = mono_ns();
+    while !(clock.status().locked() && clock.status().grandmaster() == Some(child)) {
+        assert!(
+            mono_ns() - off < 20 * SECOND,
+            "did not follow the child once the list was off"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(clock.status().role, Role::Follower);
+}
