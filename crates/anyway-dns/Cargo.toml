@@ -26,7 +26,7 @@ readme = "README.md"
 # `SIO_UDP_CONNRESET` off).
 [dependencies]
 socket2 = { version = "0.5", features = ["all"], optional = true }
-if-addrs = { version = "0.13", optional = true }
+if-addrs = { version = "0.16", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = { version = "0.2", optional = true }
