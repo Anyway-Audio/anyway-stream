@@ -22,7 +22,7 @@ anyway-stream = { path = "../../crates/anyway-stream", version = "=0.1.0-beta.6"
 anyway-dns = { path = "../../crates/anyway-dns", version = "=0.1.0-beta.3", features = ["std"] }
 clap = { version = "4", features = ["derive"] }
 ctrlc = { version = "3", features = ["termination"] }
-toml = "0.8"
+toml = "1.2"
 serde = { version = "1", features = ["derive"] }
 anyway-card-bridge = { path = "../../crates/anyway-card-bridge", version = "=0.1.0-beta.6" }
 anyway-stream-audio = { path = "../../crates/anyway-stream-audio", version = "=0.1.0-beta.6" }
