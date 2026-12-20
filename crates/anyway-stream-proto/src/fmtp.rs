@@ -17,6 +17,10 @@
 //! line is read as ST 2110 says to: every channel Undefined, and the
 //! timestamps `NEW`.
 
+use alloc::{
+    string::{String, ToString},
+    vec::Vec,
+};
 use core::fmt;
 
 /// The most groups a channel order is read with: one per channel of the
@@ -166,7 +170,7 @@ impl fmt::Display for ChannelOrderError {
     }
 }
 
-impl std::error::Error for ChannelOrderError {}
+impl core::error::Error for ChannelOrderError {}
 
 impl ChannelOrder {
     /// The order of the groups given, first channel first.

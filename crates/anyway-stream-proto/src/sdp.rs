@@ -8,8 +8,12 @@
 //! [`Sdp`] is the description as written. [`StreamInfo`] is the view a
 //! receiver needs of one audio stream, and can be turned back into SDP.
 
+use alloc::{
+    string::{String, ToString},
+    vec::Vec,
+};
 use core::fmt;
-use std::net::Ipv4Addr;
+use core::net::Ipv4Addr;
 
 use crate::fmtp::FormatParameters;
 use crate::pcm::Encoding;
@@ -27,7 +31,7 @@ impl fmt::Display for SdpError {
     }
 }
 
-impl std::error::Error for SdpError {}
+impl core::error::Error for SdpError {}
 
 /// The most media sections a description may have. AES67 sessions have
 /// one, or two for a redundant pair (ST 2022-7); RAVENNA allows a few
@@ -627,7 +631,7 @@ impl Sdp {
         // believed: 1 ms is taken instead.
         let frames_per_packet = attribute("ptime")
             .and_then(|p| p.trim().parse::<f64>().ok())
-            .map(|ms| (ms * sample_rate as f64 / 1000.0).round() as u32)
+            .map(|ms| crate::round_f64(ms * sample_rate as f64 / 1000.0) as u32)
             .filter(|&frames| frames > 0 && frames <= sample_rate)
             .unwrap_or((sample_rate / 1000).max(1));
 
@@ -1203,7 +1207,7 @@ impl fmt::Display for DupError {
     }
 }
 
-impl std::error::Error for DupError {}
+impl core::error::Error for DupError {}
 
 impl Media {
     /// The section's `a=mid` (RFC 5888 clause 4): the value of its first

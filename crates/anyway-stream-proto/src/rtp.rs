@@ -30,7 +30,7 @@ impl fmt::Display for RtpError {
     }
 }
 
-impl std::error::Error for RtpError {}
+impl core::error::Error for RtpError {}
 
 /// The fixed fields of an RTP header (RFC 3550, 5.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

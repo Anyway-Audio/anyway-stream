@@ -48,7 +48,8 @@ jobs:
         with:
           toolchain: stable
           components: rustfmt, clippy
-          # A target with no standard library, to build anyway-dns on.
+          # A target with no standard library, to build anyway-dns and
+          # anyway-stream-proto on.
           targets: thumbv7em-none-eabihf
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       # By package: `--all` would also take in macos-driver/, which is
@@ -141,8 +142,10 @@ jobs:
           cargo test -p anyway-stream --features test-hooks --test ravenna_loopback -- --ignored --nocapture
           cargo test -p anyway-bench --features test-hooks --test loopback -- --ignored --nocapture --test-threads=1
           cargo test -p anyway-stream --test sync_failure -- --ignored --nocapture
-      - name: anyway-dns builds without the standard library
-        run: cargo build -p anyway-dns --target thumbv7em-none-eabihf
+      # A Cortex-M4F target has no `std`, so a `std` use in either crate
+      # (or in a dependency it gains) fails the build. Both need `alloc`.
+      - name: anyway-dns and anyway-stream-proto build without the standard library
+        run: cargo build -p anyway-dns -p anyway-stream-proto --target thumbv7em-none-eabihf --no-default-features
       # Every published crate that builds here, each with the features it
       # documents (anyway-dns with and without `std`; the command with
       # the PipeWire card). The card bridge has its own step below.
@@ -568,6 +571,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
         with:
           toolchain: "1.88"
+          targets: thumbv7em-none-eabihf
       - name: Toolchain 1.85, with a target with no standard library
         run: rustup toolchain install 1.85 --profile minimal --target thumbv7em-none-eabihf
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -583,6 +587,8 @@ jobs:
           cargo +1.85 check -p anyway-dns --all-targets --all-features
           cargo +1.85 check -p anyway-dns --all-targets
           cargo +1.85 check -p anyway-dns --target thumbv7em-none-eabihf
+      - name: anyway-stream-proto on 1.88, without the standard library
+        run: cargo +1.88 check -p anyway-stream-proto --target thumbv7em-none-eabihf
 
   # cargo-deny against deny.toml, for both workspaces: advisories
   # (RustSec: a vulnerability, an unmaintained or unsound crate, a yanked

@@ -312,7 +312,7 @@ pub fn encode_f32_counted(encoding: Encoding, samples: &[f32], out: &mut [u8]) -
         Encoding::L16 => {
             let count = samples.len().min(out.len() / 2);
             for (sample, bytes) in samples.iter().zip(out.as_chunks_mut::<2>().0.iter_mut()) {
-                let value = (sample * 32_768.0).round().clamp(-32_768.0, 32_767.0) as i16;
+                let value = crate::round_f32(sample * 32_768.0).clamp(-32_768.0, 32_767.0) as i16;
                 bytes.copy_from_slice(&value.to_be_bytes());
             }
             encoded.bytes = count * 2;
@@ -320,9 +320,8 @@ pub fn encode_f32_counted(encoding: Encoding, samples: &[f32], out: &mut [u8]) -
         Encoding::L24 => {
             let count = samples.len().min(out.len() / 3);
             for (sample, bytes) in samples.iter().zip(out.as_chunks_mut::<3>().0.iter_mut()) {
-                let value = (sample * 8_388_608.0)
-                    .round()
-                    .clamp(-8_388_608.0, 8_388_607.0) as i32;
+                let value =
+                    crate::round_f32(sample * 8_388_608.0).clamp(-8_388_608.0, 8_388_607.0) as i32;
                 bytes.copy_from_slice(&value.to_be_bytes()[1..]);
             }
             encoded.bytes = count * 3;
@@ -333,7 +332,8 @@ pub fn encode_f32_counted(encoding: Encoding, samples: &[f32], out: &mut [u8]) -
             // for the odd sample that follows, or for padding.
             let count = samples.len().min(out.len() * 2 / 5);
             for (i, sample) in samples[..count].iter().enumerate() {
-                let value = (sample * 524_288.0).round().clamp(-524_288.0, 524_287.0) as i32;
+                let value =
+                    crate::round_f32(sample * 524_288.0).clamp(-524_288.0, 524_287.0) as i32;
                 let raw = value as u32 & 0x000f_ffff;
                 let at = i / 2 * 5;
                 if i % 2 == 0 {

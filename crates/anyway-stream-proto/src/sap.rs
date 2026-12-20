@@ -4,8 +4,9 @@
 //! Session Announcement Protocol (RFC 2974), IPv4 and IPv6 origins,
 //! without authentication, encryption or compression.
 
+use alloc::vec::Vec;
 use core::fmt;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 /// The UDP port announcements are sent to.
 pub const PORT: u16 = 9875;
@@ -39,7 +40,7 @@ impl fmt::Display for SapError {
     }
 }
 
-impl std::error::Error for SapError {}
+impl core::error::Error for SapError {}
 
 /// A SAP packet (RFC 2974).
 ///
@@ -208,7 +209,7 @@ mod tests {
         let packet = super::SapPacket {
             deletion: false,
             id_hash: 1,
-            origin: std::net::IpAddr::from([192, 0, 2, 1]),
+            origin: core::net::IpAddr::from([192, 0, 2, 1]),
             payload_type: None,
             payload: &sdp,
         };
