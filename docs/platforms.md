@@ -30,7 +30,7 @@ the command: they stay alpha, and change on their own schedule. How to
 build and use them is unchanged: [macos-driver/docs/sound-card.md](../macos-driver/docs/sound-card.md)
 and [linux-sound-card.md](linux-sound-card.md).
 
-**Versions.** The path was alpha.N, now `0.1.0-beta.5`, then release
+**Versions.** The path was alpha.N, now `0.1.0-beta.6`, then release
 candidates, then 1.0. 1.0 needs ST 2110-30, ST 2022-7 and Windows support.
 ST 2110-30 is built: levels A to CX for sending and receiving, with the
 ST 2059-2 follower profile, against hardware at Level A only (48 kHz,

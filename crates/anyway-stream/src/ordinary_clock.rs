@@ -430,6 +430,10 @@ const UTC_OFFSET_S: i16 = 37;
 /// the class to use when no other applies, 255 being slave-only
 /// (IEEE 1588-2019 7.6.2.5, Table 4; 1588-2008 Table 5).
 const CLASS_DEFAULT: u8 = 248;
+/// clockClass of a slave-only clock (IEEE 1588-2008 7.6.2.4, Table 5;
+/// 1588-2019 7.6.2.5, Table 4): what a clock that only follows
+/// ([`ClockConfig::master_capable`] false) reports of itself.
+const CLASS_SLAVE_ONLY: u8 = 255;
 /// clockAccuracy "unknown", for when no estimate can be made (IEEE
 /// 1588-2019 7.6.2.6, Table 5; 1588-2008 Table 6).
 const ACCURACY_UNKNOWN: u8 = 0xfe;
@@ -1561,7 +1565,8 @@ pub struct ClockStatus {
     pub management: ManagementCounts,
     /// The quality this clock announces now ([`OrdinaryClock::quality`]):
     /// the offsetScaledLogVariance is measured once the clock has followed
-    /// a better clock for half a minute.
+    /// a better clock for half a minute. A clock that only follows
+    /// announces nothing; its clockClass here is 255 (slave-only).
     pub quality: ClockQuality,
     /// How steady this machine's clock is, as measured.
     pub steadiness: Steadiness,
@@ -1972,10 +1977,20 @@ impl OrdinaryClock {
     /// when that leaves the variance not computed (0xFFFF), the one
     /// measured against a better clock it followed (see
     /// [`crate::steadiness`] and [`ClockStatus::steadiness`]).
+    ///
+    /// A clock that only follows ([`ClockConfig::master_capable`] false,
+    /// as under `--no-serve` or a follow-only profile) announces nothing,
+    /// and its clockClass is 255 whatever was configured (IEEE 1588-2008
+    /// 7.6.2.4, Table 5; 1588-2019 7.6.2.5, Table 4): so its
+    /// DEFAULT_DATA_SET, its PARENT_DATA_SET while it follows no one, and
+    /// [`ClockStatus::quality`] say.
     pub fn quality(&self) -> ClockQuality {
         let mut quality = self.config.quality;
         if quality.offset_scaled_log_variance == crate::steadiness::NOT_COMPUTED {
             quality.offset_scaled_log_variance = self.reported_variance.value();
+        }
+        if !self.config.master_capable {
+            quality.clock_class = CLASS_SLAVE_ONLY;
         }
         quality
     }
@@ -2079,7 +2094,11 @@ impl OrdinaryClock {
             AES67_PROFILE, DELAY_MECHANISM_E2E, ST2059_2_PROFILE,
         };
         let quality = self.quality();
-        let own = self.own_announce();
+        // As the clock is now: a slave-only clock's class is 255.
+        let own = Announce {
+            clock_class: quality.clock_class,
+            ..self.own_announce()
+        };
         let followed = match self.role {
             Role::Follower => self.follower.master_announce(),
             _ => None,
@@ -5711,6 +5730,65 @@ mod tests {
         network.run(20.0);
         assert_eq!(network.role(0), Role::Listening);
         assert!(network.clocks[0].poll(network.now).is_empty());
+    }
+
+    /// IEEE 1588-2008 7.6.2.4 Table 5 and 9.2.2; 1588-2019 7.6.2.5 Table
+    /// 4 (backlog F70): a slave-only clock (`--no-serve`, and any clock
+    /// under the ST 2059-2 slave-only profile) reports clockClass 255 in
+    /// its DEFAULT_DATA_SET, in its PARENT_DATA_SET while it follows no
+    /// one, and in its status; and it never sends an Announce, alone or
+    /// following. A clock that may serve keeps its configured 248.
+    #[test]
+    fn a_slave_only_clock_reports_class_255_and_never_announces() {
+        use ptp::management::{id, DefaultDs, ParentDs};
+        let ask = |clock: &mut OrdinaryClock, asked, now| {
+            let reply = clock.handle_message(&management_get(0, asked), now);
+            management_data(&reply, asked)
+        };
+        let mut st = config(3, true, 128);
+        st.profile = PtpProfile::St2059_2;
+        for (case, config) in [("no serve", config(3, false, 128)), ("ST 2059-2", st)] {
+            let mut alone = OrdinaryClock::new(config, ClockModel::fixed(0, 0));
+            let default = DefaultDs::parse(&ask(&mut alone, id::DEFAULT_DATA_SET, 0)).unwrap();
+            assert!(default.slave_only, "{case}");
+            assert_eq!(default.clock_class, 255, "{case}");
+            let parent = ParentDs::parse(&ask(&mut alone, id::PARENT_DATA_SET, 0)).unwrap();
+            assert_eq!(parent.grandmaster_class, 255, "{case}");
+            assert_eq!(alone.status().quality.clock_class, 255, "{case}");
+
+            // Alone, then following a master: nothing it sends is an
+            // Announce.
+            let mut network = Network::new(vec![OrdinaryClock::new(
+                config,
+                ClockModel::fixed(0, 5_000_000_000),
+            )]);
+            network.run(20.0);
+            network.clocks.push(clock(1, true, 100, 1_000));
+            network.running.push(true);
+            network.run(20.0);
+            assert_eq!(network.role(0), Role::Follower, "{case}");
+            assert!(network.clocks[0].status().locked(), "{case}");
+            let own = config.identity;
+            let announced = network.sent.iter().any(|bytes| {
+                matches!(
+                    ptp::parse(bytes),
+                    Ok((header, Message::Announce(_))) if header.source == own
+                )
+            });
+            assert!(!announced, "{case}");
+            let now = network.now;
+            let default =
+                DefaultDs::parse(&ask(&mut network.clocks[0], id::DEFAULT_DATA_SET, now)).unwrap();
+            assert_eq!(default.clock_class, 255, "{case}");
+            // Following, its parent's quality is the master's.
+            let parent =
+                ParentDs::parse(&ask(&mut network.clocks[0], id::PARENT_DATA_SET, now)).unwrap();
+            assert_eq!(parent.grandmaster_class, 248, "{case}");
+        }
+        let mut serving = clock(1, true, 128, 1_000);
+        let default = DefaultDs::parse(&ask(&mut serving, id::DEFAULT_DATA_SET, 0)).unwrap();
+        assert!(!default.slave_only);
+        assert_eq!(default.clock_class, 248);
     }
 
     /// A Delay_Req from `last`'s port 1, numbered `sequence`.

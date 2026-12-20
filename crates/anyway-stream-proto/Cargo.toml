@@ -6,8 +6,9 @@ license.workspace = true
 # paradiso-proto was published to 0.1.0-beta.2 (its API frozen from beta.1,
 # docs/stability.md); this crate, first published as 0.1.0-beta.3, adds to it
 # (additions only); 0.1.0-beta.4 changes only what Debug prints;
-# 0.1.0-beta.5 adds the `fmtp` module, SDP writers and `ptp::Rank`.
-version = "0.1.0-beta.5"
+# 0.1.0-beta.5 adds the `fmtp` module, SDP writers and `ptp::Rank`;
+# 0.1.0-beta.6 adds `describe` and `ptp::management` and builds with no_std.
+version = "0.1.0-beta.6"
 rust-version.workspace = true
 repository.workspace = true
 homepage.workspace = true
@@ -16,4 +17,4 @@ categories.workspace = true
 readme = "../../README.md"
 
 [dependencies]
-anyway-dns = { path = "../anyway-dns", version = "=0.1.0-beta.2" }
+anyway-dns = { path = "../anyway-dns", version = "=0.1.0-beta.3" }
