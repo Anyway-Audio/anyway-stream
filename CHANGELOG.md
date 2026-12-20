@@ -13,6 +13,24 @@ under them and stay as written.
 
 ## Unreleased
 
+### Added: iOS builds (anyway-stream, anyway-stream-audio, anyway-dns)
+
+The library crates now build for `aarch64-apple-ios` and
+`aarch64-apple-ios-sim`, for Anyway Route's iPhone core. iOS takes the
+macOS path where the system is the same underneath: the local clock is
+the uptime clock (`CLOCK_UPTIME_RAW`), received datagrams carry the
+kernel's monotonic stamps (`SO_TIMESTAMP_MONOTONIC`), timing threads ask
+for the Mach time-constraint policy, sleeps are read from
+`CLOCK_MONOTONIC_RAW`, unicast is held to an interface with `IP_BOUND_IF`,
+and multicast DNS reads interface flags with `getifaddrs`. Where macOS uses
+something iOS does not have (System Configuration's list of hardware
+ports, the machine's hardware UUID, `ntp_adjtime`), iOS takes the
+portable path: the link kind reads unknown, a PTP clock identity is made
+up for the run, and the TAI offset is not announced as valid. Checked in
+CI (clippy, every feature) on Linux; linking needs the iOS SDK and is
+built on a Mac. In 0.1.0-beta.5 and before, building for iOS failed in
+anyway-stream (`SO_TIMESTAMPNS` is Linux's).
+
 ### Added: PTP controls from the SMPTE ER 1009 review
 
 Four controls against the PTP threats SMPTE ER 1009:2023 lists. The two
