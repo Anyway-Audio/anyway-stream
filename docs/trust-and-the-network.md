@@ -34,6 +34,48 @@ What Anyway Stream bounds:
   PTP is unauthenticated: a host on the network that sends Syncs under
   the grandmaster's identity can pull the time given. Anyway Stream does not
   prevent this; it says when the master looks contested.
+- A clock that may serve takes the role from the master it follows,
+  when that master announces worse, only at its second worse Announce in
+  a row: one stray or forged worse Announce changes nothing (SMPTE ER 1009
+  5.11).
+- Counters a host can watch for the attacks SMPTE ER 1009 5.4 to 5.7
+  describe (`ClockStatus`): Delay_Reqs sent and those left unanswered
+  for 1 s (`delay_reqs_sent`, `delay_resps_missing`), Syncs and
+  Announces from the master followed (`master_syncs`, `master_announces`)
+  beside the intervals it states (`master_sync_log_interval`,
+  `master_announce_log_interval`). A Sync rate well over the stated one
+  is a sign of forged Syncs; nothing here acts on it.
+
+Two opt-in controls, off by default because each can stop a real
+grandmaster being followed (the owner's decision, 2026-12-20; the best
+clock leads by default):
+
+- **An allow-list of grandmasters** (`PtpConfig::allowed_grandmasters`,
+  `PtpService::set_allowed_grandmasters`; against a rogue leader, SMPTE
+  ER 1009 5.2 and 5.11). An Announce naming any other grandmaster is
+  refused: that clock never qualifies, is not followed, and does not keep
+  this clock from serving. This clock's own identity always counts as
+  listed. A master followed that names an unlisted grandmaster twice in a
+  row, or that a new list leaves out, is left. Refusals are said
+  (`PtpEvent::GrandmasterRefused`, at most once a minute per identity and
+  8 a minute in all) and listed (`ClockStatus::refused_grandmasters`, up
+  to 8 heard in the last minute), so the tables stay bounded. What it
+  does not do: an Announce is not authenticated, so a host that forges
+  Announces naming a listed grandmaster (or sends Syncs under its
+  master's identity) is not stopped by the list. A better clock added
+  later is not followed until it is listed.
+- **A step guard** (`PtpConfig::max_step_ns`, `PtpService::set_max_step`,
+  `anyway --ptp-max-step <MS>`; against delay and replay, SMPTE ER 1009
+  5.12). While the grandmaster's identity stays the same, a change in its
+  time beyond the limit is held, not followed: the time given before runs
+  on at the master's rate (holdover), `PtpEvent::StepHeld` is said once,
+  and `ClockStatus::step_held` stands until the host accepts the step
+  (`PtpService::accept_step`), the master's time comes back within the
+  limit, the guard is turned off, or the grandmaster changes (a new
+  grandmaster is followed as ever). What it does not do: a forger who
+  moves the time by less than the limit, or slowly, is followed, and a
+  forger who names a new grandmaster is followed too (the allow-list is
+  the control for that).
 - PTP serving is refused on Wi-Fi and on a link not known to be wired.
   Otherwise it serves whenever its clock is the best on the network, at
   priority1 250 with its true quality: behind any clock announcing 249

@@ -13,6 +13,56 @@ under them and stay as written.
 
 ## Unreleased
 
+### Added: PTP controls from the SMPTE ER 1009 review
+
+Four controls against the PTP threats SMPTE ER 1009:2023 lists. The two
+that could stop a real grandmaster being followed are opt-in and off by
+default; the best clock still leads. All additive: no field or method
+changed.
+
+- **Two worse Announces before a takeover** (ER 1009 5.11). A clock that
+  may serve takes the role over from the master it follows when that
+  master announces worse than it only at the second worse Announce in a
+  row (distinct sequenceIds, no better one between). One stray or forged
+  worse Announce changes nothing. A leader lowered at run time
+  (`set_priority1`) is now taken over from about one announce interval
+  after the change (1.0 s simulated at one Announce a second; about 2 s
+  under `--aes67-defaults`), not within 5 ms.
+- **Grandmaster allow-list**, off by default (ER 1009 5.2, 5.11).
+  `PtpConfig::allowed_grandmasters` and `ClockConfig::allowed_grandmasters`
+  (`Option<AllowedGrandmasters>`, a fixed-size list of up to
+  `MAX_ALLOWED_GRANDMASTERS` = 64, so both configs stay `Copy`), set at
+  run time with `PtpService::set_allowed_grandmasters(Option<Vec<ClockIdentity>>)`
+  (fails with `TooManyGrandmasters` past 64) and
+  `OrdinaryClock::set_allowed_grandmasters`. An Announce naming an
+  unlisted grandmaster is refused: that clock never qualifies, is not
+  followed, and does not hold this clock back from serving. This clock's
+  own identity always counts as listed. A master followed that names an
+  unlisted grandmaster in two Announces in a row, or that a new list
+  leaves out, is left. Said by `PtpEvent::GrandmasterRefused`, at most once
+  a minute per identity and 8 a minute in all; listed in
+  `ClockStatus::refused_grandmasters` (up to 8 heard in the last minute,
+  each a `RefusedGrandmaster` with the last Announce, so its priority1 and
+  quality).
+- **Step guard**, off by default (ER 1009 5.12). `PtpConfig::max_step_ns`
+  and `ClockConfig::max_step_ns` (`Option<i64>`, at least 1 ms in effect),
+  `PtpService::set_max_step`, and `anyway --ptp-max-step <MS>`. While the
+  grandmaster stays the same, a change in its time beyond the limit is held:
+  the time given before runs on at the master's rate, `PtpEvent::StepHeld`
+  is said once and `ClockStatus::step_held` gives the size, until
+  `PtpService::accept_step` (then a `TimeStepped`, as ever), the master's
+  time comes back within the limit, the guard is turned off, or the
+  grandmaster changes (followed as today).
+- **Counters** (ER 1009 5.4 to 5.7), in `ClockStatus`: `delay_reqs_sent`,
+  `delay_resps_missing` (no Delay_Resp within 1 s), `master_syncs` and
+  `master_announces` (from the master followed), and the intervals that
+  master states, `master_sync_log_interval` and
+  `master_announce_log_interval`, so a host can compare the rate it gets
+  with the rate stated.
+
+`PtpEvent` gains `GrandmasterRefused` and `StepHeld` (it is
+`#[non_exhaustive]`). The `anyway` command says both.
+
 ### Added: PTP management messages (read-only)
 
 A PTP clock now answers IEEE 1588-2019 clause 15 management messages in

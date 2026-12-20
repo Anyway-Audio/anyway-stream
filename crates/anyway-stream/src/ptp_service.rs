@@ -90,7 +90,7 @@ use crate::clock::{ClockModel, ClockSource};
 pub use crate::follower::{GrandmasterQuality, PtpProfile};
 use crate::link::{LinkChange, Membership, Retry};
 use crate::net::{self, local_now_ns, LinkKind};
-pub use crate::ordinary_clock::ClockQuality;
+pub use crate::ordinary_clock::{AllowedGrandmasters, ClockQuality, TooManyGrandmasters};
 use crate::ordinary_clock::{
     ClockConfig, ClockStatus, NotServing, OrdinaryClock, Port, Role, Steadiness, Timed, Transmit,
 };
@@ -272,6 +272,20 @@ pub struct PtpConfig {
     /// in on the service's interface is heard (where the system says;
     /// Windows does not).
     pub on_link_only: bool,
+    /// Follow only grandmasters on this list (this clock's own identity
+    /// always counts as listed); see
+    /// [`ClockConfig::allowed_grandmasters`](crate::ordinary_clock::ClockConfig::allowed_grandmasters).
+    /// `None`, the default, follows the best clock heard, as ever. Make one
+    /// with [`AllowedGrandmasters::new`]; change it while running with
+    /// [`PtpService::set_allowed_grandmasters`].
+    pub allowed_grandmasters: Option<AllowedGrandmasters>,
+    /// The step guard, in nanoseconds: a step of the time of the
+    /// grandmaster followed beyond it, while its identity stays the same,
+    /// is held until [`PtpService::accept_step`]; see
+    /// [`ClockConfig::max_step_ns`](crate::ordinary_clock::ClockConfig::max_step_ns).
+    /// `None`, the default, follows every step. Change it while running
+    /// with [`PtpService::set_max_step`].
+    pub max_step_ns: Option<i64>,
 }
 
 impl PtpConfig {
@@ -286,6 +300,8 @@ impl PtpConfig {
             profile: PtpProfile::Aes67Media,
             answers_management: true,
             on_link_only: false,
+            allowed_grandmasters: None,
+            max_step_ns: None,
         }
     }
 
@@ -403,6 +419,8 @@ impl Plan {
         let clock = ClockConfig {
             ptp_minor_version: config.ptp_minor_version,
             profile: config.profile,
+            allowed_grandmasters: config.allowed_grandmasters,
+            max_step_ns: config.max_step_ns,
             answers_management: config.answers_management,
             ..clock
         };
@@ -2068,6 +2086,45 @@ impl PtpService {
         Ok(())
     }
 
+    /// Follows only the grandmasters in `list` from now on (this clock's
+    /// own identity always counts as listed), without restarting PTP; `None`
+    /// turns the allow-list off. A master followed that the list refuses is
+    /// left at once, for the best listed master already qualified if there
+    /// is one, else this clock serves (carrying the followed time on) once
+    /// it may, as when a master is lost; clocks it refuses no longer hold
+    /// this clock back from serving. Refused grandmasters are said
+    /// ([`PtpEvent::GrandmasterRefused`](crate::ordinary_clock::PtpEvent::GrandmasterRefused))
+    /// and listed ([`ClockStatus::refused_grandmasters`]).
+    /// [`OrdinaryClock::set_allowed_grandmasters`] gives the details.
+    /// Fails, changing nothing, for more than
+    /// [`crate::ordinary_clock::MAX_ALLOWED_GRANDMASTERS`] identities.
+    pub fn set_allowed_grandmasters(
+        &self,
+        list: Option<Vec<ClockIdentity>>,
+    ) -> Result<(), TooManyGrandmasters> {
+        let list = list.map(|ids| AllowedGrandmasters::new(&ids)).transpose()?;
+        self.clock
+            .with(|clock| clock.set_allowed_grandmasters(list, local_now_ns()));
+        Ok(())
+    }
+
+    /// Sets the step guard from now on, in nanoseconds; `None` turns it
+    /// off, and a step held is then followed. See [`PtpConfig::max_step_ns`]
+    /// and [`OrdinaryClock::set_max_step`].
+    pub fn set_max_step(&self, max_step_ns: Option<i64>) {
+        self.clock
+            .with(|clock| clock.set_max_step(max_step_ns, local_now_ns()));
+    }
+
+    /// Accepts the step held by the step guard
+    /// ([`ClockStatus::step_held`]): the grandmaster's time is followed
+    /// from now on, as a step
+    /// ([`PtpEvent::TimeStepped`](crate::ordinary_clock::PtpEvent::TimeStepped)).
+    /// Does nothing when no step is held.
+    pub fn accept_step(&self) {
+        self.clock.with(|clock| clock.accept_step(local_now_ns()));
+    }
+
     /// What a host shows of this clock, and what an Anyway Route engine
     /// reports as its clock property ([`ClockProperty`]).
     pub fn clock_property(&self) -> ClockProperty {
@@ -2637,6 +2694,64 @@ mod tests {
             .events(&mut cursor)
             .iter()
             .any(|t| t.event == PtpEvent::Priority1Changed { from: 250, to: 2 }));
+    }
+
+    #[test]
+    fn the_allow_list_and_step_guard_are_off_by_default_and_reach_the_clock() {
+        for config in [
+            PtpConfig::follow(0),
+            PtpConfig::serve_by_quality(0),
+            PtpConfig::serve_if_alone(0),
+            PtpConfig::prefer(0, 1),
+        ] {
+            assert!(config.allowed_grandmasters.is_none());
+            assert!(config.max_step_ns.is_none());
+            let plan = Plan::new(&config, LinkKind::Wired, port_identity(3), true);
+            assert!(plan.clock.allowed_grandmasters.is_none());
+            assert!(plan.clock.max_step_ns.is_none());
+        }
+        let mut config = PtpConfig::serve_by_quality(0);
+        let listed = ClockIdentity([7; 8]);
+        config.allowed_grandmasters = Some(AllowedGrandmasters::new(&[listed]).unwrap());
+        config.max_step_ns = Some(5_000_000);
+        let plan = Plan::new(&config, LinkKind::Wired, port_identity(3), true);
+        let list = plan
+            .clock
+            .allowed_grandmasters
+            .expect("the list reaches the clock");
+        assert_eq!(list.as_slice(), &[listed]);
+        assert_eq!(plan.clock.max_step_ns, Some(5_000_000));
+        assert!(plan.clock.allows(listed));
+        assert!(plan.clock.allows(port_identity(3).clock));
+        assert!(!plan.clock.allows(ClockIdentity([8; 8])));
+    }
+
+    #[test]
+    fn the_allow_list_and_step_guard_are_set_at_run_time() {
+        let service = PtpService::unstarted(0);
+        let too_many: Vec<ClockIdentity> = (0..=crate::ordinary_clock::MAX_ALLOWED_GRANDMASTERS)
+            .map(|i| ClockIdentity((i as u64).to_be_bytes()))
+            .collect();
+        assert_eq!(
+            service.set_allowed_grandmasters(Some(too_many)),
+            Err(TooManyGrandmasters {
+                given: crate::ordinary_clock::MAX_ALLOWED_GRANDMASTERS + 1
+            })
+        );
+        assert_eq!(
+            service.set_allowed_grandmasters(Some(vec![ClockIdentity([7; 8])])),
+            Ok(())
+        );
+        assert_eq!(service.set_allowed_grandmasters(None), Ok(()));
+        service.set_max_step(Some(1_000_000));
+        service.set_max_step(None);
+        // Nothing held: nothing to accept, and nothing said.
+        service.accept_step();
+        let status = service.status();
+        assert_eq!(status.step_held, None);
+        assert!(status.refused_grandmasters.iter().all(Option::is_none));
+        let mut cursor = 0;
+        assert!(service.events(&mut cursor).is_empty());
     }
 
     #[test]
