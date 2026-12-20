@@ -36,6 +36,44 @@ follows no master, and in `ClockStatus::quality`. It reported its
 configured class (248) before. It sends no Announce, as before, so
 nothing on the wire changes.
 
+### One base: clock quality shared, Android on the Linux clock, the doctor's leader
+
+From the one-base audit of 2026-12-20 (drifts D5, D6, D7 and D12).
+
+- **`anyway_stream_proto::ptp::quality`** (added). One module for the
+  clock quality every Anyway program announces and compares: the
+  clockClass, clockAccuracy and offsetScaledLogVariance constants, the
+  clockAccuracy table of IEEE 1588-2019 Table 5 with `accuracy_for`,
+  `accuracy_bound_ns` and `accuracy_text`, `class_text`,
+  `scaled_log_variance`, `offset_scaled` and `offset_scaled_log_variance`
+  (7.6.3.3, `no_std`, no floating-point logarithm), a `Quality` struct
+  whose order is the comparison of 9.3.4 (`better_than`) with
+  `overstates` for the truthful-quality check, and `Announce::quality`.
+  Anyway Clock and Anyway Route are to use it in place of their own
+  copies.
+- **A variance that cannot be stated is 0xFFFF** (fixed).
+  `steadiness::offset_scaled_log_variance` gave 0x0000, the best figure,
+  for a variance of 0 or less, and 0xFFFE for one too large to be
+  represented; both now give 0xFFFF (not computed or too large, 7.6.3.3),
+  and a clock whose measured variance is 0 announces 0xFFFF rather than
+  the best variance. The encoding is now the shared one above.
+- **Android takes the Linux clock path** (fixed). On Android the local
+  clock was `std::time::Instant` (`CLOCK_MONOTONIC`, which an NTP daemon
+  slews), sleep was not detected, real-time scheduling was not asked
+  for and no hardware address was read. Android now reads
+  `CLOCK_MONOTONIC_RAW`, detects sleep from `CLOCK_BOOTTIME`, brings
+  kernel receive stamps over as on Linux, asks for `SCHED_FIFO` (an
+  ordinary app is refused, as an unprivileged Linux program is), and
+  reads the hardware address and link kind as on Linux where the system
+  lets it. `anyway-stream` now builds for `aarch64-linux-android`; it
+  did not (a missing doc on the fallback).
+- **`anyway doctor` names the leader Anyway would follow** (fixed). It
+  ranked every Announce heard; it now feeds what it hears to a listening
+  `Follower` per domain, so a clock must qualify (two Announces within
+  four of its intervals) and messages of another majorSdoId or from an
+  alternate master are not used, as in the engine. When clocks announce
+  but none qualifies in the listen, the `ptp` check warns and says so.
+
 ### Changed: SAP sessions are held as long as their sender's interval asks
 
 `discovery::Directory` held a session for 300 s unheard, whatever its
