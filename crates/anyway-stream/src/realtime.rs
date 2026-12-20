@@ -61,9 +61,11 @@ pub fn promote_current_thread(period_ns: u64, busy_ns: u64) -> bool {
     }
 }
 
-/// Linux: the first real-time priority band, which needs `CAP_SYS_NICE` or
-/// an rtprio limit.
-#[cfg(target_os = "linux")]
+/// Linux and Android: the first real-time priority band, which needs
+/// `CAP_SYS_NICE` or an rtprio limit. An ordinary Android app is refused
+/// (false), as an unprivileged Linux program is; a system build or a
+/// device's own image can grant it.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn promote_current_thread(_period_ns: u64, _busy_ns: u64) -> bool {
     // SAFETY: `sched_param` is plain integers, so all-zero is a valid value
     // (musl's has more fields than glibc's, so a struct literal would not
@@ -82,7 +84,13 @@ pub fn promote_current_thread(_period_ns: u64, _busy_ns: u64) -> bool {
     crate::windows::mmcss::join_pro_audio()
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+/// Elsewhere: not asked, so false.
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "linux",
+    target_os = "android",
+    windows
+)))]
 pub fn promote_current_thread(_period_ns: u64, _busy_ns: u64) -> bool {
     false
 }

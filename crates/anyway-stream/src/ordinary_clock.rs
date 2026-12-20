@@ -429,13 +429,13 @@ const UTC_OFFSET_S: i16 = 37;
 /// clockClass for a clock that may be master but has no outside reference:
 /// the class to use when no other applies, 255 being slave-only
 /// (IEEE 1588-2019 7.6.2.5, Table 4; 1588-2008 Table 5).
-const CLASS_DEFAULT: u8 = 248;
+const CLASS_DEFAULT: u8 = crate::proto::ptp::quality::CLASS_DEFAULT;
 /// clockAccuracy "unknown", for when no estimate can be made (IEEE
 /// 1588-2019 7.6.2.6, Table 5; 1588-2008 Table 6).
-const ACCURACY_UNKNOWN: u8 = 0xfe;
+const ACCURACY_UNKNOWN: u8 = crate::proto::ptp::quality::ACCURACY_UNKNOWN;
 /// offsetScaledLogVariance when it has not been computed: the largest
 /// (IEEE 1588-2019 7.6.2.7, 7.6.3.3).
-const VARIANCE_UNKNOWN: u16 = 0xffff;
+const VARIANCE_UNKNOWN: u16 = crate::proto::ptp::quality::VARIANCE_UNKNOWN;
 /// timeSource INTERNAL_OSCILLATOR (IEEE 1588-2019 7.6.2.8, Table 6;
 /// 1588-2008 Table 7).
 const TIME_SOURCE_INTERNAL_OSCILLATOR: u8 = 0xa0;
@@ -4749,8 +4749,11 @@ mod tests {
     #[test]
     fn a_computer_measures_its_steadiness_against_a_better_clock_and_keeps_it_when_it_leads() {
         // A grandmaster at priority1 128, and a computer serving by
-        // quality.
+        // quality, which stamps arrivals up to 30 ns late: with none at
+        // all the variance measured would be 0, which states nothing
+        // (0xFFFF), not the best figure.
         let mut network = Network::new(vec![clock(1, true, 128, 1_000), by_quality(2, 5_000)]);
+        network.rx_noise.push((1, 30));
         network.run(15.0);
         assert_eq!(network.role(1), Role::Follower);
         // Not measured yet: not computed.
@@ -4766,9 +4769,12 @@ mod tests {
         assert_eq!(status.steadiness.measured_against, Some(identity(1).clock));
         let kept = status.steadiness.kept_s2.unwrap();
         assert!(kept < 1e-15, "{kept}");
-        assert_eq!(
-            measured,
-            crate::steadiness::offset_scaled_log_variance(kept)
+        // What is announced is the figure kept, held within 7.6.3.3's
+        // hysteresis of the last estimate.
+        let latest = i32::from(crate::steadiness::offset_scaled_log_variance(kept));
+        assert!(
+            (i32::from(measured) - latest).abs() < crate::steadiness::HYSTERESIS,
+            "{measured:#x} {latest:#x}"
         );
         assert!(status.offset_ns.is_some());
         // The grandmaster goes: the computer leads, and announces the
