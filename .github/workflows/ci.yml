@@ -578,10 +578,10 @@ jobs:
   # dependencies of anyway-cli). Cargo.lock is first re-resolved to the
   # newest versions that declare a rust-version of 1.95 or older, so the
   # check is of what a user on 1.95 would get.
-  # The job name keeps the old crate name and the old versions: a required
-  # check, renamed last by the owner with the ruleset.
+  # The job name carries no version, so that a raise leaves the ruleset's
+  # required check as it is.
   msrv-linux:
-    name: MSRV, Linux (1.88; anyway-dns 1.85)
+    name: MSRV, Linux
     runs-on: ubuntu-latest
     # Pinned by digest (the tag is for people; the digest is what is pulled). To
     # update: `skopeo inspect docker://docker.io/library/fedora:<release>` (or

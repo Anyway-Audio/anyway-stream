@@ -30,7 +30,7 @@ jobs:
   # anyway-cli build against the Mac card (anyway-card and
   # anyway-card-layout, which state no rust-version of their own).
   msrv-macos:
-    name: MSRV, macOS (1.95, with the Mac card)
+    name: MSRV, macOS (with the Mac card)
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7

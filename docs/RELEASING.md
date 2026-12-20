@@ -45,11 +45,11 @@ Read from the repository's rulesets on 2026-12-16
   approving reviews, so the pull request is the gate, not a reviewer.
 - These status checks must pass: "Linux (with the PipeWire card)", "macOS
   (with the sound card)", "Commits are signed off", "Privacy scan and
-  licence notices", "Dependency audit (cargo-deny)", "MSRV, Linux (1.88;
-  anyway-dns 1.85)" (the name it keeps until the owner renames it with the
-  ruleset; it builds on 1.95), "Semver (blocking for anyway-stream-proto and
-  anyway-dns from beta)" and "Windows". "MSRV, macOS
-  (1.95, with the Mac card)" runs on pushes to `main` and nightly
+  licence notices", "Dependency audit (cargo-deny)", "MSRV, Linux" (no
+  version in the name, so a raise leaves the ruleset as it is), "Semver
+  (blocking for anyway-stream-proto and anyway-dns from beta)" and
+  "Windows". "MSRV, macOS
+  (with the Mac card)" runs on pushes to `main` and nightly
   (`msrv-macos.yml`), not on pull requests, so it is not required.
 - Tags matching `v*` and `*-v*` cannot be moved or deleted (see "Tags").
 

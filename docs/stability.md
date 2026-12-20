@@ -106,9 +106,8 @@ The rules:
 4. A raise moves `rust-version` and the toolchain in the CI jobs below in
    the same pull request.
 
-Checked: the CI jobs "MSRV, Linux (1.88; anyway-dns 1.85)" (a required
-check, whose name is kept until the owner renames it with the ruleset) and
-"MSRV, macOS (1.95, with the Mac card)" build the workspace and
+Checked: the CI jobs "MSRV, Linux" (a required check) and "MSRV, macOS
+(with the Mac card)", whose names carry no version, build the workspace and
 `anyway-dns` on 1.95, with Cargo.lock first re-resolved to the newest
 versions that support 1.95. The Linux job's step "The
 Rust-version policy" (`scripts/check-msrv.sh`) fails if a manifest's
