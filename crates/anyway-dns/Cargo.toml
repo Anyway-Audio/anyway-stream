@@ -4,8 +4,9 @@ description = "DNS and multicast DNS messages, browser and responder for DNS-SD 
 edition.workspace = true
 license.workspace = true
 # Its own version line, released only when it changes: Anyway Stream and
-# Anyway Control both pin it, and one build may hold both.
-version = "0.1.0-beta.2"
+# Anyway Control both pin it, and one build may hold both. 0.1.0-beta.3
+# reads interface flags with getifaddrs on iOS too (no API change).
+version = "0.1.0-beta.3"
 # Below the workspace's 1.88, so that crates held to 1.85 can use it.
 rust-version = "1.85"
 repository.workspace = true
