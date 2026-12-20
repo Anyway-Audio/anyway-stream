@@ -130,7 +130,8 @@ fn the_kalman_servo_announces_a_holdover_bound_that_covers_the_error() {
 
 #[test]
 fn results_md_shows_what_the_code_gives() {
-    let text = include_str!("../RESULTS.md");
+    // A Windows checkout may have turned the file's line ends into CRLF.
+    let text = include_str!("../RESULTS.md").replace("\r\n", "\n");
     let generated = report::generated(rows());
     assert!(
         text.contains(&generated),
