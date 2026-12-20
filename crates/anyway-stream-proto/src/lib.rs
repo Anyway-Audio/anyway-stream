@@ -14,6 +14,8 @@
 //! * [`ptp`]: IEEE 1588-2008 (PTPv2) messages
 //! * [`dns`]: multicast DNS messages, for finding RAVENNA sessions (RFC 6762, RFC 6763);
 //!   `anyway_dns::wire`, re-exported
+//! * [`describe`]: serving a session description over HTTP and RTSP: requests and
+//!   answers, no I/O
 //! * [`rtsp`]: fetching a session description over RTSP (RFC 2326)
 
 #![deny(missing_docs)]
@@ -28,6 +30,7 @@ extern crate std;
 /// so its types are the same types.
 pub use anyway_dns::wire as dns;
 pub mod am824;
+pub mod describe;
 pub mod fmtp;
 pub mod pcm;
 pub mod ptp;
