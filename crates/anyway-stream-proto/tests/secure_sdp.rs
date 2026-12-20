@@ -186,7 +186,7 @@ fn the_secure_writer_reads_back_as_the_same_protected_stream() {
     let written = s.to_sdp();
     let lines: Vec<&str> = written.lines().collect();
     let m = lines.iter().position(|l| l.starts_with("m=")).unwrap();
-    assert!(lines[m + 1].starts_with("c="), "{lines:?}");
+    assert!(lines[m + 1].starts_with("c="));
     let plain: String = lines
         .iter()
         .enumerate()
