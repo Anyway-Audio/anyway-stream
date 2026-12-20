@@ -4,14 +4,14 @@
 //! The describe server's requests and answers, with no I/O: bytes in,
 //! bytes out.
 //!
-//! Only `core` and `alloc` are used, so that this part can move to a
-//! crate with no standard library (BACKLOG F42) without change.
+//! Only `core` and `alloc` are used, so it builds for a target with no
+//! standard library (BACKLOG F42). It was written in `anyway-stream`'s
+//! `describe_server` and moved here; that module still re-exports it as
+//! `describe_server::protocol`, the same items.
 
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
-
-extern crate alloc;
 
 /// The most bytes a request head may take, its final empty line included.
 pub const MAX_HEAD: usize = 4096;

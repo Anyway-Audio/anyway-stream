@@ -62,7 +62,7 @@
 //!   read the descriptions, which SAP announces to the same network
 //!   anyway. Nothing can be changed through it.
 
-pub mod protocol;
+pub use anyway_stream_proto::describe as protocol;
 
 use std::fmt;
 use std::io::{self, Read, Write};

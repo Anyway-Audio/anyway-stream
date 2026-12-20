@@ -13,6 +13,15 @@ under them and stay as written.
 
 ## Unreleased
 
+### Added: anyway-stream-proto::describe
+
+The I/O-free requests and answers of the describe server (HTTP and RTSP
+`DESCRIBE`, `parse_head`, `answer`, `refusal`, `HostRule`, `Lookup`) moved
+from `anyway-stream` to `anyway-stream-proto::describe` (an addition to
+proto), so that they build with no standard library. `anyway-stream`
+re-exports the module as `describe_server::protocol`: the same items, the
+same paths.
+
 ### Changed: anyway-stream-proto builds without the standard library
 
 `anyway-stream-proto` is now `#![no_std]` with `alloc` (as `anyway-dns`
