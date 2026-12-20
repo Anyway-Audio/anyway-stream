@@ -16,7 +16,7 @@ under them and stay as written.
 ### Added: anyway-ptp-servo, PTP clock servos with a simulator and log replay
 
 A new crate, not published yet (`publish = false`), for stage 4 of the
-Rust PTP plan: one `Servo` trait, a PI servo that behaves as linuxptp's
+Rust PTP plan: one `Servo` trait, a PI servo meant to behave as linuxptp's
 `pi` servo with its defaults (the control for A-B-A comparisons) and a
 Kalman servo (the default), with no I/O; the servos and the delay filter
 build without `std` or `alloc`. With `std`: a simulator (crystal and TCXO

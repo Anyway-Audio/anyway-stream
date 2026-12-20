@@ -87,7 +87,7 @@ this table against the code (`tests/scenarios.rs`), so it cannot go stale.
 - **Offset.** The Kalman servo's RMS time error is 3.0 to 4.4 times
   smaller than PI's with hardware stamps on a quiet LAN (4.41 against
   19.3 ns with a TCXO, 6.46 against 19.3 ns with a crystal), and 4.1
-  times smaller on a 1 PPS (2.56 against 10.6 ns, ts2phc's case). Its
+  times smaller on a 1 PPS (2.55 against 10.6 ns, ts2phc's case). Its
   peaks are 5 to 8 times smaller.
 - **Bad networks.** Behind a loaded switch without PTP support (PDV of 2
   µs mean with 50 µs bursts), PI is thrown tens of µs by each burst (RMS
@@ -95,7 +95,7 @@ this table against the code (`tests/scenarios.rs`), so it cannot go stale.
   376 ns peak. With 20 % of packets lost: 7.6 against 23.8 ns. A path
   delay step of 10 µs moves PI by 6.5 µs while the delay median catches
   up; the Kalman's gate holds it under its normal noise.
-- **Frequency.** The Kalman servo moves the frequency 40 to 2000 times
+- **Frequency.** The Kalman servo moves the frequency about 20 to 2000 times
   less per Sync interval (0.55 against 105 ppb with a TCXO), except around
   a leader step, where it slews harder than PI (1316 against 922 ppb RMS
   over the hour).
