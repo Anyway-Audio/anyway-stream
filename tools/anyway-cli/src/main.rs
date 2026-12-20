@@ -15,6 +15,7 @@ mod doctor;
 mod mac_card;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod mapping;
+mod ptp_query;
 mod rate_match;
 mod redundant;
 mod wav;
@@ -307,11 +308,14 @@ enum Command {
         json: bool,
     },
     /// Follow the PTP grandmaster and report how well
+    #[command(args_conflicts_with_subcommands = true)]
     Ptp {
         /// Stop after this many seconds of real time, any time the machine
         /// sleeps included (default: until Ctrl-C)
         #[arg(long)]
         seconds: Option<u64>,
+        #[command(subcommand)]
+        query: Option<PtpCommand>,
     },
     /// Receive a stream and report its health, optionally recording it
     Receive {
@@ -633,6 +637,30 @@ enum Command {
     },
 }
 
+#[derive(Subcommand)]
+enum PtpCommand {
+    /// Ask PTP clocks for their data sets with PTP management GETs, as a
+    /// management node does (IEEE 1588 clause 15), and print each clock's
+    /// answers. Read-only: GET only, never SET or COMMAND; serves no time.
+    /// Asks --domain (default 0) through --interface
+    Query {
+        /// The data sets to ask for, one or more
+        #[arg(value_enum, num_args = 0.., default_values_t = [ptp_query::DataSet::All])]
+        what: Vec<ptp_query::DataSet>,
+        /// Ask one clock at this address (ADDR or ADDR:PORT, port 320 by
+        /// default) instead of the PTP group 224.0.1.129
+        #[arg(long, value_name = "ADDR[:PORT]")]
+        to: Option<String>,
+        /// How long to wait for answers, in milliseconds
+        #[arg(long, value_name = "MS", default_value_t = 1000,
+              value_parser = clap::value_parser!(u64).range(1..=60_000))]
+        timeout_ms: u64,
+        /// Print the answers as one JSON object on standard output
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 fn main() {
     let cli = Cli::parse();
     let _ = ctrlc::set_handler(|| STOP.store(true, Ordering::Relaxed));
@@ -822,7 +850,27 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::Discover { seconds } => discover(interface, seconds, &lookup),
-        Command::Ptp { seconds } => ptp(interface, options, seconds),
+        Command::Ptp {
+            query:
+                Some(PtpCommand::Query {
+                    what,
+                    to,
+                    timeout_ms,
+                    json,
+                }),
+            ..
+        } => ptp_query::run(
+            &ptp_query::Query {
+                interface,
+                to: ptp_query::target(to.as_deref())?,
+                domain,
+                ids: ptp_query::ids(&what),
+                timeout: Duration::from_millis(timeout_ms),
+                group: Some(ptp_query::GROUP),
+            },
+            json,
+        ),
+        Command::Ptp { seconds, .. } => ptp(interface, options, seconds),
         Command::Receive {
             stream,
             sdp,

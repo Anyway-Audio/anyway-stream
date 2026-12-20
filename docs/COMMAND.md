@@ -237,7 +237,8 @@ target/release/anyway receive --sdp stream.sdp                        # no netwo
 
 The global options mean nothing to `interfaces` and `devices`, which
 read none of them. `discover` reads `--interface`, `--dns-domain` and
-`--dns-server` only; `doctor` reads those and `--domain`.
+`--dns-server` only; `doctor` reads those and `--domain`; `ptp query`
+reads `--interface` and `--domain` only.
 
 ## `anyway interfaces`
 
@@ -272,6 +273,54 @@ allowed to (see `--grandmaster`, `--no-serve`).
 | Flag | Default | Meaning |
 |---|---|---|
 | `--seconds <N>` | until Ctrl-C | Stop after this many seconds of real time. |
+
+## `anyway ptp query [WHAT]...`
+
+Asks PTP clocks for their data sets, as a PTP management node does
+(IEEE 1588-2019 and 1588-2008 clause 15), and prints each clock's
+answers: our own clocks, linuxptp's `ptp4l`, and any other clock that
+answers management. Read-only: it sends a GET for each data set asked
+and never a SET or COMMAND, and it serves no time and runs no PTP clock.
+Reading domain 0 is fine; it asks `--domain` (default 0) through
+`--interface`.
+
+The GETs go to the PTP group 224.0.1.129, port 320, or with `--to` to one
+clock's address. They are sent as PTP 2.0, which clocks of both editions
+read, from a UDP port the system chooses: an answer by unicast comes back
+to that port (IEEE 1588-2019 C.2, 1588-2008 D.2), so no privilege is
+needed. A clock may answer to the group instead (1588-2019 15.2), and
+linuxptp's `ptp4l` does, even to a GET sent to it alone (seen with
+ptp4l 4.4 on loopback). So the command also listens on the group's port
+320 when it can: on Linux that needs root or `CAP_NET_BIND_SERVICE` (as
+`setcap cap_net_bind_service=ep` gives the binary). When it cannot, it
+says so on standard error, and only answers sent back to its own port
+(as Anyway Stream's clocks send them) are heard.
+
+Every answer heard within `--timeout-ms` is printed, grouped by the
+clock that sent it (its address, clock identity and port, and PTP
+version), each field named as the data set names it (`priority1`,
+`grandmasterIdentity`, `portState`), enumerations with their names
+(`0x06 (MASTER)`, `0xA0 (INTERNAL_OSCILLATOR)`), TimeIntervals in
+nanoseconds. A refusal (MANAGEMENT_ERROR_STATUS) is printed as
+`PRIORITY1: error NOT_SUPPORTED (0x0006)`, with its display text when it
+has one. With no answer at all it prints `error: no clock answered ...`
+and exits 1.
+
+`WHAT` is one or more of `default`, `current`, `parent`,
+`time-properties`, `port`, `clock-description` (or the standard's names,
+`DEFAULT_DATA_SET` and so on) and `all`, the default: all six.
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--to <ADDR[:PORT]>` | the group 224.0.1.129, port 320 | Ask one clock at this address, by unicast (port 320 unless given). |
+| `--timeout-ms <MS>` | 1000 | How long to wait for answers after the GETs, 1 to 60 000. |
+| `--json` | off | Print one JSON object on standard output: `to`, `domain`, `sourcePort`, `asked`, and `responders`, each with `from`, `sourcePortIdentity`, `version` and `replies` (`data` with the fields, `error` with `id`, `name` and `display`, or `unread` in hex for one this command does not read). Enumerations are `{"value": N, "meaning": "..."}`, TimeIntervals numbers of nanoseconds. |
+
+```
+anyway ptp query                                   # every clock on domain 0, all six
+anyway ptp query --to 192.0.2.20 default parent    # one clock, two data sets
+anyway --domain 110 ptp query port --json          # domain 110, as JSON
+```
 
 ## `anyway receive [STREAM]`
 
@@ -535,7 +584,8 @@ program with bad arguments (`doctor` adds 3 and 4, above):
 | 1 | Any error. The command prints `error: <reason>` on standard error. |
 | 2 | The arguments were refused before anything ran: an unknown flag, a missing value, a value out of range, two flags that conflict. Printed by the argument parser (clap), which uses 2. |
 
-Errors that give exit 1 include: no interface with an IPv4 address; a bad
+Errors that give exit 1 include: no interface with an IPv4 address; no
+clock answering `ptp query`; a bad
 `--clock-id` or `--dns-server`; `--dns-server` without `--dns-domain`;
 `--ptp-profile st2059-2` with `card`; `--grandmaster` or a domain over 127 with `--ptp-profile st2059-2`; `receive` with no
 stream, `--sdp` or `--rtsp`; a description with no audio stream this build
