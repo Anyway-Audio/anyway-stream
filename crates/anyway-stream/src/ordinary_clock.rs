@@ -1082,7 +1082,7 @@ pub struct ClockConfig {
     /// that clock never qualifies, is not followed, and does not hold this
     /// clock back from serving. This clock's own identity always counts as
     /// listed. A master followed that names an unlisted grandmaster in
-    /// [`ANNOUNCES_IN_A_ROW`] Announces in a row is left. `None` (the
+    /// two Announces in a row is left. `None` (the
     /// default) allows every clock: the best clock leads, as ever. An
     /// opt-in control against a rogue leader (SMPTE ER 1009 5.2, 5.11);
     /// change it while running with
