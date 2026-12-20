@@ -129,18 +129,46 @@ const ST2059_2_LOG_ANNOUNCE: std::ops::RangeInclusive<i8> = -3..=1;
 /// shorter interval than this ([`HeldInterval`]).
 const ST2059_2_DEFAULT_LOG_ANNOUNCE: i8 = 0;
 
+/// AES67-2018 A.2.2: portDS.announceReceiptTimeout defaults to 3.
+const AES67_ANNEX_A_RECEIPT_TIMEOUT: i64 = 3;
+/// AES67-2018 A.2.2: portDS.logAnnounceInterval ranges from 0 to 4 (1 s
+/// to 16 s).
+const AES67_ANNEX_A_LOG_ANNOUNCE: std::ops::RangeInclusive<i8> = 0..=4;
+/// AES67-2018 A.2.2: portDS.logAnnounceInterval defaults to 1 (2 s).
+const AES67_ANNEX_A_DEFAULT_LOG_ANNOUNCE: i8 = 1;
+
 /// The PTP profile a clock follows by: which defaults and ranges its
 /// election and Announce receipt time-out use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum PtpProfile {
-    /// The AES67 media profile, as this program has always followed it:
-    /// domain 0 by default; a master is dropped four of its intervals
-    /// (stated, held to log 0 to 4, or measured, whichever is longer) and
-    /// at least 6 s after its last Announce; the first master heard is
+    /// The AES67 media profile with this program's defaults: domain 0 by
+    /// default; a master is dropped four of its intervals (stated, held to
+    /// log 0 to 4, or measured, whichever is longer) and at least 6 s
+    /// after its last Announce, and a random part of up to one interval
+    /// more (IEEE 1588-2019 9.2.6.12); a master is followed only once
+    /// qualified (9.3.2.5), the first one too. The four intervals and the
+    /// 6 s floor depart from AES67-2018 Annex A (three), deliberately; up
+    /// to 0.1.0-beta.5 there was no random part and the first master was
     /// followed on its first Announce. May serve.
     #[default]
     Aes67Media,
+    /// The AES67 media profile with exactly its default values (AES67-2018
+    /// A.2.2): domain 0 by default; this clock announces every 2 s (log
+    /// 1); a master is dropped three of the announce intervals it states
+    /// (log 0 to 4 honoured as stated, no floor) after its last Announce,
+    /// and a random part of up to one interval more (IEEE 1588-2019
+    /// 9.2.6.12); a master is followed only once qualified (two Announces
+    /// within four of its intervals, 9.3.2.5). As under ST 2059-2, a
+    /// master first followed is timed by the profile's default interval
+    /// (2 s) until a shorter one has been stated for a whole time-out. A
+    /// clock serving by quality under it takes priority1 128
+    /// ([`crate::ptp_service::PtpConfig::profile`]). May serve. The best
+    /// clock leads as in [`PtpProfile::Aes67Media`]: a better clock
+    /// follows the master serving before it takes over, and a clock that
+    /// could serve waits while a better one heard lately may still be
+    /// there, departures from 9.3.3 that both share.
+    Aes67Defaults,
     /// SMPTE ST 2059-2:2021, as a follower only (slaveOnly; 6.5.2): domain
     /// 127 by default and 0 to 127 accepted; a master is dropped three of
     /// the announce intervals it states (log -3 to +1 honoured as stated)
@@ -159,14 +187,14 @@ impl PtpProfile {
     /// ST 2059-2 (6.5.2).
     pub fn default_domain(self) -> u8 {
         match self {
-            PtpProfile::Aes67Media => 0,
+            PtpProfile::Aes67Media | PtpProfile::Aes67Defaults => 0,
             PtpProfile::St2059_2 => 127,
         }
     }
 
-    /// Whether `domain` is one this profile allows: 0 to 127 for both.
+    /// Whether `domain` is one this profile allows: 0 to 127 for every profile.
     /// IEEE 1588-2019 7.1.4 (Table 2) reserves 128 to 255 when sdoId is 0,
-    /// as it is under both profiles; ST 2059-2 6.5.2 gives 0 to 127 as its
+    /// as it is under every profile here; ST 2059-2 6.5.2 gives 0 to 127 as its
     /// range too.
     pub fn allows_domain(self, domain: u8) -> bool {
         domain <= 127
@@ -176,6 +204,7 @@ impl PtpProfile {
     pub fn name(self) -> &'static str {
         match self {
             PtpProfile::Aes67Media => "AES67 media",
+            PtpProfile::Aes67Defaults => "AES67 media (Annex A defaults)",
             PtpProfile::St2059_2 => "ST 2059-2",
         }
     }
@@ -186,20 +215,59 @@ impl PtpProfile {
     }
 
     /// Announce intervals without an Announce before the master followed
-    /// is dropped: 4 for AES67 (with a 6 s floor), 3 for ST 2059-2.
+    /// is dropped: 4 for AES67 (with a 6 s floor), 3 for AES67 with its
+    /// Annex A defaults and for ST 2059-2.
     pub fn announce_receipt_timeout(self) -> u8 {
         match self {
             PtpProfile::Aes67Media => ANNOUNCE_RECEIPT_TIMEOUT as u8,
+            PtpProfile::Aes67Defaults => AES67_ANNEX_A_RECEIPT_TIMEOUT as u8,
             PtpProfile::St2059_2 => ST2059_2_RECEIPT_TIMEOUT as u8,
         }
     }
 
+    /// The announce interval a clock serving under this profile states
+    /// and keeps, log seconds: 0 (1 s) for AES67 as this program has
+    /// always served it, 1 (2 s) for AES67 with its Annex A defaults.
+    /// ST 2059-2 does not serve here; 0 is its default (6.5.2).
+    pub fn announce_log_interval(self) -> i8 {
+        match self {
+            PtpProfile::Aes67Media => 0,
+            PtpProfile::Aes67Defaults => AES67_ANNEX_A_DEFAULT_LOG_ANNOUNCE,
+            PtpProfile::St2059_2 => ST2059_2_DEFAULT_LOG_ANNOUNCE,
+        }
+    }
+
+    /// The range of announce intervals honoured exactly as stated, if the
+    /// profile has one: log 0 to 4 for AES67 with its Annex A defaults,
+    /// -3 to +1 for ST 2059-2; none for AES67 as this program follows it
+    /// by default (held to 1 s at least, see [`announce_interval_ns`]).
+    fn exact_log_range(self) -> Option<std::ops::RangeInclusive<i8>> {
+        match self {
+            PtpProfile::Aes67Media => None,
+            PtpProfile::Aes67Defaults => Some(AES67_ANNEX_A_LOG_ANNOUNCE),
+            PtpProfile::St2059_2 => Some(ST2059_2_LOG_ANNOUNCE),
+        }
+    }
+
+    /// The default announce interval a master first followed is held to
+    /// until it has stated a shorter one for a whole time-out
+    /// ([`HeldInterval`]): none for AES67 by default, log 1 under its
+    /// Annex A defaults, log 0 under ST 2059-2.
+    fn held_default_log(self) -> Option<i8> {
+        match self {
+            PtpProfile::Aes67Media => None,
+            PtpProfile::Aes67Defaults => Some(AES67_ANNEX_A_DEFAULT_LOG_ANNOUNCE),
+            PtpProfile::St2059_2 => Some(ST2059_2_DEFAULT_LOG_ANNOUNCE),
+        }
+    }
+
     /// The shortest window a foreign master qualifies within: 4 s for
-    /// AES67, as ever; none beyond four intervals for ST 2059-2.
+    /// AES67, as ever; none beyond four intervals for AES67 with its
+    /// Annex A defaults and for ST 2059-2 (IEEE 1588-2019 9.3.2.4.5).
     fn min_foreign_window_ns(self) -> i64 {
         match self {
             PtpProfile::Aes67Media => MIN_FOREIGN_WINDOW_NS,
-            PtpProfile::St2059_2 => 0,
+            PtpProfile::Aes67Defaults | PtpProfile::St2059_2 => 0,
         }
     }
 }
@@ -749,10 +817,11 @@ struct Bar {
 /// never let two of them qualify it. Overstating only makes this slower to
 /// notice it gone.
 ///
-/// Under [`PtpProfile::St2059_2`] an interval stated within the profile's
-/// range (log -3 to +1) is taken as stated, so that the time-out is three
-/// of the master's own intervals; one stated outside it is held to the
-/// range and, as for AES67, lengthened by the gaps measured. For the
+/// Under [`PtpProfile::St2059_2`] and [`PtpProfile::Aes67Defaults`] an
+/// interval stated within the profile's range (log -3 to +1, log 0 to 4)
+/// is taken as stated, so that the time-out is three of the master's own
+/// intervals; one stated outside it is held to the range and, as for
+/// AES67, lengthened by the gaps measured. For the
 /// master followed, which stated interval counts is [`HeldInterval`]'s:
 /// a shorter one only once stated for a whole time-out.
 fn announce_interval_ns(profile: PtpProfile, stated_log: i8, measured_gap_ns: Option<i64>) -> i64 {
@@ -763,8 +832,8 @@ fn announce_interval_ns(profile: PtpProfile, stated_log: i8, measured_gap_ns: Op
             let stated = 1_000_000_000i64 << log;
             stated.max(ANNOUNCE_INTERVAL_NS).max(measured)
         }
-        PtpProfile::St2059_2 => {
-            let range = ST2059_2_LOG_ANNOUNCE;
+        PtpProfile::Aes67Defaults | PtpProfile::St2059_2 => {
+            let range = profile.exact_log_range().unwrap_or(ST2059_2_LOG_ANNOUNCE);
             let log = stated_log.clamp(*range.start(), *range.end());
             let stated = if log >= 0 {
                 1_000_000_000i64 << log
@@ -942,6 +1011,7 @@ impl Gaps {
             PtpProfile::Aes67Media => {
                 (ANNOUNCE_RECEIPT_TIMEOUT * interval).max(MIN_RECEIPT_TIMEOUT_NS)
             }
+            PtpProfile::Aes67Defaults => AES67_ANNEX_A_RECEIPT_TIMEOUT * interval,
             PtpProfile::St2059_2 => ST2059_2_RECEIPT_TIMEOUT * interval,
         }
     }
@@ -970,7 +1040,13 @@ pub(crate) use anyway_stream_proto::ptp::Rank;
 
 impl Heard {
     /// How long after its last Announce it may still be there: never less
-    /// than a [`Follower`] that knew the same gaps would hold it.
+    /// than the fixed part of a [`Follower`]'s time-out for the same gaps.
+    /// The follower's random part (up to one more interval, IEEE 1588-2019
+    /// 9.2.6.12) is not added: a better clock still alive announces again
+    /// within an interval, well inside the four waited; the random part is
+    /// there to spread the followers' time-outs, and a follower still
+    /// holding a dead master for that part of an interval follows this
+    /// clock once it lets go.
     fn wait_ns(&self) -> i64 {
         // Only a clock that may serve has a guard, and only under AES67.
         let follower = self
@@ -1079,7 +1155,8 @@ impl ServeGuard {
 /// The announce interval (as a stated log) a master followed, or waiting
 /// to be, is timed out by. Under [`PtpProfile::Aes67Media`] it is what its
 /// last Announce stated, as ever ([`announce_interval_ns`] floors it).
-/// Under [`PtpProfile::St2059_2`] (security review 2 part 3, F-26):
+/// Under [`PtpProfile::St2059_2`] and [`PtpProfile::Aes67Defaults`]
+/// (security review 2 part 3, F-26):
 ///
 /// - a longer interval stated is taken at once (only slower to notice the
 ///   master gone);
@@ -1090,7 +1167,8 @@ impl ServeGuard {
 ///   reset that, so forged Announces stating a short interval cannot
 ///   drop a master between two of its Announces;
 /// - when a master is first followed an interval shorter than the
-///   profile's default ([`ST2059_2_DEFAULT_LOG_ANNOUNCE`], 1 s) is held to
+///   profile's default (1 s under ST 2059-2, 2 s under AES67 Annex A;
+///   [`PtpProfile::held_default_log`]) is held to
 ///   the default until it has been stated so for a time-out.
 #[derive(Debug, Clone, Copy)]
 struct HeldInterval {
@@ -1106,10 +1184,9 @@ impl HeldInterval {
             log: stated_log,
             shorter: None,
         };
-        if profile != PtpProfile::St2059_2 {
+        let Some(default) = profile.held_default_log() else {
             return held;
-        }
-        let default = ST2059_2_DEFAULT_LOG_ANNOUNCE;
+        };
         if announce_interval_ns(profile, stated_log, None)
             < announce_interval_ns(profile, default, None)
         {
@@ -1125,7 +1202,7 @@ impl HeldInterval {
     /// time-out by the interval held being `timeout_ns`.
     fn stated(&mut self, profile: PtpProfile, stated_log: i8, now_ns: i64, timeout_ns: i64) {
         let interval = |log| announce_interval_ns(profile, log, None);
-        if profile != PtpProfile::St2059_2 || interval(stated_log) >= interval(self.log) {
+        if profile.held_default_log().is_none() || interval(stated_log) >= interval(self.log) {
             self.log = stated_log;
             self.shorter = None;
             return;
@@ -1154,7 +1231,7 @@ struct Master {
     /// The announce interval its time-out is reckoned by.
     interval: HeldInterval,
     /// The random part of the receipt time-out drawn at its last
-    /// Announce (see [`Follower::receipt_extra_ns`]); 0 under AES67.
+    /// Announce (see [`Follower::receipt_extra_ns`]), under every profile.
     receipt_extra_ns: i64,
     gaps: Gaps,
     /// Its Syncs: when the last was measured (or, before the first, when
@@ -1428,9 +1505,6 @@ pub struct Follower {
     /// for its Follow_Up. Meanwhile the master followed stays the parent,
     /// its lock kept.
     candidate: Option<(Master, Option<PendingSync>)>,
-    /// Whether a master must qualify even when none is followed; see
-    /// [`Follower::set_qualify_first`].
-    qualify_first: bool,
     /// A master whose Syncs did not come, until [`Follower::take_no_sync`]
     /// reads it.
     no_sync: Option<NoSync>,
@@ -1541,7 +1615,6 @@ impl Follower {
             foreign: Vec::new(),
             lost: None,
             candidate: None,
-            qualify_first: false,
             no_sync: None,
             barred: Vec::new(),
             pending_syncs: VecDeque::with_capacity(PENDING_SYNCS),
@@ -1690,16 +1763,6 @@ impl Follower {
             }
             _ => {}
         }
-    }
-
-    /// Whether a clock must qualify (see [`FOREIGN_MASTER_THRESHOLD`])
-    /// before it is followed even when no master is followed yet. A clock
-    /// that is itself serving sets this, so that one stray Announce does
-    /// not unseat it. Without it the first master heard is followed on its
-    /// first Announce, as before; switching from one master to a better one
-    /// always needs the better one to qualify.
-    pub(crate) fn set_qualify_first(&mut self, qualify: bool) {
-        self.qualify_first = qualify;
     }
 
     /// The grandmaster of the master last dropped at its receipt time-out,
@@ -1922,16 +1985,14 @@ impl Follower {
             if !is_better {
                 return;
             }
-            // A clock must qualify before it displaces the master followed
-            // (or, for a clock that is serving, before it is followed at
-            // all): so that a better identity heard once, as from a sender
-            // that changes its identity at each Announce, unseats nobody.
-            // Known departure from 9.3.2.5 under the AES67 profile: with no
-            // master yet, the first Announce heard is followed, for lock
-            // time. Under ST 2059-2 the first master qualifies too.
-            let must_qualify =
-                self.master.is_some() || self.qualify_first || self.profile.follow_only();
-            if must_qualify && !qualified {
+            // A clock must qualify before it is followed, the first master
+            // too (IEEE 1588-2019 9.3.2.5: only qualified Announces enter
+            // the comparison), under every profile: so that a better
+            // identity heard once, as from a sender that changes its
+            // identity at each Announce, unseats nobody. Up to
+            // 0.1.0-beta.5 the AES67 mode followed the first Announce heard
+            // when no master was followed, for lock time.
+            if !qualified {
                 return;
             }
             // What the record measured carries over; with only this one
@@ -2768,15 +2829,13 @@ impl Follower {
     }
 
     /// The random part of the Announce receipt time-out, drawn afresh each
-    /// time the time-out restarts (IEEE 1588-2019 9.2.6.12: uniform from 0
-    /// to one announce interval). Under ST 2059-2 only: the AES67 follower
-    /// keeps its fixed four intervals and 6 s floor, whose figures the
-    /// bench and its tests rely on, and already waits longer than the
-    /// standard's three to four intervals.
+    /// time the time-out restarts (IEEE 1588-2019 9.2.6.12 as amended by
+    /// 1588a-2023: uniform from 0 to one announce interval), under every
+    /// profile. Under AES67 it is added to the four intervals and over the
+    /// 6 s floor (deliberate departures, kept), so a 1 s master is dropped
+    /// 6 to 7 s after its last Announce; up to 0.1.0-beta.5 the AES67
+    /// mode had no random part.
     fn receipt_extra_ns(&mut self, stated_log: i8, gaps: &Gaps) -> i64 {
-        if self.profile != PtpProfile::St2059_2 {
-            return 0;
-        }
         let interval = announce_interval_ns(self.profile, stated_log, gaps.largest());
         self.receipt_rng = self.receipt_rng.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut x = self.receipt_rng;
@@ -2919,6 +2978,14 @@ impl Follower {
     pub fn grandmaster_quality(&self) -> Option<GrandmasterQuality> {
         let master = self.master.as_ref()?;
         Some(GrandmasterQuality::of(&master.announce, master.flags))
+    }
+
+    /// The master followed: its port, its last Announce and that
+    /// Announce's flagField, for the management data sets
+    /// ([`crate::ptp_management`]); `None` when no master is followed.
+    pub(crate) fn master_announce(&self) -> Option<(PortIdentity, Announce, u16)> {
+        let master = self.master.as_ref()?;
+        Some((master.port, master.announce, master.flags))
     }
 
     /// How many times the master followed was found contested: messages
@@ -3169,11 +3236,33 @@ pub(crate) mod tests {
             }
         }
 
+        /// The master's Announce at `now`, numbered as [`Self::send_announce`]
+        /// numbers it, and the one before it heard just before: so that a
+        /// follower with no master has heard two with distinct
+        /// sequenceIds and the master qualifies at `now` (IEEE 1588-2019
+        /// 9.3.2.5) rather than one interval later.
+        fn send_qualifying_announces(&self, follower: &mut Follower, now: i64) {
+            let message = Message::Announce(announce(self.priority1, self.master));
+            let mut header = self.header(ptp::ANNOUNCE, (now / 1_000_000_000) as u16);
+            header.sequence_id = header.sequence_id.wrapping_sub(1);
+            header.log_interval = 0;
+            let bytes = ptp::write(&header, &message).unwrap();
+            follower.handle_message(&bytes, now);
+            self.send_announce(follower, now);
+        }
+
         /// Runs Sync at the stated rate (8 per second unless changed) from
-        /// `start` for `seconds`, with an Announce once a second.
+        /// `start` for `seconds`, with an Announce once a second. A
+        /// follower that follows no master when it starts hears the
+        /// master qualify at `start` ([`Self::send_qualifying_announces`]),
+        /// so that the Syncs from `start` on are measured; tests of
+        /// qualification send their Announces themselves.
         fn run(&mut self, follower: &mut Follower, start: i64, seconds: i64) -> i64 {
             let per_second = 1i64 << -self.log_sync;
             let mut now = start;
+            if follower.status().master.is_none() {
+                self.send_qualifying_announces(follower, now);
+            }
             for step in 0..seconds * per_second {
                 if step % per_second == 0 {
                     self.send_announce(follower, now);
@@ -3484,7 +3573,9 @@ pub(crate) mod tests {
     fn takes_over(first: (u8, u8, u16), other: (u8, u8, u16)) -> bool {
         let mut follower = Follower::new(0, port(99));
         // Priority 100 for both: the same grandmaster, the same data.
+        // Two Announces, so that it qualifies (IEEE 1588-2019 9.3.2.5).
         follower.handle_message(&announce_from(first.0, first.1, first.2, 100, 1), 0);
+        follower.handle_message(&announce_from(first.0, first.1, first.2, 100, 2), 1);
         assert_eq!(follower.status().master, Some(port(first.0)));
         let mut network = Network::new(port(first.0));
         let mut now = 0;
@@ -3525,7 +3616,9 @@ pub(crate) mod tests {
     /// too: (sender, grandmaster, steps, priority1).
     fn takes_over_with(first: (u8, u8, u16, u8), other: (u8, u8, u16, u8)) -> bool {
         let mut follower = Follower::new(0, port(99));
+        // Two Announces, so that it qualifies (IEEE 1588-2019 9.3.2.5).
         follower.handle_message(&announce_from(first.0, first.1, first.2, first.3, 1), 0);
+        follower.handle_message(&announce_from(first.0, first.1, first.2, first.3, 2), 1);
         assert_eq!(follower.status().master, Some(port(first.0)));
         let mut network = Network::new(port(first.0));
         let mut now = 0;
@@ -3558,11 +3651,24 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn an_unqualified_first_master_is_still_followed_on_its_first_announce() {
-        // Known departure from 9.3.2.5: kept for lock time.
+    fn the_first_master_is_followed_only_once_it_qualifies_under_aes67() {
+        // IEEE 1588-2019 9.3.2.5: the first master qualifies too (two
+        // Announces with distinct sequenceIds within its window). Up to
+        // 0.1.0-beta.5 the AES67 mode followed it on its first Announce.
         let mut follower = Follower::new(0, port(99));
         follower.handle_message(&announce_from(2, 2, 0, 100, 1), 0);
+        assert_eq!(follower.status().master, None);
+        // The same one again is not a second.
+        follower.handle_message(&announce_from(2, 2, 0, 100, 1), 500_000_000);
+        assert_eq!(follower.status().master, None);
+        follower.handle_message(&announce_from(2, 2, 0, 100, 2), 1_000_000_000);
         assert_eq!(follower.status().master, Some(port(2)));
+        // One whose second comes after its window (four intervals, at
+        // least 4 s) does not qualify by it.
+        let mut follower = Follower::new(0, port(99));
+        follower.handle_message(&announce_from(2, 2, 0, 100, 1), 0);
+        follower.handle_message(&announce_from(2, 2, 0, 100, 2), 4_000_000_001);
+        assert_eq!(follower.status().master, None);
     }
 
     #[test]
@@ -3824,10 +3930,12 @@ pub(crate) mod tests {
             follower.handle_message(&bytes, second * 1_000_000_000);
         }
         assert_eq!(follower.status().state, LockState::NoMaster);
-        // One step fewer is a master like any other.
+        // One step fewer is a master like any other, once qualified
+        // (9.3.2.5: two Announces with distinct sequenceIds).
         far.steps_removed = 254;
         let bytes = ptp::write(&header, &Message::Announce(far)).unwrap();
-        follower.handle_message(&bytes, 5_000_000_000);
+        follower.handle_message(&numbered(&bytes, 1), 5_000_000_000);
+        follower.handle_message(&numbered(&bytes, 2), 6_000_000_000);
         assert_eq!(follower.status().state, LockState::Locking);
     }
 
@@ -3865,11 +3973,52 @@ pub(crate) mod tests {
         .unwrap()
     }
 
+    /// The master followed: when its last Announce came, its receipt
+    /// time-out's fixed part (four intervals and at least 6 s under
+    /// AES67) and the random part drawn at that Announce (IEEE 1588-2019
+    /// 9.2.6.12 as amended: uniform from 0 to one interval).
+    fn receipt_timeout(follower: &Follower) -> (i64, i64, i64) {
+        let master = follower.master.as_ref().expect("a master is followed");
+        (
+            master.last_seen_ns,
+            master.timeout_ns,
+            master.receipt_extra_ns,
+        )
+    }
+
+    /// Checks that the master followed is kept up to its last Announce,
+    /// the fixed part `timeout_ns` and a random part below `interval_ns`,
+    /// and dropped 1 ns later. Gives the random part.
+    fn dropped_after(
+        follower: &mut Follower,
+        timeout_ns: i64,
+        interval_ns: i64,
+        case: &str,
+    ) -> i64 {
+        let (last, fixed, extra) = receipt_timeout(follower);
+        assert_eq!(fixed, timeout_ns, "{case}: fixed part");
+        assert!(
+            (0..interval_ns).contains(&extra),
+            "{case}: random part {extra}"
+        );
+        follower.poll_delay_req(last + fixed + extra);
+        assert_eq!(follower.status().state, LockState::Locking, "{case}: kept");
+        follower.poll_delay_req(last + fixed + extra + 1);
+        assert_eq!(
+            follower.status().state,
+            LockState::NoMaster,
+            "{case}: dropped"
+        );
+        extra
+    }
+
     #[test]
-    fn a_master_heard_once_is_timed_out_by_the_interval_it_states() {
-        // Nothing is measured yet, so four of the interval it states, and
-        // at least 6 s, as 0.1.0-alpha.4 had it: 6 s at log -3 and 0, 8 s
-        // at log 1, 16 s at log 2, 64 s at log 4.
+    fn a_master_heard_twice_is_timed_out_by_the_interval_it_states() {
+        // Heard twice, one stated interval apart (it qualifies, 9.3.2.5),
+        // so no gap longer than it states: four of the interval it
+        // states, and at least 6 s, as 0.1.0-alpha.4 had it (6 s at log
+        // -3 and 0, 8 s at log 1, 16 s at log 2, 64 s at log 4), and the
+        // random part of up to one interval (9.2.6.12).
         for (log, timeout_ns) in [
             (-3i8, 6_000_000_000i64),
             (0, 6_000_000_000),
@@ -3878,31 +4027,45 @@ pub(crate) mod tests {
             (4, 64_000_000_000),
         ] {
             let bytes = announce_bytes(log);
+            let stated = if log >= 0 {
+                1_000_000_000i64 << log
+            } else {
+                1_000_000_000 >> -log
+            };
             let mut follower = Follower::new(0, port(9));
-            follower.handle_message(&bytes, 0);
-            follower.poll_delay_req(timeout_ns);
-            assert_eq!(follower.status().state, LockState::Locking, "log {log}");
-            follower.poll_delay_req(timeout_ns + 1);
-            assert_eq!(follower.status().state, LockState::NoMaster, "log {log}");
+            follower.handle_message(&numbered(&bytes, 1), 0);
+            assert_eq!(
+                follower.status().state,
+                LockState::NoMaster,
+                "log {log}: once"
+            );
+            follower.handle_message(&numbered(&bytes, 2), stated);
+            let interval = stated.max(1_000_000_000);
+            dropped_after(&mut follower, timeout_ns, interval, &format!("log {log}"));
         }
-        // Gaps of 2 s and 5 s: the larger sets it to 20 s.
+        // Gaps of 2 s and 5 s: the larger sets it to 20 s, and the random
+        // part to up to 5 s.
         let bytes = announce_bytes(-3);
         let mut follower = Follower::new(0, port(9));
-        follower.handle_message(&bytes, 0);
-        follower.handle_message(&bytes, 2_000_000_000);
-        follower.handle_message(&bytes, 7_000_000_000);
-        follower.poll_delay_req(7_000_000_000 + 20_000_000_000);
-        assert_eq!(follower.status().state, LockState::Locking);
-        follower.poll_delay_req(7_000_000_000 + 20_000_000_001);
-        assert_eq!(follower.status().state, LockState::NoMaster);
+        follower.handle_message(&numbered(&bytes, 1), 0);
+        follower.handle_message(&numbered(&bytes, 2), 2_000_000_000);
+        follower.handle_message(&numbered(&bytes, 3), 7_000_000_000);
+        dropped_after(
+            &mut follower,
+            20_000_000_000,
+            5_000_000_000,
+            "gaps 2 s and 5 s",
+        );
     }
 
     #[test]
     fn a_master_back_from_an_outage_is_judged_by_its_gaps_since() {
         // A master announcing once a second goes quiet (and is dropped),
-        // comes back, announces a few more times and dies. Its gaps from
-        // before were short, so the outage is not taken for one of them:
-        // it is timed out as any 1 s master is, 6 s after its last.
+        // comes back, announces a few more times and dies. Back, it is
+        // followed once it qualifies again, on its second Announce
+        // (9.3.2.5). Its gaps from before were short, so the outage is not
+        // taken for one of them: it is timed out as any 1 s master is, 6 s
+        // after its last and the random part of up to 1 s (9.2.6.12).
         let bytes = announce_bytes(0);
         for outage_s in [10i64, 65, 200] {
             for more in 1..=4i64 {
@@ -3919,31 +4082,44 @@ pub(crate) mod tests {
                 for k in 0..more {
                     announced(&mut follower, &bytes, now + k * 1_000_000_000);
                 }
-                let last = now + (more - 1) * 1_000_000_000;
                 let case = format!("{outage_s} s out, {more} more");
-                follower.poll_delay_req(last + 6_000_000_000);
-                assert_eq!(follower.status().state, LockState::Locking, "{case}");
-                follower.poll_delay_req(last + 6_000_000_001);
-                assert_eq!(follower.status().state, LockState::NoMaster, "{case}");
+                if more == 1 {
+                    assert_eq!(follower.status().state, LockState::NoMaster, "{case}");
+                    continue;
+                }
+                dropped_after(&mut follower, 6_000_000_000, 1_000_000_000, &case);
             }
         }
     }
 
     #[test]
-    fn a_master_dropped_before_its_gaps_were_known_learns_them_on_return() {
-        // It says 1 s but sends every 8 s (or 16 s): dropped 6 s after its
-        // first Announce, the gap that brings it back is the first known of
-        // it, and counts: 4 x 8 s (4 x 16 s) from then on, no more drops.
+    fn a_master_slower_than_it_says_qualifies_once_a_gap_of_it_is_known() {
+        // It says 1 s but sends every 8 s (or 16 s). Its first two
+        // Announces are further apart than its window (four of the 1 s it
+        // states, at least 4 s), so it does not qualify on them
+        // (9.3.2.5); the gap between them is then known, and its window
+        // is four of that gap, so it qualifies on its third. From then on
+        // it is timed out by that gap: 4 x 8 s (4 x 16 s) and a random
+        // part of up to one gap (9.2.6.12), and never dropped.
         for (every_s, timeout_ns) in [(8i64, 32_000_000_000i64), (16, 64_000_000_000)] {
             let bytes = announce_bytes(0);
             let mut follower = Follower::new(0, port(9));
             let every = every_s * 1_000_000_000;
             announced(&mut follower, &bytes, 0);
-            follower.poll_delay_req(6_000_000_001);
-            assert_eq!(follower.status().state, LockState::NoMaster);
             announced(&mut follower, &bytes, every);
+            assert_eq!(
+                follower.status().state,
+                LockState::NoMaster,
+                "every {every_s} s"
+            );
+            announced(&mut follower, &bytes, 2 * every);
+            assert_eq!(
+                follower.status().state,
+                LockState::Locking,
+                "every {every_s} s"
+            );
             let mut drops = 0;
-            for k in 2..40 {
+            for k in 3..40 {
                 for t in [k * every - 1, k * every] {
                     follower.poll_delay_req(t);
                     if follower.status().state == LockState::NoMaster {
@@ -3953,11 +4129,12 @@ pub(crate) mod tests {
                 announced(&mut follower, &bytes, k * every);
             }
             assert_eq!(drops, 0, "every {every_s} s");
-            let last = 39 * every;
-            follower.poll_delay_req(last + timeout_ns);
-            assert_eq!(follower.status().state, LockState::Locking);
-            follower.poll_delay_req(last + timeout_ns + 1);
-            assert_eq!(follower.status().state, LockState::NoMaster);
+            dropped_after(
+                &mut follower,
+                timeout_ns,
+                every,
+                &format!("every {every_s} s"),
+            );
         }
     }
 
@@ -3965,8 +4142,8 @@ pub(crate) mod tests {
     fn a_follower_switches_to_a_better_master_once_it_qualifies() {
         // 0.1.0-alpha.4 switched on the first Announce of a better clock;
         // now it must qualify (two Announces in its window) first, so that
-        // a better identity heard once unseats nobody. A clock that is
-        // serving (`set_qualify_first`) waits for it to qualify too.
+        // a better identity heard once unseats nobody. With no master yet
+        // the first must qualify too (9.3.2.5).
         let a = announce_bytes(0);
         let network = Network::new(port(2));
         let mut header = network.header(ptp::ANNOUNCE, 0);
@@ -3974,7 +4151,6 @@ pub(crate) mod tests {
         let b = ptp::write(&header, &Message::Announce(announce(1, port(2)))).unwrap();
         for serving in [false, true] {
             let mut follower = Follower::new(0, port(9));
-            follower.set_qualify_first(serving);
             if !serving {
                 follower.handle_message(&numbered(&a, 1), 0);
                 follower.handle_message(&numbered(&a, 2), 1_000_000_000);
@@ -4178,11 +4354,12 @@ pub(crate) mod tests {
     fn a_master_that_never_syncs_is_followed_unlocked_while_no_other_is_known() {
         let network = Network::new(port(1));
         let mut follower = Follower::new(0, port(9));
-        // Followed at 0 on its first Announce; a Sync overdue at 8 s, the
-        // Announce at 9 s shows it there; said 2 s after that (an interval
-        // of 1 s taken while none is stated). Never barred, never left.
+        // Followed at 1 s, once it qualifies on its second Announce
+        // (IEEE 1588-2019 9.3.2.5); a Sync overdue at 9 s, the Announce at
+        // 10 s shows it there; said 2 s after that (an interval of 1 s
+        // taken while none is stated). Never barred, never left.
         let (said, barred) = announce_only(&network, &mut follower, 0, 120).expect("said");
-        assert_eq!((said, barred), (11_125_000_000, None));
+        assert_eq!((said, barred), (12_125_000_000, None));
         assert_eq!(follower.status().master, Some(port(1)));
         assert!(!follower.locked());
         assert!(follower.barred.is_empty());
@@ -4227,14 +4404,17 @@ pub(crate) mod tests {
     #[test]
     fn the_election_moves_on_from_a_master_that_sends_no_sync() {
         let mut follower = Follower::new(0, port(9));
-        // The best is heard first, and followed (no master yet), until its
-        // Syncs are said not to come; the backup, qualified long since, is
-        // followed at once and locks; the best is barred 10 s and not taken
-        // back meanwhile.
+        // The best is heard first, and followed once both qualify at 1 s
+        // (9.3.2.5), until its Syncs are said not to come; the backup,
+        // qualified long since, is followed at once and locks; the best is
+        // barred 10 s and not taken back meanwhile.
         let mut barred_from = None;
         let said = best_without_sync_and_a_backup(&mut follower, true, 21, |follower, now| {
             match barred_from {
                 None if follower.status().master == Some(port(2)) => barred_from = Some(now),
+                None if now < 1_000_000_000 => {
+                    assert_eq!(follower.status().master, None, "at {now}");
+                }
                 None => {
                     assert_eq!(follower.status().master, Some(port(1)), "at {now}");
                     assert!(!follower.locked());
@@ -4246,10 +4426,10 @@ pub(crate) mod tests {
                 Some(_) => {}
             }
         });
-        // Followed from 0; a Sync overdue at 8 s, its Announce at 9 s; 2 s
-        // more.
+        // Followed from 1 s; a Sync overdue at 9 s, its Announce at 10 s;
+        // 2 s more.
         let (at, first) = said[0];
-        assert!(at <= 11_250_000_000, "{at}");
+        assert!(at <= 12_250_000_000, "{at}");
         assert_eq!(first.barred_ns, Some(FIRST_BAR_NS));
         assert_eq!(Some(at), barred_from);
         assert_eq!(follower.status().master, Some(port(2)));
@@ -4258,11 +4438,15 @@ pub(crate) mod tests {
 
     #[test]
     fn a_healthy_master_is_not_left_for_a_better_one_that_sends_no_sync() {
-        // The backup is heard first and followed; the best qualifies on its
-        // second Announce, 1 s in, and waits for its first Sync, which never
-        // comes: the backup stays the parent, locked from when it first
-        // locked, and the best is barred 10 s (8 s, its next Announce, 2 s).
+        // The backup has qualified (9.3.2.5) by 0 and is followed; the
+        // best qualifies on its second Announce, 1 s in, and waits for its
+        // first Sync, which never comes: the backup stays the parent,
+        // locked from when it first locked, and the best is barred 10 s
+        // (8 s, its next Announce, 2 s).
         let mut follower = Follower::new(0, port(9));
+        let mut backup = Network::new(port(2));
+        backup.priority1 = 200;
+        backup.send_qualifying_announces(&mut follower, 0);
         let mut locked_since = None;
         let said = best_without_sync_and_a_backup(&mut follower, false, 21, |follower, now| {
             assert_eq!(follower.status().master, Some(port(2)), "at {now}");
@@ -4456,8 +4640,9 @@ pub(crate) mod tests {
         let better = Network::new(port(2));
         let mut follower = Follower::new(0, port(9));
         let start = master.run(&mut follower, 0, 10);
+        // Numbered by the second, so that it qualifies (9.3.2.5).
         let announce_better = |follower: &mut Follower, now: i64| {
-            let mut header = better.header(ptp::ANNOUNCE, 0);
+            let mut header = better.header(ptp::ANNOUNCE, (now / 1_000_000_000) as u16);
             header.log_interval = 0;
             let bytes = ptp::write(&header, &Message::Announce(announce(100, port(2)))).unwrap();
             follower.handle_message(&bytes, now);
@@ -4499,9 +4684,13 @@ pub(crate) mod tests {
             assert!(follower.locked());
             now += 125_000_000;
         }
-        // With no master followed, the first heard is followed at once.
+        // With no master followed, the first heard is not followed on one
+        // Announce either (IEEE 1588-2019 9.3.2.5), but on its second.
         let mut alone = Follower::new(0, port(9));
-        Network::new(port(3)).send_announce(&mut alone, 0);
+        let stranger = Network::new(port(3));
+        stranger.send_announce(&mut alone, 0);
+        assert_eq!(alone.status().master, None);
+        stranger.send_announce(&mut alone, 1_000_000_000);
         assert_eq!(alone.status().master, Some(port(3)));
     }
 
@@ -4621,7 +4810,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn receipt_timeout_is_four_announce_intervals_and_at_least_6_s() {
+    fn receipt_timeout_is_four_announce_intervals_and_at_least_6_s_and_a_random_part() {
         for (log_interval, interval_ns) in [(0i8, 1_000_000_000i64), (1, 2_000_000_000)] {
             let network = Network::new(port(1));
             let mut follower = Follower::new(0, port(9));
@@ -4632,24 +4821,19 @@ pub(crate) mod tests {
                 &Message::Announce(announce(network.priority1, port(1))),
             )
             .unwrap();
-            // As in 0.1.0-alpha.4: 6 s at 1 s, 8 s at 2 s.
+            // As in 0.1.0-alpha.4: 6 s at 1 s, 8 s at 2 s; and the random
+            // part of up to one interval (IEEE 1588-2019 9.2.6.12).
             let timeout_ns = (4 * interval_ns).max(6_000_000_000);
             let last = 10 * interval_ns;
-            follower.handle_message(&bytes, last - 2 * interval_ns);
-            follower.handle_message(&bytes, last - interval_ns);
-            follower.handle_message(&bytes, last);
+            follower.handle_message(&numbered(&bytes, 1), last - 2 * interval_ns);
+            follower.handle_message(&numbered(&bytes, 2), last - interval_ns);
+            follower.handle_message(&numbered(&bytes, 3), last);
             assert_eq!(follower.status().state, LockState::Locking);
-            follower.poll_delay_req(last + timeout_ns - 1_000_000);
-            assert_eq!(
-                follower.status().state,
-                LockState::Locking,
-                "dropped early (log {log_interval})"
-            );
-            follower.poll_delay_req(last + timeout_ns + 1_000_000);
-            assert_eq!(
-                follower.status().state,
-                LockState::NoMaster,
-                "kept too long (log {log_interval})"
+            dropped_after(
+                &mut follower,
+                timeout_ns,
+                interval_ns,
+                &format!("log {log_interval}"),
             );
         }
     }
@@ -4719,6 +4903,10 @@ pub(crate) mod tests {
         limit: usize,
     ) -> Option<(usize, i64)> {
         let mut now = start;
+        // Ticks are counted from when the master qualifies (9.3.2.5).
+        if follower.status().master.is_none() {
+            network.send_qualifying_announces(follower, now);
+        }
         for tick in 1..=limit {
             if tick % 8 == 1 {
                 network.send_announce(follower, now);
@@ -5150,7 +5338,12 @@ pub(crate) mod tests {
         let mut now = 0;
         let mut locked_at = None;
         for second in 0..40 {
-            network.send_announce(&mut follower, now);
+            // Qualified on the first (9.3.2.5), so that all 40 are measured.
+            if second == 0 {
+                network.send_qualifying_announces(&mut follower, now);
+            } else {
+                network.send_announce(&mut follower, now);
+            }
             network.tick(&mut follower, now);
             follower.poll_delay_req(now + 500_000_000);
             assert_eq!(follower.take_no_sync(), None, "at {second} s");
@@ -5168,7 +5361,7 @@ pub(crate) mod tests {
     fn follow_ups_read_early_are_bounded_and_go_stale() {
         let network = Network::new(port(1));
         let mut follower = Follower::new(0, port(9));
-        network.send_announce(&mut follower, 0);
+        network.send_qualifying_announces(&mut follower, 0);
         for sequence in 0..100u16 {
             let follow_up = ptp::write(
                 &network.header(ptp::FOLLOW_UP, sequence),
@@ -5783,7 +5976,8 @@ pub(crate) mod tests {
             // steps, 6 with a better priority1 on its (longer) path; 8 is a
             // worse grandmaster. By topology 7 wins.
             let mut follower = Follower::new(0, port(99));
-            follower.handle_message(&announce_from(1, 1, 0, 10, 1), 0);
+            follower.handle_message(&announce_from(1, 1, 0, 10, 0), 0);
+            follower.handle_message(&announce_from(1, 1, 0, 10, 1), 1);
             assert_eq!(follower.status().master, Some(port(1)));
             let mut now = 0;
             for n in 1..=3u16 {
@@ -5856,10 +6050,16 @@ pub(crate) mod tests {
             follower.handle_message(&announce_from(2, 2, 0, 200, 3), now + 2_000_000_000);
             assert_eq!(follower.status().master, Some(port(1)));
             // The master's last Announce was at `now - 1 s`; 4 intervals
-            // (AES67 profile) and at least 6 s later it is dropped.
+            // (AES67 profile) and at least 6 s later, and the random part
+            // of up to one interval (9.2.6.12), it is dropped.
             follower.poll_delay_req(now + 2_500_000_000);
             assert_eq!(follower.status().master, Some(port(1)));
-            assert!(follower.poll_delay_req(now + 5_000_000_001).is_none());
+            let (last, fixed, extra) = receipt_timeout(&follower);
+            assert_eq!(last + fixed, now + 5_000_000_000);
+            assert!((0..1_000_000_000).contains(&extra), "{extra}");
+            follower.poll_delay_req(last + fixed + extra);
+            assert_eq!(follower.status().master, Some(port(1)));
+            assert!(follower.poll_delay_req(last + fixed + extra + 1).is_none());
             assert_eq!(follower.take_lost(), Some(port(1).clock));
             assert_eq!(follower.status().master, Some(port(2)));
             assert_eq!(follower.status().state, LockState::Locking);
@@ -6068,17 +6268,27 @@ pub(crate) mod tests {
         }
 
         #[test]
-        fn the_aes67_follower_keeps_four_intervals_and_its_6_s_floor() {
-            // Unchanged by the profile's coming: log -3 to 0 are held to
-            // 1 s, so 6 s; at log 1, four of 2 s.
+        fn the_aes67_follower_keeps_four_intervals_and_its_6_s_floor_with_a_random_part() {
+            // log -3 to 0 are held to 1 s, so 6 s; at log 1, four of 2 s
+            // (deliberate departures, declared); after 0.1.0-beta.5, and a
+            // random part of up to one interval (9.2.6.12 as amended).
             for log in -3..=1i8 {
-                let expected = if log == 1 { 8 * S } else { 6 * S };
-                assert_eq!(
-                    lost_after(PtpProfile::Aes67Media, log, 4),
-                    expected,
-                    "log {log}"
+                let (fixed, interval) = if log == 1 { (8 * S, 2 * S) } else { (6 * S, S) };
+                let lost = lost_after(PtpProfile::Aes67Media, log, 4);
+                assert!(
+                    (fixed..fixed + interval).contains(&lost),
+                    "log {log}: {lost}"
                 );
             }
+            // Spread over the interval, by seed.
+            let lost: Vec<i64> = (0..16)
+                .map(|seed| lost_after_seeded(PtpProfile::Aes67Media, 0, 4, Some(seed)))
+                .collect();
+            let (low, high) = (*lost.iter().min().unwrap(), *lost.iter().max().unwrap());
+            assert!(
+                low >= 6 * S && high < 7 * S && high - low > S / 2,
+                "{lost:?}"
+            );
         }
 
         #[test]
@@ -6092,9 +6302,11 @@ pub(crate) mod tests {
             assert_eq!(follower.status().state, LockState::NoMaster, "a copy");
             follower.handle_message(&announce_in(127, 1, -3, 2), S / 4);
             assert_eq!(follower.status().master, Some(port(1)));
-            // The AES67 follower, as ever, on the first.
+            // The AES67 follower too, after 0.1.0-beta.5.
             let mut aes67 = Follower::new(127, port(99));
             aes67.handle_message(&announce_in(127, 1, -3, 1), 0);
+            assert_eq!(aes67.status().master, None);
+            aes67.handle_message(&announce_in(127, 1, -3, 2), S / 4);
             assert_eq!(aes67.status().master, Some(port(1)));
         }
 
@@ -6117,6 +6329,92 @@ pub(crate) mod tests {
                     "log {log}, gap {gap}"
                 );
             }
+        }
+
+        /// AES67-2018 A.2.2 (announceReceiptTimeout 3, logAnnounceInterval
+        /// 0 to 4) under [`PtpProfile::Aes67Defaults`]: a master is lost
+        /// three of the intervals it states after its last Announce, with
+        /// no floor, and a random part of up to one interval more (IEEE
+        /// 1588-2019 7.7.3.1, 9.2.6.12 as amended by 1588a-2023).
+        #[test]
+        fn under_the_annex_a_defaults_a_master_is_lost_three_stated_intervals_after() {
+            let profile = PtpProfile::Aes67Defaults;
+            for log in 1..=4i8 {
+                let interval = interval_ns(log);
+                let lost = lost_after(profile, log, 4);
+                assert!(
+                    (3 * interval..4 * interval).contains(&lost),
+                    "log {log}: {lost}"
+                );
+            }
+            // Log 0, stated for longer than a time-out at the default 2 s
+            // (6 s): 3 s, where the default mode waits at least 6 s.
+            let lost = lost_after(profile, 0, 10);
+            assert!((3 * S..4 * S).contains(&lost), "log 0: {lost}");
+            assert!(lost_after(PtpProfile::Aes67Media, 0, 10) >= 6 * S);
+        }
+
+        /// As under ST 2059-2 (security review 2 part 3, F-26), with
+        /// AES67-2018 A.2.2's default logAnnounceInterval 1: a master
+        /// first followed stating 1 s is timed by 2 s until it has stated
+        /// 1 s for a whole time-out.
+        #[test]
+        fn under_the_annex_a_defaults_a_short_interval_is_held_to_2_s_at_first() {
+            let lost = lost_after(PtpProfile::Aes67Defaults, 0, 2);
+            assert!((6 * S..8 * S).contains(&lost), "{lost}");
+        }
+
+        /// IEEE 1588-2019 9.3.2.5 under [`PtpProfile::Aes67Defaults`]: two
+        /// Announces within four stated intervals (FOREIGN_MASTER_TIME_
+        /// WINDOW), the first master too.
+        #[test]
+        fn under_the_annex_a_defaults_the_window_is_four_stated_intervals() {
+            for (log, gap, qualifies) in [
+                (0, 4 * S, true),
+                (0, 4 * S + 1, false),
+                (1, 8 * S, true),
+                (1, 8 * S + 1, false),
+                (2, 16 * S, true),
+                (2, 16 * S + 1, false),
+            ] {
+                let mut follower = Follower::with_profile(0, port(99), PtpProfile::Aes67Defaults);
+                follower.handle_message(&announce_in(0, 1, log, 1), 0);
+                assert_eq!(follower.status().master, None, "log {log}: once");
+                follower.handle_message(&announce_in(0, 1, log, 2), gap);
+                assert_eq!(
+                    follower.status().master == Some(port(1)),
+                    qualifies,
+                    "log {log}, gap {gap}"
+                );
+            }
+        }
+
+        /// AES67-2018 A.2.2: an interval stated outside 0 to 4 is held to
+        /// that range and, as in the default mode, lengthened by the gaps
+        /// measured.
+        #[test]
+        fn under_the_annex_a_defaults_an_interval_outside_0_to_4_is_held_to_it() {
+            // Stated log -3 (125 ms), every 125 ms: held to 1 s (to 2 s for
+            // its first 6 s), so 3 s and up to 1 s more.
+            let lost = lost_after(PtpProfile::Aes67Defaults, -3, 80);
+            assert!((3 * S..4 * S).contains(&lost), "{lost}");
+        }
+
+        /// What [`PtpProfile::Aes67Defaults`] says of itself: AES67-2018
+        /// A.2.2's defaults.
+        #[test]
+        fn the_annex_a_defaults_profile_states_its_values() {
+            let profile = PtpProfile::Aes67Defaults;
+            assert_eq!(profile.default_domain(), 0);
+            assert!(profile.allows_domain(0));
+            assert!(!profile.follow_only());
+            assert_eq!(profile.announce_receipt_timeout(), 3);
+            assert_eq!(profile.announce_log_interval(), 1);
+            assert_eq!(profile.name(), "AES67 media (Annex A defaults)");
+            // The default mode keeps its declared departures.
+            let media = PtpProfile::Aes67Media;
+            assert_eq!(media.announce_receipt_timeout(), 4);
+            assert_eq!(media.announce_log_interval(), 0);
         }
 
         #[test]
@@ -7136,7 +7434,10 @@ pub(crate) mod tests {
             bytes[63] = 0x20; // timeSource
             let mut follower = Follower::new(0, port(99));
             assert_eq!(follower.grandmaster_quality(), None);
+            // Its next, numbered 8, qualifies it (9.3.2.5).
             follower.handle_message(&bytes, 1_000_000_000);
+            assert_eq!(follower.grandmaster_quality(), None);
+            follower.handle_message(&numbered(&bytes, 8), 2_000_000_000);
             let quality = follower.grandmaster_quality().expect("followed");
             assert_eq!(
                 quality,
@@ -7161,6 +7462,7 @@ pub(crate) mod tests {
             let bytes = ptp::write(&header, &Message::Announce(body)).unwrap();
             let mut follower = Follower::new(0, port(99));
             follower.handle_message(&bytes, 1_000_000_000);
+            follower.handle_message(&numbered(&bytes, 2), 2_000_000_000);
             let quality = follower.grandmaster_quality().unwrap();
             assert!(!quality.time_traceable && !quality.frequency_traceable);
             assert!(quality.ptp_timescale && !quality.utc_offset_valid);

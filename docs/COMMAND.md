@@ -162,11 +162,30 @@ follows: `--grandmaster` is refused, and it never serves when alone.
 Delay_Req goes, on average, no faster than the master allows and at most
 8 a second, as under AES67. Its limits: tried only in simulation and on loopback
 against this program's own clock; no ST 2059-2 grandmaster has been
-tried, and the profile's management messages and its synchronization
-metadata TLV are not read.
+tried, and the profile's synchronization metadata TLV is not read. PTP
+management messages are answered under every profile (read-only; see
+[how-it-works.md](how-it-works.md#ptp-management)).
 
 ```
 target/release/anyway ptp --ptp-profile st2059-2     # follow an ST 2059-2 grandmaster in domain 127
+```
+
+### AES67's own default values
+
+The commands' PTP defaults depart from AES67 Annex A in three values,
+on purpose: priority1 250 rather than 128, an Announce every second
+rather than every 2 s, and a master dropped after four of its Announce
+intervals (never under 6 s) rather than three.
+`--aes67-defaults` (for `ptp`, `receive` and `send`) uses Annex A's
+values instead: priority1 128, also when serving by quality, so this
+machine competes with devices left at their defaults on quality and
+identity; an Announce every 2 s; a master dropped three of its stated
+intervals after its last, plus a random part of up to one. The
+departures and the measured lock times are in
+[how-it-works.md](how-it-works.md#ptp-where-the-defaults-depart-from-aes67-and-ieee-1588).
+
+```
+target/release/anyway ptp --aes67-defaults     # follow and serve with AES67 Annex A's values
 ```
 
 ### From a build in the clone
@@ -203,10 +222,12 @@ target/release/anyway receive --sdp stream.sdp                        # no netwo
 | `--domain <N>` | 0; 127 with `--ptp-profile st2059-2` | **PTP.** PTP domain, 0 to 127 (128 to 255 are reserved by IEEE 1588-2019 7.1.4 and refused). Domain 0 is where AES67 devices usually are. **By default, without `--no-serve`, a wired machine serves whenever its clock is the best on the network** (priority1 250, its true quality: see above). `receive` uses the domain in the stream's description instead, and stops with the reason if that domain is 128 or more. |
 | `--grandmaster` | off | **PTP, serves time.** Serve as PTP grandmaster at `--priority1` when no better clock is on the network, on a wired link only, with an identity from the network card (the same each run). With `--priority1` 249 or less, taking over from any clock already serving steps the network's time to this machine's own. Without it, the command still serves whenever its clock is the best on the network, at priority1 250 (behind any clock announcing 249 or less, such as the Dante AVIO measured on our bench; simulated) with its true quality, on a wired link only. Conflicts with `--no-serve`. |
 | `--no-serve` | off | **PTP.** Follow PTP only; never serve time, even when no master is heard. For every command that runs PTP, `card` included. Conflicts with `--grandmaster`. |
-| `--priority1 <N>` | 250 | **PTP.** Election priority (0 to 255) when `--grandmaster` is given. Lower wins. The default is a computer's: behind a Dante unit (249) and any device left at 128. 248 or less leads a Dante unit; 127 or less leads devices at 128 whatever their quality. |
+| `--priority1 <N>` | 250; 128 with `--aes67-defaults` | **PTP.** Election priority (0 to 255) when `--grandmaster` is given. Lower wins. The default is a computer's: behind a Dante unit (249) and any device left at 128. 248 or less leads a Dante unit; 127 or less leads devices at 128 whatever their quality. |
 | `--ptp-minor-version <0\|1>` | 1 | **PTP.** Minor version written in every PTP message sent, by every command that runs PTP (`ptp`, `receive`, `send`, `card`). 1 is IEEE 1588-2019 (PTP 2.1): header octet 1 is 0x12 and controlField is 0. 0 is IEEE 1588-2008 (PTP 2.0): octet 1 is 0x02 and controlField has the 2008 values, for older gear that drops 2.1. Messages of either are accepted whatever this is, and the best clock leads whatever its version. Each command says which it sends as it starts (`PTP: sends version 2.1 (IEEE 1588-2019) ...`), and the grandmaster line says it too: `PTP grandmaster (this machine) <id> (v2.1)`. `card` wrote 2.0 and refused 1 up to 0.1.0-beta.4. |
 | `--clock-id <ID>` | from the network card's hardware address whenever this clock may serve (the next lasting one if another program here holds it); made up for the run only when the system gives no card address, or the clock only follows | **PTP.** This machine's PTP clock identity as eight hex bytes, for example `02-00-00-FF-FE-00-00-01`. Set it to run clocks that cannot see each other's lock files (other users, containers, a service with a private temp directory). |
 | `--ptp-profile <aes67\|st2059-2>` | `aes67` | **PTP.** The profile to follow by, for `ptp`, `receive` and `send` (`card` refuses `st2059-2`). `st2059-2` is SMPTE ST 2059-2: follow only (`--grandmaster` is refused), domain 127 by default, and the master is dropped 3 of its stated Announce intervals after its last Announce. It has been tried on loopback only, not against an ST 2059-2 grandmaster. |
+| `--aes67-defaults` | off | **PTP.** AES67 Annex A's exact default values, for `ptp`, `receive` and `send` (`card` and `--ptp-profile st2059-2` refuse it): priority1 128 (also when serving by quality), Announces every 2 s, a master dropped 3 of its stated Announce intervals after its last plus a random part of up to one (no 6 s floor), domain 0. Without it: priority1 250, Announces every second, a master dropped 4 intervals (at least 6 s) after its last plus the random part. See [how-it-works.md](how-it-works.md#ptp-where-the-defaults-depart-from-aes67-and-ieee-1588). |
+| `--ptp-management <on\|off>` | `on` | **PTP.** Answer PTP management messages, for `ptp`, `receive` and `send` (`card` refuses `off`). Read-only: data sets and the clock description are given, everything else (every SET and COMMAND) is refused; answers go by unicast to the asker and are rate-limited. `off` for a network that blocks PTP management. See [how-it-works.md](how-it-works.md#ptp-management). |
 | `--ptp-on-link-only` | off | **PTP, receive side.** For `ptp`, `receive` and `send`: hear PTP only from addresses on the subnets of the interface's own addresses, or link-local ones. By default a master routed from another subnet is heard. PTP that came in on another interface is never heard, with or without this. |
 | `--dns-domain <DOMAIN>` | off (multicast discovery) | Find streams by asking a DNS server for the RAVENNA sessions of this domain. SAP and multicast DNS are then not used. |
 | `--dns-server <ADDR[:PORT]>` | the server this machine uses | The DNS server to ask. Needs `--dns-domain`. |

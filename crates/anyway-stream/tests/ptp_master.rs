@@ -151,8 +151,13 @@ fn serving_child() {
     if traceable_s > 0 {
         anyway_stream::ordinary_clock::set_announce_for_tests(Some((0x0030, 0x21)));
     }
+    // Under AES67's Annex A defaults if the sixth word is 1.
+    let mut config = PtpConfig::serve_if_alone(domain);
+    if words.get(5) == Some(&1) {
+        config.profile = PtpProfile::Aes67Defaults;
+    }
     let delta = local_to_mono();
-    let service = start(base, PtpConfig::serve_if_alone(domain), identity);
+    let service = start(base, config, identity);
     let until = local_now_ns() + seconds * SECOND;
     let traceable_until = local_now_ns() + traceable_s * SECOND;
     let mut traceable = traceable_s > 0;
@@ -215,6 +220,19 @@ impl Server {
         domain: u8,
         traceable_s: u64,
     ) -> Server {
+        Server::spawn_with(identity, base, seconds, domain, traceable_s, false)
+    }
+
+    /// As [`Server::spawn_traceable`], under [`PtpProfile::Aes67Defaults`]
+    /// if `annex_a`.
+    fn spawn_with(
+        identity: u8,
+        base: u16,
+        seconds: u64,
+        domain: u8,
+        traceable_s: u64,
+        annex_a: bool,
+    ) -> Server {
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args([
                 "serving_child",
@@ -225,7 +243,10 @@ impl Server {
             ])
             .env(
                 CHILD,
-                format!("{identity},{base},{seconds},{domain},{traceable_s}"),
+                format!(
+                    "{identity},{base},{seconds},{domain},{traceable_s},{}",
+                    u8::from(annex_a)
+                ),
             )
             .stdout(Stdio::piped())
             .spawn()
@@ -939,6 +960,62 @@ fn an_st_2059_2_follower_locks_in_domain_127_and_loses_the_master_after_3_to_4_a
         "{after:?}"
     );
     assert!(!follower.status().serving());
+}
+
+/// AES67-2018 A.2.2 under [`PtpProfile::Aes67Defaults`], both ends: the
+/// server announces every 2 s (logAnnounceInterval 1); the follower
+/// follows it once qualified (IEEE 1588-2019 9.3.2.5: two Announces, so
+/// one announce interval) and loses it three intervals and a random part
+/// of up to one (announceReceiptTimeout 3, 9.2.6.12) after its last
+/// Announce: 6 to 8 s, so 4 to 8 s after the kill.
+#[test]
+#[ignore = "two processes serving PTP on loopback; set ANYWAY_STREAM_PTP_TESTS=1 and pass --ignored"]
+fn under_the_annex_a_defaults_a_follower_locks_and_loses_the_master_after_3_to_4_intervals() {
+    if !enabled() {
+        return;
+    }
+    let base = 42050;
+    let delta = local_to_mono();
+    let mut server = Server::spawn_with(SERVER, base, 120, 0, 0, true);
+    let to_serve = server.wait_serving(15);
+    let mut config = PtpConfig::follow(0);
+    config.profile = PtpProfile::Aes67Defaults;
+    let follower = start(base, config, FOLLOWER);
+    let to_lock = wait_locked(&follower, 15).expect("locked within 15 s");
+    let status = follower.status();
+    assert_eq!(status.role, Role::Follower);
+    assert_eq!(status.grandmaster(), Some(ClockIdentity([SERVER; 8])));
+
+    let mut cursor = 0;
+    let _ = events_of(&follower, &mut cursor);
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+    let killed = mono_ns();
+    let lost_at = loop {
+        let found = follower.events(&mut cursor).into_iter().find_map(|timed| {
+            matches!(timed.event, PtpEvent::MasterLost { .. }).then_some(timed.at_local_ns)
+        });
+        if let Some(at) = found {
+            break at + delta;
+        }
+        assert!(
+            mono_ns() - killed < 30 * SECOND,
+            "the master was never lost"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let after_kill = (lost_at - killed) as f64 / 1e9;
+    println!(
+        "measured: under the Annex A defaults, server served {to_serve:.2} s after \
+         starting; follower locked {to_lock:.2} s after starting; the master was lost \
+         {after_kill:.3} s after the server was killed"
+    );
+    // The last Announce came at most 2 s before the kill; the loss is due
+    // 6 to 8 s after it. Widened as above for a loaded machine.
+    assert!(
+        (3.5..8.9).contains(&after_kill),
+        "lost {after_kill:.3} s after the kill; expected 4 to 8 s"
+    );
 }
 
 /// SMPTE ST 2110-30 clause 7, Tables 2 and 3, PTP-timed: under the ST

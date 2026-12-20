@@ -121,3 +121,14 @@ match -mdns.local docs/STATUS.md 1 -- example host name in the documentation of 
 
 # The commercial-enquiry address, owner-approved on 2026-12-17 (also on anyway.audio).
 match licensing@anyway.audio COMMERCIAL.md 2 -- the commercial-licensing contact address, owner-approved
+
+# PTP profile identifiers (AES67 Annex A; SMPTE ST 2059-2 6.1): fixed
+# values of the standards, carried in CLOCK_DESCRIPTION, not addresses of
+# any device.
+match 00-0b-5e-00-01-00 crates/anyway-stream/tests/pmc_interop.rs 1 -- AES67 media profile identifier, as linuxptp's pmc prints it
+match 68-97-e8-00-01-00 crates/anyway-stream/tests/pmc_interop.rs 1 -- ST 2059-2 profile identifier, as linuxptp's pmc prints it
+match 00-0b-5e-00-01-00 docs/how-it-works.md 1 -- AES67 media profile identifier
+match 68-97-e8-00-01-00 docs/how-it-works.md 1 -- ST 2059-2 profile identifier
+match 68-97-e8-00-01-00 docs/st2110-30.md 1 -- ST 2059-2 profile identifier
+match 00-0b-5e-00-01-00 CHANGELOG.md 1 -- AES67 media profile identifier
+match 68-97-e8-00-01-00 CHANGELOG.md 1 -- ST 2059-2 profile identifier

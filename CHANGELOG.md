@@ -13,6 +13,63 @@ under them and stay as written.
 
 ## Unreleased
 
+### Added: PTP management messages (read-only)
+
+A PTP clock now answers IEEE 1588-2019 clause 15 management messages in
+its domain, as AES67 A.2.3 and ST 2059-2 6.3 ask:
+- GET of NULL_MANAGEMENT, CLOCK_DESCRIPTION, DEFAULT_DATA_SET,
+  CURRENT_DATA_SET, PARENT_DATA_SET, TIME_PROPERTIES_DATA_SET and
+  PORT_DATA_SET gets a RESPONSE. CLOCK_DESCRIPTION carries the profile
+  identifier (AES67 00-0B-5E-00-01-00, ST 2059-2 68-97-E8-00-01-00).
+- Any other GET, and every SET and COMMAND, gets NOT_SUPPORTED, so
+  nothing can be changed this way. Refusals of SET and COMMAND go at most
+  once a second.
+- Answers, errors and ST 2059-2's SM TLV get no answer.
+- Answers go by unicast to the asker, never to the group, at most 8 a
+  second to one address and 64 a second in all.
+- `ClockStatus::management` (`ManagementCounts`) counts what was
+  received, answered, refused, ignored and rate-limited.
+- `--ptp-management off` (`PtpConfig::answers_management`,
+  `ClockConfig::answers_management`) turns answering off.
+
+linuxptp's `pmc` reads them; CI checks this on loopback. In
+`anyway-stream-proto`, `ptp::management` has the message, its TLVs and
+the data sets' layouts (an addition). A new fuzz target,
+`ptp_management`, covers the parser and the responder.
+
+### Added: `--aes67-defaults` and `PtpProfile::Aes67Defaults`
+
+AES67 Annex A's exact default values:
+- priority1 128, also when serving by quality;
+- an Announce every 2 s;
+- a master dropped three of its stated Announce intervals after its
+  last, with no 6 s floor;
+- domain 0.
+
+The default mode keeps its own values (priority1 250, an Announce every
+second, four intervals and at least 6 s). These are now documented as
+deliberate departures, with the 9.3.3 "best clock leads" behaviour, in
+docs/how-it-works.md. `--priority1` now defaults to 128 under
+`--aes67-defaults`. `PtpProfile` is `#[non_exhaustive]`, so adding the
+variant breaks no match.
+
+### Changed: the first PTP master qualifies, and the receipt time-out has a random part
+
+In the default AES67 mode, as already under ST 2059-2:
+- A master is followed only once it has qualified: two Announces within
+  four of its intervals (IEEE 1588-2019 9.3.2.5), the first master too.
+- The Announce receipt time-out gains a random part of up to one
+  interval (9.2.6.12). A 1 s master is now lost 6 to 7 s after its last
+  Announce.
+
+Measured on loopback (three runs):
+- a follower locks 2.87 to 2.88 s after it starts (was 1.9 to 2.0 s);
+- with the master killed, a follower that may serve takes over 5.47 s
+  later (was 5.1 to 5.4 s).
+
+Under `--aes67-defaults`, the follower locks in 4.89 s, and a 2 s master
+is lost 5.43 to 5.45 s after the kill.
+
 ### Changed: every `ts-refclk` line of a description is read
 
 `anyway-stream-proto`: `Sdp::streams` used to take a stream's first

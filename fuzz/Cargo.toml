@@ -53,6 +53,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "ptp_management"
+path = "fuzz_targets/ptp_management.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "describe_request"
 path = "fuzz_targets/describe_request.rs"
 test = false

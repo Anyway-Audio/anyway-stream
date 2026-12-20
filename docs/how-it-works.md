@@ -301,6 +301,96 @@ cover the group, the media-level one is read alone (RFC 4570, section 3.1). This
 no routed network with IGMPv3 snooping has been tried, and macOS and Windows
 have been built for but not run.
 
+## PTP: where the defaults depart from AES67 and IEEE 1588
+
+By default Anyway Stream follows and serves PTP under the AES67 media
+profile with its own defaults. Five of them depart from AES67 Annex A
+or IEEE 1588-2019 on purpose:
+
+| What | AES67 Annex A or IEEE 1588-2019 | Anyway Stream's default | Why |
+|---|---|---|---|
+| priority1 when serving by quality | 128 (A.2.2) | 250 | A computer's software-timestamped, free-running clock should rank behind any device left at its defaults (see [COMMAND.md](COMMAND.md)) |
+| logAnnounceInterval | 1, every 2 s (A.2.2) | 0, every second | Followers notice a master gone sooner |
+| announceReceiptTimeout | 3 intervals (A.2.2) | 4 intervals, and never under 6 s | One or two lost Announces do not unseat a master, including one that announces every 2 s |
+| A better clock heard while another serves (9.3.3, Figure 33) | it goes to MASTER at the next state decision | it follows the master serving until locked, then takes over carrying that master's time on | The network's time does not step when a better clock joins |
+| A master-capable clock whose master has gone (9.2.6.12 expiry) | it may go to MASTER at once | `ServeGuard` keeps it from serving while a better clock heard lately may still be there: as long as a follower would hold that clock, and 48 s while fewer than two gaps of it are known; records go 64 s after its last Announce | Two clocks do not serve at once after a lost Announce or two |
+
+Both modes follow a master only once it has qualified (two Announces
+with distinct sequenceIds within four of its intervals, IEEE 1588-2019
+9.3.2.5), the first master included. Both modes also add a random part
+of up to one interval to the receipt time-out (9.2.6.12 as amended by
+1588a-2023). Up to 0.1.0-beta.5 the default mode followed the first
+master on its first Announce and had no random part. Under `--ptp-profile st2059-2` the
+follower keeps ST 2059-2's own values and never serves.
+
+The cost of the 9.3.3 departure is the better clock's lock time before
+it serves: 2.9 s on loopback (below). The cost of the guard is up to 48 s
+without a master when a better clock heard only once or twice vanishes,
+and up to 64 s when one returns from an outage and dies at once
+([STATUS.md](STATUS.md), "waiting to serve").
+
+`--aes67-defaults` (`PtpProfile::Aes67Defaults` in the library) uses
+Annex A's values instead:
+- priority1 128 when serving by quality, and with `--grandmaster`
+  unless `--priority1` is given;
+- Announces every 2 s (logAnnounceInterval 1);
+- a master dropped three of the intervals it states after its last
+  Announce, plus the random part, with no 6 s floor (log 0 to 4 taken
+  as stated; a shorter interval than 2 s for a master just followed is
+  taken only once stated for a whole time-out);
+- domain 0, 8 Syncs a second, Delay_Req once a second.
+
+The two departures in serving (follow before taking over, and the
+guard) stay under `--aes67-defaults`. It is for `ptp`, `receive` and
+`send`; `card` and `--ptp-profile st2059-2` refuse it.
+
+Measured on 2026-12-20, between two processes over loopback in a
+network namespace (`crates/anyway-stream/tests/ptp_master.rs`, three
+runs, Linux):
+
+| | Default mode | `--aes67-defaults` | ST 2059-2 follower |
+|---|---|---|---|
+| Follower locked, from its start | 2.87 to 2.88 s (1.9 to 2.0 s before the first master had to qualify) | 4.89 s | 2.87 to 2.88 s |
+| Master lost, from the kill | 5.47 s, then serves, carrying the time on (5.1 to 5.4 s before) | 5.43 to 5.45 s | 2.46 s |
+
+The server served 6.02 s after it started in every run. The follower's
+offset over 10 s after lock was a mean of -0.3 to +0.1 µs, largest 0.3
+to 0.8 µs. Loopback says nothing of a wire's path delay.
+
+### PTP management
+
+A clock answers IEEE 1588-2019 clause 15 management messages in its
+domain, sent to it or to all clocks (AES67 A.2.3, ST 2059-2 6.3). It is
+read-only and follows the rules from the review of SMPTE ER 1009:2023
+(5.8, 5.9, 5.14, 5.15):
+- GET of NULL_MANAGEMENT, CLOCK_DESCRIPTION, DEFAULT_DATA_SET,
+  CURRENT_DATA_SET, PARENT_DATA_SET, TIME_PROPERTIES_DATA_SET and
+  PORT_DATA_SET gets a RESPONSE carrying only the data asked for.
+- CLOCK_DESCRIPTION carries the profile identifier: 00-0B-5E-00-01-00
+  for AES67, 68-97-E8-00-01-00 for ST 2059-2.
+- Every other GET gets a MANAGEMENT_ERROR_STATUS of NOT_SUPPORTED. So
+  does every SET and COMMAND, at most once a second in all: nothing can
+  be changed over PTP, priority1 included.
+- RESPONSE, ACKNOWLEDGE, error statuses, ST 2059-2's SM TLV and messages
+  addressed to another clock get no answer, so two responders cannot
+  answer each other in a loop.
+- Every answer goes by unicast to the address the request came from,
+  never to the group. IEEE 1588-2019 lets a reply to a multicast request
+  go multicast; this departs from that on purpose, so that one multicast
+  request cannot make every clock answer to the group. A request whose
+  sender's address is not known gets no answer.
+- At most 8 answers a second go to one address (bursts of 16), and 64 a
+  second in all; the rest are dropped.
+- Every message is counted: received, answered, NOT_SUPPORTED, ignored
+  and rate-limited (`ClockStatus::management`).
+- `--ptp-management off` (`PtpConfig::answers_management`) turns
+  answering off, for networks that block PTP management.
+
+linuxptp's `pmc` reads all of these. That check runs in CI against
+Fedora's linuxptp 4.4, on loopback (`crates/anyway-stream/tests/pmc_interop.rs`).
+The manufacturerIdentity in CLOCK_DESCRIPTION is 00-00-00, since Anyway
+Audio holds no OUI.
+
 ## Not built yet
 
 Not built yet: encodings other than L16, L24, L20, AM824 and Anyway Stream's
