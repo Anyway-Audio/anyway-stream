@@ -16,33 +16,6 @@ Status: this page is not final. 1.0 is not released, `anyway-stream` and
 [stability.md](stability.md)), and every break merged after the commit
 above must be added here before the release candidate.
 
-## Renamed
-
-The project is now Anyway Stream (library and the `anyway` command) and
-Anyway Card (the sound cards). Change these first; the sections below use the
-new names for both the "before" and the "after" code, and the item lists were
-made under the old names.
-
-| Old | New | In code |
-|---|---|---|
-| `paradiso` | `anyway-stream` | `paradiso::x` becomes `anyway_stream::x` |
-| `paradiso-proto` | `anyway-stream-proto` | `paradiso_proto::x` becomes `anyway_stream_proto::x` |
-| `paradiso-dns` | `anyway-dns` | `paradiso_dns::x` becomes `anyway_dns::x` |
-| `paradiso-audio` | `anyway-stream-audio` | `paradiso_audio::x` becomes `anyway_stream_audio::x` |
-| `paradiso-card-bridge` | `anyway-card-bridge` | `paradiso_card_bridge::x` becomes `anyway_card_bridge::x` |
-| `paradiso-card-layout`, `paradiso-card` (macOS) | `anyway-card-layout`, `anyway-card` | likewise |
-| `paradiso-cli`, command `paradiso` | `anyway-cli`, command `anyway` | `cargo install anyway-cli`; flags and subcommands are the same |
-
-- `anyway-stream-proto` and `anyway-dns` continue the frozen `paradiso-proto`
-  and `paradiso-dns` with the same public API.
-- Environment variables: each `ANYWAY_STREAM_*` variable is now `ANYWAY_STREAM_*`
-  (see the CHANGELOG, "Changed"). The old name is still read, with a note on
-  stderr, for one release.
-- Anything stored or announced under the old names (a stream's default name,
-  the `x.paradiso-F32` encoding, the Mac card's bundle and device names, the
-  PipeWire card's node names) is listed in the CHANGELOG under "Changed",
-  with what still works under the old name.
-
 ## How this list was made
 
 - The public items of each library crate were read from `rustdoc`'s JSON

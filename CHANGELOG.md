@@ -553,7 +553,6 @@ enum or struct). Beyond the crate names, they differ from the old crates in:
   in the README's "Changes" (now "The long form" at the end of this file), since 0.1.0-beta.2 of the old crates.
 
 The old crates were retired and removed from crates.io; they get no last release.
-`docs/migrating-to-1.0.md` has a "Renamed" section for callers.
 
 ### Changed (the rename: what other equipment or installed copies can see)
 

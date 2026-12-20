@@ -8,23 +8,6 @@ card on 2026-12-12, and how `anyway card` did with it on 2026-12-13
 ("With the anyway command"). Design: the local spec
 `.superpowers/specs/2026-12-12-mac-sound-card-design.md`.
 
-## Renamed from Paradiso (2026-12-17)
-
-The card was called Paradiso. What changed for an installed Mac:
-
-| | Before | Now |
-|---|---|---|
-| Bundle, folder in `HAL` | `Paradiso.driver`, executable `Paradiso` | `Anyway.driver`, executable `Anyway` |
-| Bundle identifier | `audio.paradiso.card` | `audio.anyway.card` |
-| Factory symbol | `ParadisoCard_Create` | `AnywayCard_Create` |
-| Device and channel names, manufacturer | "Paradiso", "Paradiso 1" to "Paradiso 64" | "Anyway Card", "Anyway Card 1" to "Anyway Card 64"; manufacturer "Anyway Audio" |
-| Device UID | `ParadisoCard_UID` | **unchanged** for one release (programs remember the card by it); renamed in the release after |
-| Model UID | `ParadisoCard_Model` | `AnywayCard_Model` |
-| Shared memory object, layout version | `/paradiso-card`, 1 | `/anyway-card`, 2 |
-| Command | `paradiso-card` | `anyway-card` |
-
-`install.sh` removes a `Paradiso.driver` that it finds (otherwise Core Audio shows two cards), and `uninstall.sh` removes both. A program built before the rename does not find the new card (the memory object has another name); a program of this release meeting a region of layout 1 says to reinstall the card. The old driver is not saved: to go back to it, build and install it from the old tag (`v0.1.0-beta.2`).
-
 ## The trial (2026-12-12)
 
 A throwaway plug-in and probe were installed and run on this Mac before the
@@ -76,7 +59,7 @@ both outputs). It runs on the ordinary policy: a late pass can only delay or
 drop peaks from its own reading.
 
 The bench client is an example in the card crate, a Core Audio program that
-opens only the device whose UID is `ParadisoCard_UID` and changes no default
+opens only the device whose UID is `ParadisoCard_UID` (the device UID kept from before the rename) and changes no default
 device. It plays a pseudo-random signal at -80 dBFS (each sample a
 pseudo-random 24-bit value, never 0) and, in `loop` mode, checks every recorded
 frame bit for bit against what was played:

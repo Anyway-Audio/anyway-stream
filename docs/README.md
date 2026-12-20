@@ -43,7 +43,7 @@ are in the [wiki](https://github.com/Anyway-Audio/anyway-stream/wiki).
 ## Policies and the project
 
 - [stability.md](stability.md): what is frozen, and when.
-- [migrating-to-1.0.md](migrating-to-1.0.md): from the old `paradiso-*` crates.
+- [migrating-to-1.0.md](migrating-to-1.0.md): the API breaks from 0.1.0-beta.1 on, with code before and after.
 - [SEVERITY.md](SEVERITY.md): how defects are ranked.
 - [RELEASING.md](RELEASING.md): how a release is made.
 - [licensing.md](licensing.md): the licence, in short, and the earlier releases' licences.
