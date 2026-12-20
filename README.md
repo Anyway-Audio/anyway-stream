@@ -1,7 +1,5 @@
 # Anyway Stream
 
-Users of the old `paradiso-*` crates: see [docs/migrating-to-1.0.md](docs/migrating-to-1.0.md).
-
 AES67 audio over IP in Rust: an open, full-stack implementation of the
 standard, built to be a library first, with a command (`anyway`) and a
 sound card (macOS and Linux) built on it. It is written against the text
