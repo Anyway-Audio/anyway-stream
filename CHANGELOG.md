@@ -89,12 +89,17 @@ its domain, as AES67 A.2.3 and ST 2059-2 6.3 ask:
   CURRENT_DATA_SET, PARENT_DATA_SET, TIME_PROPERTIES_DATA_SET and
   PORT_DATA_SET gets a RESPONSE. CLOCK_DESCRIPTION carries the profile
   identifier (AES67 00-0B-5E-00-01-00, ST 2059-2 68-97-E8-00-01-00).
-- Any other GET, and every SET and COMMAND, gets NOT_SUPPORTED, so
-  nothing can be changed this way. Refusals of SET and COMMAND go at most
+- SET and COMMAND of NULL_MANAGEMENT get a RESPONSE and an ACKNOWLEDGE
+  with no data, as IEEE 1588 allows all three actions for it and nothing
+  changes (2008 and 2019 15.5.3.1.1).
+- Any other GET, and every other SET and COMMAND, gets NOT_SUPPORTED, so
+  nothing can be changed this way. Answers to SET and COMMAND go at most
   once a second.
 - Answers, errors and ST 2059-2's SM TLV get no answer.
 - Answers go by unicast to the asker, never to the group, at most 8 a
-  second to one address and 64 a second in all.
+  second to one address and 64 a second in all. They go to the UDP port
+  the request came from (1588-2008 D.2, 2019 C.2), so a manager need not
+  hold port 320.
 - `ClockStatus::management` (`ManagementCounts`) counts what was
   received, answered, refused, ignored and rate-limited.
 - `--ptp-management off` (`PtpConfig::answers_management`,
@@ -104,6 +109,15 @@ linuxptp's `pmc` reads them; CI checks this on loopback. In
 `anyway-stream-proto`, `ptp::management` has the message, its TLVs and
 the data sets' layouts (an addition). A new fuzz target,
 `ptp_management`, covers the parser and the responder.
+
+### Changed: a slave-only clock reports clockClass 255
+
+A clock that only follows (`--no-serve`, `PtpConfig::follow`, and every
+clock under `--ptp-profile st2059-2`) now reports clockClass 255, the
+class of a slave-only clock (IEEE 1588-2008 Table 5; 2019 Table 4), in
+its DEFAULT_DATA_SET, in its PARENT_DATA_SET while it follows no master,
+and in `ClockStatus::quality`. It reported its configured class (248)
+before. It sends no Announce, as before, so nothing on the wire changes.
 
 ### Added: `--aes67-defaults` and `PtpProfile::Aes67Defaults`
 

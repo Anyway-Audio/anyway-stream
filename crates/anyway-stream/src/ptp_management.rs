@@ -14,10 +14,15 @@
 //!   CURRENT_DATA_SET, PARENT_DATA_SET, TIME_PROPERTIES_DATA_SET or
 //!   PORT_DATA_SET is answered with the data (15.4.1.6, Table 57), and
 //!   with nothing else.
-//! - Any other GET, and every SET and COMMAND (NULL_PTP_MANAGEMENT's
-//!   too), is answered with a MANAGEMENT_ERROR_STATUS TLV, NOT_SUPPORTED
-//!   (15.5.4): nothing can be changed through management. Answers to SET
-//!   and COMMAND go at most once a second in all.
+//! - A SET or COMMAND of NULL_PTP_MANAGEMENT, which both allow and which
+//!   changes nothing (IEEE 1588-2008 15.5.3.1.1, Table 40; 1588-2019
+//!   15.5.3.1.1), is answered as a GET of it is: a RESPONSE (to the SET)
+//!   or an ACKNOWLEDGE (to the COMMAND) with an empty NULL_PTP_MANAGEMENT
+//!   TLV (15.4.1.6).
+//! - Any other GET, and every other SET and COMMAND, is answered with a
+//!   MANAGEMENT_ERROR_STATUS TLV, NOT_SUPPORTED (15.5.4): nothing can be
+//!   changed through management. Answers to SET and COMMAND (NULL's
+//!   among them) go at most once a second in all.
 //! - A RESPONSE, an ACKNOWLEDGE, a reserved action, a message not
 //!   addressed to this clock (Table 55) and a TLV that is not a MANAGEMENT
 //!   TLV (a MANAGEMENT_ERROR_STATUS, or an ST 2059-2 SM TLV, which a
@@ -44,7 +49,8 @@ use crate::ordinary_clock::{Bucket, ManagementCounts};
 /// Answers a second to the requests of one source address, and at once.
 const RATE_SOURCE: i64 = 8;
 const BURST_SOURCE: i64 = 16;
-/// Answers a second, in all, to SET and COMMAND (each NOT_SUPPORTED).
+/// Answers a second, in all, to SET and COMMAND (NOT_SUPPORTED, but for
+/// NULL_PTP_MANAGEMENT's).
 const RATE_REFUSALS: i64 = 1;
 const BURST_REFUSALS: i64 = 1;
 /// Answers a second in all, and at once: a management node polling every
@@ -122,8 +128,9 @@ impl ManagementLimit {
         true
     }
 
-    /// Whether a refusal of a SET or COMMAND may go at `now_ns`; if so,
-    /// its token is taken.
+    /// Whether an answer to a SET or COMMAND (a refusal, but for
+    /// NULL_PTP_MANAGEMENT's) may go at `now_ns`; if so, its token is
+    /// taken.
     fn admit_refusal(&mut self, now_ns: i64) -> bool {
         let bucket = self
             .refusals
@@ -226,7 +233,11 @@ fn answer_counted(
         return None;
     }
     let data: Option<Vec<u8>> = match (m.action, asked) {
-        (action::GET, id::NULL_PTP_MANAGEMENT) => Some(Vec::new()),
+        // IEEE 1588-2008 15.5.3.1.1, Table 40 (2019 15.5.3.1.1): GET, SET
+        // and COMMAND are all allowed; nothing changes, and the answer
+        // (RESPONSE or ACKNOWLEDGE, from `request_to_answer`) carries the
+        // empty TLV.
+        (_, id::NULL_PTP_MANAGEMENT) => Some(Vec::new()),
         (action::GET, id::CLOCK_DESCRIPTION) => Some(sets().description.to_bytes()),
         (action::GET, id::DEFAULT_DATA_SET) => Some(sets().default.to_bytes().to_vec()),
         (action::GET, id::CURRENT_DATA_SET) => Some(sets().current.to_bytes().to_vec()),
@@ -469,12 +480,6 @@ mod tests {
             (action::GET, 0xc000, action::RESPONSE),
             (action::COMMAND, 0x0005, action::ACKNOWLEDGE),
             (action::COMMAND, id::CLOCK_DESCRIPTION, action::ACKNOWLEDGE),
-            (action::SET, id::NULL_PTP_MANAGEMENT, action::RESPONSE),
-            (
-                action::COMMAND,
-                id::NULL_PTP_MANAGEMENT,
-                action::ACKNOWLEDGE,
-            ),
         ] {
             let reply = ask(&request(asked_action, asked, PortIdentity::ALL, (0, 0))).unwrap();
             let m = management::parse(&reply).unwrap();
@@ -488,6 +493,68 @@ mod tests {
                 }
             );
         }
+    }
+
+    /// IEEE 1588-2008 15.5.3.1.1, Table 40 and 15.4.1.6, Table 38 (2019
+    /// 15.5.3.1.1, 15.4.1.6; backlog F68): NULL_PTP_MANAGEMENT may be SET
+    /// and COMMANDed as well as got. A SET is answered by a RESPONSE, a
+    /// COMMAND by an ACKNOWLEDGE, each with the request's sequenceId, the
+    /// requester as target and an empty NULL_PTP_MANAGEMENT TLV, never an
+    /// error; and counted answered. Nothing changes: a GET of the default
+    /// data set reads the same after.
+    #[test]
+    fn null_management_set_and_command_are_answered_not_refused() {
+        let mut limit = ManagementLimit::default();
+        let before = answer(
+            &request(action::GET, id::DEFAULT_DATA_SET, PortIdentity::ALL, (0, 0)),
+            OWN,
+            &mut limit,
+            None,
+            0,
+            sets,
+        )
+        .unwrap();
+        for (n, (asked_action, reply_action)) in [
+            (action::GET, action::RESPONSE),
+            (action::SET, action::RESPONSE),
+            (action::COMMAND, action::ACKNOWLEDGE),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // A second apart: SET and COMMAND answers go once a second.
+            let now = n as i64 * 1_000_000_000;
+            let bytes = request(asked_action, id::NULL_PTP_MANAGEMENT, OWN, (2, 2));
+            let reply = answer(&bytes, OWN, &mut limit, None, now, sets)
+                .unwrap_or_else(|| panic!("{asked_action} unanswered"));
+            let m = management::parse(&reply).unwrap();
+            assert_eq!(m.action, reply_action, "{asked_action}");
+            assert_eq!(m.header.sequence_id, 0x1234);
+            assert_eq!(m.target, PMC);
+            assert_eq!(
+                m.tlv,
+                Tlv::Management {
+                    id: id::NULL_PTP_MANAGEMENT,
+                    data: &[]
+                },
+                "{asked_action}"
+            );
+        }
+        assert_eq!(limit.counts.answered, 4);
+        assert_eq!(limit.counts.not_supported, 0);
+        let after = answer(
+            &request(action::GET, id::DEFAULT_DATA_SET, PortIdentity::ALL, (0, 0)),
+            OWN,
+            &mut limit,
+            None,
+            3_000_000_000,
+            sets,
+        )
+        .unwrap();
+        assert_eq!(
+            data_of(&before, id::DEFAULT_DATA_SET),
+            data_of(&after, id::DEFAULT_DATA_SET)
+        );
     }
 
     /// SMPTE ER 1009:2023 5.8, 5.9 (backlog F62): refusals of SET and
