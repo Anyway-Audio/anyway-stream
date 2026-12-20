@@ -32,7 +32,8 @@ The crates.io token is never pasted into a terminal log or chat.
    checksum file (see "Checksums").
 8. Write the release note on the release page the workflow made: what
    changed, the hardware checks run, and the hardware checks not run.
-   Attach the crates' checksum file to it as `SHA256SUMS-crates`.
+   Paste the crates' checksum lines into the note (a release is immutable
+   once published, so nothing can be attached to it afterwards).
 
 ## Branch and tags
 
@@ -379,17 +380,17 @@ sparse-index entry; if any differs, or a version is not in the index, the
 script writes nothing and exits 1. The index and download hosts are
 `CRATES_INDEX_URL` and `CRATES_DL_URL`.
 
-`SHA256SUMS` (the `sha256sum -c` format, one line per `.crate`) is attached
-to the GitHub release of the tag renamed `SHA256SUMS-crates`, with the
-`.crate` files if wanted, because the release's `SHA256SUMS` is the
-binaries' (see "Binaries"):
+`SHA256SUMS` (the `sha256sum -c` format, one line per `.crate`) goes into
+the release note, in a code block (beta.5 did). It is not uploaded as a
+release asset: releases are immutable, so an asset cannot be added after
+publishing, and the release's own `SHA256SUMS` is the binaries' (see
+"Binaries"). The `.crate` files are not attached either:
 
-    cp release-assets/SHA256SUMS release-assets/SHA256SUMS-crates
-    gh release upload v<version> release-assets/SHA256SUMS-crates
+    cat release-assets/SHA256SUMS
 
-A reader checks it with `sha256sum -c SHA256SUMS-crates`. The file is itself
-unsigned, and a release asset is not cryptographically bound to the signed
-tag. The check is of the download against the index, both served by
+A reader checks the crates with `sha256sum -c` on those lines saved to a
+file. The lines are themselves unsigned, and a release note is not
+cryptographically bound to the signed tag. The check is of the download against the index, both served by
 crates.io: it finds a corrupted or mismatched download, not a compromise of
 crates.io. As of 2026-12-16 the script was run against the five crates
 published for 0.1.0-beta.2 (anyway-stream-proto, anyway-stream, anyway-stream-audio,
