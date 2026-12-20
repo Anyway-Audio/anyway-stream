@@ -102,6 +102,16 @@ fn stored_profile() -> PtpProfile {
         _ => PtpProfile::Aes67Media,
     }
 }
+/// Set from `--ptp-management` once, before any PTP service starts.
+static PTP_MANAGEMENT: AtomicBool = AtomicBool::new(true);
+
+/// What `--ptp-management` takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum OnOff {
+    On,
+    Off,
+}
+
 /// Set from `--ptp-on-link-only` once, before any PTP service starts.
 static PTP_ON_LINK_ONLY: AtomicBool = AtomicBool::new(false);
 
@@ -210,6 +220,13 @@ struct Cli {
     /// dropped 4 intervals and at least 6 s after its last
     #[arg(long, global = true)]
     aes67_defaults: bool,
+    /// Answer PTP management messages (for `ptp`, `receive` and `send`):
+    /// on by default, as AES67 and ST 2059-2 ask. Read-only: data sets
+    /// are given, nothing can be changed, answers go by unicast to the
+    /// asker and are rate-limited. Off for a network that blocks PTP
+    /// management
+    #[arg(long, global = true, value_enum, default_value_t = OnOff::On)]
+    ptp_management: OnOff,
     /// Hear PTP only from addresses on the subnets of the interface's own
     /// addresses, or link-local ones (for `ptp`, `receive` and `send`).
     /// Off by default: a master routed from another subnet is heard. PTP
@@ -746,6 +763,7 @@ fn run(cli: Cli) -> Result<()> {
         Ordering::Relaxed,
     );
     store_profile(profile);
+    PTP_MANAGEMENT.store(cli.ptp_management == OnOff::On, Ordering::Relaxed);
     PTP_ON_LINK_ONLY.store(cli.ptp_on_link_only, Ordering::Relaxed);
     let lookup = match (cli.dns_domain, cli.dns_server) {
         (Some(domain), server) => {
@@ -1151,6 +1169,13 @@ fn priority1(cli: &Cli, profile: PtpProfile) -> u8 {
 /// the follow-only ST 2059-2 profile; --aes67-defaults with another
 /// profile than AES67; or any profile but AES67 for `card`.
 fn profile_flags_refused(cli: &Cli, profile: PtpProfile, domain: u8) -> Option<String> {
+    if cli.ptp_management == OnOff::Off && matches!(cli.command, Command::Card { .. }) {
+        return Some(
+            "--ptp-management off is for `ptp`, `receive` and `send`. `card` does not \
+             take it: its PTP answers management, read-only"
+                .into(),
+        );
+    }
     if cli.aes67_defaults && cli.ptp_profile != ProfileArg::Aes67 {
         return Some(
             "--aes67-defaults gives the AES67 media profile's own values; it does not \
@@ -1196,6 +1221,7 @@ fn ptp_config_with_profile(
     let mut config = ptp_config(options, no_serve || profile.follow_only(), minor_version);
     config.profile = profile;
     config.on_link_only = PTP_ON_LINK_ONLY.load(Ordering::Relaxed);
+    config.answers_management = PTP_MANAGEMENT.load(Ordering::Relaxed);
     config
 }
 
@@ -5279,6 +5305,22 @@ mod tests {
         let cli = parsed(&["--aes67-defaults", "card"]);
         let why = profile_flags_refused(&cli, cli_profile(&cli), 0).unwrap();
         assert!(why.contains("`card` does not take"), "{why}");
+    }
+
+    /// SMPTE ER 1009:2023 section 7 (backlog F62): management answering
+    /// can be turned off, for `ptp`, `receive` and `send`.
+    #[test]
+    fn ptp_management_is_on_unless_turned_off() {
+        let parsed = |args: &[&str]| Cli::try_parse_from([&["anyway"], args].concat());
+        assert_eq!(parsed(&["ptp"]).unwrap().ptp_management, OnOff::On);
+        let cli = parsed(&["--ptp-management", "off", "ptp"]).unwrap();
+        assert_eq!(cli.ptp_management, OnOff::Off);
+        assert_eq!(profile_flags_refused(&cli, cli_profile(&cli), 0), None);
+        let cli = parsed(&["--ptp-management", "off", "card"]).unwrap();
+        let why = profile_flags_refused(&cli, cli_profile(&cli), 0).unwrap();
+        assert!(why.contains("`card` does not take"), "{why}");
+        assert!(parsed(&["--ptp-management", "maybe", "ptp"]).is_err());
+        assert!(PtpConfig::follow(0).answers_management);
     }
 
     #[test]

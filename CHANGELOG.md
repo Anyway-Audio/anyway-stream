@@ -21,8 +21,16 @@ its domain, as AES67 A.2.3 and ST 2059-2 6.3 ask:
   CURRENT_DATA_SET, PARENT_DATA_SET, TIME_PROPERTIES_DATA_SET and
   PORT_DATA_SET gets a RESPONSE. CLOCK_DESCRIPTION carries the profile
   identifier (AES67 00-0B-5E-00-01-00, ST 2059-2 68-97-E8-00-01-00).
-- Anything else gets NOT_SUPPORTED, so nothing can be changed this way.
-- Requests are rate-limited, per source and in all.
+- Any other GET, and every SET and COMMAND, gets NOT_SUPPORTED, so
+  nothing can be changed this way. Refusals of SET and COMMAND go at most
+  once a second.
+- Answers, errors and ST 2059-2's SM TLV get no answer.
+- Answers go by unicast to the asker, never to the group, at most 8 a
+  second to one address and 64 a second in all.
+- `ClockStatus::management` (`ManagementCounts`) counts what was
+  received, answered, refused, ignored and rate-limited.
+- `--ptp-management off` (`PtpConfig::answers_management`,
+  `ClockConfig::answers_management`) turns answering off.
 
 linuxptp's `pmc` reads them; CI checks this on loopback. In
 `anyway-stream-proto`, `ptp::management` has the message, its TLVs and

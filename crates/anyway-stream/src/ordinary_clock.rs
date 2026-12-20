@@ -880,6 +880,12 @@ pub struct ClockConfig {
     /// Only the low four bits are used. Messages received are accepted
     /// whatever their minor version, as long as versionPTP is 2.
     pub ptp_minor_version: u8,
+    /// Whether it answers PTP management messages (true by default, as
+    /// AES67 A.2.3 and ST 2059-2 6.3 ask): read-only GETs of its data
+    /// sets, NOT_SUPPORTED to everything else (see [`ManagementCounts`]).
+    /// False for a network that blocks management: every management
+    /// message is then counted and ignored.
+    pub answers_management: bool,
     /// The profile it follows by ([`PtpProfile::Aes67Media`] by default).
     /// A profile that is follow-only ([`PtpProfile::follow_only`], as
     /// ST 2059-2 is here) makes the clock follow only, as if
@@ -1068,6 +1074,7 @@ impl ClockConfig {
             sequence_seed: 0,
             ptp_minor_version: 1,
             profile: PtpProfile::Aes67Media,
+            answers_management: true,
             quality: ClockQuality::free_running(),
         }
     }
@@ -1090,6 +1097,7 @@ impl ClockConfig {
             sequence_seed: 0,
             ptp_minor_version: 1,
             profile: PtpProfile::Aes67Media,
+            answers_management: true,
             quality: ClockQuality::free_running(),
         }
     }
@@ -1107,6 +1115,7 @@ impl ClockConfig {
             sequence_seed: 0,
             ptp_minor_version: 1,
             profile: PtpProfile::Aes67Media,
+            answers_management: true,
             quality: ClockQuality::free_running(),
         }
     }
@@ -1188,6 +1197,31 @@ pub const LATE_SEND_NS: i64 = 200_000;
 
 /// The least time between two [`PtpEvent::LateSyncStamps`].
 const LATE_SYNC_EVENT_INTERVAL_NS: i64 = 10_000_000_000;
+
+/// PTP management messages (IEEE 1588-2019 clause 15) this clock heard
+/// in its domain, and what became of them, since it started. A count
+/// rising fast is the sign of a flood or of a loop (SMPTE ER 1009:2023
+/// 5.8, 5.9).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ManagementCounts {
+    /// Every management message heard (not this clock's own).
+    pub received: u64,
+    /// Answered with the data asked for (a GET this clock supports).
+    pub answered: u64,
+    /// Answered NOT_SUPPORTED: a GET of anything else, or any SET or
+    /// COMMAND.
+    pub not_supported: u64,
+    /// Not answered, as no answer is due: answers and errors, other TLVs
+    /// (ST 2059-2's SM TLV among them), messages addressed to another
+    /// clock, messages that do not parse, and every message while
+    /// answering is off ([`ClockConfig::answers_management`]).
+    pub ignored: u64,
+    /// Not answered for their rate: past 8 a second from one source
+    /// address (bursts of 16) or 64 a second in all (bursts of 128), or
+    /// a SET or COMMAND past one refusal a second.
+    pub rate_limited: u64,
+}
 
 /// A snapshot of a clock for display and for hosts; more fields may come.
 #[derive(Debug, Clone, Copy)]
@@ -1300,6 +1334,9 @@ pub struct ClockStatus {
     /// that, a new one is answered from the shared total alone
     /// (`DELAY_REQ_RATE` and those after it, in this module).
     pub delay_reqs_refused: u64,
+    /// PTP management messages heard, answered, refused and dropped
+    /// ([`ManagementCounts`]).
+    pub management: ManagementCounts,
     /// The quality this clock announces now ([`OrdinaryClock::quality`]):
     /// the offsetScaledLogVariance is measured once the clock has followed
     /// a better clock for half a minute.
@@ -1703,16 +1740,14 @@ impl OrdinaryClock {
         self.port_addresses = (Some(address), hardware);
     }
 
-    /// PTP management requests left unanswered for their rate: more than
-    /// 16 a second from one source (bursts of 32), or 64 a second in all
-    /// (bursts of 128).
-    pub fn management_refused(&self) -> u64 {
-        self.management.refused
-    }
-
     /// The answer to a management message, if one is due
     /// ([`crate::ptp_management`]).
     fn answer_management(&mut self, buf: &[u8], now_ns: i64) -> Vec<Transmit> {
+        if !self.config.answers_management {
+            self.management.counts.received += 1;
+            self.management.counts.ignored += 1;
+            return Vec::new();
+        }
         let own = self.config.identity;
         let source = self.message_source;
         let mut limit = std::mem::take(&mut self.management);
@@ -2460,6 +2495,7 @@ impl OrdinaryClock {
                 _ => None,
             },
             delay_reqs_refused: self.delay_reqs.refused,
+            management: self.management.counts,
             quality: self.quality(),
             steadiness: Steadiness {
                 variance_s2: self.follower.variance_s2(),
@@ -2527,6 +2563,27 @@ mod tests {
         let mut aes67 = OrdinaryClock::new(config(1, true, 1), ClockModel::fixed(0, 0));
         assert!(aes67.poll(0).is_empty());
         assert!(!aes67.poll(LISTEN_NS).is_empty());
+    }
+
+    /// SMPTE ER 1009:2023 5.8, 5.9 and section 7 (backlog F62): the
+    /// counts show in the status; with answering off, nothing is
+    /// answered and every message is counted ignored.
+    #[test]
+    fn management_is_counted_in_the_status_and_can_be_turned_off() {
+        use ptp::management::id;
+        for on in [true, false] {
+            let mut asked = config(1, true, 128);
+            asked.answers_management = on;
+            let mut clock = OrdinaryClock::new(asked, ClockModel::fixed(0, 0));
+            let reply = clock.handle_message(&management_get(0, id::DEFAULT_DATA_SET), 0);
+            assert_eq!(reply.len(), usize::from(on));
+            let counts = clock.status().management;
+            assert_eq!(counts.received, 1);
+            assert_eq!(
+                (counts.answered, counts.ignored),
+                (u64::from(on), u64::from(!on))
+            );
+        }
     }
 
     /// AES67-2018 A.2.2 under [`PtpProfile::Aes67Defaults`]: a clock

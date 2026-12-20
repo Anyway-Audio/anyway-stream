@@ -7,21 +7,29 @@
 //! identify themselves (CLOCK_DESCRIPTION's profileIdentifier; AES67 A.2.1,
 //! ST 2059-2 6.1).
 //!
-//! A GET of NULL_PTP_MANAGEMENT, CLOCK_DESCRIPTION, DEFAULT_DATA_SET,
-//! CURRENT_DATA_SET, PARENT_DATA_SET, TIME_PROPERTIES_DATA_SET or
-//! PORT_DATA_SET is answered with the data (15.4.1.6, Table 57). A SET or
-//! COMMAND of NULL_PTP_MANAGEMENT is answered with no data and changes
-//! nothing (15.5.3.1.1). Anything else asked by GET, SET or COMMAND is
-//! answered with a MANAGEMENT_ERROR_STATUS TLV, NOT_SUPPORTED (15.5.4):
-//! nothing can be changed through management. A RESPONSE, an ACKNOWLEDGE,
-//! a reserved action, a message not addressed to this clock (Table 55)
-//! and a TLV that is not a MANAGEMENT TLV (an ST 2059-2 SM TLV among
-//! them, which a follower should not answer, ST 2059-2:2021 6.10.1) get
-//! no answer at all.
+//! Read-only, to the rules of the SMPTE ER 1009:2023 review (5.8, 5.9,
+//! 5.14, 5.15; backlog F62):
 //!
-//! Answers are limited in rate ([`ManagementLimit`]): one request costs
-//! one answer of at most a few hundred octets, so a forged flood cannot
-//! use this clock to multiply traffic.
+//! - A GET of NULL_PTP_MANAGEMENT, CLOCK_DESCRIPTION, DEFAULT_DATA_SET,
+//!   CURRENT_DATA_SET, PARENT_DATA_SET, TIME_PROPERTIES_DATA_SET or
+//!   PORT_DATA_SET is answered with the data (15.4.1.6, Table 57), and
+//!   with nothing else.
+//! - Any other GET, and every SET and COMMAND (NULL_PTP_MANAGEMENT's
+//!   too), is answered with a MANAGEMENT_ERROR_STATUS TLV, NOT_SUPPORTED
+//!   (15.5.4): nothing can be changed through management. Answers to SET
+//!   and COMMAND go at most once a second in all.
+//! - A RESPONSE, an ACKNOWLEDGE, a reserved action, a message not
+//!   addressed to this clock (Table 55) and a TLV that is not a MANAGEMENT
+//!   TLV (a MANAGEMENT_ERROR_STATUS, or an ST 2059-2 SM TLV, which a
+//!   follower should not answer, ST 2059-2:2021 6.10.1) get no answer at
+//!   all, so two responders cannot answer each other in a loop.
+//! - Answers are limited in rate ([`ManagementLimit`]), per source
+//!   address and in all; one request costs at most one answer of a few
+//!   hundred octets.
+//! - [`crate::ptp_service::PtpService`] sends each answer by unicast to
+//!   the address the request came from, never to the group, and drops it
+//!   when that address is not known.
+//! - Everything is counted ([`ManagementCounts`]).
 
 use std::net::Ipv4Addr;
 
@@ -31,11 +39,14 @@ use anyway_stream_proto::ptp::management::{
 };
 use anyway_stream_proto::ptp::{Header, PortIdentity, MANAGEMENT};
 
-use crate::ordinary_clock::Bucket;
+use crate::ordinary_clock::{Bucket, ManagementCounts};
 
 /// Answers a second to the requests of one source address, and at once.
-const RATE_SOURCE: i64 = 16;
-const BURST_SOURCE: i64 = 32;
+const RATE_SOURCE: i64 = 8;
+const BURST_SOURCE: i64 = 16;
+/// Answers a second, in all, to SET and COMMAND (each NOT_SUPPORTED).
+const RATE_REFUSALS: i64 = 1;
+const BURST_REFUSALS: i64 = 1;
 /// Answers a second in all, and at once: a management node polling every
 /// data set of this clock (seven requests) eight times a second still has
 /// room.
@@ -47,21 +58,23 @@ const BURST_ALL: i64 = 128;
 const SOURCES: usize = 16;
 
 /// The rate management requests are answered at: [`RATE_ALL`] a second
-/// in all, and [`RATE_SOURCE`] for each source address, when known.
+/// in all, and [`RATE_SOURCE`] for each source address, when known; SET
+/// and COMMAND at [`RATE_REFUSALS`] a second in all. Holds the counts.
 #[derive(Debug)]
 pub(crate) struct ManagementLimit {
     all: Option<Bucket>,
+    refusals: Option<Bucket>,
     sources: Vec<(Ipv4Addr, Bucket)>,
-    /// Requests not answered for the rate.
-    pub(crate) refused: u64,
+    pub(crate) counts: ManagementCounts,
 }
 
 impl Default for ManagementLimit {
     fn default() -> Self {
         ManagementLimit {
             all: None,
+            refusals: None,
             sources: Vec::with_capacity(SOURCES),
-            refused: 0,
+            counts: ManagementCounts::default(),
         }
     }
 }
@@ -74,7 +87,6 @@ impl ManagementLimit {
             .all
             .get_or_insert_with(|| Bucket::full(BURST_ALL, now_ns));
         if !all.ready(RATE_ALL, BURST_ALL, now_ns) {
-            self.refused += 1;
             return false;
         }
         if let Some(address) = source {
@@ -99,7 +111,6 @@ impl ManagementLimit {
             if let Some(index) = index {
                 let bucket = &mut self.sources[index].1;
                 if !bucket.ready(RATE_SOURCE, BURST_SOURCE, now_ns) {
-                    self.refused += 1;
                     return false;
                 }
                 bucket.take();
@@ -109,6 +120,20 @@ impl ManagementLimit {
             all.take();
         }
         true
+    }
+
+    /// Whether a refusal of a SET or COMMAND may go at `now_ns`; if so,
+    /// its token is taken.
+    fn admit_refusal(&mut self, now_ns: i64) -> bool {
+        let bucket = self
+            .refusals
+            .get_or_insert_with(|| Bucket::full(BURST_REFUSALS, now_ns));
+        if bucket.ready(RATE_REFUSALS, BURST_REFUSALS, now_ns) {
+            bucket.take();
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -160,7 +185,7 @@ impl Description {
 /// request asks for data. The caller has checked the domain and
 /// majorSdoId (IEEE 1588-2019 15.4.1.1, 7.1.2.1) and that the message is
 /// not this clock's own. Writes IEEE 1588-2008's form; the caller sets the
-/// minor version.
+/// minor version. Counts the request in `limit.counts`.
 pub(crate) fn answer(
     request: &[u8],
     own: PortIdentity,
@@ -169,27 +194,39 @@ pub(crate) fn answer(
     now_ns: i64,
     sets: impl FnOnce() -> DataSets,
 ) -> Option<Vec<u8>> {
-    let m = management::parse(request).ok()?;
-    let reply_action = match m.action {
-        action::GET | action::SET => action::RESPONSE,
-        action::COMMAND => action::ACKNOWLEDGE,
-        _ => return None,
-    };
-    let Tlv::Management { id: asked, .. } = m.tlv else {
-        return None;
-    };
-    // Table 55: this clock's identity or all ones, and this port's number
-    // or all ones.
-    let clock_matches = m.target.clock == own.clock || m.target.clock == PortIdentity::ALL.clock;
-    let port_matches = m.target.port == own.port || m.target.port == PortIdentity::ALL.port;
-    if !(clock_matches && port_matches) {
-        return None;
+    limit.counts.received += 1;
+    let reply = answer_counted(request, own, limit, source, now_ns, sets);
+    match reply {
+        Some((_, true)) => limit.counts.answered += 1,
+        Some((_, false)) => limit.counts.not_supported += 1,
+        None => {}
     }
-    if !limit.admit(source, now_ns) {
+    reply.and_then(|(bytes, _)| bytes)
+}
+
+/// [`answer`]'s work: the answer (if writing it worked), and whether it
+/// gives data rather than NOT_SUPPORTED; `None` (counted ignored or rate
+/// limited) when none is due.
+fn answer_counted(
+    request: &[u8],
+    own: PortIdentity,
+    limit: &mut ManagementLimit,
+    source: Option<Ipv4Addr>,
+    now_ns: i64,
+    sets: impl FnOnce() -> DataSets,
+) -> Option<(Option<Vec<u8>>, bool)> {
+    let Some((m, reply_action, asked)) = request_to_answer(request, own) else {
+        limit.counts.ignored += 1;
+        return None;
+    };
+    let admitted =
+        limit.admit(source, now_ns) && (m.action == action::GET || limit.admit_refusal(now_ns));
+    if !admitted {
+        limit.counts.rate_limited += 1;
         return None;
     }
     let data: Option<Vec<u8>> = match (m.action, asked) {
-        (_, id::NULL_PTP_MANAGEMENT) => Some(Vec::new()),
+        (action::GET, id::NULL_PTP_MANAGEMENT) => Some(Vec::new()),
         (action::GET, id::CLOCK_DESCRIPTION) => Some(sets().description.to_bytes()),
         (action::GET, id::DEFAULT_DATA_SET) => Some(sets().default.to_bytes().to_vec()),
         (action::GET, id::CURRENT_DATA_SET) => Some(sets().current.to_bytes().to_vec()),
@@ -208,10 +245,11 @@ pub(crate) fn answer(
             display: &[],
         },
     };
+    let supported = data.is_some();
     // 15.4.1.4 and 15.4.1.5: both hop fields are the request's
     // startingBoundaryHops less its boundaryHops.
     let hops = m.starting_boundary_hops.wrapping_sub(m.boundary_hops);
-    management::write(&Management {
+    let bytes = management::write(&Management {
         header: Header {
             message_type: MANAGEMENT,
             domain: m.header.domain,
@@ -228,7 +266,31 @@ pub(crate) fn answer(
         boundary_hops: hops,
         action: reply_action,
         tlv,
-    })
+    });
+    Some((bytes, supported))
+}
+
+/// A request this clock answers, with the action of its answer and the
+/// managementId asked: a GET, SET or COMMAND carrying a MANAGEMENT TLV,
+/// addressed to this clock (Table 55: this clock's identity or all ones,
+/// and this port's number or all ones). Anything else, answers and
+/// errors among them, is `None`.
+fn request_to_answer(request: &[u8], own: PortIdentity) -> Option<(Management<'_>, u8, u16)> {
+    let m = management::parse(request).ok()?;
+    let reply_action = match m.action {
+        action::GET | action::SET => action::RESPONSE,
+        action::COMMAND => action::ACKNOWLEDGE,
+        _ => return None,
+    };
+    let Tlv::Management { id: asked, .. } = m.tlv else {
+        return None;
+    };
+    let clock_matches = m.target.clock == own.clock || m.target.clock == PortIdentity::ALL.clock;
+    let port_matches = m.target.port == own.port || m.target.port == PortIdentity::ALL.port;
+    if !(clock_matches && port_matches) {
+        return None;
+    }
+    Some((m, reply_action, asked))
 }
 
 #[cfg(test)]
@@ -392,9 +454,10 @@ mod tests {
         assert_eq!(get(id::NULL_PTP_MANAGEMENT), Vec::<u8>::new());
     }
 
-    /// 15.4.1.6 and 15.5.4: a SET or COMMAND this clock does not take,
-    /// and a GET of anything else, are answered NOT_SUPPORTED, by RESPONSE
-    /// or ACKNOWLEDGE as the action asks.
+    /// 15.4.1.6 and 15.5.4: every SET and COMMAND (nothing is writable
+    /// over PTP; SMPTE ER 1009:2023 5.14, 5.15), and a GET of anything
+    /// else, are answered NOT_SUPPORTED, by RESPONSE or ACKNOWLEDGE as
+    /// the action asks.
     #[test]
     fn anything_else_is_not_supported() {
         for (asked_action, asked, reply_action) in [
@@ -406,6 +469,12 @@ mod tests {
             (action::GET, 0xc000, action::RESPONSE),
             (action::COMMAND, 0x0005, action::ACKNOWLEDGE),
             (action::COMMAND, id::CLOCK_DESCRIPTION, action::ACKNOWLEDGE),
+            (action::SET, id::NULL_PTP_MANAGEMENT, action::RESPONSE),
+            (
+                action::COMMAND,
+                id::NULL_PTP_MANAGEMENT,
+                action::ACKNOWLEDGE,
+            ),
         ] {
             let reply = ask(&request(asked_action, asked, PortIdentity::ALL, (0, 0))).unwrap();
             let m = management::parse(&reply).unwrap();
@@ -419,13 +488,70 @@ mod tests {
                 }
             );
         }
-        // NULL_PTP_MANAGEMENT may be SET or COMMANDed, to no effect.
-        let reply = ask(&request(action::COMMAND, 0, PortIdentity::ALL, (0, 0))).unwrap();
-        assert_eq!(
-            management::parse(&reply).unwrap().action,
-            action::ACKNOWLEDGE
+    }
+
+    /// SMPTE ER 1009:2023 5.8, 5.9 (backlog F62): refusals of SET and
+    /// COMMAND go at most once a second in all, whoever asks; GETs are
+    /// not held back by them.
+    #[test]
+    fn refusals_of_set_and_command_go_once_a_second() {
+        let set = request(action::SET, id::PRIORITY1, PortIdentity::ALL, (0, 0));
+        let get = request(action::GET, id::DEFAULT_DATA_SET, PortIdentity::ALL, (0, 0));
+        let mut limit = ManagementLimit::default();
+        let refused = (0..10u32)
+            .filter(|n| {
+                let from = Some(Ipv4Addr::from(0xc000_0200 + n));
+                answer(&set, OWN, &mut limit, from, 0, sets).is_some()
+            })
+            .count();
+        assert_eq!(refused, 1);
+        assert!(answer(&get, OWN, &mut limit, None, 0, sets).is_some());
+        assert!(answer(&set, OWN, &mut limit, None, 999_999_999, sets).is_none());
+        assert!(answer(&set, OWN, &mut limit, None, 1_000_000_000, sets).is_some());
+    }
+
+    /// SMPTE ER 1009:2023 5.8, 5.9 (backlog F62): each management message
+    /// heard is counted once, by what became of it.
+    #[test]
+    fn every_message_is_counted_by_what_became_of_it() {
+        let mut limit = ManagementLimit::default();
+        let mut send = |bytes: &[u8], now| answer(bytes, OWN, &mut limit, None, now, sets);
+        send(
+            &request(action::GET, id::DEFAULT_DATA_SET, PortIdentity::ALL, (0, 0)),
+            0,
         );
-        assert_eq!(data_of(&reply, 0), Vec::<u8>::new());
+        send(
+            &request(action::GET, id::PRIORITY1, PortIdentity::ALL, (0, 0)),
+            0,
+        );
+        send(
+            &request(action::SET, id::PRIORITY1, PortIdentity::ALL, (0, 0)),
+            0,
+        );
+        send(
+            &request(action::SET, id::PRIORITY1, PortIdentity::ALL, (0, 0)),
+            0,
+        );
+        send(
+            &request(
+                action::RESPONSE,
+                id::DEFAULT_DATA_SET,
+                PortIdentity::ALL,
+                (0, 0),
+            ),
+            0,
+        );
+        send(&[0u8; 3], 0);
+        assert_eq!(
+            limit.counts,
+            ManagementCounts {
+                received: 6,
+                answered: 1,
+                not_supported: 2,
+                ignored: 2,
+                rate_limited: 1,
+            }
+        );
     }
 
     /// Table 55: this clock's identity or all ones, this port or all
@@ -515,7 +641,7 @@ mod tests {
             })
             .count();
         assert_eq!(answered as i64, BURST_ALL);
-        assert_eq!(limit.refused, 1000 - BURST_ALL as u64);
+        assert_eq!(limit.counts.rate_limited, 1000 - BURST_ALL as u64);
         assert!(limit.sources.len() <= SOURCES);
     }
 

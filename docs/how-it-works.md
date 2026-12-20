@@ -360,18 +360,31 @@ to 0.8 µs. Loopback says nothing of a wire's path delay.
 ### PTP management
 
 A clock answers IEEE 1588-2019 clause 15 management messages in its
-domain, sent to it or to all clocks (AES67 A.2.3, ST 2059-2 6.3).
+domain, sent to it or to all clocks (AES67 A.2.3, ST 2059-2 6.3). It is
+read-only and follows the rules from the review of SMPTE ER 1009:2023
+(5.8, 5.9, 5.14, 5.15):
 - GET of NULL_MANAGEMENT, CLOCK_DESCRIPTION, DEFAULT_DATA_SET,
   CURRENT_DATA_SET, PARENT_DATA_SET, TIME_PROPERTIES_DATA_SET and
-  PORT_DATA_SET gets a RESPONSE.
+  PORT_DATA_SET gets a RESPONSE carrying only the data asked for.
 - CLOCK_DESCRIPTION carries the profile identifier: 00-0B-5E-00-01-00
   for AES67, 68-97-E8-00-01-00 for ST 2059-2.
-- Every other GET, every SET and every COMMAND gets a
-  MANAGEMENT_ERROR_STATUS of NOT_SUPPORTED: nothing can be changed
-  through management.
-- Requests are answered at most 16 a second from one source (bursts of
-  32) and 64 a second in all; the rest are dropped and counted.
-- A request sent by unicast is answered by unicast.
+- Every other GET gets a MANAGEMENT_ERROR_STATUS of NOT_SUPPORTED. So
+  does every SET and COMMAND, at most once a second in all: nothing can
+  be changed over PTP, priority1 included.
+- RESPONSE, ACKNOWLEDGE, error statuses, ST 2059-2's SM TLV and messages
+  addressed to another clock get no answer, so two responders cannot
+  answer each other in a loop.
+- Every answer goes by unicast to the address the request came from,
+  never to the group. IEEE 1588-2019 lets a reply to a multicast request
+  go multicast; this departs from that on purpose, so that one multicast
+  request cannot make every clock answer to the group. A request whose
+  sender's address is not known gets no answer.
+- At most 8 answers a second go to one address (bursts of 16), and 64 a
+  second in all; the rest are dropped.
+- Every message is counted: received, answered, NOT_SUPPORTED, ignored
+  and rate-limited (`ClockStatus::management`).
+- `--ptp-management off` (`PtpConfig::answers_management`) turns
+  answering off, for networks that block PTP management.
 
 linuxptp's `pmc` reads all of these. That check runs in CI against
 Fedora's linuxptp 4.4, on loopback (`crates/anyway-stream/tests/pmc_interop.rs`).

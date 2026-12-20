@@ -257,6 +257,11 @@ pub struct PtpConfig {
     /// to start ([`PtpService::start_with`]). Give its default domain
     /// with [`PtpProfile::default_domain`].
     pub profile: PtpProfile,
+    /// Answer PTP management messages: true by default, as AES67 A.2.3
+    /// and ST 2059-2 6.3 ask (read-only; see
+    /// [`crate::ordinary_clock::ManagementCounts`]). False for a network
+    /// that blocks management ([`ClockConfig::answers_management`]).
+    pub answers_management: bool,
     /// Hear PTP only from addresses on a subnet of the interface's own
     /// addresses (as they are now, read again each second) or link-local
     /// ones. Off by default: AES67 lets a master be routed from another
@@ -277,6 +282,7 @@ impl PtpConfig {
             own_time: None,
             ptp_minor_version: 1,
             profile: PtpProfile::Aes67Media,
+            answers_management: true,
             on_link_only: false,
         }
     }
@@ -395,6 +401,7 @@ impl Plan {
         let clock = ClockConfig {
             ptp_minor_version: config.ptp_minor_version,
             profile: config.profile,
+            answers_management: config.answers_management,
             ..clock
         };
         Plan {
@@ -1333,17 +1340,22 @@ impl Arrivals {
 
 /// Where the reply to `message` must go when not to the group: the sender
 /// of a Delay_Req that was sent to this machine's own address (a hybrid
-/// follower, which asks by unicast and expects its answer so). A request
-/// sent to the group, or one whose destination the system did not say, is
-/// answered to the group, as before.
+/// follower, which asks by unicast and expects its answer so), and the
+/// sender of any management request. A Delay_Req sent to the group, or
+/// one whose destination the system did not say, is answered to the
+/// group, as before.
 fn reply_to(message: &[u8], addressing: net::Addressing) -> Option<Ipv4Addr> {
-    // A Delay_Req is answered in its own mode (IEEE 1588-2019 9.5.12);
-    // a management request too (15.2 lets either be used).
-    let request = message
-        .first()
-        .is_some_and(|byte| matches!(byte & 0x0f, ptp::DELAY_REQ | ptp::MANAGEMENT));
-    match (request, addressing.destination, addressing.source) {
-        (true, Some(to), Some(from)) if !to.is_multicast() => Some(*from.ip()),
+    let kind = message.first().map(|byte| byte & 0x0f);
+    match (kind, addressing.destination, addressing.source) {
+        // A Delay_Req is answered in its own mode (IEEE 1588-2019 9.5.12).
+        (Some(ptp::DELAY_REQ), Some(to), Some(from)) if !to.is_multicast() => Some(*from.ip()),
+        // A management request is answered by unicast whatever its mode,
+        // so that one multicast GET cannot set every clock answering to
+        // the group (SMPTE ER 1009:2023 5.8, 5.9). 15.3 lets a reply to a
+        // multicast request go multicast; this departs from that
+        // deliberately. With its source unknown it gets no answer
+        // ([`Sockets::send`]).
+        (Some(ptp::MANAGEMENT), _, Some(from)) => Some(*from.ip()),
         _ => None,
     }
 }
@@ -1352,10 +1364,12 @@ fn reply_to(message: &[u8], addressing: net::Addressing) -> Option<Ipv4Addr> {
 /// this program holds `flagField`, a big-endian `u16`.
 const UNICAST_FLAG: u16 = 0x0400;
 
-/// A message about to go to one address: a Delay_Resp gets the unicast
-/// flag; anything else is as it was.
+/// A message about to go to one address: a Delay_Resp or a management
+/// answer gets the unicast flag; anything else is as it was.
 fn to_unicast(mut bytes: Vec<u8>) -> Vec<u8> {
-    if bytes.len() >= ptp::HEADER_LEN && bytes[0] & 0x0f == ptp::DELAY_RESP {
+    if bytes.len() >= ptp::HEADER_LEN
+        && matches!(bytes[0] & 0x0f, ptp::DELAY_RESP | ptp::MANAGEMENT)
+    {
         bytes[6] |= (UNICAST_FLAG >> 8) as u8;
     }
     bytes
@@ -1454,6 +1468,10 @@ impl Sockets {
                 };
                 let (to, bytes) = match (transmit.port, reply_to) {
                     (Port::General, Some(address)) => (address, to_unicast(transmit.bytes)),
+                    // A management answer goes to its asker or nowhere.
+                    _ if transmit.bytes.first().map(|b| b & 0x0f) == Some(ptp::MANAGEMENT) => {
+                        continue
+                    }
                     _ => (self.network.group, transmit.bytes),
                 };
                 let before = local_now_ns();
@@ -3467,6 +3485,19 @@ mod tests {
         sync[0] = (sync[0] & 0xf0) | ptp::SYNC;
         assert_eq!(reply_to(&sync, to(Some(here))), None);
         assert_eq!(reply_to(&[], to(Some(here))), None);
+        // A management request: by unicast to its sender whatever its
+        // mode (SMPTE ER 1009:2023 5.8, 5.9), and with the flag set.
+        let mut management = delay_req.clone();
+        management[0] = (management[0] & 0xf0) | ptp::MANAGEMENT;
+        for destination in [Some(here), Some(ptp::MULTICAST), None] {
+            assert_eq!(reply_to(&management, to(destination)), Some(*follower.ip()));
+        }
+        let unknown = net::Addressing {
+            source: None,
+            destination: Some(ptp::MULTICAST),
+        };
+        assert_eq!(reply_to(&management, unknown), None);
+        assert_eq!(to_unicast(management)[6] & 0x04, 0x04);
     }
 
     #[cfg(feature = "test-hooks")]
