@@ -59,7 +59,7 @@ both outputs). It runs on the ordinary policy: a late pass can only delay or
 drop peaks from its own reading.
 
 The bench client is an example in the card crate, a Core Audio program that
-opens only the device whose UID is `ParadisoCard_UID` and changes no default
+opens only the device whose UID is `ParadisoCard_UID` (the device UID kept from before the rename) and changes no default
 device. It plays a pseudo-random signal at -80 dBFS (each sample a
 pseudo-random 24-bit value, never 0) and, in `loop` mode, checks every recorded
 frame bit for bit against what was played:
