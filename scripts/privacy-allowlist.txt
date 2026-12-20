@@ -118,3 +118,6 @@ match rack.local crates/anyway-stream/src/ravenna.rs 1 -- synthetic host name in
 match device-test.local crates/anyway-stream/tests/ravenna_loopback.rs 1 -- synthetic host name in a loopback or in-memory test
 match mdns-host.local docs/STATUS.md 1 -- example host name in the documentation of the responder's naming rule
 match -mdns.local docs/STATUS.md 1 -- example host name in the documentation of the responder's naming rule
+
+# The commercial-enquiry address, owner-approved on 2026-12-17 (also on anyway.audio).
+match licensing@anyway.audio COMMERCIAL.md 2 -- the commercial-licensing contact address, owner-approved
