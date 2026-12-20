@@ -1327,7 +1327,7 @@ fn start_ptp(interface: Ipv4Addr, options: PtpOptions) -> std::io::Result<PtpSer
     }
     match (ptp.hardware_status(), ptp.hardware_refusal()) {
         (Some(card), _) => eprintln!(
-            "PTP: event messages stamped by the network card (/dev/ptp{}){}",
+            "PTP: hardware timestamps from the network card's clock /dev/ptp{}{}",
             card.phc_index,
             if card.steering {
                 ", its clock steered to the time followed"
@@ -1947,13 +1947,9 @@ fn ptp(
 ) -> Result<()> {
     let service = start_ptp(interface, options)?;
     eprintln!(
-        "PTP domain {}, arrivals stamped by {}",
+        "PTP domain {}, {}",
         options.domain,
-        if service.kernel_timestamps() {
-            "the kernel"
-        } else {
-            "this program"
-        }
+        stamping_words(service.timestamping(), service.kernel_timestamps())
     );
     let until = until(seconds);
     let (mut cursor, mut said) = (0, PtpNarration::default());
@@ -2029,6 +2025,24 @@ fn ptp(
         }
     }
     Ok(())
+}
+
+/// Which PTP messages are stamped by what, said once as `anyway ptp`
+/// starts: with the card's stamps, event messages (Sync, Delay_Req) both
+/// ways by the card, general ones (Announce, Follow_Up, Delay_Resp) on
+/// arrival by the kernel or this program, which only their order needs.
+fn stamping_words(stamping: Timestamping, kernel: bool) -> String {
+    let general = if kernel { "the kernel" } else { "this program" };
+    match stamping {
+        Timestamping::Hardware => format!(
+            "event messages (Sync, Delay_Req) stamped both ways by the network card; \
+             general messages (Announce, Follow_Up, Delay_Resp), which are not timed, on \
+             arrival by {general}"
+        ),
+        _ => format!(
+            "event messages stamped on arrival by {general} and on departure by this program"
+        ),
+    }
 }
 
 /// One line of `anyway ptp --measure`: key=value pairs, `-` for none.
@@ -5265,6 +5279,16 @@ mod tests {
             assert!(cli.no_serve, "{command:?}");
         }
         assert!(parsed(&["--no-serve", "--grandmaster", "card"]).is_err());
+    }
+
+    #[test]
+    fn the_stamping_line_says_which_messages_get_which_stamps() {
+        let hardware = stamping_words(Timestamping::Hardware, true);
+        assert!(hardware
+            .starts_with("event messages (Sync, Delay_Req) stamped both ways by the network card"));
+        assert!(hardware.contains("general messages"));
+        assert!(!stamping_words(Timestamping::Kernel, true).contains("network card"));
+        assert!(stamping_words(Timestamping::Software, false).contains("this program"));
     }
 
     #[test]
