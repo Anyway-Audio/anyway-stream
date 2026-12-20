@@ -30,7 +30,8 @@ over 127, and a `PtpConfig` asking for one, were refused under
 `--ptp-profile st2059-2` only; they are now refused under the default
 AES67 profile as well, with the reason (`PtpProfile::allows_domain` is
 0 to 127 for both). `PtpService::start` and `PtpService::start_with`
-fail with `InvalidInput` for such a domain.
+fail with `InvalidInput` for such a domain, and so `anyway receive`
+stops, with the reason, on a description whose `ts-refclk` names one.
 
 ### Fixed: musl builds
 
