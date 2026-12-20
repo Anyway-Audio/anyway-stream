@@ -1165,9 +1165,10 @@ fn priority1(cli: &Cli, profile: PtpProfile) -> u8 {
 }
 
 /// Why the PTP flags cannot be taken together under `profile`, with
-/// the domain they come to: --grandmaster, or a domain over 127, under
-/// the follow-only ST 2059-2 profile; --aes67-defaults with another
-/// profile than AES67; or any profile but AES67 for `card`.
+/// the domain they come to: a domain over 127 under any profile (128 to
+/// 255 are reserved, IEEE 1588-2019 7.1.4); --grandmaster under the
+/// follow-only ST 2059-2 profile; --aes67-defaults with another profile
+/// than AES67; `--ptp-management off` or any profile but AES67 for `card`.
 fn profile_flags_refused(cli: &Cli, profile: PtpProfile, domain: u8) -> Option<String> {
     if cli.ptp_management == OnOff::Off && matches!(cli.command, Command::Card { .. }) {
         return Some(
@@ -1184,7 +1185,7 @@ fn profile_flags_refused(cli: &Cli, profile: PtpProfile, domain: u8) -> Option<S
         );
     }
     if profile == PtpProfile::Aes67Media {
-        return None;
+        return domain_refused(profile, domain);
     }
     if matches!(cli.command, Command::Card { .. }) {
         return Some(
@@ -1201,13 +1202,18 @@ fn profile_flags_refused(cli: &Cli, profile: PtpProfile, domain: u8) -> Option<S
             profile.name()
         ));
     }
-    if !profile.allows_domain(domain) {
-        return Some(format!(
-            "--domain {domain} is outside the {} profile's domains, 0 to 127",
+    domain_refused(profile, domain)
+}
+
+/// Why `domain` is refused under `profile`: 128 to 255 are reserved.
+fn domain_refused(profile: PtpProfile, domain: u8) -> Option<String> {
+    (!profile.allows_domain(domain)).then(|| {
+        format!(
+            "--domain {domain} is outside the {} profile's domains, 0 to 127: 128 to 255 \
+             are reserved (IEEE 1588-2019 7.1.4)",
             profile.name()
-        ));
-    }
-    None
+        )
+    })
 }
 
 /// [`ptp_config`] under `profile`: a follow-only profile (ST 2059-2) is
@@ -5241,9 +5247,19 @@ mod tests {
         };
         assert_eq!(resolve(&["ptp"]), (PtpProfile::Aes67Media, 0, None));
         assert_eq!(
-            resolve(&["ptp", "--domain", "200"]),
-            (PtpProfile::Aes67Media, 200, None)
+            resolve(&["ptp", "--domain", "127"]),
+            (PtpProfile::Aes67Media, 127, None)
         );
+        // Domains 128 to 255 are reserved (IEEE 1588-2019 7.1.4, Table 2):
+        // refused under the AES67 profile too.
+        for domain in ["128", "200", "255"] {
+            let (_, _, why) = resolve(&["ptp", "--domain", domain]);
+            let why = why.expect(domain);
+            assert!(
+                why.contains("0 to 127") && why.contains("reserved"),
+                "{why}"
+            );
+        }
         assert_eq!(
             resolve(&["ptp", "--ptp-profile", "st2059-2"]),
             (PtpProfile::St2059_2, 127, None)

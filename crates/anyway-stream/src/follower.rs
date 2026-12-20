@@ -192,13 +192,12 @@ impl PtpProfile {
         }
     }
 
-    /// Whether `domain` is one this profile allows: any for AES67 as this
-    /// program has always taken it, 0 to 127 for ST 2059-2 (6.5.2).
+    /// Whether `domain` is one this profile allows: 0 to 127 for every profile.
+    /// IEEE 1588-2019 7.1.4 (Table 2) reserves 128 to 255 when sdoId is 0,
+    /// as it is under every profile here; ST 2059-2 6.5.2 gives 0 to 127 as its
+    /// range too.
     pub fn allows_domain(self, domain: u8) -> bool {
-        match self {
-            PtpProfile::Aes67Media | PtpProfile::Aes67Defaults => true,
-            PtpProfile::St2059_2 => domain <= 127,
-        }
+        domain <= 127
     }
 
     /// The profile's name, for messages: "AES67 media" or "ST 2059-2".
@@ -6468,7 +6467,10 @@ pub(crate) mod tests {
                 ),
                 (0, 4, false)
             );
-            assert!(a.allows_domain(255));
+            // IEEE 1588-2019 7.1.4 (Table 2): with sdoId 0, domains 128 to
+            // 255 are reserved, so neither profile takes them.
+            assert!(a.allows_domain(0) && a.allows_domain(127));
+            assert!(!a.allows_domain(128) && !a.allows_domain(255));
         }
     }
 
