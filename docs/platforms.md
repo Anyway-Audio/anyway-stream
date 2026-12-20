@@ -36,7 +36,7 @@ ST 2110-30 is built: levels A to CX for sending and receiving, with the
 ST 2059-2 follower profile, against hardware at Level A only (48 kHz,
 1 ms, 2 channels) and on loopback for the rest; what is met and what is not is in
 [st2110-30.md](st2110-30.md). ST 2022-7 is built for sending
-and, in the library only, for receiving, tested on loopback only (see
+and receiving (the library and `anyway receive`), tested on loopback only (see
 [st2022-7.md](st2022-7.md)). What is frozen at beta 1:
 [stability.md](stability.md). Severity of defects: [SEVERITY.md](SEVERITY.md). Every command and flag: [COMMAND.md](COMMAND.md).
 

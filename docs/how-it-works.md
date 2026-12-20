@@ -308,7 +308,7 @@ F32 (32-bit integer samples, and a registered float payload, of which
 there is none), sending data (non-PCM) in AM824, sending at 352.8 or 384 kHz, the Mac sound card
 at a rate other than 48 kHz, unicast stream
 setup and unicast PTP, following PTP over Wi-Fi, kernel or hardware
-transmit timestamps, receiving redundant streams from the command
-(ST 2022-7; sending is built, and receiving in the library: see "Sending
-on two networks"), control (AES70, NMOS),
+transmit timestamps, receiving redundant streams in the sound cards
+(ST 2022-7 sending and receiving are built in the library and the
+command: see [st2022-7.md](st2022-7.md)), control (AES70, NMOS),
 and Windows support, which is planned and in flight (see [platforms.md](platforms.md#windows)).
