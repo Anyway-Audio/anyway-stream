@@ -1536,9 +1536,11 @@ pub struct ClockStatus {
     /// Delay_Reqs this clock sent to the masters it followed, since it
     /// started.
     pub delay_reqs_sent: u64,
-    /// Of those, the ones that got no Delay_Resp from the master within
-    /// 1 s (SMPTE ER 1009 5.6: a master that leaves its followers'
-    /// requests unanswered). Counted 1 s after each was sent.
+    /// Of those, the ones that got no Delay_Resp within 1 s (SMPTE ER 1009
+    /// 5.6: a master that leaves its followers' requests unanswered).
+    /// Counted 1 s after each was sent. A request sent just before the
+    /// master changed counts as missing unless the old master's answer
+    /// still came, so a change of master can add one.
     pub delay_resps_missing: u64,
     /// Syncs from the port of the master followed (whichever it was when
     /// they came) since the start, before any check of their content or
@@ -1547,7 +1549,8 @@ pub struct ClockStatus {
     /// ER 1009 5.4, 5.5).
     pub master_syncs: u64,
     /// Announces from the port of the master followed since the start, as
-    /// [`ClockStatus::master_syncs`].
+    /// [`ClockStatus::master_syncs`], those this clock did not act on
+    /// (worse than it, or naming an unlisted grandmaster) included.
     pub master_announces: u64,
     /// logMessageInterval the master followed states in its Syncs (log2
     /// of seconds: -3 is 8 a second), from its last Sync; `None` when not
@@ -1706,6 +1709,10 @@ pub struct OrdinaryClock {
     step_accepted: bool,
     /// The grandmaster of the time last given.
     given_grandmaster: Option<ClockIdentity>,
+    /// Announces from the master followed not handed to the follower
+    /// (worse, or naming an unlisted grandmaster), for
+    /// [`ClockStatus::master_announces`].
+    master_announces_withheld: u64,
 }
 
 /// Where this clock's Announce numbers start: from its seed time, so that
@@ -1826,6 +1833,7 @@ impl OrdinaryClock {
             step_hold: None,
             step_accepted: false,
             given_grandmaster: None,
+            master_announces_withheld: 0,
         }
     }
 
@@ -2007,6 +2015,9 @@ impl OrdinaryClock {
                 let status = self.follower.status();
                 let from_master = status.master == Some(header.source);
                 if !self.allowed(announce.grandmaster) {
+                    if from_master {
+                        self.master_announces_withheld += 1;
+                    }
                     self.refuse(&header, announce, rx_local_ns);
                     // The master followed, or the one waiting to take
                     // over, naming an unlisted grandmaster: left at the
@@ -2049,6 +2060,7 @@ impl OrdinaryClock {
                     let count =
                         count_in_a_row(&mut self.worse_in_a_row, header.source, header.sequence_id);
                     if count < ANNOUNCES_IN_A_ROW {
+                        self.master_announces_withheld += 1;
                         self.update_role(rx_local_ns);
                         return out;
                     }
@@ -2082,6 +2094,8 @@ impl OrdinaryClock {
                 // or not, to take the role back without a step.
                 if !(self.config.master_capable && worse) || self.rejoining {
                     self.follower.handle_message(buf, rx_local_ns);
+                } else if from_master {
+                    self.master_announces_withheld += 1;
                 }
             }
             Message::DelayReq { .. }
@@ -2430,10 +2444,8 @@ impl OrdinaryClock {
     pub fn set_allowed_grandmasters(&mut self, list: Option<AllowedGrandmasters>, now_ns: i64) {
         self.config.allowed_grandmasters = list;
         self.unlisted_in_a_row = None;
-        if list.is_none() {
-            self.refused.clear();
-        }
         let config = self.config;
+        self.refused.retain(|(r, _)| !config.allows(r.grandmaster));
         let allowed = move |id: ClockIdentity| config.allows(id);
         self.follower.forget_unlisted(allowed);
         self.guard.forget_unlisted(allowed);
@@ -2530,6 +2542,9 @@ impl OrdinaryClock {
         self.own_time = moved_on(self.own_time, slept_ns);
         self.followed_time = self.followed_time.map(|time| moved_on(time, slept_ns));
         self.slew = None;
+        // A step held is let go: the time held stopped with the local
+        // clock, and the next time given is a step whatever its size.
+        self.step_hold = None;
         if self.role == Role::Master {
             self.role = Role::Listening;
         }
@@ -2870,7 +2885,7 @@ impl OrdinaryClock {
             delay_reqs_sent: counts.delay_reqs_sent,
             delay_resps_missing: counts.delay_resps_missing,
             master_syncs: counts.master_syncs,
-            master_announces: counts.master_announces,
+            master_announces: counts.master_announces + self.master_announces_withheld,
             master_sync_log_interval: logs.0,
             master_announce_log_interval: logs.1,
             not_serving: if self.clash {
@@ -7165,6 +7180,31 @@ mod tests {
             assert_eq!(network.clocks[1].status().step_held, None);
             assert!(steps(&network.clocks[1]).is_empty());
             assert!((network.time(0) - network.time(1)).abs() < 10_000);
+        }
+
+        #[test]
+        fn a_sleep_lets_a_held_step_go_and_the_time_after_it_is_a_step() {
+            let mut network = leader_and_follower();
+            let now = network.now;
+            network.clocks[1].set_max_step(Some(10 * MS), now);
+            step_leader(&mut network, S);
+            network.run(10.0);
+            assert!(network.clocks[1].status().step_held.is_some());
+            let now = network.now;
+            network.clocks[1].resumed(now, 0);
+            assert_eq!(network.clocks[1].status().step_held, None);
+            network.run(5.0);
+            assert_eq!(network.clocks[1].status().step_held, None);
+            assert_eq!(steps(&network.clocks[1]).len(), 1);
+            assert!((network.time(0) - network.time(1)).abs() < 10_000);
+        }
+
+        #[test]
+        fn announces_of_the_master_not_acted_on_are_counted_too() {
+            let mut network = leader_and_follower();
+            let before = network.clocks[1].status().master_announces;
+            deliver_to(&mut network, 1, &worse_from_leader(0x7000));
+            assert_eq!(network.clocks[1].status().master_announces, before + 1);
         }
 
         #[test]

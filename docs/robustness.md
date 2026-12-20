@@ -433,7 +433,12 @@ the one given before, the same place that decides between a slew and a
   grandmaster changes (a new grandmaster is followed as ever) or this
   clock stops following (it then carries on the held time if it serves).
 - After a sleep the first time given is always a step (the local clock
-  stopped, not the master's), and the guard does not hold it.
+  stopped, not the master's), and the guard does not hold it; a step
+  held when the machine slept is let go, since the time held stopped
+  with the local clock.
+- Between the step and the hold, the time given stops as it always has
+  while the follower relocks (about a second at 8 Syncs a second, after
+  the three strikes); hosts carry on with the last model meanwhile.
 - Differences under 1 ms are slewed, never stepped, and the guard's
   limit is taken as at least 1 ms.
 - `ClockStatus::locked` stays true while a step is held: the follower is
