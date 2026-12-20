@@ -34,6 +34,12 @@ const GONE_REMEMBERED: usize = 256;
 /// judged from ([`Session::interval_ns`]).
 const GAPS: usize = 8;
 
+/// Gaps shorter than this (the shortest of a send's burst, 1 s) are not
+/// counted: they are one announcement heard twice, as a stream sent on two
+/// legs (SMPTE ST 2022-7) announces on both, and would pull the interval to
+/// nothing.
+const MIN_GAP_NS: i64 = 1_000_000_000;
+
 /// A session's latest gaps between announcements, at most [`GAPS`], and the
 /// interval judged from them: the lower median, so that a few long gaps (lost
 /// announcements, an outage) do not lengthen it, and it comes back down as
@@ -47,7 +53,7 @@ struct Gaps {
 
 impl Gaps {
     fn push(&mut self, gap_ns: i64) {
-        if gap_ns <= 0 {
+        if gap_ns < MIN_GAP_NS {
             return;
         }
         self.latest[self.next] = gap_ns;
@@ -595,6 +601,26 @@ mod tests {
         heard_at(&mut directory, &text, (1..=8).map(|n| 1250 + 30 * n));
         assert_eq!(directory.sessions()[0].interval_ns, 30 * S);
         assert_eq!(directory.sessions()[0].expiry_ns(), EXPIRY_NS);
+    }
+
+    /// A stream sent on two legs (SMPTE ST 2022-7) announces on both: each
+    /// announcement is heard twice, a millisecond apart. Those repeats are no
+    /// gaps: a 400 s sender keeps a 400 s interval, not 1 ms.
+    #[test]
+    fn an_announcement_heard_twice_at_once_is_no_gap() {
+        let mut directory = Directory::new();
+        let text = sdp("Two legs", 1);
+        let ms = 1_000_000;
+        for n in 0..6 {
+            directory.handle_packet(&announce(&text), n * 400 * S);
+            directory.handle_packet(&announce(&text), n * 400 * S + ms);
+        }
+        let session = &directory.sessions()[0];
+        assert!(
+            (400 * S - ms..=400 * S).contains(&session.interval_ns),
+            "{session:?}"
+        );
+        assert_eq!(session.expiry_ns(), MAX_EXPIRY_NS);
     }
 
     #[test]

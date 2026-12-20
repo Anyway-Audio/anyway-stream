@@ -22,7 +22,9 @@ says (every 300 s or more, varied by a third) was dropped between two
 announcements and found again at the next.
 
 Now each session's interval (`Session::interval_ns`, new) is judged from its
-latest 8 gaps between announcements: their lower median, so that lost
+latest 8 gaps between announcements (gaps under 1 s, one announcement
+heard twice as a stream sent on two legs announces on both, are not
+counted): their lower median, so that lost
 announcements or an outage do not lengthen it, and it comes back down when
 the sender is heard at its own pace again. It is carried to a new version,
 with the gap since the old version was last heard. A session is held for
