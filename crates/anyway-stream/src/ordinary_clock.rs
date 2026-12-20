@@ -14,7 +14,7 @@
 //! takes over when the master it was following goes quiet for four
 //! announce intervals (at least 6 s) plus a random part of up to one
 //! interval (9.2.6.12), and no better clock heard lately may still be
-//! there.
+//! there, or announces worse than this one in two Announces in a row.
 //! On taking over it carries on from the time it had been following, so
 //! streams in progress do not see the clock jump. On yielding it slews to
 //! the new master's time when the two are close ([`SLEW_LIMIT_NS`]) and
@@ -784,6 +784,188 @@ pub enum PtpEvent {
         /// The priority1 announced from now on.
         to: u8,
     },
+    /// Announces naming `grandmaster` were heard and refused: a host's
+    /// allow-list is on ([`ClockConfig::allowed_grandmasters`]) and does
+    /// not list it, so it is not followed, and does not hold this clock
+    /// back from serving (SMPTE ER 1009 5.2). Said at most once a minute
+    /// for one identity, and at most [`REFUSED_SAID_PER_MINUTE`] times a
+    /// minute in all, so a flood of made-up identities cannot fill the
+    /// events; [`ClockStatus::refused_grandmasters`] lists those heard in
+    /// the last minute.
+    GrandmasterRefused {
+        /// The grandmaster the refused Announces named.
+        grandmaster: ClockIdentity,
+    },
+    /// The time of the grandmaster followed moved by `by_ns` (new minus
+    /// old) while its identity stayed the same, beyond the step guard
+    /// ([`ClockConfig::max_step_ns`]), and is not followed: this clock
+    /// gives the time it gave before, run on at the master's rate
+    /// (holdover), until the host accepts the step
+    /// ([`OrdinaryClock::accept_step`]), the master's time comes back within
+    /// the limit, or the grandmaster changes (SMPTE ER 1009 5.12). Said
+    /// once for each step held; [`ClockStatus::step_held`] stands
+    /// meanwhile.
+    StepHeld {
+        /// The grandmaster whose time moved.
+        grandmaster: ClockIdentity,
+        /// How far, new minus old, in nanoseconds.
+        by_ns: i64,
+    },
+}
+
+/// The most grandmasters an allow-list holds
+/// ([`AllowedGrandmasters`]): 64, many more than a network has, so that
+/// the list stays a fixed size and [`ClockConfig`] stays `Copy`.
+pub const MAX_ALLOWED_GRANDMASTERS: usize = 64;
+
+/// The grandmasters a clock may follow ([`ClockConfig::allowed_grandmasters`]):
+/// at most [`MAX_ALLOWED_GRANDMASTERS`], kept in a fixed-size array.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct AllowedGrandmasters {
+    len: u8,
+    ids: [ClockIdentity; MAX_ALLOWED_GRANDMASTERS],
+}
+
+/// More grandmasters were given for an allow-list than it holds
+/// ([`MAX_ALLOWED_GRANDMASTERS`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TooManyGrandmasters {
+    /// How many were given.
+    pub given: usize,
+}
+
+impl std::fmt::Display for TooManyGrandmasters {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} grandmasters given for the allow-list; it holds at most {}",
+            self.given, MAX_ALLOWED_GRANDMASTERS
+        )
+    }
+}
+
+impl std::error::Error for TooManyGrandmasters {}
+
+impl AllowedGrandmasters {
+    /// A list of `ids`, duplicates dropped. An empty list allows no clock
+    /// but this one. Fails if more than [`MAX_ALLOWED_GRANDMASTERS`]
+    /// different identities are given.
+    pub fn new(ids: &[ClockIdentity]) -> Result<Self, TooManyGrandmasters> {
+        let mut list = AllowedGrandmasters {
+            len: 0,
+            ids: [ClockIdentity::default(); MAX_ALLOWED_GRANDMASTERS],
+        };
+        for &id in ids {
+            if list.contains(id) {
+                continue;
+            }
+            if list.len as usize >= MAX_ALLOWED_GRANDMASTERS {
+                return Err(TooManyGrandmasters { given: ids.len() });
+            }
+            list.ids[list.len as usize] = id;
+            list.len += 1;
+        }
+        Ok(list)
+    }
+
+    /// The identities listed.
+    pub fn as_slice(&self) -> &[ClockIdentity] {
+        &self.ids[..self.len as usize]
+    }
+
+    /// Whether `id` is listed.
+    pub fn contains(&self, id: ClockIdentity) -> bool {
+        self.as_slice().contains(&id)
+    }
+}
+
+impl std::fmt::Debug for AllowedGrandmasters {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.as_slice()).finish()
+    }
+}
+
+/// A grandmaster refused by the allow-list and heard lately
+/// ([`ClockStatus::refused_grandmasters`]). More fields may come.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RefusedGrandmaster {
+    /// The grandmaster named.
+    pub grandmaster: ClockIdentity,
+    /// The last Announce naming it: its priority1, quality and the rest.
+    pub announce: Announce,
+    /// The port that sent that Announce.
+    pub sender: PortIdentity,
+    /// When that Announce arrived, on this machine's local clock, in
+    /// nanoseconds.
+    pub last_heard_ns: i64,
+}
+
+/// How many refused grandmasters are kept and shown
+/// ([`ClockStatus::refused_grandmasters`]): 8, the least heard lately
+/// giving way, each forgotten a minute after it was last heard.
+pub const REFUSED_KEPT: usize = 8;
+
+/// How long a refused grandmaster is kept after it was last heard, and
+/// the least time between two [`PtpEvent::GrandmasterRefused`] for one
+/// identity: a minute.
+const REFUSED_NS: i64 = 60_000_000_000;
+
+/// The most [`PtpEvent::GrandmasterRefused`] said in any minute, whatever
+/// the identities: 8.
+pub const REFUSED_SAID_PER_MINUTE: usize = 8;
+
+/// Worse Announces in a row (distinct sequenceIds, no better one between)
+/// from the master followed before a clock that may serve takes the role
+/// over from it, and Announces in a row naming a grandmaster the
+/// allow-list refuses before it is left: 2, so that one stray or forged
+/// Announce changes nothing (SMPTE ER 1009 5.11).
+const ANNOUNCES_IN_A_ROW: u32 = 2;
+
+/// Announces in a row from one port: its last sequenceId and how many.
+#[derive(Debug, Clone, Copy)]
+struct InARow {
+    port: PortIdentity,
+    sequence: u16,
+    count: u32,
+}
+
+/// Counts an Announce from `port` numbered `sequence` into `row`, and
+/// gives how many there are in a row now: a copy (the same sequenceId
+/// again) is not counted, and one from another port starts again.
+fn count_in_a_row(row: &mut Option<InARow>, port: PortIdentity, sequence: u16) -> u32 {
+    match row {
+        Some(r) if r.port == port && r.sequence == sequence => r.count,
+        Some(r) if r.port == port => {
+            r.sequence = sequence;
+            r.count += 1;
+            r.count
+        }
+        _ => {
+            *row = Some(InARow {
+                port,
+                sequence,
+                count: 1,
+            });
+            1
+        }
+    }
+}
+
+/// The step guard's limit in use for `max_step_ns`
+/// ([`ClockConfig::max_step_ns`]): its size, and at least
+/// [`SLEW_LIMIT_NS`], since a smaller difference is slewed, never stepped.
+fn step_limit(max_step_ns: i64) -> u64 {
+    max_step_ns.unsigned_abs().max(SLEW_LIMIT_NS as u64)
+}
+
+/// A step held by the step guard: the grandmaster, the step, and the time
+/// given meanwhile.
+#[derive(Debug, Clone, Copy)]
+struct StepHold {
+    grandmaster: ClockIdentity,
+    by_ns: i64,
+    model: ClockModel,
 }
 
 /// An event, when it happened, and its number.
@@ -901,6 +1083,28 @@ pub struct ClockConfig {
     /// a better claim than the truth takes the network's clock from a
     /// better clock.
     pub quality: ClockQuality,
+    /// The grandmasters this clock may follow, when set: an Announce
+    /// naming any other is refused ([`PtpEvent::GrandmasterRefused`]), so
+    /// that clock never qualifies, is not followed, and does not hold this
+    /// clock back from serving. This clock's own identity always counts as
+    /// listed. A master followed that names an unlisted grandmaster in
+    /// two Announces in a row is left. `None` (the
+    /// default) allows every clock: the best clock leads, as ever. An
+    /// opt-in control against a rogue leader (SMPTE ER 1009 5.2, 5.11);
+    /// change it while running with
+    /// [`OrdinaryClock::set_allowed_grandmasters`].
+    pub allowed_grandmasters: Option<AllowedGrandmasters>,
+    /// The step guard, when set: the largest change, in nanoseconds, in the
+    /// time of the grandmaster followed that is followed while that
+    /// grandmaster's identity stays the same (taken as at least
+    /// [`SLEW_LIMIT_NS`], 1 ms: a smaller difference is slewed, never
+    /// stepped; the sign is ignored). A larger one is held, not
+    /// followed ([`PtpEvent::StepHeld`]), until the host accepts it
+    /// ([`OrdinaryClock::accept_step`]). `None` (the default) follows every
+    /// step, as a real grandmaster's must be. An opt-in control against a
+    /// delay or replay attack (SMPTE ER 1009 5.12); change it while running
+    /// with [`OrdinaryClock::set_max_step`].
+    pub max_step_ns: Option<i64>,
 }
 
 impl ClockConfig {
@@ -1078,6 +1282,8 @@ impl ClockConfig {
             profile: PtpProfile::Aes67Media,
             answers_management: true,
             quality: ClockQuality::free_running(),
+            allowed_grandmasters: None,
+            max_step_ns: None,
         }
     }
 
@@ -1101,6 +1307,8 @@ impl ClockConfig {
             profile: PtpProfile::Aes67Media,
             answers_management: true,
             quality: ClockQuality::free_running(),
+            allowed_grandmasters: None,
+            max_step_ns: None,
         }
     }
 
@@ -1119,7 +1327,19 @@ impl ClockConfig {
             profile: PtpProfile::Aes67Media,
             answers_management: true,
             quality: ClockQuality::free_running(),
+            allowed_grandmasters: None,
+            max_step_ns: None,
         }
+    }
+
+    /// Whether Announces naming `grandmaster` may be heard: always with no
+    /// allow-list ([`ClockConfig::allowed_grandmasters`]), and always for
+    /// this clock's own identity.
+    pub fn allows(&self, grandmaster: ClockIdentity) -> bool {
+        grandmaster == self.identity.clock
+            || self
+                .allowed_grandmasters
+                .is_none_or(|list| list.contains(grandmaster))
     }
 
     /// The flags this clock's Announce carries: never traceable, never a
@@ -1350,6 +1570,42 @@ pub struct ClockStatus {
     /// offset from master ([`crate::follower::Follower::last_offset_ns`]);
     /// `None` when not following.
     pub offset_ns: Option<i64>,
+    /// Grandmasters the allow-list refused ([`PtpEvent::GrandmasterRefused`])
+    /// heard in the last minute, at most [`REFUSED_KEPT`], most lately
+    /// heard first; the rest of the array `None`. All `None` while no
+    /// allow-list is set.
+    pub refused_grandmasters: [Option<RefusedGrandmaster>; REFUSED_KEPT],
+    /// The step held by the step guard ([`PtpEvent::StepHeld`]): how far
+    /// the master's time is now from the time given, new minus old, in
+    /// nanoseconds. `None` when none is held.
+    pub step_held: Option<i64>,
+    /// Delay_Reqs this clock sent to the masters it followed, since it
+    /// started.
+    pub delay_reqs_sent: u64,
+    /// Of those, the ones that got no Delay_Resp within 1 s (SMPTE ER 1009
+    /// 5.6: a master that leaves its followers' requests unanswered).
+    /// Counted 1 s after each was sent. A request sent just before the
+    /// master changed counts as missing unless the old master's answer
+    /// still came, so a change of master can add one.
+    pub delay_resps_missing: u64,
+    /// Syncs from the port of the master followed (whichever it was when
+    /// they came) since the start, before any check of their content or
+    /// rate. Compared over time with [`ClockStatus::master_sync_log_interval`],
+    /// a rate well over the stated one is a sign of forged Syncs (SMPTE
+    /// ER 1009 5.4, 5.5).
+    pub master_syncs: u64,
+    /// Announces from the port of the master followed since the start, as
+    /// [`ClockStatus::master_syncs`], those this clock did not act on
+    /// (worse than it, or naming an unlisted grandmaster) included.
+    pub master_announces: u64,
+    /// logMessageInterval the master followed states in its Syncs (log2
+    /// of seconds: -3 is 8 a second), from its last Sync; `None` when not
+    /// following, or before its first.
+    pub master_sync_log_interval: Option<i8>,
+    /// logMessageInterval the master followed states in its Announces,
+    /// from its last; `None` when not following, or before its first
+    /// after it was followed.
+    pub master_announce_log_interval: Option<i8>,
 }
 
 /// How steady this machine's own clock is: its PTP variance at τ = 1 s
@@ -1488,6 +1744,26 @@ pub struct OrdinaryClock {
     late_unsaid: (u64, i64),
     /// When the last [`PtpEvent::LateSyncStamps`] was sent.
     late_said_at: Option<i64>,
+    /// Grandmasters refused lately, and when each was last said.
+    refused: Vec<(RefusedGrandmaster, i64)>,
+    /// When [`PtpEvent::GrandmasterRefused`] was said in the last minute.
+    refused_said: VecDeque<i64>,
+    /// Worse Announces in a row from the master followed.
+    worse_in_a_row: Option<InARow>,
+    /// Announces in a row from the master followed naming an unlisted
+    /// grandmaster.
+    unlisted_in_a_row: Option<InARow>,
+    /// The step held by the step guard.
+    step_hold: Option<StepHold>,
+    /// Set by [`OrdinaryClock::accept_step`] until the next time given is
+    /// joined to the one before: that join is not guarded.
+    step_accepted: bool,
+    /// The grandmaster of the time last given.
+    given_grandmaster: Option<ClockIdentity>,
+    /// Announces from the master followed not handed to the follower
+    /// (worse, or naming an unlisted grandmaster), for
+    /// [`ClockStatus::master_announces`].
+    master_announces_withheld: u64,
 }
 
 /// Where this clock's Announce numbers start: from its seed time, so that
@@ -1603,6 +1879,14 @@ impl OrdinaryClock {
             late_sync_stamps: 0,
             late_unsaid: (0, 0),
             late_said_at: None,
+            refused: Vec::new(),
+            refused_said: VecDeque::new(),
+            worse_in_a_row: None,
+            unlisted_in_a_row: None,
+            step_hold: None,
+            step_accepted: false,
+            given_grandmaster: None,
+            master_announces_withheld: 0,
         }
     }
 
@@ -1937,9 +2221,62 @@ impl OrdinaryClock {
         let mut out = Vec::new();
         match message {
             Message::Announce(announce) => {
+                let status = self.follower.status();
+                let from_master = status.master == Some(header.source);
+                if !self.allowed(announce.grandmaster) {
+                    if from_master {
+                        self.master_announces_withheld += 1;
+                    }
+                    self.refuse(&header, announce, rx_local_ns);
+                    // The master followed, or the one waiting to take
+                    // over, naming an unlisted grandmaster: left at the
+                    // second such Announce in a row, so that one forged
+                    // Announce changes nothing.
+                    let waiting = self.follower.candidate_port() == Some(header.source);
+                    if (from_master || waiting)
+                        && count_in_a_row(
+                            &mut self.unlisted_in_a_row,
+                            header.source,
+                            header.sequence_id,
+                        ) >= ANNOUNCES_IN_A_ROW
+                    {
+                        self.unlisted_in_a_row = None;
+                        if from_master {
+                            self.leave_master(rx_local_ns);
+                        } else {
+                            self.follower.forget_candidate();
+                        }
+                    }
+                    self.update_role(rx_local_ns);
+                    return out;
+                }
+                if self
+                    .unlisted_in_a_row
+                    .is_some_and(|row| row.port == header.source)
+                {
+                    self.unlisted_in_a_row = None;
+                }
                 // A clock no better than this one is not worth following;
                 // it will hear this clock's announcements and yield.
-                let worse = announce.rank() >= self.own_announce().rank();
+                let own = self.own_announce().rank();
+                let worse = announce.rank() >= own;
+                // The master followed, better than this clock until now,
+                // announcing worse: only the second such Announce in a row
+                // counts, so that one stray or forged one changes nothing
+                // (SMPTE ER 1009 5.11).
+                let was_better = status.announce.is_some_and(|a| a.rank() < own);
+                if from_master && worse && was_better && self.config.master_capable {
+                    let count =
+                        count_in_a_row(&mut self.worse_in_a_row, header.source, header.sequence_id);
+                    if count < ANNOUNCES_IN_A_ROW {
+                        self.master_announces_withheld += 1;
+                        self.update_role(rx_local_ns);
+                        return out;
+                    }
+                    self.worse_in_a_row = None;
+                } else if from_master {
+                    self.worse_in_a_row = None;
+                }
                 // A master barred for sending no Sync is not waited for.
                 let barred = self.follower.barred(header.source, rx_local_ns);
                 if self.config.master_capable && worse {
@@ -1963,6 +2300,8 @@ impl OrdinaryClock {
                 // or not, to take the role back without a step.
                 if !(self.config.master_capable && worse) || self.rejoining {
                     self.follower.handle_message(buf, rx_local_ns);
+                } else if from_master {
+                    self.master_announces_withheld += 1;
                 }
             }
             Message::DelayReq { .. }
@@ -2005,6 +2344,7 @@ impl OrdinaryClock {
             self.lesser_heard = None;
         }
         self.clear_clash(now_ns);
+        self.forget_refused(now_ns);
         self.finish_rejoining(now_ns);
         let following = self.follower.status().state != LockState::NoMaster;
         // A better clock heard lately may have just taken over from a
@@ -2126,14 +2466,43 @@ impl OrdinaryClock {
             self.push(now_ns, PtpEvent::Serving { carried_on });
         }
 
+        self.judge_step_hold(now_ns, status.grandmaster);
         if self.slew.is_some_and(|slew| slew.done(now_ns)) || self.clock().is_none() {
             self.slew = None;
         }
         let now_giving = self.clock();
+        let mut held = false;
         if let (false, Some(model), Some(given)) = (self.giving, now_giving, self.given) {
             let by_ns = model.ptp_ns(now_ns).saturating_sub(given.ptp_ns(now_ns));
             let following = self.role == Role::Follower;
-            if self.step_on_lock || by_ns.unsigned_abs() > SLEW_LIMIT_NS as u64 {
+            // The step guard: the same grandmaster's time moved beyond
+            // the limit is held, not followed. Not after a sleep (the
+            // local clock stopped, not the master's), nor once accepted.
+            let guarded = self.config.max_step_ns.filter(|_| {
+                following
+                    && !self.step_on_lock
+                    && !self.step_accepted
+                    && status.grandmaster.is_some()
+                    && status.grandmaster == self.given_grandmaster
+            });
+            self.step_accepted = false;
+            if let (Some(limit), Some(grandmaster)) = (guarded, status.grandmaster) {
+                if by_ns.unsigned_abs() > step_limit(limit) {
+                    held = true;
+                    self.step_hold = Some(StepHold {
+                        grandmaster,
+                        by_ns,
+                        model: ClockModel {
+                            local_ref: now_ns,
+                            ptp_ref: given.ptp_ns(now_ns),
+                            drift: model.drift,
+                        },
+                    });
+                    self.push(now_ns, PtpEvent::StepHeld { grandmaster, by_ns });
+                }
+            }
+            if held {
+            } else if self.step_on_lock || by_ns.unsigned_abs() > SLEW_LIMIT_NS as u64 {
                 self.generation += 1;
                 self.push(now_ns, PtpEvent::TimeStepped { by_ns });
             } else if following && by_ns != 0 {
@@ -2147,7 +2516,8 @@ impl OrdinaryClock {
                 self.push(now_ns, PtpEvent::Slewing { by_ns, duration_ns });
             }
         }
-        if let (false, Some(_), Role::Follower) = (self.giving, now_giving, self.role) {
+        if let (false, false, Some(_), Role::Follower) = (held, self.giving, now_giving, self.role)
+        {
             if let Some(grandmaster) = status.grandmaster {
                 self.push(now_ns, PtpEvent::Locked { grandmaster });
             }
@@ -2156,8 +2526,171 @@ impl OrdinaryClock {
         if now_giving.is_some() {
             self.given = now_giving;
             self.step_on_lock = false;
+            self.given_grandmaster = match self.role {
+                Role::Master => Some(self.config.identity.clock),
+                _ => status.grandmaster,
+            };
         }
         self.giving = now_giving.is_some();
+    }
+
+    /// While a step is held: lets it go when it no longer stands (this
+    /// clock no longer follows, the grandmaster changed, the guard was
+    /// turned off, or the master's time came back within the limit), so
+    /// that the time followed is joined to the time held as usual: a slew
+    /// or a step, said as ever. Otherwise notes how far the master's time
+    /// is now from the time held.
+    fn judge_step_hold(&mut self, now_ns: i64, grandmaster: Option<ClockIdentity>) {
+        let Some(hold) = self.step_hold.as_mut() else {
+            return;
+        };
+        let off_ns = self
+            .follower
+            .clock()
+            .filter(|_| self.follower.locked())
+            .map(|model| {
+                model
+                    .ptp_ns(now_ns)
+                    .saturating_sub(hold.model.ptp_ns(now_ns))
+            });
+        if let Some(off_ns) = off_ns {
+            hold.by_ns = off_ns;
+        }
+        let release = self.role != Role::Follower
+            || grandmaster != Some(hold.grandmaster)
+            || self.config.max_step_ns.is_none_or(|limit| {
+                off_ns.is_some_and(|off| off.unsigned_abs() <= step_limit(limit))
+            });
+        if release {
+            self.step_hold = None;
+            self.giving = false;
+        }
+    }
+
+    /// Whether Announces naming `grandmaster` may be heard
+    /// ([`ClockConfig::allows`]).
+    fn allowed(&self, grandmaster: ClockIdentity) -> bool {
+        self.config.allows(grandmaster)
+    }
+
+    /// Notes an Announce the allow-list refused, and says so when due.
+    fn refuse(&mut self, header: &Header, announce: Announce, now_ns: i64) {
+        self.forget_refused(now_ns);
+        let grandmaster = announce.grandmaster;
+        let shown = RefusedGrandmaster {
+            grandmaster,
+            announce,
+            sender: header.source,
+            last_heard_ns: now_ns,
+        };
+        let said_at = match self
+            .refused
+            .iter()
+            .position(|(r, _)| r.grandmaster == grandmaster)
+        {
+            Some(index) => {
+                let (_, said_at) = self.refused.remove(index);
+                said_at
+            }
+            None => {
+                if self.refused.len() >= REFUSED_KEPT {
+                    // The one heard longest ago goes.
+                    let oldest =
+                        (0..self.refused.len()).min_by_key(|&i| self.refused[i].0.last_heard_ns);
+                    if let Some(oldest) = oldest {
+                        self.refused.remove(oldest);
+                    }
+                }
+                i64::MIN
+            }
+        };
+        let due = now_ns.saturating_sub(said_at) >= REFUSED_NS
+            && self.refused_said.len() < REFUSED_SAID_PER_MINUTE;
+        let said_at = if due {
+            self.refused_said.push_back(now_ns);
+            self.push(now_ns, PtpEvent::GrandmasterRefused { grandmaster });
+            now_ns
+        } else {
+            said_at
+        };
+        self.refused.push((shown, said_at));
+    }
+
+    /// Forgets refused grandmasters not heard for a minute, and the times
+    /// [`PtpEvent::GrandmasterRefused`] was said over a minute ago.
+    fn forget_refused(&mut self, now_ns: i64) {
+        self.refused
+            .retain(|(r, _)| now_ns.saturating_sub(r.last_heard_ns) < REFUSED_NS);
+        while self
+            .refused_said
+            .front()
+            .is_some_and(|&at| now_ns.saturating_sub(at) >= REFUSED_NS)
+        {
+            self.refused_said.pop_front();
+        }
+    }
+
+    /// Leaves the master followed (no longer allowed), carrying its time
+    /// on should this clock take the role.
+    fn leave_master(&mut self, now_ns: i64) {
+        self.note_followed(now_ns);
+        self.follower.leave_master(now_ns);
+        self.worse_in_a_row = None;
+    }
+
+    /// Sets the allow-list ([`ClockConfig::allowed_grandmasters`]) from now
+    /// on, without starting over. Clocks heard that it refuses are
+    /// forgotten at once (they no longer hold this clock back from
+    /// serving); a master followed that it refuses is left at once, for
+    /// the best other listed master already qualified, if one is (followed
+    /// at once, measured afresh), or else this clock serves, carrying the
+    /// followed time on if it was locked, once it may (as when a master is
+    /// lost). `None` turns it off: every clock is heard again, and must
+    /// qualify again before it is followed.
+    pub fn set_allowed_grandmasters(&mut self, list: Option<AllowedGrandmasters>, now_ns: i64) {
+        self.config.allowed_grandmasters = list;
+        self.unlisted_in_a_row = None;
+        let config = self.config;
+        self.refused.retain(|(r, _)| !config.allows(r.grandmaster));
+        let allowed = move |id: ClockIdentity| config.allows(id);
+        self.follower.forget_unlisted(allowed);
+        self.guard.forget_unlisted(allowed);
+        if self
+            .lesser_heard
+            .is_some_and(|(heard, _)| !allowed(heard.grandmaster))
+        {
+            self.lesser_heard = None;
+        }
+        if self
+            .follower
+            .status()
+            .grandmaster
+            .is_some_and(|grandmaster| !allowed(grandmaster))
+        {
+            self.leave_master(now_ns);
+        }
+        self.update_role(now_ns);
+    }
+
+    /// Sets the step guard ([`ClockConfig::max_step_ns`]) from now on.
+    /// `None` turns it off; a step held is then followed at once, as is
+    /// one within a new, larger limit.
+    pub fn set_max_step(&mut self, max_step_ns: Option<i64>, now_ns: i64) {
+        self.config.max_step_ns = max_step_ns;
+        self.update_role(now_ns);
+    }
+
+    /// Accepts the step held ([`PtpEvent::StepHeld`]): the master's time
+    /// is followed from now on, joined to the time held as any step is
+    /// ([`PtpEvent::TimeStepped`], the generation up by one), at once if
+    /// this clock is locked, else when it next is. Does nothing when no
+    /// step is held.
+    pub fn accept_step(&mut self, now_ns: i64) {
+        if self.step_hold.take().is_some() {
+            self.giving = false;
+            self.step_accepted = true;
+            self.update_role(now_ns);
+        }
     }
 
     /// The events since `*cursor`, oldest first, and moves `*cursor` past
@@ -2215,6 +2748,9 @@ impl OrdinaryClock {
         self.own_time = moved_on(self.own_time, slept_ns);
         self.followed_time = self.followed_time.map(|time| moved_on(time, slept_ns));
         self.slew = None;
+        // A step held is let go: the time held stopped with the local
+        // clock, and the next time given is a step whatever its size.
+        self.step_hold = None;
         if self.role == Role::Master {
             self.role = Role::Listening;
         }
@@ -2230,7 +2766,13 @@ impl OrdinaryClock {
     /// Notes the time being given while locked, so that taking over
     /// continues it; if a slew is under way it stops where it is.
     fn note_followed(&mut self, now_ns: i64) {
-        if self.follower.locked() {
+        if let Some(hold) = self.step_hold {
+            self.followed_time = Some(ClockModel {
+                local_ref: now_ns,
+                ptp_ref: hold.model.ptp_ns(now_ns),
+                drift: hold.model.drift,
+            });
+        } else if self.follower.locked() {
             self.followed_time = self.follower.clock().map(|followed| {
                 let given = self.slew.map_or(followed, |slew| slew.apply(followed));
                 ClockModel {
@@ -2284,11 +2826,13 @@ impl OrdinaryClock {
     ///   hears better than this one, it yields to that clock once it
     ///   qualifies, as to any better clock. A better clock that was following
     ///   this one hears its now worse Announce and takes the role over
-    ///   carrying the time on, at once if it is locked, else once it is
-    ///   (following on meanwhile); this clock yields once that clock's
-    ///   Announces qualify. No step anywhere; both serve the same time for
-    ///   that moment (simulated: taken over within 5 ms when locked, 830 ms
-    ///   when not yet locked; both serving for 1.0 s).
+    ///   carrying the time on, at the second worse Announce in a row (one
+    ///   stray or forged worse Announce changes nothing, SMPTE ER 1009
+    ///   5.11) if it is locked, else once it is (following on meanwhile);
+    ///   this clock yields once that clock's Announces qualify. No step
+    ///   anywhere; both serve the same time for that moment (simulated:
+    ///   taken over 1.0 s after the change when locked, at one Announce a
+    ///   second; both serving for 1.0 s).
     /// - **Following a master this now outranks**: it takes the role over
     ///   carrying the followed time on ([`PtpEvent::Serving`] with
     ///   `carried_on`), as a clock back from a sleep does, at the next poll
@@ -2479,6 +3023,7 @@ impl OrdinaryClock {
     pub fn clock(&self) -> Option<ClockModel> {
         match self.role {
             Role::Master => Some(self.own_time),
+            Role::Follower if self.step_hold.is_some() => self.step_hold.map(|hold| hold.model),
             Role::Follower if self.follower.locked() => {
                 let followed = self.follower.clock()?;
                 Some(self.slew.map_or(followed, |slew| slew.apply(followed)))
@@ -2489,6 +3034,11 @@ impl OrdinaryClock {
 
     /// A snapshot of the clock, for display and for hosts.
     pub fn status(&self) -> ClockStatus {
+        let counts = self.follower.counts();
+        let logs = match self.role {
+            Role::Follower => self.follower.master_log_intervals(),
+            _ => (None, None),
+        };
         ClockStatus {
             role: self.role,
             identity: self.config.identity.clock,
@@ -2529,6 +3079,23 @@ impl OrdinaryClock {
             },
             off_link_discarded: 0,
             arrivals_unchecked: 0,
+            refused_grandmasters: {
+                let mut shown = [None; REFUSED_KEPT];
+                let mut refused: Vec<RefusedGrandmaster> =
+                    self.refused.iter().map(|(r, _)| *r).collect();
+                refused.sort_by_key(|r| std::cmp::Reverse(r.last_heard_ns));
+                for (slot, r) in shown.iter_mut().zip(refused) {
+                    *slot = Some(r);
+                }
+                shown
+            },
+            step_held: self.step_hold.map(|hold| hold.by_ns),
+            delay_reqs_sent: counts.delay_reqs_sent,
+            delay_resps_missing: counts.delay_resps_missing,
+            master_syncs: counts.master_syncs,
+            master_announces: counts.master_announces + self.master_announces_withheld,
+            master_sync_log_interval: logs.0,
+            master_announce_log_interval: logs.1,
             not_serving: if self.clash {
                 Some(NotServing::IdentityClash)
             } else if !self.config.master_capable {
@@ -2847,6 +3414,8 @@ mod tests {
         /// Clocks whose Syncs and Follow_Ups reach no one; their other
         /// messages go as usual.
         no_sync: Vec<usize>,
+        /// Clocks whose Delay_Resps reach no one.
+        no_delay_resp: Vec<usize>,
         /// Every message delivered, as sent.
         sent: Vec<Vec<u8>>,
         /// Clock `.0` stamps each arrival up to `.1` ns late (uniform,
@@ -2871,6 +3440,7 @@ mod tests {
                 together: false,
                 blocked: Vec::new(),
                 no_sync: Vec::new(),
+                no_delay_resp: Vec::new(),
                 sent: Vec::new(),
                 rx_noise: Vec::new(),
                 seed: 0x9e37_79b9_7f4a_7c15,
@@ -2918,6 +3488,12 @@ mod tests {
                     && ptp::parse(&transmit.bytes).is_ok_and(|(header, _)| {
                         matches!(header.message_type, ptp::SYNC | ptp::FOLLOW_UP)
                     })
+                {
+                    continue;
+                }
+                if self.no_delay_resp.contains(&from)
+                    && ptp::parse(&transmit.bytes)
+                        .is_ok_and(|(header, _)| header.message_type == ptp::DELAY_RESP)
                 {
                     continue;
                 }
@@ -6032,9 +6608,11 @@ mod tests {
         // yields once that clock's Announces qualify.
         let (jumps, took_over_ms, both_ms) = run_handing_over(&mut network, 1, 30.0);
         let took_over_ms = took_over_ms.expect("it took over");
-        // Measured: taken over within the first 5 ms step, two masters
-        // for 1.0 s (until the old leader's qualification of the new one).
-        assert!(took_over_ms <= 100, "taken over after {took_over_ms} ms");
+        // Measured: taken over at the second worse Announce, 1 s after
+        // the change (one stray worse Announce changes nothing, SMPTE ER
+        // 1009 5.11), two masters for 1.0 s (until the old leader's
+        // qualification of the new one).
+        assert!(took_over_ms <= 1_100, "taken over after {took_over_ms} ms");
         assert!(both_ms <= 1_500, "two masters for {both_ms} ms");
         assert_eq!(
             (network.role(0), network.role(1)),
@@ -6774,6 +7352,467 @@ mod tests {
                 let minor = followed.then_some(octet >> 4);
                 assert_eq!(status.master_minor_version, minor, "{octet:#04x}");
             }
+        }
+    }
+    /// The PTP controls from the SMPTE ER 1009 review: two worse Announces
+    /// in a row before a takeover (S3, ER 1009 5.11), the grandmaster
+    /// allow-list (F61, 5.2), the step guard (F66, 5.12) and the counters
+    /// (F65, 5.4 to 5.7).
+    mod er1009 {
+        use super::*;
+
+        const S: i64 = 1_000_000_000;
+        const MS: i64 = 1_000_000;
+
+        /// A leader pinned at priority1 2 and a computer by quality
+        /// following it, locked.
+        fn leader_and_follower() -> Network {
+            let mut network = Network::new(vec![
+                clock(1, true, 2, 1_000),
+                clock(2, true, COMPUTER_PRIORITY1, 5_000),
+            ]);
+            network.run(20.0);
+            assert_eq!(
+                (network.role(0), network.role(1)),
+                (Role::Master, Role::Follower)
+            );
+            assert!(network.clocks[1].status().locked());
+            network
+        }
+
+        /// An Announce under `source`'s port identity naming `grandmaster`
+        /// at `priority1`.
+        fn announce_naming(
+            source: PortIdentity,
+            grandmaster: ClockIdentity,
+            priority1: u8,
+            sequence: u16,
+        ) -> Vec<u8> {
+            let (header, message) = ptp::parse(&announce_as(source, sequence)).unwrap();
+            let Message::Announce(mut announce) = message else {
+                unreachable!()
+            };
+            announce.grandmaster = grandmaster;
+            announce.priority1 = priority1;
+            ptp::write(&header, &Message::Announce(announce)).unwrap()
+        }
+
+        /// An Announce under the leader's port identity, worse than the
+        /// follower (priority1 255).
+        fn worse_from_leader(sequence: u16) -> Vec<u8> {
+            announce_naming(identity(1), identity(1).clock, 255, sequence)
+        }
+
+        fn deliver_to(network: &mut Network, to: usize, bytes: &[u8]) {
+            let now = network.now;
+            network.clocks[to].handle_message(bytes, now);
+        }
+
+        fn served(network: &Network, index: usize) -> bool {
+            all_events(&network.clocks[index])
+                .iter()
+                .any(|e| matches!(e, PtpEvent::Serving { .. }))
+        }
+
+        fn allow(ids: &[ClockIdentity]) -> Option<AllowedGrandmasters> {
+            Some(AllowedGrandmasters::new(ids).unwrap())
+        }
+
+        fn refused_said(clock: &OrdinaryClock, grandmaster: ClockIdentity) -> usize {
+            all_events(clock)
+                .iter()
+                .filter(|e| **e == PtpEvent::GrandmasterRefused { grandmaster })
+                .count()
+        }
+
+        #[test]
+        fn one_stray_worse_announce_from_the_master_changes_nothing() {
+            let mut network = leader_and_follower();
+            deliver_to(&mut network, 1, &worse_from_leader(0x7000));
+            network.run(5.0);
+            assert_eq!(network.role(1), Role::Follower);
+            assert!(!served(&network, 1));
+            // A copy (the same sequenceId) is not a second one.
+            deliver_to(&mut network, 1, &worse_from_leader(0x7100));
+            deliver_to(&mut network, 1, &worse_from_leader(0x7100));
+            network.run(5.0);
+            assert!(!served(&network, 1));
+            // A better Announce from the master between two worse ones
+            // starts the count again.
+            deliver_to(&mut network, 1, &worse_from_leader(0x7200));
+            network.run(1.1);
+            deliver_to(&mut network, 1, &worse_from_leader(0x7201));
+            network.run(5.0);
+            assert!(!served(&network, 1));
+            assert_eq!(network.role(1), Role::Follower);
+            assert!(network.clocks[1].status().locked());
+        }
+
+        #[test]
+        fn two_worse_announces_in_a_row_from_the_master_hand_over_carrying_the_time() {
+            let mut network = leader_and_follower();
+            deliver_to(&mut network, 1, &worse_from_leader(0x7000));
+            assert_eq!(network.role(1), Role::Follower);
+            deliver_to(&mut network, 1, &worse_from_leader(0x7001));
+            assert_eq!(network.role(1), Role::Master);
+            assert!(
+                all_events(&network.clocks[1]).contains(&PtpEvent::Serving { carried_on: true })
+            );
+        }
+
+        #[test]
+        fn an_unlisted_better_clock_is_not_followed_and_is_said_at_most_once_a_minute() {
+            let mut network = Network::new(vec![clock(1, true, 200, 1_000)]);
+            network.clocks[0].set_allowed_grandmasters(allow(&[]), 0);
+            network.run(7.0);
+            // Its own identity counts as listed: it serves.
+            assert_eq!(network.role(0), Role::Master);
+            let stranger = foreign_identity(9);
+            let mut sequence = 0;
+            let mut announce_for = |network: &mut Network, seconds: u16| {
+                for _ in 0..seconds {
+                    sequence += 1;
+                    let now = network.now;
+                    network.clocks[0].handle_message(&foreign_announce(9, 100, sequence), now);
+                    network.run(1.0);
+                }
+            };
+            announce_for(&mut network, 30);
+            assert_eq!(network.role(0), Role::Master);
+            assert_eq!(refused_said(&network.clocks[0], stranger), 1);
+            let status = network.clocks[0].status();
+            let shown: Vec<RefusedGrandmaster> = status
+                .refused_grandmasters
+                .iter()
+                .flatten()
+                .copied()
+                .collect();
+            assert_eq!(shown.len(), 1);
+            assert_eq!(shown[0].grandmaster, stranger);
+            assert_eq!(shown[0].announce.priority1, 100);
+            // Still announcing a minute on: said again.
+            announce_for(&mut network, 32);
+            assert_eq!(refused_said(&network.clocks[0], stranger), 2);
+            // Forgotten a minute after it was last heard.
+            network.run(61.0);
+            let status = network.clocks[0].status();
+            assert!(status.refused_grandmasters.iter().all(Option::is_none));
+            // The list off again: it qualifies and is followed as ever.
+            let now = network.now;
+            network.clocks[0].set_allowed_grandmasters(None, now);
+            announce_for(&mut network, 2);
+            assert_eq!(network.role(0), Role::Follower);
+        }
+
+        #[test]
+        fn a_listed_better_clock_is_followed() {
+            let mut network = Network::new(vec![clock(1, true, 200, 1_000)]);
+            network.clocks[0].set_allowed_grandmasters(allow(&[foreign_identity(9)]), 0);
+            network.run(7.0);
+            assert_eq!(network.role(0), Role::Master);
+            for sequence in 1..=2 {
+                let now = network.now;
+                network.clocks[0].handle_message(&foreign_announce(9, 100, sequence), now);
+                network.run(1.0);
+            }
+            assert_eq!(network.role(0), Role::Follower);
+            assert_eq!(
+                network.clocks[0].status().follower.grandmaster,
+                Some(foreign_identity(9))
+            );
+        }
+
+        #[test]
+        fn a_flood_of_unlisted_identities_is_held_in_a_few_words() {
+            let mut network = Network::new(vec![clock(1, true, 200, 1_000)]);
+            network.clocks[0].set_allowed_grandmasters(allow(&[]), 0);
+            network.run(7.0);
+            for last in 0..=255u8 {
+                let now = network.now;
+                network.clocks[0].handle_message(&foreign_announce(last, 100, 1), now);
+            }
+            let status = network.clocks[0].status();
+            assert_eq!(
+                status.refused_grandmasters.iter().flatten().count(),
+                REFUSED_KEPT
+            );
+            let said = all_events(&network.clocks[0])
+                .iter()
+                .filter(|e| matches!(e, PtpEvent::GrandmasterRefused { .. }))
+                .count();
+            assert!(said <= REFUSED_SAID_PER_MINUTE, "{said}");
+            assert_eq!(network.role(0), Role::Master);
+        }
+
+        #[test]
+        fn an_unlisted_better_clock_does_not_hold_back_a_clock_from_serving() {
+            // Followed, lost, then held back by the guard for 48 s.
+            let mut alone = Alone::new(
+                last_resort_clock(),
+                vec![(10 * S, 9, 100, 0), (11 * S, 9, 100, 0)],
+            );
+            // Lost 6 s to 7 s after the last Announce (the time-out's
+            // random part, IEEE 1588-2019 9.2.6.12).
+            alone.run_until(11 * S + 7_005_000_000 + TICK_NS);
+            assert_eq!(
+                alone.clock.status().not_serving,
+                Some(NotServing::HeardBetterClock)
+            );
+            let now = alone.now;
+            alone.clock.set_allowed_grandmasters(allow(&[]), now);
+            alone.run_until(now + 2 * TICK_NS);
+            let status = alone.clock.status();
+            assert!(status.serving());
+            assert_eq!(status.not_serving, None);
+            // From the start: never held, never followed.
+            let mut fresh = last_resort_clock();
+            fresh.set_allowed_grandmasters(allow(&[]), 0);
+            fresh.poll(0);
+            fresh.handle_message(&foreign_announce(9, 100, 1), S);
+            assert_eq!(fresh.status().role, Role::Listening);
+            fresh.poll(LISTEN_NS);
+            assert!(fresh.status().serving());
+        }
+
+        #[test]
+        fn a_followed_master_no_longer_listed_is_left_carrying_its_time() {
+            let mut network = leader_and_follower();
+            let generation = network.clocks[1].status().generation;
+            let now = network.now;
+            network.clocks[1].set_allowed_grandmasters(allow(&[]), now);
+            assert_eq!(network.role(1), Role::Master);
+            let jump = run_watching(&mut network, 1, 10.0);
+            assert!(jump.abs() < 1_000, "{jump}");
+            assert_eq!(network.role(1), Role::Master);
+            assert!(
+                all_events(&network.clocks[1]).contains(&PtpEvent::Serving { carried_on: true })
+            );
+            assert_eq!(network.clocks[1].status().generation, generation);
+            assert_eq!(refused_said(&network.clocks[1], identity(1).clock), 1);
+        }
+
+        #[test]
+        fn a_master_naming_an_unlisted_grandmaster_twice_in_a_row_is_left() {
+            let mut network = leader_and_follower();
+            let now = network.now;
+            network.clocks[1].set_allowed_grandmasters(allow(&[identity(1).clock]), now);
+            assert_eq!(network.role(1), Role::Follower);
+            let stranger = foreign_identity(9);
+            // One, then the master's own: nothing changes.
+            deliver_to(
+                &mut network,
+                1,
+                &announce_naming(identity(1), stranger, 2, 0x7000),
+            );
+            network.run(3.0);
+            assert_eq!(network.role(1), Role::Follower);
+            assert!(network.clocks[1].status().locked());
+            // Two in a row: left.
+            for sequence in [0x7100, 0x7101] {
+                deliver_to(
+                    &mut network,
+                    1,
+                    &announce_naming(identity(1), stranger, 2, sequence),
+                );
+            }
+            let status = network.clocks[1].status();
+            assert_eq!(status.follower.master, None);
+            assert_ne!(status.role, Role::Master);
+            // Held back from serving: the listed grandmaster that port
+            // announced may still be there.
+            assert_eq!(status.not_serving, Some(NotServing::HeardBetterClock));
+            assert_eq!(refused_said(&network.clocks[1], stranger), 1);
+            // It is: its next Announces, naming the listed grandmaster,
+            // qualify it again.
+            network.run(3.0);
+            let status = network.clocks[1].status();
+            assert_eq!(status.follower.grandmaster, Some(identity(1).clock));
+        }
+
+        /// Moves the time clock 0 serves on by `by_ns`.
+        fn step_leader(network: &mut Network, by_ns: i64) {
+            network.clocks[0].own_time = moved_on(network.clocks[0].own_time, by_ns);
+        }
+
+        fn held(clock: &OrdinaryClock) -> Vec<(ClockIdentity, i64)> {
+            all_events(clock)
+                .into_iter()
+                .filter_map(|e| match e {
+                    PtpEvent::StepHeld { grandmaster, by_ns } => Some((grandmaster, by_ns)),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn steps(clock: &OrdinaryClock) -> Vec<i64> {
+            all_events(clock)
+                .into_iter()
+                .filter_map(|e| match e {
+                    PtpEvent::TimeStepped { by_ns } => Some(by_ns),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        #[test]
+        fn with_a_max_step_a_step_of_the_same_grandmaster_is_held_until_accepted() {
+            let mut network = leader_and_follower();
+            let now = network.now;
+            network.clocks[1].set_max_step(Some(10 * MS), now);
+            let generation = network.clocks[1].status().generation;
+            step_leader(&mut network, S);
+            network.run(10.0);
+            let said = held(&network.clocks[1]);
+            assert_eq!(said.len(), 1, "{said:?}");
+            assert_eq!(said[0].0, identity(1).clock);
+            assert!((said[0].1 - S).abs() < MS, "{said:?}");
+            assert!(steps(&network.clocks[1]).is_empty());
+            let status = network.clocks[1].status();
+            assert_eq!(status.generation, generation);
+            assert!(status.step_held.is_some_and(|by| (by - S).abs() < MS));
+            assert_eq!(status.role, Role::Follower);
+            // The old time is held: a second behind the leader's.
+            let behind = network.time(0) - network.time(1);
+            assert!((behind - S).abs() < MS, "{behind}");
+            network.run(5.0);
+            assert_eq!(held(&network.clocks[1]).len(), 1);
+            // Accepted: followed, as a step.
+            let now = network.now;
+            network.clocks[1].accept_step(now);
+            network.run(0.05);
+            let stepped = steps(&network.clocks[1]);
+            assert_eq!(stepped.len(), 1, "{stepped:?}");
+            assert!((stepped[0] - S).abs() < MS, "{stepped:?}");
+            let status = network.clocks[1].status();
+            assert_eq!(status.step_held, None);
+            assert_eq!(status.generation, generation + 1);
+            assert!((network.time(0) - network.time(1)).abs() < 10_000);
+        }
+
+        #[test]
+        fn without_a_max_step_or_within_it_a_step_is_followed_as_before() {
+            for limit in [None, Some(2 * S)] {
+                let mut network = leader_and_follower();
+                let now = network.now;
+                network.clocks[1].set_max_step(limit, now);
+                step_leader(&mut network, S);
+                network.run(10.0);
+                assert!(held(&network.clocks[1]).is_empty(), "{limit:?}");
+                assert_eq!(steps(&network.clocks[1]).len(), 1, "{limit:?}");
+                assert_eq!(network.clocks[1].status().step_held, None);
+            }
+        }
+
+        #[test]
+        fn a_held_step_that_goes_back_is_released_without_a_step() {
+            let mut network = leader_and_follower();
+            let now = network.now;
+            network.clocks[1].set_max_step(Some(10 * MS), now);
+            step_leader(&mut network, S);
+            network.run(10.0);
+            assert!(network.clocks[1].status().step_held.is_some());
+            step_leader(&mut network, -S);
+            network.run(10.0);
+            assert_eq!(network.clocks[1].status().step_held, None);
+            assert!(steps(&network.clocks[1]).is_empty());
+            assert!((network.time(0) - network.time(1)).abs() < 10_000);
+        }
+
+        #[test]
+        fn a_sleep_lets_a_held_step_go_and_the_time_after_it_is_a_step() {
+            let mut network = leader_and_follower();
+            let now = network.now;
+            network.clocks[1].set_max_step(Some(10 * MS), now);
+            step_leader(&mut network, S);
+            network.run(10.0);
+            assert!(network.clocks[1].status().step_held.is_some());
+            let now = network.now;
+            network.clocks[1].resumed(now, 0);
+            assert_eq!(network.clocks[1].status().step_held, None);
+            network.run(5.0);
+            assert_eq!(network.clocks[1].status().step_held, None);
+            assert_eq!(steps(&network.clocks[1]).len(), 1);
+            assert!((network.time(0) - network.time(1)).abs() < 10_000);
+        }
+
+        #[test]
+        fn announces_of_the_master_not_acted_on_are_counted_too() {
+            let mut network = leader_and_follower();
+            let before = network.clocks[1].status().master_announces;
+            deliver_to(&mut network, 1, &worse_from_leader(0x7000));
+            assert_eq!(network.clocks[1].status().master_announces, before + 1);
+        }
+
+        #[test]
+        fn turning_the_max_step_off_follows_a_held_step() {
+            let mut network = leader_and_follower();
+            let now = network.now;
+            network.clocks[1].set_max_step(Some(10 * MS), now);
+            step_leader(&mut network, S);
+            network.run(10.0);
+            assert!(network.clocks[1].status().step_held.is_some());
+            let now = network.now;
+            network.clocks[1].set_max_step(None, now);
+            network.run(0.05);
+            assert_eq!(steps(&network.clocks[1]).len(), 1);
+            assert_eq!(network.clocks[1].status().step_held, None);
+        }
+
+        #[test]
+        fn a_new_grandmaster_is_followed_whatever_the_max_step() {
+            let mut network = Network::new(vec![
+                clock(1, true, 2, 1_000),
+                clock(2, true, COMPUTER_PRIORITY1, 5_000),
+                clock(3, true, 1, 9_000),
+            ]);
+            network.running[2] = false;
+            network.run(20.0);
+            assert!(network.clocks[1].status().locked());
+            let now = network.now;
+            network.clocks[1].set_max_step(Some(10 * MS), now);
+            network.running[2] = true;
+            network.run(30.0);
+            let status = network.clocks[1].status();
+            assert_eq!(status.follower.grandmaster, Some(identity(3).clock));
+            assert!(status.locked());
+            assert!(held(&network.clocks[1]).is_empty());
+            assert_eq!(steps(&network.clocks[1]).len(), 1);
+        }
+
+        #[test]
+        fn the_counters_say_what_the_master_sends_and_what_it_leaves_unanswered() {
+            let mut network = leader_and_follower();
+            let before = network.clocks[1].status();
+            assert!(before.delay_reqs_sent >= 10, "{}", before.delay_reqs_sent);
+            assert_eq!(before.delay_resps_missing, 0);
+            assert_eq!(before.master_sync_log_interval, Some(SYNC_LOG_INTERVAL));
+            assert_eq!(
+                before.master_announce_log_interval,
+                Some(network.clocks[0].announce_log_interval())
+            );
+            network.run(10.0);
+            let after = network.clocks[1].status();
+            // 8 Syncs a second and one Announce, as stated.
+            let syncs = after.master_syncs - before.master_syncs;
+            let announces = after.master_announces - before.master_announces;
+            assert!((79..=81).contains(&syncs), "{syncs}");
+            assert!((9..=11).contains(&announces), "{announces}");
+            assert_eq!(after.delay_resps_missing, 0);
+            // The master stops answering.
+            network.no_delay_resp.push(0);
+            network.run(10.0);
+            let unanswered = network.clocks[1].status();
+            let sent = unanswered.delay_reqs_sent - after.delay_reqs_sent;
+            let missing = unanswered.delay_resps_missing - after.delay_resps_missing;
+            assert!(sent >= 5, "{sent}");
+            assert!(
+                missing + 1 >= sent && missing <= sent,
+                "{missing} of {sent}"
+            );
+            // A clock serving states no master's intervals.
+            let leader = network.clocks[0].status();
+            assert_eq!(leader.master_sync_log_interval, None);
+            assert_eq!(leader.master_announce_log_interval, None);
         }
     }
 }
