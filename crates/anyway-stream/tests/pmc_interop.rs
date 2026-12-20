@@ -17,6 +17,13 @@
 //! unshare -rn sh -c 'ip link set lo up; ANYWAY_STREAM_PMC_TESTS=1 \
 //!   cargo test -p anyway-stream --features test-hooks --test pmc_interop -- --ignored --nocapture'
 //! ```
+//!
+//! Answers go by unicast to the address the request came from, and `pmc`
+//! sends from the first address of global scope. In a namespace whose
+//! only interface is lo that is 0.0.0.0 (the answer reaches this host on
+//! lo); where another interface has one (CI's container), give lo one of
+//! its own first (`ip addr add 192.0.2.1/32 dev lo`), or the answer goes
+//! to that interface's address and `pmc`, bound to lo, does not see it.
 
 #[path = "../src/env_alias.rs"]
 mod env_alias;
