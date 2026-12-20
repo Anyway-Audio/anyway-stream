@@ -1703,8 +1703,9 @@ impl OrdinaryClock {
         self.port_addresses = (Some(address), hardware);
     }
 
-    /// Requests and answers to PTP management messages not answered for
-    /// their rate ([`crate::ptp_management::ManagementLimit`]).
+    /// PTP management requests left unanswered for their rate: more than
+    /// 16 a second from one source (bursts of 32), or 64 a second in all
+    /// (bursts of 128).
     pub fn management_refused(&self) -> u64 {
         self.management.refused
     }

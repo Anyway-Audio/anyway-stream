@@ -161,11 +161,13 @@ pub enum PtpProfile {
     /// 9.2.6.12); a master is followed only once qualified (two Announces
     /// within four of its intervals, 9.3.2.5). As under ST 2059-2, a
     /// master first followed is timed by the profile's default interval
-    /// (2 s) until a shorter one has been stated for a whole time-out
-    /// ([`HeldInterval`]). A clock serving under it takes priority1 128
-    /// unless given one ([`crate::ptp_service::PtpService::start_with`]).
-    /// May serve. The best clock leads as in [`PtpProfile::Aes67Media`]
-    /// ([`ServeGuard`]): a departure from 9.3.3 that both share.
+    /// (2 s) until a shorter one has been stated for a whole time-out. A
+    /// clock serving by quality under it takes priority1 128
+    /// ([`crate::ptp_service::PtpConfig::profile`]). May serve. The best
+    /// clock leads as in [`PtpProfile::Aes67Media`]: a better clock
+    /// follows the master serving before it takes over, and a clock that
+    /// could serve waits while a better one heard lately may still be
+    /// there, departures from 9.3.3 that both share.
     Aes67Defaults,
     /// SMPTE ST 2059-2:2021, as a follower only (slaveOnly; 6.5.2): domain
     /// 127 by default and 0 to 127 accepted; a master is dropped three of
@@ -6263,7 +6265,7 @@ pub(crate) mod tests {
         #[test]
         fn the_aes67_follower_keeps_four_intervals_and_its_6_s_floor_with_a_random_part() {
             // log -3 to 0 are held to 1 s, so 6 s; at log 1, four of 2 s
-            // (deliberate departures, declared); since 0.1.0-beta.6, and a
+            // (deliberate departures, declared); after 0.1.0-beta.5, and a
             // random part of up to one interval (9.2.6.12 as amended).
             for log in -3..=1i8 {
                 let (fixed, interval) = if log == 1 { (8 * S, 2 * S) } else { (6 * S, S) };
@@ -6295,7 +6297,7 @@ pub(crate) mod tests {
             assert_eq!(follower.status().state, LockState::NoMaster, "a copy");
             follower.handle_message(&announce_in(127, 1, -3, 2), S / 4);
             assert_eq!(follower.status().master, Some(port(1)));
-            // The AES67 follower too, since 0.1.0-beta.6.
+            // The AES67 follower too, after 0.1.0-beta.5.
             let mut aes67 = Follower::new(127, port(99));
             aes67.handle_message(&announce_in(127, 1, -3, 1), 0);
             assert_eq!(aes67.status().master, None);
