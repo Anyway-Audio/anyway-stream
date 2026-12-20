@@ -636,9 +636,35 @@ impl Sdp {
             .unwrap_or((sample_rate / 1000).max(1));
 
         let connection = media.connection.or(self.connection)?;
-        let ref_clock = attribute("ts-refclk")
-            .map(RefClock::parse)
-            .unwrap_or(RefClock::Unknown);
+        // Every `ts-refclk` line of the media section, or, when it has none,
+        // of the session (RFC 7273 4.8: the media level overrides the
+        // session's). Of those, the clock a receiver can best act on
+        // (AES67-2023 8.2): a named grandmaster and its domain, then
+        // traceable time, then the sender's own clock, then the first line
+        // in a form this crate does not read.
+        let lines = |attributes: &[Attribute]| {
+            attributes
+                .iter()
+                .filter(|a| a.name == "ts-refclk")
+                .filter_map(|a| a.value.as_deref())
+                .map(RefClock::parse)
+                .collect::<Vec<_>>()
+        };
+        let mut clocks = lines(&media.attributes);
+        if clocks.is_empty() {
+            clocks = lines(&self.attributes);
+        }
+        let rank = |clock: &RefClock| match clock {
+            RefClock::Ptp { .. } => 0,
+            RefClock::PtpTraceable => 1,
+            RefClock::Local => 2,
+            _ => 3,
+        };
+        let ref_clock = clocks
+            .into_iter()
+            .enumerate()
+            .min_by_key(|(i, clock)| (rank(clock), *i))
+            .map_or(RefClock::Unknown, |(_, clock)| clock);
         let media_clock_offset = attribute("mediaclk").and_then(|value| {
             let digits = value.trim().strip_prefix("direct=")?;
             let end = digits
@@ -773,7 +799,9 @@ pub struct StreamInfo {
     pub channels: u16,
     /// Audio frames in each packet: 48 for 1 ms at 48 kHz.
     pub frames_per_packet: u32,
-    /// The reference clock.
+    /// The reference clock. Of several `ts-refclk` lines, the one a
+    /// receiver can best act on: a named grandmaster, then traceable time,
+    /// then `local`, then the first other.
     pub ref_clock: RefClock,
     /// RTP timestamp at the reference clock's epoch (`mediaclk:direct=`).
     pub media_clock_offset: Option<u32>,
@@ -892,8 +920,8 @@ impl StreamInfo {
     /// allows several reference clocks; with both, a receiver that reads
     /// the grandmaster and its domain (AES67-2018 clause 8.2) finds them
     /// first, and one that looks for traceable time (ST 2110-10, AES67-2023
-    /// clause 8.2) finds that. [`Sdp::streams`] reads the first line, the
-    /// named one. Any other clock is written as by
+    /// clause 8.2) finds that. [`Sdp::streams`] reads every line and takes
+    /// the named one, on whichever line it is. Any other clock is written as by
     /// [`StreamInfo::write_sdp_with`]. No allocation.
     pub fn write_sdp_traceable(
         &self,
@@ -2428,6 +2456,58 @@ mod tests {
             RefClock::Other("localmac=00-11-22-33-44-55".into())
         );
         assert_eq!(s.media_clock_offset, None);
+    }
+
+    /// AES67-2023 8.2 (PICS 8.2-1): a stream may name its clock on more
+    /// than one `ts-refclk` line (RFC 7273). Every line of the section is
+    /// read: a named grandmaster and its domain is taken whichever line it
+    /// is on, before traceable time, the sender's own clock, or a form
+    /// this crate does not read.
+    #[test]
+    fn every_ts_refclk_line_is_read_and_a_named_grandmaster_taken_first() {
+        let named_line = "a=ts-refclk:ptp=IEEE1588-2008:00-1D-C1-FF-FE-12-34-56:0\r\n";
+        let named = RefClock::Ptp {
+            grandmaster: ClockIdentity::parse("00-1D-C1-FF-FE-12-34-56").unwrap(),
+            domain: 0,
+        };
+        let traceable = "a=ts-refclk:ptp=IEEE1588-2008:traceable\r\n";
+        let localmac = "a=ts-refclk:localmac=00-11-22-33-44-55\r\n";
+        let local = "a=ts-refclk:local\r\n";
+        let read = |lines: &[&str]| {
+            let text = DANTE.replace(named_line, &lines.concat());
+            Sdp::parse(&text).unwrap().streams().remove(0).ref_clock
+        };
+        // Named and traceable, in either order.
+        assert_eq!(read(&[named_line, traceable]), named);
+        assert_eq!(read(&[traceable, named_line]), named);
+        // Behind a form not read, and behind the sender's own clock.
+        assert_eq!(read(&[localmac, named_line]), named);
+        assert_eq!(read(&[local, named_line]), named);
+        // No named grandmaster: traceable time, then the sender's clock,
+        // whichever line it is on; a form not read only when alone.
+        assert_eq!(read(&[localmac, traceable]), RefClock::PtpTraceable);
+        assert_eq!(read(&[local, traceable]), RefClock::PtpTraceable);
+        assert_eq!(read(&[localmac, local]), RefClock::Local);
+        assert_eq!(
+            read(&[localmac]),
+            RefClock::Other("localmac=00-11-22-33-44-55".into())
+        );
+        assert_eq!(read(&[]), RefClock::Unknown);
+    }
+
+    /// RFC 7273 (clause 4.8): a media section's own `ts-refclk` lines are
+    /// taken over the session's; the session's apply when it has none.
+    #[test]
+    fn a_media_sections_own_ts_refclk_lines_are_taken_over_the_sessions() {
+        let text = RAVENNA.replace(
+            "a=rtpmap:98 L24/48000/8\n",
+            "a=rtpmap:98 L24/48000/8\na=ts-refclk:local\n",
+        );
+        assert_ne!(text, RAVENNA, "the line was added");
+        let s = Sdp::parse(&text).unwrap().streams().remove(0);
+        assert_eq!(s.ref_clock, RefClock::Local);
+        let s = Sdp::parse(RAVENNA).unwrap().streams().remove(0);
+        assert_eq!(s.ref_clock, RefClock::PtpTraceable);
     }
 
     /// SMPTE ST 2110-10 clause 8.2, note 2: the 2017 edition's

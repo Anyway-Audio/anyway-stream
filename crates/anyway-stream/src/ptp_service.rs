@@ -109,7 +109,8 @@ const POLL_INTERVAL: Duration = Duration::from_millis(2);
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
 pub struct PtpOptions {
-    /// The PTP domain number (0 to 255). Domain 0 is the default of AES67
+    /// The PTP domain number, 0 to 127 (128 to 255 are reserved, IEEE
+    /// 1588-2019 7.1.4, and refused). Domain 0 is the default of AES67
     /// devices.
     pub domain: u8,
     /// Become grandmaster when no better clock is present.
@@ -213,7 +214,8 @@ fn refusal(serve: Serve, link: LinkKind) -> Option<NotServing> {
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
 pub struct PtpConfig {
-    /// The PTP domain number (0 to 255).
+    /// The PTP domain number, 0 to 127 (128 to 255 are reserved, IEEE
+    /// 1588-2019 7.1.4, and refused).
     pub domain: u8,
     /// Whether, and how, this clock may serve time.
     pub serve: Serve,
@@ -416,7 +418,8 @@ fn profile_refusal(config: &PtpConfig) -> Option<String> {
     }
     if !profile.allows_domain(config.domain) {
         return Some(format!(
-            "domain {} is outside the {} profile's domains (0 to 127)",
+            "domain {} is outside the {} profile's domains (0 to 127): 128 to \
+             255 are reserved (IEEE 1588-2019 7.1.4)",
             config.domain,
             profile.name()
         ));
@@ -1493,8 +1496,19 @@ impl PtpService {
     /// by the link, so its existing callers behave as before. For serving
     /// when alone, and refusing Wi-Fi and unknown links, use
     /// [`PtpService::start_with`]. Like a [`PtpConfig`], it writes PTP 2.1
-    /// unless [`PtpOptions::ptp_minor_version`] asks for 2.0.
+    /// unless [`PtpOptions::ptp_minor_version`] asks for 2.0. Fails with
+    /// [`io::ErrorKind::InvalidInput`] for a domain over 127 (reserved).
     pub fn start(interface: Ipv4Addr, options: PtpOptions) -> io::Result<Self> {
+        if !PtpProfile::Aes67Media.allows_domain(options.domain) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "domain {} is outside 0 to 127: 128 to 255 are reserved \
+                     (IEEE 1588-2019 7.1.4)",
+                    options.domain
+                ),
+            ));
+        }
         let (identity, stands_in, claim) = identity_for(
             options.identity,
             options.grandmaster,
@@ -2651,17 +2665,57 @@ mod tests {
             let asked = PtpConfig { domain, ..config };
             assert_eq!(profile_refusal(&asked).is_none(), allowed, "{domain}");
         }
-        // AES67, as ever: any domain, any way of serving.
+        // AES67: any way of serving, in domains 0 to 127.
         for serve in [
             Serve::Never,
             Serve::ByQuality,
             Serve::IfAlone,
             Serve::Prefer { priority1: 1 },
         ] {
-            let mut asked = PtpConfig::follow(255);
+            let mut asked = PtpConfig::follow(127);
             asked.serve = serve;
             assert_eq!(asked.profile, PtpProfile::Aes67Media);
             assert_eq!(profile_refusal(&asked), None);
+        }
+    }
+
+    /// IEEE 1588-2019 7.1.4 (Table 2): the older start, from
+    /// [`PtpOptions`], refuses the reserved domains too, before it opens
+    /// anything.
+    #[test]
+    fn the_options_start_refuses_the_reserved_domains_128_to_255() {
+        for domain in [128, 255] {
+            let err = PtpService::start(Ipv4Addr::LOCALHOST, PtpOptions::follow(domain))
+                .err()
+                .expect("refused");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{domain}");
+            assert!(err.to_string().contains("reserved"), "{err}");
+        }
+    }
+
+    /// IEEE 1588-2019 7.1.4 (Table 2): with sdoId 0, domains 128 to 255
+    /// are reserved. The AES67 media profile refuses them as the ST 2059-2
+    /// profile does, whether following or serving.
+    #[test]
+    fn the_aes67_profile_refuses_the_reserved_domains_128_to_255() {
+        for serve in [Serve::Never, Serve::ByQuality] {
+            for (domain, allowed) in [
+                (0, true),
+                (127, true),
+                (128, false),
+                (200, false),
+                (255, false),
+            ] {
+                let mut asked = PtpConfig::follow(domain);
+                asked.serve = serve;
+                assert_eq!(asked.profile, PtpProfile::Aes67Media);
+                let why = profile_refusal(&asked);
+                assert_eq!(why.is_none(), allowed, "{domain} {serve:?}");
+                if let Some(why) = why {
+                    assert!(why.contains("0 to 127"), "{why}");
+                    assert!(why.contains("reserved"), "{why}");
+                }
+            }
         }
     }
 

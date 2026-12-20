@@ -13,6 +13,25 @@ under them and stay as written.
 
 ## Unreleased
 
+### Changed: every `ts-refclk` line of a description is read
+
+`anyway-stream-proto`: `Sdp::streams` used to take a stream's first
+`a=ts-refclk` line only. It now reads every line of the media section
+(or of the session, when the section has none; RFC 7273 4.8) and sets
+`StreamInfo::ref_clock` to the one a receiver can best act on (AES67-2023
+8.2): a named grandmaster and its domain, on whichever line it is; else
+traceable time; else `local`; else the first line in another form. No
+API change.
+
+### Changed: PTP domains 128 to 255 are refused under the AES67 profile too
+
+IEEE 1588-2019 7.1.4 reserves domains 128 to 255. `anyway --domain`
+over 127, and a `PtpConfig` asking for one, were refused under
+`--ptp-profile st2059-2` only; they are now refused under the default
+AES67 profile as well, with the reason (`PtpProfile::allows_domain` is
+0 to 127 for both). `PtpService::start` and `PtpService::start_with`
+fail with `InvalidInput` for such a domain.
+
 ### Fixed: musl builds
 
 `anyway-stream` (and the card bridge) now compile for musl targets such as
