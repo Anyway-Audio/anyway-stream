@@ -2455,10 +2455,18 @@ mod tests {
             steps_removed: 0,
             time_source: 0x20,
         };
-        let bytes = ptp::write(&header, &ptp::Message::Announce(announce)).unwrap();
-        shared.with_message(Port::General, |clock| {
-            clock.handle_message(&bytes, local_now_ns())
-        });
+        // Two Announces with distinct sequenceIds: the first master is
+        // followed once it qualifies (IEEE 1588-2019 9.3.2.5).
+        for sequence_id in [1, 2] {
+            let header = ptp::Header {
+                sequence_id,
+                ..header
+            };
+            let bytes = ptp::write(&header, &ptp::Message::Announce(announce)).unwrap();
+            shared.with_message(Port::General, |clock| {
+                clock.handle_message(&bytes, local_now_ns())
+            });
+        }
         let quality = shared
             .quality
             .try_read()
@@ -3583,7 +3591,11 @@ mod tests {
             assert_eq!(seen, said_by(&service.status(), 0));
             seen
         };
-        let one = announce(&follower, 0x10, 100, 1);
+        // The first master too is followed once it qualifies, on its
+        // second Announce (IEEE 1588-2019 9.3.2.5).
+        let unqualified = announce(&follower, 0x10, 100, 1);
+        assert_eq!(unqualified.grandmaster, None);
+        let one = announce(&follower, 0x10, 100, 2);
         assert_eq!(one.grandmaster, Some(ClockIdentity([0x10; 8])));
         // A better clock is followed once it qualifies: on its second
         // Announce.
