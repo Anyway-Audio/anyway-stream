@@ -820,6 +820,10 @@ pub(crate) fn set_up(
     enable_socket: impl FnOnce() -> std::io::Result<()>,
 ) -> Result<Hardware, Refusal> {
     let errno = |error: std::io::Error| error.raw_os_error();
+    // A card with nothing to offer is said to be so, whatever its setting.
+    if !caps.hardware() {
+        return Err(Refusal::NotOffered);
+    }
     // A setting that cannot be read may be another program's: never
     // written over unseen.
     let current = card
@@ -1498,6 +1502,21 @@ pub(crate) mod tests {
             || Ok(()),
         );
         assert!(matches!(refused.err(), Some(Refusal::SettingUnreadable(_))));
+        // A card with no hardware stamps is said to be so first.
+        let none = Capabilities {
+            phc_index: None,
+            ..caps()
+        };
+        let refused = set_up(
+            none,
+            Box::new(control.clone()),
+            HardwareTimestamps::Auto,
+            true,
+            false,
+            |_| Err(std::io::Error::from_raw_os_error(2)),
+            || Ok(()),
+        );
+        assert_eq!(refused.err(), Some(Refusal::NotOffered));
         assert!(recover(&control.sets).is_empty());
         // When healing: left alone, counted.
         let (hardware, state) = with(
