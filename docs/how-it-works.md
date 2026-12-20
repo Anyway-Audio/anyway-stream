@@ -323,6 +323,13 @@ of up to one interval to the receipt time-out (9.2.6.12 as amended by
 master on its first Announce and had no random part. Under `--ptp-profile st2059-2` the
 follower keeps ST 2059-2's own values and never serves.
 
+Every mode ignores a PTP message whose transportSpecific bit 0 is set
+(IEEE 1588-2008 D.4, the mark of version 1 timestamping hardware; kept
+in 1588-2019 only as the C.4 option): it is dropped as another SDO's,
+neither followed nor answered, and counted with the messages not for
+this clock. A 2008-era device that sets it is not interoperable with
+Anyway Stream; this is declared, not planned to change.
+
 The cost of the 9.3.3 departure is the better clock's lock time before
 it serves: 2.9 s on loopback (below). The cost of the guard is up to 48 s
 without a master when a better clock heard only once or twice vanishes,
@@ -368,17 +375,26 @@ read-only and follows the rules from the review of SMPTE ER 1009:2023
   PORT_DATA_SET gets a RESPONSE carrying only the data asked for.
 - CLOCK_DESCRIPTION carries the profile identifier: 00-0B-5E-00-01-00
   for AES67, 68-97-E8-00-01-00 for ST 2059-2.
+- SET of NULL_MANAGEMENT gets a RESPONSE and COMMAND of it an
+  ACKNOWLEDGE, each with no data: IEEE 1588 allows all three actions for
+  it, and it changes nothing (2008 and 2019 15.5.3.1.1).
 - Every other GET gets a MANAGEMENT_ERROR_STATUS of NOT_SUPPORTED. So
-  does every SET and COMMAND, at most once a second in all: nothing can
-  be changed over PTP, priority1 included.
+  does every other SET and COMMAND. Answers to SET and COMMAND go at most
+  once a second in all: nothing can be changed over PTP, priority1
+  included.
 - RESPONSE, ACKNOWLEDGE, error statuses, ST 2059-2's SM TLV and messages
   addressed to another clock get no answer, so two responders cannot
   answer each other in a loop.
-- Every answer goes by unicast to the address the request came from,
-  never to the group. IEEE 1588-2019 lets a reply to a multicast request
-  go multicast; this departs from that on purpose, so that one multicast
-  request cannot make every clock answer to the group. A request whose
-  sender's address is not known gets no answer.
+- Every answer goes by unicast to the address and UDP port the request
+  came from, never to the group, so that one multicast request cannot
+  make every clock answer to the group. This is no departure: IEEE
+  1588-2008 15.3 sets no addressing for replies, and 1588-2019 15.2 lets
+  a response use other addressing than its request. The port is the
+  request's (2008 D.2, 2019 C.2), so a manager need not hold port 320.
+  A request whose sender's address is not known gets no answer.
+- A clock that only follows (`--no-serve`, ST 2059-2) gives clockClass
+  255 in DEFAULT_DATA_SET, the class of a slave-only clock (2008 Table 5,
+  2019 Table 4), and sends no Announce.
 - At most 8 answers a second go to one address (bursts of 16), and 64 a
   second in all; the rest are dropped.
 - Every message is counted: received, answered, NOT_SUPPORTED, ignored

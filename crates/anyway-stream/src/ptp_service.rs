@@ -1361,22 +1361,34 @@ impl Arrivals {
 
 /// Where the reply to `message` must go when not to the group: the sender
 /// of a Delay_Req that was sent to this machine's own address (a hybrid
-/// follower, which asks by unicast and expects its answer so), and the
-/// sender of any management request. A Delay_Req sent to the group, or
-/// one whose destination the system did not say, is answered to the
-/// group, as before.
-fn reply_to(message: &[u8], addressing: net::Addressing) -> Option<Ipv4Addr> {
+/// follower, which asks by unicast and expects its answer so), at
+/// `general_port`, and the sender of any management request, at the UDP
+/// port it sent from. A Delay_Req sent to the group, or one whose
+/// destination the system did not say, is answered to the group, as
+/// before.
+fn reply_to(
+    message: &[u8],
+    addressing: net::Addressing,
+    general_port: u16,
+) -> Option<SocketAddrV4> {
     let kind = message.first().map(|byte| byte & 0x0f);
     match (kind, addressing.destination, addressing.source) {
         // A Delay_Req is answered in its own mode (IEEE 1588-2019 9.5.12).
-        (Some(ptp::DELAY_REQ), Some(to), Some(from)) if !to.is_multicast() => Some(*from.ip()),
+        // Its Delay_Resp is addressed to a clock: to the general port
+        // (1588-2008 D.2; 2019 C.2).
+        (Some(ptp::DELAY_REQ), Some(to), Some(from)) if !to.is_multicast() => {
+            Some(SocketAddrV4::new(*from.ip(), general_port))
+        }
         // A management request is answered by unicast whatever its mode,
         // so that one multicast GET cannot set every clock answering to
-        // the group (SMPTE ER 1009:2023 5.8, 5.9). 15.3 lets a reply to a
-        // multicast request go multicast; this departs from that
-        // deliberately. With its source unknown it gets no answer
-        // ([`Sockets::send`]).
-        (Some(ptp::MANAGEMENT), _, Some(from)) => Some(*from.ip()),
+        // the group (SMPTE ER 1009:2023 5.8, 5.9). IEEE 1588-2008 15.3
+        // sets no addressing for replies and 1588-2019 15.2 lets a
+        // response use other addressing than its request, so this is no
+        // departure from either. The answer goes to the UDP port the
+        // request came from, not to 320: a manager need not hold the
+        // general port (1588-2008 D.2; 2019 C.2). With its source, or
+        // its source port, unknown it gets no answer ([`Sockets::send`]).
+        (Some(ptp::MANAGEMENT), _, Some(from)) if from.port() != 0 => Some(from),
         _ => None,
     }
 }
@@ -1476,9 +1488,9 @@ struct Sockets {
 impl Sockets {
     /// Sends messages, reporting departure times, until nothing more
     /// follows. With `reply_to`, the general messages among `transmits`
-    /// (the replies to one received message) go to that address alone;
-    /// everything else, and what follows, to the group.
-    fn send(&self, clock: &Shared, transmits: Vec<Transmit>, mut reply_to: Option<Ipv4Addr>) {
+    /// (the replies to one received message) go to that address and port
+    /// alone; everything else, and what follows, to the group.
+    fn send(&self, clock: &Shared, transmits: Vec<Transmit>, mut reply_to: Option<SocketAddrV4>) {
         let mut pending = transmits;
         while !pending.is_empty() {
             let mut next = Vec::new();
@@ -1493,10 +1505,10 @@ impl Sockets {
                     _ if transmit.bytes.first().map(|b| b & 0x0f) == Some(ptp::MANAGEMENT) => {
                         continue
                     }
-                    _ => (self.network.group, transmit.bytes),
+                    _ => (SocketAddrV4::new(self.network.group, port), transmit.bytes),
                 };
                 let before = local_now_ns();
-                let sent = socket.send_to(&bytes, SocketAddrV4::new(to, port));
+                let sent = socket.send_to(&bytes, to);
                 let after = local_now_ns();
                 if let (Ok(_), Some(report)) = (sent, transmit.report) {
                     // The packet left somewhere inside the call. A Sync's
@@ -2271,7 +2283,11 @@ fn spawn_receiver(
                         }) {
                             Some(replies) => {
                                 clock.classify(message);
-                                sockets.send(&clock, replies, reply_to(message, addressing))
+                                sockets.send(
+                                    &clock,
+                                    replies,
+                                    reply_to(message, addressing, sockets.network.general_port),
+                                )
                             }
                             None => {
                                 clock.discarded.fetch_add(1, Ordering::Relaxed);
@@ -3480,6 +3496,105 @@ mod tests {
         assert!(counts.expected_index.is_some());
     }
 
+    /// IEEE 1588-2008 D.2 and 1588-2019 C.2 (backlog F68): a unicast
+    /// general message to a manager goes to the UDP source port of the
+    /// request it answers. A manager on a port of the system's choosing
+    /// (not the general port, as linuxptp's pmc holds) gets its answers
+    /// there, through a real service's sockets on loopback: a GET of
+    /// DEFAULT_DATA_SET, and a SET of NULL_PTP_MANAGEMENT (1588-2008
+    /// 15.5.3.1.1), each a RESPONSE with the request's sequenceId.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn a_manager_on_any_port_gets_its_answer_on_that_port() {
+        use ptp::management::{self, action, id, DefaultDs, Management, Tlv};
+        let network = TestNetwork {
+            group: Ipv4Addr::new(239, 255, 80, 12),
+            event_port: 41986,
+            general_port: 41987,
+            link: Some(LinkKind::Wired),
+        };
+        let service =
+            PtpService::start_for_test(Ipv4Addr::LOCALHOST, PtpConfig::follow(0), network)
+                .expect("starts on loopback");
+        let own = service.status().identity;
+        let manager = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = manager.local_addr().unwrap().port();
+        assert_ne!(port, network.general_port);
+        manager
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let me = PortIdentity {
+            clock: ClockIdentity([0x02, 0, 0, 0xff, 0xfe, 0, 0, 0x77]),
+            port: 1,
+        };
+        let request = |act: u8, asked: u16, sequence_id: u16| {
+            management::write(&Management {
+                header: ptp::Header {
+                    message_type: ptp::MANAGEMENT,
+                    domain: 0,
+                    flags: 0,
+                    correction: 0,
+                    source: me,
+                    sequence_id,
+                    log_interval: management::LOG_INTERVAL_NONE,
+                },
+                target: PortIdentity::ALL,
+                starting_boundary_hops: 0,
+                boundary_hops: 0,
+                action: act,
+                tlv: Tlv::Management {
+                    id: asked,
+                    data: &[],
+                },
+            })
+            .unwrap()
+        };
+        let general = SocketAddrV4::new(Ipv4Addr::LOCALHOST, network.general_port);
+        // Asks until answered (the service's threads may not be reading
+        // yet), for at most 5 s; returns the answer.
+        let ask = |bytes: &[u8], sequence_id: u16| -> Vec<u8> {
+            let began = std::time::Instant::now();
+            let mut buf = [0u8; 1500];
+            while began.elapsed() < Duration::from_secs(5) {
+                manager.send_to(bytes, general).unwrap();
+                while let Ok((n, _)) = manager.recv_from(&mut buf) {
+                    if let Ok(m) = management::parse(&buf[..n]) {
+                        if m.header.sequence_id == sequence_id && m.target == me {
+                            return buf[..n].to_vec();
+                        }
+                    }
+                }
+            }
+            panic!(
+                "no answer on port {port}: {:?}",
+                service.status().management
+            );
+        };
+        let reply = ask(&request(action::GET, id::DEFAULT_DATA_SET, 1), 1);
+        let m = management::parse(&reply).unwrap();
+        assert_eq!(m.action, action::RESPONSE);
+        assert_eq!(m.header.source.clock, own);
+        let Tlv::Management { id: asked, data } = m.tlv else {
+            panic!("{:?}", m.tlv)
+        };
+        assert_eq!(asked, id::DEFAULT_DATA_SET);
+        let default = DefaultDs::parse(data).unwrap();
+        // `PtpConfig::follow`: slave-only, so clockClass 255 (F70).
+        assert!(default.slave_only);
+        assert_eq!(default.clock_class, 255);
+
+        let reply = ask(&request(action::SET, id::NULL_PTP_MANAGEMENT, 2), 2);
+        let m = management::parse(&reply).unwrap();
+        assert_eq!(m.action, action::RESPONSE);
+        assert_eq!(
+            m.tlv,
+            Tlv::Management {
+                id: id::NULL_PTP_MANAGEMENT,
+                data: &[]
+            }
+        );
+    }
+
     #[test]
     fn a_sleep_is_noticed_on_the_next_pass_and_shown_in_the_snapshot() {
         let plan = Plan::new(
@@ -3646,26 +3761,51 @@ mod tests {
             destination,
         };
         let here = Ipv4Addr::new(192, 0, 2, 10);
-        assert_eq!(reply_to(&delay_req, to(Some(here))), Some(*follower.ip()));
-        assert_eq!(reply_to(&delay_req, to(Some(ptp::MULTICAST))), None);
+        let general = ptp::GENERAL_PORT;
+        // The Delay_Resp goes to the follower's general port (IEEE
+        // 1588-2008 D.2; 2019 C.2), not the event port it asked from.
+        let delay_resp_to = SocketAddrV4::new(*follower.ip(), general);
+        assert_eq!(
+            reply_to(&delay_req, to(Some(here)), general),
+            Some(delay_resp_to)
+        );
+        assert_eq!(
+            reply_to(&delay_req, to(Some(ptp::MULTICAST)), general),
+            None
+        );
         // Not told where it was sent: to the group, as always.
-        assert_eq!(reply_to(&delay_req, to(None)), None);
+        assert_eq!(reply_to(&delay_req, to(None), general), None);
         let mut sync = delay_req.clone();
         sync[0] = (sync[0] & 0xf0) | ptp::SYNC;
-        assert_eq!(reply_to(&sync, to(Some(here))), None);
-        assert_eq!(reply_to(&[], to(Some(here))), None);
+        assert_eq!(reply_to(&sync, to(Some(here)), general), None);
+        assert_eq!(reply_to(&[], to(Some(here)), general), None);
         // A management request: by unicast to its sender whatever its
-        // mode (SMPTE ER 1009:2023 5.8, 5.9), and with the flag set.
+        // mode (SMPTE ER 1009:2023 5.8, 5.9), at the port it came from
+        // (1588-2008 D.2; 2019 C.2), and with the flag set.
         let mut management = delay_req.clone();
         management[0] = (management[0] & 0xf0) | ptp::MANAGEMENT;
+        let manager = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 30), 50_123);
         for destination in [Some(here), Some(ptp::MULTICAST), None] {
-            assert_eq!(reply_to(&management, to(destination)), Some(*follower.ip()));
+            let from = |source| net::Addressing {
+                source: Some(source),
+                destination,
+            };
+            assert_eq!(
+                reply_to(&management, from(follower), general),
+                Some(follower)
+            );
+            assert_eq!(reply_to(&management, from(manager), general), Some(manager));
         }
         let unknown = net::Addressing {
             source: None,
             destination: Some(ptp::MULTICAST),
         };
-        assert_eq!(reply_to(&management, unknown), None);
+        assert_eq!(reply_to(&management, unknown, general), None);
+        let no_port = net::Addressing {
+            source: Some(SocketAddrV4::new(*manager.ip(), 0)),
+            destination: Some(here),
+        };
+        assert_eq!(reply_to(&management, no_port, general), None);
         assert_eq!(to_unicast(management)[6] & 0x04, 0x04);
     }
 
