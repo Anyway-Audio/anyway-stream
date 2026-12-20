@@ -13,6 +13,13 @@ under them and stay as written.
 
 ## Unreleased
 
+### Fixed: musl builds
+
+`anyway-stream` (and the card bridge) now compile for musl targets such as
+`x86_64-unknown-linux-musl`: the real-time priority calls no longer build
+`libc::sched_param` with a struct literal, which has more fields on musl.
+CI checks the musl build.
+
 ### Added: anyway-stream-proto::describe
 
 The I/O-free requests and answers of the describe server (HTTP and RTSP

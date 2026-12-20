@@ -65,9 +65,12 @@ pub fn promote_current_thread(period_ns: u64, busy_ns: u64) -> bool {
 /// an rtprio limit.
 #[cfg(target_os = "linux")]
 pub fn promote_current_thread(_period_ns: u64, _busy_ns: u64) -> bool {
-    // SAFETY: sets the scheduling class of the calling thread only.
+    // SAFETY: `sched_param` is plain integers, so all-zero is a valid value
+    // (musl's has more fields than glibc's, so a struct literal would not
+    // compile there); sets the scheduling class of the calling thread only.
     unsafe {
-        let param = libc::sched_param { sched_priority: 50 };
+        let mut param: libc::sched_param = std::mem::zeroed();
+        param.sched_priority = 50;
         libc::pthread_setschedparam(libc::pthread_self(), libc::SCHED_FIFO, &param) == 0
     }
 }
