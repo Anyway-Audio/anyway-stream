@@ -87,9 +87,8 @@ occurrence then fails until the count is raised.
 ## Minimum supported Rust version
 
 Each published crate builds on the `rust-version` its manifest declares:
-1.88 for the workspace (`[workspace.package]` in `Cargo.toml`), and 1.85
-for `anyway-dns` (its own manifest, so that crates held to 1.85 can use
-it). The `macos-driver/` crates declare none.
+1.95 for the workspace (`[workspace.package]` in `Cargo.toml`) and for
+`anyway-dns` (its own manifest). The `macos-driver/` crates declare none.
 
 The policy:
 
@@ -101,9 +100,9 @@ The policy:
    Linux" (ci.yml) and "MSRV, macOS" (msrv-macos.yml) in the same pull
    request.
 
-Checked: the Linux MSRV job builds the workspace on 1.88 and
-`anyway-dns` on 1.85 (a required check), the macOS MSRV job builds the
-workspace on 1.88 on every push to `main` and nightly (not on pull
+Checked: the Linux MSRV job builds the workspace and `anyway-dns` on 1.95
+(a required check), the macOS MSRV job builds the
+workspace on 1.95 on every push to `main` and nightly (not on pull
 requests, to spare GitHub's scarce macOS runners), and the Linux job's step "The Rust-version
 policy" runs `scripts/check-msrv.sh`, which fails if the manifests and
 `ci.yml` (the Linux job) and `msrv-macos.yml` (for the workspace) name
@@ -242,14 +241,13 @@ Python 3.11 or later as `python3`):
     scripts/check-packages.sh        # LICENSE and README.md in every packaged crate
     scripts/check-deprecations.sh    # every #[deprecated] has since and a note naming its replacement
     scripts/check-msrv.sh            # rust-version, the CI jobs and the six-month rule
-    cargo +1.88 check --workspace --all-targets --all-features      # MSRV (on a Mac, without --all-features)
-    cargo +1.85 check -p anyway-dns --all-targets --all-features  # anyway-dns's MSRV
+    cargo +1.95 check --workspace --all-targets --all-features      # MSRV (on a Mac, without --all-features)
     cargo deny check                 # advisories, licences, bans, sources
     cargo deny --manifest-path macos-driver/Cargo.toml check --config deny.toml
     scripts/semver-report.sh         # breaking changes against crates.io (a report)
 
-The MSRV is `rust-version` in the workspace's `Cargo.toml` (1.88), and
-anyway-dns's own (1.85); `rustup toolchain install 1.88 1.85` first.
+The MSRV is `rust-version` in the workspace's `Cargo.toml` and
+anyway-dns's own (both 1.95); `rustup toolchain install 1.95` first.
 CI installs `cargo-deny` and `cargo-semver-checks` at pinned versions;
 the same versions locally:
 

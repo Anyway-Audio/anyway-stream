@@ -45,7 +45,7 @@ published, so build it (and, if you like, the command) from a checkout:
 
 The programs are `target/release/anyway` and
 `target/release/anyway-bench` (written as `anyway-stream` and
-`anyway-bench` below). You need Rust 1.88 or later and, on Linux, a C
+`anyway-bench` below). You need Rust 1.95 or later and, on Linux, a C
 compiler and the ALSA development files: on Fedora
 `sudo dnf install gcc alsa-lib-devel git` (other distributions: their
 names for these; not tried). On macOS, Xcode's command line tools.
