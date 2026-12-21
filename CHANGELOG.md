@@ -13,6 +13,26 @@ under them and stay as written.
 
 ## Unreleased
 
+### Added: TS-DF on receive, and the 125 µs sender timing asserted in CI
+
+- **TS-DF** (time-stamped delay factor, EBU Tech 3337 clause 3.1; the
+  audio delay variance of SMPTE RP 2110-25 clause 4.11.1) is computed for
+  every received stream, a second at a time on the arrival stamps:
+  `ReceiveCounts::ts_df_ns` (the last whole second),
+  `ts_df_worst_ns` and `ts_df_periods`; the computation alone is
+  `anyway_stream_proto::ts_df::TsDf` (no I/O, `no_std`). `anyway
+  receive` prints it as `TS-DF` on its status line. On this machine's
+  clock, not PTP time: a sender whose clock runs `p` ppm from it adds up
+  to `p` µs.
+- **Sender timing at 125 µs** (AES67 clause 7.5 via ST 2110-30 clause
+  6.2.1): a loopback test sends levels B, BX, C and CX and checks the
+  receive side's TS-DF and the sending thread's wake. CI's Linux job runs
+  it in release with real-time scheduling and asserts under 17 packet
+  times (2.125 ms), no stall or loss, regular timestamps; elsewhere it
+  measures and prints. The 1 packet time recommendation has an ignored
+  bench test (`sender_at_125_us_within_one_packet_time`). See
+  docs/st2110-30.md, "Sender timing at 125 µs".
+
 ### Added: `Input::probe` (anyway-stream-audio)
 
 - **`Input::probe(part)`** reads an input device's channels (and the line

@@ -117,6 +117,16 @@ jobs:
       # test run has only the hardest pairs.
       - name: Resampler, every pair of rates
         run: cargo test -p anyway-stream --release --lib -- --ignored playout::response::every_
+      # The sender at 125 µs (ST 2110-30 levels B, BX, C, CX), 3 s each on
+      # loopback, in release and alone: the worst second's TS-DF (EBU Tech
+      # 3337) and the sending thread's worst wake under AES67 clause 7.5's
+      # 17 packet times (2.125 ms), real-time scheduling granted (see
+      # `container`), no stall, no loss, timestamps regular. About 15 s.
+      - name: Sender timing at 125 µs
+        env:
+          ANYWAY_STREAM_EXPECT_REALTIME: "1"
+          ANYWAY_STREAM_TEST_INTERFACE: 127.0.0.1
+        run: cargo test -p anyway-stream --release --test rates -- --exact sender_at_125_us_within_17_packet_times --nocapture
       # Two processes serving and following PTP on loopback only (high
       # ports, a group of their own, multicast time to live 0), about 35 s.
       # With ANYWAY_STREAM_PTP_TESTS=1 they fail, not skip, if loopback

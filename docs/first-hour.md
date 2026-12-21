@@ -125,7 +125,7 @@ plays on the default sound output.
 Once a second it prints a status line. This one was measured on
 2026-12-15 on a wired Linux laptop receiving a Dante device's stream:
 
-    PTP locked, jitter 1 µs | 1000 pkt/s  lost 0  late 0  reordered 0 | arrival jitter 0.002 ms | transit 1.02 to 1.06 ms | gaps 0.0 ms | peak silent | packets lost 0 late 0 duplicate 0 | sender restarts 0
+    PTP locked, jitter 1 µs | 1000 pkt/s  lost 0  late 0  reordered 0 | arrival jitter 0.002 ms  TS-DF 0.004 ms | transit 1.02 to 1.06 ms | gaps 0.0 ms | peak silent | packets lost 0 late 0 duplicate 0 | sender restarts 0
 
 How to read it:
 
