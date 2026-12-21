@@ -7,8 +7,7 @@ license.workspace = true
 # Anyway Control both pin it, and one build may hold both. 0.1.0-beta.3
 # reads interface flags with getifaddrs on iOS too (no API change).
 version = "0.1.0-beta.3"
-# Below the workspace's 1.88, so that crates held to 1.85 can use it.
-rust-version = "1.85"
+rust-version = "1.95"
 repository.workspace = true
 homepage.workspace = true
 keywords = ["dns", "mdns", "dns-sd", "zeroconf", "no-std"]
@@ -26,13 +25,13 @@ readme = "README.md"
 # `SIO_UDP_CONNRESET` off).
 [dependencies]
 socket2 = { version = "0.5", features = ["all"], optional = true }
-if-addrs = { version = "0.13", optional = true }
+if-addrs = { version = "0.16", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = { version = "0.2", optional = true }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", optional = true, features = [
+windows-sys = { version = "0.61", optional = true, features = [
     "Win32_Foundation",
     "Win32_Networking_WinSock",
     "Win32_System_IO",

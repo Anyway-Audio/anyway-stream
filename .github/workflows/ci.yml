@@ -148,6 +148,16 @@ jobs:
       # test run has only the hardest pairs.
       - name: Resampler, every pair of rates
         run: cargo test -p anyway-stream --release --lib -- --ignored playout::response::every_
+      # The sender at 125 µs (ST 2110-30 levels B, BX, C, CX), 3 s each on
+      # loopback, in release and alone: the worst second's TS-DF (EBU Tech
+      # 3337) and the sending thread's worst wake under AES67 clause 7.5's
+      # 17 packet times (2.125 ms), real-time scheduling granted (see
+      # `container`), no stall, no loss, timestamps regular. About 15 s.
+      - name: Sender timing at 125 µs
+        env:
+          ANYWAY_STREAM_EXPECT_REALTIME: "1"
+          ANYWAY_STREAM_TEST_INTERFACE: 127.0.0.1
+        run: cargo test -p anyway-stream --release --test rates -- --exact sender_at_125_us_within_17_packet_times --nocapture
       # Two processes serving and following PTP on loopback only (high
       # ports, a group of their own, multicast time to live 0), about 35 s.
       # With ANYWAY_STREAM_PTP_TESTS=1 they fail, not skip, if loopback
@@ -642,17 +652,19 @@ jobs:
       - name: Every deprecation names its replacement
         run: scripts/check-deprecations.sh
 
-  # Each published crate builds on the rust-version it declares: 1.88 for
-  # the workspace (`rust-version` in Cargo.toml's [workspace.package]),
-  # 1.85 for anyway-dns (its own, so that crates held to 1.85 can use
-  # it). Every feature and every target, the PipeWire card included. Not
-  # covered here: the macos-driver/ workspace, whose crates declare no
-  # rust-version (anyway-card-layout and anyway-card are checked on
-  # 1.88 in the macOS MSRV job only as dependencies of anyway-cli).
-  # The job name keeps the old crate name: a required check, renamed last by
-  # the owner with the ruleset.
+  # Each published crate builds on the rust-version it declares: 1.95 for
+  # the workspace (`rust-version` in Cargo.toml's [workspace.package]) and
+  # for anyway-dns (its own manifest). Every feature and every target, the
+  # PipeWire card included. Not covered here: the macos-driver/ workspace,
+  # whose crates declare no rust-version (anyway-card-layout and
+  # anyway-card are checked on 1.95 in the macOS MSRV job only as
+  # dependencies of anyway-cli). Cargo.lock is first re-resolved to the
+  # newest versions that declare a rust-version of 1.95 or older, so the
+  # check is of what a user on 1.95 would get.
+  # The job name carries no version, so that a raise leaves the ruleset's
+  # required check as it is.
   msrv-linux:
-    name: MSRV, Linux (1.88; anyway-dns 1.85)
+    name: MSRV, Linux
     runs-on: ubuntu-latest
     # Pinned by digest (the tag is for people; the digest is what is pulled). To
     # update: `skopeo inspect docker://docker.io/library/fedora:<release>` (or
@@ -668,25 +680,25 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
         with:
-          toolchain: "1.88"
+          toolchain: "1.95"
           targets: thumbv7em-none-eabihf
-      - name: Toolchain 1.85, with a target with no standard library
-        run: rustup toolchain install 1.85 --profile minimal --target thumbv7em-none-eabihf
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       # The manifests, these jobs and the six-month rule agree (CONTRIBUTING.md,
       # "Minimum supported Rust version").
       - name: The Rust-version policy
         run: scripts/check-msrv.sh
+      - name: Dependencies a 1.95 user would get
+        run: CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback cargo update
       # `+` overrides rust-toolchain.toml's `stable`.
-      - name: The workspace on 1.88, every feature and target
-        run: cargo +1.88 check --workspace --all-targets --all-features
-      - name: anyway-dns on 1.85, with and without the standard library
+      - name: The workspace on 1.95, every feature and target
+        run: cargo +1.95 check --workspace --all-targets --all-features
+      - name: anyway-dns on 1.95, with and without the standard library
         run: |
-          cargo +1.85 check -p anyway-dns --all-targets --all-features
-          cargo +1.85 check -p anyway-dns --all-targets
-          cargo +1.85 check -p anyway-dns --target thumbv7em-none-eabihf
-      - name: anyway-stream-proto on 1.88, without the standard library
-        run: cargo +1.88 check -p anyway-stream-proto --target thumbv7em-none-eabihf
+          cargo +1.95 check -p anyway-dns --all-targets --all-features
+          cargo +1.95 check -p anyway-dns --all-targets
+          cargo +1.95 check -p anyway-dns --target thumbv7em-none-eabihf
+      - name: anyway-stream-proto on 1.95, without the standard library
+        run: cargo +1.95 check -p anyway-stream-proto --target thumbv7em-none-eabihf
 
   # cargo-deny against deny.toml, for both workspaces: advisories
   # (RustSec: a vulnerability, an unmaintained or unsound crate, a yanked
