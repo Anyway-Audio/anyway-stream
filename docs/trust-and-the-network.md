@@ -5,7 +5,7 @@ Copyright (C) 2026 Chase Fiore
 
 # Trust and the network
 
-Moved here from the README on 2026-12-19, unchanged but for links. The readers, their limits and what a hostile host can still do: [robustness.md](robustness.md).
+Moved here from the README on 2026-12-19, unchanged but for links. The readers, their limits and what a hostile host can still do: [robustness.md](robustness.md). What the network itself should do (PTP-aware switches, leader-only ports, IGMP, QoS, ports, Wi-Fi, edges): [network-guide.md](network-guide.md).
 
 Anyway Stream is for a trusted LAN only, as AES67 is. AES67 has no
 authentication and no encryption, and none of the protocols used here
