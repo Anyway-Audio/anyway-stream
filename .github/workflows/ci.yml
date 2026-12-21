@@ -60,7 +60,7 @@ jobs:
       # By package: `--all` would also take in macos-driver/, which is
       # another workspace (see the macOS job).
       - name: Format
-        run: cargo fmt --check -p anyway-dns -p anyway-stream-proto -p anyway-stream -p anyway-stream-audio -p anyway-cli -p anyway-card-bridge -p anyway-bench -p anyway-wincapture
+        run: cargo fmt --check -p anyway-dns -p anyway-stream-proto -p anyway-ptp-servo -p anyway-stream -p anyway-stream-audio -p anyway-cli -p anyway-card-bridge -p anyway-bench -p anyway-wincapture
       - name: Lints
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Lints, with the PipeWire card
@@ -189,14 +189,16 @@ jobs:
           ip link del anyway-va
       # A Cortex-M4F target has no `std`, so a `std` use in either crate
       # (or in a dependency it gains) fails the build. Both need `alloc`.
-      - name: anyway-dns and anyway-stream-proto build without the standard library
-        run: cargo build -p anyway-dns -p anyway-stream-proto --target thumbv7em-none-eabihf --no-default-features
+      # anyway-ptp-servo's servos need neither `std` nor `alloc`.
+      - name: anyway-dns, anyway-stream-proto and anyway-ptp-servo build without the standard library
+        run: cargo build -p anyway-dns -p anyway-stream-proto -p anyway-ptp-servo --target thumbv7em-none-eabihf --no-default-features
       # Every published crate that builds here, each with the features it
       # documents (anyway-dns with and without `std`; the command with
       # the PipeWire card). The card bridge has its own step below.
       - name: Docs
         run: |
           cargo doc -p anyway-stream-proto --no-deps
+          cargo doc -p anyway-ptp-servo --no-deps
           cargo doc -p anyway-dns --no-deps
           cargo doc -p anyway-dns --no-deps --features std
           cargo doc -p anyway-stream --no-deps
@@ -330,7 +332,7 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Lints
-        run: cargo clippy -p anyway-stream-proto -p anyway-dns -p anyway-stream -p anyway-stream-audio -p anyway-card-bridge -p anyway-cli -p anyway-bench --all-targets -- -D warnings
+        run: cargo clippy -p anyway-stream-proto -p anyway-ptp-servo -p anyway-dns -p anyway-stream -p anyway-stream-audio -p anyway-card-bridge -p anyway-cli -p anyway-bench --all-targets -- -D warnings
       # On its own, so that `std` is not switched on by anyway-stream's use of it.
       - name: Lints, anyway-dns without the standard library
         run: cargo clippy -p anyway-dns --all-targets -- -D warnings
@@ -342,7 +344,7 @@ jobs:
           cargo clippy -p anyway-bench --all-targets --features test-hooks -- -D warnings
           cargo clippy -p anyway-card-bridge --all-targets --features test-hooks -- -D warnings
       - name: Build
-        run: cargo build -p anyway-stream-proto -p anyway-dns -p anyway-stream -p anyway-stream-audio -p anyway-card-bridge -p anyway-cli -p anyway-bench
+        run: cargo build -p anyway-stream-proto -p anyway-ptp-servo -p anyway-dns -p anyway-stream -p anyway-stream-audio -p anyway-card-bridge -p anyway-cli -p anyway-bench
       - name: anyway-dns builds without the standard library
         run: cargo build -p anyway-dns
       # Each test step runs even after another failed (the job still

@@ -13,6 +13,21 @@ under them and stay as written.
 
 ## Unreleased
 
+### Added: anyway-ptp-servo, PTP clock servos with a simulator and log replay
+
+A new crate, not published yet (`publish = false`), for stage 4 of the
+Rust PTP plan: one `Servo` trait, a PI servo meant to behave as linuxptp's
+`pi` servo with its defaults (the control for A-B-A comparisons) and a
+Kalman servo (the default), with no I/O; the servos and the delay filter
+build without `std` or `alloc`. With `std`: a simulator (crystal and TCXO
+oscillators from Allan deviation, temperature steps, path delay variation,
+asymmetry, loss, path and leader steps, outages, PPS), the figures of the
+study (offset RMS, p99, peak, MTIE, TDEV, lock and recovery times,
+holdover error against its prediction), and a replay of recorded ptp4l,
+ts2phc and phc2sys logs through both servos. The `anyway-servo` tool runs
+both; `crates/anyway-ptp-servo/RESULTS.md` has the simulated figures,
+checked against the code in CI. Nothing in Anyway Stream uses it yet.
+
 ### Added: hardware PTP timestamps (Linux)
 
 On a network card with a PTP hardware clock (Raspberry Pi 5, CM4, CM5
