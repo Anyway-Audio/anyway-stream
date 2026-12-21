@@ -1247,6 +1247,184 @@ fn packets_up_to_20_packet_times_out_of_place_at_125_us_are_all_placed() {
     }
 }
 
+/// ST 2110-30 Table 2's sender levels at 125 µs, as Stream sends them:
+/// B (48 kHz, 8 channels), BX (96 kHz, 8), C (48 kHz, 64), CX (96 kHz, 32),
+/// each at the most channels of its level.
+const LEVELS_AT_125_US: [(&str, u32, u16); 4] = [
+    ("B", 48_000, 8),
+    ("BX", 96_000, 8),
+    ("C", 48_000, 64),
+    ("CX", 96_000, 32),
+];
+
+/// What one level's send measured.
+#[derive(Debug)]
+struct Timing {
+    level: &'static str,
+    realtime: bool,
+    /// Packets sent, and those skipped by a stall past 100 ms.
+    sent: u64,
+    stalled: u64,
+    /// How late the sending thread woke for a packet, worst and mean (ns).
+    late_worst_ns: i64,
+    late_mean_ns: i64,
+    /// The receive side's TS-DF over the whole seconds received (ns), and
+    /// how many there were.
+    ts_df_worst_ns: u64,
+    ts_df_periods: u64,
+    lost: u64,
+    /// Sequence and timestamp regularity, by the receiver: restarts and
+    /// timestamp jumps.
+    irregular: u64,
+}
+
+/// Sends each of [`LEVELS_AT_125_US`] for `seconds` from a [`SendSession`]
+/// on a real-time thread where the system grants one, received through
+/// the stream's description on the same machine. The receive side's
+/// arrivals are the kernel's stamps, so its TS-DF (EBU Tech 3337 clause
+/// 3.1) is the sender's packet timing as it left (on loopback nothing is
+/// in between), and its counts say whether sequence numbers and
+/// timestamps kept their regular steps.
+fn send_at_125_us(first_group: u8, seconds: f64) -> Vec<Timing> {
+    let interface = interface().expect("checked by the caller");
+    let realtime = anyway_stream::realtime::promote_current_thread(125_000, 20_000);
+    let mut measured = Vec::new();
+    for (i, (level, rate, channels)) in LEVELS_AT_125_US.into_iter().enumerate() {
+        let frames = send_session::frames_for_packet_time(rate, 125).expect("125 µs");
+        let mut config = SendConfig::new("timing test", channels);
+        config.destination = Some(Ipv4Addr::new(239, 69, 245, first_group + i as u8));
+        config.sample_rate = rate;
+        config.encoding = Encoding::L24;
+        config.frames_per_packet = frames;
+        let mut sender = SendSession::open(interface, config, None, free_running())
+            .unwrap_or_else(|e| panic!("level {level}: {e}"));
+        let described = anyway_stream::proto::sdp::Sdp::parse(&sender.stream().to_sdp())
+            .expect("the SDP parses")
+            .streams()
+            .remove(0);
+        let receiver = ReceiveSession::start(interface, &described, None, stream_timed())
+            .unwrap_or_else(|e| panic!("level {level}: {e}"));
+        let mut source = Pattern {
+            encoding: Encoding::L24,
+            channels: channels as usize,
+            next: 0,
+        };
+        // The first call times the stream from now (a resync, not sent).
+        while sender.send_next(&mut source).resynced {}
+        let (mut worst, mut total, mut timed) = (0i64, 0i64, 0i64);
+        let began = Instant::now();
+        while began.elapsed().as_secs_f64() < seconds {
+            let sent = sender.send_next(&mut source);
+            if !sent.resynced {
+                worst = worst.max(sent.late_ns);
+                total += sent.late_ns;
+                timed += 1;
+            }
+        }
+        let sent = sender.sent();
+        wait_for(|| receiver.counts().packets >= sent);
+        let counts = receiver.counts();
+        measured.push(Timing {
+            level,
+            realtime,
+            sent,
+            stalled: sender.stalled_packets(),
+            late_worst_ns: worst,
+            late_mean_ns: total / timed.max(1),
+            ts_df_worst_ns: counts.ts_df_worst_ns,
+            ts_df_periods: counts.ts_df_periods,
+            lost: counts.lost,
+            irregular: counts.restarts(),
+        });
+    }
+    for t in &measured {
+        eprintln!(
+            "level {} at 125 µs (real-time scheduling {}): {} packets, {} stalled, {} lost; \
+             wake lateness mean {:.1} µs, worst {:.1} µs; TS-DF worst {:.1} µs over {} s \
+             ({:.2} packet times)",
+            t.level,
+            if t.realtime { "granted" } else { "refused" },
+            t.sent,
+            t.stalled,
+            t.lost,
+            t.late_mean_ns as f64 / 1e3,
+            t.late_worst_ns as f64 / 1e3,
+            t.ts_df_worst_ns as f64 / 1e3,
+            t.ts_df_periods,
+            t.ts_df_worst_ns as f64 / 125e3,
+        );
+    }
+    measured
+}
+
+/// AES67 clause 7.5's sender bound, which ST 2110-30 clause 6.2.1 makes
+/// binding at levels B to CX: packets vary from their timestamps' spacing
+/// by at most 17 packet times or 17 ms, whichever is less: 2.125 ms at
+/// 125 µs.
+const SEVENTEEN_PACKET_TIMES_NS: u64 = 17 * 125_000;
+
+/// The sender at 125 µs, every level Stream sends (B, BX, C, CX), for 3
+/// whole seconds each, measured as RP 2110-25 clause 4.11.1 says (TS-DF,
+/// EBU Tech 3337) on the receive side.
+///
+/// With `ANYWAY_STREAM_EXPECT_REALTIME=1` (CI's Linux container, which
+/// grants real-time scheduling; run there in release): real-time
+/// scheduling must be granted, and at every level the worst second's
+/// TS-DF and the sending thread's worst wake must stay under AES67's 17
+/// packet times (2.125 ms), with no stall, no loss, and the sequence
+/// numbers and timestamps in their regular steps throughout. Without it
+/// (a developer's machine, the macOS and Windows runners, a debug build):
+/// the same is measured and printed, and only the measurement itself is
+/// asserted (whole seconds measured, timestamps regular): an ordinary
+/// thread on a shared machine is no evidence either way. The 1 packet
+/// time AES67 recommends is asserted by
+/// `sender_at_125_us_within_one_packet_time`, on a quiet machine.
+#[test]
+fn sender_at_125_us_within_17_packet_times() {
+    if interface().is_none() {
+        return;
+    }
+    let strict = env_alias::var("ANYWAY_STREAM_EXPECT_REALTIME").is_ok_and(|v| v == "1");
+    for t in send_at_125_us(10, 3.2) {
+        assert!(t.ts_df_periods >= 2, "{t:?}: whole seconds measured");
+        assert_eq!(t.irregular, 0, "{t:?}: a restart or timestamp jump");
+        if strict {
+            assert!(t.realtime, "{t:?}: real-time scheduling was refused");
+            assert_eq!((t.stalled, t.lost), (0, 0), "{t:?}");
+            assert!(
+                t.ts_df_worst_ns < SEVENTEEN_PACKET_TIMES_NS,
+                "{t:?}: TS-DF over 17 packet times"
+            );
+            assert!(
+                (t.late_worst_ns as u64) < SEVENTEEN_PACKET_TIMES_NS,
+                "{t:?}: a packet left over 17 packet times late"
+            );
+        }
+    }
+}
+
+/// AES67 clause 7.5's recommendation at 125 µs: within 1 packet time
+/// (125 µs) of TS-DF, at every level, for 10 seconds each. Ignored: it
+/// needs a quiet machine that grants real-time scheduling (an rtprio
+/// limit or CAP_SYS_NICE), and is run by hand in release:
+/// `cargo test --release -p anyway-stream --test rates -- --ignored --nocapture one_packet_time`.
+#[test]
+#[ignore = "a bench measurement: a quiet machine with real-time scheduling, run by hand in release"]
+fn sender_at_125_us_within_one_packet_time() {
+    if interface().is_none() {
+        return;
+    }
+    for t in send_at_125_us(20, 10.2) {
+        assert!(t.realtime, "{t:?}: real-time scheduling was refused");
+        assert_eq!((t.stalled, t.lost, t.irregular), (0, 0, 0), "{t:?}");
+        assert!(t.ts_df_periods >= 9, "{t:?}");
+        assert!(
+            t.ts_df_worst_ns <= 125_000,
+            "{t:?}: TS-DF over 1 packet time"
+        );
+    }
+}
+
 /// The CPU time this thread has used, in nanoseconds.
 #[cfg(unix)]
 #[allow(clippy::unnecessary_cast)] // the fields are narrower on some systems
