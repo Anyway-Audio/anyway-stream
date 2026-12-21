@@ -74,7 +74,7 @@ states are not evidence of which network a packet came from there.
 | DNS answer over TCP | one at a time, off the browse thread; 2 s for the whole exchange | another cut-short answer meanwhile is left, its question asked again at the browser's next interval (the list at least every 30 s, a session's records until known); a late answer dropped | a DNS server answers in milliseconds |
 | SAP sessions | `discovery::MAX_SESSIONS` = 1024 | new one dropped and counted; held ones still refresh | far more than a LAN announces |
 | SAP description bytes | `discovery::MAX_DIRECTORY_BYTES` = 4 MiB | new one dropped and counted; a new version of a held session that does not fit is dropped and counted, and the old version removed (`Event::Removed`) | 1024 real descriptions take under 2 MiB; datagram-sized ones would take 80 MiB |
-| SAP session lifetime | `discovery::EXPIRY_NS` = 300 s unheard | removed | announcements repeat about every 30 s |
+| SAP session lifetime | `Session::expiry_ns`: ten of its intervals (the lower median of its latest 8 gaps), at least `EXPIRY_NS` = 300 s, at most `MAX_EXPIRY_NS` = 1 h unheard | removed | announcements repeat about every 30 s; a sender at RFC 2974's 300 s or more is held through its gaps; the hour is a ceiling, not RFC 2974 3.2's floor, so a stream gone without a deletion is not offered for an hour |
 | RAVENNA sessions, DNS-server browse | `ravenna::MAX_ENTRIES` = 1024 | new one dropped and counted | as SAP |
 | RAVENNA host addresses, DNS-server browse | `ravenna::MAX_HOSTS` = 1024; only hosts a session is at, forgotten with the last | dropped and counted | never more hosts than sessions |
 | mDNS browse state | `BrowseLimits` (3.46 MB at the defaults) | see `anyway-dns` README | stated there |

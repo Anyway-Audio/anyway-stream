@@ -323,13 +323,6 @@ of up to one interval to the receipt time-out (9.2.6.12 as amended by
 master on its first Announce and had no random part. Under `--ptp-profile st2059-2` the
 follower keeps ST 2059-2's own values and never serves.
 
-Every mode ignores a PTP message whose transportSpecific bit 0 is set
-(IEEE 1588-2008 D.4, the mark of version 1 timestamping hardware; kept
-in 1588-2019 only as the C.4 option): it is dropped as another SDO's,
-neither followed nor answered, and counted with the messages not for
-this clock. A 2008-era device that sets it is not interoperable with
-Anyway Stream; this is declared, not planned to change.
-
 The cost of the 9.3.3 departure is the better clock's lock time before
 it serves: 2.9 s on loopback (below). The cost of the guard is up to 48 s
 without a master when a better clock heard only once or twice vanishes,
@@ -364,6 +357,15 @@ The server served 6.02 s after it started in every run. The follower's
 offset over 10 s after lock was a mean of -0.3 to +0.1 µs, largest 0.3
 to 0.8 µs. Loopback says nothing of a wire's path delay.
 
+### PTP messages Anyway Stream ignores
+
+In every mode, a PTP message whose transportSpecific bit 0 is set
+(IEEE 1588-2008 D.4, the mark of version 1 timestamping hardware; kept
+in 1588-2019 only as the C.4 option) is dropped as another SDO's,
+neither followed nor answered, and counted with the messages not for
+this clock. A 2008-era device that sets it is not interoperable with
+Anyway Stream; this is declared, not planned to change.
+
 ### PTP management
 
 A clock answers IEEE 1588-2019 clause 15 management messages in its
@@ -392,9 +394,10 @@ read-only and follows the rules from the review of SMPTE ER 1009:2023
   a response use other addressing than its request. The port is the
   request's (2008 D.2, 2019 C.2), so a manager need not hold port 320.
   A request whose sender's address is not known gets no answer.
-- A clock that only follows (`--no-serve`, ST 2059-2) gives clockClass
-  255 in DEFAULT_DATA_SET, the class of a slave-only clock (2008 Table 5,
-  2019 Table 4), and sends no Announce.
+- A clock that only follows (`--no-serve`, ST 2059-2, or a link that is
+  Wi-Fi, of a kind not known, or absent, where it never serves) gives
+  clockClass 255 in DEFAULT_DATA_SET, the class of a slave-only clock
+  (2008 Table 5, 2019 Table 4), and sends no Announce.
 - At most 8 answers a second go to one address (bursts of 16), and 64 a
   second in all; the rest are dropped.
 - Every message is counted: received, answered, NOT_SUPPORTED, ignored

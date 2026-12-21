@@ -2490,11 +2490,8 @@ fn spawn_receiver(
                             continue;
                         };
                         match clock.with_message(port, |clock| {
-                            let replies = clock.handle_message_from(
-                                message,
-                                arrival,
-                                addressing.source.map(|from| *from.ip()),
-                            );
+                            let replies =
+                                clock.handle_datagram_from(message, arrival, addressing.source);
                             (replies, clock.take_sync_measurement())
                         }) {
                             Some((replies, measurement)) => {
