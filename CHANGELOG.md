@@ -13,6 +13,16 @@ under them and stay as written.
 
 ## Unreleased
 
+### Added: network guide for operators
+
+[docs/network-guide.md](docs/network-guide.md): PTP-aware switches, leader-only
+ports, IGMP snooping with a querier, QoS (PTP at DSCP 46 in the top queue),
+management messages, spare ports, allow-lists and logging, Wi-Fi off, a
+separate control network, PTP blocked at guest and site edges, GNSS
+antenna siting and 802.1X; and opening the routing page by IP address from a
+Flatpak browser. Documentation only; claims not tested here are marked
+UNVERIFIED.
+
 ### Added: `anyway ptp query`, a read-only PTP management query
 
 `anyway ptp query [WHAT]...` sends PTP management GETs (IEEE 1588 clause

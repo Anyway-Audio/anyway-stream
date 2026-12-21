@@ -30,6 +30,7 @@ are in the [wiki](https://github.com/Anyway-Audio/anyway-stream/wiki).
 
 - [how-it-works.md](how-it-works.md): design notes and limits: playout, receiving without PTP, synchronisation failure, discovery, sleep and a lost interface, source filters, and what is not built yet.
 - [trust-and-the-network.md](trust-and-the-network.md): the trust model: what a host on the network can do and what is bounded.
+- [network-guide.md](network-guide.md): for operators: PTP-aware switches, leader-only ports, IGMP, QoS, spare ports, Wi-Fi, control network, site edges, GNSS antennas, 802.1X.
 - [robustness.md](robustness.md): the readers of network input, their limits, and what a hostile host can still do.
 - [crates.md](crates.md): the crates and tools in this repository.
 - [design/](design/mac-endpoint-service-design.md): design documents for work in progress.
