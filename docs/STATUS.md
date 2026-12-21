@@ -2,8 +2,8 @@
 
 Kept by the project manager session (the Linux laptop). Every session
 working on any of the three repositories reads this first and says here,
-through a pull request, what it has in flight. Last updated 2026-12-20
-(at main b029505, after #125, for the 0.1.0-beta.6 release).
+through a pull request, what it has in flight. Last updated 2026-12-21
+(at main 005b4e6, after #144, for the 0.1.0-beta.7 release).
 
 ## Who owns what
 
@@ -36,14 +36,21 @@ through a pull request, what it has in flight. Last updated 2026-12-20
 
 ## In flight
 
-What git shows at `b029505` (main after #125, which follows
-`v0.1.0-beta.5` at `db73de1`). Open pull requests: #93, the Windows card
+What git shows at `005b4e6` (main after #144, which follows
+`v0.1.0-beta.6` at `f4a8610`). Open pull requests: #93, the Windows card
 stage 2 and the claim/close fix (a draft), blocked on finding the cause of
-a receive stall; #128, PTP hardware timestamps on Linux; #129, the
-`anyway-ptp-servo` servos; #137, the shared `ptp::quality` and the other
-audit fixes; and Dependabot's #130 to #136. The repository was recreated; its pull
+a receive stall; #148, a short CI suite on pull requests; and Dependabot's
+#133, #134 and #136, left open by #142. The repository was recreated; its pull
 requests are numbered from #1 again, and the numbers #38 to #46 in older
 notes are those of the repository before.
+
+Merged between `v0.1.0-beta.6` and `v0.1.0-beta.7`: #128, PTP hardware
+timestamps on Linux; #129, `anyway-ptp-servo`; #137, the shared
+`ptp::quality` and the other audit fixes; #139, SAP hold times; #140 and
+#141, PTP management follow-ups and slave-only clockClass 255; #142,
+dependencies and MSRV 1.95; #143, `anyway ptp query`; #144, `anyway phc`;
+#145, `Input::probe`; #147, TS-DF and the 125 µs sender timing in CI; and,
+with no crate change, #146 (the network guide).
 
 Merged between `v0.1.0-beta.5` and `v0.1.0-beta.6`: #112, proto without
 the standard library; #113, `anyway receive` of both ST 2022-7 legs; #116,
@@ -115,6 +122,15 @@ stay as they are. It is published from `main` by `publish.yml` and tagged
 Its changes: PTP management GET, `--aes67-defaults`, the first master
 qualifying, the ER 1009 controls, both ST 2022-7 legs received, the
 media-level `c=`, proto without `std`, musl and iOS builds.
+`0.1.0-beta.7` (2026-12-21) moves the same five crates and
+`anyway-ptp-servo` to 0.1.0-beta.7 (`anyway-stream-proto` with additions
+only) and `anyway-dns` to 0.1.0-beta.4 (dependencies and MSRV only, no
+source change); the Mac card crates stay as they are. It is to be
+published from `main` by `publish.yml` and tagged `v0.1.0-beta.7` (and
+`anyway-dns-v0.1.0-beta.4`) on the commit published. Its changes: PTP
+hardware timestamps on Linux, the servos and `anyway phc`, `anyway ptp
+query`, `Input::probe`, TS-DF and the 125 µs sender timing in CI, the
+network guide, dependencies and MSRV 1.95.
 
 ## The sound cards' own track
 

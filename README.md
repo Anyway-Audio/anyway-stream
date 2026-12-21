@@ -23,22 +23,22 @@ The name: Dante wrote the *Inferno* first. This is the other end of the poem.
 ## Status
 
 On crates.io as a beta while it is tested against hardware: `anyway-stream`
-0.1.0-beta.6, with `anyway-stream-audio` 0.1.0-beta.6, `anyway-stream-proto`
-0.1.0-beta.6 and `anyway-dns` 0.1.0-beta.3. `anyway-stream-proto` and
+0.1.0-beta.7, with `anyway-stream-audio` 0.1.0-beta.7, `anyway-stream-proto`
+0.1.0-beta.7, `anyway-ptp-servo` 0.1.0-beta.7 and `anyway-dns` 0.1.0-beta.4. `anyway-stream-proto` and
 `anyway-dns` are frozen; `anyway-stream` and `anyway-stream-audio` may still
 change before the 1.0 release candidate ([docs/stability.md](docs/stability.md)).
 The sound cards stay alpha. The path is beta, then release candidates, then
 1.0, which needs ST 2110-30, ST 2022-7 and Windows support.
 
-New in 0.1.0-beta.6 ([CHANGELOG.md](CHANGELOG.md)): PTP clocks answer
-read-only management GETs (`pmc` reads them), `--aes67-defaults` takes
-AES67 Annex A's exact values, the first master must qualify before it is
-followed, and controls from SMPTE ER 1009 (a takeover needs two worse
-Announces; a grandmaster allow-list and a step guard, `--ptp-max-step`,
-both off by default); `anyway receive` takes every leg of a stream sent
-twice (ST 2022-7); a sent description writes `c=` in the media section
-too; `anyway-stream-proto` builds with no standard library; and the
-library builds for musl and for iOS.
+New in 0.1.0-beta.7 ([CHANGELOG.md](CHANGELOG.md)): PTP hardware
+timestamps on Linux, on by default where the card allows, with the
+`anyway-ptp-servo` servos (PI and Kalman) and `anyway phc` (`sys`, `gnss`,
+`offset`) in the roles of phc2sys and ts2phc; `anyway ptp query`, a
+read-only PTP management query; `Input::probe` reads an input device's
+channels without opening it; TS-DF on receive, and the 125 µs sender
+timing asserted in CI; a network guide for operators
+([docs/network-guide.md](docs/network-guide.md)); and dependency updates,
+with Rust 1.95 now needed.
 
 ## Install
 
@@ -49,12 +49,12 @@ into `~/.local/bin`, never running `sudo`:
 
     curl -fsSL https://raw.githubusercontent.com/Anyway-Audio/anyway-stream/main/scripts/install.sh -o install.sh
     less install.sh                   # read it first
-    sh install.sh                     # or: sh install.sh --version 0.1.0-beta.6 --prefix ~/apps/anyway
+    sh install.sh                     # or: sh install.sh --version 0.1.0-beta.7 --prefix ~/apps/anyway
 
 Or from crates.io, with Rust 1.95 or later and, on Linux, the ALSA
 development files (`alsa-lib-devel`, `libasound2-dev`):
 
-    cargo install anyway-cli@0.1.0-beta.6
+    cargo install anyway-cli@0.1.0-beta.7
 
 The binaries leave out the PipeWire sound card, and the Mac card needs its
 plug-in built from a clone. Every way to install, and what each leaves out:

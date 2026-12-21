@@ -13,6 +13,63 @@ under them and stay as written.
 
 ## Unreleased
 
+## Anyway Stream 0.1.0-beta.7 and the crates released with it (2026-12-21)
+
+PTP on the card: hardware timestamps on Linux, on by default where the
+card allows, with the new `anyway-ptp-servo` servos (PI and Kalman) behind
+`anyway phc`, our tools in the roles of phc2sys and ts2phc; `anyway ptp
+query`, a read-only management query; `Input::probe` in
+`anyway-stream-audio`; TS-DF on receive and the 125 µs sender timing
+asserted in CI; a network guide for operators; and dependency updates
+with the MSRV raised to Rust 1.95.
+
+### Versions of this release
+
+| Crate | Previous | This release |
+|---|---|---|
+| `anyway-stream` | 0.1.0-beta.6 | 0.1.0-beta.7 |
+| `anyway-stream-audio` | 0.1.0-beta.6 | 0.1.0-beta.7 (`Input::probe`) |
+| `anyway-stream-proto` | 0.1.0-beta.6 | 0.1.0-beta.7 (additions only: `ptp::quality`, `ts_df`) |
+| `anyway-ptp-servo` | 0.1.0-beta.6 (published by hand, ahead of this release) | 0.1.0-beta.7 (now a dependency of `anyway-stream`) |
+| `anyway-card-bridge` | 0.1.0-beta.6 | 0.1.0-beta.7 (follows `anyway-stream`) |
+| `anyway-cli` | 0.1.0-beta.6 | 0.1.0-beta.7 |
+| `anyway-dns` | 0.1.0-beta.3 | 0.1.0-beta.4 (no source change: its manifest needs Rust 1.95 and takes if-addrs 0.16 and windows-sys 0.61; no API change) |
+| `anyway-card-layout` | 0.1.0-alpha.5 | unchanged |
+| `anyway-card` | 0.1.0-alpha.6 | unchanged |
+
+`anyway-dns` takes a new number although its code is the same: with the
+exact pins, `anyway-stream` 0.1.0-beta.7 against 0.1.0-beta.3 would build
+with if-addrs 0.13 and windows-sys 0.59 under `anyway-dns`, a set never
+tested together. Anyway Control pins `anyway-dns` too, and moves its pin
+to `=0.1.0-beta.4` to be built in one tree with this release.
+
+Pull requests since 0.1.0-beta.6: #128 (PTP hardware timestamps on
+Linux, and steering the card's clock), #129 (`anyway-ptp-servo`), #137
+(one base: `ptp::quality`, the 0xFFFF variance, Android on the Linux
+clock, the doctor's leader), #139 (SAP hold times), #140 and #141 (PTP
+management answers to the request's port, NULL SET and COMMAND,
+slave-only clockClass 255), #142 (dependencies, MSRV 1.95), #143
+(`anyway ptp query`), #144 (`anyway phc`), #145 (`Input::probe`), #146
+(network guide, docs only), #147 (TS-DF, the 125 µs sender timing in CI).
+
+Hardware: what each change was measured on is in its entry below. The
+release's own hardware checks (docs/RELEASING.md, "Hardware checks") are
+recorded in the release note, each run or not run.
+
+### The semver report, read
+
+`cargo semver-checks` 0.52.0 against crates.io (`scripts/semver-report.sh`):
+no break in `anyway-dns`, `anyway-stream-proto`, `anyway-stream-audio`,
+`anyway-ptp-servo` or `anyway-card-layout`. In `anyway-stream` it reports
+one:
+
+- **Breaking**, for code that needs them to be unwind-safe only:
+  `PtpService` and `SendSession` no longer implement `UnwindSafe` or
+  `RefUnwindSafe` (`auto_trait_impl_removed`). The clock's shared state
+  now holds the card's clock and controls for hardware timestamps (#128)
+  as trait objects. Code that moves either into `std::panic::catch_unwind`
+  wraps it in `AssertUnwindSafe`. `Send` and `Sync` are unchanged.
+
 ### Added: `anyway phc`, the card-clock tools in the roles of phc2sys and ts2phc (Linux)
 
 Three commands for a network card's PTP hardware clock, written from the
@@ -256,6 +313,10 @@ runners, which do not deliver it).
 
 Every crate needs Rust 1.95 or later, `anyway-dns` and
 `anyway-stream-proto` included (was 1.88; `anyway-dns` 1.85).
+
+Dependencies updated with it (#142): aes 0.9.4, if-addrs 0.16
+(`anyway-dns`, `anyway-stream`), toml 1 (`anyway-cli`) and windows-sys
+0.61 (`anyway-dns`, `anyway-stream`). No code change.
 
 ## Anyway Stream 0.1.0-beta.6 and the crates released with it (2026-12-20)
 
@@ -2828,6 +2889,38 @@ Moved here from the README's "Changes" section on 2026-12-19, unchanged but for 
 Older entries below use the names of their time (`paradiso`, `paradiso-proto`,
 `paradiso-dns`, `paradiso-audio`, the `paradiso` command); the names are
 listed under "Renamed" in [CHANGELOG.md](CHANGELOG.md).
+
+### 0.1.0-beta.7
+
+What changed in 0.1.0-beta.7 (see [CHANGELOG.md](CHANGELOG.md); `anyway-dns` moves to 0.1.0-beta.4 for its dependencies and MSRV only, `anyway-ptp-servo` is a dependency of `anyway-stream` now, and the Mac card crates are unchanged):
+
+- Added: PTP hardware timestamps on Linux, on by default where the card
+  allows (`--ptp-hardware-timestamps auto|off|required`), and steering the
+  card's clock (`--ptp-steer-card-clock`, opt-in) (#128).
+- Added: `anyway-ptp-servo`, a PI and a Kalman servo behind one trait,
+  with a simulator and linuxptp log replay (#129).
+- Added: `anyway phc sys`, `gnss` and `offset`, in the roles of phc2sys
+  and ts2phc (Linux), and `anyway_stream::phc_tools` (#144).
+- Added: `anyway ptp query`, read-only PTP management GETs (#143).
+- Added: `Input::probe` in `anyway-stream-audio` (#145).
+- Added: TS-DF on receive (`ReceiveCounts::ts_df_ns`,
+  `anyway_stream_proto::ts_df`), and the 125 µs sender timing asserted in
+  CI (#147).
+- Added: `anyway_stream_proto::ptp::quality`, the clock quality shared
+  across the Anyway programs (#137).
+- Changed: PTP management answers go to the request's port; NULL SET and
+  COMMAND are answered; a slave-only clock reports clockClass 255
+  (#140, #141).
+- Changed: SAP sessions are held for ten of their sender's intervals
+  (#139).
+- Fixed: a variance that cannot be stated is 0xFFFF; Android takes the
+  Linux clock path; `anyway doctor` names the leader Anyway would follow
+  (#137).
+- Changed: MSRV 1.95, and dependency updates (#142).
+- Added: docs/network-guide.md (#146).
+- **Breaking** for code that needs them to be unwind-safe only:
+  `PtpService` and `SendSession` are no longer `UnwindSafe` or
+  `RefUnwindSafe` (#128).
 
 ### 0.1.0-beta.6
 
