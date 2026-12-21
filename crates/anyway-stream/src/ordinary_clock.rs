@@ -3057,6 +3057,17 @@ impl OrdinaryClock {
         }
     }
 
+    /// The last Sync of the master followed measured since this was last
+    /// asked, for a servo steering the network card's clock: only while
+    /// following, locked, and not holding a step back
+    /// ([`ClockConfig::max_step_ns`]), so that the card is steered to the
+    /// time this clock gives and to nothing else.
+    pub(crate) fn take_sync_measurement(&mut self) -> Option<crate::follower::SyncMeasurement> {
+        let measurement = self.follower.take_measurement()?;
+        (self.role == Role::Follower && self.step_hold.is_none() && self.follower.locked())
+            .then_some(measurement)
+    }
+
     /// The map from local time to PTP time: this clock's own when master,
     /// the followed clock's once locked, otherwise nothing. While a slew is
     /// under way ([`PtpEvent::Slewing`]) it is the followed clock's less

@@ -20,6 +20,35 @@
 //! same two sockets receive and send, so messages carry the PTP ports as
 //! their source.
 //!
+//! **Hardware timestamps.** On Linux, where the network card has a PTP
+//! hardware clock and this program may use it
+//! ([`PtpConfig::hardware_timestamps`], on by default where possible),
+//! the card stamps event messages both ways instead: arrivals in the
+//! socket's control messages, departures read back from its error queue
+//! by the number the kernel gives each datagram. The card's stamps are
+//! brought onto the local clock through a reading of both clocks taken
+//! just after ([`crate::timestamping::PhcMap`]), so the clock below runs
+//! on the local clock as ever. An event message from another machine
+//! without the card's stamp is not used; one from another PTP program on
+//! this machine (heard back over loopback, which no card stamps) is timed
+//! in software, and so is a Delay_Req to such a master, counted apart;
+//! one the card's filter is not meant to stamp is timed in software and
+//! not counted. When the card stops stamping (8 in a row), its setting is
+//! read and set again if another program changed it; if it still does
+//! not, `auto` falls back to software stamps until it stamps again
+//! (`required` keeps refusing and says it is failing). The card's setting
+//! is the whole card's: one in place is only kept or widened, a one-step
+//! one never replaced, and it is changed only after every other check has
+//! passed ([`crate::timestamping::plan`]). A departure whose stamp does not come within 20 ms is
+//! counted ([`PtpService::hardware_status`]), and a Sync's Follow_Up then
+//! carries its software stamp, as without (IEEE 1588-2019 7.3.8.3 asks
+//! for the Follow_Up; mixing the two clocks for that one Sync departs
+//! from 7.3.4.3's recommendation). With [`PtpConfig::steer_card_clock`],
+//! the card's clock is steered to the time followed and the media clock
+//! read from it once held there. Elsewhere, or when the card or the
+//! system refuses, the software stamps below are used and
+//! [`PtpService::hardware_refusal`] says why.
+//!
 //! **Timestamps.** Arrivals are stamped by the kernel where it agrees
 //! ([`PtpService::kernel_timestamps`]). Departures are software stamps
 //! taken by this program: a Sync's departure is the midpoint of two
@@ -96,6 +125,8 @@ use crate::ordinary_clock::{
 };
 use crate::ring::Snapshot;
 use crate::sleep::{self, SleepCursor, SleepMonitor};
+use crate::timestamping::service::{ArrivalTime, DepartureTime, Hardware};
+pub use crate::timestamping::{HardwareStatus, HardwareTimestamps, Refusal as HardwareRefusal};
 
 /// How often the sending thread looks for work.
 const POLL_INTERVAL: Duration = Duration::from_millis(2);
@@ -286,6 +317,20 @@ pub struct PtpConfig {
     /// `None`, the default, follows every step. Change it while running
     /// with [`PtpService::set_max_step`].
     pub max_step_ns: Option<i64>,
+    /// Whether to use the network card's hardware timestamps
+    /// ([`crate::timestamping`]): [`HardwareTimestamps::Auto`] by default,
+    /// which uses them where the card offers them and the system allows
+    /// it (Linux), and stamps in software otherwise
+    /// ([`PtpService::hardware_refusal`] says why).
+    pub hardware_timestamps: HardwareTimestamps,
+    /// Steer the card's PTP hardware clock to the time followed, and give
+    /// the media clock from it once it is held there (within 10 µs of the
+    /// time followed; otherwise the time followed is given, as without).
+    /// Off by default: the card's clock may be another program's to steer
+    /// (ptp4l, phc2sys), and steering it needs write access to
+    /// `/dev/ptpN`. Only with hardware timestamps; while this clock serves,
+    /// the card's clock is left to run at its last frequency.
+    pub steer_card_clock: bool,
 }
 
 impl PtpConfig {
@@ -302,6 +347,8 @@ impl PtpConfig {
             on_link_only: false,
             allowed_grandmasters: None,
             max_step_ns: None,
+            hardware_timestamps: HardwareTimestamps::Auto,
+            steer_card_clock: false,
         }
     }
 
@@ -354,6 +401,10 @@ struct Plan {
     /// clock is kept by a time service, read again each second
     /// ([`SYNC_RECHECK_NS`]): when the clock serves the system's time.
     tracks_system_sync: bool,
+    /// [`PtpConfig::hardware_timestamps`].
+    hardware_timestamps: HardwareTimestamps,
+    /// [`PtpConfig::steer_card_clock`].
+    steer_card_clock: bool,
 }
 
 /// How often a clock serving the system's time asks again whether the
@@ -389,6 +440,8 @@ impl Plan {
             own_time: system_time(),
             on_link_only: false,
             tracks_system_sync: false,
+            hardware_timestamps: HardwareTimestamps::Auto,
+            steer_card_clock: false,
         }
     }
 
@@ -431,6 +484,8 @@ impl Plan {
             own_time: config.own_time.unwrap_or_else(system_time),
             on_link_only: config.on_link_only,
             tracks_system_sync: config.own_time.is_none(),
+            hardware_timestamps: config.hardware_timestamps,
+            steer_card_clock: config.steer_card_clock,
         }
     }
 }
@@ -497,6 +552,10 @@ pub struct TestNetwork {
 /// be read without the lock.
 struct Shared {
     clock: Mutex<OrdinaryClock>,
+    /// The card's hardware stamps and clock, when used.
+    hardware: Option<Arc<Hardware>>,
+    /// Why hardware stamps are not used, when they are not.
+    hardware_refusal: Option<HardwareRefusal>,
     /// Whether there is a time to give, then the three parts of the
     /// [`ClockModel`].
     model: Snapshot<4>,
@@ -889,6 +948,8 @@ impl Shared {
         let status = StatusSnapshot::of(&status, domain).to_words();
         Shared {
             clock: Mutex::new(clock),
+            hardware: None,
+            hardware_refusal: None,
             model: Snapshot::new([0; 4]),
             status: Snapshot::new(status),
             quality: Snapshot::new([0]),
@@ -973,9 +1034,15 @@ impl Shared {
         let stale = port
             .is_some_and(|port| recording || self.drain[port_index(port)].load(Ordering::SeqCst));
         let result = (!stale).then(|| f(&mut clock));
-        // Still under the lock, so writes to the snapshots take turns.
-        self.model.write(ClockModel::to_words(clock.clock()));
         let mut status = clock.status();
+        let model = match &self.hardware {
+            Some(hardware) if status.role == Role::Follower => {
+                hardware.media_model(clock.clock(), local_now_ns())
+            }
+            _ => clock.clock(),
+        };
+        // Still under the lock, so writes to the snapshots take turns.
+        self.model.write(ClockModel::to_words(model));
         status.resumes = self.acked.load(Ordering::SeqCst);
         self.jitter
             .store(status.follower.jitter_ns.to_bits(), Ordering::Relaxed);
@@ -999,6 +1066,15 @@ impl Shared {
             self.quality.write(quality);
         }
         result
+    }
+
+    /// Whether `message` is one of this clock's own, heard back (its
+    /// sourcePortIdentity's clock is this one's).
+    fn is_own(&self, message: &[u8]) -> bool {
+        message.get(20..28).is_some_and(|clock| {
+            u64::from_be_bytes(clock.try_into().expect("eight bytes"))
+                == self.own_clock.load(Ordering::Relaxed)
+        })
     }
 
     /// For a receiving thread before it reads: discards what is queued on
@@ -1064,9 +1140,10 @@ pub struct Advertised {
     pub quality: ClockQuality,
 }
 
-/// How the arrival of a PTP message is timestamped. Departures are
-/// always stamped in software, after the send returns. More kinds may
-/// come.
+/// How PTP event messages are timestamped. With [`Timestamping::Software`]
+/// and [`Timestamping::Kernel`] departures are stamped in software, around
+/// the send; with [`Timestamping::Hardware`] both ways by the card. More
+/// kinds may come.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Timestamping {
@@ -1077,6 +1154,10 @@ pub enum Timestamping {
     /// card (`SO_TIMESTAMPNS` on Linux and macOS): free of the thread's
     /// delay, not of the network card's and the driver's.
     Kernel,
+    /// The network card stamps event messages both ways on its own clock
+    /// (its PTP hardware clock), and the stamps are brought onto the local
+    /// clock ([`crate::timestamping`]): free of the driver's delays too.
+    Hardware,
 }
 
 /// What a host shows of this machine's PTP clock, and what an Anyway Route
@@ -1483,6 +1564,8 @@ struct Sockets {
     event: UdpSocket,
     general: UdpSocket,
     network: Network,
+    /// When set, the event socket's departures are stamped by the card.
+    hardware: Option<Arc<Hardware>>,
 }
 
 impl Sockets {
@@ -1507,6 +1590,64 @@ impl Sockets {
                     }
                     _ => (SocketAddrV4::new(self.network.group, port), transmit.bytes),
                 };
+                let hardware = self
+                    .hardware
+                    .as_ref()
+                    .filter(|_| transmit.port == Port::Event);
+                if let Some(hardware) = hardware {
+                    // Every send on this socket is numbered by the kernel,
+                    // so they are made one at a time, under the lock.
+                    let mut keys = recover(&hardware.keys);
+                    let before = local_now_ns();
+                    let sent = socket.send_to(&bytes, to);
+                    let after = local_now_ns();
+                    if sent.is_err() {
+                        continue;
+                    }
+                    let kind = bytes.first().map_or(0, |b| b & 0x0f);
+                    let sequence = bytes
+                        .get(30..32)
+                        .map_or(0, |b| u16::from_be_bytes([b[0], b[1]]));
+                    let key = keys.sent(kind, sequence, transmit.report.is_some());
+                    let Some(report) = transmit.report else {
+                        hardware.drain(socket, &mut keys);
+                        continue;
+                    };
+                    // A Delay_Req to a master on this machine, whose Syncs
+                    // are timed in software (heard back over loopback), is
+                    // timed in software too, so that both ways are on one
+                    // clock.
+                    let to_local_master =
+                        matches!(report, crate::ordinary_clock::Sent::DelayReq(_))
+                            && hardware.any_local_source(after)
+                            && clock
+                                .with(|clock| clock.status().follower.master)
+                                .is_some_and(|master| {
+                                    let mut id = [0u8; 10];
+                                    id[..8].copy_from_slice(&master.clock.0);
+                                    id[8..].copy_from_slice(&master.port.to_be_bytes());
+                                    hardware.is_local_source(id, after)
+                                });
+                    match hardware.departure_time(socket, &mut keys, key, before, to_local_master) {
+                        DepartureTime::Card(left) => {
+                            next.extend(clock.with(|clock| clock.sent(report, left)))
+                        }
+                        DepartureTime::Software => next
+                            .extend(clock.with(|clock| clock.sent_between(report, before, after))),
+                        // A Sync's Follow_Up must still go (IEEE 1588-2019
+                        // 7.3.8.3): with the software stamp, counted. A
+                        // Delay_Req's measurement is dropped.
+                        DepartureTime::Missed
+                            if matches!(report, crate::ordinary_clock::Sent::Sync(_)) =>
+                        {
+                            next.extend(
+                                clock.with(|clock| clock.sent_between(report, before, after)),
+                            )
+                        }
+                        DepartureTime::Missed => {}
+                    }
+                    continue;
+                }
                 let before = local_now_ns();
                 let sent = socket.send_to(&bytes, to);
                 let after = local_now_ns();
@@ -1695,6 +1836,23 @@ impl PtpService {
         // Only event messages are timed, but stamping both costs nothing.
         let kernel_timestamps = net::enable_rx_timestamps(&event);
         net::enable_rx_timestamps(&general);
+        // The card's stamps for event messages, where it gives them.
+        let (hardware, hardware_refusal) = match crate::timestamping::service::start(
+            interface,
+            &event,
+            plan.hardware_timestamps,
+            plan.clock.master_capable && !plan.clock.profile.follow_only(),
+            plan.steer_card_clock,
+        ) {
+            Ok(hardware) => (Some(Arc::new(hardware)), None),
+            Err(why) if plan.hardware_timestamps == HardwareTimestamps::Required => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!("hardware timestamps were required: {}", why.explain()),
+                ))
+            }
+            Err(why) => (None, Some(why)),
+        };
 
         let mut config = plan.clock;
         // Two processes on one card that start in the same instant still
@@ -1703,7 +1861,10 @@ impl PtpService {
         let mut ordinary = OrdinaryClock::new(config, plan.own_time);
         // For CLOCK_DESCRIPTION (management): the port's addresses.
         ordinary.set_port_addresses(interface, net::hardware_address(interface));
-        let clock = Arc::new(Shared::new_on(ordinary, config.domain, monitor));
+        let mut shared = Shared::new_on(ordinary, config.domain, monitor);
+        shared.hardware = hardware.clone();
+        shared.hardware_refusal = hardware_refusal;
+        let clock = Arc::new(shared);
         clock
             .interface_index
             .store(arrivals.index.unwrap_or(0), Ordering::Relaxed);
@@ -1716,6 +1877,7 @@ impl PtpService {
             event: event.try_clone()?,
             general: general.try_clone()?,
             network,
+            hardware,
         });
 
         spawn_receiver(
@@ -1765,7 +1927,16 @@ impl PtpService {
                     let mut reset_due = false;
                     let mut retry = Retry::new();
                     let mut sync_checked = local_now_ns();
+                    let mut card_read = local_now_ns();
                     while !stop.load(Ordering::Relaxed) {
+                        // The card's clock read eight times a second, so
+                        // that the media clock read from it stays fresh.
+                        if let Some(hardware) = &sockets.hardware {
+                            if local_now_ns().saturating_sub(card_read) >= 125_000_000 {
+                                card_read = local_now_ns();
+                                hardware.refresh(card_read);
+                            }
+                        }
                         if tracks_system_sync
                             && local_now_ns().saturating_sub(sync_checked) >= SYNC_RECHECK_NS
                         {
@@ -2137,6 +2308,32 @@ impl PtpService {
         self.clock.with(|clock| clock.accept_step(local_now_ns()));
     }
 
+    /// How event messages are timestamped.
+    pub fn timestamping(&self) -> Timestamping {
+        if self.clock.hardware.is_some() {
+            Timestamping::Hardware
+        } else if self.kernel_timestamps {
+            Timestamping::Kernel
+        } else {
+            Timestamping::Software
+        }
+    }
+
+    /// What the network card does for this clock, when its hardware
+    /// timestamps are used ([`PtpConfig::hardware_timestamps`]).
+    pub fn hardware_status(&self) -> Option<HardwareStatus> {
+        self.clock
+            .hardware
+            .as_ref()
+            .map(|hardware| hardware.status())
+    }
+
+    /// Why the card's hardware timestamps are not used, when they are
+    /// not: a host should say it once.
+    pub fn hardware_refusal(&self) -> Option<HardwareRefusal> {
+        self.clock.hardware_refusal
+    }
+
     /// What a host shows of this clock, and what an Anyway Route engine
     /// reports as its clock property ([`ClockProperty`]).
     pub fn clock_property(&self) -> ClockProperty {
@@ -2151,11 +2348,7 @@ impl PtpService {
             path_delay_ns: status.follower.path_delay_ns.filter(|_| following),
             jitter_ns: following.then_some(status.follower.jitter_ns),
             steadiness: status.steadiness,
-            timestamping: if self.kernel_timestamps {
-                Timestamping::Kernel
-            } else {
-                Timestamping::Software
-            },
+            timestamping: self.timestamping(),
             advertised: self.advertised(),
         }
     }
@@ -2274,14 +2467,39 @@ fn spawn_receiver(
                             clock.unchecked.fetch_add(1, Ordering::Relaxed);
                         }
                         let message = &buf[..received.length];
-                        match clock.with_message(port, |clock| {
-                            clock.handle_datagram_from(
+                        // With the card's stamps, an event message is timed
+                        // by the card's stamp (IEEE 1588-2019 7.3.4.3),
+                        // brought onto the local clock; one from a PTP
+                        // program on this machine, which no card stamps,
+                        // in software (see `Hardware::arrival_time`).
+                        let arrival = match (&clock.hardware, port) {
+                            (Some(hardware), Port::Event) => match hardware.arrival_time(
                                 message,
+                                received.hardware_ns,
                                 received.arrival_ns,
-                                addressing.source,
-                            )
+                                addressing.source.map(|from| *from.ip()),
+                                clock.is_own(message),
+                            ) {
+                                ArrivalTime::At(local) => Some(local),
+                                ArrivalTime::Drop => None,
+                            },
+                            _ => Some(received.arrival_ns),
+                        };
+                        let Some(arrival) = arrival else {
+                            clock.discarded.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        };
+                        match clock.with_message(port, |clock| {
+                            let replies =
+                                clock.handle_datagram_from(message, arrival, addressing.source);
+                            (replies, clock.take_sync_measurement())
                         }) {
-                            Some(replies) => {
+                            Some((replies, measurement)) => {
+                                if let (Some(hardware), Some(measurement)) =
+                                    (&clock.hardware, measurement)
+                                {
+                                    hardware.measured(measurement);
+                                }
                                 clock.classify(message);
                                 sockets.send(
                                     &clock,

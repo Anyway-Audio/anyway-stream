@@ -13,6 +13,42 @@ under them and stay as written.
 
 ## Unreleased
 
+### Added: hardware PTP timestamps (Linux)
+
+On a network card with a PTP hardware clock (Raspberry Pi 5, CM4, CM5
+built-in ports; Intel i210, i226), PTP event messages are now stamped by
+the card both ways (`SO_TIMESTAMPING`, departures read back from the
+socket's error queue), and the stamps brought onto the local clock
+through readings of the card's clock (`PTP_SYS_OFFSET_PRECISE` or
+`PTP_SYS_OFFSET_EXTENDED`). Everything else runs as before.
+
+- **On by default where possible** (`PtpConfig::hardware_timestamps`,
+  `--ptp-hardware-timestamps auto|off|required`): the card must be set up
+  to stamp (`cap_net_admin`, or set up already) and `/dev/ptpN` readable;
+  otherwise software stamps, as before, and `PtpService::hardware_refusal`
+  says why. `required` does not start without them. macOS, iOS and
+  Windows keep the software path. A setting another program put on the
+  card is only kept or widened, a one-step one never replaced, and the
+  card is changed only after every other check passed; a setting that
+  cannot be read is never written.
+- **Self-healing**: when the card stops stamping, its setting is read and
+  set again; if it still does not, `auto` falls back to software stamps
+  until it stamps again (`required` reports it failing). Messages from
+  other PTP programs on the same machine are timed in software.
+- **Known gap:** a follower on the same machine as a clock serving with
+  the card's stamps gets Follow_Ups with the card's departure stamps but
+  Delay_Resps with software ones, so its offset carries the card's
+  latency (a few microseconds). Followers on other machines are not
+  affected.
+- **Steering the card's clock** (opt-in, `PtpConfig::steer_card_clock`,
+  `--ptp-steer-card-clock`): a PI servo holds it to the time followed, and
+  the media clock is read from it while it agrees within 10 µs.
+- `PtpService::timestamping`, `PtpService::hardware_status`,
+  `Timestamping::Hardware`, `net::Received::hardware_ns`, the
+  `timestamping` module (capabilities, the choice, the servo interface),
+  and `anyway ptp --measure`. Additive. Measured on a Raspberry Pi 5 following a house leader: |offset|
+  median 92 ns with the card's stamps against 227 ns in software.
+
 ### Changed: PTP management answers the request's port, and NULL SET and COMMAND
 
 - Answers go to the UDP port the request came from (IEEE 1588-2008 D.2,

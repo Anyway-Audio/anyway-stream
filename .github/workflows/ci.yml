@@ -38,8 +38,11 @@ jobs:
       # together. Packages installed by dnf below are still the current ones.
       image: fedora:45@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c
       # NET_ADMIN: the pmc step below adds an address to the container's own
-      # loopback (its network namespace; nothing outside it).
-      options: --cap-add=SYS_NICE --cap-add=NET_ADMIN --ulimit rtprio=99
+      # loopback, and the timestamps step a veth pair (its network
+      # namespace; nothing outside it). accept_local: a veth end takes the
+      # other end's datagrams, whose source is an address of this
+      # namespace too (the container's /proc/sys is read-only, so set here).
+      options: --cap-add=SYS_NICE --cap-add=NET_ADMIN --ulimit rtprio=99 --sysctl net.ipv4.conf.default.accept_local=1
     steps:
       - name: Packages
         run: dnf install -y --setopt=install_weak_deps=False git curl gcc pkgconf-pkg-config alsa-lib-devel pipewire-devel clang-devel linuxptp iproute
@@ -163,6 +166,27 @@ jobs:
           ip addr add 192.0.2.1/32 dev lo
           cargo test -p anyway-stream --features test-hooks --test pmc_interop -- --ignored --nocapture --test-threads=1
           ip addr del 192.0.2.1/32 dev lo
+      # Timestamps on a card without a hardware clock: a veth pair in the
+      # container's namespace (documentation addresses, RFC 5737). Its
+      # driver stamps departures in software, read back from the error
+      # queue by key as a card's are; the PTP service refuses hardware
+      # stamps there, uses software ones, and will not start when they are
+      # required. A PTP hardware clock cannot be had in CI: the choice of
+      # it from a card's stated capabilities is tested in the library's
+      # own tests (timestamping::tests), and the hardware path itself on
+      # the bench. Seconds.
+      - name: PTP timestamps over a veth pair
+        env:
+          ANYWAY_STREAM_VETH_TESTS: "198.51.100.1,198.51.100.2"
+        run: |
+          ip link add anyway-va type veth peer name anyway-vb
+          ip addr add 198.51.100.1/24 dev anyway-va
+          ip addr add 198.51.100.2/24 dev anyway-vb
+          ip link set anyway-va up
+          ip link set anyway-vb up
+          cargo test -p anyway-stream --lib a_veth_pair_stamps_in_software_both_ways -- --ignored --nocapture
+          cargo test -p anyway-stream --test hardware_timestamps -- --ignored --nocapture
+          ip link del anyway-va
       # A Cortex-M4F target has no `std`, so a `std` use in either crate
       # (or in a dependency it gains) fails the build. Both need `alloc`.
       - name: anyway-dns and anyway-stream-proto build without the standard library
