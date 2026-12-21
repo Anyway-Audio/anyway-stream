@@ -162,7 +162,7 @@ IEEE 802.1X lets a switch let a device onto a port only after it proves who it i
 
 ## Opening the routing page from a Flatpak browser
 
-Browsers installed as Flatpak packages (for example Chrome from Fedora's Flatpak) cannot resolve `.local` names. The reason is that the sandbox cannot reach the host's multicast DNS (UNVERIFIED in detail). Opening a `.local` address for the routing page (Anyway Route's page, for example `http://engine.local:PORT/`) fails with a name error. The same page works in a browser installed the ordinary way.
+Browsers installed as Flatpak packages (for example Chrome from Fedora's Flatpak) cannot resolve `.local` names. The reason is that the sandbox cannot reach the host's multicast DNS (UNVERIFIED in detail). Opening a `.local` address for the routing page (Anyway Route's page, for example `http://NAME.local:PORT/`) fails with a name error. The same page works in a browser installed the ordinary way.
 
 Open the page by IP address instead:
 
