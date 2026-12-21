@@ -174,6 +174,9 @@ fn lost_pulses_bring_holdover_then_free_running() {
     let mut s = Sim::new(
         GnssConfig {
             holdover_max_ns: 60 * NS,
+            // The limit by time, not by the bound (a crystal's bound
+            // passes 1 µs within half a minute).
+            holdover_limit_ns: 100_000.0,
             receiver_accuracy_ns: Some(20.0),
             ..GnssConfig::default()
         },

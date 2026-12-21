@@ -60,8 +60,27 @@ pub enum Action {
     SetFrequency(f64),
 }
 
+/// The Kalman servo's oscillator model for a card's clock or a system
+/// clock: an uncompensated crystal, whose frequency wanders far more than
+/// the servo's defaults assume (they suit a disciplined network leader).
+///
+/// Measured on a Raspberry Pi 5 (its system clock against its Ethernet
+/// PHC, 2026-12-21, from phc2sys's own run): the free frequency's Allan
+/// deviation rises as the square root of τ from about 8 s on, 14 ppb at
+/// 64 s, 20 ppb at 128 s: random-walk FM of about 1.75 × 10⁻⁹ at 1 s,
+/// sixty times the default's 3 × 10⁻¹¹. With the default the filter
+/// believed its frequency too long and the offset wandered by hundreds
+/// of ns (median 59 to 179 ns against phc2sys's 18). These figures put
+/// the model a little above what was measured, as the filter does worse
+/// when the clock wanders more than it thinks than less (simulated with
+/// the measured noise: 11 ns median, phc2sys's PI 13 ns).
+pub const CRYSTAL_WFM_ADEV_1S: f64 = 1e-9;
+/// See [`CRYSTAL_WFM_ADEV_1S`].
+pub const CRYSTAL_RWFM_ADEV_1S: f64 = 3e-9;
+
 /// A servo of the kind asked for, with the step policy given, starting
-/// from the frequency adjustment set now.
+/// from the frequency adjustment set now. The Kalman servo models a
+/// crystal ([`CRYSTAL_RWFM_ADEV_1S`]).
 pub fn make_servo(
     kind: ServoKind,
     steps: StepPolicy,
@@ -80,6 +99,8 @@ pub fn make_servo(
         ServoKind::Kalman => Box::new(KalmanServo::new(
             KalmanConfig {
                 steps,
+                wfm_adev_1s: CRYSTAL_WFM_ADEV_1S,
+                rwfm_adev_1s: CRYSTAL_RWFM_ADEV_1S,
                 ..KalmanConfig::default()
             },
             source,
