@@ -31,11 +31,21 @@ under them and stay as written.
   1588-e2e`, `1588-p2p`): IEEE 1588-2008 Annex J's two default profiles
   at their default values (a Sync a second, Announces every 2 s, receipt
   time-out 3, priority1 128, the profile identifiers in
-  CLOCK_DESCRIPTION). Only logMinPdelayReqInterval of their ranges can be
-  set.
+  CLOCK_DESCRIPTION). Every range J.3.2 and J.4.2 give can be set:
+  `PtpConfig::intervals` (`PortIntervals`: logAnnounceInterval 0 to 4,
+  logSyncInterval -1 to 1, logMinDelayReqInterval 0 to 5,
+  announceReceiptTimeout 2 to 10), or `--ptp-announce-interval`,
+  `--ptp-sync-interval`, `--ptp-delay-req-interval` and
+  `--ptp-announce-timeout`. A value outside its range, or any under
+  another profile, is refused with the reason. With a configured
+  time-out, a clock that may serve listens that many of its own Announce
+  intervals (at least 6 s) before it does.
 - portDS through management gives delayMechanism, peerMeanPathDelay and
   logMinPdelayReqInterval as they are (they were E2E, 0 and 0); `anyway
-  ptp query` names the two profiles. `ClockStatus::peer_delay`
+  ptp query` names the two profiles. meanLinkDelay is the least of the
+  last 16 link delays, a negative one taken as 0 (how-it-works.md says
+  why; IEEE 1588 leaves the filter to the implementation).
+  `ClockStatus::peer_delay`
   (`PeerDelayStatus`) gives the link delay, the peer, the rate ratio and
   the counts; `anyway ptp` prints the link and `--measure` its numbers.
 - `anyway-stream-proto`: `ptp::Message::{PdelayReq, PdelayResp,

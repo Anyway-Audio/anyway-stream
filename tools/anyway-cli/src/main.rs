@@ -53,7 +53,7 @@ use anyway_stream::proto::sdp::{LeftOut, Limit, RefClock, Sdp, StreamInfo};
 use anyway_stream::proto::text::shown;
 use anyway_stream::ptp_service::{
     DelayMechanism, GrandmasterQuality, HardwareRefusal, HardwareTimestamps, PeerDelayStatus,
-    PtpConfig, PtpOptions, PtpProfile, PtpService, Timestamping,
+    PortIntervals, PtpConfig, PtpOptions, PtpProfile, PtpService, Timestamping,
 };
 use anyway_stream::receive_session::{
     Health, OnSyncFailure, ReadCursor, ReceiveClock, ReceiveOptions, ReceiveSession, ReceiveTarget,
@@ -132,6 +132,9 @@ static PTP_STEER_CARD: AtomicBool = AtomicBool::new(false);
 static PTP_DELAY_MECHANISM: AtomicU8 = AtomicU8::new(0);
 /// Set from `--ptp-pdelay-interval` once.
 static PTP_PDELAY_LOG: AtomicU8 = AtomicU8::new(0);
+/// Set from `--ptp-announce-interval`, `--ptp-sync-interval`,
+/// `--ptp-delay-req-interval` and `--ptp-announce-timeout` once.
+static PTP_INTERVALS: std::sync::OnceLock<PortIntervals> = std::sync::OnceLock::new();
 
 /// What `--ptp-delay-mechanism` takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -316,6 +319,25 @@ struct Cli {
     #[arg(long, global = true, value_name = "LOG",
           value_parser = clap::value_parser!(u8).range(0..=5))]
     ptp_pdelay_interval: Option<u8>,
+    /// Under --ptp-profile 1588-e2e or 1588-p2p only: Announces every
+    /// 2^LOG seconds when serving, 0 to 4 (IEEE 1588-2008 J.3.2, J.4.2)
+    /// [default: 1]
+    #[arg(long, global = true, value_name = "LOG", allow_negative_numbers = true)]
+    ptp_announce_interval: Option<i8>,
+    /// Under 1588-e2e or 1588-p2p only: Syncs every 2^LOG seconds when
+    /// serving, -1 to 1 [default: 0]
+    #[arg(long, global = true, value_name = "LOG", allow_negative_numbers = true)]
+    ptp_sync_interval: Option<i8>,
+    /// Under 1588-e2e or 1588-p2p only: the Delay_Req interval stated to
+    /// followers when serving (logMinDelayReqInterval), 2^LOG seconds, 0
+    /// to 5 [default: 0]
+    #[arg(long, global = true, value_name = "LOG", allow_negative_numbers = true)]
+    ptp_delay_req_interval: Option<i8>,
+    /// Under 1588-e2e or 1588-p2p only: a master is lost N of its Announce
+    /// intervals after its last, and this machine listens N of its own
+    /// before it serves (announceReceiptTimeout), 2 to 10 [default: 3]
+    #[arg(long, global = true, value_name = "N")]
+    ptp_announce_timeout: Option<u8>,
     /// This machine's PTP clock identity, as eight hex bytes
     /// (02-00-00-FF-FE-00-00-01). By default it comes from the network
     /// card when --grandmaster is given, so it is the same on every run
@@ -910,6 +932,7 @@ fn run(cli: Cli) -> Result<()> {
         Ordering::Relaxed,
     );
     PTP_PDELAY_LOG.store(cli.ptp_pdelay_interval.unwrap_or(0), Ordering::Relaxed);
+    let _ = PTP_INTERVALS.set(cli_intervals(&cli));
     let lookup = match (cli.dns_domain, cli.dns_server) {
         (Some(domain), server) => {
             let server = match server {
@@ -1361,6 +1384,19 @@ fn profile_flags_refused(cli: &Cli, profile: PtpProfile, domain: u8) -> Option<S
                 .into(),
         );
     }
+    if let Some(refusal) = cli_intervals(cli).refusal(profile) {
+        // Named by flag, with the data set field it sets.
+        let mut said = refusal;
+        for (field, flag) in [
+            ("logAnnounceInterval", "--ptp-announce-interval"),
+            ("logSyncInterval", "--ptp-sync-interval"),
+            ("logMinDelayReqInterval", "--ptp-delay-req-interval"),
+            ("announceReceiptTimeout", "--ptp-announce-timeout"),
+        ] {
+            said = said.replace(field, &format!("{flag} ({field})"));
+        }
+        return Some(said);
+    }
     if profile == PtpProfile::Aes67Media {
         return domain_refused(profile, domain);
     }
@@ -1418,7 +1454,21 @@ fn ptp_config_with_profile(
         _ => None,
     };
     config.log_min_pdelay_req_interval = PTP_PDELAY_LOG.load(Ordering::Relaxed) as i8;
+    if let Some(intervals) = PTP_INTERVALS.get() {
+        config.intervals = *intervals;
+    }
     config
+}
+
+/// The portDS values asked for by flag (`--ptp-announce-interval` and the
+/// others), for IEEE 1588's default profiles.
+fn cli_intervals(cli: &Cli) -> PortIntervals {
+    let mut intervals = PortIntervals::default();
+    intervals.log_announce_interval = cli.ptp_announce_interval;
+    intervals.log_sync_interval = cli.ptp_sync_interval;
+    intervals.log_min_delay_req_interval = cli.ptp_delay_req_interval;
+    intervals.announce_receipt_timeout = cli.ptp_announce_timeout;
+    intervals
 }
 
 /// The step guard for `--ptp-max-step` given as `ms` milliseconds: off
@@ -5561,6 +5611,58 @@ mod tests {
             let profile = cli_profile(&cli);
             assert!(profile_flags_refused(&cli, profile, 0).is_some());
         }
+    }
+
+    #[test]
+    fn port_interval_flags_are_taken_under_the_1588_profiles_within_their_ranges() {
+        let refused = |args: &[&str]| {
+            let cli = Cli::try_parse_from([&["anyway"], args].concat()).expect("parses");
+            let profile = cli_profile(&cli);
+            profile_flags_refused(&cli, profile, 0)
+        };
+        let edges = [
+            (["--ptp-announce-interval", "0"], true),
+            (["--ptp-announce-interval", "4"], true),
+            (["--ptp-announce-interval", "5"], false),
+            (["--ptp-sync-interval", "-1"], true),
+            (["--ptp-sync-interval", "1"], true),
+            (["--ptp-sync-interval", "-2"], false),
+            (["--ptp-delay-req-interval", "5"], true),
+            (["--ptp-delay-req-interval", "-1"], false),
+            (["--ptp-announce-timeout", "2"], true),
+            (["--ptp-announce-timeout", "10"], true),
+            (["--ptp-announce-timeout", "1"], false),
+            (["--ptp-announce-timeout", "11"], false),
+        ];
+        for profile in ["1588-e2e", "1588-p2p"] {
+            for (flag, taken) in edges {
+                let why = refused(&["--ptp-profile", profile, "ptp", flag[0], flag[1]]);
+                assert_eq!(why.is_none(), taken, "{profile} {flag:?}: {why:?}");
+                if let Some(why) = why {
+                    assert!(why.contains("is outside") && why.contains(flag[0]), "{why}");
+                }
+            }
+        }
+        let why = refused(&["ptp", "--ptp-sync-interval", "0"]).expect("refused under aes67");
+        assert!(
+            why.contains("only under IEEE 1588's default profiles"),
+            "{why}"
+        );
+        let cli = Cli::try_parse_from([
+            "anyway",
+            "--ptp-profile",
+            "1588-e2e",
+            "ptp",
+            "--ptp-sync-interval",
+            "-1",
+            "--ptp-announce-timeout",
+            "10",
+        ])
+        .unwrap();
+        let intervals = cli_intervals(&cli);
+        assert_eq!(intervals.log_sync_interval, Some(-1));
+        assert_eq!(intervals.announce_receipt_timeout, Some(10));
+        assert_eq!(intervals.log_announce_interval, None);
     }
 
     #[test]

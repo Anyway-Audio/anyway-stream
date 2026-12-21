@@ -116,6 +116,7 @@ use anyway_stream_proto::ptp::{self, Announce, ClockIdentity, PortIdentity};
 use socket2::SockRef;
 
 use crate::clock::{ClockModel, ClockSource};
+pub use crate::follower::PortIntervals;
 pub use crate::follower::{GrandmasterQuality, PtpProfile};
 use crate::link::{LinkChange, Membership, Retry};
 use crate::net::{self, local_now_ns, LinkKind};
@@ -350,6 +351,14 @@ pub struct PtpConfig {
     /// second) by default, 0 to 5 (IEEE 1588-2008 J.4.2; AES67-2023 Table
     /// A.1); another value is refused ([`PtpService::start_with`]).
     pub log_min_pdelay_req_interval: i8,
+    /// portDS.logAnnounceInterval, logSyncInterval, logMinDelayReqInterval
+    /// and announceReceiptTimeout under IEEE 1588's default profiles
+    /// ([`PtpProfile::Ieee1588E2E`], [`PtpProfile::Ieee1588P2P`]), within
+    /// the ranges IEEE 1588-2008 J.3.2 and J.4.2 give: each `None` (the
+    /// default) for the profile's default. A value out of its range, or
+    /// any value under another profile, is refused
+    /// ([`PortIntervals::refusal`], [`PtpService::start_with`]).
+    pub intervals: PortIntervals,
 }
 
 impl PtpConfig {
@@ -370,6 +379,7 @@ impl PtpConfig {
             steer_card_clock: false,
             delay_mechanism: None,
             log_min_pdelay_req_interval: DEFAULT_LOG_MIN_PDELAY_REQ_INTERVAL,
+            intervals: PortIntervals::default(),
         }
     }
 
@@ -499,6 +509,7 @@ impl Plan {
             answers_management: config.answers_management,
             delay_mechanism: config.delay_mechanism,
             log_min_pdelay_req_interval: config.log_min_pdelay_req_interval,
+            intervals: config.intervals,
             ..clock
         };
         Plan {
@@ -543,7 +554,7 @@ fn profile_refusal(config: &PtpConfig) -> Option<String> {
             config.log_min_pdelay_req_interval
         ));
     }
-    None
+    config.intervals.refusal(profile)
 }
 
 /// Where a service's messages go: the PTP groups and ports, except in tests.
@@ -3089,6 +3100,49 @@ mod tests {
                 assert_eq!(legacy.clock.ptp_minor_version, 0, "{options:?}");
             }
         }
+    }
+
+    /// IEEE 1588-2008 J.3.2, J.4.2: the port values configured are taken
+    /// on the edges of their ranges and carried into the clock; one past
+    /// an edge, or any under another profile, is refused with the reason.
+    #[test]
+    fn port_intervals_are_checked_and_carried_into_the_clock() {
+        for profile in [PtpProfile::Ieee1588E2E, PtpProfile::Ieee1588P2P] {
+            let mut config = PtpConfig::follow(0);
+            config.profile = profile;
+            config.intervals.log_announce_interval = Some(4);
+            config.intervals.log_sync_interval = Some(-1);
+            config.intervals.log_min_delay_req_interval = Some(5);
+            config.intervals.announce_receipt_timeout = Some(2);
+            assert_eq!(profile_refusal(&config), None);
+            let plan = Plan::new(&config, LinkKind::Wired, port_identity(3), true);
+            assert_eq!(plan.clock.intervals, config.intervals);
+            assert_eq!(plan.clock.log_announce_interval(), 4);
+            assert_eq!(plan.clock.log_sync_interval(), -1);
+            assert_eq!(plan.clock.log_min_delay_req_interval(), 5);
+            assert_eq!(plan.clock.announce_receipt_timeout(), 2);
+            let mut past = config;
+            past.intervals.log_sync_interval = Some(2);
+            let why = profile_refusal(&past).expect("refused");
+            assert!(
+                why.contains("logSyncInterval 2 is outside -1 to 1"),
+                "{why}"
+            );
+            let mut past = config;
+            past.intervals.announce_receipt_timeout = Some(11);
+            let why = profile_refusal(&past).expect("refused");
+            assert!(
+                why.contains("announceReceiptTimeout 11 is outside 2 to 10"),
+                "{why}"
+            );
+        }
+        let mut aes67 = PtpConfig::follow(0);
+        aes67.intervals.log_sync_interval = Some(0);
+        let why = profile_refusal(&aes67).expect("refused");
+        assert!(
+            why.contains("only under IEEE 1588's default profiles"),
+            "{why}"
+        );
     }
 
     #[test]

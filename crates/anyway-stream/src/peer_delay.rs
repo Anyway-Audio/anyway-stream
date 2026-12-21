@@ -44,7 +44,10 @@
 //! - The link delay given (portDS.meanLinkDelay, 8.2.15.3.3, and to the
 //!   follower for currentDS.meanDelay, 11.4.2 f) is the smallest of the
 //!   last 16 measurements within 128 s, as the request-response delay is,
-//!   since queueing only adds delay.
+//!   since queueing only adds delay; a negative one, a timestamp's error,
+//!   is taken as 0. 1588 sets no filter: 11.4.2 computes one exchange, and
+//!   1588-2019's informative A.5.3.3 and A.7 leave averaging to the
+//!   implementation.
 //! - The other mechanism's messages (a Delay_Req on a port of this mode,
 //!   or a Pdelay_Req on a request-response port) are not answered, and
 //!   are counted ([`PeerDelayStatus::other_mechanism`]): a port is

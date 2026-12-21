@@ -403,9 +403,8 @@ How the P2P port works, by clause:
   ordinary clock need not correct for the rate; it is done because the
   turnaround of a software peer can be a millisecond, where 100 ppm is
   100 ns. A ratio beyond 0.1 % of 1 is not used.
-- A link delay outside -1 ms to 10 ms is refused, and below 0 taken as
-  0; the least of the last 16 (at most 128 s) is the meanLinkDelay
-  given, as the request-response mechanism's path delay is filtered.
+- A link delay outside -1 ms to 10 ms is refused. See "How meanLinkDelay
+  is filtered" below for the rest.
 - An answer that does not match the request (sequenceId, domain,
   requestingPortIdentity), comes after 1 s, or comes from a second port
   is refused, and a request answered by two ports is not used (11.4.3,
@@ -427,16 +426,65 @@ How the P2P port works, by clause:
   `link_delay_ns`, `last_link_delay_ns` and `neighbor_rate_ppm`.
 - `card` (macOS) uses the request-response mechanism only.
 
+How meanLinkDelay is filtered: each exchange gives one link delay.
+One below 0 is taken as 0, since a link cannot have a negative delay:
+such a figure is the error of a software timestamp, often the departure
+stamp taken a little after the message really left. The meanLinkDelay
+given (portDS, `PeerDelayStatus::mean_link_delay_ns`) is the least of
+the last 16 taken (within at most 128 s), and the follower filters it
+again as it filters a request-response path delay. The least, not the
+mean, because a host's scheduling and a switch's queues only ever add
+delay to an exchange, so the smallest one seen lately is the closest to
+the wire's own. A real change of the link (a new cable or switch path) is
+seen within 16 exchanges. IEEE 1588 sets no filter for meanLinkDelay:
+11.4.2 gives the computation of a single exchange, and 1588-2019's
+informative Annex A says that delay fluctuation can be reduced by
+averaging (A.5.3.3) and that the averaging algorithm is outside the
+standard's scope (A.7). The averageMeanLinkDelay of 1588-2019's
+optional performance monitoring (Annex J, J.2, Table J.2) is a 15-minute
+record, not a filter, and is not kept here. On
+loopback with software stamps the least is often 0; on a wire with
+hardware stamps it is expected to be the link's delay, but that has not
+been measured yet.
+
 `--ptp-profile 1588-e2e` and `1588-p2p` are IEEE 1588-2008's two default
-profiles (J.3 and J.4), at their default values: domain 0, logSyncInterval
-0 (a Sync a second), logAnnounceInterval 1, announceReceiptTimeout 3,
+profiles (J.3 and J.4). Their defaults are domain 0, logSyncInterval 0 (a
+Sync a second), logAnnounceInterval 1, announceReceiptTimeout 3,
 priority1 128 (as `--aes67-defaults`: when serving by quality and with
 `--grandmaster`), logMinDelayReqInterval or logMinPdelayReqInterval 0,
 and the delay request-response or the peer delay mechanism. The profile
 identifier in CLOCK_DESCRIPTION is 00-1B-19-00-01-00 or 00-1B-19-00-02-00.
-Of the ranges J.3.2 and J.4.2 give, only logMinPdelayReqInterval's (0 to
-5) can be set: the Announce and Sync intervals, the receipt time-out and
-logMinDelayReqInterval stay at their defaults under these profiles.
+Every range J.3.2 and J.4.2 give can be configured
+(`PtpConfig::intervals`, `PortIntervals`; the flags in
+[COMMAND.md](COMMAND.md)):
+
+| portDS field | Flag | Range | Default |
+|---|---|---|---|
+| logAnnounceInterval | `--ptp-announce-interval` | 0 to 4 | 1 |
+| logSyncInterval | `--ptp-sync-interval` | -1 to 1 | 0 |
+| logMinDelayReqInterval | `--ptp-delay-req-interval` | 0 to 5 (J.3.2; taken under J.4 too) | 0 |
+| announceReceiptTimeout | `--ptp-announce-timeout` | 2 to 10 | 3 |
+| logMinPdelayReqInterval | `--ptp-pdelay-interval` | 0 to 5 (J.4.2; under every profile) | 0 |
+
+A value outside its range is refused with the reason. So is any of the
+first four under another profile, since the AES67 and ST 2059-2 modes
+keep their own values. What each one does:
+- The Announce and Sync intervals are the ones the clock states and
+  sends at when it serves.
+- logMinDelayReqInterval is stated in its Delay_Resps, and its
+  followers' Delay_Reqs average one an interval (IEEE 1588-2019
+  9.5.11.2).
+- announceReceiptTimeout sets how many of a master's intervals it is
+  kept after its last Announce, plus the random part (9.2.6.12). It
+  also sets how long a clock that may serve listens before serving:
+  that many of its own Announce intervals (9.2.6.12), and never less
+  than the 6 s it always listens. So at logAnnounceInterval 0 with a
+  time-out of 2 it still listens 6 s, and at 4 with 10 it listens
+  160 s.
+
+All of these are read back through PORT_DATA_SET. They are tested at
+both ends of every range, in the library's simulation and its
+configuration checks, and through the command's flags.
 
 Tested: in the library's simulation (two clocks on P2P ports lock with
 the link as the path delay; E2E and P2P ports do not measure each

@@ -10,6 +10,8 @@
 //! a link delay it gives is within the bounds it takes (-1 ms to 10 ms)
 //! and never negative; a neighbor rate ratio within 0.1 % of 1; it never
 //! sends a Delay_Req, and answers at most one Pdelay_Req a message.
+//! Half the inputs run under IEEE 1588's P2P default profile with its
+//! port intervals drawn, out of range ones included.
 
 #![no_main]
 
@@ -35,6 +37,14 @@ fuzz_target!(|data: &[u8]| {
     };
     config.delay_mechanism = Some(DelayMechanism::P2P);
     config.log_min_pdelay_req_interval = ((mode >> 1) % 6) as i8;
+    // Under IEEE 1588's P2P default profile, with its port values drawn
+    // (out of range ones included: the clock holds them to their ranges).
+    if mode & 0x80 != 0 {
+        config.profile = anyway_stream::ptp_service::PtpProfile::Ieee1588P2P;
+        config.intervals.log_announce_interval = Some((mode >> 4) as i8 % 7 - 1);
+        config.intervals.log_sync_interval = Some((mode >> 2) as i8 % 5 - 2);
+        config.intervals.announce_receipt_timeout = Some(mode % 13);
+    }
     let mut clock = OrdinaryClock::new(config, ClockModel::fixed(0, 1_000_000_000_000));
     let mut now: i64 = 0;
     let mut rest = rest;

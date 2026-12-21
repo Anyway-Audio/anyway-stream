@@ -339,6 +339,120 @@ impl PtpProfile {
     }
 }
 
+/// portDS.logAnnounceInterval's range under IEEE 1588's default profiles
+/// (IEEE 1588-2008 J.3.2, J.4.2).
+pub const J_LOG_ANNOUNCE_INTERVAL: std::ops::RangeInclusive<i8> = 0..=4;
+/// portDS.logSyncInterval's range under them (J.3.2, J.4.2).
+pub const J_LOG_SYNC_INTERVAL: std::ops::RangeInclusive<i8> = -1..=1;
+/// portDS.logMinDelayReqInterval's range (J.3.2).
+pub const J_LOG_MIN_DELAY_REQ_INTERVAL: std::ops::RangeInclusive<i8> = 0..=5;
+/// portDS.announceReceiptTimeout's range (J.3.2, J.4.2).
+pub const J_ANNOUNCE_RECEIPT_TIMEOUT: std::ops::RangeInclusive<u8> = 2..=10;
+
+/// The portDS values a port under IEEE 1588's default profiles
+/// ([`PtpProfile::Ieee1588E2E`], [`PtpProfile::Ieee1588P2P`]) can be
+/// given within the ranges IEEE 1588-2008 J.3.2 and J.4.2 set: each
+/// `None` (the default) for the profile's default. Under another profile
+/// every field must be `None` ([`PortIntervals::refusal`]).
+/// logMinPdelayReqInterval is set apart, under every profile
+/// (`log_min_pdelay_req_interval` in the clock's and service's configs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct PortIntervals {
+    /// portDS.logAnnounceInterval: Announces every 2^this seconds when
+    /// serving. 0 to 4; 1 by default.
+    pub log_announce_interval: Option<i8>,
+    /// portDS.logSyncInterval: Syncs every 2^this seconds when serving.
+    /// -1 to 1; 0 by default.
+    pub log_sync_interval: Option<i8>,
+    /// portDS.logMinDelayReqInterval: the Delay_Req interval this clock
+    /// states in its Delay_Resps when serving, and so the one its
+    /// followers keep to at least (IEEE 1588-2019 9.5.11.2). 0 to 5 (the
+    /// J.3.2 range, taken under J.4 too); 0 by default.
+    pub log_min_delay_req_interval: Option<i8>,
+    /// portDS.announceReceiptTimeout: a master is lost this many of its
+    /// Announce intervals after its last (plus a random part, 9.2.6.12),
+    /// and a clock that may serve listens this many of its own before it
+    /// does. 2 to 10; 3 by default.
+    pub announce_receipt_timeout: Option<u8>,
+}
+
+impl PortIntervals {
+    /// Why these values are refused under `profile`: a value outside its
+    /// range, or any value under a profile other than IEEE 1588's default
+    /// ones. `None` when they are taken.
+    pub fn refusal(&self, profile: PtpProfile) -> Option<String> {
+        let given = [
+            ("logAnnounceInterval", self.log_announce_interval.is_some()),
+            ("logSyncInterval", self.log_sync_interval.is_some()),
+            (
+                "logMinDelayReqInterval",
+                self.log_min_delay_req_interval.is_some(),
+            ),
+            (
+                "announceReceiptTimeout",
+                self.announce_receipt_timeout.is_some(),
+            ),
+        ];
+        if !matches!(profile, PtpProfile::Ieee1588E2E | PtpProfile::Ieee1588P2P) {
+            let named: Vec<&str> = given.iter().filter(|g| g.1).map(|g| g.0).collect();
+            return (!named.is_empty()).then(|| {
+                format!(
+                    "{} can be set only under IEEE 1588's default profiles \
+                     (1588-e2e, 1588-p2p); the {} profile keeps its own",
+                    named.join(", "),
+                    profile.name()
+                )
+            });
+        }
+        fn outside<T: PartialOrd + std::fmt::Display + Copy>(
+            name: &str,
+            value: Option<T>,
+            range: &std::ops::RangeInclusive<T>,
+            clause: &str,
+        ) -> Option<String> {
+            let value = value?;
+            (!range.contains(&value)).then(|| {
+                format!(
+                    "{name} {value} is outside {} to {}, the range IEEE 1588-2008 {clause} gives",
+                    range.start(),
+                    range.end()
+                )
+            })
+        }
+        outside(
+            "logAnnounceInterval",
+            self.log_announce_interval,
+            &J_LOG_ANNOUNCE_INTERVAL,
+            "J.3.2 and J.4.2",
+        )
+        .or_else(|| {
+            outside(
+                "logSyncInterval",
+                self.log_sync_interval,
+                &J_LOG_SYNC_INTERVAL,
+                "J.3.2 and J.4.2",
+            )
+        })
+        .or_else(|| {
+            outside(
+                "logMinDelayReqInterval",
+                self.log_min_delay_req_interval,
+                &J_LOG_MIN_DELAY_REQ_INTERVAL,
+                "J.3.2",
+            )
+        })
+        .or_else(|| {
+            outside(
+                "announceReceiptTimeout",
+                self.announce_receipt_timeout,
+                &J_ANNOUNCE_RECEIPT_TIMEOUT,
+                "J.3.2 and J.4.2",
+            )
+        })
+    }
+}
+
 /// The Delay_Req interval kept, log seconds: never faster than 8 a
 /// second, and never faster than the master states. A path delay changes
 /// rarely, and the first request after a fresh lock goes out at once
@@ -1074,15 +1188,18 @@ impl Gaps {
     /// only lengthen it. ST 2059-2: three of its intervals, no floor (the
     /// master followed is timed by its [`HeldInterval`]); the master
     /// followed is given a random part of up to one interval more
-    /// (IEEE 1588-2019 9.2.6.12, [`Follower::receipt_extra_ns`]).
-    fn timeout_ns(&self, profile: PtpProfile, stated_log: i8) -> i64 {
+    /// (IEEE 1588-2019 9.2.6.12, [`Follower::receipt_extra_ns`]). Under
+    /// AES67's Annex A defaults and IEEE 1588's default profiles, three
+    /// of them, or `receipt` when it is given (a configured
+    /// portDS.announceReceiptTimeout, [`PortIntervals`]).
+    fn timeout_ns(&self, profile: PtpProfile, receipt: Option<u8>, stated_log: i8) -> i64 {
         let interval = announce_interval_ns(profile, stated_log, self.largest());
         match profile {
             PtpProfile::Aes67Media => {
                 (ANNOUNCE_RECEIPT_TIMEOUT * interval).max(MIN_RECEIPT_TIMEOUT_NS)
             }
             PtpProfile::Aes67Defaults | PtpProfile::Ieee1588E2E | PtpProfile::Ieee1588P2P => {
-                AES67_ANNEX_A_RECEIPT_TIMEOUT * interval
+                receipt.map_or(AES67_ANNEX_A_RECEIPT_TIMEOUT, i64::from) * interval
             }
             PtpProfile::St2059_2 => ST2059_2_RECEIPT_TIMEOUT * interval,
         }
@@ -1125,7 +1242,7 @@ impl Heard {
         // Only a clock that may serve has a guard, and only under AES67.
         let follower = self
             .gaps
-            .timeout_ns(PtpProfile::Aes67Media, self.stated_log);
+            .timeout_ns(PtpProfile::Aes67Media, None, self.stated_log);
         if self.gaps.0.len() < GAPS_TO_TRUST {
             follower.max(CAUTIOUS_WAIT_NS)
         } else {
@@ -1575,6 +1692,10 @@ pub struct Follower {
     /// How the path delay is measured: by Delay_Req here (E2E), or given
     /// by the port's peer delay mechanism ([`Follower::link_delay`], P2P).
     mechanism: crate::peer_delay::DelayMechanism,
+    /// portDS.announceReceiptTimeout when configured
+    /// ([`PortIntervals::announce_receipt_timeout`]): the profile's
+    /// otherwise.
+    receipt_timeout: Option<u8>,
     master: Option<Master>,
     /// minorVersionPTP (the high four bits of header octet 1) of the last
     /// Announce of the master followed, and that master. Shown only; no
@@ -1746,6 +1867,7 @@ impl Follower {
             profile,
             // P2P only when its clock gives it link delays.
             mechanism: crate::peer_delay::DelayMechanism::E2E,
+            receipt_timeout: None,
             master: None,
             master_minor: None,
             foreign: Vec::new(),
@@ -1807,6 +1929,15 @@ impl Follower {
     /// P2P), when it sends none.
     pub(crate) fn set_delay_mechanism(&mut self, mechanism: crate::peer_delay::DelayMechanism) {
         self.mechanism = mechanism;
+    }
+
+    /// Takes a master as lost `receipt` of its Announce intervals after
+    /// its last (portDS.announceReceiptTimeout, IEEE 1588-2019 9.2.6.12),
+    /// plus the random part, under the profiles whose time-out is a plain
+    /// count of intervals: AES67's Annex A defaults and IEEE 1588's
+    /// default profiles. Under the others it is ignored.
+    pub(crate) fn set_receipt_timeout(&mut self, receipt: Option<u8>) {
+        self.receipt_timeout = receipt;
     }
 
     /// The last Sync measured since this was last asked, if any.
@@ -2006,7 +2137,10 @@ impl Follower {
             }
         }
         record.dropped = false;
-        record.timeout_ns = record.gaps.timeout_ns(self.profile, header.log_interval);
+        record.timeout_ns =
+            record
+                .gaps
+                .timeout_ns(self.profile, self.receipt_timeout, header.log_interval);
         record.announce = announce;
         record.flags = header.flags;
         record.stated_log = header.log_interval;
@@ -2118,14 +2252,19 @@ impl Follower {
             candidate
                 .gaps
                 .push(now_ns.saturating_sub(candidate.last_seen_ns));
-            let held = candidate
-                .gaps
-                .timeout_ns(self.profile, candidate.interval.log);
+            let held = candidate.gaps.timeout_ns(
+                self.profile,
+                self.receipt_timeout,
+                candidate.interval.log,
+            );
             candidate
                 .interval
                 .stated(self.profile, header.log_interval, now_ns, held);
             let log = candidate.interval.log;
-            candidate.timeout_ns = candidate.gaps.timeout_ns(self.profile, log);
+            candidate.timeout_ns =
+                candidate
+                    .gaps
+                    .timeout_ns(self.profile, self.receipt_timeout, log);
             let gaps = candidate.gaps.clone();
             let extra = self.receipt_extra_ns(log, &gaps);
             let Some((candidate, _)) = self.candidate.as_mut() else {
@@ -2168,7 +2307,7 @@ impl Follower {
             let record = self.foreign.iter().find(|f| f.port == header.source);
             let gaps = record.map(|f| f.gaps.clone()).unwrap_or_default();
             let interval = HeldInterval::start(self.profile, header.log_interval, now_ns);
-            let timeout_ns = gaps.timeout_ns(self.profile, interval.log);
+            let timeout_ns = gaps.timeout_ns(self.profile, self.receipt_timeout, interval.log);
             let receipt_extra_ns = self.receipt_extra_ns(interval.log, &gaps);
             let next = Master {
                 port: header.source,
@@ -2206,12 +2345,16 @@ impl Follower {
             return;
         };
         master.gaps.push(now_ns.saturating_sub(master.last_seen_ns));
-        let held = master.gaps.timeout_ns(self.profile, master.interval.log);
+        let held = master
+            .gaps
+            .timeout_ns(self.profile, self.receipt_timeout, master.interval.log);
         master
             .interval
             .stated(self.profile, header.log_interval, now_ns, held);
         let log = master.interval.log;
-        master.timeout_ns = master.gaps.timeout_ns(self.profile, log);
+        master.timeout_ns = master
+            .gaps
+            .timeout_ns(self.profile, self.receipt_timeout, log);
         let gaps = master.gaps.clone();
         let extra = self.receipt_extra_ns(log, &gaps);
         let Some(master) = self.master.as_mut() else {
@@ -3087,7 +3230,7 @@ impl Follower {
         if let Some((port, (announce, flags), last_seen_ns, gaps, stated_log)) = best {
             self.foreign.retain(|f| f.port != port);
             let interval = HeldInterval::start(self.profile, stated_log, now_ns);
-            let timeout_ns = gaps.timeout_ns(self.profile, interval.log);
+            let timeout_ns = gaps.timeout_ns(self.profile, self.receipt_timeout, interval.log);
             let receipt_extra_ns = self.receipt_extra_ns(interval.log, &gaps);
             self.master = Some(Master {
                 port,
@@ -6418,6 +6561,147 @@ pub(crate) mod tests {
         /// held ([`HeldInterval`]).
         fn announces_for(log: i8) -> u16 {
             (4 + 4 * S / interval_ns(log)) as u16
+        }
+
+        /// IEEE 1588-2008 J.3.2, J.4.2: announceReceiptTimeout configured
+        /// at either end of its range, 2 and 10, sets how many of the
+        /// master's intervals it is kept (plus the random part of up to
+        /// one, 9.2.6.12); left unset, 3.
+        #[test]
+        fn a_configured_receipt_timeout_sets_when_the_master_is_lost() {
+            for profile in [PtpProfile::Ieee1588E2E, PtpProfile::Ieee1588P2P] {
+                for (receipt, n) in [(Some(2u8), 2i64), (Some(10), 10), (None, 3)] {
+                    let log = 1;
+                    let interval = interval_ns(log);
+                    let kept_at = |after: i64| {
+                        let mut follower = Follower::with_profile(127, port(99), profile);
+                        follower.set_receipt_timeout(receipt);
+                        follower.seed_receipt_extra(1);
+                        let count = 8u16;
+                        for k in 0..count {
+                            follower.handle_message(
+                                &announce_in(127, 1, log, k),
+                                i64::from(k) * interval,
+                            );
+                        }
+                        let last = i64::from(count - 1) * interval;
+                        follower.poll_delay_req(last + after);
+                        follower.status().master.is_some()
+                    };
+                    assert!(
+                        kept_at(n * interval),
+                        "{profile:?} {receipt:?}: kept {n} intervals"
+                    );
+                    assert!(
+                        !kept_at((n + 1) * interval + 1),
+                        "{profile:?} {receipt:?}: lost after {} intervals",
+                        n + 1
+                    );
+                }
+            }
+        }
+
+        /// The ranges IEEE 1588-2008 J.3.2 and J.4.2 give, at each edge:
+        /// taken on it, refused one beyond it; and nothing taken under a
+        /// profile other than those two.
+        #[test]
+        fn port_intervals_are_taken_within_annex_j_ranges_only() {
+            let with = |f: &dyn Fn(&mut PortIntervals)| {
+                let mut i = PortIntervals::default();
+                f(&mut i);
+                i
+            };
+            let cases: [(&str, PortIntervals, bool); 16] = [
+                (
+                    "announce 0",
+                    with(&|i| i.log_announce_interval = Some(0)),
+                    true,
+                ),
+                (
+                    "announce 4",
+                    with(&|i| i.log_announce_interval = Some(4)),
+                    true,
+                ),
+                (
+                    "announce -1",
+                    with(&|i| i.log_announce_interval = Some(-1)),
+                    false,
+                ),
+                (
+                    "announce 5",
+                    with(&|i| i.log_announce_interval = Some(5)),
+                    false,
+                ),
+                ("sync -1", with(&|i| i.log_sync_interval = Some(-1)), true),
+                ("sync 1", with(&|i| i.log_sync_interval = Some(1)), true),
+                ("sync -2", with(&|i| i.log_sync_interval = Some(-2)), false),
+                ("sync 2", with(&|i| i.log_sync_interval = Some(2)), false),
+                (
+                    "delay req 0",
+                    with(&|i| i.log_min_delay_req_interval = Some(0)),
+                    true,
+                ),
+                (
+                    "delay req 5",
+                    with(&|i| i.log_min_delay_req_interval = Some(5)),
+                    true,
+                ),
+                (
+                    "delay req -1",
+                    with(&|i| i.log_min_delay_req_interval = Some(-1)),
+                    false,
+                ),
+                (
+                    "delay req 6",
+                    with(&|i| i.log_min_delay_req_interval = Some(6)),
+                    false,
+                ),
+                (
+                    "timeout 2",
+                    with(&|i| i.announce_receipt_timeout = Some(2)),
+                    true,
+                ),
+                (
+                    "timeout 10",
+                    with(&|i| i.announce_receipt_timeout = Some(10)),
+                    true,
+                ),
+                (
+                    "timeout 1",
+                    with(&|i| i.announce_receipt_timeout = Some(1)),
+                    false,
+                ),
+                (
+                    "timeout 11",
+                    with(&|i| i.announce_receipt_timeout = Some(11)),
+                    false,
+                ),
+            ];
+            for profile in [PtpProfile::Ieee1588E2E, PtpProfile::Ieee1588P2P] {
+                assert_eq!(PortIntervals::default().refusal(profile), None);
+                for (name, intervals, taken) in cases {
+                    let why = intervals.refusal(profile);
+                    assert_eq!(why.is_none(), taken, "{profile:?} {name}: {why:?}");
+                    if let Some(why) = why {
+                        assert!(
+                            why.contains("is outside") && why.contains("IEEE 1588-2008 J."),
+                            "{why}"
+                        );
+                    }
+                }
+            }
+            for profile in [
+                PtpProfile::Aes67Media,
+                PtpProfile::Aes67Defaults,
+                PtpProfile::St2059_2,
+            ] {
+                assert_eq!(PortIntervals::default().refusal(profile), None);
+                let why = cases[0].1.refusal(profile).expect("refused");
+                assert!(
+                    why.contains("logAnnounceInterval can be set only under"),
+                    "{why}"
+                );
+            }
         }
 
         #[test]
