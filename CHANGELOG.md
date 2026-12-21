@@ -13,6 +13,17 @@ under them and stay as written.
 
 ## Unreleased
 
+### Added: `Input::probe` (anyway-stream-audio)
+
+- **`Input::probe(part)`** reads an input device's channels (and the line
+  `Input::description` would say) from its default configuration, building
+  and starting no stream: the device's input stays off, and on a Mac no
+  microphone indicator comes on. For a program that needs a device's inputs
+  before any send takes them; Anyway Route will use it instead of opening the
+  device at start. It finds the device as `Input::open` does, and fails as it
+  does when the device is not found, will not give its configuration or has
+  no input channels. `InputProbe` holds what it reads.
+
 ### Added: network guide for operators
 
 [docs/network-guide.md](docs/network-guide.md): PTP-aware switches, leader-only
