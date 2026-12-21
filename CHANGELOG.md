@@ -24,7 +24,12 @@ under them and stay as written.
   2^`log_min_pdelay_req_interval` s (`--ptp-pdelay-interval`, 0 by
   default, 0 to 5), answers every Pdelay_Req two-step whether following
   or serving, reads one-step and both kinds of two-step answers, and
-  corrects the peer's turnaround by the neighbor rate ratio. A P2P port
+  corrects the peer's turnaround by the neighbor rate ratio (beyond
+  11.4.2, which does not ask for it; the effect is at most the
+  turnaround times |ratio - 1|, halved). A request answered by more than
+  one port is not used, whatever order the answers come in (each answer
+  waits for its 1 s window to end), and then no answer is used until 16
+  requests in a row are answered by one port (11.4.3 c 2). A P2P port
   answers no Delay_Req and an E2E port no Pdelay_Req. The default stays
   E2E. Not on `card`.
 - `PtpProfile::Ieee1588E2E` and `PtpProfile::Ieee1588P2P` (`--ptp-profile

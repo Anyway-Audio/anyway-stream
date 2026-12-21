@@ -3208,6 +3208,8 @@ impl OrdinaryClock {
                 group: Group::PeerDelay,
             });
         }
+        // An answer is used once its window is over, here.
+        self.take_link_delay();
         self.note_followed(now_ns);
         self.update_role(now_ns);
         if self.role != Role::Master {
@@ -6771,7 +6773,11 @@ mod tests {
             assert_eq!(peer.peer, Some(identity(2 - index as u8)));
             // One a second (log 0), each answered at once.
             assert!((11..=13).contains(&peer.requests_sent), "{peer:?}");
-            assert_eq!(peer.responses_used, peer.requests_sent, "{peer:?}");
+            // The last perhaps not yet used: its window is not over.
+            assert!(
+                (peer.requests_sent - 1..=peer.requests_sent).contains(&peer.responses_used),
+                "{peer:?}"
+            );
             assert_eq!(peer.responses_missing + peer.responses_refused, 0);
             assert!(peer.requests_answered >= 11, "{peer:?}");
             // The simulated clocks run at one rate: the ratio is 1.

@@ -2249,13 +2249,17 @@ fn measure_line(service: &PtpService, status: &ClockStatus) -> String {
     );
     if status.peer_delay.mechanism == DelayMechanism::P2P {
         line.push_str(&format!(
-            " link_delay_ns={} last_link_delay_ns={} neighbor_rate_ppm={}",
+            " link_delay_ns={} last_link_delay_ns={} neighbor_rate_ppm={} \
+             pdelay_multiple={} pdelay_held={} pdelay_clean_needed={}",
             some(status.peer_delay.mean_link_delay_ns),
             some(status.peer_delay.last_link_delay_ns),
             status
                 .peer_delay
                 .neighbor_rate_ratio
                 .map_or("-".to_string(), |r| format!("{:.3}", (r - 1.0) * 1e6)),
+            status.peer_delay.multiple_responders,
+            status.peer_delay.rounds_held,
+            status.peer_delay.clean_rounds_needed,
         ));
     }
     if let Some(card) = service.hardware_status() {
@@ -2295,8 +2299,14 @@ fn peer_delay_line(peer: &PeerDelayStatus) -> Option<String> {
     let to = peer
         .peer
         .map_or(String::new(), |p| format!(" to {}", p.clock));
+    let held = match peer.clean_rounds_needed {
+        0 => String::new(),
+        n => format!(
+            "; more than one port answers: held until {n} more requests are answered by one"
+        ),
+    };
     Some(format!(
-        "  peer delay (P2P): link {link}{to}, a Pdelay_Req every {} s",
+        "  peer delay (P2P): link {link}{to}, a Pdelay_Req every {} s{held}",
         1u32 << peer.log_min_pdelay_req_interval.clamp(0, 5)
     ))
 }
@@ -2354,6 +2364,10 @@ fn ptp_counted_line(status: &ClockStatus) -> Option<String> {
         (
             status.peer_delay.multiple_responders,
             "Pdelay_Reqs answered by more than one port",
+        ),
+        (
+            status.peer_delay.rounds_held,
+            "Pdelay answers held after more than one port answered",
         ),
         (
             status.peer_delay.requests_refused,
@@ -5689,6 +5703,14 @@ mod tests {
         assert_eq!(
             peer_delay_line(&peer).unwrap(),
             "  peer delay (P2P): link 80.0 µs to 02-00-00-FF-FE-00-00-01, a Pdelay_Req every 4 s"
+        );
+        peer.mean_link_delay_ns = None;
+        peer.clean_rounds_needed = 9;
+        assert_eq!(
+            peer_delay_line(&peer).unwrap(),
+            "  peer delay (P2P): link not measured yet to 02-00-00-FF-FE-00-00-01, \
+             a Pdelay_Req every 4 s; more than one port answers: held until 9 more \
+             requests are answered by one"
         );
     }
 

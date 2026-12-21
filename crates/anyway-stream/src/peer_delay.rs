@@ -32,15 +32,22 @@
 //!   equation 7 over successive answers). Equation 7 needs t3, which only
 //!   an option B two-step answer gives; for any other answer, and until
 //!   two answers a second or more apart have come, the ratio is taken to
-//!   be one. 11.4.2 itself (without option 16.10) does not apply the ratio:
-//!   doing so changes the result by the turnaround times the rates'
-//!   difference (1 ms at 100 ppm is 100 ns, halved), and is what an
+//!   be one. Applying the ratio goes beyond 11.4.2, which (without option
+//!   16.10) does not: it changes the result by at most the turnaround
+//!   times |ratio - 1|, halved (50 ns for 1 ms at 100 ppm), and is what an
 //!   ordinary clock syntonized to nothing should do. No asymmetry is
 //!   configured (`delayAsymmetry` 0, 11.4.2 a 3 and d 2).
 //! - A request answered by more than one port (11.4.3 c): option 2, an
-//!   implementation-specific measure: that round is not used, and counted
-//!   ([`PeerDelayStatus::multiple_responders`]); the port does not enter
-//!   FAULTY, and Syncs are still used with the last link delay kept.
+//!   implementation-specific measure. A complete answer is used only when
+//!   its response window ends (or the next request goes), so a second
+//!   port's answer anywhere in the window keeps the round from use, in
+//!   whatever order the answers came. The filter is emptied, and no
+//!   answer is used until 16 requests (the filter's size) in a
+//!   row have each been answered by one port, the count starting again
+//!   when that port changes; all counted
+//!   ([`PeerDelayStatus::multiple_responders`],
+//!   [`PeerDelayStatus::rounds_held`]). The port does not enter FAULTY,
+//!   and the follower goes on with the last link delay it took.
 //! - The link delay given (portDS.meanLinkDelay, 8.2.15.3.3, and to the
 //!   follower for currentDS.meanDelay, 11.4.2 f) is the smallest of the
 //!   last 16 measurements within 128 s, as the request-response delay is,
@@ -108,8 +115,19 @@ pub const DEFAULT_LOG_MIN_PDELAY_REQ_INTERVAL: i8 = 0;
 /// ([`crate::ptp_service::PtpService::start_with`]).
 pub const LOG_MIN_PDELAY_REQ_INTERVAL_RANGE: std::ops::RangeInclusive<i8> = 0..=5;
 
-/// An answer is used only if it comes within this long of its request.
+/// An answer is used only if it comes within this long of its request;
+/// and a complete answer is used only once this long has passed since its
+/// request (or the next request goes), so that a second port's answer to
+/// the same request, whenever it comes in the window, keeps it from use.
 const RESPONSE_WINDOW_NS: i64 = 1_000_000_000;
+/// After a request answered by more than one port, this many requests in
+/// a row must each be answered by one port only before any answer is used
+/// again: the size of the link delay filter ([`DELAY_WINDOW`]), so that
+/// the filter is filled again only once a whole window of requests has
+/// seen one responder, and a second responder heard now and then (behind
+/// a bridge that is not PTP-aware, 11.4.3) cannot slip its link's delays
+/// in between.
+const CLEAN_ROUNDS_AFTER_MULTIPLE: u32 = 16;
 /// Link delays kept for the filter, and how long.
 const DELAY_WINDOW: usize = 16;
 const DELAY_KEPT_NS: i64 = 128_000_000_000;
@@ -165,7 +183,15 @@ pub struct PeerDelayStatus {
     /// delay over 10 ms or under -1 ms.
     pub responses_refused: u64,
     /// Requests answered by more than one port (11.4.3 c), not used.
+    /// Each also empties the link delay filter and holds answers back
+    /// ([`PeerDelayStatus::clean_rounds_needed`]).
     pub multiple_responders: u64,
+    /// Complete answers from one port not used because a request was
+    /// answered by more than one port within the last 16 answered.
+    pub rounds_held: u64,
+    /// Requests still to be answered by one port only, in a row, before
+    /// an answer is used again: 16 after a second responder, 0 otherwise.
+    pub clean_rounds_needed: u32,
     /// Others' Pdelay_Reqs answered.
     pub requests_answered: u64,
     /// Others' Pdelay_Reqs not answered for their rate (past 256 a second,
@@ -209,7 +235,11 @@ struct Round {
     follow_up: Option<FollowUp>,
     /// A second port answered.
     multiple: bool,
-    /// Used, or refused: nothing more is done with it.
+    /// All the answer needs is here, waiting for the response window to
+    /// end before it is used ([`PeerDelay::settle`]).
+    ready: bool,
+    /// Used, held, or refused (a second port's answer included): nothing
+    /// more is done with it.
     done: bool,
 }
 
@@ -245,6 +275,9 @@ pub(crate) struct PeerDelay {
     rate_peer: Option<PortIdentity>,
     neighbor_rate_ratio: Option<f64>,
     peer: Option<PortIdentity>,
+    /// The port that last answered a request alone, its answer used or
+    /// held.
+    last_responder: Option<PortIdentity>,
     answers: VecDeque<Answer>,
     bucket: Option<Bucket>,
     /// A link delay measured and not yet taken ([`PeerDelay::take_measurement`]).
@@ -278,6 +311,7 @@ impl PeerDelay {
             rate_peer: None,
             neighbor_rate_ratio: None,
             peer: None,
+            last_responder: None,
             answers: VecDeque::with_capacity(ANSWERS_WAITING),
             bucket: None,
             measured: None,
@@ -293,6 +327,8 @@ impl PeerDelay {
                 responses_missing: 0,
                 responses_refused: 0,
                 multiple_responders: 0,
+                rounds_held: 0,
+                clean_rounds_needed: 0,
                 requests_answered: 0,
                 requests_refused: 0,
                 other_mechanism: 0,
@@ -359,6 +395,7 @@ impl PeerDelay {
         if self.mechanism != DelayMechanism::P2P {
             return None;
         }
+        self.settle_due(now_ns);
         if let Some(round) = &self.round {
             if !round.done && now_ns.saturating_sub(round.asked_ns) > RESPONSE_WINDOW_NS {
                 self.status.responses_missing += 1;
@@ -368,6 +405,9 @@ impl PeerDelay {
         if self.next_request_ns.is_some_and(|due| now_ns < due) {
             return None;
         }
+        // The next request goes: the last one's answer, if complete, is
+        // used now.
+        self.settle();
         if self.round.as_ref().is_some_and(|r| !r.done) {
             // Still unanswered from the last one: counted as missing now.
             self.status.responses_missing += 1;
@@ -389,6 +429,7 @@ impl PeerDelay {
             response: None,
             follow_up: None,
             multiple: false,
+            ready: false,
             done: false,
         });
         let header = Header {
@@ -462,6 +503,7 @@ impl PeerDelay {
             Some(first) if first.from != header.source => {
                 let first_time = !round.multiple;
                 round.multiple = true;
+                round.done = true;
                 first_time
             }
             // A copy of the one already here.
@@ -473,6 +515,11 @@ impl PeerDelay {
         };
         if second {
             self.status.multiple_responders += 1;
+            // Which link the delays kept were of is not known: they go,
+            // and none is used until one port alone has answered a while.
+            self.delays.clear();
+            self.link_delay_ns = None;
+            self.status.clean_rounds_needed = CLEAN_ROUNDS_AFTER_MULTIPLE;
         }
         self.complete();
     }
@@ -504,17 +551,71 @@ impl PeerDelay {
         self.complete();
     }
 
-    /// Computes the link delay once the round has all it needs.
+    /// Marks the round ready once it has all it needs; it is used when
+    /// its response window ends ([`PeerDelay::settle`]).
     fn complete(&mut self) {
         let Some(round) = self.round.as_mut() else {
             return;
         };
-        if round.done || round.multiple {
+        if round.done || round.multiple || round.ready {
+            return;
+        }
+        let (Some(_), Some(response)) = (round.t1, round.response) else {
+            return;
+        };
+        if response.two_step && round.follow_up.is_none_or(|f| f.from != response.from) {
+            return;
+        }
+        round.ready = true;
+    }
+
+    /// Settles the round if its response window is over at `now_ns`.
+    pub(crate) fn settle_due(&mut self, now_ns: i64) {
+        let window_over = self
+            .round
+            .as_ref()
+            .is_some_and(|r| now_ns.saturating_sub(r.asked_ns) >= RESPONSE_WINDOW_NS);
+        if window_over {
+            self.settle();
+        }
+    }
+
+    /// Uses a ready round, its window over (or the next request going):
+    /// computes the link delay, unless a second port answered meanwhile
+    /// (then it is already done), or answers are held after one did
+    /// ([`CLEAN_ROUNDS_AFTER_MULTIPLE`]).
+    fn settle(&mut self) {
+        let Some(round) = self.round.as_mut() else {
+            return;
+        };
+        if round.done || round.multiple || !round.ready {
             return;
         }
         let (Some(t1), Some(response)) = (round.t1, round.response) else {
             return;
         };
+        // Another port than the last to answer alone: another link. The
+        // delays kept were of the old one; and while answers are held
+        // after a second responder, the count of rounds with one responder
+        // starts again (a second responder heard alone now and then is
+        // still a second responder).
+        if self
+            .last_responder
+            .is_some_and(|last| last != response.from)
+        {
+            self.delays.clear();
+            self.link_delay_ns = None;
+            if self.status.clean_rounds_needed > 0 {
+                self.status.clean_rounds_needed = CLEAN_ROUNDS_AFTER_MULTIPLE;
+            }
+        }
+        self.last_responder = Some(response.from);
+        if self.status.clean_rounds_needed > 0 {
+            round.done = true;
+            self.status.clean_rounds_needed -= 1;
+            self.status.rounds_held += 1;
+            return;
+        }
         // Scaled nanoseconds (2^-16 ns), as the correction fields carry.
         let (turnaround, t3) = if response.two_step {
             let Some(follow_up) = round.follow_up.filter(|f| f.from == response.from) else {
@@ -767,6 +868,9 @@ mod tests {
             panic!("{m:?}")
         };
         a.handle_follow_up(&h, response_origin_ns, requesting, t3_a + delay + 10_000);
+        // Used once the response window is over.
+        assert_eq!(a.take_measurement(), None);
+        a.settle_due(at + RESPONSE_WINDOW_NS);
         a.take_measurement().map(|(_, d)| d)
     }
 
@@ -854,6 +958,7 @@ mod tests {
             ..req
         };
         a.handle_resp(&header, 0, port(1), 10 + 40_000 + 2 * 900);
+        a.settle_due(SECOND);
         assert_eq!(a.take_measurement(), Some((10, 900)));
         assert_eq!(a.status().neighbor_rate_ratio, None);
     }
@@ -883,6 +988,7 @@ mod tests {
         a.handle_resp(&resp, 0, port(1), 50_000);
         assert_eq!(a.take_measurement(), None);
         a.request_sent(sequence, 10_000);
+        a.settle_due(SECOND);
         // ((50000 - 10000) - 30000.5) / 2 = 4999.75
         assert_eq!(a.take_measurement(), Some((10_000, 5_000)));
     }
@@ -937,6 +1043,183 @@ mod tests {
         assert_eq!(a.status().multiple_responders, 1);
     }
 
+    /// A Pdelay_Resp to this port's request `req` from `from`: one-step with
+    /// the turnaround `correction_ns` in it, or two-step (option B) with
+    /// t2 `t2` and a correction of `correction_ns`.
+    fn resp_from(req: &Header, from: u8, two_step: bool, correction_ns: i64) -> Header {
+        Header {
+            message_type: ptp::PDELAY_RESP,
+            flags: if two_step { ptp::FLAG_TWO_STEP } else { 0 },
+            correction: correction_ns << 16,
+            source: port(from),
+            ..*req
+        }
+    }
+
+    fn follow_from(req: &Header, from: u8, correction_ns: i64) -> Header {
+        Header {
+            message_type: ptp::PDELAY_RESP_FOLLOW_UP,
+            flags: 0,
+            correction: correction_ns << 16,
+            source: port(from),
+            ..*req
+        }
+    }
+
+    /// 11.4.3 c): two one-step responders. The first one's answer is
+    /// complete on arrival, but is held to the end of the window, and the
+    /// second's within it keeps the round from use.
+    #[test]
+    fn two_one_step_responders_are_not_used() {
+        let (mut a, _) = pair();
+        let (request, sequence) = a.poll(0).unwrap();
+        a.request_sent(sequence, 0);
+        let (req, _) = parse(&request);
+        a.handle_resp(&resp_from(&req, 3, false, 10_000), 0, port(1), 12_000);
+        a.handle_resp(&resp_from(&req, 4, false, 10_000), 0, port(1), 900_000_000);
+        a.settle_due(SECOND);
+        assert_eq!(a.take_measurement(), None);
+        let status = a.status();
+        assert_eq!((status.multiple_responders, status.responses_used), (1, 0));
+        assert_eq!(status.responses_missing, 0, "answered, not missing");
+        assert_eq!(status.clean_rounds_needed, CLEAN_ROUNDS_AFTER_MULTIPLE);
+    }
+
+    /// A two-step answer complete (Pdelay_Resp and its follow-up), then a
+    /// second port's Pdelay_Resp to the same request: not used.
+    #[test]
+    fn a_second_answer_after_the_follow_up_keeps_the_round_from_use() {
+        let (mut a, _) = pair();
+        let (request, sequence) = a.poll(0).unwrap();
+        a.request_sent(sequence, 0);
+        let (req, _) = parse(&request);
+        a.handle_resp(&resp_from(&req, 3, true, 0), 1_000, port(1), 12_000);
+        a.handle_follow_up(&follow_from(&req, 3, 0), 11_000, port(1), 13_000);
+        a.handle_resp(&resp_from(&req, 4, true, 0), 1_000, port(1), 500_000_000);
+        // The next request goes, ending the window: the round is not used.
+        assert!(a.poll(SECOND).is_some());
+        assert_eq!(a.take_measurement(), None);
+        assert_eq!(a.status().multiple_responders, 1);
+        assert_eq!(a.status().responses_used, 0);
+    }
+
+    /// A second responder behind a bridge that is not PTP-aware, answering
+    /// every fourth request, sometimes alone (the first port's answer
+    /// lost): none of its link's delays is ever used, nor any other while
+    /// it is there; the filter is emptied on the first; its answers alone
+    /// start the count again; once it has gone, 16 requests in a row
+    /// answered by one port bring answers back.
+    #[test]
+    fn a_persistent_second_responder_is_kept_out_of_the_filter() {
+        let (mut a, _) = pair();
+        // Link delays: 1 us to port 3, 50 us to port 4 (one-step answers,
+        // no turnaround).
+        let answer = |a: &mut PeerDelay, req: &Header, from: u8, t1: i64, delay: i64| {
+            a.handle_resp(&resp_from(req, from, false, 0), 0, port(1), t1 + 2 * delay);
+        };
+        let mut used_before = None;
+        let mut last_second = 0;
+        for n in 0..80i64 {
+            let at = n * SECOND;
+            let (request, sequence) = a.poll(at).unwrap();
+            // This poll ended the last request's window: its answer, if
+            // used, is out now.
+            if let Some((_, delay)) = a.take_measurement() {
+                let round = n - 1;
+                assert_eq!(
+                    delay, 1_000,
+                    "round {round}: the second link's delay was used"
+                );
+                // Held until 16 requests in a row after the second
+                // responder was last heard were answered by one port:
+                // one more here, the request lost at round 64.
+                assert!(
+                    round < 4 || round > last_second + 16,
+                    "round {round}: used while held (second last heard at {last_second})"
+                );
+            }
+            a.request_sent(sequence, at);
+            let (req, _) = parse(&request);
+            if n < 4 {
+                answer(&mut a, &req, 3, at, 1_000);
+                continue;
+            }
+            if used_before.is_none() {
+                used_before = Some(a.status().responses_used);
+            }
+            let second_there = n < 60;
+            let first_lost = n % 8 == 0;
+            if !first_lost {
+                answer(&mut a, &req, 3, at, 1_000);
+            }
+            if second_there && n % 4 == 0 {
+                answer(&mut a, &req, 4, at, 50_000);
+                last_second = n;
+            }
+            assert_ne!(a.status().last_link_delay_ns, Some(50_000), "round {n}");
+            if (5..60).contains(&n) {
+                assert_eq!(a.link_delay_ns(), None, "round {n}: the filter was emptied");
+            }
+        }
+        let status = a.status();
+        // Four used before the second responder (the fourth at round 4's
+        // poll); none from then until 16 clean rounds after it went.
+        assert_eq!(used_before, Some(4));
+        assert!(status.multiple_responders >= 7, "{status:?}");
+        assert!(status.rounds_held >= 16, "{status:?}");
+        assert_eq!(status.clean_rounds_needed, 0);
+        assert_eq!(a.link_delay_ns(), Some(1_000));
+        assert!(status.responses_used > 4, "{status:?}");
+    }
+
+    /// 11.4.2 d) 4): with a two-step answer, the Pdelay_Resp's
+    /// correctionField (where a peer-to-peer transparent clock between
+    /// writes) is taken off with the follow-up's: here 2 us of it.
+    #[test]
+    fn a_two_step_answer_takes_off_the_pdelay_resp_correction_too() {
+        let (mut a, _) = pair();
+        let (request, sequence) = a.poll(0).unwrap();
+        a.request_sent(sequence, 0);
+        let (req, _) = parse(&request);
+        // t2 1 000, t3 11 000 (turnaround 10 us), 2 us in the Resp's
+        // correction and 1 us in the follow-up's: 13 us taken off a
+        // 15 us round trip.
+        a.handle_resp(&resp_from(&req, 3, true, 2_000), 1_000, port(1), 15_000);
+        a.handle_follow_up(&follow_from(&req, 3, 1_000), 11_000, port(1), 16_000);
+        a.settle_due(SECOND);
+        assert_eq!(a.take_measurement(), Some((0, 1_000)));
+    }
+
+    /// A link delay a little under 0 (a software stamp's error) is taken
+    /// as 0, not refused; one under -1 ms is refused.
+    #[test]
+    fn a_negative_link_delay_is_taken_as_zero() {
+        let (mut a, _) = pair();
+        let (request, sequence) = a.poll(0).unwrap();
+        a.request_sent(sequence, 0);
+        let (req, _) = parse(&request);
+        // Round trip 10 us, turnaround 11 us: -500 ns.
+        a.handle_resp(&resp_from(&req, 3, false, 11_000), 0, port(1), 10_000);
+        a.settle_due(SECOND);
+        assert_eq!(a.take_measurement(), Some((0, 0)));
+        assert_eq!(a.status().last_link_delay_ns, Some(0));
+        assert_eq!(a.link_delay_ns(), Some(0));
+        assert_eq!(a.status().responses_refused, 0);
+        // -1.5 ms: refused.
+        let (request, sequence) = a.poll(SECOND).unwrap();
+        a.request_sent(sequence, SECOND);
+        let (req, _) = parse(&request);
+        a.handle_resp(
+            &resp_from(&req, 3, false, 3_000_000),
+            0,
+            port(1),
+            SECOND + 10_000,
+        );
+        a.settle_due(2 * SECOND);
+        assert_eq!(a.take_measurement(), None);
+        assert_eq!(a.status().responses_refused, 1);
+    }
+
     /// Answers late, of another sequence, or with an absurd delay are
     /// refused; an answer to another port is ignored.
     #[test]
@@ -960,6 +1243,7 @@ mod tests {
         assert_eq!(a.status().responses_refused, 2);
         // 30 ms round trip, no turnaround: 15 ms, over 10 ms.
         a.handle_resp(&one_step(sequence, 0), 0, port(1), 30_000_000);
+        a.settle_due(SECOND);
         assert_eq!(a.status().responses_refused, 3);
         assert_eq!(a.take_measurement(), None);
     }
@@ -1104,6 +1388,7 @@ mod tests {
                 panic!("{m:?}")
             };
             a.handle_follow_up(&h, t3, requesting, at);
+            a.settle_due(t1 + RESPONSE_WINDOW_NS);
             expected.push((t1, t2, t3, t4));
         }
         assert_eq!(a.peer(), Some(ptp4l_port([0x33, 0xbb])));

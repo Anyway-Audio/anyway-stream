@@ -397,20 +397,39 @@ How the P2P port works, by clause:
   two-step answers with the turnaround in the Follow_Up's correctionField
   (11.4.2 c 6, option A).
 - The link delay is 11.4.2's: ((t4 - t1) - (t3 - t2)) / 2, less the
-  correctionFields, with the peer's turnaround divided by
-  neighborRateRatio (the peer's rate against this clock, from the t3 and
-  t4 of two answers at least a second apart: 16.10.2 NOTE 7). A plain
-  ordinary clock need not correct for the rate; it is done because the
-  turnaround of a software peer can be a millisecond, where 100 ppm is
-  100 ns. A ratio beyond 0.1 % of 1 is not used.
+  correctionFields of the Pdelay_Resp and its follow-up. Beyond 11.4.2,
+  the peer's turnaround is divided by neighborRateRatio: the peer's
+  rate against this clock, from the t3 and t4 of two answers at least a
+  second apart (16.10.2 NOTE 7). 11.4.2 does not ask for this. The
+  effect on the link delay is at most the turnaround times
+  |ratio - 1|, halved: for example 50 ns for a 1 ms turnaround at
+  100 ppm. It is done because a software peer's turnaround can be a
+  millisecond. A ratio further than 0.1 % from 1 is not used.
 - A link delay outside -1 ms to 10 ms is refused. See "How meanLinkDelay
   is filtered" below for the rest.
 - An answer that does not match the request (sequenceId, domain,
-  requestingPortIdentity), comes after 1 s, or comes from a second port
-  is refused, and a request answered by two ports is not used (11.4.3,
-  item c 2, the choice left to the implementation; no FAULTY state). A
-  request with no answer is counted. The peer is the port whose answer
-  was used last.
+  requestingPortIdentity), or that comes after 1 s, is refused. A request
+  with no answer is counted. The peer is the port whose answer was used
+  last.
+- More than one responder (11.4.3, item c 2, the choice left to the
+  implementation; no FAULTY state):
+  - A complete answer is used only when its 1 s response window ends,
+    or when the next request goes. A second port's Pdelay_Resp to the
+    same request at any time in the window keeps the round from use,
+    whichever answer came first and whether one-step or two-step.
+  - Such a request also empties the link delay filter.
+  - After it, no answer is used until 16 requests in a row, the
+    filter's size, have each been answered by one port. An answer from
+    a port other than the last to answer alone starts the count again,
+    so a second responder heard alone now and then (behind a bridge
+    that is not PTP-aware) never gets its link's delay in.
+  - Outside that hold, a change of responder empties the filter too,
+    since it means another link.
+  - Counted in `PeerDelayStatus` as `multiple_responders`,
+    `rounds_held` and `clean_rounds_needed`, shown by `anyway ptp` (see
+    below).
+  - The cost is that each link delay is used up to 1 s after its
+    exchange.
 - A P2P port answers no Delay_Req and an E2E port no Pdelay_Req; each
   counts the other mechanism's messages (`PeerDelayStatus::other_mechanism`).
   One mechanism a link: a P2P follower of an E2E master gets no path delay
@@ -422,8 +441,11 @@ How the P2P port works, by clause:
 - portDS through management: delayMechanism 2 (P2P, 2008 Table 21),
   peerMeanPathDelay (meanLinkDelay) and logMinPdelayReqInterval.
   `anyway ptp query` prints them. `anyway ptp` prints the link delay
-  when it changes, the peer and the interval; `--measure` adds
-  `link_delay_ns`, `last_link_delay_ns` and `neighbor_rate_ppm`.
+  when it changes, the peer and the interval (and, while answers are
+  held after more than one port answered, how many more requests must
+  be answered by one); `--measure` adds `link_delay_ns`,
+  `last_link_delay_ns`, `neighbor_rate_ppm`, `pdelay_multiple`,
+  `pdelay_held` and `pdelay_clean_needed`.
 - `card` (macOS) uses the request-response mechanism only.
 
 How meanLinkDelay is filtered: each exchange gives one link delay.
