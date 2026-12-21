@@ -51,7 +51,7 @@ into `~/.local/bin`, never running `sudo`:
     less install.sh                   # read it first
     sh install.sh                     # or: sh install.sh --version 0.1.0-beta.6 --prefix ~/apps/anyway
 
-Or from crates.io, with Rust 1.88 or later and, on Linux, the ALSA
+Or from crates.io, with Rust 1.95 or later and, on Linux, the ALSA
 development files (`alsa-lib-devel`, `libasound2-dev`):
 
     cargo install anyway-cli@0.1.0-beta.6

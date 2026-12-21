@@ -47,7 +47,7 @@ and how they are labelled:
   `COMMERCIAL.md`, `TRADEMARKS.md` and `THIRD-PARTY-NOTICES.txt` (the
   licences of the crates linked in).
 
-**2. From crates.io**, with Rust 1.88 or later and, on Linux, the ALSA
+**2. From crates.io**, with Rust 1.95 or later and, on Linux, the ALSA
 development files (`alsa-lib-devel` on Fedora, `libasound2-dev` on Debian
 and Ubuntu). While the project is in pre-release the version must be named:
 

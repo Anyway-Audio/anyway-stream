@@ -252,6 +252,11 @@ wire where multicast on the test interface is (failing, not skipping, when
 `ANYWAY_STREAM_TEST_INTERFACE` is set; left out on GitHub's macOS
 runners, which do not deliver it).
 
+### Changed: MSRV raised to 1.95
+
+Every crate needs Rust 1.95 or later, `anyway-dns` and
+`anyway-stream-proto` included (was 1.88; `anyway-dns` 1.85).
+
 ## Anyway Stream 0.1.0-beta.6 and the crates released with it (2026-12-20)
 
 ### Versions of this release

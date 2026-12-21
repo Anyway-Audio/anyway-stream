@@ -45,10 +45,11 @@ Read from the repository's rulesets on 2026-12-16
   approving reviews, so the pull request is the gate, not a reviewer.
 - These status checks must pass: "Linux (with the PipeWire card)", "macOS
   (with the sound card)", "Commits are signed off", "Privacy scan and
-  licence notices", "Dependency audit (cargo-deny)", "MSRV, Linux (1.88;
-  anyway-dns 1.85)", "Semver (blocking for anyway-stream-proto and
-  anyway-dns from beta)" and "Windows". "MSRV, macOS
-  (1.88, with the Mac card)" runs on pushes to `main` and nightly
+  licence notices", "Dependency audit (cargo-deny)", "MSRV, Linux" (no
+  version in the name, so a raise leaves the ruleset as it is), "Semver
+  (blocking for anyway-stream-proto and anyway-dns from beta)" and
+  "Windows". "MSRV, macOS
+  (with the Mac card)" runs on pushes to `main` and nightly
   (`msrv-macos.yml`), not on pull requests, so it is not required.
 - Tags matching `v*` and `*-v*` cannot be moved or deleted (see "Tags").
 
@@ -186,8 +187,8 @@ On the release commit, on `main` with CI green:
    "Docs, the card bridge" run it: `RUSTDOCFLAGS="-D warnings" cargo doc
    --no-deps` for each published crate (`anyway-dns` with and without
    `--features std`, `anyway-cli` with `--features pipewire`).
-7. The MSRV jobs (the macOS one runs on `main`, not on pull requests) are green on the commit: the workspace on 1.88,
-   `anyway-dns` on 1.85 (see [stability.md](stability.md)).
+7. The MSRV jobs (the macOS one runs on `main`, not on pull requests) are green on the commit: the workspace and
+   `anyway-dns` on 1.95 (see [stability.md](stability.md)).
 8. The hardware checks below are run on the release commit, or the
    release note says they were not.
 

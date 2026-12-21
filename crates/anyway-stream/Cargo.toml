@@ -18,14 +18,13 @@ anyway-dns = { path = "../anyway-dns", version = "=0.1.0-beta.3", features = ["s
 # The clock servos of `anyway phc sys` and `anyway phc gnss` (phc_tools).
 anyway-ptp-servo = { path = "../anyway-ptp-servo", version = "=0.1.0-beta.6" }
 socket2 = { version = "0.5", features = ["all"] }
-if-addrs = "0.13"
+if-addrs = "0.16"
 # The SRTP packet transform (feature `srtp`, off by default): AES-128-GCM
 # (RFC 7714) from RustCrypto, the AES block cipher for RFC 3711's key
 # derivation, keys wiped on drop, and the system's random source for each
 # sender's own master key. aes-gcm is pinned exactly: the receiver's
 # index search relies on 0.11.1 checking the tag before it decrypts, so a
-# failed check leaves the buffer as it was (a test checks it). Cargo.lock holds `aes` at 0.9.2: 0.9.4 needs
-# Rust 1.89, above this workspace's 1.88.
+# failed check leaves the buffer as it was (a test checks it).
 aes-gcm = { version = "=0.11.1", default-features = false, features = ["aes", "zeroize"], optional = true }
 aes = { version = "0.9", features = ["zeroize"], optional = true }
 zeroize = { version = "1.9", default-features = false, optional = true }
@@ -49,7 +48,7 @@ libc = "0.2"
 # (the local clock and the one that runs through sleep). The version
 # if-addrs already brings into the build.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = [
+windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",

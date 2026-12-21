@@ -35,7 +35,7 @@ terminal (some systems need a new login). Then go on with step 4. On
 Linux, the `setcap` line below names `~/.local/bin/anyway`, which the
 script prints. More, and what the binaries leave out: [install.md](install.md).
 
-1. Install Rust with rustup (version 1.88 or later):
+1. Install Rust with rustup (version 1.95 or later):
 
        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 
