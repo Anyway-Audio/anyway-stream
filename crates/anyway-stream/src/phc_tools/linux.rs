@@ -233,14 +233,33 @@ impl SystemClock {
     /// the frequency set here moves the clock. A leap second another
     /// program armed (`STA_INS`, `STA_DEL`) is cleared too: the leap
     /// table arms its own ([`SystemClock::set_leap`]).
-    pub fn take_over(&self) -> io::Result<()> {
+    ///
+    /// The offset is cancelled with `STA_PLL` on, in a call of its own
+    /// before the status is changed: the kernel takes a new `ADJ_OFFSET`
+    /// only while its PLL is on, so with the PLL already off a slew an
+    /// NTP daemon left (systemd-timesyncd uses the kernel's PLL) would go
+    /// on moving the clock, at up to 500 ppm, for minutes after the start.
+    /// Returns the offset that was still being slewed, ns.
+    pub fn take_over(&self) -> io::Result<i64> {
         let now = Self::read()?;
+        let left = pending_offset_ns(&now);
         // SAFETY: as above.
         let mut t: libc::timex = unsafe { std::mem::zeroed() };
         t.modes = libc::ADJ_STATUS | libc::ADJ_OFFSET;
-        t.status = taken_over_status(now.status);
+        t.status = now.status | libc::STA_PLL;
         t.offset = 0;
-        Self::adjtime(&mut t).map(drop)
+        Self::adjtime(&mut t)?;
+        // SAFETY: as above.
+        let mut t: libc::timex = unsafe { std::mem::zeroed() };
+        t.modes = libc::ADJ_STATUS;
+        t.status = taken_over_status(now.status);
+        Self::adjtime(&mut t)?;
+        Ok(left)
+    }
+
+    /// The offset the kernel is still slewing now, ns.
+    pub fn pending_offset_ns(&self) -> io::Result<i64> {
+        Ok(pending_offset_ns(&Self::read()?))
     }
 
     /// Arms the kernel for the leap second due at the next UTC midnight
@@ -263,6 +282,17 @@ impl SystemClock {
     pub fn kernel_tai(&self) -> io::Result<i32> {
         #[allow(clippy::unnecessary_cast)]
         Ok(Self::read()?.tai as i32)
+    }
+}
+
+/// A timex's offset in ns (it is in µs unless `STA_NANO`).
+#[allow(clippy::unnecessary_cast)]
+fn pending_offset_ns(t: &libc::timex) -> i64 {
+    let offset = t.offset as i64;
+    if t.status & libc::STA_NANO != 0 {
+        offset
+    } else {
+        offset.saturating_mul(1000)
     }
 }
 

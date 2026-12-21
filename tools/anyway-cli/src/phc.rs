@@ -301,9 +301,12 @@ mod linux {
                     alongside: a.alongside,
                     method: method(a.method),
                 };
-                let end = run::run_sys(&o, stop, |s| {
-                    println!("{}", sys_line(start.elapsed().as_secs_f64(), s));
-                })?;
+                let end = run::run_sys(
+                    &o,
+                    stop,
+                    |s| println!("{}", sys_line(start.elapsed().as_secs_f64(), s)),
+                    |n| eprintln!("note: {n}"),
+                )?;
                 println!("end {}", sys_line(start.elapsed().as_secs_f64(), &end));
             }
             PhcCommand::Offset(a) => {

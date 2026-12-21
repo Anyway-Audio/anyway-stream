@@ -481,6 +481,76 @@ mod tests {
         }
     }
 
+    /// |offset| median and 99th percentile after 60 s of a 600 s run on a
+    /// crystal-like clock: random-walk FM of `rw_ppb` at 1 s and white
+    /// reading noise of `noise_ns`, both servos as made here.
+    fn wandering_clock(kind: ServoKind, rw_ppb: f64, noise_ns: f64, seed: u64) -> (f64, f64) {
+        let mut sync = SysSync::new(
+            SysConfig {
+                servo: kind,
+                utc_offset: UtcOffset::given(0),
+                ..SysConfig::default()
+            },
+            0.0,
+        );
+        let mut seed = seed;
+        let mut gauss = move || {
+            // Box-Muller on a 64-bit LCG.
+            let mut u = || {
+                seed = seed
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                ((seed >> 11) as f64 + 0.5) / (1u64 << 53) as f64
+            };
+            let (a, b) = (u(), u());
+            (-2.0 * a.ln()).sqrt() * (2.0 * std::f64::consts::PI * b).cos()
+        };
+        let (mut x, mut y, mut f) = (0.0_f64, -22_400.0_f64, 22_400.0_f64);
+        let mut phc = 1_800_000_000_000_000_000_i64;
+        let mut errs = Vec::new();
+        for k in 0..600 {
+            phc += 1_000_000_000;
+            let r = Reading {
+                sys_ns: phc + (x + noise_ns * gauss()).round() as i64,
+                phc_ns: phc,
+                window_ns: 1_000,
+                method: Method::Extended,
+            };
+            for a in sync.reading(r) {
+                match a {
+                    Action::Step(by) => x += by as f64,
+                    Action::SetFrequency(v) => f = v,
+                }
+            }
+            if k >= 60 {
+                errs.push(x.abs());
+            }
+            x += y + f;
+            y += (3.0 * rw_ppb * rw_ppb).sqrt() * gauss();
+        }
+        errs.sort_by(f64::total_cmp);
+        (errs[errs.len() / 2], errs[errs.len() * 99 / 100])
+    }
+
+    #[test]
+    fn a_wandering_crystal_is_followed_as_closely_as_by_pi() {
+        // The noise measured on a Raspberry Pi 5 (see
+        // CRYSTAL_RWFM_ADEV_1S): 1.75 ppb random-walk FM, 18 ns readings.
+        let (mut kalman, mut pi) = ((0.0, 0.0), (0.0, 0.0));
+        for seed in 1..=4 {
+            let k = wandering_clock(ServoKind::Kalman, 1.75, 18.0, seed);
+            let p = wandering_clock(ServoKind::Pi, 1.75, 18.0, seed);
+            kalman = (kalman.0 + k.0 / 4.0, kalman.1 + k.1 / 4.0);
+            pi = (pi.0 + p.0 / 4.0, pi.1 + p.1 / 4.0);
+        }
+        // With the servo's default model it was 72/264 ns here, PI 13/48.
+        assert!(
+            kalman.0 <= pi.0 * 1.2,
+            "median: Kalman {kalman:?}, PI {pi:?}"
+        );
+        assert!(kalman.1 <= pi.1 * 1.2, "p99: Kalman {kalman:?}, PI {pi:?}");
+    }
+
     #[test]
     fn failed_readings_bring_holdover() {
         let mut sync = SysSync::new(SysConfig::default(), 0.0);
