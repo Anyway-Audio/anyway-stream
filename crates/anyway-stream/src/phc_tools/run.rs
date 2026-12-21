@@ -65,6 +65,12 @@ impl UtcOffsetOptions {
     /// The figure, from the most direct source there is now (the
     /// receiver's figure, from gpsd, comes later if at all).
     pub fn choose(&self) -> UtcOffset {
+        self.load().at(unix_now())
+    }
+
+    /// The sources, the leap-second file read once, to ask again as time
+    /// passes.
+    pub fn load(&self) -> UtcOffsetSources {
         let path = self
             .leap_file
             .clone()
@@ -72,18 +78,39 @@ impl UtcOffsetOptions {
         let table = std::fs::read_to_string(&path)
             .ok()
             .and_then(|t| LeapTable::parse(&t));
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs() as i64);
-        let shown = path.display().to_string();
+        UtcOffsetSources {
+            given: self.given,
+            shown: path.display().to_string(),
+            table,
+        }
+    }
+}
+
+/// TAI − UTC's sources, loaded: see [`UtcOffsetOptions::load`].
+#[derive(Debug, Clone)]
+pub struct UtcOffsetSources {
+    given: Option<i32>,
+    shown: String,
+    table: Option<LeapTable>,
+}
+
+impl UtcOffsetSources {
+    /// The figure at `unix` (UTC seconds).
+    pub fn at(&self, unix: i64) -> UtcOffset {
         UtcOffset::choose(
             self.given,
-            table.as_ref().map(|t| (shown.as_str(), t)),
+            self.table.as_ref().map(|t| (self.shown.as_str(), t)),
             None,
             SystemClock.kernel_tai().ok(),
-            now,
+            unix,
         )
     }
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
 }
 
 /// How `anyway phc sys` runs.
@@ -110,20 +137,66 @@ pub struct SysOptions {
 }
 
 /// Refuses when another program steers the clock, unless told.
-fn check_steerers(names: &[&str], alongside: bool, what: &str) -> io::Result<()> {
-    let found = linux::steerers(names);
+fn check_steerers(entries: &[&str], alongside: bool, what: &str) -> io::Result<()> {
+    match steerer_refusal(&linux::steerers(entries), alongside, what) {
+        Some(why) => Err(refused(why)),
+        None => Ok(()),
+    }
+}
+
+/// Why to refuse to run, with `found` already steering `what`.
+fn steerer_refusal(found: &[linux::Steerer], alongside: bool, what: &str) -> Option<String> {
     if found.is_empty() || alongside {
-        return Ok(());
+        return None;
     }
     let list: Vec<String> = found
         .iter()
         .map(|s| format!("{} (pid {})", s.name, s.pid))
         .collect();
-    Err(refused(format!(
-        "{} already steers {what}: two programs steering one clock fight each other. \
+    Some(format!(
+        "{} may already steer {what}: two programs steering one clock fight each other. \
          Stop it first, or pass --alongside to run anyway",
         list.join(", ")
-    )))
+    ))
+}
+
+/// Why observing may not run on kernel `version`: before Linux 6.7 a
+/// reader takes the events from every other reader of the clock.
+fn observe_refusal(version: Option<(u32, u32)>, alongside: bool) -> Option<String> {
+    let per_reader = version.is_some_and(linux::events_per_reader);
+    (!per_reader && !alongside).then(|| {
+        "observing needs Linux 6.7 or later, where each reader of a clock gets its own \
+         copy of the pulse events; on this kernel it would take them from the program \
+         that steers the clock (pass --alongside if nothing else reads them)"
+            .to_string()
+    })
+}
+
+/// The edges to ask the channel for, or `None` to enable nothing
+/// (observing: another program has the channel).
+fn channel_edges(observe: bool, pulses: &PulseConfig) -> Option<u32> {
+    if observe {
+        return None;
+    }
+    Some(match (pulses.width, pulses.edge) {
+        (Some(_), _) => linux::PTP_RISING_EDGE | linux::PTP_FALLING_EDGE,
+        (None, Edge::Rising) => linux::PTP_RISING_EDGE,
+        (None, Edge::Falling) => linux::PTP_FALLING_EDGE,
+    })
+}
+
+/// Why a channel enabled as `enabled` cannot be used. A driver that
+/// takes the edge choice loosely (igb and igc among them) stamps both
+/// edges, and without the width to pair them the first event seen would
+/// fix the second's phase, perhaps on the wrong edge (a pulse's width,
+/// often 100 ms, off) while claiming lock.
+fn loose_refusal(enabled: linux::Enabled, pulses: &PulseConfig) -> Option<String> {
+    (enabled == linux::Enabled::Loose && pulses.width.is_none()).then(|| {
+        "this kernel or driver cannot stamp only one edge, and both edges unpaired could lock \
+         to the wrong one: give --pulse-width (the receiver's pulse width, MIN:MAX in ms) so \
+         that each pulse is known by its pair of edges"
+            .to_string()
+    })
 }
 
 /// Keeps the system clock in step with the PHC until `stop` is set or
@@ -152,9 +225,10 @@ pub fn run_sys(
             e
         }
     })?;
+    let utc = o.utc.load();
     let mut sync = SysSync::new(
         SysConfig {
-            utc_offset: o.utc.choose(),
+            utc_offset: utc.at(unix_now()),
             timescale: o.timescale,
             servo: o.servo,
             interval_s: o.interval.as_secs_f64(),
@@ -164,28 +238,34 @@ pub fn run_sys(
     );
     let start = Instant::now();
     let mut next = start;
-    while !stop.load(Ordering::Relaxed) && o.duration.is_none_or(|d| start.elapsed() < d) {
-        let actions = match reader.read() {
-            Ok(r) => sync.reading(r),
-            Err(_) => sync.failed(start.elapsed().as_secs_f64()),
-        };
-        for a in actions {
-            match a {
-                Action::Step(by) => clock.step_ns(by)?,
-                Action::SetFrequency(f) => clock.set_frequency_ppb(f)?,
+    let result = (|| -> io::Result<()> {
+        while !stop.load(Ordering::Relaxed) && o.duration.is_none_or(|d| start.elapsed() < d) {
+            // TAI − UTC as it is now: a leap second steps the clock.
+            let mut actions = sync.set_utc_offset(utc.at(unix_now()));
+            actions.extend(match reader.read() {
+                Ok(r) => sync.reading(r),
+                Err(_) => sync.failed(start.elapsed().as_secs_f64()),
+            });
+            for a in actions {
+                match a {
+                    Action::Step(by) => clock.step_ns(by)?,
+                    Action::SetFrequency(f) => clock.set_frequency_ppb(f)?,
+                }
+            }
+            status(&sync.status());
+            next += o.interval;
+            let now = Instant::now();
+            if next > now {
+                std::thread::sleep(next - now);
+            } else {
+                next = now;
             }
         }
-        status(&sync.status());
-        next += o.interval;
-        let now = Instant::now();
-        if next > now {
-            std::thread::sleep(next - now);
-        } else {
-            next = now;
-        }
-    }
+        Ok(())
+    })();
+    // On an error too: the clock is left on the holdover frequency.
     let _ = clock.set_frequency_ppb(sync.leave());
-    Ok(sync.status())
+    result.map(|()| sync.status())
 }
 
 /// Reads the PHC against the system clock `count` times (or until
@@ -283,6 +363,8 @@ pub struct GnssOptions {
 enum Heard {
     Time(NmeaTime, i64),
     GpsLeap(i32),
+    /// The input ended, and why.
+    Ended(String),
 }
 
 fn spawn_nmea(source: &NmeaSource, tx: mpsc::Sender<Heard>) -> io::Result<()> {
@@ -303,7 +385,15 @@ fn spawn_nmea(source: &NmeaSource, tx: mpsc::Sender<Heard>) -> io::Result<()> {
             let mut buf = [0u8; 512];
             loop {
                 let n = match input.read(&mut buf) {
-                    Ok(0) | Err(_) => return,
+                    Ok(0) => {
+                        let _ = tx.send(Heard::Ended("end of input".into()));
+                        return;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        let _ = tx.send(Heard::Ended(e.to_string()));
+                        return;
+                    }
                     Ok(n) => n,
                 };
                 let at = local_now_ns();
@@ -336,14 +426,8 @@ pub fn run_gnss(
     mut note: impl FnMut(&str),
 ) -> io::Result<GnssStatus> {
     if o.observe {
-        let per_reader = linux::kernel_version().is_some_and(linux::events_per_reader);
-        if !per_reader && !o.alongside {
-            return Err(refused(
-                "observing needs Linux 6.7 or later, where each reader of a clock gets its own \
-                 copy of the pulse events; on this kernel it would take them from the program \
-                 that steers the clock (pass --alongside if nothing else reads them)"
-                    .into(),
-            ));
+        if let Some(why) = observe_refusal(linux::kernel_version(), o.alongside) {
+            return Err(refused(why));
         }
     } else {
         check_steerers(linux::PHC_STEERERS, o.alongside, "a PHC from a pulse")?;
@@ -357,27 +441,28 @@ pub fn run_gnss(
             o.phc, caps.n_ext_ts, o.channel
         )));
     }
-    let _channel = if o.observe {
-        None
-    } else {
-        if let Some(pin) = o.pin {
-            linux::pin_to_extts(fd, pin, o.channel)
-                .map_err(|e| io::Error::new(e.kind(), format!("pin {pin}: {e}")))?;
+    // A read after poll must not wait, whoever else reads the clock.
+    linux::set_nonblocking(fd)?;
+    let edges = channel_edges(o.observe, &o.pulses);
+    let _channel = match edges {
+        None => None,
+        Some(edges) => {
+            if let Some(pin) = o.pin {
+                linux::pin_to_extts(fd, pin, o.channel)
+                    .map_err(|e| io::Error::new(e.kind(), format!("pin {pin}: {e}")))?;
+            }
+            let ch = ExttsChannel::enable(fd, o.channel, edges)?;
+            if let Some(why) = loose_refusal(ch.enabled, &o.pulses) {
+                return Err(io::Error::other(why));
+            }
+            if ch.enabled == linux::Enabled::Loose {
+                note("this kernel or driver stamps both edges; --pulse-width pairs them");
+            }
+            Some(ch)
         }
-        let edges = match (o.pulses.width, o.pulses.edge) {
-            (Some(_), _) => linux::PTP_RISING_EDGE | linux::PTP_FALLING_EDGE,
-            (None, Edge::Rising) => linux::PTP_RISING_EDGE,
-            (None, Edge::Falling) => linux::PTP_FALLING_EDGE,
-        };
-        let ch = ExttsChannel::enable(fd, o.channel, edges)?;
-        if ch.enabled == linux::Enabled::Loose {
-            note(
-                "this kernel or driver took the edge choice loosely: it may stamp both edges; \
-                 --pulse-width filters them",
-            );
-        }
-        Some(ch)
     };
+    // The edges wanted, for drivers that say which edge an event was.
+    let wanted = edges.unwrap_or(linux::PTP_RISING_EDGE | linux::PTP_FALLING_EDGE);
     if !linux::mask_to_channel(fd, o.channel) {
         note("events of every channel are read (no per-reader mask before Linux 6.7)");
     }
@@ -393,6 +478,11 @@ pub fn run_gnss(
         holdover_max_ns: o.holdover_max.as_nanos().min(i64::MAX as u128) as i64,
         holdover_limit_ns: o.holdover_limit_ns,
         seconds_from_clock: matches!(o.nmea, NmeaSource::None),
+        sentence_timeout_ns: if matches!(o.nmea, NmeaSource::None) {
+            None
+        } else {
+            GnssConfig::default().sentence_timeout_ns
+        },
         ..GnssConfig::default()
     };
     let current = if o.observe { 0.0 } else { phc.frequency_ppb()? };
@@ -400,40 +490,118 @@ pub fn run_gnss(
     let mut map = PhcMap::new();
     let start = Instant::now();
     let mut next_status = start + Duration::from_secs(1);
-    while !stop.load(Ordering::Relaxed) && o.duration.is_none_or(|t| start.elapsed() < t) {
-        if let Ok(stamp) = phc.cross_stamp() {
-            map.update(stamp);
-        }
-        for e in linux::read_events(fd, Duration::from_millis(100))? {
-            if e.channel != o.channel {
-                continue;
+    let expect_sentences = !matches!(o.nmea, NmeaSource::None);
+    let result = (|| -> io::Result<()> {
+        while !stop.load(Ordering::Relaxed) && o.duration.is_none_or(|t| start.elapsed() < t) {
+            if let Ok(stamp) = phc.cross_stamp() {
+                map.update(stamp);
             }
-            let local = map.to_local(e.phc_ns).unwrap_or_else(local_now_ns);
-            d.event(e.phc_ns, local);
-        }
-        while let Ok(h) = rx.try_recv() {
-            match h {
-                Heard::Time(t, at) => d.sentence(t, at),
-                Heard::GpsLeap(n) => d.offer_receiver_offset(n),
-            }
-        }
-        d.tick(local_now_ns());
-        for a in d.take_actions() {
-            match a {
-                Action::Step(by) => {
-                    phc.step_ns(by)?;
-                    map.restart();
+            for e in linux::read_events(fd, Duration::from_millis(100))? {
+                if e.channel != o.channel || !linux::edge_wanted(e.flags, wanted) {
+                    continue;
                 }
-                Action::SetFrequency(f) => phc.set_frequency_ppb(f)?,
+                let local = map.to_local(e.phc_ns).unwrap_or_else(local_now_ns);
+                d.event(e.phc_ns, local);
+            }
+            loop {
+                match rx.try_recv() {
+                    Ok(Heard::Time(t, at)) => d.sentence(t, at),
+                    Ok(Heard::GpsLeap(n)) => d.offer_receiver_offset(n),
+                    Ok(Heard::Ended(why)) => {
+                        return Err(io::Error::other(format!("the NMEA input ended: {why}")));
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) if expect_sentences => {
+                        return Err(io::Error::other("the NMEA reader stopped"));
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => break,
+                }
+            }
+            d.tick(local_now_ns());
+            for a in d.take_actions() {
+                match a {
+                    Action::Step(by) => {
+                        phc.step_ns(by)?;
+                        map.restart();
+                    }
+                    Action::SetFrequency(f) => phc.set_frequency_ppb(f)?,
+                }
+            }
+            if Instant::now() >= next_status {
+                status(&d.status(local_now_ns()));
+                next_status += Duration::from_secs(1);
             }
         }
-        if Instant::now() >= next_status {
-            status(&d.status(local_now_ns()));
-            next_status += Duration::from_secs(1);
-        }
-    }
+        Ok(())
+    })();
+    // On an error too: the PHC is left on the holdover frequency.
     if let Some(f) = d.leave() {
         let _ = phc.set_frequency_ppb(f);
     }
-    Ok(d.status(local_now_ns()))
+    result.map(|()| d.status(local_now_ns()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pulses(width: Option<(i64, i64)>, edge: Edge) -> PulseConfig {
+        PulseConfig {
+            width,
+            edge,
+            ..PulseConfig::default()
+        }
+    }
+
+    #[test]
+    fn another_steerer_refuses_unless_alongside() {
+        let found = [linux::Steerer {
+            pid: 42,
+            name: "ptp4l".into(),
+        }];
+        let why = steerer_refusal(&found, false, "a PHC").unwrap();
+        assert!(why.contains("ptp4l (pid 42)"), "{why}");
+        assert!(why.contains("--alongside"));
+        assert_eq!(steerer_refusal(&found, true, "a PHC"), None);
+        assert_eq!(steerer_refusal(&[], false, "a PHC"), None);
+    }
+
+    #[test]
+    fn observing_needs_linux_6_7_unless_alongside() {
+        assert!(observe_refusal(Some((6, 6)), false).is_some());
+        assert!(observe_refusal(None, false).is_some());
+        assert_eq!(observe_refusal(Some((6, 7)), false), None);
+        assert_eq!(observe_refusal(Some((7, 0)), false), None);
+        assert_eq!(observe_refusal(Some((5, 15)), true), None);
+    }
+
+    #[test]
+    fn observing_enables_no_channel() {
+        assert_eq!(channel_edges(true, &pulses(None, Edge::Rising)), None);
+        assert_eq!(
+            channel_edges(true, &pulses(Some((1, 2)), Edge::Rising)),
+            None
+        );
+        assert_eq!(
+            channel_edges(false, &pulses(None, Edge::Rising)),
+            Some(linux::PTP_RISING_EDGE)
+        );
+        assert_eq!(
+            channel_edges(false, &pulses(None, Edge::Falling)),
+            Some(linux::PTP_FALLING_EDGE)
+        );
+        assert_eq!(
+            channel_edges(false, &pulses(Some((1, 2)), Edge::Falling)),
+            Some(linux::PTP_RISING_EDGE | linux::PTP_FALLING_EDGE)
+        );
+    }
+
+    #[test]
+    fn a_loose_channel_needs_the_pulse_width() {
+        let one = pulses(None, Edge::Rising);
+        let paired = pulses(Some((50_000_000, 150_000_000)), Edge::Rising);
+        assert!(loose_refusal(linux::Enabled::Loose, &one).is_some());
+        assert_eq!(loose_refusal(linux::Enabled::Loose, &paired), None);
+        assert_eq!(loose_refusal(linux::Enabled::Strict, &one), None);
+    }
 }

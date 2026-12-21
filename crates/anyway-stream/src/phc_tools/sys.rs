@@ -295,6 +295,21 @@ impl SysSync {
         }
     }
 
+    /// TAI − UTC is now `new` (a leap second, or a better source): with
+    /// the PHC on TAI the system clock steps by the change, at once, as
+    /// UTC does (the servo, which may never step after the first, would
+    /// take long to slew a second).
+    pub fn set_utc_offset(&mut self, new: UtcOffset) -> Vec<Action> {
+        let change = i64::from(new.seconds) - i64::from(self.cfg.utc_offset.seconds);
+        self.cfg.utc_offset = new;
+        if change == 0 || self.cfg.timescale == Timescale::Utc {
+            return Vec::new();
+        }
+        self.steps += 1;
+        self.recent.clear();
+        vec![Action::Step(-change * 1_000_000_000)]
+    }
+
     /// The frequency to leave set when it stops: the holdover frequency.
     pub fn leave(&mut self) -> f64 {
         self.servo.enter_holdover()
@@ -394,6 +409,36 @@ mod tests {
             let worst = last.iter().map(|e| e.abs()).fold(0.0, f64::max);
             assert!(worst < 200.0, "{kind:?}: {worst} ns");
         }
+    }
+
+    #[test]
+    fn a_leap_second_steps_the_system_clock_at_once() {
+        let mut sync = SysSync::new(SysConfig::default(), 0.0);
+        let r = Reading {
+            sys_ns: 1_000_000_000_000,
+            phc_ns: 1_000_000_000_000 + 37_000_000_000,
+            window_ns: 0,
+            method: Method::Precise,
+        };
+        assert_eq!(sync.offset_of(&r), 0);
+        // One inserted: UTC is a second further behind TAI.
+        let after = sync.cfg.utc_offset.after_leap(1);
+        assert_eq!(
+            sync.set_utc_offset(after.clone()),
+            vec![Action::Step(-1_000_000_000)]
+        );
+        assert_eq!(sync.status().utc_offset, after);
+        assert_eq!(sync.status().steps, 1);
+        assert!(sync.set_utc_offset(after).is_empty(), "no change");
+        // A PHC on UTC already shows it.
+        let mut utc = SysSync::new(
+            SysConfig {
+                timescale: Timescale::Utc,
+                ..SysConfig::default()
+            },
+            0.0,
+        );
+        assert!(utc.set_utc_offset(UtcOffset::given(38)).is_empty());
     }
 
     #[test]

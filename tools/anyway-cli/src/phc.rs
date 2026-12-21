@@ -418,9 +418,9 @@ mod linux {
         format!(
             "t={t:.3} state={} offset_ns={} mean_ns={} std_ns={} freq_ppb={} label={label} \
              utc_offset={} utc_offset_source={} class={} accuracy=0x{:02x} variance=0x{:04x} \
-             holdover_s={} holdover_bound_ns={} no_fix={} pulses={} bad_width={} off_spacing={} \
+             holdover_s={} holdover_bound_ns={} no_fix={} sentence_age_s={} pulses={} bad_width={} off_spacing={} \
              moved={} labels_agreed={} labels_disagreed={} labels_believed={} labels_from_count={} \
-             labels_from_clock={} unlabelled={} leaps={} steps={}",
+             labels_from_clock={} unlabelled={} untraceable={} leaps={} steps={}",
             s.state.name(),
             opt(s.offset_ns, 0),
             opt(s.mean_ns, 1),
@@ -434,6 +434,7 @@ mod linux {
             opt(s.holdover_ns.map(|h| h as f64 / 1e9), 1),
             opt(s.holdover_bound_ns, 0),
             s.no_fix,
+            opt(s.sentence_age_ns.map(|a| a as f64 / 1e9), 1),
             s.pulses.pulses,
             s.pulses.bad_width,
             s.pulses.off_spacing,
@@ -444,6 +445,7 @@ mod linux {
             s.labels.from_count,
             s.labels.from_clock,
             s.labels.unlabelled,
+            s.labels.untraceable,
             s.labels.leaps,
             s.steps,
         )

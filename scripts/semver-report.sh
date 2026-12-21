@@ -18,6 +18,9 @@
 # Checked, with the features a user gets:
 #   anyway-dns          default features and `std` (the socket driver)
 #   anyway-stream-proto, anyway-stream, anyway-stream-audio   default features
+#   anyway-ptp-servo    default features (part of anyway-stream's API, as
+#                       it re-exports ServoKind; until its first version is
+#                       on crates.io its check cannot run, a warning only)
 #   anyway-card-layout  default features (macos-driver/'s workspace)
 # Not checked: anyway-card (macOS only; it does not build here),
 # anyway-card-bridge (never published), anyway-cli (a program, no
@@ -122,6 +125,7 @@ check anyway-dns --default-features --features std
 check anyway-stream-proto --default-features
 check anyway-stream --default-features
 check anyway-stream-audio --default-features
+check anyway-ptp-servo --default-features
 check anyway-card-layout --manifest-path macos-driver/Cargo.toml --default-features
 
 {

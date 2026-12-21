@@ -20,11 +20,16 @@
 //! against each label: a label that disagrees is passed over (the count
 //! is kept) until [`GnssConfig::label_confirm`] labels in a row agree with
 //! each other and not with the count, which is then believed (a step).
-//! A pulse with no sentence is labelled from the count. A disagreement of
-//! exactly one second at the start of a UTC month whose last day may hold
-//! a leap second (the end of June or December) is a leap second: TAI − UTC
-//! is moved by one, not the clock. A sentence naming second 60 moves it
-//! too.
+//! A pulse with no sentence is labelled from the count, but only while
+//! sentences keep coming: with none for [`GnssConfig::sentence_timeout_ns`]
+//! (or after one saying the receiver has no fix, until one says it has a
+//! fix again) pulses are dropped, as nothing shows they are still
+//! traceable. A run of [`GnssConfig::label_confirm`] labels disagreeing by
+//! exactly one second, starting at the start of a UTC month whose last day
+//! may hold a leap second (the end of June or December), is a leap second
+//! the sentences did not mark: TAI − UTC is moved by one, not the clock. A
+//! single such label is passed over like any other. A sentence naming
+//! second 60 moves TAI − UTC at once.
 //!
 //! # Pulses
 //!
@@ -41,8 +46,9 @@
 //! # Holdover and quality
 //!
 //! With no pulse for [`GnssConfig::holdover_after_ns`] (or a receiver that
-//! says it has no fix) a locked clock enters holdover: the servo's
-//! holdover frequency is set and the clock runs on it. The clock's
+//! says it has no fix, or no sentence for
+//! [`GnssConfig::sentence_timeout_ns`]) a locked clock enters holdover: the
+//! servo's holdover frequency is set and the clock runs on it. The clock's
 //! quality ([`GnssStatus::quality`]) states only what is shown:
 //!
 //! * locked: clockClass 6; clockAccuracy from the receiver's own stated
@@ -53,8 +59,10 @@
 //! * holdover: clockClass 7 while the servo's own bound on the error so
 //!   far ([`anyway_ptp_servo::Servo::uncertainty`], 3σ) is within
 //!   [`GnssConfig::holdover_limit_ns`] and no longer than
-//!   [`GnssConfig::holdover_max_ns`]; clockAccuracy from that bound (and
-//!   unknown for a servo without one, PI); variance unknown;
+//!   [`GnssConfig::holdover_max_ns`]; clockAccuracy from that bound;
+//!   variance unknown. A servo with no bound (PI), or none at all
+//!   (observing), states no holdover: the clock goes straight to free
+//!   running (still on the servo's holdover frequency, when steering);
 //! * anything else: free running (248, unknown, 0xFFFF).
 
 use anyway_ptp_servo::{Sample, Servo, ServoKind, ServoState, StampSource, StepPolicy};
@@ -250,6 +258,11 @@ pub struct GnssConfig {
     pub steps: StepPolicy,
     /// The longest a sentence may come after the pulse it labels, ns.
     pub label_window_ns: i64,
+    /// No sentence at all for this long, ns: pulses are no longer
+    /// labelled from the count, and a locked clock enters holdover.
+    /// `None`: no sentences are expected (observing with
+    /// [`GnssConfig::seconds_from_clock`] and no receiver output).
+    pub sentence_timeout_ns: Option<i64>,
     /// Labels in a row that disagree with the clock's count of seconds
     /// before they are believed.
     pub label_confirm: u32,
@@ -286,6 +299,7 @@ impl Default for GnssConfig {
             servo: ServoKind::Kalman,
             steps: StepPolicy::default(),
             label_window_ns: 900_000_000,
+            sentence_timeout_ns: Some(5 * NS),
             label_confirm: 3,
             holdover_after_ns: 2_500_000_000,
             holdover_max_ns: 4 * 3600 * NS,
@@ -344,6 +358,9 @@ pub struct LabelCounts {
     pub from_count: u64,
     /// Pulses dropped for want of any label (before the count starts).
     pub unlabelled: u64,
+    /// Pulses dropped as not traceable: the receiver said it had no fix,
+    /// or no sentence came for [`GnssConfig::sentence_timeout_ns`].
+    pub untraceable: u64,
     /// Pulses whose second was taken from the PHC's own time
     /// ([`GnssConfig::seconds_from_clock`]).
     pub from_clock: u64,
@@ -384,6 +401,8 @@ pub struct GnssStatus {
     pub steps: u64,
     /// Whether the receiver's last RMC said it had no fix.
     pub no_fix: bool,
+    /// Time since the last sentence, ns (`None`: none yet).
+    pub sentence_age_ns: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -406,8 +425,11 @@ pub struct GnssDiscipline {
     /// The PHC's second (on its timescale) of the last pulse used.
     last_second: Option<i64>,
     /// Labels disagreeing with the count, in a row, with the last one's
-    /// difference from it.
-    disagree: (u32, i64),
+    /// difference from it, and whether the run began at a month start
+    /// where a leap second may fall.
+    disagree: (u32, i64, bool),
+    /// The local time of the last sentence of any kind.
+    last_sentence_local: Option<i64>,
     recent: Recent,
     offset_ns: Option<f64>,
     label_unix: Option<i64>,
@@ -441,7 +463,8 @@ impl GnssDiscipline {
             last_pulse: None,
             last_seen_local: None,
             last_second: None,
-            disagree: (0, 0),
+            disagree: (0, 0, false),
+            last_sentence_local: None,
             recent: Recent::default(),
             offset_ns: None,
             label_unix: None,
@@ -489,6 +512,7 @@ impl GnssDiscipline {
 
     /// One sentence's time, and the local time it was received, ns.
     pub fn sentence(&mut self, time: NmeaTime, local_ns: i64) {
+        self.last_sentence_local = Some(local_ns);
         if time.valid == Some(false) {
             self.labels.no_fix += 1;
             self.no_fix = true;
@@ -520,17 +544,35 @@ impl GnssDiscipline {
             }
         }
         let since = self.last_seen_local.map(|t| local_ns - t);
-        let lost = self.no_fix || since.is_none_or(|s| s > self.cfg.holdover_after_ns);
+        let no_pulses = since.is_none_or(|s| s > self.cfg.holdover_after_ns);
+        let lost = no_pulses || self.untraceable(local_ns);
         match self.state {
             GnssState::Locked if lost => self.enter_holdover(local_ns),
             GnssState::Locking | GnssState::WaitingForLabel if lost => {
-                self.state = GnssState::WaitingForPulse;
+                self.state = if no_pulses {
+                    GnssState::WaitingForPulse
+                } else {
+                    GnssState::WaitingForLabel
+                };
                 self.recent.clear();
                 self.relock = true;
             }
             GnssState::Holdover => self.age_holdover(local_ns),
             _ => {}
         }
+    }
+
+    /// Whether pulses now are not traceable: the receiver says it has no
+    /// fix, or its sentences have stopped.
+    fn untraceable(&self, local_ns: i64) -> bool {
+        self.no_fix || self.sentences_stopped(local_ns)
+    }
+
+    fn sentences_stopped(&self, local_ns: i64) -> bool {
+        self.cfg.sentence_timeout_ns.is_some_and(|limit| {
+            self.last_sentence_local
+                .is_none_or(|t| local_ns - t > limit)
+        })
     }
 
     fn enter_holdover(&mut self, local_ns: i64) {
@@ -552,10 +594,12 @@ impl GnssDiscipline {
             .as_ref()
             .and_then(|s| s.uncertainty(elapsed as f64 / NS as f64))
             .map(|sd| 3.0 * sd + self.recent.mean().unwrap_or(0.0).abs());
-        let over_bound = self
-            .holdover_bound_ns
-            .is_some_and(|b| b > self.cfg.holdover_limit_ns);
-        if elapsed > self.cfg.holdover_max_ns || over_bound {
+        if holdover_ends(
+            elapsed,
+            self.holdover_bound_ns,
+            self.cfg.holdover_max_ns,
+            self.cfg.holdover_limit_ns,
+        ) {
             self.state = GnssState::FreeRunning;
             self.recent.clear();
             self.last_second = None;
@@ -571,6 +615,10 @@ impl GnssDiscipline {
     }
 
     fn resolve(&mut self, p: Pending, label: Option<NmeaTime>) {
+        if label.is_none() && self.untraceable(p.local_ns) {
+            self.labels.untraceable += 1;
+            return;
+        }
         // The PHC's own count: the second after the last one used, as many
         // seconds on as have passed.
         let counted = match (self.last_second, self.last_pulse) {
@@ -598,43 +646,43 @@ impl GnssDiscipline {
                 s
             }
             (Some(t), Some(c)) => {
-                let mut s = self.scale_second(t.unix_seconds);
-                let at_month_start = t.unix_seconds.rem_euclid(86_400) == 0
-                    && ends_june_or_december(t.unix_seconds - 1);
-                if s != c
-                    && (s - c).abs() == 1
-                    && at_month_start
-                    && self.cfg.timescale == Timescale::Tai
-                {
-                    // A leap second the sentences did not mark with 60
-                    // (or a removed one): UTC moved, TAI did not.
-                    self.cfg.utc_offset = self.cfg.utc_offset.after_leap((c - s) as i32);
-                    self.labels.leaps += 1;
-                    s = c;
-                }
+                let s = self.scale_second(t.unix_seconds);
                 self.label_unix = Some(t.unix_seconds);
                 if s == c {
                     self.labels.agreed += 1;
-                    self.disagree = (0, 0);
+                    self.disagree = (0, 0, false);
                     self.after_label(&t);
                     c
                 } else {
                     let diff = s - c;
-                    let run = if self.disagree.0 > 0 && self.disagree.1 == diff {
-                        self.disagree.0 + 1
+                    let (run, from_month_start) = if self.disagree.0 > 0 && self.disagree.1 == diff
+                    {
+                        (self.disagree.0 + 1, self.disagree.2)
                     } else {
-                        1
+                        (1, may_leap_at(t.unix_seconds))
                     };
-                    if run >= self.cfg.label_confirm {
+                    if run < self.cfg.label_confirm {
+                        self.labels.disagreed += 1;
+                        self.disagree = (run, diff, from_month_start);
+                        c
+                    } else if from_month_start
+                        && diff.abs() == 1
+                        && self.cfg.timescale == Timescale::Tai
+                    {
+                        // A leap second the sentences did not mark with
+                        // 60 (or a removed one), confirmed: UTC moved, TAI
+                        // did not.
+                        self.cfg.utc_offset = self.cfg.utc_offset.after_leap(-diff as i32);
+                        self.labels.leaps += 1;
+                        self.disagree = (0, 0, false);
+                        self.labels.agreed += 1;
+                        c
+                    } else {
                         self.labels.believed += 1;
-                        self.disagree = (0, 0);
+                        self.disagree = (0, 0, false);
                         self.relock = true;
                         self.after_label(&t);
                         s
-                    } else {
-                        self.labels.disagreed += 1;
-                        self.disagree = (run, diff);
-                        c
                     }
                 }
             }
@@ -715,11 +763,11 @@ impl GnssDiscipline {
     /// as TAI − UTC when the figure in use came from no better source
     /// (the kernel's or the built-in one).
     pub fn offer_receiver_offset(&mut self, gps_utc: i32) {
-        use super::utc_offset::{OffsetSource, GPS_TAI_SECONDS};
+        use super::utc_offset::{OffsetSource, GPS_TAI_SECONDS, MIN_GPS_UTC_SECONDS};
         if matches!(
             self.cfg.utc_offset.source,
             OffsetSource::BuiltIn | OffsetSource::Kernel
-        ) && (0..100).contains(&gps_utc)
+        ) && (MIN_GPS_UTC_SECONDS..100).contains(&gps_utc)
         {
             self.cfg.utc_offset = UtcOffset {
                 seconds: gps_utc + GPS_TAI_SECONDS,
@@ -751,6 +799,7 @@ impl GnssDiscipline {
             labels: self.labels,
             steps: self.steps,
             no_fix: self.no_fix,
+            sentence_age_ns: self.last_sentence_local.map(|t| local_ns - t),
         }
     }
 
@@ -787,6 +836,22 @@ impl GnssDiscipline {
             },
             _ => Quality::free_running(),
         }
+    }
+}
+
+/// Whether a label at `unix` (UTC) is the first second of a month whose
+/// eve may hold a leap second.
+fn may_leap_at(unix: i64) -> bool {
+    unix.rem_euclid(86_400) == 0 && ends_june_or_december(unix - 1)
+}
+
+/// Whether holdover, `elapsed_ns` in, is over: past `max_ns`, or the
+/// servo's bound past `limit_ns`, or no bound at all (a servo that cannot
+/// say how far it may have drifted states no holdover).
+fn holdover_ends(elapsed_ns: i64, bound_ns: Option<f64>, max_ns: i64, limit_ns: f64) -> bool {
+    match bound_ns {
+        None => true,
+        Some(b) => elapsed_ns > max_ns || b > limit_ns,
     }
 }
 

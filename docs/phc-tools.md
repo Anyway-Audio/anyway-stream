@@ -18,6 +18,11 @@ linuxptp's code. The servos are `anyway-ptp-servo`'s (Kalman by default,
 cores do no I/O and are tested with synthetic readings, pulses and
 sentences (`crates/anyway-stream/src/phc_tools`).
 
+`anyway_stream::phc_tools` re-exports `anyway_ptp_servo::ServoKind`, so
+anyway-ptp-servo is part of anyway-stream's public API: a breaking
+change to `ServoKind` is one to anyway-stream too, and the two are
+released together.
+
 ## `anyway phc sys`
 
 ```
@@ -35,14 +40,17 @@ sudo anyway phc sys --phc eth0            # or /dev/ptp0, or 0
   its frequency moves the clock. When it stops it leaves the holdover
   frequency set.
 * Refuses while chronyd, ntpd, ntpsec, openntpd, systemd-timesyncd,
-  timemaster or phc2sys runs: two programs steering one clock fight.
-  `--alongside` runs anyway.
+  timemaster, phc2sys or another `anyway phc sys` runs: two programs
+  steering one clock fight. `--alongside` runs anyway.
 * TAI − UTC: a PHC keeps TAI (PTP's timescale) and the system clock UTC.
   The figure comes from `--utc-offset`, else the leap-second file
   (`/usr/share/zoneinfo/leap-seconds.list`, while it has not expired), else
   the kernel's (`adjtimex`'s `tai`, when set), else 37 (in force since
-  2017-01-01). Each status line names its source. `--phc-utc` for a PHC
-  that keeps UTC.
+  2017-01-01). Each status line names its source. The figure is asked
+  again at each update, so a leap second in the file (or the kernel's
+  figure changing) steps the system clock by the second at once, as UTC
+  does; the servo is not left to slew it. `--phc-utc` for a PHC that
+  keeps UTC.
 * Prints a line a second (`state`, `offset_ns`, `freq_ppb`, `method`,
   `window_ns`, `utc_offset`, `utc_offset_source`, steps, failures). States:
   `starting`, `locking`, `locked`, `holdover` (readings failing for 3 s).
@@ -78,8 +86,14 @@ sudo anyway phc gnss --phc eth0 --pin 0 --channel 0 --nmea-serial /dev/ttyAMA0 -
 * `--pin P --channel C`: sets pin P to external timestamps on channel C
   (`PTP_PIN_SETFUNC`); without `--pin` the pins are left as they are.
   Enables the channel (`PTP_EXTTS_REQUEST2`, strict about the edges, or
-  `PTP_EXTTS_REQUEST` where the kernel or driver cannot be strict: a note
-  says so), and disables it at the end.
+  `PTP_EXTTS_REQUEST` where the kernel or driver cannot be strict), and
+  disables it at the end. A driver that cannot be strict (Intel's igb and
+  igc among them) stamps both edges whatever is asked; with both edges
+  unpaired the first event seen would fix the phase, perhaps on the wrong
+  edge, a pulse width (often 100 ms) off, while claiming lock. So on such
+  a driver it refuses to run without `--pulse-width`. Where a driver says
+  which edge an event was (the event's flags), events of the other edge
+  are dropped.
 * `--edge falling` for a board whose PPS line is inverted. `--pulse-width
   MIN:MAX` (ms, such as `50:150`) stamps both edges and takes a pulse only
   as a pair of edges that far apart, its first edge on time (whatever the
@@ -90,17 +104,25 @@ sudo anyway phc gnss --phc eth0 --pin 0 --channel 0 --nmea-serial /dev/ttyAMA0 -
 * Labels: the RMC or ZDA sentence that comes within 900 ms after a pulse
   names its second (from a serial port, `--nmea-serial`, or from gpsd,
   `--gpsd [HOST:PORT]`). Checksums are required. An RMC with status `V`
-  (no fix) stops the pulses being used. Once locked, a label that
-  disagrees with the clock's own count of seconds is passed over until
-  three in a row agree with each other (then the clock steps to them); a
-  pulse with no sentence is labelled from the count.
+  (no fix) stops the pulses being used until an RMC says `A` again, with
+  or without sentences in between. Once locked, a label that disagrees
+  with the clock's own count of seconds is passed over until three in a
+  row agree with each other (then the clock steps to them); a pulse with
+  no sentence is labelled from the count, but only while sentences keep
+  coming: after 5 s with none, pulses are dropped (`untraceable` on the
+  status line) and a locked clock goes to holdover. If the serial port or
+  gpsd's connection ends, it stops with an error (leaving the holdover
+  frequency set) rather than run on unlabelled pulses.
 * Leap seconds: TAI − UTC as for `sys`, and also the receiver's count
-  through gpsd (`leapseconds`) when no better source is there. A sentence
-  naming second 60 moves the figure by one after it; so does a
-  disagreement of exactly one second at 00:00:00 of 1 January or 1 July.
-  The status names the source (`leap-seen(...)` after a leap).
-* Holdover: no pulse for 2.5 s (or a receiver without a fix) after lock:
-  the servo's holdover frequency is set.
+  through gpsd (`leapseconds`, taken only from 18, the figure since 2017:
+  a receiver that has not decoded it may say 0) when no better source is
+  there. A sentence naming second 60 moves the figure by one after it; so
+  do three labels in a row disagreeing by the same one second from
+  00:00:00 of 1 January or 1 July on (a single such label is passed over
+  as any other). The status names the source (`leap-seen(...)` after a
+  leap).
+* Holdover: no pulse for 2.5 s (or a receiver without a fix, or no
+  sentence for 5 s) after lock: the servo's holdover frequency is set.
 * Clock quality (`class`, `accuracy`, `variance` on each line), only what
   is shown:
   * locked: class 6; accuracy from the receiver's stated accuracy
@@ -108,9 +130,11 @@ sudo anyway phc gnss --phc eth0 --pin 0 --channel 0 --nmea-serial /dev/ttyAMA0 -
     tracking error (|mean| + 3σ of the last 16 offsets), and unknown
     (0xFE) without it; variance from the offsets' variance;
   * holdover: class 7 while the servo's own bound on the error (3σ, the
-    Kalman servo; the PI servo has none, so its accuracy is unknown) is
-    within `--holdover-limit-ns` (1000) and for at most `--holdover-max-s`
-    (4 h); variance unknown;
+    Kalman servo's) is within `--holdover-limit-ns` (1000) and for at
+    most `--holdover-max-s` (4 h); accuracy from that bound; variance
+    unknown. The PI servo has no bound, and observing has no servo: with
+    them there is no holdover, the clock goes straight to free running
+    (with PI still on its holdover frequency);
   * otherwise free running: 248, 0xFE, 0xFFFF.
 * `--observe`: sets no pin, enables nothing, steers nothing. It reads the
   pulse events another program (ts2phc) enabled: Linux 6.7 and later give
@@ -118,7 +142,14 @@ sudo anyway phc gnss --phc eth0 --pin 0 --channel 0 --nmea-serial /dev/ttyAMA0 -
   refuses, as it would take them from that program (`--alongside` runs
   anyway, for a clock nothing else reads). With `--no-nmea` each second is
   taken from the PHC's own time, which the other program keeps right.
-* Refuses while ts2phc runs, unless `--observe` or `--alongside`.
+* Refuses while ts2phc, ptp4l, phc2sys, timemaster or another `anyway phc
+  gnss` (not observing) runs, unless `--observe` or `--alongside`: each
+  can steer a PHC. They may be steering another card's: `--alongside` is
+  for then.
+* A read of the events never waits (the descriptor is non-blocking), so
+  another reader taking them between `poll` and `read` on an older kernel
+  cannot stall it. On an error it still leaves the holdover frequency set
+  (and `sys` likewise).
 
 ## Tuesday 2026-12-22: side by side with ts2phc on the TimeHAT
 

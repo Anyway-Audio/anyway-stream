@@ -23,15 +23,21 @@ kernel's interface and the NMEA formats, not from linuxptp's code
   The offset is read with `PTP_SYS_OFFSET_PRECISE`, else the best of N
   `PTP_SYS_OFFSET_EXTENDED` (or `PTP_SYS_OFFSET`) readings. An
   anyway-ptp-servo servo (Kalman by default, `--servo pi`) steers the
-  system clock through `clock_adjtime`. It refuses while chronyd, ntpd,
-  systemd-timesyncd, phc2sys or timemaster runs, unless `--alongside` is
-  given.
+  system clock through `clock_adjtime`, and steps it at once when TAI −
+  UTC changes (a leap second). It refuses while chronyd, ntpd,
+  systemd-timesyncd, phc2sys, timemaster or another `anyway phc sys`
+  runs, unless `--alongside` is given.
 - `anyway phc gnss` disciplines a card's clock from a GNSS receiver's
   pulse per second on one of its pins, each second named by the
   receiver's RMC or ZDA sentences (serial port or gpsd). It handles the
   edge choice and pulse-width filtering, labels that disagree, leap
   seconds and holdover. The clock quality it states is only what it can
-  show. `--observe` changes nothing and reads alongside ts2phc
+  show: no lock without sentences that say the receiver has a fix, and
+  no holdover (class 7) without the servo's error bound, so none with
+  `--servo pi`. On a driver that stamps both edges whatever is asked
+  (igb, igc) it needs `--pulse-width`. It refuses while ts2phc, ptp4l,
+  phc2sys, timemaster or another `anyway phc gnss` runs, unless
+  `--alongside`. `--observe` changes nothing and reads alongside ts2phc
   (Linux 6.7 on).
 - `anyway phc offset` measures the system clock against a card's clock
   and changes nothing.
@@ -41,7 +47,9 @@ kernel's interface and the NMEA formats, not from linuxptp's code
   `gnss::GnssDiscipline`, `nmea`, `utc_offset`) do no I/O and build
   everywhere. The Linux side (`linux`, `run`) is Linux only.
   anyway-stream now depends on anyway-ptp-servo, which is therefore
-  published, before anyway-stream (docs/RELEASING.md).
+  published, before anyway-stream (docs/RELEASING.md). `phc_tools`
+  re-exports its `ServoKind`, so anyway-ptp-servo is part of
+  anyway-stream's public API; the semver report checks it too.
 
 ### Added: network guide for operators
 

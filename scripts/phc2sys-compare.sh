@@ -72,14 +72,33 @@ mkdir -p "$out"
 # Programs that steer the system clock.
 daemons="chrony chronyd ntp ntpd ntpsec systemd-timesyncd"
 stopped=""
+# The run in the background, if any: stopped on any way out.
+pid=""
+stop_run() {
+  [ -n "$pid" ] || return 0
+  # TERM, not INT: a background job of a non-interactive shell ignores
+  # SIGINT. Both programs stop cleanly on TERM.
+  kill -TERM "$pid" 2>/dev/null || true
+  n=0
+  while kill -0 "$pid" 2>/dev/null && [ "$n" -lt 50 ]; do
+    sleep 0.1
+    n=$((n + 1))
+  done
+  kill -KILL "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+  pid=""
+}
 restore() {
+  stop_run
   for d in $stopped; do
     systemctl start "$d" || echo "could not start $d again: start it by hand" >&2
   done
   stopped=""
 }
 trap 'restore' EXIT
-trap 'exit 130' INT TERM
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 running=""
 for d in $daemons; do
@@ -133,8 +152,7 @@ run() {
   pid=$!
   "$anyway" phc offset --phc "$phc" --samples "$samples" --utc-offset "$utc" \
     --count "$seconds" > "$out/$tag.judge.txt" 2>/dev/null || true
-  kill -INT "$pid" 2>/dev/null || true
-  wait "$pid" 2>/dev/null || true
+  stop_run
   sleep 5
 }
 

@@ -257,7 +257,11 @@ pub struct Steerer {
     pub name: String,
 }
 
-/// Programs that steer the system clock: NTP daemons and linuxptp's.
+/// Programs that steer the system clock: NTP daemons, linuxptp's, and
+/// another `anyway phc sys`.
+///
+/// Each entry is a program's name (`/proc/PID/comm`), then words that
+/// must follow in its arguments, in order; see [`is_steerer`].
 pub const SYSTEM_CLOCK_STEERERS: &[&str] = &[
     "chronyd",
     "ntpd",
@@ -266,13 +270,45 @@ pub const SYSTEM_CLOCK_STEERERS: &[&str] = &[
     "systemd-timesyn",
     "timemaster",
     "phc2sys",
+    "anyway phc sys",
 ];
 
-/// Programs that steer a PHC from a pulse.
-pub const PHC_STEERERS: &[&str] = &["ts2phc"];
+/// Programs that may steer a PHC: linuxptp's (ptp4l steers its card's
+/// clock when it follows a grandmaster, phc2sys can steer one from
+/// another, ts2phc from a pulse, timemaster runs them), and another
+/// `anyway phc gnss` that is not only observing. Some of them may not be
+/// steering this PHC: `--alongside` is for then.
+pub const PHC_STEERERS: &[&str] = &[
+    "ts2phc",
+    "ptp4l",
+    "phc2sys",
+    "timemaster",
+    "anyway phc gnss",
+];
 
-/// The running programs named in `names` (other than this process).
-pub fn steerers(names: &[&str]) -> Vec<Steerer> {
+/// Whether a process (its `comm` and arguments, the program first) is
+/// the one `entry` names: the name, then each further word of the entry
+/// among the arguments, in that order. An `anyway` run with `--observe`
+/// steers nothing and is not one.
+pub fn is_steerer(entry: &str, comm: &str, args: &[&str]) -> bool {
+    let mut words = entry.split(' ');
+    if words.next() != Some(comm) {
+        return false;
+    }
+    let rest: Vec<&str> = words.collect();
+    if rest.is_empty() {
+        return true;
+    }
+    if args.contains(&"--observe") {
+        return false;
+    }
+    let mut at = args.iter().skip(1);
+    rest.iter().all(|w| at.any(|a| a == w))
+}
+
+/// The running programs `entries` name (other than this process); see
+/// [`is_steerer`].
+pub fn steerers(entries: &[&str]) -> Vec<Steerer> {
     let own = std::process::id();
     let Ok(dir) = std::fs::read_dir("/proc") else {
         return Vec::new();
@@ -293,10 +329,20 @@ pub fn steerers(names: &[&str]) -> Vec<Steerer> {
             continue;
         };
         let name = comm.trim_end();
-        if names.contains(&name) {
+        let cmdline = if entries
+            .iter()
+            .any(|e| e.contains(' ') && e.split(' ').next() == Some(name))
+        {
+            std::fs::read(entry.path().join("cmdline")).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let cmdline = String::from_utf8_lossy(&cmdline);
+        let args: Vec<&str> = cmdline.split('\0').filter(|a| !a.is_empty()).collect();
+        if let Some(e) = entries.iter().find(|e| is_steerer(e, name, &args)) {
             found.push(Steerer {
                 pid,
-                name: name.to_string(),
+                name: (*e).to_string(),
             });
         }
     }
@@ -436,6 +482,32 @@ pub struct ExttsEvent {
     pub channel: u32,
     /// The PHC's time of the edge, ns.
     pub phc_ns: i64,
+    /// The event's flags: [`PTP_RISING_EDGE`] or [`PTP_FALLING_EDGE`]
+    /// when the driver says which edge it was, else 0 (most drivers).
+    pub flags: u32,
+}
+
+/// Whether an event is of an edge wanted: `edges` the edges asked for.
+/// An event whose driver does not say its edge is taken.
+pub fn edge_wanted(event_flags: u32, edges: u32) -> bool {
+    let said = event_flags & (PTP_RISING_EDGE | PTP_FALLING_EDGE);
+    said == 0 || said & edges != 0
+}
+
+/// Sets a descriptor non-blocking, so that a read after `poll` cannot
+/// wait (another reader may have taken the events in between, before
+/// Linux 6.7).
+pub fn set_nonblocking(fd: RawFd) -> io::Result<()> {
+    // SAFETY: fcntl on a descriptor the caller holds open.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: as above.
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// `struct ptp_extts_event` (linux/ptp_clock.h), declared here because
@@ -508,6 +580,7 @@ pub fn read_events(fd: RawFd, timeout: Duration) -> io::Result<Vec<ExttsEvent>> 
                 .sec
                 .saturating_mul(1_000_000_000)
                 .saturating_add(i64::from(e.nsec)),
+            flags: e.flags,
         })
         .collect())
 }
@@ -559,6 +632,53 @@ pub fn open_serial(path: &str, baud: u32) -> io::Result<std::fs::File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn steerers_are_known_by_name_and_arguments() {
+        assert!(is_steerer("ptp4l", "ptp4l", &["ptp4l", "-i", "eth0"]));
+        assert!(!is_steerer("ptp4l", "ptp4l-x", &[]));
+        let gnss = ["anyway", "phc", "gnss", "--phc", "0"];
+        assert!(is_steerer("anyway phc gnss", "anyway", &gnss));
+        assert!(!is_steerer("anyway phc sys", "anyway", &gnss));
+        assert!(!is_steerer(
+            "anyway phc gnss",
+            "anyway",
+            &["anyway", "phc", "offset"]
+        ));
+        assert!(!is_steerer(
+            "anyway phc gnss",
+            "anyway",
+            &["anyway", "gnss", "phc"]
+        ));
+        assert!(!is_steerer(
+            "anyway phc gnss",
+            "anyway",
+            &["anyway", "phc", "gnss", "--observe"]
+        ));
+        assert!(!is_steerer("anyway phc gnss", "anyway-x", &gnss));
+        for entry in [
+            "ts2phc",
+            "ptp4l",
+            "phc2sys",
+            "timemaster",
+            "anyway phc gnss",
+        ] {
+            assert!(PHC_STEERERS.contains(&entry), "{entry}");
+        }
+        assert!(SYSTEM_CLOCK_STEERERS.contains(&"anyway phc sys"));
+    }
+
+    #[test]
+    fn events_of_the_other_edge_are_known_when_the_driver_says() {
+        assert!(edge_wanted(0, PTP_RISING_EDGE));
+        assert!(edge_wanted(PTP_RISING_EDGE, PTP_RISING_EDGE));
+        assert!(!edge_wanted(PTP_FALLING_EDGE, PTP_RISING_EDGE));
+        assert!(edge_wanted(
+            PTP_FALLING_EDGE,
+            PTP_RISING_EDGE | PTP_FALLING_EDGE
+        ));
+        assert!(edge_wanted(PTP_ENABLE_FEATURE, PTP_FALLING_EDGE));
+    }
 
     #[test]
     fn the_event_is_laid_out_as_the_kernel_writes_it() {

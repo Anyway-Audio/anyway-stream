@@ -21,6 +21,10 @@
 pub const BUILT_IN_SECONDS: i32 = 37;
 /// GPS time − UTC is TAI − UTC less this (GPS time is TAI − 19 s).
 pub const GPS_TAI_SECONDS: i32 = 19;
+/// The least GPS − UTC a receiver may state: 18 s since 2017-01-01. A
+/// smaller figure (a receiver that has not decoded it yet may report 0) is
+/// not taken.
+pub const MIN_GPS_UTC_SECONDS: i32 = 18;
 /// Seconds from the NTP epoch (1900) to the Unix epoch (1970).
 pub const NTP_UNIX_SECONDS: i64 = 2_208_988_800;
 /// Where tzdata puts the leap-second file.
@@ -134,7 +138,7 @@ impl UtcOffset {
                 }
             }
         }
-        if let Some(gps) = receiver_gps_utc.filter(|s| (0..100).contains(s)) {
+        if let Some(gps) = receiver_gps_utc.filter(|s| (MIN_GPS_UTC_SECONDS..100).contains(s)) {
             return UtcOffset {
                 seconds: gps + GPS_TAI_SECONDS,
                 source: OffsetSource::Receiver,

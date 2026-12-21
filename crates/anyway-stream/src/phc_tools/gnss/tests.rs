@@ -221,6 +221,12 @@ impl Sim {
             self.second_with(false, None);
         }
     }
+
+    fn seconds_without_sentences(&mut self, n: usize) {
+        for _ in 0..n {
+            self.second_with(true, None);
+        }
+    }
 }
 
 #[test]
@@ -263,13 +269,23 @@ fn labels_that_keep_disagreeing_are_believed() {
 #[test]
 fn pulses_without_sentences_are_labelled_from_the_count() {
     let mut s = locked_sim(ServoKind::Kalman);
-    for _ in 0..20 {
+    for _ in 0..4 {
         s.second_with(true, None);
     }
     let st = s.status();
-    assert_eq!(st.labels.from_count, 20);
+    assert_eq!(st.labels.from_count, 4);
     assert_eq!(st.state, GnssState::Locked);
     assert!(s.err.abs() < 100.0);
+    // The sentences have stopped (5 s): the pulses are no longer taken
+    // and the clock no longer claims lock.
+    s.seconds_without_sentences(20);
+    let st = s.status();
+    assert_eq!(st.state, GnssState::Holdover, "{st:?}");
+    assert!(st.labels.untraceable >= 18, "{:?}", st.labels);
+    assert!(st.holdover_ns.unwrap() > 15 * NS, "holdover ages");
+    // They return: locked again.
+    s.seconds(20);
+    assert_eq!(s.status().state, GnssState::Locked);
     // Before any label nothing can be used.
     let mut fresh = Sim::new(GnssConfig::default(), 0.0, 0.0);
     for _ in 0..5 {
@@ -277,7 +293,7 @@ fn pulses_without_sentences_are_labelled_from_the_count() {
     }
     let st = fresh.status();
     assert_eq!(st.state, GnssState::WaitingForLabel);
-    assert_eq!(st.labels.unlabelled, 5);
+    assert_eq!(st.labels.untraceable, 5, "no sentence yet");
     assert_eq!(st.quality, Quality::free_running());
 }
 
@@ -296,6 +312,83 @@ fn a_receiver_without_a_fix_is_not_followed() {
     // The fix returns.
     s.seconds(20);
     assert_eq!(s.status().state, GnssState::Locked);
+}
+
+#[test]
+fn pulses_after_a_no_fix_sentence_are_dropped_until_a_fix() {
+    let mut s = locked_sim(ServoKind::Kalman);
+    let mut t = s.label(s.utc + 1);
+    t.valid = Some(false);
+    s.second_with(true, Some(t));
+    let from_count = s.status().labels.from_count;
+    let n = s.actions.len();
+    // The sentences stop, the pulses go on.
+    s.seconds_without_sentences(10);
+    let st = s.status();
+    assert_eq!(st.state, GnssState::Holdover);
+    assert_eq!(st.labels.from_count, from_count, "none labelled");
+    assert_eq!(st.labels.untraceable, 10);
+    assert!(st.holdover_ns.unwrap() >= 10 * NS, "holdover ages");
+    assert!(
+        !s.actions[n..].iter().any(|a| matches!(a, Action::Step(_))),
+        "nothing steers"
+    );
+}
+
+#[test]
+fn a_servo_without_a_bound_states_no_holdover() {
+    // PI holds its frequency but cannot say how far the clock drifts.
+    let mut s = locked_sim(ServoKind::Pi);
+    s.seconds_without_pulses(3);
+    let st = s.status();
+    assert_eq!(st.state, GnssState::FreeRunning);
+    assert_eq!(st.quality, Quality::free_running());
+    // Observing: no servo, no holdover either.
+    let mut s = Sim::new(
+        GnssConfig {
+            steer: false,
+            ..GnssConfig::default()
+        },
+        30.0,
+        0.0,
+    );
+    s.seconds(20);
+    assert_eq!(s.status().state, GnssState::Locked);
+    s.seconds_without_pulses(3);
+    assert_eq!(s.status().state, GnssState::FreeRunning);
+}
+
+#[test]
+fn holdover_ends_when_the_bound_passes_the_limit() {
+    let run = |limit: f64| {
+        let mut s = Sim::new(
+            GnssConfig {
+                holdover_limit_ns: limit,
+                ..GnssConfig::default()
+            },
+            4_200_000.0,
+            30_000.0,
+        );
+        s.seconds(90);
+        s.seconds_without_pulses(3);
+        let first = s.status();
+        s.seconds_without_pulses(600);
+        (first, s.status())
+    };
+    let (first, after) = run(1e9);
+    assert_eq!(first.state, GnssState::Holdover);
+    assert_eq!(after.state, GnssState::Holdover, "within the limit");
+    let bound = after.holdover_bound_ns.unwrap();
+    // A limit the bound passes within the 10 minutes, not at the start.
+    let limit = (first.holdover_bound_ns.unwrap() + bound) / 2.0;
+    let (first, after) = run(limit);
+    assert_eq!(first.state, GnssState::Holdover);
+    assert_eq!(after.state, GnssState::FreeRunning);
+    // The pure rule.
+    assert!(holdover_ends(0, None, NS, 1e9));
+    assert!(!holdover_ends(NS, Some(10.0), NS, 10.0));
+    assert!(holdover_ends(NS, Some(10.1), NS, 10.0));
+    assert!(holdover_ends(NS + 1, Some(1.0), NS, 10.0));
 }
 
 #[test]
@@ -376,6 +469,65 @@ fn a_marked_leap_second_moves_tai_minus_utc_not_the_clock() {
 }
 
 #[test]
+fn a_marked_leap_second_as_the_first_label_counts() {
+    // Starting on the leap second itself: no count yet to check it by.
+    let end = days_from_civil(2027, 7, 1) * 86_400;
+    let mut s = Sim::new(GnssConfig::default(), 0.0, 0.0);
+    s.utc = end - 1;
+    let leap = NmeaTime {
+        leap: true,
+        ..s.label(end)
+    };
+    s.second_with(true, Some(leap));
+    assert_eq!(s.status().utc_offset.seconds, 38);
+    assert_eq!(s.status().labels.leaps, 1);
+}
+
+#[test]
+fn a_marked_leap_second_on_the_utc_timescale_leaves_the_offset() {
+    let end = days_from_civil(2027, 7, 1) * 86_400;
+    let mut s = Sim::new(
+        GnssConfig {
+            timescale: Timescale::Utc,
+            ..GnssConfig::default()
+        },
+        0.0,
+        0.0,
+    );
+    s.tai_utc = 0;
+    s.utc = end - 40;
+    s.seconds(39);
+    let leap = NmeaTime {
+        leap: true,
+        ..s.label(end)
+    };
+    s.second_with(true, Some(leap));
+    let st = s.status();
+    assert_eq!(st.utc_offset.seconds, 37);
+    assert_eq!(st.labels.leaps, 0);
+}
+
+#[test]
+fn one_wrong_label_at_a_month_start_is_not_a_leap_second() {
+    let end = days_from_civil(2027, 1, 1) * 86_400;
+    let mut s = Sim::new(GnssConfig::default(), 4_200_000.0, 30_000.0);
+    s.utc = end - 100;
+    s.seconds(99); // to 23:59:59
+    assert_eq!(s.status().state, GnssState::Locked);
+    let steps = s.status().steps;
+    // The pulse of 00:00:00, labelled 00:00:01 once.
+    let t = s.label(s.utc + 2);
+    s.second_with(true, Some(t));
+    s.seconds(10);
+    let st = s.status();
+    assert_eq!(st.utc_offset.seconds, 37);
+    assert_eq!(st.labels.leaps, 0);
+    assert_eq!(st.labels.disagreed, 1);
+    assert_eq!(st.steps, steps);
+    assert_eq!(st.state, GnssState::Locked);
+}
+
+#[test]
 fn an_unmarked_removed_leap_second_is_seen_at_the_month_start() {
     let end = days_from_civil(2027, 1, 1) * 86_400;
     let mut s = Sim::new(GnssConfig::default(), 0.0, 0.0);
@@ -412,12 +564,12 @@ fn observing_measures_and_rates_without_steering() {
     assert_eq!(st.state, GnssState::Locked);
     assert!((st.mean_ns.unwrap() - 30.0).abs() < 10.0);
     assert_eq!(st.quality.class, quality::CLASS_PRIMARY);
-    // Pulses stop: holdover, but with no servo there is no bound to
-    // state.
+    // Pulses stop: with no servo there is no bound to state, so no
+    // holdover.
     s.seconds_without_pulses(4);
     let st = s.status();
-    assert_eq!(st.state, GnssState::Holdover);
-    assert_eq!(st.quality.accuracy, quality::ACCURACY_UNKNOWN);
+    assert_eq!(st.state, GnssState::FreeRunning);
+    assert_eq!(st.quality, Quality::free_running());
 }
 
 #[test]
@@ -447,6 +599,7 @@ fn observing_without_sentences_takes_seconds_from_the_clock() {
         GnssConfig {
             steer: false,
             seconds_from_clock: true,
+            sentence_timeout_ns: None,
             ..GnssConfig::default()
         },
         -45.0,
