@@ -1670,6 +1670,9 @@ pub struct OrdinaryClock {
     /// The address of the message being handled, when given
     /// ([`OrdinaryClock::handle_message_from`]).
     message_source: Option<Ipv4Addr>,
+    /// The UDP port the message being handled came from, when given
+    /// ([`OrdinaryClock::handle_datagram_from`]).
+    message_source_port: Option<u16>,
     /// The rate Delay_Reqs are answered at while serving.
     delay_reqs: DelayReqLimit,
     /// The rate management requests are answered at.
@@ -1862,6 +1865,7 @@ impl OrdinaryClock {
             management: Default::default(),
             port_addresses: (None, None),
             message_source: None,
+            message_source_port: None,
             seen_master: None,
             events: VecDeque::new(),
             event_sequence: 0,
@@ -2064,7 +2068,12 @@ impl OrdinaryClock {
             return Vec::new();
         }
         let source = self.message_source;
-        if source.is_some_and(|from| !self.may_answer_management_to(from)) {
+        // From UDP port 0 an answer cannot be sent back (IEEE 1588-2008
+        // D.2, 2019 C.2: it goes to the request's source port): ignored,
+        // and no rate is taken for it.
+        if source.is_some_and(|from| !self.may_answer_management_to(from))
+            || self.message_source_port == Some(0)
+        {
             self.management.counts.received += 1;
             self.management.counts.ignored += 1;
             return Vec::new();
@@ -2212,6 +2221,21 @@ impl OrdinaryClock {
         self.message_source = source;
         let out = self.handle_message(buf, rx_local_ns);
         self.message_source = None;
+        out
+    }
+
+    /// As [`OrdinaryClock::handle_message_from`], with the sender's UDP
+    /// port too: a management request from port 0, which no answer can
+    /// reach, is counted ignored.
+    pub(crate) fn handle_datagram_from(
+        &mut self,
+        buf: &[u8],
+        rx_local_ns: i64,
+        source: Option<std::net::SocketAddrV4>,
+    ) -> Vec<Transmit> {
+        self.message_source_port = source.map(|from| from.port());
+        let out = self.handle_message_from(buf, rx_local_ns, source.map(|from| *from.ip()));
+        self.message_source_port = None;
         out
     }
 
@@ -3033,6 +3057,17 @@ impl OrdinaryClock {
         }
     }
 
+    /// The last Sync of the master followed measured since this was last
+    /// asked, for a servo steering the network card's clock: only while
+    /// following, locked, and not holding a step back
+    /// ([`ClockConfig::max_step_ns`]), so that the card is steered to the
+    /// time this clock gives and to nothing else.
+    pub(crate) fn take_sync_measurement(&mut self) -> Option<crate::follower::SyncMeasurement> {
+        let measurement = self.follower.take_measurement()?;
+        (self.role == Role::Follower && self.step_hold.is_none() && self.follower.locked())
+            .then_some(measurement)
+    }
+
     /// The map from local time to PTP time: this clock's own when master,
     /// the followed clock's once locked, otherwise nothing. While a slew is
     /// under way ([`PtpEvent::Slewing`]) it is the followed clock's less
@@ -3220,6 +3255,37 @@ mod tests {
             assert_eq!(reply.len(), usize::from(answered), "{port} {from}");
             assert_eq!(clock.status().management.ignored, u64::from(!answered));
         }
+    }
+
+    /// IEEE 1588-2008 D.2, 2019 C.2: an answer goes to the request's UDP
+    /// source port, so one from port 0 cannot be answered. It is counted
+    /// ignored, not answered, and takes none of the rate: more of them
+    /// than the whole burst leave a request from a real port answered.
+    #[test]
+    fn a_management_request_from_port_0_is_ignored_and_costs_no_rate() {
+        use ptp::management::id;
+        use std::net::SocketAddrV4;
+        let request = management_get(0, id::DEFAULT_DATA_SET);
+        let host = Ipv4Addr::new(192, 0, 2, 9);
+        let mut clock = OrdinaryClock::new(config(1, true, 128), ClockModel::fixed(0, 0));
+        clock.set_port_addresses(Ipv4Addr::new(192, 0, 2, 1), None);
+        for _ in 0..200 {
+            let reply = clock.handle_datagram_from(&request, 0, Some(SocketAddrV4::new(host, 0)));
+            assert!(reply.is_empty());
+        }
+        let counts = clock.status().management;
+        assert_eq!(
+            (
+                counts.received,
+                counts.answered,
+                counts.ignored,
+                counts.rate_limited
+            ),
+            (200, 0, 200, 0)
+        );
+        let reply = clock.handle_datagram_from(&request, 0, Some(SocketAddrV4::new(host, 50_123)));
+        assert_eq!(reply.len(), 1);
+        assert_eq!(clock.status().management.answered, 1);
     }
 
     /// AES67-2018 A.2.2 under [`PtpProfile::Aes67Defaults`]: a clock

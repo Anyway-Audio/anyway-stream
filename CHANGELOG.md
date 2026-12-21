@@ -24,6 +24,80 @@ CLOCK_DESCRIPTION, and any MANAGEMENT_ERROR_STATUS refusal by name;
 never sends SET or COMMAND and serves no time. See
 [COMMAND.md](docs/COMMAND.md#anyway-ptp-query-what).
 
+### Added: anyway-ptp-servo, PTP clock servos with a simulator and log replay
+
+A new crate, not published yet (`publish = false`), for stage 4 of the
+Rust PTP plan: one `Servo` trait, a PI servo meant to behave as linuxptp's
+`pi` servo with its defaults (the control for A-B-A comparisons) and a
+Kalman servo (the default), with no I/O; the servos and the delay filter
+build without `std` or `alloc`. With `std`: a simulator (crystal and TCXO
+oscillators from Allan deviation, temperature steps, path delay variation,
+asymmetry, loss, path and leader steps, outages, PPS), the figures of the
+study (offset RMS, p99, peak, MTIE, TDEV, lock and recovery times,
+holdover error against its prediction), and a replay of recorded ptp4l,
+ts2phc and phc2sys logs through both servos. The `anyway-servo` tool runs
+both; `crates/anyway-ptp-servo/RESULTS.md` has the simulated figures,
+checked against the code in CI. Nothing in Anyway Stream uses it yet.
+
+### Added: hardware PTP timestamps (Linux)
+
+On a network card with a PTP hardware clock (Raspberry Pi 5, CM4, CM5
+built-in ports; Intel i210, i226), PTP event messages are now stamped by
+the card both ways (`SO_TIMESTAMPING`, departures read back from the
+socket's error queue), and the stamps brought onto the local clock
+through readings of the card's clock (`PTP_SYS_OFFSET_PRECISE` or
+`PTP_SYS_OFFSET_EXTENDED`). Everything else runs as before.
+
+- **On by default where possible** (`PtpConfig::hardware_timestamps`,
+  `--ptp-hardware-timestamps auto|off|required`): the card must be set up
+  to stamp (`cap_net_admin`, or set up already) and `/dev/ptpN` readable;
+  otherwise software stamps, as before, and `PtpService::hardware_refusal`
+  says why. `required` does not start without them. macOS, iOS and
+  Windows keep the software path. A setting another program put on the
+  card is only kept or widened, a one-step one never replaced, and the
+  card is changed only after every other check passed; a setting that
+  cannot be read is never written.
+- **Self-healing**: when the card stops stamping, its setting is read and
+  set again; if it still does not, `auto` falls back to software stamps
+  until it stamps again (`required` reports it failing). Messages from
+  other PTP programs on the same machine are timed in software.
+- **Known gap:** a follower on the same machine as a clock serving with
+  the card's stamps gets Follow_Ups with the card's departure stamps but
+  Delay_Resps with software ones, so its offset carries the card's
+  latency (a few microseconds). Followers on other machines are not
+  affected.
+- **Steering the card's clock** (opt-in, `PtpConfig::steer_card_clock`,
+  `--ptp-steer-card-clock`): a PI servo holds it to the time followed, and
+  the media clock is read from it while it agrees within 10 µs.
+- `PtpService::timestamping`, `PtpService::hardware_status`,
+  `Timestamping::Hardware`, `net::Received::hardware_ns`, the
+  `timestamping` module (capabilities, the choice, the servo interface),
+  and `anyway ptp --measure`. Additive. Measured on a Raspberry Pi 5 following a house leader: |offset|
+  median 92 ns with the card's stamps against 227 ns in software.
+
+### Changed: PTP management answers the request's port, and NULL SET and COMMAND
+
+- Answers go to the UDP port the request came from (IEEE 1588-2008 D.2,
+  2019 C.2), still by unicast to its address, so a manager need not hold
+  port 320. They went to port 320 before. A request from port 0, which no
+  answer can reach, is counted ignored and takes none of the rate.
+- SET and COMMAND of NULL_MANAGEMENT get a RESPONSE and an ACKNOWLEDGE
+  with no data, as IEEE 1588 allows all three actions for it and nothing
+  changes (2008 and 2019 15.5.3.1.1). They got NOT_SUPPORTED before. Any
+  other SET or COMMAND is still refused, and answers to SET and COMMAND
+  still go at most once a second.
+
+### Changed: a slave-only clock reports clockClass 255
+
+A clock that only follows (`--no-serve`, `PtpConfig::follow`, every
+clock under `--ptp-profile st2059-2`, and any clock whose link is Wi-Fi,
+of a kind not known, or absent, as it never serves there) now reports
+clockClass 255, the class of a slave-only clock (IEEE 1588-2008 Table 5;
+2019 Table 4), in its DEFAULT_DATA_SET, in its PARENT_DATA_SET while it
+follows no master, and in `ClockStatus::quality`. It reported its
+configured class (248) before. It sends no Announce, as before, so
+nothing on the wire changes.
+
 ### One base: clock quality shared, Android on the Linux clock, the doctor's leader
 
 From the one-base audit of 2026-12-20 (drifts D5, D6, D7 and D12).
@@ -215,17 +289,12 @@ its domain, as AES67 A.2.3 and ST 2059-2 6.3 ask:
   CURRENT_DATA_SET, PARENT_DATA_SET, TIME_PROPERTIES_DATA_SET and
   PORT_DATA_SET gets a RESPONSE. CLOCK_DESCRIPTION carries the profile
   identifier (AES67 00-0B-5E-00-01-00, ST 2059-2 68-97-E8-00-01-00).
-- SET and COMMAND of NULL_MANAGEMENT get a RESPONSE and an ACKNOWLEDGE
-  with no data, as IEEE 1588 allows all three actions for it and nothing
-  changes (2008 and 2019 15.5.3.1.1).
-- Any other GET, and every other SET and COMMAND, gets NOT_SUPPORTED, so
-  nothing can be changed this way. Answers to SET and COMMAND go at most
+- Any other GET, and every SET and COMMAND, gets NOT_SUPPORTED, so
+  nothing can be changed this way. Refusals of SET and COMMAND go at most
   once a second.
 - Answers, errors and ST 2059-2's SM TLV get no answer.
 - Answers go by unicast to the asker, never to the group, at most 8 a
-  second to one address and 64 a second in all. They go to the UDP port
-  the request came from (1588-2008 D.2, 2019 C.2), so a manager need not
-  hold port 320.
+  second to one address and 64 a second in all.
 - `ClockStatus::management` (`ManagementCounts`) counts what was
   received, answered, refused, ignored and rate-limited.
 - `--ptp-management off` (`PtpConfig::answers_management`,
@@ -235,15 +304,6 @@ linuxptp's `pmc` reads them; CI checks this on loopback. In
 `anyway-stream-proto`, `ptp::management` has the message, its TLVs and
 the data sets' layouts (an addition). A new fuzz target,
 `ptp_management`, covers the parser and the responder.
-
-### Changed: a slave-only clock reports clockClass 255
-
-A clock that only follows (`--no-serve`, `PtpConfig::follow`, and every
-clock under `--ptp-profile st2059-2`) now reports clockClass 255, the
-class of a slave-only clock (IEEE 1588-2008 Table 5; 2019 Table 4), in
-its DEFAULT_DATA_SET, in its PARENT_DATA_SET while it follows no master,
-and in `ClockStatus::quality`. It reported its configured class (248)
-before. It sends no Announce, as before, so nothing on the wire changes.
 
 ### Added: `--aes67-defaults` and `PtpProfile::Aes67Defaults`
 
