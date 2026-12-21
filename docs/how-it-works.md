@@ -366,6 +366,94 @@ neither followed nor answered, and counted with the messages not for
 this clock. A 2008-era device that sets it is not interoperable with
 Anyway Stream; this is declared, not planned to change.
 
+### PTP's two delay mechanisms: delay request-response and peer delay
+
+A port measures its path delay one of two ways (IEEE 1588-2019 11.3 and
+11.4; AES67-2023 A.2.3 has the first by default and asks that the second
+be implemented too):
+
+- **Delay request-response (E2E)**, the default: the follower sends
+  Delay_Req to its master and reads the Delay_Resp.
+- **Peer delay (P2P)**, with `--ptp-delay-mechanism p2p`
+  (`PtpConfig::delay_mechanism`) or under `--ptp-profile 1588-p2p`: the
+  port measures the link to the port at its other end with
+  Pdelay_Req, Pdelay_Resp and Pdelay_Resp_Follow_Up, sent to 224.0.0.107
+  (IEEE 1588-2008 Annex D, Table D.2), event messages on port 319 and
+  the follow-up on 320. It sends one every 2^`--ptp-pdelay-interval`
+  seconds (portDS.logMinPdelayReqInterval: 0 by default, 0 to 5, IEEE
+  1588-2008 J.4.2 and AES67-2023 Table A.1), master or follower alike,
+  and answers every Pdelay_Req it hears, at most 256 a second.
+  The follower takes the link delay as its path delay (11.4.2 f).
+
+How the P2P port works, by clause:
+
+- Its answers are two-step, t2 and t3 sent in the messages (11.4.2 c 7,
+  option B): the Pdelay_Resp carries t2 and a correctionField of 0, the
+  Follow_Up t3 and the request's correctionField. The Follow_Up goes
+  even when the card did not stamp the Pdelay_Resp (the software time
+  then, counted), since its requester waits for it.
+- It reads one-step answers (turnaround in the Pdelay_Resp's
+  correctionField), two-step answers with the times in the messages, and
+  two-step answers with the turnaround in the Follow_Up's correctionField
+  (11.4.2 c 6, option A).
+- The link delay is 11.4.2's: ((t4 - t1) - (t3 - t2)) / 2, less the
+  correctionFields, with the peer's turnaround divided by
+  neighborRateRatio (the peer's rate against this clock, from the t3 and
+  t4 of two answers at least a second apart: 16.10.2 NOTE 7). A plain
+  ordinary clock need not correct for the rate; it is done because the
+  turnaround of a software peer can be a millisecond, where 100 ppm is
+  100 ns. A ratio beyond 0.1 % of 1 is not used.
+- A link delay outside -1 ms to 10 ms is refused, and below 0 taken as
+  0; the least of the last 16 (at most 128 s) is the meanLinkDelay
+  given, as the request-response mechanism's path delay is filtered.
+- An answer that does not match the request (sequenceId, domain,
+  requestingPortIdentity), comes after 1 s, or comes from a second port
+  is refused, and a request answered by two ports is not used (11.4.3,
+  item c 2, the choice left to the implementation; no FAULTY state). A
+  request with no answer is counted. The peer is the port whose answer
+  was used last.
+- A P2P port answers no Delay_Req and an E2E port no Pdelay_Req; each
+  counts the other mechanism's messages (`PeerDelayStatus::other_mechanism`).
+  One mechanism a link: a P2P follower of an E2E master gets no path delay
+  and does not lock, nor does an E2E follower of a P2P master.
+- With hardware timestamps (Linux, a card that stamps), every event
+  message is stamped on a P2P port, Pdelay_Req and Pdelay_Resp included;
+  an exchange with a peer on the same machine, heard back over
+  loopback, is timed in software as the Delay_Req to a local master is.
+- portDS through management: delayMechanism 2 (P2P, 2008 Table 21),
+  peerMeanPathDelay (meanLinkDelay) and logMinPdelayReqInterval.
+  `anyway ptp query` prints them. `anyway ptp` prints the link delay
+  when it changes, the peer and the interval; `--measure` adds
+  `link_delay_ns`, `last_link_delay_ns` and `neighbor_rate_ppm`.
+- `card` (macOS) uses the request-response mechanism only.
+
+`--ptp-profile 1588-e2e` and `1588-p2p` are IEEE 1588-2008's two default
+profiles (J.3 and J.4), at their default values: domain 0, logSyncInterval
+0 (a Sync a second), logAnnounceInterval 1, announceReceiptTimeout 3,
+priority1 128 (as `--aes67-defaults`: when serving by quality and with
+`--grandmaster`), logMinDelayReqInterval or logMinPdelayReqInterval 0,
+and the delay request-response or the peer delay mechanism. The profile
+identifier in CLOCK_DESCRIPTION is 00-1B-19-00-01-00 or 00-1B-19-00-02-00.
+Of the ranges J.3.2 and J.4.2 give, only logMinPdelayReqInterval's (0 to
+5) can be set: the Announce and Sync intervals, the receipt time-out and
+logMinDelayReqInterval stay at their defaults under these profiles.
+
+Tested: in the library's simulation (two clocks on P2P ports lock with
+the link as the path delay; E2E and P2P ports do not measure each
+other; management reads the fields); on loopback between two of our
+clocks (`crates/anyway-stream/tests/peer_delay.rs`); against linuxptp
+4.4's `ptp4l -P`, software stamps, each serving in turn, on loopback in
+a network namespace of its own, in CI; and a recorded exchange between
+two `ptp4l -P` clocks read and answered (`peer_delay::tests`). Measured
+on loopback (2026-12-21, Linux, software stamps, one run each): the
+two-clock test passed in 8.0 s from start to the checks, with the
+follower 574 ns from the master and a last link delay of 1.2 µs; against
+ptp4l, our last link delays were 0.9 and 1.0 µs, ptp4l's
+peerMeanPathDelay of our answers 723 and 84 ns; the meanLinkDelay
+given was 0 (the least of the window, a software stamp's error making
+some samples negative). Not
+tried: a hardware P2P device, or hardware timestamps on a P2P port.
+
 ### PTP management
 
 A clock answers IEEE 1588-2019 clause 15 management messages in its
@@ -376,7 +464,8 @@ read-only and follows the rules from the review of SMPTE ER 1009:2023
   CURRENT_DATA_SET, PARENT_DATA_SET, TIME_PROPERTIES_DATA_SET and
   PORT_DATA_SET gets a RESPONSE carrying only the data asked for.
 - CLOCK_DESCRIPTION carries the profile identifier: 00-0B-5E-00-01-00
-  for AES67, 68-97-E8-00-01-00 for ST 2059-2.
+  for AES67, 68-97-E8-00-01-00 for ST 2059-2, 00-1B-19-00-01-00 and
+  00-1B-19-00-02-00 for IEEE 1588's two default profiles.
 - SET of NULL_MANAGEMENT gets a RESPONSE and COMMAND of it an
   ACKNOWLEDGE, each with no data: IEEE 1588 allows all three actions for
   it, and it changes nothing (2008 and 2019 15.5.3.1.1).

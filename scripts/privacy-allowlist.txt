@@ -132,3 +132,9 @@ match 68-97-e8-00-01-00 docs/how-it-works.md 1 -- ST 2059-2 profile identifier
 match 68-97-e8-00-01-00 docs/st2110-30.md 1 -- ST 2059-2 profile identifier
 match 00-0b-5e-00-01-00 CHANGELOG.md 1 -- AES67 media profile identifier
 match 68-97-e8-00-01-00 CHANGELOG.md 1 -- ST 2059-2 profile identifier
+match 00-1b-19-00-01-00 crates/anyway-stream/src/follower.rs 1 -- IEEE 1588-2008 J.3 default profile identifier
+match 00-1b-19-00-02-00 crates/anyway-stream/src/follower.rs 1 -- IEEE 1588-2008 J.4 default profile identifier
+match 00-1b-19-00-01-00 docs/how-it-works.md 2 -- IEEE 1588-2008 J.3 default profile identifier
+match 00-1b-19-00-02-00 docs/how-it-works.md 2 -- IEEE 1588-2008 J.4 default profile identifier
+match 02-00-00-ff-fe-00-22-aa crates/anyway-stream/*peer_delay.rs 2 -- made-up, locally administered clock identity given to ptp4l in the peer delay tests (loopback has no MAC)
+match 02-00-00-ff-fe-00-33-bb crates/anyway-stream/src/peer_delay.rs 1 -- made-up, locally administered clock identity given to the second ptp4l in the recorded exchange

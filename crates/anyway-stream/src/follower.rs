@@ -180,6 +180,21 @@ pub enum PtpProfile {
     /// Only tried on loopback against this program's own clock; no ST
     /// 2059-2 grandmaster has been tried.
     St2059_2,
+    /// IEEE 1588-2008's delay request-response default profile (J.3), with
+    /// its default values (J.3.2): domain 0 by default, Announces every
+    /// 2 s (log 1), Syncs every second (log 0), Delay_Req once a second
+    /// (log 0), announceReceiptTimeout 3, priority1 and priority2 128
+    /// when serving by quality, the delay request-response mechanism (J.3.3).
+    /// A master is timed out and qualified as under
+    /// [`PtpProfile::Aes67Defaults`] (whose announce values are the same).
+    /// Profile identifier 00-1B-19-00-01-00 (J.3.1). May serve.
+    Ieee1588E2E,
+    /// IEEE 1588-2008's peer-to-peer default profile (J.4), with its
+    /// default values (J.4.2): as [`PtpProfile::Ieee1588E2E`], but the
+    /// peer delay mechanism by default (J.4.3), requests once a second
+    /// (logMinPdelayReqInterval 0, 0 to 5 configurable). Profile identifier
+    /// 00-1B-19-00-02-00 (J.4.1). May serve.
+    Ieee1588P2P,
 }
 
 impl PtpProfile {
@@ -187,7 +202,10 @@ impl PtpProfile {
     /// ST 2059-2 (6.5.2).
     pub fn default_domain(self) -> u8 {
         match self {
-            PtpProfile::Aes67Media | PtpProfile::Aes67Defaults => 0,
+            PtpProfile::Aes67Media
+            | PtpProfile::Aes67Defaults
+            | PtpProfile::Ieee1588E2E
+            | PtpProfile::Ieee1588P2P => 0,
             PtpProfile::St2059_2 => 127,
         }
     }
@@ -200,12 +218,15 @@ impl PtpProfile {
         domain <= 127
     }
 
-    /// The profile's name, for messages: "AES67 media" or "ST 2059-2".
+    /// The profile's name, for messages: "AES67 media", "ST 2059-2", and
+    /// so on.
     pub fn name(self) -> &'static str {
         match self {
             PtpProfile::Aes67Media => "AES67 media",
             PtpProfile::Aes67Defaults => "AES67 media (Annex A defaults)",
             PtpProfile::St2059_2 => "ST 2059-2",
+            PtpProfile::Ieee1588E2E => "IEEE 1588 default (delay request-response)",
+            PtpProfile::Ieee1588P2P => "IEEE 1588 default (peer-to-peer)",
         }
     }
 
@@ -216,25 +237,63 @@ impl PtpProfile {
 
     /// Announce intervals without an Announce before the master followed
     /// is dropped: 4 for AES67 (with a 6 s floor), 3 for AES67 with its
-    /// Annex A defaults and for ST 2059-2.
+    /// Annex A defaults, for ST 2059-2 and for the IEEE 1588 default
+    /// profiles (J.3.2, J.4.2).
     pub fn announce_receipt_timeout(self) -> u8 {
         match self {
             PtpProfile::Aes67Media => ANNOUNCE_RECEIPT_TIMEOUT as u8,
-            PtpProfile::Aes67Defaults => AES67_ANNEX_A_RECEIPT_TIMEOUT as u8,
+            PtpProfile::Aes67Defaults | PtpProfile::Ieee1588E2E | PtpProfile::Ieee1588P2P => {
+                AES67_ANNEX_A_RECEIPT_TIMEOUT as u8
+            }
             PtpProfile::St2059_2 => ST2059_2_RECEIPT_TIMEOUT as u8,
         }
     }
 
     /// The announce interval a clock serving under this profile states
     /// and keeps, log seconds: 0 (1 s) for AES67 as this program has
-    /// always served it, 1 (2 s) for AES67 with its Annex A defaults.
+    /// always served it, 1 (2 s) for AES67 with its Annex A defaults and
+    /// for the IEEE 1588 default profiles (J.3.2, J.4.2).
     /// ST 2059-2 does not serve here; 0 is its default (6.5.2).
     pub fn announce_log_interval(self) -> i8 {
         match self {
             PtpProfile::Aes67Media => 0,
-            PtpProfile::Aes67Defaults => AES67_ANNEX_A_DEFAULT_LOG_ANNOUNCE,
+            PtpProfile::Aes67Defaults | PtpProfile::Ieee1588E2E | PtpProfile::Ieee1588P2P => {
+                AES67_ANNEX_A_DEFAULT_LOG_ANNOUNCE
+            }
             PtpProfile::St2059_2 => ST2059_2_DEFAULT_LOG_ANNOUNCE,
         }
+    }
+
+    /// The Sync interval a clock serving under this profile states and
+    /// keeps, log seconds: -3 (8 a second) for AES67 (AES67-2023 A.2.2,
+    /// Table A.1), 0 (one a second) for the IEEE 1588 default profiles
+    /// (J.3.2, J.4.2). ST 2059-2 does not serve here.
+    pub fn sync_log_interval(self) -> i8 {
+        match self {
+            PtpProfile::Ieee1588E2E | PtpProfile::Ieee1588P2P => 0,
+            _ => -3,
+        }
+    }
+
+    /// The delay mechanism a port takes under this profile when none is
+    /// asked for: peer-to-peer under IEEE 1588-2008 J.4 (J.4.3), the delay
+    /// request-response mechanism under every other (AES67-2023 A.2.3,
+    /// J.3.3, ST 2059-2:2021 6.5.1).
+    pub fn default_delay_mechanism(self) -> crate::peer_delay::DelayMechanism {
+        match self {
+            PtpProfile::Ieee1588P2P => crate::peer_delay::DelayMechanism::P2P,
+            _ => crate::peer_delay::DelayMechanism::E2E,
+        }
+    }
+
+    /// Whether a clock serving by quality under this profile takes the
+    /// profile's default priority1, 128 (AES67-2018 A.2.2; IEEE 1588-2008
+    /// J.3.2, J.4.2), rather than a computer's 250.
+    pub fn serves_by_quality_at_128(self) -> bool {
+        matches!(
+            self,
+            PtpProfile::Aes67Defaults | PtpProfile::Ieee1588E2E | PtpProfile::Ieee1588P2P
+        )
     }
 
     /// The range of announce intervals honoured exactly as stated, if the
@@ -244,7 +303,10 @@ impl PtpProfile {
     fn exact_log_range(self) -> Option<std::ops::RangeInclusive<i8>> {
         match self {
             PtpProfile::Aes67Media => None,
-            PtpProfile::Aes67Defaults => Some(AES67_ANNEX_A_LOG_ANNOUNCE),
+            // J.3.2 and J.4.2 give AES67 Annex A's range, 0 to 4.
+            PtpProfile::Aes67Defaults | PtpProfile::Ieee1588E2E | PtpProfile::Ieee1588P2P => {
+                Some(AES67_ANNEX_A_LOG_ANNOUNCE)
+            }
             PtpProfile::St2059_2 => Some(ST2059_2_LOG_ANNOUNCE),
         }
     }
@@ -256,7 +318,9 @@ impl PtpProfile {
     fn held_default_log(self) -> Option<i8> {
         match self {
             PtpProfile::Aes67Media => None,
-            PtpProfile::Aes67Defaults => Some(AES67_ANNEX_A_DEFAULT_LOG_ANNOUNCE),
+            PtpProfile::Aes67Defaults | PtpProfile::Ieee1588E2E | PtpProfile::Ieee1588P2P => {
+                Some(AES67_ANNEX_A_DEFAULT_LOG_ANNOUNCE)
+            }
             PtpProfile::St2059_2 => Some(ST2059_2_DEFAULT_LOG_ANNOUNCE),
         }
     }
@@ -267,7 +331,10 @@ impl PtpProfile {
     fn min_foreign_window_ns(self) -> i64 {
         match self {
             PtpProfile::Aes67Media => MIN_FOREIGN_WINDOW_NS,
-            PtpProfile::Aes67Defaults | PtpProfile::St2059_2 => 0,
+            PtpProfile::Aes67Defaults
+            | PtpProfile::St2059_2
+            | PtpProfile::Ieee1588E2E
+            | PtpProfile::Ieee1588P2P => 0,
         }
     }
 }
@@ -832,7 +899,10 @@ fn announce_interval_ns(profile: PtpProfile, stated_log: i8, measured_gap_ns: Op
             let stated = 1_000_000_000i64 << log;
             stated.max(ANNOUNCE_INTERVAL_NS).max(measured)
         }
-        PtpProfile::Aes67Defaults | PtpProfile::St2059_2 => {
+        PtpProfile::Aes67Defaults
+        | PtpProfile::St2059_2
+        | PtpProfile::Ieee1588E2E
+        | PtpProfile::Ieee1588P2P => {
             let range = profile.exact_log_range().unwrap_or(ST2059_2_LOG_ANNOUNCE);
             let log = stated_log.clamp(*range.start(), *range.end());
             let stated = if log >= 0 {
@@ -1011,7 +1081,9 @@ impl Gaps {
             PtpProfile::Aes67Media => {
                 (ANNOUNCE_RECEIPT_TIMEOUT * interval).max(MIN_RECEIPT_TIMEOUT_NS)
             }
-            PtpProfile::Aes67Defaults => AES67_ANNEX_A_RECEIPT_TIMEOUT * interval,
+            PtpProfile::Aes67Defaults | PtpProfile::Ieee1588E2E | PtpProfile::Ieee1588P2P => {
+                AES67_ANNEX_A_RECEIPT_TIMEOUT * interval
+            }
             PtpProfile::St2059_2 => ST2059_2_RECEIPT_TIMEOUT * interval,
         }
     }
@@ -1500,6 +1572,9 @@ pub struct Follower {
     domain: u8,
     identity: PortIdentity,
     profile: PtpProfile,
+    /// How the path delay is measured: by Delay_Req here (E2E), or given
+    /// by the port's peer delay mechanism ([`Follower::link_delay`], P2P).
+    mechanism: crate::peer_delay::DelayMechanism,
     master: Option<Master>,
     /// minorVersionPTP (the high four bits of header octet 1) of the last
     /// Announce of the master followed, and that master. Shown only; no
@@ -1669,6 +1744,8 @@ impl Follower {
             domain,
             identity,
             profile,
+            // P2P only when its clock gives it link delays.
+            mechanism: crate::peer_delay::DelayMechanism::E2E,
             master: None,
             master_minor: None,
             foreign: Vec::new(),
@@ -1723,6 +1800,13 @@ impl Follower {
             master_announce_log: None,
             last_measurement: None,
         }
+    }
+
+    /// Measures the path delay by `mechanism`: by its own Delay_Reqs
+    /// (E2E), or by the link delays given it ([`Follower::link_delay`],
+    /// P2P), when it sends none.
+    pub(crate) fn set_delay_mechanism(&mut self, mechanism: crate::peer_delay::DelayMechanism) {
+        self.mechanism = mechanism;
     }
 
     /// The last Sync measured since this was last asked, if any.
@@ -2749,6 +2833,27 @@ impl Follower {
             self.delay_resps_refused += 1;
             return;
         }
+        self.take_delay(tx_ns, delay);
+    }
+
+    /// A link delay measured by the port's peer delay mechanism at
+    /// `at_ns` (local), for a P2P port: the path delay to the master is
+    /// taken as it (IEEE 1588-2019 11.4.2 f: the slave port's
+    /// currentDS.meanDelay is its meanLinkDelay; on a path through
+    /// peer-to-peer transparent clocks the links beyond are in the Syncs'
+    /// correction fields, 11.1). Ignored on an E2E port. Filtered, and its
+    /// changes judged, as a Delay_Resp's delay is.
+    pub(crate) fn link_delay(&mut self, at_ns: i64, delay_ns: i64) {
+        if self.mechanism != crate::peer_delay::DelayMechanism::P2P {
+            return;
+        }
+        if !(-LOCK_BOUND_NS..=MAX_PATH_DELAY_NS).contains(&delay_ns) {
+            return;
+        }
+        self.take_delay(at_ns, delay_ns);
+    }
+
+    fn take_delay(&mut self, tx_ns: i64, delay: i64) {
         let delay = self.delays.push(tx_ns, delay.max(0));
         self.delay_ns = Some(delay);
         // The delay the lock stands on: a move beyond the lock bound from
@@ -2866,6 +2971,10 @@ impl Follower {
         }
         self.count_missing(now_local_ns);
         self.master.as_ref()?;
+        // A P2P port sends no Delay_Req: its delay is the link's.
+        if self.mechanism != crate::peer_delay::DelayMechanism::E2E {
+            return None;
+        }
         if self.fit.is_none() || now_local_ns < self.next_delay_req_ns {
             return None;
         }

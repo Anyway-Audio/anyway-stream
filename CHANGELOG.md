@@ -13,6 +13,49 @@ under them and stay as written.
 
 ## Unreleased
 
+### Added: PTP's peer delay mechanism (P2P), and IEEE 1588's default profiles
+
+`anyway-stream` and `anyway-stream-proto`; the `anyway` command.
+
+- A PTP port can measure its path delay by the peer delay mechanism
+  (IEEE 1588-2019 11.4) instead of the delay request-response one:
+  `PtpConfig::delay_mechanism` (`DelayMechanism::P2P`), `anyway
+  --ptp-delay-mechanism p2p`. It sends Pdelay_Req to 224.0.0.107 every
+  2^`log_min_pdelay_req_interval` s (`--ptp-pdelay-interval`, 0 by
+  default, 0 to 5), answers every Pdelay_Req two-step whether following
+  or serving, reads one-step and both kinds of two-step answers, and
+  corrects the peer's turnaround by the neighbor rate ratio. A P2P port
+  answers no Delay_Req and an E2E port no Pdelay_Req. The default stays
+  E2E. Not on `card`.
+- `PtpProfile::Ieee1588E2E` and `PtpProfile::Ieee1588P2P` (`--ptp-profile
+  1588-e2e`, `1588-p2p`): IEEE 1588-2008 Annex J's two default profiles
+  at their default values (a Sync a second, Announces every 2 s, receipt
+  time-out 3, priority1 128, the profile identifiers in
+  CLOCK_DESCRIPTION). Only logMinPdelayReqInterval of their ranges can be
+  set.
+- portDS through management gives delayMechanism, peerMeanPathDelay and
+  logMinPdelayReqInterval as they are (they were E2E, 0 and 0); `anyway
+  ptp query` names the two profiles. `ClockStatus::peer_delay`
+  (`PeerDelayStatus`) gives the link delay, the peer, the rate ratio and
+  the counts; `anyway ptp` prints the link and `--measure` its numbers.
+- `anyway-stream-proto`: `ptp::Message::{PdelayReq, PdelayResp,
+  PdelayRespFollowUp}`, read and written (54 octets each), with
+  `ptp::PDELAY_MULTICAST`, `management::DEFAULT_E2E_PROFILE`,
+  `DEFAULT_P2P_PROFILE` and `DELAY_MECHANISM_P2P`. A Pdelay message
+  parsed as `Message::Other` before. The new variants and fields
+  (`Transmit::group`, `Sent::{PdelayReq, PdelayResp}`,
+  `ClockConfig` and `PtpConfig`'s `delay_mechanism` and
+  `log_min_pdelay_req_interval`) are on `#[non_exhaustive]` types: no
+  break.
+- A new fuzz target, `ptp_peer_delay`, drives a P2P clock with any
+  messages at any times.
+
+Tested on loopback only: between two of our clocks, and against
+linuxptp 4.4's `ptp4l -P` (software stamps) each way, in a network
+namespace in CI; a recorded `ptp4l -P` exchange is read and answered
+in the unit tests. Not tried on hardware: a P2P device on a wire,
+hardware timestamps on a P2P port, or a transparent clock between.
+
 ## Anyway Stream 0.1.0-beta.7 and the crates released with it (2026-12-21)
 
 PTP on the card: hardware timestamps on Linux, on by default where the

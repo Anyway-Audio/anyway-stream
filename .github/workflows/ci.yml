@@ -184,6 +184,7 @@ jobs:
           cargo test -p anyway-stream --features test-hooks --lib a_session_started_from_one_source_ignores_every_other_and_counts_them
           cargo test -p anyway-stream --features test-hooks --lib a_manager_on_any_port_gets_its_answer_on_that_port
           cargo test -p anyway-stream --features test-hooks --test ptp_master -- --ignored --nocapture
+          cargo test -p anyway-stream --features test-hooks --test peer_delay -- --ignored --nocapture two_clocks_on_p2p_ports_lock_on_loopback
           cargo test -p anyway-stream --features test-hooks --test send_no_alloc_clock -- --ignored --nocapture
           cargo test -p anyway-card-bridge --features test-hooks --test rt_no_alloc -- --ignored --nocapture
           cargo test -p anyway-stream --features test-hooks --test send_two_legs -- --ignored --nocapture
@@ -213,6 +214,16 @@ jobs:
           ip addr add 192.0.2.1/32 dev lo
           cargo test -p anyway-stream --features test-hooks --test pmc_interop -- --ignored --nocapture --test-threads=1
           ip addr del 192.0.2.1/32 dev lo
+      # The peer delay mechanism against linuxptp's ptp4l (installed above)
+      # with -P, software stamps, domain 110, free_running (it never sets
+      # the clock), on lo in the container's own namespace: ptp4l serving
+      # and this clock following, then the reverse; each measures the link
+      # from the other's answers, read back by pmc over ptp4l's own Unix
+      # socket. About 60 s. Fails, not skips, with the variable.
+      - name: PTP peer delay, against linuxptp's ptp4l
+        env:
+          ANYWAY_STREAM_PTP4L_TESTS: "1"
+        run: cargo test -p anyway-stream --features test-hooks --test peer_delay -- --ignored --nocapture --test-threads=1 ptp4l
       # Timestamps on a card without a hardware clock: a veth pair in the
       # container's namespace (documentation addresses, RFC 5737). Its
       # driver stamps departures in software, read back from the error
@@ -478,6 +489,7 @@ jobs:
           cargo test -p anyway-stream --features test-hooks --lib a_session_started_from_one_source_ignores_every_other_and_counts_them
           cargo test -p anyway-stream --features test-hooks --lib a_manager_on_any_port_gets_its_answer_on_that_port
           cargo test -p anyway-stream --features test-hooks --test ptp_master -- --ignored --nocapture
+          cargo test -p anyway-stream --features test-hooks --test peer_delay -- --ignored --nocapture two_clocks_on_p2p_ports_lock_on_loopback
           cargo test -p anyway-stream --features test-hooks --test send_no_alloc_clock -- --ignored --nocapture
           cargo test -p anyway-stream --features test-hooks --test send_two_legs -- --ignored --nocapture
           cargo test -p anyway-dns --features test-hooks --test driver_loopback -- --include-ignored --nocapture
@@ -524,7 +536,7 @@ jobs:
         env:
           SECONDS_EACH: ${{ github.event_name == 'pull_request' && '10' || '60' }}
         run: |
-          for target in rtp sdp sap ptp ptp_management rtsp describe_request dns_wire dns_message pcm_decode am824_reader receiver; do
+          for target in rtp sdp sap ptp ptp_management ptp_peer_delay rtsp describe_request dns_wire dns_message pcm_decode am824_reader receiver; do
             mkdir -p "$RUNNER_TEMP/corpus/$target"
             cargo +nightly-2026-12-01 fuzz run "$target" "$RUNNER_TEMP/corpus/$target" "corpus/$target" -- -max_total_time="$SECONDS_EACH"
           done

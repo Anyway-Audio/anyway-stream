@@ -121,8 +121,11 @@ use crate::link::{LinkChange, Membership, Retry};
 use crate::net::{self, local_now_ns, LinkKind};
 pub use crate::ordinary_clock::{AllowedGrandmasters, ClockQuality, TooManyGrandmasters};
 use crate::ordinary_clock::{
-    ClockConfig, ClockStatus, NotServing, OrdinaryClock, Port, Role, Steadiness, Timed, Transmit,
+    ClockConfig, ClockStatus, Group, NotServing, OrdinaryClock, Port, Role, Sent, Steadiness,
+    Timed, Transmit,
 };
+pub use crate::peer_delay::{DelayMechanism, PeerDelayStatus};
+use crate::peer_delay::{DEFAULT_LOG_MIN_PDELAY_REQ_INTERVAL, LOG_MIN_PDELAY_REQ_INTERVAL_RANGE};
 use crate::ring::Snapshot;
 use crate::sleep::{self, SleepCursor, SleepMonitor};
 use crate::timestamping::service::{ArrivalTime, DepartureTime, Hardware};
@@ -331,6 +334,22 @@ pub struct PtpConfig {
     /// `/dev/ptpN`. Only with hardware timestamps; while this clock serves,
     /// the card's clock is left to run at its last frequency.
     pub steer_card_clock: bool,
+    /// How the port measures its path delay: `None` (the default) for
+    /// the profile's ([`PtpProfile::default_delay_mechanism`]: the delay
+    /// request-response mechanism, E2E, but under
+    /// [`PtpProfile::Ieee1588P2P`]), or [`DelayMechanism::P2P`] for the
+    /// peer delay mechanism under any profile (AES67-2023 A.2.3 asks that
+    /// it be implemented besides E2E; see [`crate::peer_delay`]). A P2P
+    /// port joins the peer delay group 224.0.0.107 too, answers its
+    /// peer's Pdelay_Reqs whether following or serving, and answers no
+    /// Delay_Req; an E2E port answers no Pdelay_Req. One mechanism a link:
+    /// a P2P follower of an E2E master, or the reverse, gets no path delay
+    /// and does not lock.
+    pub delay_mechanism: Option<DelayMechanism>,
+    /// portDS.logMinPdelayReqInterval for a P2P port: 0 (a Pdelay_Req a
+    /// second) by default, 0 to 5 (IEEE 1588-2008 J.4.2; AES67-2023 Table
+    /// A.1); another value is refused ([`PtpService::start_with`]).
+    pub log_min_pdelay_req_interval: i8,
 }
 
 impl PtpConfig {
@@ -349,6 +368,8 @@ impl PtpConfig {
             max_step_ns: None,
             hardware_timestamps: HardwareTimestamps::Auto,
             steer_card_clock: false,
+            delay_mechanism: None,
+            log_min_pdelay_req_interval: DEFAULT_LOG_MIN_PDELAY_REQ_INTERVAL,
         }
     }
 
@@ -456,8 +477,9 @@ impl Plan {
             }
             (Serve::ByQuality, None) => {
                 let mut clock = ClockConfig::by_quality(config.domain, identity, utc_offset_valid);
-                // AES67-2018 A.2.2: defaultDS.priority1 128 by default.
-                if config.profile == PtpProfile::Aes67Defaults {
+                // AES67-2018 A.2.2, IEEE 1588-2008 J.3.2 and J.4.2:
+                // defaultDS.priority1 128 by default.
+                if config.profile.serves_by_quality_at_128() {
                     clock.priority1 = crate::ordinary_clock::DEFAULT_PRIORITY;
                 }
                 clock
@@ -475,6 +497,8 @@ impl Plan {
             allowed_grandmasters: config.allowed_grandmasters,
             max_step_ns: config.max_step_ns,
             answers_management: config.answers_management,
+            delay_mechanism: config.delay_mechanism,
+            log_min_pdelay_req_interval: config.log_min_pdelay_req_interval,
             ..clock
         };
         Plan {
@@ -512,13 +536,23 @@ fn profile_refusal(config: &PtpConfig) -> Option<String> {
             profile.name()
         ));
     }
+    if !LOG_MIN_PDELAY_REQ_INTERVAL_RANGE.contains(&config.log_min_pdelay_req_interval) {
+        return Some(format!(
+            "logMinPdelayReqInterval {} is outside 0 to 5, the range IEEE 1588-2008 \
+             J.4.2 and AES67-2023 Table A.1 give",
+            config.log_min_pdelay_req_interval
+        ));
+    }
     None
 }
 
-/// Where a service's messages go: the PTP group and ports, except in tests.
+/// Where a service's messages go: the PTP groups and ports, except in tests.
 #[derive(Debug, Clone, Copy)]
 struct Network {
     group: Ipv4Addr,
+    /// The peer delay mechanism's group: 224.0.0.107 with PTP's primary
+    /// group; in a test on a group of its own, that group.
+    pdelay_group: Ipv4Addr,
     event_port: u16,
     general_port: u16,
     /// Multicast time to live: 1, so PTP stays on its own link.
@@ -527,6 +561,7 @@ struct Network {
 
 const PTP_NETWORK: Network = Network {
     group: ptp::MULTICAST,
+    pdelay_group: ptp::PDELAY_MULTICAST,
     event_port: ptp::EVENT_PORT,
     general_port: ptp::GENERAL_PORT,
     ttl: 1,
@@ -535,7 +570,9 @@ const PTP_NETWORK: Network = Network {
 /// For tests only, behind the `test-hooks` feature, not a stable
 /// interface: where
 /// [`PtpService::start_for_test`] runs a clock instead of the PTP group
-/// and ports.
+/// and ports. The peer delay messages go to the peer delay group
+/// (224.0.0.107) when `group` is PTP's primary one, and to `group`
+/// otherwise.
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy)]
@@ -1588,7 +1625,13 @@ impl Sockets {
                     _ if transmit.bytes.first().map(|b| b & 0x0f) == Some(ptp::MANAGEMENT) => {
                         continue
                     }
-                    _ => (SocketAddrV4::new(self.network.group, port), transmit.bytes),
+                    _ => {
+                        let group = match transmit.group {
+                            Group::PeerDelay => self.network.pdelay_group,
+                            _ => self.network.group,
+                        };
+                        (SocketAddrV4::new(group, port), transmit.bytes)
+                    }
                 };
                 let hardware = self
                     .hardware
@@ -1616,18 +1659,18 @@ impl Sockets {
                     // A Delay_Req to a master on this machine, whose Syncs
                     // are timed in software (heard back over loopback), is
                     // timed in software too, so that both ways are on one
-                    // clock.
-                    let to_local_master =
-                        matches!(report, crate::ordinary_clock::Sent::DelayReq(_))
-                            && hardware.any_local_source(after)
-                            && clock
-                                .with(|clock| clock.status().follower.master)
-                                .is_some_and(|master| {
-                                    let mut id = [0u8; 10];
-                                    id[..8].copy_from_slice(&master.clock.0);
-                                    id[8..].copy_from_slice(&master.port.to_be_bytes());
-                                    hardware.is_local_source(id, after)
-                                });
+                    // clock; so are a Pdelay_Req to a peer on this machine
+                    // and a Pdelay_Resp to a requester on it.
+                    let to_local_master = !matches!(report, Sent::Sync(_))
+                        && hardware.any_local_source(after)
+                        && clock
+                            .with(|clock| clock.counterpart(report))
+                            .is_some_and(|other| {
+                                let mut id = [0u8; 10];
+                                id[..8].copy_from_slice(&other.clock.0);
+                                id[8..].copy_from_slice(&other.port.to_be_bytes());
+                                hardware.is_local_source(id, after)
+                            });
                     match hardware.departure_time(socket, &mut keys, key, before, to_local_master) {
                         DepartureTime::Card(left) => {
                             next.extend(clock.with(|clock| clock.sent(report, left)))
@@ -1635,10 +1678,11 @@ impl Sockets {
                         DepartureTime::Software => next
                             .extend(clock.with(|clock| clock.sent_between(report, before, after))),
                         // A Sync's Follow_Up must still go (IEEE 1588-2019
-                        // 7.3.8.3): with the software stamp, counted. A
-                        // Delay_Req's measurement is dropped.
+                        // 7.3.8.3): with the software stamp, counted; so must
+                        // a Pdelay_Resp's, which its requester waits for. A
+                        // Delay_Req's or Pdelay_Req's measurement is dropped.
                         DepartureTime::Missed
-                            if matches!(report, crate::ordinary_clock::Sent::Sync(_)) =>
+                            if matches!(report, Sent::Sync(_) | Sent::PdelayResp(_)) =>
                         {
                             next.extend(
                                 clock.with(|clock| clock.sent_between(report, before, after)),
@@ -1770,6 +1814,11 @@ impl PtpService {
         let link = network.link.unwrap_or_else(|| net::link_kind(interface));
         let network = Network {
             group: network.group,
+            pdelay_group: if network.group == ptp::MULTICAST {
+                ptp::PDELAY_MULTICAST
+            } else {
+                network.group
+            },
             event_port: network.event_port,
             general_port: network.general_port,
             ttl: if interface.is_loopback() { 0 } else { 1 },
@@ -1816,6 +1865,18 @@ impl PtpService {
         };
         let event = open(network.event_port)?;
         let general = open(network.general_port)?;
+        // A P2P port hears its peer on the peer delay group too (IEEE
+        // 1588-2008 Annex D, Table D.2), on both ports: Pdelay_Req and
+        // Pdelay_Resp are event messages, Pdelay_Resp_Follow_Up general.
+        let p2p = plan.clock.delay_mechanism() == DelayMechanism::P2P;
+        let pdelay_group =
+            (p2p && network.pdelay_group != network.group && network.pdelay_group.is_multicast())
+                .then_some(network.pdelay_group);
+        if let Some(group) = pdelay_group {
+            for socket in [&event, &general] {
+                net::join_group(&SockRef::from(socket), &group, &interface, &[])?;
+            }
+        }
         // Messages leave from the sockets bound to the PTP ports, so they
         // carry those ports as their source. Loopback stays on so that
         // other programs on this machine hear them.
@@ -1841,7 +1902,10 @@ impl PtpService {
             interface,
             &event,
             plan.hardware_timestamps,
-            plan.clock.master_capable && !plan.clock.profile.follow_only(),
+            // Every event message must be stamped, not only Syncs, by a
+            // clock that may serve (Delay_Req) or uses the peer delay
+            // mechanism (Pdelay_Req and Pdelay_Resp).
+            (plan.clock.master_capable && !plan.clock.profile.follow_only()) || p2p,
             plan.steer_card_clock,
         ) {
             Ok(hardware) => (Some(Arc::new(hardware)), None),
@@ -1912,13 +1976,17 @@ impl PtpService {
                     // Both ports' groups, joined again when the interface
                     // comes back after going away. The clones share the
                     // receiving threads' sockets, so their memberships.
-                    let mut groups = [
+                    let mut groups = vec![
                         (Membership::joined(network.group, interface), &sockets.event),
                         (
                             Membership::joined(network.group, interface),
                             &sockets.general,
                         ),
                     ];
+                    if let Some(group) = pdelay_group {
+                        groups.push((Membership::joined(group, interface), &sockets.event));
+                        groups.push((Membership::joined(group, interface), &sockets.general));
+                    }
                     // Back, the sockets' sending interface is set again
                     // (`IP_MULTICAST_IF` names the address, and a system
                     // may have let go of the interface it stood for): at
