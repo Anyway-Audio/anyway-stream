@@ -15,6 +15,7 @@ mod doctor;
 mod mac_card;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod mapping;
+mod phc;
 mod rate_match;
 mod redundant;
 mod wav;
@@ -333,6 +334,13 @@ enum Command {
         /// Print the report as one JSON object on standard output
         #[arg(long)]
         json: bool,
+    },
+    /// Steer clocks with a card's PTP hardware clock (Linux): the system
+    /// clock from the card's (`sys`), the card's from a GNSS receiver's
+    /// pulse (`gnss`), or measure them (`offset`). No PTP is served
+    Phc {
+        #[command(subcommand)]
+        command: phc::PhcCommand,
     },
     /// Follow the PTP grandmaster and report how well
     Ptp {
@@ -767,6 +775,9 @@ fn run(cli: Cli) -> Result<()> {
     if let Command::Devices = cli.command {
         return audio::list_devices();
     }
+    if let Command::Phc { command } = &cli.command {
+        return phc::run(command, &STOP);
+    }
     let profile = cli_profile(&cli);
     let domain = cli.domain.unwrap_or(profile.default_domain());
     if let Some(why) = profile_flags_refused(&cli, profile, domain) {
@@ -844,7 +855,7 @@ fn run(cli: Cli) -> Result<()> {
         (None, None) => Lookup::Multicast,
     };
     match cli.command {
-        Command::Interfaces | Command::Devices | Command::Part(_) => Ok(()),
+        Command::Interfaces | Command::Devices | Command::Part(_) | Command::Phc { .. } => Ok(()),
         Command::Doctor {
             seconds,
             long,

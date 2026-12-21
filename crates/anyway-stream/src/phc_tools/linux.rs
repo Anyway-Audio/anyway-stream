@@ -1,0 +1,608 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Chase Fiore
+
+//! Linux's side of the clock tools: the PHC read against the system
+//! clock, the system clock steered, a pin set to external timestamps and
+//! their events read, and the programs that already steer a clock found.
+//!
+//! Written from `linux/ptp_clock.h`, `linux/timex.h` and
+//! Documentation/driver-api/ptp.rst. The card's clock itself is opened and
+//! steered by [`crate::timestamping`]'s `Phc`.
+
+use std::io;
+use std::os::fd::RawFd;
+use std::time::Duration;
+
+use super::sys::{best_of, Method, Reading};
+
+/// `ptp_extts_request.flags` (linux/ptp_clock.h).
+pub const PTP_ENABLE_FEATURE: u32 = 1 << 0;
+/// See [`PTP_ENABLE_FEATURE`].
+pub const PTP_RISING_EDGE: u32 = 1 << 1;
+/// See [`PTP_ENABLE_FEATURE`].
+pub const PTP_FALLING_EDGE: u32 = 1 << 2;
+/// See [`PTP_ENABLE_FEATURE`].
+pub const PTP_STRICT_FLAGS: u32 = 1 << 3;
+/// `PTP_PF_EXTTS`: a pin's function, external timestamps.
+pub const PTP_PF_EXTTS: u32 = 1;
+
+const PTP_CLK_MAGIC: u32 = b'=' as u32;
+/// `PTP_MASK_CLEAR_ALL` (Linux 6.7 on): this reader takes no channel's
+/// events.
+const PTP_MASK_CLEAR_ALL: libc::Ioctl = libc::_IO(PTP_CLK_MAGIC, 19);
+/// `PTP_MASK_EN_SINGLE` (Linux 6.7 on): this reader takes one channel's.
+const PTP_MASK_EN_SINGLE: libc::Ioctl = libc::_IOW::<libc::c_uint>(PTP_CLK_MAGIC, 20);
+
+/// The largest `n_samples` of `PTP_SYS_OFFSET_EXTENDED` and
+/// `PTP_SYS_OFFSET` (`PTP_MAX_SAMPLES`).
+pub const MAX_SAMPLES: usize = 25;
+
+fn ioctl<T>(fd: RawFd, request: libc::Ioctl, arg: &mut T) -> io::Result<()> {
+    // SAFETY: `arg` is the structure the request names, valid for the
+    // kernel to read and write.
+    let r = unsafe { libc::ioctl(fd, request as _, arg as *mut T) };
+    if r < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn time_ns(t: libc::ptp_clock_time) -> i64 {
+    t.sec
+        .saturating_mul(1_000_000_000)
+        .saturating_add(i64::from(t.nsec))
+}
+
+/// What a PHC offers (`PTP_CLOCK_GETCAPS`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Caps {
+    /// Largest frequency adjustment, ppb.
+    pub max_adj_ppb: i32,
+    /// External timestamp channels.
+    pub n_ext_ts: i32,
+    /// Programmable pins.
+    pub n_pins: i32,
+    /// Whether `PTP_SYS_OFFSET_PRECISE` is offered.
+    pub cross_timestamping: bool,
+}
+
+/// Reads a PHC's capabilities.
+pub fn caps(fd: RawFd) -> io::Result<Caps> {
+    // SAFETY: all-zero is a valid ptp_clock_caps.
+    let mut c: libc::ptp_clock_caps = unsafe { std::mem::zeroed() };
+    ioctl(fd, libc::PTP_CLOCK_GETCAPS, &mut c)?;
+    Ok(Caps {
+        max_adj_ppb: c.max_adj,
+        n_ext_ts: c.n_ext_ts,
+        n_pins: c.n_pins,
+        cross_timestamping: c.cross_timestamping != 0,
+    })
+}
+
+/// Reads a PHC against `CLOCK_REALTIME`, by the best method it offers:
+/// `PTP_SYS_OFFSET_PRECISE`, else the narrowest of `samples`
+/// `PTP_SYS_OFFSET_EXTENDED` brackets, else of `PTP_SYS_OFFSET`'s. What
+/// fails once is not tried again.
+#[derive(Debug)]
+pub struct RealtimeReader {
+    fd: RawFd,
+    samples: usize,
+    precise: bool,
+    extended: bool,
+}
+
+impl RealtimeReader {
+    /// A reader of the clock open as `fd`, taking the best of `samples`
+    /// (1 to [`MAX_SAMPLES`]). `fd` must stay open while it is used.
+    pub fn new(fd: RawFd, samples: usize) -> Self {
+        RealtimeReader {
+            fd,
+            samples: samples.clamp(1, MAX_SAMPLES),
+            precise: true,
+            extended: true,
+        }
+    }
+
+    /// Only the method named (for a comparison that must use one).
+    pub fn only(mut self, method: Method) -> Self {
+        self.precise = method == Method::Precise;
+        self.extended = method == Method::Extended;
+        self
+    }
+
+    /// One reading.
+    pub fn read(&mut self) -> io::Result<Reading> {
+        if self.precise {
+            match self.read_precise() {
+                Ok(r) => return Ok(r),
+                Err(_) => self.precise = false,
+            }
+        }
+        if self.extended {
+            match self.read_extended() {
+                Ok(r) => return Ok(r),
+                Err(_) => self.extended = false,
+            }
+        }
+        self.read_basic()
+    }
+
+    fn read_precise(&self) -> io::Result<Reading> {
+        // SAFETY: all-zero is valid.
+        let mut o: libc::ptp_sys_offset_precise = unsafe { std::mem::zeroed() };
+        ioctl(self.fd, libc::PTP_SYS_OFFSET_PRECISE, &mut o)?;
+        Ok(Reading {
+            sys_ns: time_ns(o.sys_realtime),
+            phc_ns: time_ns(o.device),
+            window_ns: 0,
+            method: Method::Precise,
+        })
+    }
+
+    fn read_extended(&self) -> io::Result<Reading> {
+        // SAFETY: all-zero is valid; clockid 0 is CLOCK_REALTIME, which
+        // kernels before the field existed read too.
+        let mut o: libc::ptp_sys_offset_extended = unsafe { std::mem::zeroed() };
+        o.n_samples = self.samples as _;
+        o.clockid = libc::CLOCK_REALTIME as _;
+        ioctl(self.fd, libc::PTP_SYS_OFFSET_EXTENDED, &mut o)?;
+        let brackets: Vec<(i64, i64, i64)> = o.ts[..self.samples]
+            .iter()
+            .map(|[b, p, a]| (time_ns(*b), time_ns(*p), time_ns(*a)))
+            .collect();
+        best_of(&brackets, Method::Extended).ok_or_else(|| io::Error::other("no reading in order"))
+    }
+
+    fn read_basic(&self) -> io::Result<Reading> {
+        // SAFETY: all-zero is valid.
+        let mut o: libc::ptp_sys_offset = unsafe { std::mem::zeroed() };
+        o.n_samples = self.samples as _;
+        ioctl(self.fd, libc::PTP_SYS_OFFSET, &mut o)?;
+        // System, PHC, system, PHC, ..., system.
+        let brackets: Vec<(i64, i64, i64)> = (0..self.samples)
+            .map(|i| {
+                (
+                    time_ns(o.ts[2 * i]),
+                    time_ns(o.ts[2 * i + 1]),
+                    time_ns(o.ts[2 * i + 2]),
+                )
+            })
+            .collect();
+        best_of(&brackets, Method::Basic).ok_or_else(|| io::Error::other("no reading in order"))
+    }
+}
+
+/// The system clock, `CLOCK_REALTIME`, steered through `clock_adjtime`
+/// (needs `CAP_SYS_TIME` to change it).
+#[derive(Debug, Default)]
+pub struct SystemClock;
+
+/// The kernel's largest frequency adjustment of the system clock through
+/// `ADJ_FREQUENCY`: 500 ppm (`MAXFREQ`).
+pub const SYSTEM_MAX_PPB: f64 = 500_000.0;
+
+impl SystemClock {
+    fn adjtime(timex: &mut libc::timex) -> io::Result<libc::c_int> {
+        // SAFETY: `timex` is a valid timex for the kernel to read and fill.
+        let r = unsafe { libc::clock_adjtime(libc::CLOCK_REALTIME, timex) };
+        if r < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(r)
+    }
+
+    fn read() -> io::Result<libc::timex> {
+        // SAFETY: an all-zero timex (modes 0) only reads.
+        let mut t: libc::timex = unsafe { std::mem::zeroed() };
+        Self::adjtime(&mut t)?;
+        Ok(t)
+    }
+
+    /// The frequency adjustment now, ppb.
+    pub fn frequency_ppb(&self) -> io::Result<f64> {
+        // Scaled ppm: ppm with a 16-bit fraction.
+        #[allow(clippy::unnecessary_cast)]
+        Ok(Self::read()?.freq as f64 / 65.536)
+    }
+
+    /// Sets it, ppb (held to ±500 ppm).
+    pub fn set_frequency_ppb(&self, ppb: f64) -> io::Result<()> {
+        // SAFETY: as above.
+        let mut t: libc::timex = unsafe { std::mem::zeroed() };
+        t.modes = libc::ADJ_FREQUENCY;
+        t.freq = (ppb.clamp(-SYSTEM_MAX_PPB, SYSTEM_MAX_PPB) * 65.536).round() as _;
+        Self::adjtime(&mut t).map(drop)
+    }
+
+    /// Steps it by `by_ns`.
+    pub fn step_ns(&self, by_ns: i64) -> io::Result<()> {
+        // SAFETY: as above.
+        let mut t: libc::timex = unsafe { std::mem::zeroed() };
+        t.modes = libc::ADJ_SETOFFSET | libc::ADJ_NANO;
+        t.time.tv_sec = by_ns.div_euclid(1_000_000_000) as _;
+        // With ADJ_NANO the field holds nanoseconds, 0 to 1e9.
+        t.time.tv_usec = by_ns.rem_euclid(1_000_000_000) as _;
+        Self::adjtime(&mut t).map(drop)
+    }
+
+    /// Takes the clock over from the kernel's own discipline: cancels an
+    /// offset still being slewed (`ADJ_OFFSET` 0) and turns off the
+    /// kernel's PLL and FLL (`STA_PLL`, `STA_FLL`, `STA_PPSFREQ`,
+    /// `STA_PPSTIME`), which an NTP daemon may have left on, so that only
+    /// the frequency set here moves the clock.
+    pub fn take_over(&self) -> io::Result<()> {
+        let now = Self::read()?;
+        // SAFETY: as above.
+        let mut t: libc::timex = unsafe { std::mem::zeroed() };
+        t.modes = libc::ADJ_STATUS | libc::ADJ_OFFSET;
+        t.status =
+            now.status & !(libc::STA_PLL | libc::STA_FLL | libc::STA_PPSFREQ | libc::STA_PPSTIME);
+        t.offset = 0;
+        Self::adjtime(&mut t).map(drop)
+    }
+
+    /// The kernel's TAI − UTC (`tai`), 0 when nothing has set it.
+    pub fn kernel_tai(&self) -> io::Result<i32> {
+        #[allow(clippy::unnecessary_cast)]
+        Ok(Self::read()?.tai as i32)
+    }
+}
+
+/// A program already steering a clock, found by name in `/proc`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Steerer {
+    /// Its process id.
+    pub pid: u32,
+    /// Its name (`/proc/PID/comm`, at most 15 characters).
+    pub name: String,
+}
+
+/// Programs that steer the system clock: NTP daemons and linuxptp's.
+pub const SYSTEM_CLOCK_STEERERS: &[&str] = &[
+    "chronyd",
+    "ntpd",
+    "ntpsec",
+    "openntpd",
+    "systemd-timesyn",
+    "timemaster",
+    "phc2sys",
+];
+
+/// Programs that steer a PHC from a pulse.
+pub const PHC_STEERERS: &[&str] = &["ts2phc"];
+
+/// The running programs named in `names` (other than this process).
+pub fn steerers(names: &[&str]) -> Vec<Steerer> {
+    let own = std::process::id();
+    let Ok(dir) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for entry in dir.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|n| n.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if pid == own {
+            continue;
+        }
+        let Ok(comm) = std::fs::read_to_string(entry.path().join("comm")) else {
+            continue;
+        };
+        let name = comm.trim_end();
+        if names.contains(&name) {
+            found.push(Steerer {
+                pid,
+                name: name.to_string(),
+            });
+        }
+    }
+    found.sort_by_key(|s| s.pid);
+    found
+}
+
+/// The running kernel's version, (major, minor).
+pub fn kernel_version() -> Option<(u32, u32)> {
+    // SAFETY: an all-zero utsname is valid; uname fills it.
+    let mut u: libc::utsname = unsafe { std::mem::zeroed() };
+    // SAFETY: as above.
+    if unsafe { libc::uname(&mut u) } != 0 {
+        return None;
+    }
+    // c_char is i8 on some targets, u8 on others.
+    #[allow(clippy::unnecessary_cast)]
+    let release: Vec<u8> = u
+        .release
+        .iter()
+        .take_while(|c| **c != 0)
+        .map(|c| *c as u8)
+        .collect();
+    parse_release(std::str::from_utf8(&release).ok()?)
+}
+
+/// (major, minor) of a kernel release string such as `6.12.25-v8+`.
+pub fn parse_release(release: &str) -> Option<(u32, u32)> {
+    let mut parts = release.split(|c: char| !c.is_ascii_digit());
+    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+}
+
+/// Whether the kernel gives each reader of a PHC its own copy of the
+/// external timestamp events (Linux 6.7 on). Before it, two readers
+/// share one queue, and each takes events from the other.
+pub fn events_per_reader(version: (u32, u32)) -> bool {
+    version >= (6, 7)
+}
+
+/// Sets pin `pin` of the PHC to external timestamps on `channel`
+/// (`PTP_PIN_SETFUNC`).
+pub fn pin_to_extts(fd: RawFd, pin: u32, channel: u32) -> io::Result<()> {
+    // SAFETY: all-zero is a valid ptp_pin_desc.
+    let mut d: libc::ptp_pin_desc = unsafe { std::mem::zeroed() };
+    d.index = pin;
+    d.func = PTP_PF_EXTTS;
+    d.chan = channel;
+    ioctl(fd, libc::PTP_PIN_SETFUNC, &mut d)
+}
+
+/// How an external timestamp channel was enabled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Enabled {
+    /// `PTP_EXTTS_REQUEST2`: the driver checked the edges asked for
+    /// (strict).
+    Strict,
+    /// `PTP_EXTTS_REQUEST`: the driver may stamp other edges than asked.
+    Loose,
+}
+
+/// An external timestamp channel this program enabled, disabled when
+/// dropped.
+#[derive(Debug)]
+pub struct ExttsChannel {
+    fd: RawFd,
+    channel: u32,
+    /// How it was enabled.
+    pub enabled: Enabled,
+}
+
+impl ExttsChannel {
+    /// Enables `channel` for the edges in `edges` ([`PTP_RISING_EDGE`],
+    /// [`PTP_FALLING_EDGE`] or both): strictly where the kernel can,
+    /// loosely where it cannot (a kernel before `PTP_EXTTS_REQUEST2`, or a
+    /// driver that refuses strict flags).
+    pub fn enable(fd: RawFd, channel: u32, edges: u32) -> io::Result<Self> {
+        let request = |strict: bool| {
+            // SAFETY: all-zero is a valid ptp_extts_request.
+            let mut r: libc::ptp_extts_request = unsafe { std::mem::zeroed() };
+            r.index = channel;
+            r.flags = PTP_ENABLE_FEATURE | edges | if strict { PTP_STRICT_FLAGS } else { 0 };
+            let call = if strict {
+                libc::PTP_EXTTS_REQUEST2
+            } else {
+                libc::PTP_EXTTS_REQUEST
+            };
+            ioctl(fd, call, &mut r)
+        };
+        let enabled = match request(true) {
+            Ok(()) => Enabled::Strict,
+            Err(strict) => match request(false) {
+                Ok(()) => Enabled::Loose,
+                Err(loose) => {
+                    return Err(io::Error::new(
+                        loose.kind(),
+                        format!(
+                            "external timestamps on channel {channel}: {loose} \
+                             (strict request: {strict})"
+                        ),
+                    ))
+                }
+            },
+        };
+        Ok(ExttsChannel {
+            fd,
+            channel,
+            enabled,
+        })
+    }
+}
+
+impl Drop for ExttsChannel {
+    fn drop(&mut self) {
+        // SAFETY: all-zero is valid: flags 0 disables the channel.
+        let mut r: libc::ptp_extts_request = unsafe { std::mem::zeroed() };
+        r.index = self.channel;
+        let _ = ioctl(self.fd, libc::PTP_EXTTS_REQUEST, &mut r);
+    }
+}
+
+/// Asks the kernel for only `channel`'s events on this reader (Linux 6.7
+/// on); `false` where it cannot (and then every channel's come, which
+/// [`read_events`]'s caller filters).
+pub fn mask_to_channel(fd: RawFd, channel: u32) -> bool {
+    // SAFETY: the request takes no argument.
+    if unsafe { libc::ioctl(fd, PTP_MASK_CLEAR_ALL as _) } < 0 {
+        return false;
+    }
+    let mut c: libc::c_uint = channel;
+    ioctl(fd, PTP_MASK_EN_SINGLE, &mut c).is_ok()
+}
+
+/// One external timestamp event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExttsEvent {
+    /// The channel.
+    pub channel: u32,
+    /// The PHC's time of the edge, ns.
+    pub phc_ns: i64,
+}
+
+/// `struct ptp_extts_event` (linux/ptp_clock.h), declared here because
+/// the libc crate keeps its channel field private.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RawExttsEvent {
+    sec: i64,
+    nsec: u32,
+    reserved: u32,
+    index: u32,
+    flags: u32,
+    rsv: [u32; 2],
+}
+
+/// Waits up to `timeout` for external timestamp events and reads those
+/// queued (at most 16).
+pub fn read_events(fd: RawFd, timeout: Duration) -> io::Result<Vec<ExttsEvent>> {
+    let mut p = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let ms = timeout.as_millis().min(i32::MAX as u128) as libc::c_int;
+    // SAFETY: one pollfd.
+    let r = unsafe { libc::poll(&mut p, 1, ms) };
+    if r < 0 {
+        let e = io::Error::last_os_error();
+        if e.kind() == io::ErrorKind::Interrupted {
+            return Ok(Vec::new());
+        }
+        return Err(e);
+    }
+    if r == 0 || p.revents & libc::POLLIN == 0 {
+        return Ok(Vec::new());
+    }
+    const N: usize = 16;
+    let mut buf = [RawExttsEvent {
+        sec: 0,
+        nsec: 0,
+        reserved: 0,
+        index: 0,
+        flags: 0,
+        rsv: [0; 2],
+    }; N];
+    // SAFETY: reads at most the buffer's size into it.
+    let got = unsafe {
+        libc::read(
+            fd,
+            buf.as_mut_ptr() as *mut libc::c_void,
+            std::mem::size_of_val(&buf),
+        )
+    };
+    if got < 0 {
+        let e = io::Error::last_os_error();
+        if matches!(
+            e.kind(),
+            io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+        ) {
+            return Ok(Vec::new());
+        }
+        return Err(e);
+    }
+    let n = got as usize / std::mem::size_of::<RawExttsEvent>();
+    Ok(buf[..n]
+        .iter()
+        .map(|e| ExttsEvent {
+            channel: e.index,
+            phc_ns: e
+                .sec
+                .saturating_mul(1_000_000_000)
+                .saturating_add(i64::from(e.nsec)),
+        })
+        .collect())
+}
+
+/// Opens a serial port for NMEA at `baud`, raw, 8N1, reading only.
+pub fn open_serial(path: &str, baud: u32) -> io::Result<std::fs::File> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let speed = match baud {
+        4800 => libc::B4800,
+        9600 => libc::B9600,
+        19200 => libc::B19200,
+        38400 => libc::B38400,
+        57600 => libc::B57600,
+        115200 => libc::B115200,
+        230400 => libc::B230400,
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{baud} baud: use 4800, 9600, 19200, 38400, 57600, 115200 or 230400"),
+            ))
+        }
+    };
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOCTTY)
+        .open(path)?;
+    let fd = file.as_raw_fd();
+    // SAFETY: all-zero is a valid termios; tcgetattr fills it.
+    let mut t: libc::termios = unsafe { std::mem::zeroed() };
+    // SAFETY: fd is open; `t` is valid.
+    unsafe {
+        if libc::tcgetattr(fd, &mut t) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        libc::cfmakeraw(&mut t);
+        libc::cfsetispeed(&mut t, speed);
+        libc::cfsetospeed(&mut t, speed);
+        t.c_cflag |= libc::CLOCAL | libc::CREAD;
+        t.c_cc[libc::VMIN] = 1;
+        t.c_cc[libc::VTIME] = 0;
+        if libc::tcsetattr(fd, libc::TCSANOW, &t) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_event_is_laid_out_as_the_kernel_writes_it() {
+        assert_eq!(std::mem::size_of::<RawExttsEvent>(), 32);
+        assert_eq!(
+            std::mem::size_of::<RawExttsEvent>(),
+            std::mem::size_of::<libc::ptp_extts_event>()
+        );
+    }
+
+    #[test]
+    fn kernel_releases_are_read() {
+        assert_eq!(parse_release("6.12.25-v8+"), Some((6, 12)));
+        assert_eq!(parse_release("5.15.0-122-generic"), Some((5, 15)));
+        assert_eq!(parse_release("junk"), None);
+        assert!(events_per_reader((6, 7)));
+        assert!(!events_per_reader((6, 6)));
+        assert!(kernel_version().is_some());
+    }
+
+    #[test]
+    fn the_mask_requests_are_numbered_as_the_header_says() {
+        // _IO('=', 19) and _IOW('=', 20, unsigned int) on the common
+        // (asm-generic) encoding.
+        // The request type is 64 bits on glibc, 32 on musl.
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm"))]
+        #[allow(clippy::unnecessary_cast)]
+        {
+            assert_eq!(PTP_MASK_CLEAR_ALL as u64, 0x3d13);
+            assert_eq!(PTP_MASK_EN_SINGLE as u64, 0x4004_3d14);
+        }
+    }
+
+    #[test]
+    fn the_system_clock_can_be_read_without_privilege() {
+        let c = SystemClock;
+        assert!(c.frequency_ppb().unwrap().abs() <= SYSTEM_MAX_PPB * 1.1);
+        assert!(c.kernel_tai().unwrap() >= 0);
+    }
+
+    #[test]
+    fn this_process_is_not_its_own_steerer() {
+        let me = std::fs::read_to_string("/proc/self/comm").unwrap();
+        let me = me.trim_end();
+        assert!(steerers(&[me]).iter().all(|s| s.pid != std::process::id()));
+    }
+}

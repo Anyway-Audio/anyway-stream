@@ -194,7 +194,7 @@ dependencies = [
 
 [[package]]
 name = "anyway-ptp-servo"
-version = "0.1.0-beta.5"
+version = "0.1.0-beta.6"
 
 [[package]]
 name = "anyway-stream"
@@ -203,6 +203,7 @@ dependencies = [
  "aes",
  "aes-gcm",
  "anyway-dns",
+ "anyway-ptp-servo",
  "anyway-stream-proto",
  "getrandom",
  "hkdf",

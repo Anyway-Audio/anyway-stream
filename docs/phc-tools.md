@@ -1,0 +1,191 @@
+# The card-clock tools: `anyway phc`
+
+Two tools for a network card's PTP hardware clock (PHC, `/dev/ptpN`), in
+the roles linuxptp's `phc2sys` and `ts2phc` play, and a measure. Linux
+only. They serve no PTP.
+
+| Command | Role | Changes |
+|---|---|---|
+| `anyway phc sys` | the system clock (`CLOCK_REALTIME`) kept in step with a PHC (phc2sys) | the system clock |
+| `anyway phc gnss` | a PHC disciplined from a GNSS receiver's pulse per second, each second named by its NMEA (ts2phc) | the PHC, the pin, the external timestamp channel; nothing with `--observe` |
+| `anyway phc offset` | the system clock read against a PHC, once a second | nothing |
+
+They are written from the kernel's interface (`linux/ptp_clock.h`,
+Documentation/driver-api/ptp.rst), the NMEA 0183 sentence formats and the
+documented behaviour of linuxptp's programs (their manual pages), not from
+linuxptp's code. The servos are `anyway-ptp-servo`'s (Kalman by default,
+`--servo pi` for one that behaves as linuxptp's default PI servo). The
+cores do no I/O and are tested with synthetic readings, pulses and
+sentences (`crates/anyway-stream/src/phc_tools`).
+
+## `anyway phc sys`
+
+```
+sudo anyway phc sys --phc eth0            # or /dev/ptp0, or 0
+```
+
+* Reads the PHC against the system clock with `PTP_SYS_OFFSET_PRECISE`
+  where the card offers it (the card latches both clocks), else the
+  narrowest of `--samples` (default 5) `PTP_SYS_OFFSET_EXTENDED` brackets,
+  else of `PTP_SYS_OFFSET`'s. `--method` forces one.
+* Steers the system clock through `clock_adjtime`: the frequency each
+  update (at most 500 ppm, the kernel's limit), and a step when the first
+  offset is beyond 20 µs (as phc2sys). At the start it turns off the
+  kernel's own PLL and cancels an offset still being slewed, so that only
+  its frequency moves the clock. When it stops it leaves the holdover
+  frequency set.
+* Refuses while chronyd, ntpd, ntpsec, openntpd, systemd-timesyncd,
+  timemaster or phc2sys runs: two programs steering one clock fight.
+  `--alongside` runs anyway.
+* TAI − UTC: a PHC keeps TAI (PTP's timescale) and the system clock UTC.
+  The figure comes from `--utc-offset`, else the leap-second file
+  (`/usr/share/zoneinfo/leap-seconds.list`, while it has not expired), else
+  the kernel's (`adjtimex`'s `tai`, when set), else 37 (in force since
+  2017-01-01). Each status line names its source. `--phc-utc` for a PHC
+  that keeps UTC.
+* Prints a line a second (`state`, `offset_ns`, `freq_ppb`, `method`,
+  `window_ns`, `utc_offset`, `utc_offset_source`, steps, failures). States:
+  `starting`, `locking`, `locked`, `holdover` (readings failing for 3 s).
+
+`anyway phc offset --phc eth0 --count 600` measures the same offset and
+changes nothing: the judge `scripts/phc2sys-compare.sh` uses for both
+programs.
+
+## Comparing it with phc2sys
+
+`scripts/phc2sys-compare.sh` runs `anyway phc sys` and then phc2sys
+(`-s PHC -c CLOCK_REALTIME -O -37 -R 1 -N 5`), each for 600 s, on one
+machine, while `anyway phc offset` judges both; it prints the median and
+99th percentile of |offset| after a settling time, over the whole run, and
+as each program reported it. Run as root:
+
+```
+sudo scripts/phc2sys-compare.sh --anyway ./anyway --phc eth0 --stop-time-daemons --aba
+```
+
+`--stop-time-daemons` stops chrony (and the like) for the runs and starts
+it again at the end. `--aba` runs ours again after phc2sys. Both programs
+read the card the same way (best of 5); the judge does too, so a bias of
+the bracket's middle (EXTENDED) is shared by all three and does not show:
+on a card with `PTP_SYS_OFFSET_PRECISE` there is none.
+
+## `anyway phc gnss`
+
+```
+sudo anyway phc gnss --phc eth0 --pin 0 --channel 0 --nmea-serial /dev/ttyAMA0 --baud 9600
+```
+
+* `--pin P --channel C`: sets pin P to external timestamps on channel C
+  (`PTP_PIN_SETFUNC`); without `--pin` the pins are left as they are.
+  Enables the channel (`PTP_EXTTS_REQUEST2`, strict about the edges, or
+  `PTP_EXTTS_REQUEST` where the kernel or driver cannot be strict: a note
+  says so), and disables it at the end.
+* `--edge falling` for a board whose PPS line is inverted. `--pulse-width
+  MIN:MAX` (ms, such as `50:150`) stamps both edges and takes a pulse only
+  as a pair of edges that far apart, its first edge on time (whatever the
+  polarity: the active part of a PPS is under half a second). Either way a
+  pulse not a whole number of seconds after the last one (within
+  `--spacing-tolerance-us`, default 1000, plus 100 ppm of the gap) is
+  dropped, until three in a row agree, when the filter follows them.
+* Labels: the RMC or ZDA sentence that comes within 900 ms after a pulse
+  names its second (from a serial port, `--nmea-serial`, or from gpsd,
+  `--gpsd [HOST:PORT]`). Checksums are required. An RMC with status `V`
+  (no fix) stops the pulses being used. Once locked, a label that
+  disagrees with the clock's own count of seconds is passed over until
+  three in a row agree with each other (then the clock steps to them); a
+  pulse with no sentence is labelled from the count.
+* Leap seconds: TAI − UTC as for `sys`, and also the receiver's count
+  through gpsd (`leapseconds`) when no better source is there. A sentence
+  naming second 60 moves the figure by one after it; so does a
+  disagreement of exactly one second at 00:00:00 of 1 January or 1 July.
+  The status names the source (`leap-seen(...)` after a leap).
+* Holdover: no pulse for 2.5 s (or a receiver without a fix) after lock:
+  the servo's holdover frequency is set.
+* Clock quality (`class`, `accuracy`, `variance` on each line), only what
+  is shown:
+  * locked: class 6; accuracy from the receiver's stated accuracy
+    (`--receiver-accuracy-ns`, its datasheet's figure) plus the measured
+    tracking error (|mean| + 3σ of the last 16 offsets), and unknown
+    (0xFE) without it; variance from the offsets' variance;
+  * holdover: class 7 while the servo's own bound on the error (3σ, the
+    Kalman servo; the PI servo has none, so its accuracy is unknown) is
+    within `--holdover-limit-ns` (1000) and for at most `--holdover-max-s`
+    (4 h); variance unknown;
+  * otherwise free running: 248, 0xFE, 0xFFFF.
+* `--observe`: sets no pin, enables nothing, steers nothing. It reads the
+  pulse events another program (ts2phc) enabled: Linux 6.7 and later give
+  each reader of a clock its own copy of them; on an older kernel it
+  refuses, as it would take them from that program (`--alongside` runs
+  anyway, for a clock nothing else reads). With `--no-nmea` each second is
+  taken from the PHC's own time, which the other program keeps right.
+* Refuses while ts2phc runs, unless `--observe` or `--alongside`.
+
+## Tuesday 2026-12-22: side by side with ts2phc on the TimeHAT
+
+linuxptp stays the appliance's real path until ours measures better. So
+on Tuesday ours runs **read-only (`--observe`)** on the same PHC and the
+same pin as ts2phc: it sets no pin, enables no channel and steers nothing.
+It reads its own copy of the pulse events and reports what it would state.
+A second pin would need the PPS wired to two of the card's pins, which the
+board does not do as far as we know. So the second-pin option is not
+used.
+
+### Before starting
+
+1. `uname -r` must be 6.7 or later. Before 6.7, readers share one event
+   queue and ours would take pulses from ts2phc. On an older kernel, do not
+   run ours on the board: record ts2phc's log only (step 4).
+2. From the appliance's ts2phc configuration, note the PHC (`/dev/ptpN` or
+   its interface), the pin and channel (`ts2phc.pin_index`,
+   `ts2phc.channel`), the polarity and pulse width
+   (`ts2phc.extts_polarity`, `ts2phc.pulsewidth`), and where NMEA comes
+   from (`ts2phc.nmea_serialport` or gpsd). Ours takes the same values.
+3. NMEA: two readers cannot share one serial port. If ts2phc reads the
+   port itself, run ours with `--no-nmea`: the seconds come from the PHC,
+   which ts2phc keeps right. If gpsd owns the port, run ours with
+   `--gpsd`: it then checks the labels too.
+
+### The run (an hour or more)
+
+```
+anyway phc gnss --observe --phc PHC --channel C [--edge falling] \
+    [--pulse-width 50:150] --no-nmea|--gpsd \
+    --receiver-accuracy-ns DATASHEET_NS > anyway-gnss.txt
+ts2phc ... -m   # as the appliance runs it; keep its log: ts2phc.txt
+```
+
+Ours needs read access to `/dev/ptpN` only (no root, no capabilities).
+
+### What to compare
+
+1. **Offsets, second by second.** Our `offset_ns` against ts2phc's own
+   offset for the same pulse. Both come from the same event, so they
+   should agree to within a nanosecond or two. A difference is a labelling
+   or arithmetic fault in ours. Report how many seconds differ by more
+   than 10 ns, and the median and p99 of |offset| from each.
+2. **Labels.** `labels_disagreed` stays 0. With `--gpsd`, `label` is the
+   UTC second and `utc_offset` and `utc_offset_source` say where TAI − UTC
+   came from. Check it against the appliance's (ptp4l's currentUtcOffset).
+3. **Pulses.** `pulses` keeps up with the seconds elapsed. `bad_width` and
+   `off_spacing` stay 0 on a clean signal. If either counts, note when,
+   with ts2phc's log at that time.
+4. **The servo, offline.** Replay ts2phc's log through `anyway-servo`
+   (anyway-ptp-servo's replay) for Kalman against PI on the same pulses.
+5. **Quality.** Our `class`, `accuracy` and `variance` against what the
+   appliance's ptp4l announces (its GRANDMASTER_SETTINGS_NP through pmc
+   on ptp4l's local socket, or a follower's PARENT_DATA_SET). The truthful-quality rule says the
+   announced figures must not claim more than ours shows.
+6. **Holdover drill (only with the owner's agreement, as it disturbs the
+   appliance).** Disconnect the antenna for 10 minutes. Ours should go to
+   `holdover` within 3 s, at class 7 with an accuracy from the Kalman
+   bound (unknown when observing: no servo of ours runs, so there is no
+   bound), and back to `locked` after reconnection. Compare with what
+   ts2phc and ptp4l do and announce over the same minutes.
+
+### When ours may steer
+
+Only after the comparison matches, and in a window the owner agrees to:
+stop ts2phc, run `anyway phc gnss --phc PHC --pin P --channel C
+--nmea-serial PORT` (or `--gpsd`), and compare its offsets and quality
+over the same hours of day in an A-B-A with ts2phc. That is not part of
+Tuesday.

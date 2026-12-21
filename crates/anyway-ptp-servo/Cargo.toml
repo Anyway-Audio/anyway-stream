@@ -9,8 +9,9 @@ repository.workspace = true
 homepage.workspace = true
 keywords.workspace = true
 categories.workspace = true
-# Not published until its trait has a user in anyway-stream.
-publish = false
+# Published, before anyway-stream: anyway-stream's phc_tools (`anyway phc`)
+# use its servos.
+readme = "../../README.md"
 
 [features]
 default = ["std"]
