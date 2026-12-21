@@ -11,7 +11,7 @@ keywords.workspace = true
 categories.workspace = true
 # Published, before anyway-stream: anyway-stream's phc_tools (`anyway phc`)
 # use its servos.
-readme = "../../README.md"
+readme = "README.md"
 
 [features]
 default = ["std"]
