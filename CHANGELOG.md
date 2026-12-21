@@ -29,7 +29,10 @@ under them and stay as written.
   turnaround times |ratio - 1|, halved). A request answered by more than
   one port is not used, whatever order the answers come in (each answer
   waits for its 1 s window to end), and then no answer is used until 16
-  requests in a row are answered by one port (11.4.3 c 2). A P2P port
+  requests in a row are answered by one port (11.4.3 c 2). A change of
+  the lone responder within 64 request intervals of a second responder
+  starts a hold again. Each such event, or a change of peer, empties the
+  follower's delay filter as well. A P2P port
   answers no Delay_Req and an E2E port no Pdelay_Req. The default stays
   E2E. Not on `card`.
 - `PtpProfile::Ieee1588E2E` and `PtpProfile::Ieee1588P2P` (`--ptp-profile

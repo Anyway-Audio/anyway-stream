@@ -44,7 +44,9 @@
 //!   whatever order the answers came. The filter is emptied, and no
 //!   answer is used until 16 requests (the filter's size) in a
 //!   row have each been answered by one port, the count starting again
-//!   when that port changes; all counted
+//!   when that port changes, and a change within 64 request intervals of
+//!   a second responder starting a hold again; a second port heard only
+//!   by its Pdelay_Resp_Follow_Up counts too; all counted
 //!   ([`PeerDelayStatus::multiple_responders`],
 //!   [`PeerDelayStatus::rounds_held`]). The port does not enter FAULTY,
 //!   and the follower goes on with the last link delay it took.
@@ -128,6 +130,13 @@ const RESPONSE_WINDOW_NS: i64 = 1_000_000_000;
 /// a bridge that is not PTP-aware, 11.4.3) cannot slip its link's delays
 /// in between.
 const CLEAN_ROUNDS_AFTER_MULTIPLE: u32 = 16;
+/// How long, in request intervals, a request answered by more than one
+/// port is remembered: a change of the port answering alone within it
+/// starts a hold again, since it is likely the other responder heard
+/// alone, not a new peer. Four holds long, so a second responder heard at
+/// least that often (behind a bridge that is not PTP-aware, answering now
+/// and then) never gets its link's delay in.
+const MULTIPLE_REMEMBERED_INTERVALS: i64 = 4 * CLEAN_ROUNDS_AFTER_MULTIPLE as i64;
 /// Link delays kept for the filter, and how long.
 const DELAY_WINDOW: usize = 16;
 const DELAY_KEPT_NS: i64 = 128_000_000_000;
@@ -162,8 +171,10 @@ pub struct PeerDelayStatus {
     pub mechanism: DelayMechanism,
     /// portDS.logMinPdelayReqInterval: requests go every 2^this seconds.
     pub log_min_pdelay_req_interval: i8,
-    /// portDS.meanLinkDelay: the link delay to the peer, ns, once
-    /// measured (the smallest of the last 16 within 128 s).
+    /// The link delay to the peer, ns, once measured (the smallest of the
+    /// last 16 within 128 s). `None` while answers are held or a new peer
+    /// is not measured yet; portDS.meanLinkDelay then gives the delay the
+    /// follower still uses.
     pub mean_link_delay_ns: Option<i64>,
     /// The last link delay measured, before the filter.
     pub last_link_delay_ns: Option<i64>,
@@ -278,6 +289,12 @@ pub(crate) struct PeerDelay {
     /// The port that last answered a request alone, its answer used or
     /// held.
     last_responder: Option<PortIdentity>,
+    /// When (the request's local time) a request was last answered by
+    /// more than one port.
+    multiple_at: Option<i64>,
+    /// The link delays kept were dropped (another link, or one not
+    /// known), for the follower to drop its own: taken once.
+    forgotten: bool,
     answers: VecDeque<Answer>,
     bucket: Option<Bucket>,
     /// A link delay measured and not yet taken ([`PeerDelay::take_measurement`]).
@@ -312,6 +329,8 @@ impl PeerDelay {
             neighbor_rate_ratio: None,
             peer: None,
             last_responder: None,
+            multiple_at: None,
+            forgotten: false,
             answers: VecDeque::with_capacity(ANSWERS_WAITING),
             bucket: None,
             measured: None,
@@ -499,29 +518,48 @@ impl PeerDelay {
         let Some(round) = self.round_for(header, requesting, t4) else {
             return;
         };
-        let second = match round.response {
-            Some(first) if first.from != header.source => {
-                let first_time = !round.multiple;
-                round.multiple = true;
-                round.done = true;
-                first_time
-            }
-            // A copy of the one already here.
-            Some(_) => return,
-            None => {
-                round.response = Some(response);
-                false
-            }
-        };
-        if second {
-            self.status.multiple_responders += 1;
-            // Which link the delays kept were of is not known: they go,
-            // and none is used until one port alone has answered a while.
-            self.delays.clear();
-            self.link_delay_ns = None;
-            self.status.clean_rounds_needed = CLEAN_ROUNDS_AFTER_MULTIPLE;
+        let other = round.response.is_some_and(|r| r.from != header.source)
+            || round.follow_up.is_some_and(|f| f.from != header.source);
+        if other {
+            self.second_responder();
+            return;
         }
+        if round.response.is_some() {
+            // A copy of the one already here.
+            return;
+        }
+        round.response = Some(response);
         self.complete();
+    }
+
+    /// A second port answered the current round: it is not used; the
+    /// delays kept go, since which link they were of is not known; and
+    /// none is used until one port alone has answered a while.
+    fn second_responder(&mut self) {
+        let Some(round) = self.round.as_mut() else {
+            return;
+        };
+        if round.multiple {
+            return;
+        }
+        round.multiple = true;
+        round.done = true;
+        self.multiple_at = Some(round.asked_ns);
+        self.status.multiple_responders += 1;
+        self.forget_delays();
+        self.status.clean_rounds_needed = CLEAN_ROUNDS_AFTER_MULTIPLE;
+    }
+
+    fn forget_delays(&mut self) {
+        self.delays.clear();
+        self.link_delay_ns = None;
+        self.forgotten = true;
+    }
+
+    /// Whether the link delays kept were dropped since this was last
+    /// asked: the follower's own are then of a link not known either.
+    pub(crate) fn take_forgotten(&mut self) -> bool {
+        std::mem::take(&mut self.forgotten)
     }
 
     /// A Pdelay_Resp_Follow_Up arrived.
@@ -539,8 +577,15 @@ impl PeerDelay {
         let Some(round) = self.round_for(header, requesting, at_ns) else {
             return;
         };
-        if round.follow_up.is_some() || round.response.is_some_and(|r| r.from != header.source) {
-            // A second, or another port's (counted at its Pdelay_Resp).
+        let other = round.response.is_some_and(|r| r.from != header.source)
+            || round.follow_up.is_some_and(|f| f.from != header.source);
+        if other {
+            // Another port's, even if its Pdelay_Resp was lost.
+            self.second_responder();
+            return;
+        }
+        if round.follow_up.is_some() {
+            // A copy.
             return;
         }
         round.follow_up = Some(FollowUp {
@@ -598,18 +643,29 @@ impl PeerDelay {
         // delays kept were of the old one; and while answers are held
         // after a second responder, the count of rounds with one responder
         // starts again (a second responder heard alone now and then is
-        // still a second responder).
+        // still a second responder). A change soon after a second
+        // responder was heard (MULTIPLE_REMEMBERED_INTERVALS) starts a hold
+        // too, the last one over: it is likely that responder alone.
+        let asked = round.asked_ns;
         if self
             .last_responder
             .is_some_and(|last| last != response.from)
         {
-            self.delays.clear();
-            self.link_delay_ns = None;
-            if self.status.clean_rounds_needed > 0 {
+            let remembered = self
+                .interval_ns()
+                .saturating_mul(MULTIPLE_REMEMBERED_INTERVALS);
+            let recent = self
+                .multiple_at
+                .is_some_and(|at| asked.saturating_sub(at) <= remembered);
+            self.forget_delays();
+            if self.status.clean_rounds_needed > 0 || recent {
                 self.status.clean_rounds_needed = CLEAN_ROUNDS_AFTER_MULTIPLE;
             }
         }
         self.last_responder = Some(response.from);
+        let Some(round) = self.round.as_mut() else {
+            return;
+        };
         if self.status.clean_rounds_needed > 0 {
             round.done = true;
             self.status.clean_rounds_needed -= 1;
@@ -1101,6 +1157,151 @@ mod tests {
         assert_eq!(a.take_measurement(), None);
         assert_eq!(a.status().multiple_responders, 1);
         assert_eq!(a.status().responses_used, 0);
+    }
+
+    /// One request at `at`, answered one-step (no turnaround) by each of
+    /// `answers` (port, link delay) in turn; what is used once its window
+    /// is over.
+    fn one_round(a: &mut PeerDelay, at: i64, answers: &[(u8, i64)]) -> Option<i64> {
+        let (request, sequence) = a.poll(at).expect("due");
+        // An answer of the round before is out by now.
+        a.take_measurement();
+        a.request_sent(sequence, at);
+        let (req, _) = parse(&request);
+        for &(from, delay) in answers {
+            a.handle_resp(&resp_from(&req, from, false, 0), 0, port(1), at + 2 * delay);
+        }
+        a.settle_due(at + RESPONSE_WINDOW_NS);
+        a.take_measurement().map(|(_, d)| d)
+    }
+
+    /// Polled as the service polls, every few milliseconds: a complete
+    /// answer is not used before its window ends, so a second responder's
+    /// answer late in the window still keeps it from use. One-step, and
+    /// two-step with its Follow_Up in.
+    #[test]
+    fn polls_within_the_window_do_not_use_an_answer_early() {
+        for two_step in [false, true] {
+            let (mut a, _) = pair();
+            let (request, sequence) = a.poll(0).unwrap();
+            a.request_sent(sequence, 0);
+            let (req, _) = parse(&request);
+            a.handle_resp(&resp_from(&req, 3, two_step, 0), 0, port(1), 2_000);
+            if two_step {
+                a.handle_follow_up(&follow_from(&req, 3, 0), 0, port(1), 3_000);
+            }
+            let mut now = 5_000_000;
+            while now < 900_000_000 {
+                assert!(a.poll(now).is_none());
+                assert_eq!(a.take_measurement(), None, "used at {now} ns");
+                now += 5_000_000;
+            }
+            a.handle_resp(&resp_from(&req, 4, two_step, 0), 0, port(1), now);
+            while now <= SECOND {
+                let _ = a.poll(now);
+                assert_eq!(a.take_measurement(), None, "two_step {two_step}");
+                now += 5_000_000;
+            }
+            assert_eq!(a.status().multiple_responders, 1);
+            assert_eq!(a.status().responses_used, 0);
+        }
+    }
+
+    /// A second port heard only by its Pdelay_Resp_Follow_Up (its
+    /// Pdelay_Resp lost) is a second responder, the follow-up first or
+    /// last.
+    #[test]
+    fn a_second_port_heard_only_by_its_follow_up_is_a_second_responder() {
+        for follow_up_first in [false, true] {
+            let (mut a, _) = pair();
+            let (request, sequence) = a.poll(0).unwrap();
+            a.request_sent(sequence, 0);
+            let (req, _) = parse(&request);
+            if follow_up_first {
+                a.handle_follow_up(&follow_from(&req, 4, 0), 1, port(1), 1_000);
+            }
+            a.handle_resp(&resp_from(&req, 3, true, 0), 1, port(1), 2_000);
+            a.handle_follow_up(&follow_from(&req, 3, 0), 1, port(1), 3_000);
+            if !follow_up_first {
+                a.handle_follow_up(&follow_from(&req, 4, 0), 1, port(1), 4_000);
+            }
+            a.settle_due(SECOND);
+            assert_eq!(a.take_measurement(), None);
+            assert_eq!(a.status().multiple_responders, 1, "first {follow_up_first}");
+        }
+    }
+
+    /// The hold is exactly 16 requests answered by one port: the 16th is
+    /// held, the 17th used.
+    #[test]
+    fn the_hold_is_sixteen_requests_exactly() {
+        let (mut a, _) = pair();
+        assert_eq!(one_round(&mut a, 0, &[(3, 1_000)]), Some(1_000));
+        assert_eq!(one_round(&mut a, SECOND, &[(3, 1_000), (4, 300)]), None);
+        for n in 0..16 {
+            assert_eq!(a.status().clean_rounds_needed, 16 - n);
+            let at = (2 + i64::from(n)) * SECOND;
+            assert_eq!(one_round(&mut a, at, &[(3, 1_000)]), None, "held {n}");
+        }
+        assert_eq!(a.status().rounds_held, 16);
+        assert_eq!(a.status().clean_rounds_needed, 0);
+        assert_eq!(one_round(&mut a, 18 * SECOND, &[(3, 1_000)]), Some(1_000));
+    }
+
+    /// After the hold, the known second responder heard alone is not
+    /// taken as a new peer: a hold starts again, and its delay is not
+    /// used. Long after the last second responder, a change of peer is
+    /// taken (the filter emptied, no hold).
+    #[test]
+    fn a_known_second_responder_alone_after_a_hold_is_held_again() {
+        let (mut a, _) = pair();
+        let mut at = 0;
+        let mut next = |a: &mut PeerDelay, answers: &[(u8, i64)]| {
+            at += SECOND;
+            one_round(a, at, answers)
+        };
+        assert_eq!(next(&mut a, &[(3, 1_000)]), Some(1_000));
+        assert_eq!(next(&mut a, &[(3, 1_000), (4, 300)]), None);
+        for _ in 0..16 {
+            assert_eq!(next(&mut a, &[(3, 1_000)]), None);
+        }
+        assert_eq!(next(&mut a, &[(3, 1_000)]), Some(1_000));
+        // Port 4 alone: held, the filter emptied.
+        assert_eq!(next(&mut a, &[(4, 300)]), None);
+        assert_eq!(a.status().clean_rounds_needed, 15);
+        assert_eq!(a.link_delay_ns(), None);
+        assert!(a.take_forgotten());
+        // Port 3 again: another change, the hold from the start.
+        assert_eq!(next(&mut a, &[(3, 1_000)]), None);
+        assert_eq!(a.status().clean_rounds_needed, 15);
+        for _ in 0..15 {
+            assert_eq!(next(&mut a, &[(3, 1_000)]), None);
+        }
+        assert_eq!(next(&mut a, &[(3, 1_000)]), Some(1_000));
+        // Over 64 intervals since the last request with two answers: a
+        // change of peer now is a new peer, used at once.
+        for _ in 0..64 {
+            assert_eq!(next(&mut a, &[(3, 1_000)]), Some(1_000));
+        }
+        assert_eq!(next(&mut a, &[(4, 2_000)]), Some(2_000));
+        assert_eq!(a.link_delay_ns(), Some(2_000), "the filter was emptied");
+        assert_eq!(a.status().clean_rounds_needed, 0);
+    }
+
+    /// A change of peer with no second responder: the filter is emptied,
+    /// so a longer link's delay is used at once, not kept under the old
+    /// one's smaller delay.
+    #[test]
+    fn a_change_of_peer_empties_the_filter() {
+        let (mut a, _) = pair();
+        for n in 0..4 {
+            assert_eq!(one_round(&mut a, n * SECOND, &[(3, 300)]), Some(300));
+        }
+        assert!(!a.take_forgotten());
+        assert_eq!(one_round(&mut a, 4 * SECOND, &[(4, 1_000)]), Some(1_000));
+        assert_eq!(a.link_delay_ns(), Some(1_000));
+        assert!(a.take_forgotten());
+        assert!(!a.take_forgotten(), "taken once");
     }
 
     /// A second responder behind a bridge that is not PTP-aware, answering

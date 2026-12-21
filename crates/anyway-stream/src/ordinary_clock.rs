@@ -2341,11 +2341,16 @@ impl OrdinaryClock {
                 state,
                 log_min_delay_req_interval: self.config.log_min_delay_req_interval(),
                 // portDS.meanLinkDelay: the peer delay measured, 0 with
-                // request-response (8.2.15.3.3).
+                // request-response (8.2.15.3.3). While none is kept (held
+                // after a second responder, or a new peer not measured
+                // yet) the one the follower still uses.
                 mean_link_delay: match self.peer_delay.mechanism() {
-                    DelayMechanism::P2P => {
-                        time_interval(self.peer_delay.link_delay_ns().unwrap_or(0))
-                    }
+                    DelayMechanism::P2P => time_interval(
+                        self.peer_delay
+                            .link_delay_ns()
+                            .or(status.path_delay_ns)
+                            .unwrap_or(0),
+                    ),
                     _ => 0,
                 },
                 log_announce_interval: self.announce_log_interval(),
@@ -2601,6 +2606,12 @@ impl OrdinaryClock {
     /// Hands a link delay the peer delay mechanism measured to the
     /// follower, as its path delay.
     fn take_link_delay(&mut self) {
+        // The link delays kept were of another link, or of one not known:
+        // the follower's filter goes too, so the next measured is the one
+        // used (it goes on with the last until then).
+        if self.peer_delay.take_forgotten() {
+            self.follower.forget_link_delays();
+        }
         if let Some((at, delay)) = self.peer_delay.take_measurement() {
             self.follower.link_delay(at, delay);
         }
@@ -6897,6 +6908,87 @@ mod tests {
     /// 8.2.15.4.5; 15.5.3.7.1): delayMechanism P2P (2), meanLinkDelay the
     /// link measured, logMinPdelayReqInterval as configured; and the
     /// follower's currentDS.meanPathDelay is the link delay (11.4.2 f).
+    /// One Pdelay_Req of `clock` at `at`, answered one-step by each of
+    /// `answers` (peer, link delay); then polled past the window.
+    fn pdelay_round(clock: &mut OrdinaryClock, at: i64, answers: &[(u8, i64)]) {
+        let out = clock.poll(at);
+        let (bytes, sequence) = out
+            .iter()
+            .find_map(|t| match t.report {
+                Some(Sent::PdelayReq(sequence)) => Some((t.bytes.clone(), sequence)),
+                _ => None,
+            })
+            .expect("a Pdelay_Req is due");
+        clock.sent(Sent::PdelayReq(sequence), at);
+        let (req, _) = ptp::parse(&bytes).unwrap();
+        for &(from, delay) in answers {
+            let header = ptp::Header {
+                message_type: ptp::PDELAY_RESP,
+                flags: 0,
+                correction: 0,
+                source: identity(from),
+                ..req
+            };
+            let resp = ptp::write(
+                &header,
+                &Message::PdelayResp {
+                    request_receipt_ns: 0,
+                    requesting: clock.config.identity,
+                },
+            )
+            .unwrap();
+            clock.handle_message(&resp, at + 2 * delay);
+        }
+        clock.poll(at + RESPONSE_WINDOW_TEST_NS);
+    }
+
+    const RESPONSE_WINDOW_TEST_NS: i64 = SECOND_NS;
+    const SECOND_NS: i64 = 1_000_000_000;
+
+    /// The delay the follower uses follows a change of peer at once (its
+    /// own filter emptied with the peer delay's), and is not taken from a
+    /// second responder; portDS.meanLinkDelay gives the delay in use while
+    /// answers are held.
+    #[test]
+    fn the_follower_uses_the_new_peers_delay_and_none_of_a_second_responder() {
+        use ptp::management::{id, PortDs};
+        // A request every 2 s: the poll ending one's window is not the
+        // next one's.
+        let mut base = clock(1, false, 128, 1_000);
+        base.config.log_min_pdelay_req_interval = 1;
+        let mut c = on(DelayMechanism::P2P, base);
+        let used = |c: &OrdinaryClock| c.status().follower.path_delay_ns;
+        let mut at = SECOND_NS;
+        let mut next = |c: &mut OrdinaryClock, answers: &[(u8, i64)]| {
+            pdelay_round(c, at, answers);
+            at += 2 * SECOND_NS;
+        };
+        for _ in 0..4 {
+            next(&mut c, &[(2, 300)]);
+        }
+        assert_eq!(used(&c), Some(300));
+        // Another peer, a longer link: used at once, not kept under 300.
+        next(&mut c, &[(3, 1_000)]);
+        assert_eq!(used(&c), Some(1_000));
+        // A second responder, then its 300 ns heard alone after the hold:
+        // never used; the follower keeps 1 000 throughout.
+        next(&mut c, &[(3, 1_000), (2, 300)]);
+        for _ in 0..16 {
+            next(&mut c, &[(3, 1_000)]);
+        }
+        next(&mut c, &[(2, 300)]);
+        assert_eq!(used(&c), Some(1_000));
+        assert_eq!(c.peer_delay().clean_rounds_needed, 15);
+        assert_eq!(c.peer_delay().mean_link_delay_ns, None);
+        let now = at;
+        let port = PortDs::parse(&management_data(
+            &c.handle_message(&management_get(0, id::PORT_DATA_SET), now),
+            id::PORT_DATA_SET,
+        ))
+        .unwrap();
+        assert_eq!(port.mean_link_delay, 1_000 << 16, "the delay in use");
+    }
+
     #[test]
     fn management_reads_the_peer_delay_fields() {
         use ptp::management::{id, CurrentDs, PortDs, DELAY_MECHANISM_P2P};

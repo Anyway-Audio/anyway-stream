@@ -416,15 +416,23 @@ How the P2P port works, by clause:
   - A complete answer is used only when its 1 s response window ends,
     or when the next request goes. A second port's Pdelay_Resp to the
     same request at any time in the window keeps the round from use,
-    whichever answer came first and whether one-step or two-step.
-  - Such a request also empties the link delay filter.
+    whichever answer came first and whether one-step or two-step. So
+    does a second port's Pdelay_Resp_Follow_Up alone, its Pdelay_Resp
+    lost.
+  - Such a request also empties the link delay filter, the peer delay
+    mechanism's and the follower's own. The follower goes on with the
+    delay it last used until a new one is measured.
   - After it, no answer is used until 16 requests in a row, the
     filter's size, have each been answered by one port. An answer from
     a port other than the last to answer alone starts the count again,
     so a second responder heard alone now and then (behind a bridge
     that is not PTP-aware) never gets its link's delay in.
-  - Outside that hold, a change of responder empties the filter too,
-    since it means another link.
+  - A request with more than one answer is remembered for 64 request
+    intervals (four holds). A change of the port answering alone in
+    that time starts a hold again, even after the last one ended: it is
+    likely the second responder heard alone, not a new peer.
+  - Otherwise a change of responder empties both filters, since it
+    means another link, and the new link's delay is used at once.
   - Counted in `PeerDelayStatus` as `multiple_responders`,
     `rounds_held` and `clean_rounds_needed`, shown by `anyway ptp` (see
     below).
@@ -440,6 +448,9 @@ How the P2P port works, by clause:
   loopback, is timed in software as the Delay_Req to a local master is.
 - portDS through management: delayMechanism 2 (P2P, 2008 Table 21),
   peerMeanPathDelay (meanLinkDelay) and logMinPdelayReqInterval.
+  While no link delay is kept (answers held, or a new peer not yet
+  measured), meanLinkDelay gives the delay the follower still uses;
+  `PeerDelayStatus::mean_link_delay_ns` is then `None`.
   `anyway ptp query` prints them. `anyway ptp` prints the link delay
   when it changes, the peer and the interval (and, while answers are
   held after more than one port answered, how many more requests must

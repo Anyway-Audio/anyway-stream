@@ -2996,6 +2996,12 @@ impl Follower {
         self.take_delay(at_ns, delay_ns);
     }
 
+    /// The link delays kept go (another peer, or one not known): the next
+    /// measured is the one used. The delay in use stays until then.
+    pub(crate) fn forget_link_delays(&mut self) {
+        self.delays.clear();
+    }
+
     fn take_delay(&mut self, tx_ns: i64, delay: i64) {
         let delay = self.delays.push(tx_ns, delay.max(0));
         self.delay_ns = Some(delay);
