@@ -19,7 +19,7 @@ use super::linux::{self, ExttsChannel, RealtimeReader, SystemClock};
 use super::nmea::{self, LineReader, NmeaTime};
 use super::sys::{system_minus_phc, Method, Reading, SysConfig, SysStatus, SysSync};
 use super::utc_offset::{Leap, LeapTable, UtcOffset, DEFAULT_LEAP_FILE};
-use super::{Action, Timescale};
+use super::{Action, Oscillator, Timescale};
 use crate::net::local_now_ns;
 use crate::timestamping::linux::Phc;
 use crate::timestamping::{PhcMap, StampClock};
@@ -86,6 +86,20 @@ impl UtcOffsetOptions {
     }
 }
 
+/// TAI − UTC and the leap second at a PHC time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AtPhc {
+    /// TAI − UTC.
+    pub offset: UtcOffset,
+    /// The leap second to have armed in the kernel ([`LeapTable::due`]).
+    pub leap: Leap,
+    /// In the seconds after the midnight of a leap where `leap` is still
+    /// given ([`LeapTable::just_after_leap`]): keep an arming, make none.
+    pub after_midnight: bool,
+    /// Near a leap second's edge (see [`SysSync::reading_with`]).
+    pub near: bool,
+}
+
 /// TAI − UTC's sources, loaded: see [`UtcOffsetOptions::load`].
 #[derive(Debug, Clone)]
 pub struct UtcOffsetSources {
@@ -95,11 +109,10 @@ pub struct UtcOffsetSources {
 }
 
 impl UtcOffsetSources {
-    /// The figure at PHC second `phc_s` on `timescale`, the leap second
-    /// due to be armed at its UTC (from the leap file only, and only when
-    /// the figure comes from it too), and whether it is near a leap
-    /// second's edge (see [`SysSync::reading_with`]).
-    pub fn at_phc(&self, phc_s: i64, timescale: Timescale) -> (UtcOffset, Leap, bool) {
+    /// TAI − UTC and the leap second at PHC second `phc_s` on
+    /// `timescale`: see [`AtPhc`]. The leap comes from the leap file only,
+    /// and only when the figure comes from it too.
+    pub fn at_phc(&self, phc_s: i64, timescale: Timescale) -> AtPhc {
         let table = self.table.as_ref().filter(|_| self.given.is_none());
         let from_table = table.and_then(|t| {
             let tai = match timescale {
@@ -111,10 +124,26 @@ impl UtcOffsetSources {
         match from_table {
             Some((t, tai, offset)) => {
                 let utc = tai - i64::from(offset.seconds);
-                (offset, t.due(utc), t.near_leap(tai, 2))
+                AtPhc {
+                    offset,
+                    leap: t.due(utc),
+                    after_midnight: t.just_after_leap(utc),
+                    near: t.near_leap(tai, 2),
+                }
             }
-            None => (self.at(phc_s), Leap::None, false),
+            None => AtPhc {
+                offset: self.at(phc_s),
+                leap: Leap::None,
+                after_midnight: false,
+                near: false,
+            },
         }
+    }
+
+    /// [`UtcOffsetSources::at_phc`] at a reading's PHC time (not the
+    /// system clock's, which `sys` steers and which may be far off).
+    pub fn at_reading(&self, r: &Reading, timescale: Timescale) -> AtPhc {
+        self.at_phc(r.phc_ns.div_euclid(1_000_000_000), timescale)
     }
 
     /// The figure at `unix` (UTC seconds).
@@ -126,6 +155,62 @@ impl UtcOffsetSources {
             SystemClock.kernel_tai().ok(),
             unix,
         )
+    }
+}
+
+/// The leap second this run has armed in the kernel, so that it clears
+/// only its own: run alongside another program (chronyd, say) with the
+/// figure from `--utc-offset` or the kernel, nothing is ever due here,
+/// and clearing at each reading would undo a leap the other armed.
+#[derive(Debug)]
+struct LeapArming {
+    ours: Leap,
+}
+
+impl Default for LeapArming {
+    fn default() -> Self {
+        LeapArming { ours: Leap::None }
+    }
+}
+
+impl LeapArming {
+    /// What to set the kernel's leap bits to with `due` due now: the leap
+    /// due, set (again) at each reading; `Leap::None` once, when what
+    /// this run armed is no longer due; `None`, leave them alone. In the
+    /// seconds just after the leap's midnight (`after_midnight`) a leap
+    /// this run armed before it is kept, and none is armed afresh: the
+    /// kernel would make that one at the next midnight, a day late.
+    fn next(&mut self, due: Leap, after_midnight: bool) -> Option<Leap> {
+        if after_midnight && due != self.ours {
+            // Not armed by us before midnight: leave the kernel's bits,
+            // and clear ours only if it was another leap (none is due).
+            return match self.ours {
+                Leap::None => None,
+                _ => {
+                    self.ours = Leap::None;
+                    Some(Leap::None)
+                }
+            };
+        }
+        match due {
+            Leap::None if self.ours == Leap::None => None,
+            _ => {
+                self.ours = due;
+                Some(due)
+            }
+        }
+    }
+
+    /// What to set the kernel's leap bits to as the run ends, the last
+    /// reading `after_midnight` or not: a leap this run armed is cleared
+    /// once its midnight has passed (left armed, the kernel would make it
+    /// again at the next midnight, a day late); before midnight it is
+    /// left for the kernel to make.
+    fn on_exit(&mut self, after_midnight: bool) -> Option<Leap> {
+        (after_midnight && self.ours != Leap::None).then(|| {
+            self.ours = Leap::None;
+            Leap::None
+        })
     }
 }
 
@@ -148,11 +233,14 @@ pub struct SysOptions {
     pub duration: Option<Duration>,
     /// The servo.
     pub servo: ServoKind,
+    /// The system clock's oscillator, for the Kalman servo's model.
+    pub oscillator: Oscillator,
     /// The PHC's timescale.
     pub timescale: Timescale,
     /// TAI − UTC.
     pub utc: UtcOffsetOptions,
-    /// Run even though another program steers the system clock.
+    /// Run even though another program steers the system clock (and
+    /// then leave a leap second it armed alone).
     pub alongside: bool,
     /// Read only by this method.
     pub method: Option<Method>,
@@ -271,7 +359,7 @@ pub fn run_sys(
         reader = reader.only(m);
     }
     let clock = SystemClock;
-    let left = clock.take_over().map_err(|e| {
+    let left = clock.take_over(o.alongside).map_err(|e| {
         if e.kind() == io::ErrorKind::PermissionDenied {
             refused("steering the system clock needs CAP_SYS_TIME (run as root)".into())
         } else {
@@ -291,24 +379,27 @@ pub fn run_sys(
             utc_offset: utc.at(unix_now()),
             timescale: o.timescale,
             servo: o.servo,
+            oscillator: o.oscillator,
             interval_s: o.interval.as_secs_f64(),
             ..SysConfig::default()
         },
         clock.frequency_ppb()?,
     );
+    let mut arming = LeapArming::default();
+    let mut after_midnight = false;
     let start = Instant::now();
     let mut next = start;
     let result = (|| -> io::Result<()> {
         while !stop.load(Ordering::Relaxed) && o.duration.is_none_or(|d| start.elapsed() < d) {
             let actions = match reader.read() {
                 Ok(r) => {
-                    // TAI − UTC at the PHC's time (not the system
-                    // clock's, which this steers); the kernel makes the
-                    // leap second itself, armed here.
-                    let (offset, leap, near) =
-                        utc.at_phc(r.phc_ns.div_euclid(1_000_000_000), o.timescale);
-                    clock.set_leap(leap)?;
-                    sync.reading_with(r, offset, near)
+                    // The kernel makes the leap second itself, armed here.
+                    let at = utc.at_reading(&r, o.timescale);
+                    after_midnight = at.after_midnight;
+                    if let Some(set) = arming.next(at.leap, at.after_midnight) {
+                        clock.set_leap(set)?;
+                    }
+                    sync.reading_with(r, at.offset, at.near)
                 }
                 Err(_) => sync.failed(start.elapsed().as_secs_f64()),
             };
@@ -329,8 +420,12 @@ pub fn run_sys(
         }
         Ok(())
     })();
-    // On an error too: the clock is left on the holdover frequency.
+    // On an error too: the clock is left on the holdover frequency, and
+    // a leap this run armed is not left to be made a day late.
     let _ = clock.set_frequency_ppb(sync.leave());
+    if let Some(set) = arming.on_exit(after_midnight) {
+        let _ = clock.set_leap(set);
+    }
     result.map(|()| sync.status())
 }
 
@@ -415,6 +510,9 @@ pub struct GnssOptions {
     pub alongside_ptp4l: bool,
     /// The servo.
     pub servo: ServoKind,
+    /// The PHC's oscillator: the Kalman servo's model, and so the
+    /// holdover bound.
+    pub oscillator: Oscillator,
     /// The PHC's timescale.
     pub timescale: Timescale,
     /// TAI − UTC.
@@ -542,6 +640,7 @@ pub fn run_gnss(
         timescale: o.timescale,
         steer: !o.observe,
         servo: o.servo,
+        oscillator: o.oscillator,
         receiver_accuracy_ns: o.receiver_accuracy_ns,
         holdover_max_ns: o.holdover_max.as_nanos().min(i64::MAX as u128) as i64,
         holdover_limit_ns: o.holdover_limit_ns,
@@ -705,30 +804,155 @@ mod tests {
     #[test]
     fn the_leap_file_is_asked_at_the_phc_s_time_and_arms_the_kernel() {
         let l = 2_000_000_000_i64;
-        let sources = |given| UtcOffsetSources {
+        let sources = |given| table_sources(given, l);
+        let s = sources(None);
+        // The day before, on TAI: armed, not near.
+        let at = |phc_s, ts| {
+            let a = s.at_phc(phc_s, ts);
+            (a.offset.seconds, a.leap, a.after_midnight, a.near)
+        };
+        // The day before, on TAI: armed, not near.
+        assert_eq!(
+            at(l - 3600 + 37, Timescale::Tai),
+            (37, Leap::Insert, false, false)
+        );
+        // The inserted second itself (UTC l - 1 again): 38 already, still
+        // armed, near, not yet after midnight.
+        assert_eq!(at(l + 37, Timescale::Tai), (38, Leap::Insert, false, true));
+        // Midnight to ten seconds after: still given (in case the system
+        // clock has not reached midnight yet), marked after midnight.
+        assert_eq!(at(l + 38, Timescale::Tai), (38, Leap::Insert, true, true));
+        assert_eq!(
+            at(l + 9 + 38, Timescale::Tai),
+            (38, Leap::Insert, true, false)
+        );
+        // Then disarmed.
+        assert_eq!(
+            at(l + 10 + 38, Timescale::Tai),
+            (38, Leap::None, false, false)
+        );
+        // A PHC on UTC.
+        assert_eq!(at(l - 10, Timescale::Utc).1, Leap::Insert);
+        // A figure given by hand: nothing armed.
+        let a = sources(Some(37)).at_phc(l - 10 + 37, Timescale::Tai);
+        assert_eq!(
+            (a.offset.seconds, a.leap, a.after_midnight, a.near),
+            (37, Leap::None, false, false)
+        );
+    }
+
+    fn table_sources(given: Option<i32>, l: i64) -> UtcOffsetSources {
+        UtcOffsetSources {
             given,
             shown: "f".into(),
             table: Some(LeapTable {
                 entries: vec![(0, 37), (l, 38)],
                 expires_unix: i64::MAX,
             }),
+        }
+    }
+
+    #[test]
+    fn a_reading_is_looked_up_at_the_phc_s_time_not_the_system_clock_s() {
+        let l = 2_000_000_000_i64;
+        let s = table_sources(None, l);
+        // The PHC on the last day (TAI), the system clock a day behind
+        // (not yet steered): the PHC's time decides.
+        let r = Reading {
+            sys_ns: (l - 2 * 86_400) * 1_000_000_000,
+            phc_ns: (l - 3600 + 37) * 1_000_000_000 + 999_999_999,
+            window_ns: 0,
+            method: Method::Precise,
         };
-        let s = sources(None);
-        // The day before, on TAI: armed, not near.
-        let (o, leap, near) = s.at_phc(l - 3600 + 37, Timescale::Tai);
-        assert_eq!((o.seconds, leap, near), (37, Leap::Insert, false));
-        // The inserted second itself: 38 already, still armed, near.
-        let (o, leap, near) = s.at_phc(l + 37, Timescale::Tai);
-        assert_eq!((o.seconds, leap, near), (38, Leap::Insert, true));
-        // After: disarmed.
-        let (o, leap, _) = s.at_phc(l + 100 + 38, Timescale::Tai);
-        assert_eq!((o.seconds, leap), (38, Leap::None));
-        // A PHC on UTC.
-        let (_, leap, _) = s.at_phc(l - 10, Timescale::Utc);
-        assert_eq!(leap, Leap::Insert);
-        // A figure given by hand: nothing armed.
-        let (o, leap, near) = sources(Some(37)).at_phc(l - 10 + 37, Timescale::Tai);
-        assert_eq!((o.seconds, leap, near), (37, Leap::None, false));
+        let a = s.at_reading(&r, Timescale::Tai);
+        assert_eq!((a.offset.seconds, a.leap), (37, Leap::Insert));
+        // And the other way: the system clock on the last day, the PHC
+        // past the leap: 38, nothing due.
+        let r = Reading {
+            sys_ns: (l - 3600) * 1_000_000_000,
+            phc_ns: (l + 3600 + 38) * 1_000_000_000,
+            ..r
+        };
+        let a = s.at_reading(&r, Timescale::Tai);
+        assert_eq!((a.offset.seconds, a.leap), (38, Leap::None));
+    }
+
+    #[test]
+    fn readings_within_2_s_of_the_leap_s_edge_are_near() {
+        let l = 2_000_000_000_i64;
+        let s = table_sources(None, l);
+        // The inserted second begins at TAI l + 37.
+        let edge = l + 37;
+        for (tai, near) in [
+            (edge - 3, false),
+            (edge - 2, true),
+            (edge, true),
+            (edge + 2, true),
+            (edge + 3, false),
+        ] {
+            assert_eq!(s.at_phc(tai, Timescale::Tai).near, near, "{}", tai - edge);
+        }
+    }
+
+    #[test]
+    fn only_a_leap_this_run_armed_is_cleared() {
+        // Nothing ever due (a figure given by hand, or the kernel's):
+        // the kernel's bits, which another program may have set, are
+        // never touched, during the run or at its end.
+        let mut a = LeapArming::default();
+        for _ in 0..3 {
+            assert_eq!(a.next(Leap::None, false), None);
+        }
+        assert_eq!(a.on_exit(true), None);
+        // Due: armed at each reading; then cleared once, and left alone.
+        assert_eq!(a.next(Leap::Insert, false), Some(Leap::Insert));
+        assert_eq!(a.next(Leap::Insert, false), Some(Leap::Insert));
+        assert_eq!(a.next(Leap::None, false), Some(Leap::None));
+        assert_eq!(a.next(Leap::None, false), None);
+        assert_eq!(a.next(Leap::Delete, false), Some(Leap::Delete));
+        assert_eq!(a.next(Leap::None, false), Some(Leap::None));
+        // A given figure never arms anything, so never clears either.
+        let at = table_sources(Some(37), 2_000_000_000).at_phc(0, Timescale::Tai);
+        assert_eq!(LeapArming::default().next(at.leap, at.after_midnight), None);
+    }
+
+    #[test]
+    fn no_leap_is_armed_afresh_after_its_midnight() {
+        // Armed before midnight: kept through the seconds after it (the
+        // system clock may not be there yet), then cleared.
+        let mut a = LeapArming::default();
+        assert_eq!(a.next(Leap::Insert, false), Some(Leap::Insert));
+        assert_eq!(a.next(Leap::Insert, true), Some(Leap::Insert));
+        assert_eq!(a.next(Leap::None, false), Some(Leap::None));
+        // Started (or restarted) in those seconds: nothing armed, as the
+        // kernel would make it at the next midnight, a day late; and
+        // nothing cleared (not ours).
+        let mut a = LeapArming::default();
+        assert_eq!(a.next(Leap::Insert, true), None);
+        assert_eq!(a.next(Leap::Delete, true), None);
+        assert_eq!(a.next(Leap::None, false), None);
+        // A different leap after midnight than the one armed (not a real
+        // table, but whatever comes): ours is cleared, the other not armed.
+        let mut a = LeapArming::default();
+        a.next(Leap::Delete, false);
+        assert_eq!(a.next(Leap::Insert, true), Some(Leap::None));
+        assert_eq!(a.next(Leap::Insert, true), None);
+    }
+
+    #[test]
+    fn a_run_ending_after_midnight_clears_its_own_arming() {
+        // Ended in the seconds after the leap's midnight, armed: cleared,
+        // or the kernel would make a second leap a day late.
+        let mut a = LeapArming::default();
+        a.next(Leap::Insert, false);
+        a.next(Leap::Insert, true);
+        assert_eq!(a.on_exit(true), Some(Leap::None));
+        // Ended before midnight: left armed for the kernel to make.
+        let mut a = LeapArming::default();
+        a.next(Leap::Insert, false);
+        assert_eq!(a.on_exit(false), None);
+        // Nothing of ours armed: nothing touched.
+        assert_eq!(LeapArming::default().on_exit(true), None);
     }
 
     #[test]

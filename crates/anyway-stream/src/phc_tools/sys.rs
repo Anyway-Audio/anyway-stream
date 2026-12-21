@@ -17,7 +17,7 @@
 use anyway_ptp_servo::{Sample, Servo, ServoKind, ServoState, StampSource, StepPolicy};
 
 use super::utc_offset::UtcOffset;
-use super::{make_servo, Action, Recent, Timescale};
+use super::{make_servo, Action, Oscillator, Recent, Timescale};
 
 /// How a reading was made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,6 +93,8 @@ pub struct SysConfig {
     pub timescale: Timescale,
     /// The servo.
     pub servo: ServoKind,
+    /// The system clock's oscillator, for the Kalman servo's model.
+    pub oscillator: Oscillator,
     /// Its step thresholds (as phc2sys: a first step beyond 20 µs).
     pub steps: StepPolicy,
     /// Seconds between readings.
@@ -112,6 +114,7 @@ impl Default for SysConfig {
             utc_offset: UtcOffset::built_in(),
             timescale: Timescale::Tai,
             servo: ServoKind::Kalman,
+            oscillator: Oscillator::CRYSTAL,
             steps: StepPolicy {
                 // CLOCK_REALTIME takes at most 500 ppm (the kernel's
                 // MAXFREQ).
@@ -203,6 +206,7 @@ impl SysSync {
             cfg.servo,
             cfg.steps,
             StampSource::Hardware,
+            cfg.oscillator,
             current_freq_ppb,
         );
         servo.set_interval(cfg.interval_s);
@@ -351,6 +355,36 @@ mod tests {
         assert_eq!(best_of(&[], Method::Basic), None);
         // Only a bracket out of order: nothing.
         assert_eq!(best_of(&[(300, 7_000, 250)], Method::Basic), None);
+    }
+
+    #[test]
+    fn the_system_clock_s_servo_models_the_oscillator_given() {
+        // The same readings (a steady clock, the PHC on TAI) into two
+        // syncs that differ only in the oscillator: the servo's bound
+        // 60 s on is the model's.
+        let bound = |oscillator| {
+            let mut sync = SysSync::new(
+                SysConfig {
+                    oscillator,
+                    ..SysConfig::default()
+                },
+                0.0,
+            );
+            for i in 0..60_i64 {
+                let t = 1_000_000_000_000 + i * 1_000_000_000;
+                sync.reading(Reading {
+                    sys_ns: t,
+                    phc_ns: t + 37_000_000_000 + (i % 3) * 10,
+                    window_ns: 0,
+                    method: Method::Precise,
+                });
+            }
+            sync.servo.uncertainty(60.0).unwrap()
+        };
+        let crystal = bound(Oscillator::CRYSTAL);
+        let ocxo = bound(Oscillator::OCXO);
+        assert!(ocxo < crystal / 2.0, "OCXO {ocxo} ns, crystal {crystal} ns");
+        assert_eq!(SysConfig::default().oscillator, Oscillator::CRYSTAL);
     }
 
     #[test]

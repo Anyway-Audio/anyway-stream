@@ -230,30 +230,24 @@ impl SystemClock {
     /// offset still being slewed (`ADJ_OFFSET` 0) and turns off the
     /// kernel's PLL and FLL (`STA_PLL`, `STA_FLL`, `STA_PPSFREQ`,
     /// `STA_PPSTIME`), which an NTP daemon may have left on, so that only
-    /// the frequency set here moves the clock. A leap second another
-    /// program armed (`STA_INS`, `STA_DEL`) is cleared too: the leap
-    /// table arms its own ([`SystemClock::set_leap`]).
+    /// the frequency set here moves the clock. A leap second armed
+    /// (`STA_INS`, `STA_DEL`) is cleared too, as stale (the leap table
+    /// arms its own, [`SystemClock::set_leap`]), unless `keep_leap`: run
+    /// alongside another program, the bit may be that program's.
     ///
     /// The offset is cancelled with `STA_PLL` on, in a call of its own
     /// before the status is changed: the kernel takes a new `ADJ_OFFSET`
     /// only while its PLL is on, so with the PLL already off a slew an
     /// NTP daemon left (systemd-timesyncd uses the kernel's PLL) would go
     /// on moving the clock, at up to 500 ppm, for minutes after the start.
-    /// Returns the offset that was still being slewed, ns.
-    pub fn take_over(&self) -> io::Result<i64> {
+    /// The two calls are [`take_over_calls`]. Returns the offset that was
+    /// still being slewed, ns.
+    pub fn take_over(&self, keep_leap: bool) -> io::Result<i64> {
         let now = Self::read()?;
         let left = pending_offset_ns(&now);
-        // SAFETY: as above.
-        let mut t: libc::timex = unsafe { std::mem::zeroed() };
-        t.modes = libc::ADJ_STATUS | libc::ADJ_OFFSET;
-        t.status = now.status | libc::STA_PLL;
-        t.offset = 0;
-        Self::adjtime(&mut t)?;
-        // SAFETY: as above.
-        let mut t: libc::timex = unsafe { std::mem::zeroed() };
-        t.modes = libc::ADJ_STATUS;
-        t.status = taken_over_status(now.status);
-        Self::adjtime(&mut t)?;
+        for mut t in take_over_calls(now.status, keep_leap) {
+            Self::adjtime(&mut t)?;
+        }
         Ok(left)
     }
 
@@ -285,6 +279,24 @@ impl SystemClock {
     }
 }
 
+/// The two `clock_adjtime` calls that take the clock over from kernel
+/// status `status`, in the order they are made: the offset cancelled
+/// with the PLL on (`ADJ_STATUS | ADJ_OFFSET`, `STA_PLL` set, offset 0),
+/// then the status alone, [`taken_over_status`]. See
+/// [`SystemClock::take_over`].
+pub fn take_over_calls(status: libc::c_int, keep_leap: bool) -> [libc::timex; 2] {
+    // SAFETY: an all-zero timex is valid.
+    let mut cancel: libc::timex = unsafe { std::mem::zeroed() };
+    cancel.modes = libc::ADJ_STATUS | libc::ADJ_OFFSET;
+    cancel.status = status | libc::STA_PLL;
+    cancel.offset = 0;
+    // SAFETY: as above.
+    let mut off: libc::timex = unsafe { std::mem::zeroed() };
+    off.modes = libc::ADJ_STATUS;
+    off.status = taken_over_status(status, keep_leap);
+    [cancel, off]
+}
+
 /// A timex's offset in ns (it is in µs unless `STA_NANO`).
 #[allow(clippy::unnecessary_cast)]
 fn pending_offset_ns(t: &libc::timex) -> i64 {
@@ -297,14 +309,13 @@ fn pending_offset_ns(t: &libc::timex) -> i64 {
 }
 
 /// The kernel status bits once taken over: see [`SystemClock::take_over`].
-pub fn taken_over_status(status: libc::c_int) -> libc::c_int {
-    status
-        & !(libc::STA_PLL
-            | libc::STA_FLL
-            | libc::STA_PPSFREQ
-            | libc::STA_PPSTIME
-            | libc::STA_INS
-            | libc::STA_DEL)
+pub fn taken_over_status(status: libc::c_int, keep_leap: bool) -> libc::c_int {
+    let leap = if keep_leap {
+        0
+    } else {
+        libc::STA_INS | libc::STA_DEL
+    };
+    status & !(libc::STA_PLL | libc::STA_FLL | libc::STA_PPSFREQ | libc::STA_PPSTIME | leap)
 }
 
 /// The kernel status bits with `leap` armed and nothing else changed.
@@ -712,7 +723,48 @@ mod tests {
         );
         assert_eq!(leap_status(other | libc::STA_DEL, Leap::None), other);
         let stale = other | libc::STA_PLL | libc::STA_INS | libc::STA_DEL | libc::STA_FLL;
-        assert_eq!(taken_over_status(stale), other);
+        assert_eq!(taken_over_status(stale, false), other);
+        // Alongside another program: its leap bit is left.
+        assert_eq!(
+            taken_over_status(stale, true),
+            other | libc::STA_INS | libc::STA_DEL
+        );
+    }
+
+    #[test]
+    fn taking_over_cancels_the_offset_with_the_pll_on_then_turns_it_off() {
+        let left = libc::STA_PLL | libc::STA_NANO | libc::STA_INS;
+        let [first, second] = take_over_calls(left, false);
+        // First: the offset, with STA_PLL set (the kernel takes ADJ_OFFSET
+        // only while its PLL is on), the rest of the status as it was.
+        assert_eq!(first.modes, libc::ADJ_STATUS | libc::ADJ_OFFSET);
+        assert_eq!(first.status, left);
+        assert_eq!(first.offset, 0);
+        // A status with the PLL off: it is turned on for the first call.
+        let [first, _] = take_over_calls(libc::STA_NANO, false);
+        assert_ne!(first.status & libc::STA_PLL, 0);
+        // Then the status alone, the PLL off, no offset sent.
+        assert_eq!(second.modes, libc::ADJ_STATUS);
+        assert_eq!(second.modes & libc::ADJ_OFFSET, 0);
+        assert_eq!(second.status, libc::STA_NANO);
+        let [_, kept] = take_over_calls(left, true);
+        assert_eq!(kept.status, libc::STA_NANO | libc::STA_INS);
+    }
+
+    #[test]
+    fn the_pending_offset_is_microseconds_unless_nano() {
+        // SAFETY: an all-zero timex is valid.
+        let mut t: libc::timex = unsafe { std::mem::zeroed() };
+        t.offset = -33;
+        assert_eq!(pending_offset_ns(&t), -33_000);
+        t.status = libc::STA_NANO;
+        assert_eq!(pending_offset_ns(&t), -33);
+        t.status = 0;
+        // Saturates rather than wraps (at i64::MAX where a long is 64 bits).
+        t.offset = libc::c_long::MAX;
+        #[allow(clippy::useless_conversion)]
+        let max = i64::from(libc::c_long::MAX);
+        assert_eq!(pending_offset_ns(&t), max.saturating_mul(1000));
     }
 
     #[test]

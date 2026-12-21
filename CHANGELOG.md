@@ -56,6 +56,59 @@ namespace in CI; a recorded `ptp4l -P` exchange is read and answered
 in the unit tests. Not tried on hardware: a P2P device on a wire,
 hardware timestamps on a P2P port, or a transparent clock between.
 
+### Added: `anyway phc --oscillator` (Linux)
+
+`anyway phc sys` and `anyway phc gnss` take `--oscillator crystal`
+(the default, as before), `tcxo`, `ocxo`, or two numbers `WFM,RWFM`
+(white and random-walk FM, Allan deviations at 1 s). It sets the Kalman
+servo's model and so how fast the holdover bound grows: in the tests'
+simulated holdover the bound at 300 s is 47 920 ns with the crystal
+model, 4875 ns with the TCXO figures and 356 ns with `ocxo` (with the
+TCXO figures the bound alone would allow class 7 for minutes at the
+default 1000 ns limit, where the crystal model allows about 20 s; see the
+cap below). The TCXO and OCXO figures are typical ones from
+published datasheet figures, not measured; the sources are in
+`phc_tools::Oscillator` and [docs/phc-tools.md](docs/phc-tools.md),
+which also says when the PI servo beats the Kalman servo (a clock
+wandering more than about three times its model, such as a hot Pi).
+
+The bound assumes no frequency step when holdover starts; in the tests'
+simulation a 10 ppb step left the true error at 1072 ns, and 20 ppb at
+2092 ns, when class 7 ended at the 1000 ns limit; with the OCXO figures
+class 7 lasted 912 s and a 10 ppb step took the error to 9138 ns. So
+until holdover is measured, both presets, `--oscillator tcxo` and
+`--oscillator ocxo`, state class 7 for at most 20 s (about the crystal
+model's own time in class 7), whatever `--holdover-max-s` says: a preset
+steers better than the crystal model but never claims class 7 for
+longer. The cap lifts once you have measured holdover and give the
+figures as numbers (`3e-10,3e-10`, `1e-10,1e-11`, or your own). The
+docs say how to measure holdover itself before trusting class 7.
+
+**Breaking** (anyway-stream, not frozen): `phc_tools::make_servo` takes
+an `Oscillator`; `SysConfig`, `GnssConfig`, `SysOptions` and
+`GnssOptions` have an `oscillator` field (`Oscillator::CRYSTAL` in the
+defaults); `SystemClock::take_over` takes `keep_leap` and
+`linux::taken_over_status` likewise; `UtcOffsetSources::at_phc`
+returns an `AtPhc`.
+
+### Fixed: `anyway phc sys` leap seconds at the edges and alongside another program (Linux)
+
+- The leap second is armed in the kernel from 10 s into the last UTC
+  day and disarmed 10 s after midnight (was: exactly the last day, by
+  the card's clock). A system clock still seconds off the card's at the
+  start could otherwise have had the leap made a day early, or lost it.
+  In the 10 s after midnight only a leap armed before it is kept, none
+  is armed afresh (that one the kernel would make a day late), and a run
+  that stops after midnight clears the arming it made.
+- With `--alongside` and the figure from `--utc-offset` or the kernel,
+  each reading cleared the kernel's leap bits, undoing a leap chronyd
+  (or another program) had armed. It now clears only a leap it armed
+  itself, and with `--alongside` leaves an armed leap alone at the start
+  too.
+- Documented: a figure given with `--utc-offset` stays, so after a leap
+  second `sys` leaves the system clock 1 s off UTC until run again with
+  the new figure.
+
 ## Anyway Stream 0.1.0-beta.7 and the crates released with it (2026-12-21)
 
 PTP on the card: hardware timestamps on Linux, on by default where the

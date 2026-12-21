@@ -7,6 +7,7 @@
 //! and a read-only measure of the system clock against a card's clock
 //! (`offset`). Linux only; the library's `phc_tools` does the work.
 
+use anyway_stream::phc_tools::Oscillator;
 use clap::{Args, Subcommand, ValueEnum};
 
 /// The `anyway phc` commands.
@@ -56,7 +57,9 @@ pub struct TimescaleArgs {
     phc_utc: bool,
     /// TAI − UTC in seconds. Default: from the leap-second file, else the
     /// kernel's figure, else 37 (in force since 2017-01-01); the status
-    /// says which
+    /// says which. A figure given here stays: `anyway phc sys` arms no
+    /// leap second with it and leaves the system clock 1 s off after one,
+    /// until run again with the new figure
     #[arg(long, allow_hyphen_values = true)]
     utc_offset: Option<i32>,
     /// A leap-second file in the leap-seconds.list format [default:
@@ -83,6 +86,15 @@ pub struct SysArgs {
     /// The servo
     #[arg(long, value_enum, default_value_t = ServoArg::Kalman)]
     servo: ServoArg,
+    /// The system clock's oscillator, for the Kalman servo's model:
+    /// crystal (measured on a Raspberry Pi 5), tcxo, ocxo (typical
+    /// datasheet-class figures, not measured; for gnss their class 7 is
+    /// capped at 20 s until measured), or WFM,RWFM (white and
+    /// random-walk FM, Allan deviations at 1 s, such as 3e-10,3e-10). On a
+    /// clock wandering several times more than its model (a hot Pi), use
+    /// --servo pi
+    #[arg(long, value_parser = parse_oscillator, default_value = "crystal")]
+    oscillator: Oscillator,
     /// Read only by this method (default: the best the card offers)
     #[arg(long, value_enum)]
     method: Option<MethodArg>,
@@ -178,6 +190,17 @@ pub struct GnssArgs {
     /// The servo
     #[arg(long, value_enum, default_value_t = ServoArg::Kalman)]
     servo: ServoArg,
+    /// The card clock's oscillator: the Kalman servo's model and so how
+    /// fast its holdover bound grows. crystal (measured on a Raspberry Pi
+    /// 5), tcxo (as on the TimeHAT), ocxo (both typical datasheet-class
+    /// figures, not measured: they steer better, but state class 7 for at
+    /// most 20 s until holdover is measured), or WFM,RWFM (white and
+    /// random-walk FM, Allan deviations at 1 s, such as 3e-10,3e-10; no
+    /// cap: give the measured figures to lift it). The bound
+    /// assumes no frequency step when holdover starts: measure holdover
+    /// itself before trusting class 7
+    #[arg(long, value_parser = parse_oscillator, default_value = "crystal")]
+    oscillator: Oscillator,
     /// The receiver's stated accuracy of its pulse, ns (its datasheet's
     /// figure). Without it clockAccuracy is stated as unknown
     #[arg(long)]
@@ -193,6 +216,10 @@ pub struct GnssArgs {
     seconds: Option<f64>,
     #[command(flatten)]
     timescale: TimescaleArgs,
+}
+
+fn parse_oscillator(text: &str) -> Result<Oscillator, String> {
+    Oscillator::parse(text)
 }
 
 fn parse_width(text: &str) -> Result<(i64, i64), String> {
@@ -296,6 +323,7 @@ mod linux {
                         .map_err(|_| "--interval: not a duration")?,
                     duration: seconds(a.seconds)?,
                     servo: servo(a.servo),
+                    oscillator: a.oscillator,
                     timescale,
                     utc,
                     alongside: a.alongside,
@@ -374,6 +402,7 @@ mod linux {
                     alongside: a.alongside,
                     alongside_ptp4l: a.alongside_ptp4l,
                     servo: servo(a.servo),
+                    oscillator: a.oscillator,
                     timescale,
                     utc,
                     receiver_accuracy_ns: a.receiver_accuracy_ns,
@@ -468,6 +497,36 @@ mod linux {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_oscillator_is_crystal_unless_given() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(subcommand)]
+            phc: PhcCommand,
+        }
+        let osc = |args: &[&str]| match Cli::try_parse_from(args).map(|c| c.phc) {
+            Ok(PhcCommand::Sys(a)) => Ok(a.oscillator),
+            Ok(PhcCommand::Gnss(a)) => Ok(a.oscillator),
+            Ok(PhcCommand::Offset(_)) => unreachable!(),
+            Err(e) => Err(e.to_string()),
+        };
+        assert_eq!(osc(&["x", "sys", "--phc", "0"]), Ok(Oscillator::CRYSTAL));
+        assert_eq!(
+            osc(&["x", "gnss", "--phc", "0", "--oscillator", "tcxo"]),
+            Ok(Oscillator::TCXO)
+        );
+        assert_eq!(
+            osc(&["x", "sys", "--phc", "0", "--oscillator", "2e-10,1e-11"]),
+            Ok(Oscillator {
+                wfm_adev_1s: 2e-10,
+                rwfm_adev_1s: 1e-11,
+                unmeasured_holdover_max_s: None,
+            })
+        );
+        assert!(osc(&["x", "gnss", "--phc", "0", "--oscillator", "cesium"]).is_err());
+    }
 
     #[test]
     fn widths_are_milliseconds() {
