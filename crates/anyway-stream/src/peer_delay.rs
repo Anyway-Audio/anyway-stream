@@ -8,7 +8,7 @@
 //! is following, serving or listening (2019 11.4.1).
 //!
 //! What it does, by clause (IEEE 1588-2019 unless said):
-//! - Requests ([`PeerDelay::poll`]) go every 2^logMinPdelayReqInterval
+//! - Requests (`PeerDelay::poll`) go every 2^logMinPdelayReqInterval
 //!   seconds exactly (9.5.13.2: the mean interval is not under 0.9 of
 //!   it), with correctionField 0 and originTimestamp 0 (11.4.2 a), on
 //!   the clock's domain, to the peer delay group (224.0.0.107, Annex C;
@@ -22,12 +22,12 @@
 //!   domain's): the time it gives, or its own when it gives none, the
 //!   same map for both. No fractional nanosecond is carried (whole
 //!   nanoseconds only), so none is moved into the correction fields.
-//! - From an answer ([`PeerDelay::handle_resp`] and
-//!   [`PeerDelay::handle_follow_up`], in either order, as they come on
-//!   two sockets): <meanLinkDelay> by 11.4.2 d 3) for a one-step answer
+//! - From an answer (`PeerDelay::handle_resp` and
+//!   `PeerDelay::handle_follow_up`, in either order, as they come on
+//!   two sockets): `meanLinkDelay` by 11.4.2 d 3) for a one-step answer
 //!   and d 4) for a two-step one, the responder's turnaround (its t3 − t2
 //!   with both correction fields) brought onto this clock's rate by the
-//!   <neighborRateRatio> as 16.10.2 defines it (the responder's
+//!   `neighborRateRatio` as 16.10.2 defines it (the responder's
 //!   timestamping clock's frequency over this one's, measured by NOTE 7's
 //!   equation 7 over successive answers). Equation 7 needs t3, which only
 //!   an option B two-step answer gives; for any other answer, and until
@@ -36,7 +36,7 @@
 //!   doing so changes the result by the turnaround times the rates'
 //!   difference (1 ms at 100 ppm is 100 ns, halved), and is what an
 //!   ordinary clock syntonized to nothing should do. No asymmetry is
-//!   configured (<delayAsymmetry> 0, 11.4.2 a 3 and d 2).
+//!   configured (`delayAsymmetry` 0, 11.4.2 a 3 and d 2).
 //! - A request answered by more than one port (11.4.3 c): option 2, an
 //!   implementation-specific measure: that round is not used, and counted
 //!   ([`PeerDelayStatus::multiple_responders`]); the port does not enter
@@ -146,7 +146,7 @@ pub struct PeerDelayStatus {
     pub mean_link_delay_ns: Option<i64>,
     /// The last link delay measured, before the filter.
     pub last_link_delay_ns: Option<i64>,
-    /// <neighborRateRatio>, when measured: the peer's clock rate over this
+    /// `neighborRateRatio`, when measured: the peer's clock rate over this
     /// one's. `None` while it is taken as 1.
     pub neighbor_rate_ratio: Option<f64>,
     /// The port that answered last.
