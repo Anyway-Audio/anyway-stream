@@ -79,9 +79,12 @@ uploads.
 
 The table is the first publish, beta 3 (2026-12-18), which is on
 crates.io. Since then the numbers are: `anyway-stream`, `anyway-stream-audio`,
-`anyway-stream-proto`, `anyway-card-bridge` and `anyway-cli` at 0.1.0-beta.6
-(beta 4: proto's `Debug` output changed; beta 5 and 6: proto additions);
-`anyway-dns` at 0.1.0-beta.3 (beta 6: iOS interface flags),
+`anyway-stream-proto`, `anyway-card-bridge` and `anyway-cli` at 0.1.0-beta.7
+(beta 4: proto's `Debug` output changed; beta 5, 6 and 7: proto additions);
+`anyway-ptp-servo` at 0.1.0-beta.7 (0.1.0-beta.6 published by hand before
+it, with its trusted publisher set; on the workspace's line);
+`anyway-dns` at 0.1.0-beta.4 (beta 6: iOS interface flags; beta 7: its
+dependencies and MSRV only),
 `anyway-card-layout` 0.1.0-alpha.5 and `anyway-card` 0.1.0-alpha.6.
 
 The two Mac crates also differ from the old ones (rename, layout version 2,

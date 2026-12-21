@@ -304,6 +304,30 @@ need a look. Each is described in the CHANGELOG.
   `ts-refclk` line and picks the one a receiver can best act on.
 - **`PtpProfile` as an integer.** `St2059_2 as u8` is 2 (was 1).
 
+### D5. beta.6 to beta.7
+
+- **Hardware PTP timestamps are on by default on Linux.** Where the card
+  has a PTP hardware clock, can be set up to stamp and `/dev/ptpN` is
+  readable, PTP event messages are stamped by the card
+  (`PtpConfig::hardware_timestamps`, `--ptp-hardware-timestamps
+  auto|off|required`); otherwise software stamps, as before. `off` keeps
+  the old behaviour.
+- **A slave-only clock reports clockClass 255** in its data sets and in
+  `ClockStatus::quality` (was its configured class, 248). Nothing on the
+  wire changes.
+- **PTP management** answers go to the request's UDP port (were port
+  320); SET and COMMAND of NULL_MANAGEMENT get a RESPONSE and an
+  ACKNOWLEDGE (were NOT_SUPPORTED); a request from port 0 is ignored.
+- **SAP sessions** are held for ten of their sender's intervals, at least
+  300 s and at most an hour (were 300 s whatever the interval).
+- **A variance of 0 or less** encodes as 0xFFFF (was 0x0000), and one too
+  large as 0xFFFF (was 0xFFFE).
+- **Android** reads `CLOCK_MONOTONIC_RAW` and takes the Linux clock path
+  (was `std::time::Instant`).
+- **`PtpService` and `SendSession`** are no longer `UnwindSafe` or
+  `RefUnwindSafe`: wrap them in `AssertUnwindSafe` for `catch_unwind`.
+- **Rust 1.95** is needed (was 1.88; `anyway-dns` 1.85).
+
 ## What this page does not cover
 
 - A break added after commit `b417247`: add it here when it merges.

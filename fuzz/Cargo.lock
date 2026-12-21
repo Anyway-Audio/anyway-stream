@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "anyway-dns"
-version = "0.1.0-beta.3"
+version = "0.1.0-beta.4"
 dependencies = [
  "if-addrs",
  "libc",
@@ -13,10 +13,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "anyway-ptp-servo"
+version = "0.1.0-beta.7"
+
+[[package]]
 name = "anyway-stream"
-version = "0.1.0-beta.6"
+version = "0.1.0-beta.7"
 dependencies = [
  "anyway-dns",
+ "anyway-ptp-servo",
  "anyway-stream-proto",
  "if-addrs",
  "libc",
@@ -36,7 +41,7 @@ dependencies = [
 
 [[package]]
 name = "anyway-stream-proto"
-version = "0.1.0-beta.6"
+version = "0.1.0-beta.7"
 dependencies = [
  "anyway-dns",
 ]
