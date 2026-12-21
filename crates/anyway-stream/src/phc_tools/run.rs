@@ -258,6 +258,7 @@ pub fn run_sys(
     o: &SysOptions,
     stop: &AtomicBool,
     mut status: impl FnMut(&SysStatus),
+    mut note: impl FnMut(&str),
 ) -> io::Result<SysStatus> {
     check_steerers(
         linux::SYSTEM_CLOCK_STEERERS,
@@ -270,13 +271,20 @@ pub fn run_sys(
         reader = reader.only(m);
     }
     let clock = SystemClock;
-    clock.take_over().map_err(|e| {
+    let left = clock.take_over().map_err(|e| {
         if e.kind() == io::ErrorKind::PermissionDenied {
             refused("steering the system clock needs CAP_SYS_TIME (run as root)".into())
         } else {
             e
         }
     })?;
+    if left != 0 {
+        let after = clock.pending_offset_ns().unwrap_or(left);
+        note(&format!(
+            "the kernel was still slewing an offset of {left} ns another program left; \
+             cancelled (now {after} ns)"
+        ));
+    }
     let utc = o.utc.load();
     let mut sync = SysSync::new(
         SysConfig {

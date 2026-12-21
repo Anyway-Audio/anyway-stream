@@ -35,10 +35,16 @@ sudo anyway phc sys --phc eth0            # or /dev/ptp0, or 0
   else of `PTP_SYS_OFFSET`'s. `--method` forces one.
 * Steers the system clock through `clock_adjtime`: the frequency each
   update (at most 500 ppm, the kernel's limit), and a step when the first
-  offset is beyond 20 µs (as phc2sys). At the start it turns off the
-  kernel's own PLL and cancels an offset still being slewed, so that only
-  its frequency moves the clock. When it stops it leaves the holdover
-  frequency set.
+  offset is beyond 20 µs (as phc2sys). At the start it cancels an offset
+  the kernel is still slewing for another program (with the kernel's PLL
+  still on, as the kernel takes `ADJ_OFFSET` only then; a note gives the
+  offset it found) and then turns the PLL off, so that only its frequency
+  moves the clock. When it stops it leaves the holdover frequency set.
+* The Kalman servo models the clocks as uncompensated crystals
+  (random-walk FM 3 × 10⁻⁹ at 1 s, white FM 1 × 10⁻⁹), not with the
+  servo crate's defaults, which assume a frequency sixty times steadier
+  and let the offset wander by hundreds of ns on a Raspberry Pi 5 (see
+  `phc_tools::CRYSTAL_RWFM_ADEV_1S` for the measurement).
 * Refuses while chronyd, ntpd, ntpsec, openntpd, systemd-timesyncd,
   timemaster, phc2sys or another `anyway phc sys` runs: two programs
   steering one clock fight. `--alongside` runs anyway.
@@ -143,9 +149,11 @@ sudo anyway phc gnss --phc eth0 --pin 0 --channel 0 --nmea-serial /dev/ttyAMA0 -
   * holdover: class 7 while the servo's own bound on the error (3σ, the
     Kalman servo's) is within `--holdover-limit-ns` (1000) and for at
     most `--holdover-max-s` (4 h); accuracy from that bound; variance
-    unknown. The PI servo has no bound, and observing has no servo: with
-    them there is no holdover, the clock goes straight to free running
-    (with PI still on its holdover frequency);
+    unknown. With the crystal model the bound passes 1000 ns about 20 s
+    into holdover, so class 7 is short unless `--holdover-limit-ns` is
+    raised for a steadier oscillator. The PI servo has no bound, and
+    observing has no servo: with them there is no holdover, the clock goes
+    straight to free running (with PI still on its holdover frequency);
   * otherwise free running: 248, 0xFE, 0xFFFF.
 * `--observe`: sets no pin, enables nothing, steers nothing. It reads the
   pulse events another program (ts2phc) enabled: Linux 6.7 and later give

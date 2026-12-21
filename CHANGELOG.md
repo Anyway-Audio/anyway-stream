@@ -51,7 +51,8 @@ management answers to the request's port, NULL SET and COMMAND,
 slave-only clockClass 255), #142 (dependencies, MSRV 1.95), #143
 (`anyway ptp query`), #144 (`anyway phc`), #145 (`Input::probe`), #146
 (network guide, docs only), #147 (TS-DF, the 125 µs sender timing in CI),
-#148 (a short CI suite on pull requests, CI only).
+#148 (a short CI suite on pull requests, CI only), #150 (`anyway phc`
+as close as phc2sys on a crystal clock, measured on a Raspberry Pi 5).
 
 Hardware: what each change was measured on is in its entry below. The
 release's own hardware checks (docs/RELEASING.md, "Hardware checks") are
@@ -70,6 +71,30 @@ one:
   now holds the card's clock and controls for hardware timestamps (#128)
   as trait objects. Code that moves either into `std::panic::catch_unwind`
   wraps it in `AssertUnwindSafe`. `Send` and `Sync` are unchanged.
+
+### Fixed: `anyway phc` follows a crystal clock as closely as phc2sys (Linux)
+
+On a Raspberry Pi 5 `anyway phc sys` kept the system clock to a median
+of 59 to 179 ns from the card's clock where phc2sys kept 18 ns. Two
+causes, both fixed:
+
+- The Kalman servo assumed a frequency about sixty times steadier than
+  a crystal's (the servo crate's defaults), so the offset wandered for
+  minutes. `anyway phc` now models a crystal (random-walk FM 3 × 10⁻⁹ at
+  1 s, from the Pi's own figure of about 1.75 × 10⁻⁹). Simulated with the
+  Pi's noise: 11 ns median against PI's 13. The holdover bound grows
+  faster with it, so `gnss` states class 7 for about 20 s, not minutes,
+  at the default 1000 ns limit.
+- Taking over the system clock did not cancel a slew another program
+  (systemd-timesyncd) had left the kernel: the kernel takes `ADJ_OFFSET`
+  only while its PLL is on, and the PLL was turned off in the same call.
+  The slew went on moving the clock for minutes after the start. It is
+  now cancelled first, and a note says how large it was.
+
+Measured on the Raspberry Pi 5 afterwards (10 min runs, A-B-A, after
+the first minute, median/p99 against the card's clock): `anyway phc
+sys` 17/66 and 17/61 ns, phc2sys 17/60 ns. The first run found and
+cancelled a 33 µs slew left by systemd-timesyncd.
 
 ### Added: `anyway phc`, the card-clock tools in the roles of phc2sys and ts2phc (Linux)
 
