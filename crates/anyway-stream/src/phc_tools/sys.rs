@@ -176,6 +176,8 @@ pub struct SysStatus {
     pub steps: u64,
     /// See [`SysStatus::readings`].
     pub failures: u64,
+    /// Readings passed over at a leap second.
+    pub passed_over: u64,
 }
 
 /// The discipline. See the module's documentation.
@@ -189,6 +191,7 @@ pub struct SysSync {
     readings: u64,
     steps: u64,
     failures: u64,
+    passed_over: u64,
     failing_since_s: Option<f64>,
 }
 
@@ -213,6 +216,7 @@ impl SysSync {
             readings: 0,
             steps: 0,
             failures: 0,
+            passed_over: 0,
             failing_since_s: None,
         }
     }
@@ -292,22 +296,30 @@ impl SysSync {
             readings: self.readings,
             steps: self.steps,
             failures: self.failures,
+            passed_over: self.passed_over,
         }
     }
 
-    /// TAI − UTC is now `new` (a leap second, or a better source): with
-    /// the PHC on TAI the system clock steps by the change, at once, as
-    /// UTC does (the servo, which may never step after the first, would
-    /// take long to slew a second).
-    pub fn set_utc_offset(&mut self, new: UtcOffset) -> Vec<Action> {
-        let change = i64::from(new.seconds) - i64::from(self.cfg.utc_offset.seconds);
-        self.cfg.utc_offset = new;
-        if change == 0 || self.cfg.timescale == Timescale::Utc {
+    /// Takes a reading with TAI − UTC as it was at the reading's PHC time
+    /// (`utc_offset`; see [`super::utc_offset::LeapTable::at_tai`]). The
+    /// system clock is never stepped for a leap second here: the kernel
+    /// inserts or deletes it, armed beforehand. A reading where the figure
+    /// changed, or `near_leap` (within a second or two of a leap second's
+    /// edge, where the two clocks' readings may straddle it), is passed
+    /// over, so that the servo never sees the second.
+    pub fn reading_with(
+        &mut self,
+        r: Reading,
+        utc_offset: UtcOffset,
+        near_leap: bool,
+    ) -> Vec<Action> {
+        let changed = utc_offset.seconds != self.cfg.utc_offset.seconds;
+        self.cfg.utc_offset = utc_offset;
+        if (changed || near_leap) && self.cfg.timescale == Timescale::Tai {
+            self.passed_over += 1;
             return Vec::new();
         }
-        self.steps += 1;
-        self.recent.clear();
-        vec![Action::Step(-change * 1_000_000_000)]
+        self.reading(r)
     }
 
     /// The frequency to leave set when it stops: the holdover frequency.
@@ -412,33 +424,61 @@ mod tests {
     }
 
     #[test]
-    fn a_leap_second_steps_the_system_clock_at_once() {
-        let mut sync = SysSync::new(SysConfig::default(), 0.0);
-        let r = Reading {
-            sys_ns: 1_000_000_000_000,
-            phc_ns: 1_000_000_000_000 + 37_000_000_000,
-            window_ns: 0,
-            method: Method::Precise,
+    fn the_kernel_s_leap_second_is_not_seen_by_the_servo() {
+        use crate::phc_tools::utc_offset::LeapTable;
+        // A leap second inserted at L: TAI − UTC 37 → 38.
+        const NS: i64 = 1_000_000_000;
+        let l = 2_000_000_000_i64;
+        let table = LeapTable {
+            entries: vec![(0, 37), (l, 38)],
+            expires_unix: i64::MAX,
         };
-        assert_eq!(sync.offset_of(&r), 0);
-        // One inserted: UTC is a second further behind TAI.
-        let after = sync.cfg.utc_offset.after_leap(1);
-        assert_eq!(
-            sync.set_utc_offset(after.clone()),
-            vec![Action::Step(-1_000_000_000)]
-        );
-        assert_eq!(sync.status().utc_offset, after);
-        assert_eq!(sync.status().steps, 1);
-        assert!(sync.set_utc_offset(after).is_empty(), "no change");
-        // A PHC on UTC already shows it.
-        let mut utc = SysSync::new(
-            SysConfig {
-                timescale: Timescale::Utc,
-                ..SysConfig::default()
-            },
-            0.0,
-        );
-        assert!(utc.set_utc_offset(UtcOffset::given(38)).is_empty());
+        for kind in [ServoKind::Pi, ServoKind::Kalman] {
+            let mut sync = SysSync::new(
+                SysConfig {
+                    servo: kind,
+                    interval_s: 0.25,
+                    utc_offset: UtcOffset::given(37),
+                    ..SysConfig::default()
+                },
+                0.0,
+            );
+            // Readings every 250 ms from 60 s before to 60 s after; the
+            // system clock on time, the kernel setting it back a
+            // second at L.
+            let mut phc = (l - 60 + 37) * NS;
+            let mut steps = 0;
+            let mut worst_freq = 0.0_f64;
+            while phc < (l + 60 + 38) * NS {
+                phc += NS / 4;
+                let tai = phc.div_euclid(NS);
+                let utc_true = phc - i64::from(table.at_tai(tai).unwrap()) * NS;
+                let r = Reading {
+                    sys_ns: utc_true,
+                    phc_ns: phc,
+                    window_ns: 50,
+                    method: Method::Precise,
+                };
+                let o = UtcOffset::from_table_at_tai("f", &table, tai).unwrap();
+                for a in sync.reading_with(r, o, table.near_leap(tai, 2)) {
+                    match a {
+                        Action::Step(by) => {
+                            steps += 1;
+                            assert!(by.abs() < NS / 2, "{kind:?}: a step of {by}");
+                        }
+                        Action::SetFrequency(f) => worst_freq = worst_freq.max(f.abs()),
+                    }
+                }
+                if let Some(off) = sync.status().offset_ns {
+                    assert!(off.abs() < 1e6, "{kind:?}: the servo saw {off} ns");
+                }
+            }
+            let st = sync.status();
+            assert_eq!(st.utc_offset.seconds, 38);
+            assert!(st.passed_over >= 16, "{kind:?}: {}", st.passed_over);
+            assert!(steps <= 1, "{kind:?}: only the first step, if any");
+            assert!(worst_freq < 100.0, "{kind:?}: {worst_freq} ppb");
+        }
     }
 
     #[test]

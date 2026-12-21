@@ -46,11 +46,20 @@ sudo anyway phc sys --phc eth0            # or /dev/ptp0, or 0
   The figure comes from `--utc-offset`, else the leap-second file
   (`/usr/share/zoneinfo/leap-seconds.list`, while it has not expired), else
   the kernel's (`adjtimex`'s `tai`, when set), else 37 (in force since
-  2017-01-01). Each status line names its source. The figure is asked
-  again at each update, so a leap second in the file (or the kernel's
-  figure changing) steps the system clock by the second at once, as UTC
-  does; the servo is not left to slew it. `--phc-utc` for a PHC that
-  keeps UTC.
+  2017-01-01). Each status line names its source. `--phc-utc` for a PHC
+  that keeps UTC.
+* Leap seconds: it never steps the system clock for one itself. With the
+  figure from the leap-second file, it arms the kernel for the leap due
+  at the end of the UTC day (`STA_INS` or `STA_DEL`, set only on that
+  last day, at the card's UTC time) and the kernel inserts or deletes
+  the second at midnight. The figure is looked up at each reading's PHC
+  time (not at the system clock's, which it steers), and readings within
+  2 s of the leap's edge, or where the figure changed, are passed over
+  (`passed_over` on the status line), so the servo never sees the
+  second. At the start it clears a leap another program armed; the table
+  arms its own again at once if one is due. With the figure from
+  `--utc-offset` or the kernel, it arms nothing: leap seconds are then
+  not followed.
 * Prints a line a second (`state`, `offset_ns`, `freq_ppb`, `method`,
   `window_ns`, `utc_offset`, `utc_offset_source`, steps, failures). States:
   `starting`, `locking`, `locked`, `holdover` (readings failing for 3 s).
@@ -103,7 +112,9 @@ sudo anyway phc gnss --phc eth0 --pin 0 --channel 0 --nmea-serial /dev/ttyAMA0 -
   dropped, until three in a row agree, when the filter follows them.
 * Labels: the RMC or ZDA sentence that comes within 900 ms after a pulse
   names its second (from a serial port, `--nmea-serial`, or from gpsd,
-  `--gpsd [HOST:PORT]`). Checksums are required. An RMC with status `V`
+  `--gpsd [HOST:PORT]`). Checksums are required. ZDA has no fix field: a
+  receiver that sends only ZDA is followed on its pulses and labels alone
+  (an RMC is what says a fix was lost). An RMC with status `V`
   (no fix) stops the pulses being used until an RMC says `A` again, with
   or without sentences in between. Once locked, a label that disagrees
   with the clock's own count of seconds is passed over until three in a
@@ -145,7 +156,9 @@ sudo anyway phc gnss --phc eth0 --pin 0 --channel 0 --nmea-serial /dev/ttyAMA0 -
 * Refuses while ts2phc, ptp4l, phc2sys, timemaster or another `anyway phc
   gnss` (not observing) runs, unless `--observe` or `--alongside`: each
   can steer a PHC. They may be steering another card's: `--alongside` is
-  for then.
+  for then. `--alongside-ptp4l` lets only ptp4l run beside it (ptp4l as
+  a grandmaster on this card reads its clock and does not steer it, the
+  appliance's normal set-up); the others still refuse.
 * A read of the events never waits (the descriptor is non-blocking), so
   another reader taking them between `poll` and `read` on an older kernel
   cannot stall it. On an error it still leaves the holdover frequency set
@@ -217,6 +230,8 @@ Ours needs read access to `/dev/ptpN` only (no root, no capabilities).
 
 Only after the comparison matches, and in a window the owner agrees to:
 stop ts2phc, run `anyway phc gnss --phc PHC --pin P --channel C
---nmea-serial PORT` (or `--gpsd`), and compare its offsets and quality
+--nmea-serial PORT --alongside-ptp4l` (or `--gpsd`; `--alongside-ptp4l`
+because the appliance's ptp4l stays up as the grandmaster on that card),
+and compare its offsets and quality
 over the same hours of day in an A-B-A with ts2phc. That is not part of
 Tuesday.

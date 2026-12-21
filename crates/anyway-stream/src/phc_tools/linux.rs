@@ -14,6 +14,7 @@ use std::os::fd::RawFd;
 use std::time::Duration;
 
 use super::sys::{best_of, Method, Reading};
+use super::utc_offset::Leap;
 
 /// `ptp_extts_request.flags` (linux/ptp_clock.h).
 pub const PTP_ENABLE_FEATURE: u32 = 1 << 0;
@@ -229,15 +230,32 @@ impl SystemClock {
     /// offset still being slewed (`ADJ_OFFSET` 0) and turns off the
     /// kernel's PLL and FLL (`STA_PLL`, `STA_FLL`, `STA_PPSFREQ`,
     /// `STA_PPSTIME`), which an NTP daemon may have left on, so that only
-    /// the frequency set here moves the clock.
+    /// the frequency set here moves the clock. A leap second another
+    /// program armed (`STA_INS`, `STA_DEL`) is cleared too: the leap
+    /// table arms its own ([`SystemClock::set_leap`]).
     pub fn take_over(&self) -> io::Result<()> {
         let now = Self::read()?;
         // SAFETY: as above.
         let mut t: libc::timex = unsafe { std::mem::zeroed() };
         t.modes = libc::ADJ_STATUS | libc::ADJ_OFFSET;
-        t.status =
-            now.status & !(libc::STA_PLL | libc::STA_FLL | libc::STA_PPSFREQ | libc::STA_PPSTIME);
+        t.status = taken_over_status(now.status);
         t.offset = 0;
+        Self::adjtime(&mut t).map(drop)
+    }
+
+    /// Arms the kernel for the leap second due at the next UTC midnight
+    /// (or disarms it): the kernel then inserts or deletes the second in
+    /// the system clock itself, at the moment.
+    pub fn set_leap(&self, leap: Leap) -> io::Result<()> {
+        let now = Self::read()?;
+        let status = leap_status(now.status, leap);
+        if status == now.status {
+            return Ok(());
+        }
+        // SAFETY: as above.
+        let mut t: libc::timex = unsafe { std::mem::zeroed() };
+        t.modes = libc::ADJ_STATUS;
+        t.status = status;
         Self::adjtime(&mut t).map(drop)
     }
 
@@ -245,6 +263,27 @@ impl SystemClock {
     pub fn kernel_tai(&self) -> io::Result<i32> {
         #[allow(clippy::unnecessary_cast)]
         Ok(Self::read()?.tai as i32)
+    }
+}
+
+/// The kernel status bits once taken over: see [`SystemClock::take_over`].
+pub fn taken_over_status(status: libc::c_int) -> libc::c_int {
+    status
+        & !(libc::STA_PLL
+            | libc::STA_FLL
+            | libc::STA_PPSFREQ
+            | libc::STA_PPSTIME
+            | libc::STA_INS
+            | libc::STA_DEL)
+}
+
+/// The kernel status bits with `leap` armed and nothing else changed.
+pub fn leap_status(status: libc::c_int, leap: Leap) -> libc::c_int {
+    let rest = status & !(libc::STA_INS | libc::STA_DEL);
+    match leap {
+        Leap::None => rest,
+        Leap::Insert => rest | libc::STA_INS,
+        Leap::Delete => rest | libc::STA_DEL,
     }
 }
 
@@ -632,6 +671,19 @@ pub fn open_serial(path: &str, baud: u32) -> io::Result<std::fs::File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn leap_seconds_are_armed_and_stale_ones_cleared() {
+        let other = libc::STA_UNSYNC | libc::STA_NANO;
+        assert_eq!(leap_status(other, Leap::Insert), other | libc::STA_INS);
+        assert_eq!(
+            leap_status(other | libc::STA_INS, Leap::Delete),
+            other | libc::STA_DEL
+        );
+        assert_eq!(leap_status(other | libc::STA_DEL, Leap::None), other);
+        let stale = other | libc::STA_PLL | libc::STA_INS | libc::STA_DEL | libc::STA_FLL;
+        assert_eq!(taken_over_status(stale), other);
+    }
 
     #[test]
     fn steerers_are_known_by_name_and_arguments() {

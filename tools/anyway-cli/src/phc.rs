@@ -165,9 +165,16 @@ pub struct GnssArgs {
     /// the clock's offset and quality
     #[arg(long)]
     observe: bool,
-    /// Run even though ts2phc runs (or, observing, on a kernel before 6.7)
+    /// Run even though another program that may steer a PHC runs
+    /// (ts2phc, ptp4l, phc2sys, timemaster, another `anyway phc gnss`), or,
+    /// observing, on a kernel before 6.7
     #[arg(long)]
     alongside: bool,
+    /// Run alongside ptp4l only: a grandmaster on this PHC reads it and
+    /// does not steer it. ts2phc, phc2sys, timemaster and another `anyway
+    /// phc gnss` still refuse
+    #[arg(long)]
+    alongside_ptp4l: bool,
     /// The servo
     #[arg(long, value_enum, default_value_t = ServoArg::Kalman)]
     servo: ServoArg,
@@ -362,6 +369,7 @@ mod linux {
                     nmea,
                     observe: a.observe,
                     alongside: a.alongside,
+                    alongside_ptp4l: a.alongside_ptp4l,
                     servo: servo(a.servo),
                     timescale,
                     utc,
@@ -387,7 +395,8 @@ mod linux {
     pub fn sys_line(t: f64, s: &SysStatus) -> String {
         format!(
             "t={t:.3} state={} offset_ns={} mean_ns={} std_ns={} freq_ppb={:.3} method={} \
-             window_ns={} utc_offset={} utc_offset_source={} readings={} steps={} failures={}",
+             window_ns={} utc_offset={} utc_offset_source={} readings={} steps={} failures={} \
+             passed_over={}",
             s.state.name(),
             opt(s.offset_ns, 0),
             opt(s.mean_ns, 1),
@@ -400,6 +409,7 @@ mod linux {
             s.readings,
             s.steps,
             s.failures,
+            s.passed_over,
         )
     }
 

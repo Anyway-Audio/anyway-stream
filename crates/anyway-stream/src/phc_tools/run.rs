@@ -18,7 +18,7 @@ use super::gnss::{Edge, GnssConfig, GnssDiscipline, GnssStatus, PulseConfig};
 use super::linux::{self, ExttsChannel, RealtimeReader, SystemClock};
 use super::nmea::{self, LineReader, NmeaTime};
 use super::sys::{system_minus_phc, Method, Reading, SysConfig, SysStatus, SysSync};
-use super::utc_offset::{LeapTable, UtcOffset, DEFAULT_LEAP_FILE};
+use super::utc_offset::{Leap, LeapTable, UtcOffset, DEFAULT_LEAP_FILE};
 use super::{Action, Timescale};
 use crate::net::local_now_ns;
 use crate::timestamping::linux::Phc;
@@ -95,6 +95,28 @@ pub struct UtcOffsetSources {
 }
 
 impl UtcOffsetSources {
+    /// The figure at PHC second `phc_s` on `timescale`, the leap second
+    /// due to be armed at its UTC (from the leap file only, and only when
+    /// the figure comes from it too), and whether it is near a leap
+    /// second's edge (see [`SysSync::reading_with`]).
+    pub fn at_phc(&self, phc_s: i64, timescale: Timescale) -> (UtcOffset, Leap, bool) {
+        let table = self.table.as_ref().filter(|_| self.given.is_none());
+        let from_table = table.and_then(|t| {
+            let tai = match timescale {
+                Timescale::Tai => phc_s,
+                Timescale::Utc => phc_s + i64::from(t.at(phc_s)?),
+            };
+            Some((t, tai, UtcOffset::from_table_at_tai(&self.shown, t, tai)?))
+        });
+        match from_table {
+            Some((t, tai, offset)) => {
+                let utc = tai - i64::from(offset.seconds);
+                (offset, t.due(utc), t.near_leap(tai, 2))
+            }
+            None => (self.at(phc_s), Leap::None, false),
+        }
+    }
+
     /// The figure at `unix` (UTC seconds).
     pub fn at(&self, unix: i64) -> UtcOffset {
         UtcOffset::choose(
@@ -185,6 +207,36 @@ fn channel_edges(observe: bool, pulses: &PulseConfig) -> Option<u32> {
     })
 }
 
+/// The programs that refuse a run steering a PHC: all of
+/// [`linux::PHC_STEERERS`], less ptp4l with `alongside_ptp4l`.
+fn phc_steerers(alongside_ptp4l: bool) -> Vec<&'static str> {
+    linux::PHC_STEERERS
+        .iter()
+        .copied()
+        .filter(|e| !(alongside_ptp4l && *e == "ptp4l"))
+        .collect()
+}
+
+/// Enables the channel (unless observing) through `enable` (given the
+/// edges to ask for), refusing a loose one without the pulse width;
+/// returns it and the edges wanted of events.
+fn open_channel<C>(
+    observe: bool,
+    pulses: &PulseConfig,
+    enable: impl FnOnce(u32) -> io::Result<C>,
+    how: impl Fn(&C) -> linux::Enabled,
+) -> io::Result<(Option<C>, u32)> {
+    let Some(edges) = channel_edges(observe, pulses) else {
+        return Ok((None, linux::PTP_RISING_EDGE | linux::PTP_FALLING_EDGE));
+    };
+    let ch = enable(edges)?;
+    if let Some(why) = loose_refusal(how(&ch), pulses) {
+        // Dropping it disables it.
+        return Err(io::Error::other(why));
+    }
+    Ok((Some(ch), edges))
+}
+
 /// Why a channel enabled as `enabled` cannot be used. A driver that
 /// takes the edge choice loosely (igb and igc among them) stamps both
 /// edges, and without the width to pair them the first event seen would
@@ -240,12 +292,18 @@ pub fn run_sys(
     let mut next = start;
     let result = (|| -> io::Result<()> {
         while !stop.load(Ordering::Relaxed) && o.duration.is_none_or(|d| start.elapsed() < d) {
-            // TAI − UTC as it is now: a leap second steps the clock.
-            let mut actions = sync.set_utc_offset(utc.at(unix_now()));
-            actions.extend(match reader.read() {
-                Ok(r) => sync.reading(r),
+            let actions = match reader.read() {
+                Ok(r) => {
+                    // TAI − UTC at the PHC's time (not the system
+                    // clock's, which this steers); the kernel makes the
+                    // leap second itself, armed here.
+                    let (offset, leap, near) =
+                        utc.at_phc(r.phc_ns.div_euclid(1_000_000_000), o.timescale);
+                    clock.set_leap(leap)?;
+                    sync.reading_with(r, offset, near)
+                }
                 Err(_) => sync.failed(start.elapsed().as_secs_f64()),
-            });
+            };
             for a in actions {
                 match a {
                     Action::Step(by) => clock.step_ns(by)?,
@@ -344,6 +402,9 @@ pub struct GnssOptions {
     /// Run even though another program steers a PHC from a pulse, or on
     /// a kernel where observing would take its events.
     pub alongside: bool,
+    /// Run alongside ptp4l only (a grandmaster on this PHC, which reads
+    /// it and does not steer it): the other programs still refuse.
+    pub alongside_ptp4l: bool,
     /// The servo.
     pub servo: ServoKind,
     /// The PHC's timescale.
@@ -430,7 +491,8 @@ pub fn run_gnss(
             return Err(refused(why));
         }
     } else {
-        check_steerers(linux::PHC_STEERERS, o.alongside, "a PHC from a pulse")?;
+        let entries = phc_steerers(o.alongside_ptp4l);
+        check_steerers(&entries, o.alongside, "a PHC")?;
     }
     let phc = open_phc(o.phc, !o.observe)?;
     let fd = phc.raw_fd();
@@ -443,26 +505,24 @@ pub fn run_gnss(
     }
     // A read after poll must not wait, whoever else reads the clock.
     linux::set_nonblocking(fd)?;
-    let edges = channel_edges(o.observe, &o.pulses);
-    let _channel = match edges {
-        None => None,
-        Some(edges) => {
+    let (_channel, wanted) = open_channel(
+        o.observe,
+        &o.pulses,
+        |edges| {
             if let Some(pin) = o.pin {
                 linux::pin_to_extts(fd, pin, o.channel)
                     .map_err(|e| io::Error::new(e.kind(), format!("pin {pin}: {e}")))?;
             }
-            let ch = ExttsChannel::enable(fd, o.channel, edges)?;
-            if let Some(why) = loose_refusal(ch.enabled, &o.pulses) {
-                return Err(io::Error::other(why));
-            }
-            if ch.enabled == linux::Enabled::Loose {
-                note("this kernel or driver stamps both edges; --pulse-width pairs them");
-            }
-            Some(ch)
-        }
-    };
-    // The edges wanted, for drivers that say which edge an event was.
-    let wanted = edges.unwrap_or(linux::PTP_RISING_EDGE | linux::PTP_FALLING_EDGE);
+            ExttsChannel::enable(fd, o.channel, edges)
+        },
+        |ch| ch.enabled,
+    )?;
+    if _channel
+        .as_ref()
+        .is_some_and(|ch| ch.enabled == linux::Enabled::Loose)
+    {
+        note("this kernel or driver stamps both edges; --pulse-width pairs them");
+    }
     if !linux::mask_to_channel(fd, o.channel) {
         note("events of every channel are read (no per-reader mask before Linux 6.7)");
     }
@@ -594,6 +654,73 @@ mod tests {
             channel_edges(false, &pulses(Some((1, 2)), Edge::Falling)),
             Some(linux::PTP_RISING_EDGE | linux::PTP_FALLING_EDGE)
         );
+    }
+
+    #[test]
+    fn the_channel_is_opened_as_planned() {
+        use linux::Enabled::{Loose, Strict};
+        let one = pulses(None, Edge::Falling);
+        let paired = pulses(Some((50_000_000, 150_000_000)), Edge::Rising);
+        // Observing: nothing enabled, every edge read.
+        let (ch, wanted) = open_channel(
+            true,
+            &one,
+            |_| -> io::Result<u32> { panic!("enabled") },
+            |_| Strict,
+        )
+        .unwrap();
+        assert_eq!(ch, None);
+        assert_eq!(wanted, linux::PTP_RISING_EDGE | linux::PTP_FALLING_EDGE);
+        // Steering: the edge asked for, and wanted.
+        let (ch, wanted) = open_channel(false, &one, Ok, |_| Strict).unwrap();
+        assert_eq!(ch, Some(linux::PTP_FALLING_EDGE));
+        assert_eq!(wanted, linux::PTP_FALLING_EDGE);
+        // Loose without the width: refused.
+        let e = open_channel(false, &one, Ok, |_| Loose).unwrap_err();
+        assert!(e.to_string().contains("--pulse-width"), "{e}");
+        // Loose with it: both edges.
+        let (ch, _) = open_channel(false, &paired, Ok, |_| Loose).unwrap();
+        assert_eq!(ch, Some(linux::PTP_RISING_EDGE | linux::PTP_FALLING_EDGE));
+    }
+
+    #[test]
+    fn ptp4l_alone_may_be_let_run_alongside() {
+        let all = phc_steerers(false);
+        assert!(all.contains(&"ptp4l"));
+        let some = phc_steerers(true);
+        assert!(!some.contains(&"ptp4l"));
+        for e in ["ts2phc", "phc2sys", "timemaster", "anyway phc gnss"] {
+            assert!(some.contains(&e), "{e}");
+        }
+    }
+
+    #[test]
+    fn the_leap_file_is_asked_at_the_phc_s_time_and_arms_the_kernel() {
+        let l = 2_000_000_000_i64;
+        let sources = |given| UtcOffsetSources {
+            given,
+            shown: "f".into(),
+            table: Some(LeapTable {
+                entries: vec![(0, 37), (l, 38)],
+                expires_unix: i64::MAX,
+            }),
+        };
+        let s = sources(None);
+        // The day before, on TAI: armed, not near.
+        let (o, leap, near) = s.at_phc(l - 3600 + 37, Timescale::Tai);
+        assert_eq!((o.seconds, leap, near), (37, Leap::Insert, false));
+        // The inserted second itself: 38 already, still armed, near.
+        let (o, leap, near) = s.at_phc(l + 37, Timescale::Tai);
+        assert_eq!((o.seconds, leap, near), (38, Leap::Insert, true));
+        // After: disarmed.
+        let (o, leap, _) = s.at_phc(l + 100 + 38, Timescale::Tai);
+        assert_eq!((o.seconds, leap), (38, Leap::None));
+        // A PHC on UTC.
+        let (_, leap, _) = s.at_phc(l - 10, Timescale::Utc);
+        assert_eq!(leap, Leap::Insert);
+        // A figure given by hand: nothing armed.
+        let (o, leap, near) = sources(Some(37)).at_phc(l - 10 + 37, Timescale::Tai);
+        assert_eq!((o.seconds, leap, near), (37, Leap::None, false));
     }
 
     #[test]

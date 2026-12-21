@@ -111,6 +111,19 @@ impl UtcOffset {
         i64::from(self.seconds) * 1_000_000_000
     }
 
+    /// The leap file's figure at TAI second `tai` (see
+    /// [`LeapTable::at_tai`]), unless it has expired by then.
+    pub fn from_table_at_tai(path: &str, table: &LeapTable, tai: i64) -> Option<Self> {
+        let seconds = table.at_tai(tai)?;
+        (tai - i64::from(seconds) < table.expires_unix).then(|| UtcOffset {
+            seconds,
+            source: OffsetSource::LeapFile {
+                path: path.to_string(),
+                expires_unix: table.expires_unix,
+            },
+        })
+    }
+
     /// Picks the most direct source there is, at Unix time `now`: a figure
     /// given, else the leap file (if it has one for `now` and has not
     /// expired), else the receiver's (gpsd's count, GPS − UTC), else the
@@ -154,6 +167,17 @@ impl UtcOffset {
     }
 }
 
+/// A leap second for the kernel to make at the end of the UTC day.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Leap {
+    /// None due.
+    None,
+    /// Insert 23:59:60 (`STA_INS`).
+    Insert,
+    /// Delete 23:59:59 (`STA_DEL`).
+    Delete,
+}
+
 /// A leap-second table: from each Unix time on, TAI − UTC, and when the
 /// table expires.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -194,6 +218,57 @@ impl LeapTable {
             entries,
             expires_unix: expires? - NTP_UNIX_SECONDS,
         })
+    }
+
+    /// Each entry with the figure before it (its own for the first).
+    fn changes(&self) -> impl Iterator<Item = (i64, i32, i32)> + '_ {
+        let mut before = None;
+        self.entries.iter().map(move |&(from, offset)| {
+            let prev = before.replace(offset).unwrap_or(offset);
+            (from, prev, offset)
+        })
+    }
+
+    /// TAI − UTC at TAI second `tai` (on the Unix epoch: Unix time plus
+    /// TAI − UTC), if the table reaches back that far. Unlike
+    /// [`LeapTable::at`] this is one-to-one through a leap second: an
+    /// inserted second (23:59:60, which Unix time shows as 23:59:59 again)
+    /// already has the new figure, and a removed one never comes.
+    pub fn at_tai(&self, tai: i64) -> Option<i32> {
+        self.changes()
+            .take_while(|&(from, prev, offset)| tai >= from + i64::from(prev.min(offset)))
+            .last()
+            .map(|(_, _, offset)| offset)
+    }
+
+    /// The leap second due at the end of the UTC day holding Unix time
+    /// `unix`, as the kernel is to be told it (`STA_INS` or `STA_DEL`,
+    /// which act at the next UTC midnight): `None` on any other day, or
+    /// when the table has expired.
+    pub fn due(&self, unix: i64) -> Leap {
+        if unix >= self.expires_unix {
+            return Leap::None;
+        }
+        for (from, prev, offset) in self.changes() {
+            if (from - 86_400..from).contains(&unix) {
+                return match offset.cmp(&prev) {
+                    std::cmp::Ordering::Greater => Leap::Insert,
+                    std::cmp::Ordering::Less => Leap::Delete,
+                    std::cmp::Ordering::Equal => Leap::None,
+                };
+            }
+        }
+        Leap::None
+    }
+
+    /// Whether TAI second `tai` is within `margin` seconds of a leap
+    /// second's edge, where a reading of two clocks may straddle it.
+    pub fn near_leap(&self, tai: i64, margin: i64) -> bool {
+        self.changes()
+            .filter(|&(_, prev, offset)| prev != offset)
+            .any(|(from, prev, offset)| {
+                (tai - (from + i64::from(prev.min(offset)))).abs() <= margin
+            })
     }
 
     /// TAI − UTC at Unix time `unix`, if the table reaches back that far.
@@ -249,6 +324,76 @@ mod tests {
             UtcOffset::choose(None, None, None, Some(0), now),
             UtcOffset::built_in()
         );
+    }
+
+    /// 2017-01-01 00:00:00 UTC, when TAI − UTC became 37.
+    const L2017: i64 = 1_483_228_800;
+
+    #[test]
+    fn the_figure_by_tai_runs_through_the_leap_second() {
+        let t = LeapTable::parse(LIST).unwrap();
+        // 23:59:59 (TAI L + 35): 36.
+        assert_eq!(t.at_tai(L2017 - 1 + 36), Some(36));
+        // 23:59:60 (TAI L + 36), which Unix time shows as 23:59:59 again:
+        // 37 already, so TAI − 37 is that repeated second.
+        assert_eq!(t.at_tai(L2017 + 36), Some(37));
+        assert_eq!(L2017 + 36 - 37, L2017 - 1);
+        // 00:00:00 (TAI L + 37): 37.
+        assert_eq!(t.at_tai(L2017 + 37), Some(37));
+        // A removed second: 23:59:58 is the last of the old figure.
+        let del = LeapTable {
+            entries: vec![(0, 37), (1_000_000, 36)],
+            expires_unix: i64::MAX,
+        };
+        assert_eq!(del.at_tai(1_000_000 - 2 + 37), Some(37));
+        assert_eq!(del.at_tai(1_000_000 + 36), Some(36));
+        assert_eq!(t.at_tai(0), None);
+        // Through the table, not past its expiry.
+        let o = UtcOffset::from_table_at_tai("f", &t, L2017 + 36).unwrap();
+        assert_eq!((o.seconds, o.source.name().as_str()), (37, "leap-file"));
+        assert_eq!(
+            UtcOffset::from_table_at_tai("f", &t, t.expires_unix + 37),
+            None
+        );
+    }
+
+    #[test]
+    fn a_leap_second_is_due_only_on_its_last_day() {
+        let t = LeapTable::parse(LIST).unwrap();
+        assert_eq!(t.due(L2017 - 86_401), Leap::None);
+        assert_eq!(t.due(L2017 - 86_400), Leap::Insert);
+        assert_eq!(t.due(L2017 - 1), Leap::Insert);
+        assert_eq!(t.due(L2017), Leap::None);
+        // 1972-01-01, the first entry, has no figure before it: no leap.
+        assert_eq!(t.due(63_072_000 - 10), Leap::None);
+        let del = LeapTable {
+            entries: vec![(0, 37), (1_000_000, 36)],
+            expires_unix: 2_000_000,
+        };
+        assert_eq!(del.due(999_999), Leap::Delete);
+        let expired = LeapTable {
+            expires_unix: 999_000,
+            ..del.clone()
+        };
+        assert_eq!(expired.due(999_999), Leap::None);
+        assert!(t.near_leap(L2017 + 36, 2));
+        assert!(t.near_leap(L2017 + 38, 2));
+        assert!(!t.near_leap(L2017 + 40, 2));
+    }
+
+    #[test]
+    fn a_receiver_figure_under_18_is_not_taken() {
+        let now = 1_800_000_000;
+        assert_eq!(
+            UtcOffset::choose(None, None, Some(17), None, now),
+            UtcOffset::built_in()
+        );
+        assert_eq!(
+            UtcOffset::choose(None, None, Some(0), None, now),
+            UtcOffset::built_in()
+        );
+        let o = UtcOffset::choose(None, None, Some(18), None, now);
+        assert_eq!((o.seconds, o.source), (37, OffsetSource::Receiver));
     }
 
     #[test]

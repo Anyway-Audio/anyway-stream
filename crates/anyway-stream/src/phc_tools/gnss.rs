@@ -655,11 +655,15 @@ impl GnssDiscipline {
                     c
                 } else {
                     let diff = s - c;
+                    // Any label of the run near a month's end: an inserted
+                    // second shows as 23:59:59 twice, a removed one as
+                    // 00:00:00 early.
+                    let near = may_leap_at(t.unix_seconds);
                     let (run, from_month_start) = if self.disagree.0 > 0 && self.disagree.1 == diff
                     {
-                        (self.disagree.0 + 1, self.disagree.2)
+                        (self.disagree.0 + 1, self.disagree.2 || near)
                     } else {
-                        (1, may_leap_at(t.unix_seconds))
+                        (1, near)
                     };
                     if run < self.cfg.label_confirm {
                         self.labels.disagreed += 1;
@@ -839,10 +843,10 @@ impl GnssDiscipline {
     }
 }
 
-/// Whether a label at `unix` (UTC) is the first second of a month whose
-/// eve may hold a leap second.
+/// Whether a label at `unix` (UTC) is within a second of the start of a
+/// month whose eve may hold a leap second (30 June, 31 December).
 fn may_leap_at(unix: i64) -> bool {
-    unix.rem_euclid(86_400) == 0 && ends_june_or_december(unix - 1)
+    (unix - 1..=unix + 1).any(|u| u.rem_euclid(86_400) == 0 && ends_june_or_december(u - 1))
 }
 
 /// Whether holdover, `elapsed_ns` in, is over: past `max_ns`, or the

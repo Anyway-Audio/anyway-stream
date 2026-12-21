@@ -528,6 +528,62 @@ fn one_wrong_label_at_a_month_start_is_not_a_leap_second() {
 }
 
 #[test]
+fn an_unmarked_inserted_leap_second_shown_as_23_59_59_twice() {
+    let end = days_from_civil(2027, 7, 1) * 86_400;
+    let mut s = Sim::new(GnssConfig::default(), 0.0, 0.0);
+    s.utc = end - 40;
+    s.seconds(39); // to 23:59:59
+    assert_eq!(s.status().state, GnssState::Locked);
+    let steps = s.status().steps;
+    // The inserted second, labelled 23:59:59 again; TAI − UTC 38 on.
+    s.utc -= 1;
+    s.tai_utc = 38;
+    s.seconds(10);
+    let st = s.status();
+    assert_eq!(st.utc_offset.seconds, 38);
+    assert_eq!(st.labels.leaps, 1);
+    assert_eq!(st.labels.believed, 0);
+    assert_eq!(st.steps, steps, "the clock is not stepped");
+    assert!(s.err.abs() < 100.0, "{}", s.err);
+    assert_eq!(st.state, GnssState::Locked);
+}
+
+#[test]
+fn a_one_second_disagreement_mid_month_is_believed_not_a_leap() {
+    let mut s = locked_sim(ServoKind::Kalman);
+    let steps = s.status().steps;
+    for _ in 0..20 {
+        let t = s.label(s.utc + 2);
+        s.second_with(true, Some(t));
+    }
+    let st = s.status();
+    assert_eq!(st.utc_offset.seconds, 37);
+    assert_eq!(st.labels.leaps, 0);
+    assert_eq!(st.labels.believed, 1);
+    assert!(st.steps > steps);
+    // The rule itself: within a second of 1 January or 1 July only.
+    let jan = days_from_civil(2027, 1, 1) * 86_400;
+    for u in [jan - 1, jan, jan + 1] {
+        assert!(may_leap_at(u), "{u}");
+    }
+    assert!(!may_leap_at(jan - 2));
+    assert!(!may_leap_at(jan + 2));
+    assert!(!may_leap_at(days_from_civil(2027, 2, 1) * 86_400));
+}
+
+#[test]
+fn a_receiver_figure_under_18_is_not_taken() {
+    let mut d = GnssDiscipline::new(GnssConfig::default(), 0.0);
+    d.offer_receiver_offset(0);
+    d.offer_receiver_offset(17);
+    assert_eq!(d.status(0).utc_offset, UtcOffset::built_in());
+    d.offer_receiver_offset(18);
+    let o = d.status(0).utc_offset;
+    assert_eq!(o.seconds, 37);
+    assert_eq!(o.source.name(), "receiver");
+}
+
+#[test]
 fn an_unmarked_removed_leap_second_is_seen_at_the_month_start() {
     let end = days_from_civil(2027, 1, 1) * 86_400;
     let mut s = Sim::new(GnssConfig::default(), 0.0, 0.0);
