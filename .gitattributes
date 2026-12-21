@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Chase Fiore
+
+# Generated and compared byte for byte in CI (anyway-ptp-servo's
+# tests/scenarios.rs): LF on every checkout, Windows included.
+crates/anyway-ptp-servo/RESULTS.md text eol=lf
