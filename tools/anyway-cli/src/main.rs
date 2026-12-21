@@ -3015,13 +3015,14 @@ fn receive(
                 ),
             };
             println!(
-                "{timed} | {} pkt/s  lost {}  late {}  reordered {} | arrival jitter {:.3} ms | \
-                 transit {transit} | gaps {:.1} ms | peak {level}{card}{others}{fades}{recording}{float}{aes3}{leg_status}{delivered}",
+                "{timed} | {} pkt/s  lost {}  late {}  reordered {} | arrival jitter {:.3} ms  \
+                 TS-DF {:.3} ms | transit {transit} | gaps {:.1} ms | peak {level}{card}{others}{fades}{recording}{float}{aes3}{leg_status}{delivered}",
                 stats.packets - last.packets,
                 stats.lost,
                 stats.too_late,
                 stats.reordered,
                 stats.jitter_ns / 1e6,
+                counts.ts_df_ns as f64 / 1e6,
                 frames_to_ms((gaps - last_gaps) as f64),
             );
             last_totals = now_totals;
