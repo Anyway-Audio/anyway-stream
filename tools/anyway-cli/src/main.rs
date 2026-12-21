@@ -52,8 +52,8 @@ use anyway_stream::proto::ptp::ClockIdentity;
 use anyway_stream::proto::sdp::{LeftOut, Limit, RefClock, Sdp, StreamInfo};
 use anyway_stream::proto::text::shown;
 use anyway_stream::ptp_service::{
-    GrandmasterQuality, HardwareRefusal, HardwareTimestamps, PtpConfig, PtpOptions, PtpProfile,
-    PtpService, Timestamping,
+    DelayMechanism, GrandmasterQuality, HardwareRefusal, HardwareTimestamps, PeerDelayStatus,
+    PortIntervals, PtpConfig, PtpOptions, PtpProfile, PtpService, Timestamping,
 };
 use anyway_stream::receive_session::{
     Health, OnSyncFailure, ReadCursor, ReceiveClock, ReceiveOptions, ReceiveSession, ReceiveTarget,
@@ -92,6 +92,8 @@ fn store_profile(profile: PtpProfile) {
     let code = match profile {
         PtpProfile::Aes67Defaults => 1,
         PtpProfile::St2059_2 => 2,
+        PtpProfile::Ieee1588E2E => 3,
+        PtpProfile::Ieee1588P2P => 4,
         _ => 0,
     };
     PTP_PROFILE.store(code, Ordering::Relaxed);
@@ -102,6 +104,8 @@ fn stored_profile() -> PtpProfile {
     match PTP_PROFILE.load(Ordering::Relaxed) {
         1 => PtpProfile::Aes67Defaults,
         2 => PtpProfile::St2059_2,
+        3 => PtpProfile::Ieee1588E2E,
+        4 => PtpProfile::Ieee1588P2P,
         _ => PtpProfile::Aes67Media,
     }
 }
@@ -124,6 +128,23 @@ static PTP_MAX_STEP_MS: AtomicU64 = AtomicU64::new(0);
 static PTP_HARDWARE: AtomicU8 = AtomicU8::new(0);
 /// Set from `--ptp-steer-card-clock` once.
 static PTP_STEER_CARD: AtomicBool = AtomicBool::new(false);
+/// Set from `--ptp-delay-mechanism` once: 0 the profile's, 1 E2E, 2 P2P.
+static PTP_DELAY_MECHANISM: AtomicU8 = AtomicU8::new(0);
+/// Set from `--ptp-pdelay-interval` once.
+static PTP_PDELAY_LOG: AtomicU8 = AtomicU8::new(0);
+/// Set from `--ptp-announce-interval`, `--ptp-sync-interval`,
+/// `--ptp-delay-req-interval` and `--ptp-announce-timeout` once.
+static PTP_INTERVALS: std::sync::OnceLock<PortIntervals> = std::sync::OnceLock::new();
+
+/// What `--ptp-delay-mechanism` takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum DelayArg {
+    /// The delay request-response mechanism: Delay_Req to the master
+    E2e,
+    /// The peer delay mechanism: Pdelay_Req to the link's peer, on
+    /// 224.0.0.107; answers the peer's whether following or serving
+    P2p,
+}
 
 /// What `--ptp-hardware-timestamps` takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -149,6 +170,16 @@ enum ProfileArg {
     /// grandmaster
     #[value(name = "st2059-2")]
     St2059_2,
+    /// IEEE 1588-2008's delay request-response default profile (J.3), at
+    /// its defaults: domain 0, Syncs every second, Announces every 2 s,
+    /// priority1 128, the delay request-response mechanism
+    #[value(name = "1588-e2e")]
+    Ieee1588E2E,
+    /// IEEE 1588-2008's peer-to-peer default profile (J.4), at its
+    /// defaults: as 1588-e2e, with the peer delay mechanism (a
+    /// Pdelay_Req a second, --ptp-pdelay-interval)
+    #[value(name = "1588-p2p")]
+    Ieee1588P2P,
 }
 
 impl ProfileArg {
@@ -156,6 +187,8 @@ impl ProfileArg {
         match self {
             ProfileArg::Aes67 => PtpProfile::Aes67Media,
             ProfileArg::St2059_2 => PtpProfile::St2059_2,
+            ProfileArg::Ieee1588E2E => PtpProfile::Ieee1588E2E,
+            ProfileArg::Ieee1588P2P => PtpProfile::Ieee1588P2P,
         }
     }
 }
@@ -274,6 +307,37 @@ struct Cli {
     /// /dev/ptpN; do not use while ptp4l or phc2sys steers it)
     #[arg(long, global = true)]
     ptp_steer_card_clock: bool,
+    /// How PTP measures the path delay (for `ptp`, `receive` and `send`):
+    /// e2e asks the master (Delay_Req), p2p measures the link to the peer
+    /// (Pdelay_Req) and answers the peer's. Every device on a link must
+    /// use the same one: a p2p follower of an e2e master never locks
+    /// [default: e2e; p2p with --ptp-profile 1588-p2p]
+    #[arg(long, global = true, value_enum)]
+    ptp_delay_mechanism: Option<DelayArg>,
+    /// With p2p: a Pdelay_Req every 2^LOG seconds, 0 (every second, the
+    /// default) to 5 (every 32 s)
+    #[arg(long, global = true, value_name = "LOG",
+          value_parser = clap::value_parser!(u8).range(0..=5))]
+    ptp_pdelay_interval: Option<u8>,
+    /// Under --ptp-profile 1588-e2e or 1588-p2p only: Announces every
+    /// 2^LOG seconds when serving, 0 to 4 (IEEE 1588-2008 J.3.2, J.4.2)
+    /// [default: 1]
+    #[arg(long, global = true, value_name = "LOG", allow_negative_numbers = true)]
+    ptp_announce_interval: Option<i8>,
+    /// Under 1588-e2e or 1588-p2p only: Syncs every 2^LOG seconds when
+    /// serving, -1 to 1 [default: 0]
+    #[arg(long, global = true, value_name = "LOG", allow_negative_numbers = true)]
+    ptp_sync_interval: Option<i8>,
+    /// Under 1588-e2e or 1588-p2p only: the Delay_Req interval stated to
+    /// followers when serving (logMinDelayReqInterval), 2^LOG seconds, 0
+    /// to 5 [default: 0]
+    #[arg(long, global = true, value_name = "LOG", allow_negative_numbers = true)]
+    ptp_delay_req_interval: Option<i8>,
+    /// Under 1588-e2e or 1588-p2p only: a master is lost N of its Announce
+    /// intervals after its last, and this machine listens N of its own
+    /// before it serves (announceReceiptTimeout), 2 to 10 [default: 3]
+    #[arg(long, global = true, value_name = "N")]
+    ptp_announce_timeout: Option<u8>,
     /// This machine's PTP clock identity, as eight hex bytes
     /// (02-00-00-FF-FE-00-00-01). By default it comes from the network
     /// card when --grandmaster is given, so it is the same on every run
@@ -859,6 +923,16 @@ fn run(cli: Cli) -> Result<()> {
         Ordering::Relaxed,
     );
     PTP_STEER_CARD.store(cli.ptp_steer_card_clock, Ordering::Relaxed);
+    PTP_DELAY_MECHANISM.store(
+        match cli.ptp_delay_mechanism {
+            None => 0,
+            Some(DelayArg::E2e) => 1,
+            Some(DelayArg::P2p) => 2,
+        },
+        Ordering::Relaxed,
+    );
+    PTP_PDELAY_LOG.store(cli.ptp_pdelay_interval.unwrap_or(0), Ordering::Relaxed);
+    let _ = PTP_INTERVALS.set(cli_intervals(&cli));
     let lookup = match (cli.dns_domain, cli.dns_server) {
         (Some(domain), server) => {
             let server = match server {
@@ -1296,9 +1370,32 @@ fn profile_flags_refused(cli: &Cli, profile: PtpProfile, domain: u8) -> Option<S
     if cli.aes67_defaults && cli.ptp_profile != ProfileArg::Aes67 {
         return Some(
             "--aes67-defaults gives the AES67 media profile's own values; it does not \
-             go with --ptp-profile st2059-2"
+             go with another --ptp-profile"
                 .into(),
         );
+    }
+    if (cli.ptp_delay_mechanism.is_some() || cli.ptp_pdelay_interval.is_some())
+        && matches!(cli.command, Command::Card { .. })
+    {
+        return Some(
+            "--ptp-delay-mechanism and --ptp-pdelay-interval are for `ptp`, `receive` and \
+             `send`. `card` does not take them: its PTP uses the delay request-response \
+             mechanism"
+                .into(),
+        );
+    }
+    if let Some(refusal) = cli_intervals(cli).refusal(profile) {
+        // Named by flag, with the data set field it sets.
+        let mut said = refusal;
+        for (field, flag) in [
+            ("logAnnounceInterval", "--ptp-announce-interval"),
+            ("logSyncInterval", "--ptp-sync-interval"),
+            ("logMinDelayReqInterval", "--ptp-delay-req-interval"),
+            ("announceReceiptTimeout", "--ptp-announce-timeout"),
+        ] {
+            said = said.replace(field, &format!("{flag} ({field})"));
+        }
+        return Some(said);
     }
     if profile == PtpProfile::Aes67Media {
         return domain_refused(profile, domain);
@@ -1351,7 +1448,27 @@ fn ptp_config_with_profile(
         _ => HardwareTimestamps::Auto,
     };
     config.steer_card_clock = PTP_STEER_CARD.load(Ordering::Relaxed);
+    config.delay_mechanism = match PTP_DELAY_MECHANISM.load(Ordering::Relaxed) {
+        1 => Some(DelayMechanism::E2E),
+        2 => Some(DelayMechanism::P2P),
+        _ => None,
+    };
+    config.log_min_pdelay_req_interval = PTP_PDELAY_LOG.load(Ordering::Relaxed) as i8;
+    if let Some(intervals) = PTP_INTERVALS.get() {
+        config.intervals = *intervals;
+    }
     config
+}
+
+/// The portDS values asked for by flag (`--ptp-announce-interval` and the
+/// others), for IEEE 1588's default profiles.
+fn cli_intervals(cli: &Cli) -> PortIntervals {
+    let mut intervals = PortIntervals::default();
+    intervals.log_announce_interval = cli.ptp_announce_interval;
+    intervals.log_sync_interval = cli.ptp_sync_interval;
+    intervals.log_min_delay_req_interval = cli.ptp_delay_req_interval;
+    intervals.announce_receipt_timeout = cli.ptp_announce_timeout;
+    intervals
 }
 
 /// The step guard for `--ptp-max-step` given as `ms` milliseconds: off
@@ -2017,6 +2134,7 @@ fn ptp(
     let mut jitter_hint = JitterHint::default();
     let mut next_status = local_now_ns() + 1_000_000_000;
     let mut counted = String::new();
+    let mut peer_said = String::new();
     let mut quality_said = String::new();
     let mut card_said = (false, false);
     while running(until) {
@@ -2069,6 +2187,12 @@ fn ptp(
         {
             println!("{line}");
             quality_said = line;
+        }
+        // The link to the peer, on a P2P port, when it changes by a
+        // tenth of a microsecond or more.
+        if let Some(line) = peer_delay_line(&status.peer_delay).filter(|line| *line != peer_said) {
+            println!("{line}");
+            peer_said = line;
         }
         // What was not measured, when it changes.
         if let Some(line) = ptp_counted_line(&status).filter(|line| *line != counted) {
@@ -2123,6 +2247,21 @@ fn measure_line(service: &PtpService, status: &ClockStatus) -> String {
         status.follower.jitter_ns,
         status.follower.drift_ppm,
     );
+    if status.peer_delay.mechanism == DelayMechanism::P2P {
+        line.push_str(&format!(
+            " link_delay_ns={} last_link_delay_ns={} neighbor_rate_ppm={} \
+             pdelay_multiple={} pdelay_held={} pdelay_clean_needed={}",
+            some(status.peer_delay.mean_link_delay_ns),
+            some(status.peer_delay.last_link_delay_ns),
+            status
+                .peer_delay
+                .neighbor_rate_ratio
+                .map_or("-".to_string(), |r| format!("{:.3}", (r - 1.0) * 1e6)),
+            status.peer_delay.multiple_responders,
+            status.peer_delay.rounds_held,
+            status.peer_delay.clean_rounds_needed,
+        ));
+    }
     if let Some(card) = service.hardware_status() {
         line.push_str(&format!(
             " card_offset_ns={} card_freq_ppb={:.1} card_locked={} card_steps={} tx_stamped={} tx_missed={} rx_unstamped={} rx_local_software={} across_step={} heals={} fallen_back={} cross_window_ns={} media_from_card={}",
@@ -2142,6 +2281,34 @@ fn measure_line(service: &PtpService, status: &ClockStatus) -> String {
         ));
     }
     line
+}
+
+/// What the peer delay mechanism measures, on a P2P port: the link delay
+/// to the peer (to a tenth of a microsecond), the peer, and how often it
+/// is asked. `None` on an E2E port. Its rate against this clock is in
+/// `--measure`'s lines.
+fn peer_delay_line(peer: &PeerDelayStatus) -> Option<String> {
+    if peer.mechanism != DelayMechanism::P2P {
+        return None;
+    }
+    let link = peer
+        .mean_link_delay_ns
+        .map_or("not measured yet".to_string(), |ns| {
+            format!("{:.1} µs", ns as f64 / 1e3)
+        });
+    let to = peer
+        .peer
+        .map_or(String::new(), |p| format!(" to {}", p.clock));
+    let held = match peer.clean_rounds_needed {
+        0 => String::new(),
+        n => format!(
+            "; more than one port answers: held until {n} more requests are answered by one"
+        ),
+    };
+    Some(format!(
+        "  peer delay (P2P): link {link}{to}, a Pdelay_Req every {} s{held}",
+        1u32 << peer.log_min_pdelay_req_interval.clamp(0, 5)
+    ))
 }
 
 /// What the followed grandmaster's Announce says of its time.
@@ -2186,6 +2353,30 @@ fn ptp_counted_line(status: &ClockStatus) -> Option<String> {
         (status.path_delay_changes, "path delay changes"),
         (status.delay_reqs_refused, "Delay_Reqs unanswered"),
         (status.master_contested, "times the master was contested"),
+        (
+            status.peer_delay.responses_missing,
+            "Pdelay_Reqs with no answer",
+        ),
+        (
+            status.peer_delay.responses_refused,
+            "Pdelay answers refused",
+        ),
+        (
+            status.peer_delay.multiple_responders,
+            "Pdelay_Reqs answered by more than one port",
+        ),
+        (
+            status.peer_delay.rounds_held,
+            "Pdelay answers held after more than one port answered",
+        ),
+        (
+            status.peer_delay.requests_refused,
+            "Pdelay_Reqs unanswered (rate)",
+        ),
+        (
+            status.peer_delay.other_mechanism,
+            "messages of the other delay mechanism ignored",
+        ),
     ];
     let said: Vec<String> = counts
         .iter()
@@ -5376,6 +5567,151 @@ mod tests {
         let config = PtpConfig::follow(0);
         assert_eq!(config.hardware_timestamps, HardwareTimestamps::Auto);
         assert!(!config.steer_card_clock);
+    }
+
+    #[test]
+    fn the_delay_mechanism_is_the_profiles_unless_asked() {
+        let parsed = |args: &[&str]| {
+            Cli::try_parse_from([&["anyway"], args].concat()).map(|cli| {
+                (
+                    cli.ptp_delay_mechanism,
+                    cli.ptp_pdelay_interval,
+                    cli_profile(&cli),
+                )
+            })
+        };
+        assert_eq!(
+            parsed(&["ptp"]).unwrap(),
+            (None, None, PtpProfile::Aes67Media)
+        );
+        assert_eq!(
+            parsed(&[
+                "ptp",
+                "--ptp-delay-mechanism",
+                "p2p",
+                "--ptp-pdelay-interval",
+                "3"
+            ])
+            .unwrap(),
+            (Some(DelayArg::P2p), Some(3), PtpProfile::Aes67Media)
+        );
+        assert_eq!(
+            parsed(&["--ptp-profile", "1588-p2p", "ptp"]).unwrap(),
+            (None, None, PtpProfile::Ieee1588P2P)
+        );
+        assert_eq!(
+            parsed(&["--ptp-profile", "1588-e2e", "receive", "x"])
+                .unwrap()
+                .2,
+            PtpProfile::Ieee1588E2E
+        );
+        assert!(parsed(&["ptp", "--ptp-pdelay-interval", "6"]).is_err());
+        assert!(parsed(&["ptp", "--ptp-delay-mechanism", "e2e2"]).is_err());
+        // Not given: the profile decides (P2P under J.4 only).
+        let config = PtpConfig::follow(0);
+        assert_eq!(config.delay_mechanism, None);
+        assert_eq!(config.log_min_pdelay_req_interval, 0);
+        assert_eq!(
+            PtpProfile::Ieee1588P2P.default_delay_mechanism(),
+            DelayMechanism::P2P
+        );
+        assert_eq!(
+            PtpProfile::Aes67Media.default_delay_mechanism(),
+            DelayMechanism::E2E
+        );
+        // `card` does not take them.
+        let cli = Cli::try_parse_from(["anyway", "--ptp-delay-mechanism", "p2p", "card"]);
+        if let Ok(cli) = cli {
+            let profile = cli_profile(&cli);
+            assert!(profile_flags_refused(&cli, profile, 0).is_some());
+        }
+    }
+
+    #[test]
+    fn port_interval_flags_are_taken_under_the_1588_profiles_within_their_ranges() {
+        let refused = |args: &[&str]| {
+            let cli = Cli::try_parse_from([&["anyway"], args].concat()).expect("parses");
+            let profile = cli_profile(&cli);
+            profile_flags_refused(&cli, profile, 0)
+        };
+        let edges = [
+            (["--ptp-announce-interval", "0"], true),
+            (["--ptp-announce-interval", "4"], true),
+            (["--ptp-announce-interval", "5"], false),
+            (["--ptp-sync-interval", "-1"], true),
+            (["--ptp-sync-interval", "1"], true),
+            (["--ptp-sync-interval", "-2"], false),
+            (["--ptp-delay-req-interval", "5"], true),
+            (["--ptp-delay-req-interval", "-1"], false),
+            (["--ptp-announce-timeout", "2"], true),
+            (["--ptp-announce-timeout", "10"], true),
+            (["--ptp-announce-timeout", "1"], false),
+            (["--ptp-announce-timeout", "11"], false),
+        ];
+        for profile in ["1588-e2e", "1588-p2p"] {
+            for (flag, taken) in edges {
+                let why = refused(&["--ptp-profile", profile, "ptp", flag[0], flag[1]]);
+                assert_eq!(why.is_none(), taken, "{profile} {flag:?}: {why:?}");
+                if let Some(why) = why {
+                    assert!(why.contains("is outside") && why.contains(flag[0]), "{why}");
+                }
+            }
+        }
+        let why = refused(&["ptp", "--ptp-sync-interval", "0"]).expect("refused under aes67");
+        assert!(
+            why.contains("only under IEEE 1588's default profiles"),
+            "{why}"
+        );
+        let cli = Cli::try_parse_from([
+            "anyway",
+            "--ptp-profile",
+            "1588-e2e",
+            "ptp",
+            "--ptp-sync-interval",
+            "-1",
+            "--ptp-announce-timeout",
+            "10",
+        ])
+        .unwrap();
+        let intervals = cli_intervals(&cli);
+        assert_eq!(intervals.log_sync_interval, Some(-1));
+        assert_eq!(intervals.announce_receipt_timeout, Some(10));
+        assert_eq!(intervals.log_announce_interval, None);
+    }
+
+    #[test]
+    fn the_peer_delay_line_says_the_link_on_a_p2p_port_only() {
+        use anyway_stream::ordinary_clock::{ClockConfig, OrdinaryClock};
+        use anyway_stream::proto::ptp::PortIdentity;
+        let own = PortIdentity {
+            clock: ClockIdentity([2, 0, 0, 0xff, 0xfe, 0, 0, 1]),
+            port: 1,
+        };
+        let mut config = ClockConfig::follow_only(0, own);
+        let e2e = OrdinaryClock::new(config, anyway_stream::clock::ClockModel::fixed(0, 0));
+        assert_eq!(peer_delay_line(&e2e.status().peer_delay), None);
+        config.delay_mechanism = Some(DelayMechanism::P2P);
+        config.log_min_pdelay_req_interval = 2;
+        let p2p = OrdinaryClock::new(config, anyway_stream::clock::ClockModel::fixed(0, 0));
+        let mut peer = p2p.status().peer_delay;
+        assert_eq!(
+            peer_delay_line(&peer).unwrap(),
+            "  peer delay (P2P): link not measured yet, a Pdelay_Req every 4 s"
+        );
+        peer.mean_link_delay_ns = Some(80_049);
+        peer.peer = Some(own);
+        assert_eq!(
+            peer_delay_line(&peer).unwrap(),
+            "  peer delay (P2P): link 80.0 µs to 02-00-00-FF-FE-00-00-01, a Pdelay_Req every 4 s"
+        );
+        peer.mean_link_delay_ns = None;
+        peer.clean_rounds_needed = 9;
+        assert_eq!(
+            peer_delay_line(&peer).unwrap(),
+            "  peer delay (P2P): link not measured yet to 02-00-00-FF-FE-00-00-01, \
+             a Pdelay_Req every 4 s; more than one port answers: held until 9 more \
+             requests are answered by one"
+        );
     }
 
     #[test]

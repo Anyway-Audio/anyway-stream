@@ -13,6 +13,67 @@ under them and stay as written.
 
 ## Unreleased
 
+### Added: PTP's peer delay mechanism (P2P), and IEEE 1588's default profiles
+
+`anyway-stream` and `anyway-stream-proto`; the `anyway` command.
+
+- A PTP port can measure its path delay by the peer delay mechanism
+  (IEEE 1588-2019 11.4) instead of the delay request-response one:
+  `PtpConfig::delay_mechanism` (`DelayMechanism::P2P`), `anyway
+  --ptp-delay-mechanism p2p`. It sends Pdelay_Req to 224.0.0.107 every
+  2^`log_min_pdelay_req_interval` s (`--ptp-pdelay-interval`, 0 by
+  default, 0 to 5), answers every Pdelay_Req two-step whether following
+  or serving, reads one-step and both kinds of two-step answers, and
+  corrects the peer's turnaround by the neighbor rate ratio (beyond
+  11.4.2, which does not ask for it; the effect is at most the
+  turnaround times |ratio - 1|, halved). A request answered by more than
+  one port is not used, whatever order the answers come in (each answer
+  waits for its 1 s window to end), and then no answer is used until 16
+  requests in a row are answered by one port (11.4.3 c 2). A change of
+  the lone responder within 64 request intervals of a second responder
+  starts a hold again. Each such event, or a change of peer, empties the
+  follower's delay filter as well. A P2P port
+  answers no Delay_Req and an E2E port no Pdelay_Req. The default stays
+  E2E. Not on `card`.
+- `PtpProfile::Ieee1588E2E` and `PtpProfile::Ieee1588P2P` (`--ptp-profile
+  1588-e2e`, `1588-p2p`): IEEE 1588-2008 Annex J's two default profiles
+  at their default values (a Sync a second, Announces every 2 s, receipt
+  time-out 3, priority1 128, the profile identifiers in
+  CLOCK_DESCRIPTION). Every range J.3.2 and J.4.2 give can be set:
+  `PtpConfig::intervals` (`PortIntervals`: logAnnounceInterval 0 to 4,
+  logSyncInterval -1 to 1, logMinDelayReqInterval 0 to 5,
+  announceReceiptTimeout 2 to 10), or `--ptp-announce-interval`,
+  `--ptp-sync-interval`, `--ptp-delay-req-interval` and
+  `--ptp-announce-timeout`. A value outside its range, or any under
+  another profile, is refused with the reason. With a configured
+  time-out, a clock that may serve listens that many of its own Announce
+  intervals (at least 6 s) before it does.
+- portDS through management gives delayMechanism, peerMeanPathDelay and
+  logMinPdelayReqInterval as they are (they were E2E, 0 and 0); `anyway
+  ptp query` names the two profiles. meanLinkDelay is the least of the
+  last 16 link delays, a negative one taken as 0 (how-it-works.md says
+  why; IEEE 1588 leaves the filter to the implementation).
+  `ClockStatus::peer_delay`
+  (`PeerDelayStatus`) gives the link delay, the peer, the rate ratio and
+  the counts; `anyway ptp` prints the link and `--measure` its numbers.
+- `anyway-stream-proto`: `ptp::Message::{PdelayReq, PdelayResp,
+  PdelayRespFollowUp}`, read and written (54 octets each), with
+  `ptp::PDELAY_MULTICAST`, `management::DEFAULT_E2E_PROFILE`,
+  `DEFAULT_P2P_PROFILE` and `DELAY_MECHANISM_P2P`. A Pdelay message
+  parsed as `Message::Other` before. The new variants and fields
+  (`Transmit::group`, `Sent::{PdelayReq, PdelayResp}`,
+  `ClockConfig` and `PtpConfig`'s `delay_mechanism` and
+  `log_min_pdelay_req_interval`) are on `#[non_exhaustive]` types: no
+  break.
+- A new fuzz target, `ptp_peer_delay`, drives a P2P clock with any
+  messages at any times.
+
+Tested on loopback only: between two of our clocks, and against
+linuxptp 4.4's `ptp4l -P` (software stamps) each way, in a network
+namespace in CI; a recorded `ptp4l -P` exchange is read and answered
+in the unit tests. Not tried on hardware: a P2P device on a wire,
+hardware timestamps on a P2P port, or a transparent clock between.
+
 ### Added: `anyway phc --oscillator` (Linux)
 
 `anyway phc sys` and `anyway phc gnss` take `--oscillator crystal`

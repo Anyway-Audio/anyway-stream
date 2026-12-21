@@ -107,3 +107,10 @@ path = "fuzz_targets/receiver.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "ptp_peer_delay"
+path = "fuzz_targets/ptp_peer_delay.rs"
+test = false
+doc = false
+bench = false

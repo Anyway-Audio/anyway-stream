@@ -64,7 +64,7 @@ AES67 media is usually multicast. Without IGMP snooping, a switch floods every s
 - Turn IGMP snooping on, for the VLAN that carries media.
 - Make sure exactly one **querier** exists on that VLAN. Snooping forgets memberships when no querier is asking. The symptom is a stream that works for a few minutes and then stops. Put the querier on the main switch, with the lowest address among the candidates (the elected querier is the lowest address, per the IGMP rules in RFC 2236 and RFC 3376; UNVERIFIED on a given switch).
 - AES67 asks receivers to support IGMPv2 and, preferably, IGMPv3 (AES67-2023 clause 10.2). Check that the switch does what your devices send. A querier that only speaks v2 with devices on v3 is a known source of trouble.
-- Do not forward PTP's group (224.0.1.129) as ordinary media. PTP and the reserved groups such as 224.0.0.x are not joined by IGMP and are often flooded to all ports by design. That is correct. Leader-only ports and edge blocks (sections 2 and 10) are how you limit them.
+- Do not forward PTP's group (224.0.1.129), or the peer delay group (224.0.0.107) where `--ptp-delay-mechanism p2p` is used, as ordinary media. PTP and the reserved groups such as 224.0.0.x are not joined by IGMP and are often flooded to all ports by design. That is correct. Leader-only ports and edge blocks (sections 2 and 10) are how you limit them.
 
 `anyway doctor` has `igmp` and `multicast` checks. They show what one host can see. They do not show the switch's configuration. See [COMMAND.md](COMMAND.md#anyway-doctor).
 

@@ -89,6 +89,10 @@ name = "pmc_interop"
 required-features = ["test-hooks"]
 
 [[test]]
+name = "peer_delay"
+required-features = ["test-hooks"]
+
+[[test]]
 name = "send_no_alloc_clock"
 required-features = ["test-hooks"]
 

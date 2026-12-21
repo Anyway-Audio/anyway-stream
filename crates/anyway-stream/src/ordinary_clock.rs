@@ -32,7 +32,10 @@ use std::net::Ipv4Addr;
 use anyway_stream_proto::ptp::{self, Announce, ClockIdentity, Header, Message, PortIdentity};
 
 use crate::clock::ClockModel;
+pub use crate::follower::PortIntervals;
 use crate::follower::{Follower, LockState, PtpProfile, ServeGuard, Status, ANNOUNCE_INTERVAL_NS};
+pub use crate::peer_delay::{DelayMechanism, PeerDelayStatus};
+use crate::peer_delay::{PeerDelay, DEFAULT_LOG_MIN_PDELAY_REQ_INTERVAL};
 
 /// The AES67 media profile's default announce interval, 2 s: AES67-2023
 /// A.2.2 gives a default portDS.logAnnounceInterval of 1. A real master may
@@ -48,10 +51,14 @@ const LISTEN_NS: i64 = 3 * if ANNOUNCE_INTERVAL_NS > PROFILE_ANNOUNCE_INTERVAL_N
 } else {
     PROFILE_ANNOUNCE_INTERVAL_NS
 };
-/// Eight Syncs a second, the AES67 media profile's default.
+/// Eight Syncs a second, the AES67 media profile's default (the IEEE 1588
+/// default profiles' is one a second: [`PtpProfile::sync_log_interval`]).
+#[cfg(test)]
 const SYNC_INTERVAL_NS: i64 = 125_000_000;
+#[cfg(test)]
 const SYNC_LOG_INTERVAL: i8 = -3;
-/// Followers may measure delay once a second.
+/// Followers may measure delay once a second (portDS.logMinDelayReqInterval,
+/// unless configured: [`PortIntervals::log_min_delay_req_interval`]).
 const DELAY_LOG_INTERVAL: i8 = 0;
 
 /// Delay_Reqs answered while serving, for each requester (port identity):
@@ -1109,6 +1116,22 @@ pub struct ClockConfig {
     /// delay or replay attack (SMPTE ER 1009 5.12); change it while running
     /// with [`OrdinaryClock::set_max_step`].
     pub max_step_ns: Option<i64>,
+    /// How the port measures its path delay: `None` (the default) for
+    /// its profile's ([`PtpProfile::default_delay_mechanism`]: the delay
+    /// request-response mechanism but under [`PtpProfile::Ieee1588P2P`]).
+    /// See [`crate::peer_delay`].
+    pub delay_mechanism: Option<DelayMechanism>,
+    /// portDS.logMinPdelayReqInterval, for a P2P port: Pdelay_Reqs go
+    /// every 2^this seconds. 0 by default (one a second), held to 0 to 5
+    /// (IEEE 1588-2008 J.4.2; AES67-2023 Table A.1).
+    pub log_min_pdelay_req_interval: i8,
+    /// portDS.logAnnounceInterval, logSyncInterval, logMinDelayReqInterval
+    /// and announceReceiptTimeout, under IEEE 1588's default profiles only:
+    /// each `None` for the profile's default. Checked by
+    /// [`PortIntervals::refusal`] in [`crate::ptp_service::PtpService`];
+    /// out of range here, a value is clamped to its range, and under
+    /// another profile ignored.
+    pub intervals: PortIntervals,
 }
 
 impl ClockConfig {
@@ -1288,6 +1311,9 @@ impl ClockConfig {
             quality: ClockQuality::free_running(),
             allowed_grandmasters: None,
             max_step_ns: None,
+            delay_mechanism: None,
+            log_min_pdelay_req_interval: DEFAULT_LOG_MIN_PDELAY_REQ_INTERVAL,
+            intervals: PortIntervals::default(),
         }
     }
 
@@ -1313,6 +1339,9 @@ impl ClockConfig {
             quality: ClockQuality::free_running(),
             allowed_grandmasters: None,
             max_step_ns: None,
+            delay_mechanism: None,
+            log_min_pdelay_req_interval: DEFAULT_LOG_MIN_PDELAY_REQ_INTERVAL,
+            intervals: PortIntervals::default(),
         }
     }
 
@@ -1333,7 +1362,95 @@ impl ClockConfig {
             quality: ClockQuality::free_running(),
             allowed_grandmasters: None,
             max_step_ns: None,
+            delay_mechanism: None,
+            log_min_pdelay_req_interval: DEFAULT_LOG_MIN_PDELAY_REQ_INTERVAL,
+            intervals: PortIntervals::default(),
         }
+    }
+
+    /// Whether [`ClockConfig::intervals`] apply: under IEEE 1588's default
+    /// profiles only.
+    fn intervals_apply(&self) -> bool {
+        matches!(
+            self.profile,
+            PtpProfile::Ieee1588E2E | PtpProfile::Ieee1588P2P
+        )
+    }
+
+    /// portDS.logAnnounceInterval: the configured one under IEEE 1588's
+    /// default profiles ([`ClockConfig::intervals`]), else the profile's.
+    pub fn log_announce_interval(&self) -> i8 {
+        match self.intervals.log_announce_interval {
+            Some(log) if self.intervals_apply() => log.clamp(
+                *crate::follower::J_LOG_ANNOUNCE_INTERVAL.start(),
+                *crate::follower::J_LOG_ANNOUNCE_INTERVAL.end(),
+            ),
+            _ => self.profile.announce_log_interval(),
+        }
+    }
+
+    /// portDS.logSyncInterval, as [`ClockConfig::log_announce_interval`].
+    pub fn log_sync_interval(&self) -> i8 {
+        match self.intervals.log_sync_interval {
+            Some(log) if self.intervals_apply() => log.clamp(
+                *crate::follower::J_LOG_SYNC_INTERVAL.start(),
+                *crate::follower::J_LOG_SYNC_INTERVAL.end(),
+            ),
+            _ => self.profile.sync_log_interval(),
+        }
+    }
+
+    /// portDS.logMinDelayReqInterval, as
+    /// [`ClockConfig::log_announce_interval`]; 0 by default.
+    pub fn log_min_delay_req_interval(&self) -> i8 {
+        match self.intervals.log_min_delay_req_interval {
+            Some(log) if self.intervals_apply() => log.clamp(
+                *crate::follower::J_LOG_MIN_DELAY_REQ_INTERVAL.start(),
+                *crate::follower::J_LOG_MIN_DELAY_REQ_INTERVAL.end(),
+            ),
+            _ => DELAY_LOG_INTERVAL,
+        }
+    }
+
+    /// portDS.announceReceiptTimeout, as
+    /// [`ClockConfig::log_announce_interval`].
+    pub fn announce_receipt_timeout(&self) -> u8 {
+        self.receipt_timeout_override()
+            .unwrap_or_else(|| self.profile.announce_receipt_timeout())
+    }
+
+    fn receipt_timeout_override(&self) -> Option<u8> {
+        self.intervals
+            .announce_receipt_timeout
+            .filter(|_| self.intervals_apply())
+            .map(|n| {
+                n.clamp(
+                    *crate::follower::J_ANNOUNCE_RECEIPT_TIMEOUT.start(),
+                    *crate::follower::J_ANNOUNCE_RECEIPT_TIMEOUT.end(),
+                )
+            })
+    }
+
+    /// How long a clock that may serve listens before it does: three
+    /// announce intervals, of this clock's or the profile default's,
+    /// whichever is longer (6 s, [`LISTEN_NS`]); under IEEE 1588's default
+    /// profiles at least announceReceiptTimeout of this clock's own
+    /// Announce intervals (IEEE 1588-2019 9.2.6.12), which is 6 s
+    /// at their defaults.
+    fn listen_ns(&self) -> i64 {
+        if !self.intervals_apply() {
+            return LISTEN_NS;
+        }
+        let own = i64::from(self.announce_receipt_timeout())
+            * (1_000_000_000i64 << self.log_announce_interval().clamp(0, 4));
+        own.max(LISTEN_NS)
+    }
+
+    /// The delay mechanism the port uses: [`ClockConfig::delay_mechanism`],
+    /// or its profile's.
+    pub fn delay_mechanism(&self) -> DelayMechanism {
+        self.delay_mechanism
+            .unwrap_or_else(|| self.profile.default_delay_mechanism())
     }
 
     /// Whether Announces naming `grandmaster` may be heard: always with no
@@ -1375,10 +1492,25 @@ pub enum Role {
 /// Which UDP port a message goes to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Port {
-    /// The event port (UDP 319): Sync and Delay_Req.
+    /// The event port (UDP 319): Sync, Delay_Req, Pdelay_Req and
+    /// Pdelay_Resp.
     Event,
-    /// The general port (UDP 320): Announce and Follow_Up.
+    /// The general port (UDP 320): Announce, Follow_Up, Delay_Resp,
+    /// Pdelay_Resp_Follow_Up and management.
     General,
+}
+
+/// Which multicast group a message goes to (IEEE 1588-2008 Annex D,
+/// Table D.2; 1588-2019 Annex C).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Group {
+    /// The primary group, 224.0.1.129: every message but the peer delay
+    /// mechanism's.
+    Primary,
+    /// The peer delay group, 224.0.0.107: Pdelay_Req, Pdelay_Resp and
+    /// Pdelay_Resp_Follow_Up.
+    PeerDelay,
 }
 
 /// A message whose departure time must be reported back.
@@ -1389,6 +1521,12 @@ pub enum Sent {
     Sync(u16),
     /// A Delay_Req; the number is its sequenceId.
     DelayReq(u16),
+    /// A Pdelay_Req; the number is its sequenceId. Its departure is t1.
+    PdelayReq(u16),
+    /// A Pdelay_Resp answering another port; the number is its
+    /// sequenceId. Its departure (t3) goes in the Pdelay_Resp_Follow_Up
+    /// returned.
+    PdelayResp(u16),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1401,6 +1539,8 @@ pub struct Transmit {
     pub bytes: Vec<u8>,
     /// When set, call [`OrdinaryClock::sent`] with this once it has left.
     pub report: Option<Sent>,
+    /// Which group it goes to, when it goes to a group.
+    pub group: Group,
 }
 
 /// How long a lesser clock's Announce is still reported in
@@ -1472,6 +1612,10 @@ pub struct ClockStatus {
     pub generation: u64,
     /// Why this clock will not become master, or not yet, if so.
     pub not_serving: Option<NotServing>,
+    /// The peer delay mechanism: the delay mechanism the port uses, and
+    /// on a P2P port the link delay to its peer, the neighbor rate ratio
+    /// and the counts of requests and answers ([`PeerDelayStatus`]).
+    pub peer_delay: PeerDelayStatus,
     /// Always 0. Up to 0.1.0-beta.1 a `PtpService` sent no Follow_Up for
     /// a Sync whose send was slow, and counted those here; every two-step
     /// Sync now gets its Follow_Up, and slow sends are counted in
@@ -1681,6 +1825,9 @@ pub struct OrdinaryClock {
     /// ([`OrdinaryClock::set_port_addresses`]), for CLOCK_DESCRIPTION.
     port_addresses: (Option<Ipv4Addr>, Option<[u8; 6]>),
     follower: Follower,
+    /// The peer delay mechanism: measures the link on a P2P port, and
+    /// answers the peer; counts what it ignores on an E2E port.
+    peer_delay: PeerDelay,
     role: Role,
     /// This clock's own time, used when master.
     own_time: ClockModel,
@@ -1814,6 +1961,16 @@ fn with_minor_version(mut bytes: Vec<u8>, minor: u8) -> Vec<u8> {
     bytes
 }
 
+/// 2^`log` seconds, in nanoseconds, for a log from -7 to 5.
+fn log_interval_ns(log: i8) -> i64 {
+    let log = log.clamp(-7, 5);
+    if log >= 0 {
+        1_000_000_000i64 << log
+    } else {
+        1_000_000_000i64 >> -log
+    }
+}
+
 /// `model` with its PTP time `by_ns` later at every local time.
 fn moved_on(model: ClockModel, by_ns: i64) -> ClockModel {
     ClockModel {
@@ -1839,9 +1996,19 @@ impl OrdinaryClock {
             master_capable: config.master_capable && !config.profile.follow_only(),
             ..config
         };
+        let mechanism = config.delay_mechanism();
+        let mut follower = Follower::with_profile(config.domain, config.identity, config.profile);
+        follower.set_delay_mechanism(mechanism);
+        follower.set_receipt_timeout(config.receipt_timeout_override());
         OrdinaryClock {
             config,
-            follower: Follower::with_profile(config.domain, config.identity, config.profile),
+            follower,
+            peer_delay: PeerDelay::new(
+                mechanism,
+                config.log_min_pdelay_req_interval,
+                config.domain,
+                config.identity,
+            ),
             role: Role::Listening,
             own_time,
             followed_time: None,
@@ -1957,7 +2124,8 @@ impl OrdinaryClock {
         self.twin_heard.clear();
         self.clashes_cleared += 1;
         let steps = mix(self.seed ^ self.clashes_cleared) % CLASH_BACKOFF_STEPS;
-        self.listen_until = Some(now_ns + LISTEN_NS + steps as i64 * ANNOUNCE_INTERVAL_NS);
+        self.listen_until =
+            Some(now_ns + self.config.listen_ns() + steps as i64 * ANNOUNCE_INTERVAL_NS);
     }
 
     /// How this clock describes itself to the network.
@@ -2089,6 +2257,7 @@ impl OrdinaryClock {
                 port: Port::General,
                 bytes: with_minor_version(bytes, self.config.ptp_minor_version),
                 report: None,
+                group: Group::Primary,
             })
             .into_iter()
             .collect()
@@ -2100,7 +2269,7 @@ impl OrdinaryClock {
         use crate::ptp_management::{DataSets, Description};
         use ptp::management::{
             port_state, time_interval, CurrentDs, DefaultDs, ParentDs, PortDs, TimePropertiesDs,
-            AES67_PROFILE, DELAY_MECHANISM_E2E, ST2059_2_PROFILE,
+            AES67_PROFILE, DEFAULT_E2E_PROFILE, DEFAULT_P2P_PROFILE, ST2059_2_PROFILE,
         };
         let quality = self.quality();
         // As the clock is now: a slave-only clock's class is 255.
@@ -2170,13 +2339,25 @@ impl OrdinaryClock {
             port: PortDs {
                 identity: self.config.identity,
                 state,
-                log_min_delay_req_interval: DELAY_LOG_INTERVAL,
-                mean_link_delay: 0,
+                log_min_delay_req_interval: self.config.log_min_delay_req_interval(),
+                // portDS.meanLinkDelay: the peer delay measured, 0 with
+                // request-response (8.2.15.3.3). While none is kept (held
+                // after a second responder, or a new peer not measured
+                // yet) the one the follower still uses.
+                mean_link_delay: match self.peer_delay.mechanism() {
+                    DelayMechanism::P2P => time_interval(
+                        self.peer_delay
+                            .link_delay_ns()
+                            .or(status.path_delay_ns)
+                            .unwrap_or(0),
+                    ),
+                    _ => 0,
+                },
                 log_announce_interval: self.announce_log_interval(),
-                announce_receipt_timeout: self.config.profile.announce_receipt_timeout(),
-                log_sync_interval: SYNC_LOG_INTERVAL,
-                delay_mechanism: DELAY_MECHANISM_E2E,
-                log_min_pdelay_req_interval: 0,
+                announce_receipt_timeout: self.config.announce_receipt_timeout(),
+                log_sync_interval: self.config.log_sync_interval(),
+                delay_mechanism: self.peer_delay.mechanism().code(),
+                log_min_pdelay_req_interval: self.peer_delay.log_interval(),
                 version: 2,
             },
             description: Description {
@@ -2188,6 +2369,8 @@ impl OrdinaryClock {
                 ),
                 profile: match self.config.profile {
                     PtpProfile::St2059_2 => ST2059_2_PROFILE,
+                    PtpProfile::Ieee1588E2E => DEFAULT_E2E_PROFILE,
+                    PtpProfile::Ieee1588P2P => DEFAULT_P2P_PROFILE,
                     _ => AES67_PROFILE,
                 },
             },
@@ -2198,7 +2381,7 @@ impl OrdinaryClock {
     /// default, 1 (2 s) under [`PtpProfile::Aes67Defaults`] (AES67-2018
     /// A.2.2).
     fn announce_log_interval(&self) -> i8 {
-        self.config.profile.announce_log_interval()
+        self.config.log_announce_interval()
     }
 
     /// [`ptp::write`], with this clock's minorVersionPTP
@@ -2347,14 +2530,59 @@ impl OrdinaryClock {
                     self.master_announces_withheld += 1;
                 }
             }
+            // A P2P port answers no Delay_Req, serving or not: the
+            // request-response mechanism is not its (8.2.15.4.4; one
+            // mechanism a link, J.3.3, J.4.3 notes).
+            Message::DelayReq { .. } if self.peer_delay.mechanism() != DelayMechanism::E2E => {
+                self.peer_delay.other_mechanism();
+            }
+            Message::PdelayReq { .. } => {
+                // On the timescale this clock gives (11.4.1: an ordinary
+                // clock's domain's), or its own while it gives none.
+                let timescale = self.clock().unwrap_or(self.own_time);
+                if let Some((bytes, sequence)) =
+                    self.peer_delay.answer(&header, rx_local_ns, timescale)
+                {
+                    out.push(Transmit {
+                        port: Port::Event,
+                        bytes: with_minor_version(bytes, self.config.ptp_minor_version),
+                        report: Some(Sent::PdelayResp(sequence)),
+                        group: Group::PeerDelay,
+                    });
+                }
+            }
+            Message::PdelayResp {
+                request_receipt_ns,
+                requesting,
+            } => {
+                self.peer_delay
+                    .handle_resp(&header, request_receipt_ns, requesting, rx_local_ns);
+                self.take_link_delay();
+            }
+            Message::PdelayRespFollowUp {
+                response_origin_ns,
+                requesting,
+            } => {
+                self.peer_delay.handle_follow_up(
+                    &header,
+                    response_origin_ns,
+                    requesting,
+                    rx_local_ns,
+                );
+                self.take_link_delay();
+            }
             Message::DelayReq { .. }
                 if self.role == Role::Master
                     && !self
                         .delay_reqs
                         .admit(header.source, self.message_source, rx_local_ns) => {}
             Message::DelayReq { .. } if self.role == Role::Master => {
-                let mut reply =
-                    self.header(ptp::DELAY_RESP, 0, header.sequence_id, DELAY_LOG_INTERVAL);
+                let mut reply = self.header(
+                    ptp::DELAY_RESP,
+                    0,
+                    header.sequence_id,
+                    self.config.log_min_delay_req_interval(),
+                );
                 reply.correction = header.correction;
                 let message = Message::DelayResp {
                     receive_ns: self.own_time.ptp_ns(rx_local_ns),
@@ -2365,6 +2593,7 @@ impl OrdinaryClock {
                         port: Port::General,
                         bytes,
                         report: None,
+                        group: Group::Primary,
                     });
                 }
             }
@@ -2374,12 +2603,45 @@ impl OrdinaryClock {
         out
     }
 
+    /// Hands a link delay the peer delay mechanism measured to the
+    /// follower, as its path delay.
+    fn take_link_delay(&mut self) {
+        // The link delays kept were of another link, or of one not known:
+        // the follower's filter goes too, so the next measured is the one
+        // used (it goes on with the last until then).
+        if self.peer_delay.take_forgotten() {
+            self.follower.forget_link_delays();
+        }
+        if let Some((at, delay)) = self.peer_delay.take_measurement() {
+            self.follower.link_delay(at, delay);
+        }
+    }
+
+    /// What the peer delay mechanism has measured and counted.
+    pub fn peer_delay(&self) -> PeerDelayStatus {
+        self.peer_delay.status()
+    }
+
+    /// The port at the other end of the exchange `what` belongs to, when
+    /// known: the master for a Delay_Req, the peer for a Pdelay_Req, the
+    /// requester for a Pdelay_Resp; for a host to time it as the other end
+    /// times it (in software, when that is another program on this machine).
+    pub(crate) fn counterpart(&self, what: Sent) -> Option<PortIdentity> {
+        match what {
+            Sent::DelayReq(_) => self.follower.status().master,
+            Sent::PdelayReq(_) => self.peer_delay.peer(),
+            Sent::PdelayResp(sequence) => self.peer_delay.requester_of(sequence),
+            Sent::Sync(_) => None,
+        }
+    }
+
     fn update_role(&mut self, now_ns: i64) {
         let before = self.role;
         // The listening period runs from the first look, whether or not a
         // master is followed meanwhile: a clock that follows from the
         // start has listened by the time it loses its master.
-        self.listen_until.get_or_insert(now_ns + LISTEN_NS);
+        self.listen_until
+            .get_or_insert(now_ns + self.config.listen_ns());
         if self
             .lesser_heard
             .is_some_and(|(_, at)| now_ns.saturating_sub(at) > LESSER_HEARD_NS)
@@ -2411,7 +2673,8 @@ impl OrdinaryClock {
             // quiet.
             Role::Listening
         } else {
-            let until = *self.listen_until.get_or_insert(now_ns + LISTEN_NS);
+            let listen = self.config.listen_ns();
+            let until = *self.listen_until.get_or_insert(now_ns + listen);
             if now_ns < until {
                 Role::Listening
             } else {
@@ -2788,6 +3051,7 @@ impl OrdinaryClock {
     /// all this again: its time moves on by both sleeps.
     pub fn resumed(&mut self, now_ns: i64, slept_ns: i64) {
         self.follower.resumed(now_ns);
+        self.peer_delay.resumed();
         self.own_time = moved_on(self.own_time, slept_ns);
         self.followed_time = self.followed_time.map(|time| moved_on(time, slept_ns));
         self.slew = None;
@@ -2797,7 +3061,7 @@ impl OrdinaryClock {
         if self.role == Role::Master {
             self.role = Role::Listening;
         }
-        self.listen_until = Some(now_ns.saturating_add(LISTEN_NS));
+        self.listen_until = Some(now_ns.saturating_add(self.config.listen_ns()));
         self.step_on_lock = true;
         self.rejoining = self.config.master_capable;
         self.resumes += 1;
@@ -2943,8 +3207,20 @@ impl OrdinaryClock {
                 port: Port::Event,
                 bytes: with_minor_version(bytes, self.config.ptp_minor_version),
                 report: Some(Sent::DelayReq(sequence)),
+                group: Group::Primary,
             });
         }
+        // Independent of the port's state (11.4.1).
+        if let Some((bytes, sequence)) = self.peer_delay.poll(now_ns) {
+            out.push(Transmit {
+                port: Port::Event,
+                bytes: with_minor_version(bytes, self.config.ptp_minor_version),
+                report: Some(Sent::PdelayReq(sequence)),
+                group: Group::PeerDelay,
+            });
+        }
+        // An answer is used once its window is over, here.
+        self.take_link_delay();
         self.note_followed(now_ns);
         self.update_role(now_ns);
         if self.role != Role::Master {
@@ -2972,25 +3248,23 @@ impl OrdinaryClock {
                     port: Port::General,
                     bytes,
                     report: None,
+                    group: Group::Primary,
                 });
             }
         }
         if now_ns >= self.next_sync {
-            self.next_sync = now_ns + SYNC_INTERVAL_NS;
+            let log = self.config.log_sync_interval();
+            self.next_sync = now_ns + log_interval_ns(log);
             self.sync_sequence = self.sync_sequence.wrapping_add(1);
             // Two-step: the Sync carries no time; the Follow_Up that
             // follows says exactly when it left.
-            let header = self.header(
-                ptp::SYNC,
-                ptp::FLAG_TWO_STEP,
-                self.sync_sequence,
-                SYNC_LOG_INTERVAL,
-            );
+            let header = self.header(ptp::SYNC, ptp::FLAG_TWO_STEP, self.sync_sequence, log);
             if let Some(bytes) = self.write(&header, &Message::Sync { origin_ns: 0 }) {
                 out.push(Transmit {
                     port: Port::Event,
                     bytes,
                     report: Some(Sent::Sync(self.sync_sequence)),
+                    group: Group::Primary,
                 });
             }
         }
@@ -3037,11 +3311,28 @@ impl OrdinaryClock {
                 self.follower.delay_req_sent(sequence, tx_local_ns);
                 Vec::new()
             }
+            Sent::PdelayReq(sequence) => {
+                self.peer_delay.request_sent(sequence, tx_local_ns);
+                self.take_link_delay();
+                Vec::new()
+            }
+            Sent::PdelayResp(sequence) => self
+                .peer_delay
+                .response_sent(sequence, tx_local_ns)
+                .map(|bytes| Transmit {
+                    port: Port::General,
+                    bytes: with_minor_version(bytes, self.config.ptp_minor_version),
+                    report: None,
+                    group: Group::PeerDelay,
+                })
+                .into_iter()
+                .collect(),
             // A Sync that left before the clock stopped serving (it slept
             // in between, say) gets no Follow_Up: its time is not known.
             Sent::Sync(_) if self.role != Role::Master => Vec::new(),
             Sent::Sync(sequence) => {
-                let header = self.header(ptp::FOLLOW_UP, 0, sequence, SYNC_LOG_INTERVAL);
+                let header =
+                    self.header(ptp::FOLLOW_UP, 0, sequence, self.config.log_sync_interval());
                 let message = Message::FollowUp {
                     precise_origin_ns: self.own_time.ptp_ns(tx_local_ns),
                 };
@@ -3050,6 +3341,7 @@ impl OrdinaryClock {
                         port: Port::General,
                         bytes,
                         report: None,
+                        group: Group::Primary,
                     })
                     .into_iter()
                     .collect()
@@ -3150,6 +3442,7 @@ impl OrdinaryClock {
             master_announces: counts.master_announces + self.master_announces_withheld,
             master_sync_log_interval: logs.0,
             master_announce_log_interval: logs.1,
+            peer_delay: self.peer_delay.status(),
             not_serving: if self.clash {
                 Some(NotServing::IdentityClash)
             } else if !self.config.master_capable {
@@ -6445,6 +6738,496 @@ mod tests {
         );
         assert!((status.follower.path_delay_ns.unwrap() - PATH_NS).abs() < 50);
         assert!((network.time(1) - network.time(0)).abs() < 100);
+    }
+
+    /// `clock`, with its port on `mechanism` (and the AES67 media
+    /// profile, as ever).
+    fn on(mechanism: DelayMechanism, mut clock: OrdinaryClock) -> OrdinaryClock {
+        let mut config = clock.config;
+        config.delay_mechanism = Some(mechanism);
+        clock = OrdinaryClock::new(config, clock.own_time);
+        clock
+    }
+
+    fn kinds(network: &Network) -> Vec<u8> {
+        network
+            .sent
+            .iter()
+            .filter_map(|bytes| ptp::parse(bytes).ok().map(|(h, _)| h.message_type))
+            .collect()
+    }
+
+    /// IEEE 1588-2019 11.4: two clocks on P2P ports, a master and a
+    /// follower, each measure the link (80 µs) by Pdelay exchanges, the
+    /// follower locks with it as its path delay (11.4.2 f) and gives the
+    /// master's time, and no Delay_Req goes (9.5.11: only an E2E port
+    /// sends one). Both answer, master and follower alike (11.4.1).
+    #[test]
+    fn two_clocks_on_p2p_ports_measure_the_link_and_lock() {
+        let mut network = Network::new(vec![
+            on(DelayMechanism::P2P, clock(1, true, 128, 1_000)),
+            on(DelayMechanism::P2P, clock(2, false, 128, 5_000)),
+        ]);
+        network.run(12.0);
+        assert_eq!(
+            (network.role(0), network.role(1)),
+            (Role::Master, Role::Follower)
+        );
+        let follower = network.clocks[1].status();
+        assert!(follower.locked());
+        assert_eq!(follower.follower.path_delay_ns, Some(PATH_NS));
+        assert!((network.time(1) - network.time(0)).abs() < 100);
+        for (index, clock) in network.clocks.iter().enumerate() {
+            let peer = clock.peer_delay();
+            assert_eq!(peer.mechanism, DelayMechanism::P2P);
+            assert_eq!(peer.mean_link_delay_ns, Some(PATH_NS), "clock {index}");
+            assert_eq!(peer.peer, Some(identity(2 - index as u8)));
+            // One a second (log 0), each answered at once.
+            assert!((11..=13).contains(&peer.requests_sent), "{peer:?}");
+            // The last perhaps not yet used: its window is not over.
+            assert!(
+                (peer.requests_sent - 1..=peer.requests_sent).contains(&peer.responses_used),
+                "{peer:?}"
+            );
+            assert_eq!(peer.responses_missing + peer.responses_refused, 0);
+            assert!(peer.requests_answered >= 11, "{peer:?}");
+            // The simulated clocks run at one rate: the ratio is 1.
+            let ratio = peer.neighbor_rate_ratio.unwrap();
+            assert!((ratio - 1.0).abs() < 1e-9, "{ratio}");
+        }
+        let kinds = kinds(&network);
+        assert!(!kinds.contains(&ptp::DELAY_REQ));
+        assert!(!kinds.contains(&ptp::DELAY_RESP));
+        for kind in [
+            ptp::PDELAY_REQ,
+            ptp::PDELAY_RESP,
+            ptp::PDELAY_RESP_FOLLOW_UP,
+        ] {
+            assert!(kinds.contains(&kind), "{kind}");
+        }
+    }
+
+    /// The peer delay messages go to the peer delay group, the event ones
+    /// timed (their departures reported), with the fields 11.4.2 asks.
+    #[test]
+    fn what_a_p2p_port_sends_goes_to_the_peer_delay_group() {
+        let mut clock = on(DelayMechanism::P2P, clock(2, false, 128, 5_000));
+        let out = clock.poll(0);
+        let request = out
+            .iter()
+            .find(|t| t.report == Some(Sent::PdelayReq(1)))
+            .expect("a Pdelay_Req at once");
+        assert_eq!(
+            (request.port, request.group),
+            (Port::Event, Group::PeerDelay)
+        );
+        let (header, message) = ptp::parse(&request.bytes).unwrap();
+        assert_eq!(header.message_type, ptp::PDELAY_REQ);
+        assert_eq!((header.correction, header.log_interval), (0, 0x7f));
+        assert_eq!(message, Message::PdelayReq { origin_ns: 0 });
+        // Sent as this clock's PTP 2.1: minor version 1, controlField 0.
+        assert_eq!((request.bytes[1], request.bytes[32]), (0x12, 0));
+        assert_eq!(request.bytes.len(), 54);
+
+        // Answering another port's request.
+        let asking = Header {
+            message_type: ptp::PDELAY_REQ,
+            domain: 0,
+            flags: 0,
+            correction: 77,
+            source: identity(9),
+            sequence_id: 500,
+            log_interval: 0x7f,
+        };
+        let req = ptp::write(&asking, &Message::PdelayReq { origin_ns: 0 }).unwrap();
+        let reply = clock.handle_message(&req, 1_000);
+        assert_eq!(reply.len(), 1);
+        assert_eq!(
+            (reply[0].port, reply[0].group),
+            (Port::Event, Group::PeerDelay)
+        );
+        assert_eq!(reply[0].report, Some(Sent::PdelayResp(500)));
+        let follow = clock.sent(Sent::PdelayResp(500), 3_000);
+        assert_eq!(follow.len(), 1);
+        assert_eq!(
+            (follow[0].port, follow[0].group),
+            (Port::General, Group::PeerDelay)
+        );
+        let (resp_header, resp) = ptp::parse(&reply[0].bytes).unwrap();
+        let (follow_header, follow_up) = ptp::parse(&follow[0].bytes).unwrap();
+        let (
+            Message::PdelayResp {
+                request_receipt_ns: t2,
+                requesting: r1,
+            },
+            Message::PdelayRespFollowUp {
+                response_origin_ns: t3,
+                requesting: r2,
+            },
+        ) = (resp, follow_up)
+        else {
+            panic!("{resp:?} {follow_up:?}")
+        };
+        assert_eq!((r1, r2), (identity(9), identity(9)));
+        // Not locked: on its own timescale, 5000 s at local 0.
+        assert_eq!((t2, t3), (5_000_000_001_000, 5_000_000_003_000));
+        assert!(resp_header.two_step());
+        assert_eq!((resp_header.correction, follow_header.correction), (0, 77));
+        assert_eq!(clock.peer_delay().requests_answered, 1);
+    }
+
+    /// One mechanism a link (IEEE 1588-2008 J.3.3, J.4.3; AES67-2023
+    /// A.2.3, notes): a P2P follower of an E2E master is not answered and
+    /// never locks; the master answers no Pdelay_Req and counts them, and
+    /// a P2P master answers no Delay_Req.
+    #[test]
+    fn ports_of_the_two_mechanisms_do_not_measure_each_other() {
+        let mut network = Network::new(vec![
+            clock(1, true, 128, 1_000),
+            on(DelayMechanism::P2P, clock(2, false, 128, 5_000)),
+        ]);
+        network.run(12.0);
+        assert_eq!(network.role(1), Role::Follower);
+        assert!(!network.clocks[1].status().locked());
+        assert_eq!(network.clocks[1].status().follower.path_delay_ns, None);
+        assert!(network.clocks[0].peer_delay().other_mechanism >= 11);
+        assert_eq!(network.clocks[0].peer_delay().requests_answered, 0);
+        assert!(network.clocks[1].peer_delay().responses_missing >= 10);
+
+        let mut network = Network::new(vec![
+            on(DelayMechanism::P2P, clock(1, true, 128, 1_000)),
+            clock(2, false, 128, 5_000),
+        ]);
+        network.run(12.0);
+        assert!(!network.clocks[1].status().locked());
+        assert!(!kinds(&network).contains(&ptp::DELAY_RESP));
+        assert!(network.clocks[0].peer_delay().other_mechanism >= 1);
+    }
+
+    /// portDS through management (IEEE 1588-2019 8.2.15.3.3, 8.2.15.4.4,
+    /// 8.2.15.4.5; 15.5.3.7.1): delayMechanism P2P (2), meanLinkDelay the
+    /// link measured, logMinPdelayReqInterval as configured; and the
+    /// follower's currentDS.meanPathDelay is the link delay (11.4.2 f).
+    /// One Pdelay_Req of `clock` at `at`, answered one-step by each of
+    /// `answers` (peer, link delay); then polled past the window.
+    fn pdelay_round(clock: &mut OrdinaryClock, at: i64, answers: &[(u8, i64)]) {
+        let out = clock.poll(at);
+        let (bytes, sequence) = out
+            .iter()
+            .find_map(|t| match t.report {
+                Some(Sent::PdelayReq(sequence)) => Some((t.bytes.clone(), sequence)),
+                _ => None,
+            })
+            .expect("a Pdelay_Req is due");
+        clock.sent(Sent::PdelayReq(sequence), at);
+        let (req, _) = ptp::parse(&bytes).unwrap();
+        for &(from, delay) in answers {
+            let header = ptp::Header {
+                message_type: ptp::PDELAY_RESP,
+                flags: 0,
+                correction: 0,
+                source: identity(from),
+                ..req
+            };
+            let resp = ptp::write(
+                &header,
+                &Message::PdelayResp {
+                    request_receipt_ns: 0,
+                    requesting: clock.config.identity,
+                },
+            )
+            .unwrap();
+            clock.handle_message(&resp, at + 2 * delay);
+        }
+        clock.poll(at + RESPONSE_WINDOW_TEST_NS);
+    }
+
+    const RESPONSE_WINDOW_TEST_NS: i64 = SECOND_NS;
+    const SECOND_NS: i64 = 1_000_000_000;
+
+    /// The delay the follower uses follows a change of peer at once (its
+    /// own filter emptied with the peer delay's), and is not taken from a
+    /// second responder; portDS.meanLinkDelay gives the delay in use while
+    /// answers are held.
+    #[test]
+    fn the_follower_uses_the_new_peers_delay_and_none_of_a_second_responder() {
+        use ptp::management::{id, PortDs};
+        // A request every 2 s: the poll ending one's window is not the
+        // next one's.
+        let mut base = clock(1, false, 128, 1_000);
+        base.config.log_min_pdelay_req_interval = 1;
+        let mut c = on(DelayMechanism::P2P, base);
+        let used = |c: &OrdinaryClock| c.status().follower.path_delay_ns;
+        let mut at = SECOND_NS;
+        let mut next = |c: &mut OrdinaryClock, answers: &[(u8, i64)]| {
+            pdelay_round(c, at, answers);
+            at += 2 * SECOND_NS;
+        };
+        for _ in 0..4 {
+            next(&mut c, &[(2, 300)]);
+        }
+        assert_eq!(used(&c), Some(300));
+        // Another peer, a longer link: used at once, not kept under 300.
+        next(&mut c, &[(3, 1_000)]);
+        assert_eq!(used(&c), Some(1_000));
+        // A second responder, then its 300 ns heard alone after the hold:
+        // never used; the follower keeps 1 000 throughout.
+        next(&mut c, &[(3, 1_000), (2, 300)]);
+        for _ in 0..16 {
+            next(&mut c, &[(3, 1_000)]);
+        }
+        next(&mut c, &[(2, 300)]);
+        assert_eq!(used(&c), Some(1_000));
+        assert_eq!(c.peer_delay().clean_rounds_needed, 15);
+        assert_eq!(c.peer_delay().mean_link_delay_ns, None);
+        let now = at;
+        let port = PortDs::parse(&management_data(
+            &c.handle_message(&management_get(0, id::PORT_DATA_SET), now),
+            id::PORT_DATA_SET,
+        ))
+        .unwrap();
+        assert_eq!(port.mean_link_delay, 1_000 << 16, "the delay in use");
+    }
+
+    #[test]
+    fn management_reads_the_peer_delay_fields() {
+        use ptp::management::{id, CurrentDs, PortDs, DELAY_MECHANISM_P2P};
+        let mut slow = clock(2, false, 128, 5_000);
+        slow.config.log_min_pdelay_req_interval = 1;
+        let mut network = Network::new(vec![
+            on(DelayMechanism::P2P, clock(1, true, 128, 1_000)),
+            on(DelayMechanism::P2P, slow),
+        ]);
+        network.run(12.0);
+        let now = network.now;
+        let ask = |clock: &mut OrdinaryClock, asked| {
+            management_data(&clock.handle_message(&management_get(0, asked), now), asked)
+        };
+        let master = PortDs::parse(&ask(&mut network.clocks[0], id::PORT_DATA_SET)).unwrap();
+        assert_eq!(master.delay_mechanism, DELAY_MECHANISM_P2P);
+        assert_eq!(master.mean_link_delay, PATH_NS << 16);
+        assert_eq!(master.log_min_pdelay_req_interval, 0);
+        let follower = PortDs::parse(&ask(&mut network.clocks[1], id::PORT_DATA_SET)).unwrap();
+        assert_eq!(follower.delay_mechanism, DELAY_MECHANISM_P2P);
+        assert_eq!(follower.mean_link_delay, PATH_NS << 16);
+        assert_eq!(follower.log_min_pdelay_req_interval, 1);
+        assert!((5..=7).contains(&network.clocks[1].peer_delay().requests_sent));
+        let current = CurrentDs::parse(&ask(&mut network.clocks[1], id::CURRENT_DATA_SET)).unwrap();
+        assert_eq!(current.mean_path_delay, PATH_NS << 16);
+    }
+
+    /// IEEE 1588-2008 J.3.2 and J.4.2's configurable ranges, at both ends
+    /// ([`PortIntervals`]): the Announce, Sync and Delay_Resp headers state
+    /// the intervals configured and the messages go at them; portDS gives
+    /// them through management; a clock that may serve listens
+    /// announceReceiptTimeout of its own Announce intervals first; the
+    /// follower keeps to the Delay_Req interval the master states.
+    #[test]
+    fn the_ieee_1588_default_profiles_take_their_ranges_at_each_end() {
+        use ptp::management::{id, PortDs};
+        // (logAnnounceInterval, logSyncInterval, logMinDelayReqInterval,
+        // announceReceiptTimeout)
+        for (profile, (announce, sync, delay_req, timeout)) in [
+            (PtpProfile::Ieee1588E2E, (0i8, -1i8, 0i8, 2u8)),
+            (PtpProfile::Ieee1588E2E, (4, 1, 5, 10)),
+            (PtpProfile::Ieee1588P2P, (0, -1, 0, 2)),
+            (PtpProfile::Ieee1588P2P, (4, 1, 5, 10)),
+        ] {
+            let configured = |last, master_capable| {
+                let mut config = config(last, master_capable, 128);
+                config.profile = profile;
+                config.intervals.log_announce_interval = Some(announce);
+                config.intervals.log_sync_interval = Some(sync);
+                config.intervals.log_min_delay_req_interval = Some(delay_req);
+                config.intervals.announce_receipt_timeout = Some(timeout);
+                OrdinaryClock::new(config, ClockModel::fixed(0, 1_000_000_000_000))
+            };
+            let what = format!("{profile:?} {announce} {sync} {delay_req} {timeout}");
+            let listen = i64::from(timeout) * (S << announce);
+            let listen = listen.max(6 * S);
+            let mut network = Network::new(vec![configured(1, true), configured(2, false)]);
+            // Not serving a moment before its listening ends; serving after.
+            network.run((listen - 50_000_000) as f64 / 1e9);
+            assert_ne!(
+                network.role(0),
+                Role::Master,
+                "{what}: listened {listen} ns"
+            );
+            network.run(0.1);
+            assert_eq!(network.role(0), Role::Master, "{what}");
+            // Followed and locked within 160 s; then measured over 320 s.
+            network.run(160.0);
+            assert!(network.clocks[1].status().locked(), "{what}: locked");
+            let served_from = network.sent.len();
+            let span_s = 320.0;
+            network.run(span_s);
+            assert_eq!(network.role(1), Role::Follower, "{what}");
+            assert!(network.clocks[1].status().locked(), "{what}");
+            let heard: Vec<Header> = network.sent[served_from..]
+                .iter()
+                .filter_map(|b| ptp::parse(b).ok().map(|(h, _)| h))
+                .collect();
+            let count = |kind| heard.iter().filter(|h| h.message_type == kind).count() as f64;
+            let logs = |kind| {
+                heard
+                    .iter()
+                    .filter(|h| h.message_type == kind)
+                    .map(|h| h.log_interval)
+                    .collect::<std::collections::BTreeSet<_>>()
+            };
+            let expected = |log: i8| span_s / 2f64.powi(log.into());
+            assert_eq!(logs(ptp::ANNOUNCE), [announce].into(), "{what}");
+            assert_eq!(logs(ptp::SYNC), [sync].into(), "{what}");
+            assert!(
+                (count(ptp::ANNOUNCE) - expected(announce)).abs() <= 1.0,
+                "{what}: {} Announces",
+                count(ptp::ANNOUNCE)
+            );
+            assert!(
+                (count(ptp::SYNC) - expected(sync)).abs() <= 1.0,
+                "{what}: {} Syncs",
+                count(ptp::SYNC)
+            );
+            if profile == PtpProfile::Ieee1588E2E {
+                assert_eq!(logs(ptp::DELAY_RESP), [delay_req].into(), "{what}");
+                // Once it holds a path delay, the follower asks at random
+                // with the interval stated as the mean (9.5.11.2): within
+                // half to twice the expected count here.
+                let asked = count(ptp::DELAY_REQ);
+                let mean = expected(delay_req);
+                assert!(
+                    asked >= mean / 2.0 && asked <= 2.0 * mean,
+                    "{what}: {asked} Delay_Reqs, about {mean}"
+                );
+            } else {
+                assert_eq!(count(ptp::DELAY_REQ), 0.0, "{what}");
+            }
+            let now = network.now;
+            for (index, clock) in network.clocks.iter_mut().enumerate() {
+                let reply = clock.handle_message(&management_get(0, id::PORT_DATA_SET), now);
+                let port = PortDs::parse(&management_data(&reply, id::PORT_DATA_SET)).unwrap();
+                assert_eq!(
+                    (
+                        port.log_announce_interval,
+                        port.log_sync_interval,
+                        port.log_min_delay_req_interval,
+                        port.announce_receipt_timeout
+                    ),
+                    (announce, sync, delay_req, timeout),
+                    "{what}: clock {index}"
+                );
+            }
+        }
+    }
+
+    /// [`PortIntervals`] given under a profile other than IEEE 1588's
+    /// default ones are not used (the service refuses them first), and a
+    /// value out of its range given straight to a clock is held to it.
+    #[test]
+    fn port_intervals_apply_under_the_ieee_1588_default_profiles_only() {
+        let mut aes67 = config(1, true, 128);
+        aes67.intervals.log_announce_interval = Some(3);
+        aes67.intervals.announce_receipt_timeout = Some(9);
+        assert_eq!(aes67.log_announce_interval(), 0);
+        assert_eq!(aes67.announce_receipt_timeout(), 4);
+        assert_eq!(aes67.log_sync_interval(), -3);
+        let mut j = aes67;
+        j.profile = PtpProfile::Ieee1588E2E;
+        assert_eq!(
+            (j.log_announce_interval(), j.announce_receipt_timeout()),
+            (3, 9)
+        );
+        j.intervals.log_announce_interval = Some(9);
+        j.intervals.log_sync_interval = Some(-7);
+        j.intervals.log_min_delay_req_interval = Some(-3);
+        j.intervals.announce_receipt_timeout = Some(200);
+        assert_eq!(
+            (
+                j.log_announce_interval(),
+                j.log_sync_interval(),
+                j.log_min_delay_req_interval(),
+                j.announce_receipt_timeout()
+            ),
+            (4, -1, 0, 10)
+        );
+        j.intervals = PortIntervals::default();
+        assert_eq!(
+            (
+                j.log_announce_interval(),
+                j.log_sync_interval(),
+                j.log_min_delay_req_interval(),
+                j.announce_receipt_timeout()
+            ),
+            (1, 0, 0, 3)
+        );
+    }
+
+    /// IEEE 1588-2008 J.3 and J.4 as delivered (J.3.2, J.4.2): Syncs once a
+    /// second (logSyncInterval 0), Announces every 2 s, receipt time-out
+    /// 3, the profile identifier in CLOCK_DESCRIPTION, E2E under J.3 and
+    /// P2P under J.4 by default.
+    #[test]
+    fn the_ieee_1588_default_profiles_serve_at_their_defaults() {
+        use ptp::management::{
+            id, parse_clock_description, PortDs, DEFAULT_E2E_PROFILE, DEFAULT_P2P_PROFILE,
+        };
+        for (profile, mechanism, profile_id) in [
+            (
+                PtpProfile::Ieee1588E2E,
+                DelayMechanism::E2E,
+                DEFAULT_E2E_PROFILE,
+            ),
+            (
+                PtpProfile::Ieee1588P2P,
+                DelayMechanism::P2P,
+                DEFAULT_P2P_PROFILE,
+            ),
+        ] {
+            let configured = |last, master_capable| {
+                let mut config = config(last, master_capable, 128);
+                config.profile = profile;
+                OrdinaryClock::new(config, ClockModel::fixed(0, 1_000_000_000_000))
+            };
+            let mut network = Network::new(vec![configured(1, true), configured(2, false)]);
+            network.run(30.0);
+            assert_eq!(network.role(1), Role::Follower, "{profile:?}");
+            assert!(network.clocks[1].status().locked(), "{profile:?}");
+            assert_eq!(network.clocks[0].peer_delay().mechanism, mechanism);
+            let syncs: Vec<Header> = network
+                .sent
+                .iter()
+                .filter_map(|b| ptp::parse(b).ok())
+                .filter(|(h, _)| h.message_type == ptp::SYNC)
+                .map(|(h, _)| h)
+                .collect();
+            assert!(syncs.iter().all(|h| h.log_interval == 0));
+            // Serving from about 6 s: one a second.
+            assert!(
+                (20..=26).contains(&syncs.len()),
+                "{profile:?}: {}",
+                syncs.len()
+            );
+            let announces = network
+                .sent
+                .iter()
+                .filter_map(|b| ptp::parse(b).ok())
+                .filter(|(h, _)| h.message_type == ptp::ANNOUNCE)
+                .map(|(h, _)| h.log_interval)
+                .collect::<Vec<_>>();
+            assert!(!announces.is_empty() && announces.iter().all(|&log| log == 1));
+            let now = network.now;
+            let ask = |clock: &mut OrdinaryClock, asked| {
+                management_data(&clock.handle_message(&management_get(0, asked), now), asked)
+            };
+            let port = PortDs::parse(&ask(&mut network.clocks[0], id::PORT_DATA_SET)).unwrap();
+            assert_eq!(port.log_sync_interval, 0);
+            assert_eq!(port.log_announce_interval, 1);
+            assert_eq!(port.announce_receipt_timeout, 3);
+            assert_eq!(port.delay_mechanism, mechanism.code());
+            let data = ask(&mut network.clocks[0], id::CLOCK_DESCRIPTION);
+            let description = parse_clock_description(&data).unwrap();
+            assert_eq!(description.profile, profile_id);
+        }
     }
 
     #[test]

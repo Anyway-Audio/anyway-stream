@@ -714,6 +714,10 @@ pub(crate) fn fields(asked: u16, data: &[u8]) -> Option<Vec<(&'static str, Value
             let profile = match d.profile {
                 management::AES67_PROFILE => Some("AES67 media profile"),
                 management::ST2059_2_PROFILE => Some("SMPTE ST 2059-2"),
+                management::DEFAULT_E2E_PROFILE => {
+                    Some("IEEE 1588 default (delay request-response)")
+                }
+                management::DEFAULT_P2P_PROFILE => Some("IEEE 1588 default (peer-to-peer)"),
                 _ => None,
             };
             let lossy = |b: &[u8]| Text(shown(&String::from_utf8_lossy(b)).to_string());

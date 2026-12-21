@@ -109,6 +109,12 @@ pub mod error {
 pub const AES67_PROFILE: [u8; 6] = [0x00, 0x0b, 0x5e, 0x00, 0x01, 0x00];
 /// The profile identifier of SMPTE ST 2059-2 (ST 2059-2:2021 6.1).
 pub const ST2059_2_PROFILE: [u8; 6] = [0x68, 0x97, 0xe8, 0x00, 0x01, 0x00];
+/// The profile identifier of IEEE 1588-2008's delay request-response
+/// default profile (J.3.1).
+pub const DEFAULT_E2E_PROFILE: [u8; 6] = [0x00, 0x1b, 0x19, 0x00, 0x01, 0x00];
+/// The profile identifier of IEEE 1588-2008's peer-to-peer default
+/// profile (J.4.1).
+pub const DEFAULT_P2P_PROFILE: [u8; 6] = [0x00, 0x1b, 0x19, 0x00, 0x02, 0x00];
 
 /// The one TLV a management message carries (IEEE 1588-2019 15.4.1.7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -539,6 +545,8 @@ pub mod port_state {
 /// delayMechanism value for the delay request-response mechanism
 /// (IEEE 1588-2019 8.2.15.4.4, Table 21).
 pub const DELAY_MECHANISM_E2E: u8 = 0x01;
+/// delayMechanism value for the peer-to-peer delay mechanism (Table 21).
+pub const DELAY_MECHANISM_P2P: u8 = 0x02;
 
 /// The data field of PORT_DATA_SET (IEEE 1588-2019 15.5.3.7.1, Table 90).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

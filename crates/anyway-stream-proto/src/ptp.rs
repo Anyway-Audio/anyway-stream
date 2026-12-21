@@ -3,8 +3,11 @@
 
 //! IEEE 1588-2008 (PTPv2) messages over UDP/IPv4.
 //!
-//! Covers the messages an end-to-end ordinary clock exchanges: Announce,
-//! Sync, Follow_Up, Delay_Req and Delay_Resp. Other message types parse to
+//! Covers the messages an ordinary clock exchanges: Announce, Sync,
+//! Follow_Up, Delay_Req and Delay_Resp (the delay request-response
+//! mechanism), and Pdelay_Req, Pdelay_Resp and Pdelay_Resp_Follow_Up (the
+//! peer-to-peer delay mechanism, IEEE 1588-2008 11.4; 1588-2019 11.4).
+//! Other message types parse to
 //! [`Message::Other`]; PTP management messages (IEEE 1588-2019 clause 15)
 //! are read and written by [`management`]. Times are nanoseconds on the PTP timescale (TAI) held
 //! in an `i64`, which is good until the year 2262.
@@ -17,8 +20,13 @@ use core::net::Ipv4Addr;
 pub const EVENT_PORT: u16 = 319;
 /// Port for general messages (Announce, Follow_Up, Delay_Resp).
 pub const GENERAL_PORT: u16 = 320;
-/// The primary PTP multicast group.
+/// The primary PTP multicast group: every message but the peer delay
+/// mechanism's.
 pub const MULTICAST: Ipv4Addr = Ipv4Addr::new(224, 0, 1, 129);
+/// The group of the peer delay mechanism's messages (Pdelay_Req,
+/// Pdelay_Resp, Pdelay_Resp_Follow_Up) over UDP/IPv4 (IEEE 1588-2008
+/// Annex D, Table D.2; 1588-2019 Annex C): link-local, never routed.
+pub const PDELAY_MULTICAST: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 107);
 
 /// Length of the PTP common header, in bytes.
 pub const HEADER_LEN: usize = 34;
@@ -29,10 +37,16 @@ pub const FLAG_TWO_STEP: u16 = 0x0200;
 pub const SYNC: u8 = 0x0;
 /// `messageType` of a Delay_Req message.
 pub const DELAY_REQ: u8 = 0x1;
+/// `messageType` of a Pdelay_Req message (an event message).
+pub const PDELAY_REQ: u8 = 0x2;
+/// `messageType` of a Pdelay_Resp message (an event message).
+pub const PDELAY_RESP: u8 = 0x3;
 /// `messageType` of a Follow_Up message.
 pub const FOLLOW_UP: u8 = 0x8;
 /// `messageType` of a Delay_Resp message.
 pub const DELAY_RESP: u8 = 0x9;
+/// `messageType` of a Pdelay_Resp_Follow_Up message (a general message).
+pub const PDELAY_RESP_FOLLOW_UP: u8 = 0xa;
 /// `messageType` of an Announce message.
 pub const ANNOUNCE: u8 = 0xb;
 /// `messageType` of a PTP management message (see [`management`]).
@@ -175,7 +189,9 @@ fn write_timestamp_ns(ns: i64, out: &mut [u8]) {
 /// The common header of a PTP message (IEEE 1588-2008, 13.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Header {
-    /// The `messageType` nibble: one of [`SYNC`], [`DELAY_REQ`], [`FOLLOW_UP`], [`DELAY_RESP`], [`ANNOUNCE`], or another.
+    /// The `messageType` nibble: one of [`SYNC`], [`DELAY_REQ`],
+    /// [`PDELAY_REQ`], [`PDELAY_RESP`], [`FOLLOW_UP`], [`DELAY_RESP`],
+    /// [`PDELAY_RESP_FOLLOW_UP`], [`ANNOUNCE`], or another.
     pub message_type: u8,
     /// The PTP domain number.
     pub domain: u8,
@@ -192,7 +208,7 @@ pub struct Header {
 }
 
 impl Header {
-    /// The correction field in whole nanoseconds.
+    /// The correction field in whole nanoseconds (rounded down).
     pub fn correction_ns(&self) -> i64 {
         self.correction >> 16
     }
@@ -283,6 +299,29 @@ pub enum Message {
     },
     /// An Announce.
     Announce(Announce),
+    /// A Pdelay_Req (IEEE 1588-2008 13.9; 1588-2019 13.9).
+    PdelayReq {
+        /// Its `originTimestamp`: 0 or an estimate of its departure,
+        /// which no receiver acts on (11.4.3 a; 2019 11.4.2 a).
+        origin_ns: i64,
+    },
+    /// A Pdelay_Resp (13.10).
+    PdelayResp {
+        /// `requestReceiptTimestamp`: when the responder received the
+        /// Pdelay_Req (t2), or 0 when the responder gives only the
+        /// turnaround in the correction field.
+        request_receipt_ns: i64,
+        /// The port whose Pdelay_Req this answers.
+        requesting: PortIdentity,
+    },
+    /// A Pdelay_Resp_Follow_Up (13.11).
+    PdelayRespFollowUp {
+        /// `responseOriginTimestamp`: when the Pdelay_Resp left the
+        /// responder (t3), or 0 as for [`Message::PdelayResp`].
+        response_origin_ns: i64,
+        /// The port whose Pdelay_Req this answers.
+        requesting: PortIdentity,
+    },
     /// Any other message type, which is not read further.
     Other,
 }
@@ -318,9 +357,12 @@ pub(crate) fn parse_header(buf: &[u8]) -> Result<(Header, usize), PtpError> {
 /// Parses one PTPv2 message. Fails when it is shorter than its header or
 /// its stated length needs, is not version 2, or carries a timestamp out
 /// of range ([`PtpError::TimestampOutOfRange`]) that a receiver uses: a
-/// one-step Sync's, a Follow_Up's or a Delay_Resp's. An unused one out of
-/// range (an Announce's or Delay_Req's origin, a two-step Sync's) reads
-/// as 0.
+/// one-step Sync's, a Follow_Up's, a Delay_Resp's, a Pdelay_Resp's or a
+/// Pdelay_Resp_Follow_Up's. An unused one out of range (an Announce's,
+/// Delay_Req's or Pdelay_Req's origin, a two-step Sync's) reads as 0.
+/// The three peer delay messages are 54 octets each (Tables 29 to 31; the
+/// Pdelay_Req's last 10 reserved, so that it is as long as the answer);
+/// a shorter one is [`PtpError::Truncated`].
 pub fn parse(buf: &[u8]) -> Result<(Header, Message), PtpError> {
     let (header, length) = parse_header(buf)?;
     let body = &buf[HEADER_LEN..length];
@@ -362,6 +404,26 @@ pub fn parse(buf: &[u8]) -> Result<(Header, Message), PtpError> {
                 requesting: PortIdentity::read(&body[10..20]),
             }
         }
+        PDELAY_REQ => {
+            need(20)?;
+            Message::PdelayReq {
+                origin_ns: unused_timestamp_ns(body),
+            }
+        }
+        PDELAY_RESP => {
+            need(20)?;
+            Message::PdelayResp {
+                request_receipt_ns: read_timestamp_ns(body)?,
+                requesting: PortIdentity::read(&body[10..20]),
+            }
+        }
+        PDELAY_RESP_FOLLOW_UP => {
+            need(20)?;
+            Message::PdelayRespFollowUp {
+                response_origin_ns: read_timestamp_ns(body)?,
+                requesting: PortIdentity::read(&body[10..20]),
+            }
+        }
         ANNOUNCE => {
             need(30)?;
             let mut grandmaster = [0u8; 8];
@@ -385,6 +447,8 @@ pub fn parse(buf: &[u8]) -> Result<(Header, Message), PtpError> {
 }
 
 /// Serialises a message. `header.message_type` is taken from `message`.
+/// controlField is written as IEEE 1588-2008 Table 23 has it (5, "all
+/// others", for the peer delay messages).
 ///
 /// Returns `None` for [`Message::Other`], which has no defined body.
 pub fn write(header: &Header, message: &Message) -> Option<Vec<u8>> {
@@ -394,6 +458,9 @@ pub fn write(header: &Header, message: &Message) -> Option<Vec<u8>> {
         Message::FollowUp { .. } => (FOLLOW_UP, 2, 10),
         Message::DelayResp { .. } => (DELAY_RESP, 3, 20),
         Message::Announce(_) => (ANNOUNCE, 5, 30),
+        Message::PdelayReq { .. } => (PDELAY_REQ, 5, 20),
+        Message::PdelayResp { .. } => (PDELAY_RESP, 5, 20),
+        Message::PdelayRespFollowUp { .. } => (PDELAY_RESP_FOLLOW_UP, 5, 20),
         Message::Other => return None,
     };
     let length = HEADER_LEN + body_len;
@@ -411,8 +478,19 @@ pub fn write(header: &Header, message: &Message) -> Option<Vec<u8>> {
 
     let body = &mut out[HEADER_LEN..];
     match message {
-        Message::Sync { origin_ns } | Message::DelayReq { origin_ns } => {
-            write_timestamp_ns(*origin_ns, body)
+        Message::Sync { origin_ns }
+        | Message::DelayReq { origin_ns }
+        | Message::PdelayReq { origin_ns } => write_timestamp_ns(*origin_ns, body),
+        Message::PdelayResp {
+            request_receipt_ns: ns,
+            requesting,
+        }
+        | Message::PdelayRespFollowUp {
+            response_origin_ns: ns,
+            requesting,
+        } => {
+            write_timestamp_ns(*ns, body);
+            requesting.write(&mut body[10..20]);
         }
         Message::FollowUp { precise_origin_ns } => write_timestamp_ns(*precise_origin_ns, body),
         Message::DelayResp {
@@ -563,6 +641,21 @@ mod tests {
                 },
             ),
             (ANNOUNCE, Message::Announce(announce)),
+            (PDELAY_REQ, Message::PdelayReq { origin_ns: NOW_NS }),
+            (
+                PDELAY_RESP,
+                Message::PdelayResp {
+                    request_receipt_ns: NOW_NS,
+                    requesting: header(0).source,
+                },
+            ),
+            (
+                PDELAY_RESP_FOLLOW_UP,
+                Message::PdelayRespFollowUp {
+                    response_origin_ns: NOW_NS + 1,
+                    requesting: header(0).source,
+                },
+            ),
         ];
         for (message_type, message) in cases {
             let bytes = write(&header(message_type), &message).unwrap();
@@ -594,6 +687,80 @@ mod tests {
         );
         assert_eq!(&bytes[30..34], &[0xbe, 0xef, 0x00, 0xfd]);
         assert_eq!(&bytes[34..], &[0, 0, 0, 0, 0, 5, 0, 0, 0, 7]);
+    }
+
+    /// IEEE 1588-2008 Tables 29 to 31 (13.9 to 13.11): each peer delay
+    /// message is 54 octets, controlField 5 (Table 23), the timestamp at
+    /// 34 and the requesting port at 44 (the Pdelay_Req's 10 there
+    /// reserved, zero).
+    #[test]
+    fn peer_delay_layouts_match_the_standard() {
+        let requester = PortIdentity {
+            clock: ClockIdentity([0x02, 0, 0, 0xff, 0xfe, 0x12, 0x34, 0x56]),
+            port: 7,
+        };
+        let cases = [
+            (
+                Message::PdelayReq {
+                    origin_ns: 5_000_000_007,
+                },
+                0x02,
+                [0u8; 10],
+            ),
+            (
+                Message::PdelayResp {
+                    request_receipt_ns: 5_000_000_007,
+                    requesting: requester,
+                },
+                0x03,
+                [0x02, 0, 0, 0xff, 0xfe, 0x12, 0x34, 0x56, 0, 7],
+            ),
+            (
+                Message::PdelayRespFollowUp {
+                    response_origin_ns: 5_000_000_007,
+                    requesting: requester,
+                },
+                0x0a,
+                [0x02, 0, 0, 0xff, 0xfe, 0x12, 0x34, 0x56, 0, 7],
+            ),
+        ];
+        for (message, kind, tail) in cases {
+            let bytes = write(&header(kind), &message).unwrap();
+            assert_eq!(bytes.len(), 54, "{message:?}");
+            assert_eq!(bytes[0], kind);
+            assert_eq!(&bytes[2..4], &[0, 54]);
+            assert_eq!(bytes[32], 5, "controlField");
+            assert_eq!(&bytes[34..44], &[0, 0, 0, 0, 0, 5, 0, 0, 0, 7]);
+            assert_eq!(&bytes[44..54], &tail);
+            assert_eq!(parse(&bytes), Ok((header(kind), message)));
+            // 44 octets (no requesting port, or no reserved field) is short.
+            let mut short = bytes[..44].to_vec();
+            short[2..4].copy_from_slice(&44u16.to_be_bytes());
+            assert_eq!(parse(&short), Err(PtpError::Truncated), "{message:?}");
+        }
+        // The answers' timestamps are used: out of range, refused. The
+        // request's is not: it reads as 0.
+        for kind in [PDELAY_RESP, PDELAY_RESP_FOLLOW_UP] {
+            let message = match kind {
+                PDELAY_RESP => Message::PdelayResp {
+                    request_receipt_ns: 0,
+                    requesting: requester,
+                },
+                _ => Message::PdelayRespFollowUp {
+                    response_origin_ns: 0,
+                    requesting: requester,
+                },
+            };
+            let mut bytes = write(&header(kind), &message).unwrap();
+            bytes[40..44].copy_from_slice(&1_000_000_000u32.to_be_bytes());
+            assert_eq!(parse(&bytes), Err(PtpError::TimestampOutOfRange));
+        }
+        let mut bytes = write(&header(PDELAY_REQ), &Message::PdelayReq { origin_ns: 0 }).unwrap();
+        bytes[34..40].copy_from_slice(&[0xff; 6]);
+        assert_eq!(
+            parse(&bytes).unwrap().1,
+            Message::PdelayReq { origin_ns: 0 }
+        );
     }
 
     #[test]
