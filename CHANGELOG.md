@@ -43,6 +43,17 @@ kernel's interface and the NMEA formats, not from linuxptp's code
   anyway-stream now depends on anyway-ptp-servo, which is therefore
   published, before anyway-stream (docs/RELEASING.md).
 
+### Added: `anyway ptp query`, a read-only PTP management query
+
+`anyway ptp query [WHAT]...` sends PTP management GETs (IEEE 1588 clause
+15) to the PTP group, or with `--to` to one clock, on `--domain` (default
+0), and prints each clock's DEFAULT_DATA_SET, CURRENT_DATA_SET,
+PARENT_DATA_SET, TIME_PROPERTIES_DATA_SET, PORT_DATA_SET and
+CLOCK_DESCRIPTION, and any MANAGEMENT_ERROR_STATUS refusal by name;
+`--json` for one JSON object, `--timeout-ms` for the wait. GET only: it
+never sends SET or COMMAND and serves no time. See
+[COMMAND.md](docs/COMMAND.md#anyway-ptp-query-what).
+
 ### Added: anyway-ptp-servo, PTP clock servos with a simulator and log replay
 
 A new crate (published from the next release, as `anyway phc` uses it), for stage 4 of the
