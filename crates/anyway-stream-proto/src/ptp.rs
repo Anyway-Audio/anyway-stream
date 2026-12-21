@@ -39,6 +39,7 @@ pub const ANNOUNCE: u8 = 0xb;
 pub const MANAGEMENT: u8 = 0xd;
 
 pub mod management;
+pub mod quality;
 
 /// Why a PTP message could not be read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
