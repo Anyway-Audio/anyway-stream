@@ -23,6 +23,32 @@ antenna siting and 802.1X; and opening the routing page by IP address from a
 Flatpak browser. Documentation only; claims not tested here are marked
 UNVERIFIED.
 
+### Added: `anyway ptp query`, a read-only PTP management query
+
+`anyway ptp query [WHAT]...` sends PTP management GETs (IEEE 1588 clause
+15) to the PTP group, or with `--to` to one clock, on `--domain` (default
+0), and prints each clock's DEFAULT_DATA_SET, CURRENT_DATA_SET,
+PARENT_DATA_SET, TIME_PROPERTIES_DATA_SET, PORT_DATA_SET and
+CLOCK_DESCRIPTION, and any MANAGEMENT_ERROR_STATUS refusal by name;
+`--json` for one JSON object, `--timeout-ms` for the wait. GET only: it
+never sends SET or COMMAND and serves no time. See
+[COMMAND.md](docs/COMMAND.md#anyway-ptp-query-what).
+
+### Added: anyway-ptp-servo, PTP clock servos with a simulator and log replay
+
+A new crate, not published yet (`publish = false`), for stage 4 of the
+Rust PTP plan: one `Servo` trait, a PI servo meant to behave as linuxptp's
+`pi` servo with its defaults (the control for A-B-A comparisons) and a
+Kalman servo (the default), with no I/O; the servos and the delay filter
+build without `std` or `alloc`. With `std`: a simulator (crystal and TCXO
+oscillators from Allan deviation, temperature steps, path delay variation,
+asymmetry, loss, path and leader steps, outages, PPS), the figures of the
+study (offset RMS, p99, peak, MTIE, TDEV, lock and recovery times,
+holdover error against its prediction), and a replay of recorded ptp4l,
+ts2phc and phc2sys logs through both servos. The `anyway-servo` tool runs
+both; `crates/anyway-ptp-servo/RESULTS.md` has the simulated figures,
+checked against the code in CI. Nothing in Anyway Stream uses it yet.
+
 ### Added: hardware PTP timestamps (Linux)
 
 On a network card with a PTP hardware clock (Raspberry Pi 5, CM4, CM5
