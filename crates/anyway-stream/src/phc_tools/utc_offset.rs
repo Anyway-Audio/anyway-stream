@@ -167,6 +167,12 @@ impl UtcOffset {
     }
 }
 
+/// Seconds of margin at each end of the time a leap second is armed in
+/// the kernel ([`LeapTable::due`]): room for the PHC and the system clock
+/// to disagree by up to this much at the start, before the first reading
+/// steps the system clock to the PHC.
+pub const LEAP_ARM_MARGIN_S: i64 = 10;
+
 /// A leap second for the kernel to make at the end of the UTC day.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Leap {
@@ -241,16 +247,27 @@ impl LeapTable {
             .map(|(_, _, offset)| offset)
     }
 
-    /// The leap second due at the end of the UTC day holding Unix time
-    /// `unix`, as the kernel is to be told it (`STA_INS` or `STA_DEL`,
-    /// which act at the next UTC midnight): `None` on any other day, or
-    /// when the table has expired.
+    /// The leap second to have armed in the kernel at Unix time `unix`
+    /// (`STA_INS` or `STA_DEL`, which act at the next UTC midnight): from
+    /// [`LEAP_ARM_MARGIN_S`] into the last UTC day before it until
+    /// [`LEAP_ARM_MARGIN_S`] after the midnight it falls at; `None` at any
+    /// other time, or when the table has expired.
+    ///
+    /// The margins are for a `unix` read from another clock than the one
+    /// the kernel keeps (the PHC's, while the system clock is still being
+    /// pulled in): armed at the PHC's first seconds of the last day while
+    /// the system clock is still on the day before, the kernel would make
+    /// the leap a day early; disarmed at the PHC's first seconds after the
+    /// leap while the system clock has not reached midnight yet, the
+    /// kernel would never make it. Armed after the kernel made the leap,
+    /// it does nothing: the kernel makes one leap per arming and waits for
+    /// the bit to be cleared.
     pub fn due(&self, unix: i64) -> Leap {
         if unix >= self.expires_unix {
             return Leap::None;
         }
         for (from, prev, offset) in self.changes() {
-            if (from - 86_400..from).contains(&unix) {
+            if (from - 86_400 + LEAP_ARM_MARGIN_S..from + LEAP_ARM_MARGIN_S).contains(&unix) {
                 return match offset.cmp(&prev) {
                     std::cmp::Ordering::Greater => Leap::Insert,
                     std::cmp::Ordering::Less => Leap::Delete,
@@ -259,6 +276,18 @@ impl LeapTable {
             }
         }
         Leap::None
+    }
+
+    /// Whether Unix time `unix` is in the [`LEAP_ARM_MARGIN_S`] after
+    /// the midnight a leap second fell at, where [`LeapTable::due`] still
+    /// gives the leap: then a leap already armed is kept (the system
+    /// clock may not have reached midnight), but none is to be armed
+    /// afresh, as the kernel would make it at the next midnight, a day
+    /// late.
+    pub fn just_after_leap(&self, unix: i64) -> bool {
+        self.changes()
+            .filter(|&(_, prev, offset)| prev != offset)
+            .any(|(from, _, _)| (from..from + LEAP_ARM_MARGIN_S).contains(&unix))
     }
 
     /// Whether TAI second `tai` is within `margin` seconds of a leap
@@ -360,10 +389,25 @@ mod tests {
     #[test]
     fn a_leap_second_is_due_only_on_its_last_day() {
         let t = LeapTable::parse(LIST).unwrap();
-        assert_eq!(t.due(L2017 - 86_401), Leap::None);
-        assert_eq!(t.due(L2017 - 86_400), Leap::Insert);
+        let m = LEAP_ARM_MARGIN_S;
+        assert_eq!(m, 10);
+        // Not in the first seconds of the last day: a system clock still
+        // on the day before would make the leap a day early.
+        assert_eq!(t.due(L2017 - 86_400), Leap::None);
+        assert_eq!(t.due(L2017 - 86_400 + m - 1), Leap::None);
+        assert_eq!(t.due(L2017 - 86_400 + m), Leap::Insert);
         assert_eq!(t.due(L2017 - 1), Leap::Insert);
-        assert_eq!(t.due(L2017), Leap::None);
+        // Still in the first seconds after midnight: a system clock not
+        // yet there would lose the leap.
+        assert_eq!(t.due(L2017), Leap::Insert);
+        assert_eq!(t.due(L2017 + m - 1), Leap::Insert);
+        assert_eq!(t.due(L2017 + m), Leap::None);
+        // Those seconds after midnight are known, so that nothing is
+        // armed afresh in them.
+        assert!(!t.just_after_leap(L2017 - 1));
+        assert!(t.just_after_leap(L2017));
+        assert!(t.just_after_leap(L2017 + m - 1));
+        assert!(!t.just_after_leap(L2017 + m));
         // 1972-01-01, the first entry, has no figure before it: no leap.
         assert_eq!(t.due(63_072_000 - 10), Leap::None);
         let del = LeapTable {
@@ -371,6 +415,9 @@ mod tests {
             expires_unix: 2_000_000,
         };
         assert_eq!(del.due(999_999), Leap::Delete);
+        assert_eq!(del.due(1_000_000 - 86_400 + 9), Leap::None);
+        assert_eq!(del.due(1_000_009), Leap::Delete);
+        assert_eq!(del.due(1_000_010), Leap::None);
         let expired = LeapTable {
             expires_unix: 999_000,
             ..del.clone()

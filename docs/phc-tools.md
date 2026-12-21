@@ -45,6 +45,31 @@ sudo anyway phc sys --phc eth0            # or /dev/ptp0, or 0
   servo crate's defaults, which assume a frequency sixty times steadier
   and let the offset wander by hundreds of ns on a Raspberry Pi 5 (see
   `phc_tools::CRYSTAL_RWFM_ADEV_1S` for the measurement).
+  `--oscillator` (on `sys` and `gnss`) picks another model:
+
+  | `--oscillator` | White FM, ADEV at 1 s | Random-walk FM, ADEV at 1 s | From |
+  |---|---|---|---|
+  | `crystal` (default) | 1 × 10⁻⁹ | 3 × 10⁻⁹ | measured on a Raspberry Pi 5 |
+  | `tcxo` | 3 × 10⁻¹⁰ | 3 × 10⁻¹⁰ | typical, not measured; class 7 capped at 20 s (see holdover under `gnss`) |
+  | `ocxo` | 1 × 10⁻¹⁰ | 1 × 10⁻¹¹ | typical, not measured; class 7 capped at 20 s (see holdover under `gnss`) |
+  | `WFM,RWFM` | as given | as given | your own measurement |
+
+  The TCXO and OCXO figures are for the class, from published datasheet
+  figures (Meinberg's oscillator table for the 24 h free-running drift,
+  taken as a random walk; SiTime's SiT5356 Super-TCXO and Micro Crystal's
+  standard OCXO for the short term; the sources are in
+  `phc_tools::Oscillator`). Give your part's own numbers when you have
+  them.
+
+  Choosing: a model steadier than the clock is the worse mistake. On a
+  clock that wanders more than about three times the crystal model (a
+  Raspberry Pi running hot, its frequency moving with load and
+  temperature), the PI servo (`--servo pi`) follows it more closely than
+  the Kalman servo. Measure the free clock's Allan deviation (replay a
+  run through `anyway-servo`, or `anyway phc offset` while nothing
+  steers), take a model at or a little above it, and if the clock's
+  wander changes beyond that, use PI. The Kalman servo's advantage is
+  holdover: PI states no bound, so `gnss` with PI has no class 7.
 * Refuses while chronyd, ntpd, ntpsec, openntpd, systemd-timesyncd,
   timemaster, phc2sys or another `anyway phc sys` runs: two programs
   steering one clock fight. `--alongside` runs anyway.
@@ -56,16 +81,27 @@ sudo anyway phc sys --phc eth0            # or /dev/ptp0, or 0
   that keeps UTC.
 * Leap seconds: it never steps the system clock for one itself. With the
   figure from the leap-second file, it arms the kernel for the leap due
-  at the end of the UTC day (`STA_INS` or `STA_DEL`, set only on that
-  last day, at the card's UTC time) and the kernel inserts or deletes
-  the second at midnight. The figure is looked up at each reading's PHC
-  time (not at the system clock's, which it steers), and readings within
-  2 s of the leap's edge, or where the figure changed, are passed over
-  (`passed_over` on the status line), so the servo never sees the
-  second. At the start it clears a leap another program armed; the table
-  arms its own again at once if one is due. With the figure from
-  `--utc-offset` or the kernel, it arms nothing: leap seconds are then
-  not followed.
+  at the end of the UTC day (`STA_INS` or `STA_DEL`, set on that last
+  day, at the card's UTC time) and the kernel inserts or deletes the
+  second at midnight. It arms from 10 s into the last day and disarms
+  10 s after midnight, so that a system clock still seconds off the card's
+  at the start can neither have the leap made a day early nor lose it. In
+  those 10 s after midnight it only keeps a leap it armed before
+  midnight and never arms one afresh (started then, it would arm a leap
+  the kernel makes at the next midnight, a day late); and when it stops
+  after a leap's midnight it clears the arming it made.
+  The figure is looked up at each reading's PHC time (not at the system
+  clock's, which it steers), and readings within 2 s of the leap's edge,
+  or where the figure changed, are passed over (`passed_over` on the
+  status line), so the servo never sees the second. At the start it
+  clears a leap left armed (stale, as nothing else steers the clock); the
+  table arms its own again at once if one is due. It clears only a leap
+  it armed itself: with `--alongside` a leap another program (chronyd,
+  say) armed is left alone, at the start and after. With the figure from
+  `--utc-offset` or the kernel, it arms nothing: a figure given by hand
+  stays, so after a leap second the system clock is left 1 s off UTC
+  until it is run again with the new figure (the kernel's figure moves
+  with a leap the kernel makes, if another program armed it).
 * Prints a line a second (`state`, `offset_ns`, `freq_ppb`, `method`,
   `window_ns`, `utc_offset`, `utc_offset_source`, steps, failures). States:
   `starting`, `locking`, `locked`, `holdover` (readings failing for 3 s).
@@ -149,9 +185,40 @@ sudo anyway phc gnss --phc eth0 --pin 0 --channel 0 --nmea-serial /dev/ttyAMA0 -
   * holdover: class 7 while the servo's own bound on the error (3σ, the
     Kalman servo's) is within `--holdover-limit-ns` (1000) and for at
     most `--holdover-max-s` (4 h); accuracy from that bound; variance
-    unknown. With the crystal model the bound passes 1000 ns about 20 s
-    into holdover, so class 7 is short unless `--holdover-limit-ns` is
-    raised for a steadier oscillator. The PI servo has no bound, and
+    unknown. How fast the bound grows is the oscillator model's
+    (`--oscillator`). In the simulated holdover of the tests (a clock
+    locked for 90 s, then no pulses) the bound was, at 60 s and 300 s:
+    crystal 4708 and 47 920 ns, `tcxo` 510 and 4875 ns, `ocxo` 71 and
+    356 ns. So at the default 1000 ns limit the bound allows class 7 for
+    about 20 s with the crystal model, between one and five minutes with
+    the TCXO figures, and longer with `ocxo`; with the crystal model on a
+    TCXO board the bound is pessimistic.
+
+    These bounds assume the frequency does not step when holdover starts.
+    It may: the antenna lost as the board's temperature changes, say. In
+    the tests' simulation with the TCXO figures (locked 300 s, then no
+    pulses, a 1000 ns limit), class 7 lasted 102 s and the true error at
+    its end was 52 ns with no step, 1072 ns with a 10 ppb step and
+    2092 ns with 20 ppb. With the OCXO figures it is worse, as the bound
+    grows slowly: class 7 lasted 912 s, and with a 10 ppb step the error
+    passed the bound within 2 s and reached 9138 ns. So until holdover
+    has been measured, both presets, `--oscillator tcxo` and
+    `--oscillator ocxo`, state class 7 for at most 20 s from the last
+    pulse, whatever `--holdover-max-s` says: about the crystal model's
+    own time in class 7, so a preset steers better than the crystal
+    model but never claims class 7 for longer (20 s × 50 ppb is 1000 ns,
+    so a step of up to about 50 ppb, the most a cheap TCXO is judged
+    likely to show, stays near the limit by arithmetic; not simulated).
+    Once you have measured holdover (below), give the figures as numbers
+    (`--oscillator 3e-10,3e-10` for the TCXO's, `1e-10,1e-11` for the
+    OCXO's) to lift the cap: numbers are not capped, and the same step
+    limit holds for them. Before trusting class 7, measure holdover itself: lock, cut the
+    PPS to the card for 5 to 10 minutes, and compare the free-running
+    error, against a reference that keeps running (the receiver's own
+    pulse on another input, or a second clock), with the bound stated
+    over those minutes. An Allan
+    deviation alone is not enough: it says nothing of a step when the
+    pulses stop. The PI servo has no bound, and
     observing has no servo: with them there is no holdover, the clock goes
     straight to free running (with PI still on its holdover frequency);
   * otherwise free running: 248, 0xFE, 0xFFFF.
