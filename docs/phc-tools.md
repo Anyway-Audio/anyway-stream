@@ -50,7 +50,7 @@ sudo anyway phc sys --phc eth0            # or /dev/ptp0, or 0
   | `--oscillator` | White FM, ADEV at 1 s | Random-walk FM, ADEV at 1 s | From |
   |---|---|---|---|
   | `crystal` (default) | 1 × 10⁻⁹ | 3 × 10⁻⁹ | measured on a Raspberry Pi 5 |
-  | `tcxo` | 3 × 10⁻¹⁰ | 3 × 10⁻¹⁰ | typical, not measured |
+  | `tcxo` | 3 × 10⁻¹⁰ | 3 × 10⁻¹⁰ | typical, not measured; class 7 capped at 20 s (see holdover under `gnss`) |
   | `ocxo` | 1 × 10⁻¹⁰ | 1 × 10⁻¹¹ | typical, not measured |
   | `WFM,RWFM` | as given | as given | your own measurement |
 
@@ -85,7 +85,11 @@ sudo anyway phc sys --phc eth0            # or /dev/ptp0, or 0
   day, at the card's UTC time) and the kernel inserts or deletes the
   second at midnight. It arms from 10 s into the last day and disarms
   10 s after midnight, so that a system clock still seconds off the card's
-  at the start can neither have the leap made a day early nor lose it.
+  at the start can neither have the leap made a day early nor lose it. In
+  those 10 s after midnight it only keeps a leap it armed before
+  midnight and never arms one afresh (started then, it would arm a leap
+  the kernel makes at the next midnight, a day late); and when it stops
+  after a leap's midnight it clears the arming it made.
   The figure is looked up at each reading's PHC time (not at the system
   clock's, which it steers), and readings within 2 s of the leap's edge,
   or where the figure changed, are passed over (`passed_over` on the
@@ -185,10 +189,33 @@ sudo anyway phc gnss --phc eth0 --pin 0 --channel 0 --nmea-serial /dev/ttyAMA0 -
     (`--oscillator`). In the simulated holdover of the tests (a clock
     locked for 90 s, then no pulses) the bound was, at 60 s and 300 s:
     crystal 4708 and 47 920 ns, `tcxo` 510 and 4875 ns, `ocxo` 71 and
-    356 ns. So at the default 1000 ns limit class 7 lasts about 20 s with
-    the crystal model, between one and five minutes with `tcxo` (the
-    TimeHAT), and longer with `ocxo`; with the crystal model on a TCXO
-    board the bound is pessimistic. The PI servo has no bound, and
+    356 ns. So at the default 1000 ns limit the bound allows class 7 for
+    about 20 s with the crystal model, between one and five minutes with
+    the TCXO figures, and longer with `ocxo`; with the crystal model on a
+    TCXO board the bound is pessimistic.
+
+    These bounds assume the frequency does not step when holdover starts.
+    It may: the antenna lost as the board's temperature changes, say. In
+    the tests' simulation with the TCXO figures (locked 300 s, then no
+    pulses, a 1000 ns limit), class 7 lasted 102 s and the true error at
+    its end was 52 ns with no step, 1072 ns with a 10 ppb step and
+    2092 ns with 20 ppb. So until a TCXO's holdover has been measured,
+    `--oscillator tcxo` states class 7 for at most 20 s from the last
+    pulse, whatever `--holdover-max-s` says: about the crystal model's
+    own time in class 7, so the preset steers better than the crystal
+    model but never claims class 7 for longer (20 s × 50 ppb is 1000 ns,
+    so a step of up to about 50 ppb, the most a cheap TCXO is judged
+    likely to show, stays near the limit by arithmetic; not simulated).
+    Once you have measured holdover (below), give the figures as numbers
+    (`--oscillator 3e-10,3e-10`) to lift the cap: numbers are not capped,
+    nor are `ocxo` and other numbers, but the same step limit holds for
+    them. Before trusting class 7, measure holdover itself: lock, cut the
+    PPS to the card for 5 to 10 minutes, and compare the free-running
+    error, against a reference that keeps running (the receiver's own
+    pulse on another input, or a second clock), with the bound stated
+    over those minutes. An Allan
+    deviation alone is not enough: it says nothing of a step when the
+    pulses stop. The PI servo has no bound, and
     observing has no servo: with them there is no holdover, the clock goes
     straight to free running (with PI still on its holdover frequency);
   * otherwise free running: 248, 0xFE, 0xFFFF.

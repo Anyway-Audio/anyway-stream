@@ -104,6 +104,10 @@ pub struct Oscillator {
     pub wfm_adev_1s: f64,
     /// Random-walk frequency noise, Allan deviation at 1 s (a fraction).
     pub rwfm_adev_1s: f64,
+    /// The longest holdover stated as clockClass 7 with this model, s,
+    /// whatever the bound says, for a model whose holdover has not been
+    /// measured: `None`, no cap beyond the configured one.
+    pub unmeasured_holdover_max_s: Option<u32>,
 }
 
 impl Oscillator {
@@ -112,6 +116,7 @@ impl Oscillator {
     pub const CRYSTAL: Oscillator = Oscillator {
         wfm_adev_1s: CRYSTAL_WFM_ADEV_1S,
         rwfm_adev_1s: CRYSTAL_RWFM_ADEV_1S,
+        unmeasured_holdover_max_s: None,
     };
 
     /// A temperature-compensated crystal (TCXO; the TimeHAT's card clock
@@ -122,9 +127,21 @@ impl Oscillator {
     /// (TCXO: ±1 × 10⁻⁷ after 24 h free-running at a constant
     /// temperature), taken as a random walk, 10⁻⁷ / √(3 × 86 400) ≈
     /// 2 × 10⁻¹⁰, rounded up.
+    ///
+    /// Its holdover is capped at [`TCXO_UNMEASURED_HOLDOVER_MAX_S`] as
+    /// class 7 until a TCXO's holdover has been measured: the bound
+    /// assumes no frequency step when holdover starts, and a step of
+    /// of 10 to 50 ppb (plausible on a cheap TCXO: a temperature change
+    /// as the antenna is lost, say) takes the error past the bound within
+    /// the bound's first minutes. 20 s is about the crystal model's own
+    /// time in class 7 at the default limit, so the preset steers better
+    /// than the crystal model but never claims class 7 longer. Once its
+    /// holdover has been measured, give the figures as numbers to lift
+    /// the cap.
     pub const TCXO: Oscillator = Oscillator {
         wfm_adev_1s: 3e-10,
         rwfm_adev_1s: 3e-10,
+        unmeasured_holdover_max_s: Some(TCXO_UNMEASURED_HOLDOVER_MAX_S),
     };
 
     /// An oven-controlled crystal (OCXO), of the standard grade. Typical,
@@ -134,12 +151,16 @@ impl Oscillator {
     /// Meinberg's oscillator table (OCXO SQ: ±5 × 10⁻⁹ after 24 h
     /// free-running), as for the TCXO: 5 × 10⁻⁹ / √(3 × 86 400) ≈
     /// 1 × 10⁻¹¹.
+    /// Not capped; the bound likewise assumes no frequency step when
+    /// holdover starts.
     pub const OCXO: Oscillator = Oscillator {
         wfm_adev_1s: 1e-10,
         rwfm_adev_1s: 1e-11,
+        unmeasured_holdover_max_s: None,
     };
 
-    /// Reads `crystal`, `tcxo`, `ocxo`, or two numbers `WFM,RWFM` (each
+    /// Reads `crystal`, `tcxo` (capped, see [`Oscillator::TCXO`]), `ocxo`,
+    /// or two numbers `WFM,RWFM` (uncapped; each
     /// an Allan deviation at 1 s, such as `3e-10,3e-10`), each positive
     /// and under 10⁻⁵.
     pub fn parse(text: &str) -> Result<Oscillator, String> {
@@ -165,9 +186,13 @@ impl Oscillator {
         Ok(Oscillator {
             wfm_adev_1s: number(w)?,
             rwfm_adev_1s: number(r)?,
+            unmeasured_holdover_max_s: None,
         })
     }
 }
+
+/// See [`Oscillator::TCXO`].
+pub const TCXO_UNMEASURED_HOLDOVER_MAX_S: u32 = 20;
 
 impl Default for Oscillator {
     fn default() -> Self {
@@ -329,7 +354,8 @@ mod tests {
             Oscillator::parse("2e-10, 5e-11"),
             Ok(Oscillator {
                 wfm_adev_1s: 2e-10,
-                rwfm_adev_1s: 5e-11
+                rwfm_adev_1s: 5e-11,
+                unmeasured_holdover_max_s: None,
             })
         );
         for bad in [

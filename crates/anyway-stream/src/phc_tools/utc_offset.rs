@@ -278,6 +278,18 @@ impl LeapTable {
         Leap::None
     }
 
+    /// Whether Unix time `unix` is in the [`LEAP_ARM_MARGIN_S`] after
+    /// the midnight a leap second fell at, where [`LeapTable::due`] still
+    /// gives the leap: then a leap already armed is kept (the system
+    /// clock may not have reached midnight), but none is to be armed
+    /// afresh, as the kernel would make it at the next midnight, a day
+    /// late.
+    pub fn just_after_leap(&self, unix: i64) -> bool {
+        self.changes()
+            .filter(|&(_, prev, offset)| prev != offset)
+            .any(|(from, _, _)| (from..from + LEAP_ARM_MARGIN_S).contains(&unix))
+    }
+
     /// Whether TAI second `tai` is within `margin` seconds of a leap
     /// second's edge, where a reading of two clocks may straddle it.
     pub fn near_leap(&self, tai: i64, margin: i64) -> bool {
@@ -390,6 +402,12 @@ mod tests {
         assert_eq!(t.due(L2017), Leap::Insert);
         assert_eq!(t.due(L2017 + m - 1), Leap::Insert);
         assert_eq!(t.due(L2017 + m), Leap::None);
+        // Those seconds after midnight are known, so that nothing is
+        // armed afresh in them.
+        assert!(!t.just_after_leap(L2017 - 1));
+        assert!(t.just_after_leap(L2017));
+        assert!(t.just_after_leap(L2017 + m - 1));
+        assert!(!t.just_after_leap(L2017 + m));
         // 1972-01-01, the first entry, has no figure before it: no leap.
         assert_eq!(t.due(63_072_000 - 10), Leap::None);
         let del = LeapTable {

@@ -358,6 +358,36 @@ mod tests {
     }
 
     #[test]
+    fn the_system_clock_s_servo_models_the_oscillator_given() {
+        // The same readings (a steady clock, the PHC on TAI) into two
+        // syncs that differ only in the oscillator: the servo's bound
+        // 60 s on is the model's.
+        let bound = |oscillator| {
+            let mut sync = SysSync::new(
+                SysConfig {
+                    oscillator,
+                    ..SysConfig::default()
+                },
+                0.0,
+            );
+            for i in 0..60_i64 {
+                let t = 1_000_000_000_000 + i * 1_000_000_000;
+                sync.reading(Reading {
+                    sys_ns: t,
+                    phc_ns: t + 37_000_000_000 + (i % 3) * 10,
+                    window_ns: 0,
+                    method: Method::Precise,
+                });
+            }
+            sync.servo.uncertainty(60.0).unwrap()
+        };
+        let crystal = bound(Oscillator::CRYSTAL);
+        let ocxo = bound(Oscillator::OCXO);
+        assert!(ocxo < crystal / 2.0, "OCXO {ocxo} ns, crystal {crystal} ns");
+        assert_eq!(SysConfig::default().oscillator, Oscillator::CRYSTAL);
+    }
+
+    #[test]
     fn offsets_have_the_system_clock_ahead_positive() {
         let sync = SysSync::new(SysConfig::default(), 0.0);
         let r = Reading {

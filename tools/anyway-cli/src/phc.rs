@@ -191,9 +191,12 @@ pub struct GnssArgs {
     servo: ServoArg,
     /// The card clock's oscillator: the Kalman servo's model and so how
     /// fast its holdover bound grows. crystal (measured on a Raspberry Pi
-    /// 5), tcxo (as on the TimeHAT), ocxo (typical datasheet-class
+    /// 5), tcxo (as on the TimeHAT; class 7 for at most 20 s until a
+    /// TCXO's holdover is measured), ocxo (typical datasheet-class
     /// figures, not measured), or WFM,RWFM (white and random-walk FM,
-    /// Allan deviations at 1 s, such as 3e-10,3e-10)
+    /// Allan deviations at 1 s, such as 3e-10,3e-10; no cap). The bound
+    /// assumes no frequency step when holdover starts: measure holdover
+    /// itself before trusting class 7
     #[arg(long, value_parser = parse_oscillator, default_value = "crystal")]
     oscillator: Oscillator,
     /// The receiver's stated accuracy of its pulse, ns (its datasheet's
@@ -516,7 +519,8 @@ mod tests {
             osc(&["x", "sys", "--phc", "0", "--oscillator", "2e-10,1e-11"]),
             Ok(Oscillator {
                 wfm_adev_1s: 2e-10,
-                rwfm_adev_1s: 1e-11
+                rwfm_adev_1s: 1e-11,
+                unmeasured_holdover_max_s: None,
             })
         );
         assert!(osc(&["x", "gnss", "--phc", "0", "--oscillator", "cesium"]).is_err());
