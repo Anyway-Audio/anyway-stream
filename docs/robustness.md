@@ -7,6 +7,7 @@ packet, however malformed, makes it panic, and that nothing it holds
 because of the network grows without bound. This page lists the readers
 of network bytes, the tables the network fills, and the bound of each.
 Long fuzzing of every reader is a 1.0 gate (P-1-09), not done yet.
+The network's part (switches, ports, QoS, edges) is in [network-guide.md](network-guide.md).
 
 ## The readers
 

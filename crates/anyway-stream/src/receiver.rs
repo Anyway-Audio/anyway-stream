@@ -25,6 +25,7 @@ use std::sync::Arc;
 
 use anyway_stream_proto::pcm::{self, Encoding};
 use anyway_stream_proto::rtp::{RtpError, RtpPacket};
+use anyway_stream_proto::ts_df::TsDf;
 
 use crate::am824::{Am824Counts, Am824Reader, StatusBoard, StatusReader};
 use crate::ring::{self, RingReader, RingWriter, Snapshot};
@@ -206,6 +207,21 @@ pub struct ReceiveCounts {
     /// F32 streams only: samples that came subnormal, stored as 0.0 of the
     /// same sign. A duplicate's are not counted again.
     pub subnormal: u64,
+    /// The time-stamped delay factor (TS-DF) of the last whole second of
+    /// arrivals, in nanoseconds: how far the packets' arrivals strayed
+    /// from their timestamps' spacing, late less early, over that second
+    /// (EBU Tech 3337 clause 3.1; SMPTE RP 2110-25 clause 4.11.1's audio
+    /// delay variance, the sender jitter of AES67 clause 7.5 as this
+    /// machine sees it). 0 until the first second ends. See
+    /// [`crate::proto::ts_df`]: arrivals are on this machine's clock, so a
+    /// sender whose clock runs `p` ppm from it adds up to `p` µs; loss
+    /// does not count. A sleep, the interface away, a restart of the
+    /// stream or a jump in its timestamps drops the second in progress.
+    pub ts_df_ns: u64,
+    /// The largest [`ts_df_ns`](ReceiveCounts::ts_df_ns) of any second.
+    pub ts_df_worst_ns: u64,
+    /// Whole seconds measured for [`ts_df_ns`](ReceiveCounts::ts_df_ns).
+    pub ts_df_periods: u64,
     /// AM824 streams only: what the AES3 reading counted
     /// ([`crate::am824::Am824Reader`]); `None` for another encoding.
     pub am824: Option<Am824Counts>,
@@ -243,6 +259,9 @@ impl ReceiveCounts {
             self.sender_away,
             self.non_finite,
             self.subnormal,
+            self.ts_df_ns,
+            self.ts_df_worst_ns,
+            self.ts_df_periods,
         ]);
         if let Some(am824) = self.am824 {
             words[AM824_WORD] = 1;
@@ -273,13 +292,16 @@ impl ReceiveCounts {
             sender_away: w[17],
             non_finite: w[18],
             subnormal: w[19],
+            ts_df_ns: w[20],
+            ts_df_worst_ns: w[21],
+            ts_df_periods: w[22],
             am824: (w[AM824_WORD] != 0).then(|| Am824Counts::from_words(&w[AM824_WORD + 1..])),
         }
     }
 }
 
 /// Where the AM824 words start: a flag, then [`Am824Counts`].
-const AM824_WORD: usize = 20;
+const AM824_WORD: usize = 23;
 const COUNT_WORDS: usize = AM824_WORD + 1 + Am824Counts::WORDS;
 
 /// Reads a receiver's [`ReceiveCounts`] from any thread, without the
@@ -492,6 +514,7 @@ pub struct Receiver {
     /// comes just after the first packet.
     last_stop_booked: Option<(u64, i64)>,
     last_arrival: Option<(i64, u32)>,
+    ts_df: TsDf,
     stats: ReceiverStats,
     scratch: Vec<f32>,
     tracker: Tracker,
@@ -525,6 +548,7 @@ impl Receiver {
             stopped_unbooked: false,
             last_stop_booked: None,
             last_arrival: None,
+            ts_df: TsDf::new(config.sample_rate),
             stats: ReceiverStats::default(),
             scratch: Vec::new(),
             tracker: Tracker::new(),
@@ -722,7 +746,22 @@ impl Receiver {
             }
         }
 
-        // Arrival statistics.
+        // Arrival statistics. TS-DF's second starts again where the jitter
+        // figure forgets the last arrival (a sleep, the interface away, the
+        // stream forgotten) and at a restart: no network's doing. A packet
+        // of the old stream is on another timeline, and not measured.
+        if self.last_arrival.is_none() || matches!(arrival, Arrival::Restart | Arrival::First) {
+            self.ts_df.restart();
+        }
+        let period = match arrival {
+            Arrival::OldStream => None,
+            _ => self.ts_df.arrival(arrival_local_ns, timestamp),
+        };
+        if let Some(period) = period {
+            self.counts.ts_df_ns = period.ts_df_ns;
+            self.counts.ts_df_worst_ns = self.counts.ts_df_worst_ns.max(period.ts_df_ns);
+            self.counts.ts_df_periods += 1;
+        }
         if let Some((last_ns, last_timestamp)) = self.last_arrival {
             let sent_apart = timestamp.wrapping_sub(last_timestamp) as i32 as f64 * 1e9
                 / self.config.sample_rate as f64;
@@ -2225,6 +2264,64 @@ mod tests {
         );
         assert_eq!(r.take_transit(), Some((96, 120)));
         assert_eq!(r.take_transit(), None);
+    }
+
+    /// The receiver's TS-DF, from synthetic arrivals: as EBU Tech 3337
+    /// clause 3.1 computes it, a second at a time.
+    #[test]
+    fn measures_ts_df_a_second_at_a_time() {
+        // 1 ms packets of 48 frames: 1,000 a second.
+        let all = packets(1000, 3001);
+        let mut r = receiver();
+        for (i, p) in all.iter().enumerate() {
+            // In the first second packet 10 is 700 µs late and packet 20
+            // 100 µs early; the second has none; in the third one is 250 µs
+            // late.
+            let off = match i {
+                10 => 700_000,
+                20 => -100_000,
+                2500 => 250_000,
+                _ => 0,
+            };
+            r.push(p, i as i64 * 1_000_000 + off, None).unwrap();
+            if i == 999 {
+                let counts = r.counts();
+                assert_eq!((counts.ts_df_periods, counts.ts_df_ns), (0, 0));
+            }
+        }
+        let counts = r.counts();
+        assert_eq!(counts.ts_df_periods, 3, "{counts:?}");
+        assert_eq!(counts.ts_df_ns, 250_000, "{counts:?}");
+        assert_eq!(counts.ts_df_worst_ns, 800_000, "{counts:?}");
+        // Read the same through the lock-free reader.
+        assert_eq!(r.counts_reader().read(), counts);
+    }
+
+    /// A sleep drops the second in progress: its gap is not delay.
+    #[test]
+    fn a_sleep_is_not_counted_as_delay_variation() {
+        let all = packets(1000, 2501);
+        let mut r = receiver();
+        for (i, p) in all.iter().enumerate() {
+            // Packets 500 to 799 never come: the machine slept. The rest
+            // arrive 100 ms behind their timestamps' spacing, which without
+            // the sleep told would be a second's TS-DF of 100 ms.
+            if (500..800).contains(&i) {
+                continue;
+            }
+            if i == 800 {
+                r.note_sleep(890_000_000);
+            }
+            let late = if i >= 800 { 100_000_000 } else { 0 };
+            r.push(p, i as i64 * 1_000_000 + late, None).unwrap();
+        }
+        let counts = r.counts();
+        // The second from packet 800 on, whole: no variation.
+        assert_eq!(
+            (counts.ts_df_periods, counts.ts_df_worst_ns),
+            (1, 0),
+            "{counts:?}"
+        );
     }
 
     #[test]

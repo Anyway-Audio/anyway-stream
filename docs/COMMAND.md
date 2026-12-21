@@ -230,6 +230,8 @@ target/release/anyway receive --sdp stream.sdp                        # no netwo
 | `--ptp-management <on\|off>` | `on` | **PTP.** Answer PTP management messages, for `ptp`, `receive` and `send` (`card` refuses `off`). Read-only: data sets and the clock description are given, everything else (every SET and COMMAND but NULL_MANAGEMENT's, which changes nothing) is refused; answers go by unicast to the asker's address and port and are rate-limited. `off` for a network that blocks PTP management. See [how-it-works.md](how-it-works.md#ptp-management). |
 | `--ptp-on-link-only` | off | **PTP, receive side.** For `ptp`, `receive` and `send`: hear PTP only from addresses on the subnets of the interface's own addresses, or link-local ones. By default a master routed from another subnet is heard. PTP that came in on another interface is never heard, with or without this. |
 | `--ptp-max-step <MS>` | off | **PTP, step guard.** For `ptp`, `receive` and `send`: while the grandmaster followed stays the same, a jump in its time of more than this many milliseconds (1 to 3 600 000) is not followed. The time held runs on at the master's rate, and the command says `PTP: grandmaster <id>'s time jumped by ...; held, not followed`. The step is followed again if the master's time comes back within the limit, or when the grandmaster changes; to follow it otherwise, restart the command. Off by default, because a real grandmaster's step must be followed. A guard against a delay or replay attack (SMPTE ER 1009 5.12); see [trust-and-the-network.md](trust-and-the-network.md). |
+| `--ptp-hardware-timestamps <auto\|off\|required>` | `auto` | **PTP, timestamps.** For every command that runs PTP, on Linux: use the network card's own stamps of PTP event messages where it has a PTP hardware clock (`ethtool -T` shows one: the Raspberry Pi 5, CM4 and CM5 built-in ports, Intel i210 and i226). The card must be set up to stamp, which needs `cap_net_admin` unless it is set up already (by ptp4l, or `hwstamp_ctl -i IFACE -t 1 -r 12`), and its clock `/dev/ptpN` must be readable. `auto` falls back to software stamps and says why as it starts (`PTP: software timestamps: ...`); `required` does not start without them; `off` never uses them. On macOS, Windows and other systems, software stamps always. |
+| `--ptp-steer-card-clock` | off | **PTP, timestamps.** With hardware stamps, steer the card's clock to the time followed (a PI servo) and take the media clock from it once it is held there. Needs write access to `/dev/ptpN`. Not while ptp4l or phc2sys steers the same clock. |
 | `--dns-domain <DOMAIN>` | off (multicast discovery) | Find streams by asking a DNS server for the RAVENNA sessions of this domain. SAP and multicast DNS are then not used. |
 | `--dns-server <ADDR[:PORT]>` | the server this machine uses | The DNS server to ask. Needs `--dns-domain`. |
 | `-h`, `--help` | | Print help. |
@@ -237,7 +239,8 @@ target/release/anyway receive --sdp stream.sdp                        # no netwo
 
 The global options mean nothing to `interfaces` and `devices`, which
 read none of them. `discover` reads `--interface`, `--dns-domain` and
-`--dns-server` only; `doctor` reads those and `--domain`.
+`--dns-server` only; `doctor` reads those and `--domain`; `ptp query`
+reads `--interface` and `--domain` only.
 
 ## `anyway interfaces`
 
@@ -272,6 +275,63 @@ allowed to (see `--grandmaster`, `--no-serve`).
 | Flag | Default | Meaning |
 |---|---|---|
 | `--seconds <N>` | until Ctrl-C | Stop after this many seconds of real time. |
+| `--measure` | off | Also print one line a second of `key=value` measurements for a script: `stamping` (`hardware`, `kernel` or `software`), `offset_ns` (the last Sync from the time followed), `delay_ns`, `jitter_ns`, `drift_ppm`, and with hardware stamps the card's (`card_offset_ns`, `card_freq_ppb`, `tx_missed`, `rx_unstamped`, `cross_window_ns`, ...). `-` where there is no value. |
+
+## `anyway ptp query [WHAT]...`
+
+Asks PTP clocks for their data sets, as a PTP management node does
+(IEEE 1588-2019 and 1588-2008 clause 15), and prints each clock's
+answers: our own clocks, linuxptp's `ptp4l`, and any other clock that
+answers management. Read-only: it sends a GET for each data set asked
+and never a SET or COMMAND, and it serves no time and runs no PTP clock.
+Reading domain 0 is fine; it asks `--domain` (default 0) through
+`--interface`.
+
+The GETs go to the PTP group 224.0.1.129, port 320, or with `--to` to one
+clock's address. They are sent as PTP 2.0, which clocks of both editions
+read, from a UDP port the system chooses: an answer by unicast comes back
+to that port (IEEE 1588-2019 C.2, 1588-2008 D.2), so no privilege is
+needed. A clock may answer to the group instead (1588-2019 15.2), and
+linuxptp's `ptp4l` does, even to a GET sent to it alone (seen with
+ptp4l 4.4 on loopback). So the command also listens on the group's port
+320 when it can: on Linux that needs root or `CAP_NET_BIND_SERVICE` (as
+`setcap cap_net_bind_service=ep` gives the binary). When it cannot, it
+says so on standard error, and only answers sent back to its own port
+(as Anyway Stream's clocks send them) are heard. On Windows it never
+listens there: Windows cannot bind the group address, so the socket
+would be bound to 0.0.0.0:320 and could take unicast messages meant for
+a PTP engine on the same machine (management GETs, Delay_Resps). So on
+Windows only answers sent back to the command's own port are heard, and
+`ptp4l`'s are not.
+
+Only an answer addressed to the command's own port identity (1588-2019
+15.4.1.3), in the domain asked, carrying the sequenceId of one of its
+GETs and that GET's managementId, is taken. Every answer heard within
+`--timeout-ms` is printed, grouped by the clock that sent it (its
+address, clock identity and PTP version) and under it by port (`port 1`;
+a clock with several ports answers for each), each field named as the data set names it (`priority1`,
+`grandmasterIdentity`, `portState`), enumerations with their names
+(`0x06 (MASTER)`, `0xA0 (INTERNAL_OSCILLATOR)`), TimeIntervals in
+nanoseconds. A refusal (MANAGEMENT_ERROR_STATUS) is printed as
+`PRIORITY1: error NOT_SUPPORTED (0x0006)`, with its display text when it
+has one. With no answer at all it prints `error: no clock answered ...`
+and exits 1.
+
+`WHAT` is one or more of `default`, `current`, `parent`,
+`time-properties`, `port`, `clock-description` (or the standard's names,
+`DEFAULT_DATA_SET` and so on) and `all`, the default: all six.
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--to <ADDR[:PORT]>` | the group 224.0.1.129, port 320 | Ask one clock at this address, by unicast (port 320 unless given). |
+| `--timeout-ms <MS>` | 1000 | How long to wait for answers after the GETs, 1 to 60 000. |
+| `--json` | off | Print one JSON object on standard output: `to`, `domain`, `sourcePort`, `asked`, and `responders`, one per clock, each with `from`, `clockIdentity`, `version` and `ports`, each port with `portNumber` and `replies` (`data` with the fields, `error` with `id`, `name` and `display`, or `unread` in hex for one this command does not read). Enumerations are `{"value": N, "meaning": "..."}`, TimeIntervals numbers of nanoseconds. |
+
+```
+anyway ptp query                                   # every clock on domain 0, all six
+anyway ptp query --to 192.0.2.20 default parent    # one clock, two data sets
+anyway --domain 110 ptp query port --json          # domain 110, as JSON
+```
 
 ## `anyway receive [STREAM]`
 
@@ -535,7 +595,8 @@ program with bad arguments (`doctor` adds 3 and 4, above):
 | 1 | Any error. The command prints `error: <reason>` on standard error. |
 | 2 | The arguments were refused before anything ran: an unknown flag, a missing value, a value out of range, two flags that conflict. Printed by the argument parser (clap), which uses 2. |
 
-Errors that give exit 1 include: no interface with an IPv4 address; a bad
+Errors that give exit 1 include: no interface with an IPv4 address; no
+clock answering `ptp query`; a bad
 `--clock-id` or `--dns-server`; `--dns-server` without `--dns-domain`;
 `--ptp-profile st2059-2` with `card`; `--grandmaster` or a domain over 127 with `--ptp-profile st2059-2`; `receive` with no
 stream, `--sdp` or `--rtsp`; a description with no audio stream this build

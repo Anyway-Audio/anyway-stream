@@ -13,6 +13,170 @@ under them and stay as written.
 
 ## Unreleased
 
+### Added: TS-DF on receive, and the 125 µs sender timing asserted in CI
+
+- **TS-DF** (time-stamped delay factor, EBU Tech 3337 clause 3.1; the
+  audio delay variance of SMPTE RP 2110-25 clause 4.11.1) is computed for
+  every received stream, a second at a time on the arrival stamps:
+  `ReceiveCounts::ts_df_ns` (the last whole second),
+  `ts_df_worst_ns` and `ts_df_periods`; the computation alone is
+  `anyway_stream_proto::ts_df::TsDf` (no I/O, `no_std`). `anyway
+  receive` prints it as `TS-DF` on its status line. On this machine's
+  clock, not PTP time: a sender whose clock runs `p` ppm from it adds up
+  to `p` µs.
+- **Sender timing at 125 µs** (AES67 clause 7.5 via ST 2110-30 clause
+  6.2.1): a loopback test sends levels B, BX, C and CX and checks the
+  receive side's TS-DF and the sending thread's wake. CI's Linux job runs
+  it in release with real-time scheduling and asserts under 17 packet
+  times (2.125 ms), no stall or loss, regular timestamps; elsewhere it
+  measures and prints. The 1 packet time recommendation has an ignored
+  bench test (`sender_at_125_us_within_one_packet_time`). See
+  docs/st2110-30.md, "Sender timing at 125 µs".
+
+### Added: `Input::probe` (anyway-stream-audio)
+
+- **`Input::probe(part)`** reads an input device's channels (and the line
+  `Input::description` would say) from its default configuration, building
+  and starting no stream: the device's input stays off, and on a Mac no
+  microphone indicator comes on. For a program that needs a device's inputs
+  before any send takes them; Anyway Route will use it instead of opening the
+  device at start. It finds the device as `Input::open` does, and fails as it
+  does when the device is not found, will not give its configuration or has
+  no input channels. `InputProbe` holds what it reads.
+
+### Added: network guide for operators
+
+[docs/network-guide.md](docs/network-guide.md): PTP-aware switches, leader-only
+ports, IGMP snooping with a querier, QoS (PTP at DSCP 46 in the top queue),
+management messages, spare ports, allow-lists and logging, Wi-Fi off, a
+separate control network, PTP blocked at guest and site edges, GNSS
+antenna siting and 802.1X; and opening the routing page by IP address from a
+Flatpak browser. Documentation only; claims not tested here are marked
+UNVERIFIED.
+
+### Added: `anyway ptp query`, a read-only PTP management query
+
+`anyway ptp query [WHAT]...` sends PTP management GETs (IEEE 1588 clause
+15) to the PTP group, or with `--to` to one clock, on `--domain` (default
+0), and prints each clock's DEFAULT_DATA_SET, CURRENT_DATA_SET,
+PARENT_DATA_SET, TIME_PROPERTIES_DATA_SET, PORT_DATA_SET and
+CLOCK_DESCRIPTION, and any MANAGEMENT_ERROR_STATUS refusal by name;
+`--json` for one JSON object, `--timeout-ms` for the wait. GET only: it
+never sends SET or COMMAND and serves no time. See
+[COMMAND.md](docs/COMMAND.md#anyway-ptp-query-what).
+
+### Added: anyway-ptp-servo, PTP clock servos with a simulator and log replay
+
+A new crate, not published yet (`publish = false`), for stage 4 of the
+Rust PTP plan: one `Servo` trait, a PI servo meant to behave as linuxptp's
+`pi` servo with its defaults (the control for A-B-A comparisons) and a
+Kalman servo (the default), with no I/O; the servos and the delay filter
+build without `std` or `alloc`. With `std`: a simulator (crystal and TCXO
+oscillators from Allan deviation, temperature steps, path delay variation,
+asymmetry, loss, path and leader steps, outages, PPS), the figures of the
+study (offset RMS, p99, peak, MTIE, TDEV, lock and recovery times,
+holdover error against its prediction), and a replay of recorded ptp4l,
+ts2phc and phc2sys logs through both servos. The `anyway-servo` tool runs
+both; `crates/anyway-ptp-servo/RESULTS.md` has the simulated figures,
+checked against the code in CI. Nothing in Anyway Stream uses it yet.
+
+### Added: hardware PTP timestamps (Linux)
+
+On a network card with a PTP hardware clock (Raspberry Pi 5, CM4, CM5
+built-in ports; Intel i210, i226), PTP event messages are now stamped by
+the card both ways (`SO_TIMESTAMPING`, departures read back from the
+socket's error queue), and the stamps brought onto the local clock
+through readings of the card's clock (`PTP_SYS_OFFSET_PRECISE` or
+`PTP_SYS_OFFSET_EXTENDED`). Everything else runs as before.
+
+- **On by default where possible** (`PtpConfig::hardware_timestamps`,
+  `--ptp-hardware-timestamps auto|off|required`): the card must be set up
+  to stamp (`cap_net_admin`, or set up already) and `/dev/ptpN` readable;
+  otherwise software stamps, as before, and `PtpService::hardware_refusal`
+  says why. `required` does not start without them. macOS, iOS and
+  Windows keep the software path. A setting another program put on the
+  card is only kept or widened, a one-step one never replaced, and the
+  card is changed only after every other check passed; a setting that
+  cannot be read is never written.
+- **Self-healing**: when the card stops stamping, its setting is read and
+  set again; if it still does not, `auto` falls back to software stamps
+  until it stamps again (`required` reports it failing). Messages from
+  other PTP programs on the same machine are timed in software.
+- **Known gap:** a follower on the same machine as a clock serving with
+  the card's stamps gets Follow_Ups with the card's departure stamps but
+  Delay_Resps with software ones, so its offset carries the card's
+  latency (a few microseconds). Followers on other machines are not
+  affected.
+- **Steering the card's clock** (opt-in, `PtpConfig::steer_card_clock`,
+  `--ptp-steer-card-clock`): a PI servo holds it to the time followed, and
+  the media clock is read from it while it agrees within 10 µs.
+- `PtpService::timestamping`, `PtpService::hardware_status`,
+  `Timestamping::Hardware`, `net::Received::hardware_ns`, the
+  `timestamping` module (capabilities, the choice, the servo interface),
+  and `anyway ptp --measure`. Additive. Measured on a Raspberry Pi 5 following a house leader: |offset|
+  median 92 ns with the card's stamps against 227 ns in software.
+
+### Changed: PTP management answers the request's port, and NULL SET and COMMAND
+
+- Answers go to the UDP port the request came from (IEEE 1588-2008 D.2,
+  2019 C.2), still by unicast to its address, so a manager need not hold
+  port 320. They went to port 320 before. A request from port 0, which no
+  answer can reach, is counted ignored and takes none of the rate.
+- SET and COMMAND of NULL_MANAGEMENT get a RESPONSE and an ACKNOWLEDGE
+  with no data, as IEEE 1588 allows all three actions for it and nothing
+  changes (2008 and 2019 15.5.3.1.1). They got NOT_SUPPORTED before. Any
+  other SET or COMMAND is still refused, and answers to SET and COMMAND
+  still go at most once a second.
+
+### Changed: a slave-only clock reports clockClass 255
+
+A clock that only follows (`--no-serve`, `PtpConfig::follow`, every
+clock under `--ptp-profile st2059-2`, and any clock whose link is Wi-Fi,
+of a kind not known, or absent, as it never serves there) now reports
+clockClass 255, the class of a slave-only clock (IEEE 1588-2008 Table 5;
+2019 Table 4), in its DEFAULT_DATA_SET, in its PARENT_DATA_SET while it
+follows no master, and in `ClockStatus::quality`. It reported its
+configured class (248) before. It sends no Announce, as before, so
+nothing on the wire changes.
+
+### One base: clock quality shared, Android on the Linux clock, the doctor's leader
+
+From the one-base audit of 2026-12-20 (drifts D5, D6, D7 and D12).
+
+- **`anyway_stream_proto::ptp::quality`** (added). One module for the
+  clock quality every Anyway program announces and compares: the
+  clockClass, clockAccuracy and offsetScaledLogVariance constants, the
+  clockAccuracy table of IEEE 1588-2019 Table 5 with `accuracy_for`,
+  `accuracy_bound_ns` and `accuracy_text`, `class_text`,
+  `scaled_log_variance`, `offset_scaled` and `offset_scaled_log_variance`
+  (7.6.3.3, `no_std`, no floating-point logarithm), a `Quality` struct
+  whose order is the comparison of 9.3.4 (`better_than`) with
+  `overstates` for the truthful-quality check, and `Announce::quality`.
+  Anyway Clock and Anyway Route are to use it in place of their own
+  copies.
+- **A variance that cannot be stated is 0xFFFF** (fixed).
+  `steadiness::offset_scaled_log_variance` gave 0x0000, the best figure,
+  for a variance of 0 or less, and 0xFFFE for one too large to be
+  represented; both now give 0xFFFF (not computed or too large, 7.6.3.3),
+  and a clock whose measured variance is 0 announces 0xFFFF rather than
+  the best variance. The encoding is now the shared one above.
+- **Android takes the Linux clock path** (fixed). On Android the local
+  clock was `std::time::Instant` (`CLOCK_MONOTONIC`, which an NTP daemon
+  slews), sleep was not detected, real-time scheduling was not asked
+  for and no hardware address was read. Android now reads
+  `CLOCK_MONOTONIC_RAW`, detects sleep from `CLOCK_BOOTTIME`, brings
+  kernel receive stamps over as on Linux, asks for `SCHED_FIFO` (an
+  ordinary app is refused, as an unprivileged Linux program is), and
+  reads the hardware address and link kind as on Linux where the system
+  lets it. `anyway-stream` now builds for `aarch64-linux-android`; it
+  did not (a missing doc on the fallback).
+- **`anyway doctor` names the leader Anyway would follow** (fixed). It
+  ranked every Announce heard; it now feeds what it hears to a listening
+  `Follower` per domain, so a clock must qualify (two Announces within
+  four of its intervals) and messages of another majorSdoId or from an
+  alternate master are not used, as in the engine. When clocks announce
+  but none qualifies in the listen, the `ptp` check warns and says so.
+
 ### Changed: SAP sessions are held as long as their sender's interval asks
 
 `discovery::Directory` held a session for 300 s unheard, whatever its
@@ -171,17 +335,12 @@ its domain, as AES67 A.2.3 and ST 2059-2 6.3 ask:
   CURRENT_DATA_SET, PARENT_DATA_SET, TIME_PROPERTIES_DATA_SET and
   PORT_DATA_SET gets a RESPONSE. CLOCK_DESCRIPTION carries the profile
   identifier (AES67 00-0B-5E-00-01-00, ST 2059-2 68-97-E8-00-01-00).
-- SET and COMMAND of NULL_MANAGEMENT get a RESPONSE and an ACKNOWLEDGE
-  with no data, as IEEE 1588 allows all three actions for it and nothing
-  changes (2008 and 2019 15.5.3.1.1).
-- Any other GET, and every other SET and COMMAND, gets NOT_SUPPORTED, so
-  nothing can be changed this way. Answers to SET and COMMAND go at most
+- Any other GET, and every SET and COMMAND, gets NOT_SUPPORTED, so
+  nothing can be changed this way. Refusals of SET and COMMAND go at most
   once a second.
 - Answers, errors and ST 2059-2's SM TLV get no answer.
 - Answers go by unicast to the asker, never to the group, at most 8 a
-  second to one address and 64 a second in all. They go to the UDP port
-  the request came from (1588-2008 D.2, 2019 C.2), so a manager need not
-  hold port 320.
+  second to one address and 64 a second in all.
 - `ClockStatus::management` (`ManagementCounts`) counts what was
   received, answered, refused, ignored and rate-limited.
 - `--ptp-management off` (`PtpConfig::answers_management`,
@@ -191,15 +350,6 @@ linuxptp's `pmc` reads them; CI checks this on loopback. In
 `anyway-stream-proto`, `ptp::management` has the message, its TLVs and
 the data sets' layouts (an addition). A new fuzz target,
 `ptp_management`, covers the parser and the responder.
-
-### Changed: a slave-only clock reports clockClass 255
-
-A clock that only follows (`--no-serve`, `PtpConfig::follow`, and every
-clock under `--ptp-profile st2059-2`) now reports clockClass 255, the
-class of a slave-only clock (IEEE 1588-2008 Table 5; 2019 Table 4), in
-its DEFAULT_DATA_SET, in its PARENT_DATA_SET while it follows no master,
-and in `ClockStatus::quality`. It reported its configured class (248)
-before. It sends no Announce, as before, so nothing on the wire changes.
 
 ### Added: `--aes67-defaults` and `PtpProfile::Aes67Defaults`
 

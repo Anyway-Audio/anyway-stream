@@ -1368,7 +1368,53 @@ pub fn known_hardware(id: &str) -> bool {
     id.starts_with("alsa:hw:")
 }
 
+/// What [`Input::probe`] reads of an input device without opening it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InputProbe {
+    /// Its channels at its default configuration: what [`Input::open`] would capture.
+    pub channels: usize,
+    /// The device and its default format, as [`Input::description`] would say it.
+    pub description: String,
+}
+
+/// The default input device, or the one `part` names (an id, or part of exactly one device's
+/// name).
+fn input_device(part: Option<&str>) -> Result<cpal::Device> {
+    let host = cpal::default_host();
+    Ok(match part {
+        Some(part) => find_device(host.input_devices()?, part, "input")?,
+        None => host
+            .default_input_device()
+            .ok_or("no default input device")?,
+    })
+}
+
 impl Input {
+    /// Reads how many channels an input device (the default one, or the one `part` names, as
+    /// [`Input::open`] finds it) has at its default configuration, building and starting no
+    /// stream: its input stays off (on a Mac, no microphone indicator). For a program that
+    /// needs to know a device's inputs before any send takes them. Fails as `Input::open` does
+    /// when the device is not found, will not give its configuration or has no input channels.
+    pub fn probe(part: Option<&str>) -> Result<InputProbe> {
+        let device = input_device(part)?;
+        let default = device.default_input_config()?;
+        let format = default.sample_format();
+        let config = stream_config(default);
+        let channels = config.channels as usize;
+        if channels == 0 {
+            return Err("the input device has no input channels".into());
+        }
+        let description = format!(
+            "\"{}\" at {} Hz, {channels} channels, {format} samples",
+            device_name(&device),
+            config.sample_rate
+        );
+        Ok(InputProbe {
+            channels,
+            description,
+        })
+    }
+
     /// Opens an input device (the default one, or the one `part` names:
     /// an id, or part of exactly one device's name) and starts capturing
     /// all its channels into two seconds of buffer. The device's callback
@@ -1423,13 +1469,7 @@ impl Input {
     where
         R: FnMut(&DeviceError) + Send + 'static,
     {
-        let host = cpal::default_host();
-        let device = match part {
-            Some(part) => find_device(host.input_devices()?, part, "input")?,
-            None => host
-                .default_input_device()
-                .ok_or("no default input device")?,
-        };
+        let device = input_device(part)?;
         let default = device.default_input_config()?;
         let hardware = known_hardware(&device_id(&device));
         let mut listed = true;
@@ -1551,6 +1591,24 @@ impl Input {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A part that fits no input device fails, as `Input::open` does; the default input, where
+    /// there is one, is probed as having the channels `Input::open` captures (on a Mac the
+    /// probe shows no microphone indicator: no stream is built).
+    #[test]
+    fn a_probe_reads_the_input_channels_without_opening_the_device() {
+        let unknown = Input::probe(Some("no device is named this, 6f1c9a"));
+        assert!(unknown.is_err());
+        let Ok(probed) = Input::probe(None) else {
+            return;
+        };
+        assert!(probed.channels > 0);
+        assert!(probed.description.contains("Hz"), "{}", probed.description);
+        if let Ok(opened) = Input::open(None) {
+            assert_eq!(probed.channels, opened.channels());
+            assert_eq!(probed.description, opened.description);
+        }
+    }
 
     /// The callback's wiring, on the real local clock and real sleeps: a device with no clock
     /// (callbacks of 480 frames back to back, as fast as this loop runs) is marked paced no

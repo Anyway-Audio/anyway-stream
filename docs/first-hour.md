@@ -125,7 +125,7 @@ plays on the default sound output.
 Once a second it prints a status line. This one was measured on
 2026-12-15 on a wired Linux laptop receiving a Dante device's stream:
 
-    PTP locked, jitter 1 µs | 1000 pkt/s  lost 0  late 0  reordered 0 | arrival jitter 0.002 ms | transit 1.02 to 1.06 ms | gaps 0.0 ms | peak silent | packets lost 0 late 0 duplicate 0 | sender restarts 0
+    PTP locked, jitter 1 µs | 1000 pkt/s  lost 0  late 0  reordered 0 | arrival jitter 0.002 ms  TS-DF 0.004 ms | transit 1.02 to 1.06 ms | gaps 0.0 ms | peak silent | packets lost 0 late 0 duplicate 0 | sender restarts 0
 
 How to read it:
 
@@ -173,7 +173,8 @@ a device on the network is the clock and Anyway Stream only follows it. With
 `--no-serve`, Anyway Stream only ever follows: it never offers time, which makes
 it a slave-only ordinary clock in IEEE 1588's terms (2019, 9.2.2.1). It
 sends no Announce, and PTP management reads its clockClass as 255, the
-slave-only class.
+slave-only class. The same holds without `--no-serve` on a link that is
+Wi-Fi, of a kind not known, or absent, where it never serves.
 
 Without `--no-serve`, Anyway Stream serves time on a wired link whenever its
 clock is the best on the network, as PTP's best master clock algorithm
