@@ -69,7 +69,7 @@ use anyway_ptp_servo::{Sample, Servo, ServoKind, ServoState, StampSource, StepPo
 
 use super::nmea::{ends_june_or_december, NmeaTime};
 use super::utc_offset::UtcOffset;
-use super::{make_servo, Action, Recent, Timescale};
+use super::{make_servo, Action, Oscillator, Recent, Timescale};
 use crate::proto::ptp::quality::{self, Quality};
 
 const NS: i64 = 1_000_000_000;
@@ -254,6 +254,9 @@ pub struct GnssConfig {
     pub steer: bool,
     /// The servo.
     pub servo: ServoKind,
+    /// The card clock's oscillator: the Kalman servo's model, and so the
+    /// holdover bound.
+    pub oscillator: Oscillator,
     /// The servo's step thresholds.
     pub steps: StepPolicy,
     /// The longest a sentence may come after the pulse it labels, ns.
@@ -297,6 +300,7 @@ impl Default for GnssConfig {
             timescale: Timescale::Tai,
             steer: true,
             servo: ServoKind::Kalman,
+            oscillator: Oscillator::CRYSTAL,
             steps: StepPolicy::default(),
             label_window_ns: 900_000_000,
             sentence_timeout_ns: Some(5 * NS),
@@ -450,7 +454,13 @@ impl GnssDiscipline {
     /// `current_freq_ppb`.
     pub fn new(cfg: GnssConfig, current_freq_ppb: f64) -> Self {
         let servo = cfg.steer.then(|| {
-            let mut s = make_servo(cfg.servo, cfg.steps, StampSource::Pps, current_freq_ppb);
+            let mut s = make_servo(
+                cfg.servo,
+                cfg.steps,
+                StampSource::Pps,
+                cfg.oscillator,
+                current_freq_ppb,
+            );
             s.set_interval(1.0);
             s
         });

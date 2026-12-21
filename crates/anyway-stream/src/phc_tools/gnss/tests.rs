@@ -395,6 +395,34 @@ fn holdover_ends_when_the_bound_passes_the_limit() {
 }
 
 #[test]
+fn the_oscillator_sets_how_fast_the_holdover_bound_grows() {
+    // The same clock and pulses; only the model differs.
+    let bound_after = |oscillator: Oscillator, secs: usize| {
+        let mut s = Sim::new(
+            GnssConfig {
+                oscillator,
+                holdover_limit_ns: 1e12,
+                ..GnssConfig::default()
+            },
+            4_200_000.0,
+            30_000.0,
+        );
+        s.seconds(90);
+        s.seconds_without_pulses(3 + secs);
+        let st = s.status();
+        assert_eq!(st.state, GnssState::Holdover);
+        st.holdover_bound_ns.unwrap()
+    };
+    let crystal = bound_after(Oscillator::CRYSTAL, 300);
+    let tcxo = bound_after(Oscillator::TCXO, 300);
+    let ocxo = bound_after(Oscillator::OCXO, 300);
+    assert!(tcxo < crystal / 2.0, "TCXO {tcxo} ns, crystal {crystal} ns");
+    assert!(ocxo < tcxo, "OCXO {ocxo} ns, TCXO {tcxo} ns");
+    // The default is the crystal.
+    assert_eq!(GnssConfig::default().oscillator, Oscillator::CRYSTAL);
+}
+
+#[test]
 fn an_inverted_pps_with_glitches_is_filtered_by_width() {
     let mut s = Sim::new(
         GnssConfig {

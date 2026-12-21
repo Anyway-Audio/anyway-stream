@@ -17,7 +17,7 @@
 use anyway_ptp_servo::{Sample, Servo, ServoKind, ServoState, StampSource, StepPolicy};
 
 use super::utc_offset::UtcOffset;
-use super::{make_servo, Action, Recent, Timescale};
+use super::{make_servo, Action, Oscillator, Recent, Timescale};
 
 /// How a reading was made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,6 +93,8 @@ pub struct SysConfig {
     pub timescale: Timescale,
     /// The servo.
     pub servo: ServoKind,
+    /// The system clock's oscillator, for the Kalman servo's model.
+    pub oscillator: Oscillator,
     /// Its step thresholds (as phc2sys: a first step beyond 20 µs).
     pub steps: StepPolicy,
     /// Seconds between readings.
@@ -112,6 +114,7 @@ impl Default for SysConfig {
             utc_offset: UtcOffset::built_in(),
             timescale: Timescale::Tai,
             servo: ServoKind::Kalman,
+            oscillator: Oscillator::CRYSTAL,
             steps: StepPolicy {
                 // CLOCK_REALTIME takes at most 500 ppm (the kernel's
                 // MAXFREQ).
@@ -203,6 +206,7 @@ impl SysSync {
             cfg.servo,
             cfg.steps,
             StampSource::Hardware,
+            cfg.oscillator,
             current_freq_ppb,
         );
         servo.set_interval(cfg.interval_s);

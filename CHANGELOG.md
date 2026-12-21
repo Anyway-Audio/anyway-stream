@@ -13,6 +13,42 @@ under them and stay as written.
 
 ## Unreleased
 
+### Added: `anyway phc --oscillator` (Linux)
+
+`anyway phc sys` and `anyway phc gnss` take `--oscillator crystal`
+(the default, as before), `tcxo`, `ocxo`, or two numbers `WFM,RWFM`
+(white and random-walk FM, Allan deviations at 1 s). It sets the Kalman
+servo's model and so how fast the holdover bound grows: in the tests'
+simulated holdover the bound at 300 s is 47 920 ns with the crystal
+model, 4875 ns with `tcxo` and 356 ns with `ocxo`, so `gnss` on a TCXO
+board (the TimeHAT) states class 7 for minutes, not about 20 s, at the
+default 1000 ns limit. The TCXO and OCXO figures are typical ones from
+published datasheet figures, not measured; the sources are in
+`phc_tools::Oscillator` and [docs/phc-tools.md](docs/phc-tools.md),
+which also says when the PI servo beats the Kalman servo (a clock
+wandering more than about three times its model, such as a hot Pi).
+
+**Breaking** (anyway-stream, not frozen): `phc_tools::make_servo` takes
+an `Oscillator`; `SysConfig`, `GnssConfig`, `SysOptions` and
+`GnssOptions` have an `oscillator` field (`Oscillator::CRYSTAL` in the
+defaults); `SystemClock::take_over` takes `keep_leap` and
+`linux::taken_over_status` likewise.
+
+### Fixed: `anyway phc sys` leap seconds at the edges and alongside another program (Linux)
+
+- The leap second is armed in the kernel from 10 s into the last UTC
+  day and disarmed 10 s after midnight (was: exactly the last day, by
+  the card's clock). A system clock still seconds off the card's at the
+  start could otherwise have had the leap made a day early, or lost it.
+- With `--alongside` and the figure from `--utc-offset` or the kernel,
+  each reading cleared the kernel's leap bits, undoing a leap chronyd
+  (or another program) had armed. It now clears only a leap it armed
+  itself, and with `--alongside` leaves an armed leap alone at the start
+  too.
+- Documented: a figure given with `--utc-offset` stays, so after a leap
+  second `sys` leaves the system clock 1 s off UTC until run again with
+  the new figure.
+
 ## Anyway Stream 0.1.0-beta.7 and the crates released with it (2026-12-21)
 
 PTP on the card: hardware timestamps on Linux, on by default where the

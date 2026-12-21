@@ -61,7 +61,7 @@ pub enum Action {
 }
 
 /// The Kalman servo's oscillator model for a card's clock or a system
-/// clock: an uncompensated crystal, whose frequency wanders far more than
+/// clock by default ([`Oscillator::CRYSTAL`]): an uncompensated crystal, whose frequency wanders far more than
 /// the servo's defaults assume (they suit a disciplined network leader).
 ///
 /// Measured on a Raspberry Pi 5 (its system clock against its Ethernet
@@ -78,13 +78,111 @@ pub const CRYSTAL_WFM_ADEV_1S: f64 = 1e-9;
 /// See [`CRYSTAL_WFM_ADEV_1S`].
 pub const CRYSTAL_RWFM_ADEV_1S: f64 = 3e-9;
 
+/// The oscillator a clock runs on, as the Kalman servo is to model it:
+/// its white and random-walk frequency noise, each as an Allan deviation
+/// at 1 s. The model sets how far the filter trusts its frequency and so
+/// the holdover bound it states ([`anyway_ptp_servo::Servo::uncertainty`]):
+/// a steadier oscillator, a slower-growing bound and a longer class 7 in
+/// holdover. The PI servo takes no model.
+///
+/// [`Oscillator::CRYSTAL`] is measured (see [`CRYSTAL_WFM_ADEV_1S`]);
+/// [`Oscillator::TCXO`] and [`Oscillator::OCXO`] are typical figures for
+/// the class, from published datasheet figures, not measured here: give
+/// the numbers ([`Oscillator::parse`]) for a part that has been measured.
+///
+/// A model steadier than the clock is the worse mistake: on a clock that
+/// wanders more than about three times the model (a Raspberry Pi running
+/// hot against the crystal model, say), the PI servo follows it more
+/// closely than the Kalman servo. To choose: measure the free clock's
+/// Allan deviation (`anyway phc offset` with the servo off, or a
+/// replay through `anyway-servo`) and take a model at or a little above
+/// it; if the clock's wander changes with load and temperature beyond
+/// that, use `--servo pi`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Oscillator {
+    /// White frequency noise, Allan deviation at 1 s (a fraction).
+    pub wfm_adev_1s: f64,
+    /// Random-walk frequency noise, Allan deviation at 1 s (a fraction).
+    pub rwfm_adev_1s: f64,
+}
+
+impl Oscillator {
+    /// An uncompensated crystal (the default): [`CRYSTAL_WFM_ADEV_1S`],
+    /// [`CRYSTAL_RWFM_ADEV_1S`], measured on a Raspberry Pi 5.
+    pub const CRYSTAL: Oscillator = Oscillator {
+        wfm_adev_1s: CRYSTAL_WFM_ADEV_1S,
+        rwfm_adev_1s: CRYSTAL_RWFM_ADEV_1S,
+    };
+
+    /// A temperature-compensated crystal (TCXO; the TimeHAT's card clock
+    /// runs on one). Typical, not measured: white FM 3 × 10⁻¹⁰ at 1 s,
+    /// between a Super-TCXO's (distributors list 1.5 to 3 × 10⁻¹¹ at
+    /// 10 s for SiTime's SiT5356) and the crystal's measured 10⁻⁹;
+    /// random-walk FM 3 × 10⁻¹⁰ at 1 s, from Meinberg's oscillator table
+    /// (TCXO: ±1 × 10⁻⁷ after 24 h free-running at a constant
+    /// temperature), taken as a random walk, 10⁻⁷ / √(3 × 86 400) ≈
+    /// 2 × 10⁻¹⁰, rounded up.
+    pub const TCXO: Oscillator = Oscillator {
+        wfm_adev_1s: 3e-10,
+        rwfm_adev_1s: 3e-10,
+    };
+
+    /// An oven-controlled crystal (OCXO), of the standard grade. Typical,
+    /// not measured: white FM 1 × 10⁻¹⁰ at 1 s (Micro Crystal's standard
+    /// OCXO datasheet: Allan deviation under 0.5 ppb from 0.1 to 30 s;
+    /// better ovens are far below); random-walk FM 1 × 10⁻¹¹ at 1 s, from
+    /// Meinberg's oscillator table (OCXO SQ: ±5 × 10⁻⁹ after 24 h
+    /// free-running), as for the TCXO: 5 × 10⁻⁹ / √(3 × 86 400) ≈
+    /// 1 × 10⁻¹¹.
+    pub const OCXO: Oscillator = Oscillator {
+        wfm_adev_1s: 1e-10,
+        rwfm_adev_1s: 1e-11,
+    };
+
+    /// Reads `crystal`, `tcxo`, `ocxo`, or two numbers `WFM,RWFM` (each
+    /// an Allan deviation at 1 s, such as `3e-10,3e-10`), each positive
+    /// and under 10⁻⁵.
+    pub fn parse(text: &str) -> Result<Oscillator, String> {
+        match text.to_ascii_lowercase().as_str() {
+            "crystal" => return Ok(Oscillator::CRYSTAL),
+            "tcxo" => return Ok(Oscillator::TCXO),
+            "ocxo" => return Ok(Oscillator::OCXO),
+            _ => {}
+        }
+        let (w, r) = text.split_once(',').ok_or_else(|| {
+            format!("{text}: not crystal, tcxo, ocxo, or WFM,RWFM (Allan deviations at 1 s)")
+        })?;
+        let number = |t: &str| -> Result<f64, String> {
+            let v: f64 = t.trim().parse().map_err(|_| format!("{t}: not a number"))?;
+            if v > 0.0 && v < 1e-5 {
+                Ok(v)
+            } else {
+                Err(format!(
+                    "{t}: an Allan deviation at 1 s is above 0 and below 1e-5"
+                ))
+            }
+        };
+        Ok(Oscillator {
+            wfm_adev_1s: number(w)?,
+            rwfm_adev_1s: number(r)?,
+        })
+    }
+}
+
+impl Default for Oscillator {
+    fn default() -> Self {
+        Oscillator::CRYSTAL
+    }
+}
+
 /// A servo of the kind asked for, with the step policy given, starting
-/// from the frequency adjustment set now. The Kalman servo models a
-/// crystal ([`CRYSTAL_RWFM_ADEV_1S`]).
+/// from the frequency adjustment set now. The Kalman servo models
+/// `oscillator`.
 pub fn make_servo(
     kind: ServoKind,
     steps: StepPolicy,
     source: StampSource,
+    oscillator: Oscillator,
     current_freq_ppb: f64,
 ) -> Box<dyn Servo + Send> {
     match kind {
@@ -97,15 +195,20 @@ pub fn make_servo(
             current_freq_ppb,
         )),
         ServoKind::Kalman => Box::new(KalmanServo::new(
-            KalmanConfig {
-                steps,
-                wfm_adev_1s: CRYSTAL_WFM_ADEV_1S,
-                rwfm_adev_1s: CRYSTAL_RWFM_ADEV_1S,
-                ..KalmanConfig::default()
-            },
+            kalman_config(steps, oscillator),
             source,
             current_freq_ppb,
         )),
+    }
+}
+
+/// The Kalman servo's configuration for `oscillator`.
+fn kalman_config(steps: StepPolicy, oscillator: Oscillator) -> KalmanConfig {
+    KalmanConfig {
+        steps,
+        wfm_adev_1s: oscillator.wfm_adev_1s,
+        rwfm_adev_1s: oscillator.rwfm_adev_1s,
+        ..KalmanConfig::default()
     }
 }
 
@@ -201,5 +304,47 @@ mod tests {
         assert_eq!(r.last(3).collect::<Vec<_>>(), [17.0, 18.0, 19.0]);
         assert_eq!(r.max_abs(), Some(19.0));
         assert!((r.std().unwrap() - 4.760952).abs() < 1e-5);
+    }
+
+    #[test]
+    fn the_kalman_model_is_the_oscillator_s() {
+        let k = kalman_config(StepPolicy::default(), Oscillator::default());
+        // Both figures of the crystal, white FM as well as random walk.
+        assert_eq!(k.wfm_adev_1s, 1e-9);
+        assert_eq!(k.rwfm_adev_1s, 3e-9);
+        let k = kalman_config(StepPolicy::default(), Oscillator::TCXO);
+        assert_eq!((k.wfm_adev_1s, k.rwfm_adev_1s), (3e-10, 3e-10));
+        // The rest is the servo crate's.
+        let d = KalmanConfig::default();
+        assert_eq!(k.gate_sigma, d.gate_sigma);
+        assert_eq!(k.initial_freq_std_ppb, d.initial_freq_std_ppb);
+    }
+
+    #[test]
+    fn oscillators_are_named_or_given() {
+        assert_eq!(Oscillator::parse("crystal"), Ok(Oscillator::CRYSTAL));
+        assert_eq!(Oscillator::parse("TCXO"), Ok(Oscillator::TCXO));
+        assert_eq!(Oscillator::parse("ocxo"), Ok(Oscillator::OCXO));
+        assert_eq!(
+            Oscillator::parse("2e-10, 5e-11"),
+            Ok(Oscillator {
+                wfm_adev_1s: 2e-10,
+                rwfm_adev_1s: 5e-11
+            })
+        );
+        for bad in [
+            "rubidium",
+            "1e-10",
+            "0,1e-10",
+            "1e-10,-1",
+            "1e-3,1e-10",
+            "a,b",
+        ] {
+            assert!(Oscillator::parse(bad).is_err(), "{bad}");
+        }
+        // Steadier in order, both figures.
+        let [x, t, o] = [Oscillator::CRYSTAL, Oscillator::TCXO, Oscillator::OCXO];
+        assert!(x.wfm_adev_1s > t.wfm_adev_1s && t.wfm_adev_1s > o.wfm_adev_1s);
+        assert!(x.rwfm_adev_1s > t.rwfm_adev_1s && t.rwfm_adev_1s > o.rwfm_adev_1s);
     }
 }
