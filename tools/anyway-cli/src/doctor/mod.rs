@@ -15,7 +15,7 @@ mod igmp;
 mod link;
 mod loopback;
 mod ptp;
-mod report;
+pub(crate) mod report;
 mod sessions;
 mod sockets;
 
