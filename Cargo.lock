@@ -203,6 +203,7 @@ dependencies = [
  "aes",
  "aes-gcm",
  "anyway-dns",
+ "anyway-ptp-servo",
  "anyway-stream-proto",
  "getrandom",
  "hkdf",

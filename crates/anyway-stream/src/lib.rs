@@ -61,6 +61,7 @@ mod merge;
 pub mod net;
 pub mod ordinary_clock;
 pub mod output_guard;
+pub mod phc_tools;
 pub mod playout;
 mod ptp_management;
 pub mod ptp_service;

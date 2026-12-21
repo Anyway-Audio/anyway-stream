@@ -97,16 +97,18 @@ Cargo.toml files:
 
 1. `anyway-dns`: depends on none of the project's crates.
 2. `anyway-stream-proto`: on `anyway-dns`.
-3. `anyway-stream`: on `anyway-stream-proto` and `anyway-dns`.
-4. `anyway-stream-audio`: on `anyway-stream`.
-5. `anyway-card-layout`: on none (from macos-driver/).
-6. `anyway-card`: on `anyway-card-layout` (from macos-driver/).
-7. `anyway-card-bridge`: on `anyway-stream`, and on `anyway-card` on macOS.
-8. `anyway-cli`: on `anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge`,
+3. `anyway-ptp-servo`: depends on none of the project's crates (first
+   published at the next release: a new name on crates.io).
+4. `anyway-stream`: on `anyway-stream-proto`, `anyway-dns` and `anyway-ptp-servo`.
+5. `anyway-stream-audio`: on `anyway-stream`.
+6. `anyway-card-layout`: on none (from macos-driver/).
+7. `anyway-card`: on `anyway-card-layout` (from macos-driver/).
+8. `anyway-card-bridge`: on `anyway-stream`, and on `anyway-card` on macOS.
+9. `anyway-cli`: on `anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge`,
    and on `anyway-card` on macOS.
 
-Steps 5 and 6 depend on nothing in 1 to 4 and may go first, but must be
-on crates.io before 7. A crate whose version did not change is skipped:
+Steps 6 and 7 depend on nothing in 1 to 5 and may go first, but must be
+on crates.io before 8. A crate whose version did not change is skipped:
 its pin already names a published version. Cargo resolves every
 dependency, the macOS-only ones included, when it packages a crate on
 Linux, so the bridge and the command cannot be packaged until the

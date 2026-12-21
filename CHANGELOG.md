@@ -13,6 +13,48 @@ under them and stay as written.
 
 ## Unreleased
 
+### Added: `anyway phc`, the card-clock tools in the roles of phc2sys and ts2phc (Linux)
+
+Three commands for a network card's PTP hardware clock, written from the
+kernel's interface and the NMEA formats, not from linuxptp's code
+([docs/phc-tools.md](docs/phc-tools.md)). None serves PTP.
+
+- `anyway phc sys` keeps the system clock in step with a card's clock.
+  The offset is read with `PTP_SYS_OFFSET_PRECISE`, else the best of N
+  `PTP_SYS_OFFSET_EXTENDED` (or `PTP_SYS_OFFSET`) readings. An
+  anyway-ptp-servo servo (Kalman by default, `--servo pi`) steers the
+  system clock through `clock_adjtime`. It never steps for a leap second
+  itself: from the leap-second file it arms the kernel (`STA_INS`,
+  `STA_DEL`) on the last day, the kernel makes the second, and TAI − UTC
+  is looked up at the card's time so the servo never sees it. It refuses while chronyd, ntpd,
+  systemd-timesyncd, phc2sys, timemaster or another `anyway phc sys`
+  runs, unless `--alongside` is given.
+- `anyway phc gnss` disciplines a card's clock from a GNSS receiver's
+  pulse per second on one of its pins, each second named by the
+  receiver's RMC or ZDA sentences (serial port or gpsd). It handles the
+  edge choice and pulse-width filtering, labels that disagree, leap
+  seconds and holdover. The clock quality it states is only what it can
+  show: no lock while the receiver's RMC says it has no fix, or with no
+  sentences for 5 s (a receiver sending only ZDA, which has no fix field,
+  locks on its pulses and labels alone), and no holdover (class 7) without the servo's error bound, so none with
+  `--servo pi`. On a driver that stamps both edges whatever is asked
+  (igb, igc) it needs `--pulse-width`. It refuses while ts2phc, ptp4l,
+  phc2sys, timemaster or another `anyway phc gnss` runs, unless
+  `--alongside`; `--alongside-ptp4l` lets only ptp4l run beside it (a
+  grandmaster on the same card). `--observe` changes nothing and reads alongside ts2phc
+  (Linux 6.7 on).
+- `anyway phc offset` measures the system clock against a card's clock
+  and changes nothing.
+- `scripts/phc2sys-compare.sh` compares `anyway phc sys` with phc2sys
+  on one machine (600 s each, median and p99 of |offset|).
+- Library: `anyway_stream::phc_tools`. The cores (`sys::SysSync`,
+  `gnss::GnssDiscipline`, `nmea`, `utc_offset`) do no I/O and build
+  everywhere. The Linux side (`linux`, `run`) is Linux only.
+  anyway-stream now depends on anyway-ptp-servo, which is therefore
+  published, before anyway-stream (docs/RELEASING.md). `phc_tools`
+  re-exports its `ServoKind`, so anyway-ptp-servo is part of
+  anyway-stream's public API; the semver report checks it too.
+
 ### Added: TS-DF on receive, and the 125 µs sender timing asserted in CI
 
 - **TS-DF** (time-stamped delay factor, EBU Tech 3337 clause 3.1; the
@@ -67,7 +109,7 @@ never sends SET or COMMAND and serves no time. See
 
 ### Added: anyway-ptp-servo, PTP clock servos with a simulator and log replay
 
-A new crate, not published yet (`publish = false`), for stage 4 of the
+A new crate (published from the next release, as `anyway phc` uses it), for stage 4 of the
 Rust PTP plan: one `Servo` trait, a PI servo meant to behave as linuxptp's
 `pi` servo with its defaults (the control for A-B-A comparisons) and a
 Kalman servo (the default), with no I/O; the servos and the delay filter

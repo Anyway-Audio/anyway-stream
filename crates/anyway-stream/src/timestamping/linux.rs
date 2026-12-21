@@ -354,6 +354,12 @@ impl Phc {
         Ok(phc)
     }
 
+    /// The clock's open file, for other ioctls on it (the external
+    /// timestamps and system clock readings of `phc_tools`).
+    pub(crate) fn raw_fd(&self) -> std::os::fd::RawFd {
+        self.file.as_raw_fd()
+    }
+
     fn precise(&self) -> io::Result<CrossStamp> {
         // SAFETY: an all-zero ptp_sys_offset_precise is valid.
         let mut offset: libc::ptp_sys_offset_precise = unsafe { std::mem::zeroed() };
