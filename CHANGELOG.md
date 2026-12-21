@@ -45,7 +45,7 @@ kernel's interface and the NMEA formats, not from linuxptp's code
 
 ### Added: anyway-ptp-servo, PTP clock servos with a simulator and log replay
 
-A new crate, not published yet (`publish = false`), for stage 4 of the
+A new crate (published from the next release, as `anyway phc` uses it), for stage 4 of the
 Rust PTP plan: one `Servo` trait, a PI servo meant to behave as linuxptp's
 `pi` servo with its defaults (the control for A-B-A comparisons) and a
 Kalman servo (the default), with no I/O; the servos and the delay filter
