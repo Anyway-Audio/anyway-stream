@@ -179,6 +179,18 @@ wire where multicast on the test interface is (failing, not skipping, when
 `ANYWAY_STREAM_TEST_INTERFACE` is set; left out on GitHub's macOS
 runners, which do not deliver it).
 
+### Changed: CI on pull requests runs a short suite
+
+A pull request's CI runs every job and every required check (the same
+names) but leaves out the longest tests: the responder's worst-case
+memory, the merge's exhaustive search, the playout's no-allocation sweeps,
+a restart at every rate, the card bridge's real-time thread at three
+rates, the sound card's ticker soak, the resampler's hardest pairs in a
+debug build, the sync-failure run and all but the quick plan of the
+bench's loopback tests; the fuzz targets run 10 s each there, not 60 s.
+A push to main, a nightly run (new) and a run by hand run the full suite
+as before. CI only; no code changes.
+
 ## Anyway Stream 0.1.0-beta.6 and the crates released with it (2026-12-20)
 
 ### Versions of this release

@@ -7,20 +7,51 @@
 # A third job builds, lints and tests for Windows.
 name: CI
 
+# Two suites. A pull request runs the short one: every job and every
+# required check, with the longest tests left out (listed in
+# CI_LONG_SKIPS below, and the long loopback runs named in their steps).
+# A push to main, the nightly run and a run by hand run the full one,
+# those tests included, as before.
 on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: "41 4 * * *"
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+# By event too, so that the nightly run and a push to main do not cancel
+# each other.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
+  # "short" on a pull request, "full" otherwise.
+  CI_SUITE: ${{ github.event_name == 'pull_request' && 'short' || 'full' }}
+  # The tests a pull request leaves out, as test-harness arguments (empty in
+  # the full suite). Each is exhaustive, a soak or a sweep, and each took
+  # over 60 s in a debug build on the runners (run 50723537830): the
+  # responder's worst-case memory (442 s on Linux, 706 s on macOS), the
+  # merge's exhaustive search, the resampler's hardest pairs in debug (the
+  # release step "Resampler, every pair of rates" still runs on pull
+  # requests), the playout's no-allocation sweeps over every rate pair and
+  # block and at the steering's limit, a restart at every rate, the card
+  # bridge's real-time thread at three rates, and the sound card's
+  # ticker soak (six threads racing I/O start and stop).
+  CI_LONG_SKIPS: >-
+    ${{ github.event_name == 'pull_request' && '--skip worst_case_memory_at_large_configurations
+    --skip merge::tests::exhaustive_search_keeps_the_guarantees
+    --skip playout::response::the_hardest_pairs_are_flat_with_no_alias
+    --skip rendering_allocates_nothing_at_any_rate_pair_and_block_up_to_the_largest
+    --skip rendering_allocates_nothing_with_the_steering_at_its_limit
+    --skip a_restart_known_before_its_silence_is_a_restart_at_every_rate
+    --skip the_real_time_thread_allocates_nothing_on_this_machines_clock_at_48_96_and_44_1_khz
+    --skip io_starting_and_stopping_under_the_ticker_loses_and_doubles_no_period' || '' }}
 
 jobs:
   linux:
@@ -84,7 +115,7 @@ jobs:
       # probe it and, if multicast does not work there, skip themselves and
       # pass, so that a broken loopback would go unnoticed. Set, they fail.
       - name: Tests, with the PipeWire card
-        run: cargo test --workspace --features anyway-cli/pipewire
+        run: cargo test --workspace --features anyway-cli/pipewire -- $CI_LONG_SKIPS
         env:
           ANYWAY_STREAM_TEST_INTERFACE: 127.0.0.1
       # A sleep of the machine faked in anyway-stream's record of sleeps: a
@@ -105,7 +136,7 @@ jobs:
           cargo test -p anyway-stream --features test-hooks --test interface_away
           cargo test -p anyway-stream --features test-hooks --test send_two_legs
           cargo test -p anyway-stream --features test-hooks --test redundant_receive --test redundant_end_to_end
-          cargo test -p anyway-card-bridge --features test-hooks --test rt_no_alloc
+          cargo test -p anyway-card-bridge --features test-hooks --test rt_no_alloc -- $CI_LONG_SKIPS
         env:
           ANYWAY_STREAM_TEST_INTERFACE: 127.0.0.1
       # Every one of the 2^32 binary32 patterns through the F32 wire rules
@@ -148,8 +179,14 @@ jobs:
           cargo test -p anyway-stream --features test-hooks --test send_two_legs -- --ignored --nocapture
           cargo test -p anyway-dns --features test-hooks --test driver_loopback -- --include-ignored --nocapture
           cargo test -p anyway-stream --features test-hooks --test ravenna_loopback -- --ignored --nocapture
-          cargo test -p anyway-bench --features test-hooks --test loopback -- --ignored --nocapture --test-threads=1
-          cargo test -p anyway-stream --test sync_failure -- --ignored --nocapture
+          # A pull request runs the bench's quick plan only (about 20 s of
+          # the 106 s) and not the sync-failure run (124 s).
+          if [ "$CI_SUITE" = full ]; then
+            cargo test -p anyway-bench --features test-hooks --test loopback -- --ignored --nocapture --test-threads=1
+            cargo test -p anyway-stream --test sync_failure -- --ignored --nocapture
+          else
+            cargo test -p anyway-bench --features test-hooks --test loopback -- --ignored --nocapture --exact a_quick_plan_on_loopback_passes_with_every_sample_exact
+          fi
       # PTP management answers read by linuxptp's pmc (installed above), on
       # PTP's own group and ports over loopback: the container is a network
       # namespace of its own and runs as root, so nothing leaves it and the
@@ -260,6 +297,7 @@ jobs:
           --skip a_sender_restarted_with_no_new_description_is_held_quietly
           --skip the_announcements_are_heard_on_the_wire
           --skip a_sender_restarted_in_another_format_ends_the_session
+          $CI_LONG_SKIPS
       # anyway-dns's driver on loopback, as the Linux job runs it: XNU's
       # IP_PKTINFO, joins and IP_MULTICAST_IF by address, on lo0 only, a
       # group 239.255.83.x and ports 47300 and up of the tests' own
@@ -288,7 +326,7 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Tests, the sound card's workspace
         working-directory: macos-driver
-        run: cargo test --workspace --no-fail-fast
+        run: cargo test --workspace --no-fail-fast -- $CI_LONG_SKIPS
       # install.sh's logic against fake bundles in a temporary folder (never
       # the system): needs only sh, clang, codesign, nm, strings and perl,
       # all on the runner, and keeps build.sh's and install.sh's check the same.
@@ -394,6 +432,7 @@ jobs:
           --skip windows::mmcss::tests::a_thread_is_told_the_same_each_time_it_asks
           --skip windows::timer::tests::a_millisecond_wait_takes_about_a_millisecond
           --skip send_session::tests::a_session_sends_on_loopback_to_a_heard_and_an_unheard_group
+          $CI_LONG_SKIPS
       # As in the Linux job: a sleep faked in anyway-stream's record of sleeps,
       # the interface faked away and back, a stream on two legs with one
       # made to fail; loopback only.
@@ -433,15 +472,21 @@ jobs:
           cargo test -p anyway-stream --features test-hooks --test send_two_legs -- --ignored --nocapture
           cargo test -p anyway-dns --features test-hooks --test driver_loopback -- --include-ignored --nocapture
           cargo test -p anyway-stream --features test-hooks --test ravenna_loopback -- --ignored --nocapture
-          cargo test -p anyway-bench --features test-hooks --test loopback -- --ignored --nocapture --test-threads=1
+          if [ "$CI_SUITE" = full ]; then
+            cargo test -p anyway-bench --features test-hooks --test loopback -- --ignored --nocapture --test-threads=1
+          else
+            cargo test -p anyway-bench --features test-hooks --test loopback -- --ignored --nocapture --exact a_quick_plan_on_loopback_passes_with_every_sample_exact
+          fi
 
   # A cargo-fuzz target for each parser of network input (fuzz/README.md),
-  # built and run 60 s each on the seed corpus. Nightly Rust and cargo-fuzz
+  # built and run on the seed corpus: 60 s each in the full suite, 10 s
+  # each on a pull request (fuzz-nightly.yml runs 300 s each nightly). The
+  # job's name is not a required check. Nightly Rust and cargo-fuzz
   # are installed with rustup and cargo (no third-party action). Memory in
   # a fuzz run only: nothing touches the network. New job; whether it is a
   # required check is set in the repository's rulesets, not here.
   fuzz:
-    name: Fuzz targets (60 s each)
+    name: Fuzz targets (${{ github.event_name == 'pull_request' && '10' || '60' }} s each)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -464,12 +509,14 @@ jobs:
         run: cargo +nightly-2026-12-01 fuzz build
       # Each runs on a scratch copy of its seeds, so the checked-in corpus
       # stays the seeds. A crash fails the step and prints its input.
-      - name: Run each target for 60 s
+      - name: Run each target
         working-directory: fuzz
+        env:
+          SECONDS_EACH: ${{ github.event_name == 'pull_request' && '10' || '60' }}
         run: |
           for target in rtp sdp sap ptp ptp_management rtsp describe_request dns_wire dns_message pcm_decode am824_reader receiver; do
             mkdir -p "$RUNNER_TEMP/corpus/$target"
-            cargo +nightly-2026-12-01 fuzz run "$target" "$RUNNER_TEMP/corpus/$target" "corpus/$target" -- -max_total_time=60
+            cargo +nightly-2026-12-01 fuzz run "$target" "$RUNNER_TEMP/corpus/$target" "corpus/$target" -- -max_total_time="$SECONDS_EACH"
           done
       - name: The crashing inputs, if any
         if: ${{ failure() }}
