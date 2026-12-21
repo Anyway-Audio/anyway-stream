@@ -31,12 +31,14 @@ wandering more than about three times its model, such as a hot Pi).
 
 The bound assumes no frequency step when holdover starts; in the tests'
 simulation a 10 ppb step left the true error at 1072 ns, and 20 ppb at
-2092 ns, when class 7 ended at the 1000 ns limit. So until a TCXO's
-holdover is measured, `--oscillator tcxo` states class 7 for at most
-20 s (about the crystal model's own time in class 7), whatever
-`--holdover-max-s` says: the preset steers better than the crystal model
-but never claims class 7 for longer. The cap lifts once you have
-measured holdover and give the figures as numbers (`3e-10,3e-10`). The
+2092 ns, when class 7 ended at the 1000 ns limit; with the OCXO figures
+class 7 lasted 912 s and a 10 ppb step took the error to 9138 ns. So
+until holdover is measured, both presets, `--oscillator tcxo` and
+`--oscillator ocxo`, state class 7 for at most 20 s (about the crystal
+model's own time in class 7), whatever `--holdover-max-s` says: a preset
+steers better than the crystal model but never claims class 7 for
+longer. The cap lifts once you have measured holdover and give the
+figures as numbers (`3e-10,3e-10`, `1e-10,1e-11`, or your own). The
 docs say how to measure holdover itself before trusting class 7.
 
 **Breaking** (anyway-stream, not frozen): `phc_tools::make_servo` takes

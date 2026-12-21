@@ -128,7 +128,7 @@ impl Oscillator {
     /// temperature), taken as a random walk, 10⁻⁷ / √(3 × 86 400) ≈
     /// 2 × 10⁻¹⁰, rounded up.
     ///
-    /// Its holdover is capped at [`TCXO_UNMEASURED_HOLDOVER_MAX_S`] as
+    /// Its holdover is capped at [`UNMEASURED_HOLDOVER_MAX_S`] as
     /// class 7 until a TCXO's holdover has been measured: the bound
     /// assumes no frequency step when holdover starts, and a step of
     /// of 10 to 50 ppb (plausible on a cheap TCXO: a temperature change
@@ -141,7 +141,7 @@ impl Oscillator {
     pub const TCXO: Oscillator = Oscillator {
         wfm_adev_1s: 3e-10,
         rwfm_adev_1s: 3e-10,
-        unmeasured_holdover_max_s: Some(TCXO_UNMEASURED_HOLDOVER_MAX_S),
+        unmeasured_holdover_max_s: Some(UNMEASURED_HOLDOVER_MAX_S),
     };
 
     /// An oven-controlled crystal (OCXO), of the standard grade. Typical,
@@ -151,16 +151,22 @@ impl Oscillator {
     /// Meinberg's oscillator table (OCXO SQ: ±5 × 10⁻⁹ after 24 h
     /// free-running), as for the TCXO: 5 × 10⁻⁹ / √(3 × 86 400) ≈
     /// 1 × 10⁻¹¹.
-    /// Not capped; the bound likewise assumes no frequency step when
-    /// holdover starts.
+    ///
+    /// Capped at [`UNMEASURED_HOLDOVER_MAX_S`] as class 7 until its
+    /// holdover has been measured, as [`Oscillator::TCXO`] is: its slow
+    /// bound makes a frequency step when holdover starts worse, not
+    /// better (simulated, uncapped, with a 10 ppb step: class 7 for
+    /// 912 s while the error grew to 9.1 µs).
+    /// The model still steers better; give the figures as numbers to lift
+    /// the cap once holdover is measured.
     pub const OCXO: Oscillator = Oscillator {
         wfm_adev_1s: 1e-10,
         rwfm_adev_1s: 1e-11,
-        unmeasured_holdover_max_s: None,
+        unmeasured_holdover_max_s: Some(UNMEASURED_HOLDOVER_MAX_S),
     };
 
-    /// Reads `crystal`, `tcxo` (capped, see [`Oscillator::TCXO`]), `ocxo`,
-    /// or two numbers `WFM,RWFM` (uncapped; each
+    /// Reads `crystal`, `tcxo`, `ocxo` (both capped, see
+    /// [`Oscillator::TCXO`]), or two numbers `WFM,RWFM` (uncapped; each
     /// an Allan deviation at 1 s, such as `3e-10,3e-10`), each positive
     /// and under 10⁻⁵.
     pub fn parse(text: &str) -> Result<Oscillator, String> {
@@ -191,8 +197,9 @@ impl Oscillator {
     }
 }
 
-/// See [`Oscillator::TCXO`].
-pub const TCXO_UNMEASURED_HOLDOVER_MAX_S: u32 = 20;
+/// The longest class 7 stated with an unmeasured preset
+/// ([`Oscillator::TCXO`], [`Oscillator::OCXO`]), s.
+pub const UNMEASURED_HOLDOVER_MAX_S: u32 = 20;
 
 impl Default for Oscillator {
     fn default() -> Self {

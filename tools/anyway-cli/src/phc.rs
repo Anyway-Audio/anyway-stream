@@ -88,7 +88,8 @@ pub struct SysArgs {
     servo: ServoArg,
     /// The system clock's oscillator, for the Kalman servo's model:
     /// crystal (measured on a Raspberry Pi 5), tcxo, ocxo (typical
-    /// datasheet-class figures, not measured), or WFM,RWFM (white and
+    /// datasheet-class figures, not measured; for gnss their class 7 is
+    /// capped at 20 s until measured), or WFM,RWFM (white and
     /// random-walk FM, Allan deviations at 1 s, such as 3e-10,3e-10). On a
     /// clock wandering several times more than its model (a hot Pi), use
     /// --servo pi
@@ -191,10 +192,11 @@ pub struct GnssArgs {
     servo: ServoArg,
     /// The card clock's oscillator: the Kalman servo's model and so how
     /// fast its holdover bound grows. crystal (measured on a Raspberry Pi
-    /// 5), tcxo (as on the TimeHAT; class 7 for at most 20 s until a
-    /// TCXO's holdover is measured), ocxo (typical datasheet-class
-    /// figures, not measured), or WFM,RWFM (white and random-walk FM,
-    /// Allan deviations at 1 s, such as 3e-10,3e-10; no cap). The bound
+    /// 5), tcxo (as on the TimeHAT), ocxo (both typical datasheet-class
+    /// figures, not measured: they steer better, but state class 7 for at
+    /// most 20 s until holdover is measured), or WFM,RWFM (white and
+    /// random-walk FM, Allan deviations at 1 s, such as 3e-10,3e-10; no
+    /// cap: give the measured figures to lift it). The bound
     /// assumes no frequency step when holdover starts: measure holdover
     /// itself before trusting class 7
     #[arg(long, value_parser = parse_oscillator, default_value = "crystal")]

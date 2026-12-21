@@ -51,7 +51,7 @@ sudo anyway phc sys --phc eth0            # or /dev/ptp0, or 0
   |---|---|---|---|
   | `crystal` (default) | 1 × 10⁻⁹ | 3 × 10⁻⁹ | measured on a Raspberry Pi 5 |
   | `tcxo` | 3 × 10⁻¹⁰ | 3 × 10⁻¹⁰ | typical, not measured; class 7 capped at 20 s (see holdover under `gnss`) |
-  | `ocxo` | 1 × 10⁻¹⁰ | 1 × 10⁻¹¹ | typical, not measured |
+  | `ocxo` | 1 × 10⁻¹⁰ | 1 × 10⁻¹¹ | typical, not measured; class 7 capped at 20 s (see holdover under `gnss`) |
   | `WFM,RWFM` | as given | as given | your own measurement |
 
   The TCXO and OCXO figures are for the class, from published datasheet
@@ -199,17 +199,20 @@ sudo anyway phc gnss --phc eth0 --pin 0 --channel 0 --nmea-serial /dev/ttyAMA0 -
     the tests' simulation with the TCXO figures (locked 300 s, then no
     pulses, a 1000 ns limit), class 7 lasted 102 s and the true error at
     its end was 52 ns with no step, 1072 ns with a 10 ppb step and
-    2092 ns with 20 ppb. So until a TCXO's holdover has been measured,
-    `--oscillator tcxo` states class 7 for at most 20 s from the last
+    2092 ns with 20 ppb. With the OCXO figures it is worse, as the bound
+    grows slowly: class 7 lasted 912 s, and with a 10 ppb step the error
+    passed the bound within 2 s and reached 9138 ns. So until holdover
+    has been measured, both presets, `--oscillator tcxo` and
+    `--oscillator ocxo`, state class 7 for at most 20 s from the last
     pulse, whatever `--holdover-max-s` says: about the crystal model's
-    own time in class 7, so the preset steers better than the crystal
+    own time in class 7, so a preset steers better than the crystal
     model but never claims class 7 for longer (20 s × 50 ppb is 1000 ns,
     so a step of up to about 50 ppb, the most a cheap TCXO is judged
     likely to show, stays near the limit by arithmetic; not simulated).
     Once you have measured holdover (below), give the figures as numbers
-    (`--oscillator 3e-10,3e-10`) to lift the cap: numbers are not capped,
-    nor are `ocxo` and other numbers, but the same step limit holds for
-    them. Before trusting class 7, measure holdover itself: lock, cut the
+    (`--oscillator 3e-10,3e-10` for the TCXO's, `1e-10,1e-11` for the
+    OCXO's) to lift the cap: numbers are not capped, and the same step
+    limit holds for them. Before trusting class 7, measure holdover itself: lock, cut the
     PPS to the card for 5 to 10 minutes, and compare the free-running
     error, against a reference that keeps running (the receiver's own
     pulse on another input, or a second clock), with the bound stated

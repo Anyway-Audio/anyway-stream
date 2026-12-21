@@ -413,56 +413,72 @@ fn the_oscillator_sets_how_fast_the_holdover_bound_grows() {
         assert_eq!(st.state, GnssState::Holdover);
         st.holdover_bound_ns.unwrap()
     };
-    // The TCXO's figures as numbers: no cap on holdover's length.
+    // The presets' figures as numbers: no cap on holdover's length.
     let tcxo_figures = Oscillator {
         unmeasured_holdover_max_s: None,
         ..Oscillator::TCXO
     };
+    let ocxo_figures = Oscillator {
+        unmeasured_holdover_max_s: None,
+        ..Oscillator::OCXO
+    };
     let crystal = bound_after(Oscillator::CRYSTAL, 300);
     let tcxo = bound_after(tcxo_figures, 300);
-    let ocxo = bound_after(Oscillator::OCXO, 300);
+    let ocxo = bound_after(ocxo_figures, 300);
     assert!(tcxo < crystal / 2.0, "TCXO {tcxo} ns, crystal {crystal} ns");
     assert!(ocxo < tcxo, "OCXO {ocxo} ns, TCXO {tcxo} ns");
     // The default is the crystal.
     assert_eq!(GnssConfig::default().oscillator, Oscillator::CRYSTAL);
 }
 
-#[test]
-fn a_tcxo_never_states_class_7_past_20_s() {
-    let run = |oscillator: Oscillator, secs: usize| {
-        let mut s = Sim::new(
-            GnssConfig {
-                oscillator,
-                // Neither the bound nor the configured maximum would end it.
-                holdover_limit_ns: 1e12,
-                receiver_accuracy_ns: Some(20.0),
-                ..GnssConfig::default()
-            },
-            4_200_000.0,
-            30_000.0,
-        );
-        s.seconds(90);
-        // Holdover starts within 3 s of the last pulse.
-        s.seconds_without_pulses(3);
-        let mut classes = Vec::new();
-        for _ in 0..secs {
-            s.seconds_without_pulses(1);
-            classes.push(s.status().quality.class);
-        }
-        classes
-    };
-    let tcxo = run(Oscillator::TCXO, 120);
-    // Class 7 at first, never past 20 s from the last pulse.
-    assert_eq!(tcxo[0], quality::CLASS_HOLDOVER);
-    let last7 = tcxo
+/// The clock class each second of a holdover begun after 90 s locked,
+/// with nothing but `oscillator` to end class 7.
+fn holdover_classes(oscillator: Oscillator, secs: usize) -> Vec<u8> {
+    let mut s = Sim::new(
+        GnssConfig {
+            oscillator,
+            // Neither the bound nor the configured maximum would end it.
+            holdover_limit_ns: 1e12,
+            receiver_accuracy_ns: Some(20.0),
+            ..GnssConfig::default()
+        },
+        4_200_000.0,
+        30_000.0,
+    );
+    s.seconds(90);
+    // Holdover starts within 3 s of the last pulse.
+    s.seconds_without_pulses(3);
+    let mut classes = Vec::new();
+    for _ in 0..secs {
+        s.seconds_without_pulses(1);
+        classes.push(s.status().quality.class);
+    }
+    classes
+}
+
+/// Class 7 at first and never past 20 s from the last pulse with the
+/// preset; the same figures given as numbers are not capped.
+fn capped_until_measured(preset: Oscillator, numbers: &str) {
+    let classes = holdover_classes(preset, 120);
+    assert_eq!(classes[0], quality::CLASS_HOLDOVER);
+    let last7 = classes
         .iter()
         .rposition(|&c| c == quality::CLASS_HOLDOVER)
         .unwrap();
     assert!(last7 < 20, "class 7 until {} s", last7 + 1);
-    assert!(tcxo[20..].iter().all(|&c| c != quality::CLASS_HOLDOVER));
-    // The same figures given as numbers: not capped.
-    let given = run(Oscillator::parse("3e-10,3e-10").unwrap(), 120);
+    assert!(classes[20..].iter().all(|&c| c != quality::CLASS_HOLDOVER));
+    let given = holdover_classes(Oscillator::parse(numbers).unwrap(), 120);
     assert_eq!(given[119], quality::CLASS_HOLDOVER);
+}
+
+#[test]
+fn a_tcxo_never_states_class_7_past_20_s() {
+    capped_until_measured(Oscillator::TCXO, "3e-10,3e-10");
+}
+
+#[test]
+fn a_ocxo_never_states_class_7_past_20_s() {
+    capped_until_measured(Oscillator::OCXO, "1e-10,1e-11");
 }
 
 #[test]
