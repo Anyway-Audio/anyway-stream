@@ -3,7 +3,7 @@
 Kept by the project manager session (the Linux laptop). Every session
 working on any of the three repositories reads this first and says here,
 through a pull request, what it has in flight. Last updated 2026-12-21
-(at main 005b4e6, after #144, for the 0.1.0-beta.7 release).
+(at main cb8e381, after #148, for the 0.1.0-beta.7 release).
 
 ## Who owns what
 
@@ -36,10 +36,10 @@ through a pull request, what it has in flight. Last updated 2026-12-21
 
 ## In flight
 
-What git shows at `005b4e6` (main after #144, which follows
+What git shows at `cb8e381` (main after #148, which follows
 `v0.1.0-beta.6` at `f4a8610`). Open pull requests: #93, the Windows card
 stage 2 and the claim/close fix (a draft), blocked on finding the cause of
-a receive stall; #148, a short CI suite on pull requests; and Dependabot's
+a receive stall; and Dependabot's
 #133, #134 and #136, left open by #142. The repository was recreated; its pull
 requests are numbered from #1 again, and the numbers #38 to #46 in older
 notes are those of the repository before.
@@ -50,7 +50,8 @@ timestamps on Linux; #129, `anyway-ptp-servo`; #137, the shared
 #141, PTP management follow-ups and slave-only clockClass 255; #142,
 dependencies and MSRV 1.95; #143, `anyway ptp query`; #144, `anyway phc`;
 #145, `Input::probe`; #147, TS-DF and the 125 µs sender timing in CI; and,
-with no crate change, #146 (the network guide).
+with no crate change, #146 (the network guide) and #148 (a short CI
+suite on pull requests).
 
 Merged between `v0.1.0-beta.5` and `v0.1.0-beta.6`: #112, proto without
 the standard library; #113, `anyway receive` of both ST 2022-7 legs; #116,

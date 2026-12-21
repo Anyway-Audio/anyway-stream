@@ -50,7 +50,8 @@ clock, the doctor's leader), #139 (SAP hold times), #140 and #141 (PTP
 management answers to the request's port, NULL SET and COMMAND,
 slave-only clockClass 255), #142 (dependencies, MSRV 1.95), #143
 (`anyway ptp query`), #144 (`anyway phc`), #145 (`Input::probe`), #146
-(network guide, docs only), #147 (TS-DF, the 125 µs sender timing in CI).
+(network guide, docs only), #147 (TS-DF, the 125 µs sender timing in CI),
+#148 (a short CI suite on pull requests, CI only).
 
 Hardware: what each change was measured on is in its entry below. The
 release's own hardware checks (docs/RELEASING.md, "Hardware checks") are
@@ -317,6 +318,18 @@ Every crate needs Rust 1.95 or later, `anyway-dns` and
 Dependencies updated with it (#142): aes 0.9.4, if-addrs 0.16
 (`anyway-dns`, `anyway-stream`), toml 1 (`anyway-cli`) and windows-sys
 0.61 (`anyway-dns`, `anyway-stream`). No code change.
+
+### Changed: CI on pull requests runs a short suite
+
+A pull request's CI runs every job and every required check (the same
+names) but leaves out the longest tests: the responder's worst-case
+memory, the merge's exhaustive search, the playout's no-allocation sweeps,
+a restart at every rate, the card bridge's real-time thread at three
+rates, the sound card's ticker soak, the resampler's hardest pairs in a
+debug build, the sync-failure run and all but the quick plan of the
+bench's loopback tests; the fuzz targets run 10 s each there, not 60 s.
+A push to main, a nightly run (new) and a run by hand run the full suite
+as before. CI only; no code changes.
 
 ## Anyway Stream 0.1.0-beta.6 and the crates released with it (2026-12-20)
 
@@ -2918,6 +2931,8 @@ What changed in 0.1.0-beta.7 (see [CHANGELOG.md](CHANGELOG.md); `anyway-dns` mov
   (#137).
 - Changed: MSRV 1.95, and dependency updates (#142).
 - Added: docs/network-guide.md (#146).
+- Changed: CI on pull requests runs a short suite; main and nightly the
+  full one (#148, CI only).
 - **Breaking** for code that needs them to be unwind-safe only:
   `PtpService` and `SendSession` are no longer `UnwindSafe` or
   `RefUnwindSafe` (#128).
