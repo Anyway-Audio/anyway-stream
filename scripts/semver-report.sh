@@ -21,10 +21,11 @@
 #   anyway-ptp-servo    default features (part of anyway-stream's API, as
 #                       it re-exports ServoKind; until its first version is
 #                       on crates.io its check cannot run, a warning only)
-#   anyway-clock-discipline  default features (anyway-stream re-exports it
-#                       in phc_tools; not on crates.io yet, so a warning
-#                       only, as above)
 #   anyway-card-layout  default features (macos-driver/'s workspace)
+# Not checked yet: anyway-clock-discipline, which has no version on
+# crates.io to check against (a check that cannot run fails the job); add
+# `check anyway-clock-discipline --default-features` after its first
+# publish, as anyway-stream re-exports it in phc_tools.
 # Not checked: anyway-card (macOS only; it does not build here),
 # anyway-card-bridge (never published), anyway-cli (a program, no
 # library), and the `test-hooks` / `test-support` features, which are not
@@ -129,7 +130,6 @@ check anyway-stream-proto --default-features
 check anyway-stream --default-features
 check anyway-stream-audio --default-features
 check anyway-ptp-servo --default-features
-check anyway-clock-discipline --default-features
 check anyway-card-layout --manifest-path macos-driver/Cargo.toml --default-features
 
 {
