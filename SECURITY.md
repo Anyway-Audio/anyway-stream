@@ -31,7 +31,11 @@ do. AES67 assumes a trusted network: anyone on it can announce streams,
 send audio and answer as a PTP master, and Anyway Stream cannot tell them from
 a real device. Reports that Anyway Stream bounds such a case badly (a table
 that grows without limit, a forged master taking the clock for longer
-than the rules say) are in scope.
+than the rules say) are in scope. One known limit, stated in
+docs/robustness.md: Announces forged with a grandmaster's own
+clockIdentity stop it serving, and the grandmaster allow-list does not
+help; a clock whose identity this program made takes a new one at a
+bounded rate, which shortens this but does not end it.
 
 ## Supported versions
 

@@ -604,6 +604,14 @@ pub enum NotServing {
 }
 
 /// What happened to this clock, for hosts that must react: see
+/// The profile identifier of IEEE 1588-2019's delay request-response
+/// default profile (I.3.1); 2008's is
+/// [`ptp::management::DEFAULT_E2E_PROFILE`].
+pub const PROFILE_1588_2019_E2E: [u8; 6] = [0x00, 0x1b, 0x19, 0x01, 0x01, 0x00];
+/// The profile identifier of IEEE 1588-2019's peer-to-peer default
+/// profile (I.4.1); 2008's is [`ptp::management::DEFAULT_P2P_PROFILE`].
+pub const PROFILE_1588_2019_P2P: [u8; 6] = [0x00, 0x1b, 0x19, 0x02, 0x01, 0x00];
+
 /// [`OrdinaryClock::events`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -673,6 +681,17 @@ pub enum PtpEvent {
     MasterContested {
         /// The port identity messages were seen under.
         master: PortIdentity,
+    },
+    /// Another clock was heard using this clock's identity, and this clock
+    /// took a new one, with random bits ([`ClockConfig::renew_identity`]),
+    /// then listened again before serving. At most once a back-off of
+    /// 1 min doubling to 1 h; between, it stops serving until the other is
+    /// silent ([`NotServing::IdentityClash`]).
+    IdentityRenewed {
+        /// The identity given up.
+        from: ClockIdentity,
+        /// The identity taken.
+        to: ClockIdentity,
     },
     /// The master followed went on announcing itself, but its Syncs (or
     /// the Follow_Ups that give their times) did not come for 8 of its Sync
@@ -1055,11 +1074,23 @@ pub struct ClockConfig {
     pub priority1: u8,
     /// Second tie-breaker, after priority1 and the clock quality; lower wins.
     pub priority2: u8,
-    /// Whether to announce the UTC offset (TAI − UTC, 37 s) as valid
-    /// (currentUtcOffsetValid). Set it only when the time served came from
-    /// a clock that is itself kept to UTC, such as a system clock that NTP
-    /// keeps; otherwise followers are told not to trust the offset.
+    /// Whether to announce the UTC offset ([`ClockConfig::utc_offset`]) as
+    /// valid (currentUtcOffsetValid). Set it only when the time served came
+    /// from a clock that is itself kept to UTC, such as a system clock that
+    /// NTP keeps, and the offset is known; otherwise followers are told not
+    /// to trust the offset.
     pub utc_offset_valid: bool,
+    /// Whether this clock takes a new identity when another clock is heard
+    /// using its own (see [`PtpEvent::IdentityRenewed`]): for an identity
+    /// this program made, not one an operator gave. Off by default; on in
+    /// [`crate::ptp_service`] unless `PtpConfig::identity` is given.
+    pub renew_identity: bool,
+    /// currentUtcOffset announced when serving (TAI − UTC, seconds):
+    /// [`crate::net::TAI_OFFSET_S`] by default, this machine's own
+    /// ([`crate::net::tai_offset`]) under [`crate::ptp_service`]. Once a
+    /// leader that stated its offset as valid has been followed, the
+    /// leader's is announced instead.
+    pub utc_offset: i16,
     /// Mixed into where this clock's Announce numbers start, and into its
     /// waits after an identity clash, with its seed time. Give each
     /// process a different value (`PtpService` takes a random one), so that
@@ -1132,6 +1163,65 @@ pub struct ClockConfig {
     /// out of range here, a value is clamped to its range, and under
     /// another profile ignored.
     pub intervals: PortIntervals,
+    /// How this clock takes and gives up the master's role:
+    /// [`Election::ANYWAY`] by default, [`Election::STANDARD`] for the
+    /// IEEE 1588-2019 state decision as written (`--conformance strict`).
+    pub election: Election,
+}
+
+/// This program's three departures from the election IEEE 1588-2019
+/// gives (docs/design/conformance.md, rows `ptp.follow-then-take-over`,
+/// `ptp.serve-hold` and `ptp.two-worse-announces`), each on (`true`, the
+/// default) or off. Off, the clock does what 9.3.3 and 9.2.6.12 say: it
+/// applies the state decision at once and serves when the receipt
+/// time-out expires.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Election {
+    /// A better clock joining follows the current master until locked,
+    /// then takes over carrying its time, so nothing steps (also after a
+    /// sleep, and when its priority1 is lowered while it runs). Off: it
+    /// does not follow a worse master; once it has listened it serves its
+    /// own time, and the clocks following step to it.
+    pub follow_first: bool,
+    /// A clock that heard a better master lately waits for it to come
+    /// back (48 to 64 s) before it serves. Off: it serves when the
+    /// receipt time-out expires.
+    pub serve_hold: bool,
+    /// The master followed must announce worse than this clock twice in a
+    /// row before this clock takes over (SMPTE ER 1009 5.11). Off: at the
+    /// first such Announce.
+    pub second_worse: bool,
+}
+
+impl Election {
+    /// This program's election: all three departures on.
+    pub const ANYWAY: Election = Election {
+        follow_first: true,
+        serve_hold: true,
+        second_worse: true,
+    };
+    /// The election IEEE 1588-2019 gives: all three off.
+    pub const STANDARD: Election = Election {
+        follow_first: false,
+        serve_hold: false,
+        second_worse: false,
+    };
+
+    /// With each departure as given.
+    pub const fn new(follow_first: bool, serve_hold: bool, second_worse: bool) -> Election {
+        Election {
+            follow_first,
+            serve_hold,
+            second_worse,
+        }
+    }
+}
+
+impl Default for Election {
+    fn default() -> Election {
+        Election::ANYWAY
+    }
 }
 
 impl ClockConfig {
@@ -1314,6 +1404,9 @@ impl ClockConfig {
             delay_mechanism: None,
             log_min_pdelay_req_interval: DEFAULT_LOG_MIN_PDELAY_REQ_INTERVAL,
             intervals: PortIntervals::default(),
+            election: Election::ANYWAY,
+            utc_offset: UTC_OFFSET_S,
+            renew_identity: false,
         }
     }
 
@@ -1342,6 +1435,9 @@ impl ClockConfig {
             delay_mechanism: None,
             log_min_pdelay_req_interval: DEFAULT_LOG_MIN_PDELAY_REQ_INTERVAL,
             intervals: PortIntervals::default(),
+            election: Election::ANYWAY,
+            utc_offset: UTC_OFFSET_S,
+            renew_identity: false,
         }
     }
 
@@ -1365,25 +1461,26 @@ impl ClockConfig {
             delay_mechanism: None,
             log_min_pdelay_req_interval: DEFAULT_LOG_MIN_PDELAY_REQ_INTERVAL,
             intervals: PortIntervals::default(),
+            election: Election::ANYWAY,
+            utc_offset: UTC_OFFSET_S,
+            renew_identity: false,
         }
     }
 
-    /// Whether [`ClockConfig::intervals`] apply: under IEEE 1588's default
-    /// profiles only.
-    fn intervals_apply(&self) -> bool {
-        matches!(
-            self.profile,
-            PtpProfile::Ieee1588E2E | PtpProfile::Ieee1588P2P
-        )
+    /// The ranges [`ClockConfig::intervals`] are held to, when they apply:
+    /// under the AES67 profiles and IEEE 1588's default ones, not under
+    /// ST 2059-2.
+    fn interval_ranges(&self) -> Option<crate::follower::IntervalRanges> {
+        self.profile.interval_ranges()
     }
 
-    /// portDS.logAnnounceInterval: the configured one under IEEE 1588's
-    /// default profiles ([`ClockConfig::intervals`]), else the profile's.
+    /// portDS.logAnnounceInterval: the configured one, held to its range
+    /// ([`ClockConfig::intervals`]), else the profile's.
     pub fn log_announce_interval(&self) -> i8 {
-        match self.intervals.log_announce_interval {
-            Some(log) if self.intervals_apply() => log.clamp(
-                *crate::follower::J_LOG_ANNOUNCE_INTERVAL.start(),
-                *crate::follower::J_LOG_ANNOUNCE_INTERVAL.end(),
+        match (self.intervals.log_announce_interval, self.interval_ranges()) {
+            (Some(log), Some(r)) => log.clamp(
+                *r.log_announce_interval.start(),
+                *r.log_announce_interval.end(),
             ),
             _ => self.profile.announce_log_interval(),
         }
@@ -1391,25 +1488,30 @@ impl ClockConfig {
 
     /// portDS.logSyncInterval, as [`ClockConfig::log_announce_interval`].
     pub fn log_sync_interval(&self) -> i8 {
-        match self.intervals.log_sync_interval {
-            Some(log) if self.intervals_apply() => log.clamp(
-                *crate::follower::J_LOG_SYNC_INTERVAL.start(),
-                *crate::follower::J_LOG_SYNC_INTERVAL.end(),
-            ),
+        match (self.intervals.log_sync_interval, self.interval_ranges()) {
+            (Some(log), Some(r)) => {
+                log.clamp(*r.log_sync_interval.start(), *r.log_sync_interval.end())
+            }
             _ => self.profile.sync_log_interval(),
         }
     }
 
     /// portDS.logMinDelayReqInterval, as
-    /// [`ClockConfig::log_announce_interval`]; 0 by default.
+    /// [`ClockConfig::log_announce_interval`]; 0 by default, held under
+    /// AES67 to logSyncInterval to logSyncInterval + 5 (A.2.2).
     pub fn log_min_delay_req_interval(&self) -> i8 {
-        match self.intervals.log_min_delay_req_interval {
-            Some(log) if self.intervals_apply() => log.clamp(
-                *crate::follower::J_LOG_MIN_DELAY_REQ_INTERVAL.start(),
-                *crate::follower::J_LOG_MIN_DELAY_REQ_INTERVAL.end(),
-            ),
-            _ => DELAY_LOG_INTERVAL,
+        let Some(r) = self.interval_ranges() else {
+            return DELAY_LOG_INTERVAL;
+        };
+        let range = r.delay_req(self.log_sync_interval());
+        let log = self
+            .intervals
+            .log_min_delay_req_interval
+            .unwrap_or(DELAY_LOG_INTERVAL);
+        if range.is_empty() {
+            return log;
         }
+        log.clamp(*range.start(), *range.end())
     }
 
     /// portDS.announceReceiptTimeout, as
@@ -1420,15 +1522,13 @@ impl ClockConfig {
     }
 
     fn receipt_timeout_override(&self) -> Option<u8> {
-        self.intervals
-            .announce_receipt_timeout
-            .filter(|_| self.intervals_apply())
-            .map(|n| {
-                n.clamp(
-                    *crate::follower::J_ANNOUNCE_RECEIPT_TIMEOUT.start(),
-                    *crate::follower::J_ANNOUNCE_RECEIPT_TIMEOUT.end(),
-                )
-            })
+        let r = self.interval_ranges()?;
+        self.intervals.announce_receipt_timeout.map(|n| {
+            n.clamp(
+                *r.announce_receipt_timeout.start(),
+                *r.announce_receipt_timeout.end(),
+            )
+        })
     }
 
     /// How long a clock that may serve listens before it does: three
@@ -1438,7 +1538,7 @@ impl ClockConfig {
     /// Announce intervals (IEEE 1588-2019 9.2.6.12), which is 6 s
     /// at their defaults.
     fn listen_ns(&self) -> i64 {
-        if !self.intervals_apply() {
+        if self.interval_ranges().is_none() {
             return LISTEN_NS;
         }
         let own = i64::from(self.announce_receipt_timeout())
@@ -1833,6 +1933,8 @@ pub struct OrdinaryClock {
     own_time: ClockModel,
     /// The last time followed, to carry on from when taking over.
     followed_time: Option<ClockModel>,
+    /// The UTC offset of the last leader followed that stated it valid.
+    leader_utc_offset: Option<i16>,
     /// The last time given by [`OrdinaryClock::clock`], and whether it is
     /// giving one now.
     given: Option<ClockModel>,
@@ -1885,6 +1987,8 @@ pub struct OrdinaryClock {
     held: bool,
     /// Clashes that have cleared, which varies the wait after the next.
     clashes_cleared: u64,
+    /// How often a new identity may be taken after a clash.
+    renewals: anyway_conformance::identity::DuplicateBackoff,
     /// Mixed from the seed time, to vary waits between clocks.
     seed: u64,
     listen_until: Option<i64>,
@@ -2012,6 +2116,7 @@ impl OrdinaryClock {
             role: Role::Listening,
             own_time,
             followed_time: None,
+            leader_utc_offset: None,
             given: None,
             giving: false,
             slew: None,
@@ -2024,7 +2129,9 @@ impl OrdinaryClock {
             // role from a worse one only by carrying its time on, as after
             // a sleep. A clock given a lower priority1 (served by
             // preference) brings its own time, as before.
-            rejoining: config.master_capable && config.priority1 >= COMPUTER_PRIORITY1,
+            rejoining: config.master_capable
+                && config.priority1 >= COMPUTER_PRIORITY1
+                && config.election.follow_first,
             steadiness: None,
             reported_variance: Default::default(),
             departures: Default::default(),
@@ -2046,6 +2153,7 @@ impl OrdinaryClock {
             guard: ServeGuard::default(),
             held: false,
             clashes_cleared: 0,
+            renewals: anyway_conformance::identity::DuplicateBackoff::new(),
             seed: mix(own_time.ptp_ref as u64 ^ config.sequence_seed),
             listen_until: None,
             next_announce: 0,
@@ -2102,9 +2210,40 @@ impl OrdinaryClock {
             self.twin_heard.pop_front();
         }
         if !self.clash && self.twin_heard.len() >= CLASH_EVIDENCE {
+            if self.config.renew_identity && self.renewals.may_change(now_ns) {
+                self.renew_identity(now_ns);
+                return;
+            }
             self.clash = true;
             self.push(now_ns, PtpEvent::NotServing(NotServing::IdentityClash));
         }
+    }
+
+    /// Takes a new identity after a clash: an ELI on the same
+    /// Administrator CID as the one given up (3A-A3-F8 if that was none),
+    /// with 40 random bits, so twins part and a forger cannot foresee it;
+    /// then listens again before serving.
+    fn renew_identity(&mut self, now_ns: i64) {
+        use anyway_conformance::identity::{from_random, AdministratorCid};
+        use std::hash::{BuildHasher, Hasher};
+        let from = self.config.identity.clock;
+        let cid = AdministratorCid::from_octets([from.0[0], from.0[1], from.0[2]])
+            .unwrap_or(AdministratorCid::Cid3aa3f8);
+        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+        hasher.write_u64(self.seed ^ now_ns as u64);
+        let bits = hasher.finish().to_be_bytes();
+        let to = ClockIdentity(from_random(cid, [bits[0], bits[1], bits[2], bits[3], bits[4]]).0);
+        self.config.identity.clock = to;
+        self.follower.set_identity(self.config.identity);
+        self.peer_delay.set_identity(self.config.identity);
+        self.renewals.changed(now_ns);
+        self.twin_heard.clear();
+        self.announced.clear();
+        if self.role == Role::Master {
+            self.role = Role::Listening;
+        }
+        self.listen_until = Some(now_ns.saturating_add(self.config.listen_ns()));
+        self.push(now_ns, PtpEvent::IdentityRenewed { from, to });
     }
 
     /// Whether a sign of a twin arrived within [`CLASH_CLEAR_NS`].
@@ -2117,6 +2256,9 @@ impl OrdinaryClock {
     /// Ends a clash once the twin has been silent for [`CLASH_CLEAR_NS`],
     /// and has the clock listen again, for longer by a wait of its own.
     fn clear_clash(&mut self, now_ns: i64) {
+        if !self.clash {
+            self.renewals.quiet(now_ns);
+        }
         if !self.clash || self.twin_heard_lately(now_ns) {
             return;
         }
@@ -2128,11 +2270,38 @@ impl OrdinaryClock {
             Some(now_ns + self.config.listen_ns() + steps as i64 * ANNOUNCE_INTERVAL_NS);
     }
 
+    /// Whether `announce`, sent by `sender`, is better than this clock's
+    /// own data set D0, by the data set comparison of IEEE 1588-2019 9.3.4
+    /// in full (Figures 34 and 35; 9.3.3 compares D0 with Ebest so): an
+    /// Announce naming this clock as grandmaster is compared by
+    /// stepsRemoved and port identities, not by the figures it states, so
+    /// a relay announcing this clock's old figures never wins over it.
+    /// Figure 35's errors are not better.
+    fn better_than_own(&self, announce: &Announce, sender: PortIdentity) -> bool {
+        let own = self.own_announce();
+        let me = self.config.identity;
+        matches!(
+            crate::follower::compare_data_sets(
+                crate::follower::DataSet {
+                    announce: &own,
+                    sender: me,
+                    receiver: me,
+                },
+                crate::follower::DataSet {
+                    announce,
+                    sender,
+                    receiver: me,
+                },
+            ),
+            crate::follower::Comparison::BBetter | crate::follower::Comparison::BBetterByTopology
+        )
+    }
+
     /// How this clock describes itself to the network.
     fn own_announce(&self) -> Announce {
         Announce {
             origin_ns: 0,
-            utc_offset: UTC_OFFSET_S,
+            utc_offset: self.leader_utc_offset.unwrap_or(self.config.utc_offset),
             priority1: self.config.priority1,
             clock_class: self.config.quality.clock_class,
             clock_accuracy: announce_for_tests()
@@ -2369,6 +2538,15 @@ impl OrdinaryClock {
                 ),
                 profile: match self.config.profile {
                     PtpProfile::St2059_2 => ST2059_2_PROFILE,
+                    // The edition spoken names the profile: 2019's
+                    // identifiers (I.3.1, I.4.1) in PTP 2.1, 2008's
+                    // (J.3.1, J.4.1) in 2.0.
+                    PtpProfile::Ieee1588E2E if self.config.ptp_minor_version >= 1 => {
+                        PROFILE_1588_2019_E2E
+                    }
+                    PtpProfile::Ieee1588P2P if self.config.ptp_minor_version >= 1 => {
+                        PROFILE_1588_2019_P2P
+                    }
                     PtpProfile::Ieee1588E2E => DEFAULT_E2E_PROFILE,
                     PtpProfile::Ieee1588P2P => DEFAULT_P2P_PROFILE,
                     _ => AES67_PROFILE,
@@ -2484,14 +2662,20 @@ impl OrdinaryClock {
                 }
                 // A clock no better than this one is not worth following;
                 // it will hear this clock's announcements and yield.
-                let own = self.own_announce().rank();
-                let worse = announce.rank() >= own;
+                let worse = !self.better_than_own(&announce, header.source);
                 // The master followed, better than this clock until now,
                 // announcing worse: only the second such Announce in a row
                 // counts, so that one stray or forged one changes nothing
                 // (SMPTE ER 1009 5.11).
-                let was_better = status.announce.is_some_and(|a| a.rank() < own);
-                if from_master && worse && was_better && self.config.master_capable {
+                let was_better = status
+                    .announce
+                    .is_some_and(|a| self.better_than_own(&a, header.source));
+                if from_master
+                    && worse
+                    && was_better
+                    && self.config.master_capable
+                    && self.config.election.second_worse
+                {
                     let count =
                         count_in_a_row(&mut self.worse_in_a_row, header.source, header.sequence_id);
                     if count < ANNOUNCES_IN_A_ROW {
@@ -2652,12 +2836,20 @@ impl OrdinaryClock {
         self.forget_refused(now_ns);
         self.finish_rejoining(now_ns);
         let following = self.follower.status().state != LockState::NoMaster;
+        if following {
+            if let Some(quality) = self.follower.grandmaster_quality() {
+                if quality.utc_offset_valid {
+                    self.leader_utc_offset = Some(quality.utc_offset);
+                }
+            }
+        }
         // A better clock heard lately may have just taken over from a
         // master that went, or be one that announces irregularly: wait for
         // it rather than serve beside it. A clock already serving goes on
         // until a better one qualifies.
         let was_held = self.held;
         self.held = self.config.master_capable
+            && self.config.election.serve_hold
             && !following
             && !self.clash
             && self.role != Role::Master
@@ -3063,7 +3255,7 @@ impl OrdinaryClock {
         }
         self.listen_until = Some(now_ns.saturating_add(self.config.listen_ns()));
         self.step_on_lock = true;
-        self.rejoining = self.config.master_capable;
+        self.rejoining = self.config.master_capable && self.config.election.follow_first;
         self.resumes += 1;
         self.push(now_ns, PtpEvent::Resumed { slept_ns });
         // Notices that no time is given now, so the next one is compared.
@@ -3103,7 +3295,9 @@ impl OrdinaryClock {
         let Some(announce) = status.announce else {
             return;
         };
-        let worse = announce.rank() >= self.own_announce().rank();
+        let worse = status
+            .master
+            .is_none_or(|master| !self.better_than_own(&announce, master));
         if !worse {
             self.rejoining = false;
             return;
@@ -3168,14 +3362,15 @@ impl OrdinaryClock {
         }
         self.config.priority1 = priority1;
         let own = self.own_announce().rank();
-        self.guard.forget_not_better_than(own);
+        self.guard
+            .forget_not_better_than(own, self.config.identity.clock);
         if self
             .lesser_heard
             .is_some_and(|(heard, _)| heard.rank() < own)
         {
             self.lesser_heard = None;
         }
-        if priority1 < from {
+        if priority1 < from && self.config.election.follow_first {
             self.rejoining = true;
         }
         if self.role == Role::Master {
@@ -3191,9 +3386,21 @@ impl OrdinaryClock {
         self.update_role(now_ns);
     }
 
+    /// This clock's port identity now (a new one after
+    /// [`PtpEvent::IdentityRenewed`]).
+    pub fn identity(&self) -> PortIdentity {
+        self.config.identity
+    }
+
+    /// The UTC offset announced from now on ([`ClockConfig::utc_offset`]):
+    /// for a host that reads its sources again.
+    pub fn set_utc_offset(&mut self, seconds: i16) {
+        self.config.utc_offset = seconds;
+    }
+
     /// Whether the Announces from now on state the UTC offset as valid
     /// ([`ClockConfig::utc_offset_valid`]): for a host that asks again
-    /// whether its system clock is kept to UTC.
+    /// whether its system clock is kept to UTC and its offset is known.
     pub fn set_utc_offset_valid(&mut self, valid: bool) {
         self.config.utc_offset_valid = valid;
     }
@@ -4429,6 +4636,24 @@ mod tests {
         assert_eq!(status.not_serving, None);
     }
 
+    /// IEEE 1588-2019 9.2.6.12, as written (`ptp.serve-hold` off): a clock
+    /// that lost its master serves when the receipt time-out expires, not
+    /// 48 to 64 s on.
+    #[test]
+    fn under_the_standard_election_a_lost_master_is_not_waited_for() {
+        let mut config = ClockConfig::last_resort(0, identity(2), true);
+        config.election = Election::STANDARD;
+        let mut alone = Alone::new(
+            OrdinaryClock::new(config, ClockModel::fixed(0, 5_000_000_000_000)),
+            vec![(10 * S, 9, 100, 0), (11 * S, 9, 100, 0)],
+        );
+        alone.run_until(11 * S + 7_005_000_000 + TICK_NS);
+        let status = alone.clock.status();
+        assert_eq!(status.follower.state, LockState::NoMaster);
+        assert!(status.serving(), "{:?}", status.not_serving);
+        assert_eq!(status.not_serving, None);
+    }
+
     #[test]
     fn a_master_back_from_an_outage_that_dies_soon_is_lost_in_6_s() {
         // Clock 9 announces every second from 0 to 20 s, is silent for
@@ -5005,6 +5230,47 @@ mod tests {
         }
     }
 
+    /// Review M2: the offset announced is the one configured (the
+    /// service takes it from this machine's sources), not a constant; once
+    /// a leader stating its offset as valid was followed, the leader's is
+    /// carried on when this clock takes over.
+    #[test]
+    fn the_utc_offset_announced_is_configured_or_the_leaders() {
+        /// The next Announce `index` sends after the network's now.
+        fn next_announce(network: &mut Network, index: usize) -> Announce {
+            let start = network.now;
+            for step in 1..=400 {
+                for t in network.clocks[index].poll(start + step * 10_000_000) {
+                    if let Ok((_, Message::Announce(a))) = ptp::parse(&t.bytes) {
+                        return a;
+                    }
+                }
+            }
+            panic!("no Announce in 4 s")
+        }
+        let mut first = config(1, true, 200);
+        first.utc_offset = 38;
+        let mut network = Network::new(vec![OrdinaryClock::new(
+            first,
+            ClockModel::fixed(0, 1_000 * S),
+        )]);
+        assert_eq!(first_announce(&mut network.clocks[0]).1.utc_offset, 38);
+        // A clock at the default offset follows a leader stating 36,
+        // valid, and announces 36 once it serves in its place.
+        let mut leader = config(1, true, 2);
+        leader.utc_offset = 36;
+        let mut network = Network::new(vec![
+            OrdinaryClock::new(leader, ClockModel::fixed(0, 1_000 * S)),
+            clock(2, true, 200, 5_000),
+        ]);
+        network.run(20.0);
+        assert_eq!(network.role(1), Role::Follower);
+        network.running[0] = false;
+        network.run(80.0);
+        assert_eq!(network.role(1), Role::Master);
+        assert_eq!(next_announce(&mut network, 1).utc_offset, 36);
+    }
+
     #[test]
     fn the_utc_offset_validity_follows_the_host_as_it_changes() {
         let mut master = OrdinaryClock::new(
@@ -5282,6 +5548,42 @@ mod tests {
         assert_eq!(network.clocks[0].status().generation, 0);
         assert!((network.time(1) - network.time(2)).abs() < 100_000);
         assert!((network.time(0) - network.time(2)).abs() < 100_000);
+    }
+
+    /// IEEE 1588-2019 9.3.3, as written (`ptp.follow-then-take-over`
+    /// off): a better computer joining does not follow the incumbent
+    /// first. Once it has listened it serves its own time, and the clock
+    /// following steps to it: the step the default avoids.
+    #[test]
+    fn under_the_standard_election_a_better_clock_joining_serves_at_once_and_the_follower_steps() {
+        let mut joining = ClockConfig::by_quality(0, identity(1), false);
+        joining.election = Election::STANDARD;
+        let mut network = Network::new(vec![
+            by_quality(2, 5_000),
+            clock(9, false, 128, 3_000),
+            OrdinaryClock::new(joining, ClockModel::fixed(0, 1_000 * S)),
+        ]);
+        network.running[2] = false;
+        network.run(15.0);
+        assert_eq!(network.role(0), Role::Master);
+        let before = network.clocks[1].status().generation;
+        network.running[2] = true;
+        let mut followed = false;
+        for _ in 0..40 {
+            network.run(0.25);
+            followed |= network.role(2) == Role::Follower;
+        }
+        assert!(!followed, "it followed the worse incumbent first");
+        assert_eq!(
+            (network.role(0), network.role(1), network.role(2)),
+            (Role::Follower, Role::Follower, Role::Master)
+        );
+        network.run(20.0);
+        let follower = network.clocks[1].status();
+        assert!(follower.locked());
+        assert_eq!(follower.grandmaster(), Some(identity(1).clock));
+        assert_ne!(follower.generation, before, "the follower did not step");
+        assert!(all_events(&network.clocks[2]).contains(&PtpEvent::Serving { carried_on: false }));
     }
 
     #[test]
@@ -5920,6 +6222,76 @@ mod tests {
             listening.status().not_serving,
             Some(NotServing::IdentityClash)
         );
+    }
+
+    /// Review M1 and the #157 duplicate rule: a clock whose identity this
+    /// program made takes a new one, random, when a twin is heard, and
+    /// serves under it once it has listened; a forger repeating the old
+    /// identity then changes nothing. One who follows each new identity
+    /// gets at most one change a back-off (1 min doubling to 1 h): 7 in
+    /// the first two hours, and silence between.
+    #[test]
+    fn a_twin_makes_a_clock_take_a_new_identity_at_a_bounded_rate() {
+        let (mut master, mut now, announced) = serve_hearing_itself(1, 13);
+        master.config.renew_identity = true;
+        let old = master.identity();
+        let mut cursor = 0;
+        master.events(&mut cursor);
+        let other = announced.last().unwrap().wrapping_add(1_000);
+        master.handle_message(&announce_as(old, other), now);
+        idle(&mut master, &mut now, 500_000_000);
+        master.handle_message(&announce_as(old, other.wrapping_add(1)), now);
+        let new = master.identity();
+        assert_ne!(new, old);
+        // The old one was on no Administrator CID: the default one.
+        assert_eq!(new.clock.0[..3], [0x3a, 0xa3, 0xf8]);
+        let events: Vec<PtpEvent> = master
+            .events(&mut cursor)
+            .into_iter()
+            .map(|t| t.event)
+            .collect();
+        assert!(
+            events.contains(&PtpEvent::IdentityRenewed {
+                from: old.clock,
+                to: new.clock
+            }),
+            "{events:?}"
+        );
+        // The old identity forged on: no clash now. It serves again.
+        for k in 0..20u16 {
+            master.handle_message(&announce_as(old, other.wrapping_add(2 + k)), now);
+            idle(&mut master, &mut now, 1_000_000_000);
+        }
+        assert!(
+            master.status().serving(),
+            "{:?}",
+            master.status().not_serving
+        );
+        assert_eq!(master.identity(), new);
+
+        // A forger that follows each new identity, an Announce a second.
+        let mut changes = 0;
+        let mut sequence = other.wrapping_add(100);
+        let start = now;
+        while now - start < 7_200_000_000_000 {
+            let before = master.identity();
+            sequence = sequence.wrapping_add(1);
+            master.handle_message(&announce_as(before, sequence), now);
+            idle(&mut master, &mut now, 1_000_000_000);
+            if master.identity() != before {
+                changes += 1;
+            }
+        }
+        assert!(changes <= 7, "{changes} changes in two hours");
+        // Off (an identity given): today's rule, no change.
+        let (mut given, mut now, announced) = serve_hearing_itself(1, 13);
+        let id = given.identity();
+        let other = announced.last().unwrap().wrapping_add(1_000);
+        given.handle_message(&announce_as(id, other), now);
+        idle(&mut given, &mut now, 500_000_000);
+        given.handle_message(&announce_as(id, other.wrapping_add(1)), now);
+        assert_eq!(given.identity(), id);
+        assert_eq!(given.status().not_serving, Some(NotServing::IdentityClash));
     }
 
     #[test]
@@ -7120,18 +7492,37 @@ mod tests {
         }
     }
 
-    /// [`PortIntervals`] given under a profile other than IEEE 1588's
-    /// default ones are not used (the service refuses them first), and a
-    /// value out of its range given straight to a clock is held to it.
+    /// [`PortIntervals`] apply under the AES67 profiles, held to AES67-2023
+    /// A.2.2's ranges, and under IEEE 1588's default ones, held to J.3.2's
+    /// and J.4.2's; not under ST 2059-2 (the service refuses them first).
     #[test]
-    fn port_intervals_apply_under_the_ieee_1588_default_profiles_only() {
+    fn port_intervals_apply_under_the_aes67_and_ieee_1588_default_profiles() {
         let mut aes67 = config(1, true, 128);
         aes67.intervals.log_announce_interval = Some(3);
         aes67.intervals.announce_receipt_timeout = Some(9);
-        assert_eq!(aes67.log_announce_interval(), 0);
-        assert_eq!(aes67.announce_receipt_timeout(), 4);
+        assert_eq!(aes67.log_announce_interval(), 3);
+        assert_eq!(aes67.announce_receipt_timeout(), 9);
         assert_eq!(aes67.log_sync_interval(), -3);
-        let mut j = aes67;
+        // A.2.2: logSyncInterval -4 to 1; logMinDelayReqInterval from
+        // logSyncInterval to logSyncInterval + 5.
+        let mut held = aes67;
+        held.intervals.log_sync_interval = Some(-7);
+        held.intervals.log_min_delay_req_interval = Some(5);
+        assert_eq!(held.log_sync_interval(), -4);
+        assert_eq!(held.log_min_delay_req_interval(), 1);
+        held.intervals.log_sync_interval = Some(1);
+        held.intervals.log_min_delay_req_interval = None;
+        assert_eq!(
+            held.log_min_delay_req_interval(),
+            1,
+            "the default 0 is below 1"
+        );
+        let mut st = aes67;
+        st.profile = PtpProfile::St2059_2;
+        assert_eq!(st.log_announce_interval(), 0);
+        let mut j = config(1, true, 128);
+        j.intervals.log_announce_interval = Some(3);
+        j.intervals.announce_receipt_timeout = Some(9);
         j.profile = PtpProfile::Ieee1588E2E;
         assert_eq!(
             (j.log_announce_interval(), j.announce_receipt_timeout()),
@@ -7168,19 +7559,17 @@ mod tests {
     /// P2P under J.4 by default.
     #[test]
     fn the_ieee_1588_default_profiles_serve_at_their_defaults() {
-        use ptp::management::{
-            id, parse_clock_description, PortDs, DEFAULT_E2E_PROFILE, DEFAULT_P2P_PROFILE,
-        };
+        use ptp::management::{id, parse_clock_description, PortDs};
         for (profile, mechanism, profile_id) in [
             (
                 PtpProfile::Ieee1588E2E,
                 DelayMechanism::E2E,
-                DEFAULT_E2E_PROFILE,
+                PROFILE_1588_2019_E2E,
             ),
             (
                 PtpProfile::Ieee1588P2P,
                 DelayMechanism::P2P,
-                DEFAULT_P2P_PROFILE,
+                PROFILE_1588_2019_P2P,
             ),
         ] {
             let configured = |last, master_capable| {
@@ -7228,6 +7617,36 @@ mod tests {
             let description = parse_clock_description(&data).unwrap();
             assert_eq!(description.profile, profile_id);
         }
+    }
+
+    /// Registry row ptp.profile-identifier, retired: CLOCK_DESCRIPTION
+    /// gives IEEE 1588-2019's identifiers for its default profiles (I.3.1,
+    /// I.4.1) when the clock speaks PTP 2.1, and 2008's (J.3.1, J.4.1)
+    /// when it speaks 2.0.
+    #[test]
+    fn the_default_profiles_identifier_follows_the_edition_spoken() {
+        use ptp::management::{
+            id, parse_clock_description, DEFAULT_E2E_PROFILE, DEFAULT_P2P_PROFILE,
+        };
+        for (profile, minor, expected) in [
+            (PtpProfile::Ieee1588E2E, 1, PROFILE_1588_2019_E2E),
+            (PtpProfile::Ieee1588P2P, 1, PROFILE_1588_2019_P2P),
+            (PtpProfile::Ieee1588E2E, 0, DEFAULT_E2E_PROFILE),
+            (PtpProfile::Ieee1588P2P, 0, DEFAULT_P2P_PROFILE),
+        ] {
+            let mut config = config(1, true, 128);
+            config.profile = profile;
+            config.ptp_minor_version = minor;
+            let mut clock = OrdinaryClock::new(config, ClockModel::fixed(0, 1_000 * S));
+            let data = management_data(
+                &clock.handle_message(&management_get(0, id::CLOCK_DESCRIPTION), 0),
+                id::CLOCK_DESCRIPTION,
+            );
+            let description = parse_clock_description(&data).unwrap();
+            assert_eq!(description.profile, expected, "{profile:?} 2.{minor}");
+        }
+        assert_eq!(PROFILE_1588_2019_E2E, [0x00, 0x1b, 0x19, 0x01, 0x01, 0x00]);
+        assert_eq!(PROFILE_1588_2019_P2P, [0x00, 0x1b, 0x19, 0x02, 0x01, 0x00]);
     }
 
     #[test]
@@ -8391,6 +8810,72 @@ mod tests {
             assert!(
                 all_events(&network.clocks[1]).contains(&PtpEvent::Serving { carried_on: true })
             );
+        }
+
+        /// Review I2 (IEEE 1588-2019 9.3.3, 9.3.4 Figures 34 and 35): an
+        /// Announce from another port naming this clock as its
+        /// grandmaster is compared by stepsRemoved, not by the figures it
+        /// states, and the grandmaster itself (0 steps) wins. A relay
+        /// still announcing this clock's old, better figures does not
+        /// make it follow its own time.
+        #[test]
+        fn an_announce_naming_this_clock_as_grandmaster_never_unseats_it() {
+            for steps in [1u16, 5] {
+                let mut network = Network::new(vec![clock(1, true, 200, 1_000)]);
+                network.run(7.0);
+                assert_eq!(network.role(0), Role::Master);
+                let relay = PortIdentity {
+                    clock: foreign_identity(9),
+                    port: 1,
+                };
+                for sequence in 0..3u16 {
+                    let bytes = announce_naming(relay, identity(1).clock, 100, sequence);
+                    let (header, message) = ptp::parse(&bytes).unwrap();
+                    let Message::Announce(mut announce) = message else {
+                        unreachable!()
+                    };
+                    announce.steps_removed = steps;
+                    deliver_to(
+                        &mut network,
+                        0,
+                        &ptp::write(&header, &Message::Announce(announce)).unwrap(),
+                    );
+                    network.run(1.0);
+                }
+                assert_eq!(network.role(0), Role::Master, "steps {steps}");
+                assert!(network.clocks[0].status().serving());
+            }
+        }
+
+        /// IEEE 1588-2019 9.3.3, as written (`ptp.two-worse-announces`
+        /// off): the first worse Announce from the master is a state
+        /// decision, and the follower takes over at once, carrying the
+        /// time on.
+        #[test]
+        fn under_the_standard_election_the_first_worse_announce_hands_over() {
+            let mut follower = config(2, true, COMPUTER_PRIORITY1);
+            follower.election = Election::STANDARD;
+            let mut network = Network::new(vec![
+                clock(1, true, 2, 1_000),
+                OrdinaryClock::new(follower, ClockModel::fixed(0, 5_000 * S)),
+            ]);
+            network.run(20.0);
+            assert_eq!(network.role(1), Role::Follower);
+            assert!(network.clocks[1].status().locked());
+            deliver_to(&mut network, 1, &worse_from_leader(0x7000));
+            assert_eq!(network.role(1), Role::Master);
+            assert!(
+                all_events(&network.clocks[1]).contains(&PtpEvent::Serving { carried_on: true })
+            );
+            // Only that departure: the other two leave this case alone.
+            follower.election = Election::new(true, true, false);
+            let mut network = Network::new(vec![
+                clock(1, true, 2, 1_000),
+                OrdinaryClock::new(follower, ClockModel::fixed(0, 5_000 * S)),
+            ]);
+            network.run(20.0);
+            deliver_to(&mut network, 1, &worse_from_leader(0x7000));
+            assert_eq!(network.role(1), Role::Master);
         }
 
         #[test]

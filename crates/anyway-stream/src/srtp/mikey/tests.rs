@@ -224,7 +224,7 @@ fn a_message_round_trips() {
     assert_eq!(keyed.csb_id, CSB);
     assert_eq!(keyed.t, NOW);
     assert_eq!(keyed.master.key(), master().key());
-    assert_eq!(keyed.master.salt(), master().salt());
+    assert_eq!(keyed.master.slot(), master().slot());
 }
 
 #[test]
@@ -242,7 +242,7 @@ fn a_fresh_message_round_trips_through_base64() {
     let keyed = receiver.receive_base64(&keys, &text, NOW).unwrap();
     assert_eq!((keyed.key, keyed.ssrc, keyed.roc), (2, 77, 0));
     assert_eq!(keyed.master.key(), &[3; 16]);
-    assert_eq!(keyed.master.salt(), &[4; 12]);
+    assert_eq!(keyed.master.slot(), &[4; 12]);
     // And the second, with its own CSB ID, is not a replay.
     assert!(receiver.receive_base64(&keys, &b.base64(), NOW).is_ok());
 }

@@ -192,6 +192,21 @@ known:
   heard that sends no Sync keeps every follower unlocked for as long as
   it announces: a forged one, alone, stops the network's time. One that
   sends forged Syncs is followed.
+- A forged Announce carrying a serving clock's own clockIdentity, two
+  within 4 s, stops it serving (the rule for twins: two machines with one
+  identity), and it is judged before the grandmaster allow-list, which
+  cannot help (this clock's own identity is always listed). A clock whose
+  identity this program made (no `--clock-id`) takes a new, random one
+  instead and serves again once it has listened, at most once a back-off
+  of 1 min doubling to 1 h (`PtpEvent::IdentityRenewed`); a forger
+  repeating the old identity then changes nothing. The limit that
+  remains: a forger that follows each new identity (it is in every
+  Announce) keeps the clock silent between changes, up to an hour at a
+  time once the back-off has grown, and makes it change identity (a new
+  grandmaster ID in every stream's description) at most that often. A
+  clock with a given identity stops serving for as long as the forged
+  Announces come, as before. Only authenticated PTP would close this,
+  and none is implemented.
 - PTP is unauthenticated. A host on the same network that sends Syncs
   (or Follow_Ups or Delay_Resps) under the grandmaster's identity can
   pull the time given, by as much as it likes; Anyway Stream does not prevent

@@ -183,6 +183,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "anyway-conformance"
+version = "0.1.0-beta.8"
+source = "git+https://github.com/Anyway-Audio/anyway-base?rev=d3b2259e73d04fdef8813f22553c8c9c29f8b3a7#d3b2259e73d04fdef8813f22553c8c9c29f8b3a7"
+
+[[package]]
 name = "anyway-dns"
 version = "0.1.0-beta.4"
 dependencies = [
@@ -202,6 +207,7 @@ version = "0.1.0-beta.7"
 dependencies = [
  "aes",
  "aes-gcm",
+ "anyway-conformance",
  "anyway-dns",
  "anyway-ptp-servo",
  "anyway-stream-proto",

@@ -303,6 +303,12 @@ pub(crate) struct PeerDelay {
 }
 
 impl PeerDelay {
+    /// This port's identity from now on (after a new clock identity was
+    /// taken).
+    pub(crate) fn set_identity(&mut self, identity: PortIdentity) {
+        self.identity = identity;
+    }
+
     pub(crate) fn new(
         mechanism: DelayMechanism,
         log_interval: i8,

@@ -13,6 +13,54 @@ under them and stay as written.
 
 ## Unreleased
 
+### Changed: `--conformance` in Anyway Stream (phase 2)
+
+- **Breaking**: the PTP clockIdentity is new in every mode. It is an
+  ELI-48 on the Administrator CID 3A-A3-F8 (`anyway-conformance`'s
+  `identity`), no longer the card's MAC with FF-FE: a grandmaster
+  identity kept in a stream description, a leader allow-list or a
+  monitoring tool must be read again from `anyway ptp`. It is keyed with
+  a secret made once per account and kept owner-only in its state
+  directory (`clock-identity.key`), so the MAC cannot be checked against
+  it; the built-in public key is used where no file can be kept. An
+  identity made up for the run is random on the same CID.
+- `--conformance <SPEC>` for every command. Under `strict`: IEEE 1588's
+  election (no follow-first, no serve hold, no wait for a second worse
+  Announce; `Election` in `PtpConfig`, the three switch together in the
+  setting's `--conformance` text but each is its own row), the AES67
+  media profile with its Annex A defaults, `send` with TSMODE and
+  TSDELAY, `receive --sync-failure report` by default, and every flag
+  that departs refused (exit status 2) with the override that allows it.
+  When given, a status line names the setting, the departures in force
+  and the residual ones strict cannot turn off yet.
+- `--aes67-defaults` is deprecated: it warns and is the same as
+  `--conformance anyway,aes67.priority1=off,aes67.announce-interval=off,aes67.announce-timeout=off,ptp.foreign-window-floor=off`.
+- `--ptp-announce-interval`, `--ptp-sync-interval`,
+  `--ptp-delay-req-interval` and `--ptp-announce-timeout` are taken under
+  the AES67 profiles too, within AES67-2018 A.2.2's ranges (the row
+  `aes67.master-ranges` is retired). `PtpProfile::interval_ranges`.
+- The election compares this clock's own data set with an Announce by
+  IEEE 1588-2019 9.3.4 in full (Figures 34 and 35), in every mode: an
+  Announce naming this clock as grandmaster (a relay of its own) is
+  decided by stepsRemoved and port identities and never unseats it.
+- currentUtcOffset comes from this machine (the kernel's TAI offset on
+  Linux, else a leap-seconds.list not past its expiry) or, when
+  following, from the leader; it is announced valid only when one of
+  them says. It was the constant 37, always valid. `net::tai_offset`.
+- A twin (an Announce under this clock's identity it did not send) now
+  makes a clock whose identity this program made take a new, random one
+  on the same CID (`PtpEvent::IdentityRenewed`), at most once a back-off
+  of 1 min doubling to 1 h; between, it stops serving until the other is
+  silent, as before. A given `--clock-id` keeps the old rule. The limit
+  that remains is in docs/robustness.md and SECURITY.md.
+- CLOCK_DESCRIPTION gives IEEE 1588-2019's identifiers for its default
+  profiles (I.3.1, I.4.1) in PTP 2.1, 2008's in 2.0 (the row
+  `ptp.profile-identifier` is retired).
+- `anyway-stream` depends on `anyway-conformance` (re-exported as
+  `anyway_stream::conformance`), the conformance switch's shared crate,
+  released from Anyway Base (Anyway-Audio/anyway-base); until then it is
+  taken from Base's git repository (docs/RELEASING.md).
+
 ### Added: `anyway ptp sys`, the system clock on a PTP leader's time (ptp4l's role)
 
 `anyway-stream` and the `anyway` command. Linux only.

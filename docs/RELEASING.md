@@ -104,7 +104,11 @@ Cargo.toml files:
 2. `anyway-stream-proto`: on `anyway-dns`.
 3. `anyway-ptp-servo`: depends on none of the project's crates (first
    published at the next release: a new name on crates.io).
-4. `anyway-stream`: on `anyway-stream-proto`, `anyway-dns` and `anyway-ptp-servo`.
+4. `anyway-stream`: on `anyway-stream-proto`, `anyway-dns` and `anyway-ptp-servo`,
+   and on `anyway-conformance`, which is released from Anyway Base
+   (Anyway-Audio/anyway-base), not here. Until Base has released it,
+   `anyway-stream` takes it from Base's git repository and cannot be
+   published.
 5. `anyway-stream-audio`: on `anyway-stream`.
 6. `anyway-card-layout`: on none (from macos-driver/).
 7. `anyway-card`: on `anyway-card-layout` (from macos-driver/).

@@ -169,6 +169,7 @@ jobs:
       # Then anyway-bench's two roles in one process on loopback, PTP
       # through the same hook, one test at a time (each is timed to the
       # millisecond), about 110 s.
+      # Then --conformance strict on the wire (conformance_wire), about 80 s.
       # Then a receive's sync-failure detection end to end on loopback
       # (unicast to 127.0.0.1, a host clock run 200 ppm fast), about 125 s.
       - name: PTP between two processes, on loopback
@@ -185,6 +186,7 @@ jobs:
           cargo test -p anyway-stream --features test-hooks --lib a_manager_on_any_port_gets_its_answer_on_that_port
           cargo test -p anyway-stream --features test-hooks --test ptp_master -- --ignored --nocapture
           cargo test -p anyway-stream --features test-hooks --test peer_delay -- --ignored --nocapture two_clocks_on_p2p_ports_lock_on_loopback
+          cargo test -p anyway-stream --features test-hooks --test conformance_wire -- --ignored --nocapture --test-threads=1
           cargo test -p anyway-stream --features test-hooks --test ptp_sys -- --ignored --nocapture
           cargo test -p anyway-stream --features test-hooks --test send_no_alloc_clock -- --ignored --nocapture
           cargo test -p anyway-card-bridge --features test-hooks --test rt_no_alloc -- --ignored --nocapture

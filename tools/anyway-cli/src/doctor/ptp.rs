@@ -590,16 +590,14 @@ pub(crate) fn time_lines(
     let mut lines = Vec::new();
     let mut status = Status::Ok;
     let mut fix = None;
-    // TAI − UTC has been 37 s since 2017; this needs changing after the
-    // next leap second, should one be announced.
-    if flags & FLAG_UTC_OFFSET_VALID != 0
-        && announce.utc_offset != anyway_stream::net::TAI_OFFSET_S as i16
-    {
+    // TAI − UTC as this machine knows it (the kernel or the leap second
+    // list); not compared when no source here says.
+    let here = anyway_stream::net::tai_offset();
+    if flags & FLAG_UTC_OFFSET_VALID != 0 && here.known && announce.utc_offset != here.seconds {
         status = Status::Warn;
         lines.push(format!(
-            "the leader states TAI − UTC as {} s, marked valid; it has been {} s since 2017",
-            announce.utc_offset,
-            anyway_stream::net::TAI_OFFSET_S
+            "the leader states TAI − UTC as {} s, marked valid; this machine's leap second data say {} s",
+            announce.utc_offset, here.seconds
         ));
         fix = Some("correct the grandmaster's UTC offset (or its time source)".to_string());
     }

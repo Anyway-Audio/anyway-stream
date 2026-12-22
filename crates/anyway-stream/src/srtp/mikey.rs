@@ -386,7 +386,7 @@ fn build_with(
     w.put(&[LAST, 3 << 4, 0, MASTER_KEY_LEN as u8]);
     w.put(master.key());
     w.put(&[0, MASTER_SALT_LEN as u8]);
-    w.put(master.salt());
+    w.put(master.slot());
     let sealed = kemac_cipher(psk, csb_id, rand, t, &mut w.bytes[at..at + KEY_DATA_LEN]);
     debug_assert!(sealed, "KEY_DATA_LEN is within MAX_KEY_DATA");
     w.put(&[1]);

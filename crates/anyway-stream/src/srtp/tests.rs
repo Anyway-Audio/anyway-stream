@@ -231,7 +231,7 @@ fn key_derivation_for_a_96_bit_salt_matches_libsrtp() {
         &arr("0EC675AD498AFEEBB6960B3A"),
     );
     let mut sender = SrtpSender::from_parts(
-        MasterKey::from_bytes(master.key(), master.salt()),
+        MasterKey::from_bytes(master.key(), master.slot()),
         SessionKeys::derive(&master),
         RFC7714_SSRC,
     );
@@ -343,7 +343,7 @@ fn every_sender_draws_its_own_key() {
     assert_eq!((a.ssrc(), b.ssrc()), (SSRC, SSRC));
     assert!(SrtpReceiver::new(a.master_key(), SSRC, 0, 0).is_ok());
     assert_ne!(a.master_key().key(), b.master_key().key());
-    assert_ne!(a.master_key().salt(), b.master_key().salt());
+    assert_ne!(a.master_key().slot(), b.master_key().slot());
     assert_ne!(a.master_key().key(), &[0; 16]);
 }
 
