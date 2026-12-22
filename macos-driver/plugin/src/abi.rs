@@ -143,6 +143,10 @@ extern "C" {
     pub fn CFStringGetMaximumSizeForEncoding(length: isize, enc: u32) -> isize;
     pub fn CFUUIDGetUUIDBytes(u: V) -> UuidBytes;
     pub fn CFUUIDCreateFromUUIDBytes(alloc: V, b: UuidBytes) -> V;
+    pub fn CFDataCreate(alloc: V, bytes: *const u8, len: isize) -> V;
+    pub fn CFDataGetTypeID() -> usize;
+    pub fn CFDataGetLength(d: V) -> isize;
+    pub fn CFDataGetBytePtr(d: V) -> *const u8;
 }
 const UTF8: u32 = 0x0800_0100;
 
@@ -150,6 +154,28 @@ const UTF8: u32 = 0x0800_0100;
 pub unsafe fn cfstr(s: &str) -> V {
     let c = CString::new(s.replace('\0', " ")).unwrap();
     CFStringCreateWithCString(std::ptr::null(), c.as_ptr(), UTF8)
+}
+
+/// A new CFData of `bytes` the caller owns (null if CF cannot make it).
+pub unsafe fn cfdata(bytes: &[u8]) -> V {
+    CFDataCreate(std::ptr::null(), bytes.as_ptr(), bytes.len() as isize)
+}
+
+/// The bytes of `p` if it is a CFData of at most `most` bytes (None for
+/// null, any other type, or a longer one); does not release it. For values
+/// from outside, which may be any CF type and any size.
+pub unsafe fn data_of(p: V, most: usize) -> Option<Vec<u8>> {
+    if p.is_null() || CFGetTypeID(p) != CFDataGetTypeID() {
+        return None;
+    }
+    let n = usize::try_from(CFDataGetLength(p))
+        .ok()
+        .filter(|&n| n <= most)?;
+    if n == 0 {
+        return Some(Vec::new());
+    }
+    let b = CFDataGetBytePtr(p);
+    (!b.is_null()).then(|| std::slice::from_raw_parts(b, n).to_vec())
 }
 
 /// The text of `p` if it is a CFString (None for null or anything else); does

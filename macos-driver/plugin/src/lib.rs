@@ -15,6 +15,7 @@ pub mod state;
 mod ticker;
 
 use abi::*;
+use anyway_card_layout::NONCE_BYTES;
 use props::{Val, DEVICE, PLUGIN, SEL_ACCESS, SEL_NAMES, STREAM_OUT};
 use std::ffi::c_void;
 
@@ -274,6 +275,17 @@ unsafe fn uid_qualifier(a: &Addr, qsize: u32, qual: *const c_void) -> Option<Str
         .flatten()
 }
 
+/// The nonce a pdAc request carries as its qualifier: a CFData of exactly
+/// NONCE_BYTES. None for anything else.
+unsafe fn nonce_qualifier(qsize: u32, qual: *const c_void) -> Option<[u8; NONCE_BYTES]> {
+    if qsize as usize != size_of::<*const c_void>() || qual.is_null() {
+        return None;
+    }
+    data_of(*(qual as *const *const c_void), NONCE_BYTES)?
+        .try_into()
+        .ok()
+}
+
 unsafe extern "C" fn has_property(_d: Drv, obj: u32, _pid: i32, a: *const Addr) -> Bool {
     if a.is_null() {
         return 0;
@@ -337,14 +349,22 @@ unsafe extern "C" fn get_data(
     if a.is_null() || out_size.is_null() {
         return UNKNOWN_PROPERTY;
     }
-    let q = uid_qualifier(&*a, qsize, qual);
-    let mut value = props::value(obj, &*a, q.as_deref(), &state::snapshot(&*a));
-    // Who asks is what the HAL says (inClientProcessID), never anything in
-    // the qualifier or the data.
-    if obj == DEVICE && (*a).sel == SEL_ACCESS && value.is_some() {
-        value = Some(Val::Text(state::access_for(pid)));
+    if obj == DEVICE && (*a).sel == SEL_ACCESS {
+        if (in_size as usize) < size_of::<*const c_void>() {
+            return BAD_SIZE;
+        }
+        if out.is_null() {
+            return UNKNOWN_PROPERTY;
+        }
+        // Who asks is what the HAL says (inClientProcessID), never anything
+        // in the qualifier or the data; the qualifier only pads the answer.
+        let padded = state::access_padded(pid, nonce_qualifier(qsize, qual).as_ref());
+        *(out as *mut *const c_void) = cfdata(&padded);
+        *out_size = size_of::<*const c_void>() as u32;
+        return NO_ERROR;
     }
-    match value {
+    let q = uid_qualifier(&*a, qsize, qual);
+    match props::value(obj, &*a, q.as_deref(), &state::snapshot(&*a)) {
         Some(Val::Bytes(b)) => {
             // A shorter buffer gets the first part of a list, as Core Audio
             // expects; any other value must fit whole.

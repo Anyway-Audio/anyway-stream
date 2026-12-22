@@ -34,6 +34,8 @@ pub enum Refusal {
     NotShared,
     /// The user at the screen changed and new memory is being made.
     Rotating,
+    /// The request carried no nonce to pad the answer with.
+    NoNonce,
 }
 
 impl Refusal {
@@ -45,6 +47,7 @@ impl Refusal {
             Refusal::OtherUser => "the client is not the user at the screen",
             Refusal::NotShared => "the card has no shared memory",
             Refusal::Rotating => "the user at the screen changed; new memory is being made",
+            Refusal::NoNonce => "the request carried no 32-byte nonce",
         }
     }
 }

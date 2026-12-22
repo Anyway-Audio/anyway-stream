@@ -105,6 +105,10 @@ pub enum AttachError {
     /// The plug-in withdrew the memory this `Card` names (it made new
     /// memory when another user came to the screen).
     Revoked,
+    /// Core Audio answered the request for the card's memory with a value
+    /// meant for another request, each time it was asked (a caching
+    /// problem in Core Audio). Nothing was opened.
+    AnswerNotForUs,
     /// The system refused (opening, sizing or mapping the memory).
     Os(std::io::Error),
 }
@@ -127,6 +131,10 @@ impl std::fmt::Display for AttachError {
             ),
             AttachError::Revoked => f.write_str(
                 "The Anyway Card withdrew this memory (the user at the Mac's screen changed).",
+            ),
+            AttachError::AnswerNotForUs => f.write_str(
+                "Core Audio answered the request for the Anyway Card's memory with a value meant \
+                 for another request (a Core Audio caching problem); nothing was opened.",
             ),
             AttachError::Os(e) => write!(f, "Cannot reach the Anyway Card's memory: {e}"),
         }
@@ -170,6 +178,10 @@ impl From<AccessError> for AttachError {
                 std::io::ErrorKind::InvalidData,
                 "the card gave a memory name that is not one",
             )),
+            AccessError::AnswerNotForUs => AttachError::AnswerNotForUs,
+            AccessError::NoRandom(errno) => {
+                AttachError::Os(std::io::Error::from_raw_os_error(errno))
+            }
             AccessError::Refused(st) => AttachError::Os(std::io::Error::other(format!(
                 "Core Audio refused the card's memory name: {}",
                 control::status_text(st)
@@ -709,6 +721,19 @@ mod tests {
         assert!(owner_allowed(501, &[202, 501]));
         assert!(!owner_allowed(502, &[202, 501]));
         assert!(!owner_allowed(202, &[]));
+    }
+
+    #[test]
+    fn an_answer_meant_for_another_request_says_so_plainly() {
+        let e = AttachError::from(AccessError::AnswerNotForUs);
+        assert!(matches!(e, AttachError::AnswerNotForUs));
+        let text = e.to_string();
+        assert!(text.contains("meant for another request"), "{text}");
+        assert!(text.contains("caching"), "{text}");
+        assert!(matches!(
+            AttachError::from(AccessError::NoRandom(libc::EIO)),
+            AttachError::Os(_)
+        ));
     }
 
     #[test]

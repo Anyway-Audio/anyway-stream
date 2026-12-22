@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Chase Fiore
 
 //! Calls the plug-in the way Core Audio does, in this process.
-use anyway_card_layout::{AccessName, OpenError, ACCESS_PREFIX, LAYOUT_VERSION};
+use anyway_card_layout::{AccessName, OpenError, ACCESS_PREFIX, LAYOUT_VERSION, NONCE_BYTES};
 use anyway_card_layout::{CardClock, CardTime, ClockTarget, Region, REGION_BYTES, ZERO_PERIOD};
 use anyway_card_plugin::abi::*;
 use anyway_card_plugin::io::Claim;
@@ -152,6 +152,18 @@ fn my_uid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
+/// A fresh nonce from the system's random source.
+fn nonce() -> [u8; NONCE_BYTES] {
+    let mut n = [0u8; NONCE_BYTES];
+    unsafe { libc::arc4random_buf(n.as_mut_ptr() as *mut libc::c_void, NONCE_BYTES) };
+    n
+}
+
+/// `padded` with `nonce` taken off again.
+fn unpad(padded: &[u8], nonce: &[u8; NONCE_BYTES]) -> Vec<u8> {
+    padded.iter().zip(nonce).map(|(a, b)| a ^ b).collect()
+}
+
 fn my_pid() -> i32 {
     std::process::id() as i32
 }
@@ -283,8 +295,10 @@ impl Card {
         card._name = Unlink(card.access_as(my_pid()));
         card
     }
-    /// What pdAc answers process `pid`: the memory's name, or "".
-    fn access_as(&self, pid: i32) -> String {
+    /// What pdAc answers process `pid` for a request whose qualifier is
+    /// `qsize` bytes at `qual`: the bytes of the CFData it sends (None if
+    /// it sends something else).
+    fn access_raw(&self, pid: i32, qsize: u32, qual: *const c_void) -> Option<Vec<u8>> {
         let a = addr("pdAc", "glob", 0);
         unsafe {
             let mut p: *const c_void = std::ptr::null();
@@ -294,18 +308,35 @@ impl Card {
                 2,
                 pid,
                 &a,
-                0,
-                std::ptr::null(),
+                qsize,
+                qual,
                 size_of::<*const c_void>() as u32,
                 &mut got,
                 &mut p as *mut _ as _,
             );
             assert_eq!(st, 0, "pdAc");
+            assert_eq!(got, 8);
             assert!(!p.is_null());
-            let s = from_cfstr(p);
+            let b = data_of(p, 4096);
             CFRelease(p);
-            s
+            b
         }
+    }
+    /// What pdAc sends process `pid` for a request padded with `nonce`.
+    fn access_padded(&self, pid: i32, nonce: &[u8; NONCE_BYTES]) -> Vec<u8> {
+        unsafe {
+            let q = cfdata(nonce);
+            assert!(!q.is_null());
+            let b = self.access_raw(pid, size_of::<*const c_void>() as u32, &q as *const _ as _);
+            CFRelease(q);
+            b.expect("pdAc sent no CFData")
+        }
+    }
+    /// What pdAc answers process `pid`, as an engine asks: the memory's
+    /// name, or "".
+    fn access_as(&self, pid: i32) -> String {
+        let n = nonce();
+        String::from_utf8(unpad(&self.access_padded(pid, &n), &n)).expect("a name")
     }
     /// The name the memory has now (asked as this process at the console).
     fn name(&self) -> String {
@@ -766,8 +797,8 @@ fn all_512_names_fit_and_read_back() {
     assert_eq!(card.host.stored("names").as_deref(), Some(text.as_str()));
 }
 
-const TEXT: [&str; 11] = [
-    "lnam", "lmak", "rsrc", "uid ", "muid", "lchn", "pdCh", "pdSt", "pdNm", "pdVr", "pdAc",
+const TEXT: [&str; 10] = [
+    "lnam", "lmak", "rsrc", "uid ", "muid", "lchn", "pdCh", "pdSt", "pdNm", "pdVr",
 ];
 
 #[test]
@@ -840,7 +871,10 @@ fn every_property_answers() {
                     if !card.has(obj, &a) {
                         continue;
                     }
-                    if TEXT.contains(&sel) {
+                    if sel == "pdAc" {
+                        // A CFData, padded for the request (see the access tests).
+                        assert_eq!(card.access_as(my_pid()), card.name());
+                    } else if TEXT.contains(&sel) {
                         card.get_text(obj, &a);
                     } else {
                         card.get(obj, &a)
@@ -2063,7 +2097,7 @@ fn the_access_property_is_listed_read_only_and_gives_a_fresh_secret_name() {
     let list = card.get_u32s(2, &addr("cust", "glob", 0));
     assert!(
         list.chunks(3)
-            .any(|p| p[0] == fcc(b"pdAc") && p[1] == fcc(b"cfst")),
+            .any(|p| p == [fcc(b"pdAc"), fcc(b"plst"), fcc(b"plst")]),
         "pdAc not listed: {list:?}"
     );
     let name = card.access_as(my_pid());
@@ -2096,20 +2130,30 @@ fn the_access_property_answers_only_the_console_user() {
         set_console_uid_for_tests(Some(console));
         assert_eq!(card.access_as(my_pid()), "", "{console:?}");
     }
-    // The size question answers the same for everyone: a CFString.
-    let mut size = 0u32;
-    let st = unsafe {
-        (card.iface().get_size)(
-            card.drv,
-            2,
-            4242,
-            &addr("pdAc", "glob", 0),
-            0,
-            std::ptr::null(),
-            &mut size,
-        )
-    };
-    assert_eq!((st, size), (0, 8));
+    // The size question answers the same for everyone, with or without a
+    // nonce, and needs no secret: a CF reference.
+    let n = unsafe { cfdata(&nonce()) };
+    for (pid, qsize, qual) in [
+        (4242, 0, std::ptr::null()),
+        (my_pid(), 0, std::ptr::null()),
+        (4242, 8, &n as *const _ as *const c_void),
+        (my_pid(), 8, &n as *const _ as *const c_void),
+    ] {
+        let mut size = 0u32;
+        let st = unsafe {
+            (card.iface().get_size)(
+                card.drv,
+                2,
+                pid,
+                &addr("pdAc", "glob", 0),
+                qsize,
+                qual,
+                &mut size,
+            )
+        };
+        assert_eq!((st, size), (0, 8));
+    }
+    unsafe { CFRelease(n) };
 }
 
 #[test]
@@ -2117,28 +2161,93 @@ fn the_identity_comes_from_the_pid_never_from_the_qualifier() {
     let _turn = serial();
     let card = Card::start();
     set_console_uid_for_tests(Some(Some(my_uid() + 1)));
-    // A qualifier naming the console's uid, or this process, opens nothing.
+    // A good nonce opens nothing for a process not of the console's user.
+    assert_eq!(card.access_padded(my_pid(), &nonce()), Vec::<u8>::new());
+    // Nor does a qualifier naming the console's uid, or this process.
     for q in [my_uid() + 1, my_uid(), my_pid() as u32] {
-        let a = addr("pdAc", "glob", 0);
-        let mut p: *const c_void = std::ptr::null();
-        let mut got = 0u32;
-        let st = unsafe {
-            (card.iface().get_data)(
-                card.drv,
-                2,
-                my_pid(),
-                &a,
-                4,
-                &q as *const u32 as _,
-                8,
-                &mut got,
-                &mut p as *mut _ as _,
-            )
-        };
-        assert_eq!(st, 0);
-        let s = unsafe { from_cfstr(p) };
-        unsafe { CFRelease(p) };
-        assert_eq!(s, "", "qualifier {q}");
+        let got = card.access_raw(my_pid(), 4, &q as *const u32 as _);
+        assert_eq!(got, Some(Vec::new()), "qualifier {q}");
+    }
+}
+
+#[test]
+fn a_request_without_a_32_byte_nonce_is_refused() {
+    let _turn = serial();
+    let card = Card::start();
+    let name = card.name();
+    let before = log_lines_for_tests().len();
+    let refused = |qsize: u32, qual: *const c_void, what: &str| {
+        assert_eq!(
+            card.access_raw(my_pid(), qsize, qual),
+            Some(Vec::new()),
+            "{what}"
+        );
+    };
+    // No qualifier.
+    refused(0, std::ptr::null(), "none");
+    refused(8, std::ptr::null(), "a null pointer");
+    unsafe {
+        // Not a CFData: a CFString of the right length, raw bytes.
+        let s = cfstr(&"x".repeat(NONCE_BYTES));
+        refused(8, &s as *const _ as _, "a CFString");
+        CFRelease(s);
+        let raw = nonce();
+        refused(NONCE_BYTES as u32, raw.as_ptr() as _, "raw bytes");
+        // A CFData of another length.
+        for len in [0, 1, 16, NONCE_BYTES - 1, NONCE_BYTES + 1, 64] {
+            let d = cfdata(&vec![7u8; len]);
+            refused(8, &d as *const _ as _, &format!("{len} bytes"));
+            CFRelease(d);
+        }
+        // The right CFData behind a size that is not a reference's.
+        let d = cfdata(&nonce());
+        refused(4, &d as *const _ as _, "size 4");
+        CFRelease(d);
+    }
+    // A good request still answers.
+    assert_eq!(card.access_as(my_pid()), name);
+    // Logged (at most once a second), never with the name.
+    let lines = log_lines_for_tests();
+    let new = &lines[before..];
+    let told = new.iter().filter(|l| l.contains("nonce")).count();
+    assert!(told <= 2, "{new:?}");
+    for l in new {
+        assert!(!l.contains(secret_of(&name)), "{l}");
+    }
+}
+
+#[test]
+fn a_padded_answer_unpads_only_with_its_own_nonce() {
+    let _turn = serial();
+    let card = Card::start();
+    let name = card.name();
+    let n = nonce();
+    let padded = card.access_padded(my_pid(), &n);
+    assert_eq!(padded.len(), name.len());
+    assert_eq!(unpad(&padded, &n), name.as_bytes());
+    // The bytes sent are not the name, nor its secret part.
+    let secret = secret_of(&name).as_bytes();
+    assert!(!padded.windows(4).any(|w| secret.windows(4).any(|s| s == w)));
+    // Any other nonce gives no name.
+    for _ in 0..100 {
+        let other = nonce();
+        let got = String::from_utf8(unpad(&padded, &other)).unwrap_or_default();
+        assert_ne!(got, name);
+        assert!(AccessName::parse(&got).is_none());
+    }
+}
+
+#[test]
+fn two_requests_send_different_bytes() {
+    let _turn = serial();
+    let card = Card::start();
+    let name = card.name();
+    let mut sent = std::collections::HashSet::new();
+    for _ in 0..50 {
+        let n = nonce();
+        let padded = card.access_padded(my_pid(), &n);
+        assert_eq!(unpad(&padded, &n), name.as_bytes());
+        assert!(sent.insert(padded), "the same bytes went out twice");
     }
 }
 

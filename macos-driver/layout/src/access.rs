@@ -31,7 +31,13 @@ pub const SHM_NAME_MAX: usize = 31;
 /// plug-in of this layout never shares memory under it.
 pub const LEGACY_SHM_NAME: &str = "/anyway-card";
 
+/// Bytes of the one-time pad an engine sends with each `pdAc` request
+/// (the property's qualifier): the plug-in answers with the name padded by
+/// it, so the answer is worth nothing to anyone without this request's pad.
+pub const NONCE_BYTES: usize = 32;
+
 const _: () = assert!(ACCESS_NAME_LEN <= SHM_NAME_MAX);
+const _: () = assert!(SHM_NAME_MAX <= NONCE_BYTES);
 const _: () = assert!(ACCESS_RANDOM_BYTES.is_multiple_of(3));
 
 /// The URL-safe base64 alphabet: nothing a shared memory name refuses.
@@ -74,6 +80,24 @@ impl AccessName {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+}
+
+/// `name` padded with `nonce`: each byte XOR the nonce's byte at the same
+/// place. None for a name longer than the nonce. With a nonce used once,
+/// this is a one-time pad: the result alone says nothing of the name.
+pub fn wrap_name(name: &[u8], nonce: &[u8; NONCE_BYTES]) -> Option<Vec<u8>> {
+    (name.len() <= NONCE_BYTES).then(|| name.iter().zip(nonce).map(|(a, b)| a ^ b).collect())
+}
+
+/// The card name that `wrapped` holds under `nonce`: None unless it is
+/// exactly a name's length and unpads to a name `AccessName::parse` takes
+/// (an answer padded with another request's nonce gives garbage).
+pub fn unwrap_name(wrapped: &[u8], nonce: &[u8; NONCE_BYTES]) -> Option<AccessName> {
+    if wrapped.len() != ACCESS_NAME_LEN {
+        return None;
+    }
+    let plain: Vec<u8> = wrapped.iter().zip(nonce).map(|(a, b)| a ^ b).collect();
+    AccessName::parse(std::str::from_utf8(&plain).ok()?)
 }
 
 /// What `Debug` and `Display` show in place of a name.
@@ -214,6 +238,72 @@ mod tests {
         let msg = caught.unwrap_err();
         let text = msg.downcast_ref::<String>().unwrap();
         assert!(!text.contains(&tail), "{text}");
+    }
+
+    #[test]
+    fn a_wrapped_name_unwraps_only_with_its_own_nonce() {
+        let n = AccessName::from_random(random(5));
+        let mut pad = [0u8; NONCE_BYTES];
+        for (i, x) in pad.iter_mut().enumerate() {
+            *x = (i as u8).wrapping_mul(97).wrapping_add(13);
+        }
+        let w = wrap_name(n.as_str().as_bytes(), &pad).unwrap();
+        assert_eq!(w.len(), ACCESS_NAME_LEN);
+        assert_ne!(w.as_slice(), n.as_str().as_bytes());
+        assert_eq!(unwrap_name(&w, &pad), Some(n.clone()));
+        // Any other pad, even one bit away, gives another name or none:
+        // none when the prefix or the alphabet breaks.
+        for (byte, bit) in [(0, 0), (12, 3), (20, 7), (ACCESS_NAME_LEN - 1, 1)] {
+            let mut other = pad;
+            other[byte] ^= 1 << bit;
+            assert_ne!(
+                unwrap_name(&w, &other),
+                Some(n.clone()),
+                "byte {byte} bit {bit}"
+            );
+        }
+        for byte in 0..ACCESS_PREFIX.len() {
+            let mut other = pad;
+            other[byte] ^= 0x80;
+            assert_eq!(unwrap_name(&w, &other), None, "byte {byte}");
+        }
+        assert_eq!(unwrap_name(&w, &[0; NONCE_BYTES]), None);
+        // Bytes past the name's length do not matter to the pad.
+        let mut tail = pad;
+        tail[NONCE_BYTES - 1] ^= 0xff;
+        assert_eq!(unwrap_name(&w, &tail), Some(n));
+    }
+
+    #[test]
+    fn the_unwrap_refuses_garbage_and_wrong_lengths() {
+        let n = AccessName::from_random(random(6));
+        let pad = [0x5a; NONCE_BYTES];
+        let w = wrap_name(n.as_str().as_bytes(), &pad).unwrap();
+        let mut longer = w.clone();
+        longer.push(0x5a ^ b'A');
+        for bad in [
+            Vec::new(),
+            vec![0; ACCESS_NAME_LEN],
+            vec![0xff; ACCESS_NAME_LEN],
+            vec![0x5a; NONCE_BYTES],
+            w[..ACCESS_NAME_LEN - 1].to_vec(),
+            longer,
+            // The name itself, unpadded.
+            n.as_str().as_bytes().to_vec(),
+        ] {
+            assert_eq!(unwrap_name(&bad, &pad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn names_up_to_the_nonce_length_wrap() {
+        let pad = [3u8; NONCE_BYTES];
+        assert_eq!(wrap_name(&[], &pad), Some(Vec::new()));
+        assert_eq!(
+            wrap_name(&[1; NONCE_BYTES], &pad),
+            Some(vec![2; NONCE_BYTES])
+        );
+        assert_eq!(wrap_name(&[1; NONCE_BYTES + 1], &pad), None);
     }
 
     #[test]

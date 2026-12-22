@@ -120,14 +120,20 @@ to nobody else. The design and its reasons are in
   (`/anyway-card.` and 96 random bits), creates it exclusively and checks
   it. Nothing is shared under the old fixed name `/anyway-card`; memory an
   earlier plug-in left there is withdrawn and removed.
-- The name is given only through the device's read-only text property
+- The name is given only through the device's read-only property
   `pdAc` (global scope, element 0), and only to a process whose user is
-  the console user. Anyone else, the login window and root get an empty
-  answer, and the plug-in logs one line (`Anyway Card: refused the card's
+  the console user. Each request carries 32 fresh random bytes as its
+  qualifier (a CFData), and the answer is the name padded with them (XOR),
+  so an answer is worth nothing to anyone but the request that asked.
+  Anyone else, the login window, root and a request with no such nonce
+  get an empty answer, and the plug-in logs one line (`Anyway Card: refused the card's
   memory to process N: ...`). The name is in no log line, status text or
   error.
 - How the engine attaches: `Card::watch` and `Card::own` read `pdAc`
-  through Core Audio, open that name, and map it only if it belongs to
+  through Core Audio with a new nonce, unpad the answer and check it is a
+  well-formed name (else ask again with a new nonce, up to three times,
+  then `AttachError::AnswerNotForUs`: Core Audio answered with a value
+  meant for another request), open that name, and map it only if it belongs to
   `_coreaudiod` and holds a layout 3 region. An empty answer is
   `AttachError::NotConsoleUser` ("Another user is at the Mac's screen;
   the card goes to that user's Anyway."). `Card::reattach` asks again.

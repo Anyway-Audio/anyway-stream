@@ -40,6 +40,8 @@ pub const UNKNOWN_LABEL: u32 = 0xFFFF_FFFF;
 
 const RATE: f64 = SAMPLE_RATE as f64;
 const CFSTRING: u32 = fcc(b"cfst");
+/// kAudioServerPlugInCustomPropertyDataTypeCFPropertyList.
+const PLIST: u32 = fcc(b"plst");
 
 /// A property's value: raw bytes, or text the caller receives as a CFString.
 pub enum Val {
@@ -210,15 +212,19 @@ pub fn value(obj: u32, addr: &Addr, qualifier: Option<&str>, s: &Snapshot) -> Op
                 SEL_VERSION,
                 CFSTRING,
                 0,
+                // Data and qualifier both property lists: a CFData nonce
+                // in, the name padded with it out.
                 SEL_ACCESS,
-                CFSTRING,
-                0,
+                PLIST,
+                PLIST,
             ]),
             b"pdCh" => Some(Val::Text(format!("{},{}", s.inputs, s.outputs))),
             b"pdSt" => text(&s.status),
             b"pdNm" => text(&s.names.text()),
             b"pdVr" => text(&version_text()),
-            // The answer depends on who asks: the driver entry fills it in.
+            // The answer is a CFData that depends on who asks and on the
+            // request's nonce: the driver entry makes it. Its size, a CF
+            // reference's, is the same for everyone and needs no secret.
             b"pdAc" => text(""),
             b"lchn" => {
                 let count = match &scope {

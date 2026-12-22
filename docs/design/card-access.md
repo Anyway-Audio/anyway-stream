@@ -91,9 +91,11 @@ and the region's size; anything else is unlinked and another name tried.
 
 ### The gate: `pdAc`
 
-The device has a read-only text property `pdAc` (global scope, element
-0), listed in the custom property list as a CFString. Its answer depends
-on who asks:
+The device has a read-only property `pdAc` (global scope, element 0),
+listed in the custom property list (`cust`) with both its data and its
+qualifier declared as property lists (`plst`). Each request carries a
+nonce as its qualifier and gets back the name padded with that nonce (see
+"One answer per request" below). Its answer depends on who asks:
 
 - The caller is the `inClientProcessID` the HAL passes to GetPropertyData.
   Nothing a client sends counts: not the qualifier, not the data.
@@ -107,7 +109,7 @@ on who asks:
 - It answers with the name only when the caller's uid is the console
   user's and that is not 0 (the login window has the screen, or nobody
   does). pid 0 (the HAL asking for itself) is refused. Root is refused.
-- Refused, the answer is an empty string, and a line goes to the system
+- Refused, the answer is an empty CFData, and a line goes to the system
   log (`Anyway Card: refused the card's memory to process N: why`): at
   most one a second in all, the next one saying how many were left out, so
   no account can flood the log.
@@ -115,6 +117,53 @@ on who asks:
 The decision is a pure function (`may_access` in
 `macos-driver/layout/src/access.rs`, `decide` in
 `macos-driver/plugin/src/access.rs`) with unit tests.
+
+### One answer per request: the nonce
+
+The engine sends, with every `pdAc` request, 32 fresh bytes from the
+system's random source (`getentropy`) as the qualifier, a CFData. The
+plug-in answers with a CFData of the name's bytes XOR the nonce's first
+bytes (the name is 29 bytes, under 31, so the nonce always covers it).
+The nonce is made for one request and dropped after it, so this is a
+one-time pad: the bytes that go back say nothing of the name to anyone
+who does not hold that request's nonce.
+
+- A request with no qualifier, a qualifier that is not a CFData, or a
+  CFData that is not exactly 32 bytes is refused (an empty answer, one
+  rate-limited log line).
+- The engine unpads the answer with its own nonce and checks the result
+  is a well-formed name (the prefix, the alphabet and the length) before
+  it opens anything. A result that is not one means the answer was padded
+  for another request's nonce: it asks again with a new nonce, up to three
+  times in all, then fails with `AttachError::AnswerNotForUs` ("Core
+  Audio answered ... with a value meant for another request (a Core Audio
+  caching problem)") and says so once on stderr. So a cache in Core Audio
+  shows up instead of passing unnoticed.
+- The size question (GetPropertyDataSize) answers 8 (a CF reference) for
+  everyone, with or without a qualifier, and needs no secret.
+
+What the SDK header (`CoreAudio/AudioServerPlugIn.h`, macOS 27.3 SDK)
+says, and what it does not:
+
+- `AudioServerPlugInCustomPropertyInfo` has `mPropertyDataType` and
+  `mQualifierDataType`, each one of `kAudioServerPlugInCustomPropertyDataTypeNone`,
+  `...CFString` ('cfst') or `...CFPropertyList` ('plst'): "the data types
+  the Host knows how to marshal between the server and the client. These
+  are the only types supported for custom properties." A CFData is a
+  property list, so the HAL marshals the nonce across; the plug-in sees a
+  CFData of the same bytes, not the client's own object.
+- GetPropertyDataSize and GetPropertyData both receive
+  `inQualifierDataSize` and `inQualifierData`. HasProperty and
+  IsPropertySettable take no qualifier; they only say the property exists
+  and is read-only, which is no secret.
+- The header says nothing about the HAL caching custom property values,
+  for any key. The design does not rely on it either way: an answer
+  cached under any key, with or without the qualifier, and served to
+  another client gives that client padded bytes, worthless without the
+  nonce of the request it was made for. The engine that served the cache
+  would see garbage and report `AnswerNotForUs`.
+- That the qualifier really reaches GetPropertyData unchanged inside Core
+  Audio is not shown by the header; it is a hand check (below).
 
 ### Process ids and their reuse
 
@@ -132,11 +181,11 @@ Where this is weak:
   pid other than the asking client's, the gate would check the wrong
   process.
 - If the HAL cached a custom property's value and served one client what
-  it fetched for another, the name could reach a second client. The header
-  says the pid "will often be zero indicating that the Host is making the
-  request"; such requests get an empty answer, so a value the HAL fetched
-  for itself is empty. Whether the HAL caches what a client fetched is not
-  known; checking it is a hand check (below).
+  it fetched for another, that client would get only the padded bytes
+  (see the nonce above), not the name. The header says the pid "will
+  often be zero indicating that the Host is making the request"; such
+  requests get an empty answer. Whether the HAL caches at all is not
+  known; the hand check (below) stays either way.
 - The gate also trusts coreaudiod to forget a client's pid when that
   process exits. If a client's channel to Core Audio outlived its process,
   a request on it could be answered for whichever process reuses the pid.
@@ -202,7 +251,7 @@ card changed. Nothing new is made under that name.
 ### The engine's checks
 
 `anyway_card::Card::watch` and `Card::own` read `pdAc` through Core
-Audio, then open the name and map it only if it belongs to `_coreaudiod`
+Audio with a new nonce, unpad and check the name, then open it and map it only if it belongs to `_coreaudiod`
 (its uid looked up with `getpwnam_r`, not assumed), is the region's size
 and has this layout's mark and version. An empty answer is
 `AttachError::NotConsoleUser`; memory withdrawn while attaching is asked
@@ -239,8 +288,10 @@ The layout is now 3 (`LAYOUT_VERSION`), and `pdVr` says `layout 3-3`.
 These cannot be shown without installing the plug-in:
 
 - That the HAL passes the asking client's real pid to GetPropertyData for a
-  custom property, and does not answer one client with a value it fetched
-  for another.
+  custom property, and passes the qualifier (the nonce) through. If it
+  dropped the qualifier, every request would be refused and the card would
+  not attach at all (it fails closed, and shows at once). If it served a
+  cached answer, the engine reports `AnswerNotForUs`.
 - That the driver helper's sandbox is the one in
   `/System/Library/Sandbox/Profiles/com.apple.audio.coreaudiod.sb`. Under
   that profile (run with `sandbox-exec`, with exec of a probe added),

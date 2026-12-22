@@ -11,7 +11,9 @@ use crate::access::{self, Refusal};
 use crate::props::{Names, Snapshot, DEVICE, SEL_NAMES};
 use crate::{io, shm, ticker};
 use anyway_card_layout::names::{parse_edit, NamesEdit};
-use anyway_card_layout::{valid_channels, Region, ACCESS_PREFIX, REGION_BYTES};
+use anyway_card_layout::{
+    valid_channels, wrap_name, Region, ACCESS_PREFIX, NONCE_BYTES, REGION_BYTES,
+};
 use std::alloc::{alloc_zeroed, dealloc, handle_alloc_error, Layout};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering::*};
 use std::sync::{Mutex, MutexGuard};
@@ -286,12 +288,34 @@ pub fn access_for(pid: i32) -> String {
             name
         }
         Err(why) => {
-            let text = format!("refused the card's memory to process {pid}: {}", why.text());
-            if let Some(line) = acc.log.line(Instant::now(), &text) {
-                access::log(&line);
-            }
+            log_refusal(&mut acc, pid, why);
             String::new()
         }
+    }
+}
+
+/// pdAc for process `pid`, padded with the request's `nonce`: the
+/// memory's name XOR the nonce if `access_for` gives the name, else
+/// empty. A request with no nonce (none, not a CFData, or not exactly
+/// NONCE_BYTES) is refused and logged like any refusal.
+pub fn access_padded(pid: i32, nonce: Option<&[u8; NONCE_BYTES]>) -> Vec<u8> {
+    let Some(nonce) = nonce else {
+        let mut acc = access_lock();
+        log_refusal(&mut acc, pid, Refusal::NoNonce);
+        return Vec::new();
+    };
+    let name = access_for(pid);
+    if name.is_empty() {
+        return Vec::new();
+    }
+    wrap_name(name.as_bytes(), nonce).unwrap_or_default()
+}
+
+/// One refusal line, at most one a second in all. Never the name.
+fn log_refusal(acc: &mut Access, pid: i32, why: Refusal) {
+    let text = format!("refused the card's memory to process {pid}: {}", why.text());
+    if let Some(line) = acc.log.line(Instant::now(), &text) {
+        access::log(&line);
     }
 }
 

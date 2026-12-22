@@ -22,18 +22,21 @@ under them and stay as written.
   `/anyway-card`. It makes it under a new secret name (96 random bits,
   created exclusively and checked) each time it starts, and gives that
   name, through the new device property `pdAc`, only to programs of the
-  user at the Mac's screen. When another user comes to the screen it makes
+  user at the Mac's screen, padded with a nonce each request sends, so an
+  answer is of use only to the request it was made for. When another user comes to the screen it makes
   new memory and withdraws the old in the audio path: within one ticker
   wake (about 85 ms) of configd's notification of the change, at most
   about 2 s after it if that notification never arrives.
 - `Card::watch` and `Card::own` attach through `pdAc` and map only
   `_coreaudiod`'s memory. New `AttachError::NotConsoleUser` (another user
-  is at the screen) and `AttachError::Revoked` (the memory was withdrawn).
+  is at the screen), `AttachError::Revoked` (the memory was withdrawn) and
+  `AttachError::AnswerNotForUs` (Core Audio answered with a value meant for
+  another request).
   `watch_named` and `own_named` map only memory of `_coreaudiod` or of the
   caller's own user.
 - `LAYOUT_VERSION` is 3. `SHM_NAME` is gone (`LEGACY_SHM_NAME` names the
   old one); new `AccessName` (its `Debug` and `Display` withhold the
-  name), `may_access`, `Region::revoke` and `OpenError::Revoked`. An
+  name), `wrap_name`, `unwrap_name`, `NONCE_BYTES`, `may_access`, `Region::revoke` and `OpenError::Revoked`. An
   engine and a plug-in of different layouts refuse each other. See
   `docs/design/card-access.md`.
 

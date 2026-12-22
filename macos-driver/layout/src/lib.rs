@@ -12,8 +12,8 @@ mod region;
 mod ring;
 
 pub use access::{
-    may_access, AccessName, ACCESS_NAME_LEN, ACCESS_PREFIX, ACCESS_RANDOM_BITS,
-    ACCESS_RANDOM_BYTES, LEGACY_SHM_NAME, SHM_NAME_MAX,
+    may_access, unwrap_name, wrap_name, AccessName, ACCESS_NAME_LEN, ACCESS_PREFIX,
+    ACCESS_RANDOM_BITS, ACCESS_RANDOM_BYTES, LEGACY_SHM_NAME, NONCE_BYTES, SHM_NAME_MAX,
 };
 pub use clock::{
     CardClock, CardTime, ClockTarget, HEARTBEAT_AHEAD_SECS, MAX_CORRECTION_PPM, MAX_PPM, SLEW_PPM,
