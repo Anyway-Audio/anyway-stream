@@ -112,9 +112,9 @@ is open, and it does not claim the media profile of Annex A.
   them says. It was the constant 37, always valid. `net::tai_offset`.
 - A twin (an Announce under this clock's identity it did not send) now
   makes a clock whose identity this program made take a new, random one
-  on the same CID (`PtpEvent::IdentityRenewed`), once in a run. Nobody
-  else can have that one, so an Announce that carries it is forged: it is
-  dropped and counted (`ClockStatus::forged_announces`), and the clock
+  on the same CID (`PtpEvent::IdentityRenewed`), once in a run. No
+  other clock should have that one, so an Announce that carries it is
+  taken as forged: it is dropped and counted (`ClockStatus::forged_announces`), and the clock
   serves on. A clock with
   a given `--clock-id`, or with an allow-list, keeps the old rule.
 - CLOCK_DESCRIPTION gives IEEE 1588-2019's identifiers for its default
