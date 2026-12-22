@@ -76,7 +76,7 @@ jobs:
       options: --cap-add=SYS_NICE --cap-add=NET_ADMIN --ulimit rtprio=99 --sysctl net.ipv4.conf.default.accept_local=1
     steps:
       - name: Packages
-        run: dnf install -y --setopt=install_weak_deps=False git curl gcc pkgconf-pkg-config alsa-lib-devel pipewire-devel clang-devel linuxptp iproute
+        run: dnf install -y --setopt=install_weak_deps=False git curl gcc pkgconf-pkg-config alsa-lib-devel pipewire-devel clang-devel linuxptp iproute tcpdump
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
@@ -91,7 +91,7 @@ jobs:
       # By package: `--all` would also take in macos-driver/, which is
       # another workspace (see the macOS job).
       - name: Format
-        run: cargo fmt --check -p anyway-dns -p anyway-stream-proto -p anyway-ptp-servo -p anyway-stream -p anyway-stream-audio -p anyway-cli -p anyway-card-bridge -p anyway-bench -p anyway-wincapture
+        run: cargo fmt --check -p anyway-dns -p anyway-stream-proto -p anyway-analyzer -p anyway-ptp-servo -p anyway-stream -p anyway-stream-audio -p anyway-cli -p anyway-card-bridge -p anyway-bench -p anyway-wincapture
       - name: Lints
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Lints, with the PipeWire card
@@ -246,6 +246,17 @@ jobs:
           cargo test -p anyway-stream --lib a_veth_pair_stamps_in_software_both_ways -- --ignored --nocapture
           cargo test -p anyway-stream --test hardware_timestamps -- --ignored --nocapture
           ip link del anyway-va
+      # The analyzer on a capture tcpdump makes of datagrams sent over the
+      # container's loopback (an RTP stream and PTP messages in domain
+      # 110, to 127.0.0.1): what a real capture file holds that one built
+      # in a test does not (tcpdump's own header, link type and times).
+      # Without the feature too: packets handed over one by one. Seconds.
+      - name: The analyzer on a loopback capture
+        env:
+          ANYWAY_ANALYZER_CAPTURE_TESTS: "1"
+        run: |
+          cargo test -p anyway-analyzer --test loopback_capture -- --ignored --nocapture
+          cargo test -p anyway-analyzer --no-default-features --lib
       # A Cortex-M4F target has no `std`, so a `std` use in either crate
       # (or in a dependency it gains) fails the build. Both need `alloc`.
       # anyway-ptp-servo's servos need neither `std` nor `alloc`.
@@ -257,6 +268,8 @@ jobs:
       - name: Docs
         run: |
           cargo doc -p anyway-stream-proto --no-deps
+          cargo doc -p anyway-analyzer --no-deps
+          cargo doc -p anyway-analyzer --no-deps --no-default-features
           cargo doc -p anyway-ptp-servo --no-deps
           cargo doc -p anyway-dns --no-deps
           cargo doc -p anyway-dns --no-deps --features std
@@ -392,7 +405,7 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Lints
-        run: cargo clippy -p anyway-stream-proto -p anyway-ptp-servo -p anyway-dns -p anyway-stream -p anyway-stream-audio -p anyway-card-bridge -p anyway-cli -p anyway-bench --all-targets -- -D warnings
+        run: cargo clippy -p anyway-stream-proto -p anyway-analyzer -p anyway-ptp-servo -p anyway-dns -p anyway-stream -p anyway-stream-audio -p anyway-card-bridge -p anyway-cli -p anyway-bench --all-targets -- -D warnings
       # On its own, so that `std` is not switched on by anyway-stream's use of it.
       - name: Lints, anyway-dns without the standard library
         run: cargo clippy -p anyway-dns --all-targets -- -D warnings
@@ -404,7 +417,7 @@ jobs:
           cargo clippy -p anyway-bench --all-targets --features test-hooks -- -D warnings
           cargo clippy -p anyway-card-bridge --all-targets --features test-hooks -- -D warnings
       - name: Build
-        run: cargo build -p anyway-stream-proto -p anyway-ptp-servo -p anyway-dns -p anyway-stream -p anyway-stream-audio -p anyway-card-bridge -p anyway-cli -p anyway-bench
+        run: cargo build -p anyway-stream-proto -p anyway-analyzer -p anyway-ptp-servo -p anyway-dns -p anyway-stream -p anyway-stream-audio -p anyway-card-bridge -p anyway-cli -p anyway-bench
       - name: anyway-dns builds without the standard library
         run: cargo build -p anyway-dns
       # Each test step runs even after another failed (the job still
@@ -537,7 +550,7 @@ jobs:
         env:
           SECONDS_EACH: ${{ github.event_name == 'pull_request' && '10' || '60' }}
         run: |
-          for target in rtp sdp sap ptp ptp_management ptp_peer_delay rtsp describe_request dns_wire dns_message pcm_decode am824_reader receiver; do
+          for target in rtp sdp sap ptp ptp_management ptp_peer_delay rtsp describe_request dns_wire dns_message pcm_decode am824_reader receiver analyzer; do
             mkdir -p "$RUNNER_TEMP/corpus/$target"
             cargo +nightly-2026-12-01 fuzz run "$target" "$RUNNER_TEMP/corpus/$target" "corpus/$target" -- -max_total_time="$SECONDS_EACH"
           done

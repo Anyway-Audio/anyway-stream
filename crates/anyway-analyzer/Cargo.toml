@@ -1,0 +1,40 @@
+[package]
+name = "anyway-analyzer"
+description = "Measures AES67 / ST 2110-30 audio streams and PTP from packets or a capture file, and gives each verdict its clause. No I/O."
+edition.workspace = true
+license.workspace = true
+# Its own version line: new in this release, its report's types not yet
+# stable (docs/design/analyzer.md).
+version = "0.1.0-alpha.1"
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+# Published, before anyway-cli: `anyway analyze` is this crate's report.
+readme = "README.md"
+
+[features]
+default = ["pcap"]
+# Reading pcap and pcapng capture files (`analyze_capture`). Without it the
+# crate takes packets one at a time (`Analyzer::frame`, `Analyzer::datagram`)
+# and has two dependencies, anyway-stream-proto and serde.
+pcap = ["dep:pcap-file"]
+
+[dependencies]
+anyway-stream-proto = { path = "../anyway-stream-proto", version = "=0.1.0-beta.7" }
+serde = { version = "1", features = ["derive"] }
+# Pure Rust reader of pcap and pcapng (MIT).
+pcap-file = { version = "3", optional = true }
+
+[dev-dependencies]
+serde_json = "1"
+
+# The tests that read capture files.
+[[test]]
+name = "synthetic"
+required-features = ["pcap"]
+
+[[test]]
+name = "loopback_capture"
+required-features = ["pcap"]

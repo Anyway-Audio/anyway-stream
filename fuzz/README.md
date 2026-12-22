@@ -43,6 +43,7 @@ the two values must be equal.
 | `dns_message` | `anyway_dns::Message::parse` | `Message::write` |
 | `am824_reader` | `anyway_stream::am824::Am824Reader::read`, with resets, at any timestamps | none; counters never go down, samples are finite PCM, nothing allocates |
 | `receiver` | `anyway_stream::receiver::Receiver::push` of AM824 and F32 packets, any sequence numbers, timestamps and SSRCs, with a `StatusReader` read between them | none; the ring holds finite samples (F32 never subnormal, AM824 in -1.0..1.0), the packet count never goes down |
+| `analyzer` | `anyway_analyzer::analyze_capture` on a capture file's bytes (pcap, pcapng), and `Analyzer::frame` of frames of any link type at any times, with and without a session description; then `report` and its text | none; every frame given is counted once (the capture's counts add up) |
 
 ## Seeds
 

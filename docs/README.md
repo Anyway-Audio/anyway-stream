@@ -16,6 +16,7 @@ are in the [wiki](https://github.com/Anyway-Audio/anyway-stream/wiki).
 - [install.md](install.md): every way to install the `anyway` command, and what each leaves out.
 - [COMMAND.md](COMMAND.md): every subcommand, flag, default and exit code, what goes on the network, and trying it against hardware.
 - [TROUBLESHOOTING.md](TROUBLESHOOTING.md): when something does not work.
+- [analyzer.md](analyzer.md): `anyway analyze`: measuring the streams and the PTP in a capture file, each check with its clause.
 
 ## What it supports
 
@@ -33,7 +34,7 @@ are in the [wiki](https://github.com/Anyway-Audio/anyway-stream/wiki).
 - [network-guide.md](network-guide.md): for operators: PTP-aware switches, leader-only ports, IGMP, QoS, spare ports, Wi-Fi, control network, site edges, GNSS antennas, 802.1X.
 - [robustness.md](robustness.md): the readers of network input, their limits, and what a hostile host can still do.
 - [crates.md](crates.md): the crates and tools in this repository.
-- [design/](design/mac-endpoint-service-design.md): design documents for work in progress.
+- [design/](design/mac-endpoint-service-design.md): design documents for work in progress; [design/analyzer.md](design/analyzer.md) is the stream analyzer's.
 
 ## Tested on hardware
 
