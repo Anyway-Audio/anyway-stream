@@ -23,7 +23,7 @@ The name: Dante wrote the *Inferno* first. This is the other end of the poem.
 ## Status
 
 On crates.io as a beta while it is tested against hardware: `anyway-stream`
-0.1.0-beta.8, with `anyway-stream-audio` 0.1.0-beta.8. `anyway-stream` and
+0.1.0-beta.9, with `anyway-stream-audio` 0.1.0-beta.9. `anyway-stream` and
 `anyway-stream-audio` may still change before the 1.0 release candidate
 ([docs/stability.md](docs/stability.md)). The wire formats
 (`anyway-stream-proto`), multicast DNS (`anyway-dns`) and the clock servos
@@ -33,12 +33,12 @@ share; the first two are frozen.
 The sound cards stay alpha. The path is beta, then release candidates, then
 1.0, which needs ST 2110-30, ST 2022-7 and Windows support.
 
-**Upgrading to 0.1.0-beta.8 with a grandmaster allow-list:** every
+**Upgrading to 0.1.0-beta.9 with a grandmaster allow-list:** every
 Anyway clock has a new PTP clock identity, so a list made before names
-the old ones. Read the first note of 0.1.0-beta.8 in
+the old ones. Read the first note of 0.1.0-beta.9 in
 [CHANGELOG.md](CHANGELOG.md) before you upgrade.
 
-New in 0.1.0-beta.8 ([CHANGELOG.md](CHANGELOG.md)): `--conformance`,
+New in 0.1.0-beta.9 ([CHANGELOG.md](CHANGELOG.md)): `--conformance`,
 which turns our departures from the standards off one by one or all at
 once (`strict`), and says which it cannot turn off yet; a statement for
 AES67-2023, requirement by requirement, which is our own assessment and
@@ -71,12 +71,12 @@ installs `anyway` into `~/.local/bin`, never running `sudo`:
 
     curl -fsSL https://raw.githubusercontent.com/Anyway-Audio/anyway-stream/main/scripts/install.sh -o install.sh
     less install.sh                   # read it first
-    sh install.sh                     # or: sh install.sh --version 0.1.0-beta.8 --prefix ~/apps/anyway
+    sh install.sh                     # or: sh install.sh --version 0.1.0-beta.9 --prefix ~/apps/anyway
 
 Or from crates.io, with Rust 1.95 or later and, on Linux, the ALSA
 development files (`alsa-lib-devel`, `libasound2-dev`):
 
-    cargo install anyway-cli@0.1.0-beta.8
+    cargo install anyway-cli@0.1.0-beta.9
 
 The binaries leave out the PipeWire sound card, and the Mac card needs its
 plug-in built from a clone. Every way to install, and what each leaves out:

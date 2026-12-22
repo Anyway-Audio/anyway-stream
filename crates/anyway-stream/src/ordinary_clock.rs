@@ -905,7 +905,7 @@ impl AllowedGrandmasters {
 
     /// Those listed in the form IEEE 1588-2008 gave an identity: a
     /// hardware address with FF-FE in the middle. An Anyway clock no
-    /// longer has one (since 0.1.0-beta.8), so if it is meant, the list
+    /// longer has one (since 0.1.0-beta.9), so if it is meant, the list
     /// refuses it; another maker's clock may well have one still.
     pub fn old_form(&self) -> impl Iterator<Item = ClockIdentity> + '_ {
         self.as_slice()

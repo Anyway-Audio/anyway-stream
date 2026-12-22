@@ -3,7 +3,8 @@
 Every file of a release made after 0.1.0-beta.7 has a **build attestation**: a signed statement
 that this repository's release workflow built that very file. This page says how to check it,
 what `scripts/install.sh` checks by itself, and, plainly, what is still taken on trust.
-Releases up to 0.1.0-beta.7 were made before this and have none. (The crates on crates.io are
+Releases up to 0.1.0-beta.7 were made before this and have none; 0.1.0-beta.8 was tagged and
+never released, so it has no files at all. (The crates on crates.io are
 another matter: `cargo` checks them against the registry's checksums, and they are published
 through crates.io trusted publishing; see [RELEASING.md](RELEASING.md).)
 
