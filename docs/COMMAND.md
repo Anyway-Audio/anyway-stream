@@ -379,8 +379,9 @@ or a sound card input, or what programs play to a PipeWire card.
 | Flag | Default | Meaning |
 |---|---|---|
 | `--name <NAME>` | `Anyway tone` | Announced stream name. |
-| `--dest <ADDR>` | `239.69.x.y`, from this machine's address | Multicast group, or a unicast address (ST 2110-10 clause 6.5). A stream to a unicast address is not announced over SAP: use `--sdp-out` to give the receiver its description. |
+| `--dest <ADDR>` | `239.69.x.y`, from this machine's address | Multicast group, or a unicast address (ST 2110-10 clause 6.5). A stream to a unicast address is not announced over SAP: use `--sdp-out` to give the receiver its description. A public address is warned about: the stream is neither encrypted nor repaired on the way ([linking-sites.md](linking-sites.md)). |
 | `--port <N>` | 5004 | UDP port. |
+| `--ttl <HOPS>` | 32 to a multicast group; the system's own (usually 64) to a unicast address | How many routers the packets may pass, 1 to 255 (1: none). A multicast stream's is stated in its description. |
 | `--channels <N>` | 2 | Number of channels: 1 to 8 for the default 48 kHz L24 1 ms packets. More are allowed only in packets shorter than 1 ms (`--packet-time` 125, 250 or 333), up to the payload limit (`crates/anyway-stream/src/send_session.rs:84-93`). |
 | `--rate <HZ>` | 48000 | One of 44100, 48000, 88200, 96000, 176400, 192000, for a tone, `--input` and `--card` alike. Rates other than 48000 are tested on loopback only, not against hardware. |
 | `--encoding <L16\|L24\|L20\|AM824\|F32>` | L24 | Sample encoding, in either case. L20 is RFC 3190, not AES67: AES67 and ST 2110-30 receivers may refuse it. AM824 is SMPTE ST 2110-31 (AES3): whole AES3 signals (an even `--channels`), at 44.1, 48 or 96 kHz, in 1 ms or 125 µs packets ([formats.md](formats.md)). F32 is Anyway Stream's 32-bit float (`x.anyway-F32`), Anyway Stream to Anyway Stream only, not AES67: other makers' gear will refuse it. F32 fits 7 channels at 48 kHz in 1 ms packets. |
@@ -455,6 +456,44 @@ The library part is `anyway_stream::describe_server`: a catalogue of
 descriptions that a sending thread updates without waiting, the server,
 and the listing. NMOS IS-05's transport file will be served from the same
 catalogue.
+
+## `anyway link`
+
+Carries audio between two sites over a private network or a VPN: one end
+listens, the other calls, and audio goes either way or both over one UDP
+port. Lost packets are asked for again, and the delay is measured and then
+held. Not encrypted yet, so public addresses are refused. No PTP,
+announcements or control cross it. How to use it, and what to do when it
+does not work: [linking-sites.md](linking-sites.md).
+
+| Command | Meaning |
+|---|---|
+| `anyway link listen --from <ADDR>` | Waits for a call. `--from` names the other end's private or VPN address (repeatable, at most 16); nobody else is answered. |
+| `anyway link call <ADDR[:PORT]>` | Calls an end that listens (port 5010 unless given; `[ADDR]:PORT` for IPv6). Nothing has to be opened on this side. |
+| `anyway link status` | Shows this user's running links on this machine: what each is doing, its last hour, and lines that begin with `!` for what is wrong and what to do. Exit status 0 when all are well, 3 when one is not, 1 when none runs. |
+
+The first two take:
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--bind <ADDR[:PORT]>` | the address the system reaches the other end from; port 5010 to listen, any to call | This machine's address the link uses: private or a VPN's, never all addresses. |
+| `--name <NAME>` | `Anyway` | This end's name, shown at the other. |
+| `--tone [HZ]` | off; 1000 if given with no number | Send a test tone. |
+| `--level <DBFS>` | -20 | The tone's level. |
+| `--input`, `--input-device <ID\|NAME>`, `--capture-delay-ms <MS>` | off | Send a sound card input, as for `send`. With no tone and no input this end only receives. |
+| `--channels <N>` | 2 | Channels sent, 1 to 8 (8 needs 48 kHz or less in 1 ms packets). |
+| `--rate <HZ>` | 48000 | Sample rate sent. |
+| `--encoding <L24\|L16>` | L24 | Encoding sent. |
+| `--packet-time <US>` | 1000 | 1000 or 4000. 4000 needs less of the line, and fits two channels of L24 at 48 kHz. |
+| `--play`, `--device <ID\|NAME>` | off | Play what the other end sends, on the default or this output. |
+| `--wav <FILE>` | none | Record what the other end sends, as 24-bit PCM, silence where audio was missing. |
+| `--delay <short\|normal\|safe\|MS>` | normal | The delay its audio is played at: chosen from the line, measured for 10 s, and then held; or a fixed 20 to 2000 ms. |
+| `--max-channels <N>` | 8 | The most channels taken from the other end; a call that offers more is refused. |
+| `--max-rate <HZ>` | 48000 | The highest sample rate all those channels may have; fewer may have more (8 at 48000 allow 4 at 96000). With `--max-channels` this settles the memory taken for them: 8 MiB as it is. |
+| `--ptp` | off | Time the audio sent by the PTP clock on `--interface` (`--domain`, default 0). This machine follows and never serves. With traceable grandmasters at both ends, audio plays at its timestamp plus a fixed delay. |
+| `--seconds <N>` | until Ctrl-C | Stop after this many seconds of real time. |
+
+The other PTP flags have no effect on `link`.
 
 ## `anyway card`
 
@@ -598,7 +637,7 @@ The output holds addresses, clock identities and stream names: see
 ## Exit codes
 
 From `main` in `tools/anyway-cli/src/main.rs`, and from running the
-program with bad arguments (`doctor` adds 3 and 4, above):
+program with bad arguments (`doctor` adds 3 and 4, and `link status` 3, above):
 
 | Code | When |
 |---|---|

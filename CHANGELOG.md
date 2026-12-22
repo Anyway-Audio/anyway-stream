@@ -129,6 +129,72 @@ is open, and it does not claim the media profile of Annex A.
 - `anyway ptp sys --ptp-allowed-grandmaster` departs from IEEE 1588-2019
   9.3 (`ptp.leader-allow-list`), so `strict` refuses it unless that
   departure is allowed.
+### Changed: `receive --stream-clock` keeps its clock when the network's path changes
+
+This affects everyone who receives without PTP: `anyway receive
+--stream-clock`, `ReceiveSession` timed by the stream's packets, and a
+stream retimed after a sync failure.
+
+- **Before**, when all packets began to come more than 20 ms later or
+  earlier (a Wi-Fi roam, a route that changed), or after 2 s without any,
+  the recovered clock started over: about 5 s of settling, a jump in the
+  audio, and the rate learned again.
+- **Now** it keeps its place and its rate while the sender's headers run
+  on. If the delay you play at still covers the later packets, nothing is
+  heard. If it doesn't, the clock moves once, keeping its rate: one gap.
+  It also moves once when the path is more than 200 ms from where it was.
+- **What you may notice**: after a path that became shorter, the delay
+  stays as it was, rather than shrinking after a restart. Restart the
+  receiver to get the shorter one.
+- A sender that restarts, or whose timestamps jump, still starts the clock
+  over, as before.
+- `StreamClock::packet_heard` takes what the receiver knows of each packet;
+  `StreamClock::packet` works as before. Tested on the arrivals of a real
+  stream over Wi-Fi from another computer.
+
+### Added: `anyway link`, audio between two sites over a VPN
+
+**What it is for:** sending audio between two places you have joined with a
+VPN (Tailscale, WireGuard) or a private network: studio to studio, home to
+studio, either way or both. Lost packets come back, and the delay stays the
+same.
+
+**What it is not for, yet:** the open internet. `anyway link` does not
+encrypt the audio itself; only your VPN keeps it private. So it refuses
+every address that isn't private or a VPN's, to call and to be called from.
+A private address alone does not make a path private:
+[docs/linking-sites.md](docs/linking-sites.md) says what to look out for.
+
+`anyway-stream` (`link_session`) and the `anyway` command. The design:
+[docs/design/wan-links.md](docs/design/wan-links.md).
+
+- One end listens on one UDP port, the other calls, and L16 or L24 audio
+  goes either way or both. Lost packets are asked for again. The delay
+  (`short`, `normal`, `safe`, or a number of ms) is chosen from the line,
+  measured for 10 s, and then held; it takes 20 ms to 2 s.
+- The listening end answers only the addresses given with `--from`. What
+  counts as a private or VPN address is a fixed list (100.64.0.0/10 and
+  fd00::/8 included).
+- `anyway link status` says what this user's running links are doing and why
+  one is bad. A link writes that to a file only its user can read; nothing
+  listens for it.
+- Each end follows the other's rate; with `--ptp` and traceable
+  grandmasters at both, audio plays at its timestamp plus a fixed delay.
+- A line that carries too little stops the sender, which says what it needs
+  and tries again by itself.
+- It is not AES67 conformance across the internet, and is not claimed to be.
+- The logic is in `anyway-link-core` (no I/O, no dependencies), a new crate
+  of Anyway Base. `getrandom`, until now only with the feature `srtp`, is a
+  dependency of `anyway-stream`.
+
+### Added: `anyway send --ttl`, and a warning for public addresses
+
+- `--ttl` (`SendConfig::ttl`): how many routers a stream's packets may pass.
+  Without it 32 for multicast and the system's own for unicast, as before.
+- A stream sent to a public unicast address is warned about: it is neither
+  encrypted nor repaired (`SendSession::warnings`).
+- [docs/linking-sites.md](docs/linking-sites.md): linking sites through SRT
+  or RIST gateways, with the commands checked in network namespaces.
 
 ### Added: `anyway ptp sys --ptp-allowed-grandmaster`
 

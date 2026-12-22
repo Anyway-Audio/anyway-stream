@@ -88,3 +88,14 @@ match 00-1b-19-00-01-00 docs/how-it-works.md 2 -- IEEE 1588-2008 J.3 default pro
 match 00-1b-19-00-02-00 docs/how-it-works.md 2 -- IEEE 1588-2008 J.4 default profile identifier
 match 02-00-00-ff-fe-00-22-aa crates/anyway-stream/*peer_delay.rs 2 -- made-up, locally administered clock identity given to ptp4l in the peer delay tests (loopback has no MAC)
 match 02-00-00-ff-fe-00-33-bb crates/anyway-stream/src/peer_delay.rs 1 -- made-up, locally administered clock identity given to the second ptp4l in the recorded exchange
+
+# Links between sites: private addresses are the subject here.
+match 10.9.1.1 scripts/wan-lab.sh 2 -- the made-up network inside the lab's own network namespaces
+match 10.9.1.254 scripts/wan-lab.sh 2 -- the made-up network inside the lab's own network namespaces
+match 10.9.2.254 scripts/wan-lab.sh 2 -- the made-up network inside the lab's own network namespaces
+match 10.9.2.2 scripts/wan-lab.sh 2 -- the made-up network inside the lab's own network namespaces
+match fe80::1%7 crates/anyway-stream/tests/link_relay.rs 1 -- link-local addresses made up for the test that their zone counts
+match fe80::1 crates/anyway-stream/tests/link_relay.rs 1 -- link-local addresses made up for the test that their zone counts
+match fe80::2%8 crates/anyway-stream/tests/link_relay.rs 1 -- link-local addresses made up for the test that their zone counts
+match fe80::2 crates/anyway-stream/tests/link_relay.rs 2 -- link-local addresses made up for the test that their zone counts
+match fe80:: docs/linking-sites.md 1 -- a block of link-local addresses, not one

@@ -10,3 +10,6 @@ paradiso-bench-report*.txt
 windows-driver/build/
 windows-driver/x64/
 __pycache__/
+# What scripts/link-run.sh leaves: it holds a VPN's addresses.
+link-runs/
+link-run-*/

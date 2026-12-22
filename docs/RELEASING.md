@@ -116,8 +116,8 @@ Each crate is published after every crate it depends on, read from the
 Cargo.toml files:
 
 1. `anyway-stream`: on Anyway Base's `anyway-stream-proto`, `anyway-dns`,
-   `anyway-ptp-servo` and `anyway-conformance`, which are on crates.io
-   already (see above).
+   `anyway-ptp-servo`, `anyway-conformance` and `anyway-link-core`, which
+   are on crates.io already (see above).
 2. `anyway-stream-audio`: on `anyway-stream`.
 3. `anyway-card-layout`: on none (from macos-driver/).
 4. `anyway-card`: on `anyway-card-layout` (from macos-driver/).
@@ -125,10 +125,10 @@ Cargo.toml files:
 6. `anyway-cli`: on `anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge`,
    and on `anyway-card` on macOS.
 
-A crate of Anyway Base that a crate here comes to require (as
-`anyway-link-core` will be for `anyway link`) is no step here: it is
-published from Anyway Base, and its version must be on crates.io before
-step 1.
+A crate of Anyway Base that a crate here requires (as `anyway-stream`
+does `anyway-conformance`, and `anyway-link-core` for `anyway link`) is
+no step here: it is published from Anyway Base, and its version must be
+on crates.io before step 1.
 
 Steps 3 and 4 depend on nothing in 1 and 2 and may go first, but must be
 on crates.io before 5. A crate whose version did not change is skipped:

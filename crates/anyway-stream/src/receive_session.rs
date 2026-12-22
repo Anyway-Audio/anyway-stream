@@ -30,7 +30,7 @@ use crate::receiver::{CountsReader, ReceiveCounts, Receiver, ReceiverConfig, Rec
 use crate::redescribe::{DescriptionSource, DescriptionWatch, LegSection, Trust, Unreadable};
 use crate::ring::{RingReader, Snapshot};
 use crate::sleep;
-use crate::stream_clock::{SharedStreamClock, StreamClock};
+use crate::stream_clock::{Heard, SharedStreamClock, StreamClock};
 use crate::sync_watch::{PtpState, SyncWatch, NOISY_LOCK_NS};
 
 /// What a link offset leaves for the audio's trip across the network, on
@@ -2588,16 +2588,23 @@ impl ReceiveSession {
                                 continue;
                             }
                         }
-                        let (taken, restarted) = {
+                        let (taken, restarted, came_late) = {
                             let mut receiver = recover(&receiver);
                             let before = receiver.counts();
                             let taken = receiver.push(&buf[..length], arrival, arrival_timestamp);
                             let after = receiver.counts();
-                            (taken, restarts_between(&before, &after))
+                            let came_late = after.late > before.late;
+                            (taken, restarts_between(&before, &after), came_late)
                         };
                         if matches!(taken, Ok(Some(_))) {
                             last_packet.store(arrival, Ordering::Relaxed);
                         }
+                        // For the stream's own clock: a step in the
+                        // arrivals is the path's while the headers run on.
+                        let heard = Heard {
+                            restarted: !restarted.is_empty(),
+                            late: came_late,
+                        };
                         if let Some(reanchoring) = &mut reanchoring {
                             let mut actions = Vec::new();
                             // A restart, a new offset, a hold or a retime:
@@ -2692,7 +2699,7 @@ impl ReceiveSession {
                         if let (Some(recovering), Ok(Some(timestamp))) =
                             (&mut clocks.recovering, taken)
                         {
-                            if recovering.packet(arrival, timestamp) {
+                            if recovering.packet_heard(arrival, timestamp, heard) {
                                 recovered.publish(recovering.model());
                                 settled.store(recovering.settled(), Ordering::Relaxed);
                                 let late = recovering.lateness_ns() * rate as i64 / 1_000_000_000;
@@ -2703,7 +2710,7 @@ impl ReceiveSession {
                         // following it all the same, not published: should
                         // a sync failure retime it, it is settled already.
                         if let (Some(spare), Ok(Some(timestamp))) = (&mut clocks.spare, taken) {
-                            spare.packet(arrival, timestamp);
+                            spare.packet_heard(arrival, timestamp, heard);
                         }
                     }
                 })?

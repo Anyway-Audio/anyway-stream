@@ -110,6 +110,7 @@ switched on in Dante Controller.
     anyway receive "name" --play          # play a stream on the default output
     anyway receive "name" --wav out.wav   # record a stream, report its health
     anyway send                           # announce and send a 1 kHz tone
+    anyway link call ADDRESS --play       # audio from another site, over a VPN
 
 On a wired link, `ptp`, `receive`, `send` and `card` serve PTP whenever
 this machine's clock is the best on the network; `--no-serve` only
