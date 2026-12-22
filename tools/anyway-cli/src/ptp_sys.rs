@@ -210,6 +210,7 @@ mod linux {
             .map(|a| match a {
                 Action::Step(by) => format!("step:{by:+}"),
                 Action::SetFrequency(f) => format!("freq:{f:.3}"),
+                other => format!("{other:?}"),
             })
             .collect::<Vec<_>>()
             .join(",")

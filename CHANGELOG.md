@@ -13,6 +13,26 @@ under them and stay as written.
 
 ## Unreleased
 
+### Changed: the system-clock discipline comes from Anyway Base's `anyway-clock-discipline`
+
+`anyway-stream`'s `phc_tools::sys` (`SysSync`), `phc_tools::utc_offset`
+(TAI − UTC, the leap-second table), the oscillator models and
+`make_servo`, and `phc_tools::linux::SystemClock` moved to
+`anyway-clock-discipline`, a new crate in
+[Anyway Base](https://github.com/Anyway-Audio/anyway-base), so that
+Anyway Clock's NTP daemon steers the system clock with the same code.
+`phc_tools` re-exports it under the old paths. What the crate gained for
+NTP is in Anyway Base's change list. Until Anyway Base releases it, it
+and `anyway-ptp-servo` are taken from there at a fixed commit, and
+`anyway-stream` cannot be published.
+
+Breaking for users of `phc_tools`: `sys::SysConfig`, `sys::Method` and
+`Action` are `#[non_exhaustive]` (set the fields of
+`SysConfig::default()` in place of a literal, and give a `match` a last
+arm), `SysConfig` has the new fields `source` and `tuning`, and
+`linux::take_over_calls` is gone from the API. No change to what
+`anyway phc sys` or `anyway ptp sys` do.
+
 ### Added: `anyway ptp sys`, the system clock on a PTP leader's time (ptp4l's role)
 
 `anyway-stream` and the `anyway` command. Linux only.

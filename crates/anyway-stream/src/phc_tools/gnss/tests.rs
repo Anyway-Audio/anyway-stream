@@ -50,6 +50,7 @@ impl Sim {
             match a {
                 Action::Step(by) => self.err += by as f64,
                 Action::SetFrequency(f) => self.freq = f,
+                other => panic!("{other:?}"),
             }
             self.actions.push(a);
         }

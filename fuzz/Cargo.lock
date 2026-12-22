@@ -3,6 +3,15 @@
 version = 4
 
 [[package]]
+name = "anyway-clock-discipline"
+version = "0.1.0-beta.8"
+source = "git+https://github.com/Anyway-Audio/anyway-base?rev=c91ce8a00cdbc508db8a8567a7a4d62d874dcab2#c91ce8a00cdbc508db8a8567a7a4d62d874dcab2"
+dependencies = [
+ "anyway-ptp-servo",
+ "libc",
+]
+
+[[package]]
 name = "anyway-dns"
 version = "0.1.0-beta.4"
 dependencies = [
@@ -14,12 +23,14 @@ dependencies = [
 
 [[package]]
 name = "anyway-ptp-servo"
-version = "0.1.0-beta.7"
+version = "0.1.0-beta.8"
+source = "git+https://github.com/Anyway-Audio/anyway-base?rev=c91ce8a00cdbc508db8a8567a7a4d62d874dcab2#c91ce8a00cdbc508db8a8567a7a4d62d874dcab2"
 
 [[package]]
 name = "anyway-stream"
 version = "0.1.0-beta.7"
 dependencies = [
+ "anyway-clock-discipline",
  "anyway-dns",
  "anyway-ptp-servo",
  "anyway-stream-proto",

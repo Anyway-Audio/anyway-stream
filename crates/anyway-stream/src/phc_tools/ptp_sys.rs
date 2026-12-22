@@ -106,6 +106,8 @@ impl VirtualClock {
         match action {
             Action::Step(by) => self.added_ns = self.added_ns.saturating_add(by),
             Action::SetFrequency(f) => self.freq_ppb = f,
+            // Never passed over in silence: the clock would be wrong.
+            other => unreachable!("an action this clock does not know: {other:?}"),
         }
     }
 
@@ -428,6 +430,13 @@ mod tests {
     use crate::ptp_service::PtpConfig;
     use anyway_ptp_servo::{ServoKind, StepPolicy};
 
+    /// The default configuration with some fields changed.
+    fn config(change: impl FnOnce(&mut SysConfig)) -> SysConfig {
+        let mut c = SysConfig::default();
+        change(&mut c);
+        c
+    }
+
     const S: i64 = 1_000_000_000;
     /// TAI − UTC.
     const TAI: i64 = 37 * S;
@@ -574,15 +583,14 @@ mod tests {
     /// `n` s: the servo's offsets after `settle` s, and the discipline.
     fn run(observe: bool, n: i64, wall_err_ns: f64, wall_ppm: f64) -> (Vec<f64>, PtpSys) {
         let mut ptp = PtpSys::new(
-            SysConfig {
-                servo: ServoKind::Pi,
-                utc_offset: UtcOffset::given(37),
-                steps: StepPolicy {
+            config(|c| {
+                c.servo = ServoKind::Pi;
+                c.utc_offset = UtcOffset::given(37);
+                c.steps = StepPolicy {
                     step_threshold_ns: 128e6,
                     ..SysConfig::default().steps
-                },
-                ..SysConfig::default()
-            },
+                };
+            }),
             Trust::default(),
             observe,
             0.0,
@@ -606,6 +614,7 @@ mod tests {
                 match a {
                     Action::Step(by) => err += by as f64,
                     Action::SetFrequency(f) => freq = f,
+                    other => panic!("{other:?}"),
                 }
             }
             if k >= 60 {
@@ -636,11 +645,10 @@ mod tests {
         // The real wall clock 2 ms ahead and 20 ppm fast, never corrected:
         // nothing comes back to steer it, while the copy is locked.
         let mut ptp = PtpSys::new(
-            SysConfig {
-                servo: ServoKind::Pi,
-                utc_offset: UtcOffset::given(37),
-                ..SysConfig::default()
-            },
+            config(|c| {
+                c.servo = ServoKind::Pi;
+                c.utc_offset = UtcOffset::given(37);
+            }),
             Trust::default(),
             true,
             12_345.0,
@@ -663,11 +671,10 @@ mod tests {
         // The copy, steered from the local clock with no adjustment, took
         // a first step and the leader's 3 ppm.
         let mut ptp2 = PtpSys::new(
-            SysConfig {
-                servo: ServoKind::Pi,
-                utc_offset: UtcOffset::given(37),
-                ..SysConfig::default()
-            },
+            config(|c| {
+                c.servo = ServoKind::Pi;
+                c.utc_offset = UtcOffset::given(37);
+            }),
             Trust::default(),
             true,
             0.0,
@@ -740,11 +747,10 @@ mod tests {
     /// steps made, and the last reason for no reading.
     fn free_leader(trust: Trust, ahead_ns: i64) -> (Vec<i64>, Option<NoReading>) {
         let mut p = PtpSys::new(
-            SysConfig {
-                servo: ServoKind::Pi,
-                utc_offset: UtcOffset::given(37),
-                ..SysConfig::default()
-            },
+            config(|c| {
+                c.servo = ServoKind::Pi;
+                c.utc_offset = UtcOffset::given(37);
+            }),
             trust,
             false,
             0.0,
@@ -762,6 +768,7 @@ mod tests {
                         err += by as f64;
                     }
                     Action::SetFrequency(v) => freq = v,
+                    other => panic!("{other:?}"),
                 }
             }
             err += freq;
@@ -800,11 +807,10 @@ mod tests {
     #[test]
     fn a_new_leader_restarts_the_servo_and_may_step_again() {
         let mut p = PtpSys::new(
-            SysConfig {
-                servo: ServoKind::Pi,
-                utc_offset: UtcOffset::given(37),
-                ..SysConfig::default()
-            },
+            config(|c| {
+                c.servo = ServoKind::Pi;
+                c.utc_offset = UtcOffset::given(37);
+            }),
             Trust::default(),
             false,
             0.0,
@@ -831,6 +837,7 @@ mod tests {
                         err += by as f64;
                     }
                     Action::SetFrequency(v) => freq = v,
+                    other => panic!("{other:?}"),
                 }
             }
             err += freq;
@@ -847,11 +854,10 @@ mod tests {
     #[test]
     fn the_reading_after_a_step_is_passed_over() {
         let mut p = PtpSys::new(
-            SysConfig {
-                servo: ServoKind::Pi,
-                utc_offset: UtcOffset::given(37),
-                ..SysConfig::default()
-            },
+            config(|c| {
+                c.servo = ServoKind::Pi;
+                c.utc_offset = UtcOffset::given(37);
+            }),
             Trust::default(),
             false,
             0.0,
@@ -881,15 +887,14 @@ mod tests {
     fn a_leader_step_past_the_limit_is_stepped_a_small_one_slewed() {
         for (jump, steps) in [(500_000_i64, 1), (200_000_000, 2)] {
             let mut ptp = PtpSys::new(
-                SysConfig {
-                    servo: ServoKind::Pi,
-                    utc_offset: UtcOffset::given(37),
-                    steps: StepPolicy {
+                config(|c| {
+                    c.servo = ServoKind::Pi;
+                    c.utc_offset = UtcOffset::given(37);
+                    c.steps = StepPolicy {
                         step_threshold_ns: 128e6,
                         ..SysConfig::default().steps
-                    },
-                    ..SysConfig::default()
-                },
+                    };
+                }),
                 Trust::default(),
                 false,
                 0.0,
@@ -906,6 +911,7 @@ mod tests {
                     match a {
                         Action::Step(by) => err += by as f64,
                         Action::SetFrequency(f) => freq = f,
+                        other => panic!("{other:?}"),
                     }
                 }
                 err += freq;

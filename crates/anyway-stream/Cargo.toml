@@ -16,7 +16,13 @@ anyway-stream-proto = { path = "../anyway-stream-proto", version = "=0.1.0-beta.
 # Its socket driver, for RAVENNA browsing over multicast DNS.
 anyway-dns = { path = "../anyway-dns", version = "=0.1.0-beta.4", features = ["std"] }
 # The clock servos of `anyway phc sys` and `anyway phc gnss` (phc_tools).
-anyway-ptp-servo = { path = "../anyway-ptp-servo", version = "=0.1.0-beta.7" }
+# From Anyway Base at a fixed commit, with the crate below that is built
+# on it, until Base releases both: this package cannot be published
+# before then.
+anyway-ptp-servo = { git = "https://github.com/Anyway-Audio/anyway-base", rev = "c91ce8a00cdbc508db8a8567a7a4d62d874dcab2", version = "0.1.0-beta.8" }
+# The system-clock discipline, leap table and clock_adjtime (phc_tools
+# re-exports them), shared with Anyway Clock's NTP daemon.
+anyway-clock-discipline = { git = "https://github.com/Anyway-Audio/anyway-base", rev = "c91ce8a00cdbc508db8a8567a7a4d62d874dcab2", version = "0.1.0-beta.8" }
 socket2 = { version = "0.5", features = ["all"] }
 if-addrs = "0.16"
 # The SRTP packet transform (feature `srtp`, off by default): AES-128-GCM

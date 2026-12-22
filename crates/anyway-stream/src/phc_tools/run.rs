@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use anyway_ptp_servo::{ServoKind, StepPolicy};
+use anyway_ptp_servo::ServoKind;
 
 use super::gnss::{Edge, GnssConfig, GnssDiscipline, GnssStatus, PulseConfig};
 use super::linux::{self, ExttsChannel, RealtimeReader, SystemClock};
@@ -420,12 +420,19 @@ impl<'a> LeapKeeper<'a> {
     }
 }
 
+/// An action of a later `anyway-clock-discipline`: refused, since leaving
+/// it out in silence would leave the clock wrong.
+fn unknown_action(a: Action) -> io::Error {
+    io::Error::other(format!("an action this program does not know: {a:?}"))
+}
+
 /// Does what a discipline asked of the system clock.
 fn apply(clock: &SystemClock, actions: Vec<Action>) -> io::Result<()> {
     for a in actions {
         match a {
             Action::Step(by) => clock.step_ns(by)?,
             Action::SetFrequency(f) => clock.set_frequency_ppb(f)?,
+            other => return Err(unknown_action(other)),
         }
     }
     Ok(())
@@ -465,17 +472,13 @@ pub fn run_sys(
     }
     let clock = take_over_system_clock(o.alongside, &mut note)?;
     let utc = o.utc.load();
-    let mut sync = SysSync::new(
-        SysConfig {
-            utc_offset: utc.at(unix_now()),
-            timescale: o.timescale,
-            servo: o.servo,
-            oscillator: o.oscillator,
-            interval_s: o.interval.as_secs_f64(),
-            ..SysConfig::default()
-        },
-        clock.frequency_ppb()?,
-    );
+    let mut cfg = SysConfig::default();
+    cfg.utc_offset = utc.at(unix_now());
+    cfg.timescale = o.timescale;
+    cfg.servo = o.servo;
+    cfg.oscillator = o.oscillator;
+    cfg.interval_s = o.interval.as_secs_f64();
+    let mut sync = SysSync::new(cfg, clock.frequency_ppb()?);
     let mut leap = LeapKeeper::new(utc, o.timescale, Some(&clock));
     let start = Instant::now();
     let mut next = start;
@@ -648,24 +651,15 @@ fn run_ptp_sys_with(
         },
     );
     let utc = o.utc.load();
-    let mut ptp = PtpSys::new(
-        SysConfig {
-            utc_offset: utc.at(unix_now()),
-            timescale: Timescale::Tai,
-            servo: o.servo,
-            oscillator: o.oscillator,
-            interval_s: o.interval.as_secs_f64(),
-            steps: StepPolicy {
-                first_step_threshold_ns: PTP_SYS_FIRST_STEP_NS,
-                step_threshold_ns: o.step_limit_ns,
-                ..SysConfig::default().steps
-            },
-            ..SysConfig::default()
-        },
-        o.trust,
-        o.observe,
-        current_freq,
-    );
+    let mut cfg = SysConfig::default();
+    cfg.utc_offset = utc.at(unix_now());
+    cfg.timescale = Timescale::Tai;
+    cfg.servo = o.servo;
+    cfg.oscillator = o.oscillator;
+    cfg.interval_s = o.interval.as_secs_f64();
+    cfg.steps.first_step_threshold_ns = PTP_SYS_FIRST_STEP_NS;
+    cfg.steps.step_threshold_ns = o.step_limit_ns;
+    let mut ptp = PtpSys::new(cfg, o.trust, o.observe, current_freq);
     let mut leap = LeapKeeper::new(utc, Timescale::Tai, clock.as_ref());
     let mut said = None;
     let mut why_said = None;
@@ -999,6 +993,7 @@ pub fn run_gnss(
                         map.restart();
                     }
                     Action::SetFrequency(f) => phc.set_frequency_ppb(f)?,
+                    other => return Err(unknown_action(other)),
                 }
             }
             if Instant::now() >= next_status {
