@@ -78,6 +78,74 @@ pub fn best_of(brackets: &[(i64, i64, i64)], method: Method) -> Option<Reading> 
         })
 }
 
+/// How one reading is made from several brackets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Estimator {
+    /// The narrowest bracket's middle (as linuxptp's phc2sys: "only the
+    /// fastest reading is used", phc2sys(8) `-N`).
+    #[default]
+    Narrowest,
+    /// The mean of the brackets within a sixteenth of the narrowest
+    /// width of it ([`mean_of_narrow`]): those not stretched by an
+    /// interrupt or a bus stall. When each bracket's error is
+    /// independent (where the card latches its clock inside the bracket,
+    /// the system clock's own tick), the mean of `n` has `1/√n` of one's
+    /// error; whether it is on a given card is what
+    /// `scripts/phc-read-noise.py` measures.
+    Mean,
+}
+
+impl Estimator {
+    /// A short name.
+    pub fn name(self) -> &'static str {
+        match self {
+            Estimator::Narrowest => "narrowest",
+            Estimator::Mean => "mean",
+        }
+    }
+
+    /// One reading from `brackets` `(system before, PHC, system after)`.
+    pub fn reading(self, brackets: &[(i64, i64, i64)], method: Method) -> Option<Reading> {
+        match self {
+            Estimator::Narrowest => best_of(brackets, method),
+            Estimator::Mean => mean_of_narrow(brackets, method),
+        }
+    }
+}
+
+/// The mean of the brackets whose width is within a sixteenth of the
+/// narrowest's (plus 1 ns) of it, as a reading at their mean middle with
+/// their mean offset; its window is the narrowest's. `None` as
+/// [`best_of`].
+pub fn mean_of_narrow(brackets: &[(i64, i64, i64)], method: Method) -> Option<Reading> {
+    let narrowest = best_of(brackets, method)?;
+    let limit = narrowest.window_ns + narrowest.window_ns / 16 + 1;
+    // Sums of twice the middle (to keep the half nanosecond) from the
+    // narrowest's, and of twice the offset: nothing overflows.
+    let (mut n, mut mid2, mut off2) = (0_i128, 0_i128, 0_i128);
+    for &(before, p, after) in brackets {
+        if after < before || after - before > limit {
+            continue;
+        }
+        let twice_mid = i128::from(before) + i128::from(after);
+        mid2 += twice_mid - 2 * i128::from(narrowest.sys_ns);
+        off2 += twice_mid - 2 * i128::from(p);
+        n += 1;
+    }
+    // Rounded half away from zero.
+    let mean = |sum2: i128| -> i64 {
+        let d = 2 * n;
+        ((sum2 + sum2.signum() * n) / d).try_into().unwrap_or(0)
+    };
+    let sys_ns = narrowest.sys_ns + mean(mid2);
+    Some(Reading {
+        sys_ns,
+        phc_ns: sys_ns - mean(off2),
+        window_ns: narrowest.window_ns,
+        method,
+    })
+}
+
 /// A reading's offset: the system clock less the PHC's time on UTC
 /// (the PHC less TAI − UTC when it keeps TAI), ns. Positive: the system
 /// clock is ahead.
@@ -392,6 +460,44 @@ mod tests {
         assert_eq!(best_of(&[], Method::Basic), None);
         // Only a bracket out of order: nothing.
         assert_eq!(best_of(&[(300, 7_000, 250)], Method::Basic), None);
+    }
+
+    #[test]
+    fn the_mean_leaves_out_a_stretched_bracket() {
+        // Three of about 1 µs (offsets −40, 0 and +10 ns from the PHC's
+        // time) and one stretched by an interrupt, which is left out.
+        let b = [
+            (1_000, 1_460, 2_000),
+            (3_000, 3_500, 4_000),
+            (5_000, 5_480, 5_980),
+            (7_000, 9_000, 12_000),
+        ];
+        let narrowest = Estimator::Narrowest.reading(&b, Method::Extended).unwrap();
+        assert_eq!(narrowest.sys_ns - narrowest.phc_ns, 10);
+        let mean = Estimator::Mean.reading(&b, Method::Extended).unwrap();
+        // (40 + 0 + 10) / 3 = 16.7, to the nearest ns.
+        assert_eq!(mean.sys_ns - mean.phc_ns, 17);
+        assert_eq!(mean.window_ns, 980);
+        assert_eq!(Estimator::Mean.reading(&[], Method::Basic), None);
+        // One bracket: the same as the narrowest.
+        assert_eq!(
+            Estimator::Mean.reading(&b[..1], Method::Basic),
+            best_of(&b[..1], Method::Basic)
+        );
+    }
+
+    #[test]
+    fn the_mean_keeps_the_half_nanosecond_of_odd_windows() {
+        // Two brackets 1 ns wide on either side: middles at .5 each.
+        let b = [(0, 0, 1), (10, 10, 11)];
+        let r = mean_of_narrow(&b, Method::Basic).unwrap();
+        // Offsets 0.5 and 0.5: the mean rounds to 1 (half away from 0).
+        assert_eq!(r.sys_ns - r.phc_ns, 1);
+        // Large times do not overflow.
+        let t = i64::MAX / 2;
+        let b = [(t, t + 500, t + 1_000), (t + 2_000, t + 2_490, t + 3_000)];
+        let r = mean_of_narrow(&b, Method::Basic).unwrap();
+        assert_eq!(r.sys_ns - r.phc_ns, 5);
     }
 
     #[test]
