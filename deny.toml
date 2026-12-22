@@ -57,8 +57,9 @@ wildcards = "deny"
 allow-wildcard-paths = false
 
 [sources]
-# crates.io only: no other registry, no git.
+# crates.io only: no other registry, no git, but for the temporary patch
+# in Cargo.toml.
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-allow-git = []
+allow-git = ["https://github.com/Anyway-Audio/anyway-base"]

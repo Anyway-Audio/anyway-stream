@@ -164,6 +164,36 @@ under them and stay as written.
 - `ClockStatus::late_sync_stamps` counts only Syncs that nothing better
   than the send call timed.
 
+### Added: `anyway phc sys --servo adaptive`, on trial, and a bench for it
+
+`anyway-stream` and the `anyway` command. The servo itself is in
+`anyway-ptp-servo`, from its first release after 0.1.0-beta.8, in
+[Anyway Base](https://github.com/Anyway-Audio/anyway-base).
+
+- `--servo adaptive` (also for `anyway phc gnss` and `anyway ptp sys`):
+  it needs no oscillator model and follows a clock whose rate moves; a
+  reading's bracket narrower than usual warns it of that
+  (`anyway_ptp_servo::BracketWatch`). The Kalman servo stays the default:
+  the adaptive one has not been shown to beat phc2sys's.
+- **Breaking** (`anyway-stream`, which re-exports it): `ServoKind` has a
+  new variant, `Adaptive`, and is `#[non_exhaustive]`.
+- `anyway phc sys` and `anyway phc offset` take `--estimator mean`: the
+  mean of a reading's brackets not stretched by an interrupt, in place
+  of the narrowest (phc2sys's choice, still the default).
+  `phc_tools::sys::Estimator`, `RealtimeReader::estimator` and
+  `read_with_brackets`. **Breaking** (`anyway-stream`): `SysOptions` has
+  a field `estimator`.
+- `anyway phc offset --brackets` prints every bracket of each reading,
+  and `phc_tools::run::measure_with` hands them over, for
+  `scripts/phc-read-noise.py`, which measures a card's reading noise for
+  each estimator.
+- `docs/phc-perf-protocol.md`, `scripts/ptp-perf-compare.sh` and
+  `scripts/ptp-perf-report.py`: interleaved runs of several
+  configurations of `anyway phc sys` and phc2sys on one machine, judged
+  alike, with the judge's own noise estimated. `--log-machine CPU`
+  logs temperature, CPU clocks and activity beside them, and
+  `scripts/ptp-perf-heldout.py` applies the protocol's pass rule.
+
 ### Added: `anyway ptp sys`, the system clock on a PTP leader's time (ptp4l's role)
 
 `anyway-stream` and the `anyway` command. Linux only.

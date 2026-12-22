@@ -14,8 +14,9 @@ without a card clock (ptp4l -S's role), see [ptp-sys.md](ptp-sys.md).
 They are written from the kernel's interface (`linux/ptp_clock.h`,
 Documentation/driver-api/ptp.rst), the NMEA 0183 sentence formats and the
 documented behaviour of linuxptp's programs (their manual pages), not from
-linuxptp's code. The servos are `anyway-ptp-servo`'s (Kalman by default,
-`--servo pi` for one that behaves as linuxptp's default PI servo). The
+linuxptp's code. The servos are `anyway-ptp-servo`'s (Kalman by
+default, `--servo pi` for one that behaves as linuxptp's default PI servo,
+and `--servo adaptive`, on trial). The
 cores do no I/O and are tested with synthetic readings, pulses and
 sentences (`crates/anyway-stream/src/phc_tools`).
 
@@ -33,7 +34,20 @@ sudo anyway phc sys --phc eth0            # or /dev/ptp0, or 0
 * Reads the PHC against the system clock with `PTP_SYS_OFFSET_PRECISE`
   where the card offers it (the card latches both clocks), else the
   narrowest of `--samples` (default 5) `PTP_SYS_OFFSET_EXTENDED` brackets,
-  else of `PTP_SYS_OFFSET`'s. `--method` forces one.
+  else of `PTP_SYS_OFFSET`'s. `--method` forces one. `--estimator mean`
+  takes the mean of the brackets not stretched by an interrupt instead
+  of the narrowest (phc2sys takes the narrowest): it helps by the square
+  root of their number if each bracket's error is independent, which
+  `scripts/phc-read-noise.py` measures on a card
+  ([phc-perf-protocol.md](phc-perf-protocol.md), step 1). Until it has
+  been, the default stays the narrowest.
+* The servo is the Kalman servo by default. `--servo adaptive`
+  (anyway-ptp-servo's `AdaptiveServo`) is on trial: a bank of Kalman
+  filters, from an OCXO's wander to well beyond a hot Pi's, steering from
+  whichever has lately predicted the readings best, so it needs no
+  `--oscillator` and follows a clock whose rate moves. It becomes the
+  default only if a run it was not tuned on supports it
+  ([phc-perf-protocol.md](phc-perf-protocol.md), "The held-out check").
 * Steers the system clock through `clock_adjtime`: the frequency each
   update (at most 500 ppm, the kernel's limit), and a step when the first
   offset is beyond 20 µs (as phc2sys). At the start it cancels an offset
@@ -69,8 +83,13 @@ sudo anyway phc sys --phc eth0            # or /dev/ptp0, or 0
   the Kalman servo. Measure the free clock's Allan deviation (replay a
   run through `anyway-servo`, or `anyway phc offset` while nothing
   steers), take a model at or a little above it, and if the clock's
-  wander changes beyond that, use PI. The Kalman servo's advantage is
-  holdover: PI states no bound, so `gnss` with PI has no class 7.
+  wander changes beyond that, use PI or `adaptive`. The Kalman servo's
+  advantage is holdover: PI states no bound, so `gnss` with PI has no
+  class 7.
+* `--interval` (default 1 s, as phc2sys's `-R 1`) is the biggest lever:
+  on the clock modelled from the Pi 5 runs, reading 8 times a second
+  takes the p99 from 43 to 17 ns (`anyway-servo bench`), if the reading
+  noise stays white at that rate (step 1 of the protocol checks it).
 * Refuses while chronyd, ntpd, ntpsec, openntpd, systemd-timesyncd,
   timemaster, phc2sys or another `anyway phc sys` runs: two programs
   steering one clock fight. `--alongside` runs anyway.
@@ -109,9 +128,16 @@ sudo anyway phc sys --phc eth0            # or /dev/ptp0, or 0
 
 `anyway phc offset --phc eth0 --count 600` measures the same offset and
 changes nothing: the judge `scripts/phc2sys-compare.sh` uses for both
-programs.
+programs. `--brackets` adds every bracket of each reading
+(`raw=OFFSET:WINDOW,...`), for `scripts/phc-read-noise.py`.
 
 ## Comparing it with phc2sys
+
+The full protocol, interleaved runs of several configurations of both
+with the judge's own noise estimated, is
+[phc-perf-protocol.md](phc-perf-protocol.md)
+(`scripts/ptp-perf-compare.sh`, `scripts/ptp-perf-report.py`). The
+quick A-B-A:
 
 `scripts/phc2sys-compare.sh` runs `anyway phc sys` and then phc2sys
 (`-s PHC -c CLOCK_REALTIME -O -37 -R 1 -N 5`), each for 600 s, on one

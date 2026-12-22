@@ -14,7 +14,9 @@
 //! middle), or has the card latch both at once (`PTP_SYS_OFFSET_PRECISE`,
 //! a window of 0).
 
-use anyway_ptp_servo::{Sample, Servo, ServoKind, ServoState, StampSource, StepPolicy};
+use anyway_ptp_servo::{
+    BracketWatch, Sample, Servo, ServoKind, ServoState, StampSource, StepPolicy,
+};
 
 use super::utc_offset::UtcOffset;
 use super::{make_servo, Action, Oscillator, Recent, Timescale};
@@ -76,6 +78,74 @@ pub fn best_of(brackets: &[(i64, i64, i64)], method: Method) -> Option<Reading> 
             window_ns: after - before,
             method,
         })
+}
+
+/// How one reading is made from several brackets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Estimator {
+    /// The narrowest bracket's middle (as linuxptp's phc2sys: "only the
+    /// fastest reading is used", phc2sys(8) `-N`).
+    #[default]
+    Narrowest,
+    /// The mean of the brackets within a sixteenth of the narrowest
+    /// width of it ([`mean_of_narrow`]): those not stretched by an
+    /// interrupt or a bus stall. When each bracket's error is
+    /// independent (where the card latches its clock inside the bracket,
+    /// the system clock's own tick), the mean of `n` has `1/√n` of one's
+    /// error; whether it is on a given card is what
+    /// `scripts/phc-read-noise.py` measures.
+    Mean,
+}
+
+impl Estimator {
+    /// A short name.
+    pub fn name(self) -> &'static str {
+        match self {
+            Estimator::Narrowest => "narrowest",
+            Estimator::Mean => "mean",
+        }
+    }
+
+    /// One reading from `brackets` `(system before, PHC, system after)`.
+    pub fn reading(self, brackets: &[(i64, i64, i64)], method: Method) -> Option<Reading> {
+        match self {
+            Estimator::Narrowest => best_of(brackets, method),
+            Estimator::Mean => mean_of_narrow(brackets, method),
+        }
+    }
+}
+
+/// The mean of the brackets whose width is within a sixteenth of the
+/// narrowest's (plus 1 ns) of it, as a reading at their mean middle with
+/// their mean offset; its window is the narrowest's. `None` as
+/// [`best_of`].
+pub fn mean_of_narrow(brackets: &[(i64, i64, i64)], method: Method) -> Option<Reading> {
+    let narrowest = best_of(brackets, method)?;
+    let limit = narrowest.window_ns + narrowest.window_ns / 16 + 1;
+    // Sums of twice the middle (to keep the half nanosecond) from the
+    // narrowest's, and of twice the offset: nothing overflows.
+    let (mut n, mut mid2, mut off2) = (0_i128, 0_i128, 0_i128);
+    for &(before, p, after) in brackets {
+        if after < before || after - before > limit {
+            continue;
+        }
+        let twice_mid = i128::from(before) + i128::from(after);
+        mid2 += twice_mid - 2 * i128::from(narrowest.sys_ns);
+        off2 += twice_mid - 2 * i128::from(p);
+        n += 1;
+    }
+    // Rounded half away from zero.
+    let mean = |sum2: i128| -> i64 {
+        let d = 2 * n;
+        ((sum2 + sum2.signum() * n) / d).try_into().unwrap_or(0)
+    };
+    let sys_ns = narrowest.sys_ns + mean(mid2);
+    Some(Reading {
+        sys_ns,
+        phc_ns: sys_ns - mean(off2),
+        window_ns: narrowest.window_ns,
+        method,
+    })
 }
 
 /// A reading's offset: the system clock less the PHC's time on UTC
@@ -194,6 +264,9 @@ pub struct SysSync {
     servo: Box<dyn Servo + Send>,
     state: SysState,
     recent: Recent,
+    /// Tells a bracket narrower than usual: the clock's rate is about to
+    /// move.
+    brackets: BracketWatch,
     offset_ns: Option<f64>,
     last: Option<Reading>,
     readings: u64,
@@ -220,6 +293,7 @@ impl SysSync {
             servo,
             state: SysState::Starting,
             recent: Recent::default(),
+            brackets: BracketWatch::default(),
             offset_ns: None,
             last: None,
             readings: 0,
@@ -243,6 +317,9 @@ impl SysSync {
         self.last = Some(r);
         if self.state == SysState::Holdover {
             self.state = SysState::Locking;
+        }
+        if self.brackets.warns(r.window_ns) {
+            self.servo.expect_change();
         }
         let d = self.servo.sample(&Sample {
             local_ns: r.sys_ns,
@@ -395,6 +472,44 @@ mod tests {
     }
 
     #[test]
+    fn the_mean_leaves_out_a_stretched_bracket() {
+        // Three of about 1 µs (offsets −40, 0 and +10 ns from the PHC's
+        // time) and one stretched by an interrupt, which is left out.
+        let b = [
+            (1_000, 1_460, 2_000),
+            (3_000, 3_500, 4_000),
+            (5_000, 5_480, 5_980),
+            (7_000, 9_000, 12_000),
+        ];
+        let narrowest = Estimator::Narrowest.reading(&b, Method::Extended).unwrap();
+        assert_eq!(narrowest.sys_ns - narrowest.phc_ns, 10);
+        let mean = Estimator::Mean.reading(&b, Method::Extended).unwrap();
+        // (40 + 0 + 10) / 3 = 16.7, to the nearest ns.
+        assert_eq!(mean.sys_ns - mean.phc_ns, 17);
+        assert_eq!(mean.window_ns, 980);
+        assert_eq!(Estimator::Mean.reading(&[], Method::Basic), None);
+        // One bracket: the same as the narrowest.
+        assert_eq!(
+            Estimator::Mean.reading(&b[..1], Method::Basic),
+            best_of(&b[..1], Method::Basic)
+        );
+    }
+
+    #[test]
+    fn the_mean_keeps_the_half_nanosecond_of_odd_windows() {
+        // Two brackets 1 ns wide on either side: middles at .5 each.
+        let b = [(0, 0, 1), (10, 10, 11)];
+        let r = mean_of_narrow(&b, Method::Basic).unwrap();
+        // Offsets 0.5 and 0.5: the mean rounds to 1 (half away from 0).
+        assert_eq!(r.sys_ns - r.phc_ns, 1);
+        // Large times do not overflow.
+        let t = i64::MAX / 2;
+        let b = [(t, t + 500, t + 1_000), (t + 2_000, t + 2_490, t + 3_000)];
+        let r = mean_of_narrow(&b, Method::Basic).unwrap();
+        assert_eq!(r.sys_ns - r.phc_ns, 5);
+    }
+
+    #[test]
     fn the_system_clock_s_servo_models_the_oscillator_given() {
         // The same readings (a steady clock, the PHC on TAI) into two
         // syncs that differ only in the oscillator: the servo's bound
@@ -446,7 +561,7 @@ mod tests {
 
     #[test]
     fn a_fast_system_clock_is_stepped_then_locked() {
-        for kind in [ServoKind::Pi, ServoKind::Kalman] {
+        for kind in [ServoKind::Pi, ServoKind::Kalman, ServoKind::Adaptive] {
             let mut sync = SysSync::new(
                 SysConfig {
                     servo: kind,
@@ -504,7 +619,7 @@ mod tests {
             entries: vec![(0, 37), (l, 38)],
             expires_unix: i64::MAX,
         };
-        for kind in [ServoKind::Pi, ServoKind::Kalman] {
+        for kind in [ServoKind::Pi, ServoKind::Kalman, ServoKind::Adaptive] {
             let mut sync = SysSync::new(
                 SysConfig {
                     servo: kind,
@@ -623,8 +738,36 @@ mod tests {
     }
 
     #[test]
+    fn the_adaptive_servo_follows_a_wandering_crystal_more_closely_than_pi() {
+        // The same clocks, with no model given: the servo on trial
+        // (11/41 ns median/p99 against PI's 13/47 when written).
+        let (mut adaptive, mut pi) = ((0.0, 0.0), (0.0, 0.0));
+        for seed in 1..=8 {
+            let a = wandering_clock(ServoKind::Adaptive, 1.75, 18.0, seed);
+            let p = wandering_clock(ServoKind::Pi, 1.75, 18.0, seed);
+            adaptive = (adaptive.0 + a.0 / 8.0, adaptive.1 + a.1 / 8.0);
+            pi = (pi.0 + p.0 / 8.0, pi.1 + p.1 / 8.0);
+        }
+        assert!(
+            adaptive.0 < pi.0,
+            "median: adaptive {adaptive:?}, PI {pi:?}"
+        );
+        assert!(adaptive.1 < pi.1, "p99: adaptive {adaptive:?}, PI {pi:?}");
+        // And on a clock wandering eight times as much (a Pi under changing load, say).
+        let (mut adaptive, mut pi) = ((0.0, 0.0), (0.0, 0.0));
+        for seed in 1..=8 {
+            let a = wandering_clock(ServoKind::Adaptive, 14.0, 18.0, seed);
+            let p = wandering_clock(ServoKind::Pi, 14.0, 18.0, seed);
+            adaptive = (adaptive.0 + a.0 / 8.0, adaptive.1 + a.1 / 8.0);
+            pi = (pi.0 + p.0 / 8.0, pi.1 + p.1 / 8.0);
+        }
+        // (27/97 ns against PI's 30/111 when written.)
+        assert!(adaptive.1 < pi.1, "p99: adaptive {adaptive:?}, PI {pi:?}");
+    }
+
+    #[test]
     fn a_restarted_servo_steps_again_on_its_first_decision() {
-        for kind in [ServoKind::Pi, ServoKind::Kalman] {
+        for kind in [ServoKind::Pi, ServoKind::Kalman, ServoKind::Adaptive] {
             let mut sync = SysSync::new(
                 SysConfig {
                     servo: kind,
@@ -662,6 +805,55 @@ mod tests {
                 .sum();
             assert_eq!(steps, 1, "{kind:?}: one first step after the restart");
         }
+    }
+
+    /// The width of a reading's bracket reaches the servo: a rate that
+    /// moves as the bracket narrows is followed more closely than one that
+    /// moves with no such sign.
+    #[test]
+    fn a_narrow_bracket_warns_the_servo() {
+        let worst = |narrow: i64| {
+            let mut sync = SysSync::new(
+                SysConfig {
+                    servo: ServoKind::Adaptive,
+                    utc_offset: UtcOffset::given(0),
+                    ..SysConfig::default()
+                },
+                0.0,
+            );
+            let (mut x, mut y, mut f) = (0.0_f64, 0.0_f64, 0.0);
+            let mut worst = 0.0_f64;
+            for k in 0..330_i64 {
+                let noise = [18.0, -9.0, 4.0, -21.0, 11.0, -3.0, 25.0, -25.0][(k % 8) as usize];
+                let phc = 1_800_000_000_000_000_000 + k * 1_000_000_000;
+                let window_ns = if (300..305).contains(&k) {
+                    narrow
+                } else {
+                    1_055
+                };
+                for a in sync.reading(Reading {
+                    sys_ns: phc + (x + noise).round() as i64,
+                    phc_ns: phc,
+                    window_ns,
+                    method: Method::Extended,
+                }) {
+                    match a {
+                        Action::Step(by) => x += by as f64,
+                        Action::SetFrequency(v) => f = v,
+                    }
+                }
+                if (302..308).contains(&k) {
+                    y -= 80.0 / 6.0;
+                }
+                x += y + f;
+                if k >= 300 {
+                    worst = worst.max(x.abs());
+                }
+            }
+            worst
+        };
+        let (warned, not) = (worst(1_000), worst(1_055));
+        assert!(warned < 0.8 * not, "warned {warned}, not {not}");
     }
 
     #[test]

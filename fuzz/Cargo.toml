@@ -66,3 +66,10 @@ path = "fuzz_targets/nmea.rs"
 test = false
 doc = false
 bench = false
+
+# Until Anyway Base releases its pull request 6 (0.1.0-beta.8 went out
+# without it, so the requirement then rises to that release): one commit.
+# Nothing here can be released while this stands. To take it out: delete
+# this, the same lines in the root Cargo.toml, and allow-git in deny.toml.
+[patch.crates-io]
+anyway-ptp-servo = { git = "https://github.com/Anyway-Audio/anyway-base", rev = "21fb696b2933f03d061ab0617928e7b4c53065a9" }
