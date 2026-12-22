@@ -48,7 +48,7 @@ script prints. More, and what the binaries leave out: [install.md](install.md).
    (`cargo install` skips pre-releases otherwise) (the current one is at
    the top of the [README](../README.md)):
 
-       cargo install anyway-cli@0.1.0-beta.7
+       cargo install anyway-cli@0.1.0-beta.8
 
    The first install takes minutes: it downloads the crates and the
    crates.io index. The program is `~/.cargo/bin/anyway`.

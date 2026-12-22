@@ -88,6 +88,9 @@ it, with its trusted publisher set; on the workspace's line);
 `anyway-dns` at 0.1.0-beta.4 (beta 6: iOS interface flags; beta 7: its
 dependencies and MSRV only),
 `anyway-card-layout` 0.1.0-alpha.5 and `anyway-card` 0.1.0-alpha.6.
+0.1.0-beta.8 is the first release without the three shared crates:
+`anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge` and
+`anyway-cli` only.
 
 **Since 2026-12-22 `anyway-dns`, `anyway-stream-proto` and
 `anyway-ptp-servo` are released from Anyway Base**
@@ -104,8 +107,8 @@ crates.io first, and no `[patch]` in any manifest.
 The two Mac crates also differ from the old ones (rename, layout version 2,
 licence), so they take the next alpha numbers, as the project manager ruled.
 
-Not published (`publish = false`): `anyway-bench`, `anyway-card-plugin`,
-`anyway-card-tool`.
+Not published (`publish = false`): `anyway-bench`, `anyway-wincapture`,
+`anyway-card-plugin`, `anyway-card-tool`.
 
 ## Publish order
 
@@ -117,18 +120,23 @@ Cargo.toml files:
 2. `anyway-stream-audio`: on `anyway-stream`.
 3. `anyway-card-layout`: on none (from macos-driver/).
 4. `anyway-card`: on `anyway-card-layout` (from macos-driver/).
-8. `anyway-card-bridge`: on `anyway-stream`, and on `anyway-card` on macOS.
-9. `anyway-cli`: on `anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge`,
+5. `anyway-card-bridge`: on `anyway-stream`, and on `anyway-card` on macOS.
+6. `anyway-cli`: on `anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge`,
    and on `anyway-card` on macOS.
 
-Steps 6 and 7 depend on nothing in 1 to 5 and may go first, but must be
-on crates.io before 8. A crate whose version did not change is skipped:
+A crate of Anyway Base that a crate here comes to require (as
+`anyway-link-core` will be for `anyway link`) is no step here: it is
+published from Anyway Base, and its version must be on crates.io before
+step 1.
+
+Steps 3 and 4 depend on nothing in 1 and 2 and may go first, but must be
+on crates.io before 5. A crate whose version did not change is skipped:
 its pin already names a published version. Cargo resolves every
 dependency, the macOS-only ones included, when it packages a crate on
 Linux, so the bridge and the command cannot be packaged until the
 `anyway-card` they pin is on crates.io. The macos-driver
 crates (`anyway-card-layout`, `anyway-card`) are published from a Mac, and
-steps 7 and 8 are best run there too; 0.1.0-alpha.3 published the Mac crates
+steps 5 and 6 are best run there too; 0.1.0-alpha.3 published the Mac crates
 from Linux with `--no-verify`.
 
 ## The `=` pins

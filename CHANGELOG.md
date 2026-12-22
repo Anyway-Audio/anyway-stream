@@ -13,6 +13,23 @@ under them and stay as written.
 
 ## Unreleased
 
+## Anyway Stream 0.1.0-beta.8 (DATE)
+
+`anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge` and
+`anyway-cli` 0.1.0-beta.8. The Mac card crates stay as they are
+(`anyway-card-layout` 0.1.0-alpha.5, `anyway-card` 0.1.0-alpha.6).
+`anyway-stream-proto`, `anyway-dns` and `anyway-ptp-servo` are not
+released from here any more: this release requires Anyway Base's
+0.1.0-beta.8 of the first two and 0.1.0-beta.9 of the third, or any
+later 0.1.
+
+Moving from 0.1.0-beta.7, in `anyway-stream` (not frozen; each is marked
+**Breaking** below): a `match` on `phc_tools::ServoKind` needs a `_`
+arm; `phc_tools::make_servo` takes an oscillator; and
+`phc_tools::sys::Method` has the variant `Follower`. A manifest that
+pins `anyway-stream-proto`, `anyway-dns` or `anyway-ptp-servo` with `=`
+beside `anyway-stream` should require them by range, as this crate does.
+
 ### Changed: `anyway-stream-proto`, `anyway-dns` and `anyway-ptp-servo` are released from Anyway Base
 
 - The three crates that every Anyway product shares moved, with their
