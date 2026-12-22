@@ -3,7 +3,7 @@
 Kept by the project manager session (the Linux laptop). Every session
 working on any of the three repositories reads this first and says here,
 through a pull request, what it has in flight. Last updated 2026-12-22
-(at main a83c7d4, after #170, for the 0.1.0-beta.8 release).
+(at main cb90e6a, after #173, for the 0.1.0-beta.8 release).
 
 ## Who owns what
 
@@ -36,7 +36,7 @@ through a pull request, what it has in flight. Last updated 2026-12-22
 
 ## In flight
 
-What git shows at `a83c7d4` (main after #170, which follows
+What git shows at `cb90e6a` (main after #173, which follows
 `v0.1.0-beta.7` at `1833e6d`). Open pull requests, all drafts but the
 last three kinds: #93, the Windows card stage 2 and the claim/close fix,
 blocked on finding the cause of a receive stall; #155, an adaptive servo
@@ -44,8 +44,7 @@ and a comparison with phc2sys; #156, the system-clock discipline from
 Anyway Base; #158 and #168, the stream analyzer; #159, the Mac card's
 memory for the console user's engine only; #160 and #162, the
 conformance switch and an AES67 statement; #163, PTP against other
-implementations; #166, `anyway link`; #173, a grandmaster allow-list for
-`anyway ptp sys`; #174, the arm `make_servo` needs for `anyway-ptp-servo`
+implementations; #166, `anyway link`; #174, the arm `make_servo` needs for `anyway-ptp-servo`
 0.1.0-beta.9; and Dependabot's #133, #134, #136, #171 and #172. The
 repository was recreated; its pull
 requests are numbered from #1 again, and the numbers #38 to #46 in older
@@ -59,7 +58,8 @@ release gates: DSCP 0 for management answers, SDPoker in CI, a stream on
 two legs with packets of another size), #164 (departures stamped by the
 kernel), #165 (build attestations, checked by `install.sh`), #167 (the
 three shared crates come from Anyway Base) and, with no crate change,
-#169 (the test jobs run on WarpBuild machines).
+#169 (the test jobs run on WarpBuild machines); and #173, a grandmaster
+allow-list for `anyway ptp sys`.
 
 Merged between `v0.1.0-beta.6` and `v0.1.0-beta.7`: #128, PTP hardware
 timestamps on Linux; #129, `anyway-ptp-servo`; #137, the shared

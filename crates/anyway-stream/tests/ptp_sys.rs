@@ -523,3 +523,99 @@ fn the_system_clock_s_follower_only_ever_sends_delay_requests() {
     assert!(!from_us.is_empty(), "it asked for the path delay");
     assert!(!from_us.contains(&ptp::ANNOUNCE));
 }
+
+/// `--ptp-allowed-grandmaster`: with a list that does not name the
+/// leader, its Announces are never followed (no leader, no reading, in
+/// 20 s beside a serving leader) and the refusal is said by its
+/// identity; with the leader listed, it is followed as without a list.
+/// On a group and ports of its own.
+#[test]
+#[ignore = "PTP on loopback; set ANYWAY_STREAM_PTP_TESTS=1 and pass --ignored"]
+fn only_a_listed_grandmaster_is_followed() {
+    use anyway_stream::ptp_service::AllowedGrandmasters;
+    if !env_alias::var("ANYWAY_STREAM_PTP_TESTS").is_ok_and(|v| v == "1") {
+        eprintln!("skipped: set ANYWAY_STREAM_PTP_TESTS=1 to run");
+        return;
+    }
+    let network = TestNetwork {
+        group: Ipv4Addr::new(239, 255, 80, 14),
+        event_port: 47_521,
+        general_port: 47_522,
+        link: Some(LinkKind::Wired),
+    };
+    let leader_id = identity(0x11);
+    let mut lead = PtpConfig::prefer(DOMAIN, 100);
+    lead.identity = Some(leader_id);
+    let leader = PtpService::start_for_test(Ipv4Addr::LOCALHOST, lead, network)
+        .expect("the leader starts on loopback");
+
+    // One run under `list`, for up to `seconds` or until it is locked:
+    // every status, and what was noted.
+    let run = |list: &[ClockIdentity], ours: u8, seconds: u64| {
+        let mut ptp = PtpConfig::follow(DOMAIN);
+        ptp.identity = Some(identity(ours));
+        ptp.allowed_grandmasters = Some(AllowedGrandmasters::new(list).unwrap());
+        let options = PtpSysOptions {
+            interface: Ipv4Addr::LOCALHOST,
+            ptp,
+            observe: true,
+            interval: Duration::from_millis(250),
+            duration: Some(Duration::from_secs(seconds)),
+            servo: ServoKind::Pi,
+            oscillator: Oscillator::CRYSTAL,
+            utc: UtcOffsetOptions {
+                given: Some(37),
+                leap_file: None,
+            },
+            alongside: false,
+            trust: Trust {
+                untraceable: true,
+                ..Trust::default()
+            },
+            step_limit_ns: 0.0,
+        };
+        let stop = AtomicBool::new(false);
+        let mut statuses = Vec::new();
+        let mut notes = Vec::new();
+        run_ptp_sys_for_test(
+            &options,
+            network,
+            &stop,
+            |s| {
+                if s.sys.state == SysState::Locked {
+                    stop.store(true, Ordering::Relaxed);
+                }
+                statuses.push(s.clone());
+            },
+            |n| notes.push(n.to_string()),
+        )
+        .expect("ptp sys runs observing, unprivileged");
+        (statuses, notes)
+    };
+
+    // The leader is not on the list.
+    let (statuses, notes) = run(&[identity(0x77)], 0xe1, 20);
+    assert!(statuses.len() >= 60, "{} updates", statuses.len());
+    for s in &statuses {
+        assert_eq!(s.leader, None, "an unlisted leader was taken: {s:?}");
+        assert_ne!(s.follower, LockState::Locked, "{s:?}");
+        assert_eq!(s.system_offset_ns, None, "{s:?}");
+        assert_eq!(s.sys.steps, 0, "{s:?}");
+    }
+    let said = format!("grandmaster {leader_id} is not on the allow-list");
+    assert!(
+        notes.iter().any(|n| n.contains(&said)),
+        "the refusal is said: {notes:?}"
+    );
+
+    // The leader is on the list, with another: followed.
+    let (statuses, notes) = run(&[identity(0x77), leader_id], 0xe2, 60);
+    let last = statuses.last().expect("it ran");
+    assert_eq!(last.sys.state, SysState::Locked, "never locked: {last:?}");
+    assert_eq!(last.leader.map(|l| l.grandmaster), Some(leader_id));
+    assert!(
+        !notes.iter().any(|n| n.contains("allow-list")),
+        "nothing refused: {notes:?}"
+    );
+    drop(leader);
+}

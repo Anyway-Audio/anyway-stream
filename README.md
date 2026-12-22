@@ -35,7 +35,7 @@ The sound cards stay alpha. The path is beta, then release candidates, then
 
 New in 0.1.0-beta.8 ([CHANGELOG.md](CHANGELOG.md)): `anyway ptp sys`
 sets the system clock from a PTP leader (ptp4l's role), with a step
-guard; PTP's peer delay mechanism (P2P) and IEEE 1588's default
+guard and a grandmaster allow-list; PTP's peer delay mechanism (P2P) and IEEE 1588's default
 profiles; `anyway phc --oscillator`; departures stamped by the kernel
 where the card does not stamp them; a stream on two legs (ST 2022-7)
 merges when its packets are another size than its description says;

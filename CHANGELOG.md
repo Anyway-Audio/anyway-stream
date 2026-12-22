@@ -30,6 +30,21 @@ arm; `phc_tools::make_servo` takes an oscillator; and
 pins `anyway-stream-proto`, `anyway-dns` or `anyway-ptp-servo` with `=`
 beside `anyway-stream` should require them by range, as this crate does.
 
+### Added: `anyway ptp sys --ptp-allowed-grandmaster`
+
+`anyway` command (and `phc_tools::run::run_ptp_sys`, which now says a
+refused grandmaster in its notes).
+
+- `anyway ptp sys --ptp-allowed-grandmaster <IDENTITY>` follows only the
+  grandmasters listed, by clock identity as the status line prints it
+  (`00-1D-C1-FF-FE-12-34-56`; repeat it or use commas; 64 at most). It
+  is the library's allow-list (`PtpConfig::allowed_grandmasters`), which
+  the command had no option for. Any other clock's Announce is dropped
+  and named in a note. The step guard bounds how fast a hostile leader
+  can move the clock, not how far in the end (about 52 minutes in a
+  year); the list bounds that, against every clock but one that copies
+  a listed identity. See `docs/ptp-sys.md`, "The step guard".
+
 ### Changed: `anyway-stream-proto`, `anyway-dns` and `anyway-ptp-servo` are released from Anyway Base
 
 - The three crates that every Anyway product shares moved, with their
