@@ -114,3 +114,10 @@ path = "fuzz_targets/ptp_peer_delay.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "nmea"
+path = "fuzz_targets/nmea.rs"
+test = false
+doc = false
+bench = false

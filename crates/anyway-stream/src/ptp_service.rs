@@ -1614,6 +1614,11 @@ struct Sockets {
     network: Network,
     /// When set, the event socket's departures are stamped by the card.
     hardware: Option<Arc<Hardware>>,
+    /// Held over each send on the general socket: a management answer
+    /// changes that socket's DSCP marking for its own send
+    /// ([`Sockets::send_general`]), and no other message may leave in
+    /// between.
+    general_marking: Mutex<()>,
 }
 
 impl Sockets {
@@ -1704,7 +1709,10 @@ impl Sockets {
                     continue;
                 }
                 let before = local_now_ns();
-                let sent = socket.send_to(&bytes, to);
+                let sent = match transmit.port {
+                    Port::General => self.send_general(&bytes, to),
+                    Port::Event => socket.send_to(&bytes, to),
+                };
                 let after = local_now_ns();
                 if let (Ok(_), Some(report)) = (sent, transmit.report) {
                     // The packet left somewhere inside the call. A Sync's
@@ -1716,6 +1724,32 @@ impl Sockets {
             pending = next;
             reply_to = None;
         }
+    }
+}
+
+impl Sockets {
+    /// Sends a general message, marked as AES67-2023 clause 6.2, Table 1
+    /// classes it: Announce, Follow_Up, Delay_Resp and
+    /// Pdelay_Resp_Follow_Up are of the clock class and go at the
+    /// socket's own marking ([`net::DSCP_CLOCK`], EF); every other PTP
+    /// message (here, a management answer) is best effort and goes at
+    /// DSCP 0, the socket's marking put back after it. ST 2059-2 clause
+    /// 6.9 asks the same or lower than an event message's of any general
+    /// one, which both are. One send at a time, so that no clock-class
+    /// message leaves while the marking is 0. A marking the system
+    /// refuses is left as it is (see [`PtpService::dscp_warning`]).
+    fn send_general(&self, bytes: &[u8], to: SocketAddrV4) -> io::Result<usize> {
+        let _one_at_a_time = recover(&self.general_marking);
+        if bytes.first().map(|b| b & 0x0f) != Some(ptp::MANAGEMENT) {
+            return self.general.send_to(bytes, to);
+        }
+        let socket = SockRef::from(&self.general);
+        let lowered = socket.set_tos(0).is_ok();
+        let sent = self.general.send_to(bytes, to);
+        if lowered {
+            let _ = socket.set_tos(u32::from(net::DSCP_CLOCK) << 2);
+        }
+        sent
     }
 }
 
@@ -1953,6 +1987,7 @@ impl PtpService {
             general: general.try_clone()?,
             network,
             hardware,
+            general_marking: Mutex::new(()),
         });
 
         spawn_receiver(
