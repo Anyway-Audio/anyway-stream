@@ -44,12 +44,12 @@ sudo anyway phc sys --phc eth0            # or /dev/ptp0, or 0
 * The servo, by default `adaptive` (anyway-ptp-servo's `AdaptiveServo`):
   a bank of Kalman filters, from an OCXO's wander to a hot Pi's, steering
   from whichever has lately predicted the readings best, so no
-  `--oscillator` is needed and a clock whose wander changes as it warms
-  is followed. Replayed on the six recorded runs of a Raspberry Pi 5
-  (2026-12-21, 1 Hz), its p99 is at or under phc2sys's PI servo's in
-  each, where the Kalman servo with the crystal model had 130 and 160 ns
-  against PI's 92 and 59 while the board warmed (`anyway-servo replay`;
-  the figures are in anyway-ptp-servo's RESULTS.md, "The system clock").
+  `--oscillator` is needed and a clock whose frequency changes suddenly
+  is followed. In two recorded runs of a Raspberry Pi 5 with such a
+  change (2026-12-21, 1 Hz, replayed), the Kalman servo with the crystal
+  model had a p99 of 130 and 160 ns, phc2sys's PI servo 92 and 59, and
+  this one 83 and 56 (anyway-ptp-servo's RESULTS.md, "The system
+  clock", in Anyway Base).
   `--servo kalman` and `--servo pi` are the others.
 * Steers the system clock through `clock_adjtime`: the frequency each
   update (at most 500 ppm, the kernel's limit), and a step when the first

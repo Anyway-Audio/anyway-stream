@@ -215,6 +215,10 @@ impl Default for Oscillator {
 /// A servo of the kind asked for, with the step policy given, starting
 /// from the frequency adjustment set now. The Kalman servo models
 /// `oscillator`.
+///
+/// # Panics
+///
+/// With a [`ServoKind`] newer than this crate knows.
 pub fn make_servo(
     kind: ServoKind,
     steps: StepPolicy,
@@ -245,6 +249,9 @@ pub fn make_servo(
             source,
             current_freq_ppb,
         )),
+        // `ServoKind` may grow in a later Anyway Base. Another servo in
+        // its place would steer a clock in a way nobody asked for.
+        other => unimplemented!("the {} servo", other.name()),
     }
 }
 

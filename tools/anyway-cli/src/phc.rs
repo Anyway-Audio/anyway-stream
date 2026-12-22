@@ -116,9 +116,7 @@ pub struct SysArgs {
     /// Stop after this many seconds (default: until Ctrl-C)
     #[arg(long)]
     seconds: Option<f64>,
-    /// The servo. adaptive (the default) needs no --oscillator; on the
-    /// bench's recorded runs it follows a Raspberry Pi 5's system clock
-    /// at least as closely as phc2sys's PI, warm or not
+    /// The servo. adaptive (the default) needs no --oscillator
     #[arg(long, value_enum, default_value_t = ServoArg::Adaptive)]
     servo: ServoArg,
     /// The system clock's oscillator, for the Kalman servo's model:

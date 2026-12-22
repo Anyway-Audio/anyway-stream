@@ -114,3 +114,9 @@ path = "fuzz_targets/ptp_peer_delay.rs"
 test = false
 doc = false
 bench = false
+
+# Until Anyway Base releases 0.1.0-beta.8: its pull request 6, at one commit.
+# Nothing here can be released while this stands. To take it out: delete
+# this, the same lines in the root Cargo.toml, and allow-git in deny.toml.
+[patch.crates-io]
+anyway-ptp-servo = { git = "https://github.com/Anyway-Audio/anyway-base", rev = "0fe2457b326b3f074668a7374c44707c4a0fef5d" }

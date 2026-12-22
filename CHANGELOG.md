@@ -15,20 +15,16 @@ under them and stay as written.
 
 ### Changed: `anyway phc sys` follows the system clock more closely (adaptive servo)
 
-`anyway-ptp-servo`, `anyway-stream` and the `anyway` command.
+`anyway-stream` and the `anyway` command. The servo itself is in
+`anyway-ptp-servo` 0.1.0-beta.8, released from
+[Anyway Base](https://github.com/Anyway-Audio/anyway-base).
 
-- `anyway-ptp-servo` has a third servo, `AdaptiveServo`: a bank of
-  Kalman filters for clocks from an OCXO to a Raspberry Pi running hot,
-  steering from whichever has lately predicted the readings best, so it
-  needs no oscillator model. **Breaking** (`anyway-ptp-servo`, and
-  `anyway-stream`, which re-exports it): `ServoKind` has a new variant,
-  `Adaptive`.
-- `anyway phc sys` uses it by default (`--servo adaptive`; `kalman` and
-  `pi` as before). Replayed on the six recorded runs of a Pi 5 against
-  phc2sys, its p99 is at or under phc2sys's PI servo's in each; the
-  Kalman servo with one model had 130 and 160 ns where PI had 92 and 59
-  while the board warmed (anyway-ptp-servo's RESULTS.md, "The system
-  clock").
+- `anyway phc sys` steers with `anyway-ptp-servo`'s new adaptive servo by
+  default (`--servo adaptive`; `kalman` and `pi` as before). It needs no
+  oscillator model and follows a sudden change of the clock's frequency,
+  where the Kalman servo with one model fell behind.
+- **Breaking** (`anyway-stream`, which re-exports it): `ServoKind` has a
+  new variant, `Adaptive`, and is `#[non_exhaustive]`.
 - `anyway phc sys` and `anyway phc offset` take `--estimator mean`: the
   mean of a reading's brackets not stretched by an interrupt, in place
   of the narrowest (phc2sys's choice, still the default).
@@ -39,11 +35,6 @@ under them and stay as written.
   and `phc_tools::run::measure_with` hands them over, for
   `scripts/phc-read-noise.py`, which measures a card's reading noise for
   each estimator.
-- `anyway-servo replay` reads `anyway phc sys` status lines too and runs
-  the adaptive servo; `--oscillator` and `--steer` set the Kalman
-  servo's model. `anyway-servo bench` and `anyway_ptp_servo::bench`
-  compare the servos at several read rates on a system clock modelled
-  from the Pi 5 runs, with the true error known.
 - `docs/phc-perf-protocol.md`, `scripts/ptp-perf-compare.sh` and
   `scripts/ptp-perf-report.py`: interleaved runs of several
   configurations of `anyway phc sys` and phc2sys on one machine, judged

@@ -15,18 +15,14 @@
 //! * [`KalmanServo`]: the default. A two-state (offset, frequency) Kalman
 //!   filter with measurement noise and process noise estimated online,
 //!   outlier gating, and an uncertainty that grows honestly in holdover.
-//! * [`AdaptiveServo`]: a bank of Kalman filters for clocks of every
-//!   class, steering from the one that has lately predicted best, so no
-//!   oscillator model is given (`anyway phc sys`'s default).
 //! * [`DelayFilter`] and [`Exchange`]: from the four timestamps of IEEE
 //!   1588-2019 11.3 to a [`Sample`], with a moving median of the path delay
 //!   as ptp4l's default `delay_filter` does, so both servos see the same
 //!   offsets.
 //!
 //! With the `std` feature (on by default) the crate also has the simulator
-//! ([`sim`]), the figures of merit ([`metrics`]), the replay of recorded
-//! ptp4l, ts2phc, phc2sys and `anyway phc sys` logs ([`replay`]) and a
-//! system clock modelled from the bench's logs ([`bench`]); `RESULTS.md` holds the
+//! ([`sim`]), the figures of merit ([`metrics`]) and the replay of recorded
+//! ptp4l, ts2phc and phc2sys logs ([`replay`]); `RESULTS.md` holds the
 //! numbers, and the `anyway-servo` tool runs both.
 //!
 //! # Sign conventions
@@ -57,13 +53,10 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-pub mod adaptive;
 pub mod kalman;
 pub mod math;
 pub mod pi;
 
-#[cfg(feature = "std")]
-pub mod bench;
 #[cfg(feature = "std")]
 pub mod metrics;
 #[cfg(feature = "std")]
@@ -73,7 +66,6 @@ pub mod report;
 #[cfg(feature = "std")]
 pub mod sim;
 
-pub use adaptive::{AdaptiveConfig, AdaptiveServo};
 pub use kalman::{KalmanConfig, KalmanServo};
 pub use pi::{PiConfig, PiServo};
 
@@ -201,8 +193,6 @@ pub enum ServoKind {
     Pi,
     /// [`KalmanServo`].
     Kalman,
-    /// [`AdaptiveServo`].
-    Adaptive,
 }
 
 impl ServoKind {
@@ -211,7 +201,6 @@ impl ServoKind {
         match self {
             ServoKind::Pi => "PI",
             ServoKind::Kalman => "Kalman",
-            ServoKind::Adaptive => "adaptive",
         }
     }
 }

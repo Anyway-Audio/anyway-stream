@@ -16,24 +16,28 @@ From the six recorded runs of 2026-12-21 (a Pi 5, `PTP_SYS_OFFSET_EXTENDED`,
 through `anyway-servo replay`, and from the clock modelled on them
 (`anyway-servo bench`; anyway-ptp-servo's RESULTS.md, "The system clock"):
 
-* The errors are Gaussian: p99 is 2.3 to 2.6 times the RMS, and no
-  reading's bracket was wider than usual after the first seconds (24 of
-  3600 judge readings off the 1037 / 1055 / 1056 ns modes, all at the
-  start). So the tail is the RMS, not outliers or late readings, and
+* What sets the RMS while the clock is quiet is the reading noise (white,
+  18 to 19 ns per reading) against the clock's wander (random-walk FM
+  about 1.75 × 10⁻⁹ at 1 s). phc2sys's PI passes most of each reading's
+  noise into the clock; at 1 Hz no servo can do much better: a Kalman
+  filter told the true model has a p99 of 42 ns where PI has 51
+  (modelled), and the adaptive servo 43.
+* What makes the tail is sudden changes of the clock's frequency. In
+  each of the four `anyway phc sys` runs there is an episode of about
+  five readings whose brackets are some 55 ns narrower (1000 for 1055
+  ns), and the clock changes frequency by several tens of ppb within it.
+  The largest errors of set 1's two runs, of every servo, are there.
+  The cause is not known: temperature and CPU clock were not recorded.
+  phc2sys's two runs had none, so those runs did not compare tails
+  fairly. The bracket's middle may also shift by up to half the change
+  of width while it lasts, and no judge here would see that.
+* No reading was late: the widest of 3600 judge brackets is 1074 ns. So
   scheduling (SCHED_FIFO, CPU affinity) has nothing to remove at this
   load; step 4 checks it under load.
-* What sets the RMS is the reading noise (white, 18 ns per reading:
-  TDEV 18 / 12.6 / 10.5 ns at 1 / 2 / 4 s) against the clock's wander
-  (random-walk FM about 1.75 × 10⁻⁹ at 1 s, more while the board warms).
-  phc2sys's PI passes most of each reading's noise into the clock; at
-  1 Hz no servo can do much better: a Kalman filter told the true model
-  has a p99 of 42 ns where PI has 51 (modelled), and the adaptive servo
-  43.
-* In 540 samples the p99 is the sixth largest: one disturbance of the
-  clock moves it (in one recorded run the five largest errors of both
-  servos are one event). The 66 against 60 ns of 2026-12-21 is inside
-  that noise (95 % bootstrap intervals 55 to 71 and 54 to 64). Hence
-  longer, repeated, interleaved runs here.
+* In 540 samples the p99 is the fifth or sixth largest, so one episode
+  sets it. The 66 against 60 ns of 2026-12-21 is within the noise (95 %
+  bootstrap intervals 55 to 71 and 54 to 64). Hence longer, repeated,
+  interleaved runs here.
 * The levers that remain are more information per second: reading more
   often (8 a second: p99 17 ns modelled, against 43 at 1 s) and, if each
   bracket's error is independent, the mean of a reading's brackets
@@ -46,7 +50,10 @@ at 16 readings a second and 18.8 at 1; the mean of the brackets' is 7.7
 and 8.5 ns per half of 12 (about 5.5 and 6.0 for a full reading of 24),
 the median's 10.9 and 11.5. The mean's TDEV at 16 a second falls as
 white noise (2.99 / 2.07 / 1.44 / 1.08 ns at 1 to 8 readings) until the
-wander shows from 32 readings. Both levers hold on that card.
+wander shows from 32 readings. Both levers hold on that card. (A half's
+7.7 ns and a full reading's TDEV of 3 ns do not fit independent
+brackets, which would give 5.5: the halves differ by more than chance,
+and why is not known.)
 
 Step 2 on the same Pi 5 (2026-12-22, 2 rounds of 600 s, `l1,a1,l8,a8m`;
 settling to 100 ns in 1 to 2 s for all four). Median / p99 / p99.9 / RMS
@@ -65,21 +72,25 @@ for the mean, step 1's TDEV at one reading): `l1` 16.8 / 18.6, `a1` 9.0 /
 two judges rank all four alike.
 
 **Can the mean judge flatter `a8m`?** `a8m` steers to the same
-estimator the mean judge uses. Three things bound what that can hide:
+estimator the mean judge uses, so in part, yes:
 
-* *Random errors are not shared.* The judge and the servo read in
-  different ioctl calls, tens of ms apart at least. Step 1's TDEV of
-  mean readings falls as white noise between readings 62.5 ms apart
-  (ratios 0.69, 0.70, 0.75 against 0.707), so the errors of two readings
-  are uncorrelated. A shared error would have to change more slowly than
-  about 0.5 s. Any such error is shared by every configuration and both
-  judges alike, since all read through the same driver, so it cannot
-  favour `a8m` over `l8`.
+* *Fast errors are not shared.* The judge and the servo read in
+  different ioctl calls. Step 1's TDEV of mean readings falls as white
+  noise from 62.5 ms to 0.5 s (ratios 0.69, 0.70, 0.75 against 0.707),
+  so errors that change that fast do not repeat from one reading to the
+  next.
+* *Slow errors are shared, and no bracket judge sees them.* A reading
+  error that drifts over seconds is followed by the servo and cancelled
+  in the judge. All configurations have this in common, but not equally:
+  a faster servo follows more of it, and `a8m` alone also follows what
+  is particular to the mean. So the mean judge's 3.2 ns is agreement
+  with that reading, not proof of 3 ns against the card's true time.
 * *A bias between the estimators* (the narrowest's middle against the
   mean's) would sit as a constant offset: `a8m` would read 0 by the mean
-  judge and the others `b`. The narrowest judge bounds it: `a8m`'s RMS
-  under it, 18.3 ns, is under that judge's own noise, so `|b|` is a few
-  ns at most. `ptp-perf-report.py` now measures `b` with no servo in it
+  judge and the others `b`. `a8m`'s RMS under the narrowest judge, 18.3
+  ns, is no more than that judge's own noise, so `|b|` is likely small,
+  but that noise is itself an estimate (0.9 ns above the RMS here) and
+  gives no sharp bound. `ptp-perf-report.py` now measures `b` with no servo in it
   (the narrowest less the mean on each judge reading) and prints each
   configuration's signed mean offset. Re-running the report on the
   existing directory gives it, with no new run.
@@ -234,6 +245,7 @@ sudo ts2phc ... -m > ts2phc.log
 Then, on any machine:
 
 ```sh
+# in a clone of https://github.com/Anyway-Audio/anyway-base
 cargo build --release -p anyway-ptp-servo
 target/release/anyway-servo replay ptp4l.log --source hw
 target/release/anyway-servo replay ptp4l-free.log --source hw --free-running

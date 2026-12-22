@@ -744,7 +744,7 @@ mod tests {
             "median: adaptive {adaptive:?}, PI {pi:?}"
         );
         assert!(adaptive.1 < pi.1, "p99: adaptive {adaptive:?}, PI {pi:?}");
-        // And on a clock wandering eight times as much (a Pi warming up).
+        // And on a clock wandering eight times as much (a Pi under changing load, say).
         let (mut adaptive, mut pi) = ((0.0, 0.0), (0.0, 0.0));
         for seed in 1..=8 {
             let a = wandering_clock(ServoKind::Adaptive, 14.0, 18.0, seed);
