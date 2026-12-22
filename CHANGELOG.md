@@ -13,6 +13,39 @@ under them and stay as written.
 
 ## Unreleased
 
+### Changed: the system-clock discipline is a crate of its own, `anyway-clock-discipline`
+
+`anyway-stream`'s `phc_tools::sys` (`SysSync`), `phc_tools::utc_offset`
+(TAI − UTC, the leap-second table), the oscillator models and
+`make_servo`, and `phc_tools::linux::SystemClock` (with
+`take_over_calls`, `taken_over_status`, `leap_status`) moved to the new
+`anyway-clock-discipline`, so that Anyway Clock's NTP daemon steers the
+system clock with the same code (the one-base rule). `phc_tools`
+re-exports all of it under the old paths. The new crate is on the
+workspace's version line and is not on crates.io yet; it is published
+before `anyway-stream` when it is (docs/RELEASING.md).
+
+Added with it, for NTP:
+
+- `SysConfig` has two new fields, `source` (the stamps: hardware, the
+  default, or software) and `tuning` (`Tuning::Ptp`, the default, or
+  `Tuning::Ntp`); a `SysConfig { .. }` literal without
+  `..SysConfig::default()` no longer builds (a breaking change to
+  `anyway-stream`'s API, allowed before the release candidates).
+  `SysConfig::ntp(poll_s)` gives NTP's settings: UTC, software stamps, a
+  step only on the first decision and only past 128 ms, holdover after
+  three polls.
+- `SysSync::set_interval` and `interval_s`: NTP's poll interval changes.
+- `Method::Ntp` and `Method::Pps`, readings from an NTP exchange and a
+  pulse per second.
+- `Tuning::Ntp` steers an offset out over two intervals rather than four.
+  `anyway-ptp-servo`'s simulator has an NTP exchange (`sim::Mode::Ntp`,
+  `sim::ntp_scenario`, `ntp_lan`, `ntp_internet`), and
+  `tests/ntp_polls.rs` checks the Kalman servo at 64 s, 256 s and 1024 s
+  polls: no step after warm-up, an RMS error at or below the PI
+  servo's, and its stated uncertainty holding for at least 90 % of
+  samples. Simulated only; not yet measured on hardware.
+
 ### Added: `anyway ptp sys`, the system clock on a PTP leader's time (ptp4l's role)
 
 `anyway-stream` and the `anyway` command. Linux only.

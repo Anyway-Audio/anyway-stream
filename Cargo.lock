@@ -183,6 +183,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "anyway-clock-discipline"
+version = "0.1.0-beta.7"
+dependencies = [
+ "anyway-ptp-servo",
+ "libc",
+]
+
+[[package]]
 name = "anyway-dns"
 version = "0.1.0-beta.4"
 dependencies = [
@@ -202,6 +210,7 @@ version = "0.1.0-beta.7"
 dependencies = [
  "aes",
  "aes-gcm",
+ "anyway-clock-discipline",
  "anyway-dns",
  "anyway-ptp-servo",
  "anyway-stream-proto",

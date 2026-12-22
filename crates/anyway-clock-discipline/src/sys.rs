@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Chase Fiore
 
-//! The system clock kept in step with a PHC, with no I/O: [`SysSync`]
-//! takes readings of the PHC against the system clock ([`Reading`]) and
-//! answers with [`Action`]s for the system clock and a [`SysStatus`].
+//! The system clock kept in step with a reference, with no I/O:
+//! [`SysSync`] takes readings of the reference against the system clock
+//! ([`Reading`]) and answers with [`Action`]s for the system clock and a
+//! [`SysStatus`]. The reference is a PHC (the reading's `phc_ns`), a PTP
+//! follower's time, an NTP server's ([`Method::Ntp`]) or a pulse per
+//! second ([`Method::Pps`]); the names say PHC, as it was first written
+//! for one.
 //!
 //! The offset handed to the servo is the system clock less the PHC's
 //! time on the system clock's timescale (UTC): on a PHC that keeps TAI,
@@ -16,8 +20,8 @@
 
 use anyway_ptp_servo::{Sample, Servo, ServoKind, ServoState, StampSource, StepPolicy};
 
-use super::utc_offset::UtcOffset;
-use super::{make_servo, Action, Oscillator, Recent, Timescale};
+use crate::utc_offset::UtcOffset;
+use crate::{make_servo_tuned, Action, Oscillator, Recent, Timescale, Tuning};
 
 /// How a reading was made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,10 +34,17 @@ pub enum Method {
     /// `PTP_SYS_OFFSET`: system clock read by the kernel around the
     /// driver's read of the card's clock.
     Basic,
-    /// A PTP follower's time ([`super::ptp_sys`]): the time it has fitted
+    /// A PTP follower's time (Stream's `phc_tools::ptp_sys`): the time it has fitted
     /// to the leader's Syncs, on the local clock, read between two
     /// readings of the local clock around one of the system clock.
     Follower,
+    /// An NTP exchange (RFC 5905 section 8): `phc_ns` is the server's
+    /// time at `sys_ns`, from the exchange's offset, and `window_ns` its
+    /// round-trip delay (the offset is known to within half of it).
+    Ntp,
+    /// A pulse per second stamped on the system clock: `phc_ns` is the
+    /// second it marks.
+    Pps,
 }
 
 impl Method {
@@ -44,6 +55,8 @@ impl Method {
             Method::Extended => "extended",
             Method::Basic => "basic",
             Method::Follower => "ptp",
+            Method::Ntp => "ntp",
+            Method::Pps => "pps",
         }
     }
 }
@@ -111,6 +124,12 @@ pub struct SysConfig {
     pub locked_count: usize,
     /// Readings failing for this long, s: holdover.
     pub holdover_after_s: f64,
+    /// How the readings are stamped, for the servo's starting
+    /// measurement noise: hardware (a PHC read against the system clock,
+    /// the default) or software (NTP over a kernel-stamped socket).
+    pub source: StampSource,
+    /// The Kalman servo's settings for the readings' rate.
+    pub tuning: Tuning,
 }
 
 impl Default for SysConfig {
@@ -130,6 +149,34 @@ impl Default for SysConfig {
             locked_within_ns: 2_000.0,
             locked_count: 4,
             holdover_after_s: 3.0,
+            source: StampSource::Hardware,
+            tuning: Tuning::Ptp,
+        }
+    }
+}
+
+impl SysConfig {
+    /// The settings for an NTP client polling every `poll_s` seconds: the
+    /// system clock's own timescale (UTC), software stamps, the servo set
+    /// for NTP's polls ([`Tuning::Ntp`]), a step only on the first
+    /// decision and only past 128 ms (NTP's step threshold, RFC 5905
+    /// section 11.3 `STEPT`), locked within 1 ms, and holdover after
+    /// three polls without an answer.
+    pub fn ntp(poll_s: f64) -> SysConfig {
+        let d = SysConfig::default();
+        SysConfig {
+            timescale: Timescale::Utc,
+            steps: StepPolicy {
+                first_step_threshold_ns: 128_000_000.0,
+                step_threshold_ns: 0.0,
+                ..d.steps
+            },
+            interval_s: poll_s,
+            locked_within_ns: 1_000_000.0,
+            holdover_after_s: 3.0 * poll_s,
+            source: StampSource::Software,
+            tuning: Tuning::Ntp,
+            ..d
         }
     }
 }
@@ -207,12 +254,13 @@ impl SysSync {
     /// A discipline, the system clock's frequency adjustment set now being
     /// `current_freq_ppb`.
     pub fn new(cfg: SysConfig, current_freq_ppb: f64) -> Self {
-        let mut servo = make_servo(
+        let mut servo = make_servo_tuned(
             cfg.servo,
             cfg.steps,
-            StampSource::Hardware,
+            cfg.source,
             cfg.oscillator,
             current_freq_ppb,
+            cfg.tuning,
         );
         servo.set_interval(cfg.interval_s);
         SysSync {
@@ -248,7 +296,7 @@ impl SysSync {
             local_ns: r.sys_ns,
             offset_ns: offset as f64,
             delay_ns: None,
-            source: StampSource::Hardware,
+            source: self.cfg.source,
         });
         let mut actions = Vec::new();
         let mut after = offset as f64;
@@ -310,7 +358,7 @@ impl SysSync {
     }
 
     /// Takes a reading with TAI − UTC as it was at the reading's PHC time
-    /// (`utc_offset`; see [`super::utc_offset::LeapTable::at_tai`]). The
+    /// (`utc_offset`; see [`crate::utc_offset::LeapTable::at_tai`]). The
     /// system clock is never stepped for a leap second here: the kernel
     /// inserts or deletes it, armed beforehand. A reading where the figure
     /// changed, or `near_leap` (within a second or two of a leap second's
@@ -336,12 +384,13 @@ impl SysSync {
     /// next decision is a first one (a step past the first threshold).
     pub fn restart(&mut self) {
         let freq = self.servo.freq_ppb();
-        self.servo = make_servo(
+        self.servo = make_servo_tuned(
             self.cfg.servo,
             self.cfg.steps,
-            StampSource::Hardware,
+            self.cfg.source,
             self.cfg.oscillator,
             freq,
+            self.cfg.tuning,
         );
         self.servo.set_interval(self.cfg.interval_s);
         self.recent.clear();
@@ -350,6 +399,17 @@ impl SysSync {
         if self.state != SysState::Starting {
             self.state = SysState::Locking;
         }
+    }
+
+    /// The time between readings changed (NTP's poll interval, say), s.
+    pub fn set_interval(&mut self, interval_s: f64) {
+        self.cfg.interval_s = interval_s;
+        self.servo.set_interval(interval_s);
+    }
+
+    /// The time between readings, s.
+    pub fn interval_s(&self) -> f64 {
+        self.cfg.interval_s
     }
 
     /// The configuration's step policy.
@@ -496,7 +556,7 @@ mod tests {
 
     #[test]
     fn the_kernel_s_leap_second_is_not_seen_by_the_servo() {
-        use crate::phc_tools::utc_offset::LeapTable;
+        use crate::utc_offset::LeapTable;
         // A leap second inserted at L: TAI − UTC 37 → 38.
         const NS: i64 = 1_000_000_000;
         let l = 2_000_000_000_i64;
@@ -682,5 +742,68 @@ mod tests {
         assert_eq!(sync.status().state, SysState::Holdover);
         assert!(sync.failed(14.0).is_empty());
         assert_eq!(sync.status().failures, 5);
+    }
+
+    /// A closed loop at NTP's polls: a system clock 0.5 s fast and 20 ppm
+    /// fast is stepped once, then held by frequency alone.
+    #[test]
+    fn an_ntp_client_steps_once_then_slews() {
+        for kind in [ServoKind::Kalman, ServoKind::Pi] {
+            let poll = 64.0;
+            let mut sync = SysSync::new(
+                SysConfig {
+                    servo: kind,
+                    ..SysConfig::ntp(poll)
+                },
+                0.0,
+            );
+            assert_eq!(sync.interval_s(), poll);
+            // The system clock's error, ns, and its frequency error, ppb.
+            let mut error_ns = 500_000_000.0f64;
+            let natural_ppb = 20_000.0;
+            let mut set_ppb = 0.0;
+            let mut steps = 0;
+            let mut last = 0.0;
+            for k in 0..200i64 {
+                let true_ns = 1_800_000_000_000_000_000 + k * 64_000_000_000;
+                let sys_ns = true_ns + error_ns.round() as i64;
+                for a in sync.reading(Reading {
+                    sys_ns,
+                    phc_ns: true_ns,
+                    window_ns: 300_000,
+                    method: Method::Ntp,
+                }) {
+                    match a {
+                        Action::Step(by) => {
+                            error_ns += by as f64;
+                            steps += 1;
+                            assert!(k < 3, "{kind:?}: a step at poll {k}");
+                        }
+                        Action::SetFrequency(ppb) => set_ppb = ppb,
+                    }
+                }
+                error_ns += (natural_ppb + set_ppb) * poll;
+                last = error_ns;
+            }
+            assert_eq!(steps, 1, "{kind:?}");
+            assert!(last.abs() < 1_000.0, "{kind:?}: {last} ns at the end");
+            assert_eq!(sync.status().state, SysState::Locked, "{kind:?}");
+            assert_eq!(sync.status().method.map(Method::name), Some("ntp"));
+        }
+    }
+
+    /// A poll interval that changes reaches the servo.
+    #[test]
+    fn the_interval_follows_the_poll() {
+        let mut sync = SysSync::new(SysConfig::ntp(64.0), 0.0);
+        sync.set_interval(1024.0);
+        assert_eq!(sync.interval_s(), 1024.0);
+        sync.restart();
+        assert_eq!(sync.interval_s(), 1024.0);
+        let n = SysConfig::ntp(256.0);
+        assert_eq!(n.holdover_after_s, 768.0);
+        assert_eq!(n.timescale, Timescale::Utc);
+        assert_eq!(n.source, StampSource::Software);
+        assert_eq!(n.steps.step_threshold_ns, 0.0);
     }
 }

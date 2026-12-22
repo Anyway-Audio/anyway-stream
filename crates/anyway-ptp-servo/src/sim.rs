@@ -292,6 +292,18 @@ pub enum Mode {
         /// Jitter of the pulse and its stamp, ns.
         jitter_ns: f64,
     },
+    /// An NTP client/server exchange (RFC 5905 section 8): the request
+    /// leaves at the tick, the server answers `turnaround_ns` after it
+    /// arrives, and the sample is the exchange's own offset and delay
+    /// (no delay filter: NTP's clock filter is upstream of the servo).
+    Ntp {
+        /// The client's stamps (kernel software stamps on a host).
+        client: StampNoise,
+        /// The server's stamps.
+        server: StampNoise,
+        /// Time in the server between its receive and transmit stamps, ns.
+        turnaround_ns: f64,
+    },
 }
 
 /// Something that happens during a run.
@@ -549,6 +561,80 @@ pub fn standard_scenarios() -> Vec<Scenario> {
     v
 }
 
+/// The system clock of a Raspberry Pi, as Stream's `phc_tools` models it
+/// (measured on a Pi 5 against its PHC, 2026-12-21, to 128 s): white FM
+/// 1e-9 and random-walk FM 3e-9 at 1 s, 15 ppm off. Beyond 128 s the
+/// figures are an extrapolation: UNVERIFIED.
+pub fn pi_system_clock() -> Oscillator {
+    Oscillator {
+        name: "Pi system clock",
+        y0_ppb: 15_000.0,
+        wfm_adev_1s: 1e-9,
+        rwfm_adev_1s: 3e-9,
+        aging_ppb_per_s: 0.0,
+        temp_step: None,
+    }
+}
+
+/// A host's system clock disciplined by NTP at a poll interval of
+/// `poll_s` seconds over `network` (model values), for the NTP daemon's
+/// question: does the servo hold at NTP's long intervals? Not part of
+/// [`standard_scenarios`] (and so not of `RESULTS.md`).
+pub fn ntp_scenario(
+    name: &'static str,
+    description: &'static str,
+    poll_s: f64,
+    network: Network,
+) -> Scenario {
+    let mut s = base(name, description);
+    s.interval_s = poll_s;
+    s.duration_s = 400.0 * poll_s;
+    s.warmup_s = 60.0 * poll_s;
+    s.source = StampSource::Software;
+    s.oscillator = pi_system_clock();
+    s.stated = pi_system_clock();
+    s.network = network;
+    s.mode = Mode::Ntp {
+        client: StampNoise::software(),
+        server: StampNoise::software(),
+        turnaround_ns: 20_000.0,
+    };
+    s.initial_offset_ns = 5_000_000.0;
+    s
+}
+
+/// An NTP server on the same LAN: 100 µs each way, exponential delay
+/// variation of mean 20 µs.
+pub fn ntp_lan() -> Network {
+    Network {
+        base_delay_ns: 100_000.0,
+        asymmetry_ns: 0.0,
+        pdv_down: Pdv::Exponential { mean_ns: 20_000.0 },
+        pdv_up: Pdv::Exponential { mean_ns: 20_000.0 },
+        sync_loss: 0.0,
+        delay_loss: 0.0,
+    }
+}
+
+/// An NTP server across the internet: 10 ms each way, 200 µs of
+/// asymmetry, exponential delay variation of mean 1 ms with 2 % bursts of
+/// mean 20 ms, 1 % of exchanges lost.
+pub fn ntp_internet() -> Network {
+    let pdv = Pdv::Bursty {
+        mean_ns: 1_000_000.0,
+        burst_p: 0.02,
+        burst_mean_ns: 20_000_000.0,
+    };
+    Network {
+        base_delay_ns: 10_000_000.0,
+        asymmetry_ns: 200_000.0,
+        pdv_down: pdv,
+        pdv_up: pdv,
+        sync_loss: 0.01,
+        delay_loss: 0.0,
+    }
+}
+
 /// Runs a scenario with a servo, from a seed.
 pub fn run(sc: &Scenario, servo: &mut dyn Servo, seed: u64) -> Trace {
     let mut rng = Rng::new(seed);
@@ -568,7 +654,7 @@ pub fn run(sc: &Scenario, servo: &mut dyn Servo, seed: u64) -> Trace {
     let mut base_delay = sc.network.base_delay_ns;
     let mut filter = match sc.mode {
         Mode::Ptp { delay_window, .. } => DelayFilter::new(delay_window),
-        Mode::Pps { .. } => DelayFilter::new(1),
+        Mode::Pps { .. } | Mode::Ntp { .. } => DelayFilter::new(1),
     };
     let mut fired = vec![false; sc.events.len()];
     let mut outage_open: Option<f64> = None;
@@ -619,6 +705,35 @@ pub fn run(sc: &Scenario, servo: &mut dyn Servo, seed: u64) -> Trace {
                     delay_ns: None,
                     source: sc.source,
                 }),
+                Mode::Ntp {
+                    client,
+                    server,
+                    turnaround_ns,
+                } => {
+                    let net = sc.network;
+                    if rng.chance(net.sync_loss) || rng.chance(net.delay_loss) {
+                        None
+                    } else {
+                        let down =
+                            base_delay + net.asymmetry_ns / 2.0 + net.pdv_down.draw(&mut rng);
+                        let up = base_delay - net.asymmetry_ns / 2.0 + net.pdv_up.draw(&mut rng);
+                        // T1 and T4 on the local clock, T2 and T3 on the
+                        // leader's, all in true time from the tick.
+                        let t1 = theta + client.tx(&mut rng);
+                        let t2 = down + leader_offset + server.rx(&mut rng);
+                        let t3 = down + turnaround_ns + leader_offset + server.tx(&mut rng);
+                        let t4 = down + turnaround_ns + up + theta + client.rx(&mut rng);
+                        // Local minus leader: the negative of RFC 5905's theta.
+                        let offset = ((t1 - t2) + (t4 - t3)) / 2.0;
+                        let delay = (t4 - t1) - (t3 - t2);
+                        Some(Sample {
+                            local_ns: t_ns + theta as i64,
+                            offset_ns: offset,
+                            delay_ns: Some(delay),
+                            source: sc.source,
+                        })
+                    }
+                }
                 Mode::Ptp {
                     follower, leader, ..
                 } => {

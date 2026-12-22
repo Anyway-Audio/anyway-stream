@@ -17,6 +17,9 @@ anyway-stream-proto = { path = "../anyway-stream-proto", version = "=0.1.0-beta.
 anyway-dns = { path = "../anyway-dns", version = "=0.1.0-beta.4", features = ["std"] }
 # The clock servos of `anyway phc sys` and `anyway phc gnss` (phc_tools).
 anyway-ptp-servo = { path = "../anyway-ptp-servo", version = "=0.1.0-beta.7" }
+# The system-clock discipline, leap table and clock_adjtime (phc_tools
+# re-exports them), shared with Anyway Clock's NTP daemon.
+anyway-clock-discipline = { path = "../anyway-clock-discipline", version = "=0.1.0-beta.7" }
 socket2 = { version = "0.5", features = ["all"] }
 if-addrs = "0.16"
 # The SRTP packet transform (feature `srtp`, off by default): AES-128-GCM
