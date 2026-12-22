@@ -715,12 +715,20 @@ fn run_ptp_sys_with(
     let mut said = None;
     let mut why_said = None;
     let mut changes_said = 0;
+    let mut events = 0;
     let start = Instant::now();
     let mut next = start;
     let result = (|| -> io::Result<()> {
         while !stop.load(Ordering::Relaxed) && o.duration.is_none_or(|d| start.elapsed() < d) {
             let f = followed(&service);
             let clocks = crate::net::read_clocks();
+            // (The clock itself says a refused grandmaster once, and
+            // again no sooner than a minute later.)
+            for timed in service.events(&mut events) {
+                if let Some(said) = refused_note(&timed.event) {
+                    note(&said);
+                }
+            }
             // After the two were read: a sleep before them is seen here.
             if let Some(slept) = gate.hold(service.status().resumes) {
                 ptp.slept(slept);
@@ -779,6 +787,18 @@ fn run_ptp_sys_with(
     leap.finish();
     drop(service);
     result.map(|()| ptp.status())
+}
+
+/// What to say of an event of the follower's clock, if anything: a
+/// grandmaster that [`PtpConfig::allowed_grandmasters`] refused.
+fn refused_note(event: &crate::ordinary_clock::PtpEvent) -> Option<String> {
+    match event {
+        crate::ordinary_clock::PtpEvent::GrandmasterRefused { grandmaster } => Some(format!(
+            "grandmaster {grandmaster} is not on the allow-list \
+             (--ptp-allowed-grandmaster): not followed"
+        )),
+        _ => None,
+    }
 }
 
 /// Runs its closure when dropped: at the end of a function however it
@@ -1098,6 +1118,20 @@ mod tests {
             edge,
             ..PulseConfig::default()
         }
+    }
+
+    /// A grandmaster the allow-list refused is said, by its identity and
+    /// with the option that lists it; no other event is.
+    #[test]
+    fn a_grandmaster_refused_by_the_allow_list_is_said() {
+        use crate::ordinary_clock::PtpEvent;
+        use anyway_stream_proto::ptp::ClockIdentity;
+        let grandmaster = ClockIdentity([0x00, 0x1d, 0xc1, 0xff, 0xfe, 0x12, 0x34, 0x56]);
+        let said = refused_note(&PtpEvent::GrandmasterRefused { grandmaster }).expect("said");
+        assert!(said.contains("00-1D-C1-FF-FE-12-34-56"), "{said}");
+        assert!(said.contains("allow-list"), "{said}");
+        assert!(said.contains("not followed"), "{said}");
+        assert_eq!(refused_note(&PtpEvent::MasterLost { grandmaster }), None);
     }
 
     /// Review of #161, 4. A panic in the loop must not leave the kernel

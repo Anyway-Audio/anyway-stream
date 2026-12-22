@@ -11,6 +11,8 @@ use clap::Args;
 
 use crate::phc::{parse_oscillator, ServoArg, UtcArgs};
 use anyway_stream::phc_tools::Oscillator;
+use anyway_stream::proto::ptp::ClockIdentity;
+use anyway_stream::ptp_service::AllowedGrandmasters;
 
 /// `anyway ptp sys`.
 #[derive(Args, Debug)]
@@ -65,6 +67,15 @@ pub struct PtpSysArgs {
     /// step, or the first 4 readings) may step any distance. 0: no limit
     #[arg(long, value_name = "MS", default_value_t = 1000.0)]
     max_step_ms: f64,
+    /// Follow only these grandmasters, by clock identity as the status
+    /// line prints it (`00-1D-C1-FF-FE-12-34-56`; `:` or nothing between
+    /// the bytes is read too). Repeat it, or separate with commas; at
+    /// most 64. Any other clock's Announce is ignored and said once.
+    /// Without it any grandmaster that wins the election is heard. The
+    /// identity is not authenticated: this stops a mistake or a clock
+    /// that does not know yours, not one that copies it
+    #[arg(long, value_name = "IDENTITY", value_delimiter = ',', value_parser = parse_identity)]
+    ptp_allowed_grandmaster: Vec<ClockIdentity>,
     #[command(flatten)]
     utc: UtcArgs,
 }
@@ -73,6 +84,46 @@ pub struct PtpSysArgs {
 /// own default (`Trust::default`).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const DEFAULT_UNTRACEABLE_LIMIT_MS: f64 = 1000.0;
+
+/// A clock identity as it is printed: 8 bytes in hexadecimal, with `-`,
+/// `:` or nothing between them, in any case.
+fn parse_identity(text: &str) -> Result<ClockIdentity, String> {
+    let bad = || {
+        format!(
+            "{text:?} is not a clock identity: 8 bytes in hexadecimal, as the status line \
+             prints a leader (00-1D-C1-FF-FE-12-34-56)"
+        )
+    };
+    let parts: Vec<&str> = if text.contains(['-', ':']) {
+        text.split(['-', ':']).collect()
+    } else if text.is_ascii() && text.len() == 16 {
+        (0..8).map(|k| &text[2 * k..2 * k + 2]).collect()
+    } else {
+        return Err(bad());
+    };
+    let mut id = [0u8; 8];
+    if parts.len() != id.len() {
+        return Err(bad());
+    }
+    for (byte, part) in id.iter_mut().zip(parts) {
+        if part.len() != 2 || !part.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(bad());
+        }
+        *byte = u8::from_str_radix(part, 16).map_err(|_| bad())?;
+    }
+    Ok(ClockIdentity(id))
+}
+
+/// The allow-list --ptp-allowed-grandmaster gives: none when it is not
+/// given, or why it cannot be held.
+fn allowed(args: &PtpSysArgs) -> Result<Option<AllowedGrandmasters>, String> {
+    if args.ptp_allowed_grandmaster.is_empty() {
+        return Ok(None);
+    }
+    AllowedGrandmasters::new(&args.ptp_allowed_grandmaster)
+        .map(Some)
+        .map_err(|e| format!("--ptp-allowed-grandmaster: {e}"))
+}
 
 /// The `anyway` flags `anyway ptp sys` refuses, as given.
 #[derive(Debug, Clone, Copy, Default)]
@@ -153,6 +204,9 @@ pub fn refusal(given: Refused, args: &PtpSysArgs) -> Option<String> {
             );
         }
     }
+    if let Err(why) = allowed(args) {
+        return Some(why);
+    }
     if !(args.interval > 0.0 && args.interval <= 16.0) {
         return Some("--interval is above 0 and at most 16 seconds".into());
     }
@@ -184,10 +238,14 @@ mod linux {
 
     pub fn run(
         interface: std::net::Ipv4Addr,
-        ptp: PtpConfig,
+        mut ptp: PtpConfig,
         a: &PtpSysArgs,
         stop: &AtomicBool,
     ) -> Result<()> {
+        ptp.allowed_grandmasters = super::allowed(a)?;
+        if let Some(list) = &ptp.allowed_grandmasters {
+            eprintln!("PTP: following only the grandmasters listed: {list:?}");
+        }
         let o = PtpSysOptions {
             interface,
             ptp,
@@ -422,5 +480,60 @@ mod tests {
             refusal(Refused::default(), &parse(&["x", "--step-limit-ms", "0"])),
             None
         );
+    }
+
+    /// The grandmasters allowed are given as their identity is printed
+    /// (`leader=` in the status line), in any case and with `-`, `:` or
+    /// nothing between the bytes; several by repeating the option or
+    /// with commas.
+    #[test]
+    fn allowed_grandmasters_are_read_as_they_are_printed() {
+        use anyway_stream::proto::ptp::ClockIdentity;
+        let id = ClockIdentity([0x00, 0x1d, 0xc1, 0xff, 0xfe, 0x12, 0x34, 0x56]);
+        assert_eq!(id.to_string(), "00-1D-C1-FF-FE-12-34-56");
+        for text in [
+            "00-1D-C1-FF-FE-12-34-56",
+            "00-1d-c1-ff-fe-12-34-56",
+            "00:1d:c1:ff:fe:12:34:56",
+            "001DC1FFFE123456",
+        ] {
+            assert_eq!(parse_identity(text), Ok(id), "{text}");
+        }
+        for bad in [
+            "",
+            "00-1D-C1-FF-FE-12-34",
+            "00-1D-C1-FF-FE-12-34-56-78",
+            "00-1D-C1-FF-FE-12-34-5G",
+            "0-01D-C1-FF-FE-12-34-56",
+            "00 1D C1 FF FE 12 34 56",
+            "001DC1FFFE12345",
+            "00-1D-C1-FF-FE-12-34-5\u{e9}",
+        ] {
+            let why = parse_identity(bad).expect_err(bad);
+            assert!(why.contains("8 bytes"), "{bad}: {why}");
+        }
+        // None given: no list, any grandmaster is heard.
+        assert_eq!(allowed(&parse(&["x"])), Ok(None));
+        let other = "02-00-00-FF-FE-00-00-01";
+        let a = parse(&[
+            "x",
+            "--ptp-allowed-grandmaster",
+            "00:1d:c1:ff:fe:12:34:56",
+            "--ptp-allowed-grandmaster",
+            &format!("{other},{other}"),
+        ]);
+        let list = allowed(&a).unwrap().expect("a list");
+        assert_eq!(list.as_slice().len(), 2);
+        assert!(list.contains(id));
+        assert!(list.contains(ClockIdentity([2, 0, 0, 0xff, 0xfe, 0, 0, 1])));
+        assert_eq!(refusal(Refused::default(), &a), None);
+        // More than the list holds: refused, with the figure.
+        let many: Vec<String> = (0..65)
+            .map(|k| format!("--ptp-allowed-grandmaster=02-00-00-FF-FE-00-00-{k:02X}"))
+            .collect();
+        let mut args = vec!["x"];
+        args.extend(many.iter().map(String::as_str));
+        let refused = refusal(Refused::default(), &parse(&args)).expect("refused");
+        assert!(refused.contains("at most 64"), "{refused}");
     }
 }
