@@ -214,6 +214,11 @@ impl Default for Oscillator {
 /// A servo of the kind asked for, with the step policy given, starting
 /// from the frequency adjustment set now. The Kalman servo models
 /// `oscillator`.
+///
+/// # Panics
+///
+/// For a kind added to `anyway-ptp-servo` after this version of
+/// `anyway-stream`.
 pub fn make_servo(
     kind: ServoKind,
     steps: StepPolicy,
@@ -235,6 +240,9 @@ pub fn make_servo(
             source,
             current_freq_ppb,
         )),
+        // A later anyway-ptp-servo may have more. Never another servo in
+        // place of the one asked for.
+        other => panic!("this version of anyway-stream does not make the servo {other:?}"),
     }
 }
 

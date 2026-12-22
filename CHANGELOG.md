@@ -90,7 +90,7 @@ under them and stay as written.
   from this repository, and so are the fuzz targets of their parsers
   (`rtp`, `sdp`, `sap`, `ptp`, `rtsp`, `pcm_decode`, `dns_wire`,
   `dns_message`) and their corpora, which went with them.
-- `anyway-stream` and `anyway-cli` require them as `0.1.0-beta.8` (that
+- `anyway-stream` and `anyway-cli` require them as `0.1.0-beta.9` (that
   version or any later `0.1`), no longer with `=`: Anyway Base promises
   that its frozen crates' APIs only grow within `0.1`, and checks it in
   CI. A program built on `anyway-stream` and on Anyway Control therefore
@@ -99,6 +99,10 @@ under them and stay as written.
   version of a shared crate needs no release here. Nothing changes in
   behaviour or in `anyway-stream`'s API (`anyway_stream::proto` and the
   re-exported `ServoKind` are the same items).
+- With 0.1.0-beta.9 of them, a description with no `a=ptime` is read as 48
+  frames a packet at 44.1 kHz (AES67-2023 7.2.1; it was 44), and a RAVENNA
+  name with a control character is refused. `phc_tools::make_servo` panics
+  for a `ServoKind` newer than it knows, rather than run another servo.
 - CI here no longer builds, lints, tests or fuzzes those three crates
   (Anyway Base's does, with the same gates), and the semver job blocks for
   no crate until the release candidates.
