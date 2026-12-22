@@ -24,6 +24,17 @@ layout 3:
   engine checks the owner, size, mark and version of what it maps.
 - The clock target stays bounded on read (±1000 ppm, slewed at 20 ppm a
   period), and only the authorised engine can write it.
+- The card's settings, the channel counts (`pdCh`) and the channel names
+  (`pdNm`), take changes only from programs of the console user, judged
+  the same way (the HAL's pid); others get `'!hog'`
+  (kAudioDevicePermissionsError).
+
+Only the shared memory (and those two settings) is gated. The card is
+still an ordinary Core Audio device: any user's program, a user in the
+background under fast user switching too, can play into it like any
+output, and, with microphone permission, record its input, through Core
+Audio as with any other device. What is kept to the console user is the
+engine's side: the rings, the ownership and the clock target.
 
 Root can still read any process's memory and any shared memory object.
 That is out of scope: an administrator is trusted with the Mac.
@@ -179,7 +190,12 @@ Where this is weak:
 
 - The plug-in trusts Core Audio for the pid. If coreaudiod ever passed a
   pid other than the asking client's, the gate would check the wrong
-  process.
+  process. That fails closed when the wrong pid is 0, coreaudiod's own, a
+  dead process, root or a process of another uid. It does not when the
+  wrong pid belongs to a process of the console user: that process's uid
+  passes, and the answer goes to whoever asked. (With the nonce, the
+  asker still needs the nonce it sent to read the answer, and it sent
+  one, so this does not help.)
 - If the HAL cached a custom property's value and served one client what
   it fetched for another, that client would get only the padded bytes
   (see the nonce above), not the name. The header says the pid "will
@@ -205,13 +221,16 @@ console user:
 - configd tells the plug-in when `State:/Users/ConsoleUser` changes
   (`SCDynamicStoreSetNotificationKeys` on a dispatch queue of the
   plug-in's own; under Core Audio's sandbox profile the registration
-  succeeds). The notification wakes the ticker, which then looks.
+  succeeds). The notification wakes the ticker, which then looks. If no
+  ticker runs (its thread could not start, or it died), the notification
+  looks and rotates by itself, on configd's queue.
 - The ticker also looks once in 24 wakes (about 2 s) in case a
   notification is missed, and at every wake if the notification could not
   be set up.
 - A `pdAc` request that finds a console user other than the one the name
-  went to is refused and wakes the ticker; the rotation is never done
-  inside a HAL request (only if no ticker runs). The card crate asks again
+  went to is refused and wakes the ticker; it does not rotate while a
+  ticker runs (only if none does), but it can wait for the plug-in's lock
+  while the ticker rotates (new memory, then at most 100 ms of draining). The card crate asks again
   for about 0.2 s, so the new user's engine attaches once the new memory
   is made.
 - Another uid (the login window's 0 too) is a change at once. An unknown
@@ -239,14 +258,30 @@ On a change:
    seed); the new memory has no owner and no clock target.
 
 Nothing written to the old memory is read after the swap, so an old
-engine that keeps writing there reaches nobody. If nobody had been given
+engine that keeps writing there reaches nobody. Until the swap, though,
+it is still the card's memory: between the switch and the cut-off
+(about 85 ms with configd's notification, at most about 2 s without it)
+the first user's engine still hears what the new user's programs play to
+the card, and its input still reaches them.
+
+If the new memory cannot be shared (an `shm_open` or `mmap` failure), the
+card carries on with private memory, which no engine can attach to, and
+tries to share again: after 1 s, then twice as long after each failure,
+up to a minute, on the ticker (or at a `pdAc` request if no ticker runs).
+Once shared, the new memory takes the private memory's place as in a
+rotation. If nobody had been given
 the name when the console changed, there is nothing to withdraw and the
 memory stays.
 
 Memory left under the old fixed name `/anyway-card` by an earlier plug-in
 is revoked (when it is `_coreaudiod`'s and a card region's size) and
 unlinked at Initialize, so an old engine still mapping it is told the
-card changed. Nothing new is made under that name.
+card changed. Then the plug-in makes the name again, empty and mode 0600,
+and keeps it: older engines open that name without checking its owner,
+so no other account may make it for them to map. It checks what it made
+(its own, mode 0600, empty; macOS gives the mode asked for and `fchmod`
+does nothing), and removes anything else. No card memory is ever shared
+under that name.
 
 ### The engine's checks
 
@@ -274,8 +309,9 @@ the target at all.
 
 The layout is now 3 (`LAYOUT_VERSION`), and `pdVr` says `layout 3-3`.
 
-- **An older engine with this plug-in** finds nothing under the old fixed
-  name and says the card is not installed. An older engine that was
+- **An older engine with this plug-in** finds only the empty 0600 object
+  under the old fixed name, which it cannot open, and says it cannot reach
+  the card's memory (permission denied). An older engine that was
   attached when the plug-in was replaced is told the card changed (the old
   memory is revoked), and then says the same.
 - **This engine with an older plug-in** asks for `pdAc`, is told there is
@@ -298,6 +334,8 @@ These cannot be shown without installing the plug-in:
   `arc4random_buf`, `SCDynamicStoreCopyConsoleUser`, `sysctl
   kern.proc.pid` and an exclusive `shm_open` worked, and `stat
   /dev/console` was refused (`Operation not permitted`).
+- That a program of another account gets `'!hog'` setting `pdCh` or
+  `pdNm`, and the console user's `anyway-card channels` still works.
 - That configd's console-user notification is delivered inside Core
   Audio's helper. Registration succeeds under the profile; delivery is
   unproven. Without it the cut-off waits for the safety look, at most

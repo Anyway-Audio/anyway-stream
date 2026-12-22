@@ -116,10 +116,17 @@ The card's memory goes to the engine of the user at the Mac's screen, and
 to nobody else. The design and its reasons are in
 `docs/design/card-access.md`; in short:
 
+- Only the shared memory is gated: the card is still an ordinary Core
+  Audio device, so any user's program can play into it, and record its
+  input with microphone permission, as with any device. The channel
+  counts (`pdCh`) and names (`pdNm`) take changes only from the console
+  user's programs (others get `'!hog'`, `ControlError::NotConsoleUser`).
 - The plug-in makes the memory under a new secret name each time it starts
   (`/anyway-card.` and 96 random bits), creates it exclusively and checks
   it. Nothing is shared under the old fixed name `/anyway-card`; memory an
-  earlier plug-in left there is withdrawn and removed.
+  earlier plug-in left there is withdrawn and removed, and the name is
+  then held by an empty object of the plug-in's, mode 0600, so nobody can
+  make it for an older engine.
 - The name is given only through the device's read-only property
   `pdAc` (global scope, element 0), and only to a process whose user is
   the console user. Each request carries 32 fresh random bytes as its
@@ -141,11 +148,13 @@ to nobody else. The design and its reasons are in
   user switching, or a log out and in), the plug-in makes new memory under
   a new name and withdraws the old: within one ticker wake (about 85 ms)
   of configd's notification of the change, at most about 2 s after it if
-  that notification never arrives (the ticker's safety look). The first user's engine sees
+  that notification never arrives (the ticker's safety look); until then
+  the first user's engine still hears what is played to the card. The first user's engine sees
   `Reconfigured` from its next ring call and `NotConsoleUser` from
   `reattach`; once the memory is withdrawn no audio played reaches it,
   and nothing it writes is played. The new user's engine attaches as usual.
-- An engine of layout 2 finds no card memory with this plug-in. This
+- An engine of layout 2 cannot open the card's memory with this plug-in
+  (the old name is held, mode 0600). This
   engine with a plug-in of layout 2 gets `AttachError::Version`.
 
 ## Measured (2026-12-12)

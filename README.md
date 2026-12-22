@@ -115,7 +115,7 @@ network", before running them on a network that carries live audio.
   --secondary-interface`, `anyway receive` of a duplicated stream), Class A
   or B; tested on loopback only, Anyway Stream to Anyway Stream.
 - **The sound cards:** the Core Audio card on macOS (its audio goes to the
-  engine of the user at the Mac's screen only) and the PipeWire card on Linux, alpha, on their own track; the
+  engine of the user at the Mac's screen only; the card itself is an ordinary Core Audio device for every user's programs) and the PipeWire card on Linux, alpha, on their own track; the
   Windows kernel driver is at stage 1, not linked to the engine.
 - **Not built:** encrypted (SRTP) streams (marked `!` in `discover`, refused
   by `receive`), unicast stream setup and unicast PTP, following PTP over

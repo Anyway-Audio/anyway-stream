@@ -26,7 +26,12 @@ under them and stay as written.
   answer is of use only to the request it was made for. When another user comes to the screen it makes
   new memory and withdraws the old in the audio path: within one ticker
   wake (about 85 ms) of configd's notification of the change, at most
-  about 2 s after it if that notification never arrives.
+  about 2 s after it if that notification never arrives (until then the
+  old engine still hears the card). Only the memory is gated: the card is
+  still an ordinary Core Audio device for every user's programs. The
+  channel counts and names take changes only from the console user's
+  programs (new `ControlError::NotConsoleUser`). The old fixed name is held
+  by an empty object of the plug-in's, mode 0600.
 - `Card::watch` and `Card::own` attach through `pdAc` and map only
   `_coreaudiod`'s memory. New `AttachError::NotConsoleUser` (another user
   is at the screen), `AttachError::Revoked` (the memory was withdrawn) and
