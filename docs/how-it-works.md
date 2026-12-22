@@ -304,8 +304,8 @@ have been built for but not run.
 ## PTP: where the defaults depart from AES67 and IEEE 1588
 
 By default Anyway Stream follows and serves PTP under the AES67 media
-profile with its own defaults. Five of them depart from AES67 Annex A
-or IEEE 1588-2019 on purpose:
+profile with its own defaults. These depart from AES67 Annex A
+or IEEE 1588-2019 on purpose (`--conformance strict` turns each off):
 
 | What | AES67 Annex A or IEEE 1588-2019 | Anyway Stream's default | Why |
 |---|---|---|---|
@@ -314,6 +314,7 @@ or IEEE 1588-2019 on purpose:
 | announceReceiptTimeout | 3 intervals (A.2.2) | 4 intervals, and never under 6 s | One or two lost Announces do not unseat a master, including one that announces every 2 s |
 | A better clock heard while another serves (9.3.3, Figure 33) | it goes to MASTER at the next state decision | it follows the master serving until locked, then takes over carrying that master's time on | The network's time does not step when a better clock joins |
 | A master-capable clock whose master has gone (9.2.6.12 expiry) | it may go to MASTER at once | `ServeGuard` keeps it from serving while a better clock heard lately may still be there: as long as a follower would hold that clock, and 48 s while fewer than two gaps of it are known; records go 64 s after its last Announce | Two clocks do not serve at once after a lost Announce or two |
+| The master followed announces worse than this clock (9.3.3) | this clock takes over at the first such Announce | it takes over at the second in a row | One bad Announce does not move the network (SMPTE ER 1009 5.11) |
 
 Both modes follow a master only once it has qualified (two Announces
 with distinct sequenceIds within four of its intervals, IEEE 1588-2019
@@ -340,8 +341,8 @@ Annex A's values instead:
   taken only once stated for a whole time-out);
 - domain 0, 8 Syncs a second, Delay_Req once a second.
 
-The two departures in serving (follow before taking over, and the
-guard) stay under `--aes67-defaults`. It is for `ptp`, `receive` and
+The three departures in serving (follow before taking over, the guard,
+and the second worse Announce) stay under `--aes67-defaults`. It is for `ptp`, `receive` and
 `send`; `card` and `--ptp-profile st2059-2` refuse it.
 
 Measured on 2026-12-20, between two processes over loopback in a

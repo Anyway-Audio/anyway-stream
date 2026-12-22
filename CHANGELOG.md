@@ -29,7 +29,8 @@ under them and stay as written.
   Announce; `Election` in `PtpConfig`, the three switch together in the
   setting's `--conformance` text but each is its own row), the AES67
   media profile with its Annex A defaults, `send` with TSMODE and
-  TSDELAY, `receive --sync-failure report` by default, and every flag
+  TSDELAY, `receive --sync-failure report` by default and no fall-back to
+  the stream's own timing when there is no PTP lock, and every flag
   that departs refused (exit status 2) with the override that allows it.
   When given, a status line names the setting, the departures in force
   and the residual ones strict cannot turn off yet.

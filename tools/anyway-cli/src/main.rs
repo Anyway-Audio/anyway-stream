@@ -115,6 +115,10 @@ fn stored_profile() -> PtpProfile {
 /// starts: this program's unless set.
 static PTP_ELECTION: std::sync::OnceLock<anyway_stream::ptp_service::Election> =
     std::sync::OnceLock::new();
+/// Whether `receive` may time a stream that names PTP from its own
+/// packets when there is no usable lock (`aes67.sync-fallback`), set from
+/// `--conformance` once.
+static SYNC_FALLBACK: AtomicBool = AtomicBool::new(true);
 /// Set from `--ptp-management` once, before any PTP service starts.
 static PTP_MANAGEMENT: AtomicBool = AtomicBool::new(true);
 
@@ -977,6 +981,7 @@ fn run(mut cli: Cli) -> Result<()> {
     }
     let choice = apply_conformance(&mut cli)?;
     let _ = PTP_ELECTION.set(choice.election);
+    SYNC_FALLBACK.store(!choice.sync_failure_report, Ordering::Relaxed);
     if let Command::Interfaces = cli.command {
         for (name, address) in net::interfaces() {
             println!(
@@ -1738,6 +1743,21 @@ fn why_words(why: &Why) -> String {
         Why::NoLock => "no PTP lock in 15 s".to_string(),
         other => other.to_string(),
     }
+}
+
+/// Why a stream that names PTP is not played when there is no usable lock
+/// and `--conformance` has `aes67.sync-fallback` off: it would be timed
+/// from its own packets instead (AES67-2023 4.0). A stream that was asked
+/// for so, or that names no PTP time to use, is not a fallback.
+fn fallback_refused(why: &Why, allowed: bool) -> Option<String> {
+    (!allowed && matches!(why, Why::NoLock | Why::NoisyLock { .. })).then(|| {
+        format!(
+            "{}, and the setting does not let the stream be timed from its own packets \
+             (AES67-2023 4.0, departure aes67.sync-fallback). To allow it, add \
+             aes67.sync-fallback=on to --conformance",
+            why_words(why)
+        )
+    })
 }
 
 /// How far behind its clock a receive reads a stream timed as
@@ -2920,6 +2940,9 @@ fn receive(
             }
         }
         Timing::Stream { why } => {
+            if let Some(refused) = fallback_refused(why, SYNC_FALLBACK.load(Ordering::Relaxed)) {
+                return Err(refused.into());
+            }
             eprintln!("Timing from the stream's own packets: {}.", why_words(why))
         }
         // A way of timing a newer library added.
@@ -7448,6 +7471,21 @@ mod tests {
         .err()
         .unwrap();
         assert!(refused.downcast_ref::<conformance::Refused>().is_some());
+    }
+
+    /// Strict does not play a stream without the PTP time it names: found
+    /// while writing the conformance statement, when strict turned off
+    /// only the later fallback (a sync failure), not the one at the start.
+    #[test]
+    fn strict_does_not_fall_back_to_stream_timing_without_a_lock() {
+        for why in [Why::NoLock, Why::NoisyLock { jitter_ns: 9e6 }] {
+            let said = fallback_refused(&why, false).expect("refused under strict");
+            assert!(said.contains("aes67.sync-fallback=on"), "{said}");
+            assert_eq!(fallback_refused(&why, true), None);
+        }
+        for why in [Why::Asked, Why::NoPtpNamed, Why::SenderMediaClock] {
+            assert_eq!(fallback_refused(&why, false), None);
+        }
     }
 
     #[test]
