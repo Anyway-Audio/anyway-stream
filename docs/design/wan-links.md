@@ -136,4 +136,28 @@ Both need phase 2 first. The address rule and the `--from` list are policy besid
 
 ## What was tested
 
-@@TESTED@@
+**In network namespaces**, with the `anyway` command itself, a router between the two ends and netem on it: `scripts/wan-lab.sh`. Stereo L24 both ways, one hour each, all at once on one machine that was also compiling, 2026-12-22. The recording at one end is compared sample by sample with the tone sent at the other.
+
+| Case | Asked for | Result |
+|---|---|---|
+| 0.5 % lost in bursts of 5, round trip 40 ms, Normal | No dropout | running |
+| 1 % lost in bursts of 10, and everything for 150 ms every 30 s, round trip 80 ms, Safe | No dropout | running |
+| One packet in twenty 40 ms ahead of the rest, Normal | No dropout; under 1 % asked for | running |
+| The path to one end 60 ms longer for half an hour, and back, Normal | Nothing heard | running |
+| The line cut for 100 ms, 1 s and 30 s, Normal | None, one gap, one gap; back within 2 s | running |
+| Half the rate the stream needs for 20 s, with a deep queue | Stops within 10 s, says why, starts again by itself | running |
+
+**In made-up time**, against a made-up path, on every system (`link_session::tests`): the first four cases, the cuts, and
+
+| Case | Result, in an hour of stream time |
+|---|---|
+| A sender 50 ppm fast that wanders by 1 ppm | The delay stays within 2 ms |
+| A longer path beyond the margin | One gap, one move |
+| Common time, and its loss | Within 1.5 ms of timestamp plus delay; no break when it is lost |
+| A far end that claims traceable time and runs 40 ppm fast | Not believed after a minute |
+
+Ten hours of the second case above gave one dropout.
+
+**Over loopback, through a relay** (`tests/link_relay.rs`): audio both ways with 2 % lost while the relay's port changes; a line too slow; a cut; strangers get no answer; public addresses refused; IPv6. **No allocation** on any of a running link's threads: `tests/link_no_alloc.rs`. **Fuzzing**: target `link`, 4 minutes, 395,672 inputs, no crash.
+
+**Not tested**: the real internet; two machines with crystals of their own; playing to a sound card over a link; whether a delay growing by 500 ppm can be heard; common time with real GNSS receivers; macOS and Windows beyond the tests that run in CI. UNVERIFIED until someone does.
