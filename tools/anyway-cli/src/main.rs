@@ -2208,6 +2208,7 @@ fn ptp(
     let mut peer_said = String::new();
     let mut quality_said = String::new();
     let mut card_said = (false, false);
+    let mut departures_said = None;
     while running(until) {
         std::thread::sleep(Duration::from_millis(50));
         // What happened, as it happens, then the lock it left.
@@ -2227,6 +2228,10 @@ fn ptp(
         println!("{}", ptp_serve_line(&status, service.link()));
         if measure {
             println!("{}", measure_line(&service, &status));
+        }
+        let uncertain = service.departure_stamps().uncertainty_ns;
+        if let Some(line) = departures_line(&mut departures_said, uncertain) {
+            println!("{line}");
         }
         if let Some(card) = service.hardware_status() {
             let now = (card.fallen_back, card.failing);
@@ -2296,8 +2301,37 @@ fn stamping_words(stamping: Timestamping, kernel: bool) -> String {
              arrival by {general}"
         ),
         _ => format!(
-            "event messages stamped on arrival by {general} and on departure by this program"
+            "event messages stamped on arrival by {general}, and on departure by the kernel \
+             where it does (Linux, with most drivers), else by this program"
         ),
+    }
+}
+
+/// What to say of departures timed by nothing better than their send call
+/// (`uncertain`: how far off they may be, ns): the first time, when it
+/// grows to twice what was `said`, and when it is over.
+fn departures_line(said: &mut Option<i64>, uncertain: Option<i64>) -> Option<String> {
+    match (*said, uncertain) {
+        (None, Some(ns)) => {
+            *said = uncertain;
+            Some(format!(
+                "departures are not stamped by the system or the network card: taken as the \
+                 middle of the send call, and may be off by up to {:.1} µs",
+                ns as f64 / 1e3
+            ))
+        }
+        (Some(before), Some(ns)) if ns >= before.saturating_mul(2) => {
+            *said = uncertain;
+            Some(format!(
+                "departures may now be off by up to {:.1} µs",
+                ns as f64 / 1e3
+            ))
+        }
+        (Some(_), None) => {
+            *said = None;
+            Some("departures are stamped by the system or the network card again".to_string())
+        }
+        _ => None,
     }
 }
 
@@ -2318,12 +2352,27 @@ fn measure_line(service: &PtpService, status: &ClockStatus) -> String {
         status.follower.jitter_ns,
         status.follower.drift_ppm,
     );
+    line.push_str(&format!(
+        " last_delay_ns={} negative_delays={}",
+        some(status.follower.last_path_delay_ns),
+        status.follower.negative_path_delays,
+    ));
+    let left = service.departure_stamps();
+    line.push_str(&format!(
+        " tx_card={} tx_kernel={} tx_middle={} tx_dropped={} tx_uncertainty_ns={}",
+        left.card,
+        left.kernel,
+        left.middle,
+        left.dropped,
+        some(left.uncertainty_ns),
+    ));
     if status.peer_delay.mechanism == DelayMechanism::P2P {
         line.push_str(&format!(
-            " link_delay_ns={} last_link_delay_ns={} neighbor_rate_ppm={} \
+            " link_delay_ns={} last_link_delay_ns={} negative_link_delays={} neighbor_rate_ppm={} \
              pdelay_multiple={} pdelay_held={} pdelay_clean_needed={}",
             some(status.peer_delay.mean_link_delay_ns),
             some(status.peer_delay.last_link_delay_ns),
+            status.peer_delay.negative_link_delays,
             status
                 .peer_delay
                 .neighbor_rate_ratio
@@ -5605,6 +5654,21 @@ mod tests {
             assert!(cli.no_serve, "{command:?}");
         }
         assert!(parsed(&["--no-serve", "--grandmaster", "card"]).is_err());
+    }
+
+    #[test]
+    fn a_departure_nothing_stamped_is_said_with_its_uncertainty() {
+        let mut said = None;
+        assert_eq!(departures_line(&mut said, None), None);
+        let first = departures_line(&mut said, Some(3_200)).unwrap();
+        assert!(first.contains("up to 3.2 µs"), "{first}");
+        // Not again for a little more; again at twice as much; and its end.
+        assert_eq!(departures_line(&mut said, Some(5_000)), None);
+        assert!(departures_line(&mut said, Some(6_400))
+            .unwrap()
+            .contains("6.4 µs"));
+        assert!(departures_line(&mut said, None).unwrap().contains("again"));
+        assert_eq!(departures_line(&mut said, None), None);
     }
 
     #[test]

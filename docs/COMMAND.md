@@ -285,7 +285,7 @@ allowed to (see `--grandmaster`, `--no-serve`).
 | Flag | Default | Meaning |
 |---|---|---|
 | `--seconds <N>` | until Ctrl-C | Stop after this many seconds of real time. |
-| `--measure` | off | Also print one line a second of `key=value` measurements for a script: `stamping` (`hardware`, `kernel` or `software`), `offset_ns` (the last Sync from the time followed), `delay_ns`, `jitter_ns`, `drift_ppm`, and with hardware stamps the card's (`card_offset_ns`, `card_freq_ppb`, `tx_missed`, `rx_unstamped`, `cross_window_ns`, ...). `-` where there is no value. |
+| `--measure` | off | Also print one line a second of `key=value` measurements for a script: `stamping` (`hardware`, `kernel` or `software`), `offset_ns` (the last Sync from the time followed), `delay_ns`, `jitter_ns`, `drift_ppm`, `last_delay_ns` (as measured, below zero too) and `negative_delays`, how departures were stamped (`tx_card`, `tx_kernel`, `tx_middle`, `tx_dropped`, and `tx_uncertainty_ns` for those taken at the middle), and with hardware stamps the card's (`card_offset_ns`, `card_freq_ppb`, `tx_missed`, `rx_unstamped`, `cross_window_ns`, ...). `-` where there is no value. |
 
 ## `anyway ptp query [WHAT]...`
 
