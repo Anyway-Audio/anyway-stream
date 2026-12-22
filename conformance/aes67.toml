@@ -8,8 +8,10 @@
 #
 # The statement numbers are the standard's. The features are in our own
 # words: the standard is copyrighted, so its text is never copied here.
-# Evidence is `kind:text`, with the kinds test, ci, base, hardware, doc
-# and code; code alone means that no test shows it.
+# Evidence is `kind:text`: test (runs with cargo test), ci-test (ignored,
+# and run by the CI step named), ci (a step), base (a test in Anyway Base),
+# hardware (a heading of a record), doc and code. Code alone means that no
+# test shows it.
 standard = "aes67"
 form = "the PICS proforma of AES67-2023 Annex G (G.3); numbers the standard deprecates, moves or skips are left out"
 scope = [
@@ -43,6 +45,10 @@ answer = "AES67-2023"
 item = "Amendments to the form"
 answer = "none"
 
+[[optional]]
+statement = "4.1-1"
+name = "the media profile of Annex A"
+
 [[untied]]
 departure = "aes67.gmid-eui64"
 why = "AES67-2023 3.19 and 3.20 are definitions, and no statement asks for the form of the identity. 8.2-2 is answered for naming the grandmaster at all"
@@ -59,8 +65,8 @@ answer = "partial"
 strict = "yes"
 value = "TimeReceiver: yes. TimeTransmitter: yes"
 evidence = [
-  "hardware:a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md)",
-  "test:a_follower_locks_to_a_served_clock_within_10_s",
+  "hardware:docs/hardware-results.md#tried-against-hardware a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels",
+  "ci-test:a_follower_locks_to_a_served_clock_within_10_s in PTP between two processes, on loopback",
   "test:strict_does_not_fall_back_to_stream_timing_without_a_lock",
 ]
 departures = ["aes67.sync-fallback", "aes67.no-ptp"]
@@ -74,7 +80,7 @@ answer = "yes"
 evidence = [
   "test:the_ieee_1588_default_profiles_serve_at_their_defaults",
   "test:the_ieee_1588_default_profiles_take_their_ranges_at_each_end",
-  "test:two_clocks_on_p2p_ports_lock_on_loopback",
+  "ci-test:two_clocks_on_p2p_ports_lock_on_loopback in PTP between two processes, on loopback",
   "ci:PTP peer delay, against linuxptp's ptp4l",
 ]
 note = "`--ptp-profile 1588-e2e` and `1588-p2p`. Against linuxptp in a network namespace; peer delay has not been tried on a wire"
@@ -87,7 +93,7 @@ answer = "yes"
 evidence = [
   "test:what_a_p2p_port_sends_goes_to_the_peer_delay_group",
   "ci:PTP management, against linuxptp's pmc",
-  "hardware:a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md)",
+  "hardware:docs/hardware-results.md#tried-against-hardware a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels",
 ]
 departures = ["ptp-2008.transport-specific"]
 note = "On the IEEE 1588-2019 basis that 4.0 allows, where answering the bit of 2008 D.4 is an option (C.4.2) and is not built"
@@ -141,7 +147,7 @@ answer = "yes"
 evidence = [
   "test:frames_and_time_agree",
   "test:model_applies_drift_both_ways",
-  "hardware:a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md)",
+  "hardware:docs/hardware-results.md#tried-against-hardware a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels",
 ]
 
 [[section.statement]]
@@ -150,7 +156,7 @@ level = "shall"
 feature = "The session description gives each stream's RTP offset"
 answer = "yes"
 evidence = [
-  "test:generated_sdp_reads_back_the_same",
+  "base:anyway-stream-proto generated_sdp_reads_back_the_same",
   "test:a_direct_stream_is_still_played_by_ptp_at_its_offset",
 ]
 note = "The offset sent is always 0"
@@ -162,7 +168,7 @@ feature = "RTP packet headers carry the timestamps"
 answer = "yes"
 evidence = [
   "test:packets_carry_the_audio_and_count_up",
-  "hardware:a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md)",
+  "hardware:docs/hardware-results.md#tried-against-hardware a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels",
 ]
 
 [[section.statement]]
@@ -187,7 +193,7 @@ feature = "Media over IPv4"
 answer = "yes"
 evidence = [
   "test:a_tone_sent_is_received",
-  "hardware:a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md)",
+  "hardware:docs/hardware-results.md#tried-against-hardware a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels",
 ]
 
 [[section.statement]]
@@ -198,7 +204,7 @@ answer = "yes"
 value = "both"
 evidence = [
   "test:a_stream_sent_to_a_unicast_address_arrives_bit_for_bit",
-  "hardware:a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md)",
+  "hardware:docs/hardware-results.md#tried-against-hardware a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels",
 ]
 
 [[section.statement]]
@@ -208,7 +214,7 @@ feature = "A receiver takes both"
 answer = "yes"
 evidence = [
   "test:a_unicast_stream_from_a_description_file_is_received_exactly",
-  "hardware:a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md)",
+  "hardware:docs/hardware-results.md#tried-against-hardware a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels",
 ]
 note = "Unicast on loopback only"
 
@@ -240,7 +246,7 @@ feature = "Multicast by RFC 1112"
 answer = "yes"
 evidence = [
   "test:a_tone_sent_is_received",
-  "hardware:a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md)",
+  "hardware:docs/hardware-results.md#tried-against-hardware a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels",
 ]
 
 [[section.statement]]
@@ -277,23 +283,22 @@ level = "shall"
 feature = "The three classes of table 1"
 answer = "yes"
 evidence = ["code:crates/anyway-stream/src/net.rs"]
-note = "Never captured on a wire"
+note = "Not captured on a wire here"
 
 [[section.statement]]
 id = "6.2-3"
 level = "shall"
 feature = "What is sent is marked for its class"
-answer = "yes"
-evidence = ["code:crates/anyway-stream/src/net.rs"]
-note = "Never captured on a wire"
+answer = "partial"
+note = "Management answers leave at 46, with the clock messages, where table 1 puts them at 0. Fixed in pull request 161, with a test on the wire"
 
 [[section.statement]]
 id = "6.2-4"
 level = "should"
 feature = "The standard's default markings, with nothing set"
-answer = "yes"
-value = "46 for PTP event messages and the rest of PTP, 34 for media, 0 otherwise"
-evidence = ["code:crates/anyway-stream/src/net.rs"]
+answer = "no"
+value = "46 for all PTP, 34 for media, 0 otherwise"
+note = "As 6.2-3"
 
 [[section.statement]]
 id = "6.2-5"
@@ -306,8 +311,8 @@ note = "Not built"
 id = "6.2-6"
 level = "shall"
 feature = "If they cannot, only the defaults are used"
-answer = "yes"
-evidence = ["code:crates/anyway-stream/src/net.rs"]
+answer = "no"
+note = "As 6.2-3"
 
 [[section.statement]]
 id = "6.2-7"
@@ -356,7 +361,7 @@ feature = "RTP by RFC 3550"
 answer = "yes"
 evidence = [
   "test:packets_carry_the_audio_and_count_up",
-  "hardware:a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md)",
+  "hardware:docs/hardware-results.md#tried-against-hardware a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels",
 ]
 
 [[section.statement]]
@@ -366,7 +371,7 @@ feature = "The audio and video profile of RFC 3551, as this standard changes it"
 answer = "yes"
 evidence = [
   "test:payload_types_follow_the_encoding_unless_given",
-  "hardware:a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md)",
+  "hardware:docs/hardware-results.md#tried-against-hardware a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels",
 ]
 
 [[section.statement]]
@@ -374,7 +379,7 @@ id = "6.3-3a"
 level = "shall"
 feature = "Port 5004 works"
 answer = "yes"
-evidence = ["hardware:a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md)"]
+evidence = ["hardware:docs/hardware-results.md#tried-against-hardware a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels"]
 
 [[section.statement]]
 id = "6.3-3b"
@@ -383,7 +388,7 @@ feature = "Port 5004 unless another is set"
 answer = "yes"
 evidence = [
   "test:a_config_starts_from_what_existing_callers_got",
-  "hardware:a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md)",
+  "hardware:docs/hardware-results.md#tried-against-hardware a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels",
 ]
 
 [[section.statement]]
@@ -423,7 +428,7 @@ id = "6.3-6"
 level = "shall"
 feature = "RTP over UDP"
 answer = "yes"
-evidence = ["hardware:a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md)"]
+evidence = ["hardware:docs/hardware-results.md#tried-against-hardware a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels"]
 
 [[section.statement]]
 id = "6.3-X1"
@@ -464,7 +469,7 @@ id = "6.3-10"
 level = "shall"
 feature = "A receiver copes with CSRCs and extensions"
 answer = "yes"
-evidence = ["test:skips_csrc_extension_and_padding"]
+evidence = ["base:anyway-stream-proto skips_csrc_extension_and_padding"]
 note = "A unit test; no device that sends them has been tried"
 
 [[section.statement]]
@@ -573,7 +578,7 @@ feature = "1 ms is taken whatever the settings"
 answer = "yes"
 evidence = [
   "test:streams_at_48_khz_are_sent_and_received_exact",
-  "hardware:a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md)",
+  "hardware:docs/hardware-results.md#tried-against-hardware a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels",
 ]
 
 [[section.statement]]
@@ -598,7 +603,7 @@ value = "{48000}-{L16,L24}-{1..8}-{1000}"
 evidence = [
   "test:level_a_l24_streams_of_1_to_8_channels_are_received_exact",
   "test:every_combination_of_table_3_is_received_exact",
-  "hardware:a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md)",
+  "hardware:docs/hardware-results.md#tried-against-hardware a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels",
 ]
 
 [[section.statement]]
@@ -636,7 +641,7 @@ value = "{48000}-{L16,L24}-{1..8}-{1000}"
 evidence = [
   "test:every_combination_of_table_3_is_received_exact",
   "test:level_a_l16_streams_are_received_exact",
-  "hardware:a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md)",
+  "hardware:docs/hardware-results.md#tried-against-hardware a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels",
 ]
 
 [[section.statement]]
@@ -675,7 +680,7 @@ feature = "Timestamps say when the audio entered the sender"
 answer = "yes"
 evidence = [
   "test:packets_carry_the_audio_and_count_up",
-  "hardware:a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md)",
+  "hardware:docs/hardware-results.md#tried-against-hardware a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels",
 ]
 note = "For audio from a sound card, the card's own input delay is not measured: `--capture-delay-ms` gives it by hand"
 
@@ -687,7 +692,7 @@ answer = "yes"
 evidence = [
   "test:a_chosen_offset_is_kept_when_the_card_can_meet_it",
   "test:a_stream_that_stops_does_not_raise_the_offset",
-  "hardware:a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md)",
+  "hardware:docs/hardware-results.md#tried-against-hardware a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels",
 ]
 
 [[section.statement]]
@@ -738,7 +743,7 @@ feature = "A sender is never late or early by more than 17 ms, or 17 packet time
 answer = "yes"
 evidence = [
   "ci:Sender timing at 125 µs",
-  "hardware:a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md)",
+  "hardware:docs/hardware-results.md#tried-against-hardware a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels",
 ]
 note = "Tested at 125 µs, measured at 1 ms; the packet times between are not measured"
 
@@ -797,8 +802,8 @@ level = "shall"
 feature = "Every description has a ptime"
 answer = "yes"
 evidence = [
-  "test:generated_sdp_reads_back_the_same",
-  "test:packet_times_are_written_exactly",
+  "base:anyway-stream-proto generated_sdp_reads_back_the_same",
+  "base:anyway-stream-proto packet_times_are_written_exactly",
 ]
 
 [[section.statement]]
@@ -832,8 +837,8 @@ level = "shall"
 feature = "Each stream names its clock in `ts-refclk`, and it is read"
 answer = "yes"
 evidence = [
-  "test:traceable_time_is_written_after_the_named_grandmaster_on_every_leg",
-  "test:every_ts_refclk_line_is_read_and_a_named_grandmaster_taken_first",
+  "base:anyway-stream-proto traceable_time_is_written_after_the_named_grandmaster_on_every_leg",
+  "base:anyway-stream-proto every_ts_refclk_line_is_read_and_a_named_grandmaster_taken_first",
 ]
 
 [[section.statement]]
@@ -842,8 +847,8 @@ level = "shall"
 feature = "The clock is written as IEEE1588-2008 under the 2019 edition too"
 answer = "yes"
 evidence = [
-  "test:generated_sdp_reads_back_the_same",
-  "hardware:a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md)",
+  "base:anyway-stream-proto generated_sdp_reads_back_the_same",
+  "hardware:docs/hardware-results.md#tried-against-hardware a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels",
 ]
 
 [[section.statement]]
@@ -852,7 +857,7 @@ level = "shall"
 feature = "The grandmaster and its domain, or traceable time"
 answer = "yes"
 evidence = [
-  "test:traceable_time_is_written_after_the_named_grandmaster_on_every_leg",
+  "base:anyway-stream-proto traceable_time_is_written_after_the_named_grandmaster_on_every_leg",
   "test:traceable_is_described_only_when_the_grandmaster_qualifies_and_naming_is_not_asked",
 ]
 
@@ -863,7 +868,7 @@ feature = "A receiver connects when domain and grandmaster match"
 answer = "yes"
 evidence = [
   "test:a_direct_stream_is_still_played_by_ptp_at_its_offset",
-  "hardware:a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md)",
+  "hardware:docs/hardware-results.md#tried-against-hardware a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels",
 ]
 
 [[section.statement]]
@@ -893,7 +898,7 @@ id = "8.2-6"
 level = "should"
 feature = "A receiver that does so watches for a loss of synchronization"
 answer = "yes"
-evidence = ["test:a_drifting_sender_is_found_retimed_on_its_own_clock_and_brought_back_when_asked"]
+evidence = ["ci-test:a_drifting_sender_is_found_retimed_on_its_own_clock_and_brought_back_when_asked in PTP between two processes, on loopback"]
 note = "It says so, and by default times the stream from its own packets; under strict it only says so"
 
 [[section.statement]]
@@ -903,8 +908,14 @@ feature = "A sender updates its clock description when its clock changes"
 answer = "yes"
 evidence = [
   "test:a_new_grandmaster_is_a_new_version_with_a_new_hash",
-  "test:a_live_sender_says_traceable_time_while_its_grandmaster_does_on_both_legs",
+  "ci-test:a_live_sender_says_traceable_time_while_its_grandmaster_does_on_both_legs in PTP between two processes, on loopback",
 ]
+
+[[section.statement]]
+id = "8.2-9"
+level = "information"
+feature = "A receiver looks again when its own clock changes"
+value = "see 8.2-9a and 8.2-9b"
 
 [[section.statement]]
 id = "8.2-9a"
@@ -919,6 +930,12 @@ level = "should"
 feature = "The same, for another grandmaster"
 answer = "n/a"
 note = "For a receiver that refuses such a stream at the start (8.2-5); this one does not"
+
+[[section.statement]]
+id = "8.2-10"
+level = "information"
+feature = "A receiver looks again when the description changes"
+value = "yes: it is read again, and followed or refused. See 8.2-10a and 8.2-10b"
 
 [[section.statement]]
 id = "8.2-10a"
@@ -945,7 +962,7 @@ id = "8.2-12"
 level = "should"
 feature = "A receiver that goes on watches for a loss of synchronization"
 answer = "yes"
-evidence = ["test:a_drifting_sender_is_found_retimed_on_its_own_clock_and_brought_back_when_asked"]
+evidence = ["ci-test:a_drifting_sender_is_found_retimed_on_its_own_clock_and_brought_back_when_asked in PTP between two processes, on loopback"]
 note = "As 8.2-6"
 
 [[section]]
@@ -958,9 +975,9 @@ level = "shall"
 feature = "Each stream has a `mediaclk:direct` line"
 answer = "yes"
 evidence = [
-  "test:generated_sdp_reads_back_the_same",
+  "base:anyway-stream-proto generated_sdp_reads_back_the_same",
   "test:a_direct_stream_is_still_played_by_ptp_at_its_offset",
-  "hardware:a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md)",
+  "hardware:docs/hardware-results.md#tried-against-hardware a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels",
 ]
 
 [[section]]
@@ -974,7 +991,7 @@ feature = "The format comes from `rtpmap`, never from the number"
 answer = "yes"
 evidence = [
   "test:payload_types_follow_the_encoding_unless_given",
-  "test:reads_a_dante_announcement",
+  "base:anyway-stream-proto reads_a_dante_announcement",
 ]
 
 [[section]]
@@ -989,8 +1006,8 @@ answer = "yes"
 value = "SAP, sent and heard; RAVENNA sessions over mDNS, listed and browsed. Descriptions over HTTP and RTSP"
 evidence = [
   "test:a_sent_stream_is_found_and_lost",
-  "test:our_own_listing_is_found_and_described",
-  "hardware:a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md)",
+  "ci-test:our_own_listing_is_found_and_described in PTP between two processes, on loopback",
+  "hardware:docs/hardware-results.md#tried-against-hardware a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels",
 ]
 
 [[section]]
@@ -1068,7 +1085,7 @@ answer = "yes"
 value = "a stream is found by SAP or mDNS, or its description is given, and its group is joined"
 evidence = [
   "test:a_sent_stream_is_found_and_lost",
-  "hardware:a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md)",
+  "hardware:docs/hardware-results.md#tried-against-hardware a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels",
 ]
 
 [[section.statement]]
@@ -1076,21 +1093,21 @@ id = "10.2-2"
 level = "shall"
 feature = "IGMPv2"
 answer = "unverified"
-note = "The operating system's; no capture has been made"
+note = "The operating system's; no capture has been made here. Pull request 161 has one"
 
 [[section.statement]]
 id = "10.2-3"
 level = "should"
 feature = "IGMPv3"
 answer = "unverified"
-note = "The operating system's; joins that name their source are asked for. No capture has been made"
+note = "The operating system's; joins that name their source are asked for. No capture has been made here. Pull request 161 has one"
 
 [[section.statement]]
 id = "10.2-4"
 level = "shall"
 feature = "IGMPv3 at the start, then what the network needs"
 answer = "unverified"
-note = "The operating system's; no capture has been made"
+note = "The operating system's; no capture has been made here. Pull request 161 has one"
 
 [[section.statement]]
 id = "10.2-5"
@@ -1103,12 +1120,8 @@ note = "Not in this program; the operating system may offer it"
 id = "10.2-6"
 level = "shall"
 feature = "IGMP asks for every group used"
-answer = "yes"
-evidence = [
-  "hardware:a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md)",
-  "test:the_tests_stay_off_real_interfaces_unless_one_is_named",
-]
-note = "Seen on the bench when a firewall that dropped IGMP stopped the stream"
+answer = "unverified"
+note = "Each group is joined, and the operating system sends the IGMP; no capture has been made here. Pull request 161 has one"
 
 [[section]]
 clause = "G.3.10"
@@ -1120,7 +1133,7 @@ level = "may"
 feature = "Other profiles than the default and the media ones"
 answer = "yes"
 value = "SMPTE ST 2059-2, following only"
-evidence = ["test:an_st_2059_2_follower_locks_in_domain_127_and_loses_the_master_after_3_to_4_announce_intervals"]
+evidence = ["ci-test:an_st_2059_2_follower_locks_in_domain_127_and_loses_the_master_after_3_to_4_announce_intervals in PTP between two processes, on loopback"]
 
 [[section]]
 clause = "G.3.11.1"
@@ -1133,7 +1146,7 @@ level = "shall"
 feature = "The profile's identifier in management answers"
 answer = "yes"
 evidence = [
-  "test:pmc_reads_a_serving_clock",
+  "ci-test:pmc_reads_a_serving_clock in PTP management, against linuxptp's pmc",
   "ci:PTP management, against linuxptp's pmc",
 ]
 
@@ -1164,7 +1177,7 @@ id = "A.2.2-3"
 level = "shall"
 feature = "domainNumber 0 by default"
 answer = "yes"
-evidence = ["test:pmc_reads_a_serving_clock"]
+evidence = ["ci-test:pmc_reads_a_serving_clock in PTP management, against linuxptp's pmc"]
 
 [[section.statement]]
 id = "A.2.2-4"
@@ -1180,7 +1193,7 @@ feature = "logAnnounceInterval 1 by default"
 answer = "no"
 strict = "yes"
 evidence = [
-  "test:strict_announces_the_annex_a_values",
+  "ci-test:strict_announces_the_annex_a_values in PTP between two processes, on loopback",
   "test:the_annex_a_defaults_profile_states_its_values",
 ]
 departures = ["aes67.announce-interval"]
@@ -1202,7 +1215,7 @@ level = "shall"
 feature = "logSyncInterval -3 by default"
 answer = "yes"
 evidence = [
-  "test:pmc_reads_a_serving_clock",
+  "ci-test:pmc_reads_a_serving_clock in PTP management, against linuxptp's pmc",
   "test:the_annex_a_defaults_profile_states_its_values",
 ]
 
@@ -1223,7 +1236,7 @@ level = "shall"
 feature = "logMinDelayReqInterval 0 by default"
 answer = "yes"
 evidence = [
-  "test:pmc_reads_a_serving_clock",
+  "ci-test:pmc_reads_a_serving_clock in PTP management, against linuxptp's pmc",
   "test:the_annex_a_defaults_profile_states_its_values",
 ]
 
@@ -1286,7 +1299,7 @@ feature = "priority1 128 by default"
 answer = "no"
 strict = "yes"
 evidence = [
-  "test:strict_announces_the_annex_a_values",
+  "ci-test:strict_announces_the_annex_a_values in PTP between two processes, on loopback",
   "test:under_the_annex_a_defaults_serving_by_quality_is_at_priority1_128",
 ]
 departures = ["aes67.priority1"]
@@ -1296,7 +1309,7 @@ id = "A.2.2-16"
 level = "shall"
 feature = "priority2 128 by default"
 answer = "yes"
-evidence = ["test:pmc_reads_a_serving_clock"]
+evidence = ["ci-test:pmc_reads_a_serving_clock in PTP management, against linuxptp's pmc"]
 note = "255 only for a clock of last resort, a mode of the library's that no command uses by default"
 
 [[section.statement]]
@@ -1304,7 +1317,7 @@ id = "A.2.2-17"
 level = "shall"
 feature = "timeReceiverOnly FALSE by default"
 answer = "yes"
-evidence = ["test:pmc_reads_a_serving_clock"]
+evidence = ["ci-test:pmc_reads_a_serving_clock in PTP management, against linuxptp's pmc"]
 note = "`--no-serve` sets it. A clock on Wi-Fi, or on a link not known to be wired, never serves"
 
 [[section.statement]]
@@ -1429,7 +1442,7 @@ level = "information"
 feature = "clockClass 248, when no other fits"
 answer = "yes"
 evidence = [
-  "test:pmc_reads_a_serving_clock",
+  "ci-test:pmc_reads_a_serving_clock in PTP management, against linuxptp's pmc",
   "test:a_clock_serving_by_quality_announces_its_true_quality_at_the_computer_priorities",
 ]
 
@@ -1473,7 +1486,7 @@ level = "shall"
 feature = "Management messages"
 answer = "yes"
 evidence = [
-  "test:pmc_reads_a_serving_clock",
+  "ci-test:pmc_reads_a_serving_clock in PTP management, against linuxptp's pmc",
   "test:null_management_set_and_command_are_answered_not_refused",
   "test:a_manager_on_any_port_gets_its_answer_on_that_port",
   "ci:PTP management, against linuxptp's pmc",
@@ -1486,15 +1499,15 @@ id = "A.2.3-5"
 level = "shall"
 feature = "The best master clock algorithm is that of IEEE 1588-2008 9.3.2"
 answer = "partial"
-strict = "yes"
+strict = "partial"
 evidence = [
-  "test:under_strict_a_better_clock_takes_over_at_once",
+  "ci-test:under_strict_a_better_clock_takes_over_at_once in PTP between two processes, on loopback",
   "test:figure_34_two_grandmasters_each_step_decides_in_order",
   "test:figure_35_steps_removed_more_than_one_apart",
   "test:an_announce_naming_this_clock_as_grandmaster_never_unseats_it",
 ]
-departures = ["ptp.foreign-window-floor", "ptp.follow-then-take-over", "ptp.serve-hold", "ptp.two-worse-announces"]
-note = "Clocks are compared as 9.3.2 and 9.3.4 say in every mode; the departures are in when this clock acts on the result (9.3.3)"
+departures = ["ptp.foreign-window-floor", "ptp.follow-then-take-over", "ptp.serve-hold", "ptp.two-worse-announces", "ptp.port-states"]
+note = "Clocks are compared as 9.3.2 and 9.3.4 say in every mode. The departures are in when this clock acts on the result (9.3.3); under strict only the missing port states are left"
 
 [[section.statement]]
 id = "A.2.3-6"
@@ -1503,7 +1516,7 @@ feature = "Delay request-response by default"
 answer = "yes"
 evidence = [
   "test:the_delay_mechanism_is_the_profiles_unless_asked",
-  "test:pmc_reads_a_serving_clock",
+  "ci-test:pmc_reads_a_serving_clock in PTP management, against linuxptp's pmc",
 ]
 
 [[section.statement]]
@@ -1512,7 +1525,7 @@ level = "should"
 feature = "Peer delay too"
 answer = "yes"
 evidence = [
-  "test:two_clocks_on_p2p_ports_lock_on_loopback",
+  "ci-test:two_clocks_on_p2p_ports_lock_on_loopback in PTP between two processes, on loopback",
   "ci:PTP peer delay, against linuxptp's ptp4l",
 ]
 departures = ["aes67.delay-mechanism-p2p"]

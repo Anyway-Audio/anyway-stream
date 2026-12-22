@@ -9,7 +9,7 @@ Self-assessed, for 0.1.0-beta.8 (not released yet). A standard without a stateme
 | Standard | As delivered | Under strict | Statement |
 |---|---|---|---|
 | IEEE 1588-2019 (with a-2023, b-2022, c-2024, d-2023, e-2024) | no claim | no claim | none yet |
-| AES67-2023 (PTP on the IEEE 1588-2019 basis) | implements, with 16 departures and 9 open requirements | implements, with 8 departures and 8 open requirements | [aes67.md](aes67.md) |
+| AES67-2023 (PTP on the IEEE 1588-2019 basis) | implements, with 16 departures and 10 open requirements | implements, with 8 departures and 9 open requirements | [aes67.md](aes67.md) |
 | SMPTE ST 2059-2:2021 | no claim | no claim | none yet |
 | SMPTE ST 2110-10:2022 | no claim | no claim | none yet |
 | RFC 6762, RFC 6763 | no claim | no claim | none yet |

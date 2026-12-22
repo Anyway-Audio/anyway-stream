@@ -8,8 +8,9 @@ Self-assessed: no outside body has tested or certified it. Clause numbers and st
 
 ## The claim
 
-- **As delivered:** Anyway Stream implements AES67-2023 (PTP on the IEEE 1588-2019 basis), with these departures: the 16 in force below, and 9 open requirements.
-- **Under `--conformance aes67=strict`:** Anyway Stream implements AES67-2023 (PTP on the IEEE 1588-2019 basis), with these departures: the 8 in force below, and 8 open requirements.
+- **As delivered:** Anyway Stream implements AES67-2023 (PTP on the IEEE 1588-2019 basis), with these departures: the 16 in force below, and 10 open requirements.
+- **Under `--conformance aes67=strict`:** Anyway Stream implements AES67-2023 (PTP on the IEEE 1588-2019 basis), with these departures: the 8 in force below, and 9 open requirements.
+- **Not claimed:** the media profile of Annex A. Statement 4.1-1 is not answered yes.
 - **Checked for:** 0.1.0-beta.8 (not released yet)
 - **PTP basis:** IEEE 1588-2019, as AES67-2023 4.0 allows.
 - **Covers:** `anyway send`, `anyway receive` and `anyway ptp`, and the library `anyway-stream` under them. `anyway card`, the virtual sound card, takes no other profile than the default one.
@@ -81,8 +82,8 @@ The form has no statement for:
 
 ## Open requirements
 
-- Requirements that bind as delivered and are not answered yes on evidence: 4.0-1 (partial), 6.2-2 (no test shows it), 6.2-3 (no test shows it), 6.2-6 (no test shows it), 6.2-11 (no test shows it), 7.2.0-1 (no test shows it), 8.0-1 (partial), 10.2-2 (not verified), 10.2-4 (not verified).
-- Requirements that bind under strict and are not answered yes on evidence: 6.2-2 (no test shows it), 6.2-3 (no test shows it), 6.2-6 (no test shows it), 6.2-11 (no test shows it), 7.2.0-1 (no test shows it), 8.0-1 (partial), 10.2-2 (not verified), 10.2-4 (not verified).
+- Requirements that bind as delivered and are not answered yes on evidence: 4.0-1 (partial), 6.2-2 (no test shows it), 6.2-3 (partial), 6.2-6 (no), 6.2-11 (no test shows it), 7.2.0-1 (no test shows it), 8.0-1 (partial), 10.2-2 (not verified), 10.2-4 (not verified), 10.2-6 (not verified).
+- Requirements that bind under strict and are not answered yes on evidence: 6.2-2 (no test shows it), 6.2-3 (partial), 6.2-6 (no), 6.2-11 (no test shows it), 7.2.0-1 (no test shows it), 8.0-1 (partial), 10.2-2 (not verified), 10.2-4 (not verified), 10.2-6 (not verified).
 
 ## Identification
 
@@ -101,9 +102,9 @@ The form has no statement for:
 
 | Statement | Feature | Level | As delivered | Under strict | Evidence | Departures and notes |
 |---|---|---|---|---|---|---|
-| 4.0-1 | Time comes from PTP | shall | Partial | Yes | hardware: a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md); test `a_follower_locks_to_a_served_clock_within_10_s`; test `strict_does_not_fall_back_to_stream_timing_without_a_lock` | **TimeReceiver: yes. TimeTransmitter: yes**. `aes67.sync-fallback`, `aes67.no-ptp`. It follows and it serves. Without a usable lock `receive` plays a stream by the stream's own packets instead, which strict refuses. Runs with no PTP at all are asked for by flag and are outside this statement |
-| 4.0-2 | Both default profiles of IEEE 1588-2008 Annex J | shall | Yes | Yes | test `the_ieee_1588_default_profiles_serve_at_their_defaults`; test `the_ieee_1588_default_profiles_take_their_ranges_at_each_end`; test `two_clocks_on_p2p_ports_lock_on_loopback`; CI step "PTP peer delay, against linuxptp's ptp4l" | `--ptp-profile 1588-e2e` and `1588-p2p`. Against linuxptp in a network namespace; peer delay has not been tried on a wire |
-| 4.0-3 | Those profiles run over IPv4 | shall | Yes | Yes | test `what_a_p2p_port_sends_goes_to_the_peer_delay_group`; CI step "PTP management, against linuxptp's pmc"; hardware: a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md) | `ptp-2008.transport-specific`. On the IEEE 1588-2019 basis that 4.0 allows, where answering the bit of 2008 D.4 is an option (C.4.2) and is not built |
+| 4.0-1 | Time comes from PTP | shall | Partial | Yes | hardware: a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (`docs/hardware-results.md#tried-against-hardware`); test `a_follower_locks_to_a_served_clock_within_10_s` (CI step "PTP between two processes, on loopback"); test `strict_does_not_fall_back_to_stream_timing_without_a_lock` | **TimeReceiver: yes. TimeTransmitter: yes**. `aes67.sync-fallback`, `aes67.no-ptp`. It follows and it serves. Without a usable lock `receive` plays a stream by the stream's own packets instead, which strict refuses. Runs with no PTP at all are asked for by flag and are outside this statement |
+| 4.0-2 | Both default profiles of IEEE 1588-2008 Annex J | shall | Yes | Yes | test `the_ieee_1588_default_profiles_serve_at_their_defaults`; test `the_ieee_1588_default_profiles_take_their_ranges_at_each_end`; test `two_clocks_on_p2p_ports_lock_on_loopback` (CI step "PTP between two processes, on loopback"); CI step "PTP peer delay, against linuxptp's ptp4l" | `--ptp-profile 1588-e2e` and `1588-p2p`. Against linuxptp in a network namespace; peer delay has not been tried on a wire |
+| 4.0-3 | Those profiles run over IPv4 | shall | Yes | Yes | test `what_a_p2p_port_sends_goes_to_the_peer_delay_group`; CI step "PTP management, against linuxptp's pmc"; hardware: a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (`docs/hardware-results.md#tried-against-hardware`) | `ptp-2008.transport-specific`. On the IEEE 1588-2019 basis that 4.0 allows, where answering the bit of 2008 D.4 is an option (C.4.2) and is not built |
 
 ### G.3.2.2 Synchronization on IP networks
 
@@ -123,22 +124,22 @@ The form has no statement for:
 | Statement | Feature | Level | As delivered | Under strict | Evidence | Departures and notes |
 |---|---|---|---|---|---|---|
 | 5-1, 5-5 | The media clock starts from 0 when PTP time does | shall | Yes | Yes | test `frames_and_time_agree` |  |
-| 5-2, 5-3, 5-5 | It counts one a sample, at the network clock's rate | shall | Yes | Yes | test `frames_and_time_agree`; test `model_applies_drift_both_ways`; hardware: a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md) |  |
-| 5-6 | The session description gives each stream's RTP offset | shall | Yes | Yes | test `generated_sdp_reads_back_the_same`; test `a_direct_stream_is_still_played_by_ptp_at_its_offset` | The offset sent is always 0 |
-| 5-X1 | RTP packet headers carry the timestamps | shall | Yes | Yes | test `packets_carry_the_audio_and_count_up`; hardware: a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md) |  |
+| 5-2, 5-3, 5-5 | It counts one a sample, at the network clock's rate | shall | Yes | Yes | test `frames_and_time_agree`; test `model_applies_drift_both_ways`; hardware: a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (`docs/hardware-results.md#tried-against-hardware`) |  |
+| 5-6 | The session description gives each stream's RTP offset | shall | Yes | Yes | test `generated_sdp_reads_back_the_same` (Anyway Base, `anyway-stream-proto`); test `a_direct_stream_is_still_played_by_ptp_at_its_offset` | The offset sent is always 0 |
+| 5-X1 | RTP packet headers carry the timestamps | shall | Yes | Yes | test `packets_carry_the_audio_and_count_up`; hardware: a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (`docs/hardware-results.md#tried-against-hardware`) |  |
 | 5-7 | A receiver accounts for every wrap of the 32-bit timestamp | shall | Yes | Yes | test `timestamps_wrap_and_take_the_offset`; test `timestamps_wrap_cleanly_at_96_and_192_khz` | Wraps are made in tests; no run on hardware was long enough to see one (24.9 h at 48 kHz) |
 
 ### G.3.4.1 Network layer
 
 | Statement | Feature | Level | As delivered | Under strict | Evidence | Departures and notes |
 |---|---|---|---|---|---|---|
-| 6.1-1 | Media over IPv4 | shall | Yes | Yes | test `a_tone_sent_is_received`; hardware: a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md) |  |
-| 6.1-X1 | A sender does unicast, multicast or both | shall | Yes | Yes | test `a_stream_sent_to_a_unicast_address_arrives_bit_for_bit`; hardware: a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md) | **both** |
-| 6.1-X2 | A receiver takes both | shall | Yes | Yes | test `a_unicast_stream_from_a_description_file_is_received_exactly`; hardware: a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md) | Unicast on loopback only |
+| 6.1-1 | Media over IPv4 | shall | Yes | Yes | test `a_tone_sent_is_received`; hardware: a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (`docs/hardware-results.md#tried-against-hardware`) |  |
+| 6.1-X1 | A sender does unicast, multicast or both | shall | Yes | Yes | test `a_stream_sent_to_a_unicast_address_arrives_bit_for_bit`; hardware: a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (`docs/hardware-results.md#tried-against-hardware`) | **both** |
+| 6.1-X2 | A receiver takes both | shall | Yes | Yes | test `a_unicast_stream_from_a_description_file_is_received_exactly`; hardware: a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (`docs/hardware-results.md#tried-against-hardware`) | Unicast on loopback only |
 | 6.1-2 | A receiver that cannot reassemble drops fragments | shall | n/a | n/a |  | The operating system reassembles |
 | 6.1-3 | A sender sets the DF bit | may | Not verified | Not verified |  | It is left to the operating system, and no capture has shown what goes out |
 | 6.1-4 | A sender stops when told that a datagram had to be fragmented and could not be (ICMP 3/4) | should | No | No |  | Not built. A media datagram is at most 1,480 bytes, under the usual 1,500 |
-| 6.1-5 | Multicast by RFC 1112 | shall | Yes | Yes | test `a_tone_sent_is_received`; hardware: a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md) |  |
+| 6.1-5 | Multicast by RFC 1112 | shall | Yes | Yes | test `a_tone_sent_is_received`; hardware: a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (`docs/hardware-results.md#tried-against-hardware`) |  |
 | 6.1-10 | Every group in 239.0.0.0/8, sent and received | shall | Yes | Yes | test `streams_anywhere_in_239_slash_8_are_sent_and_received_exact` | Four groups across the range, its ends included; the code has no limit inside it |
 | 6.1-11 | The sender's destination can be set | shall | Yes | Yes | test `streams_anywhere_in_239_slash_8_are_sent_and_received_exact` | `send --dest` |
 
@@ -147,11 +148,11 @@ The form has no statement for:
 | Statement | Feature | Level | As delivered | Under strict | Evidence | Departures and notes |
 |---|---|---|---|---|---|---|
 | 6.2-1 | DiffServ marking | shall | Yes | Yes | test `a_refused_dscp_marking_is_reported_not_swallowed` | A marking the system refuses is said |
-| 6.2-2 | The three classes of table 1 | shall | Yes | Yes | code `crates/anyway-stream/src/net.rs`; **no test shows it** | Never captured on a wire |
-| 6.2-3 | What is sent is marked for its class | shall | Yes | Yes | code `crates/anyway-stream/src/net.rs`; **no test shows it** | Never captured on a wire |
-| 6.2-4 | The standard's default markings, with nothing set | should | Yes | Yes | code `crates/anyway-stream/src/net.rs`; **no test shows it** | **46 for PTP event messages and the rest of PTP, 34 for media, 0 otherwise** |
+| 6.2-2 | The three classes of table 1 | shall | Yes | Yes | code `crates/anyway-stream/src/net.rs`; **no test shows it** | Not captured on a wire here |
+| 6.2-3 | What is sent is marked for its class | shall | Partial | Partial |  | Management answers leave at 46, with the clock messages, where table 1 puts them at 0. Fixed in pull request 161, with a test on the wire |
+| 6.2-4 | The standard's default markings, with nothing set | should | No | No |  | **46 for all PTP, 34 for media, 0 otherwise**. As 6.2-3 |
 | 6.2-5 | The markings can be changed | may | No | No |  | Not built |
-| 6.2-6 | If they cannot, only the defaults are used | shall | Yes | Yes | code `crates/anyway-stream/src/net.rs`; **no test shows it** |  |
+| 6.2-6 | If they cannot, only the defaults are used | shall | No | No |  | As 6.2-3 |
 | 6.2-7 | One marking for several classes can be set | may | n/a | n/a |  | No marking can be set |
 | 6.2-8 | Further classes can be set | may | No | No |  | Not built |
 | 6.2-9 | A sender's RTCP is marked as its stream | should | n/a | n/a |  | No RTCP |
@@ -162,20 +163,20 @@ The form has no statement for:
 
 | Statement | Feature | Level | As delivered | Under strict | Evidence | Departures and notes |
 |---|---|---|---|---|---|---|
-| 6.3-1 | RTP by RFC 3550 | shall | Yes | Yes | test `packets_carry_the_audio_and_count_up`; hardware: a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md) |  |
-| 6.3-2 | The audio and video profile of RFC 3551, as this standard changes it | shall | Yes | Yes | test `payload_types_follow_the_encoding_unless_given`; hardware: a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md) |  |
-| 6.3-3a | Port 5004 works | shall | Yes | Yes | hardware: a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md) |  |
-| 6.3-3b | Port 5004 unless another is set | should | Yes | Yes | test `a_config_starts_from_what_existing_callers_got`; hardware: a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md) |  |
+| 6.3-1 | RTP by RFC 3550 | shall | Yes | Yes | test `packets_carry_the_audio_and_count_up`; hardware: a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (`docs/hardware-results.md#tried-against-hardware`) |  |
+| 6.3-2 | The audio and video profile of RFC 3551, as this standard changes it | shall | Yes | Yes | test `payload_types_follow_the_encoding_unless_given`; hardware: a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (`docs/hardware-results.md#tried-against-hardware`) |  |
+| 6.3-3a | Port 5004 works | shall | Yes | Yes | hardware: a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (`docs/hardware-results.md#tried-against-hardware`) |  |
+| 6.3-3b | Port 5004 unless another is set | should | Yes | Yes | test `a_config_starts_from_what_existing_callers_got`; hardware: a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (`docs/hardware-results.md#tried-against-hardware`) |  |
 | 6.3-4a | RTCP on port 5005 | shall | n/a | n/a |  | No RTCP |
 | 6.3-4b | RTCP on port 5005 unless another is set | should | n/a | n/a |  | No RTCP |
 | 6.3-5a | A sender uses any port from 1024 to 65535 | may | Yes | Yes | test `streams_anywhere_in_239_slash_8_are_sent_and_received_exact` | **both ranges**. `send --port`. The tests use a few ports in the range; the code has no limit inside it |
 | 6.3-5b | A receiver takes those ports | should | Yes | Yes | test `a_unicast_stream_from_a_description_file_is_received_exactly` | **both ranges**. The port the description names |
-| 6.3-6 | RTP over UDP | shall | Yes | Yes | hardware: a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md) |  |
+| 6.3-6 | RTP over UDP | shall | Yes | Yes | hardware: a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (`docs/hardware-results.md#tried-against-hardware`) |  |
 | 6.3-X1 | No silence suppression | shall | Yes | Yes | test `what_is_played_is_what_was_played_before_it_was_counted`; test `a_tone_sent_is_received` | A packet goes at every packet time, silent or not |
 | 6.3-7 | At most 1,440 bytes of audio a packet | shall | Yes | Yes | test `formats_that_are_not_sent_are_refused_with_a_reason` | A format over it is refused before anything is sent |
 | 6.3-8 | A sender adds no CSRC | should | Yes | Yes | test `packets_carry_the_audio_and_count_up` | The header is always the fixed 12 bytes |
 | 6.3-9 | A sender adds no header extension | should | Yes | Yes | test `packets_carry_the_audio_and_count_up` |  |
-| 6.3-10 | A receiver copes with CSRCs and extensions | shall | Yes | Yes | test `skips_csrc_extension_and_padding` | A unit test; no device that sends them has been tried |
+| 6.3-10 | A receiver copes with CSRCs and extensions | shall | Yes | Yes | test `skips_csrc_extension_and_padding` (Anyway Base, `anyway-stream-proto`) | A unit test; no device that sends them has been tried |
 | 6.3-10a | Added header material comes off the 1,440 bytes | shall | n/a | n/a |  | None is ever added |
 | 6.3-11 | RTCP from senders and receivers | should | No | No |  | `aes67.rtcp` |
 | 6.3-12 | RTCP's share of the bandwidth | should | No | No |  | `aes67.rtcp` |
@@ -203,7 +204,7 @@ The form has no statement for:
 | 7.2.0-2 | A receiver follows a change of packet time in a session | may | Not verified | Not verified |  | Audio is placed by its timestamp whatever a packet's length; no test changes the length |
 | 7.2.0-3 | A receiver does not lean on the described packet time | should | Partial | Partial |  | Audio is placed by its timestamp. A missing ptime is read as 1 ms and sets margins; no test gives a wrong one |
 | 7.2.0-5 | The documentation lists the packet times sent and received | shall | Yes | Yes | `docs/formats.md` |  |
-| 7.2.1-7 | 1 ms is taken whatever the settings | may | Yes | Yes | test `streams_at_48_khz_are_sent_and_received_exact`; hardware: a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md) |  |
+| 7.2.1-7 | 1 ms is taken whatever the settings | may | Yes | Yes | test `streams_at_48_khz_are_sent_and_received_exact`; hardware: a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (`docs/hardware-results.md#tried-against-hardware`) |  |
 | 7.2.1-8 | Several packet times at once | may | Yes | Yes | test `every_combination_of_table_3_is_received_exact` | **any: each stream runs on its own** |
 
 ### G.3.5.4 Stream modes
@@ -212,10 +213,10 @@ The descriptors are written as G.2.2 gives them, and list what tests send and re
 
 | Statement | Feature | Level | As delivered | Under strict | Evidence | Departures and notes |
 |---|---|---|---|---|---|---|
-| G.4-1 | Sending at 48 kHz and 1 ms (T1) | shall | Yes | Yes | test `level_a_l24_streams_of_1_to_8_channels_are_received_exact`; test `every_combination_of_table_3_is_received_exact`; hardware: a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md) | **{48000}-{L16,L24}-{1..8}-{1000}** |
+| G.4-1 | Sending at 48 kHz and 1 ms (T1) | shall | Yes | Yes | test `level_a_l24_streams_of_1_to_8_channels_are_received_exact`; test `every_combination_of_table_3_is_received_exact`; hardware: a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (`docs/hardware-results.md#tried-against-hardware`) | **{48000}-{L16,L24}-{1..8}-{1000}** |
 | G.4-2 | Sending at 96 and 44.1 kHz, and at other packet times (T2 to T6) | should | Yes | Yes | test `streams_at_44_1_khz_are_sent_and_received_exact`; test `streams_at_48_khz_are_sent_and_received_exact`; test `streams_at_96_khz_are_sent_and_received_exact` | **{96000}-{L24}-{1..5}-{1000}, {44100}-{L16}-{1..8}-{1000}, {48000}-{L16,L24}-{1..8}-{125}, {48000}-{L16,L24}-{1,2}-{250,333,4000}, {96000}-{L24}-{1..8}-{125}, {96000}-{L24}-{1,2}-{250,333}, {96000}-{L24}-{1}-{4000}, {44100}-{L16}-{1,2}-{125,250,333,4000}**. The most channels that fit 1,440 bytes, up to 8, are tested at every rate and packet time too |
 | G.4-3 | Sending in other modes (T7) | may | Yes | Yes | test `every_combination_of_table_3_is_received_exact`; test `streams_at_88_2_khz_are_sent_and_received_exact`; test `streams_at_176_4_and_192_khz_are_sent_and_received_exact` | **{48000}-{L16,L24}-{9..64}-{125}, {96000}-{L16,L24}-{9..32}-{125}**. Also 88.2, 176.4 and 192 kHz, which the descriptors have no word for |
-| G.4-4 | Receiving at 48 kHz and 1 ms, both encodings, every count to 8 (R1) | shall | Yes | Yes | test `every_combination_of_table_3_is_received_exact`; test `level_a_l16_streams_are_received_exact`; hardware: a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md) | **{48000}-{L16,L24}-{1..8}-{1000}** |
+| G.4-4 | Receiving at 48 kHz and 1 ms, both encodings, every count to 8 (R1) | shall | Yes | Yes | test `every_combination_of_table_3_is_received_exact`; test `level_a_l16_streams_are_received_exact`; hardware: a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (`docs/hardware-results.md#tried-against-hardware`) | **{48000}-{L16,L24}-{1..8}-{1000}** |
 | G.4-5 | Receiving at 96 and 44.1 kHz, and at other packet times (R2 to R6) | should | Yes | Yes | test `every_combination_of_table_3_is_received_exact`; test `l16_at_44_1_khz_in_1_ms_packets_is_received_exact_at_every_count_to_8`; test `streams_at_44_1_khz_are_sent_and_received_exact`; test `streams_at_96_khz_are_sent_and_received_exact` | **R2, R3, R4 and R5: {96000}-{L24}-{1..5}-{1000}, {44100}-{L16}-{1..8}-{1000}, {48000}-{L16,L24}-{1..8}-{125}, {96000}-{L24}-{1..8}-{125}**. R6, and the other packet times of R4 and R5, only at 1, 2 and the most channels that fit, so not claimed |
 | G.4-6 | Receiving in other modes (R7) | may | Yes | Yes | test `every_combination_of_table_3_is_received_exact`; test `streams_at_88_2_khz_are_sent_and_received_exact` | **{48000}-{L16,L24}-{9..64}-{125}, {96000}-{L16,L24}-{9..32}-{125}** |
 
@@ -223,8 +224,8 @@ The descriptors are written as G.2.2 gives them, and list what tests send and re
 
 | Statement | Feature | Level | As delivered | Under strict | Evidence | Departures and notes |
 |---|---|---|---|---|---|---|
-| 7.4-1 | Timestamps say when the audio entered the sender | shall | Yes | Yes | test `packets_carry_the_audio_and_count_up`; hardware: a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md) | For audio from a sound card, the card's own input delay is not measured: `--capture-delay-ms` gives it by hand |
-| 7.4-2 | A receiver keeps its link offset | should | Yes | Yes | test `a_chosen_offset_is_kept_when_the_card_can_meet_it`; test `a_stream_that_stops_does_not_raise_the_offset`; hardware: a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md) |  |
+| 7.4-1 | Timestamps say when the audio entered the sender | shall | Yes | Yes | test `packets_carry_the_audio_and_count_up`; hardware: a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (`docs/hardware-results.md#tried-against-hardware`) | For audio from a sound card, the card's own input delay is not measured: `--capture-delay-ms` gives it by hand |
+| 7.4-2 | A receiver keeps its link offset | should | Yes | Yes | test `a_chosen_offset_is_kept_when_the_card_can_meet_it`; test `a_stream_that_stops_does_not_raise_the_offset`; hardware: a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (`docs/hardware-results.md#tried-against-hardware`) |  |
 | 7.4-3 | The link offset can be read | should | Yes | Yes | test `a_session_stops_when_dropped` | `ReceiveSession::read_behind_frames`; `receive` prints it |
 
 ### G.3.5.6 Sender timing and receiver buffering
@@ -235,7 +236,7 @@ The descriptors are written as G.2.2 gives them, and list what tests send and re
 | 7.5-2 | A receiver holds 20 packet times, or 20 ms if less | should | Yes | Yes | test `packets_up_to_20_packet_times_out_of_place_at_125_us_are_all_placed` | As 7.5-1 |
 | 7.5-3 | The largest receive buffer | information | - | - |  | **500 ms behind PTP time; 1 s for a stream timed from its own packets** |
 | 7.5-4 | A sender keeps within 1 packet time | should | Partial | Partial |  | At 1 ms on Linux with real-time scheduling: 0.08 ms at worst in an hour. Not without it, and never measured at 125 µs on a quiet machine |
-| 7.5-5 | A sender is never late or early by more than 17 ms, or 17 packet times where that is less | shall | Yes | Yes | CI step "Sender timing at 125 µs"; hardware: a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md) | Tested at 125 µs, measured at 1 ms; the packet times between are not measured |
+| 7.5-5 | A sender is never late or early by more than 17 ms, or 17 packet times where that is less | shall | Yes | Yes | CI step "Sender timing at 125 µs"; hardware: a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (`docs/hardware-results.md#tried-against-hardware`) | Tested at 125 µs, measured at 1 ms; the packet times between are not measured |
 | 7.5-6 | How far a sender's timing varies | information | - | - |  | **0.08 ms at worst in one hour (Linux, real-time scheduling, 1 ms); up to 12 ms on macOS** |
 
 ### G.3.6.1 Session description, general
@@ -252,7 +253,7 @@ The descriptors are written as G.2.2 gives them, and list what tests send and re
 | 8.1-2 | No fraction where none is needed | shall | Yes | Yes | test `ptime_is_written_and_read_as_aes67_clause_8_1_asks` |  |
 | 8.1-3 | Read as a decimal number | shall | Yes | Yes | test `ptime_is_written_and_read_as_aes67_clause_8_1_asks` |  |
 | 8.1-4 | Read right when it is not in table 4, or is written oddly | shall | Yes | Yes | test `ptime_is_written_and_read_as_aes67_clause_8_1_asks` |  |
-| 8.1-5 | Every description has a ptime | shall | Yes | Yes | test `generated_sdp_reads_back_the_same`; test `packet_times_are_written_exactly` |  |
+| 8.1-5 | Every description has a ptime | shall | Yes | Yes | test `generated_sdp_reads_back_the_same` (Anyway Base, `anyway-stream-proto`); test `packet_times_are_written_exactly` (Anyway Base, `anyway-stream-proto`) |  |
 | 8.1-6 | A maxptime where several packet times are offered | shall | n/a | n/a |  | For SIP negotiation; no SIP |
 | 8.1-7 | Packet times listed by RFC 5939 | may | n/a | n/a |  | For SIP negotiation; no SIP |
 | 8.1-8 | The same, for more than two standard packet times | should | n/a | n/a |  | For SIP negotiation; no SIP |
@@ -261,39 +262,41 @@ The descriptors are written as G.2.2 gives them, and list what tests send and re
 
 | Statement | Feature | Level | As delivered | Under strict | Evidence | Departures and notes |
 |---|---|---|---|---|---|---|
-| 8.2-1 | Each stream names its clock in `ts-refclk`, and it is read | shall | Yes | Yes | test `traceable_time_is_written_after_the_named_grandmaster_on_every_leg`; test `every_ts_refclk_line_is_read_and_a_named_grandmaster_taken_first` |  |
-| 8.2-1a | The clock is written as IEEE1588-2008 under the 2019 edition too | shall | Yes | Yes | test `generated_sdp_reads_back_the_same`; hardware: a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md) |  |
-| 8.2-2 | The grandmaster and its domain, or traceable time | shall | Yes | Yes | test `traceable_time_is_written_after_the_named_grandmaster_on_every_leg`; test `traceable_is_described_only_when_the_grandmaster_qualifies_and_naming_is_not_asked` |  |
-| 8.2-3 | A receiver connects when domain and grandmaster match | should | Yes | Yes | test `a_direct_stream_is_still_played_by_ptp_at_its_offset`; hardware: a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md) |  |
+| 8.2-1 | Each stream names its clock in `ts-refclk`, and it is read | shall | Yes | Yes | test `traceable_time_is_written_after_the_named_grandmaster_on_every_leg` (Anyway Base, `anyway-stream-proto`); test `every_ts_refclk_line_is_read_and_a_named_grandmaster_taken_first` (Anyway Base, `anyway-stream-proto`) |  |
+| 8.2-1a | The clock is written as IEEE1588-2008 under the 2019 edition too | shall | Yes | Yes | test `generated_sdp_reads_back_the_same` (Anyway Base, `anyway-stream-proto`); hardware: a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (`docs/hardware-results.md#tried-against-hardware`) |  |
+| 8.2-2 | The grandmaster and its domain, or traceable time | shall | Yes | Yes | test `traceable_time_is_written_after_the_named_grandmaster_on_every_leg` (Anyway Base, `anyway-stream-proto`); test `traceable_is_described_only_when_the_grandmaster_qualifies_and_naming_is_not_asked` |  |
+| 8.2-3 | A receiver connects when domain and grandmaster match | should | Yes | Yes | test `a_direct_stream_is_still_played_by_ptp_at_its_offset`; hardware: a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (`docs/hardware-results.md#tried-against-hardware`) |  |
 | 8.2-3a | A receiver connects when both sides have traceable time | should | Yes | Yes | code `crates/anyway-stream/src/receive_session.rs`; **no test shows it** |  |
 | 8.2-4 | A receiver does not connect across PTP domains | should | No | No |  | `aes67.domain-mismatch` |
 | 8.2-5 | A receiver connects when only the grandmaster differs | may | Yes | Yes | code `tools/anyway-cli/src/main.rs`; **no test shows it** | With a warning |
-| 8.2-6 | A receiver that does so watches for a loss of synchronization | should | Yes | Yes | test `a_drifting_sender_is_found_retimed_on_its_own_clock_and_brought_back_when_asked` | It says so, and by default times the stream from its own packets; under strict it only says so |
-| 8.2-8 | A sender updates its clock description when its clock changes | should | Yes | Yes | test `a_new_grandmaster_is_a_new_version_with_a_new_hash`; test `a_live_sender_says_traceable_time_while_its_grandmaster_does_on_both_legs` |  |
+| 8.2-6 | A receiver that does so watches for a loss of synchronization | should | Yes | Yes | test `a_drifting_sender_is_found_retimed_on_its_own_clock_and_brought_back_when_asked` (CI step "PTP between two processes, on loopback") | It says so, and by default times the stream from its own packets; under strict it only says so |
+| 8.2-8 | A sender updates its clock description when its clock changes | should | Yes | Yes | test `a_new_grandmaster_is_a_new_version_with_a_new_hash`; test `a_live_sender_says_traceable_time_while_its_grandmaster_does_on_both_legs` (CI step "PTP between two processes, on loopback") |  |
+| 8.2-9 | A receiver looks again when its own clock changes | information | - | - |  | **see 8.2-9a and 8.2-9b** |
 | 8.2-9a | After a change of its own clock, a receiver leaves a stream in another domain | should | n/a | n/a |  | For a receiver that refuses such a stream at the start (8.2-4); this one does not |
 | 8.2-9b | The same, for another grandmaster | should | n/a | n/a |  | For a receiver that refuses such a stream at the start (8.2-5); this one does not |
+| 8.2-10 | A receiver looks again when the description changes | information | - | - |  | **yes: it is read again, and followed or refused. See 8.2-10a and 8.2-10b** |
 | 8.2-10a | After a new description, a receiver leaves a stream in another domain | should | n/a | n/a |  | As 8.2-9a. A description read again that names another domain is refused, and the stream goes on as it was |
 | 8.2-10b | The same, for another grandmaster | should | n/a | n/a |  | As 8.2-9b |
 | 8.2-11 | What a receiver does when the clocks no longer match in a running stream | information | - | - |  | **goes on, warns, and watches for a loss of synchronization (8.2-6)** |
-| 8.2-12 | A receiver that goes on watches for a loss of synchronization | should | Yes | Yes | test `a_drifting_sender_is_found_retimed_on_its_own_clock_and_brought_back_when_asked` | As 8.2-6 |
+| 8.2-12 | A receiver that goes on watches for a loss of synchronization | should | Yes | Yes | test `a_drifting_sender_is_found_retimed_on_its_own_clock_and_brought_back_when_asked` (CI step "PTP between two processes, on loopback") | As 8.2-6 |
 
 ### G.3.7.1 RTP clock and media clock
 
 | Statement | Feature | Level | As delivered | Under strict | Evidence | Departures and notes |
 |---|---|---|---|---|---|---|
-| 8.3-1 | Each stream has a `mediaclk:direct` line | shall | Yes | Yes | test `generated_sdp_reads_back_the_same`; test `a_direct_stream_is_still_played_by_ptp_at_its_offset`; hardware: a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md) |  |
+| 8.3-1 | Each stream has a `mediaclk:direct` line | shall | Yes | Yes | test `generated_sdp_reads_back_the_same` (Anyway Base, `anyway-stream-proto`); test `a_direct_stream_is_still_played_by_ptp_at_its_offset`; hardware: a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (`docs/hardware-results.md#tried-against-hardware`) |  |
 
 ### G.3.7.2 Payload types
 
 | Statement | Feature | Level | As delivered | Under strict | Evidence | Departures and notes |
 |---|---|---|---|---|---|---|
-| 8.4-1 | The format comes from `rtpmap`, never from the number | shall | Yes | Yes | test `payload_types_follow_the_encoding_unless_given`; test `reads_a_dante_announcement` |  |
+| 8.4-1 | The format comes from `rtpmap`, never from the number | shall | Yes | Yes | test `payload_types_follow_the_encoding_unless_given`; test `reads_a_dante_announcement` (Anyway Base, `anyway-stream-proto`) |  |
 
 ### G.3.8 Discovery
 
 | Statement | Feature | Level | As delivered | Under strict | Evidence | Departures and notes |
 |---|---|---|---|---|---|---|
-| 9-1 | Discovery services | may | Yes | Yes | test `a_sent_stream_is_found_and_lost`; test `our_own_listing_is_found_and_described`; hardware: a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md) | **SAP, sent and heard; RAVENNA sessions over mDNS, listed and browsed. Descriptions over HTTP and RTSP** |
+| 9-1 | Discovery services | may | Yes | Yes | test `a_sent_stream_is_found_and_lost`; test `our_own_listing_is_found_and_described` (CI step "PTP between two processes, on loopback"); hardware: a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (`docs/hardware-results.md#tried-against-hardware`) | **SAP, sent and heard; RAVENNA sessions over mDNS, listed and browsed. Descriptions over HTTP and RTSP** |
 
 ### G.3.9.1 Unicast connections
 
@@ -312,18 +315,18 @@ The descriptors are written as G.2.2 gives them, and list what tests send and re
 
 | Statement | Feature | Level | As delivered | Under strict | Evidence | Departures and notes |
 |---|---|---|---|---|---|---|
-| 10.2-1 | Connecting without a protocol | may | Yes | Yes | test `a_sent_stream_is_found_and_lost`; hardware: a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md) | **a stream is found by SAP or mDNS, or its description is given, and its group is joined** |
-| 10.2-2 | IGMPv2 | shall | Not verified | Not verified |  | The operating system's; no capture has been made |
-| 10.2-3 | IGMPv3 | should | Not verified | Not verified |  | The operating system's; joins that name their source are asked for. No capture has been made |
-| 10.2-4 | IGMPv3 at the start, then what the network needs | shall | Not verified | Not verified |  | The operating system's; no capture has been made |
+| 10.2-1 | Connecting without a protocol | may | Yes | Yes | test `a_sent_stream_is_found_and_lost`; hardware: a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (`docs/hardware-results.md#tried-against-hardware`) | **a stream is found by SAP or mDNS, or its description is given, and its group is joined** |
+| 10.2-2 | IGMPv2 | shall | Not verified | Not verified |  | The operating system's; no capture has been made here. Pull request 161 has one |
+| 10.2-3 | IGMPv3 | should | Not verified | Not verified |  | The operating system's; joins that name their source are asked for. No capture has been made here. Pull request 161 has one |
+| 10.2-4 | IGMPv3 at the start, then what the network needs | shall | Not verified | Not verified |  | The operating system's; no capture has been made here. Pull request 161 has one |
 | 10.2-5 | It can be set to IGMPv2 | may | No | No |  | Not in this program; the operating system may offer it |
-| 10.2-6 | IGMP asks for every group used | shall | Yes | Yes | hardware: a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md); test `the_tests_stay_off_real_interfaces_unless_one_is_named` | Seen on the bench when a firewall that dropped IGMP stopped the stream |
+| 10.2-6 | IGMP asks for every group used | shall | Not verified | Not verified |  | Each group is joined, and the operating system sends the IGMP; no capture has been made here. Pull request 161 has one |
 
 ### G.3.10 Profiles
 
 | Statement | Feature | Level | As delivered | Under strict | Evidence | Departures and notes |
 |---|---|---|---|---|---|---|
-| A.0-1 | Other profiles than the default and the media ones | may | Yes | Yes | test `an_st_2059_2_follower_locks_in_domain_127_and_loses_the_master_after_3_to_4_announce_intervals` | **SMPTE ST 2059-2, following only** |
+| A.0-1 | Other profiles than the default and the media ones | may | Yes | Yes | test `an_st_2059_2_follower_locks_in_domain_127_and_loses_the_master_after_3_to_4_announce_intervals` (CI step "PTP between two processes, on loopback") | **SMPTE ST 2059-2, following only** |
 
 ### G.3.11.1 Media profile: identification
 
@@ -331,7 +334,7 @@ These bind only where 4.1-1 is answered yes: as delivered they do not bind, unde
 
 | Statement | Feature | Level | As delivered | Under strict | Evidence | Departures and notes |
 |---|---|---|---|---|---|---|
-| A.2.1-1 | The profile's identifier in management answers | shall | Yes | Yes | test `pmc_reads_a_serving_clock`; CI step "PTP management, against linuxptp's pmc" |  |
+| A.2.1-1 | The profile's identifier in management answers | shall | Yes | Yes | test `pmc_reads_a_serving_clock` (CI step "PTP management, against linuxptp's pmc"); CI step "PTP management, against linuxptp's pmc" |  |
 
 ### G.3.11.2 Media profile: attribute values (table A.1)
 
@@ -343,21 +346,21 @@ These bind only where 4.1-1 is answered yes: as delivered they do not bind, unde
 |---|---|---|---|---|---|---|
 | A.2.2-1 | The defaults hold as delivered, with nothing set | shall | No | No |  | `aes67.priority1`, `aes67.announce-interval`, `aes67.announce-timeout`, `stream.card-profile`. The defaults are Anyway's. Strict gives the profile's, but strict is itself a setting; and `card` does not take it |
 | A.2.2-2 | Wider ranges than the profile's | may | No | No |  | When serving, the ranges are the profile's own. A follower takes a leader's logMinDelayReqInterval from -7 to 5 |
-| A.2.2-3 | domainNumber 0 by default | shall | Yes | Yes | test `pmc_reads_a_serving_clock` |  |
+| A.2.2-3 | domainNumber 0 by default | shall | Yes | Yes | test `pmc_reads_a_serving_clock` (CI step "PTP management, against linuxptp's pmc") |  |
 | A.2.2-4 | domainNumber 0 to 127 | shall | Yes | Yes | test `the_aes67_profile_refuses_the_reserved_domains_128_to_255` |  |
-| A.2.2-5 | logAnnounceInterval 1 by default | shall | No | Yes | test `strict_announces_the_annex_a_values`; test `the_annex_a_defaults_profile_states_its_values` | `aes67.announce-interval` |
+| A.2.2-5 | logAnnounceInterval 1 by default | shall | No | Yes | test `strict_announces_the_annex_a_values` (CI step "PTP between two processes, on loopback"); test `the_annex_a_defaults_profile_states_its_values` | `aes67.announce-interval` |
 | A.2.2-6 | logAnnounceInterval 0 to 4 | shall | Yes | Yes | test `port_intervals_are_taken_within_their_profiles_ranges`; test `port_intervals_apply_under_the_aes67_and_ieee_1588_default_profiles` | **no wider** |
-| A.2.2-7 | logSyncInterval -3 by default | shall | Yes | Yes | test `pmc_reads_a_serving_clock`; test `the_annex_a_defaults_profile_states_its_values` |  |
+| A.2.2-7 | logSyncInterval -3 by default | shall | Yes | Yes | test `pmc_reads_a_serving_clock` (CI step "PTP management, against linuxptp's pmc"); test `the_annex_a_defaults_profile_states_its_values` |  |
 | A.2.2-8 | logSyncInterval -4 to 1 | shall | Yes | Yes | test `port_intervals_are_taken_within_their_profiles_ranges`; test `port_intervals_apply_under_the_aes67_and_ieee_1588_default_profiles` | **no wider** |
-| A.2.2-9 | logMinDelayReqInterval 0 by default | shall | Yes | Yes | test `pmc_reads_a_serving_clock`; test `the_annex_a_defaults_profile_states_its_values` |  |
+| A.2.2-9 | logMinDelayReqInterval 0 by default | shall | Yes | Yes | test `pmc_reads_a_serving_clock` (CI step "PTP management, against linuxptp's pmc"); test `the_annex_a_defaults_profile_states_its_values` |  |
 | A.2.2-10 | logMinDelayReqInterval -3 to 5, and from the Sync interval's to 5 above it | shall | Yes | Yes | test `port_intervals_are_taken_within_their_profiles_ranges`; test `port_intervals_apply_under_the_aes67_and_ieee_1588_default_profiles` | **no wider** |
 | A.2.2-11 | logMinPdelayReqInterval 0 by default | shall | Yes | Yes | test `the_delay_mechanism_is_the_profiles_unless_asked` | With `--ptp-delay-mechanism p2p` |
 | A.2.2-12 | logMinPdelayReqInterval 0 to 5 | shall | Yes | Yes | test `the_delay_mechanism_is_the_profiles_unless_asked` | **no wider**. `--ptp-pdelay-interval` |
 | A.2.2-13 | announceReceiptTimeout 3 by default | shall | No | Yes | test `under_the_annex_a_defaults_a_master_is_lost_three_stated_intervals_after`; test `the_annex_a_defaults_profile_states_its_values` | `aes67.announce-timeout` |
 | A.2.2-14 | announceReceiptTimeout 2 to 10 | shall | Yes | Yes | test `port_intervals_are_taken_within_their_profiles_ranges`; test `port_intervals_apply_under_the_aes67_and_ieee_1588_default_profiles`; test `a_configured_receipt_timeout_sets_when_the_master_is_lost` | **no wider** |
-| A.2.2-15 | priority1 128 by default | shall | No | Yes | test `strict_announces_the_annex_a_values`; test `under_the_annex_a_defaults_serving_by_quality_is_at_priority1_128` | `aes67.priority1` |
-| A.2.2-16 | priority2 128 by default | shall | Yes | Yes | test `pmc_reads_a_serving_clock` | 255 only for a clock of last resort, a mode of the library's that no command uses by default |
-| A.2.2-17 | timeReceiverOnly FALSE by default | shall | Yes | Yes | test `pmc_reads_a_serving_clock` | `--no-serve` sets it. A clock on Wi-Fi, or on a link not known to be wired, never serves |
+| A.2.2-15 | priority1 128 by default | shall | No | Yes | test `strict_announces_the_annex_a_values` (CI step "PTP between two processes, on loopback"); test `under_the_annex_a_defaults_serving_by_quality_is_at_priority1_128` | `aes67.priority1` |
+| A.2.2-16 | priority2 128 by default | shall | Yes | Yes | test `pmc_reads_a_serving_clock` (CI step "PTP management, against linuxptp's pmc") | 255 only for a clock of last resort, a mode of the library's that no command uses by default |
+| A.2.2-17 | timeReceiverOnly FALSE by default | shall | Yes | Yes | test `pmc_reads_a_serving_clock` (CI step "PTP management, against linuxptp's pmc") | `--no-serve` sets it. A clock on Wi-Fi, or on a link not known to be wired, never serves |
 | A.2.2-18 | A transparent clock's domain 0 by default | shall | n/a | n/a |  | Not a transparent clock |
 | A.2.2-19 | The averaging time of the clock's stated variance is 1 s | shall | Yes | Yes | code `crates/anyway-stream/src/steadiness.rs`; **no test shows it** |  |
 
@@ -381,7 +384,7 @@ These bind only where 4.1-1 is answered yes: as delivered they do not bind, unde
 | A.2.2-31 | clockClass 193, fallen from 14, the other way | information | n/a | n/a |  | No primary reference, media clock or frequency reference is connected to this clock. A program using the library may state a quality of its own |
 | A.2.2-32 | clockClass 220, never locked to a primary reference, within 1 ppm of a reference | information | n/a | n/a |  | No primary reference, media clock or frequency reference is connected to this clock. A program using the library may state a quality of its own |
 | A.2.2-33 | clockClass 228, the same within 10 ppm | information | n/a | n/a |  | No primary reference, media clock or frequency reference is connected to this clock. A program using the library may state a quality of its own |
-| A.2.2-34 | clockClass 248, when no other fits | information | Yes | Yes | test `pmc_reads_a_serving_clock`; test `a_clock_serving_by_quality_announces_its_true_quality_at_the_computer_priorities` |  |
+| A.2.2-34 | clockClass 248, when no other fits | information | Yes | Yes | test `pmc_reads_a_serving_clock` (CI step "PTP management, against linuxptp's pmc"); test `a_clock_serving_by_quality_announces_its_true_quality_at_the_computer_priorities` |  |
 | A.2.2-35 | clockClass 255, for a clock that only follows | information | Yes | Yes | test `a_slave_only_clock_reports_class_255_and_never_announces` |  |
 
 ### G.3.11.4 Media profile: PTP options
@@ -393,10 +396,10 @@ These bind only where 4.1-1 is answered yes: as delivered they do not bind, unde
 | A.2.3-1 | Options of IEEE 1588-2008 clause 17 | may | No | No |  | None is built |
 | A.2.3-2 | Unicast negotiation (16.1) | may | No | No |  | Not built |
 | A.2.3-3 | Those options are off until asked for | shall | Yes | Yes | code `crates/anyway-stream/src/ordinary_clock.rs`; **no test shows it** | None is built |
-| A.2.3-4 | Management messages | shall | Yes | Yes | test `pmc_reads_a_serving_clock`; test `null_management_set_and_command_are_answered_not_refused`; test `a_manager_on_any_port_gets_its_answer_on_that_port`; CI step "PTP management, against linuxptp's pmc" | `ptp.management-off`, `ptp.sys-no-management`. Data sets are read; nothing can be set but by a NULL_MANAGEMENT, which changes nothing. manufacturerIdentity is 00-00-00 (`ptp.manufacturer-identity`) |
-| A.2.3-5 | The best master clock algorithm is that of IEEE 1588-2008 9.3.2 | shall | Partial | Yes | test `under_strict_a_better_clock_takes_over_at_once`; test `figure_34_two_grandmasters_each_step_decides_in_order`; test `figure_35_steps_removed_more_than_one_apart`; test `an_announce_naming_this_clock_as_grandmaster_never_unseats_it` | `ptp.foreign-window-floor`, `ptp.follow-then-take-over`, `ptp.serve-hold`, `ptp.two-worse-announces`. Clocks are compared as 9.3.2 and 9.3.4 say in every mode; the departures are in when this clock acts on the result (9.3.3) |
-| A.2.3-6 | Delay request-response by default | shall | Yes | Yes | test `the_delay_mechanism_is_the_profiles_unless_asked`; test `pmc_reads_a_serving_clock` |  |
-| A.2.3-7 | Peer delay too | should | Yes | Yes | test `two_clocks_on_p2p_ports_lock_on_loopback`; CI step "PTP peer delay, against linuxptp's ptp4l" | `aes67.delay-mechanism-p2p` |
+| A.2.3-4 | Management messages | shall | Yes | Yes | test `pmc_reads_a_serving_clock` (CI step "PTP management, against linuxptp's pmc"); test `null_management_set_and_command_are_answered_not_refused`; test `a_manager_on_any_port_gets_its_answer_on_that_port`; CI step "PTP management, against linuxptp's pmc" | `ptp.management-off`, `ptp.sys-no-management`. Data sets are read; nothing can be set but by a NULL_MANAGEMENT, which changes nothing. manufacturerIdentity is 00-00-00 (`ptp.manufacturer-identity`) |
+| A.2.3-5 | The best master clock algorithm is that of IEEE 1588-2008 9.3.2 | shall | Partial | Partial | test `under_strict_a_better_clock_takes_over_at_once` (CI step "PTP between two processes, on loopback"); test `figure_34_two_grandmasters_each_step_decides_in_order`; test `figure_35_steps_removed_more_than_one_apart`; test `an_announce_naming_this_clock_as_grandmaster_never_unseats_it` | `ptp.foreign-window-floor`, `ptp.follow-then-take-over`, `ptp.serve-hold`, `ptp.two-worse-announces`, `ptp.port-states`. Clocks are compared as 9.3.2 and 9.3.4 say in every mode. The departures are in when this clock acts on the result (9.3.3); under strict only the missing port states are left |
+| A.2.3-6 | Delay request-response by default | shall | Yes | Yes | test `the_delay_mechanism_is_the_profiles_unless_asked`; test `pmc_reads_a_serving_clock` (CI step "PTP management, against linuxptp's pmc") |  |
+| A.2.3-7 | Peer delay too | should | Yes | Yes | test `two_clocks_on_p2p_ports_lock_on_loopback` (CI step "PTP between two processes, on loopback"); CI step "PTP peer delay, against linuxptp's ptp4l" | `aes67.delay-mechanism-p2p` |
 
 ### G.3.11.5 Media profile: the clock itself
 
