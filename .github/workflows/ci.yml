@@ -59,7 +59,10 @@ env:
 jobs:
   linux:
     name: Linux (with the PipeWire card)
-    runs-on: warp-ubuntu-2604-x64-4x
+    # GitHub's machine: the sender timing test below measures in real time,
+    # and WarpBuild's paused it for 3 ms once in 13 s (2026-12-22), over
+    # AES67's 17 packet times.
+    runs-on: ubuntu-latest
     # Fedora, as on the bench: its PipeWire is new enough for the bindings.
     # Allowed real-time scheduling, as a bench machine is: without it the
     # loopback bench's sending thread was refused it, stalled 4.3 ms once,
