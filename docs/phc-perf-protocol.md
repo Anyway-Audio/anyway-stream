@@ -216,6 +216,77 @@ phc2sys's median run's, no worse median, and no slower settling. The
 judge's noise is common to both and narrows the gap: compare the "RMS
 less judge noise" column for the size of the real difference.
 
+## The held-out check: written before its data was seen
+
+Written 2026-12-22, while the first held-out run was still going and
+before its author had seen any of it. The adaptive servo's settings
+(which filters, the 32 s averaging time, the gate, the steering time)
+were chosen on the six runs of 2026-12-21, so those runs cannot say
+whether it is better than PI. This says beforehand which runs can, and
+what they must show. The text and the settings do not change once a
+held-out run has been looked at; a change makes a new servo, which needs
+new runs.
+
+**What is under test**: `AdaptiveConfig::default()` as at Anyway Base
+0fe2457b. The code that decides is the same as in Stream bea5f7b2,
+99e23de5 and be3b8a7b, which the bench runs were built from.
+
+**The data**
+
+| Set | Runs | Standing |
+|---|---|---|
+| tuning | the six of 2026-12-21 | never evidence for the servo |
+| seen | 2026-12-22, 2 rounds of 600 s | made after the settings were fixed, but its results were known when this was written: supporting only |
+| H1 | 2026-12-22, 3 rounds of 900 s, `l1,a1,l8,a8m`, same Pi 5 | held out |
+| H2 | another day, 4 rounds of 900 s, the same configurations, on a second Pi 5, with `--log-machine` | held out |
+
+H1 decides for that one Pi 5. A claim about "a Raspberry Pi 5" needs H2
+as well. Every completed run counts. A run is left out only if a program
+crashed, a time daemon ran beside it, or its judge has fewer than 95 %
+of its readings, and then its whole round is left out and that is said.
+
+**Question A: is the adaptive servo better than PI?** `a1` against `l1`:
+the same rate and the same reading. Both conditions:
+
+1. *Live.* p99 of |offset| after 120 s, by the mean of the first judge's
+   brackets (neither program steers to that): lower for `a1` in the
+   pooled runs and in every round, and the 95 % interval of the pooled
+   difference is wholly below 0. The interval is a moving-block bootstrap
+   within each run (blocks of 60 s, 10,000 draws, seed 1), because
+   neighbouring readings are not independent. Besides: median no more
+   than 1 ns worse, worst settling to 100 ns no more than 1 s slower.
+2. *Replayed.* PI and the adaptive servo on the same noise: the programs'
+   own logs of `l1` and `a1` through `anyway-servo replay`, after 120 s.
+   With the 16 s and with the 8 s stand-in for the truth alike, the
+   adaptive servo's RMS is lower in at least five of six logs (seven of
+   eight for H2), and the mean of its p99s is no higher.
+
+**Question B: should 8 readings a second and the mean of 24 brackets be
+the default?** `a8m` against `l8`, by the second judge
+(`PTP_SYS_OFFSET`), narrowest bracket, which neither steers to: the
+conditions of A.1. Besides, the narrowest less the mean, over all of the
+first judge's readings, is within 2 ns of 0. Without a second judge the
+set cannot answer B.
+
+**The outcomes**, for each question:
+
+* *Pass*: every condition holds.
+* *Fail*: the interval of A.1 is wholly above 0, or PI has the lower RMS
+  in the majority of the replayed logs for both stand-ins.
+* *Undecided*: anything else. It is reported as undecided, not as a near
+  pass, and the next set is judged alone by the same rule.
+
+If A fails, `anyway phc sys` defaults to `--servo pi`. While A is
+undecided, the adaptive servo is not called better than phc2sys's. B
+passing on H1 alone does not change the default: that waits for H2.
+
+**Episodes.** An episode is three or more judge readings in a row whose
+narrowest bracket is at least 40 ns under the run's median. Each run's
+count is reported. They are part of the result and stay in the figures
+above. The same figures without them (from an episode's first reading to
+60 s after its last) are printed beside, to show how much of a difference
+is luck in who met more of them, and decide nothing.
+
 ## Step 4 (optional): load, real-time scheduling, a cold start
 
 * Load: run `stress-ng --cpu 4 --io 2 --timeout 4h` in another terminal
