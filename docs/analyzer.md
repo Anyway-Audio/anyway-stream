@@ -62,7 +62,14 @@ anyway analyze --sdp mic1.sdp studio.pcap  # hold a stream against this descript
 | `--capture-clock unknown\|utc\|ptp` | `unknown` | What the capture's timestamps are, used only when the capture holds no PTP Sync: `utc` for a machine whose clock is kept by NTP or PTP (PTP time is taken as 37 s ahead), `ptp` for a capture stamped by a PTP hardware clock. |
 | `--utc-offset <SECONDS>` | 37 | PTP time less UTC, with `--capture-clock utc`. |
 | `--domain <N>` | the domain with the most Syncs | The PTP domain to hold RTP timestamps against, for streams whose description names none. |
-| `--strict` | off | Exit status 3 when the worst verdict is WARN, 4 when it is FAIL. |
+| `--strict` | off | Exit with a status that says the worst verdict: the table below. |
+
+| Status | With `--strict` |
+|---|---|
+| 0 | Nothing warned or failed. With `--live`: and at least one whole window was judged. |
+| 3 | The worst verdict is WARN. |
+| 4 | A verdict is FAIL. With `--live`: also when the stream stopped (no packet for 1 s), or a window had no packet. |
+| 5 | With `--live`: nothing was judged, which is not a pass and not a warning: the run was shorter than a window, or this program fell behind in every window ("not judged"). |
 
 Exit status: 0 when the report was printed (whatever it says, without
 `--strict`); 1 when the capture or an SDP file could not be read, with
@@ -108,10 +115,11 @@ closing when the stream stops. What was not seen is never a pass:
   fails, and so does every window in which no packet came or none came
   for more than its last second. The bound of 1 s is this tool's own.
 - `--strict` exits 4 when any window failed or the stream has stopped,
-  3 when the worst is a warning, and 3 when no whole window was judged
+  3 when the worst is a warning, and 5 when no whole window was judged
   (the run was shorter than a window, or every window was "not
   judged"): standard error says which. It exits 0 only when at least
-  one window was judged and nothing warned or failed.
+  one window was judged and nothing warned or failed. The table of
+  statuses is under "Options" above.
 
 What it cannot see this way, which a capture does, and the report says
 so each time:

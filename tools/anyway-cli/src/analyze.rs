@@ -76,11 +76,22 @@ pub struct AnalyzeArgs {
     /// PTP time less UTC in seconds, with --capture-clock utc
     #[arg(long, default_value_t = 37, value_name = "SECONDS")]
     pub utc_offset: i16,
-    /// Exit with status 3 when the worst verdict is WARN and 4 when it
-    /// is FAIL (as `anyway doctor` does), for scripts. With --live: 4
-    /// also when the stream stopped, and 3 when no whole window was
-    /// judged, which is not a pass
-    #[arg(long)]
+    /// Exit with a status that says the worst verdict, for scripts
+    ///
+    /// The statuses with --strict (3 and 4 as `anyway doctor` gives them):
+    ///
+    ///   0  nothing warned or failed (with --live: and at least one
+    ///      whole window was judged)
+    ///   3  the worst verdict is WARN
+    ///   4  a verdict is FAIL (with --live: also when the stream stopped,
+    ///      or a window had no packet)
+    ///   5  nothing was judged, which is not a pass and not a warning
+    ///      (--live only: no whole window was judged, because the run
+    ///      was shorter than a window or this program fell behind in
+    ///      every one)
+    ///
+    /// Without --strict the status is 0 whenever the report was printed.
+    #[arg(long, verbatim_doc_comment)]
     pub strict: bool,
 }
 
@@ -216,13 +227,14 @@ fn window_line(report: &LiveReport) -> Option<String> {
 }
 
 /// The status `--strict` ends with: 4 for a failure (a verdict of any
-/// window, or a stream that stopped), 3 for a warning, and 3 when no
-/// whole window was judged, which is not a pass.
+/// window, or a stream that stopped), 3 for a warning, and 5 when no
+/// whole window was judged, which is neither a pass nor a warning: a
+/// script that watches a stream must be able to tell the two.
 fn strict_status(report: &LiveReport) -> i32 {
     match report.totals.worst {
         Level::Fail => 4,
         Level::Warn => 3,
-        _ if report.totals.windows == 0 => 3,
+        _ if report.totals.windows == 0 => 5,
         _ => 0,
     }
 }
@@ -551,7 +563,7 @@ mod tests {
         let (lines, report) = measured(8192, 0..1500, 1500, 0..0);
         assert!(lines.is_empty());
         assert_eq!(report.totals.windows, 0);
-        assert_eq!(strict_status(&report), 3);
+        assert_eq!(strict_status(&report), 5);
         // The only window that closed was not judged.
         let (lines, report) = measured(256, 0..2600, 2600, 500..1500);
         assert_eq!(lines.len(), 1, "{lines:?}");
@@ -560,7 +572,7 @@ mod tests {
             (report.totals.windows, report.totals.windows_discarded),
             (0, 1)
         );
-        assert_eq!(strict_status(&report), 3);
+        assert_eq!(strict_status(&report), 5);
         // The stream stops after 3 s.
         let (lines, report) = measured(8192, 0..3000, 9000, 0..0);
         assert_eq!(lines.len(), 4, "{lines:?}");

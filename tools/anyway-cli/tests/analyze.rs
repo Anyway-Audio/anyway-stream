@@ -303,7 +303,7 @@ fn live_strict_does_not_pass_when_no_window_was_judged() {
     send_stream(port, 2000, None);
     let out = child.wait_with_output().unwrap();
     let said = String::from_utf8(out.stderr).unwrap();
-    assert_eq!(out.status.code(), Some(3), "{said}");
+    assert_eq!(out.status.code(), Some(5), "{said}");
     assert!(said.contains("No whole window was judged"), "{said}");
     // Without --strict the same run ends with 0, and says the same.
     let (port, path) = live_sdp("analyze-live-short-2.sdp");
@@ -323,6 +323,15 @@ fn the_help_says_live_measures_one_leg_and_no_dscp() {
     assert!(text.contains("one leg only"), "{text}");
     assert!(text.contains("does not ask its socket"), "{text}");
     assert!(text.contains("no whole window"), "{text}");
+    // The statuses of --strict, each on a line of one table.
+    for line in [
+        "0  nothing warned or failed",
+        "3  the worst verdict is WARN",
+        "4  a verdict is FAIL",
+        "5  nothing was judged",
+    ] {
+        assert!(text.contains(line), "{line}: {text}");
+    }
 }
 
 #[test]

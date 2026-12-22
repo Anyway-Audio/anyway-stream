@@ -64,7 +64,7 @@ change.
   reads, for `anyway_analyzer::live` to measure the stream as it runs.
   A window that was not judged prints "not judged"; a stream that stops
   is said at once and fails its windows; `--strict` exits 4 when the
-  stream stopped and 3 when no whole window was judged; the report says
+  stream stopped and 5 when no whole window was judged; the report says
   that one leg only is measured and that DSCP and the time to live are
   not asked for. A tap whose reader is dropped makes no more records.
   Writing to it takes no lock and allocates nothing.
