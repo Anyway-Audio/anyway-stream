@@ -7,7 +7,7 @@
 # judged by the same read-only measure. The protocol is
 # docs/phc-perf-protocol.md; the report is scripts/ptp-perf-report.py.
 #
-#   sudo scripts/ptp-perf-compare.sh --anyway PATH --phc /dev/ptpN|IFACE
+#   sudo sh scripts/ptp-perf-compare.sh --anyway PATH --phc /dev/ptpN|IFACE
 #        [--configs l1,a1,l8,a8,a8m] [--rounds N] [--seconds N]
 #        [--utc-offset S] [--no-perturb] [--rt] [--stop-time-daemons]
 #        [--force] [--out DIR]
@@ -34,13 +34,18 @@
 #
 # Needs root (steering the system clock). Refuses while chronyd, ntpd or
 # systemd-timesyncd runs unless --stop-time-daemons (they are started
-# again at the end, even on Ctrl-C), and while phc2sys, ptp4l steering
-# the system clock, timemaster or ts2phc run. No PTP is sent.
+# again at the end, even on Ctrl-C), and while phc2sys, timemaster or
+# ts2phc run. It refuses when the card's clock is more than 1 s from the
+# system clock (on TAI - UTC): with --force it runs anyway, for a card
+# that follows an untraceable leader (the system clock is put on the
+# card's time for the runs; the protocol, "Step 0", says when that is
+# fine). Exits non-zero unless every configuration of every round ran
+# and was judged. No PTP is sent.
 
 set -eu
 
 usage() {
-  sed -n '5,39p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '5,43p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 anyway="" phc="" configs="l1,a1,l8,a8,a8m" rounds=3 seconds=900 utc=37
@@ -88,10 +93,12 @@ pid=""
 stop_run() {
   [ -n "$pid" ] || return 0
   kill -TERM "$pid" 2>/dev/null || true
-  n=0
-  while kill -0 "$pid" 2>/dev/null && [ "$n" -lt 50 ]; do
+  # Its own counter: a shared name once ended each round after its
+  # first run.
+  waited=0
+  while kill -0 "$pid" 2>/dev/null && [ "$waited" -lt 50 ]; do
     sleep 0.1
-    n=$((n + 1))
+    waited=$((waited + 1))
   done
   kill -KILL "$pid" 2>/dev/null || true
   wait "$pid" 2>/dev/null || true
@@ -196,19 +203,34 @@ run() {
 }
 
 set -- $configs
-n=$#
+nconfigs=$#
+ran=0
 r=1
 while [ "$r" -le "$rounds" ]; do
   # Rotate the order by one each round.
   i=0
-  while [ "$i" -lt "$n" ]; do
-    k=$(( (i + r - 1) % n + 1 ))
+  while [ "$i" -lt "$nconfigs" ]; do
+    k=$(( (i + r - 1) % nconfigs + 1 ))
     eval "c=\${$k}"
     run "$r" "$c"
+    ran=$((ran + 1))
     i=$((i + 1))
   done
   r=$((r + 1))
 done
 
+# Every configuration of every round must have run and been judged.
+missing=""
+r=1
+while [ "$r" -le "$rounds" ]; do
+  for c in $configs; do
+    [ -s "$out/r$r-$c.judge.txt" ] || missing="$missing r$r-$c"
+  done
+  r=$((r + 1))
+done
 restore
-echo "files in $out; report: python3 scripts/ptp-perf-report.py $out"
+if [ -n "$missing" ] || [ "$ran" -ne $((rounds * nconfigs)) ]; then
+  echo "ptp-perf-compare: $ran of $((rounds * nconfigs)) runs made; missing or empty:$missing" >&2
+  exit 1
+fi
+echo "files in $out; report: python3 -I scripts/ptp-perf-report.py $out"

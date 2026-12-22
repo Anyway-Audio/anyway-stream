@@ -41,6 +41,13 @@ through `anyway-servo replay`, and from the clock modelled on them
   would halve the error). Both rest on the reading noise staying white
   and independent, which step 1 measures.
 
+Step 1 on a Pi 5 (2026-12-22): the narrowest bracket's noise is 19.0 ns
+at 16 readings a second and 18.8 at 1; the mean of the brackets' is 7.7
+and 8.5 ns per half of 12 (about 5.5 and 6.0 for a full reading of 24),
+the median's 10.9 and 11.5. The mean's TDEV at 16 a second falls as
+white noise (2.99 / 2.07 / 1.44 / 1.08 ns at 1 to 8 readings) until the
+wander shows from 32 readings. Both levers hold on that card.
+
 ## Step 0: the machine
 
 * Build `anyway` from the branch under test (`cargo build --release -p
@@ -49,9 +56,23 @@ through `anyway-servo replay`, and from the clock modelled on them
   and leave the CPU governor as it is (the report records it and the
   temperature at the start and after each run). A run on a cold board
   is a different experiment (step 4).
+* The scripts are run through `sh` and `python3` as written here, so a
+  copy that lost their exec bits (a `git archive` tarball, say) works
+  as it is.
 * Nothing else may steer the system clock: the scripts stop chrony,
   ntpd and systemd-timesyncd with `--stop-time-daemons` and start them
   again at the end; they refuse while phc2sys, ts2phc or timemaster run.
+
+* **A card's clock far from the system clock.** The script refuses when
+  the card's clock is more than a second from the system clock (on
+  TAI − UTC), as following it moves the system clock that far. On a
+  machine whose card follows a PTP leader that is not traceable (a
+  device that kept its own time, say: one Pi 5 at the bench follows an
+  AVIO 1.26 s off), pass `--force`: both programs then put the system
+  clock on the card's time for the runs, the comparison is as valid
+  (it is of the system clock against the card, not against UTC), and
+  chrony or timesyncd, started again at the end, bring it back. Do not
+  run it so on a machine whose wall clock others rely on meanwhile.
 
 ## Step 1: the reading noise (10 minutes, steers nothing)
 
@@ -82,7 +103,7 @@ readings. Read it as:
 ## Step 2: the interleaved comparison (3 h 45 min)
 
 ```sh
-sudo scripts/ptp-perf-compare.sh --anyway ./anyway --phc eth0 \
+sudo sh scripts/ptp-perf-compare.sh --anyway ./anyway --phc eth0 \
     --configs l1,a1,l8,a8,a8m --rounds 3 --seconds 900 --stop-time-daemons
 ```
 
