@@ -221,6 +221,18 @@ pub fn refuse_ticker_spawn_for_tests() {
     ticker::refuse_next_spawn();
 }
 
+/// Each console lookup moves the fake host clock (`set_host_clock_for_tests`)
+/// on by `delay`, as a configd that takes that long to answer (None: no
+/// delay). Cleared by a reset.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn set_console_lookup_delay_for_tests(delay: Option<std::time::Duration>) {
+    let ticks = delay.map_or(0, |d| {
+        (d.as_secs_f64() * abi::host_ticks_per_second()) as u64
+    });
+    access::set_test_lookup_delay(ticks);
+}
+
 /// Ticker threads can start again.
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]

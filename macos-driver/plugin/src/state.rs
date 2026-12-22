@@ -291,17 +291,21 @@ pub fn access_for(pid: i32) -> String {
     if !ticker::alive() {
         retry_share(&mut acc, Instant::now());
     }
+    // The time of the look is read before configd is asked, as in
+    // look_at_console: a helper held up during the call must not date an
+    // old answer as new (that would stretch the lease).
+    let now = now_ns();
     let console = access::console_uid();
     let changed = matches!(acc.guard.granted(), Some(g) if console != Some(g));
     if changed && !ticker::alive() {
-        let look = acc.guard.look(now_ns(), console);
+        let look = acc.guard.look(now, console);
         if look.changed {
             log_console("a request", look.console);
         }
         if look.rotate {
             rotate(&mut acc);
         }
-    } else if acc.guard.request(now_ns(), console).changed {
+    } else if acc.guard.request(now, console).changed {
         log_console("a request", console);
     }
     if changed && ticker::alive() {
@@ -319,7 +323,7 @@ pub fn access_for(pid: i32) -> String {
     };
     let given = match answer {
         Ok((uid, name)) => {
-            acc.guard.grant(uid, now_ns());
+            acc.guard.grant(uid, now);
             name
         }
         Err(why) => {
@@ -1023,6 +1027,8 @@ pub fn snapshot(addr: &Addr) -> Snapshot {
 /// the default name prefix. Only while no IO runs (tests).
 pub fn reset() {
     ticker::stop();
+    #[cfg(feature = "test-hooks")]
+    access::set_test_lookup_delay(0);
     REGION.store(std::ptr::null_mut(), SeqCst);
     let drained = wait_drained(RESET_DRAIN);
     io::stop_clock();

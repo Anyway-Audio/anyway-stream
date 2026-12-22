@@ -19,8 +19,9 @@
 //!   notification from configd. Nothing counts wakes: a timer the system
 //!   lets slip makes the looks later, never rarer than the wakes.
 //! - A look that answers another uid (the login window's 0 too) rotates
-//!   at once; an unknown answer rotates only when it is the second in a
-//!   row.
+//!   at once; unknown answers rotate only once they have lasted 1 s by the
+//!   clock ([`UNKNOWN_FOR_A_CHANGE_NS`]), so a short blip does not cut off
+//!   the rightful user.
 //! - The lease: the time of the last successful look that confirmed the
 //!   user the name went to: a ticker wake's, configd's notification's or
 //!   a request's (the grant counts as one). Nothing else renews it. While the name is out and
@@ -29,43 +30,51 @@
 //!   come, the old user's engine hears and feeds the card for at most
 //!   [`LEASE_NS`] after the last time that user was seen at the screen.
 
-/// Unknown answers in a row that count as a change.
-const NONES_FOR_A_CHANGE: u8 = 2;
+/// How long, by the clock, configd's answers must stay unknown before
+/// they count as a change: 1 s, well inside the lease. A short blip of
+/// unknown answers (several wakes in a row, now that every wake looks) is
+/// not a change; the lease still runs out 2 s after the last confirmation.
+pub const UNKNOWN_FOR_A_CHANGE_NS: u64 = 1_000_000_000;
 
 /// How long the audio path serves the user the name went to after the
 /// last look that confirmed that user: 2 s.
 pub const LEASE_NS: u64 = 2_000_000_000;
 
-/// Tells a change of the console user from a lookup that failed once.
+const _: () = assert!(UNKNOWN_FOR_A_CHANGE_NS < LEASE_NS);
+
+/// Tells a change of the console user from a lookup that failed for a moment.
 #[derive(Debug, Default, Clone)]
 pub struct ConsoleWatch {
-    /// Unknown answers in a row.
-    nones: u8,
+    /// When the current run of unknown answers began.
+    unknown_since: Option<u64>,
 }
 
 impl ConsoleWatch {
     pub const fn new() -> ConsoleWatch {
-        ConsoleWatch { nones: 0 }
+        ConsoleWatch {
+            unknown_since: None,
+        }
     }
 
-    /// One look at the console (`console`) while the name was given to
-    /// `granted`: true when the memory must be rotated. Another uid (the
-    /// login window's 0 too) is a change at once; an unknown answer only
-    /// when it is the second in a row.
-    pub fn observe(&mut self, granted: Option<u32>, console: Option<u32>) -> bool {
+    /// One look at the console at `now` (`console`) while the name was
+    /// given to `granted`: true when the memory must be rotated. Another
+    /// uid (the login window's 0 too) is a change at once; unknown answers
+    /// only once they have lasted [`UNKNOWN_FOR_A_CHANGE_NS`] (from the
+    /// first of the run to this one), with no known answer between.
+    pub fn observe(&mut self, now: u64, granted: Option<u32>, console: Option<u32>) -> bool {
         let Some(granted) = granted else {
-            self.nones = 0;
+            self.unknown_since = None;
             return false;
         };
         match console {
             Some(uid) => {
-                self.nones = 0;
+                self.unknown_since = None;
                 uid != granted
             }
             None => {
-                self.nones = self.nones.saturating_add(1);
-                if self.nones >= NONES_FOR_A_CHANGE {
-                    self.nones = 0;
+                let since = *self.unknown_since.get_or_insert(now);
+                if now.saturating_sub(since) >= UNKNOWN_FOR_A_CHANGE_NS {
+                    self.unknown_since = None;
                     true
                 } else {
                     false
@@ -74,9 +83,9 @@ impl ConsoleWatch {
         }
     }
 
-    /// True after an unknown answer: the next look may rotate.
+    /// True during a run of unknown answers.
     pub fn pending(&self) -> bool {
-        self.nones > 0
+        self.unknown_since.is_some()
     }
 }
 
@@ -177,7 +186,7 @@ impl ConsoleGuard {
     /// that user.
     pub fn look(&mut self, now: u64, console: Option<u32>) -> Look {
         let changed = self.saw(console);
-        let rotate = self.watch.observe(self.granted, console);
+        let rotate = self.watch.observe(now, self.granted, console);
         if !rotate && console.is_some() && console == self.granted {
             self.confirm(now);
         }
@@ -198,7 +207,7 @@ impl ConsoleGuard {
     /// A ticker wake at `now`: while the name is out, looks (`console`).
     pub fn wake(&mut self, now: u64, console: impl FnOnce() -> Option<u32>) -> Look {
         if self.granted.is_none() {
-            let _ = self.watch.observe(None, None);
+            let _ = self.watch.observe(now, None, None);
             return Look::default();
         }
         self.look(now, console())
@@ -234,23 +243,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn one_unknown_console_answer_is_not_a_change_and_two_are() {
+    fn unknown_answers_are_a_change_only_once_they_last_1_s() {
+        const S: u64 = 1_000_000_000;
         let mut w = ConsoleWatch::default();
         // Nobody given the name: nothing to rotate.
-        assert!(!w.observe(None, Some(502)));
-        assert!(!w.observe(None, None));
+        assert!(!w.observe(0, None, Some(502)));
+        assert!(!w.observe(0, None, None));
         // The same user: no change.
-        assert!(!w.observe(Some(501), Some(501)));
+        assert!(!w.observe(S, Some(501), Some(501)));
         // Another user: at once.
-        assert!(w.observe(Some(501), Some(502)));
+        assert!(w.observe(S, Some(501), Some(502)));
         // The login window (uid 0) is another user too.
-        assert!(w.observe(Some(501), Some(0)));
-        // Unknown once, then known again: no change.
-        assert!(!w.observe(Some(501), None));
-        assert!(!w.observe(Some(501), Some(501)));
-        // Unknown twice in a row: a change.
-        assert!(!w.observe(Some(501), None));
-        assert!(w.observe(Some(501), None));
+        assert!(w.observe(S, Some(501), Some(0)));
+        // Unknown, unknown again soon after, then known: no change.
+        assert!(!w.observe(2 * S, Some(501), None));
+        assert!(!w.observe(2 * S + S / 10, Some(501), None));
+        assert!(!w.observe(2 * S + S / 5, Some(501), Some(501)));
+        // A new run counts from its own start.
+        assert!(!w.observe(3 * S, Some(501), None));
+        assert!(!w.observe(4 * S - 1, Some(501), None));
+        assert!(w.observe(4 * S, Some(501), None));
     }
 
     const MS: u64 = 1_000_000;
@@ -447,5 +459,47 @@ mod tests {
         assert!(!l.rotate && l.changed);
         assert!(!g.may_pass(10 * S));
         assert_eq!(g.granted(), Some(501));
+    }
+
+    #[test]
+    fn a_short_blip_of_unknown_answers_does_not_rotate() {
+        // configd unknown for 0.5 s (six wakes in a row), then the same user.
+        let mut g = guard();
+        let t0 = 7 * S;
+        g.grant(501, t0);
+        let from = t0 + 10 * S;
+        let console = |t: u64| {
+            if (from..from + 500 * MS).contains(&t) {
+                None
+            } else {
+                Some(501)
+            }
+        };
+        let ticks: Vec<u64> = (1..=300).map(|k| t0 + k * WAKE).collect();
+        let mut held = false;
+        for &t in &ticks {
+            assert!(!g.wake(t, || console(t)).rotate, "rotated at {t}");
+            held |= !g.may_pass(t);
+        }
+        assert!(!held, "the rightful user was held");
+        assert_eq!(g.granted(), Some(501));
+    }
+
+    #[test]
+    fn a_long_spell_of_unknown_answers_rotates_within_the_lease() {
+        let mut g = guard();
+        let t0 = 7 * S;
+        g.grant(501, t0);
+        let from = t0 + 5 * S + 10 * MS;
+        let console = |t: u64| (t < from).then_some(501);
+        let rotated = wakes(&mut g, (1..=200).map(|k| t0 + k * WAKE), console);
+        // The first unknown answer comes at the first wake after `from`;
+        // a rotation one second of unknown answers later, inside the lease.
+        assert!(
+            rotated.is_some_and(|r| r >= from + UNKNOWN_FOR_A_CHANGE_NS
+                && r <= from + UNKNOWN_FOR_A_CHANGE_NS + 2 * WAKE
+                && r < from + LEASE),
+            "rotated at {rotated:?}, unknown from {from}"
+        );
     }
 }

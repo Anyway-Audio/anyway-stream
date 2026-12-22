@@ -115,6 +115,12 @@ pub(crate) fn lease_holds() -> bool {
     host_now() < LEASE_UNTIL.load(Ordering::Acquire)
 }
 
+/// Moves the test's host time on by `ticks` (from the host clock if none is set).
+#[cfg(feature = "test-hooks")]
+pub(crate) fn advance_test_now(ticks: u64) {
+    TEST_NOW.store(host_now().saturating_add(ticks), Ordering::Relaxed);
+}
+
 /// Sets the host time the clock reads (None: the real host clock again).
 #[cfg(feature = "test-hooks")]
 pub(crate) fn set_test_now(t: Option<u64>) {

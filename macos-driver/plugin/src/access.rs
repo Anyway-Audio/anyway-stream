@@ -157,10 +157,26 @@ impl LogLimit {
 /// The login window reads as uid 0, which the gate refuses.
 pub fn console_uid() -> Option<u32> {
     #[cfg(feature = "test-hooks")]
-    if let Some(uid) = *TEST_CONSOLE.lock().unwrap_or_else(|e| e.into_inner()) {
-        return uid;
+    {
+        let delay = TEST_LOOKUP_DELAY.load(std::sync::atomic::Ordering::Relaxed);
+        if delay > 0 {
+            crate::io::advance_test_now(delay);
+        }
+        if let Some(uid) = *TEST_CONSOLE.lock().unwrap_or_else(|e| e.into_inner()) {
+            return uid;
+        }
     }
     system_console_uid()
+}
+
+/// Host ticks each console lookup moves a test's fake host clock on, as a
+/// configd that takes that long to answer; 0 for none.
+#[cfg(feature = "test-hooks")]
+static TEST_LOOKUP_DELAY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(feature = "test-hooks")]
+pub fn set_test_lookup_delay(ticks: u64) {
+    TEST_LOOKUP_DELAY.store(ticks, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// SCDynamicStoreCopyConsoleUser (configd, which Core Audio's sandbox lets
@@ -206,7 +222,7 @@ extern "C" fn console_changed(_store: Cf, _changed: Cf, _info: *mut c_void) {
     crate::state::console_notified();
 }
 
-/// Asks configd to say when State:/Users/ConsoleUser changes, on a queue of
+/// Asks configd to say when its console-user key changes, on a queue of
 /// the plug-in's own; the store lives as long as the process. Once only.
 /// Core Audio's sandbox profile lets the plug-in reach configd; if this
 /// fails anyway, the ticker looks at every wake instead.

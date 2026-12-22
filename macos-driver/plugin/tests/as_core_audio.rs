@@ -11,10 +11,10 @@ use anyway_card_plugin::{
     allow_ticker_spawn_for_tests, check_console_for_tests, clock_waiters_for_tests,
     console_notified_for_tests, fail_shares_for_tests, hold_clock_for_tests, hold_region_for_tests,
     log_lines_for_tests, panic_ticker_for_tests, refuse_ticker_spawn_for_tests, reset_for_tests,
-    retired_for_tests, retry_share_now_for_tests, set_console_uid_for_tests,
-    set_host_clock_for_tests, set_legacy_name_for_tests, set_region_prefix_for_tests,
-    set_ticker_wake_for_tests, share_retry_for_tests, ticker_counts_for_tests,
-    ticker_threads_for_tests, AnywayCard_Create,
+    retired_for_tests, retry_share_now_for_tests, set_console_lookup_delay_for_tests,
+    set_console_uid_for_tests, set_host_clock_for_tests, set_legacy_name_for_tests,
+    set_region_prefix_for_tests, set_ticker_wake_for_tests, share_retry_for_tests,
+    ticker_counts_for_tests, ticker_threads_for_tests, AnywayCard_Create,
 };
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -2690,28 +2690,40 @@ fn the_layout_is_the_one_with_private_access() {
 }
 
 #[test]
-fn the_console_user_unknown_once_is_not_a_change_but_twice_is() {
+fn unknown_console_answers_are_a_change_only_once_they_last_1_s() {
     let _turn = serial();
-    // Only this test's looks count: the ticker does not wake meanwhile.
-    set_ticker_wake_for_tests(Some(Duration::from_secs(3_600)));
+    // Only this test's looks count, at the times it sets.
+    let t0 = now_ticks();
+    let clock = FakeClock::at(t0, Duration::from_secs(3_600));
+    let tps = host_ticks_per_second();
+    let at = |s: f64| t0 + (s * tps) as u64;
     let card = Card::start();
     let old = card.shared();
     let r = unsafe { Region::from_init(old.ptr) };
-    // configd did not answer once: nothing happens.
+    // configd does not answer, twice within half a second: nothing happens.
     set_console_uid_for_tests(Some(None));
+    clock.set(at(0.1));
     check_console_for_tests();
-    assert!(!r.revoked(), "one unknown answer rotated the memory");
+    clock.set(at(0.6));
+    check_console_for_tests();
+    assert!(!r.revoked(), "a short blip rotated the memory");
     // Known again, the same user: still nothing.
     set_console_uid_for_tests(Some(Some(my_uid())));
+    clock.set(at(0.7));
     check_console_for_tests();
     assert!(!r.revoked());
-    // Unknown twice in a row: rotated.
+    // Unknown from 0.8 s: not yet at 1.7 s, rotated at 1.9 s.
     set_console_uid_for_tests(Some(None));
+    clock.set(at(0.8));
     check_console_for_tests();
-    assert!(!r.revoked());
+    clock.set(at(1.7));
     check_console_for_tests();
-    set_ticker_wake_for_tests(None);
-    assert!(r.revoked(), "two unknown answers in a row did not rotate");
+    assert!(!r.revoked(), "rotated before 1 s of unknown answers");
+    clock.set(at(1.9));
+    check_console_for_tests();
+    assert!(r.revoked(), "1.1 s of unknown answers did not rotate");
+    drop(card);
+    drop(clock);
 }
 
 #[test]
@@ -2989,6 +3001,37 @@ fn without_a_ticker_the_card_goes_silent_after_the_lease_until_a_look_succeeds()
     clock.set(at(6.5));
     ticker_wakes(3);
     assert!(write(&card), "audio did not come back with the ticker");
+    card.stop_io();
+    drop(card);
+    drop(clock);
+}
+
+#[test]
+fn a_request_dates_its_look_from_before_the_lookup() {
+    let _turn = serial();
+    let t0 = now_ticks();
+    let clock = FakeClock::at(t0, Duration::from_secs(3_600));
+    let tps = host_ticks_per_second();
+    let at = |s: f64| t0 + (s * tps) as u64;
+    let card = Card::start();
+    let m = card.shared();
+    let r = m.region();
+    card.start_io();
+    // At 1 s a request asks; configd takes 1.5 s to answer it.
+    clock.set(at(1.0));
+    set_console_lookup_delay_for_tests(Some(Duration::from_millis(1_500)));
+    assert!(AccessName::parse(&card.access_as(my_pid())).is_some());
+    set_console_lookup_delay_for_tests(None);
+    // The look is dated 1 s, so the lease ends at 3 s, not 4.5 s.
+    clock.set(at(3.1));
+    let before = r.output_head();
+    let mut buf = ramp(512);
+    card.io(OP_WRITE_MIX, 0.0, &mut buf);
+    assert_eq!(
+        r.output_head(),
+        before,
+        "the late answer stretched the lease"
+    );
     card.stop_io();
     drop(card);
     drop(clock);

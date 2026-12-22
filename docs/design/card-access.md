@@ -224,7 +224,7 @@ The plug-in remembers the uid it last gave the name to. Its ticker (a
 plain thread that wakes about 12 times a second) acts on changes of the
 console user:
 
-- configd tells the plug-in when `State:/Users/ConsoleUser` changes
+- configd tells the plug-in when its console-user key changes
   (`SCDynamicStoreSetNotificationKeys` on a dispatch queue of the
   plug-in's own; under Core Audio's sandbox profile the registration
   succeeds). The notification looks and rotates by itself, on configd's
@@ -243,11 +243,13 @@ console user:
   while the ticker rotates (new memory, then at most 100 ms of draining). The card crate asks again
   for about 0.2 s, so the new user's engine attaches once the new memory
   is made.
-- Another uid (the login window's 0 too) is a change at once. An unknown
-  answer (configd busy or restarting) counts only when it is the second in
-  a row, so one failed lookup does not cut off the engine. With no ticker
-  running, the second look waits for the next notification or `pdAc`
-  request: one unknown answer alone then rotates nothing until one comes.
+- Another uid (the login window's 0 too) is a change at once. Unknown
+  answers (configd busy or restarting) count only once they have lasted
+  1 s by the clock, with no known answer between, so a blip of failed
+  lookups (several wakes in a row, now that every wake looks) does not cut
+  off the engine. Unknown answers confirm nobody, so the lease still runs
+  out 2 s after the last known answer. With no ticker running, the next
+  look waits for the next notification or `pdAc` request.
 
 On a change:
 
