@@ -1,11 +1,0 @@
-v=0
-o=- 77 5 IN IP4 192.0.2.50
-s=ry secondary
-m=audio 5004 RTA/PVP 97prim1/32
-a=rtpmap:97 L24/48+00/2
-a=ptry
-m=audio 5006 RTP/AVP 97
-c=IN IP4 239.69.2.1/32
-a=rtpmap:97 L24/48+00/2
-a=ptime:1me.2.1 190.50
-a=mid:secondary

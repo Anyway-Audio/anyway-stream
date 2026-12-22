@@ -176,8 +176,14 @@ pub struct PeerDelayStatus {
     /// is not measured yet; portDS.meanLinkDelay then gives the delay the
     /// follower still uses.
     pub mean_link_delay_ns: Option<i64>,
-    /// The last link delay measured, before the filter.
+    /// The last link delay measured, as it came out, before the filter:
+    /// below zero when the stamps' errors were larger than the link's
+    /// delay (it is then used as 0).
     pub last_link_delay_ns: Option<i64>,
+    /// Link delays that came out below zero, down to −1 ms, and were used
+    /// as 0. A few are the noise of software stamps on a short link; many
+    /// say that stamps on one side are late or early.
+    pub negative_link_delays: u64,
     /// `neighborRateRatio`, when measured: the peer's clock rate over this
     /// one's. `None` while it is taken as 1.
     pub neighbor_rate_ratio: Option<f64>,
@@ -345,6 +351,7 @@ impl PeerDelay {
                 log_min_pdelay_req_interval: log_interval,
                 mean_link_delay_ns: None,
                 last_link_delay_ns: None,
+                negative_link_delays: 0,
                 neighbor_rate_ratio: None,
                 peer: None,
                 requests_sent: 0,
@@ -724,9 +731,14 @@ impl PeerDelay {
             self.status.responses_refused += 1;
             return;
         }
-        let delay = (delay.round() as i64).max(0);
+        let measured = delay.round() as i64;
         self.status.responses_used += 1;
-        self.last_link_delay_ns = Some(delay);
+        self.last_link_delay_ns = Some(measured);
+        if measured < 0 {
+            self.status.negative_link_delays += 1;
+        }
+        // No link has less than none.
+        let delay = measured.max(0);
         self.delays.push_back((t1, delay));
         while self.delays.len() > DELAY_WINDOW
             || self
@@ -1409,7 +1421,9 @@ mod tests {
         a.handle_resp(&resp_from(&req, 3, false, 11_000), 0, port(1), 10_000);
         a.settle_due(SECOND);
         assert_eq!(a.take_measurement(), Some((0, 0)));
-        assert_eq!(a.status().last_link_delay_ns, Some(0));
+        // As measured in the status, with a count; used as 0.
+        assert_eq!(a.status().last_link_delay_ns, Some(-500));
+        assert_eq!(a.status().negative_link_delays, 1);
         assert_eq!(a.link_delay_ns(), Some(0));
         assert_eq!(a.status().responses_refused, 0);
         // -1.5 ms: refused.

@@ -1,8 +1,0 @@
-v=0
-o=- 77 5 IN at=0 0
-a=gr2oup:DUPsecondary
-m=audio 2502 RTP/AVP 97
-c=IN IP4 239.69.1.32
-a=rtpmap:97 L24/48000/2
-a=pL24ptime:1
-a=ts-refclk:ptp=IEEE-2008:00-qD-1FC=9

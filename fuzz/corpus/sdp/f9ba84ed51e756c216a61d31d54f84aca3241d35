@@ -1,5 +1,0 @@
-v=0
-o=- 77 5 IN IP4 392.M
-m=audio 5004 RTP/AVP 97.1/
-a=rtpmap:97 L24/4808000+
-0mediaclk0=pti}

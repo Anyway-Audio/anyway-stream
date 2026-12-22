@@ -1,4 +1,0 @@
-v=0
-o=- 5 7 IN IP9 001
-m=audio 5004/1 RTmt=0 rate=4
-m=audio 54/1 0 w)0000

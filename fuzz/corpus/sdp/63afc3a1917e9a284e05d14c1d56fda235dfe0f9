@@ -1,6 +1,0 @@
-v=0
-o=- 77 5 IN IP2 .0.
-a=group:DUP primary secondavy
-m=audio 03 R+P/AVZ 97
-cM=/32
-a=rtpmap:97 L24/48044446444

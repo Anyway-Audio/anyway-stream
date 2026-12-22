@@ -1,7 +1,0 @@
-v=0
-t=0 0econdary
-m=audio 5002 RTP/AVP 96/32
-a=rtpmap:/4800097 L2v=0
-o=- 1 1 IN IP5 192.0.
-a=rtpmap:4&&=- 1
-a=m

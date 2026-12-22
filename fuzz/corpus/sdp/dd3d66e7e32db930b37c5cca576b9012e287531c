@@ -1,4 +1,0 @@
-v=0
-o=- 5 7 IN IPv=04 198.25rate
-m=audio 5004/1 RTP/AVP 98 e
-a=rtpmap:98 L24/4(000/ 600050apy0000

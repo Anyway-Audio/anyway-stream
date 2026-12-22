@@ -84,11 +84,29 @@ fails on a file it cannot read. What it finds that is not private goes in
 `scripts/privacy-allowlist.txt` with its exact count and a reason; a new
 occurrence then fails until the count is raised.
 
+## Changes to the shared crates
+
+`anyway-stream-proto` (the wire formats), `anyway-dns` (multicast DNS)
+and `anyway-ptp-servo` (the clock servos) are not in this repository:
+they are in [Anyway Base](https://github.com/Anyway-Audio/anyway-base), which
+Anyway Control, Anyway Route and Anyway Clock use too. A change to one
+of them is a pull request there. This repository takes them from
+crates.io by an ordinary requirement (never `=`), so a release there
+needs no release here.
+
+When a change here needs a change there that is not released yet, the
+pull request here may point at a commit of Anyway Base's main for as
+long as that takes (`[patch.crates-io]` with `git` and `rev`, and that
+repository named in `deny.toml`'s `allow-git`). No release is made while
+such a patch is in the manifest: release Anyway Base first, remove the
+patch, then release here. `scripts/check-downstream.sh` in Anyway Base
+builds a checkout of this repository against a working copy of it.
+
 ## Minimum supported Rust version
 
 Each published crate builds on the `rust-version` its manifest declares:
-1.95 for the workspace (`[workspace.package]` in `Cargo.toml`) and for
-`anyway-dns` (its own manifest). The `macos-driver/` crates declare none.
+1.95 for the workspace (`[workspace.package]` in `Cargo.toml`). The
+`macos-driver/` crates declare none.
 
 The policy:
 
@@ -100,7 +118,7 @@ The policy:
    Linux" (ci.yml) and "MSRV, macOS" (msrv-macos.yml) in the same pull
    request.
 
-Checked: the Linux MSRV job builds the workspace and `anyway-dns` on 1.95
+Checked: the Linux MSRV job builds the workspace on 1.95
 (a required check), the macOS MSRV job builds the
 workspace on 1.95 on every push to `main` and nightly (not on pull
 requests, to spare GitHub's scarce macOS runners), and the Linux job's step "The Rust-version
@@ -147,22 +165,20 @@ warnings` fails on the project's own use of a deprecated item.
 ## Semver checks
 
 `scripts/semver-report.sh` runs `cargo semver-checks` on each published
-library crate against its latest version on crates.io. Only `anyway-stream-proto`
-and `anyway-dns` freeze their API at beta 1: for them the CI job "Semver"
-blocks a breaking change once the crate's version and its baseline's (the
-latest on crates.io) are both beta or later (a breaking change then needs a
-new major, or before 1.0 minor, version). Until then, and for the other
-crates, any release may break the API: a break found is a warning in the
+library crate against its latest version on crates.io. The two crates
+whose API froze at beta 1, `anyway-stream-proto` and `anyway-dns`, are in
+Anyway Base's repository (https://github.com/Anyway-Audio/anyway-base), where
+the CI job "Semver" blocks a breaking change to them. For the crates
+here, any release may break the API until the release candidates: a break found is a warning in the
 run's summary and must be marked "Breaking" in CHANGELOG.md. A
 check that could not run fails the job.
 
 The run's summary has one row per crate: its version in the tree, its
 baseline (the latest version on crates.io, so the last beta until a
 release candidate is published) and the result. The crates that block are
-those in `SEMVER_BLOCKING` (default `anyway-stream-proto anyway-dns`). For the
+those in `SEMVER_BLOCKING` (default: none). For the
 release candidates and after 1.0.0, set it to the crates named stable
-(ruled 2026-12-17, D18: `anyway-stream-proto anyway-dns anyway-stream
-anyway-stream-audio`), so that a break in any of them fails the job; the job is
+here (ruled 2026-12-17, D18: `anyway-stream anyway-stream-audio`), so that a break in any of them fails the job; the job is
 then made a required check. Until that is done a break in `anyway-stream` or
 `anyway-stream-audio` is reported, not blocked, and is listed in
 [docs/migrating-to-1.0.md](docs/migrating-to-1.0.md).
@@ -192,7 +208,7 @@ What each stage promises, and the Rust-version and deprecation rules: [docs/stab
 
 ## Before you open a pull request
 
-    cargo fmt --check -p anyway-dns -p anyway-stream-proto -p anyway-stream -p anyway-stream-audio -p anyway-cli -p anyway-card-bridge -p anyway-bench
+    cargo fmt --check -p anyway-stream -p anyway-stream-audio -p anyway-cli -p anyway-card-bridge -p anyway-bench
     cargo clippy --workspace --all-targets -- -D warnings
     cargo test --workspace
 
@@ -211,7 +227,6 @@ On macOS, also the sound card's own workspace:
 The lints and tests behind the test hooks, as the Linux job runs them:
 
     cargo clippy -p anyway-stream --all-targets --features test-hooks -- -D warnings
-    cargo clippy -p anyway-dns --all-targets --features test-hooks -- -D warnings
     cargo clippy -p anyway-stream-audio --all-targets --features test-hooks -- -D warnings
     cargo clippy -p anyway-bench --all-targets --features test-hooks -- -D warnings
     ANYWAY_STREAM_TEST_INTERFACE=127.0.0.1 cargo test -p anyway-stream-audio --features test-hooks --test restart --test no_alloc
@@ -222,15 +237,13 @@ ports, groups of the tests' own, multicast time to live 0), about three
 minutes: the commands of the Linux job's step "PTP between two processes,
 on loopback" in `.github/workflows/ci.yml`, with `ANYWAY_STREAM_PTP_TESTS=1` and
 `ANYWAY_STREAM_MDNS_TESTS=1` set so that they fail, not skip, where loopback
-multicast does not work. And `anyway-dns` with no standard library:
-
-    rustup target add thumbv7em-none-eabihf
-    cargo build -p anyway-dns --target thumbv7em-none-eabihf
+multicast does not work. (`anyway-dns`, `anyway-stream-proto` and
+`anyway-ptp-servo`, and their builds with no standard library, are
+checked in Anyway Base's repository.)
 
 The docs, with warnings as errors:
 
     RUSTDOCFLAGS="-D warnings" cargo doc -p anyway-stream --no-deps
-    RUSTDOCFLAGS="-D warnings" cargo doc -p anyway-dns --no-deps --features std
 
 The release checks, each a job of its own in CI (the privacy scan needs
 Python 3.11 or later as `python3`):
@@ -246,8 +259,7 @@ Python 3.11 or later as `python3`):
     cargo deny --manifest-path macos-driver/Cargo.toml check --config deny.toml
     scripts/semver-report.sh         # breaking changes against crates.io (a report)
 
-The MSRV is `rust-version` in the workspace's `Cargo.toml` and
-anyway-dns's own (both 1.95); `rustup toolchain install 1.95` first.
+The MSRV is `rust-version` in the workspace's `Cargo.toml` (1.95); `rustup toolchain install 1.95` first.
 CI installs `cargo-deny` and `cargo-semver-checks` at pinned versions;
 the same versions locally:
 
@@ -269,6 +281,6 @@ workspace's tests there, the loopback `test-hooks` tests included; it is not
 yet a required check (Windows support is in flight: #25). On Linux, without a Windows machine, the same
 lints can be had with `rustup target add x86_64-pc-windows-msvc` and
 
-    cargo clippy --target x86_64-pc-windows-msvc -p anyway-stream-proto -p anyway-dns -p anyway-stream -p anyway-stream-audio -p anyway-card-bridge -p anyway-cli -p anyway-bench --all-targets -- -D warnings
+    cargo clippy --target x86_64-pc-windows-msvc -p anyway-stream -p anyway-stream-audio -p anyway-card-bridge -p anyway-cli -p anyway-bench --all-targets -- -D warnings
 
 which type-checks without linking.

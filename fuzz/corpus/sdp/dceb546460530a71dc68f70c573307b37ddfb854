@@ -1,7 +1,0 @@
-v=0
-o=- 5 7 IN IP4 198.51.9o8000/1
-m=audio 5004/1 RTPP4 2
-a=rtpmap:99 L24/4800100.9																																																																										
-a=rtpmap:49 L0/8
-a=0.125
-a=sy raw/90000

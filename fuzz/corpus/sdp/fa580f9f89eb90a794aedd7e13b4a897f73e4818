@@ -1,11 +1,0 @@
-v=0
-o=- 77 5 IN IP4 192.0.2.50
-s=Pairt
-=0 0
-a=group:DUP primary secondary
-m=audio 5004 RTP/AVP 97
-c=IN IP4 239.69.1.1/320.2.50
-a=mhdnly
-a=rtpmap:97 L24/48000/2
-a=ts-refclk:ptp=IEp670
-a=mid:secondary

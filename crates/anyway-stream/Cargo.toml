@@ -12,16 +12,22 @@ categories.workspace = true
 readme = "../../README.md"
 
 [dependencies]
-anyway-stream-proto = { path = "../anyway-stream-proto", version = "=0.1.0-beta.7" }
+# The next three come from Anyway Base
+# (https://github.com/Anyway-Audio/anyway-base), the repository of the
+# crates the Anyway products share. They are taken by an ordinary
+# requirement, never `=`: Anyway Base's API only grows within 0.1 (its CI
+# checks it), so this crate, Anyway Control and Anyway Route can each be
+# built against any release of it. 0.1.0-beta.8 is the first release from
+# there, and the first with the peer delay messages this crate uses.
+anyway-stream-proto = "0.1.0-beta.8"
 # Its socket driver, for RAVENNA browsing over multicast DNS.
-anyway-dns = { path = "../anyway-dns", version = "=0.1.0-beta.4", features = ["std"] }
+anyway-dns = { version = "0.1.0-beta.8", features = ["std"] }
 # The clock servos of `anyway phc sys` and `anyway phc gnss` (phc_tools).
-anyway-ptp-servo = { path = "../anyway-ptp-servo", version = "=0.1.0-beta.7" }
+anyway-ptp-servo = "0.1.0-beta.8"
 # The compliance switch: the departure registry, the setting's resolver,
-# and the local-plan clockIdentity every clock takes (docs/design/conformance.md).
-# From Anyway Base, by git until Base releases it (docs/RELEASING.md):
-# its pull request 4 (on 3). The version is what Base will release.
-anyway-conformance = { git = "https://github.com/Anyway-Audio/anyway-base", rev = "dc71acc935b7b9fcd059a9b4fbb529c6d5652028", version = "0.1.0-beta.8" }
+# and the local-plan clockIdentity every clock takes (Anyway Base's
+# docs/design/conformance.md). 0.1.0-beta.9 is its first release.
+anyway-conformance = "0.1.0-beta.9"
 socket2 = { version = "0.5", features = ["all"] }
 if-addrs = "0.16"
 # The system's random source: a clock identity made up, and the secret
@@ -104,6 +110,10 @@ required-features = ["test-hooks"]
 
 [[test]]
 name = "ptp_sys"
+required-features = ["test-hooks"]
+
+[[test]]
+name = "wire_marking"
 required-features = ["test-hooks"]
 
 [[test]]

@@ -1,6 +1,0 @@
-v=0
-o=- 77 5 IN IP4 4.2
-a=group:
-a=s
-a=group:
-a=rce-f
