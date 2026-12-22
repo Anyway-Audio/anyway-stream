@@ -46,6 +46,7 @@ const LATE_FOR_NS: i64 = 20 * MS;
 
 /// How much a link's delay is to cover.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum Preset {
     /// For talking: 10 ms of cover. Some dropouts on a home line.
     Short,
@@ -69,6 +70,7 @@ impl Preset {
 
 /// How the delay is chosen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Choice {
     /// Measured, with this cover.
     Preset(Preset),
@@ -186,6 +188,7 @@ impl Default for Spread {
 
 /// What the delay did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Change {
     /// It began to grow to this, with no break in the audio.
     Growing(i64),

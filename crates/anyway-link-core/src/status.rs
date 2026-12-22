@@ -9,6 +9,7 @@ use crate::wire::Refusal;
 
 /// How the audio is doing, in one word.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Health {
     /// Nothing lost in the last ten seconds.
     Good,

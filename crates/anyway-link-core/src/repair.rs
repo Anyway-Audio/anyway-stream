@@ -41,6 +41,7 @@ enum Slot {
 
 /// What a packet that came was.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Came {
     /// The newest so far.
     New,
@@ -56,6 +57,7 @@ pub enum Came {
 
 /// What was counted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub struct Counts {
     /// Packets lost on the way: asked for, and not merely out of order, or
     /// never here at all.
@@ -78,6 +80,7 @@ pub struct Counts {
 
 /// When requests are made.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct Pace {
     /// The round trip.
     pub round_trip_ns: i64,
@@ -86,6 +89,17 @@ pub struct Pace {
     /// The longest a gap may stand before it is asked for, whatever the
     /// order packets come in: so that requests still have time to work.
     pub longest_wait_ns: i64,
+}
+
+impl Pace {
+    /// These times.
+    pub fn new(round_trip_ns: i64, again_ns: i64, longest_wait_ns: i64) -> Pace {
+        Pace {
+            round_trip_ns,
+            again_ns,
+            longest_wait_ns,
+        }
+    }
 }
 
 /// See the module's text.

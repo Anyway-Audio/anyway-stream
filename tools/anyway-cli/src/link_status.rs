@@ -234,7 +234,7 @@ fn facts(status: &LinkStatus, hour: &Counts, seconds: u64) -> Vec<String> {
     if status.raises > 0 {
         facts.push(format!("The delay was raised {} times", status.raises));
     }
-    if !status.realtime {
+    if status.realtime == Some(false) {
         facts.push("The system refused real-time priority: a busy machine may add dropouts".into());
     }
     facts
@@ -418,7 +418,7 @@ mod tests {
         let mut status = LinkStatus::default();
         status.situation = Some(Situation::Up);
         status.health = Some(Health::Good);
-        status.realtime = true;
+        status.realtime = Some(true);
         status.arrived = 60_000;
         status
     }

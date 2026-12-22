@@ -10,6 +10,9 @@ homepage.workspace = true
 keywords.workspace = true
 categories.workspace = true
 readme = "README.md"
+# Never published from here: it moves to Anyway Base first, and
+# anyway-stream then takes it from there.
+publish = false
 
 # No dependencies: it is to move to the shared base repository, for every
 # Anyway product and for small devices (`no_std` with `alloc`).

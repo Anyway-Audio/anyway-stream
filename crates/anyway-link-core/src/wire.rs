@@ -33,6 +33,7 @@ pub const MAX_NAME: usize = 64;
 
 /// What a datagram on the link's port is, by its first bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Datagram {
     /// Audio.
     Rtp,
@@ -56,6 +57,7 @@ pub fn classify(datagram: &[u8]) -> Datagram {
 
 /// The linear PCM a link carries (AES67-2023 7.1 names both).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Pcm {
     /// 16-bit samples.
     L16,
@@ -75,6 +77,7 @@ impl Pcm {
 
 /// The audio one end sends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Format {
     /// 16 or 24 bits.
     pub pcm: Pcm,
@@ -93,10 +96,35 @@ pub struct Format {
 /// The most audio in one packet: with every header it still fits the 1,280
 /// bytes every IPv6 path and Tailscale carry.
 pub const MAX_AUDIO_BYTES: usize = 1152;
-/// The highest sample rate a link carries.
-pub const MAX_SAMPLE_RATE: u32 = 192_000;
+/// The sample rates a link carries.
+pub const SAMPLE_RATES: [u32; 6] = [44_100, 48_000, 88_200, 96_000, 176_400, 192_000];
 
 impl Format {
+    /// This audio; see [`Format::is_valid`] for what a link carries.
+    pub fn new(
+        pcm: Pcm,
+        channels: u16,
+        sample_rate: u32,
+        frames: u16,
+        payload_type: u8,
+        ssrc: u32,
+    ) -> Format {
+        Format {
+            pcm,
+            channels,
+            sample_rate,
+            frames,
+            payload_type,
+            ssrc,
+        }
+    }
+
+    /// Samples a second, of all channels together: what the memory to
+    /// receive it follows from.
+    pub fn samples_per_second(&self) -> u64 {
+        self.channels as u64 * self.sample_rate as u64
+    }
+
     /// Bytes of audio in each packet.
     pub fn audio_bytes(&self) -> usize {
         self.pcm.bytes() * self.channels as usize * self.frames as usize
@@ -113,11 +141,11 @@ impl Format {
         (self.audio_bytes() as u64 + 40) * 8 * self.sample_rate as u64 / self.frames as u64
     }
 
-    /// Whether a link can carry it: 1 channel or more, 8 to 192 kHz, 1 to
-    /// 20 ms packets of at most [`MAX_AUDIO_BYTES`] of audio, and a
+    /// Whether a link can carry it: 1 channel or more, one of
+    /// [`SAMPLE_RATES`], 1 to 20 ms packets of at most [`MAX_AUDIO_BYTES`] of audio, and a
     /// dynamic payload type.
     pub fn is_valid(&self) -> bool {
-        (8_000..=MAX_SAMPLE_RATE).contains(&self.sample_rate)
+        SAMPLE_RATES.contains(&self.sample_rate)
             && self.channels > 0
             && self.frames > 0
             && (900_000..=20 * crate::MS).contains(&self.packet_ns())
@@ -129,6 +157,7 @@ impl Format {
 /// What times an end's audio, as that end says. A claim, never a fact: it is
 /// shown, and compared with this end's own clock, and served to nobody.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub struct ClockState {
     /// Timed by PTP; otherwise by the machine's own clock.
     pub ptp: bool,
@@ -144,6 +173,7 @@ pub struct ClockState {
 
 /// What an end says of itself when a link is made.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub struct Description {
     /// Its name, for people: at most [`MAX_NAME`] bytes, no control
     /// characters.
@@ -152,6 +182,16 @@ pub struct Description {
     pub sends: Option<Format>,
     /// What times that audio.
     pub clock: ClockState,
+}
+
+impl Description {
+    /// An end of this name that sends nothing, timed by its own clock.
+    pub fn new(name: &str) -> Description {
+        Description {
+            name: clean_name(name),
+            ..Description::default()
+        }
+    }
 }
 
 /// Cuts a name to what a [`Description`] may carry.
@@ -172,8 +212,8 @@ pub fn clean_name(name: &str) -> String {
 pub enum Refusal {
     /// The other end is in a link with someone else.
     Busy,
-    /// The other end does not take the audio offered (more channels than it
-    /// allows, or a format it does not know).
+    /// The other end does not take the audio offered (more channels or
+    /// a higher rate than it allows, or a format it does not know).
     Format,
 }
 
@@ -182,8 +222,8 @@ impl fmt::Display for Refusal {
         f.write_str(match self {
             Refusal::Busy => "the other end is already in a link with someone else",
             Refusal::Format => {
-                "the other end does not take this audio: it allows fewer channels, or another \
-                 format"
+                "the other end does not take this audio: it allows fewer channels, a lower rate, \
+                 or another format"
             }
         })
     }
@@ -191,6 +231,7 @@ impl fmt::Display for Refusal {
 
 /// Why an end is not sending the audio it described.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum Paused {
     /// It is sending.
     #[default]
@@ -203,6 +244,7 @@ pub enum Paused {
 
 /// What an end has received so far, for the other end to judge the line by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub struct Report {
     /// Packets of audio that came, copies included, modulo 2^32.
     pub arrived: u32,
@@ -218,6 +260,7 @@ pub struct Report {
 
 /// Sent by both ends five times a second while a link is up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub struct State {
     /// Counts these messages, so that an old one arriving late is known.
     pub number: u32,
@@ -237,6 +280,7 @@ pub struct State {
 /// One of the link's own messages.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(clippy::large_enum_variant)]
+#[non_exhaustive]
 pub enum Message {
     /// Caller to listener: a link, please. Sent first with a zero cookie,
     /// then with the one from the [`Message::Challenge`].
@@ -288,19 +332,20 @@ pub enum Message {
         session: u64,
     },
     /// Either way, to an address the link was heard from but does not use
-    /// yet: are you there?
+    /// yet: are you there? It never says the link's number, as whoever is
+    /// there may not know it.
     PathCheck {
-        /// The link's number.
-        session: u64,
-        /// To be given back from that address.
+        /// A number made up for this check.
         probe: u64,
+        /// Shows that this end knows the link's number.
+        proof: u64,
     },
     /// The answer to a [`Message::PathCheck`], to where that came from.
     PathAnswer {
-        /// The link's number.
-        session: u64,
         /// As it came.
         probe: u64,
+        /// Shows that this end knows the link's number too.
+        proof: u64,
     },
 }
 
@@ -498,13 +543,13 @@ impl Message {
                 w.put(&[6]);
                 w.put(&session.to_be_bytes());
             }
-            Message::PathCheck { session, probe } | Message::PathAnswer { session, probe } => {
+            Message::PathCheck { probe, proof } | Message::PathAnswer { probe, proof } => {
                 w.put(&[match self {
                     Message::PathCheck { .. } => 7,
                     _ => 8,
                 }]);
-                w.put(&session.to_be_bytes());
                 w.put(&probe.to_be_bytes());
+                w.put(&proof.to_be_bytes());
             }
         }
         w.at
@@ -574,12 +619,12 @@ impl Message {
             }
             6 => Message::Goodbye { session: r.u64()? },
             7 => Message::PathCheck {
-                session: r.u64()?,
                 probe: r.u64()?,
+                proof: r.u64()?,
             },
             8 => Message::PathAnswer {
-                session: r.u64()?,
                 probe: r.u64()?,
+                proof: r.u64()?,
             },
             _ => return None,
         })
@@ -662,14 +707,8 @@ mod tests {
                 state: State::default(),
             },
             Message::Goodbye { session: 3 },
-            Message::PathCheck {
-                session: 3,
-                probe: 4,
-            },
-            Message::PathAnswer {
-                session: 3,
-                probe: 4,
-            },
+            Message::PathCheck { probe: 3, proof: 4 },
+            Message::PathAnswer { probe: 3, proof: 4 },
         ]
     }
 
@@ -794,6 +833,7 @@ mod tests {
         bad(|f| f.frames = 0);
         bad(|f| f.frames = 24);
         bad(|f| f.sample_rate = 0);
+        bad(|f| f.sample_rate = 50_000);
         bad(|f| f.sample_rate = u32::MAX);
         bad(|f| f.payload_type = 200);
         bad(|f| f.payload_type = 72);

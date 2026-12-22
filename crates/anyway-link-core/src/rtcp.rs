@@ -114,6 +114,7 @@ pub fn read_nacks(datagram: &[u8], from: u32, media: u32, mut asked: impl FnMut(
 
 /// What a sender report says of the stream sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Sent {
     /// The wall clock as NTP has it: seconds since 1900 in the upper half,
     /// the fraction in the lower.
@@ -126,8 +127,21 @@ pub struct Sent {
     pub bytes: u32,
 }
 
+impl Sent {
+    /// These figures.
+    pub fn new(ntp: u64, timestamp: u32, packets: u32, bytes: u32) -> Sent {
+        Sent {
+            ntp,
+            timestamp,
+            packets,
+            bytes,
+        }
+    }
+}
+
 /// What a report says of the stream received.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Heard {
     /// The stream's source.
     pub source: u32,
@@ -139,6 +153,19 @@ pub struct Heard {
     pub highest: u32,
     /// The arrival jitter, in timestamp units.
     pub jitter: u32,
+}
+
+impl Heard {
+    /// These figures.
+    pub fn new(source: u32, fraction_lost: u8, lost: u32, highest: u32, jitter: u32) -> Heard {
+        Heard {
+            source,
+            fraction_lost,
+            lost,
+            highest,
+            jitter,
+        }
+    }
 }
 
 /// Writes a sender report (`sent` given) or receiver report, with `cname`

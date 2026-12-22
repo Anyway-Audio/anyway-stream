@@ -156,3 +156,11 @@ match fd00:: crates/anyway-link-core/src/address.rs 1 -- the edges of the addres
 match fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff crates/anyway-link-core/src/address.rs 1 -- the edges of the address blocks a link allows or refuses, in the test of that rule
 match fe80:: crates/anyway-link-core/src/address.rs 1 -- the edges of the address blocks a link allows or refuses, in the test of that rule
 match febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff crates/anyway-link-core/src/address.rs 1 -- the edges of the address blocks a link allows or refuses, in the test of that rule
+match fe80::1%2 crates/anyway-link-core/src/address.rs 3 -- link-local addresses made up for the test that their zone counts
+match fe80::1%3 crates/anyway-link-core/src/address.rs 1 -- link-local addresses made up for the test that their zone counts
+match fe80::1%7 crates/anyway-stream/tests/link_relay.rs 1 -- link-local addresses made up for the test that their zone counts
+match fe80::1 crates/anyway-link-core/src/address.rs 2 -- link-local addresses made up for the test that their zone counts
+match fe80::1 crates/anyway-stream/tests/link_relay.rs 1 -- link-local addresses made up for the test that their zone counts
+match fe80::2%8 crates/anyway-stream/tests/link_relay.rs 1 -- link-local addresses made up for the test that their zone counts
+match fe80::2 crates/anyway-stream/tests/link_relay.rs 2 -- link-local addresses made up for the test that their zone counts
+match fe80:: docs/linking-sites.md 1 -- a block of link-local addresses, not one

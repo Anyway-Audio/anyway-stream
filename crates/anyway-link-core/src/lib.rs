@@ -35,6 +35,7 @@ pub mod address;
 pub mod breaker;
 pub mod delay;
 pub mod history;
+mod proof;
 pub mod repair;
 pub mod rtcp;
 pub mod session;

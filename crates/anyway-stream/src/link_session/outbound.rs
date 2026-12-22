@@ -184,16 +184,15 @@ impl Outbound {
         }
     }
 
-    /// Sends up to `most` copies that were asked for.
+    /// Sends the copies that were asked for, as many as may go now.
     pub fn send_copies(
         &self,
         now_ns: i64,
         round_trip_ns: i64,
         socket: &UdpSocket,
         buffer: &mut [u8],
-        most: usize,
     ) {
-        for _ in 0..most {
+        loop {
             let (length, to) = {
                 let mut kept = recover(&self.kept);
                 let Some(to) = kept.to else {

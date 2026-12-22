@@ -262,12 +262,12 @@ fn addresses_outside_private_networks_and_vpns_are_refused() {
     for role in [call("8.8.8.8:5010"), listen("8.8.8.8")] {
         assert!(matches!(
             open(role, "127.0.0.1:0"),
-            Err(LinkError::NotPrivate(_))
+            Err(LinkError::Address(_))
         ));
     }
     assert!(matches!(
         open(call("127.0.0.1:5010"), "8.8.8.8:0"),
-        Err(LinkError::NotPrivate(_))
+        Err(LinkError::Address(_))
     ));
     assert!(matches!(
         open(call("127.0.0.1:5010"), "0.0.0.0:0"),
@@ -281,6 +281,68 @@ fn addresses_outside_private_networks_and_vpns_are_refused() {
         open(call("[::1]:5010"), "127.0.0.1:0"),
         Err(LinkError::Families)
     ));
+}
+
+#[test]
+fn a_networks_broadcast_address_is_no_other_end() {
+    // Loopback is a network too: 127.0.0.0/8, where the system says so.
+    let call = LinkRole::Call("127.255.255.255:5010".parse().unwrap());
+    let opened = LinkSession::open(config("x", call), None);
+    if cfg!(target_os = "linux") {
+        assert!(matches!(opened, Err(LinkError::Broadcast(_))));
+    }
+}
+
+#[test]
+fn a_link_local_address_is_on_one_network() {
+    let open = |bind: &str, role: LinkRole| {
+        let config = LinkConfig::new("x", role, bind.parse().unwrap());
+        LinkSession::open(config, None).map(|_| ())
+    };
+    let call = |to: &str| LinkRole::Call(to.parse().unwrap());
+    // No zone at this end; then the other end's is another one.
+    assert!(matches!(
+        open("[fe80::1]:0", call("[fe80::2]:5010")),
+        Err(LinkError::Address(_))
+    ));
+    assert!(matches!(
+        open("[fe80::1%7]:0", call("[fe80::2%8]:5010")),
+        Err(LinkError::Zone)
+    ));
+    assert!(matches!(
+        open(
+            "[::1]:0",
+            LinkRole::Listen(vec!["fe80::2".parse().unwrap()])
+        ),
+        Err(LinkError::Families)
+    ));
+}
+
+#[test]
+fn more_audio_than_this_end_takes_is_refused() {
+    let mut listen = config("B", LinkRole::Listen(vec![loopback(0).ip()]));
+    listen.takes_channels = 2;
+    let b = LinkSession::open(listen, None).unwrap();
+    let fast = LinkAudioFormat {
+        sample_rate: 96_000,
+        frames: 96,
+        ..STEREO
+    };
+    let tone = Tone::new(997.0, -20.0, 96_000, 2);
+    let a = LinkSession::open(
+        config("A", LinkRole::Call(b.local_addr())),
+        Some((fast, Box::new(tone))),
+    )
+    .unwrap();
+    let status = wait(&a, 3, |status| {
+        matches!(status.situation, Some(Situation::Refused(_)))
+    });
+    assert!(status
+        .situation
+        .unwrap()
+        .to_string()
+        .contains("a lower rate"));
+    assert!(b.audio().is_none());
 }
 
 #[test]

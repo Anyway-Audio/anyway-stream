@@ -8,7 +8,9 @@
 //! again: that request left before the copy could arrive. A copy is the same
 //! bytes that were sent first. Copies may take a quarter
 //! of the stream's own rate, averaged over the time the history covers;
-//! past that a request waits, and the oldest waiting are dropped first.
+//! past that a request waits, and the oldest waiting are dropped first. And
+//! at any moment they go out at no more than twice the stream's rate, so
+//! that a long break is not answered with a burst that causes the next one.
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
@@ -19,6 +21,11 @@ pub const COPY_SHARE: u64 = 4;
 /// The most packets a history holds: a request names them by a 16-bit
 /// number, and half of those are enough to tell old from new.
 pub const MAX_PACKETS: usize = 32_768;
+
+/// Copies sent for each packet of the stream, at the most.
+pub const COPY_PEAK: u32 = 2;
+/// Copies that may go at once, after a time without any.
+const COPIES_SAVED: u32 = 8;
 
 const NONE: u32 = u32::MAX;
 
@@ -37,6 +44,8 @@ pub struct History {
     /// Bytes of copies that may be sent now.
     allowance: u64,
     most: u64,
+    /// Copies that may be sent before the stream's next packet.
+    turns: u32,
     newest: Option<u16>,
     dropped: u64,
 }
@@ -56,6 +65,7 @@ impl History {
             requests: VecDeque::with_capacity(slots),
             allowance: most,
             most,
+            turns: COPIES_SAVED,
             newest: None,
             dropped: 0,
         }
@@ -85,6 +95,7 @@ impl History {
         self.waiting[slot] = false;
         self.answered[slot] = i64::MIN;
         self.newest = Some(sequence);
+        self.turns = (self.turns + COPY_PEAK).min(COPIES_SAVED);
         self.allowance = (self.allowance + packet.len() as u64 / COPY_SHARE).min(self.most);
     }
 
@@ -118,11 +129,13 @@ impl History {
     }
 
     /// The next packet to send again, copied into `out`: its length. `None`
-    /// when nothing is asked for, or the cap is reached; the requests past
+    /// when nothing is asked for, or a cap is reached; the requests past
     /// the cap are dropped, oldest first, down to what a tenth of the
     /// history can hold.
     pub fn next_copy(&mut self, now_ns: i64, round_trip_ns: i64, out: &mut [u8]) -> Option<usize> {
-        while let Some(&sequence) = self.requests.front() {
+        while self.turns > 0
+            && let Some(&sequence) = self.requests.front()
+        {
             let slot = self.slot(sequence);
             if !self.waiting[slot] || !self.holds(sequence) {
                 // Overwritten since it was asked for.
@@ -136,6 +149,7 @@ impl History {
                 return None;
             }
             self.allowance -= self.packet_bytes as u64;
+            self.turns -= 1;
             self.requests.pop_front();
             self.waiting[slot] = false;
             self.answered[slot] = now_ns + round_trip_ns;
@@ -238,6 +252,26 @@ mod tests {
         assert!(sent <= rounds / 4 + 1024 / 4, "{sent} copies");
         assert!(sent >= rounds / 4 - 10);
         assert!(history.dropped() > 0);
+    }
+
+    #[test]
+    fn a_long_break_is_answered_at_twice_the_streams_rate_and_no_faster() {
+        let mut history = History::new(100, 1000);
+        for n in 0..500 {
+            history.keep(n, &packet(n));
+        }
+        for n in 100..250 {
+            history.request(0, n);
+        }
+        let mut sent = copies(&mut history).len();
+        assert_eq!(sent, 8);
+        for n in 500..600u16 {
+            history.keep(n, &packet(n));
+            let now = copies(&mut history).len();
+            assert!(now <= 2, "{now} after one packet");
+            sent += now;
+        }
+        assert_eq!(sent, 150);
     }
 
     #[test]

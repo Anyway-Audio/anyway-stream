@@ -28,7 +28,7 @@
 //! [`crate::session`]).
 
 use core::fmt;
-use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 /// The kind of address a link may use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,21 +48,34 @@ pub enum Kind {
 
 /// An address a link may not use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct NotPrivate(pub IpAddr);
+#[non_exhaustive]
+pub enum Refused {
+    /// It is in none of the blocks above.
+    NotPrivate(IpAddr),
+    /// A link-local IPv6 address that does not say on which network: the
+    /// same address may be another machine on each.
+    NoZone(IpAddr),
+}
 
-impl fmt::Display for NotPrivate {
+impl fmt::Display for Refused {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{} is not a private or VPN address. A link does not encrypt its audio yet, so it \
-             runs only inside a private network or a VPN (Tailscale, WireGuard): use the other \
-             end's address there",
-            self.0
-        )
+        match self {
+            Refused::NotPrivate(address) => write!(
+                f,
+                "{address} is not a private or VPN address. A link does not encrypt its audio \
+                 yet, so it runs only inside a private network or a VPN (Tailscale, WireGuard): \
+                 use the other end's address there"
+            ),
+            Refused::NoZone(address) => write!(
+                f,
+                "{address} is a link-local address, and does not say on which network: write it \
+                 as [{address}%N]:PORT, N being the number of the network interface"
+            ),
+        }
     }
 }
 
-impl core::error::Error for NotPrivate {}
+impl core::error::Error for Refused {}
 
 /// The address as itself: an IPv4 address written as IPv6
 /// (`::ffff:a.b.c.d`) becomes the IPv4 address.
@@ -74,12 +87,42 @@ pub fn canonical(address: IpAddr) -> IpAddr {
 }
 
 /// What kind of private address this is, or that it is none.
-pub fn check(address: IpAddr) -> Result<Kind, NotPrivate> {
+pub fn check(address: IpAddr) -> Result<Kind, Refused> {
     let kind = match canonical(address) {
         IpAddr::V4(v4) => v4_kind(v4),
         IpAddr::V6(v6) => v6_kind(v6),
     };
-    kind.ok_or(NotPrivate(address))
+    kind.ok_or(Refused::NotPrivate(address))
+}
+
+/// An address with the network it is on: what one end of a link is told by.
+/// The port is no part of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Host {
+    address: IpAddr,
+    /// The zone of a link-local IPv6 address; 0 for any other.
+    zone: u32,
+}
+
+impl Host {
+    /// The host of a socket address, if a link may use it. A link-local IPv6
+    /// address must have its zone.
+    pub fn of(address: SocketAddr) -> Result<Host, Refused> {
+        let kind = check(address.ip())?;
+        let zone = match address {
+            SocketAddr::V6(v6) if kind == Kind::LinkLocal && v6.ip().to_ipv4_mapped().is_none() => {
+                if v6.scope_id() == 0 {
+                    return Err(Refused::NoZone(address.ip()));
+                }
+                v6.scope_id()
+            }
+            _ => 0,
+        };
+        Ok(Host {
+            address: canonical(address.ip()),
+            zone,
+        })
+    }
 }
 
 fn v4_kind(address: Ipv4Addr) -> Option<Kind> {
@@ -226,6 +269,21 @@ mod tests {
                 assert_eq!(check(address.into()).is_ok(), allowed, "{address}");
             }
         }
+    }
+
+    #[test]
+    fn a_link_local_ipv6_host_is_told_by_its_zone_too() {
+        let host = |text: &str| Host::of(text.parse().unwrap());
+        assert_eq!(
+            host("[fe80::1]:5010"),
+            Err(Refused::NoZone("fe80::1".parse().unwrap()))
+        );
+        assert_ne!(host("[fe80::1%2]:5010"), host("[fe80::1%3]:5010"));
+        assert_eq!(host("[fe80::1%2]:5010"), host("[fe80::1%2]:4000"));
+        // Elsewhere a zone means nothing.
+        assert_eq!(host("[::1%2]:5010"), host("[::1]:5010"));
+        assert_eq!(host("[::ffff:127.0.0.1]:1"), host("127.0.0.1:2"));
+        assert!(host("8.8.8.8:5010").is_err());
     }
 
     #[test]

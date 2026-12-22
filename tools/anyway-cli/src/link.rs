@@ -14,7 +14,7 @@ use anyway_stream::capture::{CaptureSource, DEFAULT_CAPTURE_DELAY_MS};
 use anyway_stream::delivery::FrameState;
 use anyway_stream::link_session::{
     Choice, LinkAudio, LinkAudioFormat, LinkClock, LinkConfig, LinkRole, LinkSession, LinkStatus,
-    Pcm, Situation, DEFAULT_PORT, DEFAULT_TAKES_CHANNELS,
+    Pcm, Situation, DEFAULT_PORT, DEFAULT_TAKES_CHANNELS, DEFAULT_TAKES_RATE,
 };
 use anyway_stream::net::local_now_ns;
 use anyway_stream::playout::LinkOffset;
@@ -66,7 +66,7 @@ pub struct LinkArgs {
     /// private or a VPN's [default: the one the system reaches the other
     /// end from; port 5010 to listen, any to call]
     #[arg(long, value_name = "ADDR[:PORT]", value_parser = bind)]
-    bind: Option<(IpAddr, Option<u16>)>,
+    bind: Option<Bind>,
     /// This end's name, shown at the other
     #[arg(long, default_value = "Anyway")]
     name: String,
@@ -117,10 +117,16 @@ pub struct LinkArgs {
     /// transmitters and cellular lines
     #[arg(long, default_value = "normal", value_name = "DELAY")]
     delay: Choice,
-    /// The most channels taken from the other end
+    /// The most channels taken from the other end; with --max-rate and the
+    /// longest delay this settles the memory taken for them
     #[arg(long, value_name = "N", default_value_t = DEFAULT_TAKES_CHANNELS,
           value_parser = clap::value_parser!(u16).range(1..=8))]
     max_channels: u16,
+    /// The highest sample rate all those channels may have; fewer channels
+    /// may have more (8 at 48000 allow 4 at 96000)
+    #[arg(long, value_name = "HZ", default_value_t = DEFAULT_TAKES_RATE,
+          value_parser = clap::value_parser!(u32).range(44_100..=192_000))]
+    max_rate: u32,
     /// Time the audio sent by the PTP clock on --interface (this machine
     /// follows and never serves). When both ends' grandmasters say their
     /// time is traceable (GNSS at both sites), audio plays at its timestamp
@@ -144,8 +150,21 @@ fn address(text: &str) -> std::result::Result<(IpAddr, Option<u16>), String> {
         })
 }
 
-fn bind(text: &str) -> std::result::Result<(IpAddr, Option<u16>), String> {
-    address(text)
+/// An address of this machine, and the port if one was given.
+#[derive(Debug, Clone, Copy)]
+struct Bind {
+    at: SocketAddr,
+    has_port: bool,
+}
+
+fn bind(text: &str) -> std::result::Result<Bind, String> {
+    let (address, port) = address(text)?;
+    // A link-local IPv6 address keeps its zone only this way.
+    let at = text.parse().unwrap_or_else(|_| SocketAddr::new(address, 0));
+    Ok(Bind {
+        at,
+        has_port: port.is_some_and(|port| port != 0),
+    })
 }
 
 fn peer(text: &str) -> std::result::Result<SocketAddr, String> {
@@ -158,18 +177,18 @@ fn peer(text: &str) -> std::result::Result<SocketAddr, String> {
 }
 
 /// The address the system would send from to reach `to`. Sends nothing.
-fn address_towards(to: IpAddr) -> Result<IpAddr> {
-    let any: SocketAddr = match to {
+fn address_towards(to: SocketAddr) -> Result<SocketAddr> {
+    let any: SocketAddr = match to.ip() {
         IpAddr::V4(_) => ([0, 0, 0, 0], 0).into(),
         IpAddr::V6(_) => ([0u16; 8], 0).into(),
     };
     let found = UdpSocket::bind(any)
         .and_then(|socket| {
-            socket.connect(SocketAddr::new(to, DEFAULT_PORT))?;
+            socket.connect(to)?;
             socket.local_addr()
         })
-        .map_err(|error| format!("no way to {to} from here ({error}): give --bind"))?;
-    Ok(found.ip())
+        .map_err(|error| format!("no way to {} from here ({error}): give --bind", to.ip()))?;
+    Ok(found)
 }
 
 /// The audio sent, and the input device that must be held meanwhile.
@@ -361,28 +380,28 @@ pub fn run(command: LinkCommand, interface: Option<Ipv4Addr>, domain: Option<u8>
         LinkCommand::Status => return link_status::run(),
     };
     let peer = match &role {
-        LinkRole::Call(to) => to.ip(),
-        LinkRole::Listen(from) => from[0],
+        LinkRole::Call(to) => *to,
+        LinkRole::Listen(from) => SocketAddr::new(from[0], DEFAULT_PORT),
         _ => unreachable!("the two roles made above"),
     };
     // Refused before a socket asks the system the way there.
     for address in match &role {
         LinkRole::Listen(from) => from.clone(),
-        _ => vec![peer],
+        _ => vec![peer.ip()],
     } {
         anyway_stream::link_session::core::address::check(address)?;
     }
-    let (address, own_port) = match args.bind {
-        Some((address, port)) => (address, port),
-        None => (address_towards(peer)?, None),
+    let (mut at, has_port) = match args.bind {
+        Some(bind) => (bind.at, bind.has_port),
+        None => (address_towards(peer)?, false),
     };
-    let mut config = LinkConfig::new(
-        args.name.clone(),
-        role.clone(),
-        SocketAddr::new(address, own_port.unwrap_or(port)),
-    );
+    if !has_port {
+        at.set_port(port);
+    }
+    let mut config = LinkConfig::new(args.name.clone(), role.clone(), at);
     config.delay = args.delay;
     config.takes_channels = args.max_channels;
+    config.takes_rate = args.max_rate;
     if args.ptp {
         let interface = interface.ok_or("--ptp needs --interface: this site's audio network")?;
         let service = PtpService::start_with(interface, PtpConfig::follow(domain.unwrap_or(0)))?;

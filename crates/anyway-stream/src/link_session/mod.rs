@@ -21,7 +21,7 @@
 //! link's own messages, RTP and RTCP, and drops everything else.
 //!
 //! The logic is `anyway-link-core`, with no I/O; here are its socket, its
-//! two threads, and the ring and the clock audio is played from.
+//! threads, and the ring and the clock audio is played from.
 
 mod inbound;
 mod outbound;
@@ -32,15 +32,16 @@ use std::fmt;
 use std::io;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use anyway_link_core::address::{self, NotPrivate};
+use anyway_link_core::address;
 use anyway_link_core::breaker::Breaker;
 use anyway_link_core::delay::{CEILING_NS, LOWEST_CEILING_NS, MEASURE_NS};
 use anyway_link_core::rtcp;
-use anyway_link_core::session::{Event, Link};
+use anyway_link_core::session::{Event, Link, Takes};
 use anyway_link_core::wire::{self, Datagram, Description, Paused, Refusal, Report};
 use anyway_link_core::{MS, SECOND};
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
@@ -63,14 +64,20 @@ pub const DEFAULT_PORT: u16 = 5010;
 /// Channels an end receives at most, unless told otherwise.
 pub const DEFAULT_TAKES_CHANNELS: u16 = 8;
 
+/// The sample rate that goes with [`LinkConfig::takes_channels`], unless told
+/// otherwise.
+pub const DEFAULT_TAKES_RATE: u32 = 48_000;
+
 /// The largest datagram a link sends or reads: 1,152 bytes of audio, the
 /// RTP header, and room to see that a longer one is longer.
 const DATAGRAM_BYTES: usize = 1500;
 /// Reports (RTCP) go out this often.
 const REPORT_EVERY_NS: i64 = 5 * SECOND;
-/// Copies sent in one go, at most once a millisecond: four times a stream's
-/// own rate, so that a whole break is repaired in a fraction of its length.
-const COPIES_AT_ONCE: usize = 4;
+/// Datagrams read a millisecond, on average, and at once after a quiet time:
+/// many times what a link needs, and little enough that a flood leaves the
+/// thread asleep most of the time.
+const READS_A_MS: i64 = 16;
+const READS_AT_ONCE: i64 = 256;
 /// Calls with no answer before that is said.
 const CALLS_BEFORE_NO_ANSWER: u32 = 5;
 
@@ -104,7 +111,8 @@ pub enum LinkRole {
     /// Calls the other end.
     Call(SocketAddr),
     /// Listens for calls from these addresses, and from no other: at least
-    /// one, at most [`anyway_link_core::session::MAX_ALLOWED`].
+    /// one, at most [`anyway_link_core::session::MAX_ALLOWED`]. A link-local
+    /// IPv6 address is one on the network [`LinkConfig::bind`] is on.
     Listen(Vec<IpAddr>),
 }
 
@@ -144,6 +152,10 @@ pub struct LinkConfig {
     /// The most channels taken from the other end. A call that offers more
     /// is refused.
     pub takes_channels: u16,
+    /// The sample rate those channels may have; fewer channels may have more
+    /// (4 at 96 kHz for 8 at 48). With `ceiling_ms` these settle the memory
+    /// received audio takes at the most: 8 MiB unless changed.
+    pub takes_rate: u32,
     /// How long the line is measured before audio starts: 10 s. Shorter is
     /// for tests.
     pub measure_ms: u32,
@@ -161,6 +173,7 @@ impl LinkConfig {
             delay: Choice::default(),
             ceiling_ms: (CEILING_NS / MS) as u32,
             takes_channels: DEFAULT_TAKES_CHANNELS,
+            takes_rate: DEFAULT_TAKES_RATE,
             measure_ms: (MEASURE_NS / MS) as u32,
         }
     }
@@ -170,8 +183,13 @@ impl LinkConfig {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum LinkError {
-    /// An address that is neither private nor a VPN's.
-    NotPrivate(NotPrivate),
+    /// An address a link may not use.
+    Address(address::Refused),
+    /// The address of everyone on a network, not of one machine.
+    Broadcast(IpAddr),
+    /// The other end's link-local address is on another network than the one
+    /// this end is bound to.
+    Zone,
     /// Bound to every address: a link is bound to one.
     AnyAddress,
     /// The two ends' addresses are of different families, or one is this
@@ -190,7 +208,14 @@ pub enum LinkError {
 impl fmt::Display for LinkError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            LinkError::NotPrivate(why) => write!(f, "{why}"),
+            LinkError::Address(why) => write!(f, "{why}"),
+            LinkError::Broadcast(address) => write!(
+                f,
+                "{address} is the broadcast address of a network here, not one machine's"
+            ),
+            LinkError::Zone => {
+                f.write_str("both ends' link-local addresses must be on the same network interface")
+            }
             LinkError::AnyAddress => f.write_str(
                 "a link listens on one address of this machine, not on all of them: give the \
                  private or VPN address the other end uses",
@@ -223,9 +248,9 @@ impl fmt::Display for LinkError {
 
 impl std::error::Error for LinkError {}
 
-impl From<NotPrivate> for LinkError {
-    fn from(why: NotPrivate) -> LinkError {
-        LinkError::NotPrivate(why)
+impl From<address::Refused> for LinkError {
+    fn from(why: address::Refused) -> LinkError {
+        LinkError::Address(why)
     }
 }
 
@@ -319,8 +344,9 @@ pub struct LinkStatus {
     pub dropped: u64,
     /// Timed by PTP, and there is no PTP time yet: nothing is sent.
     pub waits_for_ptp: bool,
-    /// Whether the link's threads run at real-time priority.
-    pub realtime: bool,
+    /// Whether the sending thread runs at real-time priority; `None` when
+    /// this end sends nothing.
+    pub realtime: Option<bool>,
 }
 
 struct Shared {
@@ -349,29 +375,59 @@ fn is_loopback(address: IpAddr) -> bool {
     address::canonical(address).is_loopback()
 }
 
-fn check_addresses(config: &LinkConfig) -> Result<(), LinkError> {
+/// The broadcast addresses of this machine's networks.
+fn broadcasts() -> Vec<IpAddr> {
+    let all = if_addrs::get_if_addrs().unwrap_or_default();
+    all.iter()
+        .filter_map(|interface| match &interface.addr {
+            if_addrs::IfAddr::V4(v4) if v4.prefixlen < 31 => {
+                let last = u32::from(v4.ip) | !u32::from(v4.netmask);
+                Some(IpAddr::V4(last.into()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Checks every address of a link, and gives the other end's: for a
+/// link-local IPv6 one, on the network this end is bound to.
+fn check_addresses(config: &LinkConfig) -> Result<Vec<SocketAddr>, LinkError> {
     if config.bind.ip().is_unspecified() {
         return Err(LinkError::AnyAddress);
     }
-    address::check(config.bind.ip())?;
-    let peers = match &config.role {
-        LinkRole::Call(to) => vec![to.ip()],
+    address::Host::of(config.bind)?;
+    let zone = match config.bind {
+        SocketAddr::V6(v6) => v6.scope_id(),
+        SocketAddr::V4(_) => 0,
+    };
+    let mut peers = match &config.role {
+        LinkRole::Call(to) => vec![*to],
         LinkRole::Listen(from) => {
             if from.is_empty() || from.len() > anyway_link_core::session::MAX_ALLOWED {
                 return Err(LinkError::Allowed(from.len()));
             }
-            from.clone()
+            from.iter().map(|&ip| SocketAddr::new(ip, 0)).collect()
         }
     };
-    for peer in peers {
-        address::check(peer)?;
+    let broadcasts = broadcasts();
+    for peer in &mut peers {
+        let kind = address::check(peer.ip())?;
         if peer.is_ipv4() != config.bind.is_ipv4()
-            || is_loopback(peer) != is_loopback(config.bind.ip())
+            || is_loopback(peer.ip()) != is_loopback(config.bind.ip())
         {
             return Err(LinkError::Families);
         }
+        if broadcasts.contains(&peer.ip()) {
+            return Err(LinkError::Broadcast(peer.ip()));
+        }
+        if let (SocketAddr::V6(v6), address::Kind::LinkLocal) = (&mut *peer, kind) {
+            if zone == 0 || !(v6.scope_id() == 0 || v6.scope_id() == zone) {
+                return Err(LinkError::Zone);
+            }
+            v6.set_scope_id(zone);
+        }
     }
-    Ok(())
+    Ok(peers)
 }
 
 fn open_socket(bind: SocketAddr) -> io::Result<UdpSocket> {
@@ -399,7 +455,7 @@ impl LinkSession {
         config: LinkConfig,
         sends: Option<(LinkAudioFormat, Box<dyn PacketSource + Send>)>,
     ) -> Result<LinkSession, LinkError> {
-        check_addresses(&config)?;
+        let peers = check_addresses(&config)?;
         let ceiling_ns = config.ceiling_ms as i64 * MS;
         if !(LOWEST_CEILING_NS..=CEILING_NS).contains(&ceiling_ns)
             || matches!(config.delay, Choice::Fixed(delay) if delay > ceiling_ns)
@@ -411,14 +467,14 @@ impl LinkSession {
 
         let (format, source) = match sends {
             Some((audio, source)) => {
-                let format = Format {
-                    pcm: audio.pcm,
-                    channels: audio.channels,
-                    sample_rate: audio.sample_rate,
-                    frames: audio.frames,
-                    payload_type: inbound::encoding(audio.pcm).default_payload_type(),
-                    ssrc: (seed as u32).max(1),
-                };
+                let format = Format::new(
+                    audio.pcm,
+                    audio.channels,
+                    audio.sample_rate,
+                    audio.frames,
+                    inbound::encoding(audio.pcm).default_payload_type(),
+                    (seed as u32).max(1),
+                );
                 if !format.is_valid() {
                     return Err(LinkError::Format);
                 }
@@ -427,15 +483,13 @@ impl LinkSession {
             None => (None, None),
         };
         let clock = Arc::new(OwnClock::new(config.clock.clone()));
-        let ours = Description {
-            name: config.name.clone(),
-            sends: format,
-            clock: clock.state(),
-        };
-        let takes = config.takes_channels;
+        let mut ours = Description::new(&config.name);
+        ours.sends = format;
+        ours.clock = clock.state();
+        let takes = Takes::new(config.takes_channels, config.takes_rate);
         let link = match &config.role {
-            LinkRole::Call(to) => Link::call(*to, ours, takes, &mut random)?,
-            LinkRole::Listen(from) => Link::listen(from, ours, takes, &mut random)?,
+            LinkRole::Call(_) => Link::call(peers[0], ours, takes, &mut random)?,
+            LinkRole::Listen(_) => Link::listen(&peers, ours, takes, &mut random)?,
         };
         let socket = Arc::new(open_socket(config.bind)?);
         let local = socket.local_addr()?;
@@ -460,7 +514,10 @@ impl LinkSession {
                 std::thread::Builder::new()
                     .name("anyway-link-send".into())
                     .spawn(move || {
-                        crate::realtime::promote_current_thread(packet_ns, packet_ns / 10);
+                        // It takes nothing from the network.
+                        let realtime =
+                            crate::realtime::promote_current_thread(packet_ns, packet_ns / 10);
+                        recover(&shared.status).realtime = Some(realtime);
                         outbound.run(&socket, &clock, &mut *source, first_sequence, &shared.stop);
                     })?,
             );
@@ -469,15 +526,22 @@ impl LinkSession {
             LinkRole::Call(to) => to.port(),
             LinkRole::Listen(_) => local.port(),
         };
+        let (maker, thread) = Maker::start(
+            shared.clone(),
+            config.delay,
+            ceiling_ns,
+            config.measure_ms as i64 * MS,
+        )?;
+        session.threads.push(thread);
         let engine = Engine {
             link,
             clock,
             outbound,
             inbound: None,
+            maker,
+            wanted: None,
+            reads: Reads::new(net::local_now_ns()),
             breaker: Breaker::new(),
-            choice: config.delay,
-            ceiling_ns,
-            measure_ns: config.measure_ms as i64 * MS,
             far_port,
             refused: None,
             raises: 0,
@@ -485,18 +549,15 @@ impl LinkSession {
             dropped: 0,
             next_report_ns: 0,
             next_status_ns: 0,
-            next_copies_ns: 0,
             reported: (0, 0),
             shared: shared.clone(),
         };
         session.threads.push(
             std::thread::Builder::new()
                 .name("anyway-link".into())
-                .spawn(move || {
-                    let realtime = crate::realtime::promote_current_thread(1_000_000, 200_000);
-                    recover(&shared.status).realtime = realtime;
-                    engine.run(&socket, &shared.stop);
-                })?,
+                // At ordinary priority: it reads what anyone may send, and
+                // the delay covers its being late.
+                .spawn(move || engine.run(&socket, &shared.stop))?,
         );
         Ok(session)
     }
@@ -534,16 +595,92 @@ impl Drop for LinkSession {
     }
 }
 
+/// How many datagrams may be read now.
+struct Reads {
+    left: i64,
+    /// The millisecond the last ones were given for.
+    given_ms: i64,
+}
+
+impl Reads {
+    fn new(now_ns: i64) -> Reads {
+        Reads {
+            left: READS_AT_ONCE,
+            given_ms: now_ns / MS,
+        }
+    }
+
+    fn give(&mut self, now_ns: i64) {
+        let now_ms = now_ns / MS;
+        let passed = (now_ms - self.given_ms).clamp(0, READS_AT_ONCE);
+        self.given_ms = now_ms;
+        self.left = (self.left + passed * READS_A_MS).min(READS_AT_ONCE);
+    }
+
+    fn take(&mut self) -> bool {
+        self.left -= (self.left > 0) as i64;
+        self.left > 0
+    }
+}
+
+/// Takes the memory for received audio, and gives it back, on a thread of
+/// its own: neither is done on the one that reads the network.
+struct Maker {
+    ask: SyncSender<(Option<Format>, Option<Inbound>)>,
+    made: Receiver<Inbound>,
+}
+
+impl Maker {
+    fn start(
+        shared: Arc<Shared>,
+        choice: Choice,
+        ceiling_ns: i64,
+        measure_ns: i64,
+    ) -> io::Result<(Maker, JoinHandle<()>)> {
+        let (ask, asked) = sync_channel::<(Option<Format>, Option<Inbound>)>(4);
+        let (give, made) = sync_channel(1);
+        let thread = std::thread::Builder::new()
+            .name("anyway-link-mem".into())
+            .spawn(move || {
+                // Ends when the link's thread has: its side is dropped.
+                while let Ok((format, old)) = asked.recv() {
+                    *recover(&shared.audio) = None;
+                    drop(old);
+                    let Some(format) = format else {
+                        continue;
+                    };
+                    let inbound = Inbound::new(format, choice, ceiling_ns, measure_ns);
+                    let generation = shared.generation.fetch_add(1, Ordering::Relaxed) + 1;
+                    *recover(&shared.audio) = Some(LinkAudio {
+                        format,
+                        reader: inbound.reader(),
+                        clock: inbound.played(),
+                        media: MediaClock {
+                            sample_rate: format.sample_rate,
+                            offset: 0,
+                        },
+                        generation,
+                    });
+                    if give.send(inbound).is_err() {
+                        return;
+                    }
+                }
+            })?;
+        Ok((Maker { ask, made }, thread))
+    }
+}
+
 /// Everything the link's own thread holds.
 struct Engine {
     link: Link,
     clock: Arc<OwnClock>,
     outbound: Option<SharedOutbound>,
     inbound: Option<Inbound>,
+    maker: Maker,
+    /// The format memory was asked for, until it is here.
+    wanted: Option<Format>,
+    reads: Reads,
     breaker: Breaker,
-    choice: Choice,
-    ceiling_ns: i64,
-    measure_ns: i64,
     far_port: u16,
     refused: Option<Refusal>,
     raises: u32,
@@ -552,10 +689,16 @@ struct Engine {
     dropped: u64,
     next_report_ns: i64,
     next_status_ns: i64,
-    next_copies_ns: i64,
     /// Lost and arrived at the last RTCP report.
     reported: (u64, u32),
     shared: Arc<Shared>,
+}
+
+/// Whether two formats differ in nothing but the source number.
+fn same_audio(one: &Format, other: &Format) -> bool {
+    let mut one = *one;
+    one.ssrc = other.ssrc;
+    one == *other
 }
 
 impl Engine {
@@ -566,11 +709,15 @@ impl Engine {
                 Some(_) => Duration::from_millis(2),
                 None => Duration::from_millis(20),
             };
-            if net::wait_readable(&[socket], wait).is_err() {
+            // With nothing left to read this millisecond, what waits waits,
+            // or is dropped by the system.
+            if self.reads.left == 0 {
+                std::thread::sleep(Duration::from_millis(2));
+            } else if net::wait_readable(&[socket], wait).is_err() {
                 std::thread::sleep(wait);
             }
-            // As many as may wait, but the timers get their turn.
-            for _ in 0..64 {
+            self.reads.give(net::local_now_ns());
+            loop {
                 match net::recv_from_any(socket, &mut buffer) {
                     Ok((received, Some(from))) => {
                         self.datagram(received.arrival_ns, from, &buffer[..received.length]);
@@ -578,6 +725,9 @@ impl Engine {
                     Ok((_, None)) => self.dropped += 1,
                     Err(error) if net::is_datagram_error(&error) => self.dropped += 1,
                     Err(_) => break,
+                }
+                if !self.reads.take() {
+                    break;
                 }
             }
             self.tick(net::local_now_ns(), socket, &mut buffer);
@@ -680,40 +830,55 @@ impl Engine {
         }
     }
 
-    /// Makes ready for the audio the far end sends. All of its memory is
-    /// taken here, and only when the format is new.
+    /// Makes ready for the audio the far end sends. The memory, if the format
+    /// is new, is taken elsewhere ([`Maker`]); audio is dropped until it is
+    /// here.
     fn receive_as(&mut self, sends: Option<Format>) {
-        let Some(format) = sends else {
-            self.inbound = None;
-            *recover(&self.shared.audio) = None;
-            return;
-        };
-        if let Some(inbound) = &mut self.inbound {
-            let ssrc = inbound.format().ssrc;
-            if (Format { ssrc, ..format }) == *inbound.format() {
+        if let (Some(format), Some(inbound)) = (sends, &mut self.inbound) {
+            if same_audio(&format, inbound.format()) {
                 inbound.new_source(format.ssrc);
+                self.wanted = None;
                 return;
             }
         }
-        let inbound = Inbound::new(format, self.choice, self.ceiling_ns, self.measure_ns);
-        let generation = self.shared.generation.fetch_add(1, Ordering::Relaxed) + 1;
-        *recover(&self.shared.audio) = Some(LinkAudio {
-            format,
-            reader: inbound.reader(),
-            clock: inbound.played(),
-            media: MediaClock {
-                sample_rate: format.sample_rate,
-                offset: 0,
-            },
-            generation,
-        });
-        self.inbound = Some(inbound);
+        if let (Some(format), Some(wanted)) = (&sends, &mut self.wanted) {
+            if same_audio(format, wanted) {
+                *wanted = *format;
+                return;
+            }
+        }
+        let old = self.inbound.take();
+        self.wanted = sends;
+        // Full only when the far end came with four formats in the time one
+        // takes to be made: then it calls again.
+        if self.maker.ask.try_send((sends, old)).is_err() {
+            self.wanted = None;
+        }
+    }
+
+    /// Takes over the memory asked for, once it is here.
+    fn take_made(&mut self) {
+        let Ok(mut made) = self.maker.made.try_recv() else {
+            return;
+        };
+        match self.wanted {
+            Some(wanted) if same_audio(&wanted, made.format()) => {
+                made.new_source(wanted.ssrc);
+                self.inbound = Some(made);
+                self.wanted = None;
+            }
+            // The far end came with another format since.
+            _ => {
+                let _ = self.maker.ask.try_send((None, Some(made)));
+            }
+        }
     }
 
     fn tick(&mut self, now_ns: i64, socket: &UdpSocket, buffer: &mut [u8]) {
         if let Some(event) = self.link.tick(now_ns, &mut random) {
             self.event(now_ns, event);
         }
+        self.take_made();
         let far_state = self.link.far_state().copied();
         let far_sending = far_state.is_some_and(|state| state.paused == Paused::No);
 
@@ -748,10 +913,10 @@ impl Engine {
                 paused = Paused::NoTime;
             }
             outbound.send_to(self.link.path().filter(|_| may));
-            if now_ns >= self.next_copies_ns {
-                self.next_copies_ns = now_ns + MS;
-                let (trip, varies) = round_trip.unwrap_or((0, 0));
-                outbound.send_copies(now_ns, trip + varies, socket, buffer, COPIES_AT_ONCE);
+            // None before the round trip is known: how often a packet may be
+            // sent again follows from it.
+            if let Some((trip, varies)) = round_trip {
+                outbound.send_copies(now_ns, trip + varies, socket, buffer);
             }
         }
         self.link.set_clock(self.clock.state());
@@ -770,19 +935,18 @@ impl Engine {
     }
 
     fn report(&self, now_ns: i64) -> Report {
-        let Some(inbound) = &self.inbound else {
-            return Report::default();
-        };
-        let counts = inbound.counts();
-        Report {
-            arrived: inbound.arrived(),
-            lost: counts.lost as u32,
-            repaired: counts.repaired as u32,
-            dropouts: counts.dropouts as u32,
-            delay_ms: inbound
+        let mut report = Report::default();
+        if let Some(inbound) = &self.inbound {
+            let counts = inbound.counts();
+            report.arrived = inbound.arrived();
+            report.lost = counts.lost as u32;
+            report.repaired = counts.repaired as u32;
+            report.dropouts = counts.dropouts as u32;
+            report.delay_ms = inbound
                 .delay_ns(now_ns)
-                .map_or(0, |delay| (delay / MS) as u16),
+                .map_or(0, |delay| (delay / MS) as u16);
         }
+        report
     }
 
     fn send_rtcp(&mut self, socket: &UdpSocket, buffer: &mut [u8]) {
@@ -796,25 +960,22 @@ impl Engine {
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default();
             let fraction = ((since.subsec_nanos() as u64) << 32) / 1_000_000_000;
-            rtcp::Sent {
-                ntp: (since.as_secs() + 2_208_988_800) << 32 | fraction,
-                timestamp,
-                packets,
-                bytes,
-            }
+            let ntp = (since.as_secs() + 2_208_988_800) << 32 | fraction;
+            rtcp::Sent::new(ntp, timestamp, packets, bytes)
         });
         let heard = self.inbound.as_ref().map(|inbound| {
             let (lost, arrived) = (inbound.counts().lost, inbound.arrived());
             let new_lost = lost.saturating_sub(self.reported.0);
             let new_arrived = arrived.wrapping_sub(self.reported.1) as u64;
             self.reported = (lost, arrived);
-            rtcp::Heard {
-                source: inbound.format().ssrc,
-                fraction_lost: (256 * new_lost / (new_lost + new_arrived).max(1)).min(255) as u8,
-                lost: lost.min(u32::MAX as u64) as u32,
-                highest: inbound.highest_sequence(),
-                jitter: inbound.jitter(),
-            }
+            let share = (256 * new_lost / (new_lost + new_arrived).max(1)).min(255);
+            rtcp::Heard::new(
+                inbound.format().ssrc,
+                share as u8,
+                lost.min(u32::MAX as u64) as u32,
+                inbound.highest_sequence(),
+                inbound.jitter(),
+            )
         });
         let from = self.outbound.as_ref().map_or(0, |out| out.format.ssrc);
         let length = rtcp::write_report(from, sent.as_ref(), heard.as_ref(), b"anyway", buffer);
@@ -856,6 +1017,7 @@ impl Engine {
         }
         match &self.inbound {
             Some(inbound) if inbound.delay_ns(now_ns).is_none() => Situation::Measuring,
+            None if self.wanted.is_some() => Situation::Measuring,
             _ => Situation::Up,
         }
     }

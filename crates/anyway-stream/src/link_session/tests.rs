@@ -23,14 +23,7 @@ use crate::ring::RingReader;
 const FRAMES: u32 = 48;
 
 fn stereo() -> Format {
-    Format {
-        pcm: Pcm::L24,
-        channels: 2,
-        sample_rate: 48_000,
-        frames: FRAMES as u16,
-        payload_type: 97,
-        ssrc: 77,
-    }
+    Format::new(Pcm::L24, 2, 48_000, FRAMES as u16, 97, 77)
 }
 
 struct Random(u64);
@@ -527,13 +520,12 @@ fn a_packet_of_another_stream_or_size_is_refused() {
 #[test]
 fn the_memory_is_the_designs_table() {
     const KIB: usize = 1024;
-    let mut format = stereo();
     for (channels, ceiling, ring, history) in [
         (2, SECOND, 1024 * KIB, 345 * KIB),
         (2, 2 * SECOND, 2048 * KIB, 690 * KIB),
         (8, 2 * SECOND, 8192 * KIB, 2400 * KIB),
     ] {
-        format.channels = channels;
+        let format = Format::new(Pcm::L24, channels, 48_000, 48, 97, 77);
         let inbound = Inbound::new(format, Choice::default(), ceiling, MEASURE_NS);
         let (audio, repair) = inbound.memory();
         assert_eq!(audio, ring);
@@ -541,4 +533,33 @@ fn the_memory_is_the_designs_table() {
         let kept = Outbound::new(format, ceiling).memory();
         assert!(kept <= history, "{channels} ch: {kept}");
     }
+}
+
+/// What the far end describes, within what is taken by default, can't make
+/// this end take more than the table says.
+#[test]
+fn no_format_that_is_taken_needs_more_memory_than_the_defaults_say() {
+    use super::{DEFAULT_TAKES_CHANNELS, DEFAULT_TAKES_RATE};
+    use anyway_link_core::wire::SAMPLE_RATES;
+    let most = DEFAULT_TAKES_CHANNELS as u64 * DEFAULT_TAKES_RATE as u64;
+    let mut tried = 0;
+    for pcm in [Pcm::L16, Pcm::L24] {
+        for channels in 1..=DEFAULT_TAKES_CHANNELS {
+            for rate in SAMPLE_RATES {
+                // The shortest packets there may be need the longest account.
+                for frames in [rate * 9 / 10_000 + 1, rate / 1000, rate / 250] {
+                    let format = Format::new(pcm, channels, rate, frames as u16, 97, 1);
+                    if !format.is_valid() || format.samples_per_second() > most {
+                        continue;
+                    }
+                    tried += 1;
+                    let inbound = Inbound::new(format, Choice::default(), CEILING_NS, MEASURE_NS);
+                    let (audio, repair) = inbound.memory();
+                    assert!(audio <= 8 << 20, "{format:?}: {audio}");
+                    assert!(repair <= 150 << 10, "{format:?}: {repair}");
+                }
+            }
+        }
+    }
+    assert!(tried > 40, "{tried}");
 }

@@ -19,7 +19,8 @@
 //!   answers are limited to fifty a second. So nothing is amplified.
 //! * Nothing but those answers is sent to an address before it gave back a
 //!   number only sent there. That holds for the first address and for one
-//!   the link moves to.
+//!   the link moves to, which must also show that it knows the link's
+//!   number; the check itself doesn't say it.
 //! * Sending ends when the other end has not given back a token for 30 s
 //!   (as RFC 7675 has it).
 //! * There is one link at a time and one call waiting. Every size follows
@@ -38,9 +39,10 @@
 //! ends that find each other through their routers, would be another path.
 
 use alloc::vec::Vec;
-use core::net::{IpAddr, SocketAddr};
+use core::net::SocketAddr;
 
-use crate::address::{self, NotPrivate};
+use crate::address::{Host, Refused};
+use crate::proof::{Use, prove};
 use crate::wire::{
     ClockState, Description, HELLO_BYTES, Message, Paused, Refusal, Report, State, clean_name,
 };
@@ -63,6 +65,35 @@ const ANSWER_EVERY_NS: i64 = 20 * MS;
 const PATH_CHECK_EVERY_NS: i64 = 50 * MS;
 /// The most addresses a listener allows.
 pub const MAX_ALLOWED: usize = 16;
+
+/// The most audio an end takes from the other. A call that offers more is
+/// refused, so the memory to receive it follows from these and from this
+/// end's longest delay, never from what the other end asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Takes {
+    /// Channels.
+    pub channels: u16,
+    /// Samples a second, of all channels together.
+    pub samples_per_second: u64,
+}
+
+impl Takes {
+    /// `channels` of them at `sample_rate`, or fewer at a higher rate.
+    pub fn new(channels: u16, sample_rate: u32) -> Takes {
+        Takes {
+            channels,
+            samples_per_second: channels as u64 * sample_rate as u64,
+        }
+    }
+
+    fn allows(&self, far: &Description) -> bool {
+        far.sends.is_none_or(|format| {
+            format.is_valid()
+                && format.channels <= self.channels
+                && format.samples_per_second() <= self.samples_per_second
+        })
+    }
+}
 
 /// What happened to the link.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,8 +182,8 @@ impl RoundTrip {
 #[derive(Debug)]
 pub struct Link {
     ours: Description,
-    takes_channels: u16,
-    allowed: Vec<IpAddr>,
+    takes: Takes,
+    allowed: Vec<Host>,
     role: Role,
     up: Option<Up>,
     round_trip: RoundTrip,
@@ -166,13 +197,13 @@ pub struct Link {
 }
 
 impl Link {
-    fn new(ours: Description, takes_channels: u16, allowed: Vec<IpAddr>, role: Role) -> Link {
+    fn new(ours: Description, takes: Takes, allowed: Vec<Host>, role: Role) -> Link {
         Link {
             ours: Description {
                 name: clean_name(&ours.name),
                 ..ours
             },
-            takes_channels,
+            takes,
             allowed,
             role,
             up: None,
@@ -186,15 +217,14 @@ impl Link {
         }
     }
 
-    /// An end that calls `to`. `takes_channels` is the most channels it
-    /// receives; `random` gives numbers nobody can guess.
+    /// An end that calls `to`. `takes` is the most audio it receives; `random` gives numbers nobody can guess.
     pub fn call(
         to: SocketAddr,
         ours: Description,
-        takes_channels: u16,
+        takes: Takes,
         random: &mut dyn FnMut() -> u64,
-    ) -> Result<Link, NotPrivate> {
-        address::check(to.ip())?;
+    ) -> Result<Link, Refused> {
+        let allowed = [Host::of(to)?].into();
         let caller = Caller {
             to,
             link: random(),
@@ -204,26 +234,24 @@ impl Link {
             calls: 0,
             slowly: false,
         };
-        let allowed = [address::canonical(to.ip())].into();
-        let mut link = Link::new(ours, takes_channels, allowed, Role::Caller(caller));
+        let mut link = Link::new(ours, takes, allowed, Role::Caller(caller));
         link.secret = random();
         Ok(link)
     }
 
     /// An end that listens, and answers only calls from the addresses
-    /// `from` (the first [`MAX_ALLOWED`] of them).
+    /// `from` (the first [`MAX_ALLOWED`] of them), whatever their ports.
     pub fn listen(
-        from: &[IpAddr],
+        from: &[SocketAddr],
         ours: Description,
-        takes_channels: u16,
+        takes: Takes,
         random: &mut dyn FnMut() -> u64,
-    ) -> Result<Link, NotPrivate> {
+    ) -> Result<Link, Refused> {
         let mut allowed = Vec::with_capacity(from.len().min(MAX_ALLOWED));
         for &address in from.iter().take(MAX_ALLOWED) {
-            address::check(address)?;
-            allowed.push(address::canonical(address));
+            allowed.push(Host::of(address)?);
         }
-        let mut link = Link::new(ours, takes_channels, allowed, Role::Listener(None));
+        let mut link = Link::new(ours, takes, allowed, Role::Listener(None));
         link.secret = random();
         Ok(link)
     }
@@ -292,8 +320,7 @@ impl Link {
     /// Whether a datagram from `from` may be looked at further. Counts it
     /// if not.
     pub fn allows(&mut self, from: SocketAddr) -> bool {
-        let address = address::canonical(from.ip());
-        let allowed = address::check(address).is_ok() && self.allowed.contains(&address);
+        let allowed = Host::of(from).is_ok_and(|host| self.allowed.contains(&host));
         self.strangers += !allowed as u64;
         allowed
     }
@@ -347,7 +374,7 @@ impl Link {
                 if self.up.as_ref().is_some_and(|up| up.call == call) {
                     return None;
                 }
-                if !takes(self.takes_channels, &far) {
+                if !self.takes.allows(&far) {
                     caller.slowly = true;
                     return Some(Event::Refused(Refusal::Format));
                 }
@@ -377,16 +404,21 @@ impl Link {
                 self.call_again(random, true);
                 Some(Event::Goodbye)
             }
-            Message::PathCheck { session, probe } => {
-                if self.up.as_ref()?.session == session {
-                    self.answer(now_ns, from, Message::PathAnswer { session, probe });
+            Message::PathCheck { probe, proof } => {
+                let session = self.up.as_ref()?.session;
+                if proof == prove(session, probe, Use::Check) {
+                    let proof = prove(session, probe, Use::Answer);
+                    self.answer(now_ns, from, Message::PathAnswer { probe, proof });
                 }
                 None
             }
-            Message::PathAnswer { session, probe } => {
+            Message::PathAnswer { probe, proof } => {
                 let up = self.up.as_mut()?;
                 let (address, sent, _) = up.candidate?;
-                if up.session != session || address != from || sent != probe {
+                if address != from
+                    || sent != probe
+                    || proof != prove(up.session, probe, Use::Answer)
+                {
                     return None;
                 }
                 up.path = from;
@@ -470,7 +502,7 @@ impl Link {
             .filter(|w| w.from == from && w.call == call && now_ns - w.since_ns < COOKIE_FOR_NS);
         match known {
             Some(known) if known.cookie == cookie => {
-                if !takes(self.takes_channels, &far) {
+                if !self.takes.allows(&far) {
                     let why = Refusal::Format;
                     self.answer(now_ns, from, Message::Refuse { call, why });
                     return None;
@@ -558,9 +590,10 @@ impl Link {
         if from == up.path || recent {
             return;
         }
-        let (session, probe) = (up.session, random());
+        let probe = random();
+        let proof = prove(up.session, probe, Use::Check);
         up.candidate = Some((from, probe, now_ns));
-        self.answer(now_ns, from, Message::PathCheck { session, probe });
+        self.answer(now_ns, from, Message::PathCheck { probe, proof });
     }
 
     /// Ends the link if the other end has been silent for [`SILENT_NS`].
@@ -652,17 +685,16 @@ impl Link {
     }
 }
 
-fn takes(channels: u16, far: &Description) -> bool {
-    far.sends
-        .is_none_or(|format| format.is_valid() && format.channels <= channels)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::wire::{Format, MAX_BYTES, Pcm};
     use std::vec;
 
+    const TAKES: Takes = Takes {
+        channels: 8,
+        samples_per_second: 8 * 48_000,
+    };
     const A: &str = "127.0.0.1:4000";
     const B: &str = "127.0.1.2:5010";
 
@@ -710,8 +742,8 @@ mod tests {
         fn new() -> Pair {
             let mut random = random(7);
             Pair {
-                a: Link::call(at(B), describe("A", 2), 8, &mut random).unwrap(),
-                b: Link::listen(&[at(A).ip()], describe("B", 1), 8, &mut random).unwrap(),
+                a: Link::call(at(B), describe("A", 2), TAKES, &mut random).unwrap(),
+                b: Link::listen(&[at(A)], describe("B", 1), TAKES, &mut random).unwrap(),
                 a_at: at(A),
                 now: 0,
                 delay: 20 * MS,
@@ -789,15 +821,15 @@ mod tests {
             "[::ffff:8.8.8.8]:5010",
         ] {
             let public = at(public);
-            assert!(Link::call(public, describe("A", 2), 8, &mut random).is_err());
-            assert!(Link::listen(&[public.ip()], describe("A", 2), 8, &mut random).is_err());
+            assert!(Link::call(public, describe("A", 2), TAKES, &mut random).is_err());
+            assert!(Link::listen(&[public], describe("A", 2), TAKES, &mut random).is_err());
         }
     }
 
     #[test]
     fn a_stranger_gets_no_answer_and_leaves_no_trace() {
         let mut random = random(1);
-        let mut b = Link::listen(&[at(A).ip()], describe("B", 1), 8, &mut random).unwrap();
+        let mut b = Link::listen(&[at(A)], describe("B", 1), TAKES, &mut random).unwrap();
         let mut hello = [0; MAX_BYTES];
         let mut out = [0; MAX_BYTES];
         for n in 0..1000u32 {
@@ -820,7 +852,7 @@ mod tests {
     #[test]
     fn a_forged_source_makes_it_send_less_than_was_sent_and_no_audio() {
         let mut random = random(1);
-        let mut b = Link::listen(&[at(A).ip()], describe("B", 1), 8, &mut random).unwrap();
+        let mut b = Link::listen(&[at(A)], describe("B", 1), TAKES, &mut random).unwrap();
         let mut hello = [0; MAX_BYTES];
         let mut out = [0; MAX_BYTES];
         let (mut came, mut went) = (0, 0);
@@ -846,19 +878,39 @@ mod tests {
     #[test]
     fn too_many_channels_are_refused() {
         let mut pair = Pair::new();
-        pair.b.takes_channels = 1;
+        pair.b.takes = Takes::new(1, 48_000);
         pair.run(3000);
         assert_eq!(pair.take()[0], ('a', Event::Refused(Refusal::Format)));
         assert!(pair.b.path().is_none());
     }
 
     #[test]
+    fn a_rate_can_not_ask_for_more_than_the_channels_may() {
+        let far = |channels, sample_rate| Description {
+            sends: describe("", channels).sends.map(|format| Format {
+                sample_rate,
+                frames: (sample_rate / 1000) as u16,
+                ..format
+            }),
+            ..Description::default()
+        };
+        assert!(TAKES.allows(&far(8, 48_000)));
+        assert!(TAKES.allows(&far(4, 96_000)));
+        assert!(TAKES.allows(&far(2, 192_000)));
+        assert!(!TAKES.allows(&far(1, 50_000)));
+        let two = Takes::new(2, 48_000);
+        assert!(two.allows(&far(1, 96_000)));
+        assert!(!two.allows(&far(2, 96_000)));
+        assert!(!two.allows(&far(1, 192_000)));
+    }
+
+    #[test]
     fn a_second_caller_hears_busy_and_an_idle_link_gives_way() {
         let mut pair = Pair::new();
-        pair.b.allowed.push(at("127.0.0.9:1").ip());
+        pair.b.allowed.push(Host::of(at("127.0.0.9:1")).unwrap());
         pair.run(1000);
         let mut random = random(77);
-        let mut c = Link::call(at(B), describe("C", 1), 8, &mut random).unwrap();
+        let mut c = Link::call(at(B), describe("C", 1), TAKES, &mut random).unwrap();
         let mut heard = Vec::new();
         let mut out = [0; MAX_BYTES];
         for step in 0..130 {
@@ -925,7 +977,7 @@ mod tests {
         pair.a_at = at("127.0.0.7:4000");
         pair.run(500);
         assert!(pair.take().is_empty());
-        pair.b.allowed.push(at("127.0.0.7:4000").ip());
+        pair.b.allowed.push(Host::of(at("127.0.0.7:4000")).unwrap());
         pair.run(500);
         assert_eq!(pair.take(), [('b', Event::Moved)]);
     }
@@ -951,6 +1003,35 @@ mod tests {
         );
         // The check goes to that port, where nobody answers it.
         pair.run(1000);
+        assert_eq!(pair.b.path(), Some(at(A)));
+    }
+
+    #[test]
+    fn a_path_check_does_not_tell_the_links_number() {
+        let mut pair = Pair::new();
+        pair.run(1000);
+        let session = pair.b.up.as_ref().unwrap().session;
+        // Someone at an allowed address who knows only the audio's source
+        // number draws a check, and can neither read the number in it nor
+        // answer it.
+        let elsewhere = at("127.0.0.1:9");
+        let mut out = [0; MAX_BYTES];
+        pair.b
+            .heard_elsewhere(pair.now, elsewhere, &mut pair.random);
+        let (length, to) = pair.b.poll(pair.now, &mut out, &mut pair.random).unwrap();
+        assert_eq!(to, elsewhere);
+        assert!(!out[..length].windows(8).any(|w| w == session.to_be_bytes()));
+        let Some(Message::PathCheck { probe, proof }) = Message::read(&out[..length]) else {
+            panic!("no check");
+        };
+        for guess in [proof, 0, session ^ 1] {
+            let proof = guess;
+            let length = Message::PathAnswer { probe, proof }.write(&mut out);
+            let event = pair
+                .b
+                .receive(pair.now, elsewhere, &out[..length], &mut pair.random);
+            assert_eq!(event, None);
+        }
         assert_eq!(pair.b.path(), Some(at(A)));
     }
 
@@ -1008,8 +1089,8 @@ mod tests {
 
     #[test]
     fn many_allowed_addresses_are_cut() {
-        let many = vec![at(A).ip(); 100];
-        let link = Link::listen(&many, describe("B", 0), 8, &mut random(3)).unwrap();
+        let many = vec![at(A); 100];
+        let link = Link::listen(&many, describe("B", 0), TAKES, &mut random(3)).unwrap();
         assert_eq!(link.allowed.len(), MAX_ALLOWED);
     }
 }

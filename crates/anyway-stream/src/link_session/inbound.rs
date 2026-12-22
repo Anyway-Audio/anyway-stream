@@ -64,7 +64,8 @@ pub(super) struct Around {
 pub(super) fn encoding(pcm: Pcm) -> Encoding {
     match pcm {
         Pcm::L16 => Encoding::L16,
-        Pcm::L24 => Encoding::L24,
+        // The only other one [`Format`] can hold.
+        _ => Encoding::L24,
     }
 }
 
@@ -390,7 +391,7 @@ impl Inbound {
         };
         let delay = match self.choice {
             Choice::Fixed(delay) => delay,
-            Choice::Preset(_) => delay::choose(from_line, round_trip, cover, self.ceiling_ns),
+            _ => delay::choose(from_line, round_trip, cover, self.ceiling_ns),
         };
         let held = Held::new(self.choice, delay, self.ceiling_ns, !self.common, now_ns);
         self.held = Some(held);
@@ -478,11 +479,7 @@ impl Inbound {
             .round_trip
             .map_or(UNKNOWN_ROUND_TRIP_NS, |(trip, _)| trip);
         let delay = self.delay_ns(now_ns).unwrap_or(2 * UNKNOWN_ROUND_TRIP_NS);
-        let pace = Pace {
-            round_trip_ns: trip,
-            again_ns: ASK_EVERY_NS,
-            longest_wait_ns: delay - 2 * trip - 20 * MS,
-        };
+        let pace = Pace::new(trip, ASK_EVERY_NS, delay - 2 * trip - 20 * MS);
         let (frames, rate) = (self.format.frames as i64, self.format.sample_rate as i64);
         let due = |number: i64| {
             let (at, into) = playing?;
