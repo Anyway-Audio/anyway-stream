@@ -713,30 +713,63 @@ fn through_the_fastest(
 /// ([`fastest`]) is used.
 #[derive(Debug, Default)]
 struct DelayFilter {
-    /// (local time of the request, delay).
-    kept: VecDeque<(i64, i64)>,
+    kept: VecDeque<PathDelay>,
+}
+
+/// One path delay measured.
+#[derive(Debug, Clone, Copy)]
+struct PathDelay {
+    /// Local time the request left.
+    at_ns: i64,
+    delay_ns: i64,
+    /// The master's time the request arrived less `at_ns`: what the delay
+    /// is worked out from again as the line through the Syncs is redrawn.
+    /// `None` for a link delay (P2P), which owes nothing to that line.
+    forward_ns: Option<i64>,
 }
 
 impl DelayFilter {
-    fn push(&mut self, at_ns: i64, delay_ns: i64, syncs: usize) -> i64 {
-        self.kept.push_back((at_ns, delay_ns));
+    fn push(&mut self, delay: PathDelay) {
+        self.kept.push_back(delay);
         while self.kept.len() > DELAY_WINDOW
             || self
                 .kept
                 .front()
-                .is_some_and(|&(at, _)| at_ns.saturating_sub(at) > DELAY_KEPT_NS)
+                .is_some_and(|old| delay.at_ns.saturating_sub(old.at_ns) > DELAY_KEPT_NS)
         {
             self.kept.pop_front();
         }
-        let mut delays: Vec<i64> = self.kept.iter().map(|&(_, delay)| delay).collect();
+    }
+
+    /// Works the delays of requests sent since `from_ns` out again, against
+    /// `fit`. The first lines after a lock are poor (flat until
+    /// [`DRIFT_MIN_SPAN_NS`] are held), and a delay measured against one
+    /// would be wrong for as long as it is kept. Older ones stay: the line
+    /// says nothing certain of a time before its own Syncs.
+    fn redraw(&mut self, fit: &Fit, from_ns: i64) {
+        for delay in self.kept.iter_mut().rev() {
+            if delay.at_ns < from_ns {
+                break;
+            }
+            if let Some(forward_ns) = delay.forward_ns {
+                delay.delay_ns = forward_ns.saturating_sub(fit.at(delay.at_ns)) / 2;
+            }
+        }
+    }
+
+    /// The path delay, by the fastest ([`fastest`]) of those kept, with
+    /// `syncs` Syncs held; `None` with none kept.
+    fn delay_ns(&self, syncs: usize) -> Option<i64> {
+        let mut delays: Vec<i64> = self.kept.iter().map(|d| d.delay_ns).collect();
         delays.sort_unstable();
+        let least = *delays.first()?;
         // While the path itself changes, the last of the shorter ones and the
         // first of the longer are not averaged: only those within the lock
         // bound of the least.
-        let near = delays.partition_point(|&d| d - delays[0] <= LOCK_BOUND_NS);
+        let near = delays.partition_point(|&d| d.saturating_sub(least) <= LOCK_BOUND_NS);
         let used = fastest(delays.len(), syncs).min(near);
-        // Each is within MAX_PATH_DELAY_NS, so the sum is far from overflow.
-        (delays[..used].iter().sum::<i64>() as f64 / used as f64).round() as i64
+        let sum: i128 = delays[..used].iter().map(|&d| i128::from(d)).sum();
+        Some((sum as f64 / used as f64).round() as i64)
     }
 
     fn clear(&mut self) {
@@ -2925,7 +2958,11 @@ impl Follower {
                 && (0..REFIT_NS).contains(&rx_ns.saturating_sub(fit.x0))
         });
         if !fresh {
-            self.fit = Some(self.compute_fit());
+            let fit = self.compute_fit();
+            let from_ns = self.samples.front().map_or(rx_ns, |&(x, _)| x);
+            self.delays.redraw(&fit, from_ns);
+            self.fit = Some(fit);
+            self.use_delays(rx_ns);
         }
         self.judge_agreement(rx_ns);
         if let Some(fit) = &self.fit {
@@ -3107,7 +3144,11 @@ impl Follower {
         if delay < 0 {
             self.negative_path_delays += 1;
         }
-        self.take_delay(tx_ns, delay);
+        self.take_delay(PathDelay {
+            at_ns: tx_ns,
+            delay_ns: delay,
+            forward_ns: Some(receive_ns.saturating_sub(tx_ns)),
+        });
     }
 
     /// A link delay measured by the port's peer delay mechanism at
@@ -3124,7 +3165,11 @@ impl Follower {
         if !(-LOCK_BOUND_NS..=MAX_PATH_DELAY_NS).contains(&delay_ns) {
             return;
         }
-        self.take_delay(at_ns, delay_ns);
+        self.take_delay(PathDelay {
+            at_ns,
+            delay_ns,
+            forward_ns: None,
+        });
     }
 
     /// The link delays kept go (another peer, or one not known): the next
@@ -3133,10 +3178,19 @@ impl Follower {
         self.delays.clear();
     }
 
-    fn take_delay(&mut self, tx_ns: i64, delay: i64) {
+    fn take_delay(&mut self, delay: PathDelay) {
+        self.delays.push(delay);
+        self.use_delays(delay.at_ns);
+    }
+
+    /// Gives the path delay by the measurements kept, at local time `tx_ns`.
+    fn use_delays(&mut self, tx_ns: i64) {
         // One below 0 is the stamps' error and counts as measured; the delay
         // of a path cannot be.
-        let delay = self.delays.push(tx_ns, delay, self.samples.len()).max(0);
+        let Some(delay) = self.delays.delay_ns(self.samples.len()) else {
+            return;
+        };
+        let delay = delay.max(0);
         self.delay_ns = Some(delay);
         // The delay the lock stands on: a move beyond the lock bound from
         // it withdraws the lock, which is claimed again on the next Syncs
@@ -3974,6 +4028,17 @@ pub(crate) mod tests {
         assert!(follower.locked());
     }
 
+    /// Keeps a delay in `filter` and gives the path delay then, with a full
+    /// window of Syncs at 8 a second.
+    fn pushed(filter: &mut DelayFilter, at_ns: i64, delay_ns: i64) -> i64 {
+        filter.push(PathDelay {
+            at_ns,
+            delay_ns,
+            forward_ns: None,
+        });
+        filter.delay_ns(128).unwrap()
+    }
+
     /// Measured a second or 8 s apart, 16 are held, all inside
     /// DELAY_KEPT_NS; with a full window of Syncs, a quarter are used.
     #[test]
@@ -3982,7 +4047,7 @@ pub(crate) mod tests {
             let mut filter = DelayFilter::default();
             let delays: Vec<i64> = (0..40).map(|i| 100_000 + (i * 7_919) % 50_000).collect();
             for (i, &delay) in delays.iter().enumerate() {
-                let given = filter.push(i as i64 * interval_ns, delay, 128);
+                let given = pushed(&mut filter, i as i64 * interval_ns, delay);
                 let mut held = delays[i.saturating_sub(DELAY_WINDOW - 1)..=i].to_vec();
                 held.sort_unstable();
                 let used = (held.len() as f64 / 4.0).round().max(1.0) as usize;
@@ -3995,10 +4060,10 @@ pub(crate) mod tests {
     #[test]
     fn the_path_delay_filter_keeps_128_s_and_always_the_newest() {
         let mut filter = DelayFilter::default();
-        filter.push(0, 100, 128);
-        assert_eq!(filter.push(128_000_000_000, 300, 128), 100);
-        assert_eq!(filter.push(160_000_000_000, 400, 128), 300);
-        assert_eq!(filter.push(1_000_000_000_000, 500, 128), 500);
+        pushed(&mut filter, 0, 100);
+        assert_eq!(pushed(&mut filter, 128_000_000_000, 300), 100);
+        assert_eq!(pushed(&mut filter, 160_000_000_000, 400), 300);
+        assert_eq!(pushed(&mut filter, 1_000_000_000_000, 500), 500);
     }
 
     /// The share of the packets used is one both ways, whatever is held.
@@ -4013,6 +4078,31 @@ pub(crate) mod tests {
             assert!((delays - share).abs() < 0.04, "{syncs}: {delays} {share}");
         }
         assert_eq!(fastest(1, 129), 1);
+    }
+
+    /// A clock 30 ppm from the master's, from the first lock on: a path
+    /// delay is measured against the line through the Syncs, and the first
+    /// lines are poor (flat until 2 s are held, so tens of microseconds off
+    /// at this drift). Their error must not stay in the delays kept.
+    #[test]
+    fn the_first_seconds_delays_do_not_stay_wrong() {
+        for drift in [30e-6, -30e-6] {
+            let mut network = Network::new(port(1));
+            network.drift = drift;
+            network.jitter_ns = 5_000;
+            network.queueing = true;
+            let mut follower = Follower::new(0, port(99));
+            let mut at = network.run(&mut follower, 0, 4);
+            let mut errors = Vec::new();
+            for _ in 4..20 {
+                at = network.run(&mut follower, at, 1);
+                errors.push(error_ns(&follower, &network, at));
+            }
+            assert!(
+                errors.iter().all(|e| e.abs() < 3_000),
+                "drift {drift}: {errors:?}"
+            );
+        }
     }
 
     /// Queueing jitter both ways, mostly small and sometimes large (the
