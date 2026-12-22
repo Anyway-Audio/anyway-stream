@@ -66,11 +66,24 @@ A link does not encrypt its audio. So it refuses every address that isn't privat
 | 169.254.0.0/16, fe80::/10 | One cable or one Wi-Fi network |
 | 127.0.0.0/8, ::1 | This machine |
 
-Addresses only: names are not looked up.
+Addresses only: names are not looked up. A link-local IPv6 address (`fe80::`) needs its network's number in `--bind`: `[ADDR%N]:PORT`.
+
+**A private address is not a private path.** The link can check the address. It can't see what lies between the two ends. In these cases the address passes the rule, and strangers can still hear the audio or reach the port:
+
+| The path | What goes wrong | Do |
+|---|---|---|
+| A tunnel without encryption (GRE, IPIP, plain L2TP or VXLAN, a VPN with its cipher off) | Everyone on the way can listen in and forge | Use Tailscale, WireGuard, or another tunnel that encrypts |
+| A routed private network (offices joined by a provider's lines, a campus, a hotel or venue network) | Its operators, and whoever shares it, can do the same | Run a VPN over it |
+| **A router that forwards a public port to the listening end and rewrites the source to its own address** | All of the internet then seems to come from the router. **`--from ROUTER-ADDRESS` would let everyone in** | Never forward a port to a link. Never give a router's address to `--from` |
+| A provider's carrier-grade NAT (100.64.0.0/10) | An address in it can be another customer of that provider | Give `--from` the other end's Tailscale address (`tailscale ip` there), and check with `tailscale status` that it is yours |
+
+If you aren't sure that the path is encrypted end to end, treat it as public and use a VPN over it.
 
 ### Who may call
 
-The listening end answers only the addresses given with `--from`. Anyone else on the VPN gets no answer at all, and can't make it send, take memory or flood a third party. What is left: whoever can read the packets on the way, or send from an allowed address, can listen in and can forge. Inside a VPN that is the other end, or the VPN's owner. On a shared local network it may be more people, so use a VPN there too.
+The listening end answers only the addresses given with `--from`. Anyone else gets no answer at all, and can't make it send, take memory or flood a third party. A flood at the port can still cost dropouts, as on any network.
+
+What is left: whoever can read the packets on the way, or send and receive as an allowed address, can listen in and can forge. Inside an encrypting VPN that is the other end, or the VPN's owner. On a shared local network it may be more people, so use a VPN there too.
 
 ### Two clocks
 

@@ -50,21 +50,32 @@ Phase 1 has no keys, so it runs where the network itself keeps strangers out. In
 - `fc00::/8` is refused, though it is half of the unique local block: RFC 4193 leaves it undefined, and public overlay networks use it.
 - 6to4, Teredo and NAT64 addresses are refused whatever they hold: public machines carry them.
 - An IPv4 address written as IPv6 is judged as the IPv4 address.
-- The rule looks at addresses only. A private address reached over an unencrypted line between buildings passes it.
+- The rule looks at addresses only. **A private address is not a private path**: an unencrypted tunnel, a routed private network, or a router that forwards a public port and rewrites its source all pass. The user page says so and what to do ([which addresses](../linking-sites.md#which-addresses)).
+- A network's broadcast address is refused, and a link-local IPv6 address counts only on the network the link is bound to.
 
 | A stranger tries to | What stops it |
 |---|---|
 | Make an engine send | The listener answers only addresses named with `--from`; anyone else gets silence, not even a refusal. A named address gets nothing but a challenge (a random 64-bit number) until it gives that number back, so a forged source gets no audio |
-| Make it take memory | Nothing is allocated for an address not named. For one that is: one call waiting, one link at a time, and buffers sized by this end's own settings, taken only once the challenge is answered |
+| Make it take memory | Nothing is allocated for an address not named. For one that is: one call waiting, one link at a time, and memory taken only once the challenge is answered. Its most follows from this end's own settings: the longest delay, and the channels and sample rate it takes. A call that offers more is refused |
+| Keep it busy | The thread that reads the port reads 16 datagrams a millisecond on average, sleeps in between, and runs at ordinary priority. What is over that waits in the system's buffer or is dropped there, the link's own packets among it: a flood can cost dropouts, not the machine |
 | Use it to flood someone else | An answer is never longer than the hello that asked for it (a short hello is ignored), and there are at most 50 a second. Audio goes only to an address that answered a challenge. It ends when 30 s pass without one of our tokens coming back (as RFC 7675 has it) |
-| Ask for endless copies | A request counts only from the link's present address and with both ends' source numbers. Copies take at most a quarter of the stream's rate |
-| Move a link to itself | A new address is used only after it gives back a new random number, and only if it is allowed |
+| Ask for endless copies | A request counts only from the link's present address and with both ends' source numbers. Copies take at most a quarter of the stream's rate over time and twice it at any moment, and none are sent before the round trip is known |
+| Move a link to itself | A new address is used only if it is allowed, and only after it gives back a new random number together with a proof (SipHash-2-4) that it knows the link's number. The check doesn't say that number, so someone who knows only the audio's source number learns nothing from it |
 
 **What is left.** Someone who can read the packets between the ends can listen in, and can forge. So can someone who can send and receive as an allowed address. Someone who can only forge an allowed address can disturb a call being made. Phase 2's keys end all three.
 
+**What phase 2 must bring** before a link may leave private networks (from the security review of phase 1):
+
+1. Every datagram authenticated and encrypted, the link's own messages, RTCP and requests included, with replay protection.
+2. A cookie that costs the listener no state, and limits on answers for each source, so that a forged source can't keep a call from being made.
+3. The packet budget stays, and authenticating a datagram is counted against it.
+4. A cap on the memory of all links of a machine together, set there.
+5. The cap on the peak of copies stays.
+6. Pairing takes the place of the address rule and of `--from`: who may call is known by key.
+
 ## Repair
 
-The sender keeps what it sent, for as long as the longest delay, and sends the same bytes again when asked. The receiver:
+The sender keeps what it sent, for as long as the longest delay, and sends the same bytes again when asked: a quarter of the stream's rate at most over time, and twice it at any moment, so that the answer to a long break is no burst that causes the next one. The receiver:
 
 - asks once a gap has stood for the time of three packets, or for longer than packets on this path have lately come out of order (a quarter more than the longest seen in 10 to 20 s), but never so long that a request couldn't work;
 - asks again every 10 ms until an answer could no longer come in time. A request is small, and the way back loses packets in bursts too. The sender sends a copy only once a round trip, so this brings no more copies. (An earlier plan asked once each round trip. In simulation a burst on the way back then cost several round trips.)
@@ -86,13 +97,15 @@ On common time it never bends, because that would break the alignment.
 
 **A path that changes.** When the path grows or shrinks by a step, the receiver's clock stays where it is, and only the margin changes. Nothing is heard within the margin; beyond it there is one gap. Up to 0.1.0-beta.7 a step of more than 20 ms made the clock start over (about 5 s of settling), in `anyway receive --stream-clock` too; that is fixed in both. A stream whose headers break (a sender that restarted) still starts the clock over.
 
-**Memory**, all of it taken when the link comes up:
+**Memory**, all of it taken when the other end's format is known, on a thread that does nothing else:
 
 | Channels, ceiling | Receive ring | Sent packets | Account of missing packets |
 |---|---|---|---|
 | 2, 1 s | 1 MiB | 0.32 MiB | 36 KiB |
 | 2, 2 s | 2 MiB | 0.63 MiB | 72 KiB |
 | 8, 2 s | 8 MiB | 2.3 MiB | 72 KiB |
+
+The rows are for 48 kHz in 1 ms packets. The most an end takes at the defaults (8 channels at 48 kHz, or as many samples a second in fewer channels) is 8 MiB of ring and 144 KiB of account, whatever the other end describes; a test tries every format. The memory for sent packets follows from what this end sends.
 
 ## Clocks
 
@@ -160,6 +173,6 @@ Ten hours of the second case above gave one dropout.
 
 **With PTP**, in network namespaces, both ends following one ptp4l that said it was traceable: the link chose common time, and when that clock was switched off it went on by the other end's rate. The tone recorded over the whole of it, 38 s, has no break.
 
-**Over loopback, through a relay** (`tests/link_relay.rs`): audio both ways with 2 % lost while the relay's port changes; a line too slow; a cut; strangers get no answer; public addresses refused; IPv6. **No allocation** on any of a running link's threads: `tests/link_no_alloc.rs`. **Fuzzing**: target `link`, 4 minutes, 395,672 inputs, no crash.
+**Over loopback, through a relay** (`tests/link_relay.rs`): audio both ways with 2 % lost while the relay's port changes; a line too slow; a cut; strangers get no answer; public addresses refused; IPv6. **No allocation** on any of a running link's threads: `tests/link_no_alloc.rs`. **Under a flood** from an address not allowed the link's thread stays asleep most of the time: `tests/link_flood.rs`. **On a real sender's arrivals** (another computer's crystal, over Wi-Fi, 150 s), a path 60 ms longer and back moves nothing: `stream_clock::tests`. **Fuzzing**: target `link`, 4 minutes, 395,672 inputs, no crash.
 
 **Not tested**: the real internet; two machines with crystals of their own; playing to a sound card over a link; whether a delay growing by 500 ppm can be heard; common time with real GNSS receivers; macOS and Windows beyond the tests that run in CI. UNVERIFIED until someone does.

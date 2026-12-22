@@ -13,6 +13,29 @@ under them and stay as written.
 
 ## Unreleased
 
+### Changed: `receive --stream-clock` keeps its clock when the network's path changes
+
+This affects everyone who receives without PTP: `anyway receive
+--stream-clock`, `ReceiveSession` timed by the stream's packets, and a
+stream retimed after a sync failure.
+
+- **Before**, when all packets began to come more than 20 ms later or
+  earlier (a Wi-Fi roam, a route that changed), or after 2 s without any,
+  the recovered clock started over: about 5 s of settling, a jump in the
+  audio, and the rate learned again.
+- **Now** it keeps its place and its rate while the sender's headers run
+  on. If the delay you play at still covers the later packets, nothing is
+  heard. If it doesn't, the clock moves once, keeping its rate: one gap.
+  It also moves once when the path is more than 200 ms from where it was.
+- **What you may notice**: after a path that became shorter, the delay
+  stays as it was, rather than shrinking after a restart. Restart the
+  receiver to get the shorter one.
+- A sender that restarts, or whose timestamps jump, still starts the clock
+  over, as before.
+- `StreamClock::packet_heard` takes what the receiver knows of each packet;
+  `StreamClock::packet` works as before. Tested on the arrivals of a real
+  stream over Wi-Fi from another computer.
+
 ### Added: `anyway link`, audio between two sites over a VPN
 
 `anyway-stream` (`link_session`), the new crate `anyway-link-core`, and the
@@ -36,7 +59,7 @@ under them and stay as written.
   and tries again by itself.
 - It is not AES67 conformance across the internet, and is not claimed to be.
 - `anyway-link-core` holds the logic with no I/O (`no_std`, no
-  dependencies). `getrandom`, until now only with the feature `srtp`, is a
+  dependencies). It moves to Anyway Base before it is first published. `getrandom`, until now only with the feature `srtp`, is a
   dependency of `anyway-stream`.
 
 ### Added: `anyway send --ttl`, and a warning for public addresses
@@ -47,17 +70,6 @@ under them and stay as written.
   encrypted nor repaired (`SendSession::warnings`).
 - [docs/linking-sites.md](docs/linking-sites.md): linking sites through SRT
   or RIST gateways, with the commands checked in network namespaces.
-
-### Fixed: a path that changes no longer restarts a stream's clock
-
-- `anyway receive --stream-clock`: when the network's path grew or shrank by
-  more than 20 ms, the recovered clock started over, with about 5 s of
-  settling. Now it keeps its place and its rate while the sender's headers
-  run on. It moves once, and keeps its rate, only when packets then come
-  after they were to be played, or more than 200 ms from its line. A line
-  that is silent for more than 2 s no longer restarts it either.
-  `StreamClock::packet_heard` takes what the receiver knows of each packet;
-  `StreamClock::packet` works as before.
 
 ### Added: `anyway ptp sys`, the system clock on a PTP leader's time (ptp4l's role)
 

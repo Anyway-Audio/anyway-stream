@@ -488,6 +488,7 @@ The first two take:
 | `--wav <FILE>` | none | Record what the other end sends, as 24-bit PCM, silence where audio was missing. |
 | `--delay <short\|normal\|safe\|MS>` | normal | The delay its audio is played at: chosen from the line, measured for 10 s, and then held; or a fixed 20 to 2000 ms. |
 | `--max-channels <N>` | 8 | The most channels taken from the other end; a call that offers more is refused. |
+| `--max-rate <HZ>` | 48000 | The highest sample rate all those channels may have; fewer may have more (8 at 48000 allow 4 at 96000). With `--max-channels` this settles the memory taken for them: 8 MiB as it is. |
 | `--ptp` | off | Time the audio sent by the PTP clock on `--interface` (`--domain`, default 0). This machine follows and never serves. With traceable grandmasters at both ends, audio plays at its timestamp plus a fixed delay. |
 | `--seconds <N>` | until Ctrl-C | Stop after this many seconds of real time. |
 
