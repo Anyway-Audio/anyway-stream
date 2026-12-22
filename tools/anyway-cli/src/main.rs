@@ -54,8 +54,8 @@ use anyway_stream::proto::ptp::ClockIdentity;
 use anyway_stream::proto::sdp::{LeftOut, Limit, RefClock, Sdp, StreamInfo};
 use anyway_stream::proto::text::shown;
 use anyway_stream::ptp_service::{
-    DelayMechanism, GrandmasterQuality, HardwareRefusal, HardwareTimestamps, PeerDelayStatus,
-    PortIntervals, PtpConfig, PtpOptions, PtpProfile, PtpService, Timestamping,
+    DelayMechanism, GrandmasterQuality, HardwareRefusal, HardwareTimestamps, IdentityKey,
+    PeerDelayStatus, PortIntervals, PtpConfig, PtpOptions, PtpProfile, PtpService, Timestamping,
 };
 use anyway_stream::receive_session::{
     Health, OnSyncFailure, ReadCursor, ReceiveClock, ReceiveOptions, ReceiveSession, ReceiveTarget,
@@ -863,7 +863,7 @@ fn apply_conformance(cli: &mut Cli) -> Result<conformance::Choice> {
     }
     let setting = conformance::setting(cli.conformance.as_deref(), cli.aes67_defaults)?;
     let given = cli.conformance.is_some() || cli.aes67_defaults;
-    let choice = conformance::choose(&setting, conformance_flags(cli), given)?;
+    let mut choice = conformance::choose(&setting, conformance_flags(cli), given)?;
     if choice.annex_a && cli.ptp_profile == ProfileArg::Aes67 {
         cli.aes67_defaults = true;
     }
@@ -882,10 +882,15 @@ fn apply_conformance(cli: &mut Cli) -> Result<conformance::Choice> {
             ..
         } if choice.timestamp_mode => {
             // A card's delay to the send is not known (TSDELAY): there
-            // st2110-10.tsmode stays as it is, said below.
+            // st2110-10.tsmode stays as it is, residual in the status line
+            // and said below.
             if card.is_none() {
                 *timestamp_mode = true;
             } else {
+                choice.timestamp_mode = false;
+                choice
+                    .stays
+                    .insert(anyway_stream::conformance::id("st2110-10.tsmode"));
                 eprintln!(
                     "Conformance: with --card, TSMODE and TSDELAY are not said \
                      (st2110-10.tsmode stays on): the card's delay to the send is not known"
@@ -895,7 +900,7 @@ fn apply_conformance(cli: &mut Cli) -> Result<conformance::Choice> {
         _ => {}
     }
     if choice.given {
-        eprintln!("{}", choice.resolved.status_line());
+        eprintln!("{}", choice.status_line());
     }
     Ok(choice)
 }
@@ -1654,6 +1659,20 @@ fn start_ptp(interface: Ipv4Addr, options: PtpOptions) -> std::io::Result<PtpSer
             "PTP: this clock's identity is made up for this run, as the system gave \
              no card address to make it from (or none could be held); other devices \
              will see a new clock at each start (give one with --clock-id)"
+        );
+    }
+    if let Some(key) = ptp.identity_key() {
+        eprintln!(
+            "PTP: this clock's identity {} is made from the network card's address and keyed \
+             with {key}{}",
+            ptp.status().identity,
+            match key {
+                IdentityKey::Machine => "",
+                IdentityKey::Account =>
+                    "; another account, or a container started again, may have another \
+                     (give one with --clock-id)",
+                _ => "; the address can be guessed from it",
+            }
         );
     }
     if let Some(warning) = ptp.dscp_warning() {
@@ -7434,6 +7453,20 @@ mod tests {
             panic!()
         };
         assert!(timestamp_mode);
+        // With a card TSMODE cannot be said: residual, in no other list.
+        let (cli, choice) =
+            applied(&["--conformance", "strict", "send", "--card", "Studio"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Send {
+                timestamp_mode: false,
+                ..
+            }
+        ));
+        let line = choice.status_line();
+        let (active, residual) = line.split_once(" · residual: ").unwrap();
+        assert!(residual.contains("st2110-10.tsmode"), "{line}");
+        assert!(!active.contains("st2110-10.tsmode"), "{line}");
         // Today's defaults without it.
         let (cli, choice) = applied(&["receive", "x"]).unwrap();
         assert_eq!(choice.election, Election::ANYWAY);

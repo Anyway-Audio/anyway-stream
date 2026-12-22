@@ -8,7 +8,7 @@
 use std::fmt;
 
 use anyway_stream::conformance::{
-    id, resolve, DepartureSet, Id, Product, Resolved, Setting, Source, Spec,
+    id, resolve, DepartureSet, Product, Resolved, Setting, Source, Spec,
 };
 use anyway_stream::ptp_service::Election;
 
@@ -89,11 +89,30 @@ pub(crate) struct Choice {
     pub election: Election,
     /// `send` writes TSMODE and TSDELAY (`st2110-10.tsmode` off).
     pub timestamp_mode: bool,
+    /// What the setting turns off and this command cannot: residual, with
+    /// those of `resolved`.
+    pub stays: DepartureSet,
     /// `receive` only reports a sync failure (`aes67.sync-fallback` off).
     pub sync_failure_report: bool,
     /// Whether a setting was given at all (`--conformance` or the old
     /// flag): the status line is said only then.
     pub given: bool,
+}
+
+impl Choice {
+    /// The status line: [`Resolved::status_line`], with what this command
+    /// cannot turn off among the residual ones.
+    pub(crate) fn status_line(&self) -> String {
+        let mut residual = self.resolved.residual();
+        for id in self.stays.iter() {
+            residual.insert(id);
+        }
+        format!(
+            "Conformance: {} · active: {} · residual: {residual}",
+            self.resolved.spec(),
+            self.resolved.active(),
+        )
+    }
 }
 
 /// The setting from `--conformance` (pins it) and the deprecated
@@ -159,20 +178,11 @@ pub(crate) fn choose(setting: &Setting, flags: Flags, given: bool) -> Result<Cho
             on("ptp.two-worse-announces"),
         ),
         timestamp_mode: !on("st2110-10.tsmode"),
+        stays: DepartureSet::EMPTY,
         sync_failure_report: !on("aes67.sync-fallback"),
         given,
         resolved,
     })
-}
-
-/// The IDs a status line names: those in force, and those strict cannot
-/// turn off yet.
-#[allow(dead_code)]
-pub(crate) fn named(resolved: &Resolved) -> (Vec<Id>, Vec<Id>) {
-    (
-        resolved.active().iter().collect(),
-        resolved.residual().iter().collect(),
-    )
 }
 
 #[cfg(test)]
@@ -195,7 +205,7 @@ mod tests {
         let c = chosen(Some("strict"), false, Flags::default()).unwrap();
         assert!(c.annex_a && c.timestamp_mode && c.sync_failure_report && c.given);
         assert_eq!(c.election, Election::STANDARD);
-        let line = c.resolved.status_line().to_string();
+        let line = c.status_line();
         assert!(line.starts_with("Conformance: strict · active: "), "{line}");
         assert!(
             line.contains("residual: ") && line.contains("ptp.manufacturer-identity"),
@@ -207,11 +217,7 @@ mod tests {
     fn one_departure_back_on_under_strict() {
         let c = chosen(Some("strict,ptp.serve-hold=on"), false, Flags::default()).unwrap();
         assert_eq!(c.election, Election::new(false, true, false));
-        assert!(c
-            .resolved
-            .status_line()
-            .to_string()
-            .contains("active: ptp.serve-hold"));
+        assert!(c.status_line().contains("active: ptp.serve-hold"));
     }
 
     #[test]

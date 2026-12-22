@@ -21,19 +21,20 @@ anyway-ptp-servo = { path = "../anyway-ptp-servo", version = "=0.1.0-beta.7" }
 # and the local-plan clockIdentity every clock takes (docs/design/conformance.md).
 # From Anyway Base, by git until Base releases it (docs/RELEASING.md):
 # its pull request 4 (on 3). The version is what Base will release.
-anyway-conformance = { git = "https://github.com/Anyway-Audio/anyway-base", rev = "d3b2259e73d04fdef8813f22553c8c9c29f8b3a7", version = "0.1.0-beta.8" }
+anyway-conformance = { git = "https://github.com/Anyway-Audio/anyway-base", rev = "dc71acc935b7b9fcd059a9b4fbb529c6d5652028", version = "0.1.0-beta.8" }
 socket2 = { version = "0.5", features = ["all"] }
 if-addrs = "0.16"
+# The system's random source: a clock identity made up, and the secret
+# that keys a lasting one; for `srtp`, each sender's own master key.
+getrandom = "0.4"
 # The SRTP packet transform (feature `srtp`, off by default): AES-128-GCM
 # (RFC 7714) from RustCrypto, the AES block cipher for RFC 3711's key
-# derivation, keys wiped on drop, and the system's random source for each
-# sender's own master key. aes-gcm is pinned exactly: the receiver's
+# derivation, and keys wiped on drop. aes-gcm is pinned exactly: the receiver's
 # index search relies on 0.11.1 checking the tag before it decrypts, so a
 # failed check leaves the buffer as it was (a test checks it).
 aes-gcm = { version = "=0.11.1", default-features = false, features = ["aes", "zeroize"], optional = true }
 aes = { version = "0.9", features = ["zeroize"], optional = true }
 zeroize = { version = "1.9", default-features = false, optional = true }
-getrandom = { version = "0.4", optional = true }
 # Key management for it (same feature): HMAC-SHA-1 for MIKEY's PRF and
 # MAC (RFC 3830 4.1.2, 4.2.4), and HKDF-SHA-256 with HMAC-SHA-256 for the
 # key that authenticates a description's format lines (RFC 5869).
@@ -60,6 +61,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_Networking_WinSock",
     "Win32_Security",
     "Win32_System_IO",
+    "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_System_WindowsProgramming",
 ] }
@@ -78,7 +80,6 @@ srtp = [
     "dep:aes-gcm",
     "dep:aes",
     "dep:zeroize",
-    "dep:getrandom",
     "dep:hmac",
     "dep:sha1",
     "dep:sha2",

@@ -192,21 +192,30 @@ known:
   heard that sends no Sync keeps every follower unlocked for as long as
   it announces: a forged one, alone, stops the network's time. One that
   sends forged Syncs is followed.
-- A forged Announce carrying a serving clock's own clockIdentity, two
-  within 4 s, stops it serving (the rule for twins: two machines with one
-  identity), and it is judged before the grandmaster allow-list, which
-  cannot help (this clock's own identity is always listed). A clock whose
-  identity this program made (no `--clock-id`) takes a new, random one
-  instead and serves again once it has listened, at most once a back-off
-  of 1 min doubling to 1 h (`PtpEvent::IdentityRenewed`); a forger
-  repeating the old identity then changes nothing. The limit that
-  remains: a forger that follows each new identity (it is in every
-  Announce) keeps the clock silent between changes, up to an hour at a
-  time once the back-off has grown, and makes it change identity (a new
-  grandmaster ID in every stream's description) at most that often. A
-  clock with a given identity stops serving for as long as the forged
-  Announces come, as before. Only authenticated PTP would close this,
-  and none is implemented.
+- Announces forged with a serving clock's own clockIdentity, two within
+  4 s, look like a twin (two machines with one identity), and are judged
+  before the grandmaster allow-list, which cannot help: this clock's own
+  identity is always listed. A clock whose identity this program made (no
+  `--clock-id`) then takes a random one and listens again before it
+  serves, once in a run (`PtpEvent::IdentityRenewed`). An Announce that
+  carries the random one is forged, as nobody else can have it: dropped,
+  counted (`ClockStatus::forged_announces`), and the clock serves on,
+  however long they come (two hours at one a second, simulated). So a
+  forger costs it one change of identity (a new grandmaster ID in every
+  stream's description) and one listening time a run. What remains:
+  - A clock with an identity it was given (`--clock-id`), or with an
+    allow-list of its own, keeps its identity and stops serving for as
+    long as the forged Announces come. (With a list, because other clocks'
+    lists would refuse the new identity and each would lead beside it.)
+  - So give an identity to a clock that has no list itself but is named in
+    the lists of others: one that changes is refused there.
+  - The clocks that follow hear the forged Announces too, under their
+    leader's identity: see the next point.
+  - A virtual machine copied while it runs, after such a change, leaves
+    two clocks with one random identity, each taking the other's Announces
+    for forged. Restart one.
+- An Announce naming a clock's own identity as the grandmaster, from any
+  other port, is never followed: the clock would follow itself.
 - PTP is unauthenticated. A host on the same network that sends Syncs
   (or Follow_Ups or Delay_Resps) under the grandmaster's identity can
   pull the time given, by as much as it likes; Anyway Stream does not prevent
