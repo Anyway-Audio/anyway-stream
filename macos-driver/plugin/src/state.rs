@@ -12,7 +12,7 @@ use crate::props::{Names, Snapshot, DEVICE, SEL_NAMES};
 use crate::{io, shm, ticker};
 use anyway_card_layout::names::{parse_edit, NamesEdit};
 use anyway_card_layout::{
-    valid_channels, wrap_name, Region, ACCESS_PREFIX, NONCE_BYTES, REGION_BYTES,
+    valid_channels, wrap_name, ConsoleGuard, Region, ACCESS_PREFIX, NONCE_BYTES, REGION_BYTES,
 };
 use std::alloc::{alloc_zeroed, dealloc, handle_alloc_error, Layout};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering::*};
@@ -46,9 +46,6 @@ static IN_USE: AtomicU32 = AtomicU32::new(0);
 const ROTATE_DRAIN: Duration = Duration::from_millis(100);
 /// Longest the reset waits for calls to finish (tests).
 const RESET_DRAIN: Duration = Duration::from_secs(1);
-/// With configd's notification, the ticker also looks at the console once
-/// in this many wakes (about 2 s), in case a notification is missed.
-const POLL_EVERY: u32 = 24;
 /// Set by configd's notification, or a request that saw the console
 /// change: the ticker looks at the console at its next wake.
 static CONSOLE_CHANGED: AtomicBool = AtomicBool::new(false);
@@ -62,11 +59,9 @@ static NAMES_STORE: Mutex<()> = Mutex::new(());
 /// ticker's console check; never by the audio path.
 static ACCESS: Mutex<Access> = Mutex::new(Access {
     backing: None,
-    granted: None,
     retired: Vec::new(),
-    watch: access::ConsoleWatch::new(),
+    guard: ConsoleGuard::new(),
     log: access::LogLimit::new(),
-    wakes: 0,
     share_retry: None,
 });
 /// What the memory names start with; empty means `ACCESS_PREFIX`. Only
@@ -78,17 +73,14 @@ static TEST_LEGACY: Mutex<String> = Mutex::new(String::new());
 
 struct Access {
     backing: Option<Backing>,
-    /// The uid the memory's name was last given to, since it was made.
-    granted: Option<u32>,
     /// Old memory still in use when a rotation let it go: revoked and
     /// unnamed, never used again, unmapped once no call holds a region.
     retired: Vec<Backing>,
-    /// Tells a console change from a lookup that failed once.
-    watch: access::ConsoleWatch,
+    /// Who the memory's name went to, and when to look at the console
+    /// (anyway_card_layout's `ConsoleGuard`).
+    guard: ConsoleGuard,
     /// At most one refusal line a second.
     log: access::LogLimit,
-    /// Ticker wakes, for the occasional look at the console.
-    wakes: u32,
     /// While the memory is private because sharing failed: when to try
     /// again, and the wait that was set.
     share_retry: Option<(Instant, Duration)>,
@@ -172,7 +164,7 @@ pub unsafe fn initialize(host: Host) {
     REGION.store(held.ptr(), SeqCst);
     acc.share_retry = first_retry(&held);
     acc.backing = Some(held);
-    acc.granted = None;
+    acc.guard.revoke();
     drop(acc);
     // Without the ticker the card still works, its clock moving only
     // while a program runs IO, as earlier builds did; a console change is
@@ -290,19 +282,16 @@ pub fn access_for(pid: i32) -> String {
         retry_share(&mut acc, Instant::now());
     }
     let console = access::console_uid();
-    let changed = matches!(acc.granted, Some(g) if console != Some(g));
+    let changed = matches!(acc.guard.granted(), Some(g) if console != Some(g));
     if changed {
         if ticker::alive() {
             CONSOLE_CHANGED.store(true, SeqCst);
             ticker::wake_now();
-        } else {
-            let granted = acc.granted;
-            if acc.watch.observe(granted, console) {
-                rotate(&mut acc);
-            }
+        } else if acc.guard.look(now_ns(), console).rotate {
+            rotate(&mut acc);
         }
     }
-    let answer = if changed && acc.granted.is_some() {
+    let answer = if changed && acc.guard.granted().is_some() {
         Err(Refusal::Rotating)
     } else {
         match &acc.backing {
@@ -313,7 +302,7 @@ pub fn access_for(pid: i32) -> String {
     };
     match answer {
         Ok((uid, name)) => {
-            acc.granted = Some(uid);
+            acc.guard.grant(uid, now_ns());
             name
         }
         Err(why) => {
@@ -389,17 +378,20 @@ pub fn check_console() {
     let mut acc = access_lock();
     release_retired(&mut acc);
     retry_share(&mut acc, Instant::now());
-    let told = CONSOLE_CHANGED.swap(false, SeqCst);
-    let Some(granted) = acc.granted else {
-        let _ = acc.watch.observe(None, None);
-        return;
-    };
-    acc.wakes = acc.wakes.wrapping_add(1);
-    let look =
-        told || !access::notifying() || acc.watch.pending() || acc.wakes.is_multiple_of(POLL_EVERY);
-    if look && acc.watch.observe(Some(granted), access::console_uid()) {
+    let now = now_ns();
+    if CONSOLE_CHANGED.swap(false, SeqCst) {
+        let _ = acc.guard.notified(now, access::console_uid);
+    }
+    acc.guard.set_notifying(access::notifying());
+    if acc.guard.wake(now, access::console_uid).rotate {
         rotate(&mut acc);
     }
+}
+
+/// The host time in nanoseconds (the card's clock's host time: a test's
+/// fake one in test builds), for the console guard.
+fn now_ns() -> u64 {
+    io::host_nanos()
 }
 
 /// Tests: as a notification that the console changed, then the ticker's check.
@@ -523,7 +515,7 @@ fn swap_backing(acc: &mut Access, held: Backing, region: Region) {
         }
     }
     acc.backing = Some(held);
-    acc.granted = None;
+    acc.guard.revoke();
 }
 
 /// The first wait before sharing the memory again after it could not be.
@@ -937,8 +929,7 @@ pub fn reset() {
         old.into_iter().for_each(free);
         acc.retired.drain(..).for_each(free);
     }
-    acc.granted = None;
-    acc.watch = access::ConsoleWatch::new();
+    acc.guard = ConsoleGuard::new();
     acc.share_retry = None;
     drop(acc);
     CONSOLE_CHANGED.store(false, SeqCst);

@@ -6,6 +6,7 @@
 
 mod access;
 mod clock;
+mod guard;
 pub mod names;
 mod owner;
 mod region;
@@ -19,6 +20,7 @@ pub use clock::{
     CardClock, CardTime, ClockTarget, HEARTBEAT_AHEAD_SECS, MAX_CORRECTION_PPM, MAX_PPM, SLEW_PPM,
     STALE_TICKS_SECS, ZERO_PERIOD,
 };
+pub use guard::{ConsoleGuard, ConsoleWatch, Look};
 pub use owner::{Busy, OWNER_SILENT_SECS};
 pub use region::{
     valid_channels, OpenError, Region, LAYOUT_VERSION, MAX_CHANNELS, MIN_CHANNELS, REGION_BYTES,

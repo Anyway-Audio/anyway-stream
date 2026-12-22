@@ -82,6 +82,17 @@ fn host_now() -> u64 {
     now_ticks()
 }
 
+/// The host clock the card's clock runs on, in nanoseconds; 0 before
+/// Initialize. Not for the audio path (it divides).
+pub(crate) fn host_nanos() -> u64 {
+    let tps = f64::from_bits(TICKS_PER_SECOND.load(Ordering::Relaxed));
+    if tps > 0.0 {
+        (host_now() as f64 * 1e9 / tps) as u64
+    } else {
+        0
+    }
+}
+
 /// Sets the host time the clock reads (None: the real host clock again).
 #[cfg(feature = "test-hooks")]
 pub(crate) fn set_test_now(t: Option<u64>) {

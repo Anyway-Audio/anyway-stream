@@ -116,53 +116,6 @@ fn uid_from_kinfo(buf: &[u8; KINFO_PROC_SIZE], pid: i32) -> Option<u32> {
     (word(KP_PROC_P_PID) as i32 == pid && alive).then(|| word(KP_EPROC_E_UCRED_CR_UID))
 }
 
-/// Tells a change of the console user from a lookup that failed once.
-#[derive(Default)]
-pub struct ConsoleWatch {
-    /// Unknown answers in a row.
-    nones: u8,
-}
-
-/// Unknown answers in a row that count as a change.
-const NONES_FOR_A_CHANGE: u8 = 2;
-
-impl ConsoleWatch {
-    pub const fn new() -> ConsoleWatch {
-        ConsoleWatch { nones: 0 }
-    }
-
-    /// One look at the console (`console`) while the name was given to
-    /// `granted`: true when the memory must be rotated. Another uid (the
-    /// login window's 0 too) is a change at once; an unknown answer only
-    /// when it is the second in a row.
-    pub fn observe(&mut self, granted: Option<u32>, console: Option<u32>) -> bool {
-        let Some(granted) = granted else {
-            self.nones = 0;
-            return false;
-        };
-        match console {
-            Some(uid) => {
-                self.nones = 0;
-                uid != granted
-            }
-            None => {
-                self.nones = self.nones.saturating_add(1);
-                if self.nones >= NONES_FOR_A_CHANGE {
-                    self.nones = 0;
-                    true
-                } else {
-                    false
-                }
-            }
-        }
-    }
-
-    /// True after an unknown answer: the next wake looks again.
-    pub fn pending(&self) -> bool {
-        self.nones > 0
-    }
-}
-
 /// At most one refusal line a second, whoever asks; the next line says
 /// how many were left out.
 #[derive(Default)]
@@ -387,26 +340,6 @@ mod tests {
         assert_eq!(uid_from_kinfo(&kinfo(7, P_WEXIT, SRUN, 501), 7), None);
         assert_eq!(uid_from_kinfo(&kinfo(7, 0, SZOMB, 501), 7), None);
         assert_eq!(uid_from_kinfo(&kinfo(8, 0, SRUN, 501), 7), None);
-    }
-
-    #[test]
-    fn one_unknown_console_answer_is_not_a_change_and_two_are() {
-        let mut w = ConsoleWatch::default();
-        // Nobody given the name: nothing to rotate.
-        assert!(!w.observe(None, Some(502)));
-        assert!(!w.observe(None, None));
-        // The same user: no change.
-        assert!(!w.observe(Some(501), Some(501)));
-        // Another user: at once.
-        assert!(w.observe(Some(501), Some(502)));
-        // The login window (uid 0) is another user too.
-        assert!(w.observe(Some(501), Some(0)));
-        // Unknown once, then known again: no change.
-        assert!(!w.observe(Some(501), None));
-        assert!(!w.observe(Some(501), Some(501)));
-        // Unknown twice in a row: a change.
-        assert!(!w.observe(Some(501), None));
-        assert!(w.observe(Some(501), None));
     }
 
     #[test]
