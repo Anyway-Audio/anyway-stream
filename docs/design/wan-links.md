@@ -149,7 +149,7 @@ Both need phase 2 first. The address rule and the `--from` list are policy besid
 
 ## What was tested
 
-**In network namespaces**, with the `anyway` command itself, a router between the two ends and netem on it: `scripts/wan-lab.sh`. Stereo L24 both ways, one hour each, all at once on one machine that was also compiling, 2026-12-22. The recording at one end is compared sample by sample with the tone sent at the other. (Two small changes came after these runs: how an end that waits for PTP says so, and not counting what was due before a stream began.)
+**In network namespaces**, with the `anyway` command itself, a router between the two ends and netem on it: `scripts/wan-lab.sh`. Stereo L24 both ways, one hour each, all at once on one machine that was also compiling, 2026-12-22. The recording at one end is compared sample by sample with the tone sent at the other. (The fixes of the security review came after these runs, slower copies among them. With those fixes, all six cases passed again for 150 s each.)
 
 | Case | Asked for | Result |
 |---|---|---|
@@ -173,6 +173,6 @@ Ten hours of the second case above gave one dropout.
 
 **With PTP**, in network namespaces, both ends following one ptp4l that said it was traceable: the link chose common time, and when that clock was switched off it went on by the other end's rate. The tone recorded over the whole of it, 38 s, has no break.
 
-**Over loopback, through a relay** (`tests/link_relay.rs`): audio both ways with 2 % lost while the relay's port changes; a line too slow; a cut; strangers get no answer; public addresses refused; IPv6. **No allocation** on any of a running link's threads: `tests/link_no_alloc.rs`. **Under a flood** from an address not allowed the link's thread stays asleep most of the time: `tests/link_flood.rs`. **On a real sender's arrivals** (another computer's crystal, over Wi-Fi, 150 s), a path 60 ms longer and back moves nothing: `stream_clock::tests`. **Fuzzing**: target `link`, 4 minutes, 395,672 inputs, no crash.
+**Over loopback, through a relay** (`tests/link_relay.rs`): audio both ways with 2 % lost while the relay's port changes; a line too slow; a cut; strangers get no answer; public addresses refused; IPv6. **No allocation** on any of a running link's threads: `tests/link_no_alloc.rs`. **Under a flood** from an address not allowed the link's thread stays asleep most of the time: `tests/link_flood.rs`. **On a real sender's arrivals** (another computer's crystal, over Wi-Fi, 150 s), a path 60 ms longer and back moves nothing: `stream_clock::tests`. **Fuzzing**: target `link`, two ends of an up link and the parts behind it, 5 minutes, 1,262,048 inputs, no crash.
 
 **Not tested**: the real internet; two machines with crystals of their own; playing to a sound card over a link; whether a delay growing by 500 ppm can be heard; common time with real GNSS receivers; macOS and Windows beyond the tests that run in CI. UNVERIFIED until someone does.
