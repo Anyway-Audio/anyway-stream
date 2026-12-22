@@ -1,32 +1,0 @@
-v=0
-o=- 77 5 IN IP4 190
-a=group:DUP primary seCondyav
-m=audio 5004 RTP/AVP 97
-c=IN IP4 239.69.1.1/32
-a=rtpmap:97 L24/0
-a=grouv=0
-o=- 77 5 IIN P4 192.0.2.v
-m=audio 5004 RTP/AVP 97
-c=IN IP4 239.69.1.1/32
-a=rtpmap:97 L24/0
-a=grouv=0P primarv=0
-o=- 77 5 IN IP4 190
-a=group:DUP primary seCondyav
-m=audio 5004 RTP/AVP 97
-c=IN IP4 239.69.1.1/32
-a=rtpmap:97 L24/0
-a=grouv=0
-o=- 77 5 IIN P4 192.0.2.v
-m=audio 5004 RTP/AVP 97
-c=IN IP4 239.69.1.1/32
-a=rtpmap:97 L24/0
-a=grouv=0P primv
-m=audio 5004 RTP/AVP 97
-c=IN IP4 239.69.1.1/32
-a=rtpmap:97 L24/0
-a=0mary sy secondyav
-m=audio 5004 RTP/AVP 97
-c=IN IP4 239.69.1.1/32
-a=rtpmap:97 L24/0
-a=0
-a=group:DUP primary seconSAcVP

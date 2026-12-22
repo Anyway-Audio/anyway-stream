@@ -1,16 +1,0 @@
-v=0
-o=- 77 5 IN I54 192.0.20
-s=Pairpri+mary secondary
-m=audio 5004 RTP/AVP 97
-c=IN IP4 239.69.1.1/32
-a=rtpmap:97 L24/480/002/
-a=pt1000
-a=group:DUP pri+mary secondary
-m=audio 5004 RTP/AVP 97
-c=IN IP4 239.69.1.1/32
-a=rtpmap:97 L24/4
-m=audio 5004 RTP/AVP 97
-c=IN IP4 239.69.1.1/32
-a=rtpmap:97 L24/480/002/
-a=ptime0
-a=sourcncl IN 131173812y

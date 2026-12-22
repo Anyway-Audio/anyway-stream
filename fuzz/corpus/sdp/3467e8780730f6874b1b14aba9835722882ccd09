@@ -1,8 +1,0 @@
-v=0
-o=- 77 5 IN IP4 1RTP2.50
-s=Prtpap=0 0
-a=group:DUP primarIN .P4 19s:Dante
-m=audio 5004 RTP/AVP 97
-i=2 chaRTP/AVP 100
-a=rtpmap:256 =me6 4 group
-a= i]d2gh

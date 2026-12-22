@@ -1,9 +1,0 @@
-v=0
-o=- 77 5 IN IP4 192.0.2.50
-a=cro.50
-a=mid:primary
-m=audio 5006 RTP/AVP 97
-c=IN IP4 239.69.2.1/:1
-a=rt
-a=rtpmap:97 L24/48000/2
-a=econdary

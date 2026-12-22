@@ -1,15 +1,0 @@
-v=0
-o=- 76 5 IN IP4 192,0.2.50
-s=Pair
-t=0 0
-a=group:DUP primary seconda,ryt=0 0
-a=P4 192=0 0
-a=group:DUP primary secondaryt=0 0
-a=group:DUP primary secondary
-m=audio 57m.1 192.0.2.50
-a=mid:primary
-m=audio 5006 RTP/AVP 9=- 5 7 &N IP.29950
-a=mid:primary
-m03 RTP/AVP9=- .0.2.50
-a=mid:primaP/AVP 97
-c=IN IP4 239.69.2.1/ IN IP4 239.4/4dary

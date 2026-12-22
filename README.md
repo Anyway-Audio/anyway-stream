@@ -23,10 +23,13 @@ The name: Dante wrote the *Inferno* first. This is the other end of the poem.
 ## Status
 
 On crates.io as a beta while it is tested against hardware: `anyway-stream`
-0.1.0-beta.7, with `anyway-stream-audio` 0.1.0-beta.7, `anyway-stream-proto`
-0.1.0-beta.7, `anyway-ptp-servo` 0.1.0-beta.7 and `anyway-dns` 0.1.0-beta.4. `anyway-stream-proto` and
-`anyway-dns` are frozen; `anyway-stream` and `anyway-stream-audio` may still
-change before the 1.0 release candidate ([docs/stability.md](docs/stability.md)).
+0.1.0-beta.7, with `anyway-stream-audio` 0.1.0-beta.7. `anyway-stream` and
+`anyway-stream-audio` may still change before the 1.0 release candidate
+([docs/stability.md](docs/stability.md)). The wire formats
+(`anyway-stream-proto`), multicast DNS (`anyway-dns`) and the clock servos
+(`anyway-ptp-servo`) that they are built on are released from
+[Anyway Base](https://github.com/Anyway-Audio/anyway-base), the repository of the crates the Anyway products
+share; the first two are frozen.
 The sound cards stay alpha. The path is beta, then release candidates, then
 1.0, which needs ST 2110-30, ST 2022-7 and Windows support.
 

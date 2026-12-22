@@ -1,9 +1,0 @@
-v=0
-o=- 77 5 IN IP4 192.0condavy
-m=audio 5004 RTP/AVP 97
-c=IN IP4 239.69.1.1/32
-a=rtpmap:97 L/8442000/=souriltuimary secondavy
-m=audio 5004 RTP/AVP 97
-c=IN IP4 239.69.1.1/32
-a=rtpma.1/32
-a=rtpmap:97 L/8442000/IN IP4 as=s69.2.1 19secondary

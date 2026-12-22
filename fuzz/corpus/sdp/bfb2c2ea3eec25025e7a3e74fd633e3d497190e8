@@ -1,22 +1,0 @@
-v=0
-o=- 77 5 IN IP4 192.0.2.50
-s=Pair
-t=0 0
-a=group:DUP condary
-m=audio 2502 RTP/AVP 97
-c=IN IP4 239.69.1.1/32
-a=rtpmap:97 L24/48000/2
-a=ptime:1100rtpmap24/4804 23
-a=ptime:1
-a=ts-refclk:ptp=IEEE1588-2008:00-1D-C1-FF-FE-12-34-56:
-a=p 193.0.2.50
-s=Pair
-t=0 0
-a=group:DUP prmary secondary
-m=audio 2502 RTP/AVP 97
-c=IN IP4 239.69.1.1/32
-a=rtpmap:97 L24/48000/2
-a=ptime:1100rtpmap24/4804 23
-a=ptime:1
-a=ts-refclk:ptp=IEEE1588-2008:00-1D-C1-FF-FE-12-34-56:
-a=ptime

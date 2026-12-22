@@ -59,6 +59,31 @@ change.
   Anyway Base. Not yet run on a capture from a real device or one with
   hardware timestamps.
 
+### Changed: `anyway-stream-proto`, `anyway-dns` and `anyway-ptp-servo` are released from Anyway Base
+
+- The three crates that every Anyway product shares moved, with their
+  history, to Anyway Base (https://github.com/Anyway-Audio/anyway-base): one
+  workspace, one version line (from 0.1.0-beta.8) and one release for
+  them, which Anyway Control, Anyway Route and Anyway Clock use too.
+  Their names on crates.io, their APIs and their features are unchanged;
+  only their `repository` link is new. `crates/anyway-dns`,
+  `crates/anyway-stream-proto` and `crates/anyway-ptp-servo` are gone
+  from this repository, and so are the fuzz targets of their parsers
+  (`rtp`, `sdp`, `sap`, `ptp`, `rtsp`, `pcm_decode`, `dns_wire`,
+  `dns_message`) and their corpora, which went with them.
+- `anyway-stream` and `anyway-cli` require them as `0.1.0-beta.8` (that
+  version or any later `0.1`), no longer with `=`: Anyway Base promises
+  that its frozen crates' APIs only grow within `0.1`, and checks it in
+  CI. A program built on `anyway-stream` and on Anyway Control therefore
+  resolves whichever release of `anyway-dns` each was made against (the
+  reason Anyway Control 0.1.0-beta.6 had to be released), and a new
+  version of a shared crate needs no release here. Nothing changes in
+  behaviour or in `anyway-stream`'s API (`anyway_stream::proto` and the
+  re-exported `ServoKind` are the same items).
+- CI here no longer builds, lints, tests or fuzzes those three crates
+  (Anyway Base's does, with the same gates), and the semver job blocks for
+  no crate until the release candidates.
+
 ### Added: `anyway ptp sys`, the system clock on a PTP leader's time (ptp4l's role)
 
 `anyway-stream` and the `anyway` command. Linux only.
