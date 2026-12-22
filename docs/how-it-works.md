@@ -327,16 +327,23 @@ they are not used yet.
 `PtpService::departure_stamps` counts each kind and gives
 `uncertainty_ns`, half the longest send call among the last 64 departures
 taken the third way. `anyway ptp` says when that happens, and
-`--measure` prints `tx_card`, `tx_kernel`, `tx_middle` and
-`tx_uncertainty_ns`. The offsetScaledLogVariance this clock measures while
+`--measure` prints `tx_card`, `tx_kernel`, `tx_middle`,
+`tx_dropped` and `tx_uncertainty_ns`. The offsetScaledLogVariance this clock measures while
 it follows, and announces when it serves, has the send calls' error in it
 where the third way is used; a serving clock that loses the kernel's
 stamps states it again, wider, after 256 sends without one.
 clockAccuracy is announced as unknown unless the host states one; a host
 that does must allow for `uncertainty_ns` itself.
 
-After eight kernel stamps in a row have not come, they are asked for but
-not waited for, and waited for again every 30 s.
+Where a driver stamps and one stamp does not come within 20 ms, a Sync or
+a Pdelay_Resp goes on the middle of its call; a Delay_Req's or a
+Pdelay_Req's measurement is dropped (`dropped`, `tx_dropped`), as the next
+one comes soon. After eight in a row have not come, stamps are asked for
+but not waited for, the middle is used for all, and they are waited for
+again every 30 s. A driver that has never given one is waited for 1 ms.
+
+`scripts/ptp-tx-stamps-check.sh` checks all this on a machine with a card
+that stamps.
 
 ## PTP: where the defaults depart from AES67 and IEEE 1588
 

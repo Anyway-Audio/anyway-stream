@@ -31,6 +31,9 @@ under them and stay as written.
   hidden: `PeerDelayStatus::last_link_delay_ns` gives it as measured (it
   gave 0) and `negative_link_delays` counts them; for Delay_Reqs,
   `Status::last_path_delay_ns` and `negative_path_delays`.
+- Where a driver stamps and one stamp does not come, that Delay_Req's or
+  Pdelay_Req's measurement is dropped and counted (`dropped`), as it was
+  for a card's.
 - `ClockStatus::late_sync_stamps` counts only Syncs that nothing better
   than the send call timed.
 

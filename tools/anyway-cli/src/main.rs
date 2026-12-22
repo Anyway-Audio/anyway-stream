@@ -2327,10 +2327,11 @@ fn measure_line(service: &PtpService, status: &ClockStatus) -> String {
     ));
     let left = service.departure_stamps();
     line.push_str(&format!(
-        " tx_card={} tx_kernel={} tx_middle={} tx_uncertainty_ns={}",
+        " tx_card={} tx_kernel={} tx_middle={} tx_dropped={} tx_uncertainty_ns={}",
         left.card,
         left.kernel,
         left.middle,
+        left.dropped,
         some(left.uncertainty_ns),
     ));
     if status.peer_delay.mechanism == DelayMechanism::P2P {

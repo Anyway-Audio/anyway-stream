@@ -24,7 +24,7 @@ pub(crate) const TX_STAMP_TIMEOUT: std::time::Duration = std::time::Duration::fr
 /// 1 ms. It is taken as the driver is handed the packet, most often within
 /// the send call.
 #[cfg(target_os = "linux")]
-const KERNEL_STAMP_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1);
+pub(crate) const KERNEL_STAMP_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1);
 
 /// The card's time is given as the media clock only while it agrees with
 /// the time followed within this: 10 µs (it is steered to that time; more
@@ -1061,7 +1061,11 @@ pub(crate) mod tests {
         (hardware, state)
     }
 
-    fn card(offset_ns: f64, rate: f64, steer: bool) -> (Hardware, Arc<Mutex<FakeState>>) {
+    pub(crate) fn card(
+        offset_ns: f64,
+        rate: f64,
+        steer: bool,
+    ) -> (Hardware, Arc<Mutex<FakeState>>) {
         with(
             offset_ns,
             rate,
