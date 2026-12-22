@@ -341,9 +341,13 @@ pub struct LinkStatus {
     pub far_dropouts: u64,
     /// The delay it plays at, in milliseconds.
     pub far_delay_ms: u16,
-    /// Datagrams from addresses not allowed: none answered. On Linux they
-    /// are counted by the system, together with any it had no room for.
+    /// Datagrams from addresses not allowed: none answered. On Linux the
+    /// system drops and counts them.
     pub strangers: u64,
+    /// Datagrams the system dropped, as far as it says, while more came than
+    /// this end reads (see `crowded`): from an allowed address, or one that
+    /// is forged. The link's own packets may be among them.
+    pub unread: u64,
     /// More comes to this end's port than it reads: a flood that seems to
     /// come from an allowed address, or, on other systems than Linux, from
     /// anywhere.
@@ -560,6 +564,9 @@ impl LinkSession {
             raises: 0,
             far_paused: false,
             dropped: 0,
+            dropped_by_system: 0,
+            filtered: 0,
+            unread: 0,
             next_report_ns: 0,
             next_status_ns: 0,
             reported: (0, 0),
@@ -709,6 +716,11 @@ struct Engine {
     /// The far end is paused for want of bandwidth, as last told.
     far_paused: bool,
     dropped: u64,
+    /// The system's count of drops as last read, and how they are shared out:
+    /// see [`LinkStatus::strangers`] and [`LinkStatus::unread`].
+    dropped_by_system: u32,
+    filtered: u64,
+    unread: u64,
     next_report_ns: i64,
     next_status_ns: i64,
     /// Lost and arrived at the last RTCP report.
@@ -1052,7 +1064,17 @@ impl Engine {
         status.situation = Some(situation);
         status.path = self.link.path();
         status.round_trip_ns = self.link.round_trip_ns().map(|(trip, _)| trip);
-        status.strangers = self.link.strangers() + u64::from(dropped_by_system);
+        // The system gives one count for what its filter dropped and what it
+        // had no room for. Room runs out when more comes than is read.
+        let new = u64::from(dropped_by_system.wrapping_sub(self.dropped_by_system));
+        self.dropped_by_system = dropped_by_system;
+        if self.reads.crowded(now_ns) {
+            self.unread += new;
+        } else {
+            self.filtered += new;
+        }
+        status.strangers = self.link.strangers() + self.filtered;
+        status.unread = self.unread;
         status.crowded = self.reads.crowded(now_ns);
         status.dropped = self.dropped;
         status.raises = self.raises;

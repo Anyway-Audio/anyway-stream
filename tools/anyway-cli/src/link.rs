@@ -366,8 +366,15 @@ fn status_line(status: &LinkStatus) -> String {
     }
     if status.strangers > 0 {
         parts.push(format!(
-            "{} packets dropped at the port (from addresses not allowed, or no room)",
+            "{} packets from addresses not allowed",
             status.strangers
+        ));
+    }
+    if status.unread > 0 {
+        parts.push(format!(
+            "{} packets dropped unread: more came than the link reads, from an allowed address \
+             or a forged one",
+            status.unread
         ));
     }
     parts.join(" | ")
@@ -553,6 +560,11 @@ mod tests {
             "Studio B | 240 ms | Good | round trip 41 ms | lost 0, repaired 0, dropouts 0 | \
              following the other end, +3.1 ppm"
         );
+        (status.strangers, status.unread) = (5, 0);
+        assert!(status_line(&status).ends_with("| 5 packets from addresses not allowed"));
+        (status.strangers, status.unread) = (0, 9);
+        let line = status_line(&status);
+        assert!(line.contains("| 9 packets dropped unread") && !line.contains("not allowed"));
         status.situation = Some(Situation::Silent { seconds: 4 });
         assert!(status_line(&status).starts_with("Studio B | 240 ms | Nothing heard for 4 s"));
     }

@@ -84,4 +84,11 @@ fn a_flood_does_not_keep_the_link_awake() {
 
     // From an allowed address the link must look at them: some, and no more.
     assert!(share_under_flood("127.0.0.1:0", link.local_addr()) < 0.8);
+    let after = link.status();
+    if after.crowded {
+        // What was not read is not blamed on strangers.
+        assert!(after.unread > 0, "{after:?}");
+        let blamed = after.strangers - status.strangers;
+        assert!(blamed * 20 < after.unread, "{after:?}");
+    }
 }
