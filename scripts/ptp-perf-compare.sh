@@ -59,7 +59,7 @@
 set -eu
 
 usage() {
-  sed -n '5,56p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '5,57p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 anyway="" phc="" configs=l1,k1 rounds=3 seconds=900 utc=37
