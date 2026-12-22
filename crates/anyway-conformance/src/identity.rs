@@ -12,7 +12,7 @@
 //!   Table 2 (M=0, X=1, Y=0, Z=1). 3A-A3-F8 is the default; a setting
 //!   picks another for a network where another protocol already uses it.
 //! * Octets 3-7: 40 bits of SipHash-2-4 over a domain-separation tag, the
-//!   interface's EUI-48, the PTP domain and a salt that starts at 0.
+//!   interface's EUI-48, the PTP domain and a slot that starts at 0.
 //!   Stable across restarts with no stored state; the MAC is not in it.
 //! * With no MAC: 40 random bits ([`from_random`]), stored where the
 //!   platform can store them, otherwise new at each start and declared.
@@ -31,9 +31,9 @@
 //! unique on a network: it repeats at about n²/2^25, some 3% for 1,000
 //! clocks. Nothing here uses it alone.
 //!
-//! **The duplicate rule.** A salt computed from the card cannot part two
+//! **The duplicate rule.** A slot computed from the card cannot part two
 //! clocks on one card or a cloned machine: they share the card and the
-//! domain, so every salt gives both the same identity. So when a product
+//! domain, so every slot gives both the same identity. So when a product
 //! sees another clock using its identity it stops serving until that
 //! clock falls silent (as Stream does), and if the other is still there
 //! once [`DuplicateBackoff::may_change`] allows, it takes
@@ -44,12 +44,12 @@
 //! and none an attacker can predict. The new identity is not stored:
 //! after a restart the first is tried again.
 //!
-//! The salt ([`LocalIdentity::with_salt`]) is for a product's own use,
+//! The slot ([`LocalIdentity::with_slot`]) is for a product's own use,
 //! such as programs on one machine taking slots in turn.
 //!
 //! **What the hash hides, and what it does not.**
 //! * With the built-in key, which is public, anyone who knows a card's
-//!   MAC computes its identity in every domain and at every salt: a
+//!   MAC computes its identity in every domain and at every slot: a
 //!   presence test for a known card. An unknown MAC can be searched for:
 //!   every assigned OUI with every device part is about 2^39 SipHash
 //!   calls, and the 40-bit output leaves about one false match (hours
@@ -138,19 +138,19 @@ pub struct LocalIdentity {
     cid: AdministratorCid,
     interface: [u8; 6],
     domain: u8,
-    salt: u32,
+    slot: u32,
     key: [u8; 16],
 }
 
 impl LocalIdentity {
     /// For the interface with this EUI-48 and this PTP domain: the
-    /// default CID (3A-A3-F8), salt 0, the built-in key.
+    /// default CID (3A-A3-F8), slot 0, the built-in key.
     pub const fn new(interface: [u8; 6], domain: u8) -> LocalIdentity {
         LocalIdentity {
             cid: AdministratorCid::Cid3aa3f8,
             interface,
             domain,
-            salt: 0,
+            slot: 0,
             key: BUILTIN_KEY,
         }
     }
@@ -161,9 +161,10 @@ impl LocalIdentity {
         self
     }
 
-    /// With a salt: a product's own use, such as slots on one machine.
-    pub const fn with_salt(mut self, salt: u32) -> LocalIdentity {
-        self.salt = salt;
+    /// In a slot: a product's own use, such as several programs on one
+    /// machine, each in a slot of its own.
+    pub const fn with_slot(mut self, slot: u32) -> LocalIdentity {
+        self.slot = slot;
         self
     }
 
@@ -174,9 +175,9 @@ impl LocalIdentity {
         self
     }
 
-    /// The salt in use.
-    pub const fn salt(&self) -> u32 {
-        self.salt
+    /// The slot in use.
+    pub const fn slot(&self) -> u32 {
+        self.slot
     }
 
     /// The identity.
@@ -186,7 +187,7 @@ impl LocalIdentity {
         tag.copy_from_slice(TAG);
         rest[..6].copy_from_slice(&self.interface);
         rest[6] = self.domain;
-        rest[7..].copy_from_slice(&self.salt.to_be_bytes());
+        rest[7..].copy_from_slice(&self.slot.to_be_bytes());
         let h = siphash24(&self.key, &msg).to_be_bytes();
         let c = self.cid.octets();
         ClockIdentity([c[0], c[1], c[2], h[0], h[1], h[2], h[3], h[4]])

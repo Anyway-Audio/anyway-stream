@@ -329,7 +329,7 @@ older-edition rows and 11 shortfalls. Once 2.3 ships, `ptp.clock-identity` retir
 - Octets 0-2: an Administrator CID. The default is 3A-A3-F8. A setting picks one of the other
   three, for a network where another protocol already uses that one.
 - Octets 3-7: 40 bits from a keyed hash. The hash runs over a domain-separation tag, the
-  interface's EUI-48, the PTP instance (domain), and a salt that starts at 0. The hash itself is
+  interface's EUI-48, the PTP instance (domain), and a slot that starts at 0. The hash itself is
   chosen in Phase 1: SipHash-2-4 or SHA-256, both of which fit `no_std`.
   - The identity is stable across restarts and needs no stored state. This suits constrained
     devices.
@@ -347,9 +347,9 @@ older-edition rows and 11 shortfalls. Once 2.3 ships, `ptp.clock-identity` retir
   part alone (the NUI-48 of 7.5.2.2.2.2: the CID and 24 hashed bits) is not unique on a
   network: it repeats at about n²/2^25, some 3% for 1,000 clocks. Nothing uses it alone.
 - **Self-healing** (revised after the #157 review). Stream already detects "another clock uses
-  this one's identity" and stops serving until the other falls silent; that stays. A salt step
+  this one's identity" and stops serving until the other falls silent; that stays. A slot step
   cannot part twins (two programs on one card, a cloned VM): they share card and domain, so
-  every salt gives both the same identity, and a predictable sequence lets a forged Announce
+  every slot gives both the same identity, and a predictable sequence lets a forged Announce
   drive it. So the new identity takes 40 random bits from the platform
   (`LocalIdentity::after_duplicate`), at most once a back-off of 1 min doubling to 1 h
   (`DuplicateBackoff`). 1588-2019 7.5.2.2.1 Note 2 describes re-initialising on a new
@@ -480,7 +480,7 @@ The phone never runs PTP. It plays packet-timed (owner rule, 12-17).
 |---|---|
 | `ptp.follow-then-take-over`, `ptp.serve-hold`, `ptp.two-worse-announces` | A standard BMCA path in Stream (`ordinary_clock.rs`, `follower.rs`): the state decision applies at once; no `ServeGuard` (`follower.rs:1272`), so serving starts when the receipt timeout expires; takeover at the first better Announce. Chosen by the resolution, with today's path kept for `anyway` |
 | `aes67.master-ranges` | Widen `PortIntervals::refusal` (`follower.rs:384`) to the AES67 profiles, with the A.2.2 ranges |
-| `ptp.clock-identity` | The identity module in `anyway-conformance` (2.3). `ClockIdentity` in `anyway-stream-proto/src/ptp.rs` takes it in place of the MAC form (`ptp.rs:109`). Conflict re-salting in the duplicate path (`main.rs:1585`). Clock renders `clockIdentity` into the ptp4l config |
+| `ptp.clock-identity` | The identity module in `anyway-conformance` (2.3). `ClockIdentity` in `anyway-stream-proto/src/ptp.rs` takes it in place of the MAC form (`ptp.rs:109`). Conflict re-slotting in the duplicate path (`main.rs:1585`). Clock renders `clockIdentity` into the ptp4l config |
 | `aes67.domain-mismatch` | Under strict, the receive session refuses a stream whose domain differs, and says why |
 | `aes67.sync-fallback` | Under strict, the default `--sync-failure` becomes `report` (`main.rs:1622`) |
 | `st2110-10.tsmode` | Under strict, TSMODE and TSDELAY are written by default (`main.rs:646`). `--card` refuses them today, so that needs fixing too |
@@ -663,10 +663,10 @@ Decided in building `anyway-conformance`:
   refused until they have a strict mode. Their E rows are never active or residual.
 - **A choice (S row) cannot be switched**: `aes70.authority=on` is a parse error.
 - **The hash** is SipHash-2-4 (64 bits, of which 40 are used), over the tag
-  `anyway-conformance clockIdentity v1`, the EUI-48, the domain and a 32-bit salt. Its true
+  `anyway-conformance clockIdentity v1`, the EUI-48, the domain and a 32-bit slot. Its true
   limits (revised after the #157 review):
   - With the built-in key, which is public, anyone who knows a MAC computes its identity in
-    every domain and at every salt. An unknown MAC can be searched for over every assigned OUI:
+    every domain and at every slot. An unknown MAC can be searched for over every assigned OUI:
     about 2^39 SipHash calls, with about one false match (hours on one core, by arithmetic; not
     measured).
   - The identity is a stable tracker across networks by nature: the same card and domain give
@@ -709,7 +709,7 @@ Wrong or unconfirmed in the design above:
 ### 9.1 After the #157 review (2026-12-22)
 
 Changed in the crate:
-- **Duplicates:** a salt step cannot part twins on one card or a cloned machine, and a
+- **Duplicates:** a slot step cannot part twins on one card or a cloned machine, and a
   predictable sequence lets a forged Announce drive it. A product keeps stopping serving until
   the other clock is silent; a new identity takes the platform's random bits
   (`after_duplicate`), at most once a back-off of 1 min doubling to 1 h (`DuplicateBackoff`).

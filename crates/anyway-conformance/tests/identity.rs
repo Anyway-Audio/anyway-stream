@@ -60,43 +60,43 @@ fn it_is_stable_and_needs_no_state() {
 }
 
 #[test]
-fn it_differs_by_interface_domain_salt_and_key() {
+fn it_differs_by_interface_domain_slot_and_key() {
     let base = LocalIdentity::new(NIC_A, 0);
     let id = base.identity();
     assert_ne!(id, LocalIdentity::new(NIC_B, 0).identity());
     assert_ne!(id, LocalIdentity::new(NIC_A, 1).identity());
-    assert_ne!(id, base.with_salt(1).identity());
+    assert_ne!(id, base.with_slot(1).identity());
     assert_ne!(id, base.with_key([7; 16]).identity());
 }
 
 /// Review finding 2, the true limit: with the built-in key, anyone who
 /// knows a card's MAC computes its identity in every domain and at every
-/// salt (and could search all assigned OUIs for an unknown one). This
+/// slot (and could search all assigned OUIs for an unknown one). This
 /// pins that limit so the documentation cannot drift from it.
 #[test]
 fn with_the_public_key_the_identity_follows_from_the_mac() {
     let nic = [0x02, 0x00, 0x00, 0xa7, 0x5c, 0x91];
-    let seen = LocalIdentity::new(nic, 5).with_salt(2).identity();
+    let seen = LocalIdentity::new(nic, 5).with_slot(2).identity();
     let guessed = (0..=127u8)
-        .flat_map(|d| (0..4u32).map(move |s| LocalIdentity::new(nic, d).with_salt(s)))
+        .flat_map(|d| (0..4u32).map(move |s| LocalIdentity::new(nic, d).with_slot(s)))
         .find(|li| li.identity() == seen);
-    assert_eq!(guessed, Some(LocalIdentity::new(nic, 5).with_salt(2)));
+    assert_eq!(guessed, Some(LocalIdentity::new(nic, 5).with_slot(2)));
 }
 
 /// With a per-install secret no identity of the card matches one the
-/// public key gives, in any domain or at any salt: a guess of the MAC
+/// public key gives, in any domain or at any slot: a guess of the MAC
 /// checks nothing without the secret.
 #[test]
 fn an_install_secret_breaks_the_guess() {
     let nic = [0x02, 0x00, 0x00, 0xa7, 0x5c, 0x91];
     let secret = [0x5a; 16];
     let public: Vec<ClockIdentity> = (0..=127u8)
-        .flat_map(|d| (0..4u32).map(move |s| LocalIdentity::new(nic, d).with_salt(s).identity()))
+        .flat_map(|d| (0..4u32).map(move |s| LocalIdentity::new(nic, d).with_slot(s).identity()))
         .collect();
     for d in 0..=127u8 {
-        for salt in 0..4u32 {
+        for slot in 0..4u32 {
             let id = LocalIdentity::new(nic, d)
-                .with_salt(salt)
+                .with_slot(slot)
                 .with_key(secret)
                 .identity();
             assert!(!public.contains(&id), "{id}");
