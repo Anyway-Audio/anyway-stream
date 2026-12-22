@@ -45,6 +45,9 @@ const FRAMES: i64 = FRAMES_PER_PACKET as i64;
 const SAP_INTERVAL_NS: i64 = 30_000_000_000;
 /// Announce often at first so a listener finds the stream quickly.
 const SAP_BURST_S: [i64; 5] = [1, 2, 4, 8, 16];
+/// The time to live of a stream sent to a multicast group, unless
+/// [`SendConfig::ttl`] says otherwise.
+const MULTICAST_TTL: u8 = 32;
 const RESYNC_NS: i64 = 100_000_000;
 /// The most legs a stream is sent on: one, or two for SMPTE ST 2022-7.
 const MAX_LEGS: usize = 2;
@@ -412,6 +415,12 @@ pub struct SendConfig {
     /// and domain only. `true` leaves out the traceable line whatever the
     /// grandmaster says, for receivers that take only one `ts-refclk`.
     pub name_grandmaster: bool,
+    /// The time to live of the stream's packets, 1 to 255: how many routers
+    /// they may pass (1: none; 0 is taken as 1). `None` unless changed: 32 for a multicast
+    /// group, and the system's own for a unicast address. A multicast
+    /// stream's is stated in its description (the `c=` line), and its
+    /// announcements have the same.
+    pub ttl: Option<u8>,
 }
 
 /// The second leg of a stream sent twice, as SMPTE ST 2022-7 (clause 6)
@@ -477,6 +486,7 @@ impl SendConfig {
             payload_type: None,
             format_parameters: FormatParameters::default(),
             name_grandmaster: false,
+            ttl: None,
         }
     }
 }
@@ -1168,6 +1178,14 @@ impl Announcement {
 /// its announcements again.
 const GONE_SENDS_FOR_AWAY: u32 = 2;
 
+/// The time to live of a session's packets.
+#[derive(Clone, Copy)]
+struct Ttl {
+    multicast: u32,
+    /// `None` for the system's own.
+    unicast: Option<u32>,
+}
+
 /// Opens a session's two sockets on `interface`: the announcements' and
 /// the stream's, each bound to the address, sending multicast out of it
 /// ([`net::open_sender`]: the interface, the time to live `ttl`, looped
@@ -1178,7 +1196,7 @@ const GONE_SENDS_FOR_AWAY: u32 = 2;
 /// differ.
 fn open_sockets(
     interface: Ipv4Addr,
-    ttl: u32,
+    ttl: Ttl,
     nonblocking: bool,
 ) -> io::Result<(UdpSocket, UdpSocket, Option<String>)> {
     if crate::link::away_for_test(interface) {
@@ -1186,8 +1204,11 @@ fn open_sockets(
             crate::link::ADDRESS_NOT_AVAILABLE,
         ));
     }
-    let (sap_socket, _) = net::open_sender_reporting(interface, ttl, 0)?;
-    let (socket, warning) = net::open_sender_reporting(interface, ttl, net::DSCP_MEDIA)?;
+    let (sap_socket, _) = net::open_sender_reporting(interface, ttl.multicast, 0)?;
+    let (socket, warning) = net::open_sender_reporting(interface, ttl.multicast, net::DSCP_MEDIA)?;
+    if let Some(ttl) = ttl.unicast {
+        socket.set_ttl(ttl)?;
+    }
     if nonblocking {
         sap_socket.set_nonblocking(true)?;
         socket.set_nonblocking(true)?;
@@ -1233,6 +1254,20 @@ fn same_route_warning(first: Ipv4Addr, second: Ipv4Addr) -> Option<String> {
     })
 }
 
+/// A warning when a stream's destination is a public address: it is then
+/// neither encrypted nor repaired on the way.
+fn public_warning(to: Ipv4Addr) -> Option<String> {
+    let public = !to.is_multicast() && anyway_link_core::address::check(to.into()).is_err();
+    public.then(|| {
+        format!(
+            "{to} is a public address: the stream goes there unencrypted, and what the way \
+             loses is not repaired. Anyone on the way can listen in. Use a VPN (Tailscale, \
+             WireGuard) and `anyway link`, or an SRT or RIST gateway with encryption: see \
+             docs/linking-sites.md"
+        )
+    })
+}
+
 /// The error a send from an interface that is gone gives, for a test.
 #[cfg(unix)]
 const NETWORK_DOWN: i32 = libc::ENETDOWN;
@@ -1241,7 +1276,7 @@ const NETWORK_DOWN: i32 = 10050; // WSAENETDOWN
 
 /// What a session shares with its legs when one opens its sockets again.
 struct Reopening<'a> {
-    ttl: u32,
+    ttl: Ttl,
     /// Tries at opening again still to fail, for a test.
     fail_for_test: &'a mut u32,
     /// The session's DSCP warning, if any yet.
@@ -1311,7 +1346,7 @@ impl LegOut {
     fn open(
         interface: Ipv4Addr,
         to: SocketAddrV4,
-        ttl: u32,
+        ttl: Ttl,
         nonblocking: bool,
     ) -> io::Result<(LegOut, Option<String>, Option<String>)> {
         let (sap_socket, socket, warning) = open_sockets(interface, ttl, nonblocking)?;
@@ -1495,6 +1530,8 @@ pub struct SendSession {
     /// The legs it is sent on: one, or two (SMPTE ST 2022-7), the first
     /// the primary.
     legs: Vec<LegOut>,
+    /// The time to live its sockets are opened with, again too.
+    ttl: Ttl,
     packetizer: Packetizer,
     media: MediaClock,
     ptp: Option<Arc<PtpService>>,
@@ -1742,7 +1779,7 @@ impl SendSession {
             session_version,
             destination,
             port: config.port,
-            ttl: 32,
+            ttl: config.ttl.map_or(MULTICAST_TTL, |ttl| ttl.max(1)),
             payload_type,
             encoding: config.encoding,
             sample_rate: config.sample_rate,
@@ -1766,12 +1803,22 @@ impl SendSession {
             }
             None => None,
         };
-        let ttl = stream.ttl as u32;
+        let ttl = Ttl {
+            multicast: stream.ttl as u32,
+            unicast: config.ttl.map(|ttl| u32::from(ttl.max(1))),
+        };
         let two = secondary.is_some();
         // Both legs are multicast or both unicast (refused otherwise,
         // above), so this is the first leg's.
         let announce = destination.is_multicast();
         let mut warnings = Vec::new();
+        let second = secondary.map(|(_, to, _)| to);
+        warnings.extend(
+            [Some(destination), second]
+                .into_iter()
+                .flatten()
+                .filter_map(public_warning),
+        );
         let (first, dscp_warning, held) = LegOut::open(
             interface,
             SocketAddrV4::new(destination, config.port),
@@ -1826,6 +1873,7 @@ impl SendSession {
             sap_to: SocketAddrV4::new(sap::MULTICAST, sap::PORT),
             announce,
             legs: legs_out,
+            ttl,
             packetizer,
             media: MediaClock {
                 sample_rate: config.sample_rate,
@@ -2557,7 +2605,7 @@ impl SendSession {
         }
         let now = local_now_ns();
         let mut reopening = Reopening {
-            ttl: self.announcement.stream.ttl as u32,
+            ttl: self.ttl,
             fail_for_test: &mut self.fail_reopens_for_test,
             dscp_warning: &mut self.dscp_warning,
         };
@@ -2587,7 +2635,7 @@ impl SendSession {
     #[cfg(test)]
     fn recover(&mut self, now: i64) {
         let mut reopening = Reopening {
-            ttl: self.announcement.stream.ttl as u32,
+            ttl: self.ttl,
             fail_for_test: &mut self.fail_reopens_for_test,
             dscp_warning: &mut self.dscp_warning,
         };
@@ -2634,6 +2682,45 @@ pub(crate) mod tests {
     }
 
     const MS: i64 = 1_000_000;
+
+    #[test]
+    fn the_ttl_asked_for_is_the_sockets_and_the_descriptions() {
+        let open = |to: [u8; 4], ttl| {
+            let mut config = SendConfig::new("ttl", 2);
+            config.destination = Some(to.into());
+            config.ttl = ttl;
+            let model = ClockModel::fixed(local_now_ns(), net::system_tai_ns());
+            SendSession::open(Ipv4Addr::LOCALHOST, config, None, model).unwrap()
+        };
+        let group = [239, 69, 200, 1];
+        for (ttl, expected) in [(None, 32), (Some(1), 1), (Some(64), 64), (Some(0), 1)] {
+            let session = open(group, ttl);
+            assert_eq!(session.legs[0].socket.multicast_ttl_v4().unwrap(), expected);
+            let line = format!("c=IN IP4 239.69.200.1/{expected}\r\n");
+            assert!(session.description().contains(&line));
+        }
+        let system = open([127, 0, 0, 1], None).legs[0].socket.ttl().unwrap();
+        assert!(system > 32, "the system's own, not multicast's: {system}");
+        assert_eq!(
+            open([127, 0, 0, 1], Some(5)).legs[0].socket.ttl().unwrap(),
+            5
+        );
+    }
+
+    #[test]
+    fn a_plain_stream_to_a_public_address_is_warned_about() {
+        for quiet in [
+            [10, 0, 0, 1],
+            [100, 64, 0, 1],
+            [239, 69, 0, 1],
+            [127, 0, 0, 1],
+        ] {
+            assert_eq!(public_warning(quiet.into()), None);
+        }
+        let warning = public_warning([8, 8, 8, 8].into()).unwrap();
+        assert!(warning.starts_with("8.8.8.8 is a public address"));
+        assert!(warning.contains("unencrypted"));
+    }
 
     #[test]
     fn a_sleep_holds_through_the_stale_window_until_the_service_acted_and_relocked() {

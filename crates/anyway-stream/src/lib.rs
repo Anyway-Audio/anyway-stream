@@ -35,6 +35,8 @@
 //!   timestamps stop agreeing with it (a sender restarted on a new one)
 //! * [`media_clock`]: what a description says a stream's media clock is
 //!   (`mediaclk:direct=` or `mediaclk:sender`)
+//! * [`link_session`]: an audio link between two sites over a private network or
+//!   a VPN, with lost packets asked for again
 //!
 //! [`net`] and [`ptp_service`] connect those to real sockets and threads, and
 //! [`receive_session`] and [`send_session`] run a whole stream on them,
@@ -56,6 +58,7 @@ pub mod follower;
 mod identity_claim;
 mod leg_watch;
 pub mod link;
+pub mod link_session;
 pub mod media_clock;
 mod merge;
 pub mod net;
@@ -86,6 +89,9 @@ pub mod timestamping;
 #[cfg(windows)]
 mod windows;
 
+/// The compliance switch (`--conformance`): its registry, setting and
+/// resolver, and the clockIdentity plan.
+pub use anyway_conformance as conformance;
 pub use anyway_stream_proto as proto;
 
 // Test settings read under their new and old names (shared with other crates).

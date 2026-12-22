@@ -138,6 +138,11 @@ that clock is never a leader here, and a note names it (once, and again
 no sooner than a minute later). With every listed grandmaster gone the
 clock holds over; it does not fall back to an unlisted one.
 
+A list with an identity in the old form (`FF-FE` in the middle) is said
+in a note at the start: Anyway clocks up to 0.1.0-beta.7 had such
+identities and have new ones since, so read an Anyway clock's identity
+again after upgrading it. Another maker's clock keeps its own.
+
 What the list does not do: PTP is not authenticated, so a clock that
 copies a listed identity is taken for it. The list stops a
 misconfigured or unknowing clock, and one that does not know which

@@ -46,6 +46,195 @@ moves the time every follower gives, so also the media clock.
   full, as before; on the way the error may be larger than it was (80 µs
   left of 300 after 4 s in one simulated case, where it was under 50).
 
+## Anyway Stream 0.1.0-beta.8 (2026-12-22)
+
+`anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge` and
+`anyway-cli` 0.1.0-beta.8. The Mac card crates stay as they are
+(`anyway-card-layout` 0.1.0-alpha.5, `anyway-card` 0.1.0-alpha.6).
+`anyway-stream-proto`, `anyway-dns` and `anyway-ptp-servo` are not
+released from here any more: this release requires Anyway Base's
+0.1.0-beta.9 of them, of `anyway-conformance` and of
+`anyway-link-core`, or any later 0.1.
+
+Moving from 0.1.0-beta.7:
+
+- **Before you upgrade, if you use a grandmaster allow-list: the PTP
+  clockIdentity of every Anyway clock is new.** A list made with
+  0.1.0-beta.7 or older names the old identities and refuses the leader
+  it was made to allow. Turn the lists off, upgrade the clocks, read
+  each new identity, make the lists again. The same goes for an identity
+  kept in a monitoring tool or a stream description. The first entry of
+  "`--conformance` in Anyway Stream" below has the steps.
+- These change in every mode, with or without `--conformance`: the
+  clock identity (above), the election's comparison of this clock with
+  an Announce, currentUtcOffset (no longer always 37 and valid), what a
+  clock does about a twin, and CLOCK_DESCRIPTION's profile identifiers.
+  What `strict` does needs `--conformance`.
+- If you receive without PTP (`receive --stream-clock`): the recovered
+  clock keeps its place when the network's path changes, where it
+  started over. After a path that became shorter the delay stays as it
+  was until the receiver is restarted.
+- In `anyway-stream`'s API (not frozen; each is marked **Breaking**
+  below): a `match` on `phc_tools::ServoKind` needs a `_` arm;
+  `phc_tools::make_servo` takes an oscillator; and
+  `phc_tools::sys::Method` has the variant `Follower`.
+- A manifest that pins `anyway-stream-proto`, `anyway-dns` or
+  `anyway-ptp-servo` with `=` beside `anyway-stream` should require them
+  by range, as this crate does.
+
+What this release does not say: that Anyway Stream conforms to AES67.
+The statement it adds (docs/conformance/aes67.md) is our own
+assessment, tested by no outside body; it lists what departs and what
+is open, and it does not claim the media profile of Annex A.
+
+### Changed: `--conformance` in Anyway Stream (phase 2)
+
+- **Breaking, and to do before you upgrade: read your grandmaster
+  allow-lists again.** The PTP clockIdentity of every Anyway clock is new,
+  in every mode. A list made with 0.1.0-beta.7 or older
+  (`PtpConfig::allowed_grandmasters`, and any identity given to
+  `anyway ptp sys --ptp-allowed-grandmaster`) names the old ones, so it
+  refuses the leader it was made to allow: a clock that may serve then
+  serves by itself, and `anyway ptp sys` holds over with no leader. Turn
+  the lists off, upgrade the clocks, read each new identity, then make the
+  lists again. To read it: `anyway ptp` on the clock's own machine prints
+  it at the start, and `anyway ptp sys --observe` with no list prints the
+  leader's as `leader=`. A list that holds an identity in the old form
+  (FF-FE in the middle) is said by `PtpService::allow_list_warning`, which
+  a host should show, and in a note of `anyway ptp sys`. The same goes for
+  an identity kept in a stream description or a monitoring tool. Other
+  makers' clocks keep theirs.
+- The new identity is an ELI-48 on the Administrator CID 3A-A3-F8
+  (`anyway-conformance`'s `identity`), no longer the card's MAC with
+  FF-FE. It is hashed from the card's address with the machine's own ID
+  as the key (`/etc/machine-id`, the Mac's hardware UUID, Windows'
+  `MachineGuid`; read, never sent), so it is the same for every account
+  and service on the machine, and the address cannot be checked against
+  it. Where the system has no such ID the key is a secret kept for the
+  account (`clock-identity.key`), else a built-in one: `anyway ptp` says
+  which, and `PtpService::identity_key` gives it. In a container, see
+  `--clock-id` in docs/COMMAND.md. An identity made up for the run is
+  random on the same CID.
+- `--conformance <SPEC>` for every command. Under `strict`: IEEE 1588's
+  election (no follow-first, no serve hold, no wait for a second worse
+  Announce; each is a row of its own, and `Election` in `PtpConfig`), the
+  default values of AES67 Annex A for PTP (the media profile itself is not
+  claimed), `send` with TSMODE and
+  TSDELAY, `receive --sync-failure report` by default and no fall-back to
+  the stream's own timing when there is no PTP lock, and every flag
+  that departs refused (exit status 2) with the override that allows it.
+  When given, a status line names the setting, the departures in force
+  and the residual ones strict cannot turn off yet.
+  A departure of a newer `anyway-conformance` that this version does not
+  know how to turn off is among the residual ones.
+- `--aes67-defaults` is deprecated: it warns and is the same as
+  `--conformance anyway,aes67.priority1=off,aes67.announce-interval=off,aes67.announce-timeout=off,ptp.foreign-window-floor=off`.
+- `--ptp-announce-interval`, `--ptp-sync-interval`,
+  `--ptp-delay-req-interval` and `--ptp-announce-timeout` are taken under
+  the AES67 profiles too, within AES67-2018 A.2.2's ranges (the row
+  `aes67.master-ranges` is retired). `PtpProfile::interval_ranges`.
+- The election compares this clock's own data set with an Announce by
+  IEEE 1588-2019 9.3.4 (Figures 34 and 35), in every mode. An Announce
+  from another port naming this clock as grandmaster is never better than
+  it and never followed, whatever it says and whatever the allow-list: a
+  clock cannot be made to follow itself.
+- currentUtcOffset comes from this machine (the kernel's TAI offset on
+  Linux, else a leap-seconds.list not past its expiry) or, when
+  following, from the leader (and while its time is carried on after it
+  goes, not on this clock's own time); it is announced valid only when one of
+  them says. It was the constant 37, always valid. `net::tai_offset`.
+- A twin (an Announce under this clock's identity it did not send) now
+  makes a clock whose identity this program made take a new, random one
+  on the same CID (`PtpEvent::IdentityRenewed`), once in a run. No
+  other clock should have that one, so an Announce that carries it is
+  taken as forged: it is dropped and counted (`ClockStatus::forged_announces`), and the clock
+  serves on. A clock with
+  a given `--clock-id`, or with an allow-list, keeps the old rule.
+- CLOCK_DESCRIPTION gives IEEE 1588-2019's identifiers for its default
+  profiles (I.3.1, I.4.1) in PTP 2.1, 2008's in 2.0 (the row
+  `ptp.profile-identifier` is retired).
+- A statement for AES67-2023, in the order of its Annex G:
+  docs/conformance/aes67.md. It is self-assessed (no outside body has
+  tested or certified it) and is not a claim that the product conforms:
+  it gives each requirement's answer with its evidence, 16 departures in
+  force as delivered (8 under `aes67=strict`) and the requirements still
+  open, and it does not claim the media profile of Annex A. One device
+  has been tried against it. It is made from conformance/aes67.toml and
+  the departure registry, and a test fails when it is stale.
+- `anyway-stream` depends on `anyway-conformance` (re-exported as
+  `anyway_stream::conformance`), the conformance switch's shared crate,
+  released from Anyway Base (Anyway-Audio/anyway-base).
+- `anyway ptp sys --ptp-allowed-grandmaster` departs from IEEE 1588-2019
+  9.3 (`ptp.leader-allow-list`), so `strict` refuses it unless that
+  departure is allowed.
+
+### Changed: `receive --stream-clock` keeps its clock when the network's path changes
+
+This affects everyone who receives without PTP: `anyway receive
+--stream-clock`, `ReceiveSession` timed by the stream's packets, and a
+stream retimed after a sync failure.
+
+- **Before**, when all packets began to come more than 20 ms later or
+  earlier (a Wi-Fi roam, a route that changed), or after 2 s without any,
+  the recovered clock started over: about 5 s of settling, a jump in the
+  audio, and the rate learned again.
+- **Now** it keeps its place and its rate while the sender's headers run
+  on. If the delay you play at still covers the later packets, nothing is
+  heard. If it doesn't, the clock moves once, keeping its rate: one gap.
+  It also moves once when the path is more than 200 ms from where it was.
+- **What you may notice**: after a path that became shorter, the delay
+  stays as it was, rather than shrinking after a restart. Restart the
+  receiver to get the shorter one.
+- A sender that restarts, or whose timestamps jump, still starts the clock
+  over, as before.
+- `StreamClock::packet_heard` takes what the receiver knows of each packet;
+  `StreamClock::packet` works as before. Tested on the arrivals of a real
+  stream over Wi-Fi from another computer.
+
+### Added: `anyway link`, audio between two sites over a VPN
+
+**What it is for:** sending audio between two places you have joined with a
+VPN (Tailscale, WireGuard) or a private network: studio to studio, home to
+studio, either way or both. Lost packets are asked for again, and the delay
+is measured once and then held.
+
+**What it is not for, yet:** the open internet. `anyway link` does not
+encrypt the audio itself; only your VPN keeps it private. So it refuses
+every address that isn't private or a VPN's, to call and to be called from.
+A private address alone does not make a path private:
+[docs/linking-sites.md](docs/linking-sites.md) says what to look out for.
+
+`anyway-stream` (`link_session`) and the `anyway` command. The design:
+[docs/design/wan-links.md](docs/design/wan-links.md).
+
+- One end listens on one UDP port, the other calls, and L16 or L24 audio
+  goes either way or both. Lost packets are asked for again. The delay
+  (`short`, `normal`, `safe`, or a number of ms) is chosen from the line,
+  measured for 10 s, and then held; it takes 20 ms to 2 s.
+- The listening end answers only the addresses given with `--from`. What
+  counts as a private or VPN address is a fixed list (100.64.0.0/10 and
+  fd00::/8 included).
+- `anyway link status` says what this user's running links are doing and why
+  one is bad. A link writes that to a file only its user can read; nothing
+  listens for it.
+- Each end follows the other's rate; with `--ptp` and traceable
+  grandmasters at both, audio plays at its timestamp plus a fixed delay.
+- A line that carries too little stops the sender, which says what it needs
+  and tries again by itself.
+- It is not AES67 conformance across the internet, and is not claimed to be.
+- The logic is in `anyway-link-core` (no I/O, no dependencies), a new crate
+  of Anyway Base. `getrandom`, until now only with the feature `srtp`, is a
+  dependency of `anyway-stream`.
+
+### Added: `anyway send --ttl`, and a warning for public addresses
+
+- `--ttl` (`SendConfig::ttl`): how many routers a stream's packets may pass.
+  Without it 32 for multicast and the system's own for unicast, as before.
+- A stream sent to a public unicast address is warned about: it is neither
+  encrypted nor repaired (`SendSession::warnings`).
+- [docs/linking-sites.md](docs/linking-sites.md): linking sites through SRT
+  or RIST gateways, with the commands checked in network namespaces.
+
 ### Added: `anyway ptp sys --ptp-allowed-grandmaster`
 
 `anyway` command (and `phc_tools::run::run_ptp_sys`, which now says a
@@ -73,7 +262,7 @@ refused grandmaster in its notes).
   from this repository, and so are the fuzz targets of their parsers
   (`rtp`, `sdp`, `sap`, `ptp`, `rtsp`, `pcm_decode`, `dns_wire`,
   `dns_message`) and their corpora, which went with them.
-- `anyway-stream` and `anyway-cli` require them as `0.1.0-beta.8` (that
+- `anyway-stream` and `anyway-cli` require them as `0.1.0-beta.9` (that
   version or any later `0.1`), no longer with `=`: Anyway Base promises
   that its frozen crates' APIs only grow within `0.1`, and checks it in
   CI. A program built on `anyway-stream` and on Anyway Control therefore
@@ -82,6 +271,9 @@ refused grandmaster in its notes).
   version of a shared crate needs no release here. Nothing changes in
   behaviour or in `anyway-stream`'s API (`anyway_stream::proto` and the
   re-exported `ServoKind` are the same items).
+- With 0.1.0-beta.9 of them, a description with no `a=ptime` is read as 48
+  frames a packet at 44.1 kHz (AES67-2023 7.2.1; it was 44), and a RAVENNA
+  name with a control character is refused.
 - CI here no longer builds, lints, tests or fuzzes those three crates
   (Anyway Base's does, with the same gates), and the semver job blocks for
   no crate until the release candidates.

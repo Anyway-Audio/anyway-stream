@@ -186,16 +186,22 @@ pub(crate) struct Outcome {
     pub(crate) responders: Vec<Responder>,
 }
 
-/// A port identity made up for this run: a locally administered EUI-48
-/// made into an EUI-64 (IEEE 1588-2019 7.5.2.2), from the time and the
-/// process number, port 1.
+/// A port identity made up for this run: an ELI on the Administrator CID
+/// 3A-A3-F8 (IEEE 1588-2019 7.5.2.2.1, IEEE 802-2024), its 40 bits from
+/// the time and the process number, port 1.
 fn own_identity() -> PortIdentity {
+    use anyway_stream::conformance::identity::{from_random, AdministratorCid};
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.subsec_nanos());
     let mixed = (nanos ^ std::process::id().rotate_left(16)).to_be_bytes();
+    let pid = std::process::id().to_be_bytes();
+    let id = from_random(
+        AdministratorCid::Cid3aa3f8,
+        [pid[3], mixed[0], mixed[1], mixed[2], mixed[3]],
+    );
     PortIdentity {
-        clock: ClockIdentity::from_mac([0x02, 0x00, mixed[0], mixed[1], mixed[2], mixed[3]]),
+        clock: ClockIdentity(id.0),
         port: 1,
     }
 }

@@ -614,8 +614,12 @@ fn only_a_listed_grandmaster_is_followed() {
     assert_eq!(last.sys.state, SysState::Locked, "never locked: {last:?}");
     assert_eq!(last.leader.map(|l| l.grandmaster), Some(leader_id));
     assert!(
-        !notes.iter().any(|n| n.contains("allow-list")),
+        !notes.iter().any(|n| n.contains("is not on the allow-list")),
         "nothing refused: {notes:?}"
     );
+    // The identities listed are in the old form, which a list made before
+    // the identities changed has: said once.
+    let old = notes.iter().filter(|n| n.contains("in the old form"));
+    assert_eq!(old.count(), 1, "{notes:?}");
     drop(leader);
 }

@@ -4,7 +4,7 @@
 //! Sockets and the two system clocks.
 
 use std::io;
-use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
@@ -14,8 +14,128 @@ pub const DSCP_MEDIA: u8 = 34;
 /// DSCP for PTP event packets (EF), as AES67 recommends.
 pub const DSCP_CLOCK: u8 = 46;
 
-/// TAI is ahead of UTC by this many seconds (unchanged since 2017).
+/// TAI is ahead of UTC by this many seconds (unchanged since 2017): the
+/// value used when no source on this machine says ([`tai_offset`]), and
+/// then never announced as valid.
 pub const TAI_OFFSET_S: i64 = 37;
+
+/// TAI − UTC as this machine knows it, and whether a source said it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TaiOffset {
+    /// The offset, seconds.
+    pub seconds: i16,
+    /// Whether a source on this machine gave it: the kernel's TAI offset
+    /// (Linux, when a time service has set it), or the leap second list
+    /// (`leap-seconds.list`, while it has not expired). When false the
+    /// offset is [`TAI_OFFSET_S`], and a clock serving does not announce
+    /// it as valid (IEEE 1588-2019 8.2.4.3).
+    pub known: bool,
+}
+
+/// Where the leap second list is looked for.
+const LEAP_SECONDS_LISTS: &[&str] = &[
+    "/usr/share/zoneinfo/leap-seconds.list",
+    "/etc/leap-seconds.list",
+    "/usr/share/zoneinfo/right/leap-seconds.list",
+];
+
+/// TAI − UTC from this machine's sources (see [`TaiOffset`]), read again
+/// at most once a minute.
+pub fn tai_offset() -> TaiOffset {
+    use std::sync::Mutex;
+    static CACHE: Mutex<Option<(i64, TaiOffset)>> = Mutex::new(None);
+    let now = local_now_ns();
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, offset)) = *cache {
+        if now.saturating_sub(at) < 60_000_000_000 {
+            return offset;
+        }
+    }
+    let offset = read_tai_offset();
+    *cache = Some((now, offset));
+    offset
+}
+
+fn read_tai_offset() -> TaiOffset {
+    if let Some(seconds) = kernel_tai_offset() {
+        return TaiOffset {
+            seconds,
+            known: true,
+        };
+    }
+    let utc_s = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    for path in LEAP_SECONDS_LISTS {
+        let found = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|text| leap_seconds_offset(&text, utc_s));
+        if let Some(seconds) = found {
+            return TaiOffset {
+                seconds,
+                known: true,
+            };
+        }
+    }
+    TaiOffset {
+        seconds: TAI_OFFSET_S as i16,
+        known: false,
+    }
+}
+
+/// The kernel's TAI offset, when a time service has set it (Linux: the
+/// `tai` field of `ntp_adjtime`, 0 when unset). Read-only.
+fn kernel_tai_offset() -> Option<i16> {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        // SAFETY: an all-zero timex asks for no change (modes 0); the
+        // call only fills it in.
+        let mut timex: libc::timex = unsafe { std::mem::zeroed() };
+        let state = unsafe { libc::ntp_adjtime(&mut timex) };
+        (state >= 0 && (10..=100).contains(&timex.tai)).then_some(timex.tai as i16)
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    {
+        None
+    }
+}
+
+/// Seconds from the NTP epoch (1900) to the Unix one (1970).
+const NTP_TO_UNIX_S: u64 = 2_208_988_800;
+
+/// TAI − UTC at Unix time `utc_s` from the text of a `leap-seconds.list`
+/// (IERS and NIST's format: lines of NTP seconds and the offset from
+/// then on, `#` comments, and `#@` with the NTP time the list expires).
+/// `None` when the list has expired or gives no entry at or before then.
+pub(crate) fn leap_seconds_offset(text: &str, utc_s: u64) -> Option<i16> {
+    let now = utc_s.checked_add(NTP_TO_UNIX_S)?;
+    let mut expires = None;
+    let mut offset = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("#@") {
+            expires = rest.trim().parse::<u64>().ok();
+            continue;
+        }
+        if line.starts_with('#') || line.is_empty() {
+            continue;
+        }
+        let mut words = line.split_whitespace();
+        let (Some(at), Some(value)) = (words.next(), words.next()) else {
+            continue;
+        };
+        let (Ok(at), Ok(value)) = (at.parse::<u64>(), value.parse::<i16>()) else {
+            continue;
+        };
+        if at <= now {
+            offset = Some(value);
+        }
+    }
+    if expires? <= now {
+        return None;
+    }
+    offset
+}
 
 /// This machine's monotonic clock, in nanoseconds. Only differences mean
 /// anything. On macOS and iOS it is the uptime clock, the one the kernel stamps
@@ -184,7 +304,7 @@ pub fn system_tai_ns() -> i64 {
     let utc = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
-    utc.as_nanos() as i64 + TAI_OFFSET_S * 1_000_000_000
+    utc.as_nanos() as i64 + i64::from(tai_offset().seconds) * 1_000_000_000
 }
 
 /// A processor sleep state that takes longer than this to leave makes a
@@ -363,7 +483,7 @@ fn address_made_for(machine: &[u8; 16], interface: &str) -> [u8; 6] {
 /// I/O Registry's `IOPlatformExpertDevice`, the Hardware UUID that
 /// System Information shows); `None` if the system does not give it.
 #[cfg(target_os = "macos")]
-fn machine_uuid() -> Option<[u8; 16]> {
+pub(crate) fn machine_uuid() -> Option<[u8; 16]> {
     let mut id = [0u8; 16];
     let wait = libc::timespec {
         tv_sec: 1,
@@ -1658,6 +1778,101 @@ pub(crate) fn ignore_port_unreachable(socket: &Socket) {
     }
 }
 
+/// Has the system drop every datagram to `socket` that is not from one of
+/// `from`, before it takes room in the socket's queue or wakes a reader.
+/// Linux only, with a classic BPF program; elsewhere, or if the system
+/// refuses, this gives false and the reader must look for itself. `from` are
+/// addresses of the socket's own family.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) fn drop_other_sources(socket: &UdpSocket, from: &[std::net::IpAddr]) -> bool {
+    use std::os::fd::AsRawFd;
+    let program = source_filter(from);
+    let filter = libc::sock_fprog {
+        len: program.len() as libc::c_ushort,
+        filter: program.as_ptr() as *mut libc::sock_filter,
+    };
+    // SAFETY: `filter` names `program`, which outlives the call; the system
+    // copies and checks it.
+    let result = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_ATTACH_FILTER,
+            &filter as *const _ as *const libc::c_void,
+            std::mem::size_of_val(&filter) as libc::socklen_t,
+        )
+    };
+    result == 0
+}
+
+/// The program of [`drop_other_sources`]: for each address, compares the
+/// source in the IP header word by word, and keeps the datagram if all are
+/// equal; after the last, drops it.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn source_filter(from: &[std::net::IpAddr]) -> Vec<libc::sock_filter> {
+    /// Offsets from here on count from the IP header (`SKF_NET_OFF`).
+    const IP_HEADER: u32 = -0x10_0000i32 as u32;
+    // Load a 32-bit word; jump if equal; return.
+    const LOAD: u16 = 0x20;
+    const IF_EQUAL: u16 = 0x15;
+    const RETURN: u16 = 0x06;
+    let step = |code, jt, jf, k| libc::sock_filter { code, jt, jf, k };
+    let mut program = Vec::new();
+    for address in from {
+        let (at, bytes) = match address {
+            std::net::IpAddr::V4(v4) => (12, v4.octets().to_vec()),
+            std::net::IpAddr::V6(v6) => (8, v6.octets().to_vec()),
+        };
+        let words = bytes.len() as u32 / 4;
+        for (index, word) in bytes.chunks(4).enumerate() {
+            let index = index as u32;
+            let value = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+            program.push(step(LOAD, 0, 0, IP_HEADER + at + 4 * index));
+            // Unequal: past the words left and the return, to the next one.
+            let past = (2 * (words - index - 1) + 1) as u8;
+            program.push(step(IF_EQUAL, 0, past, value));
+        }
+        program.push(step(RETURN, 0, 0, u32::MAX));
+    }
+    program.push(step(RETURN, 0, 0, 0));
+    program
+}
+
+/// Elsewhere there is no such filter.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub(crate) fn drop_other_sources(_socket: &UdpSocket, _from: &[std::net::IpAddr]) -> bool {
+    false
+}
+
+/// How many datagrams the system dropped at `socket` since it was opened,
+/// for want of room or by its filter; `None` where it doesn't say.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) fn dropped_at(socket: &UdpSocket) -> Option<u32> {
+    use std::os::fd::AsRawFd;
+    // Of the kernel's sock_diag.h: nine words, the drops last.
+    const SO_MEMINFO: libc::c_int = 55;
+    const DROPS: usize = 8;
+    let mut words = [0u32; 9];
+    let mut length = std::mem::size_of_val(&words) as libc::socklen_t;
+    // SAFETY: the system writes at most `length` bytes into `words`.
+    let result = unsafe {
+        libc::getsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            SO_MEMINFO,
+            words.as_mut_ptr() as *mut libc::c_void,
+            &mut length,
+        )
+    };
+    (result == 0 && length as usize == std::mem::size_of_val(&words)).then_some(words[DROPS])
+}
+
+/// Elsewhere it is not asked.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub(crate) fn dropped_at(_socket: &UdpSocket) -> Option<u32> {
+    None
+}
+
 /// True for a socket read cut short by a signal (`EINTR`, "Interrupted
 /// system call"): nothing went wrong, and the read is to be made again.
 /// [`recv_timestamped`] makes it again itself; a loop around a plain
@@ -1853,6 +2068,15 @@ pub(crate) fn enable_destination_address(socket: &UdpSocket) -> bool {
     stamps::enable_destination(socket)
 }
 
+/// Receives one datagram with its arrival time and its sender, IPv4 or
+/// IPv6. A read cut short by a signal is made again.
+pub(crate) fn recv_from_any(
+    socket: &UdpSocket,
+    buf: &mut [u8],
+) -> io::Result<(Received, Option<SocketAddr>)> {
+    retrying(socket, || stamps::recv_from_any(socket, buf))
+}
+
 /// Receives one datagram with its arrival time, its sender and the address
 /// it was sent to. A read cut short by a signal is made again.
 pub(crate) fn recv_addressed(
@@ -1951,7 +2175,7 @@ pub(crate) fn system_clock_synchronised() -> bool {
 mod stamps {
     use super::{local_now_ns, Addressing, Received};
     use std::io;
-    use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket};
     use std::os::fd::AsRawFd;
 
     /// A stamp older than this, or from the future, is not believed.
@@ -2205,12 +2429,62 @@ mod stamps {
         socket: &UdpSocket,
         buf: &mut [u8],
     ) -> io::Result<(Received, Addressing, Option<u32>)> {
+        let (received, source, destination, interface) = recv_all(socket, buf)?;
+        let source = match source {
+            Some(SocketAddr::V4(source)) => Some(source),
+            _ => None,
+        };
+        let addressing = Addressing {
+            source,
+            destination,
+        };
+        Ok((received, addressing, interface))
+    }
+
+    pub fn recv_from_any(
+        socket: &UdpSocket,
+        buf: &mut [u8],
+    ) -> io::Result<(Received, Option<SocketAddr>)> {
+        recv_all(socket, buf).map(|(received, source, ..)| (received, source))
+    }
+
+    /// The address the kernel wrote, if it is an IPv4 or IPv6 one.
+    fn sender(name: &libc::sockaddr_storage, length: usize) -> Option<SocketAddr> {
+        let family = name.ss_family as libc::c_int;
+        let at = name as *const libc::sockaddr_storage;
+        if family == libc::AF_INET && length >= std::mem::size_of::<libc::sockaddr_in>() {
+            // SAFETY: the family says which address it is, the length that
+            // it is whole; a sockaddr_storage is aligned and large enough
+            // for either.
+            let v4 = unsafe { &*(at as *const libc::sockaddr_in) };
+            return Some(SocketAddr::V4(SocketAddrV4::new(
+                Ipv4Addr::from(u32::from_be(v4.sin_addr.s_addr)),
+                u16::from_be(v4.sin_port),
+            )));
+        }
+        if family == libc::AF_INET6 && length >= std::mem::size_of::<libc::sockaddr_in6>() {
+            // SAFETY: as above.
+            let v6 = unsafe { &*(at as *const libc::sockaddr_in6) };
+            return Some(SocketAddr::V6(SocketAddrV6::new(
+                Ipv6Addr::from(v6.sin6_addr.s6_addr),
+                u16::from_be(v6.sin6_port),
+                v6.sin6_flowinfo,
+                v6.sin6_scope_id,
+            )));
+        }
+        None
+    }
+
+    /// A datagram, its sender, and the address and interface it came to.
+    type All = (Received, Option<SocketAddr>, Option<Ipv4Addr>, Option<u32>);
+
+    fn recv_all(socket: &UdpSocket, buf: &mut [u8]) -> io::Result<All> {
         // Room for the stamps' and the destination's control messages,
         // aligned for their headers.
         let mut control = [0u64; 32];
-        // SAFETY: an all-zero sockaddr_in is valid; the kernel writes the
-        // sender's address into it, within the length given.
-        let mut name: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+        // SAFETY: an all-zero sockaddr_storage is valid; the kernel writes
+        // the sender's address into it, within the length given.
+        let mut name: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
         let mut iov = libc::iovec {
             iov_base: buf.as_mut_ptr() as *mut libc::c_void,
             iov_len: buf.len(),
@@ -2218,7 +2492,7 @@ mod stamps {
         // SAFETY: an all-zero msghdr is valid; the pointers set below
         // outlive the call, and the kernel writes within the given lengths.
         let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
-        message.msg_name = &mut name as *mut libc::sockaddr_in as *mut libc::c_void;
+        message.msg_name = &mut name as *mut libc::sockaddr_storage as *mut libc::c_void;
         message.msg_namelen = std::mem::size_of_val(&name) as libc::socklen_t;
         message.msg_iov = &mut iov;
         message.msg_iovlen = 1;
@@ -2271,14 +2545,7 @@ mod stamps {
             }
         }
         let stamp = stamp.filter(|&at| at <= now && now - at < MAX_AGE_NS);
-        let source = (message.msg_namelen as usize >= std::mem::size_of_val(&name)
-            && name.sin_family as libc::c_int == libc::AF_INET)
-            .then(|| {
-                SocketAddrV4::new(
-                    Ipv4Addr::from(u32::from_be(name.sin_addr.s_addr)),
-                    u16::from_be(name.sin_port),
-                )
-            });
+        let source = sender(&name, message.msg_namelen as usize);
         Ok((
             Received {
                 length: length as usize,
@@ -2286,10 +2553,8 @@ mod stamps {
                 kernel_stamped: stamp.is_some(),
                 hardware_ns,
             },
-            Addressing {
-                source,
-                destination,
-            },
+            source,
+            destination,
             interface,
         ))
     }
@@ -2320,6 +2585,20 @@ mod stamps {
         recv_addressed(socket, buf).map(|(received, addressing)| (received, addressing, None))
     }
 
+    pub fn recv_from_any(
+        socket: &UdpSocket,
+        buf: &mut [u8],
+    ) -> io::Result<(Received, Option<SocketAddr>)> {
+        let (length, from) = socket.recv_from(buf)?;
+        let received = Received {
+            length,
+            arrival_ns: local_now_ns(),
+            kernel_stamped: false,
+            hardware_ns: None,
+        };
+        Ok((received, Some(from)))
+    }
+
     pub fn recv_addressed(
         socket: &UdpSocket,
         buf: &mut [u8],
@@ -2345,7 +2624,107 @@ mod stamps {
 }
 
 #[cfg(test)]
+mod tai_tests {
+    use super::*;
+
+    const LIST: &str = "# a comment\n#$ 3929093303\n#@ 4023129600\n\
+        2272060800 10 # 1 Jan 1972\n3644697600 36 # 1 Jul 2015\n3692217600 37 # 1 Jan 2017\n";
+
+    /// Review M2: the offset comes from the list in force, and none is
+    /// taken from a list that has expired.
+    #[test]
+    fn the_leap_second_list_gives_the_offset_until_it_expires() {
+        let unix = |ntp: u64| ntp - NTP_TO_UNIX_S;
+        assert_eq!(leap_seconds_offset(LIST, unix(3_700_000_000)), Some(37));
+        assert_eq!(leap_seconds_offset(LIST, unix(3_650_000_000)), Some(36));
+        assert_eq!(leap_seconds_offset(LIST, unix(2_272_060_799)), None);
+        assert_eq!(
+            leap_seconds_offset(LIST, unix(4_023_129_600)),
+            None,
+            "expired"
+        );
+        let no_expiry = "3692217600 37\n";
+        assert_eq!(leap_seconds_offset(no_expiry, unix(3_700_000_000)), None);
+    }
+
+    #[test]
+    fn an_offset_not_known_is_the_fallback() {
+        let o = read_tai_offset();
+        if !o.known {
+            assert_eq!(i64::from(o.seconds), TAI_OFFSET_S);
+        }
+        assert_eq!(tai_offset(), tai_offset());
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_system_drops_what_is_not_from_the_sources_given() {
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let from = ["127.0.0.2", "127.0.0.4"].map(|a| a.parse().unwrap());
+        assert!(drop_other_sources(&receiver, &from));
+        receiver
+            .set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        let to = receiver.local_addr().unwrap();
+        for last in 1..=5u8 {
+            let sender = UdpSocket::bind((Ipv4Addr::new(127, 0, 0, last), 0)).unwrap();
+            sender.send_to(&[last; 9], to).unwrap();
+        }
+        let mut heard = Vec::new();
+        let mut buffer = [0; 100];
+        while let Ok(length) = receiver.recv(&mut buffer) {
+            assert_eq!(length, 9, "whole");
+            heard.push(buffer[0]);
+        }
+        assert_eq!(heard, [2, 4]);
+        assert_eq!(dropped_at(&receiver), Some(3));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_source_filter_tells_ipv6_addresses_apart_by_every_word() {
+        use std::net::{IpAddr, Ipv6Addr};
+        // Run here, as a machine has only one loopback IPv6 address.
+        let run = |program: &[libc::sock_filter], source: Ipv6Addr| {
+            let octets = source.octets();
+            let (mut at, mut word) = (0, 0);
+            loop {
+                let step = program[at];
+                at += 1;
+                match step.code {
+                    0x20 => {
+                        let from = (step.k.wrapping_add(0x10_0000) - 8) as usize;
+                        word = u32::from_be_bytes(octets[from..from + 4].try_into().unwrap());
+                    }
+                    0x15 => at += usize::from(if word == step.k { step.jt } else { step.jf }),
+                    _ => return step.k != 0,
+                }
+            }
+        };
+        let allowed = [[1, 2, 3, 4, 5, 6, 7, 8], [1, 2, 3, 4, 5, 6, 7, 9]].map(Ipv6Addr::from);
+        let program = source_filter(&allowed.map(IpAddr::V6));
+        assert!(allowed.iter().all(|&address| run(&program, address)));
+        for word in 0..8 {
+            let mut other = allowed[0].segments();
+            other[word] ^= 0x100;
+            assert!(!run(&program, Ipv6Addr::from(other)), "{word}");
+        }
+        if let Ok(receiver) = UdpSocket::bind("[::1]:0") {
+            assert!(drop_other_sources(
+                &receiver,
+                &[IpAddr::V6(Ipv6Addr::LOCALHOST)]
+            ));
+            let to = receiver.local_addr().unwrap();
+            receiver.send_to(b"self", to).unwrap();
+            receiver
+                .set_read_timeout(Some(Duration::from_secs(1)))
+                .unwrap();
+            assert_eq!(receiver.recv(&mut [0; 9]).unwrap(), 4);
+        }
+    }
 
     /// F-31: an `IP_PKTINFO` control message whose stated length is too
     /// short for an `in_pktinfo` is not read past.
@@ -3123,8 +3502,15 @@ mod tests {
         let all = if_addrs::get_if_addrs().expect("the interfaces are listed");
         for interface in all {
             if let std::net::IpAddr::V4(address) = interface.ip() {
-                let identity = clock_card_address(address)
-                    .map(anyway_stream_proto::ptp::ClockIdentity::from_mac);
+                // Domain 0, slot 0: the first clock on the card.
+                let identity = clock_card_address(address).map(|mac| {
+                    crate::identity_claim::identity_in_slot(
+                        mac,
+                        0,
+                        0,
+                        crate::identity_claim::install_key().0,
+                    )
+                });
                 println!(
                     "{:<24} {:<15} {:?} identity {}",
                     interface.name,

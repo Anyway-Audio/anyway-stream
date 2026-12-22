@@ -114,6 +114,13 @@ fn parse_identity(text: &str) -> Result<ClockIdentity, String> {
     Ok(ClockIdentity(id))
 }
 
+impl PtpSysArgs {
+    /// Whether --ptp-allowed-grandmaster is given.
+    pub fn has_allow_list(&self) -> bool {
+        !self.ptp_allowed_grandmaster.is_empty()
+    }
+}
+
 /// The allow-list --ptp-allowed-grandmaster gives: none when it is not
 /// given, or why it cannot be held.
 fn allowed(args: &PtpSysArgs) -> Result<Option<AllowedGrandmasters>, String> {

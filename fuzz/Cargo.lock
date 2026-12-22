@@ -3,16 +3,28 @@
 version = 4
 
 [[package]]
-name = "anyway-dns"
-version = "0.1.0-beta.8"
+name = "anyway-conformance"
+version = "0.1.0-beta.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5f43eca76942f92c689595a59ddc77b10e8f7c0690bfe58deb50c37e8b513ea6"
+checksum = "0a0e8e90d627c03befaddd490644acbc6ed403c19a1e2886b986ed159b903d35"
+
+[[package]]
+name = "anyway-dns"
+version = "0.1.0-beta.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a5d5f300dcb1b0c65fda195905509164bc701a347d7f6686c958458fe960134f"
 dependencies = [
  "if-addrs",
  "libc",
- "socket2",
- "windows-sys 0.61.2",
+ "socket2 0.6.7",
+ "windows-sys 0.101.0",
 ]
+
+[[package]]
+name = "anyway-link-core"
+version = "0.1.0-beta.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9d3d41e96d07742e868ca14aecd8503740cd630ab3ab44a952f4b77799ecdc9f"
 
 [[package]]
 name = "anyway-ptp-servo"
@@ -22,14 +34,17 @@ checksum = "6f21c9419300870b62c2df17d30c7cbf482580375cab26fcf13694d7d96ce844"
 
 [[package]]
 name = "anyway-stream"
-version = "0.1.0-beta.7"
+version = "0.1.0-beta.8"
 dependencies = [
+ "anyway-conformance",
  "anyway-dns",
+ "anyway-link-core",
  "anyway-ptp-servo",
  "anyway-stream-proto",
+ "getrandom",
  "if-addrs",
  "libc",
- "socket2",
+ "socket2 0.5.10",
  "windows-sys 0.61.2",
 ]
 
@@ -44,9 +59,9 @@ dependencies = [
 
 [[package]]
 name = "anyway-stream-proto"
-version = "0.1.0-beta.8"
+version = "0.1.0-beta.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "31b5f8f9cae8e198d8dfb29281795ae2d461e53af7e915293543f3bb2a213280"
+checksum = "2742881dab4751862fa7d4382749ea7cb9d376bcdb5c6c1588af0d2cc1e16125"
 dependencies = [
  "anyway-dns",
 ]
@@ -151,10 +166,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "socket2"
+version = "0.6.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6c82ecb6d3ec0fdcb95f7888314ae961077031c05fb6977ed0f27dab5433f17b"
+dependencies = [
+ "libc",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "windows-link"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
+
+[[package]]
+name = "windows-link"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f4e57b2aae53a240c62b65069a63eaf8d5fa747f5d0d8e670c5210a98847bce4"
 
 [[package]]
 name = "windows-sys"
@@ -171,7 +202,16 @@ version = "0.61.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
 dependencies = [
- "windows-link",
+ "windows-link 0.2.1",
+]
+
+[[package]]
+name = "windows-sys"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eed2df9f5f458664c87437f6758f0d93085b06433bf66b2b84c23c19f3d2012c"
+dependencies = [
+ "windows-link 0.101.0",
 ]
 
 [[package]]

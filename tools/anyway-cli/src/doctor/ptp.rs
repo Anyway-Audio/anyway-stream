@@ -460,6 +460,25 @@ fn leader_check(heard: &Heard, domain: u8, seconds: u64) -> Check {
     check
 }
 
+/// What to say of a TAI − UTC the leader states as valid, when it is not
+/// this machine's. A machine with no source of its own (macOS, Windows, or
+/// Linux with no time service and no leap second list) compares with the
+/// figure since 2017, and says so.
+fn wrong_utc_offset(said: i16, here: anyway_stream::net::TaiOffset) -> Option<String> {
+    (said != here.seconds).then(|| {
+        let known = if here.known {
+            format!("this machine's leap second data say {} s", here.seconds)
+        } else {
+            format!(
+                "it has been {} s since 2017, as far as this version knows (this machine has \
+                 no leap second data)",
+                here.seconds
+            )
+        };
+        format!("the leader states TAI − UTC as {said} s, marked valid; {known}")
+    })
+}
+
 fn identity_check(heard: &Heard, seconds: u64) -> Check {
     let mut shared: Vec<String> = Vec::new();
     let mut multi_port: Vec<String> = Vec::new();
@@ -590,17 +609,11 @@ pub(crate) fn time_lines(
     let mut lines = Vec::new();
     let mut status = Status::Ok;
     let mut fix = None;
-    // TAI − UTC has been 37 s since 2017; this needs changing after the
-    // next leap second, should one be announced.
-    if flags & FLAG_UTC_OFFSET_VALID != 0
-        && announce.utc_offset != anyway_stream::net::TAI_OFFSET_S as i16
-    {
+    let here = anyway_stream::net::tai_offset();
+    let said = (flags & FLAG_UTC_OFFSET_VALID != 0).then_some(announce.utc_offset);
+    if let Some(line) = said.and_then(|said| wrong_utc_offset(said, here)) {
         status = Status::Warn;
-        lines.push(format!(
-            "the leader states TAI − UTC as {} s, marked valid; it has been {} s since 2017",
-            announce.utc_offset,
-            anyway_stream::net::TAI_OFFSET_S
-        ));
+        lines.push(line);
         fix = Some("correct the grandmaster's UTC offset (or its time source)".to_string());
     }
     let Some(offset) = median(&clock.offsets_ns) else {
@@ -1045,6 +1058,18 @@ mod tests {
         let (status, lines, _) = time_lines(Some(&heard), 0, None);
         assert_eq!(status, Status::Warn);
         assert!(lines[0].contains("TAI − UTC as 0 s"));
+    }
+
+    /// On every system, not only one that knows TAI − UTC (this failed on
+    /// Windows, where nothing says it, and the leader went unquestioned).
+    #[test]
+    fn a_wrong_utc_offset_is_said_with_or_without_leap_second_data() {
+        let here = |known| anyway_stream::net::TaiOffset { seconds: 37, known };
+        for known in [true, false] {
+            assert_eq!(wrong_utc_offset(37, here(known)), None);
+            let line = wrong_utc_offset(0, here(known)).expect("said");
+            assert_eq!(line.contains("has no leap second data"), !known, "{line}");
+        }
     }
 
     #[test]

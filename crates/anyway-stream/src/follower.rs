@@ -391,10 +391,82 @@ pub struct PortIntervals {
     pub announce_receipt_timeout: Option<u8>,
 }
 
+/// The ranges [`PortIntervals`] are held to under one profile, with the
+/// clause that gives them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IntervalRanges {
+    /// portDS.logAnnounceInterval.
+    pub log_announce_interval: std::ops::RangeInclusive<i8>,
+    /// portDS.logSyncInterval.
+    pub log_sync_interval: std::ops::RangeInclusive<i8>,
+    /// portDS.logMinDelayReqInterval, before the bound relative to
+    /// logSyncInterval ([`IntervalRanges::delay_req_from_sync`]).
+    pub log_min_delay_req_interval: std::ops::RangeInclusive<i8>,
+    /// Under AES67, logMinDelayReqInterval is also logSyncInterval to
+    /// logSyncInterval + 5 (AES67-2023 A.2.2).
+    pub delay_req_from_sync: Option<(i8, i8)>,
+    /// portDS.announceReceiptTimeout.
+    pub announce_receipt_timeout: std::ops::RangeInclusive<u8>,
+    /// Where the ranges come from, for messages.
+    pub clause: &'static str,
+}
+
+impl IntervalRanges {
+    /// The logMinDelayReqInterval range with `sync` the logSyncInterval in
+    /// force.
+    pub fn delay_req(&self, sync: i8) -> std::ops::RangeInclusive<i8> {
+        let (lo, hi) = (
+            *self.log_min_delay_req_interval.start(),
+            *self.log_min_delay_req_interval.end(),
+        );
+        match self.delay_req_from_sync {
+            Some((rlo, rhi)) => lo.max(sync.saturating_add(rlo))..=hi.min(sync.saturating_add(rhi)),
+            None => lo..=hi,
+        }
+    }
+}
+
+impl PtpProfile {
+    /// The ranges the port values are held to under this profile: AES67's
+    /// (AES67-2023 A.2.2) under the AES67 profiles, IEEE 1588-2008 J.3.2's
+    /// and J.4.2's under the default profiles; none under ST 2059-2, which
+    /// only follows here.
+    pub fn interval_ranges(self) -> Option<IntervalRanges> {
+        match self {
+            PtpProfile::Aes67Media | PtpProfile::Aes67Defaults => Some(IntervalRanges {
+                log_announce_interval: AES67_LOG_ANNOUNCE_INTERVAL,
+                log_sync_interval: AES67_LOG_SYNC_INTERVAL,
+                log_min_delay_req_interval: AES67_LOG_MIN_DELAY_REQ_INTERVAL,
+                delay_req_from_sync: Some((0, 5)),
+                announce_receipt_timeout: J_ANNOUNCE_RECEIPT_TIMEOUT,
+                clause: "AES67-2023 A.2.2",
+            }),
+            PtpProfile::Ieee1588E2E | PtpProfile::Ieee1588P2P => Some(IntervalRanges {
+                log_announce_interval: J_LOG_ANNOUNCE_INTERVAL,
+                log_sync_interval: J_LOG_SYNC_INTERVAL,
+                log_min_delay_req_interval: J_LOG_MIN_DELAY_REQ_INTERVAL,
+                delay_req_from_sync: None,
+                announce_receipt_timeout: J_ANNOUNCE_RECEIPT_TIMEOUT,
+                clause: "IEEE 1588-2008 J.3.2 and J.4.2",
+            }),
+            PtpProfile::St2059_2 => None,
+        }
+    }
+}
+
+/// portDS.logAnnounceInterval's range under the AES67 media profile
+/// (AES67-2023 A.2.2).
+pub const AES67_LOG_ANNOUNCE_INTERVAL: std::ops::RangeInclusive<i8> = 0..=4;
+/// portDS.logSyncInterval's range under it (A.2.2).
+pub const AES67_LOG_SYNC_INTERVAL: std::ops::RangeInclusive<i8> = -4..=1;
+/// portDS.logMinDelayReqInterval's bounds under it (A.2.2), before the
+/// bound relative to logSyncInterval.
+pub const AES67_LOG_MIN_DELAY_REQ_INTERVAL: std::ops::RangeInclusive<i8> = -3..=5;
+
 impl PortIntervals {
-    /// Why these values are refused under `profile`: a value outside its
-    /// range, or any value under a profile other than IEEE 1588's default
-    /// ones. `None` when they are taken.
+    /// Why these values are refused under `profile`: a value outside the
+    /// profile's range ([`PtpProfile::interval_ranges`]), or any value
+    /// under ST 2059-2. `None` when they are taken.
     pub fn refusal(&self, profile: PtpProfile) -> Option<String> {
         let given = [
             ("logAnnounceInterval", self.log_announce_interval.is_some()),
@@ -408,17 +480,16 @@ impl PortIntervals {
                 self.announce_receipt_timeout.is_some(),
             ),
         ];
-        if !matches!(profile, PtpProfile::Ieee1588E2E | PtpProfile::Ieee1588P2P) {
+        let Some(ranges) = profile.interval_ranges() else {
             let named: Vec<&str> = given.iter().filter(|g| g.1).map(|g| g.0).collect();
             return (!named.is_empty()).then(|| {
                 format!(
-                    "{} can be set only under IEEE 1588's default profiles \
-                     (1588-e2e, 1588-p2p); the {} profile keeps its own",
+                    "{} cannot be set under the {} profile, which only follows here",
                     named.join(", "),
                     profile.name()
                 )
             });
-        }
+        };
         fn outside<T: PartialOrd + std::fmt::Display + Copy>(
             name: &str,
             value: Option<T>,
@@ -428,40 +499,48 @@ impl PortIntervals {
             let value = value?;
             (!range.contains(&value)).then(|| {
                 format!(
-                    "{name} {value} is outside {} to {}, the range IEEE 1588-2008 {clause} gives",
+                    "{name} {value} is outside {} to {}, the range {clause} gives",
                     range.start(),
                     range.end()
                 )
             })
         }
+        let sync = self
+            .log_sync_interval
+            .unwrap_or_else(|| profile.sync_log_interval());
         outside(
             "logAnnounceInterval",
             self.log_announce_interval,
-            &J_LOG_ANNOUNCE_INTERVAL,
-            "J.3.2 and J.4.2",
+            &ranges.log_announce_interval,
+            ranges.clause,
         )
         .or_else(|| {
             outside(
                 "logSyncInterval",
                 self.log_sync_interval,
-                &J_LOG_SYNC_INTERVAL,
-                "J.3.2 and J.4.2",
+                &ranges.log_sync_interval,
+                ranges.clause,
             )
         })
         .or_else(|| {
-            outside(
+            let range = ranges.delay_req(sync);
+            let why = outside(
                 "logMinDelayReqInterval",
                 self.log_min_delay_req_interval,
-                &J_LOG_MIN_DELAY_REQ_INTERVAL,
-                "J.3.2",
-            )
+                &range,
+                ranges.clause,
+            )?;
+            Some(match ranges.delay_req_from_sync {
+                Some(_) => format!("{why}, with logSyncInterval {sync}"),
+                None => why,
+            })
         })
         .or_else(|| {
             outside(
                 "announceReceiptTimeout",
                 self.announce_receipt_timeout,
-                &J_ANNOUNCE_RECEIPT_TIMEOUT,
-                "J.3.2 and J.4.2",
+                &ranges.announce_receipt_timeout,
+                ranges.clause,
             )
         })
     }
@@ -1509,8 +1588,9 @@ impl ServeGuard {
     /// Forgets every clock whose last Announce does not rank better than
     /// `own`: for a clock whose own rank just changed (a new priority1),
     /// so that a clock it now outranks does not hold it back.
-    pub(crate) fn forget_not_better_than(&mut self, own: Rank) {
-        self.heard.retain(|h| h.rank < own);
+    pub(crate) fn forget_not_better_than(&mut self, own: Rank, own_identity: ClockIdentity) {
+        self.heard
+            .retain(|h| h.rank < own && h.grandmaster != own_identity);
     }
 
     /// Forgets every clock whose last Announce names a grandmaster
@@ -2041,6 +2121,12 @@ pub(crate) struct Counts {
 }
 
 impl Follower {
+    /// This port's identity from now on (after a new clock identity was
+    /// taken).
+    pub(crate) fn set_identity(&mut self, identity: PortIdentity) {
+        self.identity = identity;
+    }
+
     /// A follower under the AES67 media profile ([`PtpProfile::Aes67Media`]).
     pub fn new(domain: u8, identity: PortIdentity) -> Self {
         Follower::with_profile(domain, identity, PtpProfile::Aes67Media)
@@ -7388,7 +7474,7 @@ pub(crate) mod tests {
         /// taken on it, refused one beyond it; and nothing taken under a
         /// profile other than those two.
         #[test]
-        fn port_intervals_are_taken_within_annex_j_ranges_only() {
+        fn port_intervals_are_taken_within_their_profiles_ranges() {
             let with = |f: &dyn Fn(&mut PortIntervals)| {
                 let mut i = PortIntervals::default();
                 f(&mut i);
@@ -7473,18 +7559,11 @@ pub(crate) mod tests {
                     }
                 }
             }
-            for profile in [
-                PtpProfile::Aes67Media,
-                PtpProfile::Aes67Defaults,
-                PtpProfile::St2059_2,
-            ] {
-                assert_eq!(PortIntervals::default().refusal(profile), None);
-                let why = cases[0].1.refusal(profile).expect("refused");
-                assert!(
-                    why.contains("logAnnounceInterval can be set only under"),
-                    "{why}"
-                );
-            }
+            // The AES67 profiles take them within A.2.2's ranges (tested in
+            // ptp_service); ST 2059-2, follow-only here, takes none.
+            assert_eq!(PortIntervals::default().refusal(PtpProfile::St2059_2), None);
+            let why = cases[0].1.refusal(PtpProfile::St2059_2).expect("refused");
+            assert!(why.contains("logAnnounceInterval cannot be set"), "{why}");
         }
 
         #[test]
