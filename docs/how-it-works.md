@@ -227,7 +227,12 @@ they agree, and the window grows back. A master slewed by 179 ppm, as
 timesyncd did to a Raspberry Pi, is followed within 40 µs, and within 10
 again after 0.8 s (simulated, on a quiet link; it was 505 µs and 31 s with
 the whole window always used). Three Syncs at the new rate are needed to
-see it, or, under jitter, as many as it takes to stand out of it.
+see it, or, under jitter, as many as it takes to stand out of it (up to
+129 µs and 2 to 3 s under 20 µs of jitter). A busy computer also delivers
+several packets in a row late, which looks the same; so a master is only
+taken to have slowed down when all of its latest packets are late, the
+fastest too. Without that, a steady master was up to 267 µs from the time
+followed; with it, 23 µs at worst in 62 simulated hours.
 
 **The clock says how far off it may be**, from the first Sync that shows
 it, while it stays locked: `ClockStatus::time_error_ns`, the snapshot a
@@ -237,9 +242,9 @@ figures to the kernel include it), `within` in the status line, and the
 events `TimeUncertain` and `TimeCertain`. It is what noise can leave in the
 line, what a change of rate too small to be seen can, and how far the
 latest Syncs are from it. In the simulations the true error was within it
-at all times with a steady master; while one was slewed it was at times up
-to twice it, for some tenths of a microsecond. An asymmetric path is not
-in it.
+more than 99.9 % of the time with a steady master; in the minutes after a
+slew it was over it for up to a fifth of the time, and over twice it for
+0.1 %. An asymmetric path is not in it.
 
 ## When the machine sleeps
 

@@ -30,7 +30,8 @@ moves the time every follower gives, so also the media clock.
   NTP client setting it), the time followed was up to 505 µs wrong at
   179 ppm, over 10 µs for 31 s, with nothing said. The line is now drawn
   through fewer Syncs as soon as the latest ones leave it: 40 µs and 0.8 s
-  on a quiet link.
+  on a quiet link, 130 µs and 2 s under 20 µs of jitter. Packets that are
+  only held up on a busy machine are told from it (simulated).
 - **Added:** how far off the time followed may be, from the first Sync that
   shows it: `Status::time_error_ns`, `ClockStatus::time_error_ns`,
   `StatusSnapshot::time_error_ns`, `ClockSource::time_error_ns`, the events

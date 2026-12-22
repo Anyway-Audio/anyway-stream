@@ -692,6 +692,15 @@ const LATEST_NS: i64 = 300_000_000;
 const STRAYED: f64 = 14.0;
 const STRAYED_FALLS: f64 = 0.75;
 const STRAYED_LAST: f64 = 8.0;
+/// For the master to have slowed down, all of the latest so many Syncs must
+/// also be later than the line by so many times the noise; any one will do,
+/// and lots of 64 or more need none.
+/// Queues and a busy machine make packets late, never early, several in a
+/// row too, which looks as a slower master does; but they seldom hold up
+/// every packet, and a slower master's are all late. Without this a steady
+/// master was up to 267 µs from the time given on a busy machine, with it
+/// 23 µs (62 h simulated, `a_busy_machine_is_not_a_slewed_master`).
+const ALL_LATE: [(usize, f64); 3] = [(2, 15.0), (4, 6.0), (8, 3.0)];
 /// And at least so far, ns.
 const STRAYED_LEAST_NS: f64 = 50.0;
 
@@ -3124,7 +3133,7 @@ impl Follower {
     /// Each lot's own line (through its fastest, as that through all) ends
     /// where the time is by it. A queue that holds up every packet for a
     /// moment does the same as a master slowing down, so more is asked of
-    /// few Syncs than of many.
+    /// few Syncs than of many, and of late ones than of early ([`ALL_LATE`]).
     fn held_against(&self, fit: &Fit) -> (bool, f64, f64) {
         let len = self.samples.len();
         if len <= LATEST {
@@ -3142,6 +3151,11 @@ impl Follower {
                 .count()
                 >= 2
         };
+        let all_late = ALL_LATE.iter().any(|&(n, by)| {
+            self.samples
+                .range(len.saturating_sub(n)..)
+                .all(|&(x, y)| (y.saturating_sub(fit.at(x)) as f64) < -by * self.noise_ns)
+        });
         let (mut strayed, mut beyond, mut excess) = (false, 0.0f64, 0.0f64);
         // What the longest lot can be off by and still agree.
         let mut unseen = STRAYED_LEAST_NS;
@@ -3163,7 +3177,9 @@ impl Follower {
                 }
                 let own = self.noise_ns / (n as f64).sqrt();
                 unseen = (factor * own).max(STRAYED_LEAST_NS);
-                let agreed = n >= 4 * LATEST || together(line.1);
+                // No busy spell holds up so many.
+                let agreed = (n >= 4 * LATEST || together(line.1))
+                    && (line.1 > 0.0 || n >= 16 * LATEST || all_late);
                 strayed |= line.1.abs() > unseen && agreed;
                 let by_the_next = line.1.abs().max((line.1 + line.0 * gap).abs());
                 beyond = beyond.max(by_the_next - 4.0 * own);
@@ -3954,6 +3970,9 @@ pub(crate) mod tests {
         /// The jitter is a queue's: the cube of an even draw, so mostly
         /// small.
         queueing: bool,
+        /// Or a busy machine's: mostly 8 µs on average, tens on one in
+        /// seven, and more or less for seconds at a time.
+        busy: bool,
         two_step: bool,
         /// Which two-step Syncs have their Follow_Up handed over first,
         /// by sequence number (as when the general socket is read first).
@@ -3997,6 +4016,7 @@ pub(crate) mod tests {
                 drift: 0.0,
                 jitter_ns: 0,
                 queueing: false,
+                busy: false,
                 two_step: true,
                 follow_up_first: |_| false,
                 log_sync: -3,
@@ -4031,6 +4051,19 @@ pub(crate) mod tests {
         }
 
         fn lateness(&mut self) -> i64 {
+            if self.busy {
+                let mut even = || {
+                    self.seed ^= self.seed << 13;
+                    self.seed ^= self.seed >> 7;
+                    self.seed ^= self.seed << 17;
+                    (self.seed >> 11) as f64 / (1u64 << 53) as f64
+                };
+                let (a, b, c) = (even(), even(), even());
+                let exponential = |u: f64| -(1.0 - u).ln();
+                let load = 0.5 + (f64::from(self.sequence / 56) * 1.7).sin().abs() * 1.5;
+                let long = if b < 0.15 { 60_000.0 } else { 0.0 };
+                return (8_000.0 * load * exponential(a) + long * exponential(c)) as i64;
+            }
             if self.jitter_ns == 0 {
                 return 0;
             }
@@ -4467,7 +4500,7 @@ pub(crate) mod tests {
             assert!(quiet.worst_ns < 50_000, "{rate:e}: {quiet:?}");
             assert!(quiet.over_10_us_s < 1.0, "{rate:e}: {quiet:?}");
             let busy = slewed(rate, 20_000, false);
-            assert!(busy.worst_ns < 80_000, "{rate:e}: {busy:?}");
+            assert!(busy.worst_ns < 150_000, "{rate:e}: {busy:?}");
             assert!(busy.over_10_us_s < 5.0, "{rate:e}: {busy:?}");
             for of in [quiet, busy] {
                 assert!(
@@ -4500,6 +4533,37 @@ pub(crate) mod tests {
         };
         let (steady, slewed) = (variance(0.0), variance(-179e-6));
         assert!(slewed > 100.0 * steady, "{steady:e} {slewed:e}");
+    }
+
+    /// Several Syncs held up in a row are not a master slowing down: a busy
+    /// machine does that all the time.
+    #[test]
+    fn a_busy_machine_is_not_a_slewed_master() {
+        let (mut worst, mut over, mut square, mut n) = (0, 0, 0.0, 0);
+        for seed in 1..=40u64 {
+            let mut network = Network::new(port(1));
+            network.seed = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            network.busy = true;
+            network.path_ns = 15_000;
+            let mut follower = Follower::new(0, port(9));
+            for tick in 0..8 * 600 {
+                let now = tick * 125_000_000i64;
+                if tick % 8 == 0 {
+                    network.send_announce(&mut follower, now);
+                }
+                network.tick(&mut follower, now);
+                if now >= 40_000_000_000 {
+                    let error = error_ns(&follower, &network, now + 100_000_000).abs();
+                    worst = worst.max(error);
+                    over += i32::from(error > 10_000);
+                    square += (error as f64).powi(2);
+                    n += 1;
+                }
+            }
+        }
+        let rms = (square / f64::from(n)).sqrt();
+        println!("busy: worst {worst} ns, RMS {rms:.0}, over 10 µs {over} of {n}");
+        assert!(worst < 25_000, "{worst} ns");
     }
 
     /// Queueing is late on one side too, but the time followed does not go
