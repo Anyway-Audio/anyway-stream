@@ -32,6 +32,8 @@ const UNKNOWN_ROUND_TRIP_NS: i64 = 100 * MS;
 /// then costs milliseconds, not round trips; the other end sends no more
 /// copies for it.
 const ASK_EVERY_NS: i64 = 10 * MS;
+/// A player that reads further behind than this has stopped.
+const PLAYER_BEHIND_NS: i64 = SECOND;
 /// How long a loss or a dropout shows in the health.
 const SHOWN_FOR_NS: i64 = 10 * SECOND;
 /// The far end's traceable time and ours must agree to this: packets that
@@ -103,6 +105,43 @@ pub(super) struct Inbound {
     lost_seen: (u64, i64),
     dropouts_seen: (u64, i64),
     beyond: bool,
+    /// The latest a packet came behind the line, lately.
+    latest: Worst,
+}
+
+/// The largest of what was noted in this second and the one before.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Worst {
+    now: i64,
+    before: i64,
+    since_ns: i64,
+}
+
+impl Worst {
+    pub fn new() -> Worst {
+        Worst {
+            now: i64::MIN,
+            before: i64::MIN,
+            since_ns: 0,
+        }
+    }
+
+    pub fn note(&mut self, now_ns: i64, value: i64) {
+        if now_ns - self.since_ns >= SECOND {
+            // Older than both: gone.
+            let last = now_ns - self.since_ns < 2 * SECOND;
+            self.before = if last { self.now } else { i64::MIN };
+            self.now = i64::MIN;
+            self.since_ns = now_ns;
+        }
+        self.now = self.now.max(value);
+    }
+
+    /// `None` when nothing was noted in the last two seconds.
+    pub fn read(&self, now_ns: i64) -> Option<i64> {
+        let worst = self.now.max(self.before);
+        (worst != i64::MIN && now_ns - self.since_ns < 2 * SECOND).then_some(worst)
+    }
 }
 
 impl Inbound {
@@ -151,6 +190,7 @@ impl Inbound {
             lost_seen: (0, i64::MIN),
             dropouts_seen: (0, i64::MIN),
             beyond: false,
+            latest: Worst::new(),
         }
     }
 
@@ -198,6 +238,12 @@ impl Inbound {
 
     pub fn delay_ns(&self, now_ns: i64) -> Option<i64> {
         self.held.as_ref().map(|held| held.at(now_ns))
+    }
+
+    /// How much of the delay the latest packet of the last second or two left
+    /// over: below zero, it came too late.
+    pub fn margin_ns(&self, now_ns: i64) -> Option<i64> {
+        Some(self.delay_ns(now_ns)? - self.latest.read(now_ns)?)
     }
 
     /// The delay it is growing to, while it is.
@@ -340,6 +386,7 @@ impl Inbound {
             self.newest = Some((transit, header.timestamp, arrival_ns));
         }
         let lateness = self.lateness_ns(arrival_ns, header.timestamp)?;
+        self.latest.note(arrival_ns, lateness);
         let change = self
             .held
             .as_mut()?
@@ -451,6 +498,25 @@ impl Inbound {
         }
     }
 
+    /// The packets up to this one have been played: what is missing of them
+    /// was heard. By what a player says it read, which may be a little after
+    /// a frame was due (a recorder reads now and then); with no player, or
+    /// one that stopped, by the clock (`playing`).
+    fn heard(&self, playing: Option<(i64, u32)>) -> Option<i64> {
+        let (due, _) = playing?;
+        let read = self
+            .receiver
+            .played()
+            .and_then(|end| self.timeline.holding(end))
+            // One whose first frames were read counts as read.
+            .map(|(number, into)| number + (into > 0) as i64);
+        let behind = PLAYER_BEHIND_NS / self.format.packet_ns();
+        match read {
+            Some(read) if (due - behind..=due + 1).contains(&read) => Some(read),
+            _ => Some(due),
+        }
+    }
+
     /// Does what is due now, and gives the packets to ask for, by their
     /// sequence numbers, into `wanted`: how many.
     pub fn tick(&mut self, now_ns: i64, around: &Around, wanted: &mut [u16]) -> usize {
@@ -462,8 +528,8 @@ impl Inbound {
             .published
             .map(|model| self.media.timestamp_at(model.ptp_ns(now_ns)))
             .and_then(|timestamp| self.timeline.holding(timestamp));
-        let expected = playing.filter(|_| around.far_sending);
-        self.repair.play(now_ns, expected.map(|(number, _)| number));
+        let expected = self.heard(playing).filter(|_| around.far_sending);
+        self.repair.play(now_ns, expected);
         let counts = self.repair.counts();
         if counts.lost != self.lost_seen.0 {
             self.lost_seen = (counts.lost, now_ns);

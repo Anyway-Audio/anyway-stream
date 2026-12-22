@@ -56,7 +56,7 @@ use crate::net;
 use crate::ptp_service::PtpService;
 use crate::ring::RingReader;
 use crate::send_session::PacketSource;
-use inbound::{Around, Inbound};
+use inbound::{Around, Inbound, Worst};
 use outbound::{Outbound, OwnClock, SharedOutbound};
 
 /// The port a link listens on unless told otherwise.
@@ -302,6 +302,13 @@ pub struct LinkStatus {
     pub delay_ns: Option<i64>,
     /// See `delay_ns`.
     pub growing_to_ns: Option<i64>,
+    /// How much of the delay the latest packet of the last second or two left
+    /// over, in nanoseconds: what is left before audio is missing. Below
+    /// zero, it came too late.
+    pub margin_ns: Option<i64>,
+    /// The longest one of this end's own threads was held up in the last
+    /// second or two, in nanoseconds: by this machine, not by the line.
+    pub held_up_ns: i64,
     /// Times the delay grew.
     pub raises: u32,
     /// Audio comes later than the longest delay, or than a fixed one.
@@ -321,7 +328,9 @@ pub struct LinkStatus {
     pub lost: u64,
     /// Of those, the ones a copy brought back in time.
     pub repaired: u64,
-    /// Breaks in the received audio.
+    /// Breaks in the received audio: as the player heard them if it says
+    /// what it read ([`RingReader::mark_played`]; `anyway-stream-audio`'s
+    /// players do), else by when each frame was due.
     pub dropouts: u64,
     /// Packets asked for, each counted once.
     pub asked: u64,
@@ -565,6 +574,8 @@ impl LinkSession {
             far_paused: false,
             dropped: 0,
             dropped_by_system: 0,
+            held_up: Worst::new(),
+            waited: Duration::ZERO,
             filtered: 0,
             unread: 0,
             next_report_ns: 0,
@@ -719,6 +730,9 @@ struct Engine {
     /// The system's count of drops as last read, and how they are shared out:
     /// see [`LinkStatus::strangers`] and [`LinkStatus::unread`].
     dropped_by_system: u32,
+    held_up: Worst,
+    /// The longest the last wait for a packet might be.
+    waited: Duration,
     filtered: u64,
     unread: u64,
     next_report_ns: i64,
@@ -738,11 +752,18 @@ fn same_audio(one: &Format, other: &Format) -> bool {
 impl Engine {
     fn run(mut self, socket: &UdpSocket, stop: &AtomicBool) {
         let mut buffer = [0u8; DATAGRAM_BYTES];
+        let mut round = net::local_now_ns();
         while !stop.load(Ordering::Relaxed) {
             let wait = match self.link.path() {
                 Some(_) => Duration::from_millis(2),
                 None => Duration::from_millis(20),
             };
+            // What it took beyond the wait was not its own to take.
+            let now = net::local_now_ns();
+            self.held_up
+                .note(now, now - round - self.waited.as_nanos() as i64);
+            round = now;
+            self.waited = wait;
             // With nothing left to read this millisecond, what waits waits,
             // or is dropped by the system.
             if self.reads.left == 0 {
@@ -1060,6 +1081,9 @@ impl Engine {
 
     fn tell(&mut self, now_ns: i64, dropped_by_system: u32) {
         let situation = self.situation(now_ns);
+        if let Some(outbound) = &self.outbound {
+            self.held_up.note(now_ns, outbound.take_late_ns());
+        }
         let mut status = recover(&self.shared.status);
         status.situation = Some(situation);
         status.path = self.link.path();
@@ -1078,6 +1102,7 @@ impl Engine {
         status.crowded = self.reads.crowded(now_ns);
         status.dropped = self.dropped;
         status.raises = self.raises;
+        status.held_up_ns = self.held_up.read(now_ns).unwrap_or(0).max(0);
         status.waits_for_ptp =
             self.outbound.is_some() && !self.clock.has_time() && status.sent == 0;
         if let Some(state) = self.link.far_state() {
@@ -1096,6 +1121,7 @@ impl Engine {
             let counts = inbound.counts();
             status.delay_ns = inbound.delay_ns(now_ns);
             status.growing_to_ns = inbound.growing_to(now_ns);
+            status.margin_ns = inbound.margin_ns(now_ns);
             status.beyond_delay = inbound.is_beyond();
             status.common_time = inbound.on_common_time();
             status.far_clock_distrusted = inbound.is_distrusted();

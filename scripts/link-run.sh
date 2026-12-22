@@ -24,13 +24,17 @@
 # It leaves a folder DATE-ROLE in ~/link-runs, or in LINK_RUN_DIR if set:
 #   summary.txt   the figures
 #   link.log      a line a second, with the time
-#   status.log    `anyway link status` each minute, and the VPN's path
+#   status.log    `anyway link status` each minute, the VPN's path, and how
+#                 busy the machine is
+#   ping-far.log, ping-router.log
+#                 five pings a second through the VPN, and to this end's own
+#                 router: which part of the way held packets up, and when
 #   far.wav       what was heard (1 GB an hour; delete it when done)
 # The folder holds the VPN's addresses: do not publish it.
 
 set -euo pipefail
 
-[ $# -ge 2 ] || { sed -n '6,33s/^# \{0,1\}//p' "$0"; exit 2; }
+[ $# -ge 2 ] || { sed -n '6,37s/^# \{0,1\}//p' "$0"; exit 2; }
 role=$1 far=$2 seconds=${3:-3600}
 shift $(($# < 3 ? $# : 3))
 case $role in
@@ -85,25 +89,62 @@ sleep 1
 [ -n "$awake" ] && kill -0 $awake 2>/dev/null ||
   echo "This machine is not kept awake: see that it does not sleep." | tee -a summary.txt
 
+# Each line with the time. A ping that is late in both logs was held up
+# between this machine and its router; in the first alone, further on.
+router=$(ip route show default 2>/dev/null | awk '{ print $3; exit }')
+[ -n "$router" ] || router=$(route -n get default 2>/dev/null | awk '/gateway:/ { print $2 }')
+pings=
+ping -i 0.2 "$far" 2>&1 | stamped >ping-far.log &
+pings=$!
+if [ -n "$router" ]; then
+  ping -i 0.2 "$router" 2>&1 | stamped >ping-router.log &
+  pings="$pings $!"
+fi
+stop_pings() {
+  local one
+  for one in $pings; do
+    # The job is the end of a pipe: its ping ends when nobody reads it.
+    kill "$one" 2>/dev/null || true
+  done
+}
+
 minute=0
 while kill -0 $link 2>/dev/null; do
   sleep 1 || true
   minute=$(((minute + 1) % 60))
   if [ $minute = 20 ]; then
-    { "$anyway" link status || true; way; } 2>&1 | stamped >>status.log
+    { "$anyway" link status || true; way; uptime; } 2>&1 | stamped >>status.log
     tail -n 1 link.log
   fi
 done
 wait $link || true
+stop_pings
 sleep 1
+
+# The slowest pings, and how many took over 50 ms.
+slow() {
+  [ -s "$1" ] || return 0
+  awk -v name="$2" '
+    match($0, /time=[0-9.]+/) {
+      ms = substr($0, RSTART + 5, RLENGTH - 5) + 0
+      count++
+      if (ms > 50) { over++; if (over <= 20) list = list "  " $1 " " ms " ms\n" }
+      if (ms > most) most = ms
+    }
+    END {
+      printf "pings to %s: %d answered, slowest %.0f ms, %d over 50 ms\n%s", name, count, most, over, list
+    }' "$1"
+}
 
 {
   echo "ended $(date)"
   way
   echo
-  grep -E 'error:|messages version|Stopped\.|Recorded' link.log || true
+  grep -E 'error:|Dropout:|messages version|Stopped\.|Recorded' link.log || true
   echo "delay raised: $(grep -c 'Delay raised' link.log || true) times;" \
     "seconds with nothing heard: $(grep -c 'Nothing heard' link.log || true)"
+  slow ping-far.log "the other end"
+  slow ping-router.log "this end's router"
   echo
   echo "What was recorded (the silence at the very end is the other end leaving):"
   if [ -s far.wav ]; then "$check" far.wav 997 | tail -n 40; else echo "nothing"; fi

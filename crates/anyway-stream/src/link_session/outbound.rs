@@ -110,6 +110,8 @@ pub(super) struct Outbound {
     pub sent: AtomicU32,
     pub copies: AtomicU64,
     pub failed: AtomicU64,
+    /// The latest a packet was made since this was last taken, in ns.
+    late: AtomicU64,
     bytes: AtomicU32,
     timestamp: AtomicU32,
 }
@@ -130,6 +132,7 @@ impl Outbound {
             sent: AtomicU32::new(0),
             copies: AtomicU64::new(0),
             failed: AtomicU64::new(0),
+            late: AtomicU64::new(0),
             bytes: AtomicU32::new(0),
             timestamp: AtomicU32::new(0),
         }
@@ -154,6 +157,11 @@ impl Outbound {
         if kept.to.is_some() {
             kept.history.request(now_ns, sequence);
         }
+    }
+
+    /// The latest a packet was made since this was last asked, in ns.
+    pub fn take_late_ns(&self) -> i64 {
+        self.late.swap(0, Ordering::Relaxed) as i64
     }
 
     pub fn dropped_requests(&self) -> u64 {
@@ -267,6 +275,8 @@ impl Outbound {
             }
             next = Some(frame + frames);
             net::sleep_until(due);
+            let late = (net::local_now_ns() - due).max(0) as u64;
+            self.late.fetch_max(late, Ordering::Relaxed);
 
             source.fill(frame, &model, &media, &mut samples);
             let timestamp = media.timestamp(frame);

@@ -119,6 +119,10 @@ struct Lab {
     silent: u64,
     gaps: u64,
     in_gap: bool,
+    /// How late the player reads, in ms: a sound card reads when a frame is
+    /// due, a recorder a little after. And whether it says what it read.
+    reads_late: i64,
+    tells: bool,
     /// Times the player had to move its place in the audio.
     jumps: Vec<(i64, i32)>,
 }
@@ -151,6 +155,8 @@ impl Lab {
             silent: 0,
             gaps: 0,
             in_gap: false,
+            reads_late: 0,
+            tells: true,
             jumps: Vec::new(),
         }
     }
@@ -263,7 +269,7 @@ impl Lab {
         };
         // What was due in the millisecond before.
         let target = media
-            .timestamp_at(model.ptp_ns(self.now))
+            .timestamp_at(model.ptp_ns(self.now - self.reads_late * MS))
             .wrapping_sub(FRAMES);
         let from = *self.playing.get_or_insert(target);
         let off = target.wrapping_sub(from) as i32;
@@ -277,6 +283,9 @@ impl Lab {
         let frames = (FRAMES as i32 + off.clamp(-1, 1)) as u32;
         let mut samples = vec![0f32; frames as usize * 2];
         let mut marks = vec![FrameState::Audio; frames as usize];
+        if self.tells {
+            self.reader.mark_played(from.wrapping_add(frames));
+        }
         self.reader.read_marked(from, &mut samples, &mut marks);
         for (index, frame) in samples.chunks(2).enumerate() {
             let here = marks[index] == FrameState::Audio;
@@ -562,4 +571,69 @@ fn no_format_that_is_taken_needs_more_memory_than_the_defaults_say() {
         }
     }
     assert!(tried > 40, "{tried}");
+}
+
+/// The line holds everything back for this long, and then lets it go.
+fn hold_back(lab: &mut Lab, ms: i64) {
+    let usual = lab.there.delay;
+    for left in (0..ms).rev() {
+        lab.there.delay = usual + left * MS;
+        lab.run(1);
+    }
+    lab.there.delay = usual;
+    lab.run(2_000);
+}
+
+#[test]
+fn a_dropout_is_counted_when_it_is_heard_and_only_then() {
+    // Held back for longer than the delay by 10 ms: a player that reads each
+    // frame when it is due misses some, one that reads 20 ms later none.
+    for (reads_late, tells, heard) in [(0, true, 1), (20, true, 0), (0, false, 1)] {
+        let mut lab = Lab::preset(Way::new(20 * MS), Way::new(20 * MS), Preset::Normal);
+        (lab.reads_late, lab.tells) = (reads_late, tells);
+        lab.run(20_000);
+        let delay = lab.inbound.delay_ns(lab.now).unwrap() / MS;
+        hold_back(&mut lab, delay + 10);
+        let counts = lab.inbound.counts();
+        assert_eq!(lab.gaps, heard, "read {reads_late} ms late");
+        assert_eq!(
+            counts.dropouts, heard,
+            "read {reads_late} ms late: {counts:?}"
+        );
+        assert_eq!(counts.lost, 0, "late, and not lost");
+    }
+}
+
+#[test]
+fn a_player_that_stopped_does_not_stop_the_count() {
+    let mut lab = Lab::preset(Way::new(20 * MS), Way::new(20 * MS), Preset::Normal);
+    lab.run(20_000);
+    // It says nothing any more, and stays where it was.
+    lab.tells = false;
+    lab.run(5_000);
+    let delay = lab.inbound.delay_ns(lab.now).unwrap() / MS;
+    hold_back(&mut lab, delay + 10);
+    assert_eq!(lab.inbound.counts().dropouts, 1);
+}
+
+#[test]
+fn the_margin_is_what_the_latest_packet_left_of_the_delay() {
+    let mut lab = Lab::preset(Way::new(20 * MS), Way::new(20 * MS), Preset::Normal);
+    lab.run(20_000);
+    let margin = |lab: &Lab| lab.inbound.margin_ns(lab.now).unwrap() / MS;
+    let delay = lab.inbound.delay_ns(lab.now).unwrap() / MS;
+    assert!((delay - margin(&lab)).abs() <= 1, "{}", margin(&lab));
+    let usual = lab.there.delay;
+    for left in (0..100).rev() {
+        lab.there.delay = usual + left * MS;
+        lab.run(1);
+    }
+    lab.there.delay = usual;
+    lab.run(500);
+    let left = margin(&lab);
+    assert!((delay - 102..=delay - 98).contains(&left), "{left}");
+    // And it is forgotten.
+    lab.run(3_000);
+    let now = lab.inbound.delay_ns(lab.now).unwrap() / MS;
+    assert!((now - margin(&lab)).abs() <= 1, "{} of {now}", margin(&lab));
 }

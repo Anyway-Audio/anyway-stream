@@ -278,6 +278,10 @@ impl Recorder {
         self.samples
             .resize(frames * self.audio.format.channels as usize, 0.0);
         self.marks.resize(frames, FrameState::Audio);
+        // Said first, so that the link counts as missing what this misses.
+        self.audio
+            .reader
+            .mark_played(from.wrapping_add(frames as u32));
         self.audio
             .reader
             .read_marked(from, &mut self.samples, &mut self.marks);
@@ -340,11 +344,18 @@ fn status_line(status: &LinkStatus) -> String {
             "lost {}, repaired {}, dropouts {}",
             status.lost, status.repaired, status.dropouts
         ));
+        if let Some(margin) = status.margin_ns {
+            parts.push(format!("margin {} ms", ms(margin)));
+        }
         if status.common_time {
             parts.push("common time".into());
         } else if let Some(ppm) = status.far_ppm {
             parts.push(format!("following the other end, {ppm:+.1} ppm"));
         }
+    }
+    // A millisecond or two is ordinary.
+    if status.held_up_ns >= 10_000_000 {
+        parts.push(format!("held up here {} ms", ms(status.held_up_ns)));
     }
     if status.beyond_delay {
         parts.push("audio comes too late for this delay: give a longer one".into());
@@ -512,6 +523,18 @@ pub fn run(command: LinkCommand, interface: Option<Ipv4Addr>, domain: Option<u8>
                 delay / 1_000_000
             );
         }
+        if status.dropouts > last.dropouts {
+            println!(
+                "Dropout: the latest packet came {} ms {} the delay; this end's threads were held \
+                 up {} ms at most",
+                (status.margin_ns.unwrap_or(0).abs() + 500_000) / 1_000_000,
+                match status.margin_ns {
+                    Some(margin) if margin >= 0 => "inside",
+                    _ => "past",
+                },
+                (status.held_up_ns + 500_000) / 1_000_000,
+            );
+        }
         if status.situation.is_some() && (changed || local_now_ns() >= next_line) {
             next_line = local_now_ns() + 1_000_000_000;
             println!("{}", status_line(&status));
@@ -559,10 +582,12 @@ mod tests {
         status.health = Some(Health::Good);
         status.round_trip_ns = Some(40_600_000);
         status.far_ppm = Some(3.1);
+        status.margin_ns = Some(143_200_000);
+        status.held_up_ns = 2_000_000;
         assert_eq!(
             status_line(&status),
             "Studio B | 240 ms | Good | round trip 41 ms | lost 0, repaired 0, dropouts 0 | \
-             following the other end, +3.1 ppm"
+             margin 143 ms | following the other end, +3.1 ppm"
         );
         (status.strangers, status.unread) = (5, 0);
         assert!(status_line(&status).ends_with("| 5 packets from addresses not allowed"));
