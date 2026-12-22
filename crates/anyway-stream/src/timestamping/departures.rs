@@ -241,13 +241,13 @@ impl Departures {
 
     /// For tests: every send call ends this much later, as when the
     /// sending thread loses the processor after its packet has left.
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(any(all(test, target_os = "linux"), feature = "test-hooks"))]
     pub(crate) fn end_sends_late(&self, by_ns: i64) {
         self.late_for_test.store(by_ns, Ordering::Relaxed);
     }
 
     /// For tests: as on a driver that gives no stamps.
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(any(all(test, target_os = "linux"), feature = "test-hooks"))]
     pub(crate) fn withhold_stamps(&self, withhold: bool) {
         self.unstamped_for_test.store(withhold, Ordering::Relaxed);
     }
