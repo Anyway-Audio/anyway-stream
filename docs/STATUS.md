@@ -42,8 +42,7 @@ last three kinds: #93, the Windows card stage 2 and the claim/close fix,
 blocked on finding the cause of a receive stall; #155, an adaptive servo
 and a comparison with phc2sys; #156, the system-clock discipline from
 Anyway Base; #158 and #168, the stream analyzer; #159, the Mac card's
-memory for the console user's engine only; #160 and #162, the
-conformance switch and an AES67 statement; #163, PTP against other
+memory for the console user's engine only; #163, PTP against other
 implementations; #166, `anyway link`; and Dependabot's #133, #134, #136, #171 and #172. The
 repository was recreated; its pull
 requests are numbered from #1 again, and the numbers #38 to #46 in older
@@ -58,8 +57,11 @@ two legs with packets of another size), #164 (departures stamped by the
 kernel), #165 (build attestations, checked by `install.sh`), #167 (the
 three shared crates come from Anyway Base) and, with no crate change,
 #169 (the test jobs run on WarpBuild machines); #173, a grandmaster
-allow-list for `anyway ptp sys`; and #174, the arm `make_servo` needs
-for `anyway-ptp-servo` 0.1.0-beta.9.
+allow-list for `anyway ptp sys`; #174, the arm `make_servo` needs
+for `anyway-ptp-servo` 0.1.0-beta.9; #177, which test jobs run on which
+machines; and, with the release's own pull request, #160 (`--conformance`
+and IEEE 1588's election under `strict`; every Anyway clock's PTP
+identity is new) and #162 (a self-assessed statement for AES67-2023).
 
 Merged between `v0.1.0-beta.6` and `v0.1.0-beta.7`: #128, PTP hardware
 timestamps on Linux; #129, `anyway-ptp-servo`; #137, the shared
@@ -149,14 +151,16 @@ published from `main` by `publish.yml` and tagged `v0.1.0-beta.7` (and
 hardware timestamps on Linux, the servos and `anyway phc`, `anyway ptp
 query`, `Input::probe`, TS-DF and the 125 µs sender timing in CI, the
 network guide, dependencies and MSRV 1.95.
-`0.1.0-beta.8` (DATE) moves `anyway-stream`, `anyway-stream-audio`,
+`0.1.0-beta.8` (2026-12-22) moves `anyway-stream`, `anyway-stream-audio`,
 `anyway-card-bridge` and `anyway-cli` to 0.1.0-beta.8; the Mac card
 crates stay as they are. It is the first release without
 `anyway-stream-proto`, `anyway-dns` and `anyway-ptp-servo`, which Anyway
 Base releases on a line of its own (0.1.0-beta.9 there) and which the
-crates here require by range. It is to be published from `main` by
+crates here require by range, with `anyway-conformance`. It is to be published from `main` by
 `publish.yml` and tagged `v0.1.0-beta.8` on the commit published. Its
-changes: `anyway ptp sys`, PTP's peer delay mechanism and the default
+changes: `--conformance`, new PTP clock identities (grandmaster
+allow-lists must be made again), a self-assessed statement for
+AES67-2023, `anyway ptp sys`, PTP's peer delay mechanism and the default
 profiles, `anyway phc --oscillator`, departures stamped by the kernel,
 ST 2022-7 with packets of another size, SDPoker in CI, and build
 attestations for downloads.

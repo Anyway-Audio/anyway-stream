@@ -33,7 +33,17 @@ share; the first two are frozen.
 The sound cards stay alpha. The path is beta, then release candidates, then
 1.0, which needs ST 2110-30, ST 2022-7 and Windows support.
 
-New in 0.1.0-beta.8 ([CHANGELOG.md](CHANGELOG.md)): `anyway ptp sys`
+**Upgrading to 0.1.0-beta.8 with a grandmaster allow-list:** every
+Anyway clock has a new PTP clock identity, so a list made before names
+the old ones. Read the first note of 0.1.0-beta.8 in
+[CHANGELOG.md](CHANGELOG.md) before you upgrade.
+
+New in 0.1.0-beta.8 ([CHANGELOG.md](CHANGELOG.md)): `--conformance`,
+which turns our departures from the standards off one by one or all at
+once (`strict`), and says which it cannot turn off yet; a statement for
+AES67-2023, requirement by requirement, which is our own assessment and
+no certificate ([docs/conformance/aes67.md](docs/conformance/aes67.md));
+`anyway ptp sys`
 sets the system clock from a PTP leader (ptp4l's role), with a step
 guard and a grandmaster allow-list; PTP's peer delay mechanism (P2P) and IEEE 1588's default
 profiles; `anyway phc --oscillator`; departures stamped by the kernel
@@ -42,8 +52,8 @@ merges when its packets are another size than its description says;
 every stream shape's description passes AMWA SDPoker in CI; and a
 download can be checked against who built it
 ([docs/verifying-downloads.md](docs/verifying-downloads.md)). The three
-shared crates are released from Anyway Base now and required by range,
-no longer with `=`.
+shared crates and `anyway-conformance` are released from Anyway Base and
+required by range, no longer with `=`.
 
 ## Install
 

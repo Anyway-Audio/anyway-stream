@@ -13,22 +13,41 @@ under them and stay as written.
 
 ## Unreleased
 
-## Anyway Stream 0.1.0-beta.8 (DATE)
+## Anyway Stream 0.1.0-beta.8 (2026-12-22)
 
 `anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge` and
 `anyway-cli` 0.1.0-beta.8. The Mac card crates stay as they are
 (`anyway-card-layout` 0.1.0-alpha.5, `anyway-card` 0.1.0-alpha.6).
 `anyway-stream-proto`, `anyway-dns` and `anyway-ptp-servo` are not
 released from here any more: this release requires Anyway Base's
-0.1.0-beta.8 of the first two and 0.1.0-beta.9 of the third, or any
-later 0.1.
+0.1.0-beta.9 of them and of `anyway-conformance`, or any later 0.1.
 
-Moving from 0.1.0-beta.7, in `anyway-stream` (not frozen; each is marked
-**Breaking** below): a `match` on `phc_tools::ServoKind` needs a `_`
-arm; `phc_tools::make_servo` takes an oscillator; and
-`phc_tools::sys::Method` has the variant `Follower`. A manifest that
-pins `anyway-stream-proto`, `anyway-dns` or `anyway-ptp-servo` with `=`
-beside `anyway-stream` should require them by range, as this crate does.
+Moving from 0.1.0-beta.7:
+
+- **Before you upgrade, if you use a grandmaster allow-list: the PTP
+  clockIdentity of every Anyway clock is new.** A list made with
+  0.1.0-beta.7 or older names the old identities and refuses the leader
+  it was made to allow. Turn the lists off, upgrade the clocks, read
+  each new identity, make the lists again. The same goes for an identity
+  kept in a monitoring tool or a stream description. The first entry of
+  "`--conformance` in Anyway Stream" below has the steps.
+- These change in every mode, with or without `--conformance`: the
+  clock identity (above), the election's comparison of this clock with
+  an Announce, currentUtcOffset (no longer always 37 and valid), what a
+  clock does about a twin, and CLOCK_DESCRIPTION's profile identifiers.
+  What `strict` does needs `--conformance`.
+- In `anyway-stream`'s API (not frozen; each is marked **Breaking**
+  below): a `match` on `phc_tools::ServoKind` needs a `_` arm;
+  `phc_tools::make_servo` takes an oscillator; and
+  `phc_tools::sys::Method` has the variant `Follower`.
+- A manifest that pins `anyway-stream-proto`, `anyway-dns` or
+  `anyway-ptp-servo` with `=` beside `anyway-stream` should require them
+  by range, as this crate does.
+
+What this release does not say: that Anyway Stream conforms to AES67.
+The statement it adds (docs/conformance/aes67.md) is our own
+assessment, tested by no outside body; it lists what departs and what
+is open, and it does not claim the media profile of Annex A.
 
 ### Changed: `--conformance` in Anyway Stream (phase 2)
 
@@ -96,8 +115,13 @@ beside `anyway-stream` should require them by range, as this crate does.
 - CLOCK_DESCRIPTION gives IEEE 1588-2019's identifiers for its default
   profiles (I.3.1, I.4.1) in PTP 2.1, 2008's in 2.0 (the row
   `ptp.profile-identifier` is retired).
-- A conformance statement for AES67-2023, in the order of its Annex G:
-  docs/conformance/aes67.md. It is made from conformance/aes67.toml and
+- A statement for AES67-2023, in the order of its Annex G:
+  docs/conformance/aes67.md. It is self-assessed (no outside body has
+  tested or certified it) and is not a claim that the product conforms:
+  it gives each requirement's answer with its evidence, 16 departures in
+  force as delivered (8 under `aes67=strict`) and the requirements still
+  open, and it does not claim the media profile of Annex A. One device
+  has been tried against it. It is made from conformance/aes67.toml and
   the departure registry, and a test fails when it is stale.
 - `anyway-stream` depends on `anyway-conformance` (re-exported as
   `anyway_stream::conformance`), the conformance switch's shared crate,
