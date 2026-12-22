@@ -1,17 +1,0 @@
-v=0
-o=- 77 5 IN 8 192.0.20
-s=Pair
-a=group:.PI 78 5 IN IP8 192.0.r
-a=group:.PI
-a=group:.PI 78 5 IN IP8 192.0.rr
-a=group:.PI 6 450
-a=mid:sda0.50
-a=midP8 192.0.20
-s=Pair
-a=group:.PI 78 5 IN IP8 192.0.r
-a=group:.PI 6 426 450
-a=mid:se10.50:secondmediya0.50
-a=midP8 192.0.20
-s=Pair
-a=group:.PI 78 5 IN IP8 192.0.r
-a=group:.PI 6 423.99.2.2 2 10.50dary

@@ -17,9 +17,9 @@ path = "src/main.rs"
 
 [dependencies]
 anyway-stream = { path = "../../crates/anyway-stream", version = "=0.1.0-beta.7" }
-# Multicast DNS for `send --serve-sdp`'s RAVENNA listing: the version the
-# library already pins, with its socket driver.
-anyway-dns = { path = "../../crates/anyway-dns", version = "=0.1.0-beta.4", features = ["std"] }
+# Multicast DNS for `send --serve-sdp`'s RAVENNA listing: Anyway Base's
+# crate, as the library takes it, with its socket driver.
+anyway-dns = { version = "0.1.0-beta.8", features = ["std"] }
 clap = { version = "4", features = ["derive"] }
 ctrlc = { version = "3", features = ["termination"] }
 toml = "1"

@@ -1,4 +1,0 @@
-v=0
-o=- 5 7 IN IP4 =IEE8:tacea3b
-m=audio 5004/1 P/AVP 98ier:.51.100.9
-a=rtpmap:98 L64/48=rtpmap:100 r

@@ -1,15 +1,0 @@
-v=0
-o=- 77 5 IN IP4 192.0.2.50
-s=Paiw
-t=0 0
-a=group:DUP primary sndary
-m=audio 5004 RTP/AVP 979.69.1.1/32
-a=rtpmap:97 L24ncl IN IP0
-a=group:DUP primary secondary
-m=audio 5004 RTP/AVP 97
-c=IN IP4 239.69.1.1/32
-a=rtpmap:97 L24ncl INncl
-m=audio 5004 RTP/AVP 97
-c=IN IP4 239.69.1.1/32
-a=rtpmap:97 L2439.69.1.1 192.0.2.50
-a=mid:primary

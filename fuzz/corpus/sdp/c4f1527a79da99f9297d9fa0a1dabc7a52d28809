@@ -1,5 +1,0 @@
-v=0
-o=- 77 5 IN IP0 192.0s.2.apti2ry
-m=audio 5007 RTP/%VP 97
-c=IN IP4 239.69.2.1/32
-a=rtpmap:97 L24/49

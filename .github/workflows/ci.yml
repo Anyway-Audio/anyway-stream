@@ -84,14 +84,11 @@ jobs:
         with:
           toolchain: stable
           components: rustfmt, clippy
-          # A target with no standard library, to build anyway-dns and
-          # anyway-stream-proto on.
-          targets: thumbv7em-none-eabihf
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       # By package: `--all` would also take in macos-driver/, which is
       # another workspace (see the macOS job).
       - name: Format
-        run: cargo fmt --check -p anyway-dns -p anyway-stream-proto -p anyway-ptp-servo -p anyway-stream -p anyway-stream-audio -p anyway-cli -p anyway-card-bridge -p anyway-bench -p anyway-wincapture
+        run: cargo fmt --check -p anyway-stream -p anyway-stream-audio -p anyway-cli -p anyway-card-bridge -p anyway-bench -p anyway-wincapture
       - name: Lints
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Lints, with the PipeWire card
@@ -99,7 +96,6 @@ jobs:
       - name: Lints, with the test hooks
         run: |
           cargo clippy -p anyway-stream --all-targets --features test-hooks -- -D warnings
-          cargo clippy -p anyway-dns --all-targets --features test-hooks -- -D warnings
           cargo clippy -p anyway-stream-audio --all-targets --features test-hooks -- -D warnings
           cargo clippy -p anyway-bench --all-targets --features test-hooks -- -D warnings
           cargo clippy -p anyway-card-bridge --all-targets --features test-hooks -- -D warnings
@@ -146,10 +142,6 @@ jobs:
           cargo test -p anyway-card-bridge --features test-hooks --test rt_no_alloc -- $CI_LONG_SKIPS
         env:
           ANYWAY_STREAM_TEST_INTERFACE: 127.0.0.1
-      # Every one of the 2^32 binary32 patterns through the F32 wire rules
-      # (anyway-stream-proto's pcm), in release: about 11 s.
-      - name: F32 wire rules, every pattern
-        run: cargo test -p anyway-stream-proto --release --lib -- --ignored --exact pcm::tests::f32_every_pattern
       # Every pair of rates through the playout's resampler (halfbands and
       # kernel), flat to 20 kHz and no alias below it, in release: the debug
       # test run has only the hardest pairs.
@@ -169,8 +161,9 @@ jobs:
       # ports, a group of their own, multicast time to live 0), about 35 s.
       # With ANYWAY_STREAM_PTP_TESTS=1 they fail, not skip, if loopback
       # multicast does not work here.
-      # Then multicast DNS drivers the same way (anyway-dns's driver, and
-      # RavennaBrowser on it), about 20 s: loopback only, 239.255.83.x and
+      # Then the RAVENNA browser on anyway-dns's multicast DNS driver the
+      # same way (the driver's own loopback tests run in Anyway Base's CI),
+      # about 10 s: loopback only, 239.255.83.x and
       # ports 47300 and up, never 224.0.0.251 or 5353, time to live 0. With
       # ANYWAY_STREAM_MDNS_TESTS=1 they fail, not skip.
       # Then anyway-bench's two roles in one process on loopback, PTP
@@ -196,7 +189,6 @@ jobs:
           cargo test -p anyway-stream --features test-hooks --test send_no_alloc_clock -- --ignored --nocapture
           cargo test -p anyway-card-bridge --features test-hooks --test rt_no_alloc -- --ignored --nocapture
           cargo test -p anyway-stream --features test-hooks --test send_two_legs -- --ignored --nocapture
-          cargo test -p anyway-dns --features test-hooks --test driver_loopback -- --include-ignored --nocapture
           cargo test -p anyway-stream --features test-hooks --test ravenna_loopback -- --ignored --nocapture
           # A pull request runs the bench's quick plan only (about 20 s of
           # the 106 s) and not the sync-failure run (124 s).
@@ -253,20 +245,10 @@ jobs:
           cargo test -p anyway-stream --lib a_veth_pair_stamps_in_software_both_ways -- --ignored --nocapture
           cargo test -p anyway-stream --test hardware_timestamps -- --ignored --nocapture
           ip link del anyway-va
-      # A Cortex-M4F target has no `std`, so a `std` use in either crate
-      # (or in a dependency it gains) fails the build. Both need `alloc`.
-      # anyway-ptp-servo's servos need neither `std` nor `alloc`.
-      - name: anyway-dns, anyway-stream-proto and anyway-ptp-servo build without the standard library
-        run: cargo build -p anyway-dns -p anyway-stream-proto -p anyway-ptp-servo --target thumbv7em-none-eabihf --no-default-features
       # Every published crate that builds here, each with the features it
-      # documents (anyway-dns with and without `std`; the command with
-      # the PipeWire card). The card bridge has its own step below.
+      # documents (the command with the PipeWire card). The card bridge has its own step below.
       - name: Docs
         run: |
-          cargo doc -p anyway-stream-proto --no-deps
-          cargo doc -p anyway-ptp-servo --no-deps
-          cargo doc -p anyway-dns --no-deps
-          cargo doc -p anyway-dns --no-deps --features std
           cargo doc -p anyway-stream --no-deps
           cargo doc -p anyway-stream-audio --no-deps
           cargo doc -p anyway-cli --no-deps --features pipewire
@@ -327,23 +309,6 @@ jobs:
           --skip the_announcements_are_heard_on_the_wire
           --skip a_sender_restarted_in_another_format_ends_the_session
           $CI_LONG_SKIPS
-      # anyway-dns's driver on loopback, as the Linux job runs it: XNU's
-      # IP_PKTINFO, joins and IP_MULTICAST_IF by address, on lo0 only, a
-      # group 239.255.83.x and ports 47300 and up of the tests' own
-      # (never 224.0.0.251 or 5353), multicast time to live 0. Not yet
-      # known to work on GitHub's macOS runners (they refuse to send
-      # multicast on a real interface; loopback is untried there): if it
-      # fails, the job fails, and says so.
-      - name: mDNS drivers on loopback
-        # Also after an earlier step failed (the job stays failed); not if cancelled.
-        if: ${{ !cancelled() }}
-        continue-on-error: false
-        env:
-          ANYWAY_STREAM_MDNS_TESTS: "1"
-        run: >
-          cargo test -p anyway-dns --features test-hooks --test driver_loopback --
-          --include-ignored --nocapture
-          || { echo "::error::anyway-dns driver_loopback failed on macOS loopback (lo0, TTL 0): see the output above"; exit 1; }
       - name: Docs, the card bridge
         run: |
           cargo doc -p anyway-card-bridge --no-deps
@@ -363,8 +328,7 @@ jobs:
         run: sh macos-driver/tests/install_sandbox.sh
 
   # Windows (#25). It builds and lints, for Windows, every package of this
-  # workspace that Windows can build: anyway-stream-proto, anyway-dns (with
-  # and without `std`), anyway-stream, anyway-stream-audio (cpal's WASAPI host),
+  # workspace that Windows can build: anyway-stream, anyway-stream-audio (cpal's WASAPI host),
   # anyway-card-bridge (a dependency of the command; its card is macOS
   # only and compiles away), the `anyway` command without its PipeWire
   # card (a Linux feature) and without the Mac card (a macOS dependency,
@@ -399,21 +363,15 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Lints
-        run: cargo clippy -p anyway-stream-proto -p anyway-ptp-servo -p anyway-dns -p anyway-stream -p anyway-stream-audio -p anyway-card-bridge -p anyway-cli -p anyway-bench --all-targets -- -D warnings
-      # On its own, so that `std` is not switched on by anyway-stream's use of it.
-      - name: Lints, anyway-dns without the standard library
-        run: cargo clippy -p anyway-dns --all-targets -- -D warnings
+        run: cargo clippy -p anyway-stream -p anyway-stream-audio -p anyway-card-bridge -p anyway-cli -p anyway-bench --all-targets -- -D warnings
       - name: Lints, with the test hooks
         run: |
           cargo clippy -p anyway-stream --all-targets --features test-hooks -- -D warnings
-          cargo clippy -p anyway-dns --all-targets --features test-hooks -- -D warnings
           cargo clippy -p anyway-stream-audio --all-targets --features test-hooks -- -D warnings
           cargo clippy -p anyway-bench --all-targets --features test-hooks -- -D warnings
           cargo clippy -p anyway-card-bridge --all-targets --features test-hooks -- -D warnings
       - name: Build
-        run: cargo build -p anyway-stream-proto -p anyway-ptp-servo -p anyway-dns -p anyway-stream -p anyway-stream-audio -p anyway-card-bridge -p anyway-cli -p anyway-bench
-      - name: anyway-dns builds without the standard library
-        run: cargo build -p anyway-dns
+        run: cargo build -p anyway-stream -p anyway-stream-audio -p anyway-card-bridge -p anyway-cli -p anyway-bench
       # Each test step runs even after another failed (the job still
       # fails), so one run shows every failure.
       # The three tests whose answers on Windows are worth reading, with
@@ -500,7 +458,6 @@ jobs:
           cargo test -p anyway-stream --features test-hooks --test peer_delay -- --ignored --nocapture two_clocks_on_p2p_ports_lock_on_loopback
           cargo test -p anyway-stream --features test-hooks --test send_no_alloc_clock -- --ignored --nocapture
           cargo test -p anyway-stream --features test-hooks --test send_two_legs -- --ignored --nocapture
-          cargo test -p anyway-dns --features test-hooks --test driver_loopback -- --include-ignored --nocapture
           cargo test -p anyway-stream --features test-hooks --test ravenna_loopback -- --ignored --nocapture
           if [ "$CI_SUITE" = full ]; then
             cargo test -p anyway-bench --features test-hooks --test loopback -- --ignored --nocapture --test-threads=1
@@ -508,7 +465,9 @@ jobs:
             cargo test -p anyway-bench --features test-hooks --test loopback -- --ignored --nocapture --exact a_quick_plan_on_loopback_passes_with_every_sample_exact
           fi
 
-  # A cargo-fuzz target for each parser of network input (fuzz/README.md),
+  # A cargo-fuzz target for each piece of code that interprets network
+  # input statefully (fuzz/README.md; the parsers' own targets are in
+  # Anyway Base's repository, with the parsers),
   # built and run on the seed corpus: 60 s each in the full suite, 10 s
   # each on a pull request (fuzz-nightly.yml runs 300 s each nightly). The
   # job's name is not a required check. Nightly Rust and cargo-fuzz
@@ -544,7 +503,7 @@ jobs:
         env:
           SECONDS_EACH: ${{ github.event_name == 'pull_request' && '10' || '60' }}
         run: |
-          for target in rtp sdp sap ptp ptp_management ptp_peer_delay rtsp describe_request dns_wire dns_message pcm_decode am824_reader receiver; do
+          for target in ptp_management ptp_peer_delay describe_request am824_reader receiver; do
             mkdir -p "$RUNNER_TEMP/corpus/$target"
             cargo +nightly-2026-12-01 fuzz run "$target" "$RUNNER_TEMP/corpus/$target" "corpus/$target" -- -max_total_time="$SECONDS_EACH"
           done
@@ -673,8 +632,8 @@ jobs:
         run: scripts/check-deprecations.sh
 
   # Each published crate builds on the rust-version it declares: 1.95 for
-  # the workspace (`rust-version` in Cargo.toml's [workspace.package]) and
-  # for anyway-dns (its own manifest). Every feature and every target, the
+  # the workspace (`rust-version` in Cargo.toml's [workspace.package]).
+  # Every feature and every target, the
   # PipeWire card included. Not covered here: the macos-driver/ workspace,
   # whose crates declare no rust-version (anyway-card-layout and
   # anyway-card are checked on 1.95 in the macOS MSRV job only as
@@ -701,7 +660,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
         with:
           toolchain: "1.95"
-          targets: thumbv7em-none-eabihf
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       # The manifests, these jobs and the six-month rule agree (CONTRIBUTING.md,
       # "Minimum supported Rust version").
@@ -712,13 +670,6 @@ jobs:
       # `+` overrides rust-toolchain.toml's `stable`.
       - name: The workspace on 1.95, every feature and target
         run: cargo +1.95 check --workspace --all-targets --all-features
-      - name: anyway-dns on 1.95, with and without the standard library
-        run: |
-          cargo +1.95 check -p anyway-dns --all-targets --all-features
-          cargo +1.95 check -p anyway-dns --all-targets
-          cargo +1.95 check -p anyway-dns --target thumbv7em-none-eabihf
-      - name: anyway-stream-proto on 1.95, without the standard library
-        run: cargo +1.95 check -p anyway-stream-proto --target thumbv7em-none-eabihf
 
   # cargo-deny against deny.toml, for both workspaces: advisories
   # (RustSec: a vulnerability, an unmaintained or unsound crate, a yanked
@@ -786,25 +737,24 @@ jobs:
       - name: cargo clippy (libraries, every feature)
         run: |
           for target in aarch64-apple-ios aarch64-apple-ios-sim; do
-            cargo clippy --target "$target" -p anyway-stream-proto -p anyway-dns -p anyway-stream -p anyway-stream-audio --all-features -- -D warnings
+            cargo clippy --target "$target" -p anyway-stream -p anyway-stream-audio --all-features -- -D warnings
           done
 
   # cargo-semver-checks against the last version of each published library
   # crate on crates.io (scripts/semver-report.sh says which and why).
-  # BLOCKING for anyway-stream-proto and anyway-dns, the two crates whose API
-  # is frozen at beta 1, once the crate's version is a beta or later and so
-  # is its baseline's (the latest on crates.io): between alphas, and for
-  # the first beta (whose baseline is an alpha), any change is allowed, so
-  # a break found is a warning. The other crates only report. A check that
-  # could not run (the tool, a build, crates.io) fails the job, so a broken
-  # tool is never read as "nothing found". The run's summary has a row for
-  # each crate: its version here, its baseline and the result. From the
-  # release candidates, set SEMVER_BLOCKING in the step below to the stable
-  # crates (see scripts/semver-report.sh) so that anyway-stream and
-  # anyway-stream-audio block too; the baseline is the latest version on
+  # A report for now: the two crates whose API is frozen,
+  # anyway-stream-proto and anyway-dns, moved to Anyway Base
+  # (https://github.com/Anyway-Audio/anyway-base), whose own "Semver" job
+  # blocks for them. A check that could not run (the tool, a build,
+  # crates.io) fails the job, so a broken tool is never read as "nothing
+  # found". The run's summary has a row for each crate: its version here,
+  # its baseline and the result. From the release candidates, set
+  # SEMVER_BLOCKING in the step below to the stable crates (see
+  # scripts/semver-report.sh) so that anyway-stream and
+  # anyway-stream-audio block; the baseline is the latest version on
   # crates.io, which is the last beta until a release candidate is out.
-  # The job name below keeps the old crate names: it is a required check, and
-  # the owner renames it with the ruleset, last (design 4.2).
+  # The job name below still names the two crates that moved: it is a
+  # required check, and it is renamed with the ruleset, in one change.
   semver:
     name: Semver (blocking for anyway-stream-proto and anyway-dns from beta)
     runs-on: ubuntu-latest

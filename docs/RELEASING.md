@@ -70,8 +70,8 @@ uploads.
 
 | New crate | Where | Version line | Old name, latest on crates.io | To publish first |
 |---|---|---|---|---|
-| `anyway-dns` | `crates/anyway-dns` | its own (`version` in its Cargo.toml): released only when it changes, because Anyway Stream and Anyway Control both pin it | `paradiso-dns` 0.1.0-beta.1 | 0.1.0-beta.2 (differs: Windows driver work) |
-| `anyway-stream-proto` | `crates/anyway-stream-proto` | its own: held at the last published version until it changes | `paradiso-proto` 0.1.0-beta.2 | 0.1.0-beta.3 (differs: additions, licence) |
+| `anyway-dns` | moved to Anyway Base on 2026-12-22 (was `crates/anyway-dns`) | was its own (`version` in its Cargo.toml) | `paradiso-dns` 0.1.0-beta.1 | 0.1.0-beta.2 (differs: Windows driver work) |
+| `anyway-stream-proto` | moved to Anyway Base on 2026-12-22 (was `crates/anyway-stream-proto`) | was its own | `paradiso-proto` 0.1.0-beta.2 | 0.1.0-beta.3 (differs: additions, licence) |
 | `anyway-stream` | `crates/anyway-stream` | the workspace's (`[workspace.package] version`) | `paradiso` 0.1.0-beta.2 | 0.1.0-beta.3 |
 | `anyway-stream-audio` | `crates/anyway-stream-audio` | the workspace's | `paradiso-audio` 0.1.0-beta.2 | 0.1.0-beta.3 |
 | `anyway-card-layout` | `macos-driver/layout` | its own (macos-driver/ is a workspace of its own) | `paradiso-card-layout` 0.1.0-alpha.4 | 0.1.0-alpha.5 (differs: rename, layout version 2, licence) |
@@ -89,6 +89,18 @@ it, with its trusted publisher set; on the workspace's line);
 dependencies and MSRV only),
 `anyway-card-layout` 0.1.0-alpha.5 and `anyway-card` 0.1.0-alpha.6.
 
+**Since 2026-12-22 `anyway-dns`, `anyway-stream-proto` and
+`anyway-ptp-servo` are released from Anyway Base**
+(https://github.com/Anyway-Audio/anyway-base, its RELEASING.md), on one version
+line of their own, starting at 0.1.0-beta.8. They are not published from
+this repository any more, and their trusted publishers on crates.io name
+that repository. The crates here require them by an ordinary requirement
+(`"0.1.0-beta.8"`: that version or any later 0.1), never `=`, so a
+release of Anyway Base needs no release and no pin change here;
+`Cargo.lock` takes a newer one when `cargo update` or Dependabot moves
+it. A release here needs every Anyway Base version it requires to be on
+crates.io first, and no `[patch]` in any manifest.
+
 The two Mac crates also differ from the old ones (rename, layout version 2,
 licence), so they take the next alpha numbers, as the project manager ruled.
 
@@ -100,18 +112,14 @@ Not published (`publish = false`): `anyway-bench`, `anyway-card-plugin`,
 Each crate is published after every crate it depends on, read from the
 Cargo.toml files:
 
-1. `anyway-dns`: depends on none of the project's crates.
-2. `anyway-stream-proto`: on `anyway-dns`.
-3. `anyway-ptp-servo`: depends on none of the project's crates (first
-   published at the next release: a new name on crates.io).
-4. `anyway-stream`: on `anyway-stream-proto`, `anyway-dns` and `anyway-ptp-servo`,
-   and, for its feature `analyzer`, on `anyway-analyzer`, which is
-   released from Anyway Base (Anyway-Audio/anyway-base), not here. Until
-   Base has released it, `anyway-stream` takes it from Base's git
-   repository and cannot be published.
-5. `anyway-stream-audio`: on `anyway-stream`.
-6. `anyway-card-layout`: on none (from macos-driver/).
-7. `anyway-card`: on `anyway-card-layout` (from macos-driver/).
+1. `anyway-stream`: on Anyway Base's `anyway-stream-proto`, `anyway-dns`
+   and `anyway-ptp-servo`, which are on crates.io already (see above);
+   and, for its feature `analyzer`, on Anyway Base's `anyway-analyzer`.
+   Until Base has released that one, `anyway-stream` takes it from
+   Base's git repository and cannot be published.
+2. `anyway-stream-audio`: on `anyway-stream`.
+3. `anyway-card-layout`: on none (from macos-driver/).
+4. `anyway-card`: on `anyway-card-layout` (from macos-driver/).
 8. `anyway-card-bridge`: on `anyway-stream`, and on `anyway-card` on macOS.
 9. `anyway-cli`: on `anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge`,
    and on `anyway-card` on macOS; and on `anyway-analyzer`, which is
@@ -147,15 +155,13 @@ A version bump moves:
 - `anyway-card`'s version in `macos-driver/card/Cargo.toml`, kept equal
   to the workspace's, and its pins (in `crates/anyway-card-bridge`,
   `tools/anyway-cli`, `macos-driver/tool`);
-- an own line (`anyway-dns`, `anyway-stream-proto`, `anyway-card-layout`):
-  its own `version`, and its pins (`anyway-dns` in `crates/anyway-stream-proto`
-  and `crates/anyway-stream`; `anyway-stream-proto` in `crates/anyway-stream`;
-  `anyway-card-layout` in `macos-driver/card` and `macos-driver/plugin`);
+- an own line (`anyway-card-layout`): its own `version`, and its pins
+  (in `macos-driver/card` and `macos-driver/plugin`);
 - `Cargo.lock` and `macos-driver/Cargo.lock` (`cargo update -w`, and in
   macos-driver/ `cargo update -w`).
 
-`git grep -n 'version = "=' -- '*Cargo.toml'` lists every pin. Anyway
-Control pins `anyway-dns` too: a new `anyway-dns` is a change there.
+`git grep -n 'version = "=' -- '*Cargo.toml'` lists every pin. The crates
+of Anyway Base are not pinned (see "Since 2026-12-22" above).
 
 ## Before publishing
 
@@ -181,8 +187,8 @@ On the release commit, on `main` with CI green:
 3. The dry run, crate by crate in the order above, each after the one
    before is on crates.io:
 
-       cargo publish --dry-run -p anyway-dns
-       cargo publish --dry-run -p anyway-stream-proto
+       cargo publish --dry-run -p anyway-stream
+       cargo publish --dry-run -p anyway-stream-audio
        ...
        cargo publish --dry-run --manifest-path macos-driver/card/Cargo.toml
 

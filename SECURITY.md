@@ -17,7 +17,10 @@ your own network's addresses, host names and clock identities first.
 ## In scope
 
 - Every parser fed by the network: RTP, SDP, SAP, PTP, RTSP, DNS and
-  multicast DNS, in `anyway-stream-proto`, `anyway-dns` and `anyway-stream`.
+  multicast DNS, in `anyway-stream` and in the crates it reads them with,
+  `anyway-stream-proto` and `anyway-dns` (those two are in Anyway Base's
+  repository, https://github.com/Anyway-Audio/anyway-base; a report here or
+  there reaches the same maintainer).
 - Anything reachable from the local network while an `anyway` command
   runs: a panic, a hang, unbounded memory or CPU, reading or writing
   outside a buffer, or a packet that makes Anyway Stream send what it should

@@ -1,7 +1,0 @@
-v=0
-o=- 77 5 IN IP8 192.0.20
-s=Pair
-a=group:.PI r
-a=group:.PI
-a=group:.PI 6IN2 r
-a=group:.PI 7 45

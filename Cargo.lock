@@ -135,7 +135,7 @@ name = "anyway-analyzer"
 version = "0.1.0-beta.8"
 source = "git+https://github.com/Anyway-Audio/anyway-base?rev=8a6fc9abf54fd64e36bc74149d26cadba8a68091#8a6fc9abf54fd64e36bc74149d26cadba8a68091"
 dependencies = [
- "anyway-stream-proto 0.1.0-beta.8",
+ "anyway-stream-proto",
  "pcap-file",
  "serde",
 ]
@@ -181,7 +181,7 @@ dependencies = [
  "anyway-analyzer",
  "anyway-card",
  "anyway-card-bridge",
- "anyway-dns 0.1.0-beta.4",
+ "anyway-dns",
  "anyway-stream",
  "anyway-stream-audio",
  "clap",
@@ -196,7 +196,9 @@ dependencies = [
 
 [[package]]
 name = "anyway-dns"
-version = "0.1.0-beta.4"
+version = "0.1.0-beta.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5f43eca76942f92c689595a59ddc77b10e8f7c0690bfe58deb50c37e8b513ea6"
 dependencies = [
  "if-addrs",
  "libc",
@@ -205,13 +207,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "anyway-dns"
-version = "0.1.0-beta.8"
-source = "git+https://github.com/Anyway-Audio/anyway-base?rev=8a6fc9abf54fd64e36bc74149d26cadba8a68091#8a6fc9abf54fd64e36bc74149d26cadba8a68091"
-
-[[package]]
 name = "anyway-ptp-servo"
-version = "0.1.0-beta.7"
+version = "0.1.0-beta.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "563da4c6a4d6ab1573388b6ea54547983d77a191b92e3c782d5d103e473b530e"
 
 [[package]]
 name = "anyway-stream"
@@ -220,9 +219,9 @@ dependencies = [
  "aes",
  "aes-gcm",
  "anyway-analyzer",
- "anyway-dns 0.1.0-beta.4",
+ "anyway-dns",
  "anyway-ptp-servo",
- "anyway-stream-proto 0.1.0-beta.7",
+ "anyway-stream-proto",
  "getrandom",
  "hkdf",
  "hmac",
@@ -245,17 +244,11 @@ dependencies = [
 
 [[package]]
 name = "anyway-stream-proto"
-version = "0.1.0-beta.7"
-dependencies = [
- "anyway-dns 0.1.0-beta.4",
-]
-
-[[package]]
-name = "anyway-stream-proto"
 version = "0.1.0-beta.8"
-source = "git+https://github.com/Anyway-Audio/anyway-base?rev=8a6fc9abf54fd64e36bc74149d26cadba8a68091#8a6fc9abf54fd64e36bc74149d26cadba8a68091"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "31b5f8f9cae8e198d8dfb29281795ae2d461e53af7e915293543f3bb2a213280"
 dependencies = [
- "anyway-dns 0.1.0-beta.8",
+ "anyway-dns",
 ]
 
 [[package]]

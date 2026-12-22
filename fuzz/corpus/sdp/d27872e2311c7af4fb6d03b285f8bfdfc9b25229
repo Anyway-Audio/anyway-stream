@@ -1,40 +1,0 @@
-v=0
-o=- 77 5 IN IP4 192.0.2.50
-s=Pair
-t=0 0
-a=group:DUP primary secondary
-m=audio 2502 RTP/AVP 97
-c=IN IP4 239.69.1.1/32
-a=rtpmap:97 L24/48000/2
-a=ptime:11000
-a=source-filo 5004 RTP/IVP =rtpmap:97 L24/4804 souerc-filter23
-a=pti
-a=ts-refclk:ptp=IEEE1588-2008:00-1D-C1-FF-+2
-a=ptime:11FE-12-p:DUP primery IP4 192.0.2.50
-s=Pair
-t=0 0
-a=group:DUP primary secondary
-m=audio 2502 RTP/AVP 97
-c=IN IP4 239.69.1.1/32
-a=rtpmap:97 L24/48000/2
-a=ptime:110ap:97 L24/4804 23
-a=pti
-a=ts-refclk:ptp=IEEE1588-2008:00-1D-C1-FF-+2
-a=ptime:11FE-12-py
-m=audio 2502 RTP/AVP 97
-c=IN IP4 239.69.1.1/32
-a=rtpmap:97 L24/48000/2
-a=ptimrce-filo 5004 RTP/AVP =rtpmap:97 L24/4804 23
-a=pti
-a=ts-refclk:ptp=IEEE1588-2008:00-1D-C1-FF-+2
-a=ptime:11FE-12-33a=98.51.100.50
-a=midsecondary
-m=audio 2502 RTP/AVP 97
-c=IN IP4 239.69.1.1/32
-a=rtpmap:97 L24/48000/2
-a=ptime:11000
-a=sortpmap:97 L24/4804 23
-a=pti
-a=ts-refclk:ptp=IEEE1588-2008:00-1D-C1-FF-+2
-a=ptime:11FE-12-34a=98.51.100.50
-a=mid:secondaryondary

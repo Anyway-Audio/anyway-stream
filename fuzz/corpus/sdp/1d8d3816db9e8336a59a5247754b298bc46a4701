@@ -1,6 +1,0 @@
-v=0
-o=- 5 7 IN IP4 1rate=48000/1
-m=audio 5004/1 RTP/AVP 98 I
-a=r
-a=rtpmap:98 L12/4
-a=1

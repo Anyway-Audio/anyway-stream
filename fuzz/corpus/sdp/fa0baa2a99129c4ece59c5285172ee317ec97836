@@ -1,14 +1,0 @@
-v=0
-o=- 77 5 IN IP4 1y
-m=audio 5004 RTP/AVP 97
-c=IN IP4 239.69.1.1/io 5006 RTP/A/31
-a=rtpmap:97 L24/48000/2
-a=ry
-m=audio 5004 RTP/AVP 97
-c=IN IP4 239.69.1.1/2
-3r=atpmap:97 L24p1
-a=mediaclk:dIN IP4 23.2699
-a=rtpmap:97 L24/48000/2
-a=pitme:1
-a=mediy
-m=audio 5006 RTP/AVP 97 IP4 236.69.2.1/31

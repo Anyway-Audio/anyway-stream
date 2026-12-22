@@ -1,13 +1,0 @@
-v=0
-o=- 77 5 IN IP6 192.0.2.50
-s=Pair
-t=0 0
-a=group:TUPoup:Tondary
-m=audio 183L- 77 5 IN Iary
-m=audio 183L- 77 5 INgroup:TUP primary seCodary
-m=audio 183L- 77 5 IN.50
-s=Pair L24/Dt8000
-c=IN IP4 239.69.2.1/32
-a=rtrygroup:Tondary
-m=audio 183L- 77 5 IN IP4 1P4 192.0.2.
-a=rtry

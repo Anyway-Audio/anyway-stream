@@ -12,11 +12,18 @@ categories.workspace = true
 readme = "../../README.md"
 
 [dependencies]
-anyway-stream-proto = { path = "../anyway-stream-proto", version = "=0.1.0-beta.7" }
+# The next three come from Anyway Base
+# (https://github.com/Anyway-Audio/anyway-base), the repository of the
+# crates the Anyway products share. They are taken by an ordinary
+# requirement, never `=`: Anyway Base's API only grows within 0.1 (its CI
+# checks it), so this crate, Anyway Control and Anyway Route can each be
+# built against any release of it. 0.1.0-beta.8 is the first release from
+# there, and the first with the peer delay messages this crate uses.
+anyway-stream-proto = "0.1.0-beta.8"
 # Its socket driver, for RAVENNA browsing over multicast DNS.
-anyway-dns = { path = "../anyway-dns", version = "=0.1.0-beta.4", features = ["std"] }
+anyway-dns = { version = "0.1.0-beta.8", features = ["std"] }
 # The clock servos of `anyway phc sys` and `anyway phc gnss` (phc_tools).
-anyway-ptp-servo = { path = "../anyway-ptp-servo", version = "=0.1.0-beta.7" }
+anyway-ptp-servo = "0.1.0-beta.8"
 # The stream analyzer's live tap (feature `analyzer`, off by default):
 # `ReceiveSession::analyzer_tap`. Anyway Base's, and not yet released
 # from there: taken from its repository until it is (docs/RELEASING.md).

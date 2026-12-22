@@ -1,7 +1,0 @@
-v=0
-o=- 77 5 IN IP4 =0mary
-m=audio 5006 RTP/AVP 97
-c=IN IP4 239.69.2.1/23
-a=rtpmap:97 L24/40800/2
-a=ptime:1
-a=mediaeoc

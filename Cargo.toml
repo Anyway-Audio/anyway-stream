@@ -14,3 +14,13 @@ repository = "https://github.com/Anyway-Audio/anyway-stream"
 homepage = "https://anyway.audio"
 keywords = ["aes67", "audio", "aoip", "ptp", "rtp"]
 categories = ["multimedia::audio", "network-programming"]
+
+# anyway-analyzer is taken from Anyway Base's repository until Base has
+# released it (tools/anyway-cli/Cargo.toml), and there it depends on
+# anyway-stream-proto and anyway-dns by path. These lines make it use the
+# released ones, as every crate here does: one copy of each in a build,
+# and one package of each name for `cargo -p`. They go when the analyzer
+# is taken from crates.io.
+[patch."https://github.com/Anyway-Audio/anyway-base"]
+anyway-stream-proto = "0.1.0-beta.8"
+anyway-dns = "0.1.0-beta.8"

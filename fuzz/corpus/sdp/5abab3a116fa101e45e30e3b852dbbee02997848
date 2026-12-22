@@ -1,13 +1,0 @@
-v=0
-o=- 1311738121 1311738121 IN IP4 192.0.2.50
-s=Stageb2t=0 0
-a=group:DUP primary see:ptp=ox : 2
-c=IN IP4 239.68.83.67/32
-t=0 0
-a=keywds:Dante
-m=audio 5004 RTP/AVP 97
-i=2 channe Right
-a=recvonly
-a=rtpmap:97 L24/4800
-a=ts-refclk:ptp=:00-1D-
-a0t192.0.2.50rect=142410716

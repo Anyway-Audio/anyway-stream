@@ -1,9 +1,0 @@
-v=0
-o=- 77 5 IN IP4 19
-a=group:DUP primary secondaryv- 77 5
-a=group:DUP primary secondary 0
-a=group:DUP aryt=oup:DUP prim
-a=group:DUP primary secondary
-m=audio 5004 RTP/1 199.51.100.50
-a=mid
-s=

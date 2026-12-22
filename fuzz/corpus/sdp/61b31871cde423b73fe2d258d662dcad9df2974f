@@ -1,48 +1,0 @@
-v=0
-o=- 77 5 IN IP4 19SAVP2.0.2.50
-s=Pa=0 0
-a=group:DUP primar
-a=group:DUP primary secondary
-m=audio 5004 RTP/AVP 97
-c=IN IP4 239.69.1.1/32
-a=rtpmap:97 L24/48000/
-=ta=p
-c=IN IP4 239.69.1.1/32
-a=rtpmap897 L247/3y secondary
-m=audio 5004 RTP/AVP 97
-c=IN IP4 239.69.1.1/32
-a=rtpmap:97 L24/48000/
-ta=p
-c=IN IP4 239.69.1.1/32
-a=rtpmap897 L247/32
-t=0 0
-a=keysource-P primary secondary
-m=audio 5004 RTP/AVP 97
-c=IN IP4 239.69.1.1/32
-a=rtpmap:97 L24/48000/
-ta=1.1/32
-a=rtpm/32
-a=rtpm0
-o=- 77 5 IN IP4 19SAVP2.0.2.imar
-a=group:DUP primary secondary
-m=audio 5004 RTP/AVP 97
-c=IN IP4 239.69.1.1/32
-a=rtpmap:97 L24/48000/
-=ta=p
-c=IN IP4 239.69.1.1/32
-a=rtpmap897 L247/3y secondary
-m=audio 5004 RTP/AVP 97
-c=IN IP4 239.69.1.1/32
-a=rtpmap:97 L24/48000/
-ta=p
-c=IN IP4 239.69.1.1/32
-a=rtpmap897 L247/32
-t=0 0
-a=keysource-P primary secondary
-m=audio 5004 RTP/AVP 97
-c=IN IP4 239.69.1.1/32
-a=rtpmap:97 L24/48000/
-ta=p,
-c=IN IP4 239.69.1.1/32
-a=rtpm/32
-a=rtpmap:97 L2fudsilap:97 L2fudsil

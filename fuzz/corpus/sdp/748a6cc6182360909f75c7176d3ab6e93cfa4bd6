@@ -1,9 +1,0 @@
-v=0
-o=- 5 7 IN IP4 198.51.100
-a=mediaclk:direct=5 r
-a=framecou6
-a=pti
-m=audio 5004/1 RTP/AVP 98
-c=IN IP4 239.1.2.5
-a=source-filt1.001.9
-a=rtpmap:98 L24/480

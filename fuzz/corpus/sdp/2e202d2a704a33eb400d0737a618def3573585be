@@ -1,4 +1,0 @@
-v=0
-o=- 5 7 IN IP4 198.5
-m=audio 50041 RTP#/AVP 989.1.2.3/5YJ 1
-a=rtpmap:98 L24/40
