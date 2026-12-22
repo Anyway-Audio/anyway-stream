@@ -3195,7 +3195,7 @@ pub(crate) mod tests {
     }
 
     use std::cell::Cell;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
 
     fn ptp_stream(grandmaster: u8, version: u64) -> StreamInfo {
         StreamInfo {
@@ -3690,29 +3690,47 @@ pub(crate) mod tests {
     #[test]
     fn opens_and_grandmaster_changes_of_one_session_never_share_a_version() {
         // A thread raises the version of an open stream, as a grandmaster
-        // change does, while 200,000 opens of the same session are made.
+        // change does, while opens of the same session are made: at least
+        // 200,000 opens and more than 1,000 raises, and the two at the
+        // same time. (On a machine slow to start a thread the 200,000
+        // opens were once over before the first raise.)
+        const OPENS: usize = 200_000;
+        const RAISES: usize = 1_000;
         let versions = Arc::new(Versions::default());
         let origin = Ipv4Addr::new(192, 0, 2, 190);
         let (first, held) = versions.next(origin, 1, 1_000);
         let stop = Arc::new(AtomicBool::new(false));
+        let raises = Arc::new(AtomicUsize::new(0));
         let raiser = {
-            let (held, stop) = (held.clone(), stop.clone());
+            let (held, stop, raises) = (held.clone(), stop.clone(), raises.clone());
             std::thread::spawn(move || {
                 let mut taken = vec![first];
                 let mut own = first;
-                while !stop.load(Ordering::Relaxed) && taken.len() < 400_000 {
+                // Its own limit, far above what is asked of it.
+                while !stop.load(Ordering::Relaxed) && taken.len() < 400 * RAISES {
                     own = raise(&held, own);
                     taken.push(own);
+                    raises.store(taken.len(), Ordering::Relaxed);
                 }
                 taken
             })
         };
-        let mut taken: Vec<u64> = (0..200_000)
-            .map(|_| versions.next(origin, 1, 1_000).0)
-            .collect();
+        // Not before the raiser has begun.
+        while raises.load(Ordering::Relaxed) == 0 {
+            std::thread::yield_now();
+        }
+        let mut taken: Vec<u64> = Vec::with_capacity(OPENS);
+        // Until both have done enough; and no further than 50 times the
+        // opens, should the raiser never get to run.
+        while (taken.len() < OPENS || raises.load(Ordering::Relaxed) <= RAISES + 1)
+            && taken.len() < 50 * OPENS
+        {
+            taken.push(versions.next(origin, 1, 1_000).0);
+        }
+        assert!(taken.len() >= OPENS, "{} opens", taken.len());
         stop.store(true, Ordering::Relaxed);
         let raised = raiser.join().unwrap();
-        assert!(raised.len() > 1_000, "{} raises", raised.len());
+        assert!(raised.len() > RAISES, "{} raises", raised.len());
         taken.extend(raised);
         let total = taken.len();
         taken.sort_unstable();

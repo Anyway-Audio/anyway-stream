@@ -1167,6 +1167,8 @@ pub struct PtpService {
     identity_claim: Option<identity_claim::Claim>,
     /// See [`PtpService::dscp_warning`].
     dscp_warning: Option<String>,
+    /// See [`Sockets::marking_lost`].
+    marking_lost: Arc<AtomicBool>,
     /// See [`PtpService::on_link_warning`].
     on_link_warning: Option<String>,
     /// See [`PtpService::advertised`].
@@ -1614,6 +1616,15 @@ struct Sockets {
     network: Network,
     /// When set, the event socket's departures are stamped by the card.
     hardware: Option<Arc<Hardware>>,
+    /// Held over each send on the general socket: a management answer
+    /// changes that socket's DSCP marking for its own send
+    /// ([`Sockets::send_general`]), and no other message may leave in
+    /// between.
+    general_marking: Mutex<()>,
+    /// The general socket's clock marking could not be put back after a
+    /// best-effort send, so clock messages on it leave at DSCP 0 until
+    /// it can ([`lowered_send`]; said by [`PtpService::dscp_warning`]).
+    marking_lost: Arc<AtomicBool>,
 }
 
 impl Sockets {
@@ -1704,7 +1715,10 @@ impl Sockets {
                     continue;
                 }
                 let before = local_now_ns();
-                let sent = socket.send_to(&bytes, to);
+                let sent = match transmit.port {
+                    Port::General => self.send_general(&bytes, to),
+                    Port::Event => socket.send_to(&bytes, to),
+                };
                 let after = local_now_ns();
                 if let (Ok(_), Some(report)) = (sent, transmit.report) {
                     // The packet left somewhere inside the call. A Sync's
@@ -1716,6 +1730,74 @@ impl Sockets {
             pending = next;
             reply_to = None;
         }
+    }
+}
+
+/// Whether a general message of this type is of AES67-2023 Table 1's
+/// clock class. Named one by one: a type not named here (management,
+/// signalling, one this engine does not know) is best effort.
+fn clock_class(message_type: u8) -> bool {
+    matches!(
+        message_type,
+        ptp::ANNOUNCE | ptp::FOLLOW_UP | ptp::DELAY_RESP | ptp::PDELAY_RESP_FOLLOW_UP
+    )
+}
+
+/// Sends one general message with `send`, at the socket's clock marking
+/// when `clock` and best effort (DSCP 0) otherwise, the marking put back
+/// after. `set_tos` sets the socket's TOS byte. A marking that cannot be
+/// put back is recorded in `lost`, and tried again before each later
+/// send, so that clock messages do not go on leaving at 0 unsaid. (A
+/// system that refuses the marking altogether refuses the lowering too:
+/// nothing changes there and nothing is recorded; see
+/// [`PtpService::dscp_warning`].)
+fn marked_send(
+    clock: bool,
+    lost: &AtomicBool,
+    set_tos: impl Fn(u32) -> io::Result<()>,
+    send: impl FnOnce() -> io::Result<usize>,
+) -> io::Result<usize> {
+    let clock_tos = u32::from(net::DSCP_CLOCK) << 2;
+    if lost.load(Ordering::Relaxed) && set_tos(clock_tos).is_ok() {
+        lost.store(false, Ordering::Relaxed);
+    }
+    if clock {
+        return send();
+    }
+    let lowered = set_tos(0).is_ok();
+    let sent = send();
+    if lowered && set_tos(clock_tos).is_err() {
+        lost.store(true, Ordering::Relaxed);
+    }
+    sent
+}
+
+/// [`PtpService::dscp_warning`] when the marking was lost while running.
+const MARKING_LOST: &str = "the PTP general socket's DSCP marking could not be put back after a \
+    best-effort message: Announce, Follow_Up and Delay_Resp leave at DSCP 0 until it can be \
+    (tried again at each send)";
+
+impl Sockets {
+    /// Sends a general message, marked as AES67-2023 clause 6.2, Table 1
+    /// classes it: Announce, Follow_Up, Delay_Resp and
+    /// Pdelay_Resp_Follow_Up are of the clock class and go at the
+    /// socket's own marking ([`net::DSCP_CLOCK`], EF); every other PTP
+    /// message (a management answer today; a signalling message if one
+    /// is ever sent) is best effort and goes at
+    /// DSCP 0, the socket's marking put back after it. ST 2059-2 clause
+    /// 6.9 asks the same or lower than an event message's of any general
+    /// one, which both are. One send at a time, so that no clock-class
+    /// message leaves while the marking is 0. A marking the system
+    /// refuses is left as it is (see [`PtpService::dscp_warning`]).
+    fn send_general(&self, bytes: &[u8], to: SocketAddrV4) -> io::Result<usize> {
+        let _one_at_a_time = recover(&self.general_marking);
+        let socket = SockRef::from(&self.general);
+        marked_send(
+            bytes.first().is_some_and(|b| clock_class(b & 0x0f)),
+            &self.marking_lost,
+            |tos| socket.set_tos(tos),
+            || self.general.send_to(bytes, to),
+        )
     }
 }
 
@@ -1948,11 +2030,14 @@ impl PtpService {
             Ordering::Relaxed,
         );
         let stop = Arc::new(AtomicBool::new(false));
+        let marking_lost = Arc::new(AtomicBool::new(false));
         let sockets = Arc::new(Sockets {
             event: event.try_clone()?,
             general: general.try_clone()?,
             network,
             hardware,
+            general_marking: Mutex::new(()),
+            marking_lost: marking_lost.clone(),
         });
 
         spawn_receiver(
@@ -2074,6 +2159,7 @@ impl PtpService {
             identity_this_run_only: false,
             identity_claim: None,
             dscp_warning,
+            marking_lost,
             on_link_warning,
             advertised: Advertised::of(&config),
         })
@@ -2434,8 +2520,13 @@ impl PtpService {
 
     /// Why this clock's packets go out without the DSCP marking AES67
     /// asks for (EF for PTP), if the system refused it when the sockets
-    /// were set up: a host should show it once. Sending is not affected.
+    /// were set up, or could not put it back on the general socket after
+    /// a best-effort message (which may come and go while running): a
+    /// host should show it once. Sending is not affected.
     pub fn dscp_warning(&self) -> Option<&str> {
+        if self.marking_lost.load(Ordering::Relaxed) {
+            return Some(MARKING_LOST);
+        }
         self.dscp_warning.as_deref()
     }
 
@@ -2479,6 +2570,7 @@ impl PtpService {
             identity_this_run_only: false,
             identity_claim: None,
             dscp_warning: None,
+            marking_lost: Arc::default(),
             on_link_warning: None,
             advertised: None,
         }
@@ -2613,6 +2705,64 @@ fn spawn_receiver(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review of #161, 5. A marking that cannot be put back after a
+    /// best-effort send is recorded, not passed over, and put back at
+    /// the next send that can.
+    #[test]
+    fn a_marking_that_cannot_be_put_back_is_recorded_and_tried_again() {
+        use std::cell::RefCell;
+        let clock_tos = u32::from(net::DSCP_CLOCK) << 2;
+        let lost = AtomicBool::new(false);
+        let tos = RefCell::new(clock_tos);
+        let refuse_clock = std::cell::Cell::new(false);
+        let set = |t: u32| {
+            if t != 0 && refuse_clock.get() {
+                return Err(io::Error::other("refused"));
+            }
+            *tos.borrow_mut() = t;
+            Ok(())
+        };
+        let left_at = |clock: bool| {
+            let mut at = 0;
+            marked_send(clock, &lost, set, || {
+                at = *tos.borrow();
+                Ok(1)
+            })
+            .unwrap();
+            at
+        };
+        assert_eq!(left_at(true), clock_tos);
+        assert_eq!(left_at(false), 0);
+        assert_eq!(
+            (left_at(true), lost.load(Ordering::Relaxed)),
+            (clock_tos, false)
+        );
+        // The marking cannot be put back: said, and clock messages are
+        // known to leave at 0.
+        refuse_clock.set(true);
+        assert_eq!(left_at(false), 0);
+        assert!(lost.load(Ordering::Relaxed));
+        assert_eq!(left_at(true), 0);
+        assert!(lost.load(Ordering::Relaxed));
+        // It can again: put back before the next send, and no longer said.
+        refuse_clock.set(false);
+        assert_eq!(
+            (left_at(true), lost.load(Ordering::Relaxed)),
+            (clock_tos, false)
+        );
+    }
+
+    /// AES67-2023 clause 6.2, Table 1: of the general messages only the
+    /// clock's own are of the clock class. Signalling (0xc) and
+    /// management (0xd) are not, nor is a type not known.
+    #[test]
+    fn only_the_clocks_own_general_messages_are_of_the_clock_class() {
+        for t in 0..=0xf_u8 {
+            let clock = [0x8, 0x9, 0xa, 0xb].contains(&t);
+            assert_eq!(clock_class(t), clock, "type {t:#x}");
+        }
+    }
     use crate::ordinary_clock::PtpEvent;
 
     #[test]
@@ -2936,6 +3086,7 @@ mod tests {
             identity_this_run_only: false,
             identity_claim: None,
             dscp_warning: None,
+            marking_lost: Arc::default(),
             on_link_warning: None,
             advertised: None,
         };
@@ -3494,6 +3645,7 @@ mod tests {
             identity_this_run_only: false,
             identity_claim: None,
             dscp_warning: None,
+            marking_lost: Arc::default(),
             on_link_warning: None,
             advertised: None,
         }

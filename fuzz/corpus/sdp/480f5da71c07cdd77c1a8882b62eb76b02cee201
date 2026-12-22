@@ -1,14 +1,0 @@
-v=0
-o=- 77 5 IN IP4 192.0.2250
-s=Pair
-a=group:DUP primary secondary
-m=audio 5004 RTP/AVP 97
-c=IN IP4 239.69.1.1/32
-a=rtpmap:97 L24/4800
-a=clock-main:PTPv2 0
-a=:0up:D
-m=audio 5004 RTP/AVP 97
-c=IN IP4 239.69.1.1/32
-a=rtpmap:97 L24/4800
-a=clock-dom2008:traceable
-a=mediac00/2keysource-fudsil

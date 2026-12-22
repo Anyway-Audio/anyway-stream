@@ -5,9 +5,10 @@
 # each night, on top of the 60 s per pull request ("Fuzz targets" in
 # ci.yml). Each target is its own matrix job so one crash does not hide
 # another. The corpus of each target is carried from night to night in the
-# Actions cache (the checked-in seeds stay as they are); a crashing input is
-# printed as a hex dump in the log and kept as an artifact for 14 days. A
-# fuzz run only: nothing touches the network.
+# Actions cache (the checked-in seeds stay as they are). A crash names its
+# target in the log and nothing else: the input is neither printed nor kept
+# (the log and the artifacts of a public repository are public). A fuzz run
+# only: nothing touches the network.
 name: Fuzz nightly
 
 on:
@@ -29,7 +30,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [rtp, sdp, sap, ptp, ptp_management, ptp_peer_delay, rtsp, describe_request, dns_wire, dns_message, link, am824_reader, receiver]
+        target: [ptp_management, ptp_peer_delay, describe_request, am824_reader, receiver, nmea]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -54,24 +55,20 @@ jobs:
       - name: Build the target
         working-directory: fuzz
         run: cargo +nightly-2026-12-01 fuzz build ${{ matrix.target }}
+      # A crash here may be a weakness nobody has fixed yet, and this log
+      # is public. So the fuzzer's own output (which prints the crashing
+      # input, in base64 and as the target shows it) goes to a file that
+      # is thrown away with the runner, and nothing is uploaded: the log
+      # names the target and no more. To get the input, run the same
+      # target for 5 minutes on a machine of ours.
       - name: Run for 5 minutes
         working-directory: fuzz
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
-          mkdir -p "$RUNNER_TEMP/corpus/${{ matrix.target }}"
-          cargo +nightly-2026-12-01 fuzz run ${{ matrix.target }} "$RUNNER_TEMP/corpus/${{ matrix.target }}" "corpus/${{ matrix.target }}" -- -max_total_time=300
-      - name: The crashing inputs, if any
-        if: ${{ failure() }}
-        working-directory: fuzz
-        run: |
-          for f in artifacts/*/*; do
-            [ -f "$f" ] && { echo "::group::$f"; xxd "$f" | head -50; echo "::endgroup::"; }
-          done
-          true
-      - name: Keep the crashing inputs
-        if: ${{ failure() }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: fuzz-crash-${{ matrix.target }}
-          path: fuzz/artifacts/${{ matrix.target }}/
-          retention-days: 14
-          if-no-files-found: ignore
+          mkdir -p "$RUNNER_TEMP/corpus/$TARGET"
+          if ! cargo +nightly-2026-12-01 fuzz run "$TARGET" "$RUNNER_TEMP/corpus/$TARGET" "corpus/$TARGET" -- -max_total_time=300 > "$RUNNER_TEMP/fuzz.log" 2>&1; then
+            echo "::error::the fuzz target $TARGET failed. Its input is not shown here; run: cargo +nightly-2026-12-01 fuzz run $TARGET -- -max_total_time=300"
+            exit 1
+          fi
+          echo "$TARGET: no crash in 5 minutes"

@@ -1,9 +1,0 @@
-v=0
-o=- 1311738121 1311738121 IN IP4 192.0.2.53
-s=Snte
-m=audio 5004 RTP/AVP 97
-i=
-s=PairlDante
-m=audio 5004 RTP/AVP 97
-i=
-ss2.0.2.501 19a=ts-refclk:ptFudi

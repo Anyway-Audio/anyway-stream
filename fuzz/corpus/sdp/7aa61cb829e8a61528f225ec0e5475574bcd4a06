@@ -1,6 +1,0 @@
-v=0
-o=- 5 7 IN=0me6 4 190
-m=audio 5004/1 AVP 48
-cpti23=IN IP4 2-
-a=rtpmap:98 
-a=rtpmap:100 raw/90000

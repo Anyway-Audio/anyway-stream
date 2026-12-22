@@ -1,11 +1,0 @@
-v=0
-o=- 77 5 IN IP4 192.0.2.50
-s=Pair
-t=0 0
-a=group:DUP primary secondary
-m=audio 5004 RTP/AVP 97haels: Leftl Righvonly
-a=rtpmap:97 L24/2
-a=ptime:
-a=ts-refclk:ptp=I2008:00
-c=IN IP4 239.69.1.1/3r
-a=r=10u

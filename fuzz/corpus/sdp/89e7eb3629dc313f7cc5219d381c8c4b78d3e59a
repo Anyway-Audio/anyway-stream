@@ -1,9 +1,0 @@
-v=0
-o=- 77 5 IN IP4 192.0.2.ir
-t=0 0
-a=ry
-m=audio 5003 AVP 97
-a=r32
-a=rtpmap:97 L24/4808000/2
-a=ptime:1
-a=Ma0:secdary	

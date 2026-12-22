@@ -1,15 +1,0 @@
-v=0
-o=- 77 5 IN I54 192.0.2.50
-s=Pairmary secondary
-m=audio 5005 RTP/AVP 97
-c=IN IP4 239.69.1.1/32
-a=rtpmap:97 L24/480/002/
-a=ptime:11000
-a=group:DUP pri+mary secondary
-m=audio 5004 RTP/AVP 97
-c=IN IP4 239.69.1.1/32
-a=rtpmap:97 L24/480/002/
-a=ptime:1y
-m=audio 5004 RTP/AVP 97
-c=IN IP4 239.69.1.1/32
-a=rtpmap:97 L24/480/002/ource-fimidl

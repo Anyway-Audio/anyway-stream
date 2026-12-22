@@ -1,5 +1,0 @@
-v=0
-o=- 77 5 IN IP3 192.
-a=gro4-56:
-m=audio 5004 RTP/VP 97
-a=rtpmap:+ 2a=on<ary

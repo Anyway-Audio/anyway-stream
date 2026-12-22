@@ -38,8 +38,7 @@ stream retimed after a sync failure.
 
 ### Added: `anyway link`, audio between two sites over a VPN
 
-`anyway-stream` (`link_session`), the new crate `anyway-link-core`, and the
-`anyway` command. [docs/linking-sites.md](docs/linking-sites.md),
+`anyway-stream` (`link_session`) and the `anyway` command. [docs/linking-sites.md](docs/linking-sites.md),
 [docs/design/wan-links.md](docs/design/wan-links.md).
 
 - One end listens on one UDP port, the other calls, and L16 or L24 audio
@@ -58,8 +57,8 @@ stream retimed after a sync failure.
 - A line that carries too little stops the sender, which says what it needs
   and tries again by itself.
 - It is not AES67 conformance across the internet, and is not claimed to be.
-- `anyway-link-core` holds the logic with no I/O (`no_std`, no
-  dependencies). It moves to Anyway Base before it is first published. `getrandom`, until now only with the feature `srtp`, is a
+- The logic is in `anyway-link-core` (no I/O, no dependencies), a new crate
+  of Anyway Base. `getrandom`, until now only with the feature `srtp`, is a
   dependency of `anyway-stream`.
 
 ### Added: `anyway send --ttl`, and a warning for public addresses
@@ -70,6 +69,133 @@ stream retimed after a sync failure.
   encrypted nor repaired (`SendSession::warnings`).
 - [docs/linking-sites.md](docs/linking-sites.md): linking sites through SRT
   or RIST gateways, with the commands checked in network namespaces.
+
+### Changed: `anyway-stream-proto`, `anyway-dns` and `anyway-ptp-servo` are released from Anyway Base
+
+- The three crates that every Anyway product shares moved, with their
+  history, to Anyway Base (https://github.com/Anyway-Audio/anyway-base): one
+  workspace, one version line (from 0.1.0-beta.8) and one release for
+  them, which Anyway Control, Anyway Route and Anyway Clock use too.
+  Their names on crates.io, their APIs and their features are unchanged;
+  only their `repository` link is new. `crates/anyway-dns`,
+  `crates/anyway-stream-proto` and `crates/anyway-ptp-servo` are gone
+  from this repository, and so are the fuzz targets of their parsers
+  (`rtp`, `sdp`, `sap`, `ptp`, `rtsp`, `pcm_decode`, `dns_wire`,
+  `dns_message`) and their corpora, which went with them.
+- `anyway-stream` and `anyway-cli` require them as `0.1.0-beta.8` (that
+  version or any later `0.1`), no longer with `=`: Anyway Base promises
+  that its frozen crates' APIs only grow within `0.1`, and checks it in
+  CI. A program built on `anyway-stream` and on Anyway Control therefore
+  resolves whichever release of `anyway-dns` each was made against (the
+  reason Anyway Control 0.1.0-beta.6 had to be released), and a new
+  version of a shared crate needs no release here. Nothing changes in
+  behaviour or in `anyway-stream`'s API (`anyway_stream::proto` and the
+  re-exported `ServoKind` are the same items).
+- CI here no longer builds, lints, tests or fuzzes those three crates
+  (Anyway Base's does, with the same gates), and the semver job blocks for
+  no crate until the release candidates.
+
+### Fixed: a stream on two legs whose packets are another size than its SDP says
+
+`anyway-stream` (ST 2022-7 receive).
+
+- The merger took the packet size from the description. A sender whose
+  packets were another size (48-sample packets at 44.1 kHz described as
+  1 ms, 96 or 47 frames where 48 were described) reached the ring at
+  about a tenth of its packets on two legs, near silence, while the same
+  stream played clean on one. The merged stream now learns the size from
+  the packets, as each leg does. Packets smaller than described (6 where
+  48 are described) are merged too; the table of packets seen then
+  remembers the newest 1,024 and not the whole ring, so a copy or repair
+  more than 1,024 packets late is not used.
+
+### Changed: `anyway ptp sys` guards its steps, its sleeps and what it tells the kernel
+
+`anyway-stream` (`phc_tools::ptp_sys`) and the `anyway` command. Linux.
+
+- **A step guard.** PTP is not authenticated: any clock on the domain
+  can become the leader and call its time traceable. After the start
+  (the first step, or 4 readings without one) the system clock is no
+  longer stepped further than `--max-step-ms` (default 1000; 0 for no
+  limit; `Trust::max_step_ns`) to any leader. Such a reading is refused
+  (`no_reading=step-refused`, a note beginning `ALARM`), and the clock
+  keeps its time, holding over, until the leader is within the limit
+  again or the program is restarted. The same holds over the run: a
+  leader whose time has moved further than the limit and 100 ppm of the
+  time run against this machine's own steady clock
+  (`CLOCK_MONOTONIC_RAW`) since the start is refused too, so small
+  steps cannot add up (`phc_tools::ptp_sys::WALK_DRIFT`). A clock found
+  within the limit at its first reading has no step of any size left.
+  Before, any leader that claimed
+  traceable time could set the time of day to anything, at any moment.
+- **After a sleep** the follower's time is from before the sleep until
+  its engine has measured afresh. Readings are now passed over
+  (`no_reading=after-sleep`) until the engine says it has acted on the
+  sleep, and the servo starts afresh; with `--servo pi` the clock could
+  be stepped back by the time slept. The step guard allows, once, what a
+  hardware clock may have drifted while asleep (100 ppm).
+- **The kernel is told the truth.** While steering (not `--observe`, not
+  `--alongside`) the kernel's `STA_UNSYNC` is cleared only while locked,
+  with a reading, to a leader that says its time is traceable on the PTP
+  timescale with a stated accuracy; otherwise, and at exit, it is set.
+  `esterror` is the offset left; `maxerror` adds the leader's stated
+  accuracy and the whole path delay (an asymmetric path can hide all
+  of it); with no path delay measured nothing is claimed. Set
+  unsynchronised when the program panics too; killed outright, the
+  kernel's own bound runs out after about 9 hours. TAI − UTC is set in the kernel
+  (`CLOCK_TAI`) from the leader's currentUtcOffset when it is valid and
+  is the figure in use. Before, none of these was touched, so
+  `timedatectl` said "synchronized: no" for ever, or kept a "yes" left
+  by an NTP daemon through any holdover.
+- `--untraceable-limit-ms` is refused when it is not a finite number, and
+  when given without `--untraceable` (where it did nothing). The limit is
+  documented as judged at each reading, not over a run.
+- `ptp4l -fS <file>` is no longer taken for a ptp4l on software
+  timestamps (`-f` takes the next word; the same for chronyd's options
+  with a value), and a `/proc` that hides processes is covered by a test.
+
+### Fixed: PTP management answers go at DSCP 0; a GNSS line could panic
+
+`anyway-stream`.
+
+- A PTP management answer left at DSCP 46 with the clock messages.
+  AES67-2023 Table 1 (clause 6.2) puts only the clock messages in that
+  class; a management answer now goes best effort (0). If the system
+  then refuses to put the clock marking back, `PtpService::dscp_warning`
+  says so and it is tried again at each send. Found by reading
+  our own packets off a wire: `tests/wire_marking.rs` and
+  `scripts/wire-marking.sh` check, over a veth pair across two network
+  namespaces, the DSCP of every PTP message, RTP and SAP, and the IGMP
+  version 3 and version 2 reports for our joins (AES67-2023 clauses 6.2
+  and 10.2). Linux only; in CI.
+- `phc_tools::nmea`: a time or date field of the right length holding a
+  multi-byte character panicked. It is a bad field now. A fuzz target,
+  `nmea`.
+
+### Added: every stream shape's SDP through AMWA SDPoker
+
+- `tests/sdp_shapes.rs` describes 34 stream shapes with each of the 4
+  clocks a description can name (AES67 L16 and L24 at 1 to 8 channels,
+  each packet time, 44.1 and 96 kHz, the ST 2110-30 levels, ST 2110-31,
+  unicast, two legs), and `scripts/sdpoker.sh` checks all 136 with
+  SDPoker at a pinned commit, in a container; in CI. It finds nothing,
+  but that L24 at 44.1 kHz is outside ST 2110-30, which is so.
+
+### Added: a download can be checked against who built it
+
+- Every file of a release, and its `SHA256SUMS`, now has a build attestation (GitHub artifact
+  attestations): a signed statement that this repository's release workflow built that file,
+  for that version's tag. `gh attestation verify` checks it; `docs/verifying-downloads.md` says
+  how, and what is still trusted. Releases up to 0.1.0-beta.7 have none.
+- `scripts/install.sh` checks it where the GitHub CLI (`gh`) is installed and signed in (and
+  that the version's tag is on `main`), and then installs nothing that does not pass. Without
+  `gh` it says the check was not made and goes on with `SHA256SUMS`, as before. New:
+  `--require-attestation`, `--no-attestation`, `ANYWAY_ATTESTATION`.
+- For the releases up to 0.1.0-beta.7, `scripts/install.sh` now installs only the archives
+  that were in them on 2026-12-22 (it holds their SHA-256): a mirror (`ANYWAY_RELEASES_URL`)
+  with other files for those versions needs `--no-attestation`.
+- The released commands are built with a pinned Rust toolchain (1.100.1) on a pinned macOS
+  runner image.
 
 ### Added: `anyway ptp sys`, the system clock on a PTP leader's time (ptp4l's role)
 

@@ -1,4 +1,0 @@
-v=0
-o=- 5 7 IN IP4 19
-m=audio 5 RTP/AVB 100
-a=rtpmap:256 raw0000

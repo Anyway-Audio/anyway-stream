@@ -1,22 +1,0 @@
-v=0
-o=- 77 5 IN IP4 192.0.2.50
-s=Pai;
-t=0 0
-a=group:DUP prima00.1.1/33
-
-m=audio 5004 RЯ/Ac 9
-7VP=IN IP4 239.69.1.1/32
-a=rtpmap:97 L24/48000
-
-a=rtpmap:98 L24/4800100.9
-a=rtpmap:98 L0/8
-a=framecou-nce-filter: incl IN IP4 239.8 mediaclkL24
-a=ptimt:6.51.100.9
-a=rtpmap:98 L24/4800100.9
-a=rtpmap:98 L0/8
-a=0015?.9
-a=rtpmap:98 L0/8
-a=timt:6U
-a=ptime:/2
-a=ptime:1
-a=mediacary

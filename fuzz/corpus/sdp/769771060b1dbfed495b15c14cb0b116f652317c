@@ -1,7 +1,0 @@
-v=0
-o=- 5 7 IN IP4 .8
-s=Conso0/1
-m=audio 5004/1 R!uR!TP/AVP 98er.9
-a=rtpmap:98 L24080/0/48
-a=frptout
-t=0 0

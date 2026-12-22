@@ -1,18 +1,0 @@
-v=0
-o=- 77 5 IN IP4ap:97 L2imeIt
-a=mediac 0
-a=group:DUP primary secondyav
-m=audio 2502 RTP/sIVP 97
-c=IN IP4 239.69.1.1/32
-a=rtpmap:97 L24/4/2
-a=peIta
-=mediac 0
-a=oroup:DUP primary secondyav
-m=audio 5004 RTP/sIVP 97
-c=IN IP4 239.69.1.1/32
-a=rtpmap:97 L24/4/2
-a=p 77 5 IIP4 39.=group:DUP primary secondyav
-m=audio 5004 RTP/sIVP 97
-c=IN IP4 239.69.1.1/32
-a=rtpmap:97 L24/4/2
-a=p

@@ -70,8 +70,8 @@ uploads.
 
 | New crate | Where | Version line | Old name, latest on crates.io | To publish first |
 |---|---|---|---|---|
-| `anyway-dns` | `crates/anyway-dns` | its own (`version` in its Cargo.toml): released only when it changes, because Anyway Stream and Anyway Control both pin it | `paradiso-dns` 0.1.0-beta.1 | 0.1.0-beta.2 (differs: Windows driver work) |
-| `anyway-stream-proto` | `crates/anyway-stream-proto` | its own: held at the last published version until it changes | `paradiso-proto` 0.1.0-beta.2 | 0.1.0-beta.3 (differs: additions, licence) |
+| `anyway-dns` | moved to Anyway Base on 2026-12-22 (was `crates/anyway-dns`) | was its own (`version` in its Cargo.toml) | `paradiso-dns` 0.1.0-beta.1 | 0.1.0-beta.2 (differs: Windows driver work) |
+| `anyway-stream-proto` | moved to Anyway Base on 2026-12-22 (was `crates/anyway-stream-proto`) | was its own | `paradiso-proto` 0.1.0-beta.2 | 0.1.0-beta.3 (differs: additions, licence) |
 | `anyway-stream` | `crates/anyway-stream` | the workspace's (`[workspace.package] version`) | `paradiso` 0.1.0-beta.2 | 0.1.0-beta.3 |
 | `anyway-stream-audio` | `crates/anyway-stream-audio` | the workspace's | `paradiso-audio` 0.1.0-beta.2 | 0.1.0-beta.3 |
 | `anyway-card-layout` | `macos-driver/layout` | its own (macos-driver/ is a workspace of its own) | `paradiso-card-layout` 0.1.0-alpha.4 | 0.1.0-alpha.5 (differs: rename, layout version 2, licence) |
@@ -89,10 +89,22 @@ it, with its trusted publisher set; on the workspace's line);
 dependencies and MSRV only),
 `anyway-card-layout` 0.1.0-alpha.5 and `anyway-card` 0.1.0-alpha.6.
 
+**Since 2026-12-22 `anyway-dns`, `anyway-stream-proto` and
+`anyway-ptp-servo` are released from Anyway Base**
+(https://github.com/Anyway-Audio/anyway-base, its RELEASING.md), on one version
+line of their own, starting at 0.1.0-beta.8. They are not published from
+this repository any more, and their trusted publishers on crates.io name
+that repository. The crates here require them by an ordinary requirement
+(`"0.1.0-beta.8"`: that version or any later 0.1), never `=`, so a
+release of Anyway Base needs no release and no pin change here;
+`Cargo.lock` takes a newer one when `cargo update` or Dependabot moves
+it. A release here needs every Anyway Base version it requires to be on
+crates.io first, and no `[patch]` in any manifest.
+
 The two Mac crates also differ from the old ones (rename, layout version 2,
 licence), so they take the next alpha numbers, as the project manager ruled.
 
-Not published (`publish = false`): `anyway-link-core` (it moves to Anyway Base first), `anyway-bench`, `anyway-card-plugin`,
+Not published (`publish = false`): `anyway-bench`, `anyway-card-plugin`,
 `anyway-card-tool`.
 
 ## Publish order
@@ -100,28 +112,23 @@ Not published (`publish = false`): `anyway-link-core` (it moves to Anyway Base f
 Each crate is published after every crate it depends on, read from the
 Cargo.toml files:
 
-1. `anyway-dns`: depends on none of the project's crates.
-2. `anyway-stream-proto`: on `anyway-dns`.
-3. `anyway-ptp-servo`: depends on none of the project's crates (first
-   published at the next release: a new name on crates.io).
-4. `anyway-stream`: on `anyway-stream-proto`, `anyway-dns`,
-   `anyway-ptp-servo` and `anyway-link-core` (which is not published from here:
-   it moves to Anyway Base, and must be on crates.io from there first).
-5. `anyway-stream-audio`: on `anyway-stream`.
-6. `anyway-card-layout`: on none (from macos-driver/).
-7. `anyway-card`: on `anyway-card-layout` (from macos-driver/).
-8. `anyway-card-bridge`: on `anyway-stream`, and on `anyway-card` on macOS.
-9. `anyway-cli`: on `anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge`,
+1. `anyway-stream`: on Anyway Base's `anyway-stream-proto`, `anyway-dns`,
+   `anyway-ptp-servo` and `anyway-link-core`, which are on crates.io already (see above).
+2. `anyway-stream-audio`: on `anyway-stream`.
+3. `anyway-card-layout`: on none (from macos-driver/).
+4. `anyway-card`: on `anyway-card-layout` (from macos-driver/).
+5. `anyway-card-bridge`: on `anyway-stream`, and on `anyway-card` on macOS.
+6. `anyway-cli`: on `anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge`,
    and on `anyway-card` on macOS.
 
-Steps 6 and 7 depend on nothing in 1 to 5 and may go first, but must be
-on crates.io before 8. A crate whose version did not change is skipped:
+Steps 3 and 4 depend on nothing in 1 and 2 and may go first, but must be
+on crates.io before 5. A crate whose version did not change is skipped:
 its pin already names a published version. Cargo resolves every
 dependency, the macOS-only ones included, when it packages a crate on
 Linux, so the bridge and the command cannot be packaged until the
 `anyway-card` they pin is on crates.io. The macos-driver
 crates (`anyway-card-layout`, `anyway-card`) are published from a Mac, and
-steps 7 and 8 are best run there too; 0.1.0-alpha.3 published the Mac crates
+steps 4 and 5 are best run there too; 0.1.0-alpha.3 published the Mac crates
 from Linux with `--no-verify`.
 
 ## The `=` pins
@@ -142,15 +149,13 @@ A version bump moves:
 - `anyway-card`'s version in `macos-driver/card/Cargo.toml`, kept equal
   to the workspace's, and its pins (in `crates/anyway-card-bridge`,
   `tools/anyway-cli`, `macos-driver/tool`);
-- an own line (`anyway-dns`, `anyway-stream-proto`, `anyway-card-layout`):
-  its own `version`, and its pins (`anyway-dns` in `crates/anyway-stream-proto`
-  and `crates/anyway-stream`; `anyway-stream-proto` in `crates/anyway-stream`;
-  `anyway-card-layout` in `macos-driver/card` and `macos-driver/plugin`);
+- an own line (`anyway-card-layout`): its own `version`, and its pins
+  (in `macos-driver/card` and `macos-driver/plugin`);
 - `Cargo.lock` and `macos-driver/Cargo.lock` (`cargo update -w`, and in
   macos-driver/ `cargo update -w`).
 
-`git grep -n 'version = "=' -- '*Cargo.toml'` lists every pin. Anyway
-Control pins `anyway-dns` too: a new `anyway-dns` is a change there.
+`git grep -n 'version = "=' -- '*Cargo.toml'` lists every pin. The crates
+of Anyway Base are not pinned (see "Since 2026-12-22" above).
 
 ## Before publishing
 
@@ -176,8 +181,8 @@ On the release commit, on `main` with CI green:
 3. The dry run, crate by crate in the order above, each after the one
    before is on crates.io:
 
-       cargo publish --dry-run -p anyway-dns
-       cargo publish --dry-run -p anyway-stream-proto
+       cargo publish --dry-run -p anyway-stream
+       cargo publish --dry-run -p anyway-stream-audio
        ...
        cargo publish --dry-run --manifest-path macos-driver/card/Cargo.toml
 
@@ -344,6 +349,27 @@ Existing tags stay as they are: unsigned, immutable.
 - **`SHA256SUMS`:** of the four archives, in the `sha256sum -c` format.
   It is unsigned, like the crates' file; it finds a damaged download, not a
   compromised release page.
+- **Build attestation:** the `release` job attests the four archives and
+  `SHA256SUMS` (GitHub artifact attestations), from the very files it
+  uploads; `scripts/install.sh` checks it where `gh` is signed in
+  ([verifying-downloads.md](verifying-downloads.md)). Nothing else can make
+  one, so never add or replace a release's file by hand: to fix a release,
+  make a new version. Creating the release by hand first still works while
+  the repository's *immutable releases* setting is off; with it on, create
+  it as a **draft** only, or let the workflow create it.
+- **Only the owner may create a `v*` tag: required.** A `v*` tag runs the release workflow
+  as it is in the tagged commit, so who can push one can release anything under this
+  repository's name, with an attestation that `gh attestation verify` by hand accepts (it does
+  not show that a tag is on `main`; `scripts/install.sh` does check that). A tag ruleset
+  (target: tags `v*`; rule: restrict creations; bypass: the owner, as repository admin) must
+  be active before a release is tagged.
+- **Pinned:** the Rust toolchain (`RUST_TOOLCHAIN` in `release.yml`; move
+  it in a pull request, whose dry run builds with it), the macOS runner
+  (`macos-26`) and the Linux ones (`ubuntu-22.04`) by image version, the
+  actions by commit, the crates by `Cargo.lock`. Each archive's SHA-256 and
+  `SHA256SUMS`'s own pass from job to job as job outputs and are compared
+  with the files. Not pinned: the tools on GitHub's runner images, and the
+  packages `apt` installs for the build.
 - **Install check:** `scripts/install.sh` is run (by `/bin/sh`) against
   the run's own files on Linux x86-64, Linux arm64 and macOS, and must
   install a binary that prints the version, and refuse an archive that

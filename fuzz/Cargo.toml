@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 Chase Fiore
 
-# cargo-fuzz targets for every parser of network input. Its own workspace:
+# cargo-fuzz targets for what interprets network input statefully (the
+# parsers' own targets are in Anyway Base, with the parsers). Its own workspace:
 # it is not a member of the repository's, and has a lockfile of its own.
 [package]
 name = "anyway-stream-fuzz"
@@ -16,42 +17,13 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-anyway-stream-proto = { path = "../crates/anyway-stream-proto" }
-anyway-dns = { path = "../crates/anyway-dns" }
-anyway-link-core = { path = "../crates/anyway-link-core" }
+# For the PTP message types the ordinary clock's targets build.
+anyway-stream-proto = "0.1.0-beta.8"
 # For the AM824 reader and the receiver, which interpret what the parsers
 # read (no I/O is used).
 anyway-stream = { path = "../crates/anyway-stream" }
 
 [workspace]
-
-[[bin]]
-name = "rtp"
-path = "fuzz_targets/rtp.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "sdp"
-path = "fuzz_targets/sdp.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "sap"
-path = "fuzz_targets/sap.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "ptp"
-path = "fuzz_targets/ptp.rs"
-test = false
-doc = false
-bench = false
 
 [[bin]]
 name = "ptp_management"
@@ -63,34 +35,6 @@ bench = false
 [[bin]]
 name = "describe_request"
 path = "fuzz_targets/describe_request.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "rtsp"
-path = "fuzz_targets/rtsp.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "dns_wire"
-path = "fuzz_targets/dns_wire.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "dns_message"
-path = "fuzz_targets/dns_message.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "pcm_decode"
-path = "fuzz_targets/pcm_decode.rs"
 test = false
 doc = false
 bench = false
@@ -117,8 +61,8 @@ doc = false
 bench = false
 
 [[bin]]
-name = "link"
-path = "fuzz_targets/link.rs"
+name = "nmea"
+path = "fuzz_targets/nmea.rs"
 test = false
 doc = false
 bench = false

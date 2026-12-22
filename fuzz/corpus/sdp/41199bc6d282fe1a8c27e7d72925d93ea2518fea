@@ -1,13 +1,0 @@
-v=0
-o=- 77 5 IN IP4 192.0.2.50
-s=Pair
-t=0 0
-a=group:DUP p8/48000/2
-a=pitme:1
-a=mediaclkec=1t0002.50
-m=audio 5006 RTP/AVp 97
-c=IN IP4 239.69.2.1/
-a=rtpmap:97 L24/48000/2
-a=p
-a=mPv2 0
-a=ts-refclk:dary

@@ -1,8 +1,0 @@
-v=0
-o=- 77 5 IN IP4 192.0.2.50=0
-o=- 5 7 IN IP4 918.52.100.9
-s=Co0
-o=- 38 5 IN IP5 192.00
-o=- 5 7 IN IP4 29.2.10
-o=- 77 5 IN IP4 1
-s=Pairroup:lockondary

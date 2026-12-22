@@ -24,7 +24,7 @@ framework). None panics; each refuses with a typed error or reads.
 | `anyway_stream_proto::ptp::parse` | PTPv2 header and the five messages used | `anyway-stream-proto/tests/hostile.rs`; `follower::tests::hostile_timestamps_do_not_panic` |
 | `anyway_stream_proto::rtsp::Response::parse` | RTSP DESCRIBE responses | `anyway-stream-proto/tests/hostile.rs` |
 | `anyway_dns::Message`, `anyway_dns::wire` (also `anyway_stream_proto::dns`) | DNS and mDNS messages, names and compression | `anyway-dns/tests/hostile.rs`, `responder_fuzz.rs`, `allocation.rs` |
-| `anyway_link_core::wire::Message::read`, `rtcp::read_nacks` | a link's own messages and its requests for lost packets | the crate's own tests (every cut, random bytes); fuzz target `link` |
+| `anyway_link_core::wire::Message::read`, `rtcp::read_nacks` | a link's own messages and its requests for lost packets | in Anyway Base: the crate's own tests (every cut, random bytes) and the fuzz target `link` |
 | `anyway-bench` control lines (`wire::Request`, `wire::Reply`) | the bench tool's own protocol | `wire::tests::hostile_lines_are_refused_without_a_panic`, `random_changes_to_every_line_are_read_or_refused` |
 
 What reading one message sets aside is at most 64 bytes per input byte

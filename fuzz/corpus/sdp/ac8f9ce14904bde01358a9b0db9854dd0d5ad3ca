@@ -1,7 +1,0 @@
-v=0
-o=- 7 5004 RgrouUP primayr secondary
-m=audio 2502 RTP/AVP 97
-c=IN IP4 239.69.1.1/32
-a=rtpmap:97 L24/48000/2
-a=ptime:1
-a=ts-refclk:ptp=IEEE1588-2008:00-1D-C1-FF-FG-12-34--6.100y
