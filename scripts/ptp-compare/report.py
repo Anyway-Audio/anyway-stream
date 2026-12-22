@@ -166,7 +166,7 @@ def verdicts(title, ours, figures, floors):
         for m in measures:
             v, r = verdict(figures[ours][m], figures[p][m], floors(m))
             out[p, m] = v
-            row.append(f"{v} {'inf' if math.isinf(r) else format(r, '.2f')}")
+            row.append(f"{v} {'>100' if r > 100 else format(r, '.2f')}")
         rows.append(row)
     table(["against"] + measures, rows)
     return out
