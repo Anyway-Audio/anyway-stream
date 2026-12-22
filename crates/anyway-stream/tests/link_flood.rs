@@ -69,6 +69,8 @@ fn a_flood_does_not_keep_the_link_awake() {
     let bind = SocketAddr::from(([127, 0, 0, 1], 0));
     let config = LinkConfig::new("B", LinkRole::Listen(vec![bind.ip()]), bind);
     let link = LinkSession::open(config, None).unwrap();
+    // A thread gives itself its name, a moment after it is made.
+    std::thread::sleep(Duration::from_millis(500));
     assert_eq!(
         thread("anyway-link").1,
         0,
