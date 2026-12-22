@@ -204,6 +204,13 @@ impl Repair {
             let at = self.slot(number);
             self.missing -= (self.slots[at] == Slot::Missing) as usize;
             self.slots[at] = Slot::Here;
+            if self
+                .playing
+                .is_some_and(|playing| (self.first..playing).contains(&number))
+            {
+                // Counted as lost when its time came; it was only late.
+                self.counts.lost = self.counts.lost.saturating_sub(1);
+            }
             self.newest = Some(number);
             return Came::New;
         }
@@ -468,6 +475,19 @@ mod tests {
         // Too late to be heard: not a repair.
         assert_eq!(repair.came(5, 100 * MS, 40 * MS), Came::OutOfOrder);
         assert_eq!(repair.counts().repaired, 0);
+    }
+
+    #[test]
+    fn a_packet_in_order_but_late_is_unheard_and_not_lost() {
+        let mut repair = gap();
+        repair.play(10 * MS, Some(8));
+        repair.play(12 * MS, Some(12));
+        assert_eq!(repair.counts().lost, 2);
+        for number in 10..12 {
+            assert_eq!(repair.came(number, 13 * MS, 40 * MS), Came::New);
+        }
+        let counts = repair.counts();
+        assert_eq!((counts.lost, counts.unheard, counts.dropouts), (0, 2, 1));
     }
 
     #[test]
