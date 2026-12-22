@@ -21,6 +21,7 @@ are in the [wiki](https://github.com/Anyway-Audio/anyway-stream/wiki).
 
 - [platforms.md](platforms.md): Linux, macOS and Windows, what has run where, and Windows' state.
 - [formats.md](formats.md): sample rates, encodings (L16, L24, L20, F32, AM824) and packet times.
+- [conformance/](conformance/README.md): what is claimed for each standard, with every departure; the AES67-2023 statement is [conformance/aes67.md](conformance/aes67.md).
 - [st2110-30.md](st2110-30.md): the SMPTE ST 2110-30 conformance statement, clause by clause.
 - [st2022-7.md](st2022-7.md): sending and receiving on two networks (SMPTE ST 2022-7).
 - [sound-cards.md](sound-cards.md): the macOS Core Audio card, the Linux PipeWire card, and running at the stream's rate.

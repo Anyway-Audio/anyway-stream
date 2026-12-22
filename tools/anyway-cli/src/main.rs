@@ -9,6 +9,7 @@
 mod card;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod card_report;
+mod conformance;
 mod delivery_report;
 mod doctor;
 #[cfg(target_os = "macos")]
@@ -53,8 +54,8 @@ use anyway_stream::proto::ptp::ClockIdentity;
 use anyway_stream::proto::sdp::{LeftOut, Limit, RefClock, Sdp, StreamInfo};
 use anyway_stream::proto::text::shown;
 use anyway_stream::ptp_service::{
-    DelayMechanism, GrandmasterQuality, HardwareRefusal, HardwareTimestamps, PeerDelayStatus,
-    PortIntervals, PtpConfig, PtpOptions, PtpProfile, PtpService, Timestamping,
+    DelayMechanism, GrandmasterQuality, HardwareRefusal, HardwareTimestamps, IdentityKey,
+    PeerDelayStatus, PortIntervals, PtpConfig, PtpOptions, PtpProfile, PtpService, Timestamping,
 };
 use anyway_stream::receive_session::{
     Health, OnSyncFailure, ReadCursor, ReceiveClock, ReceiveOptions, ReceiveSession, ReceiveTarget,
@@ -110,6 +111,14 @@ fn stored_profile() -> PtpProfile {
         _ => PtpProfile::Aes67Media,
     }
 }
+/// The election `--conformance` asks for, set once before any PTP service
+/// starts: this program's unless set.
+static PTP_ELECTION: std::sync::OnceLock<anyway_stream::ptp_service::Election> =
+    std::sync::OnceLock::new();
+/// Whether `receive` may time a stream that names PTP from its own
+/// packets when there is no usable lock (`aes67.sync-fallback`), set from
+/// `--conformance` once.
+static SYNC_FALLBACK: AtomicBool = AtomicBool::new(true);
 /// Set from `--ptp-management` once, before any PTP service starts.
 static PTP_MANAGEMENT: AtomicBool = AtomicBool::new(true);
 
@@ -274,8 +283,23 @@ struct Cli {
     /// second, Delay_Req once a second. Without it this machine keeps its
     /// own defaults: priority1 250, Announces every second, a master
     /// dropped 4 intervals and at least 6 s after its last
+    ///
+    /// Deprecated: it is `--conformance anyway,aes67.priority1=off,
+    /// aes67.announce-interval=off,aes67.announce-timeout=off,
+    /// ptp.foreign-window-floor=off`, said as a warning when given
     #[arg(long, global = true)]
     aes67_defaults: bool,
+    /// How closely to keep to the standards (docs/design/conformance.md): a level
+    /// for all (`anyway`, the default; `strict`; `standard`), then
+    /// overrides by standard (`aes67=strict`) or by departure
+    /// (`ptp.serve-hold=on`), comma-separated. Under `strict` the PTP
+    /// election is the standard one, PTP runs with AES67 Annex A's
+    /// default values, `send` says TSMODE and TSDELAY, `receive` only
+    /// reports a sync failure, and a flag that departs is refused (exit
+    /// status 2) with the override that allows it. Said as a status line
+    /// when given
+    #[arg(long, global = true, value_name = "SPEC")]
+    conformance: Option<String>,
     /// Answer PTP management messages (for `ptp`, `receive` and `send`):
     /// on by default, as AES67 and ST 2059-2 ask. Read-only: data sets
     /// are given, nothing can be changed, answers go by unicast to the
@@ -320,23 +344,25 @@ struct Cli {
     #[arg(long, global = true, value_name = "LOG",
           value_parser = clap::value_parser!(u8).range(0..=5))]
     ptp_pdelay_interval: Option<u8>,
-    /// Under --ptp-profile 1588-e2e or 1588-p2p only: Announces every
-    /// 2^LOG seconds when serving, 0 to 4 (IEEE 1588-2008 J.3.2, J.4.2)
-    /// [default: 1]
+    /// Announces every 2^LOG seconds when serving: 0 to 4 under aes67
+    /// (AES67-2018 A.2.2) and 1588-e2e or 1588-p2p (IEEE 1588-2008 J.3.2,
+    /// J.4.2); not under st2059-2 [default: the profile's]
     #[arg(long, global = true, value_name = "LOG", allow_negative_numbers = true)]
     ptp_announce_interval: Option<i8>,
-    /// Under 1588-e2e or 1588-p2p only: Syncs every 2^LOG seconds when
-    /// serving, -1 to 1 [default: 0]
+    /// Syncs every 2^LOG seconds when serving: -4 to 1 under aes67, -1 to
+    /// 1 under 1588-e2e or 1588-p2p [default: the profile's]
     #[arg(long, global = true, value_name = "LOG", allow_negative_numbers = true)]
     ptp_sync_interval: Option<i8>,
-    /// Under 1588-e2e or 1588-p2p only: the Delay_Req interval stated to
-    /// followers when serving (logMinDelayReqInterval), 2^LOG seconds, 0
-    /// to 5 [default: 0]
+    /// The Delay_Req interval stated to followers when serving
+    /// (logMinDelayReqInterval), 2^LOG seconds: -3 to 5 and the Sync
+    /// interval's to 5 more under aes67, 0 to 5 under 1588-e2e or
+    /// 1588-p2p [default: the profile's]
     #[arg(long, global = true, value_name = "LOG", allow_negative_numbers = true)]
     ptp_delay_req_interval: Option<i8>,
-    /// Under 1588-e2e or 1588-p2p only: a master is lost N of its Announce
-    /// intervals after its last, and this machine listens N of its own
-    /// before it serves (announceReceiptTimeout), 2 to 10 [default: 3]
+    /// A master is lost N of its Announce intervals after its last, and
+    /// this machine listens N of its own before it serves
+    /// (announceReceiptTimeout), 2 to 10; not under st2059-2 [default:
+    /// the profile's]
     #[arg(long, global = true, value_name = "N")]
     ptp_announce_timeout: Option<u8>,
     /// This machine's PTP clock identity, as eight hex bytes
@@ -471,8 +497,9 @@ enum Command {
         /// against it by more than 10 ppm, the floor moved more than 2 ms,
         /// over two minutes): "retime" times it from its own packets from
         /// then on, until its description changes; "report" only says so
-        #[arg(long, value_name = "WHAT", default_value = "retime", value_parser = ["retime", "report"])]
-        sync_failure: String,
+        /// [default: retime; report under --conformance strict]
+        #[arg(long, value_name = "WHAT", value_parser = ["retime", "report"])]
+        sync_failure: Option<String>,
         /// Make a sound card in PipeWire that programs can record the
         /// stream from, clocked by the stream; the card takes this name
         /// (Linux, in builds with the `pipewire` feature). It asks for the
@@ -781,9 +808,104 @@ fn main() {
     let cli = Cli::parse();
     let _ = ctrlc::set_handler(|| STOP.store(true, Ordering::Relaxed));
     if let Err(error) = run(cli) {
+        // A command line `--conformance` refuses: said as the setting
+        // says it, exit status 2 (docs/design/conformance.md 3.3).
+        if let Some(refused) = error.downcast_ref::<conformance::Refused>() {
+            eprintln!("{refused}");
+            std::process::exit(2);
+        }
         eprintln!("error: {error}");
         std::process::exit(1);
     }
+}
+
+/// The departures the command line's flags switch on, for
+/// [`conformance::choose`].
+fn conformance_flags(cli: &Cli) -> conformance::Flags {
+    let mut flags = conformance::Flags {
+        management_off: cli.ptp_management == OnOff::Off,
+        step_guard: cli.ptp_max_step.is_some(),
+        p2p: cli.ptp_profile == ProfileArg::Aes67 && cli.ptp_delay_mechanism == Some(DelayArg::P2p),
+        ..conformance::Flags::default()
+    };
+    match &cli.command {
+        Command::Receive {
+            stream_clock,
+            sync_failure,
+            ..
+        } => {
+            flags.no_ptp = *stream_clock;
+            flags.sync_failure_retime = sync_failure.as_deref() == Some("retime");
+        }
+        Command::Send {
+            free_run,
+            name_grandmaster,
+            ..
+        } => {
+            flags.no_ptp = *free_run;
+            flags.name_grandmaster = *name_grandmaster;
+        }
+        Command::Ptp {
+            query: Some(PtpCommand::Sys(args)),
+            ..
+        } => {
+            flags.ptp_sys = true;
+            flags.allow_list = args.has_allow_list();
+        }
+        _ => {}
+    }
+    flags
+}
+
+/// Resolves `--conformance` (and the deprecated `--aes67-defaults`) for
+/// the command line, says what it gives, and sets what it asks of the
+/// commands into `cli`.
+fn apply_conformance(cli: &mut Cli) -> Result<conformance::Choice> {
+    if cli.aes67_defaults {
+        eprintln!("{}", conformance::aes67_defaults_warning());
+    }
+    let setting = conformance::setting(cli.conformance.as_deref(), cli.aes67_defaults)?;
+    let given = cli.conformance.is_some() || cli.aes67_defaults;
+    let mut choice = conformance::choose(&setting, conformance_flags(cli), given)?;
+    if choice.annex_a && cli.ptp_profile == ProfileArg::Aes67 {
+        cli.aes67_defaults = true;
+    }
+    match &mut cli.command {
+        Command::Receive { sync_failure, .. } if sync_failure.is_none() => {
+            let word = if choice.sync_failure_report {
+                "report"
+            } else {
+                "retime"
+            };
+            *sync_failure = Some(word.to_string());
+        }
+        Command::Send {
+            timestamp_mode,
+            card,
+            ..
+        } if choice.timestamp_mode => {
+            // A card's delay to the send is not known (TSDELAY): there
+            // st2110-10.tsmode stays as it is, residual in the status line
+            // and said below.
+            if card.is_none() {
+                *timestamp_mode = true;
+            } else {
+                choice.timestamp_mode = false;
+                choice
+                    .stays
+                    .insert(anyway_stream::conformance::id("st2110-10.tsmode"));
+                eprintln!(
+                    "Conformance: with --card, TSMODE and TSDELAY are not said \
+                     (st2110-10.tsmode stays on): the card's delay to the send is not known"
+                );
+            }
+        }
+        _ => {}
+    }
+    if choice.given {
+        eprintln!("{}", choice.status_line());
+    }
+    Ok(choice)
 }
 
 /// One line of `anyway interfaces`: the name, the address, and the kind
@@ -861,10 +983,13 @@ fn edit_distance(a: &str, b: &str) -> usize {
     row[b.len()]
 }
 
-fn run(cli: Cli) -> Result<()> {
+fn run(mut cli: Cli) -> Result<()> {
     if let Command::Part(args) = &cli.command {
         return run_part(args);
     }
+    let choice = apply_conformance(&mut cli)?;
+    let _ = PTP_ELECTION.set(choice.election);
+    SYNC_FALLBACK.store(!choice.sync_failure_report, Ordering::Relaxed);
     if let Command::Interfaces = cli.command {
         for (name, address) in net::interfaces() {
             println!(
@@ -1086,7 +1211,7 @@ fn run(cli: Cli) -> Result<()> {
                 output,
                 stream_clock,
                 hold_delay,
-                on_sync_failure(&sync_failure),
+                on_sync_failure(sync_failure.as_deref().unwrap_or("retime")),
                 card.map(|name| CardAsk {
                     name,
                     cycle_ms: card_cycle_ms,
@@ -1496,6 +1621,9 @@ fn ptp_config_with_profile(
     if let Some(intervals) = PTP_INTERVALS.get() {
         config.intervals = *intervals;
     }
+    if let Some(election) = PTP_ELECTION.get() {
+        config.election = *election;
+    }
     config
 }
 
@@ -1534,6 +1662,20 @@ fn start_ptp(interface: Ipv4Addr, options: PtpOptions) -> std::io::Result<PtpSer
             "PTP: this clock's identity is made up for this run, as the system gave \
              no card address to make it from (or none could be held); other devices \
              will see a new clock at each start (give one with --clock-id)"
+        );
+    }
+    if let Some(key) = ptp.identity_key() {
+        eprintln!(
+            "PTP: this clock's identity {} is made from the network card's address and keyed \
+             with {key}{}",
+            ptp.status().identity,
+            match key {
+                IdentityKey::Machine => "",
+                IdentityKey::Account =>
+                    "; another account, or a container started again, may have another \
+                     (give one with --clock-id)",
+                _ => "; the address can be guessed from it",
+            }
         );
     }
     if let Some(warning) = ptp.dscp_warning() {
@@ -1623,6 +1765,21 @@ fn why_words(why: &Why) -> String {
         Why::NoLock => "no PTP lock in 15 s".to_string(),
         other => other.to_string(),
     }
+}
+
+/// Why a stream that names PTP is not played when there is no usable lock
+/// and `--conformance` has `aes67.sync-fallback` off: it would be timed
+/// from its own packets instead (AES67-2023 4.0). A stream that was asked
+/// for so, or that names no PTP time to use, is not a fallback.
+fn fallback_refused(why: &Why, allowed: bool) -> Option<String> {
+    (!allowed && matches!(why, Why::NoLock | Why::NoisyLock { .. })).then(|| {
+        format!(
+            "{}, and the setting does not let the stream be timed from its own packets \
+             (AES67-2023 4.0, departure aes67.sync-fallback). To allow it, add \
+             aes67.sync-fallback=on to --conformance",
+            why_words(why)
+        )
+    })
 }
 
 /// How far behind its clock a receive reads a stream timed as
@@ -2854,6 +3011,9 @@ fn receive(
             }
         }
         Timing::Stream { why } => {
+            if let Some(refused) = fallback_refused(why, SYNC_FALLBACK.load(Ordering::Relaxed)) {
+                return Err(refused.into());
+            }
             eprintln!("Timing from the stream's own packets: {}.", why_words(why))
         }
         // A way of timing a newer library added.
@@ -5760,11 +5920,22 @@ mod tests {
                 }
             }
         }
-        let why = refused(&["ptp", "--ptp-sync-interval", "0"]).expect("refused under aes67");
+        // Under aes67 too since phase 2, within AES67-2018 A.2.2's ranges.
+        assert!(refused(&["ptp", "--ptp-sync-interval", "-4"]).is_none());
+        let why = refused(&["ptp", "--ptp-sync-interval", "2"]).expect("outside A.2.2");
         assert!(
-            why.contains("only under IEEE 1588's default profiles"),
+            why.contains("--ptp-sync-interval") && why.contains("is outside"),
             "{why}"
         );
+        let why = refused(&[
+            "--ptp-profile",
+            "st2059-2",
+            "ptp",
+            "--ptp-sync-interval",
+            "0",
+        ])
+        .expect("refused under st2059-2");
+        assert!(why.contains("only follows here"), "{why}");
         let cli = Cli::try_parse_from([
             "anyway",
             "--ptp-profile",
@@ -7328,10 +7499,121 @@ mod tests {
         }
     }
 
+    /// `--conformance` on the command line: what strict asks of each
+    /// command, the old flag's alias, and a departing flag refused.
+    #[test]
+    fn an_allow_list_of_ptp_sys_is_refused_under_strict() {
+        let cli = |list: &[&str]| {
+            let mut args = vec!["anyway", "ptp", "sys"];
+            args.extend(list);
+            Cli::try_parse_from(args).unwrap()
+        };
+        let none = conformance_flags(&cli(&[]));
+        assert!(none.ptp_sys && !none.allow_list);
+        let listed = conformance_flags(&cli(&[
+            "--ptp-allowed-grandmaster",
+            "00-1D-C1-FF-FE-12-34-56",
+        ]));
+        assert!(listed.allow_list);
+        let setting = conformance::setting(Some("strict,ptp.sys-no-management=on"), false).unwrap();
+        assert!(conformance::choose(&setting, none, true).is_ok());
+        let why = conformance::choose(&setting, listed, true).unwrap_err();
+        assert!(why.0.contains("ptp.leader-allow-list=on"), "{why}");
+    }
+
+    #[test]
+    fn conformance_strict_sets_what_the_standards_ask() {
+        use anyway_stream::ptp_service::Election;
+        let applied = |args: &[&str]| {
+            let mut cli = Cli::try_parse_from([&["anyway"], args].concat()).unwrap();
+            apply_conformance(&mut cli).map(|choice| (cli, choice))
+        };
+        let (cli, choice) = applied(&["--conformance", "strict", "receive", "x"]).unwrap();
+        assert_eq!(choice.election, Election::STANDARD);
+        assert_eq!(cli_profile(&cli), PtpProfile::Aes67Defaults);
+        let Command::Receive { sync_failure, .. } = &cli.command else {
+            panic!()
+        };
+        assert_eq!(sync_failure.as_deref(), Some("report"));
+        let (cli, _) = applied(&["--conformance", "strict", "send"]).unwrap();
+        let Command::Send { timestamp_mode, .. } = cli.command else {
+            panic!()
+        };
+        assert!(timestamp_mode);
+        // With a card TSMODE cannot be said: residual, in no other list.
+        let (cli, choice) =
+            applied(&["--conformance", "strict", "send", "--card", "Studio"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Send {
+                timestamp_mode: false,
+                ..
+            }
+        ));
+        let line = choice.status_line();
+        let (active, residual) = line.split_once(" · residual: ").unwrap();
+        assert!(residual.contains("st2110-10.tsmode"), "{line}");
+        assert!(!active.contains("st2110-10.tsmode"), "{line}");
+        // Today's defaults without it.
+        let (cli, choice) = applied(&["receive", "x"]).unwrap();
+        assert_eq!(choice.election, Election::ANYWAY);
+        assert_eq!(cli_profile(&cli), PtpProfile::Aes67Media);
+        let Command::Receive { sync_failure, .. } = &cli.command else {
+            panic!()
+        };
+        assert_eq!(sync_failure.as_deref(), Some("retime"));
+        // The old flag: the Annex A defaults, this program's election.
+        let (cli, choice) = applied(&["--aes67-defaults", "ptp"]).unwrap();
+        assert_eq!(cli_profile(&cli), PtpProfile::Aes67Defaults);
+        assert_eq!(choice.election, Election::ANYWAY);
+        // A departing flag: refused, with the override that allows it.
+        let refused = applied(&["--conformance", "strict", "--ptp-max-step", "5", "ptp"])
+            .err()
+            .unwrap();
+        let refused = refused.downcast_ref::<conformance::Refused>().unwrap();
+        assert!(refused.0.contains("ptp.step-guard=on"), "{refused}");
+        assert!(applied(&[
+            "--conformance",
+            "strict,ptp.step-guard=on",
+            "--ptp-max-step",
+            "5",
+            "ptp"
+        ])
+        .is_ok());
+        let refused = applied(&[
+            "--conformance",
+            "strict",
+            "receive",
+            "--sync-failure",
+            "retime",
+            "x",
+        ])
+        .err()
+        .unwrap();
+        assert!(refused.downcast_ref::<conformance::Refused>().is_some());
+    }
+
+    /// Strict does not play a stream without the PTP time it names: found
+    /// while writing the conformance statement, when strict turned off
+    /// only the later fallback (a sync failure), not the one at the start.
+    #[test]
+    fn strict_does_not_fall_back_to_stream_timing_without_a_lock() {
+        for why in [Why::NoLock, Why::NoisyLock { jitter_ns: 9e6 }] {
+            let said = fallback_refused(&why, false).expect("refused under strict");
+            assert!(said.contains("aes67.sync-fallback=on"), "{said}");
+            assert_eq!(fallback_refused(&why, true), None);
+        }
+        for why in [Why::Asked, Why::NoPtpNamed, Why::SenderMediaClock] {
+            assert_eq!(fallback_refused(&why, false), None);
+        }
+    }
+
     #[test]
     fn receive_retimes_on_a_sync_failure_unless_asked_only_to_report() {
         let parsed = |args: &[&str]| match Cli::try_parse_from(args).map(|cli| cli.command) {
-            Ok(Command::Receive { sync_failure, .. }) => on_sync_failure(&sync_failure),
+            Ok(Command::Receive { sync_failure, .. }) => {
+                on_sync_failure(sync_failure.as_deref().unwrap_or("retime"))
+            }
             _ => panic!("not parsed as receive"),
         };
         assert_eq!(parsed(&["anyway", "receive", "x"]), OnSyncFailure::Retime);

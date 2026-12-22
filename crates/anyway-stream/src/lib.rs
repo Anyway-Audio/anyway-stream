@@ -86,6 +86,9 @@ pub mod timestamping;
 #[cfg(windows)]
 mod windows;
 
+/// The compliance switch (`--conformance`): its registry, setting and
+/// resolver, and the clockIdentity plan.
+pub use anyway_conformance as conformance;
 pub use anyway_stream_proto as proto;
 
 // Test settings read under their new and old names (shared with other crates).

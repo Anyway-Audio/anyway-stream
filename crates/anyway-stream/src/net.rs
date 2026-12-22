@@ -14,8 +14,128 @@ pub const DSCP_MEDIA: u8 = 34;
 /// DSCP for PTP event packets (EF), as AES67 recommends.
 pub const DSCP_CLOCK: u8 = 46;
 
-/// TAI is ahead of UTC by this many seconds (unchanged since 2017).
+/// TAI is ahead of UTC by this many seconds (unchanged since 2017): the
+/// value used when no source on this machine says ([`tai_offset`]), and
+/// then never announced as valid.
 pub const TAI_OFFSET_S: i64 = 37;
+
+/// TAI − UTC as this machine knows it, and whether a source said it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TaiOffset {
+    /// The offset, seconds.
+    pub seconds: i16,
+    /// Whether a source on this machine gave it: the kernel's TAI offset
+    /// (Linux, when a time service has set it), or the leap second list
+    /// (`leap-seconds.list`, while it has not expired). When false the
+    /// offset is [`TAI_OFFSET_S`], and a clock serving does not announce
+    /// it as valid (IEEE 1588-2019 8.2.4.3).
+    pub known: bool,
+}
+
+/// Where the leap second list is looked for.
+const LEAP_SECONDS_LISTS: &[&str] = &[
+    "/usr/share/zoneinfo/leap-seconds.list",
+    "/etc/leap-seconds.list",
+    "/usr/share/zoneinfo/right/leap-seconds.list",
+];
+
+/// TAI − UTC from this machine's sources (see [`TaiOffset`]), read again
+/// at most once a minute.
+pub fn tai_offset() -> TaiOffset {
+    use std::sync::Mutex;
+    static CACHE: Mutex<Option<(i64, TaiOffset)>> = Mutex::new(None);
+    let now = local_now_ns();
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, offset)) = *cache {
+        if now.saturating_sub(at) < 60_000_000_000 {
+            return offset;
+        }
+    }
+    let offset = read_tai_offset();
+    *cache = Some((now, offset));
+    offset
+}
+
+fn read_tai_offset() -> TaiOffset {
+    if let Some(seconds) = kernel_tai_offset() {
+        return TaiOffset {
+            seconds,
+            known: true,
+        };
+    }
+    let utc_s = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    for path in LEAP_SECONDS_LISTS {
+        let found = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|text| leap_seconds_offset(&text, utc_s));
+        if let Some(seconds) = found {
+            return TaiOffset {
+                seconds,
+                known: true,
+            };
+        }
+    }
+    TaiOffset {
+        seconds: TAI_OFFSET_S as i16,
+        known: false,
+    }
+}
+
+/// The kernel's TAI offset, when a time service has set it (Linux: the
+/// `tai` field of `ntp_adjtime`, 0 when unset). Read-only.
+fn kernel_tai_offset() -> Option<i16> {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        // SAFETY: an all-zero timex asks for no change (modes 0); the
+        // call only fills it in.
+        let mut timex: libc::timex = unsafe { std::mem::zeroed() };
+        let state = unsafe { libc::ntp_adjtime(&mut timex) };
+        (state >= 0 && (10..=100).contains(&timex.tai)).then_some(timex.tai as i16)
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    {
+        None
+    }
+}
+
+/// Seconds from the NTP epoch (1900) to the Unix one (1970).
+const NTP_TO_UNIX_S: u64 = 2_208_988_800;
+
+/// TAI − UTC at Unix time `utc_s` from the text of a `leap-seconds.list`
+/// (IERS and NIST's format: lines of NTP seconds and the offset from
+/// then on, `#` comments, and `#@` with the NTP time the list expires).
+/// `None` when the list has expired or gives no entry at or before then.
+pub(crate) fn leap_seconds_offset(text: &str, utc_s: u64) -> Option<i16> {
+    let now = utc_s.checked_add(NTP_TO_UNIX_S)?;
+    let mut expires = None;
+    let mut offset = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("#@") {
+            expires = rest.trim().parse::<u64>().ok();
+            continue;
+        }
+        if line.starts_with('#') || line.is_empty() {
+            continue;
+        }
+        let mut words = line.split_whitespace();
+        let (Some(at), Some(value)) = (words.next(), words.next()) else {
+            continue;
+        };
+        let (Ok(at), Ok(value)) = (at.parse::<u64>(), value.parse::<i16>()) else {
+            continue;
+        };
+        if at <= now {
+            offset = Some(value);
+        }
+    }
+    if expires? <= now {
+        return None;
+    }
+    offset
+}
 
 /// This machine's monotonic clock, in nanoseconds. Only differences mean
 /// anything. On macOS and iOS it is the uptime clock, the one the kernel stamps
@@ -184,7 +304,7 @@ pub fn system_tai_ns() -> i64 {
     let utc = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
-    utc.as_nanos() as i64 + TAI_OFFSET_S * 1_000_000_000
+    utc.as_nanos() as i64 + i64::from(tai_offset().seconds) * 1_000_000_000
 }
 
 /// A processor sleep state that takes longer than this to leave makes a
@@ -363,7 +483,7 @@ fn address_made_for(machine: &[u8; 16], interface: &str) -> [u8; 6] {
 /// I/O Registry's `IOPlatformExpertDevice`, the Hardware UUID that
 /// System Information shows); `None` if the system does not give it.
 #[cfg(target_os = "macos")]
-fn machine_uuid() -> Option<[u8; 16]> {
+pub(crate) fn machine_uuid() -> Option<[u8; 16]> {
     let mut id = [0u8; 16];
     let wait = libc::timespec {
         tv_sec: 1,
@@ -2345,6 +2465,40 @@ mod stamps {
 }
 
 #[cfg(test)]
+mod tai_tests {
+    use super::*;
+
+    const LIST: &str = "# a comment\n#$ 3929093303\n#@ 4023129600\n\
+        2272060800 10 # 1 Jan 1972\n3644697600 36 # 1 Jul 2015\n3692217600 37 # 1 Jan 2017\n";
+
+    /// Review M2: the offset comes from the list in force, and none is
+    /// taken from a list that has expired.
+    #[test]
+    fn the_leap_second_list_gives_the_offset_until_it_expires() {
+        let unix = |ntp: u64| ntp - NTP_TO_UNIX_S;
+        assert_eq!(leap_seconds_offset(LIST, unix(3_700_000_000)), Some(37));
+        assert_eq!(leap_seconds_offset(LIST, unix(3_650_000_000)), Some(36));
+        assert_eq!(leap_seconds_offset(LIST, unix(2_272_060_799)), None);
+        assert_eq!(
+            leap_seconds_offset(LIST, unix(4_023_129_600)),
+            None,
+            "expired"
+        );
+        let no_expiry = "3692217600 37\n";
+        assert_eq!(leap_seconds_offset(no_expiry, unix(3_700_000_000)), None);
+    }
+
+    #[test]
+    fn an_offset_not_known_is_the_fallback() {
+        let o = read_tai_offset();
+        if !o.known {
+            assert_eq!(i64::from(o.seconds), TAI_OFFSET_S);
+        }
+        assert_eq!(tai_offset(), tai_offset());
+    }
+}
+
+#[cfg(test)]
 mod tests {
 
     /// F-31: an `IP_PKTINFO` control message whose stated length is too
@@ -3123,8 +3277,15 @@ mod tests {
         let all = if_addrs::get_if_addrs().expect("the interfaces are listed");
         for interface in all {
             if let std::net::IpAddr::V4(address) = interface.ip() {
-                let identity = clock_card_address(address)
-                    .map(anyway_stream_proto::ptp::ClockIdentity::from_mac);
+                // Domain 0, slot 0: the first clock on the card.
+                let identity = clock_card_address(address).map(|mac| {
+                    crate::identity_claim::identity_in_slot(
+                        mac,
+                        0,
+                        0,
+                        crate::identity_claim::install_key().0,
+                    )
+                });
                 println!(
                     "{:<24} {:<15} {:?} identity {}",
                     interface.name,

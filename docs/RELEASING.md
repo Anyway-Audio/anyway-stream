@@ -98,7 +98,7 @@ dependencies and MSRV only),
 line of their own, starting at 0.1.0-beta.8. They are not published from
 this repository any more, and their trusted publishers on crates.io name
 that repository. The crates here require them by an ordinary requirement
-(`"0.1.0-beta.8"`: that version or any later 0.1), never `=`, so a
+(`"0.1.0-beta.9"`: that version or any later 0.1), never `=`, so a
 release of Anyway Base needs no release and no pin change here;
 `Cargo.lock` takes a newer one when `cargo update` or Dependabot moves
 it. A release here needs every Anyway Base version it requires to be on
@@ -115,8 +115,9 @@ Not published (`publish = false`): `anyway-bench`, `anyway-wincapture`,
 Each crate is published after every crate it depends on, read from the
 Cargo.toml files:
 
-1. `anyway-stream`: on Anyway Base's `anyway-stream-proto`, `anyway-dns`
-   and `anyway-ptp-servo`, which are on crates.io already (see above).
+1. `anyway-stream`: on Anyway Base's `anyway-stream-proto`, `anyway-dns`,
+   `anyway-ptp-servo` and `anyway-conformance`, which are on crates.io
+   already (see above).
 2. `anyway-stream-audio`: on `anyway-stream`.
 3. `anyway-card-layout`: on none (from macos-driver/).
 4. `anyway-card`: on `anyway-card-layout` (from macos-driver/).

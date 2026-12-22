@@ -30,6 +30,82 @@ arm; `phc_tools::make_servo` takes an oscillator; and
 pins `anyway-stream-proto`, `anyway-dns` or `anyway-ptp-servo` with `=`
 beside `anyway-stream` should require them by range, as this crate does.
 
+### Changed: `--conformance` in Anyway Stream (phase 2)
+
+- **Breaking, and to do before you upgrade: read your grandmaster
+  allow-lists again.** The PTP clockIdentity of every Anyway clock is new,
+  in every mode. A list made with 0.1.0-beta.7 or older
+  (`PtpConfig::allowed_grandmasters`, and any identity given to
+  `anyway ptp sys --ptp-allowed-grandmaster`) names the old ones, so it
+  refuses the leader it was made to allow: a clock that may serve then
+  serves by itself, and `anyway ptp sys` holds over with no leader. Turn
+  the lists off, upgrade the clocks, read each new identity, then make the
+  lists again. To read it: `anyway ptp` on the clock's own machine prints
+  it at the start, and `anyway ptp sys --observe` with no list prints the
+  leader's as `leader=`. A list that holds an identity in the old form
+  (FF-FE in the middle) is said by `PtpService::allow_list_warning`, which
+  a host should show, and in a note of `anyway ptp sys`. The same goes for
+  an identity kept in a stream description or a monitoring tool. Other
+  makers' clocks keep theirs.
+- The new identity is an ELI-48 on the Administrator CID 3A-A3-F8
+  (`anyway-conformance`'s `identity`), no longer the card's MAC with
+  FF-FE. It is hashed from the card's address with the machine's own ID
+  as the key (`/etc/machine-id`, the Mac's hardware UUID, Windows'
+  `MachineGuid`; read, never sent), so it is the same for every account
+  and service on the machine, and the address cannot be checked against
+  it. Where the system has no such ID the key is a secret kept for the
+  account (`clock-identity.key`), else a built-in one: `anyway ptp` says
+  which, and `PtpService::identity_key` gives it. In a container, see
+  `--clock-id` in docs/COMMAND.md. An identity made up for the run is
+  random on the same CID.
+- `--conformance <SPEC>` for every command. Under `strict`: IEEE 1588's
+  election (no follow-first, no serve hold, no wait for a second worse
+  Announce; each is a row of its own, and `Election` in `PtpConfig`), the
+  default values of AES67 Annex A for PTP (the media profile itself is not
+  claimed), `send` with TSMODE and
+  TSDELAY, `receive --sync-failure report` by default and no fall-back to
+  the stream's own timing when there is no PTP lock, and every flag
+  that departs refused (exit status 2) with the override that allows it.
+  When given, a status line names the setting, the departures in force
+  and the residual ones strict cannot turn off yet.
+  A departure of a newer `anyway-conformance` that this version does not
+  know how to turn off is among the residual ones.
+- `--aes67-defaults` is deprecated: it warns and is the same as
+  `--conformance anyway,aes67.priority1=off,aes67.announce-interval=off,aes67.announce-timeout=off,ptp.foreign-window-floor=off`.
+- `--ptp-announce-interval`, `--ptp-sync-interval`,
+  `--ptp-delay-req-interval` and `--ptp-announce-timeout` are taken under
+  the AES67 profiles too, within AES67-2018 A.2.2's ranges (the row
+  `aes67.master-ranges` is retired). `PtpProfile::interval_ranges`.
+- The election compares this clock's own data set with an Announce by
+  IEEE 1588-2019 9.3.4 (Figures 34 and 35), in every mode. An Announce
+  from another port naming this clock as grandmaster is never better than
+  it and never followed, whatever it says and whatever the allow-list: a
+  clock cannot be made to follow itself.
+- currentUtcOffset comes from this machine (the kernel's TAI offset on
+  Linux, else a leap-seconds.list not past its expiry) or, when
+  following, from the leader (and while its time is carried on after it
+  goes, not on this clock's own time); it is announced valid only when one of
+  them says. It was the constant 37, always valid. `net::tai_offset`.
+- A twin (an Announce under this clock's identity it did not send) now
+  makes a clock whose identity this program made take a new, random one
+  on the same CID (`PtpEvent::IdentityRenewed`), once in a run. Nobody
+  else can have that one, so an Announce that carries it is forged: it is
+  dropped and counted (`ClockStatus::forged_announces`), and the clock
+  serves on. A clock with
+  a given `--clock-id`, or with an allow-list, keeps the old rule.
+- CLOCK_DESCRIPTION gives IEEE 1588-2019's identifiers for its default
+  profiles (I.3.1, I.4.1) in PTP 2.1, 2008's in 2.0 (the row
+  `ptp.profile-identifier` is retired).
+- A conformance statement for AES67-2023, in the order of its Annex G:
+  docs/conformance/aes67.md. It is made from conformance/aes67.toml and
+  the departure registry, and a test fails when it is stale.
+- `anyway-stream` depends on `anyway-conformance` (re-exported as
+  `anyway_stream::conformance`), the conformance switch's shared crate,
+  released from Anyway Base (Anyway-Audio/anyway-base).
+- `anyway ptp sys --ptp-allowed-grandmaster` departs from IEEE 1588-2019
+  9.3 (`ptp.leader-allow-list`), so `strict` refuses it unless that
+  departure is allowed.
+
 ### Added: `anyway ptp sys --ptp-allowed-grandmaster`
 
 `anyway` command (and `phc_tools::run::run_ptp_sys`, which now says a
@@ -57,7 +133,7 @@ refused grandmaster in its notes).
   from this repository, and so are the fuzz targets of their parsers
   (`rtp`, `sdp`, `sap`, `ptp`, `rtsp`, `pcm_decode`, `dns_wire`,
   `dns_message`) and their corpora, which went with them.
-- `anyway-stream` and `anyway-cli` require them as `0.1.0-beta.8` (that
+- `anyway-stream` and `anyway-cli` require them as `0.1.0-beta.9` (that
   version or any later `0.1`), no longer with `=`: Anyway Base promises
   that its frozen crates' APIs only grow within `0.1`, and checks it in
   CI. A program built on `anyway-stream` and on Anyway Control therefore
@@ -66,6 +142,9 @@ refused grandmaster in its notes).
   version of a shared crate needs no release here. Nothing changes in
   behaviour or in `anyway-stream`'s API (`anyway_stream::proto` and the
   re-exported `ServoKind` are the same items).
+- With 0.1.0-beta.9 of them, a description with no `a=ptime` is read as 48
+  frames a packet at 44.1 kHz (AES67-2023 7.2.1; it was 44), and a RAVENNA
+  name with a control character is refused.
 - CI here no longer builds, lints, tests or fuzzes those three crates
   (Anyway Base's does, with the same gates), and the semver job blocks for
   no crate until the release candidates.

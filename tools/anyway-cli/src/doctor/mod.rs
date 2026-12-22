@@ -49,12 +49,10 @@ pub(crate) fn listen_seconds(seconds: Option<u64>, long: bool) -> u64 {
     seconds.unwrap_or(if long { LONG_SECONDS } else { DEFAULT_SECONDS })
 }
 
-/// This machine's clock now, as TAI nanoseconds (UTC + 37 s).
+/// This machine's clock now, as TAI nanoseconds (UTC plus TAI − UTC as
+/// this machine knows it, `net::tai_offset`).
 fn tai_now_ns() -> i64 {
-    let since = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    since.as_nanos() as i64 + net::TAI_OFFSET_S * 1_000_000_000
+    net::system_tai_ns()
 }
 
 /// A number for this run, to tell its own test packets from another's.
