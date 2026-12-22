@@ -1658,6 +1658,101 @@ pub(crate) fn ignore_port_unreachable(socket: &Socket) {
     }
 }
 
+/// Has the system drop every datagram to `socket` that is not from one of
+/// `from`, before it takes room in the socket's queue or wakes a reader.
+/// Linux only, with a classic BPF program; elsewhere, or if the system
+/// refuses, this gives false and the reader must look for itself. `from` are
+/// addresses of the socket's own family.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) fn drop_other_sources(socket: &UdpSocket, from: &[std::net::IpAddr]) -> bool {
+    use std::os::fd::AsRawFd;
+    let program = source_filter(from);
+    let filter = libc::sock_fprog {
+        len: program.len() as libc::c_ushort,
+        filter: program.as_ptr() as *mut libc::sock_filter,
+    };
+    // SAFETY: `filter` names `program`, which outlives the call; the system
+    // copies and checks it.
+    let result = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_ATTACH_FILTER,
+            &filter as *const _ as *const libc::c_void,
+            std::mem::size_of_val(&filter) as libc::socklen_t,
+        )
+    };
+    result == 0
+}
+
+/// The program of [`drop_other_sources`]: for each address, compares the
+/// source in the IP header word by word, and keeps the datagram if all are
+/// equal; after the last, drops it.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn source_filter(from: &[std::net::IpAddr]) -> Vec<libc::sock_filter> {
+    /// Offsets from here on count from the IP header (`SKF_NET_OFF`).
+    const IP_HEADER: u32 = -0x10_0000i32 as u32;
+    // Load a 32-bit word; jump if equal; return.
+    const LOAD: u16 = 0x20;
+    const IF_EQUAL: u16 = 0x15;
+    const RETURN: u16 = 0x06;
+    let step = |code, jt, jf, k| libc::sock_filter { code, jt, jf, k };
+    let mut program = Vec::new();
+    for address in from {
+        let (at, bytes) = match address {
+            std::net::IpAddr::V4(v4) => (12, v4.octets().to_vec()),
+            std::net::IpAddr::V6(v6) => (8, v6.octets().to_vec()),
+        };
+        let words = bytes.len() as u32 / 4;
+        for (index, word) in bytes.chunks(4).enumerate() {
+            let index = index as u32;
+            let value = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+            program.push(step(LOAD, 0, 0, IP_HEADER + at + 4 * index));
+            // Unequal: past the words left and the return, to the next one.
+            let past = (2 * (words - index - 1) + 1) as u8;
+            program.push(step(IF_EQUAL, 0, past, value));
+        }
+        program.push(step(RETURN, 0, 0, u32::MAX));
+    }
+    program.push(step(RETURN, 0, 0, 0));
+    program
+}
+
+/// Elsewhere there is no such filter.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub(crate) fn drop_other_sources(_socket: &UdpSocket, _from: &[std::net::IpAddr]) -> bool {
+    false
+}
+
+/// How many datagrams the system dropped at `socket` since it was opened,
+/// for want of room or by its filter; `None` where it doesn't say.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) fn dropped_at(socket: &UdpSocket) -> Option<u32> {
+    use std::os::fd::AsRawFd;
+    // Of the kernel's sock_diag.h: nine words, the drops last.
+    const SO_MEMINFO: libc::c_int = 55;
+    const DROPS: usize = 8;
+    let mut words = [0u32; 9];
+    let mut length = std::mem::size_of_val(&words) as libc::socklen_t;
+    // SAFETY: the system writes at most `length` bytes into `words`.
+    let result = unsafe {
+        libc::getsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            SO_MEMINFO,
+            words.as_mut_ptr() as *mut libc::c_void,
+            &mut length,
+        )
+    };
+    (result == 0 && length as usize == std::mem::size_of_val(&words)).then_some(words[DROPS])
+}
+
+/// Elsewhere it is not asked.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub(crate) fn dropped_at(_socket: &UdpSocket) -> Option<u32> {
+    None
+}
+
 /// True for a socket read cut short by a signal (`EINTR`, "Interrupted
 /// system call"): nothing went wrong, and the read is to be made again.
 /// [`recv_timestamped`] makes it again itself; a loop around a plain
@@ -2414,6 +2509,73 @@ mod tests {
     /// F-31: an `IP_PKTINFO` control message whose stated length is too
     /// short for an `in_pktinfo` is not read past.
     #[cfg(unix)]
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_system_drops_what_is_not_from_the_sources_given() {
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let from = ["127.0.0.2", "127.0.0.4"].map(|a| a.parse().unwrap());
+        assert!(drop_other_sources(&receiver, &from));
+        receiver
+            .set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        let to = receiver.local_addr().unwrap();
+        for last in 1..=5u8 {
+            let sender = UdpSocket::bind((Ipv4Addr::new(127, 0, 0, last), 0)).unwrap();
+            sender.send_to(&[last; 9], to).unwrap();
+        }
+        let mut heard = Vec::new();
+        let mut buffer = [0; 100];
+        while let Ok(length) = receiver.recv(&mut buffer) {
+            assert_eq!(length, 9, "whole");
+            heard.push(buffer[0]);
+        }
+        assert_eq!(heard, [2, 4]);
+        assert_eq!(dropped_at(&receiver), Some(3));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_source_filter_tells_ipv6_addresses_apart_by_every_word() {
+        use std::net::{IpAddr, Ipv6Addr};
+        // Run here, as a machine has only one loopback IPv6 address.
+        let run = |program: &[libc::sock_filter], source: Ipv6Addr| {
+            let octets = source.octets();
+            let (mut at, mut word) = (0, 0);
+            loop {
+                let step = program[at];
+                at += 1;
+                match step.code {
+                    0x20 => {
+                        let from = (step.k.wrapping_add(0x10_0000) - 8) as usize;
+                        word = u32::from_be_bytes(octets[from..from + 4].try_into().unwrap());
+                    }
+                    0x15 => at += usize::from(if word == step.k { step.jt } else { step.jf }),
+                    _ => return step.k != 0,
+                }
+            }
+        };
+        let allowed = [[1, 2, 3, 4, 5, 6, 7, 8], [1, 2, 3, 4, 5, 6, 7, 9]].map(Ipv6Addr::from);
+        let program = source_filter(&allowed.map(IpAddr::V6));
+        assert!(allowed.iter().all(|&address| run(&program, address)));
+        for word in 0..8 {
+            let mut other = allowed[0].segments();
+            other[word] ^= 0x100;
+            assert!(!run(&program, Ipv6Addr::from(other)), "{word}");
+        }
+        if let Ok(receiver) = UdpSocket::bind("[::1]:0") {
+            assert!(drop_other_sources(
+                &receiver,
+                &[IpAddr::V6(Ipv6Addr::LOCALHOST)]
+            ));
+            let to = receiver.local_addr().unwrap();
+            receiver.send_to(b"self", to).unwrap();
+            receiver
+                .set_read_timeout(Some(Duration::from_secs(1)))
+                .unwrap();
+            assert_eq!(receiver.recv(&mut [0; 9]).unwrap(), 4);
+        }
+    }
+
     #[test]
     fn a_pktinfo_control_message_too_short_for_its_payload_is_not_read() {
         let mut control = [0u64; 16];

@@ -366,7 +366,7 @@ fn status_line(status: &LinkStatus) -> String {
     }
     if status.strangers > 0 {
         parts.push(format!(
-            "{} packets from addresses not allowed",
+            "{} packets dropped at the port (from addresses not allowed, or no room)",
             status.strangers
         ));
     }

@@ -388,8 +388,9 @@ fn a_stranger_hears_nothing() {
         stranger.send_to(datagram, b.local_addr()).unwrap();
     }
     assert!(stranger.recv(&mut [0; 10]).is_err());
-    let status = wait(&b, 2, |status| status.strangers == 2);
-    assert_eq!(status.dropped, 2);
+    // All four dropped by the system: the link never saw them.
+    let status = wait(&b, 2, |status| status.strangers == 4);
+    assert_eq!(status.dropped, 0);
     assert_eq!(status.situation, Some(Situation::Waiting));
 }
 

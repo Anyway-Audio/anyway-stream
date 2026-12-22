@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Chase Fiore
 
 //! A flood at a link's port from an address it does not allow: the link's
-//! thread reads no more than its budget and sleeps between. Linux, which
+//! thread never sees it, and sleeps. Linux, which
 //! says how long each thread ran.
 #![cfg(target_os = "linux")]
 
@@ -31,40 +31,57 @@ fn thread(name: &str) -> (f64, u32) {
     panic!("no thread {name}");
 }
 
-#[test]
-fn a_flood_from_a_stranger_does_not_keep_the_link_awake() {
-    let bind = SocketAddr::from(([127, 0, 0, 1], 0));
-    let config = LinkConfig::new("B", LinkRole::Listen(vec![bind.ip()]), bind);
-    let link = LinkSession::open(config, None).unwrap();
-    let to = link.local_addr();
+/// The share of the time the link's thread ran while `from` sent as fast as
+/// it could.
+fn share_under_flood(from: &str, to: SocketAddr) -> f64 {
     let (stop, sent) = (AtomicBool::new(false), AtomicU64::new(0));
+    let mut share = 0.0;
     std::thread::scope(|scope| {
         for _ in 0..2 {
             scope.spawn(|| {
-                let stranger = UdpSocket::bind("127.0.0.2:0").unwrap();
+                let socket = UdpSocket::bind(from).unwrap();
                 while !stop.load(Ordering::Relaxed) {
-                    if stranger.send_to(&[0x80; 200], to).is_ok() {
+                    if socket.send_to(&[0x80; 200], to).is_ok() {
                         sent.fetch_add(1, Ordering::Relaxed);
                     }
                 }
             });
         }
         std::thread::sleep(Duration::from_millis(500));
-        let (before, policy) = thread("anyway-link");
+        let (before, _) = thread("anyway-link");
         std::thread::sleep(Duration::from_secs(3));
         let (after, _) = thread("anyway-link");
         stop.store(true, Ordering::Relaxed);
-        let share = (after - before) / 3.0;
-        let flood = sent.load(Ordering::Relaxed);
-        assert!(flood > 100_000, "a flood of only {flood}");
-        assert!(
-            share < 0.4,
-            "the link's thread ran {:.0} % of the time",
-            share * 100.0
-        );
-        assert_eq!(policy, 0, "ordinary priority for what anyone may send");
+        share = (after - before) / 3.0;
     });
-    // At most sixteen a millisecond were looked at.
-    let seen = link.status().strangers;
-    assert!(seen < 16 * 3_600 + 1_000, "{seen}");
+    let flood = sent.load(Ordering::Relaxed);
+    assert!(flood > 100_000, "a flood of only {flood}");
+    println!(
+        "{from}: {} datagrams a second, {:.0} % of a core",
+        flood * 2 / 7,
+        share * 100.0
+    );
+    share
+}
+
+#[test]
+fn a_flood_does_not_keep_the_link_awake() {
+    let bind = SocketAddr::from(([127, 0, 0, 1], 0));
+    let config = LinkConfig::new("B", LinkRole::Listen(vec![bind.ip()]), bind);
+    let link = LinkSession::open(config, None).unwrap();
+    assert_eq!(
+        thread("anyway-link").1,
+        0,
+        "ordinary priority: it reads what anyone may send"
+    );
+
+    // A stranger: the system drops and counts them.
+    assert!(share_under_flood("127.0.0.2:0", link.local_addr()) < 0.1);
+    std::thread::sleep(Duration::from_millis(300));
+    let status = link.status();
+    assert!(status.strangers > 100_000, "{status:?}");
+    assert!(!status.crowded);
+
+    // From an allowed address the link must look at them: some, and no more.
+    assert!(share_under_flood("127.0.0.1:0", link.local_addr()) < 0.8);
 }

@@ -256,6 +256,9 @@ pub struct Report {
     pub dropouts: u32,
     /// The delay it plays at, in milliseconds; 0 before it plays.
     pub delay_ms: u16,
+    /// More came to its port in the last second than it reads: what is
+    /// missing may be lost there, and not on the line.
+    pub crowded: bool,
 }
 
 /// Sent by both ends five times a second while a link is up.
@@ -538,6 +541,7 @@ impl Message {
                     w.put(&count.to_be_bytes());
                 }
                 w.put(&report.delay_ms.to_be_bytes());
+                w.put(&[report.crowded as u8]);
             }
             Message::Goodbye { session } => {
                 w.put(&[6]);
@@ -613,6 +617,7 @@ impl Message {
                             repaired: r.u32()?,
                             dropouts: r.u32()?,
                             delay_ms: r.u16()?,
+                            crowded: r.u8()? != 0,
                         },
                     },
                 }
@@ -672,6 +677,7 @@ mod tests {
                 repaired: 3,
                 dropouts: 4,
                 delay_ms: 240,
+                crowded: true,
             },
         };
         std::vec![

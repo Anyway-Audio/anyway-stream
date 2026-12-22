@@ -10,6 +10,10 @@
 //! row, it stops, says why, and tries again after 30 s, then after twice as
 //! long each time, up to ten minutes. A minute of good running forgets that.
 //!
+//! A second in which the other end's port was crowded is left out. What is
+//! missing then may have been lost at the port, to datagrams from others: a
+//! line that is not full must not be left unused for minutes because of them.
+//!
 //! This stands in for RFC 8083's circuit breakers. Its congestion breaker
 //! (section 4.3) compares the rate with what TCP would reach, which a
 //! stream with repaired loss passes on many good lines; this one judges
@@ -71,9 +75,16 @@ impl Breaker {
     }
 
     /// Takes a report: packets sent and arrived so far, copies included,
-    /// both modulo 2^32. True when the stream must stop now.
-    pub fn report(&mut self, now_ns: i64, sent: u32, arrived: u32) -> bool {
+    /// both modulo 2^32, and whether the other end's port is crowded
+    /// ([`crate::wire::Report::crowded`]). True when the stream must stop
+    /// now.
+    pub fn report(&mut self, now_ns: i64, sent: u32, arrived: u32, crowded: bool) -> bool {
         if self.resting_until.is_some() {
+            return false;
+        }
+        if crowded {
+            // Judged from here on, once it is over.
+            self.from = Some((now_ns, sent, arrived));
             return false;
         }
         let since = *self.running_since.get_or_insert(now_ns);
@@ -128,7 +139,7 @@ mod tests {
                 sent = sent.wrapping_add(200);
                 arrived = arrived.wrapping_add((200.0 * share(tick / 5)) as u32);
             }
-            if breaker.report(now, sent, arrived) {
+            if breaker.report(now, sent, arrived, false) {
                 stops.push(tick / 5);
             }
         }
@@ -142,6 +153,27 @@ mod tests {
         assert_eq!(stops.len(), 1);
         assert!((24..=27).contains(&stops[0]), "{stops:?}");
         assert_eq!(breaker.resting().unwrap().1, 50);
+    }
+
+    #[test]
+    fn what_a_crowded_port_loses_is_not_held_against_the_line() {
+        let mut breaker = Breaker::new();
+        let (mut sent, mut arrived) = (0, 0);
+        for tick in 0..300 {
+            sent += 200;
+            arrived += 12;
+            assert!(!breaker.report(tick * 200 * MS, sent, arrived, true));
+        }
+        // And once it is over, a full line still is.
+        let mut stopped = None;
+        for tick in 300..400 {
+            sent += 200;
+            arrived += 100;
+            if breaker.report(tick * 200 * MS, sent, arrived, false) {
+                stopped = stopped.or(Some((tick - 300) / 5));
+            }
+        }
+        assert!(stopped.is_some_and(|seconds| seconds <= 6), "{stopped:?}");
     }
 
     #[test]

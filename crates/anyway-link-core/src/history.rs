@@ -9,8 +9,9 @@
 //! bytes that were sent first. Copies may take a quarter
 //! of the stream's own rate, averaged over the time the history covers;
 //! past that a request waits, and the oldest waiting are dropped first. And
-//! at any moment they go out at no more than twice the stream's rate, so
-//! that a long break is not answered with a burst that causes the next one.
+//! at any moment they go out at no more than twice the stream's rate (beside
+//! the stream, so the line sees up to three times), so that a long break is
+//! not answered with a burst that causes the next one.
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;

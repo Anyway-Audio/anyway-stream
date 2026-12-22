@@ -73,11 +73,14 @@ pub const DEFAULT_TAKES_RATE: u32 = 48_000;
 const DATAGRAM_BYTES: usize = 1500;
 /// Reports (RTCP) go out this often.
 const REPORT_EVERY_NS: i64 = 5 * SECOND;
-/// Datagrams read a millisecond, on average, and at once after a quiet time:
-/// many times what a link needs, and little enough that a flood leaves the
-/// thread asleep most of the time.
-const READS_A_MS: i64 = 16;
-const READS_AT_ONCE: i64 = 256;
+/// Datagrams read a millisecond, on average, and at once after a quiet time.
+/// Strangers' don't count on Linux, where the system drops them before; this
+/// bounds what a flood from a forged source, or elsewhere from anyone, costs
+/// in processor time.
+const READS_A_MS: i64 = 256;
+const READS_AT_ONCE: i64 = 1024;
+/// How long it counts that there was more to read than that.
+const CROWDED_NS: i64 = SECOND;
 /// Calls with no answer before that is said.
 const CALLS_BEFORE_NO_ANSWER: u32 = 5;
 
@@ -338,8 +341,13 @@ pub struct LinkStatus {
     pub far_dropouts: u64,
     /// The delay it plays at, in milliseconds.
     pub far_delay_ms: u16,
-    /// Datagrams from addresses not allowed: none answered.
+    /// Datagrams from addresses not allowed: none answered. On Linux they
+    /// are counted by the system, together with any it had no room for.
     pub strangers: u64,
+    /// More comes to this end's port than it reads: a flood that seems to
+    /// come from an allowed address, or, on other systems than Linux, from
+    /// anywhere.
+    pub crowded: bool,
     /// Datagrams that were nothing a link carries, or not this link's audio.
     pub dropped: u64,
     /// Timed by PTP, and there is no PTP time yet: nothing is sent.
@@ -492,6 +500,11 @@ impl LinkSession {
             LinkRole::Listen(_) => Link::listen(&peers, ours, takes, &mut random)?,
         };
         let socket = Arc::new(open_socket(config.bind)?);
+        // Strangers are dropped by the system where it can: they then take
+        // neither this end's time nor the room of the link's own packets.
+        // Where it can't, the link looks for itself, as it always does.
+        let allowed: Vec<IpAddr> = peers.iter().map(SocketAddr::ip).collect();
+        net::drop_other_sources(&socket, &allowed);
         let local = socket.local_addr()?;
         let shared = Arc::new(Shared {
             status: Mutex::new(LinkStatus::default()),
@@ -600,6 +613,8 @@ struct Reads {
     left: i64,
     /// The millisecond the last ones were given for.
     given_ms: i64,
+    /// When they last ran out.
+    ran_out_ns: Option<i64>,
 }
 
 impl Reads {
@@ -607,7 +622,14 @@ impl Reads {
         Reads {
             left: READS_AT_ONCE,
             given_ms: now_ns / MS,
+            ran_out_ns: None,
         }
+    }
+
+    /// Whether more came lately than is read.
+    fn crowded(&self, now_ns: i64) -> bool {
+        self.ran_out_ns
+            .is_some_and(|then| now_ns - then < CROWDED_NS)
     }
 
     fn give(&mut self, now_ns: i64) {
@@ -712,7 +734,7 @@ impl Engine {
             // With nothing left to read this millisecond, what waits waits,
             // or is dropped by the system.
             if self.reads.left == 0 {
-                std::thread::sleep(Duration::from_millis(2));
+                std::thread::sleep(Duration::from_millis(1));
             } else if net::wait_readable(&[socket], wait).is_err() {
                 std::thread::sleep(wait);
             }
@@ -727,6 +749,7 @@ impl Engine {
                     Err(_) => break,
                 }
                 if !self.reads.take() {
+                    self.reads.ran_out_ns = Some(net::local_now_ns());
                     break;
                 }
             }
@@ -819,10 +842,10 @@ impl Engine {
                         inbound.line_was_full(now_ns);
                     }
                 }
-                let arrived = self.link.far_state().map(|state| state.report.arrived);
-                if let (Some(outbound), Some(arrived)) = (&self.outbound, arrived) {
+                let report = self.link.far_state().map(|state| state.report);
+                if let (Some(outbound), Some(far)) = (&self.outbound, report) {
                     let sent = outbound.sent.load(Ordering::Relaxed);
-                    self.breaker.report(now_ns, sent, arrived);
+                    self.breaker.report(now_ns, sent, far.arrived, far.crowded);
                 }
             }
             Event::Refused(why) => self.refused = Some(why),
@@ -930,12 +953,13 @@ impl Engine {
         }
         if now_ns >= self.next_status_ns {
             self.next_status_ns = now_ns + 100 * MS;
-            self.tell(now_ns);
+            self.tell(now_ns, net::dropped_at(socket).unwrap_or(0));
         }
     }
 
     fn report(&self, now_ns: i64) -> Report {
         let mut report = Report::default();
+        report.crowded = self.reads.crowded(now_ns);
         if let Some(inbound) = &self.inbound {
             let counts = inbound.counts();
             report.arrived = inbound.arrived();
@@ -1022,13 +1046,14 @@ impl Engine {
         }
     }
 
-    fn tell(&mut self, now_ns: i64) {
+    fn tell(&mut self, now_ns: i64, dropped_by_system: u32) {
         let situation = self.situation(now_ns);
         let mut status = recover(&self.shared.status);
         status.situation = Some(situation);
         status.path = self.link.path();
         status.round_trip_ns = self.link.round_trip_ns().map(|(trip, _)| trip);
-        status.strangers = self.link.strangers();
+        status.strangers = self.link.strangers() + u64::from(dropped_by_system);
+        status.crowded = self.reads.crowded(now_ns);
         status.dropped = self.dropped;
         status.raises = self.raises;
         status.waits_for_ptp =

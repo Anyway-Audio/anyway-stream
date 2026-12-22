@@ -57,25 +57,25 @@ Phase 1 has no keys, so it runs where the network itself keeps strangers out. In
 |---|---|
 | Make an engine send | The listener answers only addresses named with `--from`; anyone else gets silence, not even a refusal. A named address gets nothing but a challenge (a random 64-bit number) until it gives that number back, so a forged source gets no audio |
 | Make it take memory | Nothing is allocated for an address not named. For one that is: one call waiting, one link at a time, and memory taken only once the challenge is answered. Its most follows from this end's own settings: the longest delay, and the channels and sample rate it takes. A call that offers more is refused |
-| Keep it busy | The thread that reads the port reads 16 datagrams a millisecond on average, sleeps in between, and runs at ordinary priority. What is over that waits in the system's buffer or is dropped there, the link's own packets among it: a flood can cost dropouts, not the machine |
+| Keep it busy | On Linux the system drops what isn't from an allowed address before the link sees it (a source filter on the socket): it takes no time of the link's and no room of its packets. Elsewhere the link looks at each one itself. Either way it reads at most 256 datagrams a millisecond on average, sleeps when they run out, and runs at ordinary priority |
 | Use it to flood someone else | An answer is never longer than the hello that asked for it (a short hello is ignored), and there are at most 50 a second. Audio goes only to an address that answered a challenge. It ends when 30 s pass without one of our tokens coming back (as RFC 7675 has it) |
-| Ask for endless copies | A request counts only from the link's present address and with both ends' source numbers. Copies take at most a quarter of the stream's rate over time and twice it at any moment, and none are sent before the round trip is known |
+| Ask for endless copies | A request counts only from the link's present address and with both ends' source numbers. Copies take at most a quarter of the stream's rate over time, and at any moment at most twice that rate beside the stream (so the line sees up to three times), and none are sent before the round trip is known |
 | Move a link to itself | A new address is used only if it is allowed, and only after it gives back a new random number together with a proof (SipHash-2-4) that it knows the link's number. The check doesn't say that number, so someone who knows only the audio's source number learns nothing from it |
 
-**What is left.** Someone who can read the packets between the ends can listen in, and can forge. So can someone who can send and receive as an allowed address. Someone who can only forge an allowed address can disturb a call being made. Phase 2's keys end all three.
+**What is left.** Someone who can read the packets between the ends can listen in, and can forge. So can someone who can send and receive as an allowed address. Someone who can only forge an allowed address can disturb a call being made, and can flood: from about 256,000 datagrams a second on, or less on a slower machine, audio goes missing. The far end's sender goes on all the same: the end that is flooded says so in its reports, and what is lost meanwhile isn't held against the line. Phase 2's keys end all three.
 
 **What phase 2 must bring** before a link may leave private networks (from the security review of phase 1):
 
 1. Every datagram authenticated and encrypted, the link's own messages, RTCP and requests included, with replay protection.
 2. A cookie that costs the listener no state, and limits on answers for each source, so that a forged source can't keep a call from being made.
-3. The packet budget stays, and authenticating a datagram is counted against it.
+3. The packet budget and the source filter stay, and authenticating a datagram is counted against the budget. An end that anyone may call can't filter by address until the caller is known.
 4. A cap on the memory of all links of a machine together, set there.
 5. The cap on the peak of copies stays.
 6. Pairing takes the place of the address rule and of `--from`: who may call is known by key.
 
 ## Repair
 
-The sender keeps what it sent, for as long as the longest delay, and sends the same bytes again when asked: a quarter of the stream's rate at most over time, and twice it at any moment, so that the answer to a long break is no burst that causes the next one. The receiver:
+The sender keeps what it sent, for as long as the longest delay, and sends the same bytes again when asked: copies take a quarter of the stream's rate at most over time, and at any moment at most twice it. With the stream itself the line then sees up to three times the stream's rate. The cap is there so that the answer to a long break is no burst that causes the next one. The receiver:
 
 - asks once a gap has stood for the time of three packets, or for longer than packets on this path have lately come out of order (a quarter more than the longest seen in 10 to 20 s), but never so long that a request couldn't work;
 - asks again every 10 ms until an answer could no longer come in time. A request is small, and the way back loses packets in bursts too. The sender sends a copy only once a round trip, so this brings no more copies. (An earlier plan asked once each round trip. In simulation a burst on the way back then cost several round trips.)
@@ -115,7 +115,7 @@ The rows are for 48 kHz in 1 ms packets. The most an end takes at the defaults (
 
 ## A line that is too small
 
-PCM has one rate. If less than nine tenths of what was sent arrives in each of five seconds in a row, the sender stops, says `Not enough bandwidth` with what it needs, and tries again after 30 s, then twice as long each time up to 10 minutes. This stands in for the congestion breaker of RFC 8083 4.3, whose limit (what TCP would reach) many good lines with repaired loss would trip.
+PCM has one rate. If less than nine tenths of what was sent arrives in each of five seconds in a row, the sender stops, says `Not enough bandwidth` with what it needs, and tries again after 30 s, then twice as long each time up to 10 minutes. Seconds in which the other end says its port is crowded aren't judged: a flood must not leave a good line unused for minutes. This stands in for the congestion breaker of RFC 8083 4.3, whose limit (what TCP would reach) many good lines with repaired loss would trip.
 
 ## Where a relay or hole punching would attach
 
@@ -173,6 +173,6 @@ Ten hours of the second case above gave one dropout.
 
 **With PTP**, in network namespaces, both ends following one ptp4l that said it was traceable: the link chose common time, and when that clock was switched off it went on by the other end's rate. The tone recorded over the whole of it, 38 s, has no break.
 
-**Over loopback, through a relay** (`tests/link_relay.rs`): audio both ways with 2 % lost while the relay's port changes; a line too slow; a cut; strangers get no answer; public addresses refused; IPv6. **No allocation** on any of a running link's threads: `tests/link_no_alloc.rs`. **Under a flood** from an address not allowed the link's thread stays asleep most of the time: `tests/link_flood.rs`. **On a real sender's arrivals** (another computer's crystal, over Wi-Fi, 150 s), a path 60 ms longer and back moves nothing: `stream_clock::tests`. **Fuzzing**: target `link`, two ends of an up link and the parts behind it, 5 minutes, 1,262,048 inputs, no crash.
+**Over loopback, through a relay** (`tests/link_relay.rs`): audio both ways with 2 % lost while the relay's port changes; a line too slow; a cut; strangers get no answer; public addresses refused; IPv6. **No allocation** on any of a running link's threads: `tests/link_no_alloc.rs`. **Under a flood** (Linux, loopback, a release build): from an address not allowed at 16,000, 50,000 and 250,000 datagrams a second, no packet of audio was lost. From a forged allowed address at the same rates there was no dropout, and at the highest 16 packets were lost and repaired. The far end's sender never stopped (`tests/link_flood_audio.rs`). With 800,000 a second the link's thread took under 1 % of a core for a stranger's, and 16 % for a forged source's (`tests/link_flood.rs`). **On a real sender's arrivals** (another computer's crystal, over Wi-Fi, 150 s), a path 60 ms longer and back moves nothing: `stream_clock::tests`. **Fuzzing**: target `link`, two ends of an up link and the parts behind it, 5 minutes, 1,262,048 inputs, no crash.
 
-**Not tested**: the real internet; two machines with crystals of their own; playing to a sound card over a link; whether a delay growing by 500 ppm can be heard; common time with real GNSS receivers; macOS and Windows beyond the tests that run in CI. UNVERIFIED until someone does.
+**Not tested**: the real internet; two machines with crystals of their own; playing to a sound card over a link; whether a delay growing by 500 ppm can be heard; common time with real GNSS receivers; macOS and Windows beyond the tests that run in CI, and floods there, where no source filter helps. UNVERIFIED until someone does.
