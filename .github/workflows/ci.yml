@@ -55,10 +55,11 @@ env:
     --skip the_real_time_thread_allocates_nothing_on_this_machines_clock_at_48_96_and_44_1_khz
     --skip io_starting_and_stopping_under_the_ticker_loses_and_doubles_no_period' || '' }}
 
-# Runners: GitHub's machines, which are free for a public repository, except
-# macOS: GitHub has too few Apple silicon ones (2026-12-22), so that job runs
-# on WarpBuild, which is paid by the minute, and only on a pull request that is
-# ready to merge (not a draft), or by hand. It never builds or signs a release.
+# Runners: a pull request that is ready to merge (not a draft) is tested on
+# WarpBuild's machines, which are faster and paid by the minute. Drafts, main,
+# forks and Dependabot use GitHub's, which are free for a public repository.
+# macOS runs only on a ready pull request, or by hand: GitHub has too few Apple
+# silicon machines (2026-12-22). WarpBuild never builds or signs a release.
 jobs:
   linux:
     name: Linux (with the PipeWire card)
@@ -344,7 +345,7 @@ jobs:
   # Meant to become a required check.
   windows:
     name: Windows
-    runs-on: windows-latest
+    runs-on: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.draft && !github.event.pull_request.head.repo.fork && github.actor != 'dependabot[bot]') && 'warp-windows-latest-x64-4x' || 'windows-latest' }}
     # Each test step has its own limit too, so that a hung loopback test
     # fails its step and not the whole job's time.
     timeout-minutes: 90
@@ -479,7 +480,7 @@ jobs:
   # required check is set in the repository's rulesets, not here.
   fuzz:
     name: Fuzz targets (${{ github.event_name == 'pull_request' && '10' || '60' }} s each)
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.draft && !github.event.pull_request.head.repo.fork && github.actor != 'dependabot[bot]') && 'warp-ubuntu-2604-x64-4x' || 'ubuntu-latest' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -522,7 +523,7 @@ jobs:
   sign-off:
     name: Commits are signed off
     if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.draft && !github.event.pull_request.head.repo.fork && github.actor != 'dependabot[bot]') && 'warp-ubuntu-2604-x64-2x' || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -568,7 +569,7 @@ jobs:
   cla:
     name: CLA signatures
     if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.draft && !github.event.pull_request.head.repo.fork && github.actor != 'dependabot[bot]') && 'warp-ubuntu-2604-x64-4x' || 'ubuntu-latest' }}
     permissions:
       contents: read
       pull-requests: read
@@ -609,7 +610,7 @@ jobs:
   # docs/RELEASING.md).
   privacy:
     name: Privacy scan and licence notices
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.draft && !github.event.pull_request.head.repo.fork && github.actor != 'dependabot[bot]') && 'warp-ubuntu-2604-x64-4x' || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -647,7 +648,7 @@ jobs:
   # required check as it is.
   msrv-linux:
     name: MSRV, Linux
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.draft && !github.event.pull_request.head.repo.fork && github.actor != 'dependabot[bot]') && 'warp-ubuntu-2604-x64-4x' || 'ubuntu-latest' }}
     # Pinned by digest (the tag is for people; the digest is what is pulled). To
     # update: `skopeo inspect docker://docker.io/library/fedora:<release>` (or
     # `docker buildx imagetools inspect fedora:<release>`), copy the top
@@ -681,7 +682,7 @@ jobs:
   # only). Blocking. A new advisory can turn it red with no change here.
   deny:
     name: Dependency audit (cargo-deny)
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.draft && !github.event.pull_request.head.repo.fork && github.actor != 'dependabot[bot]') && 'warp-ubuntu-2604-x64-4x' || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -704,7 +705,7 @@ jobs:
   # fields), so a struct literal that builds on glibc may not. Check only.
   musl:
     name: musl check (x86_64-unknown-linux-musl)
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.draft && !github.event.pull_request.head.repo.fork && github.actor != 'dependabot[bot]') && 'warp-ubuntu-2604-x64-4x' || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -781,7 +782,7 @@ jobs:
   # linking does, so building and running are the Mac's.
   ios:
     name: iOS check (aarch64-apple-ios, aarch64-apple-ios-sim)
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.draft && !github.event.pull_request.head.repo.fork && github.actor != 'dependabot[bot]') && 'warp-ubuntu-2604-x64-4x' || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -815,7 +816,7 @@ jobs:
   # required check, and it is renamed with the ruleset, in one change.
   semver:
     name: Semver (blocking for anyway-stream-proto and anyway-dns from beta)
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.draft && !github.event.pull_request.head.repo.fork && github.actor != 'dependabot[bot]') && 'warp-ubuntu-2604-x64-4x' || 'ubuntu-latest' }}
     # Fedora, for the ALSA headers anyway-stream-audio's cpal builds against.
     # Pinned by digest (the tag is for people; the digest is what is pulled). To
     # update: `skopeo inspect docker://docker.io/library/fedora:<release>` (or
