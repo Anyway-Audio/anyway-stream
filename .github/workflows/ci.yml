@@ -59,7 +59,7 @@ env:
 jobs:
   linux:
     name: Linux (with the PipeWire card)
-    runs-on: warp-ubuntu-latest-x64-4x
+    runs-on: warp-ubuntu-2604-x64-4x
     # Fedora, as on the bench: its PipeWire is new enough for the bindings.
     # Allowed real-time scheduling, as a bench machine is: without it the
     # loopback bench's sending thread was refused it, stalled 4.3 ms once,
@@ -515,7 +515,7 @@ jobs:
   # required check is set in the repository's rulesets, not here.
   fuzz:
     name: Fuzz targets (${{ github.event_name == 'pull_request' && '10' || '60' }} s each)
-    runs-on: warp-ubuntu-latest-x64-4x
+    runs-on: warp-ubuntu-2604-x64-4x
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -558,7 +558,7 @@ jobs:
   sign-off:
     name: Commits are signed off
     if: github.event_name == 'pull_request'
-    runs-on: warp-ubuntu-latest-x64-2x
+    runs-on: warp-ubuntu-2604-x64-2x
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -604,7 +604,7 @@ jobs:
   cla:
     name: CLA signatures
     if: github.event_name == 'pull_request'
-    runs-on: warp-ubuntu-latest-x64-4x
+    runs-on: warp-ubuntu-2604-x64-4x
     permissions:
       contents: read
       pull-requests: read
@@ -645,7 +645,7 @@ jobs:
   # docs/RELEASING.md).
   privacy:
     name: Privacy scan and licence notices
-    runs-on: warp-ubuntu-latest-x64-4x
+    runs-on: warp-ubuntu-2604-x64-4x
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -683,7 +683,7 @@ jobs:
   # required check as it is.
   msrv-linux:
     name: MSRV, Linux
-    runs-on: warp-ubuntu-latest-x64-4x
+    runs-on: warp-ubuntu-2604-x64-4x
     # Pinned by digest (the tag is for people; the digest is what is pulled). To
     # update: `skopeo inspect docker://docker.io/library/fedora:<release>` (or
     # `docker buildx imagetools inspect fedora:<release>`), copy the top
@@ -725,7 +725,7 @@ jobs:
   # only). Blocking. A new advisory can turn it red with no change here.
   deny:
     name: Dependency audit (cargo-deny)
-    runs-on: warp-ubuntu-latest-x64-4x
+    runs-on: warp-ubuntu-2604-x64-4x
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -748,7 +748,7 @@ jobs:
   # fields), so a struct literal that builds on glibc may not. Check only.
   musl:
     name: musl check (x86_64-unknown-linux-musl)
-    runs-on: warp-ubuntu-latest-x64-4x
+    runs-on: warp-ubuntu-2604-x64-4x
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -770,7 +770,7 @@ jobs:
   # linking does, so building and running are the Mac's.
   ios:
     name: iOS check (aarch64-apple-ios, aarch64-apple-ios-sim)
-    runs-on: warp-ubuntu-latest-x64-4x
+    runs-on: warp-ubuntu-2604-x64-4x
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -805,7 +805,7 @@ jobs:
   # the owner renames it with the ruleset, last (design 4.2).
   semver:
     name: Semver (blocking for anyway-stream-proto and anyway-dns from beta)
-    runs-on: warp-ubuntu-latest-x64-4x
+    runs-on: warp-ubuntu-2604-x64-4x
     # Fedora, for the ALSA headers anyway-stream-audio's cpal builds against.
     # Pinned by digest (the tag is for people; the digest is what is pulled). To
     # update: `skopeo inspect docker://docker.io/library/fedora:<release>` (or
