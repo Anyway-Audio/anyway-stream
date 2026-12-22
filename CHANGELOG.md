@@ -13,6 +13,23 @@ under them and stay as written.
 
 ## Unreleased
 
+### Changed: PTP time is taken from the fastest packets both ways
+
+`anyway-stream`, the `anyway` command and everything that follows PTP: this
+moves the time every follower gives, so also the media clock.
+
+- The time followed was the average Sync plus the least path delay, early
+  by half of the average queueing on the way. It is now taken from the
+  fastest quarter of the packets in both directions. The path delay shown
+  is the mean of the fastest quarter of the last 16, no longer their least.
+- Path delays measured in the first seconds of a lock were wrong for as
+  long as they were kept, as each was worked out against the line through
+  the Syncs of its moment. They are worked out again as the line is
+  redrawn.
+- A step of the master's time under 1 ms takes up to 16 s to be followed in
+  full, as before; on the way the error may be larger than it was (80 µs
+  left of 300 after 4 s in one simulated case, where it was under 50).
+
 ### Changed: `anyway-stream-proto`, `anyway-dns` and `anyway-ptp-servo` are released from Anyway Base
 
 - The three crates that every Anyway product shares moved, with their

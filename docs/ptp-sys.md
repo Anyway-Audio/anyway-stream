@@ -289,9 +289,9 @@ a reading (the follower lost its lock or its leader).
   the follower's time carries the kernel's receive-stamp error and the
   departure stamps of its Delay_Reqs, taken by the program around the
   send: measured between two processes on loopback, 1 to 3 µs typical,
-  rarely 35 µs (`ptp_service`'s module documentation). The fit over 16 s
-  of Syncs averages much of the receive noise away, and the path delay
-  takes the smallest of the last 16 measurements. The system clock
+  rarely 35 µs (`ptp_service`'s module documentation). The time is a line
+  through the fastest quarter of 16 s of Syncs, and the path delay the
+  mean of the fastest quarter of the last 16. The system clock
   should be expected within a few to tens of microseconds of the leader,
   and worse on a USB network adapter or Wi-Fi, where the stamp is taken
   after the adapter's own queueing. These figures are not measured with
