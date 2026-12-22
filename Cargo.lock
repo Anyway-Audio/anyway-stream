@@ -185,7 +185,10 @@ dependencies = [
 [[package]]
 name = "anyway-conformance"
 version = "0.1.0-beta.8"
-source = "git+https://github.com/Anyway-Audio/anyway-base?rev=d3b2259e73d04fdef8813f22553c8c9c29f8b3a7#d3b2259e73d04fdef8813f22553c8c9c29f8b3a7"
+source = "git+https://github.com/Anyway-Audio/anyway-base?rev=54b7d48aaf18a1fc095e71fb76afc805be0aee5d#54b7d48aaf18a1fc095e71fb76afc805be0aee5d"
+dependencies = [
+ "toml",
+]
 
 [[package]]
 name = "anyway-dns"

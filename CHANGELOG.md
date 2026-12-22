@@ -57,6 +57,9 @@ under them and stay as written.
 - CLOCK_DESCRIPTION gives IEEE 1588-2019's identifiers for its default
   profiles (I.3.1, I.4.1) in PTP 2.1, 2008's in 2.0 (the row
   `ptp.profile-identifier` is retired).
+- A conformance statement for AES67-2023, in the order of its Annex G:
+  docs/conformance/aes67.md. It is made from conformance/aes67.toml and
+  the departure registry, and a test fails when it is stale.
 - `anyway-stream` depends on `anyway-conformance` (re-exported as
   `anyway_stream::conformance`), the conformance switch's shared crate,
   released from Anyway Base (Anyway-Audio/anyway-base); until then it is

@@ -15,7 +15,7 @@
 //! `σ²(τ) = (1/(6(N−2))) Σ (x[k+2] − 2x[k+1] + x[k])²`, here with one
 //! sampling interval per observation interval (n = 1).
 //!
-//! τ is [`TAU_NS`], 1 s: AES67 and SMPTE ST 2059-2 define none, 7.6.3.2
+//! τ is [`TAU_NS`], 1 s, AES67-2023's default (Table A.1); 7.6.3.2
 //! asks for a multiple of the Sync interval, and every Sync interval of
 //! either profile (1 s or less, by powers of two) divides 1 s. Syncs do
 //! not arrive exactly on that grid, so one residual is kept per interval of

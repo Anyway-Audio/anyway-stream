@@ -1,0 +1,1537 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Chase Fiore
+
+# Anyway Stream's facts for AES67-2023, in the order of the standard's
+# Annex G (G.3). docs/conformance/aes67.md is made from this file and the
+# departure registry: change this, then run
+#   UPDATE_STATEMENTS=1 cargo test -p anyway-stream --test conformance_statement
+#
+# The statement numbers are the standard's. The features are in our own
+# words: the standard is copyrighted, so its text is never copied here.
+# Evidence is `kind:text`, with the kinds test, ci, base, hardware, doc
+# and code; code alone means that no test shows it.
+standard = "aes67"
+form = "the PICS proforma of AES67-2023 Annex G (G.3); numbers the standard deprecates, moves or skips are left out"
+scope = [
+  "**PTP basis:** IEEE 1588-2019, as AES67-2023 4.0 allows.",
+  "**Covers:** `anyway send`, `anyway receive` and `anyway ptp`, and the library `anyway-stream` under them. `anyway card`, the virtual sound card, takes no other profile than the default one.",
+  "**Leaves out:** runs with no PTP (`receive --stream-clock`, `send --free-run`) and `anyway ptp sys`.",
+  "**Hardware:** one device has been tried, a Dante AVIO at 48 kHz, L24, 1 ms and 2 channels. Everything else is shown on one machine, or not at all, as each line says.",
+]
+
+[[identification]]
+item = "Supplier"
+answer = "Anyway Audio"
+
+[[identification]]
+item = "Contact"
+answer = "https://github.com/Anyway-Audio/anyway-stream/issues"
+
+[[identification]]
+item = "Implementation and version"
+answer = "Anyway Stream 0.1.0-beta.8 (not released yet): the `anyway` command and the `anyway-stream` library"
+
+[[identification]]
+item = "Systems"
+answer = "Linux (x86-64, aarch64), macOS (Apple silicon), Windows"
+
+[[identification]]
+item = "Protocol"
+answer = "AES67-2023"
+
+[[identification]]
+item = "Amendments to the form"
+answer = "none"
+
+[[untied]]
+departure = "aes67.gmid-eui64"
+why = "AES67-2023 3.19 and 3.20 are definitions, and no statement asks for the form of the identity. 8.2-2 is answered for naming the grandmaster at all"
+
+[[section]]
+clause = "G.3.2.1"
+title = "Synchronization, general"
+
+[[section.statement]]
+id = "4.0-1"
+level = "shall"
+feature = "Time comes from PTP"
+answer = "partial"
+strict = "yes"
+value = "TimeReceiver: yes. TimeTransmitter: yes"
+evidence = [
+  "hardware:a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md)",
+  "test:a_follower_locks_to_a_served_clock_within_10_s",
+  "test:strict_does_not_fall_back_to_stream_timing_without_a_lock",
+]
+departures = ["aes67.sync-fallback", "aes67.no-ptp"]
+note = "It follows and it serves. Without a usable lock `receive` plays a stream by the stream's own packets instead, which strict refuses. Runs with no PTP at all are asked for by flag and are outside this statement"
+
+[[section.statement]]
+id = "4.0-2"
+level = "shall"
+feature = "Both default profiles of IEEE 1588-2008 Annex J"
+answer = "yes"
+evidence = [
+  "test:the_ieee_1588_default_profiles_serve_at_their_defaults",
+  "test:the_ieee_1588_default_profiles_take_their_ranges_at_each_end",
+  "test:two_clocks_on_p2p_ports_lock_on_loopback",
+  "ci:PTP peer delay, against linuxptp's ptp4l",
+]
+note = "`--ptp-profile 1588-e2e` and `1588-p2p`. Against linuxptp in a network namespace; peer delay has not been tried on a wire"
+
+[[section.statement]]
+id = "4.0-3"
+level = "shall"
+feature = "Those profiles run over IPv4"
+answer = "yes"
+evidence = [
+  "test:what_a_p2p_port_sends_goes_to_the_peer_delay_group",
+  "ci:PTP management, against linuxptp's pmc",
+  "hardware:a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md)",
+]
+departures = ["ptp-2008.transport-specific"]
+note = "On the IEEE 1588-2019 basis that 4.0 allows, where answering the bit of 2008 D.4 is an option (C.4.2) and is not built"
+
+[[section]]
+clause = "G.3.2.2"
+title = "Synchronization on IP networks"
+
+[[section.statement]]
+id = "4.1-1"
+level = "should"
+feature = "The media profile of Annex A"
+answer = "no"
+strict = "no"
+departures = ["aes67.priority1", "aes67.announce-interval", "aes67.announce-timeout"]
+note = "The three departures are the delivered defaults. Strict removes them, but A.2.2-1 asks for the defaults with nothing configured, and A.2.4-1 has not been measured"
+
+[[section.statement]]
+id = "4.1-2"
+level = "information"
+feature = "Which profile is used, and how it is chosen"
+value = "AES67 media, with Anyway's defaults or Annex A's; IEEE 1588-2008 default, end-to-end or peer-to-peer; SMPTE ST 2059-2, following only. Chosen by hand"
+
+[[section]]
+clause = "G.3.2.3"
+title = "Synchronization on AVB networks"
+
+[[section.statement]]
+id = "4.3-1"
+level = "may"
+feature = "IEEE 802.1AS on AVB networks"
+answer = "n/a"
+note = "Not an AVB device"
+
+[[section]]
+clause = "G.3.3"
+title = "Media clock and RTP clock"
+
+[[section.statement]]
+id = "5-1, 5-5"
+level = "shall"
+feature = "The media clock starts from 0 when PTP time does"
+answer = "yes"
+evidence = ["test:frames_and_time_agree"]
+
+[[section.statement]]
+id = "5-2, 5-3, 5-5"
+level = "shall"
+feature = "It counts one a sample, at the network clock's rate"
+answer = "yes"
+evidence = [
+  "test:frames_and_time_agree",
+  "test:model_applies_drift_both_ways",
+  "hardware:a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md)",
+]
+
+[[section.statement]]
+id = "5-6"
+level = "shall"
+feature = "The session description gives each stream's RTP offset"
+answer = "yes"
+evidence = [
+  "test:generated_sdp_reads_back_the_same",
+  "test:a_direct_stream_is_still_played_by_ptp_at_its_offset",
+]
+note = "The offset sent is always 0"
+
+[[section.statement]]
+id = "5-X1"
+level = "shall"
+feature = "RTP packet headers carry the timestamps"
+answer = "yes"
+evidence = [
+  "test:packets_carry_the_audio_and_count_up",
+  "hardware:a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md)",
+]
+
+[[section.statement]]
+id = "5-7"
+level = "shall"
+feature = "A receiver accounts for every wrap of the 32-bit timestamp"
+answer = "yes"
+evidence = [
+  "test:timestamps_wrap_and_take_the_offset",
+  "test:timestamps_wrap_cleanly_at_96_and_192_khz",
+]
+note = "Wraps are made in tests; no run on hardware was long enough to see one (24.9 h at 48 kHz)"
+
+[[section]]
+clause = "G.3.4.1"
+title = "Network layer"
+
+[[section.statement]]
+id = "6.1-1"
+level = "shall"
+feature = "Media over IPv4"
+answer = "yes"
+evidence = [
+  "test:a_tone_sent_is_received",
+  "hardware:a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md)",
+]
+
+[[section.statement]]
+id = "6.1-X1"
+level = "shall"
+feature = "A sender does unicast, multicast or both"
+answer = "yes"
+value = "both"
+evidence = [
+  "test:a_stream_sent_to_a_unicast_address_arrives_bit_for_bit",
+  "hardware:a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md)",
+]
+
+[[section.statement]]
+id = "6.1-X2"
+level = "shall"
+feature = "A receiver takes both"
+answer = "yes"
+evidence = [
+  "test:a_unicast_stream_from_a_description_file_is_received_exactly",
+  "hardware:a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md)",
+]
+note = "Unicast on loopback only"
+
+[[section.statement]]
+id = "6.1-2"
+level = "shall"
+feature = "A receiver that cannot reassemble drops fragments"
+answer = "n/a"
+note = "The operating system reassembles"
+
+[[section.statement]]
+id = "6.1-3"
+level = "may"
+feature = "A sender sets the DF bit"
+answer = "unverified"
+note = "It is left to the operating system, and no capture has shown what goes out"
+
+[[section.statement]]
+id = "6.1-4"
+level = "should"
+feature = "A sender stops when told that a datagram had to be fragmented and could not be (ICMP 3/4)"
+answer = "no"
+note = "Not built. A media datagram is at most 1,480 bytes, under the usual 1,500"
+
+[[section.statement]]
+id = "6.1-5"
+level = "shall"
+feature = "Multicast by RFC 1112"
+answer = "yes"
+evidence = [
+  "test:a_tone_sent_is_received",
+  "hardware:a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md)",
+]
+
+[[section.statement]]
+id = "6.1-10"
+level = "shall"
+feature = "Every group in 239.0.0.0/8, sent and received"
+answer = "yes"
+evidence = ["test:streams_anywhere_in_239_slash_8_are_sent_and_received_exact"]
+note = "Four groups across the range, its ends included; the code has no limit inside it"
+
+[[section.statement]]
+id = "6.1-11"
+level = "shall"
+feature = "The sender's destination can be set"
+answer = "yes"
+evidence = ["test:streams_anywhere_in_239_slash_8_are_sent_and_received_exact"]
+note = "`send --dest`"
+
+[[section]]
+clause = "G.3.4.2"
+title = "Quality of service"
+
+[[section.statement]]
+id = "6.2-1"
+level = "shall"
+feature = "DiffServ marking"
+answer = "yes"
+evidence = ["test:a_refused_dscp_marking_is_reported_not_swallowed"]
+note = "A marking the system refuses is said"
+
+[[section.statement]]
+id = "6.2-2"
+level = "shall"
+feature = "The three classes of table 1"
+answer = "yes"
+evidence = ["code:crates/anyway-stream/src/net.rs"]
+note = "Never captured on a wire"
+
+[[section.statement]]
+id = "6.2-3"
+level = "shall"
+feature = "What is sent is marked for its class"
+answer = "yes"
+evidence = ["code:crates/anyway-stream/src/net.rs"]
+note = "Never captured on a wire"
+
+[[section.statement]]
+id = "6.2-4"
+level = "should"
+feature = "The standard's default markings, with nothing set"
+answer = "yes"
+value = "46 for PTP event messages and the rest of PTP, 34 for media, 0 otherwise"
+evidence = ["code:crates/anyway-stream/src/net.rs"]
+
+[[section.statement]]
+id = "6.2-5"
+level = "may"
+feature = "The markings can be changed"
+answer = "no"
+note = "Not built"
+
+[[section.statement]]
+id = "6.2-6"
+level = "shall"
+feature = "If they cannot, only the defaults are used"
+answer = "yes"
+evidence = ["code:crates/anyway-stream/src/net.rs"]
+
+[[section.statement]]
+id = "6.2-7"
+level = "may"
+feature = "One marking for several classes can be set"
+answer = "n/a"
+note = "No marking can be set"
+
+[[section.statement]]
+id = "6.2-8"
+level = "may"
+feature = "Further classes can be set"
+answer = "no"
+note = "Not built"
+
+[[section.statement]]
+id = "6.2-9"
+level = "should"
+feature = "A sender's RTCP is marked as its stream"
+answer = "n/a"
+note = "No RTCP"
+
+[[section.statement]]
+id = "6.2-10"
+level = "should"
+feature = "A receiver's RTCP is marked as a stream"
+answer = "n/a"
+note = "No RTCP"
+
+[[section.statement]]
+id = "6.2-11"
+level = "shall"
+feature = "A receiver does not depend on the marking it sees"
+answer = "yes"
+evidence = ["code:crates/anyway-stream/src/receiver.rs"]
+note = "Nothing reads the marking of a packet that arrives"
+
+[[section]]
+clause = "G.3.4.3"
+title = "Transport layer"
+
+[[section.statement]]
+id = "6.3-1"
+level = "shall"
+feature = "RTP by RFC 3550"
+answer = "yes"
+evidence = [
+  "test:packets_carry_the_audio_and_count_up",
+  "hardware:a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md)",
+]
+
+[[section.statement]]
+id = "6.3-2"
+level = "shall"
+feature = "The audio and video profile of RFC 3551, as this standard changes it"
+answer = "yes"
+evidence = [
+  "test:payload_types_follow_the_encoding_unless_given",
+  "hardware:a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md)",
+]
+
+[[section.statement]]
+id = "6.3-3a"
+level = "shall"
+feature = "Port 5004 works"
+answer = "yes"
+evidence = ["hardware:a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md)"]
+
+[[section.statement]]
+id = "6.3-3b"
+level = "should"
+feature = "Port 5004 unless another is set"
+answer = "yes"
+evidence = [
+  "test:a_config_starts_from_what_existing_callers_got",
+  "hardware:a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md)",
+]
+
+[[section.statement]]
+id = "6.3-4a"
+level = "shall"
+feature = "RTCP on port 5005"
+answer = "n/a"
+note = "No RTCP"
+
+[[section.statement]]
+id = "6.3-4b"
+level = "should"
+feature = "RTCP on port 5005 unless another is set"
+answer = "n/a"
+note = "No RTCP"
+
+[[section.statement]]
+id = "6.3-5a"
+level = "may"
+feature = "A sender uses any port from 1024 to 65535"
+answer = "yes"
+value = "both ranges"
+evidence = ["test:streams_anywhere_in_239_slash_8_are_sent_and_received_exact"]
+note = "`send --port`. The tests use a few ports in the range; the code has no limit inside it"
+
+[[section.statement]]
+id = "6.3-5b"
+level = "should"
+feature = "A receiver takes those ports"
+answer = "yes"
+value = "both ranges"
+evidence = ["test:a_unicast_stream_from_a_description_file_is_received_exactly"]
+note = "The port the description names"
+
+[[section.statement]]
+id = "6.3-6"
+level = "shall"
+feature = "RTP over UDP"
+answer = "yes"
+evidence = ["hardware:a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md)"]
+
+[[section.statement]]
+id = "6.3-X1"
+level = "shall"
+feature = "No silence suppression"
+answer = "yes"
+evidence = [
+  "test:what_is_played_is_what_was_played_before_it_was_counted",
+  "test:a_tone_sent_is_received",
+]
+note = "A packet goes at every packet time, silent or not"
+
+[[section.statement]]
+id = "6.3-7"
+level = "shall"
+feature = "At most 1,440 bytes of audio a packet"
+answer = "yes"
+evidence = ["test:formats_that_are_not_sent_are_refused_with_a_reason"]
+note = "A format over it is refused before anything is sent"
+
+[[section.statement]]
+id = "6.3-8"
+level = "should"
+feature = "A sender adds no CSRC"
+answer = "yes"
+evidence = ["test:packets_carry_the_audio_and_count_up"]
+note = "The header is always the fixed 12 bytes"
+
+[[section.statement]]
+id = "6.3-9"
+level = "should"
+feature = "A sender adds no header extension"
+answer = "yes"
+evidence = ["test:packets_carry_the_audio_and_count_up"]
+
+[[section.statement]]
+id = "6.3-10"
+level = "shall"
+feature = "A receiver copes with CSRCs and extensions"
+answer = "yes"
+evidence = ["test:skips_csrc_extension_and_padding"]
+note = "A unit test; no device that sends them has been tried"
+
+[[section.statement]]
+id = "6.3-10a"
+level = "shall"
+feature = "Added header material comes off the 1,440 bytes"
+answer = "n/a"
+note = "None is ever added"
+
+[[section.statement]]
+id = "6.3-11"
+level = "should"
+feature = "RTCP from senders and receivers"
+answer = "no"
+departures = ["aes67.rtcp"]
+
+[[section.statement]]
+id = "6.3-12"
+level = "should"
+feature = "RTCP's share of the bandwidth"
+answer = "no"
+departures = ["aes67.rtcp"]
+
+[[section.statement]]
+id = "6.3-13"
+level = "should"
+feature = "A unicast sender stops within 60 s of its receiver going"
+answer = "no"
+departures = ["aes67.unicast-keepalive"]
+
+[[section.statement]]
+id = "6.3-14"
+level = "information"
+feature = "How a receiver without RTCP is watched"
+value = "it is not"
+
+[[section]]
+clause = "G.3.5"
+title = "Encoding and streaming"
+
+[[section.statement]]
+id = "7"
+level = "information"
+feature = "What the device does"
+value = "receives: yes. Sends: yes"
+
+[[section]]
+clause = "G.3.5.1"
+title = "Payload format and sampling rate"
+
+[[section.statement]]
+id = "7.1-8"
+level = "may"
+feature = "48 kHz is taken whatever the settings"
+answer = "yes"
+evidence = ["test:streams_at_48_khz_are_sent_and_received_exact"]
+
+[[section.statement]]
+id = "7.1-9"
+level = "may"
+feature = "Several sampling rates at once"
+answer = "yes"
+value = "any: each stream runs on its own"
+evidence = [
+  "test:streams_at_44_1_khz_are_sent_and_received_exact",
+  "test:streams_at_96_khz_are_sent_and_received_exact",
+]
+
+[[section]]
+clause = "G.3.5.2"
+title = "Packet time"
+
+[[section.statement]]
+id = "7.2.0-1"
+level = "shall"
+feature = "A sender keeps one packet time for a session"
+answer = "yes"
+evidence = ["code:crates/anyway-stream/src/send_session.rs"]
+note = "It is fixed when the session starts, and nothing changes it"
+
+[[section.statement]]
+id = "7.2.0-2"
+level = "may"
+feature = "A receiver follows a change of packet time in a session"
+answer = "unverified"
+note = "Audio is placed by its timestamp whatever a packet's length; no test changes the length"
+
+[[section.statement]]
+id = "7.2.0-3"
+level = "should"
+feature = "A receiver does not lean on the described packet time"
+answer = "partial"
+note = "Audio is placed by its timestamp. A missing ptime is read as 1 ms and sets margins; no test gives a wrong one"
+
+[[section.statement]]
+id = "7.2.0-5"
+level = "shall"
+feature = "The documentation lists the packet times sent and received"
+answer = "yes"
+evidence = ["doc:docs/formats.md"]
+
+[[section.statement]]
+id = "7.2.1-7"
+level = "may"
+feature = "1 ms is taken whatever the settings"
+answer = "yes"
+evidence = [
+  "test:streams_at_48_khz_are_sent_and_received_exact",
+  "hardware:a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md)",
+]
+
+[[section.statement]]
+id = "7.2.1-8"
+level = "may"
+feature = "Several packet times at once"
+answer = "yes"
+value = "any: each stream runs on its own"
+evidence = ["test:every_combination_of_table_3_is_received_exact"]
+
+[[section]]
+clause = "G.3.5.4"
+title = "Stream modes"
+note = "The descriptors are written as G.2.2 gives them, and list what tests send and receive bit for bit on loopback. The code takes more: up to 256 channels, and any packet length up to 8,952 bytes."
+
+[[section.statement]]
+id = "G.4-1"
+level = "shall"
+feature = "Sending at 48 kHz and 1 ms (T1)"
+answer = "yes"
+value = "{48000}-{L16,L24}-{1..8}-{1000}"
+evidence = [
+  "test:level_a_l24_streams_of_1_to_8_channels_are_received_exact",
+  "test:every_combination_of_table_3_is_received_exact",
+  "hardware:a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md)",
+]
+
+[[section.statement]]
+id = "G.4-2"
+level = "should"
+feature = "Sending at 96 and 44.1 kHz, and at other packet times (T2 to T6)"
+answer = "yes"
+value = "{96000}-{L24}-{1..5}-{1000}, {44100}-{L16}-{1..8}-{1000}, {48000}-{L16,L24}-{1..8}-{125}, {48000}-{L16,L24}-{1,2}-{250,333,4000}, {96000}-{L24}-{1..8}-{125}, {96000}-{L24}-{1,2}-{250,333}, {96000}-{L24}-{1}-{4000}, {44100}-{L16}-{1,2}-{125,250,333,4000}"
+evidence = [
+  "test:streams_at_44_1_khz_are_sent_and_received_exact",
+  "test:streams_at_48_khz_are_sent_and_received_exact",
+  "test:streams_at_96_khz_are_sent_and_received_exact",
+]
+note = "The most channels that fit 1,440 bytes, up to 8, are tested at every rate and packet time too"
+
+[[section.statement]]
+id = "G.4-3"
+level = "may"
+feature = "Sending in other modes (T7)"
+answer = "yes"
+value = "{48000}-{L16,L24}-{9..64}-{125}, {96000}-{L16,L24}-{9..32}-{125}"
+evidence = [
+  "test:every_combination_of_table_3_is_received_exact",
+  "test:streams_at_88_2_khz_are_sent_and_received_exact",
+  "test:streams_at_176_4_and_192_khz_are_sent_and_received_exact",
+]
+note = "Also 88.2, 176.4 and 192 kHz, which the descriptors have no word for"
+
+[[section.statement]]
+id = "G.4-4"
+level = "shall"
+feature = "Receiving at 48 kHz and 1 ms, both encodings, every count to 8 (R1)"
+answer = "yes"
+value = "{48000}-{L16,L24}-{1..8}-{1000}"
+evidence = [
+  "test:every_combination_of_table_3_is_received_exact",
+  "test:level_a_l16_streams_are_received_exact",
+  "hardware:a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md)",
+]
+
+[[section.statement]]
+id = "G.4-5"
+level = "should"
+feature = "Receiving at 96 and 44.1 kHz, and at other packet times (R2 to R6)"
+answer = "yes"
+value = "R2, R3, R4 and R5: {96000}-{L24}-{1..5}-{1000}, {44100}-{L16}-{1..8}-{1000}, {48000}-{L16,L24}-{1..8}-{125}, {96000}-{L24}-{1..8}-{125}"
+evidence = [
+  "test:every_combination_of_table_3_is_received_exact",
+  "test:l16_at_44_1_khz_in_1_ms_packets_is_received_exact_at_every_count_to_8",
+  "test:streams_at_44_1_khz_are_sent_and_received_exact",
+  "test:streams_at_96_khz_are_sent_and_received_exact",
+]
+note = "R6, and the other packet times of R4 and R5, only at 1, 2 and the most channels that fit, so not claimed"
+
+[[section.statement]]
+id = "G.4-6"
+level = "may"
+feature = "Receiving in other modes (R7)"
+answer = "yes"
+value = "{48000}-{L16,L24}-{9..64}-{125}, {96000}-{L16,L24}-{9..32}-{125}"
+evidence = [
+  "test:every_combination_of_table_3_is_received_exact",
+  "test:streams_at_88_2_khz_are_sent_and_received_exact",
+]
+
+[[section]]
+clause = "G.3.5.5"
+title = "Link offset"
+
+[[section.statement]]
+id = "7.4-1"
+level = "shall"
+feature = "Timestamps say when the audio entered the sender"
+answer = "yes"
+evidence = [
+  "test:packets_carry_the_audio_and_count_up",
+  "hardware:a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md)",
+]
+note = "For audio from a sound card, the card's own input delay is not measured: `--capture-delay-ms` gives it by hand"
+
+[[section.statement]]
+id = "7.4-2"
+level = "should"
+feature = "A receiver keeps its link offset"
+answer = "yes"
+evidence = [
+  "test:a_chosen_offset_is_kept_when_the_card_can_meet_it",
+  "test:a_stream_that_stops_does_not_raise_the_offset",
+  "hardware:a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md)",
+]
+
+[[section.statement]]
+id = "7.4-3"
+level = "should"
+feature = "The link offset can be read"
+answer = "yes"
+evidence = ["test:a_session_stops_when_dropped"]
+note = "`ReceiveSession::read_behind_frames`; `receive` prints it"
+
+[[section]]
+clause = "G.3.5.6"
+title = "Sender timing and receiver buffering"
+
+[[section.statement]]
+id = "7.5-1"
+level = "shall"
+feature = "A receiver holds at least 3 packet times"
+answer = "yes"
+evidence = ["test:packets_up_to_20_packet_times_out_of_place_at_125_us_are_all_placed"]
+note = "Tested at 125 µs; the buffer is a time, not a number of packets, so longer packets have the same room"
+
+[[section.statement]]
+id = "7.5-2"
+level = "should"
+feature = "A receiver holds 20 packet times, or 20 ms if less"
+answer = "yes"
+evidence = ["test:packets_up_to_20_packet_times_out_of_place_at_125_us_are_all_placed"]
+note = "As 7.5-1"
+
+[[section.statement]]
+id = "7.5-3"
+level = "information"
+feature = "The largest receive buffer"
+value = "500 ms behind PTP time; 1 s for a stream timed from its own packets"
+
+[[section.statement]]
+id = "7.5-4"
+level = "should"
+feature = "A sender keeps within 1 packet time"
+answer = "partial"
+note = "At 1 ms on Linux with real-time scheduling: 0.08 ms at worst in an hour. Not without it, and never measured at 125 µs on a quiet machine"
+
+[[section.statement]]
+id = "7.5-5"
+level = "shall"
+feature = "A sender is never late or early by more than 17 ms, or 17 packet times where that is less"
+answer = "yes"
+evidence = [
+  "ci:Sender timing at 125 µs",
+  "hardware:a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md)",
+]
+note = "Tested at 125 µs, measured at 1 ms; the packet times between are not measured"
+
+[[section.statement]]
+id = "7.5-6"
+level = "information"
+feature = "How far a sender's timing varies"
+value = "0.08 ms at worst in one hour (Linux, real-time scheduling, 1 ms); up to 12 ms on macOS"
+
+[[section]]
+clause = "G.3.6.1"
+title = "Session description, general"
+
+[[section.statement]]
+id = "8.0-1"
+level = "shall"
+feature = "Sessions are described in SDP by RFC 8866"
+answer = "partial"
+note = "Written, read back, and read by a Dante AVIO. No independent checker has read it: test tool: none; source: none"
+
+[[section]]
+clause = "G.3.6.2"
+title = "Packet time in a description"
+
+[[section.statement]]
+id = "8.1-1"
+level = "shall"
+feature = "Within half a sample"
+answer = "yes"
+evidence = ["test:ptime_is_written_and_read_as_aes67_clause_8_1_asks"]
+
+[[section.statement]]
+id = "8.1-2"
+level = "shall"
+feature = "No fraction where none is needed"
+answer = "yes"
+evidence = ["test:ptime_is_written_and_read_as_aes67_clause_8_1_asks"]
+
+[[section.statement]]
+id = "8.1-3"
+level = "shall"
+feature = "Read as a decimal number"
+answer = "yes"
+evidence = ["test:ptime_is_written_and_read_as_aes67_clause_8_1_asks"]
+
+[[section.statement]]
+id = "8.1-4"
+level = "shall"
+feature = "Read right when it is not in table 4, or is written oddly"
+answer = "yes"
+evidence = ["test:ptime_is_written_and_read_as_aes67_clause_8_1_asks"]
+
+[[section.statement]]
+id = "8.1-5"
+level = "shall"
+feature = "Every description has a ptime"
+answer = "yes"
+evidence = [
+  "test:generated_sdp_reads_back_the_same",
+  "test:packet_times_are_written_exactly",
+]
+
+[[section.statement]]
+id = "8.1-6"
+level = "shall"
+feature = "A maxptime where several packet times are offered"
+answer = "n/a"
+note = "For SIP negotiation; no SIP"
+
+[[section.statement]]
+id = "8.1-7"
+level = "may"
+feature = "Packet times listed by RFC 5939"
+answer = "n/a"
+note = "For SIP negotiation; no SIP"
+
+[[section.statement]]
+id = "8.1-8"
+level = "should"
+feature = "The same, for more than two standard packet times"
+answer = "n/a"
+note = "For SIP negotiation; no SIP"
+
+[[section]]
+clause = "G.3.7"
+title = "Clock source"
+
+[[section.statement]]
+id = "8.2-1"
+level = "shall"
+feature = "Each stream names its clock in `ts-refclk`, and it is read"
+answer = "yes"
+evidence = [
+  "test:traceable_time_is_written_after_the_named_grandmaster_on_every_leg",
+  "test:every_ts_refclk_line_is_read_and_a_named_grandmaster_taken_first",
+]
+
+[[section.statement]]
+id = "8.2-1a"
+level = "shall"
+feature = "The clock is written as IEEE1588-2008 under the 2019 edition too"
+answer = "yes"
+evidence = [
+  "test:generated_sdp_reads_back_the_same",
+  "hardware:a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md)",
+]
+
+[[section.statement]]
+id = "8.2-2"
+level = "shall"
+feature = "The grandmaster and its domain, or traceable time"
+answer = "yes"
+evidence = [
+  "test:traceable_time_is_written_after_the_named_grandmaster_on_every_leg",
+  "test:traceable_is_described_only_when_the_grandmaster_qualifies_and_naming_is_not_asked",
+]
+
+[[section.statement]]
+id = "8.2-3"
+level = "should"
+feature = "A receiver connects when domain and grandmaster match"
+answer = "yes"
+evidence = [
+  "test:a_direct_stream_is_still_played_by_ptp_at_its_offset",
+  "hardware:a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md)",
+]
+
+[[section.statement]]
+id = "8.2-3a"
+level = "should"
+feature = "A receiver connects when both sides have traceable time"
+answer = "yes"
+evidence = ["code:crates/anyway-stream/src/receive_session.rs"]
+
+[[section.statement]]
+id = "8.2-4"
+level = "should"
+feature = "A receiver does not connect across PTP domains"
+answer = "no"
+departures = ["aes67.domain-mismatch"]
+
+[[section.statement]]
+id = "8.2-5"
+level = "may"
+feature = "A receiver connects when only the grandmaster differs"
+answer = "yes"
+evidence = ["code:tools/anyway-cli/src/main.rs"]
+note = "With a warning"
+
+[[section.statement]]
+id = "8.2-6"
+level = "should"
+feature = "A receiver that does so watches for a loss of synchronization"
+answer = "yes"
+evidence = ["test:a_drifting_sender_is_found_retimed_on_its_own_clock_and_brought_back_when_asked"]
+note = "It says so, and by default times the stream from its own packets; under strict it only says so"
+
+[[section.statement]]
+id = "8.2-8"
+level = "should"
+feature = "A sender updates its clock description when its clock changes"
+answer = "yes"
+evidence = [
+  "test:a_new_grandmaster_is_a_new_version_with_a_new_hash",
+  "test:a_live_sender_says_traceable_time_while_its_grandmaster_does_on_both_legs",
+]
+
+[[section.statement]]
+id = "8.2-9a"
+level = "should"
+feature = "After a change of its own clock, a receiver leaves a stream in another domain"
+answer = "n/a"
+note = "For a receiver that refuses such a stream at the start (8.2-4); this one does not"
+
+[[section.statement]]
+id = "8.2-9b"
+level = "should"
+feature = "The same, for another grandmaster"
+answer = "n/a"
+note = "For a receiver that refuses such a stream at the start (8.2-5); this one does not"
+
+[[section.statement]]
+id = "8.2-10a"
+level = "should"
+feature = "After a new description, a receiver leaves a stream in another domain"
+answer = "n/a"
+note = "As 8.2-9a. A description read again that names another domain is refused, and the stream goes on as it was"
+
+[[section.statement]]
+id = "8.2-10b"
+level = "should"
+feature = "The same, for another grandmaster"
+answer = "n/a"
+note = "As 8.2-9b"
+
+[[section.statement]]
+id = "8.2-11"
+level = "information"
+feature = "What a receiver does when the clocks no longer match in a running stream"
+value = "goes on, warns, and watches for a loss of synchronization (8.2-6)"
+
+[[section.statement]]
+id = "8.2-12"
+level = "should"
+feature = "A receiver that goes on watches for a loss of synchronization"
+answer = "yes"
+evidence = ["test:a_drifting_sender_is_found_retimed_on_its_own_clock_and_brought_back_when_asked"]
+note = "As 8.2-6"
+
+[[section]]
+clause = "G.3.7.1"
+title = "RTP clock and media clock"
+
+[[section.statement]]
+id = "8.3-1"
+level = "shall"
+feature = "Each stream has a `mediaclk:direct` line"
+answer = "yes"
+evidence = [
+  "test:generated_sdp_reads_back_the_same",
+  "test:a_direct_stream_is_still_played_by_ptp_at_its_offset",
+  "hardware:a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md)",
+]
+
+[[section]]
+clause = "G.3.7.2"
+title = "Payload types"
+
+[[section.statement]]
+id = "8.4-1"
+level = "shall"
+feature = "The format comes from `rtpmap`, never from the number"
+answer = "yes"
+evidence = [
+  "test:payload_types_follow_the_encoding_unless_given",
+  "test:reads_a_dante_announcement",
+]
+
+[[section]]
+clause = "G.3.8"
+title = "Discovery"
+
+[[section.statement]]
+id = "9-1"
+level = "may"
+feature = "Discovery services"
+answer = "yes"
+value = "SAP, sent and heard; RAVENNA sessions over mDNS, listed and browsed. Descriptions over HTTP and RTSP"
+evidence = [
+  "test:a_sent_stream_is_found_and_lost",
+  "test:our_own_listing_is_found_and_described",
+  "hardware:a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md)",
+]
+
+[[section]]
+clause = "G.3.9.1"
+title = "Unicast connections"
+
+[[section.statement]]
+id = "10.1-1"
+level = "should"
+feature = "SIP"
+answer = "no"
+note = "Not built"
+
+[[section.statement]]
+id = "10.1-2"
+level = "may"
+feature = "Another way to connect"
+answer = "yes"
+value = "by hand: the sender's destination is set, and the description goes as a file or over HTTP or RTSP"
+evidence = [
+  "test:a_unicast_stream_from_a_description_file_is_received_exactly",
+  "test:serves_a_description_over_http_and_rtsp",
+]
+
+[[section.statement]]
+id = "10.1.1-1"
+level = "shall"
+feature = "The `sip:` form of address"
+answer = "n/a"
+note = "No SIP"
+
+[[section.statement]]
+id = "10.1.2-1"
+level = "shall"
+feature = "Works with SIP servers"
+answer = "n/a"
+note = "No SIP"
+
+[[section.statement]]
+id = "10.1.2-2"
+level = "shall"
+feature = "Answers SIP from other devices directly"
+answer = "n/a"
+note = "No SIP"
+
+[[section.statement]]
+id = "10.1.3-1"
+level = "should"
+feature = "Names itself in SIP requests"
+answer = "n/a"
+note = "No SIP"
+
+[[section.statement]]
+id = "10.1.4-1"
+level = "shall"
+feature = "Offer and answer by RFC 3264"
+answer = "n/a"
+note = "No SIP"
+
+[[section.statement]]
+id = "10.1.1-2"
+level = "information"
+feature = "SIP over TLS"
+value = "no SIP"
+
+[[section]]
+clause = "G.3.9.2"
+title = "Multicast connections"
+
+[[section.statement]]
+id = "10.2-1"
+level = "may"
+feature = "Connecting without a protocol"
+answer = "yes"
+value = "a stream is found by SAP or mDNS, or its description is given, and its group is joined"
+evidence = [
+  "test:a_sent_stream_is_found_and_lost",
+  "hardware:a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md)",
+]
+
+[[section.statement]]
+id = "10.2-2"
+level = "shall"
+feature = "IGMPv2"
+answer = "unverified"
+note = "The operating system's; no capture has been made"
+
+[[section.statement]]
+id = "10.2-3"
+level = "should"
+feature = "IGMPv3"
+answer = "unverified"
+note = "The operating system's; joins that name their source are asked for. No capture has been made"
+
+[[section.statement]]
+id = "10.2-4"
+level = "shall"
+feature = "IGMPv3 at the start, then what the network needs"
+answer = "unverified"
+note = "The operating system's; no capture has been made"
+
+[[section.statement]]
+id = "10.2-5"
+level = "may"
+feature = "It can be set to IGMPv2"
+answer = "no"
+note = "Not in this program; the operating system may offer it"
+
+[[section.statement]]
+id = "10.2-6"
+level = "shall"
+feature = "IGMP asks for every group used"
+answer = "yes"
+evidence = [
+  "hardware:a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (docs/hardware-results.md)",
+  "test:the_tests_stay_off_real_interfaces_unless_one_is_named",
+]
+note = "Seen on the bench when a firewall that dropped IGMP stopped the stream"
+
+[[section]]
+clause = "G.3.10"
+title = "Profiles"
+
+[[section.statement]]
+id = "A.0-1"
+level = "may"
+feature = "Other profiles than the default and the media ones"
+answer = "yes"
+value = "SMPTE ST 2059-2, following only"
+evidence = ["test:an_st_2059_2_follower_locks_in_domain_127_and_loses_the_master_after_3_to_4_announce_intervals"]
+
+[[section]]
+clause = "G.3.11.1"
+title = "Media profile: identification"
+applies_if = "4.1-1"
+
+[[section.statement]]
+id = "A.2.1-1"
+level = "shall"
+feature = "The profile's identifier in management answers"
+answer = "yes"
+evidence = [
+  "test:pmc_reads_a_serving_clock",
+  "ci:PTP management, against linuxptp's pmc",
+]
+
+[[section]]
+clause = "G.3.11.2"
+title = "Media profile: attribute values (table A.1)"
+applies_if = "4.1-1"
+note = "The standard numbers two statements A.2.2-11. The second, the default of announceReceiptTimeout, is A.2.2-13 here."
+
+[[section.statement]]
+id = "A.2.2-1"
+level = "shall"
+feature = "The defaults hold as delivered, with nothing set"
+answer = "no"
+strict = "no"
+departures = ["aes67.priority1", "aes67.announce-interval", "aes67.announce-timeout", "stream.card-profile"]
+note = "The defaults are Anyway's. Strict gives the profile's, but strict is itself a setting; and `card` does not take it"
+
+[[section.statement]]
+id = "A.2.2-2"
+level = "may"
+feature = "Wider ranges than the profile's"
+answer = "no"
+note = "When serving, the ranges are the profile's own. A follower takes a leader's logMinDelayReqInterval from -7 to 5"
+
+[[section.statement]]
+id = "A.2.2-3"
+level = "shall"
+feature = "domainNumber 0 by default"
+answer = "yes"
+evidence = ["test:pmc_reads_a_serving_clock"]
+
+[[section.statement]]
+id = "A.2.2-4"
+level = "shall"
+feature = "domainNumber 0 to 127"
+answer = "yes"
+evidence = ["test:the_aes67_profile_refuses_the_reserved_domains_128_to_255"]
+
+[[section.statement]]
+id = "A.2.2-5"
+level = "shall"
+feature = "logAnnounceInterval 1 by default"
+answer = "no"
+strict = "yes"
+evidence = [
+  "test:strict_announces_the_annex_a_values",
+  "test:the_annex_a_defaults_profile_states_its_values",
+]
+departures = ["aes67.announce-interval"]
+
+[[section.statement]]
+id = "A.2.2-6"
+level = "shall"
+feature = "logAnnounceInterval 0 to 4"
+answer = "yes"
+value = "no wider"
+evidence = [
+  "test:port_intervals_are_taken_within_their_profiles_ranges",
+  "test:port_intervals_apply_under_the_aes67_and_ieee_1588_default_profiles",
+]
+
+[[section.statement]]
+id = "A.2.2-7"
+level = "shall"
+feature = "logSyncInterval -3 by default"
+answer = "yes"
+evidence = [
+  "test:pmc_reads_a_serving_clock",
+  "test:the_annex_a_defaults_profile_states_its_values",
+]
+
+[[section.statement]]
+id = "A.2.2-8"
+level = "shall"
+feature = "logSyncInterval -4 to 1"
+answer = "yes"
+value = "no wider"
+evidence = [
+  "test:port_intervals_are_taken_within_their_profiles_ranges",
+  "test:port_intervals_apply_under_the_aes67_and_ieee_1588_default_profiles",
+]
+
+[[section.statement]]
+id = "A.2.2-9"
+level = "shall"
+feature = "logMinDelayReqInterval 0 by default"
+answer = "yes"
+evidence = [
+  "test:pmc_reads_a_serving_clock",
+  "test:the_annex_a_defaults_profile_states_its_values",
+]
+
+[[section.statement]]
+id = "A.2.2-10"
+level = "shall"
+feature = "logMinDelayReqInterval -3 to 5, and from the Sync interval's to 5 above it"
+answer = "yes"
+value = "no wider"
+evidence = [
+  "test:port_intervals_are_taken_within_their_profiles_ranges",
+  "test:port_intervals_apply_under_the_aes67_and_ieee_1588_default_profiles",
+]
+
+[[section.statement]]
+id = "A.2.2-11"
+level = "shall"
+feature = "logMinPdelayReqInterval 0 by default"
+answer = "yes"
+evidence = ["test:the_delay_mechanism_is_the_profiles_unless_asked"]
+note = "With `--ptp-delay-mechanism p2p`"
+
+[[section.statement]]
+id = "A.2.2-12"
+level = "shall"
+feature = "logMinPdelayReqInterval 0 to 5"
+answer = "yes"
+value = "no wider"
+evidence = ["test:the_delay_mechanism_is_the_profiles_unless_asked"]
+note = "`--ptp-pdelay-interval`"
+
+[[section.statement]]
+id = "A.2.2-13"
+level = "shall"
+feature = "announceReceiptTimeout 3 by default"
+answer = "no"
+strict = "yes"
+evidence = [
+  "test:under_the_annex_a_defaults_a_master_is_lost_three_stated_intervals_after",
+  "test:the_annex_a_defaults_profile_states_its_values",
+]
+departures = ["aes67.announce-timeout"]
+
+[[section.statement]]
+id = "A.2.2-14"
+level = "shall"
+feature = "announceReceiptTimeout 2 to 10"
+answer = "yes"
+value = "no wider"
+evidence = [
+  "test:port_intervals_are_taken_within_their_profiles_ranges",
+  "test:port_intervals_apply_under_the_aes67_and_ieee_1588_default_profiles",
+  "test:a_configured_receipt_timeout_sets_when_the_master_is_lost",
+]
+
+[[section.statement]]
+id = "A.2.2-15"
+level = "shall"
+feature = "priority1 128 by default"
+answer = "no"
+strict = "yes"
+evidence = [
+  "test:strict_announces_the_annex_a_values",
+  "test:under_the_annex_a_defaults_serving_by_quality_is_at_priority1_128",
+]
+departures = ["aes67.priority1"]
+
+[[section.statement]]
+id = "A.2.2-16"
+level = "shall"
+feature = "priority2 128 by default"
+answer = "yes"
+evidence = ["test:pmc_reads_a_serving_clock"]
+note = "255 only for a clock of last resort, a mode of the library's that no command uses by default"
+
+[[section.statement]]
+id = "A.2.2-17"
+level = "shall"
+feature = "timeReceiverOnly FALSE by default"
+answer = "yes"
+evidence = ["test:pmc_reads_a_serving_clock"]
+note = "`--no-serve` sets it. A clock on Wi-Fi, or on a link not known to be wired, never serves"
+
+[[section.statement]]
+id = "A.2.2-18"
+level = "shall"
+feature = "A transparent clock's domain 0 by default"
+answer = "n/a"
+note = "Not a transparent clock"
+
+[[section.statement]]
+id = "A.2.2-19"
+level = "shall"
+feature = "The averaging time of the clock's stated variance is 1 s"
+answer = "yes"
+evidence = ["code:crates/anyway-stream/src/steadiness.rs"]
+
+[[section]]
+clause = "G.3.11.3"
+title = "Media profile: clockClass values (table A.2)"
+applies_if = "4.1-1"
+
+[[section.statement]]
+id = "A.2.2-20"
+level = "information"
+feature = "The bound of holdover, for every class below"
+value = "no class in holdover is announced"
+
+[[section.statement]]
+id = "A.2.2-21"
+level = "information"
+feature = "clockClass 6, locked to a primary reference"
+answer = "n/a"
+note = "No primary reference, media clock or frequency reference is connected to this clock. A program using the library may state a quality of its own"
+
+[[section.statement]]
+id = "A.2.2-22"
+level = "information"
+feature = "clockClass 7, the same in holdover"
+answer = "n/a"
+note = "No primary reference, media clock or frequency reference is connected to this clock. A program using the library may state a quality of its own"
+
+[[section.statement]]
+id = "A.2.2-23"
+level = "information"
+feature = "clockClass 13, locked to an outside media clock"
+answer = "n/a"
+note = "No primary reference, media clock or frequency reference is connected to this clock. A program using the library may state a quality of its own"
+
+[[section.statement]]
+id = "A.2.2-24"
+level = "information"
+feature = "clockClass 14, the same in holdover"
+answer = "n/a"
+note = "No primary reference, media clock or frequency reference is connected to this clock. A program using the library may state a quality of its own"
+
+[[section.statement]]
+id = "A.2.2-25"
+level = "information"
+feature = "clockClass 52, fallen from 7"
+answer = "n/a"
+note = "No primary reference, media clock or frequency reference is connected to this clock. A program using the library may state a quality of its own"
+
+[[section.statement]]
+id = "A.2.2-26"
+level = "information"
+feature = "clockClass 58, fallen from 14"
+answer = "n/a"
+note = "No primary reference, media clock or frequency reference is connected to this clock. A program using the library may state a quality of its own"
+
+[[section.statement]]
+id = "A.2.2-27"
+level = "information"
+feature = "clockClass 150, once locked to a primary reference, now within 1 ppm of a reference"
+answer = "n/a"
+note = "No primary reference, media clock or frequency reference is connected to this clock. A program using the library may state a quality of its own"
+
+[[section.statement]]
+id = "A.2.2-28"
+level = "information"
+feature = "clockClass 158, the same within 10 ppm"
+answer = "n/a"
+note = "No primary reference, media clock or frequency reference is connected to this clock. A program using the library may state a quality of its own"
+
+[[section.statement]]
+id = "A.2.2-29"
+level = "information"
+feature = "clockClass 166, once locked to a primary reference, tolerance now unknown"
+answer = "no"
+note = "A clock that takes over from a leader with a primary reference says 248, as if it had never followed one"
+
+[[section.statement]]
+id = "A.2.2-30"
+level = "information"
+feature = "clockClass 187, fallen from 7, the other way"
+answer = "n/a"
+note = "No primary reference, media clock or frequency reference is connected to this clock. A program using the library may state a quality of its own"
+
+[[section.statement]]
+id = "A.2.2-31"
+level = "information"
+feature = "clockClass 193, fallen from 14, the other way"
+answer = "n/a"
+note = "No primary reference, media clock or frequency reference is connected to this clock. A program using the library may state a quality of its own"
+
+[[section.statement]]
+id = "A.2.2-32"
+level = "information"
+feature = "clockClass 220, never locked to a primary reference, within 1 ppm of a reference"
+answer = "n/a"
+note = "No primary reference, media clock or frequency reference is connected to this clock. A program using the library may state a quality of its own"
+
+[[section.statement]]
+id = "A.2.2-33"
+level = "information"
+feature = "clockClass 228, the same within 10 ppm"
+answer = "n/a"
+note = "No primary reference, media clock or frequency reference is connected to this clock. A program using the library may state a quality of its own"
+
+[[section.statement]]
+id = "A.2.2-34"
+level = "information"
+feature = "clockClass 248, when no other fits"
+answer = "yes"
+evidence = [
+  "test:pmc_reads_a_serving_clock",
+  "test:a_clock_serving_by_quality_announces_its_true_quality_at_the_computer_priorities",
+]
+
+[[section.statement]]
+id = "A.2.2-35"
+level = "information"
+feature = "clockClass 255, for a clock that only follows"
+answer = "yes"
+evidence = ["test:a_slave_only_clock_reports_class_255_and_never_announces"]
+
+[[section]]
+clause = "G.3.11.4"
+title = "Media profile: PTP options"
+applies_if = "4.1-1"
+
+[[section.statement]]
+id = "A.2.3-1"
+level = "may"
+feature = "Options of IEEE 1588-2008 clause 17"
+answer = "no"
+note = "None is built"
+
+[[section.statement]]
+id = "A.2.3-2"
+level = "may"
+feature = "Unicast negotiation (16.1)"
+answer = "no"
+note = "Not built"
+
+[[section.statement]]
+id = "A.2.3-3"
+level = "shall"
+feature = "Those options are off until asked for"
+answer = "yes"
+evidence = ["code:crates/anyway-stream/src/ordinary_clock.rs"]
+note = "None is built"
+
+[[section.statement]]
+id = "A.2.3-4"
+level = "shall"
+feature = "Management messages"
+answer = "yes"
+evidence = [
+  "test:pmc_reads_a_serving_clock",
+  "test:null_management_set_and_command_are_answered_not_refused",
+  "test:a_manager_on_any_port_gets_its_answer_on_that_port",
+  "ci:PTP management, against linuxptp's pmc",
+]
+departures = ["ptp.management-off", "ptp.sys-no-management"]
+note = "Data sets are read; nothing can be set but by a NULL_MANAGEMENT, which changes nothing. manufacturerIdentity is 00-00-00 (`ptp.manufacturer-identity`)"
+
+[[section.statement]]
+id = "A.2.3-5"
+level = "shall"
+feature = "The best master clock algorithm is that of IEEE 1588-2008 9.3.2"
+answer = "partial"
+strict = "yes"
+evidence = [
+  "test:under_strict_a_better_clock_takes_over_at_once",
+  "test:figure_34_two_grandmasters_each_step_decides_in_order",
+  "test:figure_35_steps_removed_more_than_one_apart",
+  "test:an_announce_naming_this_clock_as_grandmaster_never_unseats_it",
+]
+departures = ["ptp.foreign-window-floor", "ptp.follow-then-take-over", "ptp.serve-hold", "ptp.two-worse-announces"]
+note = "Clocks are compared as 9.3.2 and 9.3.4 say in every mode; the departures are in when this clock acts on the result (9.3.3)"
+
+[[section.statement]]
+id = "A.2.3-6"
+level = "shall"
+feature = "Delay request-response by default"
+answer = "yes"
+evidence = [
+  "test:the_delay_mechanism_is_the_profiles_unless_asked",
+  "test:pmc_reads_a_serving_clock",
+]
+
+[[section.statement]]
+id = "A.2.3-7"
+level = "should"
+feature = "Peer delay too"
+answer = "yes"
+evidence = [
+  "test:two_clocks_on_p2p_ports_lock_on_loopback",
+  "ci:PTP peer delay, against linuxptp's ptp4l",
+]
+departures = ["aes67.delay-mechanism-p2p"]
+
+[[section]]
+clause = "G.3.11.5"
+title = "Media profile: the clock itself"
+applies_if = "4.1-1"
+
+[[section.statement]]
+id = "A.2.4-1"
+level = "shall"
+feature = "Grade 2 of AES11 5.2 (within 10 ppm)"
+answer = "unverified"
+note = "No machine's free-running frequency has been measured"
+
+[[section.statement]]
+id = "A.2.4-2"
+level = "may"
+feature = "Grade 1"
+answer = "unverified"
+note = "As A.2.4-1"
