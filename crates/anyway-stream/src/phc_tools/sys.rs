@@ -331,6 +331,38 @@ impl SysSync {
         self.reading(r)
     }
 
+    /// Starts the servo afresh, as for a new reference (a new leader):
+    /// everything learnt is forgotten but the frequency set now, and the
+    /// next decision is a first one (a step past the first threshold).
+    pub fn restart(&mut self) {
+        let freq = self.servo.freq_ppb();
+        self.servo = make_servo(
+            self.cfg.servo,
+            self.cfg.steps,
+            StampSource::Hardware,
+            self.cfg.oscillator,
+            freq,
+        );
+        self.servo.set_interval(self.cfg.interval_s);
+        self.recent.clear();
+        self.offset_ns = None;
+        self.failing_since_s = None;
+        if self.state != SysState::Starting {
+            self.state = SysState::Locking;
+        }
+    }
+
+    /// The configuration's step policy.
+    pub fn steps(&self) -> StepPolicy {
+        self.cfg.steps
+    }
+
+    /// Passes over a reading (counted with those passed over at a leap
+    /// second): one that straddles a step this program made, say.
+    pub fn pass_over(&mut self) {
+        self.passed_over += 1;
+    }
+
     /// The frequency to leave set when it stops: the holdover frequency.
     pub fn leave(&mut self) -> f64 {
         self.servo.enter_holdover()
@@ -588,6 +620,48 @@ mod tests {
             "median: Kalman {kalman:?}, PI {pi:?}"
         );
         assert!(kalman.1 <= pi.1 * 1.2, "p99: Kalman {kalman:?}, PI {pi:?}");
+    }
+
+    #[test]
+    fn a_restarted_servo_steps_again_on_its_first_decision() {
+        for kind in [ServoKind::Pi, ServoKind::Kalman] {
+            let mut sync = SysSync::new(
+                SysConfig {
+                    servo: kind,
+                    utc_offset: UtcOffset::given(0),
+                    ..SysConfig::default()
+                },
+                0.0,
+            );
+            let read = |sync: &mut SysSync, k: i64, off: i64| {
+                let t = 1_000_000_000_000 + k * 1_000_000_000;
+                sync.reading(Reading {
+                    sys_ns: t + off,
+                    phc_ns: t,
+                    window_ns: 0,
+                    method: Method::Precise,
+                })
+            };
+            for k in 0..10 {
+                read(&mut sync, k, 0);
+            }
+            // 1 ms off now: a locked servo slews it (no later step policy).
+            let slewed = read(&mut sync, 10, 1_000_000);
+            assert!(
+                !slewed.iter().any(|a| matches!(a, Action::Step(_))),
+                "{kind:?}"
+            );
+            sync.restart();
+            let steps: usize = (11..16)
+                .map(|k| {
+                    read(&mut sync, k, 1_000_000)
+                        .iter()
+                        .filter(|a| matches!(a, Action::Step(_)))
+                        .count()
+                })
+                .sum();
+            assert_eq!(steps, 1, "{kind:?}: one first step after the restart");
+        }
     }
 
     #[test]

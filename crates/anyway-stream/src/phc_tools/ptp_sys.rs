@@ -147,9 +147,20 @@ pub enum NoReading {
     NotLocked,
     /// The leader keeps an arbitrary timescale (flagField ptpTimescale
     /// clear: IEEE 1588-2019 7.2.2), not TAI: its time says nothing of
-    /// UTC, and the system clock is not steered to it. Observing still
-    /// measures it.
+    /// UTC. Not followed unless [`Trust::untraceable`].
     Arbitrary,
+    /// The leader does not say its time is traceable to a primary
+    /// reference (flagField timeTraceable clear: a free-running clock,
+    /// whose time of day may be anything). Not followed unless
+    /// [`Trust::untraceable`].
+    Untraceable,
+    /// Following an untraceable leader (allowed), the system clock is
+    /// further from it than [`Trust::untraceable_limit_ns`]: it is not
+    /// moved that far to a time nothing vouches for.
+    TooFar,
+    /// The first reading after a step this program made, passed over: its
+    /// measurement may straddle the step.
+    AfterStep,
 }
 
 impl NoReading {
@@ -158,6 +169,54 @@ impl NoReading {
         match self {
             NoReading::NotLocked => "not-locked",
             NoReading::Arbitrary => "arbitrary-timescale",
+            NoReading::Untraceable => "untraceable",
+            NoReading::TooFar => "too-far",
+            NoReading::AfterStep => "after-step",
+        }
+    }
+
+    /// What to tell the user once, when it starts, if anything.
+    pub fn explain(self) -> Option<&'static str> {
+        match self {
+            NoReading::NotLocked | NoReading::AfterStep => None,
+            NoReading::Arbitrary => Some(
+                "the leader keeps an arbitrary timescale (ptpTimescale clear): its time says \
+                 nothing of UTC, so the system clock is not steered to it (holding over); \
+                 --untraceable follows it anyway",
+            ),
+            NoReading::Untraceable => Some(
+                "the leader does not say its time is traceable (timeTraceable clear: a \
+                 free-running clock such as a Dante unit's, class 248): the system clock is \
+                 not steered to it (holding over); --untraceable follows it anyway",
+            ),
+            NoReading::TooFar => Some(
+                "the system clock is further from this untraceable leader than \
+                 --untraceable-limit-ms: not moved that far (holding over); raise the limit, \
+                 or 0 for none",
+            ),
+        }
+    }
+}
+
+/// Which leaders' time the system clock is steered to.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Trust {
+    /// Follow a leader that does not say its time is traceable
+    /// (timeTraceable clear) or keeps an arbitrary timescale. Off by
+    /// default: only a leader with timeTraceable set is followed.
+    pub untraceable: bool,
+    /// With `untraceable`: never move the system clock to such a leader
+    /// when it is further than this from it, ns (0: no limit). The bound
+    /// is on the real system clock's offset, observing too.
+    pub untraceable_limit_ns: f64,
+}
+
+impl Default for Trust {
+    /// Traceable leaders only; with `untraceable`, at most 1 s away.
+    fn default() -> Self {
+        Trust {
+            untraceable: false,
+            untraceable_limit_ns: 1e9,
         }
     }
 }
@@ -185,11 +244,15 @@ pub struct PtpSysStatus {
     pub actions: Vec<Action>,
     /// Why the last tick had no reading, if it had none.
     pub no_reading: Option<NoReading>,
+    /// Times the leader (grandmaster or master port) changed, each
+    /// restarting the servo.
+    pub leader_changes: u64,
 }
 
 /// The discipline: see the module's documentation.
 pub struct PtpSys {
     sync: SysSync,
+    trust: Trust,
     /// Observing: the copy steered instead of the system clock.
     copy: Option<VirtualClock>,
     follower: LockState,
@@ -197,22 +260,28 @@ pub struct PtpSys {
     system_offset_ns: Option<i64>,
     actions: Vec<Action>,
     no_reading: Option<NoReading>,
+    leader_changes: u64,
+    /// A step was made at the last reading: pass the next over.
+    stepped: bool,
 }
 
 impl PtpSys {
     /// A discipline. Steering, the system clock's frequency adjustment set
     /// now is `current_freq_ppb`; observing (`observe`), the copy starts
     /// on the local clock with none, and `current_freq_ppb` is not used.
-    pub fn new(cfg: SysConfig, observe: bool, current_freq_ppb: f64) -> Self {
+    pub fn new(cfg: SysConfig, trust: Trust, observe: bool, current_freq_ppb: f64) -> Self {
         let freq = if observe { 0.0 } else { current_freq_ppb };
         PtpSys {
             sync: SysSync::new(cfg, freq),
+            trust,
             copy: observe.then(VirtualClock::default),
             follower: LockState::NoMaster,
             leader: None,
             system_offset_ns: None,
             actions: Vec::new(),
             no_reading: None,
+            leader_changes: 0,
+            stepped: false,
         }
     }
 
@@ -224,29 +293,61 @@ impl PtpSys {
     /// The reading to hand to [`PtpSys::take`] at `clocks`, from what the
     /// follower gives (`followed`, which is remembered for the status), or
     /// why there is none. Also measures the real system clock's offset
-    /// from the leader, at `utc_offset` (TAI − UTC as last used).
+    /// from the leader. A new leader (another grandmaster or master port)
+    /// restarts the servo, so that its first decision may step
+    /// ([`SysSync::restart`]). The same rules hold observing, for what
+    /// the servo would do; the real offset is measured whatever they say.
     pub fn reading(
         &mut self,
         followed: &Followed,
         clocks: &ClockReading,
     ) -> Result<Reading, NoReading> {
         self.follower = followed.state;
-        self.leader = followed.leader;
+        if let (Some(was), Some(now)) = (self.leader, followed.leader) {
+            if (was.grandmaster, was.master) != (now.grandmaster, now.master) {
+                self.sync.restart();
+                self.leader_changes += 1;
+            }
+        }
+        if followed.leader.is_some() {
+            self.leader = followed.leader;
+        }
+        let result = self.check(followed, clocks);
+        self.no_reading = result.err();
+        result
+    }
+
+    fn check(&mut self, followed: &Followed, clocks: &ClockReading) -> Result<Reading, NoReading> {
         let Some(model) = followed
             .model
             .filter(|_| followed.state == LockState::Locked)
         else {
-            self.no_reading = Some(NoReading::NotLocked);
             return Err(NoReading::NotLocked);
         };
         let real = follower_reading(&model, clocks);
-        self.system_offset_ns = Some(self.sync.offset_of(&real));
-        let arbitrary = followed.leader.is_some_and(|l| !l.quality.ptp_timescale);
-        if arbitrary && !self.observing() {
-            self.no_reading = Some(NoReading::Arbitrary);
-            return Err(NoReading::Arbitrary);
+        let offset = self.sync.offset_of(&real);
+        self.system_offset_ns = Some(offset);
+        let quality = followed.leader.map(|l| l.quality);
+        let untrusted = if quality.is_some_and(|q| !q.ptp_timescale) {
+            Some(NoReading::Arbitrary)
+        } else if quality.is_none_or(|q| !q.time_traceable) {
+            Some(NoReading::Untraceable)
+        } else {
+            None
+        };
+        if let Some(why) = untrusted {
+            if !self.trust.untraceable {
+                return Err(why);
+            }
+            let limit = self.trust.untraceable_limit_ns;
+            if limit > 0.0 && (offset as f64).abs() > limit {
+                return Err(NoReading::TooFar);
+            }
         }
-        self.no_reading = None;
+        if std::mem::take(&mut self.stepped) {
+            self.sync.pass_over();
+            return Err(NoReading::AfterStep);
+        }
         Ok(match &self.copy {
             None => real,
             Some(copy) => {
@@ -274,6 +375,7 @@ impl PtpSys {
         local_ns: i64,
     ) -> Vec<Action> {
         let actions = self.sync.reading_with(r, utc_offset, near_leap);
+        self.stepped = actions.iter().any(|a| matches!(a, Action::Step(_)));
         self.after(actions, local_ns)
     }
 
@@ -314,6 +416,7 @@ impl PtpSys {
             system_offset_ns: self.system_offset_ns,
             actions: self.actions.clone(),
             no_reading: self.no_reading,
+            leader_changes: self.leader_changes,
         }
     }
 }
@@ -357,6 +460,14 @@ mod tests {
             model: Some(model),
             state: LockState::Locked,
             leader: Some(leader(ptp_timescale)),
+        }
+    }
+
+    /// One update: the reading taken, or a failure counted.
+    fn tick(ptp: &mut PtpSys, f: &Followed, clocks: &ClockReading, local: i64) -> Vec<Action> {
+        match ptp.reading(f, clocks) {
+            Ok(r) => ptp.take(r, UtcOffset::given(37), false, local),
+            Err(_) => ptp.failed(local as f64 / 1e9, local),
         }
     }
 
@@ -408,6 +519,42 @@ mod tests {
         assert_eq!(r.method.name(), "ptp");
     }
 
+    /// The slope of the real offset over 600 s, ppb, with the system
+    /// clock `wall_ppb` fast of the raw clock (what chronyd sets) and the
+    /// leader `leader_ppb` fast of it, the follower's fit exact.
+    fn offset_slope_ppb(wall_ppb: f64, leader_ppb: f64) -> (f64, i64) {
+        let mut p = PtpSys::new(SysConfig::default(), Trust::default(), true, 0.0);
+        let local0 = 5_000 * S;
+        let utc0 = 1_800_000_000 * S;
+        let model = ClockModel {
+            local_ref: local0,
+            ptp_ref: utc0 + TAI,
+            drift: leader_ppb * 1e-9,
+        };
+        let offset_at = |p: &mut PtpSys, k: i64| {
+            let local = local0 + k * S;
+            let wall = utc0 + (k as f64 * 1e9 * (1.0 + wall_ppb * 1e-9)).round() as i64;
+            let _ = p.reading(&locked(model, true), &at(local, wall));
+            p.status().system_offset_ns.unwrap()
+        };
+        let (a, b) = (offset_at(&mut p, 0), offset_at(&mut p, 600));
+        ((b - a) as f64 / 600.0, a)
+    }
+
+    #[test]
+    fn the_real_offset_moves_only_by_the_two_clocks_rates() {
+        // A leader on this machine's system clock (both 2.2 ppm off the
+        // raw clock, as chronyd set it on the bench): no slope at all,
+        // nothing left of the raw clock's rate.
+        let (slope, start) = offset_slope_ppb(-2_196.0, -2_196.0);
+        assert!(slope.abs() < 1.0, "{slope} ppb");
+        assert_eq!(start, 0);
+        // A leader 14.84 ppm fast of the raw clock, the system clock 2.196
+        // ppm slow of it: the offset falls at their difference, 17.04 ppm.
+        let (slope, _) = offset_slope_ppb(-2_196.0, 14_840.0);
+        assert!((slope + 17_036.0).abs() < 1.0, "{slope} ppb");
+    }
+
     #[test]
     fn the_copy_adds_steps_and_integrates_the_frequency() {
         let mut c = VirtualClock::default();
@@ -436,6 +583,7 @@ mod tests {
                 },
                 ..SysConfig::default()
             },
+            Trust::default(),
             observe,
             0.0,
         );
@@ -454,8 +602,7 @@ mod tests {
             let local = local0 + k * S;
             let utc = ptp0 - TAI + k * S;
             let wall = utc + err.round() as i64;
-            let r = ptp.reading(&locked(model, true), &at(local, wall)).unwrap();
-            for a in ptp.take(r, UtcOffset::given(37), false, local) {
+            for a in tick(&mut ptp, &locked(model, true), &at(local, wall), local) {
                 match a {
                     Action::Step(by) => err += by as f64,
                     Action::SetFrequency(f) => freq = f,
@@ -494,6 +641,7 @@ mod tests {
                 utc_offset: UtcOffset::given(37),
                 ..SysConfig::default()
             },
+            Trust::default(),
             true,
             12_345.0,
         );
@@ -508,9 +656,7 @@ mod tests {
             let local = local0 + k * S;
             let utc = model.ptp_ns(local) - TAI;
             let wall = utc + 2_000_000 + k * 20_000;
-            let r = ptp.reading(&locked(model, true), &at(local, wall)).unwrap();
-            assert!(ptp.take(r, UtcOffset::given(37), false, local).is_empty());
-            assert!(ptp.failed(k as f64, local).is_empty());
+            assert!(tick(&mut ptp, &locked(model, true), &at(local, wall), local).is_empty());
             let s = ptp.status();
             assert_eq!(s.system_offset_ns, Some(2_000_000 + k * 20_000));
         }
@@ -522,13 +668,13 @@ mod tests {
                 utc_offset: UtcOffset::given(37),
                 ..SysConfig::default()
             },
+            Trust::default(),
             true,
             0.0,
         );
         for k in 0..120 {
             let local = local0 + k * S;
-            let r = ptp2.reading(&locked(model, true), &at(local, 0)).unwrap();
-            ptp2.take(r, UtcOffset::given(37), false, local);
+            tick(&mut ptp2, &locked(model, true), &at(local, 0), local);
         }
         let s = ptp2.status();
         assert!(s.observe);
@@ -541,7 +687,7 @@ mod tests {
 
     #[test]
     fn no_lock_no_reading_then_holdover() {
-        let mut ptp = PtpSys::new(SysConfig::default(), false, 0.0);
+        let mut ptp = PtpSys::new(SysConfig::default(), Trust::default(), false, 0.0);
         let unlocked = Followed {
             model: Some(ClockModel::fixed(0, 0)),
             state: LockState::Locking,
@@ -566,19 +712,169 @@ mod tests {
     }
 
     #[test]
-    fn an_arbitrary_timescale_is_measured_but_never_steered_to() {
+    fn an_arbitrary_or_untraceable_leader_is_measured_but_not_followed() {
         let model = ClockModel::fixed(0, 5 * S);
-        let mut steer = PtpSys::new(SysConfig::default(), false, 0.0);
-        assert_eq!(
-            steer.reading(&locked(model, false), &at(S, 9 * S)),
-            Err(NoReading::Arbitrary)
+        for observe in [false, true] {
+            let mut p = PtpSys::new(SysConfig::default(), Trust::default(), observe, 0.0);
+            assert_eq!(
+                p.reading(&locked(model, false), &at(S, 9 * S)),
+                Err(NoReading::Arbitrary)
+            );
+            // Its offset is still measured, for the status.
+            assert!(p.status().system_offset_ns.is_some());
+            let mut free = locked(model, true);
+            free.leader.as_mut().unwrap().quality.time_traceable = false;
+            assert_eq!(p.reading(&free, &at(S, 9 * S)), Err(NoReading::Untraceable));
+            // Frequency traceability alone is not time traceability.
+            free.leader.as_mut().unwrap().quality.frequency_traceable = true;
+            assert_eq!(p.reading(&free, &at(S, 9 * S)), Err(NoReading::Untraceable));
+            assert!(NoReading::Untraceable
+                .explain()
+                .unwrap()
+                .contains("--untraceable"));
+        }
+    }
+
+    /// A free-running leader (class 248, timeTraceable clear) whose time
+    /// is `ahead_ns` ahead of UTC, followed with `trust` for 30 s: the
+    /// steps made, and the last reason for no reading.
+    fn free_leader(trust: Trust, ahead_ns: i64) -> (Vec<i64>, Option<NoReading>) {
+        let mut p = PtpSys::new(
+            SysConfig {
+                servo: ServoKind::Pi,
+                utc_offset: UtcOffset::given(37),
+                ..SysConfig::default()
+            },
+            trust,
+            false,
+            0.0,
         );
-        // Its offset is still measured, for the status.
-        assert!(steer.status().system_offset_ns.is_some());
-        let mut observe = PtpSys::new(SysConfig::default(), true, 0.0);
-        assert!(observe
-            .reading(&locked(model, false), &at(S, 9 * S))
-            .is_ok());
+        let (mut err, mut freq, mut steps) = (0.0_f64, 0.0, Vec::new());
+        for k in 0..30_i64 {
+            let local = 3_000 * S + k * S;
+            let mut f = locked(ClockModel::fixed(local, local + TAI + ahead_ns), true);
+            let q = &mut f.leader.as_mut().unwrap().quality;
+            (q.time_traceable, q.frequency_traceable, q.clock_class) = (false, false, 248);
+            for a in tick(&mut p, &f, &at(local, local + err.round() as i64), local) {
+                match a {
+                    Action::Step(by) => {
+                        steps.push(by);
+                        err += by as f64;
+                    }
+                    Action::SetFrequency(v) => freq = v,
+                }
+            }
+            err += freq;
+        }
+        (steps, p.status().no_reading)
+    }
+
+    #[test]
+    fn a_free_running_leader_years_off_never_moves_the_clock() {
+        let years = 3 * 365 * 86_400 * S;
+        // By default: not followed at all.
+        assert_eq!(
+            free_leader(Trust::default(), years),
+            (vec![], Some(NoReading::Untraceable))
+        );
+        // Allowed, but beyond the limit: still not moved.
+        let allowed = Trust {
+            untraceable: true,
+            ..Trust::default()
+        };
+        assert_eq!(
+            free_leader(allowed, years),
+            (vec![], Some(NoReading::TooFar))
+        );
+        // Within the limit it is followed: one first step.
+        let (steps, why) = free_leader(allowed, 400_000_000);
+        assert_eq!(steps, [400_000_000], "{why:?}");
+        // With no limit, even years.
+        let unbounded = Trust {
+            untraceable: true,
+            untraceable_limit_ns: 0.0,
+        };
+        assert_eq!(free_leader(unbounded, years).0, [years]);
+    }
+
+    #[test]
+    fn a_new_leader_restarts_the_servo_and_may_step_again() {
+        let mut p = PtpSys::new(
+            SysConfig {
+                servo: ServoKind::Pi,
+                utc_offset: UtcOffset::given(37),
+                ..SysConfig::default()
+            },
+            Trust::default(),
+            false,
+            0.0,
+        );
+        let (mut err, mut freq, mut steps) = (0.0_f64, 0.0, 0);
+        for k in 0..60_i64 {
+            let local = 3_000 * S + k * S;
+            // At 30 s another grandmaster, 5 ms off the first.
+            let (other, off) = if k >= 30 {
+                (true, 5_000_000)
+            } else {
+                (false, 0)
+            };
+            let mut f = locked(ClockModel::fixed(local, local + TAI + off), true);
+            if other {
+                let l = f.leader.as_mut().unwrap();
+                l.grandmaster = ClockIdentity([0x02, 0, 0, 0xff, 0xfe, 0, 0, 2]);
+                l.master.clock = l.grandmaster;
+            }
+            for a in tick(&mut p, &f, &at(local, local + err.round() as i64), local) {
+                match a {
+                    Action::Step(by) => {
+                        steps += 1;
+                        err += by as f64;
+                    }
+                    Action::SetFrequency(v) => freq = v,
+                }
+            }
+            err += freq;
+        }
+        let s = p.status();
+        assert_eq!(s.leader_changes, 1);
+        // 5 ms is under the 128 ms later-step limit (off here): only a
+        // restarted servo's first decision steps it.
+        assert_eq!(steps, 1, "{s:?}");
+        // The system clock (err from the local clock) on the new leader.
+        assert!((err - 5e6).abs() < 1_000.0, "{err} ns");
+    }
+
+    #[test]
+    fn the_reading_after_a_step_is_passed_over() {
+        let mut p = PtpSys::new(
+            SysConfig {
+                servo: ServoKind::Pi,
+                utc_offset: UtcOffset::given(37),
+                ..SysConfig::default()
+            },
+            Trust::default(),
+            false,
+            0.0,
+        );
+        let model = ClockModel::fixed(0, TAI);
+        let mut stepped_at = None;
+        for k in 0..6_i64 {
+            let local = k * S;
+            let f = locked(model, true);
+            let r = p.reading(&f, &at(local, local + 3_000_000));
+            if stepped_at == Some(k - 1) {
+                assert_eq!(r, Err(NoReading::AfterStep));
+                break;
+            }
+            if let Ok(r) = r {
+                let a = p.take(r, UtcOffset::given(37), false, local);
+                if a.iter().any(|a| matches!(a, Action::Step(_))) {
+                    stepped_at = Some(k);
+                }
+            }
+        }
+        assert!(stepped_at.is_some());
+        assert_eq!(p.status().sys.passed_over, 1);
     }
 
     #[test]
@@ -594,6 +890,7 @@ mod tests {
                     },
                     ..SysConfig::default()
                 },
+                Trust::default(),
                 false,
                 0.0,
             );
@@ -605,8 +902,7 @@ mod tests {
                 let local = 3_000 * S + k * S;
                 let model = ClockModel::fixed(local, local + TAI + lead);
                 let wall = local + err.round() as i64;
-                let r = ptp.reading(&locked(model, true), &at(local, wall)).unwrap();
-                for a in ptp.take(r, UtcOffset::given(37), false, local) {
+                for a in tick(&mut ptp, &locked(model, true), &at(local, wall), local) {
                     match a {
                         Action::Step(by) => err += by as f64,
                         Action::SetFrequency(f) => freq = f,

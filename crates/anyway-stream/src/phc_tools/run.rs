@@ -17,7 +17,7 @@ use anyway_ptp_servo::{ServoKind, StepPolicy};
 use super::gnss::{Edge, GnssConfig, GnssDiscipline, GnssStatus, PulseConfig};
 use super::linux::{self, ExttsChannel, RealtimeReader, SystemClock};
 use super::nmea::{self, LineReader, NmeaTime};
-use super::ptp_sys::{follow_only, Followed, Leader, PtpSys, PtpSysStatus};
+use super::ptp_sys::{follow_only, Followed, Leader, PtpSys, PtpSysStatus, Trust};
 use super::sys::{system_minus_phc, Method, Reading, SysConfig, SysStatus, SysSync};
 use super::utc_offset::{Leap, LeapTable, UtcOffset, DEFAULT_LEAP_FILE};
 use super::{Action, Oscillator, Timescale};
@@ -252,8 +252,17 @@ pub struct SysOptions {
 }
 
 /// Refuses when another program steers the clock, unless told.
-fn check_steerers(entries: &[&str], alongside: bool, what: &str) -> io::Result<()> {
-    match steerer_refusal(&linux::steerers(entries), alongside, what) {
+fn check_steerers(
+    entries: &[&str],
+    alongside: bool,
+    what: &str,
+    note: &mut impl FnMut(&str),
+) -> io::Result<()> {
+    let (found, unknown) = linux::look_for_steerers(entries);
+    if let Some(why) = unknown {
+        note(&why);
+    }
+    match steerer_refusal(&found, alongside, what) {
         Some(why) => Err(refused(why)),
         None => Ok(()),
     }
@@ -447,6 +456,7 @@ pub fn run_sys(
         linux::SYSTEM_CLOCK_STEERERS,
         o.alongside,
         "the system clock",
+        &mut note,
     )?;
     let phc = open_phc(o.phc, false)?;
     let mut reader = RealtimeReader::new(phc.raw_fd(), o.samples);
@@ -514,6 +524,8 @@ pub struct PtpSysOptions {
     pub utc: UtcOffsetOptions,
     /// Run even though another program steers the system clock.
     pub alongside: bool,
+    /// Which leaders' time is followed (by default, traceable ones only).
+    pub trust: Trust,
     /// Step the system clock, after the first update, only when it is
     /// further than this from the leader, ns; 0 never (slew only).
     pub step_limit_ns: f64,
@@ -596,21 +608,26 @@ fn run_ptp_sys_with(
     mut status: impl FnMut(&PtpSysStatus),
     mut note: impl FnMut(&str),
 ) -> io::Result<PtpSysStatus> {
-    let clock = if o.observe {
-        None
-    } else {
+    if !o.observe {
         check_steerers(
             linux::SYSTEM_CLOCK_STEERERS,
             o.alongside,
             "the system clock",
+            &mut note,
         )?;
+    }
+    // The engine first: a port it cannot have (another program on 319,
+    // no capability) refuses before the system clock is taken over.
+    let service = start_service(follow_only(o.ptp))?;
+    let clock = if o.observe {
+        None
+    } else {
         Some(take_over_system_clock(o.alongside, &mut note)?)
     };
     let current_freq = match &clock {
         Some(c) => c.frequency_ppb()?,
         None => 0.0,
     };
-    let service = start_service(follow_only(o.ptp))?;
     note(
         &match (service.hardware_status(), service.hardware_refusal()) {
             (Some(card), _) => format!(
@@ -645,11 +662,14 @@ fn run_ptp_sys_with(
             },
             ..SysConfig::default()
         },
+        o.trust,
         o.observe,
         current_freq,
     );
     let mut leap = LeapKeeper::new(utc, Timescale::Tai, clock.as_ref());
     let mut said = None;
+    let mut why_said = None;
+    let mut changes_said = 0;
     let start = Instant::now();
     let mut next = start;
     let result = (|| -> io::Result<()> {
@@ -667,12 +687,27 @@ fn run_ptp_sys_with(
                     }
                     ptp.take(r, at.offset, at.near, clocks.local_ns())
                 }
-                Err(_) => ptp.failed(start.elapsed().as_secs_f64(), clocks.local_ns()),
+                Err(why) => {
+                    if why_said != Some(why) {
+                        if let Some(words) = why.explain() {
+                            note(words);
+                        }
+                    }
+                    ptp.failed(start.elapsed().as_secs_f64(), clocks.local_ns())
+                }
             };
             if let Some(clock) = &clock {
                 apply(clock, actions)?;
             }
-            status(&ptp.status());
+            let st = ptp.status();
+            if st.no_reading.is_none_or(|w| w.explain().is_some()) {
+                why_said = st.no_reading;
+            }
+            if st.leader_changes != changes_said {
+                changes_said = st.leader_changes;
+                note("the leader changed: the servo starts afresh (its first update may step)");
+            }
+            status(&st);
             pace(&mut next, o.interval);
         }
         Ok(())
@@ -870,7 +905,7 @@ pub fn run_gnss(
         }
     } else {
         let entries = phc_steerers(o.alongside_ptp4l);
-        check_steerers(&entries, o.alongside, "a PHC")?;
+        check_steerers(&entries, o.alongside, "a PHC", &mut note)?;
     }
     let phc = open_phc(o.phc, !o.observe)?;
     let fd = phc.raw_fd();

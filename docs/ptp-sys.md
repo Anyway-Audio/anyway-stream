@@ -43,6 +43,33 @@ the 6 s a serving clock listens, then beside a leader, captures every
 message on the test's group and ports, and checks that it sent nothing
 while alone and nothing but Delay_Reqs after.
 
+## Which leader it follows
+
+Only a leader that says its time is traceable (flagField
+`timeTraceable` set, IEEE 1588-2019 7.6.2.8: its time comes from a
+primary reference such as GNSS) on the PTP timescale is followed. A
+free-running leader may hold any time of day: a Dante unit at clockClass
+248 serves its own idea of the time, which may be years off, and
+following it would move the system clock there. Such a leader (or one on
+an arbitrary timescale) is measured (`system_offset_ns`) and never
+steered to: the status says `no_reading=untraceable` (or
+`arbitrary-timescale`), the clock holds over on its last frequency, and a
+note says why once. **On a network led by a Dante unit, this is what
+happens by default**, and is correct: its time is not known to be UTC.
+
+`--untraceable` follows such a leader anyway (a network whose
+grandmaster is known to be set from NTP, say), and even then never moves
+the system clock more than `--untraceable-limit-ms` (default 1000 ms;
+0 for no limit) to it: further, the status says `no_reading=too-far`.
+
+`frequencyTraceable` alone is not enough: it says the leader's rate is
+traceable, not its time of day, and this program sets the time of day.
+
+A new leader (another grandmaster, or another master port) restarts the
+servo: its first decision steps the clock if it is more than 20 µs off,
+as at the start, under the rules above. The reading after each step is
+passed over (`passed_over`), as its measurement may straddle the step.
+
 ## In place of `ptp4l -S`
 
 | linuxptp | `anyway` |
@@ -58,7 +85,9 @@ while alone and nothing but Delay_Reqs after.
 `--interface` takes the interface's IPv4 address (`anyway interfaces`
 lists them), as for every `anyway` command. The profile, delay mechanism,
 timestamps and other `--ptp-*` options are the engine's, as for
-`anyway ptp`. `--grandmaster` and `--priority1` are refused.
+`anyway ptp`. `--grandmaster`, `--priority1`, `--ptp-steer-card-clock`
+and `--ptp-max-step` are refused (the last holds the engine's time; the
+step rules here are `--step-limit-ms` and `--untraceable-limit-ms`).
 
 Steering needs `CAP_SYS_TIME` (root, or `setcap cap_sys_time`), and PTP's
 ports 319 and 320 need `cap_net_bind_service`:
@@ -67,10 +96,23 @@ ports 319 and 320 need `cap_net_bind_service`:
 sudo setcap cap_net_bind_service,cap_sys_time+ep "$(command -v anyway)"
 ```
 
-It refuses to steer while chronyd, ntpd, systemd-timesyncd, phc2sys,
-timemaster, `anyway phc sys` or another `anyway ptp sys` runs (two
-programs steering one clock fight each other); `--alongside` runs it
-anyway. This is the check `anyway phc sys` makes, shared. To hand the
+It refuses to steer while chronyd (but `chronyd -x`, which leaves the
+clock alone), ntpd, systemd-timesyncd, phc2sys, timemaster, `ptp4l -S`,
+`anyway phc sys` or another `anyway ptp sys` runs (two programs steering
+one clock fight each other); `--alongside` runs it anyway. This is the
+check `anyway phc sys` makes, shared. A ptp4l without `-S` on its
+command line is not counted: on hardware timestamps it steers its card's
+clock, not the system clock, and is the usual partner of phc2sys; one
+whose configuration file asks for software timestamps is not seen, so
+stop it first. Nor are these seen: a hypervisor's guest time sync
+(Hyper-V's `hv_utils`, in the kernel; VMware's `vmtoolsd`; QEMU's
+`qemu-ga`, when the host asks it to set the time), or a program in
+another PID namespace (outside a container this runs in). When `/proc`
+cannot show every process (mounted `hidepid`, or a container) a note
+says the answer may be incomplete.
+
+The engine is started first, so that a port it cannot have refuses
+before the system clock is taken over. To hand the
 system clock from chrony to PTP, stop chronyd first
 (`sudo systemctl stop chronyd`), or have chrony read a PHC as a
 reference clock instead where the card has one.
@@ -131,7 +173,10 @@ servo's step and frequency), `delay_ns` (the path delay to the master),
 followed), `class` and `accuracy` (its clockClass and clockAccuracy, as
 it announces them), `timescale` (`ptp` or `arb`), `leader_utc_offset`,
 `utc_offset` and `utc_offset_source` (the figure in use), `readings`,
-`steps`, `failures` and `no_reading`. Holdover starts after 3 s without
+`traceable` (`time,frequency`, `time`, `frequency` or `no`), `steps`,
+`failures`, `passed_over`, `leader_changes` and `no_reading`
+(`not-locked`, `untraceable`, `arbitrary-timescale`, `too-far`,
+`after-step`). Holdover starts after 3 s without
 a reading (the follower lost its lock or its leader).
 
 ## Accuracy to expect
@@ -155,7 +200,21 @@ a reading (the follower lost its lock or its leader).
   (tens of ns). Not measured either.
 * `--observe` runs are the way to measure it on a given machine before
   steering anything: `system_offset_ns` is the clock as kept now,
-  `offset_ns` the servo's hold.
+  `offset_ns` the servo's hold. Observing follows the same rules for
+  which leader the servo would follow; with an untraceable leader give
+  `--untraceable` to see what it would do.
+* The loopback test's leader is this program's own clock, which serves
+  the system clock as read once at its start and then runs on the raw
+  clock: the system clock (raw rate plus the kernel's frequency
+  adjustment, what chronyd sets) parts from it by that adjustment. On
+  the bench laptop, with chronyd's -2.2 ppm set: -25.8 µs about 10 s
+  after the leader's start, of which -22.0 µs is that rate and the rest
+  within the stamps' error. That is the leader's time, not a measuring error.
+* Departure stamps of the Delay_Reqs are taken in user space around the
+  send (as for every `anyway` follower): kernel software transmit stamps
+  (`SOF_TIMESTAMPING_TX_SOFTWARE`, as ptp4l -S uses) would take the
+  send call's time out of the path delay. Not done yet; the path delay
+  is the smallest of the last 16, which keeps a slow send out.
 
 The Kalman servo's model of the system clock is the uncompensated
 crystal of `anyway phc sys` (`--oscillator`); on a clock that wanders

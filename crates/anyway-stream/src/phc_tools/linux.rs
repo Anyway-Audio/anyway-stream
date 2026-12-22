@@ -337,19 +337,31 @@ pub struct Steerer {
     pub name: String,
 }
 
-/// Programs that steer the system clock: NTP daemons, linuxptp's, and
-/// another `anyway phc sys` or `anyway ptp sys` (not observing).
+/// Programs that steer the system clock: NTP daemons (chronyd but with
+/// `-x`, which leaves the clock alone), linuxptp's (phc2sys, timemaster,
+/// and ptp4l with `-S`, software timestamps, where the system clock is
+/// its port's clock; a ptp4l on hardware timestamps steers its card's
+/// clock, not this one, and is phc2sys's usual partner), and another
+/// `anyway phc sys` or `anyway ptp sys` (not observing).
+///
+/// Not found: a ptp4l whose configuration file, not its command line,
+/// asks for software timestamps; a hypervisor's guest agent that sets
+/// the clock (Hyper-V's `hv_utils` time sync, in the kernel, VMware's
+/// `vmtoolsd`, QEMU's `qemu-ga` when asked); a program in another PID
+/// namespace (outside this container).
 ///
 /// Each entry is a program's name (`/proc/PID/comm`), then words that
-/// must follow in its arguments, in order; see [`is_steerer`].
+/// must follow in its arguments, in order, and words after `!` that
+/// must not be there; see [`is_steerer`].
 pub const SYSTEM_CLOCK_STEERERS: &[&str] = &[
-    "chronyd",
+    "chronyd !-x",
     "ntpd",
     "ntpsec",
     "openntpd",
     "systemd-timesyn",
     "timemaster",
     "phc2sys",
+    "ptp4l -S",
     "anyway phc sys",
     "anyway ptp sys",
 ];
@@ -367,34 +379,80 @@ pub const PHC_STEERERS: &[&str] = &[
     "anyway phc gnss",
 ];
 
+/// Whether argument `arg` is `word`: the same, or, for a one-letter
+/// option (`-S`), a cluster of one-letter options that holds it (`-mS`).
+fn arg_is(arg: &str, word: &str) -> bool {
+    if arg == word {
+        return true;
+    }
+    let (Some(letter), Some(cluster)) = (word.strip_prefix('-'), arg.strip_prefix('-')) else {
+        return false;
+    };
+    letter.len() == 1
+        && !cluster.starts_with('-')
+        && cluster.len() > 1
+        && cluster.chars().all(|c| c.is_ascii_alphabetic())
+        && cluster.contains(letter)
+}
+
+/// The name an entry is shown by: its words less those after `!`.
+pub fn entry_name(entry: &str) -> String {
+    entry
+        .split(' ')
+        .filter(|w| !w.starts_with('!'))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Whether a process (its `comm` and arguments, the program first) is
 /// the one `entry` names: the name, then each further word of the entry
-/// among the arguments, in that order. An `anyway` run with `--observe`
-/// steers nothing and is not one.
+/// among the arguments, in that order, and none of the words after `!`.
+/// An `anyway` run with `--observe` steers nothing and is not one.
 pub fn is_steerer(entry: &str, comm: &str, args: &[&str]) -> bool {
     let mut words = entry.split(' ');
     if words.next() != Some(comm) {
         return false;
     }
-    let rest: Vec<&str> = words.collect();
+    let (not, rest): (Vec<&str>, Vec<&str>) = words.partition(|w| w.starts_with('!'));
+    let given = || args.iter().skip(1);
+    if not.iter().any(|w| given().any(|a| arg_is(a, &w[1..]))) {
+        return false;
+    }
     if rest.is_empty() {
         return true;
     }
-    if args.contains(&"--observe") {
+    if comm == "anyway" && args.contains(&"--observe") {
         return false;
     }
-    let mut at = args.iter().skip(1);
-    rest.iter().all(|w| at.any(|a| a == w))
+    let mut at = given();
+    rest.iter().all(|w| at.any(|a| arg_is(a, w)))
 }
 
 /// The running programs `entries` name (other than this process); see
-/// [`is_steerer`].
+/// [`is_steerer`]. Nothing found when it cannot look: see
+/// [`look_for_steerers`] for why.
 pub fn steerers(entries: &[&str]) -> Vec<Steerer> {
+    look_for_steerers(entries).0
+}
+
+/// [`steerers`], and why the answer may be incomplete, if it may: `/proc`
+/// unreadable, or hiding other users' processes (mounted `hidepid`).
+pub fn look_for_steerers(entries: &[&str]) -> (Vec<Steerer>, Option<String>) {
     let own = std::process::id();
-    let Ok(dir) = std::fs::read_dir("/proc") else {
-        return Vec::new();
+    let dir = match std::fs::read_dir("/proc") {
+        Ok(dir) => dir,
+        Err(e) => {
+            return (
+                Vec::new(),
+                Some(format!(
+                    "could not read /proc ({e}): no other program steering the clock could be \
+                     looked for"
+                )),
+            )
+        }
     };
     let mut found = Vec::new();
+    let mut saw_init = false;
     for entry in dir.flatten() {
         let Some(pid) = entry
             .file_name()
@@ -409,6 +467,7 @@ pub fn steerers(entries: &[&str]) -> Vec<Steerer> {
         let Ok(comm) = std::fs::read_to_string(entry.path().join("comm")) else {
             continue;
         };
+        saw_init |= pid == 1;
         let name = comm.trim_end();
         let cmdline = if entries
             .iter()
@@ -423,12 +482,17 @@ pub fn steerers(entries: &[&str]) -> Vec<Steerer> {
         if let Some(e) = entries.iter().find(|e| is_steerer(e, name, &args)) {
             found.push(Steerer {
                 pid,
-                name: (*e).to_string(),
+                name: entry_name(e),
             });
         }
     }
     found.sort_by_key(|s| s.pid);
-    found
+    let unknown = (!saw_init).then(|| {
+        "/proc does not show every process (mounted hidepid, or a container): another \
+         program steering the clock may be there unseen"
+            .to_string()
+    });
+    (found, unknown)
 }
 
 /// The running kernel's version, (major, minor).
@@ -802,6 +866,27 @@ mod tests {
         }
         assert!(SYSTEM_CLOCK_STEERERS.contains(&"anyway phc sys"));
         assert!(SYSTEM_CLOCK_STEERERS.contains(&"anyway ptp sys"));
+        // chronyd steers unless -x; ptp4l only with -S (software stamps).
+        let chrony = |args: &[&str]| {
+            SYSTEM_CLOCK_STEERERS
+                .iter()
+                .any(|e| is_steerer(e, "chronyd", args))
+        };
+        assert!(chrony(&["chronyd", "-u", "chrony"]));
+        assert!(!chrony(&["chronyd", "-x"]));
+        assert!(!chrony(&["chronyd", "-dx", "-f", "/etc/chrony.conf"]));
+        assert!(chrony(&["chronyd", "-f", "x.conf"]));
+        let ptp4l = |args: &[&str]| {
+            SYSTEM_CLOCK_STEERERS
+                .iter()
+                .any(|e| is_steerer(e, "ptp4l", args))
+        };
+        assert!(ptp4l(&["ptp4l", "-i", "eth0", "-S", "-s"]));
+        assert!(ptp4l(&["ptp4l", "-i", "eth0", "-mS"]));
+        assert!(!ptp4l(&["ptp4l", "-i", "eth0", "-H", "-s"]));
+        assert!(!ptp4l(&["ptp4l", "--summary_interval", "4"]));
+        assert_eq!(entry_name("chronyd !-x"), "chronyd");
+        assert_eq!(entry_name("ptp4l -S"), "ptp4l -S");
         let ptp_sys = ["anyway", "--domain", "0", "ptp", "sys"];
         assert!(is_steerer("anyway ptp sys", "anyway", &ptp_sys));
         assert!(!is_steerer(

@@ -44,10 +44,26 @@ under them and stay as written.
   a copy of the system clock kept in the program.
 - The accuracy with software timestamps is not measured yet with it
   steering; `docs/ptp-sys.md` says what is known.
+- Only a leader that says its time is traceable (flagField
+  timeTraceable) on the PTP timescale is followed: a free-running one
+  (a Dante unit at class 248, say) is measured and never steered to
+  (holdover, with a note). `--untraceable` follows one anyway, and even
+  then never moves the system clock more than `--untraceable-limit-ms`
+  (default 1000; 0 for no limit) to it. A new leader (grandmaster or
+  master port) restarts the servo, whose first decision may step again;
+  the reading after each step is passed over.
+- `--ptp-steer-card-clock` and `--ptp-max-step` are refused with it.
+- The another-steerer check (shared with `anyway phc sys`) now also
+  finds `ptp4l -S` (software timestamps: the system clock is its port's
+  clock; a ptp4l on hardware stamps is still phc2sys's partner and not
+  refused), no longer counts `chronyd -x` (which leaves the clock
+  alone), and says so when `/proc` cannot show every process.
 - Library: `phc_tools::ptp_sys` (the core, no I/O), `phc_tools::run::run_ptp_sys`
-  and `PtpSysOptions`, and `phc_tools::sys::Method::Follower`, a new
-  variant of a public enum that is not `#[non_exhaustive]`: a match on
-  `Method` outside this crate needs an arm for it.
+  and `PtpSysOptions`, `phc_tools::sys::SysSync::restart`, and
+  `phc_tools::linux::look_for_steerers`.
+- **Breaking** (`anyway-stream`): `phc_tools::sys::Method::Follower`, a
+  new variant of a public enum that is not `#[non_exhaustive]`: a match
+  on `Method` outside this crate needs an arm for it.
 
 ### Added: PTP's peer delay mechanism (P2P), and IEEE 1588's default profiles
 

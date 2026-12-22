@@ -920,7 +920,13 @@ fn run(cli: Cli) -> Result<()> {
         ..
     } = &cli.command
     {
-        if let Some(refusal) = ptp_sys::refusal(cli.grandmaster, cli.priority1, args) {
+        let given = ptp_sys::Refused {
+            grandmaster: cli.grandmaster,
+            priority1: cli.priority1.is_some(),
+            steer_card_clock: cli.ptp_steer_card_clock,
+            max_step: cli.ptp_max_step.is_some(),
+        };
+        if let Some(refusal) = ptp_sys::refusal(given, args) {
             return Err(refusal.into());
         }
     }

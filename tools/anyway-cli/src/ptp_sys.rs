@@ -44,8 +44,31 @@ pub struct PtpSysArgs {
     /// sys` or `anyway ptp sys`): two programs steering one clock fight
     #[arg(long)]
     alongside: bool,
+    /// Follow a leader that does not say its time is traceable
+    /// (timeTraceable clear: a free-running clock, such as a Dante unit
+    /// at class 248) or keeps an arbitrary timescale. Without it such a
+    /// leader is measured, never followed
+    #[arg(long)]
+    untraceable: bool,
+    /// With --untraceable: never move the system clock to such a leader
+    /// when it is further than this from it, milliseconds (0: no limit)
+    #[arg(long, default_value_t = 1000.0)]
+    untraceable_limit_ms: f64,
     #[command(flatten)]
     utc: UtcArgs,
+}
+
+/// The `anyway` flags `anyway ptp sys` refuses, as given.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Refused {
+    /// --grandmaster.
+    pub grandmaster: bool,
+    /// --priority1.
+    pub priority1: bool,
+    /// --ptp-steer-card-clock.
+    pub steer_card_clock: bool,
+    /// --ptp-max-step.
+    pub max_step: bool,
 }
 
 /// Runs `anyway ptp sys` on `interface` with the engine configured as
@@ -73,13 +96,33 @@ pub fn run(
 }
 
 /// Why `anyway ptp sys` refuses the flags given, if it does.
-pub fn refusal(grandmaster: bool, priority1: Option<u8>, args: &PtpSysArgs) -> Option<String> {
-    if grandmaster || priority1.is_some() {
+pub fn refusal(given: Refused, args: &PtpSysArgs) -> Option<String> {
+    if given.grandmaster || given.priority1 {
         return Some(
             "`anyway ptp sys` only follows: it never serves, so --grandmaster and \
              --priority1 do not apply"
                 .into(),
         );
+    }
+    if given.steer_card_clock {
+        return Some(
+            "`anyway ptp sys` steers the system clock, never the card's: \
+             --ptp-steer-card-clock does not apply"
+                .into(),
+        );
+    }
+    if given.max_step {
+        return Some(
+            "--ptp-max-step holds the engine's time, which `anyway ptp sys` does not use \
+             for steps: give --step-limit-ms (and --untraceable-limit-ms)"
+                .into(),
+        );
+    }
+    if args.untraceable_limit_ms.is_nan() || args.untraceable_limit_ms < 0.0 {
+        return Some("--untraceable-limit-ms is 0 or more".into());
+    }
+    if !args.untraceable && args.untraceable_limit_ms != 1000.0 {
+        return Some("--untraceable-limit-ms is for --untraceable".into());
     }
     if !(args.interval > 0.0 && args.interval <= 16.0) {
         return Some("--interval is above 0 and at most 16 seconds".into());
@@ -96,7 +139,7 @@ mod linux {
     use std::time::{Duration, Instant};
 
     use anyway_stream::follower::LockState;
-    use anyway_stream::phc_tools::ptp_sys::PtpSysStatus;
+    use anyway_stream::phc_tools::ptp_sys::{PtpSysStatus, Trust};
     use anyway_stream::phc_tools::run::{self, PtpSysOptions};
     use anyway_stream::phc_tools::Action;
     use anyway_stream::ptp_service::PtpConfig;
@@ -123,6 +166,10 @@ mod linux {
             oscillator: a.oscillator,
             utc: a.utc.options(),
             alongside: a.alongside,
+            trust: Trust {
+                untraceable: a.untraceable,
+                untraceable_limit_ns: a.untraceable_limit_ms * 1e6,
+            },
             step_limit_ns: a.step_limit_ms * 1e6,
         };
         eprintln!(
@@ -173,39 +220,48 @@ mod linux {
     /// `system_offset_ns` the real system clock's, however steered.
     pub fn line(t: f64, s: &PtpSysStatus) -> String {
         let sys = &s.sys;
-        let (leader, master, class, accuracy, timescale, leader_utc, delay) = match &s.leader {
-            Some(l) => (
-                l.grandmaster.to_string(),
-                format!("{}/{}", l.master.clock, l.master.port),
-                l.quality.clock_class.to_string(),
-                format!("0x{:02x}", l.quality.clock_accuracy),
-                if l.quality.ptp_timescale {
-                    "ptp"
-                } else {
-                    "arb"
-                },
-                if l.quality.utc_offset_valid {
-                    l.quality.utc_offset.to_string()
-                } else {
-                    "-".into()
-                },
-                l.path_delay_ns.map_or("-".into(), |d| d.to_string()),
-            ),
-            None => (
-                "-".into(),
-                "-".into(),
-                "-".into(),
-                "-".into(),
-                "-",
-                "-".into(),
-                "-".into(),
-            ),
-        };
+        let (leader, master, class, accuracy, timescale, leader_utc, delay, traceable) =
+            match &s.leader {
+                Some(l) => (
+                    l.grandmaster.to_string(),
+                    format!("{}/{}", l.master.clock, l.master.port),
+                    l.quality.clock_class.to_string(),
+                    format!("0x{:02x}", l.quality.clock_accuracy),
+                    if l.quality.ptp_timescale {
+                        "ptp"
+                    } else {
+                        "arb"
+                    },
+                    if l.quality.utc_offset_valid {
+                        l.quality.utc_offset.to_string()
+                    } else {
+                        "-".into()
+                    },
+                    l.path_delay_ns.map_or("-".into(), |d| d.to_string()),
+                    match (l.quality.time_traceable, l.quality.frequency_traceable) {
+                        (true, true) => "time,frequency",
+                        (true, false) => "time",
+                        (false, true) => "frequency",
+                        (false, false) => "no",
+                    },
+                ),
+                None => (
+                    "-".into(),
+                    "-".into(),
+                    "-".into(),
+                    "-".into(),
+                    "-",
+                    "-".into(),
+                    "-".into(),
+                    "-",
+                ),
+            };
         format!(
             "t={t:.3} mode={} state={} follower={} offset_ns={} system_offset_ns={} mean_ns={} \
              std_ns={} freq_ppb={:.3} {}={} delay_ns={delay} leader={leader} master={master} \
-             class={class} accuracy={accuracy} timescale={timescale} leader_utc_offset={leader_utc} \
-             utc_offset={} utc_offset_source={} readings={} steps={} failures={} no_reading={}",
+             class={class} accuracy={accuracy} traceable={traceable} timescale={timescale} \
+             leader_utc_offset={leader_utc} utc_offset={} utc_offset_source={} readings={} \
+             steps={} failures={} passed_over={} leader_changes={} no_reading={}",
             if s.observe { "observe" } else { "steer" },
             sys.state.name(),
             follower(s.follower),
@@ -221,6 +277,8 @@ mod linux {
             sys.readings,
             sys.steps,
             sys.failures,
+            sys.passed_over,
+            s.leader_changes,
             s.no_reading.map_or("-", |n| n.name()),
         )
     }
@@ -250,7 +308,7 @@ mod tests {
         assert_eq!(a.servo, ServoArg::Kalman);
         assert_eq!(a.oscillator, Oscillator::CRYSTAL);
         assert!(!a.alongside);
-        assert_eq!(refusal(false, None, &a), None);
+        assert_eq!(refusal(Refused::default(), &a), None);
         let o = parse(&["x", "--observe", "--servo", "pi", "--utc-offset", "37"]);
         assert!(o.observe);
         assert_eq!(o.servo, ServoArg::Pi);
@@ -259,12 +317,33 @@ mod tests {
     #[test]
     fn serving_flags_and_bad_numbers_are_refused() {
         let a = parse(&["x"]);
-        assert!(refusal(true, None, &a).unwrap().contains("only follows"));
-        assert!(refusal(false, Some(1), &a).is_some());
-        assert!(refusal(false, None, &parse(&["x", "--interval", "0"])).is_some());
-        assert!(refusal(false, None, &parse(&["x", "--step-limit-ms=-1"])).is_some());
+        let given = |f: fn(&mut Refused)| {
+            let mut r = Refused::default();
+            f(&mut r);
+            refusal(r, &a)
+        };
+        assert!(given(|r| r.grandmaster = true)
+            .unwrap()
+            .contains("only follows"));
+        assert!(given(|r| r.priority1 = true).is_some());
+        assert!(given(|r| r.steer_card_clock = true)
+            .unwrap()
+            .contains("card"));
+        assert!(given(|r| r.max_step = true)
+            .unwrap()
+            .contains("--step-limit-ms"));
+        assert!(refusal(
+            Refused::default(),
+            &parse(&["x", "--untraceable-limit-ms", "5"])
+        )
+        .is_some());
+        let u = parse(&["x", "--untraceable", "--untraceable-limit-ms", "0"]);
+        assert!(u.untraceable);
+        assert_eq!(refusal(Refused::default(), &u), None);
+        assert!(refusal(Refused::default(), &parse(&["x", "--interval", "0"])).is_some());
+        assert!(refusal(Refused::default(), &parse(&["x", "--step-limit-ms=-1"])).is_some());
         assert_eq!(
-            refusal(false, None, &parse(&["x", "--step-limit-ms", "0"])),
+            refusal(Refused::default(), &parse(&["x", "--step-limit-ms", "0"])),
             None
         );
     }
