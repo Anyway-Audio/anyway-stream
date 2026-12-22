@@ -20,7 +20,7 @@ macOS, `scripts/install.sh` picks the right archive, checks it against
 
     curl -fsSL https://raw.githubusercontent.com/Anyway-Audio/anyway-stream/main/scripts/install.sh -o install.sh
     less install.sh                   # read it first
-    sh install.sh                     # or: sh install.sh --version 0.1.0-beta.8 --prefix ~/apps/anyway
+    sh install.sh                     # or: sh install.sh --version 0.1.0-beta.9 --prefix ~/apps/anyway
 
 `--version` picks a release (default: the newest that has a binary for
 the machine, pre-releases included), `--prefix DIR` installs into
@@ -51,7 +51,7 @@ and how they are labelled:
 development files (`alsa-lib-devel` on Fedora, `libasound2-dev` on Debian
 and Ubuntu). While the project is in pre-release the version must be named:
 
-    cargo install anyway-cli@0.1.0-beta.8
+    cargo install anyway-cli@0.1.0-beta.9
 
 The first `cargo install` takes minutes: it downloads the crates and the
 crates.io index. The compile itself takes under a minute on a recent

@@ -21,7 +21,7 @@ body:
     attributes:
       label: Version or commit
       description: "`anyway --version`, the crate version from Cargo.lock, or `git rev-parse --short HEAD` if built from this repository."
-      placeholder: anyway-stream 0.1.0-beta.8, or commit 1a2b3c4
+      placeholder: anyway-stream 0.1.0-beta.9, or commit 1a2b3c4
     validations:
       required: true
   - type: input

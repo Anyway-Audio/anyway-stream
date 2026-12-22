@@ -1347,7 +1347,7 @@ fn old_form_warning(list: &AllowedGrandmasters) -> Option<String> {
     (!old.is_empty()).then(|| {
         format!(
             "the grandmaster allow-list names {} in the old form (FF-FE in the middle). \
-             Anyway clocks have new identities since 0.1.0-beta.8, so if one of these is an \
+             Anyway clocks have new identities since 0.1.0-beta.9, so if one of these is an \
              Anyway clock it is now refused, and a clock that refuses its leader may serve \
              beside it: read that clock's identity again and list the new one. Another \
              maker's clock keeps its identity",
