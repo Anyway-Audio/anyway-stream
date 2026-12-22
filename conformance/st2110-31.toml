@@ -50,7 +50,7 @@ level = "shall"
 feature = "AES3 subframes go by RTP, under ST 2110-10"
 answer = "partial"
 evidence = ["test:am824_streams_are_sent_and_received_exact"]
-note = "Sent and received on loopback. ST 2110-10 itself has no statement yet; two of its points are open in [st2110-30.md](st2110-30.md) and bind here too: when a card's audio was sampled (6.1-d), and fragments (6.2.1-k)"
+note = "Sent and received on loopback. As far as [st2110-10.md](st2110-10.md) goes, which has open requirements"
 
 [[section]]
 clause = "5.3"

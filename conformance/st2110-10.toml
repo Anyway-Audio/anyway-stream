@@ -1,0 +1,595 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Chase Fiore
+
+# Anyway Stream's facts for SMPTE ST 2110-10:2022. docs/conformance/st2110-10.md is made
+# from this file and the departure registry: change this, then run
+#   UPDATE_STATEMENTS=1 cargo test -p anyway-stream --test conformance_statement
+#
+# The standard has no form of its own: a number is a clause's, and the
+# letter after it is ours. The features are in our own words: the standard
+# is copyrighted, so its text is never copied here. The kinds of evidence
+# are explained in aes67.toml. A requirement that only the code shows is
+# answered "unverified" here.
+standard = "st2110-10"
+form = "ST 2110-10:2022 clauses 6 to 8, as the standard has no form of its own: each number is a clause's, and the letter after it is ours"
+scope = [
+  "**Covers:** audio only: `anyway send` and `anyway receive`, and the library `anyway-stream` under them.",
+  "**Leaves out:** `anyway card` and the sound-card bridges, and runs with no PTP (`receive --stream-clock`, `send --free-run`) but for what 8.2-c says of their descriptions.",
+  "**PTP:** as delivered the clock runs AES67's media profile. `--ptp-profile st2059-2` gives the profile of [st2059-2.md](st2059-2.md); no setting here turns it on by itself.",
+  "**How to give strict:** only `--conformance strict`. This version refuses strict for this standard alone, because four AES67 defaults switch together with a PTP one.",
+  "**Hardware:** one device has been tried, a Dante AVIO, which is an AES67 device, at 48 kHz, L24, 1 ms and 2 channels. No ST 2110 device has been tried.",
+]
+
+[[identification]]
+item = "Supplier"
+answer = "Anyway Audio"
+
+[[identification]]
+item = "Contact"
+answer = "https://github.com/Anyway-Audio/anyway-stream/issues"
+
+[[identification]]
+item = "Implementation and version"
+answer = "Anyway Stream 0.1.0-beta.8: the `anyway` command and the `anyway-stream` library"
+
+[[identification]]
+item = "Systems"
+answer = "Linux (x86-64, aarch64), macOS (Apple silicon), Windows"
+
+[[identification]]
+item = "Protocol"
+answer = "SMPTE ST 2110-10:2022"
+
+[[section]]
+clause = "6.1"
+title = "The network interface"
+
+[[section.statement]]
+id = "6.1-a"
+level = "shall"
+feature = "IPv4"
+answer = "yes"
+evidence = [
+  "test:a_tone_sent_is_received",
+  "hardware:docs/hardware-results.md#tried-against-hardware a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels",
+]
+
+[[section.statement]]
+id = "6.1-b"
+level = "should"
+feature = "IPv6"
+answer = "no"
+departures = ["st2110-10.ipv4-only"]
+
+[[section]]
+clause = "6.2"
+title = "RTP"
+
+[[section.statement]]
+id = "6.2-a"
+level = "shall"
+feature = "RTP by RFC 3550 and its audio and video profile, over UDP"
+answer = "yes"
+evidence = [
+  "test:packets_carry_the_audio_and_count_up",
+  "hardware:docs/hardware-results.md#tried-against-hardware a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels",
+]
+
+[[section.statement]]
+id = "6.2-b"
+level = "should"
+feature = "A receiver lives with packets lost, late or out of order"
+answer = "yes"
+evidence = [
+  "test:reordered_packets_land_in_place",
+  "test:a_senders_rejoin_after_a_stall_is_counted_as_loss_and_its_silence_said",
+]
+
+[[section.statement]]
+id = "6.2-c"
+level = "shall"
+feature = "One stream to a group and port, never two told apart by SSRC"
+answer = "unverified"
+note = "Each stream sent has a socket and a session of its own; no test asks for it"
+
+[[section.statement]]
+id = "6.2-d"
+level = "may"
+feature = "RTCP"
+answer = "no"
+note = "Not built (`aes67.rtcp` in [aes67.md](aes67.md))"
+
+[[section.statement]]
+id = "6.2-e"
+level = "shall"
+feature = "A receiver lives with RTCP on the network"
+answer = "unverified"
+note = "Its port is not opened, and on the media port such a packet has another payload type; no test sends one"
+
+[[section.statement]]
+id = "6.2-f"
+level = "shall"
+feature = "A dynamic payload type, 96 to 127, in the description"
+answer = "yes"
+evidence = ["test:payload_types_follow_the_encoding_unless_given"]
+
+[[section.statement]]
+id = "6.2-g"
+level = "shall"
+feature = "A receiver lives with header extensions"
+answer = "yes"
+evidence = ["base:anyway-stream-proto skips_csrc_extension_and_padding"]
+note = "A unit test; no device that sends them has been tried"
+
+[[section.statement]]
+id = "6.2-h"
+level = "shall"
+feature = "Big-endian"
+answer = "yes"
+evidence = [
+  "test:packets_carry_the_audio_and_count_up",
+  "base:anyway-stream-proto l24_known_values",
+]
+
+[[section.statement]]
+id = "6.2-i"
+level = "shall"
+feature = "Redundant streams are made as ST 2022-7 says"
+answer = "yes"
+evidence = [
+  "test:both_legs_carry_byte_identical_datagrams",
+  "ci-test:ten_thousand_packets_are_byte_identical_on_both_legs in PTP between two processes, on loopback",
+]
+note = "The sending half of [st2022-7.md](st2022-7.md)"
+
+[[section]]
+clause = "6.3, 6.4, 8.6"
+title = "Datagram size"
+
+[[section.statement]]
+id = "6.3-a"
+level = "shall"
+feature = "A sender's datagrams are at most 1,460 octets of UDP"
+answer = "yes"
+evidence = ["test:formats_that_are_not_sent_are_refused_with_a_reason"]
+note = "A format over it is refused before anything is sent"
+
+[[section.statement]]
+id = "6.3-b"
+level = "shall"
+feature = "A receiver takes datagrams of up to that size"
+answer = "yes"
+evidence = ["test:a_long_datagram_is_taken_whole_or_refused_never_cut"]
+
+[[section.statement]]
+id = "6.3-c"
+level = "shall"
+feature = "No IP fragment leaves the sender"
+answer = "unverified"
+note = "The largest packet is 1,480 bytes with its IP header, which fits the usual 1,500. The interface's own limit is not checked, and no capture has shown it"
+
+[[section.statement]]
+id = "6.4-a"
+level = "may"
+feature = "Datagrams of up to 8,960 octets"
+answer = "yes"
+value = "received, never sent"
+evidence = ["test:a_long_datagram_is_taken_whole_or_refused_never_cut"]
+
+[[section.statement]]
+id = "8.6-a"
+level = "shall"
+feature = "MAXUDP for datagrams over 1,460 octets"
+answer = "n/a"
+note = "None is sent"
+
+[[section.statement]]
+id = "8.6-b"
+level = "shall"
+feature = "With no MAXUDP, a receiver takes the limit to be 1,460 octets"
+answer = "yes"
+evidence = ["base:anyway-stream-proto parameters_read_as_clause_8_7_and_6_2_2_give_them_and_defaults_otherwise"]
+note = "So the library reads it. The receiver's buffer holds 8,960 whatever the description says"
+
+[[section]]
+clause = "6.5"
+title = "Unicast and multicast"
+
+[[section.statement]]
+id = "6.5-a"
+level = "shall"
+feature = "IPv4 multicast, sent and received, with IGMP by RFC 3376"
+answer = "yes"
+evidence = [
+  "ci:PTP, RTP, SAP and IGMP over the pair",
+  "test:a_tone_sent_is_received",
+  "hardware:docs/hardware-results.md#tried-against-hardware a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels",
+]
+note = "The operating system's IGMP, Linux in the test"
+
+[[section.statement]]
+id = "6.5-b"
+level = "shall"
+feature = "No media to the two multicast control blocks"
+answer = "yes"
+evidence = [
+  "test:a_destination_in_a_multicast_control_block_is_refused",
+  "test:the_default_group_is_never_in_a_control_block",
+]
+
+[[section.statement]]
+id = "6.5-c"
+level = "shall"
+feature = "IPv4 unicast, sent and received"
+answer = "yes"
+evidence = [
+  "test:a_stream_sent_to_a_unicast_address_arrives_bit_for_bit",
+  "test:a_unicast_stream_from_a_description_file_is_received_exactly",
+]
+note = "On loopback only"
+
+[[section.statement]]
+id = "6.5-d"
+level = "should"
+feature = "IPv6 multicast and unicast"
+answer = "no"
+departures = ["st2110-10.ipv4-only"]
+
+[[section]]
+clause = "7.2"
+title = "The common clock"
+
+[[section.statement]]
+id = "7.2-a"
+level = "should"
+feature = "The common clock comes by PTP"
+answer = "yes"
+evidence = [
+  "ci-test:a_follower_locks_to_a_served_clock_within_10_s in PTP between two processes, on loopback",
+  "hardware:docs/hardware-results.md#tried-against-hardware a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels",
+]
+
+[[section.statement]]
+id = "7.2-b"
+level = "should"
+feature = "A clock not meant to lead is set to follow only"
+answer = "partial"
+evidence = ["ci-test:an_st_2059_2_follower_locks_in_domain_127_and_loses_the_master_after_3_to_4_announce_intervals in PTP between two processes, on loopback"]
+note = "With `--ptp-profile st2059-2` or `--no-serve`. As delivered a computer on a wired link serves when it is the best clock there"
+
+[[section.statement]]
+id = "7.2-c"
+level = "shall"
+feature = "A control forces it to follow only"
+answer = "yes"
+value = "`--no-serve`"
+evidence = [
+  "test:grandmaster_is_at_the_computer_priority_unless_asked_and_every_command_takes_no_serve",
+  "test:a_follow_only_clock_never_becomes_master",
+]
+
+[[section.statement]]
+id = "7.2-d"
+level = "shall"
+feature = "Any message rate ST 2059-2 allows is followed"
+answer = "yes"
+evidence = [
+  "test:estimates_drift_at_every_sync_rate_of_the_st_2059_2_profile",
+  "test:a_master_is_lost_three_to_four_stated_intervals_after_its_last_announce",
+]
+note = "The whole range in simulation only; the Announce rates under `--ptp-profile st2059-2`"
+
+[[section.statement]]
+id = "7.2-e"
+level = "should"
+feature = "Rates that suit AES67 as well"
+answer = "n/a"
+note = "A matter for the network's grandmaster"
+
+[[section]]
+clause = "7.3 to 7.5"
+title = "Clocks and timestamps"
+
+[[section.statement]]
+id = "7.3-a"
+level = "shall"
+feature = "An offset of zero between the RTP clock and the reference clock"
+answer = "yes"
+evidence = [
+  "base:anyway-stream-proto l16_and_l24_writer_text_is_unchanged",
+  "ci:SDPoker over every shape",
+]
+
+[[section.statement]]
+id = "7.4-a"
+level = "shall"
+feature = "Both clocks run evenly, at the rate of the format"
+answer = "yes"
+evidence = ["test:frames_and_time_agree", "test:model_applies_drift_both_ways"]
+
+[[section.statement]]
+id = "7.5-a"
+level = "shall"
+feature = "Timestamps say when the audio was sampled"
+answer = "partial"
+evidence = ["test:packets_carry_the_audio_and_count_up"]
+note = "Kept for audio made or played here. A sound card's own input delay is not measured: `--capture-delay-ms` gives it by hand, and without it every timestamp is late by that much"
+
+[[section]]
+clause = "7.6, 7.7"
+title = "Timestamps by kind of signal"
+
+[[section.statement]]
+id = "7.6-a"
+level = "shall"
+feature = "Video"
+answer = "n/a"
+note = "No video"
+
+[[section.statement]]
+id = "7.7.1-a"
+level = "shall"
+feature = "Audio timestamps go up in regular steps of the packet time"
+answer = "yes"
+evidence = [
+  "test:after_a_stall_the_sequence_skips_as_far_as_the_timestamp",
+  "ci:Sender timing at 125 µs",
+]
+note = "After a stall the sequence number skips as far as the timestamp"
+
+[[section.statement]]
+id = "7.7.2-a"
+level = "should"
+feature = "A capture device stamps the instant of the first sample"
+answer = "partial"
+note = "A sound card's own input delay is not measured: `--capture-delay-ms` gives it by hand"
+
+[[section.statement]]
+id = "7.7.3-a"
+level = "should"
+feature = "Playback and made-up audio are stamped with the time they are meant for"
+answer = "yes"
+evidence = ["ci-test:every_level_is_sent_and_received_exact_when_timed_by_st_2059_2_ptp in PTP between two processes, on loopback"]
+note = "The newest audio received is the present's, to within 20 ms, by the PTP clock both ends follow"
+
+[[section.statement]]
+id = "7.7.4-a"
+level = "shall"
+feature = "Audio out of SDI"
+answer = "n/a"
+note = "No SDI input"
+
+[[section.statement]]
+id = "7.7.5-a"
+level = "shall"
+feature = "Audio out of AES3"
+answer = "n/a"
+note = "No AES3 input; the AM824 sent carries PCM made here"
+
+[[section]]
+clause = "7.8"
+title = "Link offset"
+
+[[section.statement]]
+id = "7.8-a"
+level = "should"
+feature = "A receiver's link offset is constant"
+answer = "partial"
+evidence = [
+  "test:a_chosen_offset_is_kept_when_the_card_can_meet_it",
+  "test:a_stream_that_stops_does_not_raise_the_offset",
+]
+note = "When playing, an offset that turns out too short for the card or the network is raised, and stays there"
+
+[[section.statement]]
+id = "7.8-b"
+level = "should"
+feature = "It is documented and can be set"
+answer = "yes"
+value = "`--link-offset-ms`"
+evidence = ["doc:docs/COMMAND.md"]
+
+[[section.statement]]
+id = "7.8-c"
+level = "should"
+feature = "A sender signals its transmission delay"
+answer = "no"
+strict = "partial"
+evidence = ["test:conformance_strict_sets_what_the_standards_ask"]
+departures = ["st2110-10.tsmode"]
+note = "As 8.7-b"
+
+[[section]]
+clause = "7.9"
+title = "Signals made from others"
+
+[[section.statement]]
+id = "7.9-a"
+level = "shall"
+feature = "A device that keeps its input's timestamps says so"
+answer = "n/a"
+note = "No signal received is sent on again: every send stamps its audio anew"
+
+[[section.statement]]
+id = "7.9-b"
+level = "shall"
+feature = "One that does not stamps its output as a new signal"
+answer = "yes"
+evidence = ["test:packets_carry_the_audio_and_count_up", "test:frames_and_time_agree"]
+note = "The only way here"
+
+[[section.statement]]
+id = "7.9-c"
+level = "should"
+feature = "A user can override what an incoming description says of its timestamps"
+answer = "no"
+note = "Nothing acts on TSMODE or TSDELAY, so there is nothing to override"
+
+[[section]]
+clause = "8.1"
+title = "Descriptions"
+
+[[section.statement]]
+id = "8.1-a"
+level = "shall"
+feature = "One description for each stream or redundant pair, in SDP"
+answer = "yes"
+evidence = [
+  "ci:SDPoker over every shape",
+  "test:the_announcement_is_one_dup_group_of_two_legs_sent_and_withdrawn_on_both",
+]
+
+[[section.statement]]
+id = "8.1-b"
+level = "shall"
+feature = "It is there to be fetched"
+answer = "yes"
+value = "announced by SAP; over HTTP and RTSP with `--serve-sdp`; written to a file with `--sdp-out`"
+evidence = [
+  "test:serves_a_description_over_http_and_rtsp",
+  "test:a_sent_stream_is_found_and_lost",
+]
+
+[[section.statement]]
+id = "8.1-c"
+level = "shall"
+feature = "A receiver takes one and acts on it"
+answer = "yes"
+evidence = [
+  "test:a_unicast_stream_from_a_description_file_is_received_exactly",
+  "test:a_unicast_stream_described_over_rtsp_follows_its_source_filter",
+  "hardware:docs/hardware-results.md#tried-against-hardware a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels",
+]
+
+[[section]]
+clause = "8.2"
+title = "The reference clock"
+
+[[section.statement]]
+id = "8.2-a"
+level = "shall"
+feature = "`ts-refclk` in every description, in the PTP form for a clock on PTP"
+answer = "yes"
+evidence = [
+  "ci:SDPoker over every shape",
+  "base:anyway-stream-proto traceable_time_is_written_after_the_named_grandmaster_on_every_leg",
+  "hardware:docs/hardware-results.md#tried-against-hardware a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels",
+]
+
+[[section.statement]]
+id = "8.2-b"
+level = "shall"
+feature = "Traceable, when timescale, flag and accuracy all say so"
+answer = "yes"
+evidence = [
+  "test:traceable_needs_the_timescale_the_flag_and_250_ns",
+  "ci-test:a_live_sender_says_traceable_time_while_its_grandmaster_does_on_both_legs in PTP between two processes, on loopback",
+]
+departures = ["st2110-10.no-traceable"]
+note = "On a second line, after the one that names the grandmaster. No real traceable grandmaster has been tried"
+
+[[section.statement]]
+id = "8.2-c"
+level = "shall"
+feature = "A form of RFC 7273 when not on PTP"
+answer = "yes"
+value = "`local`"
+evidence = [
+  "ci:SDPoker over every shape",
+  "test:a_free_running_stream_is_never_described_as_traceable",
+]
+note = "`localmac` is not written, as it would publish the card's address"
+
+[[section.statement]]
+id = "8.2-d"
+level = "may"
+feature = "The 2017 edition's way of writing traceable is read"
+answer = "yes"
+evidence = [
+  "base:anyway-stream-proto the_2017_form_of_traceable_time_is_tolerated",
+  "base:anyway-stream-proto every_ts_refclk_line_is_read_and_a_named_grandmaster_taken_first",
+]
+
+[[section]]
+clause = "8.3, 8.4"
+title = "Media clock and source"
+
+[[section.statement]]
+id = "8.3-a"
+level = "shall"
+feature = "`mediaclk` at media level, `direct=0` when it comes from the reference clock"
+answer = "yes"
+evidence = [
+  "base:anyway-stream-proto l16_and_l24_writer_text_is_unchanged",
+  "ci:SDPoker over every shape",
+]
+
+[[section.statement]]
+id = "8.3-b"
+level = "shall"
+feature = "`mediaclk:sender` when it does not"
+answer = "n/a"
+note = "A stream sent always runs on the reference clock; a sound card's audio is resampled onto it"
+
+[[section.statement]]
+id = "8.4-a"
+level = "should"
+feature = "A source filter"
+answer = "yes"
+evidence = ["test:a_sent_stream_carries_a_source_filter"]
+
+[[section]]
+clause = "8.5"
+title = "Duplicate streams"
+
+[[section.statement]]
+id = "8.5-a"
+level = "shall"
+feature = "Signalled with `group` and DUP at session level"
+answer = "yes"
+evidence = [
+  "test:the_announcement_is_one_dup_group_of_two_legs_sent_and_withdrawn_on_both",
+  "ci:SDPoker over every shape",
+]
+
+[[section.statement]]
+id = "8.5-b"
+level = "shall"
+feature = "The two never share both source and destination address"
+answer = "yes"
+evidence = [
+  "test:a_secondary_leg_alike_in_source_and_destination_is_refused",
+  "base:anyway-stream-proto legs_with_one_destination_and_one_source_are_refused",
+]
+
+[[section]]
+clause = "8.7"
+title = "TSMODE and TSDELAY"
+
+[[section.statement]]
+id = "8.7-a"
+level = "shall"
+feature = "With no TSMODE, a receiver takes it to be NEW"
+answer = "yes"
+evidence = ["base:anyway-stream-proto parameters_read_as_clause_8_7_and_6_2_2_give_them_and_defaults_otherwise"]
+note = "So the library reads it; the `anyway` command does nothing with it"
+
+[[section.statement]]
+id = "8.7-b"
+level = "should"
+feature = "A sender that stamps its audio anew says NEW, and its delay"
+answer = "no"
+strict = "partial"
+evidence = [
+  "test:send_declares_a_channel_order_and_the_timestamp_mode_when_asked",
+  "test:conformance_strict_sets_what_the_standards_ask",
+]
+departures = ["st2110-10.tsmode"]
+note = "`--timestamp-mode` writes them, and strict does. Not with `--card`, where the delay is not known"
+
+[[section.statement]]
+id = "8.7-c"
+level = "shall"
+feature = "A sender that keeps timestamps says SAMP or PRES"
+answer = "n/a"
+note = "No signal received is sent on again: every send stamps its audio anew"
