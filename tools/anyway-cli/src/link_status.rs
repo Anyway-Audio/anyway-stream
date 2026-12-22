@@ -196,7 +196,21 @@ impl Drop for Reporter {
 fn write(path: &Path, written: &Written) -> io::Result<()> {
     let text = toml::to_string(written).map_err(io::Error::other)?;
     let beside = path.with_extension("new");
-    let mut file = std::fs::File::create(&beside)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&beside)?;
+    #[cfg(unix)]
+    {
+        // The folder may be one that others can enter, and a file left from
+        // before keeps the mode it had.
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
     file.write_all(text.as_bytes())?;
     drop(file);
     std::fs::rename(&beside, path)
@@ -307,6 +321,14 @@ fn trouble(status: &LinkStatus, lately: &Counts) -> Vec<String> {
         all.push(
             "Nothing was lost, but some audio came too late to be played: start the link with a \
              longer --delay"
+                .into(),
+        );
+    }
+    if status.crowded {
+        all.push(
+            "More comes to this link's port than it can read: something floods it, from an \
+             address that is allowed or pretends to be. Find it on your network; audio may be \
+             missing until it stops"
                 .into(),
         );
     }
@@ -456,6 +478,7 @@ mod tests {
         );
         one(|s| s.dropouts = 1, "came too late to be played");
         one(|s| s.far_dropouts = 3, "The other end had 3 dropouts");
+        one(|s| s.crowded = true, "something floods it");
         one(|s| s.beyond_delay = true, "a longer --delay");
         one(|s| s.waits_for_ptp = true, "check the PTP leader");
         one(
@@ -531,5 +554,26 @@ mod tests {
         let mode = std::fs::metadata(&folder).unwrap().permissions().mode();
         std::fs::remove_dir(&folder).unwrap();
         assert_eq!(mode & 0o777, 0o700);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn only_this_user_can_read_the_file_in_a_folder_anyone_can_enter() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let set = |path: &Path, to| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(to)).unwrap()
+        };
+        let folder = std::env::temp_dir().join(format!("anyway-open-{}", std::process::id()));
+        std::fs::create_dir(&folder).unwrap();
+        set(&folder, 0o755);
+        let left = folder.join(format!("link-{}.new", std::process::id()));
+        std::fs::write(&left, "").unwrap();
+        set(&left, 0o644);
+        let mut reporter = Reporter::in_folder(Some(folder.clone()), String::new());
+        reporter.report(&up(), String::new());
+        let file = reporter.path.clone().unwrap();
+        assert_eq!(mode(&file), 0o600);
+        drop(reporter);
+        std::fs::remove_dir(&folder).unwrap();
     }
 }

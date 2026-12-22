@@ -81,9 +81,16 @@ If you aren't sure that the path is encrypted end to end, treat it as public and
 
 ### Who may call
 
-The listening end answers only the addresses given with `--from`. Anyone else gets no answer at all, and can't make it send, take memory or flood a third party. A flood at the port can still cost dropouts, as on any network.
+The listening end answers only the addresses given with `--from`. Anyone else gets no answer at all, and can't make it send, take memory or flood a third party. On Linux their packets are dropped before the link sees them, so a flood of them doesn't touch the audio unless it fills the line itself. On macOS and Windows the link has to look at each one, and a heavy flood can cost dropouts.
 
-What is left: whoever can read the packets on the way, or send and receive as an allowed address, can listen in and can forge. Inside an encrypting VPN that is the other end, or the VPN's owner. On a shared local network it may be more people, so use a VPN there too.
+**A forged address gets past `--from`.** The address on a packet is only what its sender wrote. Someone on the same local network, or anywhere that lets forged addresses through, can write an allowed one. Without seeing the answers they can't start a link or put audio into it. They can:
+
+- flood the port: a heavy flood costs dropouts, and `anyway link status` says that something floods it;
+- get in the way of a call being made.
+
+Tailscale and WireGuard check the address of every packet against the key it came with, so there only the other end itself can use its address.
+
+What else is left: whoever can read the packets on the way, or send and receive as an allowed address, can listen in and can forge. Inside an encrypting VPN that is the other end, or the VPN's owner. On a shared local network it may be more people, so use a VPN there too.
 
 ### Two clocks
 
@@ -192,4 +199,4 @@ scripts/link-run.sh listen SITE-A-VPN-ADDRESS     # at site B
 scripts/link-run.sh call SITE-B-VPN-ADDRESS       # at site A
 ```
 
-Each leaves a folder with `summary.txt`. It takes 1 GB of disk at each end, and about 1.4 GB of data each way with a VPN's headers. We would like to hear the results ([HELP-WANTED.md](HELP-WANTED.md)); the folder holds your VPN's addresses, so send the summary's figures and not the folder.
+Each leaves a folder in `~/link-runs`, with `summary.txt`. It takes 1 GB of disk at each end, and about 1.4 GB of data each way with a VPN's headers. We would like to hear the results ([HELP-WANTED.md](HELP-WANTED.md)); the folder holds your VPN's addresses, so send the summary's figures and not the folder.

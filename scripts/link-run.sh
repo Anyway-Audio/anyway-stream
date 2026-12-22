@@ -4,16 +4,20 @@
 
 # One end of a real run of `anyway link` between two places over a VPN: a
 # 997 Hz tone each way, the other end's recorded and compared with a tone
-# sample by sample. Start the listening end first. Linux or macOS.
+# sample by sample. Start the listening end first. Linux or macOS (whose
+# bash is 3.2). It keeps the machine awake; a closed lid still puts a Mac to
+# sleep, so leave it open and on its charger.
 #
 # Usage: scripts/link-run.sh listen|call FAR-ADDRESS [SECONDS [LINK-FLAG...]]
 #
 # FAR-ADDRESS is the other end's address on the VPN, SECONDS the length
-# (default 3600). Further arguments go to `anyway link` (`--delay safe`).
+# (default 3600). A listening end counts from its own start, so give it more
+# if the caller comes later. Further arguments go to `anyway link` (`--delay
+# safe`; `--bind ADDR`, to be sure of the address this end uses).
 # ANYWAY_TARGET is where `anyway` and `examples/tone_check` were built
 # (default target/release of this clone).
 #
-# It leaves a folder link-run-DATE-ROLE in the current one:
+# It leaves a folder DATE-ROLE in ~/link-runs, or in LINK_RUN_DIR if set:
 #   summary.txt   the figures
 #   link.log      a line a second, with the time
 #   status.log    `anyway link status` each minute, and the VPN's path
@@ -22,7 +26,7 @@
 
 set -euo pipefail
 
-[ $# -ge 2 ] || { sed -n '6,24s/^# \{0,1\}//p' "$0"; exit 2; }
+[ $# -ge 2 ] || { sed -n '6,29s/^# \{0,1\}//p' "$0"; exit 2; }
 role=$1 far=$2 seconds=${3:-3600}
 shift $(($# < 3 ? $# : 3))
 case $role in
@@ -37,25 +41,19 @@ anyway=$target/anyway check=$target/examples/tone_check
   echo "  cargo build --release -p anyway-stream --example tone_check" >&2
   exit 2
 }
-folder=$PWD/link-run-$(date +%Y%m%d-%H%M%S)-$role
-mkdir "$folder"
+folder=${LINK_RUN_DIR:-$HOME/link-runs}/$(date +%Y%m%d-%H%M%S)-$role
+(umask 077 && mkdir -p "$folder")
 cd "$folder"
-free_mb=$(df -Pm . | awk 'NR == 2 { print $4 }')
+free_mb=$(($(df -Pk . | awk 'NR == 2 { print $4 }') / 1024))
 need_mb=$(((seconds + extra) * 288000 / 1000000 + 100))
 [ "$free_mb" -gt "$need_mb" ] || { echo "link-run: $need_mb MB needed, $free_mb free" >&2; exit 1; }
 
 stamped() { while IFS= read -r line; do printf '%s %s\n' "$(date +%H:%M:%S)" "$line"; done; }
 # Which way the VPN goes: straight there, or through a relay.
-way() { if command -v tailscale >/dev/null; then tailscale status 2>/dev/null | grep -F "$far " || true; fi; }
-
-# A sleeping laptop is not a bad line.
-awake=()
-if command -v systemd-inhibit >/dev/null; then
-  awake=(systemd-inhibit --what=sleep:idle:handle-lid-switch --why="link run")
-  "${awake[@]}" true 2>/dev/null || awake=()
-elif command -v caffeinate >/dev/null; then
-  awake=(caffeinate -is)
-fi
+tailscale=$(command -v tailscale || true)
+app=/Applications/Tailscale.app/Contents/MacOS/Tailscale
+[ -n "$tailscale" ] || [ ! -x "$app" ] || tailscale=$app
+way() { [ -z "$tailscale" ] || "$tailscale" status 2>/dev/null | grep -F "$far " || true; }
 
 {
   echo "$role, $seconds s, $("$anyway" --version), $(uname -sm)"
@@ -63,10 +61,25 @@ fi
   way
 } | tee summary.txt
 echo "In $folder. Ctrl-C ends it early, with a summary."
-"${awake[@]}" "$anyway" link "${end[@]}" --name "$role" --tone 997 --wav far.wav \
-  --seconds $((seconds + extra)) "$@" > >(stamped >link.log) 2>&1 &
+# ${@+...}: bash 3.2 takes an empty list for an unset one.
+"$anyway" link "${end[@]}" --name "$role" --tone 997 --wav far.wav \
+  --seconds $((seconds + extra)) ${@+"$@"} > >(stamped >link.log) 2>&1 &
 link=$!
-trap 'pkill -INT -P $link 2>/dev/null || kill -INT $link 2>/dev/null || true' INT TERM
+trap 'kill -INT $link 2>/dev/null || true' INT TERM
+
+# A sleeping laptop is not a bad line: awake while the link runs.
+awake=
+if command -v caffeinate >/dev/null; then
+  caffeinate -is -w $link &
+  awake=$!
+elif command -v systemd-inhibit >/dev/null; then
+  systemd-inhibit --what=sleep:idle:handle-lid-switch --why="link run" \
+    tail -f --pid=$link /dev/null 2>/dev/null &
+  awake=$!
+fi
+sleep 1
+[ -n "$awake" ] && kill -0 $awake 2>/dev/null ||
+  echo "This machine is not kept awake: see that it does not sleep." | tee -a summary.txt
 
 minute=0
 while kill -0 $link 2>/dev/null; do
