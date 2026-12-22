@@ -136,16 +136,16 @@ Both need phase 2 first. The address rule and the `--from` list are policy besid
 
 ## What was tested
 
-**In network namespaces**, with the `anyway` command itself, a router between the two ends and netem on it: `scripts/wan-lab.sh`. Stereo L24 both ways, one hour each, all at once on one machine that was also compiling, 2026-12-22. The recording at one end is compared sample by sample with the tone sent at the other.
+**In network namespaces**, with the `anyway` command itself, a router between the two ends and netem on it: `scripts/wan-lab.sh`. Stereo L24 both ways, one hour each, all at once on one machine that was also compiling, 2026-12-22. The recording at one end is compared sample by sample with the tone sent at the other. (Two small changes came after these runs: how an end that waits for PTP says so, and not counting what was due before a stream began.)
 
 | Case | Asked for | Result |
 |---|---|---|
-| 0.5 % lost in bursts of 5, round trip 40 ms, Normal | No dropout | running |
-| 1 % lost in bursts of 10, and everything for 150 ms every 30 s, round trip 80 ms, Safe | No dropout | running |
-| One packet in twenty 40 ms ahead of the rest, Normal | No dropout; under 1 % asked for | running |
-| The path to one end 60 ms longer for half an hour, and back, Normal | Nothing heard | running |
-| The line cut for 100 ms, 1 s and 30 s, Normal | None, one gap, one gap; back within 2 s | running |
-| Half the rate the stream needs for 20 s, with a deep queue | Stops within 10 s, says why, starts again by itself | running |
+| 0.5 % lost in bursts of 5, round trip 40 ms, Normal | No dropout | None, in either direction. 17,788 and 18,270 packets lost, all repaired. Delay 241 ms |
+| 1 % lost in bursts of 10, and everything for 150 ms every 30 s, round trip 80 ms, Safe | No dropout | None, in either direction. 58,839 and 59,030 packets lost, all repaired. Delay 571 ms |
+| One packet in twenty 40 ms ahead of the rest, Normal | No dropout; under 1 % asked for | No dropout. Copies were 0.08 % of the packets sent |
+| The path to one end 60 ms longer for half an hour, and back, Normal | Nothing heard | No gap, no restart. The delay grew slowly from about 240 to 388 ms, for the longer round trip |
+| The line cut for 100 ms, 1 s and 30 s, Normal | None, one gap, one gap; back within 2 s | None; one of 0.8 s; one of 31.0 s |
+| Half the rate the stream needs for 20 s, with a deep queue | Stops within 10 s, says why, starts again by itself | Stopped within 8 s, with the reason; sending again 30 s later, at the delay it had before (240 ms) |
 
 **In made-up time**, against a made-up path, on every system (`link_session::tests`): the first four cases, the cuts, and
 
