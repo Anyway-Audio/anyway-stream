@@ -30,7 +30,7 @@ anyway-stream-audio = { path = "../../crates/anyway-stream-audio", version = "=0
 # is Anyway Base's and not yet released from there: taken from its
 # repository until it is, then by an ordinary requirement
 # (docs/RELEASING.md, "Publish order").
-anyway-analyzer = { git = "https://github.com/Anyway-Audio/anyway-base", rev = "79d1b388d52ac8ce4f83b52ab7f82fb9ed458d72", version = "0.1.0-beta.8" }
+anyway-analyzer = { git = "https://github.com/Anyway-Audio/anyway-base", rev = "0287eccaa79e1af38eaeb265d6224b5fc9c549b1", version = "0.1.0-beta.8" }
 serde_json = "1"
 
 [dev-dependencies]

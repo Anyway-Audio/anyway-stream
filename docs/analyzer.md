@@ -209,8 +209,11 @@ is planned is in the design document.
 ## Limits
 
 Up to 4096 flows are followed at once. When all are taken, the oldest
-that has shown no stream makes room for a new one, and the report says
-how many were dropped. 4096 descriptions are kept; the report says how
+that has shown no stream makes room for a new one, then a stream that
+has been silent for 10 s, and the report says how many were dropped.
+At most 256 streams are reported one by one, those with the most
+packets; a report that leaves a stream out says how many, and its worst
+verdict is a warning at least, never a pass. 4096 descriptions are kept; the report says how
 many were left out for want of room, and how many (given or announced)
 did not read as SDP. A stream whose description was left out is
 reported as having none. The capture is read a block at a time, so its
