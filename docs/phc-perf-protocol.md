@@ -380,11 +380,49 @@ later, and most of that is gone a minute or so on. The runs that read 8
 times a second show it plainly. The phase it leaves does not come back,
 so it is no error of the reading.
 
-What moves is the *difference* of two clocks. It can be the system
-clock's crystal, warmed by a short load (a faster CPU or bus would also
-make the read faster, and so the bracket narrower). Or it can be the
-card's clock, if a program steers it: the bench Pi's card follows a PTP
-leader. That is the first thing to rule out.
+What moves is the *difference* of two clocks: the system clock's crystal,
+or the card's clock, if a program steers it.
+
+**What the first hour of watching showed** (2026-12-22, the same Pi 5,
+nothing steering either clock, 14,400 readings):
+
+* Four episodes after the first seconds, at 72, 1626, 2114 and
+  2276 s. In each the CPU ran at 2.4 GHz for five seconds, against 1.5
+  GHz the rest of the time. Every second with a narrow bracket was within
+  one second of such a one, and there was no stretch at 2.4 GHz without
+  narrow brackets. So **the narrow bracket is the CPU's clock**, raised
+  by the `ondemand` governor.
+* The rate followed each of the three that had a steady stretch before
+  them (the first came while the board was still cooling): about 70 ppb
+  slower after seven to nine seconds, and back after a minute. That lag,
+  and the way it dies away, look like heat. That is not shown: the clock
+  speed and the heat came together each time.
+* Ruled out: our servo, and any other steering (there was none); a
+  program steering the card's clock (its adjustment did not move, and no
+  program had the card open at the start).
+* Not found: what makes the governor act. Interrupts, context switches
+  and new processes were no higher in those seconds, and the journal has
+  nothing at those times.
+* In H1 the same signature (narrower by the same 56 ns) came about 3.5
+  times an hour, as here (4 in the hour). `l1` met none after its first
+  two minutes in 39 minutes, where about two or three were to be
+  expected: a chance of some one in ten. H1 had no machine log, so that
+  its episodes have this cause is inferred. Its verdicts stand.
+
+**Next: make them on purpose** (about an hour). The clock is held at 1.5
+GHz, and every three minutes one of four things is done for five seconds:
+nothing, the clock raised, one CPU kept busy, or both.
+
+```sh
+sudo sh scripts/ptp-episode-test.sh --anyway ./anyway --phc eth0
+python3 -I scripts/ptp-episode-report.py episodes-YYYYMMDDTHHMMSSZ
+```
+
+If `clock` alone moves the rate, the governor is the cause and pinning it
+the cure. If `load` moves it with no narrow bracket, it is heat: pinning
+the governor then helps only against changes of clock, and a busy board
+has a wandering clock whatever is done. If nothing comes at `none` or
+between, the governor alone made the ones seen here.
 
 **What to log**, in every run from here: `--log-machine 3` (the card's
 frequency adjustment, temperature, CPU clocks, governor, idle entries, interrupts, context switches,
