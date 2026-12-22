@@ -79,15 +79,6 @@ under them and stay as written.
   multi-byte character panicked. It is a bad field now. A fuzz target,
   `nmea`.
 
-### Changed: a late sender catches up at twice the rate, not back to back
-
-`anyway-stream` (send).
-
-- A sender up to 100 ms late (its thread stalled, or PTP time stepped
-  forward) sent every late packet at once: up to 100 packets in about a
-  millisecond. They now leave half a packet time apart. Nothing is
-  skipped that was not before (past 100 ms the sender skips, as ever).
-
 ### Added: every stream shape's SDP through AMWA SDPoker
 
 - `tests/sdp_shapes.rs` describes 34 stream shapes with each of the 4
