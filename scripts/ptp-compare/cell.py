@@ -61,7 +61,7 @@ class Cell:
         sh(IP, "-n", "sw", "link", "set", "br0", "up")
         for i, n in enumerate(self.nodes.values(), 1):
             ns = n["name"]
-            n["ip"] = f"10.77.0.{i}"
+            n["ip"] = f"192.0.2.{i}"
             n["mac"] = f"00:00:5e:00:53:{i:02x}"
             sh(IP, "netns", "add", ns)
             sh(IP, "-n", "sw", "link", "add", f"p{i}", "type", "veth", "peer", "name",

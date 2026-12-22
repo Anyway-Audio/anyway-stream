@@ -7,7 +7,7 @@
     traffic.py crowd IP DOMAIN            Delay_Reqs of 100, 1000, 5000 followers
     traffic.py hostile IP DOMAIN LEADER CORPUS   malformed and forged messages
 
-It refuses to run on anything but the cells' own network, 10.77.0.0/24.
+It refuses to run on anything but the cells' own network, 192.0.2.0/24.
 """
 import glob
 import os
@@ -184,7 +184,7 @@ def hostile(ip, domain, leader, corpus):
 
 if __name__ == "__main__":
     mode, ip, *rest = sys.argv[1:]
-    if not ip.startswith("10.77.0."):
+    if not ip.startswith("192.0.2."):
         sys.exit("only on a cell's own network")
     if mode == "bursts":
         bursts(ip, float(rest[0]))

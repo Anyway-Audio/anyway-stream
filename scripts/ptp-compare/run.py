@@ -117,6 +117,10 @@ def interop(args, rnd):
                     c = base(args, f"interop-{rates}-{mech}-{leader}-{f}", rnd, rates, leader, [f])
                     c["profile"]["mech"] = mech
                     c["seconds"], c["settle"] = 75, 0
+                    # Near enough that a program that slews its start
+                    # (500 ppm at most) is there in 2 s: whether they work
+                    # together, not how fast.
+                    c["nodes"][1]["clock"]["offset_ns"] = 1_000_000
                     yield c
 
 
@@ -139,7 +143,7 @@ def election(args, rnd):
             best = "a" if first == 0 else "b"
             c["expect"] = dict(best=best, next="b" if best == "a" else "a", kill_at=45)
             c["events"] = [dict(at=45, do="kill", node=best)]
-            c["seconds"], c["settle"], c["capture"] = 90, 0, ["watch"]
+            c["seconds"], c["settle"], c["capture"] = 150, 0, ["watch"]
             yield c
 
 

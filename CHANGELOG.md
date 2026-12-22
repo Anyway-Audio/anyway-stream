@@ -13,6 +13,29 @@ under them and stay as written.
 
 ## Unreleased
 
+### Changed: PTP time is taken from the fastest packets both ways, and departures are stamped by the kernel
+
+`anyway-stream`, the `anyway` command and everything that follows PTP.
+
+- The time followed was the average Sync plus the least path delay, early
+  by half of the average queueing on the way. It is now taken from the
+  fastest quarter of the packets in both directions. On simulated clocks
+  and real packets: 100 Mbit/s links with bursts, 186 µs before and 10 µs
+  after (median error); 100 µs of jitter, 31 and 2 µs. The path delay shown
+  is the mean of the fastest quarter of the last 16, no longer their
+  least. A step of the master's time under 1 ms still takes up to 16 s to
+  be followed in full.
+- On Linux, without hardware timestamps, departures (Sync, Delay_Req and
+  the peer delay messages) are stamped by the kernel where the network
+  driver does that, not by the program around the send. Followers of an
+  Anyway clock that serves were about 40 µs off it on a busy machine, and
+  are now within a few. `PtpService::kernel_departures` and
+  `PtpService::kernel_departure_counts` say whether and how often; the
+  `anyway ptp` command says so as it starts.
+- `docs/ptp-comparison-protocol.md`, `docs/ptp-comparison-results.md` and
+  `scripts/ptp-compare/`: our clock against ptp4l, ptpd, statime and PPSi,
+  as follower, leader and in elections.
+
 ### Added: `anyway ptp sys`, the system clock on a PTP leader's time (ptp4l's role)
 
 `anyway-stream` and the `anyway` command. Linux only.

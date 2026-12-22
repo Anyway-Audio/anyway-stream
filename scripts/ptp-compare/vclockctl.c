@@ -1,5 +1,5 @@
-/* SPDX-License-Identifier: AGPL-3.0-or-later */
-/* Copyright (C) 2026 Chase Fiore */
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Chase Fiore
 /*
  * Makes simulated clocks (vclock.h), disturbs them, and judges them: every
  * clock is evaluated at one and the same reading of the host's

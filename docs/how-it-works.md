@@ -203,8 +203,23 @@ run (except over Wi-Fi on macOS, which hides the card's address;
 `--clock-id` sets one by hand). When the grandmaster changes, a sender
 announces a new version of its stream that names the new one.
 
-Arrival times come from the kernel, on macOS and on Linux. Departure times are still read by the program, which is
-now the larger share of the clock's noise.
+Arrival times come from the kernel, on macOS and on Linux. Departure
+times come from the kernel on Linux, where the network driver says it
+stamps them (`ethtool -T`: `software-transmit`); elsewhere they are read by
+the program around the send, which is then the larger share of the clock's
+noise.
+
+The time followed is taken from the fastest quarter of the packets, both
+ways: a line through the fastest quarter of the last 16 s of Syncs (at
+least 8 of them), and the mean of the same share of the last 16 path
+delays. Queues in switches and in either computer only ever add delay, so
+the fastest packets carry the least of it; and it must be the same share
+both ways. Until 2026-12-22 the average Sync was used with the least path
+delay, which left the time early by half of the average queueing: 25 to 30
+µs under 100 µs of jitter, about 190 µs on 100 Mbit/s links 40 % full of
+bursts ([ptp-comparison-results.md](ptp-comparison-results.md)). A delay
+that differs from one direction to the other is still not seen, by this or
+any clock that measures both ways together.
 
 ## When the machine sleeps
 

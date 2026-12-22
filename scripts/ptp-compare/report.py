@@ -329,21 +329,18 @@ def election_section(runs):
             continue
         r = rs[0]
         x = r.spec["expect"]
-        ips = {f"10.77.0.{i}": n for i, n in enumerate(r.names, 1)}
+        ips = {i: n for i, n in enumerate(r.names, 1)}
         start, sync, announce = None, [], []
-        origin_wall = None
         for at, m, src in pcap(r.dir + "/watch.pcap"):
             # tcpdump starts a second before the programs do.
             start = start or at
-            n = ips.get(".".join(map(str, src)))
+            n = ips.get(src[3])
             (sync if m[0] & 15 == 0 else announce if m[0] & 15 == 11 else []).append((at, n))
-        kill = next(e["t"] for e in r.done["events"] if e["do"] == "kill")
-        # The capture is on the wall clock: line it up by the best's last Sync.
+        # The capture is on the wall clock: the kill is the best's last Sync.
         last = max((at for at, n in sync if n == x["best"]), default=None)
         if last is None:
             rows.append([name[9:], "the better never led", "", ""])
             continue
-        del origin_wall, kill
         early = {n for at, n in announce if last - 20e9 < at < last}
         only = early == {x["best"]}
         nxt = min((at for at, n in sync if n == x["next"] and at > last), default=None)
@@ -391,6 +388,8 @@ def crowd_section(runs):
     for name, rs in sorted(runs.items()):
         if name.startswith("crowd-"):
             for r in rs:
+                if not os.path.exists(r.dir + "/crowd.log"):
+                    continue
                 with open(r.dir + "/crowd.log") as f:
                     for line in f:
                         if line.startswith("followers="):

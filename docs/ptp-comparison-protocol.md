@@ -5,14 +5,19 @@
 
 How to show whether Anyway Stream's PTP clock meets, beats or falls short
 of the other PTP programs one can run: as a follower, as a leader and in
-the election. [phc-perf-protocol.md](phc-perf-protocol.md) (its own pull
-request) is about the other half, a card's clock to the system clock
-(`anyway phc sys` against `phc2sys`), and is not repeated here.
+the election. `phc-perf-protocol.md` (pull request #155) is about the
+other half, a card's clock to the system clock (`anyway phc sys` against
+`phc2sys`), and is not repeated here.
 
-The measures and the pass rule below were written on 2026-12-22 before
-the campaign. What had been seen by then: single runs of 60 to 90 s made
-to get each program started, one of which showed our follower about 20 µs
-off where ptp4l was within 1 µs. No threshold was changed after a result.
+The measures and the pass rule below were written on 2026-12-22, before
+any run of the length they ask for was read. What had been seen by then:
+runs of 60 to 90 s made to get each program started, one of which showed
+our follower about 20 µs off where ptp4l was within 1 µs. No threshold was
+changed after a result. Two things were, both of the set-up and for every
+program alike: the interoperability pairs start 1 ms off, not 5 to 20 (two
+programs that slew their start were still on the way after 75 s), and the
+election runs last 150 s, not 90 (ptp4l, watching, takes about 45 s to
+settle on a new leader).
 The results are in [ptp-comparison-results.md](ptp-comparison-results.md).
 
 ## The programs
@@ -146,7 +151,7 @@ it counts in full).
 | 9 | Asymmetry | 100 µs to the follower, 300 µs from it: any end-to-end follower must be 100 µs ahead; measured is the departure from that |
 | 10 | Load | measure 1 on 100 Mbit/s links with bursts of up to 20 full packets, 40 % of the link |
 | 11 | Leader quality | measure 1 of ptp4l, statime and every other follower under each leader; from a capture at a follower: the intervals of Sync (mean, p99 departure) and the error of the origin times against the leader's clock |
-| 12 | Interoperability | our clock, and ptp4l as the yardstick, with every program each way; E2E and P2P; IEEE 1588 default rates (1 Sync a second) and AES67 media rates (8). Locks: \|error\| under 200 µs for the last 15 s of 75 |
+| 12 | Interoperability | our clock, and ptp4l as the yardstick, with every program each way; E2E and P2P; IEEE 1588 default rates (1 Sync a second) and AES67 media rates (8). Locks: from 1 ms off, \|error\| under 200 µs for the last 15 s of 75 |
 | 13 | Election | two clocks that may both lead, either one better: only the better announces after 20 s; it is killed: time until the other's first Sync, and to its followers |
 | 14 | Hostile messages | our fuzz corpus, mutated and cut messages, bad TLV lengths, an Announce with stepsRemoved 255, one single better Announce, another domain's flood, a better leader that never sends Sync, Delay_Resps with absurd intervals. For each: alive after, largest \|error\| during and for 12 s after |
 | 15 | A crowd | Delay_Reqs of 100, 1000 and 5000 followers, one a second each: share answered, median and p99 answer time |

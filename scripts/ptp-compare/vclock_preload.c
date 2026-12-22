@@ -1,5 +1,5 @@
-/* SPDX-License-Identifier: AGPL-3.0-or-later */
-/* Copyright (C) 2026 Chase Fiore */
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Chase Fiore
 /*
  * LD_PRELOAD library: gives one program a simulated CLOCK_REALTIME and
  * CLOCK_MONOTONIC_RAW (vclock.h, the file named by VCLOCK_FILE), which it
@@ -126,7 +126,9 @@ int gettimeofday(struct timeval *restrict tv, void *restrict tz)
 	struct timespec t;
 	(void)tz;
 	clock_gettime(CLOCK_REALTIME, &t);
-	if (tv) { /* the header says nonnull; callers pass NULL */
+	/* The header says tv is never NULL; some callers pass it so. */
+	void *volatile given = tv;
+	if (given) {
 		tv->tv_sec = t.tv_sec;
 		tv->tv_usec = t.tv_nsec / 1000;
 	}

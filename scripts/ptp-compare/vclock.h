@@ -1,5 +1,5 @@
-/* SPDX-License-Identifier: AGPL-3.0-or-later */
-/* Copyright (C) 2026 Chase Fiore */
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Chase Fiore
 /*
  * A simulated machine clock, shared by a program under test (through
  * vclock_preload.c) and by the judge (vclockctl.c).
