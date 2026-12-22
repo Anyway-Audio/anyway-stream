@@ -28,9 +28,9 @@ On as delivered.
 | Departure | Clause | Here | The standard | Reason | Switch | Under strict |
 |---|---|---|---|---|---|---|
 | `ptp.foreign-window-floor` | IEEE 1588-2019 9.3.2.4.5 (shall) | a 4 s floor on the foreign-master window | four announce intervals | Slow masters qualify the same way as fast ones | --conformance (with aes67.announce-interval and aes67.announce-timeout) | off |
-| `ptp.follow-then-take-over` | IEEE 1588-2019 9.3.3 (shall) | a better clock follows the current master, then takes over | the state decision applies at once | No time step when a clock joins | --conformance: the standard election (these three switch together) | off |
-| `ptp.serve-hold` | IEEE 1588-2019 9.2.6.12 (shall) | after a better master goes, waits four of its largest recent Announce gaps (each at most 16 s; 6 s at least; 48 s while fewer than two are known) before serving | serves when the receipt timeout expires | No two masters when a lost master comes back | --conformance: the standard election (these three switch together) | off |
-| `ptp.two-worse-announces` | IEEE 1588-2019 9.3.3 (shall) | takes over at the second worse Announce | takes over at the first | One bad Announce cannot move the network (ER 1009 5.11) | --conformance: the standard election (these three switch together) | off |
+| `ptp.follow-then-take-over` | IEEE 1588-2019 9.3.3 (shall) | a better clock follows the current master, then takes over | the state decision applies at once | No time step when a clock joins | --conformance (each election row on its own) | off |
+| `ptp.serve-hold` | IEEE 1588-2019 9.2.6.12 (shall) | after a better master goes, waits four of its largest recent Announce gaps (each at most 16 s; 6 s at least; 48 s while fewer than two are known) before serving | serves when the receipt timeout expires | No two masters when a lost master comes back | --conformance (each election row on its own) | off |
+| `ptp.two-worse-announces` | IEEE 1588-2019 9.3.3 (shall) | takes over at the second worse Announce | takes over at the first | One bad Announce cannot move the network (ER 1009 5.11) | --conformance (each election row on its own) | off |
 | `ptp.manufacturer-identity` | IEEE 1588-2019 8.2.5.2 (shall) | manufacturerIdentity 00-00-00 | an OUI or a CID the manufacturer owns | None is owned, and an Administrator CID is not owned (IEEE 802-2024 8.4.4.1) | none | stays |
 
 ### Shortfalls
@@ -62,9 +62,9 @@ On as delivered, against a standard this one references.
 | Departure | Clause | Here | The standard | Reason | Switch | Under strict |
 |---|---|---|---|---|---|---|
 | `ptp.foreign-window-floor` | IEEE 1588-2019 9.3.2.4.5 (shall) | a 4 s floor on the foreign-master window | four announce intervals | Slow masters qualify the same way as fast ones | --conformance (with aes67.announce-interval and aes67.announce-timeout) | off |
-| `ptp.follow-then-take-over` | IEEE 1588-2019 9.3.3 (shall) | a better clock follows the current master, then takes over | the state decision applies at once | No time step when a clock joins | --conformance: the standard election (these three switch together) | off |
-| `ptp.serve-hold` | IEEE 1588-2019 9.2.6.12 (shall) | after a better master goes, waits four of its largest recent Announce gaps (each at most 16 s; 6 s at least; 48 s while fewer than two are known) before serving | serves when the receipt timeout expires | No two masters when a lost master comes back | --conformance: the standard election (these three switch together) | off |
-| `ptp.two-worse-announces` | IEEE 1588-2019 9.3.3 (shall) | takes over at the second worse Announce | takes over at the first | One bad Announce cannot move the network (ER 1009 5.11) | --conformance: the standard election (these three switch together) | off |
+| `ptp.follow-then-take-over` | IEEE 1588-2019 9.3.3 (shall) | a better clock follows the current master, then takes over | the state decision applies at once | No time step when a clock joins | --conformance (each election row on its own) | off |
+| `ptp.serve-hold` | IEEE 1588-2019 9.2.6.12 (shall) | after a better master goes, waits four of its largest recent Announce gaps (each at most 16 s; 6 s at least; 48 s while fewer than two are known) before serving | serves when the receipt timeout expires | No two masters when a lost master comes back | --conformance (each election row on its own) | off |
+| `ptp.two-worse-announces` | IEEE 1588-2019 9.3.3 (shall) | takes over at the second worse Announce | takes over at the first | One bad Announce cannot move the network (ER 1009 5.11) | --conformance (each election row on its own) | off |
 | `ptp.manufacturer-identity` | IEEE 1588-2019 8.2.5.2 (shall) | manufacturerIdentity 00-00-00 | an OUI or a CID the manufacturer owns | None is owned, and an Administrator CID is not owned (IEEE 802-2024 8.4.4.1) | none | stays |
 
 ### Shortfalls
@@ -115,9 +115,9 @@ On as delivered, against a standard this one references.
 | Departure | Clause | Here | The standard | Reason | Switch | Under strict |
 |---|---|---|---|---|---|---|
 | `ptp.foreign-window-floor` | IEEE 1588-2019 9.3.2.4.5 (shall) | a 4 s floor on the foreign-master window | four announce intervals | Slow masters qualify the same way as fast ones | --conformance (with aes67.announce-interval and aes67.announce-timeout) | off |
-| `ptp.follow-then-take-over` | IEEE 1588-2019 9.3.3 (shall) | a better clock follows the current master, then takes over | the state decision applies at once | No time step when a clock joins | --conformance: the standard election (these three switch together) | off |
-| `ptp.serve-hold` | IEEE 1588-2019 9.2.6.12 (shall) | after a better master goes, waits four of its largest recent Announce gaps (each at most 16 s; 6 s at least; 48 s while fewer than two are known) before serving | serves when the receipt timeout expires | No two masters when a lost master comes back | --conformance: the standard election (these three switch together) | off |
-| `ptp.two-worse-announces` | IEEE 1588-2019 9.3.3 (shall) | takes over at the second worse Announce | takes over at the first | One bad Announce cannot move the network (ER 1009 5.11) | --conformance: the standard election (these three switch together) | off |
+| `ptp.follow-then-take-over` | IEEE 1588-2019 9.3.3 (shall) | a better clock follows the current master, then takes over | the state decision applies at once | No time step when a clock joins | --conformance (each election row on its own) | off |
+| `ptp.serve-hold` | IEEE 1588-2019 9.2.6.12 (shall) | after a better master goes, waits four of its largest recent Announce gaps (each at most 16 s; 6 s at least; 48 s while fewer than two are known) before serving | serves when the receipt timeout expires | No two masters when a lost master comes back | --conformance (each election row on its own) | off |
+| `ptp.two-worse-announces` | IEEE 1588-2019 9.3.3 (shall) | takes over at the second worse Announce | takes over at the first | One bad Announce cannot move the network (ER 1009 5.11) | --conformance (each election row on its own) | off |
 | `ptp.manufacturer-identity` | IEEE 1588-2019 8.2.5.2 (shall) | manufacturerIdentity 00-00-00 | an OUI or a CID the manufacturer owns | None is owned, and an Administrator CID is not owned (IEEE 802-2024 8.4.4.1) | none | stays |
 
 ### Shortfalls

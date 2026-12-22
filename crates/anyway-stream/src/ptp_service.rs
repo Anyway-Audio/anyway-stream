@@ -118,6 +118,7 @@ use socket2::SockRef;
 use crate::clock::{ClockModel, ClockSource};
 pub use crate::follower::PortIntervals;
 pub use crate::follower::{GrandmasterQuality, PtpProfile};
+pub use crate::identity_claim::IdentityKey;
 use crate::link::{LinkChange, Membership, Retry};
 use crate::net::{self, local_now_ns, LinkKind};
 pub use crate::ordinary_clock::{AllowedGrandmasters, ClockQuality, Election, TooManyGrandmasters};
@@ -1302,7 +1303,7 @@ fn identity_for(
     let (lasting, claim) = match given {
         None if from_card => card()
             .and_then(|mac| {
-                identity_claim::claim_in(dir, mac, domain, identity_claim::install_key())
+                identity_claim::claim_in(dir, mac, domain, identity_claim::install_key().0)
             })
             .unzip(),
         _ => (None, None),
@@ -1312,15 +1313,34 @@ fn identity_for(
     (PortIdentity { clock, port: 1 }, stands_in, claim)
 }
 
+/// [`PtpService::allow_list_warning`]'s text for `list`.
+fn old_form_warning(list: &AllowedGrandmasters) -> Option<String> {
+    let old: Vec<String> = list.old_form().map(|id| id.to_string()).collect();
+    (!old.is_empty()).then(|| {
+        format!(
+            "the grandmaster allow-list names {} in the old form (FF-FE in the middle). \
+             Anyway clocks have new identities since 0.1.0-beta.8, so if one of these is an \
+             Anyway clock it is now refused, and a clock that refuses its leader may serve \
+             beside it: read that clock's identity again and list the new one. Another \
+             maker's clock keeps its identity",
+            old.join(", ")
+        )
+    })
+}
+
 /// An identity unique to this run: an ELI on the Administrator CID
-/// 3A-A3-F8 with 40 bits from the system's hasher seeds, locally
+/// 3A-A3-F8 with 40 bits from the system's random source (or, should it
+/// give none, its hasher's seeds), locally
 /// administered and never a group address, so it cannot pass for a
 /// vendor's.
 pub(crate) fn run_identity() -> ClockIdentity {
-    let bits = RandomState::new().build_hasher().finish().to_be_bytes();
+    let bits = identity_claim::system_random().unwrap_or_else(|| {
+        let seeds = RandomState::new().build_hasher().finish().to_be_bytes();
+        [seeds[0], seeds[1], seeds[2], seeds[3], seeds[4]]
+    });
     let id = anyway_conformance::identity::from_random(
         anyway_conformance::identity::AdministratorCid::Cid3aa3f8,
-        [bits[0], bits[1], bits[2], bits[3], bits[4]],
+        bits,
     );
     ClockIdentity(id.0)
 }
@@ -2495,6 +2515,27 @@ impl PtpService {
         self.on_link_warning.as_deref()
     }
 
+    /// What keys this clock's lasting identity, made from the network
+    /// card's address; `None` for an identity given, and for one made up
+    /// for this run. A host should show it: with any but
+    /// [`IdentityKey::Machine`] the identity may differ between accounts.
+    pub fn identity_key(&self) -> Option<IdentityKey> {
+        self.identity_claim
+            .as_ref()
+            .map(|_| identity_claim::install_key().1)
+    }
+
+    /// Why the allow-list ([`PtpConfig::allowed_grandmasters`]) may refuse
+    /// a clock it is meant to allow: it lists identities in the old form,
+    /// which Anyway clocks had up to 0.1.0-beta.7
+    /// ([`AllowedGrandmasters::old_form`]). A host should show it at the
+    /// start and when the list is changed. A clock whose leader is refused
+    /// may serve itself.
+    pub fn allow_list_warning(&self) -> Option<String> {
+        let list = self.clock.with(|clock| clock.allowed_grandmasters())?;
+        old_form_warning(&list)
+    }
+
     /// The PTP domain this clock follows (or serves), as it was started.
     pub fn domain(&self) -> u8 {
         self.domain
@@ -3088,6 +3129,29 @@ mod tests {
         assert!(!plan.clock.allows(ClockIdentity([8; 8])));
     }
 
+    /// Review of #160, B4: a list from before the new identities refuses
+    /// the clocks it was made to allow, so it is said.
+    #[test]
+    fn an_allow_list_with_old_identities_is_said() {
+        let old = ClockIdentity([0x02, 0x11, 0x22, 0xff, 0xfe, 0x33, 0x44, 0x55]);
+        let new = ClockIdentity([0x3a, 0xa3, 0xf8, 1, 2, 3, 4, 5]);
+        let warn =
+            |ids: &[ClockIdentity]| old_form_warning(&AllowedGrandmasters::new(ids).unwrap());
+        assert_eq!(warn(&[new]), None);
+        let said = warn(&[new, old]).expect("said");
+        assert!(
+            said.contains(&old.to_string()) && !said.contains(&new.to_string()),
+            "{said}"
+        );
+        // From the running service, and after a change.
+        let service = PtpService::unstarted(0);
+        assert_eq!(service.allow_list_warning(), None);
+        service.set_allowed_grandmasters(Some(vec![old])).unwrap();
+        assert!(service.allow_list_warning().is_some());
+        service.set_allowed_grandmasters(Some(vec![new])).unwrap();
+        assert_eq!(service.allow_list_warning(), None);
+    }
+
     #[test]
     fn the_allow_list_and_step_guard_are_set_at_run_time() {
         let service = PtpService::unstarted(0);
@@ -3531,7 +3595,7 @@ mod tests {
             [0x02, 0x11, 0x22, 0x33, 0x44, 0x55],
             7,
             0,
-            identity_claim::install_key(),
+            identity_claim::install_key().0,
         );
         let (id, stands_in, _claim) = identity_for(None, true, card, 7, &dir);
         assert_eq!(id.clock, from_card);

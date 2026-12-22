@@ -39,9 +39,9 @@ On as delivered, against a standard this one references.
 | Departure | Clause | Here | The standard | Reason | Switch | Under strict |
 |---|---|---|---|---|---|---|
 | `ptp.foreign-window-floor` | IEEE 1588-2019 9.3.2.4.5 (shall) | a 4 s floor on the foreign-master window | four announce intervals | Slow masters qualify the same way as fast ones | --conformance (with aes67.announce-interval and aes67.announce-timeout) | off |
-| `ptp.follow-then-take-over` | IEEE 1588-2019 9.3.3 (shall) | a better clock follows the current master, then takes over | the state decision applies at once | No time step when a clock joins | --conformance: the standard election (these three switch together) | off |
-| `ptp.serve-hold` | IEEE 1588-2019 9.2.6.12 (shall) | after a better master goes, waits four of its largest recent Announce gaps (each at most 16 s; 6 s at least; 48 s while fewer than two are known) before serving | serves when the receipt timeout expires | No two masters when a lost master comes back | --conformance: the standard election (these three switch together) | off |
-| `ptp.two-worse-announces` | IEEE 1588-2019 9.3.3 (shall) | takes over at the second worse Announce | takes over at the first | One bad Announce cannot move the network (ER 1009 5.11) | --conformance: the standard election (these three switch together) | off |
+| `ptp.follow-then-take-over` | IEEE 1588-2019 9.3.3 (shall) | a better clock follows the current master, then takes over | the state decision applies at once | No time step when a clock joins | --conformance (each election row on its own) | off |
+| `ptp.serve-hold` | IEEE 1588-2019 9.2.6.12 (shall) | after a better master goes, waits four of its largest recent Announce gaps (each at most 16 s; 6 s at least; 48 s while fewer than two are known) before serving | serves when the receipt timeout expires | No two masters when a lost master comes back | --conformance (each election row on its own) | off |
+| `ptp.two-worse-announces` | IEEE 1588-2019 9.3.3 (shall) | takes over at the second worse Announce | takes over at the first | One bad Announce cannot move the network (ER 1009 5.11) | --conformance (each election row on its own) | off |
 | `ptp.manufacturer-identity` | IEEE 1588-2019 8.2.5.2 (shall) | manufacturerIdentity 00-00-00 | an OUI or a CID the manufacturer owns | None is owned, and an Administrator CID is not owned (IEEE 802-2024 8.4.4.1) | none | stays |
 
 ### Shortfalls
@@ -52,7 +52,7 @@ Not deliberate: not built yet, and no setting changes them.
 |---|---|---|---|---|---|---|
 | `ptp.port-states` | IEEE 1588-2019 9.2.5 (row A2) | no PRE_MASTER, UNCALIBRATED or PASSIVE state | the full state machine | Not built | none | stays |
 | `ptp.time-source` | IEEE 1588-2019 7.6.2.8 (row A27); IEEE 1588-2019 8.2.4.3 (row A29) | timeSource 0xA0 unless the program using the library says otherwise, also when NTP keeps the clock; currentUtcOffsetValid asks that NTP keeps it and, since phase 2, that the offset is known | taken from the real source | Not built | none | stays |
-| `aes67.gmid-eui64` | AES67-2023 3.19 (definition); AES67-2023 3.20 (definition) | the grandmaster ID is an ELI-48 plus two octets, not an EUI-64 | the grandmaster ID defined as an EUI-64 | AES67-2023 4.0 lets the 1588-2019 basis stand | none | stays |
+| `aes67.gmid-eui64` | AES67-2023 3.19 (definition); AES67-2023 3.20 (definition) | the grandmaster ID is an ELI-48 plus two octets, not an EUI-64, from the release that retires ptp.clock-identity for the product | the grandmaster ID defined as an EUI-64 | AES67-2023 4.0 lets the 1588-2019 basis stand | none | stays |
 | `stream.card-profile` | AES67-2023 A.2.2 (shall); ST 2059-2:2021 6.5 | `card` refuses --aes67-defaults and ST 2059-2 | the strict profile offered | Not built | none | stays |
 
 ### Options that depart

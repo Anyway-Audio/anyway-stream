@@ -15,19 +15,30 @@ under them and stay as written.
 
 ### Changed: `--conformance` in Anyway Stream (phase 2)
 
-- **Breaking**: the PTP clockIdentity is new in every mode. It is an
-  ELI-48 on the Administrator CID 3A-A3-F8 (`anyway-conformance`'s
-  `identity`), no longer the card's MAC with FF-FE: a grandmaster
-  identity kept in a stream description, a leader allow-list or a
-  monitoring tool must be read again from `anyway ptp`. It is keyed with
-  a secret made once per account and kept owner-only in its state
-  directory (`clock-identity.key`), so the MAC cannot be checked against
-  it; the built-in public key is used where no file can be kept. An
-  identity made up for the run is random on the same CID.
+- **Breaking, and to do before you upgrade: read your grandmaster
+  allow-lists again.** The PTP clockIdentity of every Anyway clock is new,
+  in every mode. A list (`PtpConfig::allowed_grandmasters`) made with
+  0.1.0-beta.7 or older holds the old ones, so it refuses the leader it
+  was made to allow, and each clock with such a list then serves by
+  itself. Turn the lists off, upgrade the clocks, read each new identity
+  from `anyway ptp`, then make the lists again. `PtpService::allow_list_warning` says it when a list
+  holds an identity in the old form (FF-FE in the middle): a host should
+  show it. The same goes for an identity kept in a stream description or
+  a monitoring tool.
+- The new identity is an ELI-48 on the Administrator CID 3A-A3-F8
+  (`anyway-conformance`'s `identity`), no longer the card's MAC with
+  FF-FE. It is hashed from the card's address with the machine's own ID
+  as the key (`/etc/machine-id`, the Mac's hardware UUID, Windows'
+  `MachineGuid`; read, never sent), so it is the same for every account
+  and service on the machine, and the address cannot be checked against
+  it. Where the system has no such ID the key is a secret kept for the
+  account (`clock-identity.key`), else a built-in one: `anyway ptp` says
+  which, and `PtpService::identity_key` gives it. In a container, see
+  `--clock-id` in docs/COMMAND.md. An identity made up for the run is
+  random on the same CID.
 - `--conformance <SPEC>` for every command. Under `strict`: IEEE 1588's
   election (no follow-first, no serve hold, no wait for a second worse
-  Announce; `Election` in `PtpConfig`, the three switch together in the
-  setting's `--conformance` text but each is its own row), the AES67
+  Announce; each is a row of its own, and `Election` in `PtpConfig`), the AES67
   media profile with its Annex A defaults, `send` with TSMODE and
   TSDELAY, `receive --sync-failure report` by default and no fall-back to
   the stream's own timing when there is no PTP lock, and every flag
@@ -41,19 +52,22 @@ under them and stay as written.
   the AES67 profiles too, within AES67-2018 A.2.2's ranges (the row
   `aes67.master-ranges` is retired). `PtpProfile::interval_ranges`.
 - The election compares this clock's own data set with an Announce by
-  IEEE 1588-2019 9.3.4 in full (Figures 34 and 35), in every mode: an
-  Announce naming this clock as grandmaster (a relay of its own) is
-  decided by stepsRemoved and port identities and never unseats it.
+  IEEE 1588-2019 9.3.4 (Figures 34 and 35), in every mode. An Announce
+  from another port naming this clock as grandmaster is never better than
+  it and never followed, whatever it says and whatever the allow-list: a
+  clock cannot be made to follow itself.
 - currentUtcOffset comes from this machine (the kernel's TAI offset on
   Linux, else a leap-seconds.list not past its expiry) or, when
-  following, from the leader; it is announced valid only when one of
+  following, from the leader (and while its time is carried on after it
+  goes, not on this clock's own time); it is announced valid only when one of
   them says. It was the constant 37, always valid. `net::tai_offset`.
 - A twin (an Announce under this clock's identity it did not send) now
   makes a clock whose identity this program made take a new, random one
-  on the same CID (`PtpEvent::IdentityRenewed`), at most once a back-off
-  of 1 min doubling to 1 h; between, it stops serving until the other is
-  silent, as before. A given `--clock-id` keeps the old rule. The limit
-  that remains is in docs/robustness.md and SECURITY.md.
+  on the same CID (`PtpEvent::IdentityRenewed`), once in a run. Nobody
+  else can have that one, so an Announce that carries it is forged: it is
+  dropped and counted (`ClockStatus::forged_announces`), and the clock
+  serves on. A clock with
+  a given `--clock-id`, or with an allow-list, keeps the old rule.
 - CLOCK_DESCRIPTION gives IEEE 1588-2019's identifiers for its default
   profiles (I.3.1, I.4.1) in PTP 2.1, 2008's in 2.0 (the row
   `ptp.profile-identifier` is retired).

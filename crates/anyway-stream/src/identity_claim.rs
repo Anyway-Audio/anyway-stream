@@ -12,7 +12,10 @@
 //! domain and the slot (IEEE 1588-2019 7.5.2.2.1: the first three octets
 //! are a CID). It replaces the 2008 form, the card's address with FF-FE in
 //! the middle, whose first three octets are the card maker's OUI, not
-//! this program's. Two programs on one machine and
+//! this program's. The hash is keyed with the machine's ID
+//! ([`IdentityKey`]), so every account and service on a machine gets the
+//! same identity for a card, and the card's address cannot be read off
+//! it. Two programs on one machine and
 //! one card (`anyway card` and an Anyway Route engine, or two engines)
 //! must not both announce that identity: the network would see one clock
 //! with two minds. So the first takes the card's own identity and holds a
@@ -57,8 +60,8 @@ pub(crate) struct Claim {
 /// The identity of slot `slot` on the card with hardware address `mac`
 /// in PTP domain `domain`: the local-plan identity with the slot as its
 /// salt, so slot 0 is the one the duplicate rule starts from.
-/// `key` is this account's secret ([`install_key`]), or `None` for the
-/// built-in public key.
+/// `key` is the secret [`install_key`] gives, or `None` for the built-in
+/// public key.
 pub(crate) fn identity_in_slot(
     mac: [u8; 6],
     domain: u8,
@@ -72,25 +75,100 @@ pub(crate) fn identity_in_slot(
     ClockIdentity(local.identity().0)
 }
 
+/// Which secret keys the hash a lasting identity is made with
+/// ([`crate::ptp_service::PtpService::identity_key`]). Without a secret,
+/// anyone who guesses the card's address can check the guess against the
+/// identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum IdentityKey {
+    /// The system's own machine ID, the same for every account, service
+    /// and program on the machine: `/etc/machine-id` on Linux, the
+    /// hardware UUID on macOS, `MachineGuid` on Windows. It is read, never
+    /// written, and never sent: only used as the key.
+    Machine,
+    /// A secret kept in this account's state directory, where the system
+    /// has no machine ID: another account gets another identity, and so
+    /// does a container whose files do not last.
+    Account,
+    /// The key built into the program, the same everywhere: neither of the
+    /// others could be had.
+    Public,
+}
+
+impl std::fmt::Display for IdentityKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            IdentityKey::Machine => "this machine's ID",
+            IdentityKey::Account => "a secret kept for this account (clock-identity.key)",
+            IdentityKey::Public => "the built-in public key (no secret could be had)",
+        })
+    }
+}
+
 /// The name of the secret's file in the state directory.
 const KEY_FILE: &str = "clock-identity.key";
 
-/// This account's secret for the identity's hash, made once and kept
-/// (owner-only) in its state directory: `$XDG_STATE_HOME/anyway` or
+/// The key of the identity's hash, and where it is from: the machine's
+/// ID, else the account's file (`$XDG_STATE_HOME/anyway` or
 /// `~/.local/state/anyway` on Linux and other Unix, `~/Library/Application
-/// Support/anyway` on macOS, `%LOCALAPPDATA%\anyway` on Windows. With it
-/// a guess of the card's MAC cannot be checked against the identity
-/// (see [`anyway_conformance::identity`]); the identity stays the same
-/// for as long as the file does. `None` where none can be kept (no such
-/// directory, read-only): the built-in public key is used then. Read
-/// once a run.
-pub(crate) fn install_key() -> Option<[u8; 16]> {
-    // Unit tests never write to the account's state directory.
+/// Support/anyway` on macOS, `%LOCALAPPDATA%\anyway` on Windows), else
+/// `None`, the built-in public key. Read once a run.
+pub(crate) fn install_key() -> (Option<[u8; 16]>, IdentityKey) {
+    // Unit tests neither read this machine's ID nor write to the
+    // account's state directory.
     if cfg!(test) {
-        return Some([0x11; 16]);
+        return (Some([0x11; 16]), IdentityKey::Machine);
     }
-    static KEY: std::sync::OnceLock<Option<[u8; 16]>> = std::sync::OnceLock::new();
-    *KEY.get_or_init(|| state_dir().and_then(|dir| install_key_in(&dir)))
+    static KEY: std::sync::OnceLock<(Option<[u8; 16]>, IdentityKey)> = std::sync::OnceLock::new();
+    *KEY.get_or_init(|| choose_key(machine_id(), || install_key_in(&state_dir()?)))
+}
+
+fn choose_key(
+    machine: Option<[u8; 16]>,
+    account: impl FnOnce() -> Option<[u8; 16]>,
+) -> (Option<[u8; 16]>, IdentityKey) {
+    if machine.is_some() {
+        return (machine, IdentityKey::Machine);
+    }
+    match account() {
+        Some(key) => (Some(key), IdentityKey::Account),
+        None => (None, IdentityKey::Public),
+    }
+}
+
+/// The system's machine ID, if it has one.
+fn machine_id() -> Option<[u8; 16]> {
+    #[cfg(target_os = "linux")]
+    return ["/etc/machine-id", "/var/lib/dbus/machine-id"]
+        .iter()
+        .find_map(|path| parse_machine_id(&std::fs::read_to_string(path).ok()?));
+    #[cfg(target_os = "macos")]
+    return crate::net::machine_uuid().filter(|id| *id != [0; 16]);
+    #[cfg(windows)]
+    return parse_machine_id(&crate::windows::machine::machine_guid()?);
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    None
+}
+
+/// 32 hexadecimal digits, with or without a GUID's dashes and braces.
+/// Nothing else is an ID: a machine not set up yet has an empty file or
+/// the word `uninitialized`. All zeros is none either.
+#[cfg(any(target_os = "linux", windows, test))]
+fn parse_machine_id(text: &str) -> Option<[u8; 16]> {
+    let digits: Vec<u8> = text
+        .trim()
+        .chars()
+        .filter(|c| !matches!(c, '-' | '{' | '}'))
+        .map(|c| c.to_digit(16).map(|d| d as u8))
+        .collect::<Option<_>>()?;
+    let id: [u8; 16] = digits
+        .chunks(2)
+        .map(|pair| pair[0] << 4 | pair.get(1).copied().unwrap_or(0))
+        .collect::<Vec<u8>>()
+        .try_into()
+        .ok()?;
+    (digits.len() == 32 && id != [0; 16]).then_some(id)
 }
 
 fn state_dir() -> Option<std::path::PathBuf> {
@@ -106,22 +184,23 @@ fn state_dir() -> Option<std::path::PathBuf> {
     base.map(|b| b.join("anyway"))
 }
 
-/// The secret in `dir`: read if there, else made (16 bytes from the
-/// system's random hasher seeds) and written, readable by this account
-/// only. A file of another length is left alone and `None` returned.
+/// The secret in `dir`: read if a whole one is there, else made from the
+/// system's random source and kept, readable by this account only. It is
+/// written under a name of its own and then given its place, so no
+/// program ever reads half of one; a file that does not hold one (cut
+/// short by a full disk or a crash, or something else's) is replaced.
+/// `None` when it can be neither read nor kept.
 pub(crate) fn install_key_in(dir: &Path) -> Option<[u8; 16]> {
-    use std::io::{Read, Write};
+    use std::io::Write;
     let path = dir.join(KEY_FILE);
-    let read = |path: &Path| -> Option<[u8; 16]> {
-        let mut bytes = Vec::new();
-        File::open(path).ok()?.read_to_end(&mut bytes).ok()?;
-        bytes.try_into().ok()
-    };
-    if path.exists() {
-        return read(&path);
+    let read = || -> Option<[u8; 16]> { std::fs::read(&path).ok()?.try_into().ok() };
+    if let Some(key) = read() {
+        return Some(key);
     }
     std::fs::create_dir_all(dir).ok()?;
-    let key = random_key();
+    let key: [u8; 16] = system_random()?;
+    let own: [u8; 8] = system_random()?;
+    let new = dir.join(format!("{KEY_FILE}.{:016x}", u64::from_be_bytes(own)));
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -129,34 +208,24 @@ pub(crate) fn install_key_in(dir: &Path) -> Option<[u8; 16]> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    match options.open(&path) {
-        Ok(mut file) => {
-            file.write_all(&key).ok()?;
-            file.sync_all().ok()?;
-            Some(key)
-        }
-        // Another program made it first: take its.
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => read(&path),
-        Err(_) => None,
+    let written = options
+        .open(&new)
+        .and_then(|mut file| file.write_all(&key).and_then(|()| file.sync_all()));
+    // A link fails where a file is, so of two programs starting at once
+    // the first one's secret stays and both read it. A rename replaces
+    // what is no secret, or serves where there are no hard links.
+    if written.is_ok() && (std::fs::hard_link(&new, &path).is_err() && read().is_none()) {
+        let _ = std::fs::rename(&new, &path);
     }
+    let _ = std::fs::remove_file(&new);
+    read()
 }
 
-fn random_key() -> [u8; 16] {
-    use std::hash::{BuildHasher, Hasher};
-    let half = || {
-        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-        h.write_u128(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos()),
-        );
-        h.finish().to_be_bytes()
-    };
-    let (a, b) = (half(), half());
-    let mut key = [0u8; 16];
-    key[..8].copy_from_slice(&a);
-    key[8..].copy_from_slice(&b);
-    key
+/// Bytes from the system's random source; `None` when it gives none.
+pub(crate) fn system_random<const N: usize>() -> Option<[u8; N]> {
+    let mut bytes = [0u8; N];
+    getrandom::fill(&mut bytes).ok()?;
+    Some(bytes)
 }
 
 /// The lasting identity for the card with hardware address `mac` in
@@ -361,8 +430,8 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
-    /// Review #157, finding 2: this account's secret is made once, kept
-    /// owner-only, read back the same, and changes the identity.
+    /// Review #157, finding 2, and #160, B5: this account's secret is made
+    /// once, kept owner-only, read back the same, and changes the identity.
     #[test]
     fn the_install_secret_is_made_once_and_kept() {
         let dir = scratch("key");
@@ -381,15 +450,66 @@ mod tests {
             identity_in_slot(MAC, 0, 0, Some(key)),
             identity_in_slot(MAC, 0, 0, None)
         );
-        assert_ne!(key, install_key_in(&scratch("key-other")).unwrap());
-        // A file of another length is not ours: left alone, not used.
-        let odd = scratch("key-odd");
-        std::fs::write(odd.join(KEY_FILE), b"short").unwrap();
-        assert_eq!(install_key_in(&odd), None);
-        assert_eq!(std::fs::read(odd.join(KEY_FILE)).unwrap(), b"short");
-        for d in [dir, scratch("key-other"), odd] {
-            std::fs::remove_dir_all(d).ok();
+        // Nothing but the secret is left behind.
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Review of #160, B5: a file cut short was read as "no secret" for
+    /// good, and the public key taken without a word.
+    #[test]
+    fn a_secret_cut_short_is_made_again() {
+        let dir = scratch("key-short");
+        for held in [&b""[..], b"short", &[7; 17]] {
+            std::fs::write(dir.join(KEY_FILE), held).unwrap();
+            let key = install_key_in(&dir).expect("made again");
+            assert_eq!(std::fs::read(dir.join(KEY_FILE)).unwrap(), key);
+            assert_eq!(install_key_in(&dir), Some(key));
         }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Programs starting at once end with one secret.
+    #[test]
+    fn programs_starting_at_once_share_one_secret() {
+        for round in 0..20 {
+            let dir = scratch(&format!("key-race-{round}"));
+            let keys: Vec<_> = std::thread::scope(|s| {
+                let all: Vec<_> = (0..8).map(|_| s.spawn(|| install_key_in(&dir))).collect();
+                all.into_iter().map(|t| t.join().unwrap()).collect()
+            });
+            assert!(keys[0].is_some());
+            assert!(keys.iter().all(|k| *k == keys[0]), "{keys:?}");
+            std::fs::remove_dir_all(dir).ok();
+        }
+    }
+
+    /// Review of #160, B5: one place for the whole machine, before the
+    /// account's.
+    #[test]
+    fn the_machines_id_comes_before_the_accounts_secret() {
+        let id = parse_machine_id("0123456789abcdef0123456789abcdef\n").unwrap();
+        assert_eq!(id[..4], [0x01, 0x23, 0x45, 0x67]);
+        assert_eq!(
+            parse_machine_id("{01234567-89AB-CDEF-0123-456789ABCDEF}"),
+            Some(id)
+        );
+        for none in [
+            "",
+            "uninitialized\n",
+            "0123456789abcdef0123456789abcde",
+            "0123456789abcdef0123456789abcdef0",
+            "00000000000000000000000000000000",
+        ] {
+            assert_eq!(parse_machine_id(none), None, "{none:?}");
+        }
+        assert_eq!(
+            choose_key(Some(id), || panic!("not looked at")),
+            (Some(id), IdentityKey::Machine)
+        );
+        let kept = Some([9; 16]);
+        assert_eq!(choose_key(None, || kept), (kept, IdentityKey::Account));
+        assert_eq!(choose_key(None, || None), (None, IdentityKey::Public));
     }
 
     #[test]

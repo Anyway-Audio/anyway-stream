@@ -483,7 +483,7 @@ fn address_made_for(machine: &[u8; 16], interface: &str) -> [u8; 6] {
 /// I/O Registry's `IOPlatformExpertDevice`, the Hardware UUID that
 /// System Information shows); `None` if the system does not give it.
 #[cfg(target_os = "macos")]
-fn machine_uuid() -> Option<[u8; 16]> {
+pub(crate) fn machine_uuid() -> Option<[u8; 16]> {
     let mut id = [0u8; 16];
     let wait = libc::timespec {
         tv_sec: 1,
@@ -3283,7 +3283,7 @@ mod tests {
                         mac,
                         0,
                         0,
-                        crate::identity_claim::install_key(),
+                        crate::identity_claim::install_key().0,
                     )
                 });
                 println!(

@@ -684,9 +684,9 @@ pub enum PtpEvent {
     },
     /// Another clock was heard using this clock's identity, and this clock
     /// took a new one, with random bits ([`ClockConfig::renew_identity`]),
-    /// then listened again before serving. At most once a back-off of
-    /// 1 min doubling to 1 h; between, it stops serving until the other is
-    /// silent ([`NotServing::IdentityClash`]).
+    /// then listened again before serving. Once in a run: whatever carries
+    /// the new identity afterwards is forged, dropped and counted
+    /// ([`ClockStatus::forged_announces`]).
     IdentityRenewed {
         /// The identity given up.
         from: ClockIdentity,
@@ -903,6 +903,17 @@ impl AllowedGrandmasters {
         &self.ids[..self.len as usize]
     }
 
+    /// Those listed in the form IEEE 1588-2008 gave an identity: a
+    /// hardware address with FF-FE in the middle. An Anyway clock no
+    /// longer has one (since 0.1.0-beta.8), so if it is meant, the list
+    /// refuses it; another maker's clock may well have one still.
+    pub fn old_form(&self) -> impl Iterator<Item = ClockIdentity> + '_ {
+        self.as_slice()
+            .iter()
+            .copied()
+            .filter(|id| id.0[3..5] == [0xff, 0xfe])
+    }
+
     /// Whether `id` is listed.
     pub fn contains(&self, id: ClockIdentity) -> bool {
         self.as_slice().contains(&id)
@@ -1082,7 +1093,9 @@ pub struct ClockConfig {
     pub utc_offset_valid: bool,
     /// Whether this clock takes a new identity when another clock is heard
     /// using its own (see [`PtpEvent::IdentityRenewed`]): for an identity
-    /// this program made, not one an operator gave. Off by default; on in
+    /// this program made, not one an operator gave. Not done while this
+    /// clock has an allow-list ([`ClockConfig::allowed_grandmasters`]), as
+    /// other clocks' lists would refuse the new one. Off by default; on in
     /// [`crate::ptp_service`] unless `PtpConfig::identity` is given.
     pub renew_identity: bool,
     /// currentUtcOffset announced when serving (TAI − UTC, seconds):
@@ -1786,6 +1799,10 @@ pub struct ClockStatus {
     /// one port identity that no single master sends
     /// ([`PtpEvent::MasterContested`]).
     pub master_contested: u64,
+    /// Announces dropped because they carry this clock's identity after it
+    /// drew that at random ([`PtpEvent::IdentityRenewed`]): nobody else has
+    /// it, so they are forged. The clock goes on as if they had not come.
+    pub forged_announces: u64,
     /// Changes of the path delay beyond the lock bound, each withdrawing
     /// the lock ([`PtpEvent::PathDelayChanged`], at most one in 10 s): a
     /// climbing count means a path delay that wanders (some Wi-Fi).
@@ -1933,7 +1950,8 @@ pub struct OrdinaryClock {
     own_time: ClockModel,
     /// The last time followed, to carry on from when taking over.
     followed_time: Option<ClockModel>,
-    /// The UTC offset of the last leader followed that stated it valid.
+    /// The UTC offset the leader followed states as valid, kept while its
+    /// time is carried on; `None` while serving on this clock's own time.
     leader_utc_offset: Option<i16>,
     /// The last time given by [`OrdinaryClock::clock`], and whether it is
     /// giving one now.
@@ -1987,8 +2005,12 @@ pub struct OrdinaryClock {
     held: bool,
     /// Clashes that have cleared, which varies the wait after the next.
     clashes_cleared: u64,
-    /// How often a new identity may be taken after a clash.
-    renewals: anyway_conformance::identity::DuplicateBackoff,
+    /// Whether this clock's identity is one it drew at random after a
+    /// clash ([`PtpEvent::IdentityRenewed`]): once in a run, since what
+    /// carries that one is then forged.
+    renewed: bool,
+    /// See [`ClockStatus::forged_announces`].
+    forged_announces: u64,
     /// Mixed from the seed time, to vary waits between clocks.
     seed: u64,
     listen_until: Option<i64>,
@@ -2012,6 +2034,9 @@ pub struct OrdinaryClock {
     /// Announces in a row from the master followed naming an unlisted
     /// grandmaster.
     unlisted_in_a_row: Option<InARow>,
+    /// The same for Announces naming this clock as grandmaster
+    /// ([`OrdinaryClock::named_as_grandmaster`]).
+    naming_us_in_a_row: Option<InARow>,
     /// The step held by the step guard.
     step_hold: Option<StepHold>,
     /// Set by [`OrdinaryClock::accept_step`] until the next time given is
@@ -2153,7 +2178,8 @@ impl OrdinaryClock {
             guard: ServeGuard::default(),
             held: false,
             clashes_cleared: 0,
-            renewals: anyway_conformance::identity::DuplicateBackoff::new(),
+            renewed: false,
+            forged_announces: 0,
             seed: mix(own_time.ptp_ref as u64 ^ config.sequence_seed),
             listen_until: None,
             next_announce: 0,
@@ -2167,6 +2193,7 @@ impl OrdinaryClock {
             refused_said: VecDeque::new(),
             worse_in_a_row: None,
             unlisted_in_a_row: None,
+            naming_us_in_a_row: None,
             step_hold: None,
             step_accepted: false,
             given_grandmaster: None,
@@ -2184,6 +2211,10 @@ impl OrdinaryClock {
     /// - Any other (a number it never sent, or different content under one
     ///   it sent lately) is a sign of another clock with the same identity;
     ///   [`CLASH_EVIDENCE`] of them within [`CLASH_WINDOW_NS`] make a clash.
+    ///   Unless this clock drew its identity at random after an earlier one:
+    ///   nobody else can have that (one chance in 2^40), so it is forged,
+    ///   dropped as IEEE 1588-2019 9.3.2.5 a) drops what this port sent,
+    ///   and counted.
     fn heard_own_identity(&mut self, buf: &[u8], sequence: u16, now_ns: i64) {
         let hash = announce_hash(buf);
         match self.announced.iter().find(|(sent, _)| *sent == sequence) {
@@ -2195,6 +2226,10 @@ impl OrdinaryClock {
                     return;
                 }
             }
+        }
+        if self.renewed {
+            self.forged_announces += 1;
+            return;
         }
         self.twin_heard.push_back(now_ns);
         // Only whether CLASH_EVIDENCE arrived within the window, and when
@@ -2210,8 +2245,13 @@ impl OrdinaryClock {
             self.twin_heard.pop_front();
         }
         if !self.clash && self.twin_heard.len() >= CLASH_EVIDENCE {
-            if self.config.renew_identity && self.renewals.may_change(now_ns) {
-                self.renew_identity(now_ns);
+            // With an allow-list the network goes by identities it was
+            // told: every other clock's list would refuse a new one, and
+            // each would then lead beside this one.
+            if self.config.renew_identity
+                && self.config.allowed_grandmasters.is_none()
+                && self.renew_identity(now_ns)
+            {
                 return;
             }
             self.clash = true;
@@ -2221,22 +2261,22 @@ impl OrdinaryClock {
 
     /// Takes a new identity after a clash: an ELI on the same
     /// Administrator CID as the one given up (3A-A3-F8 if that was none),
-    /// with 40 random bits, so twins part and a forger cannot foresee it;
-    /// then listens again before serving.
-    fn renew_identity(&mut self, now_ns: i64) {
+    /// with 40 bits from the system's random source, so twins part and a
+    /// forger cannot foresee it; then listens again before serving. Not
+    /// done (`false`) when the system gives no random bits.
+    fn renew_identity(&mut self, now_ns: i64) -> bool {
         use anyway_conformance::identity::{from_random, AdministratorCid};
-        use std::hash::{BuildHasher, Hasher};
+        let Some(bits) = crate::identity_claim::system_random() else {
+            return false;
+        };
         let from = self.config.identity.clock;
         let cid = AdministratorCid::from_octets([from.0[0], from.0[1], from.0[2]])
             .unwrap_or(AdministratorCid::Cid3aa3f8);
-        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
-        hasher.write_u64(self.seed ^ now_ns as u64);
-        let bits = hasher.finish().to_be_bytes();
-        let to = ClockIdentity(from_random(cid, [bits[0], bits[1], bits[2], bits[3], bits[4]]).0);
+        let to = ClockIdentity(from_random(cid, bits).0);
         self.config.identity.clock = to;
         self.follower.set_identity(self.config.identity);
         self.peer_delay.set_identity(self.config.identity);
-        self.renewals.changed(now_ns);
+        self.renewed = true;
         self.twin_heard.clear();
         self.announced.clear();
         if self.role == Role::Master {
@@ -2244,6 +2284,7 @@ impl OrdinaryClock {
         }
         self.listen_until = Some(now_ns.saturating_add(self.config.listen_ns()));
         self.push(now_ns, PtpEvent::IdentityRenewed { from, to });
+        true
     }
 
     /// Whether a sign of a twin arrived within [`CLASH_CLEAR_NS`].
@@ -2256,9 +2297,6 @@ impl OrdinaryClock {
     /// Ends a clash once the twin has been silent for [`CLASH_CLEAR_NS`],
     /// and has the clock listen again, for longer by a wait of its own.
     fn clear_clash(&mut self, now_ns: i64) {
-        if !self.clash {
-            self.renewals.quiet(now_ns);
-        }
         if !self.clash || self.twin_heard_lately(now_ns) {
             return;
         }
@@ -2272,14 +2310,23 @@ impl OrdinaryClock {
 
     /// Whether `announce`, sent by `sender`, is better than this clock's
     /// own data set D0, by the data set comparison of IEEE 1588-2019 9.3.4
-    /// in full (Figures 34 and 35; 9.3.3 compares D0 with Ebest so): an
-    /// Announce naming this clock as grandmaster is compared by
-    /// stepsRemoved and port identities, not by the figures it states, so
-    /// a relay announcing this clock's old figures never wins over it.
-    /// Figure 35's errors are not better.
+    /// (Figures 34 and 35), as 9.3.3 compares D0 with Ebest. D0's sender
+    /// and receiver are this clock with port number 0 (9.3.4, Table 29).
+    ///
+    /// One naming this clock as grandmaster is never better: it can only
+    /// say what this clock itself says, relayed, or be forged, and Figure
+    /// 35 alone would prefer it at equal steps from a lower port. Such an
+    /// Announce does not come this far when heard
+    /// ([`OrdinaryClock::named_as_grandmaster`]).
     fn better_than_own(&self, announce: &Announce, sender: PortIdentity) -> bool {
+        if announce.grandmaster == self.config.identity.clock {
+            return false;
+        }
         let own = self.own_announce();
-        let me = self.config.identity;
+        let me = PortIdentity {
+            clock: self.config.identity.clock,
+            port: 0,
+        };
         matches!(
             crate::follower::compare_data_sets(
                 crate::follower::DataSet {
@@ -2627,6 +2674,11 @@ impl OrdinaryClock {
             Message::Announce(announce) => {
                 let status = self.follower.status();
                 let from_master = status.master == Some(header.source);
+                if announce.grandmaster == self.config.identity.clock {
+                    self.named_as_grandmaster(&header, from_master, rx_local_ns);
+                    self.update_role(rx_local_ns);
+                    return out;
+                }
                 if !self.allowed(announce.grandmaster) {
                     if from_master {
                         self.master_announces_withheld += 1;
@@ -2653,6 +2705,12 @@ impl OrdinaryClock {
                     }
                     self.update_role(rx_local_ns);
                     return out;
+                }
+                if self
+                    .naming_us_in_a_row
+                    .is_some_and(|row| row.port == header.source)
+                {
+                    self.naming_us_in_a_row = None;
                 }
                 if self
                     .unlisted_in_a_row
@@ -2787,6 +2845,37 @@ impl OrdinaryClock {
         out
     }
 
+    /// An Announce from another port naming this clock as grandmaster: a
+    /// boundary clock that follows it, or a forgery. Never followed, for
+    /// the clock would follow itself, whether or not it may serve and
+    /// whatever the allow-list. The master followed, or the one waiting to
+    /// take over, saying so is left: at the second in a row, so that one
+    /// forged Announce changes nothing (SMPTE ER 1009 5.11), or at the
+    /// first where the election acts at the first.
+    fn named_as_grandmaster(&mut self, header: &Header, from_master: bool, now_ns: i64) {
+        self.guard.forget_port(header.source);
+        if from_master {
+            self.master_announces_withheld += 1;
+        }
+        if !from_master && self.follower.candidate_port() != Some(header.source) {
+            return;
+        }
+        let in_a_row = count_in_a_row(
+            &mut self.naming_us_in_a_row,
+            header.source,
+            header.sequence_id,
+        );
+        if in_a_row < ANNOUNCES_IN_A_ROW && self.config.election.second_worse {
+            return;
+        }
+        self.naming_us_in_a_row = None;
+        if from_master {
+            self.leave_master(now_ns);
+        } else {
+            self.follower.forget_candidate();
+        }
+    }
+
     /// Hands a link delay the peer delay mechanism measured to the
     /// follower, as its path delay.
     fn take_link_delay(&mut self) {
@@ -2838,9 +2927,7 @@ impl OrdinaryClock {
         let following = self.follower.status().state != LockState::NoMaster;
         if following {
             if let Some(quality) = self.follower.grandmaster_quality() {
-                if quality.utc_offset_valid {
-                    self.leader_utc_offset = Some(quality.utc_offset);
-                }
+                self.leader_utc_offset = quality.utc_offset_valid.then_some(quality.utc_offset);
             }
         }
         // A better clock heard lately may have just taken over from a
@@ -2883,6 +2970,9 @@ impl OrdinaryClock {
             if let Some(time) = self.followed_time.take() {
                 self.own_time = time;
                 carried_on = true;
+            } else {
+                // Its own time: no leader's offset goes with it.
+                self.leader_utc_offset = None;
             }
             self.next_announce = now_ns;
             self.next_sync = now_ns;
@@ -3134,6 +3224,11 @@ impl OrdinaryClock {
         self.note_followed(now_ns);
         self.follower.leave_master(now_ns);
         self.worse_in_a_row = None;
+    }
+
+    /// The allow-list now ([`ClockConfig::allowed_grandmasters`]).
+    pub fn allowed_grandmasters(&self) -> Option<AllowedGrandmasters> {
+        self.config.allowed_grandmasters
     }
 
     /// Sets the allow-list ([`ClockConfig::allowed_grandmasters`]) from now
@@ -3613,6 +3708,7 @@ impl OrdinaryClock {
             duplicate_syncs: self.follower.duplicate_syncs(),
             delay_resps_refused: self.follower.delay_resps_refused(),
             master_contested: self.follower.master_contested(),
+            forged_announces: self.forged_announces,
             path_delay_changes: self.path_delay_changes,
             grandmaster_quality: match self.role {
                 Role::Follower => self.follower.grandmaster_quality(),
@@ -6227,11 +6323,9 @@ mod tests {
     /// Review M1 and the #157 duplicate rule: a clock whose identity this
     /// program made takes a new one, random, when a twin is heard, and
     /// serves under it once it has listened; a forger repeating the old
-    /// identity then changes nothing. One who follows each new identity
-    /// gets at most one change a back-off (1 min doubling to 1 h): 7 in
-    /// the first two hours, and silence between.
+    /// identity then changes nothing, nor does one who follows the new one.
     #[test]
-    fn a_twin_makes_a_clock_take_a_new_identity_at_a_bounded_rate() {
+    fn a_twin_makes_a_clock_take_a_new_identity_once() {
         let (mut master, mut now, announced) = serve_hearing_itself(1, 13);
         master.config.renew_identity = true;
         let old = master.identity();
@@ -6269,29 +6363,64 @@ mod tests {
         );
         assert_eq!(master.identity(), new);
 
-        // A forger that follows each new identity, an Announce a second.
-        let mut changes = 0;
+        // A forger that follows the new identity too, an Announce a second
+        // for two hours (review of #160, B2: this kept the clock out for
+        // three). An identity drawn at random is nobody else's, so what
+        // carries it is forged: dropped, counted, and the clock serves on.
         let mut sequence = other.wrapping_add(100);
         let start = now;
         while now - start < 7_200_000_000_000 {
-            let before = master.identity();
             sequence = sequence.wrapping_add(1);
-            master.handle_message(&announce_as(before, sequence), now);
+            master.handle_message(&announce_as(new, sequence), now);
             idle(&mut master, &mut now, 1_000_000_000);
-            if master.identity() != before {
-                changes += 1;
-            }
+            assert!(master.status().serving(), "after {} s", (now - start) / S);
         }
-        assert!(changes <= 7, "{changes} changes in two hours");
-        // Off (an identity given): today's rule, no change.
-        let (mut given, mut now, announced) = serve_hearing_itself(1, 13);
-        let id = given.identity();
-        let other = announced.last().unwrap().wrapping_add(1_000);
-        given.handle_message(&announce_as(id, other), now);
-        idle(&mut given, &mut now, 500_000_000);
-        given.handle_message(&announce_as(id, other.wrapping_add(1)), now);
-        assert_eq!(given.identity(), id);
-        assert_eq!(given.status().not_serving, Some(NotServing::IdentityClash));
+        assert_eq!(master.identity(), new);
+        assert_eq!(master.status().forged_announces, 7_200);
+        // Off (an identity given), or with an allow-list: today's rule, no
+        // change.
+        for listed in [false, true] {
+            let (mut given, mut now, announced) = serve_hearing_itself(1, 13);
+            if listed {
+                given.config.renew_identity = true;
+                given.config.allowed_grandmasters = Some(AllowedGrandmasters::new(&[]).unwrap());
+            }
+            let id = given.identity();
+            let other = announced.last().unwrap().wrapping_add(1_000);
+            given.handle_message(&announce_as(id, other), now);
+            idle(&mut given, &mut now, 500_000_000);
+            given.handle_message(&announce_as(id, other.wrapping_add(1)), now);
+            assert_eq!(given.identity(), id);
+            assert_eq!(given.status().not_serving, Some(NotServing::IdentityClash));
+        }
+    }
+
+    /// Review of #160, B3: a leader's UTC offset is announced only while
+    /// its time is carried on, and only the last leader's.
+    #[test]
+    fn a_leaders_utc_offset_is_forgotten_with_its_time() {
+        let announced = |clock: &OrdinaryClock| clock.own_announce().utc_offset;
+        // A leader stating 99, followed but never locked to (no Syncs):
+        // when it goes, the clock serves on its own time.
+        let mut network = Network::new(vec![clock(1, true, 2, 1_000), clock(2, true, 200, 5_000)]);
+        network.clocks[0].config.utc_offset = 99;
+        network.no_sync = vec![0];
+        network.run(12.0);
+        assert_eq!(network.role(1), Role::Follower);
+        network.running[0] = false;
+        network.run(80.0);
+        assert_eq!(network.role(1), Role::Master);
+        assert!(!all_events(&network.clocks[1]).contains(&PtpEvent::Serving { carried_on: true }));
+        assert_eq!(announced(&network.clocks[1]), UTC_OFFSET_S);
+
+        // A leader that says its offset is valid, then one that does not.
+        let mut network = Network::new(vec![clock(1, true, 2, 1_000), clock(2, true, 200, 5_000)]);
+        network.clocks[0].config.utc_offset = 36;
+        network.run(20.0);
+        assert_eq!(announced(&network.clocks[1]), 36);
+        network.clocks[0].config.utc_offset_valid = false;
+        network.run(5.0);
+        assert_eq!(announced(&network.clocks[1]), UTC_OFFSET_S);
     }
 
     #[test]
@@ -8820,7 +8949,9 @@ mod tests {
         /// make it follow its own time.
         #[test]
         fn an_announce_naming_this_clock_as_grandmaster_never_unseats_it() {
-            for steps in [1u16, 5] {
+            // Steps 0 from a port below this one's: Figure 35 alone would
+            // prefer it (review of #160, B1).
+            for steps in [0u16, 1, 5] {
                 let mut network = Network::new(vec![clock(1, true, 200, 1_000)]);
                 network.run(7.0);
                 assert_eq!(network.role(0), Role::Master);
@@ -8845,6 +8976,114 @@ mod tests {
                 assert_eq!(network.role(0), Role::Master, "steps {steps}");
                 assert!(network.clocks[0].status().serving());
             }
+        }
+
+        /// Review of #160: random Announces among two clocks. Whatever is
+        /// sent, no clock ever follows itself (by the port it follows or the
+        /// grandmaster that port names); and when the noise stops, one clock
+        /// leads and the other follows it.
+        #[test]
+        fn random_announces_never_make_a_clock_follow_itself_nor_leave_two_leaders() {
+            // More by hand: ANYWAY_STREAM_ELECTION_WORLDS=3000, in release.
+            let worlds = std::env::var("ANYWAY_STREAM_ELECTION_WORLDS")
+                .map_or(30u64, |n| n.parse().expect("a number"));
+            let mut followed_a_forgery = 0;
+            for world in 0..worlds {
+                let mut state = 0x5eed_0000 + world;
+                let mut draw = move |below: u64| {
+                    state = mix(state.wrapping_add(0x9e37_79b9_7f4a_7c15));
+                    state % below
+                };
+                let election = match world % 3 {
+                    0 => Election::ANYWAY,
+                    1 => Election::STANDARD,
+                    _ => Election::new(draw(2) == 0, draw(2) == 0, draw(2) == 0),
+                };
+                let clocks: Vec<OrdinaryClock> = [1u8, 2]
+                    .map(|last| {
+                        let mut c = config(last, true, 100 + 50 * last);
+                        c.election = election;
+                        c.renew_identity = world % 2 == 0;
+                        if world % 5 == 4 {
+                            c.allowed_grandmasters = allow(&[identity(1).clock, identity(2).clock]);
+                        }
+                        OrdinaryClock::new(c, ClockModel::fixed(0, i64::from(last) * 1_000 * S))
+                    })
+                    .into();
+                let mut network = Network::new(clocks);
+                network.echo = true;
+                network.run(draw(20) as f64);
+                let check = |network: &Network, at: &str| {
+                    for (i, clock) in network.clocks.iter().enumerate() {
+                        let own = clock.identity().clock;
+                        let status = clock.follower.status();
+                        assert_ne!(
+                            status.master.map(|m| m.clock),
+                            Some(own),
+                            "{world} {at} {i}"
+                        );
+                        assert_ne!(
+                            status.announce.map(|a| a.grandmaster),
+                            Some(own),
+                            "world {world}, {at}: clock {i} follows itself"
+                        );
+                    }
+                };
+                // A few attackers keep their identity long enough to qualify.
+                for step in 0..300 {
+                    let ids = [
+                        network.clocks[0].identity().clock,
+                        network.clocks[1].identity().clock,
+                        ClockIdentity([0; 8]),
+                        ClockIdentity([0xff; 8]),
+                        foreign_identity(draw(3) as u8),
+                    ];
+                    let source = PortIdentity {
+                        clock: ids[draw(5) as usize],
+                        port: draw(3) as u16,
+                    };
+                    let bytes = announce_as(source, draw(65_536) as u16);
+                    let (header, message) = ptp::parse(&bytes).unwrap();
+                    let Message::Announce(mut announce) = message else {
+                        unreachable!()
+                    };
+                    let edge = |v: u64| [0u8, 1, 128, 254, 255][v as usize % 5];
+                    announce.grandmaster = ids[draw(5) as usize];
+                    announce.steps_removed = [0, 0, 1, 2, 254, 255][draw(6) as usize];
+                    announce.priority1 = edge(draw(5));
+                    announce.clock_class = edge(draw(5));
+                    announce.clock_accuracy = edge(draw(5));
+                    announce.priority2 = edge(draw(5));
+                    announce.variance = draw(65_536) as u16;
+                    let bytes = ptp::write(&header, &Message::Announce(announce)).unwrap();
+                    for to in 0..2 {
+                        if draw(4) > 0 {
+                            deliver_to(&mut network, to, &bytes);
+                            check(&network, "on arrival");
+                        }
+                    }
+                    network.run(draw(10) as f64 / 10.0);
+                    check(&network, &format!("step {step}"));
+                    followed_a_forgery += u32::from(network.clocks.iter().any(|c| {
+                        c.follower.status().master.is_some_and(|m| {
+                            network.clocks.iter().all(|other| other.identity() != m)
+                        })
+                    }));
+                }
+                // Quiet: every hold and time-out ends, then one leads.
+                network.run(200.0);
+                check(&network, "after");
+                assert_eq!(masters(&network), 1, "world {world}: {election:?}");
+                let leader = usize::from(network.role(1) == Role::Master);
+                assert_eq!(network.role(1 - leader), Role::Follower, "world {world}");
+                assert_eq!(
+                    network.clocks[1 - leader].follower.status().master,
+                    Some(network.clocks[leader].identity()),
+                    "world {world}"
+                );
+            }
+            // The noise was worth something: forged leaders were followed.
+            assert!(followed_a_forgery > 50, "{followed_a_forgery}");
         }
 
         /// IEEE 1588-2019 9.3.3, as written (`ptp.two-worse-announces`
