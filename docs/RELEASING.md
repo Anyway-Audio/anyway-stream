@@ -365,7 +365,11 @@ Existing tags stay as they are: unsigned, immutable.
   be active before a release is tagged.
 - **Pinned:** the Rust toolchain (`RUST_TOOLCHAIN` in `release.yml`; move
   it in a pull request, whose dry run builds with it), the macOS runner
-  (`macos-26`) and the Linux ones (`ubuntu-22.04`) by image version, the
+  (`macos-26-intel`, `MAC_BUILD_RUNNER` in `release.yml`: an Intel Mac of GitHub's that
+  builds for Apple silicon across, since GitHub started no Apple silicon Mac for this
+  repository on 2026-12-22; the command is run by the job "install.sh on ..." on an Apple
+  silicon Mac that only tests, `MAC_TEST_RUNNER`; to go back, write `macos-26` in that one
+  line) and the Linux ones (`ubuntu-22.04`) by image version, the
   actions by commit, the crates by `Cargo.lock`. Each archive's SHA-256 and
   `SHA256SUMS`'s own pass from job to job as job outputs and are compared
   with the files. Not pinned: the tools on GitHub's runner images, and the
