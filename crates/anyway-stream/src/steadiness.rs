@@ -200,9 +200,9 @@ impl Residuals {
     }
 }
 
-/// How exactly this clock stamps what it sends: each send is stamped at
-/// the middle of the call that made it, so it can be off by up to half the
-/// call ([`crate::ordinary_clock::OrdinaryClock::sent_between`]). Kept for
+/// How exactly this clock stamps what it sends: a send the kernel does not
+/// stamp is taken at the middle of the call that made it, so it can be off
+/// by up to half the call ([`crate::ordinary_clock::OrdinaryClock::sent_between`]). Kept for
 /// the last [`MAX_DEPARTURES`] sends, Delay_Reqs while following, Syncs
 /// while serving.
 #[derive(Debug, Clone, Default)]
@@ -219,6 +219,18 @@ impl Departures {
         while self.squares.len() > MAX_DEPARTURES {
             self.squares.pop_front();
         }
+    }
+
+    /// Whether any send remembered was stamped, by the kernel (length 0),
+    /// not timed by its call.
+    pub(crate) fn any_stamped(&self) -> bool {
+        self.squares.contains(&0.0)
+    }
+
+    /// Whether as many sends as are remembered were all timed by their
+    /// call alone.
+    pub(crate) fn none_stamped(&self) -> bool {
+        self.squares.len() >= MAX_DEPARTURES && !self.any_stamped()
     }
 
     /// The mean square of half a send, s²: a bound on the variance of the

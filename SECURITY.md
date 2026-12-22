@@ -17,7 +17,10 @@ your own network's addresses, host names and clock identities first.
 ## In scope
 
 - Every parser fed by the network: RTP, SDP, SAP, PTP, RTSP, DNS and
-  multicast DNS, in `anyway-stream-proto`, `anyway-dns` and `anyway-stream`.
+  multicast DNS, in `anyway-stream` and in the crates it reads them with,
+  `anyway-stream-proto` and `anyway-dns` (those two are in Anyway Base's
+  repository, https://github.com/Anyway-Audio/anyway-base; a report here or
+  there reaches the same maintainer).
 - Anything reachable from the local network while an `anyway` command
   runs: a panic, a hang, unbounded memory or CPU, reading or writing
   outside a buffer, or a packet that makes Anyway Stream send what it should
@@ -37,6 +40,13 @@ than the rules say) are in scope.
 
 Anyway Stream is alpha. Only the latest published version of each crate, and
 `main`, receive fixes; there are no backports.
+
+## Checking a download
+
+Every file of a release made after 0.1.0-beta.7 has a build attestation, which says that this
+repository's release workflow built it: [docs/verifying-downloads.md](docs/verifying-downloads.md)
+says how to check one, what the install script checks by itself, and what is still trusted. A
+release file that fails that check is a security report.
 
 ## What to expect
 

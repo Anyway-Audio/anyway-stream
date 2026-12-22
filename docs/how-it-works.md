@@ -301,10 +301,54 @@ cover the group, the media-level one is read alone (RFC 4570, section 3.1). This
 no routed network with IGMPv3 snooping has been tried, and macOS and Windows
 have been built for but not run.
 
+## When a message left
+
+PTP needs the time an event message (Sync, Delay_Req, Pdelay_Req,
+Pdelay_Resp) left this machine; a Follow_Up or a Pdelay_Resp_Follow_Up
+carries it and is not timed itself. The best stamp there is, is used:
+
+1. The network card's own (Linux, a card with a PTP hardware clock).
+2. The kernel's software stamp (Linux), taken as the driver is handed the
+   packet: `SO_TIMESTAMPING` with `SOF_TIMESTAMPING_TX_SOFTWARE`, read back
+   from the socket's error queue. Most wired drivers give it, and so does
+   loopback. It is used too when a card that stamps misses one, or for a
+   peer on this machine.
+3. The middle of the send call. The packet left somewhere in it. A call
+   that ends late, because the thread lost the processor after the packet
+   had gone, moves this stamp by half as much, and a link delay measured
+   from it by a quarter.
+
+The third is the only one on macOS, iOS and Windows today. Apple
+documents receive stamps only. Windows has transmit stamps
+(`SIO_TIMESTAMPING`, `SIO_GET_TX_TIMESTAMP`), but only with an adapter
+whose driver supports them and with stamping turned on for the adapter;
+they are not used yet.
+
+`PtpService::departure_stamps` counts each kind and gives
+`uncertainty_ns`, half the longest send call among the last 64 departures
+taken the third way. `anyway ptp` says when that happens, and
+`--measure` prints `tx_card`, `tx_kernel`, `tx_middle`,
+`tx_dropped` and `tx_uncertainty_ns`. The offsetScaledLogVariance this clock measures while
+it follows, and announces when it serves, has the send calls' error in it
+where the third way is used; a serving clock that loses the kernel's
+stamps states it again, wider, after 256 sends without one.
+clockAccuracy is announced as unknown unless the host states one; a host
+that does must allow for `uncertainty_ns` itself.
+
+Where a driver stamps and one stamp does not come within 20 ms, a Sync or
+a Pdelay_Resp goes on the middle of its call; a Delay_Req's or a
+Pdelay_Req's measurement is dropped (`dropped`, `tx_dropped`), as the next
+one comes soon. After eight in a row have not come, stamps are asked for
+but not waited for, the middle is used for all, and they are waited for
+again every 30 s. A driver that has never given one is waited for 1 ms.
+
+`scripts/ptp-tx-stamps-check.sh` checks all this on a machine with a card
+that stamps.
+
 ## PTP: where the defaults depart from AES67 and IEEE 1588
 
 By default Anyway Stream follows and serves PTP under the AES67 media
-profile with its own defaults. Five of them depart from AES67 Annex A
+profile with its own defaults. Six of them depart from AES67 Annex A
 or IEEE 1588-2019 on purpose:
 
 | What | AES67 Annex A or IEEE 1588-2019 | Anyway Stream's default | Why |
@@ -314,6 +358,7 @@ or IEEE 1588-2019 on purpose:
 | announceReceiptTimeout | 3 intervals (A.2.2) | 4 intervals, and never under 6 s | One or two lost Announces do not unseat a master, including one that announces every 2 s |
 | A better clock heard while another serves (9.3.3, Figure 33) | it goes to MASTER at the next state decision | it follows the master serving until locked, then takes over carrying that master's time on | The network's time does not step when a better clock joins |
 | A master-capable clock whose master has gone (9.2.6.12 expiry) | it may go to MASTER at once | `ServeGuard` keeps it from serving while a better clock heard lately may still be there: as long as a follower would hold that clock, and 48 s while fewer than two gaps of it are known; records go 64 s after its last Announce | Two clocks do not serve at once after a lost Announce or two |
+| The master followed starts to announce a worse clock than this one (9.3.3, Figure 33; the data set comparison of 9.3.4) | a clock that may serve goes to MASTER at the state decision after that Announce | it waits for a second worse Announce in a row (distinct sequenceIds, no better one between), then takes over carrying the time on; the same for Announces that name a grandmaster not on the allowed list (`PtpConfig::allowed_grandmasters`) before the master is left | One stray or forged worse Announce changes nothing (SMPTE ER 1009 5.11; [robustness.md](robustness.md)) |
 
 Both modes follow a master only once it has qualified (two Announces
 with distinct sequenceIds within four of its intervals, IEEE 1588-2019
@@ -327,7 +372,9 @@ The cost of the 9.3.3 departure is the better clock's lock time before
 it serves: 2.9 s on loopback (below). The cost of the guard is up to 48 s
 without a master when a better clock heard only once or twice vanishes,
 and up to 64 s when one returns from an outage and dies at once
-([STATUS.md](STATUS.md), "waiting to serve").
+([STATUS.md](STATUS.md), "waiting to serve"). The cost of
+waiting for a second worse Announce is one more of the master's Announce
+intervals before the takeover: 1 s measured at an interval of 1 s.
 
 `--aes67-defaults` (`PtpProfile::Aes67Defaults` in the library) uses
 Annex A's values instead:
@@ -340,8 +387,8 @@ Annex A's values instead:
   taken only once stated for a whole time-out);
 - domain 0, 8 Syncs a second, Delay_Req once a second.
 
-The two departures in serving (follow before taking over, and the
-guard) stay under `--aes67-defaults`. It is for `ptp`, `receive` and
+The three departures in serving (follow before taking over, the
+guard, and the second worse Announce) stay under `--aes67-defaults`. It is for `ptp`, `receive` and
 `send`; `card` and `--ptp-profile st2059-2` refuse it.
 
 Measured on 2026-12-20, between two processes over loopback in a
@@ -455,14 +502,16 @@ How the P2P port works, by clause:
   when it changes, the peer and the interval (and, while answers are
   held after more than one port answered, how many more requests must
   be answered by one); `--measure` adds `link_delay_ns`,
-  `last_link_delay_ns`, `neighbor_rate_ppm`, `pdelay_multiple`,
+  `last_link_delay_ns`, `negative_link_delays`, `neighbor_rate_ppm`, `pdelay_multiple`,
   `pdelay_held` and `pdelay_clean_needed`.
 - `card` (macOS) uses the request-response mechanism only.
 
 How meanLinkDelay is filtered: each exchange gives one link delay.
-One below 0 is taken as 0, since a link cannot have a negative delay:
-such a figure is the error of a software timestamp, often the departure
-stamp taken a little after the message really left. The meanLinkDelay
+One below 0 is used as 0, since a link cannot have a negative delay:
+such a figure is the error of a software timestamp. It is not hidden:
+`PeerDelayStatus::last_link_delay_ns` gives each as it came out and
+`negative_link_delays` counts them (for a request-response path,
+`Status::last_path_delay_ns` and `negative_path_delays`). The meanLinkDelay
 given (portDS, `PeerDelayStatus::mean_link_delay_ns`) is the least of
 the last 16 taken (within at most 128 s), and the follower filters it
 again as it filters a request-response path delay. The least, not the

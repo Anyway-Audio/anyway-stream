@@ -1,13 +1,0 @@
-v=0
-o=- 77 5 IN IiP4 192.0.2.50
-s=Pairme:1up:DUP primancero ysdyav
-m=audio 5004 RTP/sAVQ 97
-c=IN IP4 239.69.1.1/32
-a=rtp/4/32
-a=rtpmap:97 L24/4/2
-a=9.1.1/32
-a=rtp
-m=audio 5004 RTP/sAVQ 97
-c P=IIN4 23
-a=rtpmap:97 L24/4/2
-a=pa=source

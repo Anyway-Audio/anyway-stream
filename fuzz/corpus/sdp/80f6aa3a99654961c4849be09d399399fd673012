@@ -1,6 +1,0 @@
-v=0
-o=-< 77 5 IN IP4 192.
-a=ptime
-a=r4/48000/2
-a=ptime:qmax:97 L24/47999/2
-a=ptime

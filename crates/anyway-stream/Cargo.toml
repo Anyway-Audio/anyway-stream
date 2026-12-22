@@ -12,12 +12,17 @@ categories.workspace = true
 readme = "../../README.md"
 
 [dependencies]
-anyway-stream-proto = { path = "../anyway-stream-proto", version = "=0.1.0-beta.7" }
+# The next three come from Anyway Base
+# (https://github.com/Anyway-Audio/anyway-base), the repository of the
+# crates the Anyway products share. They are taken by an ordinary
+# requirement, never `=`: Anyway Base's API only grows within 0.1 (its CI
+# checks it), so this crate, Anyway Control and Anyway Route can each be
+# built against any release of it. 0.1.0-beta.8 is the first release from
+# there, and the first with the peer delay messages this crate uses.
+anyway-stream-proto = "0.1.0-beta.8"
 # Its socket driver, for RAVENNA browsing over multicast DNS.
-anyway-dns = { path = "../anyway-dns", version = "=0.1.0-beta.4", features = ["std"] }
+anyway-dns = { version = "0.1.0-beta.8", features = ["std"] }
 # The clock servos of `anyway phc sys` and `anyway phc gnss` (phc_tools).
-# From Anyway Base (https://github.com/Anyway-Audio/anyway-base), where the
-# crate now lives; the adaptive servo is first in 0.1.0-beta.8.
 anyway-ptp-servo = "0.1.0-beta.8"
 socket2 = { version = "0.5", features = ["all"] }
 if-addrs = "0.16"
@@ -96,6 +101,10 @@ required-features = ["test-hooks"]
 
 [[test]]
 name = "ptp_sys"
+required-features = ["test-hooks"]
+
+[[test]]
+name = "wire_marking"
 required-features = ["test-hooks"]
 
 [[test]]

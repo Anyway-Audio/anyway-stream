@@ -1,7 +1,0 @@
-v=0
-o=- 77 5 ININ IP4 192.p.
-a=group:DUP prisecondary
-m=audio 3205 AVP 97
-=mediaclk:di2
-a=rtpmap:97 L24/48000
-a=ptime:1	

@@ -1,5 +1,0 @@
-v=0
-o=- 5 7 IO IP4 /1
-m=audio 5004 RAP 98100.9
-a=rtpmap:98 /24/48000/8
-a=ftpmap:100 rw/9000
