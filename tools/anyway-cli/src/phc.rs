@@ -32,12 +32,12 @@ pub enum PhcCommand {
 /// The servos of anyway-ptp-servo.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum ServoArg {
-    /// A Kalman filter (the default, but for `anyway phc sys`).
+    /// A Kalman filter (the default).
     Kalman,
     /// A PI servo, as linuxptp's default one behaves.
     Pi,
-    /// A bank of Kalman filters that finds the clock's wander itself
-    /// (the default of `anyway phc sys`; no --oscillator needed).
+    /// A bank of Kalman filters that finds the clock's wander itself (on
+    /// trial; no --oscillator needed).
     Adaptive,
 }
 
@@ -116,8 +116,8 @@ pub struct SysArgs {
     /// Stop after this many seconds (default: until Ctrl-C)
     #[arg(long)]
     seconds: Option<f64>,
-    /// The servo. adaptive (the default) needs no --oscillator
-    #[arg(long, value_enum, default_value_t = ServoArg::Adaptive)]
+    /// The servo. adaptive is on trial: it needs no --oscillator
+    #[arg(long, value_enum, default_value_t = ServoArg::Kalman)]
     servo: ServoArg,
     /// The system clock's oscillator, for the Kalman servo's model:
     /// crystal (measured on a Raspberry Pi 5), tcxo, ocxo (typical
@@ -604,7 +604,7 @@ mod tests {
     }
 
     #[test]
-    fn sys_defaults_to_the_adaptive_servo_and_the_narrowest_bracket() {
+    fn sys_defaults_to_the_kalman_servo_and_the_narrowest_bracket() {
         use clap::Parser;
         #[derive(Parser)]
         struct Cli {
@@ -617,7 +617,7 @@ mod tests {
         };
         assert_eq!(
             sys(&["x", "sys", "--phc", "0"]),
-            (ServoArg::Adaptive, EstimatorArg::Narrowest)
+            (ServoArg::Kalman, EstimatorArg::Narrowest)
         );
         assert_eq!(
             sys(&[

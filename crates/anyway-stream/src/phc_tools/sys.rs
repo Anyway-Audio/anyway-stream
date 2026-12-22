@@ -739,7 +739,7 @@ mod tests {
 
     #[test]
     fn the_adaptive_servo_follows_a_wandering_crystal_more_closely_than_pi() {
-        // The same clocks, with no model given: phc sys's default servo
+        // The same clocks, with no model given: the servo on trial
         // (11/41 ns median/p99 against PI's 13/47 when written).
         let (mut adaptive, mut pi) = ((0.0, 0.0), (0.0, 0.0));
         for seed in 1..=8 {

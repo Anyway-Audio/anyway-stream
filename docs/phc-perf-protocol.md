@@ -242,11 +242,11 @@ Configurations (`--configs`):
 | Name | Command | What it compares |
 |---|---|---|
 | `l1` | `phc2sys -s PHC -c CLOCK_REALTIME -O -37 -R 1 -N 5 -m -q` | phc2sys's defaults |
-| `a1` | `anyway phc sys --phc PHC --utc-offset 37` | ours, defaults (adaptive servo, 1 s, narrowest of 5) |
+| `a1` | `anyway phc sys --servo adaptive --phc PHC --utc-offset 37` | ours, with the servo on trial (1 s, narrowest of 5) |
 | `l8` | phc2sys with `-R 8` | phc2sys reading as often as `a8` |
-| `a8` | ours with `--interval 0.125` | the rate lever |
-| `a8m` | ours with `--interval 0.125 --samples 24 --estimator mean` | rate and the mean of the brackets |
-| `k1` | ours with `--servo kalman` | the default before 2026-12-22 |
+| `a8` | `a1` with `--interval 0.125` | the rate lever |
+| `a8m` | `a1` with `--interval 0.125 --samples 24 --estimator mean` | rate and the mean of the brackets |
+| `k1` | ours without `--servo` | our defaults (the Kalman servo, 1 s, narrowest of 5) |
 | `p1` | ours with `--servo pi` | should match `l1`: a check of the bench itself |
 
 Each round runs every configuration once, in an order rotated by one
@@ -279,7 +279,7 @@ offsets made from the mean of its brackets (less judge noise, if step 1
 found the brackets independent).
 
 What counts as beating phc2sys: at the same read rate (`a1` against
-`l1`, `a8` against `l8`) and at each program's defaults (`a1` against
+`l1`, `a8` against `l8`) and at each program's defaults (`k1` against
 `l1`), a lower pooled p99 and p99.9, with every run's p99 under
 phc2sys's median run's, no worse median, and no slower settling. The
 judge's noise is common to both and narrows the gap: compare the "RMS
@@ -315,9 +315,10 @@ crashed, a time daemon ran beside it, or its judge has fewer than 95 %
 of its readings, and then its whole round is left out and that is said.
 
 *Added after H1 was judged (undecided), before H2:* the servo was
-changed (it takes a narrow bracket as a warning), tuned on the six runs
-and on H1. By the paragraph above it is a new servo, and H2 alone tests
-it: Anyway Base 4dc11f6c (use its `anyway-servo` for A.2). The second
+changed (it takes a narrow bracket as a warning, and after an independent
+review its handling of outliers was mended), tuned on the six runs and
+on H1. By the paragraph above it is a new servo, and H2 alone tests
+it: Anyway Base 2be5d29a (use its `anyway-servo` for A.2). The second
 judge's phase was moved from 0.5 to 0.56 s. The questions, the figures
 and the limits are unchanged.
 
@@ -352,7 +353,10 @@ set cannot answer B.
 * *Undecided*: anything else. It is reported as undecided, not as a near
   pass, and the next set is judged alone by the same rule.
 
-If A fails, `anyway phc sys` defaults to `--servo pi`. While A is
+(*Also added after H1:* the adaptive servo is not the default meanwhile;
+the Kalman servo stays it, as it was. The next sentence says what a
+failure does to that.) If A fails, `anyway phc sys` defaults to `--servo
+pi`. While A is
 undecided, the adaptive servo is not called better than phc2sys's. B
 passing on H1 alone does not change the default: that waits for H2.
 

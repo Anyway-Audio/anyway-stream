@@ -20,4 +20,4 @@ categories = ["multimedia::audio", "network-programming"]
 # Nothing here can be released while this stands. To take it out: delete
 # this, the same lines in fuzz/Cargo.toml, and allow-git in deny.toml.
 [patch.crates-io]
-anyway-ptp-servo = { git = "https://github.com/Anyway-Audio/anyway-base", rev = "4dc11f6c0c167aeb926a1328e2142ba8a10a085d" }
+anyway-ptp-servo = { git = "https://github.com/Anyway-Audio/anyway-base", rev = "2be5d29aa3e0f59a520d65e7b16c8615bbd557b5" }

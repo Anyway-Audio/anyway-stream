@@ -15,7 +15,7 @@ dependencies = [
 [[package]]
 name = "anyway-ptp-servo"
 version = "0.1.0-beta.8"
-source = "git+https://github.com/Anyway-Audio/anyway-base?rev=4dc11f6c0c167aeb926a1328e2142ba8a10a085d#4dc11f6c0c167aeb926a1328e2142ba8a10a085d"
+source = "git+https://github.com/Anyway-Audio/anyway-base?rev=2be5d29aa3e0f59a520d65e7b16c8615bbd557b5#2be5d29aa3e0f59a520d65e7b16c8615bbd557b5"
 
 [[package]]
 name = "anyway-stream"

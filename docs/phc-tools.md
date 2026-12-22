@@ -14,9 +14,9 @@ without a card clock (ptp4l -S's role), see [ptp-sys.md](ptp-sys.md).
 They are written from the kernel's interface (`linux/ptp_clock.h`,
 Documentation/driver-api/ptp.rst), the NMEA 0183 sentence formats and the
 documented behaviour of linuxptp's programs (their manual pages), not from
-linuxptp's code. The servos are `anyway-ptp-servo`'s (`adaptive` by
-default for `sys`, Kalman for `gnss`; `--servo pi` for one that behaves
-as linuxptp's default PI servo). The
+linuxptp's code. The servos are `anyway-ptp-servo`'s (Kalman by
+default, `--servo pi` for one that behaves as linuxptp's default PI servo,
+and `--servo adaptive`, on trial). The
 cores do no I/O and are tested with synthetic readings, pulses and
 sentences (`crates/anyway-stream/src/phc_tools`).
 
@@ -41,16 +41,13 @@ sudo anyway phc sys --phc eth0            # or /dev/ptp0, or 0
   `scripts/phc-read-noise.py` measures on a card
   ([phc-perf-protocol.md](phc-perf-protocol.md), step 1). Until it has
   been, the default stays the narrowest.
-* The servo, by default `adaptive` (anyway-ptp-servo's `AdaptiveServo`):
-  a bank of Kalman filters, from an OCXO's wander to a hot Pi's, steering
-  from whichever has lately predicted the readings best, so no
-  `--oscillator` is needed and a clock whose frequency changes suddenly
-  is followed. In two recorded runs of a Raspberry Pi 5 with such a
-  change (2026-12-21, 1 Hz, replayed), the Kalman servo with the crystal
-  model had a p99 of 130 and 160 ns, phc2sys's PI servo 92 and 59, and
-  this one 83 and 56 (anyway-ptp-servo's RESULTS.md, "The system
-  clock", in Anyway Base).
-  `--servo kalman` and `--servo pi` are the others.
+* The servo is the Kalman servo by default. `--servo adaptive`
+  (anyway-ptp-servo's `AdaptiveServo`) is on trial: a bank of Kalman
+  filters, from an OCXO's wander to well beyond a hot Pi's, steering from
+  whichever has lately predicted the readings best, so it needs no
+  `--oscillator` and follows a clock whose rate moves. It becomes the
+  default only if a run it was not tuned on supports it
+  ([phc-perf-protocol.md](phc-perf-protocol.md), "The held-out check").
 * Steers the system clock through `clock_adjtime`: the frequency each
   update (at most 500 ppm, the kernel's limit), and a step when the first
   offset is beyond 20 µs (as phc2sys). At the start it cancels an offset
@@ -58,7 +55,7 @@ sudo anyway phc sys --phc eth0            # or /dev/ptp0, or 0
   still on, as the kernel takes `ADJ_OFFSET` only then; a note gives the
   offset it found) and then turns the PLL off, so that only its frequency
   moves the clock. When it stops it leaves the holdover frequency set.
-* With `--servo kalman`, the Kalman servo models the clocks as uncompensated crystals
+* The Kalman servo models the clocks as uncompensated crystals
   (random-walk FM 3 × 10⁻⁹ at 1 s, white FM 1 × 10⁻⁹), not with the
   servo crate's defaults, which assume a frequency sixty times steadier
   and let the offset wander by hundreds of ns on a Raspberry Pi 5 (see

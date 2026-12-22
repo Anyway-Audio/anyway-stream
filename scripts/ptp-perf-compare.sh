@@ -17,10 +17,10 @@
 # order rotated by one each round so that none always goes first):
 #   l1   phc2sys -R 1 -N 5 (its defaults)
 #   l8   phc2sys -R 8 -N 5
-#   a1   anyway phc sys (its defaults: adaptive servo, 1 s, 5 samples)
-#   a8   anyway phc sys --interval 0.125
-#   a8m  anyway phc sys --interval 0.125 --samples 24 --estimator mean
-#   k1   anyway phc sys --servo kalman (the default before 2026-12-22)
+#   a1   anyway phc sys --servo adaptive (1 s, 5 samples)
+#   a8   anyway phc sys --servo adaptive --interval 0.125
+#   a8m  anyway phc sys --servo adaptive --interval 0.125 --samples 24 --estimator mean
+#   k1   anyway phc sys (its defaults: Kalman servo, 1 s, 5 samples)
 #   p1   anyway phc sys --servo pi (should match l1: a check of the bench)
 # Default: l1,a1,l8,a8,a8m; 3 rounds of 900 s each (3 h 45 min).
 #
@@ -231,9 +231,9 @@ run() {
   case "$2" in
     l1) $prefix phc2sys -s "$phc" -c CLOCK_REALTIME -O "-$utc" -R 1 -N 5 -m -q > "$out/$tag.self.txt" 2>&1 & ;;
     l8) $prefix phc2sys -s "$phc" -c CLOCK_REALTIME -O "-$utc" -R 8 -N 5 -m -q > "$out/$tag.self.txt" 2>&1 & ;;
-    a1) $prefix "$anyway" phc sys --phc "$phc" --utc-offset "$utc" > "$out/$tag.self.txt" 2>&1 & ;;
-    a8) $prefix "$anyway" phc sys --phc "$phc" --utc-offset "$utc" --interval 0.125 > "$out/$tag.self.txt" 2>&1 & ;;
-    a8m) $prefix "$anyway" phc sys --phc "$phc" --utc-offset "$utc" --interval 0.125 \
+    a1) $prefix "$anyway" phc sys --servo adaptive --phc "$phc" --utc-offset "$utc" > "$out/$tag.self.txt" 2>&1 & ;;
+    a8) $prefix "$anyway" phc sys --servo adaptive --phc "$phc" --utc-offset "$utc" --interval 0.125 > "$out/$tag.self.txt" 2>&1 & ;;
+    a8m) $prefix "$anyway" phc sys --servo adaptive --phc "$phc" --utc-offset "$utc" --interval 0.125 \
            --samples 24 --estimator mean > "$out/$tag.self.txt" 2>&1 & ;;
     k1) $prefix "$anyway" phc sys --phc "$phc" --utc-offset "$utc" --servo kalman > "$out/$tag.self.txt" 2>&1 & ;;
     p1) $prefix "$anyway" phc sys --phc "$phc" --utc-offset "$utc" --servo pi > "$out/$tag.self.txt" 2>&1 & ;;
