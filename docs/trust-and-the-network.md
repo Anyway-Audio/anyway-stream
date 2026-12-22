@@ -51,7 +51,8 @@ grandmaster being followed (the owner's decision, 2026-12-20; the best
 clock leads by default):
 
 - **An allow-list of grandmasters** (`PtpConfig::allowed_grandmasters`,
-  `PtpService::set_allowed_grandmasters`; against a rogue leader, SMPTE
+  `PtpService::set_allowed_grandmasters`, `anyway ptp sys
+  --ptp-allowed-grandmaster`; against a rogue leader, SMPTE
   ER 1009 5.2 and 5.11). An Announce naming any other grandmaster is
   refused: that clock never qualifies, is not followed, and does not keep
   this clock from serving. This clock's own identity always counts as

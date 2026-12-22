@@ -125,9 +125,23 @@ synchronised all the while. Measured in simulation at the defaults:
 9.45 s in a first day (one hop and the drift allowed), about 257 s in
 30 days, about 52 minutes in a year. The guard bounds the rate, not the
 total. Only an allow-list of grandmasters bounds the total; it is the
-stronger guard where the grandmasters are known. The library has one
-(`PtpConfig::allowed_grandmasters`, which `PtpSysOptions::ptp` carries);
-the command has no option for it yet.
+stronger guard where the grandmasters are known:
+
+    anyway ptp sys --ptp-allowed-grandmaster 00-1D-C1-FF-FE-12-34-56
+
+Give each grandmaster's clock identity as the status line prints it
+(`leader=`; `:` or nothing between the bytes is read too), by repeating
+the option or with commas, 64 at most. Start once with `--observe` and
+no list to read the identities off the status line. An Announce that
+names any other grandmaster is then dropped before anything reads it:
+that clock is never a leader here, and a note names it (once, and again
+no sooner than a minute later). With every listed grandmaster gone the
+clock holds over; it does not fall back to an unlisted one.
+
+What the list does not do: PTP is not authenticated, so a clock that
+copies a listed identity is taken for it. The list stops a
+misconfigured or unknowing clock, and one that does not know which
+identities are listed; the step guard above still bounds the rest.
 
 After the machine sleeps, the limit is raised once by what a hardware
 clock may have drifted in the time slept, taken as 100 ppm (0.36 s for
