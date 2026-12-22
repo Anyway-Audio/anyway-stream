@@ -33,8 +33,8 @@ Added with it, for NTP:
   `..SysConfig::default()` no longer builds (a breaking change to
   `anyway-stream`'s API, allowed before the release candidates).
   `SysConfig::ntp(poll_s)` gives NTP's settings: UTC, software stamps, a
-  step only on the first decision and only past 128 ms, holdover after
-  three polls.
+  step only on the first decision and only past 125 ms (RFC 5905
+  s11.2.3, `STEPT`), holdover after three polls.
 - `SysSync::set_interval` and `interval_s`: NTP's poll interval changes.
 - `Method::Ntp` and `Method::Pps`, readings from an NTP exchange and a
   pulse per second.

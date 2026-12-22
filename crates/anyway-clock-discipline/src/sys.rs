@@ -159,15 +159,15 @@ impl SysConfig {
     /// The settings for an NTP client polling every `poll_s` seconds: the
     /// system clock's own timescale (UTC), software stamps, the servo set
     /// for NTP's polls ([`Tuning::Ntp`]), a step only on the first
-    /// decision and only past 128 ms (NTP's step threshold, RFC 5905
-    /// section 11.3 `STEPT`), locked within 1 ms, and holdover after
+    /// decision and only past 125 ms (NTP's step threshold, RFC 5905
+    /// section 11.2.3 `STEPT`), locked within 1 ms, and holdover after
     /// three polls without an answer.
     pub fn ntp(poll_s: f64) -> SysConfig {
         let d = SysConfig::default();
         SysConfig {
             timescale: Timescale::Utc,
             steps: StepPolicy {
-                first_step_threshold_ns: 128_000_000.0,
+                first_step_threshold_ns: 125_000_000.0,
                 step_threshold_ns: 0.0,
                 ..d.steps
             },
