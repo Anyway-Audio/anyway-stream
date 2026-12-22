@@ -92,6 +92,13 @@ dependencies and MSRV only),
 The two Mac crates also differ from the old ones (rename, layout version 2,
 licence), so they take the next alpha numbers, as the project manager ruled.
 
+`anyway-conformance` (`crates/anyway-conformance`, the conformance switch's
+registry, parser and resolver) is on its own version line, as
+`anyway-dns` is, because Anyway Clock, Control and Route are to pin it too.
+It starts at 0.1.0-alpha.1 and is not on crates.io yet; its first publish
+waits for the owner. Until then it is left out of the semver check
+(scripts/semver-report.sh).
+
 Not published (`publish = false`): `anyway-bench`, `anyway-card-plugin`,
 `anyway-card-tool`.
 
@@ -104,22 +111,25 @@ Cargo.toml files:
 2. `anyway-stream-proto`: on `anyway-dns`.
 3. `anyway-ptp-servo`: depends on none of the project's crates (first
    published at the next release: a new name on crates.io).
-4. `anyway-stream`: on `anyway-stream-proto`, `anyway-dns` and `anyway-ptp-servo`.
-5. `anyway-stream-audio`: on `anyway-stream`.
-6. `anyway-card-layout`: on none (from macos-driver/).
-7. `anyway-card`: on `anyway-card-layout` (from macos-driver/).
-8. `anyway-card-bridge`: on `anyway-stream`, and on `anyway-card` on macOS.
-9. `anyway-cli`: on `anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge`,
+4. `anyway-conformance`: depends on none of the project's crates (a new
+   name on crates.io, on its own version line; not published until the
+   owner says so). Nothing depends on it yet.
+5. `anyway-stream`: on `anyway-stream-proto`, `anyway-dns` and `anyway-ptp-servo`.
+6. `anyway-stream-audio`: on `anyway-stream`.
+7. `anyway-card-layout`: on none (from macos-driver/).
+8. `anyway-card`: on `anyway-card-layout` (from macos-driver/).
+9. `anyway-card-bridge`: on `anyway-stream`, and on `anyway-card` on macOS.
+10. `anyway-cli`: on `anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge`,
    and on `anyway-card` on macOS.
 
-Steps 6 and 7 depend on nothing in 1 to 5 and may go first, but must be
-on crates.io before 8. A crate whose version did not change is skipped:
+Steps 7 and 8 depend on nothing in 1 to 6 and may go first, but must be
+on crates.io before 9. A crate whose version did not change is skipped:
 its pin already names a published version. Cargo resolves every
 dependency, the macOS-only ones included, when it packages a crate on
 Linux, so the bridge and the command cannot be packaged until the
 `anyway-card` they pin is on crates.io. The macos-driver
 crates (`anyway-card-layout`, `anyway-card`) are published from a Mac, and
-steps 7 and 8 are best run there too; 0.1.0-alpha.3 published the Mac crates
+steps 8 and 9 are best run there too; 0.1.0-alpha.3 published the Mac crates
 from Linux with `--no-verify`.
 
 ## The `=` pins
@@ -503,7 +513,8 @@ workflow names it, so the environment comes before the crates.io publishers.
    `<that email> <contents of paradiso_signing.pub>` and
    `git config gpg.ssh.allowedSignersFile <that file>`.
 5. crates.io, after the first publish of each name (next section) and after
-   step 1: add the trusted publisher to each of the eight crates, as in
+   step 1: add the trusted publisher to each of the published crates
+   (`anyway-conformance` too, once first published), as in
    "Publishing from CI" (owner `Anyway-Audio`).
 
 ## First publish of the `anyway-*` names (B4)

@@ -22,6 +22,9 @@
 #                       it re-exports ServoKind; until its first version is
 #                       on crates.io its check cannot run, a warning only)
 #   anyway-card-layout  default features (macos-driver/'s workspace)
+# Not checked yet: anyway-conformance, which has no version on crates.io
+# to check against (a check that cannot run fails the job); add
+# `check anyway-conformance --default-features` after its first publish.
 # Not checked: anyway-card (macOS only; it does not build here),
 # anyway-card-bridge (never published), anyway-cli (a program, no
 # library), and the `test-hooks` / `test-support` features, which are not

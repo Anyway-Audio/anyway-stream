@@ -1,0 +1,21 @@
+[package]
+name = "anyway-conformance"
+description = "Anyway's conformance switch: the registry of departures from the standards (clause numbers only), the setting's parser and printer, the resolver, the PTP parameter constraints, and clockIdentity from the IEEE 802 local address plan. no_std, no dependencies."
+# Edition 2024 here, ahead of the workspace's 2021 (owner rule 2026-12-20:
+# one MSRV, 1.95, and edition 2024 with it).
+edition = "2024"
+license.workspace = true
+# Its own version line, like anyway-dns: Anyway Clock, Control and Route
+# are to pin it too. Alpha until its API has met its first users (the
+# design's phases 2 to 5). Not on crates.io yet: the owner's OK first.
+version = "0.1.0-alpha.1"
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords = ["aes67", "ptp", "conformance", "aes70", "no-std"]
+categories = ["network-programming", "no-std"]
+readme = "README.md"
+
+# None, by design: the crate builds for small devices and for WASM (the
+# page parses and resolves with the same code).
+[dependencies]

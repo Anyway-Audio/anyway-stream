@@ -13,6 +13,33 @@ under them and stay as written.
 
 ## Unreleased
 
+### Added: `anyway-conformance`, the conformance switch's shared crate (phase 1)
+
+A new crate, on its own version line (0.1.0-alpha.1) and not on
+crates.io yet. Nothing uses it yet, so no behaviour changes. It holds what
+every Anyway product is to share for the switch of
+docs/design/conformance.md, "a global with individual overrides":
+
+- `DEPARTURES`, the registry: the 34 departures against the current
+  editions (23 on by default, 9 opt-ins, 2 modes outside any claim), the
+  4 older-edition rows, the 12 shortfalls and 5 recorded choices, each
+  with its ID, kind, clauses (numbers only), our default, the standard's
+  and the reason.
+- `Spec`: the setting's text (`strict,ptp.serve-hold=on`), parsed and
+  printed canonically; an unknown name is refused with the nearest one.
+- `Setting` merges the sources (built-in default, the product's file,
+  old flags, `--conformance`, a change at run time, refused when
+  `--conformance` pinned the setting), and `resolve` gives the
+  departures active, the residual ones strict cannot turn off yet, and
+  each refused flag in one message shape naming every clause.
+- `ptp`: the PTP defaults and ranges of AES67-2023 Annex A, ST 2059-2:2021
+  and the IEEE 1588-2019 default profiles, and the conflict between two
+  strict standards on one PTP instance.
+- `identity`: clockIdentity as an ELI-48 from an IEEE 802-2024 8.4
+  Administrator CID plus two octets (IEEE 1588-2019 7.5.2.2.2.2), from a
+  SipHash-2-4 of the interface address, stable with no stored state, with
+  the duplicate rule.
+
 ### Added: `anyway ptp sys`, the system clock on a PTP leader's time (ptp4l's role)
 
 `anyway-stream` and the `anyway` command. Linux only.
