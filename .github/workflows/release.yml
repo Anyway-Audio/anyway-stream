@@ -61,17 +61,21 @@ env:
   # The Rust toolchain every released command is built with (docs/RELEASING.md,
   # "Binaries"): moved by a pull request, whose dry run builds with it.
   RUST_TOOLCHAIN: "1.100.1"
-  # The Macs, named here and nowhere else (the job "version" hands the two names on, since
+  # The Macs, named here and nowhere else (the job "version" hands the names on, since
   # `runs-on` cannot read `env`).
-  # MAC_BUILD_RUNNER builds the Mac command: one of GitHub's own machines, named by its
-  # version. An Intel one for now, building for Apple silicon (aarch64-apple-darwin) across:
-  # GitHub starts no Apple silicon Mac for this repository (2026-12-22). To go back, write
-  # macos-26 here; the step that depends on the machine asks `uname -m`.
-  # MAC_TEST_RUNNER only tests what was built (it installs the archive and runs the command,
-  # which an Intel Mac cannot): an Apple silicon Mac, thrown away after the job. It builds
-  # nothing that is released and reads no secret.
+  # MAC_BUILD_RUNNER builds the Mac command: one of GitHub's own machines,
+  # named by its version. THE SWITCH is this one line: `macos-26` is an Apple silicon Mac,
+  # `macos-26-intel` an Intel one that builds for Apple silicon (aarch64-apple-darwin)
+  # across, for when GitHub starts no Apple silicon Mac for this repository (2026-12-22).
+  # Every step that depends on the machine asks `uname -m`.
+  # The Mac that only tests what was built (it installs it and runs it) is MAC_TEST_RUNNER.
+  # An Intel Mac cannot run an Apple silicon program, so with an Intel MAC_BUILD_RUNNER the
+  # tests go to MAC_TEST_RUNNER_FOR_INTEL_BUILD instead: an Apple silicon Mac that is not
+  # GitHub's, thrown away after the job. It builds nothing that is released and reads no
+  # secret.
   MAC_BUILD_RUNNER: macos-26-intel
-  MAC_TEST_RUNNER: warp-macos-26-arm64-6x
+  MAC_TEST_RUNNER: macos-latest
+  MAC_TEST_RUNNER_FOR_INTEL_BUILD: warp-macos-26-arm64-6x
 
 jobs:
   version:
@@ -113,7 +117,12 @@ jobs:
           echo "prerelease=$prerelease" >>"$GITHUB_OUTPUT"
           # The Macs (the workflow's env, above), for the jobs' `runs-on`.
           echo "mac_build_runner=$MAC_BUILD_RUNNER" >>"$GITHUB_OUTPUT"
-          echo "mac_test_runner=$MAC_TEST_RUNNER" >>"$GITHUB_OUTPUT"
+          case "$MAC_BUILD_RUNNER" in
+            *-intel) mac_test_runner=$MAC_TEST_RUNNER_FOR_INTEL_BUILD ;;
+            *) mac_test_runner=$MAC_TEST_RUNNER ;;
+          esac
+          echo "mac_test_runner=$mac_test_runner" >>"$GITHUB_OUTPUT"
+          echo "the Mac files are built on $MAC_BUILD_RUNNER and tried on $mac_test_runner"
           echo "version $version, pre-release $prerelease, event $EVENT"
 
   build:
@@ -332,7 +341,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The Mac is MAC_TEST_RUNNER (the workflow's env): an Apple silicon one, since the
+        # The Mac is the one that tests (the workflow's env): an Apple silicon one, since the
         # command is for Apple silicon.
         os: [ubuntu-22.04, ubuntu-22.04-arm, "${{ needs.version.outputs.mac_test_runner }}"]
     env:
