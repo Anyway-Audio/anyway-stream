@@ -134,6 +134,7 @@ is open, and it does not claim the media profile of Annex A.
 - `anyway ptp sys --ptp-allowed-grandmaster` departs from IEEE 1588-2019
   9.3 (`ptp.leader-allow-list`), so `strict` refuses it unless that
   departure is allowed.
+
 ### Changed: `receive --stream-clock` keeps its clock when the network's path changes
 
 This affects everyone who receives without PTP: `anyway receive
