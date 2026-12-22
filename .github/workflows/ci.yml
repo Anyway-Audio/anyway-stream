@@ -110,6 +110,13 @@ jobs:
         run: |
           cargo clippy -p anyway-stream --all-targets --features srtp -- -D warnings
           cargo test -p anyway-stream --features srtp --lib srtp::
+      # The stream analyzer's tap on a receive session, behind the feature
+      # `analyzer`, which is off by default: its lints, and its test (a
+      # group on loopback, time to live 0).
+      - name: Lints and tests, the analyzer's tap
+        run: |
+          cargo clippy -p anyway-stream --all-targets --features analyzer -- -D warnings
+          cargo test -p anyway-stream --features analyzer --lib a_tap_gives
       # The tests that send multicast (crates/anyway-stream/tests/sessions.rs)
       # are told to use the loopback interface: with the variable unset they
       # probe it and, if multicast does not work there, skip themselves and

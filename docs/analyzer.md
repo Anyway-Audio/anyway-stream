@@ -74,6 +74,51 @@ say so, `capture.cut_short` is true in JSON, and a warning goes to
 standard error. Only a file that breaks off before its first whole
 frame is an error.
 
+## A stream as it arrives: `--live`
+
+```sh
+anyway analyze --live mic1.sdp              # the stream this description names
+anyway analyze --live "Mic 1"               # a stream by its name, as `anyway discover` shows it
+anyway analyze --live --json --seconds 60 mic1.sdp
+```
+
+`--live` joins one stream as a receiver does and measures its packets as
+they come. It needs no capture and no privilege: it opens a socket and
+joins the group (on the interface `--interface` names; that join is all
+it sends). It plays nothing.
+
+It reports in windows (`--window <SECONDS>`, 10 unless set, 2 at least).
+At each whole window it prints one line (text) or the whole rolling
+report as one JSON object on one line (`--json`: the library's
+`LiveReport`); when it ends (Ctrl-C, or `--seconds <N>`) it prints the
+report once more: the totals since the start, what it could not see, and
+the last whole window as the report of a capture. A loss that falls
+between two windows is counted once, in the later one. `--strict` exits
+3 or 4 by the worst verdict of any window.
+
+What it cannot see this way, which a capture does, and the report says
+so each time:
+
+- PTP: no leader, intervals or path delay, and nothing of other hosts'
+  PTP. RTP timestamps are held against this machine's clock, and only
+  when you say what it is: `--capture-clock utc` on a machine whose
+  clock NTP or PTP keeps. Arrival less timestamp then holds that
+  clock's own error.
+- VLAN tags, DSCP and the time to live: the socket is not given them.
+- Every other stream, and packets from other sources to the same group.
+- Arrival times are the kernel's stamp on the socket where the system
+  gives one (Linux, macOS), which is later than a capture's by the
+  network stack's own delay; elsewhere they are taken when the program
+  reads the packet, and the report says the timing figures hold the
+  program's own scheduling.
+
+If this program falls behind (a machine short of time), the records it
+could not take are counted and the window they fell in is not judged: it
+never reports its own lateness as the stream's loss.
+
+One stream at a time: of a description of two legs (ST 2022-7) the
+first is measured. No packet within `--seconds` is an error (status 1).
+
 ## Reading the report
 
 ```text
@@ -232,6 +277,14 @@ fn worst(capture_file: &[u8]) -> Result<Level, Box<dyn std::error::Error>> {
     Ok(report.worst)
 }
 ```
+
+A receiver built on `anyway-stream` measures a stream it is receiving
+with the feature `analyzer`: `ReceiveSession::analyzer_tap(records)`
+gives the reading end of a tap that the receiving thread writes a
+record of every packet into (no lock, no allocation; a full tap drops
+the record and counts it), and `anyway_analyzer::live::LiveAnalyzer`
+turns the records into the rolling report. Anyway Route does this for
+each stream it receives.
 
 `Analyzer::datagram` takes UDP datagrams a program received itself
 (`Datagram::new`), with the time each came, so the same measurements can be made of live traffic

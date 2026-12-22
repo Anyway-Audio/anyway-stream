@@ -45,6 +45,8 @@
 #![deny(missing_docs)]
 
 pub mod am824;
+#[cfg(feature = "analyzer")]
+mod analyzer_tap;
 pub mod anchor;
 pub mod browse;
 pub mod capture;

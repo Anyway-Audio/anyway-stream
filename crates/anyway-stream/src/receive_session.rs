@@ -1375,6 +1375,10 @@ pub struct ReceiveSession {
     /// Each leg's failure, if it is failing (see [`ReceiveSession::health`]).
     failures: Arc<[Mutex<Option<String>>]>,
     last_packet: Arc<AtomicI64>,
+    /// Where [`ReceiveSession::analyzer_tap`] leaves a tap for the
+    /// receiving thread.
+    #[cfg(feature = "analyzer")]
+    analyzer: Arc<crate::analyzer_tap::Offer>,
     /// Packets left out for their source (see [`ReceiveSession::start_from`]).
     foreign: Arc<AtomicU64>,
     /// See [`ReceiveSession::dropped_descriptions`].
@@ -2073,6 +2077,8 @@ impl ReceiveSession {
             .collect::<Vec<_>>()
             .into();
         let last_packet = Arc::new(AtomicI64::new(NO_PACKET));
+        #[cfg(feature = "analyzer")]
+        let analyzer = Arc::new(crate::analyzer_tap::Offer::default());
         let foreign = Arc::new(AtomicU64::new(0));
         let realtime = Arc::new(AtomicU32::new(REALTIME_UNKNOWN));
         // A stream timed by PTP watches the record of sleeps its clock
@@ -2180,6 +2186,8 @@ impl ReceiveSession {
             let retire_on_exit = RetireOnExit(am824_status.clone());
             let failures = failures.clone();
             let last_packet = last_packet.clone();
+            #[cfg(feature = "analyzer")]
+            let mut analyzer = crate::analyzer_tap::Taken::new(analyzer.clone());
             let receiver = receiver.clone();
             let clock = clock.clone();
             let timing_now = timing_now.clone();
@@ -2563,12 +2571,27 @@ impl ReceiveSession {
                         // own clock says the time, and no transit is
                         // judged; by PTP, as ever.
                         let arrival_timed = clock.arrival.load(Ordering::Relaxed);
-                        let arrival_timestamp = if arrival_timed {
+                        let model = if arrival_timed {
                             recovered.clock()
                         } else {
                             clock.clock().filter(|_| clocked && !doubtful)
-                        }
-                        .map(|model| media.timestamp_at(model.ptp_ns(arrival)));
+                        };
+                        let arrival_timestamp =
+                            model.map(|model| media.timestamp_at(model.ptp_ns(arrival)));
+                        // Every packet of every leg, before the legs are
+                        // merged, for whoever asked to measure the
+                        // stream: its arrival on PTP time when this
+                        // session is timed by PTP and has that time.
+                        #[cfg(feature = "analyzer")]
+                        analyzer.packet(
+                            &buf[..length],
+                            read_from,
+                            legs.len() > 1,
+                            &received,
+                            model
+                                .filter(|_| !arrival_timed)
+                                .map(|model| model.ptp_ns(arrival)),
+                        );
                         // On two or more legs, only a packet's first copy
                         // goes on.
                         if let Some(merging) = &mut merging {
@@ -2730,6 +2753,8 @@ impl ReceiveSession {
             stop,
             failures,
             last_packet,
+            #[cfg(feature = "analyzer")]
+            analyzer,
             foreign,
             dropped_descriptions,
             refused_sources,
@@ -3023,6 +3048,29 @@ impl ReceiveSession {
             REALTIME_UNKNOWN => None,
             given => Some(given == 1),
         }
+    }
+
+    /// A tap of this stream's packets for `anyway_analyzer::live`: from
+    /// now on the receiving thread writes a record of every RTP packet
+    /// it reads, on every leg and before the legs are merged, into a
+    /// ring of `records` records, and the reader returned takes them
+    /// out (give it to a `LiveAnalyzer`, with one `Leg` for each leg of
+    /// this session, in their order). Writing a record takes no lock and
+    /// allocates nothing; when the ring is full the record is dropped
+    /// and counted, and the stream is received as ever.
+    ///
+    /// A record's arrival time is PTP time (`Record::on_ptp`) while the
+    /// session is timed by PTP and has its time, and this machine's
+    /// steady clock ([`crate::net::local_now_ns`]) otherwise. Its stamp
+    /// says whether the card, the kernel or this program timed it. DSCP
+    /// and the time to live are not given: the socket is not asked for
+    /// them. The payload's hash is taken only on a session of two or
+    /// more legs.
+    ///
+    /// A later call replaces the tap: the earlier reader gets no more.
+    #[cfg(feature = "analyzer")]
+    pub fn analyzer_tap(&self, records: usize) -> anyway_analyzer::live::TapReader {
+        self.analyzer.offer(records)
     }
 
     /// Packets left out because they came from another address than the
@@ -3331,6 +3379,108 @@ pub(crate) mod tests {
         packet.extend_from_slice(&ssrc.to_be_bytes());
         packet.resize(12 + 48 * 2 * 3, 0);
         packet
+    }
+
+    /// The analyzer's tap: every packet the session reads comes out of
+    /// it as a record, in order, and a tap asked for later replaces it.
+    /// Sends to a group on loopback with a time to live of 0.
+    #[cfg(feature = "analyzer")]
+    #[test]
+    fn a_tap_gives_a_record_of_every_packet_read() {
+        use anyway_analyzer::live::{Leg, LiveAnalyzer, LiveOptions, Stamp};
+        let interface = Ipv4Addr::LOCALHOST;
+        let mut stream = wide_stream(2);
+        stream.destination = Ipv4Addr::new(239, 69, 250, 13);
+        let session =
+            match ReceiveSession::start(interface, &stream, None, ReceiveOptions::default()) {
+                Ok(session) => session,
+                Err(error) => {
+                    eprintln!("no multicast here ({error}): skipped");
+                    return;
+                }
+            };
+        let socket = std::net::UdpSocket::bind((interface, 0)).unwrap();
+        let options = socket2::SockRef::from(&socket);
+        if options.set_multicast_if_v4(&interface).is_err()
+            || options.set_multicast_ttl_v4(0).is_err()
+        {
+            eprintln!("no multicast on loopback here: skipped");
+            return;
+        }
+        let to = (stream.destination, stream.port);
+        let wait = |packets: u64| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while session.counts().packets < packets && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        // Before any tap: nothing is kept for one asked for later.
+        for sequence in 0..10u16 {
+            socket.send_to(&packet(1, sequence), to).unwrap();
+        }
+        wait(10);
+        if session.counts().packets == 0 {
+            eprintln!("multicast on loopback is not delivered here: skipped");
+            return;
+        }
+        let mut reader = session.analyzer_tap(64);
+        for sequence in 10..30u16 {
+            socket.send_to(&packet(1, sequence), to).unwrap();
+        }
+        // Not RTP: read by the session, and no record of it.
+        socket.send_to(&[0u8; 4], to).unwrap();
+        wait(30);
+        let mut next = 10;
+        let mut last_arrival = i64::MIN;
+        while let Some(record) = reader.pop() {
+            assert_eq!(record.sequence, next);
+            assert_eq!((record.ssrc, record.payload_type, record.leg), (1, 97, 0));
+            assert_eq!(record.timestamp, u32::from(next) * 48);
+            assert_eq!(record.payload_len, 288);
+            // No PTP in this test: the session's own steady clock.
+            assert!(!record.on_ptp);
+            assert!(record.arrival_ns >= last_arrival);
+            assert!(crate::net::local_now_ns() - record.arrival_ns < 10_000_000_000);
+            if cfg!(target_os = "linux") {
+                assert_eq!(record.stamp, Stamp::Kernel);
+            }
+            last_arrival = record.arrival_ns;
+            next += 1;
+        }
+        assert_eq!(next, 30);
+        assert_eq!(reader.take_missed(), 0);
+
+        // A second tap replaces the first, and a live analyzer reads it.
+        let second = session.analyzer_tap(64);
+        let leg = Leg {
+            source: IpAddr::V4(interface),
+            destination: IpAddr::V4(stream.destination),
+            port: stream.port,
+        };
+        let mut live = LiveAnalyzer::new(second, &[leg], None, LiveOptions::default()).unwrap();
+        for sequence in (30..60u16).filter(|s| *s != 40) {
+            socket.send_to(&packet(1, sequence), to).unwrap();
+        }
+        wait(59);
+        assert_eq!(live.poll(), 29);
+        assert_eq!(reader.pop(), None);
+        let report = live.report();
+        assert_eq!(report.totals.packets, 29);
+        assert_eq!(report.totals.lost, 1);
+        // A full tap drops records and the stream is received as ever.
+        let mut small = session.analyzer_tap(2);
+        for sequence in 60..80u16 {
+            socket.send_to(&packet(1, sequence), to).unwrap();
+        }
+        wait(79);
+        assert_eq!(session.counts().packets, 79);
+        let mut kept = 0;
+        while small.pop().is_some() {
+            kept += 1;
+        }
+        assert_eq!(kept, 2);
+        assert_eq!(small.take_missed(), 18);
     }
 
     /// Sends on loopback from two addresses: run with the loopback PTP

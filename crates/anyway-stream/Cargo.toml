@@ -17,6 +17,10 @@ anyway-stream-proto = { path = "../anyway-stream-proto", version = "=0.1.0-beta.
 anyway-dns = { path = "../anyway-dns", version = "=0.1.0-beta.4", features = ["std"] }
 # The clock servos of `anyway phc sys` and `anyway phc gnss` (phc_tools).
 anyway-ptp-servo = { path = "../anyway-ptp-servo", version = "=0.1.0-beta.7" }
+# The stream analyzer's live tap (feature `analyzer`, off by default):
+# `ReceiveSession::analyzer_tap`. Anyway Base's, and not yet released
+# from there: taken from its repository until it is (docs/RELEASING.md).
+anyway-analyzer = { git = "https://github.com/Anyway-Audio/anyway-base", rev = "8a6fc9abf54fd64e36bc74149d26cadba8a68091", version = "0.1.0-beta.8", default-features = false, features = ["std"], optional = true }
 socket2 = { version = "0.5", features = ["all"] }
 if-addrs = "0.16"
 # The SRTP packet transform (feature `srtp`, off by default): AES-128-GCM
@@ -65,6 +69,10 @@ windows-sys = { version = "0.61", features = [
 # RAVENNA browser's multicast DNS, on other ports and a group of a test's
 # own. Not a stable interface, off by default, and not for library users.
 test-hooks = ["anyway-dns/test-hooks"]
+# `ReceiveSession::analyzer_tap`: a record of every packet a session
+# reads, for the stream analyzer to measure as it runs. Off by default:
+# a build without it has no code for it and no dependency.
+analyzer = ["dep:anyway-analyzer"]
 # Groundwork for authenticated audio: the SRTP packet transform
 # (src/srtp.rs), built and tested on its own. Nothing a user can reach
 # uses it yet; off by default, so the default build and its dependencies

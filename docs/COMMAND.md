@@ -602,6 +602,11 @@ check with the clause it is held against. Reads files only: no socket is
 opened, nothing goes on the network, and no interface is needed. The
 guide is [analyzer.md](analyzer.md).
 
+With `--live` the argument is a session description (an SDP file) or a
+stream's name, and the command joins that one stream on `--interface`
+and measures it as it arrives, with no capture and no privilege; it
+says what it cannot see that way.
+
 | Flag | Default | What it does |
 |---|---|---|
 | `--json` | off | The report as one JSON object on standard output. |
@@ -609,6 +614,9 @@ guide is [analyzer.md](analyzer.md).
 | `--capture-clock unknown\|utc\|ptp` | `unknown` | What the capture's timestamps are, used when the capture holds no PTP Sync. |
 | `--utc-offset <SECONDS>` | 37 | PTP time less UTC, with `--capture-clock utc`. |
 | `--strict` | off | Exit status 3 when the worst verdict is WARN, 4 when FAIL. |
+| `--live` | off | Join one stream and measure it as it arrives; runs until Ctrl-C or `--seconds`. |
+| `--seconds <N>` | until Ctrl-C | With `--live`: stop after N seconds. |
+| `--window <SECONDS>` | 10 | With `--live`: the length of a window of the rolling report (2 to 3600). |
 
 Of the options for every subcommand it uses only `--domain` (the PTP
 domain to hold RTP timestamps against; by default the one with the most
