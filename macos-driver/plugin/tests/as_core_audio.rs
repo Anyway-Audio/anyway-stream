@@ -8,11 +8,12 @@ use anyway_card_plugin::abi::*;
 use anyway_card_plugin::io::Claim;
 use anyway_card_plugin::state::parse_channels;
 use anyway_card_plugin::{
-    check_console_for_tests, clock_waiters_for_tests, hold_clock_for_tests, hold_region_for_tests,
-    log_lines_for_tests, panic_ticker_for_tests, refuse_ticker_spawn_for_tests, reset_for_tests,
-    retired_for_tests, set_console_uid_for_tests, set_host_clock_for_tests,
+    check_console_for_tests, clock_waiters_for_tests, console_notified_for_tests,
+    fail_shares_for_tests, hold_clock_for_tests, hold_region_for_tests, log_lines_for_tests,
+    panic_ticker_for_tests, refuse_ticker_spawn_for_tests, reset_for_tests, retired_for_tests,
+    retry_share_now_for_tests, set_console_uid_for_tests, set_host_clock_for_tests,
     set_legacy_name_for_tests, set_region_prefix_for_tests, set_ticker_wake_for_tests,
-    ticker_counts_for_tests, ticker_threads_for_tests, AnywayCard_Create,
+    share_retry_for_tests, ticker_counts_for_tests, ticker_threads_for_tests, AnywayCard_Create,
 };
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -251,6 +252,8 @@ impl Drop for Card {
     fn drop(&mut self) {
         // Let go of the region before its name is unlinked.
         reset_for_tests();
+        // The plug-in holds the old fixed name (this process's stand-in).
+        Unlink(legacy_name());
     }
 }
 
@@ -476,7 +479,26 @@ impl Card {
             let st = (self.iface().set_data)(
                 self.drv,
                 obj,
+                my_pid(),
+                a,
                 0,
+                std::ptr::null(),
+                size,
+                &s as *const _ as _,
+            );
+            CFRelease(s);
+            st
+        }
+    }
+    /// SetPropertyData of a CFString, as process `pid` asks.
+    fn set_text_as(&self, pid: i32, obj: u32, a: &Addr, text: &str) -> OSStatus {
+        unsafe {
+            let s = cfstr(text);
+            let size = size_of::<*const c_void>() as u32;
+            let st = (self.iface().set_data)(
+                self.drv,
+                obj,
+                pid,
                 a,
                 0,
                 std::ptr::null(),
@@ -489,7 +511,9 @@ impl Card {
     }
     /// SetPropertyData with a caller-chosen size and data pointer.
     fn set_raw(&self, obj: u32, a: &Addr, size: u32, data: *const c_void) -> OSStatus {
-        unsafe { (self.iface().set_data)(self.drv, obj, 0, a, 0, std::ptr::null(), size, data) }
+        unsafe {
+            (self.iface().set_data)(self.drv, obj, my_pid(), a, 0, std::ptr::null(), size, data)
+        }
     }
     /// PerformDeviceConfigurationChange on the device, as Core Audio would call it.
     fn perform(&self, action: u64) -> OSStatus {
@@ -2109,8 +2133,9 @@ fn the_access_property_is_listed_read_only_and_gives_a_fresh_secret_name() {
     // Setting it changes nothing.
     assert_eq!(card.set_text(2, &a, "/anyway-card.AAAAAAAAAAAAAAAA"), 0);
     assert_eq!(card.access_as(my_pid()), name);
-    // Not under the fixed name of earlier plug-ins.
-    assert!(stat_of(&legacy_name()).is_err());
+    // Not under the fixed name of earlier plug-ins: that is held closed.
+    let held = stat_of(&legacy_name()).expect("the old fixed name is held");
+    assert_eq!((held.st_mode as u32 & 0o7777, held.st_size), (0o600, 0));
 }
 
 #[test]
@@ -2408,10 +2433,143 @@ fn memory_left_under_the_old_fixed_name_is_revoked_and_removed() {
     let r = unsafe { Region::init(old.ptr, 2, 2, 5) };
     let _card = Card::start();
     assert!(r.revoked());
+    // Removed, and made again empty and closed to every other user, so
+    // nobody can make it for an older engine to map.
+    let held = stat_of(&legacy).expect("the old fixed name is not held");
+    assert_eq!(held.st_mode as u32 & 0o7777, 0o600);
+    assert_eq!(held.st_uid, my_uid());
+    assert_eq!(held.st_size, 0);
+}
+
+#[test]
+fn the_old_fixed_name_made_by_somebody_else_first_is_replaced_by_a_closed_one() {
+    let _turn = serial();
+    let legacy = legacy_name();
+    let _unlink = Unlink(legacy.clone());
+    Unlink(legacy.clone());
+    // Made first, open to everyone, not a card.
+    unsafe {
+        let c = CString::new(legacy.as_str()).unwrap();
+        let fd = libc::shm_open(
+            c.as_ptr(),
+            libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
+            0o666,
+        );
+        assert!(fd >= 0);
+        assert_eq!(libc::ftruncate(fd, 16_384), 0);
+        libc::close(fd);
+    }
+    let _card = Card::start();
+    let held = stat_of(&legacy).expect("the old fixed name is not held");
+    assert_eq!((held.st_mode as u32 & 0o7777, held.st_size), (0o600, 0));
+}
+
+#[test]
+fn without_a_ticker_configds_notification_rotates_by_itself() {
+    let _turn = serial();
+    refuse_ticker_spawn_for_tests();
+    let card = Card::start();
+    assert_eq!(ticker_threads_for_tests(), 0);
+    let old = card.shared();
+    let r = unsafe { Region::from_init(old.ptr) };
+    let old_name = card.name();
+    set_console_uid_for_tests(Some(Some(my_uid() + 1)));
+    console_notified_for_tests();
+    assert!(r.revoked(), "the notification did not rotate");
+    assert!(stat_of(&old_name).is_err());
+}
+
+#[test]
+fn after_the_ticker_died_configds_notification_rotates_by_itself() {
+    let _turn = serial();
+    let card = Card::start();
+    let old = card.shared();
+    let r = unsafe { Region::from_init(old.ptr) };
+    panic_ticker_for_tests();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while ticker_threads_for_tests() > 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(ticker_threads_for_tests(), 0, "the ticker did not stop");
+    set_console_uid_for_tests(Some(Some(my_uid() + 1)));
+    console_notified_for_tests();
+    assert!(r.revoked(), "the notification did not rotate");
+}
+
+#[test]
+fn a_rotation_that_cannot_share_tries_again_with_back_off() {
+    let _turn = serial();
+    let card = Card::start();
+    set_ticker_wake_for_tests(Some(Duration::from_secs(3_600)));
+    let old = card.shared();
+    let r = unsafe { Region::from_init(old.ptr) };
+    fail_shares_for_tests(3);
+    set_console_uid_for_tests(Some(Some(my_uid() + 1)));
+    check_console_for_tests();
+    assert!(r.revoked());
+    let status = card.get_text(2, &addr("pdSt", "glob", 0));
+    assert!(status.contains("private memory"), "{status}");
+    assert_eq!(share_retry_for_tests(), Some(Duration::from_secs(1)));
+    // The new user's engine gets nothing while the memory is private.
+    set_console_uid_for_tests(Some(Some(my_uid())));
+    assert_eq!(card.access_as(my_pid()), "");
+    // Not before its time.
+    check_console_for_tests();
+    assert_eq!(share_retry_for_tests(), Some(Duration::from_secs(1)));
+    // Then each failure waits twice as long.
+    retry_share_now_for_tests();
+    assert_eq!(share_retry_for_tests(), Some(Duration::from_secs(2)));
+    retry_share_now_for_tests();
+    assert_eq!(share_retry_for_tests(), Some(Duration::from_secs(4)));
+    // Shared again: a name for the console user, the card ready.
+    retry_share_now_for_tests();
+    assert_eq!(share_retry_for_tests(), None);
+    let name = card.access_as(my_pid());
+    let _unlink = Unlink(name.clone());
     assert!(
-        stat_of(&legacy).is_err(),
-        "the old fixed name is still there"
+        AccessName::parse(&name).is_some(),
+        "no name after the retry"
     );
+    assert_eq!(card.get_text(2, &addr("pdSt", "glob", 0)), "ready");
+    let m = Mapping::open(&name, None);
+    assert!(unsafe { Region::open(m.ptr) }.is_ok());
+    set_ticker_wake_for_tests(None);
+}
+
+#[test]
+fn without_a_ticker_a_request_tries_sharing_again_once_due() {
+    let _turn = serial();
+    refuse_ticker_spawn_for_tests();
+    fail_shares_for_tests(1);
+    let card = Card::start();
+    assert_eq!(ticker_threads_for_tests(), 0);
+    assert_eq!(share_retry_for_tests(), Some(Duration::from_secs(1)));
+    assert_eq!(card.access_as(my_pid()), "");
+    std::thread::sleep(Duration::from_millis(1_100));
+    let name = card.access_as(my_pid());
+    let _unlink = Unlink(name.clone());
+    assert!(AccessName::parse(&name).is_some(), "not shared again");
+    assert_eq!(share_retry_for_tests(), None);
+}
+
+#[test]
+fn only_the_console_user_may_set_the_channels_or_the_names() {
+    let _turn = serial();
+    let card = Card::start();
+    let no = fcc(b"!hog") as i32;
+    let (ch, nm) = (addr("pdCh", "glob", 0), addr("pdNm", "glob", 0));
+    set_console_uid_for_tests(Some(Some(my_uid() + 1)));
+    assert_eq!(card.set_text_as(my_pid(), 2, &ch, "4,4"), no);
+    assert!(card.host.requests().is_empty(), "a change was asked for");
+    assert_eq!(card.set_text_as(my_pid(), 2, &nm, "i1=Kick"), no);
+    assert_eq!(card.get_text(2, &nm), "");
+    set_console_uid_for_tests(Some(Some(my_uid())));
+    for pid in [0, -1, i32::MAX] {
+        assert_eq!(card.set_text_as(pid, 2, &nm, "i1=Kick"), no, "pid {pid}");
+    }
+    assert_eq!(card.get_text(2, &nm), "");
+    assert_eq!(card.set_text_as(my_pid(), 2, &nm, "i1=Kick"), 0);
+    assert_eq!(card.get_text(2, &nm), "i1=Kick");
 }
 
 #[test]

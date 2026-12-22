@@ -35,6 +35,9 @@ pub enum ControlError {
     BadNames(String),
     /// The plug-in sent a version text that does not read.
     BadVersion(String),
+    /// The card takes changes only from programs of the user at the Mac's
+    /// screen, and this program's user is not.
+    NotConsoleUser,
     /// Core Audio answered with this OSStatus.
     CoreAudio(i32),
 }
@@ -51,6 +54,9 @@ impl std::fmt::Display for ControlError {
             ),
             ControlError::BadNames(why) => f.write_str(why),
             ControlError::BadVersion(text) => write!(f, "the card sent a version that does not read: {text:?}"),
+            ControlError::NotConsoleUser => f.write_str(
+                "Another user is at the Mac's screen; only that user's programs can change the card.",
+            ),
             ControlError::CoreAudio(st) => write!(f, "Core Audio refused: {}", status_text(*st)),
         }
     }
@@ -604,10 +610,17 @@ unsafe fn set_text(dev: u32, sel: u32, text: &str) -> Result<(), ControlError> {
         &value as *const Cf as *const c_void,
     );
     CFRelease(value);
-    if st != 0 {
-        return Err(ControlError::CoreAudio(st));
+    set_result(st)
+}
+
+/// What a set's status means: '!hog' (kAudioDevicePermissionsError) is the
+/// card refusing a program not of the user at the screen.
+fn set_result(st: i32) -> Result<(), ControlError> {
+    match st {
+        0 => Ok(()),
+        st if st == fcc(b"!hog") as i32 => Err(ControlError::NotConsoleUser),
+        st => Err(ControlError::CoreAudio(st)),
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -816,6 +829,19 @@ mod tests {
                 "Nonce(withheld) Some(Nonce(withheld)) Nonce(withheld)"
             );
         }
+    }
+
+    #[test]
+    fn a_set_refused_to_another_user_says_so() {
+        assert_eq!(set_result(0), Ok(()));
+        assert_eq!(
+            set_result(fcc(b"!hog") as i32),
+            Err(ControlError::NotConsoleUser)
+        );
+        assert_eq!(set_result(-50), Err(ControlError::CoreAudio(-50)));
+        assert!(ControlError::NotConsoleUser
+            .to_string()
+            .contains("Another user is at the Mac's screen"));
     }
 
     #[test]

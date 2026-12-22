@@ -25,6 +25,8 @@ const BAD_OBJECT: OSStatus = fcc(b"!obj") as i32;
 const BAD_SIZE: OSStatus = fcc(b"!siz") as i32;
 const UNSUPPORTED: OSStatus = fcc(b"unop") as i32;
 const ILLEGAL_OPERATION: OSStatus = fcc(b"nope") as i32;
+/// kAudioDevicePermissionsError: the program may not change the card.
+const NO_PERMISSION: OSStatus = fcc(b"!hog") as i32;
 const E_POINTER: i32 = 0x8000_0003u32 as i32;
 const E_NOINTERFACE: i32 = 0x8000_0004u32 as i32;
 
@@ -105,6 +107,36 @@ pub fn set_console_uid_for_tests(uid: Option<Option<u32>>) {
 #[doc(hidden)]
 pub fn check_console_for_tests() {
     state::check_console_now();
+}
+
+/// As configd's notification that the console user changed.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn console_notified_for_tests() {
+    state::console_notified();
+}
+
+/// The next `n` attempts to share the card's memory fail. Not changed by
+/// a reset, so it can be set for the next Initialize.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn fail_shares_for_tests(n: u32) {
+    state::fail_shares(n);
+}
+
+/// The wait before the next attempt to share the memory again, while it
+/// is private; None when shared.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn share_retry_for_tests() -> Option<std::time::Duration> {
+    state::share_retry()
+}
+
+/// Makes the next attempt to share the memory again now.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn retry_share_now_for_tests() {
+    state::retry_share_now();
 }
 
 /// Old memory kept mapped after a rotation, still in use then.
@@ -397,7 +429,7 @@ unsafe extern "C" fn get_data(
 unsafe extern "C" fn set_data(
     _d: Drv,
     obj: u32,
-    _pid: i32,
+    pid: i32,
     a: *const Addr,
     _qsize: u32,
     _qual: *const c_void,
@@ -411,6 +443,11 @@ unsafe extern "C" fn set_data(
         return UNKNOWN_PROPERTY;
     }
     if props::settable(obj, &*a) {
+        // Only the console user's programs change the card, as only they
+        // are given its memory; who asks is the HAL's pid.
+        if !state::may_set(pid) {
+            return NO_PERMISSION;
+        }
         // The channel counts as a CFString "in,out", or the channel names.
         if (in_size as usize) < size_of::<*const c_void>() || data.is_null() {
             return BAD_SIZE;

@@ -67,6 +67,7 @@ static ACCESS: Mutex<Access> = Mutex::new(Access {
     watch: access::ConsoleWatch::new(),
     log: access::LogLimit::new(),
     wakes: 0,
+    share_retry: None,
 });
 /// What the memory names start with; empty means `ACCESS_PREFIX`. Only
 /// tests set another.
@@ -88,7 +89,14 @@ struct Access {
     log: access::LogLimit,
     /// Ticker wakes, for the occasional look at the console.
     wakes: u32,
+    /// While the memory is private because sharing failed: when to try
+    /// again, and the wait that was set.
+    share_retry: Option<(Instant, Duration)>,
 }
+
+/// A test's request: this many attempts to share the memory fail.
+#[cfg(feature = "test-hooks")]
+static FAIL_SHARES: AtomicU32 = AtomicU32::new(0);
 
 fn access_lock() -> MutexGuard<'static, Access> {
     ACCESS.lock().unwrap_or_else(|e| e.into_inner())
@@ -162,6 +170,7 @@ pub unsafe fn initialize(host: Host) {
     let (held, region, status) = make_backing(inputs, outputs);
     io::start_clock(region, host_ticks_per_second());
     REGION.store(held.ptr(), SeqCst);
+    acc.share_retry = first_retry(&held);
     acc.backing = Some(held);
     acc.granted = None;
     drop(acc);
@@ -198,8 +207,22 @@ fn make_backing(inputs: u32, outputs: u32) -> (Backing, Region, String) {
     }
 }
 
+/// When to try sharing again after `held` was made: None if it is shared.
+fn first_retry(held: &Backing) -> Option<(Instant, Duration)> {
+    matches!(held, Backing::Private(_))
+        .then(|| (Instant::now() + SHARE_RETRY_FIRST, SHARE_RETRY_FIRST))
+}
+
 /// Shared memory under a new name, its header written and read back.
 fn make_shared(inputs: u32, outputs: u32) -> Result<(shm::Made, Region), String> {
+    #[cfg(feature = "test-hooks")]
+    {
+        let n = FAIL_SHARES.load(SeqCst);
+        if n > 0 {
+            FAIL_SHARES.store(n - 1, SeqCst);
+            return Err("refused for a test".into());
+        }
+    }
     let made = shm::create(&region_prefix())?;
     // SAFETY: create mapped REGION_BYTES, page aligned; the counts are
     // valid (parse_channels or the defaults).
@@ -255,11 +278,17 @@ pub fn set_legacy_name(name: &str) {
 /// pdAc for process `pid` (the HAL's inClientProcessID): the memory's name
 /// if that process is the console user's, else "". If the console user is
 /// not the one the name went to, nobody is answered: the rotation is left
-/// to the ticker (woken now), so a HAL request never waits for it; only
-/// with no ticker running is it done here. Refusals are logged at most
+/// to the ticker (woken now), and only with no ticker running is it done
+/// here. A request does not rotate while the ticker runs, but it can still
+/// wait for the ACCESS lock while the ticker rotates (making new memory and
+/// draining the old, at most ROTATE_DRAIN). Refusals are logged at most
 /// once a second in all; the name is never logged.
 pub fn access_for(pid: i32) -> String {
     let mut acc = access_lock();
+    // With no ticker, nothing else tries sharing again.
+    if !ticker::alive() {
+        retry_share(&mut acc, Instant::now());
+    }
     let console = access::console_uid();
     let changed = matches!(acc.granted, Some(g) if console != Some(g));
     if changed {
@@ -319,10 +348,36 @@ fn log_refusal(acc: &mut Access, pid: i32, why: Refusal) {
     }
 }
 
-/// configd's notification: the console user changed. Wakes the ticker.
+/// configd's notification (on its own queue): the console user changed.
+/// Wakes the ticker; if no ticker runs (it never started, or it died),
+/// looks and rotates here, so the cut-off never waits for a request.
 pub fn console_notified() {
     CONSOLE_CHANGED.store(true, SeqCst);
-    ticker::wake_now();
+    if ticker::alive() {
+        ticker::wake_now();
+    } else {
+        check_console();
+    }
+}
+
+/// Whether process `pid` may change the card's settings (pdCh, pdNm):
+/// only the console user's, as for the memory's name. A refusal is logged
+/// at most once a second, with the other refusals.
+pub fn may_set(pid: i32) -> bool {
+    match access::decide(pid, access::uid_of_pid(pid), access::console_uid()) {
+        Ok(_) => true,
+        Err(why) => {
+            let mut acc = access_lock();
+            let text = format!(
+                "refused a change of the card's settings to process {pid}: {}",
+                why.text()
+            );
+            if let Some(line) = acc.log.line(Instant::now(), &text) {
+                access::log(&line);
+            }
+            false
+        }
+    }
 }
 
 /// The ticker's check at each wake: lets go of retired memory no call
@@ -333,6 +388,7 @@ pub fn console_notified() {
 pub fn check_console() {
     let mut acc = access_lock();
     release_retired(&mut acc);
+    retry_share(&mut acc, Instant::now());
     let told = CONSOLE_CHANGED.swap(false, SeqCst);
     let Some(granted) = acc.granted else {
         let _ = acc.watch.observe(None, None);
@@ -351,6 +407,54 @@ pub fn check_console() {
 pub fn check_console_now() {
     CONSOLE_CHANGED.store(true, SeqCst);
     check_console();
+}
+
+/// Tests: the next `n` attempts to share the memory fail.
+#[cfg(feature = "test-hooks")]
+pub fn fail_shares(n: u32) {
+    FAIL_SHARES.store(n, SeqCst);
+}
+
+/// Tests: the wait set before the next attempt to share, while private.
+#[cfg(feature = "test-hooks")]
+pub fn share_retry() -> Option<Duration> {
+    access_lock().share_retry.map(|(_, wait)| wait)
+}
+
+/// Tests: the next attempt to share, now.
+#[cfg(feature = "test-hooks")]
+pub fn retry_share_now() {
+    let mut acc = access_lock();
+    let now = Instant::now();
+    if let Some((due, _)) = acc.share_retry.as_mut() {
+        *due = now;
+    }
+    retry_share(&mut acc, now);
+}
+
+/// While the memory is private because sharing failed (at Initialize or a
+/// rotation), tries again once its wait is over: shared memory under a new
+/// name takes the private memory's place, as in a rotation. Each failure
+/// doubles the wait, up to a minute.
+fn retry_share(acc: &mut Access, now: Instant) {
+    let Some((due, wait)) = acc.share_retry else {
+        return;
+    };
+    if now < due {
+        return;
+    }
+    match make_shared(inputs(), outputs()) {
+        Ok((made, region)) => {
+            acc.share_retry = None;
+            swap_backing(acc, Backing::Shared(made), region);
+            access::log("the card's memory is shared again");
+            set_status("ready");
+        }
+        Err(_) => {
+            let next = next_share_wait(wait);
+            acc.share_retry = Some((now + next, next));
+        }
+    }
 }
 
 /// Old memory kept after rotations, not yet let go (tests).
@@ -387,6 +491,17 @@ fn free(b: Backing) {
 fn rotate(acc: &mut Access) {
     let (inputs, outputs) = (inputs(), outputs());
     let (held, region, status) = make_backing(inputs, outputs);
+    acc.share_retry = first_retry(&held);
+    swap_backing(acc, held, region);
+    access::log("the user at the screen changed: new memory made, the old withdrawn");
+    set_status(&status);
+}
+
+/// `held` (its header written as `region`) takes the place of the
+/// memory the card uses: the old revoked, the pointer swapped, the old
+/// name removed, the old memory let go once drained (see `rotate`).
+/// Nobody holds the new name yet.
+fn swap_backing(acc: &mut Access, held: Backing, region: Region) {
     let old = acc.backing.take();
     if let Some(Backing::Shared(m)) = &old {
         // SAFETY: the plug-in made and still maps it.
@@ -409,8 +524,17 @@ fn rotate(acc: &mut Access) {
     }
     acc.backing = Some(held);
     acc.granted = None;
-    access::log("the user at the screen changed: new memory made, the old withdrawn");
-    set_status(&status);
+}
+
+/// The first wait before sharing the memory again after it could not be.
+const SHARE_RETRY_FIRST: Duration = Duration::from_secs(1);
+/// The longest wait between attempts.
+const SHARE_RETRY_MOST: Duration = Duration::from_secs(60);
+
+/// The wait after one of `wait` that failed again: twice as long, at most
+/// SHARE_RETRY_MOST.
+fn next_share_wait(wait: Duration) -> Duration {
+    (wait * 2).min(SHARE_RETRY_MOST)
 }
 
 /// Waits up to `limit` until no call holds a `RegionRef`; false if that
@@ -815,6 +939,7 @@ pub fn reset() {
     }
     acc.granted = None;
     acc.watch = access::ConsoleWatch::new();
+    acc.share_retry = None;
     drop(acc);
     CONSOLE_CHANGED.store(false, SeqCst);
     set_region_name("");
@@ -830,4 +955,22 @@ pub fn reset() {
     IO_CLIENTS.store(0, Relaxed);
     HOST.store(std::ptr::null_mut(), Relaxed);
     set_status("");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_failed_share_waits_twice_as_long_up_to_a_minute() {
+        let mut w = SHARE_RETRY_FIRST;
+        let mut seen = vec![w];
+        for _ in 0..10 {
+            w = next_share_wait(w);
+            seen.push(w);
+        }
+        let secs: Vec<u64> = seen.iter().map(Duration::as_secs).collect();
+        assert_eq!(secs, [1, 2, 4, 8, 16, 32, 60, 60, 60, 60, 60]);
+        assert_eq!(SHARE_RETRY_MOST, Duration::from_secs(60));
+    }
 }

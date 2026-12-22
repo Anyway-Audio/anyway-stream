@@ -165,7 +165,44 @@ pub fn unlink(name: &AccessName) {
 /// is this user's and a card region's size, its header is revoked, so a
 /// program still mapping it sees the card changed; then the name is
 /// removed. Nothing else is done with it, and nobody's object is trusted.
+/// Then the name is made again, empty and mode 0600, and kept: older
+/// engines open that name without checking its owner, so nobody else may
+/// make it for them to map. What was made is checked (macOS gives the mode
+/// asked for, and `fchmod` does nothing); anything else is removed again.
 pub fn retire_legacy(name: &str) {
+    retire_old(name);
+    hold(name);
+}
+
+fn hold(name: &str) {
+    let Ok(c) = CString::new(name) else {
+        return;
+    };
+    unsafe {
+        let fd = libc::shm_open(
+            c.as_ptr(),
+            libc::O_RDONLY | libc::O_CREAT | libc::O_EXCL,
+            HELD_MODE as libc::c_uint,
+        );
+        if fd < 0 {
+            access::log(&format!(
+                "cannot hold the old fixed name {name}: {}",
+                std::io::Error::last_os_error()
+            ));
+            return;
+        }
+        let checked = seen(fd).and_then(|s| check_held(s, libc::geteuid()).map_err(str::to_string));
+        libc::close(fd);
+        if let Err(why) = checked {
+            libc::shm_unlink(c.as_ptr());
+            access::log(&format!(
+                "removed what was made to hold the old fixed name {name}: {why}"
+            ));
+        }
+    }
+}
+
+fn retire_old(name: &str) {
     let Ok(c) = CString::new(name) else {
         return;
     };
@@ -197,6 +234,24 @@ pub fn retire_legacy(name: &str) {
         libc::shm_unlink(c.as_ptr());
     }
 }
+
+/// Whether the object holding the old fixed name is the one the plug-in
+/// made to keep it: its own, mode exactly 0600, empty.
+pub fn check_held(seen: Seen, euid: u32) -> Result<(), &'static str> {
+    if seen.uid != euid {
+        return Err("it belongs to another user");
+    }
+    if seen.mode & 0o7777 != HELD_MODE {
+        return Err("its mode is not 0600");
+    }
+    if seen.size != 0 {
+        return Err("it is not empty");
+    }
+    Ok(())
+}
+
+/// The mode of the empty object that holds the old fixed name.
+const HELD_MODE: u32 = 0o600;
 
 /// Unmaps what `create` mapped.
 ///
@@ -242,6 +297,29 @@ mod tests {
         for size in [0, 16_384, REGION_BYTES - 16_384, REGION_BYTES + 16_384] {
             assert!(check(Seen { size, ..good() }, ME).is_err(), "{size}");
         }
+    }
+
+    #[test]
+    fn the_old_name_is_held_only_by_an_empty_0600_object_of_ours() {
+        let held = Seen {
+            uid: ME,
+            mode: 0o100_600,
+            size: 0,
+        };
+        assert_eq!(check_held(held, ME), Ok(()));
+        assert!(check_held(Seen { uid: 502, ..held }, ME).is_err());
+        assert!(check_held(Seen { uid: 0, ..held }, ME).is_err());
+        for mode in [0o666, 0o644, 0o640, 0o700, 0o4600] {
+            assert!(check_held(Seen { mode, ..held }, ME).is_err(), "{mode:o}");
+        }
+        assert!(check_held(
+            Seen {
+                size: 16_384,
+                ..held
+            },
+            ME
+        )
+        .is_err());
     }
 
     #[test]
