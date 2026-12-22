@@ -1400,10 +1400,6 @@ pub struct Status {
     /// The likely error of [`Status::drift_ppm`], one standard deviation,
     /// ppb; `None` until it is measured (over 2 s of Syncs).
     pub rate_std_ppb: Option<f64>,
-    /// The span of the Syncs the time and the rate are measured from, ns:
-    /// up to 16 s, and shorter after a lock or a change of the master's
-    /// rate. Within it, one reading of them is not independent of the next.
-    pub sync_span_ns: i64,
     /// Scatter of Sync arrivals around the fit (RMS). This is the timestamp
     /// noise the fit averages away, not the error of the clock itself.
     pub jitter_ns: f64,
@@ -4009,7 +4005,6 @@ impl Follower {
             time_error_ns: self.time_error_ns(),
             time_std_ns: self.time_std_ns(),
             rate_std_ppb: self.rate_std_ppb(),
-            sync_span_ns: self.sync_span_ns(),
             jitter_ns: self.fit.map_or(0.0, |f| f.rms_ns),
             drift_ppm: self.fit.map_or(0.0, |f| f.drift * 1e6),
             sync_count: self.sync_count,

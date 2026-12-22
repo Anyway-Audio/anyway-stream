@@ -41,7 +41,7 @@ moves the time every follower gives, so also the media clock.
   (**Breaking** for one who builds a `Leader`).
 - **Added:** for a servo that steers a clock by the follower, the likely
   error (one standard deviation, where the above is the most it may be):
-  `follower::Status::time_std_ns`, `rate_std_ppb` and `sync_span_ns`.
+  `follower::Status::time_std_ns` and `rate_std_ppb`.
 - A step of the master's time under 1 ms takes up to 16 s to be followed in
   full, as before; on the way the error may be larger than it was (80 µs
   left of 300 after 4 s in one simulated case, where it was under 50).
