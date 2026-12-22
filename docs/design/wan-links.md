@@ -160,6 +160,8 @@ Both need phase 2 first. The address rule and the `--from` list are policy besid
 | The line cut for 100 ms, 1 s and 30 s, Normal | None, one gap, one gap; back within 2 s | None; one of 0.8 s; one of 31.0 s |
 | Half the rate the stream needs for 20 s, with a deep queue | Stops within 10 s, says why, starts again by itself | Stopped within 8 s, with the reason; sending again 30 s later, at the delay it had before (240 ms) |
 
+**Between two machines**, a Mac and a Linux laptop over Tailscale, 5 minutes, 2026-12-22: about 300,000 packets each way, none lost. Once the way held packets back both ways for a little longer than the delay. The laptop's recording has a gap of 4 ms there; the Mac's has none, because it reads a little later than a sound card would. Both ends counted a dropout. A dropout is now counted by what was really played or recorded, and by when each frame was due if nothing plays.
+
 **In made-up time**, against a made-up path, on every system (`link_session::tests`): the first four cases, the cuts, and
 
 | Case | Result, in an hour of stream time |
@@ -175,4 +177,4 @@ Ten hours of the second case above gave one dropout.
 
 **Over loopback, through a relay** (`tests/link_relay.rs`): audio both ways with 2 % lost while the relay's port changes; a line too slow; a cut; strangers get no answer; public addresses refused; IPv6. **No allocation** on any of a running link's threads: `tests/link_no_alloc.rs`. **Under a flood** (Linux, loopback, a release build): from an address not allowed at 16,000, 50,000 and 250,000 datagrams a second, no packet of audio was lost. From a forged allowed address at the same rates there was no dropout, and at the highest 16 packets were lost and repaired. The far end's sender never stopped (`tests/link_flood_audio.rs`). With 800,000 a second the link's thread took under 1 % of a core for a stranger's, and 16 % for a forged source's (`tests/link_flood.rs`). **On a real sender's arrivals** (another computer's crystal, over Wi-Fi, 150 s), a path 60 ms longer and back moves nothing: `stream_clock::tests`. **Fuzzing**: target `link` in Anyway Base, two ends of an up link and the parts behind it, 5 minutes, 1,262,048 inputs, no crash.
 
-**Not tested**: the real internet; two machines with crystals of their own; playing to a sound card over a link; whether a delay growing by 500 ppm can be heard; common time with real GNSS receivers; macOS and Windows beyond the tests that run in CI, and floods there, where no source filter helps. UNVERIFIED until someone does.
+**Not tested**: the real internet; two machines for an hour; playing to a sound card over a link; whether a delay growing by 500 ppm can be heard; common time with real GNSS receivers; macOS and Windows beyond the tests that run in CI, and floods there, where no source filter helps. UNVERIFIED until someone does.

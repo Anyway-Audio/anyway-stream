@@ -36,10 +36,10 @@ anyway link call SITE-B-VPN-ADDRESS --name "Site A" --input --play
 Then, at each end, a line a second:
 
 ```
-Site B | 240 ms | Good | round trip 41 ms | lost 12, repaired 12, dropouts 0 | following the other end, +3.1 ppm | sent 60000 (9 again), dropouts there 0
+Site B | 240 ms | Good | round trip 41 ms | lost 12, repaired 12, dropouts 0 | margin 171 ms | following the other end, +3.1 ppm | sent 60000 (9 again), dropouts there 0
 ```
 
-The number is the delay. The word is `Good`, `Repairing` (packets were lost and came back in time) or `Dropouts`. `anyway link status`, in another window, says more: the last hour at both ends, and what is wrong and what to do about it. Every flag is in [COMMAND.md](COMMAND.md#anyway-link).
+The first number is the delay. The margin is what the latest packet of the last second or two left of it: at zero, audio goes missing. `held up here N ms` appears when this machine, and not the line, kept the link waiting. The word is `Good`, `Repairing` (packets were lost and came back in time) or `Dropouts`. `anyway link status`, in another window, says more: the last hour at both ends, and what is wrong and what to do about it. Every flag is in [COMMAND.md](COMMAND.md#anyway-link).
 
 ### The delay
 
@@ -103,6 +103,7 @@ Each end follows the other's rate, so the delay stays constant, but the two site
 | `No answer...` | Start the other end, and check that both run the same release. Check `--from` there, and that its firewall lets UDP 5010 in on the VPN |
 | `Not enough bandwidth. Needs 2.7 Mbit/s; 49 % arrived...` | The line is too small for the stream. It stopped so as not to fill the line, and tries again by itself: after 30 s, then more slowly. Use one channel, `--encoding L16` or `--packet-time 4000` |
 | `The other end sends nothing until its PTP clock has a time` | It was started with `--ptp`: check the PTP leader at that site, or leave the flag out |
+| `Dropout: the latest packet came N ms past the delay; this end's threads were held up M ms at most` | If M is large, this machine is too busy. If it is small, the line held packets up: give a longer `--delay`, or look at the Wi-Fi |
 | `Nothing heard for N s` | The line is down. It comes back by itself |
 | `audio comes too late for this delay` | Give a longer `--delay`, or a preset |
 

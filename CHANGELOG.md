@@ -38,17 +38,27 @@ stream retimed after a sync failure.
 
 ### Added: `anyway link`, audio between two sites over a VPN
 
-`anyway-stream` (`link_session`) and the `anyway` command. [docs/linking-sites.md](docs/linking-sites.md),
+**What it is for:** sending audio between two places you have joined with a
+VPN (Tailscale, WireGuard) or a private network: studio to studio, home to
+studio, either way or both. Lost packets come back, and the delay stays the
+same.
+
+**What it is not for, yet:** the open internet. `anyway link` does not
+encrypt the audio itself; only your VPN keeps it private. So it refuses
+every address that isn't private or a VPN's, to call and to be called from.
+A private address alone does not make a path private:
+[docs/linking-sites.md](docs/linking-sites.md) says what to look out for.
+
+`anyway-stream` (`link_session`) and the `anyway` command. The design:
 [docs/design/wan-links.md](docs/design/wan-links.md).
 
 - One end listens on one UDP port, the other calls, and L16 or L24 audio
   goes either way or both. Lost packets are asked for again. The delay
   (`short`, `normal`, `safe`, or a number of ms) is chosen from the line,
   measured for 10 s, and then held; it takes 20 ms to 2 s.
-- **Private networks and VPNs only**: it does not encrypt yet, so it refuses
-  every address that is not private or a VPN's (100.64.0.0/10 and fd00::/8
-  included), and the listening end answers only the addresses given with
-  `--from`.
+- The listening end answers only the addresses given with `--from`. What
+  counts as a private or VPN address is a fixed list (100.64.0.0/10 and
+  fd00::/8 included).
 - `anyway link status` says what this user's running links are doing and why
   one is bad. A link writes that to a file only its user can read; nothing
   listens for it.
