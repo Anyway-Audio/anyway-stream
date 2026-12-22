@@ -22,11 +22,20 @@
 #        sudo ptp4l -i IFACE -4 -H -P -m --domainNumber 110
 #             --serverOnly 1 --free_running 1
 #
+# In c and d ptp4l's time is this machine's system clock. While something
+# slews that clock (a time daemon, or the rest of its last correction, which
+# the kernel works off for minutes after the daemon stopped) the leader's
+# rate changes and the delays say nothing. The clock's rate is read against
+# the raw one before each of them and every second during it: a change of
+# over 1 ppm makes the part INVALID, and before it the part is not run.
+# Stop the time daemon first (systemctl stop systemd-timesyncd, or chrony).
+# Exit: 0 all passed, 1 a part failed, 3 none failed but one was INVALID.
+#
 # Parts a, b and e send PTP on the network, on --domain only; domain 0 is
 # refused. No clock is set or steered: ptp4l runs with free_running, and
 # anyway ptp without --ptp-steer-card-clock. Needs root (ports 319 and
-# 320, the card's setting, the namespace), linuxptp for c, d and e, and
-# nothing else on those ports.
+# 320, the card's setting, the namespace), linuxptp for c, d and e,
+# python3 for c and d, and nothing else on those ports.
 set -eu
 die() { echo "ptp-tx-stamps-check: $*" >&2; exit 2; }
 anyway="" iface="" domain=110 seconds=120 parts=abcd out=""
@@ -38,7 +47,7 @@ while [ $# -gt 0 ]; do
     --seconds) seconds=$2; shift 2 ;;
     --parts) parts=$2; shift 2 ;;
     --out) out=$2; shift 2 ;;
-    *) sed -n '5,35p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+    *) sed -n '5,38p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
   esac
 done
 [ -x "$anyway" ] || die "--anyway PATH: the anyway binary"
@@ -60,6 +69,7 @@ mkdir -p "$out"
 ns=anyway-tx-$$
 ptp4l_pid=""
 clean() {
+  [ -z "${clock_pid:-}" ] || { kill "$clock_pid" 2>/dev/null || true; clock_pid=""; }
   [ -z "$ptp4l_pid" ] || { kill "$ptp4l_pid" 2>/dev/null || true; wait "$ptp4l_pid" 2>/dev/null || true; ptp4l_pid=""; }
   ip netns del "$ns" 2>/dev/null || true
   ip link del anywaytx0 2>/dev/null || true
@@ -88,6 +98,83 @@ pair() { # ptp4l's flags: a veth pair, ptp4l leading at the far end
     --uds_ro_address="$(cd "$out" && pwd)/ptp4lro" > "$out/ptp4l.log" 2>&1 &
   ptp4l_pid=$!
   sleep 1
+}
+
+# The system clock's rate, read only: nothing is set.
+cat > "$out/clock.py" <<'PY'
+import ctypes, ctypes.util, sys, time
+
+
+class Timex(ctypes.Structure):
+    _fields_ = [("modes", ctypes.c_uint), ("offset", ctypes.c_long), ("freq", ctypes.c_long),
+                ("maxerror", ctypes.c_long), ("esterror", ctypes.c_long), ("status", ctypes.c_int),
+                ("rest", ctypes.c_long * 40)]
+
+
+LIMIT_PPM = 1.0
+SPAN = 10  # readings, one a second, that a rate is measured over
+
+
+def record(seconds, path):
+    libc = ctypes.CDLL(ctypes.util.find_library("c") or "libc.so.6", use_errno=True)
+    raw, real = time.CLOCK_MONOTONIC_RAW, time.CLOCK_REALTIME
+    end = time.monotonic() + seconds
+    with open(path, "w", encoding="ascii") as f:
+        while True:
+            best = None
+            for _ in range(9):
+                a = time.clock_gettime_ns(raw)
+                b = time.clock_gettime_ns(real)
+                c = time.clock_gettime_ns(raw)
+                if best is None or c - a < best[0]:
+                    best = (c - a, a + (c - a) // 2, b)
+            t = Timex(modes=0)
+            if libc.adjtimex(ctypes.byref(t)) < 0:
+                sys.exit("adjtimex: errno %d" % ctypes.get_errno())
+            left = t.offset if t.status & 0x2000 else t.offset * 1000
+            f.write("%d %d %.3f %d\n" % (best[1], best[2], t.freq / 65536, left))
+            f.flush()
+            if time.monotonic() >= end:
+                return
+            time.sleep(1)
+
+
+def judge(path):
+    rows = [[float(x) if "." in x else int(x) for x in line.split()] for line in open(path)]
+    if len(rows) <= SPAN:
+        print("the system clock was read only %d times" % len(rows))
+        return 3
+    rates = [((b[1] - a[1]) - (b[0] - a[0])) / (b[0] - a[0]) * 1e6 for a, b in zip(rows, rows[SPAN:])]
+    move = max(rates) - min(rates)
+    print("the system clock's rate moved by %.2f ppm (%.2f to %.2f); up to %.3f ms were left to slew"
+          % (move, min(rates), max(rates), max(abs(x[3]) for x in rows) / 1e6))
+    return 3 if move > LIMIT_PPM else 0
+
+
+if sys.argv[1] == "record":
+    record(float(sys.argv[2]), sys.argv[3])
+else:
+    sys.exit(judge(sys.argv[2]))
+PY
+invalid=0
+clock_pid=""
+# Whether the system clock is left alone now; else part $1 is not run.
+clock_ready() {
+  python3 -I "$out/clock.py" record 20 "$out/$1.clock-before.txt"
+  if said=$(python3 -I "$out/clock.py" judge "$out/$1.clock-before.txt"); then return 0; fi
+  echo "part $1: INVALID, not run: $said" | tee -a "$out/result.txt"
+  invalid=1
+  return 1
+}
+clock_watch() { python3 -I "$out/clock.py" record "$seconds" "$out/$1.clock.txt" & clock_pid=$!; }
+# Whether it was left alone during part $1; else nothing is judged of it.
+clock_was_steady() {
+  wait "$clock_pid" 2>/dev/null || true
+  clock_pid=""
+  if said=$(python3 -I "$out/clock.py" judge "$out/$1.clock.txt"); then echo "part $1: $said" | tee -a "$out/result.txt"; return 0; fi
+  echo "part $1: INVALID: $said" | tee -a "$out/result.txt"
+  invalid=1
+  return 1
 }
 
 failed=0
@@ -160,34 +247,48 @@ case "$parts" in *b*)
   judge b card-serve ;;
 esac
 case "$parts" in *c*)
-  pair -E
-  ours c 198.51.100.1 --no-serve
-  cp "$out/ptp4l.log" "$out/c.ptp4l.log"; clean
-  judge c kernel-follow ;;
+  if clock_ready c; then
+    pair -E
+    clock_watch c
+    ours c 198.51.100.1 --no-serve
+    steady=0
+    clock_was_steady c || steady=1
+    cp "$out/ptp4l.log" "$out/c.ptp4l.log"; clean
+    [ "$steady" -ne 0 ] || judge c kernel-follow
+  fi ;;
 esac
 case "$parts" in *d*)
-  pair -P
-  ours d 198.51.100.1 --no-serve --ptp-delay-mechanism p2p &
-  ours_pid=$!
-  sleep $((seconds - 10))
-  # ptp4l's own view of the link, from this clock's answers.
-  i=0
-  while [ "$i" -lt 5 ]; do
-    ip netns exec "$ns" pmc -u -b 0 -d "$domain" -s "$(cd "$out" && pwd)/ptp4l" "GET PORT_DATA_SET" 2>/dev/null |
-      awk '$1 == "peerMeanPathDelay" {print $2; exit}' >> "$out/d.ptp4l-delay.txt"
-    i=$((i + 1)); sleep 1
-  done
-  wait "$ours_pid"
-  cp "$out/ptp4l.log" "$out/d.ptp4l.log"; clean
-  judge d kernel-follow-peer
-  theirs=$(sort -n "$out/d.ptp4l-delay.txt" | sed -n 1p)
-  if [ -n "$theirs" ] && [ "$theirs" -gt 0 ]; then echo "part d: ptp4l measures the link at $theirs ns or more: PASS"
-  else echo "part d: ptp4l measures the link at ${theirs:-nothing}: FAIL"; failed=1; fi | tee -a "$out/result.txt"
-  grep -q "or more: PASS" "$out/result.txt" || failed=1 ;;
+  if clock_ready d; then
+    pair -P
+    clock_watch d
+    ours d 198.51.100.1 --no-serve --ptp-delay-mechanism p2p &
+    ours_pid=$!
+    sleep $((seconds - 10))
+    # ptp4l's own view of the link, from this clock's answers.
+    : > "$out/d.ptp4l-delay.txt"
+    i=0
+    while [ "$i" -lt 5 ]; do
+      ip netns exec "$ns" pmc -u -b 0 -d "$domain" -s "$(cd "$out" && pwd)/ptp4l" "GET PORT_DATA_SET" 2>/dev/null |
+        awk '$1 == "peerMeanPathDelay" {print $2; exit}' >> "$out/d.ptp4l-delay.txt"
+      i=$((i + 1)); sleep 1
+    done
+    wait "$ours_pid"
+    steady=0
+    clock_was_steady d || steady=1
+    cp "$out/ptp4l.log" "$out/d.ptp4l.log"; clean
+    if [ "$steady" -eq 0 ]; then
+      judge d kernel-follow-peer
+      theirs=$(sort -n "$out/d.ptp4l-delay.txt" | sed -n 1p)
+      if [ -n "$theirs" ] && [ "$theirs" -gt 0 ]; then said="part d: ptp4l measures the link at $theirs ns or more: PASS"
+      else said="part d: ptp4l measures the link at ${theirs:-nothing}: FAIL"; failed=1; fi
+      echo "$said" | tee -a "$out/result.txt"
+    fi
+  fi ;;
 esac
 case "$parts" in *e*)
   ours e "$address" --no-serve --ptp-delay-mechanism p2p --ptp-hardware-timestamps required
   judge e card-follow-peer ;;
 esac
-[ "$failed" -eq 0 ] && echo "ALL PASS (files in $out)" || echo "FAILED (files in $out)"
-exit "$failed"
+if [ "$failed" -ne 0 ]; then echo "FAILED (files in $out)"; exit 1; fi
+if [ "$invalid" -ne 0 ]; then echo "INVALID in part, nothing failed (files in $out)"; exit 3; fi
+echo "ALL PASS (files in $out)"
