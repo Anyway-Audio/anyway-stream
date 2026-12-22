@@ -20,7 +20,8 @@ under them and stay as written.
 (`anyway-card-layout` 0.1.0-alpha.5, `anyway-card` 0.1.0-alpha.6).
 `anyway-stream-proto`, `anyway-dns` and `anyway-ptp-servo` are not
 released from here any more: this release requires Anyway Base's
-0.1.0-beta.9 of them and of `anyway-conformance`, or any later 0.1.
+0.1.0-beta.9 of them, of `anyway-conformance` and of
+`anyway-link-core`, or any later 0.1.
 
 Moving from 0.1.0-beta.7:
 
@@ -36,6 +37,10 @@ Moving from 0.1.0-beta.7:
   an Announce, currentUtcOffset (no longer always 37 and valid), what a
   clock does about a twin, and CLOCK_DESCRIPTION's profile identifiers.
   What `strict` does needs `--conformance`.
+- If you receive without PTP (`receive --stream-clock`): the recovered
+  clock keeps its place when the network's path changes, where it
+  started over. After a path that became shorter the delay stays as it
+  was until the receiver is restarted.
 - In `anyway-stream`'s API (not frozen; each is marked **Breaking**
   below): a `match` on `phc_tools::ServoKind` needs a `_` arm;
   `phc_tools::make_servo` takes an oscillator; and
@@ -156,8 +161,8 @@ stream retimed after a sync failure.
 
 **What it is for:** sending audio between two places you have joined with a
 VPN (Tailscale, WireGuard) or a private network: studio to studio, home to
-studio, either way or both. Lost packets come back, and the delay stays the
-same.
+studio, either way or both. Lost packets are asked for again, and the delay
+is measured once and then held.
 
 **What it is not for, yet:** the open internet. `anyway link` does not
 encrypt the audio itself; only your VPN keeps it private. So it refuses

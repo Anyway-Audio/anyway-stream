@@ -43,7 +43,7 @@ blocked on finding the cause of a receive stall; #155, an adaptive servo
 and a comparison with phc2sys; #156, the system-clock discipline from
 Anyway Base; #158 and #168, the stream analyzer; #159, the Mac card's
 memory for the console user's engine only; #163, PTP against other
-implementations; #166, `anyway link`; and Dependabot's #133, #134, #136, #171 and #172. The
+implementations; and Dependabot's #133, #134, #136, #171 and #172. The
 repository was recreated; its pull
 requests are numbered from #1 again, and the numbers #38 to #46 in older
 notes are those of the repository before.
@@ -61,7 +61,9 @@ allow-list for `anyway ptp sys`; #174, the arm `make_servo` needs
 for `anyway-ptp-servo` 0.1.0-beta.9; #177, which test jobs run on which
 machines; and, with the release's own pull request, #160 (`--conformance`
 and IEEE 1588's election under `strict`; every Anyway clock's PTP
-identity is new) and #162 (a self-assessed statement for AES67-2023).
+identity is new), #162 (a self-assessed statement for AES67-2023) and
+#166 (`anyway link`, audio between two sites over a VPN; `receive
+--stream-clock` keeps its clock when the path changes; `send --ttl`).
 
 Merged between `v0.1.0-beta.6` and `v0.1.0-beta.7`: #128, PTP hardware
 timestamps on Linux; #129, `anyway-ptp-servo`; #137, the shared
@@ -156,9 +158,10 @@ network guide, dependencies and MSRV 1.95.
 crates stay as they are. It is the first release without
 `anyway-stream-proto`, `anyway-dns` and `anyway-ptp-servo`, which Anyway
 Base releases on a line of its own (0.1.0-beta.9 there) and which the
-crates here require by range, with `anyway-conformance`. It is to be published from `main` by
+crates here require by range, with `anyway-conformance` and
+`anyway-link-core`. It is to be published from `main` by
 `publish.yml` and tagged `v0.1.0-beta.8` on the commit published. Its
-changes: `--conformance`, new PTP clock identities (grandmaster
+changes: `anyway link`, `--conformance`, new PTP clock identities (grandmaster
 allow-lists must be made again), a self-assessed statement for
 AES67-2023, `anyway ptp sys`, PTP's peer delay mechanism and the default
 profiles, `anyway phc --oscillator`, departures stamped by the kernel,
