@@ -77,11 +77,12 @@ fuzz_target!(|data: &[u8]| {
             }
         }
         let peer = clock.peer_delay();
-        for delay in [peer.mean_link_delay_ns, peer.last_link_delay_ns]
-            .into_iter()
-            .flatten()
-        {
+        if let Some(delay) = peer.mean_link_delay_ns {
             assert!((0..=10_000_000).contains(&delay), "{delay}");
+        }
+        // As measured: below zero too, down to where answers are refused.
+        if let Some(delay) = peer.last_link_delay_ns {
+            assert!((-1_000_000..=10_000_000).contains(&delay), "{delay}");
         }
         if let Some(ratio) = peer.neighbor_rate_ratio {
             assert!((ratio - 1.0).abs() <= 1e-3, "{ratio}");

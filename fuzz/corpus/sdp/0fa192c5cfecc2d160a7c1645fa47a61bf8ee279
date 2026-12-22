@@ -1,18 +1,0 @@
-v=0
-o=- 77 5 IN IP4 192.0.2.50
-s=Pair
-t=0 0
-a=group:DUP primary secv
-m=audio 5004 RTP/sAVQ 97
-c=IN IP4 239.69.1.1/32
-a=rtpmap:97 L24/4/2
-a=ptaclk:dird4 239.69.1.1/32
-a=rtpmap:97 L24/4
-m=audio 5004 RTP/sAVQ 972
-a=rtpmap:97 L24/4/2
-a=ptacprimary secondyav
-m=audio 5004 RTP/sAVQ 97
-c=IN IP4 239.69.1.1/32
-a=rtpmap:97 L24/4/2
-a=ptaclk:dird=1000
-a=source

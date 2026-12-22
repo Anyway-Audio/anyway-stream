@@ -1275,11 +1275,15 @@ fn ptp_line(status: &ClockStatus) -> String {
             None => "PTP no master".to_string(),
         },
         (Role::Follower, LockState::Locked) => format!(
-            "PTP locked {grandmaster}{}  delay {:.1} µs  jitter {:.1} µs  drift {:+.2} ppm",
+            "PTP locked {grandmaster}{}  delay {:.1} µs  jitter {:.1} µs  drift {:+.2} ppm{}",
             version.map(|v| format!(" ({v})")).unwrap_or_default(),
             follower.path_delay_ns.unwrap_or(0) as f64 / 1e3,
             follower.jitter_ns / 1e3,
             follower.drift_ppm,
+            status
+                .time_error_ns
+                .map(|e| format!("  within {:.1} µs", e as f64 / 1e3))
+                .unwrap_or_default(),
         ),
         (Role::Follower, _) => {
             let syncs = follower.sync_count;
@@ -2321,16 +2325,18 @@ fn measure_line(service: &PtpService, status: &ClockStatus) -> String {
         status.follower.drift_ppm,
     );
     line.push_str(&format!(
-        " last_delay_ns={} negative_delays={}",
+        " last_delay_ns={} negative_delays={} time_error_ns={}",
         some(status.follower.last_path_delay_ns),
         status.follower.negative_path_delays,
+        some(status.time_error_ns),
     ));
     let left = service.departure_stamps();
     line.push_str(&format!(
-        " tx_card={} tx_kernel={} tx_middle={} tx_uncertainty_ns={}",
+        " tx_card={} tx_kernel={} tx_middle={} tx_dropped={} tx_uncertainty_ns={}",
         left.card,
         left.kernel,
         left.middle,
+        left.dropped,
         some(left.uncertainty_ns),
     ));
     if status.peer_delay.mechanism == DelayMechanism::P2P {
@@ -2580,6 +2586,16 @@ impl PtpNarration {
                  times less exact",
                 if count == 1 { "" } else { "s" },
                 time_words(slowest_send_ns.unsigned_abs())
+            ),
+            PtpEvent::TimeUncertain { error_ns } => format!(
+                "PTP: the master's rate is changing (its clock is being set?): the time followed \
+                 may be off by {}",
+                time_words(error_ns.unsigned_abs())
+            ),
+            PtpEvent::TimeCertain { error_ns, worst_ns } => format!(
+                "PTP: the time followed is within {} again (it was within {} meanwhile)",
+                time_words(error_ns.unsigned_abs()),
+                time_words(worst_ns.unsigned_abs())
             ),
             PtpEvent::StepHeld { grandmaster, by_ns } => format!(
                 "PTP: grandmaster {grandmaster}'s time jumped by {}, beyond --ptp-max-step; \

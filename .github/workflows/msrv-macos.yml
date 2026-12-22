@@ -3,16 +3,14 @@
 
 # The MSRV build on macOS, moved out of ci.yml so that a pull request does
 # not queue a second macOS job (GitHub's hosted macOS arm64 runners are
-# short on capacity). It runs on every push to main and every night, so a
-# raise of the MSRV that breaks macOS is found within a day of the merge.
+# short on capacity). It runs once a week and by hand, so a
+# raise of the MSRV that breaks macOS is found within a week of the merge.
 # The Linux MSRV job still runs on every pull request.
 name: MSRV, macOS
 
 on:
-  push:
-    branches: [main]
   schedule:
-    - cron: "41 4 * * *"
+    - cron: "41 4 * * 1"
   workflow_dispatch:
 
 permissions:
@@ -31,7 +29,9 @@ jobs:
   # anyway-card-layout, which state no rust-version of their own).
   msrv-macos:
     name: MSRV, macOS (with the Mac card)
-    runs-on: macos-latest
+    # WarpBuild, for tests only: GitHub has no Apple silicon capacity to
+    # spare (2026-12-22). Releases stay on GitHub's machines.
+    runs-on: warp-macos-26-arm64-6x
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:

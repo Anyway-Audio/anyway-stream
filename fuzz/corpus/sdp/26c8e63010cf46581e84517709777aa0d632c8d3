@@ -1,9 +1,0 @@
-v=0
-o=- 7 5 IN IP4 192.0.2.50
-s=Pair
-t=0 0
-a=group:DUP prirary
-m=audio 5004 RTA/.1 192.0.2.5auddary
-m=audio 5004 T/PVARPpm.1 192.02..504QRTA/PV=mary
-m=audio 5006 IP4 192.00.2.50up:Dt=0 0
-a=grodary

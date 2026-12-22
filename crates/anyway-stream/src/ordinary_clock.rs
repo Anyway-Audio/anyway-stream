@@ -603,6 +603,47 @@ pub enum NotServing {
     UnknownLink,
 }
 
+/// The least [`ClockStatus::time_error_ns`] worth an event, ns: half a
+/// sample at 48 kHz.
+const UNCERTAIN_NS: i64 = 10_000;
+
+/// When the time followed is much less certain than it usually is, for
+/// [`PtpEvent::TimeUncertain`].
+#[derive(Debug, Clone, Copy, Default)]
+struct Certainty {
+    /// What the error stated usually is, ns, slowly followed; `None` before
+    /// the first.
+    usual_ns: Option<f64>,
+    /// The most stated since it was said to be uncertain.
+    worst_ns: Option<i64>,
+}
+
+impl Certainty {
+    fn judge(&mut self, error_ns: Option<i64>) -> Option<PtpEvent> {
+        let Some(error_ns) = error_ns else {
+            // No time given: what was said of it is over, unsaid.
+            *self = Certainty::default();
+            return None;
+        };
+        let usual = *self.usual_ns.get_or_insert(error_ns as f64);
+        if let Some(worst_ns) = &mut self.worst_ns {
+            *worst_ns = error_ns.max(*worst_ns);
+            let worst_ns = *worst_ns;
+            if error_ns as f64 <= (2.0 * usual).max(UNCERTAIN_NS as f64 / 2.0) {
+                self.worst_ns = None;
+                return Some(PtpEvent::TimeCertain { error_ns, worst_ns });
+            }
+            return None;
+        }
+        if error_ns >= UNCERTAIN_NS && error_ns as f64 >= 4.0 * usual {
+            self.worst_ns = Some(error_ns);
+            return Some(PtpEvent::TimeUncertain { error_ns });
+        }
+        self.usual_ns = Some(usual + (error_ns as f64 - usual) / 64.0);
+        None
+    }
+}
+
 /// What happened to this clock, for hosts that must react: see
 /// [`OrdinaryClock::events`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -648,6 +689,22 @@ pub enum PtpEvent {
         grandmaster: ClockIdentity,
         /// How far the second Sync was from the time the lock gave, in nanoseconds.
         off_by_ns: i64,
+    },
+    /// The time followed may now be off by up to `error_ns`, much more than
+    /// usual: the master's rate is changing (something is setting its
+    /// clock). The clock stays locked and follows; [`ClockStatus::time_error_ns`]
+    /// says how it goes. Said once, until [`PtpEvent::TimeCertain`].
+    TimeUncertain {
+        /// [`ClockStatus::time_error_ns`] then.
+        error_ns: i64,
+    },
+    /// After a [`PtpEvent::TimeUncertain`], the time followed is as good as
+    /// before again.
+    TimeCertain {
+        /// [`ClockStatus::time_error_ns`] now.
+        error_ns: i64,
+        /// The most it was meanwhile.
+        worst_ns: i64,
     },
     /// The path delay to the master followed moved from `from_ns` to
     /// `to_ns`, by more than the lock bound. The lock is withdrawn with it
@@ -1721,6 +1778,13 @@ pub struct ClockStatus {
     /// offset from master ([`crate::follower::Follower::last_offset_ns`]);
     /// `None` when not following.
     pub offset_ns: Option<i64>,
+    /// How far the time followed may be from the master's, ns, by what its
+    /// Syncs say ([`crate::follower::Follower::time_error_ns`]): what noise
+    /// leaves in it and, while the master's rate changes, how far the
+    /// latest Syncs are from it. `None` when not following, or with no time
+    /// to give. A path that takes longer one way than the other is not in
+    /// it: no Sync can show that.
+    pub time_error_ns: Option<i64>,
     /// Grandmasters the allow-list refused ([`PtpEvent::GrandmasterRefused`])
     /// heard in the last minute, at most [`REFUSED_KEPT`], most lately
     /// heard first; the rest of the array `None`. All `None` while no
@@ -1874,6 +1938,7 @@ pub struct OrdinaryClock {
     announces_sent: u64,
     /// See [`ClockStatus::no_sync`].
     no_sync: u64,
+    certainty: Certainty,
     /// Path delay changes said ([`PtpEvent::PathDelayChanged`]).
     path_delay_changes: u64,
     /// See [`ClockStatus::lesser_heard`], and when it was heard.
@@ -2045,6 +2110,7 @@ impl OrdinaryClock {
             announced: VecDeque::new(),
             announces_sent: 0,
             no_sync: 0,
+            certainty: Certainty::default(),
             path_delay_changes: 0,
             lesser_heard: None,
             twin_heard: VecDeque::new(),
@@ -2663,6 +2729,17 @@ impl OrdinaryClock {
             Sent::Sync(_) => None,
         }
     }
+    /// Says when the time followed gets much less certain than usual, and
+    /// when it no longer is.
+    fn judge_certainty(&mut self, now_ns: i64) {
+        let error = match self.role {
+            Role::Follower => self.follower.time_error_ns(),
+            _ => None,
+        };
+        if let Some(event) = self.certainty.judge(error) {
+            self.push(now_ns, event);
+        }
+    }
 
     fn update_role(&mut self, now_ns: i64) {
         let before = self.role;
@@ -2801,6 +2878,7 @@ impl OrdinaryClock {
             self.push(now_ns, PtpEvent::Serving { carried_on });
         }
 
+        self.judge_certainty(now_ns);
         self.judge_step_hold(now_ns, status.grandmaster);
         if self.slew.is_some_and(|slew| slew.done(now_ns)) || self.clock().is_none() {
             self.slew = None;
@@ -3460,6 +3538,10 @@ impl OrdinaryClock {
                 Role::Follower => self.follower.last_offset_ns(),
                 _ => None,
             },
+            time_error_ns: match self.role {
+                Role::Follower => self.follower.time_error_ns(),
+                _ => None,
+            },
             off_link_discarded: 0,
             arrivals_unchecked: 0,
             refused_grandmasters: {
@@ -3496,6 +3578,35 @@ impl OrdinaryClock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Said once when the error stated is ten microseconds and four times
+    /// the usual, and once when it is over; nothing of an error that is
+    /// always large (a noisy link), and nothing left over from a time that
+    /// is no longer given.
+    #[test]
+    fn a_time_much_less_certain_than_usual_is_said_once_and_when_it_is_over() {
+        let mut c = Certainty::default();
+        for _ in 0..100 {
+            assert_eq!(c.judge(Some(1_000)), None);
+        }
+        assert_eq!(c.judge(Some(9_000)), None);
+        let said = c.judge(Some(40_000));
+        assert_eq!(said, Some(PtpEvent::TimeUncertain { error_ns: 40_000 }));
+        assert_eq!(c.judge(Some(60_000)), None);
+        assert_eq!(c.judge(Some(8_000)), None);
+        let over = PtpEvent::TimeCertain {
+            error_ns: 1_500,
+            worst_ns: 60_000,
+        };
+        assert_eq!(c.judge(Some(1_500)), Some(over));
+
+        let mut noisy = Certainty::default();
+        assert!((0..500).all(|n| noisy.judge(Some(130_000 + n * 100)).is_none()));
+
+        c.judge(Some(90_000));
+        assert_eq!(c.judge(None), None);
+        assert_eq!(c.judge(Some(90_000)), None);
+    }
 
     const TICK_NS: i64 = 5_000_000;
     const PATH_NS: i64 = 80_000;

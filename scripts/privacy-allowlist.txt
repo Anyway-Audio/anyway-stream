@@ -59,59 +59,9 @@ match 10.20.30.40 scripts/test-privacy-scan.sh 3 -- planted case the scan's own 
 match 192.168.1.50 scripts/test-privacy-scan.sh 2 -- planted case the scan's own test appends and expects
 match jane.doe@mailhost.net scripts/test-privacy-scan.sh 1 -- planted case the scan's own test expects
 
-# Multicast DNS host names (.local) in anyway-dns and the RAVENNA
-# browser: synthetic names in tests and docs. Real machines' names are
+# Multicast DNS host names (.local) in the RAVENNA browser: synthetic names in tests and docs. Real machines' names are
 # for the private deny-list.
-match host-2.local crates/anyway-dns/README.md 1 -- example host name in the documentation of the responder's naming rule
-match mdns-host.local crates/anyway-dns/README.md 1 -- example host name in the documentation of the responder's naming rule
-match -mdns.local crates/anyway-dns/README.md 1 -- example host name in the documentation of the responder's naming rule
-match amp-1.local crates/anyway-dns/src/driver.rs 1 -- synthetic host name in the unit tests or the naming rule's docs
-match amp-1-mdns.local crates/anyway-dns/src/driver.rs 1 -- synthetic host name in the unit tests or the naming rule's docs
-match desk-mdns-2.local crates/anyway-dns/src/driver.rs 1 -- synthetic host name in the unit tests or the naming rule's docs
-match desk-mdns.local crates/anyway-dns/src/driver.rs 2 -- synthetic host name in the unit tests or the naming rule's docs
-match mdns-host.local crates/anyway-dns/src/driver.rs 4 -- synthetic host name in the unit tests or the naming rule's docs
-match my-box-mdns.local crates/anyway-dns/src/driver.rs 1 -- synthetic host name in the unit tests or the naming rule's docs
-match rack-mdns.local crates/anyway-dns/src/driver.rs 1 -- synthetic host name in the unit tests or the naming rule's docs
 match anyway-send-test.local crates/anyway-stream/tests/ravenna_loopback.rs 1 -- synthetic multicast DNS host name of the loopback-only test responder (TTL 0, a test group and port)
-match a.local crates/anyway-dns/src/message.rs 4 -- synthetic host name in the unit tests or the naming rule's docs
-match example.local crates/anyway-dns/src/message.rs 16 -- synthetic host name in the unit tests or the naming rule's docs
-match myprinter.local crates/anyway-dns/src/message.rs 2 -- synthetic host name in the unit tests or the naming rule's docs
-match next.example.local crates/anyway-dns/src/message.rs 2 -- synthetic host name in the unit tests or the naming rule's docs
-match other.local crates/anyway-dns/src/message.rs 1 -- synthetic host name in the unit tests or the naming rule's docs
-match p.local crates/anyway-dns/src/message.rs 8 -- synthetic host name in the unit tests or the naming rule's docs
-match x.local crates/anyway-dns/src/message.rs 1 -- synthetic host name in the unit tests or the naming rule's docs
-match desk.local crates/anyway-dns/src/name.rs 3 -- synthetic host name in the unit tests or the naming rule's docs
-match -2.local crates/anyway-dns/src/responder.rs 1 -- synthetic host name in the unit tests or the naming rule's docs
-match amp-1-2.local crates/anyway-dns/src/responder.rs 1 -- synthetic host name in the unit tests or the naming rule's docs
-match amp-1-3.local crates/anyway-dns/src/responder.rs 1 -- synthetic host name in the unit tests or the naming rule's docs
-match amp-1.local crates/anyway-dns/src/responder.rs 2 -- synthetic host name in the unit tests or the naming rule's docs
-match console.local crates/anyway-dns/src/wire.rs 1 -- synthetic host name in the unit tests or the naming rule's docs
-match desk.local crates/anyway-dns/src/wire.rs 3 -- synthetic host name in the unit tests or the naming rule's docs
-match amp-1.local crates/anyway-dns/tests/browser_limits.rs 14 -- synthetic host name in a loopback or in-memory test
-match fake.local crates/anyway-dns/tests/browser_limits.rs 2 -- synthetic host name in a loopback or in-memory test
-match amp-1.local crates/anyway-dns/tests/browser.rs 44 -- synthetic host name in a loopback or in-memory test
-match alpha-test.local crates/anyway-dns/tests/driver_loopback.rs 7 -- synthetic host name in a loopback or in-memory test
-match beta-test.local crates/anyway-dns/tests/driver_loopback.rs 7 -- synthetic host name in a loopback or in-memory test
-match delta-test.local crates/anyway-dns/tests/driver_loopback.rs 1 -- synthetic host name in a loopback or in-memory test
-match gamma-test.local crates/anyway-dns/tests/driver_loopback.rs 2 -- synthetic host name in a loopback or in-memory test
-match anyway-system-test-a.local crates/anyway-dns/tests/driver_system.rs 1 -- a host name the by-hand system test registers on loopback
-match anyway-system-test-b.local crates/anyway-dns/tests/driver_system.rs 1 -- a host name the by-hand system test registers on loopback
-match anyway-system-test-c.local crates/anyway-dns/tests/driver_system.rs 1 -- a host name the by-hand system test registers on loopback
-match anyway-system-test-d.local crates/anyway-dns/tests/driver_system.rs 1 -- a host name a by-hand system test gives its driver on the interface named to it (nothing is registered under it)
-match anyway-system-test-e.local crates/anyway-dns/tests/driver_system.rs 1 -- a host name a by-hand system test registers on the interface named to it
-match anyway-system-test-f.local crates/anyway-dns/tests/driver_system.rs 1 -- a host name a by-hand system test gives its browsing driver on the interface named to it
-match example.local crates/anyway-dns/tests/hostile.rs 2 -- synthetic host name in a loopback or in-memory test
-match amp-1.local crates/anyway-dns/tests/responder_fuzz.rs 4 -- synthetic host name in a loopback or in-memory test
-match amp-9.local crates/anyway-dns/tests/responder_fuzz.rs 1 -- synthetic host name in a loopback or in-memory test
-match h.local crates/anyway-dns/tests/responder_fuzz.rs 1 -- synthetic host name in a loopback or in-memory test
-match amp-1-2.local crates/anyway-dns/tests/responder.rs 3 -- synthetic host name in a loopback or in-memory test
-match amp-1-3.local crates/anyway-dns/tests/responder.rs 2 -- synthetic host name in a loopback or in-memory test
-match amp-1.local crates/anyway-dns/tests/responder.rs 37 -- synthetic host name in a loopback or in-memory test
-match amp-7.local crates/anyway-dns/tests/responder.rs 1 -- synthetic host name in a loopback or in-memory test
-match amp-9.local crates/anyway-dns/tests/responder.rs 10 -- synthetic host name in a loopback or in-memory test
-match evil.local crates/anyway-dns/tests/responder.rs 1 -- synthetic host name in a loopback or in-memory test
-match x.local crates/anyway-dns/tests/responder.rs 2 -- synthetic host name in a loopback or in-memory test
-match desk.local crates/anyway-stream-proto/tests/dns_reexport.rs 1 -- synthetic host name in a loopback or in-memory test
 match desk.local crates/anyway-stream/src/ravenna.rs 5 -- synthetic host name in the unit tests or the naming rule's docs
 match stage.left.local crates/anyway-stream/src/ravenna.rs 2 -- synthetic host name in the unit test of name hashing (two spellings of one name)
 match rack.local crates/anyway-stream/src/ravenna.rs 1 -- synthetic host name in the unit tests or the naming rule's docs

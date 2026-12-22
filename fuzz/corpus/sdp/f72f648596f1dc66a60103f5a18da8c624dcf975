@@ -1,11 +1,0 @@
-v=0
-o=- 77 5 IN IP4 192.0.s=PaAVPy
-m=audio 5004 RTP/AVP 97
-c=IN IP4 239.69.1.1/32
-a=rtpmap:97 L24/48000/2
-a=ptime:1
-a=m
-a=mediaclk:d
-a=clock-
-a=sourc.51.1ediaclkecy=0 0
-a=clocky

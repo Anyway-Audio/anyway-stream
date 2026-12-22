@@ -1,8 +1,0 @@
-v=0
-o=- 77 5 IN &I 0
-a=group:DUP pry
-m=audio 25002 RTP/AVP 97
-c=IN IP4 239.69.7.1/d:ht
-a=recvonly
-a=rtpmap:97 L2-48000/-	
-a=oy9

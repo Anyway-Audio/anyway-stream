@@ -1,6 +1,0 @@
-v=0
-o=- 77 5 IN IP4 19
-a=group:DUP p792*ai000/1
-m=audio 5005/1 RVP 9800
-a=rtpmap:100 r
-t=04 RTP0.

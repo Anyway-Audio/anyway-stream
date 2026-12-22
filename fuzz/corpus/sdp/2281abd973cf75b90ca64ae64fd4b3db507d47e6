@@ -1,6 +1,0 @@
-v=0
-o=- 77 5 I IP4 192.0
-s=PP0
-a=group:DUP primary  MP4
-m=audio 500/ 4R1TP/AVP 94 239os=00.9
-a=rtpmap:- .3 19.v8=

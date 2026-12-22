@@ -42,6 +42,9 @@ pub struct DepartureStamps {
     /// `None` when every one of them was stamped by the card or the
     /// kernel. The way from the driver to the wire is not in it.
     pub uncertainty_ns: Option<i64>,
+    /// Delay_Reqs and Pdelay_Reqs whose measurement was dropped, as their
+    /// stamp did not come where others' do.
+    pub dropped: u64,
 }
 
 /// How a departure was timed, in software.
@@ -51,6 +54,9 @@ pub(crate) enum Departure {
     Kernel(i64),
     /// No stamp: the packet left between these local times.
     Between(i64, i64),
+    /// As [`Departure::Between`], but this driver does stamp and only this
+    /// one is missing: a measurement that can be made again does without.
+    Missed(i64, i64),
 }
 
 /// The numbering of an event socket's sends, and whether its driver stamps
@@ -60,6 +66,8 @@ pub(crate) enum Departure {
 struct Queue {
     /// The kernel's number for the next datagram (`OPT_ID`).
     next: u32,
+    /// Whether this driver has ever given a stamp.
+    stamps: bool,
     /// Sends in a row whose stamp did not come.
     missed: u32,
     /// Not waited for until then (local time), after
@@ -78,6 +86,7 @@ pub(crate) struct Departures {
     card: AtomicU64,
     kernel: AtomicU64,
     middle: AtomicU64,
+    dropped: AtomicU64,
     /// Half of each of the last sends taken at their middle; `None` for
     /// one stamped.
     recent: Mutex<VecDeque<Option<i64>>>,
@@ -124,13 +133,13 @@ impl Departures {
         sent?;
         let key = queue.next;
         queue.next = queue.next.wrapping_add(1);
-        let departure = match self.kernel_stamp(socket, &mut queue, key, before) {
+        Ok(match self.kernel_stamp(socket, &mut queue, key, before) {
             Some(left) => Departure::Kernel(left),
+            // Among stamped ones: only until so many are missing that the
+            // driver is taken to have stopped.
+            None if queue.stamps && queue.retry_at_ns.is_none() => Departure::Missed(before, after),
             None => Departure::Between(before, after),
-        };
-        drop(queue);
-        self.note(departure);
-        Ok(departure)
+        })
     }
 
     /// Runs `send` and gives its result with the local times just before
@@ -160,29 +169,40 @@ impl Departures {
             return None;
         }
         let waits = queue.retry_at_ns.is_none_or(|at| before_ns >= at);
-        let timeout = if waits {
-            super::service::TX_STAMP_TIMEOUT
-        } else {
-            std::time::Duration::ZERO
+        let timeout = match (waits, queue.stamps) {
+            (false, _) => std::time::Duration::ZERO,
+            (true, true) => super::service::TX_STAMP_TIMEOUT,
+            // Most often the stamp is there when the call returns: a
+            // driver not known to give any is not waited for long.
+            (true, false) => super::service::KERNEL_STAMP_TIMEOUT,
         };
         let deadline = std::time::Instant::now() + timeout;
+        let withheld = self.unstamped_for_test.load(Ordering::Relaxed);
         let found = loop {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             match super::linux::tx_stamp(socket, left) {
+                Ok(Some(_)) if withheld => {}
                 // A number behind this one's is an older send's, late.
-                Ok(Some(stamp)) if (stamp.key.wrapping_sub(key) as i32) < 0 => {}
+                Ok(Some(stamp)) if (stamp.key.wrapping_sub(key) as i32) < 0 => {
+                    queue.stamps = true;
+                }
                 Ok(Some(stamp)) => {
+                    queue.stamps = true;
                     // Ahead of the count: the kernel numbered a send that
-                    // failed (some versions do). Nothing was sent after
-                    // this one, so it is this one's; count on from it.
+                    // failed (some versions do), or one made past this.
+                    // Nothing was sent after this one, so it is this
+                    // one's; count on from it.
                     queue.next = stamp.key.wrapping_add(1);
-                    break stamp.software_ns;
+                    // Of the number expected, but from before the send:
+                    // that of one made past this. This one's follows.
+                    if let Some(local) = stamp.software_ns.and_then(|w| to_local(w, before_ns)) {
+                        break Some(local);
+                    }
                 }
                 Ok(None) | Err(_) => break None,
             }
         };
-        let found = found.filter(|_| !self.unstamped_for_test.load(Ordering::Relaxed));
-        let Some(wall_ns) = found else {
+        if found.is_none() {
             if waits {
                 queue.missed += 1;
                 if queue.missed >= super::service::HEAL_AFTER {
@@ -191,10 +211,10 @@ impl Departures {
                 }
             }
             return None;
-        };
+        }
         queue.missed = 0;
         queue.retry_at_ns = None;
-        to_local(wall_ns, before_ns)
+        found
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -202,18 +222,23 @@ impl Departures {
         None
     }
 
-    /// Counts a departure timed in software.
+    /// Counts a departure timed in software and used.
     pub(crate) fn note(&self, departure: Departure) {
         match departure {
             Departure::Kernel(_) => {
                 self.kernel.fetch_add(1, Ordering::Relaxed);
                 self.remember(None);
             }
-            Departure::Between(before, after) => {
+            Departure::Between(before, after) | Departure::Missed(before, after) => {
                 self.middle.fetch_add(1, Ordering::Relaxed);
                 self.remember(Some(after.saturating_sub(before).max(0) / 2));
             }
         }
+    }
+
+    /// Counts a departure not used, for want of its stamp.
+    pub(crate) fn note_dropped(&self) {
+        self.dropped.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Counts a departure the card stamped.
@@ -236,6 +261,7 @@ impl Departures {
             kernel: self.kernel.load(Ordering::Relaxed),
             middle: self.middle.load(Ordering::Relaxed),
             uncertainty_ns: recover(&self.recent).iter().copied().flatten().max(),
+            dropped: self.dropped.load(Ordering::Relaxed),
         }
     }
 
@@ -280,6 +306,13 @@ mod tests {
         (from, to)
     }
 
+    /// Sends as the service does: what is used is counted.
+    fn send(departures: &Departures, from: &UdpSocket) -> Departure {
+        let left = departures.send(from, || from.send(&[0; 44])).unwrap();
+        departures.note(left);
+        left
+    }
+
     /// The defect of 2026-12-22: a send call that ended late moved the
     /// departure by half as much. The kernel's stamp does not move.
     #[test]
@@ -290,7 +323,7 @@ mod tests {
         departures.end_sends_late(5_000_000);
         for _ in 0..5 {
             let before = local_now_ns();
-            let left = departures.send(&from, || from.send(&[0; 44])).unwrap();
+            let left = send(&departures, &from);
             let Departure::Kernel(left) = left else {
                 panic!("loopback stamps departures: {left:?}");
             };
@@ -312,7 +345,7 @@ mod tests {
         let departures = Departures::default();
         // Not asked for, as where the system has no such stamps.
         departures.end_sends_late(1_000_000);
-        let left = departures.send(&from, || from.send(&[0; 44])).unwrap();
+        let left = send(&departures, &from);
         let Departure::Between(before, after) = left else {
             panic!("{left:?}");
         };
@@ -329,19 +362,19 @@ mod tests {
         departures.ask(&from);
         departures.withhold_stamps(true);
         for _ in 0..super::super::service::HEAL_AFTER {
-            departures.send(&from, || from.send(&[0; 44])).unwrap();
+            send(&departures, &from);
         }
         assert!(recover(&departures.queue).retry_at_ns.is_some());
         // Tried again when the time comes, and used from then on.
         departures.withhold_stamps(false);
         recover(&departures.queue).retry_at_ns = Some(0);
-        let left = departures.send(&from, || from.send(&[0; 44])).unwrap();
+        let left = send(&departures, &from);
         assert!(matches!(left, Departure::Kernel(_)), "{left:?}");
         assert_eq!(recover(&departures.queue).retry_at_ns, None);
         // The uncertainty is said until the last 64 are all stamped.
         assert!(departures.status().uncertainty_ns.is_some());
         for _ in 0..KEPT {
-            departures.send(&from, || from.send(&[0; 44])).unwrap();
+            send(&departures, &from);
         }
         assert_eq!(departures.status().uncertainty_ns, None);
     }
@@ -362,7 +395,7 @@ mod tests {
         let taken = super::super::linux::tx_stamp(&from, std::time::Duration::from_secs(1));
         assert_eq!(taken.unwrap().unwrap().key, 0);
         for _ in 0..3 {
-            let left = departures.send(&from, || from.send(&[0; 44])).unwrap();
+            let left = send(&departures, &from);
             assert!(matches!(left, Departure::Kernel(_)), "{left:?}");
         }
         assert_eq!(recover(&departures.queue).next, 4);
@@ -376,5 +409,66 @@ mod tests {
             to_local(now.wall_ns - 10_000, now.local_ns()),
             Some(now.local_ns())
         );
+    }
+
+    /// Where stamps come and one does not, that one is said to be missing;
+    /// after eight the driver is taken to have stopped.
+    #[test]
+    fn a_stamp_missing_among_others_is_told_from_a_driver_that_gives_none() {
+        let (from, _to) = pair();
+        let departures = Departures::default();
+        departures.ask(&from);
+        assert!(matches!(send(&departures, &from), Departure::Kernel(_)));
+        departures.withhold_stamps(true);
+        for n in 1..super::super::service::HEAL_AFTER {
+            let left = send(&departures, &from);
+            assert!(matches!(left, Departure::Missed(..)), "{n}: {left:?}");
+        }
+        for _ in 0..3 {
+            assert!(matches!(send(&departures, &from), Departure::Between(..)));
+        }
+    }
+
+    /// Eight sends on a driver that never stamps do not take 160 ms.
+    #[test]
+    fn a_driver_not_known_to_stamp_is_waited_for_only_briefly() {
+        let (from, _to) = pair();
+        let departures = Departures::default();
+        departures.ask(&from);
+        departures.withhold_stamps(true);
+        let started = std::time::Instant::now();
+        for _ in 0..super::super::service::HEAL_AFTER {
+            assert!(matches!(send(&departures, &from), Departure::Between(..)));
+        }
+        let took = started.elapsed();
+        assert!(
+            took < 4 * super::super::service::TX_STAMP_TIMEOUT,
+            "{took:?}"
+        );
+    }
+
+    /// A datagram sent past the count, with its stamp still on the queue:
+    /// the next send takes its own stamp, not that one, and counts on.
+    #[test]
+    fn a_datagram_sent_past_the_count_does_not_lose_it() {
+        let (from, _to) = pair();
+        let departures = Departures::default();
+        departures.ask(&from);
+        assert!(matches!(send(&departures, &from), Departure::Kernel(_)));
+        from.send(&[0; 44]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        for n in 0..5 {
+            let before = local_now_ns();
+            let left = send(&departures, &from);
+            let Departure::Kernel(at) = left else {
+                panic!("{n}: {left:?}");
+            };
+            assert!(
+                at >= before,
+                "{n}: another's stamp, {} ns early",
+                before - at
+            );
+        }
+        assert_eq!(departures.status().middle, 0);
     }
 }

@@ -235,6 +235,10 @@ pub fn make_servo(
             source,
             current_freq_ppb,
         )),
+        // `ServoKind` is non-exhaustive from anyway-ptp-servo 0.1.0-beta.9,
+        // so a later release may add a servo. Another servo in its place
+        // would steer a clock in a way nobody asked for.
+        other => unreachable!("a servo this crate does not know: {other:?}"),
     }
 }
 

@@ -203,23 +203,48 @@ run (except over Wi-Fi on macOS, which hides the card's address;
 `--clock-id` sets one by hand). When the grandmaster changes, a sender
 announces a new version of its stream that names the new one.
 
-Arrival times come from the kernel, on macOS and on Linux. Departure
-times come from the kernel on Linux, where the network driver says it
-stamps them (`ethtool -T`: `software-transmit`); elsewhere they are read by
-the program around the send, which is then the larger share of the clock's
-noise.
+Arrival times come from the kernel, on macOS and on Linux; departure
+times do on Linux where the network driver stamps them ("When a message
+left", below), and are otherwise read by the program.
 
 The time followed is taken from the fastest quarter of the packets, both
 ways: a line through the fastest quarter of the last 16 s of Syncs (at
 least 8 of them), and the mean of the same share of the last 16 path
 delays. Queues in switches and in either computer only ever add delay, so
 the fastest packets carry the least of it; and it must be the same share
-both ways. Until 2026-12-22 the average Sync was used with the least path
-delay, which left the time early by half of the average queueing: 25 to 30
-µs under 100 µs of jitter, about 190 µs on 100 Mbit/s links 40 % full of
-bursts ([ptp-comparison-results.md](ptp-comparison-results.md)). A delay
-that differs from one direction to the other is still not seen, by this or
-any clock that measures both ways together.
+both ways. Before, the average Sync was used with the least path delay,
+which left the time early by half of the average queueing: about 25 µs
+under 100 µs of jitter, and 185 µs on 100 Mbit/s links 40 % full of bursts
+(simulated clocks, real packets, 2026-12-22). A delay that differs from one
+direction to the other is still not seen, by this or any clock that
+measures both ways together.
+
+**When the master's own clock is being set** (its NTP client slews it, say)
+its rate changes under a line drawn through 16 s. The latest 4, 8, 16... of
+the Syncs are therefore held against the line at each Sync: when they end
+further from it than their noise explains, the older ones are let go until
+they agree, and the window grows back. A master slewed by 179 ppm, as
+timesyncd did to a Raspberry Pi, is followed within 40 µs, and within 10
+again after 0.8 s (simulated, on a quiet link; it was 505 µs and 31 s with
+the whole window always used). Three Syncs at the new rate are needed to
+see it, or, under jitter, as many as it takes to stand out of it (up to
+129 µs and 2 to 3 s under 20 µs of jitter). A busy computer also delivers
+several packets in a row late, which looks the same; so a master is only
+taken to have slowed down when all of its latest packets are late, the
+fastest too. Without that, a steady master was up to 267 µs from the time
+followed; with it, 23 µs at worst in 62 simulated hours.
+
+**The clock says how far off it may be**, from the first Sync that shows
+it, while it stays locked: `ClockStatus::time_error_ns`, the snapshot a
+real-time thread reads, `ClockSource::time_error_ns` for a stream's clock,
+`time_error_ns` in `anyway ptp --measure` and `anyway ptp sys` (whose
+figures to the kernel include it), `within` in the status line, and the
+events `TimeUncertain` and `TimeCertain`. It is what noise can leave in the
+line, what a change of rate too small to be seen can, and how far the
+latest Syncs are from it. In the simulations the true error was within it
+more than 99.9 % of the time with a steady master; in the minutes after a
+slew it was over it for up to a fifth of the time, and over twice it for
+0.1 %. An asymmetric path is not in it.
 
 ## When the machine sleeps
 
@@ -342,21 +367,28 @@ they are not used yet.
 `PtpService::departure_stamps` counts each kind and gives
 `uncertainty_ns`, half the longest send call among the last 64 departures
 taken the third way. `anyway ptp` says when that happens, and
-`--measure` prints `tx_card`, `tx_kernel`, `tx_middle` and
-`tx_uncertainty_ns`. The offsetScaledLogVariance this clock measures while
+`--measure` prints `tx_card`, `tx_kernel`, `tx_middle`,
+`tx_dropped` and `tx_uncertainty_ns`. The offsetScaledLogVariance this clock measures while
 it follows, and announces when it serves, has the send calls' error in it
 where the third way is used; a serving clock that loses the kernel's
 stamps states it again, wider, after 256 sends without one.
 clockAccuracy is announced as unknown unless the host states one; a host
 that does must allow for `uncertainty_ns` itself.
 
-After eight kernel stamps in a row have not come, they are asked for but
-not waited for, and waited for again every 30 s.
+Where a driver stamps and one stamp does not come within 20 ms, a Sync or
+a Pdelay_Resp goes on the middle of its call; a Delay_Req's or a
+Pdelay_Req's measurement is dropped (`dropped`, `tx_dropped`), as the next
+one comes soon. After eight in a row have not come, stamps are asked for
+but not waited for, the middle is used for all, and they are waited for
+again every 30 s. A driver that has never given one is waited for 1 ms.
+
+`scripts/ptp-tx-stamps-check.sh` checks all this on a machine with a card
+that stamps.
 
 ## PTP: where the defaults depart from AES67 and IEEE 1588
 
 By default Anyway Stream follows and serves PTP under the AES67 media
-profile with its own defaults. Five of them depart from AES67 Annex A
+profile with its own defaults. Six of them depart from AES67 Annex A
 or IEEE 1588-2019 on purpose:
 
 | What | AES67 Annex A or IEEE 1588-2019 | Anyway Stream's default | Why |
@@ -366,6 +398,7 @@ or IEEE 1588-2019 on purpose:
 | announceReceiptTimeout | 3 intervals (A.2.2) | 4 intervals, and never under 6 s | One or two lost Announces do not unseat a master, including one that announces every 2 s |
 | A better clock heard while another serves (9.3.3, Figure 33) | it goes to MASTER at the next state decision | it follows the master serving until locked, then takes over carrying that master's time on | The network's time does not step when a better clock joins |
 | A master-capable clock whose master has gone (9.2.6.12 expiry) | it may go to MASTER at once | `ServeGuard` keeps it from serving while a better clock heard lately may still be there: as long as a follower would hold that clock, and 48 s while fewer than two gaps of it are known; records go 64 s after its last Announce | Two clocks do not serve at once after a lost Announce or two |
+| The master followed starts to announce a worse clock than this one (9.3.3, Figure 33; the data set comparison of 9.3.4) | a clock that may serve goes to MASTER at the state decision after that Announce | it waits for a second worse Announce in a row (distinct sequenceIds, no better one between), then takes over carrying the time on; the same for Announces that name a grandmaster not on the allowed list (`PtpConfig::allowed_grandmasters`) before the master is left | One stray or forged worse Announce changes nothing (SMPTE ER 1009 5.11; [robustness.md](robustness.md)) |
 
 Both modes follow a master only once it has qualified (two Announces
 with distinct sequenceIds within four of its intervals, IEEE 1588-2019
@@ -379,7 +412,9 @@ The cost of the 9.3.3 departure is the better clock's lock time before
 it serves: 2.9 s on loopback (below). The cost of the guard is up to 48 s
 without a master when a better clock heard only once or twice vanishes,
 and up to 64 s when one returns from an outage and dies at once
-([STATUS.md](STATUS.md), "waiting to serve").
+([STATUS.md](STATUS.md), "waiting to serve"). The cost of
+waiting for a second worse Announce is one more of the master's Announce
+intervals before the takeover: 1 s measured at an interval of 1 s.
 
 `--aes67-defaults` (`PtpProfile::Aes67Defaults` in the library) uses
 Annex A's values instead:
@@ -392,8 +427,8 @@ Annex A's values instead:
   taken only once stated for a whole time-out);
 - domain 0, 8 Syncs a second, Delay_Req once a second.
 
-The two departures in serving (follow before taking over, and the
-guard) stay under `--aes67-defaults`. It is for `ptp`, `receive` and
+The three departures in serving (follow before taking over, the
+guard, and the second worse Announce) stay under `--aes67-defaults`. It is for `ptp`, `receive` and
 `send`; `card` and `--ptp-profile st2059-2` refuse it.
 
 Measured on 2026-12-20, between two processes over loopback in a

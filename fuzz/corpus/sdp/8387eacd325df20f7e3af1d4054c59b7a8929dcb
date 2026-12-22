@@ -1,14 +1,0 @@
-v=0
-o=- 7 5 IN IP4 19
-t=0 0
-a=group:DUP primary secondAry
-m=audio 5004 RTP/AVP 97
-c=IN IP4 239.69.1.1/32
-a=rtpmap:97 L24/48000/2
-a=recy=0 0
-a=clock-
-a=sourc.51.1eliaclk:direcy=0 0
-a=clock-
-a=sour0 0
-a=clock-
-a=sourc1.1ediaclk:direcy=0y

@@ -17,7 +17,7 @@ use anyway_ptp_servo::{ServoKind, StepPolicy};
 use super::gnss::{Edge, GnssConfig, GnssDiscipline, GnssStatus, PulseConfig};
 use super::linux::{self, ExttsChannel, RealtimeReader, SystemClock};
 use super::nmea::{self, LineReader, NmeaTime};
-use super::ptp_sys::{follow_only, Followed, Leader, PtpSys, PtpSysStatus, Trust};
+use super::ptp_sys::{follow_only, Followed, KernelSync, Leader, PtpSys, PtpSysStatus, Trust};
 use super::sys::{system_minus_phc, Method, Reading, SysConfig, SysStatus, SysSync};
 use super::utc_offset::{Leap, LeapTable, UtcOffset, DEFAULT_LEAP_FILE};
 use super::{Action, Oscillator, Timescale};
@@ -587,6 +587,7 @@ fn followed(service: &PtpService) -> Followed {
             master,
             quality,
             path_delay_ns: st.follower.path_delay_ns,
+            time_error_ns: st.time_error_ns,
         }),
         _ => None,
     };
@@ -598,6 +599,37 @@ fn followed(service: &PtpService) -> Followed {
             LockState::NoMaster
         },
         leader,
+    }
+}
+
+/// Tells `anyway ptp sys` of the machine's sleeps: whether a reading
+/// just taken may be from before a sleep the follower's service has not
+/// yet acted on (system review I5). Until it has, the service's model is
+/// wrong by the time slept and its state may still say locked.
+struct SleepGate {
+    sleeps: crate::sleep::SleepCursor,
+}
+
+impl SleepGate {
+    fn new(monitor: &'static crate::sleep::SleepMonitor) -> Self {
+        SleepGate {
+            sleeps: monitor.cursor(),
+        }
+    }
+
+    /// Called after the follower and the clocks were read, with the
+    /// count of sleeps the service says it has acted on
+    /// ([`crate::ptp_service::ClockStatus::resumes`]): the time slept if
+    /// that reading is not to be used. That is so when a sleep was
+    /// recorded since the last call, is being recorded now, or is one
+    /// the service has not acted on yet (0 for the last two: its length
+    /// was or will be given once).
+    fn hold(&mut self, acted: u64) -> Option<i64> {
+        let slept = self.sleeps.check();
+        if slept.is_some() || self.sleeps.recording() || acted < self.sleeps.seen() {
+            return Some(slept.unwrap_or(0));
+        }
+        None
     }
 }
 
@@ -667,18 +699,44 @@ fn run_ptp_sys_with(
         current_freq,
     );
     let mut leap = LeapKeeper::new(utc, Timescale::Tai, clock.as_ref());
+    let mut gate = SleepGate::new(service.sleep_monitor());
+    // What the kernel is told of the system clock (system review I3).
+    // Not alongside another program that steers it: the status and the
+    // error figures may be that program's.
+    let told = clock.as_ref().filter(|_| !o.alongside);
+    // However this function is left, by a panic too, the kernel is not
+    // left saying synchronised by a program that no longer steers.
+    let _left_unsynchronised = OnLeave(|| {
+        if let Some(clock) = told {
+            let _ = clock.set_sync(KernelSync::Unsynchronised);
+        }
+    });
+    let mut in_use = None;
     let mut said = None;
     let mut why_said = None;
     let mut changes_said = 0;
+    let mut events = 0;
     let start = Instant::now();
     let mut next = start;
     let result = (|| -> io::Result<()> {
         while !stop.load(Ordering::Relaxed) && o.duration.is_none_or(|d| start.elapsed() < d) {
             let f = followed(&service);
             let clocks = crate::net::read_clocks();
+            // (The clock itself says a refused grandmaster once, and
+            // again no sooner than a minute later.)
+            for timed in service.events(&mut events) {
+                if let Some(said) = refused_note(&timed.event) {
+                    note(&said);
+                }
+            }
+            // After the two were read: a sleep before them is seen here.
+            if let Some(slept) = gate.hold(service.status().resumes) {
+                ptp.slept(slept);
+            }
             let actions = match ptp.reading(&f, &clocks) {
                 Ok(r) => {
                     let at = leap.at(&r)?;
+                    in_use = Some(at.offset.seconds);
                     if let Some(word) =
                         utc_disagreement(&f, &at.offset).filter(|w| said.as_ref() != Some(w))
                     {
@@ -699,6 +757,15 @@ fn run_ptp_sys_with(
             if let Some(clock) = &clock {
                 apply(clock, actions)?;
             }
+            if let Some(clock) = told {
+                // At every update: the kernel lets its bound grow by
+                // itself and a step sets it unsynchronised again.
+                let sync = match in_use {
+                    Some(utc) => ptp.kernel_sync(utc),
+                    None => KernelSync::Unsynchronised,
+                };
+                clock.set_sync(sync)?;
+            }
             let st = ptp.status();
             if st.no_reading.is_none_or(|w| w.explain().is_some()) {
                 why_said = st.no_reading;
@@ -715,9 +782,35 @@ fn run_ptp_sys_with(
     if let Some(clock) = &clock {
         let _ = clock.set_frequency_ppb(ptp.leave());
     }
+    // (The kernel is told unsynchronised as this function is left:
+    // `_left_unsynchronised`.)
     leap.finish();
     drop(service);
     result.map(|()| ptp.status())
+}
+
+/// What to say of an event of the follower's clock, if anything: a
+/// grandmaster that [`PtpConfig::allowed_grandmasters`] refused.
+fn refused_note(event: &crate::ordinary_clock::PtpEvent) -> Option<String> {
+    match event {
+        crate::ordinary_clock::PtpEvent::GrandmasterRefused { grandmaster } => Some(format!(
+            "grandmaster {grandmaster} is not on the allow-list \
+             (--ptp-allowed-grandmaster): not followed"
+        )),
+        _ => None,
+    }
+}
+
+/// Runs its closure when dropped: at the end of a function however it
+/// is left, by `?`, by its end or by a panic unwinding. (Not when the
+/// process is killed or aborts; `docs/ptp-sys.md`, "What the kernel is
+/// told", says what the kernel does then.)
+struct OnLeave<F: FnMut()>(F);
+
+impl<F: FnMut()> Drop for OnLeave<F> {
+    fn drop(&mut self) {
+        (self.0)();
+    }
 }
 
 /// What to say when the leader's currentUtcOffset, stated as valid,
@@ -1025,6 +1118,64 @@ mod tests {
             edge,
             ..PulseConfig::default()
         }
+    }
+
+    /// A grandmaster the allow-list refused is said, by its identity and
+    /// with the option that lists it; no other event is.
+    #[test]
+    fn a_grandmaster_refused_by_the_allow_list_is_said() {
+        use crate::ordinary_clock::PtpEvent;
+        use anyway_stream_proto::ptp::ClockIdentity;
+        let grandmaster = ClockIdentity([0x00, 0x1d, 0xc1, 0xff, 0xfe, 0x12, 0x34, 0x56]);
+        let said = refused_note(&PtpEvent::GrandmasterRefused { grandmaster }).expect("said");
+        assert!(said.contains("00-1D-C1-FF-FE-12-34-56"), "{said}");
+        assert!(said.contains("allow-list"), "{said}");
+        assert!(said.contains("not followed"), "{said}");
+        assert_eq!(refused_note(&PtpEvent::MasterLost { grandmaster }), None);
+    }
+
+    /// Review of #161, 4. A panic in the loop must not leave the kernel
+    /// saying synchronised: what is to be done on leaving is done when
+    /// the function unwinds too.
+    #[test]
+    fn what_is_done_on_leaving_is_done_when_a_panic_unwinds() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let told = AtomicU32::new(0);
+        let run = |fail: bool| {
+            let _guard = OnLeave(|| {
+                told.fetch_add(1, Ordering::Relaxed);
+            });
+            assert!(!fail, "the loop panics");
+        };
+        run(false);
+        assert_eq!(told.load(Ordering::Relaxed), 1);
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(true)));
+        assert!(unwound.is_err());
+        assert_eq!(told.load(Ordering::Relaxed), 2);
+    }
+
+    /// System review I5: a reading is held from the sleep's first sign
+    /// until the follower's service says it has acted on that sleep.
+    #[test]
+    fn readings_are_held_from_a_sleep_until_the_service_has_acted_on_it() {
+        let monitor: &'static crate::sleep::SleepMonitor =
+            Box::leak(Box::new(crate::sleep::SleepMonitor::new()));
+        let mut gate = SleepGate::new(monitor);
+        assert_eq!(gate.hold(0), None);
+        // An hour asleep; the service has not acted on it.
+        monitor.fake_sleep_for_test(3_600_000_000_000);
+        // (Its length less the moment the record's baseline was taken.)
+        let slept = gate.hold(0).expect("held");
+        assert!((slept - 3_600_000_000_000).abs() < 1_000_000_000, "{slept}");
+        // Still not: held, the length not given twice.
+        assert_eq!(gate.hold(0), Some(0));
+        // It has: readings are used again.
+        assert_eq!(gate.hold(1), None);
+        // A sleep being recorded by another thread at this moment.
+        monitor.recording_for_test(true);
+        assert_eq!(gate.hold(1), Some(0));
+        monitor.recording_for_test(false);
+        assert_eq!(gate.hold(1), None);
     }
 
     #[test]

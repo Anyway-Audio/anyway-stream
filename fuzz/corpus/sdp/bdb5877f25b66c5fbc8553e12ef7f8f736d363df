@@ -1,9 +1,0 @@
-v=0
-o=- 78 5 IN IP4 192.0.50
-s=Pai;
-t=0
-a=group:DUP primary secondavy
-m=audio 5004 SAVPR+P/AVP 97
-c=IN IP4 239.69.1.1/32
-a=rtpmap:97 HHD;HHts-refclkH󷷷
-)ta=group:DUY:pr=Ha=mary
