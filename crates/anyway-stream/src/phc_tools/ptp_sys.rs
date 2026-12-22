@@ -198,7 +198,9 @@ impl NoReading {
                  run) against this machine's own steady clock since the start, and this is \
                  not the first update: the step is refused and \
                  the system clock keeps its time (holding over) until the leader is within \
-                 the limit again. If the leader is right and this clock wrong, restart this \
+                 the limit again. A machine clock more than 100 ppm off (a virtual \
+                 machine's, a badly calibrated TSC) is refused in the same way after a \
+                 time, with an honest leader. If the leader is right and this clock wrong, restart this \
                  program (its first update may step any distance); --max-step-ms 0 follows \
                  any step",
             ),

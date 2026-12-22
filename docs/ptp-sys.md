@@ -116,10 +116,16 @@ a machine waking finds its clock within what its hardware clock
 drifted), below what harms (certificate validity, log order and timers
 count in seconds), the size of the one large honest step there is (a
 leap second mishandled somewhere), and the limit
-`--untraceable-limit-ms` already had. With the run-long check, a
-hostile leader can move the clock by the limit and 100 ppm of the time
-run, and no further. An allow-list of grandmasters stops that too; it
-is the stronger guard where the grandmasters are known. The library has one
+`--untraceable-limit-ms` already had.
+
+What the guard does not stop: a patient leader. Under the rule a
+hostile leader that says its time is traceable can still move the clock
+by the limit and 100 ppm of the time run, with the kernel told
+synchronised all the while. Measured in simulation at the defaults:
+9.45 s in a first day (one hop and the drift allowed), about 257 s in
+30 days, about 52 minutes in a year. The guard bounds the rate, not the
+total. Only an allow-list of grandmasters bounds the total; it is the
+stronger guard where the grandmasters are known. The library has one
 (`PtpConfig::allowed_grandmasters`, which `PtpSysOptions::ptp` carries);
 the command has no option for it yet.
 
