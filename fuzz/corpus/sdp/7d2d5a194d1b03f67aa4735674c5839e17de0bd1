@@ -1,5 +1,0 @@
-v=0
-o=6 77 5 IA IP4 192.000
-a=source-filter: incl IN IP4 2 
-a=souriltr: ein3
-a=source-filter: incl IN IP4 2

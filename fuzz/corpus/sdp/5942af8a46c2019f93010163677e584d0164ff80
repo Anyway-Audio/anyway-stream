@@ -1,7 +1,0 @@
-v=0
-o=- 7 5 IN IP4 192.0.2.50
-s=mcondary
-m=audio 0016 RTP/AVP 97
-c=IN IP4 9.69.1.1/32
-a=rtpmap:97 L24/08/4/002
-a=ptiary

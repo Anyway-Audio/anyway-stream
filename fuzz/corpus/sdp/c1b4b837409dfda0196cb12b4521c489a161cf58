@@ -1,6 +1,0 @@
-v=0
-o=- 77 5 IN IP4 192.0.2
-t=0 0
-a=group:DUP primra 
-m=audio 5004 RTP/AVP 97=IN I1/32
-a=rtpmap:nnnn97 L2v=0

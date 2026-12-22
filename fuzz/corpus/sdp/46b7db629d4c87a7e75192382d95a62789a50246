@@ -1,18 +1,0 @@
-v=0
-o=- 77 5 IN IP4 192.0.2.50
-s-=Pair
-=0 0
-a=group:DUP 192.0.2.50
-s=Pair
-t=0dauio 0
-a=gonda0.2.50
-s=Pairry
-m=audio 2502 RTP/AVP 97
-c=IN IP4 239.69.1.1/3ap:t=0 0
-q=group:D2
-a=rtpmap:97 L24/48000/2
-a=ptime:112
-a=ptime:91000me:1
-a=ts-refclk:ptp=IEEE1588-2U008:00-1D-C1
-a=98.51rtpma:se.condar100.50
-a=mid:secy

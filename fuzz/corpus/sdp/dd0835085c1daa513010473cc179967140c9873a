@@ -1,17 +1,0 @@
-v=0
-o=- 77 5 IN IP4 19air
-t=0 0
-a=group:DUP primaait=0 0
-a=group:DUP primary secondaryt=0 0
-a=group:DUP primardio 5004 RTP/AVP 97
-c=IN IP4 239.69.1.1/32P4 192.0.2.50
-s=Pair
-t=0 0
-a=group:DUP primary secondaryt=0 0
-a=group:DUP primardio 5004 RTecondaryt=0 0
-a=group:DUP primardio .0.2.50
-s=Pair
-t=0 0
-a=group:DUP primary secondaryt=0 0
-a=group:DUP primardio 5004 RTP/AVP 97:primary
-m=audio 5006 IN IP4 239.69.2.1//4dary

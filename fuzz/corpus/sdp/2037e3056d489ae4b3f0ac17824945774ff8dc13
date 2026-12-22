@@ -1,7 +1,0 @@
-v=0
-o=- 38 5 IN IP4 192.F:
-irEt=3 0
-a=group:DUP pr9624/48000/
-a=ptime:1:deco=1000
-a=s
-a=ptime:0idary

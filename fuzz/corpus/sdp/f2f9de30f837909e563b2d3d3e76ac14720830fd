@@ -1,9 +1,0 @@
-v=0
-o=- 5 7 I I 0
-a=c1
-m=audio 5 TP/AVP 98
-a=so51.100.9
-a=rtp:8am9p4800098
-a=so51.100.9
-a=rtp:8am9P 100$
-a=rtpmap:

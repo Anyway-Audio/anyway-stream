@@ -1,7 +1,0 @@
-v=0
-o=- 77 5 IN IP4 econdary
-m=audio 5004 RTP/AVP 97
-c 4N =32
-a=rtpmap:97 L24/48000/2
-a=ptime:0
-a==-01c

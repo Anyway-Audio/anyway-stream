@@ -1,6 +1,0 @@
-v=0
-o=- 5 7 IN IP4 198.51.100.9=
-a=source-filter: incl IN IP4 239.1.2.3 
-a=t=
-a=source-filter: incl IN IP4 2ramecoun
-a=ptime:0.1aw/900

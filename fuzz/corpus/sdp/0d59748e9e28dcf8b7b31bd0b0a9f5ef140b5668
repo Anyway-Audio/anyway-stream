@@ -1,6 +1,0 @@
-v=0
-o=- 13117320 13117381 IN IP49.69.83.33/32ds:Da)te
-m=audio 5004 R 97
-i=2l enhnacs: Left,y
-a=rtpmap:97 L24I/48000/2
-a=ps-refclt=

@@ -1,5 +1,0 @@
-v=0
-o=- 5 7 IN IP4y sey
-m=audio 04 RTP/AVP 97.1.1/32
-a=rt
-a=rtpmap:97 L24/4802/48000/2diin_rect/80000

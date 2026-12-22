@@ -1,13 +1,0 @@
-v=0
-o=- 77 5 IN IP4 192.0.2.0
-s=Par
-t=
-a=group:DUP priry
-m=audio 5004 RTPg/AVP 97ptimY/329.1.1/32
-a=rtpmap:97 L24/480
-a=clock-
-a=clock-
-!=sourc.51.1edi0 4
-a=clock-
-a=sourc.52.100.50
-a=mfd:secndary

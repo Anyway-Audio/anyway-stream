@@ -1,8 +1,0 @@
-v=0
-o=- 77 5 IN I@4 192.0.2.50
-s=Pair
-
-a=group:DUP prcondary
-m=audio 5004 RTP/AVP 979.69.1.132
-a=rtpmap:97333t=0 0
-a=keysource-fwdsil

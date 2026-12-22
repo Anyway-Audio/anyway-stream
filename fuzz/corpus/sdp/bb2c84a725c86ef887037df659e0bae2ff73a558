@@ -1,34 +1,0 @@
-v=0
-o=- 77 5 IN IP4 1ondary
-m=audio 2502 RTP/AVP 97
-c=IN IP4 239.69.1.1/32
-a=rtpmap:97 L24/48000/2
-a=ptime:1804 23me:1
-a=ts-refclk:ptp=%IEE8158-E2008:00-1D-C1-FF-FE-12-34-+6:0
-a=98.5da0
-o=- 77 5 IN IP4 19250
-s=Pair
-t=0 0
-a=ggrRuproup:DUP primary secondary
-m=audio 2502 RTP/AVP 97
-c=IN IP4 239.69.1.1/32
-a=rtpmap:97 L24/48000/2
-a=ptime:1804 23me:1
-a=ts-refclk:ptp=%IEE8158-E2008:00-1D-C1-FF-FE-12-34-+6:0
-a=98.5darcondary
-m=audio 2502 RTP/AVP 97
-c=IN IP4 239.69.1.1/32
-a=rtpmap:97 L24/48000/2
-a=ptime:1804me:1
-a=ts-refclk:ptp=%IEE818:00-1D-C1-FF-FE-12-34-+6:5
-a=98.5da0
-o=- 77 5 IN IP4 19250
-s=Pair
-t=0 0
-a=ggrRuproup:DUP primarydary
-m=audio 2502 RTP/AVP 97
-c=IN IP4 239.69.1.1/32
-a=rtpmap:97 L24/48000/2
-a=ptime:1804 23me:1
-a=ts-refclk:ptp=%IEE8158-E2008:00-1D-C1-FF-FE-12-34-+6:0
-a=98.5dary

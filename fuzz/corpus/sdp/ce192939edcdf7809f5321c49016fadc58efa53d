@@ -1,24 +1,0 @@
-v=0
-o=- 5 7 IN IP4 198.51.100.9
-s=Console out
-t=0 0
-a=clock-domain:PTPv2 0
-a=ts-refclk:ptp=IEEE1588-2008:traceable
-a=mediaclk:direct=
-a=source-filter: incl IN IP4.29 3di2ect=
-a=sour= secondary
-m=audio 5004 RTP/AVP 97
-c=IN IP4 239.69.1.1/32
-a=rtpmap:97 L24/4800
-a==1000@rimary
-m=audio 5006 RTP/AVP 97
-c=IN IP4 231.69.2.1/32
-a=rtpmadary
-m=audio 5004 RTP/AVP 97
-c=IN IP4 239.69.1.1/32
-a=rtpmap:97 L24/4800
-a==1000@rimary
-m=audio 5006 RTP/AVP 97
-c=IN IP4 231.69.2.1/32
-a=rtpmap:97 L24/48000/2
-a=ptime:1=sourncl IN IP/90000
