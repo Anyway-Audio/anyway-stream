@@ -22,15 +22,11 @@ through `anyway-servo replay`, and from the clock modelled on them
   noise into the clock; at 1 Hz no servo can do much better: a Kalman
   filter told the true model has a p99 of 42 ns where PI has 51
   (modelled), and the adaptive servo 43.
-* What makes the tail is sudden changes of the clock's frequency. In
-  each of the four `anyway phc sys` runs there is an episode of about
-  five readings whose brackets are some 55 ns narrower (1000 for 1055
-  ns), and the clock changes frequency by several tens of ppb within it.
-  The largest errors of set 1's two runs, of every servo, are there.
-  The cause is not known: temperature and CPU clock were not recorded.
-  phc2sys's two runs had none, so those runs did not compare tails
-  fairly. The bracket's middle may also shift by up to half the change
-  of width while it lasts, and no judge here would see that.
+* What makes the tail is moments when the clock's rate moves, the
+  "episodes" below: some five readings whose brackets are about 55 ns
+  narrower, and a rate that moves by some 75 ppb over six seconds. Each
+  of the four `anyway phc sys` runs had one and phc2sys's two had none,
+  so those runs did not compare tails fairly.
 * No reading was late: the widest of 3600 judge brackets is 1074 ns. So
   scheduling (SCHED_FIFO, CPU affinity) has nothing to remove at this
   load; step 4 checks it under load.
@@ -107,6 +103,79 @@ of jitter. On an Intel i210/i226 behind a PCIe root port with PTM,
 independent of every estimator. Whether the TimeHAT's i226 on a Pi 5
 offers it is **UNVERIFIED**; one `--count 5` run shows it (the method is
 printed).
+
+### H1: 3 rounds of 900 s, 2026-12-22, and its verdict
+
+The first held-out run (the rule is below, "The held-out check"; it was
+not changed for this data). **Both questions: undecided.** Nothing here
+shows that `anyway phc sys` beats phc2sys at one reading a second.
+
+**A**, `a1` against `l1`, by the mean of the first judge's brackets:
+
+| | `a1` ours, 1 Hz | `l1` phc2sys -R 1 | |
+|---|---:|---:|---|
+| p99, pooled | 40.6 | 39.7 | fails |
+| 95 % interval of the difference | | | -6.6 to +29.2: fails |
+| p99, each round | 44.0 / 39.7 / 36.5 | 38.9 / 40.2 / 37.2 | fails |
+| median | 8.9 | 13.1 | holds |
+| p99.9 | 106.8 | 47.4 | not in the rule |
+| largest | 131.5 | 47.9 | not in the rule |
+| p99 without episodes | 31.3 | 39.7 | decides nothing |
+
+A.2 holds at both spans: the adaptive servo's RMS is lower than PI's in
+12 of 12, mean p99 59.6 against 60.6 and 39.8 against 43.9. On the `a1`
+logs alone its p99 is higher than PI's in 4 of 6.
+
+**B**, `a8m` against `l8`, by the second judge: p99 70 against 79 ns,
+interval -12 to -8, lower in all three rounds, narrowest less mean +1.25
+ns: all hold. Settling, 99 against 2 s: fails.
+
+Episodes in rounds 1 to 3: `a1` 3 / 1 / 2, `a8m` 0 / 2 / 1, `l1` 1 / 0 /
+0 (within its first seconds), `l8` 2 / 0 / 3.
+
+What was found in it afterwards, none of which changes the verdict:
+
+* **The tail of `a1` is its episodes, and `l1` met none after its first
+  seconds.** On the same noise the gap is smaller, but it is there:
+  replaying `a1`'s logs against the judge's own readings gives back its
+  live figures (p99 40.6, p99.9 107), and gives PI 43.0 and 75. The
+  adaptive servo had settled on a quiet filter and met the change late.
+* **An episode is a change of rate and not a false step**, so the
+  servo now takes the narrow bracket as a warning and follows more
+  closely for ten seconds (p99.9 67 replayed; anyway-ptp-servo's
+  RESULTS.md, "The episodes"). Doubting the step made it worse (163).
+  This was tuned on H1, so H1 cannot test it.
+* **The failed settling was the judge.** See the next section.
+
+### Two programs reading the card at once
+
+In `r3-a8m` the second judge had four readings about 1 µs low (t = 72,
+93, 98 and 186 s) with brackets three times as wide. In each, all but one
+or two of the 24 brackets are 3.45 µs wide for the usual 1.17. That is
+what waiting for another reader between two reads looks like: the wait
+falls before the card is read, so the middle of the bracket is early by
+half of it. The other reader was `a8m` itself:
+
+* 87 of that judge's readings had two or more such brackets, in all the
+  other eleven runs together 28.
+* The last was at t = 373 s. At t = 376.0 s `a8m` was once 171 ms late
+  and its readings moved by 46 ms against the judge's; there were none
+  after. The judge ran 0.5 s after the first, four of `a8m`'s eighths of
+  a second, so the two had stayed in step.
+* `a8m`'s own readings beside them were not disturbed: their brackets
+  were 1037 or 1055 ns as ever, and their offsets within 1 ns of the
+  others' in the mean. None of its 21,603 readings was wider than 1055.
+
+So: `PTP_SYS_OFFSET_EXTENDED`, which `anyway phc sys` uses, does not count
+the wait, as the driver reads the system clock next to the card's.
+`PTP_SYS_OFFSET` does. **A user's tool that reads the same card by
+`PTP_SYS_OFFSET` can be up to about 1 µs off when it reads at the same
+moment as `anyway phc sys`**, and would do the same to another. By chance
+that is rare (a reading of 24 brackets takes some 30 µs, 8 times a
+second), but programs that read on whole fractions of a second can stay
+in step for minutes. On a card with no `EXTENDED`, our own servo falls
+back to `PTP_SYS_OFFSET` and is open to it too. The second judge now
+runs 0.56 s after the first.
 
 ## Step 0: the machine
 
@@ -245,6 +314,13 @@ as well. Every completed run counts. A run is left out only if a program
 crashed, a time daemon ran beside it, or its judge has fewer than 95 %
 of its readings, and then its whole round is left out and that is said.
 
+*Added after H1 was judged (undecided), before H2:* the servo was
+changed (it takes a narrow bracket as a warning), tuned on the six runs
+and on H1. By the paragraph above it is a new servo, and H2 alone tests
+it: Anyway Base 4dc11f6c (use its `anyway-servo` for A.2). The second
+judge's phase was moved from 0.5 to 0.56 s. The questions, the figures
+and the limits are unchanged.
+
 **Question A: is the adaptive servo better than PI?** `a1` against `l1`:
 the same rate and the same reading. Both conditions:
 
@@ -297,24 +373,21 @@ is luck in who met more of them, and decide nothing.
 
 ## What are the episodes? How to find out
 
-An episode, as in the recorded runs of 2026-12-21: the narrowest bracket
-drops from about 1055 to 1000 ns for some five readings, and (in the
-three of four with a steady stretch before to compare) within
-those seconds the unsteered system clock slows by several tens of ppb.
-Four were seen in 40 minutes of `anyway phc sys` and none in 20 minutes
-of phc2sys, which is too few to say that the program matters.
+An episode: the narrowest bracket drops from about 1055 to 1000 ns (1037
+to 981 with 24 brackets) for some five readings. The free clock's rate
+starts to move at about that moment, is some 75 ppb slower six seconds
+later, and most of that is gone a minute or so on. The runs that read 8
+times a second show it plainly. The phase it leaves does not come back,
+so it is no error of the reading.
 
-What the two signs suggest, none of it shown: a narrower bracket is a
-faster read of the card's registers over PCIe, so something on that way
-(the CPU clock, the bus clock, the link's power state) ran differently.
-The system clock's rate comes from the board's crystal, which none of
-these should move by themselves within a second; heat can, more slowly.
-A reading whose latch point moves inside the bracket looks like a jump
-of the offset, of up to half the change of width, but not like a lasting
-change of rate.
+What moves is the *difference* of two clocks. It can be the system
+clock's crystal, warmed by a short load (a faster CPU or bus would also
+make the read faster, and so the bracket narrower). Or it can be the
+card's clock, if a program steers it: the bench Pi's card follows a PTP
+leader. That is the first thing to rule out.
 
-**What to log**, in every run from here: `--log-machine 3` (temperature,
-CPU clocks, governor, idle entries, interrupts, context switches,
+**What to log**, in every run from here: `--log-machine 3` (the card's
+frequency adjustment, temperature, CPU clocks, governor, idle entries, interrupts, context switches,
 processes started, network softirqs, once a second) and the judge's
 brackets, as now. Beside it, by hand:
 
@@ -326,9 +399,26 @@ brackets, as now. Beside it, by hand:
 * `fuser -v /dev/ptp0` once at the start: who else has the card's clock
   open.
 
-**First, watch without steering**: an hour of `anyway phc offset
---samples 24 --brackets --interval 0.25` with nothing steering the
-clock. If episodes come, the servo has no part in them, and every test
+**First, watch without steering**, for an hour (as root, from the
+repository's folder; `eth0` and `/dev/ptp0` as the card is named):
+
+```sh
+sudo sh -c '
+  systemctl stop systemd-timesyncd chrony 2>/dev/null
+  D=watch-$(date -u +%Y%m%dT%H%M%SZ); mkdir $D
+  fuser -v /dev/ptp0 > $D/who.txt 2>&1
+  cat /proc/interrupts > $D/interrupts-before.txt
+  cat /sys/module/pcie_aspm/parameters/policy > $D/aspm.txt 2>&1
+  timeout 3610 journalctl -f -n 0 -o short-monotonic > $D/journal.txt 2>&1 &
+  timeout 3605 python3 -I scripts/ptp-machine-log.py --cpu 3 --phc /dev/ptp0 > $D/machine.txt 2>&1 &
+  cat /proc/uptime > $D/start-uptime.txt
+  taskset -c 0-2 ./anyway phc offset --phc eth0 --samples 24 --brackets \
+    --interval 0.25 --count 14400 > $D/offset.txt
+  cat /proc/interrupts > $D/interrupts-after.txt
+  wait; systemctl start systemd-timesyncd; echo $D'
+```
+
+(Start chrony again instead, where that is what ran.) If episodes come, the servo has no part in them, and every test
 below can be made this way, with nothing at risk. If none come in three
 hours, go on with `a1` steering.
 
@@ -342,6 +432,7 @@ it is one in twenty. "Fewer" is neither.
 
 | Candidate | The one change | In the log, if it is the cause | Undo |
 |---|---|---|---|
+| A program steering the card's clock | stop the one `who.txt` names (the PTP follower), and let the card's clock run free | `phc_ppb` moves at the episode | start it again |
 | CPU clock (governor) | `echo performance` into every `/sys/devices/system/cpu/cpufreq/policy*/scaling_governor` | `khz` changes at the episode's first reading | write the old governor back |
 | CPU idle states | write 1 into every `cpu*/cpuidle/state[1-9]*/disable`, where there are any | `idle` counts change at the episode | write 0 back |
 | PCIe link power management | `echo performance > /sys/module/pcie_aspm/parameters/policy`; if the kernel refuses, boot with `pcie_aspm=off` | nothing: the log cannot see the link, only this change shows it | the old policy, or the old command line |
@@ -351,9 +442,9 @@ it is one in twenty. "Fewer" is neither.
 | Heat | none: it cannot be switched. Load one CPU for a minute, on purpose, and compare the clock's rate with `temp_mC` | the rate follows `temp_mC` by seconds, and the bracket does not change | - |
 
 Order: what the log points at first; if it points at nothing, the
-governor, then ASPM, then another reader, then interrupts. The governor
-comes first because it is the only one that could give both signs: a
-faster read, and more heat. Two changes at once show nothing. If a cause
+program that steers the card, then the governor, then ASPM, then another reader, then interrupts. The governor
+comes early because it could give both signs: a faster read, and more
+heat. Two changes at once show nothing. If a cause
 is ruled in, the finding is about that machine's setting, and the fix is
 advice in `docs/phc-tools.md`, not a change to the servo.
 

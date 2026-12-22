@@ -16,13 +16,16 @@ under them and stay as written.
 ### Changed: `anyway phc sys` follows the system clock more closely (adaptive servo)
 
 `anyway-stream` and the `anyway` command. The servo itself is in
-`anyway-ptp-servo` 0.1.0-beta.8, released from
+`anyway-ptp-servo`, from its first release after 0.1.0-beta.8, in
 [Anyway Base](https://github.com/Anyway-Audio/anyway-base).
 
 - `anyway phc sys` steers with `anyway-ptp-servo`'s new adaptive servo by
   default (`--servo adaptive`; `kalman` and `pi` as before). It needs no
-  oscillator model and follows a sudden change of the clock's frequency,
-  where the Kalman servo with one model fell behind.
+  oscillator model and follows a change of the clock's rate, where the
+  Kalman servo with one model fell behind; a reading's bracket narrower
+  than usual warns it of one (`anyway_ptp_servo::BracketWatch`). Its
+  median error is lower than phc2sys's at one reading a second, but its
+  tail has not been shown to be.
 - **Breaking** (`anyway-stream`, which re-exports it): `ServoKind` has a
   new variant, `Adaptive`, and is `#[non_exhaustive]`.
 - `anyway phc sys` and `anyway phc offset` take `--estimator mean`: the

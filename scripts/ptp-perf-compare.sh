@@ -32,7 +32,8 @@
 # both). During each run `anyway phc offset --samples 24 --brackets`
 # measures the system clock against the card once a second; its brackets
 # let the report estimate the measure's own noise. --second-judge basic
-# runs a second judge half a second out of phase with the first, reading
+# runs a second judge 0.56 s out of phase with the first (clear of a
+# servo that reads 8 times a second on the first's grid), reading
 # by another ioctl (PTP_SYS_OFFSET, the kernel's bracket; `extended` is
 # PTP_SYS_OFFSET_EXTENDED), into rN-CONFIG.judge2.txt: a measure whose
 # systematic errors are not those of the servos' own reading.
@@ -57,7 +58,7 @@
 set -eu
 
 usage() {
-  sed -n '5,55p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '5,56p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 anyway="" phc="" configs="l1,a1,l8,a8,a8m" rounds=3 seconds=900 utc=37
@@ -215,6 +216,12 @@ prefix=""
 pin=""
 [ -z "$logcpu" ] || pin="taskset -c $others"
 prefix="$pin $prefix"
+# The card's clock as a device, for the log of its frequency.
+case "$phc" in
+  /dev/*) phcdev=$phc ;;
+  *) phcdev=$(ls -d "/sys/class/net/$phc/device/ptp/"ptp* 2>/dev/null | head -n 1)
+     phcdev=${phcdev:+/dev/${phcdev##*/}} ;;
+esac
 
 # run ROUND CONFIG
 run() {
@@ -233,12 +240,12 @@ run() {
   esac
   pid=$!
   if [ -n "$logcpu" ]; then
-    python3 -I "$logger" --cpu "$logcpu" > "$out/$tag.machine.txt" 2>&1 &
+    python3 -I "$logger" --cpu "$logcpu" ${phcdev:+--phc "$phcdev"} > "$out/$tag.machine.txt" 2>&1 &
     lpid=$!
   fi
   jpid=""
   if [ -n "$judge2" ]; then
-    (sleep 0.5; exec $pin "$anyway" phc offset --phc "$phc" --samples 24 --brackets --method "$judge2" \
+    (sleep 0.56; exec $pin "$anyway" phc offset --phc "$phc" --samples 24 --brackets --method "$judge2" \
       --utc-offset "$utc" --count "$((seconds - 1))" > "$out/$tag.judge2.txt" 2>/dev/null) &
     jpid=$!
   fi

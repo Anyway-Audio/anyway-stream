@@ -14,7 +14,9 @@
 //! middle), or has the card latch both at once (`PTP_SYS_OFFSET_PRECISE`,
 //! a window of 0).
 
-use anyway_ptp_servo::{Sample, Servo, ServoKind, ServoState, StampSource, StepPolicy};
+use anyway_ptp_servo::{
+    BracketWatch, Sample, Servo, ServoKind, ServoState, StampSource, StepPolicy,
+};
 
 use super::utc_offset::UtcOffset;
 use super::{make_servo, Action, Oscillator, Recent, Timescale};
@@ -262,6 +264,9 @@ pub struct SysSync {
     servo: Box<dyn Servo + Send>,
     state: SysState,
     recent: Recent,
+    /// Tells a bracket narrower than usual: the clock's rate is about to
+    /// move.
+    brackets: BracketWatch,
     offset_ns: Option<f64>,
     last: Option<Reading>,
     readings: u64,
@@ -288,6 +293,7 @@ impl SysSync {
             servo,
             state: SysState::Starting,
             recent: Recent::default(),
+            brackets: BracketWatch::default(),
             offset_ns: None,
             last: None,
             readings: 0,
@@ -311,6 +317,9 @@ impl SysSync {
         self.last = Some(r);
         if self.state == SysState::Holdover {
             self.state = SysState::Locking;
+        }
+        if self.brackets.warns(r.window_ns) {
+            self.servo.expect_change();
         }
         let d = self.servo.sample(&Sample {
             local_ns: r.sys_ns,
@@ -796,6 +805,55 @@ mod tests {
                 .sum();
             assert_eq!(steps, 1, "{kind:?}: one first step after the restart");
         }
+    }
+
+    /// The width of a reading's bracket reaches the servo: a rate that
+    /// moves as the bracket narrows is followed more closely than one that
+    /// moves with no such sign.
+    #[test]
+    fn a_narrow_bracket_warns_the_servo() {
+        let worst = |narrow: i64| {
+            let mut sync = SysSync::new(
+                SysConfig {
+                    servo: ServoKind::Adaptive,
+                    utc_offset: UtcOffset::given(0),
+                    ..SysConfig::default()
+                },
+                0.0,
+            );
+            let (mut x, mut y, mut f) = (0.0_f64, 0.0_f64, 0.0);
+            let mut worst = 0.0_f64;
+            for k in 0..330_i64 {
+                let noise = [18.0, -9.0, 4.0, -21.0, 11.0, -3.0, 25.0, -25.0][(k % 8) as usize];
+                let phc = 1_800_000_000_000_000_000 + k * 1_000_000_000;
+                let window_ns = if (300..305).contains(&k) {
+                    narrow
+                } else {
+                    1_055
+                };
+                for a in sync.reading(Reading {
+                    sys_ns: phc + (x + noise).round() as i64,
+                    phc_ns: phc,
+                    window_ns,
+                    method: Method::Extended,
+                }) {
+                    match a {
+                        Action::Step(by) => x += by as f64,
+                        Action::SetFrequency(v) => f = v,
+                    }
+                }
+                if (302..308).contains(&k) {
+                    y -= 80.0 / 6.0;
+                }
+                x += y + f;
+                if k >= 300 {
+                    worst = worst.max(x.abs());
+                }
+            }
+            worst
+        };
+        let (warned, not) = (worst(1_000), worst(1_055));
+        assert!(warned < 0.8 * not, "warned {warned}, not {not}");
     }
 
     #[test]
