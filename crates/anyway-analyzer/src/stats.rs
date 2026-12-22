@@ -3,6 +3,14 @@
 
 //! Running figures of a series of times: its spread and a histogram.
 
+#[allow(unused_imports)]
+use alloc::{
+    boxed::Box,
+    format,
+    string::{String, ToString},
+    vec,
+    vec::Vec,
+};
 use serde::{Deserialize, Serialize};
 
 /// The smallest, mean and largest of a series of times, in nanoseconds.
@@ -20,6 +28,44 @@ pub struct Spread {
     /// The standard deviation (of the whole series, not a sample's; 0 for
     /// fewer than 2 values).
     pub stddev_ns: f64,
+}
+
+/// The square root, for a build with no standard library (`core` has
+/// none): Newton's iteration from a power of two near the root, which
+/// settles to the last bit or two in a few steps. 0 for anything not
+/// over 0.
+pub(crate) fn sqrt(x: f64) -> f64 {
+    if x.is_nan() || x <= 0.0 {
+        return 0.0;
+    }
+    if x.is_infinite() {
+        return x;
+    }
+    // Halve the exponent for the first guess.
+    let exponent = ((x.to_bits() >> 52) & 0x7ff) as i64 - 1023;
+    let mut root = f64::from_bits(((exponent / 2 + 1023) as u64) << 52);
+    for _ in 0..8 {
+        root = 0.5 * (root + x / root);
+    }
+    root
+}
+
+/// `x` rounded to the nearest whole number, halves away from zero, for
+/// a build with no standard library. A value at or over 2^52 is whole
+/// already.
+pub(crate) fn round(x: f64) -> f64 {
+    if x.is_nan() || x.abs() >= 4_503_599_627_370_496.0 {
+        return x;
+    }
+    let whole = x as i64 as f64;
+    let part = x - whole;
+    if part >= 0.5 {
+        whole + 1.0
+    } else if part <= -0.5 {
+        whole - 1.0
+    } else {
+        whole
+    }
 }
 
 /// Gathers a [`Spread`] (Welford's running mean and variance).
@@ -62,7 +108,7 @@ impl Acc {
             mean_ns: self.mean,
             max_ns: self.max,
             stddev_ns: if self.count > 1 {
-                (self.m2 / self.count as f64).sqrt()
+                sqrt(self.m2 / self.count as f64)
             } else {
                 0.0
             },
@@ -205,6 +251,40 @@ pub struct Counted {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_square_root_and_the_rounding_are_the_standard_librarys() {
+        extern crate std;
+        let mut x = 1e-300f64;
+        while x < 1e300 {
+            let (mine, theirs) = (sqrt(x), x.sqrt());
+            assert!(
+                (mine - theirs).abs() <= theirs * 4e-16,
+                "sqrt {x}: {mine} {theirs}"
+            );
+            x *= 1.37;
+        }
+        assert_eq!(sqrt(0.0), 0.0);
+        assert_eq!(sqrt(-4.0), 0.0);
+        assert_eq!(sqrt(f64::NAN), 0.0);
+        assert_eq!(sqrt(f64::INFINITY), f64::INFINITY);
+        for v in [
+            0.0,
+            0.4,
+            0.5,
+            0.6,
+            1.5,
+            2.5,
+            -0.5,
+            -0.4,
+            -1.5,
+            1e15 + 0.5,
+            -7.25,
+            3e300,
+        ] {
+            assert_eq!(round(v), f64::round(v), "round {v}");
+        }
+    }
 
     #[test]
     fn a_spread_gives_min_mean_max_and_deviation() {

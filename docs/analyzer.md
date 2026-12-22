@@ -65,6 +65,12 @@ Exit status: 0 when the report was printed (whatever it says, without
 `--strict`); 1 when the capture or an SDP file could not be read, with
 `error: <file>: <reason>`.
 
+A capture that breaks off part way (a copy cut short, a capture still
+being written) is reported as far as it goes: the report's first lines
+say so, `capture.cut_short` is true in JSON, and a warning goes to
+standard error. Only a file that breaks off before its first whole
+frame is an error.
+
 ## Reading the report
 
 ```text
@@ -86,7 +92,10 @@ stream 192.0.2.10 -> 239.69.1.1:5004 "Mic 1"
 Each stream (one sender's packets to one address and port) has its
 figures, then its verdicts. Each PTP domain has its leader, its ports and
 its verdicts. A verdict line is `[level] check: what was measured`, and
-under it the clauses.
+under it the clauses. Where no standard gives a number and the bound is
+this tool's own choice, the line says so: `(RFC 3550 A.3; RFC 3550 A.1;
+this tool's own bound)`, and `own_bound` is true in JSON. Such a verdict
+is this tool's opinion, not a standard's.
 
 | Level | Means |
 |---|---|
@@ -99,8 +108,13 @@ under it the clauses.
 The figures of a stream:
 
 - **sequence**: lost packets never came; reordered ones came after a
-  later packet; a restart is a jump in the numbering as a restarted
-  sender makes.
+  later packet. A long run of lost packets is told from a restarted
+  sender by the RTP timestamps and the time that passed: a sender that
+  went on counting lost packets, one that began again restarted.
+- **runs**: where the sender restarted or the capture's clock stepped,
+  the stream is measured as separate runs, and the timing figures and
+  the measured rate never span the break. `continuity` says how many
+  breaks there were.
 - **packet interval**: the time from each packet to the next, as
   captured. The JSON report has it as a histogram too
   (`interval_histogram`).
@@ -109,7 +123,8 @@ The figures of a stream:
   RTP timestamps: the buffer that second needed. Its largest value is
   what `sender_timing` holds against AES67's bounds: within 1 packet time
   is "strict", within 17 packet times or 17 ms (the smaller) is "loose",
-  and beyond that fails.
+  and beyond that fails. Under one whole second of capture it is not
+  passed, only reported.
 - **arrival less RTP timestamp**: how long after the moment its
   timestamp names each packet arrived, on PTP time. A sender whose
   timestamps are the sampling instants shows its own delay plus the
@@ -126,15 +141,35 @@ packet time, sampling rate (measured from the timestamps), channels (from
 the payload length), `ts-refclk` (against the grandmaster the capture's
 PTP announces), `mediaclk`, the source filter and the TTL.
 
-Two streams with the same SSRC are taken as the two legs of an ST 2022-7
-stream: the report gives the skew between them and whether any packet
-came on neither.
+Two streams with the same SSRC that carry the same packets (the same
+sequence numbers, timestamps and payloads) are taken as the two legs of
+an ST 2022-7 stream: the report gives the skew between them and whether
+any packet came on neither. Streams that only share an SSRC are not
+paired.
 
 Of PTP: who leads each domain and what it announces of itself, a guess
 at the profile, whether Announce and Sync come at the rate they state,
 changes of leader, steps of the leader's time, a port identity used from
 two addresses, unanswered Delay_Reqs, and the capture clock's offset
 from the leader's time.
+
+## What to do about a FAIL
+
+| Check | What it found | What to do |
+|---|---|---|
+| `sequence` | Packets never arrived. | Look at where: the report gives the gaps and the longest. Check the capture itself first (`tcpdump` prints "packets dropped by kernel"; capture with a larger buffer, `-B 16384`). Then the network: a port's error and discard counters, a link running at a lower speed, IGMP snooping with no querier (a stream that stops after a few minutes), Wi-Fi in the path. |
+| `sender_timing` | Packets came more than 17 packet times or 17 ms away from when their timestamps say. | Capture next to the sender (a mirror port on its switch) to tell the sender from the network. If it fails there too it is the sender: its load, its packet scheduling, power saving. If only far away: QoS (the DSCP verdict), a congested or slow link. A software capture on a busy machine can make this itself: see below. |
+| `datagram_size` | A packet over 1440 bytes of RTP payload, 1460 of UDP, or the description's `MAXUDP`. | Lower the sender's channel count or packet time, or give the stream fewer channels each. Many receivers drop or cannot take such packets. |
+| `sdp_payload_type`, `sdp_packet_time`, `sdp_channels`, `sdp_sample_rate` | The packets are not what the description says. | The description is out of date or belongs to another stream: fetch it again from the sender (SAP, RTSP, its web page) and give it with `--sdp`. If it is current, the sender describes itself wrongly; a receiver that trusts the description will play noise or nothing. |
+| `sdp_ts_refclk` | The description has no `a=ts-refclk` line. | Receivers cannot know which clock the timestamps follow. Set the sender to AES67 or ST 2110 mode, where the line is required. |
+| `sdp_mediaclk` | The description has no `a=mediaclk` line. | As above: set the sender's AES67 or ST 2110 mode. |
+| `st2022_7_skew` | One leg runs more than 450 ms behind the other. | No receiver class takes that. Look for a leg routed the long way round or buffered by a device in its path. |
+| `st2022_7_recovery` | A packet was missing on both legs, so no receiver could recover it. | The two legs share a fault: a common switch, cable or the sender itself. Check each leg's `sequence` figures for when. |
+| `ptp_announce_interval`, `ptp_sync_interval` | The leader sends at a rate other than the one it states, or unevenly. | Check the leader's profile settings; a switch acting as a boundary clock that is overloaded also does this. Followers time out or steer badly on it. |
+| `ptp_leader_changes` | The leader changed 3 times within 10 minutes. | Two clocks of near equal quality are trading places, or the leader's link flaps. Give the intended grandmaster a clearly better priority1, and check its link. |
+| `ptp_master_contested` | One port identity is used from two addresses. | Two devices have the same clock identity (a cloned image or a duplicated MAC address). Find them by the addresses the report lists and change one. |
+
+A `n/a` is not a pass: the line says what the capture lacked.
 
 ## What the figures can and cannot say
 
@@ -151,7 +186,9 @@ from the leader's time.
   delayed Sync (and Delay_Req): a capture clock that drifts against PTP
   smears "arrival less RTP timestamp" by its drift over the capture.
 - **A step of the leader's time and a step of the capture clock read the
-  same.**
+  same** in `ptp_time_steps`. A step of the capture clock also ends a
+  run of each stream (`continuity`), so it does not count against the
+  sender's timing.
 - **The profile is a guess** from the domain number and three intervals;
   several profiles share values.
 - **With no description** the sampling rate is the nearest usual rate to
@@ -160,18 +197,27 @@ from the leader's time.
 
 ## Not read
 
-IPv6; fragments of IP packets (counted); PTP sent directly over Ethernet
-(counted as not IPv4); RTCP; the audio itself; SRTP payloads (the stream
+Fragments of IP packets (counted); PTP sent directly over Ethernet
+(counted as not IP); RTCP; the audio itself; SRTP payloads (the stream
 is still timed and counted). Descriptions are read from SAP and from
 `--sdp`, not from RTSP or HTTP exchanges in the capture. The list of what
 is planned is in the design document.
 
 ## Limits
 
-Up to 4096 flows are followed at once and 4096 descriptions kept; more
-are counted, not followed. The capture is read a block at a time, so its
+Up to 4096 flows are followed at once. When all are taken, the oldest
+that has shown no stream makes room for a new one, and the report says
+how many were dropped. 4096 descriptions are kept; the report says how
+many were left out for want of room, and how many (given or announced)
+did not read as SDP. A stream whose description was left out is
+reported as having none. The capture is read a block at a time, so its
 size is not bound by memory. Text from the network is printed with
 control characters replaced.
+
+Capture files: pcap and pcapng. A pcapng file whose time resolution is
+finer than 10^-9 s or 2^-29 s is refused with a message that says so
+(the reader this uses cannot take it); write it again with nanosecond
+resolution (`editcap`).
 
 ## From a program
 
@@ -184,6 +230,6 @@ fn worst(capture_file: &[u8]) -> Result<Level, Box<dyn std::error::Error>> {
 }
 ```
 
-`Analyzer::datagram` takes UDP datagrams a program received itself, with
-the time each came, so the same measurements can be made of live traffic
+`Analyzer::datagram` takes UDP datagrams a program received itself
+(`Datagram::new`), with the time each came, so the same measurements can be made of live traffic
 with no capture file; `Report` serialises with serde.

@@ -28,7 +28,9 @@ a new subcommand. Alpha: the report's types may change.
   are when it holds no PTP; `--strict` exits 3 on a warning and 4 on a
   failure. See `docs/analyzer.md`.
 - Of a stream: packet time, the interval between packets with a
-  histogram, loss, reordering and duplicates, TS-DF (EBU Tech 3337) and
+  histogram, loss (a long loss told from a restart by the timestamps),
+  reordering and duplicates, restarts and steps of the capture's clock
+  (each run measured on its own), TS-DF (EBU Tech 3337) and
   the sender timing class of AES67-2023 clause 7.5 (within 1 packet
   time; within 17 packet times or 17 ms; beyond), RTP timestamps against
   PTP time (from the Syncs in the capture, the path delay taken out when
@@ -41,9 +43,14 @@ a new subcommand. Alpha: the report's types may change.
   of leader, steps of its time, a port identity used from two addresses,
   unanswered Delay_Reqs, path delay, and DSCP: the rules of Anyway
   Route's PTP alarms, applied to a capture.
-- The library has no I/O and builds for WASM; it reuses
+- IPv4 and IPv6. A bound that is this tool's own choice, where no
+  standard gives a number, is labelled so on its verdict. A capture
+  that breaks off is reported as far as it goes, with a note.
+- The library has no I/O; without the `pcap` feature it is `no_std`
+  with `alloc` and builds for WASM and for a Cortex-M. It reuses
   `anyway-stream-proto`'s parsers. Capture files are read by the crate
-  `pcap-file` (MIT), behind the `pcap` feature (on by default).
+  `pcap-file` (MIT), behind the `pcap` feature (on by default). Its
+  memory is bound whatever the capture holds.
 - Design, with every check's clause: `docs/design/analyzer.md`. Not yet
   run on a capture from a real device or one with hardware timestamps.
 

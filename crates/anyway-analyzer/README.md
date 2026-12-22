@@ -33,8 +33,8 @@ fn report(capture_file: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 Without the `pcap` feature (on by default) the crate takes packets one at
-a time (`Analyzer::frame`, `Analyzer::datagram`) and depends only on
-`anyway-stream-proto` and `serde`.
+a time (`Analyzer::frame`, `Analyzer::datagram`), depends only on
+`anyway-stream-proto` and `serde`, and is `no_std` with `alloc`.
 
 Alpha: the report's types may change in any release until the desktop
 application's screens are built on them. `Report::schema` is raised when

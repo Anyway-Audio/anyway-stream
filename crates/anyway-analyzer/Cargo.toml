@@ -16,14 +16,18 @@ readme = "README.md"
 
 [features]
 default = ["pcap"]
+# The standard library. Without it (and without `pcap`) the crate is
+# `no_std` with `alloc`: it takes packets one at a time and gives the
+# same report.
+std = ["serde/std"]
 # Reading pcap and pcapng capture files (`analyze_capture`). Without it the
 # crate takes packets one at a time (`Analyzer::frame`, `Analyzer::datagram`)
 # and has two dependencies, anyway-stream-proto and serde.
-pcap = ["dep:pcap-file"]
+pcap = ["std", "dep:pcap-file"]
 
 [dependencies]
 anyway-stream-proto = { path = "../anyway-stream-proto", version = "=0.1.0-beta.7" }
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
 # Pure Rust reader of pcap and pcapng (MIT).
 pcap-file = { version = "3", optional = true }
 

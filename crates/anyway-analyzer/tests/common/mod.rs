@@ -7,7 +7,7 @@
 
 #![allow(dead_code)]
 
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use anyway_analyzer::FrameBuilder;
 use anyway_stream_proto::pcm::Encoding;
@@ -48,21 +48,24 @@ pub fn port(last: u8) -> PortIdentity {
 #[derive(Default, Clone)]
 pub struct Capture {
     pub frames: Vec<(i64, Vec<u8>)>,
+    /// Write the frames in the order they were put, not by their times:
+    /// for a capture whose clock stepped back.
+    pub as_put: bool,
 }
 
 impl Capture {
     pub fn udp(
         &mut self,
         time_ns: i64,
-        source: Ipv4Addr,
-        destination: Ipv4Addr,
+        source: impl Into<IpAddr>,
+        destination: impl Into<IpAddr>,
         port: u16,
         dscp: u8,
         payload: &[u8],
     ) {
         let frame = FrameBuilder {
-            source,
-            destination,
+            source: source.into(),
+            destination: destination.into(),
             source_port: port,
             destination_port: port,
             dscp,
@@ -75,7 +78,9 @@ impl Capture {
 
     fn sorted(&self) -> Vec<(i64, Vec<u8>)> {
         let mut frames = self.frames.clone();
-        frames.sort_by_key(|(t, _)| *t);
+        if !self.as_put {
+            frames.sort_by_key(|(t, _)| *t);
+        }
         frames
     }
 
@@ -147,11 +152,19 @@ impl Capture {
     }
 }
 
+/// The IPv4 address `address` is: a description names no other kind.
+pub fn v4(address: IpAddr) -> Ipv4Addr {
+    match address {
+        IpAddr::V4(a) => a,
+        IpAddr::V6(_) => panic!("a description names IPv4 addresses only"),
+    }
+}
+
 /// An RTP audio stream to put in a capture.
 #[derive(Clone)]
 pub struct Rtp {
-    pub source: Ipv4Addr,
-    pub destination: Ipv4Addr,
+    pub source: IpAddr,
+    pub destination: IpAddr,
     pub port: u16,
     pub ssrc: u32,
     pub payload_type: u8,
@@ -163,13 +176,15 @@ pub struct Rtp {
     /// The sequence number and the RTP timestamp of packet 0.
     pub first_sequence: u16,
     pub first_timestamp: u32,
+    /// The byte every sample is made of.
+    pub fill: u8,
 }
 
 impl Default for Rtp {
     fn default() -> Self {
         Rtp {
-            source: SENDER,
-            destination: GROUP,
+            source: SENDER.into(),
+            destination: GROUP.into(),
             port: 5004,
             ssrc: 0x1234_5678,
             payload_type: 97,
@@ -180,6 +195,7 @@ impl Default for Rtp {
             dscp: 34,
             first_sequence: 65_000,
             first_timestamp: 0,
+            fill: 0,
         }
     }
 }
@@ -192,7 +208,7 @@ impl Rtp {
     /// The bytes of packet `n`.
     pub fn bytes(&self, n: u32) -> Vec<u8> {
         let len = (self.frames * self.channels * self.bytes_per_sample) as usize;
-        let mut out = vec![0u8; 12 + len];
+        let mut out = vec![self.fill; 12 + len];
         RtpHeader {
             marker: false,
             payload_type: self.payload_type,
@@ -248,10 +264,10 @@ impl Rtp {
     pub fn info(&self) -> StreamInfo {
         StreamInfo {
             name: "Test stream".into(),
-            origin: self.source,
+            origin: v4(self.source),
             session_id: 1,
             session_version: 1,
-            destination: self.destination,
+            destination: v4(self.destination),
             port: self.port,
             ttl: 32,
             payload_type: self.payload_type,
@@ -267,22 +283,35 @@ impl Rtp {
                 domain: DOMAIN,
             },
             media_clock_offset: Some(0),
-            source: Some(self.source),
+            source: Some(v4(self.source)),
         }
     }
 }
 
 /// Puts a SAP announcement of `sdp` in `capture`.
-pub fn announce(capture: &mut Capture, time_ns: i64, origin: Ipv4Addr, sdp: &str) {
+pub fn announce(capture: &mut Capture, time_ns: i64, origin: impl Into<IpAddr>, sdp: &str) {
+    let origin = v4(origin.into());
     let packet = sap::write(false, sap::id_hash(sdp), origin, sdp);
     capture.udp(time_ns, origin, sap::MULTICAST, sap::PORT, 0, &packet);
+}
+
+/// A follower's address over IPv6 (the documentation prefix, RFC 3849).
+pub const FOLLOWER_ADDRESS_V6: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x20);
+
+/// The PTP primary multicast group of `sender`'s address family: for
+/// IPv6, FF0E::181 (IEEE 1588-2019 Annex D; global scope).
+pub fn ptp_group(sender: IpAddr) -> IpAddr {
+    match sender {
+        IpAddr::V4(_) => ptp::MULTICAST.into(),
+        IpAddr::V6(_) => Ipv6Addr::new(0xff0e, 0, 0, 0, 0, 0, 0, 0x181).into(),
+    }
 }
 
 /// A PTP leader to put in a capture.
 #[derive(Clone)]
 pub struct Leader {
     pub port: PortIdentity,
-    pub address: Ipv4Addr,
+    pub address: IpAddr,
     pub domain: u8,
     pub log_announce: i8,
     pub log_sync: i8,
@@ -301,7 +330,7 @@ impl Default for Leader {
     fn default() -> Self {
         Leader {
             port: port(1),
-            address: LEADER_ADDRESS,
+            address: LEADER_ADDRESS.into(),
             domain: DOMAIN,
             log_announce: 1,
             log_sync: -3,
@@ -339,7 +368,14 @@ impl Leader {
             (ptp::GENERAL_PORT, self.dscp)
         };
         let bytes = ptp::write(header, m).expect("a message with a body");
-        capture.udp(time_ns, self.address, ptp::MULTICAST, port, dscp, &bytes);
+        capture.udp(
+            time_ns,
+            self.address,
+            ptp_group(self.address),
+            port,
+            dscp,
+            &bytes,
+        );
     }
 
     pub fn announce(&self, capture: &mut Capture, capture_ns: i64, sequence_id: u16) {
@@ -398,10 +434,14 @@ impl Leader {
             log_interval: 0x7f,
         };
         let bytes = ptp::write(&request, &Message::DelayReq { origin_ns: 0 }).expect("a body");
+        let from: IpAddr = match self.address {
+            IpAddr::V4(_) => FOLLOWER_ADDRESS.into(),
+            IpAddr::V6(_) => FOLLOWER_ADDRESS_V6.into(),
+        };
         capture.udp(
             seen_ns,
-            FOLLOWER_ADDRESS,
-            ptp::MULTICAST,
+            from,
+            ptp_group(self.address),
             ptp::EVENT_PORT,
             46,
             &bytes,

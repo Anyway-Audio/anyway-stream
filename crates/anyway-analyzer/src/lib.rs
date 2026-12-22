@@ -37,10 +37,23 @@
 //! intervals, changes of leader, steps of its time, the path delay, and
 //! the checks Anyway Route's PTP alarms make.
 
+#![no_std]
 #![deny(missing_docs)]
 
-use std::collections::HashMap;
-use std::net::Ipv4Addr;
+extern crate alloc;
+#[cfg(feature = "std")]
+extern crate std;
+
+use alloc::collections::{BTreeMap, VecDeque};
+#[allow(unused_imports)]
+use alloc::{
+    boxed::Box,
+    format,
+    string::{String, ToString},
+    vec,
+    vec::Vec,
+};
+use core::net::IpAddr;
 
 use anyway_stream_proto::rtp::RtpPacket;
 use anyway_stream_proto::sap::{self, SapPacket};
@@ -72,8 +85,8 @@ pub use report::{
 };
 pub use sequence::SequenceReport;
 pub use stats::{Counted, Histogram, Spread, INTERVAL_EDGES_NS};
-pub use stream::{Measures, RateFrom, TsDfReport, KNOWN_RATES};
-pub use verdict::{worst, Level, Verdict};
+pub use stream::{Measures, RateFrom, TsDfReport, BACKWARD_NS, BREAK_NS, KNOWN_RATES};
+pub use verdict::{worst, Level, Verdict, OWN_BOUNDS};
 
 use checks::Described;
 use frame::Skipped;
@@ -81,11 +94,26 @@ use redundant::Pair;
 use stream::{Key, Stream};
 
 /// Flows followed at once, streams and flows not yet shown to be streams.
+///
+/// With [`PAIRS_MAX`], [`PENDING_TOTAL`] and [`DESCRIPTIONS_MAX`] this
+/// bounds the memory an [`Analyzer`] takes whatever it is given: a
+/// stream takes about 9 kB once it has run for ten minutes, a leg of a
+/// pair 131 kB more, so about 110 MB at the very most (4096 streams,
+/// 256 pairs), and a few megabytes for a capture of a few streams.
 pub const FLOWS_MAX: usize = 4096;
 /// The latest time a packet is taken to have been seen at (2^62 ns, the
 /// year 2116); a later one, or one before 0, is taken as the bound, so
 /// that no difference of two times overflows.
 pub const TIME_MAX_NS: i64 = 1 << 62;
+/// How often, in its own packets, a stream that is not a leg of a pair
+/// is held against the other streams with its synchronisation source.
+const PAIR_EVERY: u64 = 64;
+/// Redundant pairs followed: each leg of one keeps 4096 packets' times
+/// (131 kB) to match the other leg's against.
+pub const PAIRS_MAX: usize = 256;
+/// Packets that may wait, over all streams together, for their stream's
+/// rate to be named from the wire (16 bytes each).
+pub const PENDING_TOTAL: usize = 1 << 16;
 /// Session descriptions kept.
 pub const DESCRIPTIONS_MAX: usize = 4096;
 
@@ -137,14 +165,22 @@ impl Default for Options {
 pub struct Analyzer {
     options: Options,
     capture: CaptureReport,
-    streams: HashMap<Key, Stream>,
+    streams: BTreeMap<Key, Stream>,
     /// The streams' keys in the order first seen.
     order: Vec<Key>,
     descriptions: Vec<Described>,
     /// Which description is for a destination address and port.
-    described: HashMap<(Ipv4Addr, u16), usize>,
+    described: BTreeMap<(IpAddr, u16), usize>,
     ptp: ptp::Ptp,
     pairs: Vec<Pair>,
+    /// The flows not yet shown to be streams, the oldest first: the
+    /// first of them makes room when the table is full.
+    unconfirmed: VecDeque<Key>,
+    /// Packets of the flows dropped to make room.
+    evicted_packets: u64,
+    /// How many more packets may wait, over all streams, for their
+    /// stream's rate to be named ([`PENDING_TOTAL`]).
+    pending_left: usize,
 }
 
 impl Analyzer {
@@ -153,13 +189,31 @@ impl Analyzer {
         Analyzer {
             options,
             capture: CaptureReport::default(),
-            streams: HashMap::new(),
+            streams: BTreeMap::new(),
             order: Vec::new(),
             descriptions: Vec::new(),
-            described: HashMap::new(),
+            described: BTreeMap::new(),
             ptp: ptp::Ptp::default(),
             pairs: Vec::new(),
+            unconfirmed: VecDeque::new(),
+            evicted_packets: 0,
+            pending_left: PENDING_TOTAL,
         }
+    }
+
+    /// Drops the oldest flow that has not shown itself to be a stream,
+    /// if there is one: junk must not keep a stream out of the table.
+    fn make_room(&mut self) -> bool {
+        while let Some(key) = self.unconfirmed.pop_front() {
+            if self.streams.get(&key).is_some_and(|s| !s.confirmed) {
+                let dropped = self.streams.remove(&key).expect("just found");
+                self.pending_left += dropped.pending_len();
+                self.evicted_packets += dropped.packets;
+                self.capture.flows_evicted += 1;
+                return true;
+            }
+        }
+        false
     }
 
     fn seen(&mut self, time_ns: i64) {
@@ -180,7 +234,7 @@ impl Analyzer {
             Err(skipped) => {
                 self.seen(time_ns);
                 match skipped {
-                    Skipped::NotIpv4 => self.capture.not_ipv4 += 1,
+                    Skipped::NotIp => self.capture.not_ip += 1,
                     Skipped::NotUdp => self.capture.not_udp += 1,
                     Skipped::Fragment => self.capture.fragments += 1,
                     Skipped::Truncated => self.capture.truncated += 1,
@@ -195,6 +249,17 @@ impl Analyzer {
         self.capture.unknown_link += 1;
     }
 
+    /// Notes that the capture the frames came from broke off part way:
+    /// the report says so ([`CaptureReport::cut_short`]).
+    pub fn cut_short(&mut self) {
+        self.capture.cut_short = true;
+    }
+
+    /// How many frames have been given.
+    pub fn frames(&self) -> u64 {
+        self.capture.frames
+    }
+
     /// Takes one UDP datagram: what a program that receives the traffic
     /// itself has, with no capture.
     pub fn datagram(&mut self, datagram: &Datagram<'_>) {
@@ -204,6 +269,7 @@ impl Analyzer {
         };
         self.seen(datagram.time_ns);
         self.capture.datagrams += 1;
+        self.capture.ipv6 += u64::from(datagram.destination.is_ipv6());
         let port = datagram.destination_port;
         if port == wire_ptp::EVENT_PORT || port == wire_ptp::GENERAL_PORT {
             self.ptp.datagram(datagram);
@@ -215,7 +281,8 @@ impl Analyzer {
                 let is_sdp = packet.payload_type.is_none_or(|t| t == "application/sdp");
                 if !packet.deletion && is_sdp {
                     // An announcement that does not read is not a stream's
-                    // description; nothing is held against it.
+                    // description; nothing is held against it, and it
+                    // is counted.
                     let _ = self.describe_from(packet.payload, "sap");
                 }
             } else {
@@ -247,15 +314,22 @@ impl Analyzer {
             ssrc: packet.header.ssrc,
         };
         if !self.streams.contains_key(&key) {
-            if self.streams.len() >= FLOWS_MAX {
+            if self.streams.len() >= FLOWS_MAX && !self.make_room() {
                 self.capture.flows_not_followed += 1;
                 return;
             }
             self.streams.insert(key, Stream::new(key, datagram));
-            self.order.push(key);
+            self.unconfirmed.push_back(key);
         }
         let stream = self.streams.get_mut(&key).expect("just entered");
-        let taken = stream.packet(datagram, &packet.header, packet.payload.len(), described);
+        let taken = stream.packet(
+            datagram,
+            &packet.header,
+            packet.payload.len(),
+            described,
+            stream::payload_hash(packet.payload),
+            &mut self.pending_left,
+        );
         match stream.pair {
             Some(pair) => self.pairs[pair].packet(&mut self.streams, key, &taken, datagram.time_ns),
             None => stream.keep(&taken, datagram.time_ns),
@@ -267,21 +341,35 @@ impl Analyzer {
         };
         if newly {
             self.streams.get_mut(&key).expect("just entered").confirmed = true;
+            self.order.push(key);
+        }
+        // A stream that is not yet a leg is held against the others
+        // when it is confirmed and every PAIR_EVERY packets after: its
+        // twin may be confirmed later, or come further behind than the
+        // packets kept of a stream alone.
+        let stream = &self.streams[&key];
+        if stream.confirmed
+            && stream.pair.is_none()
+            && (newly || stream.packets.is_multiple_of(PAIR_EVERY))
+        {
             self.pair(key);
         }
     }
 
     /// Makes `key` a leg of a redundant pair if another stream carries
-    /// the same synchronisation source to another address, port or from
-    /// another source (ST 2022-7 clause 6: the RTP headers are the same).
+    /// the same packets to another address, port or from another source
+    /// (ST 2022-7 clause 6: the RTP headers and payloads are the same).
+    /// The synchronisation source alone does not say so: a device may
+    /// give all its streams one.
     fn pair(&mut self, key: Key) {
+        let mine = &self.streams[&key];
         let other = self.order.iter().copied().find(|k| {
             *k != key && k.ssrc == key.ssrc && {
                 let s = &self.streams[k];
-                s.confirmed && s.pair.is_none()
+                s.confirmed && s.pair.is_none() && mine.same_packets(s)
             }
         });
-        if let Some(other) = other {
+        if let Some(other) = other.filter(|_| self.pairs.len() < PAIRS_MAX) {
             let index = self.pairs.len();
             for k in [other, key] {
                 let s = self.streams.get_mut(&k).expect("a followed stream");
@@ -300,7 +388,7 @@ impl Analyzer {
     }
 
     fn describe_from(&mut self, sdp_text: &str, from: &'static str) -> Result<usize, SdpError> {
-        let parsed = Sdp::parse(sdp_text)?;
+        let parsed = Sdp::parse(sdp_text).inspect_err(|_| self.capture.descriptions_unread += 1)?;
         let streams: Vec<sdp::StreamInfo> = parsed.streams();
         for info in &streams {
             let described = Described {
@@ -309,7 +397,7 @@ impl Analyzer {
                 info: info.clone(),
                 from,
             };
-            let at = (info.destination, info.port);
+            let at = (IpAddr::V4(info.destination), info.port);
             match self.described.get(&at) {
                 // A description given by hand is not replaced by an
                 // announcement; otherwise the newest stands.
@@ -319,7 +407,7 @@ impl Analyzer {
                     self.described.insert(at, self.descriptions.len());
                     self.descriptions.push(described);
                 }
-                None => {}
+                None => self.capture.descriptions_dropped += 1,
             }
         }
         Ok(streams.len())
@@ -330,13 +418,10 @@ impl Analyzer {
         let mut capture = self.capture;
         let mut streams = Vec::new();
         let mut matched = vec![false; self.descriptions.len()];
-        let mut followed = 0;
+        let followed: u64 =
+            self.evicted_packets + self.streams.values().map(|s| s.packets).sum::<u64>();
         for key in &self.order {
             let stream = &self.streams[key];
-            followed += stream.packets;
-            if !stream.confirmed {
-                continue;
-            }
             capture.rtp += stream.packets;
             let described = self.described.get(&(key.destination, key.port)).map(|i| {
                 matched[*i] = true;

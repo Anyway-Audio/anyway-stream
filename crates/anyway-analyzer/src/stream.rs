@@ -3,7 +3,15 @@
 
 //! One RTP audio stream's measurements, taken packet by packet.
 
-use std::net::Ipv4Addr;
+#[allow(unused_imports)]
+use alloc::{
+    boxed::Box,
+    format,
+    string::{String, ToString},
+    vec,
+    vec::Vec,
+};
+use core::net::IpAddr;
 
 use anyway_stream_proto::rtp::RtpHeader;
 use anyway_stream_proto::ts_df::TsDf;
@@ -23,12 +31,26 @@ pub const KNOWN_RATES: [u32; 13] = [
 /// Before a rate is named from the wire: this long a span and this many
 /// packets, so that jitter at the ends does not decide it.
 const RATE_MIN_SPAN_NS: i64 = 200_000_000;
+/// How far the clock that stamped the packets and the RTP timestamps
+/// may part from one packet to the next before the stream's timing is
+/// taken to have broken there (1 s). The tool's own bound: less is
+/// measured as the sender's or the network's lateness.
+pub const BREAK_NS: i64 = 1_000_000_000;
+/// How far before the last packet a later one may be stamped before the
+/// clock is taken to have gone backwards (500 µs): cards that stamp on
+/// several queues put packets a few microseconds out of order.
+pub const BACKWARD_NS: i64 = 500_000;
 const RATE_MIN_PACKETS: usize = 16;
-/// Packets held while the rate is not known; with no rate by then, the
-/// measures that need one are not made.
-const PENDING_MAX: usize = 8192;
-/// TS-DF periods kept one by one (an hour); the summary covers them all.
-const SERIES_MAX: usize = 3600;
+/// Packets held while the rate is not known (200 ms at 125 µs is 1600);
+/// with no rate by then, the measures that need one are not made for
+/// the packets after. All streams together hold [`crate::PENDING_TOTAL`]
+/// at most.
+const PENDING_MAX: usize = 2048;
+/// As [`PENDING_MAX`], for a flow not yet shown to be a stream.
+const PENDING_UNCONFIRMED: usize = 32;
+/// TS-DF periods kept one by one (ten minutes); the summary covers them
+/// all.
+const SERIES_MAX: usize = 600;
 /// How many of a leg's newest packets are kept to match the other leg's
 /// (ST 2022-7): 4096 packets is 512 ms at 125 µs, over the 450 ms of the
 /// widest class (clause 7, Table 1).
@@ -40,9 +62,9 @@ const RECENT_ALONE: usize = 64;
 /// What tells one stream from another on the wire.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Key {
-    pub(crate) destination: Ipv4Addr,
+    pub(crate) destination: IpAddr,
     pub(crate) port: u16,
-    pub(crate) source: Ipv4Addr,
+    pub(crate) source: IpAddr,
     pub(crate) ssrc: u32,
 }
 
@@ -73,7 +95,7 @@ pub struct TsDfReport {
     pub mean_ns: f64,
     /// The unfinished last period's TS-DF so far.
     pub partial_ns: u64,
-    /// Each whole period's TS-DF in order, the first 3600 of them.
+    /// Each whole period's TS-DF in order, the first 600 of them.
     pub series_ns: Vec<u64>,
 }
 
@@ -161,6 +183,16 @@ pub(crate) struct Kept {
     pub(crate) sequence: u16,
     pub(crate) timestamp: u32,
     pub(crate) arrival_ns: i64,
+    /// [`payload_hash`] of its payload.
+    pub(crate) payload: u32,
+}
+
+/// A 32-bit hash of a packet's payload (FNV-1a), to tell one stream
+/// sent twice from two streams whose headers are alike.
+pub(crate) fn payload_hash(payload: &[u8]) -> u32 {
+    payload.iter().fold(0x811c_9dc5u32, |hash, byte| {
+        (hash ^ u32::from(*byte)).wrapping_mul(0x0100_0193)
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -190,9 +222,12 @@ pub(crate) struct Stream {
     previous: Option<(i64, u16, u32)>,
     intervals: Acc,
     histogram: Histogram,
-    /// How far the RTP timestamp has advanced from the first packet's.
+    /// How far the RTP timestamp has advanced, and over how long, in
+    /// the runs of packets between discontinuities.
     advanced: i64,
-    pending: Vec<(i64, u32)>,
+    timed_ns: i64,
+    discontinuities: u64,
+    pending: Vec<(i64, u32, bool)>,
     timing: Option<Timing>,
     /// The newest packets by sequence number: a few, and [`RECENT`] once
     /// the stream is a leg of a redundant pair.
@@ -204,6 +239,8 @@ pub(crate) struct Taken {
     pub(crate) sequence: u16,
     pub(crate) timestamp: u32,
     pub(crate) duplicate: bool,
+    /// [`payload_hash`] of its payload.
+    pub(crate) payload: u32,
 }
 
 impl Stream {
@@ -231,6 +268,8 @@ impl Stream {
             intervals: Acc::default(),
             histogram: Histogram::intervals(),
             advanced: 0,
+            timed_ns: 0,
+            discontinuities: 0,
             pending: Vec::new(),
             timing: None,
             recent: vec![Kept::default(); RECENT_ALONE].into_boxed_slice(),
@@ -245,6 +284,8 @@ impl Stream {
         header: &RtpHeader,
         payload_len: usize,
         described_rate: Option<u32>,
+        payload: u32,
+        pending_left: &mut usize,
     ) -> Taken {
         let now = datagram.time_ns;
         self.packets += 1;
@@ -262,50 +303,89 @@ impl Stream {
         }
         self.markers += u64::from(header.marker);
         self.udp_size_max = self.udp_size_max.max(datagram.payload.len() as u32 + 8);
-        let arrival = self.sequence.packet(header.sequence);
+        let arrival = self.sequence.packet(header.sequence, header.timestamp, now);
+        let mut broke = arrival == Arrival::Restart;
         if let Some((a0, s0, t0)) = self.previous {
             let interval = now - a0;
-            self.intervals.add(interval);
-            self.histogram.add(interval);
             let step = header.timestamp.wrapping_sub(t0);
+            let forward = matches!(arrival, Arrival::InOrder | Arrival::AfterGap(_));
+            // The time the timestamps say went by, where the rate is
+            // known; where it is not, a second with no packet is a break.
+            let rate = self
+                .timing
+                .as_ref()
+                .map(|t| t.rate)
+                .or(described_rate)
+                .filter(|r| *r > 0);
+            let said = rate.map_or(0, |rate| {
+                i64::from(step as i32) * 1_000_000_000 / i64::from(rate)
+            });
+            // A packet further on that the clock says came before the
+            // last one: the clock stepped back. Or the clock and the
+            // timestamps part by more than any network holds audio: the
+            // clock stepped on, the sender paused, or its timestamps
+            // began again.
+            broke |= forward
+                && (interval < -BACKWARD_NS
+                    || interval.saturating_sub(said).saturating_abs() > BREAK_NS);
             if header.sequence == s0.wrapping_add(1) {
                 self.in_order += 1;
-                self.timestamp_steps.add(step);
+                if !broke {
+                    self.timestamp_steps.add(step);
+                }
             }
-            if arrival != Arrival::Restart {
+            if !broke {
+                self.intervals.add(interval);
+                self.histogram.add(interval);
                 self.advanced += i64::from(step as i32);
+                self.timed_ns += interval;
             }
         }
         self.previous = Some((now, header.sequence, header.timestamp));
         self.last_ns = now;
-        if arrival == Arrival::Restart {
+        if broke {
+            self.discontinuities += 1;
             if let Some(timing) = &mut self.timing {
                 timing.restart();
             }
         }
         if arrival != Arrival::Duplicate {
-            self.time(now, header.timestamp, described_rate);
+            self.time(now, header.timestamp, described_rate, broke, pending_left);
         }
         Taken {
             sequence: header.sequence,
             timestamp: header.timestamp,
             duplicate: arrival == Arrival::Duplicate,
+            payload,
         }
     }
 
-    /// The rate the timestamps advance at against the capture's clock.
+    /// The rate the timestamps advance at against the capture's clock,
+    /// over the runs of packets between discontinuities.
     fn measured_rate(&self) -> Option<f64> {
-        let span = self.last_ns - self.first_ns;
-        (span > 0 && self.advanced > 0).then(|| self.advanced as f64 * 1e9 / span as f64)
+        (self.timed_ns > 0 && self.advanced > 0)
+            .then(|| self.advanced as f64 * 1e9 / self.timed_ns as f64)
     }
 
-    fn time(&mut self, now: i64, timestamp: u32, described_rate: Option<u32>) {
+    /// The packets waiting for the rate to be named.
+    pub(crate) fn pending_len(&self) -> usize {
+        self.pending.len()
+    }
+
+    fn time(
+        &mut self,
+        now: i64,
+        timestamp: u32,
+        described_rate: Option<u32>,
+        broke: bool,
+        pending_left: &mut usize,
+    ) {
         if self.timing.is_none() {
             let named = match described_rate {
                 Some(rate) if rate > 0 => Some((rate, RateFrom::Description)),
                 _ => {
-                    let ready = self.pending.len() >= RATE_MIN_PACKETS
-                        && now - self.first_ns >= RATE_MIN_SPAN_NS;
+                    let ready =
+                        self.pending.len() >= RATE_MIN_PACKETS && self.timed_ns >= RATE_MIN_SPAN_NS;
                     ready
                         .then(|| self.measured_rate().and_then(nearest_rate))
                         .flatten()
@@ -315,15 +395,27 @@ impl Stream {
             match named {
                 Some((rate, from)) => {
                     let mut timing = Timing::new(rate, from);
-                    for (a, t) in self.pending.drain(..) {
+                    *pending_left += self.pending.len();
+                    for (a, t, broke) in self.pending.drain(..) {
+                        if broke {
+                            timing.restart();
+                        }
                         timing.arrival(a, t);
                     }
                     self.pending.shrink_to_fit();
                     self.timing = Some(timing);
                 }
                 None => {
-                    if self.pending.len() < PENDING_MAX {
-                        self.pending.push((now, timestamp));
+                    // A flow not yet shown to be a stream waits with
+                    // few: junk must not fill the memory.
+                    let most = if self.confirmed {
+                        PENDING_MAX
+                    } else {
+                        PENDING_UNCONFIRMED
+                    };
+                    if self.pending.len() < most && *pending_left > 0 {
+                        self.pending.push((now, timestamp, broke));
+                        *pending_left -= 1;
                     }
                     return;
                 }
@@ -351,14 +443,41 @@ impl Stream {
             sequence: taken.sequence,
             timestamp: taken.timestamp,
             arrival_ns,
+            payload: taken.payload,
         };
+    }
+
+    /// Whether `other` carries the same packets as this stream, as the
+    /// two legs of an ST 2022-7 pair do (clause 6: the same RTP header
+    /// and payload): the newest packet of each is as many timestamp
+    /// steps from the other's as sequence numbers, and every packet
+    /// both have kept under one sequence number is the same packet.
+    pub(crate) fn same_packets(&self, other: &Stream) -> bool {
+        let (Some((_, s1, t1)), Some((_, s2, t2))) = (self.previous, other.previous) else {
+            return false;
+        };
+        let (Some(step), Some(other_step)) =
+            (self.timestamp_steps.mode(), other.timestamp_steps.mode())
+        else {
+            return false;
+        };
+        let apart = i32::from(s1.wrapping_sub(s2) as i16) as u32;
+        if step != other_step || t1.wrapping_sub(t2) != apart.wrapping_mul(step) {
+            return false;
+        }
+        self.recent.iter().filter(|k| k.valid).all(|mine| {
+            let theirs = &other.recent[usize::from(mine.sequence) % other.recent.len()];
+            !theirs.valid
+                || theirs.sequence != mine.sequence
+                || (theirs.timestamp == mine.timestamp && theirs.payload == mine.payload)
+        })
     }
 
     /// Makes room for a leg's packets ([`RECENT`]), those kept so far
     /// carried over.
     pub(crate) fn widen(&mut self) {
         let wide = vec![Kept::default(); RECENT].into_boxed_slice();
-        let few = std::mem::replace(&mut self.recent, wide);
+        let few = core::mem::replace(&mut self.recent, wide);
         for kept in few.iter().filter(|k| k.valid) {
             self.recent[usize::from(kept.sequence) % RECENT] = *kept;
         }
@@ -410,6 +529,8 @@ impl Stream {
             sample_rate: rate,
             sample_rate_from: rate_from,
             measured_rate_hz: self.measured_rate(),
+            measured_span_ns: self.timed_ns,
+            discontinuities: self.discontinuities,
             packet_time_ns: match (frames, rate) {
                 (Some(f), Some(r)) => Some(u64::from(f) * 1_000_000_000 / u64::from(r)),
                 _ => None,
@@ -443,11 +564,11 @@ pub(crate) fn nearest_rate(measured: f64) -> Option<u32> {
 #[non_exhaustive]
 pub struct Measures {
     /// The IP source address.
-    pub source: Ipv4Addr,
+    pub source: IpAddr,
     /// The UDP source port of the first packet.
     pub source_port: u16,
     /// The IP destination address.
-    pub destination: Ipv4Addr,
+    pub destination: IpAddr,
     /// The UDP destination port.
     pub port: u16,
     /// The RTP synchronisation source.
@@ -486,6 +607,17 @@ pub struct Measures {
     /// The rate the RTP timestamps advanced at against the capture's
     /// clock, in hertz.
     pub measured_rate_hz: Option<f64>,
+    /// The time that rate was measured over: the runs of packets between
+    /// discontinuities, the gaps between the runs left out.
+    #[serde(default)]
+    pub measured_span_ns: i64,
+    /// How many times the stream's timing broke: its numbering began
+    /// again, or the clock that stamped the packets and the RTP
+    /// timestamps parted by more than [`BREAK_NS`] from one packet to
+    /// the next, or that clock went backwards. Intervals, the rate, the
+    /// jitter and the delay factor are measured within the runs between.
+    #[serde(default)]
+    pub discontinuities: u64,
     /// The packet time: frames in a packet over the sampling rate.
     pub packet_time_ns: Option<u64>,
     /// Loss, reordering and duplicates.
@@ -516,8 +648,8 @@ mod tests {
     fn datagram(time_ns: i64) -> Datagram<'static> {
         Datagram {
             time_ns,
-            source: Ipv4Addr::new(192, 0, 2, 1),
-            destination: Ipv4Addr::new(239, 1, 1, 1),
+            source: IpAddr::from([192, 0, 2, 1]),
+            destination: IpAddr::from([239, 1, 1, 1]),
             source_port: 5004,
             destination_port: 5004,
             dscp: Some(34),
@@ -529,7 +661,7 @@ mod tests {
 
     fn stream(first_ns: i64) -> Stream {
         let d = datagram(first_ns);
-        Stream::new(
+        let mut stream = Stream::new(
             Key {
                 destination: d.destination,
                 port: 5004,
@@ -537,7 +669,9 @@ mod tests {
                 ssrc: 7,
             },
             &d,
-        )
+        );
+        stream.confirmed = true;
+        stream
     }
 
     fn header(sequence: u16, timestamp: u32) -> RtpHeader {
@@ -559,6 +693,8 @@ mod tests {
                 &header(i as u16, i * 48),
                 288,
                 None,
+                0,
+                &mut 1_000_000,
             );
         }
         let m = s.measures();
@@ -580,6 +716,8 @@ mod tests {
                 &header(i as u16, i * 60),
                 288,
                 None,
+                0,
+                &mut 1_000_000,
             );
         }
         let m = s.measures();
@@ -600,7 +738,14 @@ mod tests {
         for i in 0..300i64 {
             let now = start_ns + i * 1_000_000;
             let ts = (((now - 3_000_000) as i128 * 48_000 / 1_000_000_000) & 0xffff_ffff) as u32;
-            s.packet(&datagram(now), &header(i as u16, ts), 288, Some(48_000));
+            s.packet(
+                &datagram(now),
+                &header(i as u16, ts),
+                288,
+                Some(48_000),
+                0,
+                &mut 1_000_000,
+            );
         }
         let l = s.measures().capture_latency.unwrap();
         assert_eq!(l.count, 300);
@@ -612,17 +757,22 @@ mod tests {
     fn jitter_of_a_late_packet_shows_in_the_delay_factor() {
         let mut s = stream(0);
         for i in 0..1500u32 {
-            let late = if i == 700 { 2_500_000 } else { 0 };
+            // Late by less than a packet time: a later packet stamped
+            // before an earlier one is a clock that went backwards.
+            let late = if i == 700 { 400_000 } else { 0 };
             s.packet(
                 &datagram(i64::from(i) * 1_000_000 + late),
                 &header(i as u16, i * 48),
                 288,
                 Some(48_000),
+                0,
+                &mut 1_000_000,
             );
         }
         let t = s.measures().ts_df.unwrap();
         assert_eq!(t.periods, 1);
-        assert_eq!(t.max_ns, 2_500_000);
-        assert_eq!(t.series_ns, vec![2_500_000]);
+        assert_eq!(t.max_ns, 400_000);
+        assert_eq!(t.series_ns, vec![400_000]);
+        assert_eq!(s.measures().discontinuities, 0);
     }
 }

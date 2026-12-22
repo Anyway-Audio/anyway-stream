@@ -3,8 +3,16 @@
 
 //! The report: plain types that serialise with serde, and their text.
 
-use std::fmt;
-use std::net::Ipv4Addr;
+#[allow(unused_imports)]
+use alloc::{
+    boxed::Box,
+    format,
+    string::{String, ToString},
+    vec,
+    vec::Vec,
+};
+use core::fmt;
+use core::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
 
@@ -28,11 +36,14 @@ pub struct CaptureReport {
     pub first_ns: i64,
     /// When the last was seen.
     pub last_ns: i64,
-    /// UDP datagrams over IPv4 read from them.
+    /// UDP datagrams over IPv4 or IPv6 read from them.
     pub datagrams: u64,
-    /// Frames that were not IPv4.
-    pub not_ipv4: u64,
-    /// IPv4 packets that were not UDP.
+    /// Of those datagrams, the ones over IPv6.
+    #[serde(default)]
+    pub ipv6: u64,
+    /// Frames that were not IP.
+    pub not_ip: u64,
+    /// IP packets that were not UDP.
     pub not_udp: u64,
     /// Fragments of IP packets (not put back together).
     pub fragments: u64,
@@ -51,8 +62,26 @@ pub struct CaptureReport {
     /// Other UDP datagrams, those of flows too short or too out of order
     /// to be taken as RTP streams among them.
     pub other_udp: u64,
-    /// Flows not followed because 4096 were already being followed.
+    /// Datagrams of flows not followed because 4096 streams were
+    /// already being followed.
     pub flows_not_followed: u64,
+    /// Flows that had not shown themselves to be streams and were
+    /// dropped to make room for newer ones (the table holds 4096): their
+    /// datagrams are counted in `other_udp`.
+    #[serde(default)]
+    pub flows_evicted: u64,
+    /// The capture file broke off part way (cut, or still being
+    /// written): the report is of the frames before the break.
+    #[serde(default)]
+    pub cut_short: bool,
+    /// Session descriptions, given or announced by SAP, that did not
+    /// read as SDP: nothing is held against them.
+    #[serde(default)]
+    pub descriptions_unread: u64,
+    /// Descriptions of streams left out because 4096 were already kept:
+    /// a stream of one of these is reported as having no description.
+    #[serde(default)]
+    pub descriptions_dropped: u64,
 }
 
 /// What the RTP timestamps were held against.
@@ -77,6 +106,10 @@ pub struct TimeReference {
     pub kind: ReferenceKind,
     /// The PTP domain, for [`ReferenceKind::PtpInCapture`].
     pub domain: Option<u8>,
+    /// That domain was not named by the stream's description or by the
+    /// caller: it is the one with the most Syncs in the capture.
+    #[serde(default)]
+    pub domain_assumed: bool,
     /// The grandmaster of that domain.
     pub grandmaster: Option<String>,
     /// The capture clock less the reference's time, in nanoseconds.
@@ -166,9 +199,9 @@ pub struct StreamReport {
 #[non_exhaustive]
 pub struct Leg {
     /// The IP source address.
-    pub source: Ipv4Addr,
+    pub source: IpAddr,
     /// The IP destination address.
-    pub destination: Ipv4Addr,
+    pub destination: IpAddr,
     /// The UDP destination port.
     pub port: u16,
 }
@@ -304,8 +337,15 @@ fn spread(s: &Spread) -> String {
 fn verdict_lines(f: &mut fmt::Formatter<'_>, verdicts: &[Verdict]) -> fmt::Result {
     for v in verdicts {
         writeln!(f, "  [{}] {}: {}", v.level.word(), v.check, v.text)?;
-        if !v.clauses.is_empty() {
-            writeln!(f, "         ({})", v.clauses.join("; "))?;
+        match (v.clauses.is_empty(), v.own_bound) {
+            (false, false) => writeln!(f, "         ({})", v.clauses.join("; "))?,
+            (false, true) => writeln!(
+                f,
+                "         ({}; this tool's own bound)",
+                v.clauses.join("; ")
+            )?,
+            (true, true) => writeln!(f, "         (this tool's own bound)")?,
+            (true, false) => {}
         }
     }
     Ok(())
@@ -325,19 +365,46 @@ impl fmt::Display for Report {
             c.sap,
             c.other_udp
         )?;
-        let skipped = c.not_ipv4 + c.not_udp + c.fragments + c.truncated + c.unknown_link;
+        let skipped = c.not_ip + c.not_udp + c.fragments + c.truncated + c.unknown_link;
         if skipped > 0 {
             writeln!(
                 f,
-                "  not read: {} not IPv4, {} not UDP, {} fragments, {} cut short, {} of an unknown link type",
-                c.not_ipv4, c.not_udp, c.fragments, c.truncated, c.unknown_link
+                "  not read: {} not IP, {} not UDP, {} fragments, {} cut short, {} of an unknown link type",
+                c.not_ip, c.not_udp, c.fragments, c.truncated, c.unknown_link
             )?;
         }
         if c.flows_not_followed > 0 {
             writeln!(
                 f,
-                "  {} datagrams of flows not followed (over 4096 flows)",
+                "  {} datagrams of flows not followed: 4096 streams were already being followed, and any stream among these is not reported",
                 c.flows_not_followed
+            )?;
+        }
+        if c.cut_short {
+            writeln!(
+                f,
+                "  The capture file breaks off part way: this is the report of the frames before the break"
+            )?;
+        }
+        if c.descriptions_unread > 0 {
+            writeln!(
+                f,
+                "  {} session description(s) did not read as SDP and were left out",
+                c.descriptions_unread
+            )?;
+        }
+        if c.descriptions_dropped > 0 {
+            writeln!(
+                f,
+                "  {} session description(s) were left out: 4096 are kept, and a stream of one left out is reported as having none",
+                c.descriptions_dropped
+            )?;
+        }
+        if c.flows_evicted > 0 {
+            writeln!(
+                f,
+                "  {} flows that showed no stream were dropped to make room for newer ones (4096 are followed at once)",
+                c.flows_evicted
             )?;
         }
         writeln!(f, "Worst verdict: {}", self.worst.word().trim())?;

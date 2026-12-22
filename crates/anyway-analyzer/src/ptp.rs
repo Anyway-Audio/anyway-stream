@@ -14,8 +14,16 @@
 //! half their sum is the path delay from the capture point to the leader,
 //! half their difference the capture clock's offset.
 
-use std::collections::HashMap;
-use std::net::Ipv4Addr;
+use alloc::collections::{BTreeMap, VecDeque};
+#[allow(unused_imports)]
+use alloc::{
+    boxed::Box,
+    format,
+    string::{String, ToString},
+    vec,
+    vec::Vec,
+};
+use core::net::IpAddr;
 
 use anyway_stream_proto::ptp::{self, quality, Announce, ClockIdentity, Message, PortIdentity};
 use serde::{Deserialize, Serialize};
@@ -41,6 +49,12 @@ pub const THRASHING_SPAN_NS: i64 = 600_000_000_000;
 pub const THRASHING_CHANGES: usize = 3;
 /// Changes and steps kept one by one; the counts cover them all.
 const EVENTS_MAX: usize = 256;
+/// The newest delay exchanges the capture clock's offset is taken from.
+const EXCHANGES: usize = 16;
+/// The intervals a port must show before the share of them within 30 %
+/// of the stated interval is judged (IEEE 1588-2019 9.5.8 and 9.5.9.2
+/// ask for "a minimum number" and give none: this one is the tool's).
+pub const INTERVALS_MIN: u64 = 10;
 /// Ports and requesters kept for one domain.
 const PORTS_MAX: usize = 1024;
 
@@ -113,7 +127,7 @@ pub struct PortReport {
     /// Its port identity: the clock identity, a dash, the port number.
     pub port: String,
     /// The IP addresses its messages came from.
-    pub addresses: Vec<Ipv4Addr>,
+    pub addresses: Vec<IpAddr>,
     /// Its last Announce.
     pub announce: Option<AnnounceReport>,
     /// Announces seen.
@@ -261,7 +275,7 @@ pub struct PtpDomainReport {
 #[derive(Debug, Clone, Default)]
 struct Port {
     order: usize,
-    addresses: Vec<Ipv4Addr>,
+    addresses: Vec<IpAddr>,
     announce: Option<(Announce, u16)>,
     announces: u64,
     log_announce: Option<i8>,
@@ -281,10 +295,20 @@ struct Port {
     origin: Acc,
     last_origin: Option<i64>,
     response: Acc,
+    /// The newest delay exchanges it answered, each held against its
+    /// last Sync before the answer: the path delay and the capture
+    /// clock's offset that pair gives.
+    exchanges: VecDeque<(i64, i64)>,
+    /// The least path delay any exchange gave.
+    path_min: Option<i64>,
+    /// Announce and Sync intervals, and how many were within 30 % of the
+    /// interval stated.
+    announce_stated: (u64, u64),
+    sync_stated: (u64, u64),
 }
 
 impl Port {
-    fn from(&mut self, address: Ipv4Addr) {
+    fn from(&mut self, address: IpAddr) {
         if !self.addresses.contains(&address) && self.addresses.len() < 8 {
             self.addresses.push(address);
         }
@@ -300,7 +324,7 @@ struct Domain {
     first_ns: i64,
     last_ns: i64,
     messages: MessageCounts,
-    ports: HashMap<PortIdentity, Port>,
+    ports: PortMap<Port>,
     leader: Option<PortIdentity>,
     grandmaster: Option<ClockIdentity>,
     /// A port other than the leader that has begun to send Sync, and
@@ -314,23 +338,97 @@ struct Domain {
     step_count: u64,
     /// Each requester's Delay_Req still unanswered: its sequenceId and
     /// when it was seen.
-    requests: HashMap<PortIdentity, (u16, i64)>,
+    requests: PortMap<(u16, i64)>,
     unanswered: u64,
     /// Each requester's Pdelay_Req (sequenceId, when seen), and its
     /// Pdelay_Resp while the Follow_Up is awaited (when seen, t2,
     /// correction).
-    peer_requests: HashMap<PortIdentity, PeerRequest>,
+    peer_requests: PortMap<PeerRequest>,
     peer_delay: Acc,
     dscp_event: Tally,
     dscp_general: Tally,
+}
+
+/// A map keyed by port identity, in the order of the identities (the
+/// clock identity, then the port number).
+#[derive(Debug, Clone)]
+struct PortMap<V>(BTreeMap<(ClockIdentity, u16), V>);
+
+impl<V> Default for PortMap<V> {
+    fn default() -> Self {
+        PortMap(BTreeMap::new())
+    }
+}
+
+impl<V> PortMap<V> {
+    fn key(port: &PortIdentity) -> (ClockIdentity, u16) {
+        (port.clock, port.port)
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn contains_key(&self, port: &PortIdentity) -> bool {
+        self.0.contains_key(&Self::key(port))
+    }
+
+    fn get(&self, port: &PortIdentity) -> Option<&V> {
+        self.0.get(&Self::key(port))
+    }
+
+    fn get_mut(&mut self, port: &PortIdentity) -> Option<&mut V> {
+        self.0.get_mut(&Self::key(port))
+    }
+
+    fn insert(&mut self, port: PortIdentity, value: V) -> Option<V> {
+        self.0.insert(Self::key(&port), value)
+    }
+
+    fn remove(&mut self, port: &PortIdentity) -> Option<V> {
+        self.0.remove(&Self::key(port))
+    }
+
+    fn get_or_insert_with(&mut self, port: PortIdentity, value: impl FnOnce() -> V) -> &mut V {
+        self.0.entry(Self::key(&port)).or_insert_with(value)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (PortIdentity, &V)> {
+        self.0.iter().map(|((clock, port), value)| {
+            (
+                PortIdentity {
+                    clock: *clock,
+                    port: *port,
+                },
+                value,
+            )
+        })
+    }
 }
 
 fn port_text(port: &PortIdentity) -> String {
     format!("{}-{}", port.clock, port.port)
 }
 
+/// Counts an interval in `(all, within)`: within 30 % of the interval
+/// its message states, or not.
+fn count_stated(counts: &mut (u64, u64), interval: i64, log: i8) {
+    if let Some(stated) = interval_ns(log) {
+        counts.0 += 1;
+        counts.1 += u64::from((0.7..=1.3).contains(&(interval as f64 / stated)));
+    }
+}
+
 fn interval_ns(log: i8) -> Option<f64> {
-    (log != LOG_INTERVAL_NONE && (-10..=10).contains(&log)).then(|| 1e9 * 2f64.powi(i32::from(log)))
+    // 2^log seconds, exactly: 1e9 times or over a power of two.
+    (log != LOG_INTERVAL_NONE && (-10..=10).contains(&log)).then(|| {
+        let power = f64::from(1u32 << log.unsigned_abs());
+        if log >= 0 {
+            1e9 * power
+        } else {
+            1e9 / power
+        }
+    })
 }
 
 /// What a session description's reference clock is checked against.
@@ -345,7 +443,7 @@ pub(crate) struct LeaderView {
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Ptp {
-    domains: HashMap<u8, Domain>,
+    domains: BTreeMap<u8, Domain>,
     pub(crate) unreadable: u64,
 }
 
@@ -374,7 +472,7 @@ impl Ptp {
             if !domain.ports.contains_key(&sender) && known >= PORTS_MAX {
                 return None;
             }
-            let p = domain.ports.entry(sender).or_insert_with(|| Port {
+            let p = domain.ports.get_or_insert_with(sender, || Port {
                 order: known,
                 ..Port::default()
             });
@@ -391,6 +489,7 @@ impl Ptp {
                     p.log_announce = Some(header.log_interval);
                     if let Some(last) = p.last_announce_ns.replace(now) {
                         p.announce_intervals.add(now - last);
+                        count_stated(&mut p.announce_stated, now - last, header.log_interval);
                     }
                     if domain.leader == Some(sender)
                         && domain.grandmaster != Some(announce.grandmaster)
@@ -413,6 +512,7 @@ impl Ptp {
                     p.two_step = header.two_step();
                     if let Some(last) = p.last_sync_ns.replace(now) {
                         p.sync_intervals.add(now - last);
+                        count_stated(&mut p.sync_stated, now - last, header.log_interval);
                     }
                     if let Some(stated) = interval_ns(header.log_interval) {
                         let (start, count) = p.window.get_or_insert((now, 0));
@@ -475,11 +575,22 @@ impl Ptp {
                     domain.requests.remove(&requesting);
                     if port(domain).is_some() {
                         let p = domain.ports.get_mut(&sender).expect("just entered");
-                        p.response.add(
-                            receive_ns
-                                .saturating_sub(header.correction_ns())
-                                .saturating_sub(seen),
-                        );
+                        let back = receive_ns
+                            .saturating_sub(header.correction_ns())
+                            .saturating_sub(seen);
+                        p.response.add(back);
+                        // With the Sync just before it: the two are a
+                        // Sync interval apart at most, so a capture
+                        // clock that drifts against the leader moves
+                        // between them by next to nothing.
+                        if let Some(out) = p.last_origin {
+                            let path = out / 2 + back / 2;
+                            if p.exchanges.len() == EXCHANGES {
+                                p.exchanges.pop_front();
+                            }
+                            p.exchanges.push_back((path, out / 2 - back / 2));
+                            p.path_min = Some(p.path_min.map_or(path, |m| m.min(path)));
+                        }
                     }
                 }
                 if let Some(p) = domain.ports.get_mut(&sender) {
@@ -660,25 +771,24 @@ impl Domain {
     /// the path delay when Delay_Resps gave one.
     fn offset(&self) -> Option<(i64, OffsetMethod, Option<i64>)> {
         let leader = self.ports.get(&self.leader?)?;
-        let sync = leader.origin.min()?;
-        Some(match leader.response.min() {
-            Some(response) => (
-                sync / 2 - response / 2,
-                OffsetMethod::SyncAndDelay,
-                Some(sync / 2 + response / 2),
-            ),
-            None => (sync, OffsetMethod::SyncOnly, None),
+        // The least delayed of the newest exchanges: its offset is the
+        // capture clock's now, and the least path delay of all is the
+        // path's.
+        let newest = leader.exchanges.iter().rev().min_by_key(|(path, _)| *path);
+        Some(match (newest, leader.path_min) {
+            (Some((_, offset)), Some(path)) => (*offset, OffsetMethod::SyncAndDelay, Some(path)),
+            _ => (leader.origin.min()?, OffsetMethod::SyncOnly, None),
         })
     }
 
     fn report(&self, number: u8) -> PtpDomainReport {
-        let mut ports: Vec<(&PortIdentity, &Port)> = self.ports.iter().collect();
+        let mut ports: Vec<(PortIdentity, &Port)> = self.ports.iter().collect();
         ports.sort_by_key(|(_, p)| p.order);
         let ports: Vec<PortReport> = ports
             .into_iter()
             .filter(|(_, p)| p.announces > 0 || p.syncs > 0)
             .map(|(id, p)| PortReport {
-                port: port_text(id),
+                port: port_text(&id),
                 addresses: p.addresses.clone(),
                 announce: p.announce.map(|(a, flags)| AnnounceReport {
                     grandmaster: a.grandmaster.to_string(),
@@ -722,8 +832,8 @@ impl Domain {
         let unanswered = self.unanswered
             + self
                 .requests
-                .values()
-                .filter(|(_, seen)| self.last_ns - seen > 1_000_000_000)
+                .iter()
+                .filter(|(_, (_, seen))| self.last_ns - seen > 1_000_000_000)
                 .count() as u64;
         let leader = self.leader.and_then(|l| self.ports.get(&l));
         let offset = self.offset();
@@ -756,7 +866,7 @@ impl Domain {
             dscp_general: self.dscp_general.counts(),
             verdicts: Vec::new(),
         };
-        report.verdicts = self.verdicts(&report);
+        report.verdicts = crate::verdict::mark_own(self.verdicts(&report));
         report
     }
 
@@ -813,13 +923,14 @@ impl Domain {
             )),
         }
 
-        for (check, clause, name, intervals, log) in [
+        for (check, clause, name, intervals, log, counted) in [
             (
                 "ptp_announce_interval",
                 "IEEE 1588-2019 9.5.8",
                 "Announce",
                 leader.map(|p| p.announce_intervals.spread()),
                 leader.and_then(|p| p.log_announce),
+                leader.map(|p| p.announce_stated),
             ),
             (
                 "ptp_sync_interval",
@@ -827,22 +938,53 @@ impl Domain {
                 "Sync",
                 leader.map(|p| p.sync_intervals.spread()),
                 leader.and_then(|p| p.log_sync),
+                leader.map(|p| p.sync_stated),
             ),
         ] {
             let stated = log.and_then(interval_ns);
             match (intervals, stated) {
                 (Some(s), Some(stated)) if s.count >= 2 => {
                     let ratio = s.mean_ns / stated;
-                    let within = (0.7..=1.3).contains(&ratio);
+                    let mean_within = (0.7..=1.3).contains(&ratio);
+                    // The share of the intervals within 30 %: each held
+                    // against the interval its own message stated.
+                    let (all, within) = counted.unwrap_or((0, 0));
+                    let share = (all >= INTERVALS_MIN).then(|| within as f64 * 100.0 / all as f64);
+                    let share_within = share.is_none_or(|p| p >= 90.0);
+                    let long = s.max_ns as f64 > 2.0 * stated;
+                    let level = if !mean_within || !share_within {
+                        Level::Fail
+                    } else if long {
+                        Level::Warn
+                    } else {
+                        Level::Pass
+                    };
                     out.push(Verdict::new(
                         check,
-                        if within { Level::Pass } else { Level::Warn },
+                        level,
                         &[clause],
                         format!(
-                            "{name} every {} on average; its messages state {} (logMessageInterval {}); the mean is to be within 30 % of it.",
+                            "{name} every {} on average; its messages state {} (logMessageInterval {}). The mean shall be within 30 % of it{}; {}{}.",
                             ms(s.mean_ns),
                             ms(stated),
                             log.unwrap_or(0),
+                            if mean_within { "" } else { ", and is not" },
+                            match share {
+                                Some(p) => format!(
+                                    "{p:.0} % of {all} intervals are within 30 % of it, and 90 % shall be"
+                                ),
+                                None => format!(
+                                    "the share of intervals within 30 % (90 % shall be) is not judged on fewer than {INTERVALS_MIN}, a number this tool chose"
+                                ),
+                            },
+                            if long {
+                                format!(
+                                    "; the longest, {}, is over twice the stated interval, which it should not be",
+                                    ms(s.max_ns as f64)
+                                )
+                            } else {
+                                String::new()
+                            },
                         ),
                     ));
                 }
@@ -863,15 +1005,15 @@ impl Domain {
                 } else {
                     Level::Pass
                 },
-                &["SMPTE ER 1009:2023 5.9"],
+                &["IEEE 1588-2019 9.5.9.2"],
                 format!(
-                    "Over windows of 10 s the leader's Syncs came at up to {ratio:.2} times the rate they state; over 1.5 times is excess traffic (Anyway Route's ptp_excess_traffic alert)."
+                    "Over windows of 10 s the leader's Syncs came at up to {ratio:.2} times the rate they state; over 1.5 times is called excess traffic. The bound is this tool's own, the one of Anyway Route's ptp_excess_traffic alert."
                 ),
             )),
             None => out.push(Verdict::new(
                 "ptp_excess_traffic",
                 Level::NotMeasured,
-                &["SMPTE ER 1009:2023 5.9"],
+                &["IEEE 1588-2019 9.5.9.2"],
                 "Needs 10 s of the leader's Syncs with a stated interval.".into(),
             )),
         }
@@ -916,7 +1058,7 @@ impl Domain {
                 "The leader or its grandmaster changed {} time(s){}.",
                 r.leader_change_count,
                 if thrashing {
-                    ": 3 or more within 10 minutes is thrashing (Anyway Route's leader_thrashing alert)"
+                    ": 3 or more within 10 minutes is called thrashing, a bound of this tool's own (the one of Anyway Route's leader_thrashing alert)"
                 } else {
                     ""
                 }
@@ -960,7 +1102,7 @@ impl Domain {
             },
             &["SMPTE ER 1009:2023 5.12", "SMPTE ER 1009:2023 5.13"],
             format!(
-                "The leader's time moved by more than 1 ms against the capture clock between two Syncs {} time(s){} (a step of the capture clock reads the same).",
+                "The leader's time moved by more than 1 ms against the capture clock between two Syncs {} time(s){} (a step of the capture clock reads the same). The 1 ms is this tool's own bound.",
                 r.time_step_count,
                 r.time_steps
                     .first()

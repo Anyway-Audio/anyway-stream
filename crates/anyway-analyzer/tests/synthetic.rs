@@ -216,9 +216,9 @@ fn what_is_not_a_capture_or_breaks_off_is_an_error() {
     );
     let (capture, _, _) = clean();
     let bytes = capture.pcap();
-    let cut = &bytes[..bytes.len() - 7];
+    // Cut off in its first packet: nothing to report.
     assert!(matches!(
-        analyze_capture(cut, &[], Options::default()),
+        analyze_capture(&bytes[..40], &[], Options::default()),
         Err(CaptureError::Malformed(_))
     ));
     // A link type not read here: its frames are counted, nothing else.
@@ -446,7 +446,7 @@ fn timestamps_not_taken_from_the_reference_are_said_so() {
     let (mut capture, _, _) = clean();
     // A second stream whose timestamps began at a random value.
     let stray = Rtp {
-        destination: std::net::Ipv4Addr::new(239, 69, 1, 2),
+        destination: std::net::Ipv4Addr::new(239, 69, 1, 2).into(),
         ssrc: 0x0bad_c10c,
         first_timestamp: 123_456_789,
         ..Rtp::default()
@@ -484,8 +484,8 @@ fn two_legs_of_one_stream_give_their_skew_and_what_came_on_neither() {
     let mut capture = Capture::default();
     let first = Rtp::default();
     let second = Rtp {
-        source: std::net::Ipv4Addr::new(198, 51, 100, 10),
-        destination: std::net::Ipv4Addr::new(239, 70, 1, 1),
+        source: std::net::Ipv4Addr::new(198, 51, 100, 10).into(),
+        destination: std::net::Ipv4Addr::new(239, 70, 1, 1).into(),
         ..Rtp::default()
     };
     // The second leg is 2 ms behind. Packet 1000 is lost on the first
@@ -521,7 +521,7 @@ fn a_change_of_leader_is_seen_and_three_in_ten_minutes_is_thrashing() {
     let one = Leader::default();
     let two = Leader {
         port: port(2),
-        address: std::net::Ipv4Addr::new(192, 0, 2, 2),
+        address: std::net::Ipv4Addr::new(192, 0, 2, 2).into(),
         grandmaster: clock(2),
         ..Leader::default()
     };
@@ -555,7 +555,7 @@ fn a_port_identity_used_from_two_addresses_is_contested() {
     let leader = Leader::default();
     leader.run(&mut capture, START, 5 * SECOND);
     let other = Leader {
-        address: std::net::Ipv4Addr::new(192, 0, 2, 66),
+        address: std::net::Ipv4Addr::new(192, 0, 2, 66).into(),
         ..Leader::default()
     };
     other.announce(&mut capture, START + 2 * SECOND + MS, 500);
@@ -610,7 +610,8 @@ fn syncs_faster_than_stated_and_requests_unanswered_are_flagged() {
     let ratio = p.ports[0].sync_rate_ratio_max.unwrap();
     assert!((ratio - 2.0).abs() < 0.05, "{ratio}");
     assert_eq!(level(&p.verdicts, "ptp_excess_traffic"), Level::Warn);
-    assert_eq!(level(&p.verdicts, "ptp_sync_interval"), Level::Warn);
+    // The mean is to be within 30 % of the stated interval: a "shall".
+    assert_eq!(level(&p.verdicts, "ptp_sync_interval"), Level::Fail);
     assert_eq!(p.delay_requests_unanswered, 5);
     assert_eq!(level(&p.verdicts, "ptp_delay_responses"), Level::Warn);
 }
@@ -690,4 +691,541 @@ fn times_and_timestamps_at_the_ends_of_their_ranges_overflow_nothing() {
     let report = analyzer.report();
     assert_eq!(report.capture.frames, frames.len() as u64 + 1);
     assert!(!report.to_string().is_empty());
+}
+
+#[test]
+fn a_stream_and_ptp_over_ipv6_are_measured_as_over_ipv4() {
+    let mut capture = Capture::default();
+    let leader = Leader {
+        address: "2001:db8::1".parse().unwrap(),
+        capture_minus_ptp_ns: 5 * MS,
+        ..Leader::default()
+    };
+    leader.run(&mut capture, START, 5 * SECOND);
+    let rtp = Rtp {
+        source: "2001:db8::10".parse().unwrap(),
+        destination: "ff3e::4501:1".parse().unwrap(),
+        first_timestamp: Rtp::default().timestamp_at(START + 100 * MS - 5 * MS),
+        ..Rtp::default()
+    };
+    rtp.run(&mut capture, START + 100 * MS, 4000, |n| {
+        (n != 1000).then_some(2 * MS + 300_000)
+    });
+    let report = analyze(&capture, &[]);
+    assert_eq!(report.capture.ipv6, report.capture.datagrams);
+    assert_eq!(report.streams.len(), 1);
+    let s = &report.streams[0];
+    assert_eq!(s.measures.source, rtp.source);
+    assert_eq!(s.measures.destination, rtp.destination);
+    assert_eq!(s.measures.sequence.lost, 1);
+    assert_eq!(s.measures.dscp[0].value, 34);
+    assert_eq!(s.measures.packet_time_ns, Some(1_000_000));
+    assert_eq!(s.sender_timing, Some(SenderTiming::Strict));
+    assert_eq!(level(&s.verdicts, "sequence"), Level::Fail);
+    let reference = s
+        .time_reference
+        .as_ref()
+        .expect("the leader in the capture");
+    assert_eq!(reference.kind, ReferenceKind::PtpInCapture);
+    let p = &report.ptp[0];
+    assert_eq!(p.domain, DOMAIN);
+    assert_eq!(p.ports[0].addresses, vec![leader.address]);
+    assert_eq!(p.path_delay_ns, Some(100_000));
+    assert_eq!(p.capture_minus_ptp_ns, Some(5 * MS));
+    let text = report.to_string();
+    assert!(text.contains("2001:db8::10"), "{text}");
+    let json = serde_json::to_string(&report).unwrap();
+    let again: Report = serde_json::from_str(&json).unwrap();
+    assert_eq!(again.streams[0].measures.source, rtp.source);
+    assert_eq!(again.ptp[0].ports, p.ports);
+}
+
+#[test]
+fn a_sender_that_stops_and_begins_again_is_measured_in_each_run() {
+    // 3000 packets, 5 s of nothing, then 3000 more from a new sequence
+    // number and a new timestamp base.
+    let mut capture = Capture::default();
+    let rtp = Rtp::default();
+    rtp.run(&mut capture, START, 3000, |_| Some(0));
+    let again = Rtp {
+        first_sequence: 20_000,
+        first_timestamp: 3_000_000_000,
+        ..Rtp::default()
+    };
+    again.run(&mut capture, START + 8 * SECOND, 3000, |_| Some(0));
+    let report = analyze(&capture, &[&rtp.info().to_sdp()]);
+    assert_eq!(report.streams.len(), 1);
+    let s = &report.streams[0];
+    assert_eq!(s.measures.sequence.restarts, 1);
+    assert_eq!(s.measures.sequence.lost, 0);
+    assert_eq!(s.measures.discontinuities, 1);
+    let hz = s.measures.measured_rate_hz.unwrap();
+    assert!((hz - 48_000.0).abs() < 1.0, "{hz}");
+    assert_eq!(level(&s.verdicts, "sdp_sample_rate"), Level::Pass);
+    assert_eq!(s.sender_timing, Some(SenderTiming::Strict));
+    assert_eq!(level(&s.verdicts, "sender_timing"), Level::Pass);
+    assert!(
+        s.measures.intervals.max_ns <= 1_000_000,
+        "{:?}",
+        s.measures.intervals
+    );
+    let v = verdict(&s.verdicts, "continuity");
+    assert_eq!(v.level, Level::Warn);
+    assert!(v.text.contains("1 time"), "{}", v.text);
+}
+
+#[test]
+fn a_capture_clock_that_steps_does_not_fail_a_good_senders_timing() {
+    for step in [-50 * MS, -2 * MS, 3 * SECOND] {
+        let mut capture = Capture {
+            as_put: true,
+            ..Capture::default()
+        };
+        let rtp = Rtp::default();
+        rtp.run(&mut capture, START, 6000, |n| {
+            Some(if n >= 3000 { step } else { 0 })
+        });
+        let report = analyze(&capture, &[&rtp.info().to_sdp()]);
+        let s = &report.streams[0];
+        assert_eq!(s.measures.sequence.lost, 0, "step {step}");
+        assert_eq!(s.measures.discontinuities, 1, "step {step}");
+        assert_eq!(s.sender_timing, Some(SenderTiming::Strict), "step {step}");
+        assert_eq!(level(&s.verdicts, "sender_timing"), Level::Pass);
+        assert_eq!(level(&s.verdicts, "sdp_sample_rate"), Level::Pass);
+        let hz = s.measures.measured_rate_hz.unwrap();
+        assert!((hz - 48_000.0).abs() < 1.0, "step {step}: {hz}");
+        assert_eq!(level(&s.verdicts, "continuity"), Level::Warn);
+    }
+    // A clean stream has none.
+    let (capture, _, _) = clean();
+    let report = analyze(&capture, &[]);
+    let s = &report.streams[0];
+    assert_eq!(s.measures.discontinuities, 0);
+    assert_eq!(level(&s.verdicts, "continuity"), Level::Pass);
+}
+
+#[test]
+fn a_long_loss_fails_as_loss_and_is_not_a_restart() {
+    let mut capture = Capture::default();
+    let rtp = Rtp::default();
+    rtp.run(&mut capture, START, 10_000, |n| {
+        (!(2000..5500).contains(&n)).then_some(0)
+    });
+    let report = analyze(&capture, &[&rtp.info().to_sdp()]);
+    let s = &report.streams[0];
+    assert_eq!(s.measures.sequence.lost, 3500);
+    assert_eq!(s.measures.sequence.restarts, 0);
+    assert_eq!(level(&s.verdicts, "sequence"), Level::Fail);
+    assert_eq!(level(&s.verdicts, "sdp_sample_rate"), Level::Pass);
+}
+
+#[test]
+fn forty_eight_samples_at_44_1_khz_is_the_required_packet_time() {
+    let mut capture = Capture::default();
+    let rtp = Rtp {
+        rate: 44_100,
+        ..Rtp::default()
+    };
+    rtp.run(&mut capture, START, 2000, |_| Some(0));
+    let report = analyze(&capture, &[&rtp.info().to_sdp()]);
+    let v = verdict(&report.streams[0].verdicts, "packet_time");
+    assert!(v.text.contains("7.2.1"), "{}", v.text);
+    assert!(v.text.contains("1.088 ms"), "{}", v.text);
+    let slow = Rtp {
+        frames: 192,
+        channels: 1,
+        ..Rtp::default()
+    };
+    let mut capture = Capture::default();
+    slow.run(&mut capture, START, 500, |_| Some(0));
+    let report = analyze(&capture, &[&slow.info().to_sdp()]);
+    let v = verdict(&report.streams[0].verdicts, "packet_time");
+    assert!(v.text.contains("7.2.2"), "{}", v.text);
+}
+
+#[test]
+fn nine_intervals_in_ten_are_to_be_within_30_percent_of_the_stated_one() {
+    // Announces stated every 2 s whose mean is 2 s, but one interval in
+    // five is 1 s and the next 3 s: 60 % are within 30 %.
+    let mut capture = Capture::default();
+    let leader = Leader::default();
+    let mut at = START;
+    for n in 0..60u16 {
+        leader.announce(&mut capture, at, n);
+        at += match n % 5 {
+            0 => SECOND,
+            1 => 3 * SECOND,
+            _ => 2 * SECOND,
+        };
+    }
+    for n in 0..(8 * 120u16) {
+        leader.sync(&mut capture, START + i64::from(n) * 125 * MS, n);
+    }
+    let report = analyze(&capture, &[]);
+    let p = &report.ptp[0];
+    let v = verdict(&p.verdicts, "ptp_announce_interval");
+    assert_eq!(v.level, Level::Fail, "{}", v.text);
+    assert!(v.text.contains("59 % of 59 intervals"), "{}", v.text);
+    assert_eq!(level(&p.verdicts, "ptp_sync_interval"), Level::Pass);
+    assert_eq!(
+        verdict(&p.verdicts, "ptp_excess_traffic").clauses,
+        vec!["IEEE 1588-2019 9.5.9.2"]
+    );
+}
+
+#[test]
+fn a_payload_over_aes67s_1440_bytes_fails_within_the_udp_limit() {
+    // 241 frames of 2 channels of L24: 1446 bytes of payload, in a
+    // stream whose description allows the Extended UDP Size Limit, so
+    // that only AES67's limit on the payload is passed.
+    let mut capture = Capture::default();
+    let rtp = Rtp {
+        frames: 241,
+        ..Rtp::default()
+    };
+    rtp.run(&mut capture, START, 300, |_| Some(0));
+    let sdp = format!("{}a=fmtp:97 MAXUDP=8960\r\n", rtp.info().to_sdp());
+    let report = analyze(&capture, &[&sdp]);
+    let s = &report.streams[0];
+    assert_eq!(s.measures.udp_size_max, 1446 + 12 + 8);
+    let v = verdict(&s.verdicts, "datagram_size");
+    assert!(v.text.contains("limit 8960"), "{}", v.text);
+    assert_eq!(v.level, Level::Fail, "{}", v.text);
+}
+
+#[test]
+fn a_capture_clock_that_drifts_does_not_bend_the_path_delay() {
+    // The capture clock runs 50 ppm fast against the leader for 60 s:
+    // 3 ms by the end. The path is 100 us each way throughout.
+    let mut capture = Capture::default();
+    let leader = Leader::default();
+    let drift = |at: i64| (at - START) / 20_000;
+    let mut n = 0u16;
+    let mut at = START;
+    while at < START + 60 * SECOND {
+        let here = Leader {
+            capture_minus_ptp_ns: drift(at),
+            ..leader.clone()
+        };
+        if n.is_multiple_of(16) {
+            here.announce(&mut capture, at, n / 16);
+        }
+        here.sync(&mut capture, at + 10 * MS, n);
+        if n % 8 == 4 {
+            here.delay(&mut capture, at + 50 * MS, port(0x20), n / 8, true);
+        }
+        n += 1;
+        at += 125 * MS;
+    }
+    let report = analyze(&capture, &[]);
+    let p = &report.ptp[0];
+    let path = p.path_delay_ns.expect("Delay_Resps were seen");
+    assert!((path - 100_000).abs() <= 2_000, "{path}");
+    // The offset given is the newest: what the capture clock is ahead by
+    // at the end.
+    let offset = p.capture_minus_ptp_ns.unwrap();
+    assert!((offset - 3_000_000).abs() <= 60_000, "{offset}");
+}
+
+#[test]
+fn streams_that_share_an_ssrc_are_a_pair_only_when_their_packets_are_the_same() {
+    let second_group: std::net::IpAddr = std::net::Ipv4Addr::new(239, 70, 1, 1).into();
+    // One device, one SSRC for both of its streams, the timestamps of
+    // both from the same clock, each with its own sequence numbers.
+    let mut capture = Capture::default();
+    let one = Rtp::default();
+    let other = Rtp {
+        destination: second_group,
+        first_sequence: 30_000,
+        ..Rtp::default()
+    };
+    one.run(&mut capture, START, 3000, |_| Some(0));
+    other.run(&mut capture, START, 3000, |_| Some(150_000));
+    let report = analyze(&capture, &[]);
+    assert_eq!(report.streams.len(), 2);
+    assert!(report.redundant.is_empty(), "{:?}", report.redundant);
+    assert_ne!(report.worst, Level::Fail, "{report}");
+
+    // The same headers, but other audio: two streams, not one sent twice.
+    let mut capture = Capture::default();
+    let other = Rtp {
+        destination: second_group,
+        fill: 0x55,
+        ..Rtp::default()
+    };
+    one.run(&mut capture, START, 3000, |_| Some(0));
+    other.run(&mut capture, START, 3000, |_| Some(150_000));
+    let report = analyze(&capture, &[]);
+    assert!(report.redundant.is_empty(), "{:?}", report.redundant);
+
+    // One stream sent twice, the second leg 200 ms behind the first:
+    // further apart than the packets kept of a stream that is alone.
+    let mut capture = Capture::default();
+    let leg = Rtp {
+        destination: second_group,
+        ..Rtp::default()
+    };
+    one.run(&mut capture, START, 3000, |_| Some(0));
+    leg.run(&mut capture, START, 3000, |_| Some(200 * MS));
+    let report = analyze(&capture, &[]);
+    assert_eq!(report.redundant.len(), 1);
+    let r = &report.redundant[0];
+    assert_eq!(r.receiver_class.as_deref(), Some("C"));
+    assert!(r.matched >= 2500, "{r:?}");
+    assert_eq!(r.skew.min_ns, 200 * MS);
+}
+
+#[test]
+fn junk_on_ten_thousand_ports_does_not_hide_a_stream_and_is_said() {
+    // Datagrams that read as RTP to 10 000 ports, two to each, and a
+    // real stream that begins when 5000 of those flows have been seen.
+    let mut capture = Capture::default();
+    for n in 0..10_000i64 {
+        for k in 0..2i64 {
+            let mut junk = vec![0x80, 0x61, (n * 37 + k * 91) as u8, (n * 11) as u8];
+            junk.extend_from_slice(&[n as u8; 40]);
+            capture.udp(
+                START + n * 200_000 + k,
+                SENDER,
+                GROUP,
+                10_000 + n as u16,
+                0,
+                &junk,
+            );
+        }
+    }
+    let rtp = Rtp::default();
+    rtp.run(&mut capture, START + SECOND, 1000, |_| Some(50_000));
+    let report = analyze(&capture, &[]);
+    assert_eq!(report.streams.len(), 1, "{report}");
+    let s = &report.streams[0];
+    assert_eq!(s.measures.packets, 1000);
+    assert_eq!(s.measures.sequence.lost, 0);
+    assert_eq!(s.sender_timing, Some(SenderTiming::Strict));
+    assert_eq!(report.capture.rtp, 1000);
+    assert_eq!(report.capture.other_udp, 20_000);
+    assert_eq!(report.capture.flows_not_followed, 0);
+    assert!(
+        report.capture.flows_evicted >= 10_000 - 4096,
+        "{:?}",
+        report.capture
+    );
+    let text = report.to_string();
+    assert!(
+        text.contains("flows that showed no stream were dropped"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_capture_that_breaks_off_is_reported_as_far_as_it_goes_with_a_note() {
+    let (capture, _, _) = clean();
+    let whole = analyze(&capture, &[]);
+    assert!(!whole.capture.cut_short);
+    assert!(!whole.to_string().contains("breaks off"));
+    for bytes in [capture.pcap(), capture.pcapng()] {
+        let cut = &bytes[..bytes.len() - 7];
+        let report = analyze_capture(cut, &[], Options::default()).expect("what came before");
+        assert!(report.capture.cut_short);
+        assert_eq!(report.capture.frames, whole.capture.frames - 1);
+        assert_eq!(report.streams.len(), 1);
+        assert!(report.to_string().contains("breaks off"), "{report}");
+    }
+}
+
+#[test]
+fn a_snap_length_of_0_and_times_in_binary_fractions_are_read() {
+    let (capture, _, _) = clean();
+    let whole = analyze(&capture, &[]);
+    // pcap: a snap length of 0, which some writers give for "no limit".
+    let mut bytes = capture.pcap();
+    bytes[16..20].copy_from_slice(&[0; 4]);
+    let report = analyze_capture(&bytes, &[], Options::default()).expect("a capture");
+    assert_eq!(report.capture.frames, whole.capture.frames);
+    assert_eq!(report.capture.truncated, 0);
+    assert_eq!(report.streams.len(), 1);
+    // pcapng: if_tsresol with its top bit set is a power of 2, here
+    // 2^-29 s. The counts written as nanoseconds then mean that many
+    // 2^-29 s.
+    let mut bytes = capture.pcapng();
+    let option = [9u8, 0, 1, 0, 9, 0, 0, 0];
+    let at = bytes
+        .windows(8)
+        .position(|w| w == option)
+        .expect("the if_tsresol option");
+    bytes[at + 4] = 0x80 | 29;
+    let report = analyze_capture(&bytes, &[], Options::default()).expect("a capture");
+    let expected = ((i128::from(START) * 1_000_000_000) >> 29) as i64;
+    assert!(
+        (report.capture.first_ns - expected).abs() <= 2,
+        "{} against {expected}",
+        report.capture.first_ns
+    );
+    assert_eq!(report.capture.frames, whole.capture.frames);
+    // Finer than a nanosecond is not read, and the error says so.
+    bytes[at + 4] = 0x80 | 30;
+    match analyze_capture(&bytes, &[], Options::default()) {
+        Err(CaptureError::Malformed(why)) => assert!(why.contains("if_tsresol"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_bound_that_is_this_tools_own_is_labelled_so() {
+    let (capture, _, _) = clean();
+    let report = analyze(&capture, &[]);
+    let own: Vec<&str> = report
+        .verdicts()
+        .into_iter()
+        .filter(|(_, v)| v.own_bound)
+        .map(|(_, v)| v.check.as_str())
+        .collect();
+    for check in [
+        "sequence",
+        "continuity",
+        "rtp_timestamp",
+        "sdp_sample_rate",
+        "ttl",
+        "ptp_excess_traffic",
+        "ptp_delay_responses",
+        "ptp_leader_changes",
+        "ptp_master_contested",
+        "ptp_time_steps",
+    ] {
+        assert!(own.contains(&check), "{check} among {own:?}");
+    }
+    for check in [
+        "sender_timing",
+        "datagram_size",
+        "dscp",
+        "ptp_sync_interval",
+    ] {
+        assert!(!own.contains(&check), "{check}");
+    }
+    let text = report.to_string();
+    assert!(text.contains("this tool's own bound"), "{text}");
+    let json = serde_json::to_value(&report).unwrap();
+    assert_eq!(json["streams"][0]["verdicts"][0]["own_bound"], true);
+}
+
+#[test]
+fn the_timestamps_are_held_against_the_domain_the_description_names_and_no_other() {
+    use anyway_stream_proto::sdp::StreamInfo;
+    // Domain 110 with a capture clock 5 ms ahead, domain 111 (fewer
+    // Syncs) with one 50 ms ahead. The stream's timestamps are domain
+    // 111's time.
+    let mut capture = Capture::default();
+    let main = Leader {
+        capture_minus_ptp_ns: 5 * MS,
+        ..Leader::default()
+    };
+    let other = Leader {
+        port: port(2),
+        address: std::net::Ipv4Addr::new(192, 0, 2, 2).into(),
+        grandmaster: clock(2),
+        domain: 111,
+        log_sync: -1,
+        capture_minus_ptp_ns: 50 * MS,
+        ..Leader::default()
+    };
+    main.run(&mut capture, START, 5 * SECOND);
+    other.run(&mut capture, START, 5 * SECOND);
+    let rtp = Rtp {
+        first_timestamp: Rtp::default().timestamp_at(START + 100 * MS - 50 * MS),
+        ..Rtp::default()
+    };
+    rtp.run(&mut capture, START + 100 * MS, 4000, |_| Some(2 * MS));
+    let named = |domain: u8| -> String {
+        StreamInfo {
+            ref_clock: RefClock::Ptp {
+                grandmaster: clock(2),
+                domain,
+            },
+            ..rtp.info()
+        }
+        .to_sdp()
+    };
+    let report = analyze(&capture, &[&named(111)]);
+    let s = &report.streams[0];
+    let reference = s.time_reference.as_ref().unwrap();
+    assert_eq!(reference.domain, Some(111));
+    assert!(!reference.domain_assumed);
+    let latency = s.timestamp_latency.unwrap();
+    assert!((latency.mean_ns - 2.0e6).abs() < 1_000.0, "{latency:?}");
+    assert_eq!(level(&s.verdicts, "rtp_timestamp"), Level::Pass);
+
+    // A domain that is not in the capture: not held against another's.
+    let report = analyze(&capture, &[&named(112)]);
+    let s = &report.streams[0];
+    assert!(s.time_reference.is_none(), "{:?}", s.time_reference);
+    let v = verdict(&s.verdicts, "rtp_timestamp");
+    assert_eq!(v.level, Level::NotMeasured);
+    assert!(v.text.contains("domain 112"), "{}", v.text);
+
+    // No description: the domain with the most Syncs, and said so.
+    let report = analyze(&capture, &[]);
+    let s = &report.streams[0];
+    let reference = s.time_reference.as_ref().unwrap();
+    assert_eq!(reference.domain, Some(110));
+    assert!(reference.domain_assumed);
+    assert!(verdict(&s.verdicts, "rtp_timestamp")
+        .text
+        .contains("the domain with the most Syncs"));
+}
+
+#[test]
+fn sender_timing_does_not_pass_on_less_than_a_whole_period() {
+    let mut capture = Capture::default();
+    let rtp = Rtp::default();
+    rtp.run(&mut capture, START, 600, |_| Some(0));
+    let report = analyze(&capture, &[&rtp.info().to_sdp()]);
+    let s = &report.streams[0];
+    assert_eq!(s.sender_timing, Some(SenderTiming::Strict));
+    let v = verdict(&s.verdicts, "sender_timing");
+    assert_eq!(v.level, Level::Info, "{}", v.text);
+    assert!(v.text.contains("less than one whole period"), "{}", v.text);
+    // A fault shows however short the capture.
+    let mut capture = Capture::default();
+    rtp.run(&mut capture, START, 600, |n| {
+        Some(if n == 300 { 20 * MS } else { 0 })
+    });
+    let report = analyze(&capture, &[&rtp.info().to_sdp()]);
+    assert_eq!(
+        level(&report.streams[0].verdicts, "sender_timing"),
+        Level::Fail
+    );
+}
+
+#[test]
+fn descriptions_that_do_not_read_or_have_no_room_are_said() {
+    let (mut capture, rtp, _) = clean();
+    // A SAP announcement whose payload is not a session description.
+    announce(
+        &mut capture,
+        START + 30 * MS,
+        rtp.source,
+        "v=0\r\nnot a description\r\n",
+    );
+    let report =
+        analyze_capture(&capture.pcap(), &["neither is this"], Options::default()).unwrap();
+    assert_eq!(report.capture.descriptions_unread, 2);
+    assert_eq!(report.capture.descriptions_dropped, 0);
+    let text = report.to_string();
+    assert!(
+        text.contains("2 session description(s) did not read"),
+        "{text}"
+    );
+
+    // 4200 descriptions of as many streams: 4096 are kept.
+    let mut analyzer = anyway_analyzer::Analyzer::new(Options::default());
+    for n in 0..4200u32 {
+        let mut info = rtp.info();
+        info.destination = std::net::Ipv4Addr::new(239, 80, (n >> 8) as u8, n as u8);
+        analyzer.describe(&info.to_sdp()).unwrap();
+    }
+    let report = analyzer.report();
+    assert_eq!(report.capture.descriptions_dropped, 104);
+    assert!(report
+        .to_string()
+        .contains("104 session description(s) were left out"));
 }

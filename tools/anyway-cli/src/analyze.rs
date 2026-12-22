@@ -85,6 +85,13 @@ pub fn analyze(
 /// Runs `anyway analyze`.
 pub fn run(args: &AnalyzeArgs, domain: Option<u8>) -> Result<(), Box<dyn std::error::Error>> {
     let report = analyze(args, domain)?;
+    if report.capture.cut_short {
+        eprintln!(
+            "warning: {} breaks off part way: the report is of the {} frames before the break",
+            args.capture.display(),
+            report.capture.frames
+        );
+    }
     let mut out = std::io::stdout().lock();
     if args.json {
         serde_json::to_writer(&mut out, &report)?;

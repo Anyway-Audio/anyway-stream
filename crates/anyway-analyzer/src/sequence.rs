@@ -1,16 +1,34 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Chase Fiore
 
-//! RTP sequence numbers: what was lost, what came late, what came twice.
+//! RTP sequence numbers: what was lost, what came late, what came twice,
+//! and where the numbering began again. RFC 3550 Appendix A.1 and A.3
+//! give the reckoning; a far jump is told apart here, as loss or as a
+//! restart, by the RTP timestamp and the time gone.
 
+#[allow(unused_imports)]
+use alloc::{
+    boxed::Box,
+    format,
+    string::{String, ToString},
+    vec,
+    vec::Vec,
+};
 use serde::{Deserialize, Serialize};
 
 /// How far behind the newest sequence number a packet may come and still
-/// be told from one seen before; also the jump ahead beyond which the
-/// numbering is taken to have restarted (RFC 3550 A.1 uses 3000 for the
-/// latter, `MAX_DROPOUT`).
+/// be told from one seen before.
 const WINDOW: u16 = 4096;
+/// The jump ahead beyond which the numbering may have restarted (RFC
+/// 3550 A.1's `MAX_DROPOUT`): from here on the timestamp and the time
+/// gone decide between a loss and a restart.
 const MAX_DROPOUT: u16 = 3000;
+/// In-order packets before the time between them is known well enough
+/// to hold a far jump's time gone against.
+const INTERVALS_MIN: u64 = 4;
+/// The time gone over a far jump may differ from what its packets would
+/// take by this much, and by half as much again, and still be a loss.
+const GAP_SLACK_NS: f64 = 50e6;
 
 /// What a stream's sequence numbers say.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -38,6 +56,13 @@ pub(crate) struct Sequence {
     newest: Option<u16>,
     /// One bit for each of the last [`WINDOW`] sequence numbers.
     seen: Box<[u64; (WINDOW / 64) as usize]>,
+    /// The newest packet's RTP timestamp and when it came.
+    newest_at: (u32, i64),
+    /// The timestamp step from a packet to the next in order.
+    step: Option<u32>,
+    /// The time between packets in order: their sum and count.
+    in_order_ns: f64,
+    in_order: u64,
     report: SequenceReport,
 }
 
@@ -61,6 +86,10 @@ impl Default for Sequence {
         Sequence {
             newest: None,
             seen: Box::new([0; (WINDOW / 64) as usize]),
+            newest_at: (0, 0),
+            step: None,
+            in_order_ns: 0.0,
+            in_order: 0,
             report: SequenceReport::default(),
         }
     }
@@ -87,9 +116,32 @@ impl Sequence {
         self.seen[word] & bit != 0
     }
 
-    pub(crate) fn packet(&mut self, seq: u16) -> Arrival {
+    /// Whether a jump of `ahead` sequence numbers to a packet stamped
+    /// `timestamp` that came at `arrival_ns` is the same run of packets
+    /// with that many less one lost: its timestamp is that many packets
+    /// on, and so is the time gone.
+    fn continues(&self, ahead: u16, timestamp: u32, arrival_ns: i64) -> bool {
+        let Some(step) = self.step else {
+            return false;
+        };
+        let (newest_timestamp, newest_ns) = self.newest_at;
+        if timestamp.wrapping_sub(newest_timestamp) != u32::from(ahead).wrapping_mul(step) {
+            return false;
+        }
+        if self.in_order < INTERVALS_MIN {
+            return false;
+        }
+        let expected = self.in_order_ns / self.in_order as f64 * f64::from(ahead);
+        let gone = arrival_ns.saturating_sub(newest_ns) as f64;
+        (gone - expected).abs() <= GAP_SLACK_NS + expected / 2.0
+    }
+
+    /// Takes the packet numbered `seq`, stamped `timestamp`, that came at
+    /// `arrival_ns`.
+    pub(crate) fn packet(&mut self, seq: u16, timestamp: u32, arrival_ns: i64) -> Arrival {
         let Some(newest) = self.newest else {
             self.newest = Some(seq);
+            self.newest_at = (timestamp, arrival_ns);
             self.mark(seq);
             self.report.expected = 1;
             return Arrival::InOrder;
@@ -99,17 +151,29 @@ impl Sequence {
             self.report.duplicates += 1;
             return Arrival::Duplicate;
         }
-        if ahead < MAX_DROPOUT {
+        let behind = newest.wrapping_sub(seq);
+        let far = ahead >= MAX_DROPOUT && behind >= WINDOW;
+        if ahead < MAX_DROPOUT || (far && self.continues(ahead, timestamp, arrival_ns)) {
             // Every number stepped over is missing until it comes.
-            let mut s = newest.wrapping_add(1);
-            while s != seq {
-                self.clear(s);
-                s = s.wrapping_add(1);
+            if ahead >= WINDOW {
+                self.seen.fill(0);
+            } else {
+                let mut s = newest.wrapping_add(1);
+                while s != seq {
+                    self.clear(s);
+                    s = s.wrapping_add(1);
+                }
             }
             self.mark(seq);
             self.newest = Some(seq);
             self.report.expected += u64::from(ahead);
             let missing = ahead - 1;
+            if missing == 0 {
+                self.step = Some(timestamp.wrapping_sub(self.newest_at.0));
+                self.in_order_ns += arrival_ns.saturating_sub(self.newest_at.1) as f64;
+                self.in_order += 1;
+            }
+            self.newest_at = (timestamp, arrival_ns);
             if missing == 0 {
                 return Arrival::InOrder;
             }
@@ -118,7 +182,6 @@ impl Sequence {
             self.report.longest_gap = self.report.longest_gap.max(u64::from(missing));
             return Arrival::AfterGap(missing);
         }
-        let behind = newest.wrapping_sub(seq);
         if behind < WINDOW {
             if self.was_seen(seq) {
                 self.report.duplicates += 1;
@@ -129,10 +192,12 @@ impl Sequence {
             self.report.reordered += 1;
             return Arrival::Late;
         }
-        // Far from the newest either way: a sender that began again.
+        // Far from the newest either way, and not the same run of packets
+        // further on: a sender that began again.
         self.seen.fill(0);
         self.mark(seq);
         self.newest = Some(seq);
+        self.newest_at = (timestamp, arrival_ns);
         self.report.expected += 1;
         self.report.restarts += 1;
         Arrival::Restart
@@ -147,10 +212,13 @@ impl Sequence {
 mod tests {
     use super::*;
 
+    const MS: i64 = 1_000_000;
+
+    /// Packets of 48 frames, 1 ms apart, numbered as given.
     fn run(seqs: &[u16]) -> SequenceReport {
         let mut s = Sequence::default();
-        for q in seqs {
-            s.packet(*q);
+        for (i, q) in seqs.iter().enumerate() {
+            s.packet(*q, u32::from(*q).wrapping_mul(48), i as i64 * MS);
         }
         s.report()
     }
@@ -180,8 +248,62 @@ mod tests {
     }
 
     #[test]
-    fn a_far_jump_is_a_restart_and_not_a_loss() {
-        let r = run(&[100, 101, 40000, 40001]);
+    fn a_far_jump_whose_timestamps_do_not_follow_is_a_restart_and_not_a_loss() {
+        // The numbering and the timestamps both begin again elsewhere.
+        let mut s = Sequence::default();
+        let mut at = 0;
+        for (q, ts) in [
+            (100u16, 4800u32),
+            (101, 4848),
+            (40000, 9_000_000),
+            (40001, 9_000_048),
+        ] {
+            assert_ne!(s.packet(q, ts, at), Arrival::Duplicate);
+            at += MS;
+        }
+        let r = s.report();
         assert_eq!((r.restarts, r.lost, r.expected), (1, 0, 4));
+        // A sender whose timestamps are PTP time begins again with a new
+        // random sequence number half a second later: the timestamps
+        // went on by the time gone, the sequence number did not.
+        let mut s = Sequence::default();
+        s.packet(100, 4800, 0);
+        s.packet(101, 4848, MS);
+        let arrival = s.packet(20_000, 4848 + 500 * 48, 501 * MS);
+        assert_eq!(arrival, Arrival::Restart);
+        assert_eq!((s.report().restarts, s.report().lost), (1, 0));
+    }
+
+    #[test]
+    fn a_long_loss_is_loss_when_the_timestamps_and_the_time_gone_agree() {
+        // 3500 packets (3.5 s) lost in a row: the next packet's timestamp
+        // is 3501 packets on and it comes 3.501 s later.
+        let mut s = Sequence::default();
+        for i in 0..10u16 {
+            s.packet(i, u32::from(i) * 48, i64::from(i) * MS);
+        }
+        let arrival = s.packet(9 + 3501, (9 + 3501) * 48, (9 + 3501) * MS);
+        assert_eq!(arrival, Arrival::AfterGap(3500));
+        let r = s.report();
+        assert_eq!(
+            (r.restarts, r.lost, r.gaps, r.longest_gap),
+            (0, 3500, 1, 3500)
+        );
+        assert_eq!(r.expected, 10 + 3501);
+        // And more than half the sequence space: 40 000 packets.
+        let mut s = Sequence::default();
+        for i in 0..10u16 {
+            s.packet(i, u32::from(i) * 48, i64::from(i) * MS);
+        }
+        let arrival = s.packet(40_010, 40_010 * 48, 40_010 * MS);
+        assert_eq!(arrival, Arrival::AfterGap(40_000));
+        assert_eq!((s.report().restarts, s.report().lost), (0, 40_000));
+        // The same numbers arriving at once are not a loss of 3.5 s.
+        let mut s = Sequence::default();
+        for i in 0..10u16 {
+            s.packet(i, u32::from(i) * 48, i64::from(i) * MS);
+        }
+        let arrival = s.packet(9 + 3501, (9 + 3501) * 48, 10 * MS);
+        assert_eq!(arrival, Arrival::Restart);
     }
 }

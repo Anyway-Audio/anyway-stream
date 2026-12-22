@@ -13,7 +13,8 @@
 use anyway_analyzer::{analyze_capture, Analyzer, LinkType, Options};
 use libfuzzer_sys::fuzz_target;
 
-const SDP: &str = "v=0\r\no=- 1 1 IN IP4 192.0.2.10\r\ns=Fuzz\r\nc=IN IP4 239.69.1.1/32\r\nt=0 0\r\n\
+const SDP: &str =
+    "v=0\r\no=- 1 1 IN IP4 192.0.2.10\r\ns=Fuzz\r\nc=IN IP4 239.69.1.1/32\r\nt=0 0\r\n\
 m=audio 5004 RTP/AVP 97\r\na=rtpmap:97 L24/48000/2\r\na=ptime:1\r\n\
 a=ts-refclk:ptp=IEEE1588-2008:02-00-00-FF-FE-00-00-01:110\r\na=mediaclk:direct=0\r\n";
 
@@ -59,7 +60,7 @@ fuzz_target!(|data: &[u8]| {
     assert_eq!(c.frames, frames);
     assert_eq!(
         c.frames,
-        c.datagrams + c.not_ipv4 + c.not_udp + c.fragments + c.truncated + c.unknown_link
+        c.datagrams + c.not_ip + c.not_udp + c.fragments + c.truncated + c.unknown_link
     );
     assert_eq!(
         c.datagrams,

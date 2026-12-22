@@ -3,6 +3,14 @@
 
 //! A verdict: one check's outcome, with the clause that defines it.
 
+#[allow(unused_imports)]
+use alloc::{
+    boxed::Box,
+    format,
+    string::{String, ToString},
+    vec,
+    vec::Vec,
+};
 use serde::{Deserialize, Serialize};
 
 /// How a check came out, least to most serious.
@@ -51,6 +59,10 @@ pub struct Verdict {
     pub clauses: Vec<String>,
     /// What was measured and what it was held against, in one sentence.
     pub text: String,
+    /// The bound the level was given by is this tool's own choice, not
+    /// a figure from the clauses named: they define what is measured.
+    #[serde(default)]
+    pub own_bound: bool,
 }
 
 impl Verdict {
@@ -60,8 +72,36 @@ impl Verdict {
             level,
             clauses: clauses.iter().map(|c| c.to_string()).collect(),
             text,
+            own_bound: false,
         }
     }
+}
+
+/// The checks whose level is given by a bound of this tool's own: no
+/// standard sets the figure (any loss fails; 2 % of the sampling rate;
+/// 1 ms of a step; 1.5 times the stated Sync rate; three changes of
+/// leader in ten minutes; and the rest). [`Verdict::own_bound`] is set
+/// on each, and its text says what the bound is.
+pub const OWN_BOUNDS: [&str; 11] = [
+    "sequence",
+    "continuity",
+    "rtp_timestamp",
+    "sdp_sample_rate",
+    "ttl",
+    "ptp_excess_traffic",
+    "ptp_delay_responses",
+    "ptp_leader_changes",
+    "ptp_master_contested",
+    "ptp_time_steps",
+    "st2022_7_recovery",
+];
+
+/// Sets [`Verdict::own_bound`] on the checks of [`OWN_BOUNDS`].
+pub(crate) fn mark_own(mut verdicts: Vec<Verdict>) -> Vec<Verdict> {
+    for v in &mut verdicts {
+        v.own_bound = OWN_BOUNDS.contains(&v.check.as_str());
+    }
+    verdicts
 }
 
 /// The most serious level among `verdicts`; [`Level::NotMeasured`] for none.

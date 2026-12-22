@@ -3,6 +3,14 @@
 
 //! A stream's measures held against its description and the clauses.
 
+#[allow(unused_imports)]
+use alloc::{
+    boxed::Box,
+    format,
+    string::{String, ToString},
+    vec,
+    vec::Vec,
+};
 use anyway_stream_proto::pcm::Encoding;
 use anyway_stream_proto::ptp::quality;
 use anyway_stream_proto::sdp::{RefClock, StreamInfo};
@@ -47,16 +55,23 @@ fn reference(described: Option<&Described>, ptp: &Ptp, options: &Options) -> Opt
         RefClock::Ptp { domain, .. } => Some(domain),
         _ => None,
     });
-    let seen = ptp.domains();
-    let domain = named
-        .into_iter()
-        .chain(options.ptp_domain)
-        .chain(seen)
-        .find(|d| ptp.offset(*d).is_some());
-    if let Some(domain) = domain {
+    // The domain the description names, and no other: another domain's
+    // time is another time. With none named, the one the caller gave,
+    // or else the one with the most Syncs, and the reference says it
+    // was taken, not named.
+    let (domain, assumed) = match (named, options.ptp_domain) {
+        (Some(domain), _) => (Some(domain), false),
+        (None, Some(domain)) => (Some(domain), false),
+        (None, None) => (
+            ptp.domains().into_iter().find(|d| ptp.offset(*d).is_some()),
+            true,
+        ),
+    };
+    if let Some(domain) = domain.filter(|d| ptp.offset(*d).is_some()) {
         let (offset, method) = ptp.offset(domain)?;
         return Some(TimeReference {
             kind: ReferenceKind::PtpInCapture,
+            domain_assumed: assumed,
             domain: Some(domain),
             grandmaster: ptp.leader(domain).map(|l| l.grandmaster.to_string()),
             capture_minus_reference_ns: offset,
@@ -74,6 +89,7 @@ fn reference(described: Option<&Described>, ptp: &Ptp, options: &Options) -> Opt
     };
     Some(TimeReference {
         kind,
+        domain_assumed: false,
         domain: None,
         grandmaster: None,
         capture_minus_reference_ns: offset,
@@ -146,12 +162,33 @@ pub(crate) fn stream_report(
         } else {
             Level::Pass
         },
-        &["RFC 3550 A.1"],
+        &["RFC 3550 A.3", "RFC 3550 A.1"],
         format!(
-            "{} of {} packets lost, {} reordered, {} duplicate, {} restart(s) of the numbering.",
+            "{} of {} packets lost, {} reordered, {} duplicate, {} restart(s) of the numbering. Any loss fails: that bound is this tool's own, no standard sets one.",
             q.lost, q.expected, q.reordered, q.duplicates, q.restarts
         ),
     ));
+
+    // Where the timing broke, and so what the figures were measured in.
+    v.push(if m.discontinuities == 0 {
+        Verdict::new(
+            "continuity",
+            Level::Pass,
+            &["RFC 3550 5.1"],
+            "The stream ran without a break: one run of packets.".into(),
+        )
+    } else {
+        Verdict::new(
+            "continuity",
+            Level::Warn,
+            &["RFC 3550 5.1"],
+            format!(
+                "The stream's timing broke {} time(s): the numbering began again, or the capture's clock and the RTP timestamps parted by more than {} between two packets (the sender paused or began again, or the clock stepped), or the capture's clock went backwards. Intervals, rate, jitter and the delay factor are measured within the runs between, not across the breaks. The bound is this tool's own.",
+                m.discontinuities,
+                ms(crate::stream::BREAK_NS as f64)
+            ),
+        )
+    });
 
     // Packet time.
     let steps_off = m
@@ -162,10 +199,15 @@ pub(crate) fn stream_report(
         .sum::<u64>();
     v.push(match (frames, m.packet_time_ns, m.sample_rate) {
         (Some(f), Some(pt), Some(rate)) => {
-            let kind = match (pt, rate) {
-                (1_000_000, _) => "the packet time every AES67 device supports (7.2.1)",
-                (125_000 | 250_000 | 333_333 | 4_000_000, _) => {
-                    "one of AES67's recommended packet times (7.2.2)"
+            // By the samples in a packet at the rate, as 7.2.1 and
+            // Table 2 give them: at 44.1 kHz the "1 millisecond" packet
+            // is 48 samples, about 1.088 ms.
+            let kind = match (f, rate) {
+                (48, 48_000 | 44_100) | (96, 96_000) => {
+                    "the \"1 millisecond\" packet time every AES67 device supports (7.2.1)"
+                }
+                (6 | 12 | 16 | 192, 48_000 | 44_100) | (12 | 24 | 32, 96_000) => {
+                    "one of AES67's recommended packet times (7.2.2, Table 2)"
                 }
                 _ => "not one of AES67's required or recommended packet times",
             };
@@ -207,7 +249,15 @@ pub(crate) fn stream_report(
     v.push(match (&m.ts_df, m.packet_time_ns) {
         (Some(t), Some(pt)) if pt > 0 && m.packets >= 2 => {
             let loose = (17 * pt).min(17_000_000);
-            let (class, level, words) = if t.max_ns <= pt {
+            let (class, level, words) = if t.max_ns <= pt && t.periods == 0 {
+                // Nothing wrong in what was seen, and too little seen
+                // to say the sender keeps it.
+                (
+                    SenderTiming::Strict,
+                    Level::Info,
+                    "within 1 packet time, but over less than one whole period, which is too short to pass on",
+                )
+            } else if t.max_ns <= pt {
                 (SenderTiming::Strict, Level::Pass, "within 1 packet time, as a sender should be")
             } else if t.max_ns <= loose {
                 (
@@ -255,7 +305,7 @@ pub(crate) fn stream_report(
             let cycle = (1u64 << 32) as f64 * 1e9 / f64::from(rate);
             let shift = -(reference.capture_minus_reference_ns as f64)
                 + f64::from(offset.unwrap_or(0)) * 1e9 / f64::from(rate);
-            let turns = ((raw.mean_ns + shift) / cycle).round() * cycle;
+            let turns = crate::stats::round((raw.mean_ns + shift) / cycle) * cycle;
             let moved = shift - turns;
             let latency = Spread {
                 min_ns: raw.min_ns + moved as i64,
@@ -266,8 +316,13 @@ pub(crate) fn stream_report(
             timestamp_latency = Some(latency);
             let against = match reference.kind {
                 ReferenceKind::PtpInCapture => format!(
-                    "PTP domain {} in the capture{}",
+                    "PTP domain {} in the capture{}{}",
                     reference.domain.unwrap_or(0),
+                    if reference.domain_assumed {
+                        " (no description names a domain: the domain with the most Syncs is taken)"
+                    } else {
+                        ""
+                    },
                     match reference.method {
                         Some(crate::ptp::OffsetMethod::SyncOnly) =>
                             " (from Syncs alone: the figure is short by the path delay from the leader)",
@@ -310,7 +365,12 @@ pub(crate) fn stream_report(
             "rtp_timestamp",
             Level::NotMeasured,
             &latency_clauses,
-            "Needs the sampling rate and a time reference: PTP Syncs in the capture, or the capture clock said to be UTC or PTP time.".into(),
+            match described.map(|d| &d.info.ref_clock) {
+                Some(RefClock::Ptp { domain, .. }) if time_reference.is_none() => format!(
+                    "The description names PTP domain {domain}, and the capture holds no Sync of that domain's leader: the timestamps are not held against another domain's time. Capture that domain's PTP, or say what the capture clock is."
+                ),
+                _ => "Needs the sampling rate and a time reference: PTP Syncs in the capture, or the capture clock said to be UTC or PTP time.".into(),
+            },
         ),
     });
 
@@ -347,7 +407,7 @@ pub(crate) fn stream_report(
             format!(
                 "TTL {most} at the capture point{}.",
                 if m.ttl.len() > 1 {
-                    " and others: the path changed, or more than one host sends this stream (no clause bounds it)"
+                    " and others: the path changed, or more than one host sends this stream (no clause bounds it; the warning is this tool's own)"
                 } else {
                     ""
                 }
@@ -358,10 +418,10 @@ pub(crate) fn stream_report(
     let udp_limit = u32::from(described.map_or(1460, |d| d.max_udp));
     v.push(Verdict::new(
         "datagram_size",
-        if m.udp_size_max > udp_limit {
+        // Both are "shall": the UDP size limit of ST 2110-10 and the
+        // largest RTP payload of AES67.
+        if m.udp_size_max > udp_limit || payload_max > AES67_MAX_PAYLOAD {
             Level::Fail
-        } else if payload_max > AES67_MAX_PAYLOAD {
-            Level::Warn
         } else {
             Level::Pass
         },
@@ -371,16 +431,19 @@ pub(crate) fn stream_report(
             "AES67-2023 6.3",
         ],
         format!(
-            "Largest UDP datagram {} octets (limit {udp_limit}: the Standard UDP Size Limit, or the description's MAXUDP); largest RTP payload {payload_max} bytes (AES67 allows 1440).",
+            "Largest UDP datagram {} octets (limit {udp_limit}: the Standard UDP Size Limit, or the description's MAXUDP); largest RTP payload {payload_max} bytes (AES67 allows 1440, less any CSRC entries and header extension).",
             m.udp_size_max
         ),
     ));
     if m.payload_types.len() > 1 {
         v.push(Verdict::new(
             "payload_type_constant",
-            Level::Warn,
-            &["RFC 3550 5.1"],
-            format!("{} payload types in one stream.", m.payload_types.len()),
+            Level::Info,
+            &["RFC 3550 5.1", "AES67-2023 8.1"],
+            format!(
+                "{} payload types in one stream. RTP lets a sender change payload type during a session; an AES67 description gives each stream one, so a receiver that follows the description plays only that one.",
+                m.payload_types.len()
+            ),
         ));
     }
 
@@ -396,7 +459,7 @@ pub(crate) fn stream_report(
             } else {
                 Level::Fail
             },
-            &["AES67-2023 8.4", "RFC 4566 6"],
+            &["AES67-2023 8.4", "RFC 8866 6.6"],
             format!("Described payload type {}; on the wire {wire_pt}.", i.payload_type),
         ));
         v.push(match frames {
@@ -422,14 +485,14 @@ pub(crate) fn stream_report(
             ),
         });
         v.push(match m.measured_rate_hz {
-            Some(hz) if m.packets >= 16 && m.last_ns - m.first_ns >= 200_000_000 => {
+            Some(hz) if m.packets >= 16 && m.measured_span_ns >= 200_000_000 => {
                 let off = (hz - f64::from(i.sample_rate)).abs() / f64::from(i.sample_rate.max(1));
                 Verdict::new(
                     "sdp_sample_rate",
                     if off <= 0.02 { Level::Pass } else { Level::Fail },
-                    &["AES67-2023 7.1", "SMPTE ST 2110-10:2022 7.4", "RFC 4566 6"],
+                    &["AES67-2023 7.1", "SMPTE ST 2110-10:2022 7.4", "RFC 8866 6.6"],
                     format!(
-                        "Described {} Hz; the RTP timestamps advance at {hz:.1} Hz against the capture's clock (within 2 % passes).",
+                        "Described {} Hz; the RTP timestamps advance at {hz:.1} Hz against the capture's clock (within 2 % passes: this tool's own bound, wide enough for a capture clock that drifts).",
                         i.sample_rate
                     ),
                 )
@@ -591,7 +654,7 @@ pub(crate) fn stream_report(
             v.push(Verdict::new(
                 "sdp_ttl",
                 if ttl <= u32::from(i.ttl) { Level::Pass } else { Level::Warn },
-                &["RFC 4566 5.7"],
+                &["RFC 8866 5.7"],
                 format!("Described TTL {}; on the wire at most {ttl}.", i.ttl),
             ));
         }
@@ -646,7 +709,7 @@ pub(crate) fn stream_report(
         st2110_30_levels: levels,
         time_reference,
         timestamp_latency,
-        verdicts: v,
+        verdicts: crate::verdict::mark_own(v),
     }
 }
 

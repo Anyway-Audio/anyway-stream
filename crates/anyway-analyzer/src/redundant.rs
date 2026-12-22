@@ -4,7 +4,15 @@
 //! Two legs of one stream (SMPTE ST 2022-7): how far apart the same
 //! packet arrives on each, and what came on neither.
 
-use std::collections::HashMap;
+use alloc::collections::BTreeMap;
+#[allow(unused_imports)]
+use alloc::{
+    boxed::Box,
+    format,
+    string::{String, ToString},
+    vec,
+    vec::Vec,
+};
 
 use crate::ptp::ms;
 use crate::report::{Leg, RedundantReport};
@@ -40,7 +48,7 @@ impl Pair {
     /// Pairs two streams, and takes the packets each has kept so far
     /// from the first sequence number both have kept: the earlier ones
     /// of the leg seen first have no twin to wait for.
-    pub(crate) fn new(first: Key, second: Key, streams: &mut HashMap<Key, Stream>) -> Pair {
+    pub(crate) fn new(first: Key, second: Key, streams: &mut BTreeMap<Key, Stream>) -> Pair {
         let mut pair = Pair {
             first,
             second,
@@ -49,7 +57,7 @@ impl Pair {
             packets: [0; 2],
             merged: Sequence::default(),
         };
-        let kept = |streams: &HashMap<Key, Stream>, key: &Key| -> Vec<Kept> {
+        let kept = |streams: &BTreeMap<Key, Stream>, key: &Key| -> Vec<Kept> {
             let mut all: Vec<Kept> = streams[key]
                 .recent
                 .iter()
@@ -86,6 +94,7 @@ impl Pair {
                     sequence: k.sequence,
                     timestamp: k.timestamp,
                     duplicate: false,
+                    payload: k.payload,
                 };
                 pair.packet(streams, key, &taken, k.arrival_ns);
             }
@@ -95,7 +104,7 @@ impl Pair {
 
     pub(crate) fn packet(
         &mut self,
-        streams: &mut HashMap<Key, Stream>,
+        streams: &mut BTreeMap<Key, Stream>,
         key: Key,
         taken: &Taken,
         arrival_ns: i64,
@@ -105,7 +114,8 @@ impl Pair {
         }
         let is_second = key == self.second;
         self.packets[usize::from(is_second)] += 1;
-        self.merged.packet(taken.sequence);
+        self.merged
+            .packet(taken.sequence, taken.timestamp, arrival_ns);
         let other = if is_second { self.first } else { self.second };
         let twin = streams
             .get_mut(&other)
@@ -115,6 +125,7 @@ impl Pair {
                     && !kept.matched
                     && kept.sequence == taken.sequence
                     && kept.timestamp == taken.timestamp
+                    && kept.payload == taken.payload
             });
         match twin {
             Some(kept) => {
@@ -196,7 +207,7 @@ impl Pair {
             skew,
             path_differential_ns: differential,
             receiver_class: class,
-            verdicts,
+            verdicts: crate::verdict::mark_own(verdicts),
         }
     }
 }

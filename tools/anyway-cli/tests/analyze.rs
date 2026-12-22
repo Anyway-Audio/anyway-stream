@@ -16,8 +16,8 @@ const BIN: &str = env!("CARGO_BIN_EXE_anyway");
 /// packet 1000 missing, payload type 97, to 239.69.1.1:5004.
 fn capture(name: &str) -> PathBuf {
     let frame = FrameBuilder {
-        source: Ipv4Addr::new(192, 0, 2, 10),
-        destination: Ipv4Addr::new(239, 69, 1, 1),
+        source: Ipv4Addr::new(192, 0, 2, 10).into(),
+        destination: Ipv4Addr::new(239, 69, 1, 1).into(),
         source_port: 5004,
         destination_port: 5004,
         dscp: 34,
@@ -128,4 +128,25 @@ fn a_file_that_is_not_a_capture_is_refused_with_its_name() {
     assert!(String::from_utf8(out.stderr)
         .unwrap()
         .contains("cannot open"));
+}
+
+#[test]
+fn a_capture_cut_off_still_gets_its_report_with_a_note() {
+    let path = capture("analyze-cut.pcap");
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes.truncate(bytes.len() - 100);
+    std::fs::write(&path, bytes).unwrap();
+    let out = run(&["analyze", path.to_str().unwrap()]);
+    let text = String::from_utf8(out.stdout).unwrap();
+    let said = String::from_utf8(out.stderr).unwrap();
+    assert!(out.status.success(), "{said}");
+    assert!(
+        text.contains("stream 192.0.2.10 -> 239.69.1.1:5004"),
+        "{text}"
+    );
+    assert!(text.contains("breaks off part way"), "{text}");
+    assert!(said.contains("breaks off part way"), "{said}");
+    let out = run(&["analyze", "--json", path.to_str().unwrap()]);
+    let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(value["capture"]["cut_short"], true);
 }
