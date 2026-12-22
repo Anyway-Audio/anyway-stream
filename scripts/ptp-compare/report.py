@@ -339,26 +339,24 @@ def election_section(runs):
         # The capture is on the wall clock: the kill is the best's last Sync.
         last = max((at for at, n in sync if n == x["best"]), default=None)
         if last is None:
-            rows.append([name[9:], "the better never led", "", ""])
+            rows.append([name[9:], "the better never led", ""])
             continue
         early = {n for at, n in announce if last - 20e9 < at < last}
         only = early == {x["best"]}
         nxt = min((at for at, n in sync if n == x["next"] and at > last), default=None)
-        e = r.error("watch", against=x["next"], settled=44)
-        back = r.reached(e, x["kill_at"], r.spec["seconds"], 1e5, hold=10)
         impl = {n["name"]: n["impl"] for n in r.spec["nodes"]}
         rows.append([f"{impl[x['best']]} over {impl[x['next']]}",
                      "yes" if only else f"NO: {', '.join(sorted(map(str, early)))} announce",
-                     sec((nxt - last) / 1e9) if nxt else "never", sec(back)])
+                     sec((nxt - last) / 1e9) if nxt else "never"])
     if rows:
         print("## Elections\n\nTwo clocks that may lead; the better is killed after 45 s. The last "
-              "column: ptp4l, watching, within 100 µs of the next leader, from the kill.\n")
-        table(["better over other", "only the better announces", "the other's first Sync",
-               "follower back"], rows)
+              "column: from the better's last Sync.\n")
+        table(["better over other", "only the better announces", "the other's first Sync"],
+              rows)
 
 
 def hostile_section(rs, ours):
-    print("## Hostile messages\n\nThe largest |error| during each phase and the 12 s after it; the "
+    print(f"### Hostile messages, {rs[0].spec['leader']} leading\n\nThe largest |error| during each phase and the 12 s after it; the "
           "median over the rounds. *dead*: the program ended.\n")
     phases = None
     out = {}
@@ -452,8 +450,9 @@ def main():
             verdicts("as leader, by its followers", "anyway", fig, lambda m: FLOOR_NS)
     interop_section(runs)
     election_section(runs)
-    if "hostile" in runs:
-        hostile_section(runs["hostile"], args.ours)
+    for s in sorted(runs):
+        if s.startswith("hostile"):
+            hostile_section(runs[s], args.ours)
     crowd_section(runs)
     if results:
         print("## By the pass rule\n")

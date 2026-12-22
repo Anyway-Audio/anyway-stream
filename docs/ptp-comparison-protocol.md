@@ -152,7 +152,7 @@ it counts in full).
 | 10 | Load | measure 1 on 100 Mbit/s links with bursts of up to 20 full packets, 40 % of the link |
 | 11 | Leader quality | measure 1 of ptp4l, statime and every other follower under each leader; from a capture at a follower: the intervals of Sync (mean, p99 departure) and the error of the origin times against the leader's clock |
 | 12 | Interoperability | our clock, and ptp4l as the yardstick, with every program each way; E2E and P2P; IEEE 1588 default rates (1 Sync a second) and AES67 media rates (8). Locks: from 1 ms off, \|error\| under 200 µs for the last 15 s of 75 |
-| 13 | Election | two clocks that may both lead, either one better: only the better announces after 20 s; it is killed: time until the other's first Sync, and to its followers |
+| 13 | Election | two clocks that may both lead, either one better: only the better announces after 20 s; it is killed: time until the other's first Sync. (How a follower takes a change of leader is measure 5. It is not judged here: a clock of ours that takes over carries on the time of the leader it followed, so its own clock is not what it serves) |
 | 14 | Hostile messages | our fuzz corpus, mutated and cut messages, bad TLV lengths, an Announce with stepsRemoved 255, one single better Announce, another domain's flood, a better leader that never sends Sync, Delay_Resps with absurd intervals. For each: alive after, largest \|error\| during and for 12 s after |
 | 15 | A crowd | Delay_Reqs of 100, 1000 and 5000 followers, one a second each: share answered, median and p99 answer time |
 | 16 | Cost | CPU time a second and resident memory, in the steady scenarios |

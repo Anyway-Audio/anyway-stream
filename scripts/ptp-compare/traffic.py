@@ -15,6 +15,7 @@ import random
 import select
 import socket
 import struct
+import subprocess
 import sys
 import time
 
@@ -69,7 +70,13 @@ def bursts(ip, mbit):
 
 
 def crowd(ip, domain):
-    ev, gen = sock(ip), sock(ip, 320, join=True)
+    gen = sock(ip, 320, join=True)
+    # As many followers' machines as fit the network, 200 addresses: a
+    # leader may well bound what it answers to one address.
+    senders = []
+    for i in range(50, 250):
+        subprocess.run(["ip", "addr", "add", f"192.0.2.{i}/24", "dev", "eth0"], check=True)
+        senders.append(sock(f"192.0.2.{i}"))
     for n in (100, 1000, 5000):
         sent, waits, got = 0, [], 0
         when = {}
@@ -81,8 +88,8 @@ def crowd(ip, domain):
                 i = sent % n
                 seq = (sent // n) & 0xFFFF
                 src = b"\x02\x00" + struct.pack(">I", i) + b"\x00\x01"
-                ev.sendto(message(DREQ, domain, src, 1, seq, stamp(0), interval=0x7F),
-                          (GROUP, 319))
+                senders[i % len(senders)].sendto(
+                    message(DREQ, domain, src, 1, seq, stamp(0), interval=0x7F), (GROUP, 319))
                 when[(src, seq)] = raw()
                 sent += 1
             while select.select([gen], [], [], 0.0005)[0]:

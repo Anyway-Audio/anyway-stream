@@ -22,7 +22,7 @@ use std::net::UdpSocket;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
-use super::service::{HEAL_AFTER, RETRY_NS, TX_STAMP_TIMEOUT};
+use super::service::{HEAL_AFTER, RETRY_NS};
 use super::TxKeys;
 
 /// How far outside the send (before it) a converted stamp may lie and
@@ -156,7 +156,7 @@ impl KernelDepartures {
 /// this send's.
 #[cfg(target_os = "linux")]
 fn wait(socket: &UdpSocket, keys: &mut TxKeys, key: u32, before: i64) -> Option<i64> {
-    let deadline = std::time::Instant::now() + TX_STAMP_TIMEOUT;
+    let deadline = std::time::Instant::now() + super::service::TX_STAMP_TIMEOUT;
     loop {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         match super::linux::tx_stamp(socket, left) {

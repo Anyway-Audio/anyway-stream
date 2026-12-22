@@ -30,6 +30,10 @@ const FASTEST_SYNC_NS: i64 = 1_000_000_000 >> 7;
 /// fit spanned under [`DRIFT_MIN_SPAN_NS`] at 128 a second and so never
 /// estimated drift.
 const MAX_SAMPLES: usize = (WINDOW_NS / FASTEST_SYNC_NS) as usize;
+/// With more Syncs than this held (above 16 a second), the line through
+/// them is drawn again only every [`REFIT_NS`].
+const REFIT_ALWAYS_BELOW: usize = 257;
+const REFIT_NS: i64 = 1_000_000_000 >> 4;
 /// Shortest span of measurements from which drift is estimated.
 const DRIFT_MIN_SPAN_NS: i64 = 2_000_000_000;
 /// Largest drift accepted; crystals are well inside this.
@@ -2897,7 +2901,16 @@ impl Follower {
                 self.sums.remove(old);
             }
         }
-        self.fit = Some(self.compute_fit());
+        // Above 16 Syncs a second the line is drawn again 16 times a second,
+        // not at every one: with 2048 held it is a matter of tens of
+        // microseconds, and a line moves too little in 1/16 s to matter.
+        let fresh = self.fit.as_ref().is_some_and(|fit| {
+            self.samples.len() > REFIT_ALWAYS_BELOW
+                && (0..REFIT_NS).contains(&rx_ns.saturating_sub(fit.x0))
+        });
+        if !fresh {
+            self.fit = Some(self.compute_fit());
+        }
         self.judge_agreement(rx_ns);
         if let Some(fit) = &self.fit {
             self.last_offset_ns = Some(y.saturating_sub(fit.at(rx_ns)));

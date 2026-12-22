@@ -148,16 +148,21 @@ def election(args, rnd):
 
 
 def hostile(args, rnd):
+    """Under two leaders: ptp4l goes out of service for 16 s at the first
+    message it cannot read, so under it the followers' errors are mostly
+    their holdover; ours goes on leading."""
     if rnd > 2:
         return
-    c = base(args, "hostile", rnd, "media", "ptp4l", args.followers)
-    c["nodes"].append(dict(name="evil", clock=clock(9, 0)))
-    c["seconds"] = 420
-    corpus = os.path.join(HERE, "..", "..", "fuzz", "corpus")
-    c["events"] = [dict(at=120, do="helper", node="evil", log="evil.log", argv=[
-        "/usr/bin/python3", "-I", "{here}/traffic.py", "hostile", "{ip}", str(DOMAIN),
-        "00005efffe005301", os.path.realpath(corpus)])]
-    yield c
+    for leader in ("anyway", "ptp4l"):
+        c = base(args, f"hostile-{leader}", rnd, "media", leader, args.followers)
+        c["nodes"].append(dict(name="evil", clock=clock(9, 0)))
+        c["seconds"] = 420
+        c["capture"] = ["anyway"]
+        corpus = os.path.join(HERE, "..", "..", "fuzz", "corpus")
+        c["events"] = [dict(at=120, do="helper", node="evil", log="evil.log", argv=[
+            "/usr/bin/python3", "-I", "{here}/traffic.py", "hostile", "{ip}", str(DOMAIN),
+            "00005efffe005301", os.path.realpath(corpus)])]
+        yield c
 
 
 def crowd(args, rnd):
