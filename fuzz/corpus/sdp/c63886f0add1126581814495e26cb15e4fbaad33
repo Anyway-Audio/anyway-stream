@@ -1,8 +1,0 @@
-v=0
-o=- 77 5 IN IP4 1928050
-s=PaHﷷ
-
-a=8.5 secondary
-m=audio 2 RTP/AVP 97
-c=IN IP4 239.9.1.1/32
-a=rtpmap:97 L24/48000/21/a=ts-P

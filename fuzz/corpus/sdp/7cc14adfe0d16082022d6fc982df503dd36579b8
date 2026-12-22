@@ -1,4 +1,0 @@
-v=0
-o=- 5 7 IN IP4 02.
-s=o
-a=source-filter: inc| IN IP4 239.1.2.3 

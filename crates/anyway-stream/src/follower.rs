@@ -1148,8 +1148,18 @@ pub struct Status {
     pub master: Option<PortIdentity>,
     /// The master's last Announce, if any.
     pub announce: Option<Announce>,
-    /// One-way network delay to the master.
+    /// One-way network delay to the master: the filtered figure in use,
+    /// never below zero.
     pub path_delay_ns: Option<i64>,
+    /// The last delay measured to the master by a Delay_Req, as it came
+    /// out, before the filter: below zero when the stamps' errors were
+    /// larger than the path's delay (it is then used as 0). `None` on a
+    /// P2P port, whose own is
+    /// [`crate::peer_delay::PeerDelayStatus::last_link_delay_ns`].
+    pub last_path_delay_ns: Option<i64>,
+    /// Delays measured by a Delay_Req that came out below zero and were
+    /// used as 0.
+    pub negative_path_delays: u64,
     /// Scatter of Sync arrivals around the fit (RMS). This is the timestamp
     /// noise the fit averages away, not the error of the clock itself.
     pub jitter_ns: f64,
@@ -1786,6 +1796,10 @@ pub struct Follower {
     /// Delay_Resps of the master not used: a path delay out of bounds, or
     /// late for their request ([`MAX_PATH_DELAY_NS`]).
     delay_resps_refused: u64,
+    /// See [`Status::last_path_delay_ns`] and
+    /// [`Status::negative_path_delays`].
+    last_path_delay_ns: Option<i64>,
+    negative_path_delays: u64,
     /// The path delay a lock was last claimed or kept with, and a change
     /// beyond the lock bound from it, until
     /// [`Follower::take_path_delay_change`] reads it.
@@ -1909,6 +1923,8 @@ impl Follower {
             sync_bucket: SyncBucket::default(),
             copy_bucket: SyncBucket::default(),
             delay_resps_refused: 0,
+            last_path_delay_ns: None,
+            negative_path_delays: 0,
             delay_reference: None,
             delay_change: None,
             grandmaster_taken_at: None,
@@ -2976,6 +2992,10 @@ impl Follower {
             self.delay_resps_refused += 1;
             return;
         }
+        self.last_path_delay_ns = Some(delay);
+        if delay < 0 {
+            self.negative_path_delays += 1;
+        }
         self.take_delay(tx_ns, delay);
     }
 
@@ -3443,6 +3463,8 @@ impl Follower {
             master: self.master.as_ref().map(|m| m.port),
             announce: self.master.as_ref().map(|m| m.announce),
             path_delay_ns: self.delay_ns,
+            last_path_delay_ns: self.last_path_delay_ns,
+            negative_path_delays: self.negative_path_delays,
             jitter_ns: self.fit.map_or(0.0, |f| f.rms_ns),
             drift_ppm: self.fit.map_or(0.0, |f| f.drift * 1e6),
             sync_count: self.sync_count,

@@ -1,4 +1,0 @@
-v=0
-o== 1311738161 1311721381 IN IP4 2.
-m=audio 5004 RTP/AVP 97cvonly
-a=rtpmap:97 L24/4800E-11.716

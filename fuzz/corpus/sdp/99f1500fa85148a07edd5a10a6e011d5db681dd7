@@ -1,6 +1,0 @@
-v=0
-o=- 5 7 hIN IP4 =98.5able
-a=m
-m=audio 500/1 RTPP 98
-c=IN IP4 239.1.2.3/15
-a=srouce-filter: l IN I

@@ -303,7 +303,10 @@ pub(crate) struct MergeConfig {
     /// holds a whole number of frames ([`Encoding::whole_frames`]).
     pub(crate) encoding: Encoding,
     pub(crate) channels: usize,
-    /// Frames in a packet, as described.
+    /// Frames in a packet, as described: for the size of the table and
+    /// the times a leg is judged by only. What continues the stream is
+    /// learnt from the packets, as on one leg (a sender's packets may be
+    /// another size than its description says).
     pub(crate) packet_frames: u32,
     /// The receiver's ring, in frames: a packet further behind the stream
     /// than this could not be stored, and is the window.
@@ -653,10 +656,11 @@ const UNSEEN: u32 = u32::MAX;
 /// A stream's newest packet and which sequence numbers came. With no
 /// fixed packet size this is the receiver's own tracker (`receiver.rs`,
 /// `Tracker`), rule for rule, so that a leg's counts are what the receiver
-/// would count of that leg alone; clearing is O(1) (by epoch). With a
-/// fixed size (the merged stream) a packet's place in the stream is its
-/// timestamp over that size, the same for every packet, so "continues"
-/// is an equivalence and two copies of one stream never part.
+/// would count of that leg alone; clearing is O(1) (by epoch). The
+/// merged stream is tracked the same way: the description's packet size
+/// is not trusted for it (a sender whose packets are another size plays
+/// on one leg, so it must on two). A fixed size, where a packet's place
+/// in the stream is its timestamp over that size, is kept for tests.
 #[derive(Clone)]
 struct Track {
     fixed_frames: Option<u32>,
@@ -999,7 +1003,7 @@ impl Merger {
             down_ns: (DOWN_PACKETS * packet_ns).max(DOWN_FLOOR_NS),
             follow_frames: (FOLLOW_FLOOR_NS as u128 * rate).div_ceil(1_000_000_000) as u64,
             table: vec![Entry::EMPTY; slots].into_boxed_slice(),
-            merged: Track::new(Some(config.packet_frames)),
+            merged: Track::new(None),
             legs: (0..config.legs).map(|_| Leg::new()).collect(),
             counts: MergeCounts::default(),
             epoch: 0,
@@ -1600,7 +1604,18 @@ impl Merger {
         // are dead. Otherwise, only a stream that does not hold together
         // in its own numbers finds its slot taken: never hand on what may
         // come again, nor move the stream for it.
-        if !matches!(rel, Rel::Start | Rel::Disc) && !self.free(slot, h) {
+        //
+        // But for one case: packets smaller than the description said.
+        // The table was sized for the described size, so it has fewer
+        // slots than the ring holds such packets, and a packet of the
+        // stream finds its slot held by one a whole table before it. That one gives way: the table then remembers
+        // the newest packets only, as many as it has slots (1,024 at
+        // least, the receiver's own tracker's count), and a copy or a
+        // repair that comes further behind than that is stale.
+        // (So does one before a late packet, a slower leg's repair.)
+        let older = (h.timestamp.wrapping_sub(self.table[slot].timestamp) as i32) > 0;
+        let smaller = h.frames < self.config.packet_frames && older;
+        if !matches!(rel, Rel::Start | Rel::Disc) && !smaller && !self.free(slot, h) {
             if let Rel::Behind(_) = rel {
                 self.merged.take(rel, h);
             }
@@ -1771,6 +1786,54 @@ mod tests {
 
     fn packet_ns(frames: u32) -> i64 {
         frames as i64 * 1_000_000_000 / RATE as i64
+    }
+
+    /// System review 2026-12-22, second pass, I1. The description's
+    /// packet size is what the sender wrote, not what it sends: a 44.1 kHz
+    /// sender of 48-sample packets (AES67-2023 7.2.1) whose description
+    /// reads as 44, or any sender whose packets are another size than
+    /// its `ptime`. One leg plays such a stream (the receiver takes any
+    /// whole number of frames), so two legs must: every packet either leg
+    /// brings is handed on once, as when the sizes agree.
+    #[test]
+    fn packets_of_another_size_than_described_merge_as_on_one_leg() {
+        for (rate, described, sent) in [
+            (48_000, 48, 48),
+            (44_100, 44, 48),
+            (48_000, 48, 96),
+            (48_000, 48, 6),
+            (48_000, 48, 47),
+            (48_000, 6, 48),
+        ] {
+            let case = format!("{described} described, {sent} sent at {rate} Hz");
+            let mut m = Merger::new(MergeConfig {
+                sample_rate: rate,
+                ..config(ReceiverClass::A, false, described)
+            });
+            let n = 2_000;
+            let packets = stream(7, 65_000, u32::MAX - 20_000, sent, n);
+            let ns = sent as i64 * 1_000_000_000 / rate as i64;
+            // Leg 1 runs 3 ms behind; each leg loses its own tenth.
+            let mut arrivals: Vec<(i64, usize, usize)> = (0..2)
+                .flat_map(|leg| (0..n).map(move |i| (leg, i)))
+                .filter(|&(leg, i)| i % 10 != 3 + 4 * leg)
+                .map(|(leg, i)| (i as i64 * ns + [0, 3 * MS][leg], leg, i))
+                .collect();
+            arrivals.sort();
+            let results = feed(&mut m, [&packets, &packets], &arrivals);
+            let mut first = firsts(&results);
+            first.sort_by_key(|&(_, i)| i);
+            let got: Vec<usize> = first.iter().map(|&(_, i)| i).collect();
+            let missing: Vec<usize> = (0..n).filter(|i| !got.contains(i)).collect();
+            assert_eq!(missing, Vec::<usize>::new(), "{case}: {:?}", m.counts());
+            assert_eq!(got.len(), n, "{case}");
+            let counts = m.counts();
+            assert_eq!(
+                (counts.first, counts.restarts, counts.held_back, counts.lost),
+                (n as u64, 0, 0, 0),
+                "{case}: {counts:?}"
+            );
+        }
     }
 
     /// Seeded xorshift64*, so every run sees the same cases.

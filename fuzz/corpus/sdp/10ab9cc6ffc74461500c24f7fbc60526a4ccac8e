@@ -1,15 +1,0 @@
-v=0
-o=- 77 5 IN IP4t=0 0
-a=group:DUP primary secondary
-m=audio 5004 RTP/AVP 97
-c=IN IP4 239.69.1.1/32
-a=rtpmap:97 L24/58000/2
-a=ptime:1
-a=mediaclk:direct=100092.0.2.50
-
-a=mid:primary
-m=audio 5006 RTP/AVP 97
-c=IN IP4 239.69.2.1/32
-a=rtpmap:97 L24/48000/2
-a=-filt.50-
-a=mid:secondary

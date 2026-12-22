@@ -39,8 +39,8 @@ needs a new minor version (`0.2.0`), and there is none between betas.
 
 | Crate or part | State today |
 |---|---|
-| `anyway-stream-proto` | Frozen since `0.1.0-beta.1`: additions only. **Checked**: the CI job "Semver (blocking for anyway-stream-proto and anyway-dns from beta)" fails on a breaking change once the crate's version and its baseline on crates.io are both beta or later (`scripts/semver-report.sh`). |
-| `anyway-dns` | Frozen, as `anyway-stream-proto`. |
+| `anyway-stream-proto` | Frozen since `0.1.0-beta.1`: additions only. Since 2026-12-22 in [Anyway Base](https://github.com/Anyway-Audio/anyway-base), whose required CI job "Semver" fails on a breaking change to it, and whose README ("Versions and stability") is the promise. |
+| `anyway-dns` | Frozen, as `anyway-stream-proto`, and in Anyway Base with it. |
 | `anyway-stream` (the session API) | Not frozen. It may change until the 1.0 release candidate. The semver job reports its breaks and does not fail on them. |
 | `anyway-stream-audio` | Not frozen, as `anyway-stream`. |
 | `anyway-cli` (the `anyway` command) | See "The command" below. |
@@ -93,8 +93,7 @@ What is declared, from the manifests and CI:
 
 | Crate | `rust-version` | Where |
 |---|---|---|
-| Every crate of the workspace except `anyway-dns` | 1.95 | `[workspace.package]` in `Cargo.toml` |
-| `anyway-dns` | 1.95 | its own `Cargo.toml` |
+| Every crate of the workspace | 1.95 | `[workspace.package]` in `Cargo.toml` |
 | `anyway-card-layout`, `anyway-card` | none declared | `macos-driver/` is a workspace of its own |
 
 The rules:

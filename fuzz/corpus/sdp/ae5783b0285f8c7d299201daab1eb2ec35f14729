@@ -1,6 +1,0 @@
-v=0
-o=- 5 7 IN IP9 =
-a=source-filter: incl IN IP4 239.1.2.3 
-a=m.
-a=source-filter
-a=sourc1>

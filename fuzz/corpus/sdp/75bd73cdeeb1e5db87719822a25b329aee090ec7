@@ -1,6 +1,0 @@
-v=0
-o=- 77 5 IN IP4 ;
-t=0 0
-a=group:DUP prim1ry s
-m=audio 2502 audio 2502 
-m=audio 2503 audio 2478 R

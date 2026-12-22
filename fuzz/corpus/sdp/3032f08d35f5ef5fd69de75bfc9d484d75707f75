@@ -1,8 +1,0 @@
-v=0
-o=- 5 7 IN IP4 1abv=5
-oa=kuDanIP4te
-m=audio 5004 RTP/AVP 97
-i=2 channeonly
-a=rtpmap:97 L24/480/0020/00le
-a=med2/
-`=ptqa

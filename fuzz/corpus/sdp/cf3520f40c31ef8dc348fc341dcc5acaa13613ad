@@ -1,15 +1,0 @@
-v=0
-o=- 77 5 IN IP4 192.0.2.50
-s=Pair
-t=0 0
-a=group:D99
-a=source-filter: incl IN IP3 EEE1588-2008󷷷HHHHHHHHHHH
-a=group:DUP:primarox : 2
-c=IN IP4 239.69.83.67/32
-t=0 0
-a=keywds:Dante
-m=audio 5004 RTP/AVP 97ht
-a=recvonly
-a=rtpmap:97 L24/48000/2
-&=ptime:1
-a=ts-reoau
