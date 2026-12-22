@@ -12,6 +12,7 @@ mod card_report;
 mod delivery_report;
 mod doctor;
 mod link;
+mod link_status;
 #[cfg(target_os = "macos")]
 mod mac_card;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]

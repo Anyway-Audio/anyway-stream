@@ -27,6 +27,9 @@ under them and stay as written.
   every address that is not private or a VPN's (100.64.0.0/10 and fd00::/8
   included), and the listening end answers only the addresses given with
   `--from`.
+- `anyway link status` says what this user's running links are doing and why
+  one is bad. A link writes that to a file only its user can read; nothing
+  listens for it.
 - Each end follows the other's rate; with `--ptp` and traceable
   grandmasters at both, audio plays at its timestamp plus a fixed delay.
 - A line that carries too little stops the sender, which says what it needs

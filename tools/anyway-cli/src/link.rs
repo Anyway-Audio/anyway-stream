@@ -26,7 +26,7 @@ use anyway_stream_audio as audio;
 use clap::{Args, Subcommand};
 
 use crate::wav::{WavFormat, WavWriter};
-use crate::{input_pick, print_input_error, running, until, Result};
+use crate::{input_pick, link_status, print_input_error, running, until, Result};
 
 /// What a player leaves beyond its card's own delay.
 const PLAYER_MS: u32 = 2;
@@ -55,6 +55,9 @@ pub enum LinkCommand {
         #[command(flatten)]
         link: LinkArgs,
     },
+    /// Show this user's running links on this machine, and why one is bad.
+    /// Exit status 0 when all are well, 3 when one is not, 1 when none runs
+    Status,
 }
 
 #[derive(Args)]
@@ -355,6 +358,7 @@ pub fn run(command: LinkCommand, interface: Option<Ipv4Addr>, domain: Option<u8>
     let (role, port, args) = match command {
         LinkCommand::Listen { from, link } => (LinkRole::Listen(from), DEFAULT_PORT, link),
         LinkCommand::Call { to, link } => (LinkRole::Call(to), 0, link),
+        LinkCommand::Status => return link_status::run(),
     };
     let peer = match &role {
         LinkRole::Call(to) => to.ip(),
@@ -394,22 +398,25 @@ pub fn run(command: LinkCommand, interface: Option<Ipv4Addr>, domain: Option<u8>
         eprintln!("Sending nothing (--tone, --input or --input-device would)");
     }
     let link = LinkSession::open(config, sends)?;
-    match &role {
-        LinkRole::Call(to) => eprintln!("Calling {to} from {}", link.local_addr()),
+    let role = match &role {
+        LinkRole::Call(to) => format!("Calling {to} from {}", link.local_addr()),
         LinkRole::Listen(from) => {
             let from: Vec<String> = from.iter().map(IpAddr::to_string).collect();
-            eprintln!(
+            format!(
                 "Listening on UDP {} for calls from {}",
                 link.local_addr(),
                 from.join(", ")
-            );
+            )
         }
-        _ => {}
-    }
+        _ => String::new(),
+    };
+    eprintln!("{role}");
     eprintln!(
         "The audio is not encrypted by the link: only the private network or VPN keeps it private."
     );
 
+    let mut reporter = link_status::Reporter::new(role);
+    let mut next_report = local_now_ns();
     let until = until(args.seconds);
     let wants_playing = args.play || args.device.is_some();
     let mut player: Option<audio::Player> = None;
@@ -478,6 +485,10 @@ pub fn run(command: LinkCommand, interface: Option<Ipv4Addr>, domain: Option<u8>
         if status.situation.is_some() && (changed || local_now_ns() >= next_line) {
             next_line = local_now_ns() + 1_000_000_000;
             println!("{}", status_line(&status));
+        }
+        if status.situation.is_some() && local_now_ns() >= next_report {
+            next_report = local_now_ns() + 1_000_000_000;
+            reporter.report(&status, status_line(&status));
         }
         last = status;
         std::thread::sleep(Duration::from_millis(20));

@@ -469,8 +469,9 @@ does not work: [linking-sites.md](linking-sites.md).
 |---|---|
 | `anyway link listen --from <ADDR>` | Waits for a call. `--from` names the other end's private or VPN address (repeatable, at most 16); nobody else is answered. |
 | `anyway link call <ADDR[:PORT]>` | Calls an end that listens (port 5010 unless given; `[ADDR]:PORT` for IPv6). Nothing has to be opened on this side. |
+| `anyway link status` | Shows this user's running links on this machine: what each is doing, its last hour, and lines that begin with `!` for what is wrong and what to do. Exit status 0 when all are well, 3 when one is not, 1 when none runs. |
 
-Both take:
+The first two take:
 
 | Flag | Default | Meaning |
 |---|---|---|
@@ -634,7 +635,7 @@ The output holds addresses, clock identities and stream names: see
 ## Exit codes
 
 From `main` in `tools/anyway-cli/src/main.rs`, and from running the
-program with bad arguments (`doctor` adds 3 and 4, above):
+program with bad arguments (`doctor` adds 3 and 4, and `link status` 3, above):
 
 | Code | When |
 |---|---|

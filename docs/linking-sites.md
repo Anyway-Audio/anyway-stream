@@ -39,7 +39,7 @@ Then, at each end, a line a second:
 Site B | 240 ms | Good | round trip 41 ms | lost 12, repaired 12, dropouts 0 | following the other end, +3.1 ppm | sent 60000 (9 again), dropouts there 0
 ```
 
-The number is the delay. The word is `Good`, `Repairing` (packets were lost and came back in time) or `Dropouts`. Every flag is in [COMMAND.md](COMMAND.md#anyway-link).
+The number is the delay. The word is `Good`, `Repairing` (packets were lost and came back in time) or `Dropouts`. `anyway link status`, in another window, says more: the last hour at both ends, and what is wrong and what to do about it. Every flag is in [COMMAND.md](COMMAND.md#anyway-link).
 
 ### The delay
 
@@ -167,4 +167,16 @@ On 2026-12-22, on one Linux machine, in network namespaces with a router between
 | RIST pair with different phrases | | Nothing passed |
 | `--ttl` 1, 32, 64, and none, read off the wire | | 1, 32, 64, and the system's 64 |
 
-`anyway link` has its own tests: [design/wan-links.md](design/wan-links.md#what-was-tested). For your own line, run the link for an hour and read `lost`, `repaired` and `dropouts`; we would like to hear them ([HELP-WANTED.md](HELP-WANTED.md)).
+`anyway link` has its own tests: [design/wan-links.md](design/wan-links.md#what-was-tested).
+
+### Your own line, for an hour
+
+`scripts/link-run.sh`, in a clone of the repository, runs a link for an hour with a tone each way, records what comes, and compares it with what was sent. On Linux or macOS at both ends, the listening end first:
+
+```sh
+cargo build --release -p anyway-cli && cargo build --release -p anyway-stream --example tone_check
+scripts/link-run.sh listen SITE-A-VPN-ADDRESS     # at site B
+scripts/link-run.sh call SITE-B-VPN-ADDRESS       # at site A
+```
+
+Each leaves a folder with `summary.txt`. It takes 1 GB of disk at each end, and about 1.4 GB of data each way with a VPN's headers. We would like to hear the results ([HELP-WANTED.md](HELP-WANTED.md)); the folder holds your VPN's addresses, so send the summary's figures and not the folder.
