@@ -193,6 +193,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "anyway-link-core"
+version = "0.1.0-beta.7"
+
+[[package]]
 name = "anyway-ptp-servo"
 version = "0.1.0-beta.7"
 
@@ -203,6 +207,7 @@ dependencies = [
  "aes",
  "aes-gcm",
  "anyway-dns",
+ "anyway-link-core",
  "anyway-ptp-servo",
  "anyway-stream-proto",
  "getrandom",

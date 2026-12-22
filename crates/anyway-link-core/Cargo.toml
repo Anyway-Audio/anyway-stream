@@ -1,0 +1,16 @@
+[package]
+name = "anyway-link-core"
+description = "Audio links between sites: repair of lost packets, the held delay, the handshake and its messages. No I/O."
+edition = "2024"
+license.workspace = true
+version.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "README.md"
+
+# No dependencies: it is to move to the shared base repository, for every
+# Anyway product and for small devices (`no_std` with `alloc`).
+[dependencies]
