@@ -318,9 +318,16 @@ of its readings, and then its whole round is left out and that is said.
 changed (it takes a narrow bracket as a warning, and after an independent
 review its handling of outliers was mended), tuned on the six runs and
 on H1. By the paragraph above it is a new servo, and H2 alone tests
-it: Anyway Base 2be5d29a (use its `anyway-servo` for A.2). The second
+it: Anyway Base 21fb696b (use its `anyway-servo` for A.2). The second
 judge's phase was moved from 0.5 to 0.56 s. The questions, the figures
 and the limits are unchanged.
+
+*Also before H2, after the episode test:* H2's four rounds run with the
+governor the board comes with, as H1 did and as users have it. The
+governor is the same for every configuration of a comparison; it is
+never what tells one arm from another. After them come two more rounds of
+`l1,a1` with the governor `performance` for both. They decide nothing:
+they show how much of each program's tail is the governor's.
 
 **Question A: is the adaptive servo better than PI?** `a1` against `l1`:
 the same rate and the same reading. Both conditions:
@@ -397,10 +404,10 @@ nothing steering either clock, 14,400 readings):
   narrow brackets. So **the narrow bracket is the CPU's clock**, raised
   by the `ondemand` governor.
 * The rate followed each of the three that had a steady stretch before
-  them (the first came while the board was still cooling): about 70 ppb
-  slower after seven to nine seconds, and back after a minute. That lag,
-  and the way it dies away, look like heat. That is not shown: the clock
-  speed and the heat came together each time.
+  them: about 70 ppb slower after seven to nine seconds, and back after a
+  minute. (The first came while the rate was still settling: by one
+  exponential of 251 s, which fits the kernel working off the stopped
+  time daemon's last correction, at its setting of 256 s.)
 * Ruled out: our servo, and any other steering (there was none); a
   program steering the card's clock (its adjustment did not move, and no
   program had the card open at the start).
@@ -413,20 +420,31 @@ nothing steering either clock, 14,400 readings):
   expected: a chance of some one in ten. H1 had no machine log, so that
   its episodes have this cause is inferred. Its verdicts stand.
 
-**Next: make them on purpose** (about an hour). The clock is held at 1.5
-GHz, and every three minutes one of four things is done for five seconds:
-nothing, the clock raised, one CPU kept busy, or both.
+**Then they were made on purpose** (2026-12-22, the same Pi 5, an hour).
+The clock is held at 1.5 GHz, and every three minutes one of four things
+is done for five seconds: nothing, the clock raised, one CPU kept busy,
+or both.
 
 ```sh
 sudo sh scripts/ptp-episode-test.sh --anyway ./anyway --phc eth0
 python3 -I scripts/ptp-episode-report.py episodes-YYYYMMDDTHHMMSSZ
 ```
 
-If `clock` alone moves the rate, the governor is the cause and pinning it
-the cure. If `load` moves it with no narrow bracket, it is heat: pinning
-the governor then helps only against changes of clock, and a busy board
-has a wandering clock whatever is done. If nothing comes at `none` or
-between, the governor alone made the ones seen here.
+Median change of the rate 4 to 8 s after the start, without the first
+round: nothing −3 ppb, clock −75, load −46, both −175. The bracket
+narrowed (by 55 to 74 ns) each time the clock was raised, and at no other
+time. So the narrow bracket is the CPU's clock, and the rate moves for
+load as well. That looks like heat (the order is the sensor's, and both
+do more than the sum), but nothing measured the crystal, and the supply
+voltage would have the same order. **A fixed governor would take away the
+narrow brackets and the clock's share, not the load's**: at the highest
+clock, load still made about 100 ppb.
+
+The first round is left out: the kernel was still working off 4.1 ms from
+the time daemon the script had just stopped (one exponential of 63.4 s,
+from 64.6 ppm). The report now leaves out by itself an event whose rate
+was not steady before it. `anyway phc sys` cancels such a remainder when
+it starts, and phc2sys's first run in H1 shows none.
 
 **What to log**, in every run from here: `--log-machine 3` (the card's
 frequency adjustment, temperature, CPU clocks, governor, idle entries, interrupts, context switches,

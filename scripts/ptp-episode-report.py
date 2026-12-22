@@ -14,6 +14,8 @@ import statistics as st
 import sys
 
 LINE = re.compile(r"^t=([0-9.]+) offset_ns=(-?\d+) .*? raw=(\S+)$")
+# An event is left out when the 30 s before it drift by more, ppb.
+UNSTEADY = 30
 
 
 def main(d):
@@ -37,6 +39,7 @@ def main(d):
         return st.fmean(v) if v else None
 
     rows = {}
+    unsteady = []
     for t, what in events:
         s = int(t)
         before = [w for x, _, w in reads if t - 30 <= x < t - 1]
@@ -45,6 +48,12 @@ def main(d):
         after = [mean_rate(k, k + 3) for k in range(s, s + 20)]
         if not before or not during or base is None or None in after:
             continue
+        # The kernel may still be working off the last correction of the
+        # time daemon that was stopped: then the rate moves by itself.
+        drift = mean_rate(s - 17, s - 2) - mean_rate(s - 32, s - 17)
+        if abs(drift) > UNSTEADY:
+            unsteady.append(f"{what} at {t:.0f} s ({drift:+.0f} ppb in 15 s)")
+            continue
         move = max((r - base for r in after), key=abs)
         rows.setdefault(what, []).append((st.median(during) - st.median(before), move))
     print("| done for 5 s | times | bracket, ns, each | rate, ppb, each | rate, median |")
@@ -52,6 +61,8 @@ def main(d):
     for what, v in rows.items():
         print(f"| {what} | {len(v)} | {' '.join(f'{x[0]:+.0f}' for x in v)} | "
               f"{' '.join(f'{x[1]:+.0f}' for x in v)} | {st.median(x[1] for x in v):+.0f} |")
+    if unsteady:
+        print(f"\nleft out, the rate not steady before it: {', '.join(unsteady)}")
     usual = st.median(r[2] for r in reads)
     odd = sorted({int(t) for t, _, w in reads
                   if w <= usual - 40 and not any(e - 1 <= t <= e + 7 for e, _ in events)})
