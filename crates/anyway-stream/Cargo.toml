@@ -27,7 +27,7 @@ anyway-ptp-servo = "0.1.0-beta.8"
 # The stream analyzer's live tap (feature `analyzer`, off by default):
 # `ReceiveSession::analyzer_tap`. Anyway Base's, and not yet released
 # from there: taken from its repository until it is (docs/RELEASING.md).
-anyway-analyzer = { git = "https://github.com/Anyway-Audio/anyway-base", rev = "8a6fc9abf54fd64e36bc74149d26cadba8a68091", version = "0.1.0-beta.8", default-features = false, features = ["std"], optional = true }
+anyway-analyzer = { git = "https://github.com/Anyway-Audio/anyway-base", rev = "5c20cce6f5cc4558054eae752dd8f9f97cc1165b", version = "0.1.0-beta.8", default-features = false, features = ["std"], optional = true }
 socket2 = { version = "0.5", features = ["all"] }
 if-addrs = "0.16"
 # The SRTP packet transform (feature `srtp`, off by default): AES-128-GCM

@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyway_analyzer::live::{self, Leg, LiveAnalyzer, LiveOptions, LiveReport, Record, Stamp};
+use anyway_analyzer::live::{self, LiveAnalyzer, LiveLeg, LiveOptions, LiveReport, Record, Stamp};
 use anyway_analyzer::{read_capture, Analyzer, CaptureClock, Level, Options, Report};
 use anyway_stream::net;
 use anyway_stream::proto::rtp::RtpPacket;
@@ -45,8 +45,11 @@ pub struct AnalyzeArgs {
     #[arg(value_name = "CAPTURE|SDP|NAME")]
     pub capture: PathBuf,
     /// Join one stream and measure it as it arrives, with no capture
-    /// and no privilege. Says what it cannot see this way (PTP, VLAN,
-    /// DSCP). Runs until Ctrl-C or --seconds
+    /// and no privilege. Says what it cannot see this way: PTP and
+    /// VLAN tags; DSCP and the time to live, because this command does
+    /// not ask its socket for them; and it measures one leg only (of a
+    /// description of two legs, the first). Runs until Ctrl-C or
+    /// --seconds
     #[arg(long)]
     pub live: bool,
     /// With --live: stop after this many seconds
@@ -74,7 +77,9 @@ pub struct AnalyzeArgs {
     #[arg(long, default_value_t = 37, value_name = "SECONDS")]
     pub utc_offset: i16,
     /// Exit with status 3 when the worst verdict is WARN and 4 when it
-    /// is FAIL (as `anyway doctor` does), for scripts
+    /// is FAIL (as `anyway doctor` does), for scripts. With --live: 4
+    /// also when the stream stopped, and 3 when no whole window was
+    /// judged, which is not a pass
     #[arg(long)]
     pub strict: bool,
 }
@@ -161,6 +166,66 @@ pub struct Live<'a> {
 const TAP_RECORDS: usize = 8192;
 /// How often the records are taken out and measured.
 const POLL: Duration = Duration::from_millis(100);
+
+/// Puts this command's own words in the report's list of what was not
+/// seen: the library cannot know why no record carried DSCP or the
+/// time to live, and this command does.
+fn own_words(report: &mut LiveReport, described: usize) {
+    for line in &mut report.not_seen {
+        if line.starts_with("DSCP:") {
+            *line = "DSCP: this command does not ask its socket for it. A capture shows it."
+                .to_string();
+        } else if line.starts_with("The time to live:") {
+            *line =
+                "The time to live: this command does not ask its socket for it. A capture shows it."
+                    .to_string();
+        }
+    }
+    report.not_seen.push(match described {
+        0 | 1 => "One leg only: this command measures one stream on one leg. The second leg of a redundant pair (ST 2022-7), and what the two together lose, are not seen.".to_string(),
+        n => format!("One leg only: the description holds {n} streams and the first is measured. The others, and what the legs of a redundant pair (ST 2022-7) lose together, are not seen."),
+    });
+}
+
+/// The line printed when a window closes: its own word, which is "not
+/// judged" for a window that was not, with the reason.
+fn window_line(report: &LiveReport) -> Option<String> {
+    let closed = report.last_closed.as_ref()?;
+    let t = &report.totals;
+    let so_far = format!(
+        "{} packets, {} lost, {} reordered so far; largest TS-DF {:.1} µs",
+        t.packets,
+        t.lost,
+        t.reordered,
+        t.ts_df_max_ns as f64 / 1e3
+    );
+    let mut line = match closed.judged {
+        true => format!(
+            "window {}: {}; {} lost in it; {so_far}",
+            closed.number,
+            closed.worst.word().trim(),
+            closed.lost
+        ),
+        false => format!("window {}: not judged; {so_far}", closed.number),
+    };
+    if !closed.why.is_empty() {
+        line.push_str(". ");
+        line.push_str(&closed.why);
+    }
+    Some(line)
+}
+
+/// The status `--strict` ends with: 4 for a failure (a verdict of any
+/// window, or a stream that stopped), 3 for a warning, and 3 when no
+/// whole window was judged, which is not a pass.
+fn strict_status(report: &LiveReport) -> i32 {
+    match report.totals.worst {
+        Level::Fail => 4,
+        Level::Warn => 3,
+        _ if report.totals.windows == 0 => 3,
+        _ => 0,
+    }
+}
 
 fn print_live(report: &LiveReport, json: bool) -> std::io::Result<()> {
     let mut out = std::io::stdout().lock();
@@ -273,7 +338,7 @@ pub fn run_live(
     };
 
     let (writer, reader) = live::tap(TAP_RECORDS);
-    let leg = Leg {
+    let leg = LiveLeg {
         source: IpAddr::V4(source),
         destination: IpAddr::V4(stream.destination),
         port: stream.port,
@@ -314,43 +379,60 @@ pub fn run_live(
             })?
     };
 
+    // The windows run on this program's steady clock, so they close
+    // whether packets come or not.
+    let now = |began: Instant| began.elapsed().as_nanos().min(i64::MAX as u128) as i64;
+    let described = streams.len();
     let mut windows = 0;
+    let mut silent = false;
     while !over(began) {
         std::thread::sleep(POLL);
-        analyzer.poll();
-        let report = analyzer.report();
-        let closed = report.totals.windows + report.totals.windows_discarded;
+        analyzer.poll(now(began));
+        let mut report = analyzer.report();
+        own_words(&mut report, described);
+        // The stream stopping, and coming back, are said at once and
+        // not at the window's end.
+        let leg = &report.legs[0];
+        if (leg.verdict.level == Level::Fail) != silent {
+            silent = !silent;
+            match silent {
+                true => eprintln!(
+                    "No packet for {:.1} s: the stream has stopped, or no longer reaches this machine.",
+                    leg.silent_ns.unwrap_or(0) as f64 / 1e9
+                ),
+                false => eprintln!("Packets are coming again."),
+            }
+        }
+        let closed = report.last_closed.as_ref().map_or(0, |c| c.number);
         if closed > windows {
             windows = closed;
             if args.json {
                 print_live(&report, true)?;
-            } else {
-                let t = &report.totals;
-                println!(
-                    "window {closed}: {}; {} packets, {} lost, {} reordered so far; largest TS-DF {:.1} µs",
-                    report.last_window.as_ref().map_or("not judged", |w| w.worst.word()),
-                    t.packets,
-                    t.lost,
-                    t.reordered,
-                    t.ts_df_max_ns as f64 / 1e3
-                );
+            } else if let Some(line) = window_line(&report) {
+                println!("{line}");
             }
         }
     }
     done.store(true, Ordering::Relaxed);
     let _ = reading.join();
-    analyzer.poll();
-    let report = analyzer.report();
+    analyzer.poll(now(began));
+    let mut report = analyzer.report();
+    own_words(&mut report, described);
     print_live(&report, args.json)?;
+    if report.totals.windows == 0 {
+        eprintln!(
+            "No whole window was judged ({} not judged; a window is {} s): the figures above are of part of a window, and are not a pass.",
+            report.totals.windows_discarded, args.window
+        );
+    }
     let others = other_sources.load(Ordering::Relaxed);
     if others > 0 {
         eprintln!("{others} datagram(s) from other sources than {source} were left out.");
     }
     if args.strict {
-        match report.totals.worst {
-            Level::Warn => std::process::exit(3),
-            Level::Fail => std::process::exit(4),
-            _ => {}
+        match strict_status(&report) {
+            0 => {}
+            status => std::process::exit(status),
         }
     }
     Ok(())
@@ -380,5 +462,141 @@ fn record(received: &net::Received, packet: &RtpPacket<'_>, wall_minus_local: i6
         ttl: None,
         // This machine's wall clock: `--capture-clock` says what it is.
         on_ptp: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MS: i64 = 1_000_000;
+
+    fn leg() -> LiveLeg {
+        LiveLeg {
+            source: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+            destination: IpAddr::V4(Ipv4Addr::new(239, 69, 1, 1)),
+            port: 5004,
+        }
+    }
+
+    /// A 1 ms stream of 48 kHz for `ms` milliseconds through a tap of
+    /// `tap` records, polled every 50 ms but in `away`; the line of
+    /// each window as it closed, and the last report.
+    fn measured(
+        tap: usize,
+        ms: std::ops::Range<u32>,
+        until: u32,
+        away: std::ops::Range<u32>,
+    ) -> (Vec<String>, LiveReport) {
+        let (writer, reader) = live::tap(tap);
+        let mut analyzer = LiveAnalyzer::new(
+            reader,
+            &[leg()],
+            None,
+            LiveOptions {
+                window_ns: 2000 * MS,
+                analyzer: Options::default(),
+            },
+        )
+        .unwrap();
+        let (mut lines, mut printed) = (Vec::new(), 0);
+        for n in 0..until {
+            if ms.contains(&n) {
+                writer.push(&Record {
+                    arrival_ns: i64::from(n) * MS,
+                    stamp: Stamp::Kernel,
+                    leg: 0,
+                    sequence: n as u16,
+                    timestamp: n * 48,
+                    ssrc: 7,
+                    payload_type: 97,
+                    marker: false,
+                    payload_len: 288,
+                    payload_hash: n,
+                    dscp: None,
+                    ttl: None,
+                    on_ptp: false,
+                });
+            }
+            if n % 50 == 49 && !away.contains(&n) {
+                analyzer.poll(i64::from(n + 1) * MS);
+                let report = analyzer.report();
+                let closed = report.last_closed.as_ref().map_or(0, |c| c.number);
+                if closed > printed {
+                    printed = closed;
+                    lines.push(window_line(&report).unwrap());
+                }
+            }
+        }
+        (lines, analyzer.report())
+    }
+
+    #[test]
+    fn a_window_not_judged_prints_that_and_not_the_word_of_the_one_before() {
+        // This program is away from 2.7 s to 3.7 s: the tap of 256
+        // records overflows in the second window.
+        let (lines, report) = measured(256, 0..9000, 9000, 2700..3700);
+        assert_eq!(report.totals.windows_discarded, 1);
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert!(lines[0].starts_with("window 1: info;"), "{lines:?}");
+        assert!(lines[1].starts_with("window 2: not judged;"), "{lines:?}");
+        assert!(lines[1].contains("the tap dropped records"), "{lines:?}");
+        assert!(lines[2].starts_with("window 3: info;"), "{lines:?}");
+        assert_eq!(strict_status(&report), 0);
+    }
+
+    #[test]
+    fn strict_is_not_satisfied_by_nothing_judged_or_by_a_stream_that_stopped() {
+        // Less than a window.
+        let (lines, report) = measured(8192, 0..1500, 1500, 0..0);
+        assert!(lines.is_empty());
+        assert_eq!(report.totals.windows, 0);
+        assert_eq!(strict_status(&report), 3);
+        // The only window that closed was not judged.
+        let (lines, report) = measured(256, 0..2600, 2600, 500..1500);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with("window 1: not judged;"), "{lines:?}");
+        assert_eq!(
+            (report.totals.windows, report.totals.windows_discarded),
+            (0, 1)
+        );
+        assert_eq!(strict_status(&report), 3);
+        // The stream stops after 3 s.
+        let (lines, report) = measured(8192, 0..3000, 9000, 0..0);
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert!(lines[0].starts_with("window 1: info;"), "{lines:?}");
+        assert!(lines[1].starts_with("window 2: FAIL;"), "{lines:?}");
+        assert!(
+            lines[1].contains("no packet came on leg 1 for the last 1.1 s of it"),
+            "{lines:?}"
+        );
+        assert!(lines[3].starts_with("window 4: FAIL;"), "{lines:?}");
+        assert!(
+            lines[3].contains("no packet came on leg 1 in it"),
+            "{lines:?}"
+        );
+        assert_eq!(strict_status(&report), 4);
+        // A good stream, with windows judged.
+        let (_, report) = measured(8192, 0..7000, 7000, 0..0);
+        assert_eq!(strict_status(&report), 0);
+    }
+
+    #[test]
+    fn what_this_command_does_not_ask_for_is_said_in_its_own_words() {
+        let (_, mut report) = measured(8192, 0..500, 500, 0..0);
+        own_words(&mut report, 2);
+        let said = report.not_seen.join("\n");
+        assert_eq!(said.matches("does not ask its socket").count(), 2, "{said}");
+        assert!(!said.contains("no record carried it"), "{said}");
+        assert!(
+            said.contains("One leg only: the description holds 2 streams"),
+            "{said}"
+        );
+        let (_, mut report) = measured(8192, 0..500, 500, 0..0);
+        own_words(&mut report, 1);
+        assert!(report
+            .not_seen
+            .join("\n")
+            .contains("One leg only: this command"));
     }
 }

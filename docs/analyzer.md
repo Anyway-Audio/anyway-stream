@@ -91,10 +91,27 @@ It reports in windows (`--window <SECONDS>`, 10 unless set, 2 at least).
 At each whole window it prints one line (text) or the whole rolling
 report as one JSON object on one line (`--json`: the library's
 `LiveReport`); when it ends (Ctrl-C, or `--seconds <N>`) it prints the
-report once more: the totals since the start, what it could not see, and
-the last whole window as the report of a capture. A loss that falls
-between two windows is counted once, in the later one. `--strict` exits
-3 or 4 by the worst verdict of any window.
+report once more: the totals since the start, each leg, what it could
+not see, and the last whole window judged as the report of a capture. A
+loss that falls between two windows is counted once, in the later one,
+and a packet that comes late across a window's end is not a loss (a
+window is judged half a second after it ends).
+
+Windows run on this program's clock, not on the packets': they go on
+closing when the stream stops. What was not seen is never a pass:
+
+- A window's line begins with that window's own word. `not judged`
+  means this program fell behind in it (below); it is never the word of
+  the window before. In JSON: `last_closed.judged`.
+- When no packet has come for 1 s the command says so at once on
+  standard error, the leg's verdict (`legs[0].verdict`, `live_arrival`)
+  fails, and so does every window in which no packet came or none came
+  for more than its last second. The bound of 1 s is this tool's own.
+- `--strict` exits 4 when any window failed or the stream has stopped,
+  3 when the worst is a warning, and 3 when no whole window was judged
+  (the run was shorter than a window, or every window was "not
+  judged"): standard error says which. It exits 0 only when at least
+  one window was judged and nothing warned or failed.
 
 What it cannot see this way, which a capture does, and the report says
 so each time:
@@ -104,7 +121,12 @@ so each time:
   when you say what it is: `--capture-clock utc` on a machine whose
   clock NTP or PTP keeps. Arrival less timestamp then holds that
   clock's own error.
-- VLAN tags, DSCP and the time to live: the socket is not given them.
+- VLAN tags: a socket does not show them.
+- DSCP and the time to live: this command does not ask its socket for
+  them. The report says that, and not that the system hides them.
+- One leg only. Of a description of two legs (ST 2022-7) the first is
+  measured: the second leg, and what the two lose together, are not
+  seen. The report, the JSON (`not_seen`) and `--help` say so.
 - Every other stream, and packets from other sources to the same group.
 - Arrival times are the kernel's stamp on the socket where the system
   gives one (Linux, macOS), which is later than a capture's by the
@@ -116,8 +138,7 @@ If this program falls behind (a machine short of time), the records it
 could not take are counted and the window they fell in is not judged: it
 never reports its own lateness as the stream's loss.
 
-One stream at a time: of a description of two legs (ST 2022-7) the
-first is measured. No packet within `--seconds` is an error (status 1).
+No packet at all within `--seconds` is an error (status 1).
 
 ## Reading the report
 
@@ -283,8 +304,21 @@ with the feature `analyzer`: `ReceiveSession::analyzer_tap(records)`
 gives the reading end of a tap that the receiving thread writes a
 record of every packet into (no lock, no allocation; a full tap drops
 the record and counts it), and `anyway_analyzer::live::LiveAnalyzer`
-turns the records into the rolling report. Anyway Route does this for
-each stream it receives.
+turns the records into the rolling report (`poll(now)` a few times a
+second, on any clock that only runs forward). Anyway Route does this
+for each stream it receives.
+
+What the tap costs the receiving thread, a packet: with no tap, one
+load. With a tap that is read: the RTP header read a second time, the
+record's 8 stores, and, on a session of two or more legs, a hash of the
+whole payload (FNV-1a), which is most of the cost. Measured on an
+x86-64 desktop that was busy with other work, release build
+(`what_a_record_costs` in `crates/anyway-stream/src/analyzer_tap.rs`):
+25 ns a packet on one leg with 288 bytes of payload and 36 ns with
+1440; on two legs 0.4 µs with 288 bytes and 1.8 µs with 1440 (a review
+on another machine measured 1.2 µs for 1440). When the reader is
+dropped the receiving thread sees it at the next packet and makes no
+more records: 3 to 7 ns a packet. Not measured on a Raspberry Pi.
 
 `Analyzer::datagram` takes UDP datagrams a program received itself
 (`Datagram::new`), with the time each came, so the same measurements can be made of live traffic

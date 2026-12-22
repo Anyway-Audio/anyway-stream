@@ -3054,10 +3054,20 @@ impl ReceiveSession {
     /// now on the receiving thread writes a record of every RTP packet
     /// it reads, on every leg and before the legs are merged, into a
     /// ring of `records` records, and the reader returned takes them
-    /// out (give it to a `LiveAnalyzer`, with one `Leg` for each leg of
-    /// this session, in their order). Writing a record takes no lock and
-    /// allocates nothing; when the ring is full the record is dropped
-    /// and counted, and the stream is received as ever.
+    /// out (give it to a `LiveAnalyzer`, with one `LiveLeg` for each leg
+    /// of this session, in their order). Writing a record takes no lock
+    /// and allocates nothing; when the ring is full the record is
+    /// dropped and counted, and the stream is received as ever.
+    ///
+    /// What a packet costs the receiving thread while a tap is read:
+    /// the RTP header read once more (the session reads it for itself
+    /// after), the record's 8 stores, and on a session of two or more
+    /// legs a hash of the whole payload, which the session does not
+    /// otherwise take (measured in `analyzer_tap`'s tests, with the
+    /// figures there). With no tap, or once the reader is dropped: one
+    /// load. A reader that is dropped stops the records at the next
+    /// packet; the ring itself is freed when the next tap is asked for,
+    /// or with the session, never on the receiving thread.
     ///
     /// A record's arrival time is PTP time (`Record::on_ptp`) while the
     /// session is timed by PTP and has its time, and this machine's
@@ -3387,7 +3397,7 @@ pub(crate) mod tests {
     #[cfg(feature = "analyzer")]
     #[test]
     fn a_tap_gives_a_record_of_every_packet_read() {
-        use anyway_analyzer::live::{Leg, LiveAnalyzer, LiveOptions, Stamp};
+        use anyway_analyzer::live::{LiveAnalyzer, LiveLeg, LiveOptions, Stamp};
         let interface = Ipv4Addr::LOCALHOST;
         let mut stream = wide_stream(2);
         stream.destination = Ipv4Addr::new(239, 69, 250, 13);
@@ -3453,7 +3463,7 @@ pub(crate) mod tests {
 
         // A second tap replaces the first, and a live analyzer reads it.
         let second = session.analyzer_tap(64);
-        let leg = Leg {
+        let leg = LiveLeg {
             source: IpAddr::V4(interface),
             destination: IpAddr::V4(stream.destination),
             port: stream.port,
@@ -3463,7 +3473,7 @@ pub(crate) mod tests {
             socket.send_to(&packet(1, sequence), to).unwrap();
         }
         wait(59);
-        assert_eq!(live.poll(), 29);
+        assert_eq!(live.poll(0), 29);
         assert_eq!(reader.pop(), None);
         let report = live.report();
         assert_eq!(report.totals.packets, 29);

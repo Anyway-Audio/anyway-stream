@@ -613,8 +613,8 @@ says what it cannot see that way.
 | `--sdp <FILE>` | none | A session description to hold the streams against; repeatable. SAP announcements in the capture are read without it. |
 | `--capture-clock unknown\|utc\|ptp` | `unknown` | What the capture's timestamps are, used when the capture holds no PTP Sync. |
 | `--utc-offset <SECONDS>` | 37 | PTP time less UTC, with `--capture-clock utc`. |
-| `--strict` | off | Exit status 3 when the worst verdict is WARN, 4 when FAIL. |
-| `--live` | off | Join one stream and measure it as it arrives; runs until Ctrl-C or `--seconds`. |
+| `--strict` | off | Exit status 3 when the worst verdict is WARN, 4 when FAIL. With `--live`: 4 also when the stream stopped, and 3 when no whole window was judged. |
+| `--live` | off | Join one stream and measure it as it arrives, one leg only, without DSCP or time to live (the socket is not asked); runs until Ctrl-C or `--seconds`. |
 | `--seconds <N>` | until Ctrl-C | With `--live`: stop after N seconds. |
 | `--window <SECONDS>` | 10 | With `--live`: the length of a window of the rolling report (2 to 3600). |
 

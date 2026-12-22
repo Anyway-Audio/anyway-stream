@@ -62,6 +62,11 @@ change.
 - `anyway-stream`, feature `analyzer` (off by default):
   `ReceiveSession::analyzer_tap` gives a tap of every packet a session
   reads, for `anyway_analyzer::live` to measure the stream as it runs.
+  A window that was not judged prints "not judged"; a stream that stops
+  is said at once and fails its windows; `--strict` exits 4 when the
+  stream stopped and 3 when no whole window was judged; the report says
+  that one leg only is measured and that DSCP and the time to live are
+  not asked for. A tap whose reader is dropped makes no more records.
   Writing to it takes no lock and allocates nothing.
 - Design, with every check's clause: `docs/design/analyzer.md` in
   Anyway Base. Not yet run on a capture from a real device or one with

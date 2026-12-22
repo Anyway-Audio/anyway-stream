@@ -133,7 +133,7 @@ dependencies = [
 [[package]]
 name = "anyway-analyzer"
 version = "0.1.0-beta.8"
-source = "git+https://github.com/Anyway-Audio/anyway-base?rev=8a6fc9abf54fd64e36bc74149d26cadba8a68091#8a6fc9abf54fd64e36bc74149d26cadba8a68091"
+source = "git+https://github.com/Anyway-Audio/anyway-base?rev=5c20cce6f5cc4558054eae752dd8f9f97cc1165b#5c20cce6f5cc4558054eae752dd8f9f97cc1165b"
 dependencies = [
  "anyway-stream-proto",
  "pcap-file",
