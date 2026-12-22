@@ -286,11 +286,14 @@ that is why 100 ms stays the default.
 This departs from AES67-2023 clause 7.5 (a sender's packets within 17
 packet times of their time, 17 ms at most), which a computer without
 real-time scheduling does not keep: on a loaded Windows desktop without
-it, 5,104 of 4,800,000 wakes for 125 µs packets came later than that
+it (and with another test suite running beside the load), 5,104 of
+4,800,000 wakes for 125 µs packets came later than that
 limit of 2.125 ms in ten minutes, and giving the backlog up at each
 would have been about 8 dropouts a second. With real-time scheduling
-granted the same machine passed it 43 times in ten minutes when idle and
-never when loaded. The figures are
+granted the same machine never passed it when loaded, and passed it 43
+times in ten minutes when idle, on a machine that was not quiet (a
+virtual machine ran beside the measurement), so that figure is to be
+measured again. The figures are
 in [hardware-results.md](hardware-results.md#how-late-a-sending-thread-is-woken).
 A sender does not yet count its late wakes or say when they are frequent.
 
