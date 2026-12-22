@@ -203,8 +203,23 @@ run (except over Wi-Fi on macOS, which hides the card's address;
 `--clock-id` sets one by hand). When the grandmaster changes, a sender
 announces a new version of its stream that names the new one.
 
-Arrival times come from the kernel, on macOS and on Linux. Departure times are still read by the program, which is
-now the larger share of the clock's noise.
+Arrival times come from the kernel, on macOS and on Linux. Departure
+times come from the kernel on Linux, where the network driver says it
+stamps them (`ethtool -T`: `software-transmit`); elsewhere they are read by
+the program around the send, which is then the larger share of the clock's
+noise.
+
+The time followed is taken from the fastest quarter of the packets, both
+ways: a line through the fastest quarter of the last 16 s of Syncs (at
+least 8 of them), and the mean of the same share of the last 16 path
+delays. Queues in switches and in either computer only ever add delay, so
+the fastest packets carry the least of it; and it must be the same share
+both ways. Until 2026-12-22 the average Sync was used with the least path
+delay, which left the time early by half of the average queueing: 25 to 30
+µs under 100 µs of jitter, about 190 µs on 100 Mbit/s links 40 % full of
+bursts ([ptp-comparison-results.md](ptp-comparison-results.md)). A delay
+that differs from one direction to the other is still not seen, by this or
+any clock that measures both ways together.
 
 ## When the machine sleeps
 
@@ -300,6 +315,43 @@ cover the group, the media-level one is read alone (RFC 4570, section 3.1). This
 (on Linux the kernel gave the socket nothing from a second loopback source);
 no routed network with IGMPv3 snooping has been tried, and macOS and Windows
 have been built for but not run.
+
+## When a message left
+
+PTP needs the time an event message (Sync, Delay_Req, Pdelay_Req,
+Pdelay_Resp) left this machine; a Follow_Up or a Pdelay_Resp_Follow_Up
+carries it and is not timed itself. The best stamp there is, is used:
+
+1. The network card's own (Linux, a card with a PTP hardware clock).
+2. The kernel's software stamp (Linux), taken as the driver is handed the
+   packet: `SO_TIMESTAMPING` with `SOF_TIMESTAMPING_TX_SOFTWARE`, read back
+   from the socket's error queue. Most wired drivers give it, and so does
+   loopback. It is used too when a card that stamps misses one, or for a
+   peer on this machine.
+3. The middle of the send call. The packet left somewhere in it. A call
+   that ends late, because the thread lost the processor after the packet
+   had gone, moves this stamp by half as much, and a link delay measured
+   from it by a quarter.
+
+The third is the only one on macOS, iOS and Windows today. Apple
+documents receive stamps only. Windows has transmit stamps
+(`SIO_TIMESTAMPING`, `SIO_GET_TX_TIMESTAMP`), but only with an adapter
+whose driver supports them and with stamping turned on for the adapter;
+they are not used yet.
+
+`PtpService::departure_stamps` counts each kind and gives
+`uncertainty_ns`, half the longest send call among the last 64 departures
+taken the third way. `anyway ptp` says when that happens, and
+`--measure` prints `tx_card`, `tx_kernel`, `tx_middle` and
+`tx_uncertainty_ns`. The offsetScaledLogVariance this clock measures while
+it follows, and announces when it serves, has the send calls' error in it
+where the third way is used; a serving clock that loses the kernel's
+stamps states it again, wider, after 256 sends without one.
+clockAccuracy is announced as unknown unless the host states one; a host
+that does must allow for `uncertainty_ns` itself.
+
+After eight kernel stamps in a row have not come, they are asked for but
+not waited for, and waited for again every 30 s.
 
 ## PTP: where the defaults depart from AES67 and IEEE 1588
 
@@ -455,14 +507,16 @@ How the P2P port works, by clause:
   when it changes, the peer and the interval (and, while answers are
   held after more than one port answered, how many more requests must
   be answered by one); `--measure` adds `link_delay_ns`,
-  `last_link_delay_ns`, `neighbor_rate_ppm`, `pdelay_multiple`,
+  `last_link_delay_ns`, `negative_link_delays`, `neighbor_rate_ppm`, `pdelay_multiple`,
   `pdelay_held` and `pdelay_clean_needed`.
 - `card` (macOS) uses the request-response mechanism only.
 
 How meanLinkDelay is filtered: each exchange gives one link delay.
-One below 0 is taken as 0, since a link cannot have a negative delay:
-such a figure is the error of a software timestamp, often the departure
-stamp taken a little after the message really left. The meanLinkDelay
+One below 0 is used as 0, since a link cannot have a negative delay:
+such a figure is the error of a software timestamp. It is not hidden:
+`PeerDelayStatus::last_link_delay_ns` gives each as it came out and
+`negative_link_delays` counts them (for a request-response path,
+`Status::last_path_delay_ns` and `negative_path_delays`). The meanLinkDelay
 given (portDS, `PeerDelayStatus::mean_link_delay_ns`) is the least of
 the last 16 taken (within at most 128 s), and the follower filters it
 again as it filters a request-response path delay. The least, not the

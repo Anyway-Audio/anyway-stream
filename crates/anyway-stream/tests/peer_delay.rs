@@ -190,6 +190,71 @@ impl Drop for Ptp4l {
     }
 }
 
+/// How much later than it does every send call ends in
+/// [`a_send_call_that_ends_late_does_not_shorten_the_link_ptp4l_measures`].
+const LATE_NS: i64 = 200_000;
+
+/// The defect of 2026-12-22 (CI: `ptp4l: -778 ns`): a departure was taken
+/// as the middle of the send call, so a call that ended late, the packet
+/// long gone, put the Pdelay_Resp's t3 after its arrival and ptp4l's link
+/// delay below zero by a quarter of the lateness. With the kernel's stamps
+/// it does not move; without them it does, and the status says so.
+#[test]
+#[ignore = "needs ptp4l, PTP's ports and a network namespace; set ANYWAY_STREAM_PTP4L_TESTS=1"]
+fn a_send_call_that_ends_late_does_not_shorten_the_link_ptp4l_measures() {
+    if !enabled("ANYWAY_STREAM_PTP4L_TESTS") {
+        return;
+    }
+    let link_by_ptp4l = |withhold: bool| {
+        let ptp4l = Ptp4l::start(if withhold { "late-middle" } else { "late" }, &["-s"]);
+        let mut config = p2p(PtpConfig::prefer(DOMAIN, 100), 0x14);
+        config.profile = PtpProfile::Ieee1588P2P;
+        let ours = start_ours(config);
+        ours.end_sends_late_for_test(LATE_NS);
+        if withhold {
+            ours.withhold_departure_stamps_for_test();
+        }
+        // Eight answers, so that ptp4l's own filter holds none from
+        // before the hooks were set.
+        assert!(
+            until(Duration::from_secs(40), || {
+                let p = ours.status().peer_delay;
+                p.requests_answered >= 12 && p.responses_used >= 4
+            }),
+            "each measures the other:\n{}",
+            ptp4l.output()
+        );
+        let text = ptp4l.pmc("PORT_DATA_SET");
+        let delay: i64 = field(&text, "PORT_DATA_SET", "peerMeanPathDelay")
+            .expect("ptp4l answers")
+            .parse()
+            .unwrap();
+        let seen = (delay, ours.departure_stamps(), ours.status().peer_delay);
+        // A dropped clock's threads end at their next read timeout, and
+        // answer until then: a ptp4l started at once would take that for a
+        // second peer and fault its port for 16 s.
+        drop(ours);
+        std::thread::sleep(Duration::from_secs(1));
+        seen
+    };
+    let (delay, stamps, peer) = link_by_ptp4l(false);
+    eprintln!("kernel stamps: ptp4l's {delay} ns, {stamps:?}, {peer:?}");
+    assert!((0..LATE_NS / 8).contains(&delay), "ptp4l: {delay} ns");
+    assert!(stamps.kernel > 0, "{stamps:?}");
+    assert_eq!((stamps.middle, stamps.uncertainty_ns), (0, None));
+
+    let (delay, stamps, peer) = link_by_ptp4l(true);
+    eprintln!("middle of the call: ptp4l's {delay} ns, {stamps:?}, {peer:?}");
+    // A quarter of the lateness is 50 µs.
+    assert!(delay < -LATE_NS / 8, "ptp4l: {delay} ns");
+    assert_eq!(stamps.kernel, 0, "{stamps:?}");
+    assert!(stamps.uncertainty_ns.unwrap() >= LATE_NS / 2, "{stamps:?}");
+    // This clock's own measurement is as wrong, and shown, not hidden.
+    assert!(peer.last_link_delay_ns.unwrap() < 0, "{peer:?}");
+    assert!(peer.negative_link_delays > 0, "{peer:?}");
+    assert_eq!(peer.mean_link_delay_ns, Some(0), "{peer:?}");
+}
+
 /// The value of `field` in the block `pmc` printed for ptp4l's answer
 /// to a GET of `id`.
 fn field(text: &str, id: &str, field: &str) -> Option<String> {
@@ -310,5 +375,13 @@ fn this_clock_serving_and_ptp4l_following_measure_each_other() {
     let status = ours.status();
     eprintln!("ours: {:?}", status.peer_delay);
     assert!(measured, "this clock measured ptp4l's answers");
+    let delay: i64 = field(&text, "PORT_DATA_SET", "peerMeanPathDelay")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((0..1_000_000).contains(&delay), "ptp4l: {delay} ns");
+    let stamps = ours.departure_stamps();
+    eprintln!("{stamps:?}");
+    assert_eq!((stamps.card, stamps.middle), (0, 0), "{stamps:?}");
     assert!(status.peer_delay.requests_answered >= 1);
 }

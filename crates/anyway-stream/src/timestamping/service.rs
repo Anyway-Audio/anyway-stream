@@ -20,6 +20,12 @@ use crate::follower::SyncMeasurement;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) const TX_STAMP_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(20);
 
+/// How long the kernel's own stamp is waited for while the card's are not:
+/// 1 ms. It is taken as the driver is handed the packet, most often within
+/// the send call.
+#[cfg(target_os = "linux")]
+const KERNEL_STAMP_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1);
+
 /// The card's time is given as the media clock only while it agrees with
 /// the time followed within this: 10 µs (it is steered to that time; more
 /// is a servo settling, or a step not yet taken).
@@ -145,11 +151,49 @@ pub(crate) enum ArrivalTime {
 pub(crate) enum DepartureTime {
     /// The card's stamp, on the local clock.
     Card(i64),
-    /// The software stamp of the send (fallen back, or to a master on this
-    /// machine).
-    Software,
-    /// No stamp: counted.
-    Missed,
+    /// To be timed in software (fallen back, or to a master on this
+    /// machine): by the kernel's stamp, on the wall clock, if it came, else
+    /// by the middle of the send call.
+    Software(Option<i64>),
+    /// No stamp from the card: counted. The kernel's, if it came.
+    Missed(Option<i64>),
+}
+
+/// The stamps that came for one departure.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Stamps {
+    /// The card's, on its clock.
+    hardware_ns: Option<i64>,
+    /// The kernel's, on the wall clock.
+    software_ns: Option<i64>,
+}
+
+/// Gathers the stamps of departure `key` from `next` (one off the error
+/// queue, or `None` when no more came in time), until the card's has come,
+/// or, with `card` false, the first. The kernel gives its own first.
+#[cfg(target_os = "linux")]
+fn gather(
+    keys: &mut TxKeys,
+    key: u32,
+    card: bool,
+    mut next: impl FnMut() -> Option<super::linux::TxStamp>,
+) -> Stamps {
+    let mut found = Stamps::default();
+    while let Some(stamp) = next() {
+        if stamp.key != key {
+            // An older departure's, late: passed over.
+            keys.stamped(stamp.key);
+            continue;
+        }
+        found.software_ns = found.software_ns.or(stamp.software_ns);
+        found.hardware_ns = stamp.hardware_ns;
+        if !card || found.hardware_ns.is_some() {
+            keys.stamped(key);
+            return found;
+        }
+    }
+    keys.give_up(key);
+    found
 }
 
 /// One direction's run of failures: heals tried in it (0: none yet), and
@@ -576,25 +620,27 @@ impl Hardware {
     ) -> DepartureTime {
         let fallen = self.fallen_back.load(Ordering::Relaxed);
         if fallen && !self.probe_due.swap(false, Ordering::Relaxed) {
-            self.drain(socket, keys);
-            return DepartureTime::Software;
+            // The kernel's stamp alone.
+            let stamps = self.wait_stamp(socket, keys, key, false);
+            return DepartureTime::Software(stamps.software_ns);
         }
-        let stamp = self.wait_stamp(socket, keys, key);
+        let stamps = self.wait_stamp(socket, keys, key, true);
         if fallen {
-            self.tx_probe_ok.store(stamp.is_some(), Ordering::Relaxed);
-            return DepartureTime::Software;
+            self.tx_probe_ok
+                .store(stamps.hardware_ns.is_some(), Ordering::Relaxed);
+            return DepartureTime::Software(stamps.software_ns);
         }
         if to_local_master {
             self.tx_local_software.fetch_add(1, Ordering::Relaxed);
-            return DepartureTime::Software;
+            return DepartureTime::Software(stamps.software_ns);
         }
-        let Some(raw) = stamp else {
+        let Some(raw) = stamps.hardware_ns else {
             self.tx_missed.fetch_add(1, Ordering::Relaxed);
             if self.tx_in_a_row.fetch_add(1, Ordering::Relaxed) + 1 >= HEAL_AFTER {
                 self.tx_in_a_row.store(0, Ordering::Relaxed);
                 self.failed(true);
             }
-            return DepartureTime::Missed;
+            return DepartureTime::Missed(stamps.software_ns);
         };
         self.tx_in_a_row.store(0, Ordering::Relaxed);
         self.tx_run.clear();
@@ -603,37 +649,30 @@ impl Hardware {
                 self.tx_stamped.fetch_add(1, Ordering::Relaxed);
                 DepartureTime::Card(local)
             }
-            _ => DepartureTime::Missed,
+            _ => DepartureTime::Missed(stamps.software_ns),
         }
     }
 
-    /// The card's stamp of departure `key`, if it comes in time.
+    /// The stamps of departure `key`: the card's, with the kernel's that
+    /// came before it, or with `card` false the kernel's alone.
     #[cfg(target_os = "linux")]
-    fn wait_stamp(&self, socket: &UdpSocket, keys: &mut TxKeys, key: u32) -> Option<i64> {
-        let deadline = std::time::Instant::now() + TX_STAMP_TIMEOUT;
-        loop {
+    fn wait_stamp(&self, socket: &UdpSocket, keys: &mut TxKeys, key: u32, card: bool) -> Stamps {
+        let timeout = if card {
+            TX_STAMP_TIMEOUT
+        } else {
+            KERNEL_STAMP_TIMEOUT
+        };
+        let deadline = std::time::Instant::now() + timeout;
+        gather(keys, key, card, || {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
-            match super::linux::tx_stamp(socket, left) {
-                Ok(Some(stamp)) if stamp.key == key => {
-                    keys.stamped(key);
-                    return stamp.hardware_ns;
-                }
-                // An older departure's, late: passed over.
-                Ok(Some(stamp)) => {
-                    keys.stamped(stamp.key);
-                }
-                Ok(None) | Err(_) => {
-                    keys.give_up(key);
-                    return None;
-                }
-            }
-        }
+            super::linux::tx_stamp(socket, left).ok().flatten()
+        })
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn wait_stamp(&self, _socket: &UdpSocket, keys: &mut TxKeys, key: u32) -> Option<i64> {
+    fn wait_stamp(&self, _socket: &UdpSocket, keys: &mut TxKeys, key: u32, _card: bool) -> Stamps {
         keys.give_up(key);
-        None
+        Stamps::default()
     }
 
     /// Reads and discards the departures' stamps waiting on `socket`.
@@ -1321,7 +1360,7 @@ pub(crate) mod tests {
             let key = keys.sent(1, n as u16, true);
             times.push(hardware.departure_time(&socket, &mut keys, key, 0, false));
         }
-        assert!(times.iter().all(|t| *t == DepartureTime::Missed));
+        assert!(times.iter().all(|t| *t == DepartureTime::Missed(None)));
         let status = hardware.status();
         assert!(status.fallen_back);
         assert_eq!(status.tx_missed, 2 * HEAL_AFTER as u64);
@@ -1330,7 +1369,7 @@ pub(crate) mod tests {
         let started = std::time::Instant::now();
         assert_eq!(
             hardware.departure_time(&socket, &mut keys, key, 0, false),
-            DepartureTime::Software
+            DepartureTime::Software(None)
         );
         assert!(started.elapsed() < TX_STAMP_TIMEOUT);
         // Fallen back for departures, stamped arrivals alone do not put the
@@ -1345,7 +1384,7 @@ pub(crate) mod tests {
         let key = keys.sent(1, 100, true);
         assert_eq!(
             hardware.departure_time(&socket, &mut keys, key, 0, true),
-            DepartureTime::Software
+            DepartureTime::Software(None)
         );
         assert_eq!(hardware.status().tx_local_software, 1);
     }
@@ -1466,7 +1505,8 @@ pub(crate) mod tests {
                 // Missed, until (in `auto`) fallen back to software stamps.
                 let fallen = hardware.status().fallen_back;
                 assert!(
-                    time == DepartureTime::Missed || (fallen && time == DepartureTime::Software),
+                    time == DepartureTime::Missed(None)
+                        || (fallen && time == DepartureTime::Software(None)),
                     "{time:?}"
                 );
                 if n % 2 == 1 {
@@ -1595,5 +1635,40 @@ pub(crate) mod tests {
             arrive(&hardware, &state, 375_000_000, true, OTHER),
             ArrivalTime::At(_)
         ));
+    }
+
+    /// With both asked for, the kernel's stamp comes first and the card's
+    /// after it: the card's is waited for, the kernel's kept beside it,
+    /// for when the card gives none.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_kernels_stamp_stands_by_for_the_cards() {
+        use crate::timestamping::linux::TxStamp;
+        let stamp = |key, hardware_ns, software_ns| TxStamp {
+            key,
+            hardware_ns,
+            software_ns,
+        };
+        let run = |card, stamps: &[TxStamp]| {
+            let mut keys = TxKeys::default();
+            keys.sent(0, 1, true);
+            let key = keys.sent(0, 2, true);
+            let mut stamps = stamps.iter().copied();
+            let found = gather(&mut keys, key, card, || stamps.next());
+            // Taken off the list, come or not.
+            assert_eq!(keys.stamped(key), None);
+            (found.hardware_ns, found.software_ns, stamps.count())
+        };
+        let (late, sw, hw) = (
+            stamp(0, Some(5), None),
+            stamp(1, None, Some(70)),
+            stamp(1, Some(9), None),
+        );
+        assert_eq!(run(true, &[late, sw, hw]), (Some(9), Some(70), 0));
+        assert_eq!(run(true, &[hw]), (Some(9), None, 0));
+        assert_eq!(run(true, &[late, sw]), (None, Some(70), 0));
+        // The kernel's alone: the card's, if it comes, is left for the next.
+        assert_eq!(run(false, &[sw, hw]), (None, Some(70), 1));
+        assert_eq!(run(false, &[]), (None, None, 0));
     }
 }
