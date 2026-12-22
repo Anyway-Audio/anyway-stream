@@ -1,0 +1,412 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Chase Fiore
+
+# Anyway Stream's facts for SMPTE ST 2110-30:2025. docs/conformance/st2110-30.md is made
+# from this file and the departure registry: change this, then run
+#   UPDATE_STATEMENTS=1 cargo test -p anyway-stream --test conformance_statement
+#
+# The standard has no form of its own: a number is a clause's, and the
+# letter after it is ours. The features are in our own words: the standard
+# is copyrighted, so its text is never copied here. The kinds of evidence
+# are explained in aes67.toml. A requirement that only the code shows is
+# answered "unverified" here.
+standard = "st2110-30"
+form = "ST 2110-30:2025 clauses 6 and 7, as the standard has no form of its own: each number is a clause's, and the letter after it is ours"
+scope = [
+  "**Covers:** `anyway send` and `anyway receive`, and the library `anyway-stream` under them, for L16 and L24.",
+  "**Leaves out:** `anyway card` and the sound-card bridges, runs with no PTP (`receive --stream-clock`, `send --free-run`), and ST 2110-10 beyond the clauses this standard names: ST 2110-10 has no statement yet.",
+  "**PTP:** as delivered the clock runs AES67's media profile. `--ptp-profile st2059-2` gives the profile ST 2110 systems use ([st2059-2.md](st2059-2.md)); no setting here turns it on by itself.",
+  "**How to give strict:** `--conformance strict`, or `--conformance anyway,st2110-30=strict`: a setting starts with a level.",
+  "**Hardware:** one device has been tried, a Dante AVIO, which is an AES67 device, at 48 kHz, L24, 1 ms and 2 channels. No other maker's ST 2110 device has been tried.",
+]
+
+[[identification]]
+item = "Supplier"
+answer = "Anyway Audio"
+
+[[identification]]
+item = "Contact"
+answer = "https://github.com/Anyway-Audio/anyway-stream/issues"
+
+[[identification]]
+item = "Implementation and version"
+answer = "Anyway Stream 0.1.0-beta.8: the `anyway` command and the `anyway-stream` library"
+
+[[identification]]
+item = "Systems"
+answer = "Linux (x86-64, aarch64), macOS (Apple silicon), Windows"
+
+[[identification]]
+item = "Protocol"
+answer = "SMPTE ST 2110-30:2025"
+
+[[section]]
+clause = "6.1"
+title = "Clocks, timestamps and sampling rates"
+
+[[section.statement]]
+id = "6.1-a"
+level = "shall"
+feature = "The media clock and the RTP clock run at the sampling rate, with an offset of zero"
+answer = "yes"
+evidence = [
+  "test:frames_and_time_agree",
+  "base:anyway-stream-proto l16_and_l24_writer_text_is_unchanged",
+  "ci:SDPoker over every shape",
+]
+
+[[section.statement]]
+id = "6.1-b"
+level = "shall"
+feature = "A receiver reads that relation from the description"
+answer = "yes"
+evidence = [
+  "test:a_direct_stream_is_still_played_by_ptp_at_its_offset",
+  "hardware:docs/hardware-results.md#tried-against-hardware a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels",
+]
+note = "An offset other than zero, which AES67 devices send, is taken too"
+
+[[section.statement]]
+id = "6.1-c"
+level = "shall"
+feature = "Timestamps go up in regular steps of the packet time (ST 2110-10 7.7.1)"
+answer = "yes"
+evidence = [
+  "test:after_a_stall_the_sequence_skips_as_far_as_the_timestamp",
+  "ci:Sender timing at 125 µs",
+]
+note = "After a stall the sequence number skips as far as the timestamp, so a receiver sees loss and not a jump"
+
+[[section.statement]]
+id = "6.1-d"
+level = "shall"
+feature = "Timestamps say when the audio was sampled (ST 2110-10 7.5)"
+answer = "partial"
+evidence = ["test:packets_carry_the_audio_and_count_up"]
+note = "Kept for audio made or played here. For a sound card's input the card's own delay is not measured: `--capture-delay-ms` gives it by hand, and without it every timestamp is late by that much"
+
+[[section.statement]]
+id = "6.1-e"
+level = "shall"
+feature = "48 kHz, sent and received"
+answer = "yes"
+evidence = [
+  "test:streams_at_48_khz_are_sent_and_received_exact",
+  "hardware:docs/hardware-results.md#tried-against-hardware a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels",
+]
+
+[[section.statement]]
+id = "6.1-f"
+level = "should"
+feature = "44.1 kHz, 96 kHz or both"
+answer = "yes"
+value = "both"
+evidence = [
+  "test:streams_at_44_1_khz_are_sent_and_received_exact",
+  "test:streams_at_96_khz_are_sent_and_received_exact",
+]
+note = "On loopback only"
+
+[[section.statement]]
+id = "6.1-g"
+level = "information"
+feature = "Rates outside the standard"
+value = "88.2, 176.4 and 192 kHz are sent and received too, and are outside this statement"
+
+[[section]]
+clause = "6.2.1"
+title = "What it takes from AES67"
+
+[[section.statement]]
+id = "6.2.1-a"
+level = "shall"
+feature = "Streams and their descriptions keep to AES67"
+answer = "partial"
+evidence = ["ci:SDPoker over every shape"]
+note = "As far as the AES67 statement goes ([aes67.md](aes67.md)): it has open requirements, as delivered and under strict"
+
+[[section.statement]]
+id = "6.2.1-b"
+level = "information"
+feature = "SIP and other ways to connect"
+value = "no SIP, which the standard does not ask for. SAP, RAVENNA's listing, HTTP, RTSP, or a file"
+
+[[section.statement]]
+id = "6.2.1-c"
+level = "shall"
+feature = "A sender's encodings at each rate (AES67 7.1)"
+answer = "yes"
+value = "L16 and L24"
+evidence = [
+  "test:streams_at_48_khz_are_sent_and_received_exact",
+  "test:streams_at_96_khz_are_sent_and_received_exact",
+  "test:streams_at_44_1_khz_are_sent_and_received_exact",
+]
+
+[[section.statement]]
+id = "6.2.1-d"
+level = "shall"
+feature = "A receiver's encodings at each rate (AES67 7.1)"
+answer = "yes"
+value = "L16 and L24"
+evidence = [
+  "test:every_combination_of_table_3_is_received_exact",
+  "test:level_a_l16_streams_are_received_exact",
+  "test:l16_at_44_1_khz_in_1_ms_packets_is_received_exact_at_every_count_to_8",
+]
+
+[[section.statement]]
+id = "6.2.1-e"
+level = "shall"
+feature = "A receiver holds at least 3 packet times (AES67 7.5)"
+answer = "yes"
+evidence = ["test:packets_up_to_20_packet_times_out_of_place_at_125_us_are_all_placed"]
+note = "Tested at 125 µs on a receiver timed from the stream's packets, not on one timed by PTP"
+
+[[section.statement]]
+id = "6.2.1-f"
+level = "should"
+feature = "A receiver holds 20 packet times, or 20 ms if less (AES67 7.5)"
+answer = "yes"
+evidence = ["test:packets_up_to_20_packet_times_out_of_place_at_125_us_are_all_placed"]
+note = "As 6.2.1-e"
+
+[[section.statement]]
+id = "6.2.1-g"
+level = "shall"
+feature = "A sender is never early or late by more than 17 packet times, or 17 ms where that is less (AES67 7.5)"
+answer = "partial"
+evidence = ["ci:Sender timing at 125 µs"]
+note = "Kept while the sending thread is woken in time: shown at 125 µs on Linux with real-time scheduling. Woken late, it sends every packet that is due, up to 100 ms late. Strict does not change this yet"
+
+[[section.statement]]
+id = "6.2.1-h"
+level = "should"
+feature = "A sender keeps within 1 packet time (AES67 7.5)"
+answer = "partial"
+note = "At 1 ms on Linux with real-time scheduling: 0.08 ms at worst in an hour. Not without it, and never measured at 125 µs on a quiet machine"
+
+[[section.statement]]
+id = "6.2.1-i"
+level = "shall"
+feature = "A sender's datagrams are at most 1,460 octets of UDP (ST 2110-10 6.3)"
+answer = "yes"
+evidence = ["test:formats_that_are_not_sent_are_refused_with_a_reason"]
+note = "At most 1,440 bytes of audio, the 12 of RTP and the 8 of UDP: a format over it is refused before anything is sent"
+
+[[section.statement]]
+id = "6.2.1-j"
+level = "shall"
+feature = "A receiver takes datagrams of up to that size (ST 2110-10 6.3)"
+answer = "yes"
+evidence = ["test:a_long_datagram_is_taken_whole_or_refused_never_cut"]
+note = "Up to 8,960 octets"
+
+[[section.statement]]
+id = "6.2.1-k"
+level = "shall"
+feature = "No IP fragment leaves the sender (ST 2110-10 6.3)"
+answer = "unverified"
+note = "The largest packet is 1,480 bytes with its IP header, which fits the usual 1,500. The interface's own limit is not checked, and no capture has shown it"
+
+[[section]]
+clause = "6.2.2"
+title = "Channel order"
+
+[[section.statement]]
+id = "6.2.2-a"
+level = "shall"
+feature = "A channel order, when it is signalled, is in the syntax of RFC 3190"
+answer = "yes"
+evidence = [
+  "base:anyway-stream-proto the_examples_of_clause_6_2_2_read_and_write_back",
+  "ci:SDPoker over every shape",
+]
+note = "`send --channel-order`. None is written by default"
+
+[[section.statement]]
+id = "6.2.2-b"
+level = "should"
+feature = "Its convention is SMPTE2110"
+answer = "yes"
+evidence = [
+  "base:anyway-stream-proto the_examples_of_clause_6_2_2_read_and_write_back",
+  "test:send_declares_a_channel_order_and_the_timestamp_mode_when_asked",
+]
+
+[[section.statement]]
+id = "6.2.2-c"
+level = "shall"
+feature = "The symbols, sizes and orders of table 1"
+answer = "yes"
+evidence = [
+  "base:anyway-stream-proto every_symbol_of_table_1_reads_back_as_written_with_its_channel_count",
+  "base:anyway-stream-proto a_malformed_channel_order_is_refused_with_its_reason",
+]
+
+[[section.statement]]
+id = "6.2.2-d"
+level = "shall"
+feature = "Undefined groups are U and two digits"
+answer = "yes"
+evidence = ["base:anyway-stream-proto an_undefined_group_is_of_1_to_64_channels"]
+
+[[section.statement]]
+id = "6.2.2-e"
+level = "shall"
+feature = "With no channel order, or for channels it does not cover, channels are read as Undefined"
+answer = "yes"
+evidence = ["base:anyway-stream-proto channels_not_declared_are_undefined"]
+note = "The library gives the groups; the `anyway` command plays channels by number and shows no groups"
+
+[[section]]
+clause = "7, table 2"
+title = "Levels of a sender"
+note = "Level A is asked of every sender. The others bind only where a level is claimed. Each level is sent on loopback at its least and its most channels with sender and receiver timed by PTP, and at every count timed from the stream's packets."
+
+[[section.statement]]
+id = "7-SA"
+level = "shall"
+feature = "Level A: 48 kHz, 1 ms, 1 to 8 channels"
+answer = "yes"
+evidence = [
+  "test:level_a_l24_streams_of_1_to_8_channels_are_received_exact",
+  "test:every_combination_of_table_3_is_received_exact",
+  "ci-test:every_level_is_sent_and_received_exact_when_timed_by_st_2059_2_ptp in PTP between two processes, on loopback",
+  "hardware:docs/hardware-results.md#tried-against-hardware a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels",
+]
+note = "Hardware at 2 channels"
+
+[[section.statement]]
+id = "7-SAX"
+level = "may"
+feature = "Level AX: 96 kHz, 1 ms, 1 to 4"
+answer = "yes"
+evidence = [
+  "test:every_combination_of_table_3_is_received_exact",
+  "ci-test:every_level_is_sent_and_received_exact_when_timed_by_st_2059_2_ptp in PTP between two processes, on loopback",
+]
+
+[[section.statement]]
+id = "7-SB"
+level = "may"
+feature = "Level B: 48 kHz, 125 µs, 1 to 8"
+answer = "yes"
+evidence = [
+  "test:every_combination_of_table_3_is_received_exact",
+  "ci-test:every_level_is_sent_and_received_exact_when_timed_by_st_2059_2_ptp in PTP between two processes, on loopback",
+]
+note = "Its timing: 6.2.1-g"
+
+[[section.statement]]
+id = "7-SBX"
+level = "may"
+feature = "Level BX: 96 kHz, 125 µs, 1 to 8"
+answer = "yes"
+evidence = [
+  "test:every_combination_of_table_3_is_received_exact",
+  "ci-test:every_level_is_sent_and_received_exact_when_timed_by_st_2059_2_ptp in PTP between two processes, on loopback",
+]
+note = "Its timing: 6.2.1-g"
+
+[[section.statement]]
+id = "7-SC"
+level = "may"
+feature = "Level C: 48 kHz, 125 µs, 9 to 64"
+answer = "yes"
+evidence = [
+  "test:level_c_and_cx_streams_of_up_to_64_and_32_channels_are_exact",
+  "test:every_combination_of_table_3_is_received_exact",
+  "ci-test:every_level_is_sent_and_received_exact_when_timed_by_st_2059_2_ptp in PTP between two processes, on loopback",
+]
+note = "Its timing: 6.2.1-g"
+
+[[section.statement]]
+id = "7-SCX"
+level = "may"
+feature = "Level CX: 96 kHz, 125 µs, 9 to 32"
+answer = "yes"
+evidence = [
+  "test:level_c_and_cx_streams_of_up_to_64_and_32_channels_are_exact",
+  "test:every_combination_of_table_3_is_received_exact",
+  "ci-test:every_level_is_sent_and_received_exact_when_timed_by_st_2059_2_ptp in PTP between two processes, on loopback",
+]
+note = "Its timing: 6.2.1-g"
+
+[[section]]
+clause = "7, table 3"
+title = "Levels of a receiver"
+note = "A receiver at a level takes every combination of that level's rows. Each of the 108 is received bit for bit, in L24 and in L16, timed from the stream's packets; with PTP, the ends of each row."
+
+[[section.statement]]
+id = "7-RA"
+level = "shall"
+feature = "Level A"
+answer = "yes"
+evidence = [
+  "test:level_a_l24_streams_of_1_to_8_channels_are_received_exact",
+  "test:every_combination_of_table_3_is_received_exact",
+  "ci-test:every_level_is_sent_and_received_exact_when_timed_by_st_2059_2_ptp in PTP between two processes, on loopback",
+  "hardware:docs/hardware-results.md#tried-against-hardware a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels",
+]
+note = "Hardware at 2 channels"
+
+[[section.statement]]
+id = "7-RAX"
+level = "may"
+feature = "Level AX"
+answer = "yes"
+evidence = [
+  "test:every_combination_of_table_3_is_received_exact",
+  "ci-test:every_level_is_sent_and_received_exact_when_timed_by_st_2059_2_ptp in PTP between two processes, on loopback",
+]
+
+[[section.statement]]
+id = "7-RB"
+level = "may"
+feature = "Level B"
+answer = "yes"
+evidence = [
+  "test:every_combination_of_table_3_is_received_exact",
+  "ci-test:every_level_is_sent_and_received_exact_when_timed_by_st_2059_2_ptp in PTP between two processes, on loopback",
+]
+
+[[section.statement]]
+id = "7-RBX"
+level = "may"
+feature = "Level BX"
+answer = "yes"
+evidence = [
+  "test:every_combination_of_table_3_is_received_exact",
+  "ci-test:every_level_is_sent_and_received_exact_when_timed_by_st_2059_2_ptp in PTP between two processes, on loopback",
+]
+
+[[section.statement]]
+id = "7-RC"
+level = "may"
+feature = "Level C"
+answer = "yes"
+evidence = [
+  "test:level_c_and_cx_streams_of_up_to_64_and_32_channels_are_exact",
+  "test:every_combination_of_table_3_is_received_exact",
+  "ci-test:every_level_is_sent_and_received_exact_when_timed_by_st_2059_2_ptp in PTP between two processes, on loopback",
+]
+
+[[section.statement]]
+id = "7-RCX"
+level = "may"
+feature = "Level CX"
+answer = "yes"
+evidence = [
+  "test:level_c_and_cx_streams_of_up_to_64_and_32_channels_are_exact",
+  "test:every_combination_of_table_3_is_received_exact",
+  "ci-test:every_level_is_sent_and_received_exact_when_timed_by_st_2059_2_ptp in PTP between two processes, on loopback",
+]
+
+[[section.statement]]
+id = "7-a"
+level = "should"
+feature = "The levels are stated with the claim"
+answer = "yes"
+value = "sender and receiver: A, AX, B, BX, C and CX. Beyond level A on loopback only"
+evidence = ["doc:docs/st2110-30.md"]

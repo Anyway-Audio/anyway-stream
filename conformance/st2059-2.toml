@@ -1,0 +1,361 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Chase Fiore
+
+# Anyway Stream's facts for SMPTE ST 2059-2:2021. docs/conformance/st2059-2.md is made
+# from this file and the departure registry: change this, then run
+#   UPDATE_STATEMENTS=1 cargo test -p anyway-stream --test conformance_statement
+#
+# The standard has no form of its own: a number is a clause's, and the
+# letter after it is ours. The features are in our own words: the standard
+# is copyrighted, so its text is never copied here. The kinds of evidence
+# are explained in aes67.toml. A requirement that only the code shows is
+# answered "unverified" here.
+standard = "st2059-2"
+form = "ST 2059-2:2021 clause 6, as the standard has no form of its own: each number is a clause's, and the letter after it is ours"
+scope = [
+  "**Only following.** Anyway Stream never serves under this profile, so what the standard asks of a leader or grandmaster is answered n/a. A clock it serves under another profile is not an ST 2059-2 grandmaster, and is not offered as one.",
+  "**Only when chosen:** every answer is for `--ptp-profile st2059-2` (`anyway ptp`, `receive` and `send`). As delivered the clock runs AES67's media profile.",
+  "**Leaves out:** `anyway ptp sys`, and `anyway card`, which does not take this profile.",
+  "**How to give strict:** only `--conformance strict`. This version refuses strict for this standard alone, because four AES67 defaults switch together with a PTP one. It does not choose the profile.",
+  "**Tried against:** Anyway Stream's own clock, on loopback, and simulated leaders. No ST 2059-2 grandmaster has ever been followed.",
+]
+
+[[identification]]
+item = "Supplier"
+answer = "Anyway Audio"
+
+[[identification]]
+item = "Contact"
+answer = "https://github.com/Anyway-Audio/anyway-stream/issues"
+
+[[identification]]
+item = "Implementation and version"
+answer = "Anyway Stream 0.1.0-beta.8: the `anyway` command and the `anyway-stream` library"
+
+[[identification]]
+item = "Systems"
+answer = "Linux (x86-64, aarch64), macOS (Apple silicon), Windows"
+
+[[identification]]
+item = "Protocol"
+answer = "SMPTE ST 2059-2:2021"
+
+[[untied]]
+departure = "stream.card-profile"
+why = "`anyway card` is outside this statement: it refuses this profile"
+
+[[section]]
+clause = "6.1 to 6.4"
+title = "The profile and its mechanisms"
+
+[[section.statement]]
+id = "6.1-a"
+level = "shall"
+feature = "The profile's identifier"
+answer = "yes"
+evidence = ["ci-test:pmc_reads_an_st_2059_2_follower in PTP management, against linuxptp's pmc"]
+
+[[section.statement]]
+id = "6.2-a"
+level = "shall"
+feature = "The best master clock algorithm of IEEE 1588-2008 9.3.2 to 9.3.4"
+answer = "partial"
+evidence = [
+  "test:figure_34_two_grandmasters_each_step_decides_in_order",
+  "test:figure_35_steps_removed_more_than_one_apart",
+  "test:the_qualification_window_is_four_stated_intervals_without_a_floor",
+]
+note = "Clocks are compared and qualify as it says. A better master that has qualified waits for its first Sync before it is followed, and one that announces and sends no Sync is left out of the choice for 10 to 60 s while another is known. Records of masters not chosen are kept, which 9.3.2.3 does not allow"
+
+[[section.statement]]
+id = "6.3-a"
+level = "shall"
+feature = "The management mechanism of IEEE 1588-2008 15.2"
+answer = "yes"
+value = "reading; nothing can be set"
+evidence = [
+  "ci-test:pmc_reads_an_st_2059_2_follower in PTP management, against linuxptp's pmc",
+  "test:null_management_set_and_command_are_answered_not_refused",
+]
+departures = ["ptp.management-off", "ptp.sys-no-management"]
+
+[[section.statement]]
+id = "6.4-a"
+level = "shall"
+feature = "Delay request-response by default"
+answer = "yes"
+evidence = [
+  "ci-test:an_st_2059_2_follower_locks_in_domain_127_and_loses_the_master_after_3_to_4_announce_intervals in PTP between two processes, on loopback",
+  "test:the_delay_mechanism_is_the_profiles_unless_asked",
+]
+
+[[section.statement]]
+id = "6.4-b"
+level = "may"
+feature = "Peer delay too"
+answer = "unverified"
+note = "`--ptp-delay-mechanism p2p` is taken, and no test runs it with this profile"
+
+[[section]]
+clause = "6.5"
+title = "Attribute values"
+
+[[section.statement]]
+id = "6.5.1-a"
+level = "shall"
+feature = "What the profile does not name has IEEE 1588-2008's defaults"
+answer = "unverified"
+note = "No test names them as a set"
+
+[[section.statement]]
+id = "6.5.2-a"
+level = "shall"
+feature = "priority1 and priority2 are 128 unless set, and can be 0 to 255"
+answer = "no"
+note = "This clock, which only follows, reports 255 for both, and they cannot be set. They weigh nothing while it does not serve"
+
+[[section.statement]]
+id = "6.5.2-b"
+level = "shall"
+feature = "domainNumber 127 unless set, from 0 to 127"
+answer = "yes"
+evidence = [
+  "ci-test:pmc_reads_an_st_2059_2_follower in PTP management, against linuxptp's pmc",
+  "test:the_profiles_say_their_defaults",
+]
+
+[[section.statement]]
+id = "6.5.2-c"
+level = "should"
+feature = "slaveOnly for a clock not meant to lead"
+answer = "yes"
+evidence = [
+  "ci-test:pmc_reads_an_st_2059_2_follower in PTP management, against linuxptp's pmc",
+  "test:a_service_asked_to_serve_under_st_2059_2_does_not_start",
+]
+
+[[section.statement]]
+id = "6.5.2-d"
+level = "shall"
+feature = "logAnnounceInterval -3 to +1"
+answer = "partial"
+evidence = [
+  "test:a_master_is_lost_three_to_four_stated_intervals_after_its_last_announce",
+  "test:the_qualification_window_is_four_stated_intervals_without_a_floor",
+]
+note = "Followed over the whole range, as the master states it. This clock's own value, 0, cannot be set"
+
+[[section.statement]]
+id = "6.5.2-e"
+level = "shall"
+feature = "announceReceiptTimeout 3 unless set"
+answer = "yes"
+evidence = [
+  "ci-test:pmc_reads_an_st_2059_2_follower in PTP management, against linuxptp's pmc",
+  "ci-test:an_st_2059_2_follower_locks_in_domain_127_and_loses_the_master_after_3_to_4_announce_intervals in PTP between two processes, on loopback",
+]
+
+[[section.statement]]
+id = "6.5.2-f"
+level = "shall"
+feature = "announceReceiptTimeout can be set from 2 to 10"
+answer = "no"
+note = "`--ptp-announce-timeout` is refused under this profile"
+
+[[section.statement]]
+id = "6.5.2-g"
+level = "shall"
+feature = "logSyncInterval -7 to -1"
+answer = "partial"
+evidence = [
+  "test:estimates_drift_at_every_sync_rate_of_the_st_2059_2_profile",
+  "test:the_fastest_profile_rate_with_every_sync_twice_is_never_dropped",
+]
+note = "Followed at every rate, in simulation. This clock's own value cannot be set"
+
+[[section.statement]]
+id = "6.5.2-h"
+level = "shall"
+feature = "With peer delay, a Pdelay_Req at the Sync interval unless set, and up to 32 times slower"
+answer = "no"
+note = "One a second unless set, 8 times slower than the profile's default, and it cannot be set faster (`--ptp-pdelay-interval` is 0 to 5)"
+
+[[section.statement]]
+id = "6.5.2-i"
+level = "shall"
+feature = "A transparent clock's values"
+answer = "n/a"
+note = "Not a transparent clock"
+
+[[section.statement]]
+id = "6.5.3-a"
+level = "shall"
+feature = "Delay_Req as often as the leader allows, and no more"
+answer = "partial"
+evidence = [
+  "test:delay_req_intervals_stated_and_not",
+  "test:a_master_allowing_one_delay_req_in_32_s_is_asked_no_more_often",
+]
+note = "At most 8 a second. Until the first answer comes it asks every second, also of a leader that allows fewer"
+
+[[section.statement]]
+id = "6.5.4-a"
+level = "shall"
+feature = "A grandmaster's quality, averaging time and traceable flag"
+answer = "n/a"
+note = "It never serves under this profile"
+
+[[section.statement]]
+id = "6.5.5-a"
+level = "shall"
+feature = "A grandmaster's timeSource"
+answer = "n/a"
+note = "It never serves under this profile"
+
+[[section]]
+clause = "6.6 to 6.8"
+title = "Clocks"
+
+[[section.statement]]
+id = "6.6-a"
+level = "shall"
+feature = "One-step and two-step leaders are followed"
+answer = "yes"
+evidence = [
+  "test:locks_exactly_on_a_clean_link",
+  "test:the_fastest_profile_rate_with_every_sync_twice_is_never_dropped",
+]
+note = "One-step in simulation only"
+
+[[section.statement]]
+id = "6.7.1-a"
+level = "shall"
+feature = "A grandmaster within 5 ppm"
+answer = "n/a"
+note = "It never serves under this profile"
+
+[[section.statement]]
+id = "6.7.2-a"
+level = "shall"
+feature = "A follower matches any grandmaster that is within 5 ppm"
+answer = "yes"
+evidence = ["test:estimates_drift_at_every_sync_rate_of_the_st_2059_2_profile"]
+note = "In simulation, 23 ppm apart"
+
+[[section.statement]]
+id = "6.8-a"
+level = "shall"
+feature = "An ordinary clock"
+answer = "yes"
+evidence = [
+  "ci-test:pmc_reads_a_serving_clock in PTP management, against linuxptp's pmc",
+  "ci-test:pmc_reads_an_st_2059_2_follower in PTP management, against linuxptp's pmc",
+]
+
+[[section.statement]]
+id = "6.8-b"
+level = "may"
+feature = "Boundary clocks and end-to-end transparent clocks in the path"
+answer = "unverified"
+note = "Corrections are added; no such clock has been in the path of this one"
+
+[[section]]
+clause = "6.9"
+title = "Transport"
+
+[[section.statement]]
+id = "6.9-a"
+level = "shall"
+feature = "UDP over IPv4 or IPv6"
+answer = "yes"
+value = "IPv4"
+evidence = [
+  "ci:PTP management, against linuxptp's pmc",
+  "ci-test:an_st_2059_2_follower_locks_in_domain_127_and_loses_the_master_after_3_to_4_announce_intervals in PTP between two processes, on loopback",
+]
+
+[[section.statement]]
+id = "6.9-b"
+level = "should"
+feature = "Event messages marked 46, general ones no higher"
+answer = "yes"
+evidence = ["ci:PTP, RTP, SAP and IGMP over the pair"]
+note = "Read off a veth pair under AES67's profile; the marking does not depend on the profile"
+
+[[section]]
+clause = "6.10"
+title = "How messages are sent"
+
+[[section.statement]]
+id = "6.10.1-a"
+level = "shall"
+feature = "IGMPv2"
+answer = "yes"
+evidence = ["ci:PTP, RTP, SAP and IGMP over the pair"]
+note = "The operating system's (Linux in the test): version 2 once a version 2 querier is heard"
+
+[[section.statement]]
+id = "6.10.1-b"
+level = "shall"
+feature = "A follower takes multicast"
+answer = "yes"
+evidence = ["ci-test:an_st_2059_2_follower_locks_in_domain_127_and_loses_the_master_after_3_to_4_announce_intervals in PTP between two processes, on loopback"]
+
+[[section.statement]]
+id = "6.10.1-c"
+level = "may"
+feature = "A follower takes the mixed mode"
+answer = "no"
+note = "Not built: its Delay_Req always goes to the group"
+
+[[section.statement]]
+id = "6.10.1-d"
+level = "may"
+feature = "A follower takes the unicast mode"
+answer = "no"
+note = "Not built"
+
+[[section.statement]]
+id = "6.10.1-e"
+level = "should"
+feature = "No answer to an SM TLV"
+answer = "yes"
+evidence = ["test:an_sm_tlv_or_an_error_status_gets_no_answer"]
+
+[[section.statement]]
+id = "6.10.1-f"
+level = "shall"
+feature = "A leader's modes"
+answer = "n/a"
+note = "It never serves under this profile"
+
+[[section]]
+clause = "6.11 to 6.13"
+title = "Options and the metadata TLV"
+
+[[section.statement]]
+id = "6.11-a"
+level = "shall"
+feature = "No alternate master and no grandmaster cluster"
+answer = "yes"
+evidence = ["test:messages_of_another_sdo_or_marked_alternate_master_are_not_used"]
+
+[[section.statement]]
+id = "6.11-b"
+level = "may"
+feature = "Path trace, unicast negotiation and discovery, alternate timescales, acceptable masters"
+answer = "no"
+note = "None is built"
+
+[[section.statement]]
+id = "6.12-a"
+level = "shall"
+feature = "A grandmaster sends the SM TLV every second"
+answer = "n/a"
+note = "It never serves under this profile"
+
+[[section.statement]]
+id = "6.12-b"
+level = "information"
+feature = "What a follower does with it"
+value = "nothing: no local time or time code is made from it"

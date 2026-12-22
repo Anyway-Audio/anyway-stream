@@ -1,0 +1,377 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Chase Fiore
+
+# Anyway Stream's facts for SMPTE ST 2110-31:2022. docs/conformance/st2110-31.md is made
+# from this file and the departure registry: change this, then run
+#   UPDATE_STATEMENTS=1 cargo test -p anyway-stream --test conformance_statement
+#
+# The standard has no form of its own: a number is a clause's, and the
+# letter after it is ours. The features are in our own words: the standard
+# is copyrighted, so its text is never copied here. The kinds of evidence
+# are explained in aes67.toml. A requirement that only the code shows is
+# answered "unverified" here.
+standard = "st2110-31"
+form = "ST 2110-31:2022 clauses 5 to 7, as the standard has no form of its own: each number is a clause's, and the letter after it is ours"
+scope = [
+  "**Covers:** `anyway send --encoding am824` and `anyway receive`, and the library `anyway-stream` under them.",
+  "**What is sent:** PCM made here, in AES3 subframes. There is no AES3 input, so nothing here carries a real AES3 signal through; a receiver finds non-PCM audio and mutes it.",
+  "**Leaves out:** runs with no PTP (`receive --stream-clock`, `send --free-run`).",
+  "**How to give strict:** only `--conformance strict`. This version refuses strict for ST 2110-31 alone, because four AES67 defaults switch together with a PTP one.",
+  "**Tried against:** itself only, on loopback. No other maker's ST 2110-31 device has been tried.",
+]
+
+[[identification]]
+item = "Supplier"
+answer = "Anyway Audio"
+
+[[identification]]
+item = "Contact"
+answer = "https://github.com/Anyway-Audio/anyway-stream/issues"
+
+[[identification]]
+item = "Implementation and version"
+answer = "Anyway Stream 0.1.0-beta.8: the `anyway` command and the `anyway-stream` library"
+
+[[identification]]
+item = "Systems"
+answer = "Linux (x86-64, aarch64), macOS (Apple silicon), Windows"
+
+[[identification]]
+item = "Protocol"
+answer = "SMPTE ST 2110-31:2022"
+
+[[section]]
+clause = "5.2"
+title = "RTP"
+
+[[section.statement]]
+id = "5.2-a"
+level = "shall"
+feature = "AES3 subframes go by RTP, under ST 2110-10"
+answer = "partial"
+evidence = ["test:am824_streams_are_sent_and_received_exact"]
+note = "Sent and received on loopback. ST 2110-10 itself has no statement yet; two of its points are open in [st2110-30.md](st2110-30.md) and bind here too: when a card's audio was sampled (6.1-d), and fragments (6.2.1-k)"
+
+[[section]]
+clause = "5.3"
+title = "The RTP header"
+
+[[section.statement]]
+id = "5.3-a"
+level = "shall"
+feature = "A dynamic payload type"
+answer = "yes"
+value = "121 unless another is given"
+evidence = ["test:payload_types_follow_the_encoding_unless_given"]
+
+[[section.statement]]
+id = "5.3-b"
+level = "shall"
+feature = "The CSRC count is 0"
+answer = "yes"
+evidence = ["test:am824_packets_carry_aes3_subframes_phased_by_the_media_frame"]
+note = "The payload starts right after the 12-byte header"
+
+[[section.statement]]
+id = "5.3-c"
+level = "shall"
+feature = "The timestamp is that of the packet's first AES3 frame"
+answer = "yes"
+evidence = [
+  "test:am824_packets_carry_aes3_subframes_phased_by_the_media_frame",
+  "test:f_alternates_and_every_packet_starts_with_f",
+]
+note = "The AES3 frames are made here from PCM. There is no AES3 or SDI input, so no preamble to time"
+
+[[section.statement]]
+id = "5.3-d"
+level = "shall"
+feature = "The marker bit is 0"
+answer = "unverified"
+evidence = ["code:crates/anyway-stream/src/sender.rs"]
+note = "The code writes 0; no test reads it back"
+
+[[section.statement]]
+id = "5.3-e"
+level = "shall"
+feature = "The extension bit is set only with a header extension, by RFC 8285"
+answer = "yes"
+evidence = [
+  "test:am824_packets_carry_aes3_subframes_phased_by_the_media_frame",
+  "base:anyway-stream-proto skips_csrc_extension_and_padding",
+]
+note = "None is ever sent; one that arrives is skipped"
+
+[[section.statement]]
+id = "5.3-f"
+level = "shall"
+feature = "Big-endian"
+answer = "yes"
+evidence = [
+  "base:anyway-stream-proto each_field_is_where_clause_5_4_puts_it",
+  "test:am824_streams_are_sent_and_received_exact",
+]
+
+[[section]]
+clause = "5.4"
+title = "The payload"
+
+[[section.statement]]
+id = "5.4-a"
+level = "shall"
+feature = "One AM824 subframe for each AES3 subframe, its fields where figure 2 has them"
+answer = "yes"
+evidence = [
+  "base:anyway-stream-proto each_field_is_where_clause_5_4_puts_it",
+  "base:anyway-stream-proto the_top_two_bits_are_ignored_when_read_and_zero_when_written",
+]
+
+[[section.statement]]
+id = "5.4-b"
+level = "shall"
+feature = "B and F mark the starts of blocks and frames"
+answer = "yes"
+evidence = [
+  "test:b_is_on_subframe_1_only_at_multiples_of_192",
+  "test:f_alternates_and_every_packet_starts_with_f",
+]
+
+[[section.statement]]
+id = "5.4-c"
+level = "shall"
+feature = "P, C, U and V are carried"
+answer = "partial"
+evidence = [
+  "test:parity_is_even_v_and_u_are_zero_and_data_is_l24",
+  "test:c_carries_the_block_in_both_subframes",
+]
+note = "A sender makes them itself: true parity, professional channel status, U and V at 0. A receiver reads all four, and gives a program channel status only: U and V are not handed on"
+
+[[section.statement]]
+id = "5.4-d"
+level = "shall"
+feature = "Subframes 1 and 2 alternate, and several signals are interleaved"
+answer = "yes"
+evidence = [
+  "test:am824_streams_are_sent_and_received_exact",
+  "test:f_alternates_and_every_packet_starts_with_f",
+]
+
+[[section.statement]]
+id = "5.4-e"
+level = "shall"
+feature = "Every packet of a stream has the same number of signals and of sample periods"
+answer = "yes"
+evidence = ["test:am824_streams_are_sent_and_received_exact"]
+note = "Fixed when the session starts"
+
+[[section.statement]]
+id = "5.4-f"
+level = "shall"
+feature = "The packet time is in the description, as one of table 1's values"
+answer = "yes"
+evidence = ["base:anyway-stream-proto am824_sections_are_read_and_written_with_table_1_packet_times"]
+
+[[section]]
+clause = "5.5"
+title = "Clocks and rates"
+
+[[section.statement]]
+id = "5.5-a"
+level = "shall"
+feature = "44.1, 48 or 96 kHz, and an RTP clock at that rate"
+answer = "yes"
+evidence = [
+  "test:am824_streams_are_sent_and_received_exact",
+  "test:formats_that_are_not_sent_are_refused_with_a_reason",
+]
+note = "Another rate is refused before anything is sent"
+
+[[section.statement]]
+id = "5.5-b"
+level = "shall"
+feature = "48 kHz, sent and received"
+answer = "yes"
+evidence = ["test:am824_streams_are_sent_and_received_exact"]
+
+[[section.statement]]
+id = "5.5-c"
+level = "may"
+feature = "44.1 and 96 kHz"
+answer = "yes"
+value = "both"
+evidence = ["test:am824_streams_are_sent_and_received_exact"]
+
+[[section.statement]]
+id = "5.5-d"
+level = "shall"
+feature = "No offset between the RTP clock and the reference clock"
+answer = "yes"
+evidence = [
+  "ci:SDPoker over every shape",
+  "test:blocks_stay_192_frames_across_a_timestamp_wrap_and_at_extremes",
+]
+note = "SDPoker reads the offset of one AM824 shape: 48 kHz, 1 ms, 2 sequences"
+
+[[section.statement]]
+id = "5.5-e"
+level = "shall"
+feature = "One AES3 frame a sample period, 192 to a block"
+answer = "yes"
+evidence = [
+  "test:blocks_stay_192_frames_across_a_timestamp_wrap_and_at_extremes",
+  "test:b_is_on_subframe_1_only_at_multiples_of_192",
+]
+
+[[section]]
+clause = "5.6"
+title = "Timing"
+
+[[section.statement]]
+id = "5.6-a"
+level = "shall"
+feature = "A sender keeps to the timing of AES67-2018 7.5"
+answer = "partial"
+note = "As 6.2.1-g of [st2110-30.md](st2110-30.md): kept while the sending thread is woken in time. The test at 125 µs sends PCM, and none sends AM824"
+
+[[section.statement]]
+id = "5.6-b"
+level = "shall"
+feature = "A receiver holds as much as AES67-2018 7.5 asks"
+answer = "unverified"
+note = "The buffer is the one PCM uses, tested there (6.2.1-e of [st2110-30.md](st2110-30.md)); no test disorders AM824 packets so"
+
+[[section]]
+clause = "6.1"
+title = "The description"
+
+[[section.statement]]
+id = "6.1-a"
+level = "shall"
+feature = "Described in SDP as ST 2110-10 asks"
+answer = "yes"
+evidence = [
+  "ci:SDPoker over every shape",
+  "test:every_shape_sent_reads_back_as_it_was_opened",
+]
+note = "One AM824 shape is checked by SDPoker, with every clock it can name"
+
+[[section.statement]]
+id = "6.1-b"
+level = "shall"
+feature = "Media type audio, subtype AM824"
+answer = "yes"
+evidence = [
+  "base:anyway-stream-proto am824_sections_are_read_and_written_with_table_1_packet_times",
+  "test:payload_types_follow_the_encoding_unless_given",
+]
+
+[[section.statement]]
+id = "6.1-c"
+level = "shall"
+feature = "The channel field gives the number of subframe sequences, always even"
+answer = "yes"
+evidence = [
+  "test:formats_that_are_not_sent_are_refused_with_a_reason",
+  "test:am824_streams_are_sent_and_received_exact",
+]
+note = "An odd number is refused when sending. A receiver takes one, and leaves the last sequence unpaired"
+
+[[section.statement]]
+id = "6.1-d"
+level = "shall"
+feature = "The clock rate is 44100, 48000 or 96000"
+answer = "yes"
+evidence = [
+  "test:formats_that_are_not_sent_are_refused_with_a_reason",
+  "base:anyway-stream-proto am824_sections_are_read_and_written_with_table_1_packet_times",
+]
+
+[[section.statement]]
+id = "6.1-e"
+level = "shall"
+feature = "A sender gives a ptime"
+answer = "yes"
+evidence = [
+  "base:anyway-stream-proto am824_sections_are_read_and_written_with_table_1_packet_times",
+  "ci:SDPoker over every shape",
+]
+
+[[section]]
+clause = "6.2"
+title = "Channel order"
+
+[[section.statement]]
+id = "6.2-a"
+level = "may"
+feature = "A channel order by ST 2110-30, for PCM"
+answer = "unverified"
+note = "The same code as for L24 writes it; no test asks for one with AM824"
+
+[[section.statement]]
+id = "6.2-b"
+level = "may"
+feature = "The symbol AES3"
+answer = "no"
+note = "Not built. A description that uses it is read as having no channel order, so every channel is Undefined"
+
+[[section]]
+clause = "7"
+title = "Levels of a receiver"
+note = "A level's rows give the most subframe sequences a receiver takes. Level A is asked of every receiver; the others bind only where they are claimed, and none is."
+
+[[section.statement]]
+id = "7-A"
+level = "shall"
+feature = "Level A: 48 kHz, 1 ms, up to 6 sequences"
+answer = "yes"
+evidence = ["test:am824_streams_are_sent_and_received_exact"]
+note = "On loopback with 2 and with 6"
+
+[[section.statement]]
+id = "7-AX"
+level = "may"
+feature = "Level AX: also 44.1 kHz up to 6 and 96 kHz up to 2, at 1 ms"
+answer = "partial"
+evidence = ["test:am824_streams_are_sent_and_received_exact"]
+note = "Received with the most at each rate; 2 and 4 at 44.1 kHz are not tested"
+
+[[section.statement]]
+id = "7-B"
+level = "may"
+feature = "Levels B and BX: also 0.12 ms (0.14 ms at 44.1 kHz), up to 8 (4 at 96 kHz)"
+answer = "unverified"
+note = "Received with 60 at 48 and 44.1 kHz and with 30 at 96 kHz, never with these levels' own numbers"
+
+[[section.statement]]
+id = "7-C"
+level = "may"
+feature = "Levels C and CX: the same packet times, up to 60 (30 at 96 kHz)"
+answer = "partial"
+evidence = ["test:am824_streams_are_sent_and_received_exact"]
+note = "Received with the most of each row; no smaller number is tested at these packet times"
+
+[[section.statement]]
+id = "7-D"
+level = "may"
+feature = "Levels D and DX: also 0.08 ms (0.09 ms at 44.1 kHz), up to 80 (40 at 96 kHz)"
+answer = "unverified"
+note = "Such a description is read, but no such packet has ever been received, and `send` does not make them"
+
+[[section.statement]]
+id = "7-a"
+level = "should"
+feature = "The levels are stated with the claim"
+answer = "yes"
+value = "receiver: A"
+evidence = ["doc:conformance/st2110-31.toml"]
+
+[[section]]
+clause = "Annex A"
+title = "AES10 (informative)"
+
+[[section.statement]]
+id = "A-a"
+level = "information"
+feature = "Signals that came through AES10"
+value = "blocks are followed on each sequence by itself, so B on either subframe is taken (`aes10_style_input_is_read_per_sequence`)"

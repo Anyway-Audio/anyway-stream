@@ -13,6 +13,19 @@ under them and stay as written.
 
 ## Unreleased
 
+### Added: statements for five more standards
+
+- Statements for ST 2110-30:2025, ST 2110-31:2022, ST 2022-7:2019,
+  IEEE 1588-2019 and ST 2059-2:2021 (as a follower), in
+  docs/conformance beside the one for AES67-2023. They are self-assessed:
+  no outside body has tested or certified anything here. A requirement
+  that only the code shows is answered "not verified", and one half kept
+  "partial", with the reason.
+- The AES67 statement says how strict is given:
+  `--conformance anyway,aes67=strict`. A setting has to start with a
+  level, so `--conformance aes67=strict`, as the statement's own line
+  has it, is refused.
+
 ## Anyway Stream 0.1.0-beta.8 (2026-12-22)
 
 `anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge` and
