@@ -1,9 +1,0 @@
-v=0
-o=- 77 5 IN IP4 192.0.2.5VP34-56:'0
-a=98ary secondary
-m=audio 2503 RTP/AVP 97
-c=IN IP4 239.69.1.1/32UUUUUUU
-a=rtpmap:97 L24/48000/2
-a=ptime:1100:1
-a=ts-refclk:ptp=IEEE1<88-2008:00-1D-C1-FF-FE-12-34-56:097
-c=IN IP4 239.69.1.1/1D

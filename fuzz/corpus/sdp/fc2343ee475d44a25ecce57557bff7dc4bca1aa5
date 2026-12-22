@@ -1,15 +1,0 @@
-v=0
-o=- 77 5 IN IP491 2.0.2.50
-s=Pair
-t=0 0
-a=group:DUP primary secondaryt=UP0
-o=- 77 5 IN IP4 192.0.2.50
-s=Pair
-t=0 0
-a=group:DUP primary second:ryt=0 0
-a=group:DUP primary secondary
-m=audio 5004 RVPpm.1 192.0.2.50
-a=mid:primyra
-m=audio 5006 RTiCcl.69.1.1 192.0.2.50
-a=mid:primaP/AVP 97
-c=IN IP4 239.69.2.1/ IN IP4 y

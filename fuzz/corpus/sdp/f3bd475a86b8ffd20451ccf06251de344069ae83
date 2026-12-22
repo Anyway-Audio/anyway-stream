@@ -1,4 +1,0 @@
-v=0
-o=- 5 7 IN IP4 15
-a=source-filter: incl IN IP4 239.1.2.3 19TTTTTTT9.51..tp
-a=source-filter:!incl IN l IN I

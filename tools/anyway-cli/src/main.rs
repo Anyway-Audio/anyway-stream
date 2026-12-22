@@ -293,8 +293,8 @@ struct Cli {
     /// for all (`anyway`, the default; `strict`; `standard`), then
     /// overrides by standard (`aes67=strict`) or by departure
     /// (`ptp.serve-hold=on`), comma-separated. Under `strict` the PTP
-    /// election is the standard one, the AES67 media profile runs with its
-    /// Annex A defaults, `send` says TSMODE and TSDELAY, `receive` only
+    /// election is the standard one, PTP runs with AES67 Annex A's
+    /// default values, `send` says TSMODE and TSDELAY, `receive` only
     /// reports a sync failure, and a flag that departs is refused (exit
     /// status 2) with the override that allows it. Said as a status line
     /// when given
@@ -846,9 +846,12 @@ fn conformance_flags(cli: &Cli) -> conformance::Flags {
             flags.name_grandmaster = *name_grandmaster;
         }
         Command::Ptp {
-            query: Some(PtpCommand::Sys(_)),
+            query: Some(PtpCommand::Sys(args)),
             ..
-        } => flags.ptp_sys = true,
+        } => {
+            flags.ptp_sys = true;
+            flags.allow_list = args.has_allow_list();
+        }
         _ => {}
     }
     flags
@@ -2330,6 +2333,7 @@ fn ptp(
     let mut peer_said = String::new();
     let mut quality_said = String::new();
     let mut card_said = (false, false);
+    let mut departures_said = None;
     while running(until) {
         std::thread::sleep(Duration::from_millis(50));
         // What happened, as it happens, then the lock it left.
@@ -2349,6 +2353,10 @@ fn ptp(
         println!("{}", ptp_serve_line(&status, service.link()));
         if measure {
             println!("{}", measure_line(&service, &status));
+        }
+        let uncertain = service.departure_stamps().uncertainty_ns;
+        if let Some(line) = departures_line(&mut departures_said, uncertain) {
+            println!("{line}");
         }
         if let Some(card) = service.hardware_status() {
             let now = (card.fallen_back, card.failing);
@@ -2418,8 +2426,37 @@ fn stamping_words(stamping: Timestamping, kernel: bool) -> String {
              arrival by {general}"
         ),
         _ => format!(
-            "event messages stamped on arrival by {general} and on departure by this program"
+            "event messages stamped on arrival by {general}, and on departure by the kernel \
+             where it does (Linux, with most drivers), else by this program"
         ),
+    }
+}
+
+/// What to say of departures timed by nothing better than their send call
+/// (`uncertain`: how far off they may be, ns): the first time, when it
+/// grows to twice what was `said`, and when it is over.
+fn departures_line(said: &mut Option<i64>, uncertain: Option<i64>) -> Option<String> {
+    match (*said, uncertain) {
+        (None, Some(ns)) => {
+            *said = uncertain;
+            Some(format!(
+                "departures are not stamped by the system or the network card: taken as the \
+                 middle of the send call, and may be off by up to {:.1} µs",
+                ns as f64 / 1e3
+            ))
+        }
+        (Some(before), Some(ns)) if ns >= before.saturating_mul(2) => {
+            *said = uncertain;
+            Some(format!(
+                "departures may now be off by up to {:.1} µs",
+                ns as f64 / 1e3
+            ))
+        }
+        (Some(_), None) => {
+            *said = None;
+            Some("departures are stamped by the system or the network card again".to_string())
+        }
+        _ => None,
     }
 }
 
@@ -2440,12 +2477,27 @@ fn measure_line(service: &PtpService, status: &ClockStatus) -> String {
         status.follower.jitter_ns,
         status.follower.drift_ppm,
     );
+    line.push_str(&format!(
+        " last_delay_ns={} negative_delays={}",
+        some(status.follower.last_path_delay_ns),
+        status.follower.negative_path_delays,
+    ));
+    let left = service.departure_stamps();
+    line.push_str(&format!(
+        " tx_card={} tx_kernel={} tx_middle={} tx_dropped={} tx_uncertainty_ns={}",
+        left.card,
+        left.kernel,
+        left.middle,
+        left.dropped,
+        some(left.uncertainty_ns),
+    ));
     if status.peer_delay.mechanism == DelayMechanism::P2P {
         line.push_str(&format!(
-            " link_delay_ns={} last_link_delay_ns={} neighbor_rate_ppm={} \
+            " link_delay_ns={} last_link_delay_ns={} negative_link_delays={} neighbor_rate_ppm={} \
              pdelay_multiple={} pdelay_held={} pdelay_clean_needed={}",
             some(status.peer_delay.mean_link_delay_ns),
             some(status.peer_delay.last_link_delay_ns),
+            status.peer_delay.negative_link_delays,
             status
                 .peer_delay
                 .neighbor_rate_ratio
@@ -5731,6 +5783,21 @@ mod tests {
     }
 
     #[test]
+    fn a_departure_nothing_stamped_is_said_with_its_uncertainty() {
+        let mut said = None;
+        assert_eq!(departures_line(&mut said, None), None);
+        let first = departures_line(&mut said, Some(3_200)).unwrap();
+        assert!(first.contains("up to 3.2 µs"), "{first}");
+        // Not again for a little more; again at twice as much; and its end.
+        assert_eq!(departures_line(&mut said, Some(5_000)), None);
+        assert!(departures_line(&mut said, Some(6_400))
+            .unwrap()
+            .contains("6.4 µs"));
+        assert!(departures_line(&mut said, None).unwrap().contains("again"));
+        assert_eq!(departures_line(&mut said, None), None);
+    }
+
+    #[test]
     fn the_stamping_line_says_which_messages_get_which_stamps() {
         let hardware = stamping_words(Timestamping::Hardware, true);
         assert!(hardware
@@ -7434,6 +7501,26 @@ mod tests {
 
     /// `--conformance` on the command line: what strict asks of each
     /// command, the old flag's alias, and a departing flag refused.
+    #[test]
+    fn an_allow_list_of_ptp_sys_is_refused_under_strict() {
+        let cli = |list: &[&str]| {
+            let mut args = vec!["anyway", "ptp", "sys"];
+            args.extend(list);
+            Cli::try_parse_from(args).unwrap()
+        };
+        let none = conformance_flags(&cli(&[]));
+        assert!(none.ptp_sys && !none.allow_list);
+        let listed = conformance_flags(&cli(&[
+            "--ptp-allowed-grandmaster",
+            "00-1D-C1-FF-FE-12-34-56",
+        ]));
+        assert!(listed.allow_list);
+        let setting = conformance::setting(Some("strict,ptp.sys-no-management=on"), false).unwrap();
+        assert!(conformance::choose(&setting, none, true).is_ok());
+        let why = conformance::choose(&setting, listed, true).unwrap_err();
+        assert!(why.0.contains("ptp.leader-allow-list=on"), "{why}");
+    }
+
     #[test]
     fn conformance_strict_sets_what_the_standards_ask() {
         use anyway_stream::ptp_service::Election;

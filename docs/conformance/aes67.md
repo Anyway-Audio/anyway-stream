@@ -8,9 +8,11 @@ Self-assessed: no outside body has tested or certified it. Clause numbers and st
 
 ## The claim
 
-- **As delivered:** Anyway Stream implements AES67-2023 (PTP on the IEEE 1588-2019 basis), with these departures: the 16 in force below, and 10 open requirements.
-- **Under `--conformance aes67=strict`:** Anyway Stream implements AES67-2023 (PTP on the IEEE 1588-2019 basis), with these departures: the 8 in force below, and 9 open requirements.
+- **As delivered:** Anyway Stream implements AES67-2023 (PTP on the IEEE 1588-2019 basis), with these departures: the 16 in force below, and 4 open requirements.
+- **Under `--conformance aes67=strict`:** Anyway Stream implements AES67-2023 (PTP on the IEEE 1588-2019 basis), with these departures: the 8 in force below, and 3 open requirements.
 - **Not claimed:** the media profile of Annex A. Statement 4.1-1 is not answered yes.
+- **Answers, as delivered:** 163 in all: 18 No, 4 Not verified, 5 Partial, 93 Yes, 10 information only, 33 n/a.
+- **Evidence, as delivered:** 53 distinct pieces (tests, CI steps, records). The most requirements that rest on one alone: 6; over 8 would leave them open.
 - **Checked for:** 0.1.0-beta.8 (not released yet)
 - **PTP basis:** IEEE 1588-2019, as AES67-2023 4.0 allows.
 - **Covers:** `anyway send`, `anyway receive` and `anyway ptp`, and the library `anyway-stream` under them. `anyway card`, the virtual sound card, takes no other profile than the default one.
@@ -82,8 +84,8 @@ The form has no statement for:
 
 ## Open requirements
 
-- Requirements that bind as delivered and are not answered yes on evidence: 4.0-1 (partial), 6.2-2 (no test shows it), 6.2-3 (partial), 6.2-6 (no), 6.2-11 (no test shows it), 7.2.0-1 (no test shows it), 8.0-1 (partial), 10.2-2 (not verified), 10.2-4 (not verified), 10.2-6 (not verified).
-- Requirements that bind under strict and are not answered yes on evidence: 6.2-2 (no test shows it), 6.2-3 (partial), 6.2-6 (no), 6.2-11 (no test shows it), 7.2.0-1 (no test shows it), 8.0-1 (partial), 10.2-2 (not verified), 10.2-4 (not verified), 10.2-6 (not verified).
+- Requirements that bind as delivered and are not answered yes on evidence: 4.0-1 (partial), 6.2-11 (no test shows it), 7.2.0-1 (no test shows it), 7.5-5 (partial).
+- Requirements that bind under strict and are not answered yes on evidence: 6.2-11 (no test shows it), 7.2.0-1 (no test shows it), 7.5-5 (partial).
 
 ## Identification
 
@@ -148,11 +150,11 @@ The form has no statement for:
 | Statement | Feature | Level | As delivered | Under strict | Evidence | Departures and notes |
 |---|---|---|---|---|---|---|
 | 6.2-1 | DiffServ marking | shall | Yes | Yes | test `a_refused_dscp_marking_is_reported_not_swallowed` | A marking the system refuses is said |
-| 6.2-2 | The three classes of table 1 | shall | Yes | Yes | code `crates/anyway-stream/src/net.rs`; **no test shows it** | Not captured on a wire here |
-| 6.2-3 | What is sent is marked for its class | shall | Partial | Partial |  | Management answers leave at 46, with the clock messages, where table 1 puts them at 0. Fixed in pull request 161, with a test on the wire |
-| 6.2-4 | The standard's default markings, with nothing set | should | No | No |  | **46 for all PTP, 34 for media, 0 otherwise**. As 6.2-3 |
+| 6.2-2 | The three classes of table 1 | shall | Yes | Yes | CI step "PTP, RTP, SAP and IGMP over the pair" | Read off a veth pair: PTP's clock messages, media, and the rest |
+| 6.2-3 | What is sent is marked for its class | shall | Yes | Yes | CI step "PTP, RTP, SAP and IGMP over the pair" | Each PTP message this clock sends, RTP and SAP, read off the same pair. A management answer leaves at 0 |
+| 6.2-4 | The standard's default markings, with nothing set | should | Yes | Yes | CI step "PTP, RTP, SAP and IGMP over the pair" | **46 for PTP's clock messages, 34 for media, 0 for the rest** |
 | 6.2-5 | The markings can be changed | may | No | No |  | Not built |
-| 6.2-6 | If they cannot, only the defaults are used | shall | No | No |  | As 6.2-3 |
+| 6.2-6 | If they cannot, only the defaults are used | shall | Yes | Yes | CI step "PTP, RTP, SAP and IGMP over the pair" | As 6.2-4 |
 | 6.2-7 | One marking for several classes can be set | may | n/a | n/a |  | No marking can be set |
 | 6.2-8 | Further classes can be set | may | No | No |  | Not built |
 | 6.2-9 | A sender's RTCP is marked as its stream | should | n/a | n/a |  | No RTCP |
@@ -236,14 +238,14 @@ The descriptors are written as G.2.2 gives them, and list what tests send and re
 | 7.5-2 | A receiver holds 20 packet times, or 20 ms if less | should | Yes | Yes | test `packets_up_to_20_packet_times_out_of_place_at_125_us_are_all_placed` | As 7.5-1 |
 | 7.5-3 | The largest receive buffer | information | - | - |  | **500 ms behind PTP time; 1 s for a stream timed from its own packets** |
 | 7.5-4 | A sender keeps within 1 packet time | should | Partial | Partial |  | At 1 ms on Linux with real-time scheduling: 0.08 ms at worst in an hour. Not without it, and never measured at 125 µs on a quiet machine |
-| 7.5-5 | A sender is never late or early by more than 17 ms, or 17 packet times where that is less | shall | Yes | Yes | CI step "Sender timing at 125 µs"; hardware: a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (`docs/hardware-results.md#tried-against-hardware`) | Tested at 125 µs, measured at 1 ms; the packet times between are not measured |
+| 7.5-5 | A sender is never late or early by more than 17 ms, or 17 packet times where that is less | shall | Partial | Partial |  | Kept while the sending thread is woken in time: tested at 125 µs, measured at 1 ms. Woken late, it sends every packet that is due, up to 100 ms late, because a receiver with a deep enough buffer then loses nothing. --conformance strict does not change this yet |
 | 7.5-6 | How far a sender's timing varies | information | - | - |  | **0.08 ms at worst in one hour (Linux, real-time scheduling, 1 ms); up to 12 ms on macOS** |
 
 ### G.3.6.1 Session description, general
 
 | Statement | Feature | Level | As delivered | Under strict | Evidence | Departures and notes |
 |---|---|---|---|---|---|---|
-| 8.0-1 | Sessions are described in SDP by RFC 8866 | shall | Partial | Partial |  | Written, read back, and read by a Dante AVIO. No independent checker has read it: test tool: none; source: none |
+| 8.0-1 | Sessions are described in SDP by RFC 8866 | shall | Yes | Yes | CI step "SDPoker over every shape"; hardware: a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (`docs/hardware-results.md#tried-against-hardware`) | AMWA's SDPoker reads RFC 4566, which RFC 8866 replaces; what differs between them has not been checked by a tool |
 
 ### G.3.6.2 Packet time in a description
 
@@ -269,7 +271,7 @@ The descriptors are written as G.2.2 gives them, and list what tests send and re
 | 8.2-3a | A receiver connects when both sides have traceable time | should | Yes | Yes | code `crates/anyway-stream/src/receive_session.rs`; **no test shows it** |  |
 | 8.2-4 | A receiver does not connect across PTP domains | should | No | No |  | `aes67.domain-mismatch` |
 | 8.2-5 | A receiver connects when only the grandmaster differs | may | Yes | Yes | code `tools/anyway-cli/src/main.rs`; **no test shows it** | With a warning |
-| 8.2-6 | A receiver that does so watches for a loss of synchronization | should | Yes | Yes | test `a_drifting_sender_is_found_retimed_on_its_own_clock_and_brought_back_when_asked` (CI step "PTP between two processes, on loopback") | It says so, and by default times the stream from its own packets; under strict it only says so |
+| 8.2-6 | A receiver that does so watches for a loss of synchronization | should | Yes | Yes | test `a_sender_50_ppm_slow_is_caught_before_its_audio_is_late` | It says so, and by default times the stream from its own packets; under strict it only says so |
 | 8.2-8 | A sender updates its clock description when its clock changes | should | Yes | Yes | test `a_new_grandmaster_is_a_new_version_with_a_new_hash`; test `a_live_sender_says_traceable_time_while_its_grandmaster_does_on_both_legs` (CI step "PTP between two processes, on loopback") |  |
 | 8.2-9 | A receiver looks again when its own clock changes | information | - | - |  | **see 8.2-9a and 8.2-9b** |
 | 8.2-9a | After a change of its own clock, a receiver leaves a stream in another domain | should | n/a | n/a |  | For a receiver that refuses such a stream at the start (8.2-4); this one does not |
@@ -278,7 +280,7 @@ The descriptors are written as G.2.2 gives them, and list what tests send and re
 | 8.2-10a | After a new description, a receiver leaves a stream in another domain | should | n/a | n/a |  | As 8.2-9a. A description read again that names another domain is refused, and the stream goes on as it was |
 | 8.2-10b | The same, for another grandmaster | should | n/a | n/a |  | As 8.2-9b |
 | 8.2-11 | What a receiver does when the clocks no longer match in a running stream | information | - | - |  | **goes on, warns, and watches for a loss of synchronization (8.2-6)** |
-| 8.2-12 | A receiver that goes on watches for a loss of synchronization | should | Yes | Yes | test `a_drifting_sender_is_found_retimed_on_its_own_clock_and_brought_back_when_asked` (CI step "PTP between two processes, on loopback") | As 8.2-6 |
+| 8.2-12 | A receiver that goes on watches for a loss of synchronization | should | Yes | Yes | test `a_sender_50_ppm_slow_is_caught_before_its_audio_is_late` | As 8.2-6 |
 
 ### G.3.7.1 RTP clock and media clock
 
@@ -316,11 +318,11 @@ The descriptors are written as G.2.2 gives them, and list what tests send and re
 | Statement | Feature | Level | As delivered | Under strict | Evidence | Departures and notes |
 |---|---|---|---|---|---|---|
 | 10.2-1 | Connecting without a protocol | may | Yes | Yes | test `a_sent_stream_is_found_and_lost`; hardware: a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (`docs/hardware-results.md#tried-against-hardware`) | **a stream is found by SAP or mDNS, or its description is given, and its group is joined** |
-| 10.2-2 | IGMPv2 | shall | Not verified | Not verified |  | The operating system's; no capture has been made here. Pull request 161 has one |
-| 10.2-3 | IGMPv3 | should | Not verified | Not verified |  | The operating system's; joins that name their source are asked for. No capture has been made here. Pull request 161 has one |
-| 10.2-4 | IGMPv3 at the start, then what the network needs | shall | Not verified | Not verified |  | The operating system's; no capture has been made here. Pull request 161 has one |
+| 10.2-2 | IGMPv2 | shall | Yes | Yes | CI step "PTP, RTP, SAP and IGMP over the pair" | The operating system's (Linux in the test): once a version 2 querier is heard, the membership is reported in version 2 |
+| 10.2-3 | IGMPv3 | should | Yes | Yes | CI step "PTP, RTP, SAP and IGMP over the pair" | The operating system's (Linux in the test), with the source named where the join names one |
+| 10.2-4 | IGMPv3 at the start, then what the network needs | shall | Yes | Yes | CI step "PTP, RTP, SAP and IGMP over the pair" | The operating system's (Linux in the test): version 3 with no querier heard, version 2 after one of version 2 |
 | 10.2-5 | It can be set to IGMPv2 | may | No | No |  | Not in this program; the operating system may offer it |
-| 10.2-6 | IGMP asks for every group used | shall | Not verified | Not verified |  | Each group is joined, and the operating system sends the IGMP; no capture has been made here. Pull request 161 has one |
+| 10.2-6 | IGMP asks for every group used | shall | Yes | Yes | CI step "PTP, RTP, SAP and IGMP over the pair" | Seen for PTP's group and a stream's; every group is joined through the same call |
 
 ### G.3.10 Profiles
 

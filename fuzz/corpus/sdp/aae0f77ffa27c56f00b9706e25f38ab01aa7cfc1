@@ -1,6 +1,0 @@
-v=0
-o=- 77 5 IN IP4 1
-t=
-a=group:DUP!p0
-a=group:fclkP 990
-a=group:P 99ry

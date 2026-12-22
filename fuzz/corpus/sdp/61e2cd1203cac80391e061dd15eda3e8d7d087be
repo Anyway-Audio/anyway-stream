@@ -1,7 +1,0 @@
-v=0
-o=- 77 5 IN IP4 192.0.3.5
-a=group:DUP prrimary secondary
-m=audio 5/04 RTVP 9739.69.0.1/32
-a=rtpmap:97 L24/48/0002
-a=ptime:2
-

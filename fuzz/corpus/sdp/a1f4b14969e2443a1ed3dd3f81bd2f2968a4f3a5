@@ -1,14 +1,0 @@
-v=0
-o=- 5 7 IN IP4 1.2.50
-a=m=:dpsi:
-ptpoptp=IEEmediacl
-a=source-filter: incl IN IP4 239.1.2.3 jjjjjjjjjjjjct=1000
-a=source-filter: incl IN IP4 239.69.1.0 192.c00
-a=source-filter: incl IN IP4 239.69.1.0 192.0.2.50
-a=mid:pri9=miN IP4 239.1.2.3 jjjjjjjbjjjjct=1000
-a=source-filter: incl IN IP4 239.69.1.0 192.0.2.50
-a=mid:pri9mar
-s=yct=1000
-a=source-filter: incl IN IP4 239.69.1.0
-a=mid:pri9iar
-s=yConso

@@ -1,17 +1,0 @@
-v=0
-o=- 77 5 IN IP4 192.0.2.50
-s=Pair
-t=0 0
-a=grou0=
-0as=r2.50
-s=Pair
-t=0 0
-a=group:DUP primary secondary
-m=audio 2502 RTP/AVP 97
-c=IN IP4 239.69.1.1/32
-a=rtpmap:97 L24/48000/2
-a=:1
-a=ts-refclk:ptp=IEEE0794-2008:00-1D-C1-FF-FE-12-34-56:097
-c=IN IP4 239.69.1.1/32
-a=rta=98.192.0.2.58
-s=1D

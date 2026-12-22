@@ -1663,7 +1663,8 @@ const LESSER_HEARD_NS: i64 = 6_000_000_000;
 /// A send call that takes longer than this leaves a Sync's departure
 /// uncertain by more than 100 µs: 200 µs. Such a Sync still gets its
 /// Follow_Up (IEEE 1588-2019 7.3.8.3: a Sync flagged two-step is followed
-/// by one), stamped with the middle of the call, and is counted
+/// by one), stamped with the middle of the call where neither the network
+/// card nor the kernel stamps departures, and is then counted
 /// ([`ClockStatus::late_sync_stamps`], [`PtpEvent::LateSyncStamps`]).
 ///
 /// Why 200 µs: the departure is taken as the midpoint of the call, so a
@@ -1736,7 +1737,8 @@ pub struct ClockStatus {
     pub follow_ups_withheld: u64,
     /// Always 0, as [`ClockStatus::follow_ups_withheld`].
     pub follow_ups_withheld_beyond_run: u64,
-    /// Syncs this clock sent while serving whose send took over
+    /// Syncs this clock sent while serving, their departure stamped by
+    /// neither the network card nor the kernel, whose send took over
     /// [`LATE_SEND_NS`], as reported to [`OrdinaryClock::sent_between`]:
     /// each got its Follow_Up all the same, with a departure that may be
     /// off by up to half its send. A serving host should watch it (and
@@ -1978,6 +1980,9 @@ pub struct OrdinaryClock {
     /// How long recent sends took, for the departure term of the
     /// steadiness.
     departures: crate::steadiness::Departures,
+    /// The receive path's variance (s²) under the variance stated, when
+    /// that was measured with sends the kernel stamped.
+    stated_with_stamps: Option<f64>,
     /// The master and grandmaster followed when last looked at.
     seen_master: Option<(PortIdentity, ClockIdentity)>,
     events: VecDeque<Timed>,
@@ -2160,6 +2165,7 @@ impl OrdinaryClock {
             steadiness: None,
             reported_variance: Default::default(),
             departures: Default::default(),
+            stated_with_stamps: None,
             delay_reqs: DelayReqLimit::default(),
             management: Default::default(),
             port_addresses: (None, None),
@@ -2405,8 +2411,31 @@ impl OrdinaryClock {
             return;
         }
         if let Some(receive) = self.follower.variance_s2() {
+            self.stated_with_stamps = self.departures.any_stamped().then_some(receive);
             let stated = crate::steadiness::stated_variance(receive, self.departures.variance_s2());
             self.steadiness = Some((stated, master.grandmaster));
+            self.reported_variance.update(stated);
+        }
+    }
+
+    /// Notes how exactly a send was stamped: the length of its call, or 0
+    /// for one the kernel stamped.
+    ///
+    /// The variance measured earlier stands while this clock serves, so
+    /// that leaders do not change places over noise. One exception: it was
+    /// measured with the kernel's stamps, and now every send remembered was
+    /// timed by its call alone. The figure stated is then no longer true,
+    /// and is stated again, once, with the calls' own error.
+    fn departure_took(&mut self, took_ns: i64) {
+        self.departures.sent(took_ns);
+        if !self.departures.none_stamped() {
+            return;
+        }
+        if let (Some(receive), Some((_, against))) =
+            (self.stated_with_stamps.take(), self.steadiness)
+        {
+            let stated = crate::steadiness::stated_variance(receive, self.departures.variance_s2());
+            self.steadiness = Some((stated, against));
             self.reported_variance.update(stated);
         }
     }
@@ -3582,7 +3611,7 @@ impl OrdinaryClock {
     /// ([`PtpEvent::LateSyncStamps`]). This is what `PtpService` calls.
     pub fn sent_between(&mut self, what: Sent, before_ns: i64, after_ns: i64) -> Vec<Transmit> {
         let took_ns = after_ns.saturating_sub(before_ns);
-        self.departures.sent(took_ns);
+        self.departure_took(took_ns);
         let out = self.sent(what, before_ns.saturating_add(took_ns / 2));
         if let (Sent::Sync(_), false, true) = (what, out.is_empty(), took_ns > LATE_SEND_NS) {
             self.late_sync_stamps += 1;
@@ -3604,6 +3633,14 @@ impl OrdinaryClock {
             }
         }
         out
+    }
+
+    /// As [`OrdinaryClock::sent`], for a departure the kernel stamped: the
+    /// send call's length says nothing of its error, so none is counted in
+    /// the variance stated ([`crate::steadiness`]).
+    pub(crate) fn sent_stamped(&mut self, what: Sent, tx_local_ns: i64) -> Vec<Transmit> {
+        self.departure_took(0);
+        self.sent(what, tx_local_ns)
     }
 
     /// Reports when a message left. Returns anything that must follow it.
@@ -5598,6 +5635,40 @@ mod tests {
         assert_eq!(status.steadiness.kept_s2, None);
         assert_eq!(status.quality.offset_scaled_log_variance, 0xffff);
         assert_eq!(network.role(0), Role::Master);
+    }
+
+    /// A computer that measured its steadiness with the kernel's stamps,
+    /// then serves and loses them, states the calls' own error, once.
+    #[test]
+    fn a_leader_that_loses_the_kernels_stamps_announces_the_wider_variance() {
+        let mut clock = by_quality(1, 1_000);
+        clock.departure_took(0);
+        // As measured against a better clock: 1 µs of receive scatter.
+        clock.steadiness = Some((2e-12, identity(9).clock));
+        clock.reported_variance.update(2e-12);
+        clock.stated_with_stamps = Some(1e-12);
+        let measured = clock.quality().offset_scaled_log_variance;
+        // A stamp missed now and then changes nothing.
+        for _ in 0..crate::steadiness::MAX_DEPARTURES {
+            clock.departure_took(0);
+            clock.departure_took(400_000);
+        }
+        assert_eq!(clock.quality().offset_scaled_log_variance, measured);
+        // None any more: (200 µs)² in it.
+        for _ in 0..crate::steadiness::MAX_DEPARTURES {
+            clock.departure_took(400_000);
+        }
+        let wider = clock.quality().offset_scaled_log_variance;
+        assert_eq!(
+            wider,
+            crate::steadiness::offset_scaled_log_variance(4e-8 + 2e-12)
+        );
+        assert!(wider > measured, "{wider:#x} {measured:#x}");
+        // And it stands again: no following each change of the calls.
+        for _ in 0..crate::steadiness::MAX_DEPARTURES {
+            clock.departure_took(40_000_000);
+        }
+        assert_eq!(clock.quality().offset_scaled_log_variance, wider);
     }
 
     #[test]

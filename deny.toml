@@ -57,9 +57,8 @@ wildcards = "deny"
 allow-wildcard-paths = false
 
 [sources]
-# crates.io only: no other registry, and no git but Anyway Base's, for
-# anyway-conformance until Base releases it (then this goes back to []).
+# crates.io only: no other registry, no git.
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-allow-git = ["https://github.com/Anyway-Audio/anyway-base"]
+allow-git = []

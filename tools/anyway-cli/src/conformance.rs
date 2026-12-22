@@ -26,6 +26,40 @@ const ANNEX_A: [&str; 4] = [
     "ptp.foreign-window-floor",
 ];
 
+/// Every row on by default that Stream turns off when the setting says so.
+/// The registry is a crate of its own, taken by a caret requirement, so a
+/// newer one can hold a row this program knows nothing of: such a row is
+/// said to be residual, never passed over as carried out.
+const CARRIED_OUT: [&str; 9] = [
+    ANNEX_A[0],
+    ANNEX_A[1],
+    ANNEX_A[2],
+    ANNEX_A[3],
+    "ptp.follow-then-take-over",
+    "ptp.serve-hold",
+    "ptp.two-worse-announces",
+    "aes67.sync-fallback",
+    "st2110-10.tsmode",
+];
+
+/// The rows on by default that `resolved` turns off and that are not in
+/// `carried_out`: they stay on whatever it says.
+fn not_carried_out(resolved: &Resolved, carried_out: &[&str]) -> DepartureSet {
+    let mut stays = DepartureSet::EMPTY;
+    let Ok(default) = resolve(&Setting::new(), Product::Stream, DepartureSet::EMPTY) else {
+        return stays;
+    };
+    for id in default.active().iter() {
+        if !resolved.is_on(id)
+            && !resolved.residual().contains(id)
+            && !carried_out.contains(&id.name())
+        {
+            stays.insert(id);
+        }
+    }
+    stays
+}
+
 /// A command line the setting refuses: said, and the program exits with
 /// status 2.
 #[derive(Debug)]
@@ -54,6 +88,8 @@ pub(crate) struct Flags {
     pub no_ptp: bool,
     /// `anyway ptp sys`.
     pub ptp_sys: bool,
+    /// `anyway ptp sys --ptp-allowed-grandmaster`.
+    pub allow_list: bool,
     /// `receive --sync-failure retime`, given.
     pub sync_failure_retime: bool,
 }
@@ -68,6 +104,7 @@ impl Flags {
             (self.p2p, "aes67.delay-mechanism-p2p"),
             (self.no_ptp, "aes67.no-ptp"),
             (self.ptp_sys, "ptp.sys-no-management"),
+            (self.allow_list, "ptp.leader-allow-list"),
         ] {
             if on {
                 set.insert(id(name));
@@ -178,7 +215,7 @@ pub(crate) fn choose(setting: &Setting, flags: Flags, given: bool) -> Result<Cho
             on("ptp.two-worse-announces"),
         ),
         timestamp_mode: !on("st2110-10.tsmode"),
-        stays: DepartureSet::EMPTY,
+        stays: not_carried_out(&resolved, &CARRIED_OUT),
         sync_failure_report: !on("aes67.sync-fallback"),
         given,
         resolved,
@@ -211,6 +248,23 @@ mod tests {
             line.contains("residual: ") && line.contains("ptp.manufacturer-identity"),
             "{line}"
         );
+    }
+
+    /// A row of a newer registry that this program does not carry out is
+    /// said to be residual under strict; of today's there is none.
+    #[test]
+    fn a_row_this_program_does_not_know_is_residual() {
+        let c = chosen(Some("strict"), false, Flags::default()).unwrap();
+        assert_eq!(c.stays, DepartureSet::EMPTY, "every row is carried out");
+        let known: Vec<&str> = CARRIED_OUT
+            .into_iter()
+            .filter(|n| *n != "ptp.serve-hold")
+            .collect();
+        let stays = not_carried_out(&c.resolved, &known);
+        assert_eq!(stays, DepartureSet::of(&[id("ptp.serve-hold")]));
+        // Left on by the setting, it is active and not residual.
+        let c = chosen(Some("anyway"), false, Flags::default()).unwrap();
+        assert_eq!(not_carried_out(&c.resolved, &[]), DepartureSet::EMPTY);
     }
 
     #[test]

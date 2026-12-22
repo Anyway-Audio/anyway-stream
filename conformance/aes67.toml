@@ -282,23 +282,24 @@ id = "6.2-2"
 level = "shall"
 feature = "The three classes of table 1"
 answer = "yes"
-evidence = ["code:crates/anyway-stream/src/net.rs"]
-note = "Not captured on a wire here"
+evidence = ["ci:PTP, RTP, SAP and IGMP over the pair"]
+note = "Read off a veth pair: PTP's clock messages, media, and the rest"
 
 [[section.statement]]
 id = "6.2-3"
 level = "shall"
 feature = "What is sent is marked for its class"
-answer = "partial"
-note = "Management answers leave at 46, with the clock messages, where table 1 puts them at 0. Fixed in pull request 161, with a test on the wire"
+answer = "yes"
+evidence = ["ci:PTP, RTP, SAP and IGMP over the pair"]
+note = "Each PTP message this clock sends, RTP and SAP, read off the same pair. A management answer leaves at 0"
 
 [[section.statement]]
 id = "6.2-4"
 level = "should"
 feature = "The standard's default markings, with nothing set"
-answer = "no"
-value = "46 for all PTP, 34 for media, 0 otherwise"
-note = "As 6.2-3"
+answer = "yes"
+value = "46 for PTP's clock messages, 34 for media, 0 for the rest"
+evidence = ["ci:PTP, RTP, SAP and IGMP over the pair"]
 
 [[section.statement]]
 id = "6.2-5"
@@ -311,8 +312,9 @@ note = "Not built"
 id = "6.2-6"
 level = "shall"
 feature = "If they cannot, only the defaults are used"
-answer = "no"
-note = "As 6.2-3"
+answer = "yes"
+evidence = ["ci:PTP, RTP, SAP and IGMP over the pair"]
+note = "As 6.2-4"
 
 [[section.statement]]
 id = "6.2-7"
@@ -740,12 +742,8 @@ note = "At 1 ms on Linux with real-time scheduling: 0.08 ms at worst in an hour.
 id = "7.5-5"
 level = "shall"
 feature = "A sender is never late or early by more than 17 ms, or 17 packet times where that is less"
-answer = "yes"
-evidence = [
-  "ci:Sender timing at 125 µs",
-  "hardware:docs/hardware-results.md#tried-against-hardware a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels",
-]
-note = "Tested at 125 µs, measured at 1 ms; the packet times between are not measured"
+answer = "partial"
+note = "Kept while the sending thread is woken in time: tested at 125 µs, measured at 1 ms. Woken late, it sends every packet that is due, up to 100 ms late, because a receiver with a deep enough buffer then loses nothing. --conformance strict does not change this yet"
 
 [[section.statement]]
 id = "7.5-6"
@@ -761,8 +759,12 @@ title = "Session description, general"
 id = "8.0-1"
 level = "shall"
 feature = "Sessions are described in SDP by RFC 8866"
-answer = "partial"
-note = "Written, read back, and read by a Dante AVIO. No independent checker has read it: test tool: none; source: none"
+answer = "yes"
+evidence = [
+  "ci:SDPoker over every shape",
+  "hardware:docs/hardware-results.md#tried-against-hardware a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels",
+]
+note = "AMWA's SDPoker reads RFC 4566, which RFC 8866 replaces; what differs between them has not been checked by a tool"
 
 [[section]]
 clause = "G.3.6.2"
@@ -898,7 +900,7 @@ id = "8.2-6"
 level = "should"
 feature = "A receiver that does so watches for a loss of synchronization"
 answer = "yes"
-evidence = ["ci-test:a_drifting_sender_is_found_retimed_on_its_own_clock_and_brought_back_when_asked in PTP between two processes, on loopback"]
+evidence = ["test:a_sender_50_ppm_slow_is_caught_before_its_audio_is_late"]
 note = "It says so, and by default times the stream from its own packets; under strict it only says so"
 
 [[section.statement]]
@@ -962,7 +964,7 @@ id = "8.2-12"
 level = "should"
 feature = "A receiver that goes on watches for a loss of synchronization"
 answer = "yes"
-evidence = ["ci-test:a_drifting_sender_is_found_retimed_on_its_own_clock_and_brought_back_when_asked in PTP between two processes, on loopback"]
+evidence = ["test:a_sender_50_ppm_slow_is_caught_before_its_audio_is_late"]
 note = "As 8.2-6"
 
 [[section]]
@@ -1092,22 +1094,25 @@ evidence = [
 id = "10.2-2"
 level = "shall"
 feature = "IGMPv2"
-answer = "unverified"
-note = "The operating system's; no capture has been made here. Pull request 161 has one"
+answer = "yes"
+evidence = ["ci:PTP, RTP, SAP and IGMP over the pair"]
+note = "The operating system's (Linux in the test): once a version 2 querier is heard, the membership is reported in version 2"
 
 [[section.statement]]
 id = "10.2-3"
 level = "should"
 feature = "IGMPv3"
-answer = "unverified"
-note = "The operating system's; joins that name their source are asked for. No capture has been made here. Pull request 161 has one"
+answer = "yes"
+evidence = ["ci:PTP, RTP, SAP and IGMP over the pair"]
+note = "The operating system's (Linux in the test), with the source named where the join names one"
 
 [[section.statement]]
 id = "10.2-4"
 level = "shall"
 feature = "IGMPv3 at the start, then what the network needs"
-answer = "unverified"
-note = "The operating system's; no capture has been made here. Pull request 161 has one"
+answer = "yes"
+evidence = ["ci:PTP, RTP, SAP and IGMP over the pair"]
+note = "The operating system's (Linux in the test): version 3 with no querier heard, version 2 after one of version 2"
 
 [[section.statement]]
 id = "10.2-5"
@@ -1120,8 +1125,9 @@ note = "Not in this program; the operating system may offer it"
 id = "10.2-6"
 level = "shall"
 feature = "IGMP asks for every group used"
-answer = "unverified"
-note = "Each group is joined, and the operating system sends the IGMP; no capture has been made here. Pull request 161 has one"
+answer = "yes"
+evidence = ["ci:PTP, RTP, SAP and IGMP over the pair"]
+note = "Seen for PTP's group and a stream's; every group is joined through the same call"
 
 [[section]]
 clause = "G.3.10"

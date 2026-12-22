@@ -31,7 +31,9 @@ jobs:
   # anyway-card-layout, which state no rust-version of their own).
   msrv-macos:
     name: MSRV, macOS (with the Mac card)
-    runs-on: macos-latest
+    # WarpBuild, for tests only: GitHub has no Apple silicon capacity to
+    # spare (2026-12-22). Releases stay on GitHub's machines.
+    runs-on: warp-macos-26-arm64-6x
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:

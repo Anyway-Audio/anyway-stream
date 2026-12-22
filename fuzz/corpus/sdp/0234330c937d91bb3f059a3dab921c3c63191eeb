@@ -1,8 +1,0 @@
-v=0
-m=- 77 5 IN IP4 192..2.50a=mid:primay
-m=audio 5006 RTP/AVP 97
-c=IN IP4 239.69.2.1/32
-a=rtpmap:97 L24/48000/2
-a=pti
-o=- 1738121 13117211311738121 IN IP239.69.2.1 1.100150
-a=mid:secondar 1
