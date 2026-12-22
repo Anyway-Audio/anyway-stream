@@ -26,7 +26,7 @@ cargo +nightly fuzz run receiver -- -max_total_time=60
 checked-in seeds as they are, name a scratch directory first:
 `cargo +nightly fuzz run receiver /some/scratch/receiver corpus/receiver`. Nothing here
 touches the network: inputs are bytes in memory. CI runs each target for
-60 s (job "Fuzz targets"), and the workflow "Fuzz nightly" (`.github/workflows/fuzz-nightly.yml`) runs each for 5 minutes every night. Its results are in that workflow's run log, one job per target; the corpus is carried between nights in the Actions cache (`fuzz-corpus-<target>-*`); a crash fails the job, is printed as a hex dump in the log, and is kept as the artifact `fuzz-crash-<target>` for 14 days.
+60 s (job "Fuzz targets"), and the workflow "Fuzz nightly" (`.github/workflows/fuzz-nightly.yml`) runs each for 5 minutes every night. Its results are in that workflow's run log, one job per target; the corpus is carried between nights in the Actions cache (`fuzz-corpus-<target>-*`); a crash fails the job and names its target in the log, and no more: the log of a public repository is public, so the crashing input is neither printed nor kept. To get it, run that target for 5 minutes on a machine of ours.
 
 ## Targets
 
