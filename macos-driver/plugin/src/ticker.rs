@@ -13,11 +13,12 @@
 //! step is bounded however the target is set, and the wait between wakes
 //! is its own.
 //!
-//! After the clock's step, each wake also looks for a change of the user
-//! at the Mac's screen (`state::check_console`), which may rotate the
-//! card's memory (see `docs/design/card-access.md`). That takes a lock and,
-//! once the memory's name was given to someone, asks configd who is at the
-//! screen: a system call and a message, never on the audio thread.
+//! After the clock's step, each wake also handles a change of the user at
+//! the Mac's screen (`state::check_console`), which may rotate the card's
+//! memory (see `docs/design/card-access.md`). That takes a lock and, when
+//! configd said the console changed (or once in 24 wakes), asks configd
+//! who is at the screen: a system call and a message, never on the audio
+//! thread. configd's notification and a `pdAc` request wake it early.
 //!
 //! The thread lives until `stop` (the reset), which joins it before the
 //! region is let go. Only the tests reset: the plug-in has no teardown
@@ -129,6 +130,18 @@ fn wake() -> Duration {
 #[cfg(not(feature = "test-hooks"))]
 fn wake() -> Duration {
     WAKE
+}
+
+/// Wakes the ticker now, if it runs (a console change to act on).
+pub fn wake_now() {
+    if let Some(t) = TICKER.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        t.thread.thread().unpark();
+    }
+}
+
+/// True while a ticker thread runs.
+pub fn alive() -> bool {
+    RUNNING.load(Ordering::Relaxed) > 0
 }
 
 /// Stops the ticker and waits for its thread to end.

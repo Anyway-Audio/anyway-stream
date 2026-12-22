@@ -196,8 +196,11 @@ impl Source {
     }
 }
 
-/// Asks for the name again this many times when the memory it named was
-/// withdrawn or removed meanwhile (a rotation in progress).
+/// Asks for the name again this many times, 50 ms apart, when the memory
+/// it named was withdrawn or removed meanwhile, or the plug-in refused
+/// while it made new memory for a new user at the screen (a rotation in
+/// progress); a program of a user not at the screen gets
+/// `NotConsoleUser` after about 0.2 s.
 const HAL_TRIES: u32 = 5;
 
 /// (name, pid) of every card a `Card` in this process owns, so two `Card`s
@@ -304,13 +307,20 @@ impl Card {
                 })?];
                 let mut tries = 0;
                 loop {
-                    let name = control::access_name()?;
-                    match Card::map_checked(name.as_str(), &owners) {
-                        Err(AttachError::Revoked | AttachError::NotInstalled)
-                            if tries + 1 < HAL_TRIES =>
-                        {
+                    // Refused while the plug-in makes new memory for a new
+                    // user at the screen (it answers again within a wake),
+                    // or given memory withdrawn or removed meanwhile: ask again.
+                    let got = control::access_name()
+                        .map_err(AttachError::from)
+                        .and_then(|name| Card::map_checked(name.as_str(), &owners));
+                    match got {
+                        Err(
+                            AttachError::Revoked
+                            | AttachError::NotInstalled
+                            | AttachError::NotConsoleUser,
+                        ) if tries + 1 < HAL_TRIES => {
                             tries += 1;
-                            std::thread::sleep(std::time::Duration::from_millis(20));
+                            std::thread::sleep(std::time::Duration::from_millis(50));
                         }
                         Err(e) => return Err(e),
                         Ok((map, region)) => return Card::settle(map, region, Source::Hal),

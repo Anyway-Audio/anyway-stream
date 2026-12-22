@@ -103,7 +103,21 @@ pub fn set_console_uid_for_tests(uid: Option<Option<u32>>) {
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub fn check_console_for_tests() {
-    state::check_console();
+    state::check_console_now();
+}
+
+/// Old memory kept mapped after a rotation, still in use then.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn retired_for_tests() -> usize {
+    state::retired()
+}
+
+/// Holds the region as an unfinished IO call would, until dropped.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn hold_region_for_tests() -> Option<state::RegionRef> {
+    state::region()
 }
 
 /// The lines the plug-in logged since the process began.

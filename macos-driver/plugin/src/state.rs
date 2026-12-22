@@ -13,7 +13,7 @@ use crate::{io, shm, ticker};
 use anyway_card_layout::names::{parse_edit, NamesEdit};
 use anyway_card_layout::{valid_channels, Region, ACCESS_PREFIX, REGION_BYTES};
 use std::alloc::{alloc_zeroed, dealloc, handle_alloc_error, Layout};
-use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering::*};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -38,9 +38,18 @@ static REGION: AtomicPtr<u8> = AtomicPtr::new(std::ptr::null_mut());
 /// Calls holding a `RegionRef` now. A rotation waits for this to reach 0
 /// after the swap before it lets the old memory go.
 static IN_USE: AtomicU32 = AtomicU32::new(0);
-/// Longest a rotation waits for calls on the old memory to finish; past
-/// it the old memory is never unmapped (it is already revoked and unnamed).
-const DRAIN_WAIT: Duration = Duration::from_secs(1);
+/// Longest a rotation (on the ticker) waits for calls on the old memory to
+/// finish; past it the old memory is kept, revoked and unnamed, in
+/// `Access::retired`, and let go at a later wake.
+const ROTATE_DRAIN: Duration = Duration::from_millis(100);
+/// Longest the reset waits for calls to finish (tests).
+const RESET_DRAIN: Duration = Duration::from_secs(1);
+/// With configd's notification, the ticker also looks at the console once
+/// in this many wakes (about 2 s), in case a notification is missed.
+const POLL_EVERY: u32 = 24;
+/// Set by configd's notification, or a request that saw the console
+/// change: the ticker looks at the console at its next wake.
+static CONSOLE_CHANGED: AtomicBool = AtomicBool::new(false);
 /// The channel names. Only property calls and Initialize take this lock,
 /// never the audio path.
 static NAMES: Mutex<Names> = Mutex::new(Names::new());
@@ -52,7 +61,10 @@ static NAMES_STORE: Mutex<()> = Mutex::new(());
 static ACCESS: Mutex<Access> = Mutex::new(Access {
     backing: None,
     granted: None,
-    last_refusal: None,
+    retired: Vec::new(),
+    watch: access::ConsoleWatch::new(),
+    log: access::LogLimit::new(),
+    wakes: 0,
 });
 /// What the memory names start with; empty means `ACCESS_PREFIX`. Only
 /// tests set another.
@@ -65,8 +77,15 @@ struct Access {
     backing: Option<Backing>,
     /// The uid the memory's name was last given to, since it was made.
     granted: Option<u32>,
-    /// The last refusal logged, so a client that keeps asking is logged once.
-    last_refusal: Option<(i32, Refusal)>,
+    /// Old memory still in use when a rotation let it go: revoked and
+    /// unnamed, never used again, unmapped once no call holds a region.
+    retired: Vec<Backing>,
+    /// Tells a console change from a lookup that failed once.
+    watch: access::ConsoleWatch,
+    /// At most one refusal line a second.
+    log: access::LogLimit,
+    /// Ticker wakes, for the occasional look at the console.
+    wakes: u32,
 }
 
 fn access_lock() -> MutexGuard<'static, Access> {
@@ -137,6 +156,7 @@ pub unsafe fn initialize(host: Host) {
     OUTPUTS.store(outputs, Relaxed);
     *NAMES.lock().unwrap_or_else(|e| e.into_inner()) = stored_names(host).unwrap_or_default();
     shm::retire_legacy(&legacy_name());
+    access::watch_console();
     let (held, region, status) = make_backing(inputs, outputs);
     io::start_clock(region, host_ticks_per_second());
     REGION.store(held.ptr(), SeqCst);
@@ -231,62 +251,115 @@ pub fn set_legacy_name(name: &str) {
 }
 
 /// pdAc for process `pid` (the HAL's inClientProcessID): the memory's name
-/// if that process is the console user's, else "". A console change is
-/// acted on first, so whoever had the memory loses it before anyone is
-/// answered. A refusal is logged, once for each client and reason; the
-/// name is never logged.
+/// if that process is the console user's, else "". If the console user is
+/// not the one the name went to, nobody is answered: the rotation is left
+/// to the ticker (woken now), so a HAL request never waits for it; only
+/// with no ticker running is it done here. Refusals are logged at most
+/// once a second in all; the name is never logged.
 pub fn access_for(pid: i32) -> String {
     let mut acc = access_lock();
     let console = access::console_uid();
-    rotate_if_console_changed(&mut acc, console);
-    let answer = match &acc.backing {
-        Some(Backing::Shared(m)) => access::decide(pid, access::uid_of_pid(pid), console)
-            .map(|uid| (uid, m.name.as_str().to_string())),
-        _ => Err(Refusal::NotShared),
+    let changed = matches!(acc.granted, Some(g) if console != Some(g));
+    if changed {
+        if ticker::alive() {
+            CONSOLE_CHANGED.store(true, SeqCst);
+            ticker::wake_now();
+        } else {
+            let granted = acc.granted;
+            if acc.watch.observe(granted, console) {
+                rotate(&mut acc);
+            }
+        }
+    }
+    let answer = if changed && acc.granted.is_some() {
+        Err(Refusal::Rotating)
+    } else {
+        match &acc.backing {
+            Some(Backing::Shared(m)) => access::decide(pid, access::uid_of_pid(pid), console)
+                .map(|uid| (uid, m.name.as_str().to_string())),
+            _ => Err(Refusal::NotShared),
+        }
     };
     match answer {
         Ok((uid, name)) => {
             acc.granted = Some(uid);
-            acc.last_refusal = None;
             name
         }
         Err(why) => {
-            if acc.last_refusal != Some((pid, why)) {
-                acc.last_refusal = Some((pid, why));
-                access::log(&format!(
-                    "refused the card's memory to process {pid}: {}",
-                    why.text()
-                ));
+            let text = format!("refused the card's memory to process {pid}: {}", why.text());
+            if let Some(line) = acc.log.line(Instant::now(), &text) {
+                access::log(&line);
             }
             String::new()
         }
     }
 }
 
-/// The ticker's check at each wake: if the user the memory's name went to
-/// is no longer at the screen, rotate.
+/// configd's notification: the console user changed. Wakes the ticker.
+pub fn console_notified() {
+    CONSOLE_CHANGED.store(true, SeqCst);
+    ticker::wake_now();
+}
+
+/// The ticker's check at each wake: lets go of retired memory no call
+/// holds any more, and, if the console user may have changed (configd said
+/// so, a request saw it, the last look was unknown, or it is time for the
+/// occasional look), looks; if the user the memory's name went to is no
+/// longer at the screen, rotates.
 pub fn check_console() {
     let mut acc = access_lock();
-    if acc.granted.is_some() {
-        let console = access::console_uid();
-        rotate_if_console_changed(&mut acc, console);
+    release_retired(&mut acc);
+    let told = CONSOLE_CHANGED.swap(false, SeqCst);
+    let Some(granted) = acc.granted else {
+        let _ = acc.watch.observe(None, None);
+        return;
+    };
+    acc.wakes = acc.wakes.wrapping_add(1);
+    let look =
+        told || !access::notifying() || acc.watch.pending() || acc.wakes.is_multiple_of(POLL_EVERY);
+    if look && acc.watch.observe(Some(granted), access::console_uid()) {
+        rotate(&mut acc);
     }
 }
 
-fn rotate_if_console_changed(acc: &mut Access, console: Option<u32>) {
-    if let Some(granted) = acc.granted {
-        if console != Some(granted) {
-            rotate(acc);
+/// Tests: as a notification that the console changed, then the ticker's check.
+#[cfg(feature = "test-hooks")]
+pub fn check_console_now() {
+    CONSOLE_CHANGED.store(true, SeqCst);
+    check_console();
+}
+
+/// Old memory kept after rotations, not yet let go (tests).
+#[cfg(feature = "test-hooks")]
+pub fn retired() -> usize {
+    access_lock().retired.len()
+}
+
+/// Unmaps retired memory once no call holds a region: every call that
+/// loaded an old pointer did so before the swap and is counted in IN_USE,
+/// so a zero seen after the swap means none of them is left.
+fn release_retired(acc: &mut Access) {
+    if !acc.retired.is_empty() && IN_USE.load(SeqCst) == 0 {
+        for b in acc.retired.drain(..) {
+            free(b);
         }
     }
 }
 
+fn free(b: Backing) {
+    match b {
+        Backing::Shared(m) => unsafe { shm::unmap(m.ptr) },
+        Backing::Private(p) => unsafe { dealloc(p, private_layout()) },
+    }
+}
+
 /// The memory's user left the screen: new memory under a new name, and the
-/// old cut off at once. In order: the old header is revoked (an engine
-/// mapping it sees the card changed), the audio path's pointer is swapped
-/// to the new region (each IO call loads it once, so from the next call
-/// no frame goes to or comes from the old memory), the old name is
-/// removed, and once no call still holds the old region, it is unmapped.
+/// old cut off. In order: the old header is revoked (an engine mapping it
+/// sees the card changed), the audio path's pointer is swapped to the new
+/// region (each IO call loads it once, so from the next call no frame goes
+/// to or comes from the old memory), the old name is removed, and once no
+/// call still holds the old region, it is unmapped (or kept in `retired`
+/// if one still does after ROTATE_DRAIN).
 fn rotate(acc: &mut Access) {
     let (inputs, outputs) = (inputs(), outputs());
     let (held, region, status) = make_backing(inputs, outputs);
@@ -300,23 +373,26 @@ fn rotate(acc: &mut Access) {
     if let Some(Backing::Shared(m)) = &old {
         shm::unlink(&m.name);
     }
-    let drained = wait_drained();
-    match old {
-        Some(Backing::Shared(m)) if drained => unsafe { shm::unmap(m.ptr) },
-        Some(Backing::Private(p)) if drained => unsafe { dealloc(p, private_layout()) },
-        // Still in use past the wait: left mapped, revoked and unnamed.
-        _ => {}
+    if let Some(old) = old {
+        if wait_drained(ROTATE_DRAIN) {
+            free(old);
+        } else {
+            acc.retired.push(old);
+            access::log(
+                "the earlier memory was still in use at the change; it is let go at a later wake",
+            );
+        }
     }
     acc.backing = Some(held);
     acc.granted = None;
-    acc.last_refusal = None;
     access::log("the user at the screen changed: new memory made, the old withdrawn");
     set_status(&status);
 }
 
-/// Waits until no call holds a `RegionRef`; false if that took too long.
-fn wait_drained() -> bool {
-    let give_up = Instant::now() + DRAIN_WAIT;
+/// Waits up to `limit` until no call holds a `RegionRef`; false if that
+/// took too long.
+fn wait_drained(limit: Duration) -> bool {
+    let give_up = Instant::now() + limit;
     while IN_USE.load(SeqCst) != 0 {
         if Instant::now() >= give_up {
             return false;
@@ -702,22 +778,21 @@ pub fn snapshot(addr: &Addr) -> Snapshot {
 pub fn reset() {
     ticker::stop();
     REGION.store(std::ptr::null_mut(), SeqCst);
-    let drained = wait_drained();
+    let drained = wait_drained(RESET_DRAIN);
     io::stop_clock();
     let mut acc = access_lock();
-    match acc.backing.take() {
-        Some(Backing::Shared(m)) => {
-            shm::unlink(&m.name);
-            if drained {
-                unsafe { shm::unmap(m.ptr) }
-            }
-        }
-        Some(Backing::Private(p)) if drained => unsafe { dealloc(p, private_layout()) },
-        _ => {}
+    let old = acc.backing.take();
+    if let Some(Backing::Shared(m)) = &old {
+        shm::unlink(&m.name);
+    }
+    if drained {
+        old.into_iter().for_each(free);
+        acc.retired.drain(..).for_each(free);
     }
     acc.granted = None;
-    acc.last_refusal = None;
+    acc.watch = access::ConsoleWatch::new();
     drop(acc);
+    CONSOLE_CHANGED.store(false, SeqCst);
     set_region_name("");
     #[cfg(feature = "test-hooks")]
     set_legacy_name("");

@@ -133,10 +133,11 @@ to nobody else. The design and its reasons are in
   the card goes to that user's Anyway."). `Card::reattach` asks again.
 - One console user at a time: when another user comes to the screen (fast
   user switching, or a log out and in), the plug-in makes new memory under
-  a new name and withdraws the old at once. The first user's engine sees
+  a new name and withdraws the old within one ticker wake (about 85 ms)
+  of configd reporting the change. The first user's engine sees
   `Reconfigured` from its next ring call and `NotConsoleUser` from
-  `reattach`; no audio played after the switch reaches it, and nothing
-  it writes is played. The new user's engine attaches as usual.
+  `reattach`; once the memory is withdrawn no audio played reaches it,
+  and nothing it writes is played. The new user's engine attaches as usual.
 - An engine of layout 2 finds no card memory with this plug-in. This
   engine with a plug-in of layout 2 gets `AttachError::Version`.
 

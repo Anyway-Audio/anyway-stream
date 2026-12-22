@@ -32,6 +32,8 @@ pub enum Refusal {
     OtherUser,
     /// The card has no shared memory (private memory only).
     NotShared,
+    /// The user at the screen changed and new memory is being made.
+    Rotating,
 }
 
 impl Refusal {
@@ -42,6 +44,7 @@ impl Refusal {
             Refusal::NoConsoleUser => "no user at the screen",
             Refusal::OtherUser => "the client is not the user at the screen",
             Refusal::NotShared => "the card has no shared memory",
+            Refusal::Rotating => "the user at the screen changed; new memory is being made",
         }
     }
 }
@@ -66,8 +69,14 @@ pub fn decide(pid: i32, client_uid: Option<u32>, console_uid: Option<u32>) -> Re
 /// x86_64: checked with the SDK's headers, and by a test against this
 /// process.
 const KINFO_PROC_SIZE: usize = 648;
+const KP_PROC_P_FLAG: usize = 32;
+const KP_PROC_P_STAT: usize = 36;
 const KP_PROC_P_PID: usize = 40;
 const KP_EPROC_E_UCRED_CR_UID: usize = 420;
+/// `p_flag`: the process is exiting (<sys/proc.h>).
+const P_WEXIT: u32 = 0x2000;
+/// `p_stat`: the process is a zombie (<sys/proc.h>).
+const SZOMB: u8 = 5;
 
 /// The effective uid of process `pid`, from `sysctl` (kern.proc.pid),
 /// which Core Audio's sandbox allows (`sysctl-read`). None when the lookup
@@ -92,8 +101,100 @@ pub fn uid_of_pid(pid: i32) -> Option<u32> {
     if r != 0 || len != KINFO_PROC_SIZE {
         return None;
     }
+    uid_from_kinfo(&buf, pid)
+}
+
+/// The effective uid in a `kinfo_proc` read for `pid`: None if it is
+/// another process's, or the process is exiting or a zombie (its pid may
+/// soon be another's).
+fn uid_from_kinfo(buf: &[u8; KINFO_PROC_SIZE], pid: i32) -> Option<u32> {
     let word = |at: usize| u32::from_ne_bytes(buf[at..at + 4].try_into().unwrap());
-    (word(KP_PROC_P_PID) as i32 == pid).then(|| word(KP_EPROC_E_UCRED_CR_UID))
+    let alive = word(KP_PROC_P_FLAG) & P_WEXIT == 0 && buf[KP_PROC_P_STAT] != SZOMB;
+    (word(KP_PROC_P_PID) as i32 == pid && alive).then(|| word(KP_EPROC_E_UCRED_CR_UID))
+}
+
+/// Tells a change of the console user from a lookup that failed once.
+#[derive(Default)]
+pub struct ConsoleWatch {
+    /// Unknown answers in a row.
+    nones: u8,
+}
+
+/// Unknown answers in a row that count as a change.
+const NONES_FOR_A_CHANGE: u8 = 2;
+
+impl ConsoleWatch {
+    pub const fn new() -> ConsoleWatch {
+        ConsoleWatch { nones: 0 }
+    }
+
+    /// One look at the console (`console`) while the name was given to
+    /// `granted`: true when the memory must be rotated. Another uid (the
+    /// login window's 0 too) is a change at once; an unknown answer only
+    /// when it is the second in a row.
+    pub fn observe(&mut self, granted: Option<u32>, console: Option<u32>) -> bool {
+        let Some(granted) = granted else {
+            self.nones = 0;
+            return false;
+        };
+        match console {
+            Some(uid) => {
+                self.nones = 0;
+                uid != granted
+            }
+            None => {
+                self.nones = self.nones.saturating_add(1);
+                if self.nones >= NONES_FOR_A_CHANGE {
+                    self.nones = 0;
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    /// True after an unknown answer: the next wake looks again.
+    pub fn pending(&self) -> bool {
+        self.nones > 0
+    }
+}
+
+/// At most one refusal line a second, whoever asks; the next line says
+/// how many were left out.
+#[derive(Default)]
+pub struct LogLimit {
+    last: Option<std::time::Instant>,
+    suppressed: u32,
+}
+
+const LOG_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+
+impl LogLimit {
+    pub const fn new() -> LogLimit {
+        LogLimit {
+            last: None,
+            suppressed: 0,
+        }
+    }
+
+    /// The line to log now, or None to leave it out.
+    pub fn line(&mut self, now: std::time::Instant, text: &str) -> Option<String> {
+        if self
+            .last
+            .is_some_and(|t| now.saturating_duration_since(t) < LOG_EVERY)
+        {
+            self.suppressed = self.suppressed.saturating_add(1);
+            return None;
+        }
+        self.last = Some(now);
+        let n = std::mem::take(&mut self.suppressed);
+        Some(if n == 0 {
+            text.to_string()
+        } else {
+            format!("{text} (and {n} more refused since the last line)")
+        })
+    }
 }
 
 /// The uid of the user at the Mac's screen; None when it cannot be found.
@@ -113,10 +214,83 @@ pub fn system_console_uid() -> Option<u32> {
 }
 
 type Cf = *const c_void;
+type StoreCallBack = extern "C" fn(store: Cf, changed: Cf, info: *mut c_void);
 #[link(name = "SystemConfiguration", kind = "framework")]
 extern "C" {
     fn SCDynamicStoreCopyConsoleUser(store: Cf, uid: *mut libc::uid_t, gid: *mut libc::gid_t)
         -> Cf;
+    fn SCDynamicStoreCreate(
+        alloc: Cf,
+        name: Cf,
+        callout: StoreCallBack,
+        context: *mut c_void,
+    ) -> Cf;
+    fn SCDynamicStoreKeyCreateConsoleUser(alloc: Cf) -> Cf;
+    fn SCDynamicStoreSetNotificationKeys(store: Cf, keys: Cf, patterns: Cf) -> u8;
+    fn SCDynamicStoreSetDispatchQueue(store: Cf, queue: *mut c_void) -> u8;
+}
+#[link(name = "CoreFoundation", kind = "framework")]
+extern "C" {
+    fn CFArrayCreate(alloc: Cf, values: *const Cf, n: isize, callbacks: *const c_void) -> Cf;
+    static kCFTypeArrayCallBacks: c_void;
+}
+extern "C" {
+    fn dispatch_queue_create(label: *const libc::c_char, attr: *const c_void) -> *mut c_void;
+}
+
+/// Whether configd tells the plug-in when the console user changes.
+static NOTIFYING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// True once `watch_console` set up configd's notification.
+pub fn notifying() -> bool {
+    NOTIFYING.load(std::sync::atomic::Ordering::Acquire)
+}
+
+extern "C" fn console_changed(_store: Cf, _changed: Cf, _info: *mut c_void) {
+    crate::state::console_notified();
+}
+
+/// Asks configd to say when State:/Users/ConsoleUser changes, on a queue of
+/// the plug-in's own; the store lives as long as the process. Once only.
+/// Core Audio's sandbox profile lets the plug-in reach configd; if this
+/// fails anyway, the ticker looks at every wake instead.
+pub fn watch_console() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| unsafe {
+        let name = crate::abi::cfstr("Anyway Card console watch");
+        let store = SCDynamicStoreCreate(
+            std::ptr::null(),
+            name,
+            console_changed,
+            std::ptr::null_mut(),
+        );
+        if !name.is_null() {
+            crate::abi::CFRelease(name);
+        }
+        if store.is_null() {
+            return;
+        }
+        let key = SCDynamicStoreKeyCreateConsoleUser(std::ptr::null());
+        if key.is_null() {
+            return;
+        }
+        let keys = CFArrayCreate(
+            std::ptr::null(),
+            &key,
+            1,
+            &kCFTypeArrayCallBacks as *const c_void,
+        );
+        crate::abi::CFRelease(key);
+        if keys.is_null() {
+            return;
+        }
+        let set = SCDynamicStoreSetNotificationKeys(store, keys, std::ptr::null());
+        crate::abi::CFRelease(keys);
+        let queue = dispatch_queue_create(c"audio.anyway.card.console".as_ptr(), std::ptr::null());
+        if set != 0 && !queue.is_null() && SCDynamicStoreSetDispatchQueue(store, queue) != 0 {
+            NOTIFYING.store(true, std::sync::atomic::Ordering::Release);
+        }
+    });
 }
 
 fn configd_console_uid() -> Option<u32> {
@@ -178,6 +352,79 @@ mod tests {
         // The parent too (whoever started the tests).
         let parent = unsafe { libc::getppid() };
         assert!(uid_of_pid(parent).is_some());
+    }
+
+    #[test]
+    fn a_zombie_has_no_uid() {
+        let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        let pid = child.id() as i32;
+        // Not waited for: once it has exited it is a zombie.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while uid_of_pid(pid).is_some() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let seen = uid_of_pid(pid);
+        child.wait().unwrap();
+        assert_eq!(seen, None);
+    }
+
+    fn kinfo(pid: i32, flag: u32, stat: u8, uid: u32) -> [u8; KINFO_PROC_SIZE] {
+        let mut b = [0u8; KINFO_PROC_SIZE];
+        b[KP_PROC_P_FLAG..KP_PROC_P_FLAG + 4].copy_from_slice(&flag.to_ne_bytes());
+        b[KP_PROC_P_STAT] = stat;
+        b[KP_PROC_P_PID..KP_PROC_P_PID + 4].copy_from_slice(&pid.to_ne_bytes());
+        b[KP_EPROC_E_UCRED_CR_UID..KP_EPROC_E_UCRED_CR_UID + 4].copy_from_slice(&uid.to_ne_bytes());
+        b
+    }
+
+    #[test]
+    fn an_exiting_or_zombie_or_other_process_has_no_uid() {
+        const SRUN: u8 = 2;
+        assert_eq!(uid_from_kinfo(&kinfo(7, 0, SRUN, 501), 7), Some(501));
+        assert_eq!(uid_from_kinfo(&kinfo(7, P_WEXIT, SRUN, 501), 7), None);
+        assert_eq!(uid_from_kinfo(&kinfo(7, 0, SZOMB, 501), 7), None);
+        assert_eq!(uid_from_kinfo(&kinfo(8, 0, SRUN, 501), 7), None);
+    }
+
+    #[test]
+    fn one_unknown_console_answer_is_not_a_change_and_two_are() {
+        let mut w = ConsoleWatch::default();
+        // Nobody given the name: nothing to rotate.
+        assert!(!w.observe(None, Some(502)));
+        assert!(!w.observe(None, None));
+        // The same user: no change.
+        assert!(!w.observe(Some(501), Some(501)));
+        // Another user: at once.
+        assert!(w.observe(Some(501), Some(502)));
+        // The login window (uid 0) is another user too.
+        assert!(w.observe(Some(501), Some(0)));
+        // Unknown once, then known again: no change.
+        assert!(!w.observe(Some(501), None));
+        assert!(!w.observe(Some(501), Some(501)));
+        // Unknown twice in a row: a change.
+        assert!(!w.observe(Some(501), None));
+        assert!(w.observe(Some(501), None));
+    }
+
+    #[test]
+    fn refusal_lines_are_limited_to_one_a_second() {
+        let t0 = std::time::Instant::now();
+        let s = |ms: u64| t0 + std::time::Duration::from_millis(ms);
+        let mut l = LogLimit::default();
+        assert_eq!(l.line(s(0), "a").as_deref(), Some("a"));
+        for k in 1..=50 {
+            assert_eq!(l.line(s(k * 10), "b"), None);
+        }
+        assert_eq!(
+            l.line(s(1_000), "c").as_deref(),
+            Some("c (and 50 more refused since the last line)")
+        );
+        assert_eq!(l.line(s(1_500), "d"), None);
+        assert_eq!(
+            l.line(s(2_000), "e").as_deref(),
+            Some("e (and 1 more refused since the last line)")
+        );
+        assert_eq!(l.line(s(3_000), "f").as_deref(), Some("f"));
     }
 
     #[test]

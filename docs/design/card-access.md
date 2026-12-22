@@ -16,7 +16,8 @@ layout 3:
   ring, write the input ring, take ownership, push the clock target, or
   make the memory before the plug-in does.
 - When another user comes to the screen, the plug-in makes new memory
-  under a new name and cuts the old memory off at once, in the audio path.
+  under a new name and cuts the old memory off in the audio path, within
+  one ticker wake (about 85 ms) of configd reporting the change.
 - The plug-in creates its memory exclusively and checks what it made; the
   engine checks the owner, size, mark and version of what it maps.
 - The clock target stays bounded on read (±1000 ppm, slewed at 20 ppm a
@@ -104,9 +105,10 @@ on who asks:
 - It answers with the name only when the caller's uid is the console
   user's and that is not 0 (the login window has the screen, or nobody
   does). pid 0 (the HAL asking for itself) is refused. Root is refused.
-- Refused, the answer is an empty string, and one line goes to the system
-  log (`Anyway Card: refused the card's memory to process N: why`), once
-  for each process and reason.
+- Refused, the answer is an empty string, and a line goes to the system
+  log (`Anyway Card: refused the card's memory to process N: why`): at
+  most one a second in all, the next one saying how many were left out, so
+  no account can flood the log.
 
 The decision is a pure function (`may_access` in
 `macos-driver/layout/src/access.rs`, `decide` in
@@ -133,6 +135,12 @@ Where this is weak:
   request"; such requests get an empty answer, so a value the HAL fetched
   for itself is empty. Whether the HAL caches what a client fetched is not
   known; checking it is a hand check (below).
+- The gate also trusts coreaudiod to forget a client's pid when that
+  process exits. If a client's channel to Core Audio outlived its process,
+  a request on it could be answered for whichever process reuses the pid.
+  This is not checked. The plug-in refuses a pid whose process is exiting
+  (`P_WEXIT`) or a zombie (`SZOMB`), which narrows this but does not close
+  it.
 - Every process of the console user counts as the console user's engine,
   sandboxed or not. Processes of one uid are not kept apart here (they can
   read each other's memory anyway).
@@ -140,8 +148,25 @@ Where this is weak:
 ### Rotation when the console user changes
 
 The plug-in remembers the uid it last gave the name to. Its ticker (a
-plain thread that wakes about 12 times a second) compares that uid with
-the console user's; so does every `pdAc` request, before it is answered.
+plain thread that wakes about 12 times a second) acts on changes of the
+console user:
+
+- configd tells the plug-in when `State:/Users/ConsoleUser` changes
+  (`SCDynamicStoreSetNotificationKeys` on a dispatch queue of the
+  plug-in's own; under Core Audio's sandbox profile the registration
+  succeeds). The notification wakes the ticker, which then looks.
+- The ticker also looks once in 24 wakes (about 2 s) in case a
+  notification is missed, and at every wake if the notification could not
+  be set up.
+- A `pdAc` request that finds a console user other than the one the name
+  went to is refused and wakes the ticker; the rotation is never done
+  inside a HAL request (only if no ticker runs). The card crate asks again
+  for about 0.2 s, so the new user's engine attaches once the new memory
+  is made.
+- Another uid (the login window's 0 too) is a change at once. An unknown
+  answer (configd busy or restarting) counts only when it is the second in
+  a row, so one failed lookup does not cut off the engine.
+
 On a change:
 
 1. New memory is made under a new name, and its header written at the
@@ -155,9 +180,10 @@ On a change:
    reference; from the next call no frame is written to, or read from, the
    old memory.
 4. The old name is unlinked: nobody can open it again.
-5. The plug-in waits (up to a second) until no call still holds the old
-   region, then unmaps it. If one still did, the old memory stays mapped,
-   revoked and unnamed, and is never used again.
+5. The plug-in waits (up to 100 ms) until no call still holds the old
+   region, then unmaps it. If one still does, the old memory is kept on a
+   list, revoked and unnamed and never used again, a line is logged (no
+   name), and a later wake unmaps it once no call holds any region.
 6. The card's clock carries on into the new region (same timeline, same
    seed); the new memory has no owner and no clock target.
 
@@ -220,4 +246,4 @@ These cannot be shown without installing the plug-in:
   kern.proc.pid` and an exclusive `shm_open` worked, and `stat
   /dev/console` was refused (`Operation not permitted`).
 - That a second account cannot attach, and that fast user switching cuts
-  the first user's engine off at once.
+  the first user's engine off within a wake of the switch.

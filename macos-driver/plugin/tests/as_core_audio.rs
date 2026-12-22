@@ -8,11 +8,11 @@ use anyway_card_plugin::abi::*;
 use anyway_card_plugin::io::Claim;
 use anyway_card_plugin::state::parse_channels;
 use anyway_card_plugin::{
-    check_console_for_tests, clock_waiters_for_tests, hold_clock_for_tests, log_lines_for_tests,
-    panic_ticker_for_tests, refuse_ticker_spawn_for_tests, reset_for_tests,
-    set_console_uid_for_tests, set_host_clock_for_tests, set_legacy_name_for_tests,
-    set_region_prefix_for_tests, set_ticker_wake_for_tests, ticker_counts_for_tests,
-    ticker_threads_for_tests, AnywayCard_Create,
+    check_console_for_tests, clock_waiters_for_tests, hold_clock_for_tests, hold_region_for_tests,
+    log_lines_for_tests, panic_ticker_for_tests, refuse_ticker_spawn_for_tests, reset_for_tests,
+    retired_for_tests, set_console_uid_for_tests, set_host_clock_for_tests,
+    set_legacy_name_for_tests, set_region_prefix_for_tests, set_ticker_wake_for_tests,
+    ticker_counts_for_tests, ticker_threads_for_tests, AnywayCard_Create,
 };
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -2206,6 +2206,15 @@ fn a_console_change_cuts_the_old_memory_off_at_once() {
     let before = loud_output_frames(&old);
     assert!(before > 0, "the first frames did not reach the memory");
     let instance = old.region().instance();
+    // The engine writes input ahead, as it does, into the old memory: a
+    // block the card would play at frames 512 to 1023.
+    let block: Vec<f32> = (0..1024).map(|i| 0.25 + i as f32 * 1e-4).collect();
+    let gen = old.region().generation();
+    old.region().put_input(gen, 512, &block).unwrap();
+    // Before the change the card plays it (so the path works).
+    let mut heard = vec![0.0f32; 1024];
+    card.io(OP_READ_INPUT, 512.0, &mut heard);
+    assert_eq!(heard, block, "the block did not play before the change");
 
     // Another user comes to the screen.
     set_console_uid_for_tests(Some(Some(my_uid() + 1)));
@@ -2226,10 +2235,24 @@ fn a_console_change_cuts_the_old_memory_off_at_once() {
         card.io(OP_WRITE_MIX, 512.0 * k as f64, &mut buf);
     }
     assert_eq!(r.output_head(), before, "frames reached the old memory");
-    // Input written into the old memory is not played.
-    let mut input = vec![0.0f32; 1024];
-    card.io(OP_READ_INPUT, 512.0, &mut input);
-    assert!(input.iter().all(|&x| x == 0.0));
+    // The old engine, hostile now, undoes the revocation in the header it
+    // still maps (the generation is the u32 after the 8-byte mark and the
+    // version) and writes the block again: the card must not play it, since
+    // it no longer reads that memory at all.
+    unsafe { (old.ptr.add(12) as *mut u32).write_volatile(gen) };
+    r.put_input(gen, 512, &block).unwrap();
+    let mut left = vec![0.0f32; 1024];
+    r.take_input(gen, 512, &mut left);
+    assert_eq!(left, block, "the block is not in the old memory");
+    for _ in 0..4 {
+        let mut input = vec![0.0f32; 1024];
+        card.io(OP_READ_INPUT, 512.0, &mut input);
+        assert!(
+            input.iter().all(|&x| x == 0.0),
+            "input came from the old memory"
+        );
+        assert_ne!(input, block);
+    }
 
     // The old user is refused; the new one gets new memory, which the
     // card now plays into.
@@ -2285,4 +2308,100 @@ fn memory_left_under_the_old_fixed_name_is_revoked_and_removed() {
 #[test]
 fn the_layout_is_the_one_with_private_access() {
     assert_eq!(LAYOUT_VERSION, 3);
+}
+
+#[test]
+fn the_console_user_unknown_once_is_not_a_change_but_twice_is() {
+    let _turn = serial();
+    // Only this test's looks count: the ticker does not wake meanwhile.
+    set_ticker_wake_for_tests(Some(Duration::from_secs(3_600)));
+    let card = Card::start();
+    let old = card.shared();
+    let r = unsafe { Region::from_init(old.ptr) };
+    // configd did not answer once: nothing happens.
+    set_console_uid_for_tests(Some(None));
+    check_console_for_tests();
+    assert!(!r.revoked(), "one unknown answer rotated the memory");
+    // Known again, the same user: still nothing.
+    set_console_uid_for_tests(Some(Some(my_uid())));
+    check_console_for_tests();
+    assert!(!r.revoked());
+    // Unknown twice in a row: rotated.
+    set_console_uid_for_tests(Some(None));
+    check_console_for_tests();
+    assert!(!r.revoked());
+    check_console_for_tests();
+    set_ticker_wake_for_tests(None);
+    assert!(r.revoked(), "two unknown answers in a row did not rotate");
+}
+
+#[test]
+fn memory_still_in_use_at_a_rotation_is_let_go_later() {
+    let _turn = serial();
+    let card = Card::start();
+    let old = card.shared();
+    let r = unsafe { Region::from_init(old.ptr) };
+    let lines_before = log_lines_for_tests().len();
+    // An IO call that has not finished holds the region.
+    let held = hold_region_for_tests();
+    set_console_uid_for_tests(Some(Some(my_uid() + 1)));
+    check_console_for_tests();
+    assert!(r.revoked());
+    assert_eq!(
+        retired_for_tests(),
+        1,
+        "the old memory was not kept for later"
+    );
+    drop(held);
+    check_console_for_tests();
+    assert_eq!(retired_for_tests(), 0, "the old memory was not let go");
+    let lines = log_lines_for_tests();
+    let new: Vec<&String> = lines[lines_before..].iter().collect();
+    assert!(new.iter().any(|l| l.contains("still in use")), "{new:?}");
+    for l in &new {
+        assert!(!l.contains(secret_of(&card.name())), "{l}");
+    }
+}
+
+#[test]
+fn a_request_after_a_console_change_is_refused_and_the_ticker_rotates() {
+    let _turn = serial();
+    let card = Card::start();
+    let old_name = card.name();
+    // configd already says another user is at the screen, before its
+    // notification reached the plug-in.
+    set_console_uid_for_tests(Some(Some(my_uid() + 1)));
+    // The request is refused, and the rotation left to the ticker, which
+    // it wakes.
+    assert_eq!(card.access_as(my_pid()), "");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while stat_of(&old_name).is_ok() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(stat_of(&old_name).is_err(), "the ticker did not rotate");
+}
+
+#[test]
+fn refusals_are_logged_at_most_once_a_second() {
+    let _turn = serial();
+    let card = Card::start();
+    set_console_uid_for_tests(Some(Some(my_uid() + 1)));
+    // Let the rotation the change asks for happen first.
+    check_console_for_tests();
+    std::thread::sleep(Duration::from_millis(1_100));
+    let before = log_lines_for_tests().len();
+    for pid in [0, -1, my_pid(), i32::MAX].iter().cycle().take(200) {
+        card.access_as(*pid);
+    }
+    let lines = log_lines_for_tests();
+    let refused = lines[before..]
+        .iter()
+        .filter(|l| l.contains("refused"))
+        .count();
+    assert_eq!(refused, 1, "{:?}", &lines[before..]);
+    std::thread::sleep(Duration::from_millis(1_100));
+    card.access_as(0);
+    let lines = log_lines_for_tests();
+    let last = lines.last().unwrap();
+    assert!(last.contains("199 more refused"), "{last}");
 }
