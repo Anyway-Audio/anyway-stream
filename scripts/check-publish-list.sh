@@ -20,7 +20,6 @@ order=(
   "anyway-dns crates/anyway-dns/Cargo.toml"
   "anyway-stream-proto crates/anyway-stream-proto/Cargo.toml"
   "anyway-ptp-servo crates/anyway-ptp-servo/Cargo.toml"
-  "anyway-clock-discipline crates/anyway-clock-discipline/Cargo.toml"
   "anyway-stream crates/anyway-stream/Cargo.toml"
   "anyway-stream-audio crates/anyway-stream-audio/Cargo.toml"
   "anyway-card-layout macos-driver/layout/Cargo.toml"

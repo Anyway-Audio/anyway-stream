@@ -175,7 +175,7 @@ impl RealtimeReader {
 // `SystemClock` and its kernel status rules moved to
 // `anyway-clock-discipline`; re-exported here under their old paths.
 pub use anyway_clock_discipline::linux::{
-    leap_status, take_over_calls, taken_over_status, SystemClock, SYSTEM_MAX_PPB,
+    leap_status, taken_over_status, SystemClock, SYSTEM_MAX_PPB,
 };
 
 /// A program already steering a clock, found by name in `/proc`.

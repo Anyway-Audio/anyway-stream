@@ -19,8 +19,8 @@ linuxptp's code. The servos are `anyway-ptp-servo`'s (Kalman by default,
 cores do no I/O and are tested with synthetic readings, pulses and
 sentences (`crates/anyway-stream/src/phc_tools`). The system-clock
 discipline itself (`sys::SysSync`, the leap table, `SystemClock`) lives
-in `crates/anyway-clock-discipline`, shared with Anyway Clock's NTP
-daemon, and `phc_tools` re-exports it under the same paths.
+in Anyway Base's `anyway-clock-discipline`, shared with Anyway Clock's
+NTP daemon, and `phc_tools` re-exports it under the same paths.
 
 `anyway_stream::phc_tools` re-exports `anyway_ptp_servo::ServoKind`, so
 anyway-ptp-servo is part of anyway-stream's public API: a breaking

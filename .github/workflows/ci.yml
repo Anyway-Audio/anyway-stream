@@ -91,7 +91,7 @@ jobs:
       # By package: `--all` would also take in macos-driver/, which is
       # another workspace (see the macOS job).
       - name: Format
-        run: cargo fmt --check -p anyway-dns -p anyway-stream-proto -p anyway-ptp-servo -p anyway-clock-discipline -p anyway-stream -p anyway-stream-audio -p anyway-cli -p anyway-card-bridge -p anyway-bench -p anyway-wincapture
+        run: cargo fmt --check -p anyway-dns -p anyway-stream-proto -p anyway-ptp-servo -p anyway-stream -p anyway-stream-audio -p anyway-cli -p anyway-card-bridge -p anyway-bench -p anyway-wincapture
       - name: Lints
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Lints, with the PipeWire card
@@ -258,7 +258,6 @@ jobs:
         run: |
           cargo doc -p anyway-stream-proto --no-deps
           cargo doc -p anyway-ptp-servo --no-deps
-          cargo doc -p anyway-clock-discipline --no-deps
           cargo doc -p anyway-dns --no-deps
           cargo doc -p anyway-dns --no-deps --features std
           cargo doc -p anyway-stream --no-deps
@@ -393,7 +392,7 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Lints
-        run: cargo clippy -p anyway-stream-proto -p anyway-ptp-servo -p anyway-clock-discipline -p anyway-dns -p anyway-stream -p anyway-stream-audio -p anyway-card-bridge -p anyway-cli -p anyway-bench --all-targets -- -D warnings
+        run: cargo clippy -p anyway-stream-proto -p anyway-ptp-servo -p anyway-dns -p anyway-stream -p anyway-stream-audio -p anyway-card-bridge -p anyway-cli -p anyway-bench --all-targets -- -D warnings
       # On its own, so that `std` is not switched on by anyway-stream's use of it.
       - name: Lints, anyway-dns without the standard library
         run: cargo clippy -p anyway-dns --all-targets -- -D warnings
@@ -405,7 +404,7 @@ jobs:
           cargo clippy -p anyway-bench --all-targets --features test-hooks -- -D warnings
           cargo clippy -p anyway-card-bridge --all-targets --features test-hooks -- -D warnings
       - name: Build
-        run: cargo build -p anyway-stream-proto -p anyway-ptp-servo -p anyway-clock-discipline -p anyway-dns -p anyway-stream -p anyway-stream-audio -p anyway-card-bridge -p anyway-cli -p anyway-bench
+        run: cargo build -p anyway-stream-proto -p anyway-ptp-servo -p anyway-dns -p anyway-stream -p anyway-stream-audio -p anyway-card-bridge -p anyway-cli -p anyway-bench
       - name: anyway-dns builds without the standard library
         run: cargo build -p anyway-dns
       # Each test step runs even after another failed (the job still

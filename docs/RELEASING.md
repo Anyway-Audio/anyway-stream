@@ -104,25 +104,22 @@ Cargo.toml files:
 2. `anyway-stream-proto`: on `anyway-dns`.
 3. `anyway-ptp-servo`: depends on none of the project's crates (first
    published at the next release: a new name on crates.io).
-4. `anyway-clock-discipline`: on `anyway-ptp-servo` (a new name on
-   crates.io; not published until the owner says so).
-5. `anyway-stream`: on `anyway-stream-proto`, `anyway-dns`, `anyway-ptp-servo`
-   and `anyway-clock-discipline`.
-6. `anyway-stream-audio`: on `anyway-stream`.
-7. `anyway-card-layout`: on none (from macos-driver/).
-8. `anyway-card`: on `anyway-card-layout` (from macos-driver/).
-9. `anyway-card-bridge`: on `anyway-stream`, and on `anyway-card` on macOS.
-10. `anyway-cli`: on `anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge`,
+4. `anyway-stream`: on `anyway-stream-proto`, `anyway-dns` and `anyway-ptp-servo`.
+5. `anyway-stream-audio`: on `anyway-stream`.
+6. `anyway-card-layout`: on none (from macos-driver/).
+7. `anyway-card`: on `anyway-card-layout` (from macos-driver/).
+8. `anyway-card-bridge`: on `anyway-stream`, and on `anyway-card` on macOS.
+9. `anyway-cli`: on `anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge`,
    and on `anyway-card` on macOS.
 
-Steps 7 and 8 depend on nothing in 1 to 6 and may go first, but must be
-on crates.io before 9. A crate whose version did not change is skipped:
+Steps 6 and 7 depend on nothing in 1 to 5 and may go first, but must be
+on crates.io before 8. A crate whose version did not change is skipped:
 its pin already names a published version. Cargo resolves every
 dependency, the macOS-only ones included, when it packages a crate on
 Linux, so the bridge and the command cannot be packaged until the
 `anyway-card` they pin is on crates.io. The macos-driver
 crates (`anyway-card-layout`, `anyway-card`) are published from a Mac, and
-steps 8 and 9 are best run there too; 0.1.0-alpha.3 published the Mac crates
+steps 7 and 8 are best run there too; 0.1.0-alpha.3 published the Mac crates
 from Linux with `--no-verify`.
 
 ## The `=` pins
@@ -506,8 +503,7 @@ workflow names it, so the environment comes before the crates.io publishers.
    `<that email> <contents of paradiso_signing.pub>` and
    `git config gpg.ssh.allowedSignersFile <that file>`.
 5. crates.io, after the first publish of each name (next section) and after
-   step 1: add the trusted publisher to each of the published crates
-   (`anyway-clock-discipline` too, once first published), as in
+   step 1: add the trusted publisher to each of the eight crates, as in
    "Publishing from CI" (owner `Anyway-Audio`).
 
 ## First publish of the `anyway-*` names (B4)
