@@ -16,6 +16,6 @@ Moved here from the README on 2026-12-19, unchanged but for links.
 | `macos-driver/layout` (`anyway-card-layout`) | The layout of the Mac sound card's shared memory, shared by the plug-in and the program that owns it |
 | `macos-driver/card` (`anyway-card`) | The library of the program that owns the Mac sound card: puts streams on the card's inputs and outputs and follows the network's clock (see [macos-driver/docs/sound-card.md](../macos-driver/docs/sound-card.md)) |
 | `windows-driver` | The Windows sound card's kernel driver (C, ACX/KMDF; not a crate). Stage 1, builds with the EWDK, gate-tested in a test-signed virtual machine: one render and one capture endpoint, a test tone, no link to the engine yet (see [windows-driver/README.md](../windows-driver/README.md)) |
-| `tools/anyway-cli` | The `anyway` command: `interfaces`, `devices`, `discover`, `ptp`, `receive`, `send`, `card` |
+| `tools/anyway-cli` | The `anyway` command: `interfaces`, `devices`, `discover`, `ptp`, `receive`, `send`, `card`, `analyze` |
 | `tools/anyway-bench` | `anyway-bench` (not published): two machines on one network test each other's PTP, sending and receiving, and print one report (see [its README](../tools/anyway-bench/README.md)) |
 | `tools/anyway-wincapture` | `anyway-wincapture` (not published, Windows): captures from the Anyway Card through WASAPI and measures the stage 1 test tone and every discontinuity against QPC (see [windows-driver/README.md](../windows-driver/README.md), "Stage 1 gate checklist") |

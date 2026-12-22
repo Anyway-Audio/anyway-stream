@@ -7,6 +7,9 @@
 //! which PipeWire's headers give from 0.3.50; with older headers the
 //! build would otherwise fail deep in the `pipewire` crate. Where
 //! pkg-config cannot say, the check is left to that build.
+//!
+//! On Windows: asks the linker for a main thread's stack as large as
+//! the other systems give.
 
 use std::process::Command;
 
@@ -16,6 +19,7 @@ const LEAST: (u32, u32, u32) = (0, 3, 50);
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=PKG_CONFIG");
+    windows_stack();
     let linux = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux");
     if !linux || std::env::var_os("CARGO_FEATURE_PIPEWIRE").is_none() {
         return;
@@ -46,6 +50,24 @@ fn main() {
              PipeWire.",
             LEAST.0, LEAST.1, LEAST.2
         );
+    }
+}
+
+/// The main thread's stack on Windows, as large as Linux and macOS give
+/// (8 MiB). Windows gives 1 MiB unless the program's header asks for
+/// more, and an unoptimized build needs more than that to read its own
+/// command line: every command, `--help` too, ended in a stack overflow.
+const WINDOWS_STACK: u32 = 8 * 1024 * 1024;
+
+/// Asks the linker for [`WINDOWS_STACK`] in the program's header.
+fn windows_stack() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo:rustc-link-arg-bins=/STACK:{WINDOWS_STACK}");
+    } else {
+        println!("cargo:rustc-link-arg-bins=-Wl,--stack,{WINDOWS_STACK}");
     }
 }
 

@@ -13,6 +13,52 @@ under them and stay as written.
 
 ## Unreleased
 
+### Added: the stream analyzer (`anyway analyze`)
+
+A new subcommand, on a new crate, `anyway-analyzer`. The crate was
+written here and lives in Anyway Base
+(https://github.com/Anyway-Audio/anyway-base), because Anyway Route
+uses it too; it is released from there. Until its first release the
+command takes it from Base's repository. New: the report's types may
+change.
+
+- `anyway analyze <capture>` reads a pcap or pcapng file and prints, as
+  text or as one JSON object (`--json`), what it measures of the AES67 /
+  ST 2110-30/-31 audio streams and the PTP in it. Every check is a
+  verdict (pass, info, warn, fail, or not measured) that names its
+  clause. It reads files only. `--sdp <FILE>` gives a description to
+  hold a stream against (SAP announcements in the capture are read
+  without it); `--capture-clock utc|ptp` says what the capture's times
+  are when it holds no PTP; `--strict` exits 3 on a warning and 4 on a
+  failure. See `docs/analyzer.md`.
+- Of a stream: packet time, the interval between packets with a
+  histogram, loss (a long loss told from a restart by the timestamps),
+  reordering and duplicates, restarts and steps of the capture's clock
+  (each run measured on its own), TS-DF (EBU Tech 3337) and
+  the sender timing class of AES67-2023 clause 7.5 (within 1 packet
+  time; within 17 packet times or 17 ms; beyond), RTP timestamps against
+  PTP time (from the Syncs in the capture, the path delay taken out when
+  Delay_Req and Delay_Resp are there too), DSCP, TTL, datagram size, the
+  description against the wire (payload type, packet time, rate,
+  channels, `ts-refclk`, `mediaclk`, source, TTL), and the skew and the
+  loss on both legs of an ST 2022-7 pair.
+- Of PTP: each domain's leader and what it announces, a guess at the
+  profile, Announce and Sync intervals against the stated ones, changes
+  of leader, steps of its time, a port identity used from two addresses,
+  unanswered Delay_Reqs, path delay, and DSCP: the rules of Anyway
+  Route's PTP alarms, applied to a capture.
+- IPv4 and IPv6. A bound that is this tool's own choice, where no
+  standard gives a number, is labelled so on its verdict. A capture
+  that breaks off is reported as far as it goes, with a note.
+- The library has no I/O; without the `pcap` feature it is `no_std`
+  with `alloc` and builds for WASM and for a Cortex-M. It reuses
+  `anyway-stream-proto`'s parsers. Capture files are read by the crate
+  `pcap-file` (MIT), behind the `pcap` feature (on by default). Its
+  memory is bound whatever the capture holds.
+- Design, with every check's clause: `docs/design/analyzer.md` in
+  Anyway Base. Not yet run on a capture from a real device or one with
+  hardware timestamps.
+
 ### Changed: `anyway-stream-proto`, `anyway-dns` and `anyway-ptp-servo` are released from Anyway Base
 
 - The three crates that every Anyway product shares moved, with their

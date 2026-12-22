@@ -4,6 +4,7 @@
 //! `anyway-stream`: discover streams, check the PTP clock, receive to a WAV file,
 //! and send a test tone.
 
+mod analyze;
 // The Mac sound card command's parts; only macOS has the card, but they
 // are built and tested everywhere.
 mod card;
@@ -401,6 +402,12 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Measure the AES67 / ST 2110-30 audio streams and the PTP in a
+    /// capture file (pcap or pcapng) and print each check with its
+    /// clause: packet time and jitter, loss, RTP timestamps against PTP,
+    /// the description against the wire, ST 2022-7 skew, and the PTP
+    /// leader, intervals and changes. Reads the file only
+    Analyze(analyze::AnalyzeArgs),
     /// Steer clocks with a card's PTP hardware clock (Linux): the system
     /// clock from the card's (`sys`), the card's from a GNSS receiver's
     /// pulse (`gnss`), or measure them (`offset`). No PTP is served
@@ -880,6 +887,9 @@ fn run(cli: Cli) -> Result<()> {
     if let Command::Phc { command } = &cli.command {
         return phc::run(command, &STOP);
     }
+    if let Command::Analyze(args) = &cli.command {
+        return analyze::run(args, cli.domain);
+    }
     let profile = cli_profile(&cli);
     let domain = cli.domain.unwrap_or(profile.default_domain());
     if let Some(why) = profile_flags_refused(&cli, profile, domain) {
@@ -982,7 +992,11 @@ fn run(cli: Cli) -> Result<()> {
         (None, None) => Lookup::Multicast,
     };
     match cli.command {
-        Command::Interfaces | Command::Devices | Command::Part(_) | Command::Phc { .. } => Ok(()),
+        Command::Interfaces
+        | Command::Devices
+        | Command::Part(_)
+        | Command::Phc { .. }
+        | Command::Analyze(_) => Ok(()),
         Command::Doctor {
             seconds,
             long,

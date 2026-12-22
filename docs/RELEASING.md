@@ -119,7 +119,10 @@ Cargo.toml files:
 4. `anyway-card`: on `anyway-card-layout` (from macos-driver/).
 8. `anyway-card-bridge`: on `anyway-stream`, and on `anyway-card` on macOS.
 9. `anyway-cli`: on `anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge`,
-   and on `anyway-card` on macOS.
+   and on `anyway-card` on macOS; and on `anyway-analyzer`, which is
+   released from Anyway Base (Anyway-Audio/anyway-base), not here. Until
+   Base has released it, `anyway-cli` takes it from Base's git
+   repository and cannot be published.
 
 Steps 6 and 7 depend on nothing in 1 to 5 and may go first, but must be
 on crates.io before 8. A crate whose version did not change is skipped:

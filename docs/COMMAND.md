@@ -594,10 +594,31 @@ the wording of the lines is not.
 The output holds addresses, clock identities and stream names: see
 "What not to paste" in [HELP-WANTED.md](HELP-WANTED.md) before posting it.
 
+## `anyway analyze <CAPTURE>`
+
+New, alpha. Reads a capture file (pcap or pcapng) and prints what it
+measures of the AES67 / ST 2110-30 audio streams and the PTP in it, each
+check with the clause it is held against. Reads files only: no socket is
+opened, nothing goes on the network, and no interface is needed. The
+guide is [analyzer.md](analyzer.md).
+
+| Flag | Default | What it does |
+|---|---|---|
+| `--json` | off | The report as one JSON object on standard output. |
+| `--sdp <FILE>` | none | A session description to hold the streams against; repeatable. SAP announcements in the capture are read without it. |
+| `--capture-clock unknown\|utc\|ptp` | `unknown` | What the capture's timestamps are, used when the capture holds no PTP Sync. |
+| `--utc-offset <SECONDS>` | 37 | PTP time less UTC, with `--capture-clock utc`. |
+| `--strict` | off | Exit status 3 when the worst verdict is WARN, 4 when FAIL. |
+
+Of the options for every subcommand it uses only `--domain` (the PTP
+domain to hold RTP timestamps against; by default the one with the most
+Syncs in the capture).
+
 ## Exit codes
 
 From `main` in `tools/anyway-cli/src/main.rs`, and from running the
-program with bad arguments (`doctor` adds 3 and 4, above):
+program with bad arguments (`doctor` adds 3 and 4, above, and so does
+`analyze --strict`):
 
 | Code | When |
 |---|---|

@@ -26,6 +26,12 @@ toml = "1"
 serde = { version = "1", features = ["derive"] }
 anyway-card-bridge = { path = "../../crates/anyway-card-bridge", version = "=0.1.0-beta.7" }
 anyway-stream-audio = { path = "../../crates/anyway-stream-audio", version = "=0.1.0-beta.7" }
+# `anyway analyze`: the measurements, and its report as JSON. The crate
+# is Anyway Base's and not yet released from there: taken from its
+# repository until it is, then by an ordinary requirement
+# (docs/RELEASING.md, "Publish order").
+anyway-analyzer = { git = "https://github.com/Anyway-Audio/anyway-base", rev = "0287eccaa79e1af38eaeb265d6224b5fc9c549b1", version = "0.1.0-beta.8" }
+serde_json = "1"
 
 [dev-dependencies]
 # Constructors of the bridge's values, for the tests of `anyway card`.
