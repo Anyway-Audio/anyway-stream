@@ -157,6 +157,10 @@ pub(crate) fn enable_timestamping(socket: &UdpSocket, hardware: bool) -> io::Res
         SOF_RX_SOFTWARE | SOF_TX_SOFTWARE | SOF_SOFTWARE
     } | SOF_OPT_ID
         | SOF_OPT_TSONLY;
+    set_timestamping(socket, flags)
+}
+
+fn set_timestamping(socket: &UdpSocket, flags: u32) -> io::Result<()> {
     let value = flags as libc::c_int;
     // SAFETY: sets one integer option on a socket this process owns.
     let result = unsafe {
@@ -173,6 +177,18 @@ pub(crate) fn enable_timestamping(socket: &UdpSocket, hardware: bool) -> io::Res
     } else {
         Ok(())
     }
+}
+
+/// Asks the kernel to stamp `socket`'s departures in software and to number
+/// them (`OPT_ID`) from 0, whatever was asked before. Arrivals are left as
+/// they are (`SO_TIMESTAMPNS`).
+pub(crate) fn number_departures(socket: &UdpSocket) -> io::Result<()> {
+    // The numbering starts again only when OPT_ID is newly set.
+    set_timestamping(socket, 0)?;
+    set_timestamping(
+        socket,
+        SOF_TX_SOFTWARE | SOF_SOFTWARE | SOF_OPT_ID | SOF_OPT_TSONLY,
+    )
 }
 
 /// The three stamps of an `SCM_TIMESTAMPING` control message, ns (0 where

@@ -51,6 +51,7 @@
 //! Windows and elsewhere the software path is the only one, and
 //! [`plan`] is not asked.
 
+pub(crate) mod departures;
 #[cfg(target_os = "linux")]
 pub(crate) mod linux;
 pub(crate) mod service;

@@ -38,8 +38,15 @@ const DRIFT_LIMIT: f64 = 500e-6;
 const STEP_NS: i64 = 50_000_000;
 /// Consecutive such measurements before the fit is restarted.
 const STEP_STRIKES: u32 = 3;
-/// Path delay measurements kept; the smallest is used.
+/// Path delay measurements kept; the fastest of them are used (see
+/// [`fastest`]).
 const DELAY_WINDOW: usize = 16;
+/// The share of the packets, the fastest, that time is taken from, one in
+/// this many, both ways: queues in switches and in either machine only
+/// ever add delay, so these carry the least of it.
+const FASTEST_OF: usize = 4;
+/// But no fewer Syncs than this, for a line through them.
+const FASTEST_AT_LEAST: usize = 8;
 /// Nor is one kept once it is older than this, measured from the newest:
 /// the span of [`DELAY_WINDOW`] measurements at 8 s, so that at a master's
 /// slowest Delay_Req interval (32 s) a rise in the path delay is believed
@@ -652,9 +659,54 @@ fn seed_from(identity: &PortIdentity) -> u64 {
         })
 }
 
+/// How many of `n` packets are the fastest that are used, of `syncs` Syncs
+/// held. The *same share* must be used both ways. The line through the
+/// Syncs is the master's time less their delay, and half the round trip is
+/// added to it: if the one is of average packets and the other of the
+/// fastest, the time given is early by half of how much they differ,
+/// however long it is averaged (24 µs under 100 µs of jitter, tried
+/// 2026-12-22). Taken alike, it cancels.
+fn fastest(n: usize, syncs: usize) -> usize {
+    let of = syncs.max(1);
+    let kept = (of / FASTEST_OF).max(FASTEST_AT_LEAST).min(of);
+    ((n * kept + of / 2) / of).clamp(1, n.max(1))
+}
+
+/// The least-squares line (slope, value at 0) through the `used` of
+/// `points` furthest above `line`, and any level with the last of them;
+/// flat unless `with_drift`. `above` is room to work in.
+fn through_the_fastest(
+    points: &[(f64, f64)],
+    above: &mut Vec<f64>,
+    used: usize,
+    line: (f64, f64),
+    with_drift: bool,
+) -> (f64, f64) {
+    let off = |&(x, y): &(f64, f64)| y - line.1 - line.0 * x;
+    above.clear();
+    above.extend(points.iter().map(off));
+    let last = used.clamp(1, points.len()) - 1;
+    let (_, &mut least, _) = above.select_nth_unstable_by(last, |a, b| b.total_cmp(a));
+    let fast = || points.iter().filter(|p| off(p) >= least);
+    let (n, sx, sy) = fast().fold((0.0, 0.0, 0.0), |(n, sx, sy), &(x, y)| {
+        (n + 1.0, sx + x, sy + y)
+    });
+    let (mean_x, mean_y) = (sx / n, sy / n);
+    let (sxx, sxy) = fast().fold((0.0, 0.0), |(sxx, sxy), &(x, y)| {
+        let dx = x - mean_x;
+        (sxx + dx * dx, sxy + dx * (y - mean_y))
+    });
+    let slope = if with_drift && sxx > 0.0 {
+        (sxy / sxx).clamp(-DRIFT_LIMIT, DRIFT_LIMIT)
+    } else {
+        0.0
+    };
+    (slope, mean_y - slope * mean_x)
+}
+
 /// The path delay measurements kept: at most [`DELAY_WINDOW`], none older
-/// than [`DELAY_KEPT_NS`] before the newest; the smallest is used, since
-/// queueing only ever adds delay.
+/// than [`DELAY_KEPT_NS`] before the newest; the mean of the fastest
+/// ([`fastest`]) is used.
 #[derive(Debug, Default)]
 struct DelayFilter {
     /// (local time of the request, delay).
@@ -662,7 +714,7 @@ struct DelayFilter {
 }
 
 impl DelayFilter {
-    fn push(&mut self, at_ns: i64, delay_ns: i64) -> i64 {
+    fn push(&mut self, at_ns: i64, delay_ns: i64, syncs: usize) -> i64 {
         self.kept.push_back((at_ns, delay_ns));
         while self.kept.len() > DELAY_WINDOW
             || self
@@ -672,11 +724,15 @@ impl DelayFilter {
         {
             self.kept.pop_front();
         }
-        self.kept
-            .iter()
-            .map(|&(_, delay)| delay)
-            .min()
-            .expect("the newest is kept")
+        let mut delays: Vec<i64> = self.kept.iter().map(|&(_, delay)| delay).collect();
+        delays.sort_unstable();
+        // While the path itself changes, the last of the shorter ones and the
+        // first of the longer are not averaged: only those within the lock
+        // bound of the least.
+        let near = delays.partition_point(|&d| d - delays[0] <= LOCK_BOUND_NS);
+        let used = fastest(delays.len(), syncs).min(near);
+        // Each is within MAX_PATH_DELAY_NS, so the sum is far from overflow.
+        (delays[..used].iter().sum::<i64>() as f64 / used as f64).round() as i64
     }
 
     fn clear(&mut self) {
@@ -2870,14 +2926,17 @@ impl Follower {
     /// The least-squares line through the samples held, then again
     /// without those more than twice the scatter from it (a packet delayed
     /// in a switch or in this machine's network stack lands far from the
-    /// line). The first line comes from the running sums, at no cost that
-    /// grows with the window; only the second reads the samples, once.
+    /// line), and then through the fastest alone ([`fastest`]), which gives
+    /// the time; the scatter given is that of the line before. The first
+    /// line comes from the running sums, at no cost that grows with the
+    /// window; the others read the samples, five times in all.
     fn compute_fit(&self) -> Fit {
         let &(x0, y_last) = self.samples.back().expect("at least one sample");
         let span_ns = x0 - self.samples.front().map_or(x0, |&(x, _)| x);
         let with_drift = self.samples.len() >= 4 && span_ns >= DRIFT_MIN_SPAN_NS;
 
         let (mut slope, mut value, mut scatter) = self.sums.line(with_drift, x0, y_last);
+        let (first, first_scatter) = ((slope, value), scatter);
         if scatter > 0.0 {
             // One pass: the points within twice the scatter, summed.
             let mut kept = Sums {
@@ -2892,6 +2951,28 @@ impl Follower {
             }
             if kept.n >= 4 && (kept.n as usize) < self.samples.len() {
                 (slope, value, scatter) = kept.line(with_drift, x0, y_last);
+            }
+        }
+        // Then the line through the fastest: those furthest above it (the
+        // master's time less a short delay). Twice, as the first choice is
+        // made along a line the slow ones still lean on.
+        let used = fastest(self.samples.len(), self.samples.len());
+        if scatter > 0.0 && used < self.samples.len() {
+            // One far above the line is no fast packet but a wrong stamp (a
+            // Follow_Up's, taken late): never among them.
+            let (first_slope, first_value) = first;
+            let points: Vec<(f64, f64)> = self
+                .samples
+                .iter()
+                .map(|&(x, y)| ((x - x0) as f64, y.saturating_sub(y_last) as f64))
+                .filter(|&(x, y)| y - first_value - first_slope * x <= 2.0 * first_scatter)
+                .collect();
+            if !points.is_empty() {
+                let mut above: Vec<f64> = Vec::with_capacity(points.len());
+                for _ in 0..2 {
+                    (slope, value) =
+                        through_the_fastest(&points, &mut above, used, (slope, value), with_drift);
+                }
             }
         }
         Fit {
@@ -2938,6 +3019,7 @@ impl Follower {
 
         let mut fitted = line(&points);
         let mut scatter = rms(&points, fitted);
+        let (first, first_scatter) = (fitted, scatter);
         // Fit again without the stragglers: a packet delayed in a switch or
         // in this machine's network stack lands far from the line.
         if scatter > 0.0 {
@@ -2950,6 +3032,22 @@ impl Follower {
             if kept.len() >= 4 && kept.len() < points.len() {
                 fitted = line(&kept);
                 scatter = rms(&kept, fitted);
+            }
+        }
+        let used = fastest(points.len(), points.len());
+        if scatter > 0.0 && used < points.len() {
+            let points: Vec<_> = points
+                .iter()
+                .copied()
+                .filter(|p| p.1 - (first.1 + first.0 * p.0) <= 2.0 * first_scatter)
+                .collect();
+            for _ in 0..2 {
+                let off = |p: &(f64, f64)| p.1 - (fitted.1 + fitted.0 * p.0);
+                let mut above: Vec<f64> = points.iter().map(off).collect();
+                above.sort_by(|a, b| b.total_cmp(a));
+                let least = above[(points.len() - 1).min(used - 1)];
+                let kept: Vec<_> = points.iter().copied().filter(|p| off(p) >= least).collect();
+                fitted = line(&kept);
             }
         }
         Fit {
@@ -3003,7 +3101,9 @@ impl Follower {
     }
 
     fn take_delay(&mut self, tx_ns: i64, delay: i64) {
-        let delay = self.delays.push(tx_ns, delay.max(0));
+        // One below 0 is the stamps' error and counts as measured; the delay
+        // of a path cannot be.
+        let delay = self.delays.push(tx_ns, delay, self.samples.len()).max(0);
         self.delay_ns = Some(delay);
         // The delay the lock stands on: a move beyond the lock bound from
         // it withdraws the lock, which is claimed again on the next Syncs
@@ -3486,6 +3586,9 @@ pub(crate) mod tests {
         priority1: u8,
         drift: f64,
         jitter_ns: i64,
+        /// The jitter is a queue's: the cube of an even draw, so mostly
+        /// small.
+        queueing: bool,
         two_step: bool,
         /// Which two-step Syncs have their Follow_Up handed over first,
         /// by sequence number (as when the general socket is read first).
@@ -3525,6 +3628,7 @@ pub(crate) mod tests {
                 priority1: 128,
                 drift: 0.0,
                 jitter_ns: 0,
+                queueing: false,
                 two_step: true,
                 follow_up_first: |_| false,
                 log_sync: -3,
@@ -3561,7 +3665,12 @@ pub(crate) mod tests {
                 .seed
                 .wrapping_mul(6_364_136_223_846_793_005)
                 .wrapping_add(1);
-            ((self.seed >> 33) as i64) % self.jitter_ns
+            let late = ((self.seed >> 33) as i64) % self.jitter_ns;
+            if self.queueing {
+                let share = late as f64 / self.jitter_ns as f64;
+                return (late as f64 * share * share) as i64;
+            }
+            late
         }
 
         fn header(&self, message_type: u8, sequence: u16) -> Header {
@@ -3830,21 +3939,20 @@ pub(crate) mod tests {
         assert!(follower.locked());
     }
 
+    /// Measured a second or 8 s apart, 16 are held, all inside
+    /// DELAY_KEPT_NS; with a full window of Syncs, a quarter are used.
     #[test]
-    fn the_path_delay_filter_at_1_s_and_8_s_is_the_smallest_of_the_last_16() {
-        // As before the age limit: at these intervals 16 measurements
-        // span at most 120 s, inside DELAY_KEPT_NS.
+    fn the_path_delay_is_the_mean_of_the_fastest_quarter_of_the_last_16() {
         for interval_ns in [1_000_000_000i64, 8_000_000_000] {
             let mut filter = DelayFilter::default();
             let delays: Vec<i64> = (0..40).map(|i| 100_000 + (i * 7_919) % 50_000).collect();
             for (i, &delay) in delays.iter().enumerate() {
-                let smallest = filter.push(i as i64 * interval_ns, delay);
-                let old = delays[i.saturating_sub(DELAY_WINDOW - 1)..=i]
-                    .iter()
-                    .copied()
-                    .min()
-                    .unwrap();
-                assert_eq!(smallest, old, "interval {interval_ns}, at {i}");
+                let given = filter.push(i as i64 * interval_ns, delay, 128);
+                let mut held = delays[i.saturating_sub(DELAY_WINDOW - 1)..=i].to_vec();
+                held.sort_unstable();
+                let used = (held.len() as f64 / 4.0).round().max(1.0) as usize;
+                let mean = held[..used].iter().sum::<i64>() as f64 / used as f64;
+                assert_eq!(given, mean.round() as i64, "interval {interval_ns}, at {i}");
             }
         }
     }
@@ -3852,10 +3960,51 @@ pub(crate) mod tests {
     #[test]
     fn the_path_delay_filter_keeps_128_s_and_always_the_newest() {
         let mut filter = DelayFilter::default();
-        filter.push(0, 100);
-        assert_eq!(filter.push(128_000_000_000, 300), 100);
-        assert_eq!(filter.push(160_000_000_000, 400), 300);
-        assert_eq!(filter.push(1_000_000_000_000, 500), 500);
+        filter.push(0, 100, 128);
+        assert_eq!(filter.push(128_000_000_000, 300, 128), 100);
+        assert_eq!(filter.push(160_000_000_000, 400, 128), 300);
+        assert_eq!(filter.push(1_000_000_000_000, 500, 128), 500);
+    }
+
+    /// The share of the packets used is one both ways, whatever is held.
+    #[test]
+    fn the_same_share_of_syncs_and_of_delays_is_used() {
+        for (syncs, share) in [(129, 32.0 / 129.0), (17, 8.0 / 17.0), (8, 1.0), (3, 1.0)] {
+            assert_eq!(
+                fastest(syncs, syncs),
+                (share * syncs as f64).round() as usize
+            );
+            let delays = fastest(DELAY_WINDOW, syncs) as f64 / DELAY_WINDOW as f64;
+            assert!((delays - share).abs() < 0.04, "{syncs}: {delays} {share}");
+        }
+        assert_eq!(fastest(1, 129), 1);
+    }
+
+    /// Queueing jitter both ways, mostly small and sometimes large (the
+    /// shape of a switch's queues, and of a busy machine's scheduler): the
+    /// time followed is the master's, not early by half of the average
+    /// queueing, as it was when the least path delay was added to the
+    /// average Sync.
+    #[test]
+    fn queueing_both_ways_does_not_bias_the_time_followed() {
+        let mut network = Network::new(port(1));
+        network.jitter_ns = 400_000;
+        network.queueing = true;
+        network.drift = 12e-6;
+        let mut follower = Follower::new(0, port(99));
+        let mut at = network.run(&mut follower, 0, 60);
+        let (mut sum, mut worst, mut n) = (0, 0, 0);
+        for _ in 0..300 {
+            at = network.run(&mut follower, at, 1);
+            let error = follower.clock().unwrap().ptp_ns(at) - network.ptp_at(at);
+            sum += error;
+            worst = worst.max(error.abs());
+            n += 1;
+        }
+        let mean = sum / n;
+        assert!(mean.abs() < 1_500, "mean {mean} ns");
+        // Measured: mean 0.6 µs, worst 18.9 (before: 49.7 early, worst 112).
+        assert!(worst < 25_000, "worst {worst} ns");
     }
 
     #[test]
@@ -7619,7 +7768,10 @@ pub(crate) mod tests {
             let (taken, later) = changes(&mut follower, &mut network, now, 4, |_| 8);
             assert_eq!(taken, 0, "reported early");
             assert!(follower.locked());
-            assert!(error_ns(&follower, &network, later).abs() < 50_000);
+            // On the way over: 80 µs of the 300 left after 4 s, as the
+            // Syncs from before the step leave the window over 16 s.
+            let left = error_ns(&follower, &network, later);
+            assert!(left.abs() < 100_000, "{left}");
             let (taken, _) = changes(&mut follower, &mut network, later, 6, |_| 8);
             assert_eq!(taken, 1, "reported in the end");
             assert_eq!(
