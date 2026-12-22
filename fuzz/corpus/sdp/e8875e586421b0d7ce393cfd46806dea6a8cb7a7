@@ -1,7 +1,0 @@
-vt=0 0ywds:Dan|e
-m= 500 5006 RTP/AVP 97
-i=2!
-i=PA 0/VP 48
-i=2 chlyP4 239.
-i=24 RTP/AVP 97
-i=o 5 

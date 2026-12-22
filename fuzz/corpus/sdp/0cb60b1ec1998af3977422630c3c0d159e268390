@@ -1,6 +1,0 @@
-v=0
-o=- 77 5 IN:TUP primary secondary
-m=audio 183,- 77 5 IN Idary
-m=audio 183L-  L24/t8000
-c=IN IP4 239.69.2.1/32
-a=I4

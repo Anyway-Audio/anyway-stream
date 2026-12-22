@@ -1,4 +1,0 @@
-v=0
-o=- 77 5 IA IP4 192W
-a=source-filter: incl IN IP4 * 
-a=r: 

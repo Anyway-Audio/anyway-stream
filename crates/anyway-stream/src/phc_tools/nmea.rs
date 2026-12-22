@@ -103,7 +103,9 @@ fn rmc<'a>(mut f: impl Iterator<Item = &'a str>) -> Result<NmeaTime, NmeaError> 
     // Latitude, N/S, longitude, E/W, speed, course.
     let date = f.nth(6).ok_or(NmeaError::BadField)?;
     let (h, m, s, whole) = hms(time)?;
-    if date.len() != 6 {
+    // ASCII before slicing: six bytes may hold a longer character, and
+    // a slice inside one panics.
+    if date.len() != 6 || !date.is_ascii() {
         return Err(NmeaError::BadField);
     }
     let day = digits(&date[0..2])?;
@@ -179,7 +181,7 @@ fn build(
 /// the fraction is zero).
 fn hms(field: &str) -> Result<(i64, i64, i64, bool), NmeaError> {
     let (int, frac) = field.split_once('.').unwrap_or((field, ""));
-    if int.len() != 6 {
+    if int.len() != 6 || !int.is_ascii() {
         return Err(NmeaError::BadField);
     }
     if !frac.bytes().all(|b| b.is_ascii_digit()) {
@@ -305,6 +307,37 @@ mod tests {
     /// A sentence with its checksum computed.
     pub(crate) fn sentence(body: &str) -> String {
         format!("${body}*{:02X}", checksum(body.as_bytes()))
+    }
+
+    /// A time or date field of the right length in bytes that holds a
+    /// character of more than one byte (serial noise that happens to be
+    /// UTF-8, or a gpsd host's text) is a bad field, not a panic at a
+    /// slice inside a character: the checksum is right, so it gets
+    /// that far.
+    #[test]
+    fn a_multi_byte_character_in_a_time_or_date_field_is_a_bad_field() {
+        for body in [
+            // The time: six bytes before the point, one character short.
+            "GPRMC,1\u{e9}234.00,A,4807.038,N,01131.000,E,022.4,084.4,230326,003.1,W",
+            "GPRMC,\u{20ac}\u{20ac}.00,A,4807.038,N,01131.000,E,022.4,084.4,230326,003.1,W",
+            // The date: six bytes.
+            "GPRMC,123519.00,A,4807.038,N,01131.000,E,022.4,084.4,2\u{e9}326,003.1,W",
+            "GPRMC,123519.00,A,4807.038,N,01131.000,E,022.4,084.4,230\u{e9}6,003.1,W",
+            "GPZDA,1\u{e9}234.00,23,03,2026,00,00",
+            "GPZDA,123519.00,\u{e9},03,2026,00,00",
+            "GPZDA,123519.00,23,03,2\u{e9}6,00,00",
+            // The address: five bytes.
+            "G\u{e9}MC,123519.00,A,4807.038,N,01131.000,E,022.4,084.4,230326,003.1,W",
+        ] {
+            let got = parse(&sentence(body));
+            assert!(
+                matches!(got, Err(NmeaError::BadField | NmeaError::NotASentence)),
+                "{body}: {got:?}"
+            );
+        }
+        // The checksum's two digits too.
+        assert!(parse("$GPRMC,1*\u{e9}").is_err());
+        assert!(parse("$GPRMC,1*4\u{e9}").is_err());
     }
 
     #[test]

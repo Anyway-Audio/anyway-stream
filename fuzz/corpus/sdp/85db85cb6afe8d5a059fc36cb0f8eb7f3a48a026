@@ -1,7 +1,0 @@
-v=0
-o=- 77 5 IN IP8 t=0
-a=group:DUP primaryy
-m=audio 5003 RTP/VAP 97
-
-a=rtpmap:97 L22/48000/2
-a=

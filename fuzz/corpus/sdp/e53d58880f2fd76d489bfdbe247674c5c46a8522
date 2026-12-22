@@ -1,7 +1,0 @@
-v=0
-o=- 77 0 I1 IP4=0 0
-a=group:DUP pr
-m=video 6000 RTP/AVP 100p=IEE008:trace:0
-m=video 6000 RTP/AVP 100
-a=rtpm0
-m=video 6000 RTP/AVP ma:=1idary

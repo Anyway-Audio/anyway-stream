@@ -18,9 +18,21 @@
 # changes this file, install.sh or third-party-notices.py, it is a dry run:
 # the same builds and SHA256SUMS, kept as the run's artifacts, and no release.
 #
-# Only the `release` job can write, and only to this repository's contents
-# (the release and its files), and only on a tag push. No secrets are used.
-# No build cache: a release is built from nothing.
+# The token: no job has more than `contents: read` (each job says what it
+# has), but the `release` job, on a tag push only: it writes this
+# repository's contents (the release and its files) and makes the build
+# provenance attestation of every release file and of SHA256SUMS (GitHub
+# artifact attestations: `id-token` and `attestations`), from the very files
+# it then uploads. docs/verifying-downloads.md says how a download is checked
+# against it, and what is still trusted. No secrets are used: nothing here is
+# signed with a key of ours (if macOS signing comes, it goes into a job of its
+# own under an environment, as in Anyway Route's release.yml).
+#
+# What a release is built with is pinned: the Rust toolchain (RUST_TOOLCHAIN
+# below), the runners by image version, the actions by commit. Each archive's
+# SHA-256 and SHA256SUMS's own pass from job to job as job outputs, beside the
+# files, and a file that does not have its SHA-256 is refused. The jobs that
+# only test may float. No build cache: a release is built from nothing.
 name: Release
 
 on:
@@ -34,10 +46,11 @@ on:
     paths:
       - .github/workflows/release.yml
       - scripts/install.sh
+      - scripts/test-install-attestation.sh
       - scripts/third-party-notices.py
 
-permissions:
-  contents: read
+# Nothing by default: each job names what it needs.
+permissions: {}
 
 concurrency:
   group: release-${{ github.ref }}
@@ -45,11 +58,16 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # The Rust toolchain every released command is built with (docs/RELEASING.md,
+  # "Binaries"): moved by a pull request, whose dry run builds with it.
+  RUST_TOOLCHAIN: "1.100.1"
 
 jobs:
   version:
     name: Version and tag
     runs-on: ubuntu-latest
+    permissions:
+      contents: read # the checkout
     outputs:
       version: ${{ steps.v.outputs.version }}
       prerelease: ${{ steps.v.outputs.prerelease }}
@@ -87,6 +105,14 @@ jobs:
     needs: version
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
+    permissions:
+      contents: read # the checkout
+    # Each archive's SHA-256, one output per target (each leg of the matrix sets its own).
+    outputs:
+      sha256_x86_64_unknown_linux_gnu: ${{ steps.pack.outputs.sha256_x86_64_unknown_linux_gnu }}
+      sha256_aarch64_unknown_linux_gnu: ${{ steps.pack.outputs.sha256_aarch64_unknown_linux_gnu }}
+      sha256_aarch64_apple_darwin: ${{ steps.pack.outputs.sha256_aarch64_apple_darwin }}
+      sha256_x86_64_pc_windows_msvc: ${{ steps.pack.outputs.sha256_x86_64_pc_windows_msvc }}
     strategy:
       fail-fast: false
       matrix:
@@ -101,9 +127,11 @@ jobs:
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-22.04-arm
             archive: tar.gz
-          # Apple silicon. Intel Macs: build from source (no runner here).
+          # Apple silicon. Intel Macs: build from source (no runner here). The
+          # runner is named by its version, not macos-latest: a release is
+          # not built on an image that changed by itself.
           - target: aarch64-apple-darwin
-            os: macos-latest
+            os: macos-26
             archive: tar.gz
           # Built and run on loopback in CI, never on a real network:
           # "not supported yet" (README, Platforms). The C runtime is linked
@@ -129,7 +157,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
         with:
-          toolchain: stable
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
           targets: ${{ matrix.target }}
       - name: Build
         env:
@@ -153,9 +181,13 @@ jobs:
       # and a copy downloaded by a browser is quarantined by Gatekeeper
       # (README, "Install"). Where the keys live is the owner's ruling
       # (beta plan G2; recommendation: the Mac's keychain, signing by hand).
-      # If it is done here instead, this step becomes, with the certificate
-      # (.p12) and an App Store Connect API key in the `release` environment
-      # and imported into a temporary keychain:
+      # If it is done here instead, it is not a step of this job, which runs
+      # cargo and every dependency's build script: it is a job of its own,
+      # under an environment `signing` (main and v* tags only, a required
+      # reviewer), that is handed the built file and runs only Apple's tools
+      # on it, as the job "mac-sign" of Anyway Route's release.yml. There,
+      # with the certificate (.p12) and an App Store Connect API key as that
+      # environment's secrets, imported into a temporary keychain:
       #   codesign --force --options runtime --timestamp \
       #     --sign "Developer ID Application: <name> (<team id>)" "$bin"
       #   ditto -c -k --keepParent "$bin" anyway-notarize.zip
@@ -193,6 +225,8 @@ jobs:
           rm -rf "$name"
           ls -l
           echo "file=$name.$ARCHIVE" >>"$GITHUB_OUTPUT"
+          if command -v sha256sum >/dev/null 2>&1; then sum=$(sha256sum "$name.$ARCHIVE"); else sum=$(shasum -a 256 "$name.$ARCHIVE"); fi
+          echo "sha256_${TARGET//-/_}=${sum%% *}" >>"$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: anyway-${{ matrix.target }}
@@ -203,6 +237,9 @@ jobs:
     name: SHA256SUMS
     needs: [version, build]
     runs-on: ubuntu-latest
+    permissions: {}
+    outputs:
+      sha256sums: ${{ steps.sums.outputs.sha256 }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -210,18 +247,37 @@ jobs:
           path: dist
           merge-multiple: true
       - name: Write and check SHA256SUMS
+        id: sums
         env:
           VERSION: ${{ needs.version.outputs.version }}
+          # What each build job said its archive's SHA-256 is.
+          SUM_x86_64_unknown_linux_gnu: ${{ needs.build.outputs.sha256_x86_64_unknown_linux_gnu }}
+          SUM_aarch64_unknown_linux_gnu: ${{ needs.build.outputs.sha256_aarch64_unknown_linux_gnu }}
+          SUM_aarch64_apple_darwin: ${{ needs.build.outputs.sha256_aarch64_apple_darwin }}
+          SUM_x86_64_pc_windows_msvc: ${{ needs.build.outputs.sha256_x86_64_pc_windows_msvc }}
         run: |
           set -euo pipefail
           cd dist
+          n=0
           for t in x86_64-unknown-linux-gnu.tar.gz aarch64-unknown-linux-gnu.tar.gz \
                    aarch64-apple-darwin.tar.gz x86_64-pc-windows-msvc.zip; do
-            [ -f "anyway-$VERSION-$t" ] || { echo "::error::missing anyway-$VERSION-$t"; exit 1; }
+            f="anyway-$VERSION-$t"
+            [ -f "$f" ] || { echo "::error::missing $f"; exit 1; }
+            # The file fetched here is the one its build job packed: the SHA-256 came as the
+            # job's output, not with the file.
+            target=${t%.tar.gz}; target=${target%.zip}
+            var="SUM_${target//-/_}"
+            want=${!var}
+            [ "${#want}" = 64 ] || { echo "::error::the build of $target gave no SHA-256"; exit 1; }
+            echo "$want  $f" | sha256sum -c
+            n=$((n + 1))
           done
+          [ "$(find . -type f | wc -l)" = "$n" ] || { echo "::error::a file no build job is known to have made:"; ls -l; exit 1; }
           LC_ALL=C sha256sum anyway-* | LC_ALL=C sort -k2 >SHA256SUMS
           sha256sum -c SHA256SUMS
           cat SHA256SUMS
+          sum=$(sha256sum SHA256SUMS)
+          echo "sha256=${sum%% *}" >>"$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-${{ needs.version.outputs.version }}
@@ -235,6 +291,8 @@ jobs:
     name: install.sh on ${{ matrix.os }}
     needs: [version, checksums]
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read # the checkout
     strategy:
       fail-fast: false
       matrix:
@@ -253,7 +311,7 @@ jobs:
         run: |
           set -eu
           ANYWAY_RELEASES_URL="file://$RUNNER_TEMP/releases" \
-            sh scripts/install.sh --version "$VERSION" --prefix "$RUNNER_TEMP/prefix"
+            sh scripts/install.sh --version "$VERSION" --prefix "$RUNNER_TEMP/prefix" --no-attestation
           out=$("$RUNNER_TEMP/prefix/bin/anyway" --version)
           [ "$out" = "anyway $VERSION" ] || { echo "::error::installed anyway says '$out'"; exit 1; }
           ls "$RUNNER_TEMP/prefix/share/doc/anyway-stream/"
@@ -264,11 +322,18 @@ jobs:
           dir="$RUNNER_TEMP/releases/v$VERSION"
           for f in "$dir"/anyway-*.tar.gz; do printf 'x' >>"$f"; done
           if ANYWAY_RELEASES_URL="file://$RUNNER_TEMP/releases" \
-            sh scripts/install.sh --version "$VERSION" --prefix "$RUNNER_TEMP/bad"; then
+            sh scripts/install.sh --version "$VERSION" --prefix "$RUNNER_TEMP/bad" --no-attestation; then
             echo "::error::install.sh accepted an archive that does not match SHA256SUMS"
             exit 1
           fi
           [ ! -e "$RUNNER_TEMP/bad/bin/anyway" ]
+      # The check of the build attestation (docs/verifying-downloads.md), with a stand-in gh:
+      # passed, refused, the tag not on main or not there, gh not signed in or too old,
+      # required, turned off, and a release from before attestations. (The steps above pass
+      # --no-attestation: this run's files have no attestation, which is made at the very end,
+      # on a tag only.)
+      - name: The build attestation is checked, and a file without one refused
+        run: sh scripts/test-install-attestation.sh
 
   release:
     name: GitHub release
@@ -277,11 +342,40 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write # create the release and upload its files
+      id-token: write # this run's identity, for the attestation's signing certificate (Sigstore)
+      attestations: write # keep the attestation with this repository
+      # Not artifact-metadata: actions/attest's README lists it, for the "storage record" it
+      # makes of a container image pushed to a registry (push-to-registry), which this is not.
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-${{ needs.version.outputs.version }}
           path: dist
+      - name: The release's files, and only they
+        env:
+          SHA256SUMS_SHA256: ${{ needs.checksums.outputs.sha256sums }}
+        run: |
+          set -euo pipefail
+          cd dist
+          # SHA256SUMS is the one the checksums job wrote (its SHA-256 came as that job's output).
+          [ "${#SHA256SUMS_SHA256}" = 64 ] || { echo "::error::the checksums job gave no SHA-256"; exit 1; }
+          echo "$SHA256SUMS_SHA256  SHA256SUMS" | sha256sum -c
+          sha256sum -c SHA256SUMS
+          # Every file here is in SHA256SUMS: nothing is attested or released that it does not list.
+          for f in *; do
+            [ "$f" = SHA256SUMS ] || grep -q -F -x -- "$(sha256sum -- "$f")" SHA256SUMS || { echo "::error::$f is not in SHA256SUMS"; exit 1; }
+          done
+      # Build provenance (GitHub artifact attestations, SLSA provenance v1, signed through
+      # Sigstore with this run's identity): one attestation naming every release file and
+      # SHA256SUMS by SHA-256, saying that this workflow, at this tag and commit, on a runner of
+      # GitHub's, made them. Made here, from the very files uploaded below, so a file put into
+      # the release any other way has none. Checked by scripts/install.sh, and by hand:
+      # docs/verifying-downloads.md.
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/anyway-*
+            dist/SHA256SUMS
       - name: Create the release, or add the files to it
         env:
           GH_TOKEN: ${{ github.token }}
@@ -309,7 +403,7 @@ jobs:
           - The macOS binary is not signed with a Developer ID or notarized yet.
           - Windows x86-64: built and tested on loopback only, **not supported yet**.
 
-          Check a download against SHA256SUMS: \`grep ' anyway-$VERSION-<target>' SHA256SUMS | sha256sum -c\` (macOS: \`shasum -a 256 -c\` in place of \`sha256sum -c\`).
+          Check a download against SHA256SUMS: \`grep ' anyway-$VERSION-<target>' SHA256SUMS | sha256sum -c\` (macOS: \`shasum -a 256 -c\` in place of \`sha256sum -c\`). That shows the download is whole, not where it came from. Check that this repository's release workflow built it, at this tag (GitHub CLI): \`gh attestation verify <file> --repo $GH_REPO --signer-workflow $GH_REPO/.github/workflows/release.yml --source-ref refs/tags/$TAG --deny-self-hosted-runners\` ([what that proves](https://github.com/$GH_REPO/blob/$TAG/docs/verifying-downloads.md)).
           EOF
             args=(--verify-tag --title "$VERSION" --notes-file "$notes")
             [ "$PRERELEASE" = true ] && args+=(--prerelease)

@@ -23,10 +23,13 @@ The name: Dante wrote the *Inferno* first. This is the other end of the poem.
 ## Status
 
 On crates.io as a beta while it is tested against hardware: `anyway-stream`
-0.1.0-beta.7, with `anyway-stream-audio` 0.1.0-beta.7, `anyway-stream-proto`
-0.1.0-beta.7, `anyway-ptp-servo` 0.1.0-beta.7 and `anyway-dns` 0.1.0-beta.4. `anyway-stream-proto` and
-`anyway-dns` are frozen; `anyway-stream` and `anyway-stream-audio` may still
-change before the 1.0 release candidate ([docs/stability.md](docs/stability.md)).
+0.1.0-beta.7, with `anyway-stream-audio` 0.1.0-beta.7. `anyway-stream` and
+`anyway-stream-audio` may still change before the 1.0 release candidate
+([docs/stability.md](docs/stability.md)). The wire formats
+(`anyway-stream-proto`), multicast DNS (`anyway-dns`) and the clock servos
+(`anyway-ptp-servo`) that they are built on are released from
+[Anyway Base](https://github.com/Anyway-Audio/anyway-base), the repository of the crates the Anyway products
+share; the first two are frozen.
 The sound cards stay alpha. The path is beta, then release candidates, then
 1.0, which needs ST 2110-30, ST 2022-7 and Windows support.
 
@@ -44,8 +47,12 @@ with Rust 1.95 now needed.
 
 A prebuilt binary, no Rust needed (Linux x86-64 and arm64, macOS on Apple
 silicon; Windows is built but not supported yet). The script picks the
-archive, checks it against the release's `SHA256SUMS` and installs `anyway`
-into `~/.local/bin`, never running `sudo`:
+archive, checks it against the release's `SHA256SUMS` and, where the GitHub
+CLI (`gh`) is installed and signed in, checks its build attestation (that this
+repository's release workflow built it; without `gh` that check is not made,
+and the script says so:
+[what is checked and what is still trusted](docs/verifying-downloads.md)), and
+installs `anyway` into `~/.local/bin`, never running `sudo`:
 
     curl -fsSL https://raw.githubusercontent.com/Anyway-Audio/anyway-stream/main/scripts/install.sh -o install.sh
     less install.sh                   # read it first

@@ -1,6 +1,0 @@
-v=0
-o=- 77 5 IN IP4 192&0.292&0.2.50
-s==0 099
-a=source-filter: incl   I439.68-2008:00-ӻҼ1
-a=source-filter: incl PN8:00-ӻҼ1-F:0
-a=mediacondaryau

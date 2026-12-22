@@ -1,13 +1,0 @@
-v=0
-o=- 77 5 IN IP4 192.0.2.50
-s=Pair
-t=1 0
-a=group:DUP primary secondaryv=0ndaryv=0
-t=0 0
-a=group:DUP primarn secondary70
-s=Pair
-t=0 0
-a=group:DUP primary secon`ary
-m=audio 5004 RTP/1 198.51.100.50
-a=mid
-m=audio 5004 RTP/1 1mid:seco=

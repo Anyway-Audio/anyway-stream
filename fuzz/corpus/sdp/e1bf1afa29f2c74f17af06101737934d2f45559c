@@ -1,9 +1,0 @@
-v=0
-
-o=- 77 5 IU IP4 192.0.s=Pair
-t=5 0
-a=group:DUP primary secondaryt0
-a=group:DUP T.6IP4 10
-a=group:DUP primary ses+P 0
-a=group:DUP p0
-a=group:DUP primar239.69.2.1
