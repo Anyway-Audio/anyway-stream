@@ -96,10 +96,7 @@ fn main() {
     }
     put(&root, "sdp", "sap_payload", SAP_SDP.as_bytes());
 
-    let from = link::Description {
-        name: "Studio B".into(),
-        ..link::Description::default()
-    };
+    let from = link::Description::new("Studio B");
     let hello = link::Message::Hello {
         link: 1,
         call: 2,
@@ -115,6 +112,26 @@ fn main() {
         let length = message.write(&mut bytes);
         put(&root, "link", name, &bytes[..length]);
     }
+
+    // Steps of the target: a link that runs, moves to another port and goes
+    // on; and audio with a gap, asked for, repaired and played.
+    let moves = [[8, 6, 64], [10, 0, 0], [14, 0, 1], [8, 6, 64], [9, 0, 0]];
+    put(&root, "link", "moves", &moves.repeat(3).concat());
+    let gap = [
+        [0, 0, 4],
+        [0, 0, 8],
+        [8, 0, 40],
+        [3, 0, 40],
+        [0, 0, 1],
+        [2, 0, 60],
+    ];
+    let sent = [[4, 0, 39], [5, 0, 20], [5, 0, 21], [7, 0, 0]];
+    put(
+        &root,
+        "link",
+        "repairs",
+        &[gap.concat(), sent.concat()].concat(),
+    );
 
     let origin = Ipv4Addr::new(192, 0, 2, 50);
     put(
