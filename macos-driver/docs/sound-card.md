@@ -827,8 +827,10 @@ What changed:
   measured on this Mac, so about 0.25 ms a second). Nothing in the shared memory can make
   it loop or spin: its waits are its own and the clock's step is bounded.
 - **If the thread cannot be made**, or later stops on a panic, the card
-  works as earlier builds did (the clock moves only during IO, and the
-  audio path has no lease: see `docs/design/card-access.md`), and its
+  works as earlier builds did (the clock moves only during IO; the plug-in
+  starts the thread again at the next request, and until a look succeeds
+  the card is silent once its 2 s lease runs out: see
+  `docs/design/card-access.md`), and its
   status says so: "the clock moves only during IO: no ticker thread" or
   "...: the ticker thread stopped" (both tested).
 - **Test hooks are not in the bundle.** The injected host clock, the

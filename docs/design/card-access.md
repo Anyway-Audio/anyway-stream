@@ -19,11 +19,13 @@ layout 3:
   under a new name and cuts the old memory off in the audio path, as
   soon as configd's notification or the next ticker wake (about 85 ms
   apart, each one looking) sees the change. The bound that holds however
-  late those come is the lease: while the ticker runs, the audio path
-  moves no audio to or from the memory once 2 s have passed since the
-  last look that confirmed the user the name went to (a grant counts), so
-  the old user's engine hears and feeds the card for at most 2 s after
-  the switch. See "The lease" below for what it does not cover.
+  late those come is the lease: the audio path moves no audio to or from
+  the memory once 2 s have passed since the last successful look that
+  confirmed the user the name went to (a grant counts), so the old
+  user's engine hears and feeds the card for at most 2 s after the
+  switch. Until the next look the old engine can still touch the bounded
+  clock target and ownership in its old memory, and nothing else. See
+  "The lease" below.
 - The plug-in creates its memory exclusively and checks what it made; the
   engine checks the owner, size, mark and version of what it maps.
 - The clock target stays bounded on read (±1000 ppm, slewed at 20 ppm a
@@ -283,8 +285,11 @@ notification nor the poll acted in time. Looks alone cannot be bounded
 in time, since the system decides when a thread of Core Audio's helper
 runs, so the audio path is bounded instead.
 
-The plug-in stores the host time of the last look that confirmed the
-user the name went to; giving the name counts as one. While the name is
+The plug-in stores the host time of the last successful look that
+confirmed the user the name went to: a ticker wake's, configd's
+notification's, or a `pdAc` request's (a request's look never rotates,
+but it renews the lease); giving the name counts as one. Nothing else
+renews it. While the name is
 out and that is 2 s old or older, `DoIOOperation` writes no mix to the
 output ring and gives silence in place of the input ring. The check is
 one atomic load and a read of the host clock: no lock and no system call
@@ -293,22 +298,35 @@ or configd's queue, never from the audio thread. The rightful user's
 looks renew it about 12 times a second, so it never holds them while the
 ticker wakes less than 2 s apart.
 
-What the lease guarantees: while the ticker runs, no audio moves between
-the card and memory whose user has not been confirmed at the screen in
-the last 2 s; so the old user's engine hears and feeds the card for at
-most 2 s after the switch (plus one IO cycle already under way). What it
-does not cover:
+What the lease guarantees: once the lease has run out, no audio passes
+between the card and the memory, either way, until a look confirms the
+user the name went to. So the old user's engine hears and feeds the card
+for at most 2 s after the switch (plus one IO cycle already under way).
+It fails closed: the lease holds whether a ticker runs or not.
 
-- The memory itself stays mapped and named until the rotation, which
-  waits for a look. Until then the old engine still maps a region the
-  card's clock reads its target from (bounded to ±1000 ppm and slewed at
-  20 ppm a period) and can still claim ownership there. With IO stopped
-  the lease protects nothing, since nothing moves; then the bound is the
-  look itself.
-- With no ticker running (its thread could not start, or it died) the
-  audio path is not held, since nothing would renew the lease; the
-  cut-off then rests on configd's notification and on `pdAc` requests,
-  as before.
+What the old engine can still touch until the next look (which rotates
+the memory, revokes the old header and unlinks its name), and nothing
+more:
+
+- The clock target in its old memory. The card's clock still reads it
+  there, bounded to ±1000 ppm and slewed at 20 ppm a period, so the old
+  engine can pull the card's rate within those bounds; it cannot stop or
+  jump the clock.
+- Ownership of its old memory: it can claim or keep the owner's slot
+  there (and the target with it). Ownership moves no audio past the
+  lease.
+
+With IO stopped nothing moves anyway; then the bound is the look itself
+(every ticker wake, every notification, every request).
+
+No ticker: if the ticker thread could not start or ended on a panic, the
+plug-in starts it again (at once after a panic, else at the next `pdAc`
+request or configd notification, at most one attempt a second) and logs
+each attempt. Until a look succeeds the card is silent once the lease has
+run out, and its status says why ("silent: no look has confirmed the
+user at the screen in the last 2 s", adding "and no ticker thread runs
+to look" while none does). A request's or a notification's successful
+look renews the lease meanwhile.
 - A ticker that wakes 2 s or more apart holds the rightful user's audio
   too until its next look: that is the price of the bound, and the log
   shows the late wake and the lapse.
