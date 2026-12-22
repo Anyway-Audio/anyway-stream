@@ -1,5 +1,0 @@
-v=0
-o=- 5 7 IN IP4 1100.9
-s=Co.315
-a=source-filter: incl IN IP4 239.1.2.3 1D-C1-15
-a=source-filter: incl IN IP4 239.1.2.3 198w/9]0000

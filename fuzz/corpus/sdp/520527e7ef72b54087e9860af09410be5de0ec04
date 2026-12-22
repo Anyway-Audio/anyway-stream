@@ -1,6 +1,0 @@
-v=0
-t=0 VP 97
-c=IN IP4 39.69.1.1/io 5004TR P/AVP 97
-c=IN IP4 239.69.1.1/io 50u
-c=IN IP4 239.69.1.1/io 50m=audio97
-c=IN IP4 239.69.1.1/io 5006 condary

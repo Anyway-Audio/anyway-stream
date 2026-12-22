@@ -1,5 +1,0 @@
-v=0
-o=- 311 1311321 IN IP3 yuds:t
-m=audio 5004 RTP/AVP 97
-a=rtpmap:97 L16/48000/2
-a=recvonIE158

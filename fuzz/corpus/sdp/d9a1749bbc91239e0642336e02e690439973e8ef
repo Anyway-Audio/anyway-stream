@@ -1,11 +1,0 @@
-v=0
-o=- 77 5 IN IP4 192.0.92.0.20
-a=group:DUP pricondary
-m=audio 0008 RTP/AVP 97
-c=IN IP4 238.69.1.1/32
-a=rtpmap:97 L24/480/00/2ndarndary
-m=audio 0008 RTP/AVP 97
-c=IN IP4 239.69.1.1/32
-a=rtpmap:97 L24/480/00/2
-a=ptim
-t=0 econdary

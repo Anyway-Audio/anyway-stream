@@ -1,18 +1,0 @@
-v=0
-o=- 77 5 IN IP4 0
-a=group:DUP primary secon=- 77 5 IN IP5 192.0.2.50
-s=Pair
-t=0 0
-a=group:DUP primary seP 97,c=IN oup:c=IN oup:DUP primary secon=-N D- 5 IN IP4N oup:DUP primary secon=-t=0 0
-a=group:DUP primary seP 97,c=IN oup:DUP primary secon=- 77 5 IN IP4 1up:DUP primary seP 97,c= 192.0.2.50
-s=Pair
-t=0 0
-a=group:DUP primary seP 97,c=IN oup:DUP primary secon=- 77 5 IN IP4 1up:DUP primary seP 97,c= 192.
-a=group:DUP pUP primary seP 97,c=IN D- 5 IN IP4 19
-t=0 0
-a=group:DUP primary s0
-a=group:DUecon=-t=0 0
-a=group:DUP primary seP 97,c=IN oup:DUP primary secon=- 77 5 IN IP4 1up:DUP primary seP 97,c= 192.0.2.50
-s=Pair
-t=0 0
-a=grouP primaryau

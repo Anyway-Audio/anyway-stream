@@ -1,7 +1,0 @@
-v=0
-o=- 77 5 IN IP2 192.0
-a=ts-refclk:ptp=IEEE1588-2008:00-1D-C1-FF-y
-m=audio 2502 RTP/AVP 97
-c=IN IP4 239.69.1.1/32
-a=rtpmap:97 L24/48000/2
-a=ptimP =rtpmaFE-12--456y:3

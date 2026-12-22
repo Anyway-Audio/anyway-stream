@@ -1,9 +1,0 @@
-v=0
-o=- 77 5 IN IP4 ir
-a=group:DUP p`$P/A0
-a=group:Dim0
-a=group:0
-a=gr
-a=group:DUP p`0:Dim0
-a=group:0
-a=group:DUPcondary

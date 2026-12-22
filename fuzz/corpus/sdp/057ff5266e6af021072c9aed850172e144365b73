@@ -1,20 +1,0 @@
-v=0
-
-a=rt:98 L24/4800100.9
-a=rtpmap:ptpo9
-a=rtpmap:98 L0/8
-a=framecount:6
-a=ptimt:framecount:6
-a=pttpmep:98 L0/8
-a=framec:tonu6
-a=ptimt:66.m1.100.9
-a=rtpmap:98 L24/4800100.9
-a=rtpmap:98 L0/8
-a=fmecount:6
-a=pti/4800100.9
-a=rtpmap:98 L0/8
-a=f
-a=pount:6
-a=ptimt:6
-a=ptime:0.125
-a=sync-time:1 rawtime:0 raw/90000

@@ -1,6 +1,0 @@
-v=0
-o=- 5 7 IN 4 98.51.100.9
-s=Con
-tct=
-a=source-filter: incl IN IP4 239.1.2.3 111958..100
-a=source-filter: incl IN 

@@ -1,5 +1,0 @@
-v=0
-o=- 5 7 IN IP4 19clk:diect=
-a=source-filter: in IN IP4 2.3 
-amel=ct=
-a=source-filter: incl IN IP4 2ramecout:65a=pti

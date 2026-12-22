@@ -1,5 +1,0 @@
-v=0
-o=- 77 5 IN IP4 1
-
-m=audio 5006 P 100dar
-m=audio 5006 P 100dary

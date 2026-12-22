@@ -1,8 +1,0 @@
-v=0
-o=- 77 5 IN IP4 192.0.2.50
-s=Pr%vy
-m=audio 5003 SAVPR+P/AVP 97
-g=IN IP4 31
-a=rtpmap:97 LimHts7refclkH󷷷
-
-)ta=gro 39.acary 

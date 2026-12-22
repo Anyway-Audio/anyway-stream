@@ -1,7 +1,0 @@
-v=0
-o=- 77 5 IN IP4 192.0.2.50
-s=Pa
-m=audio 2502 R+P/EVP 97v=.0 
-a=rtpmap:97 L24/48000/2
-a=ptime0
-a=g:1

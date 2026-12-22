@@ -1,6 +1,0 @@
-v=0
-o=- 5 7 IN IP4 1ate=58000/1
-m=audio 5004/1 RTP/AVP 98
-c=IN IP4 239.1.2.3/1ou IP4 .9
-a=rtpmap:98 L24/48a80
-/08=framecoun0

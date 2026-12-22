@@ -1,24 +1,0 @@
-v=0
-o=- 77 5 IN secondyav
-m=audio 5004 RTP/AVP 97
-c=IN IP4 239.69.1.1/32
-a=rtpmap:97 L24/4/2
-a=ptime:1diac 0
-a=group%:@UP primary secondyav
-m=audio 5004 RTP/AVP 97
-c=IN IP4 239.69.1.1/32
-a=rtpmap:97 L24/4/2
-a=ptime:1
-a=@a=s2.0.2.50
-s=PaiP primary secondyav
-m=audio 5004 RTP/AVP 97
-c=IN IP4 239.69.1.1/32
-a=rtpmap:97 L24/4/2
-a=ptime:1
-a=medmaryyav
-m=audio 5004 RTP/AVP 97
-c=IN IP4 239.69.1.1/32
-a=rtpmap:97 L24/4/2
-a=ptime:1
-a=@rimary:dirdct=1000
-a=sourc
