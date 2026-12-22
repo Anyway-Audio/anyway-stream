@@ -3036,3 +3036,94 @@ fn a_request_dates_its_look_from_before_the_lookup() {
     drop(card);
     drop(clock);
 }
+
+/// Puts the ticker's wait back to the usual one when dropped.
+struct UsualWake;
+impl Drop for UsualWake {
+    fn drop(&mut self) {
+        set_ticker_wake_for_tests(None);
+    }
+}
+
+#[test]
+fn a_ticker_gap_of_4_5_s_loses_no_audio_for_the_rightful_user() {
+    let _turn = serial();
+    let _usual = UsualWake;
+    // The retime saw gaps up to 4274 ms; this ticker wakes 4.5 s apart.
+    set_ticker_wake_for_tests(Some(Duration::from_millis(4_500)));
+    let card = Card::start();
+    let m = card.shared();
+    let r = m.region();
+    card.start_io();
+    let began = Instant::now();
+    let mut at = 0.0;
+    let mut head = r.output_head();
+    while began.elapsed() < Duration::from_secs(7) {
+        let mut buf = ramp(512);
+        card.io(OP_WRITE_MIX, at, &mut buf);
+        let now = r.output_head();
+        assert!(now > head, "audio held {:?} into IO", began.elapsed());
+        head = now;
+        at += 512.0;
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    card.stop_io();
+}
+
+#[test]
+fn without_a_ticker_a_user_who_left_is_silent_by_the_lease() {
+    let _turn = serial();
+    let t0 = now_ticks();
+    let clock = FakeClock::at(t0, Duration::from_secs(3_600));
+    let tps = host_ticks_per_second();
+    let at = |s: f64| t0 + (s * tps) as u64;
+    refuse_ticker_spawn_for_tests();
+    let card = Card::start();
+    assert_eq!(ticker_threads_for_tests(), 0);
+    let m = card.shared();
+    let r = m.region();
+    card.start_io();
+    // The user leaves; no notification, no request, no ticker: only the
+    // lease stands between the old engine and the card.
+    set_console_uid_for_tests(Some(Some(my_uid() + 1)));
+    clock.set(at(6.1));
+    let before = r.output_head();
+    let mut buf = ramp(512);
+    card.io(OP_WRITE_MIX, 0.0, &mut buf);
+    assert_eq!(r.output_head(), before, "audio passed after the lease");
+    let mut heard = vec![1.0f32; 1024];
+    card.io(OP_READ_INPUT, 0.0, &mut heard);
+    assert!(heard.iter().all(|&x| x == 0.0));
+    card.stop_io();
+    drop(card);
+    drop(clock);
+}
+
+#[test]
+fn io_starting_takes_a_fresh_look() {
+    let _turn = serial();
+    let t0 = now_ticks();
+    let clock = FakeClock::at(t0, Duration::from_secs(3_600));
+    let tps = host_ticks_per_second();
+    let at = |s: f64| t0 + (s * tps) as u64;
+    // Granted at 0 s; IO starts at 5.9 s with the same user at the screen.
+    let card = Card::start();
+    let m = card.shared();
+    let r = m.region();
+    clock.set(at(5.9));
+    card.start_io();
+    // At 7 s the grant's lease is over, but not the one of IO's start;
+    // configd no longer answers, so nothing else renews it.
+    set_console_uid_for_tests(Some(None));
+    clock.set(at(7.0));
+    let before = r.output_head();
+    let mut buf = ramp(512);
+    card.io(OP_WRITE_MIX, 0.0, &mut buf);
+    assert!(
+        r.output_head() > before,
+        "IO began on the grant's old lease"
+    );
+    card.stop_io();
+    drop(card);
+    drop(clock);
+}
