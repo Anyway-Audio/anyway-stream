@@ -453,6 +453,11 @@ the job ends, and `cargo publish` uses it as `CARGO_REGISTRY_TOKEN`. No
 long-lived token is stored in GitHub. Sources: https://crates.io/docs/trusted-publishing and
 https://blog.rust-lang.org/2025/07/11/crates-io-development-update-2025-07/.
 
+Its input `mac_runner` chooses the Mac, from two of GitHub's own: `macos-latest`, or
+`macos-26-intel` when GitHub starts no Apple silicon Mac for the run. On the Intel Mac the
+crates are built for Apple silicon (`--target aarch64-apple-darwin`); a dry run there builds
+them that way in the check job, before anything is approved.
+
 What fits and what does not:
 
 - The feature is available, for GitHub Actions and GitLab CI. Whether a

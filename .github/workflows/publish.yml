@@ -18,6 +18,17 @@
 # order given, so the Mac-only dependencies of anyway-card-bridge and
 # anyway-cli are built for real and the two workspaces are one run. The
 # token lives 30 minutes (crates.io docs); a long list may need two runs.
+#
+# The Mac is chosen by the input `mac_runner`, from two of GitHub's own
+# machines and no other: `macos-latest` (Apple silicon), or `macos-26-intel`
+# for when GitHub starts no Apple silicon Mac (2026-12-22: "The job was not
+# acquired by Runner of type hosted"). The input is a choice, and `runs-on`
+# does not take its text: it names one of the two labels written in this
+# file, so no value of the input can send a job, least of all the one with
+# the id-token, to a machine that is not GitHub's. On the Intel Mac the
+# crates are built for Apple silicon (`--target aarch64-apple-darwin`), as
+# they are on the other; the check job builds them that way first, so a
+# dry run shows it before anything is approved.
 name: Publish
 
 on:
@@ -36,6 +47,12 @@ on:
         type: choice
         options: ["no", "yes"]
         default: "no"
+      mac_runner:
+        description: "The Mac that checks and publishes: GitHub's Apple silicon one, or its Intel one when no Apple silicon Mac starts"
+        required: true
+        type: choice
+        options: ["macos-latest", "macos-26-intel"]
+        default: "macos-latest"
       dry_run:
         description: "Check the list and the packages only; publish nothing"
         required: true
@@ -51,7 +68,8 @@ env:
 jobs:
   check:
     name: Check the list and the packages
-    runs-on: macos-latest
+    # One of the two labels written here, whatever the input holds.
+    runs-on: ${{ inputs.mac_runner == 'macos-26-intel' && 'macos-26-intel' || 'macos-latest' }}
     permissions:
       contents: read
     steps:
@@ -61,6 +79,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
         with:
           toolchain: stable
+          # For the Intel Mac, which builds for Apple silicon; the other has it.
+          targets: aarch64-apple-darwin
       - name: Check names, order and versions
         env:
           CRATES: ${{ inputs.crates }}
@@ -83,6 +103,26 @@ jobs:
             echo "== $name"
             cargo package --list --locked --manifest-path "$manifest" >/dev/null </dev/null
           done
+      # On the Intel Mac only: each listed crate built for Apple silicon from the
+      # tree, as `cargo publish --target aarch64-apple-darwin` will build its
+      # package in the publish job. So a dry run on that Mac shows whether the
+      # Mac-only crates (anyway-card-bridge, anyway-cli) build there, before the
+      # environment's approval and before a first crate is up.
+      - name: Build for Apple silicon (the Intel Mac only)
+        env:
+          CRATES: ${{ inputs.crates }}
+        run: |
+          set -euo pipefail
+          set -f
+          if [ "$(uname -m)" = arm64 ]; then
+            echo "an Apple silicon Mac: cargo publish builds each crate for it, as before"
+            exit 0
+          fi
+          # shellcheck disable=SC2086
+          scripts/check-publish-list.sh $CRATES | while read -r name manifest; do
+            echo "== $name"
+            cargo build --locked --manifest-path "$manifest" --target aarch64-apple-darwin </dev/null
+          done
 
   publish:
     name: Publish to crates.io
@@ -91,7 +131,8 @@ jobs:
       !inputs.dry_run &&
       inputs.trusted_publishing_configured == 'yes' &&
       github.ref == 'refs/heads/main'
-    runs-on: macos-latest
+    # One of the two labels written here, whatever the input holds.
+    runs-on: ${{ inputs.mac_runner == 'macos-26-intel' && 'macos-26-intel' || 'macos-latest' }}
     # Required reviewers and deployment branches (main only) are set on
     # this environment, by the owner, before the crates.io publishers are.
     environment: release
@@ -105,6 +146,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
         with:
           toolchain: stable
+          # For the Intel Mac, which builds for Apple silicon; the other has it.
+          targets: aarch64-apple-darwin
 
       - name: Check names, order and versions again
         env:
@@ -128,11 +171,19 @@ jobs:
           set -f
           # shellcheck disable=SC2086
           list=$(scripts/check-publish-list.sh $CRATES)
+          # On the Intel Mac the package is built for Apple silicon, the only Mac
+          # the Mac-only crates are written and tested for; on an Apple silicon
+          # Mac that is its own target, with no option.
+          # (A plain word, not an array: an empty array under `set -u` stops the
+          # bash that macOS itself has.)
+          target=""
+          [ "$(uname -m)" = arm64 ] || target="--target aarch64-apple-darwin"
           while read -r name manifest; do
             # cargo publish waits until the crate is in the index, so the
             # next crate in the list can depend on it.
             echo "== $name"
-            cargo publish --locked --manifest-path "$manifest" </dev/null
+            # shellcheck disable=SC2086
+            cargo publish --locked $target --manifest-path "$manifest" </dev/null
           done <<<"$list"
 
       - name: Checksums of the published files
