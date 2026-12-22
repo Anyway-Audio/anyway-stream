@@ -21,8 +21,9 @@
 //! - A look that answers another uid (the login window's 0 too) rotates
 //!   at once; an unknown answer rotates only when it is the second in a
 //!   row.
-//! - The lease: the time of the last look that confirmed the user the
-//!   name went to (the grant counts as one). While the name is out and
+//! - The lease: the time of the last successful look that confirmed the
+//!   user the name went to: a ticker wake's, configd's notification's or
+//!   a request's (the grant counts as one). Nothing else renews it. While the name is out and
 //!   that is [`LEASE_NS`] old or older, the audio path moves no audio to
 //!   or from the memory (`may_pass` is false). So however late the looks
 //!   come, the old user's engine hears and feeds the card for at most
@@ -152,6 +153,23 @@ impl ConsoleGuard {
         let changed = self.seen.is_some_and(|s| s != console);
         self.seen = Some(console);
         changed
+    }
+
+    /// A request's look (a `pdAc` request) that answered `console` at
+    /// `now`: never rotates (the ticker or configd's notification does),
+    /// but a successful look that finds the user the name went to renews
+    /// the lease, like any other. `changed` as for `look`.
+    pub fn request(&mut self, now: u64, console: Option<u32>) -> Look {
+        let changed = self.saw(console);
+        if console.is_some() && console == self.granted {
+            self.confirm(now);
+        }
+        Look {
+            looked: true,
+            console,
+            changed,
+            rotate: false,
+        }
     }
 
     /// One look that answered `console` at `now`, whatever the rule:
@@ -412,5 +430,22 @@ mod tests {
         assert!(!g.saw(Some(0)));
         let n = g.notified(4 * S, || Some(0));
         assert!(n.looked && !n.changed && n.rotate);
+    }
+
+    #[test]
+    fn a_requests_look_renews_the_lease_but_never_rotates() {
+        let mut g = guard();
+        g.grant(501, S);
+        assert!(!g.may_pass(S + LEASE));
+        let l = g.request(S + LEASE, Some(501));
+        assert!(l.looked && !l.rotate);
+        assert!(g.may_pass(S + LEASE + LEASE - 1));
+        // Unknown or another user: no renewal, and no rotation either.
+        assert!(!g.request(10 * S, None).rotate);
+        assert!(!g.may_pass(10 * S));
+        let l = g.request(10 * S, Some(502));
+        assert!(!l.rotate && l.changed);
+        assert!(!g.may_pass(10 * S));
+        assert_eq!(g.granted(), Some(501));
     }
 }

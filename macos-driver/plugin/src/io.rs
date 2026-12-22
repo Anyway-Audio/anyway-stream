@@ -111,7 +111,7 @@ pub(crate) fn set_lease(until_ns: Option<u64>) {
 
 /// Whether the lease holds now: one atomic load and a read of the host
 /// clock, so safe on the audio thread.
-fn lease_holds() -> bool {
+pub(crate) fn lease_holds() -> bool {
     host_now() < LEASE_UNTIL.load(Ordering::Acquire)
 }
 

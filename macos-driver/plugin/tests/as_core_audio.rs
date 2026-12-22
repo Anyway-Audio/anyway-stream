@@ -2072,6 +2072,8 @@ fn a_ticker_that_panics_says_the_clock_moves_only_during_io() {
     let card = Card::start();
     assert_eq!(ticker_threads_for_tests(), 1);
     assert_eq!(card.get_text(2, &addr("pdSt", "glob", 0)), "ready");
+    // It cannot be started again at once, so it stays down for now.
+    refuse_ticker_spawn_for_tests();
     panic_ticker_for_tests();
     let deadline = Instant::now() + Duration::from_secs(2);
     while ticker_threads_for_tests() != 0 {
@@ -2088,6 +2090,38 @@ fn a_ticker_that_panics_says_the_clock_moves_only_during_io() {
     clock.set(start + (1.25 * period_ticks()) as u64);
     assert_eq!(card.zero().0 as u64, ZERO_PERIOD as u64);
     card.stop_io();
+    // Once it may start, the next request starts it again, and says so.
+    allow_ticker_spawn_for_tests();
+    std::thread::sleep(Duration::from_millis(1_100));
+    let _ = card.access_as(my_pid());
+    assert_eq!(ticker_threads_for_tests(), 1);
+    assert_eq!(card.get_text(2, &addr("pdSt", "glob", 0)), "ready");
+    assert!(log_lines_for_tests()
+        .iter()
+        .any(|l| l.contains("started the ticker thread again")));
+}
+
+#[test]
+fn a_ticker_that_panics_is_started_again_by_itself() {
+    let _turn = serial();
+    let card = Card::start();
+    let before = log_lines_for_tests().len();
+    panic_ticker_for_tests();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let lines = log_lines_for_tests();
+        if lines[before..]
+            .iter()
+            .any(|l| l.contains("the ticker thread stopped; started the ticker thread again"))
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{:?}", &lines[before..]);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(ticker_threads_for_tests(), 1);
+    ticker_wakes(2);
+    assert_eq!(card.get_text(2, &addr("pdSt", "glob", 0)), "ready");
 }
 
 // ---- who may open the card's memory -----------------------------------------
@@ -2561,6 +2595,8 @@ fn after_the_ticker_died_configds_notification_rotates_by_itself() {
     let card = Card::start();
     let old = card.shared();
     let r = unsafe { Region::from_init(old.ptr) };
+    // It stays down: it cannot be started again.
+    refuse_ticker_spawn_for_tests();
     panic_ticker_for_tests();
     let deadline = Instant::now() + Duration::from_secs(2);
     while ticker_threads_for_tests() > 0 && Instant::now() < deadline {

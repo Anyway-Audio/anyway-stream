@@ -70,12 +70,15 @@ struct Ticker {
 /// of it before the join.
 static TICKER: Mutex<Option<Ticker>> = Mutex::new(None);
 
-/// Starts the ticker, unless it runs already.
+/// Starts the ticker, unless it runs already. One that ended (a panic)
+/// is replaced: its handle is let go without a join, since this may be
+/// called from that very thread as it ends.
 pub fn start() -> std::io::Result<()> {
     let mut ticker = TICKER.lock().unwrap_or_else(|e| e.into_inner());
-    if ticker.is_some() {
+    if ticker.is_some() && alive() {
         return Ok(());
     }
+    drop(ticker.take());
     let stop = Arc::new(AtomicBool::new(false));
     let told = Arc::clone(&stop);
     RUNNING.fetch_add(1, Ordering::Relaxed);
@@ -107,19 +110,23 @@ pub const IO_ONLY: &str = "the clock moves only during IO";
 
 fn run(stop: &AtomicBool) {
     /// Counts the thread out however it ends; on a panic, says in the
-    /// card's status that the clock now moves only during IO.
-    struct Ended;
-    impl Drop for Ended {
+    /// card's status that the clock now moves only during IO, and starts
+    /// the ticker again (`revive`). Until a look succeeds again the
+    /// audio path stays held by the lease: the card fails closed.
+    struct Ended<'a>(&'a AtomicBool);
+    impl Drop for Ended<'_> {
         fn drop(&mut self) {
-            if std::thread::panicking() {
-                crate::state::add_status(&format!("{IO_ONLY}: the ticker thread stopped"));
+            let panicked = std::thread::panicking();
+            if panicked {
+                crate::state::set_ticker_note(&format!("{IO_ONLY}: the ticker thread stopped"));
             }
             RUNNING.fetch_sub(1, Ordering::Relaxed);
-            // Nothing renews the lease now: the audio path is not held.
-            crate::state::lease_off();
+            if panicked && !self.0.load(Ordering::Acquire) {
+                revive("the ticker thread stopped");
+            }
         }
     }
-    let _ended = Ended;
+    let _ended = Ended(stop);
     raise_qos();
     let mut last = Instant::now();
     while !stop.load(Ordering::Acquire) {
@@ -172,6 +179,37 @@ fn wake() -> Duration {
     WAKE
 }
 
+/// Shortest time between two attempts of `revive`.
+const REVIVE_EVERY: Duration = Duration::from_secs(1);
+/// When `revive` last tried to start the ticker.
+static LAST_REVIVE: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// With no ticker running (it could not start, or it died): starts it
+/// again, at most one attempt a second, and logs the outcome after `why`.
+/// Called when the ticker ends on a panic, at each `pdAc` request and at
+/// each notification from configd.
+pub fn revive(why: &str) {
+    if alive() {
+        return;
+    }
+    {
+        let mut last = LAST_REVIVE.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|t| t.elapsed() < REVIVE_EVERY) {
+            return;
+        }
+        *last = Some(Instant::now());
+    }
+    match start() {
+        Ok(()) => {
+            crate::state::set_ticker_note("");
+            crate::access::log(&format!("{why}; started the ticker thread again"));
+        }
+        Err(e) => crate::access::log(&format!(
+            "{why}; could not start the ticker thread again: {e}; the card is silent until a look confirms the user at the screen"
+        )),
+    }
+}
+
 /// Wakes the ticker now, if it runs (a console change to act on).
 pub fn wake_now() {
     if let Some(t) = TICKER.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
@@ -193,6 +231,7 @@ pub fn stop() {
         // A ticker that panicked has ended all the same.
         let _ = t.thread.join();
     }
+    *LAST_REVIVE.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 /// Sets the wait between wakes (None: the usual quarter period).

@@ -175,12 +175,15 @@ pub unsafe fn initialize(host: Host) {
     // Without the ticker the card still works, its clock moving only
     // while a program runs IO, as earlier builds did; a console change is
     // then seen at the next request for the name.
+    set_status(&status);
     match ticker::start() {
-        Ok(()) => set_status(&status),
-        Err(e) => set_status(&format!(
-            "{status}; {}: no ticker thread: {e}",
-            ticker::IO_ONLY
-        )),
+        Ok(()) => set_ticker_note(""),
+        Err(e) => {
+            set_ticker_note(&format!("{}: no ticker thread: {e}", ticker::IO_ONLY));
+            access::log(&format!(
+                "could not start the ticker thread: {e}; it is tried again at the next request"
+            ));
+        }
     }
 }
 
@@ -282,6 +285,7 @@ pub fn set_legacy_name(name: &str) {
 /// draining the old, at most ROTATE_DRAIN). Refusals are logged at most
 /// once a second in all; the name is never logged.
 pub fn access_for(pid: i32) -> String {
+    ticker::revive("no ticker thread was running at a request");
     let mut acc = access_lock();
     // With no ticker, nothing else tries sharing again.
     if !ticker::alive() {
@@ -297,7 +301,7 @@ pub fn access_for(pid: i32) -> String {
         if look.rotate {
             rotate(&mut acc);
         }
-    } else if acc.guard.saw(console) {
+    } else if acc.guard.request(now_ns(), console).changed {
         log_console("a request", console);
     }
     if changed && ticker::alive() {
@@ -358,6 +362,7 @@ fn log_refusal(acc: &mut Access, pid: i32, why: Refusal) {
 /// a wake nor a request. Every notification is logged with what the look
 /// answered (a uid, never a name).
 pub fn console_notified() {
+    ticker::revive("no ticker thread was running at configd's notification");
     look_at_console(Source::Configd);
 }
 
@@ -450,22 +455,43 @@ fn log_console(by: &str, console: Option<u32>) {
     access::log(&format!("{by}: the user at the screen is {who}"));
 }
 
-/// Hands the guard's lease to the audio path. Only while the ticker runs,
-/// since only its wakes renew the lease: with no ticker the audio path is
-/// not held (the cut-off then rests on configd's notification and on
-/// requests, as before the lease).
+/// Hands the guard's lease to the audio path. Fails closed: with no
+/// ticker running nothing but a request's or a notification's look renews
+/// it, and the card is silent until one succeeds.
 fn publish_lease(acc: &Access) {
-    io::set_lease(if ticker::alive() {
-        acc.guard.lease_until()
-    } else {
-        None
-    });
+    io::set_lease(acc.guard.lease_until());
 }
 
-/// The ticker ended: the audio path is no longer held (`publish_lease`).
-pub fn lease_off() {
-    let acc = access_lock();
-    publish_lease(&acc);
+/// What the status says about the ticker ("" when it runs): shown after
+/// the status, and cleared when the ticker is started again.
+static TICKER_NOTE: Mutex<String> = Mutex::new(String::new());
+
+pub fn set_ticker_note(text: &str) {
+    let mut n = TICKER_NOTE.lock().unwrap_or_else(|e| e.into_inner());
+    n.clear();
+    n.push_str(text);
+}
+
+/// The status as shown: the card's, the ticker's note, and why the card
+/// is silent while the lease has run out.
+fn shown_status() -> String {
+    let mut parts = vec![STATUS.lock().unwrap_or_else(|e| e.into_inner()).clone()];
+    parts.push(
+        TICKER_NOTE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone(),
+    );
+    if !io::lease_holds() {
+        let why = if ticker::alive() {
+            "silent: no look has confirmed the user at the screen in the last 2 s"
+        } else {
+            "silent: no look has confirmed the user at the screen in the last 2 s, and no ticker thread runs to look"
+        };
+        parts.push(why.to_string());
+    }
+    parts.retain(|p| !p.is_empty());
+    parts.join("; ")
 }
 
 /// The host time in nanoseconds (the card's clock's host time: a test's
@@ -983,7 +1009,7 @@ pub fn snapshot(addr: &Addr) -> Snapshot {
         inputs: INPUTS.load(Relaxed),
         outputs: OUTPUTS.load(Relaxed),
         running: IO_CLIENTS.load(Relaxed) > 0,
-        status: STATUS.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+        status: shown_status(),
         names: if needs_names {
             NAMES.lock().unwrap_or_else(|e| e.into_inner()).clone()
         } else {
@@ -1012,6 +1038,7 @@ pub fn reset() {
     acc.guard = ConsoleGuard::new();
     acc.share_retry = None;
     io::set_lease(None);
+    set_ticker_note("");
     drop(acc);
     CONSOLE_CHANGED.store(false, SeqCst);
     set_region_name("");
