@@ -2659,10 +2659,6 @@ mod tai_tests {
 
 #[cfg(test)]
 mod tests {
-
-    /// F-31: an `IP_PKTINFO` control message whose stated length is too
-    /// short for an `in_pktinfo` is not read past.
-    #[cfg(unix)]
     #[cfg(target_os = "linux")]
     #[test]
     fn the_system_drops_what_is_not_from_the_sources_given() {
@@ -2730,6 +2726,9 @@ mod tests {
         }
     }
 
+    /// F-31: an `IP_PKTINFO` control message whose stated length is too
+    /// short for an `in_pktinfo` is not read past.
+    #[cfg(unix)]
     #[test]
     fn a_pktinfo_control_message_too_short_for_its_payload_is_not_read() {
         let mut control = [0u64; 16];
