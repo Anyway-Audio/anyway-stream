@@ -60,9 +60,11 @@ commit that `main` does not hold.
 ## The crates and their version lines
 
 None of the `anyway-*` names was on crates.io before beta 3 (all eight returned 404 on
-2026-12-17). Their first publish is the next release, not a re-publish of
+2026-12-17). Their first publish was a new publish, not a re-publish of
 the old versions, so every crate whose content differs from its old
-published version takes a new number. "Old" is the latest of the old name
+published version took a new number. (`anyway-stream` was created on crates.io on
+2026-12-18 and has been published since; `anyway-card` is there too. The
+other names were not looked up when this was changed.) "Old" is the latest of the old name
 on crates.io; "To publish first" is what the manifests say and what B4
 uploads.
 
@@ -505,6 +507,11 @@ workflow names it, so the environment comes before the crates.io publishers.
    "Publishing from CI" (owner `Anyway-Audio`).
 
 ## First publish of the `anyway-*` names (B4)
+
+**Done for the names looked up (2026-12-21):** crates.io lists `anyway-stream`
+(created 2026-12-18) and `anyway-card`. This section stays as the record of
+how the first publish was to be made, and as the way to publish a name that
+is still new.
 
 Irreversible: a published version of a crate name can be yanked but never
 removed, and the name is then taken. The crates are new names, so trusted
