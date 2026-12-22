@@ -23,7 +23,9 @@ anyway-stream-proto = "0.1.0-beta.8"
 # Its socket driver, for RAVENNA browsing over multicast DNS.
 anyway-dns = { version = "0.1.0-beta.8", features = ["std"] }
 # The clock servos of `anyway phc sys` and `anyway phc gnss` (phc_tools).
-anyway-ptp-servo = "0.1.0-beta.8"
+# From 0.1.0-beta.9 its `ServoKind` is non-exhaustive, and
+# `phc_tools::make_servo` has the arm that asks for.
+anyway-ptp-servo = "0.1.0-beta.9"
 # The logic of links between sites, with no I/O (link_session): new in
 # 0.1.0-beta.9.
 anyway-link-core = "0.1.0-beta.9"

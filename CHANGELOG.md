@@ -80,6 +80,21 @@ A private address alone does not make a path private:
 - [docs/linking-sites.md](docs/linking-sites.md): linking sites through SRT
   or RIST gateways, with the commands checked in network namespaces.
 
+### Added: `anyway ptp sys --ptp-allowed-grandmaster`
+
+`anyway` command (and `phc_tools::run::run_ptp_sys`, which now says a
+refused grandmaster in its notes).
+
+- `anyway ptp sys --ptp-allowed-grandmaster <IDENTITY>` follows only the
+  grandmasters listed, by clock identity as the status line prints it
+  (`00-1D-C1-FF-FE-12-34-56`; repeat it or use commas; 64 at most). It
+  is the library's allow-list (`PtpConfig::allowed_grandmasters`), which
+  the command had no option for. Any other clock's Announce is dropped
+  and named in a note. The step guard bounds how fast a hostile leader
+  can move the clock, not how far in the end (about 52 minutes in a
+  year); the list bounds that, against every clock but one that copies
+  a listed identity. See `docs/ptp-sys.md`, "The step guard".
+
 ### Changed: `anyway-stream-proto`, `anyway-dns` and `anyway-ptp-servo` are released from Anyway Base
 
 - The three crates that every Anyway product shares moved, with their
@@ -104,6 +119,13 @@ A private address alone does not make a path private:
 - CI here no longer builds, lints, tests or fuzzes those three crates
   (Anyway Base's does, with the same gates), and the semver job blocks for
   no crate until the release candidates.
+- **Breaking** (`anyway-stream`): `phc_tools::ServoKind`, re-exported
+  from `anyway-ptp-servo`, is `#[non_exhaustive]` from that crate's
+  0.1.0-beta.9, so a `match` on it needs a `_` arm. `anyway-stream`
+  requires `anyway-ptp-servo` 0.1.0-beta.9 or later for that reason.
+  `phc_tools::make_servo` panics for a kind it does not know and never
+  makes another servo in its place; it knows every kind of
+  0.1.0-beta.9.
 
 ### Fixed: a stream on two legs whose packets are another size than its SDP says
 
