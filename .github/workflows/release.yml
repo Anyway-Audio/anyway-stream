@@ -180,7 +180,14 @@ jobs:
       - name: Build
         env:
           RUSTFLAGS: ${{ runner.os == 'Windows' && '-C target-feature=+crt-static' || '' }}
-        run: cargo build --release --locked -p anyway-cli --target "$TARGET"
+          # The pinned toolchain, said outright: rust-toolchain.toml at the root names
+          # `stable`, which cargo would otherwise take here in place of the one installed
+          # above (the same compiler only while stable is that version, and with no
+          # aarch64-apple-darwin target on an Intel Mac).
+          RUSTUP_TOOLCHAIN: ${{ env.RUST_TOOLCHAIN }}
+        run: |
+          rustc -Vv
+          cargo build --release --locked -p anyway-cli --target "$TARGET"
       - name: The binary runs and says its version
         run: |
           set -euo pipefail
