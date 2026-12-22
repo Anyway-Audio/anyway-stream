@@ -908,6 +908,59 @@ mod tests {
         assert!(moved.abs() < 500_000, "moved {moved}");
     }
 
+    /// Arrivals of a real stream: every tenth packet of 150 s of a 48 kHz
+    /// stream in 1 ms packets, from another computer's own crystal, over
+    /// Wi-Fi, stamped as they were read on 2026-12-22. Each is how much
+    /// later, in microseconds, it came than the one before it, less 10 ms.
+    fn real_arrivals() -> Vec<(i64, u32)> {
+        let bytes = include_bytes!("testdata/wifi-arrivals.i16le");
+        let mut late = 0i64;
+        let mut all = Vec::new();
+        for (index, change) in bytes.chunks(2).enumerate() {
+            let change = i16::from_le_bytes([change[0], change[1]]);
+            // i16::MIN stands for one that was lost.
+            if change != i16::MIN {
+                late += i64::from(change) * 1_000;
+                all.push((
+                    5_000_000_000 + index as i64 * 10_000_000 + late,
+                    (index as u32 * 480).wrapping_add(u32::MAX - 1_000_000),
+                ));
+            }
+        }
+        all
+    }
+
+    #[test]
+    fn on_a_real_sender_a_longer_path_changes_nothing_that_is_heard() {
+        let arrivals = real_arrivals();
+        assert!(arrivals.len() > 14_900);
+        // 60 ms longer from 70 s to 110 s.
+        let stepped = |arrival: i64, first: i64| {
+            let longer = (70_000_000_000..110_000_000_000).contains(&(arrival - first));
+            arrival + 60_000_000 * i64::from(longer)
+        };
+        let first = arrivals[0].0;
+        let mut plain = StreamClock::new(RATE, false);
+        let mut clock = StreamClock::new(RATE, false);
+        let mut before = StreamClock::new(RATE, false);
+        for &(arrival, timestamp) in &arrivals {
+            plain.packet_heard(arrival, timestamp, ON);
+            clock.packet_heard(stepped(arrival, first), timestamp, ON);
+            before.packet(stepped(arrival, first), timestamp);
+            // What is played at this moment, with and without the step.
+            if arrival - first > 10_000_000_000 {
+                let ptp = |clock: &StreamClock| clock.model().unwrap().ptp_ns(arrival);
+                let apart = ptp(&clock) - ptp(&plain);
+                assert!(apart.abs() < 1_500_000, "{apart} ns at {arrival}");
+            }
+        }
+        assert_eq!((clock.restarts(), clock.reanchors()), (0, 0));
+        // This sender's crystal ran about 16 ppm faster than this machine's.
+        let drift = clock.model().unwrap().drift * 1e6;
+        assert!((8.0..25.0).contains(&drift), "{drift} ppm");
+        assert_eq!(before.restarts(), 2, "as it was up to 0.1.0-beta.7");
+    }
+
     #[test]
     fn a_published_model_is_read_back_exactly() {
         use crate::clock::ClockSource;
