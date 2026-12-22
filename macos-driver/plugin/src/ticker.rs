@@ -178,6 +178,10 @@ fn arm(every: Option<Duration>) -> bool {
     if timer.is_null() {
         return false;
     }
+    #[cfg(feature = "test-hooks")]
+    if every.is_some() && TEST_DEAD_TIMER.load(Ordering::Relaxed) {
+        return true;
+    }
     // SAFETY: a timer source made by make_waker, never released.
     unsafe {
         match every {
@@ -192,21 +196,62 @@ fn arm(every: Option<Duration>) -> bool {
     true
 }
 
-/// Waits on the semaphore for at most `limit`.
-fn wait_for(limit: Duration) {
+/// Waits on the semaphore for at most `limit`. True if the wait ran out
+/// (nothing signalled: not the timer, not a request).
+fn wait_for(limit: Duration) -> bool {
     let sem = WAKER.sem.load(Ordering::Acquire);
     if sem.is_null() {
         std::thread::park_timeout(limit);
-        return;
+        return false;
     }
     let ns = i64::try_from(nanos(limit)).unwrap_or(i64::MAX);
     // SAFETY: as in signal.
     unsafe {
-        dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, ns));
+        let ran_out = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, ns)) != 0;
         // Signals that piled up meanwhile (during a slow look, say) ask for
         // one look, not one each: take them all now.
         while dispatch_semaphore_wait(sem, DISPATCH_TIME_NOW) == 0 {}
+        ran_out
     }
+}
+
+/// At most one line a second about the fallback waking the ticker: when
+/// the last went out, and how many were left out since.
+static FALLBACK_LOG: Mutex<(Option<Instant>, u32)> = Mutex::new((None, 0));
+
+/// Logs that the fallback, not the strict timer, woke the ticker after
+/// `waited`; at most one line a second, the next saying how many were left out.
+fn log_fallback(waited: Duration) {
+    let mut log = FALLBACK_LOG.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    if log
+        .0
+        .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(1))
+    {
+        log.1 = log.1.saturating_add(1);
+        return;
+    }
+    let more = std::mem::take(&mut log.1);
+    log.0 = Some(now);
+    drop(log);
+    let mut text = format!(
+        "the strict timer did not wake the ticker; its own wait did, after {} ms",
+        waited.as_millis()
+    );
+    if more > 0 {
+        text.push_str(&format!(" (and {more} more times since the last line)"));
+    }
+    crate::access::log(&text);
+}
+
+/// A test's request: arming the strict timer does nothing (a dead timer).
+#[cfg(feature = "test-hooks")]
+static TEST_DEAD_TIMER: AtomicBool = AtomicBool::new(false);
+
+/// Makes the strict timer dead (it is never armed) or alive again.
+#[cfg(feature = "test-hooks")]
+pub fn set_dead_timer(dead: bool) {
+    TEST_DEAD_TIMER.store(dead, Ordering::Relaxed);
 }
 
 struct Ticker {
@@ -306,11 +351,17 @@ fn run(stop: &AtomicBool) {
         if armed != Some(asked) {
             armed = arm(Some(asked)).then_some(asked);
         }
-        wait_for(if armed.is_some() {
+        let ran_out = wait_for(if armed.is_some() {
             asked.saturating_mul(4)
         } else {
             asked
         });
+        if ran_out && armed.is_some() {
+            // Four of the timer's periods with no signal: the strict timer
+            // did not fire, and only the ticker's own wait woke it (about
+            // 341 ms, under the late-wake line above).
+            log_fallback(waiting.elapsed());
+        }
         // How late the wake itself was: the wait alone, not the look
         // before it (logged apart, above).
         let waited = waiting.elapsed();

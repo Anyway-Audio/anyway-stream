@@ -32,7 +32,8 @@ under them and stay as written.
   the longest gap between the plug-in's wakes seen, 4.3 s; the rightful user is held only if no
   look succeeds for 6 s),
   so the old engine hears the card for at most 6 s after the switch. The plug-in's ticker is woken
-  by a strict dispatch timer, and IO starting asks it for a fresh look without waiting. Only the memory is gated: the card is
+  by a strict dispatch timer (the log says when the timer did not fire and the ticker's own
+  wait woke it), and IO starting asks it for a fresh look without waiting. Only the memory is gated: the card is
   still an ordinary Core Audio device for every user's programs. The
   channel counts and names take changes only from the console user's
   programs (new `ControlError::NotConsoleUser`). The old fixed name is held

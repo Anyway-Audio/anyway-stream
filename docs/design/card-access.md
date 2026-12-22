@@ -241,7 +241,11 @@ dispatch timer) acts on changes of the console user:
   owner's retime saw wakes 0.5 to 4.3 s apart before, with only the QoS
   class and a timed park. A wait that lasts more than 500 ms (longer than
   was asked for) is logged, so throttling shows in the log; a look that
-  takes more than 100 ms (configd slow to answer) is logged apart. After
+  takes more than 100 ms (configd slow to answer) is logged apart. The
+  wait's own timeout (four of the timer's periods, about 341 ms) is only a
+  fallback; when it, not the timer, ends a wait, that is logged too, at
+  most once a second, so a dead strict timer leaves a trace even though
+  341 ms is under the 500 ms line. After
   each wait the ticker takes every signal that piled up, so a slow look
   is followed by one look, not one for each signal.
 - IO starting (`StartIO`) asks the ticker for a fresh look (a signal of

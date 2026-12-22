@@ -12,9 +12,10 @@ use anyway_card_plugin::{
     console_notified_for_tests, fail_shares_for_tests, hold_clock_for_tests, hold_region_for_tests,
     log_lines_for_tests, panic_ticker_for_tests, refuse_ticker_spawn_for_tests, reset_for_tests,
     retired_for_tests, retry_share_now_for_tests, set_console_lookup_block_for_tests,
-    set_console_lookup_delay_for_tests, set_console_uid_for_tests, set_host_clock_for_tests,
-    set_legacy_name_for_tests, set_region_prefix_for_tests, set_ticker_wake_for_tests,
-    share_retry_for_tests, ticker_counts_for_tests, ticker_threads_for_tests, AnywayCard_Create,
+    set_console_lookup_delay_for_tests, set_console_uid_for_tests, set_dead_timer_for_tests,
+    set_host_clock_for_tests, set_legacy_name_for_tests, set_region_prefix_for_tests,
+    set_ticker_wake_for_tests, share_retry_for_tests, ticker_counts_for_tests,
+    ticker_threads_for_tests, AnywayCard_Create,
 };
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -3327,7 +3328,7 @@ fn a_slow_look_is_logged_apart_from_a_late_wake() {
     );
     // The wake itself was not late: the time of the look is not counted.
     assert!(
-        !new.iter().any(|l| l.contains("after its last wake")),
+        !new.iter().any(|l| l.contains("after it began to wait")),
         "{new:?}"
     );
     drop(card);
@@ -3355,5 +3356,57 @@ fn signals_during_a_slow_look_give_one_look_not_many() {
     let woke = ticker_counts_for_tests().0 - from;
     assert!(woke <= 3, "the ticker ran {woke} looks back to back");
     card.stop_io();
+    drop(card);
+}
+
+/// Brings the strict timer back to life when dropped.
+struct LiveTimer;
+impl Drop for LiveTimer {
+    fn drop(&mut self) {
+        set_dead_timer_for_tests(false);
+    }
+}
+
+#[test]
+fn a_dead_strict_timer_is_logged_when_the_fallback_wakes_the_ticker() {
+    let _turn = serial();
+    let _usual = UsualWake;
+    let _live = LiveTimer;
+    // The timer is never armed; the ticker's own wait (four wakes, 80 ms)
+    // then wakes it, under the 500 ms late-wake line.
+    set_dead_timer_for_tests(true);
+    set_ticker_wake_for_tests(Some(Duration::from_millis(20)));
+    let before = log_lines_for_tests().len();
+    let card = Card::start();
+    std::thread::sleep(Duration::from_millis(1_500));
+    let lines = log_lines_for_tests();
+    let fell = lines[before..]
+        .iter()
+        .filter(|l| l.contains("the strict timer did not wake the ticker"))
+        .count();
+    // About 18 fallback wakes in 1.5 s, at most one line a second.
+    assert!((1..=2).contains(&fell), "{:?}", &lines[before..]);
+    assert!(!lines[before..]
+        .iter()
+        .any(|l| l.contains("after it began to wait")));
+    drop(card);
+}
+
+#[test]
+fn a_live_strict_timer_leaves_no_fallback_line() {
+    let _turn = serial();
+    let _usual = UsualWake;
+    set_ticker_wake_for_tests(Some(Duration::from_millis(20)));
+    let before = log_lines_for_tests().len();
+    let card = Card::start();
+    std::thread::sleep(Duration::from_millis(500));
+    let lines = log_lines_for_tests();
+    assert!(
+        !lines[before..]
+            .iter()
+            .any(|l| l.contains("the strict timer did not wake the ticker")),
+        "{:?}",
+        &lines[before..]
+    );
     drop(card);
 }

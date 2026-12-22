@@ -241,6 +241,14 @@ pub fn set_console_lookup_block_for_tests(block: Option<std::time::Duration>) {
     access::set_test_lookup_block(block.map_or(0, |d| d.as_nanos() as u64));
 }
 
+/// The strict timer is dead (never armed) while `dead`; the ticker's own
+/// wait then wakes it. Not changed by a reset.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn set_dead_timer_for_tests(dead: bool) {
+    ticker::set_dead_timer(dead);
+}
+
 /// Ticker threads can start again.
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
