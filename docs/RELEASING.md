@@ -342,6 +342,27 @@ Existing tags stay as they are: unsigned, immutable.
 - **`SHA256SUMS`:** of the four archives, in the `sha256sum -c` format.
   It is unsigned, like the crates' file; it finds a damaged download, not a
   compromised release page.
+- **Build attestation:** the `release` job attests the four archives and
+  `SHA256SUMS` (GitHub artifact attestations), from the very files it
+  uploads; `scripts/install.sh` checks it where `gh` is signed in
+  ([verifying-downloads.md](verifying-downloads.md)). Nothing else can make
+  one, so never add or replace a release's file by hand: to fix a release,
+  make a new version. Creating the release by hand first still works while
+  the repository's *immutable releases* setting is off; with it on, create
+  it as a **draft** only, or let the workflow create it.
+- **Only the owner may create a `v*` tag: required.** A `v*` tag runs the release workflow
+  as it is in the tagged commit, so who can push one can release anything under this
+  repository's name, with an attestation that `gh attestation verify` by hand accepts (it does
+  not show that a tag is on `main`; `scripts/install.sh` does check that). A tag ruleset
+  (target: tags `v*`; rule: restrict creations; bypass: the owner, as repository admin) must
+  be active before a release is tagged.
+- **Pinned:** the Rust toolchain (`RUST_TOOLCHAIN` in `release.yml`; move
+  it in a pull request, whose dry run builds with it), the macOS runner
+  (`macos-26`) and the Linux ones (`ubuntu-22.04`) by image version, the
+  actions by commit, the crates by `Cargo.lock`. Each archive's SHA-256 and
+  `SHA256SUMS`'s own pass from job to job as job outputs and are compared
+  with the files. Not pinned: the tools on GitHub's runner images, and the
+  packages `apt` installs for the build.
 - **Install check:** `scripts/install.sh` is run (by `/bin/sh`) against
   the run's own files on Linux x86-64, Linux arm64 and macOS, and must
   install a binary that prints the version, and refuse an archive that

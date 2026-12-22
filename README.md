@@ -44,8 +44,12 @@ with Rust 1.95 now needed.
 
 A prebuilt binary, no Rust needed (Linux x86-64 and arm64, macOS on Apple
 silicon; Windows is built but not supported yet). The script picks the
-archive, checks it against the release's `SHA256SUMS` and installs `anyway`
-into `~/.local/bin`, never running `sudo`:
+archive, checks it against the release's `SHA256SUMS` and, where the GitHub
+CLI (`gh`) is installed and signed in, checks its build attestation (that this
+repository's release workflow built it; without `gh` that check is not made,
+and the script says so:
+[what is checked and what is still trusted](docs/verifying-downloads.md)), and
+installs `anyway` into `~/.local/bin`, never running `sudo`:
 
     curl -fsSL https://raw.githubusercontent.com/Anyway-Audio/anyway-stream/main/scripts/install.sh -o install.sh
     less install.sh                   # read it first
