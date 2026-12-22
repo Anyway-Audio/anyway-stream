@@ -214,6 +214,12 @@ a reading (the follower lost its lock or its leader).
   within the stamps' error. That is the leader's time, not a measuring error.
 * Compared with ptp4l, ptpd, statime and PPSi on simulated clocks:
   [ptp-comparison-results.md](ptp-comparison-results.md).
+* The Delay_Reqs' departures are stamped by the kernel in software
+  (`SOF_TIMESTAMPING_TX_SOFTWARE`, as ptp4l -S uses) where the driver
+  does it, so the send call's time is not in the path delay. Where it
+  does not, the middle of the call is taken, and `anyway ptp` says so and
+  how far off that may be ([how-it-works.md](how-it-works.md), "When a
+  message left").
 
 The Kalman servo's model of the system clock is the uncompensated
 crystal of `anyway phc sys` (`--oscillator`); on a clock that wanders

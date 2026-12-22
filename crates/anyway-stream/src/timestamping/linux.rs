@@ -31,6 +31,9 @@ const SOF_RX_SOFTWARE: u32 = super::SOF_RX_SOFTWARE;
 const SOF_SOFTWARE: u32 = super::SOF_SOFTWARE;
 const SOF_OPT_ID: u32 = 1 << 7;
 const SOF_OPT_TSONLY: u32 = 1 << 11;
+/// The kernel's stamp of a departure too, when the card stamps it: two
+/// messages, the software one first.
+const SOF_OPT_TX_SWHW: u32 = 1 << 14;
 /// `SCM_TSTAMP_SND`: the stamp of a departure (not of its scheduling).
 const SCM_TSTAMP_SND: u32 = 0;
 
@@ -147,12 +150,18 @@ pub(crate) fn set_card(name: &str, setting: CardSetting) -> io::Result<CardSetti
     })
 }
 
-/// Asks for stamps on `socket`: from the card (`hardware`), or from the
-/// kernel in software; departures numbered (`OPT_ID`) and returned
-/// without their payload (`OPT_TSONLY`).
+/// Asks for stamps on `socket`: from the card (`hardware`), with the
+/// kernel's software stamps of departures beside them, or from the kernel
+/// in software alone; departures numbered (`OPT_ID`) and returned without
+/// their payload (`OPT_TSONLY`).
 pub(crate) fn enable_timestamping(socket: &UdpSocket, hardware: bool) -> io::Result<()> {
     let flags = if hardware {
-        SOF_RX_HARDWARE | SOF_TX_HARDWARE | SOF_RAW_HARDWARE
+        SOF_RX_HARDWARE
+            | SOF_TX_HARDWARE
+            | SOF_RAW_HARDWARE
+            | SOF_TX_SOFTWARE
+            | SOF_SOFTWARE
+            | SOF_OPT_TX_SWHW
     } else {
         SOF_RX_SOFTWARE | SOF_TX_SOFTWARE | SOF_SOFTWARE
     } | SOF_OPT_ID

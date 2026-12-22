@@ -895,7 +895,8 @@ research behind the route is not in the repository.
   rule, an Android tether, a Thunderbolt Bridge, a Thunderbolt Ethernet
   port, Internet Sharing.
 - PTP serving under load: every two-step Sync gets its Follow_Up
-  (IEEE 1588-2019 7.3.8.3), stamped with the middle of its send call. A
+  (IEEE 1588-2019 7.3.8.3), stamped with the middle of its send call
+  where neither the card nor the kernel stamps it. Then a
   send over 200 µs (`ordinary_clock::LATE_SEND_NS`) can put up to half of
   itself into a follower's time; each is counted
   (`ClockStatus::late_sync_stamps`, shown on the `anyway-stream` status line

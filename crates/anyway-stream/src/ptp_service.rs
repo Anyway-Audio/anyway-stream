@@ -129,7 +129,9 @@ pub use crate::peer_delay::{DelayMechanism, PeerDelayStatus};
 use crate::peer_delay::{DEFAULT_LOG_MIN_PDELAY_REQ_INTERVAL, LOG_MIN_PDELAY_REQ_INTERVAL_RANGE};
 use crate::ring::Snapshot;
 use crate::sleep::{self, SleepCursor, SleepMonitor};
+use crate::timestamping::departures::{Departure, Departures};
 use crate::timestamping::service::{ArrivalTime, DepartureTime, Hardware};
+pub use crate::timestamping::DepartureStamps;
 pub use crate::timestamping::{HardwareStatus, HardwareTimestamps, Refusal as HardwareRefusal};
 
 /// How often the sending thread looks for work.
@@ -604,6 +606,8 @@ struct Shared {
     hardware: Option<Arc<Hardware>>,
     /// Why hardware stamps are not used, when they are not.
     hardware_refusal: Option<HardwareRefusal>,
+    /// When event messages left, where the card does not say.
+    departures: Departures,
     /// Whether there is a time to give, then the three parts of the
     /// [`ClockModel`].
     model: Snapshot<4>,
@@ -997,6 +1001,7 @@ impl Shared {
         Shared {
             clock: Mutex::new(clock),
             hardware: None,
+            departures: Departures::default(),
             hardware_refusal: None,
             model: Snapshot::new([0; 4]),
             status: Snapshot::new(status),
@@ -1037,6 +1042,14 @@ impl Shared {
     /// its status.
     fn with<R>(&self, f: impl FnOnce(&mut OrdinaryClock) -> R) -> R {
         self.with_at(local_now_ns, f)
+    }
+
+    /// Reports a message that left at `departure`; gives what must follow.
+    fn left(&self, report: Sent, departure: Departure) -> Vec<Transmit> {
+        self.with(|clock| match departure {
+            Departure::Kernel(at) => clock.sent_stamped(report, at),
+            Departure::Between(before, after) => clock.sent_between(report, before, after),
+        })
     }
 
     /// As [`Shared::with`], but first, if the machine slept since the last
@@ -1188,10 +1201,11 @@ pub struct Advertised {
     pub quality: ClockQuality,
 }
 
-/// How PTP event messages are timestamped. With [`Timestamping::Software`]
-/// and [`Timestamping::Kernel`] departures are stamped in software, around
-/// the send; with [`Timestamping::Hardware`] both ways by the card. More
-/// kinds may come.
+/// How PTP event messages are timestamped on arrival; with
+/// [`Timestamping::Hardware`] on departure too. Otherwise departures are
+/// stamped by the kernel where it does (Linux, with most drivers), else
+/// taken as the middle of the send call: [`PtpService::departure_stamps`]
+/// says how many of each. More kinds may come.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Timestamping {
@@ -1652,9 +1666,8 @@ impl Sockets {
                     // Every send on this socket is numbered by the kernel,
                     // so they are made one at a time, under the lock.
                     let mut keys = recover(&hardware.keys);
-                    let before = local_now_ns();
-                    let sent = socket.send_to(&bytes, to);
-                    let after = local_now_ns();
+                    let (sent, before, after) =
+                        clock.departures.time(|| socket.send_to(&bytes, to));
                     if sent.is_err() {
                         continue;
                     }
@@ -1684,39 +1697,55 @@ impl Sockets {
                             });
                     match hardware.departure_time(socket, &mut keys, key, before, to_local_master) {
                         DepartureTime::Card(left) => {
+                            clock.departures.note_card();
                             next.extend(clock.with(|clock| clock.sent(report, left)))
                         }
-                        DepartureTime::Software => next
-                            .extend(clock.with(|clock| clock.sent_between(report, before, after))),
+                        DepartureTime::Software(wall) => {
+                            next.extend(clock.left(report, software_departure(wall, before, after)))
+                        }
                         // A Sync's Follow_Up must still go (IEEE 1588-2019
                         // 7.3.8.3): with the software stamp, counted; so must
                         // a Pdelay_Resp's, which its requester waits for. A
                         // Delay_Req's or Pdelay_Req's measurement is dropped.
-                        DepartureTime::Missed
+                        DepartureTime::Missed(wall)
                             if matches!(report, Sent::Sync(_) | Sent::PdelayResp(_)) =>
                         {
-                            next.extend(
-                                clock.with(|clock| clock.sent_between(report, before, after)),
-                            )
+                            next.extend(clock.left(report, software_departure(wall, before, after)))
                         }
-                        DepartureTime::Missed => {}
+                        DepartureTime::Missed(_) => {}
                     }
                     continue;
                 }
-                let before = local_now_ns();
-                let sent = socket.send_to(&bytes, to);
-                let after = local_now_ns();
-                if let (Ok(_), Some(report)) = (sent, transmit.report) {
-                    // The packet left somewhere inside the call. A Sync's
-                    // Follow_Up goes however long it took; a slow one is
-                    // counted by the clock.
-                    next.extend(clock.with(|clock| clock.sent_between(report, before, after)));
+                if transmit.port == Port::General {
+                    // Not timed.
+                    let _ = socket.send_to(&bytes, to);
+                    continue;
+                }
+                let sent = clock.departures.send(socket, || socket.send_to(&bytes, to));
+                if let (Ok(departure), Some(report)) = (sent, transmit.report) {
+                    // A Sync's Follow_Up goes however it was timed.
+                    next.extend(clock.left(report, departure));
                 }
             }
             pending = next;
             reply_to = None;
         }
     }
+}
+
+/// A departure on a socket the card stamps, timed in software: by the
+/// kernel's stamp (wall clock), if it came, of a send between these local
+/// times.
+fn software_departure(wall_ns: Option<i64>, before: i64, after: i64) -> Departure {
+    #[cfg(target_os = "linux")]
+    if let Some(left) =
+        wall_ns.and_then(|wall| crate::timestamping::departures::to_local(wall, before))
+    {
+        return Departure::Kernel(left);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = wall_ns;
+    Departure::Between(before, after)
 }
 
 /// Says which PTP port could not be opened and, when the system refused it,
@@ -1937,6 +1966,9 @@ impl PtpService {
         // For CLOCK_DESCRIPTION (management): the port's addresses.
         ordinary.set_port_addresses(interface, net::hardware_address(interface));
         let mut shared = Shared::new_on(ordinary, config.domain, monitor);
+        if hardware.is_none() {
+            shared.departures.ask(&event);
+        }
         shared.hardware = hardware.clone();
         shared.hardware_refusal = hardware_refusal;
         let clock = Arc::new(shared);
@@ -2405,6 +2437,30 @@ impl PtpService {
             .hardware
             .as_ref()
             .map(|hardware| hardware.status())
+    }
+
+    /// How the departures of this clock's event messages (Sync, Delay_Req
+    /// and the peer delay messages) were stamped, and how far off those
+    /// may be that nothing better than the send call timed.
+    pub fn departure_stamps(&self) -> DepartureStamps {
+        self.clock.departures.status()
+    }
+
+    /// For tests: every send call of an event message ends this much later
+    /// than it does, as when the sending thread loses the processor just
+    /// after its packet has left.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn end_sends_late_for_test(&self, by_ns: i64) {
+        self.clock.departures.end_sends_late(by_ns);
+    }
+
+    /// For tests: departures are timed as where the system or the driver
+    /// gives no stamps.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn withhold_departure_stamps_for_test(&self) {
+        self.clock.departures.withhold_stamps(true);
     }
 
     /// Why the card's hardware timestamps are not used, when they are

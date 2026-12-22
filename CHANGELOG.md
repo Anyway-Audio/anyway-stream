@@ -13,28 +13,40 @@ under them and stay as written.
 
 ## Unreleased
 
-### Changed: PTP time is taken from the fastest packets both ways, and departures are stamped by the kernel
+### Changed: PTP time is taken from the fastest packets both ways
 
 `anyway-stream`, the `anyway` command and everything that follows PTP.
 
 - The time followed was the average Sync plus the least path delay, early
   by half of the average queueing on the way. It is now taken from the
-  fastest quarter of the packets in both directions. On simulated clocks
-  and real packets: 100 Mbit/s links with bursts, 186 µs before and 10 µs
-  after (median error); 100 µs of jitter, 31 and 2 µs. The path delay shown
+  fastest quarter of the packets in both directions. The path delay shown
   is the mean of the fastest quarter of the last 16, no longer their
   least. A step of the master's time under 1 ms still takes up to 16 s to
-  be followed in full.
-- On Linux, without hardware timestamps, departures (Sync, Delay_Req and
-  the peer delay messages) are stamped by the kernel where the network
-  driver does that, not by the program around the send. Followers of an
-  Anyway clock that serves were about 40 µs off it on a busy machine, and
-  are now within a few. `PtpService::kernel_departures` and
-  `PtpService::kernel_departure_counts` say whether and how often; the
-  `anyway ptp` command says so as it starts.
+  be followed in full. Measured: `docs/ptp-comparison-results.md`.
 - `docs/ptp-comparison-protocol.md`, `docs/ptp-comparison-results.md` and
   `scripts/ptp-compare/`: our clock against ptp4l, ptpd, statime and PPSi,
   as follower, leader and in elections.
+
+### Fixed: when a PTP message left, on a card that does not stamp it
+
+`anyway-stream` and the `anyway` command.
+
+- On Linux, event messages (Sync, Delay_Req and the peer delay messages)
+  are now stamped by the kernel as the driver takes them, where the card
+  does not do it. Before, the middle of the send call was taken: a call
+  that ended late moved the stamp by half as much, and a peer's measured
+  link delay by a quarter, below zero at times (linuxptp's ptp4l measured
+  -778 ns on loopback). Where the kernel gives no stamp (some drivers,
+  macOS, Windows), the middle is still taken, and that is now said, with
+  how far off it may be: `PtpService::departure_stamps`, a line from
+  `anyway ptp`, and `tx_*` in its `--measure`. A clock that loses the
+  kernel's stamps while it serves announces the wider variance.
+- A delay that comes out below zero is still used as 0, but no longer
+  hidden: `PeerDelayStatus::last_link_delay_ns` gives it as measured (it
+  gave 0) and `negative_link_delays` counts them; for Delay_Reqs,
+  `Status::last_path_delay_ns` and `negative_path_delays`.
+- `ClockStatus::late_sync_stamps` counts only Syncs that nothing better
+  than the send call timed.
 
 ### Added: `anyway ptp sys`, the system clock on a PTP leader's time (ptp4l's role)
 
