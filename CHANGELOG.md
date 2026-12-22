@@ -17,14 +17,19 @@ under them and stay as written.
 
 - **Breaking, and to do before you upgrade: read your grandmaster
   allow-lists again.** The PTP clockIdentity of every Anyway clock is new,
-  in every mode. A list (`PtpConfig::allowed_grandmasters`) made with
-  0.1.0-beta.7 or older holds the old ones, so it refuses the leader it
-  was made to allow, and each clock with such a list then serves by
-  itself. Turn the lists off, upgrade the clocks, read each new identity
-  from `anyway ptp`, then make the lists again. `PtpService::allow_list_warning` says it when a list
-  holds an identity in the old form (FF-FE in the middle): a host should
-  show it. The same goes for an identity kept in a stream description or
-  a monitoring tool.
+  in every mode. A list made with 0.1.0-beta.7 or older
+  (`PtpConfig::allowed_grandmasters`, and any identity given to
+  `anyway ptp sys --ptp-allowed-grandmaster`) names the old ones, so it
+  refuses the leader it was made to allow: a clock that may serve then
+  serves by itself, and `anyway ptp sys` holds over with no leader. Turn
+  the lists off, upgrade the clocks, read each new identity, then make the
+  lists again. To read it: `anyway ptp` on the clock's own machine prints
+  it at the start, and `anyway ptp sys --observe` with no list prints the
+  leader's as `leader=`. A list that holds an identity in the old form
+  (FF-FE in the middle) is said by `PtpService::allow_list_warning`, which
+  a host should show, and in a note of `anyway ptp sys`. The same goes for
+  an identity kept in a stream description or a monitoring tool. Other
+  makers' clocks keep theirs.
 - The new identity is an ELI-48 on the Administrator CID 3A-A3-F8
   (`anyway-conformance`'s `identity`), no longer the card's MAC with
   FF-FE. It is hashed from the card's address with the machine's own ID
@@ -38,8 +43,9 @@ under them and stay as written.
   random on the same CID.
 - `--conformance <SPEC>` for every command. Under `strict`: IEEE 1588's
   election (no follow-first, no serve hold, no wait for a second worse
-  Announce; each is a row of its own, and `Election` in `PtpConfig`), the AES67
-  media profile with its Annex A defaults, `send` with TSMODE and
+  Announce; each is a row of its own, and `Election` in `PtpConfig`), the
+  default values of AES67 Annex A for PTP (the media profile itself is not
+  claimed), `send` with TSMODE and
   TSDELAY, `receive --sync-failure report` by default and no fall-back to
   the stream's own timing when there is no PTP lock, and every flag
   that departs refused (exit status 2) with the override that allows it.
@@ -75,8 +81,25 @@ under them and stay as written.
   `ptp.profile-identifier` is retired).
 - `anyway-stream` depends on `anyway-conformance` (re-exported as
   `anyway_stream::conformance`), the conformance switch's shared crate,
-  released from Anyway Base (Anyway-Audio/anyway-base); until then it is
-  taken from Base's git repository (docs/RELEASING.md).
+  released from Anyway Base (Anyway-Audio/anyway-base).
+- `anyway ptp sys --ptp-allowed-grandmaster` departs from IEEE 1588-2019
+  9.3 (`ptp.leader-allow-list`), so `strict` refuses it unless that
+  departure is allowed.
+
+### Added: `anyway ptp sys --ptp-allowed-grandmaster`
+
+`anyway` command (and `phc_tools::run::run_ptp_sys`, which now says a
+refused grandmaster in its notes).
+
+- `anyway ptp sys --ptp-allowed-grandmaster <IDENTITY>` follows only the
+  grandmasters listed, by clock identity as the status line prints it
+  (`00-1D-C1-FF-FE-12-34-56`; repeat it or use commas; 64 at most). It
+  is the library's allow-list (`PtpConfig::allowed_grandmasters`), which
+  the command had no option for. Any other clock's Announce is dropped
+  and named in a note. The step guard bounds how fast a hostile leader
+  can move the clock, not how far in the end (about 52 minutes in a
+  year); the list bounds that, against every clock but one that copies
+  a listed identity. See `docs/ptp-sys.md`, "The step guard".
 
 ### Changed: `anyway-stream-proto`, `anyway-dns` and `anyway-ptp-servo` are released from Anyway Base
 
@@ -101,11 +124,17 @@ under them and stay as written.
   re-exported `ServoKind` are the same items).
 - With 0.1.0-beta.9 of them, a description with no `a=ptime` is read as 48
   frames a packet at 44.1 kHz (AES67-2023 7.2.1; it was 44), and a RAVENNA
-  name with a control character is refused. `phc_tools::make_servo` panics
-  for a `ServoKind` newer than it knows, rather than run another servo.
+  name with a control character is refused.
 - CI here no longer builds, lints, tests or fuzzes those three crates
   (Anyway Base's does, with the same gates), and the semver job blocks for
   no crate until the release candidates.
+- **Breaking** (`anyway-stream`): `phc_tools::ServoKind`, re-exported
+  from `anyway-ptp-servo`, is `#[non_exhaustive]` from that crate's
+  0.1.0-beta.9, so a `match` on it needs a `_` arm. `anyway-stream`
+  requires `anyway-ptp-servo` 0.1.0-beta.9 or later for that reason.
+  `phc_tools::make_servo` panics for a kind it does not know and never
+  makes another servo in its place; it knows every kind of
+  0.1.0-beta.9.
 
 ### Fixed: a stream on two legs whose packets are another size than its SDP says
 

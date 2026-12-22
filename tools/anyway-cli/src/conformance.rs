@@ -88,6 +88,8 @@ pub(crate) struct Flags {
     pub no_ptp: bool,
     /// `anyway ptp sys`.
     pub ptp_sys: bool,
+    /// `anyway ptp sys --ptp-allowed-grandmaster`.
+    pub allow_list: bool,
     /// `receive --sync-failure retime`, given.
     pub sync_failure_retime: bool,
 }
@@ -102,6 +104,7 @@ impl Flags {
             (self.p2p, "aes67.delay-mechanism-p2p"),
             (self.no_ptp, "aes67.no-ptp"),
             (self.ptp_sys, "ptp.sys-no-management"),
+            (self.allow_list, "ptp.leader-allow-list"),
         ] {
             if on {
                 set.insert(id(name));

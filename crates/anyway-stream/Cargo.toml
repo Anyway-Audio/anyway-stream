@@ -17,12 +17,13 @@ readme = "../../README.md"
 # crates the Anyway products share. They are taken by an ordinary
 # requirement, never `=`: Anyway Base's API only grows within 0.1 (its CI
 # checks it), so this crate, Anyway Control and Anyway Route can each be
-# built against any later release of it. 0.1.0-beta.9 is the first whose
-# `ServoKind` can grow, which the match on it here allows for.
+# built against any later release of it.
 anyway-stream-proto = "0.1.0-beta.9"
 # Its socket driver, for RAVENNA browsing over multicast DNS.
 anyway-dns = { version = "0.1.0-beta.9", features = ["std"] }
 # The clock servos of `anyway phc sys` and `anyway phc gnss` (phc_tools).
+# From 0.1.0-beta.9 its `ServoKind` is non-exhaustive, and
+# `phc_tools::make_servo` has the arm that asks for.
 anyway-ptp-servo = "0.1.0-beta.9"
 # The compliance switch: the departure registry, the setting's resolver,
 # and the local-plan clockIdentity every clock takes (Anyway Base's

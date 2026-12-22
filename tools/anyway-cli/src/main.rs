@@ -293,8 +293,8 @@ struct Cli {
     /// for all (`anyway`, the default; `strict`; `standard`), then
     /// overrides by standard (`aes67=strict`) or by departure
     /// (`ptp.serve-hold=on`), comma-separated. Under `strict` the PTP
-    /// election is the standard one, the AES67 media profile runs with its
-    /// Annex A defaults, `send` says TSMODE and TSDELAY, `receive` only
+    /// election is the standard one, PTP runs with AES67 Annex A's
+    /// default values, `send` says TSMODE and TSDELAY, `receive` only
     /// reports a sync failure, and a flag that departs is refused (exit
     /// status 2) with the override that allows it. Said as a status line
     /// when given
@@ -846,9 +846,12 @@ fn conformance_flags(cli: &Cli) -> conformance::Flags {
             flags.name_grandmaster = *name_grandmaster;
         }
         Command::Ptp {
-            query: Some(PtpCommand::Sys(_)),
+            query: Some(PtpCommand::Sys(args)),
             ..
-        } => flags.ptp_sys = true,
+        } => {
+            flags.ptp_sys = true;
+            flags.allow_list = args.has_allow_list();
+        }
         _ => {}
     }
     flags
@@ -7498,6 +7501,26 @@ mod tests {
 
     /// `--conformance` on the command line: what strict asks of each
     /// command, the old flag's alias, and a departing flag refused.
+    #[test]
+    fn an_allow_list_of_ptp_sys_is_refused_under_strict() {
+        let cli = |list: &[&str]| {
+            let mut args = vec!["anyway", "ptp", "sys"];
+            args.extend(list);
+            Cli::try_parse_from(args).unwrap()
+        };
+        let none = conformance_flags(&cli(&[]));
+        assert!(none.ptp_sys && !none.allow_list);
+        let listed = conformance_flags(&cli(&[
+            "--ptp-allowed-grandmaster",
+            "00-1D-C1-FF-FE-12-34-56",
+        ]));
+        assert!(listed.allow_list);
+        let setting = conformance::setting(Some("strict,ptp.sys-no-management=on"), false).unwrap();
+        assert!(conformance::choose(&setting, none, true).is_ok());
+        let why = conformance::choose(&setting, listed, true).unwrap_err();
+        assert!(why.0.contains("ptp.leader-allow-list=on"), "{why}");
+    }
+
     #[test]
     fn conformance_strict_sets_what_the_standards_ask() {
         use anyway_stream::ptp_service::Election;
