@@ -888,7 +888,31 @@ fn run(cli: Cli) -> Result<()> {
         return phc::run(command, &STOP);
     }
     if let Command::Analyze(args) = &cli.command {
-        return analyze::run(args, cli.domain);
+        if !args.live {
+            return analyze::run(args, cli.domain);
+        }
+        let interface = match cli.interface {
+            Some(address) => address,
+            None => {
+                let (name, address) = net::interfaces()
+                    .into_iter()
+                    .next()
+                    .ok_or("no network interface with an IPv4 address")?;
+                eprintln!("Using interface {name} ({address}); choose another with --interface");
+                address
+            }
+        };
+        return analyze::run_live(
+            args,
+            cli.domain,
+            &analyze::Live {
+                interface,
+                stop: &STOP,
+                find: &|name| {
+                    find_stream(interface, name, &Lookup::Multicast).map(|(_, _, sdp)| sdp)
+                },
+            },
+        );
     }
     let profile = cli_profile(&cli);
     let domain = cli.domain.unwrap_or(profile.default_domain());

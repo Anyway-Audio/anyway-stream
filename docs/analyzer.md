@@ -62,7 +62,14 @@ anyway analyze --sdp mic1.sdp studio.pcap  # hold a stream against this descript
 | `--capture-clock unknown\|utc\|ptp` | `unknown` | What the capture's timestamps are, used only when the capture holds no PTP Sync: `utc` for a machine whose clock is kept by NTP or PTP (PTP time is taken as 37 s ahead), `ptp` for a capture stamped by a PTP hardware clock. |
 | `--utc-offset <SECONDS>` | 37 | PTP time less UTC, with `--capture-clock utc`. |
 | `--domain <N>` | the domain with the most Syncs | The PTP domain to hold RTP timestamps against, for streams whose description names none. |
-| `--strict` | off | Exit status 3 when the worst verdict is WARN, 4 when it is FAIL. |
+| `--strict` | off | Exit with a status that says the worst verdict: the table below. |
+
+| Status | With `--strict` |
+|---|---|
+| 0 | Nothing warned or failed. With `--live`: and at least one whole window was judged. |
+| 3 | The worst verdict is WARN. |
+| 4 | A verdict is FAIL. With `--live`: also when the stream stopped (no packet for 1 s), or a window had no packet. |
+| 5 | With `--live`: nothing was judged, which is not a pass and not a warning: the run was shorter than a window, or this program fell behind in every window ("not judged"). |
 
 Exit status: 0 when the report was printed (whatever it says, without
 `--strict`); 1 when the capture or an SDP file could not be read, with
@@ -73,6 +80,73 @@ being written) is reported as far as it goes: the report's first lines
 say so, `capture.cut_short` is true in JSON, and a warning goes to
 standard error. Only a file that breaks off before its first whole
 frame is an error.
+
+## A stream as it arrives: `--live`
+
+```sh
+anyway analyze --live mic1.sdp              # the stream this description names
+anyway analyze --live "Mic 1"               # a stream by its name, as `anyway discover` shows it
+anyway analyze --live --json --seconds 60 mic1.sdp
+```
+
+`--live` joins one stream as a receiver does and measures its packets as
+they come. It needs no capture and no privilege: it opens a socket and
+joins the group (on the interface `--interface` names; that join is all
+it sends). It plays nothing.
+
+It reports in windows (`--window <SECONDS>`, 10 unless set, 2 at least).
+At each whole window it prints one line (text) or the whole rolling
+report as one JSON object on one line (`--json`: the library's
+`LiveReport`); when it ends (Ctrl-C, or `--seconds <N>`) it prints the
+report once more: the totals since the start, each leg, what it could
+not see, and the last whole window judged as the report of a capture. A
+loss that falls between two windows is counted once, in the later one,
+and a packet that comes late across a window's end is not a loss (a
+window is judged half a second after it ends).
+
+Windows run on this program's clock, not on the packets': they go on
+closing when the stream stops. What was not seen is never a pass:
+
+- A window's line begins with that window's own word. `not judged`
+  means this program fell behind in it (below); it is never the word of
+  the window before. In JSON: `last_closed.judged`.
+- When no packet has come for 1 s the command says so at once on
+  standard error, the leg's verdict (`legs[0].verdict`, `live_arrival`)
+  fails, and so does every window in which no packet came or none came
+  for more than its last second. The bound of 1 s is this tool's own.
+- `--strict` exits 4 when any window failed or the stream has stopped,
+  3 when the worst is a warning, and 5 when no whole window was judged
+  (the run was shorter than a window, or every window was "not
+  judged"): standard error says which. It exits 0 only when at least
+  one window was judged and nothing warned or failed. The table of
+  statuses is under "Options" above.
+
+What it cannot see this way, which a capture does, and the report says
+so each time:
+
+- PTP: no leader, intervals or path delay, and nothing of other hosts'
+  PTP. RTP timestamps are held against this machine's clock, and only
+  when you say what it is: `--capture-clock utc` on a machine whose
+  clock NTP or PTP keeps. Arrival less timestamp then holds that
+  clock's own error.
+- VLAN tags: a socket does not show them.
+- DSCP and the time to live: this command does not ask its socket for
+  them. The report says that, and not that the system hides them.
+- One leg only. Of a description of two legs (ST 2022-7) the first is
+  measured: the second leg, and what the two lose together, are not
+  seen. The report, the JSON (`not_seen`) and `--help` say so.
+- Every other stream, and packets from other sources to the same group.
+- Arrival times are the kernel's stamp on the socket where the system
+  gives one (Linux, macOS), which is later than a capture's by the
+  network stack's own delay; elsewhere they are taken when the program
+  reads the packet, and the report says the timing figures hold the
+  program's own scheduling.
+
+If this program falls behind (a machine short of time), the records it
+could not take are counted and the window they fell in is not judged: it
+never reports its own lateness as the stream's loss.
+
+No packet at all within `--seconds` is an error (status 1).
 
 ## Reading the report
 
@@ -235,6 +309,27 @@ fn worst(capture_file: &[u8]) -> Result<Level, Box<dyn std::error::Error>> {
     Ok(report.worst)
 }
 ```
+
+A receiver built on `anyway-stream` measures a stream it is receiving
+with the feature `analyzer`: `ReceiveSession::analyzer_tap(records)`
+gives the reading end of a tap that the receiving thread writes a
+record of every packet into (no lock, no allocation; a full tap drops
+the record and counts it), and `anyway_analyzer::live::LiveAnalyzer`
+turns the records into the rolling report (`poll(now)` a few times a
+second, on any clock that only runs forward). Anyway Route does this
+for each stream it receives.
+
+What the tap costs the receiving thread, a packet: with no tap, one
+load. With a tap that is read: the RTP header read a second time, the
+record's 8 stores, and, on a session of two or more legs, a hash of the
+whole payload (FNV-1a), which is most of the cost. Measured on an
+x86-64 desktop that was busy with other work, release build
+(`what_a_record_costs` in `crates/anyway-stream/src/analyzer_tap.rs`):
+25 ns a packet on one leg with 288 bytes of payload and 36 ns with
+1440; on two legs 0.4 µs with 288 bytes and 1.8 µs with 1440 (a review
+on another machine measured 1.2 µs for 1440). When the reader is
+dropped the receiving thread sees it at the next packet and makes no
+more records: 3 to 7 ns a packet. Not measured on a Raspberry Pi.
 
 `Analyzer::datagram` takes UDP datagrams a program received itself
 (`Datagram::new`), with the time each came, so the same measurements can be made of live traffic

@@ -113,7 +113,10 @@ Each crate is published after every crate it depends on, read from the
 Cargo.toml files:
 
 1. `anyway-stream`: on Anyway Base's `anyway-stream-proto`, `anyway-dns`
-   and `anyway-ptp-servo`, which are on crates.io already (see above).
+   and `anyway-ptp-servo`, which are on crates.io already (see above);
+   and, for its feature `analyzer`, on Anyway Base's `anyway-analyzer`.
+   Until Base has released that one, `anyway-stream` takes it from
+   Base's git repository and cannot be published.
 2. `anyway-stream-audio`: on `anyway-stream`.
 3. `anyway-card-layout`: on none (from macos-driver/).
 4. `anyway-card`: on `anyway-card-layout` (from macos-driver/).

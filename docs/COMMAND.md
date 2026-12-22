@@ -602,13 +602,30 @@ check with the clause it is held against. Reads files only: no socket is
 opened, nothing goes on the network, and no interface is needed. The
 guide is [analyzer.md](analyzer.md).
 
+With `--live` the argument is a session description (an SDP file) or a
+stream's name, and the command joins that one stream on `--interface`
+and measures it as it arrives, with no capture and no privilege; it
+says what it cannot see that way.
+
 | Flag | Default | What it does |
 |---|---|---|
 | `--json` | off | The report as one JSON object on standard output. |
 | `--sdp <FILE>` | none | A session description to hold the streams against; repeatable. SAP announcements in the capture are read without it. |
 | `--capture-clock unknown\|utc\|ptp` | `unknown` | What the capture's timestamps are, used when the capture holds no PTP Sync. |
 | `--utc-offset <SECONDS>` | 37 | PTP time less UTC, with `--capture-clock utc`. |
-| `--strict` | off | Exit status 3 when the worst verdict is WARN, 4 when FAIL. |
+| `--strict` | off | Exit with a status that says the worst verdict: 0, 3, 4 or 5, in the table below. |
+| `--live` | off | Join one stream and measure it as it arrives, one leg only, without DSCP or time to live (the socket is not asked); runs until Ctrl-C or `--seconds`. |
+| `--seconds <N>` | until Ctrl-C | With `--live`: stop after N seconds. |
+| `--window <SECONDS>` | 10 | With `--live`: the length of a window of the rolling report (2 to 3600). |
+
+| Status | With `--strict` |
+|---|---|
+| 0 | Nothing warned or failed. With `--live`: and at least one whole window was judged. |
+| 3 | The worst verdict is WARN. |
+| 4 | A verdict is FAIL. With `--live`: also when the stream stopped (no packet for 1 s), or a window had no packet. |
+| 5 | With `--live`: nothing was judged, which is not a pass and not a warning: the run was shorter than a window, or this program fell behind in every window ("not judged"). |
+
+Without `--strict` the status is 0 whenever the report was printed.
 
 Of the options for every subcommand it uses only `--domain` (the PTP
 domain to hold RTP timestamps against; by default the one with the most
@@ -617,8 +634,8 @@ Syncs in the capture).
 ## Exit codes
 
 From `main` in `tools/anyway-cli/src/main.rs`, and from running the
-program with bad arguments (`doctor` adds 3 and 4, above, and so does
-`analyze --strict`):
+program with bad arguments (`doctor` adds 3 and 4, above; `analyze
+--strict` adds 3, 4 and 5, in its own table above):
 
 | Code | When |
 |---|---|
