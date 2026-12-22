@@ -76,8 +76,76 @@ traceable, not its time of day, and this program sets the time of day.
 
 A new leader (another grandmaster, or another master port) restarts the
 servo: its first decision steps the clock if it is more than 20 µs off,
-as at the start, under the rules above. The reading after each step is
-passed over (`passed_over`), as its measurement may straddle the step.
+as at the start, under the rules above and the step guard below. The
+reading after each step is passed over (`passed_over`), as its
+measurement may straddle the step.
+
+## The step guard
+
+PTP is not authenticated. Any clock on the domain can win the election
+with a low priority1 and say its time is traceable, and the rules above
+believe it. So that such a clock cannot set this machine's time of day
+to anything it likes, **after the start no leader is stepped to further
+than `--max-step-ms` (default 1000 ms)**, traceable or not:
+
+* The start may step any distance: a clock not yet set may be years
+  off. The start ends with the first step, or after 4 readings taken
+  without one.
+* After it, a reading that finds the clock further from the leader than
+  the limit is refused: the status says `no_reading=step-refused`, a
+  note beginning `ALARM` says why once, and the system clock keeps its
+  time, holding over on its last frequency, until the leader is within
+  the limit again. Nothing is slewed towards it either.
+* If the leader was right and this clock wrong, restart the program:
+  its start steps there. `--max-step-ms 0` turns the guard off.
+
+Why 1 s: it is above anything an honest network does after the start (a
+change between two GNSS-locked grandmasters moves time by microseconds;
+a machine waking finds its clock within what its hardware clock
+drifted), below what harms (certificate validity, log order and timers
+count in seconds), the size of the one large honest step there is (a
+leap second mishandled somewhere), and the limit
+`--untraceable-limit-ms` already had. Like that limit it is judged at
+each reading: a leader that draws the clock away slowly, within the
+limit each time, is followed. Only an allow-list of grandmasters stops that; it is the
+stronger guard where the grandmasters are known. The library has one
+(`PtpConfig::allowed_grandmasters`, which `PtpSysOptions::ptp` carries);
+the command has no option for it yet.
+
+After the machine sleeps, the limit is raised once by what a hardware
+clock may have drifted in the time slept, taken as 100 ppm (0.36 s for
+an hour, 8.6 s for a day), so that a laptop asleep for a weekend is put
+right and a leader years off is still refused.
+
+## After a sleep
+
+The follower's time is from before the sleep until its engine has
+noticed the sleep and measured afresh, though it may still say it is
+locked. Readings are passed over (`no_reading=after-sleep`) from the
+sleep's first sign until the engine says it has acted on it, and the
+servo starts afresh; nothing is stepped back by the time slept.
+
+## What the kernel is told
+
+While steering (not with `--observe`, and not with `--alongside`, where
+the figures may be another program's), at every update:
+
+* **Synchronised** (`STA_UNSYNC` clear, so `timedatectl` says
+  "System clock synchronized: yes" and the kernel keeps the hardware
+  clock set) only while all of these hold: the last update took a
+  reading, the state is `locked`, and the leader says its time is
+  traceable, on the PTP timescale, with a clockAccuracy that is a
+  figure. An untraceable leader followed with `--untraceable` never
+  counts. Otherwise, and when the program stops, `STA_UNSYNC` is set
+  again.
+* The estimated error (`esterror`) is the offset left; the maximum
+  error (`maxerror`) is that, the accuracy the leader announces, and
+  half the path delay (the most an asymmetric path can hide). Nothing
+  better is claimed than the leader gives. Unsynchronised, both are the
+  kernel's own 16 s.
+* TAI − UTC (`ADJ_TAI`, what `CLOCK_TAI` goes by) is set from the
+  leader's currentUtcOffset when the leader says it is valid and it is
+  the figure this run uses; otherwise it is left as it was.
 
 ## In place of `ptp4l -S`
 
@@ -96,7 +164,8 @@ lists them), as for every `anyway` command. The profile, delay mechanism,
 timestamps and other `--ptp-*` options are the engine's, as for
 `anyway ptp`. `--grandmaster`, `--priority1`, `--ptp-steer-card-clock`
 and `--ptp-max-step` are refused (the last holds the engine's time; the
-step rules here are `--step-limit-ms` and `--untraceable-limit-ms`).
+step rules here are `--step-limit-ms`, `--max-step-ms` and
+`--untraceable-limit-ms`).
 
 Steering needs `CAP_SYS_TIME` (root, or `setcap cap_sys_time`), and PTP's
 ports 319 and 320 need `cap_net_bind_service`:
@@ -185,7 +254,7 @@ it announces them), `timescale` (`ptp` or `arb`), `leader_utc_offset`,
 `traceable` (`time,frequency`, `time`, `frequency` or `no`), `steps`,
 `failures`, `passed_over`, `leader_changes` and `no_reading`
 (`not-locked`, `untraceable`, `arbitrary-timescale`, `too-far`,
-`after-step`). Holdover starts after 3 s without
+`after-step`, `step-refused`, `after-sleep`). Holdover starts after 3 s without
 a reading (the follower lost its lock or its leader).
 
 ## Accuracy to expect

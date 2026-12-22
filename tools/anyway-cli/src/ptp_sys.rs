@@ -57,6 +57,14 @@ pub struct PtpSysArgs {
     /// 1000]
     #[arg(long, value_name = "MS")]
     untraceable_limit_ms: Option<f64>,
+    /// After the start, never step the system clock further than this
+    /// to any leader, milliseconds: PTP is not authenticated, and any
+    /// clock on the domain can become the leader and call its time
+    /// traceable. A reading further off is refused (`step-refused`, with
+    /// an alarm) and the clock keeps its time. The start (the first
+    /// step, or the first 4 readings) may step any distance. 0: no limit
+    #[arg(long, value_name = "MS", default_value_t = 1000.0)]
+    max_step_ms: f64,
     #[command(flatten)]
     utc: UtcArgs,
 }
@@ -122,7 +130,8 @@ pub fn refusal(given: Refused, args: &PtpSysArgs) -> Option<String> {
     if given.max_step {
         return Some(
             "--ptp-max-step holds the engine's time, which `anyway ptp sys` does not use \
-             for steps: give --step-limit-ms (and --untraceable-limit-ms)"
+             for steps: give --step-limit-ms and --max-step-ms (and \
+             --untraceable-limit-ms)"
                 .into(),
         );
     }
@@ -149,6 +158,10 @@ pub fn refusal(given: Refused, args: &PtpSysArgs) -> Option<String> {
     }
     if args.step_limit_ms.is_nan() || args.step_limit_ms < 0.0 {
         return Some("--step-limit-ms is 0 or more".into());
+    }
+    // Infinity would read as "no limit", which is what 0 says.
+    if !args.max_step_ms.is_finite() || args.max_step_ms < 0.0 {
+        return Some("--max-step-ms is a number of milliseconds, 0 (no limit) or more".into());
     }
     None
 }
@@ -188,7 +201,11 @@ mod linux {
             alongside: a.alongside,
             trust: Trust {
                 untraceable: a.untraceable,
-                untraceable_limit_ns: a.untraceable_limit_ms.unwrap_or(super::DEFAULT_UNTRACEABLE_LIMIT_MS) * 1e6,
+                untraceable_limit_ns: a
+                    .untraceable_limit_ms
+                    .unwrap_or(super::DEFAULT_UNTRACEABLE_LIMIT_MS)
+                    * 1e6,
+                max_step_ns: a.max_step_ms * 1e6,
             },
             step_limit_ns: a.step_limit_ms * 1e6,
         };
@@ -379,6 +396,21 @@ mod tests {
         assert_eq!(
             anyway_stream::phc_tools::ptp_sys::Trust::default().untraceable_limit_ns,
             DEFAULT_UNTRACEABLE_LIMIT_MS * 1e6
+        );
+        // The step guard: 1 s unless said, the library's own default.
+        assert_eq!(
+            parse(&["x"]).max_step_ms * 1e6,
+            anyway_stream::phc_tools::ptp_sys::DEFAULT_MAX_STEP_NS
+        );
+        for bad in ["inf", "NaN", "-1"] {
+            let limit = format!("--max-step-ms={bad}");
+            let refused = refusal(Refused::default(), &parse(&["x", &limit]))
+                .unwrap_or_else(|| panic!("{bad} was taken"));
+            assert!(refused.contains("--max-step-ms"), "{refused}");
+        }
+        assert_eq!(
+            refusal(Refused::default(), &parse(&["x", "--max-step-ms", "0"])),
+            None
         );
         assert!(refusal(Refused::default(), &parse(&["x", "--interval", "0"])).is_some());
         assert!(refusal(Refused::default(), &parse(&["x", "--step-limit-ms=-1"])).is_some());

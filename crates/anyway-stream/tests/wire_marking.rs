@@ -145,9 +145,9 @@ impl Peer {
             assert_ne!(read, 0, "the first end's part ended during {what:?}");
             // The test harness's own lines are passed over.
             if let Some(said) = line.trim_end().strip_prefix("peer: ") {
-                let done = said.strip_prefix("ok").unwrap_or_else(|| {
-                    panic!("the first end's part, told {what:?}, said: {said}")
-                });
+                let done = said
+                    .strip_prefix("ok")
+                    .unwrap_or_else(|| panic!("the first end's part, told {what:?}, said: {said}"));
                 return done.trim().to_string();
             }
         }
@@ -322,7 +322,9 @@ impl Packet {
             let Some(head) = p.get(at..at + 8) else { break };
             let sources = usize::from(u16::from_be_bytes([head[2], head[3]]));
             let end = at + 8 + 4 * sources;
-            let Some(list) = p.get(at + 8..end) else { break };
+            let Some(list) = p.get(at + 8..end) else {
+                break;
+            };
             records.push((
                 head[0],
                 address(&head[4..8]),
@@ -416,7 +418,7 @@ impl Capture {
                 if n <= 0 || from.sll_protocol != ipv4 {
                     continue;
                 }
-                let outgoing = from.sll_pkttype == libc::PACKET_OUTGOING as u8;
+                let outgoing = from.sll_pkttype == libc::PACKET_OUTGOING;
                 if let Some(packet) = Packet::read(&buf[..n as usize], outgoing) {
                     into.lock().unwrap().push(packet);
                 }
@@ -615,7 +617,10 @@ fn ptp_media_and_discovery_carry_the_dscp_of_aes67_table_1_on_the_wire() {
     // A stream from the first end: RTP, and its SAP announcement.
     let sent = peer.tell("send");
     let (announced, warning) = sent.split_once(' ').expect("two words");
-    assert!(announced.parse::<u64>().unwrap() >= 1, "no SAP announcement");
+    assert!(
+        announced.parse::<u64>().unwrap() >= 1,
+        "no SAP announcement"
+    );
     assert_eq!(warning, "None");
     assert_eq!(follower.dscp_warning(), None);
     std::thread::sleep(Duration::from_millis(200));
@@ -654,7 +659,10 @@ fn ptp_media_and_discovery_carry_the_dscp_of_aes67_table_1_on_the_wire() {
             && p.udp()
                 .is_some_and(|u| [EVENT_PORT, GENERAL_PORT].contains(&u.0))
     });
-    assert!(all_ptp.iter().all(|p| p.ttl == 1), "a PTP time to live over 1");
+    assert!(
+        all_ptp.iter().all(|p| p.ttl == 1),
+        "a PTP time to live over 1"
+    );
     drop(follower);
     peer.tell("stop");
 
@@ -791,5 +799,8 @@ fn the_systems_joins_are_reported_in_igmp_v3_and_in_v2_once_a_v2_querier_is_hear
     assert_eq!(ours.ttl, 1);
     assert_eq!(ours.options, ROUTER_ALERT);
     let after = capture.all(|p| p.outgoing && p.igmp() == Some(0x22));
-    assert!(after.is_empty(), "version 3 after a version 2 query: {after:?}");
+    assert!(
+        after.is_empty(),
+        "version 3 after a version 2 query: {after:?}"
+    );
 }

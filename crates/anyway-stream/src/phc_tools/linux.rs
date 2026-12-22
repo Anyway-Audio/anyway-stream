@@ -13,6 +13,7 @@ use std::io;
 use std::os::fd::RawFd;
 use std::time::Duration;
 
+use super::ptp_sys::KernelSync;
 use super::sys::{best_of, Method, Reading};
 use super::utc_offset::Leap;
 
@@ -251,6 +252,18 @@ impl SystemClock {
         Ok(left)
     }
 
+    /// Tells the kernel whether its clock is synchronised, with what
+    /// errors, and TAI − UTC when the leader vouches for it
+    /// ([`kernel_sync_call`]). To be called at every update: the kernel
+    /// lets `maxerror` grow by 500 ppm by itself, sets `STA_UNSYNC` when
+    /// it passes 16 s, and sets it at every step of the clock.
+    pub fn set_sync(&self, sync: KernelSync) -> io::Result<()> {
+        let now = Self::read()?;
+        #[allow(clippy::unnecessary_cast)]
+        let mut t = kernel_sync_call(now.status, now.tai as i32, sync);
+        Self::adjtime(&mut t).map(drop)
+    }
+
     /// The offset the kernel is still slewing now, ns.
     pub fn pending_offset_ns(&self) -> io::Result<i64> {
         Ok(pending_offset_ns(&Self::read()?))
@@ -295,6 +308,45 @@ pub fn take_over_calls(status: libc::c_int, keep_leap: bool) -> [libc::timex; 2]
     off.modes = libc::ADJ_STATUS;
     off.status = taken_over_status(status, keep_leap);
     [cancel, off]
+}
+
+/// The error the kernel itself gives an unsynchronised clock, µs
+/// (`NTP_PHASE_LIMIT`, 16 s: adjtimex(2)).
+pub const UNSYNC_ERROR_US: i64 = 16_000_000;
+
+/// The adjtimex call that tells the kernel `sync`, with `status` and
+/// `tai` as the kernel has them now. Synchronised: `STA_UNSYNC` clear,
+/// `esterror` and `maxerror` as given (µs), and TAI − UTC set
+/// (`ADJ_TAI`) when one is given that differs from the kernel's.
+/// Unsynchronised: `STA_UNSYNC` set and both errors 16 s, as the kernel
+/// has them before anything has set its clock; TAI − UTC is left alone.
+/// No other status bit changes.
+pub fn kernel_sync_call(status: libc::c_int, tai: i32, sync: KernelSync) -> libc::timex {
+    // SAFETY: an all-zero timex is valid.
+    let mut t: libc::timex = unsafe { std::mem::zeroed() };
+    t.modes = libc::ADJ_STATUS | libc::ADJ_MAXERROR | libc::ADJ_ESTERROR;
+    match sync {
+        KernelSync::Unsynchronised => {
+            t.status = status | libc::STA_UNSYNC;
+            t.esterror = UNSYNC_ERROR_US as _;
+            t.maxerror = UNSYNC_ERROR_US as _;
+        }
+        KernelSync::Synchronised {
+            est_error_us,
+            max_error_us,
+            tai_offset,
+        } => {
+            t.status = status & !libc::STA_UNSYNC;
+            t.esterror = est_error_us.clamp(0, UNSYNC_ERROR_US) as _;
+            t.maxerror = max_error_us.clamp(0, UNSYNC_ERROR_US) as _;
+            if let Some(seconds) = tai_offset.filter(|s| *s != tai && *s > 0) {
+                // With ADJ_TAI the figure travels in `constant`.
+                t.modes |= libc::ADJ_TAI;
+                t.constant = seconds as _;
+            }
+        }
+    }
+    t
 }
 
 /// A timex's offset in ns (it is in µs unless `STA_NANO`).
@@ -944,10 +996,8 @@ mod tests {
     /// A `/proc` of a test's own: each process a directory with `comm`
     /// and `cmdline`.
     fn fake_proc(name: &str, processes: &[(u32, &str, &[&str])]) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "anyway-fake-proc-{}-{name}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("anyway-fake-proc-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         for (pid, comm, args) in processes {
             let process = dir.join(pid.to_string());
@@ -964,6 +1014,59 @@ mod tests {
     /// not show process 1 (mounted `hidepid`, or a container's view) or
     /// cannot be read at all, and not when it does; what is seen is
     /// still found either way.
+    /// System review I3: what the kernel is told, bit by bit.
+    #[test]
+    fn the_kernel_sync_call_sets_unsync_the_errors_and_tai_and_nothing_else() {
+        let before = libc::STA_UNSYNC | libc::STA_NANO | libc::STA_INS;
+        let locked = KernelSync::Synchronised {
+            est_error_us: 3,
+            max_error_us: 24,
+            tai_offset: Some(37),
+        };
+        let t = kernel_sync_call(before, 0, locked);
+        assert_eq!(
+            t.modes,
+            libc::ADJ_STATUS | libc::ADJ_MAXERROR | libc::ADJ_ESTERROR | libc::ADJ_TAI
+        );
+        assert_eq!(t.status, libc::STA_NANO | libc::STA_INS);
+        assert_eq!((t.esterror, t.maxerror, t.constant), (3, 24, 37));
+        // The kernel already on that figure, or none vouched for: no
+        // ADJ_TAI.
+        for (tai, given) in [(37, Some(37)), (37, None), (0, None)] {
+            let t = kernel_sync_call(
+                before,
+                tai,
+                KernelSync::Synchronised {
+                    est_error_us: 3,
+                    max_error_us: 24,
+                    tai_offset: given,
+                },
+            );
+            assert_eq!(t.modes & libc::ADJ_TAI, 0);
+            assert_eq!(t.constant, 0);
+        }
+        // Not synchronised: the bit set again, the errors the kernel's
+        // own 16 s, TAI - UTC left alone.
+        let t = kernel_sync_call(libc::STA_NANO, 37, KernelSync::Unsynchronised);
+        assert_eq!(
+            t.modes,
+            libc::ADJ_STATUS | libc::ADJ_MAXERROR | libc::ADJ_ESTERROR
+        );
+        assert_eq!(t.status, libc::STA_NANO | libc::STA_UNSYNC);
+        assert_eq!((t.esterror, t.maxerror), (16_000_000, 16_000_000));
+        // An error past what the field means is held to it.
+        let t = kernel_sync_call(
+            0,
+            37,
+            KernelSync::Synchronised {
+                est_error_us: i64::MAX,
+                max_error_us: i64::MAX,
+                tai_offset: None,
+            },
+        );
+        assert_eq!((t.esterror, t.maxerror), (16_000_000, 16_000_000));
+    }
+
     #[test]
     fn a_proc_that_hides_processes_is_said_to_be_incomplete() {
         let chronyd: (u32, &str, &[&str]) = (4242, "chronyd", &["chronyd", "-u", "chrony"]);
