@@ -41,6 +41,13 @@ than the rules say) are in scope.
 Anyway Stream is alpha. Only the latest published version of each crate, and
 `main`, receive fixes; there are no backports.
 
+## Checking a download
+
+Every file of a release made after 0.1.0-beta.7 has a build attestation, which says that this
+repository's release workflow built it: [docs/verifying-downloads.md](docs/verifying-downloads.md)
+says how to check one, what the install script checks by itself, and what is still trusted. A
+release file that fails that check is a security report.
+
 ## What to expect
 
 Reports are read. This is a small volunteer project, with no guarantee
