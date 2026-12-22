@@ -4,7 +4,8 @@
 //! The audio callback asks for no memory: once a mixer is built, rendering
 //! blocks, including taking in a feed and retiring one, and counting what
 //! it played and logging its runs of silence, neither allocates nor frees;
-//! nor does the guard every block passes through on its way to the card.
+//! nor does the guard every block passes through on its way to the card,
+//! nor the measuring of its levels, watched or not.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -14,6 +15,7 @@ use std::sync::Arc;
 
 use anyway_stream::clock::{ClockModel, ClockSource, MediaClock};
 use anyway_stream::delivery::SilenceCause;
+use anyway_stream::levels::Levels;
 use anyway_stream::output_guard::{GuardCounters, OutputLimit};
 use anyway_stream::playout::LinkOffset;
 use anyway_stream::ring::ring;
@@ -550,4 +552,33 @@ fn pacing_a_callback_allocates_nothing() {
         assert_eq!(paced, 1_000, "{direction:?}");
         assert!(!pacer.paced(), "{direction:?}: not let go");
     }
+}
+
+/// The levels of what a card is given, measured block by block as its
+/// callback does, for a card of 64 channels: with nobody watching, from the
+/// first block somebody does, for a block longer than any before, and after
+/// they have gone.
+#[test]
+fn measuring_levels_allocates_nothing() {
+    let (levels, mut tap) = Levels::new(64);
+    let block = vec![0.25f32; 480 * 64];
+    let long = vec![0.25f32; 8_192 * 64];
+    let unwatched = counted(|| {
+        for _ in 0..100 {
+            tap.measure(&block);
+        }
+    });
+    assert_eq!(unwatched, (0, 0), "nobody watches");
+    let mut watch = levels.watch().unwrap();
+    let watched = counted(|| {
+        for frames in [1, 48, 480, 0] {
+            tap.measure(&block[..frames * 64]);
+        }
+        tap.measure(&long);
+    });
+    assert_eq!(watched, (0, 0), "somebody watches");
+    let all = watch.read().expect("measured");
+    assert!(all.len() == 64 && all.iter().all(|l| l.peak == 0.25));
+    drop(watch);
+    assert_eq!(counted(|| tap.measure(&block)), (0, 0), "they have gone");
 }
