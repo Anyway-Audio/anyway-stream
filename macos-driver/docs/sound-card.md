@@ -1395,6 +1395,18 @@ installed: the installed plug-in reports no version).
 
 ## Known gaps
 
+- **A program started over ssh gets silent input.** Reading the card's
+  inputs is microphone access to macOS (TCC). A program started over ssh is
+  attributed to `sshd`, which has no Microphone permission and cannot be
+  asked: the system's log (`tccd`) showed the request as not determined, not
+  allowed, and the recording read all zero (seen 2026-12-18 with the
+  `bench` program). Start anything that records from the card, `bench`
+  included, in Terminal at the Mac's own screen (or over Screen Sharing),
+  and Allow Microphone when it asks; System Settings, Privacy & Security,
+  Microphone shows the answer. Playing to the card is not affected: the
+  meter read the output over ssh. Whether a Terminal run then records
+  exact frames was the test set for that day; the result is not in this
+  file.
 - **The latency margins are constants.** The owner's input lead (144 frames)
   and output lag (48) are not settings, and `status` does not show them.
 - **uninstall.sh leaves the shared memory object** `/anyway-card` until

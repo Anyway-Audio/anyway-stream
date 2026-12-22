@@ -290,8 +290,9 @@ need a look. Each is described in the CHANGELOG.
 - **A takeover needs two worse Announces.** A clock that may serve takes
   over from a master that announces worse than it at the second such
   Announce in a row, not the first: a leader lowered with
-  `set_priority1` is taken over about one announce interval later (was
-  within 5 ms).
+  `set_priority1` is taken over about one announce interval later (1.0 s
+  simulated, about 2 s under `--aes67-defaults`; was within 5 ms when the
+  follower was locked).
 - **Domains 128 to 255** are refused under the AES67 profile as well as
   ST 2059-2: `PtpService::start` and `start_with` fail with
   `InvalidInput`.
