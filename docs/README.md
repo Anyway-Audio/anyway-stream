@@ -16,11 +16,13 @@ are in the [wiki](https://github.com/Anyway-Audio/anyway-stream/wiki).
 - [install.md](install.md): every way to install the `anyway` command, and what each leaves out.
 - [COMMAND.md](COMMAND.md): every subcommand, flag, default and exit code, what goes on the network, and trying it against hardware.
 - [TROUBLESHOOTING.md](TROUBLESHOOTING.md): when something does not work.
+- [linking-sites.md](linking-sites.md): audio between two sites: `anyway link` over a VPN, and SRT or RIST gateways.
 
 ## What it supports
 
 - [platforms.md](platforms.md): Linux, macOS and Windows, what has run where, and Windows' state.
 - [formats.md](formats.md): sample rates, encodings (L16, L24, L20, F32, AM824) and packet times.
+- [conformance/](conformance/README.md): what is claimed for each standard, with every departure; the AES67-2023 statement is [conformance/aes67.md](conformance/aes67.md).
 - [st2110-30.md](st2110-30.md): the SMPTE ST 2110-30 conformance statement, clause by clause.
 - [st2022-7.md](st2022-7.md): sending and receiving on two networks (SMPTE ST 2022-7).
 - [sound-cards.md](sound-cards.md): the macOS Core Audio card, the Linux PipeWire card, and running at the stream's rate.
@@ -33,6 +35,7 @@ are in the [wiki](https://github.com/Anyway-Audio/anyway-stream/wiki).
 - [network-guide.md](network-guide.md): for operators: PTP-aware switches, leader-only ports, IGMP, QoS, spare ports, Wi-Fi, control network, site edges, GNSS antennas, 802.1X.
 - [robustness.md](robustness.md): the readers of network input, their limits, and what a hostile host can still do.
 - [crates.md](crates.md): the crates and tools in this repository.
+- [design/wan-links.md](design/wan-links.md): audio links between sites: what is built, what is planned, and what was tested.
 - [design/](design/mac-endpoint-service-design.md): design documents for work in progress.
 
 ## Tested on hardware

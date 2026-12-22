@@ -17,6 +17,10 @@ says who sent a packet. Anyone on the network can:
 - forge multicast DNS answers;
 - send audio to a stream's address.
 
+A link between sites (`anyway link`) runs only over private and VPN
+addresses, and is not encrypted: what a stranger there can and cannot do is
+in [design/wan-links.md](design/wan-links.md#without-keys-what-a-stranger-cant-do).
+
 What Anyway Stream bounds:
 
 - No packet makes it panic.

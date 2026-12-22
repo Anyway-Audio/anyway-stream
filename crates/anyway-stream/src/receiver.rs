@@ -590,6 +590,12 @@ impl Receiver {
         self.ring.reader()
     }
 
+    /// One past the last frame any reader said it played
+    /// ([`RingReader::mark_played`]), if one did.
+    pub(crate) fn played(&self) -> Option<u32> {
+        self.ring.played()
+    }
+
     /// Stores one packet, and returns its timestamp if it was taken: from
     /// the sender being followed, and recent enough to hold.
     /// `arrival_local_ns` feeds the jitter figure;

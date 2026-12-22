@@ -24,6 +24,7 @@ framework). None panics; each refuses with a typed error or reads.
 | `anyway_stream_proto::ptp::parse` | PTPv2 header and the five messages used | `anyway-stream-proto/tests/hostile.rs`; `follower::tests::hostile_timestamps_do_not_panic` |
 | `anyway_stream_proto::rtsp::Response::parse` | RTSP DESCRIBE responses | `anyway-stream-proto/tests/hostile.rs` |
 | `anyway_dns::Message`, `anyway_dns::wire` (also `anyway_stream_proto::dns`) | DNS and mDNS messages, names and compression | `anyway-dns/tests/hostile.rs`, `responder_fuzz.rs`, `allocation.rs` |
+| `anyway_link_core::wire::Message::read`, `rtcp::read_nacks` | a link's own messages and its requests for lost packets | in Anyway Base: the crate's own tests (every cut, random bytes) and the fuzz target `link` |
 | `anyway-bench` control lines (`wire::Request`, `wire::Reply`) | the bench tool's own protocol | `wire::tests::hostile_lines_are_refused_without_a_panic`, `random_changes_to_every_line_are_read_or_refused` |
 
 What reading one message sets aside is at most 64 bytes per input byte
@@ -192,6 +193,30 @@ known:
   heard that sends no Sync keeps every follower unlocked for as long as
   it announces: a forged one, alone, stops the network's time. One that
   sends forged Syncs is followed.
+- Announces forged with a serving clock's own clockIdentity, two within
+  4 s, look like a twin (two machines with one identity), and are judged
+  before the grandmaster allow-list, which cannot help: this clock's own
+  identity is always listed. A clock whose identity this program made (no
+  `--clock-id`) then takes a random one and listens again before it
+  serves, once in a run (`PtpEvent::IdentityRenewed`). An Announce that
+  carries the random one is forged, as nobody else can have it: dropped,
+  counted (`ClockStatus::forged_announces`), and the clock serves on,
+  however long they come (two hours at one a second, simulated). So a
+  forger costs it one change of identity (a new grandmaster ID in every
+  stream's description) and one listening time a run. What remains:
+  - A clock with an identity it was given (`--clock-id`), or with an
+    allow-list of its own, keeps its identity and stops serving for as
+    long as the forged Announces come. (With a list, because other clocks'
+    lists would refuse the new identity and each would lead beside it.)
+  - So give an identity to a clock that has no list itself but is named in
+    the lists of others: one that changes is refused there.
+  - The clocks that follow hear the forged Announces too, under their
+    leader's identity: see the next point.
+  - A virtual machine copied while it runs, after such a change, leaves
+    two clocks with one random identity, each taking the other's Announces
+    for forged. Restart one.
+- An Announce naming a clock's own identity as the grandmaster, from any
+  other port, is never followed: the clock would follow itself.
 - PTP is unauthenticated. A host on the same network that sends Syncs
   (or Follow_Ups or Delay_Resps) under the grandmaster's identity can
   pull the time given, by as much as it likes; Anyway Stream does not prevent

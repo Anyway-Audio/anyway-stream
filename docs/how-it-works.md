@@ -349,7 +349,7 @@ that stamps.
 
 By default Anyway Stream follows and serves PTP under the AES67 media
 profile with its own defaults. Six of them depart from AES67 Annex A
-or IEEE 1588-2019 on purpose:
+or IEEE 1588-2019 on purpose (`--conformance strict` turns each off):
 
 | What | AES67 Annex A or IEEE 1588-2019 | Anyway Stream's default | Why |
 |---|---|---|---|

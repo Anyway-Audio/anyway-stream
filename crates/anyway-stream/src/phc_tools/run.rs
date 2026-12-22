@@ -715,6 +715,9 @@ fn run_ptp_sys_with(
     let mut why_said = None;
     let mut changes_said = 0;
     let mut events = 0;
+    if let Some(why) = service.allow_list_warning() {
+        note(&why);
+    }
     let start = Instant::now();
     let mut next = start;
     let result = (|| -> io::Result<()> {
