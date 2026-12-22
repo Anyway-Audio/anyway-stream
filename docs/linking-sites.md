@@ -100,7 +100,7 @@ Each end follows the other's rate, so the delay stays constant, but the two site
 
 | It says | Do |
 |---|---|
-| `No answer...` | Start the other end. Check `--from` there, and that its firewall lets UDP 5010 in on the VPN |
+| `No answer...` | Start the other end, and check that both run the same release. Check `--from` there, and that its firewall lets UDP 5010 in on the VPN |
 | `Not enough bandwidth. Needs 2.7 Mbit/s; 49 % arrived...` | The line is too small for the stream. It stopped so as not to fill the line, and tries again by itself: after 30 s, then more slowly. Use one channel, `--encoding L16` or `--packet-time 4000` |
 | `The other end sends nothing until its PTP clock has a time` | It was started with `--ptp`: check the PTP leader at that site, or leave the flag out |
 | `Nothing heard for N s` | The line is down. It comes back by itself |
@@ -191,9 +191,10 @@ On 2026-12-22, on one Linux machine, in network namespaces with a router between
 
 ### Your own line, for an hour
 
-`scripts/link-run.sh`, in a clone of the repository, runs a link for an hour with a tone each way, records what comes, and compares it with what was sent. On Linux or macOS at both ends, the listening end first:
+`scripts/link-run.sh`, in a clone of the repository, runs a link for an hour with a tone each way, records what comes, and compares it with what was sent. On Linux or macOS at both ends. **Build both from the same commit**: two ends with different versions of the link's messages don't hear each other. Then start the listening end first:
 
 ```sh
+git rev-parse --short HEAD                        # the same at both ends
 cargo build --release -p anyway-cli && cargo build --release -p anyway-stream --example tone_check
 scripts/link-run.sh listen SITE-A-VPN-ADDRESS     # at site B
 scripts/link-run.sh call SITE-B-VPN-ADDRESS       # at site A

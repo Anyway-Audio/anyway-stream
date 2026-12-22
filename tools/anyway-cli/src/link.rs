@@ -438,6 +438,10 @@ pub fn run(command: LinkCommand, interface: Option<Ipv4Addr>, domain: Option<u8>
     };
     eprintln!("{role}");
     eprintln!(
+        "Link messages version {}: the other end needs the same",
+        anyway_stream::link_session::core::wire::VERSION
+    );
+    eprintln!(
         "The audio is not encrypted by the link: only the private network or VPN keeps it private."
     );
 

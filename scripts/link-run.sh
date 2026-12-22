@@ -10,6 +10,10 @@
 #
 # Usage: scripts/link-run.sh listen|call FAR-ADDRESS [SECONDS [LINK-FLAG...]]
 #
+# Build both ends from the same commit, and build both again when one changes:
+# ends whose link messages have different versions do not hear each other, and
+# the caller then says "No answer". The summary gives the version at each end.
+#
 # FAR-ADDRESS is the other end's address on the VPN, SECONDS the length
 # (default 3600). A listening end counts from its own start, so give it more
 # if the caller comes later. Further arguments go to `anyway link` (`--delay
@@ -26,7 +30,7 @@
 
 set -euo pipefail
 
-[ $# -ge 2 ] || { sed -n '6,29s/^# \{0,1\}//p' "$0"; exit 2; }
+[ $# -ge 2 ] || { sed -n '6,33s/^# \{0,1\}//p' "$0"; exit 2; }
 role=$1 far=$2 seconds=${3:-3600}
 shift $(($# < 3 ? $# : 3))
 case $role in
@@ -97,7 +101,7 @@ sleep 1
   echo "ended $(date)"
   way
   echo
-  grep -E 'error:|Stopped\.|Recorded' link.log || true
+  grep -E 'error:|messages version|Stopped\.|Recorded' link.log || true
   echo "delay raised: $(grep -c 'Delay raised' link.log || true) times;" \
     "seconds with nothing heard: $(grep -c 'Nothing heard' link.log || true)"
   echo
