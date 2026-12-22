@@ -56,7 +56,10 @@ struct Ticker {
     stop: Arc<AtomicBool>,
 }
 
-/// The running ticker. Only Initialize and the reset take this lock.
+/// The running ticker. Taken by Initialize and the reset (start and stop),
+/// and briefly by `wake_now`, from a pdAc request and from configd's
+/// notification. Nothing holds it while taking another lock: `stop` lets go
+/// of it before the join.
 static TICKER: Mutex<Option<Ticker>> = Mutex::new(None);
 
 /// Starts the ticker, unless it runs already.

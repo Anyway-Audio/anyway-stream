@@ -23,8 +23,9 @@ under them and stay as written.
   created exclusively and checked) each time it starts, and gives that
   name, through the new device property `pdAc`, only to programs of the
   user at the Mac's screen. When another user comes to the screen it makes
-  new memory and withdraws the old in the audio path, within one ticker
-  wake (about 85 ms) of configd reporting the change.
+  new memory and withdraws the old in the audio path: within one ticker
+  wake (about 85 ms) of configd's notification of the change, at most
+  about 2 s after it if that notification never arrives.
 - `Card::watch` and `Card::own` attach through `pdAc` and map only
   `_coreaudiod`'s memory. New `AttachError::NotConsoleUser` (another user
   is at the screen) and `AttachError::Revoked` (the memory was withdrawn).

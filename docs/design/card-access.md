@@ -16,8 +16,10 @@ layout 3:
   ring, write the input ring, take ownership, push the clock target, or
   make the memory before the plug-in does.
 - When another user comes to the screen, the plug-in makes new memory
-  under a new name and cuts the old memory off in the audio path, within
-  one ticker wake (about 85 ms) of configd reporting the change.
+  under a new name and cuts the old memory off in the audio path: within
+  one ticker wake (about 85 ms) of configd's notification of the change,
+  and at most about 2 s after it (the ticker's safety look, once in 24
+  wakes) if that notification never arrives.
 - The plug-in creates its memory exclusively and checks what it made; the
   engine checks the owner, size, mark and version of what it maps.
 - The clock target stays bounded on read (±1000 ppm, slewed at 20 ppm a
@@ -245,5 +247,11 @@ These cannot be shown without installing the plug-in:
   `arc4random_buf`, `SCDynamicStoreCopyConsoleUser`, `sysctl
   kern.proc.pid` and an exclusive `shm_open` worked, and `stat
   /dev/console` was refused (`Operation not permitted`).
+- That configd's console-user notification is delivered inside Core
+  Audio's helper. Registration succeeds under the profile; delivery is
+  unproven. Without it the cut-off waits for the safety look, at most
+  about 2 s.
 - That a second account cannot attach, and that fast user switching cuts
-  the first user's engine off within a wake of the switch.
+  the first user's engine off within a wake of the switch: time it (about
+  85 ms means the notification works; up to about 2 s means only the
+  safety look does).
