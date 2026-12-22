@@ -1727,12 +1727,23 @@ impl Sockets {
     }
 }
 
+/// Whether a general message of this type is of AES67-2023 Table 1's
+/// clock class. Named one by one: a type not named here (management,
+/// signalling, one this engine does not know) is best effort.
+fn clock_class(message_type: u8) -> bool {
+    matches!(
+        message_type,
+        ptp::ANNOUNCE | ptp::FOLLOW_UP | ptp::DELAY_RESP | ptp::PDELAY_RESP_FOLLOW_UP
+    )
+}
+
 impl Sockets {
     /// Sends a general message, marked as AES67-2023 clause 6.2, Table 1
     /// classes it: Announce, Follow_Up, Delay_Resp and
     /// Pdelay_Resp_Follow_Up are of the clock class and go at the
     /// socket's own marking ([`net::DSCP_CLOCK`], EF); every other PTP
-    /// message (here, a management answer) is best effort and goes at
+    /// message (a management answer today; a signalling message if one
+    /// is ever sent) is best effort and goes at
     /// DSCP 0, the socket's marking put back after it. ST 2059-2 clause
     /// 6.9 asks the same or lower than an event message's of any general
     /// one, which both are. One send at a time, so that no clock-class
@@ -1740,7 +1751,7 @@ impl Sockets {
     /// refuses is left as it is (see [`PtpService::dscp_warning`]).
     fn send_general(&self, bytes: &[u8], to: SocketAddrV4) -> io::Result<usize> {
         let _one_at_a_time = recover(&self.general_marking);
-        if bytes.first().map(|b| b & 0x0f) != Some(ptp::MANAGEMENT) {
+        if bytes.first().is_some_and(|b| clock_class(b & 0x0f)) {
             return self.general.send_to(bytes, to);
         }
         let socket = SockRef::from(&self.general);
@@ -2648,6 +2659,17 @@ fn spawn_receiver(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// AES67-2023 clause 6.2, Table 1: of the general messages only the
+    /// clock's own are of the clock class. Signalling (0xc) and
+    /// management (0xd) are not, nor is a type not known.
+    #[test]
+    fn only_the_clocks_own_general_messages_are_of_the_clock_class() {
+        for t in 0..=0xf_u8 {
+            let clock = [0x8, 0x9, 0xa, 0xb].contains(&t);
+            assert_eq!(clock_class(t), clock, "type {t:#x}");
+        }
+    }
     use crate::ordinary_clock::PtpEvent;
 
     #[test]
