@@ -8,12 +8,25 @@
 //! Values are the standards' numbers; the clause text is not quoted.
 //! `DelayMechanism` is 1 for delay request-response (E2E) and 2 for peer
 //! delay (P2P), the `portDS.delayMechanism` values.
+//!
+//! Limits, known:
+//! * Not modelled: logMinPdelayReqInterval and priority2, although
+//!   AES67-2023 A.2.2, IEEE 1588-2019 I.4.2 and ST 2059-2:2021 6.5.2
+//!   constrain them. A product holds them to those ranges itself.
+//! * A profile's table replaces the default profiles': an instance on a
+//!   default profile ([`Profile::DelayRequest`], [`Profile::Peer`]) that
+//!   is also claimed against strict AES67 or ST 2059-2 runs that
+//!   profile's values, delay mechanism included (Peer with ST 2059-2
+//!   gets E2E). Claim only what the instance runs.
+//! * Under a strict ST 2110 part the values are ST 2059-2's, and AES67's
+//!   table is dropped; ST 2110-10 7.2's recommendation (a should) to stay
+//!   inside AES67's limits as well is not applied.
 
 use core::fmt;
 
 use crate::registry::{Clause, Strength};
 use crate::resolve::Resolved;
-use crate::standard::{Level, Standard};
+use crate::standard::{Level, STANDARD_COUNT, Standard};
 
 /// A PTP value a strict standard constrains.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -214,14 +227,18 @@ const fn v(default: i16, lo: i16, hi: i16, clause: Clause) -> Option<Constraint>
 const AES67_A22: Clause = c(Standard::Aes67, "AES67-2023", "A.2.2");
 const AES67_A23: Clause = c(Standard::Aes67, "AES67-2023", "A.2.3");
 const ST2059_652: Clause = c(Standard::St2059_2, "ST 2059-2:2021", "6.5.2");
-const ST2059_653: Clause = c(Standard::St2059_2, "ST 2059-2:2021", "6.5.3");
+// 6.5.3's default is a should.
+const ST2059_653: Clause = Clause {
+    strength: Strength::Should,
+    ..c(Standard::St2059_2, "ST 2059-2:2021", "6.5.3")
+};
 const ST2059_64: Clause = c(Standard::St2059_2, "ST 2059-2:2021", "6.4");
 const PTP_I32: Clause = c(Standard::Ptp, "IEEE 1588-2019", "I.3.2");
 const PTP_I33: Clause = c(Standard::Ptp, "IEEE 1588-2019", "I.3.3");
 const PTP_I42: Clause = c(Standard::Ptp, "IEEE 1588-2019", "I.4.2");
 const PTP_I43: Clause = c(Standard::Ptp, "IEEE 1588-2019", "I.4.3");
-// Ranges a profile leaves to the base standard.
-const PTP_DOMAIN: Clause = c(Standard::Ptp, "IEEE 1588-2019", "7.1.4");
+// Ranges a profile leaves to the base standard. The domain's default is
+// I.3.2's and I.4.2's (cited on the rows); its range, 0 to 127, is 7.1.4's.
 const PTP_PRIORITY1: Clause = c(Standard::Ptp, "IEEE 1588-2019", "7.6.2.3");
 
 /// AES67-2023 Annex A, Table A.1 and A.2.3. priority1's range is the
@@ -269,7 +286,7 @@ pub const ST2059_2: Table = Table {
 pub const DELAY_REQUEST: Table = Table {
     standard: Standard::Ptp,
     entries: [
-        v(0, 0, 127, PTP_DOMAIN),
+        v(0, 0, 127, PTP_I32),
         v(0, -1, 1, PTP_I32),
         v(1, 0, 4, PTP_I32),
         v(0, 0, 5, PTP_I32),
@@ -284,7 +301,7 @@ pub const DELAY_REQUEST: Table = Table {
 pub const PEER: Table = Table {
     standard: Standard::Ptp,
     entries: [
-        v(0, 0, 127, PTP_DOMAIN),
+        v(0, 0, 127, PTP_I42),
         v(0, -1, 1, PTP_I42),
         v(1, 0, 4, PTP_I42),
         None,
@@ -342,6 +359,9 @@ pub enum PtpRefusal {
         hard: ParamSet,
         /// Values whose defaults differ.
         defaults: ParamSet,
+        /// The logSyncInterval in force, if one is: a range relative to it
+        /// (logMinDelayReqInterval's) is counted from it.
+        sync: Option<i16>,
         /// The domain, if the operator set it.
         domain: Option<i16>,
         /// The merged setting, for the suggestion.
@@ -381,6 +401,7 @@ impl fmt::Display for PtpRefusal {
                 tables,
                 hard,
                 defaults,
+                sync,
                 domain,
                 spec,
             } => {
@@ -409,8 +430,13 @@ impl fmt::Display for PtpRefusal {
                         write_default(f, a.default)?;
                         f.write_str(" and ")?;
                         write_default(f, b.default)?;
-                        let lo = a.lo.max(b.lo);
-                        let hi = a.hi.min(b.hi);
+                        let (mut lo, mut hi) = (a.lo.max(b.lo), a.hi.min(b.hi));
+                        for c in [a, b] {
+                            if let (Some((rlo, rhi)), Some(s)) = (c.rel, sync) {
+                                lo = lo.max(s.saturating_add(rlo));
+                                hi = hi.min(s.saturating_add(rhi));
+                            }
+                        }
                         write!(f, "); both allow {lo} to {hi}.")?;
                     }
                 }
@@ -458,11 +484,14 @@ pub(crate) fn parameters(
     inst: &Instance<'_>,
 ) -> Result<PtpParameters, PtpRefusal> {
     // The strict standards claimed for this instance.
-    let mut claimed = [inst.profile.standard(); 1 + 8];
+    // Each standard once: no list of claims is cut short.
+    let mut claimed = [inst.profile.standard(); STANDARD_COUNT];
     let mut n = 1;
-    for &s in inst.also.iter().take(8) {
-        claimed[n] = s;
-        n += 1;
+    for &s in inst.also {
+        if !claimed[..n].contains(&s) {
+            claimed[n] = s;
+            n += 1;
+        }
     }
     let claimed = &claimed[..n];
     let strict = |s: Standard| resolved.level(s) == Level::Strict;
@@ -588,7 +617,10 @@ fn combine(
             defaults.insert(p);
             None
         } else {
-            default.map(|x| (x, false))
+            // A default the operator's other values put out of range (a
+            // delay request default below a slow logSyncInterval, A.2.2)
+            // is held to the nearest value in range.
+            default.map(|x| (x.clamp(lo, hi), false))
         };
         if let Some((value, operator_set)) = value {
             if p == PtpParam::LogSyncInterval {
@@ -611,6 +643,7 @@ fn combine(
         tables: [a, b],
         hard,
         defaults,
+        sync,
         domain: operator.get(PtpParam::Domain),
         spec: *spec,
     })

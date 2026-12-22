@@ -213,25 +213,26 @@ The registry is a static table in `anyway-conformance`. Its source is one data f
 
 Numbers in the "Was" column are the scorecard's 3.2 row labels.
 
-**On by default (D): 23**
+**On by default (D): 24**
 
 | ID | Was | Product | Standard, clause | Ours | Standard's | Why | Switch today |
 |---|---|---|---|---|---|---|---|
-| `aes67.priority1` | S1, K2 | Stream, Clock | AES67-2023 A.2.2 | 250: Stream when serving by quality; Clock with an XO | 128 | A computer or an XO gives way to a better grandmaster without set-up | `--aes67-defaults`, `--priority1`; `priority1 =` |
-| `aes67.announce-interval` | S2, K1 | Stream, Clock | A.2.2 | log 0 (1/s) | log 1 | Faster change-over when a master goes | `--aes67-defaults`; `timing = "aes67"` |
+| `aes67.priority1` | S1, K2 | Stream, Clock, Route | AES67-2023 A.2.2 | 250: Stream when serving by quality; Clock with an XO | 128 | A computer or an XO gives way to a better grandmaster without set-up | `--aes67-defaults`, `--priority1`; `priority1 =` |
+| `aes67.announce-interval` | S2, K1 | Stream, Clock, Route | A.2.2 | log 0 (1/s) | log 1 | Faster change-over when a master goes | `--aes67-defaults`; `timing = "aes67"` |
 | `aes67.delay-req-interval` | K1 | Clock | A.2.2 | log -3 (8/s) | log 0 | A tighter delay figure | `timing = "aes67"` |
-| `aes67.announce-timeout` | S3 | Stream | A.2.2 | 4, with a 6 s floor | 3 | No false loss on lossy links | `--aes67-defaults` |
-| `ptp.foreign-window-floor` | S4 | Stream | 1588-2019 9.3.2.4.5 | 4 s floor | four announce intervals | Qualifies slow masters the same way as fast ones | `--aes67-defaults` |
-| `ptp.follow-then-take-over` | S5 | Stream | 1588-2019 9.3.3 | A better clock follows the current master, then takes over | State decision applies at once | No time step when a clock joins | **none** |
-| `ptp.serve-hold` | S6 | Stream | 1588-2019 9.2.6.12 | 48-64 s hold before serving | Serve when the timeout expires | No two masters when a lost master comes back | **none** |
-| `ptp.two-worse-announces` | S7 | Stream | 1588-2019 9.3.3 (the reason: ER 1009 5.11) | Takes over at the second worse Announce | At the first | One bad Announce cannot move the network | **none** |
-| `ptp.clock-identity` | S9, K6 | Stream, Clock | 1588-2019 7.5.2.2.1, 7.5.2.2.2.2 | The 2008 EUI-64 form from the MAC (FF-FE in the middle); random with no MAC; on Clock, ptp4l's own | An NUI-48 from an OUI we own, or an NUI-64 | Old form. **Replaced by the local plan (2.3); retires then** | `--clock-id` |
-| `ptp.manufacturer-identity` | S11 | Stream | 1588-2019 8.2.5.2 | 00-00-00 | An OUI or CID that the manufacturer owns | None is owned. An Administrator CID is not owned (802-2024 8.4.4.1) | none (stays residual) |
-| `aes67.sync-fallback` | S13 | Stream | AES67-2023 4.0 | Falls back to stream timing after 15 s without a lock | Time from PTP | Keeps playing | `--sync-failure` |
+| `aes67.announce-timeout` | S3 | Stream, Route | A.2.2 | 4, with a 6 s floor | 3 | No false loss on lossy links | `--aes67-defaults` |
+| `ptp.foreign-window-floor` | S4 | Stream, Route | 1588-2019 9.3.2.4.5 | 4 s floor | four announce intervals | Qualifies slow masters the same way as fast ones | `--aes67-defaults` |
+| `ptp.follow-then-take-over` | S5 | Stream, Route | 1588-2019 9.3.3 | A better clock follows the current master, then takes over | State decision applies at once | No time step when a clock joins | **none** |
+| `ptp.serve-hold` | S6 | Stream, Route | 1588-2019 9.2.6.12 | After a better master goes, waits four of its largest recent Announce gaps (each at most 16 s, 6 s at least, 48 s while fewer than two are known; about 6.5 s after the last Announce in the normal case) | Serve when the timeout expires | No two masters when a lost master comes back | **none** |
+| `ptp.two-worse-announces` | S7 | Stream, Route | 1588-2019 9.3.3 (the reason: ER 1009 5.11) | Takes over at the second worse Announce | At the first | One bad Announce cannot move the network | **none** |
+| `ptp.clock-identity` | S9, K6 | Stream, Clock, Route | 1588-2019 7.5.2.2.1, 7.5.2.2.2.2 | The 2008 EUI-64 form from the MAC (FF-FE in the middle); random with no MAC; on Clock, ptp4l's own | An NUI-48 from an OUI we own, or an NUI-64 | Old form. **Replaced by the local plan (2.3); retires then** | `--clock-id` |
+| `ptp.manufacturer-identity` | S11 | Stream, Route | 1588-2019 8.2.5.2 | 00-00-00 | An OUI or CID that the manufacturer owns | None is owned. An Administrator CID is not owned (802-2024 8.4.4.1) | none (stays residual) |
+| `ptp.profile-identifier` | S11a | Stream, Route | 1588-2019 I.3.1, I.4.1 | Reports the 2008 default profiles' identifiers (J.3.1, J.4.1) in CLOCK_DESCRIPTION | The 2019 identifiers | Not changed yet; the fix is phase 2 (added after the #157 review) | none |
+| `aes67.sync-fallback` | S13 | Stream, Route | AES67-2023 4.0 | Falls back to stream timing after 15 s without a lock | Time from PTP | Keeps playing | `--sync-failure` |
 | `aes67.domain-mismatch` | S14 | Stream | AES67-2023 8.2 (row 8.2-4, should) | Joins the stream's domain | Does not connect | Works with no set-up | none |
 | `aes67.rtcp` | S17 | Stream | AES67-2023 6.3 (6.3-11/12, should) | No RTCP | RTCP per RFC 3550 clause 6 | Not built | none |
 | `aes67.unicast-keepalive` | S17 | Stream | AES67-2023 6.3 (6.3-13, should) | Sends on to a receiver that has gone | Stops within 60 s | Not built | none |
-| `st2110-10.tsmode` | S16 | Stream | ST 2110-10 7.8, 7.9 (should) | Not written | Written | Older readers | `--timestamp-mode` |
+| `st2110-10.tsmode` | S16 | Stream | ST 2110-10 8.7 (should) | Not written | Written | Older readers | `--timestamp-mode` |
 | `st2110-10.ipv4-only` | S19 | all | ST 2110-10 6.1 (should) | IPv4 only | IPv6 too | Not built | none |
 | `sap.interval` | S15 | Stream | RFC 2974 3.1 (SHOULD) | 1, 2, 4, 8, 16 s, then every 30 s | From the bandwidth, at least 300 s | As AES67 devices do | none |
 | `sap.hold-cap` | S15 | Stream | RFC 2974 3.2 | At most one hour | Ten intervals or one hour, whichever is greater | Sessions that have gone drop off | none |
@@ -247,7 +248,7 @@ Numbers in the "Was" column are the scorecard's 3.2 row labels.
 |---|---|---|---|---|---|
 | `ptp.management-off` | S20 | Stream | AES67-2023 A.2.3; ST 2059-2 6.3 | No management answers | `--ptp-management off` |
 | `ptp.step-guard` | S21, R7 | Stream, Route | 1588-2019, following the master (clause to confirm); the reason is ER 1009 | Refuses a time step larger than the limit | `--ptp-max-step` |
-| `ptp.leader-allow-list` | S21 | Stream | 1588-2019 9.3 (BMCA input) | Follows only listed grandmasters. `strict_ok`: allowed and declared | allow-list flag |
+| `ptp.leader-allow-list` | S21 | Stream | 1588-2019 9.3 (BMCA input); 17.5 | Follows only listed grandmasters. Not `strict_ok` (revised after the #157 review): the standard's option, the acceptable master table of 17.5, filters by the sending port, not by grandmaster identity, so the list is refused under strict | allow-list flag |
 | `st2110-10.no-traceable` | S22 | Stream | ST 2110-10 8.2 | No traceable line | `--name-grandmaster` |
 | `aes67.delay-mechanism-p2p` | S24 | Stream | AES67-2023 A.2.3 (E2E is the default) | P2P under the media profile. Whether A.2.3 allows it as an option: re-read when the entry is written | `--ptp-delay-mechanism p2p` |
 | `aes70.lock-silence-off` | C5 | Control | AES70-1-2024 26, rule 9 | Never releases a silent controller's locks | `Limits::lock_silence_ms = None` |
@@ -262,7 +263,7 @@ Numbers in the "Was" column are the scorecard's 3.2 row labels.
 | `aes67.no-ptp` | S26, R6 | Stream, Route, phone | AES67-2023 4.0 | No PTP: `ts-refclk:local`, stream timing, own clock | `--stream-clock`, `--free-run`; Route `--ptp never`, `--send-own-clock`; the phone always |
 | `ptp.sys-no-management` | S27 | Stream `anyway ptp sys` | AES67-2023 A.2.3; ST 2059-2 6.3 | Follows only, with no management answers | its own command |
 
-**Older editions only (E): 4.** These are inert unless that edition is claimed.
+**Older editions only (E): 5.** These are inert unless that edition is claimed.
 
 | ID | Was | Standard, clause | Ours | Switch |
 |---|---|---|---|---|
@@ -270,8 +271,9 @@ Numbers in the "Was" column are the scorecard's 3.2 row labels.
 | `aes67-2018.ptp-version` | S12 | AES67-2018 4.0 (2008 only) | Sends PTP 2.1 | `--ptp-minor-version 0` |
 | `aes70-2018.media-transport-network` | C9 | AES70-2-2018 B.3.5 | Not served | none |
 | `aes70-2018.control-network-layout` | C10 | AES70-2018 | Two blobs, as OCA Micro lays it out | none |
+| `aes70-2018.control-network-empty` | R3 | AES70-1-2018 7.3.1 (Route PARTIAL; AES70-2024 deprecates OcaControlNetwork, AES70-1-2024 Annex H.4) | Default `Host::control_network`: port 0, no interface | none |
 
-**Shortfalls (G): 12.** These are not deliberate. Strict reports them as residual until they
+**Shortfalls (G): 11.** These are not deliberate. Strict reports them as residual until they
 are built.
 
 | ID | Product | Standard, clause or audit row | What is missing |
@@ -284,7 +286,6 @@ are built.
 | `aes70.exception-events` | Control | AES70-3-2024, rows R26, M27 | No exception notification |
 | `aes70.no-listener` | Control | AES70-3-2024, row R74 | A server with no listener is allowed |
 | `aes70.client-version` | Control | AES70-3-2024, row C7 | The client does not read GetOcaVersion or ClassVersion |
-| `aes70.control-network-empty` | Route | AES70-1-2018 7.3.1 (Route PARTIAL) | Default `Host::control_network`: port 0, no interface |
 | `nmos.bcp-003-01` | Route | BCP-003-01 | No TLS |
 | `nmos.is-10` | Route | IS-10 | No authorization |
 | `stream.card-profile` | Stream `card` | (the strict profile is not offered) | `card` refuses `--aes67-defaults` and ST 2059-2 |
@@ -303,8 +304,8 @@ are built.
 Not departures at all: `--nmos-allow-origin`, `--send-on-wifi`, and anonymous AES70 access
 (a security posture, F4).
 
-**Count.** 34 departures against the current editions: 23 D, 9 O and 2 X. There are also 4
-older-edition rows and 12 shortfalls. Once 2.3 ships, `ptp.clock-identity` retires, which leaves
+**Count.** 35 departures against the current editions: 24 D, 9 O and 2 X. There are also 5
+older-edition rows and 11 shortfalls. Once 2.3 ships, `ptp.clock-identity` retires, which leaves
 33.
 
 ### 2.3 Identity under the IEEE 802 local address plan
@@ -341,11 +342,18 @@ older-edition rows and 12 shortfalls. Once 2.3 ships, `ptp.clock-identity` retir
 - AAI-64 under 7.5.2.2.2.3 was rejected. Its first three octets are not a CID, so it fails
   7.5.2.2.1.
 - **Uniqueness** (7.5.2.2.1: unique within the PTP network; 802-2024 8.4.1: the administrator
-  keeps the chance of a duplicate small). The chance of a duplicate among n clocks is about
-  n²/2^41: 4.5e-9 for 100 clocks, 4.5e-7 for 1,000 and 4.5e-5 for 10,000.
-- **Self-healing.** Stream already detects "another clock uses this one's identity". On that, the
-  salt goes up by one and the PTP instance is re-initialised. 1588-2019 7.5.2.2.1 Note 2
-  describes re-initialising on a new identity.
+  keeps the chance of a duplicate small). The chance of a duplicate clockIdentity among n clocks
+  is about n²/2^41: 4.5e-9 for 100 clocks, 4.5e-7 for 1,000 and 4.5e-5 for 10,000. The ELI-48
+  part alone (the NUI-48 of 7.5.2.2.2.2: the CID and 24 hashed bits) is not unique on a
+  network: it repeats at about n²/2^25, some 3% for 1,000 clocks. Nothing uses it alone.
+- **Self-healing** (revised after the #157 review). Stream already detects "another clock uses
+  this one's identity" and stops serving until the other falls silent; that stays. A salt step
+  cannot part twins (two programs on one card, a cloned VM): they share card and domain, so
+  every salt gives both the same identity, and a predictable sequence lets a forged Announce
+  drive it. So the new identity takes 40 random bits from the platform
+  (`LocalIdentity::after_duplicate`), at most once a back-off of 1 min doubling to 1 h
+  (`DuplicateBackoff`). 1588-2019 7.5.2.2.1 Note 2 describes re-initialising on a new
+  identity.
 - `--clock-id` stays. Under strict, a given identity is checked. An ELI must use an
   Administrator CID with the ELI bits. An EUI form (U/L 0) is accepted as the operator's claim
   that they own the OUI, and recorded as operator-set.
@@ -487,7 +495,7 @@ The phone never runs PTP. It plays packet-timed (owner rule, 12-17).
 | `aes70.exception-events` | Exception notification before any end of a subscription on the device side (`subscriptions.rs:512`) |
 | `aes70.no-listener` | Refuse in `ServerBuilder::start` (`net/src/device.rs:429`) unless a test hook asks |
 | `aes70.client-version` | The client reads GetOcaVersion and ClassVersion once per session |
-| `aes70.control-network-empty` | Route implements `Host::control_network` (`face/src/host.rs:90`) |
+| `aes70-2018.control-network-empty` | Route implements `Host::control_network` (`face/src/host.rs:90`) |
 | `nmos.bcp-003-01`, `nmos.is-10` | TLS and authorization (F4 secure control) |
 | `aes67.rtcp`, `aes67.unicast-keepalive` | RTCP SR/RR on port+1, DSCP-marked, and the 60 s stop. A project of its own: residual until then |
 | `st2110-10.ipv4-only` | IPv6: residual |
@@ -568,7 +576,7 @@ No time estimates. Each phase lists what is involved.
 | Phase | Repo | What is involved |
 |---|---|---|
 | 0 | owner | Approve this design. Answer Q1-Q4 |
-| 1 | Stream (new crate `anyway-conformance`) | Registry data for the 34 + 4 + 12 rows above, with clauses filled from the owned texts. Spec parser and printer. Resolver and conflict table. Identity module (2.3). The property tests in 6.1. Publish the crate. No change in behaviour |
+| 1 | Stream (new crate `anyway-conformance`) | Registry data for the 35 + 4 + 12 rows above, with clauses filled from the owned texts. Spec parser and printer. Resolver and conflict table. Identity module (2.3). The property tests in 6.1. Publish the crate. No change in behaviour |
 | 2 | Stream | `--conformance` on every command. `--aes67-defaults` as an alias. Refusals. Doctor, status and metrics. Connect the existing switches. Then the new code from section 4, in this order: AES67 master ranges; standard BMCA path; local-plan clockIdentity; SAP, TSMODE and fallback defaults; `card` and `ptp sys` under strict; mDNS conflict switch. Wire checks from 6.2 |
 | 3 | Control | `Limits` and `FaceOptions` from `Resolved`. AnywayDevice v2 members (3.5). R74 refusal. Exception notifications. Client version reading |
 | 4 | Route | Patch version 6 key. Pass-through to Stream and Control. Page control through WASM. Status view. NMOS tags. `Host::control_network`. The phone's device screen shows conformance |
@@ -655,10 +663,18 @@ Decided in building `anyway-conformance`:
   refused until they have a strict mode. Their E rows are never active or residual.
 - **A choice (S row) cannot be switched**: `aes70.authority=on` is a parse error.
 - **The hash** is SipHash-2-4 (64 bits, of which 40 are used), over the tag
-  `anyway-conformance clockIdentity v1`, the EUI-48, the domain and a 32-bit salt. Its built-in
-  key is public: the MAC cannot be read from the identity, but someone who knows the card's OUI
-  can check a guess against its 2^24 device parts. A platform with a secret passes it as the
-  key (`LocalIdentity::with_key`).
+  `anyway-conformance clockIdentity v1`, the EUI-48, the domain and a 32-bit salt. Its true
+  limits (revised after the #157 review):
+  - With the built-in key, which is public, anyone who knows a MAC computes its identity in
+    every domain and at every salt. An unknown MAC can be searched for over every assigned OUI:
+    about 2^39 SipHash calls, with about one false match (hours on one core, by arithmetic; not
+    measured).
+  - The identity is a stable tracker across networks by nature: the same card and domain give
+    the same value everywhere, for the hardware's life. No key changes that.
+  - On the same L2 segment the MAC is in every PTP frame's source address anyway; the hash
+    matters only where the identity travels alone (SDP `ts-refclk`, NMOS, logs).
+  - So where the platform has storage, the key is a random secret made once per install and
+    kept (`LocalIdentity::with_key`); the built-in key is only the fallback.
 - **A given identity under strict** (`--clock-id`): an ELI on another CID is accepted as the
   operator's claim to hold that CID, like the EUI form; the group bit, the all-ones value
   (1588-2019 7.5.2.2.3) and the AAI, SAI and reserved quadrants are refused.
@@ -689,3 +705,36 @@ Wrong or unconfirmed in the design above:
   section 4 lists code each one still needs before strict sets them by default.
 - Clauses the registry marks `unrated` were not read for their strength; rows with a `note`
   say what is still to confirm.
+
+### 9.1 After the #157 review (2026-12-22)
+
+Changed in the crate:
+- **Duplicates:** a salt step cannot part twins on one card or a cloned machine, and a
+  predictable sequence lets a forged Announce drive it. A product keeps stopping serving until
+  the other clock is silent; a new identity takes the platform's random bits
+  (`after_duplicate`), at most once a back-off of 1 min doubling to 1 h (`DuplicateBackoff`).
+- **Privacy:** the true limits are stated in 2.3 and the module; a per-install secret is the key
+  where the platform can store one.
+- **Sources:** the setting keeps one spec a source and rebuilds; a source applied again
+  replaces its layer, so a run-time `strict` reads back as `strict`. The result is the same in
+  any order; the command line drops a run-time layer given before it.
+- **PTP:** a default in force is held to its range (a delay request default under a slow
+  logSyncInterval); a conflict's "both allow" counts the logSyncInterval in force; every claim
+  on an instance counts (the list was cut at eight); ST 2059-2 6.5.3's default is a should; the
+  default profiles' domain default cites I.3.2 and I.4.2. Not modelled, and said so:
+  logMinPdelayReqInterval, priority2, ST 2110-10 7.2's should.
+- **Rows:** Route added to the PTP rows (it runs Stream's PTP service); a new D row
+  `ptp.profile-identifier` (the 2008 identifiers reported, against 1588-2019 I.3.1 and I.4.1;
+  the fix is phase 2); `st2110-10.tsmode` cites 8.7; `ptp.serve-hold` says what the hold is;
+  `ptp.leader-allow-list` cites 17.5 and is no longer `strict_ok`, since the acceptable master
+  table filters by port, not grandmaster; the control network row is
+  `aes70-2018.control-network-empty`, an E row, since AES70-2024 deprecates
+  OcaControlNetwork (AES70-1-2024 Annex H.4).
+- **Smaller:** an all-zeros `--clock-id` is refused; the AAI and SAI refusal is stated as our
+  reading of 7.5.2.2.1; the CID variants are named `Cid3aa3f8`, `CidCa30bf`, `Cid4a07d6`,
+  `CidFa94f1`; spaces around `=` are taken.
+
+Unchanged, by design, for the owner to know: `--conformance strict` on the command line leaves a
+file's `id=on` or `std=anyway` in force (the status line shows it); global `strict` on the phone
+is refused (3.6); Route's private page is off under strict, which assumes Route can close it
+(not checked here).

@@ -287,7 +287,8 @@ impl fmt::Display for DepartureSet {
 }
 
 /// The ID with this text. For tests and for tables written by hand;
-/// panics on an unknown name.
+/// panics on an unknown name, by design. Text from outside (a file, the
+/// network, a user) goes through [`Id::from_name`], which does not.
 pub fn id(name: &str) -> Id {
     match Id::from_name(name) {
         Some(id) => id,
@@ -395,16 +396,16 @@ const fn default_on(mut row: Departure, products: Products) -> Departure {
 /// How many rows the registry has.
 pub const DEPARTURE_COUNT: usize = DEPARTURES.len();
 
-/// The registry. Design 2.2: 23 D, 9 O and 2 X rows against the current
-/// editions (the 34 departures), 4 E rows, 12 G rows, and the S rows that
+/// The registry. Design 2.2: 24 D, 9 O and 2 X rows against the current
+/// editions (the 35 departures), 5 E rows, 11 G rows, and the S rows that
 /// have IDs.
 pub const DEPARTURES: &[Departure] = &[
-    // --- On by default (D): 23 ---
+    // --- On by default (D): 24 ---
     d(
         "aes67.priority1",
         "S1, K2",
         Kind::D,
-        STREAM.with(CLOCK),
+        STREAM.with(CLOCK).with(ROUTE),
         &[cl(St::Aes67, AES67, "A.2.2", Shall)],
         "priority1 250: Stream when serving by quality; Clock with an XO",
         "priority1 128",
@@ -415,7 +416,7 @@ pub const DEPARTURES: &[Departure] = &[
         "aes67.announce-interval",
         "S2, K1",
         Kind::D,
-        STREAM.with(CLOCK),
+        STREAM.with(CLOCK).with(ROUTE),
         &[cl(St::Aes67, AES67, "A.2.2", Shall)],
         "logAnnounceInterval 0 (1/s)",
         "logAnnounceInterval 1",
@@ -437,7 +438,7 @@ pub const DEPARTURES: &[Departure] = &[
         "aes67.announce-timeout",
         "S3",
         Kind::D,
-        STREAM,
+        STREAM.with(ROUTE),
         &[cl(St::Aes67, AES67, "A.2.2", Shall)],
         "announceReceiptTimeout 4, with a 6 s floor",
         "announceReceiptTimeout 3",
@@ -448,7 +449,7 @@ pub const DEPARTURES: &[Departure] = &[
         "ptp.foreign-window-floor",
         "S4",
         Kind::D,
-        STREAM,
+        STREAM.with(ROUTE),
         &[cl(St::Ptp, PTP, "9.3.2.4.5", Shall)],
         "a 4 s floor on the foreign-master window",
         "four announce intervals",
@@ -459,7 +460,7 @@ pub const DEPARTURES: &[Departure] = &[
         "ptp.follow-then-take-over",
         "S5",
         Kind::D,
-        STREAM,
+        STREAM.with(ROUTE),
         &[cl(St::Ptp, PTP, "9.3.3", Shall)],
         "a better clock follows the current master, then takes over",
         "the state decision applies at once",
@@ -470,9 +471,10 @@ pub const DEPARTURES: &[Departure] = &[
         "ptp.serve-hold",
         "S6",
         Kind::D,
-        STREAM,
+        STREAM.with(ROUTE),
         &[cl(St::Ptp, PTP, "9.2.6.12", Shall)],
-        "a 48-64 s hold before serving",
+        "after a better master goes, waits four of its largest recent Announce gaps \
+         (each at most 16 s; 6 s at least; 48 s while fewer than two are known) before serving",
         "serves when the receipt timeout expires",
         "No two masters when a lost master comes back",
         None,
@@ -481,7 +483,7 @@ pub const DEPARTURES: &[Departure] = &[
         "ptp.two-worse-announces",
         "S7",
         Kind::D,
-        STREAM,
+        STREAM.with(ROUTE),
         &[cl(St::Ptp, PTP, "9.3.3", Shall)],
         "takes over at the second worse Announce",
         "takes over at the first",
@@ -493,7 +495,7 @@ pub const DEPARTURES: &[Departure] = &[
             "ptp.clock-identity",
             "S9, K6",
             Kind::D,
-            STREAM.with(CLOCK),
+            STREAM.with(CLOCK).with(ROUTE),
             &[
                 cl(St::Ptp, PTP, "7.5.2.2.1", Shall),
                 cl(St::Ptp, PTP, "7.5.2.2.2.2", Shall),
@@ -511,7 +513,7 @@ pub const DEPARTURES: &[Departure] = &[
         "ptp.manufacturer-identity",
         "S11",
         Kind::D,
-        STREAM,
+        STREAM.with(ROUTE),
         &[cl(St::Ptp, PTP, "8.2.5.2", Shall)],
         "manufacturerIdentity 00-00-00",
         "an OUI or a CID the manufacturer owns",
@@ -519,10 +521,25 @@ pub const DEPARTURES: &[Departure] = &[
         None,
     ),
     d(
+        "ptp.profile-identifier",
+        "S11a",
+        Kind::D,
+        STREAM.with(ROUTE),
+        &[
+            cl(St::Ptp, PTP, "I.3.1", Shall),
+            cl(St::Ptp, PTP, "I.4.1", Shall),
+        ],
+        "reports the default profiles' identifiers of IEEE 1588-2008 (J.3.1, J.4.1) in \
+         CLOCK_DESCRIPTION",
+        "the 1588-2019 identifiers of I.3.1 and I.4.1",
+        "Not changed yet: fixed with the identifiers in phase 2",
+        None,
+    ),
+    d(
         "aes67.sync-fallback",
         "S13",
         Kind::D,
-        STREAM,
+        STREAM.with(ROUTE),
         &[cl(St::Aes67, AES67, "4.0", Shall)],
         "falls back to stream timing after 15 s without a lock",
         "time from PTP",
@@ -567,10 +584,7 @@ pub const DEPARTURES: &[Departure] = &[
         "S16",
         Kind::D,
         STREAM,
-        &[
-            cl(St::St2110_10, ST2110_10, "7.8", Should),
-            cl(St::St2110_10, ST2110_10, "7.9", Should),
-        ],
+        &[cl(St::St2110_10, ST2110_10, "8.7", Should)],
         "TSMODE and TSDELAY not written",
         "written",
         "Older readers",
@@ -707,17 +721,22 @@ pub const DEPARTURES: &[Departure] = &[
         ),
         "The clause is our reading (following the master's offset); to confirm",
     ),
-    strict_ok(d(
+    d(
         "ptp.leader-allow-list",
         "S21",
         Kind::O,
         STREAM,
-        &[cl(St::Ptp, PTP, "9.3", Shall)],
+        &[
+            cl(St::Ptp, PTP, "9.3", Shall),
+            cl(St::Ptp, PTP, "17.5", May),
+        ],
         "follows only listed grandmasters",
         "follows the master the BMCA picks",
-        "An operator's list, which the standard permits: allowed under strict and declared",
+        "An operator's list. The standard's own option, the acceptable master table (17.5), \
+         filters by the sending port, not by grandmaster identity, so this is not it: \
+         refused under strict",
         Some("PtpConfig::allowed_grandmasters"),
-    )),
+    ),
     d(
         "st2110-10.no-traceable",
         "S22",
@@ -823,7 +842,7 @@ pub const DEPARTURES: &[Departure] = &[
         "A follower for the system clock only",
         Some("anyway ptp sys"),
     ),
-    // --- Older editions only (E): 4 ---
+    // --- Older editions only (E): 5 ---
     noted(
         d(
             "ptp-2008.transport-specific",
@@ -875,7 +894,19 @@ pub const DEPARTURES: &[Departure] = &[
         ),
         "The clause is to confirm; unverified against a controller",
     ),
-    // --- Shortfalls (G): 12 ---
+    d(
+        "aes70-2018.control-network-empty",
+        "R3",
+        Kind::E,
+        ROUTE,
+        &[cl(St::Aes70_2018, "AES70-1-2018", "7.3.1", Unrated)],
+        "the default Host::control_network: port 0, no interface",
+        "the device's control network",
+        "Not built. AES70-2024 deprecates OcaControlNetwork (AES70-1-2024 Annex H.4), so \
+         the row is against the 2018 edition only",
+        None,
+    ),
+    // --- Shortfalls (G): 11 ---
     d(
         "aes67.master-ranges",
         "S8",
@@ -973,17 +1004,6 @@ pub const DEPARTURES: &[Departure] = &[
         &[row(St::Aes70, AES70_3, "", "C7", Unrated)],
         "the client does not read GetOcaVersion or ClassVersion",
         "read",
-        "Not built",
-        None,
-    ),
-    d(
-        "aes70.control-network-empty",
-        "R3",
-        Kind::G,
-        ROUTE,
-        &[cl(St::Aes70, "AES70-1-2018", "7.3.1", Unrated)],
-        "the default Host::control_network: port 0, no interface",
-        "the device's control network",
         "Not built",
         None,
     ),

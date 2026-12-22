@@ -134,6 +134,14 @@ fn aes67_and_st2059_2_on_one_instance_conflict_on_their_defaults() {
         text.contains("--conformance strict,st2059-2=anyway"),
         "{text}"
     );
+    // Review: the common range counts logSyncInterval (-3 in force), so
+    // it is -3 to 2, not the -3 to 5 of the absolute bounds.
+    assert!(
+        text.contains("logMinDelayReqInterval: aes67 strict")
+            && text.contains("both allow -3 to 2."),
+        "{text}"
+    );
+    assert!(!text.contains("both allow -3 to 5"), "{text}");
 
     // An explicit value inside both ranges clears it.
     let inst = Instance {
@@ -181,4 +189,65 @@ fn a_strict_profile_replaces_the_default_profiles() {
     };
     let p = r.ptp(&inst).unwrap();
     assert_eq!(p.get(PtpParam::LogSyncInterval).unwrap().value, -3);
+}
+
+/// Review finding 4: a default in force is never outside its own range.
+/// Under strict AES67 with logSyncInterval 1, A.2.2's default
+/// logMinDelayReqInterval of 0 is below the range logSyncInterval to
+/// logSyncInterval + 5, so the nearest value in range, 1, is in force.
+#[test]
+fn a_default_in_force_is_held_to_its_range() {
+    let r = resolved("strict");
+    for sync in -4..=1 {
+        let inst = Instance {
+            operator: PtpValues::NONE.with(PtpParam::LogSyncInterval, sync),
+            ..Instance::new(Profile::Aes67Media)
+        };
+        let p = r.ptp(&inst).unwrap();
+        for k in PtpParam::ALL {
+            if let Some(f) = p.get(k) {
+                assert!(
+                    f.lo <= f.value && f.value <= f.hi,
+                    "sync {sync}: {k:?} {f:?}"
+                );
+            }
+        }
+    }
+    let inst = Instance {
+        operator: PtpValues::NONE.with(PtpParam::LogSyncInterval, 1),
+        ..Instance::new(Profile::Aes67Media)
+    };
+    let d = r
+        .ptp(&inst)
+        .unwrap()
+        .get(PtpParam::LogMinDelayReqInterval)
+        .unwrap();
+    assert_eq!((d.value, d.lo, d.hi, d.operator_set), (1, 1, 5, false));
+}
+
+/// A long list of claims is taken whole (it was cut at eight), each
+/// standard once.
+#[test]
+fn every_claim_counts() {
+    let r = resolved("strict");
+    let mut also = [Standard::Nmos; 12];
+    also[11] = Standard::St2059_2;
+    let inst = Instance {
+        also: &also,
+        ..Instance::new(Profile::Aes67Media)
+    };
+    assert!(matches!(r.ptp(&inst), Err(PtpRefusal::Conflict { .. })));
+}
+
+/// Pinned as documented: a default-profile instance also claimed against
+/// ST 2059-2 runs ST 2059-2's values.
+#[test]
+fn a_profile_table_replaces_the_default_profiles() {
+    let r = resolved("strict");
+    let inst = Instance {
+        also: &[Standard::St2059_2],
+        ..Instance::new(Profile::Peer)
+    };
+    let p = r.ptp(&inst).unwrap();
+    assert_eq!(p.get(PtpParam::DelayMechanism).unwrap().value, 1);
 }

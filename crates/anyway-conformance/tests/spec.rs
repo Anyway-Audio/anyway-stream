@@ -119,3 +119,10 @@ fn overrides_without_a_global_for_old_flags() {
     );
     assert_eq!(Spec::parse_overrides("").unwrap().to_string(), "");
 }
+
+/// Review: spaces around `=` are taken, as around commas.
+#[test]
+fn spaces_around_the_equals_sign_are_taken() {
+    let spec = Spec::parse("strict, ptp.serve-hold = on , aes67 =anyway").unwrap();
+    assert_eq!(spec.to_string(), "strict,aes67=anyway,ptp.serve-hold=on");
+}

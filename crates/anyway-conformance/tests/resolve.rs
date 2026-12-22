@@ -156,9 +156,21 @@ fn an_opt_in_is_active_under_anyway_and_refused_under_strict() {
 
 #[test]
 fn an_opt_in_the_standard_permits_is_allowed_and_declared() {
-    let f = flags(&["ptp.leader-allow-list", "aes67.delay-mechanism-p2p"]);
+    let f = flags(&["aes67.delay-mechanism-p2p"]);
     let r = resolve(&setting("strict"), Product::Stream, f).unwrap();
     assert_eq!(r.active(), f);
+}
+
+/// Review finding 9: the grandmaster allow-list is not the acceptable
+/// master table of 1588-2019 17.5 (which filters by sending port), so
+/// strict refuses it, citing both clauses.
+#[test]
+fn the_grandmaster_allow_list_is_refused_under_strict() {
+    let f = flags(&["ptp.leader-allow-list"]);
+    let refused = resolve(&setting("strict"), Product::Stream, f).unwrap_err();
+    assert_eq!(refused.ids(), f);
+    let text = refused.to_string();
+    assert!(text.contains("9.3") && text.contains("17.5"), "{text}");
 }
 
 #[test]
@@ -310,4 +322,57 @@ fn the_status_line() {
         ),
         "{line}"
     );
+}
+
+/// Review finding 3: a change at run time replaces the run-time layer,
+/// so `SetConformance("strict")` reads back as `strict`, and a value it
+/// set is gone once a later change leaves it out.
+#[test]
+fn a_run_time_change_replaces_the_last_one() {
+    let mut s = Setting::from_spec(Source::File, &Spec::parse("anyway,sap=strict").unwrap());
+    s.apply(
+        Source::Runtime,
+        &Spec::parse("anyway,ptp.serve-hold=on,aes67=strict").unwrap(),
+    )
+    .unwrap();
+    s.apply(Source::Runtime, &Spec::parse("anyway").unwrap())
+        .unwrap();
+    // The file's override is still there under the run-time global.
+    assert_eq!(s.spec().to_string(), "anyway,sap=strict");
+    s.apply(Source::Runtime, &Spec::parse("strict").unwrap())
+        .unwrap();
+    assert_eq!(s.spec().to_string(), "strict,sap=strict");
+    assert_eq!(
+        s.layer(Source::Runtime).map(|r| r.to_string()),
+        Some("strict".into())
+    );
+    // A file's earlier value for a key survives a run-time value for it.
+    s.apply(Source::Runtime, &Spec::parse("anyway,sap=anyway").unwrap())
+        .unwrap();
+    assert_eq!(
+        s.standard(Standard::Sap),
+        Some((Level::Anyway, Source::Runtime))
+    );
+    s.apply(Source::Runtime, &Spec::parse("anyway").unwrap())
+        .unwrap();
+    assert_eq!(
+        s.standard(Standard::Sap),
+        Some((Level::Strict, Source::File))
+    );
+}
+
+/// The command line wins whatever order the sources come in, and a
+/// run-time change given before it does not outlive it.
+#[test]
+fn the_command_line_wins_in_any_order() {
+    let cli = Spec::parse("strict").unwrap();
+    let rt = Spec::parse("anyway").unwrap();
+    let mut a = Setting::new();
+    a.apply(Source::Runtime, &rt).unwrap();
+    a.apply(Source::CommandLine, &cli).unwrap();
+    let mut b = Setting::new();
+    b.apply(Source::CommandLine, &cli).unwrap();
+    assert_eq!(b.apply(Source::Runtime, &rt), Err(Pinned));
+    assert_eq!(a, b);
+    assert_eq!(a.spec().to_string(), "strict");
 }

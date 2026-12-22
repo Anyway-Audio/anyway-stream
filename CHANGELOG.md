@@ -20,9 +20,9 @@ crates.io yet. Nothing uses it yet, so no behaviour changes. It holds what
 every Anyway product is to share for the switch of
 docs/design/conformance.md, "a global with individual overrides":
 
-- `DEPARTURES`, the registry: the 34 departures against the current
-  editions (23 on by default, 9 opt-ins, 2 modes outside any claim), the
-  4 older-edition rows, the 12 shortfalls and 5 recorded choices, each
+- `DEPARTURES`, the registry: the 35 departures against the current
+  editions (24 on by default, 9 opt-ins, 2 modes outside any claim), the
+  5 older-edition rows, the 11 shortfalls and 5 recorded choices, each
   with its ID, kind, clauses (numbers only), our default, the standard's
   and the reason.
 - `Spec`: the setting's text (`strict,ptp.serve-hold=on`), parsed and
@@ -37,8 +37,11 @@ docs/design/conformance.md, "a global with individual overrides":
   strict standards on one PTP instance.
 - `identity`: clockIdentity as an ELI-48 from an IEEE 802-2024 8.4
   Administrator CID plus two octets (IEEE 1588-2019 7.5.2.2.2.2), from a
-  SipHash-2-4 of the interface address, stable with no stored state, with
-  the duplicate rule.
+  SipHash-2-4 of the interface address, stable with no stored state, keyed
+  with a per-install secret where the platform can keep one (the public
+  key is the fallback; the module states what the hash does not hide).
+  After a duplicate a new identity takes the platform's random bits, at
+  most once a back-off of 1 min doubling to 1 h (`DuplicateBackoff`).
 
 ### Added: `anyway ptp sys`, the system clock on a PTP leader's time (ptp4l's role)
 

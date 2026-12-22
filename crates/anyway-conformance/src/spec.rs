@@ -268,6 +268,7 @@ fn parse(text: &str, want_global: bool) -> Result<Spec, ParseError<'_>> {
         let Some((key, value)) = item.split_once('=') else {
             return Err(err(ParseErrorKind::NoValue, item));
         };
+        let (key, value) = (key.trim(), value.trim());
         if key.contains('.') {
             let Some(id) = Id::from_name(key) else {
                 return Err(ParseError {

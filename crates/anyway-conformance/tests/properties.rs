@@ -101,6 +101,7 @@ fn residual_snapshot(p: Product) -> DepartureSet {
             "ptp.serve-hold",
             "ptp.two-worse-announces",
             "ptp.manufacturer-identity",
+            "ptp.profile-identifier",
             "aes67.domain-mismatch",
             "aes67.rtcp",
             "aes67.unicast-keepalive",
@@ -127,10 +128,15 @@ fn residual_snapshot(p: Product) -> DepartureSet {
             "aes70.no-listener",
             "aes70.client-version",
         ]),
+        // Route runs Stream's PTP service (review finding 7).
         Product::Route => ids(&[
+            "ptp.follow-then-take-over",
+            "ptp.serve-hold",
+            "ptp.two-worse-announces",
+            "ptp.manufacturer-identity",
+            "ptp.profile-identifier",
             "st2110-10.ipv4-only",
             "mdns.conflict-hold",
-            "aes70.control-network-empty",
             "nmos.bcp-003-01",
             "nmos.is-10",
         ]),
@@ -174,19 +180,76 @@ fn strict_with_no_overrides_leaves_only_the_residuals() {
     assert_eq!(r.residual(), residual_snapshot(Product::Phone));
 }
 
+/// What each product departs in today, written out against the design's
+/// tables (2.2, the Product column), not recomputed from the registry by
+/// the resolver's own rule: a wrong kind or product on a row shows here.
+fn today_snapshot(p: Product) -> DepartureSet {
+    const PTP_STREAM: [&str; 11] = [
+        "aes67.priority1",
+        "aes67.announce-interval",
+        "aes67.announce-timeout",
+        "ptp.foreign-window-floor",
+        "ptp.follow-then-take-over",
+        "ptp.serve-hold",
+        "ptp.two-worse-announces",
+        "ptp.clock-identity",
+        "ptp.manufacturer-identity",
+        "ptp.profile-identifier",
+        "aes67.sync-fallback",
+    ];
+    let mut names: Vec<&str> = Vec::new();
+    match p {
+        Product::Stream => {
+            names.extend(PTP_STREAM);
+            names.extend([
+                "aes67.domain-mismatch",
+                "aes67.rtcp",
+                "aes67.unicast-keepalive",
+                "st2110-10.tsmode",
+                "st2110-10.ipv4-only",
+                "sap.interval",
+                "sap.hold-cap",
+                "sap.ttl",
+                "mdns.conflict-hold",
+            ]);
+        }
+        Product::Clock => names.extend([
+            "aes67.priority1",
+            "aes67.announce-interval",
+            "aes67.delay-req-interval",
+            "ptp.clock-identity",
+            "st2110-10.ipv4-only",
+            "st2059-2.sm-tlv-off",
+            "ptp.management-filtered",
+        ]),
+        Product::Control => names.extend([
+            "st2110-10.ipv4-only",
+            "mdns.conflict-hold",
+            "aes70.lock-managers",
+        ]),
+        Product::Route => {
+            // Stream's PTP service, and Control's AES70 server.
+            names.extend(PTP_STREAM);
+            names.extend([
+                "st2110-10.ipv4-only",
+                "mdns.conflict-hold",
+                "aes70.lock-managers",
+                "aes70.private-listener",
+            ]);
+        }
+        Product::Phone => {
+            names.extend(["st2110-10.ipv4-only", "mdns.conflict-hold", "aes67.no-ptp"])
+        }
+    }
+    ids(&names)
+}
+
 #[test]
 fn anyway_with_no_flags_is_today() {
     let anyway = Spec::parse("anyway").unwrap();
     for p in Product::ALL {
         let r = run(&anyway, p, DepartureSet::EMPTY).unwrap();
-        let mut want = DepartureSet::EMPTY;
-        for i in Id::all() {
-            let d = i.departure();
-            if d.applies_to(p) && (d.kind == Kind::D || d.default_on.contains(p)) {
-                want.insert(i);
-            }
-        }
-        assert_eq!(r.active(), want, "{p}");
+        assert_eq!(r.active(), today_snapshot(p), "{p}: active {}", r.active());
         assert!(r.residual().is_empty(), "{p}");
     }
 }
@@ -194,6 +257,7 @@ fn anyway_with_no_flags_is_today() {
 #[test]
 fn monotone() {
     let mut g = Gen::new(1);
+    let mut tried = 0;
     for _ in 0..CASES {
         let spec = g.spec();
         let p = g.product();
@@ -201,6 +265,7 @@ fn monotone() {
         let Some(base) = run(&spec, p, flags) else {
             continue;
         };
+        tried += 1;
         // Adding id=off never adds an active departure.
         let i = Id::from_index(g.below(anyway_conformance::DEPARTURE_COUNT)).unwrap();
         if i.departure().kind != Kind::S {
@@ -227,11 +292,17 @@ fn monotone() {
             assert!(a.active().is_subset(b.active()), "{spec} on {p}");
         }
     }
+    assert!(tried >= FLOOR, "only {tried} of {CASES} cases resolved");
 }
+
+/// The fewest of `CASES` random cases a skipping property must try (the
+/// rest are refused and skipped); about 60% resolve today.
+const FLOOR: usize = CASES * 2 / 5;
 
 #[test]
 fn a_departure_override_beats_every_level() {
     let mut g = Gen::new(2);
+    let mut tried = 0;
     for _ in 0..CASES {
         let spec = g.spec();
         let p = g.product();
@@ -239,6 +310,7 @@ fn a_departure_override_beats_every_level() {
         let Some(r) = run(&spec, p, flags) else {
             continue;
         };
+        tried += 1;
         for i in Id::all() {
             let d = i.departure();
             let Some(on) = spec.departure(i) else {
@@ -262,16 +334,19 @@ fn a_departure_override_beats_every_level() {
             }
         }
     }
+    assert!(tried >= FLOOR, "only {tried} of {CASES} cases resolved");
 }
 
 #[test]
 fn a_standard_level_beats_the_global_and_references_reach() {
     let mut g = Gen::new(3);
+    let mut tried = 0;
     for _ in 0..CASES {
         let spec = g.spec();
         let Some(r) = run(&spec, Product::Stream, DepartureSet::EMPTY) else {
             continue;
         };
+        tried += 1;
         for st in Standard::ALL {
             match spec.standard(st) {
                 Some(l) => assert_eq!(r.level(st), l, "{spec}: {st}"),
@@ -289,6 +364,8 @@ fn a_standard_level_beats_the_global_and_references_reach() {
             }
         }
     }
+    // With no flags fewer are refused than in the properties above.
+    assert!(tried >= FLOOR, "only {tried} of {CASES} cases resolved");
     // st2110-30=strict reaches st2110-10, aes67, st2059-2 and ptp under
     // either global.
     for global in ["anyway", "strict"] {
@@ -315,6 +392,7 @@ fn later_sources_win_within_one_specificity() {
         Source::Runtime,
     ];
     let mut g = Gen::new(4);
+    let mut tried = 0;
     for _ in 0..CASES / 4 {
         let a = g.spec();
         let b = g.spec();
@@ -327,6 +405,7 @@ fn later_sources_win_within_one_specificity() {
         if hi == Source::Runtime && lo == Source::CommandLine {
             continue; // pinned: refused
         }
+        tried += 1;
         let mut s = Setting::new();
         s.apply(lo, &a).unwrap();
         s.apply(hi, &b).unwrap();
@@ -339,6 +418,113 @@ fn later_sources_win_within_one_specificity() {
             assert_eq!(merged.departure(d), b.departure(d).or(a.departure(d)));
         }
     }
+    // About 3 in 8 pairs are in order and not pinned.
+    assert!(tried >= CASES / 4 / 4, "only {tried} pairs tried");
+}
+
+/// Review finding 3: the setting is the same whatever order the sources
+/// come in, a run-time layer included (refused after the command line,
+/// dropped by it when given before), and applying a source again
+/// replaces its layer.
+#[test]
+fn the_order_of_the_sources_does_not_matter() {
+    let sources = [
+        Source::Builtin,
+        Source::File,
+        Source::OldFlags,
+        Source::CommandLine,
+        Source::Runtime,
+    ];
+    let mut g = Gen::new(6);
+    for _ in 0..CASES / 4 {
+        let mut layers: Vec<(Source, Spec)> = Vec::new();
+        for &s in &sources {
+            if g.chance(2) {
+                layers.push((s, g.spec()));
+            }
+        }
+        let mut order = layers.clone();
+        for i in (1..order.len()).rev() {
+            order.swap(i, g.below(i + 1));
+        }
+        let mut sorted = Setting::new();
+        let mut shuffled = Setting::new();
+        for (s, spec) in &layers {
+            let _ = sorted.apply(*s, spec);
+        }
+        for (s, spec) in &order {
+            let _ = shuffled.apply(*s, spec);
+        }
+        assert_eq!(sorted, shuffled, "{layers:?}");
+        // A source applied again replaces what it gave.
+        if let Some(&(s, _)) = layers.iter().find(|(s, _)| *s != Source::Runtime) {
+            let again = g.spec();
+            let mut twice = sorted;
+            twice.apply(s, &g.spec()).unwrap();
+            twice.apply(s, &again).unwrap();
+            let mut once = sorted;
+            once.apply(s, &again).unwrap();
+            assert_eq!(twice, once);
+        }
+    }
+}
+
+/// No string makes the parser panic, and what it takes prints back to
+/// itself. Strings of the spec's own alphabet (names, `=`, `,`, spaces)
+/// and of arbitrary characters, from the seeded generator.
+#[test]
+fn the_parser_takes_any_string_without_panicking() {
+    const WORDS: &[&str] = &[
+        "strict",
+        "anyway",
+        "on",
+        "off",
+        "ptp",
+        "aes67",
+        "st2110-30",
+        "aes67-2018",
+        "sap",
+        "ptp.serve-hold",
+        "aes70.authority",
+        "aes67.no-ptp",
+        "=",
+        "==",
+        ",",
+        ",,",
+        " ",
+        ".",
+        "-",
+        "x",
+        "",
+    ];
+    let mut g = Gen::new(7);
+    let mut taken = 0;
+    for case in 0..CASES * 5 {
+        let mut text = String::new();
+        let n = g.below(9);
+        for _ in 0..n {
+            if case % 2 == 0 {
+                text.push_str(WORDS[g.below(WORDS.len())]);
+            } else {
+                let c = char::from_u32((g.next() % 0x11_0000) as u32).unwrap_or('\u{fffd}');
+                text.push(if g.chance(3) {
+                    c
+                } else {
+                    b"ab=,. -"[g.below(7)] as char
+                });
+            }
+        }
+        if let Ok(spec) = Spec::parse(&text) {
+            taken += 1;
+            let printed = spec.to_string();
+            assert_eq!(
+                Spec::parse(&printed).ok(),
+                Some(spec),
+                "{text:?} -> {printed:?}"
+            );
+        }
+    }
+    assert!(taken > 0, "no string parsed");
 }
 
 #[test]
