@@ -347,7 +347,12 @@ fn a_send_dropped_while_its_reopens_fail_ends_at_once() {
     send_for(&mut sender, &mut tone, 200);
     sender.fail_next_reopens_for_test(u32::MAX);
     link::set_away_for_test(Ipv4Addr::LOCALHOST, false);
-    send_for(&mut sender, &mut tone, 200);
+    // The tries come within a few tens of ms, but a busy machine can take
+    // most of that from this thread.
+    let began = Instant::now();
+    while sender.reopen_failures() < 2 && began.elapsed() < Duration::from_secs(5) {
+        sender.send_next(&mut tone);
+    }
     assert!(sender.interface_away());
     assert!(
         sender.reopen_failures() >= 2,
