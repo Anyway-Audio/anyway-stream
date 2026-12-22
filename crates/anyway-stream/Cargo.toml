@@ -21,7 +21,7 @@ anyway-ptp-servo = { path = "../anyway-ptp-servo", version = "=0.1.0-beta.7" }
 # and the local-plan clockIdentity every clock takes (docs/design/conformance.md).
 # From Anyway Base, by git until Base releases it (docs/RELEASING.md):
 # its pull request 9 (on 4, on 3). The version is what Base will release.
-anyway-conformance = { git = "https://github.com/Anyway-Audio/anyway-base", rev = "3e90ba752fecf6a5e6742cd14097dd538e3b8a08", version = "0.1.0-beta.8" }
+anyway-conformance = { git = "https://github.com/Anyway-Audio/anyway-base", rev = "01f45f9563a887e441d8eecbee2fb2378df6a55b", version = "0.1.0-beta.8" }
 socket2 = { version = "0.5", features = ["all"] }
 if-addrs = "0.16"
 # The system's random source: a clock identity made up, and the secret
@@ -88,7 +88,7 @@ srtp = [
 
 [dev-dependencies]
 # The statement generator, for tests/conformance_statement.rs only.
-anyway-conformance = { git = "https://github.com/Anyway-Audio/anyway-base", rev = "3e90ba752fecf6a5e6742cd14097dd538e3b8a08", version = "0.1.0-beta.8", features = ["statement"] }
+anyway-conformance = { git = "https://github.com/Anyway-Audio/anyway-base", rev = "01f45f9563a887e441d8eecbee2fb2378df6a55b", version = "0.1.0-beta.8", features = ["statement"] }
 
 [[test]]
 name = "ptp_master"

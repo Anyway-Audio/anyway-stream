@@ -185,7 +185,7 @@ dependencies = [
 [[package]]
 name = "anyway-conformance"
 version = "0.1.0-beta.8"
-source = "git+https://github.com/Anyway-Audio/anyway-base?rev=3e90ba752fecf6a5e6742cd14097dd538e3b8a08#3e90ba752fecf6a5e6742cd14097dd538e3b8a08"
+source = "git+https://github.com/Anyway-Audio/anyway-base?rev=01f45f9563a887e441d8eecbee2fb2378df6a55b#01f45f9563a887e441d8eecbee2fb2378df6a55b"
 dependencies = [
  "toml",
 ]
