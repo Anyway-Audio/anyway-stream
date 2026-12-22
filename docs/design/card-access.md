@@ -16,10 +16,14 @@ layout 3:
   ring, write the input ring, take ownership, push the clock target, or
   make the memory before the plug-in does.
 - When another user comes to the screen, the plug-in makes new memory
-  under a new name and cuts the old memory off in the audio path: within
-  one ticker wake (about 85 ms) of configd's notification of the change,
-  and at most about 2 s after it (the ticker's safety look, once in 24
-  wakes) if that notification never arrives.
+  under a new name and cuts the old memory off in the audio path, as
+  soon as configd's notification or the next ticker wake (about 85 ms
+  apart, each one looking) sees the change. The bound that holds however
+  late those come is the lease: while the ticker runs, the audio path
+  moves no audio to or from the memory once 2 s have passed since the
+  last look that confirmed the user the name went to (a grant counts), so
+  the old user's engine hears and feeds the card for at most 2 s after
+  the switch. See "The lease" below for what it does not cover.
 - The plug-in creates its memory exclusively and checks what it made; the
   engine checks the owner, size, mark and version of what it maps.
 - The clock target stays bounded on read (±1000 ppm, slewed at 20 ppm a
@@ -221,12 +225,16 @@ console user:
 - configd tells the plug-in when `State:/Users/ConsoleUser` changes
   (`SCDynamicStoreSetNotificationKeys` on a dispatch queue of the
   plug-in's own; under Core Audio's sandbox profile the registration
-  succeeds). The notification wakes the ticker, which then looks. If no
-  ticker runs (its thread could not start, or it died), the notification
-  looks and rotates by itself, on configd's queue.
-- The ticker also looks once in 24 wakes (about 2 s) in case a
-  notification is missed, and at every wake if the notification could not
-  be set up.
+  succeeds). The notification looks and rotates by itself, on configd's
+  queue, whether a ticker runs or not; every notification is logged with
+  the uid it found.
+- While the name is out, the ticker looks at every wake (about 12 times a
+  second; a lookup costs about 20 µs). Nothing counts wakes: when the
+  system lets the ticker's timer slip, the looks come later but never
+  rarer than the wakes. The ticker runs at the user-initiated QoS class,
+  and a wake more than 500 ms after the one before is logged, so
+  throttling shows in the log. Every look whose answer changed is logged
+  (uid and source, never a name).
 - A `pdAc` request that finds a console user other than the one the name
   went to is refused and wakes the ticker; it does not rotate while a
   ticker runs (only if none does), but it can wait for the plug-in's lock
@@ -261,10 +269,49 @@ On a change:
 
 Nothing written to the old memory is read after the swap, so an old
 engine that keeps writing there reaches nobody. Until the swap, though,
-it is still the card's memory: between the switch and the cut-off
-(about 85 ms with configd's notification, at most about 2 s without it)
-the first user's engine still hears what the new user's programs play to
-the card, and its input still reaches them.
+it is still the card's memory: between the switch and the cut-off (one
+look: configd's notification or the next wake, about 85 ms) the first
+user's engine still hears what the new user's programs play to the
+card, and its input still reaches them, for at most the lease.
+
+### The lease
+
+The owner's hand check on macOS 27.3 (Stream #159) saw the cut-off come
+5.2 s and 12.7 s after a fast switch that followed a logout and login,
+while the plug-in then polled once in 24 counted wakes: neither the
+notification nor the poll acted in time. Looks alone cannot be bounded
+in time, since the system decides when a thread of Core Audio's helper
+runs, so the audio path is bounded instead.
+
+The plug-in stores the host time of the last look that confirmed the
+user the name went to; giving the name counts as one. While the name is
+out and that is 2 s old or older, `DoIOOperation` writes no mix to the
+output ring and gives silence in place of the input ring. The check is
+one atomic load and a read of the host clock: no lock and no system call
+on the audio thread. The lapse is logged once per lapse, from the ticker
+or configd's queue, never from the audio thread. The rightful user's
+looks renew it about 12 times a second, so it never holds them while the
+ticker wakes less than 2 s apart.
+
+What the lease guarantees: while the ticker runs, no audio moves between
+the card and memory whose user has not been confirmed at the screen in
+the last 2 s; so the old user's engine hears and feeds the card for at
+most 2 s after the switch (plus one IO cycle already under way). What it
+does not cover:
+
+- The memory itself stays mapped and named until the rotation, which
+  waits for a look. Until then the old engine still maps a region the
+  card's clock reads its target from (bounded to ±1000 ppm and slewed at
+  20 ppm a period) and can still claim ownership there. With IO stopped
+  the lease protects nothing, since nothing moves; then the bound is the
+  look itself.
+- With no ticker running (its thread could not start, or it died) the
+  audio path is not held, since nothing would renew the lease; the
+  cut-off then rests on configd's notification and on `pdAc` requests,
+  as before.
+- A ticker that wakes 2 s or more apart holds the rightful user's audio
+  too until its next look: that is the price of the bound, and the log
+  shows the late wake and the lapse.
 
 If the new memory cannot be shared (an `shm_open` or `mmap` failure), the
 card carries on with private memory, which no engine can attach to, and
@@ -363,9 +410,12 @@ These cannot be shown without installing the plug-in:
   `pdNm`, and the console user's `anyway-card channels` still works.
 - That configd's console-user notification is delivered inside Core
   Audio's helper. Registration succeeds under the profile; delivery is
-  unproven. Without it the cut-off waits for the safety look, at most
-  about 2 s.
+  unproven. Without it the cut-off waits for the next ticker wake (about
+  85 ms if the timer keeps time), and the audio path is held at most 2 s
+  after the switch by the lease.
 - That a second account cannot attach, and that fast user switching cuts
-  the first user's engine off within a wake of the switch: time it (about
-  85 ms means the notification works; up to about 2 s means only the
-  safety look does).
+  the first user's engine off within a wake of the switch: time it, and
+  read the log (configd's notification is logged with its uid; a late
+  wake and a lapse of the lease are logged too). Repeat the owner's
+  sequence: log out, log in, fast switch away; the old engine must hear
+  nothing more than 2 s after the switch.

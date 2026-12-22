@@ -24,10 +24,12 @@ under them and stay as written.
   name, through the new device property `pdAc`, only to programs of the
   user at the Mac's screen, padded with a nonce each request sends, so an
   answer is of use only to the request it was made for. When another user comes to the screen it makes
-  new memory and withdraws the old in the audio path: within one ticker
-  wake (about 85 ms) of configd's notification of the change, at most
-  about 2 s after it if that notification never arrives (until then the
-  old engine still hears the card). Only the memory is gated: the card is
+  new memory and withdraws the old in the audio path as soon as configd's
+  notification or the next ticker wake (about 85 ms; each wake looks)
+  sees the change. However late those come, the audio path moves nothing
+  to or from memory whose user was not confirmed at the screen in the
+  last 2 s (a lease, while the plug-in's ticker runs), so the old engine
+  hears the card for at most 2 s after the switch. Only the memory is gated: the card is
   still an ordinary Core Audio device for every user's programs. The
   channel counts and names take changes only from the console user's
   programs (new `ControlError::NotConsoleUser`). The old fixed name is held

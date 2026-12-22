@@ -148,10 +148,12 @@ to nobody else. The design and its reasons are in
   can attach or configure the card, over ssh or as root either.
 - One console user at a time: when another user comes to the screen (fast
   user switching, or a log out and in), the plug-in makes new memory under
-  a new name and withdraws the old: within one ticker wake (about 85 ms)
-  of configd's notification of the change, at most about 2 s after it if
-  that notification never arrives (the ticker's safety look); until then
-  the first user's engine still hears what is played to the card. The first user's engine sees
+  a new name and withdraws the old as soon as configd's notification or
+  the next ticker wake (about 85 ms) sees the change. However late those
+  come, the audio path stops moving audio to and from the old memory 2 s
+  after the last look that confirmed its user (the lease, while the
+  ticker runs); until then the first user's engine still hears what is
+  played to the card. The first user's engine sees
   `Reconfigured` from its next ring call and `NotConsoleUser` from
   `reattach`; once the memory is withdrawn no audio played reaches it,
   and nothing it writes is played. The new user's engine attaches as usual.
@@ -820,10 +822,13 @@ What changed:
   owner is gone meanwhile); the frame count stays whole periods and never
   goes back. Tested at ten hours.
 - **Idle cost:** one wake every 85 ms, a few atomic loads, and once a period
-  one step of the clock: microseconds. Nothing in the shared memory can make
+  one step of the clock: microseconds. While an engine holds the card's
+  memory, each wake also asks configd who is at the screen (about 20 µs
+  measured on this Mac, so about 0.25 ms a second). Nothing in the shared memory can make
   it loop or spin: its waits are its own and the clock's step is bounded.
 - **If the thread cannot be made**, or later stops on a panic, the card
-  works as earlier builds did (the clock moves only during IO), and its
+  works as earlier builds did (the clock moves only during IO, and the
+  audio path has no lease: see `docs/design/card-access.md`), and its
   status says so: "the clock moves only during IO: no ticker thread" or
   "...: the ticker thread stopped" (both tested).
 - **Test hooks are not in the bundle.** The injected host clock, the
