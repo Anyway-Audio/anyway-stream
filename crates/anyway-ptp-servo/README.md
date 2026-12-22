@@ -16,6 +16,10 @@ use it.
 - `KalmanServo`: the default. A two-state (offset, frequency) Kalman
   filter that estimates its noise online, gates outliers, and gives a
   bound on its error that grows in holdover.
+- `AdaptiveServo`: a bank of two-state Kalman filters, from an OCXO's
+  wander to a hot Raspberry Pi's, steering from whichever has lately
+  predicted the readings best: no oscillator model to give. `anyway phc
+  sys`'s default.
 - `PiServo`: a proportional-integral servo. It is meant to behave as
   linuxptp's `pi` servo does with its defaults. It is written from that
   servo's documented options (ptp4l(8)), not from its code, and is the
@@ -26,8 +30,9 @@ use it.
 Without the default `std` feature the crate is `no_std` and does not
 allocate: the trait, both servos and the delay filter. With `std` you
 also get the simulator (`sim`), the figures of merit (`metrics`), the
-replay of recorded ptp4l, ts2phc and phc2sys logs (`replay`), and the
-`anyway-servo` tool that runs them.
+replay of recorded ptp4l, ts2phc, phc2sys and `anyway phc sys` logs
+(`replay`), a system clock modelled from the bench's logs (`bench`), and
+the `anyway-servo` tool that runs them.
 
 ## Sign conventions
 

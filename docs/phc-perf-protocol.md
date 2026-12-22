@@ -1,0 +1,177 @@
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<!-- Copyright (C) 2026 Chase Fiore -->
+
+# Measuring `anyway phc sys` against phc2sys
+
+How to show, on one machine with a PTP hardware clock (a Raspberry Pi 5's
+Ethernet port, an Intel i210 or i226), whether `anyway phc sys` keeps the
+system clock closer to the card's clock than linuxptp's phc2sys does: same
+hardware, same duration, runs interleaved, the same judge for both, and
+the judge's own noise estimated. Every step but the last needs root.
+
+## What is known before the runs
+
+From the six recorded runs of 2026-12-21 (a Pi 5, `PTP_SYS_OFFSET_EXTENDED`,
+5 brackets, 1 Hz, 600 s each; aes-coordination `notes/phc-cmp*`), replayed
+through `anyway-servo replay`, and from the clock modelled on them
+(`anyway-servo bench`; anyway-ptp-servo's RESULTS.md, "The system clock"):
+
+* The errors are Gaussian: p99 is 2.3 to 2.6 times the RMS, and no
+  reading's bracket was wider than usual after the first seconds (24 of
+  3600 judge readings off the 1037 / 1055 / 1056 ns modes, all at the
+  start). So the tail is the RMS, not outliers or late readings, and
+  scheduling (SCHED_FIFO, CPU affinity) has nothing to remove at this
+  load; step 4 checks it under load.
+* What sets the RMS is the reading noise (white, 18 ns per reading:
+  TDEV 18 / 12.6 / 10.5 ns at 1 / 2 / 4 s) against the clock's wander
+  (random-walk FM about 1.75 × 10⁻⁹ at 1 s, more while the board warms).
+  phc2sys's PI passes most of each reading's noise into the clock; at
+  1 Hz no servo can do much better: a Kalman filter told the true model
+  has a p99 of 42 ns where PI has 51 (modelled), and the adaptive servo
+  43.
+* In 540 samples the p99 is the sixth largest: one disturbance of the
+  clock moves it (in one recorded run the five largest errors of both
+  servos are one event). The 66 against 60 ns of 2026-12-21 is inside
+  that noise (95 % bootstrap intervals 55 to 71 and 54 to 64). Hence
+  longer, repeated, interleaved runs here.
+* The levers that remain are more information per second: reading more
+  often (8 a second: p99 17 ns modelled, against 43 at 1 s) and, if each
+  bracket's error is independent, the mean of a reading's brackets
+  instead of the narrowest (with 18 ns per bracket, the mean of five
+  would halve the error). Both rest on the reading noise staying white
+  and independent, which step 1 measures.
+
+## Step 0: the machine
+
+* Build `anyway` from the branch under test (`cargo build --release -p
+  anyway-cli`) and install linuxptp (phc2sys 4.2 was used before).
+* Let the board warm for 15 minutes under its usual load before step 2,
+  and leave the CPU governor as it is (the report records it and the
+  temperature at the start and after each run). A run on a cold board
+  is a different experiment (step 4).
+* Nothing else may steer the system clock: the scripts stop chrony,
+  ntpd and systemd-timesyncd with `--stop-time-daemons` and start them
+  again at the end; they refuse while phc2sys, ts2phc or timemaster run.
+
+## Step 1: the reading noise (10 minutes, steers nothing)
+
+```sh
+sudo systemctl stop systemd-timesyncd chrony 2>/dev/null   # so the clock is free
+sudo ./anyway phc offset --phc eth0 --samples 24 --brackets \
+    --interval 0.0625 --count 9600 > noise-16hz.txt
+sudo ./anyway phc offset --phc eth0 --samples 24 --brackets \
+    --interval 1 --count 600 > noise-1hz.txt
+sudo systemctl start systemd-timesyncd 2>/dev/null          # whichever was running
+python3 -I scripts/phc-read-noise.py noise-16hz.txt
+python3 -I scripts/phc-read-noise.py noise-1hz.txt
+```
+
+It prints the noise of one reading made from half the brackets, for the
+narrowest bracket (phc2sys's choice), their mean and their median, from
+the two halves of the same reading, and the TDEV of the series of full
+readings. Read it as:
+
+* **mean against narrowest**: if the mean's figure is well under the
+  narrowest's (under 0.8 of it), `--estimator mean` is worth having by
+  default; if they are equal, the brackets' errors are not independent
+  and the narrowest stays.
+* **TDEV**: falling as 1/√τ over the first few taus at 16 readings a
+  second is white reading noise, what reading more often averages away;
+  if it does not fall, faster reading buys less than the model says.
+
+## Step 2: the interleaved comparison (3 h 45 min)
+
+```sh
+sudo scripts/ptp-perf-compare.sh --anyway ./anyway --phc eth0 \
+    --configs l1,a1,l8,a8,a8m --rounds 3 --seconds 900 --stop-time-daemons
+```
+
+Configurations (`--configs`):
+
+| Name | Command | What it compares |
+|---|---|---|
+| `l1` | `phc2sys -s PHC -c CLOCK_REALTIME -O -37 -R 1 -N 5 -m -q` | phc2sys's defaults |
+| `a1` | `anyway phc sys --phc PHC --utc-offset 37` | ours, defaults (adaptive servo, 1 s, narrowest of 5) |
+| `l8` | phc2sys with `-R 8` | phc2sys reading as often as `a8` |
+| `a8` | ours with `--interval 0.125` | the rate lever |
+| `a8m` | ours with `--interval 0.125 --samples 24 --estimator mean` | rate and the mean of the brackets |
+| `k1` | ours with `--servo kalman` | the default before 2026-12-22 |
+| `p1` | ours with `--servo pi` | should match `l1`: a check of the bench itself |
+
+Each round runs every configuration once, in an order rotated by one
+each round, so drift of the board over the hours falls on all of them
+alike. Before each run the script puts the system clock 50 µs ahead and
+its frequency adjustment to 0 (`--no-perturb` leaves it as the last run
+left it), so every run starts the same way: a step on the first update
+and about 22 ppm of frequency to learn. During each run `anyway phc
+offset --samples 24 --brackets` judges once a second. A shorter check,
+40 minutes: `--configs l1,a1 --rounds 2 --seconds 600`.
+
+## Step 3: the report (no root)
+
+```sh
+python3 -I scripts/ptp-perf-report.py ptp-perf-YYYYMMDDTHHMMSSZ
+```
+
+For each configuration, pooled over its runs after the first 120 s
+(`--settle S` changes it): n, median, p99, p99.9 and largest |offset|,
+RMS, the RMS less the judge's own noise (estimated from the judge's
+brackets: the difference between the narrowest of its even and of its
+odd brackets), the p99 of each run, and the worst settling time to
+1 µs and to 100 ns (held for 60 s). Then the same with the judge's
+offsets made from the mean of its brackets (less judge noise, if step 1
+found the brackets independent).
+
+What counts as beating phc2sys: at the same read rate (`a1` against
+`l1`, `a8` against `l8`) and at each program's defaults (`a1` against
+`l1`), a lower pooled p99 and p99.9, with every run's p99 under
+phc2sys's median run's, no worse median, and no slower settling. The
+judge's noise is common to both and narrows the gap: compare the "RMS
+less judge noise" column for the size of the real difference.
+
+## Step 4 (optional): load, real-time scheduling, a cold start
+
+* Load: run `stress-ng --cpu 4 --io 2 --timeout 4h` in another terminal
+  during step 2 (both programs see it).
+* Real-time: `--rt` runs both programs under `chrt -f 50`.
+* A cold start: after the board has been off for half an hour, `--rounds
+  1 --seconds 1800 --configs a1,l1`; then again `--configs l1,a1` on the
+  next cold start (the order matters while it warms).
+
+## The ptp4l follower and ts2phc, offline
+
+Their servos are compared by replaying their own logs through
+`anyway-servo replay` (anyway-ptp-servo): it takes the program's own
+steering out of the recorded offsets and closes the loop again with PI,
+the Kalman servo and the adaptive one, on the same noise. Record:
+
+```sh
+# The follower on the house leader's domain, every Sync printed: summary
+# interval equal to the leader's logSyncInterval (-3 for 8 a second).
+sudo ptp4l -i eth0 -s -m --domainNumber DOMAIN --summary_interval -3 > ptp4l.log
+# The same with the clock left free (pure open-loop data), 10 minutes:
+sudo ptp4l -i eth0 -s -m --domainNumber DOMAIN --summary_interval -3 --free_running 1 > ptp4l-free.log
+# ts2phc on the TimeHAT, as it runs at the bench (its per-pulse lines):
+sudo ts2phc ... -m > ts2phc.log
+```
+
+Then, on any machine:
+
+```sh
+cargo build --release -p anyway-ptp-servo
+target/release/anyway-servo replay ptp4l.log --source hw
+target/release/anyway-servo replay ptp4l-free.log --source hw --free-running
+target/release/anyway-servo replay ts2phc.log --source pps --label /dev/ptp0
+```
+
+The follower only listens (`-s`); never serve PTP from a test on domain 0.
+
+## The offline tools
+
+* `anyway-servo replay LOG` reads ptp4l, ts2phc and phc2sys logs and
+  `anyway phc sys` / `anyway ptp sys` status lines. `--oscillator W,R`
+  and `--steer N` set the Kalman servo's model and steering time.
+* `anyway-servo bench` runs the servos at several read rates on the
+  clock modelled from the Pi 5 runs, with the true error known:
+  `--rates`, `--seconds`, `--seeds`, `--noise NS` (the reading noise:
+  give step 1's figure), `--rwfm A`.

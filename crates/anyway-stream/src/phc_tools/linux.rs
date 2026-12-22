@@ -13,7 +13,7 @@ use std::io;
 use std::os::fd::RawFd;
 use std::time::Duration;
 
-use super::sys::{best_of, Method, Reading};
+use super::sys::{Estimator, Method, Reading};
 use super::utc_offset::Leap;
 
 /// `ptp_extts_request.flags` (linux/ptp_clock.h).
@@ -80,9 +80,13 @@ pub fn caps(fd: RawFd) -> io::Result<Caps> {
     })
 }
 
+/// A reading's brackets `(system before, PHC, system after)`, ns.
+pub type Brackets = Vec<(i64, i64, i64)>;
+
 /// Reads a PHC against `CLOCK_REALTIME`, by the best method it offers:
-/// `PTP_SYS_OFFSET_PRECISE`, else the narrowest of `samples`
-/// `PTP_SYS_OFFSET_EXTENDED` brackets, else of `PTP_SYS_OFFSET`'s. What
+/// `PTP_SYS_OFFSET_PRECISE`, else `samples` `PTP_SYS_OFFSET_EXTENDED`
+/// brackets, else `PTP_SYS_OFFSET`'s, made into one reading by an
+/// [`Estimator`] (the narrowest by default). What
 /// fails once is not tried again.
 #[derive(Debug)]
 pub struct RealtimeReader {
@@ -90,6 +94,7 @@ pub struct RealtimeReader {
     samples: usize,
     precise: bool,
     extended: bool,
+    estimator: Estimator,
 }
 
 impl RealtimeReader {
@@ -101,7 +106,15 @@ impl RealtimeReader {
             samples: samples.clamp(1, MAX_SAMPLES),
             precise: true,
             extended: true,
+            estimator: Estimator::Narrowest,
         }
+    }
+
+    /// Makes each reading from the brackets with `estimator` (by default
+    /// the narrowest bracket, as phc2sys).
+    pub fn estimator(mut self, estimator: Estimator) -> Self {
+        self.estimator = estimator;
+        self
     }
 
     /// Only the method named (for a comparison that must use one).
@@ -113,9 +126,16 @@ impl RealtimeReader {
 
     /// One reading.
     pub fn read(&mut self) -> io::Result<Reading> {
+        self.read_with_brackets().map(|(r, _)| r)
+    }
+
+    /// One reading, with the brackets it was made from `(system before,
+    /// PHC, system after)` (one of width 0 for `PTP_SYS_OFFSET_PRECISE`):
+    /// for measuring the reading noise of each estimator.
+    pub fn read_with_brackets(&mut self) -> io::Result<(Reading, Brackets)> {
         if self.precise {
             match self.read_precise() {
-                Ok(r) => return Ok(r),
+                Ok(r) => return Ok((r, vec![(r.sys_ns, r.phc_ns, r.sys_ns)])),
                 Err(_) => self.precise = false,
             }
         }
@@ -140,7 +160,7 @@ impl RealtimeReader {
         })
     }
 
-    fn read_extended(&self) -> io::Result<Reading> {
+    fn read_extended(&self) -> io::Result<(Reading, Brackets)> {
         // SAFETY: all-zero is valid; clockid 0 is CLOCK_REALTIME, which
         // kernels before the field existed read too.
         let mut o: libc::ptp_sys_offset_extended = unsafe { std::mem::zeroed() };
@@ -151,10 +171,14 @@ impl RealtimeReader {
             .iter()
             .map(|[b, p, a]| (time_ns(*b), time_ns(*p), time_ns(*a)))
             .collect();
-        best_of(&brackets, Method::Extended).ok_or_else(|| io::Error::other("no reading in order"))
+        let r = self
+            .estimator
+            .reading(&brackets, Method::Extended)
+            .ok_or_else(|| io::Error::other("no reading in order"))?;
+        Ok((r, brackets))
     }
 
-    fn read_basic(&self) -> io::Result<Reading> {
+    fn read_basic(&self) -> io::Result<(Reading, Brackets)> {
         // SAFETY: all-zero is valid.
         let mut o: libc::ptp_sys_offset = unsafe { std::mem::zeroed() };
         o.n_samples = self.samples as _;
@@ -169,7 +193,11 @@ impl RealtimeReader {
                 )
             })
             .collect();
-        best_of(&brackets, Method::Basic).ok_or_else(|| io::Error::other("no reading in order"))
+        let r = self
+            .estimator
+            .reading(&brackets, Method::Basic)
+            .ok_or_else(|| io::Error::other("no reading in order"))?;
+        Ok((r, brackets))
     }
 }
 

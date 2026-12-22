@@ -1,0 +1,214 @@
+#!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Chase Fiore
+#
+# Interleaved runs of `anyway phc sys` and linuxptp's phc2sys keeping the
+# system clock on a card's PTP hardware clock, on one Linux machine, each
+# judged by the same read-only measure. The protocol is
+# docs/phc-perf-protocol.md; the report is scripts/ptp-perf-report.py.
+#
+#   sudo scripts/ptp-perf-compare.sh --anyway PATH --phc /dev/ptpN|IFACE
+#        [--configs l1,a1,l8,a8,a8m] [--rounds N] [--seconds N]
+#        [--utc-offset S] [--no-perturb] [--rt] [--stop-time-daemons]
+#        [--force] [--out DIR]
+#
+# Configurations (--configs, any order; each round runs them all, in an
+# order rotated by one each round so that none always goes first):
+#   l1   phc2sys -R 1 -N 5 (its defaults)
+#   l8   phc2sys -R 8 -N 5
+#   a1   anyway phc sys (its defaults: adaptive servo, 1 s, 5 samples)
+#   a8   anyway phc sys --interval 0.125
+#   a8m  anyway phc sys --interval 0.125 --samples 24 --estimator mean
+#   k1   anyway phc sys --servo kalman (the default before 2026-12-22)
+#   p1   anyway phc sys --servo pi (should match l1: a check of the bench)
+# Default: l1,a1,l8,a8,a8m; 3 rounds of 900 s each (3 h 45 min).
+#
+# Before each run, unless --no-perturb, the system clock is put 50 us
+# ahead and its frequency adjustment to 0 (clock_adjtime, through
+# python3), so every run starts from the same place: both programs step
+# on their first update and must learn the frequency (on a Pi 5, about
+# 22 ppm). --rt runs both programs under `chrt -f 50` (the same for
+# both). During each run `anyway phc offset --samples 24 --brackets`
+# measures the system clock against the card once a second; its brackets
+# let the report estimate the measure's own noise.
+#
+# Needs root (steering the system clock). Refuses while chronyd, ntpd or
+# systemd-timesyncd runs unless --stop-time-daemons (they are started
+# again at the end, even on Ctrl-C), and while phc2sys, ptp4l steering
+# the system clock, timemaster or ts2phc run. No PTP is sent.
+
+set -eu
+
+usage() {
+  sed -n '5,39p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+anyway="" phc="" configs="l1,a1,l8,a8,a8m" rounds=3 seconds=900 utc=37
+perturb=1 rt=0 stop_daemons=0 force=0 out=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --anyway) anyway=$2; shift 2 ;;
+    --phc) phc=$2; shift 2 ;;
+    --configs) configs=$2; shift 2 ;;
+    --rounds) rounds=$2; shift 2 ;;
+    --seconds) seconds=$2; shift 2 ;;
+    --utc-offset) utc=$2; shift 2 ;;
+    --no-perturb) perturb=0; shift ;;
+    --rt) rt=1; shift ;;
+    --stop-time-daemons) stop_daemons=1; shift ;;
+    --force) force=1; shift ;;
+    --out) out=$2; shift 2 ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "unknown argument: $1" >&2; usage >&2; exit 2 ;;
+  esac
+done
+
+die() { echo "ptp-perf-compare: $*" >&2; exit 1; }
+
+[ -n "$anyway" ] && [ -x "$anyway" ] || die "--anyway PATH: the anyway binary"
+[ -n "$phc" ] || die "--phc /dev/ptpN or the card's interface"
+[ "$(id -u)" -eq 0 ] || die "steering the system clock needs root: run it with sudo"
+configs=$(echo "$configs" | tr ',' ' ')
+for c in $configs; do
+  case "$c" in
+    l1|l8) command -v phc2sys >/dev/null || die "$c needs phc2sys (linuxptp)" ;;
+    a1|a8|a8m|k1|p1) ;;
+    *) die "unknown configuration $c" ;;
+  esac
+done
+[ "$perturb" -eq 0 ] || command -v python3 >/dev/null || die "--perturb needs python3 (or pass --no-perturb)"
+[ "$rt" -eq 0 ] || command -v chrt >/dev/null || die "--rt needs chrt (util-linux)"
+
+out=${out:-ptp-perf-$(date -u +%Y%m%dT%H%M%SZ)}
+mkdir -p "$out"
+
+daemons="chrony chronyd ntp ntpd ntpsec systemd-timesyncd"
+stopped=""
+pid=""
+stop_run() {
+  [ -n "$pid" ] || return 0
+  kill -TERM "$pid" 2>/dev/null || true
+  n=0
+  while kill -0 "$pid" 2>/dev/null && [ "$n" -lt 50 ]; do
+    sleep 0.1
+    n=$((n + 1))
+  done
+  kill -KILL "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+  pid=""
+}
+restore() {
+  stop_run
+  for d in $stopped; do
+    systemctl start "$d" || echo "could not start $d again: start it by hand" >&2
+  done
+  stopped=""
+}
+trap 'restore' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
+running=""
+for d in $daemons; do
+  if systemctl is-active --quiet "$d" 2>/dev/null; then running="$running $d"; fi
+done
+for p in phc2sys timemaster ts2phc; do
+  if pgrep -x "$p" >/dev/null; then die "$p is running: stop it first"; fi
+done
+if [ -n "$running" ]; then
+  [ "$stop_daemons" -eq 1 ] || die "steering the system clock already:$running; stop them, or pass --stop-time-daemons"
+  for d in $running; do
+    systemctl stop "$d"
+    stopped="$stopped $d"
+  done
+  echo "stopped:$stopped (started again at the end)"
+fi
+
+first=$("$anyway" phc offset --phc "$phc" --count 1 --utc-offset "$utc" 2>/dev/null |
+  sed -n 's/.*offset_ns=\(-\{0,1\}[0-9]*\).*/\1/p')
+[ -n "$first" ] || die "could not read $phc against the system clock"
+abs_first=${first#-}
+if [ "$abs_first" -gt 1000000000 ] && [ "$force" -eq 0 ]; then
+  die "the system clock is $first ns from $phc (TAI - UTC $utc s): set the card's clock first, or pass --force"
+fi
+
+# The perturbation: clock 50 us ahead, frequency adjustment 0.
+cat > "$out/perturb.py" <<'EOF'
+import ctypes, ctypes.util, sys
+class timeval(ctypes.Structure):
+    _fields_ = [("tv_sec", ctypes.c_long), ("tv_usec", ctypes.c_long)]
+class timex(ctypes.Structure):
+    _fields_ = [("modes", ctypes.c_uint), ("offset", ctypes.c_long), ("freq", ctypes.c_long),
+                ("maxerror", ctypes.c_long), ("esterror", ctypes.c_long), ("status", ctypes.c_int),
+                ("constant", ctypes.c_long), ("precision", ctypes.c_long), ("tolerance", ctypes.c_long),
+                ("time", timeval), ("tick", ctypes.c_long), ("ppsfreq", ctypes.c_long),
+                ("jitter", ctypes.c_long), ("shift", ctypes.c_int), ("stabil", ctypes.c_long),
+                ("jitcnt", ctypes.c_long), ("calcnt", ctypes.c_long), ("errcnt", ctypes.c_long),
+                ("stbcnt", ctypes.c_long), ("tai", ctypes.c_int), ("pad", ctypes.c_int * 11)]
+libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+CLOCK_REALTIME, ADJ_FREQUENCY, ADJ_SETOFFSET, ADJ_NANO = 0, 0x0002, 0x0100, 0x2000
+t = timex(modes=ADJ_FREQUENCY, freq=0)
+if libc.clock_adjtime(CLOCK_REALTIME, ctypes.byref(t)) < 0:
+    sys.exit("clock_adjtime(ADJ_FREQUENCY): errno %d" % ctypes.get_errno())
+t = timex(modes=ADJ_SETOFFSET | ADJ_NANO, time=timeval(0, int(sys.argv[1])))
+if libc.clock_adjtime(CLOCK_REALTIME, ctypes.byref(t)) < 0:
+    sys.exit("clock_adjtime(ADJ_SETOFFSET): errno %d" % ctypes.get_errno())
+EOF
+
+{
+  echo "date: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  echo "kernel: $(uname -r)"
+  echo "model: $(tr -d '\0' < /proc/device-tree/model 2>/dev/null || echo unknown)"
+  echo "anyway: $("$anyway" --version 2>&1)"
+  echo "phc2sys: $(phc2sys -v 2>&1 || echo none)"
+  echo "phc: $phc; TAI-UTC: $utc s; configs: $configs; rounds: $rounds; seconds: $seconds"
+  echo "perturb: $perturb; rt: $rt; start offset: $first ns"
+  echo "governor: $(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || echo unknown)"
+  echo "temp_mC: $(cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null || echo unknown)"
+} > "$out/about.txt"
+cat "$out/about.txt"
+
+prefix=""
+[ "$rt" -eq 0 ] || prefix="chrt -f 50"
+
+# run ROUND CONFIG
+run() {
+  tag="r$1-$2"
+  echo "run $tag: $seconds s ($(date -u +%H:%M:%S))"
+  [ "$perturb" -eq 0 ] || python3 -I "$out/perturb.py" 50000
+  case "$2" in
+    l1) $prefix phc2sys -s "$phc" -c CLOCK_REALTIME -O "-$utc" -R 1 -N 5 -m -q > "$out/$tag.self.txt" 2>&1 & ;;
+    l8) $prefix phc2sys -s "$phc" -c CLOCK_REALTIME -O "-$utc" -R 8 -N 5 -m -q > "$out/$tag.self.txt" 2>&1 & ;;
+    a1) $prefix "$anyway" phc sys --phc "$phc" --utc-offset "$utc" > "$out/$tag.self.txt" 2>&1 & ;;
+    a8) $prefix "$anyway" phc sys --phc "$phc" --utc-offset "$utc" --interval 0.125 > "$out/$tag.self.txt" 2>&1 & ;;
+    a8m) $prefix "$anyway" phc sys --phc "$phc" --utc-offset "$utc" --interval 0.125 \
+           --samples 24 --estimator mean > "$out/$tag.self.txt" 2>&1 & ;;
+    k1) $prefix "$anyway" phc sys --phc "$phc" --utc-offset "$utc" --servo kalman > "$out/$tag.self.txt" 2>&1 & ;;
+    p1) $prefix "$anyway" phc sys --phc "$phc" --utc-offset "$utc" --servo pi > "$out/$tag.self.txt" 2>&1 & ;;
+  esac
+  pid=$!
+  "$anyway" phc offset --phc "$phc" --samples 24 --brackets --utc-offset "$utc" \
+    --count "$seconds" > "$out/$tag.judge.txt" 2>/dev/null || true
+  stop_run
+  echo "temp_mC $(cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null || echo -)" >> "$out/$tag.judge.txt"
+  sleep 5
+}
+
+set -- $configs
+n=$#
+r=1
+while [ "$r" -le "$rounds" ]; do
+  # Rotate the order by one each round.
+  i=0
+  while [ "$i" -lt "$n" ]; do
+    k=$(( (i + r - 1) % n + 1 ))
+    eval "c=\${$k}"
+    run "$r" "$c"
+    i=$((i + 1))
+  done
+  r=$((r + 1))
+done
+
+restore
+echo "files in $out; report: python3 scripts/ptp-perf-report.py $out"

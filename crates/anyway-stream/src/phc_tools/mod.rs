@@ -42,7 +42,8 @@ pub mod run;
 
 pub use anyway_ptp_servo::ServoKind;
 use anyway_ptp_servo::{
-    KalmanConfig, KalmanServo, PiConfig, PiServo, Servo, StampSource, StepPolicy,
+    AdaptiveConfig, AdaptiveServo, KalmanConfig, KalmanServo, PiConfig, PiServo, Servo,
+    StampSource, StepPolicy,
 };
 
 /// The timescale a PHC keeps.
@@ -232,6 +233,15 @@ pub fn make_servo(
         )),
         ServoKind::Kalman => Box::new(KalmanServo::new(
             kalman_config(steps, oscillator),
+            source,
+            current_freq_ppb,
+        )),
+        // It finds the clock's wander itself: no oscillator model.
+        ServoKind::Adaptive => Box::new(AdaptiveServo::new(
+            AdaptiveConfig {
+                steps,
+                ..AdaptiveConfig::default()
+            },
             source,
             current_freq_ppb,
         )),

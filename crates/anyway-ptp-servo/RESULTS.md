@@ -189,6 +189,85 @@ millisecond times instead of the Sync grid). It prints:
 follower with `free_running 1` and software stamps, over a veth pair
 between two network namespaces of one host), read in CI.
 
+## The system clock: a Raspberry Pi 5, recorded and modelled (2026-12-22)
+
+`anyway phc sys` against phc2sys on a Pi 5 (aes-coordination
+`notes/phc-cmp*`, 2026-12-21: `PTP_SYS_OFFSET_EXTENDED`, 5 brackets,
+1 Hz, 600 s a run, two A-B-A sets) gave 17/66 ns median/p99 against
+phc2sys's 17/60. Why, and what can do better:
+
+- **The 6 ns is noise.** 540 samples after settling put the p99 at the
+  sixth largest; bootstrap 95 % intervals are 55 to 71 ns (ours) and
+  54 to 64 (phc2sys). The errors are Gaussian (p99 2.3 to 2.6 times the
+  RMS) and no reading was late (24 of 3600 judge brackets off the
+  1037 / 1055 / 1056 ns modes, all in the first seconds): no outliers to
+  filter, nothing for SCHED_FIFO to remove at this load.
+- **What sets the RMS:** white reading noise of 18 ns (the unsteered
+  clock's TDEV is 18 / 12.6 / 10.5 ns at 1 / 2 / 4 s in all four of our
+  runs) against random-walk FM of about 1.75 × 10⁻⁹ at 1 s (TDEV rising
+  as τ^1.5 from 8 s). `bench::ClockModel::PI5_SYSTEM_CLOCK` is that
+  model; PI on it has an RMS of 19.6 ns, on the recorded phc2sys run 20.5.
+- **The tail we did have:** the Kalman servo with one fixed model. In the
+  two runs taken while the board warmed, its p99 against the 16 s
+  stand-in for the truth was 130 and 160 ns where PI's was 92 and 59: the
+  clock wandered faster than the model. That is what `AdaptiveServo`
+  fixes, and it is `anyway phc sys`'s default from 2026-12-22.
+
+### Replayed on the six recorded runs
+
+`anyway-servo replay LOG --oscillator 1e-9,3e-9` (Kalman with the
+crystal model of `anyway phc sys`). Each cell: RMS / p99 ns of the error
+against a two-sided line fit to the unsteered clock (the stand-in for
+the truth) over 16 s, after 60 s. Run 1 is the first set (the old Kalman
+model, the board warming), run 2 the second.
+
+| Run | recorded | PI | Kalman, crystal | adaptive |
+|---|---|---|---|---|
+| 1, ours, A1 | 269 / 662 | 26.9 / 91.5 | 37.1 / 129.8 | 29.1 / 82.6 |
+| 1, phc2sys, B | 23.9 / 53.4 | 23.9 / 53.9 | 25.2 / 51.7 | 22.9 / 53.0 |
+| 1, ours, A2 | 105 / 316 | 25.8 / 59.4 | 32.4 / 159.5 | 24.5 / 56.0 |
+| 2, ours, A1 | 23.4 / 57.5 | 22.8 / 53.8 | 23.4 / 57.5 | 22.2 / 51.8 |
+| 2, phc2sys, B | 20.5 / 47.6 | 20.5 / 47.5 | 16.5 / 44.1 | 16.5 / 42.5 |
+| 2, ours, A2 | 20.2 / 55.6 | 21.7 / 49.2 | 20.2 / 55.6 | 19.2 / 48.0 |
+
+The adaptive servo's p99 is at or under PI's in all six, and its RMS in
+five (run 1 A1, the first minutes of a warming board, is 29.1 against
+26.9). Against an 8 s stand-in its p99 is under PI's in five of six (run
+1 A1: 60.1 against 51.1). The replay is checked against itself: our own
+run 2 A1 replayed through the servo that recorded it gives back its
+recorded figures (23.4 ns RMS); and PI replayed on phc2sys's run gives
+back phc2sys's (20.5). Three of the logs are in `tests/data`, and
+`tests/replay.rs` holds the adaptive servo's RMS at or under PI's and its
+p99 within 5 % (the p99 of a 540-sample run is one event: in run 1 A2 the
+five largest errors of both servos are one disturbance of the clock).
+
+### Modelled: read rate and reading noise
+
+`anyway-servo bench` (8 seeds × 3600 s, after 120 s; true error):
+
+| Servo | reads/s | median | p99 | p99.9 | max | RMS | settle to 100 ns, s |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| PI (phc2sys's defaults) | 1 | 13.2 | 50.5 | 64.6 | 80.6 | 19.6 | 2.0 |
+| Kalman, crystal (before) | 1 | 11.7 | 44.8 | 59.4 | 73.2 | 17.3 | 2.0 |
+| Kalman told the true model (a bound) | 1 | 10.8 | 41.7 | 54.5 | 71.2 | 16.1 | 2.0 |
+| adaptive | 1 | 11.1 | 43.1 | 56.1 | 78.8 | 16.5 | 2.0 |
+| PI | 8 | 4.8 | 18.4 | 23.5 | 35.0 | 7.1 | 1.8 |
+| adaptive | 8 | 4.4 | 17.0 | 21.9 | 31.4 | 6.6 | 0.2 |
+| adaptive, reading noise 8 ns (the mean of 5, if independent) | 8 | 2.5 | 9.4 | 12.1 | 18.0 | 3.7 | 0.2 |
+
+- At 1 Hz the adaptive servo is within 4 % of the bound and 15 % under
+  PI's p99. There is little more to win at 1 Hz on this clock: the
+  reading noise and the wander leave no servo much room.
+- Reading 8 times a second takes the p99 from 43 to 17 ns; the mean of
+  a reading's brackets, if their errors are independent, halves it
+  again. Both assume the reading noise stays white and independent at
+  those rates (**UNVERIFIED**): `scripts/phc-read-noise.py` measures it
+  (docs/phc-perf-protocol.md, step 1).
+- PI above 1 Hz here scales its gains with the interval as ptp4l(8)
+  documents (`pi_proportional_exponent` −0.3 and so on); phc2sys(8)
+  documents `-P` and `-I` as constants, so `phc2sys -R 8` may differ
+  from this row: the protocol's `l8` run measures it.
+
 ## How it plugs into Stream
 
 The servo is sans-IO and has no knowledge of ports. The follower (or a

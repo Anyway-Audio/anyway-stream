@@ -15,13 +15,23 @@
 //!     --warmup S        seconds before figures count (default 60)
 //!     --no-snap         keep the log's millisecond times
 //!     --smooth S        window of the stand-in for the truth (default 16)
+//!     --oscillator W,R  the Kalman servo's model (Allan deviations at 1 s)
+//!     --steer N         the Kalman servo's steering time, in intervals
 //! anyway-servo log SCENARIO [--seed N]  a simulated PI run, as ptp4l prints it
+//! anyway-servo bench [options]        servos and read rates on the modelled
+//!                                     Pi 5 system clock (`bench`), true error
+//!     --rates R,R,...   reads per second (default 1,2,4,8,16)
+//!     --seconds S       each run (default 3600); --seeds N (default 8)
+//!     --noise NS        read noise (default 18); --rwfm A (default 1.75e-9)
 //! ```
 
 use anyway_ptp_servo::metrics::Summary;
 use anyway_ptp_servo::replay::{self, ReplayConfig};
 use anyway_ptp_servo::report;
-use anyway_ptp_servo::{KalmanConfig, KalmanServo, PiConfig, PiServo, StampSource};
+use anyway_ptp_servo::{
+    bench, AdaptiveConfig, AdaptiveServo, KalmanConfig, KalmanServo, PiConfig, PiServo, Servo,
+    StampSource,
+};
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
@@ -30,6 +40,7 @@ fn main() -> ExitCode {
         Some("sim") => sim(&args[1..]),
         Some("replay") => replay_cmd(&args[1..]),
         Some("log") => log_cmd(&args[1..]),
+        Some("bench") => bench_cmd(&args[1..]),
         _ => Err(
             "usage: anyway-servo sim [--write] | replay LOG [options] | log SCENARIO [--seed N]"
                 .into(),
@@ -125,9 +136,22 @@ fn replay_cmd(args: &[String]) -> Result<(), String> {
         );
     }
     let mut pi = PiServo::new(PiConfig::default(), source, free.start_freq_ppb);
-    let mut kalman = KalmanServo::new(KalmanConfig::default(), source, free.start_freq_ppb);
+    let mut kcfg = KalmanConfig::default();
+    if let Some(v) = value(args, "--oscillator") {
+        let (w, r) = v
+            .split_once(',')
+            .ok_or("--oscillator WFM,RWFM: two Allan deviations at 1 s")?;
+        kcfg.wfm_adev_1s = w.parse().map_err(|e| format!("--oscillator: {e}"))?;
+        kcfg.rwfm_adev_1s = r.parse().map_err(|e| format!("--oscillator: {e}"))?;
+    }
+    if let Some(v) = value(args, "--steer") {
+        kcfg.steer_intervals = v.parse().map_err(|e| format!("--steer: {e}"))?;
+    }
+    let mut kalman = KalmanServo::new(kcfg, source, free.start_freq_ppb);
     let rp = replay::replay(&free, &mut pi, source);
     let rk = replay::replay(&free, &mut kalman, source);
+    let mut adaptive = AdaptiveServo::new(AdaptiveConfig::default(), source, free.start_freq_ppb);
+    let ra = replay::replay(&free, &mut adaptive, source);
     let rec_freq: Vec<f64> = log.samples.iter().map(|s| -s.freq_ppb).collect();
     let i = free.interval_s;
     println!();
@@ -138,7 +162,7 @@ fn replay_cmd(args: &[String]) -> Result<(), String> {
     let mut runs = Vec::new();
     if !free.free_running {
         runs.push((
-            "linuxptp (recorded)",
+            "recorded",
             replay::summarize_offsets(&free.recorded_error_ns, &rec_freq, i, warmup),
         ));
     }
@@ -150,13 +174,17 @@ fn replay_cmd(args: &[String]) -> Result<(), String> {
         "Kalman (replayed)",
         replay::summarize_offsets(&rk.error_ns, &rk.freq_ppb, i, warmup),
     ));
+    runs.push((
+        "adaptive (replayed)",
+        replay::summarize_offsets(&ra.error_ns, &ra.freq_ppb, i, warmup),
+    ));
     table(&runs);
     println!();
     println!("Measured offsets (noise included; a servo that chases noise looks better here), after {warmup} s:");
     let mut runs = Vec::new();
     if !free.free_running {
         runs.push((
-            "linuxptp (recorded)",
+            "recorded",
             replay::summarize_offsets(&free.recorded_ns, &rec_freq, i, warmup),
         ));
     }
@@ -167,6 +195,10 @@ fn replay_cmd(args: &[String]) -> Result<(), String> {
     runs.push((
         "Kalman (replayed)",
         replay::summarize_offsets(&rk.offset_ns, &rk.freq_ppb, i, warmup),
+    ));
+    runs.push((
+        "adaptive (replayed)",
+        replay::summarize_offsets(&ra.offset_ns, &ra.freq_ppb, i, warmup),
     ));
     table(&runs);
     Ok(())
@@ -238,6 +270,99 @@ fn log_cmd(args: &[String]) -> Result<(), String> {
                 r.delay_ns.unwrap_or(0.0)
             )
         );
+    }
+    Ok(())
+}
+
+/// The servos `bench` compares: name and a maker taking the interval.
+type Maker = Box<dyn Fn(f64) -> Box<dyn Servo>>;
+
+fn bench_cmd(args: &[String]) -> Result<(), String> {
+    let num = |name: &str, default: f64| -> Result<f64, String> {
+        value(args, name)
+            .map(|v| v.parse::<f64>().map_err(|e| format!("{name}: {e}")))
+            .transpose()
+            .map(|v| v.unwrap_or(default))
+    };
+    let rates: Vec<f64> = value(args, "--rates")
+        .unwrap_or("1,2,4,8,16")
+        .split(',')
+        .map(|r| r.parse::<f64>().map_err(|e| format!("--rates: {e}")))
+        .collect::<Result<_, _>>()?;
+    let seconds = num("--seconds", 3600.0)?;
+    let seeds = num("--seeds", 8.0)? as u64;
+    let mut model = bench::ClockModel::PI5_SYSTEM_CLOCK;
+    model.read_noise_ns = num("--noise", model.read_noise_ns)?;
+    model.rwfm_adev_1s = num("--rwfm", model.rwfm_adev_1s)?;
+    let warmup = 120.0;
+    let source = StampSource::Hardware;
+    let kalman = |w: f64, r: f64, steer: f64, adapt: bool| -> Maker {
+        Box::new(move |_| {
+            Box::new(KalmanServo::new(
+                KalmanConfig {
+                    wfm_adev_1s: w,
+                    rwfm_adev_1s: r,
+                    steer_intervals: steer,
+                    adapt_process_noise: adapt,
+                    ..KalmanConfig::default()
+                },
+                source,
+                0.0,
+            ))
+        })
+    };
+    let servos: Vec<(&str, Maker)> = vec![
+        (
+            "PI (phc2sys defaults)",
+            Box::new(move |_| Box::new(PiServo::new(PiConfig::default(), source, 0.0))),
+        ),
+        (
+            "Kalman, crystal (phc sys before)",
+            kalman(1e-9, 3e-9, 4.0, true),
+        ),
+        (
+            "Kalman told the model (a bound)",
+            kalman(1e-12, model.rwfm_adev_1s, 1.0, false),
+        ),
+        (
+            "adaptive",
+            Box::new(move |_| Box::new(AdaptiveServo::new(AdaptiveConfig::default(), source, 0.0))),
+        ),
+    ];
+    println!(
+        "Modelled system clock: read noise {} ns, random-walk FM {:e} at 1 s; {seconds} s x {seeds} seeds, after {warmup} s; true error.",
+        model.read_noise_ns, model.rwfm_adev_1s
+    );
+    println!("| Servo | reads/s | median ns | p99 ns | p99.9 ns | max ns | RMS ns | settle 100 ns s (worst) |");
+    println!("|---|---:|---:|---:|---:|---:|---:|---:|");
+    for (name, make) in &servos {
+        for &rate in &rates {
+            let interval = 1.0 / rate;
+            let mut all = Vec::new();
+            let mut settle: Option<f64> = Some(0.0);
+            for seed in 1..=seeds {
+                let free = bench::synthetic(&model, interval, seconds, seed);
+                let mut servo = make(interval);
+                let run = replay::replay(&free, servo.as_mut(), source);
+                let t = bench::tail(&run.error_ns, interval, warmup, 100.0);
+                settle = match (settle, t.settle_s) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    _ => None,
+                };
+                let skip = (warmup / interval) as usize;
+                all.extend_from_slice(&run.error_ns[skip..]);
+            }
+            let t = bench::tail(&all, interval, 0.0, 100.0);
+            println!(
+                "| {name} | {rate} | {:.1} | {:.1} | {:.1} | {:.1} | {:.1} | {} |",
+                t.median_ns,
+                t.p99_ns,
+                t.p999_ns,
+                t.max_ns,
+                t.rms_ns,
+                settle.map_or("never".into(), |s| format!("{s:.1}"))
+            );
+        }
     }
     Ok(())
 }
