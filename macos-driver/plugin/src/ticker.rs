@@ -48,7 +48,7 @@ const SHORTEST_WAKE: Duration = Duration::from_micros(50);
 /// A test's wait between wakes in nanoseconds; u64::MAX for the usual one.
 #[cfg(feature = "test-hooks")]
 static TEST_WAKE_NS: AtomicU64 = AtomicU64::new(u64::MAX);
-/// A test's request: the next start fails as a refused spawn would.
+/// A test's request: every start fails as a refused spawn would, until `allow_spawn`.
 #[cfg(feature = "test-hooks")]
 static TEST_REFUSE_SPAWN: AtomicBool = AtomicBool::new(false);
 /// A test's request: the running ticker panics at its next wake.
@@ -94,7 +94,7 @@ pub fn start() -> std::io::Result<()> {
 
 fn spawn(f: impl FnOnce() + Send + 'static) -> std::io::Result<JoinHandle<()>> {
     #[cfg(feature = "test-hooks")]
-    if TEST_REFUSE_SPAWN.swap(false, Ordering::Relaxed) {
+    if TEST_REFUSE_SPAWN.load(Ordering::Relaxed) {
         return Err(std::io::Error::other("refused for a test"));
     }
     std::thread::Builder::new()
@@ -204,10 +204,16 @@ pub fn set_test_wake(wake: Option<Duration>) {
     TEST_WAKE_NS.store(ns, Ordering::Relaxed);
 }
 
-/// Makes the next start fail as a refused spawn would.
+/// Makes every start fail as a refused spawn would, until `allow_spawn`.
 #[cfg(feature = "test-hooks")]
 pub fn refuse_next_spawn() {
     TEST_REFUSE_SPAWN.store(true, Ordering::Relaxed);
+}
+
+/// Lets starts succeed again after `refuse_next_spawn`.
+#[cfg(feature = "test-hooks")]
+pub fn allow_spawn() {
+    TEST_REFUSE_SPAWN.store(false, Ordering::Relaxed);
 }
 
 /// Makes the running ticker panic at its next wake.

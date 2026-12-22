@@ -8,12 +8,13 @@ use anyway_card_plugin::abi::*;
 use anyway_card_plugin::io::Claim;
 use anyway_card_plugin::state::parse_channels;
 use anyway_card_plugin::{
-    check_console_for_tests, clock_waiters_for_tests, console_notified_for_tests,
-    fail_shares_for_tests, hold_clock_for_tests, hold_region_for_tests, log_lines_for_tests,
-    panic_ticker_for_tests, refuse_ticker_spawn_for_tests, reset_for_tests, retired_for_tests,
-    retry_share_now_for_tests, set_console_uid_for_tests, set_host_clock_for_tests,
-    set_legacy_name_for_tests, set_region_prefix_for_tests, set_ticker_wake_for_tests,
-    share_retry_for_tests, ticker_counts_for_tests, ticker_threads_for_tests, AnywayCard_Create,
+    allow_ticker_spawn_for_tests, check_console_for_tests, clock_waiters_for_tests,
+    console_notified_for_tests, fail_shares_for_tests, hold_clock_for_tests, hold_region_for_tests,
+    log_lines_for_tests, panic_ticker_for_tests, refuse_ticker_spawn_for_tests, reset_for_tests,
+    retired_for_tests, retry_share_now_for_tests, set_console_uid_for_tests,
+    set_host_clock_for_tests, set_legacy_name_for_tests, set_region_prefix_for_tests,
+    set_ticker_wake_for_tests, share_retry_for_tests, ticker_counts_for_tests,
+    ticker_threads_for_tests, AnywayCard_Create,
 };
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -252,6 +253,8 @@ impl Drop for Card {
     fn drop(&mut self) {
         // Let go of the region before its name is unlinked.
         reset_for_tests();
+        // A test that refused the ticker leaves the next one its own.
+        allow_ticker_spawn_for_tests();
         // The plug-in holds the old fixed name (this process's stand-in).
         Unlink(legacy_name());
     }
@@ -2882,4 +2885,75 @@ fn the_rightful_user_keeps_the_lease_past_its_length() {
         std::thread::sleep(Duration::from_millis(10));
     }
     card.stop_io();
+}
+
+#[test]
+fn without_a_ticker_the_card_goes_silent_after_the_lease_until_a_look_succeeds() {
+    let _turn = serial();
+    let t0 = now_ticks();
+    let clock = FakeClock::at(t0, Duration::from_millis(5));
+    let tps = host_ticks_per_second();
+    let at = |s: f64| t0 + (s * tps) as u64;
+    refuse_ticker_spawn_for_tests();
+    let card = Card::start();
+    assert_eq!(ticker_threads_for_tests(), 0);
+    let m = card.shared();
+    let r = m.region();
+    card.start_io();
+    let mut sample = 0.0;
+    let mut write = |card: &Card| {
+        let before = r.output_head();
+        let mut buf = ramp(512);
+        card.io(OP_WRITE_MIX, sample, &mut buf);
+        sample += 512.0;
+        r.output_head() > before
+    };
+    assert!(write(&card), "no audio inside the lease");
+    let status = || card.get_text(2, &addr("pdSt", "glob", 0));
+
+    // Past the lease with no ticker to look: silent, and the status says why.
+    clock.set(at(2.1));
+    assert!(!write(&card), "audio passed past the lease with no ticker");
+    let s = status();
+    assert!(s.contains("silent"), "{s}");
+
+    // A request looks; a successful look renews the lease (the ticker
+    // still cannot start).
+    assert!(AccessName::parse(&card.access_as(my_pid())).is_some());
+    assert!(
+        write(&card),
+        "audio did not come back after a request's look"
+    );
+    assert!(!status().contains("silent"), "{}", status());
+    assert_eq!(ticker_threads_for_tests(), 0);
+
+    // Silent again past the lease of that look.
+    clock.set(at(4.3));
+    assert!(!write(&card));
+
+    // The ticker may start again: the next request (after the restart's
+    // back-off) starts it, and its looks keep the lease fresh.
+    allow_ticker_spawn_for_tests();
+    std::thread::sleep(Duration::from_millis(1_100));
+    let before = log_lines_for_tests().len();
+    let _ = card.access_as(my_pid());
+    assert_eq!(
+        ticker_threads_for_tests(),
+        1,
+        "the ticker was not started again"
+    );
+    let lines = log_lines_for_tests();
+    assert!(
+        lines[before..]
+            .iter()
+            .any(|l| l.contains("started the ticker thread again")),
+        "{:?}",
+        &lines[before..]
+    );
+    clock.set(at(6.5));
+    ticker_wakes(3);
+    assert!(write(&card), "audio did not come back with the ticker");
+    card.stop_io();
+    drop(card);
+    drop(clock);
 }

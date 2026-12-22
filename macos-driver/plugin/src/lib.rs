@@ -213,11 +213,19 @@ pub fn clock_waiters_for_tests() -> u64 {
     io::CLAIM_WAITERS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// The next Initialize cannot start its ticker thread, as if refused.
+/// No ticker thread can start (at Initialize, or started again), as if
+/// refused, until `allow_ticker_spawn_for_tests`. Not changed by a reset.
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub fn refuse_ticker_spawn_for_tests() {
     ticker::refuse_next_spawn();
+}
+
+/// Ticker threads can start again.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn allow_ticker_spawn_for_tests() {
+    ticker::allow_spawn();
 }
 
 /// The running ticker panics at its next wake.
