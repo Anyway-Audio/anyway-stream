@@ -13,10 +13,14 @@ under them and stay as written.
 
 ## Unreleased
 
-### Added: the stream analyzer (`anyway-analyzer`, `anyway analyze`)
+### Added: the stream analyzer (`anyway analyze`)
 
-A new crate, `anyway-analyzer` 0.1.0-alpha.1 (its own version line), and
-a new subcommand. Alpha: the report's types may change.
+A new subcommand, on a new crate, `anyway-analyzer`. The crate was
+written here and lives in Anyway Base
+(https://github.com/Anyway-Audio/anyway-base), because Anyway Route
+uses it too; it is released from there. Until its first release the
+command takes it from Base's repository. New: the report's types may
+change.
 
 - `anyway analyze <capture>` reads a pcap or pcapng file and prints, as
   text or as one JSON object (`--json`), what it measures of the AES67 /
@@ -51,8 +55,9 @@ a new subcommand. Alpha: the report's types may change.
   `anyway-stream-proto`'s parsers. Capture files are read by the crate
   `pcap-file` (MIT), behind the `pcap` feature (on by default). Its
   memory is bound whatever the capture holds.
-- Design, with every check's clause: `docs/design/analyzer.md`. Not yet
-  run on a capture from a real device or one with hardware timestamps.
+- Design, with every check's clause: `docs/design/analyzer.md` in
+  Anyway Base. Not yet run on a capture from a real device or one with
+  hardware timestamps.
 
 ### Added: `anyway ptp sys`, the system clock on a PTP leader's time (ptp4l's role)
 

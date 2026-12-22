@@ -18,8 +18,6 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 anyway-stream-proto = { path = "../crates/anyway-stream-proto" }
 anyway-dns = { path = "../crates/anyway-dns" }
-# The analyzer reads capture files and frames (no I/O is used).
-anyway-analyzer = { path = "../crates/anyway-analyzer" }
 # For the AM824 reader and the receiver, which interpret what the parsers
 # read (no I/O is used).
 anyway-stream = { path = "../crates/anyway-stream" }
@@ -113,13 +111,6 @@ bench = false
 [[bin]]
 name = "ptp_peer_delay"
 path = "fuzz_targets/ptp_peer_delay.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "analyzer"
-path = "fuzz_targets/analyzer.rs"
 test = false
 doc = false
 bench = false

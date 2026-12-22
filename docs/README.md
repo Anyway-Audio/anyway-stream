@@ -34,7 +34,7 @@ are in the [wiki](https://github.com/Anyway-Audio/anyway-stream/wiki).
 - [network-guide.md](network-guide.md): for operators: PTP-aware switches, leader-only ports, IGMP, QoS, spare ports, Wi-Fi, control network, site edges, GNSS antennas, 802.1X.
 - [robustness.md](robustness.md): the readers of network input, their limits, and what a hostile host can still do.
 - [crates.md](crates.md): the crates and tools in this repository.
-- [design/](design/mac-endpoint-service-design.md): design documents for work in progress; [design/analyzer.md](design/analyzer.md) is the stream analyzer's.
+- [design/](design/mac-endpoint-service-design.md): design documents for work in progress.
 
 ## Tested on hardware
 

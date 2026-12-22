@@ -13,8 +13,11 @@ only; nothing is sent or received.
 
 New, and alpha: the report may change. What is measured and how, and the
 table of every check with its clause, are in
-[design/analyzer.md](design/analyzer.md). The library behind the command
-is the crate `anyway-analyzer`.
+the library's
+[design document](https://github.com/Anyway-Audio/anyway-base/blob/main/docs/design/analyzer.md). The library behind the command is the
+crate `anyway-analyzer`, in Anyway Base
+(https://github.com/Anyway-Audio/anyway-base), where Anyway Route takes
+it from too.
 
 ## Making a capture
 
