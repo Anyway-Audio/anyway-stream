@@ -703,6 +703,13 @@ fn run_ptp_sys_with(
     // Not alongside another program that steers it: the status and the
     // error figures may be that program's.
     let told = clock.as_ref().filter(|_| !o.alongside);
+    // However this function is left, by a panic too, the kernel is not
+    // left saying synchronised by a program that no longer steers.
+    let _left_unsynchronised = OnLeave(|| {
+        if let Some(clock) = told {
+            let _ = clock.set_sync(KernelSync::Unsynchronised);
+        }
+    });
     let mut in_use = None;
     let mut said = None;
     let mut why_said = None;
@@ -766,13 +773,23 @@ fn run_ptp_sys_with(
     if let Some(clock) = &clock {
         let _ = clock.set_frequency_ppb(ptp.leave());
     }
-    if let Some(clock) = told {
-        // Nothing disciplines the clock from here on.
-        let _ = clock.set_sync(KernelSync::Unsynchronised);
-    }
+    // (The kernel is told unsynchronised as this function is left:
+    // `_left_unsynchronised`.)
     leap.finish();
     drop(service);
     result.map(|()| ptp.status())
+}
+
+/// Runs its closure when dropped: at the end of a function however it
+/// is left, by `?`, by its end or by a panic unwinding. (Not when the
+/// process is killed or aborts; `docs/ptp-sys.md`, "What the kernel is
+/// told", says what the kernel does then.)
+struct OnLeave<F: FnMut()>(F);
+
+impl<F: FnMut()> Drop for OnLeave<F> {
+    fn drop(&mut self) {
+        (self.0)();
+    }
 }
 
 /// What to say when the leader's currentUtcOffset, stated as valid,
@@ -1080,6 +1097,26 @@ mod tests {
             edge,
             ..PulseConfig::default()
         }
+    }
+
+    /// Review of #161, 4. A panic in the loop must not leave the kernel
+    /// saying synchronised: what is to be done on leaving is done when
+    /// the function unwinds too.
+    #[test]
+    fn what_is_done_on_leaving_is_done_when_a_panic_unwinds() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let told = AtomicU32::new(0);
+        let run = |fail: bool| {
+            let _guard = OnLeave(|| {
+                told.fetch_add(1, Ordering::Relaxed);
+            });
+            assert!(!fail, "the loop panics");
+        };
+        run(false);
+        assert_eq!(told.load(Ordering::Relaxed), 1);
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(true)));
+        assert!(unwound.is_err());
+        assert_eq!(told.load(Ordering::Relaxed), 2);
     }
 
     /// System review I5: a reading is held from the sleep's first sign

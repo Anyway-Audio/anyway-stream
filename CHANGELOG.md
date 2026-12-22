@@ -38,7 +38,13 @@ under them and stay as written.
   limit; `Trust::max_step_ns`) to any leader. Such a reading is refused
   (`no_reading=step-refused`, a note beginning `ALARM`), and the clock
   keeps its time, holding over, until the leader is within the limit
-  again or the program is restarted. Before, any leader that claimed
+  again or the program is restarted. The same holds over the run: a
+  leader whose time has moved further than the limit and 100 ppm of the
+  time run against this machine's own steady clock
+  (`CLOCK_MONOTONIC_RAW`) since the start is refused too, so small
+  steps cannot add up (`phc_tools::ptp_sys::WALK_DRIFT`). A clock found
+  within the limit at its first reading has no step of any size left.
+  Before, any leader that claimed
   traceable time could set the time of day to anything, at any moment.
 - **After a sleep** the follower's time is from before the sleep until
   its engine has measured afresh. Readings are now passed over
@@ -51,7 +57,10 @@ under them and stay as written.
   with a reading, to a leader that says its time is traceable on the PTP
   timescale with a stated accuracy; otherwise, and at exit, it is set.
   `esterror` is the offset left; `maxerror` adds the leader's stated
-  accuracy and half the path delay. TAI − UTC is set in the kernel
+  accuracy and the whole path delay (an asymmetric path can hide all
+  of it); with no path delay measured nothing is claimed. Set
+  unsynchronised when the program panics too; killed outright, the
+  kernel's own bound runs out after about 9 hours. TAI − UTC is set in the kernel
   (`CLOCK_TAI`) from the leader's currentUtcOffset when it is valid and
   is the figure in use. Before, none of these was touched, so
   `timedatectl` said "synchronized: no" for ever, or kept a "yes" left
@@ -69,7 +78,9 @@ under them and stay as written.
 
 - A PTP management answer left at DSCP 46 with the clock messages.
   AES67-2023 Table 1 (clause 6.2) puts only the clock messages in that
-  class; a management answer now goes best effort (0). Found by reading
+  class; a management answer now goes best effort (0). If the system
+  then refuses to put the clock marking back, `PtpService::dscp_warning`
+  says so and it is tried again at each send. Found by reading
   our own packets off a wire: `tests/wire_marking.rs` and
   `scripts/wire-marking.sh` check, over a veth pair across two network
   namespaces, the DSCP of every PTP message, RTP and SAP, and the IGMP

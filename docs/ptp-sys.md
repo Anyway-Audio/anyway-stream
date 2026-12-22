@@ -89,13 +89,24 @@ to anything it likes, **after the start no leader is stepped to further
 than `--max-step-ms` (default 1000 ms)**, traceable or not:
 
 * The start may step any distance: a clock not yet set may be years
-  off. The start ends with the first step, or after 4 readings taken
-  without one.
+  off. The start ends with the first step, with the first reading that
+  finds the clock within the limit (it needs no such step), or after 4
+  readings, whichever comes first.
 * After it, a reading that finds the clock further from the leader than
   the limit is refused: the status says `no_reading=step-refused`, a
   note beginning `ALARM` says why once, and the system clock keeps its
   time, holding over on its last frequency, until the leader is within
   the limit again. Nothing is slewed towards it either.
+* The same is done over the whole run. Each reading within the limit by
+  itself, a leader could still walk the clock anywhere in small moves
+  (0.9 s every half minute is 108 s in an hour). So the leader's time is
+  also held against this machine's own steady clock
+  (`CLOCK_MONOTONIC_RAW`, which nothing steers) from the first reading
+  after the start: once it has moved further from where that clock puts
+  it than the limit plus 100 ppm of the time run (0.36 s an hour), it is
+  refused in the same way, by step or by slew. A machine whose own
+  crystal is off by more than 100 ppm would refuse an honest leader
+  after a time; none we know is.
 * If the leader was right and this clock wrong, restart the program:
   its start steps there. `--max-step-ms 0` turns the guard off.
 
@@ -105,17 +116,19 @@ a machine waking finds its clock within what its hardware clock
 drifted), below what harms (certificate validity, log order and timers
 count in seconds), the size of the one large honest step there is (a
 leap second mishandled somewhere), and the limit
-`--untraceable-limit-ms` already had. Like that limit it is judged at
-each reading: a leader that draws the clock away slowly, within the
-limit each time, is followed. Only an allow-list of grandmasters stops that; it is the
-stronger guard where the grandmasters are known. The library has one
+`--untraceable-limit-ms` already had. With the run-long check, a
+hostile leader can move the clock by the limit and 100 ppm of the time
+run, and no further. An allow-list of grandmasters stops that too; it
+is the stronger guard where the grandmasters are known. The library has one
 (`PtpConfig::allowed_grandmasters`, which `PtpSysOptions::ptp` carries);
 the command has no option for it yet.
 
 After the machine sleeps, the limit is raised once by what a hardware
 clock may have drifted in the time slept, taken as 100 ppm (0.36 s for
 an hour, 8.6 s for a day), so that a laptop asleep for a weekend is put
-right and a leader years off is still refused.
+right and a leader years off is still refused. The steady clock does
+not count time asleep, so the run-long check starts afresh at the first
+reading after a sleep.
 
 ## After a sleep
 
@@ -135,12 +148,17 @@ the figures may be another program's), at every update:
   clock set) only while all of these hold: the last update took a
   reading, the state is `locked`, and the leader says its time is
   traceable, on the PTP timescale, with a clockAccuracy that is a
-  figure. An untraceable leader followed with `--untraceable` never
-  counts. Otherwise, and when the program stops, `STA_UNSYNC` is set
-  again.
+  figure, and the path delay to it is measured. An untraceable leader followed with `--untraceable` never
+  counts. Otherwise, and when the program stops (by a signal it
+  catches, an error or a panic), `STA_UNSYNC` is set again. Killed
+  outright (`kill -9`, power) it cannot: the kernel then goes on saying
+  synchronised, its `maxerror` growing by 500 µs each second, until
+  that reaches 16 s (about 9 hours), when the kernel sets `STA_UNSYNC`
+  itself. Start it again, or anything else that keeps the clock, to
+  put the status right sooner.
 * The estimated error (`esterror`) is the offset left; the maximum
   error (`maxerror`) is that, the accuracy the leader announces, and
-  half the path delay (the most an asymmetric path can hide). Nothing
+  the whole path delay (an asymmetric path can hide all of it). Nothing
   better is claimed than the leader gives. Unsynchronised, both are the
   kernel's own 16 s.
 * TAI − UTC (`ADJ_TAI`, what `CLOCK_TAI` goes by) is set from the

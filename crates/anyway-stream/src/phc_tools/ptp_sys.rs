@@ -162,8 +162,11 @@ pub enum NoReading {
     /// measurement may straddle the step.
     AfterStep,
     /// After the first update, the clock is further from the leader than
-    /// [`Trust::max_step_ns`]: it is not stepped that far, whatever the
-    /// leader says of its time. The old time is kept (holding over).
+    /// [`Trust::max_step_ns`], or the leader's time has moved further
+    /// than that (and [`WALK_DRIFT`] of the time run) against the local
+    /// steady clock since the start: it is not followed that far,
+    /// whatever the leader says of its time. The old time is kept
+    /// (holding over).
     StepRefused,
     /// The machine slept since the last reading ([`PtpSys::slept`]): the
     /// follower's time is from before the sleep until it has measured
@@ -191,7 +194,9 @@ impl NoReading {
             NoReading::NotLocked | NoReading::AfterStep | NoReading::AfterSleep => None,
             NoReading::StepRefused => Some(
                 "ALARM: the leader's time is further from the system clock than \
-                 --max-step-ms, and this is not the first update: the step is refused and \
+                 --max-step-ms, or has moved further than that (and 100 ppm of the time \
+                 run) against this machine's own steady clock since the start, and this is \
+                 not the first update: the step is refused and \
                  the system clock keeps its time (holding over) until the leader is within \
                  the limit again. If the leader is right and this clock wrong, restart this \
                  program (its first update may step any distance); --max-step-ms 0 follows \
@@ -234,8 +239,12 @@ pub struct Trust {
     /// not authenticated, and any clock on the domain can win the
     /// election saying its time is traceable. The first update may step
     /// any distance (a clock not yet set may be years off). Judged at
-    /// each reading, as `untraceable_limit_ns` is; beyond it the reading
-    /// is refused ([`NoReading::StepRefused`]) and the clock holds over.
+    /// each reading, and over the run too: a leader whose time has
+    /// moved further than this, and [`WALK_DRIFT`] of the time run, from
+    /// where the local steady clock puts it since the start is not
+    /// followed either, however small each of its moves. Beyond it the
+    /// reading is refused ([`NoReading::StepRefused`]) and the clock
+    /// holds over.
     pub max_step_ns: f64,
 }
 
@@ -267,6 +276,15 @@ pub const START_READINGS: u32 = 4;
 /// for a day.
 pub const SLEEP_DRIFT: f64 = 100e-6;
 
+/// What the leader's time may move against this machine's own steady
+/// clock (`CLOCK_MONOTONIC_RAW`) over a run and still be followed, as a
+/// fraction of the time run: 100 ppm. A crystal is within 20 to 50 ppm
+/// and a traceable leader keeps the second, so an honest pair differs
+/// by this machine's own error alone; 100 ppm is 0.36 s in an hour,
+/// 8.6 s in a day. With [`Trust::max_step_ns`] it bounds how far a
+/// leader can walk the clock in steps or slews each small enough.
+pub const WALK_DRIFT: f64 = 100e-6;
+
 impl Default for Trust {
     /// Traceable leaders only; with `untraceable`, at most 1 s away;
     /// after the first update, no step over 1 s.
@@ -292,7 +310,8 @@ pub enum KernelSync {
         /// The offset left, µs, rounded up (at least 1).
         est_error_us: i64,
         /// The most the clock may be off, µs: the offset left, the
-        /// accuracy the leader states, and half the path delay.
+        /// accuracy the leader states, and the whole path delay (what an
+        /// asymmetric path can hide).
         max_error_us: i64,
         /// TAI − UTC to set in the kernel, s: the leader's
         /// currentUtcOffset when it says it is valid and it is the
@@ -349,6 +368,15 @@ pub struct PtpSys {
     /// [`START_READINGS`] readings, whichever comes first.
     start_readings: u32,
     start_stepped: bool,
+    /// A reading was taken with the clock within [`Trust::max_step_ns`]
+    /// of the leader: it needs no step of any size, so the start is over.
+    start_within: bool,
+    /// Where the leader's time stood against the local steady clock at
+    /// the first reading taken once the start was over (or since a
+    /// sleep, which that clock does not count): the leader's time less
+    /// the local clock's, ns, and the local time, ns. The leader is held
+    /// to it ([`WALK_DRIFT`]).
+    anchor: Option<(i64, i64)>,
     /// The machine slept since the last reading ([`PtpSys::slept`]).
     woke: bool,
     /// What the step limit is raised by for the sleeps since the clock
@@ -377,6 +405,8 @@ impl PtpSys {
             stepped: false,
             start_readings: 0,
             start_stepped: false,
+            start_within: false,
+            anchor: None,
             woke: false,
             sleep_allowance_ns: 0.0,
             taken: false,
@@ -384,9 +414,10 @@ impl PtpSys {
     }
 
     /// Whether the start is over: the one step of any size has been
-    /// made, or the servo has had the readings it needs to decide on one.
+    /// made, or the clock was found within the limit and needs none, or
+    /// the servo has had the readings it needs to decide on one.
     fn settled(&self) -> bool {
-        self.start_stepped || self.start_readings >= START_READINGS
+        self.start_stepped || self.start_within || self.start_readings >= START_READINGS
     }
 
     /// Says that the machine slept `slept_ns` since the last reading. The next
@@ -402,6 +433,8 @@ impl PtpSys {
     /// still refused.
     pub fn slept(&mut self, slept_ns: i64) {
         self.woke = true;
+        // The steady clock does not count the sleep: held to it afresh.
+        self.anchor = None;
         self.sleep_allowance_ns += slept_ns.max(0) as f64 * SLEEP_DRIFT;
     }
 
@@ -412,7 +445,8 @@ impl PtpSys {
     /// reading and the discipline is locked; the leader says its time is
     /// traceable, on the PTP timescale (one followed only because
     /// [`Trust::untraceable`] allows it never counts); and it states an
-    /// accuracy, so that there is a bound to give. Truthful clock
+    /// accuracy and the path delay to it is measured, so that there is a
+    /// bound to give. Truthful clock
     /// quality: nothing better is claimed than the source gives.
     pub fn kernel_sync(&self, utc_in_use: i32) -> KernelSync {
         let status = self.sync.status();
@@ -428,8 +462,14 @@ impl PtpSys {
             return KernelSync::Unsynchronised;
         };
         let us = |ns: f64| (ns / 1e3).ceil().max(1.0) as i64;
+        // The whole path delay: an asymmetric path can hide all of it
+        // (every nanosecond of it one way), and one not measured hides
+        // an unknown amount, so there is then no bound to give.
+        let Some(path) = leader.path_delay_ns else {
+            return KernelSync::Unsynchronised;
+        };
         let est_error_us = us(offset.abs());
-        let path = leader.path_delay_ns.unwrap_or(0).max(0) as f64 / 2.0;
+        let path = path.max(0) as f64;
         KernelSync::Synchronised {
             est_error_us,
             max_error_us: est_error_us + us(accuracy) + (path / 1e3).ceil() as i64,
@@ -528,8 +568,26 @@ impl PtpSys {
             // Back within the limit: the sleep's allowance is spent.
             self.sleep_allowance_ns = 0.0;
         }
-        if self.settled() && limit > 0.0 && off > limit + self.sleep_allowance_ns {
-            return Err(NoReading::StepRefused);
+        if self.settled() && limit > 0.0 {
+            if off > limit + self.sleep_allowance_ns {
+                return Err(NoReading::StepRefused);
+            }
+            // And over the run: each reading within the limit by itself,
+            // a leader could still walk the clock anywhere. Its time is
+            // held to where the local steady clock puts it since the
+            // start.
+            let local = clocks.local_ns();
+            let stands = real.phc_ns.wrapping_sub(local);
+            match self.anchor {
+                None => self.anchor = Some((stands, local)),
+                Some((stood, since)) => {
+                    let run = local.saturating_sub(since).max(0) as f64;
+                    let walked = stands.wrapping_sub(stood) as f64;
+                    if walked.abs() > limit + run * WALK_DRIFT {
+                        return Err(NoReading::StepRefused);
+                    }
+                }
+            }
         }
         Ok(reading)
     }
@@ -549,6 +607,8 @@ impl PtpSys {
         let actions = self.sync.reading_with(r, utc_offset, near_leap);
         self.stepped = actions.iter().any(|a| matches!(a, Action::Step(_)));
         self.start_stepped |= self.stepped;
+        let limit = self.trust.max_step_ns;
+        self.start_within |= (self.sync.offset_of(&r) as f64).abs() <= limit;
         self.start_readings = (self.start_readings + 1).min(START_READINGS);
         if self.stepped {
             self.sleep_allowance_ns = 0.0;
@@ -1079,6 +1139,89 @@ mod tests {
         assert_eq!(steps.len(), 1, "{steps:?}");
     }
 
+    /// Review of #161, 1. The step limit judged at each reading alone
+    /// lets a leader walk the clock away in steps each within it: 0.9 s
+    /// every 30 s is 108 s in an hour. The leader's time is also held
+    /// against this machine's own steady clock since the start: further
+    /// from where that puts it than the limit and 100 ppm of the time
+    /// run, it is refused.
+    #[test]
+    fn a_leader_walking_away_in_steps_within_the_limit_is_refused_past_it_in_all() {
+        let mut p = pi(Trust::default());
+        let mut err = 0;
+        follow(&mut p, &mut err, (0, 30), 0, |_| {});
+        let mut moved = Vec::new();
+        for hop in 1..=120_i64 {
+            let (from, to) = (hop * 30, hop * 30 + 30);
+            let (steps, _) = follow(&mut p, &mut err, (from, to), hop * 900_000_000, |_| {});
+            moved.extend(steps);
+        }
+        // One hop of 0.9 s is followed; no more: the clock is within the
+        // limit and the drift allowed of where it started, not 108 s off.
+        let bound = S + (3_630.0 * 1e9 * WALK_DRIFT) as i64;
+        assert!(err.abs() <= bound, "moved {err} ns in all: {moved:?}");
+        assert!(err >= 800_000_000, "the first hop is followed: {err}");
+        assert_eq!(p.status().no_reading, Some(NoReading::StepRefused));
+        assert_eq!(p.kernel_sync(37), KernelSync::Unsynchronised);
+        // A leader that drifts within 100 ppm of the steady clock is
+        // followed for as long as it likes (60 ppm, 0.2 s in the hour).
+        let mut p = pi(Trust::default());
+        let mut err = 0;
+        for k in 0..3_600_i64 {
+            follow(&mut p, &mut err, (k, k + 1), k * 60_000, |_| {});
+            let why = p.status().no_reading;
+            assert_ne!(why, Some(NoReading::StepRefused), "at {k} s");
+        }
+        // (Only steps move the clock here, so it trails by up to the
+        // 128 ms at which the servo steps.)
+        assert!((err - 3_599 * 60_000).abs() < 130_000_000, "{err}");
+        // With no limit (0), walked anywhere, as asked.
+        let mut p = pi(Trust {
+            max_step_ns: 0.0,
+            ..Trust::default()
+        });
+        let mut err = 0;
+        for hop in 0..=5_i64 {
+            let (from, to) = (hop * 30, hop * 30 + 30);
+            follow(&mut p, &mut err, (from, to), hop * 900_000_000, |_| {});
+        }
+        assert!(err > 4 * S, "{err}");
+    }
+
+    /// Review of #161, 3. The start's one step of any size is for a
+    /// clock found far off. One found within the limit needs none, so
+    /// the start is over at that reading: a leader with a time of its
+    /// own arriving at the third reading is refused, on the PI servo as
+    /// on the Kalman.
+    #[test]
+    fn a_clock_found_within_the_limit_has_no_free_step_left() {
+        let years = 10 * 365 * 86_400 * S;
+        for servo in [ServoKind::Pi, ServoKind::Kalman] {
+            let mut p = pi(Trust::default());
+            if servo == ServoKind::Kalman {
+                p = PtpSys::new(
+                    SysConfig {
+                        utc_offset: UtcOffset::given(37),
+                        ..SysConfig::default()
+                    },
+                    Trust::default(),
+                    false,
+                    0.0,
+                );
+            }
+            let mut err = 0;
+            follow(&mut p, &mut err, (0, 2), 0, |_| {});
+            let (steps, why) = follow(&mut p, &mut err, (2, 30), years, |f| {
+                let l = f.leader.as_mut().unwrap();
+                l.grandmaster = ClockIdentity([0x02, 0, 0, 0xff, 0xfe, 0, 0, 2]);
+                l.master.clock = l.grandmaster;
+            });
+            assert_eq!(why, Some(NoReading::StepRefused), "{servo:?}");
+            assert!(steps.iter().all(|s| s.abs() < S), "{servo:?}: {steps:?}");
+            assert!(err.abs() < S, "{servo:?}: {err}");
+        }
+    }
+
     /// System review I5. After a suspend the follower's model is wrong by
     /// the time slept until its service has acted on the sleep. Told of
     /// the sleep, the discipline passes that reading over (the PI servo
@@ -1139,8 +1282,9 @@ mod tests {
     /// its time is traceable, on the PTP timescale, with an accuracy it
     /// states: never observing, in holdover, or behind an untraceable
     /// leader followed by `--untraceable`. The errors stated are the
-    /// offset left, and with it the leader's stated accuracy and half
-    /// the path delay (the most an asymmetric path can hide).
+    /// offset left, and with it the leader's stated accuracy and the
+    /// whole path delay (the most an asymmetric path can hide: all of it
+    /// one way), which has to be known.
     #[test]
     fn the_kernel_is_told_synchronised_only_while_locked_to_a_traceable_leader() {
         let mut p = pi(Trust::default());
@@ -1156,9 +1300,9 @@ mod tests {
         else {
             panic!("{:?}", p.kernel_sync(37))
         };
-        // Accuracy 0x21 is 100 ns, the path delay 40 µs: 20 µs of it.
+        // Accuracy 0x21 is 100 ns, the path delay 40 µs: all of it.
         assert!((1..=5).contains(&est_error_us), "{est_error_us}");
-        assert_eq!(max_error_us, est_error_us + 1 + 20);
+        assert_eq!(max_error_us, est_error_us + 1 + 40);
         // The leader's currentUtcOffset is valid and is the one in use.
         assert_eq!(tai_offset, Some(37));
         // Another figure in use than the leader states: not set.
@@ -1186,6 +1330,13 @@ mod tests {
         });
         assert_eq!(p.kernel_sync(37), KernelSync::Unsynchronised);
         follow(&mut p, &mut err, (44, 46), 5_000_000, |_| {});
+        assert!(matches!(p.kernel_sync(37), KernelSync::Synchronised { .. }));
+        // A path delay not known: nothing bounds what it hides, so no claim.
+        follow(&mut p, &mut err, (46, 48), 5_000_000, |f| {
+            f.leader.as_mut().unwrap().path_delay_ns = None
+        });
+        assert_eq!(p.kernel_sync(37), KernelSync::Unsynchronised);
+        follow(&mut p, &mut err, (48, 50), 5_000_000, |_| {});
         assert!(matches!(p.kernel_sync(37), KernelSync::Synchronised { .. }));
         // The leader lost: unsynchronised from the first failed reading.
         let none = Followed {
