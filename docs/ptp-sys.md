@@ -276,7 +276,8 @@ followed), `class` and `accuracy` (its clockClass and clockAccuracy, as
 it announces them), `timescale` (`ptp` or `arb`), `leader_utc_offset`,
 `utc_offset` and `utc_offset_source` (the figure in use), `readings`,
 `traceable` (`time,frequency`, `time`, `frequency` or `no`), `steps`,
-`failures`, `passed_over`, `leader_changes` and `no_reading`
+`failures`, `passed_over`, `leader_changes`, `time_error_ns` (how far off the follower's own time
+may be: it grows while the leader's clock is being slewed) and `no_reading`
 (`not-locked`, `untraceable`, `arbitrary-timescale`, `too-far`,
 `after-step`, `step-refused`, `after-sleep`). Holdover starts after 3 s without
 a reading (the follower lost its lock or its leader).

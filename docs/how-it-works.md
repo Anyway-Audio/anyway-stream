@@ -219,6 +219,28 @@ under 100 µs of jitter, and 185 µs on 100 Mbit/s links 40 % full of bursts
 direction to the other is still not seen, by this or any clock that
 measures both ways together.
 
+**When the master's own clock is being set** (its NTP client slews it, say)
+its rate changes under a line drawn through 16 s. The latest 4, 8, 16... of
+the Syncs are therefore held against the line at each Sync: when they end
+further from it than their noise explains, the older ones are let go until
+they agree, and the window grows back. A master slewed by 179 ppm, as
+timesyncd did to a Raspberry Pi, is followed within 40 µs, and within 10
+again after 0.8 s (simulated, on a quiet link; it was 505 µs and 31 s with
+the whole window always used). Three Syncs at the new rate are needed to
+see it, or, under jitter, as many as it takes to stand out of it.
+
+**The clock says how far off it may be**, from the first Sync that shows
+it, while it stays locked: `ClockStatus::time_error_ns`, the snapshot a
+real-time thread reads, `ClockSource::time_error_ns` for a stream's clock,
+`time_error_ns` in `anyway ptp --measure` and `anyway ptp sys` (whose
+figures to the kernel include it), `within` in the status line, and the
+events `TimeUncertain` and `TimeCertain`. It is what noise can leave in the
+line, what a change of rate too small to be seen can, and how far the
+latest Syncs are from it. In the simulations the true error was within it
+at all times with a steady master; while one was slewed it was at times up
+to twice it, for some tenths of a microsecond. An asymmetric path is not
+in it.
+
 ## When the machine sleeps
 
 **When the machine sleeps** (a laptop's lid closed, suspend, macOS

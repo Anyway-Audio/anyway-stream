@@ -127,6 +127,9 @@ pub struct Leader {
     pub quality: GrandmasterQuality,
     /// The path delay to the master, ns.
     pub path_delay_ns: Option<i64>,
+    /// How far the follower says its time may be off, ns
+    /// ([`crate::follower::Follower::time_error_ns`]).
+    pub time_error_ns: Option<i64>,
 }
 
 /// What the follower gives at one moment.
@@ -470,7 +473,9 @@ impl PtpSys {
         let Some(path) = leader.path_delay_ns else {
             return KernelSync::Unsynchronised;
         };
-        let est_error_us = us(offset.abs());
+        // What the servo has left, and what the follower's own time may be
+        // off by: while the leader's clock is slewed that is most of it.
+        let est_error_us = us(offset.abs() + leader.time_error_ns.unwrap_or(0).max(0) as f64);
         let path = path.max(0) as f64;
         KernelSync::Synchronised {
             est_error_us,
@@ -692,6 +697,7 @@ mod tests {
             master: PortIdentity { clock, port: 1 },
             quality: quality(ptp_timescale),
             path_delay_ns: Some(40_000),
+            time_error_ns: Some(1_000),
         }
     }
 

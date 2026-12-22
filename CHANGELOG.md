@@ -26,6 +26,21 @@ moves the time every follower gives, so also the media clock.
   long as they were kept, as each was worked out against the line through
   the Syncs of its moment. They are worked out again as the line is
   redrawn.
+- **Fixed: "locked" while wrong.** When the master's clock was slewed (its
+  NTP client setting it), the time followed was up to 505 µs wrong at
+  179 ppm, over 10 µs for 31 s, with nothing said. The line is now drawn
+  through fewer Syncs as soon as the latest ones leave it: 40 µs and 0.8 s
+  on a quiet link.
+- **Added:** how far off the time followed may be, from the first Sync that
+  shows it: `Status::time_error_ns`, `ClockStatus::time_error_ns`,
+  `StatusSnapshot::time_error_ns`, `ClockSource::time_error_ns`, the events
+  `PtpEvent::TimeUncertain` and `PtpEvent::TimeCertain`, `time_error_ns` in
+  `anyway ptp --measure` and `anyway ptp sys`, and in what `anyway ptp sys`
+  tells the kernel. `phc_tools::ptp_sys::Leader` has the field too
+  (**Breaking** for one who builds a `Leader`).
+- **Added:** for a servo that steers a clock by the follower, the likely
+  error (one standard deviation, where the above is the most it may be):
+  `follower::Status::time_std_ns`, `rate_std_ppb` and `sync_span_ns`.
 - A step of the master's time under 1 ms takes up to 16 s to be followed in
   full, as before; on the way the error may be larger than it was (80 µs
   left of 300 after 4 s in one simulated case, where it was under 50).

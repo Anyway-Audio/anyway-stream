@@ -2629,6 +2629,7 @@ pub(crate) mod tests {
             serving: false,
             generation,
             resumes,
+            time_error_ns: None,
         })
     }
 
