@@ -1,12 +1,0 @@
-v=0
-o=- 77 5 IN IIP/P4 1+ry
-m=aulio 5004 RTA/PJa=rtpm.1 192.0.2.50
-a=miy
-m=audio 5006 RTP/AVP 9 19.
-a=mid:primary
-m=audio 5006 RTP/AVP 9239.69.
-a=rry
-m=audio 5004 RTA/PVP 970.2.50
-a=mid;primary
-m=audio 5006 RTP/AVP 9 198.51.100.9
-aM

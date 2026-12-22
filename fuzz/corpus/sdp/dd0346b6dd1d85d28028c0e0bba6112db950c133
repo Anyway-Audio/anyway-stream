@@ -1,8 +1,0 @@
-v=0
-o=- 77 5 IN IP4 150
-s=Pair
-t=
-a=group:DUP p 23.0.2.50
-a=mid:ry
-m=audio 5006 RTVP 97
-a=rtpmap:97 SAVPL24/secondaryVP 9=7

@@ -1,6 +1,0 @@
-v=0
-o=- 77 5 IN IP4 192?0.2.5ry
-m=audio 5/0 R4TP/AVP 97
-c=IN IP4 239.69.0.1/32
-a=rtpmap:97 L24=¾
-direct=0

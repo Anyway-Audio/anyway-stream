@@ -1,36 +1,0 @@
-v=0
-o=- 77 5 IN IP4 192.0.2.50
-siraP=
-0 =00/
-m=audio 5006 RTP/AVP 97
-c=IN IP4 239.69.2.1/32
-a=rtpmap:97 L24/48000/2
-a=ptimy
-m=audio 5006 RTP/AVP 97
-c=IN IP4 239.69.2.1/32
-a=rtpmap:97 L24/48000/2
-a=p2.1/32
-a=rtpmap:97 Lptime:1
-a=ts-refclk:ptp=IEEE1588-2008:00-1D-C1-FF-FE-12-34-56:'0
-a=98.51.100.50
-a=mid:secondaryIP4 192roup:DUP primary secondary
-m=audio 2503 RTP/AVP 97
-c=IN IP4 239.69.1.1/32
-a=rtpmap:97 L24/48000/2
-a=ptime:1100=
-0as=rtpmap:97 L24/4804 23
-a=ptime:1
-a=ts-refclk:ptp=IEEE1588-2008:00-148000/2
-a=ptimy
-m=audio 5006 RTP/AVP 97
-c=IN IP4 239.69.2.1/32
-a=rtpmap:97 L24/48000/2
-a=ptime:1=sour=rtpmae:1=sour=ptpvtime:1=sour=rtpmae:1=sour=rtpmap:97 L24/48000/2
-a=ptime:12.1/32
-a=rtpmap:97 L24/48000/2
-a=ptimy
-m=audio 5006 RTP/AVP 97
-c=IN IP4 239.69.2.1/32
-a=rtpmap:97 L24/48000/2
-a=ptime:1=sour=rtpmae:1=sour=ptpv=0
-omap:9=- 5 7 7 

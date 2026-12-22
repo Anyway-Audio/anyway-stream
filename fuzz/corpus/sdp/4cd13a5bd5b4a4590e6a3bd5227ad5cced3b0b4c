@@ -1,40 +1,0 @@
-v=0
-o=- 77 5 IN IP4 192.0.2.50
-s=Pairt
-=0 0
-a=group:DUP primary secondarrtpmap:97 L24/480001/32
-a=rtpmap:97 L241/32
-a=rtpmap:97 L24/48000/2
-a=ptime:1
-a=mediaclk:direct=1000
-a=source-filter: incl IN IP4 239.69y
-m=audio 5004 RTP/AVP 97
-c=IN IP4 239.69.1.1/320.2.50
-a=mhd:ht
-a=recvonly
-a=rtpmap:97 L24/48000/2
-a=ptime:1
-a=ts-refclk:ptp=IEprimary
-m=audio 5006 RTP/AVP 97
-c=IN IP4 239.69.2.1/32
-a=rtpmap:97/2
-a=ptime:1
-a=ts-refclk:ptp=IEp06 RTP/AVP 97
-c=IN IP4 239.69.2.1/32
-a=rtpmap:97 L241/32
-a=rtpmap:97 L24/48000/2
-a=ptime:1
-a=mediaclk:direct=1000
-a=sour IN IP4 239.69y
-m=audio 5004 RTP/AVP 97
-c=IN IP4 239.69.1.1/320.2.50
-a=mhd:ht
-a=recvonly
-a=rtpmap:97 L24/48000/2
-a=ptime:1
-a=ts-refclk:ptp=IEprimary
-m=audio 5006 RTP/AVP 97
-c=IN IP4 239.69.2.1/32
-a=rtpmap:97 L241/32
-a=rtpmap:97 L24/40000/2
-a=id:secondary

@@ -1,11 +1,0 @@
-v=0
-o=- 1311738121 1311087883 INP4 192.0 0
-a=group:DUP primary secondary
-m=audio 5004 RTP/AVP 97
-c=IN IP4 239.69.1.1/32
-a=rtRight
-a=recvonly
-a=rtpmap:97 L24/48001/2
-a=ptime:1
-a=ts-refclk:ptp=IEEE1588-2008:00-1D-C1-FF-FE-12-34-56:*0s
-=0Pait=142410716

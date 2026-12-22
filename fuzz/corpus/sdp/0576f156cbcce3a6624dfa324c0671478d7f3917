@@ -1,5 +1,0 @@
-v=0
-o=- 77 5 IN IP=Pai0 ds:Dante
-m=audio 5006 RTP/AVP 97
-i=3 channely
-a=rtpmap:97 ǟ0/002
