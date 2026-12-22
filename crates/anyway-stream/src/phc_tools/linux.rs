@@ -379,20 +379,41 @@ pub const PHC_STEERERS: &[&str] = &[
     "anyway phc gnss",
 ];
 
+/// The one-letter options of `comm` that take a value, which may be
+/// written against them (`-fS` is `-f S`: a configuration file named
+/// `S`, not `-S`). From each program's manual page; a program not listed
+/// is taken to have none.
+fn options_with_a_value(comm: &str) -> &'static str {
+    match comm {
+        // ptp4l(8): -f config, -i interface, -p phc-device, -l level.
+        "ptp4l" => "filp",
+        // chronyd(8): -f file, -l file, -L level, -F level, -P priority,
+        // -t timeout, -u user.
+        "chronyd" => "flLFPtu",
+        _ => "",
+    }
+}
+
 /// Whether argument `arg` is `word`: the same, or, for a one-letter
-/// option (`-S`), a cluster of one-letter options that holds it (`-mS`).
-fn arg_is(arg: &str, word: &str) -> bool {
+/// option (`-S`), a cluster of one-letter options that holds it (`-mS`)
+/// before any option of `with_value` (those that take a value: what
+/// follows one in a cluster is its value, not more options).
+fn arg_is(arg: &str, word: &str, with_value: &str) -> bool {
     if arg == word {
         return true;
     }
     let (Some(letter), Some(cluster)) = (word.strip_prefix('-'), arg.strip_prefix('-')) else {
         return false;
     };
-    letter.len() == 1
-        && !cluster.starts_with('-')
-        && cluster.len() > 1
-        && cluster.chars().all(|c| c.is_ascii_alphabetic())
-        && cluster.contains(letter)
+    if letter.len() != 1 || cluster.starts_with('-') || cluster.len() < 2 {
+        return false;
+    }
+    let options = match cluster.find(|c| with_value.contains(c)) {
+        Some(at) => &cluster[..at],
+        None if cluster.chars().all(|c| c.is_ascii_alphabetic()) => cluster,
+        None => return false,
+    };
+    options.chars().all(|c| c.is_ascii_alphabetic()) && options.contains(letter)
 }
 
 /// The name an entry is shown by: its words less those after `!`.
@@ -414,8 +435,12 @@ pub fn is_steerer(entry: &str, comm: &str, args: &[&str]) -> bool {
         return false;
     }
     let (not, rest): (Vec<&str>, Vec<&str>) = words.partition(|w| w.starts_with('!'));
+    let with_value = options_with_a_value(comm);
     let given = || args.iter().skip(1);
-    if not.iter().any(|w| given().any(|a| arg_is(a, &w[1..]))) {
+    if not
+        .iter()
+        .any(|w| given().any(|a| arg_is(a, &w[1..], with_value)))
+    {
         return false;
     }
     if rest.is_empty() {
@@ -425,7 +450,7 @@ pub fn is_steerer(entry: &str, comm: &str, args: &[&str]) -> bool {
         return false;
     }
     let mut at = given();
-    rest.iter().all(|w| at.any(|a| arg_is(a, w)))
+    rest.iter().all(|w| at.any(|a| arg_is(a, w, with_value)))
 }
 
 /// The running programs `entries` name (other than this process); see
@@ -438,8 +463,16 @@ pub fn steerers(entries: &[&str]) -> Vec<Steerer> {
 /// [`steerers`], and why the answer may be incomplete, if it may: `/proc`
 /// unreadable, or hiding other users' processes (mounted `hidepid`).
 pub fn look_for_steerers(entries: &[&str]) -> (Vec<Steerer>, Option<String>) {
+    look_for_steerers_in(std::path::Path::new("/proc"), entries)
+}
+
+/// [`look_for_steerers`] in `proc`, a directory laid out as `/proc` is.
+fn look_for_steerers_in(
+    proc: &std::path::Path,
+    entries: &[&str],
+) -> (Vec<Steerer>, Option<String>) {
     let own = std::process::id();
-    let dir = match std::fs::read_dir("/proc") {
+    let dir = match std::fs::read_dir(proc) {
         Ok(dir) => dir,
         Err(e) => {
             return (
@@ -885,6 +918,16 @@ mod tests {
         assert!(ptp4l(&["ptp4l", "-i", "eth0", "-mS"]));
         assert!(!ptp4l(&["ptp4l", "-i", "eth0", "-H", "-s"]));
         assert!(!ptp4l(&["ptp4l", "--summary_interval", "4"]));
+        // -f takes a value: `-fS` is a configuration file named S, and
+        // what follows -i in a cluster is the interface.
+        assert!(!ptp4l(&["ptp4l", "-fS", "-i", "eth0"]));
+        assert!(!ptp4l(&["ptp4l", "-mfS"]));
+        assert!(!ptp4l(&["ptp4l", "-iSeth0", "-H"]));
+        assert!(ptp4l(&["ptp4l", "-Sf", "ptp4l.conf"]));
+        assert!(ptp4l(&["ptp4l", "-mSieth0"]));
+        // chronyd's -u takes a value too: a user named x is not -x.
+        assert!(chrony(&["chronyd", "-ux"]));
+        assert!(!chrony(&["chronyd", "-xu", "chrony"]));
         assert_eq!(entry_name("chronyd !-x"), "chronyd");
         assert_eq!(entry_name("ptp4l -S"), "ptp4l -S");
         let ptp_sys = ["anyway", "--domain", "0", "ptp", "sys"];
@@ -896,6 +939,65 @@ mod tests {
         ));
         assert!(!is_steerer("anyway ptp sys", "anyway", &["anyway", "ptp"]));
         assert!(!is_steerer("anyway phc sys", "anyway", &ptp_sys));
+    }
+
+    /// A `/proc` of a test's own: each process a directory with `comm`
+    /// and `cmdline`.
+    fn fake_proc(name: &str, processes: &[(u32, &str, &[&str])]) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "anyway-fake-proc-{}-{name}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (pid, comm, args) in processes {
+            let process = dir.join(pid.to_string());
+            std::fs::create_dir_all(&process).unwrap();
+            std::fs::write(process.join("comm"), format!("{comm}\n")).unwrap();
+            let cmdline: String = args.iter().map(|a| format!("{a}\0")).collect();
+            std::fs::write(process.join("cmdline"), cmdline).unwrap();
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The note that the look may be incomplete: said when `/proc` does
+    /// not show process 1 (mounted `hidepid`, or a container's view) or
+    /// cannot be read at all, and not when it does; what is seen is
+    /// still found either way.
+    #[test]
+    fn a_proc_that_hides_processes_is_said_to_be_incomplete() {
+        let chronyd: (u32, &str, &[&str]) = (4242, "chronyd", &["chronyd", "-u", "chrony"]);
+        let whole = fake_proc("whole", &[(1, "systemd", &["/sbin/init"]), chronyd]);
+        let (found, note) = look_for_steerers_in(&whole, SYSTEM_CLOCK_STEERERS);
+        assert_eq!(
+            found,
+            [Steerer {
+                pid: 4242,
+                name: "chronyd".into()
+            }]
+        );
+        assert_eq!(note, None);
+
+        let hidden = fake_proc("hidden", &[chronyd]);
+        let (found, note) = look_for_steerers_in(&hidden, SYSTEM_CLOCK_STEERERS);
+        assert_eq!(found.len(), 1);
+        let note = note.expect("no process 1: a note");
+        assert!(note.contains("does not show every process"), "{note}");
+        assert!(note.contains("hidepid"), "{note}");
+
+        let empty = fake_proc("empty", &[]);
+        let (found, note) = look_for_steerers_in(&empty, SYSTEM_CLOCK_STEERERS);
+        assert!(found.is_empty());
+        assert!(note.is_some());
+
+        let missing = empty.join("not-there");
+        let (found, note) = look_for_steerers_in(&missing, SYSTEM_CLOCK_STEERERS);
+        assert!(found.is_empty());
+        let note = note.expect("unreadable: a note");
+        assert!(note.starts_with("could not read /proc ("), "{note}");
+        for dir in [whole, hidden, empty] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     #[test]

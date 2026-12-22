@@ -50,13 +50,21 @@ pub struct PtpSysArgs {
     /// leader is measured, never followed
     #[arg(long)]
     untraceable: bool,
-    /// With --untraceable: never move the system clock to such a leader
-    /// when it is further than this from it, milliseconds (0: no limit)
-    #[arg(long, default_value_t = 1000.0)]
-    untraceable_limit_ms: f64,
+    /// With --untraceable: do not steer the system clock to such a
+    /// leader at any reading that finds it further than this from it,
+    /// milliseconds (0: no limit). Each reading is judged by itself: it
+    /// is not a bound on how far the clock moves over a run [default:
+    /// 1000]
+    #[arg(long, value_name = "MS")]
+    untraceable_limit_ms: Option<f64>,
     #[command(flatten)]
     utc: UtcArgs,
 }
+
+/// --untraceable-limit-ms when it is not given: 1 s, the library's
+/// own default (`Trust::default`).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const DEFAULT_UNTRACEABLE_LIMIT_MS: f64 = 1000.0;
 
 /// The `anyway` flags `anyway ptp sys` refuses, as given.
 #[derive(Debug, Clone, Copy, Default)]
@@ -118,11 +126,23 @@ pub fn refusal(given: Refused, args: &PtpSysArgs) -> Option<String> {
                 .into(),
         );
     }
-    if args.untraceable_limit_ms.is_nan() || args.untraceable_limit_ms < 0.0 {
-        return Some("--untraceable-limit-ms is 0 or more".into());
-    }
-    if !args.untraceable && args.untraceable_limit_ms != 1000.0 {
-        return Some("--untraceable-limit-ms is for --untraceable".into());
+    if let Some(limit) = args.untraceable_limit_ms {
+        // Infinity would read as "no limit", which is what 0 says.
+        if !limit.is_finite() || limit < 0.0 {
+            return Some(
+                "--untraceable-limit-ms is a number of milliseconds, 0 (no limit) or more".into(),
+            );
+        }
+        // Given at any value, the default's included: without
+        // --untraceable no such leader is followed, so it would do
+        // nothing, and its giver expects it to.
+        if !args.untraceable {
+            return Some(
+                "--untraceable-limit-ms does nothing without --untraceable (an untraceable \
+                 leader is not followed at all): give both, or neither"
+                    .into(),
+            );
+        }
     }
     if !(args.interval > 0.0 && args.interval <= 16.0) {
         return Some("--interval is above 0 and at most 16 seconds".into());
@@ -168,7 +188,7 @@ mod linux {
             alongside: a.alongside,
             trust: Trust {
                 untraceable: a.untraceable,
-                untraceable_limit_ns: a.untraceable_limit_ms * 1e6,
+                untraceable_limit_ns: a.untraceable_limit_ms.unwrap_or(super::DEFAULT_UNTRACEABLE_LIMIT_MS) * 1e6,
             },
             step_limit_ns: a.step_limit_ms * 1e6,
         };
@@ -340,6 +360,26 @@ mod tests {
         let u = parse(&["x", "--untraceable", "--untraceable-limit-ms", "0"]);
         assert!(u.untraceable);
         assert_eq!(refusal(Refused::default(), &u), None);
+        // The limit without --untraceable does nothing: refused at any
+        // value, the default's included, and said why.
+        let alone = refusal(
+            Refused::default(),
+            &parse(&["x", "--untraceable-limit-ms", "1000"]),
+        )
+        .expect("refused");
+        assert!(alone.contains("without --untraceable"), "{alone}");
+        // Not a number of milliseconds: infinity and NaN parse as f64.
+        for bad in ["inf", "-inf", "NaN", "infinity", "-1"] {
+            let limit = format!("--untraceable-limit-ms={bad}");
+            let refused = refusal(Refused::default(), &parse(&["x", "--untraceable", &limit]))
+                .unwrap_or_else(|| panic!("{bad} was taken"));
+            assert!(refused.contains("0 (no limit) or more"), "{refused}");
+        }
+        assert_eq!(parse(&["x"]).untraceable_limit_ms, None);
+        assert_eq!(
+            anyway_stream::phc_tools::ptp_sys::Trust::default().untraceable_limit_ns,
+            DEFAULT_UNTRACEABLE_LIMIT_MS * 1e6
+        );
         assert!(refusal(Refused::default(), &parse(&["x", "--interval", "0"])).is_some());
         assert!(refusal(Refused::default(), &parse(&["x", "--step-limit-ms=-1"])).is_some());
         assert_eq!(

@@ -207,7 +207,9 @@ pub struct Trust {
     pub untraceable: bool,
     /// With `untraceable`: never move the system clock to such a leader
     /// when it is further than this from it, ns (0: no limit). The bound
-    /// is on the real system clock's offset, observing too.
+    /// is on the real system clock's offset, observing too, and is
+    /// judged at each reading by itself: it does not bound how far the
+    /// clock moves over a run, following a leader that drifts.
     pub untraceable_limit_ns: f64,
 }
 

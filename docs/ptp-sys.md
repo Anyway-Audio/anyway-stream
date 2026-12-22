@@ -58,9 +58,18 @@ note says why once. **On a network led by a Dante unit, this is what
 happens by default**, and is correct: its time is not known to be UTC.
 
 `--untraceable` follows such a leader anyway (a network whose
-grandmaster is known to be set from NTP, say), and even then never moves
-the system clock more than `--untraceable-limit-ms` (default 1000 ms;
-0 for no limit) to it: further, the status says `no_reading=too-far`.
+grandmaster is known to be set from NTP, say), and even then does not
+steer to it at any reading that finds the system clock further than
+`--untraceable-limit-ms` (default 1000 ms; 0 for no limit) from it: the
+status says `no_reading=too-far` and the clock holds over.
+
+The limit is judged at each reading, on the offset measured then. It is
+not a bound on how far the system clock moves over a run: a leader that
+drifts away slowly, each reading within the limit of the last, is
+followed all the way. It guards against a leader whose time of day is
+plainly wrong when first heard, or that jumps. Given without
+`--untraceable` it would do nothing, and is refused; so is a value that
+is not a finite number of milliseconds.
 
 `frequencyTraceable` alone is not enough: it says the leader's rate is
 traceable, not its time of day, and this program sets the time of day.
