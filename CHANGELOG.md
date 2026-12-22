@@ -52,6 +52,13 @@ refused grandmaster in its notes).
 - CI here no longer builds, lints, tests or fuzzes those three crates
   (Anyway Base's does, with the same gates), and the semver job blocks for
   no crate until the release candidates.
+- **Breaking** (`anyway-stream`): `phc_tools::ServoKind`, re-exported
+  from `anyway-ptp-servo`, is `#[non_exhaustive]` from that crate's
+  0.1.0-beta.9, so a `match` on it needs a `_` arm. `anyway-stream`
+  requires `anyway-ptp-servo` 0.1.0-beta.9 or later for that reason.
+  `phc_tools::make_servo` panics for a kind it does not know and never
+  makes another servo in its place; it knows every kind of
+  0.1.0-beta.9.
 
 ### Fixed: a stream on two legs whose packets are another size than its SDP says
 
