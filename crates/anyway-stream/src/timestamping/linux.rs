@@ -31,6 +31,9 @@ const SOF_RX_SOFTWARE: u32 = super::SOF_RX_SOFTWARE;
 const SOF_SOFTWARE: u32 = super::SOF_SOFTWARE;
 const SOF_OPT_ID: u32 = 1 << 7;
 const SOF_OPT_TSONLY: u32 = 1 << 11;
+/// The kernel's stamp of a departure too, when the card stamps it: two
+/// messages, the software one first.
+const SOF_OPT_TX_SWHW: u32 = 1 << 14;
 /// `SCM_TSTAMP_SND`: the stamp of a departure (not of its scheduling).
 const SCM_TSTAMP_SND: u32 = 0;
 
@@ -147,16 +150,27 @@ pub(crate) fn set_card(name: &str, setting: CardSetting) -> io::Result<CardSetti
     })
 }
 
-/// Asks for stamps on `socket`: from the card (`hardware`), or from the
-/// kernel in software; departures numbered (`OPT_ID`) and returned
-/// without their payload (`OPT_TSONLY`).
+/// Asks for stamps on `socket`: from the card (`hardware`), with the
+/// kernel's software stamps of departures beside them, or from the kernel
+/// in software alone; departures numbered (`OPT_ID`) and returned without
+/// their payload (`OPT_TSONLY`).
 pub(crate) fn enable_timestamping(socket: &UdpSocket, hardware: bool) -> io::Result<()> {
-    let flags = if hardware {
-        SOF_RX_HARDWARE | SOF_TX_HARDWARE | SOF_RAW_HARDWARE
-    } else {
-        SOF_RX_SOFTWARE | SOF_TX_SOFTWARE | SOF_SOFTWARE
-    } | SOF_OPT_ID
-        | SOF_OPT_TSONLY;
+    asked_in_turn(hardware, |flags| set_timestamping(socket, flags))
+}
+
+/// Asks with `set` for the stamps wanted: for the card's, first with the
+/// kernel's beside them, and where that is refused (the option is Linux
+/// 4.13's) for the card's alone.
+fn asked_in_turn(hardware: bool, mut set: impl FnMut(u32) -> io::Result<()>) -> io::Result<()> {
+    let always = SOF_OPT_ID | SOF_OPT_TSONLY;
+    if !hardware {
+        return set(always | SOF_RX_SOFTWARE | SOF_TX_SOFTWARE | SOF_SOFTWARE);
+    }
+    let card = always | SOF_RX_HARDWARE | SOF_TX_HARDWARE | SOF_RAW_HARDWARE;
+    set(card | SOF_TX_SOFTWARE | SOF_SOFTWARE | SOF_OPT_TX_SWHW).or_else(|_| set(card))
+}
+
+fn set_timestamping(socket: &UdpSocket, flags: u32) -> io::Result<()> {
     let value = flags as libc::c_int;
     // SAFETY: sets one integer option on a socket this process owns.
     let result = unsafe {
@@ -518,6 +532,30 @@ mod tests {
         );
         assert!(capabilities("no-such-if0").is_err());
         assert!(capabilities("a-name-far-too-long-for-linux").is_err());
+    }
+
+    /// A kernel before 4.13 refuses the option for both stamps: the card's
+    /// are asked for alone, as before there was that option.
+    #[test]
+    fn an_old_kernel_is_asked_for_the_cards_stamps_alone() {
+        let mut asked = Vec::new();
+        let old = |flags: u32| {
+            asked.push(flags);
+            if flags & SOF_OPT_TX_SWHW != 0 {
+                Err(io::Error::from_raw_os_error(libc::EINVAL))
+            } else {
+                Ok(())
+            }
+        };
+        asked_in_turn(true, old).unwrap();
+        assert_eq!(asked.len(), 2);
+        assert_eq!(
+            asked[1],
+            SOF_RX_HARDWARE | SOF_TX_HARDWARE | SOF_RAW_HARDWARE | SOF_OPT_ID | SOF_OPT_TSONLY
+        );
+        // This one takes both.
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        enable_timestamping(&socket, true).unwrap();
     }
 
     /// Departures stamped by the kernel in software on loopback, read back

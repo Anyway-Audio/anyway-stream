@@ -312,11 +312,12 @@ a reading (the follower lost its lock or its leader).
   the bench laptop, with chronyd's -2.2 ppm set: -25.8 µs about 10 s
   after the leader's start, of which -22.0 µs is that rate and the rest
   within the stamps' error. That is the leader's time, not a measuring error.
-* Departure stamps of the Delay_Reqs are taken in user space around the
-  send (as for every `anyway` follower): kernel software transmit stamps
-  (`SOF_TIMESTAMPING_TX_SOFTWARE`, as ptp4l -S uses) would take the
-  send call's time out of the path delay. Not done yet; the path delay
-  is the smallest of the last 16, which keeps a slow send out.
+* The Delay_Reqs' departures are stamped by the kernel in software
+  (`SOF_TIMESTAMPING_TX_SOFTWARE`, as ptp4l -S uses) where the driver
+  does it, so the send call's time is not in the path delay. Where it
+  does not, the middle of the call is taken, and `anyway ptp` says so and
+  how far off that may be ([how-it-works.md](how-it-works.md), "When a
+  message left").
 
 The Kalman servo's model of the system clock is the uncompensated
 crystal of `anyway phc sys` (`--oscillator`); on a clock that wanders
