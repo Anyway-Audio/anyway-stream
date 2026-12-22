@@ -34,8 +34,11 @@ that grows without limit, a forged master taking the clock for longer
 than the rules say) are in scope. One known limit, stated in
 docs/robustness.md: Announces forged with the clockIdentity of a
 grandmaster that was given one (`--clock-id`), or that has an allow-list,
-stop it serving while they come, and the grandmaster allow-list does not help. Any other changes its
-identity once and serves on.
+stop it serving while they come, and the grandmaster allow-list does not
+help. Any other changes its identity once and serves on. Another: machines
+cloned with one machine ID (`/etc/machine-id`) share the key of their clock
+identities, so whoever holds one clone can test guesses of the other
+clones' network card addresses against the identities they announce.
 
 ## Supported versions
 
