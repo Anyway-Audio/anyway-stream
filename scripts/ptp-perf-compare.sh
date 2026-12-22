@@ -9,7 +9,8 @@
 #
 #   sudo sh scripts/ptp-perf-compare.sh --anyway PATH --phc /dev/ptpN|IFACE
 #        [--configs l1,a1,l8,a8,a8m] [--rounds N] [--seconds N]
-#        [--utc-offset S] [--no-perturb] [--rt] [--stop-time-daemons]
+#        [--utc-offset S] [--no-perturb] [--rt] [--second-judge basic|extended]
+#        [--stop-time-daemons]
 #        [--force] [--out DIR]
 #
 # Configurations (--configs, any order; each round runs them all, in an
@@ -30,7 +31,11 @@
 # 22 ppm). --rt runs both programs under `chrt -f 50` (the same for
 # both). During each run `anyway phc offset --samples 24 --brackets`
 # measures the system clock against the card once a second; its brackets
-# let the report estimate the measure's own noise.
+# let the report estimate the measure's own noise. --second-judge basic
+# runs a second judge half a second out of phase with the first, reading
+# by another ioctl (PTP_SYS_OFFSET, the kernel's bracket; `extended` is
+# PTP_SYS_OFFSET_EXTENDED), into rN-CONFIG.judge2.txt: a measure whose
+# systematic errors are not those of the servos' own reading.
 #
 # Needs root (steering the system clock). Refuses while chronyd, ntpd or
 # systemd-timesyncd runs unless --stop-time-daemons (they are started
@@ -45,11 +50,11 @@
 set -eu
 
 usage() {
-  sed -n '5,43p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '5,48p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 anyway="" phc="" configs="l1,a1,l8,a8,a8m" rounds=3 seconds=900 utc=37
-perturb=1 rt=0 stop_daemons=0 force=0 out=""
+perturb=1 rt=0 stop_daemons=0 force=0 out="" judge2=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --anyway) anyway=$2; shift 2 ;;
@@ -60,6 +65,7 @@ while [ $# -gt 0 ]; do
     --utc-offset) utc=$2; shift 2 ;;
     --no-perturb) perturb=0; shift ;;
     --rt) rt=1; shift ;;
+    --second-judge) judge2=$2; shift 2 ;;
     --stop-time-daemons) stop_daemons=1; shift ;;
     --force) force=1; shift ;;
     --out) out=$2; shift 2 ;;
@@ -83,6 +89,7 @@ for c in $configs; do
 done
 [ "$perturb" -eq 0 ] || command -v python3 >/dev/null || die "--perturb needs python3 (or pass --no-perturb)"
 [ "$rt" -eq 0 ] || command -v chrt >/dev/null || die "--rt needs chrt (util-linux)"
+case "$judge2" in ""|basic|extended) ;; *) die "--second-judge basic or extended" ;; esac
 
 out=${out:-ptp-perf-$(date -u +%Y%m%dT%H%M%SZ)}
 mkdir -p "$out"
@@ -170,7 +177,7 @@ EOF
   echo "anyway: $("$anyway" --version 2>&1)"
   echo "phc2sys: $(phc2sys -v 2>&1 || echo none)"
   echo "phc: $phc; TAI-UTC: $utc s; configs: $configs; rounds: $rounds; seconds: $seconds"
-  echo "perturb: $perturb; rt: $rt; start offset: $first ns"
+  echo "perturb: $perturb; rt: $rt; second judge: ${judge2:-none}; start offset: $first ns"
   echo "governor: $(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || echo unknown)"
   echo "temp_mC: $(cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null || echo unknown)"
 } > "$out/about.txt"
@@ -195,8 +202,15 @@ run() {
     p1) $prefix "$anyway" phc sys --phc "$phc" --utc-offset "$utc" --servo pi > "$out/$tag.self.txt" 2>&1 & ;;
   esac
   pid=$!
+  jpid=""
+  if [ -n "$judge2" ]; then
+    (sleep 0.5; exec "$anyway" phc offset --phc "$phc" --samples 24 --brackets --method "$judge2" \
+      --utc-offset "$utc" --count "$((seconds - 1))" > "$out/$tag.judge2.txt" 2>/dev/null) &
+    jpid=$!
+  fi
   "$anyway" phc offset --phc "$phc" --samples 24 --brackets --utc-offset "$utc" \
     --count "$seconds" > "$out/$tag.judge.txt" 2>/dev/null || true
+  [ -z "$jpid" ] || wait "$jpid" || true
   stop_run
   echo "temp_mC $(cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null || echo -)" >> "$out/$tag.judge.txt"
   sleep 5
@@ -225,6 +239,7 @@ r=1
 while [ "$r" -le "$rounds" ]; do
   for c in $configs; do
     [ -s "$out/r$r-$c.judge.txt" ] || missing="$missing r$r-$c"
+    [ -z "$judge2" ] || [ -s "$out/r$r-$c.judge2.txt" ] || missing="$missing r$r-$c(judge2)"
   done
   r=$((r + 1))
 done

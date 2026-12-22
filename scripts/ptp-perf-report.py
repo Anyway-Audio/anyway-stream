@@ -15,7 +15,20 @@ true RMS. The same table is printed again with the judge's offsets made
 from the mean of its brackets (less judge noise, if its brackets'
 errors are independent: see scripts/phc-read-noise.py).
 
-    python3 -I scripts/ptp-perf-report.py DIR [--settle S]
+    python3 -I scripts/ptp-perf-report.py DIR [--settle S] [--judge2]
+        [--mean-judge-noise NS]
+
+--judge2 reads the second judge's files (rN-CONFIG.judge2.txt, another
+ioctl: see ptp-perf-compare.sh --second-judge). --mean-judge-noise is
+the noise of one mean-of-brackets reading from step 1 (the mean's TDEV
+at one reading, at 16 readings a second), to take out of the mean
+judge's RMS; without it nothing is taken out there.
+
+The "mean" column is the signed mean offset: a servo steering to an
+estimator whose bias differs from the judge's shows it as a constant.
+The last table needs no servo at all: on each judge reading, the
+narrowest bracket's offset less the mean's, the systematic difference
+between the two estimators on this card.
 """
 
 import math
@@ -79,19 +92,20 @@ def settle(series, threshold, hold_s=60.0):
     return start
 
 
-def table(title, runs, settle_s, which):
+def table(title, runs, settle_s, which, mean_noise=None):
     print(title)
-    print("| config | runs | n | median ns | p99 ns | p99.9 ns | max ns | RMS ns | RMS less judge noise ns | p99 per run ns | settle 1 us s (worst) | settle 100 ns s (worst) |")
-    print("|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|---:|")
+    print("| config | runs | n | mean ns | median ns | p99 ns | p99.9 ns | max ns | RMS ns | RMS less judge noise ns | p99 per run ns | settle 1 us s (worst) | settle 100 ns s (worst) |")
+    print("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|---:|")
     noise2 = []
     for rs in runs.values():
         for r in rs:
             noise2 += [d * d / 2 for (_, _, _, d) in r if d is not None]
     judge_var = statistics.fmean(noise2) if noise2 else 0.0
     if which == "mean":
-        # The mean of all brackets has about half the variance of one half's
-        # narrowest if the brackets are independent; not subtracted then.
-        judge_var = None
+        # The split-half figure overstates a full mean reading's noise on
+        # the Pi 5 (7.7 ns a half against a TDEV of 3 ns a reading): take
+        # step 1's figure if given, else nothing.
+        judge_var = None if mean_noise is None else mean_noise * mean_noise
     for cfg in sorted(runs, key=lambda c: list(NAMES).index(c) if c in NAMES else 99):
         pooled = []
         per_run = []
@@ -111,11 +125,29 @@ def table(title, runs, settle_s, which):
         rms = math.sqrt(statistics.fmean(x * x for x in pooled))
         true = "-" if judge_var is None else f"{math.sqrt(max(0.0, rms * rms - judge_var)):.1f}"
         worst = lambda v: "never" if any(x is None for x in v) else f"{max(v):.0f}"
-        print(f"| {NAMES.get(cfg, cfg)} | {len(runs[cfg])} | {len(a)} | {pct(a, 0.5):.1f} | {pct(a, 0.99):.1f} | "
+        print(f"| {NAMES.get(cfg, cfg)} | {len(runs[cfg])} | {len(a)} | {statistics.fmean(pooled):+.1f} | {pct(a, 0.5):.1f} | {pct(a, 0.99):.1f} | "
               f"{pct(a, 0.999):.1f} | {a[-1]:.1f} | {rms:.1f} | {true} | "
               f"{' / '.join(f'{p:.0f}' for p in per_run)} | {worst(s1)} | {worst(s100)} |")
-    if judge_var is not None:
+    if judge_var is not None and which == "narrowest":
         print(f"\njudge noise (narrowest of 12 brackets, split-half): {math.sqrt(judge_var):.1f} ns")
+    elif judge_var is not None:
+        print(f"\njudge noise (given, step 1): {math.sqrt(judge_var):.1f} ns")
+    print()
+
+
+def estimators(runs):
+    """The narrowest less the mean on every judge reading: no servo in it."""
+    print("Narrowest bracket less the mean of the brackets, on the same judge readings:")
+    print("| config | n | mean ns | sd ns |")
+    print("|---|---:|---:|---:|")
+    allv = []
+    for cfg in sorted(runs, key=lambda c: list(NAMES).index(c) if c in NAMES else 99):
+        v = [o - m for r in runs[cfg] for (_, o, m, _) in r if m is not None]
+        allv += v
+        if len(v) > 1:
+            print(f"| {NAMES.get(cfg, cfg)} | {len(v)} | {statistics.fmean(v):+.2f} | {statistics.pstdev(v):.1f} |")
+    if len(allv) > 1:
+        print(f"| all | {len(allv)} | {statistics.fmean(allv):+.2f} | {statistics.pstdev(allv):.1f} |")
     print()
 
 
@@ -128,7 +160,7 @@ def main(argv):
         settle_s = float(argv[argv.index("--settle") + 1])
     runs = {}
     for name in sorted(os.listdir(d)):
-        m = re.match(r"r(\d+)-(\w+)\.judge\.txt$", name)
+        m = re.match(r"r(\d+)-(\w+)\.judge" + ("2" if "--judge2" in argv else "") + r"\.txt$", name)
         if m:
             runs.setdefault(m.group(2), []).append(read_judge(os.path.join(d, name)))
     if not runs:
@@ -138,7 +170,11 @@ def main(argv):
         print(open(about, encoding="utf-8").read())
     print(f"|offset| after {settle_s:.0f} s, judged once a second by anyway phc offset --samples 24.\n")
     table("Judged by the narrowest bracket (as the runs of 2026-12-21):", runs, settle_s, "narrowest")
-    table("Judged by the mean of the brackets:", runs, settle_s, "mean")
+    mean_noise = None
+    if "--mean-judge-noise" in argv:
+        mean_noise = float(argv[argv.index("--mean-judge-noise") + 1])
+    table("Judged by the mean of the brackets:", runs, settle_s, "mean", mean_noise)
+    estimators(runs)
 
 
 if __name__ == "__main__":

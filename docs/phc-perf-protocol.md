@@ -48,6 +48,55 @@ the median's 10.9 and 11.5. The mean's TDEV at 16 a second falls as
 white noise (2.99 / 2.07 / 1.44 / 1.08 ns at 1 to 8 readings) until the
 wander shows from 32 readings. Both levers hold on that card.
 
+Step 2 on the same Pi 5 (2026-12-22, 2 rounds of 600 s, `l1,a1,l8,a8m`;
+settling to 100 ns in 1 to 2 s for all four). Median / p99 / p99.9 / RMS
+ns:
+
+| config | judged by the narrowest (judge noise 19.2) | judged by the mean |
+|---|---|---|
+| `l1` phc2sys -R 1 | 19 / 60 / 77 / 25.5 | 14.5 / 42.3 / 61 / 18.8 |
+| `l8` phc2sys -R 8 | 15 / 44 / 56 / 19.7 | 6.2 / 25.3 / 38.4 / 9.8 |
+| `a1` ours, defaults | 16 / 47 / 59 / 21.2 | 7.8 / 28.7 / 39.4 / 11.6 |
+| `a8m` ours, 8 Hz, mean of 24 | 16 / 35 / 39 / 18.3 | 2.2 / 7.9 / 9.6 / 3.2 |
+
+RMS less the judge's noise in quadrature (19.2 ns for the narrowest; 3.0
+for the mean, step 1's TDEV at one reading): `l1` 16.8 / 18.6, `a1` 9.0 /
+11.2, `l8` 4.4 / 9.3, `a8m` under the narrowest judge's floor / 1.1. The
+two judges rank all four alike.
+
+**Can the mean judge flatter `a8m`?** `a8m` steers to the same
+estimator the mean judge uses. Three things bound what that can hide:
+
+* *Random errors are not shared.* The judge and the servo read in
+  different ioctl calls, tens of ms apart at least. Step 1's TDEV of
+  mean readings falls as white noise between readings 62.5 ms apart
+  (ratios 0.69, 0.70, 0.75 against 0.707), so the errors of two readings
+  are uncorrelated. A shared error would have to change more slowly than
+  about 0.5 s. Any such error is shared by every configuration and both
+  judges alike, since all read through the same driver, so it cannot
+  favour `a8m` over `l8`.
+* *A bias between the estimators* (the narrowest's middle against the
+  mean's) would sit as a constant offset: `a8m` would read 0 by the mean
+  judge and the others `b`. The narrowest judge bounds it: `a8m`'s RMS
+  under it, 18.3 ns, is under that judge's own noise, so `|b|` is a few
+  ns at most. `ptp-perf-report.py` now measures `b` with no servo in it
+  (the narrowest less the mean on each judge reading) and prints each
+  configuration's signed mean offset. Re-running the report on the
+  existing directory gives it, with no new run.
+* *A judge on another ioctl.* `--second-judge basic` adds a judge on
+  `PTP_SYS_OFFSET` (the kernel's bracket, not the driver's), half a
+  second out of phase. Its systematic errors are not those of the
+  servos' `PTP_SYS_OFFSET_EXTENDED` readings. Report it with `--judge2`.
+
+No judge on a Pi 5 is free of the bracket method. The card offers no
+`PTP_SYS_OFFSET_PRECISE`. A pulse from the card's pin, timestamped by
+the system clock through a GPIO interrupt (pps-gpio), has microseconds
+of jitter. On an Intel i210/i226 behind a PCIe root port with PTM,
+`anyway phc offset --method precise` is a cross-timestamp judge that is
+independent of every estimator. Whether the TimeHAT's i226 on a Pi 5
+offers it is **UNVERIFIED**; one `--count 5` run shows it (the method is
+printed).
+
 ## Step 0: the machine
 
 * Build `anyway` from the branch under test (`cargo build --release -p
@@ -104,7 +153,8 @@ readings. Read it as:
 
 ```sh
 sudo sh scripts/ptp-perf-compare.sh --anyway ./anyway --phc eth0 \
-    --configs l1,a1,l8,a8,a8m --rounds 3 --seconds 900 --stop-time-daemons
+    --configs l1,a1,l8,a8,a8m --rounds 3 --seconds 900 --second-judge basic \
+    --stop-time-daemons
 ```
 
 Configurations (`--configs`):
@@ -131,8 +181,13 @@ offset --samples 24 --brackets` judges once a second. A shorter check,
 ## Step 3: the report (no root)
 
 ```sh
-python3 -I scripts/ptp-perf-report.py ptp-perf-YYYYMMDDTHHMMSSZ
+python3 -I scripts/ptp-perf-report.py ptp-perf-YYYYMMDDTHHMMSSZ --mean-judge-noise 3.0
+python3 -I scripts/ptp-perf-report.py ptp-perf-YYYYMMDDTHHMMSSZ --mean-judge-noise 3.0 --judge2
 ```
+
+`--mean-judge-noise` is step 1's TDEV at one reading for the mean (3.0 ns
+on the Pi 5). The split-half figure overstates a full mean reading's
+noise there.
 
 For each configuration, pooled over its runs after the first 120 s
 (`--settle S` changes it): n, median, p99, p99.9 and largest |offset|,
