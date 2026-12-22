@@ -206,12 +206,12 @@ evidence = ["test:am824_streams_are_sent_and_received_exact"]
 id = "5.5-d"
 level = "shall"
 feature = "No offset between the RTP clock and the reference clock"
-answer = "yes"
+answer = "partial"
 evidence = [
   "ci:SDPoker over every shape",
   "test:blocks_stay_192_frames_across_a_timestamp_wrap_and_at_extremes",
 ]
-note = "SDPoker reads the offset of one AM824 shape: 48 kHz, 1 ms, 2 sequences"
+note = "An offset of 0 is declared, which SDPoker reads in one AM824 shape (48 kHz, 1 ms, 2 sequences). That the timestamps of an AM824 stream keep to it is not tested, and no other device has received one"
 
 [[section.statement]]
 id = "5.5-e"

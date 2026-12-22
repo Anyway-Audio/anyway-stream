@@ -8,12 +8,12 @@ Self-assessed, for 0.1.0-beta.8. A standard without a statement has not been gon
 
 | Standard | As delivered | Under strict | Statement |
 |---|---|---|---|
-| IEEE 1588-2019 (with a-2023, b-2022, c-2024, d-2023, e-2024) | implements, with 7 departures and 22 open requirements | implements, with 3 departures and 21 open requirements | [ptp.md](ptp.md) |
+| IEEE 1588-2019 (with a-2023, b-2022, c-2024, d-2023, e-2024) | implements, with 7 departures and 38 open requirements | implements, with 3 departures and 37 open requirements | [ptp.md](ptp.md) |
 | AES67-2023 (PTP on the IEEE 1588-2019 basis) | implements, with 16 departures and 4 open requirements | implements, with 8 departures and 3 open requirements | [aes67.md](aes67.md) |
 | SMPTE ST 2059-2:2021 | implements, with 8 departures and 8 open requirements | implements, with 4 departures and 8 open requirements | [st2059-2.md](st2059-2.md) |
 | SMPTE ST 2110-10:2022 | implements, with 10 departures and 4 open requirements | implements, with 5 departures and 4 open requirements | [st2110-10.md](st2110-10.md) |
 | SMPTE ST 2110-30:2025 | implements, with 18 departures and 4 open requirements | implements, with 9 departures and 4 open requirements | [st2110-30.md](st2110-30.md) |
-| SMPTE ST 2110-31:2022 | implements, with 10 departures and 5 open requirements | implements, with 5 departures and 5 open requirements | [st2110-31.md](st2110-31.md) |
+| SMPTE ST 2110-31:2022 | implements, with 10 departures and 6 open requirements | implements, with 5 departures and 6 open requirements | [st2110-31.md](st2110-31.md) |
 | SMPTE ST 2022-7:2019 | implements, with 0 departures and 2 open requirements | implements, with 0 departures and 2 open requirements | [st2022-7.md](st2022-7.md) |
 | RFC 6762, RFC 6763 | no claim | no claim | none yet |
 | RFC 2974 | no claim | no claim | none yet |

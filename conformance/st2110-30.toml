@@ -50,10 +50,11 @@ level = "shall"
 feature = "The media clock and the RTP clock run at the sampling rate, with an offset of zero"
 answer = "yes"
 evidence = [
-  "test:frames_and_time_agree",
+  "hardware:docs/hardware-results.md#tried-against-hardware a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels",
   "base:anyway-stream-proto l16_and_l24_writer_text_is_unchanged",
   "ci:SDPoker over every shape",
 ]
+note = "A Dante AVIO played a stream sent so for five minutes, a clean tone with no breaks. SDPoker and the unit test read only what is declared"
 
 [[section.statement]]
 id = "6.1-b"

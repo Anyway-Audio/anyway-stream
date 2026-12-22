@@ -95,12 +95,12 @@ evidence = [
 id = "7.5.2-a"
 level = "shall"
 feature = "The clock identity is unique in the network"
-answer = "yes"
+answer = "partial"
 evidence = [
   "test:two_clocks_on_one_card_never_share_an_identity",
   "test:a_twin_makes_a_clock_take_a_new_identity_once",
 ]
-note = "40 bits hashed from the card's address, or drawn at random. A clash that is heard stops this clock serving, and one it made itself is changed"
+note = "Made likely, not made sure: 40 bits hashed from the card's address, or drawn at random. A clash that is heard stops this clock serving, and an identity it made itself is changed"
 
 [[section.statement]]
 id = "7.5.2-b"
@@ -157,7 +157,13 @@ level = "shall"
 feature = "priority1 can be set from 0 to 255"
 answer = "yes"
 evidence = ["test:a_serving_clock_announces_a_new_priority1_at_the_next_poll"]
-note = "priority2 is fixed: 128 when serving"
+
+[[section.statement]]
+id = "7.6.2.4-a"
+level = "shall"
+feature = "priority2 can be set from 0 to 255"
+answer = "no"
+note = "It is 128 when serving, and no flag or setting changes it"
 
 [[section.statement]]
 id = "7.6.2.5-a"
@@ -219,11 +225,96 @@ evidence = [
 ]
 
 [[section.statement]]
+id = "9.4-c"
+level = "shall"
+feature = "A leap second is announced ahead, when it is known"
+answer = "no"
+note = "leap59 and leap61 are always false. One that the system's time service knows of is not read"
+
+[[section.statement]]
+id = "9.4-d"
+level = "shall"
+feature = "The UTC offset changes within two Announce intervals of a leap second"
+answer = "unverified"
+note = "No test takes a clock through a leap second"
+
+[[section.statement]]
 id = "8.2.5.2-a"
 level = "shall"
 feature = "manufacturerIdentity is an OUI or CID the manufacturer owns"
 answer = "no"
 departures = ["ptp.manufacturer-identity"]
+
+[[section]]
+clause = "7.3.7, 7.4.2, 8, 12"
+title = "Numbering, data sets and synchronizing"
+
+[[section.statement]]
+id = "7.3.7-a"
+level = "shall"
+feature = "Each kind of message has a numbering of its own, going up by one"
+answer = "unverified"
+evidence = ["code:crates/anyway-stream/src/ordinary_clock.rs"]
+note = "No test reads the numbers off in order"
+
+[[section.statement]]
+id = "7.4.2-a"
+level = "shall"
+feature = "A path's asymmetry is the configured value, or 0"
+answer = "yes"
+value = "0; it cannot be set"
+evidence = ["test:locks_exactly_on_a_clean_link"]
+note = "So a path that is slower one way puts the clock off by half the difference"
+
+[[section.statement]]
+id = "7.6.4-a"
+level = "shall"
+feature = "The parent's statistics are marked as not measured"
+answer = "unverified"
+evidence = ["code:crates/anyway-stream/src/ordinary_clock.rs"]
+note = "The code marks them so; the test reads the values and not the mark"
+
+[[section.statement]]
+id = "8.1.4.4-a"
+level = "shall"
+feature = "What can be configured can be written by management"
+answer = "no"
+note = "Management only reads. Settings are made by flags, and priority1 from a program while the clock runs"
+
+[[section.statement]]
+id = "8.2-a"
+level = "shall"
+feature = "The data sets hold what the clock is and does"
+answer = "partial"
+evidence = [
+  "test:management_reads_the_data_sets_of_a_follower_and_of_a_master",
+  "ci-test:pmc_reads_a_serving_clock in PTP management, against linuxptp's pmc",
+  "ci-test:pmc_reads_an_st_2059_2_follower in PTP management, against linuxptp's pmc",
+]
+note = "The default, parent and port data sets, stepsRemoved and the path delay are read back; the offset from the master is given and no test checks it"
+
+[[section.statement]]
+id = "9.3.5-a"
+level = "shall"
+feature = "They follow a change of role or of master"
+answer = "partial"
+evidence = [
+  "test:management_reads_the_data_sets_of_a_follower_and_of_a_master",
+  "test:the_utc_offset_announced_is_configured_or_the_leaders",
+]
+note = "Shown for the parent, stepsRemoved and the UTC offset. The rest of the time properties come from the master's Announce, and no test has them differ from this clock's own"
+
+[[section.statement]]
+id = "12.1-a"
+level = "shall"
+feature = "A clock that follows is kept to its master's time"
+answer = "yes"
+evidence = [
+  "test:locks_exactly_on_a_clean_link",
+  "ci-test:a_follower_locks_to_a_served_clock_within_10_s in PTP between two processes, on loopback",
+  "hardware:docs/hardware-results.md#tried-against-hardware a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels",
+]
+note = "As a time worked out from the machine's own counter. The system clock is not moved, but by `anyway ptp sys`"
 
 [[section]]
 clause = "9.2"
@@ -236,7 +327,7 @@ feature = "The state machine of figure 30, or of figure 31 for a clock that only
 answer = "partial"
 evidence = ["test:alone_it_listens_then_becomes_grandmaster"]
 departures = ["ptp.port-states"]
-note = "It has listening, serving and following"
+note = "It has listening, serving and following. There is no FAULTY and no DISABLED state either: a port whose network is gone sends nothing and tries again"
 
 [[section.statement]]
 id = "9.2.2-a"
@@ -289,6 +380,14 @@ level = "shall"
 feature = "Records of masters weighed and not chosen are deleted"
 answer = "no"
 note = "They are kept, up to 16 for 64 s, so that the next best is followed at once when a master goes. No setting changes it"
+
+[[section.statement]]
+id = "9.5.3-a"
+level = "shall"
+feature = "An Announce from a new master is discarded when the list is full"
+answer = "no"
+evidence = ["test:a_flood_of_new_identities_does_not_push_out_a_qualified_backup"]
+note = "It takes the place of the one heard longest ago that has not qualified, so that a flood of names does not fill the list for good"
 
 [[section.statement]]
 id = "9.3.2.3-b"
@@ -386,6 +485,21 @@ clause = "9.5"
 title = "Messages"
 
 [[section.statement]]
+id = "9.5.1-a"
+level = "shall"
+feature = "Requests to send are carried out in order, and changes are made whole"
+answer = "unverified"
+note = "No test asks for either"
+
+[[section.statement]]
+id = "9.5.2.2-a"
+level = "shall"
+feature = "Its own messages, heard again, are ignored"
+answer = "partial"
+evidence = ["test:our_own_announce_heard_three_times_is_no_clash"]
+note = "Shown for Announces, which are also watched for a clash of identities. The code drops the others by their sender; no test sends one back"
+
+[[section.statement]]
 id = "9.5.4-a"
 level = "shall"
 feature = "Sync, Follow_Up and Delay_Resp are taken from the master only"
@@ -425,6 +539,47 @@ evidence = [
   "test:what_a_master_sends_is_well_formed",
   "test:a_slow_sync_send_still_gets_its_follow_up_with_the_software_time",
 ]
+
+[[section.statement]]
+id = "9.5.9-c"
+level = "shall"
+feature = "A two-step Sync has an origin time of 0, or near the truth, and a correction of 0"
+answer = "partial"
+evidence = ["test:what_a_master_sends_is_well_formed"]
+note = "The origin is 0; no test reads the correction"
+
+[[section.statement]]
+id = "9.5.10-a"
+level = "shall"
+feature = "The Follow_Up goes before the next Sync"
+answer = "unverified"
+note = "No test looks at their order on the network"
+
+[[section.statement]]
+id = "9.5.11.1-a"
+level = "shall"
+feature = "Delay_Req only while following, and by multicast"
+answer = "yes"
+evidence = [
+  "ci-test:the_system_clock_s_follower_only_ever_sends_delay_requests in PTP between two processes, on loopback",
+  "ci:PTP, RTP, SAP and IGMP over the pair",
+]
+note = "Nothing is sent while no master is heard; where they go is read off a veth pair"
+
+[[section.statement]]
+id = "9.5.6-a"
+level = "shall"
+feature = "Delay_Req is answered only while serving"
+answer = "unverified"
+note = "No test asks a clock that follows"
+
+[[section.statement]]
+id = "9.5.7-a"
+level = "shall"
+feature = "A Delay_Resp is taken only if it answers this clock's own request"
+answer = "unverified"
+evidence = ["code:crates/anyway-stream/src/follower.rs"]
+note = "The code compares requester and number; no test sends one meant for another"
 
 [[section.statement]]
 id = "9.5.11-a"
@@ -498,6 +653,17 @@ evidence = [
 ]
 note = "Against linuxptp in a network namespace, never on a wire"
 
+[[section.statement]]
+id = "11.4.3-a"
+level = "shall"
+feature = "Two answers to one peer delay request are dealt with"
+answer = "yes"
+value = "neither is used, nor any until 16 requests in a row have one answer"
+evidence = [
+  "test:a_persistent_second_responder_is_kept_out_of_the_filter",
+  "test:a_known_second_responder_alone_after_a_hold_is_held_again",
+]
+
 [[section]]
 clause = "13"
 title = "Message formats"
@@ -505,7 +671,7 @@ title = "Message formats"
 [[section.statement]]
 id = "13.3-a"
 level = "shall"
-feature = "Header fields: lengths, flags, correction, numbering, logMessageInterval, reserved fields at 0"
+feature = "Header fields as sent: version, length, flags, logMessageInterval, reserved fields at 0"
 answer = "yes"
 evidence = [
   "test:every_field_sent_is_as_its_edition_asks",
@@ -518,6 +684,13 @@ level = "shall"
 feature = "The unicast flag is set on unicast messages"
 answer = "yes"
 evidence = ["test:a_unicast_delay_resp_carries_the_unicast_flag_and_a_multicast_one_does_not"]
+
+[[section.statement]]
+id = "13.3-c"
+level = "shall"
+feature = "Fields that are obsolete or reserved are ignored when read"
+answer = "unverified"
+note = "No test sends one that is not 0"
 
 [[section.statement]]
 id = "13.5-a"
@@ -601,6 +774,14 @@ evidence = [
 ]
 
 [[section.statement]]
+id = "C.3-b"
+level = "shall"
+feature = "Peer delay messages do not leave the link: a time to live of 1"
+answer = "yes"
+evidence = ["ci:PTP, RTP, SAP and IGMP over the pair"]
+note = "Every PTP message has it"
+
+[[section.statement]]
 id = "C.5-a"
 level = "should"
 feature = "Event messages carry the highest class selector"
@@ -612,8 +793,15 @@ note = "They carry 46, which AES67 and ST 2059-2 ask for"
 id = "C.6-a"
 level = "shall"
 feature = "No IPv4 options"
-answer = "unverified"
-note = "The code sets none; no capture has been read for them"
+answer = "yes"
+evidence = ["ci:PTP, RTP, SAP and IGMP over the pair"]
+
+[[section.statement]]
+id = "C.7-a"
+level = "shall"
+feature = "An address given in a data set has the four octets of IPv4"
+answer = "yes"
+evidence = ["test:every_data_set_and_the_clock_description_are_answered"]
 
 [[section]]
 clause = "Annex I"

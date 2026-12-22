@@ -296,9 +296,11 @@ level = "shall"
 feature = "An offset of zero between the RTP clock and the reference clock"
 answer = "yes"
 evidence = [
+  "hardware:docs/hardware-results.md#tried-against-hardware a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels",
   "base:anyway-stream-proto l16_and_l24_writer_text_is_unchanged",
   "ci:SDPoker over every shape",
 ]
+note = "As 6.1-a of [st2110-30.md](st2110-30.md): a Dante AVIO played a stream sent so"
 
 [[section.statement]]
 id = "7.4-a"

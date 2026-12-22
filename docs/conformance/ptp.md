@@ -8,10 +8,10 @@ Self-assessed: no outside body has tested or certified it. Clause numbers and st
 
 ## The claim
 
-- **As delivered:** Anyway Stream implements IEEE 1588-2019 (with a-2023, b-2022, c-2024, d-2023, e-2024), with these departures: the 7 in force below, and 22 open requirements, and no list here of all the standard asks.
-- **Under `--conformance ptp=strict`:** Anyway Stream implements IEEE 1588-2019 (with a-2023, b-2022, c-2024, d-2023, e-2024), with these departures: the 3 in force below, and 21 open requirements, and no list here of all the standard asks.
-- **Answers, as delivered:** 66 in all: 4 No, 7 Not verified, 12 Partial, 41 Yes, 2 information only.
-- **Evidence, as delivered:** 62 distinct pieces (tests, CI steps, records). The most requirements that rest on one alone: 2; over 8 would leave them open.
+- **As delivered:** Anyway Stream implements IEEE 1588-2019 (with a-2023, b-2022, c-2024, d-2023, e-2024), with these departures: the 7 in force below, and 38 open requirements, and no list here of all the standard asks.
+- **Under `--conformance ptp=strict`:** Anyway Stream implements IEEE 1588-2019 (with a-2023, b-2022, c-2024, d-2023, e-2024), with these departures: the 3 in force below, and 37 open requirements, and no list here of all the standard asks.
+- **Answers, as delivered:** 88 in all: 8 No, 14 Not verified, 17 Partial, 47 Yes, 2 information only.
+- **Evidence, as delivered:** 64 distinct pieces (tests, CI steps, records). The most requirements that rest on one alone: 2; over 8 would leave them open.
 - **Checked for:** 0.1.0-beta.8
 - **Covers:** the PTP clock of `anyway ptp`, `anyway receive` and `anyway send`, and the library under them. It follows, and it serves on a wired link when it is the best clock.
 - **Leaves out:** `anyway ptp sys`, the programs for a card's clock (`anyway phc`), and `anyway card`, which takes no profile but the delivered one.
@@ -53,8 +53,8 @@ Off as delivered: each departs only when its switch is used.
 
 ## Open requirements
 
-- Requirements that bind as delivered and are not answered yes on evidence: 7.5.2-b (partial), 7.3.4-a (partial), 7.6.2.8-a (partial), 9.4-a (partial), 8.2.5.2-a (no), 9.2.5-a (partial), 9.2.6.9-a (not verified), 9.2.6.12-a (partial), 9.2.6.12-b (partial), 9.3.2.3-a (no), 9.3.2.3-b (partial), 9.3.2.4-a (no), 9.3.3-a (partial), 9.5.8-a (not verified), 9.5.9-a (not verified), 9.5.11-a (partial), C.6-a (not verified), I.3.2-c (partial), I.3.2-e (not verified), I.3.3-a (no), I.3.4-a (not verified), I.3.4-b (not verified).
-- Requirements that bind under strict and are not answered yes on evidence: 7.5.2-b (partial), 7.3.4-a (partial), 7.6.2.8-a (partial), 9.4-a (partial), 8.2.5.2-a (no), 9.2.5-a (partial), 9.2.6.9-a (not verified), 9.2.6.12-a (partial), 9.2.6.12-b (partial), 9.3.2.3-a (no), 9.3.2.3-b (partial), 9.3.3-a (partial), 9.5.8-a (not verified), 9.5.9-a (not verified), 9.5.11-a (partial), C.6-a (not verified), I.3.2-c (partial), I.3.2-e (not verified), I.3.3-a (no), I.3.4-a (not verified), I.3.4-b (not verified).
+- Requirements that bind as delivered and are not answered yes on evidence: 7.5.2-a (partial), 7.5.2-b (partial), 7.3.4-a (partial), 7.6.2.4-a (no), 7.6.2.8-a (partial), 9.4-a (partial), 9.4-c (no), 9.4-d (not verified), 8.2.5.2-a (no), 7.3.7-a (not verified), 7.6.4-a (not verified), 8.1.4.4-a (no), 8.2-a (partial), 9.3.5-a (partial), 9.2.5-a (partial), 9.2.6.9-a (not verified), 9.2.6.12-a (partial), 9.2.6.12-b (partial), 9.3.2.3-a (no), 9.5.3-a (no), 9.3.2.3-b (partial), 9.3.2.4-a (no), 9.3.3-a (partial), 9.5.1-a (not verified), 9.5.2.2-a (partial), 9.5.8-a (not verified), 9.5.9-a (not verified), 9.5.9-c (partial), 9.5.10-a (not verified), 9.5.6-a (not verified), 9.5.7-a (not verified), 9.5.11-a (partial), 13.3-c (not verified), I.3.2-c (partial), I.3.2-e (not verified), I.3.3-a (no), I.3.4-a (not verified), I.3.4-b (not verified).
+- Requirements that bind under strict and are not answered yes on evidence: 7.5.2-a (partial), 7.5.2-b (partial), 7.3.4-a (partial), 7.6.2.4-a (no), 7.6.2.8-a (partial), 9.4-a (partial), 9.4-c (no), 9.4-d (not verified), 8.2.5.2-a (no), 7.3.7-a (not verified), 7.6.4-a (not verified), 8.1.4.4-a (no), 8.2-a (partial), 9.3.5-a (partial), 9.2.5-a (partial), 9.2.6.9-a (not verified), 9.2.6.12-a (partial), 9.2.6.12-b (partial), 9.3.2.3-a (no), 9.5.3-a (no), 9.3.2.3-b (partial), 9.3.3-a (partial), 9.5.1-a (not verified), 9.5.2.2-a (partial), 9.5.8-a (not verified), 9.5.9-a (not verified), 9.5.9-c (partial), 9.5.10-a (not verified), 9.5.6-a (not verified), 9.5.7-a (not verified), 9.5.11-a (partial), 13.3-c (not verified), I.3.2-c (partial), I.3.2-e (not verified), I.3.3-a (no), I.3.4-a (not verified), I.3.4-b (not verified).
 
 ## Identification
 
@@ -81,7 +81,7 @@ Off as delivered: each departs only when its switch is used.
 |---|---|---|---|---|---|---|
 | 7.1.2-a | Only messages of its own domain and sdoId are used | shall | Yes | Yes | test `other_domains_are_not_heard`; test `messages_of_another_sdo_or_marked_alternate_master_are_not_used` |  |
 | 7.1.4-a | The domain is 0 to 127 | shall | Yes | Yes | test `the_aes67_profile_refuses_the_reserved_domains_128_to_255`; test `the_options_start_refuses_the_reserved_domains_128_to_255` |  |
-| 7.5.2-a | The clock identity is unique in the network | shall | Yes | Yes | test `two_clocks_on_one_card_never_share_an_identity`; test `a_twin_makes_a_clock_take_a_new_identity_once` | 40 bits hashed from the card's address, or drawn at random. A clash that is heard stops this clock serving, and one it made itself is changed |
+| 7.5.2-a | The clock identity is unique in the network | shall | Partial | Partial | test `two_clocks_on_one_card_never_share_an_identity`; test `a_twin_makes_a_clock_take_a_new_identity_once` | Made likely, not made sure: 40 bits hashed from the card's address, or drawn at random. A clash that is heard stops this clock serving, and an identity it made itself is changed |
 | 7.5.2-b | Its first three octets are an OUI or a CID, and it is built by one of the two ways given | shall | Partial | Partial | test `a_run_unique_identity_is_an_eli_on_the_administrator_cid` | An Administrator CID of IEEE 802-2024 8.4.4.1, five octets of ours after it. That such a CID meets this clause is our own reading; the IEEE has not confirmed it. `--clock-id` takes any value |
 | 7.5.2.3-a | The port number is 1 to FFFE | shall | Yes | Yes | test `pmc_reads_a_serving_clock` (CI step "PTP management, against linuxptp's pmc") | **1** |
 | 7.5.4-a | PTP version 2.1 | shall | Yes | Yes | test `every_field_sent_is_as_its_edition_asks`; test `the_default_is_ieee_1588_2019` | `--ptp-minor-version 0` sends 2.0 for older devices |
@@ -92,20 +92,35 @@ Off as delivered: each departs only when its switch is used.
 | Statement | Feature | Level | As delivered | Under strict | Evidence | Departures and notes |
 |---|---|---|---|---|---|---|
 | 7.3.4-a | Timestamps are of the moment a message passes the network port, the delays inside corrected | shall | Partial | Partial | test `the_map_converts_both_ways_and_measures_the_rate` | By the card's own clock where Linux and the card offer it; elsewhere, and always on macOS and Windows, by software, with nothing taken off for the path through the machine |
-| 7.6.2-a | priority1 can be set from 0 to 255 | shall | Yes | Yes | test `a_serving_clock_announces_a_new_priority1_at_the_next_poll` | priority2 is fixed: 128 when serving |
+| 7.6.2-a | priority1 can be set from 0 to 255 | shall | Yes | Yes | test `a_serving_clock_announces_a_new_priority1_at_the_next_poll` |  |
+| 7.6.2.4-a | priority2 can be set from 0 to 255 | shall | No | No |  | It is 128 when serving, and no flag or setting changes it |
 | 7.6.2.5-a | clockClass 248 with no reference, 255 for a clock that only follows | shall | Yes | Yes | test `pmc_reads_a_serving_clock` (CI step "PTP management, against linuxptp's pmc"); test `a_slave_only_clock_reports_class_255_and_never_announces` |  |
 | 7.6.2.6-a | clockAccuracy says unknown when nothing better is known | shall | Yes | Yes | test `pmc_reads_a_serving_clock` (CI step "PTP management, against linuxptp's pmc") |  |
 | 7.6.3-a | offsetScaledLogVariance is FFFF until measured, and then in the standard's scale | shall | Yes | Yes | test `nothing_is_stated_until_measured_and_small_changes_are_held`; test `the_representation_is_the_standards` | In simulation; no machine's figure has been checked against an instrument |
 | 7.6.2.8-a | timeSource names the real source | shall | Partial | Partial | test `pmc_reads_a_serving_clock` (CI step "PTP management, against linuxptp's pmc") | `ptp.time-source`. Right for a clock running free, wrong for one that NTP keeps |
 | 9.4-a | currentUtcOffsetValid only when the offset comes from a primary reference | shall | Partial | Partial | test `an_offset_not_known_is_never_announced_as_valid`; test `the_utc_offset_validity_follows_the_host_as_it_changes` | `ptp.time-source`. Set when a time service keeps the system clock and the offset is known |
 | 9.4-b | The PTP timescale is marked, and traceable flags are false without a primary reference | shall | Yes | Yes | test `pmc_reads_a_serving_clock` (CI step "PTP management, against linuxptp's pmc"); test `what_a_master_sends_is_well_formed` |  |
+| 9.4-c | A leap second is announced ahead, when it is known | shall | No | No |  | leap59 and leap61 are always false. One that the system's time service knows of is not read |
+| 9.4-d | The UTC offset changes within two Announce intervals of a leap second | shall | Not verified | Not verified |  | No test takes a clock through a leap second |
 | 8.2.5.2-a | manufacturerIdentity is an OUI or CID the manufacturer owns | shall | No | No |  | `ptp.manufacturer-identity` |
+
+### 7.3.7, 7.4.2, 8, 12 Numbering, data sets and synchronizing
+
+| Statement | Feature | Level | As delivered | Under strict | Evidence | Departures and notes |
+|---|---|---|---|---|---|---|
+| 7.3.7-a | Each kind of message has a numbering of its own, going up by one | shall | Not verified | Not verified | code `crates/anyway-stream/src/ordinary_clock.rs` | No test reads the numbers off in order |
+| 7.4.2-a | A path's asymmetry is the configured value, or 0 | shall | Yes | Yes | test `locks_exactly_on_a_clean_link` | **0; it cannot be set**. So a path that is slower one way puts the clock off by half the difference |
+| 7.6.4-a | The parent's statistics are marked as not measured | shall | Not verified | Not verified | code `crates/anyway-stream/src/ordinary_clock.rs` | The code marks them so; the test reads the values and not the mark |
+| 8.1.4.4-a | What can be configured can be written by management | shall | No | No |  | Management only reads. Settings are made by flags, and priority1 from a program while the clock runs |
+| 8.2-a | The data sets hold what the clock is and does | shall | Partial | Partial | test `management_reads_the_data_sets_of_a_follower_and_of_a_master`; test `pmc_reads_a_serving_clock` (CI step "PTP management, against linuxptp's pmc"); test `pmc_reads_an_st_2059_2_follower` (CI step "PTP management, against linuxptp's pmc") | The default, parent and port data sets, stepsRemoved and the path delay are read back; the offset from the master is given and no test checks it |
+| 9.3.5-a | They follow a change of role or of master | shall | Partial | Partial | test `management_reads_the_data_sets_of_a_follower_and_of_a_master`; test `the_utc_offset_announced_is_configured_or_the_leaders` | Shown for the parent, stepsRemoved and the UTC offset. The rest of the time properties come from the master's Announce, and no test has them differ from this clock's own |
+| 12.1-a | A clock that follows is kept to its master's time | shall | Yes | Yes | test `locks_exactly_on_a_clean_link`; test `a_follower_locks_to_a_served_clock_within_10_s` (CI step "PTP between two processes, on loopback"); hardware: a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (`docs/hardware-results.md#tried-against-hardware`) | As a time worked out from the machine's own counter. The system clock is not moved, but by `anyway ptp sys` |
 
 ### 9.2 The port's states
 
 | Statement | Feature | Level | As delivered | Under strict | Evidence | Departures and notes |
 |---|---|---|---|---|---|---|
-| 9.2.5-a | The state machine of figure 30, or of figure 31 for a clock that only follows | shall | Partial | Partial | test `alone_it_listens_then_becomes_grandmaster` | `ptp.port-states`. It has listening, serving and following |
+| 9.2.5-a | The state machine of figure 30, or of figure 31 for a clock that only follows | shall | Partial | Partial | test `alone_it_listens_then_becomes_grandmaster` | `ptp.port-states`. It has listening, serving and following. There is no FAULTY and no DISABLED state either: a port whose network is gone sends nothing and tries again |
 | 9.2.2-a | A clock that only follows never serves | shall | Yes | Yes | test `a_follow_only_clock_never_becomes_master`; test `a_slave_only_clock_reports_class_255_and_never_announces` |  |
 | 9.2.6.9-a | A state decision at least once an Announce interval | shall | Not verified | Not verified |  | A decision is made at each Announce that arrives and at each pass of the clock, every 2 ms; no test measures it |
 | 9.2.6.12-a | The receipt timeout is announceReceiptTimeout of its own Announce intervals, and a random part of up to one more | shall | Partial | Partial | test `the_aes67_follower_keeps_four_intervals_and_its_6_s_floor_with_a_random_part`; test `under_the_annex_a_defaults_a_master_is_lost_three_stated_intervals_after` | The random part is there. The interval is the one the master states, as the option of 17.8 has it, and that option cannot be turned off (I.3.3-a). As delivered there is also a floor of 6 s, and long gaps lengthen it. In every mode a clock that starts listens for 6 s at least before it serves |
@@ -116,6 +131,7 @@ Off as delivered: each departs only when its switch is used.
 | Statement | Feature | Level | As delivered | Under strict | Evidence | Departures and notes |
 |---|---|---|---|---|---|---|
 | 9.3.2.3-a | Records of masters weighed and not chosen are deleted | shall | No | No |  | They are kept, up to 16 for 64 s, so that the next best is followed at once when a master goes. No setting changes it |
+| 9.5.3-a | An Announce from a new master is discarded when the list is full | shall | No | No | test `a_flood_of_new_identities_does_not_push_out_a_qualified_backup` | It takes the place of the one heard longest ago that has not qualified, so that a flood of names does not fill the list for good |
 | 9.3.2.3-b | Every qualified master is weighed | shall | Partial | Partial | test `the_best_of_several_qualified_masters_is_found_pairwise` | A better master that has qualified waits for its first Sync before it is followed, and one that announces and sends no Sync is left out of the choice for 10 to 60 s while another is known |
 | 9.3.2.4-a | A master qualifies within a window of four Announce intervals | shall | No | Yes | test `under_the_annex_a_defaults_the_window_is_four_stated_intervals`; test `the_qualification_window_is_four_stated_intervals_without_a_floor` | `ptp.foreign-window-floor`. Under strict, four of the intervals the master states (17.8) |
 | 9.3.2.4-b | Room for at least five masters | shall | Yes | Yes | test `a_flood_of_new_identities_does_not_push_out_a_qualified_backup` | **16** |
@@ -129,11 +145,18 @@ Off as delivered: each departs only when its switch is used.
 
 | Statement | Feature | Level | As delivered | Under strict | Evidence | Departures and notes |
 |---|---|---|---|---|---|---|
+| 9.5.1-a | Requests to send are carried out in order, and changes are made whole | shall | Not verified | Not verified |  | No test asks for either |
+| 9.5.2.2-a | Its own messages, heard again, are ignored | shall | Partial | Partial | test `our_own_announce_heard_three_times_is_no_clash` | Shown for Announces, which are also watched for a clash of identities. The code drops the others by their sender; no test sends one back |
 | 9.5.4-a | Sync, Follow_Up and Delay_Resp are taken from the master only | shall | Yes | Yes | test `ignores_other_domains_and_lesser_masters` |  |
 | 9.5.5-a | A Follow_Up is matched to its Sync by sender and number | shall | Yes | Yes | test `a_follow_up_read_before_its_sync_is_used`; test `forgeries_timed_into_the_gap_between_sync_and_follow_up_lose_nothing` |  |
 | 9.5.8-a | Announces go at the stated interval: the mean, and 9 in 10, within 30 % | shall | Not verified | Not verified |  | The rate is seen on loopback (`strict_announces_the_annex_a_values`); the spread of the intervals has not been measured |
 | 9.5.9-a | The same for Syncs | shall | Not verified | Not verified |  | The number sent is counted in simulation; the intervals have not been measured |
 | 9.5.9-b | A two-step Sync has its Follow_Up, with the time it left | shall | Yes | Yes | test `what_a_master_sends_is_well_formed`; test `a_slow_sync_send_still_gets_its_follow_up_with_the_software_time` |  |
+| 9.5.9-c | A two-step Sync has an origin time of 0, or near the truth, and a correction of 0 | shall | Partial | Partial | test `what_a_master_sends_is_well_formed` | The origin is 0; no test reads the correction |
+| 9.5.10-a | The Follow_Up goes before the next Sync | shall | Not verified | Not verified |  | No test looks at their order on the network |
+| 9.5.11.1-a | Delay_Req only while following, and by multicast | shall | Yes | Yes | test `the_system_clock_s_follower_only_ever_sends_delay_requests` (CI step "PTP between two processes, on loopback"); CI step "PTP, RTP, SAP and IGMP over the pair" | Nothing is sent while no master is heard; where they go is read off a veth pair |
+| 9.5.6-a | Delay_Req is answered only while serving | shall | Not verified | Not verified |  | No test asks a clock that follows |
+| 9.5.7-a | A Delay_Resp is taken only if it answers this clock's own request | shall | Not verified | Not verified | code `crates/anyway-stream/src/follower.rs` | The code compares requester and number; no test sends one meant for another |
 | 9.5.11-a | Delay_Req no more often, on average, than the master allows | shall | Partial | Partial | test `delay_reqs_are_spaced_irregularly_with_the_stated_interval_as_the_mean`; test `a_master_allowing_one_delay_req_in_32_s_is_asked_no_more_often` | Kept once a path delay is held. Until the first answer comes it asks every second, also of a master that allows fewer |
 | 9.5.11-b | At random moments, evenly spread from 0 to twice the interval | shall | Yes | Yes | test `delay_req_waits_are_drawn_uniformly_from_0_to_twice_the_interval` | Sent on a pass every 2 ms, fine enough for Syncs down to logSyncInterval -4; at -5 to -7, outside these profiles, it is coarser than asked |
 | 9.5.12-a | Delay_Req is answered with its arrival time, by multicast or unicast as it came | shall | Yes | Yes | test `what_a_master_sends_is_well_formed`; test `a_unicast_delay_req_is_answered_unicast`; test `delay_reqs_at_128_a_second_are_all_answered` | Past 256 a second for one follower they are refused and counted |
@@ -145,13 +168,15 @@ Off as delivered: each departs only when its switch is used.
 | 11.2-a | The offset, from one-step and two-step Syncs, corrections counted | shall | Yes | Yes | test `locks_exactly_on_a_clean_link`; test `a_follower_locks_to_a_grandmaster_and_measures_the_path`; hardware: a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (`docs/hardware-results.md#tried-against-hardware`) | `ptp.step-guard`. One-step in simulation only. No boundary or transparent clock has been in the path |
 | 11.3-a | The delay request-response mechanism | shall | Yes | Yes | test `a_follower_locks_to_a_grandmaster_and_measures_the_path`; test `a_follower_locks_to_a_served_clock_within_10_s` (CI step "PTP between two processes, on loopback"); hardware: a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (`docs/hardware-results.md#tried-against-hardware`) |  |
 | 11.4-a | The peer delay mechanism, where it is chosen | shall | Yes | Yes | test `a_two_step_answer_gives_the_link_delay`; test `the_answer_copies_sequence_domain_requester_and_correction`; test `ptp4l_serving_and_this_clock_following_measure_each_other` (CI step "PTP peer delay, against linuxptp's ptp4l"); test `this_clock_serving_and_ptp4l_following_measure_each_other` (CI step "PTP peer delay, against linuxptp's ptp4l") | Against linuxptp in a network namespace, never on a wire |
+| 11.4.3-a | Two answers to one peer delay request are dealt with | shall | Yes | Yes | test `a_persistent_second_responder_is_kept_out_of_the_filter`; test `a_known_second_responder_alone_after_a_hold_is_held_again` | **neither is used, nor any until 16 requests in a row have one answer** |
 
 ### 13 Message formats
 
 | Statement | Feature | Level | As delivered | Under strict | Evidence | Departures and notes |
 |---|---|---|---|---|---|---|
-| 13.3-a | Header fields: lengths, flags, correction, numbering, logMessageInterval, reserved fields at 0 | shall | Yes | Yes | test `every_field_sent_is_as_its_edition_asks`; test `what_a_master_sends_is_well_formed` |  |
+| 13.3-a | Header fields as sent: version, length, flags, logMessageInterval, reserved fields at 0 | shall | Yes | Yes | test `every_field_sent_is_as_its_edition_asks`; test `what_a_master_sends_is_well_formed` |  |
 | 13.3-b | The unicast flag is set on unicast messages | shall | Yes | Yes | test `a_unicast_delay_resp_carries_the_unicast_flag_and_a_multicast_one_does_not` |  |
+| 13.3-c | Fields that are obsolete or reserved are ignored when read | shall | Not verified | Not verified |  | No test sends one that is not 0 |
 | 13.5-a | The bodies of Announce, Sync, Follow_Up, Delay_Req and Delay_Resp | shall | Yes | Yes | test `sync_layout_matches_the_standard` (Anyway Base, `anyway-stream-proto`); test `this_clock_serving_and_ptp4l_following_measure_each_other` (CI step "PTP peer delay, against linuxptp's ptp4l"); hardware: a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (`docs/hardware-results.md#tried-against-hardware`) |  |
 | 13.9-a | The bodies of the peer delay messages | shall | Yes | Yes | test `peer_delay_layouts_match_the_standard` (Anyway Base, `anyway-stream-proto`); test `ptp4l_serving_and_this_clock_following_measure_each_other` (CI step "PTP peer delay, against linuxptp's ptp4l") |  |
 
@@ -169,8 +194,10 @@ Off as delivered: each departs only when its switch is used.
 |---|---|---|---|---|---|---|
 | C.2-a | Ports 319 and 320, and a manager answered at the port it asked from | shall | Yes | Yes | CI step "PTP management, against linuxptp's pmc"; CI step "PTP peer delay, against linuxptp's ptp4l"; test `a_manager_on_any_port_gets_its_answer_on_that_port` |  |
 | C.3-a | Groups 224.0.1.129 and, for peer delay, 224.0.0.107 | shall | Yes | Yes | CI step "PTP management, against linuxptp's pmc"; CI step "PTP peer delay, against linuxptp's ptp4l"; test `what_a_p2p_port_sends_goes_to_the_peer_delay_group` |  |
+| C.3-b | Peer delay messages do not leave the link: a time to live of 1 | shall | Yes | Yes | CI step "PTP, RTP, SAP and IGMP over the pair" | Every PTP message has it |
 | C.5-a | Event messages carry the highest class selector | should | Partial | Partial | CI step "PTP, RTP, SAP and IGMP over the pair" | They carry 46, which AES67 and ST 2059-2 ask for |
-| C.6-a | No IPv4 options | shall | Not verified | Not verified |  | The code sets none; no capture has been read for them |
+| C.6-a | No IPv4 options | shall | Yes | Yes | CI step "PTP, RTP, SAP and IGMP over the pair" |  |
+| C.7-a | An address given in a data set has the four octets of IPv4 | shall | Yes | Yes | test `every_data_set_and_the_clock_description_are_answered` |  |
 
 ### Annex I The default profiles
 

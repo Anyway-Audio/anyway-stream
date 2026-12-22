@@ -201,6 +201,16 @@ note = "At most 8 a second. Until the first answer comes it asks every second, a
 [[section.statement]]
 id = "6.5.4-a"
 level = "shall"
+feature = "clockClass by table 5 of IEEE 1588-2008: 255 for a clock that only follows"
+answer = "yes"
+evidence = [
+  "ci-test:pmc_reads_an_st_2059_2_follower in PTP management, against linuxptp's pmc",
+  "test:a_slave_only_clock_reports_class_255_and_never_announces",
+]
+
+[[section.statement]]
+id = "6.5.4-b"
+level = "shall"
 feature = "A grandmaster's quality, averaging time and traceable flag"
 answer = "n/a"
 note = "It never serves under this profile"
@@ -300,6 +310,14 @@ level = "shall"
 feature = "A follower takes multicast"
 answer = "yes"
 evidence = ["ci-test:an_st_2059_2_follower_locks_in_domain_127_and_loses_the_master_after_3_to_4_announce_intervals in PTP between two processes, on loopback"]
+
+[[section.statement]]
+id = "6.10.2-a"
+level = "shall"
+feature = "In that mode, its Delay_Req goes by multicast"
+answer = "yes"
+evidence = ["ci:PTP, RTP, SAP and IGMP over the pair"]
+note = "Read off a veth pair under AES67's profile; where they go does not depend on the profile"
 
 [[section.statement]]
 id = "6.10.1-c"
