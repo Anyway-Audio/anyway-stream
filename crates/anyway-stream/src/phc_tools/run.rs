@@ -12,16 +12,21 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use anyway_ptp_servo::ServoKind;
+use anyway_ptp_servo::{ServoKind, StepPolicy};
 
 use super::gnss::{Edge, GnssConfig, GnssDiscipline, GnssStatus, PulseConfig};
 use super::linux::{self, ExttsChannel, RealtimeReader, SystemClock};
 use super::nmea::{self, LineReader, NmeaTime};
+use super::ptp_sys::{follow_only, Followed, Leader, PtpSys, PtpSysStatus};
 use super::sys::{system_minus_phc, Method, Reading, SysConfig, SysStatus, SysSync};
 use super::utc_offset::{Leap, LeapTable, UtcOffset, DEFAULT_LEAP_FILE};
 use super::{Action, Oscillator, Timescale};
+use crate::follower::LockState;
 use crate::net::local_now_ns;
+use crate::ordinary_clock::Role;
+use crate::ptp_service::{PtpConfig, PtpService};
 use crate::timestamping::linux::Phc;
+use crate::timestamping::Refusal as HardwareRefusal;
 use crate::timestamping::{PhcMap, StampClock};
 
 /// Opens `/dev/ptpN`, saying which on failure.
@@ -339,6 +344,96 @@ fn loose_refusal(enabled: linux::Enabled, pulses: &PulseConfig) -> Option<String
     })
 }
 
+/// Takes the system clock over for steering ([`SystemClock::take_over`]),
+/// saying what it needs when refused and what another program left being
+/// slewed. Shared by `anyway phc sys` and `anyway ptp sys`.
+fn take_over_system_clock(alongside: bool, note: &mut impl FnMut(&str)) -> io::Result<SystemClock> {
+    let clock = SystemClock;
+    let left = clock.take_over(alongside).map_err(|e| {
+        if e.kind() == io::ErrorKind::PermissionDenied {
+            refused("steering the system clock needs CAP_SYS_TIME (run as root)".into())
+        } else {
+            e
+        }
+    })?;
+    if left != 0 {
+        let after = clock.pending_offset_ns().unwrap_or(left);
+        note(&format!(
+            "the kernel was still slewing an offset of {left} ns another program left; \
+             cancelled (now {after} ns)"
+        ));
+    }
+    Ok(clock)
+}
+
+/// TAI − UTC at each reading's time, and the leap second armed in the
+/// kernel from the leap file when steering (`clock`): what `anyway phc
+/// sys` and `anyway ptp sys` share around their discipline.
+struct LeapKeeper<'a> {
+    utc: UtcOffsetSources,
+    timescale: Timescale,
+    /// The clock to arm, when steering.
+    clock: Option<&'a SystemClock>,
+    arming: LeapArming,
+    after_midnight: bool,
+}
+
+impl<'a> LeapKeeper<'a> {
+    fn new(utc: UtcOffsetSources, timescale: Timescale, clock: Option<&'a SystemClock>) -> Self {
+        LeapKeeper {
+            utc,
+            timescale,
+            clock,
+            arming: LeapArming::default(),
+            after_midnight: false,
+        }
+    }
+
+    /// TAI − UTC at `r`'s time, the kernel armed for a leap due (the
+    /// kernel makes the leap second itself).
+    fn at(&mut self, r: &Reading) -> io::Result<AtPhc> {
+        let at = self.utc.at_reading(r, self.timescale);
+        self.after_midnight = at.after_midnight;
+        if let Some(clock) = self.clock {
+            if let Some(set) = self.arming.next(at.leap, at.after_midnight) {
+                clock.set_leap(set)?;
+            }
+        }
+        Ok(at)
+    }
+
+    /// As the run ends: a leap this run armed is not left to be made a
+    /// day late.
+    fn finish(&mut self) {
+        if let (Some(clock), Some(set)) = (self.clock, self.arming.on_exit(self.after_midnight)) {
+            let _ = clock.set_leap(set);
+        }
+    }
+}
+
+/// Does what a discipline asked of the system clock.
+fn apply(clock: &SystemClock, actions: Vec<Action>) -> io::Result<()> {
+    for a in actions {
+        match a {
+            Action::Step(by) => clock.step_ns(by)?,
+            Action::SetFrequency(f) => clock.set_frequency_ppb(f)?,
+        }
+    }
+    Ok(())
+}
+
+/// Sleeps until the next update, `interval` after the last one planned
+/// (`next`); a late one starts the count again from now.
+fn pace(next: &mut Instant, interval: Duration) {
+    *next += interval;
+    let now = Instant::now();
+    if *next > now {
+        std::thread::sleep(*next - now);
+    } else {
+        *next = now;
+    }
+}
+
 /// Keeps the system clock in step with the PHC until `stop` is set or
 /// the duration passes, calling `status` after each update; leaves the
 /// system clock on the holdover frequency.
@@ -358,21 +453,7 @@ pub fn run_sys(
     if let Some(m) = o.method {
         reader = reader.only(m);
     }
-    let clock = SystemClock;
-    let left = clock.take_over(o.alongside).map_err(|e| {
-        if e.kind() == io::ErrorKind::PermissionDenied {
-            refused("steering the system clock needs CAP_SYS_TIME (run as root)".into())
-        } else {
-            e
-        }
-    })?;
-    if left != 0 {
-        let after = clock.pending_offset_ns().unwrap_or(left);
-        note(&format!(
-            "the kernel was still slewing an offset of {left} ns another program left; \
-             cancelled (now {after} ns)"
-        ));
-    }
+    let clock = take_over_system_clock(o.alongside, &mut note)?;
     let utc = o.utc.load();
     let mut sync = SysSync::new(
         SysConfig {
@@ -385,48 +466,239 @@ pub fn run_sys(
         },
         clock.frequency_ppb()?,
     );
-    let mut arming = LeapArming::default();
-    let mut after_midnight = false;
+    let mut leap = LeapKeeper::new(utc, o.timescale, Some(&clock));
     let start = Instant::now();
     let mut next = start;
     let result = (|| -> io::Result<()> {
         while !stop.load(Ordering::Relaxed) && o.duration.is_none_or(|d| start.elapsed() < d) {
             let actions = match reader.read() {
                 Ok(r) => {
-                    // The kernel makes the leap second itself, armed here.
-                    let at = utc.at_reading(&r, o.timescale);
-                    after_midnight = at.after_midnight;
-                    if let Some(set) = arming.next(at.leap, at.after_midnight) {
-                        clock.set_leap(set)?;
-                    }
+                    let at = leap.at(&r)?;
                     sync.reading_with(r, at.offset, at.near)
                 }
                 Err(_) => sync.failed(start.elapsed().as_secs_f64()),
             };
-            for a in actions {
-                match a {
-                    Action::Step(by) => clock.step_ns(by)?,
-                    Action::SetFrequency(f) => clock.set_frequency_ppb(f)?,
-                }
-            }
+            apply(&clock, actions)?;
             status(&sync.status());
-            next += o.interval;
-            let now = Instant::now();
-            if next > now {
-                std::thread::sleep(next - now);
-            } else {
-                next = now;
-            }
+            pace(&mut next, o.interval);
         }
         Ok(())
     })();
     // On an error too: the clock is left on the holdover frequency, and
     // a leap this run armed is not left to be made a day late.
     let _ = clock.set_frequency_ppb(sync.leave());
-    if let Some(set) = arming.on_exit(after_midnight) {
-        let _ = clock.set_leap(set);
-    }
+    leap.finish();
     result.map(|()| sync.status())
+}
+
+/// How `anyway ptp sys` runs.
+#[derive(Debug, Clone)]
+pub struct PtpSysOptions {
+    /// The address of the interface to follow PTP on.
+    pub interface: std::net::Ipv4Addr,
+    /// The engine's configuration: domain, profile, delay mechanism,
+    /// timestamps. Made a follower's whatever it says
+    /// ([`super::ptp_sys::follow_only`]).
+    pub ptp: PtpConfig,
+    /// Observe only: steer nothing (see [`super::ptp_sys`]).
+    pub observe: bool,
+    /// Time between updates.
+    pub interval: Duration,
+    /// Stop after this long (default: until stopped).
+    pub duration: Option<Duration>,
+    /// The servo.
+    pub servo: ServoKind,
+    /// The system clock's oscillator, for the Kalman servo's model.
+    pub oscillator: Oscillator,
+    /// TAI − UTC.
+    pub utc: UtcOffsetOptions,
+    /// Run even though another program steers the system clock.
+    pub alongside: bool,
+    /// Step the system clock, after the first update, only when it is
+    /// further than this from the leader, ns; 0 never (slew only).
+    pub step_limit_ns: f64,
+}
+
+/// The first step's threshold of `anyway ptp sys`, ns: ptp4l's default
+/// first_step_threshold, as `anyway phc sys` has it.
+pub const PTP_SYS_FIRST_STEP_NS: f64 = 20_000.0;
+
+/// Follows a PTP leader with the engine's follower and keeps the system
+/// clock on its time (or, observing, measures and steers a copy), until
+/// `stop` is set or the duration passes; `status` after each update.
+/// Steering, the system clock is left on the holdover frequency.
+pub fn run_ptp_sys(
+    o: &PtpSysOptions,
+    stop: &AtomicBool,
+    status: impl FnMut(&PtpSysStatus),
+    note: impl FnMut(&str),
+) -> io::Result<PtpSysStatus> {
+    run_ptp_sys_with(
+        o,
+        |config| PtpService::start_with(o.interface, config),
+        stop,
+        status,
+        note,
+    )
+}
+
+/// [`run_ptp_sys`] on a test network's group and ports
+/// ([`PtpService::start_for_test`]: loopback only), for tests.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn run_ptp_sys_for_test(
+    o: &PtpSysOptions,
+    network: crate::ptp_service::TestNetwork,
+    stop: &AtomicBool,
+    status: impl FnMut(&PtpSysStatus),
+    note: impl FnMut(&str),
+) -> io::Result<PtpSysStatus> {
+    run_ptp_sys_with(
+        o,
+        |config| PtpService::start_for_test(o.interface, config, network),
+        stop,
+        status,
+        note,
+    )
+}
+
+/// What the follower gives now, from its service.
+fn followed(service: &PtpService) -> Followed {
+    let st = service.status();
+    let leader = match (
+        st.follower.grandmaster,
+        st.follower.master,
+        st.grandmaster_quality,
+    ) {
+        (Some(grandmaster), Some(master), Some(quality)) => Some(Leader {
+            grandmaster,
+            master,
+            quality,
+            path_delay_ns: st.follower.path_delay_ns,
+        }),
+        _ => None,
+    };
+    Followed {
+        model: service.clock(),
+        state: if st.role == Role::Follower {
+            st.follower.state
+        } else {
+            LockState::NoMaster
+        },
+        leader,
+    }
+}
+
+fn run_ptp_sys_with(
+    o: &PtpSysOptions,
+    start_service: impl FnOnce(PtpConfig) -> io::Result<PtpService>,
+    stop: &AtomicBool,
+    mut status: impl FnMut(&PtpSysStatus),
+    mut note: impl FnMut(&str),
+) -> io::Result<PtpSysStatus> {
+    let clock = if o.observe {
+        None
+    } else {
+        check_steerers(
+            linux::SYSTEM_CLOCK_STEERERS,
+            o.alongside,
+            "the system clock",
+        )?;
+        Some(take_over_system_clock(o.alongside, &mut note)?)
+    };
+    let current_freq = match &clock {
+        Some(c) => c.frequency_ppb()?,
+        None => 0.0,
+    };
+    let service = start_service(follow_only(o.ptp))?;
+    note(
+        &match (service.hardware_status(), service.hardware_refusal()) {
+            (Some(card), _) => format!(
+                "hardware timestamps from the network card's clock /dev/ptp{} (not steered)",
+                card.phc_index
+            ),
+            (None, why) => {
+                let how = if service.kernel_timestamps() {
+                    "software timestamps (the kernel's)"
+                } else {
+                    "software timestamps (read by this program as it wakes)"
+                };
+                match why {
+                    Some(w) if w != HardwareRefusal::Off => format!("{how}: {}", w.explain()),
+                    _ => how.to_string(),
+                }
+            }
+        },
+    );
+    let utc = o.utc.load();
+    let mut ptp = PtpSys::new(
+        SysConfig {
+            utc_offset: utc.at(unix_now()),
+            timescale: Timescale::Tai,
+            servo: o.servo,
+            oscillator: o.oscillator,
+            interval_s: o.interval.as_secs_f64(),
+            steps: StepPolicy {
+                first_step_threshold_ns: PTP_SYS_FIRST_STEP_NS,
+                step_threshold_ns: o.step_limit_ns,
+                ..SysConfig::default().steps
+            },
+            ..SysConfig::default()
+        },
+        o.observe,
+        current_freq,
+    );
+    let mut leap = LeapKeeper::new(utc, Timescale::Tai, clock.as_ref());
+    let mut said = None;
+    let start = Instant::now();
+    let mut next = start;
+    let result = (|| -> io::Result<()> {
+        while !stop.load(Ordering::Relaxed) && o.duration.is_none_or(|d| start.elapsed() < d) {
+            let f = followed(&service);
+            let clocks = crate::net::read_clocks();
+            let actions = match ptp.reading(&f, &clocks) {
+                Ok(r) => {
+                    let at = leap.at(&r)?;
+                    if let Some(word) =
+                        utc_disagreement(&f, &at.offset).filter(|w| said.as_ref() != Some(w))
+                    {
+                        note(&word);
+                        said = Some(word);
+                    }
+                    ptp.take(r, at.offset, at.near, clocks.local_ns())
+                }
+                Err(_) => ptp.failed(start.elapsed().as_secs_f64(), clocks.local_ns()),
+            };
+            if let Some(clock) = &clock {
+                apply(clock, actions)?;
+            }
+            status(&ptp.status());
+            pace(&mut next, o.interval);
+        }
+        Ok(())
+    })();
+    if let Some(clock) = &clock {
+        let _ = clock.set_frequency_ppb(ptp.leave());
+    }
+    leap.finish();
+    drop(service);
+    result.map(|()| ptp.status())
+}
+
+/// What to say when the leader's currentUtcOffset, stated as valid,
+/// differs from the figure in use (from `--utc-offset`, the leap file or
+/// the kernel, as `anyway phc sys` takes it): the figure in use is kept.
+fn utc_disagreement(f: &Followed, ours: &UtcOffset) -> Option<String> {
+    let q = f.leader?.quality;
+    (q.utc_offset_valid && i32::from(q.utc_offset) != ours.seconds).then(|| {
+        format!(
+            "the leader states TAI - UTC {} s, this run uses {} s ({}); give --utc-offset to \
+             take the leader's",
+            q.utc_offset,
+            ours.seconds,
+            ours.source.name()
+        )
+    })
 }
 
 /// Reads the PHC against the system clock `count` times (or until

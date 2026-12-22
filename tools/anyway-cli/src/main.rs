@@ -17,6 +17,7 @@ mod mac_card;
 mod mapping;
 mod phc;
 mod ptp_query;
+mod ptp_sys;
 mod rate_match;
 mod redundant;
 mod wav;
@@ -745,6 +746,15 @@ enum Command {
 
 #[derive(Subcommand)]
 enum PtpCommand {
+    /// Keep the system clock (CLOCK_REALTIME) on the PTP leader's time,
+    /// as ptp4l -S does on a machine whose network card has no PTP
+    /// hardware clock (software timestamps, or the card's where it has
+    /// them). Follows only: never announces, never serves. Follows
+    /// --domain (default 0) on --interface. Steering needs CAP_SYS_TIME
+    /// and refuses while chronyd, ntpd, systemd-timesyncd, phc2sys,
+    /// timemaster or another steering program runs, unless --alongside;
+    /// --observe measures and steers nothing. See docs/ptp-sys.md
+    Sys(ptp_sys::PtpSysArgs),
     /// Ask PTP clocks for their data sets with PTP management GETs, as a
     /// management node does (IEEE 1588 clause 15), and print each clock's
     /// answers. Read-only: GET only, never SET or COMMAND; serves no time.
@@ -905,6 +915,15 @@ fn run(cli: Cli) -> Result<()> {
     if let Some(refusal) = card_rate_flags_refused(&cli) {
         return Err(refusal.into());
     }
+    if let Command::Ptp {
+        query: Some(PtpCommand::Sys(args)),
+        ..
+    } = &cli.command
+    {
+        if let Some(refusal) = ptp_sys::refusal(cli.grandmaster, cli.priority1, args) {
+            return Err(refusal.into());
+        }
+    }
     NO_SERVE.store(cli.no_serve, Ordering::Relaxed);
     PTP_MINOR_VERSION.store(
         cli.ptp_minor_version.unwrap_or(DEFAULT_PTP_MINOR_VERSION),
@@ -978,6 +997,20 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::Discover { seconds } => discover(interface, seconds, &lookup),
+        Command::Ptp {
+            query: Some(PtpCommand::Sys(args)),
+            ..
+        } => ptp_sys::run(
+            interface,
+            ptp_config_with_profile(
+                options,
+                true,
+                PTP_MINOR_VERSION.load(Ordering::Relaxed),
+                profile,
+            ),
+            &args,
+            &STOP,
+        ),
         Command::Ptp {
             query:
                 Some(PtpCommand::Query {

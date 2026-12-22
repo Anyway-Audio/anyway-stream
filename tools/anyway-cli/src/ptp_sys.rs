@@ -1,0 +1,271 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Chase Fiore
+
+//! `anyway ptp sys`: the system clock follows a PTP leader on a machine
+//! with no card clock to steer (the role of linuxptp's `ptp4l -S`), or,
+//! with `--observe`, is only measured against it. Follower only: the
+//! engine runs with `phc_tools::ptp_sys::follow_only`, so it never
+//! announces. Linux only; the library's `phc_tools` does the work.
+
+use clap::Args;
+
+use crate::phc::{parse_oscillator, ServoArg, UtcArgs};
+use anyway_stream::phc_tools::Oscillator;
+
+/// `anyway ptp sys`.
+#[derive(Args, Debug)]
+pub struct PtpSysArgs {
+    /// Measure only: print the system clock's offset from the leader and
+    /// what the servo would do (steering a copy of the system clock kept
+    /// here), steering nothing. Needs no privilege beyond PTP's ports
+    /// (319 and 320: cap_net_bind_service), and runs beside chronyd
+    #[arg(long)]
+    observe: bool,
+    /// Seconds between updates of the system clock (and status lines)
+    #[arg(long, default_value_t = 1.0)]
+    interval: f64,
+    /// Stop after this many seconds (default: until Ctrl-C)
+    #[arg(long)]
+    seconds: Option<f64>,
+    /// The servo
+    #[arg(long, value_enum, default_value_t = ServoArg::Kalman)]
+    servo: ServoArg,
+    /// The system clock's oscillator, for the Kalman servo's model, as for
+    /// `anyway phc sys`: crystal (the default), tcxo, ocxo or WFM,RWFM
+    #[arg(long, value_parser = parse_oscillator, default_value = "crystal")]
+    oscillator: Oscillator,
+    /// After the first update (which steps past 20 µs), step the system
+    /// clock only when it is further than this from the leader,
+    /// milliseconds; below it, slew. 0: never step after the first
+    #[arg(long, default_value_t = 128.0)]
+    step_limit_ms: f64,
+    /// Run even though another program steers the system clock (chronyd,
+    /// ntpd, systemd-timesyncd, phc2sys, timemaster, another `anyway phc
+    /// sys` or `anyway ptp sys`): two programs steering one clock fight
+    #[arg(long)]
+    alongside: bool,
+    #[command(flatten)]
+    utc: UtcArgs,
+}
+
+/// Runs `anyway ptp sys` on `interface` with the engine configured as
+/// `ptp` (made a follower's by the library whatever it says) until it
+/// ends or `stop` is set.
+#[cfg(target_os = "linux")]
+pub fn run(
+    interface: std::net::Ipv4Addr,
+    ptp: anyway_stream::ptp_service::PtpConfig,
+    args: &PtpSysArgs,
+    stop: &std::sync::atomic::AtomicBool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    linux::run(interface, ptp, args, stop)
+}
+
+/// `anyway ptp sys` is Linux only.
+#[cfg(not(target_os = "linux"))]
+pub fn run(
+    _interface: std::net::Ipv4Addr,
+    _ptp: anyway_stream::ptp_service::PtpConfig,
+    _args: &PtpSysArgs,
+    _stop: &std::sync::atomic::AtomicBool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    Err("`anyway ptp sys` is for Linux: it steers the system clock through clock_adjtime".into())
+}
+
+/// Why `anyway ptp sys` refuses the flags given, if it does.
+pub fn refusal(grandmaster: bool, priority1: Option<u8>, args: &PtpSysArgs) -> Option<String> {
+    if grandmaster || priority1.is_some() {
+        return Some(
+            "`anyway ptp sys` only follows: it never serves, so --grandmaster and \
+             --priority1 do not apply"
+                .into(),
+        );
+    }
+    if !(args.interval > 0.0 && args.interval <= 16.0) {
+        return Some("--interval is above 0 and at most 16 seconds".into());
+    }
+    if args.step_limit_ms.is_nan() || args.step_limit_ms < 0.0 {
+        return Some("--step-limit-ms is 0 or more".into());
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+
+    use anyway_stream::follower::LockState;
+    use anyway_stream::phc_tools::ptp_sys::PtpSysStatus;
+    use anyway_stream::phc_tools::run::{self, PtpSysOptions};
+    use anyway_stream::phc_tools::Action;
+    use anyway_stream::ptp_service::PtpConfig;
+
+    use super::PtpSysArgs;
+    use crate::phc::linux::{opt, seconds, servo};
+
+    type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+    pub fn run(
+        interface: std::net::Ipv4Addr,
+        ptp: PtpConfig,
+        a: &PtpSysArgs,
+        stop: &AtomicBool,
+    ) -> Result<()> {
+        let o = PtpSysOptions {
+            interface,
+            ptp,
+            observe: a.observe,
+            interval: Duration::try_from_secs_f64(a.interval)
+                .map_err(|_| "--interval: not a duration")?,
+            duration: seconds(a.seconds)?,
+            servo: servo(a.servo),
+            oscillator: a.oscillator,
+            utc: a.utc.options(),
+            alongside: a.alongside,
+            step_limit_ns: a.step_limit_ms * 1e6,
+        };
+        eprintln!(
+            "PTP domain {} on {interface}, following only (never announcing){}",
+            o.ptp.domain,
+            if o.observe {
+                "; observing: the system clock is not steered"
+            } else {
+                "; steering the system clock"
+            }
+        );
+        let start = Instant::now();
+        let end = run::run_ptp_sys(
+            &o,
+            stop,
+            |s| println!("{}", line(start.elapsed().as_secs_f64(), s)),
+            |n| eprintln!("note: {n}"),
+        )?;
+        println!("end {}", line(start.elapsed().as_secs_f64(), &end));
+        Ok(())
+    }
+
+    fn follower(state: LockState) -> &'static str {
+        match state {
+            LockState::NoMaster => "no-leader",
+            LockState::Locking => "locking",
+            LockState::Locked => "locked",
+            _ => "other",
+        }
+    }
+
+    fn actions(actions: &[Action]) -> String {
+        if actions.is_empty() {
+            return "-".into();
+        }
+        actions
+            .iter()
+            .map(|a| match a {
+                Action::Step(by) => format!("step:{by:+}"),
+                Action::SetFrequency(f) => format!("freq:{f:.3}"),
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    /// One status line, key=value pairs. `offset_ns` is the servo's: the
+    /// system clock (observing, its copy) less the leader's time on UTC;
+    /// `system_offset_ns` the real system clock's, however steered.
+    pub fn line(t: f64, s: &PtpSysStatus) -> String {
+        let sys = &s.sys;
+        let (leader, master, class, accuracy, timescale, leader_utc, delay) = match &s.leader {
+            Some(l) => (
+                l.grandmaster.to_string(),
+                format!("{}/{}", l.master.clock, l.master.port),
+                l.quality.clock_class.to_string(),
+                format!("0x{:02x}", l.quality.clock_accuracy),
+                if l.quality.ptp_timescale {
+                    "ptp"
+                } else {
+                    "arb"
+                },
+                if l.quality.utc_offset_valid {
+                    l.quality.utc_offset.to_string()
+                } else {
+                    "-".into()
+                },
+                l.path_delay_ns.map_or("-".into(), |d| d.to_string()),
+            ),
+            None => (
+                "-".into(),
+                "-".into(),
+                "-".into(),
+                "-".into(),
+                "-",
+                "-".into(),
+                "-".into(),
+            ),
+        };
+        format!(
+            "t={t:.3} mode={} state={} follower={} offset_ns={} system_offset_ns={} mean_ns={} \
+             std_ns={} freq_ppb={:.3} {}={} delay_ns={delay} leader={leader} master={master} \
+             class={class} accuracy={accuracy} timescale={timescale} leader_utc_offset={leader_utc} \
+             utc_offset={} utc_offset_source={} readings={} steps={} failures={} no_reading={}",
+            if s.observe { "observe" } else { "steer" },
+            sys.state.name(),
+            follower(s.follower),
+            opt(sys.offset_ns, 0),
+            s.system_offset_ns.map_or("-".into(), |o| o.to_string()),
+            opt(sys.mean_ns, 1),
+            opt(sys.std_ns, 1),
+            sys.freq_ppb,
+            if s.observe { "would" } else { "asked" },
+            actions(&s.actions),
+            sys.utc_offset.seconds,
+            sys.utc_offset.source.name(),
+            sys.readings,
+            sys.steps,
+            sys.failures,
+            s.no_reading.map_or("-", |n| n.name()),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Cli {
+        #[command(flatten)]
+        sys: PtpSysArgs,
+    }
+
+    fn parse(args: &[&str]) -> PtpSysArgs {
+        Cli::try_parse_from(args).unwrap().sys
+    }
+
+    #[test]
+    fn the_defaults_steer_once_a_second_and_step_past_128_ms() {
+        let a = parse(&["x"]);
+        assert!(!a.observe);
+        assert_eq!(a.interval, 1.0);
+        assert_eq!(a.step_limit_ms, 128.0);
+        assert_eq!(a.servo, ServoArg::Kalman);
+        assert_eq!(a.oscillator, Oscillator::CRYSTAL);
+        assert!(!a.alongside);
+        assert_eq!(refusal(false, None, &a), None);
+        let o = parse(&["x", "--observe", "--servo", "pi", "--utc-offset", "37"]);
+        assert!(o.observe);
+        assert_eq!(o.servo, ServoArg::Pi);
+    }
+
+    #[test]
+    fn serving_flags_and_bad_numbers_are_refused() {
+        let a = parse(&["x"]);
+        assert!(refusal(true, None, &a).unwrap().contains("only follows"));
+        assert!(refusal(false, Some(1), &a).is_some());
+        assert!(refusal(false, None, &parse(&["x", "--interval", "0"])).is_some());
+        assert!(refusal(false, None, &parse(&["x", "--step-limit-ms=-1"])).is_some());
+        assert_eq!(
+            refusal(false, None, &parse(&["x", "--step-limit-ms", "0"])),
+            None
+        );
+    }
+}

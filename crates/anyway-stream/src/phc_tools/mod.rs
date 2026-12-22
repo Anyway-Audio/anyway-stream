@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Chase Fiore
 
-//! Two clock tools for a card's PTP hardware clock (PHC), in the roles
-//! linuxptp's `phc2sys` and `ts2phc` play, written from the kernel's
+//! Clock tools for a card's PTP hardware clock (PHC), in the roles
+//! linuxptp's `phc2sys` and `ts2phc` play, and for the system clock on a
+//! PTP leader's time without one (`ptp4l -S`'s), written from the kernel's
 //! interface (`linux/ptp_clock.h`, Documentation/driver-api/ptp.rst), the
 //! NMEA 0183 sentence formats and the documented behaviour of those
 //! programs, not from their code:
@@ -18,16 +19,19 @@
 //!   second labelled from the receiver's NMEA RMC or ZDA ([`nmea`]).
 //!   Pulse-width and spacing filters, holdover, and a clock quality that
 //!   states only what is shown.
+//! * [`ptp_sys`]: the system clock kept on a PTP leader's time, the
+//!   engine's follower read as [`sys`] reads a card's clock; follower only.
 //!
 //! The cores ([`sys::SysSync`], [`gnss::GnssDiscipline`]) do no I/O, so
 //! that tests feed them synthetic readings, pulses and sentences. The
 //! Linux part (`run`, built on Linux only) opens the devices and drives
 //! them.
 //!
-//! Neither tool serves PTP.
+//! None of them serves PTP.
 
 pub mod gnss;
 pub mod nmea;
+pub mod ptp_sys;
 pub mod sys;
 pub mod utc_offset;
 

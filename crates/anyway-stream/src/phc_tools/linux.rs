@@ -338,7 +338,7 @@ pub struct Steerer {
 }
 
 /// Programs that steer the system clock: NTP daemons, linuxptp's, and
-/// another `anyway phc sys`.
+/// another `anyway phc sys` or `anyway ptp sys` (not observing).
 ///
 /// Each entry is a program's name (`/proc/PID/comm`), then words that
 /// must follow in its arguments, in order; see [`is_steerer`].
@@ -351,6 +351,7 @@ pub const SYSTEM_CLOCK_STEERERS: &[&str] = &[
     "timemaster",
     "phc2sys",
     "anyway phc sys",
+    "anyway ptp sys",
 ];
 
 /// Programs that may steer a PHC: linuxptp's (ptp4l steers its card's
@@ -800,6 +801,16 @@ mod tests {
             assert!(PHC_STEERERS.contains(&entry), "{entry}");
         }
         assert!(SYSTEM_CLOCK_STEERERS.contains(&"anyway phc sys"));
+        assert!(SYSTEM_CLOCK_STEERERS.contains(&"anyway ptp sys"));
+        let ptp_sys = ["anyway", "--domain", "0", "ptp", "sys"];
+        assert!(is_steerer("anyway ptp sys", "anyway", &ptp_sys));
+        assert!(!is_steerer(
+            "anyway ptp sys",
+            "anyway",
+            &["anyway", "ptp", "sys", "--observe"]
+        ));
+        assert!(!is_steerer("anyway ptp sys", "anyway", &["anyway", "ptp"]));
+        assert!(!is_steerer("anyway phc sys", "anyway", &ptp_sys));
     }
 
     #[test]

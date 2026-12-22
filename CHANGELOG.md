@@ -13,6 +13,42 @@ under them and stay as written.
 
 ## Unreleased
 
+### Added: `anyway ptp sys`, the system clock on a PTP leader's time (ptp4l's role)
+
+`anyway-stream` and the `anyway` command. Linux only.
+
+- `anyway ptp sys` keeps the system clock (`CLOCK_REALTIME`) on the PTP
+  leader's time on a machine with no PTP hardware clock, as `ptp4l -S`
+  does (and as ptp4l with phc2sys do on one that has: the card's
+  hardware timestamps are used where it has them, its clock is not
+  steered). It follows `--domain` on `--interface` with the engine's own
+  follower and hands the follower's time to the discipline of `anyway
+  phc sys` (`phc_tools::sys::SysSync`): the same Kalman and PI servos, a
+  step at the start past 20 µs and later only past `--step-limit-ms`
+  (default 128 ms; 0 never), slewing through `clock_adjtime` otherwise,
+  holdover, the kernel's leap second armed from the leap-second file. It
+  refuses to steer while another program steers the system clock unless
+  `--alongside` (the check `anyway phc sys` makes, shared; `anyway ptp
+  sys` is now one of the programs it finds). Needs `CAP_SYS_TIME` and
+  `cap_net_bind_service`. One status line each update: the offset to the
+  leader, the path delay, the frequency, the leader's identity, its
+  clockClass and clockAccuracy. See `docs/ptp-sys.md`.
+- Follower only by construction: `phc_tools::ptp_sys::follow_only` makes
+  any `PtpConfig` a follower's (`Serve::Never`, no management answers,
+  the card's clock not steered); `--grandmaster` and `--priority1` are
+  refused. A loopback test (`tests/ptp_sys.rs`, domain 113) checks that it
+  sends nothing while alone and nothing but Delay_Reqs beside a leader.
+- `--observe` steers nothing and needs only the PTP ports: it measures
+  the real system clock's offset from the leader (however chrony or
+  another program keeps it) and shows what the servo would do, steering
+  a copy of the system clock kept in the program.
+- The accuracy with software timestamps is not measured yet with it
+  steering; `docs/ptp-sys.md` says what is known.
+- Library: `phc_tools::ptp_sys` (the core, no I/O), `phc_tools::run::run_ptp_sys`
+  and `PtpSysOptions`, and `phc_tools::sys::Method::Follower`, a new
+  variant of a public enum that is not `#[non_exhaustive]`: a match on
+  `Method` outside this crate needs an arm for it.
+
 ### Added: PTP's peer delay mechanism (P2P), and IEEE 1588's default profiles
 
 `anyway-stream` and `anyway-stream-proto`; the `anyway` command.

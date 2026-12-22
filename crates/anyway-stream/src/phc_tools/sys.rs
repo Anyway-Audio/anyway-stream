@@ -30,6 +30,10 @@ pub enum Method {
     /// `PTP_SYS_OFFSET`: system clock read by the kernel around the
     /// driver's read of the card's clock.
     Basic,
+    /// A PTP follower's time ([`super::ptp_sys`]): the time it has fitted
+    /// to the leader's Syncs, on the local clock, read between two
+    /// readings of the local clock around one of the system clock.
+    Follower,
 }
 
 impl Method {
@@ -39,6 +43,7 @@ impl Method {
             Method::Precise => "precise",
             Method::Extended => "extended",
             Method::Basic => "basic",
+            Method::Follower => "ptp",
         }
     }
 }
