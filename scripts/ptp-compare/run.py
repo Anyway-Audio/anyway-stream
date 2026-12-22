@@ -102,6 +102,18 @@ def events(args, rnd):
     yield c
 
 
+def slewed(args, rnd):
+    """The leader's clock is slewed while it leads: by 45.8 ms, as timesyncd
+    slewed a Raspberry Pi's on 2026-12-22 (-179 ppm at once, dying away over
+    256 s), and later by 2.56 ms the other way (10 ppm)."""
+    c = base(args, "slewed", rnd, "media", "ptp4l", args.followers)
+    c["marks"] = dict(fast=150, gentle=420)
+    c["events"] = [dict(at=150, do="slew", node="lead", ns=-45_800_000, tau=256, seconds=260),
+                   dict(at=420, do="slew", node="lead", ns=2_560_000, tau=256, seconds=110)]
+    c["seconds"], c["settle"] = 540, 140
+    yield c
+
+
 def interop(args, rnd):
     """Every leader with every follower on a cable of their own."""
     if rnd > 1:
@@ -178,7 +190,7 @@ def crowd(args, rnd):
         yield c
 
 
-SUITES = dict(steady=steady, leaders=leaders, events=events, interop=interop,
+SUITES = dict(steady=steady, leaders=leaders, events=events, slewed=slewed, interop=interop,
               election=election, hostile=hostile, crowd=crowd)
 
 

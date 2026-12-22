@@ -146,6 +146,7 @@ it counts in full).
 | 4 | The link is lost for 30 s | largest \|error\| meanwhile; time from the link's return to under 20 µs for 60 s |
 | 5 | A better leader appears, 200 µs off; later it dies | time to be within 100 µs of the leader that should lead, for 60 s, both ways |
 | 6 | Holdover | the leader is gone: \|error\| 60 s and 300 s later against its clock, which goes on |
+| 6a | The leader's clock is slewed while it leads (added 2026-12-22, after the campaign, for a fault found on a Raspberry Pi) | as an NTP client slews it: -179 ppm at once, dying away over 256 s, later +10 ppm: the largest \|error\|, the time over 10 µs, and for a program that states how far off it may be, the share of the time that was true |
 | 7 | Packet delay variation | measure 1 with 300 µs ± 100 µs (Pareto) each way |
 | 8 | Loss | measure 1 with 10 % of packets lost each way |
 | 9 | Asymmetry | 100 µs to the follower, 300 µs from it: any end-to-end follower must be 100 µs ahead; measured is the departure from that |

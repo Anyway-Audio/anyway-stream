@@ -9,6 +9,7 @@ docs/ptp-comparison-protocol.md.
 Ends with status 1, naming them, if a run of the plan is missing.
 """
 import argparse
+import bisect
 import csv
 import json
 import math
@@ -93,6 +94,31 @@ class Run:
             else:
                 since = None
         return INF
+
+    def said(self, name, error, start):
+        """The share of its status lines from `start` on in which the true
+        error is within what the program states: its own offset, and how far
+        off its follower says its time may be. None if it states neither."""
+        good = n = 0
+        try:
+            f = open(f"{self.dir}/{name}/out.log", errors="replace")
+        except OSError:
+            return None
+        begun = self.spec["nodes"][self.names.index(name)].get("start", 0)
+        with f:
+            for line in f:
+                kv = dict(w.split("=", 1) for w in line.split() if "=" in w)
+                if not {"t", "time_error_ns", "offset_ns"} <= set(kv) or "-" in (
+                        kv["time_error_ns"], kv["offset_ns"]):
+                    continue
+                t = float(kv["t"]) + begun
+                i = bisect.bisect(self.t, t)
+                if t < start or i >= len(self.t):
+                    continue
+                n += 1
+                stated = abs(float(kv["offset_ns"])) + float(kv["time_error_ns"])
+                good += abs(error[i]) <= stated
+        return good / n if n else None
 
     def crashed(self, name):
         return self.done["exits"].get(name)
@@ -298,6 +324,34 @@ def events_section(rs, ours):
                     else FLOOR_S)
 
 
+def slewed_section(rs, ours):
+    m = rs[0].spec["marks"]
+    print("### slewed\n")
+    print(f"{len(rs)} rounds. The leader's clock is slewed while it leads, as an NTP client does "
+          "it: -179 ppm at once, dying away over 256 s; later +10 ppm. The largest error and "
+          "the time over 10 µs, of 240 s and 120 s.\n")
+    fig, rows = {}, []
+    for p in sorted(rs[0].spec["followers"], key=lambda n: (n != ours, n)):
+        f = {k: [] for k in ("179 ppm: worst", "179 ppm: over 10 µs", "10 ppm: worst",
+                             "10 ppm: over 10 µs")}
+        said = []
+        for r in rs:
+            e = r.error(p, settled=m["fast"])
+            for k, at, end in (("179 ppm", m["fast"], m["fast"] + 240),
+                               ("10 ppm", m["gentle"], m["gentle"] + 120)):
+                x = [abs(v) for v in r.between(e, at, end)]
+                f[k + ": worst"].append(max(x))
+                f[k + ": over 10 µs"].append(sum(v > 10_000 for v in x) / 10)
+            said.append(r.said(p, e, m["fast"]))
+        fig[p] = f
+        said = [s for s in said if s]
+        rows.append([p] + [(ns if "worst" in k else sec)(statistics.median(v))
+                           for k, v in f.items()]
+                    + [f"{100 * statistics.median(said):.1f} %" if said else "-"])
+    table(["follower"] + list(fig[ours]) + ["true error within what it states"], rows)
+    return verdicts("slewed", ours, fig, lambda k: FLOOR_NS if "worst" in k else FLOOR_S)
+
+
 def interop_section(runs):
     cells = {}
     for name, rs in runs.items():
@@ -423,6 +477,8 @@ def main():
         results = steady_section(runs, STEADY, args.ours)
     if "events" in runs:
         results["events"] = events_section(runs["events"], args.ours)
+    if "slewed" in runs:
+        results["slewed"] = slewed_section(runs["slewed"], args.ours)
     leads = [s for s in runs if s.startswith("lead-")]
     if leads:
         print("## Leaders\n\nHow well the followers track each leader.\n")
@@ -460,9 +516,9 @@ def main():
         for o in sorted({k[0] for r in results.values() for k in r}):
             core = {(s, m): v for s, r in results.items() for (p_, m), v in r.items() if p_ == o
                     and (m in ("median", "p99", "p99.9") or m.startswith("lock")
-                         or s == "events")}
+                         or s in ("events", "slewed"))}
             losses = [f"{s} {m}" for (s, m), v in core.items() if v == "LOSS"]
-            steady = [s for s in results if s != "events"]
+            steady = [s for s in results if s in STEADY]
             wins = sum(core.get((s, "median")) == core.get((s, "p99")) == "win" for s in steady)
             word = "falls short" if losses else "exceeds" if 2 * wins >= len(steady) else "meets"
             tally = [sum(v == w for v in core.values()) for w in ("win", "tie", "LOSS")]

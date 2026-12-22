@@ -8,6 +8,8 @@
  *
  *   vclockctl create FILE SEED FREQ_PPM WANDER_PPB SINE_PPB OFFSET_NS
  *   vclockctl step FILE NS            the wall clock jumps
+ *   vclockctl slew FILE NS TAU_S SECONDS   the wall clock is slewed by NS as
+ *       an NTP client slews one: by NS / TAU_S at once, dying away
  *   vclockctl info FILE               counters, as key=value
  *   vclockctl judge PERIOD_MS REF FILE...   CSV on stdout until killed:
  *       host seconds, then for each FILE its wall clock less REF's, ns,
@@ -89,6 +91,22 @@ int main(int argc, char **argv)
 	}
 	if (argc == 4 && !strcmp(argv[1], "step")) {
 		vclock_step(map(argv[2], 0), raw_now(), atoll(argv[3]));
+		return 0;
+	}
+	if (argc == 6 && !strcmp(argv[1], "slew")) {
+		struct vclock *v = map(argv[2], 0);
+		double left = atof(argv[3]), tau = atof(argv[4]), was = 0;
+		/* Set once a second, as the kernel's PLL does it. */
+		for (int i = atoi(argv[5]); i > 0; i--) {
+			double rate = left / tau * 1e-9;
+			vclock_lock(v);
+			vclock_rebase(v, raw_now());
+			v->rate += rate - was;
+			vclock_unlock(v);
+			was = rate;
+			left -= left / tau;
+			sleep(1);
+		}
 		return 0;
 	}
 	if (argc == 3 && !strcmp(argv[1], "info")) {

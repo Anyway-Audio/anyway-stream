@@ -159,6 +159,10 @@ class Cell:
             self.stop(name)
         elif what == "step":
             sh(self.ctl, "step", self.nodes[name]["vclock"], e["ns"])
+        elif what == "slew":
+            self.helpers.append(subprocess.Popen(
+                [self.ctl, "slew", self.nodes[name]["vclock"], str(e["ns"]), str(e["tau"]),
+                 str(e["seconds"])]))
         elif what == "link":
             sh(IP, "-n", "sw", "link", "set", self.nodes[name]["port"], e["to"])
         elif what == "netem":
