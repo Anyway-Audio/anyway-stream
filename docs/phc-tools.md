@@ -2,7 +2,8 @@
 
 Two tools for a network card's PTP hardware clock (PHC, `/dev/ptpN`), in
 the roles linuxptp's `phc2sys` and `ts2phc` play, and a measure. Linux
-only. They serve no PTP.
+only. They serve no PTP. For the system clock on a PTP leader's time
+without a card clock (ptp4l -S's role), see [ptp-sys.md](ptp-sys.md).
 
 | Command | Role | Changes |
 |---|---|---|

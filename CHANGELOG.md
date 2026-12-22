@@ -13,6 +13,58 @@ under them and stay as written.
 
 ## Unreleased
 
+### Added: `anyway ptp sys`, the system clock on a PTP leader's time (ptp4l's role)
+
+`anyway-stream` and the `anyway` command. Linux only.
+
+- `anyway ptp sys` keeps the system clock (`CLOCK_REALTIME`) on the PTP
+  leader's time on a machine with no PTP hardware clock, as `ptp4l -S`
+  does (and as ptp4l with phc2sys do on one that has: the card's
+  hardware timestamps are used where it has them, its clock is not
+  steered). It follows `--domain` on `--interface` with the engine's own
+  follower and hands the follower's time to the discipline of `anyway
+  phc sys` (`phc_tools::sys::SysSync`): the same Kalman and PI servos, a
+  step at the start past 20 µs and later only past `--step-limit-ms`
+  (default 128 ms; 0 never), slewing through `clock_adjtime` otherwise,
+  holdover, the kernel's leap second armed from the leap-second file. It
+  refuses to steer while another program steers the system clock unless
+  `--alongside` (the check `anyway phc sys` makes, shared; `anyway ptp
+  sys` is now one of the programs it finds). Needs `CAP_SYS_TIME` and
+  `cap_net_bind_service`. One status line each update: the offset to the
+  leader, the path delay, the frequency, the leader's identity, its
+  clockClass and clockAccuracy. See `docs/ptp-sys.md`.
+- Follower only by construction: `phc_tools::ptp_sys::follow_only` makes
+  any `PtpConfig` a follower's (`Serve::Never`, no management answers,
+  the card's clock not steered); `--grandmaster` and `--priority1` are
+  refused. A loopback test (`tests/ptp_sys.rs`, domain 113) checks that it
+  sends nothing while alone and nothing but Delay_Reqs beside a leader.
+- `--observe` steers nothing and needs only the PTP ports: it measures
+  the real system clock's offset from the leader (however chrony or
+  another program keeps it) and shows what the servo would do, steering
+  a copy of the system clock kept in the program.
+- The accuracy with software timestamps is not measured yet with it
+  steering; `docs/ptp-sys.md` says what is known.
+- Only a leader that says its time is traceable (flagField
+  timeTraceable) on the PTP timescale is followed: a free-running one
+  (a Dante unit at class 248, say) is measured and never steered to
+  (holdover, with a note). `--untraceable` follows one anyway, and even
+  then never moves the system clock more than `--untraceable-limit-ms`
+  (default 1000; 0 for no limit) to it. A new leader (grandmaster or
+  master port) restarts the servo, whose first decision may step again;
+  the reading after each step is passed over.
+- `--ptp-steer-card-clock` and `--ptp-max-step` are refused with it.
+- The another-steerer check (shared with `anyway phc sys`) now also
+  finds `ptp4l -S` (software timestamps: the system clock is its port's
+  clock; a ptp4l on hardware stamps is still phc2sys's partner and not
+  refused), no longer counts `chronyd -x` (which leaves the clock
+  alone), and says so when `/proc` cannot show every process.
+- Library: `phc_tools::ptp_sys` (the core, no I/O), `phc_tools::run::run_ptp_sys`
+  and `PtpSysOptions`, `phc_tools::sys::SysSync::restart`, and
+  `phc_tools::linux::look_for_steerers`.
+- **Breaking** (`anyway-stream`): `phc_tools::sys::Method::Follower`, a
+  new variant of a public enum that is not `#[non_exhaustive]`: a match
+  on `Method` outside this crate needs an arm for it.
+
 ### Added: PTP's peer delay mechanism (P2P), and IEEE 1588's default profiles
 
 `anyway-stream` and `anyway-stream-proto`; the `anyway` command.

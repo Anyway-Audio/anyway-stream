@@ -30,7 +30,7 @@ pub enum PhcCommand {
 }
 
 /// The servos of anyway-ptp-servo.
-#[derive(Clone, Copy, ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum ServoArg {
     /// A Kalman filter (the default).
     Kalman,
@@ -55,6 +55,13 @@ pub struct TimescaleArgs {
     /// The card's clock keeps UTC, not TAI (PTP's timescale, the default)
     #[arg(long)]
     phc_utc: bool,
+    #[command(flatten)]
+    utc: UtcArgs,
+}
+
+/// Where TAI − UTC comes from: shared by `anyway phc` and `anyway ptp sys`.
+#[derive(Args, Clone, Debug, PartialEq, Eq)]
+pub struct UtcArgs {
     /// TAI − UTC in seconds. Default: from the leap-second file, else the
     /// kernel's figure, else 37 (in force since 2017-01-01); the status
     /// says which. A figure given here stays: `anyway phc sys` arms no
@@ -66,6 +73,17 @@ pub struct TimescaleArgs {
     /// /usr/share/zoneinfo/leap-seconds.list]
     #[arg(long)]
     leap_file: Option<std::path::PathBuf>,
+}
+
+#[cfg(target_os = "linux")]
+impl UtcArgs {
+    /// The library's options for these.
+    pub fn options(&self) -> anyway_stream::phc_tools::run::UtcOffsetOptions {
+        anyway_stream::phc_tools::run::UtcOffsetOptions {
+            given: self.utc_offset,
+            leap_file: self.leap_file.clone(),
+        }
+    }
 }
 
 /// `anyway phc sys`.
@@ -218,7 +236,7 @@ pub struct GnssArgs {
     timescale: TimescaleArgs,
 }
 
-fn parse_oscillator(text: &str) -> Result<Oscillator, String> {
+pub(crate) fn parse_oscillator(text: &str) -> Result<Oscillator, String> {
     Oscillator::parse(text)
 }
 
@@ -257,7 +275,7 @@ pub fn run(
 }
 
 #[cfg(target_os = "linux")]
-mod linux {
+pub(crate) mod linux {
     use std::sync::atomic::AtomicBool;
     use std::time::{Duration, Instant};
 
@@ -273,7 +291,7 @@ mod linux {
 
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-    fn servo(s: ServoArg) -> ServoKind {
+    pub(crate) fn servo(s: ServoArg) -> ServoKind {
         match s {
             ServoArg::Kalman => ServoKind::Kalman,
             ServoArg::Pi => ServoKind::Pi,
@@ -295,19 +313,16 @@ mod linux {
             } else {
                 Timescale::Tai
             },
-            UtcOffsetOptions {
-                given: t.utc_offset,
-                leap_file: t.leap_file.clone(),
-            },
+            t.utc.options(),
         )
     }
 
-    fn seconds(s: Option<f64>) -> Result<Option<Duration>> {
+    pub(crate) fn seconds(s: Option<f64>) -> Result<Option<Duration>> {
         s.map(|s| Duration::try_from_secs_f64(s).map_err(|_| format!("{s}: not a duration").into()))
             .transpose()
     }
 
-    fn opt(v: Option<f64>, digits: usize) -> String {
+    pub(crate) fn opt(v: Option<f64>, digits: usize) -> String {
         v.map_or("-".into(), |v| format!("{v:.digits$}"))
     }
 
