@@ -628,12 +628,20 @@ impl Sdp {
         }
 
         // A packet time of no frames, or of more than a second, is not
-        // believed: 1 ms is taken instead.
+        // believed, and one not given is not known: the packet every
+        // AES67 device sends and receives is taken instead (AES67-2023
+        // 7.2.1), "1 millisecond" as AES67 counts it: 48 frames at 48 kHz
+        // and at 44.1 kHz (where a millisecond would be 44), twice that at
+        // twice either rate. At a rate of neither family, a millisecond.
+        let required = [48_000, 44_100]
+            .iter()
+            .find(|base| sample_rate % **base == 0)
+            .map_or(sample_rate / 1000, |base| 48 * (sample_rate / base));
         let frames_per_packet = attribute("ptime")
             .and_then(|p| p.trim().parse::<f64>().ok())
             .map(|ms| crate::round_f64(ms * sample_rate as f64 / 1000.0) as u32)
             .filter(|&frames| frames > 0 && frames <= sample_rate)
-            .unwrap_or((sample_rate / 1000).max(1));
+            .unwrap_or(required.max(1));
 
         let connection = media.connection.or(self.connection)?;
         // Every `ts-refclk` line of the media section, or, when it has none,
@@ -2497,7 +2505,20 @@ mod tests {
                     a=ts-refclk:localmac=00-11-22-33-44-55\n";
         let s = Sdp::parse(text).unwrap().streams().remove(0);
         assert_eq!((s.encoding, s.channels, s.ttl), (Encoding::L16, 1, 1));
-        assert_eq!(s.frames_per_packet, 44, "1 ms when ptime is absent");
+        // The required packet (AES67-2023 7.2.1) when ptime is absent: at
+        // 44.1 kHz that is 48 frames, not the 44 of a millisecond.
+        assert_eq!(s.frames_per_packet, 48);
+        for (rate, frames) in [
+            (48_000, 48),
+            (96_000, 96),
+            (88_200, 96),
+            (192_000, 192),
+            (32_000, 32),
+        ] {
+            let text = text.replace("L16/44100", &format!("L16/{rate}"));
+            let s = Sdp::parse(&text).unwrap().streams().remove(0);
+            assert_eq!(s.frames_per_packet, frames, "{rate} Hz");
+        }
         assert_eq!(
             s.ref_clock,
             RefClock::Other("localmac=00-11-22-33-44-55".into())

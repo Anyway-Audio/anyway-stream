@@ -46,6 +46,19 @@ const SAP_INTERVAL_NS: i64 = 30_000_000_000;
 /// Announce often at first so a listener finds the stream quickly.
 const SAP_BURST_S: [i64; 5] = [1, 2, 4, 8, 16];
 const RESYNC_NS: i64 = 100_000_000;
+
+/// The least time between two packets while a late sender catches up,
+/// ns: half a packet time, so it catches up at twice the stream's rate
+/// and not back to back. A sender up to [`RESYNC_NS`] late (its thread
+/// stalled, or PTP time stepped forward within the step guard) still
+/// sends every packet, so a receiver with a long delay loses nothing;
+/// spread out, the late packets are not a burst of up to 100 packets in
+/// a millisecond on top of the gap, which a switch queue or a receiver
+/// with a small buffer (AES67-2023 7.5 requires 3 packet times) may
+/// drop part of.
+fn catch_up_gap_ns(packet_ns: i64) -> i64 {
+    packet_ns / 2
+}
 /// The most legs a stream is sent on: one, or two for SMPTE ST 2022-7.
 const MAX_LEGS: usize = 2;
 /// The `a=mid` of each leg of a stream sent on two, in order.
@@ -1536,6 +1549,9 @@ pub struct SendSession {
     announced: u64,
     /// See [`SendSession::stalled_packets`].
     stalled_packets: u64,
+    /// When the last packet was let go, local ns (see
+    /// [`catch_up_gap_ns`]).
+    last_left_ns: i64,
     /// See [`SendSession::warnings`].
     warnings: Vec<String>,
     /// See [`SendSession::dscp_warning`].
@@ -1850,6 +1866,7 @@ impl SendSession {
             sleeps,
             wait: net::sleep_until,
             stalled_packets: 0,
+            last_left_ns: i64::MIN / 2,
             warnings,
             gate: ResumeGate::default(),
             time_scale: 1,
@@ -2419,8 +2436,11 @@ impl SendSession {
                 failed: false,
             };
         }
-        (self.wait)(due);
-        let late_ns = local_now_ns() - due;
+        // Late (catching up): not back to back.
+        let spaced = self.last_left_ns + catch_up_gap_ns(self.packet_ns);
+        (self.wait)(due.max(spaced.min(now + self.packet_ns)));
+        self.last_left_ns = local_now_ns();
+        let late_ns = self.last_left_ns - due;
 
         let first_frame = source.fill(frame, &self.model, &self.media, &mut self.samples);
         // The media frame count, not the timestamp, sets AM824's AES3
@@ -2936,6 +2956,48 @@ pub(crate) mod tests {
             "the sequence number keeps step with the timestamp"
         );
         assert_eq!(session.stalled_packets(), u64::from(packets) - 1);
+    }
+
+    /// System review 2026-12-22, second pass, M3. A sender that is late
+    /// by less than the 100 ms at which it skips (its thread stalled, or
+    /// PTP time stepped forward within the step guard) still sends every
+    /// packet, but half a packet time apart and not back to back.
+    #[test]
+    fn a_late_sender_catches_up_at_twice_the_rate_not_back_to_back() {
+        let mut config = SendConfig::new("burst test", 2);
+        config.destination = Some(Ipv4Addr::new(239, 69, 253, 53));
+        let _member = member_on(Ipv4Addr::LOCALHOST, Ipv4Addr::new(239, 69, 253, 53));
+        let model = ClockModel::fixed(local_now_ns(), 1_797_000_000_000_000_000);
+        let mut session = SendSession::open(Ipv4Addr::LOCALHOST, config, None, model).unwrap();
+        let mut tone = Tone::new(1000.0, -20.0, SAMPLE_RATE, 2);
+        for _ in 0..20 {
+            session.send_next(&mut tone);
+        }
+        assert_eq!(catch_up_gap_ns(1_000_000), 500_000);
+        // 40 ms late (the fake clock moves on).
+        let (sequence, timestamp) = last_header(&session);
+        session.model.ptp_ref += 40_000_000;
+        let start = local_now_ns();
+        for _ in 0..40 {
+            let sent = session.send_next(&mut tone);
+            assert!(!sent.resynced && !sent.failed, "{sent:?}");
+            assert!(sent.late_ns > 0, "{sent:?}");
+        }
+        let took = local_now_ns() - start;
+        // 40 packets, 39 gaps of half a millisecond or more between them:
+        // 19.5 ms, where back to back they left in about one.
+        assert!(took >= 19_000_000, "40 late packets left in {took} ns");
+        // Every one sent, none skipped.
+        let (after_sequence, after_timestamp) = last_header(&session);
+        assert_eq!(after_sequence.wrapping_sub(sequence), 40);
+        assert_eq!(after_timestamp.wrapping_sub(timestamp), 40 * FRAMES as u32);
+        assert_eq!(session.stalled_packets(), 0);
+        // Caught up within about another 40 ms, and then on time again.
+        let mut late = i64::MAX;
+        for _ in 0..80 {
+            late = session.send_next(&mut tone).late_ns;
+        }
+        assert!(late < 5_000_000, "still {late} ns late");
     }
 
     /// A stall longer than the sequence space (65,536 packet times; 70 s
