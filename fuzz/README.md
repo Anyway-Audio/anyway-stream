@@ -3,8 +3,8 @@
 [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) (libFuzzer) targets
 for every parser of network input. A workspace of its own, not published;
 it uses only the public API of `anyway-stream-proto` and `anyway-dns`, which
-hold every parser (nothing in `anyway-stream` parses bytes from a socket
-except by calling them), and of `anyway-stream` for what interprets them
+hold every parser but a link's (nothing in `anyway-stream` parses bytes from a socket
+except by calling them), of `anyway-link-core`, which holds those, and of `anyway-stream` for what interprets them
 statefully (the AM824 reader and the receiver).
 
 ## Run
@@ -39,6 +39,7 @@ the two values must be equal.
 | `ptp_peer_delay` | `OrdinaryClock` on a P2P port: `handle_message` of any messages at any times (Pdelay_Req, Pdelay_Resp and Pdelay_Resp_Follow_Up from any ports, in any order), `poll`, and `sent` for each departure it reports | none; what it sends parses, never a Delay_Req, at most one Pdelay_Resp a message; the link delay is 0 to 10 ms and the neighbor rate ratio within 0.1 % of 1 |
 | `rtsp` | `rtsp::Response::parse` | none (no writer) |
 | `describe_request` | `anyway_stream::describe_server::protocol::parse_head`, then `answer` or `refusal`, up to 16 requests in a row | none; a head never takes more than `MAX_HEAD` bytes or `MAX_HEADERS` lines, answers stay small |
+| `link` | what a link between sites takes from its port: `anyway_link_core::wire::Message::read`, `rtcp::read_nacks`, and both ends of `session::Link` given any datagrams at any times | `Message::write`; no answer is longer than a hello |
 | `dns_wire` | `dns::Message::parse_counting_skipped` (anyway-dns `wire`) | `Message::write` |
 | `dns_message` | `anyway_dns::Message::parse` | `Message::write` |
 | `am824_reader` | `anyway_stream::am824::Am824Reader::read`, with resets, at any timestamps | none; counters never go down, samples are finite PCM, nothing allocates |

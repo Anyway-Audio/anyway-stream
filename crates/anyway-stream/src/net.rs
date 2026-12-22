@@ -4,7 +4,7 @@
 //! Sockets and the two system clocks.
 
 use std::io;
-use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
@@ -1853,6 +1853,15 @@ pub(crate) fn enable_destination_address(socket: &UdpSocket) -> bool {
     stamps::enable_destination(socket)
 }
 
+/// Receives one datagram with its arrival time and its sender, IPv4 or
+/// IPv6. A read cut short by a signal is made again.
+pub(crate) fn recv_from_any(
+    socket: &UdpSocket,
+    buf: &mut [u8],
+) -> io::Result<(Received, Option<SocketAddr>)> {
+    retrying(socket, || stamps::recv_from_any(socket, buf))
+}
+
 /// Receives one datagram with its arrival time, its sender and the address
 /// it was sent to. A read cut short by a signal is made again.
 pub(crate) fn recv_addressed(
@@ -1951,7 +1960,7 @@ pub(crate) fn system_clock_synchronised() -> bool {
 mod stamps {
     use super::{local_now_ns, Addressing, Received};
     use std::io;
-    use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket};
     use std::os::fd::AsRawFd;
 
     /// A stamp older than this, or from the future, is not believed.
@@ -2205,12 +2214,62 @@ mod stamps {
         socket: &UdpSocket,
         buf: &mut [u8],
     ) -> io::Result<(Received, Addressing, Option<u32>)> {
+        let (received, source, destination, interface) = recv_all(socket, buf)?;
+        let source = match source {
+            Some(SocketAddr::V4(source)) => Some(source),
+            _ => None,
+        };
+        let addressing = Addressing {
+            source,
+            destination,
+        };
+        Ok((received, addressing, interface))
+    }
+
+    pub fn recv_from_any(
+        socket: &UdpSocket,
+        buf: &mut [u8],
+    ) -> io::Result<(Received, Option<SocketAddr>)> {
+        recv_all(socket, buf).map(|(received, source, ..)| (received, source))
+    }
+
+    /// The address the kernel wrote, if it is an IPv4 or IPv6 one.
+    fn sender(name: &libc::sockaddr_storage, length: usize) -> Option<SocketAddr> {
+        let family = name.ss_family as libc::c_int;
+        let at = name as *const libc::sockaddr_storage;
+        if family == libc::AF_INET && length >= std::mem::size_of::<libc::sockaddr_in>() {
+            // SAFETY: the family says which address it is, the length that
+            // it is whole; a sockaddr_storage is aligned and large enough
+            // for either.
+            let v4 = unsafe { &*(at as *const libc::sockaddr_in) };
+            return Some(SocketAddr::V4(SocketAddrV4::new(
+                Ipv4Addr::from(u32::from_be(v4.sin_addr.s_addr)),
+                u16::from_be(v4.sin_port),
+            )));
+        }
+        if family == libc::AF_INET6 && length >= std::mem::size_of::<libc::sockaddr_in6>() {
+            // SAFETY: as above.
+            let v6 = unsafe { &*(at as *const libc::sockaddr_in6) };
+            return Some(SocketAddr::V6(SocketAddrV6::new(
+                Ipv6Addr::from(v6.sin6_addr.s6_addr),
+                u16::from_be(v6.sin6_port),
+                v6.sin6_flowinfo,
+                v6.sin6_scope_id,
+            )));
+        }
+        None
+    }
+
+    /// A datagram, its sender, and the address and interface it came to.
+    type All = (Received, Option<SocketAddr>, Option<Ipv4Addr>, Option<u32>);
+
+    fn recv_all(socket: &UdpSocket, buf: &mut [u8]) -> io::Result<All> {
         // Room for the stamps' and the destination's control messages,
         // aligned for their headers.
         let mut control = [0u64; 32];
-        // SAFETY: an all-zero sockaddr_in is valid; the kernel writes the
-        // sender's address into it, within the length given.
-        let mut name: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+        // SAFETY: an all-zero sockaddr_storage is valid; the kernel writes
+        // the sender's address into it, within the length given.
+        let mut name: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
         let mut iov = libc::iovec {
             iov_base: buf.as_mut_ptr() as *mut libc::c_void,
             iov_len: buf.len(),
@@ -2218,7 +2277,7 @@ mod stamps {
         // SAFETY: an all-zero msghdr is valid; the pointers set below
         // outlive the call, and the kernel writes within the given lengths.
         let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
-        message.msg_name = &mut name as *mut libc::sockaddr_in as *mut libc::c_void;
+        message.msg_name = &mut name as *mut libc::sockaddr_storage as *mut libc::c_void;
         message.msg_namelen = std::mem::size_of_val(&name) as libc::socklen_t;
         message.msg_iov = &mut iov;
         message.msg_iovlen = 1;
@@ -2271,14 +2330,7 @@ mod stamps {
             }
         }
         let stamp = stamp.filter(|&at| at <= now && now - at < MAX_AGE_NS);
-        let source = (message.msg_namelen as usize >= std::mem::size_of_val(&name)
-            && name.sin_family as libc::c_int == libc::AF_INET)
-            .then(|| {
-                SocketAddrV4::new(
-                    Ipv4Addr::from(u32::from_be(name.sin_addr.s_addr)),
-                    u16::from_be(name.sin_port),
-                )
-            });
+        let source = sender(&name, message.msg_namelen as usize);
         Ok((
             Received {
                 length: length as usize,
@@ -2286,10 +2338,8 @@ mod stamps {
                 kernel_stamped: stamp.is_some(),
                 hardware_ns,
             },
-            Addressing {
-                source,
-                destination,
-            },
+            source,
+            destination,
             interface,
         ))
     }
@@ -2318,6 +2368,20 @@ mod stamps {
         buf: &mut [u8],
     ) -> io::Result<(Received, Addressing, Option<u32>)> {
         recv_addressed(socket, buf).map(|(received, addressing)| (received, addressing, None))
+    }
+
+    pub fn recv_from_any(
+        socket: &UdpSocket,
+        buf: &mut [u8],
+    ) -> io::Result<(Received, Option<SocketAddr>)> {
+        let (length, from) = socket.recv_from(buf)?;
+        let received = Received {
+            length,
+            arrival_ns: local_now_ns(),
+            kernel_stamped: false,
+            hardware_ns: None,
+        };
+        Ok((received, Some(from)))
     }
 
     pub fn recv_addressed(

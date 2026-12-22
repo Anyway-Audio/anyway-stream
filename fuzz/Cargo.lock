@@ -13,6 +13,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "anyway-link-core"
+version = "0.1.0-beta.7"
+
+[[package]]
 name = "anyway-ptp-servo"
 version = "0.1.0-beta.7"
 
@@ -21,8 +25,10 @@ name = "anyway-stream"
 version = "0.1.0-beta.7"
 dependencies = [
  "anyway-dns",
+ "anyway-link-core",
  "anyway-ptp-servo",
  "anyway-stream-proto",
+ "getrandom",
  "if-addrs",
  "libc",
  "socket2",
@@ -34,6 +40,7 @@ name = "anyway-stream-fuzz"
 version = "0.0.0"
 dependencies = [
  "anyway-dns",
+ "anyway-link-core",
  "anyway-stream",
  "anyway-stream-proto",
  "libfuzzer-sys",

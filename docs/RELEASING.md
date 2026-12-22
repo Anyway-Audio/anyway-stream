@@ -104,22 +104,26 @@ Cargo.toml files:
 2. `anyway-stream-proto`: on `anyway-dns`.
 3. `anyway-ptp-servo`: depends on none of the project's crates (first
    published at the next release: a new name on crates.io).
-4. `anyway-stream`: on `anyway-stream-proto`, `anyway-dns` and `anyway-ptp-servo`.
-5. `anyway-stream-audio`: on `anyway-stream`.
-6. `anyway-card-layout`: on none (from macos-driver/).
-7. `anyway-card`: on `anyway-card-layout` (from macos-driver/).
-8. `anyway-card-bridge`: on `anyway-stream`, and on `anyway-card` on macOS.
-9. `anyway-cli`: on `anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge`,
+4. `anyway-link-core`: depends on none of the project's crates (first
+   published at the next release: a new name on crates.io, so its first
+   publish is by hand, and its trusted publisher is set after).
+5. `anyway-stream`: on `anyway-stream-proto`, `anyway-dns`,
+   `anyway-ptp-servo` and `anyway-link-core`.
+6. `anyway-stream-audio`: on `anyway-stream`.
+7. `anyway-card-layout`: on none (from macos-driver/).
+8. `anyway-card`: on `anyway-card-layout` (from macos-driver/).
+9. `anyway-card-bridge`: on `anyway-stream`, and on `anyway-card` on macOS.
+10. `anyway-cli`: on `anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge`,
    and on `anyway-card` on macOS.
 
-Steps 6 and 7 depend on nothing in 1 to 5 and may go first, but must be
-on crates.io before 8. A crate whose version did not change is skipped:
+Steps 7 and 8 depend on nothing in 1 to 6 and may go first, but must be
+on crates.io before 9. A crate whose version did not change is skipped:
 its pin already names a published version. Cargo resolves every
 dependency, the macOS-only ones included, when it packages a crate on
 Linux, so the bridge and the command cannot be packaged until the
 `anyway-card` they pin is on crates.io. The macos-driver
 crates (`anyway-card-layout`, `anyway-card`) are published from a Mac, and
-steps 7 and 8 are best run there too; 0.1.0-alpha.3 published the Mac crates
+steps 8 and 9 are best run there too; 0.1.0-alpha.3 published the Mac crates
 from Linux with `--no-verify`.
 
 ## The `=` pins
@@ -134,7 +138,8 @@ version bump fails at once.
 A version bump moves:
 
 - the workspace's line: `[workspace.package] version` in `Cargo.toml`,
-  and every pin on `anyway-stream`, `anyway-stream-audio` and `anyway-card-bridge`
+  and every pin on `anyway-link-core` (in `crates/anyway-stream`),
+  `anyway-stream`, `anyway-stream-audio` and `anyway-card-bridge`
   (in `crates/anyway-stream-audio`, `crates/anyway-card-bridge`,
   `tools/anyway-cli`, `tools/anyway-bench`);
 - `anyway-card`'s version in `macos-driver/card/Cargo.toml`, kept equal

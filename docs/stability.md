@@ -42,6 +42,7 @@ needs a new minor version (`0.2.0`), and there is none between betas.
 | `anyway-stream-proto` | Frozen since `0.1.0-beta.1`: additions only. **Checked**: the CI job "Semver (blocking for anyway-stream-proto and anyway-dns from beta)" fails on a breaking change once the crate's version and its baseline on crates.io are both beta or later (`scripts/semver-report.sh`). |
 | `anyway-dns` | Frozen, as `anyway-stream-proto`. |
 | `anyway-stream` (the session API) | Not frozen. It may change until the 1.0 release candidate. The semver job reports its breaks and does not fail on them. |
+| `anyway-link-core` | Not frozen, and new. Two ends of a link need the same message version. |
 | `anyway-stream-audio` | Not frozen, as `anyway-stream`. |
 | `anyway-cli` (the `anyway` command) | See "The command" below. |
 | `anyway-card`, `anyway-card-layout`, `anyway-card-bridge`, and the PipeWire card | Alpha, on the sound cards' own track. They change on their own schedule. The version number of `anyway-card-bridge` is the workspace's, and does not make it beta. |

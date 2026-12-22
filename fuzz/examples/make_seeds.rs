@@ -7,6 +7,7 @@
 //! written as the crates themselves write it where a writer exists.
 
 use anyway_dns::{self as message, wire};
+use anyway_link_core::wire::{self as link, MAX_BYTES};
 use anyway_stream_proto::ptp::{self, Announce, ClockIdentity, Header, Message, PortIdentity};
 use anyway_stream_proto::rtp::{RtpHeader, HEADER_LEN};
 use anyway_stream_proto::sap;
@@ -94,6 +95,26 @@ fn main() {
         put(&root, "sdp", name, text.as_bytes());
     }
     put(&root, "sdp", "sap_payload", SAP_SDP.as_bytes());
+
+    let from = link::Description {
+        name: "Studio B".into(),
+        ..link::Description::default()
+    };
+    let hello = link::Message::Hello {
+        link: 1,
+        call: 2,
+        cookie: 3,
+        from,
+    };
+    let state = link::Message::State {
+        session: 1,
+        state: link::State::default(),
+    };
+    for (name, message) in [("hello", hello), ("state", state)] {
+        let mut bytes = [0; MAX_BYTES];
+        let length = message.write(&mut bytes);
+        put(&root, "link", name, &bytes[..length]);
+    }
 
     let origin = Ipv4Addr::new(192, 0, 2, 50);
     put(

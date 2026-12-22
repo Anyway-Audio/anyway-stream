@@ -17,18 +17,21 @@ anyway-stream-proto = { path = "../anyway-stream-proto", version = "=0.1.0-beta.
 anyway-dns = { path = "../anyway-dns", version = "=0.1.0-beta.4", features = ["std"] }
 # The clock servos of `anyway phc sys` and `anyway phc gnss` (phc_tools).
 anyway-ptp-servo = { path = "../anyway-ptp-servo", version = "=0.1.0-beta.7" }
+# The logic of links between sites, with no I/O (link_session).
+anyway-link-core = { path = "../anyway-link-core", version = "=0.1.0-beta.7" }
 socket2 = { version = "0.5", features = ["all"] }
 if-addrs = "0.16"
+# Numbers nobody can guess: a link's cookies and tokens, and (feature
+# `srtp`) each sender's master key.
+getrandom = "0.4"
 # The SRTP packet transform (feature `srtp`, off by default): AES-128-GCM
 # (RFC 7714) from RustCrypto, the AES block cipher for RFC 3711's key
-# derivation, keys wiped on drop, and the system's random source for each
-# sender's own master key. aes-gcm is pinned exactly: the receiver's
+# derivation, and keys wiped on drop. aes-gcm is pinned exactly: the receiver's
 # index search relies on 0.11.1 checking the tag before it decrypts, so a
 # failed check leaves the buffer as it was (a test checks it).
 aes-gcm = { version = "=0.11.1", default-features = false, features = ["aes", "zeroize"], optional = true }
 aes = { version = "0.9", features = ["zeroize"], optional = true }
 zeroize = { version = "1.9", default-features = false, optional = true }
-getrandom = { version = "0.4", optional = true }
 # Key management for it (same feature): HMAC-SHA-1 for MIKEY's PRF and
 # MAC (RFC 3830 4.1.2, 4.2.4), and HKDF-SHA-256 with HMAC-SHA-256 for the
 # key that authenticates a description's format lines (RFC 5869).
@@ -73,7 +76,6 @@ srtp = [
     "dep:aes-gcm",
     "dep:aes",
     "dep:zeroize",
-    "dep:getrandom",
     "dep:hmac",
     "dep:sha1",
     "dep:sha2",

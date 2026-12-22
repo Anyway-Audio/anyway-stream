@@ -11,6 +11,7 @@ mod card;
 mod card_report;
 mod delivery_report;
 mod doctor;
+mod link;
 #[cfg(target_os = "macos")]
 mod mac_card;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -533,6 +534,11 @@ enum Command {
         dest: Option<Ipv4Addr>,
         #[arg(long, default_value_t = 5004)]
         port: u16,
+        /// How many routers the stream's packets may pass, 1 to 255 (1:
+        /// none) [default: 32 to a multicast group; the system's own,
+        /// usually 64, to a unicast address]
+        #[arg(long, value_name = "HOPS", value_parser = clap::value_parser!(u8).range(1..))]
+        ttl: Option<u8>,
         #[arg(long, default_value_t = 2)]
         channels: u16,
         /// Sample rate in Hz: 44100, 48000, 88200, 96000, 176400 or 192000,
@@ -680,6 +686,16 @@ enum Command {
         /// interface's subnet. May be given more than once
         #[arg(long, value_name = "PREFIX", requires = "serve_sdp")]
         sdp_allow: Vec<Prefix>,
+    },
+    /// Carry audio between two sites over a private network or a VPN
+    /// (Tailscale, WireGuard): one end listens, the other calls, and audio
+    /// goes either way or both. Lost packets are asked for again, and the
+    /// delay is chosen from the line and held. Public internet addresses
+    /// are refused: the link does not encrypt yet. No PTP, announcements or
+    /// control cross it. See docs/linking-sites.md
+    Link {
+        #[command(subcommand)]
+        command: link::LinkCommand,
     },
     /// Put streams on the Mac sound card's inputs and send its outputs,
     /// with the card on the network's clock (macOS)
@@ -877,6 +893,15 @@ fn run(cli: Cli) -> Result<()> {
     if let Command::Devices = cli.command {
         return audio::list_devices();
     }
+    let cli = match cli {
+        Cli {
+            command: Command::Link { command },
+            interface,
+            domain,
+            ..
+        } => return link::run(command, interface, domain),
+        other => other,
+    };
     if let Command::Phc { command } = &cli.command {
         return phc::run(command, &STOP);
     }
@@ -982,7 +1007,11 @@ fn run(cli: Cli) -> Result<()> {
         (None, None) => Lookup::Multicast,
     };
     match cli.command {
-        Command::Interfaces | Command::Devices | Command::Part(_) | Command::Phc { .. } => Ok(()),
+        Command::Interfaces
+        | Command::Devices
+        | Command::Part(_)
+        | Command::Phc { .. }
+        | Command::Link { .. } => Ok(()),
         Command::Doctor {
             seconds,
             long,
@@ -1105,6 +1134,7 @@ fn run(cli: Cli) -> Result<()> {
             name,
             dest,
             port,
+            ttl,
             channels,
             rate,
             encoding,
@@ -1172,6 +1202,7 @@ fn run(cli: Cli) -> Result<()> {
                 name,
                 dest,
                 port,
+                ttl,
                 channels,
                 format,
                 payload_type,
@@ -4420,6 +4451,7 @@ fn send(
     name: String,
     dest: Option<Ipv4Addr>,
     port: u16,
+    ttl: Option<u8>,
     channels: u16,
     format: SendFormat,
     payload_type: Option<u8>,
@@ -4460,6 +4492,7 @@ fn send(
     let mut config = SendConfig::new(name, channels);
     config.destination = dest;
     config.port = port;
+    config.ttl = ttl;
     config.domain = options.domain;
     config.sample_rate = format.rate;
     config.encoding = format.encoding;

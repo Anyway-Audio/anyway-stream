@@ -13,6 +13,49 @@ under them and stay as written.
 
 ## Unreleased
 
+### Added: `anyway link`, audio between two sites over a VPN
+
+`anyway-stream` (`link_session`), the new crate `anyway-link-core`, and the
+`anyway` command. [docs/linking-sites.md](docs/linking-sites.md),
+[docs/design/wan-links.md](docs/design/wan-links.md).
+
+- One end listens on one UDP port, the other calls, and L16 or L24 audio
+  goes either way or both. Lost packets are asked for again. The delay
+  (`short`, `normal`, `safe`, or a number of ms) is chosen from the line,
+  measured for 10 s, and then held; it takes 20 ms to 2 s.
+- **Private networks and VPNs only**: it does not encrypt yet, so it refuses
+  every address that is not private or a VPN's (100.64.0.0/10 and fd00::/8
+  included), and the listening end answers only the addresses given with
+  `--from`.
+- Each end follows the other's rate; with `--ptp` and traceable
+  grandmasters at both, audio plays at its timestamp plus a fixed delay.
+- A line that carries too little stops the sender, which says what it needs
+  and tries again by itself.
+- It is not AES67 conformance across the internet, and is not claimed to be.
+- `anyway-link-core` holds the logic with no I/O (`no_std`, no
+  dependencies). `getrandom`, until now only with the feature `srtp`, is a
+  dependency of `anyway-stream`.
+
+### Added: `anyway send --ttl`, and a warning for public addresses
+
+- `--ttl` (`SendConfig::ttl`): how many routers a stream's packets may pass.
+  Without it 32 for multicast and the system's own for unicast, as before.
+- A stream sent to a public unicast address is warned about: it is neither
+  encrypted nor repaired (`SendSession::warnings`).
+- [docs/linking-sites.md](docs/linking-sites.md): linking sites through SRT
+  or RIST gateways, with the commands checked in network namespaces.
+
+### Fixed: a path that changes no longer restarts a stream's clock
+
+- `anyway receive --stream-clock`: when the network's path grew or shrank by
+  more than 20 ms, the recovered clock started over, with about 5 s of
+  settling. Now it keeps its place and its rate while the sender's headers
+  run on. It moves once, and keeps its rate, only when packets then come
+  after they were to be played, or more than 200 ms from its line. A line
+  that is silent for more than 2 s no longer restarts it either.
+  `StreamClock::packet_heard` takes what the receiver knows of each packet;
+  `StreamClock::packet` works as before.
+
 ### Added: `anyway ptp sys`, the system clock on a PTP leader's time (ptp4l's role)
 
 `anyway-stream` and the `anyway` command. Linux only.

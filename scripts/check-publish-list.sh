@@ -3,7 +3,7 @@
 # Copyright (C) 2026 Chase Fiore
 
 # Checks a list of crate@version before anything is published: every name
-# is one of the nine published crates, the names are in the publish order
+# is one of the ten published crates, the names are in the publish order
 # of docs/RELEASING.md ("Publish order") with none twice, and each version
 # is the version in that crate's Cargo.toml (read with `cargo metadata`).
 # Prints "crate manifest-path" lines on success; exits 1 on the first
@@ -20,6 +20,7 @@ order=(
   "anyway-dns crates/anyway-dns/Cargo.toml"
   "anyway-stream-proto crates/anyway-stream-proto/Cargo.toml"
   "anyway-ptp-servo crates/anyway-ptp-servo/Cargo.toml"
+  "anyway-link-core crates/anyway-link-core/Cargo.toml"
   "anyway-stream crates/anyway-stream/Cargo.toml"
   "anyway-stream-audio crates/anyway-stream-audio/Cargo.toml"
   "anyway-card-layout macos-driver/layout/Cargo.toml"
