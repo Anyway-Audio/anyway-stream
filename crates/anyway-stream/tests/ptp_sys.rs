@@ -196,6 +196,25 @@ fn the_system_clock_s_follower_only_ever_sends_delay_requests() {
     std::thread::sleep(Duration::from_secs(10));
     let alone_until = Instant::now();
 
+    // The kernel's frequency adjustment of the system clock, read every
+    // 250 ms for the rest of the run: the host's own NTP daemon (chronyd
+    // on a CI runner) may move it while the test runs, and the copy of the
+    // system clock follows whatever it is, so one reading at the start is
+    // not what the slope is to be compared with.
+    let kernel_freq: Arc<Mutex<Vec<(Instant, f64)>>> = Arc::default();
+    let stop_freq = Arc::new(AtomicBool::new(false));
+    let freq_reader = {
+        let (kernel_freq, stop_freq) = (kernel_freq.clone(), stop_freq.clone());
+        std::thread::spawn(move || {
+            while !stop_freq.load(Ordering::Relaxed) {
+                if let Ok(ppb) = SystemClock.frequency_ppb() {
+                    kernel_freq.lock().unwrap().push((Instant::now(), ppb));
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        })
+    };
+
     let mut lead = PtpConfig::prefer(DOMAIN, 100);
     lead.identity = Some(leader_id);
     let leader = PtpService::start_for_test(Ipv4Addr::LOCALHOST, lead, network)
@@ -214,7 +233,6 @@ fn the_system_clock_s_follower_only_ever_sends_delay_requests() {
         std::thread::sleep(Duration::from_millis(100));
     };
     let leader_started = started;
-    let freq_ppb = SystemClock.frequency_ppb().unwrap_or(0.0);
     // A management GET to the group: the leader answers it, the
     // follower never does.
     let asker = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -237,6 +255,9 @@ fn the_system_clock_s_follower_only_ever_sends_delay_requests() {
         }
     }
     stop.store(true, Ordering::Relaxed);
+    stop_freq.store(true, Ordering::Relaxed);
+    freq_reader.join().unwrap();
+    let kernel_freq = kernel_freq.lock().unwrap().clone();
     let end = runner
         .join()
         .unwrap()
@@ -269,17 +290,17 @@ fn the_system_clock_s_follower_only_ever_sends_delay_requests() {
     // Its slope while locked is the kernel's frequency adjustment and
     // nothing else (the raw clock's own rate cancels): fitted over the
     // locked updates.
-    let points: Vec<(f64, f64)> = statuses
+    let locked_at: Vec<(Instant, f64)> = statuses
         .lock()
         .unwrap()
         .iter()
         .filter(|(_, s)| s.sys.state == SysState::Locked)
-        .filter_map(|(at, s)| {
-            Some((
-                at.duration_since(alone_until).as_secs_f64(),
-                s.system_offset_ns? as f64,
-            ))
-        })
+        .filter_map(|(at, s)| Some((*at, s.system_offset_ns? as f64)))
+        .collect();
+    assert!(locked_at.len() >= 20, "{} locked updates", locked_at.len());
+    let points: Vec<(f64, f64)> = locked_at
+        .iter()
+        .map(|(at, y)| (at.duration_since(alone_until).as_secs_f64(), *y))
         .collect();
     let n = points.len() as f64;
     let (mt, my) = points
@@ -287,24 +308,61 @@ fn the_system_clock_s_follower_only_ever_sends_delay_requests() {
         .fold((0.0, 0.0), |(a, b), (t, y)| (a + t / n, b + y / n));
     let slope = points.iter().map(|(t, y)| (t - mt) * (y - my)).sum::<f64>()
         / points.iter().map(|(t, _)| (t - mt).powi(2)).sum::<f64>();
-    eprintln!(
-        "slope of system clock - leader over {} locked updates: {slope:.0} ppb, the kernel's \
-         adjustment {freq_ppb:.0} ppb",
-        points.len()
-    );
-    assert!(points.len() >= 20, "{} locked updates", points.len());
+    // The kernel's adjustment over the same span: its lowest and highest
+    // readings, and their mean.
+    let (first, last) = (locked_at[0].0, locked_at[locked_at.len() - 1].0);
+    let during: Vec<f64> = kernel_freq
+        .iter()
+        .filter(|(at, _)| *at >= first && *at <= last)
+        .map(|(_, ppb)| *ppb)
+        .collect();
     assert!(
-        (slope - freq_ppb).abs() < 1_500.0,
-        "slope {slope} ppb, kernel {freq_ppb} ppb"
+        during.len() >= 4,
+        "{} readings of the kernel's adjustment while locked",
+        during.len()
     );
+    let lo = during.iter().copied().fold(f64::INFINITY, f64::min);
+    let hi = during.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let mean = during.iter().sum::<f64>() / during.len() as f64;
+    eprintln!(
+        "slope of system clock - leader over {} locked updates: {slope:.0} ppb; the kernel's \
+         adjustment over them, {} readings: {lo:.0} to {hi:.0} ppb, mean {mean:.0}",
+        points.len(),
+        during.len()
+    );
+    // Off the readings' range by less than 1.5 ppm.
+    let off = if slope < lo {
+        lo - slope
+    } else if slope > hi {
+        slope - hi
+    } else {
+        0.0
+    };
+    assert!(
+        off < 1_500.0,
+        "slope {slope} ppb, the kernel's {lo} to {hi} ppb (mean {mean}) while locked"
+    );
+    // The offset at the end: the adjustment's mean since the leader
+    // started, over that time, give or take its spread over it.
+    let since_leader: Vec<f64> = kernel_freq
+        .iter()
+        .filter(|(at, _)| *at >= leader_started)
+        .map(|(_, ppb)| *ppb)
+        .collect();
+    let freq_ppb = since_leader.iter().sum::<f64>() / since_leader.len().max(1) as f64;
+    let spread = since_leader
+        .iter()
+        .copied()
+        .fold(f64::NEG_INFINITY, f64::max)
+        - since_leader.iter().copied().fold(f64::INFINITY, f64::min);
     let real = locked.system_offset_ns.expect("measured") as f64;
     let since = (leader_started.elapsed().as_secs_f64() - 15.0).max(0.0);
     let expected = freq_ppb * since;
     eprintln!(
-        "system clock - leader {real} ns; the kernel's {freq_ppb:.0} ppb over about {since:.1} s since the leader started: {expected:.0} ns"
+        "system clock - leader {real} ns; the kernel's mean {freq_ppb:.0} ppb (spread {spread:.0}) over about {since:.1} s since the leader started: {expected:.0} ns"
     );
     assert!(
-        (real - expected).abs() < 20_000.0 + freq_ppb.abs() * 3.0,
+        (real - expected).abs() < 20_000.0 + freq_ppb.abs() * 3.0 + spread.max(0.0) * since,
         "{real} ns, expected about {expected} ns"
     );
     assert!(
