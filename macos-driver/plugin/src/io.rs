@@ -93,6 +93,28 @@ pub(crate) fn host_nanos() -> u64 {
     }
 }
 
+/// The host time (ticks) from which the audio path moves no audio to or
+/// from the memory: the console guard's lease (`state::publish_lease`);
+/// u64::MAX while it is not held.
+static LEASE_UNTIL: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Sets the lease to end at `until_ns` (host nanoseconds; None: not held).
+/// Not for the audio path (it divides).
+pub(crate) fn set_lease(until_ns: Option<u64>) {
+    let tps = f64::from_bits(TICKS_PER_SECOND.load(Ordering::Relaxed));
+    let ticks = match until_ns {
+        Some(ns) if tps > 0.0 => (ns as f64 * tps / 1e9) as u64,
+        _ => u64::MAX,
+    };
+    LEASE_UNTIL.store(ticks, Ordering::Release);
+}
+
+/// Whether the lease holds now: one atomic load and a read of the host
+/// clock, so safe on the audio thread.
+fn lease_holds() -> bool {
+    host_now() < LEASE_UNTIL.load(Ordering::Acquire)
+}
+
 /// Sets the host time the clock reads (None: the real host clock again).
 #[cfg(feature = "test-hooks")]
 pub(crate) fn set_test_now(t: Option<u64>) {
@@ -360,7 +382,10 @@ fn frame_of(sample_time: f64) -> u64 {
 /// DoIOOperation, in place on `buf`: WriteMix on the output stream copies
 /// the mix into the output ring at the cycle's output sample time; ReadInput
 /// on the input stream fills the buffer from the input ring at the input
-/// sample time, silence where the ring holds nothing.
+/// sample time, silence where the ring holds nothing. Past the console
+/// guard's lease (`lease_holds`) the mix goes nowhere and the input is
+/// silence: the user the memory went to has not been seen at the screen
+/// for too long.
 ///
 /// # Safety
 /// `cycle` is null or a valid cycle info; `buf` is null or holds `frames`
@@ -372,6 +397,9 @@ pub unsafe fn do_io(stream: u32, op: u32, frames: u32, cycle: *const CycleInfo, 
     let frames = frames as usize;
     match (op, stream) {
         (OP_WRITE_MIX, STREAM_OUT) => {
+            if !lease_holds() {
+                return;
+            }
             let outputs = state::outputs();
             let Some(region) = state::region() else {
                 return;
@@ -387,6 +415,10 @@ pub unsafe fn do_io(stream: u32, op: u32, frames: u32, cycle: *const CycleInfo, 
         (OP_READ_INPUT, STREAM_IN) => {
             let inputs = state::inputs();
             let out = std::slice::from_raw_parts_mut(buf as *mut f32, frames * inputs as usize);
+            if !lease_holds() {
+                out.fill(0.0);
+                return;
+            }
             match state::region() {
                 Some(region) => {
                     let gen = region.generation();

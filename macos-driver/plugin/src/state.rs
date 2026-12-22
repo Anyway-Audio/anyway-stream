@@ -165,7 +165,13 @@ pub unsafe fn initialize(host: Host) {
     acc.share_retry = first_retry(&held);
     acc.backing = Some(held);
     acc.guard.revoke();
+    publish_lease(&acc);
     drop(acc);
+    if !access::notifying() {
+        access::log(
+            "configd's notification of a console change could not be set up; the ticker's looks alone find one",
+        );
+    }
     // Without the ticker the card still works, its clock moving only
     // while a program runs IO, as earlier builds did; a console change is
     // then seen at the next request for the name.
@@ -283,13 +289,20 @@ pub fn access_for(pid: i32) -> String {
     }
     let console = access::console_uid();
     let changed = matches!(acc.guard.granted(), Some(g) if console != Some(g));
-    if changed {
-        if ticker::alive() {
-            CONSOLE_CHANGED.store(true, SeqCst);
-            ticker::wake_now();
-        } else if acc.guard.look(now_ns(), console).rotate {
+    if changed && !ticker::alive() {
+        let look = acc.guard.look(now_ns(), console);
+        if look.changed {
+            log_console("a request", look.console);
+        }
+        if look.rotate {
             rotate(&mut acc);
         }
+    } else if acc.guard.saw(console) {
+        log_console("a request", console);
+    }
+    if changed && ticker::alive() {
+        CONSOLE_CHANGED.store(true, SeqCst);
+        ticker::wake_now();
     }
     let answer = if changed && acc.guard.granted().is_some() {
         Err(Refusal::Rotating)
@@ -300,7 +313,7 @@ pub fn access_for(pid: i32) -> String {
             _ => Err(Refusal::NotShared),
         }
     };
-    match answer {
+    let given = match answer {
         Ok((uid, name)) => {
             acc.guard.grant(uid, now_ns());
             name
@@ -309,7 +322,9 @@ pub fn access_for(pid: i32) -> String {
             log_refusal(&mut acc, pid, why);
             String::new()
         }
-    }
+    };
+    publish_lease(&acc);
+    given
 }
 
 /// pdAc for process `pid`, padded with the request's `nonce`: the
@@ -338,15 +353,12 @@ fn log_refusal(acc: &mut Access, pid: i32, why: Refusal) {
 }
 
 /// configd's notification (on its own queue): the console user changed.
-/// Wakes the ticker; if no ticker runs (it never started, or it died),
-/// looks and rotates here, so the cut-off never waits for a request.
+/// Looks and, if the user the name went to has left the screen, rotates
+/// here, whether the ticker runs or not, so the cut-off waits for neither
+/// a wake nor a request. Every notification is logged with what the look
+/// answered (a uid, never a name).
 pub fn console_notified() {
-    CONSOLE_CHANGED.store(true, SeqCst);
-    if ticker::alive() {
-        ticker::wake_now();
-    } else {
-        check_console();
-    }
+    look_at_console(Source::Configd);
 }
 
 /// Whether process `pid` may change the card's settings (pdCh, pdNm):
@@ -370,22 +382,90 @@ pub fn may_set(pid: i32) -> bool {
 }
 
 /// The ticker's check at each wake: lets go of retired memory no call
-/// holds any more, and, if the console user may have changed (configd said
-/// so, a request saw it, the last look was unknown, or it is time for the
-/// occasional look), looks; if the user the memory's name went to is no
-/// longer at the screen, rotates.
+/// holds any more, and, while the memory's name is out, looks at the
+/// console (every wake: see anyway_card_layout's `ConsoleGuard`); if the
+/// user the name went to is no longer at the screen, rotates. A look that
+/// confirms that user renews the audio path's lease.
 pub fn check_console() {
+    look_at_console(Source::Ticker);
+}
+
+/// Who looks at the console.
+#[derive(Clone, Copy)]
+enum Source {
+    /// A ticker wake.
+    Ticker,
+    /// configd's notification.
+    Configd,
+}
+
+/// One look by `source`, as `check_console` and `console_notified` say.
+/// Logs a lapse of the lease (once per lapse), every notification, and
+/// every look whose answer changed; then publishes the lease to the
+/// audio path.
+fn look_at_console(source: Source) {
     let mut acc = access_lock();
     release_retired(&mut acc);
     retry_share(&mut acc, Instant::now());
     let now = now_ns();
-    if CONSOLE_CHANGED.swap(false, SeqCst) {
-        let _ = acc.guard.notified(now, access::console_uid);
+    let asked = CONSOLE_CHANGED.swap(false, SeqCst);
+    if let Some(ago) = acc.guard.lapsed(now) {
+        access::log(&format!(
+            "the lease on the audio path ran out: the user the card's memory went to \
+             was last confirmed at the screen {} ms ago; no audio moves to or from the \
+             memory until a look confirms that user",
+            ago / 1_000_000
+        ));
     }
-    acc.guard.set_notifying(access::notifying());
-    if acc.guard.wake(now, access::console_uid).rotate {
+    let (look, by) = match source {
+        Source::Configd => (
+            acc.guard.notified(now, access::console_uid),
+            "configd's notification",
+        ),
+        Source::Ticker => (
+            acc.guard.wake(now, access::console_uid),
+            if asked {
+                "the ticker, woken by a request"
+            } else {
+                "the ticker"
+            },
+        ),
+    };
+    if matches!(source, Source::Configd) || look.changed {
+        log_console(by, look.console);
+    }
+    if look.rotate {
         rotate(&mut acc);
     }
+    publish_lease(&acc);
+}
+
+/// One line: what a look by `by` found at the screen. A uid, never a name.
+fn log_console(by: &str, console: Option<u32>) {
+    let who = match console {
+        Some(0) => "uid 0 (the login window)".to_string(),
+        Some(uid) => format!("uid {uid}"),
+        None => "not known".to_string(),
+    };
+    access::log(&format!("{by}: the user at the screen is {who}"));
+}
+
+/// Hands the guard's lease to the audio path. Only while the ticker runs,
+/// since only its wakes renew the lease: with no ticker the audio path is
+/// not held (the cut-off then rests on configd's notification and on
+/// requests, as before the lease).
+fn publish_lease(acc: &Access) {
+    io::set_lease(if ticker::alive() {
+        acc.guard.lease_until()
+    } else {
+        None
+    });
+}
+
+/// The ticker ended: the audio path is no longer held (`publish_lease`).
+pub fn lease_off() {
+    let acc = access_lock();
+    publish_lease(&acc);
 }
 
 /// The host time in nanoseconds (the card's clock's host time: a test's
@@ -931,6 +1011,7 @@ pub fn reset() {
     }
     acc.guard = ConsoleGuard::new();
     acc.share_retry = None;
+    io::set_lease(None);
     drop(acc);
     CONSOLE_CHANGED.store(false, SeqCst);
     set_region_name("");

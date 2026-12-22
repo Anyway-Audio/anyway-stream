@@ -1,23 +1,39 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Chase Fiore
 
-//! When the plug-in looks at who is at the Mac's screen, and when it cuts
-//! off the user its memory's name went to: the rule alone, with no clock
-//! and no system call of its own, so it is tested with a fake clock (and on
-//! Linux too).
+//! When the plug-in looks at who is at the Mac's screen, when it cuts off
+//! the user its memory's name went to, and the lease that bounds how long
+//! the audio path serves that user without a fresh look: the rule alone,
+//! with no clock and no system call of its own, so it is tested with a
+//! fake clock (and on Linux too).
 //!
 //! The plug-in keeps one `ConsoleGuard` behind its access lock. A grant
 //! (the name given to a uid), configd's notification and each ticker wake
 //! go through it; it answers whether to rotate the memory. A look at the
 //! console is a closure the guard calls only when its rule says to look.
 //! Times are nanoseconds of one monotonic clock, from any origin.
+//!
+//! The rule:
+//!
+//! - While the name is out, every ticker wake looks, and so does every
+//!   notification from configd. Nothing counts wakes: a timer the system
+//!   lets slip makes the looks later, never rarer than the wakes.
+//! - A look that answers another uid (the login window's 0 too) rotates
+//!   at once; an unknown answer rotates only when it is the second in a
+//!   row.
+//! - The lease: the time of the last look that confirmed the user the
+//!   name went to (the grant counts as one). While the name is out and
+//!   that is [`LEASE_NS`] old or older, the audio path moves no audio to
+//!   or from the memory (`may_pass` is false). So however late the looks
+//!   come, the old user's engine hears and feeds the card for at most
+//!   [`LEASE_NS`] after the last time that user was seen at the screen.
 
 /// Unknown answers in a row that count as a change.
 const NONES_FOR_A_CHANGE: u8 = 2;
 
-/// With configd's notification, the ticker also looks at the console once
-/// in this many wakes, in case a notification is missed.
-pub const POLL_EVERY: u32 = 24;
+/// How long the audio path serves the user the name went to after the
+/// last look that confirmed that user: 2 s.
+pub const LEASE_NS: u64 = 2_000_000_000;
 
 /// Tells a change of the console user from a lookup that failed once.
 #[derive(Debug, Default, Clone)]
@@ -57,7 +73,7 @@ impl ConsoleWatch {
         }
     }
 
-    /// True after an unknown answer: the next wake looks again.
+    /// True after an unknown answer: the next look may rotate.
     pub fn pending(&self) -> bool {
         self.nones > 0
     }
@@ -84,12 +100,10 @@ pub struct ConsoleGuard {
     granted: Option<u32>,
     /// Tells a console change from a lookup that failed once.
     watch: ConsoleWatch,
-    /// configd said, or a request saw, that the console changed.
-    told: bool,
-    /// configd's notification is set up.
-    notifying: bool,
-    /// Wakes while a grant is out, for the occasional look.
-    wakes: u32,
+    /// When a look last confirmed `granted` (or it was granted).
+    confirmed: u64,
+    /// The lease's lapse since the last confirmation was told (`lapsed`).
+    lapse_told: bool,
     /// The answer of the latest look (None before the first).
     seen: Option<Option<u32>>,
 }
@@ -105,16 +119,10 @@ impl ConsoleGuard {
         ConsoleGuard {
             granted: None,
             watch: ConsoleWatch::new(),
-            told: false,
-            notifying: false,
-            wakes: 0,
+            confirmed: 0,
+            lapse_told: false,
             seen: None,
         }
-    }
-
-    /// Whether configd tells the plug-in when the console user changes.
-    pub fn set_notifying(&mut self, on: bool) {
-        self.notifying = on;
     }
 
     /// The uid the memory's name went to, if it went to anyone.
@@ -122,9 +130,10 @@ impl ConsoleGuard {
         self.granted
     }
 
-    /// The name was given to `uid` at `now`.
-    pub fn grant(&mut self, uid: u32, _now: u64) {
+    /// The name was given to `uid` at `now`: a confirmation too.
+    pub fn grant(&mut self, uid: u32, now: u64) {
         self.granted = Some(uid);
+        self.confirm(now);
     }
 
     /// The memory was rotated: nobody holds the new name.
@@ -132,19 +141,28 @@ impl ConsoleGuard {
         self.granted = None;
     }
 
+    fn confirm(&mut self, now: u64) {
+        self.confirmed = now;
+        self.lapse_told = false;
+    }
+
     /// A look at the console made elsewhere (a request): whether the
-    /// answer differs from the look before it.
+    /// answer differs from the look before it. Not a confirmation.
     pub fn saw(&mut self, console: Option<u32>) -> bool {
         let changed = self.seen.is_some_and(|s| s != console);
         self.seen = Some(console);
         changed
     }
 
-    /// One look that answered `console`, made now whatever the rule:
-    /// whether to rotate.
-    pub fn look(&mut self, _now: u64, console: Option<u32>) -> Look {
+    /// One look that answered `console` at `now`, whatever the rule:
+    /// whether to rotate. An answer of the user the name went to confirms
+    /// that user.
+    pub fn look(&mut self, now: u64, console: Option<u32>) -> Look {
         let changed = self.saw(console);
         let rotate = self.watch.observe(self.granted, console);
+        if !rotate && console.is_some() && console == self.granted {
+            self.confirm(now);
+        }
         Look {
             looked: true,
             console,
@@ -153,35 +171,43 @@ impl ConsoleGuard {
         }
     }
 
-    /// configd's notification (or a request that saw the console change)
-    /// at `now`; `console` looks.
-    pub fn notified(&mut self, _now: u64, _console: impl FnOnce() -> Option<u32>) -> Look {
-        self.told = true;
-        Look::default()
+    /// configd's notification at `now`: looks at once (`console`), the
+    /// name out or not, and rotates by itself if it must; no wake needed.
+    pub fn notified(&mut self, now: u64, console: impl FnOnce() -> Option<u32>) -> Look {
+        self.look(now, console())
     }
 
-    /// A ticker wake at `now`; `console` looks, if the rule says to.
+    /// A ticker wake at `now`: while the name is out, looks (`console`).
     pub fn wake(&mut self, now: u64, console: impl FnOnce() -> Option<u32>) -> Look {
-        let told = std::mem::take(&mut self.told);
-        let Some(_) = self.granted else {
+        if self.granted.is_none() {
             let _ = self.watch.observe(None, None);
             return Look::default();
-        };
-        self.wakes = self.wakes.wrapping_add(1);
-        let look = told
-            || !self.notifying
-            || self.watch.pending()
-            || self.wakes.is_multiple_of(POLL_EVERY);
-        if look {
-            self.look(now, console())
-        } else {
-            Look::default()
         }
+        self.look(now, console())
     }
 
-    /// Whether the audio path may move audio to and from the memory at `now`.
-    pub fn may_pass(&self, _now: u64) -> bool {
-        true
+    /// Whether the audio path may move audio to and from the memory at
+    /// `now`: always with the name given to nobody, else only within the
+    /// lease of the last confirmation.
+    pub fn may_pass(&self, now: u64) -> bool {
+        self.lease_until().is_none_or(|until| now < until)
+    }
+
+    /// The time from which the audio path is held (None: not held).
+    pub fn lease_until(&self) -> Option<u64> {
+        self.granted
+            .map(|_| self.confirmed.saturating_add(LEASE_NS))
+    }
+
+    /// Once per lapse of the lease: how long ago, at `now`, the user the
+    /// name went to was last confirmed. None while the lease holds, with
+    /// nothing granted, or when this lapse was told already.
+    pub fn lapsed(&mut self, now: u64) -> Option<u64> {
+        if self.lapse_told || self.may_pass(now) {
+            return None;
+        }
+        self.lapse_told = true;
+        Some(now.saturating_sub(self.confirmed))
     }
 }
 
@@ -215,13 +241,12 @@ mod tests {
     const WAKE: u64 = 85_333_333;
     /// The audio path's lease, as the brief sets it.
     const LEASE: u64 = 2 * S;
+    const _: () = assert!(LEASE == LEASE_NS);
 
-    /// A guard as the plug-in has it in Core Audio's helper: configd's
-    /// notification set up (it just does not arrive in these tests).
+    /// A guard as the plug-in has it in Core Audio's helper (configd's
+    /// notification set up or not makes no difference to the rule now).
     fn guard() -> ConsoleGuard {
-        let mut g = ConsoleGuard::new();
-        g.set_notifying(true);
-        g
+        ConsoleGuard::new()
     }
 
     /// Ticker wakes at `times`, the console answering `console(t)`; a
@@ -349,5 +374,43 @@ mod tests {
         g.grant(501, S);
         g.revoke();
         assert!(g.may_pass(100 * S));
+    }
+    #[test]
+    fn a_lapse_is_told_once_until_confirmed_again() {
+        let mut g = guard();
+        g.grant(501, S);
+        assert_eq!(g.lapsed(S + LEASE - 1), None);
+        assert_eq!(g.lapsed(S + LEASE + 5 * MS), Some(LEASE + 5 * MS));
+        assert_eq!(g.lapsed(S + LEASE + 10 * MS), None);
+        assert!(!g.may_pass(S + LEASE + 10 * MS));
+        // Confirmed: passes, and the next lapse is told again.
+        assert!(!g.wake(10 * S, || Some(501)).rotate);
+        assert!(g.may_pass(10 * S));
+        assert_eq!(g.lapsed(10 * S + LEASE), Some(LEASE));
+        // With nothing granted there is no lapse.
+        g.revoke();
+        assert_eq!(g.lapsed(100 * S), None);
+    }
+
+    #[test]
+    fn an_unknown_answer_or_another_user_does_not_confirm() {
+        let mut g = guard();
+        g.grant(501, S);
+        assert!(!g.wake(2 * S, || None).rotate);
+        assert!(!g.may_pass(S + LEASE));
+        let look = g.wake(2 * S + WAKE, || Some(502));
+        assert!(look.rotate && look.changed && look.console == Some(502));
+    }
+
+    #[test]
+    fn a_look_says_when_the_answer_changed() {
+        let mut g = guard();
+        g.grant(501, S);
+        assert!(!g.wake(2 * S, || Some(501)).changed);
+        assert!(!g.wake(3 * S, || Some(501)).changed);
+        assert!(g.saw(Some(0)));
+        assert!(!g.saw(Some(0)));
+        let n = g.notified(4 * S, || Some(0));
+        assert!(n.looked && !n.changed && n.rotate);
     }
 }

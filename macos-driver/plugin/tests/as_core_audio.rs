@@ -2818,3 +2818,68 @@ fn the_audio_path_obeys_the_lease() {
     drop(card);
     drop(clock);
 }
+
+#[test]
+fn with_the_ticker_running_configds_notification_rotates_by_itself() {
+    let _turn = serial();
+    // The ticker does not wake on its own meanwhile.
+    set_ticker_wake_for_tests(Some(Duration::from_secs(3_600)));
+    let card = Card::start();
+    assert_eq!(ticker_threads_for_tests(), 1);
+    let old = card.shared();
+    let r = unsafe { Region::from_init(old.ptr) };
+    let before = log_lines_for_tests().len();
+    set_console_uid_for_tests(Some(Some(my_uid() + 1)));
+    console_notified_for_tests();
+    set_ticker_wake_for_tests(None);
+    assert!(r.revoked(), "the notification did not rotate");
+    let lines = log_lines_for_tests();
+    let told = format!(
+        "configd's notification: the user at the screen is uid {}",
+        my_uid() + 1
+    );
+    assert!(lines[before..].contains(&told), "{:?}", &lines[before..]);
+    for l in &lines[before..] {
+        assert!(!l.contains(secret_of(&card.name())), "{l}");
+    }
+}
+
+#[test]
+fn the_ticker_looks_at_every_usual_wake_with_no_notification() {
+    let _turn = serial();
+    let card = Card::start();
+    let old = card.shared();
+    let r = unsafe { Region::from_init(old.ptr) };
+    // Let the ticker settle into its usual wakes, then the console changes
+    // with no notification.
+    ticker_wakes(2);
+    set_console_uid_for_tests(Some(Some(my_uid() + 1)));
+    // Within two wakes (about 171 ms); a generous margin for a busy machine.
+    let deadline = Instant::now() + Duration::from_millis(1_000);
+    while !r.revoked() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(r.revoked(), "the ticker did not look at its usual wakes");
+}
+
+#[test]
+fn the_rightful_user_keeps_the_lease_past_its_length() {
+    let _turn = serial();
+    let card = Card::start();
+    let m = card.shared();
+    card.start_io();
+    let mut at = 0.0;
+    let mut head = 0;
+    // 2.5 s of IO on the real clock, the ticker at its usual wakes: never held.
+    let end = Instant::now() + Duration::from_millis(2_500);
+    while Instant::now() < end {
+        let mut buf = ramp(512);
+        card.io(OP_WRITE_MIX, at, &mut buf);
+        let now = m.region().output_head();
+        assert!(now > head, "output was held at sample {at}");
+        head = now;
+        at += 512.0;
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    card.stop_io();
+}

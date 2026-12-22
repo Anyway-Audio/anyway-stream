@@ -15,10 +15,16 @@
 //!
 //! After the clock's step, each wake also handles a change of the user at
 //! the Mac's screen (`state::check_console`), which may rotate the card's
-//! memory (see `docs/design/card-access.md`). That takes a lock and, when
-//! configd said the console changed (or once in 24 wakes), asks configd
-//! who is at the screen: a system call and a message, never on the audio
-//! thread. configd's notification and a `pdAc` request wake it early.
+//! memory (see `docs/design/card-access.md`). That takes a lock and,
+//! while the memory's name is out, asks configd who is at the screen at
+//! every wake: a system call and a message, never on the audio thread. A
+//! look that finds the same user renews the audio path's lease. A `pdAc`
+//! request that saw a change wakes it early.
+//!
+//! The thread runs at the user-initiated QoS class, so the system does not
+//! let its timer slip as it may for a background thread; a wake that comes
+//! more than [`LATE_WAKE`] after the one before (and later than it was
+//! asked for) is logged, so throttling shows in the log.
 //!
 //! The thread lives until `stop` (the reset), which joins it before the
 //! region is let go. Only the tests reset: the plug-in has no teardown
@@ -31,7 +37,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The usual wait between wakes: a quarter of a zero period.
 const WAKE: Duration =
@@ -50,6 +56,8 @@ static TEST_REFUSE_SPAWN: AtomicBool = AtomicBool::new(false);
 static TEST_PANIC: AtomicBool = AtomicBool::new(false);
 /// Ticker threads started and not yet ended.
 static RUNNING: AtomicU32 = AtomicU32::new(0);
+/// A gap between wakes longer than this (and than the wait asked for) is logged.
+pub const LATE_WAKE: Duration = Duration::from_millis(500);
 
 struct Ticker {
     thread: JoinHandle<()>,
@@ -107,9 +115,13 @@ fn run(stop: &AtomicBool) {
                 crate::state::add_status(&format!("{IO_ONLY}: the ticker thread stopped"));
             }
             RUNNING.fetch_sub(1, Ordering::Relaxed);
+            // Nothing renews the lease now: the audio path is not held.
+            crate::state::lease_off();
         }
     }
     let _ended = Ended;
+    raise_qos();
+    let mut last = Instant::now();
     while !stop.load(Ordering::Acquire) {
         #[cfg(feature = "test-hooks")]
         if TEST_PANIC.swap(false, Ordering::Relaxed) {
@@ -118,7 +130,32 @@ fn run(stop: &AtomicBool) {
         io::tick();
         // Not part of the clock's step: system calls, and a lock.
         crate::state::check_console();
-        std::thread::park_timeout(wake());
+        let asked = wake();
+        std::thread::park_timeout(asked);
+        let now = Instant::now();
+        let gap = now.saturating_duration_since(last);
+        last = now;
+        if gap > LATE_WAKE && gap > asked {
+            crate::access::log(&format!(
+                "the ticker woke {} ms after its last wake (asked for {} ms)",
+                gap.as_millis(),
+                asked.as_millis()
+            ));
+        }
+    }
+}
+
+/// Puts this thread in the user-initiated QoS class; says so in the log if
+/// the system refuses.
+fn raise_qos() {
+    // SAFETY: sets this thread's own class; no pointers.
+    let r = unsafe {
+        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INITIATED, 0)
+    };
+    if r != 0 {
+        crate::access::log(&format!(
+            "the ticker could not take the user-initiated QoS class (error {r})"
+        ));
     }
 }
 
