@@ -261,6 +261,39 @@ the receive's health then says so, with that cause. PTP is unchanged by
 an outage: a follower carries its fit through it until it loses the
 master (6 s), then starts again as after any loss.
 
+## When the sending thread is woken late
+
+A sender sleeps until each packet's time. When the system wakes it late,
+the packets that fell due meanwhile are sent at once, back to back, with
+the sequence numbers and timestamps they would have had: no audio is
+left out. Only when it finds itself more than 100 ms from a packet's time
+(the machine stalled, or the clock stepped) does it give those packets
+up and rejoin the present; the packets not sent are skipped in the
+sequence numbers too, so a receiver counts them lost.
+
+What a listener hears, for a wake late by L at a receiver whose buffer
+holds B of audio:
+
+- Sent back to back: the receiver runs dry for L less B, and nothing if
+  its buffer is deeper than the wake was late. The burst of packets has
+  to fit the receiver's queue and the switches on the way.
+- Given up: all of L is silence, at every receiver, however deep its
+  buffer.
+
+So sending the backlog never loses more audio than giving it up, and
+that is why 100 ms stays the default.
+
+This departs from AES67-2023 clause 7.5 (a sender's packets within 17
+packet times of their time, 17 ms at most), which a computer without
+real-time scheduling does not keep: on a loaded Windows desktop without
+it, 5,104 of 4,800,000 wakes for 125 µs packets came later than that
+limit of 2.125 ms in ten minutes, and giving the backlog up at each
+would have been about 8 dropouts a second. With real-time scheduling
+granted the same machine passed it 43 times in ten minutes when idle and
+never when loaded. The figures are
+in [hardware-results.md](hardware-results.md#how-late-a-sending-thread-is-woken).
+A sender does not yet count its late wakes or say when they are frequent.
+
 ## Reading a stream's description again
 
 Known limits of reading a stream's description again. One forged RTP

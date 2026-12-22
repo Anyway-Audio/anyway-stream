@@ -61,3 +61,44 @@ promise.
 - PTP jitter while a stream flows: 1 to 3 µs on the Linux laptop, a median
   of 19 µs on the Mac. On the Linux laptop's USB adapter with nothing else
   flowing it reads about 200 µs and stays locked (cause not established).
+
+### How late a sending thread is woken
+
+`crates/anyway-stream/tests/wake_lateness.rs` waits for each packet's
+time as a sender does and records how late the system woke it. Nothing
+is sent, so this is the least a sender can be late by. Ten minutes a
+case; "loaded" is one busy thread a processor at ordinary priority;
+"real-time" is the scheduling a host asks for its sending thread. What
+the sender does with a late wake, and why:
+[how-it-works.md](how-it-works.md#when-the-sending-thread-is-woken-late).
+
+2026-12-22, Windows 11 Pro, an x86-64 desktop with 20 logical
+processors, no other job of ours running. Lateness in µs. "Over the limit"
+counts wakes later than AES67-2023 clause 7.5's limit for the packet
+time. No wake in any case was later than 100 ms.
+
+| Packet | Machine | Real-time | Wakes | p50 | p99 | p99.9 | Worst | Limit, ms | Over the limit | Longest backlog, packets |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 1 ms | idle | granted | 600,000 | 540.7 | 1021.0 | 1244.7 | 5737.1 | 17 | 0 | 5 |
+| 1 ms | idle | not asked | 600,000 | 546.2 | 1029.0 | 1277.2 | 4995.2 | 17 | 0 | 4 |
+| 1 ms | loaded | granted | 600,000 | 259.0 | 505.7 | 910.5 | 1026.2 | 17 | 0 | 1 |
+| 1 ms | loaded | not asked | 600,000 | 565.3 | 1829.8 | 2662.8 | 27896.4 | 17 | 20 | 27 |
+| 250 µs | idle | granted | 2,400,000 | 408.8 | 978.1 | 1201.8 | 2334.5 | 4.25 | 0 | 9 |
+| 250 µs | idle | not asked | 2,400,000 | 406.4 | 953.7 | 1125.2 | 5969.2 | 4.25 | 7 | 23 |
+| 250 µs | loaded | granted | 2,400,000 | 254.8 | 504.5 | 511.3 | 987.7 | 4.25 | 0 | 3 |
+| 250 µs | loaded | not asked | 2,400,000 | 484.0 | 1746.3 | 1988.7 | 3372.8 | 4.25 | 0 | 13 |
+| 125 µs | idle | granted | 4,800,000 | 406.6 | 964.5 | 1205.5 | 3465.6 | 2.125 | 43 | 27 |
+| 125 µs | idle | not asked | 4,800,000 | 378.5 | 951.1 | 1195.6 | 6081.0 | 2.125 | 253 | 48 |
+| 125 µs | loaded | granted | 4,800,000 | 254.4 | 503.7 | 528.7 | 1001.6 | 2.125 | 0 | 8 |
+| 125 µs | loaded | not asked | 4,800,000 | 474.8 | 1824.9 | 2138.0 | 6934.3 | 2.125 | 5,104 | 55 |
+
+- With real-time scheduling granted and the machine loaded, the worst
+  wake was 1.0 ms at every packet time and none passed the limit.
+- Idle with real-time granted, 43 wakes for 125 µs packets still passed
+  the limit (worst 3.5 ms).
+- Idle, the wakes were later than loaded with real-time granted (p50
+  about 0.4 to 0.5 ms against 0.25 ms). Cause not established.
+- Linux and macOS: NOT MEASURED at this length. A 5 s look on a heavily
+  loaded 12-thread Linux laptop, real-time refused, 125 µs packets: p50
+  about 45 µs, p99 2.3 to 2.7 ms, worst 5 to 7 ms, about 1.5 % of wakes
+  over the limit.
