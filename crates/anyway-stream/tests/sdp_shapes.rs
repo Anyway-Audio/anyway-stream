@@ -91,16 +91,40 @@ fn asks() -> Vec<Ask> {
         asks.push(Ask::new(name, Encoding::L24, 48_000, 2, frames));
     }
     // 7.1: the rates a device should support too.
-    asks.push(Ask::new("aes67-l24-96k-2ch-1ms", Encoding::L24, 96_000, 2, 96));
-    asks.push(Ask::new("aes67-l16-44k1-2ch-1ms", Encoding::L16, 44_100, 2, 48));
-    asks.push(Ask::new("aes67-l24-44k1-2ch-1ms", Encoding::L24, 44_100, 2, 48));
+    asks.push(Ask::new(
+        "aes67-l24-96k-2ch-1ms",
+        Encoding::L24,
+        96_000,
+        2,
+        96,
+    ));
+    asks.push(Ask::new(
+        "aes67-l16-44k1-2ch-1ms",
+        Encoding::L16,
+        44_100,
+        2,
+        48,
+    ));
+    asks.push(Ask::new(
+        "aes67-l24-44k1-2ch-1ms",
+        Encoding::L24,
+        44_100,
+        2,
+        48,
+    ));
     // ST 2110-30 6.2.1, Table 2: each level at its widest.
     asks.push(Ask::new("st2110-30-level-a", Encoding::L24, 48_000, 8, 48));
     asks.push(Ask::new("st2110-30-level-b", Encoding::L24, 48_000, 8, 6));
     asks.push(Ask::new("st2110-30-level-c", Encoding::L24, 48_000, 64, 6));
     asks.push(Ask::new("st2110-30-level-ax", Encoding::L24, 96_000, 4, 96));
     asks.push(Ask::new("st2110-30-level-bx", Encoding::L24, 96_000, 8, 12));
-    asks.push(Ask::new("st2110-30-level-cx", Encoding::L24, 96_000, 32, 12));
+    asks.push(Ask::new(
+        "st2110-30-level-cx",
+        Encoding::L24,
+        96_000,
+        32,
+        12,
+    ));
     // ST 2110-30 6.2.2 and ST 2110-10 8.7: what a sender may declare.
     let mut ordered = Ask::new("st2110-30-channel-order", Encoding::L24, 48_000, 8, 48);
     ordered.parameters.channel_order =
@@ -137,7 +161,12 @@ fn clocks() -> [(&'static str, RefClock, bool); 4] {
     ]
 }
 
-fn write(stream: &StreamInfo, legs: Option<&Duplicates>, p: &FormatParameters, both: bool) -> String {
+fn write(
+    stream: &StreamInfo,
+    legs: Option<&Duplicates>,
+    p: &FormatParameters,
+    both: bool,
+) -> String {
     let mut text = String::new();
     match (legs, both) {
         (Some(legs), true) => legs.write_sdp_traceable(&mut text, p),
@@ -171,7 +200,11 @@ fn shapes() -> Vec<Shape> {
         let model = ClockModel::fixed(net::local_now_ns(), 1_797_000_000_000_000_000);
         let session = SendSession::open(Ipv4Addr::LOCALHOST, config, None, model)
             .unwrap_or_else(|error| panic!("{}: {error}", ask.name));
-        let mut options = vec![if ask.unicast { "--unicast" } else { "--multicast" }];
+        let mut options = vec![if ask.unicast {
+            "--unicast"
+        } else {
+            "--multicast"
+        }];
         if ask.two_legs {
             options.push("--duplicate");
         }
@@ -224,7 +257,10 @@ fn every_shape_sent_reads_back_as_it_was_opened() {
         // RFC 8866 clause 5: every line ends CRLF, none is empty.
         assert!(shape.text.ends_with("\r\n"), "{name}");
         for line in shape.text.split_terminator("\r\n") {
-            assert!(!line.is_empty() && !line.contains(['\r', '\n']), "{name}: {line:?}");
+            assert!(
+                !line.is_empty() && !line.contains(['\r', '\n']),
+                "{name}: {line:?}"
+            );
             assert_eq!(line.as_bytes()[1], b'=', "{name}: {line:?}");
         }
         let sdp = Sdp::parse(&shape.text).unwrap_or_else(|e| panic!("{name}: {e}"));
