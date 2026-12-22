@@ -2056,11 +2056,12 @@ mod tests {
         if format == SampleFormat::F32 {
             end.floats(&mut floats, limit);
         } else {
-            end.convert(&mut floats, &mut vec![T::default(); 960], limit);
+            end.convert(&mut floats, &mut [T::default(); 960], limit);
         }
         let all = watch.read().expect("a block was measured");
-        assert_eq!(all[1].peak, 0.0, "the other channel is silent");
-        (all[0].peak, end.guard.read())
+        let peak = |channel: usize| all[channel].expect("sound").peak;
+        assert_eq!(peak(1), 0.0, "the other channel is silent");
+        (peak(0), end.guard.read())
     }
 
     #[test]

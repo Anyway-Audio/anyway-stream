@@ -578,7 +578,7 @@ fn measuring_levels_allocates_nothing() {
     });
     assert_eq!(watched, (0, 0), "somebody watches");
     let all = watch.read().expect("measured");
-    assert!(all.len() == 64 && all.iter().all(|l| l.peak == 0.25));
+    assert!(all.len() == 64 && all.iter().all(|l| l.is_some_and(|l| l.peak == 0.25)));
     drop(watch);
     assert_eq!(counted(|| tap.measure(&block)), (0, 0), "they have gone");
 }

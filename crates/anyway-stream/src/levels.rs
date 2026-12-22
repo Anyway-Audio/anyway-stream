@@ -26,6 +26,13 @@ use std::sync::Arc;
 /// difference between two reads is used.
 const STEP: f64 = (1u64 << 36) as f64;
 
+/// A smaller sample is taken as zero: -200 dBFS, far below a step of 24-bit
+/// audio. The square of one much smaller is a denormal number, which costs
+/// a processor several times an ordinary one (measured: 3.5 times for a
+/// block of them on an AMD Ryzen AI 5 340), and a fade's or a filter's tail
+/// is full of them.
+const FLOOR: f32 = 1e-10;
+
 /// How often a reader looks for whole blocks before it gives up, and after
 /// how many looks it lets the writer have the processor.
 const LOOKS: u32 = 1_000;
@@ -39,6 +46,8 @@ struct Channel {
     peak: AtomicU32,
     /// The squares summed since the start, in [`STEP`]s, wrapping.
     squares: AtomicU64,
+    /// A sample since last read was no number, or past what can be summed.
+    unsound: AtomicBool,
 }
 
 /// The levels of some channels that one thread measures.
@@ -110,8 +119,7 @@ impl Levels {
             .ok()?;
         let mut watch = LevelWatch {
             levels: self.clone(),
-            frames: 0,
-            squares: vec![0; self.channels.len()],
+            last: None,
         };
         // What was measured for an earlier watch counts for nothing.
         watch.read();
@@ -157,8 +165,8 @@ pub struct Tap {
 
 impl Tap {
     /// Measures a block (interleaved, of the tap's channels), if anybody
-    /// watches. A sample that is not a number is no peak; a block that has
-    /// one, or an infinite one, adds nothing to that channel's mean square.
+    /// watches. A channel with a sample that is not a finite number has no
+    /// level until the next read (see [`LevelWatch::read`]).
     #[inline]
     pub fn measure(&mut self, block: &[f32]) {
         if self.levels.watched.load(Ordering::Relaxed) && !self.levels.channels.is_empty() {
@@ -174,10 +182,12 @@ impl Tap {
             let sums = self.peaks.iter_mut().zip(self.squares.iter_mut());
             for (sample, (peak, square)) in frame.iter().zip(sums) {
                 let size = sample.abs();
+                // Not a number is not below it, and is kept, to be found in the sum.
+                let size = if size < FLOOR { 0.0 } else { size };
                 if size > *peak {
                     *peak = size;
                 }
-                *square += sample * sample;
+                *square += size * size;
             }
         }
         let levels = &*self.levels;
@@ -194,6 +204,8 @@ impl Tap {
                 let whole = steps as u64;
                 *rest = steps - whole as f64;
                 channel.squares.fetch_add(whole, Ordering::Relaxed);
+            } else {
+                channel.unsound.store(true, Ordering::Relaxed);
             }
         }
         levels
@@ -210,40 +222,44 @@ impl Tap {
 #[derive(Debug)]
 pub struct LevelWatch {
     levels: Arc<Levels>,
-    /// What had been measured at the last read.
-    frames: u64,
-    squares: Vec<u64>,
+    /// What had been measured at the last read; `None` until whole blocks
+    /// have been read once, for the reads after to be counted from.
+    last: Option<(u64, Vec<u64>)>,
 }
 
 impl LevelWatch {
     /// Each channel's level since the last read (at first, since the
     /// watching began). `None` when nothing was measured since: no block
-    /// came, so nothing is known, which is not silence.
-    pub fn read(&mut self) -> Option<Vec<Level>> {
-        let (frames, squares) = self.levels.totals()?;
-        let new = frames.wrapping_sub(std::mem::replace(&mut self.frames, frames));
-        let last = self.squares.iter_mut().zip(squares);
-        let all = self
-            .levels
-            .channels
-            .iter()
-            .zip(last)
-            .map(|(channel, (last, now))| {
-                let steps = now.wrapping_sub(std::mem::replace(last, now));
-                let mean_square = steps as f64 / STEP / new.max(1) as f64;
-                let peak = f32::from_bits(channel.peak.swap(0, Ordering::Relaxed));
-                let rms = mean_square.sqrt() as f32;
-                Level {
-                    // The peak is taken apart from the squares, so that of a
-                    // block which ends between the two may be told a read
-                    // early: it is never told as less than the RMS (but for
-                    // the sums' rounding, which leaves it as it is).
-                    peak: if peak < 0.99 * rms { rms } else { peak },
-                    mean_square,
-                }
+    /// came, so nothing is known, which is not silence. A channel is `None`
+    /// when one of its samples since was not a finite number: what its
+    /// level was is not known either.
+    pub fn read(&mut self) -> Option<Vec<Option<Level>>> {
+        let now = self.levels.totals()?;
+        let last = self.last.replace(now.clone());
+        let taken = self.levels.channels.iter().map(|c| {
+            let peak = f32::from_bits(c.peak.swap(0, Ordering::Relaxed));
+            (peak, c.unsound.swap(false, Ordering::Relaxed))
+        });
+        let taken: Vec<(f32, bool)> = taken.collect();
+        let ((frames, squares), (before, squares_before)) = (now, last?);
+        let new = frames.wrapping_sub(before);
+        if new == 0 {
+            return None;
+        }
+        let sums = squares.iter().zip(&squares_before);
+        let levels = taken.iter().zip(sums).map(|((peak, unsound), (now, was))| {
+            let mean_square = now.wrapping_sub(*was) as f64 / STEP / new as f64;
+            let rms = mean_square.sqrt() as f32;
+            (!unsound).then_some(Level {
+                // The peak is taken apart from the squares, so that of a
+                // block which ends between the two may be told a read
+                // early: it is never told as less than the RMS (but for the
+                // sums' rounding, which leaves it as it is).
+                peak: if *peak < 0.99 * rms { rms } else { *peak },
+                mean_square,
             })
-            .collect();
-        (new > 0).then_some(all)
+        });
+        Some(levels.collect())
     }
 }
 
@@ -283,14 +299,15 @@ mod tests {
             tap.measure(&sines(&[1.0, 0.5, 0.0]));
         }
         let all = watch.read().unwrap();
-        near(all[0], 0.0, -3.01);
-        near(all[1], -6.02, -9.03);
-        assert_eq!(all[2], Level::default());
-        assert_eq!(all[2].peak_db(), f32::NEG_INFINITY);
-        assert_eq!(all[2].rms_db(), f32::NEG_INFINITY);
+        near(all[0].unwrap(), 0.0, -3.01);
+        near(all[1].unwrap(), -6.02, -9.03);
+        let silent = all[2].unwrap();
+        assert_eq!(silent, Level::default());
+        assert_eq!(silent.peak_db(), f32::NEG_INFINITY);
+        assert_eq!(silent.rms_db(), f32::NEG_INFINITY);
         // Each read starts the next.
         tap.measure(&sines(&[0.1, 0.1, 0.1]));
-        near(watch.read().unwrap()[0], -20.0, -23.01);
+        near(watch.read().unwrap()[0].unwrap(), -20.0, -23.01);
         assert_eq!(watch.read(), None);
     }
 
@@ -303,7 +320,7 @@ mod tests {
         assert!(levels.watch().is_none(), "one at a time");
         assert_eq!(watch.read(), None);
         tap.measure(&[0.5; 48]);
-        near(watch.read().unwrap()[0], -6.02, -6.02);
+        near(watch.read().unwrap()[0].unwrap(), -6.02, -6.02);
         tap.measure(&[1.0; 48]);
         drop(watch);
         tap.measure(&[1.0; 48]);
@@ -311,7 +328,7 @@ mod tests {
         let mut watch = levels.watch().unwrap();
         assert_eq!(watch.read(), None);
         tap.measure(&[0.25; 48]);
-        near(watch.read().unwrap()[0], -12.04, -12.04);
+        near(watch.read().unwrap()[0].unwrap(), -12.04, -12.04);
     }
 
     #[test]
@@ -322,19 +339,57 @@ mod tests {
         for _ in 0..2_000 {
             tap.measure(&[1.0 / 8_388_608.0; 48]);
         }
-        near(watch.read().unwrap()[0], -138.47, -138.47);
+        near(watch.read().unwrap()[0].unwrap(), -138.47, -138.47);
     }
 
     #[test]
-    fn samples_that_are_not_numbers_do_not_stop_the_measuring() {
+    fn a_channel_with_samples_that_are_not_numbers_has_no_level_and_the_others_do() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::MAX] {
+            let (levels, mut tap) = Levels::new(2);
+            let mut watch = levels.watch().unwrap();
+            tap.measure(&[0.5, 0.5]);
+            tap.measure(&[bad, 0.5, 0.5, 0.5]);
+            tap.measure(&[0.5, 0.5]);
+            let all = watch.read().unwrap();
+            assert_eq!(all[0], None, "{bad}: neither silent nor a lower level");
+            near(all[1].unwrap(), -6.02, -6.02);
+            // Only until the next read.
+            tap.measure(&[0.5, 0.5]);
+            near(watch.read().unwrap()[0].unwrap(), -6.02, -6.02);
+        }
+    }
+
+    #[test]
+    fn a_sample_far_below_any_audio_is_silence() {
         let (levels, mut tap) = Levels::new(1);
         let mut watch = levels.watch().unwrap();
-        tap.measure(&[f32::NAN, 0.5]);
-        assert_eq!(watch.read().unwrap()[0].peak, 0.5);
-        tap.measure(&[f32::INFINITY, 0.5]);
-        assert_eq!(watch.read().unwrap()[0].peak, f32::INFINITY);
+        tap.measure(&[1e-39, -1e-25, 9e-11]);
+        assert_eq!(watch.read(), Some(vec![Some(Level::default())]));
+        // One step of 32-bit audio is not (its squares are too small to say).
+        let step = 1.0 / 2_147_483_648.0;
+        tap.measure(&[step; 480]);
+        assert_eq!(watch.read().unwrap()[0].unwrap().peak, step);
+    }
+
+    #[test]
+    fn a_watch_begun_while_a_block_is_being_written_counts_from_after_it() {
+        let (levels, mut tap) = Levels::new(1);
+        let mut watch = levels.watch().unwrap();
+        tap.measure(&[1.0; 4_800]);
+        watch.read().unwrap();
+        drop(watch);
+        // The writer held up in the middle of a block, as a reader sees it.
+        levels.writing.fetch_add(1, Ordering::Relaxed);
+        let mut watch = levels.watch().unwrap();
+        assert_eq!(watch.read(), None);
+        levels.writing.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(
+            watch.read(),
+            None,
+            "the first whole look is where it starts"
+        );
         tap.measure(&[0.5; 48]);
-        near(watch.read().unwrap()[0], -6.02, -6.02);
+        near(watch.read().unwrap()[0].unwrap(), -6.02, -6.02);
     }
 
     #[test]
@@ -346,7 +401,10 @@ mod tests {
         // Half a frame at the end is left out.
         tap.measure(&[0.5, 0.25, 1.0]);
         let all = watch.read().unwrap();
-        assert_eq!((all[0].peak, all[1].peak), (0.5, 0.25));
+        assert_eq!(
+            all.iter().map(|l| l.unwrap().peak).collect::<Vec<_>>(),
+            [0.5, 0.25]
+        );
         let (levels, mut tap) = Levels::new(0);
         let mut watch = levels.watch().unwrap();
         tap.measure(&[1.0]);
@@ -371,7 +429,7 @@ mod tests {
             if let Some(all) = watch.read() {
                 reads += 1;
                 for level in all {
-                    near(level, -6.02, -6.02);
+                    near(level.unwrap(), -6.02, -6.02);
                 }
             }
         }
