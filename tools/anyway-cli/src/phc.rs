@@ -38,6 +38,15 @@ pub enum ServoArg {
     Pi,
 }
 
+/// How one reading is made from a card's several brackets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum EstimatorArg {
+    /// The narrowest bracket (as phc2sys).
+    Narrowest,
+    /// The mean of the brackets not stretched by an interrupt.
+    Mean,
+}
+
 /// How a card's clock is read against the system clock.
 #[derive(Clone, Copy, ValueEnum)]
 pub enum MethodArg {
@@ -92,9 +101,12 @@ pub struct SysArgs {
     /// The card's clock: /dev/ptpN, N, or the network interface it belongs to
     #[arg(long)]
     phc: String,
-    /// Readings of the card's clock per update; the narrowest is used
+    /// Readings of the card's clock per update
     #[arg(long, default_value_t = 5)]
     samples: usize,
+    /// How one reading is made from them
+    #[arg(long, value_enum, default_value_t = EstimatorArg::Narrowest)]
+    estimator: EstimatorArg,
     /// Seconds between updates
     #[arg(long, default_value_t = 1.0)]
     interval: f64,
@@ -129,9 +141,17 @@ pub struct OffsetArgs {
     /// The card's clock: /dev/ptpN, N, or the network interface it belongs to
     #[arg(long)]
     phc: String,
-    /// Readings per measurement; the narrowest is used
+    /// Readings per measurement
     #[arg(long, default_value_t = 5)]
     samples: usize,
+    /// How one measurement is made from them
+    #[arg(long, value_enum, default_value_t = EstimatorArg::Narrowest)]
+    estimator: EstimatorArg,
+    /// Also print every bracket, as `raw=OFFSET:WINDOW,...` (ns, the
+    /// offset on the same timescale as offset_ns): the data for
+    /// scripts/phc-read-noise.py
+    #[arg(long)]
+    brackets: bool,
     /// Seconds between measurements
     #[arg(long, default_value_t = 1.0)]
     interval: f64,
@@ -281,9 +301,9 @@ pub(crate) mod linux {
 
     use anyway_stream::phc_tools::gnss::{Edge, GnssStatus, PulseConfig};
     use anyway_stream::phc_tools::run::{
-        self, phc_index, GnssOptions, NmeaSource, SysOptions, UtcOffsetOptions,
+        self, phc_index, GnssOptions, MeasureOptions, NmeaSource, SysOptions, UtcOffsetOptions,
     };
-    use anyway_stream::phc_tools::sys::{Method, SysStatus};
+    use anyway_stream::phc_tools::sys::{Estimator, Method, SysStatus};
     use anyway_stream::phc_tools::ServoKind;
     use anyway_stream::phc_tools::Timescale;
 
@@ -295,6 +315,13 @@ pub(crate) mod linux {
         match s {
             ServoArg::Kalman => ServoKind::Kalman,
             ServoArg::Pi => ServoKind::Pi,
+        }
+    }
+
+    fn estimator(e: EstimatorArg) -> Estimator {
+        match e {
+            EstimatorArg::Narrowest => Estimator::Narrowest,
+            EstimatorArg::Mean => Estimator::Mean,
         }
     }
 
@@ -334,6 +361,7 @@ pub(crate) mod linux {
                 let o = SysOptions {
                     phc: phc_index(&a.phc)?,
                     samples: a.samples,
+                    estimator: estimator(a.estimator),
                     interval: Duration::try_from_secs_f64(a.interval)
                         .map_err(|_| "--interval: not a duration")?,
                     duration: seconds(a.seconds)?,
@@ -356,19 +384,32 @@ pub(crate) mod linux {
                 let (timescale, utc) = timescale(&a.timescale);
                 let utc = utc.choose();
                 eprintln!("TAI - UTC {} s ({})", utc.seconds, utc.source.name());
-                run::measure(
-                    phc_index(&a.phc)?,
-                    a.samples,
-                    method(a.method),
-                    Duration::try_from_secs_f64(a.interval)
-                        .map_err(|_| "--interval: not a duration")?,
-                    a.count,
-                    timescale,
+                let utc_ns = match timescale {
+                    Timescale::Tai => i64::from(utc.seconds) * 1_000_000_000,
+                    Timescale::Utc => 0,
+                };
+                let brackets = a.brackets;
+                run::measure_with(
+                    &MeasureOptions {
+                        phc: phc_index(&a.phc)?,
+                        samples: a.samples,
+                        estimator: estimator(a.estimator),
+                        method: method(a.method),
+                        interval: Duration::try_from_secs_f64(a.interval)
+                            .map_err(|_| "--interval: not a duration")?,
+                        count: a.count,
+                        timescale,
+                    },
                     &utc,
                     stop,
-                    |r, offset| {
+                    |r, offset, b| {
+                        let raw = if brackets {
+                            raw_line(b, utc_ns)
+                        } else {
+                            String::new()
+                        };
                         println!(
-                            "t={:.3} offset_ns={offset} window_ns={} method={}",
+                            "t={:.3} offset_ns={offset} window_ns={} method={}{raw}",
                             start.elapsed().as_secs_f64(),
                             r.window_ns,
                             r.method.name()
@@ -436,6 +477,21 @@ pub(crate) mod linux {
             }
         }
         Ok(())
+    }
+
+    /// ` raw=OFFSET:WINDOW,...` for brackets `(before, PHC, after)`: each
+    /// bracket's middle less the PHC's time less `utc_ns` (TAI − UTC for a
+    /// PHC on TAI), to the half nanosecond, and its width.
+    pub fn raw_line(brackets: &[(i64, i64, i64)], utc_ns: i64) -> String {
+        let items: Vec<String> = brackets
+            .iter()
+            .map(|&(b, p, a)| {
+                let twice =
+                    i128::from(b) + i128::from(a) - 2 * (i128::from(p) - i128::from(utc_ns));
+                format!("{:.1}:{}", twice as f64 / 2.0, a - b)
+            })
+            .collect();
+        format!(" raw={}", items.join(","))
     }
 
     /// One status line of `anyway phc sys`, key=value pairs.
@@ -541,6 +597,53 @@ mod tests {
             })
         );
         assert!(osc(&["x", "gnss", "--phc", "0", "--oscillator", "cesium"]).is_err());
+    }
+
+    #[test]
+    fn sys_defaults_to_the_kalman_servo_and_the_narrowest_bracket() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(subcommand)]
+            phc: PhcCommand,
+        }
+        let sys = |args: &[&str]| match Cli::try_parse_from(args).unwrap().phc {
+            PhcCommand::Sys(a) => (a.servo, a.estimator),
+            _ => unreachable!(),
+        };
+        assert_eq!(
+            sys(&["x", "sys", "--phc", "0"]),
+            (ServoArg::Kalman, EstimatorArg::Narrowest)
+        );
+        assert_eq!(
+            sys(&[
+                "x",
+                "sys",
+                "--phc",
+                "0",
+                "--servo",
+                "pi",
+                "--estimator",
+                "mean"
+            ]),
+            (ServoArg::Pi, EstimatorArg::Mean)
+        );
+        match Cli::try_parse_from(["x", "offset", "--phc", "0", "--brackets"])
+            .unwrap()
+            .phc
+        {
+            PhcCommand::Offset(a) => assert!(a.brackets),
+            _ => unreachable!(),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn brackets_print_as_offset_and_width() {
+        // A PHC on TAI 37 s ahead; brackets of 1000 and 1001 ns.
+        let tai = 37_000_000_000;
+        let b = [(1_000, 1_480 + tai, 2_000), (3_000, 3_500 + tai, 4_001)];
+        assert_eq!(linux::raw_line(&b, tai), " raw=20.0:1000,0.5:1001");
     }
 
     #[test]

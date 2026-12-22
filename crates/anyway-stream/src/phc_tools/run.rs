@@ -18,7 +18,7 @@ use super::gnss::{Edge, GnssConfig, GnssDiscipline, GnssStatus, PulseConfig};
 use super::linux::{self, ExttsChannel, RealtimeReader, SystemClock};
 use super::nmea::{self, LineReader, NmeaTime};
 use super::ptp_sys::{follow_only, Followed, KernelSync, Leader, PtpSys, PtpSysStatus, Trust};
-use super::sys::{system_minus_phc, Method, Reading, SysConfig, SysStatus, SysSync};
+use super::sys::{system_minus_phc, Estimator, Method, Reading, SysConfig, SysStatus, SysSync};
 use super::utc_offset::{Leap, LeapTable, UtcOffset, DEFAULT_LEAP_FILE};
 use super::{Action, Oscillator, Timescale};
 use crate::follower::LockState;
@@ -230,8 +230,10 @@ fn unix_now() -> i64 {
 pub struct SysOptions {
     /// The PHC's index.
     pub phc: u32,
-    /// Readings per update, the narrowest taken.
+    /// Readings per update.
     pub samples: usize,
+    /// How one reading is made from them.
+    pub estimator: Estimator,
     /// Time between updates.
     pub interval: Duration,
     /// Stop after this long (default: until stopped).
@@ -459,7 +461,7 @@ pub fn run_sys(
         &mut note,
     )?;
     let phc = open_phc(o.phc, false)?;
-    let mut reader = RealtimeReader::new(phc.raw_fd(), o.samples);
+    let mut reader = RealtimeReader::new(phc.raw_fd(), o.samples).estimator(o.estimator);
     if let Some(m) = o.method {
         reader = reader.only(m);
     }
@@ -844,18 +846,62 @@ pub fn measure(
     stop: &AtomicBool,
     mut each: impl FnMut(&Reading, i64),
 ) -> io::Result<()> {
-    let phc = open_phc(phc, false)?;
-    let mut reader = RealtimeReader::new(phc.raw_fd(), samples);
-    if let Some(m) = method {
+    measure_with(
+        &MeasureOptions {
+            phc,
+            samples,
+            estimator: Estimator::Narrowest,
+            method,
+            interval,
+            count,
+            timescale,
+        },
+        utc,
+        stop,
+        |r, offset, _| each(r, offset),
+    )
+}
+
+/// How [`measure_with`] reads.
+#[derive(Debug, Clone)]
+pub struct MeasureOptions {
+    /// The PHC's index.
+    pub phc: u32,
+    /// Brackets per reading.
+    pub samples: usize,
+    /// How one reading is made from them.
+    pub estimator: Estimator,
+    /// Read only by this method.
+    pub method: Option<Method>,
+    /// Time between readings.
+    pub interval: Duration,
+    /// Stop after this many (default: until stopped).
+    pub count: Option<u64>,
+    /// The PHC's timescale.
+    pub timescale: Timescale,
+}
+
+/// As [`measure`], with the estimator chosen, and each reading's
+/// brackets handed over too (as [`RealtimeReader::read_with_brackets`]
+/// gives them): to measure the reading noise itself.
+pub fn measure_with(
+    o: &MeasureOptions,
+    utc: &UtcOffset,
+    stop: &AtomicBool,
+    mut each: impl FnMut(&Reading, i64, &[(i64, i64, i64)]),
+) -> io::Result<()> {
+    let phc = open_phc(o.phc, false)?;
+    let mut reader = RealtimeReader::new(phc.raw_fd(), o.samples).estimator(o.estimator);
+    if let Some(m) = o.method {
         reader = reader.only(m);
     }
     let mut next = Instant::now();
     let mut n = 0;
-    while !stop.load(Ordering::Relaxed) && count.is_none_or(|c| n < c) {
-        let r = reader.read()?;
-        each(&r, system_minus_phc(&r, timescale, utc));
+    while !stop.load(Ordering::Relaxed) && o.count.is_none_or(|c| n < c) {
+        let (r, brackets) = reader.read_with_brackets()?;
+        each(&r, system_minus_phc(&r, o.timescale, utc), &brackets);
         n += 1;
-        next += interval;
+        next += o.interval;
         let now = Instant::now();
         if next > now {
             std::thread::sleep(next - now);

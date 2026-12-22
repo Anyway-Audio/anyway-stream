@@ -186,6 +186,32 @@ refused grandmaster in its notes).
 - `ClockStatus::late_sync_stamps` counts only Syncs that nothing better
   than the send call timed.
 
+### Added: other ways to read a card's clock, and a bench against phc2sys
+
+`anyway-stream` and the `anyway` command. Linux. No default changes.
+
+- `anyway phc sys` and `anyway phc offset` take `--estimator mean`: the
+  mean of a reading's brackets not stretched by an interrupt, in place
+  of the narrowest (phc2sys's choice, still the default).
+  `phc_tools::sys::Estimator`, `RealtimeReader::estimator` and
+  `read_with_brackets`. **Breaking** (`anyway-stream`): `SysOptions` has
+  a field `estimator`.
+- `anyway phc offset --brackets` prints every bracket of each reading,
+  and `phc_tools::run::measure_with` hands them over, for
+  `scripts/phc-read-noise.py`, which measures a card's reading noise for
+  each estimator.
+- `docs/phc-perf-protocol.md` and its scripts: interleaved runs of
+  several configurations of `anyway phc sys` and phc2sys on one machine,
+  judged alike, with the judge's own noise estimated
+  (`scripts/ptp-perf-compare.sh`, `scripts/ptp-perf-report.py`), a pass
+  rule for held-out runs (`scripts/ptp-perf-heldout.py`), a log of the
+  machine (`scripts/ptp-machine-log.py`), and a test of what moves a
+  system clock's rate (`scripts/ptp-episode-test.sh`). It says what was
+  found on a Raspberry Pi 5, and that nothing there shows `anyway phc
+  sys` to beat phc2sys at one reading a second.
+- `scripts/ptp-tx-stamps-check.sh` says INVALID, not FAIL, when the
+  system clock is slewed during its parts against ptp4l.
+
 ### Added: `anyway ptp sys`, the system clock on a PTP leader's time (ptp4l's role)
 
 `anyway-stream` and the `anyway` command. Linux only.
