@@ -280,12 +280,82 @@ If A fails, `anyway phc sys` defaults to `--servo pi`. While A is
 undecided, the adaptive servo is not called better than phc2sys's. B
 passing on H1 alone does not change the default: that waits for H2.
 
+The program that applies this rule, `scripts/ptp-perf-heldout.py`, was
+written after it and also before any held-out data had been seen (tried
+on made-up readings only):
+
+```sh
+python3 -I scripts/ptp-perf-heldout.py DIR --anyway-servo PATH/anyway-servo
+```
+
 **Episodes.** An episode is three or more judge readings in a row whose
 narrowest bracket is at least 40 ns under the run's median. Each run's
 count is reported. They are part of the result and stay in the figures
 above. The same figures without them (from an episode's first reading to
 60 s after its last) are printed beside, to show how much of a difference
 is luck in who met more of them, and decide nothing.
+
+## What are the episodes? How to find out
+
+An episode, as in the recorded runs of 2026-12-21: the narrowest bracket
+drops from about 1055 to 1000 ns for some five readings, and (in the
+three of four with a steady stretch before to compare) within
+those seconds the unsteered system clock slows by several tens of ppb.
+Four were seen in 40 minutes of `anyway phc sys` and none in 20 minutes
+of phc2sys, which is too few to say that the program matters.
+
+What the two signs suggest, none of it shown: a narrower bracket is a
+faster read of the card's registers over PCIe, so something on that way
+(the CPU clock, the bus clock, the link's power state) ran differently.
+The system clock's rate comes from the board's crystal, which none of
+these should move by themselves within a second; heat can, more slowly.
+A reading whose latch point moves inside the bracket looks like a jump
+of the offset, of up to half the change of width, but not like a lasting
+change of rate.
+
+**What to log**, in every run from here: `--log-machine 3` (temperature,
+CPU clocks, governor, idle entries, interrupts, context switches,
+processes started, network softirqs, once a second) and the judge's
+brackets, as now. Beside it, by hand:
+
+* before and after a run, `cat /proc/interrupts` and `cat
+  /sys/module/pcie_aspm/parameters/policy`, and on a Pi `vcgencmd
+  get_throttled`;
+* over a run, `journalctl -f -o short-monotonic` into a file, for timers
+  and services that start at an episode;
+* `fuser -v /dev/ptp0` once at the start: who else has the card's clock
+  open.
+
+**First, watch without steering**: an hour of `anyway phc offset
+--samples 24 --brackets --interval 0.25` with nothing steering the
+clock. If episodes come, the servo has no part in them, and every test
+below can be made this way, with nothing at risk. If none come in three
+hours, go on with `a1` steering.
+
+**Then one change at a time.** Count episodes per hour with the change
+and without it, in alternate hours (without, with, without, with, ...),
+at least until ten have been seen without it. A change *rules its
+candidate in* if the episodes stop with it and come back without it. It
+*rules it out* if they go on at a like rate. With ten expected and none
+seen, chance is out of the question; with three expected and none seen
+it is one in twenty. "Fewer" is neither.
+
+| Candidate | The one change | In the log, if it is the cause | Undo |
+|---|---|---|---|
+| CPU clock (governor) | `echo performance` into every `/sys/devices/system/cpu/cpufreq/policy*/scaling_governor` | `khz` changes at the episode's first reading | write the old governor back |
+| CPU idle states | write 1 into every `cpu*/cpuidle/state[1-9]*/disable`, where there are any | `idle` counts change at the episode | write 0 back |
+| PCIe link power management | `echo performance > /sys/module/pcie_aspm/parameters/policy`; if the kernel refuses, boot with `pcie_aspm=off` | nothing: the log cannot see the link, only this change shows it | the old policy, or the old command line |
+| Interrupts on the reading CPU | give the network card's interrupts to one CPU (`/proc/irq/N/smp_affinity_list`) and run the judge on another with `taskset`; stop `irqbalance` if it runs | `intr` or `net_rx` jumps at the episode | the old affinity list |
+| Another reader of the card's clock | stop what `fuser` showed. The other way round is quicker: start a second `anyway phc offset --interval 0.125` and see whether it *makes* episodes | the brackets of one reader change when the other starts | stop it |
+| A timer or service | `systemctl stop` the timer the journal names, or all of them for the test | `forks` and `ctxt` jump, and the journal has a line there | start them again |
+| Heat | none: it cannot be switched. Load one CPU for a minute, on purpose, and compare the clock's rate with `temp_mC` | the rate follows `temp_mC` by seconds, and the bracket does not change | - |
+
+Order: what the log points at first; if it points at nothing, the
+governor, then ASPM, then another reader, then interrupts. The governor
+comes first because it is the only one that could give both signs: a
+faster read, and more heat. Two changes at once show nothing. If a cause
+is ruled in, the finding is about that machine's setting, and the fix is
+advice in `docs/phc-tools.md`, not a change to the servo.
 
 ## Step 4 (optional): load, real-time scheduling, a cold start
 

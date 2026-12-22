@@ -10,7 +10,7 @@
 #   sudo sh scripts/ptp-perf-compare.sh --anyway PATH --phc /dev/ptpN|IFACE
 #        [--configs l1,a1,l8,a8,a8m] [--rounds N] [--seconds N]
 #        [--utc-offset S] [--no-perturb] [--rt] [--second-judge basic|extended]
-#        [--stop-time-daemons]
+#        [--log-machine CPU] [--stop-time-daemons]
 #        [--force] [--out DIR]
 #
 # Configurations (--configs, any order; each round runs them all, in an
@@ -37,6 +37,13 @@
 # PTP_SYS_OFFSET_EXTENDED), into rN-CONFIG.judge2.txt: a measure whose
 # systematic errors are not those of the servos' own reading.
 #
+# --log-machine CPU writes the temperature, the CPU clocks, the governor
+# and activity counts once a second to rN-CONFIG.machine.txt
+# (scripts/ptp-machine-log.py). The logger runs on that CPU only (3, say),
+# and the programs measured and the judges on all the others, the same
+# for every configuration: so runs with it and without it are not to be
+# pooled. Interrupts are not moved.
+#
 # Needs root (steering the system clock). Refuses while chronyd, ntpd or
 # systemd-timesyncd runs unless --stop-time-daemons (they are started
 # again at the end, even on Ctrl-C), and while phc2sys, timemaster or
@@ -50,11 +57,11 @@
 set -eu
 
 usage() {
-  sed -n '5,48p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '5,55p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 anyway="" phc="" configs="l1,a1,l8,a8,a8m" rounds=3 seconds=900 utc=37
-perturb=1 rt=0 stop_daemons=0 force=0 out="" judge2=""
+perturb=1 rt=0 stop_daemons=0 force=0 out="" judge2="" logcpu=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --anyway) anyway=$2; shift 2 ;;
@@ -66,6 +73,7 @@ while [ $# -gt 0 ]; do
     --no-perturb) perturb=0; shift ;;
     --rt) rt=1; shift ;;
     --second-judge) judge2=$2; shift 2 ;;
+    --log-machine) logcpu=$2; shift 2 ;;
     --stop-time-daemons) stop_daemons=1; shift ;;
     --force) force=1; shift ;;
     --out) out=$2; shift 2 ;;
@@ -89,6 +97,17 @@ for c in $configs; do
 done
 [ "$perturb" -eq 0 ] || command -v python3 >/dev/null || die "--perturb needs python3 (or pass --no-perturb)"
 [ "$rt" -eq 0 ] || command -v chrt >/dev/null || die "--rt needs chrt (util-linux)"
+others=""
+if [ -n "$logcpu" ]; then
+  command -v python3 >/dev/null && command -v taskset >/dev/null ||
+    die "--log-machine needs python3 and taskset (util-linux)"
+  logger=$(dirname "$0")/ptp-machine-log.py
+  [ -r "$logger" ] || die "--log-machine: $logger is missing"
+  others=$(python3 -I -c 'import os, sys
+c = os.sched_getaffinity(0); n = int(sys.argv[1])
+print(",".join(map(str, sorted(c - {n}))) if n in c and len(c) > 1 else "")' "$logcpu" 2>/dev/null) || others=""
+  [ -n "$others" ] || die "--log-machine CPU: one of this machine's CPUs, with another left over"
+fi
 case "$judge2" in ""|basic|extended) ;; *) die "--second-judge basic or extended" ;; esac
 
 out=${out:-ptp-perf-$(date -u +%Y%m%dT%H%M%SZ)}
@@ -97,7 +116,13 @@ mkdir -p "$out"
 daemons="chrony chronyd ntp ntpd ntpsec systemd-timesyncd"
 stopped=""
 pid=""
+lpid=""
 stop_run() {
+  if [ -n "$lpid" ]; then
+    kill -TERM "$lpid" 2>/dev/null || true
+    wait "$lpid" 2>/dev/null || true
+    lpid=""
+  fi
   [ -n "$pid" ] || return 0
   kill -TERM "$pid" 2>/dev/null || true
   # Its own counter: a shared name once ended each round after its
@@ -178,6 +203,8 @@ EOF
   echo "phc2sys: $(phc2sys -v 2>&1 || echo none)"
   echo "phc: $phc; TAI-UTC: $utc s; configs: $configs; rounds: $rounds; seconds: $seconds"
   echo "perturb: $perturb; rt: $rt; second judge: ${judge2:-none}; start offset: $first ns"
+  echo "machine log on CPU: ${logcpu:-none}; the programs on: ${others:-all}"
+  echo "pcie_aspm: $(cat /sys/module/pcie_aspm/parameters/policy 2>/dev/null || echo unknown)"
   echo "governor: $(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || echo unknown)"
   echo "temp_mC: $(cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null || echo unknown)"
 } > "$out/about.txt"
@@ -185,6 +212,9 @@ cat "$out/about.txt"
 
 prefix=""
 [ "$rt" -eq 0 ] || prefix="chrt -f 50"
+pin=""
+[ -z "$logcpu" ] || pin="taskset -c $others"
+prefix="$pin $prefix"
 
 # run ROUND CONFIG
 run() {
@@ -202,13 +232,17 @@ run() {
     p1) $prefix "$anyway" phc sys --phc "$phc" --utc-offset "$utc" --servo pi > "$out/$tag.self.txt" 2>&1 & ;;
   esac
   pid=$!
+  if [ -n "$logcpu" ]; then
+    python3 -I "$logger" --cpu "$logcpu" > "$out/$tag.machine.txt" 2>&1 &
+    lpid=$!
+  fi
   jpid=""
   if [ -n "$judge2" ]; then
-    (sleep 0.5; exec "$anyway" phc offset --phc "$phc" --samples 24 --brackets --method "$judge2" \
+    (sleep 0.5; exec $pin "$anyway" phc offset --phc "$phc" --samples 24 --brackets --method "$judge2" \
       --utc-offset "$utc" --count "$((seconds - 1))" > "$out/$tag.judge2.txt" 2>/dev/null) &
     jpid=$!
   fi
-  "$anyway" phc offset --phc "$phc" --samples 24 --brackets --utc-offset "$utc" \
+  $pin "$anyway" phc offset --phc "$phc" --samples 24 --brackets --utc-offset "$utc" \
     --count "$seconds" > "$out/$tag.judge.txt" 2>/dev/null || true
   [ -z "$jpid" ] || wait "$jpid" || true
   stop_run
@@ -240,6 +274,7 @@ while [ "$r" -le "$rounds" ]; do
   for c in $configs; do
     [ -s "$out/r$r-$c.judge.txt" ] || missing="$missing r$r-$c"
     [ -z "$judge2" ] || [ -s "$out/r$r-$c.judge2.txt" ] || missing="$missing r$r-$c(judge2)"
+    [ -z "$logcpu" ] || [ -s "$out/r$r-$c.machine.txt" ] || missing="$missing r$r-$c(machine)"
   done
   r=$((r + 1))
 done

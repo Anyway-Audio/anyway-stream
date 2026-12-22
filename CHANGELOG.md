@@ -38,7 +38,9 @@ under them and stay as written.
 - `docs/phc-perf-protocol.md`, `scripts/ptp-perf-compare.sh` and
   `scripts/ptp-perf-report.py`: interleaved runs of several
   configurations of `anyway phc sys` and phc2sys on one machine, judged
-  alike, with the judge's own noise estimated.
+  alike, with the judge's own noise estimated. `--log-machine CPU`
+  logs temperature, CPU clocks and activity beside them, and
+  `scripts/ptp-perf-heldout.py` applies the protocol's pass rule.
 
 ### Added: `anyway ptp sys`, the system clock on a PTP leader's time (ptp4l's role)
 
