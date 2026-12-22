@@ -744,6 +744,8 @@ impl Engine {
             let may = self.breaker.may_send(now_ns);
             if !may {
                 paused = Paused::Bandwidth;
+            } else if !self.clock.has_time() && outbound.sent.load(Ordering::Relaxed) == 0 {
+                paused = Paused::NoTime;
             }
             outbound.send_to(self.link.path().filter(|_| may));
             if now_ns >= self.next_copies_ns {
@@ -849,6 +851,9 @@ impl Engine {
                 needs: inbound.format().bits_per_second(),
             };
         }
+        if paused == Some(Paused::NoTime) && self.inbound.is_some() {
+            return Situation::FarHasNoTime;
+        }
         match &self.inbound {
             Some(inbound) if inbound.delay_ns(now_ns).is_none() => Situation::Measuring,
             _ => Situation::Up,
@@ -864,7 +869,8 @@ impl Engine {
         status.strangers = self.link.strangers();
         status.dropped = self.dropped;
         status.raises = self.raises;
-        status.waits_for_ptp = self.outbound.is_some() && !self.clock.has_time();
+        status.waits_for_ptp =
+            self.outbound.is_some() && !self.clock.has_time() && status.sent == 0;
         if let Some(state) = self.link.far_state() {
             status.far_clock = state.clock;
             status.far_lost = state.report.lost as u64;

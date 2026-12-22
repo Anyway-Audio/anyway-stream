@@ -197,6 +197,8 @@ pub enum Paused {
     No,
     /// The line does not carry the stream.
     Bandwidth,
+    /// It is timed by PTP, and has no PTP time yet.
+    NoTime,
 }
 
 /// What an end has received so far, for the other end to judge the line by.
@@ -479,6 +481,7 @@ impl Message {
                 w.put(&[match state.paused {
                     Paused::No => 0,
                     Paused::Bandwidth => 1,
+                    Paused::NoTime => 2,
                 }]);
                 let report = &state.report;
                 for count in [
@@ -556,6 +559,7 @@ impl Message {
                         paused: match r.u8()? {
                             0 => Paused::No,
                             1 => Paused::Bandwidth,
+                            2 => Paused::NoTime,
                             _ => return None,
                         },
                         report: Report {

@@ -98,6 +98,8 @@ pub struct Repair {
     /// (once a copy came: when that did).
     missed_ns: Box<[i64]>,
     asked_ns: Box<[i64]>,
+    /// The stream's first packet, and its newest.
+    first: i64,
     newest: Option<i64>,
     missing: usize,
     /// The first packet whose time to be played has not come.
@@ -122,6 +124,7 @@ impl Repair {
             asks: vec![0; slots].into(),
             missed_ns: vec![0; slots].into(),
             asked_ns: vec![0; slots].into(),
+            first: 0,
             newest: None,
             missing: 0,
             playing: None,
@@ -175,7 +178,7 @@ impl Repair {
     pub fn came(&mut self, number: i64, now_ns: i64, round_trip_ns: i64) -> Came {
         let span = self.slots.len() as i64;
         let Some(newest) = self.newest else {
-            self.newest = Some(number);
+            (self.first, self.newest) = (number, Some(number));
             let at = self.slot(number);
             self.slots[at] = Slot::Here;
             return Came::New;
@@ -292,7 +295,8 @@ impl Repair {
             return;
         }
         let span = self.slots.len() as i64;
-        for number in from.max(to - span)..to {
+        // What was due before the stream began was never sent.
+        for number in from.max(to - span).max(self.first)..to {
             let here = number <= newest && newest - number < span && {
                 let at = self.slot(number);
                 if self.slots[at] == Slot::Missing {
@@ -499,6 +503,14 @@ mod tests {
         repair.play(1_000 * MS, None);
         repair.play(1_001 * MS, Some(9));
         assert_eq!(repair.counts().dropouts, 1, "only the gap at 4 and 5");
+    }
+
+    #[test]
+    fn what_was_due_before_the_stream_began_is_no_dropout() {
+        let mut repair = gap();
+        repair.play(0, Some(-100));
+        repair.play(100 * MS, Some(3));
+        assert_eq!(repair.counts().dropouts, 0);
     }
 
     #[test]

@@ -72,6 +72,8 @@ pub enum Situation {
         /// What its stream needs, in bits a second.
         needs: u64,
     },
+    /// Up, but the other end sends nothing until its PTP gives a time.
+    FarHasNoTime,
     /// Up, but nothing was heard for this many seconds.
     Silent {
         /// Seconds.
@@ -106,6 +108,9 @@ impl fmt::Display for Situation {
                 "The other end stopped sending: not enough bandwidth from there to here. Needs {}",
                 Rate(*needs)
             ),
+            Situation::FarHasNoTime => {
+                f.write_str("The other end sends nothing until its PTP clock has a time")
+            }
             Situation::Silent { seconds } => write!(f, "Nothing heard for {seconds} s"),
         }
     }

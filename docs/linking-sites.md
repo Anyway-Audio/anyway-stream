@@ -82,6 +82,7 @@ Each end follows the other's rate, so the delay stays constant, but the two site
 |---|---|
 | `No answer...` | Start the other end. Check `--from` there, and that its firewall lets UDP 5010 in on the VPN |
 | `Not enough bandwidth. Needs 2.7 Mbit/s; 49 % arrived...` | The line is too small for the stream. It stopped so as not to fill the line, and tries again by itself: after 30 s, then more slowly. Use one channel, `--encoding L16` or `--packet-time 4000` |
+| `The other end sends nothing until its PTP clock has a time` | It was started with `--ptp`: check the PTP leader at that site, or leave the flag out |
 | `Nothing heard for N s` | The line is down. It comes back by itself |
 | `audio comes too late for this delay` | Give a longer `--delay`, or a preset |
 
