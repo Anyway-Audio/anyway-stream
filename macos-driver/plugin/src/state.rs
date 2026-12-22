@@ -406,6 +406,8 @@ enum Source {
     Ticker,
     /// configd's notification.
     Configd,
+    /// IO starting (StartIO).
+    IoStart,
 }
 
 /// One look by `source`, as `check_console` and `console_notified` say.
@@ -431,6 +433,7 @@ fn look_at_console(source: Source) {
             acc.guard.notified(now, access::console_uid),
             "configd's notification",
         ),
+        Source::IoStart => (acc.guard.wake(now, access::console_uid), "IO starting"),
         Source::Ticker => (
             acc.guard.wake(now, access::console_uid),
             if asked {
@@ -487,12 +490,13 @@ fn shown_status() -> String {
             .clone(),
     );
     if !io::lease_holds() {
-        let why = if ticker::alive() {
-            "silent: no look has confirmed the user at the screen in the last 2 s"
-        } else {
-            "silent: no look has confirmed the user at the screen in the last 2 s, and no ticker thread runs to look"
-        };
-        parts.push(why.to_string());
+        let secs = anyway_card_layout::LEASE_NS / 1_000_000_000;
+        let mut why =
+            format!("silent: no look has confirmed the user at the screen in the last {secs} s");
+        if !ticker::alive() {
+            why.push_str(", and no ticker thread runs to look");
+        }
+        parts.push(why);
     }
     parts.retain(|p| !p.is_empty());
     parts.join("; ")
@@ -715,8 +719,12 @@ pub fn set_status(text: &str) {
     s.push_str(text);
 }
 
+/// StartIO (a HAL thread, not the IO cycle): counts the client and takes
+/// a fresh look at the console, so a user who has just logged in does not
+/// begin on an old lease.
 pub fn io_started() {
     IO_CLIENTS.fetch_add(1, Relaxed);
+    look_at_console(Source::IoStart);
 }
 
 /// True while some program has IO started on the card.

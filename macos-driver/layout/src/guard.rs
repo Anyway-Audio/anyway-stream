@@ -33,12 +33,16 @@
 /// How long, by the clock, configd's answers must stay unknown before
 /// they count as a change: 1 s, well inside the lease. A short blip of
 /// unknown answers (several wakes in a row, now that every wake looks) is
-/// not a change; the lease still runs out 2 s after the last confirmation.
+/// not a change; the lease still runs out 6 s after the last confirmation.
 pub const UNKNOWN_FOR_A_CHANGE_NS: u64 = 1_000_000_000;
 
 /// How long the audio path serves the user the name went to after the
-/// last look that confirmed that user: 2 s.
-pub const LEASE_NS: u64 = 2_000_000_000;
+/// last look that confirmed that user: 6 s. A fail-closed backstop, above
+/// the longest gap between the ticker's wakes seen on macOS 27.3 (4274 ms,
+/// Stream #159), so a late wake never cuts off the rightful user; the
+/// ordinary cut-off is a look (a wake or configd's notification), within
+/// about 85 ms.
+pub const LEASE_NS: u64 = 6_000_000_000;
 
 const _: () = assert!(UNKNOWN_FOR_A_CHANGE_NS < LEASE_NS);
 
@@ -269,8 +273,8 @@ mod tests {
     const S: u64 = 1_000 * MS;
     /// The ticker's usual wake: a quarter of a zero period.
     const WAKE: u64 = 85_333_333;
-    /// The audio path's lease, as the brief sets it.
-    const LEASE: u64 = 2 * S;
+    /// The audio path's lease, as the PM set it (round 4).
+    const LEASE: u64 = 6 * S;
     const _: () = assert!(LEASE == LEASE_NS);
 
     /// A guard as the plug-in has it in Core Audio's helper (configd's
@@ -453,11 +457,11 @@ mod tests {
         assert!(l.looked && !l.rotate);
         assert!(g.may_pass(S + LEASE + LEASE - 1));
         // Unknown or another user: no renewal, and no rotation either.
-        assert!(!g.request(10 * S, None).rotate);
-        assert!(!g.may_pass(10 * S));
-        let l = g.request(10 * S, Some(502));
+        assert!(!g.request(20 * S, None).rotate);
+        assert!(!g.may_pass(20 * S));
+        let l = g.request(20 * S, Some(502));
         assert!(!l.rotate && l.changed);
-        assert!(!g.may_pass(10 * S));
+        assert!(!g.may_pass(20 * S));
         assert_eq!(g.granted(), Some(501));
     }
 

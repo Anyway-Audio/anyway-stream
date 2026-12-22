@@ -2822,10 +2822,10 @@ fn the_audio_path_obeys_the_lease() {
     card.io(OP_READ_INPUT, 512.0, &mut heard);
     assert_eq!(heard, block, "the input did not play inside the lease");
 
-    // 2.1 s with no look that confirmed the user: past the lease.
+    // 6.1 s with no look that confirmed the user: past the 6 s lease.
     let tps = host_ticks_per_second();
     let lines_before = log_lines_for_tests().len();
-    clock.set(t0 + (2.1 * tps) as u64);
+    clock.set(t0 + (6.1 * tps) as u64);
     for k in 1..=4 {
         let mut buf = ramp(512);
         card.io(OP_WRITE_MIX, 512.0 * k as f64, &mut buf);
@@ -2921,8 +2921,8 @@ fn the_rightful_user_keeps_the_lease_past_its_length() {
     card.start_io();
     let mut at = 0.0;
     let mut head = 0;
-    // 2.5 s of IO on the real clock, the ticker at its usual wakes: never held.
-    let end = Instant::now() + Duration::from_millis(2_500);
+    // 6.5 s of IO on the real clock, the ticker at its usual wakes: never held.
+    let end = Instant::now() + Duration::from_millis(6_500);
     while Instant::now() < end {
         let mut buf = ramp(512);
         card.io(OP_WRITE_MIX, at, &mut buf);
@@ -2960,7 +2960,7 @@ fn without_a_ticker_the_card_goes_silent_after_the_lease_until_a_look_succeeds()
     let status = || card.get_text(2, &addr("pdSt", "glob", 0));
 
     // Past the lease with no ticker to look: silent, and the status says why.
-    clock.set(at(2.1));
+    clock.set(at(6.1));
     assert!(!write(&card), "audio passed past the lease with no ticker");
     let s = status();
     assert!(s.contains("silent"), "{s}");
@@ -2976,7 +2976,7 @@ fn without_a_ticker_the_card_goes_silent_after_the_lease_until_a_look_succeeds()
     assert_eq!(ticker_threads_for_tests(), 0);
 
     // Silent again past the lease of that look.
-    clock.set(at(4.3));
+    clock.set(at(12.3));
     assert!(!write(&card));
 
     // The ticker may start again: the next request (after the restart's
@@ -2998,7 +2998,7 @@ fn without_a_ticker_the_card_goes_silent_after_the_lease_until_a_look_succeeds()
         "{:?}",
         &lines[before..]
     );
-    clock.set(at(6.5));
+    clock.set(at(18.5));
     ticker_wakes(3);
     assert!(write(&card), "audio did not come back with the ticker");
     card.stop_io();
@@ -3022,8 +3022,8 @@ fn a_request_dates_its_look_from_before_the_lookup() {
     set_console_lookup_delay_for_tests(Some(Duration::from_millis(1_500)));
     assert!(AccessName::parse(&card.access_as(my_pid())).is_some());
     set_console_lookup_delay_for_tests(None);
-    // The look is dated 1 s, so the lease ends at 3 s, not 4.5 s.
-    clock.set(at(3.1));
+    // The look is dated 1 s, so the lease ends at 7 s, not 8.5 s.
+    clock.set(at(7.1));
     let before = r.output_head();
     let mut buf = ramp(512);
     card.io(OP_WRITE_MIX, 0.0, &mut buf);
@@ -3126,4 +3126,27 @@ fn io_starting_takes_a_fresh_look() {
     card.stop_io();
     drop(card);
     drop(clock);
+}
+
+#[test]
+fn the_strict_timer_wakes_the_ticker_at_its_rate() {
+    let _turn = serial();
+    let _usual = UsualWake;
+    set_ticker_wake_for_tests(Some(Duration::from_millis(50)));
+    let _card = Card::start();
+    ticker_wakes(2);
+    let from = ticker_counts_for_tests().0;
+    std::thread::sleep(Duration::from_secs(1));
+    let woke = ticker_counts_for_tests().0 - from;
+    // 20 at the timer's rate; the ticker's own fallback (four times the
+    // wait) alone would give 5.
+    assert!(
+        woke >= 12,
+        "the ticker woke {woke} times in 1 s at a 50 ms timer"
+    );
+    // And it was the timer: it was made (without it the ticker keeps its
+    // own time, at the same rate).
+    assert!(!log_lines_for_tests()
+        .iter()
+        .any(|l| l.contains("strict timer could not be made")));
 }

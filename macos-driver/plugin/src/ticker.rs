@@ -21,10 +21,14 @@
 //! look that finds the same user renews the audio path's lease. A `pdAc`
 //! request that saw a change wakes it early.
 //!
-//! The thread runs at the user-initiated QoS class, so the system does not
-//! let its timer slip as it may for a background thread; a wake that comes
-//! more than [`LATE_WAKE`] after the one before (and later than it was
-//! asked for) is logged, so throttling shows in the log.
+//! The thread runs at the user-initiated QoS class and is woken by a
+//! dispatch timer made with `DISPATCH_TIMER_STRICT` (no leeway, not
+//! coalesced) on a queue of the user-interactive class, through a
+//! semaphore it waits on (with a timeout of its own as a fallback). The
+//! owner's retime on macOS 27.3 saw wakes 0.5 to 4.3 s apart with only
+//! the QoS class and a timed park. A wake that comes more than
+//! [`LATE_WAKE`] after the one before (and later than it was asked for)
+//! is logged, so throttling shows in the log.
 //!
 //! The thread lives until `stop` (the reset), which joins it before the
 //! region is let go. Only the tests reset: the plug-in has no teardown
@@ -32,9 +36,10 @@
 //! Core Audio's helper the thread lives as long as the process.
 use crate::io;
 use anyway_card_layout::{SAMPLE_RATE, ZERO_PERIOD};
+use std::ffi::c_void;
 #[cfg(feature = "test-hooks")]
 use std::sync::atomic::AtomicU64;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -58,6 +63,140 @@ static TEST_PANIC: AtomicBool = AtomicBool::new(false);
 static RUNNING: AtomicU32 = AtomicU32::new(0);
 /// A gap between wakes longer than this (and than the wait asked for) is logged.
 pub const LATE_WAKE: Duration = Duration::from_millis(500);
+
+// libdispatch (in libSystem): a semaphore the ticker waits on, and a
+// strict timer that signals it.
+extern "C" {
+    fn dispatch_semaphore_create(value: isize) -> *mut c_void;
+    fn dispatch_semaphore_signal(sem: *mut c_void) -> isize;
+    fn dispatch_semaphore_wait(sem: *mut c_void, timeout: u64) -> isize;
+    fn dispatch_time(when: u64, delta: i64) -> u64;
+    fn dispatch_queue_attr_make_with_qos_class(
+        attr: *mut c_void,
+        qos: libc::qos_class_t,
+        relative: libc::c_int,
+    ) -> *mut c_void;
+    fn dispatch_queue_create(label: *const libc::c_char, attr: *const c_void) -> *mut c_void;
+    fn dispatch_source_create(
+        kind: *const c_void,
+        handle: usize,
+        mask: usize,
+        queue: *mut c_void,
+    ) -> *mut c_void;
+    fn dispatch_source_set_timer(source: *mut c_void, start: u64, interval: u64, leeway: u64);
+    fn dispatch_source_set_event_handler_f(
+        source: *mut c_void,
+        handler: extern "C" fn(*mut c_void),
+    );
+    fn dispatch_resume(object: *mut c_void);
+    static _dispatch_source_type_timer: c_void;
+}
+/// `DISPATCH_TIMER_STRICT`: the system does not coalesce or defer this timer.
+const DISPATCH_TIMER_STRICT: usize = 0x1;
+const DISPATCH_TIME_NOW: u64 = 0;
+const DISPATCH_TIME_FOREVER: u64 = u64::MAX;
+
+/// What wakes the ticker: a semaphore (signalled by the strict timer, by
+/// `wake_now` and by `stop`), and the strict timer. Made once and kept
+/// for the life of the process; the timer is stopped while no ticker runs.
+struct Waker {
+    sem: AtomicPtr<c_void>,
+    timer: AtomicPtr<c_void>,
+}
+static WAKER: Waker = Waker {
+    sem: AtomicPtr::new(std::ptr::null_mut()),
+    timer: AtomicPtr::new(std::ptr::null_mut()),
+};
+static WAKER_ONCE: std::sync::Once = std::sync::Once::new();
+
+extern "C" fn timer_fired(_context: *mut c_void) {
+    signal();
+}
+
+/// Makes the semaphore and the strict timer (on a serial queue of the
+/// user-interactive QoS class), once. A part that cannot be made stays
+/// null: without the timer the ticker waits on the semaphore with its own
+/// timeout, as before.
+fn make_waker() {
+    WAKER_ONCE.call_once(|| unsafe {
+        let sem = dispatch_semaphore_create(0);
+        WAKER.sem.store(sem, Ordering::Release);
+        let attr = dispatch_queue_attr_make_with_qos_class(
+            std::ptr::null_mut(),
+            libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE,
+            0,
+        );
+        let queue = dispatch_queue_create(c"audio.anyway.card.ticker".as_ptr(), attr.cast_const());
+        if sem.is_null() || queue.is_null() {
+            crate::access::log(
+                "the ticker's strict timer could not be made; it keeps its own time",
+            );
+            return;
+        }
+        let timer = dispatch_source_create(
+            &_dispatch_source_type_timer,
+            0,
+            DISPATCH_TIMER_STRICT,
+            queue,
+        );
+        if timer.is_null() {
+            crate::access::log(
+                "the ticker's strict timer could not be made; it keeps its own time",
+            );
+            return;
+        }
+        dispatch_source_set_event_handler_f(timer, timer_fired);
+        dispatch_source_set_timer(timer, DISPATCH_TIME_FOREVER, 0, 0);
+        dispatch_resume(timer);
+        WAKER.timer.store(timer, Ordering::Release);
+    });
+}
+
+/// Signals the ticker's semaphore (if made).
+fn signal() {
+    let sem = WAKER.sem.load(Ordering::Acquire);
+    if !sem.is_null() {
+        // SAFETY: a semaphore made by make_waker, never released.
+        unsafe { dispatch_semaphore_signal(sem) };
+    }
+}
+
+fn nanos(d: Duration) -> u64 {
+    u64::try_from(d.as_nanos()).unwrap_or(u64::MAX / 2)
+}
+
+/// Fires the strict timer every `every` from now, with no leeway (None:
+/// stopped). False if there is no timer.
+fn arm(every: Option<Duration>) -> bool {
+    let timer = WAKER.timer.load(Ordering::Acquire);
+    if timer.is_null() {
+        return false;
+    }
+    // SAFETY: a timer source made by make_waker, never released.
+    unsafe {
+        match every {
+            Some(d) => {
+                let ns = nanos(d);
+                let start = dispatch_time(DISPATCH_TIME_NOW, i64::try_from(ns).unwrap_or(i64::MAX));
+                dispatch_source_set_timer(timer, start, ns, 0);
+            }
+            None => dispatch_source_set_timer(timer, DISPATCH_TIME_FOREVER, 0, 0),
+        }
+    }
+    true
+}
+
+/// Waits on the semaphore for at most `limit`.
+fn wait_for(limit: Duration) {
+    let sem = WAKER.sem.load(Ordering::Acquire);
+    if sem.is_null() {
+        std::thread::park_timeout(limit);
+        return;
+    }
+    let ns = i64::try_from(nanos(limit)).unwrap_or(i64::MAX);
+    // SAFETY: as in signal.
+    unsafe { dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, ns)) };
+}
 
 struct Ticker {
     thread: JoinHandle<()>,
@@ -121,6 +260,7 @@ fn run(stop: &AtomicBool) {
                 crate::state::set_ticker_note(&format!("{IO_ONLY}: the ticker thread stopped"));
             }
             RUNNING.fetch_sub(1, Ordering::Relaxed);
+            arm(None);
             if panicked && !self.0.load(Ordering::Acquire) {
                 revive("the ticker thread stopped");
             }
@@ -128,6 +268,8 @@ fn run(stop: &AtomicBool) {
     }
     let _ended = Ended(stop);
     raise_qos();
+    make_waker();
+    let mut armed = None;
     let mut last = Instant::now();
     while !stop.load(Ordering::Acquire) {
         #[cfg(feature = "test-hooks")]
@@ -138,7 +280,16 @@ fn run(stop: &AtomicBool) {
         // Not part of the clock's step: system calls, and a lock.
         crate::state::check_console();
         let asked = wake();
-        std::thread::park_timeout(asked);
+        // The strict timer wakes the ticker; its own timeout is only a
+        // fallback, for when there is no timer or it does not fire.
+        if armed != Some(asked) {
+            armed = arm(Some(asked)).then_some(asked);
+        }
+        wait_for(if armed.is_some() {
+            asked.saturating_mul(4)
+        } else {
+            asked
+        });
         let now = Instant::now();
         let gap = now.saturating_duration_since(last);
         last = now;
@@ -214,6 +365,7 @@ pub fn revive(why: &str) {
 pub fn wake_now() {
     if let Some(t) = TICKER.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
         t.thread.thread().unpark();
+        signal();
     }
 }
 
@@ -228,6 +380,7 @@ pub fn stop() {
     if let Some(t) = ticker {
         t.stop.store(true, Ordering::Release);
         t.thread.thread().unpark();
+        signal();
         // A ticker that panicked has ended all the same.
         let _ = t.thread.join();
     }
