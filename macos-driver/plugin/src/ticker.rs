@@ -13,6 +13,12 @@
 //! step is bounded however the target is set, and the wait between wakes
 //! is its own.
 //!
+//! After the clock's step, each wake also looks for a change of the user
+//! at the Mac's screen (`state::check_console`), which may rotate the
+//! card's memory (see `docs/design/card-access.md`). That takes a lock and,
+//! once the memory's name was given to someone, asks configd who is at the
+//! screen: a system call and a message, never on the audio thread.
+//!
 //! The thread lives until `stop` (the reset), which joins it before the
 //! region is let go. Only the tests reset: the plug-in has no teardown
 //! entry (its Release does nothing and the region is never let go), so in
@@ -106,6 +112,8 @@ fn run(stop: &AtomicBool) {
             panic!("a ticker panic for a test");
         }
         io::tick();
+        // Not part of the clock's step: system calls, and a lock.
+        crate::state::check_console();
         std::thread::park_timeout(wake());
     }
 }

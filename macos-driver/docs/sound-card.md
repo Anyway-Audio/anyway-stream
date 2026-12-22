@@ -110,6 +110,36 @@ error and exits 1.
 
 The device has a read-only text property `pdVr` (global scope, element 0), listed with the other custom properties. Its text is the plug-in's crate version and the lowest and highest layout of the shared memory it serves, for example `0.1.0 layout 1-1`. Both layout numbers come from the layout crate's version constant, so today they are equal. `anyway_card::control::plugin_version()` reads it (`Ok(None)` for a card whose plug-in does not have the property) and `anyway-card status` prints it as `plug-in version: <version>, layouts <lowest> to <highest>`. The builds of 2026-12-12 and 2026-12-13 do not have the property; against them `status` prints `plug-in version: not given (a build before the version property)`.
 
+## Who can open the card's memory (layout 3)
+
+The card's memory goes to the engine of the user at the Mac's screen, and
+to nobody else. The design and its reasons are in
+`docs/design/card-access.md`; in short:
+
+- The plug-in makes the memory under a new secret name each time it starts
+  (`/anyway-card.` and 96 random bits), creates it exclusively and checks
+  it. Nothing is shared under the old fixed name `/anyway-card`; memory an
+  earlier plug-in left there is withdrawn and removed.
+- The name is given only through the device's read-only text property
+  `pdAc` (global scope, element 0), and only to a process whose user is
+  the console user. Anyone else, the login window and root get an empty
+  answer, and the plug-in logs one line (`Anyway Card: refused the card's
+  memory to process N: ...`). The name is in no log line, status text or
+  error.
+- How the engine attaches: `Card::watch` and `Card::own` read `pdAc`
+  through Core Audio, open that name, and map it only if it belongs to
+  `_coreaudiod` and holds a layout 3 region. An empty answer is
+  `AttachError::NotConsoleUser` ("Another user is at the Mac's screen;
+  the card goes to that user's Anyway."). `Card::reattach` asks again.
+- One console user at a time: when another user comes to the screen (fast
+  user switching, or a log out and in), the plug-in makes new memory under
+  a new name and withdraws the old at once. The first user's engine sees
+  `Reconfigured` from its next ring call and `NotConsoleUser` from
+  `reattach`; no audio played after the switch reaches it, and nothing
+  it writes is played. The new user's engine attaches as usual.
+- An engine of layout 2 finds no card memory with this plug-in. This
+  engine with a plug-in of layout 2 gets `AttachError::Version`.
+
 ## Measured (2026-12-12)
 
 This Mac: MacBook Neo (Apple silicon, 6 cores, 8 GB), macOS 27.2.1. Other
@@ -1426,11 +1456,12 @@ installed: the installed plug-in reports no version).
   still to do on it.
 - **A stream timed by its own packets goes silent when PTP takes the card**
   (it would need resampling, not built).
-- **The card's shared memory is open to every local user account on the
-  Mac** (mode 0666): any local account can read what programs play to the
-  card, write its inputs, take ownership of it and steer its rate within
-  1000 ppm either way. The card is for single-user machines until an
-  owner-only mode exists.
+- **The card's memory goes to the console user's engine only** (from
+  layout 3; see "Who can open the card's memory"). Before layout 3 it was
+  open to every local account. Not yet checked inside Core Audio: that
+  the HAL hands the plug-in the asking client's own pid, and that a second
+  account is refused on a real Mac (the hand check is in
+  `docs/design/card-access.md`).
 - **Publishing order at the next release:** `anyway-card-layout`, then
   `anyway-card`, then the library crates, then `anyway-cli`:
   `cargo publish` of `anyway-cli` fails until `anyway-card` of the same

@@ -3,11 +3,23 @@
 
 //! Library for the program that owns the Anyway Card.
 //!
-//! The plug-in keeps the card's audio and clock in named shared memory
-//! ([`SHM_NAME`]). A [`Card`] maps it and either watches (reads status and
-//! the card time) or owns the card's streams: it writes what the card's
-//! input plays, reads what programs sent to the card's output, and publishes
-//! the clock the card should follow. One program owns the card at a time.
+//! The plug-in keeps the card's audio and clock in named shared memory. A
+//! [`Card`] maps it and either watches (reads status and the card time) or
+//! owns the card's streams: it writes what the card's input plays, reads
+//! what programs sent to the card's output, and publishes the clock the
+//! card should follow. One program owns the card at a time.
+//!
+//! # Only the user at the screen
+//!
+//! The memory's name is a secret, new each time the plug-in makes the
+//! memory. [`Card::watch`] and [`Card::own`] ask Core Audio for it (the
+//! device property `pdAc`), and the plug-in gives it only to programs of
+//! the user at the Mac's screen; anyone else gets
+//! [`AttachError::NotConsoleUser`]. The memory is mapped only if it
+//! belongs to `_coreaudiod`, the plug-in's user, and has this layout. When
+//! another user comes to the screen the plug-in withdraws the memory at
+//! once: the ring calls return `Reconfigured` and [`Card::reattach`] says
+//! [`AttachError::NotConsoleUser`] until this user is back.
 //!
 //! # Staying attached
 //!
@@ -60,8 +72,9 @@
 pub mod control;
 
 use anyway_card_layout::{
-    valid_channels, OpenError, Region, LAYOUT_VERSION, REGION_BYTES, SAMPLE_RATE, SHM_NAME,
+    valid_channels, OpenError, Region, LAYOUT_VERSION, REGION_BYTES, SAMPLE_RATE,
 };
+use control::AccessError;
 use std::ffi::CString;
 use std::sync::Mutex;
 
@@ -85,6 +98,13 @@ pub enum AttachError {
     Version { found: u32, expected: u32 },
     /// Another program owns the card.
     Busy { pid: u32 },
+    /// The card's memory goes only to programs of the user at the Mac's
+    /// screen, and this program's user is not (another user is, or the
+    /// login window). Try again when this user is back at the screen.
+    NotConsoleUser,
+    /// The plug-in withdrew the memory this `Card` names (it made new
+    /// memory when another user came to the screen).
+    Revoked,
     /// The system refused (opening, sizing or mapping the memory).
     Os(std::io::Error),
 }
@@ -102,6 +122,12 @@ impl std::fmt::Display for AttachError {
             AttachError::Busy { pid } => {
                 write!(f, "Another program (process {pid}) is using the Anyway Card.")
             }
+            AttachError::NotConsoleUser => f.write_str(
+                "Another user is at the Mac's screen; the card goes to that user's Anyway.",
+            ),
+            AttachError::Revoked => f.write_str(
+                "The Anyway Card withdrew this memory (the user at the Mac's screen changed).",
+            ),
             AttachError::Os(e) => write!(f, "Cannot reach the Anyway Card's memory: {e}"),
         }
     }
@@ -131,6 +157,49 @@ pub struct Status {
     pub ppm: f64,
 }
 
+impl From<AccessError> for AttachError {
+    fn from(e: AccessError) -> AttachError {
+        match e {
+            AccessError::NotInstalled => AttachError::NotInstalled,
+            AccessError::NotConsoleUser => AttachError::NotConsoleUser,
+            AccessError::OldPlugin { layout } => AttachError::Version {
+                found: layout,
+                expected: LAYOUT_VERSION,
+            },
+            AccessError::BadName => AttachError::Os(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "the card gave a memory name that is not one",
+            )),
+            AccessError::Refused(st) => AttachError::Os(std::io::Error::other(format!(
+                "Core Audio refused the card's memory name: {}",
+                control::status_text(st)
+            ))),
+        }
+    }
+}
+
+/// Where a `Card` finds its memory.
+enum Source {
+    /// Through Core Audio (`pdAc`), asked again at each attach.
+    Hal,
+    /// Under a name the caller gave (tests and benches).
+    Named(String),
+}
+
+impl Source {
+    /// What OWNED knows this card by.
+    fn key(&self) -> &str {
+        match self {
+            Source::Hal => "the installed card",
+            Source::Named(n) => n,
+        }
+    }
+}
+
+/// Asks for the name again this many times when the memory it named was
+/// withdrawn or removed meanwhile (a rotation in progress).
+const HAL_TRIES: u32 = 5;
+
 /// (name, pid) of every card a `Card` in this process owns, so two `Card`s
 /// of one process cannot both write the input ring (the region's claim
 /// lets a pid claim again, so it cannot tell them apart).
@@ -143,7 +212,7 @@ fn owned() -> std::sync::MutexGuard<'static, Vec<(String, u32)>> {
 /// The card's shared memory, mapped. Watching or owning; owning releases
 /// its claim on drop.
 pub struct Card {
-    name: String,
+    source: Source,
     map: *mut u8,
     region: Region,
     /// Generation, instance and counts as attached.
@@ -162,20 +231,25 @@ unsafe impl Send for Card {}
 
 impl Card {
     /// Attaches to the installed card to read its status and time.
+    /// [`AttachError::NotConsoleUser`] when this program's user is not at
+    /// the Mac's screen.
     pub fn watch() -> Result<Card, AttachError> {
         Card::require_installed()?;
-        Card::watch_named(SHM_NAME)
+        Card::attach(Source::Hal)
     }
 
-    /// Attaches to the installed card and claims its streams for this process.
+    /// Attaches to the installed card and claims its streams for this
+    /// process. [`AttachError::NotConsoleUser`] when this program's user
+    /// is not at the Mac's screen.
     pub fn own() -> Result<Card, AttachError> {
         Card::require_installed()?;
-        Card::own_named(SHM_NAME)
+        Card::own_from(Source::Hal, std::process::id())
     }
 
     /// `watch` on the memory called `name`, without asking Core Audio.
+    /// The memory must belong to `_coreaudiod` or to this program's user.
     pub fn watch_named(name: &str) -> Result<Card, AttachError> {
-        Card::attach(name)
+        Card::attach(Source::Named(name.to_string()))
     }
 
     /// `own` on the memory called `name`, without asking Core Audio.
@@ -187,14 +261,19 @@ impl Card {
     /// two programs.
     #[doc(hidden)]
     pub fn own_named_as(name: &str, pid: u32) -> Result<Card, AttachError> {
+        Card::own_from(Source::Named(name.to_string()), pid)
+    }
+
+    fn own_from(source: Source, pid: u32) -> Result<Card, AttachError> {
         let mut owned = owned();
-        if owned.iter().any(|(n, p)| n == name && *p == pid) {
+        let key = source.key().to_string();
+        if owned.iter().any(|(n, p)| *n == key && *p == pid) {
             return Err(AttachError::Busy { pid });
         }
-        let mut card = Card::attach(name)?;
+        let mut card = Card::attach(source)?;
         card.claim(pid)?;
         card.pid = Some(pid);
-        owned.push((name.to_string(), pid));
+        owned.push((key, pid));
         Ok(card)
     }
 
@@ -206,21 +285,67 @@ impl Card {
         }
     }
 
-    fn attach(name: &str) -> Result<Card, AttachError> {
-        let map = map(name)?;
+    /// Maps the memory `source` names. Through Core Audio, the name is
+    /// asked for again if the memory it named was withdrawn meanwhile.
+    fn attach(source: Source) -> Result<Card, AttachError> {
+        match &source {
+            Source::Named(name) => {
+                let mut owners = vec![unsafe { libc::geteuid() }];
+                owners.extend(coreaudiod_uid());
+                let name = name.clone();
+                Card::attach_at(&name, &owners, source)
+            }
+            Source::Hal => {
+                let owners = [coreaudiod_uid().ok_or_else(|| {
+                    AttachError::Os(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "the user _coreaudiod, the card's, is not known",
+                    ))
+                })?];
+                let mut tries = 0;
+                loop {
+                    let name = control::access_name()?;
+                    match Card::map_checked(name.as_str(), &owners) {
+                        Err(AttachError::Revoked | AttachError::NotInstalled)
+                            if tries + 1 < HAL_TRIES =>
+                        {
+                            tries += 1;
+                            std::thread::sleep(std::time::Duration::from_millis(20));
+                        }
+                        Err(e) => return Err(e),
+                        Ok((map, region)) => return Card::settle(map, region, Source::Hal),
+                    }
+                }
+            }
+        }
+    }
+
+    fn attach_at(name: &str, owners: &[u32], source: Source) -> Result<Card, AttachError> {
+        let (map, region) = Card::map_checked(name, owners)?;
+        Card::settle(map, region, source)
+    }
+
+    /// Maps `name` if it belongs to one of `owners` and holds a region of
+    /// this layout.
+    fn map_checked(name: &str, owners: &[u32]) -> Result<(*mut u8, Region), AttachError> {
+        let map = map(name, owners)?;
         // SAFETY: map holds REGION_BYTES, page aligned, until this Card drops it.
-        let region = match unsafe { Region::open(map) } {
-            Ok(r) => r,
+        match unsafe { Region::open(map) } {
+            Ok(r) => Ok((map, r)),
             Err(e) => {
                 unsafe { unmap(map) };
-                return Err(match e {
+                Err(match e {
                     OpenError::NotACard => AttachError::NotInstalled,
+                    OpenError::Revoked => AttachError::Revoked,
                     OpenError::Version { found, expected } => {
                         AttachError::Version { found, expected }
                     }
-                });
+                })
             }
-        };
+        }
+    }
+
+    fn settle(map: *mut u8, region: Region, source: Source) -> Result<Card, AttachError> {
         let (gen, instance, channels) = match settled(&region) {
             Ok(v) => v,
             Err(e) => {
@@ -229,7 +354,7 @@ impl Card {
             }
         };
         Ok(Card {
-            name: name.to_string(),
+            source,
             map,
             region,
             gen,
@@ -253,7 +378,11 @@ impl Card {
     /// later. After it succeeds an owner can publish the clock at once (a
     /// reconfigure or restart unset the old target).
     pub fn reattach(&mut self) -> Result<(), AttachError> {
-        let mut fresh = Card::attach(&self.name)?;
+        let source = match &self.source {
+            Source::Hal => Source::Hal,
+            Source::Named(n) => Source::Named(n.clone()),
+        };
+        let mut fresh = Card::attach(source)?;
         if let Some(pid) = self.pid {
             fresh.claim(pid)?;
         }
@@ -394,7 +523,8 @@ impl Drop for Card {
     fn drop(&mut self) {
         if let Some(pid) = self.pid {
             self.region.release(pid);
-            owned().retain(|(n, p)| !(n == &self.name && *p == pid));
+            let key = self.source.key();
+            owned().retain(|(n, p)| !(n == key && *p == pid));
         }
         // SAFETY: nothing uses the mapping after this.
         unsafe { unmap(self.map) };
@@ -439,9 +569,33 @@ fn settled(r: &Region) -> Result<(u32, u64, (usize, usize)), AttachError> {
     )))
 }
 
-/// Opens the named memory read-write without creating it, checks its size
-/// and maps it shared.
-fn map(name: &str) -> Result<*mut u8, AttachError> {
+/// Whether memory owned by `uid` may be mapped: only one of `owners`.
+fn owner_allowed(uid: u32, owners: &[u32]) -> bool {
+    owners.contains(&uid)
+}
+
+/// The uid of `_coreaudiod`, the user the plug-in runs as and the owner of
+/// the memory it makes; looked up, not assumed.
+fn coreaudiod_uid() -> Option<u32> {
+    let name = c"_coreaudiod";
+    let mut pw: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut buf = vec![0 as libc::c_char; 4096];
+    let mut found: *mut libc::passwd = std::ptr::null_mut();
+    let r = unsafe {
+        libc::getpwnam_r(
+            name.as_ptr(),
+            &mut pw,
+            buf.as_mut_ptr(),
+            buf.len(),
+            &mut found,
+        )
+    };
+    (r == 0 && !found.is_null()).then_some(pw.pw_uid)
+}
+
+/// Opens the named memory read-write without creating it, checks its
+/// owner and size and maps it shared. No error carries the name.
+fn map(name: &str, owners: &[u32]) -> Result<*mut u8, AttachError> {
     let c = CString::new(name).map_err(|_| AttachError::NotInstalled)?;
     let os = || AttachError::Os(std::io::Error::last_os_error());
     unsafe {
@@ -458,6 +612,13 @@ fn map(name: &str) -> Result<*mut u8, AttachError> {
             let e = os();
             libc::close(fd);
             return Err(e);
+        }
+        if !owner_allowed(st.st_uid, owners) {
+            libc::close(fd);
+            return Err(AttachError::Os(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "the memory does not belong to the card's user",
+            )));
         }
         match st.st_size as usize {
             REGION_BYTES => {}
@@ -524,4 +685,26 @@ fn host_ticks_per_second() -> f64 {
     let mut tb = Timebase { numer: 0, denom: 0 };
     unsafe { mach_timebase_info(&mut tb) };
     1e9 * tb.denom as f64 / tb.numer as f64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_allowed_owners_memory_is_mapped() {
+        assert!(owner_allowed(202, &[202]));
+        assert!(!owner_allowed(501, &[202]));
+        assert!(!owner_allowed(0, &[202]));
+        assert!(owner_allowed(501, &[202, 501]));
+        assert!(!owner_allowed(502, &[202, 501]));
+        assert!(!owner_allowed(202, &[]));
+    }
+
+    #[test]
+    fn the_card_daemons_user_is_found() {
+        // Every Mac has _coreaudiod; its uid is not hard-coded here.
+        let uid = coreaudiod_uid().expect("_coreaudiod");
+        assert!(uid > 0);
+    }
 }

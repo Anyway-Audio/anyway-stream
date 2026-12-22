@@ -30,6 +30,8 @@ pub const SEL_STATUS: u32 = fcc(b"pdSt");
 pub const SEL_VERSION: u32 = fcc(b"pdVr");
 /// Channel names as lines "i<N>=<name>" and "o<N>=<name>", N from 1; settable.
 pub const SEL_NAMES: u32 = fcc(b"pdNm");
+/// The name of the card's memory, for the console user's programs only; read-only.
+pub const SEL_ACCESS: u32 = fcc(b"pdAc");
 
 /// Frames in Core Audio's ring for this device, and the clock's period.
 pub const PERIOD: u32 = 16_384;
@@ -208,11 +210,16 @@ pub fn value(obj: u32, addr: &Addr, qualifier: Option<&str>, s: &Snapshot) -> Op
                 SEL_VERSION,
                 CFSTRING,
                 0,
+                SEL_ACCESS,
+                CFSTRING,
+                0,
             ]),
             b"pdCh" => Some(Val::Text(format!("{},{}", s.inputs, s.outputs))),
             b"pdSt" => text(&s.status),
             b"pdNm" => text(&s.names.text()),
             b"pdVr" => text(&version_text()),
+            // The answer depends on who asks: the driver entry fills it in.
+            b"pdAc" => text(""),
             b"lchn" => {
                 let count = match &scope {
                     b"inpt" => s.inputs,

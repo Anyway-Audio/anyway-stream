@@ -7,6 +7,7 @@
 #![allow(clippy::missing_safety_doc, clippy::too_many_arguments)]
 
 pub mod abi;
+mod access;
 pub mod io;
 pub mod props;
 pub mod shm;
@@ -14,7 +15,7 @@ pub mod state;
 mod ticker;
 
 use abi::*;
-use props::{Val, DEVICE, PLUGIN, SEL_NAMES, STREAM_OUT};
+use props::{Val, DEVICE, PLUGIN, SEL_ACCESS, SEL_NAMES, STREAM_OUT};
 use std::ffi::c_void;
 
 const NO_ERROR: OSStatus = 0;
@@ -76,10 +77,40 @@ pub unsafe extern "C" fn AnywayCard_Create(
     driver_ref()
 }
 
-/// The shared memory name the next Initialize uses (default `SHM_NAME`).
+/// What the next Initialize's memory names start with.
+#[cfg(feature = "test-hooks")]
 #[doc(hidden)]
-pub fn set_region_name_for_tests(name: &str) {
-    state::set_region_name(name);
+pub fn set_region_prefix_for_tests(prefix: &str) {
+    state::set_region_name(prefix);
+}
+
+/// The fixed name of earlier plug-ins, as a test stands it in.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn set_legacy_name_for_tests(name: &str) {
+    state::set_legacy_name(name);
+}
+
+/// The console user's uid as the plug-in sees it: Some(x) in place of the
+/// system's answer, None for the system's.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn set_console_uid_for_tests(uid: Option<Option<u32>>) {
+    access::set_test_console(uid);
+}
+
+/// Looks for a console change now, as the ticker does at each wake.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn check_console_for_tests() {
+    state::check_console();
+}
+
+/// The lines the plug-in logged since the process began.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn log_lines_for_tests() -> Vec<String> {
+    access::test_log()
 }
 
 /// Takes the clock as a GetZeroTimeStamp in progress would, so calls
@@ -278,7 +309,7 @@ unsafe extern "C" fn get_size(
 unsafe extern "C" fn get_data(
     _d: Drv,
     obj: u32,
-    _pid: i32,
+    pid: i32,
     a: *const Addr,
     qsize: u32,
     qual: *const c_void,
@@ -293,7 +324,13 @@ unsafe extern "C" fn get_data(
         return UNKNOWN_PROPERTY;
     }
     let q = uid_qualifier(&*a, qsize, qual);
-    match props::value(obj, &*a, q.as_deref(), &state::snapshot(&*a)) {
+    let mut value = props::value(obj, &*a, q.as_deref(), &state::snapshot(&*a));
+    // Who asks is what the HAL says (inClientProcessID), never anything in
+    // the qualifier or the data.
+    if obj == DEVICE && (*a).sel == SEL_ACCESS && value.is_some() {
+        value = Some(Val::Text(state::access_for(pid)));
+    }
+    match value {
         Some(Val::Bytes(b)) => {
             // A shorter buffer gets the first part of a list, as Core Audio
             // expects; any other value must fit whole.

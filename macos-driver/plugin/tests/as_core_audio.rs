@@ -2,14 +2,16 @@
 // Copyright (C) 2026 Chase Fiore
 
 //! Calls the plug-in the way Core Audio does, in this process.
+use anyway_card_layout::{AccessName, OpenError, ACCESS_PREFIX, LAYOUT_VERSION};
 use anyway_card_layout::{CardClock, CardTime, ClockTarget, Region, REGION_BYTES, ZERO_PERIOD};
 use anyway_card_plugin::abi::*;
 use anyway_card_plugin::io::Claim;
 use anyway_card_plugin::state::parse_channels;
 use anyway_card_plugin::{
-    clock_waiters_for_tests, hold_clock_for_tests, panic_ticker_for_tests,
-    refuse_ticker_spawn_for_tests, reset_for_tests, set_host_clock_for_tests,
-    set_region_name_for_tests, set_ticker_wake_for_tests, ticker_counts_for_tests,
+    check_console_for_tests, clock_waiters_for_tests, hold_clock_for_tests, log_lines_for_tests,
+    panic_ticker_for_tests, refuse_ticker_spawn_for_tests, reset_for_tests,
+    set_console_uid_for_tests, set_host_clock_for_tests, set_legacy_name_for_tests,
+    set_region_prefix_for_tests, set_ticker_wake_for_tests, ticker_counts_for_tests,
     ticker_threads_for_tests, AnywayCard_Create,
 };
 use std::collections::HashMap;
@@ -134,9 +136,29 @@ unsafe extern "C" fn fake_request_change(
     0
 }
 
-/// This process's shared memory name for the card.
+/// The prefix of the card's memory names in these tests: the plug-in's own.
 fn test_name() -> String {
-    format!("/anyway-card-t{}", std::process::id())
+    ACCESS_PREFIX.to_string()
+}
+
+/// The fixed name of earlier plug-ins, as this test process stands it in:
+/// the tests never touch the real one, which an installed card may hold.
+fn legacy_name() -> String {
+    format!("/anyway-cardL{}", std::process::id())
+}
+
+/// This test process's effective uid, which the tests make the console's.
+fn my_uid() -> u32 {
+    unsafe { libc::geteuid() }
+}
+
+fn my_pid() -> i32 {
+    std::process::id() as i32
+}
+
+/// The secret part of a name, to look for in what the plug-in shows.
+fn secret_of(name: &str) -> &str {
+    &name[ACCESS_PREFIX.len()..]
 }
 
 /// Unlinks a shared memory name when dropped, test failure included.
@@ -229,10 +251,14 @@ impl Card {
     fn start_on(name: &str) -> Card {
         Card::start_with(name, &[])
     }
-    /// A freshly initialised card whose host storage already holds `stored`.
-    fn start_with(name: &str, stored: &[(&str, &str)]) -> Card {
+    /// A freshly initialised card whose host storage already holds
+    /// `stored`, its memory named from `prefix`, this process's user at
+    /// the console.
+    fn start_with(prefix: &str, stored: &[(&str, &str)]) -> Card {
         reset_for_tests();
-        set_region_name_for_tests(name);
+        set_region_prefix_for_tests(prefix);
+        set_legacy_name_for_tests(&legacy_name());
+        set_console_uid_for_tests(Some(Some(my_uid())));
         let host = FakeHost::new();
         host.storage
             .lock()
@@ -245,16 +271,45 @@ impl Card {
             drv
         };
         assert!(!drv.is_null(), "factory returned nothing");
-        let card = Card {
+        let mut card = Card {
             drv,
             host,
-            _name: Unlink(name.to_string()),
+            _name: Unlink(String::new()),
         };
         assert_eq!(
             unsafe { (card.iface().initialize)(drv, card.host.as_host()) },
             0
         );
+        card._name = Unlink(card.access_as(my_pid()));
         card
+    }
+    /// What pdAc answers process `pid`: the memory's name, or "".
+    fn access_as(&self, pid: i32) -> String {
+        let a = addr("pdAc", "glob", 0);
+        unsafe {
+            let mut p: *const c_void = std::ptr::null();
+            let mut got = 0u32;
+            let st = (self.iface().get_data)(
+                self.drv,
+                2,
+                pid,
+                &a,
+                0,
+                std::ptr::null(),
+                size_of::<*const c_void>() as u32,
+                &mut got,
+                &mut p as *mut _ as _,
+            );
+            assert_eq!(st, 0, "pdAc");
+            assert!(!p.is_null());
+            let s = from_cfstr(p);
+            CFRelease(p);
+            s
+        }
+    }
+    /// The name the memory has now (asked as this process at the console).
+    fn name(&self) -> String {
+        self._name.0.clone()
     }
     fn iface(&self) -> &Interface {
         unsafe { &**(self.drv as *const *const Interface) }
@@ -303,6 +358,7 @@ impl Card {
     }
     /// The shared region, mapped as the owning program would.
     fn shared(&self) -> Mapping {
+        assert!(!self._name.0.is_empty(), "the card shares no memory");
         Mapping::open(&self._name.0, None)
     }
     fn start_io(&self) {
@@ -710,8 +766,8 @@ fn all_512_names_fit_and_read_back() {
     assert_eq!(card.host.stored("names").as_deref(), Some(text.as_str()));
 }
 
-const TEXT: [&str; 10] = [
-    "lnam", "lmak", "rsrc", "uid ", "muid", "lchn", "pdCh", "pdSt", "pdNm", "pdVr",
+const TEXT: [&str; 11] = [
+    "lnam", "lmak", "rsrc", "uid ", "muid", "lchn", "pdCh", "pdSt", "pdNm", "pdVr", "pdAc",
 ];
 
 #[test]
@@ -773,7 +829,7 @@ fn every_property_answers() {
         "muid", "tran", "akin", "clkd", "livn", "goin", "dflt", "sflt", "ltnc", "saft", "stm#",
         "ctrl", "nsrt", "nsr#", "hidn", "dch2", "srnd", "ring", "cust", "cstb", "sact", "sdir",
         "term", "schn", "sfmt", "pft ", "sfma", "pfta", "uidd", "lchn", "pdCh", "pdSt", "pdNm",
-        "pdVr", "zzzz",
+        "pdVr", "pdAc", "zzzz",
     ];
     let mut answered = 0;
     for obj in 1..=4u32 {
@@ -1016,32 +1072,6 @@ fn clock_does_not_restart_with_io() {
 }
 
 #[test]
-fn existing_region_is_reused() {
-    let _turn = serial();
-    let name = test_name();
-    let _unlink = Unlink(name.clone());
-    Unlink(name.clone()); // anything left over from an earlier run
-    let old = Mapping::open(&name, Some(REGION_BYTES));
-    unsafe { std::ptr::write_bytes(old.ptr, 0xFF, old.len) };
-    let _card = Card::start_on(&name);
-    // The plug-in wrote into the very object this mapping holds.
-    assert_eq!(old.region().channels(), Some((2, 2)));
-}
-
-#[test]
-fn wrong_sized_region_is_replaced() {
-    let _turn = serial();
-    let name = test_name();
-    let _unlink = Unlink(name.clone());
-    Unlink(name.clone());
-    drop(Mapping::open(&name, Some(4_096)));
-    let card = Card::start_on(&name);
-    let m = card.shared();
-    assert_eq!(m.len, REGION_BYTES);
-    assert_eq!(m.region().channels(), Some((2, 2)));
-}
-
-#[test]
 fn huge_buffer_is_safe() {
     let _turn = serial();
     let card = Card::start();
@@ -1059,6 +1089,8 @@ fn unmappable_region_falls_back_to_private_memory() {
     let card = Card::start_on("/anyway-card-name-far-too-long-to-map");
     let status = card.get_text(2, &addr("pdSt", "glob", 0));
     assert!(status.contains("private memory"), "{status}");
+    // Nothing is shared, so nobody is given a name.
+    assert_eq!(card.access_as(my_pid()), "");
     card.start_io();
     let mut buf = ramp(512);
     card.io(OP_WRITE_MIX, 0.0, &mut buf);
@@ -1995,4 +2027,262 @@ fn a_ticker_that_panics_says_the_clock_moves_only_during_io() {
     clock.set(start + (1.25 * period_ticks()) as u64);
     assert_eq!(card.zero().0 as u64, ZERO_PERIOD as u64);
     card.stop_io();
+}
+
+// ---- who may open the card's memory -----------------------------------------
+
+/// The fstat of named shared memory, opened read-only.
+fn stat_of(name: &str) -> std::io::Result<libc::stat> {
+    let c = CString::new(name).unwrap();
+    unsafe {
+        let fd = libc::shm_open(c.as_ptr(), libc::O_RDONLY, 0);
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut st: libc::stat = std::mem::zeroed();
+        let r = libc::fstat(fd, &mut st);
+        libc::close(fd);
+        assert_eq!(r, 0);
+        Ok(st)
+    }
+}
+
+#[test]
+fn the_access_property_is_listed_read_only_and_gives_a_fresh_secret_name() {
+    let _turn = serial();
+    let card = Card::start();
+    let a = addr("pdAc", "glob", 0);
+    assert!(card.has(2, &a));
+    assert!(!card.has(1, &a));
+    let mut out = 9u8;
+    assert_eq!(
+        unsafe { (card.iface().is_settable)(card.drv, 2, 0, &a, &mut out) },
+        0
+    );
+    assert_eq!(out, 0);
+    let list = card.get_u32s(2, &addr("cust", "glob", 0));
+    assert!(
+        list.chunks(3)
+            .any(|p| p[0] == fcc(b"pdAc") && p[1] == fcc(b"cfst")),
+        "pdAc not listed: {list:?}"
+    );
+    let name = card.access_as(my_pid());
+    assert!(
+        AccessName::parse(&name).is_some(),
+        "{} characters",
+        name.len()
+    );
+    // Setting it changes nothing.
+    assert_eq!(card.set_text(2, &a, "/anyway-card.AAAAAAAAAAAAAAAA"), 0);
+    assert_eq!(card.access_as(my_pid()), name);
+    // Not under the fixed name of earlier plug-ins.
+    assert!(stat_of(&legacy_name()).is_err());
+}
+
+#[test]
+fn the_access_property_answers_only_the_console_user() {
+    let _turn = serial();
+    let card = Card::start();
+    assert!(!card.access_as(my_pid()).is_empty());
+    // The Host's own requests (pid 0), and pids that are no process.
+    for pid in [0, -1, i32::MAX] {
+        assert_eq!(card.access_as(pid), "", "pid {pid}");
+    }
+    // A second account at the console: this process is not its user.
+    set_console_uid_for_tests(Some(Some(my_uid() + 1)));
+    assert_eq!(card.access_as(my_pid()), "");
+    // The login window has the screen, or nobody is known to.
+    for console in [Some(0), None] {
+        set_console_uid_for_tests(Some(console));
+        assert_eq!(card.access_as(my_pid()), "", "{console:?}");
+    }
+    // The size question answers the same for everyone: a CFString.
+    let mut size = 0u32;
+    let st = unsafe {
+        (card.iface().get_size)(
+            card.drv,
+            2,
+            4242,
+            &addr("pdAc", "glob", 0),
+            0,
+            std::ptr::null(),
+            &mut size,
+        )
+    };
+    assert_eq!((st, size), (0, 8));
+}
+
+#[test]
+fn the_identity_comes_from_the_pid_never_from_the_qualifier() {
+    let _turn = serial();
+    let card = Card::start();
+    set_console_uid_for_tests(Some(Some(my_uid() + 1)));
+    // A qualifier naming the console's uid, or this process, opens nothing.
+    for q in [my_uid() + 1, my_uid(), my_pid() as u32] {
+        let a = addr("pdAc", "glob", 0);
+        let mut p: *const c_void = std::ptr::null();
+        let mut got = 0u32;
+        let st = unsafe {
+            (card.iface().get_data)(
+                card.drv,
+                2,
+                my_pid(),
+                &a,
+                4,
+                &q as *const u32 as _,
+                8,
+                &mut got,
+                &mut p as *mut _ as _,
+            )
+        };
+        assert_eq!(st, 0);
+        let s = unsafe { from_cfstr(p) };
+        unsafe { CFRelease(p) };
+        assert_eq!(s, "", "qualifier {q}");
+    }
+}
+
+#[test]
+fn each_initialize_makes_memory_under_a_new_name() {
+    let _turn = serial();
+    let first = Card::start();
+    let a = first.name();
+    drop(first);
+    let second = Card::start();
+    let b = second.name();
+    assert_ne!(a, b);
+    assert!(stat_of(&a).is_err(), "the first name is still there");
+}
+
+#[test]
+fn the_memory_is_the_plugins_mode_0666_and_exactly_sized() {
+    let _turn = serial();
+    let card = Card::start();
+    let st = stat_of(&card.name()).unwrap();
+    assert_eq!(st.st_uid, my_uid());
+    assert_eq!(st.st_mode as u32 & 0o7777, 0o666, "mode {:o}", st.st_mode);
+    assert_eq!(st.st_size as usize, REGION_BYTES);
+    let m = card.shared();
+    assert!(!m.region().revoked());
+}
+
+#[test]
+fn the_name_is_in_no_status_or_log_line() {
+    let _turn = serial();
+    let card = Card::start();
+    let name = card.name();
+    card.access_as(0);
+    set_console_uid_for_tests(Some(Some(my_uid() + 1)));
+    card.access_as(my_pid());
+    check_console_for_tests();
+    set_console_uid_for_tests(Some(Some(my_uid())));
+    let new = card.access_as(my_pid());
+    let lines = log_lines_for_tests();
+    assert!(!lines.is_empty(), "the refusals were not logged");
+    let status = card.get_text(2, &addr("pdSt", "glob", 0));
+    for n in [&name, &new] {
+        for text in lines.iter().chain([&status]) {
+            assert!(!text.contains(secret_of(n)), "{text}");
+        }
+    }
+    let _cleanup = Unlink(new);
+}
+
+/// Frames of the output ring that hold anything but silence.
+fn loud_output_frames(m: &Mapping) -> u64 {
+    m.region().output_head()
+}
+
+#[test]
+fn a_console_change_cuts_the_old_memory_off_at_once() {
+    let _turn = serial();
+    let card = Card::start();
+    let old_name = card.name();
+    // The console user's engine maps the memory, as a client would.
+    let old = card.shared();
+    card.start_io();
+    let mut buf = ramp(512);
+    card.io(OP_WRITE_MIX, 0.0, &mut buf);
+    let before = loud_output_frames(&old);
+    assert!(before > 0, "the first frames did not reach the memory");
+    let instance = old.region().instance();
+
+    // Another user comes to the screen.
+    set_console_uid_for_tests(Some(Some(my_uid() + 1)));
+    check_console_for_tests();
+
+    // The old memory is withdrawn: revoked, under no name, and no frame
+    // rendered after the switch reaches it.
+    let r = unsafe { Region::from_init(old.ptr) };
+    assert!(r.revoked());
+    assert_ne!(r.instance(), instance);
+    assert_eq!(
+        unsafe { Region::open(old.ptr) }.err(),
+        Some(OpenError::Revoked)
+    );
+    assert!(stat_of(&old_name).is_err(), "the old name is still there");
+    for k in 1..=8 {
+        let mut buf = ramp(512);
+        card.io(OP_WRITE_MIX, 512.0 * k as f64, &mut buf);
+    }
+    assert_eq!(r.output_head(), before, "frames reached the old memory");
+    // Input written into the old memory is not played.
+    let mut input = vec![0.0f32; 1024];
+    card.io(OP_READ_INPUT, 512.0, &mut input);
+    assert!(input.iter().all(|&x| x == 0.0));
+
+    // The old user is refused; the new one gets new memory, which the
+    // card now plays into.
+    assert_eq!(card.access_as(my_pid()), "");
+    set_console_uid_for_tests(Some(Some(my_uid())));
+    let new_name = card.access_as(my_pid());
+    let _cleanup = Unlink(new_name.clone());
+    assert!(AccessName::parse(&new_name).is_some());
+    assert_ne!(new_name, old_name);
+    let new = Mapping::open(&new_name, None);
+    let mut buf = ramp(512);
+    card.io(OP_WRITE_MIX, 8192.0, &mut buf);
+    assert!(new.region().output_head() > 0);
+    assert_eq!(new.region().channels(), Some((2, 2)));
+    // The card's timeline carries on across the change.
+    let (s, _, _) = card.zero();
+    assert!(s >= 0.0);
+}
+
+#[test]
+fn the_ticker_cuts_the_old_memory_off_by_itself() {
+    let _turn = serial();
+    set_ticker_wake_for_tests(Some(Duration::from_millis(1)));
+    let card = Card::start();
+    let old = card.shared();
+    set_console_uid_for_tests(Some(Some(my_uid() + 1)));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let r = unsafe { Region::from_init(old.ptr) };
+    while !r.revoked() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    set_ticker_wake_for_tests(None);
+    assert!(r.revoked(), "the ticker did not see the console change");
+}
+
+#[test]
+fn memory_left_under_the_old_fixed_name_is_revoked_and_removed() {
+    let _turn = serial();
+    let legacy = legacy_name();
+    let _unlink = Unlink(legacy.clone());
+    Unlink(legacy.clone());
+    // An earlier plug-in's memory, with its engine still mapping it.
+    let old = Mapping::open(&legacy, Some(REGION_BYTES));
+    let r = unsafe { Region::init(old.ptr, 2, 2, 5) };
+    let _card = Card::start();
+    assert!(r.revoked());
+    assert!(
+        stat_of(&legacy).is_err(),
+        "the old fixed name is still there"
+    );
+}
+
+#[test]
+fn the_layout_is_the_one_with_private_access() {
+    assert_eq!(LAYOUT_VERSION, 3);
 }

@@ -10,7 +10,7 @@
 //! Not for a real-time thread.
 
 use anyway_card_layout::names::{self, parse_line, MAX_LINES, MAX_NAMED_CHANNEL, MAX_NAME_BYTES};
-use anyway_card_layout::{valid_channels, MAX_CHANNELS, MIN_CHANNELS};
+use anyway_card_layout::{valid_channels, AccessName, MAX_CHANNELS, MIN_CHANNELS};
 use std::ffi::{c_char, c_void, CStr, CString};
 
 /// The card's device UID.
@@ -213,6 +213,61 @@ fn version_from(got: Result<String, ControlError>) -> Result<Option<PluginVersio
     }
 }
 
+/// Why the card's memory name was not given.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AccessError {
+    NotInstalled,
+    /// The plug-in answered, and not to this program's user: another user
+    /// is at the Mac's screen (or nobody is).
+    NotConsoleUser,
+    /// A plug-in from before private access (no `pdAc`), serving layouts
+    /// up to `layout` (0 when it does not say).
+    OldPlugin {
+        layout: u32,
+    },
+    /// The plug-in sent text that is not a memory name. Not shown.
+    BadName,
+    /// Core Audio answered with this OSStatus.
+    Refused(i32),
+}
+
+/// The name of the card's memory, as the plug-in gives it to this
+/// program's user alone (`pdAc`). A secret: never log or show it.
+pub(crate) fn access_name() -> Result<AccessName, AccessError> {
+    let dev = device().map_err(|e| match e {
+        ControlError::NotInstalled => AccessError::NotInstalled,
+        ControlError::CoreAudio(st) => AccessError::Refused(st),
+        _ => AccessError::Refused(-1),
+    })?;
+    access_from(unsafe { get_text(dev, SEL_ACCESS) }, || {
+        plugin_version().ok().flatten().map(|v| v.layouts.1)
+    })
+}
+
+/// The answer of the `pdAc` read: an empty text or 'nope' is a refusal;
+/// 'who?' (no such property) is an older plug-in, whose highest layout
+/// `old_layout` reads.
+fn access_from(
+    got: Result<String, ControlError>,
+    old_layout: impl FnOnce() -> Option<u32>,
+) -> Result<AccessName, AccessError> {
+    match got {
+        Ok(text) if text.is_empty() => Err(AccessError::NotConsoleUser),
+        Ok(text) => AccessName::parse(&text).ok_or(AccessError::BadName),
+        Err(ControlError::CoreAudio(st)) if st == fcc(b"nope") as i32 => {
+            Err(AccessError::NotConsoleUser)
+        }
+        Err(ControlError::CoreAudio(st)) if st == fcc(b"who?") as i32 => {
+            Err(AccessError::OldPlugin {
+                layout: old_layout().unwrap_or(0),
+            })
+        }
+        Err(ControlError::NotInstalled) => Err(AccessError::NotInstalled),
+        Err(ControlError::CoreAudio(st)) => Err(AccessError::Refused(st)),
+        Err(_) => Err(AccessError::Refused(-1)),
+    }
+}
+
 // ---- Core Audio and Core Foundation, as few calls as the job needs ---------
 
 const fn fcc(s: &[u8; 4]) -> u32 {
@@ -227,6 +282,7 @@ const SEL_CHANNELS: u32 = fcc(b"pdCh");
 const SEL_STATUS: u32 = fcc(b"pdSt");
 const SEL_NAMES: u32 = fcc(b"pdNm");
 const SEL_VERSION: u32 = fcc(b"pdVr");
+const SEL_ACCESS: u32 = fcc(b"pdAc");
 const UTF8: u32 = 0x0800_0100;
 
 /// AudioObjectPropertyAddress.
@@ -466,6 +522,58 @@ mod tests {
             version_from(Ok("junk".into())),
             Err(ControlError::BadVersion("junk".into()))
         );
+    }
+
+    fn name() -> String {
+        anyway_card_layout::AccessName::from_random([7; 12])
+            .as_str()
+            .to_string()
+    }
+
+    #[test]
+    fn the_access_answer_gives_the_name_or_why_not() {
+        let n = name();
+        assert_eq!(
+            access_from(Ok(n.clone()), || None).map(|a| a.as_str().to_string()),
+            Ok(n)
+        );
+        // Refused: this program's user is not at the screen.
+        assert_eq!(
+            access_from(Ok(String::new()), || None),
+            Err(AccessError::NotConsoleUser)
+        );
+        let nope = ControlError::CoreAudio(fcc(b"nope") as i32);
+        assert_eq!(
+            access_from(Err(nope), || None),
+            Err(AccessError::NotConsoleUser)
+        );
+        // A plug-in from before private access has no such property.
+        let who = || Err(ControlError::CoreAudio(fcc(b"who?") as i32));
+        assert_eq!(
+            access_from(who(), || Some(2)),
+            Err(AccessError::OldPlugin { layout: 2 })
+        );
+        assert_eq!(
+            access_from(who(), || None),
+            Err(AccessError::OldPlugin { layout: 0 })
+        );
+        assert_eq!(
+            access_from(Err(ControlError::NotInstalled), || None),
+            Err(AccessError::NotInstalled)
+        );
+        assert_eq!(
+            access_from(Err(ControlError::CoreAudio(-50)), || None),
+            Err(AccessError::Refused(-50))
+        );
+    }
+
+    #[test]
+    fn a_name_that_is_not_one_is_refused_without_showing_it() {
+        for bad in ["/anyway-card", "/elsewhere.AAAAAAAAAAAAAAAA", "x"] {
+            let e = access_from(Ok(bad.to_string()), || None).unwrap_err();
+            assert_eq!(e, AccessError::BadName);
+            assert!(!format!("{e:?}").contains(bad));
+        }
     }
 
     #[test]

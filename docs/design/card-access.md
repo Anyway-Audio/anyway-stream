@@ -1,0 +1,223 @@
+# The Anyway Card's memory: only the console user's engine
+
+Status: built on branch fix/card-access (layout 3). Not yet installed or
+checked inside Core Audio; see "Still to check on a Mac" at the end.
+
+## What is hardened
+
+The card's audio and clock live in POSIX shared memory that the plug-in
+(inside Core Audio's driver helper, as `_coreaudiod`) and the engine (as
+the user at the Mac's screen) both map. Up to layout 2 that memory had one
+fixed name and mode 0666, so every local account could open it. From
+layout 3:
+
+- Only programs of the user at the Mac's screen (the console user) are
+  given the memory's name. No other local account can read the output
+  ring, write the input ring, take ownership, push the clock target, or
+  make the memory before the plug-in does.
+- When another user comes to the screen, the plug-in makes new memory
+  under a new name and cuts the old memory off at once, in the audio path.
+- The plug-in creates its memory exclusively and checks what it made; the
+  engine checks the owner, size, mark and version of what it maps.
+- The clock target stays bounded on read (±1000 ppm, slewed at 20 ppm a
+  period), and only the authorised engine can write it.
+
+Root can still read any process's memory and any shared memory object.
+That is out of scope: an administrator is trusted with the Mac.
+
+## Why not mode 0600, a group, XPC or a Mach service
+
+- **0600** does not work: the plug-in creates the object as `_coreaudiod`,
+  the engine runs as the user, and neither can give the other an object
+  that only its own uid can open. macOS POSIX shared memory has no ACLs and
+  no `fchown` to another user.
+- **A group** (0660 with a dedicated group) needs a group made by the
+  installer and kept in step with the Mac's accounts, and every member,
+  not only the one at the screen, gets the audio.
+- **An fd or memory entry over XPC or Mach** would let the plug-in check
+  the peer's audit token. But a plug-in inside Core Audio's helper cannot
+  register a service that a user's session can look up: the
+  `AudioServerPlugIn_MachServices` key only lets it look up services
+  others provide. The engine would have to run the service, which turns the
+  trust around (the plug-in would have to trust the engine's process).
+- So the name is the capability, handed out through a channel that does
+  know who is asking: a device property, answered with the process id the
+  HAL gives the plug-in.
+
+## The design
+
+### A secret name, new each time
+
+Every time the plug-in makes the memory (at Initialize and at each
+rotation) it picks a name: `/anyway-card.` and 16 characters of the
+URL-safe base64 alphabet (`A-Z a-z 0-9 - _`), 96 random bits from
+`arc4random_buf`. That is 29 bytes; macOS takes at most 31
+(`PSHMNAMLEN` in `<sys/posix_shm.h>`).
+
+- **It cannot be guessed:** 2^96 names, and an `shm_open` attempt costs a
+  system call; at a million guesses a second the expected time is about
+  10^15 years.
+- **It cannot be taken first:** the plug-in creates with
+  `O_CREAT | O_EXCL`, so a name somebody made already fails with `EEXIST`
+  and the plug-in picks another (up to four tries). It never opens an
+  object it did not make.
+- **It cannot be listed:** macOS has no call that lists POSIX shared
+  memory objects. A process's open or mapped objects are visible only to
+  root or the same uid (`lsof`, `vmmap`), and the plug-in closes its
+  descriptor once it has mapped the memory.
+- **It is not written anywhere:** the plug-in's status (`pdSt`), its log
+  lines and its error texts never hold it; neither do the card crate's
+  errors. The type that holds it (`AccessName` in
+  `macos-driver/layout/src/access.rs`) shows `AccessName(the card's
+  memory name (withheld))` for `Debug` and `Display`, so a panic
+  message or a crash report cannot carry it. Neither side passes it in
+  process arguments or the environment.
+
+### The mode, as fstat shows it
+
+Checked on macOS 27.3 (`plugin/src/shm.rs`, test
+`the_mode_is_the_one_asked_for_whatever_the_umask_and_fchmod_does_nothing`):
+`shm_open(..., O_CREAT | O_EXCL, 0666)` under a umask of 022 gives mode
+0666 (macOS does not apply the umask to shared memory), and `fchmod` on a
+shared memory descriptor fails with `EINVAL` and changes nothing. So the
+earlier plug-ins' `fchmod(fd, 0666)` never did anything, and this one does
+not call it. The memory's real mode is 0666, owner `_coreaudiod`: any uid
+that knows the name can open it. The secret name is the only barrier, and
+the plug-in checks after creating that the object is its own, mode 0666
+and the region's size; anything else is unlinked and another name tried.
+
+### The gate: `pdAc`
+
+The device has a read-only text property `pdAc` (global scope, element
+0), listed in the custom property list as a CFString. Its answer depends
+on who asks:
+
+- The caller is the `inClientProcessID` the HAL passes to GetPropertyData.
+  Nothing a client sends counts: not the qualifier, not the data.
+- The plug-in looks up that process's effective uid with `sysctl`
+  (`kern.proc.pid`). If the lookup fails, or answers for another pid, it
+  denies.
+- It looks up the console user: `SCDynamicStoreCopyConsoleUser` (through
+  configd, which Core Audio's sandbox profile lets it reach), else the
+  owner of `/dev/console` (which that profile does not let it stat; see
+  below). If neither answers, it denies.
+- It answers with the name only when the caller's uid is the console
+  user's and that is not 0 (the login window has the screen, or nobody
+  does). pid 0 (the HAL asking for itself) is refused. Root is refused.
+- Refused, the answer is an empty string, and one line goes to the system
+  log (`Anyway Card: refused the card's memory to process N: why`), once
+  for each process and reason.
+
+The decision is a pure function (`may_access` in
+`macos-driver/layout/src/access.rs`, `decide` in
+`macos-driver/plugin/src/access.rs`) with unit tests.
+
+### Process ids and their reuse
+
+The plug-in API gives the plug-in a `pid_t`, not an audit token. The
+lookup is made synchronously inside the client's own request: the HAL
+calls GetPropertyData while it serves that client, and the answer goes
+back over that client's own connection to Core Audio. If the client died
+and its pid was reused before the lookup, the plug-in checks the new
+process, but the answer goes back to the dead client's connection, so the
+new process does not receive it.
+
+Where this is weak:
+
+- The plug-in trusts Core Audio for the pid. If coreaudiod ever passed a
+  pid other than the asking client's, the gate would check the wrong
+  process.
+- If the HAL cached a custom property's value and served one client what
+  it fetched for another, the name could reach a second client. The header
+  says the pid "will often be zero indicating that the Host is making the
+  request"; such requests get an empty answer, so a value the HAL fetched
+  for itself is empty. Whether the HAL caches what a client fetched is not
+  known; checking it is a hand check (below).
+- Every process of the console user counts as the console user's engine,
+  sandboxed or not. Processes of one uid are not kept apart here (they can
+  read each other's memory anyway).
+
+### Rotation when the console user changes
+
+The plug-in remembers the uid it last gave the name to. Its ticker (a
+plain thread that wakes about 12 times a second) compares that uid with
+the console user's; so does every `pdAc` request, before it is answered.
+On a change:
+
+1. New memory is made under a new name, and its header written at the
+   current channel counts (a channel change waits for this).
+2. The old header is revoked: its mark becomes `PRDSRVKD`, its instance
+   changes, its owner and clock target go, and its channel counts read as
+   being changed. An engine still mapping it sees "reconfigured" from its
+   next ring call, and `Region::open` says `Revoked`.
+3. The audio path's pointer is swapped to the new region. Each IO call and
+   each step of the clock loads that pointer once, through a counted
+   reference; from the next call no frame is written to, or read from, the
+   old memory.
+4. The old name is unlinked: nobody can open it again.
+5. The plug-in waits (up to a second) until no call still holds the old
+   region, then unmaps it. If one still did, the old memory stays mapped,
+   revoked and unnamed, and is never used again.
+6. The card's clock carries on into the new region (same timeline, same
+   seed); the new memory has no owner and no clock target.
+
+Nothing written to the old memory is read after the swap, so an old
+engine that keeps writing there reaches nobody. If nobody had been given
+the name when the console changed, there is nothing to withdraw and the
+memory stays.
+
+Memory left under the old fixed name `/anyway-card` by an earlier plug-in
+is revoked (when it is `_coreaudiod`'s and a card region's size) and
+unlinked at Initialize, so an old engine still mapping it is told the
+card changed. Nothing new is made under that name.
+
+### The engine's checks
+
+`anyway_card::Card::watch` and `Card::own` read `pdAc` through Core
+Audio, then open the name and map it only if it belongs to `_coreaudiod`
+(its uid looked up with `getpwnam_r`, not assumed), is the region's size
+and has this layout's mark and version. An empty answer is
+`AttachError::NotConsoleUser`; memory withdrawn while attaching is asked
+for again. `Card::reattach` asks for the name again each time.
+
+### The clock target
+
+The plug-in reads the owner's target from the memory at each step and
+never trusts it: the clock clamps the rate to ±1000 ppm (`MAX_PPM`) and
+moves it at most 20 ppm a period (`SLEW_PPM`, about 59 ppm a second), and
+ignores NaN and stale targets (`layout/src/clock.rs`, tests
+`clamps_wild_ratio` and `bad_targets_hold_the_rate_or_ramp_to_the_clamp`).
+The bound is kept at ±1000 ppm: crystals and PTP leaders the card follows
+are within ±100 ppm, but the bench and its docs use up to ±1000, and at
+that bound the worst a writer can do is a pitch change under 2 cents,
+reached over 17 s. With the gate, only the console user's engine can write
+the target at all.
+
+## Versions
+
+The layout is now 3 (`LAYOUT_VERSION`), and `pdVr` says `layout 3-3`.
+
+- **An older engine with this plug-in** finds nothing under the old fixed
+  name and says the card is not installed. An older engine that was
+  attached when the plug-in was replaced is told the card changed (the old
+  memory is revoked), and then says the same.
+- **This engine with an older plug-in** asks for `pdAc`, is told there is
+  no such property, and returns `AttachError::Version { found, expected:
+  3 }`, `found` being the older plug-in's highest layout from `pdVr` (0
+  if it does not say).
+
+## Still to check on a Mac
+
+These cannot be shown without installing the plug-in:
+
+- That the HAL passes the asking client's real pid to GetPropertyData for a
+  custom property, and does not answer one client with a value it fetched
+  for another.
+- That the driver helper's sandbox is the one in
+  `/System/Library/Sandbox/Profiles/com.apple.audio.coreaudiod.sb`. Under
+  that profile (run with `sandbox-exec`, with exec of a probe added),
+  `arc4random_buf`, `SCDynamicStoreCopyConsoleUser`, `sysctl
+  kern.proc.pid` and an exclusive `shm_open` worked, and `stat
+  /dev/console` was refused (`Operation not permitted`).
+- That a second account cannot attach, and that fast user switching cuts
+  the first user's engine off at once.

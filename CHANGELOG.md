@@ -13,6 +13,28 @@ under them and stay as written.
 
 ## Unreleased
 
+### Changed: the Mac card's memory goes to the console user's engine only
+
+`anyway-card`, `anyway-card-layout` and the Core Audio plug-in. **Breaking**
+(layout 3).
+
+- The plug-in no longer shares the card's memory under the fixed name
+  `/anyway-card`. It makes it under a new secret name (96 random bits,
+  created exclusively and checked) each time it starts, and gives that
+  name, through the new device property `pdAc`, only to programs of the
+  user at the Mac's screen. When another user comes to the screen it makes
+  new memory and withdraws the old at once, in the audio path.
+- `Card::watch` and `Card::own` attach through `pdAc` and map only
+  `_coreaudiod`'s memory. New `AttachError::NotConsoleUser` (another user
+  is at the screen) and `AttachError::Revoked` (the memory was withdrawn).
+  `watch_named` and `own_named` map only memory of `_coreaudiod` or of the
+  caller's own user.
+- `LAYOUT_VERSION` is 3. `SHM_NAME` is gone (`LEGACY_SHM_NAME` names the
+  old one); new `AccessName` (its `Debug` and `Display` withhold the
+  name), `may_access`, `Region::revoke` and `OpenError::Revoked`. An
+  engine and a plug-in of different layouts refuse each other. See
+  `docs/design/card-access.md`.
+
 ### Added: `anyway ptp sys`, the system clock on a PTP leader's time (ptp4l's role)
 
 `anyway-stream` and the `anyway` command. Linux only.

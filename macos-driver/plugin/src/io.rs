@@ -277,7 +277,7 @@ pub(crate) fn tick() {
         return;
     };
     let before = last_zero();
-    if let Some(t) = step_and_record(&claim, region, false) {
+    if let Some(t) = step_and_record(&claim, *region, false) {
         if (t.frame, t.host_ticks) != before {
             count!(TICKER_STEPS, fetch_add);
         }
@@ -296,6 +296,14 @@ pub fn start_clock(region: Region, ticks_per_second: f64) {
     unsafe { *CLOCK.0.get() = Some(clock) };
     region.publish_card_time(t);
     remember(t.frame, t.host_ticks);
+}
+
+/// A rotation: the card's clock carries on into the new `region`, its
+/// time published there at once (the new memory has no owner's target, as
+/// after a restart). Not for the audio thread: it waits for the claim.
+pub fn adopt_region(region: Region) {
+    let claim = Claim::wait();
+    let _ = step_and_record(&claim, region, true);
 }
 
 /// Forgets the clock (for tests that start afresh).
@@ -325,7 +333,7 @@ pub fn zero_timestamp() -> Option<(u64, u64, u64)> {
         let (frame, host) = last_zero();
         return Some((frame, host, seed));
     };
-    let (frame, host) = match step_and_record(&claim, region, true) {
+    let (frame, host) = match step_and_record(&claim, *region, true) {
         Some(t) => (t.frame, t.host_ticks),
         None => last_zero(),
     };

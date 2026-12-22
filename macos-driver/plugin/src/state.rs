@@ -7,13 +7,15 @@
 use crate::abi::{
     cfstr, fcc, host_ticks_per_second, text_of, Addr, CFRelease, Host, HostInterface,
 };
+use crate::access::{self, Refusal};
 use crate::props::{Names, Snapshot, DEVICE, SEL_NAMES};
 use crate::{io, shm, ticker};
 use anyway_card_layout::names::{parse_edit, NamesEdit};
-use anyway_card_layout::{valid_channels, Region, REGION_BYTES, SHM_NAME};
+use anyway_card_layout::{valid_channels, Region, ACCESS_PREFIX, REGION_BYTES};
 use std::alloc::{alloc_zeroed, dealloc, handle_alloc_error, Layout};
 use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering::*};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 /// Inputs and outputs until the user sets others.
 pub const DEFAULT_CHANNELS: u32 = 2;
@@ -29,17 +31,47 @@ static OUTPUTS: AtomicU32 = AtomicU32::new(DEFAULT_CHANNELS);
 static IO_CLIENTS: AtomicU32 = AtomicU32::new(0);
 static HOST: AtomicPtr<HostInterface> = AtomicPtr::new(std::ptr::null_mut());
 static STATUS: Mutex<String> = Mutex::new(String::new());
-/// The initialised region, or null before Initialize.
+/// The initialised region the card uses now, or null before Initialize.
+/// The audio path loads it once per call, through `region`; a rotation
+/// swaps it (see `rotate`).
 static REGION: AtomicPtr<u8> = AtomicPtr::new(std::ptr::null_mut());
+/// Calls holding a `RegionRef` now. A rotation waits for this to reach 0
+/// after the swap before it lets the old memory go.
+static IN_USE: AtomicU32 = AtomicU32::new(0);
+/// Longest a rotation waits for calls on the old memory to finish; past
+/// it the old memory is never unmapped (it is already revoked and unnamed).
+const DRAIN_WAIT: Duration = Duration::from_secs(1);
 /// The channel names. Only property calls and Initialize take this lock,
 /// never the audio path.
 static NAMES: Mutex<Names> = Mutex::new(Names::new());
 /// Held from before the names change until they are in host storage.
 static NAMES_STORE: Mutex<()> = Mutex::new(());
-/// What holds the region's memory, for letting it go.
-static BACKING: Mutex<Option<Backing>> = Mutex::new(None);
-/// The shared memory name; empty means `SHM_NAME`.
-static REGION_NAME: Mutex<String> = Mutex::new(String::new());
+/// What holds the region's memory, and who was given its name. Taken by
+/// Initialize, the reset, a channel change, the access property and the
+/// ticker's console check; never by the audio path.
+static ACCESS: Mutex<Access> = Mutex::new(Access {
+    backing: None,
+    granted: None,
+    last_refusal: None,
+});
+/// What the memory names start with; empty means `ACCESS_PREFIX`. Only
+/// tests set another.
+static REGION_PREFIX: Mutex<String> = Mutex::new(String::new());
+/// A test's stand-in for the fixed name of earlier plug-ins.
+#[cfg(feature = "test-hooks")]
+static TEST_LEGACY: Mutex<String> = Mutex::new(String::new());
+
+struct Access {
+    backing: Option<Backing>,
+    /// The uid the memory's name was last given to, since it was made.
+    granted: Option<u32>,
+    /// The last refusal logged, so a client that keeps asking is logged once.
+    last_refusal: Option<(i32, Refusal)>,
+}
+
+fn access_lock() -> MutexGuard<'static, Access> {
+    ACCESS.lock().unwrap_or_else(|e| e.into_inner())
+}
 /// Channel requests waiting for Core Audio's go-ahead. INPUTS and OUTPUTS
 /// change only when Core Audio performs the change, with IO stopped; the
 /// audio path never reads this.
@@ -58,8 +90,17 @@ struct Pending {
 }
 
 enum Backing {
-    Shared(*mut u8),
+    Shared(shm::Made),
     Private(*mut u8),
+}
+
+impl Backing {
+    fn ptr(&self) -> *mut u8 {
+        match self {
+            Backing::Shared(m) => m.ptr,
+            Backing::Private(p) => *p,
+        }
+    }
 }
 // SAFETY: the pointer is only a handle to memory this module owns.
 unsafe impl Send for Backing {}
@@ -78,44 +119,33 @@ fn random_instance() -> u64 {
 
 /// Called from Initialize: remember Core Audio's host interface, take the
 /// channel counts from the host's storage (2 and 2 if none are stored, or
-/// they are not valid), map the region (private memory if it cannot be
-/// shared), write a fresh header and start the clock. A second Initialize
-/// keeps the region, the counts and the clock.
+/// they are not valid), retire what an earlier plug-in left under its
+/// fixed name, make the region under a new secret name (private memory if
+/// it cannot be shared), write a fresh header and start the clock. A second
+/// Initialize keeps the region, the counts and the clock.
 ///
 /// # Safety
 /// `host` is null or a host interface that lives as long as the plug-in.
 pub unsafe fn initialize(host: Host) {
     HOST.store(host as *mut HostInterface, Relaxed);
-    let mut backing = BACKING.lock().unwrap_or_else(|e| e.into_inner());
-    if backing.is_some() {
+    let mut acc = access_lock();
+    if acc.backing.is_some() {
         return;
     }
     let (inputs, outputs) = stored_channels(host).unwrap_or((DEFAULT_CHANNELS, DEFAULT_CHANNELS));
     INPUTS.store(inputs, Relaxed);
     OUTPUTS.store(outputs, Relaxed);
     *NAMES.lock().unwrap_or_else(|e| e.into_inner()) = stored_names(host).unwrap_or_default();
-    let name = region_name();
-    let (ptr, held, status) = match shm::open_or_create(&name) {
-        Ok(p) => (p, Backing::Shared(p), "ready".to_string()),
-        Err(e) => {
-            let layout = private_layout();
-            let p = unsafe { alloc_zeroed(layout) };
-            if p.is_null() {
-                handle_alloc_error(layout);
-            }
-            let why = format!("private memory only: cannot share {name}: {e}");
-            (p, Backing::Private(p), why)
-        }
-    };
-    // SAFETY: ptr holds REGION_BYTES, 16 KiB aligned, until reset.
-    // The counts are valid: parse_channels or the defaults.
-    let region = unsafe { Region::init(ptr, inputs, outputs, random_instance()) };
+    shm::retire_legacy(&legacy_name());
+    let (held, region, status) = make_backing(inputs, outputs);
     io::start_clock(region, host_ticks_per_second());
-    *backing = Some(held);
-    REGION.store(ptr, Release);
-    drop(backing);
+    REGION.store(held.ptr(), SeqCst);
+    acc.backing = Some(held);
+    acc.granted = None;
+    drop(acc);
     // Without the ticker the card still works, its clock moving only
-    // while a program runs IO, as earlier builds did.
+    // while a program runs IO, as earlier builds did; a console change is
+    // then seen at the next request for the name.
     match ticker::start() {
         Ok(()) => set_status(&status),
         Err(e) => set_status(&format!(
@@ -125,33 +155,210 @@ pub unsafe fn initialize(host: Host) {
     }
 }
 
-fn region_name() -> String {
-    let n = REGION_NAME.lock().unwrap_or_else(|e| e.into_inner());
+/// New memory for the region, its header written: shared under a new
+/// name if it can be, else private. With the status to show. The status
+/// never holds the name.
+fn make_backing(inputs: u32, outputs: u32) -> (Backing, Region, String) {
+    match make_shared(inputs, outputs) {
+        Ok((made, region)) => (Backing::Shared(made), region, "ready".to_string()),
+        Err(e) => {
+            let layout = private_layout();
+            let p = unsafe { alloc_zeroed(layout) };
+            if p.is_null() {
+                handle_alloc_error(layout);
+            }
+            // SAFETY: p holds REGION_BYTES, 16 KiB aligned, until let go.
+            let region = unsafe { Region::init(p, inputs, outputs, random_instance()) };
+            let why = format!("private memory only: cannot share the card's memory: {e}");
+            access::log(&why);
+            (Backing::Private(p), region, why)
+        }
+    }
+}
+
+/// Shared memory under a new name, its header written and read back.
+fn make_shared(inputs: u32, outputs: u32) -> Result<(shm::Made, Region), String> {
+    let made = shm::create(&region_prefix())?;
+    // SAFETY: create mapped REGION_BYTES, page aligned; the counts are
+    // valid (parse_channels or the defaults).
+    let region = unsafe { Region::init(made.ptr, inputs, outputs, random_instance()) };
+    if let Err(e) = unsafe { shm::check_header(made.ptr) } {
+        shm::unlink(&made.name);
+        unsafe { shm::unmap(made.ptr) };
+        return Err(format!("the header did not read back: {e:?}"));
+    }
+    Ok((made, region))
+}
+
+fn region_prefix() -> String {
+    let n = REGION_PREFIX.lock().unwrap_or_else(|e| e.into_inner());
     if n.is_empty() {
-        SHM_NAME.to_string()
+        ACCESS_PREFIX.to_string()
     } else {
         n.clone()
     }
 }
 
-pub fn set_region_name(name: &str) {
-    let mut n = REGION_NAME.lock().unwrap_or_else(|e| e.into_inner());
+pub fn set_region_name(prefix: &str) {
+    let mut n = REGION_PREFIX.lock().unwrap_or_else(|e| e.into_inner());
+    n.clear();
+    n.push_str(prefix);
+}
+
+/// The fixed name earlier plug-ins shared memory under.
+#[cfg(not(feature = "test-hooks"))]
+fn legacy_name() -> String {
+    anyway_card_layout::LEGACY_SHM_NAME.to_string()
+}
+
+/// In test builds, never the real one (an installed card may hold it):
+/// the test's stand-in, else one of this process's own.
+#[cfg(feature = "test-hooks")]
+fn legacy_name() -> String {
+    let n = TEST_LEGACY.lock().unwrap_or_else(|e| e.into_inner());
+    if n.is_empty() {
+        format!("/anyway-cardL{}", std::process::id())
+    } else {
+        n.clone()
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+pub fn set_legacy_name(name: &str) {
+    let mut n = TEST_LEGACY.lock().unwrap_or_else(|e| e.into_inner());
     n.clear();
     n.push_str(name);
 }
 
-/// The card's region, or None before Initialize. The one the plug-in made
-/// at Initialize, kept without checking the header again: a write to the
-/// shared memory cannot take it away. Atomic loads only: safe on the audio
-/// thread.
-pub fn region() -> Option<Region> {
-    let p = REGION.load(Acquire);
+/// pdAc for process `pid` (the HAL's inClientProcessID): the memory's name
+/// if that process is the console user's, else "". A console change is
+/// acted on first, so whoever had the memory loses it before anyone is
+/// answered. A refusal is logged, once for each client and reason; the
+/// name is never logged.
+pub fn access_for(pid: i32) -> String {
+    let mut acc = access_lock();
+    let console = access::console_uid();
+    rotate_if_console_changed(&mut acc, console);
+    let answer = match &acc.backing {
+        Some(Backing::Shared(m)) => access::decide(pid, access::uid_of_pid(pid), console)
+            .map(|uid| (uid, m.name.as_str().to_string())),
+        _ => Err(Refusal::NotShared),
+    };
+    match answer {
+        Ok((uid, name)) => {
+            acc.granted = Some(uid);
+            acc.last_refusal = None;
+            name
+        }
+        Err(why) => {
+            if acc.last_refusal != Some((pid, why)) {
+                acc.last_refusal = Some((pid, why));
+                access::log(&format!(
+                    "refused the card's memory to process {pid}: {}",
+                    why.text()
+                ));
+            }
+            String::new()
+        }
+    }
+}
+
+/// The ticker's check at each wake: if the user the memory's name went to
+/// is no longer at the screen, rotate.
+pub fn check_console() {
+    let mut acc = access_lock();
+    if acc.granted.is_some() {
+        let console = access::console_uid();
+        rotate_if_console_changed(&mut acc, console);
+    }
+}
+
+fn rotate_if_console_changed(acc: &mut Access, console: Option<u32>) {
+    if let Some(granted) = acc.granted {
+        if console != Some(granted) {
+            rotate(acc);
+        }
+    }
+}
+
+/// The memory's user left the screen: new memory under a new name, and the
+/// old cut off at once. In order: the old header is revoked (an engine
+/// mapping it sees the card changed), the audio path's pointer is swapped
+/// to the new region (each IO call loads it once, so from the next call
+/// no frame goes to or comes from the old memory), the old name is
+/// removed, and once no call still holds the old region, it is unmapped.
+fn rotate(acc: &mut Access) {
+    let (inputs, outputs) = (inputs(), outputs());
+    let (held, region, status) = make_backing(inputs, outputs);
+    let old = acc.backing.take();
+    if let Some(Backing::Shared(m)) = &old {
+        // SAFETY: the plug-in made and still maps it.
+        unsafe { Region::from_init(m.ptr) }.revoke();
+    }
+    REGION.store(held.ptr(), SeqCst);
+    io::adopt_region(region);
+    if let Some(Backing::Shared(m)) = &old {
+        shm::unlink(&m.name);
+    }
+    let drained = wait_drained();
+    match old {
+        Some(Backing::Shared(m)) if drained => unsafe { shm::unmap(m.ptr) },
+        Some(Backing::Private(p)) if drained => unsafe { dealloc(p, private_layout()) },
+        // Still in use past the wait: left mapped, revoked and unnamed.
+        _ => {}
+    }
+    acc.backing = Some(held);
+    acc.granted = None;
+    acc.last_refusal = None;
+    access::log("the user at the screen changed: new memory made, the old withdrawn");
+    set_status(&status);
+}
+
+/// Waits until no call holds a `RegionRef`; false if that took too long.
+fn wait_drained() -> bool {
+    let give_up = Instant::now() + DRAIN_WAIT;
+    while IN_USE.load(SeqCst) != 0 {
+        if Instant::now() >= give_up {
+            return false;
+        }
+        std::thread::yield_now();
+    }
+    true
+}
+
+/// The card's region while it is held: a rotation does not let the
+/// memory go until every `RegionRef` on it is dropped. Hold it only for
+/// one call.
+pub struct RegionRef(Region);
+
+impl std::ops::Deref for RegionRef {
+    type Target = Region;
+    fn deref(&self) -> &Region {
+        &self.0
+    }
+}
+
+impl Drop for RegionRef {
+    fn drop(&mut self) {
+        IN_USE.fetch_sub(1, Release);
+    }
+}
+
+/// The card's region, or None before Initialize. The one the plug-in made,
+/// kept without checking the header again: a write to the shared memory
+/// cannot take it away. Atomic operations only: safe on the audio thread.
+pub fn region() -> Option<RegionRef> {
+    // Counted before the load, so a rotation that swapped the pointer and
+    // then sees no call counted knows no call holds the old one.
+    IN_USE.fetch_add(1, SeqCst);
+    let p = REGION.load(SeqCst);
     if p.is_null() {
+        IN_USE.fetch_sub(1, Release);
         return None;
     }
-    // SAFETY: REGION is the pointer Region::init filled in at Initialize,
-    // REGION_BYTES that stay mapped until reset.
-    Some(unsafe { Region::from_init(p) })
+    // SAFETY: REGION is a pointer Region::init filled in, REGION_BYTES
+    // that stay mapped while IN_USE counts this call.
+    Some(RegionRef(unsafe { Region::from_init(p) }))
 }
 
 /// Core Audio's host interface, or null before Initialize.
@@ -273,6 +480,8 @@ pub fn perform_channel_change() {
     let Some((inputs, outputs)) = taken else {
         return;
     };
+    // Held so a rotation cannot make memory at the old counts meanwhile.
+    let acc = access_lock();
     INPUTS.store(inputs, Relaxed);
     OUTPUTS.store(outputs, Relaxed);
     let claim = io::Claim::wait();
@@ -282,6 +491,7 @@ pub fn perform_channel_change() {
     }
     io::new_timeline();
     drop(claim);
+    drop(acc);
     unsafe {
         store_channels(host(), inputs, outputs);
         announce_channels(host());
@@ -488,17 +698,29 @@ pub fn snapshot(addr: &Addr) -> Snapshot {
 
 /// Back to the state before the first Initialize: the ticker stopped (and
 /// joined, before the region goes), the clock forgotten, the region let go,
-/// the default name. Only while no IO runs (tests).
+/// the default name prefix. Only while no IO runs (tests).
 pub fn reset() {
     ticker::stop();
-    REGION.store(std::ptr::null_mut(), Release);
+    REGION.store(std::ptr::null_mut(), SeqCst);
+    let drained = wait_drained();
     io::stop_clock();
-    match BACKING.lock().unwrap_or_else(|e| e.into_inner()).take() {
-        Some(Backing::Shared(p)) => unsafe { shm::unmap(p) },
-        Some(Backing::Private(p)) => unsafe { dealloc(p, private_layout()) },
-        None => {}
+    let mut acc = access_lock();
+    match acc.backing.take() {
+        Some(Backing::Shared(m)) => {
+            shm::unlink(&m.name);
+            if drained {
+                unsafe { shm::unmap(m.ptr) }
+            }
+        }
+        Some(Backing::Private(p)) if drained => unsafe { dealloc(p, private_layout()) },
+        _ => {}
     }
+    acc.granted = None;
+    acc.last_refusal = None;
+    drop(acc);
     set_region_name("");
+    #[cfg(feature = "test-hooks")]
+    set_legacy_name("");
     INPUTS.store(DEFAULT_CHANNELS, Relaxed);
     OUTPUTS.store(DEFAULT_CHANNELS, Relaxed);
     *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Pending {
