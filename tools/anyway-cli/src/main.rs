@@ -2166,11 +2166,7 @@ fn ptp(
     eprintln!(
         "PTP domain {}, {}",
         options.domain,
-        stamping_words(
-            service.timestamping(),
-            service.kernel_timestamps(),
-            service.kernel_departures()
-        )
+        stamping_words(service.timestamping(), service.kernel_timestamps())
     );
     let until = until(seconds);
     let (mut cursor, mut said) = (0, PtpNarration::default());
@@ -2259,9 +2255,8 @@ fn ptp(
 /// starts: with the card's stamps, event messages (Sync, Delay_Req) both
 /// ways by the card, general ones (Announce, Follow_Up, Delay_Resp) on
 /// arrival by the kernel or this program, which only their order needs.
-fn stamping_words(stamping: Timestamping, kernel: bool, departures: bool) -> String {
-    let by = |kernel| if kernel { "the kernel" } else { "this program" };
-    let (general, departing) = (by(kernel), by(departures));
+fn stamping_words(stamping: Timestamping, kernel: bool) -> String {
+    let general = if kernel { "the kernel" } else { "this program" };
     match stamping {
         Timestamping::Hardware => format!(
             "event messages (Sync, Delay_Req) stamped both ways by the network card; \
@@ -2269,7 +2264,7 @@ fn stamping_words(stamping: Timestamping, kernel: bool, departures: bool) -> Str
              arrival by {general}"
         ),
         _ => format!(
-            "event messages stamped on arrival by {general} and on departure by {departing}"
+            "event messages stamped on arrival by {general} and on departure by this program"
         ),
     }
 }
@@ -5580,16 +5575,12 @@ mod tests {
 
     #[test]
     fn the_stamping_line_says_which_messages_get_which_stamps() {
-        let hardware = stamping_words(Timestamping::Hardware, true, false);
+        let hardware = stamping_words(Timestamping::Hardware, true);
         assert!(hardware
             .starts_with("event messages (Sync, Delay_Req) stamped both ways by the network card"));
         assert!(hardware.contains("general messages"));
-        let kernel = stamping_words(Timestamping::Kernel, true, true);
-        assert!(!kernel.contains("network card"));
-        assert!(kernel.ends_with("on arrival by the kernel and on departure by the kernel"));
-        assert!(stamping_words(Timestamping::Kernel, true, false)
-            .ends_with("on departure by this program"));
-        assert!(stamping_words(Timestamping::Software, false, false).contains("this program"));
+        assert!(!stamping_words(Timestamping::Kernel, true).contains("network card"));
+        assert!(stamping_words(Timestamping::Software, false).contains("this program"));
     }
 
     #[test]

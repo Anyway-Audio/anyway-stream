@@ -50,11 +50,7 @@
 //! [`PtpService::hardware_refusal`] says why.
 //!
 //! **Timestamps.** Arrivals are stamped by the kernel where it agrees
-//! ([`PtpService::kernel_timestamps`]), and so are departures on Linux
-//! where the network driver says it stamps them
-//! ([`PtpService::kernel_departures`]): the driver's stamp as it hands the
-//! packet to the card, read back from the socket's error queue. Elsewhere,
-//! and while those stamps do not come, departures are software stamps
+//! ([`PtpService::kernel_timestamps`]). Departures are software stamps
 //! taken by this program: a Sync's departure is the midpoint of two
 //! readings of the local clock around the `send_to` call, which the
 //! Follow_Up then reports. The packet leaves somewhere inside that call,
@@ -133,7 +129,6 @@ pub use crate::peer_delay::{DelayMechanism, PeerDelayStatus};
 use crate::peer_delay::{DEFAULT_LOG_MIN_PDELAY_REQ_INTERVAL, LOG_MIN_PDELAY_REQ_INTERVAL_RANGE};
 use crate::ring::Snapshot;
 use crate::sleep::{self, SleepCursor, SleepMonitor};
-use crate::timestamping::departures::{Departure, KernelDepartures};
 use crate::timestamping::service::{ArrivalTime, DepartureTime, Hardware};
 pub use crate::timestamping::{HardwareStatus, HardwareTimestamps, Refusal as HardwareRefusal};
 
@@ -1155,8 +1150,6 @@ pub struct PtpService {
     clock: Arc<Shared>,
     stop: Arc<AtomicBool>,
     kernel_timestamps: bool,
-    /// The kernel's departure stamps, when they are used.
-    departures: Option<Arc<KernelDepartures>>,
     domain: u8,
     /// See [`Plan::refused`].
     refused: Option<NotServing>,
@@ -1621,8 +1614,6 @@ struct Sockets {
     network: Network,
     /// When set, the event socket's departures are stamped by the card.
     hardware: Option<Arc<Hardware>>,
-    /// Otherwise, when set, by the kernel in software.
-    departures: Option<Arc<KernelDepartures>>,
 }
 
 impl Sockets {
@@ -1709,40 +1700,6 @@ impl Sockets {
                             )
                         }
                         DepartureTime::Missed => {}
-                    }
-                    continue;
-                }
-                if let Some(departures) = self
-                    .departures
-                    .as_ref()
-                    .filter(|_| transmit.port == Port::Event)
-                {
-                    let kind = bytes.first().map_or(0, |b| b & 0x0f);
-                    let sequence = bytes
-                        .get(30..32)
-                        .map_or(0, |b| u16::from_be_bytes([b[0], b[1]]));
-                    let (mut before, mut after) = (0, 0);
-                    let left =
-                        departures.send(socket, kind, sequence, transmit.report.is_some(), || {
-                            before = local_now_ns();
-                            let sent = socket.send_to(&bytes, to);
-                            after = local_now_ns();
-                            sent.map(|_| ())
-                        });
-                    let (Ok(left), Some(report)) = (left, transmit.report) else {
-                        continue;
-                    };
-                    match left {
-                        Departure::Stamped(left) => {
-                            next.extend(clock.with(|clock| clock.sent(report, left)))
-                        }
-                        // As with the card's stamps: a follower's
-                        // measurement without its stamp is dropped, and
-                        // what must be answered or followed up still is.
-                        Departure::Missed
-                            if matches!(report, Sent::DelayReq(_) | Sent::PdelayReq(_)) => {}
-                        Departure::Missed | Departure::Unstamped => next
-                            .extend(clock.with(|clock| clock.sent_between(report, before, after))),
                     }
                     continue;
                 }
@@ -1971,10 +1928,6 @@ impl PtpService {
             }
             Err(why) => (None, Some(why)),
         };
-        let departures = match hardware {
-            Some(_) => None,
-            None => KernelDepartures::start(interface, &event).map(Arc::new),
-        };
 
         let mut config = plan.clock;
         // Two processes on one card that start in the same instant still
@@ -2000,7 +1953,6 @@ impl PtpService {
             general: general.try_clone()?,
             network,
             hardware,
-            departures: departures.clone(),
         });
 
         spawn_receiver(
@@ -2113,7 +2065,6 @@ impl PtpService {
             clock,
             stop,
             kernel_timestamps,
-            departures,
             domain: config.domain,
             refused: plan.refused,
             link: plan.link,
@@ -2244,23 +2195,6 @@ impl PtpService {
     /// program after it wakes.
     pub fn kernel_timestamps(&self) -> bool {
         self.kernel_timestamps
-    }
-
-    /// Whether departures are stamped by the kernel in software
-    /// (`SOF_TIMESTAMPING_TX_SOFTWARE`: Linux, where the network driver
-    /// says it does) rather than by this program around the send. False
-    /// with the card's own stamps ([`Timestamping::Hardware`]).
-    pub fn kernel_departures(&self) -> bool {
-        self.departures.is_some()
-    }
-
-    /// Departures the kernel has stamped in software so far, and those
-    /// whose stamp was asked for and never came (see
-    /// [`PtpService::kernel_departures`]).
-    pub fn kernel_departure_counts(&self) -> (u64, u64) {
-        self.departures
-            .as_ref()
-            .map_or((0, 0), |departures| departures.counts())
     }
 
     /// The clock's state: following, serving ([`ClockStatus::serving`]),
@@ -2536,7 +2470,6 @@ impl PtpService {
             )),
             stop: Arc::new(AtomicBool::new(true)),
             kernel_timestamps: false,
-            departures: None,
             domain,
             refused: None,
             link: LinkKind::Unknown,
@@ -2994,7 +2927,6 @@ mod tests {
             clock: shared,
             stop: Arc::new(AtomicBool::new(true)),
             kernel_timestamps: false,
-            departures: None,
             domain: 0,
             refused: None,
             link: LinkKind::Unknown,
@@ -3553,7 +3485,6 @@ mod tests {
             )),
             stop: Arc::new(AtomicBool::new(true)),
             kernel_timestamps: false,
-            departures: None,
             domain: plan.clock.domain,
             refused: plan.refused,
             link: plan.link,
