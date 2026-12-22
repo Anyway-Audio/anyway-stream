@@ -292,9 +292,11 @@ struct Cli {
     #[arg(long, global = true)]
     aes67_defaults: bool,
     /// How closely to keep to the standards (docs/design/conformance.md): a level
-    /// for all (`anyway`, the default; `strict`; `standard`), then
-    /// overrides by standard (`aes67=strict`) or by departure
-    /// (`ptp.serve-hold=on`), comma-separated. Under `strict` the PTP
+    /// for all (`anyway`, the default, or `strict`), then overrides by
+    /// standard (`aes67=strict`) or by departure (`ptp.serve-hold=on`),
+    /// comma-separated. Overrides alone are over the default, so
+    /// `aes67=strict` makes that standard strict, with those it builds on,
+    /// and leaves the rest. Under `strict` the PTP
     /// election is the standard one, PTP runs with AES67 Annex A's
     /// default values, `send` says TSMODE and TSDELAY, `receive` only
     /// reports a sync failure, and a flag that departs is refused (exit
@@ -7555,6 +7557,71 @@ mod tests {
         assert!(why.0.contains("ptp.leader-allow-list=on"), "{why}");
     }
 
+    /// Every `--conformance` that the statements and the documents tell a
+    /// reader to give, and every command line of `anyway` that holds one, is
+    /// taken by this command: its own parser, then the setting as each run
+    /// resolves it. Statements are found by their directory, so a new one is
+    /// tried with no change here.
+    #[test]
+    fn every_conformance_setting_printed_is_taken() {
+        let docs = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs");
+        let mut tried = Vec::new();
+        for (dir, statements) in [("conformance", true), ("", false)] {
+            for entry in std::fs::read_dir(docs.join(dir)).unwrap() {
+                let path = entry.unwrap().path();
+                if path.extension().is_none_or(|e| e != "md") {
+                    continue;
+                }
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                let text = std::fs::read_to_string(&path).unwrap();
+                let lines = printed_command_lines(&text);
+                // A statement for a standard with a strict mode says how it
+                // is given.
+                let strict = text.contains("- **Under `--conformance ");
+                assert_eq!(strict, statements && !lines.is_empty(), "{name}");
+                for line in lines {
+                    let taken = Cli::try_parse_from(&line)
+                        .map_err(|e| e.to_string())
+                        .and_then(|mut cli| apply_conformance(&mut cli).map_err(|e| e.to_string()));
+                    if let Err(why) = taken {
+                        panic!("{name} prints {line:?}, which is refused: {why}");
+                    }
+                    tried.push(line);
+                }
+            }
+        }
+        assert!(
+            tried
+                .iter()
+                .any(|l| l.contains(&"aes67=strict".to_string())),
+            "{tried:?}"
+        );
+    }
+
+    /// The command lines with a `--conformance` in the code spans of a
+    /// Markdown text. A span with no command in it is tried with `ptp`; a
+    /// placeholder (`<SPEC>`) is none.
+    fn printed_command_lines(text: &str) -> Vec<Vec<String>> {
+        text.lines()
+            .flat_map(|line| line.split('`').skip(1).step_by(2))
+            .filter(|span| {
+                span.split_once("--conformance ")
+                    .is_some_and(|(_, spec)| !spec.starts_with('<'))
+            })
+            .map(|span| {
+                let words = span.split_whitespace().map(str::to_string);
+                if span.starts_with("anyway ") {
+                    words.collect()
+                } else {
+                    std::iter::once("anyway".to_string())
+                        .chain(words)
+                        .chain(["ptp".to_string()])
+                        .collect()
+                }
+            })
+            .collect()
+    }
+
     #[test]
     fn conformance_strict_sets_what_the_standards_ask() {
         use anyway_stream::ptp_service::Election;
@@ -7599,7 +7666,10 @@ mod tests {
         // The old flag: the Annex A defaults, this program's election.
         let (cli, choice) = applied(&["--aes67-defaults", "ptp"]).unwrap();
         assert_eq!(cli_profile(&cli), PtpProfile::Aes67Defaults);
-        assert_eq!(choice.election, Election::ANYWAY);
+        assert_eq!(
+            choice.election,
+            Election::ANYWAY.with_foreign_window_floor(Some(false))
+        );
         // A departing flag: refused, with the override that allows it.
         let refused = applied(&["--conformance", "strict", "--ptp-max-step", "5", "ptp"])
             .err()

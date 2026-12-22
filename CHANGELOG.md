@@ -13,6 +13,24 @@ under them and stay as written.
 
 ## Unreleased
 
+### Fixed: `--conformance` for one standard
+
+`anyway` command, and `anyway-stream` (`Election`).
+
+- `--conformance aes67=strict` is taken: overrides alone are over the
+  default, as `anyway,aes67=strict`. It was refused, though the AES67
+  statement prints it. A test tries every setting that the statements and
+  the documents print with the command's own parser.
+- Every standard can be made strict by itself. `ptp`, `st2059-2`,
+  `st2110-10` and `st2110-31` were refused, because
+  `ptp.foreign-window-floor` switched only together with three AES67 rows.
+  It switches by itself now (`Election::foreign_window_floor`, `None` for
+  what the profile has). `Election::STANDARD` turns it off under
+  `PtpProfile::Aes67Media` too.
+- `aes67.priority1`, `aes67.announce-interval` and
+  `aes67.announce-timeout` still switch together. A mix of them is refused
+  with the two settings that work.
+
 ## Anyway Stream 0.1.0-beta.8 (2026-12-22)
 
 `anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge` and

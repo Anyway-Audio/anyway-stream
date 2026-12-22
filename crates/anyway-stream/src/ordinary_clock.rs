@@ -1188,6 +1188,10 @@ pub struct ClockConfig {
 /// default) or off. Off, the clock does what 9.3.3 and 9.2.6.12 say: it
 /// applies the state decision at once and serves when the receipt
 /// time-out expires.
+///
+/// With them, whether a clock heard qualifies in this program's longer
+/// window (`ptp.foreign-window-floor`), which the profile decides unless it
+/// is given here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Election {
@@ -1205,29 +1209,49 @@ pub struct Election {
     /// row before this clock takes over (SMPTE ER 1009 5.11). Off: at the
     /// first such Announce.
     pub second_worse: bool,
+    /// Under the two AES67 profiles, the window two Announces of a clock
+    /// must fall in before it can be followed: `Some(true)`, at least 4 s,
+    /// and four of the intervals it keeps when they are longer than those
+    /// it states; `Some(false)`, four of the intervals it states
+    /// (IEEE 1588-2019 9.3.2.4.5). `None`, the first under
+    /// [`PtpProfile::Aes67Media`] and the second under
+    /// [`PtpProfile::Aes67Defaults`]. Every other profile has the second,
+    /// whatever is given.
+    pub foreign_window_floor: Option<bool>,
 }
 
 impl Election {
-    /// This program's election: all three departures on.
+    /// This program's election: all three departures on, and the window as
+    /// the profile has it.
     pub const ANYWAY: Election = Election {
         follow_first: true,
         serve_hold: true,
         second_worse: true,
+        foreign_window_floor: None,
     };
-    /// The election IEEE 1588-2019 gives: all three off.
+    /// The election IEEE 1588-2019 gives: all three off, and the window
+    /// four stated intervals.
     pub const STANDARD: Election = Election {
         follow_first: false,
         serve_hold: false,
         second_worse: false,
+        foreign_window_floor: Some(false),
     };
 
-    /// With each departure as given.
+    /// With each departure as given, and the window as the profile has it.
     pub const fn new(follow_first: bool, serve_hold: bool, second_worse: bool) -> Election {
         Election {
             follow_first,
             serve_hold,
             second_worse,
+            foreign_window_floor: None,
         }
+    }
+
+    /// The same with [`Election::foreign_window_floor`] as given.
+    pub const fn with_foreign_window_floor(mut self, floor: Option<bool>) -> Election {
+        self.foreign_window_floor = floor;
+        self
     }
 }
 
@@ -2134,6 +2158,7 @@ impl OrdinaryClock {
         let mut follower = Follower::with_profile(config.domain, config.identity, config.profile);
         follower.set_delay_mechanism(mechanism);
         follower.set_receipt_timeout(config.receipt_timeout_override());
+        follower.set_foreign_window_floor(config.election.foreign_window_floor);
         OrdinaryClock {
             config,
             follower,
