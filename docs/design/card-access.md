@@ -235,7 +235,9 @@ console user:
   is made.
 - Another uid (the login window's 0 too) is a change at once. An unknown
   answer (configd busy or restarting) counts only when it is the second in
-  a row, so one failed lookup does not cut off the engine.
+  a row, so one failed lookup does not cut off the engine. With no ticker
+  running, the second look waits for the next notification or `pdAc`
+  request: one unknown answer alone then rotates nothing until one comes.
 
 On a change:
 
@@ -276,12 +278,26 @@ memory stays.
 Memory left under the old fixed name `/anyway-card` by an earlier plug-in
 is revoked (when it is `_coreaudiod`'s and a card region's size) and
 unlinked at Initialize, so an old engine still mapping it is told the
-card changed. Then the plug-in makes the name again, empty and mode 0600,
-and keeps it: older engines open that name without checking its owner,
-so no other account may make it for them to map. It checks what it made
-(its own, mode 0600, empty; macOS gives the mode asked for and `fchmod`
-does nothing), and removes anything else. No card memory is ever shared
-under that name.
+card changed. Then the plug-in makes the name again, one page (16 KiB)
+long and mode 0600, and keeps it: older engines open that name without
+checking its owner, so no other account may make it for them to map. It
+checks what it made (its own, mode 0600, one page; macOS gives the mode
+asked for and `fchmod` does nothing), and removes anything else. No card
+memory is ever shared under that name.
+
+The size is chosen for putting an older plug-in back. That plug-in
+(before layout 3) opens the name read-write, reuses an object of the
+region's size, sizes an empty one in place (which would keep mode 0600,
+so its engines could not open it), and unlinks an object of any other
+size and makes its own at 0666. One page is neither, so it does the last
+(in-process test
+`an_old_plugin_put_back_makes_its_own_open_memory_over_the_held_name`,
+against a copy of that code).
+
+If another account made `/anyway-card` first (any mode), the plug-in
+cannot remove it, logs that it cannot hold the name, and carries on: this
+plug-in and its engines never use that name, so only older engines are
+affected, as they were before.
 
 ### The engine's checks
 
@@ -309,7 +325,7 @@ the target at all.
 
 The layout is now 3 (`LAYOUT_VERSION`), and `pdVr` says `layout 3-3`.
 
-- **An older engine with this plug-in** finds only the empty 0600 object
+- **An older engine with this plug-in** finds only the one-page 0600 object
   under the old fixed name, which it cannot open, and says it cannot reach
   the card's memory (permission denied). An older engine that was
   attached when the plug-in was replaced is told the card changed (the old
@@ -318,6 +334,15 @@ The layout is now 3 (`LAYOUT_VERSION`), and `pdVr` says `layout 3-3`.
   no such property, and returns `AttachError::Version { found, expected:
   3 }`, `found` being the older plug-in's highest layout from `pdVr` (0
   if it does not say).
+
+## With nobody at the screen
+
+A Mac with nobody signed in at its screen (headless, or at the login
+window) has no console user, so nobody is given the card's memory and
+nobody may change its channel counts or names: not over ssh, and not
+root. The card stays an ordinary Core Audio device. This is on purpose
+(the gate has no other notion of who should own the card); a setting for
+a headless Mac would need its own design.
 
 ## Still to check on a Mac
 

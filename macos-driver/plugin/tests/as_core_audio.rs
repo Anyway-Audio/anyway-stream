@@ -2135,7 +2135,10 @@ fn the_access_property_is_listed_read_only_and_gives_a_fresh_secret_name() {
     assert_eq!(card.access_as(my_pid()), name);
     // Not under the fixed name of earlier plug-ins: that is held closed.
     let held = stat_of(&legacy_name()).expect("the old fixed name is held");
-    assert_eq!((held.st_mode as u32 & 0o7777, held.st_size), (0o600, 0));
+    assert_eq!(
+        (held.st_mode as u32 & 0o7777, held.st_size),
+        (0o600, 16_384)
+    );
 }
 
 #[test]
@@ -2433,12 +2436,12 @@ fn memory_left_under_the_old_fixed_name_is_revoked_and_removed() {
     let r = unsafe { Region::init(old.ptr, 2, 2, 5) };
     let _card = Card::start();
     assert!(r.revoked());
-    // Removed, and made again empty and closed to every other user, so
+    // Removed, and made again one page long and closed to every other user, so
     // nobody can make it for an older engine to map.
     let held = stat_of(&legacy).expect("the old fixed name is not held");
     assert_eq!(held.st_mode as u32 & 0o7777, 0o600);
     assert_eq!(held.st_uid, my_uid());
-    assert_eq!(held.st_size, 0);
+    assert_eq!(held.st_size, 16_384);
 }
 
 #[test]
@@ -2461,7 +2464,77 @@ fn the_old_fixed_name_made_by_somebody_else_first_is_replaced_by_a_closed_one() 
     }
     let _card = Card::start();
     let held = stat_of(&legacy).expect("the old fixed name is not held");
-    assert_eq!((held.st_mode as u32 & 0o7777, held.st_size), (0o600, 0));
+    assert_eq!(
+        (held.st_mode as u32 & 0o7777, held.st_size),
+        (0o600, 16_384)
+    );
+}
+
+/// A faithful copy of how the plug-in before layout 3 (main ac160bbc,
+/// plugin/src/shm.rs, `open_or_create`) opened its fixed name: open or
+/// create read-write at 0666, `fchmod` 0666 (which does nothing on macOS),
+/// an object of the region's size reused, one of another non-zero size
+/// unlinked and made again, an empty one sized in place.
+fn old_plugin_open_or_create(name: &str) -> Result<(), String> {
+    let c = CString::new(name).unwrap();
+    let err = |what: &str| format!("{what}: {}", std::io::Error::last_os_error());
+    unsafe {
+        let open = || {
+            let fd = libc::shm_open(
+                c.as_ptr(),
+                libc::O_RDWR | libc::O_CREAT,
+                0o666 as libc::c_uint,
+            );
+            if fd >= 0 {
+                libc::fchmod(fd, 0o666);
+            }
+            fd
+        };
+        let mut fd = open();
+        if fd < 0 {
+            return Err(err("shm_open"));
+        }
+        let mut st: libc::stat = std::mem::zeroed();
+        assert_eq!(libc::fstat(fd, &mut st), 0);
+        let size = st.st_size as usize;
+        if size != REGION_BYTES {
+            if size != 0 {
+                libc::close(fd);
+                if libc::shm_unlink(c.as_ptr()) != 0 {
+                    return Err(err("shm_unlink"));
+                }
+                fd = open();
+                if fd < 0 {
+                    return Err(err("shm_open"));
+                }
+            }
+            if libc::ftruncate(fd, REGION_BYTES as libc::off_t) != 0 {
+                let e = err("ftruncate");
+                libc::close(fd);
+                return Err(e);
+            }
+        }
+        libc::close(fd);
+        Ok(())
+    }
+}
+
+#[test]
+fn an_old_plugin_put_back_makes_its_own_open_memory_over_the_held_name() {
+    let _turn = serial();
+    let legacy = legacy_name();
+    let _unlink = Unlink(legacy.clone());
+    // Initialize holds the name; then the old plug-in is put back.
+    let card = Card::start();
+    assert!(stat_of(&legacy).is_ok(), "the old name is not held");
+    old_plugin_open_or_create(&legacy).expect("the old plug-in could not make its memory");
+    let st = stat_of(&legacy).unwrap();
+    assert_eq!(
+        (st.st_mode as u32 & 0o7777, st.st_size as usize),
+        (0o666, REGION_BYTES),
+        "the old plug-in's memory is not open to its engines"
+    );
+    drop(card);
 }
 
 #[test]

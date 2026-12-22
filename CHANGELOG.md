@@ -31,7 +31,9 @@ under them and stay as written.
   still an ordinary Core Audio device for every user's programs. The
   channel counts and names take changes only from the console user's
   programs (new `ControlError::NotConsoleUser`). The old fixed name is held
-  by an empty object of the plug-in's, mode 0600.
+  by a one-page object of the plug-in's, mode 0600 (an older plug-in put
+  back replaces it with its own). With nobody at the screen, nobody can
+  attach or configure the card.
 - `Card::watch` and `Card::own` attach through `pdAc` and map only
   `_coreaudiod`'s memory. New `AttachError::NotConsoleUser` (another user
   is at the screen), `AttachError::Revoked` (the memory was withdrawn) and

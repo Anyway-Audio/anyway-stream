@@ -125,7 +125,7 @@ to nobody else. The design and its reasons are in
   (`/anyway-card.` and 96 random bits), creates it exclusively and checks
   it. Nothing is shared under the old fixed name `/anyway-card`; memory an
   earlier plug-in left there is withdrawn and removed, and the name is
-  then held by an empty object of the plug-in's, mode 0600, so nobody can
+  then held by a one-page object of the plug-in's, mode 0600, so nobody can
   make it for an older engine.
 - The name is given only through the device's read-only property
   `pdAc` (global scope, element 0), and only to a process whose user is
@@ -144,6 +144,8 @@ to nobody else. The design and its reasons are in
   `_coreaudiod` and holds a layout 3 region. An empty answer is
   `AttachError::NotConsoleUser` ("Another user is at the Mac's screen;
   the card goes to that user's Anyway."). `Card::reattach` asks again.
+- With nobody at the screen (a headless Mac, or the login window), nobody
+  can attach or configure the card, over ssh or as root either.
 - One console user at a time: when another user comes to the screen (fast
   user switching, or a log out and in), the plug-in makes new memory under
   a new name and withdraws the old: within one ticker wake (about 85 ms)

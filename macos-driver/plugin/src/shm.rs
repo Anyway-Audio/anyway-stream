@@ -165,7 +165,7 @@ pub fn unlink(name: &AccessName) {
 /// is this user's and a card region's size, its header is revoked, so a
 /// program still mapping it sees the card changed; then the name is
 /// removed. Nothing else is done with it, and nobody's object is trusted.
-/// Then the name is made again, empty and mode 0600, and kept: older
+/// Then the name is made again, one page long and mode 0600, and kept: older
 /// engines open that name without checking its owner, so nobody else may
 /// make it for them to map. What was made is checked (macOS gives the mode
 /// asked for, and `fchmod` does nothing); anything else is removed again.
@@ -181,7 +181,7 @@ fn hold(name: &str) {
     unsafe {
         let fd = libc::shm_open(
             c.as_ptr(),
-            libc::O_RDONLY | libc::O_CREAT | libc::O_EXCL,
+            libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
             HELD_MODE as libc::c_uint,
         );
         if fd < 0 {
@@ -191,7 +191,11 @@ fn hold(name: &str) {
             ));
             return;
         }
-        let checked = seen(fd).and_then(|s| check_held(s, libc::geteuid()).map_err(str::to_string));
+        let checked = if libc::ftruncate(fd, HELD_BYTES as libc::off_t) != 0 {
+            Err(os_error("ftruncate"))
+        } else {
+            seen(fd).and_then(|s| check_held(s, libc::geteuid()).map_err(str::to_string))
+        };
         libc::close(fd);
         if let Err(why) = checked {
             libc::shm_unlink(c.as_ptr());
@@ -236,7 +240,7 @@ fn retire_old(name: &str) {
 }
 
 /// Whether the object holding the old fixed name is the one the plug-in
-/// made to keep it: its own, mode exactly 0600, empty.
+/// made to keep it: its own, mode exactly 0600, HELD_BYTES long.
 pub fn check_held(seen: Seen, euid: u32) -> Result<(), &'static str> {
     if seen.uid != euid {
         return Err("it belongs to another user");
@@ -244,14 +248,19 @@ pub fn check_held(seen: Seen, euid: u32) -> Result<(), &'static str> {
     if seen.mode & 0o7777 != HELD_MODE {
         return Err("its mode is not 0600");
     }
-    if seen.size != 0 {
-        return Err("it is not empty");
+    if seen.size != HELD_BYTES {
+        return Err("it is not one page long");
     }
     Ok(())
 }
 
-/// The mode of the empty object that holds the old fixed name.
+/// The mode of the object that holds the old fixed name.
 const HELD_MODE: u32 = 0o600;
+/// Its size: one page. Not 0, which a plug-in from before layout 3 would
+/// size in place (keeping mode 0600, so its engines could not open it);
+/// not a region's, which it would reuse. Any other size it unlinks and
+/// makes again at 0666.
+pub const HELD_BYTES: usize = 16_384;
 
 /// Unmaps what `create` mapped.
 ///
@@ -300,11 +309,11 @@ mod tests {
     }
 
     #[test]
-    fn the_old_name_is_held_only_by_an_empty_0600_object_of_ours() {
+    fn the_old_name_is_held_only_by_a_one_page_0600_object_of_ours() {
         let held = Seen {
             uid: ME,
             mode: 0o100_600,
-            size: 0,
+            size: HELD_BYTES,
         };
         assert_eq!(check_held(held, ME), Ok(()));
         assert!(check_held(Seen { uid: 502, ..held }, ME).is_err());
@@ -312,14 +321,12 @@ mod tests {
         for mode in [0o666, 0o644, 0o640, 0o700, 0o4600] {
             assert!(check_held(Seen { mode, ..held }, ME).is_err(), "{mode:o}");
         }
-        assert!(check_held(
-            Seen {
-                size: 16_384,
-                ..held
-            },
-            ME
-        )
-        .is_err());
+        for size in [0, 2 * HELD_BYTES, REGION_BYTES] {
+            assert!(check_held(Seen { size, ..held }, ME).is_err(), "{size}");
+        }
+        // Not empty, and not a region's size: a plug-in from before layout
+        // 3, put back, unlinks it and makes its own (see the in-process test).
+        const { assert!(HELD_BYTES != 0 && HELD_BYTES != REGION_BYTES) };
     }
 
     #[test]
