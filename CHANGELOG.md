@@ -38,6 +38,92 @@ under them and stay as written.
   (Anyway Base's does, with the same gates), and the semver job blocks for
   no crate until the release candidates.
 
+### Fixed: a stream on two legs whose packets are another size than its SDP says
+
+`anyway-stream` (ST 2022-7 receive).
+
+- The merger took the packet size from the description. A sender whose
+  packets were another size (48-sample packets at 44.1 kHz described as
+  1 ms, 96 or 47 frames where 48 were described) reached the ring at
+  about a tenth of its packets on two legs, near silence, while the same
+  stream played clean on one. The merged stream now learns the size from
+  the packets, as each leg does. Packets smaller than described (6 where
+  48 are described) are merged too; the table of packets seen then
+  remembers the newest 1,024 and not the whole ring, so a copy or repair
+  more than 1,024 packets late is not used.
+
+### Changed: `anyway ptp sys` guards its steps, its sleeps and what it tells the kernel
+
+`anyway-stream` (`phc_tools::ptp_sys`) and the `anyway` command. Linux.
+
+- **A step guard.** PTP is not authenticated: any clock on the domain
+  can become the leader and call its time traceable. After the start
+  (the first step, or 4 readings without one) the system clock is no
+  longer stepped further than `--max-step-ms` (default 1000; 0 for no
+  limit; `Trust::max_step_ns`) to any leader. Such a reading is refused
+  (`no_reading=step-refused`, a note beginning `ALARM`), and the clock
+  keeps its time, holding over, until the leader is within the limit
+  again or the program is restarted. The same holds over the run: a
+  leader whose time has moved further than the limit and 100 ppm of the
+  time run against this machine's own steady clock
+  (`CLOCK_MONOTONIC_RAW`) since the start is refused too, so small
+  steps cannot add up (`phc_tools::ptp_sys::WALK_DRIFT`). A clock found
+  within the limit at its first reading has no step of any size left.
+  Before, any leader that claimed
+  traceable time could set the time of day to anything, at any moment.
+- **After a sleep** the follower's time is from before the sleep until
+  its engine has measured afresh. Readings are now passed over
+  (`no_reading=after-sleep`) until the engine says it has acted on the
+  sleep, and the servo starts afresh; with `--servo pi` the clock could
+  be stepped back by the time slept. The step guard allows, once, what a
+  hardware clock may have drifted while asleep (100 ppm).
+- **The kernel is told the truth.** While steering (not `--observe`, not
+  `--alongside`) the kernel's `STA_UNSYNC` is cleared only while locked,
+  with a reading, to a leader that says its time is traceable on the PTP
+  timescale with a stated accuracy; otherwise, and at exit, it is set.
+  `esterror` is the offset left; `maxerror` adds the leader's stated
+  accuracy and the whole path delay (an asymmetric path can hide all
+  of it); with no path delay measured nothing is claimed. Set
+  unsynchronised when the program panics too; killed outright, the
+  kernel's own bound runs out after about 9 hours. TAI − UTC is set in the kernel
+  (`CLOCK_TAI`) from the leader's currentUtcOffset when it is valid and
+  is the figure in use. Before, none of these was touched, so
+  `timedatectl` said "synchronized: no" for ever, or kept a "yes" left
+  by an NTP daemon through any holdover.
+- `--untraceable-limit-ms` is refused when it is not a finite number, and
+  when given without `--untraceable` (where it did nothing). The limit is
+  documented as judged at each reading, not over a run.
+- `ptp4l -fS <file>` is no longer taken for a ptp4l on software
+  timestamps (`-f` takes the next word; the same for chronyd's options
+  with a value), and a `/proc` that hides processes is covered by a test.
+
+### Fixed: PTP management answers go at DSCP 0; a GNSS line could panic
+
+`anyway-stream`.
+
+- A PTP management answer left at DSCP 46 with the clock messages.
+  AES67-2023 Table 1 (clause 6.2) puts only the clock messages in that
+  class; a management answer now goes best effort (0). If the system
+  then refuses to put the clock marking back, `PtpService::dscp_warning`
+  says so and it is tried again at each send. Found by reading
+  our own packets off a wire: `tests/wire_marking.rs` and
+  `scripts/wire-marking.sh` check, over a veth pair across two network
+  namespaces, the DSCP of every PTP message, RTP and SAP, and the IGMP
+  version 3 and version 2 reports for our joins (AES67-2023 clauses 6.2
+  and 10.2). Linux only; in CI.
+- `phc_tools::nmea`: a time or date field of the right length holding a
+  multi-byte character panicked. It is a bad field now. A fuzz target,
+  `nmea`.
+
+### Added: every stream shape's SDP through AMWA SDPoker
+
+- `tests/sdp_shapes.rs` describes 34 stream shapes with each of the 4
+  clocks a description can name (AES67 L16 and L24 at 1 to 8 channels,
+  each packet time, 44.1 and 96 kHz, the ST 2110-30 levels, ST 2110-31,
+  unicast, two legs), and `scripts/sdpoker.sh` checks all 136 with
+  SDPoker at a pinned commit, in a container; in CI. It finds nothing,
+  but that L24 at 44.1 kHz is outside ST 2110-30, which is so.
+
 ### Added: `anyway ptp sys`, the system clock on a PTP leader's time (ptp4l's role)
 
 `anyway-stream` and the `anyway` command. Linux only.

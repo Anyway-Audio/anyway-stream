@@ -504,7 +504,7 @@ jobs:
         env:
           SECONDS_EACH: ${{ github.event_name == 'pull_request' && '10' || '60' }}
         run: |
-          for target in ptp_management ptp_peer_delay describe_request am824_reader receiver; do
+          for target in ptp_management ptp_peer_delay describe_request am824_reader receiver nmea; do
             mkdir -p "$RUNNER_TEMP/corpus/$target"
             cargo +nightly-2026-12-01 fuzz run "$target" "$RUNNER_TEMP/corpus/$target" "corpus/$target" -- -max_total_time="$SECONDS_EACH"
           done
@@ -714,6 +714,61 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: cargo check
         run: cargo check --target x86_64-unknown-linux-musl -p anyway-stream -p anyway-card-bridge
+
+  # What only the wire shows (crates/anyway-stream/tests/wire_marking.rs):
+  # the DSCP of this library's own PTP messages, RTP and SAP (AES67-2023
+  # clause 6.2, Table 1; ST 2059-2 clause 6.9), and the IGMP reports the
+  # system sends for its joins, version 3 and, once a version 2 querier is
+  # heard, version 2 (AES67-2023 clause 10.2; ST 2110-10 clause 6.5), read
+  # by a packet socket off a veth pair whose two ends are in two network
+  # namespaces of the job's own (documentation addresses, RFC 5737; PTP
+  # domain 110). On the runner itself, not in a container: making a
+  # namespace needs root there (sudo), and nothing leaves the pair. About
+  # 25 s after the build. New job; whether it is a required check is set
+  # in the repository's rulesets, not here.
+  wire:
+    name: DSCP and IGMP on the wire (a veth pair across two namespaces)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Build the test
+        run: cargo test -p anyway-stream --features test-hooks --test wire_marking --no-run
+      - name: PTP, RTP, SAP and IGMP over the pair
+        run: scripts/wire-marking.sh --sudo
+
+  # The SDP of every shape of stream the library sends (AES67 L16 and L24,
+  # each channel count and packet time, 44.1 and 96 kHz, the ST 2110-30
+  # levels, ST 2110-31, unicast, two legs for ST 2022-7, each with every
+  # clock it can name: crates/anyway-stream/tests/sdp_shapes.rs), checked
+  # by AMWA's SDPoker, fetched at a pinned commit and run with Node in a
+  # container whose image is pinned by digest (scripts/sdpoker.sh). The
+  # sessions are opened on loopback. New job; whether it is a required
+  # check is set in the repository's rulesets, not here.
+  sdp:
+    name: SDP of every stream shape (AMWA SDPoker)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Loopback multicast
+        run: |
+          sudo ip link set lo multicast on
+          sudo ip route add 224.0.0.0/4 dev lo || true
+      - name: SDPoker over every shape
+        run: scripts/sdpoker.sh
 
   # The library crates Anyway Route's iPhone core is built on, for the
   # device and the Simulator. iOS is neither "macos" nor "linux" to

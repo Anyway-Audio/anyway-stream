@@ -304,7 +304,7 @@ have been built for but not run.
 ## PTP: where the defaults depart from AES67 and IEEE 1588
 
 By default Anyway Stream follows and serves PTP under the AES67 media
-profile with its own defaults. Five of them depart from AES67 Annex A
+profile with its own defaults. Six of them depart from AES67 Annex A
 or IEEE 1588-2019 on purpose:
 
 | What | AES67 Annex A or IEEE 1588-2019 | Anyway Stream's default | Why |
@@ -314,6 +314,7 @@ or IEEE 1588-2019 on purpose:
 | announceReceiptTimeout | 3 intervals (A.2.2) | 4 intervals, and never under 6 s | One or two lost Announces do not unseat a master, including one that announces every 2 s |
 | A better clock heard while another serves (9.3.3, Figure 33) | it goes to MASTER at the next state decision | it follows the master serving until locked, then takes over carrying that master's time on | The network's time does not step when a better clock joins |
 | A master-capable clock whose master has gone (9.2.6.12 expiry) | it may go to MASTER at once | `ServeGuard` keeps it from serving while a better clock heard lately may still be there: as long as a follower would hold that clock, and 48 s while fewer than two gaps of it are known; records go 64 s after its last Announce | Two clocks do not serve at once after a lost Announce or two |
+| The master followed starts to announce a worse clock than this one (9.3.3, Figure 33; the data set comparison of 9.3.4) | a clock that may serve goes to MASTER at the state decision after that Announce | it waits for a second worse Announce in a row (distinct sequenceIds, no better one between), then takes over carrying the time on; the same for Announces that name a grandmaster not on the allowed list (`PtpConfig::allowed_grandmasters`) before the master is left | One stray or forged worse Announce changes nothing (SMPTE ER 1009 5.11; [robustness.md](robustness.md)) |
 
 Both modes follow a master only once it has qualified (two Announces
 with distinct sequenceIds within four of its intervals, IEEE 1588-2019
@@ -327,7 +328,9 @@ The cost of the 9.3.3 departure is the better clock's lock time before
 it serves: 2.9 s on loopback (below). The cost of the guard is up to 48 s
 without a master when a better clock heard only once or twice vanishes,
 and up to 64 s when one returns from an outage and dies at once
-([STATUS.md](STATUS.md), "waiting to serve").
+([STATUS.md](STATUS.md), "waiting to serve"). The cost of
+waiting for a second worse Announce is one more of the master's Announce
+intervals before the takeover: 1 s measured at an interval of 1 s.
 
 `--aes67-defaults` (`PtpProfile::Aes67Defaults` in the library) uses
 Annex A's values instead:
@@ -340,8 +343,8 @@ Annex A's values instead:
   taken only once stated for a whole time-out);
 - domain 0, 8 Syncs a second, Delay_Req once a second.
 
-The two departures in serving (follow before taking over, and the
-guard) stay under `--aes67-defaults`. It is for `ptp`, `receive` and
+The three departures in serving (follow before taking over, the
+guard, and the second worse Announce) stay under `--aes67-defaults`. It is for `ptp`, `receive` and
 `send`; `card` and `--ptp-profile st2059-2` refuse it.
 
 Measured on 2026-12-20, between two processes over loopback in a
