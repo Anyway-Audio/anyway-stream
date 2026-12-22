@@ -2745,3 +2745,76 @@ fn refusals_are_logged_at_most_once_a_second() {
     let last = lines.last().unwrap();
     assert!(last.contains("199 more refused"), "{last}");
 }
+
+#[test]
+fn the_audio_path_obeys_the_lease() {
+    let _turn = serial();
+    // The host clock stands still unless the test moves it, and the
+    // ticker does not wake on its own: only this test's looks confirm
+    // the user at the screen.
+    let t0 = now_ticks();
+    let clock = FakeClock::at(t0, Duration::from_secs(3_600));
+    let card = Card::start();
+    let m = card.shared();
+    card.start_io();
+    let r = m.region();
+    // Fresh from the grant: audio passes both ways.
+    let mut buf = ramp(512);
+    card.io(OP_WRITE_MIX, 0.0, &mut buf);
+    let head = r.output_head();
+    assert!(head > 0, "the first frames did not reach the memory");
+    let block: Vec<f32> = (0..1024).map(|i| 0.25 + i as f32 * 1e-4).collect();
+    let gen = r.generation();
+    r.put_input(gen, 512, &block).unwrap();
+    r.put_input(gen, 1024, &block).unwrap();
+    let mut heard = vec![0.0f32; 1024];
+    card.io(OP_READ_INPUT, 512.0, &mut heard);
+    assert_eq!(heard, block, "the input did not play inside the lease");
+
+    // 2.1 s with no look that confirmed the user: past the lease.
+    let tps = host_ticks_per_second();
+    let lines_before = log_lines_for_tests().len();
+    clock.set(t0 + (2.1 * tps) as u64);
+    for k in 1..=4 {
+        let mut buf = ramp(512);
+        card.io(OP_WRITE_MIX, 512.0 * k as f64, &mut buf);
+    }
+    assert_eq!(
+        r.output_head(),
+        head,
+        "output reached the memory past the lease"
+    );
+    let mut heard = vec![1.0f32; 1024];
+    card.io(OP_READ_INPUT, 1024.0, &mut heard);
+    assert!(
+        heard.iter().all(|&x| x == 0.0),
+        "input came from the memory past the lease"
+    );
+    // Nothing was logged from the audio path.
+    assert_eq!(log_lines_for_tests().len(), lines_before);
+
+    // A look confirms the same user: the lease is fresh, audio passes, and
+    // the lapse was logged once, without the name.
+    check_console_for_tests();
+    let mut buf = ramp(512);
+    card.io(OP_WRITE_MIX, 4096.0, &mut buf);
+    assert!(r.output_head() > head, "output did not pass once confirmed");
+    let mut heard = vec![0.0f32; 1024];
+    r.put_input(gen, 4608, &block).unwrap();
+    card.io(OP_READ_INPUT, 4608.0, &mut heard);
+    assert_eq!(heard, block, "input did not pass once confirmed");
+    let lines = log_lines_for_tests();
+    let lapsed: Vec<&String> = lines[lines_before..]
+        .iter()
+        .filter(|l| l.contains("lease"))
+        .collect();
+    assert_eq!(lapsed.len(), 1, "{:?}", &lines[lines_before..]);
+    assert!(
+        !lapsed[0].contains(secret_of(&card.name())),
+        "{}",
+        lapsed[0]
+    );
+    card.stop_io();
+    drop(card);
+    drop(clock);
+}
