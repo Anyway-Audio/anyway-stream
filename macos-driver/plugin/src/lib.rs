@@ -233,6 +233,14 @@ pub fn set_console_lookup_delay_for_tests(delay: Option<std::time::Duration>) {
     access::set_test_lookup_delay(ticks);
 }
 
+/// Each console lookup blocks for `block` of real time, as a configd that
+/// does not answer (None: no block). Cleared by a reset.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn set_console_lookup_block_for_tests(block: Option<std::time::Duration>) {
+    access::set_test_lookup_block(block.map_or(0, |d| d.as_nanos() as u64));
+}
+
 /// Ticker threads can start again.
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]

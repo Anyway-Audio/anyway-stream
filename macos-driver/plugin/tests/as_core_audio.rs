@@ -11,10 +11,10 @@ use anyway_card_plugin::{
     allow_ticker_spawn_for_tests, check_console_for_tests, clock_waiters_for_tests,
     console_notified_for_tests, fail_shares_for_tests, hold_clock_for_tests, hold_region_for_tests,
     log_lines_for_tests, panic_ticker_for_tests, refuse_ticker_spawn_for_tests, reset_for_tests,
-    retired_for_tests, retry_share_now_for_tests, set_console_lookup_delay_for_tests,
-    set_console_uid_for_tests, set_host_clock_for_tests, set_legacy_name_for_tests,
-    set_region_prefix_for_tests, set_ticker_wake_for_tests, share_retry_for_tests,
-    ticker_counts_for_tests, ticker_threads_for_tests, AnywayCard_Create,
+    retired_for_tests, retry_share_now_for_tests, set_console_lookup_block_for_tests,
+    set_console_lookup_delay_for_tests, set_console_uid_for_tests, set_host_clock_for_tests,
+    set_legacy_name_for_tests, set_region_prefix_for_tests, set_ticker_wake_for_tests,
+    share_retry_for_tests, ticker_counts_for_tests, ticker_threads_for_tests, AnywayCard_Create,
 };
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -3017,6 +3017,13 @@ fn a_request_dates_its_look_from_before_the_lookup() {
     let m = card.shared();
     let r = m.region();
     card.start_io();
+    // StartIO asked the ticker for a look: let it end before the test's own.
+    let from = ticker_counts_for_tests().0;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while ticker_counts_for_tests().0 == from && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    std::thread::sleep(Duration::from_millis(50));
     // At 1 s a request asks; configd takes 1.5 s to answer it.
     clock.set(at(1.0));
     set_console_lookup_delay_for_tests(Some(Duration::from_millis(1_500)));
@@ -3111,9 +3118,17 @@ fn io_starting_takes_a_fresh_look() {
     let m = card.shared();
     let r = m.region();
     clock.set(at(5.9));
+    let from = ticker_counts_for_tests().0;
     card.start_io();
-    // At 7 s the grant's lease is over, but not the one of IO's start;
-    // configd no longer answers, so nothing else renews it.
+    // StartIO asked the ticker for a look: wait for its wake, and its end.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while ticker_counts_for_tests().0 == from {
+        assert!(Instant::now() < deadline, "StartIO did not wake the ticker");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    // At 7 s the grant's lease is over, but not the one of the look IO's
+    // start asked for; configd no longer answers, so nothing else renews it.
     set_console_uid_for_tests(Some(None));
     clock.set(at(7.0));
     let before = r.output_head();
@@ -3149,4 +3164,196 @@ fn the_strict_timer_wakes_the_ticker_at_its_rate() {
     assert!(!log_lines_for_tests()
         .iter()
         .any(|l| l.contains("strict timer could not be made")));
+}
+
+/// Clears the configd block when dropped (also if the test fails).
+struct NoBlock;
+impl Drop for NoBlock {
+    fn drop(&mut self) {
+        set_console_lookup_block_for_tests(None);
+    }
+}
+
+/// The next sample time `reaches` writes at, so each block is new.
+static REACH_AT: AtomicU64 = AtomicU64::new(0);
+
+/// Writes one block of output, after the last one; true if it reached the memory.
+fn reaches(card: &Card, r: &Region) -> bool {
+    let before = r.output_head();
+    let mut buf = ramp(512);
+    let at = REACH_AT.fetch_add(512, Ordering::Relaxed) + before;
+    card.io(OP_WRITE_MIX, at as f64, &mut buf);
+    r.output_head() > before
+}
+
+#[test]
+fn start_io_never_waits_for_configd_and_the_tickers_look_renews() {
+    let _turn = serial();
+    let t0 = now_ticks();
+    let clock = FakeClock::at(t0, Duration::from_secs(3_600));
+    let tps = host_ticks_per_second();
+    let card = Card::start();
+    let m = card.shared();
+    let r = m.region();
+    // The grant's lease has run out; configd now takes 3 s to answer.
+    clock.set(t0 + (6.5 * tps) as u64);
+    let _unblock = NoBlock;
+    set_console_lookup_block_for_tests(Some(Duration::from_secs(3)));
+    let began = Instant::now();
+    card.start_io();
+    let took = began.elapsed();
+    assert!(took < Duration::from_millis(200), "StartIO took {took:?}");
+    // Nothing extends the run-out lease: silent until the ticker's look.
+    assert!(!reaches(&card, &r), "StartIO extended the lease");
+    let deadline = began + Duration::from_secs(8);
+    while !reaches(&card, &r) {
+        assert!(Instant::now() < deadline, "the ticker's look did not renew");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let renewed = began.elapsed();
+    assert!(
+        renewed >= Duration::from_millis(2_500),
+        "renewed after {renewed:?}, before configd answered"
+    );
+    card.stop_io();
+    drop(card);
+    drop(clock);
+}
+
+#[test]
+fn start_io_never_waits_for_configd_and_the_tickers_look_rotates() {
+    let _turn = serial();
+    let clock = FakeClock::at(now_ticks(), Duration::from_secs(3_600));
+    let card = Card::start();
+    let old = card.shared();
+    let r = unsafe { Region::from_init(old.ptr) };
+    // Another user is at the screen; configd takes 3 s to say so.
+    set_console_uid_for_tests(Some(Some(my_uid() + 1)));
+    let _unblock = NoBlock;
+    set_console_lookup_block_for_tests(Some(Duration::from_secs(3)));
+    let began = Instant::now();
+    card.start_io();
+    let took = began.elapsed();
+    assert!(took < Duration::from_millis(200), "StartIO took {took:?}");
+    let deadline = began + Duration::from_secs(8);
+    while !r.revoked() {
+        assert!(
+            Instant::now() < deadline,
+            "the ticker's look did not rotate"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    card.stop_io();
+    drop(card);
+    drop(clock);
+}
+
+#[test]
+fn start_io_returns_at_once_while_a_rotation_runs() {
+    let _turn = serial();
+    let _usual = UsualWake;
+    set_ticker_wake_for_tests(Some(Duration::from_secs(3_600)));
+    let card = Card::start();
+    let old = card.shared();
+    let r = unsafe { Region::from_init(old.ptr) };
+    // An IO call still holds the region, so the rotation drains for its
+    // whole 100 ms, holding the plug-in's lock.
+    let held = hold_region_for_tests();
+    set_console_uid_for_tests(Some(Some(my_uid() + 1)));
+    let rotation = std::thread::spawn(check_console_for_tests);
+    std::thread::sleep(Duration::from_millis(15));
+    let began = Instant::now();
+    card.start_io();
+    let took = began.elapsed();
+    rotation.join().unwrap();
+    drop(held);
+    assert!(r.revoked());
+    assert!(
+        took < Duration::from_millis(40),
+        "StartIO waited {took:?} for the rotation"
+    );
+    card.stop_io();
+}
+
+#[test]
+fn after_a_run_out_lease_io_waits_only_for_the_tickers_look() {
+    // The worst case for a user who has just logged in: IO starts on a
+    // run-out lease and is silent until the ticker, woken by StartIO, has
+    // looked. Measured over 20 starts.
+    let _turn = serial();
+    let t0 = now_ticks();
+    let clock = FakeClock::at(t0, Duration::from_secs(3_600));
+    let tps = host_ticks_per_second();
+    let card = Card::start();
+    let m = card.shared();
+    let r = m.region();
+    let mut worst = Duration::ZERO;
+    for k in 1..=20u32 {
+        clock.set(t0 + (6.5 * f64::from(k) * tps) as u64);
+        let began = Instant::now();
+        card.start_io();
+        let deadline = began + Duration::from_secs(2);
+        while !reaches(&card, &r) {
+            assert!(Instant::now() < deadline, "start {k}: no look within 2 s");
+            std::thread::yield_now();
+        }
+        worst = worst.max(began.elapsed());
+        card.stop_io();
+    }
+    eprintln!("worst wait for the ticker's look after StartIO: {worst:?}");
+    assert!(worst < Duration::from_millis(100), "worst {worst:?}");
+    drop(card);
+    drop(clock);
+}
+
+#[test]
+fn a_slow_look_is_logged_apart_from_a_late_wake() {
+    let _turn = serial();
+    let _usual = UsualWake;
+    set_ticker_wake_for_tests(Some(Duration::from_millis(20)));
+    let card = Card::start();
+    ticker_wakes(2);
+    let before = log_lines_for_tests().len();
+    let _unblock = NoBlock;
+    set_console_lookup_block_for_tests(Some(Duration::from_millis(700)));
+    std::thread::sleep(Duration::from_millis(1_000));
+    set_console_lookup_block_for_tests(None);
+    ticker_wakes(3);
+    let lines = log_lines_for_tests();
+    let new = &lines[before..];
+    assert!(
+        new.iter().any(|l| l.contains("look at the console took")),
+        "{new:?}"
+    );
+    // The wake itself was not late: the time of the look is not counted.
+    assert!(
+        !new.iter().any(|l| l.contains("after its last wake")),
+        "{new:?}"
+    );
+    drop(card);
+}
+
+#[test]
+fn signals_during_a_slow_look_give_one_look_not_many() {
+    let _turn = serial();
+    let _usual = UsualWake;
+    set_ticker_wake_for_tests(Some(Duration::from_secs(3_600)));
+    let card = Card::start();
+    std::thread::sleep(Duration::from_millis(50));
+    let _unblock = NoBlock;
+    set_console_lookup_block_for_tests(Some(Duration::from_millis(300)));
+    // One look, slow; while it runs, 50 requests for a look pile up.
+    card.start_io();
+    std::thread::sleep(Duration::from_millis(50));
+    for _ in 0..50 {
+        card.stop_io();
+        card.start_io();
+    }
+    set_console_lookup_block_for_tests(None);
+    let from = ticker_counts_for_tests().0;
+    std::thread::sleep(Duration::from_millis(600));
+    let woke = ticker_counts_for_tests().0 - from;
+    assert!(woke <= 3, "the ticker ran {woke} looks back to back");
+    card.stop_io();
+    drop(card);
 }

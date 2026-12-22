@@ -39,9 +39,10 @@ pub const UNKNOWN_FOR_A_CHANGE_NS: u64 = 1_000_000_000;
 /// How long the audio path serves the user the name went to after the
 /// last look that confirmed that user: 6 s. A fail-closed backstop, above
 /// the longest gap between the ticker's wakes seen on macOS 27.3 (4274 ms,
-/// Stream #159), so a late wake never cuts off the rightful user; the
-/// ordinary cut-off is a look (a wake or configd's notification), within
-/// about 85 ms.
+/// Stream #159): the rightful user is held only if no look succeeds for
+/// 6 s (the ticker stalled, or configd slow to answer, that long in all).
+/// The ordinary cut-off is a look (a wake or configd's notification),
+/// within about 85 ms.
 pub const LEASE_NS: u64 = 6_000_000_000;
 
 const _: () = assert!(UNKNOWN_FOR_A_CHANGE_NS < LEASE_NS);
@@ -175,6 +176,8 @@ impl ConsoleGuard {
     pub fn request(&mut self, now: u64, console: Option<u32>) -> Look {
         let changed = self.saw(console);
         if console.is_some() && console == self.granted {
+            // A known answer: it ends any run of unknown answers too.
+            let _ = self.watch.observe(now, self.granted, console);
             self.confirm(now);
         }
         Look {
@@ -505,5 +508,17 @@ mod tests {
                 && r < from + LEASE),
             "rotated at {rotated:?}, unknown from {from}"
         );
+    }
+
+    #[test]
+    fn a_requests_look_that_finds_the_user_ends_a_run_of_unknown_answers() {
+        let mut g = guard();
+        g.grant(501, S);
+        assert!(!g.wake(2 * S, || None).rotate);
+        // A request finds the rightful user meanwhile.
+        assert!(!g.request(2 * S + 500 * MS, Some(501)).rotate);
+        // 1.2 s after the first unknown answer: not a run of 1 s any more.
+        assert!(!g.wake(3 * S + 200 * MS, || None).rotate);
+        assert_eq!(g.granted(), Some(501));
     }
 }

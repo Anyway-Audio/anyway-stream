@@ -26,9 +26,12 @@
 //! coalesced) on a queue of the user-interactive class, through a
 //! semaphore it waits on (with a timeout of its own as a fallback). The
 //! owner's retime on macOS 27.3 saw wakes 0.5 to 4.3 s apart with only
-//! the QoS class and a timed park. A wake that comes more than
-//! [`LATE_WAKE`] after the one before (and later than it was asked for)
-//! is logged, so throttling shows in the log.
+//! the QoS class and a timed park. A wait that lasts more than
+//! [`LATE_WAKE`] (and longer than was asked for) is logged, so throttling
+//! shows in the log; a look that takes more than [`SLOW_LOOK`] (configd
+//! slow to answer) is logged apart. After each wait the semaphore is
+//! drained, so signals that piled up during a slow look give one look.
+//! StartIO signals the semaphore too (`signal`): it never waits.
 //!
 //! The thread lives until `stop` (the reset), which joins it before the
 //! region is let go. Only the tests reset: the plug-in has no teardown
@@ -61,8 +64,10 @@ static TEST_REFUSE_SPAWN: AtomicBool = AtomicBool::new(false);
 static TEST_PANIC: AtomicBool = AtomicBool::new(false);
 /// Ticker threads started and not yet ended.
 static RUNNING: AtomicU32 = AtomicU32::new(0);
-/// A gap between wakes longer than this (and than the wait asked for) is logged.
+/// A wait longer than this (and than the wait asked for) is logged.
 pub const LATE_WAKE: Duration = Duration::from_millis(500);
+/// A look at the console (the ticker's check) longer than this is logged.
+pub const SLOW_LOOK: Duration = Duration::from_millis(100);
 
 // libdispatch (in libSystem): a semaphore the ticker waits on, and a
 // strict timer that signals it.
@@ -152,8 +157,9 @@ fn make_waker() {
     });
 }
 
-/// Signals the ticker's semaphore (if made).
-fn signal() {
+/// Signals the ticker's semaphore (if made): asks for a wake now. No lock:
+/// safe from StartIO.
+pub fn signal() {
     let sem = WAKER.sem.load(Ordering::Acquire);
     if !sem.is_null() {
         // SAFETY: a semaphore made by make_waker, never released.
@@ -195,7 +201,12 @@ fn wait_for(limit: Duration) {
     }
     let ns = i64::try_from(nanos(limit)).unwrap_or(i64::MAX);
     // SAFETY: as in signal.
-    unsafe { dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, ns)) };
+    unsafe {
+        dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, ns));
+        // Signals that piled up meanwhile (during a slow look, say) ask for
+        // one look, not one each: take them all now.
+        while dispatch_semaphore_wait(sem, DISPATCH_TIME_NOW) == 0 {}
+    }
 }
 
 struct Ticker {
@@ -259,8 +270,10 @@ fn run(stop: &AtomicBool) {
             if panicked {
                 crate::state::set_ticker_note(&format!("{IO_ONLY}: the ticker thread stopped"));
             }
-            RUNNING.fetch_sub(1, Ordering::Relaxed);
+            // The timer first: once RUNNING drops, a replacement ticker may
+            // start and arm it, and this thread must not stop it after that.
             arm(None);
+            RUNNING.fetch_sub(1, Ordering::Relaxed);
             if panicked && !self.0.load(Ordering::Acquire) {
                 revive("the ticker thread stopped");
             }
@@ -270,7 +283,6 @@ fn run(stop: &AtomicBool) {
     raise_qos();
     make_waker();
     let mut armed = None;
-    let mut last = Instant::now();
     while !stop.load(Ordering::Acquire) {
         #[cfg(feature = "test-hooks")]
         if TEST_PANIC.swap(false, Ordering::Relaxed) {
@@ -278,10 +290,19 @@ fn run(stop: &AtomicBool) {
         }
         io::tick();
         // Not part of the clock's step: system calls, and a lock.
+        let look = Instant::now();
         crate::state::check_console();
+        let took = look.elapsed();
+        if took > SLOW_LOOK {
+            crate::access::log(&format!(
+                "the ticker's look at the console took {} ms",
+                took.as_millis()
+            ));
+        }
         let asked = wake();
         // The strict timer wakes the ticker; its own timeout is only a
         // fallback, for when there is no timer or it does not fire.
+        let waiting = Instant::now();
         if armed != Some(asked) {
             armed = arm(Some(asked)).then_some(asked);
         }
@@ -290,13 +311,13 @@ fn run(stop: &AtomicBool) {
         } else {
             asked
         });
-        let now = Instant::now();
-        let gap = now.saturating_duration_since(last);
-        last = now;
-        if gap > LATE_WAKE && gap > asked {
+        // How late the wake itself was: the wait alone, not the look
+        // before it (logged apart, above).
+        let waited = waiting.elapsed();
+        if waited > LATE_WAKE && waited > asked {
             crate::access::log(&format!(
-                "the ticker woke {} ms after its last wake (asked for {} ms)",
-                gap.as_millis(),
+                "the ticker woke {} ms after it began to wait (asked for {} ms)",
+                waited.as_millis(),
                 asked.as_millis()
             ));
         }

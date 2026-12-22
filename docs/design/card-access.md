@@ -24,8 +24,8 @@ layout 3:
   confirmed the user the name went to (a grant counts), so the old
   user's engine hears and feeds the card for at most 6 s after the
   switch if no look comes. The lease is a backstop, longer than the
-  longest gap seen between ticker wakes (4274 ms), so it never cuts off
-  the rightful user; the ordinary cut-off is a look, within about 85 ms. Until the next look the old engine can still touch the bounded
+  longest gap seen between ticker wakes (4274 ms): the rightful user is held only if no look succeeds for 6 s (the ticker stalled that long, or configd slow to answer for that long in all). The
+  ordinary cut-off is a look, within about 85 ms. Until the next look the old engine can still touch the bounded
   clock target and ownership in its old memory, and nothing else. See
   "The lease" below.
 - The plug-in creates its memory exclusively and checks what it made; the
@@ -239,10 +239,19 @@ dispatch timer) acts on changes of the console user:
   and is woken by a dispatch timer made with `DISPATCH_TIMER_STRICT` (no
   leeway, not coalesced) on a queue of the user-interactive class; the
   owner's retime saw wakes 0.5 to 4.3 s apart before, with only the QoS
-  class and a timed park. A wake more than 500 ms after the one before is
-  logged, so throttling shows in the log.
-- IO starting (`StartIO`) takes a fresh look, so a user who has just
-  logged in does not begin on an old lease. Every look whose answer changed is logged
+  class and a timed park. A wait that lasts more than 500 ms (longer than
+  was asked for) is logged, so throttling shows in the log; a look that
+  takes more than 100 ms (configd slow to answer) is logged apart. After
+  each wait the ticker takes every signal that piled up, so a slow look
+  is followed by one look, not one for each signal.
+- IO starting (`StartIO`) asks the ticker for a fresh look (a signal of
+  its semaphore) and returns at once: it takes no lock and does not call
+  configd. It extends nothing: a lease that has run out stays silent until
+  the ticker's look renews it, so a user who has just logged in may lose
+  the first moments of a stream. In the tests (configd stubbed) the
+  worst of 20 starts on a run-out lease waited 0.29 ms for audio; on a
+  Mac it is the ticker's wake plus one configd call (about 20 µs), or as
+  long as configd takes to answer when it is slow. Every look whose answer changed is logged
   (uid and source, never a name).
 - A `pdAc` request that finds a console user other than the one the name
   went to is refused and wakes the ticker; it does not rotate while a
@@ -304,13 +313,15 @@ output ring and gives silence in place of the input ring. The check is
 one atomic load and a read of the host clock: no lock and no system call
 on the audio thread. The lapse is logged once per lapse, from the ticker
 or configd's queue, never from the audio thread. The rightful user's
-looks renew it about 12 times a second, so it never holds them while the
-ticker wakes less than 6 s apart.
+looks renew it about 12 times a second, so it holds them only if no
+look succeeds for 6 s: the ticker's wakes 6 s apart, or configd slow or
+not answering for about 6 s in all. (Unknown answers that last 1 s
+rotate the memory: the engine then attaches again.)
 
 Why 6 s: at first the lease was 2 s. The owner's retime then saw the
 ticker's wakes come 0.5 to 4.3 s apart (4274 ms at most) although it
 asked for 85 ms, and a 4.1 s gap ran out the lease for the rightful
-user, just logged in and still at the screen. Never cutting off the
+user, just logged in and still at the screen. Not cutting off the
 rightful user comes first, and a few seconds of carry-over for a user
 who left are accepted, so the lease is 6 s, above the longest gap seen;
 the strict timer should keep the gaps far below it.
@@ -456,4 +467,27 @@ These cannot be shown without installing the plug-in:
   wake and a lapse of the lease are logged too). Repeat the owner's
   sequence: log out, log in, fast switch away; the old engine must hear
   nothing more than 6 s after the switch (within a wake, about 85 ms,
-  when the ticker keeps time), and the rightful user must never be held.
+  when the ticker keeps time), and the rightful user must not be held
+  while looks succeed.
+
+### Entry points that still wait
+
+StartIO, StopIO, the IO calls, GetZeroTimeStamp, AddDeviceClient and
+RemoveDeviceClient take no lock and do not call configd. These still
+wait, none of them on the playing path:
+
+- Reading `pdAc`: the plug-in's lock (held by a look, and by a rotation
+  for up to its 100 ms drain plus making new memory) and a configd call.
+  It is the gate: it must look, and the name it gives is the memory's,
+  under the lock.
+- Setting `pdCh` or `pdNm`: a configd call (the gate for the settings).
+  A refusal is now logged under a lock of its own, so it no longer waits
+  for the plug-in's lock.
+- PerformDeviceConfigurationChange: the plug-in's lock, so a rotation
+  cannot make memory at the old channel counts meanwhile. Core Audio calls
+  it with IO stopped.
+- Initialize: the plug-in's lock, and the connection to configd for its
+  notification; once, at start.
+- The other property calls (Has, IsSettable, GetSize, Get of anything but
+  `pdAc`) take only the status, names and channel locks, never the
+  plug-in's lock or configd.

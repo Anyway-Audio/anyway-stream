@@ -153,7 +153,8 @@ to nobody else. The design and its reasons are in
   come, the audio path stops moving audio to and from the old memory 6 s
   after the last look that confirmed its user (the lease, a backstop that
   fails closed and is longer than the longest gap seen between the
-  plug-in's wakes, 4.3 s, so it never cuts off the rightful user); until then the first user's engine still hears what is
+  plug-in's wakes, 4.3 s: the rightful user is held only if no look
+  succeeds for 6 s); until then the first user's engine still hears what is
   played to the card. The first user's engine sees
   `Reconfigured` from its next ring call and `NotConsoleUser` from
   `reattach`; once the memory is withdrawn no audio played reaches it,

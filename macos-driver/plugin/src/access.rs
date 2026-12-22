@@ -158,6 +158,10 @@ impl LogLimit {
 pub fn console_uid() -> Option<u32> {
     #[cfg(feature = "test-hooks")]
     {
+        let block = TEST_LOOKUP_BLOCK_NS.load(std::sync::atomic::Ordering::Relaxed);
+        if block > 0 {
+            std::thread::sleep(std::time::Duration::from_nanos(block));
+        }
         let delay = TEST_LOOKUP_DELAY.load(std::sync::atomic::Ordering::Relaxed);
         if delay > 0 {
             crate::io::advance_test_now(delay);
@@ -173,6 +177,16 @@ pub fn console_uid() -> Option<u32> {
 /// configd that takes that long to answer; 0 for none.
 #[cfg(feature = "test-hooks")]
 static TEST_LOOKUP_DELAY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Real time each console lookup blocks for, as a configd that does not
+/// answer; 0 for none.
+#[cfg(feature = "test-hooks")]
+static TEST_LOOKUP_BLOCK_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(feature = "test-hooks")]
+pub fn set_test_lookup_block(ns: u64) {
+    TEST_LOOKUP_BLOCK_NS.store(ns, std::sync::atomic::Ordering::Relaxed);
+}
 
 #[cfg(feature = "test-hooks")]
 pub fn set_test_lookup_delay(ticks: u64) {

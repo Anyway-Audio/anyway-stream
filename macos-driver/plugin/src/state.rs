@@ -61,9 +61,11 @@ static ACCESS: Mutex<Access> = Mutex::new(Access {
     backing: None,
     retired: Vec::new(),
     guard: ConsoleGuard::new(),
-    log: access::LogLimit::new(),
     share_retry: None,
 });
+/// At most one refusal line a second in all. Its own lock, so a refusal
+/// (of the settings, or of a request with no nonce) never waits for ACCESS.
+static REFUSAL_LOG: Mutex<access::LogLimit> = Mutex::new(access::LogLimit::new());
 /// What the memory names start with; empty means `ACCESS_PREFIX`. Only
 /// tests set another.
 static REGION_PREFIX: Mutex<String> = Mutex::new(String::new());
@@ -79,8 +81,6 @@ struct Access {
     /// Who the memory's name went to, and when to look at the console
     /// (anyway_card_layout's `ConsoleGuard`).
     guard: ConsoleGuard,
-    /// At most one refusal line a second.
-    log: access::LogLimit,
     /// While the memory is private because sharing failed: when to try
     /// again, and the wait that was set.
     share_retry: Option<(Instant, Duration)>,
@@ -327,7 +327,7 @@ pub fn access_for(pid: i32) -> String {
             name
         }
         Err(why) => {
-            log_refusal(&mut acc, pid, why);
+            log_refusal(pid, why);
             String::new()
         }
     };
@@ -341,8 +341,7 @@ pub fn access_for(pid: i32) -> String {
 /// NONCE_BYTES) is refused and logged like any refusal.
 pub fn access_padded(pid: i32, nonce: Option<&[u8; NONCE_BYTES]>) -> Vec<u8> {
     let Some(nonce) = nonce else {
-        let mut acc = access_lock();
-        log_refusal(&mut acc, pid, Refusal::NoNonce);
+        log_refusal(pid, Refusal::NoNonce);
         return Vec::new();
     };
     let name = access_for(pid);
@@ -353,9 +352,18 @@ pub fn access_padded(pid: i32, nonce: Option<&[u8; NONCE_BYTES]>) -> Vec<u8> {
 }
 
 /// One refusal line, at most one a second in all. Never the name.
-fn log_refusal(acc: &mut Access, pid: i32, why: Refusal) {
+fn log_refusal(pid: i32, why: Refusal) {
     let text = format!("refused the card's memory to process {pid}: {}", why.text());
-    if let Some(line) = acc.log.line(Instant::now(), &text) {
+    log_limited(&text);
+}
+
+/// `text` to the log, within the one-a-second limit of all refusals.
+fn log_limited(text: &str) {
+    let line = REFUSAL_LOG
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .line(Instant::now(), text);
+    if let Some(line) = line {
         access::log(&line);
     }
 }
@@ -377,14 +385,10 @@ pub fn may_set(pid: i32) -> bool {
     match access::decide(pid, access::uid_of_pid(pid), access::console_uid()) {
         Ok(_) => true,
         Err(why) => {
-            let mut acc = access_lock();
-            let text = format!(
+            log_limited(&format!(
                 "refused a change of the card's settings to process {pid}: {}",
                 why.text()
-            );
-            if let Some(line) = acc.log.line(Instant::now(), &text) {
-                access::log(&line);
-            }
+            ));
             false
         }
     }
@@ -406,8 +410,6 @@ enum Source {
     Ticker,
     /// configd's notification.
     Configd,
-    /// IO starting (StartIO).
-    IoStart,
 }
 
 /// One look by `source`, as `check_console` and `console_notified` say.
@@ -433,7 +435,6 @@ fn look_at_console(source: Source) {
             acc.guard.notified(now, access::console_uid),
             "configd's notification",
         ),
-        Source::IoStart => (acc.guard.wake(now, access::console_uid), "IO starting"),
         Source::Ticker => (
             acc.guard.wake(now, access::console_uid),
             if asked {
@@ -719,12 +720,15 @@ pub fn set_status(text: &str) {
     s.push_str(text);
 }
 
-/// StartIO (a HAL thread, not the IO cycle): counts the client and takes
-/// a fresh look at the console, so a user who has just logged in does not
-/// begin on an old lease.
+/// StartIO: counts the client and asks the ticker for a fresh look (a
+/// signal of its semaphore). It never waits: no lock, no call to configd.
+/// Nothing is extended here: a lease that has run out stays silent until
+/// the ticker's look renews it, so a user who has just logged in may lose
+/// the first moments of a stream (the time the ticker takes to wake and
+/// look; see docs/design/card-access.md).
 pub fn io_started() {
     IO_CLIENTS.fetch_add(1, Relaxed);
-    look_at_console(Source::IoStart);
+    ticker::signal();
 }
 
 /// True while some program has IO started on the card.
@@ -1037,6 +1041,8 @@ pub fn reset() {
     ticker::stop();
     #[cfg(feature = "test-hooks")]
     access::set_test_lookup_delay(0);
+    #[cfg(feature = "test-hooks")]
+    access::set_test_lookup_block(0);
     REGION.store(std::ptr::null_mut(), SeqCst);
     let drained = wait_drained(RESET_DRAIN);
     io::stop_clock();
