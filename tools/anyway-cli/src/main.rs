@@ -291,7 +291,8 @@ struct Cli {
     /// ptp.foreign-window-floor=off`, said as a warning when given
     #[arg(long, global = true)]
     aes67_defaults: bool,
-    /// How closely to keep to the standards (docs/design/conformance.md): a level
+    /// How closely to keep to the standards (docs/conformance/README.md
+    /// lists each departure and its switch): a level
     /// for all (`anyway`, the default; `strict`; `standard`), then
     /// overrides by standard (`aes67=strict`) or by departure
     /// (`ptp.serve-hold=on`), comma-separated. Under `strict` the PTP
@@ -826,7 +827,7 @@ fn main() {
     let _ = ctrlc::set_handler(|| STOP.store(true, Ordering::Relaxed));
     if let Err(error) = run(cli) {
         // A command line `--conformance` refuses: said as the setting
-        // says it, exit status 2 (docs/design/conformance.md 3.3).
+        // says it, exit status 2 (Anyway Base's docs/design/conformance.md, 3.3).
         if let Some(refused) = error.downcast_ref::<conformance::Refused>() {
             eprintln!("{refused}");
             std::process::exit(2);

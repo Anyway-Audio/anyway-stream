@@ -1183,7 +1183,7 @@ pub struct ClockConfig {
 }
 
 /// This program's three departures from the election IEEE 1588-2019
-/// gives (docs/design/conformance.md, rows `ptp.follow-then-take-over`,
+/// gives (Anyway Base's docs/design/conformance.md, rows `ptp.follow-then-take-over`,
 /// `ptp.serve-hold` and `ptp.two-worse-announces`), each on (`true`, the
 /// default) or off. Off, the clock does what 9.3.3 and 9.2.6.12 say: it
 /// applies the state decision at once and serves when the receipt

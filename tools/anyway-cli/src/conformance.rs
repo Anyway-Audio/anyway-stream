@@ -3,7 +3,7 @@
 
 //! `--conformance`: the setting from the flags, resolved for Stream, and
 //! what it asks of the PTP service and the commands
-//! (docs/design/conformance.md).
+//! (Anyway Base's docs/design/conformance.md).
 
 use std::fmt;
 

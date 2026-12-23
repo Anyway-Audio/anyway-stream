@@ -13,6 +13,14 @@ under them and stay as written.
 
 ## Unreleased
 
+- `docs/COMMAND.md` and `anyway --help` pointed to
+  `docs/design/conformance.md`, which is in Anyway Base, not here. They
+  now point to `docs/conformance/README.md`, which lists each departure
+  with its switch; COMMAND.md links to the design in Anyway Base too.
+- CI: `scripts/check-doc-links.py` fails when a Markdown file links to
+  a file that is not in the repository. It does not check headings
+  (`#...`) or addresses outside the repository.
+
 ## Anyway Stream 0.1.0-beta.9 (2026-12-22)
 
 0.1.0-beta.8 was tagged and never released: its installer test failed on
