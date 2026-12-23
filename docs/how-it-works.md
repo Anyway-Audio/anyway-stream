@@ -242,22 +242,30 @@ as fast as an NTP client may set a clock, and moves a 125 µs packet by 63 ns
 against the one before; a sender whose time jumped by 0.5 ms would send four
 such packets at once, or none for as long.
 
-What it gives, simulated, the largest error and the RMS:
+Where the refined line gains, and where not. Simulated, at 8 Syncs a second
+unless said; the largest error and the RMS, in µs:
 
-| | by the line through all | now |
-|---|---|---|
-| a master slewed by 179 ppm, quiet link | 489 µs, 92 | 68 µs, 4 |
-| the same, 20 µs of jitter | 487 µs, 91 | 139 µs, 8 |
-| the same, busy computers | 494 µs, 88 | 372 µs, 15 |
-| the same, no answers to Delay_Reqs | 510 µs, 97 | 513 µs, 97 |
-| the same, one Sync a second | 578 µs, 108 | 604 µs, 113 |
-| a steady master, busy computers | 28 µs, 9 | 21 µs, 1 |
-| a steady master, 0.2 ms on all packets for 5 s of 40 | 240 µs, 74 | 211 µs, 46 |
+| | by the line through all | now | gain |
+|---|---|---|---|
+| a steady master, quiet link | 0.2, 0.10 | 0.1, 0.02 | none that matters |
+| a steady master, busy computers | 28, 9.4 | 21, 1.2 | yes |
+| a steady master, queues of up to 0.4 ms | 157, 54 | 31, 3.3 | yes |
+| a steady master, 0.2 ms on all packets for 5 s of 40 | 240, 74 | 211, 46 | little |
+| the same for 15 s of 40 | 303, 145 | 319, 125 | little |
+| a master slewed by 179 ppm, quiet link | 489, 92 | 68, 4 | yes |
+| the same, 20 µs of jitter | 487, 91 | 139, 8 | yes |
+| the same, busy computers | 494, 88 | 372, 15 | in the RMS |
+| the same, no answers to Delay_Reqs | 510, 97 | 513, 97 | none |
+| the same, one Sync a second | 578, 108 | 604, 113 | none |
+| peer-to-peer ports | | | none: not used |
+
+It costs processor time: 0.3 ms a second at 8 Syncs a second and 3.5 ms at
+128, measured on a laptop, most of it in the refined line.
 
 The rule it is held to by the tests: never much worse than the line through
 all, 1.3 times its largest error and 20 µs. In 3000 random worlds of 200 s
 (slews, loads, lost answers, every interval of asking) it was more in three,
-by 3 to 18 µs.
+by 3, 7 and 18 µs.
 
 **The clock says how far off it probably is**, while it stays locked:
 `ClockStatus::time_error_ns`, the snapshot a real-time thread reads,

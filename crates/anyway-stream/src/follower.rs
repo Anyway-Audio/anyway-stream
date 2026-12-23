@@ -3278,6 +3278,15 @@ impl Follower {
         Some(self.refined.std_ns().hypot(self.off_the_refined_ns()))
     }
 
+    /// The likely error of the rate of the time given, one standard
+    /// deviation, ppb: with a slew that corrects it, or the other line's
+    /// rate, as far as that is from the refined one's.
+    fn rate_std_ppb(&self) -> Option<f64> {
+        let (given, refined) = (self.clock()?, self.refined.with_delay(0)?);
+        let off = 1e9 * (given.drift - refined.drift);
+        Some(self.refined.rate_std_ppb()?.hypot(off))
+    }
+
     /// How far the time given is off if the latest Syncs are right, or for
     /// want of Syncs, ns; 0 in the ordinary course, however noisy.
     pub(crate) fn astray_ns(&self) -> Option<i64> {
@@ -3821,7 +3830,7 @@ impl Follower {
             negative_path_delays: self.negative_path_delays,
             time_error_ns: self.time_error_ns(),
             time_std_ns: self.time_std_ns(),
-            rate_std_ppb: self.refined.rate_std_ppb(),
+            rate_std_ppb: self.rate_std_ppb(),
             sync_age_ns: self.sync_age_ns(),
             refusing_syncs: self.refused_ns != 0,
             refined: self.locked() && self.uses_refined(self.now_ns),

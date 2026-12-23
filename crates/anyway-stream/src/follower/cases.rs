@@ -95,6 +95,10 @@ struct Out {
     pitch: f64,
     reqs: f64,
     burst: f64,
+    /// Syncs after which the rate given was off by more than four times the
+    /// deviation stated for it and 2 ppm, and those with one stated.
+    rate_beyond: u64,
+    rates: u64,
 }
 fn run(sc: &Sc, seed: u64, trace: bool) -> Out {
     let mut o = Out::default();
@@ -256,6 +260,13 @@ fn run(sc: &Sc, seed: u64, trace: bool) -> Out {
             let e = (p.ptp_ns(look) - t_at(ph, look)) as f64;
             o.plain = o.plain.max(e.abs());
             o.plain2 += e * e;
+        }
+        if let (Some(given), Some(said)) = (f.clock(), f.status().rate_std_ppb) {
+            let over = 100_000_000;
+            let is = (t_at(ph, look) - t_at(ph, look - over)) as f64 / over as f64;
+            let off = 1e9 * (given.drift + 1.0 - is).abs();
+            o.rates += 1;
+            o.rate_beyond += u64::from(off > 4.0 * said + 2_000.0);
         }
         o.err2 += e * e;
         o.std2 += s * s;
@@ -567,6 +578,23 @@ fn followers_in_doubt_do_not_ask_at_once() {
     let most = at.iter().max().copied().unwrap_or(0);
     println!("asked {asked}, at most {most} in one place of 25: {at:?}");
     assert!(asked >= 150 && most <= asked / 6, "{asked} {at:?}");
+}
+
+/// What a servo weighs the rate of the time given by has in it that a slew
+/// corrects the time, or that it is the other line's: a steady leader, whose
+/// packets are all held up for 5 s of 40.
+#[test]
+fn the_rate_given_is_no_worse_than_stated() {
+    let load = |t: f64, _, r: &mut R, _: &mut f64| {
+        let held_up = if t % 40.0 < 5.0 { 200e3 } else { 0.0 };
+        400.0 * r.u() + held_up
+    };
+    let world = steady("load", Box::new(load));
+    let (beyond, of) = (1..=10)
+        .map(|seed| run(&world, seed, false))
+        .fold((0, 0), |(b, n), o| (b + o.rate_beyond, n + o.rates));
+    println!("the rate is further off than stated after {beyond} Syncs of {of}");
+    assert!(of > 10_000 && beyond * 1000 < of, "{beyond} of {of}");
 }
 
 /// Packets held up on a quiet link, all of them for seconds or some of them
