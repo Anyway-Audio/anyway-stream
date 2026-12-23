@@ -38,6 +38,13 @@
 //! * a reader looks at the owner before it copies and after, and gives
 //!   silence if it is not the same.
 //!
+//! Each channel read is a pass of its own over the frames, so reading every
+//! channel of a wide stream costs about twice what one buffer for them all
+//! did: at best 1.3 µs for 48 frames of 64 channels (0.7 before) on an AMD
+//! Ryzen AI 5 340, and 2.1 µs (0.9 before) on an Intel Xeon W-1290P, read
+//! 20 ms behind the writer as a playout does, on busy machines. One channel
+//! of 64 is one pass.
+//!
 //! What the lanes take is counted for the whole program, and may be
 //! bounded: see [`set_buffer_limit`].
 
