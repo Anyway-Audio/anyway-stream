@@ -259,8 +259,14 @@ unless said; the largest error and the RMS, in µs:
 | the same, one Sync a second | 578, 108 | 604, 113 | none |
 | peer-to-peer ports | | | none: not used |
 
+On a network of namespaces with real packets, two rounds of 300 s, `anyway ptp
+sys` was off by this much in the median: 159 µs before and 10 now with loaded
+100 Mbit/s links, 25 and 8 with random delays, 2.9 and 3.1 on a quiet
+network.
+
 It costs processor time: 0.3 ms a second at 8 Syncs a second and 3.5 ms at
-128, measured on a laptop, most of it in the refined line.
+128 in a loop that does nothing else. The whole process took 7.3 ms a second
+on a busy laptop where 0.1.0-beta.9 took 5.2; not all of that is explained.
 
 The rule it is held to by the tests: never much worse than the line through
 all, 1.3 times its largest error and 20 µs. In 3000 random worlds of 200 s
