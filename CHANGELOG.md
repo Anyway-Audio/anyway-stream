@@ -13,6 +13,21 @@ under them and stay as written.
 
 ## Unreleased
 
+### Added: only the channels that are used
+
+- `anyway-stream`: a received stream may keep only the channels a program
+  uses, and takes memory for these only: `ReceiveOptions::used` at the
+  start, `ReceiveSession::use_channels` while it plays (`ReceiverConfig::used`
+  and `Receiver::channels`, `ring::ring_of` and `RingChannels` below it).
+  The others read as silence. A channel added is silence until the next
+  packet, which is no loss; the ones already kept play on untouched. **The
+  default is every channel, as before.**
+- `ring::set_buffer_limit` bounds what all receive buffers of the program
+  take together, `ring::buffer_bytes` says what they take. Past the limit a
+  stream or a channel is refused, with the numbers, and nothing changes.
+  Not bounded unless set. `Receiver::try_new` says why where
+  `Receiver::new` panics.
+
 ### Added: levels
 
 - `anyway_stream::levels`: the peak and the mean square

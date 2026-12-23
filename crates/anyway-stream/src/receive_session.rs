@@ -28,7 +28,7 @@ use crate::proto::sdp::{RefClock, StreamInfo};
 use crate::ptp_service::PtpService;
 use crate::receiver::{CountsReader, ReceiveCounts, Receiver, ReceiverConfig, ReceiverStats};
 use crate::redescribe::{DescriptionSource, DescriptionWatch, LegSection, Trust, Unreadable};
-use crate::ring::{RingReader, Snapshot};
+use crate::ring::{ChannelSet, RingChannels, RingReader, Snapshot};
 use crate::sleep;
 use crate::stream_clock::{Heard, SharedStreamClock, StreamClock};
 use crate::sync_watch::{PtpState, SyncWatch, NOISY_LOCK_NS};
@@ -454,6 +454,10 @@ pub struct ReceiveOptions {
     /// [`crate::sync_watch`]): by default it is retimed from its own
     /// packets.
     pub on_sync_failure: OnSyncFailure,
+    /// The channels that are kept, all unless set: memory is taken for
+    /// these only, and the others read as silence. See
+    /// [`ReceiveSession::use_channels`].
+    pub used: ChannelSet,
 }
 
 /// What a session does on a synchronisation failure
@@ -1365,6 +1369,7 @@ pub struct ReceiveSession {
     ended: Arc<Mutex<Option<String>>>,
     read_behind_frames: u32,
     reader: RingReader,
+    channels: RingChannels,
     receiver: Arc<Mutex<Receiver>>,
     counts: CountsReader,
     /// AM824 streams only: the AES3 signals' state.
@@ -2008,13 +2013,14 @@ impl ReceiveSession {
         // is further when the stream is timed from its own packets.
         let capacity_frames =
             (rate as usize / if stream_timed { 1 } else { 2 }).max(read_behind_frames as usize * 2);
-        let receiver = Receiver::new(ReceiverConfig {
+        let receiver = Receiver::try_new(ReceiverConfig {
             payload_type: stream.payload_type,
             encoding: stream.encoding,
             channels: stream.channels as usize,
             sample_rate: rate,
             capacity_frames,
-        });
+            used: options.used,
+        })?;
         // On two or more legs, the copies are merged before the receiver
         // sees them: its ring is the merger's window.
         let merging = redundancy.map(|redundancy| {
@@ -2053,6 +2059,7 @@ impl ReceiveSession {
         // Audio is read without this lock, and the counts can be; it
         // guards only the old counters.
         let reader = receiver.reader();
+        let channels = receiver.channels();
         let counts = receiver.counts_reader();
         let am824_status = receiver.status_reader();
         let receiver = Arc::new(Mutex::new(receiver));
@@ -2729,6 +2736,7 @@ impl ReceiveSession {
             ended,
             read_behind_frames,
             reader,
+            channels,
             receiver,
             counts,
             status: am824_status,
@@ -2857,6 +2865,28 @@ impl ReceiveSession {
     /// Reads the audio received.
     pub fn reader(&self) -> RingReader {
         self.reader.clone()
+    }
+
+    /// Keeps the channels in `used` (from 0) from now on, and no others:
+    /// what [`ReceiveOptions::used`] says at the start. A channel added is
+    /// silence until the next packet; that silence is not counted as loss,
+    /// and the channels already kept play on untouched. Takes memory, so it
+    /// is not for an audio thread. The memory of a channel no longer kept
+    /// goes to the next one added, and is freed with the session. Channels
+    /// the stream does not have are passed over.
+    ///
+    /// # Errors
+    ///
+    /// OutOfMemory if the channels added would pass the program's limit
+    /// ([`crate::ring::set_buffer_limit`]) or there is no memory for them;
+    /// the channels kept are then those kept before.
+    pub fn use_channels(&self, used: ChannelSet) -> io::Result<()> {
+        self.channels.set(used)
+    }
+
+    /// The channels kept now, of those the stream has.
+    pub fn used_channels(&self) -> ChannelSet {
+        self.channels.held()
     }
 
     /// How late packets have been running, in frames, kept up to date.
