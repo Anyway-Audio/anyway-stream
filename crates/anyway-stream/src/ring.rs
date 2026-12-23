@@ -43,6 +43,13 @@
 //! claim of its own, so whoever says which channels are used need not know
 //! of taps.
 //!
+//! Each channel read is a pass of its own over the frames, so reading every
+//! channel of a wide stream costs about twice what one buffer for them all
+//! did: at best 1.3 µs for 48 frames of 64 channels (0.7 before) on an AMD
+//! Ryzen AI 5 340, and 2.1 µs (0.9 before) on an Intel Xeon W-1290P, read
+//! 20 ms behind the writer as a playout does, on busy machines. One channel
+//! of 64 is one pass.
+//!
 //! What the lanes take is counted for the whole program, and may be
 //! bounded: see [`set_buffer_limit`].
 
@@ -204,6 +211,9 @@ mod step_in {
     pub(super) enum At {
         /// The writer has seen a lane's owner, and not yet begun it.
         OwnerSeen,
+        /// A reader of one channel has found its lane, and not yet looked at
+        /// the owner.
+        LaneFound,
         /// A reader has copied a lane, and not yet looked at its owner again.
         Copied,
     }
@@ -338,6 +348,7 @@ pub fn ring_of(
             shared: shared.clone(),
             head: None,
             head_number: FIRST_FRAME,
+            stored_end: FIRST_FRAME - capacity as u64,
             floor: 0,
             restarts: 0,
             #[cfg(test)]
@@ -505,6 +516,9 @@ pub struct RingWriter {
     /// every frame number written so far, so that a stream started afresh
     /// never finds its frames' numbers in the slots.
     head_number: u64,
+    /// One past the furthest frame ever stored, over every stream. Every
+    /// frame of a stream started since has a number at or above it.
+    stored_end: u64,
     floor: u32,
     restarts: u64,
     /// Stores to the ring's slots (samples and their marks), for tests of
@@ -570,9 +584,13 @@ impl RingWriter {
         // Odd while it is under way, even again once done: a reader that
         // sees anything of it sees the generation odd or moved.
         self.shared.generation.fetch_add(1, ORDER);
-        // Every number written is below `head_number`, which stays as the
-        // least the next stream's frames are numbered from.
-        self.head = None;
+        // Every number written is below `head_number`. The next stream's
+        // frames are numbered from a ring's length above it: a packet from
+        // before its first may still come, and must not get the number of
+        // a frame the old stream left in the slots.
+        if self.head.take().is_some() {
+            self.head_number += self.shared.capacity() as u64;
+        }
         self.shared.head.store(NO_HEAD, ORDER);
         self.shared.played.store(NO_HEAD, ORDER);
         self.shared.generation.fetch_add(1, ORDER);
@@ -690,6 +708,7 @@ impl RingWriter {
         self.head_number = self.number(head);
         self.head = Some(head);
         self.shared.head.store(self.head_number, ORDER);
+        self.stored_end = self.head_number;
     }
 
     /// The lanes to store a put in now, each with its channel: those with an
@@ -697,7 +716,7 @@ impl RingWriter {
     /// on its audio is that owner's: past every frame stored so far, since
     /// at those the lane holds what its last owner's stream was.
     fn lanes(&self) -> impl Iterator<Item = (usize, &[AtomicU32], u64)> + '_ {
-        let past_all = self.head_number;
+        let past_all = self.stored_end;
         self.shared.lanes.iter().filter_map(move |lane| {
             let owner = lane.owner.load(ORDER);
             let channel = channel_of(owner)?;
@@ -909,6 +928,8 @@ impl RingReader {
             .get(channel)
             .and_then(|lane| shared.lanes.get(usize::from(lane.load(ORDER))))
             .and_then(|lane| {
+                #[cfg(test)]
+                step_in::here(step_in::At::LaneFound);
                 let owner = lane.owner.load(ORDER);
                 let from = lane.from.load(ORDER);
                 let its_own = channel_of(owner) == Some(channel) && from & NOT_YET == 0;
@@ -1378,6 +1399,61 @@ mod tests {
         let got = read(&mut reader, 0, 24);
         assert!((0..24).all(|i| got[i] == value(i as u32)));
         assert_eq!(writer.head(), Some(24));
+    }
+
+    /// A stream's first two packets the wrong way round: both are heard,
+    /// on the first stream, after a restart, and on a channel that had
+    /// another's lane before the restart.
+    #[test]
+    fn a_streams_first_two_packets_swapped_are_both_heard() {
+        let (mut writer, reader) = ring_of(2, 256, ChannelSet::of([0])).unwrap();
+        let channels = writer.channels();
+        for (stream, first) in [(0, 100u32), (1, 100), (2, 124), (3, u32::MAX - 30)] {
+            let used = stream % 2;
+            channels.set(ChannelSet::of([used])).unwrap();
+            let mut reader = reader.of_channels(&[used]);
+            writer.reset();
+            writer.put(first.wrapping_add(48), &block(first.wrapping_add(48), 48));
+            writer.put(first, &block(first, 48));
+            let (mut out, mut marks) = ([0.0; 96], [FrameState::NotYet; 96]);
+            reader.read_marked(first, &mut out, &mut marks);
+            assert_eq!(marks, [FrameState::Audio; 96], "stream {stream}");
+            for (index, sample) in out.iter().enumerate() {
+                let at = value(first.wrapping_add(index as u32));
+                let sent = if used == 0 { at } else { -at };
+                assert_eq!(*sample, sent, "stream {stream}, frame {index}");
+            }
+            // And as a tap reads it.
+            let (mut one, mut its) = ([9.0; 96], [FrameState::NotYet; 96]);
+            reader.read_channel(first, 0, &mut one, &mut its);
+            assert_eq!((one, its), (out, marks), "stream {stream}");
+        }
+    }
+
+    /// A restart that goes on at the old stream's timestamps, then a short
+    /// late packet from before the new stream's first: what the old stream
+    /// left around it stays unheard.
+    #[test]
+    fn a_late_packet_after_a_restart_uncovers_nothing_of_the_old_stream() {
+        let (mut writer, mut reader) = ring(2, 256);
+        writer.put(1_000, &block(1_000, 48));
+        writer.reset();
+        writer.put(1_048, &block(1_048, 48));
+        writer.put(1_000, &block(1_000, 4));
+        let (mut out, mut marks) = ([9.0; 192], [FrameState::NotYet; 96]);
+        reader.read_marked(1_000, &mut out, &mut marks);
+        assert_eq!(marks[..4], [FrameState::Audio; 4]);
+        assert_eq!(marks[4..48], [FrameState::Lost; 44]);
+        assert_eq!(out[8..96], [0.0; 88]);
+        assert_eq!(marks[48..], [FrameState::Audio; 48]);
+        assert_eq!(reader.arrivals(1_000, 96), (52, 44));
+        // And as a tap reads it.
+        for channel in 0..2 {
+            let (mut one, mut its) = ([9.0; 96], [FrameState::NotYet; 96]);
+            reader.read_channel(1_000, channel, &mut one, &mut its);
+            assert_eq!(its, marks);
+            assert!((0..96).all(|index| one[index] == out[index * 2 + channel]));
+        }
     }
 
     #[test]
@@ -1912,7 +1988,18 @@ mod tests {
         });
         reader.read_channel(48, 1, &mut out, &mut marks);
         assert_eq!((out, marks), ([0.0; 48], [FrameState::NotHeld; 48]));
+        // It changes hands, and is written for the next, just as it was
+        // found: the owner is the same before and after, but another's.
+        writer.channels().set(ChannelSet::of([1])).unwrap();
+        writer.put(96, &own(3, 48));
+        step_in::next(step_in::At::LaneFound, move || {
+            writer.channels().set(ChannelSet::of([2])).unwrap();
+            writer.put(144, &own(3, 48));
+        });
+        reader.read_channel(144, 1, &mut out, &mut marks);
+        assert_eq!((out, marks), ([0.0; 48], [FrameState::NotHeld; 48]));
         // And back to the same channel: another owner all the same.
+        let (mut writer, mut reader) = some(3, 256, &[0]);
         writer.channels().set(ChannelSet::of([1])).unwrap();
         writer.put(96, &own(3, 48));
         let channels = writer.channels();
