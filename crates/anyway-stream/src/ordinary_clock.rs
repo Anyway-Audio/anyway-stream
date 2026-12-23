@@ -3476,7 +3476,9 @@ impl OrdinaryClock {
     }
 
     /// Notes the time being given while locked, so that taking over
-    /// continues it; if a slew is under way it stops where it is.
+    /// continues it; if a slew is under way it stops where it is. The rate
+    /// is this clock's own ([`Follower::own_rate`]): one of a line through a
+    /// change of the leader's would be served for good.
     fn note_followed(&mut self, now_ns: i64) {
         if let Some(hold) = self.step_hold {
             self.followed_time = Some(ClockModel {
@@ -3490,7 +3492,7 @@ impl OrdinaryClock {
                 ClockModel {
                     local_ref: now_ns,
                     ptp_ref: given.ptp_ns(now_ns),
-                    drift: followed.drift,
+                    drift: self.follower.own_rate().unwrap_or(followed.drift),
                 }
             });
         }
@@ -5949,6 +5951,40 @@ mod tests {
             (network.role(0), network.role(1)),
             (Role::Follower, Role::Master)
         );
+    }
+
+    /// At whatever moment of a correction a clock takes over, it serves at the
+    /// leader's rate from before the step: not at the correction's, which it
+    /// would keep for good (it did: +1000 ppm), nor at that of a line through
+    /// the step.
+    #[test]
+    fn who_takes_over_in_a_correction_serves_at_its_own_rate() {
+        for by_ns in [300_000i64, -300_000, 900_000] {
+            for after in [
+                0.02, 0.1, 0.2, 0.3, 0.45, 0.6, 0.8, 1.0, 1.4, 2.0, 3.0, 6.0, 12.0,
+            ] {
+                let mut network =
+                    Network::new(vec![clock(1, true, 100, 1_000), clock(2, true, 200, 5_000)]);
+                network.run(80.0);
+                assert_eq!(network.role(1), Role::Follower);
+                let was = network.clocks[1].clock().unwrap().drift;
+                network.clocks[0].own_time.ptp_ref += by_ns;
+                network.run(after);
+                let now = network.now;
+                network.clocks[1].set_priority1(50, now);
+                while network.role(1) != Role::Master {
+                    network.run(TICK_NS as f64 / 1e9);
+                    assert!(network.now < 200_000_000_000, "never leads");
+                }
+                let serves = network.clocks[1].clock().unwrap().drift;
+                assert!(
+                    (serves - was).abs() <= 6e-6,
+                    "{by_ns} ns, after {after} s: serves at {:.1} ppm, followed at {:.1}",
+                    serves * 1e6,
+                    was * 1e6
+                );
+            }
+        }
     }
 
     #[test]

@@ -2,7 +2,8 @@
 // Copyright (C) 2026 Chase Fiore
 
 //! A closer reading of the same Syncs and Delay_Resps than the follower's
-//! own line through all of them, used while it can be proved right.
+//! own line through all of them. The time given is moved towards it as far as
+//! [`super::bounds`] allow, so nothing here need be certain.
 //!
 //! The follower's line ([`super::Follower::compute_fit`]) goes through all
 //! the Syncs of 16 s. It holds in any weather, but it is late by half of the
@@ -16,11 +17,8 @@
 //! or a queue; a Delay_Req that reaches the master *earlier* than the fastest
 //! before it could proves the slower master. Syncs that come earlier than any
 //! before them may be a faster master or a long queue gone; a Delay_Req that
-//! arrives as much later proves the faster master. While neither is proved the
-//! refinement is in doubt, and holds its line only as long as something else shows it
-//! right ([`Refined::prove`]); after [`DOUBT_NS`] without, the follower gives
-//! its own line, as it always did. So it does on a peer-to-peer port, which
-//! measures no delay to the master itself.
+//! arrives as much later proves the faster master. Until then the line stays
+//! as it was, and is said to be in doubt, for which a Delay_Req is sent early.
 
 use std::collections::VecDeque;
 
@@ -36,24 +34,16 @@ use crate::clock::ClockModel;
 const FASTEST_OF: usize = 4;
 /// But no fewer Syncs than this, for a line through them.
 const FASTEST_AT_LEAST: usize = 8;
-/// How long the refinement is used in doubt with nothing to show it right (or
-/// two Sync intervals). A master slewed by 179 ppm is 0.09 ms from it by
-/// then, and the follower's own line nearly as far.
-const DOUBT_NS: i64 = 500_000_000;
-/// And what is in doubt must be more than this, ns, to count.
-const DOUBTFUL_NS: f64 = 10_000.0;
-/// Late Syncs whose lateness changes by less than this, a fraction, are a
-/// queue that stands and not a slower master.
-const SAME_RATE: f64 = 2e-6;
 /// A Delay_Req this close to the fastest, ns, met no queue (and so many
 /// times the noise).
 const PUNCTUAL_NS: f64 = 1_000.0;
 const PUNCTUAL: f64 = 4.0;
+/// A Sync further above the line than so many times what the middle half's
+/// later part lies below its middle is no fast packet but one with a wrong
+/// stamp (a Follow_Up's, taken late): packets are late without limit, but
+/// early only by the little the middle one was held up.
+const ABOVE: f64 = 4.0;
 
-/// Fewer Syncs a second than one in this long are few; and then the line is
-/// trusted only where so little would show, ns.
-const SPARSE_NS: i64 = 250_000_000;
-const SPARSE_UNSEEN_NS: f64 = 50_000.0;
 /// The fewest Syncs, over at least so long, that may say by themselves that
 /// the master's rate has changed.
 const LATEST: usize = 4;
@@ -210,7 +200,13 @@ impl Delays {
     fn used(&self, syncs: usize, noise_ns: f64) -> Option<(Vec<f64>, f64)> {
         let mut delays: Vec<f64> = self.kept.iter().map(|d| d.delay_ns as f64).collect();
         delays.sort_unstable_by(f64::total_cmp);
-        let near = delays.first()? + PUNCTUAL * noise_ns + PUNCTUAL_NS;
+        let apart = PUNCTUAL * noise_ns + PUNCTUAL_NS;
+        // One far below all others was measured across a step of the
+        // master's time, not on a path that short.
+        if delays.len() >= 4 && delays[1] - delays[0] > apart {
+            delays.remove(0);
+        }
+        let near = delays.first()? + apart;
         let near = delays.partition_point(|&d| d <= near);
         delays.truncate(fastest(delays.len(), syncs).min(near));
         let mean = delays.iter().sum::<f64>() / delays.len() as f64;
@@ -275,23 +271,18 @@ pub(super) struct Refined {
     shortened: bool,
     /// The noise of one Sync's arrival, ns ([`Refined::arrival_noise_ns`]).
     noise_ns: f64,
-    /// The same when the line was last not in doubt.
-    calm_ns: f64,
     delays: Delays,
     delay_ns: Option<i64>,
     /// How much longer the path is than it lately was, ns.
     longer_ns: i64,
     in_doubt: bool,
-    /// Lines in a row not in doubt; one that shows the master's rate to have
-    /// changed is as good as [`LOCK_SAMPLES`].
-    agreed: u32,
     /// What the latest Syncs could be off the line by and not be seen, ns.
     unseen_ns: f64,
-    /// Local time at which the line was last shown right.
-    proved_ns: Option<i64>,
     error_ns: f64,
     excess_ns: f64,
     std_ns: f64,
+    /// The likely error of the path delay in the time, ns.
+    delay_std_ns: f64,
 }
 
 impl Refined {
@@ -371,7 +362,6 @@ impl Refined {
             poor: self.in_doubt || !self.good_line(),
         });
         self.use_delays(tx_ns);
-        self.prove(tx_ns);
     }
 
     /// The time by it, once a path delay is measured.
@@ -389,36 +379,10 @@ impl Refined {
         })
     }
 
-    /// Whether it has been shown right lately enough, at `now_ns`, to be
-    /// used.
-    pub(super) fn trusted(&self, now_ns: i64) -> bool {
-        // With few Syncs a second a line is soon through too few to tell a
-        // change of rate, or anything smaller than the noise hides.
-        let sparse = self.gap_ns() > SPARSE_NS;
-        if sparse && (self.samples.len() < LOCK_SAMPLES || self.unseen_ns > SPARSE_UNSEEN_NS) {
-            return false;
-        }
-        // A line through few Syncs is no better than its last ones; and one
-        // that agrees with it, in the midst of doubt, no proof.
-        let good = self.good_line();
-        if self.doubtful() && !good || self.agreed < if good { 2 } else { LOCK_SAMPLES as u32 } {
-            return false;
-        }
-        self.proved_ns.is_some_and(|at| {
-            now_ns.saturating_sub(at) <= DOUBT_NS.max(self.gap_ns().saturating_mul(2))
-        })
-    }
-
     /// Whether a path delay measured now would tell a slower master from a
     /// queue.
     pub(super) fn in_doubt(&self) -> bool {
         self.in_doubt
-    }
-
-    /// Whether by more than matters: a line that is off by less than this for
-    /// a while is still far better than one through a change of rate.
-    fn doubtful(&self) -> bool {
-        self.in_doubt && self.excess_ns > DOUBTFUL_NS
     }
 
     /// How far the time by it may be off by what the Syncs say, ns.
@@ -435,14 +399,7 @@ impl Refined {
     /// The likely error of the line's end and of the path delay, one standard
     /// deviation, ns.
     pub(super) fn std_ns(&self) -> f64 {
-        let delay =
-            self.delays
-                .used(self.samples.len(), self.noise_ns)
-                .map_or(0.0, |(used, mean)| {
-                    let square: f64 = used.iter().map(|d| (d - mean).powi(2)).sum();
-                    2.0 * square.sqrt() / used.len() as f64
-                });
-        self.std_ns.hypot(delay)
+        self.std_ns.hypot(self.delay_std_ns)
     }
 
     /// The likely error of the master's rate by it, ppb: that of the end of
@@ -487,13 +444,14 @@ impl Refined {
         self.shortened &= rx_ns - from_ns < DRIFT_MIN_SPAN_NS || self.samples.len() < LOCK_SAMPLES;
         self.fit = Some(fit);
         self.use_delays(rx_ns);
-        self.prove(rx_ns);
     }
 
     fn use_delays(&mut self, now_ns: i64) {
-        let Some((_, mean)) = self.delays.used(self.samples.len(), self.noise_ns) else {
+        let Some((used, mean)) = self.delays.used(self.samples.len(), self.noise_ns) else {
             return;
         };
+        let square: f64 = used.iter().map(|d| (d - mean).powi(2)).sum();
+        self.delay_std_ns = 2.0 * square.sqrt() / used.len() as f64;
         // One below 0 is the stamps' error and counts as measured; the delay
         // of a path cannot be.
         let delay = (mean.round() as i64).max(0);
@@ -501,62 +459,6 @@ impl Refined {
         if self.good_line() && !self.in_doubt && self.delays.kept.iter().all(|d| !d.poor) {
             self.longer_ns = self.delays.above_least(delay, now_ns);
         }
-    }
-
-    /// Notes when something shows the line right: the latest Syncs agree
-    /// with it; or, when they come later, a Delay_Req that met no queue
-    /// reached the master when the line says it should; or they come later by
-    /// the same all the time, so the master's rate is what it was.
-    fn prove(&mut self, now_ns: i64) {
-        if !self.in_doubt {
-            self.calm_ns = self.noise_ns;
-        }
-        if !self.doubtful() || self.lateness_stands() {
-            self.proved_ns = Some(now_ns);
-            return;
-        }
-        let (Some(fit), Some(least), Some(last)) = (
-            &self.fit,
-            self.fastest_there_and_back(i64::MAX),
-            self.delays.kept.back(),
-        ) else {
-            return;
-        };
-        let there_and_back = last.back_ns.saturating_sub(fit.at(last.at_ns)) as f64;
-        let near = PUNCTUAL * self.calm_ns + PUNCTUAL_NS;
-        if (there_and_back - least).abs() <= near {
-            self.proved_ns = self.proved_ns.max(Some(last.at_ns));
-        }
-    }
-
-    /// Whether the latest Syncs, late as they are, are late by the same: the
-    /// slope of some lot of them, against the line, is under [`SAME_RATE`]
-    /// and known that well.
-    fn lateness_stands(&self) -> bool {
-        let Some(fit) = &self.fit else {
-            return false;
-        };
-        let mut n = LATEST;
-        while n <= self.samples.len() {
-            let points: Vec<(f64, f64)> = self
-                .samples
-                .range(self.samples.len() - n..)
-                .map(|&(x, y)| ((x - fit.x0) as f64, y.saturating_sub(fit.at(x)) as f64))
-                .collect();
-            let (slope, value) = own_line(&points);
-            let mean = points.iter().map(|p| p.0).sum::<f64>() / n as f64;
-            let spread: f64 = points.iter().map(|p| (p.0 - mean).powi(2)).sum();
-            let off: f64 = points
-                .iter()
-                .map(|p| (p.1 - value - slope * p.0).powi(2))
-                .sum();
-            let uncertain = (off / (n - 2) as f64 / spread).sqrt();
-            if slope.abs() + 2.0 * uncertain <= SAME_RATE {
-                return true;
-            }
-            n *= 2;
-        }
-        false
     }
 
     /// Twice the fastest path delay of those measured before `before_ns`,
@@ -747,11 +649,6 @@ impl Refined {
             self.unseen_ns = held.unseen_ns;
             if !(turned && (held.strayed || held.in_doubt)) {
                 self.in_doubt = held.in_doubt;
-                self.agreed = match (self.doubtful(), turned) {
-                    (true, _) => 0,
-                    (false, true) => LOCK_SAMPLES as u32,
-                    (false, false) => self.agreed.saturating_add(1),
-                };
                 if self.shortened && !held.in_doubt {
                     fit = self.without_those_before(fit);
                 }
@@ -844,15 +741,18 @@ impl Refined {
         // made along a line the slow ones still lean on.
         let used = fastest(self.samples.len(), self.samples.len());
         if scatter > 0.0 && used < self.samples.len() {
-            // One far above the line is no fast packet but a wrong stamp (a
-            // Follow_Up's, taken late): never among them.
-            let (first_slope, first_value) = first;
-            let points: Vec<(f64, f64)> = self
+            let mut points: Vec<(f64, f64)> = self
                 .samples
                 .iter()
                 .map(|&(x, y)| ((x - x0) as f64, y.saturating_sub(y_last) as f64))
-                .filter(|&(x, y)| y - first_value - first_slope * x <= 2.0 * first_scatter)
                 .collect();
+            let above_first = |&(x, y): &(f64, f64)| y - first.1 - first.0 * x;
+            let mut off: Vec<f64> = points.iter().map(above_first).collect();
+            off.sort_unstable_by(f64::total_cmp);
+            let middle = off[off.len() / 2];
+            let late = middle - off[off.len() / 4];
+            let most = middle + ABOVE * late + STRAYED_LEAST_NS;
+            points.retain(|p| above_first(p) <= most.min(2.0 * first_scatter));
             if !points.is_empty() {
                 let mut above: Vec<f64> = Vec::with_capacity(points.len());
                 for _ in 0..2 {

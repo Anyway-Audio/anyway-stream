@@ -219,45 +219,62 @@ own clock is being set.
 mean of the same share of the path delays. Queues in switches and in either
 computer only ever add delay, so the fastest packets carry the least of it.
 When a master's rate changes (its NTP client slews it, say) the line is drawn
-through fewer Syncs, only those since. Its time is the one given, while it is
-shown right:
+through fewer Syncs, only those since.
 
-* the latest Syncs agree with it (to within noise, or 10 µs);
-* or, when they come late, a Delay_Req that met no queue reached the master
-  just when it should, or all come late by the same: a queue that stands;
-* or a path delay measured since shows that the master's rate has changed.
-  A queue makes a packet late and never early, so a Delay_Req that reaches the
-  master earlier than the fastest before it could proves a slower master.
+**The time given is the first one's, moved towards the refined one only as
+far as is justified** (`follower/bounds.rs`). Nothing decides whether the
+refined line is right, because nothing can: a slower master and a queue that
+fills look the same in the Syncs. So the worst that a wrong one does is
+bounded instead:
 
-After half a second with none of these the other line's time is given, as it
-always was: so also without fresh answers to Delay_Reqs, and always on a
-peer-to-peer port, which measures no delay to the master. A Delay_Req is
-sent early to decide a doubt, once between two that are due, at a random
-moment of a Sync interval so that the followers of one master do not ask
-together. `Status::refined` says which is in use.
+* by 5 µs either way at any time;
+* later by 0.4 times the scatter of the Syncs about the line as well: that
+  much a line through all of them is early in any case, by the queues;
+* and further only as far as the packets prove the first line's time wrong. A
+  queue makes a packet late and never early. So the master's time is not
+  behind what its fastest late Syncs say, nor ahead of what a Delay_Req's
+  arrival says, the least path delay taken into account and 200 ppm for the
+  time since: a master being slewed was seen at 179 ppm. To move the time as
+  far as such an edge brings it nearer the master's, whatever the reason.
 
-A correction of more than 20 µs, from one to the other or within one, goes
-out as a slew of at most 500 ppm and not as a jump: 0.1 ms in 0.2 s. That is
-as fast as an NTP client may set a clock, and moves a 125 µs packet by 63 ns
-against the one before; a sender whose time jumped by 0.5 ms would send four
-such packets at once, or none for as long.
+Without an answer to a Delay_Req for three of their intervals the time is the
+first line's alone, and always so on a peer-to-peer port, which measures no
+delay to the master. A Delay_Req is sent early when the Syncs show that
+something changes, once between two that are due, at a random moment of a Sync
+interval so that the followers of one master do not ask together.
 
-Where the refined line gains, and where not. Simulated, at 8 Syncs a second
+A correction of more than 20 µs goes out bit by bit, so that the time never
+runs more than 500 ppm from the rate of the first line: 0.1 ms in 0.2 s. That
+is as fast as an NTP client may set a clock, and moves a 125 µs packet by 63
+ns against the one before; a sender whose time jumped by 0.5 ms would send
+four such packets at once, or none for as long. The correction is in the time
+and never in the rate the clock states: what goes on by the last time it was
+given, as a sender without a lock does, does not run on at a correction's
+rate. Nor does a clock that takes over from its master: it goes on at the
+rate of the first line, and within 5 ppm of the median of those of the two
+minutes before.
+
+What it gains, and where not. Simulated, at 8 Syncs and a Delay_Req a second
 unless said; the largest error and the RMS, in µs:
 
 | | by the line through all | now | gain |
 |---|---|---|---|
-| a steady master, quiet link | 0.2, 0.10 | 0.1, 0.02 | none that matters |
-| a steady master, busy computers | 28, 9.4 | 21, 1.2 | yes |
-| a steady master, queues of up to 0.4 ms | 157, 54 | 31, 3.3 | yes |
-| a steady master, 0.2 ms on all packets for 5 s of 40 | 240, 74 | 211, 46 | little |
-| the same for 15 s of 40 | 303, 145 | 319, 125 | little |
-| a master slewed by 179 ppm, quiet link | 489, 92 | 68, 4 | yes |
-| the same, 20 µs of jitter | 487, 91 | 139, 8 | yes |
-| the same, busy computers | 494, 88 | 372, 15 | in the RMS |
-| the same, no answers to Delay_Reqs | 510, 97 | 513, 97 | none |
-| the same, one Sync a second | 578, 108 | 604, 113 | none |
+| a steady master, quiet link | 0.2, 0.1 | 0.1, 0.0 | none that matters |
+| a steady master, busy computers | 34, 9.4 | 15, 1.9 | yes |
+| a steady master, queues of up to 0.4 ms | 150, 54 | 98, 20 | yes |
+| a steady master, 0.2 ms on all packets for 5 s of 40 | 240, 74 | 239, 50 | little |
+| the same for 15 s of 40 | 295, 143 | 290, 127 | little |
+| a master slewed by +179 ppm, quiet link | 514, 97 | 363, 32 | yes |
+| the same, busy computers | 546, 99 | 260, 37 | yes |
+| a master slewed by -179 ppm, quiet link | 492, 92 | 489, 73 | little |
+| the same, 8 Delay_Reqs a second | 492, 92 | 161, 22 | yes |
+| the same, a Delay_Req every 8 s | 514, 96 | 571, 91 | worse at worst |
+| the same, no answers to Delay_Reqs | 514, 97 | 515, 97 | none |
+| the same, one Sync a second | 606, 107 | 545, 71 | little |
 | peer-to-peer ports | | | none: not used |
+
+A faster master is proved by its Syncs, a slower one only by Delay_Reqs, so
+how often the master lets its followers ask decides that.
 
 On a network of namespaces with real packets, two rounds of 300 s, `anyway ptp
 sys` was off by this much in the median: 159 µs before and 10 now with loaded
@@ -269,9 +286,11 @@ It costs processor time: 0.3 ms a second at 8 Syncs a second and 3.5 ms at
 on a busy laptop where 0.1.0-beta.9 took 5.2; not all of that is explained.
 
 The rule it is held to by the tests: never much worse than the line through
-all, 1.3 times its largest error and 20 µs. In 3000 random worlds of 200 s
-(slews, loads, lost answers, every interval of asking) it was more in three,
-by 3, 7 and 18 µs.
+all, that is, its largest error at most 1.3 times that one's and 20 µs, and
+its RMS error at most 1.3 times and 5 µs. In 8000 random worlds of 200 s that nothing
+was tuned on (masters that step, waver or are slewed; loads of every shape;
+Syncs and answers lost; Follow_Ups stamped late) the largest error never broke
+it, and the RMS once, by 0.3 µs.
 
 **The clock says how far off it probably is**, while it stays locked:
 `ClockStatus::time_error_ns`, the snapshot a real-time thread reads,
@@ -287,14 +306,14 @@ time since), and while the path is longer than it lately was.
 **It is an estimate and not a bound.** How much of the time the true error
 was within it, simulated:
 
-* a steady master, or one slewed or stepped with path delays measured each
-  second or two: 98 % or more, all but the one Sync it takes to see a step;
-* a slew with few or no fresh path delays: 88 % and more;
-* some seconds of load on the network during a slew: 85 % and more;
+* a steady master, or one slewed or stepped, on a network whose load does not
+  change: 98 % or more, all but the one Sync it takes to see a step;
+* a slew and seconds of load on the network together: 87 % and more; load
+  that begins in one direction and stays: 24 % at the worst;
 * 15 s of load in every 40: 80 %;
-* a master whose rate turns every 2 to 5 s: 56 % and more;
+* a master whose rate turns every 2 to 5 s: 76 % and more;
 * a queue that fills over a minute: 42 %;
-* a load that moves from one direction to the other: 4 to 36 %. Nothing in
+* a load that moves from one direction to the other: 1 to 23 %. Nothing in
   the packets shows it.
 
 A path that always takes longer one way than the other is never in it, and

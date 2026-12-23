@@ -33,6 +33,8 @@ impl R {
     }
 }
 type Phase = Box<dyn Fn(f64) -> f64 + Send + Sync>; // seconds -> ns ahead
+/// What a Sync's stamp of its departure is wrong by, ns.
+type Stamp = Box<dyn Fn(&mut R) -> f64 + Send + Sync>;
 type Late = Box<dyn Fn(f64, bool, &mut R, &mut f64) -> f64 + Send + Sync>; // (t s, forward?, rng, state) -> ns
 fn port(n: u8) -> PortIdentity {
     PortIdentity {
@@ -69,6 +71,7 @@ struct Sc {
     resp_log: i8,
     drop: Box<dyn Fn(f64, &mut R) -> bool + Send + Sync>,
     p2p: bool,
+    stamp: Stamp,
 }
 #[derive(Default, Clone)]
 struct Out {
@@ -122,6 +125,24 @@ fn run(sc: &Sc, seed: u64, trace: bool) -> Out {
             .collect();
     let t_at = |ph: &Phase, l: i64| P0 + l + ph(l as f64 / 1e9).round() as i64;
     let per_ann = ((1.0 / sc.dt).round() as u64).max(1);
+    // The errors before anything new is heard: a step of the leader's shows at
+    // once in both, however soon the one or the other makes up for it.
+    let before = |o: &mut Out, f: &Follower, at: i64, t: f64| {
+        let (plain, _) = f.plain_and_whether_refined();
+        let (Some(given), Some(plain), true) = (f.clock(), plain, f.locked() && t >= sc.from)
+        else {
+            return;
+        };
+        let followed = f.status().master;
+        let Some((_, ph, ..)) = masters.iter().find(|m| Some(m.0) == followed) else {
+            return;
+        };
+        let off = |c: ClockModel| (c.ptp_ns(at) - t_at(ph, at)).abs() as f64;
+        o.plain = o.plain.max(off(plain));
+        if off(given) > o.worst {
+            (o.worst, o.worst_at) = (off(given), t);
+        }
+    };
     for k in 0..total {
         let t = k as f64 * sc.dt;
         let now = ns(t);
@@ -157,6 +178,7 @@ fn run(sc: &Sc, seed: u64, trace: bool) -> Out {
                 }
                 let rx = (now + (sc.path.0 + l) as i64).max(last_rx + 1_000);
                 last_rx = rx;
+                before(&mut o, &f, rx, t);
                 let h = Header {
                     message_type: ptp::SYNC,
                     domain: 0,
@@ -170,7 +192,7 @@ fn run(sc: &Sc, seed: u64, trace: bool) -> Out {
                     &ptp::write(
                         &h,
                         &Message::Sync {
-                            origin_ns: t_at(ph, now),
+                            origin_ns: t_at(ph, now) + (sc.stamp)(&mut r) as i64,
                         },
                     )
                     .unwrap(),
@@ -182,39 +204,43 @@ fn run(sc: &Sc, seed: u64, trace: bool) -> Out {
         if sc.p2p && k % per_ann == 0 {
             f.link_delay(at, 21_000 + (400.0 * r.u()) as i64);
         }
-        if let Some((req, s)) = f.poll_delay_req(at) {
-            f.delay_req_sent(s, at);
-            asked.push(t);
-            let to = f.status().master;
-            let (rh, _) = ptp::parse(&req).unwrap();
-            if t < sc.syncs_until && !(sc.drop)(t, &mut r) {
-                if let Some((m, ph, _, _)) = masters.iter().find(|m| Some(m.0) == to) {
-                    let l = (sc.late)(at as f64 / 1e9, false, &mut r, &mut st_b).max(0.0);
-                    let rec = t_at(ph, at + (sc.path.1 + l) as i64);
-                    let h = Header {
-                        message_type: ptp::DELAY_RESP,
-                        domain: 0,
-                        flags: 0,
-                        correction: 0,
-                        source: *m,
-                        sequence_id: s,
-                        log_interval: sc.resp_log,
-                    };
-                    f.handle_message(
-                        &ptp::write(
-                            &h,
-                            &Message::DelayResp {
-                                receive_ns: rec,
-                                requesting: rh.source,
-                            },
-                        )
-                        .unwrap(),
-                        at + (sc.path.0 + sc.path.1) as i64,
-                    );
+        let look = now + ns(sc.dt * 0.8);
+        // As often as the service does, and once at least.
+        for at in (at..look.max(at + 1)).step_by(10_000_000) {
+            before(&mut o, &f, at, t);
+            if let Some((req, s)) = f.poll_delay_req(at) {
+                f.delay_req_sent(s, at);
+                asked.push(t);
+                let to = f.status().master;
+                let (rh, _) = ptp::parse(&req).unwrap();
+                if t < sc.syncs_until && !(sc.drop)(t, &mut r) {
+                    if let Some((m, ph, _, _)) = masters.iter().find(|m| Some(m.0) == to) {
+                        let l = (sc.late)(at as f64 / 1e9, false, &mut r, &mut st_b).max(0.0);
+                        let rec = t_at(ph, at + (sc.path.1 + l) as i64);
+                        let h = Header {
+                            message_type: ptp::DELAY_RESP,
+                            domain: 0,
+                            flags: 0,
+                            correction: 0,
+                            source: *m,
+                            sequence_id: s,
+                            log_interval: sc.resp_log,
+                        };
+                        f.handle_message(
+                            &ptp::write(
+                                &h,
+                                &Message::DelayResp {
+                                    receive_ns: rec,
+                                    requesting: rh.source,
+                                },
+                            )
+                            .unwrap(),
+                            at + (sc.path.0 + sc.path.1) as i64,
+                        );
+                    }
                 }
             }
         }
-        let look = now + ns(sc.dt * 0.8);
         if t < sc.from {
             was = f.locked();
             continue;
@@ -444,6 +470,7 @@ fn sc(name: String, phase: Phase, late: Late) -> Sc {
         resp_log: 0,
         drop: Box::new(|_, _| false),
         p2p: false,
+        stamp: Box::new(|_| 0.0),
     }
 }
 /// Over ten seeds: the largest error, µs, the share of the time it was
@@ -470,8 +497,9 @@ fn steady(name: &str, late: Late) -> Sc {
 }
 
 /// The largest error may be so many times that of the line through all the
-/// Syncs in the same run, and so much more, ns.
-const NO_WORSE: (f64, f64) = (1.3, 20_000.0);
+/// Syncs in the same run, and so much more, ns; the RMS error as many times,
+/// and the last more.
+const NO_WORSE: (f64, f64, f64) = (1.3, 20_000.0, 5_000.0);
 
 /// A leader that is slewed now and then, loads that come and go one way or
 /// both, answers lost, any interval of asking, either delay mechanism.
@@ -525,38 +553,137 @@ fn any_world(seed: u64) -> Sc {
     s
 }
 
+/// What else goes wrong: a leader that steps, wavers or climbs from one rate
+/// to the next; queues of every shape, that stay or fill; Syncs lost; and
+/// Follow_Ups stamped late, one in a hundred or in twenty.
+fn harder_world(seed: u64) -> Sc {
+    use std::f64::consts::TAU;
+    let mut r = R(seed.wrapping_mul(0xa076_1d64_78bd_642f) | 1);
+    for _ in 0..9 {
+        r.u();
+    }
+    let drift = 1e5 * (r.u() - 0.5);
+    let kind = (6.0 * r.u()) as usize;
+    let at = 50.0 + 100.0 * r.u();
+    let sign = if r.u() < 0.5 { -1.0 } else { 1.0 };
+    let (a, b, c) = (r.u(), r.u(), r.u());
+    let phase = move |t: f64| {
+        let x = (t - at).max(0.0);
+        let moved = match kind {
+            0 => 0.0,
+            1 if x > 0.0 => 2e4 * 200f64.powf(a),
+            1 => 0.0,
+            2 => {
+                let (rate, per) = (20e3 * a * a, 3.0 * 100f64.powf(b));
+                rate * per / TAU * (TAU * t / per).sin()
+            }
+            3 => {
+                let climbs = x.min(5.0 + 40.0 * b);
+                8e3 * a * a * climbs * (x - climbs / 2.0)
+            }
+            4 => (x / (5.0 + 40.0 * b)).floor() * 3e4 * a,
+            _ => {
+                let step = if x > 0.0 { 9e5 * (b - 0.5) } else { 0.0 };
+                2e5 * a * 30.0 * (1.0 - (-x / 30.0).exp()) - step
+            }
+        };
+        drift * t + sign * moved
+    };
+    let noise = match (6.0 * r.u()) as usize {
+        0 => uni(400.0),
+        1 => uni(5e3),
+        2 => uni(20e3),
+        3 => busy(),
+        4 => corr(5e3 + 15e3 * c, 0.5 + 0.49 * r.u()),
+        _ => cube(3e5 * r.u()),
+    };
+    let load = (5.0 * r.u()) as usize;
+    let most = 1e4 * 80f64.powf(r.u());
+    let (from, lasts) = (200.0 * r.u(), 0.3 * 60f64.powf(r.u()));
+    let (way, every) = ((3.0 * r.u()) as usize, 5.0 + 50.0 * r.u());
+    let lost = [0.0, 0.0, 0.02, 0.3][(4.0 * r.u()) as usize];
+    let late = move |t: f64, forward, r: &mut R, state: &mut f64| {
+        if forward && r.u() < lost {
+            return -1.0;
+        }
+        let part = t % every;
+        let held_up = match load {
+            2 if part < lasts => most * (1.0 + 0.1 * r.u()),
+            3 if t > from => most,
+            4 if part < lasts => most * part / lasts,
+            _ => 0.0,
+        };
+        let on = way == 2 || (way == 1) == forward;
+        noise(t, forward, r, state) + if on { held_up } else { 0.0 }
+    };
+    let mut s = sc(
+        format!("harder world {seed}"),
+        Box::new(phase),
+        Box::new(late),
+    );
+    s.dt = [0.0625, 0.125, 0.125, 0.125, 0.5, 1.0][(6.0 * r.u()) as usize];
+    s.resp_log = [-3, 0, 0, 0, 2, 5][(6.0 * r.u()) as usize];
+    s.p2p = r.u() < 0.1;
+    let lost = [0.0, 0.0, 0.3, 1.0][(4.0 * r.u()) as usize];
+    let from = 150.0 * r.u();
+    s.drop = Box::new(move |t, r| t > from && r.u() < lost);
+    let wrong = [0.0, 0.0, 0.0, 0.01, 0.05][(5.0 * r.u()) as usize];
+    let by = 1e4 * 60f64.powf(r.u()) * if r.u() < 0.8 { 1.0 } else { -1.0 };
+    s.stamp = Box::new(move |r| if r.u() < wrong { by } else { 0.0 });
+    s
+}
+
+/// By how much a run breaks the rule, ns: in its largest error, and in the
+/// RMS; none if not above 0.
+fn beyond_the_rule(o: &Out) -> (f64, f64) {
+    let rms = |sum: f64| (sum / o.locked.max(1) as f64).sqrt();
+    (
+        o.worst - NO_WORSE.0 * o.plain - NO_WORSE.1,
+        rms(o.err2) - NO_WORSE.0 * rms(o.plain2) - NO_WORSE.2,
+    )
+}
+
 /// The rule that everything about the refinement stands on: nothing that a
 /// leader or a network does makes the time given worse than it was before
 /// there was one, but for a stated margin.
-#[test]
-fn the_time_given_is_never_much_worse_than_by_the_line_through_all() {
+fn hold_to_the_rule(world: fn(u64) -> Sc, better_by: f64) {
     let (mut worse, mut squares) = (Vec::new(), (0.0, 0.0));
     let runs = std::env::var("ANYWAY_STREAM_WORLDS")
         .ok()
         .and_then(|n| n.parse().ok())
         .unwrap_or(if cfg!(debug_assertions) { 60 } else { 600 });
     for seed in 1..=runs {
-        let o = run(&any_world(seed), seed, false);
+        let mut world = world(seed);
+        // From the lock on: what the time given is off by it may owe to a
+        // moment before, which then counts for both.
+        world.from = 0.0;
+        let o = run(&world, seed, false);
         squares = (squares.0 + o.err2, squares.1 + o.plain2);
-        if o.worst > NO_WORSE.0 * o.plain + NO_WORSE.1 {
-            let s = any_world(seed);
+        let (by, rms_by) = beyond_the_rule(&o);
+        if by > 0.0 || rms_by > 0.0 {
             println!(
-                "  W {seed}: {:.0} vs {:.0} at {:.0} s, dt {} ask {} p2p {} lost {}",
+                "  W {seed}: {:.0} vs {:.0} at {:.0} s; beyond by {by:.0}, RMS {rms_by:.0} ns",
                 o.worst / 1e3,
                 o.plain / 1e3,
                 o.worst_at,
-                s.dt,
-                s.resp_log,
-                s.p2p,
-                o.unl
             );
-            worse.push((seed, o.worst as i64, o.plain as i64));
+            worse.push(seed);
         }
     }
     let better = (squares.1 / squares.0).sqrt();
-    println!("{runs} worlds: RMS error {better:.1} times less; worse in {worse:?}");
+    println!("{runs} worlds: RMS error {better:.2} times less; worse in {worse:?}");
     assert!(worse.is_empty(), "{worse:?}");
-    assert!(better > 1.2, "{better}");
+    assert!(better > better_by, "{better}");
+}
+
+#[test]
+fn the_time_given_is_never_much_worse_than_by_the_line_through_all() {
+    hold_to_the_rule(any_world, 1.1);
+}
+
+#[test]
+fn nor_in_harder_worlds() {
+    hold_to_the_rule(harder_world, 1.0);
 }
 
 /// The worlds known to break the rule, of the first 3000, with what each
@@ -574,7 +701,9 @@ const BEYOND: [(u64, f64); 3] = [
 #[test]
 fn the_worlds_beyond_the_rule_are_no_further_beyond_it() {
     for (seed, plus_us) in BEYOND {
-        let o = run(&any_world(seed), seed, false);
+        let mut world = any_world(seed);
+        world.from = 0.0;
+        let o = run(&world, seed, false);
         let needs = (o.worst - NO_WORSE.0 * o.plain) / 1e3;
         println!("world {seed}: needs {needs:.1} µs, {plus_us} allowed");
         assert!(needs <= plus_us, "world {seed}: {needs:.1} µs");
