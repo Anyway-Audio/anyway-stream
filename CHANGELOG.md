@@ -13,6 +13,13 @@ under them and stay as written.
 
 ## Unreleased
 
+### Fixed: old audio after a restart
+
+- `anyway-stream`: after a sender restarted and went on at the same
+  timestamps, a late packet from before its first could make up to one
+  packet of the old stream's audio readable, on the same channels (44
+  frames in the case found). It now reads as lost.
+
 ### Added: only the channels that are used
 
 - `anyway-stream`: a received stream may keep only the channels a program
