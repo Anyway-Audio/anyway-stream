@@ -13,6 +13,46 @@ under them and stay as written.
 
 ## Unreleased
 
+## Anyway Stream 0.1.0-beta.11 (2026-12-23)
+
+`anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge` and
+`anyway-cli` 0.1.0-beta.11. The Mac card crates stay at
+`anyway-card-layout` 0.1.0-alpha.6 and `anyway-card` 0.1.0-alpha.7. This
+release requires Anyway Base's 0.1.0-beta.12 of its crates, or any later
+0.1.
+
+What is in it:
+
+- Sound passed on: a received stream's channels can be sent on as they
+  arrive (relay on lanes).
+- Only the channels that are used take memory, and a channel that is let go
+  of gives its memory back.
+- Playing a stream takes a quarter to a half of the processor time, with
+  the same bits.
+- Channels can be added or let go of while a stream plays, with nothing
+  allocated or waited for on the receive and play threads, and a playout
+  delay comes down without a gap.
+- Security: answers of a DNS server are checked by number and question, and
+  a forged ICMP message can no longer make a stream go in fragments.
+- More of IEEE 1588 and ST 2059-2.
+
+Moving from 0.1.0-beta.10:
+
+- **Breaking** (library, `anyway-stream`): `log_min_pdelay_req_interval` of
+  `PtpConfig` and `ClockConfig` is an `Option<i8>`, `None` for the profile's
+  default. Change `-3` to `Some(-3)` where you set it, and `None` where you
+  want the profile's own rate (see the entry on IEEE 1588 and ST 2059-2).
+  It is the only entry marked Breaking in this release, and `cargo
+  semver-checks` against 0.1.0-beta.10 reports no break at all (it did not
+  flag this one). `RavennaEvent` is `#[non_exhaustive]`, so its new
+  variants (`ServerUnreachable`, `ServerReachable`) are no break.
+- Under ST 2059-2 with peer delay, Pdelay_Reqs go 8 times a second by
+  default where they went once; set `log_min_pdelay_req_interval` to change
+  it.
+- Streams are sent with the DF bit not set by default now: a router may cut
+  a packet its next link does not take, where it used to drop it. Read the
+  Security entry on fragments below.
+
 ### Changed: playing a stream takes a quarter to a half of the processor time
 
 `anyway-stream` (the resampler, so capturing from a sound card too) and
@@ -132,7 +172,7 @@ a DNS server; browsing by multicast DNS is not concerned).
   block the card missed) raised it by up to 1.9 dB for 10 ms. The first of
   the two is now silent there at once, and the second alone takes over.
 
-### Fixed: nobody on the network can make a stream go in fragments (Linux)
+### Security: nobody on the network can make a stream go in fragments (Linux)
 
 `anyway-stream`, and so `send` and `card`.
 
