@@ -607,10 +607,16 @@ pub enum NotServing {
 /// sample at 48 kHz.
 const UNCERTAIN_NS: i64 = 10_000;
 
+/// How long a time must have been given before it is said to be off: the
+/// first seconds of a lock are uncertain by nature.
+const USUAL_AFTER_NS: i64 = 5_000_000_000;
+
 /// When the master's Syncs say that the time followed is off, for
 /// [`PtpEvent::TimeUncertain`]: not when they are only noisy.
 #[derive(Debug, Clone, Copy, Default)]
 struct Certainty {
+    /// Local time since which there is a time.
+    since_ns: Option<i64>,
     /// What the error stated usually is, ns, slowly followed; `None` before
     /// the first.
     usual_ns: Option<f64>,
@@ -621,12 +627,15 @@ struct Certainty {
 impl Certainty {
     /// By the error estimated and how far off the time is if the latest Syncs
     /// are right ([`Follower::astray_ns`]).
-    fn judge(&mut self, error_ns: Option<i64>, astray_ns: i64) -> Option<PtpEvent> {
+    fn judge(&mut self, now_ns: i64, error_ns: Option<i64>, astray_ns: i64) -> Option<PtpEvent> {
         let Some(error_ns) = error_ns else {
             // No time given: what was said of it is over, unsaid.
             *self = Certainty::default();
             return None;
         };
+        if now_ns.saturating_sub(*self.since_ns.get_or_insert(now_ns)) < USUAL_AFTER_NS {
+            return None;
+        }
         let usual = *self.usual_ns.get_or_insert(error_ns as f64);
         if let Some(worst_ns) = &mut self.worst_ns {
             *worst_ns = error_ns.max(*worst_ns);
@@ -3011,7 +3020,7 @@ impl OrdinaryClock {
             _ => None,
         };
         let astray = self.follower.astray_ns().unwrap_or(0);
-        if let Some(event) = self.certainty.judge(error, astray) {
+        if let Some(event) = self.certainty.judge(now_ns, error, astray) {
             self.push(now_ns, event);
         }
     }
@@ -3890,28 +3899,32 @@ mod tests {
     /// is no longer given.
     #[test]
     fn a_time_much_less_certain_than_usual_is_said_once_and_when_it_is_over() {
+        const AT: i64 = 2 * USUAL_AFTER_NS;
         let mut c = Certainty::default();
+        // Just locked.
+        assert_eq!(c.judge(0, Some(90_000), 40_000), None);
         for _ in 0..100 {
-            assert_eq!(c.judge(Some(6_000), 0), None);
+            assert_eq!(c.judge(AT, Some(6_000), 0), None);
         }
-        assert_eq!(c.judge(Some(23_000), 9_000), None);
-        let said = c.judge(Some(40_000), 17_000);
+        assert_eq!(c.judge(AT, Some(23_000), 9_000), None);
+        let said = c.judge(AT, Some(40_000), 17_000);
         assert_eq!(said, Some(PtpEvent::TimeUncertain { error_ns: 40_000 }));
-        assert_eq!(c.judge(Some(60_000), 27_000), None);
+        assert_eq!(c.judge(AT, Some(60_000), 27_000), None);
         // Not yet: the estimate is still high.
-        assert_eq!(c.judge(Some(30_000), 0), None);
+        assert_eq!(c.judge(AT, Some(30_000), 0), None);
         let over = PtpEvent::TimeCertain {
             error_ns: 8_000,
             worst_ns: 60_000,
         };
-        assert_eq!(c.judge(Some(8_000), 0), Some(over));
+        assert_eq!(c.judge(AT, Some(8_000), 0), Some(over));
 
         let mut noisy = Certainty::default();
-        assert!((0..500).all(|n| noisy.judge(Some(130_000 + n * 1_000), 0).is_none()));
+        noisy.judge(0, Some(130_000), 0);
+        assert!((0..500).all(|n| noisy.judge(AT, Some(130_000 + n * 1_000), 0).is_none()));
 
-        c.judge(Some(90_000), 40_000);
-        assert_eq!(c.judge(None, 0), None);
-        assert_eq!(c.judge(Some(90_000), 0), None);
+        c.judge(AT, Some(90_000), 40_000);
+        assert_eq!(c.judge(AT, None, 0), None);
+        assert_eq!(c.judge(AT, Some(90_000), 0), None);
     }
 
     const TICK_NS: i64 = 5_000_000;
