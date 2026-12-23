@@ -36,7 +36,7 @@ fuzz_target!(|data: &[u8]| {
         ClockConfig::preferred(DOMAIN, identity, 100, 128)
     };
     config.delay_mechanism = Some(DelayMechanism::P2P);
-    config.log_min_pdelay_req_interval = ((mode >> 1) % 6) as i8;
+    config.log_min_pdelay_req_interval = Some(((mode >> 1) % 6) as i8);
     // Under IEEE 1588's P2P default profile, with its port values drawn
     // (out of range ones included: the clock holds them to their ranges).
     if mode & 0x80 != 0 {

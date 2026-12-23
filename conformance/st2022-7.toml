@@ -30,7 +30,7 @@ answer = "https://github.com/Anyway-Audio/anyway-stream/issues"
 
 [[identification]]
 item = "Implementation and version"
-answer = "Anyway Stream 0.1.0-beta.10: the `anyway` command and the `anyway-stream` library"
+answer = "Anyway Stream 0.1.0-beta.11: the `anyway` command and the `anyway-stream` library"
 
 [[identification]]
 item = "Systems"
@@ -127,8 +127,8 @@ id = "7-B"
 level = "may"
 feature = "Class B: up to 50 ms"
 answer = "partial"
-evidence = ["test:a_leg_late_beyond_the_bound_but_within_the_ring_still_repairs"]
-note = "`--redundancy-class b`. The merging of the legs is tested 50 ms apart in simulation; no test plays a stream so"
+evidence = ["test:legs_50_ms_apart_play_through_a_cut_of_the_faster_in_class_b_only"]
+note = "`--redundancy-class b`. Played on one machine with one leg 50 ms behind and the other cut for 0.4 s; the test reads at the class's delay by itself, and none is timed by PTP"
 
 [[section.statement]]
 id = "7-C"

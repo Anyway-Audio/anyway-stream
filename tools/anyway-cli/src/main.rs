@@ -702,7 +702,7 @@ enum Command {
         /// Declare how the channels group, in an a=fmtp line (SMPTE ST
         /// 2110-30 clause 6.2.2): grouping symbols separated by commas,
         /// first channel first, covering every channel: M (mono), DM (dual
-        /// mono), ST (stereo), LtRt, 51, 71, 222, SGRP, or Unn for nn
+        /// mono), ST (stereo), LtRt, 51, 71, 222, SGRP, AES3 (AM824 only), or Unn for nn
         /// channels of no defined group (U01 to U64). For example ST, or
         /// 51,ST for 8 channels. Not declared by default (receivers then
         /// take every channel as undefined)

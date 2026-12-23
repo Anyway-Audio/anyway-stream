@@ -128,6 +128,13 @@ under them and stay as written.
   AES67 7.5's limit. After one it goes on from three quarters of the limit
   back, not from the limit itself, so that the next wake is not late too.
 
+### Added: the AES3 channel group
+
+- A channel order can have `AES3`, the group SMPTE ST 2110-31 adds for one
+  AES3 signal, PCM or not, on an AM824 stream; on any other it is refused.
+  It was refused on every stream, and a description that had it was read
+  as having no channel order. Needs Anyway Base 0.1.0-beta.12.
+
 ### Added: closer to IEEE 1588 and SMPTE ST 2059-2
 
 `anyway-stream` and the `anyway` command. Without

@@ -10,6 +10,9 @@
 //!
 //! `ANYWAY_STREAM_PTP_TESTS=1 cargo test -p anyway-stream --features test-hooks --test ptp_master -- --ignored --nocapture`
 //!
+//! On a busy machine add `--release`, as CI does on Linux: without it, reading
+//! 60 subframes of AES3 takes longer than the 125 µs between two packets.
+//!
 //! With `ANYWAY_STREAM_PTP_TESTS=1` a test fails, never skips, if the two
 //! processes cannot hear each other (no loopback multicast, say).
 //!
@@ -1057,6 +1060,11 @@ fn every_level_is_sent_and_received_exact_when_timed_by_st_2059_2_ptp() {
 /// SMPTE ST 2110-31, timed by PTP as the levels of ST 2110-30 above are:
 /// AM824 at level A's 48 kHz and 1 ms and at level AX's other rates, with
 /// two subframe sequences and with the most of the row.
+///
+/// Left out on Windows in a build without optimisation, each said there: the
+/// corners with 360 subframes a packet or more (60 channels at 48 kHz and
+/// 125 µs, 30 at 96 kHz), which such a build takes 188 µs a packet to read
+/// (an optimised one 15 µs). CI runs them on Linux, optimised.
 #[test]
 #[ignore = "two processes serving PTP on loopback; set ANYWAY_STREAM_PTP_TESTS=1 and pass --ignored"]
 fn am824_is_sent_and_received_exact_when_timed_by_st_2059_2_ptp() {
@@ -1182,6 +1190,12 @@ fn exact_when_timed_by_st_2059_2_ptp(base: u16, net: u8, corners: &[Corner], twi
         for channels in counts {
             let at = format!("level {level}, {rate} Hz, {packet_us} µs, {channels} ch");
             let frames = send_session::frames_for_packet_time(rate, packet_us).unwrap();
+            let subframes = frames as usize * usize::from(channels);
+            let am824 = matches!(encoding, Encoding::Am824);
+            if cfg!(all(windows, debug_assertions)) && am824 && subframes >= 360 {
+                eprintln!("LEFT OUT: {at}: a build without optimisation cannot keep up; --release");
+                continue;
+            }
             let mut send = SendConfig::new(format!("level {level}"), channels);
             send.destination = Some(Ipv4Addr::new(239, 69, net, group));
             group += 1;
