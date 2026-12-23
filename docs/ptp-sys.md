@@ -316,8 +316,8 @@ a reading (the follower lost its lock or its leader).
   departure stamps of its Delay_Reqs, taken by the program around the
   send: measured between two processes on loopback, 1 to 3 µs typical,
   rarely 35 µs (`ptp_service`'s module documentation). The time is read
-  from the fastest packets both ways while that is shown right
-  ([how-it-works.md](how-it-works.md)). The system clock
+  from all the packets, and moved towards what the fastest say as far as
+  that is justified ([how-it-works.md](how-it-works.md)). The system clock
   should be expected within a few to tens of microseconds of the leader,
   and worse on a USB network adapter or Wi-Fi, where the stamp is taken
   after the adapter's own queueing. These figures are not measured with

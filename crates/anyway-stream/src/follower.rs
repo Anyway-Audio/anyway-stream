@@ -58,6 +58,9 @@ const CORRECTED_AT_ONCE_NS: i64 = 20_000;
 /// millisecond and nothing is wrong meanwhile; here what is left is the
 /// clock's error.
 const CORRECTION_RATE: f64 = 500e-6;
+/// How often the time followed is worked out while no packet comes: what the
+/// last ones prove changes by 200 ppm of the time, 10 µs in this.
+const STEERED_EVERY_NS: i64 = 50_000_000;
 /// What the time followed may differ in rate from the line through all, so
 /// that a fifth of that is left for the correction.
 const RATE_APART: f64 = 400e-6;
@@ -1289,8 +1292,9 @@ pub struct Status {
     /// Whether the Syncs since then were refused, being too far from the
     /// time given: the master's time has stepped, or its stamps are wrong.
     pub refusing_syncs: bool,
-    /// Whether the time given is by the fastest packets, shown right by the
-    /// latest, or by the line through all of 16 s.
+    /// Whether the time given is moved from that of the line through all the
+    /// Syncs of 16 s towards that by the fastest packets (E2E ports, while
+    /// the master answers).
     pub refined: bool,
     /// Scatter of Sync arrivals around the fit (RMS). This is the timestamp
     /// noise the fit averages away, not the error of the clock itself.
@@ -1908,6 +1912,8 @@ pub struct Follower {
     refined: refine::Refined,
     /// The time given while locked, from the two.
     given: Option<Correcting>,
+    /// When it was last worked out what it should be.
+    steered_ns: i64,
     /// How far it may be from that of the line through all.
     bounds: bounds::Bounds,
     /// The master's rate by the line through all, every [`WINDOW_NS`], and
@@ -2085,6 +2091,7 @@ impl Follower {
             fit: None,
             refined: refine::Refined::default(),
             given: None,
+            steered_ns: 0,
             bounds: bounds::Bounds::default(),
             rates: VecDeque::new(),
             rate_noted_ns: 0,
@@ -3374,6 +3381,7 @@ impl Follower {
     /// packets come: a sender whose time jumped by 0.5 ms would send four
     /// packets of 125 µs at once, or none for as long.
     fn steer(&mut self, now_ns: i64) {
+        self.steered_ns = now_ns;
         self.move_on(now_ns);
         let Some(to) = self.followed(now_ns).filter(|_| self.locked()) else {
             self.given = None;
@@ -3576,9 +3584,13 @@ impl Follower {
             }
         }
         self.now_ns = self.now_ns.max(now_local_ns);
-        // The refinement may have lost its proof since the last Sync.
-        if self.given.is_some() {
+        // What the packets prove wears off with time, slowly; a correction
+        // goes on at every call.
+        if now_local_ns.saturating_sub(self.steered_ns) >= STEERED_EVERY_NS && self.given.is_some()
+        {
             self.steer(now_local_ns);
+        } else {
+            self.move_on(now_local_ns);
         }
         self.count_missing(now_local_ns);
         self.master.as_ref()?;

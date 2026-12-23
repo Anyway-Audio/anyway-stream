@@ -84,21 +84,30 @@ under them and stay as written.
   a file that is not in the repository. It does not check headings
   (`#...`) or addresses outside the repository.
 
-### Changed: PTP time is taken from the fastest packets while that is proved right
+### Changed: PTP time is moved towards what the fastest packets say
 
 `anyway-stream`, the `anyway` command and everything that follows PTP: this
-moves the time a follower gives, so also the media clock. How and how well:
-`docs/how-it-works.md`. The figures are simulated.
+moves the time a follower gives, so also the media clock. How, how far and how
+well: `docs/how-it-works.md`. The figures are simulated.
 
-- **Fixed: "locked" while wrong.** When the master's clock was slewed (its
-  NTP client setting it), the time followed was up to 0.5 ms wrong at
-  179 ppm, over 10 µs for 31 s, with nothing said. On a quiet link at 8
-  Syncs a second it is now 68 µs, and 4 µs RMS where it was 92.
-- The time was early by half of the average queueing on the way (150 µs on
-  loaded 100 Mbit/s links). It is not while the refined line is used.
+- The time was early by half of the average queueing on the way. With queues
+  of up to 0.4 ms it is off by 20 µs RMS where it was 54, and between busy
+  computers by 1.9 where it was 9.4. On a quiet link nothing changes.
+- When a master's clock is slewed (its NTP client setting it) the time followed
+  falls behind, up to 0.5 ms at 179 ppm. A master made faster is now followed
+  better (32 µs RMS, 97 before), one made slower only if it lets its followers
+  send 8 Delay_Reqs a second (22, 92 before).
+- It is never much worse than before, by construction: the time is moved only
+  by what queues explain, and further only as far as packets prove it wrong.
+- **Fixed: "locked" with nothing said while wrong**, by the estimated error
+  below.
 - Without fresh answers to Delay_Reqs, and on peer-to-peer ports, the time is
   what it was. The lock is claimed and withdrawn as before in every case.
-- A correction of more than 20 µs goes out at 500 ppm at most, not at once.
+- A correction of more than 20 µs goes out at 500 ppm at most, not at once, and
+  is not in the rate of the clock given.
+- A clock that takes over from its master goes on within 5 ppm of the median of
+  the rates it measured in the two minutes before, not at that of a line
+  through a step or a slew.
 - A Delay_Req may be sent early, once between two that are due. The mean
   interval stays the master's.
 - **Added:** the estimated error of the time followed:
