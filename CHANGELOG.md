@@ -47,10 +47,26 @@ under them and stay as written.
   `aes67.announce-timeout` still switch together. A mix of them is refused
   with the two settings that work.
 
-## Anyway Stream 0.1.0-beta.8 (2026-12-22)
+### Fixed: links in the documents
+
+- `docs/COMMAND.md` and `anyway --help` pointed to
+  `docs/design/conformance.md`, which is in Anyway Base, not here. They
+  now point to `docs/conformance/README.md`, which lists each departure
+  with its switch; COMMAND.md links to the design in Anyway Base too.
+- CI: `scripts/check-doc-links.py` fails when a Markdown file links to
+  a file that is not in the repository. It does not check headings
+  (`#...`) or addresses outside the repository.
+
+## Anyway Stream 0.1.0-beta.9 (2026-12-22)
+
+0.1.0-beta.8 was tagged and never released: its installer test failed on
+macOS in the release run, so no file was built for a release page and
+nothing was published to crates.io. This release is what it was to be,
+with the release run mended; "Moving from 0.1.0-beta.7" below is the
+whole of it.
 
 `anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge` and
-`anyway-cli` 0.1.0-beta.8. The Mac card crates stay as they are
+`anyway-cli` 0.1.0-beta.9. The Mac card crates stay as they are
 (`anyway-card-layout` 0.1.0-alpha.5, `anyway-card` 0.1.0-alpha.6).
 `anyway-stream-proto`, `anyway-dns` and `anyway-ptp-servo` are not
 released from here any more: this release requires Anyway Base's
@@ -372,6 +388,20 @@ refused grandmaster in its notes).
   SDPoker at a pinned commit, in a container; in CI. It finds nothing,
   but that L24 at 44.1 kHz is outside ST 2110-30, which is so.
 
+### Fixed: the release run
+
+- `scripts/test-install-attestation.sh` left a variable of one case set
+  for the next on macOS's `/bin/sh`, so its case for a tag that is not
+  on `main` failed there, and with it the release run of 0.1.0-beta.8.
+  Each case now starts clean. `scripts/install.sh` itself is unchanged.
+- The Mac command of a release is built on an Intel Mac of GitHub's, for
+  Apple silicon, and tried on an Apple silicon Mac before the release is
+  made: GitHub started hardly any Apple silicon Mac on 2026-12-22. One
+  line of `release.yml` switches back. The publish run has the same
+  choice as an input, `mac_runner`.
+- The release build uses the toolchain `release.yml` pins, not the
+  `stable` of `rust-toolchain.toml`.
+
 ### Added: a download can be checked against who built it
 
 - Every file of a release, and its `SHA256SUMS`, now has a build attestation (GitHub artifact
@@ -577,6 +607,12 @@ returns an `AtPhc`.
 - Documented: a figure given with `--utc-offset` stays, so after a leap
   second `sys` leaves the system clock 1 s off UTC until run again with
   the new figure.
+
+## Anyway Stream 0.1.0-beta.8 (2026-12-22, never released)
+
+Tagged, never released, because its installer test failed on macOS;
+nothing was published. The tag `v0.1.0-beta.8` stays, with no release
+page and no crate. Its changes are those of 0.1.0-beta.9 above.
 
 ## Anyway Stream 0.1.0-beta.7 and the crates released with it (2026-12-21)
 
