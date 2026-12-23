@@ -713,7 +713,10 @@ impl Mixer {
         // feeds before it, which fade out on them as it fades in. Until
         // then they keep them, and they keep them for good if it never
         // plays, or is removed before it sounds. An earlier feed that has
-        // not started yet has nothing to fade: it is silent there at once.
+        // not started yet has nothing to fade: it is silent there at once,
+        // as is one that starts in this very block. Fading in and out at
+        // once, it would add up to a quarter of its level to the two
+        // feeds that cross over.
         for index in 0..self.feeds.len() {
             let (earlier, rest) = self.feeds.split_at_mut(index);
             let feed = &mut rest[0];
@@ -724,7 +727,7 @@ impl Mixer {
                 for output in 0..other.output_taken.len() {
                     if other.map[output].is_some() && feed.map[output].is_some() {
                         other.output_taken[output] = true;
-                        if !other.started {
+                        if !other.started || other.level == 0 {
                             other.output_levels[output] = 0;
                         }
                     }
@@ -1187,6 +1190,46 @@ mod tests {
             bench.out[0] == alone.out[0],
             "the earlier feed was heard on an output already taken from it"
         );
+    }
+
+    /// Two changes of one stream's map whose feeds start in the same block
+    /// (measured in Anyway Route on a busy machine: 1.25 of the level).
+    #[test]
+    fn two_feeds_that_start_in_one_block_do_not_swell() {
+        let mut bench = Bench::new(1);
+        bench.add(1, 1000.0, 0.5, 1, vec![Some(0)]);
+        bench.run(SETTLED);
+        let from = bench.out[0].len() - BLOCK;
+        bench.add(2, 1000.0, 0.5, 1, vec![Some(0)]);
+        bench.add(3, 1000.0, 0.5, 1, vec![Some(0)]);
+        bench.run(SETTLED + 20);
+        let out = &bench.out[0][from..];
+        let highest = out.iter().fold(0.0f32, |p, s| p.max(s.abs()));
+        assert!(highest < 0.505, "the 0.5 tone swells to {highest}");
+        assert_no_gap(&bench.out[0], from, 0.49);
+        let step = largest_step(out);
+        assert!(step < 1.05 * tone_step(1000.0, 0.5), "a step of {step}");
+    }
+
+    /// The first of them is not heard at all where the second takes it, and
+    /// is whole on the output only it has.
+    #[test]
+    fn a_feed_taken_in_the_block_it_starts_is_unheard_there_only() {
+        let mut bench = Bench::new(2);
+        bench.add(1, 1000.0, 0.5, 1, vec![Some(0), Some(0)]);
+        bench.add(2, 2000.0, 0.5, 1, vec![Some(0), None]);
+        // Feed 1 alone on output 2 is what it would be with no feed 2.
+        bench.run(SETTLED + 20);
+        let mut alone = Bench::new(2);
+        alone.add(1, 1000.0, 0.5, 1, vec![Some(0), Some(0)]);
+        alone.run(SETTLED + 20);
+        assert!(bench.out[1] == alone.out[1], "output 2 changed");
+        // And output 1 is what feed 2 alone would be.
+        let mut second = Bench::new(2);
+        second.add(2, 2000.0, 0.5, 1, vec![Some(0), None]);
+        second.run(SETTLED + 20);
+        assert!(bench.out[0] == second.out[0], "feed 1 is heard on output 1");
+        assert_no_gap(&bench.out[0], bench.out[0].len() - 10 * BLOCK, 0.49);
     }
 
     #[test]

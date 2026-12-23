@@ -13,6 +13,15 @@ under them and stay as written.
 
 ## Unreleased
 
+### Fixed: two feeds that start at once on one output no longer swell
+
+`anyway-stream-audio`, the mixer.
+
+- Two feeds that began to sound in the same block on an output another feed
+  was playing (two map changes of one stream in quick succession, or after a
+  block the card missed) raised it by up to 1.9 dB for 10 ms. The first of
+  the two is now silent there at once, and the second alone takes over.
+
 ### Fixed: nobody on the network can make a stream go in fragments (Linux)
 
 `anyway-stream`, and so `send` and `card`.
