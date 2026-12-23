@@ -112,7 +112,7 @@ dependencies and MSRV only),
 line of their own, starting at 0.1.0-beta.8. They are not published from
 this repository any more, and their trusted publishers on crates.io name
 that repository. The crates here require them by an ordinary requirement
-(`"0.1.0-beta.10"`: that version or any later 0.1), never `=`, so a
+(`"0.1.0-beta.11"`: that version or any later 0.1), never `=`, so a
 release of Anyway Base needs no release and no pin change here;
 `Cargo.lock` takes a newer one when `cargo update` or Dependabot moves
 it. A release here needs every Anyway Base version it requires to be on
