@@ -15,7 +15,7 @@ use windows_sys::Win32::NetworkManagement::IpHelper::{
 };
 use windows_sys::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
 
-use crate::net::{windows_adapter_kind, AdapterFacts, LinkKind};
+use crate::net::{windows_adapter_kind, windows_link_up, AdapterFacts, LinkKind};
 
 /// Text of a null-terminated UTF-16 string; empty for a null pointer.
 ///
@@ -107,6 +107,29 @@ pub(crate) fn link_kind(address: Ipv4Addr) -> LinkKind {
         Ok(Some(kind)) => kind,
         Ok(None) => LinkKind::Absent,
         Err(()) => LinkKind::Unknown,
+    }
+}
+
+/// Whether the adapter holding `address` has a link
+/// ([`crate::link::link_up`]): its `OperStatus`, and the hardware flag of
+/// `GetIfEntry2`. `Some(false)` when no adapter holds it. Reads only.
+pub(crate) fn link_up(address: Ipv4Addr) -> Option<bool> {
+    let read = with_adapter(address, |a| {
+        // SAFETY: `a` is an entry of a list `GetAdaptersAddresses` wrote;
+        // the row is a plain struct of numbers, for which zero is valid.
+        let hardware = unsafe {
+            let mut row: MIB_IF_ROW2 = std::mem::zeroed();
+            row.InterfaceLuid = a.Luid;
+            row.InterfaceIndex = a.Anonymous1.Anonymous.IfIndex;
+            (GetIfEntry2(&mut row) == NO_ERROR)
+                .then_some(row.InterfaceAndOperStatusFlags._bitfield & 1 != 0)
+        };
+        windows_link_up(a.OperStatus, hardware)
+    });
+    match read {
+        Ok(Some(up)) => up,
+        Ok(None) => Some(false),
+        Err(()) => None,
     }
 }
 

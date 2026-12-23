@@ -211,7 +211,7 @@ impl Superseded for FakeSend {
 }
 
 impl Prime for FakeSend {
-    fn prime(&mut self, _: i64) {}
+    fn prime(&mut self) {}
 }
 
 impl Sending for FakeSend {

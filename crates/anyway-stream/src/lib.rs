@@ -23,6 +23,8 @@
 //! * [`output_guard`]: keeps what reaches a sound card within its full scale
 //!   (a sample at +1.0 wraps to full-scale negative on a 24-bit card
 //!   otherwise), and silences samples that are not numbers
+//! * [`levels`]: the peak and the mean square of each channel a thread
+//!   handles, measured only while somebody asks
 //! * [`browse`]: looks for streams over SAP and RAVENNA, as one stream of events
 //! * [`discovery`]: tracks the streams announced over SAP
 //! * [`ravenna`]: finds the streams RAVENNA devices list over DNS-SD and RTSP
@@ -57,6 +59,7 @@ pub mod discovery;
 pub mod follower;
 mod identity_claim;
 mod leg_watch;
+pub mod levels;
 pub mod link;
 pub mod link_session;
 pub mod media_clock;

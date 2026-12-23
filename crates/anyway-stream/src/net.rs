@@ -887,6 +887,76 @@ pub(crate) fn windows_adapter_kind(facts: &AdapterFacts<'_>) -> LinkKind {
     }
 }
 
+/// Whether interface `name`, which holds `address`, has a link
+/// ([`crate::link::link_up`]).
+pub(crate) fn interface_link_up(name: &str, address: Ipv4Addr) -> Option<bool> {
+    let _ = (name, address);
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    return sysfs_link_up(std::path::Path::new("/sys/class/net"), name);
+    #[cfg(target_os = "macos")]
+    return mac_media(name).and_then(|(status, media)| mac_media_up(name, status, media));
+    #[cfg(windows)]
+    return crate::windows::link::link_up(address);
+    #[allow(unreachable_code)]
+    None
+}
+
+/// `IFF_UP` of <linux/if.h>: the interface is turned on.
+const IFF_UP: u32 = 1;
+
+/// Whether interface `name` has a link, as Linux's sysfs (mounted at
+/// `class_net`) tells it: its `flags` (turned off is down) and its
+/// `carrier`. No carrier on an interface with no hardware in it or under
+/// it says nothing: `None`. `None` too for what cannot be read.
+#[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
+fn sysfs_link_up(class_net: &std::path::Path, name: &str) -> Option<bool> {
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+        return None;
+    }
+    let dir = class_net.join(name);
+    let flags = std::fs::read_to_string(dir.join("flags")).ok()?;
+    let flags = u32::from_str_radix(flags.trim().trim_start_matches("0x"), 16).ok()?;
+    if flags & IFF_UP == 0 {
+        return Some(false);
+    }
+    match std::fs::read_to_string(dir.join("carrier")).ok()?.trim() {
+        "1" => Some(true),
+        "0" if sysfs_hardware(class_net, name, 0) => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether interface `name` is a device on a bus, or is built on one (a
+/// VLAN's parent, a bond's member, a bridge's port).
+fn sysfs_hardware(class_net: &std::path::Path, name: &str, depth: usize) -> bool {
+    let dir = class_net.join(name);
+    if dir.join("device").exists() {
+        return true;
+    }
+    let entries = |dir: std::path::PathBuf| std::fs::read_dir(dir).into_iter().flatten().flatten();
+    depth < MAX_LOWER_DEPTH
+        && entries(dir)
+            .filter_map(|e| Some(e.file_name().to_str()?.strip_prefix("lower_")?.to_string()))
+            .any(|lower| sysfs_hardware(class_net, &lower, depth + 1))
+}
+
+/// Whether a Windows adapter has a link, from its operational status
+/// (`IF_OPER_STATUS` of <ifdef.h>) and whether it is a hardware interface.
+/// An adapter that is not up is believed to be down only when it is
+/// hardware; testing, unknown and dormant say nothing.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn windows_link_up(status: i32, hardware: Option<bool>) -> Option<bool> {
+    const UP: i32 = 1;
+    const DOWN: i32 = 2;
+    const NOT_PRESENT: i32 = 6;
+    const LOWER_LAYER_DOWN: i32 = 7;
+    match status {
+        UP => Some(true),
+        DOWN | NOT_PRESENT | LOWER_LAYER_DOWN if hardware == Some(true) => Some(false),
+        _ => None,
+    }
+}
+
 /// How far below the interface asked about its lower devices are
 /// followed: at most 8 layers (a VLAN on a bond in a bridge is three
 /// below the VLAN). A device further down, or a loop, is `Unknown`.
@@ -1037,9 +1107,10 @@ fn sysfs_leaf_kind(dir: &std::path::Path) -> LinkKind {
     }
 }
 
-/// The kind of link interface `name` is on, from its media word.
+/// The status and the media word of interface `name` (`SIOCGIFMEDIA`):
+/// `None` when it reports none.
 #[cfg(target_os = "macos")]
-fn media_link_kind(name: &str) -> LinkKind {
+pub(crate) fn mac_media(name: &str) -> Option<(i32, i32)> {
     use libc::{c_char, c_int, c_ulong};
 
     // `struct ifmediareq` from <net/if.h>, which the SDK packs to 4
@@ -1064,7 +1135,7 @@ fn media_link_kind(name: &str) -> LinkKind {
     const _: () = assert!(SIOCGIFMEDIA == 0xc02c_6938);
     let bytes = name.as_bytes();
     if bytes.is_empty() || bytes.len() >= libc::IFNAMSIZ {
-        return LinkKind::Unknown;
+        return None;
     }
     let mut request = IfMediaReq {
         ifm_name: [0; libc::IFNAMSIZ],
@@ -1084,18 +1155,26 @@ fn media_link_kind(name: &str) -> LinkKind {
     let answered = unsafe {
         let socket = libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0);
         if socket < 0 {
-            return LinkKind::Unknown;
+            return None;
         }
         let result = libc::ioctl(socket, SIOCGIFMEDIA, &mut request as *mut IfMediaReq);
         libc::close(socket);
         result == 0
     };
     if !answered {
-        return LinkKind::Unknown;
+        return None;
     }
     // Copied out: the fields of a packed struct are read by value.
-    let (active, current) = (request.ifm_active, request.ifm_current);
-    let media = if active != 0 { active } else { current };
+    let (status, active, current) = (request.ifm_status, request.ifm_active, request.ifm_current);
+    Some((status, if active != 0 { active } else { current }))
+}
+
+/// The kind of link interface `name` is on, from its media word.
+#[cfg(target_os = "macos")]
+fn media_link_kind(name: &str) -> LinkKind {
+    let Some((_, media)) = mac_media(name) else {
+        return LinkKind::Unknown;
+    };
     let port = mac_listed_port(name);
     let (expensive, constrained) = mac_tether_flags(name);
     mac_link_kind(&MacLinkFacts {
@@ -1115,6 +1194,32 @@ fn media_link_kind(name: &str) -> LinkKind {
 const IFM_NMASK: i32 = 0x0000_00e0;
 const IFM_ETHER: i32 = 0x0000_0020;
 const IFM_IEEE80211: i32 = 0x0000_0080;
+
+/// From <net/if_media.h>: the status is valid; the link is active.
+const IFM_AVALID: i32 = 0x0000_0001;
+const IFM_ACTIVE: i32 = 0x0000_0002;
+
+/// Whether a macOS interface has a link, from its status and media word.
+/// Inactive is believed only of an `en` interface of the Ethernet or the
+/// Wi-Fi type: a bridge or a tunnel reads inactive while it works.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn mac_media_up(name: &str, status: i32, media: i32) -> Option<bool> {
+    if status & IFM_AVALID == 0 {
+        return None;
+    }
+    if status & IFM_ACTIVE != 0 {
+        return Some(true);
+    }
+    let hardware = mac_en_name(name) && matches!(media & IFM_NMASK, IFM_ETHER | IFM_IEEE80211);
+    hardware.then_some(false)
+}
+
+/// `en` and a number: the names macOS gives hardware network ports.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn mac_en_name(name: &str) -> bool {
+    name.strip_prefix("en")
+        .is_some_and(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
+}
 
 /// The type of a hardware network port, as macOS lists it
 /// (`SCNetworkInterfaceGetInterfaceType`).
@@ -1184,10 +1289,7 @@ struct MacLinkFacts<'a> {
 /// Thunderbolt port.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn mac_link_kind(facts: &MacLinkFacts<'_>) -> LinkKind {
-    let en_name = facts
-        .name
-        .strip_prefix("en")
-        .is_some_and(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()));
+    let en_name = mac_en_name(facts.name);
     let ethernet_port = facts.port.is_some_and(|port| {
         let Some(shown) = port.display_name.filter(|shown| !shown.is_empty()) else {
             return false;
@@ -3088,11 +3190,124 @@ mod tests {
         fn kind(&self, name: &str) -> LinkKind {
             sysfs_link_kind(&self.0, name)
         }
+
+        /// Gives interface `name` its flags, and its carrier if it can be
+        /// read (it cannot while the interface is turned off).
+        fn link(&self, name: &str, flags: &str, carrier: Option<&str>) -> &FakeSysfs {
+            let dir = self.0.join(name);
+            std::fs::write(dir.join("flags"), format!("{flags}\n")).unwrap();
+            if let Some(carrier) = carrier {
+                std::fs::write(dir.join("carrier"), format!("{carrier}\n")).unwrap();
+            }
+            self
+        }
     }
 
     impl Drop for FakeSysfs {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    #[cfg_attr(not(unix), ignore = "a fake sysfs; Windows links need a privilege")]
+    fn a_link_reads_down_only_where_there_is_hardware_or_it_is_turned_off() {
+        let sysfs = FakeSysfs::new("up");
+        sysfs
+            .nic("eth0", "e1000e", &[])
+            .link("eth0", "0x1003", Some("1"))
+            .nic("eth1", "e1000e", &[])
+            .link("eth1", "0x1003", Some("0"))
+            .nic("eth2", "e1000e", &[])
+            .link("eth2", "0x1002", None)
+            // On and unreadable, and with no flags at all.
+            .nic("eth3", "e1000e", &[])
+            .link("eth3", "0x1003", None)
+            .nic("eth4", "e1000e", &[])
+            .interface("vlan1", &["lower_eth1"])
+            .link("vlan1", "0x1003", Some("0"))
+            .interface("br0", &["brif/", "lower_vlan1"])
+            .link("br0", "0x1003", Some("0"))
+            // Nothing real in it or under it.
+            .interface("veth0", &[])
+            .link("veth0", "0x1003", Some("0"))
+            .interface("br1", &["brif/", "lower_veth0"])
+            .link("br1", "0x1003", Some("0"))
+            .device("wg0", NONE, &[])
+            .link("wg0", "0x10d1", Some("1"))
+            .device("tun0", NONE, &[])
+            .link("tun0", "0x1091", Some("0"))
+            .device("tun1", NONE, &[])
+            .link("tun1", "0x1090", None)
+            // One built on itself.
+            .interface("loop0", &["lower_loop0"])
+            .link("loop0", "0x1003", Some("0"));
+        for (name, want) in [
+            ("eth0", Some(true)),
+            ("eth1", Some(false)),
+            ("eth2", Some(false)),
+            ("eth3", None),
+            ("eth4", None),
+            ("vlan1", Some(false)),
+            ("br0", Some(false)),
+            ("veth0", None),
+            ("br1", None),
+            ("wg0", Some(true)),
+            ("tun0", None),
+            ("tun1", Some(false)),
+            ("loop0", None),
+            ("eth9", None),
+            ("..", None),
+            ("", None),
+        ] {
+            assert_eq!(sysfs_link_up(&sysfs.0, name), want, "{name:?}");
+        }
+    }
+
+    #[test]
+    fn a_mac_link_is_down_only_on_a_port_that_says_so() {
+        // Autoselect Ethernet and Wi-Fi, and a bridge's unknown type.
+        let (ether, wifi, none) = (0x20, 0x80, 0);
+        for (name, status, media, want) in [
+            ("en0", 3, wifi, Some(true)),
+            ("en0", 1, wifi, Some(false)),
+            ("en7", 3, ether, Some(true)),
+            ("en7", 1, ether, Some(false)),
+            ("en7", 0, ether, None),
+            ("en7", 2, ether, None),
+            ("bridge0", 1, none, None),
+            ("bridge0", 3, none, Some(true)),
+            ("awdl0", 1, wifi, None),
+            ("en", 1, ether, None),
+        ] {
+            assert_eq!(
+                mac_media_up(name, status, media),
+                want,
+                "{name} {status} {media}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_windows_link_is_down_only_on_hardware() {
+        for (status, hardware, want) in [
+            (1, Some(true), Some(true)),
+            (1, Some(false), Some(true)),
+            (1, None, Some(true)),
+            (2, Some(true), Some(false)),
+            (6, Some(true), Some(false)),
+            (7, Some(true), Some(false)),
+            (2, Some(false), None),
+            (2, None, None),
+            (3, Some(true), None),
+            (4, Some(true), None),
+            (5, Some(true), None),
+        ] {
+            assert_eq!(
+                windows_link_up(status, hardware),
+                want,
+                "{status} {hardware:?}"
+            );
         }
     }
 

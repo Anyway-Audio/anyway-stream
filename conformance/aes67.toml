@@ -31,7 +31,7 @@ answer = "https://github.com/Anyway-Audio/anyway-stream/issues"
 
 [[identification]]
 item = "Implementation and version"
-answer = "Anyway Stream 0.1.0-beta.9: the `anyway` command and the `anyway-stream` library"
+answer = "Anyway Stream 0.1.0-beta.10: the `anyway` command and the `anyway-stream` library"
 
 [[identification]]
 item = "Systems"
@@ -714,15 +714,21 @@ id = "7.5-1"
 level = "shall"
 feature = "A receiver holds at least 3 packet times"
 answer = "yes"
-evidence = ["test:packets_up_to_20_packet_times_out_of_place_at_125_us_are_all_placed"]
-note = "Tested at 125 µs; the buffer is a time, not a number of packets, so longer packets have the same room"
+evidence = [
+  "ci-test:packets_20_packet_times_out_of_place_are_all_placed_when_timed_by_ptp in PTP between two processes, on loopback",
+  "test:packets_up_to_20_packet_times_out_of_place_at_125_us_are_all_placed",
+]
+note = "At 125 µs and at 1 ms, timed by PTP; at 125 µs also timed from the stream's packets. The buffer is a time, not a number of packets, so longer packets have the same room"
 
 [[section.statement]]
 id = "7.5-2"
 level = "should"
 feature = "A receiver holds 20 packet times, or 20 ms if less"
 answer = "yes"
-evidence = ["test:packets_up_to_20_packet_times_out_of_place_at_125_us_are_all_placed"]
+evidence = [
+  "ci-test:packets_20_packet_times_out_of_place_are_all_placed_when_timed_by_ptp in PTP between two processes, on loopback",
+  "test:packets_up_to_20_packet_times_out_of_place_at_125_us_are_all_placed",
+]
 note = "As 7.5-1"
 
 [[section.statement]]
@@ -743,7 +749,13 @@ id = "7.5-5"
 level = "shall"
 feature = "A sender is never late or early by more than 17 ms, or 17 packet times where that is less"
 answer = "partial"
-note = "Kept while the sending thread is woken in time: tested at 125 µs, measured at 1 ms. Woken late, it sends every packet that is due, up to 100 ms late, because a receiver with a deep enough buffer then loses nothing. --conformance strict does not change this yet"
+strict = "partial"
+evidence = [
+  "test:a_late_wake_is_a_burst_or_keeps_the_limit",
+  "ci:Sender timing at 125 µs",
+]
+departures = ["aes67.late-burst"]
+note = "By default a sender woken late sends every packet that is due, up to 100 ms late. Skipping them instead is a gap at every receiver, and an ordinary computer would skip often: on Windows, with every processor busy and no real-time scheduling, 5,104 of 4,800,000 wakes for 125 µs packets came past the limit in ten minutes, about 8 a second, on a machine where other tests ran for part of the time (`docs/hardware-results.md#how-late-a-sending-thread-is-woken`). With real-time scheduling none did when loaded, and 43 of 4,800,000 did when idle. Under strict what is past the limit is skipped; the time is looked at just before a packet is made, not as it leaves. Tested at 125 µs, 1 ms and 4 ms"
 
 [[section.statement]]
 id = "7.5-6"

@@ -30,6 +30,8 @@ pub const SEL_STATUS: u32 = fcc(b"pdSt");
 pub const SEL_VERSION: u32 = fcc(b"pdVr");
 /// Channel names as lines "i<N>=<name>" and "o<N>=<name>", N from 1; settable.
 pub const SEL_NAMES: u32 = fcc(b"pdNm");
+/// The name of the card's memory, for the console user's programs only; read-only.
+pub const SEL_ACCESS: u32 = fcc(b"pdAc");
 
 /// Frames in Core Audio's ring for this device, and the clock's period.
 pub const PERIOD: u32 = 16_384;
@@ -38,6 +40,8 @@ pub const UNKNOWN_LABEL: u32 = 0xFFFF_FFFF;
 
 const RATE: f64 = SAMPLE_RATE as f64;
 const CFSTRING: u32 = fcc(b"cfst");
+/// kAudioServerPlugInCustomPropertyDataTypeCFPropertyList.
+const PLIST: u32 = fcc(b"plst");
 
 /// A property's value: raw bytes, or text the caller receives as a CFString.
 pub enum Val {
@@ -208,11 +212,20 @@ pub fn value(obj: u32, addr: &Addr, qualifier: Option<&str>, s: &Snapshot) -> Op
                 SEL_VERSION,
                 CFSTRING,
                 0,
+                // Data and qualifier both property lists: a CFData nonce
+                // in, the name padded with it out.
+                SEL_ACCESS,
+                PLIST,
+                PLIST,
             ]),
             b"pdCh" => Some(Val::Text(format!("{},{}", s.inputs, s.outputs))),
             b"pdSt" => text(&s.status),
             b"pdNm" => text(&s.names.text()),
             b"pdVr" => text(&version_text()),
+            // The answer is a CFData that depends on who asks and on the
+            // request's nonce: the driver entry makes it. Its size, a CF
+            // reference's, is the same for everyone and needs no secret.
+            b"pdAc" => text(""),
             b"lchn" => {
                 let count = match &scope {
                     b"inpt" => s.inputs,

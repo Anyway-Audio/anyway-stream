@@ -1,6 +1,6 @@
 [package]
 name = "anyway-card-plugin"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "AGPL-3.0-or-later"
 description = "Core Audio plug-in of the Anyway Card"
@@ -10,7 +10,7 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-anyway-card-layout = { path = "../layout", version = "=0.1.0-alpha.5" }
+anyway-card-layout = { path = "../layout", version = "=0.1.0-alpha.6" }
 libc = "0.2"
 
 [features]
@@ -21,3 +21,5 @@ test-hooks = []
 [dev-dependencies]
 # The in-process tests build this package with its test hooks.
 anyway-card-plugin = { path = ".", features = ["test-hooks"] }
+# The engine's library, for tests of an engine against the plug-in in process.
+anyway-card = { path = "../card", version = "=0.1.0-alpha.7" }

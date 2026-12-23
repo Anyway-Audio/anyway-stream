@@ -11,7 +11,246 @@ and Anyway Card (the sound cards) on 2026-12-17. Entries below this note
 that name `paradiso`, `paradiso-proto` and the other old names were written
 under them and stay as written.
 
-## Unreleased
+## Anyway Stream 0.1.0-beta.10 (2026-12-23)
+
+`anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge` and
+`anyway-cli` 0.1.0-beta.10; the Mac card crates `anyway-card-layout`
+0.1.0-alpha.6 and `anyway-card` 0.1.0-alpha.7. This release requires Anyway
+Base's 0.1.0-beta.11 of its crates, or any later 0.1.
+
+Moving from 0.1.0-beta.9:
+
+- Under `--conformance strict`, a sender no longer sends a packet later
+  than 17 packet times (`aes67.late-burst`; the default is unchanged), and
+  the election weighs masters by their Announces alone. A standard made
+  strict by itself (`aes67=strict`) is taken.
+- The Mac card's memory goes to the console user's engine only: the card,
+  its plug-in and the engine must all come from this release (layout 3,
+  **Breaking** for the alpha card crates).
+- The statements for the other standards are in `docs/conformance/`.
+
+### Added: statements for six more standards
+
+- Statements for ST 2110-10:2022, ST 2110-30:2025, ST 2110-31:2022,
+  ST 2022-7:2019, IEEE 1588-2019 and ST 2059-2:2021 (as a follower), in
+  docs/conformance beside the one for AES67-2023. They are self-assessed:
+  no outside body has tested or certified anything here. A requirement
+  that only the code shows is answered "not verified", and one half kept
+  "partial", with the reason.
+
+### Changed: the sends of `anyway card` are stamped when they are sent
+
+`anyway-card-bridge` and the `anyway` command (the Mac's sound card, and
+PipeWire's through the bridge).
+
+- **Changed: each packet a card's send carries has the time it is sent.** It
+  had the time the card's output was taken, 3 ms before on the Mac's card
+  (7 ms on a PipeWire card with 5 ms cycles), and so arrived 4 ms after its
+  timestamp: past the 2 ms a Dante device in AES67 mode has. It is a packet
+  time (1 ms) now, measured on loopback. A receiver timed by PTP plays such
+  a send that much later than before. **Not yet run on a Mac, nor tried
+  with a Dante device.**
+
+### Added: captured audio stamped when it is sent, and a session's origin
+
+`anyway-stream`. Nothing changes unless it is asked for.
+
+- `CaptureSource::stamped(CaptureStamp::Sent)` stamps each packet of a
+  sound card's audio with the time it is sent, not the time it was
+  captured. By default (`CaptureStamp::Captured`, AES67's meaning) a
+  packet arrives 26 ms after its timestamp, and a receiver with a shorter
+  fixed delay, such as a Dante device in AES67 mode with its 2 ms, cannot
+  play it; stamped as sent it is 1 ms (both measured on loopback).
+  **Not yet tried with a Dante device.** The audio is the same, bit for
+  bit. `anyway send --input` stays as it was; `send --card` has always
+  stamped its packets as sent.
+- `SendConfig::origin`, the address in the session's `o=` line, for a
+  computer that takes over a stream another one sent. The source filter
+  and the SAP packet still name the sender. `Browser` knows an announced
+  session by who announces it, so for our own receivers a stream taken
+  over is still another one. `SendError::Origin` for an address no
+  computer can have.
+
+### Added: a sender that keeps AES67-2023 7.5's limit
+
+`anyway-stream` (`SendConfig::late_burst`), `anyway-card-bridge`
+(`SendSpec::late_burst`) and the `anyway` command.
+
+- By default nothing changes: a sender woken late sends every packet that
+  fell due, up to 100 ms late, because a receiver with a deep enough
+  buffer then loses nothing. This is now a declared departure,
+  `aes67.late-burst`, in the AES67 statement, with what was measured.
+- With `--conformance strict` or `aes67=strict` (`late_burst` off), for
+  `send` and for the sends of `card`, no packet is sent that is later than
+  17 packet times, or 17 ms if that is less.
+  Later ones are skipped with their sequence numbers, so receivers count
+  them lost, and those still within the limit are sent. The status line of
+  `send` says how many and how often (`SendSession::stalls`): often means
+  that the machine wakes the sender too late for this packet time.
+- `anyway-stream` and `anyway-cli` require Anyway Base's crates from
+  0.1.0-beta.11.
+- The AES67 statement names more departures than before (25 as delivered,
+  15 under strict): eight that were always there are now written down in
+  Anyway Base's registry, most of them of IEEE 1588. Nothing in the
+  program changed with them. `strict,ptp.sync-required=on` is now
+  obeyed: it was taken, and a better master was followed without its
+  Syncs all the same.
+
+### Added: levels
+
+- `anyway_stream::levels`: the peak and the mean square
+  of each channel of the audio a thread handles, measured on that thread
+  while somebody holds a `LevelWatch` and at no other time. On the audio
+  thread it allocates nothing, takes no lock and makes no system call; with
+  nobody watching it loads one flag a block. `anyway-stream-audio`:
+  `Output::levels` gives those of what the card is given, by output, after
+  the guard. Nothing else changes: an output nobody watches plays as before.
+
+### Added: whether an interface has a link
+
+- `anyway-stream`: `link::link_up(address)` and
+  `link::link_up_on(name, address)`, whether the interface that holds an
+  address has a link (a cable with something at its other end, a Wi-Fi
+  network joined), on Linux, macOS and Windows. `None` when the system
+  cannot say: a virtual interface never reads as down for having no
+  carrier. An address that is gone, or with `link_up_on` held by another
+  interface now, is `Some(false)`. Not for a real-time thread.
+
+### Fixed: `--conformance` for one standard
+
+`anyway` command, and `anyway-stream` (`Election`).
+
+- `--conformance aes67=strict` is taken: overrides alone are over the
+  default, the same as `anyway,aes67=strict`. It was refused, though the AES67
+  statement prints it. A test tries every setting that the statements,
+  their facts and the documents print, with each command.
+- Every standard can be made strict by itself. `ptp`, `st2059-2`,
+  `st2110-10` and `st2110-31` were refused, because
+  `ptp.foreign-window-floor` switched only together with three AES67 rows.
+  It switches by itself now (`Election::foreign_window_floor`, `None` for
+  what the profile has). `Election::STANDARD` turns it off under
+  `PtpProfile::Aes67Media` too. The consequence, which is what IEEE
+  1588-2019 9.3.2.4.5 asks: a leader that states an interval of 1 s and
+  announces more slowly than every 4 s, or loses most of its Announces,
+  never qualifies, and a clock that may serve then serves beside it.
+- Strict for `st2059-2` or a standard of ST 2110 needs
+  `--ptp-profile st2059-2` as well. Without it PTP stays under the AES67
+  profile, with this program's values or, where AES67 is strict too, Annex
+  A's; a warning at the start says so. A plain `strict` makes ST 2110
+  strict, so it has the warning too.
+- A strict standard over one set to depart (`aes67=strict,ptp=anyway`) is
+  no longer called strict and nothing more: a warning at the start and the
+  status line say "but its PTP departs".
+- `aes67.priority1`, `aes67.announce-interval` and
+  `aes67.announce-timeout` still switch together. A mix of them is refused
+  with the two settings that work.
+
+### Fixed: the UTC offset of a clock that took over, at a leap second
+
+- A clock that carried on the time of a master it had followed kept
+  announcing that master's currentUtcOffset for good, so after a leap second
+  devices that show UTC by it were 1 s off (PTP time and audio were not).
+  The offset now changes when the host's known one does, and at the midnight
+  for which the master had announced a leap second, which the clock then
+  announces too (leap59, leap61). A host that knows another offset than the
+  master gave does not replace it: `PtpEvent::UtcOffsetDisputed` says so
+  once, and the offset is not announced as valid.
+- **Added:** `OrdinaryClock::set_known_utc_offset`.
+
+### Fixed: a PTP-timed stream could stall while a sleep was being recorded
+
+- Where another thread is held up in the middle of noting that the machine
+  slept, the receiving thread waited for it anew with each packet. With no
+  real-time priority on a busy machine that stalled the stream: 1 packet of
+  500 was taken in half a second, on two processors shared with four busy
+  loops. It waits once now, a millisecond at most, and takes every packet.
+
+### Fixed: links in the documents
+
+- `docs/COMMAND.md` and `anyway --help` pointed to
+  `docs/design/conformance.md`, which is in Anyway Base, not here. They
+  now point to `docs/conformance/README.md`, which lists each departure
+  with its switch; COMMAND.md links to the design in Anyway Base too.
+- CI: `scripts/check-doc-links.py` fails when a Markdown file links to
+  a file that is not in the repository. It does not check headings
+  (`#...`) or addresses outside the repository.
+
+### Changed: the PTP clock wakes for what it has to send, not every 2 ms
+
+- The thread that sends sleeps until the next message is due, 10 ms at most
+  (time-outs, a new role and a wake from sleep are seen that much later than
+  before, 2 ms). Processor time of `anyway ptp sys` following at 8 Syncs a
+  second on a desktop: 3.6 ms a second, 7.7 before.
+- **Added:** `OrdinaryClock::next_due_ns`, for a program that drives the
+  clock itself.
+### Changed: `--conformance strict` weighs masters by their Announces alone
+
+- Under the standard election (`Election::STANDARD`) a better master that has
+  qualified is followed at once, not at its first Sync, and one that sends no
+  Sync is not left alone for 10 to 60 s (IEEE 1588-2019 9.3.2.3). While it
+  sends none there is no time. The default stays as it was
+  (`Election::needs_sync`, new).
+- `--ptp-announce-timeout` is taken under `st2059-2`, 2 to 10 (ST 2059-2
+  6.5.2); it was refused.
+- **In every mode:** a clock that only follows reports priority1 and
+  priority2 as 128, the default of the profiles, not 255: in its management
+  answers and in `ClockConfig::follow_only`. It never competes, so it follows
+  whom it did; and it measures its steadiness against the master it follows
+  whatever that one's priority1.
+
+### Changed: the Mac card's memory goes to the console user's engine only
+
+`anyway-card` 0.1.0-alpha.7, `anyway-card-layout` 0.1.0-alpha.6 and the Core Audio plug-in
+0.1.1 (its `pdVr` says `0.1.1 layout 3-3`). **Breaking** (layout 3; `UNKNOWN_FOR_A_CHANGE_NS` is
+gone and `ConsoleWatch` keeps no state). Route ships with these (see its pins).
+
+- The plug-in no longer shares the card's memory under the fixed name
+  `/anyway-card`. It makes it under a new secret name (96 random bits,
+  created exclusively and checked) each time it starts, and gives that
+  name, through the new device property `pdAc`, only to programs of the
+  user at the Mac's screen, padded with a nonce each request sends, so an
+  answer is of use only to the request it was made for. When another user comes to the screen it makes
+  new memory and withdraws the old in the audio path as soon as configd's
+  notification or the next ticker wake (about 85 ms; each wake looks)
+  sees the change. However late those come, the audio path moves nothing
+  to or from memory whose user was not confirmed at the screen in the
+  last 30 s (a lease that fails closed: with no ticker, silence until a look succeeds; 30 s is far
+  above the latest wake seen, 12.3 s; the rightful user is held only if no look succeeds for 30 s;
+  a look that sees another user closes at once; an unknown answer from configd is no news and
+  closes nothing),
+  so the old engine hears the card for at most 30 s after the switch if no look comes. While audio
+  runs, the IO cycle wakes the ticker when its last look is over 100 ms old, and each late look logs
+  the IO calls held, starts and stops since the one before. The plug-in's ticker is woken
+  by a strict dispatch timer (the log says when the timer did not fire and the ticker's own
+  wait woke it), and IO starting asks it for a fresh look without waiting. Only the memory is gated: the card is
+  still an ordinary Core Audio device for every user's programs. The
+  channel counts and names take changes only from the console user's
+  programs (new `ControlError::NotConsoleUser`). The old fixed name is held
+  by a one-page object of the plug-in's, mode 0600 (an older plug-in put
+  back replaces it with its own). That object also records the name of the memory shared now,
+  written before the name is given out: when Core Audio restarts (or crashes) under a running
+  engine, the plug-in's next start withdraws that memory, so the engine sees the card changed,
+  asks again and carries on without a restart, and removes its name, so the memory (about 17 MB)
+  does not stay until the Mac restarts. `uninstall.sh` removes no shared memory and says a
+  restart of the Mac frees it; the new `anyway-card forget-memory` (by hand) removes it from the library. If the record cannot be written (another account's
+  `/anyway-card`, or the sandbox), the log says why and that after a Core Audio restart, Route must be
+  restarted. A null answer from configd is no news, whatever SCError says (it gives the same
+  status for every failed lookup); the login window answers uid 0 and closes the card at once. Choosing "Login Window..." in
+  the user menu stops the card for the user at once (the login window is another user at the
+  screen); locking the screen does not. With nobody at the screen, nobody can
+  attach or configure the card.
+- `Card::watch` and `Card::own` attach through `pdAc` and map only
+  `_coreaudiod`'s memory. New `AttachError::NotConsoleUser` (another user
+  is at the screen), `AttachError::Revoked` (the memory was withdrawn) and
+  `AttachError::AnswerNotForUs` (Core Audio answered with a value meant for
+  another request).
+  `watch_named` and `own_named` map only memory of `_coreaudiod` or of the
+  caller's own user.
+- `LAYOUT_VERSION` is 3. `SHM_NAME` is gone (`LEGACY_SHM_NAME` names the
+  old one); new `AccessName` (its `Debug` and `Display` withhold the
+  name), `wrap_name`, `unwrap_name`, `NONCE_BYTES`, `may_access`, `Region::revoke` and `OpenError::Revoked`. An
+  engine and a plug-in of different layouts refuse each other. See
+  `docs/design/card-access.md`.
 
 ## Anyway Stream 0.1.0-beta.9 (2026-12-22)
 

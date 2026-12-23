@@ -23,7 +23,7 @@ The name: Dante wrote the *Inferno* first. This is the other end of the poem.
 ## Status
 
 On crates.io as a beta while it is tested against hardware: `anyway-stream`
-0.1.0-beta.9, with `anyway-stream-audio` 0.1.0-beta.9. `anyway-stream` and
+0.1.0-beta.10, with `anyway-stream-audio` 0.1.0-beta.10. `anyway-stream` and
 `anyway-stream-audio` may still change before the 1.0 release candidate
 ([docs/stability.md](docs/stability.md)). The wire formats
 (`anyway-stream-proto`), multicast DNS (`anyway-dns`) and the clock servos
@@ -37,6 +37,9 @@ The sound cards stay alpha. The path is beta, then release candidates, then
 Anyway clock has a new PTP clock identity, so a list made before names
 the old ones. Read the first note of 0.1.0-beta.9 in
 [CHANGELOG.md](CHANGELOG.md) before you upgrade.
+
+New in 0.1.0-beta.10, and what to change when you move to it:
+[CHANGELOG.md](CHANGELOG.md).
 
 New in 0.1.0-beta.9 ([CHANGELOG.md](CHANGELOG.md)): `--conformance`,
 which turns our departures from the standards off one by one or all at
@@ -71,12 +74,12 @@ installs `anyway` into `~/.local/bin`, never running `sudo`:
 
     curl -fsSL https://raw.githubusercontent.com/Anyway-Audio/anyway-stream/main/scripts/install.sh -o install.sh
     less install.sh                   # read it first
-    sh install.sh                     # or: sh install.sh --version 0.1.0-beta.9 --prefix ~/apps/anyway
+    sh install.sh                     # or: sh install.sh --version 0.1.0-beta.10 --prefix ~/apps/anyway
 
 Or from crates.io, with Rust 1.95 or later and, on Linux, the ALSA
 development files (`alsa-lib-devel`, `libasound2-dev`):
 
-    cargo install anyway-cli@0.1.0-beta.9
+    cargo install anyway-cli@0.1.0-beta.10
 
 The binaries leave out the PipeWire sound card, and the Mac card needs its
 plug-in built from a clone. Every way to install, and what each leaves out:
@@ -137,8 +140,8 @@ network", before running them on a network that carries live audio.
 - **SMPTE ST 2022-7:** sending and receiving both legs (`anyway send
   --secondary-interface`, `anyway receive` of a duplicated stream), Class A
   or B; tested on loopback only, Anyway Stream to Anyway Stream.
-- **The sound cards:** the Core Audio card on macOS (single-user Macs only
-  for now) and the PipeWire card on Linux, alpha, on their own track; the
+- **The sound cards:** the Core Audio card on macOS (its audio goes to the
+  engine of the user at the Mac's screen only; the card itself is an ordinary Core Audio device for every user's programs) and the PipeWire card on Linux, alpha, on their own track; the
   Windows kernel driver is at stage 1, not linked to the engine.
 - **Not built:** encrypted (SRTP) streams (marked `!` in `discover`, refused
   by `receive`), unicast stream setup and unicast PTP, following PTP over

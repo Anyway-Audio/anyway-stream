@@ -1,0 +1,933 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Chase Fiore
+
+# Anyway Stream's facts for IEEE 1588-2019 and its amendments. docs/conformance/ptp.md is made
+# from this file and the departure registry: change this, then run
+#   UPDATE_STATEMENTS=1 cargo test -p anyway-stream --test conformance_statement
+#
+# The standard has no form of its own: a number is a clause's, and the
+# letter after it is ours. The features are in our own words: the standard
+# is copyrighted, so its text is never copied here. The kinds of evidence
+# are explained in aes67.toml. A requirement that only the code shows is
+# answered "unverified" here.
+standard = "ptp"
+form = "what IEEE 1588-2019, as amended, asks of an ordinary clock over UDP and IPv4: clauses 7, 9, 11, 13, 15, 19 and 20, and Annexes C and I, as the standard has no form of its own: each number is a clause's, and the letter after it is ours"
+scope = [
+  "**Covers:** the PTP clock of `anyway ptp`, `anyway receive` and `anyway send`, and the library under them. It follows, and it serves on a wired link when it is the best clock.",
+  "**Leaves out:** `anyway ptp sys`, the programs for a card's clock (`anyway phc`), and `anyway card`, which takes no profile but the delivered one.",
+  "**As delivered** means with no PTP flag: AES67's media profile with our defaults. The default profiles of Annex I are chosen by flag.",
+  "**Tried against:** a Dante AVIO, which it followed and which followed it; and linuxptp's `ptp4l` (peer delay) and `pmc`, on one machine. Anyway Stream's own clocks have handed over between three computers.",
+]
+
+[[identification]]
+item = "Supplier"
+answer = "Anyway Audio"
+
+[[identification]]
+item = "Contact"
+answer = "https://github.com/Anyway-Audio/anyway-stream/issues"
+
+[[identification]]
+item = "Implementation and version"
+answer = "Anyway Stream 0.1.0-beta.10: the `anyway` command and the `anyway-stream` library"
+
+[[identification]]
+item = "Systems"
+answer = "Linux (x86-64, aarch64), macOS (Apple silicon), Windows"
+
+[[identification]]
+item = "Protocol"
+answer = "IEEE 1588-2019 with amendments a-2023, b-2022, c-2024, d-2023 and e-2024"
+
+[[section]]
+clause = "20.2"
+title = "Which profile"
+
+[[section.statement]]
+id = "20.2.3-a"
+level = "shall"
+feature = "At least one PTP profile is named"
+answer = "yes"
+value = "AES67's media profile unless `--ptp-profile` says otherwise: `1588-e2e` (I.3), `1588-p2p` (I.4) or `st2059-2`"
+evidence = [
+  "ci-test:pmc_reads_a_serving_clock in PTP management, against linuxptp's pmc",
+  "ci-test:pmc_reads_an_st_2059_2_follower in PTP management, against linuxptp's pmc",
+]
+note = "The management answers name it"
+
+[[section.statement]]
+id = "20.2.3-b"
+level = "should"
+feature = "One of the default profiles is supported"
+answer = "yes"
+value = "I.3 and I.4, when chosen"
+evidence = [
+  "test:the_ieee_1588_default_profiles_serve_at_their_defaults",
+  "test:the_ieee_1588_default_profiles_take_their_ranges_at_each_end",
+]
+
+[[section]]
+clause = "7.1, 7.5"
+title = "Domain, version and identity"
+
+[[section.statement]]
+id = "7.1.2-a"
+level = "shall"
+feature = "Only messages of its own domain and sdoId are used"
+answer = "yes"
+evidence = [
+  "test:other_domains_are_not_heard",
+  "test:messages_of_another_sdo_or_marked_alternate_master_are_not_used",
+]
+
+[[section.statement]]
+id = "7.1.4-a"
+level = "shall"
+feature = "The domain is 0 to 127"
+answer = "yes"
+evidence = [
+  "test:the_aes67_profile_refuses_the_reserved_domains_128_to_255",
+  "test:the_options_start_refuses_the_reserved_domains_128_to_255",
+]
+
+[[section.statement]]
+id = "7.5.2-a"
+level = "shall"
+feature = "The clock identity is unique in the network"
+answer = "partial"
+evidence = [
+  "test:two_clocks_on_one_card_never_share_an_identity",
+  "test:a_twin_makes_a_clock_take_a_new_identity_once",
+]
+note = "Made likely, not made sure: 40 bits hashed from the card's address, or drawn at random. A clash that is heard stops this clock serving, and an identity it made itself is changed"
+
+[[section.statement]]
+id = "7.5.2-b"
+level = "shall"
+feature = "Its first three octets are an OUI or a CID, and it is built by one of the two ways given"
+answer = "partial"
+evidence = ["test:a_run_unique_identity_is_an_eli_on_the_administrator_cid"]
+note = "An Administrator CID of IEEE 802-2024 8.4.4.1, five octets of ours after it. That such a CID meets this clause is our own reading; the IEEE has not confirmed it. `--clock-id` takes any value"
+
+[[section.statement]]
+id = "7.5.2.3-a"
+level = "shall"
+feature = "The port number is 1 to FFFE"
+answer = "yes"
+value = "1"
+evidence = ["ci-test:pmc_reads_a_serving_clock in PTP management, against linuxptp's pmc"]
+
+[[section.statement]]
+id = "7.5.4-a"
+level = "shall"
+feature = "PTP version 2.1"
+answer = "yes"
+evidence = [
+  "test:every_field_sent_is_as_its_edition_asks",
+  "test:the_default_is_ieee_1588_2019",
+]
+note = "`--ptp-minor-version 0` sends 2.0 for older devices"
+
+[[section.statement]]
+id = "19.2-a"
+level = "shall"
+feature = "Any minor version of version 2 is read, and no other version"
+answer = "yes"
+evidence = [
+  "test:any_minor_version_of_ptp_2_is_accepted_and_other_versions_are_not",
+  "base:anyway-stream-proto rejects_version_one_and_short_input",
+]
+
+[[section]]
+clause = "7.3, 7.6, 8.2, 9.4"
+title = "Timestamps, quality and time properties"
+
+[[section.statement]]
+id = "7.3.4-a"
+level = "shall"
+feature = "Timestamps are of the moment a message passes the network port, the delays inside corrected"
+answer = "partial"
+evidence = ["test:the_map_converts_both_ways_and_measures_the_rate"]
+note = "By the card's own clock where Linux and the card offer it; elsewhere, and always on macOS and Windows, by software, with nothing taken off for the path through the machine"
+
+[[section.statement]]
+id = "7.6.2-a"
+level = "shall"
+feature = "priority1 can be set from 0 to 255"
+answer = "yes"
+evidence = ["test:a_serving_clock_announces_a_new_priority1_at_the_next_poll"]
+
+[[section.statement]]
+id = "7.6.2.4-a"
+level = "shall"
+feature = "priority2 can be set from 0 to 255"
+answer = "no"
+departures = ["ptp.priority2-fixed"]
+note = "It is 128 when serving, and no flag or setting changes it"
+
+[[section.statement]]
+id = "7.6.2.5-a"
+level = "shall"
+feature = "clockClass 248 with no reference, 255 for a clock that only follows"
+answer = "yes"
+evidence = [
+  "ci-test:pmc_reads_a_serving_clock in PTP management, against linuxptp's pmc",
+  "test:a_slave_only_clock_reports_class_255_and_never_announces",
+]
+
+[[section.statement]]
+id = "7.6.2.6-a"
+level = "shall"
+feature = "clockAccuracy says unknown when nothing better is known"
+answer = "yes"
+evidence = ["ci-test:pmc_reads_a_serving_clock in PTP management, against linuxptp's pmc"]
+
+[[section.statement]]
+id = "7.6.3-a"
+level = "shall"
+feature = "offsetScaledLogVariance is FFFF until measured, and then in the standard's scale"
+answer = "yes"
+evidence = [
+  "test:nothing_is_stated_until_measured_and_small_changes_are_held",
+  "test:the_representation_is_the_standards",
+]
+note = "In simulation; no machine's figure has been checked against an instrument"
+
+[[section.statement]]
+id = "7.6.2.8-a"
+level = "shall"
+feature = "timeSource names the real source"
+answer = "partial"
+evidence = ["ci-test:pmc_reads_a_serving_clock in PTP management, against linuxptp's pmc"]
+departures = ["ptp.time-source"]
+note = "Right for a clock running free, wrong for one that NTP keeps"
+
+[[section.statement]]
+id = "9.4-a"
+level = "shall"
+feature = "currentUtcOffsetValid only when the offset comes from a primary reference"
+answer = "partial"
+evidence = [
+  "test:an_offset_not_known_is_never_announced_as_valid",
+  "test:the_utc_offset_validity_follows_the_host_as_it_changes",
+]
+departures = ["ptp.time-source"]
+note = "Set when a time service keeps the system clock and the offset is known"
+
+[[section.statement]]
+id = "9.4-b"
+level = "shall"
+feature = "The PTP timescale is marked, and traceable flags are false without a primary reference"
+answer = "yes"
+evidence = [
+  "ci-test:pmc_reads_a_serving_clock in PTP management, against linuxptp's pmc",
+  "test:what_a_master_sends_is_well_formed",
+]
+
+[[section.statement]]
+id = "9.4-c"
+level = "shall"
+feature = "A leap second is announced ahead, when it is known"
+answer = "partial"
+evidence = [
+  "test:a_leap_second_the_lost_master_announced_is_applied_at_its_midnight",
+  "test:a_leap_second_is_at_the_end_of_the_utc_day",
+]
+departures = ["ptp.leap-flags"]
+note = "Only by a clock that carries on the time of a master it has lost, when that master had announced it. On its own time it says leap59 and leap61 false, also when the system's time service knows of one"
+
+[[section.statement]]
+id = "9.4-d"
+level = "shall"
+feature = "The UTC offset changes within two Announce intervals of a leap second"
+answer = "partial"
+evidence = [
+  "test:the_utc_offset_announced_changes_at_a_leap_second",
+  "test:a_leap_second_the_lost_master_announced_is_applied_at_its_midnight",
+  "test:a_carried_utc_offset_stays_until_the_hosts_changes",
+]
+note = "In simulation, the first Announce after the system's figure changes has the new one, also on the time of a master it followed. That the running program reads that figure in time, once a second, no test shows, and no clock has been taken through a real leap second"
+
+[[section.statement]]
+id = "8.2.5.2-a"
+level = "shall"
+feature = "manufacturerIdentity is an OUI or CID the manufacturer owns"
+answer = "no"
+departures = ["ptp.manufacturer-identity"]
+
+[[section]]
+clause = "7.3.7, 7.4.2, 8, 12"
+title = "Numbering, data sets and synchronizing"
+
+[[section.statement]]
+id = "7.3.7-a"
+level = "shall"
+feature = "Each kind of message has a numbering of its own, going up by one"
+answer = "yes"
+evidence = ["test:each_kind_of_message_is_numbered_on_its_own_and_goes_up_by_one"]
+
+[[section.statement]]
+id = "7.4.2-a"
+level = "shall"
+feature = "A path's asymmetry is the configured value, or 0"
+answer = "yes"
+value = "0; it cannot be set"
+evidence = ["test:locks_exactly_on_a_clean_link"]
+note = "So a path that is slower one way puts the clock off by half the difference"
+
+[[section.statement]]
+id = "7.6.4-a"
+level = "shall"
+feature = "The parent's statistics are marked as not measured"
+answer = "yes"
+evidence = ["test:the_parents_statistics_are_marked_as_not_measured"]
+
+[[section.statement]]
+id = "8.1.4.4-a"
+level = "shall"
+feature = "What can be configured can be written by management"
+answer = "no"
+departures = ["ptp.management-read-only"]
+note = "Management only reads. Settings are made by flags, and priority1 from a program while the clock runs"
+
+[[section.statement]]
+id = "8.2-a"
+level = "shall"
+feature = "The data sets hold what the clock is and does"
+answer = "partial"
+evidence = [
+  "test:management_reads_the_data_sets_of_a_follower_and_of_a_master",
+  "ci-test:pmc_reads_a_serving_clock in PTP management, against linuxptp's pmc",
+  "ci-test:pmc_reads_an_st_2059_2_follower in PTP management, against linuxptp's pmc",
+]
+note = "The default, parent and port data sets, stepsRemoved and the path delay are read back; the offset from the master is given and no test checks it"
+
+[[section.statement]]
+id = "9.3.5-a"
+level = "shall"
+feature = "They follow a change of role or of master"
+answer = "partial"
+evidence = [
+  "test:management_reads_the_data_sets_of_a_follower_and_of_a_master",
+  "test:the_utc_offset_announced_is_configured_or_the_leaders",
+]
+note = "Shown for the parent, stepsRemoved and the UTC offset. The rest of the time properties come from the master's Announce, and no test has them differ from this clock's own"
+
+[[section.statement]]
+id = "12.1-a"
+level = "shall"
+feature = "A clock that follows is kept to its master's time"
+answer = "yes"
+evidence = [
+  "test:locks_exactly_on_a_clean_link",
+  "ci-test:a_follower_locks_to_a_served_clock_within_10_s in PTP between two processes, on loopback",
+  "hardware:docs/hardware-results.md#tried-against-hardware a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels",
+]
+note = "As a time worked out from the machine's own counter. The system clock is not moved, but by `anyway ptp sys`"
+
+[[section]]
+clause = "9.2"
+title = "The port's states"
+
+[[section.statement]]
+id = "9.2.5-a"
+level = "shall"
+feature = "The state machine of figure 30, or of figure 31 for a clock that only follows"
+answer = "partial"
+evidence = ["test:alone_it_listens_then_becomes_grandmaster"]
+departures = ["ptp.port-states"]
+note = "It has listening, serving and following. There is no FAULTY and no DISABLED state either: a port whose network is gone sends nothing and tries again"
+
+[[section.statement]]
+id = "9.2.2-a"
+level = "shall"
+feature = "A clock that only follows never serves"
+answer = "yes"
+evidence = [
+  "test:a_follow_only_clock_never_becomes_master",
+  "test:a_slave_only_clock_reports_class_255_and_never_announces",
+]
+
+[[section.statement]]
+id = "9.2.6.9-a"
+level = "shall"
+feature = "A state decision at least once an Announce interval"
+answer = "unverified"
+note = "A decision is made at each Announce that arrives and at each pass of the clock, meant to be 10 ms apart at most; no test measures it"
+
+[[section.statement]]
+id = "9.2.6.12-a"
+level = "shall"
+feature = "The receipt timeout is announceReceiptTimeout of its own Announce intervals, and a random part of up to one more"
+answer = "partial"
+evidence = [
+  "test:the_aes67_follower_keeps_four_intervals_and_its_6_s_floor_with_a_random_part",
+  "test:under_the_annex_a_defaults_a_master_is_lost_three_stated_intervals_after",
+]
+departures = ["ptp.stated-interval", "ptp.listen-floor"]
+note = "The random part is there. The interval is the one the master states, as the option of 17.8 has it, and that option cannot be turned off (I.3.3-a). As delivered there is also a floor of 6 s, and long gaps lengthen it. In every mode a clock that starts listens for 6 s at least before it serves"
+
+[[section.statement]]
+id = "9.2.6.12-b"
+level = "shall"
+feature = "When it runs out, a clock that may serve does"
+answer = "partial"
+strict = "partial"
+evidence = [
+  "test:under_the_standard_election_a_lost_master_is_not_waited_for",
+  "ci-test:under_strict_a_better_clock_takes_over_at_once in PTP between two processes, on loopback",
+]
+departures = ["ptp.serve-hold"]
+note = "Under strict it serves at once, but where another master has qualified it follows that one instead"
+
+[[section]]
+clause = "9.3"
+title = "Best master clock algorithm"
+
+[[section.statement]]
+id = "9.3.2.3-a"
+level = "shall"
+feature = "Records of masters weighed and not chosen are deleted"
+answer = "no"
+departures = ["ptp.records-kept"]
+note = "They are kept, up to 16 for 64 s, so that the next best is followed at once when a master goes. No setting changes it"
+
+[[section.statement]]
+id = "9.5.3-a"
+level = "shall"
+feature = "An Announce from a new master is discarded when the list is full"
+answer = "no"
+evidence = ["test:a_flood_of_new_identities_does_not_push_out_a_qualified_backup"]
+departures = ["ptp.records-kept"]
+note = "It takes the place of the one heard longest ago that has not qualified, so that a flood of names does not fill the list for good"
+
+[[section.statement]]
+id = "9.3.2.3-b"
+level = "shall"
+feature = "Every qualified master is weighed"
+answer = "partial"
+strict = "yes"
+evidence = [
+  "test:the_best_of_several_qualified_masters_is_found_pairwise",
+  "test:under_the_standard_election_a_better_master_needs_no_sync",
+  "test:a_better_master_needs_no_syncs_while_ptp_is_strict",
+]
+departures = ["ptp.sync-required"]
+note = "A better master that has qualified waits for its first Sync before it is followed, and one that announces and sends no Sync is left out of the choice for 10 to 60 s while another is known. Under strict neither is so"
+
+[[section.statement]]
+id = "9.3.2.4-a"
+level = "shall"
+feature = "A master qualifies within a window of four Announce intervals"
+answer = "no"
+strict = "yes"
+evidence = [
+  "test:under_the_annex_a_defaults_the_window_is_four_stated_intervals",
+  "test:the_qualification_window_is_four_stated_intervals_without_a_floor",
+]
+departures = ["ptp.foreign-window-floor"]
+note = "Under strict, four of the intervals the master states (17.8)"
+
+[[section.statement]]
+id = "9.3.2.4-b"
+level = "shall"
+feature = "Room for at least five masters"
+answer = "yes"
+value = "16"
+evidence = ["test:a_flood_of_new_identities_does_not_push_out_a_qualified_backup"]
+
+[[section.statement]]
+id = "9.3.2.5-a"
+level = "shall"
+feature = "Two different Announces qualify a master, the first one heard too"
+answer = "yes"
+evidence = [
+  "test:a_duplicated_announce_does_not_qualify_a_master",
+  "test:the_first_master_is_followed_only_once_it_qualifies",
+  "test:two_distinct_announces_within_the_window_qualify_and_not_beyond_it",
+]
+
+[[section.statement]]
+id = "9.3.2.5-b"
+level = "shall"
+feature = "Its own Announces do not qualify, nor those 255 steps or more away"
+answer = "yes"
+evidence = [
+  "test:random_announces_never_make_a_clock_follow_itself_nor_leave_two_leaders",
+  "test:an_announce_255_steps_removed_is_ignored",
+]
+
+[[section.statement]]
+id = "9.3.2.2-a"
+level = "shall"
+feature = "Messages marked alternateMaster are dropped"
+answer = "yes"
+evidence = [
+  "test:messages_of_another_sdo_or_marked_alternate_master_are_not_used",
+  "test:a_worse_announce_of_another_sdo_or_marked_alternate_master_is_not_remembered",
+]
+
+[[section.statement]]
+id = "9.3.3-a"
+level = "shall"
+feature = "The state decision of figure 33 is acted on at once"
+answer = "partial"
+strict = "partial"
+evidence = [
+  "test:under_the_standard_election_a_better_clock_joining_serves_at_once_and_the_follower_steps",
+  "test:under_the_standard_election_the_first_worse_announce_hands_over",
+  "test:under_the_standard_election_a_better_master_needs_no_sync",
+  "ci-test:under_strict_a_better_clock_takes_over_at_once in PTP between two processes, on loopback",
+]
+departures = [
+  "ptp.follow-then-take-over",
+  "ptp.two-worse-announces",
+  "ptp.sync-required",
+  "ptp.leader-allow-list",
+  "ptp.port-states",
+]
+note = "Under strict a clock that should serve does so at once, and one that should follow a better master does so once that one has qualified. There is no PASSIVE state"
+
+[[section.statement]]
+id = "9.3.4-a"
+level = "shall"
+feature = "Two clocks are compared as figures 34 and 35 say"
+answer = "yes"
+evidence = [
+  "test:figure_34_two_grandmasters_each_step_decides_in_order",
+  "test:figure_34_equal_grandmasters_skip_to_topology_whatever_their_data",
+  "test:figure_35_steps_removed_more_than_one_apart",
+  "test:figure_35_steps_removed_one_apart_receiver_against_sender",
+]
+
+[[section]]
+clause = "9.5"
+title = "Messages"
+
+[[section.statement]]
+id = "9.5.1-a"
+level = "shall"
+feature = "Requests to send are carried out in order, and changes are made whole"
+answer = "partial"
+evidence = [
+  "test:answers_go_in_the_order_asked_and_the_data_sets_change_whole",
+  "test:no_follow_up_leaves_for_a_sync_sent_before_serving_stopped",
+]
+note = "A Sync's Follow_Up is dropped when this clock is no longer the master by the time it is due, as when a better clock takes over or the machine slept in between. Answers go in the order asked and the data sets change whole; the order between what two threads send at the same moment is not tested"
+
+[[section.statement]]
+id = "9.5.2.2-a"
+level = "shall"
+feature = "Its own messages, heard again, are ignored"
+answer = "partial"
+evidence = ["test:our_own_announce_heard_three_times_is_no_clash"]
+note = "Shown for Announces, which are also watched for a clash of identities. The code drops the others by their sender; no test sends one back"
+
+[[section.statement]]
+id = "9.5.4-a"
+level = "shall"
+feature = "Sync, Follow_Up and Delay_Resp are taken from the master only"
+answer = "yes"
+evidence = ["test:ignores_other_domains_and_lesser_masters"]
+
+[[section.statement]]
+id = "9.5.5-a"
+level = "shall"
+feature = "A Follow_Up is matched to its Sync by sender and number"
+answer = "yes"
+evidence = [
+  "test:a_follow_up_read_before_its_sync_is_used",
+  "test:forgeries_timed_into_the_gap_between_sync_and_follow_up_lose_nothing",
+]
+
+[[section.statement]]
+id = "9.5.8-a"
+level = "shall"
+feature = "Announces go at the stated interval: the mean, and 9 in 10, within 30 %"
+answer = "unverified"
+note = "The rate is seen on loopback (`strict_announces_the_annex_a_values`); the spread of the intervals has not been measured"
+
+[[section.statement]]
+id = "9.5.9-a"
+level = "shall"
+feature = "The same for Syncs"
+answer = "unverified"
+note = "The number sent is counted in simulation; the intervals have not been measured"
+
+[[section.statement]]
+id = "9.5.9-b"
+level = "shall"
+feature = "A two-step Sync has its Follow_Up, with the time it left"
+answer = "partial"
+evidence = [
+  "test:what_a_master_sends_is_well_formed",
+  "test:a_slow_sync_send_still_gets_its_follow_up_with_the_software_time",
+]
+note = "But for one whose Follow_Up falls after this clock has stopped serving: it is dropped (9.5.1-a)"
+
+[[section.statement]]
+id = "9.5.9-c"
+level = "shall"
+feature = "A two-step Sync has an origin time of 0, or near the truth, and a correction of 0"
+answer = "partial"
+evidence = ["test:what_a_master_sends_is_well_formed"]
+note = "The origin is 0; no test reads the correction"
+
+[[section.statement]]
+id = "9.5.10-a"
+level = "shall"
+feature = "The Follow_Up goes before the next Sync"
+answer = "yes"
+evidence = ["ci-test:a_follow_up_is_sent_before_the_next_sync in PTP between two processes, on loopback"]
+
+[[section.statement]]
+id = "9.5.11.1-a"
+level = "shall"
+feature = "Delay_Req only while following, and by multicast"
+answer = "yes"
+evidence = [
+  "ci-test:the_system_clock_s_follower_only_ever_sends_delay_requests in PTP between two processes, on loopback",
+  "ci:PTP, RTP, SAP and IGMP over the pair",
+]
+note = "Nothing is sent while no master is heard; where they go is read off a veth pair"
+
+[[section.statement]]
+id = "9.5.6-a"
+level = "shall"
+feature = "Delay_Req is answered only while serving"
+answer = "yes"
+evidence = ["test:a_delay_req_is_answered_only_while_serving"]
+
+[[section.statement]]
+id = "9.5.7-a"
+level = "shall"
+feature = "A Delay_Resp is taken only if it answers this clock's own request"
+answer = "yes"
+evidence = ["test:a_delay_resp_meant_for_another_clock_or_request_is_not_taken"]
+
+[[section.statement]]
+id = "9.5.11-a"
+level = "shall"
+feature = "Delay_Req no more often, on average, than the master allows"
+answer = "partial"
+evidence = [
+  "test:delay_reqs_are_spaced_irregularly_with_the_stated_interval_as_the_mean",
+  "test:a_master_allowing_one_delay_req_in_32_s_is_asked_no_more_often",
+]
+departures = ["ptp.first-delay-req"]
+note = "Kept once a path delay is held. Until the first answer comes it asks every second, also of a master that allows fewer"
+
+[[section.statement]]
+id = "9.5.11-b"
+level = "shall"
+feature = "At random moments, evenly spread from 0 to twice the interval"
+answer = "yes"
+evidence = ["test:delay_req_waits_are_drawn_uniformly_from_0_to_twice_the_interval"]
+note = "The clock wakes when one is due"
+
+[[section.statement]]
+id = "9.5.12-a"
+level = "shall"
+feature = "Delay_Req is answered with its arrival time, by multicast or unicast as it came"
+answer = "yes"
+evidence = [
+  "test:what_a_master_sends_is_well_formed",
+  "test:a_unicast_delay_req_is_answered_unicast",
+  "test:delay_reqs_at_128_a_second_are_all_answered",
+]
+note = "Past 256 a second for one follower they are refused and counted"
+
+[[section]]
+clause = "11"
+title = "Offset and delay"
+
+[[section.statement]]
+id = "11.2-a"
+level = "shall"
+feature = "The offset, from one-step and two-step Syncs, corrections counted"
+answer = "yes"
+evidence = [
+  "test:locks_exactly_on_a_clean_link",
+  "test:a_follower_locks_to_a_grandmaster_and_measures_the_path",
+  "hardware:docs/hardware-results.md#tried-against-hardware a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels",
+]
+departures = ["ptp.step-guard"]
+note = "One-step in simulation only. No boundary or transparent clock has been in the path"
+
+[[section.statement]]
+id = "11.3-a"
+level = "shall"
+feature = "The delay request-response mechanism"
+answer = "yes"
+evidence = [
+  "test:a_follower_locks_to_a_grandmaster_and_measures_the_path",
+  "ci-test:a_follower_locks_to_a_served_clock_within_10_s in PTP between two processes, on loopback",
+  "hardware:docs/hardware-results.md#tried-against-hardware a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels",
+]
+
+[[section.statement]]
+id = "11.4-a"
+level = "shall"
+feature = "The peer delay mechanism, where it is chosen"
+answer = "yes"
+evidence = [
+  "test:a_two_step_answer_gives_the_link_delay",
+  "test:the_answer_copies_sequence_domain_requester_and_correction",
+  "ci-test:ptp4l_serving_and_this_clock_following_measure_each_other in PTP peer delay, against linuxptp's ptp4l",
+  "ci-test:this_clock_serving_and_ptp4l_following_measure_each_other in PTP peer delay, against linuxptp's ptp4l",
+]
+note = "Against linuxptp in a network namespace, never on a wire"
+
+[[section.statement]]
+id = "11.4.3-a"
+level = "shall"
+feature = "Two answers to one peer delay request are dealt with"
+answer = "yes"
+value = "neither is used, nor any until 16 requests in a row have one answer"
+evidence = [
+  "test:a_persistent_second_responder_is_kept_out_of_the_filter",
+  "test:a_known_second_responder_alone_after_a_hold_is_held_again",
+]
+
+[[section]]
+clause = "13"
+title = "Message formats"
+
+[[section.statement]]
+id = "13.3-a"
+level = "shall"
+feature = "Header fields as sent: version, length, flags, logMessageInterval, reserved fields at 0"
+answer = "yes"
+evidence = [
+  "test:every_field_sent_is_as_its_edition_asks",
+  "test:what_a_master_sends_is_well_formed",
+]
+
+[[section.statement]]
+id = "13.3-b"
+level = "shall"
+feature = "The unicast flag is set on unicast messages"
+answer = "yes"
+evidence = ["test:a_unicast_delay_resp_carries_the_unicast_flag_and_a_multicast_one_does_not"]
+
+[[section.statement]]
+id = "13.3-c"
+level = "shall"
+feature = "Fields that are obsolete or reserved are ignored when read"
+answer = "yes"
+evidence = ["test:reserved_and_obsolete_fields_are_ignored_when_read"]
+
+[[section.statement]]
+id = "13.5-a"
+level = "shall"
+feature = "The bodies of Announce, Sync, Follow_Up, Delay_Req and Delay_Resp"
+answer = "yes"
+evidence = [
+  "base:anyway-stream-proto sync_layout_matches_the_standard",
+  "ci-test:this_clock_serving_and_ptp4l_following_measure_each_other in PTP peer delay, against linuxptp's ptp4l",
+  "hardware:docs/hardware-results.md#tried-against-hardware a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels",
+]
+
+[[section.statement]]
+id = "13.9-a"
+level = "shall"
+feature = "The bodies of the peer delay messages"
+answer = "yes"
+evidence = [
+  "base:anyway-stream-proto peer_delay_layouts_match_the_standard",
+  "ci-test:ptp4l_serving_and_this_clock_following_measure_each_other in PTP peer delay, against linuxptp's ptp4l",
+]
+
+[[section]]
+clause = "15"
+title = "Management (optional since IEEE 1588e-2024)"
+
+[[section.statement]]
+id = "15-a"
+level = "may"
+feature = "Management messages"
+answer = "yes"
+value = "reading: the default, current, parent, time properties and port data sets, and the clock's description. Nothing can be set"
+evidence = [
+  "ci:PTP management, against linuxptp's pmc",
+  "test:every_data_set_and_the_clock_description_are_answered",
+  "test:a_get_is_answered_with_a_response_addressed_to_the_requester",
+]
+
+[[section.statement]]
+id = "15.4-a"
+level = "shall"
+feature = "Only requests addressed to this clock are answered"
+answer = "yes"
+evidence = ["test:only_requests_addressed_here_are_answered"]
+
+[[section.statement]]
+id = "15.5-a"
+level = "shall"
+feature = "What is not supported is answered with that error"
+answer = "yes"
+evidence = [
+  "test:anything_else_is_not_supported",
+  "test:null_management_set_and_command_are_answered_not_refused",
+]
+note = "A refused SET or COMMAND at most once a second, against floods"
+
+[[section]]
+clause = "Annex C"
+title = "UDP over IPv4"
+
+[[section.statement]]
+id = "C.2-a"
+level = "shall"
+feature = "Ports 319 and 320, and a manager answered at the port it asked from"
+answer = "yes"
+evidence = [
+  "ci:PTP management, against linuxptp's pmc",
+  "ci:PTP peer delay, against linuxptp's ptp4l",
+  "test:a_manager_on_any_port_gets_its_answer_on_that_port",
+]
+
+[[section.statement]]
+id = "C.3-a"
+level = "shall"
+feature = "Groups 224.0.1.129 and, for peer delay, 224.0.0.107"
+answer = "yes"
+evidence = [
+  "ci:PTP management, against linuxptp's pmc",
+  "ci:PTP peer delay, against linuxptp's ptp4l",
+  "test:what_a_p2p_port_sends_goes_to_the_peer_delay_group",
+]
+
+[[section.statement]]
+id = "C.3-b"
+level = "shall"
+feature = "Peer delay messages do not leave the link: a time to live of 1"
+answer = "yes"
+evidence = ["ci:PTP, RTP, SAP and IGMP over the pair"]
+note = "Every PTP message has it"
+
+[[section.statement]]
+id = "C.5-a"
+level = "should"
+feature = "Event messages carry the highest class selector"
+answer = "partial"
+evidence = ["ci:PTP, RTP, SAP and IGMP over the pair"]
+note = "They carry 46, which AES67 and ST 2059-2 ask for"
+
+[[section.statement]]
+id = "C.6-a"
+level = "shall"
+feature = "No IPv4 options"
+answer = "yes"
+evidence = ["ci:PTP, RTP, SAP and IGMP over the pair"]
+
+[[section.statement]]
+id = "C.7-a"
+level = "shall"
+feature = "An address given in a data set has the four octets of IPv4"
+answer = "yes"
+evidence = ["test:every_data_set_and_the_clock_description_are_answered"]
+
+[[section]]
+clause = "Annex I"
+title = "The default profiles"
+note = "Answered for `--ptp-profile 1588-e2e` (I.3) and `1588-p2p` (I.4). Without that flag the clock runs AES67's media profile, whose values are in [aes67.md](aes67.md)."
+
+[[section.statement]]
+id = "I.3.1-a"
+level = "shall"
+feature = "The profile's identifier (also I.4.1)"
+answer = "yes"
+evidence = ["test:the_default_profiles_identifier_follows_the_edition_spoken"]
+
+[[section.statement]]
+id = "I.3.2-a"
+level = "shall"
+feature = "Announce, Sync, delay and receipt timeout values at their defaults (also I.4.2)"
+answer = "yes"
+evidence = ["test:the_ieee_1588_default_profiles_serve_at_their_defaults"]
+
+[[section.statement]]
+id = "I.3.2-b"
+level = "shall"
+feature = "The whole range of each can be set (also I.4.2)"
+answer = "yes"
+evidence = [
+  "test:the_ieee_1588_default_profiles_take_their_ranges_at_each_end",
+  "test:port_intervals_are_checked_and_carried_into_the_clock",
+  "test:port_intervals_are_taken_within_their_profiles_ranges",
+]
+
+[[section.statement]]
+id = "I.3.2-c"
+level = "shall"
+feature = "priority1 and priority2 are 128 unless set (also I.4.2)"
+answer = "partial"
+evidence = ["test:under_the_ieee_1588_default_profiles_the_priorities_are_128_unless_set"]
+note = "So for a clock that serves when it is the best, and for one that only follows. With `--grandmaster` and no `--priority1`, priority1 is 250"
+
+[[section.statement]]
+id = "I.3.2-d"
+level = "shall"
+feature = "Domain 0 and sdoId 0 unless set (also I.4.2)"
+answer = "yes"
+evidence = [
+  "test:every_field_sent_is_as_its_edition_asks",
+  "test:the_ieee_1588_default_profiles_serve_at_their_defaults",
+]
+
+[[section.statement]]
+id = "I.3.2-e"
+level = "shall"
+feature = "The averaging time of the stated variance is 1 s (also I.4.2)"
+answer = "unverified"
+evidence = ["code:crates/anyway-stream/src/steadiness.rs"]
+note = "The code keeps one residual a second; no test names the figure"
+
+[[section.statement]]
+id = "I.3.3-a"
+level = "shall"
+feature = "The options of clauses 16 and 17 are off until asked for (also I.4.3)"
+answer = "no"
+departures = ["ptp.stated-interval"]
+note = "17.8, which takes the timeouts from the interval the master states, is always on. No other is built, but the allow-list of grandmasters, which is not the standard's (`ptp.leader-allow-list`)"
+
+[[section.statement]]
+id = "I.3.3-b"
+level = "shall"
+feature = "Delay request-response by default; peer delay in I.4"
+answer = "yes"
+evidence = [
+  "test:the_ieee_1588_default_profiles_serve_at_their_defaults",
+  "test:the_delay_mechanism_is_the_profiles_unless_asked",
+]
+
+[[section.statement]]
+id = "I.3.4-a"
+level = "shall"
+feature = "A grandmaster within 0.01 % (also I.4.4)"
+answer = "unverified"
+note = "No machine's free-running frequency has been measured"
+
+[[section.statement]]
+id = "I.3.4-b"
+level = "shall"
+feature = "A follower can follow any clock that is within 0.01 % (also I.4.4)"
+answer = "unverified"
+note = "Tested in simulation at 23 millionths, not at 100"
+
+[[section]]
+clause = "Outside"
+title = "What this clock is not"
+
+[[section.statement]]
+id = "10-a"
+level = "information"
+feature = "Boundary and transparent clocks"
+value = "neither: one port, an ordinary clock"
+
+[[section.statement]]
+id = "16-a"
+level = "information"
+feature = "Options of clauses 16 and 17"
+value = "none built but 17.8 (I.3.3-a): no unicast negotiation, path trace, security TLV or enhanced accuracy"

@@ -251,6 +251,7 @@ Python 3.11 or later as `python3`):
     scripts/test-privacy-scan.sh     # the scan's own tests
     scripts/privacy-scan.sh          # tracked files and packaged crates
     scripts/check-licence-notice.sh  # the licence header in every source file
+    scripts/check-doc-links.py       # links between the documents lead to files
     scripts/check-packages.sh        # LICENSE and README.md in every packaged crate
     scripts/check-deprecations.sh    # every #[deprecated] has since and a note naming its replacement
     scripts/check-msrv.sh            # rust-version, the CI jobs and the six-month rule

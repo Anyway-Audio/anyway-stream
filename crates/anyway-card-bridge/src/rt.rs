@@ -80,6 +80,10 @@ use crate::mac::leave_real_time;
 /// the output lag and the engine's margin (two packets, at least 2 ms:
 /// [`CardFormat::margin_frames`]), so the history was read that far a tick
 /// before. 144 on the Mac's card (at 48 kHz in 1 ms packets).
+///
+/// The packet is stamped with its own frame, the time it is sent, and not
+/// that far back: a receiver with a short fixed delay (Dante's in AES67
+/// mode has 2 ms) would have no time left to play it.
 pub(crate) fn send_behind(output_lag: u32, format: CardFormat) -> i64 {
     output_lag as i64 + format.margin_frames() as i64
 }
@@ -1133,7 +1137,7 @@ pub(crate) struct Cut<'a> {
 impl PacketSource for Cut<'_> {
     /// The packet for media frame `frame` carries the card's output from
     /// [`send_behind`] the card's output lag frames before it, stamped with
-    /// the frame it was taken at; silence while the card is settling.
+    /// `frame`, the time it is sent; silence while the card is settling.
     fn fill(&mut self, frame: i64, _: &ClockModel, _: &MediaClock, samples: &mut [f32]) -> i64 {
         self.counters.last_cut.store(frame, Ordering::Relaxed);
         let taken_at = frame - self.send_behind;
@@ -1154,7 +1158,7 @@ impl PacketSource for Cut<'_> {
                 self.counters.silent.fetch_add(1, Ordering::Relaxed);
             }
         }
-        taken_at
+        frame
     }
 }
 
@@ -1668,16 +1672,13 @@ impl Session for HostReceive {
 impl Prime for SendSlot {
     /// Its first packet, silent, sent from the main thread (see [`Prime`]),
     /// stamped as the real-time thread stamps the packets after it.
-    fn prime(&mut self, send_behind: i64) {
-        self.session.send_next(&mut Silence { send_behind });
+    fn prime(&mut self) {
+        self.session.send_next(&mut Silence);
     }
 }
 
-/// A packet of silence, stamped as [`Cut`] stamps a packet: `send_behind`
-/// frames before its frame.
-struct Silence {
-    send_behind: i64,
-}
+/// A packet of silence, stamped as [`Cut`] stamps a packet: with its frame.
+struct Silence;
 
 impl anyway_stream::send_session::PacketSource for Silence {
     fn fill(
@@ -1688,7 +1689,7 @@ impl anyway_stream::send_session::PacketSource for Silence {
         samples: &mut [f32],
     ) -> i64 {
         samples.fill(0.0);
-        frame - self.send_behind
+        frame
     }
 }
 
@@ -2396,8 +2397,8 @@ mod tests {
         // The Mac card's output lag and two packets: 48 + 96.
         {
             let mut cut = bench.engine.cut(&[1, 2], &bench.shared.sends[0]);
-            let taken = cut.fill(frame, &model, &MEDIA, &mut samples);
-            assert_eq!(taken, frame - 144);
+            let stamp = cut.fill(frame, &model, &MEDIA, &mut samples);
+            assert_eq!(stamp, frame, "stamped as sent");
         }
         assert!(samples.iter().all(|&s| s == 0.0));
         assert_eq!(bench.shared.sends[0].silent.load(Ordering::Relaxed), 1);
@@ -2407,8 +2408,9 @@ mod tests {
         // The packet whose last frame is now.
         let frame = MEDIA.frame(model.ptp_ns(bench.now)) - 48;
         let mut cut = bench.engine.cut(&[1, 2], &bench.shared.sends[0]);
-        let taken = cut.fill(frame, &model, &MEDIA, &mut samples);
-        assert_eq!(taken, frame - 144);
+        let stamp = cut.fill(frame, &model, &MEDIA, &mut samples);
+        assert_eq!(stamp, frame, "stamped as sent");
+        let taken = frame - 144;
         let card_frame = bench.engine.line.card_frame(taken).unwrap() as u64;
         for (i, row) in samples.as_chunks::<2>().0.iter().enumerate() {
             let f = card_frame + i as u64;
@@ -2809,7 +2811,8 @@ mod tests {
         let frame = MEDIA.frame(moved.ptp_ns(bench.now)) - 48;
         let mut samples = vec![9.0f32; FRAMES_PER_PACKET as usize * 2];
         let mut cut = bench.engine.cut(&[1, 2], &bench.shared.sends[0]);
-        let taken = cut.fill(frame, &moved, &MEDIA, &mut samples);
+        assert_eq!(cut.fill(frame, &moved, &MEDIA, &mut samples), frame);
+        let taken = frame - 144;
         let card_frame = bench.engine.line.card_frame(taken).unwrap() as u64;
         for (i, row) in samples.as_chunks::<2>().0.iter().enumerate() {
             let f = card_frame + i as u64;
@@ -3126,7 +3129,8 @@ mod tests {
             let mut samples = vec![9.0f32; FRAMES_PER_PACKET as usize * self.outputs.len()];
             let mut cut = cutter.cut(&self.outputs);
             let taken = cut.fill(self.next, &model(0.0), &MEDIA, &mut samples);
-            self.cuts.push((taken, samples));
+            assert_eq!(taken, self.next, "stamped as sent");
+            self.cuts.push((taken - cutter.send_behind, samples));
             self.next += FRAMES_PER_PACKET as i64;
             self.sent += 1;
             SendProgress {
@@ -3426,12 +3430,13 @@ mod tests {
             }
         }
         // The packet whose last frame is now carries output from 336
-        // frames before its timestamp.
+        // frames before its timestamp, the time it is sent.
         let frame = MEDIA.frame(model.ptp_ns(bench.now)) - 48;
         let mut samples = vec![9.0f32; FRAMES_PER_PACKET as usize * 2];
         let mut cut = bench.engine.cut(&[1, 2], &bench.shared.sends[0]);
-        let taken = cut.fill(frame, &model, &MEDIA, &mut samples);
-        assert_eq!(taken, frame - 336);
+        let stamp = cut.fill(frame, &model, &MEDIA, &mut samples);
+        assert_eq!(stamp, frame, "stamped as sent");
+        let taken = frame - 336;
         let card_frame = bench.engine.line.card_frame(taken).unwrap() as u64;
         for (i, row) in samples.as_chunks::<2>().0.iter().enumerate() {
             let f = card_frame + i as u64;
@@ -3808,8 +3813,9 @@ mod tests {
         let mut samples = vec![9.0f32; FRAMES_PER_PACKET as usize * 2];
         let silent = bench.shared.sends[0].silent.load(Ordering::Relaxed);
         let mut cut = bench.engine.cut(&[1, 2], &bench.shared.sends[0]);
-        let taken = cut.fill(frame, &model, &MEDIA, &mut samples);
-        assert_eq!(taken, frame - 336);
+        let stamp = cut.fill(frame, &model, &MEDIA, &mut samples);
+        assert_eq!(stamp, frame, "stamped as sent");
+        let taken = frame - 336;
         let card_frame = bench.engine.line.card_frame(taken).unwrap() as u64;
         for (i, row) in samples.as_chunks::<2>().0.iter().enumerate() {
             let f = card_frame + i as u64;
@@ -3877,7 +3883,8 @@ mod tests {
         sent: u64,
         /// Each packet sent: (when it left, its first frame, its stamp).
         packets: Vec<(i64, i64, i64)>,
-        /// Each packet cut on the real-time thread: its stamp and samples.
+        /// Each packet cut on the real-time thread: the media frame its
+        /// audio was taken at, and its samples.
         cuts: Vec<(i64, Vec<f32>)>,
     }
 
@@ -3907,11 +3914,10 @@ mod tests {
             frame - frame.rem_euclid(packet) + packet
         }
 
-        /// Primed off the real-time thread at the clock's time, stamped
-        /// `send_behind` frames back; gives when that is done (its first
+        /// Primed off the real-time thread at the clock's time; gives when that is done (its first
         /// packet sent), the time from which it can be handed over.
-        fn primed(mut self, send_behind: i64) -> (TimedSend, i64) {
-            self.prime(send_behind);
+        fn primed(mut self) -> (TimedSend, i64) {
+            self.prime();
             let first = self.frame.unwrap() - FRAMES_PER_PACKET as i64;
             let done = self.due(first);
             (self, done)
@@ -3937,7 +3943,7 @@ mod tests {
             self.frame = Some(frame + FRAMES_PER_PACKET as i64);
             self.sent += 1;
             self.packets.push((left, frame, stamp));
-            self.cuts.push((stamp, samples));
+            self.cuts.push((frame - cutter.send_behind, samples));
             SendProgress {
                 sent: self.sent,
                 late_ns: left - due,
@@ -3948,12 +3954,11 @@ mod tests {
     impl Prime for TimedSend {
         /// As `SendSlot`'s: its first packet, on the main thread, whose
         /// wait does not hold the real-time thread's clock.
-        fn prime(&mut self, send_behind: i64) {
+        fn prime(&mut self) {
             let first = self.first(self.clock.get());
             self.frame = Some(first + FRAMES_PER_PACKET as i64);
             self.sent += 1;
-            self.packets
-                .push((self.due(first), first, first - send_behind));
+            self.packets.push((self.due(first), first, first));
         }
     }
 
@@ -4320,8 +4325,7 @@ mod tests {
         /// `passes_after` passes after its first packet has gone (0: at
         /// once, before the next pass begins).
         fn add_primed(&mut self, slot: usize, send: TimedSend, passes_after: usize) {
-            let behind = send_behind(self.bench.engine.output_lag, CardFormat::DEFAULT);
-            let (send, done) = send.primed(behind);
+            let (send, done) = send.primed();
             self.until(done);
             self.passes(passes_after);
             self.bench.command(ToEngine::Send { slot, send });
@@ -4572,16 +4576,11 @@ mod tests {
         let group = Ipv4Addr::new(239, 69, 0, 1);
         let receiver = net::open_receiver(group, 0, lo, true).unwrap();
         let port = receiver.local_addr().unwrap().port();
+        let clock = ClockModel::fixed(local_now_ns(), net::system_tai_ns());
         let mut config = SendConfig::new("Prime check", 2);
         config.destination = Some(group);
         config.port = port;
-        let session = SendSession::open(
-            lo,
-            config,
-            None,
-            ClockModel::fixed(local_now_ns(), net::system_tai_ns()),
-        )
-        .unwrap();
+        let session = SendSession::open(lo, config, None, clock).unwrap();
         let mut slot = SendSlot::new(session, vec![0, 1].into());
         let behind = send_behind(48, CardFormat::DEFAULT);
         // (sequence, timestamp) of the next packet; none within 10 ms.
@@ -4601,11 +4600,11 @@ mod tests {
         receiver
             .set_read_timeout(Some(Duration::from_millis(10)))
             .unwrap();
-        slot.prime(behind);
+        slot.prime();
         let first = read(&receiver).expect("the primed packet");
         assert_eq!(read(&receiver), None, "one packet only");
         // The next, as the real-time thread sends it: cut from the card's
-        // history (silence, the line not locked), stamped send_behind back.
+        // history (silence, the line not locked), stamped a packet on.
         let (line, history) = (Line::new(), OutputHistory::new(MAC_MOST));
         let counters = SendCounters::default();
         let cutter = Cutter {
@@ -4619,6 +4618,22 @@ mod tests {
         let second = read(&receiver).expect("the next packet");
         assert_eq!(second.0, first.0.wrapping_add(1));
         assert_eq!(second.1, first.1.wrapping_add(FRAMES_PER_PACKET));
+        // Each arrives a packet after its timestamp, and well within the
+        // 2 ms of a receiver such as Dante's. The best of 50: a machine
+        // that holds the test off makes some late.
+        // `mediaclk:direct=0`, as every send here has.
+        let media = MEDIA;
+        let nearest = (0..50)
+            .map(|_| {
+                slot.send_next(&cutter);
+                let (_, stamp) = read(&receiver).expect("a packet");
+                media
+                    .timestamp_at(clock.ptp_ns(local_now_ns()))
+                    .wrapping_sub(stamp) as i32
+            })
+            .min()
+            .unwrap();
+        assert!((48..96).contains(&nearest), "{nearest} frames behind");
     }
     #[test]
     fn a_loop_stalled_five_milliseconds_sends_only_the_cards_audio_after_it() {

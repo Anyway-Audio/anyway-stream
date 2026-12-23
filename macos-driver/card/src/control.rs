@@ -10,8 +10,11 @@
 //! Not for a real-time thread.
 
 use anyway_card_layout::names::{self, parse_line, MAX_LINES, MAX_NAMED_CHANNEL, MAX_NAME_BYTES};
-use anyway_card_layout::{valid_channels, MAX_CHANNELS, MIN_CHANNELS};
+use anyway_card_layout::{
+    unwrap_name, valid_channels, AccessName, MAX_CHANNELS, MIN_CHANNELS, NONCE_BYTES,
+};
 use std::ffi::{c_char, c_void, CStr, CString};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The card's device UID.
 // Kept from before the rename, on purpose: Core Audio, DAWs and aggregate
@@ -32,6 +35,9 @@ pub enum ControlError {
     BadNames(String),
     /// The plug-in sent a version text that does not read.
     BadVersion(String),
+    /// The card takes changes only from programs of the user at the Mac's
+    /// screen, and this program's user is not.
+    NotConsoleUser,
     /// Core Audio answered with this OSStatus.
     CoreAudio(i32),
 }
@@ -48,6 +54,9 @@ impl std::fmt::Display for ControlError {
             ),
             ControlError::BadNames(why) => f.write_str(why),
             ControlError::BadVersion(text) => write!(f, "the card sent a version that does not read: {text:?}"),
+            ControlError::NotConsoleUser => f.write_str(
+                "Another user is at the Mac's screen; only that user's programs can change the card.",
+            ),
             ControlError::CoreAudio(st) => write!(f, "Core Audio refused: {}", status_text(*st)),
         }
     }
@@ -213,6 +222,157 @@ fn version_from(got: Result<String, ControlError>) -> Result<Option<PluginVersio
     }
 }
 
+/// Why the card's memory name was not given.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AccessError {
+    NotInstalled,
+    /// The plug-in answered, and not to this program's user: another user
+    /// is at the Mac's screen (or nobody is).
+    NotConsoleUser,
+    /// A plug-in from before private access (no `pdAc`), serving layouts
+    /// up to `layout` (0 when it does not say).
+    OldPlugin {
+        layout: u32,
+    },
+    /// The plug-in sent something that is not a padded memory name. Not shown.
+    BadName,
+    /// Each of [`NONCE_TRIES`] answers, padded for another request's
+    /// nonce, unpadded to no name: Core Audio answered with a value meant
+    /// for another request (a caching problem in Core Audio).
+    AnswerNotForUs,
+    /// The system's random source failed (errno).
+    NoRandom(i32),
+    /// Core Audio answered with this OSStatus.
+    Refused(i32),
+}
+
+/// Requests made, each with a new nonce, before answers that do not
+/// unpad are put down to Core Audio answering with a value meant for
+/// another request.
+pub(crate) const NONCE_TRIES: u32 = 3;
+
+/// One `pdAc` request's one-time pad, sent as the qualifier. From the
+/// system's random source, made for one request and dropped after it;
+/// never logged or shown (`Debug` withholds it), zeroed when dropped.
+pub(crate) struct Nonce([u8; NONCE_BYTES]);
+
+impl Nonce {
+    /// A new nonce from the system's random source (`getentropy`).
+    pub(crate) fn fresh() -> Result<Nonce, i32> {
+        let mut n = Nonce([0; NONCE_BYTES]);
+        // SAFETY: NONCE_BYTES (at most getentropy's 256) writable bytes.
+        let r = unsafe { libc::getentropy(n.0.as_mut_ptr() as *mut c_void, NONCE_BYTES) };
+        if r != 0 {
+            return Err(std::io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EIO));
+        }
+        Ok(n)
+    }
+
+    pub(crate) fn bytes(&self) -> &[u8; NONCE_BYTES] {
+        &self.0
+    }
+}
+
+impl Drop for Nonce {
+    fn drop(&mut self) {
+        for b in self.0.iter_mut() {
+            // SAFETY: a byte of this nonce; volatile, so the zeroing stays.
+            unsafe { std::ptr::write_volatile(b, 0) };
+        }
+    }
+}
+
+impl std::fmt::Debug for Nonce {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Nonce(withheld)")
+    }
+}
+
+/// What the plug-in sent for one `pdAc` request.
+pub(crate) enum Answer {
+    /// An empty CFData: refused (this program's user is not at the screen,
+    /// or the request was not one it takes).
+    Empty,
+    /// A CFData of up to [`NONCE_BYTES`]: the name padded with a nonce.
+    Wrapped(Vec<u8>),
+    /// Anything else (another type, a longer CFData, nothing).
+    Other,
+}
+
+/// The name of the card's memory, as the plug-in gives it to this
+/// program's user alone (`pdAc`), padded with a nonce of this request's.
+/// A secret: never log or show it.
+pub(crate) fn access_name() -> Result<AccessName, AccessError> {
+    let dev = device().map_err(|e| match e {
+        ControlError::NotInstalled => AccessError::NotInstalled,
+        ControlError::CoreAudio(st) => AccessError::Refused(st),
+        _ => AccessError::Refused(-1),
+    })?;
+    access_with(
+        |nonce| unsafe { ask_wrapped(dev, nonce) },
+        || plugin_version().ok().flatten().map(|v| v.layouts.1),
+    )
+}
+
+/// Asks (`ask`) with a new nonce each time, and unpads the answer with
+/// that request's own nonce, checking it is a well-formed name before
+/// anything is opened. An answer that does not unpad was meant for another
+/// request: asked again, up to [`NONCE_TRIES`] in all, then
+/// `AnswerNotForUs` (said once on stderr, so a Core Audio cache shows).
+/// An empty answer or 'nope' is a refusal; 'who?' (no such property) is an
+/// older plug-in, whose highest layout `old_layout` reads.
+fn access_with(
+    mut ask: impl FnMut(&Nonce) -> Result<Answer, ControlError>,
+    old_layout: impl FnOnce() -> Option<u32>,
+) -> Result<AccessName, AccessError> {
+    let mut old_layout = Some(old_layout);
+    for _ in 0..NONCE_TRIES {
+        let nonce = Nonce::fresh().map_err(AccessError::NoRandom)?;
+        let failed = match ask(&nonce) {
+            Ok(Answer::Wrapped(padded)) => match unwrap_name(&padded, nonce.bytes()) {
+                Some(name) => return Ok(name),
+                // Padded for another request's nonce: ask again, anew.
+                None => continue,
+            },
+            Ok(Answer::Empty) => AccessError::NotConsoleUser,
+            Ok(Answer::Other) => AccessError::BadName,
+            Err(ControlError::CoreAudio(st)) if st == fcc(b"nope") as i32 => {
+                AccessError::NotConsoleUser
+            }
+            Err(ControlError::CoreAudio(st)) if st == fcc(b"who?") as i32 => {
+                AccessError::OldPlugin {
+                    layout: old_layout.take().and_then(|f| f()).unwrap_or(0),
+                }
+            }
+            Err(ControlError::NotInstalled) => AccessError::NotInstalled,
+            Err(ControlError::CoreAudio(st)) => AccessError::Refused(st),
+            Err(_) => AccessError::Refused(-1),
+        };
+        return Err(failed);
+    }
+    tell_not_for_us();
+    Err(AccessError::AnswerNotForUs)
+}
+
+/// Whether Core Audio's answers meant for other requests were already
+/// reported in this process.
+static TOLD_NOT_FOR_US: AtomicBool = AtomicBool::new(false);
+
+/// Says once per process that Core Audio answered with values meant for
+/// other requests; true the first time.
+fn tell_not_for_us() -> bool {
+    let first = !TOLD_NOT_FOR_US.swap(true, Ordering::Relaxed);
+    if first {
+        eprintln!(
+            "anyway-card: Core Audio answered {NONCE_TRIES} requests for the card's memory with \
+             values meant for other requests (a Core Audio caching problem); nothing was opened."
+        );
+    }
+    first
+}
+
 // ---- Core Audio and Core Foundation, as few calls as the job needs ---------
 
 const fn fcc(s: &[u8; 4]) -> u32 {
@@ -227,6 +387,7 @@ const SEL_CHANNELS: u32 = fcc(b"pdCh");
 const SEL_STATUS: u32 = fcc(b"pdSt");
 const SEL_NAMES: u32 = fcc(b"pdNm");
 const SEL_VERSION: u32 = fcc(b"pdVr");
+const SEL_ACCESS: u32 = fcc(b"pdAc");
 const UTF8: u32 = 0x0800_0100;
 
 /// AudioObjectPropertyAddress.
@@ -268,6 +429,10 @@ extern "C" {
     fn CFStringGetTypeID() -> usize;
     fn CFStringGetLength(s: Cf) -> isize;
     fn CFStringGetMaximumSizeForEncoding(length: isize, enc: u32) -> isize;
+    fn CFDataCreate(alloc: Cf, bytes: *const u8, len: isize) -> Cf;
+    fn CFDataGetTypeID() -> usize;
+    fn CFDataGetLength(d: Cf) -> isize;
+    fn CFDataGetBytePtr(d: Cf) -> *const u8;
 }
 
 /// A new CFString the caller releases, or null.
@@ -372,6 +537,60 @@ unsafe fn get_text(dev: u32, sel: u32) -> Result<String, ControlError> {
     Ok(text)
 }
 
+/// One `pdAc` request with `nonce` as its qualifier (a CFData; the
+/// property is declared a property list both ways).
+unsafe fn ask_wrapped(dev: u32, nonce: &Nonce) -> Result<Answer, ControlError> {
+    let a = Addr {
+        sel: SEL_ACCESS,
+        scope: GLOBAL,
+        elem: 0,
+    };
+    let q = CFDataCreate(
+        std::ptr::null(),
+        nonce.bytes().as_ptr(),
+        NONCE_BYTES as isize,
+    );
+    if q.is_null() {
+        return Err(ControlError::CoreAudio(-1));
+    }
+    let mut p: Cf = std::ptr::null();
+    let mut size = std::mem::size_of::<Cf>() as u32;
+    let st = AudioObjectGetPropertyData(
+        dev,
+        &a,
+        std::mem::size_of::<Cf>() as u32,
+        &q as *const Cf as *const c_void,
+        &mut size,
+        &mut p as *mut Cf as *mut c_void,
+    );
+    CFRelease(q);
+    let answer = if st == 0 {
+        Ok(answer_of(p))
+    } else {
+        Err(ControlError::CoreAudio(st))
+    };
+    if !p.is_null() {
+        CFRelease(p);
+    }
+    answer
+}
+
+/// What a `pdAc` answer is; does not release it.
+unsafe fn answer_of(p: Cf) -> Answer {
+    if p.is_null() || CFGetTypeID(p) != CFDataGetTypeID() {
+        return Answer::Other;
+    }
+    let len = CFDataGetLength(p);
+    let bytes = CFDataGetBytePtr(p);
+    match usize::try_from(len) {
+        Ok(0) => Answer::Empty,
+        Ok(n) if n <= NONCE_BYTES && !bytes.is_null() => {
+            Answer::Wrapped(std::slice::from_raw_parts(bytes, n).to_vec())
+        }
+        _ => Answer::Other,
+    }
+}
+
 unsafe fn set_text(dev: u32, sel: u32, text: &str) -> Result<(), ControlError> {
     let a = Addr {
         sel,
@@ -391,10 +610,17 @@ unsafe fn set_text(dev: u32, sel: u32, text: &str) -> Result<(), ControlError> {
         &value as *const Cf as *const c_void,
     );
     CFRelease(value);
-    if st != 0 {
-        return Err(ControlError::CoreAudio(st));
+    set_result(st)
+}
+
+/// What a set's status means: '!hog' (kAudioDevicePermissionsError) is the
+/// card refusing a program not of the user at the screen.
+fn set_result(st: i32) -> Result<(), ControlError> {
+    match st {
+        0 => Ok(()),
+        st if st == fcc(b"!hog") as i32 => Err(ControlError::NotConsoleUser),
+        st => Err(ControlError::CoreAudio(st)),
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -466,6 +692,156 @@ mod tests {
             version_from(Ok("junk".into())),
             Err(ControlError::BadVersion("junk".into()))
         );
+    }
+
+    fn real() -> AccessName {
+        AccessName::from_random([7; 12])
+    }
+
+    /// The answer the plug-in gives this request.
+    fn padded_for(n: &Nonce) -> Answer {
+        Answer::Wrapped(
+            anyway_card_layout::wrap_name(real().as_str().as_bytes(), n.bytes()).unwrap(),
+        )
+    }
+
+    /// An answer padded for some other request's nonce, as a cache would give.
+    fn stale() -> Answer {
+        Answer::Wrapped(
+            anyway_card_layout::wrap_name(real().as_str().as_bytes(), &[0x33; NONCE_BYTES])
+                .unwrap(),
+        )
+    }
+
+    #[test]
+    fn the_answer_unpads_with_this_requests_nonce() {
+        let mut asked = 0;
+        let got = access_with(
+            |n| {
+                asked += 1;
+                Ok(padded_for(n))
+            },
+            || None,
+        );
+        assert_eq!(got, Ok(real()));
+        assert_eq!(asked, 1);
+    }
+
+    #[test]
+    fn an_answer_meant_for_another_request_is_asked_again_with_a_new_nonce() {
+        let mut seen: Vec<[u8; NONCE_BYTES]> = Vec::new();
+        let got = access_with(
+            |n| {
+                seen.push(*n.bytes());
+                Ok(if seen.len() < 3 {
+                    stale()
+                } else {
+                    padded_for(n)
+                })
+            },
+            || None,
+        );
+        assert_eq!(got, Ok(real()));
+        assert_eq!(seen.len(), 3);
+        let distinct: std::collections::HashSet<_> = seen.iter().collect();
+        assert_eq!(distinct.len(), 3, "a nonce was used twice");
+    }
+
+    #[test]
+    fn answers_that_never_unpad_are_put_down_to_core_audio_and_told_once() {
+        for garbage in [
+            stale as fn() -> Answer,
+            || Answer::Wrapped(vec![0; 29]),
+            || Answer::Wrapped(vec![0xff; 5]),
+        ] {
+            let mut seen: Vec<[u8; NONCE_BYTES]> = Vec::new();
+            let got = access_with(
+                |n| {
+                    seen.push(*n.bytes());
+                    Ok(garbage())
+                },
+                || None,
+            );
+            assert_eq!(got, Err(AccessError::AnswerNotForUs));
+            assert_eq!(seen.len(), NONCE_TRIES as usize);
+            let distinct: std::collections::HashSet<_> = seen.iter().collect();
+            assert_eq!(distinct.len(), seen.len());
+        }
+        // Said once in this process, not at every failure.
+        assert!(TOLD_NOT_FOR_US.load(Ordering::Relaxed));
+        assert!(!tell_not_for_us());
+    }
+
+    #[test]
+    fn a_refusal_or_an_error_is_not_asked_again() {
+        let once = |answer: fn() -> Result<Answer, ControlError>, layout: Option<u32>| {
+            let mut asked = 0;
+            let got = access_with(
+                |_| {
+                    asked += 1;
+                    answer()
+                },
+                || layout,
+            );
+            assert_eq!(asked, 1);
+            got
+        };
+        assert_eq!(
+            once(|| Ok(Answer::Empty), None),
+            Err(AccessError::NotConsoleUser)
+        );
+        assert_eq!(once(|| Ok(Answer::Other), None), Err(AccessError::BadName));
+        assert_eq!(
+            once(|| Err(ControlError::CoreAudio(fcc(b"nope") as i32)), None),
+            Err(AccessError::NotConsoleUser)
+        );
+        assert_eq!(
+            once(
+                || Err(ControlError::CoreAudio(fcc(b"who?") as i32)),
+                Some(2)
+            ),
+            Err(AccessError::OldPlugin { layout: 2 })
+        );
+        assert_eq!(
+            once(|| Err(ControlError::CoreAudio(fcc(b"who?") as i32)), None),
+            Err(AccessError::OldPlugin { layout: 0 })
+        );
+        assert_eq!(
+            once(|| Err(ControlError::NotInstalled), None),
+            Err(AccessError::NotInstalled)
+        );
+        assert_eq!(
+            once(|| Err(ControlError::CoreAudio(-50)), None),
+            Err(AccessError::Refused(-50))
+        );
+    }
+
+    #[test]
+    fn nonces_are_fresh_and_never_shown() {
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..1_000 {
+            let n = Nonce::fresh().unwrap();
+            assert_ne!(n.bytes(), &[0; NONCE_BYTES]);
+            assert!(seen.insert(*n.bytes()), "a nonce came twice");
+            let shown = format!("{n:?} {:?} {n:#?}", Some(&n));
+            assert_eq!(
+                shown,
+                "Nonce(withheld) Some(Nonce(withheld)) Nonce(withheld)"
+            );
+        }
+    }
+
+    #[test]
+    fn a_set_refused_to_another_user_says_so() {
+        assert_eq!(set_result(0), Ok(()));
+        assert_eq!(
+            set_result(fcc(b"!hog") as i32),
+            Err(ControlError::NotConsoleUser)
+        );
+        assert_eq!(set_result(-50), Err(ControlError::CoreAudio(-50)));
+        assert!(ControlError::NotConsoleUser
+            .to_string()
+            .contains("Another user is at the Mac's screen"));
     }
 
     #[test]

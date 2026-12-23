@@ -2,14 +2,20 @@
 // Copyright (C) 2026 Chase Fiore
 
 //! Calls the plug-in the way Core Audio does, in this process.
+use anyway_card_layout::{AccessName, OpenError, ACCESS_PREFIX, LAYOUT_VERSION, NONCE_BYTES};
 use anyway_card_layout::{CardClock, CardTime, ClockTarget, Region, REGION_BYTES, ZERO_PERIOD};
 use anyway_card_plugin::abi::*;
 use anyway_card_plugin::io::Claim;
 use anyway_card_plugin::state::parse_channels;
 use anyway_card_plugin::{
-    clock_waiters_for_tests, hold_clock_for_tests, panic_ticker_for_tests,
-    refuse_ticker_spawn_for_tests, reset_for_tests, set_host_clock_for_tests,
-    set_region_name_for_tests, set_ticker_wake_for_tests, ticker_counts_for_tests,
+    allow_ticker_spawn_for_tests, check_console_for_tests, clock_waiters_for_tests,
+    console_notified_for_tests, fail_shares_for_tests, forget_state_for_tests,
+    hold_clock_for_tests, hold_region_for_tests, log_lines_for_tests, panic_ticker_for_tests,
+    refuse_ticker_spawn_for_tests, reset_for_tests, retired_for_tests, retry_share_now_for_tests,
+    set_console_lookup_block_for_tests, set_console_lookup_delay_for_tests,
+    set_console_uid_for_tests, set_dead_timer_for_tests, set_host_clock_for_tests,
+    set_legacy_name_for_tests, set_region_prefix_for_tests, set_ticker_wake_for_tests,
+    share_retry_for_tests, stall_ticker_for_tests, ticker_counts_for_tests,
     ticker_threads_for_tests, AnywayCard_Create,
 };
 use std::collections::HashMap;
@@ -134,9 +140,41 @@ unsafe extern "C" fn fake_request_change(
     0
 }
 
-/// This process's shared memory name for the card.
+/// The prefix of the card's memory names in these tests: the plug-in's own.
 fn test_name() -> String {
-    format!("/anyway-card-t{}", std::process::id())
+    ACCESS_PREFIX.to_string()
+}
+
+/// The fixed name of earlier plug-ins, as this test process stands it in:
+/// the tests never touch the real one, which an installed card may hold.
+fn legacy_name() -> String {
+    format!("/anyway-cardL{}", std::process::id())
+}
+
+/// This test process's effective uid, which the tests make the console's.
+fn my_uid() -> u32 {
+    unsafe { libc::geteuid() }
+}
+
+/// A fresh nonce from the system's random source.
+fn nonce() -> [u8; NONCE_BYTES] {
+    let mut n = [0u8; NONCE_BYTES];
+    unsafe { libc::arc4random_buf(n.as_mut_ptr() as *mut libc::c_void, NONCE_BYTES) };
+    n
+}
+
+/// `padded` with `nonce` taken off again.
+fn unpad(padded: &[u8], nonce: &[u8; NONCE_BYTES]) -> Vec<u8> {
+    padded.iter().zip(nonce).map(|(a, b)| a ^ b).collect()
+}
+
+fn my_pid() -> i32 {
+    std::process::id() as i32
+}
+
+/// The secret part of a name, to look for in what the plug-in shows.
+fn secret_of(name: &str) -> &str {
+    &name[ACCESS_PREFIX.len()..]
 }
 
 /// Unlinks a shared memory name when dropped, test failure included.
@@ -217,6 +255,10 @@ impl Drop for Card {
     fn drop(&mut self) {
         // Let go of the region before its name is unlinked.
         reset_for_tests();
+        // A test that refused the ticker leaves the next one its own.
+        allow_ticker_spawn_for_tests();
+        // The plug-in holds the old fixed name (this process's stand-in).
+        Unlink(legacy_name());
     }
 }
 
@@ -229,10 +271,14 @@ impl Card {
     fn start_on(name: &str) -> Card {
         Card::start_with(name, &[])
     }
-    /// A freshly initialised card whose host storage already holds `stored`.
-    fn start_with(name: &str, stored: &[(&str, &str)]) -> Card {
+    /// A freshly initialised card whose host storage already holds
+    /// `stored`, its memory named from `prefix`, this process's user at
+    /// the console.
+    fn start_with(prefix: &str, stored: &[(&str, &str)]) -> Card {
         reset_for_tests();
-        set_region_name_for_tests(name);
+        set_region_prefix_for_tests(prefix);
+        set_legacy_name_for_tests(&legacy_name());
+        set_console_uid_for_tests(Some(Some(my_uid())));
         let host = FakeHost::new();
         host.storage
             .lock()
@@ -245,16 +291,72 @@ impl Card {
             drv
         };
         assert!(!drv.is_null(), "factory returned nothing");
-        let card = Card {
+        let mut card = Card {
             drv,
             host,
-            _name: Unlink(name.to_string()),
+            _name: Unlink(String::new()),
         };
         assert_eq!(
             unsafe { (card.iface().initialize)(drv, card.host.as_host()) },
             0
         );
+        card._name = Unlink(card.access_as(my_pid()));
         card
+    }
+    /// What pdAc answers process `pid` for a request whose qualifier is
+    /// `qsize` bytes at `qual`: the bytes of the CFData it sends (None if
+    /// it sends something else).
+    fn access_raw(&self, pid: i32, qsize: u32, qual: *const c_void) -> Option<Vec<u8>> {
+        let a = addr("pdAc", "glob", 0);
+        unsafe {
+            let mut p: *const c_void = std::ptr::null();
+            let mut got = 0u32;
+            let st = (self.iface().get_data)(
+                self.drv,
+                2,
+                pid,
+                &a,
+                qsize,
+                qual,
+                size_of::<*const c_void>() as u32,
+                &mut got,
+                &mut p as *mut _ as _,
+            );
+            assert_eq!(st, 0, "pdAc");
+            assert_eq!(got, 8);
+            assert!(!p.is_null());
+            let b = data_of(p, 4096);
+            CFRelease(p);
+            b
+        }
+    }
+    /// What pdAc sends process `pid` for a request padded with `nonce`.
+    fn access_padded(&self, pid: i32, nonce: &[u8; NONCE_BYTES]) -> Vec<u8> {
+        unsafe {
+            let q = cfdata(nonce);
+            assert!(!q.is_null());
+            let b = self.access_raw(pid, size_of::<*const c_void>() as u32, &q as *const _ as _);
+            CFRelease(q);
+            b.expect("pdAc sent no CFData")
+        }
+    }
+    /// What pdAc answers process `pid`, as an engine asks: the memory's
+    /// name, or "".
+    fn access_as(&self, pid: i32) -> String {
+        let n = nonce();
+        String::from_utf8(unpad(&self.access_padded(pid, &n), &n)).expect("a name")
+    }
+    /// Core Audio started again after the plug-in's process ended
+    /// (`forget_state_for_tests`): Initialize on the same host.
+    fn initialize_again(&self) {
+        assert_eq!(
+            unsafe { (self.iface().initialize)(self.drv, self.host.as_host()) },
+            0
+        );
+    }
+    /// The name the memory has now (asked as this process at the console).
+    fn name(&self) -> String {
+        self._name.0.clone()
     }
     fn iface(&self) -> &Interface {
         unsafe { &**(self.drv as *const *const Interface) }
@@ -303,6 +405,7 @@ impl Card {
     }
     /// The shared region, mapped as the owning program would.
     fn shared(&self) -> Mapping {
+        assert!(!self._name.0.is_empty(), "the card shares no memory");
         Mapping::open(&self._name.0, None)
     }
     fn start_io(&self) {
@@ -389,7 +492,26 @@ impl Card {
             let st = (self.iface().set_data)(
                 self.drv,
                 obj,
+                my_pid(),
+                a,
                 0,
+                std::ptr::null(),
+                size,
+                &s as *const _ as _,
+            );
+            CFRelease(s);
+            st
+        }
+    }
+    /// SetPropertyData of a CFString, as process `pid` asks.
+    fn set_text_as(&self, pid: i32, obj: u32, a: &Addr, text: &str) -> OSStatus {
+        unsafe {
+            let s = cfstr(text);
+            let size = size_of::<*const c_void>() as u32;
+            let st = (self.iface().set_data)(
+                self.drv,
+                obj,
+                pid,
                 a,
                 0,
                 std::ptr::null(),
@@ -402,7 +524,9 @@ impl Card {
     }
     /// SetPropertyData with a caller-chosen size and data pointer.
     fn set_raw(&self, obj: u32, a: &Addr, size: u32, data: *const c_void) -> OSStatus {
-        unsafe { (self.iface().set_data)(self.drv, obj, 0, a, 0, std::ptr::null(), size, data) }
+        unsafe {
+            (self.iface().set_data)(self.drv, obj, my_pid(), a, 0, std::ptr::null(), size, data)
+        }
     }
     /// PerformDeviceConfigurationChange on the device, as Core Audio would call it.
     fn perform(&self, action: u64) -> OSStatus {
@@ -773,7 +897,7 @@ fn every_property_answers() {
         "muid", "tran", "akin", "clkd", "livn", "goin", "dflt", "sflt", "ltnc", "saft", "stm#",
         "ctrl", "nsrt", "nsr#", "hidn", "dch2", "srnd", "ring", "cust", "cstb", "sact", "sdir",
         "term", "schn", "sfmt", "pft ", "sfma", "pfta", "uidd", "lchn", "pdCh", "pdSt", "pdNm",
-        "pdVr", "zzzz",
+        "pdVr", "pdAc", "zzzz",
     ];
     let mut answered = 0;
     for obj in 1..=4u32 {
@@ -784,7 +908,10 @@ fn every_property_answers() {
                     if !card.has(obj, &a) {
                         continue;
                     }
-                    if TEXT.contains(&sel) {
+                    if sel == "pdAc" {
+                        // A CFData, padded for the request (see the access tests).
+                        assert_eq!(card.access_as(my_pid()), card.name());
+                    } else if TEXT.contains(&sel) {
                         card.get_text(obj, &a);
                     } else {
                         card.get(obj, &a)
@@ -1016,32 +1143,6 @@ fn clock_does_not_restart_with_io() {
 }
 
 #[test]
-fn existing_region_is_reused() {
-    let _turn = serial();
-    let name = test_name();
-    let _unlink = Unlink(name.clone());
-    Unlink(name.clone()); // anything left over from an earlier run
-    let old = Mapping::open(&name, Some(REGION_BYTES));
-    unsafe { std::ptr::write_bytes(old.ptr, 0xFF, old.len) };
-    let _card = Card::start_on(&name);
-    // The plug-in wrote into the very object this mapping holds.
-    assert_eq!(old.region().channels(), Some((2, 2)));
-}
-
-#[test]
-fn wrong_sized_region_is_replaced() {
-    let _turn = serial();
-    let name = test_name();
-    let _unlink = Unlink(name.clone());
-    Unlink(name.clone());
-    drop(Mapping::open(&name, Some(4_096)));
-    let card = Card::start_on(&name);
-    let m = card.shared();
-    assert_eq!(m.len, REGION_BYTES);
-    assert_eq!(m.region().channels(), Some((2, 2)));
-}
-
-#[test]
 fn huge_buffer_is_safe() {
     let _turn = serial();
     let card = Card::start();
@@ -1059,6 +1160,8 @@ fn unmappable_region_falls_back_to_private_memory() {
     let card = Card::start_on("/anyway-card-name-far-too-long-to-map");
     let status = card.get_text(2, &addr("pdSt", "glob", 0));
     assert!(status.contains("private memory"), "{status}");
+    // Nothing is shared, so nobody is given a name.
+    assert_eq!(card.access_as(my_pid()), "");
     card.start_io();
     let mut buf = ramp(512);
     card.io(OP_WRITE_MIX, 0.0, &mut buf);
@@ -1979,6 +2082,8 @@ fn a_ticker_that_panics_says_the_clock_moves_only_during_io() {
     let card = Card::start();
     assert_eq!(ticker_threads_for_tests(), 1);
     assert_eq!(card.get_text(2, &addr("pdSt", "glob", 0)), "ready");
+    // It cannot be started again at once, so it stays down for now.
+    refuse_ticker_spawn_for_tests();
     panic_ticker_for_tests();
     let deadline = Instant::now() + Duration::from_secs(2);
     while ticker_threads_for_tests() != 0 {
@@ -1995,4 +2100,1788 @@ fn a_ticker_that_panics_says_the_clock_moves_only_during_io() {
     clock.set(start + (1.25 * period_ticks()) as u64);
     assert_eq!(card.zero().0 as u64, ZERO_PERIOD as u64);
     card.stop_io();
+    // Once it may start, the next request starts it again, and says so.
+    allow_ticker_spawn_for_tests();
+    std::thread::sleep(Duration::from_millis(1_100));
+    let _ = card.access_as(my_pid());
+    assert_eq!(ticker_threads_for_tests(), 1);
+    assert_eq!(card.get_text(2, &addr("pdSt", "glob", 0)), "ready");
+    assert!(log_lines_for_tests()
+        .iter()
+        .any(|l| l.contains("started the ticker thread again")));
+}
+
+#[test]
+fn a_ticker_that_panics_is_started_again_by_itself() {
+    let _turn = serial();
+    let card = Card::start();
+    let before = log_lines_for_tests().len();
+    panic_ticker_for_tests();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let lines = log_lines_for_tests();
+        if lines[before..]
+            .iter()
+            .any(|l| l.contains("the ticker thread stopped; started the ticker thread again"))
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{:?}", &lines[before..]);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(ticker_threads_for_tests(), 1);
+    ticker_wakes(2);
+    assert_eq!(card.get_text(2, &addr("pdSt", "glob", 0)), "ready");
+}
+
+// ---- who may open the card's memory -----------------------------------------
+
+/// The fstat of named shared memory, opened read-only.
+fn stat_of(name: &str) -> std::io::Result<libc::stat> {
+    let c = CString::new(name).unwrap();
+    unsafe {
+        let fd = libc::shm_open(c.as_ptr(), libc::O_RDONLY, 0);
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut st: libc::stat = std::mem::zeroed();
+        let r = libc::fstat(fd, &mut st);
+        libc::close(fd);
+        assert_eq!(r, 0);
+        Ok(st)
+    }
+}
+
+#[test]
+fn the_access_property_is_listed_read_only_and_gives_a_fresh_secret_name() {
+    let _turn = serial();
+    let card = Card::start();
+    let a = addr("pdAc", "glob", 0);
+    assert!(card.has(2, &a));
+    assert!(!card.has(1, &a));
+    let mut out = 9u8;
+    assert_eq!(
+        unsafe { (card.iface().is_settable)(card.drv, 2, 0, &a, &mut out) },
+        0
+    );
+    assert_eq!(out, 0);
+    let list = card.get_u32s(2, &addr("cust", "glob", 0));
+    assert!(
+        list.chunks(3)
+            .any(|p| p == [fcc(b"pdAc"), fcc(b"plst"), fcc(b"plst")]),
+        "pdAc not listed: {list:?}"
+    );
+    let name = card.access_as(my_pid());
+    assert!(
+        AccessName::parse(&name).is_some(),
+        "{} characters",
+        name.len()
+    );
+    // Setting it changes nothing.
+    assert_eq!(card.set_text(2, &a, "/anyway-card.AAAAAAAAAAAAAAAA"), 0);
+    assert_eq!(card.access_as(my_pid()), name);
+    // Not under the fixed name of earlier plug-ins: that is held closed.
+    let held = stat_of(&legacy_name()).expect("the old fixed name is held");
+    assert_eq!(
+        (held.st_mode as u32 & 0o7777, held.st_size),
+        (0o600, 16_384)
+    );
+}
+
+#[test]
+fn the_access_property_answers_only_the_console_user() {
+    let _turn = serial();
+    let card = Card::start();
+    assert!(!card.access_as(my_pid()).is_empty());
+    // The Host's own requests (pid 0), and pids that are no process.
+    for pid in [0, -1, i32::MAX] {
+        assert_eq!(card.access_as(pid), "", "pid {pid}");
+    }
+    // A second account at the console: this process is not its user.
+    set_console_uid_for_tests(Some(Some(my_uid() + 1)));
+    assert_eq!(card.access_as(my_pid()), "");
+    // The login window has the screen, or nobody is known to.
+    for console in [Some(0), None] {
+        set_console_uid_for_tests(Some(console));
+        assert_eq!(card.access_as(my_pid()), "", "{console:?}");
+    }
+    // The size question answers the same for everyone, with or without a
+    // nonce, and needs no secret: a CF reference.
+    let n = unsafe { cfdata(&nonce()) };
+    for (pid, qsize, qual) in [
+        (4242, 0, std::ptr::null()),
+        (my_pid(), 0, std::ptr::null()),
+        (4242, 8, &n as *const _ as *const c_void),
+        (my_pid(), 8, &n as *const _ as *const c_void),
+    ] {
+        let mut size = 0u32;
+        let st = unsafe {
+            (card.iface().get_size)(
+                card.drv,
+                2,
+                pid,
+                &addr("pdAc", "glob", 0),
+                qsize,
+                qual,
+                &mut size,
+            )
+        };
+        assert_eq!((st, size), (0, 8));
+    }
+    unsafe { CFRelease(n) };
+}
+
+#[test]
+fn the_identity_comes_from_the_pid_never_from_the_qualifier() {
+    let _turn = serial();
+    let card = Card::start();
+    set_console_uid_for_tests(Some(Some(my_uid() + 1)));
+    // A good nonce opens nothing for a process not of the console's user.
+    assert_eq!(card.access_padded(my_pid(), &nonce()), Vec::<u8>::new());
+    // Nor does a qualifier naming the console's uid, or this process.
+    for q in [my_uid() + 1, my_uid(), my_pid() as u32] {
+        let got = card.access_raw(my_pid(), 4, &q as *const u32 as _);
+        assert_eq!(got, Some(Vec::new()), "qualifier {q}");
+    }
+}
+
+#[test]
+fn a_request_without_a_32_byte_nonce_is_refused() {
+    let _turn = serial();
+    let card = Card::start();
+    let name = card.name();
+    let before = log_lines_for_tests().len();
+    let refused = |qsize: u32, qual: *const c_void, what: &str| {
+        assert_eq!(
+            card.access_raw(my_pid(), qsize, qual),
+            Some(Vec::new()),
+            "{what}"
+        );
+    };
+    // No qualifier.
+    refused(0, std::ptr::null(), "none");
+    refused(8, std::ptr::null(), "a null pointer");
+    unsafe {
+        // Not a CFData: a CFString of the right length, raw bytes.
+        let s = cfstr(&"x".repeat(NONCE_BYTES));
+        refused(8, &s as *const _ as _, "a CFString");
+        CFRelease(s);
+        let raw = nonce();
+        refused(NONCE_BYTES as u32, raw.as_ptr() as _, "raw bytes");
+        // A CFData of another length.
+        for len in [0, 1, 16, NONCE_BYTES - 1, NONCE_BYTES + 1, 64] {
+            let d = cfdata(&vec![7u8; len]);
+            refused(8, &d as *const _ as _, &format!("{len} bytes"));
+            CFRelease(d);
+        }
+        // The right CFData behind a size that is not a reference's.
+        let d = cfdata(&nonce());
+        refused(4, &d as *const _ as _, "size 4");
+        CFRelease(d);
+    }
+    // A good request still answers.
+    assert_eq!(card.access_as(my_pid()), name);
+    // Logged (at most once a second), never with the name.
+    let lines = log_lines_for_tests();
+    let new = &lines[before..];
+    let told = new.iter().filter(|l| l.contains("nonce")).count();
+    assert!(told <= 2, "{new:?}");
+    for l in new {
+        assert!(!l.contains(secret_of(&name)), "{l}");
+    }
+}
+
+#[test]
+fn a_padded_answer_unpads_only_with_its_own_nonce() {
+    let _turn = serial();
+    let card = Card::start();
+    let name = card.name();
+    let n = nonce();
+    let padded = card.access_padded(my_pid(), &n);
+    assert_eq!(padded.len(), name.len());
+    assert_eq!(unpad(&padded, &n), name.as_bytes());
+    // The bytes sent are not the name, nor its secret part.
+    let secret = secret_of(&name).as_bytes();
+    assert!(!padded.windows(4).any(|w| secret.windows(4).any(|s| s == w)));
+    // Any other nonce gives no name.
+    for _ in 0..100 {
+        let other = nonce();
+        let got = String::from_utf8(unpad(&padded, &other)).unwrap_or_default();
+        assert_ne!(got, name);
+        assert!(AccessName::parse(&got).is_none());
+    }
+}
+
+#[test]
+fn two_requests_send_different_bytes() {
+    let _turn = serial();
+    let card = Card::start();
+    let name = card.name();
+    let mut sent = std::collections::HashSet::new();
+    for _ in 0..50 {
+        let n = nonce();
+        let padded = card.access_padded(my_pid(), &n);
+        assert_eq!(unpad(&padded, &n), name.as_bytes());
+        assert!(sent.insert(padded), "the same bytes went out twice");
+    }
+}
+
+#[test]
+fn each_initialize_makes_memory_under_a_new_name() {
+    let _turn = serial();
+    let first = Card::start();
+    let a = first.name();
+    drop(first);
+    let second = Card::start();
+    let b = second.name();
+    assert_ne!(a, b);
+    assert!(stat_of(&a).is_err(), "the first name is still there");
+}
+
+#[test]
+fn the_memory_is_the_plugins_mode_0666_and_exactly_sized() {
+    let _turn = serial();
+    let card = Card::start();
+    let st = stat_of(&card.name()).unwrap();
+    assert_eq!(st.st_uid, my_uid());
+    assert_eq!(st.st_mode as u32 & 0o7777, 0o666, "mode {:o}", st.st_mode);
+    assert_eq!(st.st_size as usize, REGION_BYTES);
+    let m = card.shared();
+    assert!(!m.region().revoked());
+}
+
+#[test]
+fn the_name_is_in_no_status_or_log_line() {
+    let _turn = serial();
+    let card = Card::start();
+    let name = card.name();
+    card.access_as(0);
+    set_console_uid_for_tests(Some(Some(my_uid() + 1)));
+    card.access_as(my_pid());
+    check_console_for_tests();
+    set_console_uid_for_tests(Some(Some(my_uid())));
+    let new = card.access_as(my_pid());
+    let lines = log_lines_for_tests();
+    assert!(!lines.is_empty(), "the refusals were not logged");
+    let status = card.get_text(2, &addr("pdSt", "glob", 0));
+    for n in [&name, &new] {
+        for text in lines.iter().chain([&status]) {
+            assert!(!text.contains(secret_of(n)), "{text}");
+        }
+    }
+    let _cleanup = Unlink(new);
+}
+
+/// Frames of the output ring that hold anything but silence.
+fn loud_output_frames(m: &Mapping) -> u64 {
+    m.region().output_head()
+}
+
+#[test]
+fn a_console_change_cuts_the_old_memory_off_at_once() {
+    let _turn = serial();
+    let card = Card::start();
+    let old_name = card.name();
+    // The console user's engine maps the memory, as a client would.
+    let old = card.shared();
+    card.start_io();
+    let mut buf = ramp(512);
+    card.io(OP_WRITE_MIX, 0.0, &mut buf);
+    let before = loud_output_frames(&old);
+    assert!(before > 0, "the first frames did not reach the memory");
+    let instance = old.region().instance();
+    // The engine writes input ahead, as it does, into the old memory: a
+    // block the card would play at frames 512 to 1023.
+    let block: Vec<f32> = (0..1024).map(|i| 0.25 + i as f32 * 1e-4).collect();
+    let gen = old.region().generation();
+    old.region().put_input(gen, 512, &block).unwrap();
+    // Before the change the card plays it (so the path works).
+    let mut heard = vec![0.0f32; 1024];
+    card.io(OP_READ_INPUT, 512.0, &mut heard);
+    assert_eq!(heard, block, "the block did not play before the change");
+
+    // Another user comes to the screen.
+    set_console_uid_for_tests(Some(Some(my_uid() + 1)));
+    check_console_for_tests();
+
+    // The old memory is withdrawn: revoked, under no name, and no frame
+    // rendered after the switch reaches it.
+    let r = unsafe { Region::from_init(old.ptr) };
+    assert!(r.revoked());
+    assert_ne!(r.instance(), instance);
+    assert_eq!(
+        unsafe { Region::open(old.ptr) }.err(),
+        Some(OpenError::Revoked)
+    );
+    assert!(stat_of(&old_name).is_err(), "the old name is still there");
+    for k in 1..=8 {
+        let mut buf = ramp(512);
+        card.io(OP_WRITE_MIX, 512.0 * k as f64, &mut buf);
+    }
+    assert_eq!(r.output_head(), before, "frames reached the old memory");
+    // The old engine, hostile now, undoes the revocation in the header it
+    // still maps (the generation is the u32 after the 8-byte mark and the
+    // version) and writes the block again: the card must not play it, since
+    // it no longer reads that memory at all.
+    unsafe { (old.ptr.add(12) as *mut u32).write_volatile(gen) };
+    r.put_input(gen, 512, &block).unwrap();
+    let mut left = vec![0.0f32; 1024];
+    r.take_input(gen, 512, &mut left);
+    assert_eq!(left, block, "the block is not in the old memory");
+    for _ in 0..4 {
+        let mut input = vec![0.0f32; 1024];
+        card.io(OP_READ_INPUT, 512.0, &mut input);
+        assert!(
+            input.iter().all(|&x| x == 0.0),
+            "input came from the old memory"
+        );
+        assert_ne!(input, block);
+    }
+
+    // The old user is refused; the new one gets new memory, which the
+    // card now plays into.
+    assert_eq!(card.access_as(my_pid()), "");
+    set_console_uid_for_tests(Some(Some(my_uid())));
+    let new_name = card.access_as(my_pid());
+    let _cleanup = Unlink(new_name.clone());
+    assert!(AccessName::parse(&new_name).is_some());
+    assert_ne!(new_name, old_name);
+    let new = Mapping::open(&new_name, None);
+    let mut buf = ramp(512);
+    card.io(OP_WRITE_MIX, 8192.0, &mut buf);
+    assert!(new.region().output_head() > 0);
+    assert_eq!(new.region().channels(), Some((2, 2)));
+    // The card's timeline carries on across the change.
+    let (s, _, _) = card.zero();
+    assert!(s >= 0.0);
+}
+
+#[test]
+fn the_ticker_cuts_the_old_memory_off_by_itself() {
+    let _turn = serial();
+    set_ticker_wake_for_tests(Some(Duration::from_millis(1)));
+    let card = Card::start();
+    let old = card.shared();
+    set_console_uid_for_tests(Some(Some(my_uid() + 1)));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let r = unsafe { Region::from_init(old.ptr) };
+    while !r.revoked() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    set_ticker_wake_for_tests(None);
+    assert!(r.revoked(), "the ticker did not see the console change");
+}
+
+#[test]
+fn memory_left_under_the_old_fixed_name_is_revoked_and_removed() {
+    let _turn = serial();
+    let legacy = legacy_name();
+    let _unlink = Unlink(legacy.clone());
+    Unlink(legacy.clone());
+    // An earlier plug-in's memory, with its engine still mapping it.
+    let old = Mapping::open(&legacy, Some(REGION_BYTES));
+    let r = unsafe { Region::init(old.ptr, 2, 2, 5) };
+    let _card = Card::start();
+    assert!(r.revoked());
+    // Removed, and made again one page long and closed to every other user, so
+    // nobody can make it for an older engine to map.
+    let held = stat_of(&legacy).expect("the old fixed name is not held");
+    assert_eq!(held.st_mode as u32 & 0o7777, 0o600);
+    assert_eq!(held.st_uid, my_uid());
+    assert_eq!(held.st_size, 16_384);
+}
+
+#[test]
+fn the_old_fixed_name_made_by_somebody_else_first_is_replaced_by_a_closed_one() {
+    let _turn = serial();
+    let legacy = legacy_name();
+    let _unlink = Unlink(legacy.clone());
+    Unlink(legacy.clone());
+    // Made first, open to everyone, not a card.
+    unsafe {
+        let c = CString::new(legacy.as_str()).unwrap();
+        let fd = libc::shm_open(
+            c.as_ptr(),
+            libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
+            0o666,
+        );
+        assert!(fd >= 0);
+        assert_eq!(libc::ftruncate(fd, 16_384), 0);
+        libc::close(fd);
+    }
+    let _card = Card::start();
+    let held = stat_of(&legacy).expect("the old fixed name is not held");
+    assert_eq!(
+        (held.st_mode as u32 & 0o7777, held.st_size),
+        (0o600, 16_384)
+    );
+}
+
+/// A faithful copy of how the plug-in before layout 3 (main ac160bbc,
+/// plugin/src/shm.rs, `open_or_create`) opened its fixed name: open or
+/// create read-write at 0666, `fchmod` 0666 (which does nothing on macOS),
+/// an object of the region's size reused, one of another non-zero size
+/// unlinked and made again, an empty one sized in place.
+fn old_plugin_open_or_create(name: &str) -> Result<(), String> {
+    let c = CString::new(name).unwrap();
+    let err = |what: &str| format!("{what}: {}", std::io::Error::last_os_error());
+    unsafe {
+        let open = || {
+            let fd = libc::shm_open(
+                c.as_ptr(),
+                libc::O_RDWR | libc::O_CREAT,
+                0o666 as libc::c_uint,
+            );
+            if fd >= 0 {
+                libc::fchmod(fd, 0o666);
+            }
+            fd
+        };
+        let mut fd = open();
+        if fd < 0 {
+            return Err(err("shm_open"));
+        }
+        let mut st: libc::stat = std::mem::zeroed();
+        assert_eq!(libc::fstat(fd, &mut st), 0);
+        let size = st.st_size as usize;
+        if size != REGION_BYTES {
+            if size != 0 {
+                libc::close(fd);
+                if libc::shm_unlink(c.as_ptr()) != 0 {
+                    return Err(err("shm_unlink"));
+                }
+                fd = open();
+                if fd < 0 {
+                    return Err(err("shm_open"));
+                }
+            }
+            if libc::ftruncate(fd, REGION_BYTES as libc::off_t) != 0 {
+                let e = err("ftruncate");
+                libc::close(fd);
+                return Err(e);
+            }
+        }
+        libc::close(fd);
+        Ok(())
+    }
+}
+
+#[test]
+fn an_old_plugin_put_back_makes_its_own_open_memory_over_the_held_name() {
+    let _turn = serial();
+    let legacy = legacy_name();
+    let _unlink = Unlink(legacy.clone());
+    // Initialize holds the name; then the old plug-in is put back.
+    let card = Card::start();
+    assert!(stat_of(&legacy).is_ok(), "the old name is not held");
+    old_plugin_open_or_create(&legacy).expect("the old plug-in could not make its memory");
+    let st = stat_of(&legacy).unwrap();
+    assert_eq!(
+        (st.st_mode as u32 & 0o7777, st.st_size as usize),
+        (0o666, REGION_BYTES),
+        "the old plug-in's memory is not open to its engines"
+    );
+    drop(card);
+}
+
+#[test]
+fn without_a_ticker_configds_notification_rotates_by_itself() {
+    let _turn = serial();
+    refuse_ticker_spawn_for_tests();
+    let card = Card::start();
+    assert_eq!(ticker_threads_for_tests(), 0);
+    let old = card.shared();
+    let r = unsafe { Region::from_init(old.ptr) };
+    let old_name = card.name();
+    set_console_uid_for_tests(Some(Some(my_uid() + 1)));
+    console_notified_for_tests();
+    assert!(r.revoked(), "the notification did not rotate");
+    assert!(stat_of(&old_name).is_err());
+}
+
+#[test]
+fn after_the_ticker_died_configds_notification_rotates_by_itself() {
+    let _turn = serial();
+    let card = Card::start();
+    let old = card.shared();
+    let r = unsafe { Region::from_init(old.ptr) };
+    // It stays down: it cannot be started again.
+    refuse_ticker_spawn_for_tests();
+    panic_ticker_for_tests();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while ticker_threads_for_tests() > 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(ticker_threads_for_tests(), 0, "the ticker did not stop");
+    set_console_uid_for_tests(Some(Some(my_uid() + 1)));
+    console_notified_for_tests();
+    assert!(r.revoked(), "the notification did not rotate");
+}
+
+#[test]
+fn a_rotation_that_cannot_share_tries_again_with_back_off() {
+    let _turn = serial();
+    let card = Card::start();
+    set_ticker_wake_for_tests(Some(Duration::from_secs(3_600)));
+    let old = card.shared();
+    let r = unsafe { Region::from_init(old.ptr) };
+    fail_shares_for_tests(3);
+    set_console_uid_for_tests(Some(Some(my_uid() + 1)));
+    check_console_for_tests();
+    assert!(r.revoked());
+    let status = card.get_text(2, &addr("pdSt", "glob", 0));
+    assert!(status.contains("private memory"), "{status}");
+    assert_eq!(share_retry_for_tests(), Some(Duration::from_secs(1)));
+    // The new user's engine gets nothing while the memory is private.
+    set_console_uid_for_tests(Some(Some(my_uid())));
+    assert_eq!(card.access_as(my_pid()), "");
+    // Not before its time.
+    check_console_for_tests();
+    assert_eq!(share_retry_for_tests(), Some(Duration::from_secs(1)));
+    // Then each failure waits twice as long.
+    retry_share_now_for_tests();
+    assert_eq!(share_retry_for_tests(), Some(Duration::from_secs(2)));
+    retry_share_now_for_tests();
+    assert_eq!(share_retry_for_tests(), Some(Duration::from_secs(4)));
+    // Shared again: a name for the console user, the card ready.
+    retry_share_now_for_tests();
+    assert_eq!(share_retry_for_tests(), None);
+    let name = card.access_as(my_pid());
+    let _unlink = Unlink(name.clone());
+    assert!(
+        AccessName::parse(&name).is_some(),
+        "no name after the retry"
+    );
+    assert_eq!(card.get_text(2, &addr("pdSt", "glob", 0)), "ready");
+    let m = Mapping::open(&name, None);
+    assert!(unsafe { Region::open(m.ptr) }.is_ok());
+    set_ticker_wake_for_tests(None);
+}
+
+#[test]
+fn without_a_ticker_a_request_tries_sharing_again_once_due() {
+    let _turn = serial();
+    refuse_ticker_spawn_for_tests();
+    fail_shares_for_tests(1);
+    let card = Card::start();
+    assert_eq!(ticker_threads_for_tests(), 0);
+    assert_eq!(share_retry_for_tests(), Some(Duration::from_secs(1)));
+    assert_eq!(card.access_as(my_pid()), "");
+    std::thread::sleep(Duration::from_millis(1_100));
+    let name = card.access_as(my_pid());
+    let _unlink = Unlink(name.clone());
+    assert!(AccessName::parse(&name).is_some(), "not shared again");
+    assert_eq!(share_retry_for_tests(), None);
+}
+
+#[test]
+fn only_the_console_user_may_set_the_channels_or_the_names() {
+    let _turn = serial();
+    let card = Card::start();
+    let no = fcc(b"!hog") as i32;
+    let (ch, nm) = (addr("pdCh", "glob", 0), addr("pdNm", "glob", 0));
+    set_console_uid_for_tests(Some(Some(my_uid() + 1)));
+    assert_eq!(card.set_text_as(my_pid(), 2, &ch, "4,4"), no);
+    assert!(card.host.requests().is_empty(), "a change was asked for");
+    assert_eq!(card.set_text_as(my_pid(), 2, &nm, "i1=Kick"), no);
+    assert_eq!(card.get_text(2, &nm), "");
+    set_console_uid_for_tests(Some(Some(my_uid())));
+    for pid in [0, -1, i32::MAX] {
+        assert_eq!(card.set_text_as(pid, 2, &nm, "i1=Kick"), no, "pid {pid}");
+    }
+    assert_eq!(card.get_text(2, &nm), "");
+    assert_eq!(card.set_text_as(my_pid(), 2, &nm, "i1=Kick"), 0);
+    assert_eq!(card.get_text(2, &nm), "i1=Kick");
+}
+
+#[test]
+fn the_layout_is_the_one_with_private_access() {
+    assert_eq!(LAYOUT_VERSION, 3);
+}
+
+#[test]
+fn unknown_console_answers_never_rotate() {
+    let _turn = serial();
+    // Only this test's looks count, at the times it sets.
+    let t0 = now_ticks();
+    let clock = FakeClock::at(t0, Duration::from_secs(3_600));
+    let tps = host_ticks_per_second();
+    let at = |s: f64| t0 + (s * tps) as u64;
+    let card = Card::start();
+    let old = card.shared();
+    let r = unsafe { Region::from_init(old.ptr) };
+    // configd does not answer, for 20 s of looks: no news, nothing happens.
+    set_console_uid_for_tests(Some(None));
+    for k in 1..=40 {
+        clock.set(at(0.5 * f64::from(k)));
+        check_console_for_tests();
+        assert!(
+            !r.revoked(),
+            "unknown answers rotated at {} s",
+            0.5 * f64::from(k)
+        );
+    }
+    // Another uid still rotates at once.
+    set_console_uid_for_tests(Some(Some(my_uid() + 1)));
+    check_console_for_tests();
+    assert!(r.revoked(), "another uid did not rotate");
+    drop(card);
+    drop(clock);
+}
+
+#[test]
+fn memory_still_in_use_at_a_rotation_is_let_go_later() {
+    let _turn = serial();
+    let card = Card::start();
+    let old = card.shared();
+    let r = unsafe { Region::from_init(old.ptr) };
+    let lines_before = log_lines_for_tests().len();
+    // An IO call that has not finished holds the region.
+    let held = hold_region_for_tests();
+    set_console_uid_for_tests(Some(Some(my_uid() + 1)));
+    check_console_for_tests();
+    assert!(r.revoked());
+    assert_eq!(
+        retired_for_tests(),
+        1,
+        "the old memory was not kept for later"
+    );
+    drop(held);
+    check_console_for_tests();
+    assert_eq!(retired_for_tests(), 0, "the old memory was not let go");
+    let lines = log_lines_for_tests();
+    let new: Vec<&String> = lines[lines_before..].iter().collect();
+    assert!(new.iter().any(|l| l.contains("still in use")), "{new:?}");
+    for l in &new {
+        assert!(!l.contains(secret_of(&card.name())), "{l}");
+    }
+}
+
+#[test]
+fn a_request_after_a_console_change_is_refused_and_the_ticker_rotates() {
+    let _turn = serial();
+    let card = Card::start();
+    let old_name = card.name();
+    // configd already says another user is at the screen, before its
+    // notification reached the plug-in.
+    set_console_uid_for_tests(Some(Some(my_uid() + 1)));
+    // The request is refused, and the rotation left to the ticker, which
+    // it wakes.
+    assert_eq!(card.access_as(my_pid()), "");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while stat_of(&old_name).is_ok() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(stat_of(&old_name).is_err(), "the ticker did not rotate");
+}
+
+#[test]
+fn refusals_are_logged_at_most_once_a_second() {
+    let _turn = serial();
+    let card = Card::start();
+    set_console_uid_for_tests(Some(Some(my_uid() + 1)));
+    // Let the rotation the change asks for happen first.
+    check_console_for_tests();
+    std::thread::sleep(Duration::from_millis(1_100));
+    let before = log_lines_for_tests().len();
+    for pid in [0, -1, my_pid(), i32::MAX].iter().cycle().take(200) {
+        card.access_as(*pid);
+    }
+    let lines = log_lines_for_tests();
+    let refused = lines[before..]
+        .iter()
+        .filter(|l| l.contains("refused"))
+        .count();
+    assert_eq!(refused, 1, "{:?}", &lines[before..]);
+    std::thread::sleep(Duration::from_millis(1_100));
+    card.access_as(0);
+    let lines = log_lines_for_tests();
+    let last = lines.last().unwrap();
+    assert!(last.contains("199 more refused"), "{last}");
+}
+
+#[test]
+fn the_audio_path_obeys_the_lease() {
+    let _turn = serial();
+    let _spawns = Spawns;
+    // The host clock stands still unless the test moves it, and no ticker
+    // runs (IO would wake one): only this test's looks confirm the user at
+    // the screen.
+    let t0 = now_ticks();
+    let clock = FakeClock::at(t0, Duration::from_secs(3_600));
+    refuse_ticker_spawn_for_tests();
+    let card = Card::start();
+    let m = card.shared();
+    card.start_io();
+    let r = m.region();
+    // Fresh from the grant: audio passes both ways.
+    let mut buf = ramp(512);
+    card.io(OP_WRITE_MIX, 0.0, &mut buf);
+    let head = r.output_head();
+    assert!(head > 0, "the first frames did not reach the memory");
+    let block: Vec<f32> = (0..1024).map(|i| 0.25 + i as f32 * 1e-4).collect();
+    let gen = r.generation();
+    r.put_input(gen, 512, &block).unwrap();
+    r.put_input(gen, 1024, &block).unwrap();
+    let mut heard = vec![0.0f32; 1024];
+    card.io(OP_READ_INPUT, 512.0, &mut heard);
+    assert_eq!(heard, block, "the input did not play inside the lease");
+
+    // 30.1 s with no look that confirmed the user: past the 30 s lease.
+    let tps = host_ticks_per_second();
+    let lines_before = log_lines_for_tests().len();
+    clock.set(t0 + (30.1 * tps) as u64);
+    for k in 1..=4 {
+        let mut buf = ramp(512);
+        card.io(OP_WRITE_MIX, 512.0 * k as f64, &mut buf);
+    }
+    assert_eq!(
+        r.output_head(),
+        head,
+        "output reached the memory past the lease"
+    );
+    let mut heard = vec![1.0f32; 1024];
+    card.io(OP_READ_INPUT, 1024.0, &mut heard);
+    assert!(
+        heard.iter().all(|&x| x == 0.0),
+        "input came from the memory past the lease"
+    );
+    // Nothing was logged from the audio path.
+    assert_eq!(log_lines_for_tests().len(), lines_before);
+
+    // A look confirms the same user: the lease is fresh, audio passes, and
+    // the lapse was logged once, without the name.
+    check_console_for_tests();
+    let mut buf = ramp(512);
+    card.io(OP_WRITE_MIX, 4096.0, &mut buf);
+    assert!(r.output_head() > head, "output did not pass once confirmed");
+    let mut heard = vec![0.0f32; 1024];
+    r.put_input(gen, 4608, &block).unwrap();
+    card.io(OP_READ_INPUT, 4608.0, &mut heard);
+    assert_eq!(heard, block, "input did not pass once confirmed");
+    let lines = log_lines_for_tests();
+    let lapsed: Vec<&String> = lines[lines_before..]
+        .iter()
+        .filter(|l| l.contains("lease"))
+        .collect();
+    assert_eq!(lapsed.len(), 1, "{:?}", &lines[lines_before..]);
+    assert!(
+        !lapsed[0].contains(secret_of(&card.name())),
+        "{}",
+        lapsed[0]
+    );
+    card.stop_io();
+    drop(card);
+    drop(clock);
+}
+
+#[test]
+fn with_the_ticker_running_configds_notification_rotates_by_itself() {
+    let _turn = serial();
+    // The ticker does not wake on its own meanwhile.
+    set_ticker_wake_for_tests(Some(Duration::from_secs(3_600)));
+    let card = Card::start();
+    assert_eq!(ticker_threads_for_tests(), 1);
+    let old = card.shared();
+    let r = unsafe { Region::from_init(old.ptr) };
+    let before = log_lines_for_tests().len();
+    set_console_uid_for_tests(Some(Some(my_uid() + 1)));
+    console_notified_for_tests();
+    set_ticker_wake_for_tests(None);
+    assert!(r.revoked(), "the notification did not rotate");
+    let lines = log_lines_for_tests();
+    let told = format!(
+        "configd's notification: the user at the screen is uid {}",
+        my_uid() + 1
+    );
+    assert!(lines[before..].contains(&told), "{:?}", &lines[before..]);
+    for l in &lines[before..] {
+        assert!(!l.contains(secret_of(&card.name())), "{l}");
+    }
+}
+
+#[test]
+fn the_ticker_looks_at_every_usual_wake_with_no_notification() {
+    let _turn = serial();
+    let card = Card::start();
+    let old = card.shared();
+    let r = unsafe { Region::from_init(old.ptr) };
+    // Let the ticker settle into its usual wakes, then the console changes
+    // with no notification.
+    ticker_wakes(2);
+    set_console_uid_for_tests(Some(Some(my_uid() + 1)));
+    // Within two wakes (about 171 ms); a generous margin for a busy machine.
+    let deadline = Instant::now() + Duration::from_millis(1_000);
+    while !r.revoked() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(r.revoked(), "the ticker did not look at its usual wakes");
+}
+
+#[test]
+fn the_rightful_user_keeps_the_lease_past_its_length() {
+    let _turn = serial();
+    // 40 s of IO on a host clock that moves 0.5 s every 20 ms, the ticker
+    // waking every 85 ms (of real time): never held.
+    let t0 = now_ticks();
+    let clock = FakeClock::at(t0, Duration::from_millis(85));
+    let tps = host_ticks_per_second();
+    let card = Card::start();
+    let m = card.shared();
+    card.start_io();
+    let mut at = 0.0;
+    let mut head = 0;
+    for k in 0..80u32 {
+        clock.set(t0 + (0.5 * f64::from(k) * tps) as u64);
+        let mut buf = ramp(512);
+        card.io(OP_WRITE_MIX, at, &mut buf);
+        let now = m.region().output_head();
+        assert!(now > head, "output was held {} s in", 0.5 * f64::from(k));
+        head = now;
+        at += 512.0;
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    card.stop_io();
+    drop(card);
+    drop(clock);
+}
+
+#[test]
+fn without_a_ticker_the_card_goes_silent_after_the_lease_until_a_look_succeeds() {
+    let _turn = serial();
+    let t0 = now_ticks();
+    let clock = FakeClock::at(t0, Duration::from_millis(5));
+    let tps = host_ticks_per_second();
+    let at = |s: f64| t0 + (s * tps) as u64;
+    refuse_ticker_spawn_for_tests();
+    let card = Card::start();
+    assert_eq!(ticker_threads_for_tests(), 0);
+    let m = card.shared();
+    let r = m.region();
+    card.start_io();
+    let mut sample = 0.0;
+    let mut write = |card: &Card| {
+        let before = r.output_head();
+        let mut buf = ramp(512);
+        card.io(OP_WRITE_MIX, sample, &mut buf);
+        sample += 512.0;
+        r.output_head() > before
+    };
+    assert!(write(&card), "no audio inside the lease");
+    let status = || card.get_text(2, &addr("pdSt", "glob", 0));
+
+    // Past the lease with no ticker to look: silent, and the status says why.
+    clock.set(at(30.1));
+    assert!(!write(&card), "audio passed past the lease with no ticker");
+    let s = status();
+    assert!(s.contains("silent"), "{s}");
+
+    // A request looks; a successful look renews the lease (the ticker
+    // still cannot start).
+    assert!(AccessName::parse(&card.access_as(my_pid())).is_some());
+    assert!(
+        write(&card),
+        "audio did not come back after a request's look"
+    );
+    assert!(!status().contains("silent"), "{}", status());
+    assert_eq!(ticker_threads_for_tests(), 0);
+
+    // Silent again past the lease of that look.
+    clock.set(at(60.3));
+    assert!(!write(&card));
+
+    // The ticker may start again: the next request (after the restart's
+    // back-off) starts it, and its looks keep the lease fresh.
+    allow_ticker_spawn_for_tests();
+    std::thread::sleep(Duration::from_millis(1_100));
+    let before = log_lines_for_tests().len();
+    let _ = card.access_as(my_pid());
+    assert_eq!(
+        ticker_threads_for_tests(),
+        1,
+        "the ticker was not started again"
+    );
+    let lines = log_lines_for_tests();
+    assert!(
+        lines[before..]
+            .iter()
+            .any(|l| l.contains("started the ticker thread again")),
+        "{:?}",
+        &lines[before..]
+    );
+    clock.set(at(90.5));
+    ticker_wakes(3);
+    assert!(write(&card), "audio did not come back with the ticker");
+    card.stop_io();
+    drop(card);
+    drop(clock);
+}
+
+#[test]
+fn a_request_dates_its_look_from_before_the_lookup() {
+    let _turn = serial();
+    let t0 = now_ticks();
+    let clock = FakeClock::at(t0, Duration::from_secs(3_600));
+    let tps = host_ticks_per_second();
+    let at = |s: f64| t0 + (s * tps) as u64;
+    let card = Card::start();
+    let m = card.shared();
+    let r = m.region();
+    card.start_io();
+    // StartIO asked the ticker for a look: let it end before the test's own.
+    let from = ticker_counts_for_tests().0;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while ticker_counts_for_tests().0 == from && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    // At 1 s a request asks; configd takes 1.5 s to answer it.
+    clock.set(at(1.0));
+    set_console_lookup_delay_for_tests(Some(Duration::from_millis(1_500)));
+    assert!(AccessName::parse(&card.access_as(my_pid())).is_some());
+    set_console_lookup_delay_for_tests(None);
+    // The look is dated 1 s, so the lease ends at 31 s, not 32.5 s.
+    clock.set(at(31.1));
+    let before = r.output_head();
+    let mut buf = ramp(512);
+    card.io(OP_WRITE_MIX, 0.0, &mut buf);
+    assert_eq!(
+        r.output_head(),
+        before,
+        "the late answer stretched the lease"
+    );
+    card.stop_io();
+    drop(card);
+    drop(clock);
+}
+
+/// Puts the ticker's wait back to the usual one when dropped.
+struct UsualWake;
+impl Drop for UsualWake {
+    fn drop(&mut self) {
+        set_ticker_wake_for_tests(None);
+    }
+}
+
+#[test]
+fn a_ticker_gap_of_4_5_s_loses_no_audio_for_the_rightful_user() {
+    let _turn = serial();
+    let _usual = UsualWake;
+    // The retime saw gaps up to 4274 ms; this ticker wakes 4.5 s apart.
+    set_ticker_wake_for_tests(Some(Duration::from_millis(4_500)));
+    let card = Card::start();
+    let m = card.shared();
+    let r = m.region();
+    card.start_io();
+    let began = Instant::now();
+    let mut at = 0.0;
+    let mut head = r.output_head();
+    while began.elapsed() < Duration::from_secs(7) {
+        let mut buf = ramp(512);
+        card.io(OP_WRITE_MIX, at, &mut buf);
+        let now = r.output_head();
+        assert!(now > head, "audio held {:?} into IO", began.elapsed());
+        head = now;
+        at += 512.0;
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    card.stop_io();
+}
+
+#[test]
+fn without_a_ticker_a_user_who_left_is_silent_by_the_lease() {
+    let _turn = serial();
+    let t0 = now_ticks();
+    let clock = FakeClock::at(t0, Duration::from_secs(3_600));
+    let tps = host_ticks_per_second();
+    let at = |s: f64| t0 + (s * tps) as u64;
+    refuse_ticker_spawn_for_tests();
+    let card = Card::start();
+    assert_eq!(ticker_threads_for_tests(), 0);
+    let m = card.shared();
+    let r = m.region();
+    card.start_io();
+    // The user leaves; no notification, no request, no ticker: only the
+    // lease stands between the old engine and the card.
+    set_console_uid_for_tests(Some(Some(my_uid() + 1)));
+    clock.set(at(30.1));
+    let before = r.output_head();
+    let mut buf = ramp(512);
+    card.io(OP_WRITE_MIX, 0.0, &mut buf);
+    assert_eq!(r.output_head(), before, "audio passed after the lease");
+    let mut heard = vec![1.0f32; 1024];
+    card.io(OP_READ_INPUT, 0.0, &mut heard);
+    assert!(heard.iter().all(|&x| x == 0.0));
+    card.stop_io();
+    drop(card);
+    drop(clock);
+}
+
+#[test]
+fn io_starting_takes_a_fresh_look() {
+    let _turn = serial();
+    let t0 = now_ticks();
+    let clock = FakeClock::at(t0, Duration::from_secs(3_600));
+    let tps = host_ticks_per_second();
+    let at = |s: f64| t0 + (s * tps) as u64;
+    // Granted at 0 s; IO starts at 29.9 s with the same user at the screen.
+    let card = Card::start();
+    let m = card.shared();
+    let r = m.region();
+    clock.set(at(29.9));
+    let from = ticker_counts_for_tests().0;
+    card.start_io();
+    // StartIO asked the ticker for a look: wait for its wake, and its end.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while ticker_counts_for_tests().0 == from {
+        assert!(Instant::now() < deadline, "StartIO did not wake the ticker");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    // At 31 s the grant's lease is over, but not the one of the look IO's
+    // start asked for; configd no longer answers, so nothing else renews it.
+    set_console_uid_for_tests(Some(None));
+    clock.set(at(31.0));
+    let before = r.output_head();
+    let mut buf = ramp(512);
+    card.io(OP_WRITE_MIX, 0.0, &mut buf);
+    assert!(
+        r.output_head() > before,
+        "IO began on the grant's old lease"
+    );
+    card.stop_io();
+    drop(card);
+    drop(clock);
+}
+
+#[test]
+fn the_strict_timer_wakes_the_ticker_at_its_rate() {
+    let _turn = serial();
+    let _usual = UsualWake;
+    set_ticker_wake_for_tests(Some(Duration::from_millis(50)));
+    let _card = Card::start();
+    ticker_wakes(2);
+    let from = ticker_counts_for_tests().0;
+    std::thread::sleep(Duration::from_secs(1));
+    let woke = ticker_counts_for_tests().0 - from;
+    // 20 at the timer's rate; the ticker's own fallback (four times the
+    // wait) alone would give 5.
+    assert!(
+        woke >= 12,
+        "the ticker woke {woke} times in 1 s at a 50 ms timer"
+    );
+    // And it was the timer: it was made (without it the ticker keeps its
+    // own time, at the same rate).
+    assert!(!log_lines_for_tests()
+        .iter()
+        .any(|l| l.contains("strict timer could not be made")));
+}
+
+/// Clears the configd block when dropped (also if the test fails).
+struct NoBlock;
+impl Drop for NoBlock {
+    fn drop(&mut self) {
+        set_console_lookup_block_for_tests(None);
+    }
+}
+
+/// The next sample time `reaches` writes at, so each block is new.
+static REACH_AT: AtomicU64 = AtomicU64::new(0);
+
+/// Writes one block of output, after the last one; true if it reached the memory.
+fn reaches(card: &Card, r: &Region) -> bool {
+    let before = r.output_head();
+    let mut buf = ramp(512);
+    let at = REACH_AT.fetch_add(512, Ordering::Relaxed) + before;
+    card.io(OP_WRITE_MIX, at as f64, &mut buf);
+    r.output_head() > before
+}
+
+#[test]
+fn start_io_never_waits_for_configd_and_the_tickers_look_renews() {
+    let _turn = serial();
+    let t0 = now_ticks();
+    let clock = FakeClock::at(t0, Duration::from_secs(3_600));
+    let tps = host_ticks_per_second();
+    let card = Card::start();
+    let m = card.shared();
+    let r = m.region();
+    // The grant's lease has run out; configd now takes 3 s to answer.
+    clock.set(t0 + (30.5 * tps) as u64);
+    let _unblock = NoBlock;
+    set_console_lookup_block_for_tests(Some(Duration::from_secs(3)));
+    let began = Instant::now();
+    card.start_io();
+    let took = began.elapsed();
+    assert!(took < Duration::from_millis(200), "StartIO took {took:?}");
+    // Nothing extends the run-out lease: silent until the ticker's look.
+    assert!(!reaches(&card, &r), "StartIO extended the lease");
+    let deadline = began + Duration::from_secs(8);
+    while !reaches(&card, &r) {
+        assert!(Instant::now() < deadline, "the ticker's look did not renew");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let renewed = began.elapsed();
+    assert!(
+        renewed >= Duration::from_millis(2_500),
+        "renewed after {renewed:?}, before configd answered"
+    );
+    card.stop_io();
+    drop(card);
+    drop(clock);
+}
+
+#[test]
+fn start_io_never_waits_for_configd_and_the_tickers_look_rotates() {
+    let _turn = serial();
+    let clock = FakeClock::at(now_ticks(), Duration::from_secs(3_600));
+    let card = Card::start();
+    let old = card.shared();
+    let r = unsafe { Region::from_init(old.ptr) };
+    // Another user is at the screen; configd takes 3 s to say so.
+    set_console_uid_for_tests(Some(Some(my_uid() + 1)));
+    let _unblock = NoBlock;
+    set_console_lookup_block_for_tests(Some(Duration::from_secs(3)));
+    let began = Instant::now();
+    card.start_io();
+    let took = began.elapsed();
+    assert!(took < Duration::from_millis(200), "StartIO took {took:?}");
+    let deadline = began + Duration::from_secs(8);
+    while !r.revoked() {
+        assert!(
+            Instant::now() < deadline,
+            "the ticker's look did not rotate"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    card.stop_io();
+    drop(card);
+    drop(clock);
+}
+
+#[test]
+fn start_io_returns_at_once_while_a_rotation_runs() {
+    let _turn = serial();
+    let _usual = UsualWake;
+    set_ticker_wake_for_tests(Some(Duration::from_secs(3_600)));
+    let card = Card::start();
+    let old = card.shared();
+    let r = unsafe { Region::from_init(old.ptr) };
+    // An IO call still holds the region, so the rotation drains for its
+    // whole 100 ms, holding the plug-in's lock.
+    let held = hold_region_for_tests();
+    set_console_uid_for_tests(Some(Some(my_uid() + 1)));
+    let rotation = std::thread::spawn(check_console_for_tests);
+    std::thread::sleep(Duration::from_millis(15));
+    let began = Instant::now();
+    card.start_io();
+    let took = began.elapsed();
+    rotation.join().unwrap();
+    drop(held);
+    assert!(r.revoked());
+    assert!(
+        took < Duration::from_millis(40),
+        "StartIO waited {took:?} for the rotation"
+    );
+    card.stop_io();
+}
+
+#[test]
+fn after_a_run_out_lease_io_waits_only_for_the_tickers_look() {
+    // The worst case for a user who has just logged in: IO starts on a
+    // run-out lease and is silent until the ticker, woken by StartIO, has
+    // looked. Measured over 20 starts.
+    let _turn = serial();
+    let t0 = now_ticks();
+    let clock = FakeClock::at(t0, Duration::from_secs(3_600));
+    let tps = host_ticks_per_second();
+    let card = Card::start();
+    let m = card.shared();
+    let r = m.region();
+    let mut worst = Duration::ZERO;
+    for k in 1..=20u32 {
+        clock.set(t0 + (30.5 * f64::from(k) * tps) as u64);
+        let began = Instant::now();
+        card.start_io();
+        let deadline = began + Duration::from_secs(2);
+        while !reaches(&card, &r) {
+            assert!(Instant::now() < deadline, "start {k}: no look within 2 s");
+            std::thread::yield_now();
+        }
+        worst = worst.max(began.elapsed());
+        card.stop_io();
+    }
+    eprintln!("worst wait for the ticker's look after StartIO: {worst:?}");
+    assert!(worst < Duration::from_millis(100), "worst {worst:?}");
+    drop(card);
+    drop(clock);
+}
+
+#[test]
+fn a_slow_look_is_logged_apart_from_a_late_wake() {
+    let _turn = serial();
+    let _usual = UsualWake;
+    set_ticker_wake_for_tests(Some(Duration::from_millis(20)));
+    let card = Card::start();
+    ticker_wakes(2);
+    let before = log_lines_for_tests().len();
+    let _unblock = NoBlock;
+    set_console_lookup_block_for_tests(Some(Duration::from_millis(700)));
+    std::thread::sleep(Duration::from_millis(1_000));
+    set_console_lookup_block_for_tests(None);
+    ticker_wakes(3);
+    let lines = log_lines_for_tests();
+    let new = &lines[before..];
+    assert!(
+        new.iter().any(|l| l.contains("look at the console took")),
+        "{new:?}"
+    );
+    // The wake itself was not late: the time of the look is not counted.
+    assert!(
+        !new.iter().any(|l| l.contains("after it began to wait")),
+        "{new:?}"
+    );
+    drop(card);
+}
+
+#[test]
+fn signals_during_a_slow_look_give_one_look_not_many() {
+    let _turn = serial();
+    let _usual = UsualWake;
+    set_ticker_wake_for_tests(Some(Duration::from_secs(3_600)));
+    let card = Card::start();
+    std::thread::sleep(Duration::from_millis(50));
+    let _unblock = NoBlock;
+    set_console_lookup_block_for_tests(Some(Duration::from_millis(300)));
+    // One look, slow; while it runs, 50 requests for a look pile up.
+    card.start_io();
+    std::thread::sleep(Duration::from_millis(50));
+    for _ in 0..50 {
+        card.stop_io();
+        card.start_io();
+    }
+    set_console_lookup_block_for_tests(None);
+    let from = ticker_counts_for_tests().0;
+    std::thread::sleep(Duration::from_millis(600));
+    let woke = ticker_counts_for_tests().0 - from;
+    assert!(woke <= 3, "the ticker ran {woke} looks back to back");
+    card.stop_io();
+    drop(card);
+}
+
+/// Brings the strict timer back to life when dropped.
+struct LiveTimer;
+impl Drop for LiveTimer {
+    fn drop(&mut self) {
+        set_dead_timer_for_tests(false);
+    }
+}
+
+#[test]
+fn a_dead_strict_timer_is_logged_when_the_fallback_wakes_the_ticker() {
+    let _turn = serial();
+    let _usual = UsualWake;
+    let _live = LiveTimer;
+    // The timer is never armed; the ticker's own wait (four wakes, 80 ms)
+    // then wakes it, under the 500 ms late-wake line.
+    set_dead_timer_for_tests(true);
+    set_ticker_wake_for_tests(Some(Duration::from_millis(20)));
+    let before = log_lines_for_tests().len();
+    let card = Card::start();
+    std::thread::sleep(Duration::from_millis(1_500));
+    let lines = log_lines_for_tests();
+    let fell = lines[before..]
+        .iter()
+        .filter(|l| l.contains("the strict timer did not wake the ticker"))
+        .count();
+    // About 18 fallback wakes in 1.5 s, at most one line a second.
+    assert!((1..=2).contains(&fell), "{:?}", &lines[before..]);
+    assert!(!lines[before..]
+        .iter()
+        .any(|l| l.contains("after it began to wait")));
+    drop(card);
+}
+
+#[test]
+fn a_live_strict_timer_leaves_no_fallback_line() {
+    let _turn = serial();
+    let _usual = UsualWake;
+    set_ticker_wake_for_tests(Some(Duration::from_millis(20)));
+    let before = log_lines_for_tests().len();
+    let card = Card::start();
+    std::thread::sleep(Duration::from_millis(500));
+    let lines = log_lines_for_tests();
+    assert!(
+        !lines[before..]
+            .iter()
+            .any(|l| l.contains("the strict timer did not wake the ticker")),
+        "{:?}",
+        &lines[before..]
+    );
+    drop(card);
+}
+
+/// Ticker threads can start again when dropped.
+struct Spawns;
+impl Drop for Spawns {
+    fn drop(&mut self) {
+        allow_ticker_spawn_for_tests();
+    }
+}
+
+/// Reads one block of input; true if it came from the memory (not silence).
+fn hears(card: &Card, r: &Region, at: u64) -> bool {
+    let block: Vec<f32> = (0..1024).map(|i| 0.25 + i as f32 * 1e-4).collect();
+    if r.put_input(r.generation(), at, &block).is_err() {
+        return false;
+    }
+    let mut heard = vec![0.0f32; 1024];
+    card.io(OP_READ_INPUT, at as f64, &mut heard);
+    heard == block
+}
+
+#[test]
+fn a_ticker_12_s_or_29_s_late_holds_no_cycle_for_the_user_at_the_screen() {
+    let _turn = serial();
+    let _spawns = Spawns;
+    // No ticker at all: the latest a ticker can be. Only the lease decides.
+    let t0 = now_ticks();
+    let clock = FakeClock::at(t0, Duration::from_secs(3_600));
+    let tps = host_ticks_per_second();
+    refuse_ticker_spawn_for_tests();
+    let card = Card::start();
+    assert_eq!(ticker_threads_for_tests(), 0);
+    let m = card.shared();
+    let r = m.region();
+    card.start_io();
+    let mut at = 512u64;
+    for late in [12.0, 29.0, 29.9] {
+        clock.set(t0 + (late * tps) as u64);
+        assert!(reaches(&card, &r), "output held {late} s after the grant");
+        at += 1024;
+        assert!(hears(&card, &r, at), "input held {late} s after the grant");
+    }
+    card.stop_io();
+    drop(card);
+    drop(clock);
+}
+
+#[test]
+fn with_every_look_failing_the_card_closes_at_30_s() {
+    let _turn = serial();
+    let _spawns = Spawns;
+    let t0 = now_ticks();
+    let clock = FakeClock::at(t0, Duration::from_secs(3_600));
+    let tps = host_ticks_per_second();
+    refuse_ticker_spawn_for_tests();
+    let card = Card::start();
+    let m = card.shared();
+    let r = m.region();
+    card.start_io();
+    clock.set(t0 + (30.1 * tps) as u64);
+    assert!(!reaches(&card, &r), "output passed 30.1 s with no look");
+    assert!(!hears(&card, &r, 4096), "input passed 30.1 s with no look");
+    card.stop_io();
+    drop(card);
+    drop(clock);
+}
+
+#[test]
+fn a_departure_still_closes_at_once() {
+    let _turn = serial();
+    // Another uid: at the next usual wake.
+    let card = Card::start();
+    let old = card.shared();
+    let r = unsafe { Region::from_init(old.ptr) };
+    ticker_wakes(2);
+    set_console_uid_for_tests(Some(Some(my_uid() + 1)));
+    let began = Instant::now();
+    while !r.revoked() {
+        assert!(
+            began.elapsed() < Duration::from_secs(1),
+            "another uid did not close"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    drop(card);
+}
+
+#[test]
+fn a_dead_timer_with_io_running_keeps_looking() {
+    let _turn = serial();
+    let _usual = UsualWake;
+    let _live = LiveTimer;
+    // The timer never fires and the ticker's own wait is 40 s: only the
+    // IO cycle can wake it.
+    set_dead_timer_for_tests(true);
+    set_ticker_wake_for_tests(Some(Duration::from_secs(10)));
+    let card = Card::start();
+    let m = card.shared();
+    let r = m.region();
+    card.start_io();
+    std::thread::sleep(Duration::from_millis(100));
+    let from = ticker_counts_for_tests().0;
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_secs(1) {
+        let _ = reaches(&card, &r);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let woke = ticker_counts_for_tests().0 - from;
+    // About one look every 100 ms of IO.
+    assert!(woke >= 5, "the ticker woke {woke} times in 1 s of IO");
+    card.stop_io();
+    drop(card);
+}
+
+#[test]
+fn the_next_look_logs_held_cycles_and_io_starts_and_stops() {
+    let _turn = serial();
+    let _spawns = Spawns;
+    let t0 = now_ticks();
+    let clock = FakeClock::at(t0, Duration::from_secs(3_600));
+    let tps = host_ticks_per_second();
+    refuse_ticker_spawn_for_tests();
+    let card = Card::start();
+    let m = card.shared();
+    let r = m.region();
+    card.start_io();
+    card.stop_io();
+    card.start_io();
+    clock.set(t0 + (30.5 * tps) as u64);
+    for _ in 0..3 {
+        assert!(!reaches(&card, &r));
+    }
+    assert!(!hears(&card, &r, 8192));
+    let before = log_lines_for_tests().len();
+    check_console_for_tests();
+    let lines = log_lines_for_tests();
+    let new = &lines[before..];
+    assert!(
+        new.iter()
+            .any(|l| l.contains("4 held") && l.contains("2 starts") && l.contains("1 stop")),
+        "{new:?}"
+    );
+    // The counts start again from the look.
+    let before = log_lines_for_tests().len();
+    check_console_for_tests();
+    let lines = log_lines_for_tests();
+    assert!(
+        !lines[before..].iter().any(|l| l.contains("held")),
+        "{:?}",
+        &lines[before..]
+    );
+    card.stop_io();
+    drop(card);
+    drop(clock);
+}
+
+#[test]
+fn a_request_logs_the_lapse_it_renews() {
+    let _turn = serial();
+    let _spawns = Spawns;
+    let t0 = now_ticks();
+    let clock = FakeClock::at(t0, Duration::from_secs(3_600));
+    let tps = host_ticks_per_second();
+    refuse_ticker_spawn_for_tests();
+    let card = Card::start();
+    let m = card.shared();
+    let r = m.region();
+    card.start_io();
+    clock.set(t0 + (30.5 * tps) as u64);
+    assert!(!reaches(&card, &r));
+    let before = log_lines_for_tests().len();
+    assert!(AccessName::parse(&card.access_as(my_pid())).is_some());
+    assert!(reaches(&card, &r), "the request's look did not renew");
+    let lines = log_lines_for_tests();
+    let new = &lines[before..];
+    assert!(
+        new.iter()
+            .any(|l| l.contains("lease on the audio path ran out")),
+        "{new:?}"
+    );
+    assert!(new.iter().any(|l| l.contains("1 held")), "{new:?}");
+    card.stop_io();
+    drop(card);
+    drop(clock);
+}
+
+#[test]
+fn sound_starting_after_a_long_silence_loses_nothing() {
+    // One user, nobody else: the card sat idle with no look for 29 s (a
+    // ticker the system kept asleep), then a program starts playing.
+    let _turn = serial();
+    let t0 = now_ticks();
+    let clock = FakeClock::at(t0, Duration::from_secs(3_600));
+    let tps = host_ticks_per_second();
+    let card = Card::start();
+    let m = card.shared();
+    let r = m.region();
+    std::thread::sleep(Duration::from_millis(50));
+    clock.set(t0 + (29.0 * tps) as u64);
+    // The look StartIO asks for cannot answer in time: the first cycle
+    // rests on the lease alone.
+    let _unblock = NoBlock;
+    set_console_lookup_block_for_tests(Some(Duration::from_millis(500)));
+    card.start_io();
+    assert!(reaches(&card, &r), "the first cycle of playback was held");
+    card.stop_io();
+    drop(card);
+    drop(clock);
+}
+
+/// Lets the ticker go on when dropped.
+struct Unstall;
+impl Drop for Unstall {
+    fn drop(&mut self) {
+        stall_ticker_for_tests(false);
+    }
+}
+
+#[test]
+fn a_request_that_sees_another_uid_closes_the_audio_path_at_once() {
+    let _turn = serial();
+    let _unstall = Unstall;
+    let card = Card::start();
+    let m = card.shared();
+    let r = m.region();
+    card.start_io();
+    assert!(reaches(&card, &r), "no audio from the grant");
+    // The ticker runs but neither looks nor rotates: only the request's
+    // own look can close the audio path.
+    stall_ticker_for_tests(true);
+    std::thread::sleep(Duration::from_millis(20));
+    set_console_uid_for_tests(Some(Some(my_uid() + 1)));
+    assert!(card.access_as(my_pid()).is_empty());
+    assert!(!r.revoked(), "the stalled ticker rotated");
+    assert!(
+        !reaches(&card, &r),
+        "audio passed after a request saw another uid"
+    );
+    let mut heard = vec![1.0f32; 1024];
+    card.io(OP_READ_INPUT, 0.0, &mut heard);
+    assert!(heard.iter().all(|&x| x == 0.0), "input passed");
+    stall_ticker_for_tests(false);
+    card.stop_io();
+    drop(card);
+}
+
+#[test]
+fn unknown_answers_with_no_ticker_leave_only_the_lease() {
+    let _turn = serial();
+    let _spawns = Spawns;
+    let t0 = now_ticks();
+    let clock = FakeClock::at(t0, Duration::from_secs(3_600));
+    let tps = host_ticks_per_second();
+    let at = |s: f64| t0 + (s * tps) as u64;
+    refuse_ticker_spawn_for_tests();
+    let card = Card::start();
+    let m = card.shared();
+    let r = m.region();
+    card.start_io();
+    // Requests get unknown answers: no news.
+    set_console_uid_for_tests(Some(None));
+    clock.set(at(0.5));
+    let _ = card.access_as(my_pid());
+    assert!(!r.revoked());
+    clock.set(at(1.6));
+    let _ = card.access_as(my_pid());
+    assert!(!r.revoked());
+    assert!(reaches(&card, &r), "closed 1.1 s after an unknown answer");
+    clock.set(at(29.9));
+    assert!(reaches(&card, &r), "closed before the lease");
+    clock.set(at(30.1));
+    assert!(!reaches(&card, &r), "audio passed the lease");
+    card.stop_io();
+    drop(card);
+    drop(clock);
+}
+
+/// Whether shared memory called `name` can be opened.
+fn opens(name: &str) -> bool {
+    let c = CString::new(name).unwrap();
+    unsafe {
+        let fd = libc::shm_open(c.as_ptr(), libc::O_RDONLY, 0);
+        if fd >= 0 {
+            libc::close(fd);
+        }
+        fd >= 0
+    }
+}
+
+#[test]
+fn a_core_audio_restart_withdraws_and_removes_the_memory_left_behind() {
+    let _turn = serial();
+    let card = Card::start();
+    let old_name = card.name();
+    let old = card.shared();
+    let r = unsafe { Region::from_init(old.ptr) };
+    // The plug-in's process ends with nothing withdrawn or unlinked; Core
+    // Audio starts it again.
+    forget_state_for_tests();
+    assert!(!r.revoked());
+    card.initialize_again();
+    assert!(r.revoked(), "the memory left behind was not withdrawn");
+    assert!(!opens(&old_name), "the name left behind was not removed");
+    let new_name = card.access_as(my_pid());
+    assert!(AccessName::parse(&new_name).is_some() || new_name.starts_with('/'));
+    assert_ne!(new_name, old_name);
+    assert!(opens(&new_name));
+    drop(old);
+    drop(card);
+}
+
+#[test]
+fn after_a_core_audio_restart_the_engine_finds_the_card_again() {
+    let _turn = serial();
+    let card = Card::start();
+    let at = &card as *const Card as usize;
+    // The engine asks for the name as it asks Core Audio (pdAc).
+    let ask: anyway_card::Ask = std::sync::Arc::new(move || {
+        // SAFETY: the card outlives the engine (dropped first below).
+        let name = unsafe { &*(at as *const Card) }.access_as(my_pid());
+        (!name.is_empty()).then_some(name)
+    });
+    let mut engine =
+        anyway_card::Card::own_asking(ask, my_pid() as u32).expect("the engine attached");
+    card.start_io();
+    let mut buf = ramp(512);
+    card.io(OP_WRITE_MIX, 0.0, &mut buf);
+    let mut out = vec![0.0f32; 1024];
+    assert!(
+        matches!(engine.read_output(0, &mut out), Ok(n) if n > 0),
+        "no audio before"
+    );
+    // Core Audio restarts under the running engine.
+    forget_state_for_tests();
+    card.initialize_again();
+    card.start_io();
+    // The engine sees its memory is dead, asks again and hears the card.
+    assert!(
+        engine.read_output(0, &mut out).is_err(),
+        "the engine still reads the memory left behind"
+    );
+    engine
+        .reattach()
+        .expect("the engine did not find the card again");
+    let mut buf = ramp(512);
+    card.io(OP_WRITE_MIX, 0.0, &mut buf);
+    let got = engine.read_output(0, &mut out);
+    assert!(
+        matches!(got, Ok(n) if n > 0),
+        "no audio after the restart: {got:?}"
+    );
+    card.stop_io();
+    drop(engine);
+    drop(card);
+}
+
+#[test]
+fn the_uninstaller_removes_what_the_plug_in_left() {
+    let _turn = serial();
+    let card = Card::start();
+    let old_name = card.name();
+    let old = card.shared();
+    let r = unsafe { Region::from_init(old.ptr) };
+    // The plug-in is gone (removed, then Core Audio restarted).
+    forget_state_for_tests();
+    let held = legacy_name();
+    assert!(opens(&held));
+    let me = unsafe { libc::geteuid() };
+    let removed = anyway_card::remove_left_memory_at(&held, me, |_| true).unwrap();
+    assert!(removed, "nothing was found to remove");
+    assert!(r.revoked());
+    assert!(!opens(&old_name));
+    assert!(!opens(&held));
+    drop(old);
+    drop(card);
+}
+
+#[test]
+fn unknown_answers_close_nothing_before_the_lease() {
+    let _turn = serial();
+    let card = Card::start();
+    let old = card.shared();
+    let r = unsafe { Region::from_init(old.ptr) };
+    card.start_io();
+    ticker_wakes(2);
+    // configd answers nothing known for 2 s, every wake looking.
+    set_console_uid_for_tests(Some(None));
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_secs(2) {
+        assert!(!r.revoked(), "rotated on unknown answers");
+        assert!(reaches(&card, &r), "held on unknown answers");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    card.stop_io();
+    drop(old);
+    drop(card);
+}
+
+#[test]
+fn the_login_window_at_the_screen_closes_the_card_at_once() {
+    let _turn = serial();
+    let _spawns = Spawns;
+    // No ticker: only the request's own look can close it.
+    let t0 = now_ticks();
+    let clock = FakeClock::at(t0, Duration::from_secs(3_600));
+    refuse_ticker_spawn_for_tests();
+    let card = Card::start();
+    let old = card.shared();
+    let r = unsafe { Region::from_init(old.ptr) };
+    card.start_io();
+    assert!(reaches(&card, &r));
+    // configd answers the login window (uid 0): a departure, not no news.
+    set_console_uid_for_tests(Some(Some(0)));
+    assert!(card.access_as(my_pid()).is_empty());
+    assert!(r.revoked(), "the login window did not rotate the memory");
+    let mut heard = vec![1.0f32; 1024];
+    card.io(OP_READ_INPUT, 0.0, &mut heard);
+    assert!(heard.iter().all(|&x| x == 0.0));
+    card.stop_io();
+    drop(old);
+    drop(card);
+    drop(clock);
+}
+
+#[test]
+fn a_name_that_cannot_be_recorded_says_route_must_be_restarted() {
+    let _turn = serial();
+    let _spawns = Spawns;
+    // No ticker: the request's own look rotates.
+    let t0 = now_ticks();
+    let clock = FakeClock::at(t0, Duration::from_secs(3_600));
+    refuse_ticker_spawn_for_tests();
+    let card = Card::start();
+    let old = card.shared();
+    let r = unsafe { Region::from_init(old.ptr) };
+    card.start_io();
+    assert!(reaches(&card, &r));
+    // The object holding the old fixed name is gone, so the next memory's
+    // name cannot be recorded there.
+    drop(Unlink(legacy_name()));
+    let before = log_lines_for_tests().len();
+    set_console_uid_for_tests(Some(Some(my_uid() + 1)));
+    assert!(card.access_as(my_pid()).is_empty());
+    assert!(r.revoked(), "did not rotate");
+    let lines = log_lines_for_tests()[before..].to_vec();
+    assert!(
+        lines.iter().any(|l| l.contains("could not record")
+            && l.contains("it is not there")
+            && l.contains("after a Core Audio restart, Route must be restarted")),
+        "{lines:?}"
+    );
+    card.stop_io();
+    drop(old);
+    drop(card);
+    drop(clock);
+}
+
+#[test]
+fn the_bundle_version_is_the_plug_ins() {
+    let plist = include_str!("../../Info.plist");
+    let want = format!(
+        "<key>CFBundleShortVersionString</key><string>{}</string>",
+        env!("CARGO_PKG_VERSION")
+    );
+    assert!(plist.contains(&want), "Info.plist does not say {want}");
 }

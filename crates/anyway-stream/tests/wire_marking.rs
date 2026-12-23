@@ -633,6 +633,13 @@ fn ptp_media_and_discovery_carry_the_dscp_of_aes67_table_1_on_the_wire() {
     all_marked("Sync", &from(a, ptp::SYNC), EF);
     all_marked("Follow_Up", &from(a, ptp::FOLLOW_UP), EF);
     all_marked("Delay_Req", &from(b, ptp::DELAY_REQ), EF);
+    // To PTP's group, never to the leader's own address (SMPTE ST 2059-2
+    // 6.10.2, IEEE 1588-2019 9.5.11.1).
+    let asked = from(b, ptp::DELAY_REQ);
+    assert!(
+        asked.iter().all(|p| p.destination == ptp::MULTICAST),
+        "a Delay_Req that is not multicast"
+    );
     all_marked("Delay_Resp", &from(a, ptp::DELAY_RESP), EF);
     // "All other IEEE 1588 messages": best effort.
     all_marked("management answer", &from(a, ptp::MANAGEMENT), DF);
@@ -662,6 +669,11 @@ fn ptp_media_and_discovery_carry_the_dscp_of_aes67_table_1_on_the_wire() {
     assert!(
         all_ptp.iter().all(|p| p.ttl == 1),
         "a PTP time to live over 1"
+    );
+    // IEEE 1588-2019 C.6: no IPv4 options.
+    assert!(
+        all_ptp.iter().all(|p| p.options.is_empty()),
+        "a PTP datagram with IPv4 options"
     );
     drop(follower);
     peer.tell("stop");

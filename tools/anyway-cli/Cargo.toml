@@ -16,20 +16,20 @@ name = "anyway"
 path = "src/main.rs"
 
 [dependencies]
-anyway-stream = { path = "../../crates/anyway-stream", version = "=0.1.0-beta.9" }
+anyway-stream = { path = "../../crates/anyway-stream", version = "=0.1.0-beta.10" }
 # Multicast DNS for `send --serve-sdp`'s RAVENNA listing: Anyway Base's
 # crate, as the library takes it, with its socket driver.
-anyway-dns = { version = "0.1.0-beta.9", features = ["std"] }
+anyway-dns = { version = "0.1.0-beta.11", features = ["std"] }
 clap = { version = "4", features = ["derive"] }
 ctrlc = { version = "3", features = ["termination"] }
 toml = "1"
 serde = { version = "1", features = ["derive"] }
-anyway-card-bridge = { path = "../../crates/anyway-card-bridge", version = "=0.1.0-beta.9" }
-anyway-stream-audio = { path = "../../crates/anyway-stream-audio", version = "=0.1.0-beta.9" }
+anyway-card-bridge = { path = "../../crates/anyway-card-bridge", version = "=0.1.0-beta.10" }
+anyway-stream-audio = { path = "../../crates/anyway-stream-audio", version = "=0.1.0-beta.10" }
 
 [dev-dependencies]
 # Constructors of the bridge's values, for the tests of `anyway card`.
-anyway-card-bridge = { path = "../../crates/anyway-card-bridge", version = "=0.1.0-beta.9", features = ["test-support"] }
+anyway-card-bridge = { path = "../../crates/anyway-card-bridge", version = "=0.1.0-beta.10", features = ["test-support"] }
 
 [features]
 # Sound cards in PipeWire that run at the network's rate: one programs
@@ -47,7 +47,7 @@ socket2 = { version = "0.5", features = ["all"] }
 
 # The Mac sound card (`anyway card`): the library of the program that owns it.
 [target.'cfg(target_os = "macos")'.dependencies]
-anyway-card = { path = "../../macos-driver/card", version = "=0.1.0-alpha.6" }
+anyway-card = { path = "../../macos-driver/card", version = "=0.1.0-alpha.7" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # v0_3_49: a buffer's `requested` (what the converter asks of a recording

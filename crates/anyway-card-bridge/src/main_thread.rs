@@ -155,11 +155,10 @@ pub(crate) trait Prime {
     /// packets on. Asked for there, the real-time thread would wait that
     /// long in one pass, past the card's input lead (see
     /// [`pace_and_tick`](crate::rt::pace_and_tick)). Takes up to two
-    /// packets' time. The packet is stamped `send_behind` frames before
-    /// its frame, as the real-time thread stamps the packets after it
-    /// ([`send_behind`](crate::rt::send_behind)), so that the stream's
+    /// packets' time. The packet is stamped with its frame, as the
+    /// real-time thread stamps the packets after it, so that the stream's
     /// timestamps run on without a step.
-    fn prime(&mut self, send_behind: i64);
+    fn prime(&mut self);
 }
 
 /// A stream refused, and what it was refused under.
@@ -680,10 +679,6 @@ pub(crate) struct Main<N: Network> {
     /// A sleep a test makes the next look find.
     #[cfg(test)]
     slept_for_test: Option<i64>,
-    /// How far, in frames, a send's packets carry the card's output behind
-    /// their frames on the card now ([`send_behind`](crate::rt::send_behind)
-    /// of its output lag): what a send's primed packet is stamped by.
-    pub(crate) send_behind: i64,
     /// The host's sends, by send slot; none for a free slot.
     pub(crate) sends: Vec<Option<HostSend>>,
     /// The host's sends removed while open, each with the slot it was in,
@@ -784,7 +779,6 @@ impl<N: Network> Main<N> {
             sleeps: sleep::monitor().cursor(),
             #[cfg(test)]
             slept_for_test: None,
-            send_behind: crate::rt::send_behind(0, CardFormat::DEFAULT),
             sends: Vec::new(),
             withdrawing: Vec::new(),
             rate_mismatch: RateMismatch::Keep,
@@ -802,10 +796,9 @@ impl<N: Network> Main<N> {
     }
 
     /// Runs the card and its streams at `format`: streams at another rate
-    /// are not heard, and a send's first packet is stamped by its margin.
+    /// are not heard.
     pub(crate) fn set_format(&mut self, format: CardFormat) {
         self.format = format;
-        self.send_behind = crate::rt::send_behind(0, format);
         if let Some(ms) = self.link_offset_ms {
             self.options.read_behind_frames = Some(format.frames_in_ms(ms));
         }
@@ -823,7 +816,7 @@ impl<N: Network> Main<N> {
     /// (see [`Prime`]) so that it never holds a pass waiting for its first
     /// packet.
     fn hand_send(&mut self, slot: usize, mut send: N::Send) {
-        send.prime(self.send_behind);
+        send.prime();
         self.tell(ToEngine::Send { slot, send });
     }
 
@@ -2023,7 +2016,7 @@ mod tests {
     }
 
     impl Prime for FakeSend {
-        fn prime(&mut self, _: i64) {
+        fn prime(&mut self) {
             self.primed = true;
         }
     }
@@ -2318,6 +2311,7 @@ mod tests {
             port: 5004,
             outputs: outputs.to_vec(),
             session_id: None,
+            late_burst: true,
         }
     }
 
