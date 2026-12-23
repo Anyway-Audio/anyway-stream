@@ -13,6 +13,69 @@ under them and stay as written.
 
 ## Unreleased
 
+### Added: levels
+
+- `anyway_stream::levels`: the peak and the mean square
+  of each channel of the audio a thread handles, measured on that thread
+  while somebody holds a `LevelWatch` and at no other time. On the audio
+  thread it allocates nothing, takes no lock and makes no system call; with
+  nobody watching it loads one flag a block. `anyway-stream-audio`:
+  `Output::levels` gives those of what the card is given, by output, after
+  the guard. Nothing else changes: an output nobody watches plays as before.
+
+### Added: whether an interface has a link
+
+- `anyway-stream`: `link::link_up(address)` and
+  `link::link_up_on(name, address)`, whether the interface that holds an
+  address has a link (a cable with something at its other end, a Wi-Fi
+  network joined), on Linux, macOS and Windows. `None` when the system
+  cannot say: a virtual interface never reads as down for having no
+  carrier. An address that is gone, or with `link_up_on` held by another
+  interface now, is `Some(false)`. Not for a real-time thread.
+
+### Fixed: `--conformance` for one standard
+
+`anyway` command, and `anyway-stream` (`Election`).
+
+- `--conformance aes67=strict` is taken: overrides alone are over the
+  default, the same as `anyway,aes67=strict`. It was refused, though the AES67
+  statement prints it. A test tries every setting that the statements,
+  their facts and the documents print, with each command.
+- Every standard can be made strict by itself. `ptp`, `st2059-2`,
+  `st2110-10` and `st2110-31` were refused, because
+  `ptp.foreign-window-floor` switched only together with three AES67 rows.
+  It switches by itself now (`Election::foreign_window_floor`, `None` for
+  what the profile has). `Election::STANDARD` turns it off under
+  `PtpProfile::Aes67Media` too. The consequence, which is what IEEE
+  1588-2019 9.3.2.4.5 asks: a leader that states an interval of 1 s and
+  announces more slowly than every 4 s, or loses most of its Announces,
+  never qualifies, and a clock that may serve then serves beside it.
+- Strict for `st2059-2` or a standard of ST 2110 needs
+  `--ptp-profile st2059-2` as well. Without it PTP stays under the AES67
+  profile, with this program's values or, where AES67 is strict too, Annex
+  A's; a warning at the start says so. A plain `strict` makes ST 2110
+  strict, so it has the warning too.
+- A strict standard over one set to depart (`aes67=strict,ptp=anyway`) is
+  no longer called strict and nothing more: a warning at the start and the
+  status line say "but its PTP departs".
+- `aes67.priority1`, `aes67.announce-interval` and
+  `aes67.announce-timeout` still switch together. A mix of them is refused
+  with the two settings that work.
+
+### Fixed: the UTC offset of a clock that took over, at a leap second
+
+- A clock that carried on the time of a master it had followed kept
+  announcing that master's currentUtcOffset for good, so after a leap second
+  devices that show UTC by it were 1 s off (PTP time and audio were not).
+  The offset now changes when the host's known one does, and at the midnight
+  for which the master had announced a leap second, which the clock then
+  announces too (leap59, leap61). A host that knows another offset than the
+  master gave does not replace it: `PtpEvent::UtcOffsetDisputed` says so
+  once, and the offset is not announced as valid.
+- **Added:** `OrdinaryClock::set_known_utc_offset`.
+
+### Fixed: links in the documents
+
 - `docs/COMMAND.md` and `anyway --help` pointed to
   `docs/design/conformance.md`, which is in Anyway Base, not here. They
   now point to `docs/conformance/README.md`, which lists each departure
@@ -20,6 +83,39 @@ under them and stay as written.
 - CI: `scripts/check-doc-links.py` fails when a Markdown file links to
   a file that is not in the repository. It does not check headings
   (`#...`) or addresses outside the repository.
+
+### Changed: PTP time is taken from the fastest packets while that is proved right
+
+`anyway-stream`, the `anyway` command and everything that follows PTP: this
+moves the time a follower gives, so also the media clock. How and how well:
+`docs/how-it-works.md`. The figures are simulated.
+
+- **Fixed: "locked" while wrong.** When the master's clock was slewed (its
+  NTP client setting it), the time followed was up to 0.5 ms wrong at
+  179 ppm, over 10 µs for 31 s, with nothing said. On a quiet link at 8
+  Syncs a second it is now 68 µs, and 4 µs RMS where it was 92.
+- The time was early by half of the average queueing on the way (150 µs on
+  loaded 100 Mbit/s links). It is not while the refined line is used.
+- Without fresh answers to Delay_Reqs, and on peer-to-peer ports, the time is
+  what it was. The lock is claimed and withdrawn as before in every case.
+- A correction of more than 20 µs goes out at 500 ppm at most, not at once.
+- A Delay_Req may be sent early, once between two that are due. The mean
+  interval stays the master's.
+- **Added:** the estimated error of the time followed:
+  `Status::time_error_ns`, `ClockStatus::time_error_ns`,
+  `StatusSnapshot::time_error_ns`, `ClockSource::time_error_ns`,
+  `time_error_ns` in `anyway ptp --measure` and `anyway ptp sys`, and
+  `error about` in the status line. It is no bound. The events
+  `PtpEvent::TimeUncertain` and `PtpEvent::TimeCertain` say when the Syncs
+  show the time to be off by 10 µs, and when that is over.
+- **Changed:** `anyway ptp sys` tells the kernel more: `esterror` has the
+  follower's estimated error in it, `maxerror` that three times and 500 ppm
+  of the last Sync's age, and the clock is unsynchronised at once while the
+  leader's Syncs are refused. `phc_tools::ptp_sys::Leader` has the fields
+  for it (**Breaking** for one who builds a `Leader`).
+- **Added:** `follower::Status::time_std_ns` and `rate_std_ppb` (one standard
+  deviation, for a servo that steers a clock by the follower), `refined`,
+  `sync_age_ns` and `refusing_syncs`.
 
 ## Anyway Stream 0.1.0-beta.9 (2026-12-22)
 

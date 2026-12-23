@@ -915,6 +915,9 @@ pub struct StatusSnapshot {
     /// follower keeps (or `None` for a clock that was serving, which
     /// listens again); then `locked` comes back with `generation` one up.
     pub resumes: u64,
+    /// As [`ClockStatus::time_error_ns`]: the estimated error of the time
+    /// given, ns, by what the master's Syncs say. At most 4.29 s is said here.
+    pub time_error_ns: Option<i64>,
 }
 
 impl StatusSnapshot {
@@ -930,10 +933,16 @@ impl StatusSnapshot {
             serving: status.serving(),
             generation: status.generation,
             resumes: status.resumes,
+            time_error_ns: status.time_error_ns.map(Self::sayable),
         }
     }
 
-    /// Flags and domain, the grandmaster's identity, the generation, the
+    /// `ns` as 32 bits can say it.
+    fn sayable(ns: i64) -> i64 {
+        ns.clamp(0, i64::from(u32::MAX) - 1)
+    }
+
+    /// Flags, domain and the time's error (one more, 0 for none), the grandmaster's identity, the generation, the
     /// resumes.
     fn to_words(self) -> [u64; 4] {
         let flags = [
@@ -946,7 +955,12 @@ impl StatusSnapshot {
         .fold(0, |all, (_, bit)| all | bit);
         let identity = self.grandmaster.map_or(0, |id| u64::from_be_bytes(id.0));
         [
-            flags | (self.domain as u64) << 8,
+            flags
+                | (self.domain as u64) << 8
+                | (self
+                    .time_error_ns
+                    .map_or(0, |ns| Self::sayable(ns) as u64 + 1)
+                    << 32),
             identity,
             self.generation,
             self.resumes,
@@ -962,6 +976,7 @@ impl StatusSnapshot {
             serving: flags & Self::SERVING != 0,
             generation,
             resumes,
+            time_error_ns: (flags >> 32 != 0).then_some((flags >> 32) as i64 - 1),
         }
     }
 }
@@ -1187,6 +1202,10 @@ impl ClockSource for PtpService {
 
     fn try_clock(&self) -> Option<Option<ClockModel>> {
         PtpService::try_clock(self)
+    }
+
+    fn time_error_ns(&self) -> Option<i64> {
+        self.try_status_snapshot()?.time_error_ns
     }
 }
 
@@ -3076,6 +3095,7 @@ mod tests {
             serving: false,
             generation,
             resumes: 0,
+            time_error_ns: None,
         };
         let now = || 500;
         // Locked now, from unlocked or from nothing known.
@@ -4749,6 +4769,7 @@ mod tests {
             serving: status.serving(),
             generation: status.generation,
             resumes: status.resumes,
+            time_error_ns: status.time_error_ns,
         }
     }
 
@@ -4852,6 +4873,7 @@ mod tests {
                             serving: n.is_multiple_of(3),
                             generation: u64::from_be_bytes([byte; 8]),
                             resumes: u64::from_le_bytes([byte; 8]),
+                            time_error_ns: n.is_multiple_of(5).then_some(i64::from(byte)),
                         }
                         .to_words(),
                     );

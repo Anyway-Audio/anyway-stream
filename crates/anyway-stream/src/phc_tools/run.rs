@@ -587,6 +587,9 @@ fn followed(service: &PtpService) -> Followed {
             master,
             quality,
             path_delay_ns: st.follower.path_delay_ns,
+            time_error_ns: st.time_error_ns,
+            sync_age_ns: st.follower.sync_age_ns,
+            refusing_syncs: st.follower.refusing_syncs,
         }),
         _ => None,
     };

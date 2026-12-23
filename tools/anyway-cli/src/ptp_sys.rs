@@ -363,7 +363,8 @@ mod linux {
              std_ns={} freq_ppb={:.3} {}={} delay_ns={delay} leader={leader} master={master} \
              class={class} accuracy={accuracy} traceable={traceable} timescale={timescale} \
              leader_utc_offset={leader_utc} utc_offset={} utc_offset_source={} readings={} \
-             steps={} failures={} passed_over={} leader_changes={} no_reading={}",
+             steps={} failures={} passed_over={} leader_changes={} no_reading={} \
+             time_error_ns={}",
             if s.observe { "observe" } else { "steer" },
             sys.state.name(),
             follower(s.follower),
@@ -382,6 +383,9 @@ mod linux {
             sys.passed_over,
             s.leader_changes,
             s.no_reading.map_or("-", |n| n.name()),
+            s.leader
+                .and_then(|l| l.time_error_ns)
+                .map_or("-".into(), |e| e.to_string()),
         )
     }
 }

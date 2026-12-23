@@ -203,8 +203,91 @@ run (except over Wi-Fi on macOS, which hides the card's address;
 `--clock-id` sets one by hand). When the grandmaster changes, a sender
 announces a new version of its stream that names the new one.
 
-Arrival times come from the kernel, on macOS and on Linux. Departure times are still read by the program, which is
-now the larger share of the clock's noise.
+Arrival times come from the kernel, on macOS and on Linux; departure
+times do on Linux where the network driver stamps them ("When a message
+left", below), and are otherwise read by the program.
+
+The time followed is read from the packets in two ways, side by side.
+
+**The line through all of them**: least squares through the Syncs of the
+last 16 s, without those far off it, and the least of the last 16 path
+delays. The lock stands on it. It holds in any weather, but it is early by
+half of the average queueing on the way, and slow to follow a master whose
+own clock is being set.
+
+**The refined line**: through the fastest quarter of the same Syncs, with the
+mean of the same share of the path delays. Queues in switches and in either
+computer only ever add delay, so the fastest packets carry the least of it.
+When a master's rate changes (its NTP client slews it, say) the line is drawn
+through fewer Syncs, only those since. Its time is the one given, while it is
+shown right:
+
+* the latest Syncs agree with it (to within noise, or 10 µs);
+* or, when they come late, a Delay_Req that met no queue reached the master
+  just when it should, or all come late by the same: a queue that stands;
+* or a path delay measured since shows that the master's rate has changed.
+  A queue makes a packet late and never early, so a Delay_Req that reaches the
+  master earlier than the fastest before it could proves a slower master.
+
+After half a second with none of these the other line's time is given, as it
+always was: so also without fresh answers to Delay_Reqs, and always on a
+peer-to-peer port, which measures no delay to the master. A Delay_Req is
+sent early to decide a doubt, once between two that are due, at a random
+moment of a Sync interval so that the followers of one master do not ask
+together. `Status::refined` says which is in use.
+
+A correction of more than 20 µs, from one to the other or within one, goes
+out as a slew of at most 500 ppm and not as a jump: 0.1 ms in 0.2 s. That is
+as fast as an NTP client may set a clock, and moves a 125 µs packet by 63 ns
+against the one before; a sender whose time jumped by 0.5 ms would send four
+such packets at once, or none for as long.
+
+What it gives, simulated, the largest error and the RMS:
+
+| | by the line through all | now |
+|---|---|---|
+| a master slewed by 179 ppm, quiet link | 489 µs, 92 | 68 µs, 4 |
+| the same, 20 µs of jitter | 487 µs, 91 | 139 µs, 8 |
+| the same, busy computers | 494 µs, 88 | 372 µs, 15 |
+| the same, no answers to Delay_Reqs | 510 µs, 97 | 513 µs, 97 |
+| the same, one Sync a second | 578 µs, 108 | 604 µs, 113 |
+| a steady master, busy computers | 28 µs, 9 | 21 µs, 1 |
+| a steady master, 0.2 ms on all packets for 5 s of 40 | 240 µs, 74 | 211 µs, 46 |
+
+The rule it is held to by the tests: never much worse than the line through
+all, 1.3 times its largest error and 20 µs. In 3000 random worlds of 200 s
+(slews, loads, lost answers, every interval of asking) it was more in three,
+by 3 to 18 µs.
+
+**The clock says how far off it probably is**, while it stays locked:
+`ClockStatus::time_error_ns`, the snapshot a real-time thread reads,
+`ClockSource::time_error_ns` for a stream's clock, `time_error_ns` in
+`anyway ptp --measure` and `anyway ptp sys` (whose figures to the kernel
+include it) and `error about` in the status line; the events `TimeUncertain`
+and `TimeCertain` say when the Syncs show the time to be off by 10 µs or
+more, and when that is over. It is twice what noise can leave in the line
+and a change of rate too small to be seen, and 5 µs; more while the latest
+Syncs disagree with the time or are refused, while none come (200 ppm of the
+time since), and while the path is longer than it lately was.
+
+**It is an estimate and not a bound.** How much of the time the true error
+was within it, simulated:
+
+* a steady master, or one slewed or stepped with path delays measured each
+  second or two: 98 % or more, all but the one Sync it takes to see a step;
+* a slew with few or no fresh path delays: 88 % and more;
+* some seconds of load on the network during a slew: 85 % and more;
+* 15 s of load in every 40: 80 %;
+* a master whose rate turns every 2 to 5 s: 56 % and more;
+* a queue that fills over a minute: 42 %;
+* a load that moves from one direction to the other: 4 to 36 %. Nothing in
+  the packets shows it.
+
+A path that always takes longer one way than the other is never in it, and
+no clock that measures both ways together can see one. On a quiet link the
+figure is 6 µs at 8 Syncs a second, where the true error is under 1. It is
+the same with a card's stamps, for which it is too much, until those are
+measured.
 
 ## When the machine sleeps
 

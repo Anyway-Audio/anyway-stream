@@ -13,6 +13,8 @@
 //! [`Follower::poll_delay_req`] returns, and report when it left with
 //! [`Follower::delay_req_sent`].
 
+mod refine;
+
 use std::collections::VecDeque;
 
 use anyway_stream_proto::ptp::{self, Announce, ClockIdentity, Header, Message, PortIdentity};
@@ -34,6 +36,28 @@ const MAX_SAMPLES: usize = (WINDOW_NS / FASTEST_SYNC_NS) as usize;
 const DRIFT_MIN_SPAN_NS: i64 = 2_000_000_000;
 /// Largest drift accepted; crystals are well inside this.
 const DRIFT_LIMIT: f64 = 500e-6;
+/// The error stated ([`Follower::time_error_ns`]) is what the Syncs say so
+/// many times over and so much more, ns: with less, the true error was within
+/// it for 87 to 97 % of the time only, with a steady master over a quiet or
+/// a lossy network (network namespaces, software stamps, 2026-12-22). The
+/// same on a card's stamps until that is measured.
+const ESTIMATE_TIMES: f64 = 2.0;
+const ESTIMATE_PLUS_NS: f64 = 5_000.0;
+/// What the time given may drift from the master's while no Sync is taken, of
+/// the time since: a master being slewed by an NTP client was seen at 179 ppm.
+const UNHEARD_DRIFT: f64 = 200e-6;
+/// The time given follows a correction of up to this at once, ns.
+const CORRECTED_AT_ONCE_NS: i64 = 20_000;
+/// A larger one it closes at no more than this rate: 0.1 ms in 0.2 s, 1 ms in
+/// 2. It is as fast as an NTP client may set a clock (500 ppm, the kernel's
+/// limit), so as a master's own time may run, and moves a packet of 125 µs by
+/// 63 ns against the one before it. A slew after a lock is five times slower
+/// ([`crate::ordinary_clock::SLEW_RATE`]) as it may be of a whole millisecond
+/// and nothing is wrong meanwhile; here what is left is the clock's error.
+const CORRECTION_RATE: f64 = 500e-6;
+/// And in no less than so many Sync intervals, so that it does not overshoot
+/// between two Syncs.
+const CORRECTED_OVER: f64 = 1.0;
 /// A measurement this far from the fit suggests the master's time stepped.
 const STEP_NS: i64 = 50_000_000;
 /// Consecutive such measurements before the fit is restarted.
@@ -1239,6 +1263,26 @@ pub struct Status {
     /// Delays measured by a Delay_Req that came out below zero and were
     /// used as 0.
     pub negative_path_delays: u64,
+    /// The estimated error of the time followed, ns, and no bound
+    /// ([`Follower::time_error_ns`]). It grows from the first Sync that
+    /// shows the master's rate or time changing, while the clock stays
+    /// locked.
+    pub time_error_ns: Option<i64>,
+    /// The time's likely error, one standard deviation, ns
+    /// ([`Follower::time_std_ns`]).
+    pub time_std_ns: Option<f64>,
+    /// The likely error of the master's rate, one standard deviation, ppb;
+    /// `None` until it is measured (over 2 s of Syncs).
+    pub rate_std_ppb: Option<f64>,
+    /// How long ago the last Sync used was taken, ns, as of the last call
+    /// that gave the follower the time.
+    pub sync_age_ns: Option<i64>,
+    /// Whether the Syncs since then were refused, being too far from the
+    /// time given: the master's time has stepped, or its stamps are wrong.
+    pub refusing_syncs: bool,
+    /// Whether the time given is by the fastest packets, shown right by the
+    /// latest, or by the line through all of 16 s.
+    pub refined: bool,
     /// Scatter of Sync arrivals around the fit (RMS). This is the timestamp
     /// noise the fit averages away, not the error of the clock itself.
     pub jitter_ns: f64,
@@ -1772,6 +1816,28 @@ impl Fit {
     }
 }
 
+/// The time given on its way to the time followed.
+#[derive(Clone, Copy, Debug)]
+struct Correcting {
+    /// The time followed.
+    to: ClockModel,
+    /// What is left of the correction, ns, at `at_ns`, and how fast it
+    /// closes.
+    left_ns: i64,
+    at_ns: i64,
+    rate: f64,
+}
+
+impl Correcting {
+    fn model(&self) -> ClockModel {
+        ClockModel {
+            local_ref: self.at_ns,
+            ptp_ref: self.to.ptp_ns(self.at_ns).saturating_add(self.left_ns),
+            drift: self.to.drift - self.left_ns.signum() as f64 * self.rate,
+        }
+    }
+}
+
 /// A PTP follower: the state machine described in the module's text. It
 /// holds no socket and reads no clock; every time passed in is in nanoseconds
 /// of the local clock.
@@ -1819,6 +1885,18 @@ pub struct Follower {
     /// Running sums over `samples`, kept with them.
     sums: Sums,
     fit: Option<Fit>,
+    /// A closer reading of the same measurements ([`refine`]).
+    refined: refine::Refined,
+    /// The time given while locked, from the two.
+    given: Option<Correcting>,
+    /// How far the last Sync was from the line, ns, if it was refused.
+    refused_ns: i64,
+    /// Local time at the last call that gave it.
+    now_ns: i64,
+    /// When to send a Delay_Req before it is due, to tell a slower master
+    /// from a queue; and whether one was sent so since the last that was due.
+    hurry_at_ns: Option<i64>,
+    hurried: bool,
     step_strikes: u32,
     delays: DelayFilter,
     delay_ns: Option<i64>,
@@ -1980,6 +2058,12 @@ impl Follower {
             samples: VecDeque::new(),
             sums: Sums::default(),
             fit: None,
+            refined: refine::Refined::default(),
+            given: None,
+            refused_ns: 0,
+            now_ns: 0,
+            hurry_at_ns: None,
+            hurried: false,
             step_strikes: 0,
             delays: DelayFilter::default(),
             delay_ns: None,
@@ -2604,6 +2688,10 @@ impl Follower {
         self.samples.clear();
         self.sums = Sums::default();
         self.fit = None;
+        self.refined.clear();
+        self.given = None;
+        self.refused_ns = 0;
+        self.hurry_at_ns = None;
         self.step_strikes = 0;
         self.delays.clear();
         self.delay_ns = None;
@@ -2787,6 +2875,8 @@ impl Follower {
         }
         self.agreed_at = Some(rx_ns);
         self.ever_agreed = true;
+        self.refined.restart(self.samples.iter(), fresh);
+        self.given = None;
         self.lock_bound_ns = bound;
         self.window_fill = 0;
         self.window_far = 0;
@@ -2881,9 +2971,12 @@ impl Follower {
         if let Some(master) = self.master.as_mut() {
             master.sync.measured(rx_ns);
         }
+        self.now_ns = self.now_ns.max(rx_ns);
         let y = origin_ns.saturating_sub(rx_ns);
         if let Some(fit) = &self.fit {
             let off_ns = y.saturating_sub(fit.at(rx_ns));
+            // Until it is taken: the time given may be wrong by all of it.
+            self.refused_ns = off_ns.saturating_abs();
             // Every Sync taken while locked counts towards this clock's
             // steadiness, those the fit is about to refuse too.
             if self.locked() {
@@ -2918,9 +3011,20 @@ impl Follower {
                 // Beyond the lock's bound: counted towards withdrawing it,
                 // not let pull the time given.
                 self.sync_count += 1;
+                // A master being slewed gets far from this line, and not
+                // from the refined one.
+                if self
+                    .refined
+                    .off_ns(rx_ns, y)
+                    .is_some_and(|off| off.abs() <= LOCK_BOUND_NS)
+                {
+                    self.refused_ns = 0;
+                    self.refine(rx_ns, y);
+                }
                 return;
             }
         }
+        self.refused_ns = 0;
         self.sync_count += 1;
         self.samples.push_back((rx_ns, y));
         self.sums.add((rx_ns, y));
@@ -2944,7 +3048,11 @@ impl Follower {
             }
         }
         self.fit = Some(self.compute_fit());
+        let locked_before = self.agreed_at.is_some();
         self.judge_agreement(rx_ns);
+        if locked_before && self.agreed_at.is_some() {
+            self.refine(rx_ns, y);
+        }
         if let Some(fit) = &self.fit {
             self.last_offset_ns = Some(y.saturating_sub(fit.at(rx_ns)));
         }
@@ -3083,6 +3191,146 @@ impl Follower {
             self.negative_path_delays += 1;
         }
         self.take_delay(tx_ns, delay);
+        // Not while Syncs are refused: the master's time has moved from the
+        // line, or this one was stamped late.
+        if self.refused_ns == 0 {
+            self.refined.add_delay(receive_ns, tx_ns);
+        }
+        self.steer(self.now_ns);
+    }
+
+    /// Hands a Sync to the refined reading, and sees what the time given
+    /// makes of it.
+    fn refine(&mut self, rx_ns: i64, y: i64) {
+        self.refined.add_sync(rx_ns, y);
+        if !self.refined.in_doubt() {
+            self.hurry_at_ns = None;
+        } else if self.hurry_at_ns.is_none() {
+            // Spread over a Sync interval: every follower of a master that
+            // is slewed comes to doubt at the same Sync.
+            let half = self.refined.gap_ns() / 2;
+            self.hurry_at_ns = Some(rx_ns.saturating_add(self.draw_delay_req_wait(half)));
+        }
+        self.steer(rx_ns);
+    }
+
+    /// The time followed: the refined one while it is shown right, on a port
+    /// that can show it, and else that of the line through all the Syncs.
+    fn followed(&self, now_ns: i64) -> Option<ClockModel> {
+        self.refined
+            .time()
+            .filter(|_| self.uses_refined(now_ns))
+            .or_else(|| self.plain_clock())
+    }
+
+    /// The time by the line through all the Syncs, and whether the refined one
+    /// is used, for the tests that hold the one to the other.
+    #[cfg(test)]
+    fn plain_and_whether_refined(&self) -> (Option<ClockModel>, bool) {
+        (self.plain_clock(), self.uses_refined(self.now_ns))
+    }
+
+    fn uses_refined(&self, now_ns: i64) -> bool {
+        self.mechanism == crate::peer_delay::DelayMechanism::E2E
+            && self.refined.time().is_some()
+            && self.refined.trusted(now_ns)
+    }
+
+    /// How far the time given is from the refined one, ns, whether or not
+    /// that is used: on a port that measures no delay to the master, with
+    /// the delay it has.
+    fn off_the_refined_ns(&self) -> f64 {
+        let refined = self
+            .refined
+            .time()
+            .or_else(|| self.refined.with_delay(self.delay_ns.unwrap_or(0)));
+        match (self.clock(), refined) {
+            (Some(given), Some(refined)) => {
+                let (a, b) = (given.ptp_ns(self.now_ns), refined.ptp_ns(self.now_ns));
+                a.saturating_sub(b) as f64
+            }
+            _ => 0.0,
+        }
+    }
+
+    /// The estimated error of the time given ([`Follower::clock`]) against
+    /// the master's, ns: what noise leaves in it, and while the master's rate
+    /// changes, or Syncs are refused or do not come, what those say. `None`
+    /// when there is no time to give.
+    ///
+    /// An estimate and no bound: `docs/how-it-works.md` says what it was
+    /// measured to cover and what not. A path that always takes longer one
+    /// way than the other is never in it: no Sync shows that.
+    pub fn time_error_ns(&self) -> Option<i64> {
+        self.clock()?;
+        let said = self.refined.error_ns().max(self.refused_ns as f64);
+        let error = ESTIMATE_TIMES * said
+            + self.off_the_refined_ns().abs()
+            + ESTIMATE_PLUS_NS
+            + self.unheard_ns();
+        Some(error.ceil().min(i64::MAX as f64) as i64)
+    }
+
+    /// The likely error of the time given, one standard deviation, ns: what
+    /// a servo that steers a clock to it weighs it by.
+    pub fn time_std_ns(&self) -> Option<f64> {
+        self.clock()?;
+        Some(self.refined.std_ns().hypot(self.off_the_refined_ns()))
+    }
+
+    /// How far the time given is off if the latest Syncs are right, or for
+    /// want of Syncs, ns; 0 in the ordinary course, however noisy.
+    pub(crate) fn astray_ns(&self) -> Option<i64> {
+        self.clock()?;
+        let astray = self.refined.excess_ns().max(self.refused_ns as f64);
+        Some(astray.max(self.unheard_ns()) as i64)
+    }
+
+    fn sync_age_ns(&self) -> Option<i64> {
+        let &(last, _) = self.samples.back()?;
+        Some(self.now_ns.saturating_sub(last).max(0))
+    }
+
+    /// What the time given may have drifted since the last Sync taken, ns,
+    /// once two are missing.
+    fn unheard_ns(&self) -> f64 {
+        let age = self.sync_age_ns().unwrap_or(0);
+        if age <= self.refined.gap_ns().saturating_mul(5) / 2 {
+            return 0.0;
+        }
+        UNHEARD_DRIFT * age as f64
+    }
+
+    /// Moves the time given towards the time followed: at once, or if that
+    /// is far, by a slew. What hears a stream takes the time from when its
+    /// packets come: a sender whose time jumped by 0.5 ms would send four
+    /// packets of 125 µs at once, or none for as long.
+    fn steer(&mut self, now_ns: i64) {
+        let Some(to) = self.followed(now_ns).filter(|_| self.locked()) else {
+            self.given = None;
+            return;
+        };
+        let left_ns = self.given.map_or(0, |given| {
+            given
+                .model()
+                .ptp_ns(now_ns)
+                .saturating_sub(to.ptp_ns(now_ns))
+        });
+        let far = left_ns.saturating_abs() > CORRECTED_AT_ONCE_NS
+            || self
+                .given
+                .is_some_and(|given| given.rate > 0.0 && left_ns.abs() > 1_000);
+        let over = CORRECTED_OVER * self.refined.gap_ns().max(1_000_000) as f64;
+        self.given = Some(Correcting {
+            to,
+            left_ns: if far { left_ns } else { 0 },
+            at_ns: now_ns,
+            rate: if far {
+                (left_ns.unsigned_abs() as f64 / over).min(CORRECTION_RATE)
+            } else {
+                0.0
+            },
+        });
     }
 
     /// A link delay measured by the port's peer delay mechanism at
@@ -3224,13 +3472,21 @@ impl Follower {
                 });
             }
         }
+        self.now_ns = self.now_ns.max(now_local_ns);
+        // The refinement may have lost its proof since the last Sync.
+        if self.given.is_some() {
+            self.steer(now_local_ns);
+        }
         self.count_missing(now_local_ns);
         self.master.as_ref()?;
         // A P2P port sends no Delay_Req: its delay is the link's.
         if self.mechanism != crate::peer_delay::DelayMechanism::E2E {
             return None;
         }
-        if self.fit.is_none() || now_local_ns < self.next_delay_req_ns {
+        self.fit?;
+        let early = now_local_ns < self.next_delay_req_ns;
+        let hurry = self.hurry_at_ns.is_some_and(|at| now_local_ns >= at);
+        if early && !(hurry && !self.hurried) {
             return None;
         }
         // Only one request is tracked: a short draw waits for the last
@@ -3250,7 +3506,10 @@ impl Follower {
             // 1588-2019 9.5.11.2), so followers do not ask in step.
             self.draw_delay_req_wait(self.delay_interval_ns)
         };
-        self.next_delay_req_ns = now_local_ns + wait_ns;
+        // One sent early (once until the next that is not) puts off the one
+        // that was due, so that the mean interval stays the master's.
+        self.hurried = early;
+        self.next_delay_req_ns = now_local_ns.max(self.next_delay_req_ns) + wait_ns;
         self.delay_sequence = self.delay_sequence.wrapping_add(1);
         let header = Header {
             message_type: ptp::DELAY_REQ,
@@ -3442,8 +3701,17 @@ impl Follower {
 
     /// The current map from local time to PTP time, once any Sync has been
     /// measured. Before the first delay exchange it reads late by the
-    /// network delay.
+    /// network delay. A correction of more than 20 µs of it goes out as a
+    /// slew, not at once ([`CORRECTION_RATE`]).
     pub fn clock(&self) -> Option<ClockModel> {
+        self.given
+            .map(|given| given.model())
+            .or_else(|| self.plain_clock())
+    }
+
+    /// The time by the line through all the Syncs of 16 s, and the least path
+    /// delay.
+    fn plain_clock(&self) -> Option<ClockModel> {
         let fit = self.fit.as_ref()?;
         Some(ClockModel {
             local_ref: fit.x0,
@@ -3551,6 +3819,12 @@ impl Follower {
             path_delay_ns: self.delay_ns,
             last_path_delay_ns: self.last_path_delay_ns,
             negative_path_delays: self.negative_path_delays,
+            time_error_ns: self.time_error_ns(),
+            time_std_ns: self.time_std_ns(),
+            rate_std_ppb: self.refined.rate_std_ppb(),
+            sync_age_ns: self.sync_age_ns(),
+            refusing_syncs: self.refused_ns != 0,
+            refined: self.locked() && self.uses_refined(self.now_ns),
             jitter_ns: self.fit.map_or(0.0, |f| f.rms_ns),
             drift_ppm: self.fit.map_or(0.0, |f| f.drift * 1e6),
             sync_count: self.sync_count,
@@ -8259,3 +8533,7 @@ pub(crate) mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::type_complexity)] // tables of cases
+mod cases;

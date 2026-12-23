@@ -127,6 +127,14 @@ pub struct Leader {
     pub quality: GrandmasterQuality,
     /// The path delay to the master, ns.
     pub path_delay_ns: Option<i64>,
+    /// The estimated error of the follower's time, ns
+    /// ([`crate::follower::Follower::time_error_ns`]).
+    pub time_error_ns: Option<i64>,
+    /// How long ago the follower took its last Sync, ns; `None` before any.
+    pub sync_age_ns: Option<i64>,
+    /// Whether the Syncs since then were refused, being too far from the
+    /// time it gives.
+    pub refusing_syncs: bool,
 }
 
 /// What the follower gives at one moment.
@@ -286,6 +294,13 @@ pub const SLEEP_DRIFT: f64 = 100e-6;
 /// 8.6 s in a day. With [`Trust::max_step_ns`] it bounds how far a
 /// leader can walk the clock in steps or slews each small enough.
 pub const WALK_DRIFT: f64 = 100e-6;
+
+/// How many times the follower's estimated error the kernel's maximum error
+/// has in it. A margin, not a proof: an estimate covers most readings only,
+/// and no figure covers what no Sync shows.
+const MAX_OF_ESTIMATE: f64 = 3.0;
+/// The kernel's own allowance for a clock not updated: 500 ppm.
+const KERNEL_DRIFT: f64 = 500e-6;
 
 impl Default for Trust {
     /// Traceable leaders only; with `untraceable`, at most 1 s away;
@@ -458,6 +473,14 @@ impl PtpSys {
         let (Some(leader), Some(offset)) = (self.leader, status.offset_ns) else {
             return KernelSync::Unsynchronised;
         };
+        // The leader's time has stepped, it seems, or nothing is known of it.
+        let (false, Some(age), Some(error)) = (
+            leader.refusing_syncs,
+            leader.sync_age_ns,
+            leader.time_error_ns,
+        ) else {
+            return KernelSync::Unsynchronised;
+        };
         let q = leader.quality;
         let accuracy = quality::accuracy_bound_ns(q.clock_accuracy).filter(|b| b.is_finite());
         let (true, true, Some(accuracy)) = (q.time_traceable, q.ptp_timescale, accuracy) else {
@@ -470,11 +493,14 @@ impl PtpSys {
         let Some(path) = leader.path_delay_ns else {
             return KernelSync::Unsynchronised;
         };
-        let est_error_us = us(offset.abs());
-        let path = path.max(0) as f64;
+        // What the servo has left, and what the follower's own time is
+        // estimated to be off by: while the leader's clock is slewed that is
+        // most of it. That is no bound: the maximum has it three times.
+        let (offset, error) = (offset.abs(), error.max(0) as f64);
+        let known = offset + MAX_OF_ESTIMATE * error + accuracy + path.max(0) as f64;
         KernelSync::Synchronised {
-            est_error_us,
-            max_error_us: est_error_us + us(accuracy) + (path / 1e3).ceil() as i64,
+            est_error_us: us(offset + error),
+            max_error_us: us(known + KERNEL_DRIFT * age.max(0) as f64),
             tai_offset: (q.utc_offset_valid && i32::from(q.utc_offset) == utc_in_use)
                 .then_some(utc_in_use),
         }
@@ -692,6 +718,9 @@ mod tests {
             master: PortIdentity { clock, port: 1 },
             quality: quality(ptp_timescale),
             path_delay_ns: Some(40_000),
+            time_error_ns: Some(1_000),
+            sync_age_ns: Some(100_000_000),
+            refusing_syncs: false,
         }
     }
 
@@ -1302,9 +1331,17 @@ mod tests {
         else {
             panic!("{:?}", p.kernel_sync(37))
         };
-        // Accuracy 0x21 is 100 ns, the path delay 40 µs: all of it.
+        // The estimate here is 1 µs. The maximum: that three times, accuracy
+        // 0x21 (100 ns), all of the path delay (40 µs), and 500 ppm of the
+        // last Sync's age (100 ms: 50 µs).
         assert!((1..=5).contains(&est_error_us), "{est_error_us}");
-        assert_eq!(max_error_us, est_error_us + 1 + 40);
+        let more = max_error_us - est_error_us;
+        assert!((92..=93).contains(&more), "{more}");
+        // While Syncs are refused the leader's time may have stepped.
+        let kept = p.leader;
+        p.leader.as_mut().unwrap().refusing_syncs = true;
+        assert_eq!(p.kernel_sync(37), KernelSync::Unsynchronised);
+        p.leader = kept;
         // The leader's currentUtcOffset is valid and is the one in use.
         assert_eq!(tai_offset, Some(37));
         // Another figure in use than the leader states: not set.

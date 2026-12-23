@@ -181,11 +181,16 @@ the figures may be another program's), at every update:
   that reaches 16 s (about 9 hours), when the kernel sets `STA_UNSYNC`
   itself. Start it again, or anything else that keeps the clock, to
   put the status right sooner.
-* The estimated error (`esterror`) is the offset left; the maximum
-  error (`maxerror`) is that, the accuracy the leader announces, and
-  the whole path delay (an asymmetric path can hide all of it). Nothing
-  better is claimed than the leader gives. Unsynchronised, both are the
-  kernel's own 16 s.
+* The estimated error (`esterror`) is the offset left and the follower's
+  own estimated error (`time_error_ns`). The maximum error (`maxerror`)
+  is the offset, three times that estimate, the accuracy the leader
+  announces, the whole path delay (an asymmetric path can hide all of
+  it), and 500 ppm of the time since the last Sync. It is a margin and
+  not a proof: the estimate covers most moments and not all
+  ([how-it-works.md](how-it-works.md)). Nothing better is claimed than
+  the leader gives. Unsynchronised, both are the kernel's own 16 s.
+* **Unsynchronised at once** when the leader's Syncs are being refused,
+  being far from the time followed: its time has stepped, it seems.
 * TAI − UTC (`ADJ_TAI`, what `CLOCK_TAI` goes by) is set from the
   leader's currentUtcOffset when the leader says it is valid and it is
   the figure this run uses; otherwise it is left as it was.
@@ -295,7 +300,9 @@ followed), `class` and `accuracy` (its clockClass and clockAccuracy, as
 it announces them), `timescale` (`ptp` or `arb`), `leader_utc_offset`,
 `utc_offset` and `utc_offset_source` (the figure in use), `readings`,
 `traceable` (`time,frequency`, `time`, `frequency` or `no`), `steps`,
-`failures`, `passed_over`, `leader_changes` and `no_reading`
+`failures`, `passed_over`, `leader_changes`, `time_error_ns` (the estimated
+error of the follower's own time, path asymmetry not included: it grows
+while the leader's clock is being slewed) and `no_reading`
 (`not-locked`, `untraceable`, `arbitrary-timescale`, `too-far`,
 `after-step`, `step-refused`, `after-sleep`). Holdover starts after 3 s without
 a reading (the follower lost its lock or its leader).
@@ -308,9 +315,9 @@ a reading (the follower lost its lock or its leader).
   the follower's time carries the kernel's receive-stamp error and the
   departure stamps of its Delay_Reqs, taken by the program around the
   send: measured between two processes on loopback, 1 to 3 µs typical,
-  rarely 35 µs (`ptp_service`'s module documentation). The fit over 16 s
-  of Syncs averages much of the receive noise away, and the path delay
-  takes the smallest of the last 16 measurements. The system clock
+  rarely 35 µs (`ptp_service`'s module documentation). The time is read
+  from the fastest packets both ways while that is shown right
+  ([how-it-works.md](how-it-works.md)). The system clock
   should be expected within a few to tens of microseconds of the leader,
   and worse on a USB network adapter or Wi-Fi, where the stamp is taken
   after the adapter's own queueing. These figures are not measured with
