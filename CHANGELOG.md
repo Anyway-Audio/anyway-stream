@@ -95,8 +95,8 @@ well: `docs/how-it-works.md`. The figures are simulated.
   computers by 1.9 where it was 9.4. On a quiet link nothing changes.
 - When a master's clock is slewed (its NTP client setting it) the time followed
   falls behind, up to 0.5 ms at 179 ppm. A master made faster is now followed
-  better (32 µs RMS, 97 before), one made slower only if it lets its followers
-  send 8 Delay_Reqs a second (22, 92 before).
+  better (39 µs RMS, 97 before), one made slower only if it lets its followers
+  send 8 Delay_Reqs a second (14, 92 before).
 - It is never much worse than before, by construction: the time is moved only
   by what queues explain, and further only as far as packets prove it wrong.
 - **Fixed: "locked" with nothing said while wrong**, by the estimated error

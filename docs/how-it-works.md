@@ -232,8 +232,8 @@ bounded instead:
   much a line through all of them is early in any case, by the queues;
 * and further only as far as the packets prove the first line's time wrong. A
   queue makes a packet late and never early. So the master's time is not
-  behind what its fastest late Syncs say, nor ahead of what a Delay_Req's
-  arrival says, the least path delay taken into account and 200 ppm for the
+  behind what the slowest of its last four Syncs says, nor ahead of what a
+  Delay_Req's arrival says, the least path delay taken into account and 200 ppm for the
   time since: a master being slewed was seen at 179 ppm. To move the time as
   far as such an edge brings it nearer the master's, whatever the reason.
 
@@ -262,35 +262,38 @@ unless said; the largest error and the RMS, in µs:
 | a steady master, quiet link | 0.2, 0.1 | 0.1, 0.0 | none that matters |
 | a steady master, busy computers | 34, 9.4 | 15, 1.9 | yes |
 | a steady master, queues of up to 0.4 ms | 150, 54 | 98, 20 | yes |
-| a steady master, 0.2 ms on all packets for 5 s of 40 | 240, 74 | 239, 50 | little |
+| a steady master, 0.2 ms on all packets for 5 s of 40 | 240, 74 | 239, 51 | little |
 | the same for 15 s of 40 | 295, 143 | 290, 127 | little |
-| a master slewed by +179 ppm, quiet link | 514, 97 | 363, 32 | yes |
-| the same, busy computers | 546, 99 | 260, 37 | yes |
-| a master slewed by -179 ppm, quiet link | 492, 92 | 489, 73 | little |
-| the same, 8 Delay_Reqs a second | 492, 92 | 161, 22 | yes |
+| a master slewed by +179 ppm, quiet link | 514, 97 | 369, 39 | yes |
+| the same, busy computers | 546, 99 | 438, 48 | yes |
+| a master slewed by -179 ppm, quiet link | 492, 92 | 489, 71 | little |
+| the same, 8 Delay_Reqs a second | 492, 92 | 103, 14 | yes |
 | the same, a Delay_Req every 8 s | 514, 96 | 571, 91 | worse at worst |
 | the same, no answers to Delay_Reqs | 514, 97 | 515, 97 | none |
-| the same, one Sync a second | 606, 107 | 545, 71 | little |
+| the same, one Sync a second | 606, 107 | 545, 75 | little |
 | peer-to-peer ports | | | none: not used |
 
 A faster master is proved by its Syncs, a slower one only by Delay_Reqs, so
 how often the master lets its followers ask decides that.
 
-On a network of namespaces with real packets, two rounds of 300 s, `anyway ptp
-sys` was off by this much in the median: 159 µs before and 10 now with loaded
-100 Mbit/s links, 25 and 8 with random delays, 2.9 and 3.1 on a quiet
-network.
-
-It costs processor time: 0.3 ms a second at 8 Syncs a second and 3.5 ms at
-128 in a loop that does nothing else. The whole process took 7.3 ms a second
-on a busy laptop where 0.1.0-beta.9 took 5.2; not all of that is explained.
+It costs processor time: on a busy laptop at 8 Syncs a second the whole
+process took 4.1 ms a second, and 2.9 to 3.2 without this.
 
 The rule it is held to by the tests: never much worse than the line through
 all, that is, its largest error at most 1.3 times that one's and 20 µs, and
 its RMS error at most 1.3 times and 5 µs. In 8000 random worlds of 200 s that nothing
 was tuned on (masters that step, waver or are slewed; loads of every shape;
 Syncs and answers lost; Follow_Ups stamped late) the largest error never broke
-it, and the RMS once, by 0.3 µs.
+it, and the RMS in three, by 1.1 to 1.3 µs. Of 6000 used while it was made,
+one broke it by 2 µs and one in the RMS, by 9.
+
+Those have one thing in common: the first line was right by chance. Two of its
+errors, each of them larger, were against each other. In the one world the
+queues had it 413 µs early when the master's time stepped back by 1330, which
+left it 916 off; the time given was 88 off before the step, and so 1246 after
+it. In others a load in one direction has both late, and the first line early
+by the queues as well. To take one of two such errors away makes the sum
+larger, and nothing in the packets says when that is so.
 
 **The clock says how far off it probably is**, while it stays locked:
 `ClockStatus::time_error_ns`, the snapshot a real-time thread reads,
@@ -313,7 +316,7 @@ was within it, simulated:
 * 15 s of load in every 40: 80 %;
 * a master whose rate turns every 2 to 5 s: 76 % and more;
 * a queue that fills over a minute: 42 %;
-* a load that moves from one direction to the other: 1 to 23 %. Nothing in
+* a load that moves from one direction to the other: 1 to 22 %. Nothing in
   the packets shows it.
 
 A path that always takes longer one way than the other is never in it, and
