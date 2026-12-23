@@ -46,10 +46,11 @@ under them and stay as written.
   1588-2019 9.3.2.4.5 asks: a leader that states an interval of 1 s and
   announces more slowly than every 4 s, or loses most of its Announces,
   never qualifies, and a clock that may serve then serves beside it.
-- Strict for `st2059-2`, `st2110-10` or `st2110-31` needs
+- Strict for `st2059-2` or a standard of ST 2110 needs
   `--ptp-profile st2059-2` as well. Without it PTP stays under the AES67
-  profile with this program's `aes67.priority1`, `aes67.announce-interval`
-  and `aes67.announce-timeout`; a line at the start says so.
+  profile, with this program's values or, where AES67 is strict too, Annex
+  A's; a warning at the start says so. A plain `strict` makes ST 2110
+  strict, so it has the warning too.
 - A strict standard over one set to depart (`aes67=strict,ptp=anyway`) is
   no longer called strict and nothing more: a warning at the start and the
   status line say "but its PTP departs".

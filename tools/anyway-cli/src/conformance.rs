@@ -8,7 +8,7 @@
 use std::fmt;
 
 use anyway_stream::conformance::{
-    id, resolve, DepartureSet, Level, Origin, Product, Resolved, Setting, Source, Spec, Standard,
+    id, resolve, DepartureSet, Level, Product, Resolved, Setting, Source, Spec, Standard,
 };
 use anyway_stream::ptp_service::{Election, PtpProfile};
 
@@ -188,52 +188,63 @@ impl Choice {
 
     /// What to say at the start, beside the status line, for a command that
     /// runs PTP under `profile` (`None`: one that runs none): a strict
-    /// standard whose PTP departs, and strict for ST 2059-2, or a standard
-    /// that builds on it, without its PTP profile (which `card` cannot
-    /// take).
+    /// standard whose PTP departs, and strict for ST 2059-2, or for a
+    /// standard that builds on it, as ST 2110's do, without its PTP profile
+    /// (which `card` cannot take).
     pub(crate) fn warnings(&self, profile: Option<PtpProfile>, card: bool) -> Vec<String> {
         let mut out: Vec<String> = self
             .undercut()
             .iter()
             .map(|u| {
                 format!(
-                    "Conformance: warning: {}: {}=anyway is set, so what it asks is not kept. \
-                     Without that, it is strict too",
+                    "Conformance: warning: {}: {} is set, so what it asks is not kept",
                     u.words(),
-                    u.under.key()
+                    self.departing_overrides(u).join(" and "),
                 )
             })
             .collect();
-        let st2059 = self.resolved.effective(Standard::St2059_2);
-        // Under a plain `strict` AES67's own values are the ones asked for,
-        // and they are in force.
-        let asked = st2059.level == Level::Strict && !matches!(st2059.origin, Origin::Global(_));
-        let Some(profile) = profile else {
+        let needing: Vec<&str> = Standard::ALL
+            .into_iter()
+            .filter(|&s| s == Standard::St2059_2 || builds_on(s, Standard::St2059_2))
+            .filter(|&s| self.resolved.level(s) == Level::Strict)
+            .map(Standard::key)
+            .collect();
+        let Some(profile) = profile.filter(|&p| p != PtpProfile::St2059_2) else {
             return out;
         };
-        if asked && profile != PtpProfile::St2059_2 && !self.annex_a {
-            let named: Vec<&str> = Standard::ALL
-                .into_iter()
-                .filter(|&s| {
-                    self.resolved.level(s) == Level::Strict
-                        && (s == Standard::St2059_2 || builds_on(s, Standard::St2059_2))
-                })
-                .map(Standard::key)
-                .collect();
-            out.push(format!(
-                "Conformance: warning: strict for {} needs the PTP profile of SMPTE ST 2059-2, \
-                 and PTP runs under the {} profile here ({} stay as they are): {}",
-                named.join(", "),
-                profile.name(),
-                ANNEX_A.join(", "),
-                if card {
-                    "`card` takes no other, so this is not strict for them"
-                } else {
-                    "give --ptp-profile st2059-2 too"
-                },
-            ));
+        if needing.is_empty() {
+            return out;
         }
+        let values = if self.annex_a && profile == PtpProfile::Aes67Defaults {
+            "with AES67 Annex A's values, not that profile's"
+        } else {
+            "with values that are not that profile's"
+        };
+        let way = if card {
+            "`card` takes no other, so this is not strict for them"
+        } else {
+            "give --ptp-profile st2059-2 for them"
+        };
+        out.push(format!(
+            "Conformance: warning: strict for {} needs the PTP profile of SMPTE ST 2059-2, and \
+             PTP runs under the {} profile here, {values}: {way}",
+            needing.join(", "),
+            profile.name(),
+        ));
         out
+    }
+
+    /// The overrides to `anyway`, as they are given, that leave what `u`
+    /// names departing: of that standard, or of one between it and the
+    /// strict one.
+    fn departing_overrides(&self, u: &Undercut) -> Vec<String> {
+        Standard::ALL
+            .into_iter()
+            .filter(|&s| self.resolved.spec().standard(s) == Some(Level::Anyway))
+            .filter(|&s| s == u.under || builds_on(s, u.under))
+            .filter(|&s| u.strict.iter().any(|&strict| builds_on(strict, s)))
+            .map(|s| format!("{}=anyway", s.key()))
+            .collect()
     }
 }
 
@@ -504,18 +515,21 @@ mod tests {
     /// depart is not called strict without saying so.
     #[test]
     fn a_strict_standard_whose_ptp_departs_is_said() {
-        for (spec, said) in [
+        for (spec, said, given) in [
             (
                 "aes67=strict,ptp=anyway",
                 "(aes67 strict, but its PTP departs)",
+                "ptp=anyway",
             ),
             (
                 "st2110-10=strict,st2059-2=anyway",
                 "(st2110-10 strict, but its PTP departs)",
+                "st2059-2=anyway",
             ),
             (
                 "st2110-30=strict,aes67=anyway",
                 "(st2110-30 strict, but its aes67 departs)",
+                "aes67=anyway",
             ),
         ] {
             let c = chosen(Some(spec), false, Flags::default()).unwrap();
@@ -523,7 +537,8 @@ mod tests {
             assert!(line.contains(&format!(" {said} · active: ")), "{line}");
             let warned = c.warnings(None, false).join("\n");
             assert!(warned.contains(&said[1..said.len() - 1]), "{warned}");
-            assert!(warned.contains("=anyway is set"), "{warned}");
+            // It names what was given, not what departs by it.
+            assert!(warned.contains(&format!(": {given} is set")), "{warned}");
         }
         for spec in [
             "anyway",
@@ -538,32 +553,57 @@ mod tests {
         }
     }
 
-    /// Review of e918a36e, 2: strict for ST 2059-2, by itself or under ST
-    /// 2110-10, asks for its PTP profile, which a flag of its own gives.
+    /// Review of e918a36e, 2, and of 403a263b, 1: strict for ST 2059-2, by
+    /// itself or under a standard of ST 2110, asks for its PTP profile,
+    /// which a flag of its own gives; also where AES67 is strict beside it.
     #[test]
-    fn strict_for_st_2110_10_says_that_the_ptp_profile_is_needed() {
-        let warned = |spec: &str, profile| {
+    fn strict_for_st_2110_says_that_the_ptp_profile_is_needed() {
+        let warned = |spec: &str, given: Option<PtpProfile>, card: bool| {
             let c = chosen(Some(spec), false, Flags::default()).unwrap();
-            c.warnings(Some(profile), false).join("\n")
+            let own = if c.annex_a {
+                PtpProfile::Aes67Defaults
+            } else {
+                PtpProfile::Aes67Media
+            };
+            c.warnings(Some(given.unwrap_or(own)), card).join("\n")
         };
-        for spec in ["st2110-10=strict", "st2110-31=strict", "st2059-2=strict"] {
-            let said = warned(spec, PtpProfile::Aes67Media);
-            assert!(said.contains("give --ptp-profile st2059-2 too"), "{said}");
-            assert!(said.contains(spec.split('=').next().unwrap()), "{said}");
-            assert!(said.contains("aes67.announce-interval"), "{said}");
-            assert_eq!(warned(spec, PtpProfile::St2059_2), "", "{spec}");
-            let c = chosen(Some(spec), false, Flags::default()).unwrap();
-            let card = c.warnings(Some(PtpProfile::Aes67Media), true).join("\n");
-            assert!(card.contains("`card` takes no other"), "{card}");
-        }
-        for spec in [
-            "anyway",
-            "strict",
-            "aes67=strict",
-            "ptp=strict",
-            "st2110-30=strict",
+        for (spec, names, values) in [
+            (
+                "st2059-2=strict",
+                "for st2059-2 needs",
+                "values that are not",
+            ),
+            ("st2110-10=strict", "st2110-10", "values that are not"),
+            ("st2110-31=strict", "st2110-31", "values that are not"),
+            ("st2110-30=strict", "st2110-30", "Annex A's values"),
+            (
+                "st2110-10=strict,aes67=strict",
+                "st2110-10",
+                "Annex A's values",
+            ),
+            ("strict", "st2110-30", "Annex A's values"),
         ] {
-            assert_eq!(warned(spec, PtpProfile::Aes67Media), "", "{spec}");
+            let said = warned(spec, None, false);
+            assert!(
+                said.contains("give --ptp-profile st2059-2"),
+                "{spec}: {said}"
+            );
+            assert!(
+                said.contains(names) && said.contains(values),
+                "{spec}: {said}"
+            );
+            let e2e = warned(spec, Some(PtpProfile::Ieee1588E2E), false);
+            assert!(e2e.contains("IEEE 1588 default"), "{spec}: {e2e}");
+            assert!(!e2e.contains("Annex A"), "{spec}: {e2e}");
+            assert!(warned(spec, None, true).contains("`card` takes no other"));
+            assert_eq!(
+                warned(spec, Some(PtpProfile::St2059_2), false),
+                "",
+                "{spec}"
+            );
+        }
+        for spec in ["anyway", "aes67=strict", "ptp=strict", "st2022-7=strict"] {
+            assert_eq!(warned(spec, None, false), "", "{spec}");
         }
     }
 
