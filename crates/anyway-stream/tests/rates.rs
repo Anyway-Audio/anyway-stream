@@ -17,7 +17,7 @@ use anyway_stream::net;
 use anyway_stream::proto::pcm::Encoding;
 use anyway_stream::proto::sdp::{RefClock, StreamInfo};
 use anyway_stream::receive_session::{ReceiveOptions, ReceiveSession};
-use anyway_stream::send_session::{self, PacketSource, SendConfig, SendSession};
+use anyway_stream::send_session::{self, PacketSource, SendConfig, SendSession, Tone};
 
 /// As in `tests/sessions.rs`: the loopback interface if multicast works on
 /// it, the one `ANYWAY_STREAM_TEST_INTERFACE` names, or none (skipped).
@@ -1365,16 +1365,31 @@ fn rtcp_beside_and_among_the_media_is_ignored() {
     let Some(interface) = interface() else { return };
     let mut config = SendConfig::new("rtcp", 2);
     config.destination = Some(Ipv4Addr::new(239, 69, 249, 60));
+    config.port = 40_160;
     let mut sender = SendSession::open(interface, config, None, free_running()).unwrap();
     let info = sender.stream().clone();
     let receiver = ReceiveSession::start(interface, &info, None, stream_timed()).unwrap();
     let rtcp = net::open_sender(interface, 1, 0).unwrap();
+    // The stream's SSRC, off its first packet.
+    let listener = net::open_receiver(info.destination, info.port, interface, false).unwrap();
+    listener
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    while sender
+        .send_next(&mut Tone::new(1000.0, -20.0, 48_000, 2))
+        .resynced
+    {}
+    let mut first = [0u8; 2048];
+    assert!(listener.recv(&mut first).unwrap() > 12);
+    let ssrc = &first[8..12];
     // A sender report (200) with an SDES (202) after it, a receiver report
-    // (201) and a BYE (203), of the stream's own size and less.
+    // (201) and a BYE (203), of the stream's own size and less, and with its
+    // SSRC wherever one could be read: only the packet type tells them from
+    // the media.
     let report = |kind: u8, words: u16| {
         let mut bytes = vec![0x80, kind];
         bytes.extend(words.to_be_bytes());
-        bytes.resize(4 + 4 * usize::from(words), 0x11);
+        bytes.extend(ssrc.repeat(usize::from(words)));
         bytes
     };
     let compound = [report(200, 6), report(202, 3)].concat();
