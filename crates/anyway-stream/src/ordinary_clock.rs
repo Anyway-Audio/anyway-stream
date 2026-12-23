@@ -4120,6 +4120,300 @@ mod tests {
         assert_eq!(port.announce_receipt_timeout, 3);
     }
 
+    /// `buf` with every bit set that a receiver is to ignore: the header's
+    /// messageTypeSpecific and controlField, the flagField's reserved bits
+    /// (octet 0 bits 3, 4 and 7, octet 1 bit 7), and what is reserved in
+    /// the body of an Announce, a Pdelay_Req and a management message
+    /// (IEEE 1588-2019 13.3.2.8, 13.3.2.10, 13.3.2.13, 13.5, 13.9, 15.4.1).
+    fn with_reserved_set(mut buf: Vec<u8>) -> Vec<u8> {
+        buf[6] |= 0x98;
+        buf[7] |= 0x80;
+        buf[16..20].fill(0xff);
+        buf[32] = 0xff;
+        match buf[0] & 0x0f {
+            ptp::ANNOUNCE => buf[46] = 0xff,
+            ptp::PDELAY_REQ => buf[44..54].fill(0xff),
+            ptp::MANAGEMENT => {
+                buf[46] |= 0xf0;
+                buf[47] = 0xff;
+            }
+            _ => {}
+        }
+        buf
+    }
+
+    /// IEEE 1588-2019 13.3 (13.3.2.8, 13.3.2.10, 13.3.2.13): reserved and
+    /// obsolete fields are ignored when read. Two clocks lock and time each
+    /// other just the same, message for message, when every one of those
+    /// fields arrives with its bits set, by either delay mechanism; and a
+    /// management request is answered with the same octets.
+    #[test]
+    fn reserved_and_obsolete_fields_are_ignored_when_read() {
+        for mechanism in [DelayMechanism::E2E, DelayMechanism::P2P] {
+            let run = |reserved_set| {
+                let mut network = Network::new(vec![
+                    on(mechanism, clock(1, true, 128, 1_000)),
+                    on(mechanism, clock(2, false, 128, 5_000)),
+                ]);
+                network.reserved_set = reserved_set;
+                network.run(12.0);
+                network
+            };
+            let (plain, marked) = (run(false), run(true));
+            assert!(marked.clocks[1].status().locked(), "{mechanism:?}");
+            assert!(plain.sent.len() > 100, "{}", plain.sent.len());
+            assert!(plain.sent == marked.sent, "{mechanism:?}: sent the same");
+            assert_eq!(plain.time(1), marked.time(1), "{mechanism:?}");
+            assert_eq!(
+                plain.clocks[1].status().follower.path_delay_ns,
+                marked.clocks[1].status().follower.path_delay_ns,
+                "{mechanism:?}"
+            );
+        }
+        let request = management_get(0, ptp::management::id::PARENT_DATA_SET);
+        let answer = |request: &[u8]| {
+            let reply = clock(1, true, 128, 1_000).handle_message(request, 0);
+            assert_eq!(reply.len(), 1);
+            reply[0].bytes.clone()
+        };
+        let marked = with_reserved_set(request.clone());
+        assert_ne!(request, marked);
+        assert_eq!(answer(&request), answer(&marked));
+    }
+
+    /// IEEE 1588-2019 7.6.4.2: parentStats is FALSE while the parent's
+    /// statistics are not measured, which this clock never does: following
+    /// and serving alike.
+    #[test]
+    fn the_parents_statistics_are_marked_as_not_measured() {
+        use ptp::management::{id, ParentDs};
+        let mut network =
+            Network::new(vec![clock(1, true, 100, 1_000), clock(2, true, 200, 5_000)]);
+        network.run(20.0);
+        let now = network.now;
+        for (index, role) in [(0, Role::Master), (1, Role::Follower)] {
+            assert_eq!(network.role(index), role);
+            let reply =
+                network.clocks[index].handle_message(&management_get(0, id::PARENT_DATA_SET), now);
+            let data = management_data(&reply, id::PARENT_DATA_SET);
+            assert!(!ParentDs::parse(&data).unwrap().parent_stats, "{role:?}");
+            // The octet itself, its reserved bits too (15.5.3.4.1).
+            assert_eq!(data[10], 0, "{role:?}");
+        }
+    }
+
+    /// IEEE 1588-2019 7.3.7: each kind of message a port originates has a
+    /// sequenceId of its own, going up by one and over from 65535 to 0; a
+    /// Follow_Up has its Sync's (9.5.10), an answer its request's (11.3,
+    /// 11.4).
+    #[test]
+    fn each_kind_of_message_is_numbered_on_its_own_and_goes_up_by_one() {
+        for mechanism in [DelayMechanism::E2E, DelayMechanism::P2P] {
+            let mut network = Network::new(vec![
+                on(mechanism, clock(1, true, 128, 1_000)),
+                on(mechanism, clock(2, false, 128, 5_000)),
+            ]);
+            // The rollover of the two kinds a master originates is met
+            // within the run.
+            network.clocks[0].announce_sequence = 0xfffa;
+            network.clocks[0].sync_sequence = 0xffc0;
+            network.run(40.0);
+            let mut last = std::collections::HashMap::<(PortIdentity, u8), u16>::new();
+            let mut seen = std::collections::HashMap::<u8, u32>::new();
+            let mut over = Vec::new();
+            for bytes in &network.sent {
+                let (header, message) = ptp::parse(bytes).unwrap();
+                let kind = header.message_type;
+                *seen.entry(kind).or_default() += 1;
+                let sequence = header.sequence_id;
+                let of_request = |asker: PortIdentity, request| {
+                    assert_eq!(last.get(&(asker, request)), Some(&sequence), "{kind:#x}");
+                };
+                match message {
+                    Message::FollowUp { .. } => of_request(header.source, ptp::SYNC),
+                    Message::DelayResp { requesting, .. } => of_request(requesting, ptp::DELAY_REQ),
+                    Message::PdelayResp { requesting, .. }
+                    | Message::PdelayRespFollowUp { requesting, .. } => {
+                        of_request(requesting, ptp::PDELAY_REQ)
+                    }
+                    _ => {
+                        if let Some(before) = last.insert((header.source, kind), sequence) {
+                            assert_eq!(sequence, before.wrapping_add(1), "{kind:#x}");
+                            if sequence == 0 {
+                                over.push(kind);
+                            }
+                        }
+                    }
+                }
+            }
+            let asked = match mechanism {
+                DelayMechanism::P2P => vec![
+                    ptp::PDELAY_REQ,
+                    ptp::PDELAY_RESP,
+                    ptp::PDELAY_RESP_FOLLOW_UP,
+                ],
+                _ => vec![ptp::DELAY_REQ, ptp::DELAY_RESP],
+            };
+            for kind in [ptp::ANNOUNCE, ptp::SYNC, ptp::FOLLOW_UP]
+                .into_iter()
+                .chain(asked)
+            {
+                assert!(
+                    seen.get(&kind).is_some_and(|&n| n > 10),
+                    "{kind:#x}: {seen:?}"
+                );
+            }
+            assert!(over.contains(&ptp::ANNOUNCE) && over.contains(&ptp::SYNC));
+        }
+    }
+
+    /// IEEE 1588-2019 9.5.6: a Delay_Req is answered by a port in the
+    /// MASTER state and discarded in any other: listening, following, and
+    /// slave-only.
+    #[test]
+    fn a_delay_req_is_answered_only_while_serving() {
+        let asks = |clock: &mut OrdinaryClock, at| clock.handle_message(&delay_req(7, 5), at);
+        let mut listening = clock(1, true, 128, 1_000);
+        listening.poll(0);
+        assert_eq!(listening.status().role, Role::Listening);
+        assert!(asks(&mut listening, S).is_empty());
+
+        let mut network = Network::new(vec![
+            clock(1, true, 100, 1_000),
+            clock(2, true, 200, 5_000),
+            clock(3, false, 128, 5_000),
+        ]);
+        network.run(20.0);
+        let now = network.now;
+        for index in [1, 2] {
+            assert_eq!(network.role(index), Role::Follower);
+            assert!(network.clocks[index].status().locked());
+            assert!(asks(&mut network.clocks[index], now).is_empty(), "{index}");
+        }
+        assert_eq!(network.role(0), Role::Master);
+        let answer = asks(&mut network.clocks[0], now);
+        assert_eq!(answer.len(), 1);
+        assert_eq!(answer[0].bytes[0] & 0x0f, ptp::DELAY_RESP);
+
+        // The one that followed answers once it serves in its place.
+        network.running[0] = false;
+        network.run(80.0);
+        assert_eq!(network.role(1), Role::Master);
+        assert_eq!(asks(&mut network.clocks[1], network.now).len(), 1);
+    }
+
+    /// IEEE 1588-2019 9.5.1: requests to send are carried out in the order
+    /// they were made (Delay_Reqs that arrive together are answered in the
+    /// order they came), and a change of the data sets is whole: read at
+    /// every step while masters come and go, what management gives is
+    /// always wholly one master's, or wholly this clock's own.
+    #[test]
+    fn answers_go_in_the_order_asked_and_the_data_sets_change_whole() {
+        use ptp::management::port_state;
+        let mut master = serving();
+        let asked: Vec<(u8, u16)> = (0..40).map(|n| (7 + (n % 3) as u8, 900 - n)).collect();
+        let answered: Vec<(PortIdentity, u16)> = asked
+            .iter()
+            .flat_map(|&(who, sequence)| {
+                master.handle_message(&delay_req(who, sequence), LISTEN_NS + 1_000)
+            })
+            .map(|t| match ptp::parse(&t.bytes).unwrap() {
+                (header, Message::DelayResp { requesting, .. }) => (requesting, header.sequence_id),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        let expected: Vec<_> = asked.iter().map(|&(who, n)| (identity(who), n)).collect();
+        assert_eq!(answered, expected);
+
+        // Three clocks that differ in all they announce.
+        let describe = |last: u8, priority1: u8, class: u8, utc_offset: i16| {
+            let mut config = config(last, true, priority1);
+            config.quality.clock_class = class;
+            config.priority2 = priority1 + 1;
+            config.utc_offset = utc_offset;
+            OrdinaryClock::new(config, ClockModel::fixed(0, i64::from(last) * 1_000 * S))
+        };
+        let mut network = Network::new(vec![
+            describe(1, 100, 135, 41),
+            describe(2, 200, 248, 42),
+            describe(3, 50, 52, 43),
+        ]);
+        network.running[2] = false;
+        // Whose data sets the second clock gave, in turn.
+        let mut whose: Vec<u8> = Vec::new();
+        let mut watch = |network: &mut Network, seconds: i64| {
+            for _ in 0..seconds * S / TICK_NS {
+                network.run(TICK_NS as f64 / 1e9);
+                // What management gives, without its limit of a rate.
+                let sets = network.clocks[1].data_sets();
+                let (parent, current) = (sets.parent, sets.current);
+                let (time, port) = (sets.time_properties, sets.port);
+                let who = parent.parent.clock.0[7];
+                let (priority1, class) = [(100, 135), (200, 248), (50, 52)][usize::from(who) - 1];
+                let label = format!("{} s: {parent:?}", network.now / S);
+                assert_eq!(parent.parent, identity(who), "{label}");
+                assert_eq!(parent.grandmaster, identity(who).clock, "{label}");
+                assert_eq!(
+                    (
+                        parent.grandmaster_priority1,
+                        parent.grandmaster_class,
+                        parent.grandmaster_priority2
+                    ),
+                    (priority1, class, priority1 + 1),
+                    "{label}"
+                );
+                assert_eq!(current.steps_removed, u16::from(who != 2), "{label}");
+                let following = matches!(port.state, port_state::SLAVE | port_state::UNCALIBRATED);
+                assert_eq!(following, who != 2, "{label}");
+                // The first carries the third's offset on once it has
+                // followed it.
+                let offsets: &[i16] = match who {
+                    1 => &[41, 43],
+                    2 => &[41, 42, 43],
+                    _ => &[43],
+                };
+                assert!(offsets.contains(&time.utc_offset), "{label}");
+                if whose.last() != Some(&who) {
+                    whose.push(who);
+                }
+            }
+        };
+        watch(&mut network, 20);
+        network.running[2] = true;
+        watch(&mut network, 40);
+        network.running[2] = false;
+        watch(&mut network, 40);
+        network.running[0] = false;
+        watch(&mut network, 80);
+        assert!(whose.starts_with(&[2, 1, 3]), "{whose:?}");
+        assert_eq!(whose.last(), Some(&2), "{whose:?}");
+    }
+
+    /// IEEE 1588-2019 9.4: the UTC offset a master announces changes at a
+    /// leap second. While it serves its own time, the first Announce after
+    /// the host's figure changes has the new one; the service reads that
+    /// figure once a second.
+    #[test]
+    fn a_new_utc_offset_is_in_the_next_announce_of_a_clock_on_its_own_time() {
+        let mut network = Network::new(vec![clock(1, true, 200, 1_000)]);
+        network.run(20.0);
+        assert_eq!(network.role(0), Role::Master);
+        let changed = network.sent.len();
+        network.clocks[0].set_utc_offset(38);
+        network.run(5.0);
+        let offsets = |sent: &[Vec<u8>]| -> Vec<i16> {
+            sent.iter()
+                .filter_map(|bytes| match ptp::parse(bytes) {
+                    Ok((_, Message::Announce(announce))) => Some(announce.utc_offset),
+                    _ => None,
+                })
+                .collect()
+        };
+        let (before, after) = network.sent.split_at(changed);
+        assert!(offsets(before).iter().all(|&offset| offset == 37));
+        assert_eq!(offsets(after), [38; 5]);
+    }
+
     /// What a master sends first: its Announce, header and body.
     fn first_announce(clock: &mut OrdinaryClock) -> (Header, Announce) {
         assert!(clock.poll(0).is_empty());
@@ -4165,6 +4459,9 @@ mod tests {
         /// from `seed`): a noisier machine.
         rx_noise: Vec<(usize, i64)>,
         seed: u64,
+        /// Every message reaches the others with its reserved fields and
+        /// bits set ([`with_reserved_set`]).
+        reserved_set: bool,
     }
 
     impl Network {
@@ -4187,6 +4484,7 @@ mod tests {
                 sent: Vec::new(),
                 rx_noise: Vec::new(),
                 seed: 0x9e37_79b9_7f4a_7c15,
+                reserved_set: false,
             }
         }
 
@@ -4241,6 +4539,9 @@ mod tests {
                     continue;
                 }
                 self.sent.push(transmit.bytes.clone());
+                if self.reserved_set {
+                    transmit.bytes = with_reserved_set(transmit.bytes);
+                }
                 if let Some(report) = transmit.report {
                     for follow in self.clocks[from].sent(report, self.now) {
                         queue.push((from, follow));

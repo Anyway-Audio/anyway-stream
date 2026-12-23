@@ -76,12 +76,17 @@ fn strict(mut config: PtpConfig, last: u8) -> PtpConfig {
 /// A socket of the test's own on the general port's group, beside the
 /// clocks.
 fn listener() -> UdpSocket {
+    listener_on(GENERAL_PORT)
+}
+
+/// The same, on `port`.
+fn listener_on(port: u16) -> UdpSocket {
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
     socket.set_reuse_address(true).unwrap();
     #[cfg(unix)]
     socket.set_reuse_port(true).unwrap();
     socket
-        .bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, GENERAL_PORT).into())
+        .bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port).into())
         .unwrap();
     socket
         .join_multicast_v4(&GROUP, &Ipv4Addr::LOCALHOST)
@@ -180,6 +185,64 @@ fn strict_announces_the_annex_a_values() {
         let expected = if log == 1 { 3..=6 } else { 7..=11 };
         assert!(expected.contains(&heard.len()), "{mode}: {}", heard.len());
         std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+/// IEEE 1588-2019 9.5.10: a Sync's Follow_Up is sent before the next Sync.
+/// Read off loopback: by the time a Sync can be read, the Follow_Up of the
+/// one before is there to be read too. No clock is compared, so a slow
+/// machine changes nothing.
+#[test]
+#[ignore = "a clock serving PTP on loopback; set ANYWAY_STREAM_PTP_TESTS=1 and pass --ignored"]
+fn a_follow_up_is_sent_before_the_next_sync() {
+    if !enabled() {
+        return;
+    }
+    let (event, general) = (listener_on(EVENT_PORT), listener());
+    general.set_nonblocking(true).unwrap();
+    let mut config = PtpConfig::serve_by_quality(DOMAIN);
+    config.identity = Some(identity(0x01));
+    let service = start(config);
+    assert!(
+        until(Duration::from_secs(30), || service.status().role
+            == Role::Master),
+        "serves within 30 s"
+    );
+    let ours = |buf: &[u8], kind| {
+        ptp::parse(buf)
+            .ok()
+            .map(|(header, _)| header)
+            .filter(|h| h.source.clock == identity(0x01) && h.message_type == kind)
+            .map(|h| h.sequence_id)
+    };
+    let mut buf = [0u8; 1500];
+    let mut followed = std::collections::HashSet::new();
+    let mut last: Option<u16> = None;
+    let mut checked = 0;
+    let started = Instant::now();
+    // 8 Syncs a second: about 10 s.
+    while checked < 80 {
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "only {checked} pairs in 30 s"
+        );
+        let Ok(n) = event.recv(&mut buf) else {
+            continue;
+        };
+        let Some(sync) = ours(&buf[..n], ptp::SYNC) else {
+            continue;
+        };
+        while let Ok(n) = general.recv(&mut buf) {
+            followed.extend(ours(&buf[..n], ptp::FOLLOW_UP));
+        }
+        if let Some(before) = last.replace(sync) {
+            assert_eq!(sync, before.wrapping_add(1), "no Sync missed");
+            assert!(
+                followed.contains(&before),
+                "Sync {sync} came before the Follow_Up of {before}"
+            );
+            checked += 1;
+        }
     }
 }
 

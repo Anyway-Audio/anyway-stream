@@ -7651,6 +7651,81 @@ pub(crate) mod tests {
             let _ = start;
         }
 
+        /// IEEE 1588-2019 9.5.7 and 11.3: a Delay_Resp counts only if it
+        /// comes from the master followed, names this port as the one that
+        /// asked, and bears the number of the request last sent. One that
+        /// fails any of the three changes nothing, and does not use up the
+        /// request: the right one, coming after them all, is still taken.
+        #[test]
+        fn a_delay_resp_meant_for_another_clock_or_request_is_not_taken() {
+            let (mut follower, mut network, now) = locked();
+            let before = follower.status().path_delay_ns.unwrap();
+            let mut at = network.run(&mut follower, now, 1);
+            let (sequence, asker) = loop {
+                if let Some((request, sequence)) = follower.poll_delay_req(at) {
+                    break (sequence, ptp::parse(&request).unwrap().0.source);
+                }
+                at += 10_000_000;
+                assert!(at - now < 5_000_000_000, "no Delay_Req due");
+            };
+            assert_eq!(asker, follower.identity);
+            follower.delay_req_sent(sequence, at);
+            let response = |source, requesting, sequence, path_ns: i64| {
+                let mut header = network.header(ptp::DELAY_RESP, sequence);
+                header.source = source;
+                header.log_interval = network.log_delay_req;
+                let receive_ns = network.ptp_at(at + path_ns);
+                ptp::write(
+                    &header,
+                    &Message::DelayResp {
+                        receive_ns,
+                        requesting,
+                    },
+                )
+                .unwrap()
+            };
+            let other_port = PortIdentity {
+                port: asker.port + 1,
+                ..asker
+            };
+            // Each says a path half as long as the true one: the smallest
+            // is used, so it would show.
+            let wrong = before / 2;
+            for (case, bytes) in [
+                (
+                    "another clock's",
+                    response(port(1), port(8), sequence, wrong),
+                ),
+                (
+                    "another port's",
+                    response(port(1), other_port, sequence, wrong),
+                ),
+                (
+                    "an older request's",
+                    response(port(1), asker, sequence.wrapping_sub(1), wrong),
+                ),
+                (
+                    "a request never made",
+                    response(port(1), asker, sequence.wrapping_add(1), wrong),
+                ),
+                (
+                    "another master's",
+                    response(port(2), asker, sequence, wrong),
+                ),
+            ] {
+                let state = follower.pending_delay;
+                follower.handle_message(&bytes, at + 200_000);
+                assert_eq!(follower.pending_delay, state, "{case}");
+                assert!(follower.pending_delay.is_some(), "{case}");
+                assert_eq!(follower.status().path_delay_ns, Some(before), "{case}");
+            }
+            let missing = follower.counts().delay_resps_missing;
+            follower.handle_message(&response(port(1), asker, sequence, before), at + 200_000);
+            assert_eq!(follower.pending_delay, None, "its own is taken");
+            assert_eq!(follower.status().path_delay_ns, Some(before));
+            assert_eq!(follower.counts().delay_resps_missing, missing);
+        }
+
         #[test]
         fn a_delay_resp_arriving_over_1_s_after_its_request_is_refused() {
             let (mut follower, mut network, now) = locked();
