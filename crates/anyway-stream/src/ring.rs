@@ -1416,53 +1416,61 @@ impl FrameSource for RingReader {
 /// A few words published by one thread and read, always as a set, by
 /// others.
 ///
+/// There are two places, written in turn, so there is always a whole set
+/// to read: a reader never waits for a writer, not for one that was
+/// stopped in the middle of writing either. That matters where the writer
+/// is an ordinary thread and the readers are real-time ones (a sound
+/// card's callback and the sends that read its time): they would keep the
+/// processors from the very thread they wait for, until the system takes
+/// them off, on Linux after 950 ms.
+///
 /// Writes must not overlap: have one writer, or make writers take turns.
 pub struct Snapshot<const N: usize> {
-    /// Odd while a write is under way.
-    sequence: AtomicU64,
-    words: [AtomicU64; N],
+    /// How many sets were written. The newest is in the place of this
+    /// number's last bit; the other place is the next writer's.
+    written: AtomicU64,
+    places: [[AtomicU64; N]; 2],
 }
 
 impl<const N: usize> Snapshot<N> {
     /// A snapshot holding `words`.
     pub fn new(words: [u64; N]) -> Self {
         Snapshot {
-            sequence: AtomicU64::new(0),
-            words: words.map(AtomicU64::new),
+            written: AtomicU64::new(0),
+            places: [words.map(AtomicU64::new), words.map(AtomicU64::new)],
         }
     }
 
     /// Replaces the words. Takes no lock and never waits, but there must be one
     /// writer at a time.
     pub fn write(&self, words: [u64; N]) {
-        self.sequence.fetch_add(1, ORDER);
-        for (cell, word) in self.words.iter().zip(words) {
+        let next = self.written.load(ORDER).wrapping_add(1);
+        for (cell, word) in self.places[(next % 2) as usize].iter().zip(words) {
             cell.store(word, ORDER);
         }
-        self.sequence.fetch_add(1, ORDER);
+        self.written.store(next, ORDER);
     }
 
-    /// The words as last written, or `None` if a write was under way.
-    /// Never waits, so it is safe on a real-time thread.
+    /// The words as last written, or `None` if a whole write was made
+    /// while they were read. One look, and never waits, so it is safe on a
+    /// real-time thread.
     pub fn try_read(&self) -> Option<[u64; N]> {
-        let before = self.sequence.load(ORDER);
-        if before % 2 == 1 {
-            return None;
-        }
-        let words = std::array::from_fn(|index| self.words[index].load(ORDER));
-        (self.sequence.load(ORDER) == before).then_some(words)
+        let before = self.written.load(ORDER);
+        let place = &self.places[(before % 2) as usize];
+        let words = std::array::from_fn(|index| place[index].load(ORDER));
+        // This place is written again only after the other one was
+        // published, which this count shows.
+        (self.written.load(ORDER) == before).then_some(words)
     }
 
-    /// The words as last written, waiting out any write under way: it
-    /// loops, yielding, until the writer is done. On a real-time thread
-    /// of higher priority than the writer's that can take as long as the
-    /// writer is kept from running; use [`Snapshot::try_read`] there.
+    /// The words as last written. Looks again only when a whole write was
+    /// made meanwhile, so it waits for nobody and is safe on a real-time
+    /// thread, whatever the writer's priority.
     pub fn read(&self) -> [u64; N] {
         loop {
             if let Some(words) = self.try_read() {
                 return words;
             }
-            std::thread::yield_now();
         }
     }
 }
@@ -2392,6 +2400,24 @@ mod tests {
         for reader in readers {
             let heard = reader.join().expect("no channel heard as another");
             assert!(heard.iter().all(|n| *n > 0), "each was heard: {heard:?}");
+        }
+    }
+
+    /// The writer is stopped in the middle, as an ordinary thread is by the
+    /// real-time ones that read what it writes: they have the set before.
+    #[test]
+    fn a_writer_stopped_half_way_holds_up_no_reader() {
+        for sets in 0..4u64 {
+            let snapshot = Snapshot::new([0u64; 3]);
+            (1..=sets).for_each(|n| snapshot.write([n, n * 2, n * 3]));
+            // The next write, as far as its first word.
+            let place = &snapshot.places[((sets + 1) % 2) as usize];
+            place[0].store(99, ORDER);
+            assert_eq!(snapshot.try_read(), Some([sets, sets * 2, sets * 3]));
+            assert_eq!(snapshot.read(), [sets, sets * 2, sets * 3]);
+            // It goes on.
+            snapshot.write([7, 8, 9]);
+            assert_eq!(snapshot.read(), [7, 8, 9]);
         }
     }
 
