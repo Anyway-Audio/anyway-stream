@@ -13,6 +13,21 @@ under them and stay as written.
 
 ## Unreleased
 
+### Added: a received stream's channels sent on
+
+- `anyway-stream`, the new module `relay`: `ReceiveSession::tap` gives a
+  channel of a stream being received, and `relay` a source for a
+  `SendSession` that carries up to 8 of them. Each sample leaves with the
+  bits it came with and its own timestamp plus a fixed shift (1 to 500 ms).
+  Nothing is converted, so both streams have to be at 48 kHz and timed by
+  one PTP leader; a tap is refused for a stream not timed by PTP.
+- The routes can change while it sends (`RelayControl::set`): a channel
+  that changes fades over one packet, the others are untouched. On the
+  send thread nothing is allocated, freed or waited for.
+- `RelayCounts` says, for each channel, what was sent with its audio, what
+  came too late for the shift, and what was lost.
+- No command uses it yet. Tested on loopback only.
+
 ### Added: a probe for how soon a sound card hands over its input
 
 - `cargo run --release -p anyway-stream-audio --example capture_margin`:

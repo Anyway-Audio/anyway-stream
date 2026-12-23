@@ -408,6 +408,56 @@ impl RingReader {
         self.read_into(position, frames, &mut [], Some(marks));
     }
 
+    /// How many hold the ring, the writer's side and this one with them.
+    #[cfg(test)]
+    pub(crate) fn readers(&self) -> usize {
+        Arc::strong_count(&self.shared)
+    }
+
+    /// Whether `other` reads the same ring.
+    pub(crate) fn same_ring(&self, other: &RingReader) -> bool {
+        Arc::ptr_eq(&self.shared, &other.shared)
+    }
+
+    /// [`RingReader::read_marked`] of one channel only: a sample and a mark
+    /// for each frame. Silence throughout for a channel the ring does not
+    /// have. Counts no underruns.
+    pub(crate) fn read_channel(
+        &mut self,
+        position: u32,
+        channel: usize,
+        out: &mut [f32],
+        marks: &mut [FrameState],
+    ) {
+        let shared = &*self.shared;
+        let head = self.head_number().filter(|_| channel < shared.channels);
+        for (index, (sample, mark)) in out.iter_mut().zip(marks).enumerate() {
+            *sample = 0.0;
+            let Some(head) = head else {
+                *mark = FrameState::NotYet;
+                continue;
+            };
+            let at = position.wrapping_add(index as u32);
+            let age = (head as u32).wrapping_sub(at) as i32;
+            *mark = if age <= 0 {
+                FrameState::NotYet
+            } else if age as usize > shared.capacity() {
+                FrameState::NotHeld
+            } else {
+                let slot = at as usize & shared.mask;
+                // The mark first, as in `read_into`.
+                if shared.written[slot].load(ORDER) == head - age as u64 + 1 {
+                    *sample = f32::from_bits(
+                        shared.samples[slot * shared.channels + channel].load(ORDER),
+                    );
+                    FrameState::Audio
+                } else {
+                    FrameState::Lost
+                }
+            };
+        }
+    }
+
     /// Reads `frames` frames into `out`, or none if `out` is empty.
     fn read_into(
         &mut self,

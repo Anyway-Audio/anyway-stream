@@ -192,6 +192,8 @@ jobs:
           cargo test -p anyway-stream --features test-hooks --test conformance_wire -- --ignored --nocapture --test-threads=1
           cargo test -p anyway-stream --features test-hooks --test ptp_sys -- --ignored --nocapture
           cargo test -p anyway-stream --features test-hooks --test send_no_alloc_clock -- --ignored --nocapture
+          cargo test -p anyway-stream --features test-hooks --test relay -- --ignored --nocapture a_received_stream_is_sent_on
+          cargo test -p anyway-stream --features test-hooks --test relay_no_alloc -- --nocapture
           cargo test -p anyway-card-bridge --features test-hooks --test rt_no_alloc -- --ignored --nocapture
           cargo test -p anyway-stream --features test-hooks --test send_two_legs -- --ignored --nocapture
           cargo test -p anyway-stream --features test-hooks --test ravenna_loopback -- --ignored --nocapture
