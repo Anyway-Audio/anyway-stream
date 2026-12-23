@@ -559,6 +559,28 @@ fn the_time_given_is_never_much_worse_than_by_the_line_through_all() {
     assert!(better > 1.2, "{better}");
 }
 
+/// The worlds known to break the rule, of the first 3000, with what each
+/// needs beside 1.3 times the other line's largest error, µs, where the rule
+/// gives 20. The test above runs fewer than reach them.
+const BEYOND: [(u64, f64); 3] = [
+    // 67 µs, by the line through all 34.
+    (618, 24.0),
+    // 330 and 224.
+    (800, 39.0),
+    // 39 and 9.
+    (1210, 28.0),
+];
+
+#[test]
+fn the_worlds_beyond_the_rule_are_no_further_beyond_it() {
+    for (seed, plus_us) in BEYOND {
+        let o = run(&any_world(seed), seed, false);
+        let needs = (o.worst - NO_WORSE.0 * o.plain) / 1e3;
+        println!("world {seed}: needs {needs:.1} µs, {plus_us} allowed");
+        assert!(needs <= plus_us, "world {seed}: {needs:.1} µs");
+    }
+}
+
 /// Many followers of one leader come to doubt at the same Sync; they ask
 /// spread over the Sync interval, not together.
 #[test]
