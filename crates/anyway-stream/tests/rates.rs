@@ -1307,6 +1307,41 @@ fn a_change_of_packet_time_in_a_stream_loses_nothing() {
     }
 }
 
+/// Whether the last `window` frames received are [`Pattern`]'s in L24 and two
+/// channels, bit for bit, but for at most `skipped` silent ones: a sender
+/// whose thread did not get to run for more than 100 ms goes on from the
+/// present, and gives up the packets between with their sequence numbers
+/// ([`SendSession::stalled_packets`]). They count as lost and none was: on a
+/// Windows machine with every processor busy 116 to 373 of 500 packets went
+/// so, and each of them was received.
+fn last_audio_is_the_pattern(receiver: &ReceiveSession, window: usize, skipped: u64) {
+    let full = scale(Encoding::L24);
+    let mut reader = receiver.reader();
+    let head = reader.head().expect("audio arrived");
+    let mut audio = vec![0f32; 2 * window];
+    reader.read(head.wrapping_sub(window as u32), &mut audio);
+    // The pattern goes on after a gap where it was before it.
+    let mut next: Option<u32> = None;
+    let mut silent = 0;
+    for (at, frame) in audio.as_chunks::<2>().0.iter().enumerate() {
+        if *frame == [0.0, 0.0] {
+            silent += 1;
+            continue;
+        }
+        let n = next.unwrap_or_else(|| {
+            let first = (frame[0] * full).round() as i64;
+            (first + i64::from(offset(Encoding::L24))) as u32
+        });
+        let want = |c| pattern(Encoding::L24, n, c) as f32 / full;
+        assert_eq!(*frame, [want(0), want(1)], "frame {at}");
+        next = Some(n + 1);
+    }
+    assert!(
+        silent <= skipped,
+        "{silent} frames silent, {skipped} skipped"
+    );
+}
+
 /// The same through a session: a description that says 1 ms, or 125 µs, of
 /// a stream sent at the other, or says none (read as 1 ms).
 #[test]
@@ -1333,19 +1368,10 @@ fn a_wrong_packet_time_in_the_description_loses_nothing() {
         let counts = receiver.counts();
         assert_eq!(
             (counts.lost, counts.rejected, counts.timestamp_jumps),
-            (0, 0, 0),
+            (sender.stalled_packets(), 0, 0),
             "{counts:?}"
         );
-        let mut reader = receiver.reader();
-        let head = reader.head().unwrap();
-        let mut audio = vec![0f32; 2 * 4_800];
-        reader.read(head.wrapping_sub(4_800), &mut audio);
-        let first = (audio[0] * scale(Encoding::L24)).round() as i64;
-        let n0 = (first + i64::from(offset(Encoding::L24))) as u32;
-        for (at, frame) in audio.as_chunks::<2>().0.iter().enumerate() {
-            let want = |c| pattern(Encoding::L24, n0 + at as u32, c) as f32 / scale(Encoding::L24);
-            assert_eq!(*frame, [want(0), want(1)], "frame {at}");
-        }
+        last_audio_is_the_pattern(&receiver, 4_800, counts.lost * u64::from(sent_frames));
     }
 }
 
@@ -1447,19 +1473,10 @@ fn rtcp_beside_and_among_the_media_is_ignored() {
             counts.sequence_restarts,
             counts.ssrc_changes
         ),
-        (0, 0, 0, 0),
+        (sender.stalled_packets(), 0, 0, 0),
         "{counts:?}"
     );
-    let mut reader = receiver.reader();
-    let head = reader.head().unwrap();
-    let mut audio = vec![0f32; 2 * 9_600];
-    reader.read(head.wrapping_sub(9_600), &mut audio);
-    let first = (audio[0] * scale(Encoding::L24)).round() as i64;
-    let n0 = (first + i64::from(offset(Encoding::L24))) as u32;
-    for (at, frame) in audio.as_chunks::<2>().0.iter().enumerate() {
-        let want = pattern(Encoding::L24, n0 + at as u32, 0) as f32 / scale(Encoding::L24);
-        assert_eq!(frame[0], want, "frame {at}");
-    }
+    last_audio_is_the_pattern(&receiver, 9_600, counts.lost * 48);
 }
 
 /// ST 2110-10 6.2: each stream has a group and port of its own, and one

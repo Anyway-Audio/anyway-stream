@@ -42,6 +42,7 @@
 //!
 //! [`net`] and [`ptp_service`] connect those to real sockets and threads, and
 //! [`receive_session`] and [`send_session`] run a whole stream on them,
+//! [`relay`] sends channels of received streams on, and
 //! [`redescribe`] reads a stream's description again from where it came from;
 //! [`realtime`] gets those threads scheduled on time, and [`sleep`] notices
 //! that the machine slept, which the local clock cannot.
@@ -58,6 +59,9 @@ pub mod describe_server;
 pub mod discovery;
 pub mod follower;
 mod identity_claim;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod judged;
 mod leg_watch;
 pub mod levels;
 pub mod link;
@@ -77,6 +81,7 @@ pub mod realtime;
 pub mod receive_session;
 pub mod receiver;
 pub mod redescribe;
+pub mod relay;
 pub mod resample;
 pub mod ring;
 pub mod send_session;
