@@ -22,7 +22,7 @@ clap = { version = "4", features = ["derive"] }
 # checks) and says it needs Windows. The analysis is plain Rust and is
 # unit-tested everywhere.
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Media_Audio",
     "Win32_Devices_FunctionDiscovery",
