@@ -458,7 +458,7 @@ fn open_socket(bind: SocketAddr) -> io::Result<UdpSocket> {
         socket.set_only_v6(true)?;
     } else {
         // Best effort, as for any stream: most lines clear it anyway.
-        let _ = net::dscp_marking_warning(net::DSCP_MEDIA, |tos| socket.set_tos(tos));
+        let _ = net::dscp_marking_warning(net::DSCP_MEDIA, |tos| socket.set_tos_v4(tos));
     }
     // Room for the burst after a break; the system may give less.
     let _ = socket.set_recv_buffer_size(1 << 20);

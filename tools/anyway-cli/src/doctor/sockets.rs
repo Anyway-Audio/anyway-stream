@@ -137,7 +137,7 @@ mod tests {
             .unwrap();
         assert!(enable_tos(&receiver));
         let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
-        socket2::SockRef::from(&sender).set_tos(46 << 2).unwrap();
+        socket2::SockRef::from(&sender).set_tos_v4(46 << 2).unwrap();
         sender
             .send_to(b"marked", receiver.local_addr().unwrap())
             .unwrap();

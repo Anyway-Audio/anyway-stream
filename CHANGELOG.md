@@ -23,6 +23,15 @@ its configuration is not needed any more. And a session of which only the
 address is missing is asked about in turn with those of which all is, so that
 it does not wait behind names that nobody answers for.
 
+### Changed: socket2 0.6
+
+`anyway-stream`, `anyway-bench` and `anyway-cli` use socket2 0.6.7 (0.5.10
+before), and so does the fuzz workspace. No type of socket2 stands in a
+public signature of any crate here, and what the sockets are told is the
+same: the calls only changed names (`set_tos` is `set_tos_v4`, `set_ttl` is
+`set_ttl_v4`, `ttl` is `ttl_v4`). The lock files lose the old socket2 and
+`windows-sys` 0.52.
+
 ## Anyway Stream 0.1.0-beta.11 (2026-12-23)
 
 `anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge` and
