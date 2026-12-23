@@ -144,6 +144,10 @@ pub enum MixerCommand {
     /// Feeds told in separate commands can end apart, by milliseconds, as
     /// each comes down by what it can. Ids that are not playing here are
     /// passed over.
+    ///
+    /// A feed held on the way (see [`FeedState::anchor_to`]) goes straight to
+    /// the end when it plays again, and is ahead of the others until they
+    /// are there.
     LowerNetwork(FeedSet, u32),
 }
 

@@ -48,6 +48,10 @@ are in step at every moment of it. If one cannot come down, none does.
 Told one by one they would end apart, by milliseconds, as one stream's
 packets may need more time than another's. A delay raised later is raised
 for its own stream only, as before, and ends the step between them.
+A stream that is held meanwhile (its description awaited, its interface
+away, the machine asleep) goes straight to the new delay when it plays
+again, while the others are still on their way: until they are there, it
+is ahead of them by what is left.
 
 ## Receiving without PTP, and the media clock
 
