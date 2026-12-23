@@ -420,6 +420,11 @@ impl PeerDelay {
         self.measured.take()
     }
 
+    /// When the next Pdelay_Req is due, local time.
+    pub(crate) fn request_due_ns(&self) -> Option<i64> {
+        self.next_request_ns
+    }
+
     /// A Pdelay_Req to send when one is due, with its sequenceId (a P2P
     /// port only). The round before it, if no answer was used, is counted
     /// missing.

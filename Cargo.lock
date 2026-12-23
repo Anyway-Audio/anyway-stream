@@ -144,7 +144,7 @@ dependencies = [
 
 [[package]]
 name = "anyway-card"
-version = "0.1.0-alpha.6"
+version = "0.1.0-alpha.7"
 dependencies = [
  "anyway-card-layout",
  "libc",
@@ -162,7 +162,7 @@ dependencies = [
 
 [[package]]
 name = "anyway-card-layout"
-version = "0.1.0-alpha.5"
+version = "0.1.0-alpha.6"
 
 [[package]]
 name = "anyway-cli"
@@ -184,18 +184,18 @@ dependencies = [
 
 [[package]]
 name = "anyway-conformance"
-version = "0.1.0-beta.9"
+version = "0.1.0-beta.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0a0e8e90d627c03befaddd490644acbc6ed403c19a1e2886b986ed159b903d35"
+checksum = "e1db07612f8d7584f3e085e47bd95b66a2ad592ef384018e2a42fbbf380c3cca"
 dependencies = [
  "toml",
 ]
 
 [[package]]
 name = "anyway-dns"
-version = "0.1.0-beta.9"
+version = "0.1.0-beta.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a5d5f300dcb1b0c65fda195905509164bc701a347d7f6686c958458fe960134f"
+checksum = "468f90727f60f2e54b335b6d5bf7d8fcbad60b23223c5d6cf9f010964a8ce66f"
 dependencies = [
  "if-addrs",
  "libc",
@@ -205,15 +205,15 @@ dependencies = [
 
 [[package]]
 name = "anyway-link-core"
-version = "0.1.0-beta.9"
+version = "0.1.0-beta.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9d3d41e96d07742e868ca14aecd8503740cd630ab3ab44a952f4b77799ecdc9f"
+checksum = "bc2642b46de11e1e2416bfe425a9126661c428ea12c2740cfc03fb5994dfedc5"
 
 [[package]]
 name = "anyway-ptp-servo"
-version = "0.1.0-beta.9"
+version = "0.1.0-beta.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6f21c9419300870b62c2df17d30c7cbf482580375cab26fcf13694d7d96ce844"
+checksum = "97219dbe8138039f27d8759199190c50e46499341052093126154c4f57091dff"
 
 [[package]]
 name = "anyway-stream"
@@ -248,9 +248,9 @@ dependencies = [
 
 [[package]]
 name = "anyway-stream-proto"
-version = "0.1.0-beta.9"
+version = "0.1.0-beta.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2742881dab4751862fa7d4382749ea7cb9d376bcdb5c6c1588af0d2cc1e16125"
+checksum = "9d319513fec8b59e080884aba904aba61e0742257b9905d81cf13e5e8b11733b"
 dependencies = [
  "anyway-dns",
 ]

@@ -327,6 +327,10 @@ pub struct SendSpec {
     /// address and the stream's name. Not the session id of another send of
     /// the bridge (as asked, or by default).
     pub session_id: Option<u64>,
+    /// Whether packets that are late because the thread was woken late are
+    /// all sent (`true` unless changed), or those past AES67-2023 clause
+    /// 7.5's limit skipped: the library's `SendConfig::late_burst`.
+    pub late_burst: bool,
 }
 
 impl SendSpec {
@@ -340,6 +344,7 @@ impl SendSpec {
             port: 5004,
             outputs,
             session_id: None,
+            late_burst: true,
         }
     }
 

@@ -144,6 +144,32 @@ no real traceable grandmaster has been tried. `send --channel-order` (ST 2110-30
 delay too; refused with `--card`) add an `a=fmtp` line; neither is written by default,
 and no device's reaction to one has been tried.
 
+## What captured audio is stamped with
+
+A sound card's input is sent a fixed time after it was captured (25 ms by
+default), so that the card's blocks have arrived when a packet needs
+them. Each packet's timestamp says when its audio was captured, as AES67
+means it, so it arrives the 25 ms and a packet time after its timestamp:
+26 ms, measured on loopback. A receiver plays a packet a fixed delay after
+its timestamp, so one whose delay is shorter than that drops every packet
+as late; a Dante device in AES67 mode has 2 ms.
+
+A program that sends through the library can ask for the time of sending
+instead (`CaptureSource::stamped(CaptureStamp::Sent)`): the packet
+arrives 1 ms after its timestamp, with the same audio. The stream then no
+longer tells when a sound was captured. Inputs sent with one capture
+delay stay in step with each other; one stamped as captured beside one
+stamped as sent is that delay apart.
+
+`send --input` stamps the capture time. `send --card` (Linux) stamps the
+time of sending: it runs its card on the network's clock and sends what
+the card has just been given. So does a tone, and so do the sends of the
+Mac's sound card (`card`), whose audio left the program 3 ms before.
+
+A Dante adapter has played a stream sent from Linux, clean, with a peak
+latency of 1.3 ms in Dante Controller. No captured input has been tried
+with one, stamped either way, nor a send of the Mac's card.
+
 ## Finding streams: RAVENNA, DNS servers and unicast
 
 RAVENNA sessions are found over multicast DNS and their descriptions
@@ -283,7 +309,12 @@ holds B of audio:
 So sending the backlog never loses more audio than giving it up, and
 that is why 100 ms stays the default.
 
-This departs from AES67-2023 clause 7.5 (a sender's packets within 17
+With `--conformance strict` (or `aes67=strict`, or `SendConfig::late_burst`
+off) the sender keeps the clause's limit instead: packets later than that
+are given up and skipped in the sequence numbers, as after a stall, and
+those still within it are sent.
+
+The default departs from AES67-2023 clause 7.5 (`aes67.late-burst`; a sender's packets within 17
 packet times of their time, 17 ms at most), which a computer without
 real-time scheduling does not keep: on a loaded Windows desktop without
 it (and with another test suite running beside the load), 5,104 of

@@ -110,6 +110,129 @@ error and exits 1.
 
 The device has a read-only text property `pdVr` (global scope, element 0), listed with the other custom properties. Its text is the plug-in's crate version and the lowest and highest layout of the shared memory it serves, for example `0.1.0 layout 1-1`. Both layout numbers come from the layout crate's version constant, so today they are equal. `anyway_card::control::plugin_version()` reads it (`Ok(None)` for a card whose plug-in does not have the property) and `anyway-card status` prints it as `plug-in version: <version>, layouts <lowest> to <highest>`. The builds of 2026-12-12 and 2026-12-13 do not have the property; against them `status` prints `plug-in version: not given (a build before the version property)`.
 
+## Who can open the card's memory (layout 3)
+
+The card's memory goes to the engine of the user at the Mac's screen, and
+to nobody else. The design and its reasons are in
+`docs/design/card-access.md`; in short:
+
+- Only the shared memory is gated: the card is still an ordinary Core
+  Audio device, so any user's program can play into it, and record its
+  input with microphone permission, as with any device. The channel
+  counts (`pdCh`) and names (`pdNm`) take changes only from the console
+  user's programs (others get `'!hog'`, `ControlError::NotConsoleUser`).
+- The plug-in makes the memory under a new secret name each time it starts
+  (`/anyway-card.` and 96 random bits), creates it exclusively and checks
+  it. Nothing is shared under the old fixed name `/anyway-card`; memory an
+  earlier plug-in left there is withdrawn and removed, and the name is
+  then held by a one-page object of the plug-in's, mode 0600, so nobody can
+  make it for an older engine.
+- The name is given only through the device's read-only property
+  `pdAc` (global scope, element 0), and only to a process whose user is
+  the console user. Each request carries 32 fresh random bytes as its
+  qualifier (a CFData), and the answer is the name padded with them (XOR),
+  so an answer is worth nothing to anyone but the request that asked.
+  Anyone else, the login window, root and a request with no such nonce
+  get an empty answer, and the plug-in logs one line (`Anyway Card: refused the card's
+  memory to process N: ...`). The name is in no log line, status text or
+  error.
+- How the engine attaches: `Card::watch` and `Card::own` read `pdAc`
+  through Core Audio with a new nonce, unpad the answer and check it is a
+  well-formed name (else ask again with a new nonce, up to three times,
+  then `AttachError::AnswerNotForUs`: Core Audio answered with a value
+  meant for another request), open that name, and map it only if it belongs to
+  `_coreaudiod` and holds a layout 3 region. An empty answer is
+  `AttachError::NotConsoleUser` ("Another user is at the Mac's screen;
+  the card goes to that user's Anyway."). `Card::reattach` asks again.
+- With nobody at the screen (a headless Mac, or the login window), nobody
+  can attach or configure the card, over ssh or as root either.
+- One console user at a time: when another user comes to the screen (fast
+  user switching, or a log out and in), the plug-in makes new memory under
+  a new name and withdraws the old as soon as configd's notification or
+  the next ticker wake (about 85 ms) sees the change. However late those
+  come, the audio path stops moving audio to and from the old memory 30 s
+  after the last look that confirmed its user (the lease, a backstop that
+  fails closed, for when no look at all comes: the rightful user is held
+  only if no look succeeds for 30 s; a look that sees the user gone closes
+  at once); until then the first user's engine still hears what is
+  played to the card. The first user's engine sees
+  `Reconfigured` from its next ring call and `NotConsoleUser` from
+  `reattach`; once the memory is withdrawn no audio played reaches it,
+  and nothing it writes is played. The new user's engine attaches as usual.
+- What stops the card for the user at the screen, and what does not:
+  choosing "Login Window..." in the menu bar's user menu stops it at once
+  (the login window, uid 0, is another user at the screen: the memory is
+  withdrawn and the engine gets `NotConsoleUser` until that user is
+  back); locking the screen (or the screen saver, or the display sleeping)
+  does not, as the user stays the console user, and the card plays on.
+  An unknown answer from configd is no news: it stops nothing, and only
+  the 30 s lease bounds it.
+- When Core Audio restarts (a crash, or `killall coreaudiod`) under a
+  running engine: the plug-in records the name of the memory it shares
+  in its one-page object before the name is given out, and its next
+  start withdraws that memory and removes its name. The engine sees
+  `Reconfigured`, asks again (`reattach`) and carries on with the new
+  memory, with no restart; and the old memory (about 17 MB) does not stay
+  until the Mac restarts. `uninstall.sh` removes no shared memory: it
+  says that a restart of the Mac frees what the plug-in left (about
+  17 MB). `anyway-card forget-memory` (by hand, as `_coreaudiod` or root)
+  removes it from the library.
+- An engine of layout 2 cannot open the card's memory with this plug-in
+  (the old name is held, mode 0600). This
+  engine with a plug-in of layout 2 gets `AttachError::Version`.
+
+### Tone run on the lease build (2026-12-22)
+
+The build: package 0.1.0-cardtest.4 (Anyway Route 8458580e and this
+repository's `mac/card-lease` at 12bc29ba; the driver binary's SHA-256
+`6f397617262ffbb5a39b9f53c63e612f835740e610e2cf0f865a1514191b1917`).
+It has the 30 s lease and the IO cycle waking the ticker. macOS 27.3, an
+Apple silicon laptop with 8 GB.
+
+The set-up: one user at the screen, with a second account still logged in
+behind it, which makes the run stricter. The postinstall restarted the
+second account's agent. The default output was the Anyway Card. A 1 kHz
+sine at about -40 dBFS was looped with `afplay`. The user's Route engine
+had the card open (2 inputs) and was sending and receiving.
+
+The install: the postinstall said "Core Audio restarted (killall). Anyway
+Card driver: 0.1.0 layout 3-3: the one this program is built for", within
+the script's run. The driver's host process started after the payload
+went in.
+
+What happened (local time):
+
+- 20:09: the tone started.
+- 20:29:06 to 20:50:37: CPU load. Workspace tests in debug and release,
+  clippy and a fresh release build ran at normal priority with
+  `CARGO_BUILD_JOBS=4`. Load averages were 13 to 35.
+- The screen was locked, then the Mac slept at 20:49:14 (lid closed).
+  DarkWake came at 20:49:18 and FullWake at 20:49:39.
+- The tone carried on after the wake.
+
+Result: PASS.
+
+- From the host's start to 20:50 the driver logged no held-call line and
+  no late-look line. Its only line was at 20:49:40, just after the wake:
+  "the strict timer did not wake the ticker; its own wait did, after
+  346 ms".
+- The driver host's priorities: when idle (no IO, on an earlier build),
+  every thread was at PRI 4T. While playing, the process was at PRI 97,
+  with threads at 31T and 37T and one at 97R; this was read at 1 minute
+  and at about 40 minutes.
+- The engine: no "at the Mac's screen" line during the run.
+  - Before the sleep: 2,417,700 packets over 2,420 s, with 0 lost, 0 late
+    and 0 reordered.
+  - Across the sleep: one 2.00 s receive dropout as the network went. It
+    was receiving again after 4 s and sending again after about 7 s.
+
+Not covered: the exact minute of the lock (it is not in our own logs),
+and a full hour (the lock and sleep came at about minute 40).
+
+For comparison, the same night on ab468d9d (6 s lease, no wake from the
+IO cycle): the ticker woke up to 12.3 s late (asked for 85 ms), and the
+strict timer often did not fire.
+
 ## Measured (2026-12-12)
 
 This Mac: MacBook Neo (Apple silicon, 6 cores, 8 GB), macOS 27.2.1. Other
@@ -771,10 +894,15 @@ What changed:
   owner is gone meanwhile); the frame count stays whole periods and never
   goes back. Tested at ten hours.
 - **Idle cost:** one wake every 85 ms, a few atomic loads, and once a period
-  one step of the clock: microseconds. Nothing in the shared memory can make
+  one step of the clock: microseconds. While an engine holds the card's
+  memory, each wake also asks configd who is at the screen (about 20 µs
+  measured on this Mac, so about 0.25 ms a second). Nothing in the shared memory can make
   it loop or spin: its waits are its own and the clock's step is bounded.
 - **If the thread cannot be made**, or later stops on a panic, the card
-  works as earlier builds did (the clock moves only during IO), and its
+  works as earlier builds did (the clock moves only during IO; the plug-in
+  starts the thread again at the next request, and until a look succeeds
+  the card is silent once its 30 s lease runs out: see
+  `docs/design/card-access.md`), and its
   status says so: "the clock moves only during IO: no ticker thread" or
   "...: the ticker thread stopped" (both tested).
 - **Test hooks are not in the bundle.** The injected host clock, the
@@ -1409,8 +1537,8 @@ installed: the installed plug-in reports no version).
   file.
 - **The latency margins are constants.** The owner's input lead (144 frames)
   and output lag (48) are not settings, and `status` does not show them.
-- **uninstall.sh leaves the shared memory object** `/anyway-card` until
-  the Mac restarts.
+- **uninstall.sh leaves the shared memory** (`/anyway-card` and the
+  memory it names, about 17 MB) until the Mac restarts, and says so.
 - **Any header change must bump the layout version.** Before the plug-in was
   installed the header could gain fields freely; now an owner built against
   another layout must be refused, so every change to it raises
@@ -1426,11 +1554,12 @@ installed: the installed plug-in reports no version).
   still to do on it.
 - **A stream timed by its own packets goes silent when PTP takes the card**
   (it would need resampling, not built).
-- **The card's shared memory is open to every local user account on the
-  Mac** (mode 0666): any local account can read what programs play to the
-  card, write its inputs, take ownership of it and steer its rate within
-  1000 ppm either way. The card is for single-user machines until an
-  owner-only mode exists.
+- **The card's memory goes to the console user's engine only** (from
+  layout 3; see "Who can open the card's memory"). Before layout 3 it was
+  open to every local account. Not yet checked inside Core Audio: that
+  the HAL hands the plug-in the asking client's own pid, and that a second
+  account is refused on a real Mac (the hand check is in
+  `docs/design/card-access.md`).
 - **Publishing order at the next release:** `anyway-card-layout`, then
   `anyway-card`, then the library crates, then `anyway-cli`:
   `cargo publish` of `anyway-cli` fails until `anyway-card` of the same

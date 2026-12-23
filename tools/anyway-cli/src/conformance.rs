@@ -30,7 +30,7 @@ const ANNEX_A: [&str; 3] = [
 /// The registry is a crate of its own, taken by a caret requirement, so a
 /// newer one can hold a row this program knows nothing of: such a row is
 /// said to be residual, never passed over as carried out.
-const CARRIED_OUT: [&str; 9] = [
+const CARRIED_OUT: [&str; 11] = [
     ANNEX_A[0],
     ANNEX_A[1],
     ANNEX_A[2],
@@ -38,7 +38,9 @@ const CARRIED_OUT: [&str; 9] = [
     "ptp.follow-then-take-over",
     "ptp.serve-hold",
     "ptp.two-worse-announces",
+    "ptp.sync-required",
     "aes67.sync-fallback",
+    "aes67.late-burst",
     "st2110-10.tsmode",
 ];
 
@@ -129,6 +131,9 @@ pub(crate) struct Choice {
     /// What the setting turns off and this command cannot: residual, with
     /// those of `resolved`.
     pub stays: DepartureSet,
+    /// A sender woken late sends all that fell due (`aes67.late-burst`):
+    /// off, it skips what is later than AES67-2023 7.5's limit.
+    pub late_burst: bool,
     /// `receive` only reports a sync failure (`aes67.sync-fallback` off).
     pub sync_failure_report: bool,
     /// Whether a setting was given at all (`--conformance` or the old
@@ -281,16 +286,7 @@ pub(crate) fn setting(conformance: Option<&str>, aes67_defaults: bool) -> Result
         let _ = setting.apply(Source::OldFlags, &spec);
     }
     if let Some(text) = conformance {
-        // Overrides may stand alone (`aes67=strict`): with no global of
-        // their own, over the default. `Spec::parse` reads them so by
-        // itself after anyway-conformance 0.1.0-beta.10.
-        let alone = text.split(',').next().is_some_and(|i| i.contains('='));
-        let spec = if alone {
-            Spec::parse_overrides(text)
-        } else {
-            Spec::parse(text)
-        }
-        .map_err(|e| Refused(format!("--conformance: {e}")))?;
+        let spec = Spec::parse(text).map_err(|e| Refused(format!("--conformance: {e}")))?;
         let _ = setting.apply(Source::CommandLine, &spec);
     }
     Ok(setting)
@@ -357,9 +353,11 @@ pub(crate) fn choose(setting: &Setting, flags: Flags, given: bool) -> Result<Cho
             false => Some(false),
             // On where the profile has it off, else as the profile has it.
             true => (!annex[0]).then_some(true),
-        }),
+        })
+        .with_sync_needed(on("ptp.sync-required")),
         timestamp_mode: !on("st2110-10.tsmode"),
         stays: not_carried_out(&resolved, &CARRIED_OUT),
+        late_burst: on("aes67.late-burst"),
         sync_failure_report: !on("aes67.sync-fallback"),
         given,
         resolved,
@@ -412,13 +410,51 @@ mod tests {
     }
 
     #[test]
+    fn the_late_burst_is_given_up_with_aes67_strict() {
+        for (spec, burst) in [
+            ("anyway", true),
+            ("ptp=strict", true),
+            ("strict", false),
+            ("aes67=strict", false),
+            ("st2110-30=strict", false),
+            ("strict,aes67.late-burst=on", true),
+            ("aes67.late-burst=off", false),
+        ] {
+            let c = chosen(Some(spec), false, Flags::default()).unwrap();
+            assert_eq!(c.late_burst, burst, "{spec}");
+            let (active, residual) = (c.resolved.active(), c.resolved.residual());
+            assert_eq!(active.contains(id("aes67.late-burst")), burst, "{spec}");
+            assert!(!residual.contains(id("aes67.late-burst")), "{spec}");
+        }
+    }
+
+    #[test]
     fn one_departure_back_on_under_strict() {
         let c = chosen(Some("strict,ptp.serve-hold=on"), false, Flags::default()).unwrap();
-        assert_eq!(
-            c.election,
-            Election::new(false, true, false).with_foreign_window_floor(Some(false))
-        );
+        let expected = Election::new(false, true, false)
+            .with_foreign_window_floor(Some(false))
+            .with_sync_needed(false);
+        assert_eq!(c.election, expected, "strict but for the one row");
         assert!(c.status_line().contains("active: ptp.serve-hold"));
+    }
+
+    /// PTP is strict too when a standard that builds on it is.
+    #[test]
+    fn a_better_master_needs_no_syncs_while_ptp_is_strict() {
+        for (text, needed) in [
+            ("anyway", true),
+            ("strict", false),
+            ("strict,ptp.serve-hold=on", false),
+            ("strict,ptp.sync-required=on", true),
+            ("anyway,ptp.sync-required=off", false),
+            ("anyway,ptp=strict", false),
+            ("anyway,aes67=strict", false),
+            ("anyway,st2059-2=strict", false),
+            ("anyway,st2110-30=strict", false),
+        ] {
+            let c = chosen(Some(text), false, Flags::default()).unwrap();
+            assert_eq!(c.election.needs_sync, needed, "{text}");
+        }
     }
 
     #[test]

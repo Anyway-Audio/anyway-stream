@@ -526,15 +526,17 @@ impl FakeIo {
 
 impl Drop for FakeHost {
     fn drop(&mut self) {
-        self.shared.host_dropped.store(true, Ordering::Relaxed);
+        // Noted first: a test that sees it dropped finds it in the order.
         self.shared.note_released("host".into());
+        self.shared.host_dropped.store(true, Ordering::Release);
     }
 }
 
 impl Drop for FakeIo {
     fn drop(&mut self) {
-        self.shared.io_dropped.store(true, Ordering::Relaxed);
+        // Noted first: a test that sees it dropped finds it in the order.
         self.shared.note_released("io".into());
+        self.shared.io_dropped.store(true, Ordering::Release);
     }
 }
 
@@ -896,8 +898,8 @@ impl FakeCardHandle {
     /// made). Both true: the card is released.
     pub fn dropped(&self) -> (bool, bool) {
         (
-            self.shared.host_dropped.load(Ordering::Relaxed),
-            self.shared.io_dropped.load(Ordering::Relaxed),
+            self.shared.host_dropped.load(Ordering::Acquire),
+            self.shared.io_dropped.load(Ordering::Acquire),
         )
     }
 

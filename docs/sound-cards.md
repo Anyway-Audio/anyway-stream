@@ -34,8 +34,9 @@ late), on the plug-in installed on 2026-12-12. Since the 2026-12-13 build the ca
 the command locks a few seconds after it starts (5 s on a private PTP
 domain, 12 s on the AVIO's clock). On the Wi-Fi network tried, the PTP lock was
 too noisy for the card to follow and sends stayed silent. The card's shared
-memory is open to every local user account (mode 0666), so it is for
-single-user Macs for now. The bridge between the card and the network is a
+memory goes only to the engine of the user at the Mac's screen, under a
+secret name the plug-in gives that user alone, new each time and each time
+another user comes to the screen (`docs/design/card-access.md`). The bridge between the card and the network is a
 library, `crates/anyway-card-bridge`, that a host drives to add and remove
 streams while audio runs (proved on the card over Wi-Fi on 2026-12-13: a
 looped stream stayed bit-exact through every add and remove). Not yet tried with a program other than a test client, or with

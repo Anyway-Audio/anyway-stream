@@ -35,6 +35,25 @@ use crate::send_session::{
 /// takes to deliver it.
 pub const DEFAULT_CAPTURE_DELAY_MS: f64 = 25.0;
 
+/// Which time a packet of captured audio is stamped with.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CaptureStamp {
+    /// When its first sample was captured (AES67's meaning). The packet
+    /// arrives the capture delay and a packet time after its timestamp:
+    /// 26 ms by default, which a receiver with a shorter fixed delay
+    /// cannot play.
+    #[default]
+    Captured,
+    /// The packet's own place in the stream, as for a tone: the audio is
+    /// then said to be younger than it is by the capture delay, and a
+    /// receiver with a short fixed delay (Dante's in AES67 mode has 2 ms)
+    /// has the packet in time. Sources with the same delay stay in step
+    /// with each other, and are that delay out of step with one stamped as
+    /// captured.
+    Sent,
+}
+
 /// Makes a capture buffer of `capacity_frames` frames (rounded up to a
 /// power of two) for a card running at `device_rate`.
 pub fn buffer(
@@ -176,6 +195,7 @@ pub struct CaptureSource {
     /// One packet of every device channel, at the network's rate.
     block: Vec<f32>,
     delay_frames: i64,
+    stamp: CaptureStamp,
     peak: f32,
     /// The smallest gap, in device frames, between the newest frame held
     /// and the last one a packet needed; `i32::MAX` when none was measured.
@@ -272,10 +292,19 @@ impl CaptureSource {
             pick: pick.to_vec(),
             block: vec![0.0; packet_frames as usize * device_channels],
             delay_frames: delay_frames(delay_ms, stream_rate),
+            stamp: CaptureStamp::default(),
             peak: 0.0,
             margin_frames: i32::MAX,
             mismatched: 0,
         })
+    }
+
+    /// The same source, its packets stamped with the time `stamp` says
+    /// ([`CaptureStamp::Captured`] unless this is called). The audio in
+    /// each packet is the same either way.
+    pub fn stamped(mut self, stamp: CaptureStamp) -> CaptureSource {
+        self.stamp = stamp;
+        self
     }
 
     /// Packets sent as silence because they were asked for at another
@@ -310,7 +339,8 @@ impl CaptureSource {
 
 /// How many frames of the stream a [`CaptureSource`] made with a capture
 /// delay of `delay_ms` keeps between capture and send: each packet's
-/// timestamp is its first frame's capture instant, and it is sent this
+/// timestamp is its first frame's capture instant (unless it is stamped
+/// as sent, [`CaptureStamp::Sent`]), and it is sent this
 /// many frames after that (plus the packet time, as a packet leaves when
 /// its last frame is due).
 pub fn delay_frames(delay_ms: f64, stream_rate: u32) -> i64 {
@@ -325,7 +355,13 @@ impl PacketSource for CaptureSource {
         media: &MediaClock,
         samples: &mut [f32],
     ) -> i64 {
+        // The audio read is that captured the delay ago, whatever the
+        // packet is stamped with.
         let first_frame = frame - self.delay_frames;
+        let stamp = match self.stamp {
+            CaptureStamp::Captured => first_frame,
+            CaptureStamp::Sent => frame,
+        };
         let channels = self.pick.len();
         let expected = self.packet_frames as usize * channels;
         debug_assert!(
@@ -340,7 +376,7 @@ impl PacketSource for CaptureSource {
         if samples.len() != expected || media.sample_rate != self.stream_rate {
             samples.fill(0.0);
             self.mismatched += 1;
-            return first_frame;
+            return stamp;
         }
         let taken_at = model.local_ns(media.ptp_ns(first_frame));
         let block = &mut self.block[..];
@@ -364,7 +400,7 @@ impl PacketSource for CaptureSource {
             }
         }
         self.peak = samples.iter().fold(self.peak, |p, s| p.max(s.abs()));
-        first_frame
+        stamp
     }
 }
 
@@ -389,6 +425,60 @@ mod tests {
             writer.write(&block, n * 10_000_000);
         }
         reader
+    }
+
+    /// A quarter of a second of a 4-channel card whose every sample is its
+    /// own number, so that audio read from another place shows.
+    fn numbered_card() -> CaptureReader {
+        let (mut writer, reader) = buffer(4, 48_000, 65_536);
+        for block in 0..100i64 {
+            let samples: Vec<f32> = (0..480 * 4)
+                .map(|n| ((block * 480 * 4 + n) % 9_973) as f32 / 9_973.0 - 0.5)
+                .collect();
+            writer.write(&samples, block * 10_000_000);
+        }
+        reader
+    }
+
+    #[test]
+    fn a_source_stamped_as_sent_returns_the_frame_it_was_asked_for() {
+        let reader = numbered_card();
+        let model = ClockModel::fixed(0, 0);
+        let new = || CaptureSource::new(reader.clone(), 4, 48_000, &[2, 0], 25.0).unwrap();
+        let mut captured = new();
+        let mut sent = new().stamped(CaptureStamp::Sent);
+        let mut loudest = 0f32;
+        for packet in 0..400 {
+            let frame = 24_000 + packet * 48;
+            let (mut a, mut b) = ([0f32; 96], [0f32; 96]);
+            assert_eq!(captured.fill(frame, &model, &MEDIA, &mut a), frame - 1_200);
+            assert_eq!(sent.fill(frame, &model, &MEDIA, &mut b), frame);
+            assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits), "packet {packet}");
+            loudest = b.iter().fold(loudest, |p, s| p.max(s.abs()));
+        }
+        assert!(loudest > 0.4, "{loudest}");
+        assert_eq!(captured.take_margin_ms(), sent.take_margin_ms());
+        // A stream at another rate than the source's is silent, and stamped
+        // the same way.
+        let other = MediaClock {
+            sample_rate: 44_100,
+            offset: 0,
+        };
+        let mut samples = [1f32; 96];
+        assert_eq!(sent.fill(50_000, &model, &other, &mut samples), 50_000);
+        assert_eq!((samples, sent.mismatched_packets()), ([0.0; 96], 1));
+    }
+
+    #[test]
+    fn the_default_is_still_the_capture_time() {
+        assert_eq!(CaptureStamp::default(), CaptureStamp::Captured);
+        let model = ClockModel::fixed(0, 0);
+        let mut samples = [0f32; 48];
+        let new = || CaptureSource::new(four_level_card(), 4, 48_000, &[0], 25.0).unwrap();
+        for mut source in [new(), new().stamped(CaptureStamp::Captured)] {
+            let frame = source.fill(24_000, &model, &MEDIA, &mut samples);
+            assert_eq!(frame, 24_000 - 1_200);
+        }
     }
 
     #[test]
