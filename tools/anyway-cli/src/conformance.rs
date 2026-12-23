@@ -180,13 +180,11 @@ pub(crate) fn aes67_defaults_warning() -> String {
 
 /// Whether a better master must send Syncs to be followed
 /// ([`Election::needs_sync`]): by its row `ptp.sync-required`, once the
-/// registry has one that can be switched; until then not under `strict`,
-/// whatever else is set beside it.
-fn sync_needed(setting: &Setting, resolved: &Resolved) -> bool {
-    let (level, _) = setting
-        .standard(Standard::Ptp)
-        .unwrap_or_else(|| setting.global());
-    let by_level = level != Level::Strict;
+/// registry has one that can be switched; until then not while PTP is held
+/// to `strict`, by itself or by a standard that builds on it, whatever else
+/// is set beside it.
+fn sync_needed(resolved: &Resolved) -> bool {
+    let by_level = resolved.level(Standard::Ptp) != Level::Strict;
     Id::from_name(SYNC_REQUIRED).map_or(by_level, |id| by_level && resolved.is_on(id))
 }
 
@@ -229,7 +227,7 @@ pub(crate) fn choose(setting: &Setting, flags: Flags, given: bool) -> Result<Cho
             on("ptp.serve-hold"),
             on("ptp.two-worse-announces"),
         )
-        .with_sync_needed(sync_needed(setting, &resolved)),
+        .with_sync_needed(sync_needed(&resolved)),
         timestamp_mode: !on("st2110-10.tsmode"),
         stays: not_carried_out(&resolved, &CARRIED_OUT),
         sync_failure_report: !on("aes67.sync-fallback"),
@@ -289,6 +287,28 @@ mod tests {
         let expected = Election::new(false, true, false).with_sync_needed(false);
         assert_eq!(c.election, expected, "strict but for the one row");
         assert!(c.status_line().contains("active: ptp.serve-hold"));
+    }
+
+    /// PTP is strict too when a standard that builds on it is.
+    #[test]
+    fn a_better_master_needs_no_syncs_while_ptp_is_strict() {
+        for (text, needed) in [
+            ("anyway", true),
+            ("strict", false),
+            ("strict,ptp.serve-hold=on", false),
+            ("anyway,ptp=strict", false),
+            ("anyway,aes67=strict", false),
+            ("anyway,st2059-2=strict", false),
+            ("anyway,st2110-30=strict", false),
+        ] {
+            let resolved = resolve(
+                &setting(Some(text), false).unwrap(),
+                Product::Stream,
+                DepartureSet::EMPTY,
+            )
+            .unwrap();
+            assert_eq!(sync_needed(&resolved), needed, "{text}");
+        }
     }
 
     #[test]
