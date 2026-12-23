@@ -42,9 +42,14 @@ pub const MOST_CHANNELS: usize = 8;
 /// The least and the greatest shift, in frames: 1 ms, which the packet
 /// itself takes, and 500 ms.
 pub const SHIFT_FRAMES: std::ops::RangeInclusive<u32> = 48..=24_000;
-/// How long a stream may bring nothing and still be taken to be late, in
-/// frames: 100 ms. After that it has stopped.
+/// How long past the shift a stream may bring nothing and still be taken to
+/// be late, in frames: 100 ms. After that it has stopped, and its ring is
+/// not read until something new comes: 24.86 hours on, when the 32-bit
+/// timestamps come round, it would hold the right ones again, with the
+/// audio of the day before.
 const STOPPED_AFTER: i64 = 4_800;
+/// The ramps at the edges of audio that is not there: 1 ms.
+const RAMP: u32 = 48;
 /// Frames read at a time, into room on the stack.
 const CHUNK: usize = 48;
 
@@ -68,6 +73,50 @@ pub struct Tap {
     /// relay's frame when that last moved on.
     head: Option<u32>,
     head_moved: i64,
+    edge: Edge,
+}
+
+/// Softens the edges of missing audio, sample by sample: from the last
+/// sample sent down to nothing over 1 ms, and up again over the first
+/// millisecond of audio after it. Between them audio is untouched.
+#[derive(Clone, Copy)]
+struct Edge {
+    /// The last sample sent.
+    sent: f32,
+    /// Where the ramp down began, and how much of it is left.
+    from: f32,
+    falling: u32,
+    /// Frames of audio since some was missing, up to [`RAMP`].
+    risen: u32,
+}
+
+impl Edge {
+    const NONE: Edge = Edge {
+        sent: 0.0,
+        from: 0.0,
+        falling: 0,
+        risen: RAMP,
+    };
+
+    /// The sample to send for a frame: its audio, or `None`.
+    fn shape(&mut self, audio: Option<f32>) -> f32 {
+        if audio.is_none() && self.risen > 0 {
+            // The first one missing.
+            (self.from, self.falling, self.risen) = (self.sent, RAMP, 0);
+        }
+        self.falling = self.falling.saturating_sub(1);
+        let tail = self.from * self.falling as f32 / RAMP as f32;
+        self.sent = match audio {
+            Some(sample) if self.risen == RAMP => sample,
+            Some(sample) => {
+                self.risen += 1;
+                // The ramp down goes on under it, should it be that soon.
+                sample * (self.risen as f32 / RAMP as f32) + tail
+            }
+            None => tail,
+        };
+        self.sent
+    }
 }
 
 impl fmt::Debug for Tap {
@@ -95,6 +144,7 @@ impl Tap {
             channel,
             head: None,
             head_moved: 0,
+            edge: Edge::NONE,
         }
     }
 
@@ -125,36 +175,34 @@ impl Tap {
         if let Some(now) = self.anchor.try_read() {
             self.last = now;
         }
-        let frames = out.len().div_ceil(step);
         let head = self.ring.head();
         if head != self.head || self.head.is_none() {
             (self.head, self.head_moved) = (head, frame);
         }
-        let held = !self.last.playing
+        // Nothing new for longer than the shift could cover: the stream has
+        // stopped, until something new comes.
+        let stopped = frame - self.head_moved >= shift + STOPPED_AFTER;
+        let held = head.is_none()
+            || stopped
+            || !self.last.playing
             || !timed_by_ptp(self.began_by_ptp, self.timing.load(Ordering::Acquire))
             || self.anchor.asleep(&self.last);
-        if held || head.is_none() {
-            out.iter_mut().step_by(step).for_each(|s| *s = 0.0);
-            counts.not_held += frames as u64;
-            return;
-        }
-        // Nothing for a while: the stream has stopped, and no shift would
-        // have covered it.
-        let stopped = frame - self.head_moved >= STOPPED_AFTER;
         let from = ((frame - shift) as u32).wrapping_add(self.last.offset);
         let mut samples = [0.0f32; CHUNK];
-        let mut states = [FrameState::NotYet; CHUNK];
+        let mut states = [FrameState::NotHeld; CHUNK];
         for (n, part) in out.chunks_mut(CHUNK * step).enumerate() {
             let count = part.len().div_ceil(step);
-            let at = from.wrapping_add((n * CHUNK) as u32);
             let (samples, states) = (&mut samples[..count], &mut states[..count]);
-            self.ring
-                .read_channel(at, usize::from(self.channel), samples, states);
+            if !held {
+                let at = from.wrapping_add((n * CHUNK) as u32);
+                self.ring
+                    .read_channel(at, usize::from(self.channel), samples, states);
+            }
             for ((to, sample), state) in part.iter_mut().step_by(step).zip(samples).zip(states) {
-                *to = *sample;
+                let audio = (*state == FrameState::Audio).then_some(*sample);
+                *to = self.edge.shape(audio);
                 *match state {
                     FrameState::Audio => &mut counts.audio,
-                    FrameState::NotYet if stopped => &mut counts.not_held,
                     FrameState::NotYet => &mut counts.late,
                     FrameState::Lost => &mut counts.lost,
                     FrameState::NotHeld => &mut counts.not_held,
@@ -247,7 +295,9 @@ impl std::error::Error for RelayError {}
 
 /// What a relay's channel has sent since the start, in frames. Counted only
 /// while the channel has a tap, so the four together are the frames sent
-/// since it had one.
+/// since it had one. Each silence begins and ends with a ramp of 1 ms, the
+/// first from the last sample sent, the second over the first audio after
+/// it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct RelayCounts {
@@ -259,8 +309,8 @@ pub struct RelayCounts {
     /// Silent: never arrived, though later packets did.
     pub lost: u64,
     /// Silent for another reason: held for its timestamps or a sleep, not
-    /// timed by PTP, no packet yet or none for 100 ms, or older than the
-    /// ring holds.
+    /// timed by PTP, no packet yet or none for the shift and 100 ms, or
+    /// older than the ring holds.
     pub not_held: u64,
 }
 
@@ -461,10 +511,15 @@ impl RelaySource {
 
 impl PacketSource for RelaySource {
     /// The packet from media frame `frame`, and `frame`: the audio's own
-    /// timestamps plus the shift.
-    fn fill(&mut self, frame: i64, _: &ClockModel, _: &MediaClock, samples: &mut [f32]) -> i64 {
+    /// timestamps plus the shift. Silence for a stream it does not fit
+    /// ([`PacketSource::format`]), as far as that shows here.
+    fn fill(&mut self, frame: i64, _: &ClockModel, media: &MediaClock, samples: &mut [f32]) -> i64 {
         let changed = self.exchange();
         let step = self.taps.len();
+        if media.sample_rate != RELAY_RATE || !samples.len().is_multiple_of(step) {
+            samples.fill(0.0);
+            return frame;
+        }
         for channel in 0..step.min(samples.len()) {
             let out = &mut samples[channel..];
             let new = &mut self.taps[channel];
@@ -481,7 +536,7 @@ impl PacketSource for RelaySource {
             match new {
                 Some(new) => {
                     if let (true, Some(old)) = (stays, &old) {
-                        (new.head, new.head_moved) = (old.head, old.head_moved);
+                        (new.head, new.head_moved, new.edge) = (old.head, old.head_moved, old.edge);
                     }
                     new.read(frame, self.shift, out, step, &mut counts);
                 }
@@ -496,6 +551,10 @@ impl PacketSource for RelaySource {
             }
         }
         frame
+    }
+
+    fn format(&self) -> Option<(u32, u16)> {
+        Some((RELAY_RATE, self.taps.len() as u16))
     }
 }
 
@@ -624,17 +683,21 @@ mod tests {
         control.set(vec![Some(source.tap(0))]).unwrap();
         fill(&mut relay, 1_002_000 - PACKET as i64, 1);
         let before = control.counts()[0];
+        let mut other = 0;
         for n in 0..500 {
             let frame = 1_002_000 + n * PACKET as i64;
             arrive_until(&mut source, (frame + PACKET as i64) as f64);
             let out = fill(&mut relay, frame, 1);
             for (i, got) in out.iter().enumerate() {
                 let want = sample(frame + i as i64 - i64::from(shift), 0);
-                assert!(*got == want || *got == 0.0, "never another frame's");
+                other += u32::from(*got != want);
             }
         }
         let after = control.counts()[0];
         assert_eq!(total(&after) - total(&before), 500 * PACKET as u64);
+        if after.late == before.late {
+            assert_eq!(other, 0, "each frame the source's own");
+        }
         RelayCounts {
             audio: after.audio - before.audio,
             late: after.late - before.late,
@@ -684,10 +747,13 @@ mod tests {
                 43 => (40..=43).for_each(|k| source.arrives(k * packet)),
                 _ => source.arrives(n * packet),
             }
-            // Needs the packet before the one that has just come.
+            // Needs the packet before the one that has just come. Its own
+            // samples but where one is missing (and its ramp down) and in
+            // the one after (the ramp up); the first is the fade in.
             let out = fill(&mut relay, (n + 1) * packet, 1);
-            let silent = out.iter().all(|s| *s == 0.0);
-            assert_eq!(silent, [21, 41, 42].contains(&n), "packet {n}");
+            let its_own = (0..packet).all(|i| out[i as usize] == sample((n - 1) * packet + i, 0));
+            assert_eq!(its_own, ![1, 21, 22, 41, 42, 43].contains(&n), "packet {n}");
+            assert_eq!(out.iter().all(|s| *s == 0.0), n == 42, "packet {n}");
         }
         let counts = control.counts()[0];
         assert_eq!((counts.lost, counts.late, counts.not_held), (48, 96, 0));
@@ -707,7 +773,7 @@ mod tests {
         }
         let counts = control.counts()[0];
         assert_eq!((counts.audio, counts.lost), (48, 0));
-        assert!((4_700..=4_800).contains(&counts.late), "{counts:?}");
+        assert_eq!(counts.late, 4_800);
         assert_eq!(total(&counts), 48_000);
         // And before the first packet, it is not late either.
         let empty = Source::new(1, 0);
@@ -775,13 +841,15 @@ mod tests {
         assert_eq!(fill(&mut relay, 528, 1)[7], sample(528 + 7 - 96, 0));
         // The sender comes back with another offset.
         source.anchor.hold(100);
-        assert_eq!(fill(&mut relay, 576, 1), vec![0.0; PACKET]);
-        assert_eq!(control.counts()[0].not_held, 48);
+        assert_eq!(fill(&mut relay, 576, 1)[47], 0.0, "down over 1 ms");
+        assert_eq!(fill(&mut relay, 624, 1), vec![0.0; PACKET]);
+        assert_eq!(control.counts()[0].not_held, 96);
         source.offset = 5_000_000;
         source.anchor.reanchor(source.offset);
         for frame in (960..1_920).step_by(PACKET) {
             source.arrives(frame);
         }
+        fill(&mut relay, 1_392, 1);
         assert_eq!(fill(&mut relay, 1_440, 1)[7], sample(1_440 + 7 - 96, 0));
         // And one no longer timed by PTP is silent from the next packet.
         let timing: Arc<AtomicU8> = Arc::default();
@@ -795,8 +863,9 @@ mod tests {
         control.set(vec![Some(tap)]).unwrap();
         assert_eq!(fill(&mut relay, 1_488, 1)[7], sample(1_488 + 7 - 96, 0));
         timing.store(2, Ordering::Release);
-        assert_eq!(fill(&mut relay, 1_536, 1), vec![0.0; PACKET]);
-        assert_eq!(control.counts()[0].not_held, 96);
+        fill(&mut relay, 1_536, 1);
+        assert_eq!(fill(&mut relay, 1_584, 1), vec![0.0; PACKET]);
+        assert_eq!(control.counts()[0].not_held, 192);
     }
 
     #[test]
@@ -897,5 +966,116 @@ mod tests {
             no.to_string(),
             "the stream has 2 channels, and channel 3 was asked for"
         );
+    }
+
+    /// Found by review: 24.86 hours after a stream stopped, the 32-bit
+    /// timestamps came round and its last 0.34 s was sent again.
+    #[test]
+    fn a_stopped_stream_stays_silent_when_the_timestamps_come_round() {
+        let mut source = Source::new(1, 77);
+        for frame in (0..48_000).step_by(PACKET) {
+            source.arrives(frame);
+        }
+        let (mut relay, control) = relay(1, 384).unwrap();
+        control.set(vec![Some(source.tap(0))]).unwrap();
+        for frame in (48_000..60_000).step_by(PACKET) {
+            fill(&mut relay, frame, 1);
+        }
+        let round: i64 = 1 << 32;
+        let audio = control.counts()[0].audio;
+        for frame in (round - 9_600..round + 96_000).step_by(PACKET) {
+            assert_eq!(fill(&mut relay, frame, 1), [0.0; PACKET], "at {frame}");
+        }
+        // Set again meanwhile, as a change of another channel does.
+        control.set(vec![Some(source.tap(0))]).unwrap();
+        assert_eq!(fill(&mut relay, round + 30_000, 1), [0.0; PACKET]);
+        assert_eq!(control.counts()[0].audio, audio);
+        // Something new comes: heard again, after its ramp.
+        for frame in (round + 96_000..round + 97_000).step_by(PACKET) {
+            source.arrives(frame);
+        }
+        fill(&mut relay, round + 96_480, 1);
+        let out = fill(&mut relay, round + 96_528, 1);
+        assert_eq!(out[7], sample(round + 96_528 + 7 - 384, 0));
+    }
+
+    #[test]
+    fn a_stream_of_another_format_gets_silence() {
+        let mut source = Source::new(1, 0);
+        for frame in (0..9_600).step_by(PACKET) {
+            source.arrives(frame);
+        }
+        let (mut relay, control) = relay(2, 96).unwrap();
+        control.set(vec![Some(source.tap(0)), None]).unwrap();
+        fill(&mut relay, 480, 2);
+        assert_eq!(relay.format(), Some((48_000, 2)));
+        let media = MediaClock {
+            sample_rate: 96_000,
+            offset: 0,
+        };
+        let mut out = [9.0f32; 96 * 2];
+        relay.fill(960, &ClockModel::fixed(0, 0), &media, &mut out);
+        assert_eq!(out, [0.0; 96 * 2]);
+    }
+
+    /// The steps at a lost packet and at a stop are no greater than a ramp
+    /// over 1 ms makes them.
+    #[test]
+    fn the_edges_of_missing_audio_are_ramps() {
+        let tone = |frame: i64| (frame as f32 * 0.05).sin();
+        let mut source = Source::new(1, 3);
+        let (mut relay, control) = relay(1, 96).unwrap();
+        control.set(vec![Some(source.tap(0))]).unwrap();
+        let mut out = vec![];
+        for n in 0..300i64 {
+            // One lost, and a stop at 80; it comes back at 250.
+            if n != 50 && !(80..250).contains(&n) {
+                let samples: Vec<f32> = (0..48).map(|i| tone(n * 48 + i)).collect();
+                source.writer.put((n * 48 + 3) as u32, &samples);
+            }
+            out.extend(fill(&mut relay, (n + 1) * 48, 1));
+        }
+        let own = 0.05;
+        for (n, pair) in out[480..].windows(2).enumerate() {
+            let step = (pair[1] - pair[0]).abs();
+            assert!(step <= own + 1.0 / 48.0 + 1e-4, "{step} at {}", n + 480);
+        }
+        assert!(out[85 * 48..249 * 48].iter().all(|s| *s == 0.0));
+    }
+
+    /// A reader at the ring's tail while the writer laps it is never given
+    /// another frame's sample as audio.
+    #[test]
+    fn a_frame_overwritten_while_it_is_read_is_not_called_audio() {
+        let (mut writer, mut reader) = ring(1, 64);
+        let stop = Arc::new(AtomicBool::new(false));
+        let head = Arc::new(AtomicU64::new(0));
+        let (stopping, newest) = (stop.clone(), head.clone());
+        let writing = std::thread::spawn(move || {
+            let mut frame = 0i64;
+            while !stopping.load(Ordering::Relaxed) {
+                let samples: Vec<f32> = (0..4).map(|i| sample(frame + i, 0)).collect();
+                writer.put(frame as u32, &samples);
+                frame += 4;
+                newest.store(frame as u64, Ordering::Relaxed);
+            }
+        });
+        let (mut audio, mut wrong) = (0u64, 0u64);
+        let began = std::time::Instant::now();
+        while began.elapsed() < std::time::Duration::from_millis(1_500) {
+            let at = head.load(Ordering::Relaxed) as i64 - 60;
+            let (mut out, mut marks) = ([0.0; 8], [FrameState::NotYet; 8]);
+            if at < 0 {
+                continue;
+            }
+            reader.read_channel(at as u32, 0, &mut out, &mut marks);
+            for i in (0..8).filter(|i| marks[*i] == FrameState::Audio) {
+                audio += 1;
+                wrong += u64::from(out[i] != sample(at + i as i64, 0));
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        writing.join().unwrap();
+        assert_eq!(wrong, 0, "of {audio}");
     }
 }

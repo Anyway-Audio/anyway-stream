@@ -431,7 +431,7 @@ impl RingReader {
     ) {
         let shared = &*self.shared;
         let head = self.head_number().filter(|_| channel < shared.channels);
-        for (index, (sample, mark)) in out.iter_mut().zip(marks).enumerate() {
+        for (index, (sample, mark)) in out.iter_mut().zip(marks.iter_mut()).enumerate() {
             *sample = 0.0;
             let Some(head) = head else {
                 *mark = FrameState::NotYet;
@@ -455,6 +455,13 @@ impl RingReader {
                     FrameState::Lost
                 }
             };
+        }
+        // Reused by the writer while they were read, as in `read_into`.
+        let stale = shared.floor.load(ORDER).wrapping_sub(position) as i32;
+        if head.is_some() && stale > 0 {
+            let stale = (stale as usize).min(out.len()).min(marks.len());
+            out[..stale].fill(0.0);
+            marks[..stale].fill(FrameState::NotHeld);
         }
     }
 

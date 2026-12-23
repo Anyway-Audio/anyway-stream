@@ -145,6 +145,20 @@ fn a_received_stream_is_sent_on_with_its_samples_and_its_timestamps_shifted() {
     drop(by_itself);
 
     let second = Ipv4Addr::new(239, 69, 250, 222);
+    // A stream of other channels is refused, in words.
+    let mut wide = SendConfig::new("too wide", 4);
+    wide.destination = Some(Ipv4Addr::new(239, 69, 250, 223));
+    wide.port = 5271;
+    wide.domain = DOMAIN;
+    let model = ptp.clock().unwrap();
+    let wide = SendSession::open(Ipv4Addr::LOCALHOST, wide, Some(ptp.clone()), model).unwrap();
+    let refused = wide.accepts(&carried).unwrap_err().to_string();
+    assert!(
+        refused.contains("2 channels") && refused.contains("stream 4"),
+        "{refused}"
+    );
+    drop(wide);
+
     let (line, sent_on) = sending("the line", second, 2, &ptp, carried, &stop);
     let heard = receive(&line, Some(ptp.clone()));
     let mut reader = heard.reader();
@@ -171,9 +185,9 @@ fn a_received_stream_is_sent_on_with_its_samples_and_its_timestamps_shifted() {
     let counts = control.counts();
     eprintln!("{wrong} of 24,000 frames differ; {counts:?}");
     // A machine that holds a thread up for over 7 ms loses a packet or two,
-    // and says so: those are silent, never wrong.
-    let silent = audio.as_chunks::<2>().0.iter().filter(|r| **r == [0.0; 2]);
-    assert_eq!(wrong, silent.count());
+    // and says so: silence, with a ramp either side.
+    let missing = counts[0].late + counts[0].not_held;
+    assert!(wrong == 0 || missing > 0, "{wrong} wrong, and none missing");
     assert!(wrong < 2_400, "{wrong} frames without audio");
     assert_eq!(counts[0].lost, 0);
 

@@ -183,10 +183,14 @@ The shift is what the received packets are given to arrive. A packet is
 needed when the packet that carries its last sample on is due, so a
 source whose packets come 3 ms after their timestamps needs a shift of 3
 ms, wherever its packets start. What was not there in time is silence and
-is counted as late, apart from what never came.
+is counted as late, apart from what never came. A silence begins with a
+ramp down from the last sample and ends with a ramp up over the first
+audio after it, 1 ms each.
 
 A change of what a channel carries is a straight fade over one packet
-(1 ms) from the old to the new. A stream that stops, loses PTP or is held
+(1 ms) from the old to the new. The stream sent has to have the relay's
+channels and 48 kHz, or it is silence (`SendSession::accepts` says so
+beforehand). A stream that stops, loses PTP or is held
 for its timestamps is silence on its channels, and the stream sent goes
 on.
 
