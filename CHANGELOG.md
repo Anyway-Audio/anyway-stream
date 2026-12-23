@@ -11,37 +11,14 @@ and Anyway Card (the sound cards) on 2026-12-17. Entries below this note
 that name `paradiso`, `paradiso-proto` and the other old names were written
 under them and stay as written.
 
-## Anyway Stream 0.1.0-beta.10 (2026-12-23)
-
-`anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge` and
-`anyway-cli` 0.1.0-beta.10; the Mac card crates `anyway-card-layout`
-0.1.0-alpha.6 and `anyway-card` 0.1.0-alpha.7. This release requires Anyway
-Base's 0.1.0-beta.11 of its crates, or any later 0.1.
-
-Moving from 0.1.0-beta.9:
-
-- Under `--conformance strict`, a sender no longer sends a packet later
-  than 17 packet times (`aes67.late-burst`; the default is unchanged), and
-  the election weighs masters by their Announces alone. A standard made
-  strict by itself (`aes67=strict`) is taken.
-- The Mac card's memory goes to the console user's engine only: the card,
-  its plug-in and the engine must all come from this release (layout 3,
-  **Breaking** for the alpha card crates).
-- The statements for the other standards are in `docs/conformance/`.
-
-### Added: statements for six more standards
-
-- Statements for ST 2110-10:2022, ST 2110-30:2025, ST 2110-31:2022,
-  ST 2022-7:2019, IEEE 1588-2019 and ST 2059-2:2021 (as a follower), in
-  docs/conformance beside the one for AES67-2023. They are self-assessed:
-  no outside body has tested or certified anything here. A requirement
-  that only the code shows is answered "not verified", and one half kept
-  "partial", with the reason.
+## Unreleased
 
 ### Fixed: nobody on the network can make a stream go in fragments (Linux)
 
 `anyway-stream`, and so `send` and `card`.
 
+- With the DF bit no longer set by default, a router may cut a packet its
+  next link does not take, where it used to drop it.
 - Linux believed a message that says a link on the way takes less (ICMP
   type 3, code 4) from anybody who named the stream's addresses and ports:
   for ten minutes every larger packet went in fragments, which many
@@ -49,8 +26,6 @@ Moving from 0.1.0-beta.9:
   sends now go by their own interface's MTU and by nothing else, on every
   setting. **So a stream does not stop at such a message**, which AES67-2023
   6.1.2 says a sender should: nobody on the network may stop a show.
-- With the DF bit no longer set by default, a router may cut a packet its
-  next link does not take, where it used to drop it.
 - macOS and Windows: what they make of such a message has not been tried,
   and we know of no setting there against it for a stream that may go in
   fragments.
@@ -119,6 +94,33 @@ under IEEE 1588's own profiles, and the Pdelay_Req interval under ST 2059-2.
   They went once a second.
 - **Breaking** (library): `log_min_pdelay_req_interval` of `PtpConfig` and
   `ClockConfig` is an `Option<i8>`, `None` for the profile's default.
+
+## Anyway Stream 0.1.0-beta.10 (2026-12-23)
+
+`anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge` and
+`anyway-cli` 0.1.0-beta.10; the Mac card crates `anyway-card-layout`
+0.1.0-alpha.6 and `anyway-card` 0.1.0-alpha.7. This release requires Anyway
+Base's 0.1.0-beta.11 of its crates, or any later 0.1.
+
+Moving from 0.1.0-beta.9:
+
+- Under `--conformance strict`, a sender no longer sends a packet later
+  than 17 packet times (`aes67.late-burst`; the default is unchanged), and
+  the election weighs masters by their Announces alone. A standard made
+  strict by itself (`aes67=strict`) is taken.
+- The Mac card's memory goes to the console user's engine only: the card,
+  its plug-in and the engine must all come from this release (layout 3,
+  **Breaking** for the alpha card crates).
+- The statements for the other standards are in `docs/conformance/`.
+
+### Added: statements for six more standards
+
+- Statements for ST 2110-10:2022, ST 2110-30:2025, ST 2110-31:2022,
+  ST 2022-7:2019, IEEE 1588-2019 and ST 2059-2:2021 (as a follower), in
+  docs/conformance beside the one for AES67-2023. They are self-assessed:
+  no outside body has tested or certified anything here. A requirement
+  that only the code shows is answered "not verified", and one half kept
+  "partial", with the reason.
 
 ### Changed: the sends of `anyway card` are stamped when they are sent
 
