@@ -222,6 +222,14 @@ PipeWire's through the bridge).
   once, and the offset is not announced as valid.
 - **Added:** `OrdinaryClock::set_known_utc_offset`.
 
+### Fixed: a PTP-timed stream could stall while a sleep was being recorded
+
+- Where another thread is held up in the middle of noting that the machine
+  slept, the receiving thread waited for it anew with each packet. With no
+  real-time priority on a busy machine that stalled the stream: 1 packet of
+  500 was taken in half a second, on two processors shared with four busy
+  loops. It waits once now, a millisecond at most, and takes every packet.
+
 ### Fixed: links in the documents
 
 - `docs/COMMAND.md` and `anyway --help` pointed to
