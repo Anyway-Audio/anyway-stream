@@ -455,7 +455,8 @@ impl RingChannels {
     /// loss. The others are not touched. A channel let go of is silence at
     /// once, so let go of it only when it is played no more. Its memory
     /// goes to a channel added in the same call, or is freed before this
-    /// returns. Where a thread is at it for 5 ms it stays until the next
+    /// returns. Where a thread is at it for 5 ms (or for one sleep of the
+    /// system's, if that is longer, as on Windows) it stays until the next
     /// call, or until [`RingChannels::bytes`] is read. The
     /// 5 ms are for each such channel, one after another: a call takes
     /// microseconds to a few milliseconds, and longer on a machine so busy
@@ -2318,11 +2319,11 @@ mod tests {
         // with few cores these threads leave the asking one little.
         while began.elapsed() < Duration::from_millis(1_500) || asked.load(ORDER) <= 100 {
             let ran = began.elapsed();
-            assert!(
-                ran < Duration::from_secs(60),
-                "{} turns in {ran:?}",
-                asked.load(ORDER)
-            );
+            if ran >= Duration::from_secs(60) {
+                // The other threads end too, not to slow the tests after.
+                done.store(true, ORDER);
+                panic!("{} turns in {ran:?}", asked.load(ORDER));
+            }
             // Now and then out of order, and now and then a jump.
             if at & 7 == 3 {
                 writer.put(at.wrapping_add(48), &packet);
