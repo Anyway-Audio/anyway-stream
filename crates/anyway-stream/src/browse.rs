@@ -286,7 +286,10 @@ impl Browser {
         self.directory.set_limits(limits);
     }
 
-    /// Why RAVENNA sessions are not being looked for, when SAP still is.
+    /// Why RAVENNA sessions are not being looked for now: the multicast DNS
+    /// browser could not start (SAP still is looked for), or there is no way
+    /// to the DNS server. The latter may change with each
+    /// [`Browser::poll`]: it is asked again until it can be.
     pub fn ravenna_unavailable(&self) -> Option<&str> {
         self.ravenna_unavailable.as_deref()
     }
@@ -361,6 +364,12 @@ impl Browser {
                     events.push(StreamEvent::ravenna_lost(&name, address));
                 }
             }
+            RavennaEvent::ServerUnreachable { server, error } => {
+                self.ravenna_unavailable = Some(format!(
+                    "the DNS server {server} cannot be reached ({error}); it is asked again"
+                ));
+            }
+            RavennaEvent::ServerReachable { .. } => self.ravenna_unavailable = None,
         }
     }
 

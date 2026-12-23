@@ -48,6 +48,10 @@ a DNS server; browsing by multicast DNS is not concerned).
   What a server adds of its own accord is asked for now.
 - One question about a name is open at a time, and at most 16 in all; one
   that is not answered is asked again after 2 s, 1 s before.
+- No way to the server is said now (`RavennaEvent::ServerUnreachable`, then
+  `ServerReachable`; `Browser::ravenna_unavailable`; the command line prints
+  it once). As before, the browser starts without one and goes on asking, so
+  that a computer that starts before its network finds its streams later.
 - DNSSEC is not checked: somebody who sees the questions can still forge the
   answers.
 

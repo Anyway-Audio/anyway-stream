@@ -224,7 +224,6 @@ fn listen_sessions(
             return heard;
         }
     };
-    heard.ravenna_unavailable = browser.ravenna_unavailable().map(str::to_string);
     let done = stop_at(start, seconds);
     let mut events = Vec::new();
     while !done() {
@@ -268,6 +267,7 @@ fn listen_sessions(
             }
         }
     }
+    heard.ravenna_unavailable = browser.ravenna_unavailable().map(str::to_string);
     heard
 }
 

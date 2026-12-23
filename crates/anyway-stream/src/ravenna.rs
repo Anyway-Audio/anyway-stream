@@ -995,6 +995,22 @@ pub enum RavennaEvent {
         /// The device's address.
         address: Ipv4Addr,
     },
+    /// There is no way to the DNS server now: the network is not up yet, or
+    /// has gone. Said once, until there is one again. The browser goes on
+    /// asking, and finds what is there when it can. (A server that is
+    /// reached and says nothing is not told apart here.)
+    ServerUnreachable {
+        /// The server.
+        server: SocketAddrV4,
+        /// What the system says.
+        error: String,
+    },
+    /// After [`ServerUnreachable`](Self::ServerUnreachable): questions go
+    /// out again.
+    ServerReachable {
+        /// The server.
+        server: SocketAddrV4,
+    },
 }
 
 /// How long one attempt to fetch a session's description may take. Its
@@ -1065,10 +1081,13 @@ impl RavennaBrowser {
     /// Browses `domain` by asking the DNS `server` that holds its records.
     /// Nothing is sent to a multicast group: every question goes to the
     /// server, and every description is fetched from its device.
+    ///
+    /// It starts without a way to the server too, and asks until there is
+    /// one: see [`RavennaEvent::ServerUnreachable`].
     pub fn start_with_server(server: SocketAddrV4, domain: &str) -> io::Result<Self> {
-        // (So that a system without sockets, or without a way there, is said
-        // at once.)
-        drop(question_socket(server)?);
+        // No way there yet is no error: a computer may start before its
+        // network. One without sockets is.
+        drop(UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?);
         Self::run(server, Browser::in_domain(domain))
     }
 
@@ -1121,6 +1140,8 @@ impl RavennaBrowser {
         std::thread::Builder::new()
             .name("ravenna-browse".into())
             .spawn(move || {
+                let told = sender.clone();
+                let mut reachable = true;
                 let mut sessions = Sessions::new(sender);
                 let fetcher = Fetcher::new(Arc::new(describe_session));
                 let mut own_read_ns = i64::MIN;
@@ -1141,10 +1162,19 @@ impl RavennaBrowser {
                     for query in browser.poll(now) {
                         // (One that cannot be sent is asked again, as one
                         // that is not answered.)
-                        let Ok(socket) = question_socket(to) else {
-                            continue;
-                        };
-                        let _ = socket.send(&query);
+                        let sent = question_socket(to)
+                            .and_then(|socket| socket.send(&query).map(|_| socket));
+                        if sent.is_ok() != reachable {
+                            reachable = sent.is_ok();
+                            let _ = told.send(match &sent {
+                                Ok(_) => RavennaEvent::ServerReachable { server: to },
+                                Err(error) => RavennaEvent::ServerUnreachable {
+                                    server: to,
+                                    error: error.to_string(),
+                                },
+                            });
+                        }
+                        let Ok(socket) = sent else { continue };
                         asked.push(Asked {
                             socket,
                             query,

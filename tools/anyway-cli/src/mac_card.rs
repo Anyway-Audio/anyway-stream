@@ -427,6 +427,7 @@ fn main_loop(
     // Whether each receive's name was said to name more than one stream.
     let mut told_ambiguous = vec![false; streams.feeds.len()];
     let mut told_refused = false;
+    let mut told_unavailable = matches!(&browser, Some(b) if b.ravenna_unavailable().is_some());
     while !crate::stopped() && local_now_ns() < until {
         if let Some(stopped) = say_events(bridge, streams, &mut said) {
             return Err(stopped.into());
@@ -434,6 +435,7 @@ fn main_loop(
         match &mut browser {
             Some(browser) => {
                 browser.poll(&mut events)?;
+                crate::say_unavailable(browser, &mut told_unavailable);
                 events.clear();
                 let each = streams
                     .feeds

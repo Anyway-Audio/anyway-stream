@@ -754,6 +754,14 @@ jobs:
         run: scripts/wire-marking.sh --sudo
       - name: Packets larger than a link takes
         run: scripts/path-mtu.sh --sudo
+      # A computer that starts before its network: the DNS server's way
+      # comes up while the browser is asking. About 15 s.
+      - name: RAVENNA through a DNS server, the network up after the start
+        run: |
+          test=$(cargo test -p anyway-stream --test ravenna_dns_late --no-run --message-format=json \
+            | jq -r 'select(.target.name? == "ravenna_dns_late") | .executable // empty')
+          sudo unshare -n "$test" --ignored --nocapture --exact \
+            a_browser_started_before_its_network_finds_its_session
 
   # The SDP of every shape of stream the library sends (AES67 L16 and L24,
   # each channel count and packet time, 44.1 and 96 kHz, the ST 2110-30

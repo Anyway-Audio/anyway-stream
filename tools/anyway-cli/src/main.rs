@@ -1932,6 +1932,7 @@ fn wait_for_lock(ptp: &PtpService, seconds: u64) -> Option<ClockModel> {
 
 fn discover(interface: Ipv4Addr, seconds: u64, lookup: &Lookup) -> Result<()> {
     let mut browser = start_browser(interface, lookup)?;
+    let mut told = browser.ravenna_unavailable().is_some();
     match lookup {
         Lookup::Multicast => {
             eprintln!("Listening for SAP announcements and RAVENNA sessions for {seconds} s...")
@@ -1948,6 +1949,7 @@ fn discover(interface: Ipv4Addr, seconds: u64, lookup: &Lookup) -> Result<()> {
     let until = until(Some(seconds));
     while running(until) {
         browser.poll(&mut events)?;
+        say_unavailable(&browser, &mut told);
         for event in events.drain(..) {
             // A stream sent twice (ST 2022-7) is one line, its first leg's,
             // naming the others.
@@ -2016,10 +2018,19 @@ fn count_ravenna(held: &mut Vec<SessionKey>, key: SessionKey, found: bool) {
 /// looked for (streams announced over SAP are still found without that).
 fn start_browser(interface: Ipv4Addr, lookup: &Lookup) -> Result<Browser> {
     let browser = Browser::start(interface, lookup)?;
-    if let Some(error) = browser.ravenna_unavailable() {
-        eprintln!("Not looking for RAVENNA sessions: {error}");
-    }
+    say_unavailable(&browser, &mut false);
     Ok(browser)
+}
+
+/// Says once that RAVENNA sessions cannot be looked for, and when they can
+/// again: a way to the DNS server may come and go while a program runs.
+fn say_unavailable(browser: &Browser, told: &mut bool) {
+    match browser.ravenna_unavailable() {
+        Some(error) if !*told => eprintln!("Not looking for RAVENNA sessions: {error}"),
+        None if *told => eprintln!("Looking for RAVENNA sessions."),
+        _ => {}
+    }
+    *told = browser.ravenna_unavailable().is_some();
 }
 
 /// Looks for streams until one is named like `text`; with where its
@@ -2100,6 +2111,7 @@ fn find_stream(
     lookup: &Lookup,
 ) -> Result<(StreamInfo, StreamDescription, String)> {
     let mut browser = start_browser(interface, lookup)?;
+    let mut told = browser.ravenna_unavailable().is_some();
     let mut events = Vec::new();
     eprintln!(
         "Looking for a stream named like \"{}\" (up to 35 s)...",
@@ -2108,6 +2120,7 @@ fn find_stream(
     let until = deadline(Some(35));
     while !stopped() && local_now_ns() < until {
         browser.poll(&mut events)?;
+        say_unavailable(&browser, &mut told);
         events.clear();
         // Exactly one, or an exact name; never the first of several.
         match browser.choose_with_description(text) {
