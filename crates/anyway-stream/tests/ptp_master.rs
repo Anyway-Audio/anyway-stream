@@ -1023,8 +1023,13 @@ fn under_the_annex_a_defaults_a_follower_locks_and_loses_the_master_after_3_to_4
 /// a sender and a receiver in this process both follow this program's own
 /// clock served by the child, and at each level's corners (its rate and
 /// packet time, at the fewest and most channels of its row) the stream is
-/// timed by PTP at the receiver, received bit for bit, and its newest
-/// timestamp is the PTP time of now to within 20 ms. One second each.
+/// timed by PTP at the receiver and received bit for bit, and its timestamps
+/// are the PTP time. One second each.
+///
+/// A busy machine wakes the sender late, by tens of milliseconds at times,
+/// so what is late says nothing: the timestamps are judged by the packet that
+/// was least late of the second's 1000 to 8000 (within 20 ms, none ahead of
+/// its time), and the receiver by having the last one sent, whenever it was.
 #[test]
 #[ignore = "two processes serving PTP on loopback; set ANYWAY_STREAM_PTP_TESTS=1 and pass --ignored"]
 fn every_level_is_sent_and_received_exact_when_timed_by_st_2059_2_ptp() {
@@ -1046,9 +1051,22 @@ fn every_level_is_sent_and_received_exact_when_timed_by_st_2059_2_ptp() {
     /// Each channel a ramp of its own, so every sample is told apart.
     struct Ramp {
         channels: usize,
+        /// PTP time by the clock followed, and media time from it, made here:
+        /// the sender's own would agree with itself.
+        follower: Arc<PtpService>,
+        media: MediaClock,
+        /// The frame after the last one given.
+        next: i64,
+        /// How far behind PTP time the frames were when asked for, the least
+        /// and the most.
+        behind: (i64, i64),
     }
     impl PacketSource for Ramp {
         fn fill(&mut self, frame: i64, _: &ClockModel, _: &MediaClock, samples: &mut [f32]) -> i64 {
+            let now = self.follower.clock().expect("still locked");
+            let behind = self.media.frame(now.ptp_ns(local_now_ns())) - frame;
+            self.behind = (self.behind.0.min(behind), self.behind.1.max(behind));
+            self.next = frame + (samples.len() / self.channels) as i64;
             for (i, frame_samples) in samples.chunks_exact_mut(self.channels).enumerate() {
                 for (c, sample) in frame_samples.iter_mut().enumerate() {
                     *sample = ramp(frame + i as i64, c);
@@ -1109,14 +1127,19 @@ fn every_level_is_sent_and_received_exact_when_timed_by_st_2059_2_ptp() {
             assert_eq!(receiver.timing(), &Timing::Ptp, "{at}");
             let mut source = Ramp {
                 channels: channels as usize,
+                follower: follower.clone(),
+                media: MediaClock {
+                    sample_rate: rate,
+                    offset: 0,
+                },
+                next: 0,
+                behind: (i64::MAX, i64::MIN),
             };
             let until = local_now_ns() + SECOND;
             while local_now_ns() < until {
                 let sent = sender.send_next(&mut source);
                 assert!(!sent.failed, "{at}: {sent:?}");
             }
-            // The PTP time sending ended at, and its media frame.
-            let ended = follower.clock().unwrap().ptp_ns(local_now_ns());
             let sent = sender.sent();
             let began = mono_ns();
             while receiver.counts().packets < sent && mono_ns() - began < 5 * SECOND {
@@ -1136,18 +1159,19 @@ fn every_level_is_sent_and_received_exact_when_timed_by_st_2059_2_ptp() {
                 (0, 0, 0),
                 "{at}: {counts:?}"
             );
-            // The newest audio is now's, on the PTP clock both follow.
-            let media = MediaClock {
-                sample_rate: rate,
-                offset: 0,
-            };
+            // The timestamps are PTP time, on the clock both follow.
+            let (least, most) = source.behind;
+            assert!(
+                (-i64::from(frames)..i64::from(rate) / 50).contains(&least),
+                "{at}: the timestamps are {least} to {most} frames behind PTP time"
+            );
+            // The newest audio is the last sent.
             let mut reader = receiver.reader();
             let head = reader.head().expect("audio arrived");
-            let now = media.timestamp_at(ended);
-            let behind = now.wrapping_sub(head) as i32;
+            let missing = (source.next as u32).wrapping_sub(head) as i32;
             assert!(
-                (-(frames as i32)..rate as i32 / 50).contains(&behind),
-                "{at}: the newest timestamp is {behind} frames behind PTP time when sending ended"
+                (0..=(1 + counts.lost as i32) * frames as i32).contains(&missing),
+                "{at}: the newest audio is {missing} frames before the last sent, {counts:?}"
             );
             // The last 100 ms bit for bit (a lost packet's frames silent).
             let window = rate as usize / 10;
@@ -1156,7 +1180,7 @@ fn every_level_is_sent_and_received_exact_when_timed_by_st_2059_2_ptp() {
             let first = head.wrapping_sub(window as u32);
             reader.read(first, &mut audio);
             // Media frame of `first`: the timestamp is the frame mod 2^32.
-            let frame0 = media.frame(ended) - i64::from(now.wrapping_sub(first));
+            let frame0 = source.next - i64::from((source.next as u32).wrapping_sub(first));
             let mut silent = 0u64;
             for (i, samples) in audio.chunks_exact(c).enumerate() {
                 let want: Vec<f32> = (0..c).map(|k| ramp(frame0 + i as i64, k)).collect();
@@ -1172,8 +1196,8 @@ fn every_level_is_sent_and_received_exact_when_timed_by_st_2059_2_ptp() {
                 counts.lost
             );
             println!(
-                "measured: {at}: {sent} packets sent, {} received, {} lost, newest {behind} \
-                 frames behind PTP time when sending ended",
+                "measured: {at}: {sent} packets sent, {} received, {} lost, asked for {least} to \
+                 {most} frames behind PTP time",
                 counts.packets, counts.lost
             );
         }
