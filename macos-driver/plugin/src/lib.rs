@@ -7,6 +7,7 @@
 #![allow(clippy::missing_safety_doc, clippy::too_many_arguments)]
 
 pub mod abi;
+mod access;
 pub mod io;
 pub mod props;
 pub mod shm;
@@ -14,7 +15,8 @@ pub mod state;
 mod ticker;
 
 use abi::*;
-use props::{Val, DEVICE, PLUGIN, SEL_NAMES, STREAM_OUT};
+use anyway_card_layout::NONCE_BYTES;
+use props::{Val, DEVICE, PLUGIN, SEL_ACCESS, SEL_NAMES, STREAM_OUT};
 use std::ffi::c_void;
 
 const NO_ERROR: OSStatus = 0;
@@ -23,6 +25,8 @@ const BAD_OBJECT: OSStatus = fcc(b"!obj") as i32;
 const BAD_SIZE: OSStatus = fcc(b"!siz") as i32;
 const UNSUPPORTED: OSStatus = fcc(b"unop") as i32;
 const ILLEGAL_OPERATION: OSStatus = fcc(b"nope") as i32;
+/// kAudioDevicePermissionsError: the program may not change the card.
+const NO_PERMISSION: OSStatus = fcc(b"!hog") as i32;
 const E_POINTER: i32 = 0x8000_0003u32 as i32;
 const E_NOINTERFACE: i32 = 0x8000_0004u32 as i32;
 
@@ -76,10 +80,84 @@ pub unsafe extern "C" fn AnywayCard_Create(
     driver_ref()
 }
 
-/// The shared memory name the next Initialize uses (default `SHM_NAME`).
+/// What the next Initialize's memory names start with.
+#[cfg(feature = "test-hooks")]
 #[doc(hidden)]
-pub fn set_region_name_for_tests(name: &str) {
-    state::set_region_name(name);
+pub fn set_region_prefix_for_tests(prefix: &str) {
+    state::set_region_name(prefix);
+}
+
+/// The fixed name of earlier plug-ins, as a test stands it in.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn set_legacy_name_for_tests(name: &str) {
+    state::set_legacy_name(name);
+}
+
+/// The console user's uid as the plug-in sees it: Some(x) in place of the
+/// system's answer, None for the system's.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn set_console_uid_for_tests(uid: Option<Option<u32>>) {
+    access::set_test_console(uid);
+}
+
+/// Looks for a console change now, as the ticker does at each wake.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn check_console_for_tests() {
+    state::check_console_now();
+}
+
+/// As configd's notification that the console user changed.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn console_notified_for_tests() {
+    state::console_notified();
+}
+
+/// The next `n` attempts to share the card's memory fail. Not changed by
+/// a reset, so it can be set for the next Initialize.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn fail_shares_for_tests(n: u32) {
+    state::fail_shares(n);
+}
+
+/// The wait before the next attempt to share the memory again, while it
+/// is private; None when shared.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn share_retry_for_tests() -> Option<std::time::Duration> {
+    state::share_retry()
+}
+
+/// Makes the next attempt to share the memory again now.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn retry_share_now_for_tests() {
+    state::retry_share_now();
+}
+
+/// Old memory kept mapped after a rotation, still in use then.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn retired_for_tests() -> usize {
+    state::retired()
+}
+
+/// Holds the region as an unfinished IO call would, until dropped.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn hold_region_for_tests() -> Option<state::RegionRef> {
+    state::region()
+}
+
+/// The lines the plug-in logged since the process began.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn log_lines_for_tests() -> Vec<String> {
+    access::test_log()
 }
 
 /// Takes the clock as a GetZeroTimeStamp in progress would, so calls
@@ -135,11 +213,55 @@ pub fn clock_waiters_for_tests() -> u64 {
     io::CLAIM_WAITERS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// The next Initialize cannot start its ticker thread, as if refused.
+/// No ticker thread can start (at Initialize, or started again), as if
+/// refused, until `allow_ticker_spawn_for_tests`. Not changed by a reset.
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub fn refuse_ticker_spawn_for_tests() {
     ticker::refuse_next_spawn();
+}
+
+/// Each console lookup moves the fake host clock (`set_host_clock_for_tests`)
+/// on by `delay`, as a configd that takes that long to answer (None: no
+/// delay). Cleared by a reset.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn set_console_lookup_delay_for_tests(delay: Option<std::time::Duration>) {
+    let ticks = delay.map_or(0, |d| {
+        (d.as_secs_f64() * abi::host_ticks_per_second()) as u64
+    });
+    access::set_test_lookup_delay(ticks);
+}
+
+/// Each console lookup blocks for `block` of real time, as a configd that
+/// does not answer (None: no block). Cleared by a reset.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn set_console_lookup_block_for_tests(block: Option<std::time::Duration>) {
+    access::set_test_lookup_block(block.map_or(0, |d| d.as_nanos() as u64));
+}
+
+/// The strict timer is dead (never armed) while `dead`; the ticker's own
+/// wait then wakes it. Not changed by a reset.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn set_dead_timer_for_tests(dead: bool) {
+    ticker::set_dead_timer(dead);
+}
+
+/// The ticker thread runs but neither steps the clock nor looks while
+/// `stalled`. Not changed by a reset.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn stall_ticker_for_tests(stalled: bool) {
+    ticker::set_stalled(stalled);
+}
+
+/// Ticker threads can start again.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn allow_ticker_spawn_for_tests() {
+    ticker::allow_spawn();
 }
 
 /// The running ticker panics at its next wake.
@@ -147,6 +269,15 @@ pub fn refuse_ticker_spawn_for_tests() {
 #[doc(hidden)]
 pub fn panic_ticker_for_tests() {
     ticker::panic_at_next_wake();
+}
+
+/// As if the plug-in's process ended: its state goes, its shared memory
+/// and the object holding the old fixed name stay as they were. The next
+/// Initialize is a new start.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn forget_state_for_tests() {
+    state::forget();
 }
 
 /// Forget everything, so the next Initialize starts fresh.
@@ -229,6 +360,17 @@ unsafe fn uid_qualifier(a: &Addr, qsize: u32, qual: *const c_void) -> Option<Str
         .flatten()
 }
 
+/// The nonce a pdAc request carries as its qualifier: a CFData of exactly
+/// NONCE_BYTES. None for anything else.
+unsafe fn nonce_qualifier(qsize: u32, qual: *const c_void) -> Option<[u8; NONCE_BYTES]> {
+    if qsize as usize != size_of::<*const c_void>() || qual.is_null() {
+        return None;
+    }
+    data_of(*(qual as *const *const c_void), NONCE_BYTES)?
+        .try_into()
+        .ok()
+}
+
 unsafe extern "C" fn has_property(_d: Drv, obj: u32, _pid: i32, a: *const Addr) -> Bool {
     if a.is_null() {
         return 0;
@@ -278,7 +420,7 @@ unsafe extern "C" fn get_size(
 unsafe extern "C" fn get_data(
     _d: Drv,
     obj: u32,
-    _pid: i32,
+    pid: i32,
     a: *const Addr,
     qsize: u32,
     qual: *const c_void,
@@ -291,6 +433,20 @@ unsafe extern "C" fn get_data(
     }
     if a.is_null() || out_size.is_null() {
         return UNKNOWN_PROPERTY;
+    }
+    if obj == DEVICE && (*a).sel == SEL_ACCESS {
+        if (in_size as usize) < size_of::<*const c_void>() {
+            return BAD_SIZE;
+        }
+        if out.is_null() {
+            return UNKNOWN_PROPERTY;
+        }
+        // Who asks is what the HAL says (inClientProcessID), never anything
+        // in the qualifier or the data; the qualifier only pads the answer.
+        let padded = state::access_padded(pid, nonce_qualifier(qsize, qual).as_ref());
+        *(out as *mut *const c_void) = cfdata(&padded);
+        *out_size = size_of::<*const c_void>() as u32;
+        return NO_ERROR;
     }
     let q = uid_qualifier(&*a, qsize, qual);
     match props::value(obj, &*a, q.as_deref(), &state::snapshot(&*a)) {
@@ -326,7 +482,7 @@ unsafe extern "C" fn get_data(
 unsafe extern "C" fn set_data(
     _d: Drv,
     obj: u32,
-    _pid: i32,
+    pid: i32,
     a: *const Addr,
     _qsize: u32,
     _qual: *const c_void,
@@ -340,6 +496,11 @@ unsafe extern "C" fn set_data(
         return UNKNOWN_PROPERTY;
     }
     if props::settable(obj, &*a) {
+        // Only the console user's programs change the card, as only they
+        // are given its memory; who asks is the HAL's pid.
+        if !state::may_set(pid) {
+            return NO_PERMISSION;
+        }
         // The channel counts as a CFString "in,out", or the channel names.
         if (in_size as usize) < size_of::<*const c_void>() || data.is_null() {
             return BAD_SIZE;

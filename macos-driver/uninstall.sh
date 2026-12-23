@@ -35,6 +35,9 @@
 # says what to do with it. It refuses, and
 # changes nothing, if /Library/Audio/Plug-Ins or its HAL folder is a
 # symbolic link.
+#
+# It removes no shared memory: the memory the plug-in left (about 17 MB)
+# stays until the Mac restarts, and it says so.
 CDPATH=
 set -e
 HERE="$(cd "$(/usr/bin/dirname "$0")" && pwd)"
@@ -63,6 +66,7 @@ fi
 if ! /usr/bin/killall coreaudiod; then
     echo "WARNING: Core Audio was not restarted (killall coreaudiod failed): the driver is removed but may still be loaded. Run: sudo /usr/bin/killall coreaudiod (if that does nothing: sudo /usr/bin/killall -9 coreaudiod)" >&2
 fi
+echo "the card's shared memory (about 17 MB) stays until the Mac restarts"
 if [ -e "$SAVED" ] || [ -L "$SAVED" ]; then
     if [ -f "$PUTBACK_SH" ] && [ ! -L "$PUTBACK_SH" ]; then
         echo "left $SAVED (the driver install.sh replaced) in place; to install it again: sudo /bin/sh $PUTBACK_SH; to remove it and that file: sudo /bin/rm -rf $SAVED $PUTBACK_SH"
