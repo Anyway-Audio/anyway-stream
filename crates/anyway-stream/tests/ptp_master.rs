@@ -1051,6 +1051,10 @@ fn every_level_is_sent_and_received_exact_when_timed_by_st_2059_2_ptp() {
     /// Each channel a ramp of its own, so every sample is told apart.
     struct Ramp {
         channels: usize,
+        /// PTP time by the clock followed, and media time from it, made here:
+        /// the sender's own would agree with itself.
+        follower: Arc<PtpService>,
+        media: MediaClock,
         /// The frame after the last one given.
         next: i64,
         /// How far behind PTP time the frames were when asked for, the least
@@ -1058,14 +1062,9 @@ fn every_level_is_sent_and_received_exact_when_timed_by_st_2059_2_ptp() {
         behind: (i64, i64),
     }
     impl PacketSource for Ramp {
-        fn fill(
-            &mut self,
-            frame: i64,
-            model: &ClockModel,
-            media: &MediaClock,
-            samples: &mut [f32],
-        ) -> i64 {
-            let behind = media.frame(model.ptp_ns(local_now_ns())) - frame;
+        fn fill(&mut self, frame: i64, _: &ClockModel, _: &MediaClock, samples: &mut [f32]) -> i64 {
+            let now = self.follower.clock().expect("still locked");
+            let behind = self.media.frame(now.ptp_ns(local_now_ns())) - frame;
             self.behind = (self.behind.0.min(behind), self.behind.1.max(behind));
             self.next = frame + (samples.len() / self.channels) as i64;
             for (i, frame_samples) in samples.chunks_exact_mut(self.channels).enumerate() {
@@ -1128,6 +1127,11 @@ fn every_level_is_sent_and_received_exact_when_timed_by_st_2059_2_ptp() {
             assert_eq!(receiver.timing(), &Timing::Ptp, "{at}");
             let mut source = Ramp {
                 channels: channels as usize,
+                follower: follower.clone(),
+                media: MediaClock {
+                    sample_rate: rate,
+                    offset: 0,
+                },
                 next: 0,
                 behind: (i64::MAX, i64::MIN),
             };
