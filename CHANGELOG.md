@@ -13,6 +13,16 @@ under them and stay as written.
 
 ## Unreleased
 
+### Added: levels
+
+- `anyway_stream::levels`: the peak and the mean square
+  of each channel of the audio a thread handles, measured on that thread
+  while somebody holds a `LevelWatch` and at no other time. On the audio
+  thread it allocates nothing, takes no lock and makes no system call; with
+  nobody watching it loads one flag a block. `anyway-stream-audio`:
+  `Output::levels` gives those of what the card is given, by output, after
+  the guard. Nothing else changes: an output nobody watches plays as before.
+
 ### Added: whether an interface has a link
 
 - `anyway-stream`: `link::link_up(address)` and
