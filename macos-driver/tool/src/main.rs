@@ -27,7 +27,7 @@ const USAGE: &str = "usage:
   anyway-card meter                (read-only: works beside another program that owns the card)
   anyway-card loop
   anyway-card clock <ppm, -1000 to 1000>
-  anyway-card forget-memory        (as root, after an uninstall: removes the memory the plug-in left)";
+  anyway-card forget-memory        (as _coreaudiod or root, after an uninstall: removes the memory the plug-in left)";
 
 /// Most frames one pass of the loop handles; a longer stall catches up over
 /// several passes.

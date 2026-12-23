@@ -153,8 +153,10 @@ impl LogLimit {
     }
 }
 
-/// The uid of the user at the Mac's screen; None when it cannot be found.
-/// The login window reads as uid 0, which the gate refuses.
+/// The uid of the user at the Mac's screen; None when it cannot be found
+/// (a failed lookup: no news). The login window, and configd answering
+/// that nobody is at the screen, read as uid 0: another user, which the
+/// gate refuses and which closes the card at once.
 pub fn console_uid() -> Option<u32> {
     #[cfg(feature = "test-hooks")]
     {
@@ -196,7 +198,31 @@ pub fn set_test_lookup_delay(ticks: u64) {
 /// SCDynamicStoreCopyConsoleUser (configd, which Core Audio's sandbox lets
 /// it reach), else the owner of /dev/console.
 pub fn system_console_uid() -> Option<u32> {
-    configd_console_uid().or_else(dev_console_uid)
+    console_from(configd_console(), dev_console_uid)
+}
+
+/// What configd said of the console user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Configd {
+    /// A user, by uid (the login window's 0 too).
+    User(u32),
+    /// Nobody: configd answered that there is no console user.
+    Nobody,
+    /// The lookup failed: configd did not answer.
+    Failed,
+}
+
+/// The console uid from configd's answer, `dev` (the owner of
+/// /dev/console) asked only when configd's lookup failed. None only when
+/// both failed: no news.
+pub(crate) fn console_from(configd: Configd, dev: impl FnOnce() -> Option<u32>) -> Option<u32> {
+    match configd {
+        Configd::User(uid) => Some(uid),
+        // An answer, not a failure: nobody is at the screen. As the login
+        // window, uid 0: a departure, which closes and rotates at once.
+        Configd::Nobody => Some(0),
+        Configd::Failed => dev(),
+    }
 }
 
 type Cf = *const c_void;
@@ -212,6 +238,7 @@ extern "C" {
         context: *mut c_void,
     ) -> Cf;
     fn SCDynamicStoreKeyCreateConsoleUser(alloc: Cf) -> Cf;
+    fn SCError() -> i32;
     fn SCDynamicStoreSetNotificationKeys(store: Cf, keys: Cf, patterns: Cf) -> u8;
     fn SCDynamicStoreSetDispatchQueue(store: Cf, queue: *mut c_void) -> u8;
 }
@@ -279,15 +306,22 @@ pub fn watch_console() {
     });
 }
 
-fn configd_console_uid() -> Option<u32> {
+/// SCError's status when the key is not there: no console user.
+const SC_STATUS_NO_KEY: i32 = 1004;
+
+fn configd_console() -> Configd {
     let mut uid: libc::uid_t = 0;
     let mut gid: libc::gid_t = 0;
     let user = unsafe { SCDynamicStoreCopyConsoleUser(std::ptr::null(), &mut uid, &mut gid) };
     if user.is_null() {
-        return None;
+        return if unsafe { SCError() } == SC_STATUS_NO_KEY {
+            Configd::Nobody
+        } else {
+            Configd::Failed
+        };
     }
     unsafe { crate::abi::CFRelease(user) };
-    Some(uid)
+    Configd::User(uid)
 }
 
 fn dev_console_uid() -> Option<u32> {
@@ -328,6 +362,21 @@ pub fn test_log() -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn configd_answering_nobody_is_the_login_window_and_a_failed_lookup_is_no_news() {
+        use super::{console_from, Configd};
+        // configd answers nobody at the console: a departure, uid 0 at
+        // once, whoever still owns /dev/console.
+        assert_eq!(console_from(Configd::Nobody, || Some(501)), Some(0));
+        assert_eq!(console_from(Configd::Nobody, || None), Some(0));
+        // A user, the login window's 0 too: as answered.
+        assert_eq!(console_from(Configd::User(501), || Some(502)), Some(501));
+        assert_eq!(console_from(Configd::User(0), || Some(501)), Some(0));
+        // A failed lookup: /dev/console's owner, else no news.
+        assert_eq!(console_from(Configd::Failed, || Some(501)), Some(501));
+        assert_eq!(console_from(Configd::Failed, || None), None);
+    }
+
     use super::*;
     use anyway_card_layout::ACCESS_PREFIX;
 
@@ -446,9 +495,9 @@ mod tests {
     #[test]
     fn the_console_user_is_found_here() {
         // On a Mac with someone signed in at the screen; both ways agree.
-        let (a, b) = (configd_console_uid(), dev_console_uid());
+        let (a, b) = (configd_console(), dev_console_uid());
         assert!(b.is_some());
-        if let (Some(a), Some(b)) = (a, b) {
+        if let (Configd::User(a), Some(b)) = (a, b) {
             assert_eq!(a, b);
         }
     }

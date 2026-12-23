@@ -404,9 +404,17 @@ name is given out (`anyway_card_layout::held`). At Initialize the plug-in
 reads that record, withdraws the memory it names (if it is the plug-in's
 user's and a region's size) and removes its name, then makes the new
 memory. The engine sees `Reconfigured` and `reattach` asks for the new
-name. The uninstaller does the same with `anyway-card forget-memory` (as
-root), which touches only `_coreaudiod`'s objects and only a name the
-plug-in makes.
+name. The uninstaller does the same with `anyway-card forget-memory`, which
+touches only `_coreaudiod`'s objects and only a name the plug-in makes.
+Root never runs the build: `uninstall.sh` uses it only if it and every
+folder above it pass install.sh's owner, mode and access-list checks,
+copies it into a new folder of root's, checks the copy against it and
+runs the copy as `_coreaudiod`, the user the memory belongs to.
+
+A failed lookup and an answer are kept apart: configd answering that
+nobody is at the screen (no console-user key) reads as the login window,
+uid 0, a departure that closes and rotates at once; only a lookup that
+fails (configd and /dev/console both) is no news.
 
 "Login Window..." in the user menu stops the card at once: the login
 window (uid 0) is another user at the screen. Locking the screen does not:

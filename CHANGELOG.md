@@ -47,7 +47,9 @@ gone and `ConsoleWatch` keeps no state). Route ships with these (see its pins).
   engine, the plug-in's next start withdraws that memory, so the engine sees the card changed,
   asks again and carries on without a restart, and removes its name, so the memory (about 17 MB)
   does not stay until the Mac restarts. `uninstall.sh` removes it too, with the new
-  `anyway-card forget-memory` (as root) when the tool is built. Choosing "Login Window..." in
+  `anyway-card forget-memory` when the tool is built (a checked copy, run as `_coreaudiod`, never
+  the build as root). configd answering that nobody is at the screen counts as the login window
+  (a departure, closed at once); a failed lookup is no news. Choosing "Login Window..." in
   the user menu stops the card for the user at once (the login window is another user at the
   screen); locking the screen does not. With nobody at the screen, nobody can
   attach or configure the card.

@@ -174,9 +174,12 @@ to nobody else. The design and its reasons are in
   `Reconfigured`, asks again (`reattach`) and carries on with the new
   memory, with no restart; and the old memory (about 17 MB) does not stay
   until the Mac restarts. `uninstall.sh` removes what the plug-in left
-  with `anyway-card forget-memory` (run as root) when the tool is built
-  in this folder; a package's uninstaller needs the same step after its
-  Core Audio restart.
+  with `anyway-card forget-memory` when the tool is built in this folder:
+  only if the build and every folder above it pass install.sh's owner,
+  mode and access-list checks, and then as a copy in a new folder of
+  root's, checked against the build and run as `_coreaudiod` (the memory's
+  user), never the build itself as root. A package's uninstaller needs the
+  same step after its Core Audio restart.
 - An engine of layout 2 cannot open the card's memory with this plug-in
   (the old name is held, mode 0600). This
   engine with a plug-in of layout 2 gets `AttachError::Version`.

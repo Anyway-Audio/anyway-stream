@@ -3816,3 +3816,29 @@ fn unknown_answers_close_nothing_before_the_lease() {
     drop(old);
     drop(card);
 }
+
+#[test]
+fn the_login_window_at_the_screen_closes_the_card_at_once() {
+    let _turn = serial();
+    let _spawns = Spawns;
+    // No ticker: only the request's own look can close it.
+    let t0 = now_ticks();
+    let clock = FakeClock::at(t0, Duration::from_secs(3_600));
+    refuse_ticker_spawn_for_tests();
+    let card = Card::start();
+    let old = card.shared();
+    let r = unsafe { Region::from_init(old.ptr) };
+    card.start_io();
+    assert!(reaches(&card, &r));
+    // configd answers the login window (uid 0): a departure, not no news.
+    set_console_uid_for_tests(Some(Some(0)));
+    assert!(card.access_as(my_pid()).is_empty());
+    assert!(r.revoked(), "the login window did not rotate the memory");
+    let mut heard = vec![1.0f32; 1024];
+    card.io(OP_READ_INPUT, 0.0, &mut heard);
+    assert!(heard.iter().all(|&x| x == 0.0));
+    card.stop_io();
+    drop(old);
+    drop(card);
+    drop(clock);
+}
