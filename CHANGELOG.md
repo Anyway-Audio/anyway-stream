@@ -13,6 +13,36 @@ under them and stay as written.
 
 ## Unreleased
 
+### Added: closer to IEEE 1588 and SMPTE ST 2059-2
+
+`anyway-stream` and the `anyway` command. As delivered only the leap
+second and the Pdelay_Req interval under ST 2059-2 change.
+
+- **priority2 can be set** (IEEE 1588-2019 7.6.2.4): `--priority2`, 0 to
+  255, 128 by default (`PtpConfig::priority2`).
+- **A leap second is announced ahead** (9.4): when this machine's time
+  service or leap second list knows of one, a clock serving its own time
+  says so from 12 h before, and changes its UTC offset at that midnight.
+  Tested in simulation; no clock has been taken through a real one.
+- **Strict keeps to four more clauses.** With `--conformance strict` or
+  `ptp=strict`: masters weighed and not chosen are forgotten and a full
+  list takes no new one (9.3.2.3, 9.5.3); time-outs count this clock's own
+  Announce interval, not the master's (17.8 is off, I.3.3), so every clock
+  of the domain must have the same one; a clock that starts listens for its
+  receipt time-out, not 6 s at least (9.2.6.12); and a master that allows
+  few Delay_Reqs gets no more before a path delay is known (9.5.11.2). Each
+  is switched by itself, as `strict,ptp.records-kept=on`.
+  **What it costs:** when a master goes, the next one has to qualify again,
+  and a flood of made-up masters can keep a real one out while it lasts.
+- **ST 2059-2's values can be set over their ranges** (6.5.2):
+  `--ptp-announce-interval` -3 to 1, `--ptp-sync-interval` -7 to -1, and
+  `--priority1` and `--priority2` for a clock that only follows.
+- **Under ST 2059-2 with peer delay, Pdelay_Reqs go at the Sync interval**
+  (8 a second) by default, and can be set from there to 32 times slower.
+  They went once a second.
+- **Breaking** (library): `log_min_pdelay_req_interval` of `PtpConfig` and
+  `ClockConfig` is an `Option<i8>`, `None` for the profile's default.
+
 ### Changed: the sends of `anyway card` are stamped when they are sent
 
 `anyway-card-bridge` and the `anyway` command (the Mac's sound card, and

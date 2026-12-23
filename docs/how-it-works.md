@@ -613,7 +613,7 @@ Every range J.3.2 and J.4.2 give can be configured
 | logSyncInterval | `--ptp-sync-interval` | -1 to 1 | 0 |
 | logMinDelayReqInterval | `--ptp-delay-req-interval` | 0 to 5 (J.3.2; taken under J.4 too) | 0 |
 | announceReceiptTimeout | `--ptp-announce-timeout` | 2 to 10 | 3 |
-| logMinPdelayReqInterval | `--ptp-pdelay-interval` | 0 to 5 (J.4.2; under every profile) | 0 |
+| logMinPdelayReqInterval | `--ptp-pdelay-interval` | 0 to 5 (J.4.2; under ST 2059-2 the Sync interval to 5 more, 6.5.2) | 0 (ST 2059-2: the Sync interval) |
 
 A value outside its range is refused with the reason. So is any of the
 first four under another profile, since the AES67 and ST 2059-2 modes

@@ -127,7 +127,6 @@ use crate::ordinary_clock::{
     Timed, Transmit,
 };
 pub use crate::peer_delay::{DelayMechanism, PeerDelayStatus};
-use crate::peer_delay::{DEFAULT_LOG_MIN_PDELAY_REQ_INTERVAL, LOG_MIN_PDELAY_REQ_INTERVAL_RANGE};
 use crate::ring::Snapshot;
 use crate::sleep::{self, SleepCursor, SleepMonitor};
 use crate::timestamping::departures::{Departure, Departures};
@@ -292,10 +291,10 @@ pub struct PtpConfig {
     /// when serving the system's time and the system says its clock is
     /// kept by a time service (on Linux with glibc and on macOS, the
     /// kernel's NTP state, asked again each second); never for a time
-    /// given here. Known limits: the offset announced is the constant 37 s
-    /// and the leap59/leap61 flags are never set (a pending leap second in
-    /// the kernel is not read), where IEEE 1588-2019 9.4 asks that both
-    /// come from the reference providing UTC; whether macOS reports its
+    /// given here. The offset, and a leap second at the end of the day, are
+    /// the kernel's or the leap second list's (IEEE 1588-2019 9.4).
+    /// timeSource is INTERNAL_OSCILLATOR: the time is read once, and from
+    /// then on no time service keeps it. Known limits: whether macOS reports its
     /// clock as kept while `timed` keeps it has not been checked (if not,
     /// a Mac never announces the offset as valid); on Windows and other
     /// systems it is never announced as valid.
@@ -367,17 +366,29 @@ pub struct PtpConfig {
     /// a P2P follower of an E2E master, or the reverse, gets no path delay
     /// and does not lock.
     pub delay_mechanism: Option<DelayMechanism>,
-    /// portDS.logMinPdelayReqInterval for a P2P port: 0 (a Pdelay_Req a
-    /// second) by default, 0 to 5 (IEEE 1588-2008 J.4.2; AES67-2023 Table
-    /// A.1); another value is refused ([`PtpService::start_with`]).
-    pub log_min_pdelay_req_interval: i8,
+    /// portDS.logMinPdelayReqInterval for a P2P port: `None` (the default)
+    /// for the profile's, 0 (a Pdelay_Req a second), or the Sync interval
+    /// under ST 2059-2 (6.5.2). 0 to 5 (IEEE 1588-2008 J.4.2; AES67-2023
+    /// Table A.1), or the Sync interval to 5 more under ST 2059-2; another
+    /// value is refused ([`PtpService::start_with`]).
+    pub log_min_pdelay_req_interval: Option<i8>,
+    /// priority1 of a clock that only follows ([`Serve::Never`]), which its
+    /// data sets say and which weighs nothing: 128 by default. Where the
+    /// clock may serve, [`PtpConfig::serve`] gives it.
+    pub priority1: Option<u8>,
+    /// priority2 (IEEE 1588-2019 7.6.2.4), any value: `None` (the default)
+    /// for 128, or 255 with [`Serve::IfAlone`]. Compared after priority1
+    /// and the clock's quality, so it ranks clocks alike in both; lower
+    /// wins.
+    pub priority2: Option<u8>,
     /// portDS.logAnnounceInterval, logSyncInterval, logMinDelayReqInterval
     /// and announceReceiptTimeout under the AES67 profiles, within the
     /// ranges AES67-2023 A.2.2 gives, and under IEEE 1588's default
     /// profiles ([`PtpProfile::Ieee1588E2E`], [`PtpProfile::Ieee1588P2P`]),
     /// within those of IEEE 1588-2008 J.3.2 and J.4.2: each `None` (the
-    /// default) for the profile's default. A value out of its range, or
-    /// any value under ST 2059-2 (follow-only here), is refused
+    /// default) for the profile's default; under ST 2059-2 within those of
+    /// 6.5.2, where this clock only follows. A value out of its range is
+    /// refused
     /// ([`PortIntervals::refusal`], [`PtpService::start_with`]).
     pub intervals: PortIntervals,
     /// How the clock takes and gives up the master's role
@@ -403,7 +414,9 @@ impl PtpConfig {
             hardware_timestamps: HardwareTimestamps::Auto,
             steer_card_clock: false,
             delay_mechanism: None,
-            log_min_pdelay_req_interval: DEFAULT_LOG_MIN_PDELAY_REQ_INTERVAL,
+            log_min_pdelay_req_interval: None,
+            priority1: None,
+            priority2: None,
             intervals: PortIntervals::default(),
             election: Election::ANYWAY,
         }
@@ -534,9 +547,14 @@ impl Plan {
                 clock.utc_offset_valid = utc_offset_valid;
                 clock
             }
-            _ => ClockConfig::follow_only(config.domain, identity),
+            _ => {
+                let mut clock = ClockConfig::follow_only(config.domain, identity);
+                clock.priority1 = config.priority1.unwrap_or(clock.priority1);
+                clock
+            }
         };
         let clock = ClockConfig {
+            priority2: config.priority2.unwrap_or(clock.priority2),
             ptp_minor_version: config.ptp_minor_version,
             profile: config.profile,
             allowed_grandmasters: config.allowed_grandmasters,
@@ -586,14 +604,35 @@ fn profile_refusal(config: &PtpConfig) -> Option<String> {
             profile.name()
         ));
     }
-    if !LOG_MIN_PDELAY_REQ_INTERVAL_RANGE.contains(&config.log_min_pdelay_req_interval) {
-        return Some(format!(
-            "logMinPdelayReqInterval {} is outside 0 to 5, the range IEEE 1588-2008 \
-             J.4.2 and AES67-2023 Table A.1 give",
-            config.log_min_pdelay_req_interval
-        ));
-    }
-    config.intervals.refusal(profile)
+    config.intervals.refusal(profile).or_else(|| {
+        pdelay_interval_refusal(
+            &config.intervals,
+            config.log_min_pdelay_req_interval,
+            profile,
+        )
+    })
+}
+
+/// Why logMinPdelayReqInterval `log` is refused under `profile`, with the
+/// Sync interval `intervals` gives: outside
+/// [`PtpProfile::pdelay_req_range`].
+pub fn pdelay_interval_refusal(
+    intervals: &PortIntervals,
+    log: Option<i8>,
+    profile: PtpProfile,
+) -> Option<String> {
+    let log = log?;
+    let sync = intervals
+        .log_sync_interval
+        .unwrap_or_else(|| profile.sync_log_interval());
+    let (range, clause) = profile.pdelay_req_range(sync);
+    (!range.contains(&log)).then(|| {
+        format!(
+            "logMinPdelayReqInterval {log} is outside {} to {}, the range {clause} gives",
+            range.start(),
+            range.end()
+        )
+    })
 }
 
 /// Where a service's messages go: the PTP groups and ports, except in tests.
@@ -2223,7 +2262,9 @@ impl PtpService {
                             sync_checked = local_now_ns();
                             let synchronised = net::system_clock_synchronised();
                             let tai = net::tai_offset();
+                            let leap = net::leap_second_today();
                             clock.with(|clock| {
+                                clock.set_known_leap(leap, local_now_ns());
                                 clock.set_known_utc_offset(tai.known.then_some(tai.seconds));
                                 clock.set_utc_offset_valid(synchronised && tai.known)
                             });
@@ -3560,7 +3601,65 @@ mod tests {
         st.profile = PtpProfile::St2059_2;
         st.intervals.log_sync_interval = Some(0);
         let why = profile_refusal(&st).expect("refused");
-        assert!(why.contains("which only follows here"), "{why}");
+        assert!(why.contains("outside -7 to -1"), "{why}");
+        // logMinPdelayReqInterval by the Sync interval in force (6.5.2).
+        st.intervals.log_sync_interval = Some(-7);
+        for (log, taken) in [(-8, false), (-7, true), (-2, true), (-1, false)] {
+            st.log_min_pdelay_req_interval = Some(log);
+            let why = profile_refusal(&st);
+            assert_eq!(why.is_none(), taken, "{log}: {why:?}");
+        }
+        let mut other = PtpConfig::follow(0);
+        for (log, taken) in [(-1, false), (0, true), (5, true), (6, false)] {
+            other.log_min_pdelay_req_interval = Some(log);
+            assert_eq!(profile_refusal(&other).is_none(), taken, "{log}");
+        }
+    }
+
+    /// IEEE 1588-2019 7.6.2.4: priority2 is any value, in every way of
+    /// serving, 128 by default; and ST 2059-2 6.5.2's priority1 for a clock
+    /// that only follows.
+    #[test]
+    fn priority2_is_carried_into_the_clock() {
+        let planned = |config: &PtpConfig| {
+            let clock = Plan::new(config, LinkKind::Wired, port_identity(3), true, TAI).clock;
+            (clock.priority1, clock.priority2)
+        };
+        for (mut config, default) in [
+            (PtpConfig::serve_by_quality(0), (250, 128)),
+            (PtpConfig::prefer(0, 7), (7, 128)),
+            (PtpConfig::serve_if_alone(0), (255, 255)),
+            (PtpConfig::follow(0), (128, 128)),
+        ] {
+            assert_eq!(planned(&config), default);
+            for priority2 in [0, 1, 254, 255] {
+                config.priority2 = Some(priority2);
+                assert_eq!(planned(&config), (default.0, priority2));
+            }
+        }
+        let mut follower = PtpConfig::follow(127);
+        follower.profile = PtpProfile::St2059_2;
+        (follower.priority1, follower.priority2) = (Some(0), Some(255));
+        assert_eq!(planned(&follower), (0, 255));
+    }
+
+    /// 9.2.6.9: a state decision at least once an Announce interval. Every
+    /// pass makes one, with no message heard; passes are 10 ms apart at
+    /// most, whatever is due, and the shortest interval is 125 ms.
+    #[test]
+    fn a_state_decision_is_made_at_every_pass() {
+        for due in [None, Some(-5), Some(0), Some(1), Some(i64::MAX)] {
+            assert!(until_next_pass(due, 0) <= Duration::from_millis(10));
+        }
+        let mut clock = OrdinaryClock::new(
+            ClockConfig::by_quality(0, port_identity(3), true),
+            ClockModel::fixed(0, 0),
+        );
+        clock.poll(0);
+        clock.poll(5_999_999_999);
+        assert_eq!(clock.status().role, Role::Listening);
+        clock.poll(6_000_000_000);
+        assert_eq!(clock.status().role, Role::Master);
     }
 
     #[test]

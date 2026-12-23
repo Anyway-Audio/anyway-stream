@@ -113,7 +113,8 @@ impl DelayMechanism {
 /// second (IEEE 1588-2008 J.4.2; AES67-2023 A.2.2, Table A.1).
 pub const DEFAULT_LOG_MIN_PDELAY_REQ_INTERVAL: i8 = 0;
 /// The logMinPdelayReqInterval range offered: 0 to 5, one a second to one
-/// in 32 s (J.4.2; Table A.1). A value outside it is refused
+/// in 32 s (J.4.2; Table A.1), but under ST 2059-2
+/// ([`crate::follower::PtpProfile::pdelay_req_range`]). A value outside it is refused
 /// ([`crate::ptp_service::PtpService::start_with`]).
 pub const LOG_MIN_PDELAY_REQ_INTERVAL_RANGE: std::ops::RangeInclusive<i8> = 0..=5;
 
@@ -149,6 +150,7 @@ const MIN_LINK_DELAY_NS: i64 = -1_000_000;
 /// over which it is measured.
 const RATE_PAIRS: usize = 16;
 const RATE_MIN_SPAN_NS: i64 = 1_000_000_000;
+const RATE_GAP_NS: i64 = 125_000_000;
 /// A ratio further than this from 1 (1000 ppm) is not a clock's: the
 /// pairs are dropped and the ratio taken as 1 again.
 const RATE_LIMIT: f64 = 1e-3;
@@ -321,10 +323,9 @@ impl PeerDelay {
         domain: u8,
         identity: PortIdentity,
     ) -> Self {
-        let log_interval = log_interval.clamp(
-            *LOG_MIN_PDELAY_REQ_INTERVAL_RANGE.start(),
-            *LOG_MIN_PDELAY_REQ_INTERVAL_RANGE.end(),
-        );
+        // Held to its profile's range by `ClockConfig`; here only to what
+        // the arithmetic takes (ST 2059-2's fastest, IEEE 1588's slowest).
+        let log_interval = log_interval.clamp(-7, 5);
         PeerDelay {
             mechanism,
             log_interval,
@@ -377,7 +378,7 @@ impl PeerDelay {
     }
 
     fn interval_ns(&self) -> i64 {
-        1_000_000_000i64 << self.log_interval
+        crate::ordinary_clock::log_interval_ns(self.log_interval)
     }
 
     /// The link delay to give (portDS.meanLinkDelay), once measured.
@@ -774,6 +775,13 @@ impl PeerDelay {
         if !goes_on {
             self.forget_rate();
             self.rate_peer = Some(peer);
+        }
+        // At more than eight a second the last takes the place of the one
+        // before it until they are that far apart, so that the pairs kept
+        // always come to span RATE_MIN_SPAN_NS.
+        let kept = self.rate_pairs.len();
+        if kept >= 2 && self.rate_pairs[kept - 1].1 - self.rate_pairs[kept - 2].1 < RATE_GAP_NS {
+            self.rate_pairs.pop_back();
         }
         self.rate_pairs.push_back((t3, t4));
         if self.rate_pairs.len() > RATE_PAIRS {

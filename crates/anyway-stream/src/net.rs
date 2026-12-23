@@ -100,6 +100,94 @@ fn kernel_tai_offset() -> Option<i16> {
     }
 }
 
+/// The leap second at the end of the UTC day now running, as this machine
+/// knows it: 1 (the last minute has 61 seconds), -1 (59), or `None`. From
+/// the kernel, while a time service keeps it (Linux with glibc, macOS), or
+/// the leap second list while it has not expired. Read-only.
+pub(crate) fn leap_second_today() -> Option<i16> {
+    use std::sync::Mutex;
+    if let Some(by) = kernel_leap_today() {
+        return Some(by);
+    }
+    // The list, read again once a minute: what it says, and until when.
+    static CACHE: Mutex<Option<(i64, Option<LeapAhead>)>> = Mutex::new(None);
+    let utc_s = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let now = local_now_ns();
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let next = match *cache {
+        Some((at, next)) if now.saturating_sub(at) < 60_000_000_000 => next,
+        _ => {
+            let next = LEAP_SECONDS_LISTS
+                .iter()
+                .filter_map(|path| std::fs::read_to_string(path).ok())
+                .find_map(|text| next_leap(&text, utc_s));
+            *cache = Some((now, next));
+            next
+        }
+    };
+    next.and_then(|leap| leap.today(utc_s))
+}
+
+/// The leap second the kernel is to make at the end of the day, when a time
+/// service that keeps it has told it so.
+fn kernel_leap_today() -> Option<i16> {
+    #[cfg(any(all(target_os = "linux", target_env = "gnu"), target_os = "macos"))]
+    {
+        // SAFETY: an all-zero timex asks for no change (modes 0); the
+        // call only fills it in.
+        let mut timex: libc::timex = unsafe { std::mem::zeroed() };
+        // The state, not the status bits: those stay set after the leap
+        // second until the time service clears them.
+        match unsafe { libc::ntp_adjtime(&mut timex) } {
+            libc::TIME_INS => Some(1),
+            libc::TIME_DEL => Some(-1),
+            _ => None,
+        }
+    }
+    #[cfg(not(any(all(target_os = "linux", target_env = "gnu"), target_os = "macos")))]
+    {
+        None
+    }
+}
+
+/// The next change of TAI − UTC a leap second list gives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LeapAhead {
+    /// Unix time from which the offset is another.
+    at_s: u64,
+    by: i16,
+}
+
+impl LeapAhead {
+    /// By how much, if it is at the end of the UTC day `utc_s` is in.
+    fn today(self, utc_s: u64) -> Option<i16> {
+        (utc_s < self.at_s && self.at_s - utc_s <= 86_400).then_some(self.by)
+    }
+}
+
+/// The first change after Unix time `utc_s` in the text of a
+/// `leap-seconds.list` ([`leap_seconds_offset`]) that has not expired.
+pub(crate) fn next_leap(text: &str, utc_s: u64) -> Option<LeapAhead> {
+    let before = leap_seconds_offset(text, utc_s)?;
+    let now = utc_s.checked_add(NTP_TO_UNIX_S)?;
+    let (at, offset) = text
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            let at = words.next()?.parse::<u64>().ok()?;
+            Some((at, words.next()?.parse::<i16>().ok()?))
+        })
+        .filter(|&(at, _)| at > now)
+        .min()?;
+    Some(LeapAhead {
+        at_s: at - NTP_TO_UNIX_S,
+        by: offset.checked_sub(before)?,
+    })
+}
+
 /// Seconds from the NTP epoch (1900) to the Unix one (1970).
 const NTP_TO_UNIX_S: u64 = 2_208_988_800;
 
@@ -2747,6 +2835,26 @@ mod tai_tests {
         );
         let no_expiry = "3692217600 37\n";
         assert_eq!(leap_seconds_offset(no_expiry, unix(3_700_000_000)), None);
+    }
+
+    /// IEEE 1588-2019 9.4: the leap second a list gives is known through the
+    /// UTC day it ends, not before, not after, and not from a list that has
+    /// expired.
+    #[test]
+    fn the_leap_second_list_gives_the_leap_second_of_the_day() {
+        let unix = |ntp: u64| ntp - NTP_TO_UNIX_S;
+        // The leap second at the end of 2016, and one made up to take one
+        // away a year later.
+        let list = "#@ 4000000000\n3644697600 36\n3692217600 37\n3723753600 36\n";
+        for (midnight, by) in [(3_692_217_600, 1), (3_723_753_600, -1)] {
+            let at = |ntp: u64| next_leap(list, unix(ntp)).and_then(|l| l.today(unix(ntp)));
+            assert_eq!(at(midnight - 86_401), None);
+            assert_eq!(at(midnight - 86_400), Some(by));
+            assert_eq!(at(midnight - 1), Some(by));
+            assert_eq!(at(midnight), None);
+        }
+        let expired = list.replace("4000000000", "3692000000");
+        assert_eq!(next_leap(&expired, unix(3_692_217_599)), None);
     }
 
     #[test]

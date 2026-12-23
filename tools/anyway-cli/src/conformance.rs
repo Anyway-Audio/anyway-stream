@@ -30,7 +30,7 @@ const ANNEX_A: [&str; 3] = [
 /// The registry is a crate of its own, taken by a caret requirement, so a
 /// newer one can hold a row this program knows nothing of: such a row is
 /// said to be residual, never passed over as carried out.
-const CARRIED_OUT: [&str; 11] = [
+const CARRIED_OUT: [&str; 15] = [
     ANNEX_A[0],
     ANNEX_A[1],
     ANNEX_A[2],
@@ -39,6 +39,10 @@ const CARRIED_OUT: [&str; 11] = [
     "ptp.serve-hold",
     "ptp.two-worse-announces",
     "ptp.sync-required",
+    "ptp.records-kept",
+    "ptp.stated-interval",
+    "ptp.listen-floor",
+    "ptp.first-delay-req",
     "aes67.sync-fallback",
     "aes67.late-burst",
     "st2110-10.tsmode",
@@ -146,6 +150,11 @@ impl Choice {
     /// cannot turn off among the residual ones.
     pub(crate) fn status_line(&self) -> String {
         let mut residual = self.resolved.residual();
+        // A registry from before this program carried a row out has no
+        // switch for it, and calls it residual.
+        for name in CARRIED_OUT {
+            residual.remove(id(name));
+        }
         for id in self.stays.iter() {
             residual.insert(id);
         }
@@ -306,7 +315,11 @@ pub(crate) fn aes67_defaults_warning() -> String {
 pub(crate) fn choose(setting: &Setting, flags: Flags, given: bool) -> Result<Choice, Refused> {
     let resolved = resolve(setting, Product::Stream, flags.departures())
         .map_err(|refused| Refused(refused.to_string()))?;
-    let on = |name: &str| resolved.is_on(id(name));
+    // Residual: asked off, by a registry that knows no switch for the row.
+    let on = |name: &str| {
+        let id = id(name);
+        resolved.is_on(id) && !resolved.residual().contains(id)
+    };
     let annex: Vec<bool> = ANNEX_A.iter().map(|n| on(n)).collect();
     if annex.iter().any(|&a| a != annex[0]) {
         let said: Vec<String> = ANNEX_A
@@ -354,7 +367,11 @@ pub(crate) fn choose(setting: &Setting, flags: Flags, given: bool) -> Result<Cho
             // On where the profile has it off, else as the profile has it.
             true => (!annex[0]).then_some(true),
         })
-        .with_sync_needed(on("ptp.sync-required")),
+        .with_sync_needed(on("ptp.sync-required"))
+        .with_records_kept(on("ptp.records-kept"))
+        .with_stated_interval(on("ptp.stated-interval"))
+        .with_listen_floor(on("ptp.listen-floor"))
+        .with_early_delay_req(on("ptp.first-delay-req")),
         timestamp_mode: !on("st2110-10.tsmode"),
         stays: not_carried_out(&resolved, &CARRIED_OUT),
         late_burst: on("aes67.late-burst"),
@@ -431,11 +448,42 @@ mod tests {
     #[test]
     fn one_departure_back_on_under_strict() {
         let c = chosen(Some("strict,ptp.serve-hold=on"), false, Flags::default()).unwrap();
-        let expected = Election::new(false, true, false)
-            .with_foreign_window_floor(Some(false))
-            .with_sync_needed(false);
+        let mut expected = Election::STANDARD;
+        expected.serve_hold = true;
         assert_eq!(c.election, expected, "strict but for the one row");
         assert!(c.status_line().contains("active: ptp.serve-hold"));
+    }
+
+    /// The four rows of IEEE 1588 that strict turns off since the release
+    /// after 0.1.0-beta.10, each back on by itself; none is said to stay
+    /// under strict, also by a registry that knows no switch for it.
+    #[test]
+    fn strict_deletes_records_and_counts_its_own_intervals() {
+        let of = |e: Election| {
+            [
+                ("ptp.records-kept", e.keeps_records),
+                ("ptp.stated-interval", e.stated_interval),
+                ("ptp.listen-floor", e.listen_floor),
+                ("ptp.first-delay-req", e.early_delay_req),
+            ]
+        };
+        for spec in ["strict", "ptp=strict", "st2059-2=strict"] {
+            let c = chosen(Some(spec), false, Flags::default()).unwrap();
+            let line = c.status_line();
+            for (name, on) in of(c.election) {
+                assert!(!on, "{spec}: {name}");
+                assert!(!line.contains(name), "{line}");
+            }
+        }
+        for (row, _) in of(Election::ANYWAY) {
+            let spec = format!("strict,{row}=on");
+            let c = chosen(Some(&spec), false, Flags::default()).unwrap();
+            for (name, on) in of(c.election) {
+                assert_eq!(on, name == row, "{spec}: {name}");
+            }
+        }
+        let c = chosen(None, false, Flags::default()).unwrap();
+        assert!(of(c.election).iter().all(|(_, on)| *on));
     }
 
     /// PTP is strict too when a standard that builds on it is.
