@@ -13,6 +13,59 @@ under them and stay as written.
 
 ## Unreleased
 
+## Anyway Stream 0.1.0-beta.13 (2026-12-23)
+
+`anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge` and
+`anyway-cli` 0.1.0-beta.13. The Mac card crates stay at
+`anyway-card-layout` 0.1.0-alpha.6 and `anyway-card` 0.1.0-alpha.7. This
+release requires Anyway Base's 0.1.0-beta.12 of its crates, or any later
+0.1. Nothing breaks: what is new is added (`RingReader::oldest`,
+`LinkOffset::SETTLES_MS`), the rest is inside; update from 0.1.0-beta.12 as it is.
+
+What is in it, the fault first. Updating cures it.
+
+### Fixed: on Linux, all sends from a sound device could fall silent for a second
+
+- **Who is affected:** a program on Linux that may use real-time priority (run as root, with
+  `CAP_SYS_NICE` or an `rtprio` limit, as Anyway Route's system service is), and sends what a
+  sound device captures. Every send stood still at once for about 950 ms, some 950 packets never
+  sent; on a Raspberry Pi 5 with six sends this came about every five minutes. The more sends for
+  each processor core, the likelier it is. Every release with
+  `CaptureSource` has it: in the files of every tag from 0.1.0-alpha.4 on
+  (`CaptureSource` came in on 2026-12-13).
+- **Why:** each packet reads when the device's last block was captured, from a record the
+  device's own thread writes. That thread has ordinary priority. A send that came in the middle of
+  its write waited for it to finish, and with a send waiting on every core it could not, until
+  Linux took the real-time threads off after 950 ms. The device's buffer ran over meanwhile.
+- **Now** the record (`anyway_stream::ring::Snapshot`) has two places, written in turn: there is
+  always a finished one, and no reader waits for a writer, whatever the priority of either. Everything
+  else kept in one (clock models, counters, delivery logs) has it too. `try_read` gives `None` only
+  when a whole write was made while it looked.
+
+### Fixed: PipeWire card, a block read as the writer wrote over it is counted
+
+`anyway-stream`, `anyway-card-bridge`. On PipeWire the oldest frame the card
+still had came from the ring's head, which the writer moves after it has
+written over a block: a block read at that very moment could go out silent
+and not be counted in "without audio". It comes now from what the writer
+moves before it writes (new in the library: `RingReader::oldest`, the oldest
+frame the ring still holds). On macOS `anyway-card-bridge` now depends on
+`anyway-card-layout` directly, and the card takes the size of its ring from
+it in place of a copy; nothing else changes there.
+
+### Changed: a lane's memory is waited for by time
+
+`anyway-stream`. When channels change, the wait for a lane that is busy was
+counted in sleeps of 100 us; it is now a time. Fifty such sleeps are 5 ms on
+Linux but up to 0.8 s on Windows, whose sleeps may take 15 ms: on GitHub's
+Windows machine a change of channels took 107 ms on average with readers
+and a writer spinning.
+
+### Added: how long a new playout is silent
+
+`anyway-stream`: `LinkOffset::SETTLES_MS`, 200, for a program that has to know
+whether a feed it has just added can be heard yet.
+
 ## Anyway Stream 0.1.0-beta.12 (2026-12-23)
 
 `anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge` and

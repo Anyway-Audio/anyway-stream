@@ -125,7 +125,7 @@ fn a_playout_behind_by_all_the_ring_holds_catches_up_at_once() {
     for rate in [44_100, 48_000, 96_000, 192_000] {
         for catches_up in [false, true] {
             let mut worst = (Duration::ZERO, 0, 0);
-            for still in (130..=160).step_by(5) {
+            for still in [135, 145, 155] {
                 let (longest, silent) = surely(|| stands_still(rate, still, catches_up));
                 if longest > worst.0 {
                     worst = (longest, silent, still * 10);

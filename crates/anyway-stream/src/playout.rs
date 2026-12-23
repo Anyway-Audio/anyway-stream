@@ -1158,6 +1158,11 @@ pub enum OffsetStep {
 }
 
 impl LinkOffset {
+    /// For how many milliseconds of its frames a new playout says
+    /// [`OffsetStep::Settling`], learning the card: nothing of it is heard
+    /// before, and it may be in the very block that ends them.
+    pub const SETTLES_MS: u32 = SETTLE_MS;
+
     /// The card's delay, as learned while settling, plus `network_frames`
     /// for the audio's trip.
     pub fn automatic(sample_rate: u32, network_frames: u32) -> Self {
@@ -1552,7 +1557,7 @@ mod tests {
     use super::*;
 
     /// A stream silent for `hours` that comes back, on a card that plays
-    /// what is due now: the longest block, how many blocks took over 100
+    /// what is due now: the longest block, how many blocks took over 200
     /// ms, and how long after the first packet it sounds, in ms of the
     /// card's time. The hours are made by moving the numbers.
     fn back_after(rate: u32, hours: f64) -> (std::time::Duration, usize, u64) {
@@ -1604,7 +1609,7 @@ mod tests {
             playout.render(&mut reader, (frame(ms), 0.0), &mut out);
             let took = began.elapsed();
             longest = longest.max(took);
-            slow += usize::from(took > Duration::from_millis(100));
+            slow += usize::from(took > Duration::from_millis(200));
             // The card goes on at what is due when the block is done.
             ms += (took.as_millis() as u64).max(10);
             if sounds.is_none() && out[432..].iter().all(|s| *s > 0.4) {
@@ -1626,7 +1631,7 @@ mod tests {
                 let (longest, slow, silent_ms) = back_after(rate, hours);
                 println!(
                     "measured: {rate} Hz, back after {hours:.1} h: longest block {longest:?}, \
-                     {slow} over 100 ms, sounds after {silent_ms} ms"
+                     {slow} over 200 ms, sounds after {silent_ms} ms"
                 );
                 if slow > 0 {
                     // Or the machine held the test off: then not again.

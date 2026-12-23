@@ -65,7 +65,7 @@
 use std::io;
 use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, TryLockError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::delivery::FrameState;
 use crate::playout::FrameSource;
@@ -233,9 +233,10 @@ impl std::ops::Deref for Words<'_> {
     }
 }
 
-/// How often, and how far apart, the memory of a lane is tried for before it
-/// is left for the next call: 5 ms in all. A copy takes microseconds.
-const TRIES: u32 = 50;
+/// For how long, and how far apart, the memory of a lane is tried for before
+/// it is left for the next call. A copy takes microseconds. By the time and
+/// not by the number of tries: a sleep of 100 µs may take 15 ms on Windows.
+const TRY_FOR: Duration = Duration::from_millis(5);
 const TRY_AGAIN: Duration = Duration::from_micros(100);
 
 impl Lane {
@@ -257,9 +258,10 @@ impl Lane {
     fn swap(
         &self,
         mut memory: Option<Memory>,
-        tries: u32,
+        within: Duration,
     ) -> Result<Option<Memory>, Option<Memory>> {
-        for _ in 0..tries {
+        let began = Instant::now();
+        loop {
             let place = match self.memory.try_write() {
                 Ok(place) => Some(place),
                 Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
@@ -269,9 +271,11 @@ impl Lane {
                 std::mem::swap(&mut *place, &mut memory);
                 return Ok(memory);
             }
+            if began.elapsed() >= within {
+                return Err(memory);
+            }
             std::thread::sleep(TRY_AGAIN);
         }
-        Err(memory)
     }
 }
 
@@ -451,7 +455,8 @@ impl RingChannels {
     /// loss. The others are not touched. A channel let go of is silence at
     /// once, so let go of it only when it is played no more. Its memory
     /// goes to a channel added in the same call, or is freed before this
-    /// returns. Where a thread is at it for 5 ms it stays until the next
+    /// returns. Where a thread is at it for 5 ms (or for one sleep of the
+    /// system's, if that is longer, as on Windows) it stays until the next
     /// call, or until [`RingChannels::bytes`] is read. The
     /// 5 ms are for each such channel, one after another: a call takes
     /// microseconds to a few milliseconds, and longer on a machine so busy
@@ -543,7 +548,7 @@ impl RingChannels {
             if lane.words().is_none() {
                 // As many were made as were lacking. No thread stays at a
                 // lane with no memory: it is had at the first try or so.
-                let _ = lane.swap(made.pop(), u32::MAX);
+                let _ = lane.swap(made.pop(), Duration::MAX);
             }
             // The next owner: its audio begins where the writer says, which
             // it cannot have said yet.
@@ -554,17 +559,17 @@ impl RingChannels {
             let at = at.and_then(|at| u16::try_from(at).ok()).unwrap_or(NO_LANE);
             shared.lane_of[channel].store(at, ORDER);
         }
-        self.free_left_over(TRIES);
+        self.free_left_over(TRY_FOR);
         Ok(())
     }
 
     /// Frees the memory of lanes that are nobody's, where no thread is at
     /// it. Only with [`Shared::asked`] held: a lane's owner is set under it.
-    fn free_left_over(&self, tries: u32) {
+    fn free_left_over(&self, within: Duration) {
         for lane in &self.shared.lanes {
             if channel_of(lane.owner.load(ORDER)).is_none() && lane.words().is_some() {
                 // Freed here, once the lock is let go of.
-                drop(lane.swap(None, tries));
+                drop(lane.swap(None, within));
             }
         }
     }
@@ -582,7 +587,7 @@ impl RingChannels {
             Err(TryLockError::WouldBlock) => None,
         };
         if asked.is_some() {
-            self.free_left_over(1);
+            self.free_left_over(Duration::ZERO);
         }
         drop(asked);
         let lanes = self.shared.lanes.iter();
@@ -964,6 +969,16 @@ impl RingReader {
     /// One past the newest frame written.
     pub fn head(&self) -> Option<u32> {
         self.head_number().map(|head| head as u32)
+    }
+
+    /// The oldest frame the ring still holds; None before the first write,
+    /// and before the first after the stream was forgotten. The writer moves
+    /// it on before it writes over a frame: asked after a read, every frame
+    /// of that read that was written over, also while it was read, is before
+    /// it, unless the stream was forgotten meanwhile. One atomic load beside
+    /// the head's.
+    pub fn oldest(&self) -> Option<u32> {
+        self.head_number().map(|_| self.shared.floor.load(ORDER))
     }
 
     /// [`RingReader::head`] counted without wrapping, as the slots' marks
@@ -1401,53 +1416,61 @@ impl FrameSource for RingReader {
 /// A few words published by one thread and read, always as a set, by
 /// others.
 ///
+/// There are two places, written in turn, so there is always a whole set
+/// to read: a reader never waits for a writer, not for one that was
+/// stopped in the middle of writing either. That matters where the writer
+/// is an ordinary thread and the readers are real-time ones (a sound
+/// card's callback and the sends that read its time): they would keep the
+/// processors from the very thread they wait for, until the system takes
+/// them off, on Linux after 950 ms.
+///
 /// Writes must not overlap: have one writer, or make writers take turns.
 pub struct Snapshot<const N: usize> {
-    /// Odd while a write is under way.
-    sequence: AtomicU64,
-    words: [AtomicU64; N],
+    /// How many sets were written. The newest is in the place of this
+    /// number's last bit; the other place is the next writer's.
+    written: AtomicU64,
+    places: [[AtomicU64; N]; 2],
 }
 
 impl<const N: usize> Snapshot<N> {
     /// A snapshot holding `words`.
     pub fn new(words: [u64; N]) -> Self {
         Snapshot {
-            sequence: AtomicU64::new(0),
-            words: words.map(AtomicU64::new),
+            written: AtomicU64::new(0),
+            places: [words.map(AtomicU64::new), words.map(AtomicU64::new)],
         }
     }
 
     /// Replaces the words. Takes no lock and never waits, but there must be one
     /// writer at a time.
     pub fn write(&self, words: [u64; N]) {
-        self.sequence.fetch_add(1, ORDER);
-        for (cell, word) in self.words.iter().zip(words) {
+        let next = self.written.load(ORDER).wrapping_add(1);
+        for (cell, word) in self.places[(next % 2) as usize].iter().zip(words) {
             cell.store(word, ORDER);
         }
-        self.sequence.fetch_add(1, ORDER);
+        self.written.store(next, ORDER);
     }
 
-    /// The words as last written, or `None` if a write was under way.
-    /// Never waits, so it is safe on a real-time thread.
+    /// The words as last written, or `None` if a whole write was made
+    /// while they were read. One look, and never waits, so it is safe on a
+    /// real-time thread.
     pub fn try_read(&self) -> Option<[u64; N]> {
-        let before = self.sequence.load(ORDER);
-        if before % 2 == 1 {
-            return None;
-        }
-        let words = std::array::from_fn(|index| self.words[index].load(ORDER));
-        (self.sequence.load(ORDER) == before).then_some(words)
+        let before = self.written.load(ORDER);
+        let place = &self.places[(before % 2) as usize];
+        let words = std::array::from_fn(|index| place[index].load(ORDER));
+        // This place is written again only after the other one was
+        // published, which this count shows.
+        (self.written.load(ORDER) == before).then_some(words)
     }
 
-    /// The words as last written, waiting out any write under way: it
-    /// loops, yielding, until the writer is done. On a real-time thread
-    /// of higher priority than the writer's that can take as long as the
-    /// writer is kept from running; use [`Snapshot::try_read`] there.
+    /// The words as last written. Looks again only when a whole write was
+    /// made meanwhile, so it waits for nobody and is safe on a real-time
+    /// thread, whatever the writer's priority.
     pub fn read(&self) -> [u64; N] {
         loop {
             if let Some(words) = self.try_read() {
                 return words;
             }
-            std::thread::yield_now();
         }
     }
 }
@@ -1475,6 +1498,52 @@ mod tests {
         let mut out = vec![9.0; frames * 2];
         reader.read(position, &mut out);
         out.iter().step_by(2).copied().collect()
+    }
+
+    #[test]
+    fn the_oldest_frame_is_known_from_the_first_write_on() {
+        let (mut writer, reader) = ring(2, 64);
+        assert_eq!(reader.oldest(), None);
+        writer.put(1_000, &block(1_000, 64));
+        assert_eq!(reader.oldest(), Some(1_000));
+        writer.put(1_064, &block(1_064, 10));
+        assert_eq!(reader.oldest(), Some(1_010));
+    }
+
+    /// Read at the ring's very end while it is written: whatever comes out
+    /// silent is before the oldest frame asked for after the read.
+    #[test]
+    fn a_frame_written_over_while_it_is_read_is_before_the_oldest() {
+        const FRAMES: usize = 32;
+        let (mut writer, mut reader) = ring(2, 256);
+        writer.put(0, &block(0, 256));
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut at = 256u32;
+                while !stop.load(Ordering::Relaxed) {
+                    writer.put(at, &block(at, FRAMES));
+                    at = at.wrapping_add(FRAMES as u32);
+                }
+            });
+            let (mut written_over, mut missed) = (0, None);
+            for _ in 0..200_000 {
+                let from = reader.head().unwrap().wrapping_sub(256);
+                let got = read(&mut reader, from, FRAMES);
+                let oldest = reader.oldest().unwrap();
+                for (frame, sample) in (0..).map(|i| from.wrapping_add(i)).zip(got) {
+                    if sample == 0.0 {
+                        written_over += 1;
+                        if oldest.wrapping_sub(frame) as i32 <= 0 {
+                            missed = Some((frame, oldest));
+                        }
+                    }
+                }
+            }
+            stop.store(true, Ordering::Relaxed);
+            println!("measured: {written_over} frames written over while read");
+            assert_eq!(missed, None, "(silent frame, the oldest told)");
+        });
     }
 
     #[test]
@@ -2269,6 +2338,7 @@ mod tests {
         let (mut writer, reader) = some(3, 1024, &[0, 1]);
         let channels = writer.channels();
         let done = Arc::new(AtomicBool::new(false));
+        let asked = Arc::new(AtomicU64::new(0));
         let readers: Vec<_> = (0..2)
             .map(|_| {
                 let (mut reader, done) = (reader.clone(), done.clone());
@@ -2296,22 +2366,28 @@ mod tests {
             })
             .collect();
         let asks = {
-            let done = done.clone();
+            let (done, asked) = (done.clone(), asked.clone());
             std::thread::spawn(move || {
-                let mut turns = 0u64;
                 while !done.load(ORDER) {
                     for used in [&[0, 1][..], &[1, 2], &[2], &[2, 0], &[0], &[], &[0, 1, 2]] {
                         channels.set(ChannelSet::of(used.iter().copied())).unwrap();
-                        turns += 1;
+                        asked.fetch_add(1, ORDER);
                     }
                 }
-                turns
             })
         };
         let packet = own(3, 48);
-        let began = std::time::Instant::now();
+        let began = Instant::now();
         let mut at = 0u32;
-        while began.elapsed() < std::time::Duration::from_millis(1_500) {
+        // Until the channels have changed hands 100 times too: on a machine
+        // with few cores these threads leave the asking one little.
+        while began.elapsed() < Duration::from_millis(1_500) || asked.load(ORDER) <= 100 {
+            let ran = began.elapsed();
+            if ran >= Duration::from_secs(60) {
+                // The other threads end too, not to slow the tests after.
+                done.store(true, ORDER);
+                panic!("{} turns in {ran:?}", asked.load(ORDER));
+            }
             // Now and then out of order, and now and then a jump.
             if at & 7 == 3 {
                 writer.put(at.wrapping_add(48), &packet);
@@ -2320,12 +2396,29 @@ mod tests {
             at = at.wrapping_add(if at.is_multiple_of(1_001) { 500 } else { 48 });
         }
         done.store(true, ORDER);
-        let turns = asks.join().unwrap();
+        asks.join().unwrap();
         for reader in readers {
             let heard = reader.join().expect("no channel heard as another");
             assert!(heard.iter().all(|n| *n > 0), "each was heard: {heard:?}");
         }
-        assert!(turns > 100, "{turns}");
+    }
+
+    /// The writer is stopped in the middle, as an ordinary thread is by the
+    /// real-time ones that read what it writes: they have the set before.
+    #[test]
+    fn a_writer_stopped_half_way_holds_up_no_reader() {
+        for sets in 0..4u64 {
+            let snapshot = Snapshot::new([0u64; 3]);
+            (1..=sets).for_each(|n| snapshot.write([n, n * 2, n * 3]));
+            // The next write, as far as its first word.
+            let place = &snapshot.places[((sets + 1) % 2) as usize];
+            place[0].store(99, ORDER);
+            assert_eq!(snapshot.try_read(), Some([sets, sets * 2, sets * 3]));
+            assert_eq!(snapshot.read(), [sets, sets * 2, sets * 3]);
+            // It goes on.
+            snapshot.write([7, 8, 9]);
+            assert_eq!(snapshot.read(), [7, 8, 9]);
+        }
     }
 
     #[test]
