@@ -29,8 +29,12 @@
 //!   or from the memory (`may_pass` is false). So however late the looks
 //!   come, the old user's engine hears and feeds the card for at most
 //!   [`LEASE_NS`] (30 s) after the last time that user was seen at the
-//!   screen, if no look at all succeeds meanwhile; a look that sees the
-//!   user gone closes at once.
+//!   screen, if no look at all succeeds meanwhile. Any look (a request's
+//!   too) that sees another uid ends the lease at once, until a look
+//!   confirms that user or the memory is rotated; during a run of unknown
+//!   answers it ends no later than [`UNKNOWN_FOR_A_CHANGE_NS`] after the
+//!   run began. Each look publishes the lease, so the audio path closes
+//!   without waiting for the next wake.
 
 /// How long, by the clock, configd's answers must stay unknown before
 /// they count as a change: 1 s, well inside the lease. A short blip of
@@ -97,6 +101,17 @@ impl ConsoleWatch {
     pub fn pending(&self) -> bool {
         self.unknown_since.is_some()
     }
+
+    /// When the current run of unknown answers began (None: no run).
+    pub fn unknown_since(&self) -> Option<u64> {
+        self.unknown_since
+    }
+
+    /// An unknown answer at `now` that must not rotate (a request's): it
+    /// starts a run, or carries one on, and never ends it.
+    fn note_unknown(&mut self, now: u64) {
+        self.unknown_since.get_or_insert(now);
+    }
 }
 
 /// What one call of the guard did.
@@ -124,6 +139,9 @@ pub struct ConsoleGuard {
     confirmed: u64,
     /// The lease's lapse since the last confirmation was told (`lapsed`).
     lapse_told: bool,
+    /// A look saw another uid at the screen: the lease is over until a look
+    /// confirms `granted` again or the memory is rotated.
+    departed: bool,
     /// The answer of the latest look (None before the first).
     seen: Option<Option<u32>>,
 }
@@ -141,6 +159,7 @@ impl ConsoleGuard {
             watch: ConsoleWatch::new(),
             confirmed: 0,
             lapse_told: false,
+            departed: false,
             seen: None,
         }
     }
@@ -159,11 +178,23 @@ impl ConsoleGuard {
     /// The memory was rotated: nobody holds the new name.
     pub fn revoke(&mut self) {
         self.granted = None;
+        self.departed = false;
     }
 
     fn confirm(&mut self, now: u64) {
         self.confirmed = now;
         self.lapse_told = false;
+        self.departed = false;
+    }
+
+    /// Any look's answer `console`: another uid than the one the name went
+    /// to ends the lease at once.
+    fn mark_departure(&mut self, console: Option<u32>) {
+        if let (Some(g), Some(c)) = (self.granted, console) {
+            if c != g {
+                self.departed = true;
+            }
+        }
     }
 
     /// A look at the console made elsewhere (a request): whether the
@@ -180,10 +211,14 @@ impl ConsoleGuard {
     /// the lease, like any other. `changed` as for `look`.
     pub fn request(&mut self, now: u64, console: Option<u32>) -> Look {
         let changed = self.saw(console);
+        self.mark_departure(console);
         if console.is_some() && console == self.granted {
             // A known answer: it ends any run of unknown answers too.
             let _ = self.watch.observe(now, self.granted, console);
             self.confirm(now);
+        } else if console.is_none() && self.granted.is_some() {
+            // It bounds the lease as any unknown answer does; never rotates.
+            self.watch.note_unknown(now);
         }
         Look {
             looked: true,
@@ -198,6 +233,7 @@ impl ConsoleGuard {
     /// that user.
     pub fn look(&mut self, now: u64, console: Option<u32>) -> Look {
         let changed = self.saw(console);
+        self.mark_departure(console);
         let rotate = self.watch.observe(now, self.granted, console);
         if !rotate && console.is_some() && console == self.granted {
             self.confirm(now);
@@ -232,10 +268,20 @@ impl ConsoleGuard {
         self.lease_until().is_none_or(|until| now < until)
     }
 
-    /// The time from which the audio path is held (None: not held).
+    /// The time from which the audio path is held (None: not held): 0 (at
+    /// once) after a look saw another uid; else `LEASE_NS` after the last
+    /// confirmation, and no later than `UNKNOWN_FOR_A_CHANGE_NS` after the
+    /// first of a run of unknown answers.
     pub fn lease_until(&self) -> Option<u64> {
-        self.granted
-            .map(|_| self.confirmed.saturating_add(LEASE_NS))
+        self.granted?;
+        if self.departed {
+            return Some(0);
+        }
+        let until = self.confirmed.saturating_add(LEASE_NS);
+        Some(match self.watch.unknown_since() {
+            Some(since) => until.min(since.saturating_add(UNKNOWN_FOR_A_CHANGE_NS)),
+            None => until,
+        })
     }
 
     /// Once per lapse of the lease: how long ago, at `now`, the user the
@@ -526,5 +572,39 @@ mod tests {
         // 1.2 s after the first unknown answer: not a run of 1 s any more.
         assert!(!g.wake(3 * S + 200 * MS, || None).rotate);
         assert_eq!(g.granted(), Some(501));
+    }
+
+    #[test]
+    fn a_request_that_sees_another_uid_closes_at_once() {
+        let mut g = guard();
+        g.grant(501, S);
+        let l = g.request(2 * S, Some(502));
+        assert!(!l.rotate);
+        assert!(!g.may_pass(2 * S), "another uid left the lease open");
+        assert!(g.lease_until().is_some_and(|u| u <= 2 * S));
+        // Until a look confirms the user again.
+        let _ = g.request(3 * S, Some(501));
+        assert!(g.may_pass(3 * S));
+        // Or the memory is rotated: nothing granted, nothing held.
+        let _ = g.request(4 * S, Some(502));
+        g.revoke();
+        assert_eq!(g.lease_until(), None);
+    }
+
+    #[test]
+    fn unknown_answers_bound_the_lease_to_1_s() {
+        let mut g = guard();
+        g.grant(501, S);
+        let l = g.look(2 * S, None);
+        assert!(!l.rotate);
+        assert_eq!(g.lease_until(), Some(2 * S + UNKNOWN_FOR_A_CHANGE_NS));
+        assert!(g.may_pass(3 * S - 1));
+        assert!(!g.may_pass(3 * S));
+        // A known answer ends the run, and the full lease is back.
+        let _ = g.look(2 * S + S / 2, Some(501));
+        assert_eq!(g.lease_until(), Some(2 * S + S / 2 + LEASE));
+        // A request's unknown answer starts a run as well.
+        let _ = g.request(10 * S, None);
+        assert_eq!(g.lease_until(), Some(10 * S + UNKNOWN_FOR_A_CHANGE_NS));
     }
 }

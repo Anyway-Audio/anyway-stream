@@ -335,7 +335,13 @@ using it, and user switching is rare in pro audio, so the lease covers
 only the case with no news at all: 30 s. Signs that the user left close
 at once as before (another uid, or 1 s of unknown answers). There is
 still a limit, so a dead ticker cannot leave a departed user connected
-for good.
+for good. And the lease itself closes on those signs, whoever looks: a
+look that sees another uid (a `pdAc` request's too, which never
+rotates) makes the published lease end at once, until a look confirms
+the user again or the memory is rotated; during a run of unknown answers
+it ends no later than 1 s after the first. Every look publishes the
+lease, so the audio path closes without waiting for the ticker's next
+wake (or for a ticker at all).
 
 The IO cycle wakes the ticker: while the name is out and the last look
 is over 100 ms old, `DoIOOperation` signals the ticker's semaphore, at

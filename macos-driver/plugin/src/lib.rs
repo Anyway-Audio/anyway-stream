@@ -249,6 +249,14 @@ pub fn set_dead_timer_for_tests(dead: bool) {
     ticker::set_dead_timer(dead);
 }
 
+/// The ticker thread runs but neither steps the clock nor looks while
+/// `stalled`. Not changed by a reset.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn stall_ticker_for_tests(stalled: bool) {
+    ticker::set_stalled(stalled);
+}
+
 /// Ticker threads can start again.
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]

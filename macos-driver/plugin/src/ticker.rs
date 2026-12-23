@@ -254,6 +254,16 @@ pub fn set_dead_timer(dead: bool) {
     TEST_DEAD_TIMER.store(dead, Ordering::Relaxed);
 }
 
+/// A test's request: the ticker runs but neither steps nor looks (stalled).
+#[cfg(feature = "test-hooks")]
+static TEST_STALL: AtomicBool = AtomicBool::new(false);
+
+/// Stalls the ticker (alive, but no step and no look) or lets it go on.
+#[cfg(feature = "test-hooks")]
+pub fn set_stalled(stalled: bool) {
+    TEST_STALL.store(stalled, Ordering::Relaxed);
+}
+
 struct Ticker {
     thread: JoinHandle<()>,
     stop: Arc<AtomicBool>,
@@ -332,6 +342,11 @@ fn run(stop: &AtomicBool) {
         #[cfg(feature = "test-hooks")]
         if TEST_PANIC.swap(false, Ordering::Relaxed) {
             panic!("a ticker panic for a test");
+        }
+        #[cfg(feature = "test-hooks")]
+        if TEST_STALL.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(5));
+            continue;
         }
         io::tick();
         // Not part of the clock's step: system calls, and a lock.

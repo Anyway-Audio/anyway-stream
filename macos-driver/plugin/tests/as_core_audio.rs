@@ -14,8 +14,8 @@ use anyway_card_plugin::{
     retired_for_tests, retry_share_now_for_tests, set_console_lookup_block_for_tests,
     set_console_lookup_delay_for_tests, set_console_uid_for_tests, set_dead_timer_for_tests,
     set_host_clock_for_tests, set_legacy_name_for_tests, set_region_prefix_for_tests,
-    set_ticker_wake_for_tests, share_retry_for_tests, ticker_counts_for_tests,
-    ticker_threads_for_tests, AnywayCard_Create,
+    set_ticker_wake_for_tests, share_retry_for_tests, stall_ticker_for_tests,
+    ticker_counts_for_tests, ticker_threads_for_tests, AnywayCard_Create,
 };
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -3641,6 +3641,75 @@ fn sound_starting_after_a_long_silence_loses_nothing() {
     set_console_lookup_block_for_tests(Some(Duration::from_millis(500)));
     card.start_io();
     assert!(reaches(&card, &r), "the first cycle of playback was held");
+    card.stop_io();
+    drop(card);
+    drop(clock);
+}
+
+/// Lets the ticker go on when dropped.
+struct Unstall;
+impl Drop for Unstall {
+    fn drop(&mut self) {
+        stall_ticker_for_tests(false);
+    }
+}
+
+#[test]
+fn a_request_that_sees_another_uid_closes_the_audio_path_at_once() {
+    let _turn = serial();
+    let _unstall = Unstall;
+    let card = Card::start();
+    let m = card.shared();
+    let r = m.region();
+    card.start_io();
+    assert!(reaches(&card, &r), "no audio from the grant");
+    // The ticker runs but neither looks nor rotates: only the request's
+    // own look can close the audio path.
+    stall_ticker_for_tests(true);
+    std::thread::sleep(Duration::from_millis(20));
+    set_console_uid_for_tests(Some(Some(my_uid() + 1)));
+    assert!(card.access_as(my_pid()).is_empty());
+    assert!(!r.revoked(), "the stalled ticker rotated");
+    assert!(
+        !reaches(&card, &r),
+        "audio passed after a request saw another uid"
+    );
+    let mut heard = vec![1.0f32; 1024];
+    card.io(OP_READ_INPUT, 0.0, &mut heard);
+    assert!(heard.iter().all(|&x| x == 0.0), "input passed");
+    stall_ticker_for_tests(false);
+    card.stop_io();
+    drop(card);
+}
+
+#[test]
+fn a_single_unknown_answer_with_no_ticker_closes_within_1_s() {
+    let _turn = serial();
+    let _spawns = Spawns;
+    let t0 = now_ticks();
+    let clock = FakeClock::at(t0, Duration::from_secs(3_600));
+    let tps = host_ticks_per_second();
+    let at = |s: f64| t0 + (s * tps) as u64;
+    refuse_ticker_spawn_for_tests();
+    let card = Card::start();
+    let m = card.shared();
+    let r = m.region();
+    card.start_io();
+    // One request at 0.5 s gets an unknown answer; nothing looks after it.
+    set_console_uid_for_tests(Some(None));
+    clock.set(at(0.5));
+    let _ = card.access_as(my_pid());
+    assert!(!r.revoked());
+    clock.set(at(1.4));
+    assert!(
+        reaches(&card, &r),
+        "closed before the unknown answers lasted 1 s"
+    );
+    clock.set(at(1.6));
+    assert!(
+        !reaches(&card, &r),
+        "audio passed 1.1 s after an unknown answer"
+    );
     card.stop_io();
     drop(card);
     drop(clock);
