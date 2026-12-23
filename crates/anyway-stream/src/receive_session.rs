@@ -28,6 +28,7 @@ use crate::proto::sdp::{RefClock, StreamInfo};
 use crate::ptp_service::PtpService;
 use crate::receiver::{CountsReader, ReceiveCounts, Receiver, ReceiverConfig, ReceiverStats};
 use crate::redescribe::{DescriptionSource, DescriptionWatch, LegSection, Trust, Unreadable};
+use crate::relay::{Tap, TapError, RELAY_RATE};
 use crate::ring::{ChannelSet, RingChannels, RingReader, Snapshot};
 use crate::sleep;
 use crate::stream_clock::{Heard, SharedStreamClock, StreamClock};
@@ -178,6 +179,15 @@ const RETIMED_PTP: u8 = 1;
 const RETIMED_SENDER: u8 = 2;
 const RETIMED_OTHER: u8 = 3;
 const RETIMED_SYNC: u8 = 4;
+
+/// Whether a stream that began timed by PTP or not (`began`) is timed by it
+/// now, from [`ReceiveSession::timing_now`]'s word.
+pub(crate) fn timed_by_ptp(began: bool, now: u8) -> bool {
+    match now {
+        RETIMED_NOT => began,
+        now => now == RETIMED_PTP,
+    }
+}
 
 /// What a received stream is timed by.
 #[derive(Clone, Debug, PartialEq)]
@@ -2867,7 +2877,8 @@ impl ReceiveSession {
         self.reader.clone()
     }
 
-    /// Keeps the channels in `used` (from 0) from now on, and no others:
+    /// Keeps the channels in `used` (from 0) from now on, and no others but
+    /// those with a [`Tap`]:
     /// what [`ReceiveOptions::used`] says at the start. A channel added is
     /// silence until the next packet; that silence is not counted as loss,
     /// and the channels already kept play on untouched. Takes memory, so it
@@ -2884,9 +2895,47 @@ impl ReceiveSession {
         self.channels.set(used)
     }
 
-    /// The channels kept now, of those the stream has.
+    /// The channels kept now, of those the stream has: those in use, and
+    /// those with a [`Tap`].
     pub fn used_channels(&self) -> ChannelSet {
         self.channels.held()
+    }
+
+    /// Channel `channel` (from 0) of the stream, for a
+    /// [`relay`](crate::relay::relay) to send on. Refused when the stream
+    /// has no such channel, is not at 48 kHz, or is not timed by PTP now:
+    /// its timestamps could not be compared with a send's.
+    ///
+    /// The channel is kept for as long as the tap or a clone of it lives,
+    /// whatever [`ReceiveSession::use_channels`] says: nobody else has to
+    /// say that it is used. One not kept yet takes memory here, so this is
+    /// not for an audio thread, and is refused if there is none; it is
+    /// silence until the next packet.
+    pub fn tap(&self, channel: u16) -> Result<Tap, TapError> {
+        let channels = self.reader.channels() as u16;
+        if channel >= channels {
+            return Err(TapError::NoChannel {
+                asked: channel,
+                channels,
+            });
+        }
+        if self.media.sample_rate != RELAY_RATE {
+            return Err(TapError::Rate(self.media.sample_rate));
+        }
+        let began = matches!(self.timing, Timing::Ptp);
+        if !timed_by_ptp(began, self.timing_now.load(Ordering::Acquire)) {
+            return Err(TapError::NotPtp);
+        }
+        let claim = self.channels.claim(channel);
+        let claim = claim.map_err(|error| TapError::NoRoom(error.to_string()))?;
+        Ok(Tap::new(
+            self.reader.clone(),
+            Some(claim),
+            self.anchor.clone(),
+            began,
+            self.timing_now.clone(),
+            channel,
+        ))
     }
 
     /// How late packets have been running, in frames, kept up to date.
