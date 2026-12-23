@@ -32,6 +32,11 @@ Linux but up to 0.8 s on Windows, whose sleeps may take 15 ms: on GitHub's
 Windows machine a change of channels took 107 ms on average with readers
 and a writer spinning.
 
+### Added: how long a new playout is silent
+
+`anyway-stream`: `LinkOffset::SETTLES_MS`, 200, for a program that has to know
+whether a feed it has just added can be heard yet.
+
 ## Anyway Stream 0.1.0-beta.12 (2026-12-23)
 
 `anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge` and
