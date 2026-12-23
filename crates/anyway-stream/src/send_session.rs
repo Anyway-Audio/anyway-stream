@@ -524,7 +524,9 @@ pub struct SendConfig {
     /// Give each stream a number of its own, and the same one each time. A
     /// clock that steps takes the numbers with it, forward and back, as it
     /// does the timestamps: after a step back, numbers sent before come
-    /// again, with other audio. Free-running, the packets are numbered from
+    /// again, with other audio. A receiver of this crate that takes the
+    /// stream on two paths ([`SendConfig::secondary`]) may then be silent for
+    /// as long as the step was (`docs/how-it-works.md`). Free-running, the packets are numbered from
     /// the model given.
     pub numbered: Option<u32>,
 }

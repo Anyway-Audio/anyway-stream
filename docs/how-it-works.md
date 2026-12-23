@@ -223,6 +223,9 @@ the audio. The packets sent are then the sources' samples to the bit,
 with no ramps. One channel without audio keeps the whole packet back, so
 a channel whose source nobody has must be given nothing instead.
 
+A channel set just after the clock stepped back is silent until its
+source's timestamps are past where they were.
+
 A received stream may keep only the channels that are used. A channel that
 is sent on is kept for as long as it is, by the relay's own hold on it, so
 what a program says it plays need not name it.
@@ -374,11 +377,13 @@ The numbers follow the clock wherever it goes. If it steps back by more
 than 100 ms, numbers and timestamps sent before come again with other
 audio (a smaller step is waited out). This library's receiver stores
 what comes: at once if the step is within its buffer, after 50 packets
-if it is longer. Received on two paths, a step back within the merge's
-memory is taken for copies of what came before, and dropped until the
-stream is past where it was. What other makers' receivers do is not
-known. While PTP is lost the stream goes on by the last reading of the
-clock, and is numbered by it.
+if it is longer. What other makers' receivers do is not known. While PTP
+is lost the stream goes on by the last reading of the clock, and is
+numbered by it.
+
+**Not for a stream that is received on two paths**, by this library in a
+release that does not follow such a step there: it takes the numbers for
+ones it has had, and is silent for as long as the step was.
 
 ## When the sending thread is woken late
 
