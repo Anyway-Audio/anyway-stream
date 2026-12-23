@@ -62,6 +62,9 @@ pub struct SincKernel {
     /// `PHASES + 1` rows of `taps` weights: one table for all kernels of
     /// the same taps and cutoff ([`shared_table`]).
     table: Arc<Vec<f32>>,
+    /// Makes its sums by the loop of before (`tests::sums_as_before`).
+    #[cfg(test)]
+    pub(crate) as_before: bool,
 }
 
 /// A table in use, with its taps and its cutoff's bits.
@@ -155,6 +158,8 @@ impl SincKernel {
             taps,
             offset: (TAPS - taps) / 2,
             table: shared_table(taps, cutoff),
+            #[cfg(test)]
+            as_before: false,
         }
     }
 
@@ -177,15 +182,70 @@ impl SincKernel {
         let low = &self.table[phase * taps..(phase + 1) * taps];
         let high = &self.table[(phase + 1) * taps..(phase + 2) * taps];
         let source = &source[self.offset * channels..];
-        out[..channels].fill(0.0);
-        for tap in 0..taps {
-            let weight = low[tap] + blend * (high[tap] - low[tap]);
-            let frame = &source[tap * channels..(tap + 1) * channels];
-            for (sum, sample) in out[..channels].iter_mut().zip(frame) {
-                *sum += weight * sample;
+        let out = &mut out[..channels];
+        #[cfg(test)]
+        if self.as_before {
+            return tests::sums_as_before(low, high, blend, source, out);
+        }
+        match taps {
+            SHORT_TAPS => sums::<SHORT_TAPS>(low, high, blend, source, out),
+            _ => sums::<TAPS>(low, high, blend, source, out),
+        }
+    }
+}
+
+/// Each channel's sum of its source samples times the row `blend` of the
+/// way from `low` to `high`: one frame, of `out.len()` channels.
+#[inline(always)]
+fn sums<const T: usize>(low: &[f32], high: &[f32], blend: f32, source: &[f32], out: &mut [f32]) {
+    match out.len() {
+        1 => sums_of::<T, 1>(low, high, blend, source, out),
+        2 => sums_of::<T, 2>(low, high, blend, source, out),
+        3 => sums_of::<T, 3>(low, high, blend, source, out),
+        4 => sums_of::<T, 4>(low, high, blend, source, out),
+        5 => sums_of::<T, 5>(low, high, blend, source, out),
+        6 => sums_of::<T, 6>(low, high, blend, source, out),
+        7 => sums_of::<T, 7>(low, high, blend, source, out),
+        8 => sums_of::<T, 8>(low, high, blend, source, out),
+        channels => {
+            let weights = blended::<T>(low, high, blend);
+            out.fill(0.0);
+            for (weight, frame) in weights.iter().zip(source.chunks_exact(channels)) {
+                for (sum, sample) in out.iter_mut().zip(frame) {
+                    *sum += weight * sample;
+                }
             }
         }
     }
+}
+
+/// [`sums`] of `C` channels. With the taps and the channels known when it
+/// is compiled, several sums are made at a time: a quarter to a half of
+/// the time, by processor. Each channel's own sum is made in the same order as ever, tap
+/// by tap, so the bits are the same.
+#[inline(always)]
+fn sums_of<const T: usize, const C: usize>(
+    low: &[f32],
+    high: &[f32],
+    blend: f32,
+    source: &[f32],
+    out: &mut [f32],
+) {
+    let weights = blended::<T>(low, high, blend);
+    let mut sums = [0f32; C];
+    for (weight, frame) in weights.iter().zip(&source.as_chunks::<C>().0[..T]) {
+        for (sum, sample) in sums.iter_mut().zip(frame) {
+            *sum += weight * sample;
+        }
+    }
+    out.copy_from_slice(&sums);
+}
+
+/// The row of weights `blend` of the way from `low` to `high`.
+#[inline(always)]
+fn blended<const T: usize>(low: &[f32], high: &[f32], blend: f32) -> [f32; T] {
+    let (low, high) = (&low[..T], &high[..T]);
+    std::array::from_fn(|tap| low[tap] + blend * (high[tap] - low[tap]))
 }
 
 /// A halfband low-pass that halves a rate: a Kaiser-windowed sinc whose
@@ -318,6 +378,73 @@ impl Halfband {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The loop as it was before [`sums`], frozen: what every kernel must
+    /// still compute to the bit.
+    pub(super) fn sums_as_before(
+        low: &[f32],
+        high: &[f32],
+        blend: f32,
+        source: &[f32],
+        out: &mut [f32],
+    ) {
+        let channels = out.len();
+        out.fill(0.0);
+        for tap in 0..low.len() {
+            let weight = low[tap] + blend * (high[tap] - low[tap]);
+            let frame = &source[tap * channels..(tap + 1) * channels];
+            for (sum, sample) in out.iter_mut().zip(frame) {
+                *sum += weight * sample;
+            }
+        }
+    }
+
+    #[test]
+    fn the_sums_are_those_of_the_loop_before_to_the_bit() {
+        let mut random = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            random >> 11
+        };
+        for (from, to) in [(48_000, 48_000), (96_000, 48_000), (48_000, 44_100)] {
+            let kernel = SincKernel::for_rates(from, to);
+            let mut before = SincKernel::for_rates(from, to);
+            before.as_before = true;
+            for channels in 1..=9 {
+                for _ in 0..200 {
+                    // Loud and faint samples together, and whole zeros.
+                    let source: Vec<f32> = (0..TAPS * channels)
+                        .map(|_| {
+                            let sign = if next() % 2 == 0 { 1.0 } else { -1.0 };
+                            let size = 2f32.powi(-((next() % 32) as i32));
+                            let whole = (next() % (1 << 24)) as f32 / (1 << 24) as f32;
+                            if next() % 8 == 0 {
+                                0.0
+                            } else {
+                                sign * size * whole
+                            }
+                        })
+                        .collect();
+                    let fraction = match next() % 16 {
+                        0 => 0.0,
+                        1 => 1.0,
+                        _ => next() as f64 / (1u64 << 53) as f64,
+                    };
+                    let (mut now, mut then) = (vec![0f32; channels], vec![9f32; channels]);
+                    kernel.interpolate(&source, channels, fraction, &mut now);
+                    before.interpolate(&source, channels, fraction, &mut then);
+                    let bits = |v: &[f32]| v.iter().map(|s| s.to_bits()).collect::<Vec<_>>();
+                    assert_eq!(
+                        bits(&now),
+                        bits(&then),
+                        "{from} to {to}, {channels} channels, {fraction}"
+                    );
+                }
+            }
+        }
+    }
 
     /// Worst error, in dB relative to full scale, reconstructing a sine of
     /// `frequency` (as a fraction of the sample rate) at many positions.

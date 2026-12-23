@@ -478,7 +478,32 @@ impl FeedState {
 
     /// Adds the block just played into `data` by the map, at the feed's
     /// and each channel's gain, moving the fades on a frame at a time.
+    /// Nearly every block has none to move and every gain at 1: then each
+    /// output the feed plays on is gone over by itself, for the same bits.
     fn mix_into(&mut self, data: &mut [f32]) {
+        let full = |level: &u32| *level == self.fade_frames;
+        let steady = !self.removing
+            && full(&self.level)
+            && self.output_levels.iter().all(full)
+            && !self.output_taken.contains(&true);
+        if !steady {
+            return self.mix_fading(data);
+        }
+        for (output, source_channel) in self.map.iter().enumerate() {
+            let Some(source_channel) = source_channel else {
+                continue;
+            };
+            let slots = data.iter_mut().skip(output).step_by(self.device_channels);
+            let samples = self.scratch.iter().skip(usize::from(*source_channel));
+            for (slot, sample) in slots.zip(samples.step_by(self.stream_channels)) {
+                *slot += *sample;
+            }
+        }
+    }
+
+    /// [`FeedState::mix_into`] while something fades: every gain at every
+    /// frame.
+    fn mix_fading(&mut self, data: &mut [f32]) {
         let fade = self.fade_frames as f32;
         for (out, source) in data
             .chunks_exact_mut(self.device_channels)
@@ -1229,6 +1254,68 @@ mod tests {
             bench.out[0] == alone.out[0],
             "the earlier feed was heard on an output already taken from it"
         );
+    }
+
+    /// Mixing with no fade under way gives the bits of mixing with every
+    /// gain worked out, with fades that begin, end and cross in any block.
+    #[test]
+    fn mixing_is_to_the_bit_what_it_is_with_every_gain_worked_out() {
+        let mut random = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |below: u64| {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            (random >> 11) % below
+        };
+        let (mut steady, mut fading) = (0, 0);
+        for round in 0..300 {
+            let channels = 1 + round % 9;
+            let outputs = 1 + next(12) as usize;
+            let map: Vec<Option<u16>> = (0..outputs)
+                .map(|_| (next(3) > 0).then(|| next(channels as u64) as u16))
+                .collect();
+            let mut bench = Bench::new(outputs);
+            let config = bench.config(1000.0, 0.5, channels, map);
+            let Ok(mut now) = feed_state(config, RATE, outputs) else {
+                continue; // a map with no output at all
+            };
+            let config = bench.config(1000.0, 0.5, channels, now.map.clone());
+            let mut then = feed_state(config, RATE, outputs).unwrap();
+            for _ in 0..40 {
+                let frames = 48 + next(433) as usize;
+                let scratch: Vec<f32> = (0..frames * channels)
+                    .map(|_| next(1 << 24) as f32 / (1 << 23) as f32 - 1.0)
+                    .collect();
+                // Zeros of both signs and other feeds' audio are there.
+                let mut a: Vec<f32> = (0..frames * outputs)
+                    .map(|_| [0.0, -0.0, 0.3, -0.7][next(4) as usize])
+                    .collect();
+                let mut b = a.clone();
+                let taken = (next(20) == 0).then(|| next(outputs as u64) as usize);
+                let removed = next(60) == 0;
+                for feed in [&mut now, &mut then] {
+                    feed.scratch.clone_from(&scratch);
+                    feed.removing |= removed;
+                    if let Some(output) = taken {
+                        feed.output_taken[output] = true;
+                    }
+                }
+                match now.level == now.fade_frames
+                    && !now.removing
+                    && !now.output_taken.contains(&true)
+                {
+                    true => steady += 1,
+                    false => fading += 1,
+                }
+                now.mix_into(&mut a);
+                then.mix_fading(&mut b);
+                let same = a.iter().zip(&b).all(|(a, b)| a.to_bits() == b.to_bits());
+                assert!(same, "other bits in round {round}");
+                assert_eq!(now.level, then.level);
+                assert_eq!(now.output_levels, then.output_levels);
+            }
+        }
+        assert!(steady > 1_000 && fading > 1_000, "{steady} {fading}");
     }
 
     /// Two changes of one stream's map whose feeds start in the same block
