@@ -8,6 +8,15 @@
 //! keeps the audio-thread rule: no locks, no allocation, no formatting, no
 //! system call other than reading the host clock.
 //!
+//! One exception, on purpose: DoIOOperation may wake the ticker
+//! ([`nudge_ticker`]). While the memory's name is out and the last look at
+//! the console is over [`LOOK_STALE_NS`] old, it signals the ticker's
+//! semaphore, at most once every [`NUDGE_EVERY_NS`] across all IO threads:
+//! no lock, no wait, no allocation, at most one kernel call (the
+//! semaphore's signal, which wakes the ticker if it waits). A timer the
+//! system lets slip then cannot leave the user at the screen without a
+//! look while audio runs.
+//!
 //! # Who steps the clock
 //!
 //! The clock moves in two ways: GetZeroTimeStamp (Core Audio's IO threads,
@@ -113,6 +122,60 @@ pub(crate) fn set_lease(until_ns: Option<u64>) {
 /// clock, so safe on the audio thread.
 pub(crate) fn lease_holds() -> bool {
     host_now() < LEASE_UNTIL.load(Ordering::Acquire)
+}
+
+/// How old the last look may be before DoIOOperation wakes the ticker.
+pub(crate) const LOOK_STALE_NS: u64 = 100_000_000;
+/// DoIOOperation wakes the ticker at most this often (the usual wake).
+pub(crate) const NUDGE_EVERY_NS: u64 = 85_000_000;
+/// The two above in host ticks, set at Initialize.
+static LOOK_STALE_TICKS: AtomicU64 = AtomicU64::new(u64::MAX);
+static NUDGE_EVERY_TICKS: AtomicU64 = AtomicU64::new(u64::MAX);
+/// Host time (ticks) of the last look at the console, and of the last
+/// time DoIOOperation woke the ticker.
+static LOOKED_AT: AtomicU64 = AtomicU64::new(0);
+static NUDGED_AT: AtomicU64 = AtomicU64::new(0);
+
+/// DoIOOperation calls, and those the lease held (silence), since the
+/// counts were last taken (`take_io_counts`).
+static IO_CALLS: AtomicU64 = AtomicU64::new(0);
+static IO_HELD: AtomicU64 = AtomicU64::new(0);
+
+/// A look at the console has just been made (not for the audio path).
+pub(crate) fn looked() {
+    LOOKED_AT.store(host_now(), Ordering::Relaxed);
+}
+
+/// (DoIOOperation calls, of which held) since the last time; starts again from 0.
+pub(crate) fn take_io_counts() -> (u64, u64) {
+    (
+        IO_CALLS.swap(0, Ordering::Relaxed),
+        IO_HELD.swap(0, Ordering::Relaxed),
+    )
+}
+
+/// The audio path's one exception to its rule (see the module notes):
+/// wakes the ticker if the last look is stale, at most once every
+/// [`NUDGE_EVERY_NS`]. Atomics only, and at most one semaphore signal.
+fn nudge_ticker(now: u64) {
+    if LEASE_UNTIL.load(Ordering::Relaxed) == u64::MAX {
+        return; // the name is out to nobody: no look is needed
+    }
+    if now.saturating_sub(LOOKED_AT.load(Ordering::Relaxed))
+        < LOOK_STALE_TICKS.load(Ordering::Relaxed)
+    {
+        return;
+    }
+    let last = NUDGED_AT.load(Ordering::Relaxed);
+    if now.saturating_sub(last) < NUDGE_EVERY_TICKS.load(Ordering::Relaxed) {
+        return;
+    }
+    if NUDGED_AT
+        .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok()
+    {
+        crate::ticker::signal();
+    }
 }
 
 /// Moves the test's host time on by `ticks` (from the host clock if none is set).
@@ -327,7 +390,12 @@ pub(crate) fn tick() {
 /// an owner can read the card's line before the first zero timestamp.
 pub fn start_clock(region: Region, ticks_per_second: f64) {
     TICKS_PER_SECOND.store(ticks_per_second.to_bits(), Ordering::Relaxed);
+    let ticks = |ns: u64| (ns as f64 * ticks_per_second / 1e9) as u64;
+    LOOK_STALE_TICKS.store(ticks(LOOK_STALE_NS), Ordering::Relaxed);
+    NUDGE_EVERY_TICKS.store(ticks(NUDGE_EVERY_NS), Ordering::Relaxed);
     let now = host_now();
+    LOOKED_AT.store(now, Ordering::Relaxed);
+    NUDGED_AT.store(0, Ordering::Relaxed);
     let mut clock = CardClock::new(now, ticks_per_second);
     let t = clock.advance(now, None);
     let _claim = Claim::wait();
@@ -391,7 +459,8 @@ fn frame_of(sample_time: f64) -> u64 {
 /// sample time, silence where the ring holds nothing. Past the console
 /// guard's lease (`lease_holds`) the mix goes nowhere and the input is
 /// silence: the user the memory went to has not been seen at the screen
-/// for too long.
+/// for too long. Each call is counted (and each held one); a stale look
+/// wakes the ticker (`nudge_ticker`).
 ///
 /// # Safety
 /// `cycle` is null or a valid cycle info; `buf` is null or holds `frames`
@@ -401,9 +470,14 @@ pub unsafe fn do_io(stream: u32, op: u32, frames: u32, cycle: *const CycleInfo, 
         return;
     }
     let frames = frames as usize;
+    let now = host_now();
+    let holds = now < LEASE_UNTIL.load(Ordering::Acquire);
+    nudge_ticker(now);
     match (op, stream) {
         (OP_WRITE_MIX, STREAM_OUT) => {
-            if !lease_holds() {
+            IO_CALLS.fetch_add(1, Ordering::Relaxed);
+            if !holds {
+                IO_HELD.fetch_add(1, Ordering::Relaxed);
                 return;
             }
             let outputs = state::outputs();
@@ -421,7 +495,9 @@ pub unsafe fn do_io(stream: u32, op: u32, frames: u32, cycle: *const CycleInfo, 
         (OP_READ_INPUT, STREAM_IN) => {
             let inputs = state::inputs();
             let out = std::slice::from_raw_parts_mut(buf as *mut f32, frames * inputs as usize);
-            if !lease_holds() {
+            IO_CALLS.fetch_add(1, Ordering::Relaxed);
+            if !holds {
+                IO_HELD.fetch_add(1, Ordering::Relaxed);
                 out.fill(0.0);
                 return;
             }

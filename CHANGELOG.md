@@ -28,10 +28,12 @@ under them and stay as written.
   notification or the next ticker wake (about 85 ms; each wake looks)
   sees the change. However late those come, the audio path moves nothing
   to or from memory whose user was not confirmed at the screen in the
-  last 6 s (a lease that fails closed: with no ticker, silence until a look succeeds; 6 s is above
-  the longest gap between the plug-in's wakes seen, 4.3 s; the rightful user is held only if no
-  look succeeds for 6 s),
-  so the old engine hears the card for at most 6 s after the switch. The plug-in's ticker is woken
+  last 30 s (a lease that fails closed: with no ticker, silence until a look succeeds; 30 s is far
+  above the latest wake seen, 12.3 s; the rightful user is held only if no look succeeds for 30 s;
+  a look that sees another user, or 1 s of unknown answers, closes at once),
+  so the old engine hears the card for at most 30 s after the switch if no look comes. While audio
+  runs, the IO cycle wakes the ticker when its last look is over 100 ms old, and each late look logs
+  the IO calls held, starts and stops since the one before. The plug-in's ticker is woken
   by a strict dispatch timer (the log says when the timer did not fire and the ticker's own
   wait woke it), and IO starting asks it for a fresh look without waiting. Only the memory is gated: the card is
   still an ordinary Core Audio device for every user's programs. The

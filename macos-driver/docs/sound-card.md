@@ -150,11 +150,11 @@ to nobody else. The design and its reasons are in
   user switching, or a log out and in), the plug-in makes new memory under
   a new name and withdraws the old as soon as configd's notification or
   the next ticker wake (about 85 ms) sees the change. However late those
-  come, the audio path stops moving audio to and from the old memory 6 s
+  come, the audio path stops moving audio to and from the old memory 30 s
   after the last look that confirmed its user (the lease, a backstop that
-  fails closed and is longer than the longest gap seen between the
-  plug-in's wakes, 4.3 s: the rightful user is held only if no look
-  succeeds for 6 s); until then the first user's engine still hears what is
+  fails closed, for when no look at all comes: the rightful user is held
+  only if no look succeeds for 30 s; a look that sees the user gone closes
+  at once); until then the first user's engine still hears what is
   played to the card. The first user's engine sees
   `Reconfigured` from its next ring call and `NotConsoleUser` from
   `reattach`; once the memory is withdrawn no audio played reaches it,
@@ -831,7 +831,7 @@ What changed:
 - **If the thread cannot be made**, or later stops on a panic, the card
   works as earlier builds did (the clock moves only during IO; the plug-in
   starts the thread again at the next request, and until a look succeeds
-  the card is silent once its 6 s lease runs out: see
+  the card is silent once its 30 s lease runs out: see
   `docs/design/card-access.md`), and its
   status says so: "the clock moves only during IO: no ticker thread" or
   "...: the ticker thread stopped" (both tested).

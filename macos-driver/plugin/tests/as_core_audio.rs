@@ -2801,11 +2801,13 @@ fn refusals_are_logged_at_most_once_a_second() {
 #[test]
 fn the_audio_path_obeys_the_lease() {
     let _turn = serial();
-    // The host clock stands still unless the test moves it, and the
-    // ticker does not wake on its own: only this test's looks confirm
-    // the user at the screen.
+    let _spawns = Spawns;
+    // The host clock stands still unless the test moves it, and no ticker
+    // runs (IO would wake one): only this test's looks confirm the user at
+    // the screen.
     let t0 = now_ticks();
     let clock = FakeClock::at(t0, Duration::from_secs(3_600));
+    refuse_ticker_spawn_for_tests();
     let card = Card::start();
     let m = card.shared();
     card.start_io();
@@ -2823,10 +2825,10 @@ fn the_audio_path_obeys_the_lease() {
     card.io(OP_READ_INPUT, 512.0, &mut heard);
     assert_eq!(heard, block, "the input did not play inside the lease");
 
-    // 6.1 s with no look that confirmed the user: past the 6 s lease.
+    // 30.1 s with no look that confirmed the user: past the 30 s lease.
     let tps = host_ticks_per_second();
     let lines_before = log_lines_for_tests().len();
-    clock.set(t0 + (6.1 * tps) as u64);
+    clock.set(t0 + (30.1 * tps) as u64);
     for k in 1..=4 {
         let mut buf = ramp(512);
         card.io(OP_WRITE_MIX, 512.0 * k as f64, &mut buf);
@@ -2917,23 +2919,29 @@ fn the_ticker_looks_at_every_usual_wake_with_no_notification() {
 #[test]
 fn the_rightful_user_keeps_the_lease_past_its_length() {
     let _turn = serial();
+    // 40 s of IO on a host clock that moves 0.5 s every 20 ms, the ticker
+    // waking every 85 ms (of real time): never held.
+    let t0 = now_ticks();
+    let clock = FakeClock::at(t0, Duration::from_millis(85));
+    let tps = host_ticks_per_second();
     let card = Card::start();
     let m = card.shared();
     card.start_io();
     let mut at = 0.0;
     let mut head = 0;
-    // 6.5 s of IO on the real clock, the ticker at its usual wakes: never held.
-    let end = Instant::now() + Duration::from_millis(6_500);
-    while Instant::now() < end {
+    for k in 0..80u32 {
+        clock.set(t0 + (0.5 * f64::from(k) * tps) as u64);
         let mut buf = ramp(512);
         card.io(OP_WRITE_MIX, at, &mut buf);
         let now = m.region().output_head();
-        assert!(now > head, "output was held at sample {at}");
+        assert!(now > head, "output was held {} s in", 0.5 * f64::from(k));
         head = now;
         at += 512.0;
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(Duration::from_millis(20));
     }
     card.stop_io();
+    drop(card);
+    drop(clock);
 }
 
 #[test]
@@ -2961,7 +2969,7 @@ fn without_a_ticker_the_card_goes_silent_after_the_lease_until_a_look_succeeds()
     let status = || card.get_text(2, &addr("pdSt", "glob", 0));
 
     // Past the lease with no ticker to look: silent, and the status says why.
-    clock.set(at(6.1));
+    clock.set(at(30.1));
     assert!(!write(&card), "audio passed past the lease with no ticker");
     let s = status();
     assert!(s.contains("silent"), "{s}");
@@ -2977,7 +2985,7 @@ fn without_a_ticker_the_card_goes_silent_after_the_lease_until_a_look_succeeds()
     assert_eq!(ticker_threads_for_tests(), 0);
 
     // Silent again past the lease of that look.
-    clock.set(at(12.3));
+    clock.set(at(60.3));
     assert!(!write(&card));
 
     // The ticker may start again: the next request (after the restart's
@@ -2999,7 +3007,7 @@ fn without_a_ticker_the_card_goes_silent_after_the_lease_until_a_look_succeeds()
         "{:?}",
         &lines[before..]
     );
-    clock.set(at(18.5));
+    clock.set(at(90.5));
     ticker_wakes(3);
     assert!(write(&card), "audio did not come back with the ticker");
     card.stop_io();
@@ -3030,8 +3038,8 @@ fn a_request_dates_its_look_from_before_the_lookup() {
     set_console_lookup_delay_for_tests(Some(Duration::from_millis(1_500)));
     assert!(AccessName::parse(&card.access_as(my_pid())).is_some());
     set_console_lookup_delay_for_tests(None);
-    // The look is dated 1 s, so the lease ends at 7 s, not 8.5 s.
-    clock.set(at(7.1));
+    // The look is dated 1 s, so the lease ends at 31 s, not 32.5 s.
+    clock.set(at(31.1));
     let before = r.output_head();
     let mut buf = ramp(512);
     card.io(OP_WRITE_MIX, 0.0, &mut buf);
@@ -3094,7 +3102,7 @@ fn without_a_ticker_a_user_who_left_is_silent_by_the_lease() {
     // The user leaves; no notification, no request, no ticker: only the
     // lease stands between the old engine and the card.
     set_console_uid_for_tests(Some(Some(my_uid() + 1)));
-    clock.set(at(6.1));
+    clock.set(at(30.1));
     let before = r.output_head();
     let mut buf = ramp(512);
     card.io(OP_WRITE_MIX, 0.0, &mut buf);
@@ -3114,11 +3122,11 @@ fn io_starting_takes_a_fresh_look() {
     let clock = FakeClock::at(t0, Duration::from_secs(3_600));
     let tps = host_ticks_per_second();
     let at = |s: f64| t0 + (s * tps) as u64;
-    // Granted at 0 s; IO starts at 5.9 s with the same user at the screen.
+    // Granted at 0 s; IO starts at 29.9 s with the same user at the screen.
     let card = Card::start();
     let m = card.shared();
     let r = m.region();
-    clock.set(at(5.9));
+    clock.set(at(29.9));
     let from = ticker_counts_for_tests().0;
     card.start_io();
     // StartIO asked the ticker for a look: wait for its wake, and its end.
@@ -3128,10 +3136,10 @@ fn io_starting_takes_a_fresh_look() {
         std::thread::sleep(Duration::from_millis(1));
     }
     std::thread::sleep(Duration::from_millis(50));
-    // At 7 s the grant's lease is over, but not the one of the look IO's
+    // At 31 s the grant's lease is over, but not the one of the look IO's
     // start asked for; configd no longer answers, so nothing else renews it.
     set_console_uid_for_tests(Some(None));
-    clock.set(at(7.0));
+    clock.set(at(31.0));
     let before = r.output_head();
     let mut buf = ramp(512);
     card.io(OP_WRITE_MIX, 0.0, &mut buf);
@@ -3197,7 +3205,7 @@ fn start_io_never_waits_for_configd_and_the_tickers_look_renews() {
     let m = card.shared();
     let r = m.region();
     // The grant's lease has run out; configd now takes 3 s to answer.
-    clock.set(t0 + (6.5 * tps) as u64);
+    clock.set(t0 + (30.5 * tps) as u64);
     let _unblock = NoBlock;
     set_console_lookup_block_for_tests(Some(Duration::from_secs(3)));
     let began = Instant::now();
@@ -3290,7 +3298,7 @@ fn after_a_run_out_lease_io_waits_only_for_the_tickers_look() {
     let r = m.region();
     let mut worst = Duration::ZERO;
     for k in 1..=20u32 {
-        clock.set(t0 + (6.5 * f64::from(k) * tps) as u64);
+        clock.set(t0 + (30.5 * f64::from(k) * tps) as u64);
         let began = Instant::now();
         card.start_io();
         let deadline = began + Duration::from_secs(2);
@@ -3409,4 +3417,231 @@ fn a_live_strict_timer_leaves_no_fallback_line() {
         &lines[before..]
     );
     drop(card);
+}
+
+/// Ticker threads can start again when dropped.
+struct Spawns;
+impl Drop for Spawns {
+    fn drop(&mut self) {
+        allow_ticker_spawn_for_tests();
+    }
+}
+
+/// Reads one block of input; true if it came from the memory (not silence).
+fn hears(card: &Card, r: &Region, at: u64) -> bool {
+    let block: Vec<f32> = (0..1024).map(|i| 0.25 + i as f32 * 1e-4).collect();
+    if r.put_input(r.generation(), at, &block).is_err() {
+        return false;
+    }
+    let mut heard = vec![0.0f32; 1024];
+    card.io(OP_READ_INPUT, at as f64, &mut heard);
+    heard == block
+}
+
+#[test]
+fn a_ticker_12_s_or_29_s_late_holds_no_cycle_for_the_user_at_the_screen() {
+    let _turn = serial();
+    let _spawns = Spawns;
+    // No ticker at all: the latest a ticker can be. Only the lease decides.
+    let t0 = now_ticks();
+    let clock = FakeClock::at(t0, Duration::from_secs(3_600));
+    let tps = host_ticks_per_second();
+    refuse_ticker_spawn_for_tests();
+    let card = Card::start();
+    assert_eq!(ticker_threads_for_tests(), 0);
+    let m = card.shared();
+    let r = m.region();
+    card.start_io();
+    let mut at = 512u64;
+    for late in [12.0, 29.0, 29.9] {
+        clock.set(t0 + (late * tps) as u64);
+        assert!(reaches(&card, &r), "output held {late} s after the grant");
+        at += 1024;
+        assert!(hears(&card, &r, at), "input held {late} s after the grant");
+    }
+    card.stop_io();
+    drop(card);
+    drop(clock);
+}
+
+#[test]
+fn with_every_look_failing_the_card_closes_at_30_s() {
+    let _turn = serial();
+    let _spawns = Spawns;
+    let t0 = now_ticks();
+    let clock = FakeClock::at(t0, Duration::from_secs(3_600));
+    let tps = host_ticks_per_second();
+    refuse_ticker_spawn_for_tests();
+    let card = Card::start();
+    let m = card.shared();
+    let r = m.region();
+    card.start_io();
+    clock.set(t0 + (30.1 * tps) as u64);
+    assert!(!reaches(&card, &r), "output passed 30.1 s with no look");
+    assert!(!hears(&card, &r, 4096), "input passed 30.1 s with no look");
+    card.stop_io();
+    drop(card);
+    drop(clock);
+}
+
+#[test]
+fn a_departure_still_closes_at_once() {
+    let _turn = serial();
+    // Another uid: at the next usual wake.
+    let card = Card::start();
+    let old = card.shared();
+    let r = unsafe { Region::from_init(old.ptr) };
+    ticker_wakes(2);
+    set_console_uid_for_tests(Some(Some(my_uid() + 1)));
+    let began = Instant::now();
+    while !r.revoked() {
+        assert!(
+            began.elapsed() < Duration::from_secs(1),
+            "another uid did not close"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    drop(card);
+    // Unknown answers: once they have lasted 1 s, not 30 s.
+    let card = Card::start();
+    let old = card.shared();
+    let r = unsafe { Region::from_init(old.ptr) };
+    ticker_wakes(2);
+    set_console_uid_for_tests(Some(None));
+    let began = Instant::now();
+    while !r.revoked() {
+        assert!(
+            began.elapsed() < Duration::from_secs(3),
+            "unknown answers did not close"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        began.elapsed() >= Duration::from_millis(900),
+        "closed before 1 s"
+    );
+    drop(card);
+}
+
+#[test]
+fn a_dead_timer_with_io_running_keeps_looking() {
+    let _turn = serial();
+    let _usual = UsualWake;
+    let _live = LiveTimer;
+    // The timer never fires and the ticker's own wait is 40 s: only the
+    // IO cycle can wake it.
+    set_dead_timer_for_tests(true);
+    set_ticker_wake_for_tests(Some(Duration::from_secs(10)));
+    let card = Card::start();
+    let m = card.shared();
+    let r = m.region();
+    card.start_io();
+    std::thread::sleep(Duration::from_millis(100));
+    let from = ticker_counts_for_tests().0;
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_secs(1) {
+        let _ = reaches(&card, &r);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let woke = ticker_counts_for_tests().0 - from;
+    // About one look every 100 ms of IO.
+    assert!(woke >= 5, "the ticker woke {woke} times in 1 s of IO");
+    card.stop_io();
+    drop(card);
+}
+
+#[test]
+fn the_next_look_logs_held_cycles_and_io_starts_and_stops() {
+    let _turn = serial();
+    let _spawns = Spawns;
+    let t0 = now_ticks();
+    let clock = FakeClock::at(t0, Duration::from_secs(3_600));
+    let tps = host_ticks_per_second();
+    refuse_ticker_spawn_for_tests();
+    let card = Card::start();
+    let m = card.shared();
+    let r = m.region();
+    card.start_io();
+    card.stop_io();
+    card.start_io();
+    clock.set(t0 + (30.5 * tps) as u64);
+    for _ in 0..3 {
+        assert!(!reaches(&card, &r));
+    }
+    assert!(!hears(&card, &r, 8192));
+    let before = log_lines_for_tests().len();
+    check_console_for_tests();
+    let lines = log_lines_for_tests();
+    let new = &lines[before..];
+    assert!(
+        new.iter()
+            .any(|l| l.contains("4 held") && l.contains("2 starts") && l.contains("1 stop")),
+        "{new:?}"
+    );
+    // The counts start again from the look.
+    let before = log_lines_for_tests().len();
+    check_console_for_tests();
+    let lines = log_lines_for_tests();
+    assert!(
+        !lines[before..].iter().any(|l| l.contains("held")),
+        "{:?}",
+        &lines[before..]
+    );
+    card.stop_io();
+    drop(card);
+    drop(clock);
+}
+
+#[test]
+fn a_request_logs_the_lapse_it_renews() {
+    let _turn = serial();
+    let _spawns = Spawns;
+    let t0 = now_ticks();
+    let clock = FakeClock::at(t0, Duration::from_secs(3_600));
+    let tps = host_ticks_per_second();
+    refuse_ticker_spawn_for_tests();
+    let card = Card::start();
+    let m = card.shared();
+    let r = m.region();
+    card.start_io();
+    clock.set(t0 + (30.5 * tps) as u64);
+    assert!(!reaches(&card, &r));
+    let before = log_lines_for_tests().len();
+    assert!(AccessName::parse(&card.access_as(my_pid())).is_some());
+    assert!(reaches(&card, &r), "the request's look did not renew");
+    let lines = log_lines_for_tests();
+    let new = &lines[before..];
+    assert!(
+        new.iter()
+            .any(|l| l.contains("lease on the audio path ran out")),
+        "{new:?}"
+    );
+    assert!(new.iter().any(|l| l.contains("1 held")), "{new:?}");
+    card.stop_io();
+    drop(card);
+    drop(clock);
+}
+
+#[test]
+fn sound_starting_after_a_long_silence_loses_nothing() {
+    // One user, nobody else: the card sat idle with no look for 29 s (a
+    // ticker the system kept asleep), then a program starts playing.
+    let _turn = serial();
+    let t0 = now_ticks();
+    let clock = FakeClock::at(t0, Duration::from_secs(3_600));
+    let tps = host_ticks_per_second();
+    let card = Card::start();
+    let m = card.shared();
+    let r = m.region();
+    std::thread::sleep(Duration::from_millis(50));
+    clock.set(t0 + (29.0 * tps) as u64);
+    // The look StartIO asks for cannot answer in time: the first cycle
+    // rests on the lease alone.
+    let _unblock = NoBlock;
+    set_console_lookup_block_for_tests(Some(Duration::from_millis(500)));
+    card.start_io();
+    assert!(reaches(&card, &r), "the first cycle of playback was held");
+    card.stop_io();
+    drop(card);
+    drop(clock);
 }

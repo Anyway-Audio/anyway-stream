@@ -15,7 +15,7 @@ use anyway_card_layout::{
     valid_channels, wrap_name, ConsoleGuard, Region, ACCESS_PREFIX, NONCE_BYTES, REGION_BYTES,
 };
 use std::alloc::{alloc_zeroed, dealloc, handle_alloc_error, Layout};
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering::*};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -296,6 +296,9 @@ pub fn access_for(pid: i32) -> String {
     // old answer as new (that would stretch the lease).
     let now = now_ns();
     let console = access::console_uid();
+    // A request renews without judging how old the last confirmation was:
+    // tell a lapse before this look can hide it.
+    log_lapse(&mut acc, now);
     let changed = matches!(acc.guard.granted(), Some(g) if console != Some(g));
     if changed && !ticker::alive() {
         let look = acc.guard.look(now, console);
@@ -332,6 +335,7 @@ pub fn access_for(pid: i32) -> String {
         }
     };
     publish_lease(&acc);
+    report_look(now, "a request");
     given
 }
 
@@ -422,14 +426,7 @@ fn look_at_console(source: Source) {
     retry_share(&mut acc, Instant::now());
     let now = now_ns();
     let asked = CONSOLE_CHANGED.swap(false, SeqCst);
-    if let Some(ago) = acc.guard.lapsed(now) {
-        access::log(&format!(
-            "the lease on the audio path ran out: the user the card's memory went to \
-             was last confirmed at the screen {} ms ago; no audio moves to or from the \
-             memory until a look confirms that user",
-            ago / 1_000_000
-        ));
-    }
+    log_lapse(&mut acc, now);
     let (look, by) = match source {
         Source::Configd => (
             acc.guard.notified(now, access::console_uid),
@@ -451,8 +448,104 @@ fn look_at_console(source: Source) {
         rotate(&mut acc);
     }
     publish_lease(&acc);
+    report_look(now, by);
 }
 
+/// Logs a lapse of the lease at `now`, once per lapse.
+fn log_lapse(acc: &mut Access, now: u64) {
+    if let Some(ago) = acc.guard.lapsed(now) {
+        access::log(&format!(
+            "the lease on the audio path ran out: the user the card's memory went to \
+             was last confirmed at the screen {} ms ago; no audio moves to or from the \
+             memory until a look confirms that user",
+            ago / 1_000_000
+        ));
+    }
+}
+
+/// StartIO and StopIO calls since the counts were last taken.
+static IO_STARTS: AtomicU64 = AtomicU64::new(0);
+static IO_STOPS: AtomicU64 = AtomicU64::new(0);
+
+/// A gap between looks this long (or longer) gets a line of counts.
+const LATE_LOOK_NS: u64 = 500_000_000;
+
+/// What the audio path did between looks, gathered until a line tells it.
+#[derive(Default)]
+struct IoReport {
+    calls: u64,
+    held: u64,
+    starts: u64,
+    stops: u64,
+    /// When the gathering began, and when the last look was (host ns; 0: none yet).
+    since: u64,
+    last_look: u64,
+    /// When the last line went out (at most one a second).
+    last_line: Option<Instant>,
+}
+
+static IO_REPORT: Mutex<IoReport> = Mutex::new(IoReport {
+    calls: 0,
+    held: 0,
+    starts: 0,
+    stops: 0,
+    since: 0,
+    last_look: 0,
+    last_line: None,
+});
+
+/// After each look (dated `now`, made by `by`): takes the audio path's
+/// counts, and logs them when the lease held some calls or the look came
+/// late (over 500 ms after the one before); at most one line a second, the
+/// counts gathering meanwhile. Marks the look for DoIOOperation's nudge.
+fn report_look(now: u64, by: &str) {
+    io::looked();
+    let (calls, held) = io::take_io_counts();
+    let mut r = IO_REPORT.lock().unwrap_or_else(|e| e.into_inner());
+    r.calls += calls;
+    r.held += held;
+    r.starts += IO_STARTS.swap(0, Relaxed);
+    r.stops += IO_STOPS.swap(0, Relaxed);
+    let gap = if r.last_look == 0 {
+        0
+    } else {
+        now.saturating_sub(r.last_look)
+    };
+    r.last_look = now;
+    let tell = r.held > 0 || gap >= LATE_LOOK_NS;
+    let soon = r
+        .last_line
+        .is_some_and(|t| t.elapsed() < Duration::from_secs(1));
+    if tell && soon {
+        return;
+    }
+    if tell {
+        let n = |k: u64, one: &str, many: &str| format!("{k} {}", if k == 1 { one } else { many });
+        let line = format!(
+            "{by} looked {} ms after the look before; in the last {} ms the audio path \
+             made {}, {} held, and IO had {} and {}",
+            gap / 1_000_000,
+            if r.since == 0 {
+                0
+            } else {
+                now.saturating_sub(r.since) / 1_000_000
+            },
+            n(r.calls, "IO call", "IO calls"),
+            r.held,
+            n(r.starts, "start", "starts"),
+            n(r.stops, "stop", "stops"),
+        );
+        r.last_line = Some(Instant::now());
+        access::log(&line);
+    }
+    let last_line = r.last_line;
+    *r = IoReport {
+        since: now,
+        last_look: now,
+        last_line,
+        ..IoReport::default()
+    };
+}
 /// One line: what a look by `by` found at the screen. A uid, never a name.
 fn log_console(by: &str, console: Option<u32>) {
     let who = match console {
@@ -728,6 +821,7 @@ pub fn set_status(text: &str) {
 /// look; see docs/design/card-access.md).
 pub fn io_started() {
     IO_CLIENTS.fetch_add(1, Relaxed);
+    IO_STARTS.fetch_add(1, Relaxed);
     ticker::signal();
 }
 
@@ -737,6 +831,7 @@ pub fn io_running() -> bool {
 }
 
 pub fn io_stopped() {
+    IO_STOPS.fetch_add(1, Relaxed);
     // Never below zero, whatever Core Audio sends.
     let mut n = IO_CLIENTS.load(Relaxed);
     while n > 0 {
@@ -1058,6 +1153,10 @@ pub fn reset() {
     acc.guard = ConsoleGuard::new();
     acc.share_retry = None;
     io::set_lease(None);
+    let _ = io::take_io_counts();
+    IO_STARTS.store(0, Relaxed);
+    IO_STOPS.store(0, Relaxed);
+    *IO_REPORT.lock().unwrap_or_else(|e| e.into_inner()) = IoReport::default();
     set_ticker_note("");
     drop(acc);
     CONSOLE_CHANGED.store(false, SeqCst);

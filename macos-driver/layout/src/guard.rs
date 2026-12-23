@@ -28,22 +28,27 @@
 //!   that is [`LEASE_NS`] old or older, the audio path moves no audio to
 //!   or from the memory (`may_pass` is false). So however late the looks
 //!   come, the old user's engine hears and feeds the card for at most
-//!   [`LEASE_NS`] after the last time that user was seen at the screen.
+//!   [`LEASE_NS`] (30 s) after the last time that user was seen at the
+//!   screen, if no look at all succeeds meanwhile; a look that sees the
+//!   user gone closes at once.
 
 /// How long, by the clock, configd's answers must stay unknown before
 /// they count as a change: 1 s, well inside the lease. A short blip of
 /// unknown answers (several wakes in a row, now that every wake looks) is
-/// not a change; the lease still runs out 6 s after the last confirmation.
+/// not a change; it is a sign that the user left, so it closes long before
+/// the lease would.
 pub const UNKNOWN_FOR_A_CHANGE_NS: u64 = 1_000_000_000;
 
 /// How long the audio path serves the user the name went to after the
-/// last look that confirmed that user: 6 s. A fail-closed backstop, above
-/// the longest gap between the ticker's wakes seen on macOS 27.3 (4274 ms,
-/// Stream #159): the rightful user is held only if no look succeeds for
-/// 6 s (the ticker stalled, or configd slow to answer, that long in all).
-/// The ordinary cut-off is a look (a wake or configd's notification),
-/// within about 85 ms.
-pub const LEASE_NS: u64 = 6_000_000_000;
+/// last look that confirmed that user, when there is no news at all: 30 s.
+/// A fail-closed backstop for a ticker that never looks again, never no
+/// limit (a dead ticker would leave a departed user connected for good).
+/// It is long because the user at the screen must not go silent: the
+/// ticker has been seen waking 12.3 s late on macOS 27.3 (cardtest.3),
+/// and 4274 ms before that (Stream #159). Signs that the user left do not
+/// wait for it: a look that answers another uid closes at once, and
+/// unknown answers once they have lasted [`UNKNOWN_FOR_A_CHANGE_NS`].
+pub const LEASE_NS: u64 = 30_000_000_000;
 
 const _: () = assert!(UNKNOWN_FOR_A_CHANGE_NS < LEASE_NS);
 
@@ -277,7 +282,7 @@ mod tests {
     /// The ticker's usual wake: a quarter of a zero period.
     const WAKE: u64 = 85_333_333;
     /// The audio path's lease, as the PM set it (round 4).
-    const LEASE: u64 = 6 * S;
+    const LEASE: u64 = 30 * S;
     const _: () = assert!(LEASE == LEASE_NS);
 
     /// A guard as the plug-in has it in Core Audio's helper (configd's
@@ -460,11 +465,12 @@ mod tests {
         assert!(l.looked && !l.rotate);
         assert!(g.may_pass(S + LEASE + LEASE - 1));
         // Unknown or another user: no renewal, and no rotation either.
-        assert!(!g.request(20 * S, None).rotate);
-        assert!(!g.may_pass(20 * S));
-        let l = g.request(20 * S, Some(502));
+        let past = S + 2 * LEASE + S;
+        assert!(!g.request(past, None).rotate);
+        assert!(!g.may_pass(past));
+        let l = g.request(past, Some(502));
         assert!(!l.rotate && l.changed);
-        assert!(!g.may_pass(20 * S));
+        assert!(!g.may_pass(past));
         assert_eq!(g.granted(), Some(501));
     }
 
