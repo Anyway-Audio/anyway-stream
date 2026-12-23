@@ -297,50 +297,133 @@ fn under_the_standard_election_delay_reqs_keep_to_the_interval_without_a_path_de
     assert!(asked(Election::ANYWAY) > 3_000);
 }
 
-/// 9.4 and 8.2.4.4: a leap second the host knows of is announced from 12 h
-/// before its midnight, and the offset changes with it, within two Announce
-/// intervals, both in one Announce; a host late to know changes nothing back.
-#[test]
-fn a_leap_second_the_host_knows_of_is_announced_and_made() {
-    let day = 20_000 * DAY_NS + 37 * S;
-    let valid = FLAG_PTP_TIMESCALE | FLAG_UTC_OFFSET_VALID;
-    for (by, flag, after) in [(1, FLAG_LEAP61, 38), (-1, FLAG_LEAP59, 36)] {
-        let make = |utc_offset_valid| {
-            let config = ClockConfig {
-                utc_offset_valid,
-                ..config(1, true, 100)
-            };
-            OrdinaryClock::new(config, ClockModel::fixed(0, day - 13 * 3_600 * S))
-        };
-        let mut clock = make(true);
-        let mut said = Vec::new();
-        for second in 0..14 * 3_600 {
-            let now = second * S;
-            // As the service does; the host knows the new offset 60 s late.
-            let past = second - 13 * 3_600;
-            clock.set_known_leap((past < 0).then_some(by), now);
-            clock.set_known_utc_offset(Some(if past < 60 { 37 } else { after }));
-            for transmit in clock.poll(now) {
-                if let Ok((header, Message::Announce(a))) = ptp::parse(&transmit.bytes) {
-                    let entry = (a.utc_offset, header.flags);
-                    if said.last().is_none_or(|&(_, last)| last != entry) {
-                        said.push((past, entry));
-                    }
+/// What a clock says over the end of the UTC day before `day` (days since
+/// 1970), from 13 h before to 1 h after: the second, from that midnight, and
+/// the offset and flags, at each change. The host's clock is `behind` s
+/// behind this one's; `host` gives, for a second by the host's clock, the
+/// leap second it knows of and its offset.
+fn said_over_midnight(
+    day: i64,
+    behind: i64,
+    host: impl Fn(i64) -> (Option<i16>, i16),
+) -> Vec<(i64, (i16, u16))> {
+    let midnight = day * DAY_NS + 37 * S;
+    let config = ClockConfig {
+        utc_offset_valid: true,
+        ..config(1, true, 100)
+    };
+    let mut clock = OrdinaryClock::new(config, ClockModel::fixed(0, midnight - 13 * 3_600 * S));
+    let mut said: Vec<(i64, (i16, u16))> = Vec::new();
+    for second in 0..14 * 3_600 {
+        let (now, past) = (second * S, second - 13 * 3_600);
+        // As the service does, once a second.
+        let (by, offset) = host(past - behind);
+        let in_ns = (behind - past) * S;
+        clock.set_known_leap(by.map(|by| HostLeap { by, in_ns }), now);
+        clock.set_known_utc_offset(Some(offset));
+        for transmit in clock.poll(now) {
+            if let Ok((header, Message::Announce(a))) = ptp::parse(&transmit.bytes) {
+                let entry = (a.utc_offset, header.flags);
+                if said.last().is_none_or(|&(_, last)| last != entry) {
+                    said.push((past, entry));
                 }
             }
         }
-        // It starts serving after listening.
-        assert_eq!(said[0].1, (37, valid));
-        assert_eq!(said.len(), 3, "{said:?}");
-        assert_eq!(said[1], (-12 * 3_600, (37, valid | flag)));
-        assert_eq!(said[2].1, (after, valid));
-        assert!((-2..=2).contains(&said[2].0), "{said:?}");
-
-        // With an offset not known to be right, no leap second is known.
-        let mut clock = make(false);
-        clock.set_known_leap(Some(by), 12 * 3_600 * S);
-        assert_eq!(clock.announce_flags(12 * 3_600 * S), FLAG_PTP_TIMESCALE);
     }
+    said
+}
+
+const VALID: u16 = FLAG_PTP_TIMESCALE | FLAG_UTC_OFFSET_VALID;
+
+/// 9.4 and 8.2.4.4: a leap second the host knows of is announced from 12 h
+/// before its midnight, and the offset changes with it, within two Announce
+/// intervals, both in one Announce; a host late to know changes nothing
+/// back, and one whose clock is some way off this one's changes nothing.
+#[test]
+fn a_leap_second_the_host_knows_of_is_announced_and_made() {
+    for (by, flag, after) in [(1, FLAG_LEAP61, 38), (-1, FLAG_LEAP59, 36)] {
+        // The host reads the new offset a minute late, or at once.
+        for (behind, late) in [(0, 60), (30, 60), (30, 0), (100, 0), (-30, 60), (-200, 60)] {
+            let said = said_over_midnight(LEAP_DAY_END, behind, |at| {
+                let offset = if at < late { 37 } else { after };
+                ((at < 0).then_some(by), offset)
+            });
+            let what = format!("{by} {behind} {late}: {said:?}");
+            assert_eq!(said.len(), 3, "{what}");
+            // It starts serving after listening.
+            assert_eq!(said[0].1, (37, VALID), "{what}");
+            assert_eq!(said[1], (-12 * 3_600, (37, VALID | flag)), "{what}");
+            assert_eq!(said[2].1, (after, VALID), "{what}");
+            // A host a good way ahead has the new offset first.
+            let at = if behind < -60 { behind + 60 } else { 0 };
+            assert!((at - 2..=at + 2).contains(&said[2].0), "{what}");
+        }
+    }
+
+    // With an offset not known to be right, no leap second is known.
+    let mut clock = OrdinaryClock::new(
+        config(1, true, 100),
+        ClockModel::fixed(0, LEAP_DAY_END * DAY_NS + (37 - 3_600) * S),
+    );
+    let leap = HostLeap {
+        by: 1,
+        in_ns: 3_600 * S,
+    };
+    clock.set_known_leap(Some(leap), 0);
+    assert_eq!(clock.announce_flags(0), VALID | FLAG_LEAP61);
+    clock.set_utc_offset_valid(false);
+    assert_eq!(clock.announce_flags(0), FLAG_PTP_TIMESCALE);
+}
+
+/// 9.4: none is announced or made on a day no leap second is on (4 October
+/// 2024), nor one the host takes back, an hour or 5 s before its midnight.
+#[test]
+fn a_leap_second_on_a_wrong_day_or_taken_back_is_not_made() {
+    let wrong_day = said_over_midnight(20_000, 0, |at| ((at < 0).then_some(1), 37));
+    assert_eq!(wrong_day.len(), 1, "{wrong_day:?}");
+    // Taken back 5 s before the host's midnight, a clock 30 s ahead of the
+    // host has made it already.
+    for (before, clocks) in [(3_600, &[0, 30, -30][..]), (5, &[0, -30])] {
+        for &behind in clocks {
+            let said =
+                said_over_midnight(LEAP_DAY_END, behind, |at| ((at < -before).then_some(1), 37));
+            assert!(
+                said.iter().all(|(_, (offset, _))| *offset == 37),
+                "{said:?}"
+            );
+            assert_eq!(said.last().unwrap().1, (37, VALID), "{said:?}");
+        }
+    }
+}
+
+/// I.3.3: with 17.8 off, a better master at another interval is said, once,
+/// and a flood of them once a minute; with it on, or at the same interval,
+/// nothing.
+#[test]
+fn a_leader_at_another_announce_interval_is_said_under_the_standard_election() {
+    let said = |election, stated: i8, flood: bool| {
+        let config = ClockConfig {
+            election,
+            ..strict(5, 200)
+        };
+        let mut clock = started(config, 1_000);
+        for second in 0..120u8 {
+            let last = if flood { second } else { 1 };
+            let bytes = announce_at(last, 10, u16::from(second), stated);
+            clock.handle_message(&bytes, i64::from(second) * S);
+        }
+        all_events(&clock)
+            .iter()
+            .filter(|e| {
+                matches!(e, PtpEvent::AnnounceIntervalDiffers { stated_log, own_log: 1, .. }
+                    if *stated_log == stated)
+            })
+            .count()
+    };
+    assert_eq!(said(Election::STANDARD, 3, false), 1);
+    assert_eq!(said(Election::STANDARD, 3, true), 2);
+    assert_eq!(said(Election::STANDARD, 1, false), 0);
+    assert_eq!(said(Election::ANYWAY, 3, false), 0);
 }
 
 /// 9.3.5: the time properties are the master's while it is followed, though

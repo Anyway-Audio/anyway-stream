@@ -9,6 +9,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
+use crate::ordinary_clock::HostLeap;
+use crate::phc_tools::nmea::day_may_leap;
+
 /// DSCP for media packets (AF41), as AES67 recommends.
 pub const DSCP_MEDIA: u8 = 34;
 /// DSCP for PTP event packets (EF), as AES67 recommends.
@@ -52,34 +55,33 @@ pub fn tai_offset() -> TaiOffset {
         }
     }
     let offset = read_tai_offset();
-    *cache = Some((now, offset));
+    // Not kept while its sources differ, as they may for a moment at a leap
+    // second.
+    *cache = offset.known.then_some((now, offset));
     offset
 }
 
 fn read_tai_offset() -> TaiOffset {
-    if let Some(seconds) = kernel_tai_offset() {
-        return TaiOffset {
-            seconds,
-            known: true,
-        };
-    }
     let utc_s = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    for path in LEAP_SECONDS_LISTS {
-        let found = std::fs::read_to_string(path)
-            .ok()
-            .and_then(|text| leap_seconds_offset(&text, utc_s));
-        if let Some(seconds) = found {
-            return TaiOffset {
-                seconds,
-                known: true,
-            };
-        }
-    }
+    let listed = LEAP_SECONDS_LISTS.iter().find_map(|path| {
+        let text = std::fs::read_to_string(path).ok()?;
+        leap_seconds_offset(&text, utc_s)
+    });
+    settled_tai_offset(kernel_tai_offset(), listed)
+}
+
+/// The offset from the kernel's and the list's: known when one of them has
+/// it and the other does not say another. The list's where they differ.
+fn settled_tai_offset(kernel: Option<i16>, listed: Option<i16>) -> TaiOffset {
     TaiOffset {
-        seconds: TAI_OFFSET_S as i16,
-        known: false,
+        seconds: listed.or(kernel).unwrap_or(TAI_OFFSET_S as i16),
+        known: match (kernel, listed) {
+            (Some(kernel), Some(listed)) => kernel == listed,
+            (None, None) => false,
+            _ => true,
+        },
     }
 }
 
@@ -100,34 +102,107 @@ fn kernel_tai_offset() -> Option<i16> {
     }
 }
 
-/// The leap second at the end of the UTC day now running, as this machine
-/// knows it: 1 (the last minute has 61 seconds), -1 (59), or `None`. From
-/// the kernel, while a time service keeps it (Linux with glibc, macOS), or
-/// the leap second list while it has not expired. Read-only.
-pub(crate) fn leap_second_today() -> Option<i16> {
-    use std::sync::Mutex;
-    if let Some(by) = kernel_leap_today() {
-        return Some(by);
+/// What this machine knows of UTC now, as [`HostUtc::look`] settles it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct KnownUtc {
+    /// TAI − UTC, seconds, when a source vouches for it.
+    pub offset: Option<i16>,
+    /// The leap second at the end of the UTC day now running.
+    pub leap: Option<HostLeap>,
+}
+
+/// Weighs what the machine's sources say of leap seconds: the kernel, which
+/// repeats what an NTP server told the time service, and the leap second
+/// list. The kernel is not believed on a day that no leap second is on
+/// ([`day_may_leap`]), nor against a list that has not expired. Where they
+/// conflict no leap second is known, nor the offset, until the kernel has
+/// the offset from before again, or the list bears the new one out: a
+/// kernel wrongly told makes its leap second all the same.
+#[derive(Debug, Default)]
+pub(crate) struct HostUtc {
+    /// The offset from before a conflict, while it lasts.
+    before: Option<i16>,
+}
+
+impl HostUtc {
+    /// Reads the sources. Call it every second or so. Read-only.
+    pub(crate) fn read(&mut self) -> KnownUtc {
+        let utc_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as i64);
+        let utc_s = (utc_ns / 1_000_000_000) as u64;
+        self.look(
+            kernel_leap_today(),
+            listed_leap(utc_s),
+            tai_offset(),
+            utc_ns,
+        )
     }
-    // The list, read again once a minute: what it says, and until when.
-    static CACHE: Mutex<Option<(i64, Option<LeapAhead>)>> = Mutex::new(None);
-    let utc_s = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
+
+    /// `kernel`: the leap second the kernel is to make today. `listed`: the
+    /// next one of a list that has not expired; the outer `None` without
+    /// such a list.
+    fn look(
+        &mut self,
+        kernel: Option<i16>,
+        listed: Option<Option<LeapAhead>>,
+        tai: TaiOffset,
+        utc_ns: i64,
+    ) -> KnownUtc {
+        const DAY_S: i64 = 86_400;
+        let utc_s = utc_ns.div_euclid(1_000_000_000);
+        let today = listed.map(|next| next.and_then(|leap| leap.today(utc_s as u64)));
+        let conflict = match (kernel, today) {
+            (None, _) => false,
+            (Some(_), _) if !day_may_leap(utc_s) => true,
+            (Some(by), Some(listed)) => listed != Some(by),
+            (Some(_), None) => false,
+        };
+        if conflict {
+            self.before.get_or_insert(tai.seconds);
+        } else if self
+            .before
+            .is_some_and(|before| tai.seconds == before || (listed.is_some() && tai.known))
+        {
+            self.before = None;
+        }
+        if self.before.is_some() {
+            return KnownUtc {
+                offset: None,
+                leap: None,
+            };
+        }
+        let midnight_ns = (utc_s.div_euclid(DAY_S) + 1) * DAY_S * 1_000_000_000;
+        KnownUtc {
+            offset: tai.known.then_some(tai.seconds),
+            leap: kernel.or(today.flatten()).map(|by| HostLeap {
+                by,
+                in_ns: midnight_ns - utc_ns,
+            }),
+        }
+    }
+}
+
+/// The next leap second of this machine's leap second list, read again once
+/// a minute; the outer `None` without one that has not expired.
+fn listed_leap(utc_s: u64) -> Option<Option<LeapAhead>> {
+    use std::sync::Mutex;
+    type Listed = Option<Option<LeapAhead>>;
+    static CACHE: Mutex<Option<(i64, Listed)>> = Mutex::new(None);
     let now = local_now_ns();
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    let next = match *cache {
-        Some((at, next)) if now.saturating_sub(at) < 60_000_000_000 => next,
-        _ => {
-            let next = LEAP_SECONDS_LISTS
-                .iter()
-                .filter_map(|path| std::fs::read_to_string(path).ok())
-                .find_map(|text| next_leap(&text, utc_s));
-            *cache = Some((now, next));
-            next
+    if let Some((at, listed)) = *cache {
+        if now.saturating_sub(at) < 60_000_000_000 {
+            return listed;
         }
-    };
-    next.and_then(|leap| leap.today(utc_s))
+    }
+    let listed = LEAP_SECONDS_LISTS
+        .iter()
+        .filter_map(|path| std::fs::read_to_string(path).ok())
+        .find(|text| leap_seconds_offset(text, utc_s).is_some())
+        .map(|text| next_leap(&text, utc_s));
+    *cache = Some((now, listed));
+    listed
 }
 
 /// The leap second the kernel is to make at the end of the day, when a time
@@ -169,7 +244,7 @@ impl LeapAhead {
 
 /// The first change after Unix time `utc_s` in the text of a
 /// `leap-seconds.list` ([`leap_seconds_offset`]) that has not expired.
-pub(crate) fn next_leap(text: &str, utc_s: u64) -> Option<LeapAhead> {
+fn next_leap(text: &str, utc_s: u64) -> Option<LeapAhead> {
     let before = leap_seconds_offset(text, utc_s)?;
     let now = utc_s.checked_add(NTP_TO_UNIX_S)?;
     let (at, offset) = text
@@ -2922,6 +2997,85 @@ mod tai_tests {
         );
         let no_expiry = "3692217600 37\n";
         assert_eq!(leap_seconds_offset(no_expiry, unix(3_700_000_000)), None);
+    }
+
+    /// 9.4 and the review of 2026-12-22: the kernel's word alone, from one
+    /// NTP server that is wrong, makes no leap second on another day than 30
+    /// June and 31 December, nor against a list that has not expired; the
+    /// offset is not known then, nor after the kernel made it all the same,
+    /// until the kernel has the old one again or the list the new one.
+    #[test]
+    fn a_leap_second_the_kernel_is_wrongly_told_is_not_known() {
+        const S: i64 = 1_000_000_000;
+        let tai = |seconds, known| TaiOffset { seconds, known };
+        let unknown = KnownUtc {
+            offset: None,
+            leap: None,
+        };
+        let plain = |seconds| KnownUtc {
+            offset: Some(seconds),
+            leap: None,
+        };
+        let day_end = |day: i64| day * 86_400;
+        let (october, december) = (day_end(20_000), day_end(20_819));
+        let list_of = |by| {
+            Some(LeapAhead {
+                at_s: december as u64,
+                by,
+            })
+        };
+        // On 4 October, with no list; and on 31 December, the list knowing
+        // of none or of the other kind.
+        for (midnight, listed) in [
+            (october, None),
+            (october, Some(None)),
+            (december, Some(None)),
+            (december, Some(list_of(-1))),
+        ] {
+            let mut host = HostUtc::default();
+            let noon = (midnight - 43_200) * S;
+            assert_eq!(host.look(None, None, tai(37, true), noon), plain(37));
+            assert_eq!(host.look(Some(1), listed, tai(37, true), noon), unknown);
+            // The kernel makes it: 38, which an unexpired list disputes.
+            let after = (midnight + 100) * S;
+            let made = tai(38, listed.is_none());
+            assert_eq!(host.look(None, listed, made, after), unknown);
+            // Put right.
+            assert_eq!(host.look(None, listed, tai(37, true), after), plain(37));
+            // Taken back before it was made.
+            assert_eq!(host.look(Some(1), listed, tai(37, true), noon), unknown);
+            let back = host.look(None, listed, tai(37, true), noon + S);
+            let listed_by = listed.flatten().map(|l| l.by);
+            assert_eq!(
+                (back.offset, back.leap.map(|l| l.by)),
+                (Some(37), listed_by)
+            );
+        }
+        // Believed: on 31 December, with no list or with one that agrees,
+        // and from the list alone; how long until midnight is with it.
+        for (kernel, listed) in [
+            (Some(1), None),
+            (Some(1), Some(list_of(1))),
+            (None, Some(list_of(1))),
+        ] {
+            let mut host = HostUtc::default();
+            let known = host.look(kernel, listed, tai(37, true), (december - 60) * S);
+            let leap = HostLeap {
+                by: 1,
+                in_ns: 60 * S,
+            };
+            assert_eq!((known.offset, known.leap), (Some(37), Some(leap)));
+            assert_eq!(
+                host.look(None, listed, tai(38, true), (december + 1) * S),
+                plain(38)
+            );
+        }
+        // The kernel's offset and the list's.
+        assert_eq!(settled_tai_offset(Some(38), Some(37)), tai(37, false));
+        assert_eq!(settled_tai_offset(Some(37), Some(37)), tai(37, true));
+        assert_eq!(settled_tai_offset(Some(38), None), tai(38, true));
+        assert_eq!(settled_tai_offset(None, Some(37)), tai(37, true));
+        assert!(!settled_tai_offset(None, None).known);
     }
 
     /// IEEE 1588-2019 9.4: the leap second a list gives is known through the

@@ -292,7 +292,12 @@ pub struct PtpConfig {
     /// kept by a time service (on Linux with glibc and on macOS, the
     /// kernel's NTP state, asked again each second); never for a time
     /// given here. The offset, and a leap second at the end of the day, are
-    /// the kernel's or the leap second list's (IEEE 1588-2019 9.4).
+    /// the kernel's or the leap second list's (IEEE 1588-2019 9.4). The
+    /// kernel's leap second is believed on 30 June and 31 December only,
+    /// and not against a list that has not expired: where they conflict
+    /// none is announced, and the offset is not announced as valid. While
+    /// the time of a lost master is carried on and only this machine knows
+    /// of the leap second, the offset changes up to 60 s after it.
     /// timeSource is INTERNAL_OSCILLATOR: the time is read once, and from
     /// then on no time service keeps it. Known limits: whether macOS reports its
     /// clock as kept while `timed` keeps it has not been checked (if not,
@@ -2246,6 +2251,7 @@ impl PtpService {
                     let mut reset_due = false;
                     let mut retry = Retry::new();
                     let mut sync_checked = local_now_ns();
+                    let mut host_utc = net::HostUtc::default();
                     let mut card_read = local_now_ns();
                     while !stop.load(Ordering::Relaxed) {
                         // The card's clock read eight times a second, so
@@ -2261,12 +2267,11 @@ impl PtpService {
                         {
                             sync_checked = local_now_ns();
                             let synchronised = net::system_clock_synchronised();
-                            let tai = net::tai_offset();
-                            let leap = net::leap_second_today();
+                            let utc = host_utc.read();
                             clock.with(|clock| {
-                                clock.set_known_leap(leap, local_now_ns());
-                                clock.set_known_utc_offset(tai.known.then_some(tai.seconds));
-                                clock.set_utc_offset_valid(synchronised && tai.known)
+                                clock.set_known_leap(utc.leap, local_now_ns());
+                                clock.set_known_utc_offset(utc.offset);
+                                clock.set_utc_offset_valid(synchronised && utc.offset.is_some())
                             });
                         }
                         let (due, own) = clock

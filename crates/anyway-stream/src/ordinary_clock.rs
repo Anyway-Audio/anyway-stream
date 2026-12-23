@@ -36,6 +36,7 @@ pub use crate::follower::PortIntervals;
 use crate::follower::{Follower, LockState, PtpProfile, ServeGuard, Status, ANNOUNCE_INTERVAL_NS};
 use crate::peer_delay::PeerDelay;
 pub use crate::peer_delay::{DelayMechanism, PeerDelayStatus};
+use crate::phc_tools::nmea::day_may_leap;
 
 /// The AES67 media profile's default announce interval, 2 s: AES67-2023
 /// A.2.2 gives a default portDS.logAnnounceInterval of 1. A real master may
@@ -415,8 +416,23 @@ const HOST_LEAP_NS: i64 = 180_000_000_000;
 /// announced (IEEE 1588-2019 9.4).
 const LEAP_SAID_NS: i64 = 12 * 3_600_000_000_000;
 
-/// How far this clock's time may be behind the host's at a leap second.
-const LEAP_NEAR_NS: i64 = 60_000_000_000;
+/// How long before its midnight a host may stop saying that a leap second
+/// is ahead, as it is making it: a kernel that takes one away does so at
+/// 23:59:58. Before that, one no longer said is taken back.
+const LEAP_MADE_NS: i64 = 2_000_000_000;
+
+/// The least time between two [`PtpEvent::AnnounceIntervalDiffers`].
+const INTERVAL_SAID_NS: i64 = 60_000_000_000;
+
+/// A leap second a host knows of, at the end of the UTC day now running
+/// ([`OrdinaryClock::set_known_leap`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostLeap {
+    /// 1 when the last minute has 61 seconds, -1 when it has 59.
+    pub by: i16,
+    /// How long until that day's midnight by the host's own clock, ns.
+    pub in_ns: i64,
+}
 
 /// Set apart, in the seed, from its other draws: the random part of the
 /// time a clock listens before it serves.
@@ -427,7 +443,13 @@ const LISTEN_DRAW: u64 = 0x6c69_7374_656e_2121;
 enum OwnLeap {
     /// To come: the PTP time from which the offset is another, ns, by how
     /// much, and what it is then.
-    Ahead { at_ns: i64, by: i16, after: i16 },
+    /// `host_at` is the local time the host comes to its own midnight.
+    Ahead {
+        at_ns: i64,
+        by: i16,
+        after: i16,
+        host_at: i64,
+    },
     /// Made: until this local time the host may still give the offset from
     /// before.
     Made { until: i64, before: i16 },
@@ -452,6 +474,7 @@ struct CarriedUtc {
 
 /// The leap second in an Announce's flags, for the end of the UTC day that
 /// PTP time `ptp_ns` is in: when the offset changes, PTP time, and by what.
+/// `None` on a day that no leap second is on ([`day_may_leap`]).
 fn leap_ahead(flags: u16, offset: i16, ptp_ns: i64) -> Option<(i64, i16)> {
     let by = match (flags & FLAG_LEAP61 != 0, flags & FLAG_LEAP59 != 0) {
         (true, false) => 1,
@@ -460,7 +483,7 @@ fn leap_ahead(flags: u16, offset: i16, ptp_ns: i64) -> Option<(i64, i16)> {
     };
     let offset_ns = i64::from(offset) * 1_000_000_000;
     let utc_ns = ptp_ns.checked_sub(offset_ns)?;
-    if utc_ns.rem_euclid(DAY_NS) < LEAP_OVER_NS {
+    if utc_ns.rem_euclid(DAY_NS) < LEAP_OVER_NS || !day_may_leap(utc_ns.div_euclid(1_000_000_000)) {
         return None;
     }
     let midnight = (utc_ns.div_euclid(DAY_NS) + 1).checked_mul(DAY_NS)?;
@@ -727,6 +750,20 @@ pub enum PtpEvent {
         grandmaster: ClockIdentity,
         /// How far the second Sync was from the time the lock gave, in nanoseconds.
         off_by_ns: i64,
+    },
+    /// Without the option of IEEE 1588a-2023 17.8 ([`Election::stated_interval`]
+    /// off, as under `--conformance strict`): a better master states another
+    /// Announce interval than this clock's own, which its time-outs are
+    /// counted in. One that announces less often is lost and found again, and
+    /// this clock serves in between, for as long as the two differ. Said once
+    /// for each master and interval, and at most once a minute.
+    AnnounceIntervalDiffers {
+        /// The master, by its clock identity.
+        master: ClockIdentity,
+        /// The logAnnounceInterval it states.
+        stated_log: i8,
+        /// This clock's own.
+        own_log: i8,
     },
     /// This clock serves the time of a master it followed, with the UTC offset
     /// that master gave, and the host knows another. The master's is kept, not
@@ -2159,6 +2196,8 @@ pub struct OrdinaryClock {
     carried_utc: Option<CarriedUtc>,
     /// See [`OrdinaryClock::set_known_leap`].
     own_leap: Option<OwnLeap>,
+    /// The master and interval last said to differ, and when.
+    interval_said: Option<((PortIdentity, i8), i64)>,
     /// The UTC offset the host last knew, and whether it knows it now
     /// ([`OrdinaryClock::set_known_utc_offset`]).
     host_utc: Option<i16>,
@@ -2363,6 +2402,7 @@ impl OrdinaryClock {
             followed_time: None,
             carried_utc: None,
             own_leap: None,
+            interval_said: None,
             host_utc: None,
             host_knows_utc: false,
             given: None,
@@ -2980,6 +3020,9 @@ impl OrdinaryClock {
                 // A clock no better than this one is not worth following;
                 // it will hear this clock's announcements and yield.
                 let worse = !self.better_than_own(&announce, header.source);
+                if !worse || !self.config.master_capable {
+                    self.note_leaders_interval(&header, rx_local_ns);
+                }
                 // The master followed, better than this clock until now,
                 // announcing worse: only the second such Announce in a row
                 // counts, so that one stray or forged one changes nothing
@@ -3785,40 +3828,51 @@ impl OrdinaryClock {
     }
 
     /// The leap second the host knows of for the end of the UTC day now
-    /// running, from a source that vouches for it: +1 (the last minute has
-    /// 61 seconds), -1 (59), or `None`. Call it as often as the host looks.
+    /// running, from a source that vouches for it, or `None`. Call it as
+    /// often as the host looks. Believed for 30 June and 31 December only.
+    /// One no longer said before the host's own midnight is taken back.
     ///
     /// Announced on this clock's own time, from 12 h before that midnight
     /// (IEEE 1588-2019 9.4), while the UTC offset is announced as valid; the
     /// offset changes at the midnight. While this clock carries on the time
     /// of a master it followed, that master's word stands.
-    pub fn set_known_leap(&mut self, by: Option<i16>, now_ns: i64) {
+    pub fn set_known_leap(&mut self, leap: Option<HostLeap>, now_ns: i64) {
         // One whose time has come first: after midnight none is ahead.
         self.make_own_leap(now_ns);
-        if matches!(self.own_leap, Some(OwnLeap::Made { .. })) {
-            return;
+        match (&mut self.own_leap, leap) {
+            (Some(OwnLeap::Made { .. }), _) => return,
+            // Said again.
+            (Some(OwnLeap::Ahead { by, host_at, .. }), Some(leap)) if *by == leap.by => {
+                *host_at = now_ns.saturating_add(leap.in_ns);
+                return;
+            }
+            // The host has made it, and this clock's midnight is still to
+            // come.
+            (Some(OwnLeap::Ahead { host_at, .. }), None)
+                if now_ns >= host_at.saturating_sub(LEAP_MADE_NS) =>
+            {
+                return
+            }
+            _ => self.own_leap = None,
         }
-        let flags = match by {
-            Some(1) => FLAG_LEAP61,
-            Some(-1) => FLAG_LEAP59,
-            _ => 0,
+        let Some(leap) = leap else {
+            return;
         };
-        let ptp_ns = self.own_time.ptp_ns(now_ns);
-        // The host's clock comes to the midnight first, or an inserted
-        // second before the offset changes: it knows of none ahead then,
-        // and this one is still to be made.
-        if by.is_none()
-            && matches!(self.own_leap, Some(OwnLeap::Ahead { at_ns, .. })
-                if ptp_ns >= at_ns - LEAP_NEAR_NS)
-        {
-            return;
-        }
+        let flags = match leap.by {
+            1 => FLAG_LEAP61,
+            -1 => FLAG_LEAP59,
+            _ => return,
+        };
         let offset = self.config.utc_offset;
-        self.own_leap = leap_ahead(flags, offset, ptp_ns).map(|(at_ns, by)| OwnLeap::Ahead {
-            at_ns,
-            by,
-            after: offset.saturating_add(by),
-        });
+        self.own_leap =
+            leap_ahead(flags, offset, self.own_time.ptp_ns(now_ns)).map(|(at_ns, by)| {
+                OwnLeap::Ahead {
+                    at_ns,
+                    by,
+                    after: offset.saturating_add(by),
+                    host_at: now_ns.saturating_add(leap.in_ns),
+                }
+            });
     }
 
     /// Changes the offset at the leap second the host told of.
@@ -3920,6 +3974,31 @@ impl OrdinaryClock {
             0
         };
         (own & !disputed) | leap
+    }
+
+    /// Without the option of 17.8, says a better master whose Announce
+    /// interval is not this clock's: once for each master and interval, and
+    /// at most once a minute, whatever is heard.
+    fn note_leaders_interval(&mut self, header: &Header, now_ns: i64) {
+        let own_log = self.config.log_announce_interval();
+        let stated = (header.source, header.log_interval);
+        if self.config.election.stated_interval
+            || header.log_interval == own_log
+            || self.interval_said.is_some_and(|(said, at)| {
+                said == stated || now_ns.saturating_sub(at) < INTERVAL_SAID_NS
+            })
+        {
+            return;
+        }
+        self.interval_said = Some((stated, now_ns));
+        self.push(
+            now_ns,
+            PtpEvent::AnnounceIntervalDiffers {
+                master: header.source.clock,
+                stated_log: header.log_interval,
+                own_log,
+            },
+        );
     }
 
     /// Whether the Announces from now on state the UTC offset as valid
@@ -7252,6 +7331,10 @@ mod tests {
         assert_eq!(announced(&network.clocks[1]), UTC_OFFSET_S);
     }
 
+    /// The day after 31 December 2026, in days since 1970: a leap second can
+    /// be at the end of the day before it.
+    const LEAP_DAY_END: i64 = 20_819;
+
     /// A follower that takes over in the last minutes of a UTC day, the
     /// master having stated `flags` more: what it announces then, UTC offset
     /// and flags, at each of so many `seconds`.
@@ -7261,7 +7344,7 @@ mod tests {
         seconds: usize,
     ) -> (Vec<(i16, u16)>, OrdinaryClock) {
         // UTC 23:56:00 at the start.
-        let start_s = 20_000 * 86_400 - 240 + 37;
+        let start_s = LEAP_DAY_END * 86_400 - 240 + 37;
         let mut network = Network::new(vec![
             clock(1, true, 2, start_s),
             clock(2, true, 200, start_s + 7),
@@ -7342,13 +7425,22 @@ mod tests {
     #[test]
     fn a_leap_second_is_at_the_end_of_the_utc_day() {
         let s = 1_000_000_000;
-        let midnight = 20_000 * DAY_NS + 37 * s;
+        let midnight = LEAP_DAY_END * DAY_NS + 37 * s;
         let noon = midnight - DAY_NS / 2;
         assert_eq!(leap_ahead(FLAG_LEAP61, 37, noon), Some((midnight + s, 1)));
         assert_eq!(leap_ahead(FLAG_LEAP59, 37, noon), Some((midnight - s, -1)));
         assert_eq!(leap_ahead(0, 37, noon), None);
         assert_eq!(leap_ahead(FLAG_LEAP59 | FLAG_LEAP61, 37, noon), None);
         assert_eq!(leap_ahead(FLAG_LEAP61, 37, midnight + 5 * s), None);
+        // The end of 30 June, and no other day.
+        let june = noon - 184 * DAY_NS;
+        assert_eq!(
+            leap_ahead(FLAG_LEAP61, 37, june),
+            Some((midnight + s - 184 * DAY_NS, 1))
+        );
+        for days in (1..184).chain(185..365) {
+            assert_eq!(leap_ahead(FLAG_LEAP61, 37, noon - days * DAY_NS), None);
+        }
     }
 
     /// The offset of the master followed goes with its time until what the
