@@ -353,8 +353,9 @@ struct Shared {
 /// Drop it where nothing is timed: at the end of its send, on that send's
 /// thread, or on an ordinary one. Its taps go with it, and letting go of
 /// one takes a lock that is held while a session makes memory for a channel
-/// ([`ReceiveSession::use_channels`]): a thread that still sends something
-/// else could wait there.
+/// or frees one's ([`ReceiveSession::use_channels`]), and frees the memory of
+/// the tap's own channel if nothing else keeps it, for which it may wait some
+/// milliseconds: a thread that still sends something else could wait there.
 ///
 /// [`ReceiveSession::use_channels`]: crate::receive_session::ReceiveSession::use_channels
 pub struct RelaySource {
