@@ -1802,6 +1802,47 @@ mod tests {
         assert_eq!(r.counts().slept, 2000);
     }
 
+    /// A stream numbered from its clock
+    /// ([`crate::send_session::SendConfig::numbered`]) whose clock steps back
+    /// sends numbers and timestamps it sent before, with other audio. What
+    /// comes is what is held: at once within the ring, and further back
+    /// after the 50 packets that show the stream has moved.
+    #[test]
+    fn numbers_that_come_again_after_a_clock_stepped_back_bring_their_new_audio() {
+        let line = |r: &mut Receiver, n: u32, level: f32| {
+            let mut out = Vec::new();
+            Packetizer::new(97, Encoding::L24, CHANNELS, 0x1234, n as u16).packet(
+                n * FRAMES as u32,
+                &[level; FRAMES * CHANNELS],
+                &mut out,
+            );
+            r.push(&out, 0, None).unwrap()
+        };
+        for (back, missed) in [(150u32, 0), (300, 0), (5_000, 50), (66_000, 50)] {
+            let mut r = Receiver::new(ReceiverConfig {
+                payload_type: 97,
+                encoding: Encoding::L24,
+                channels: CHANNELS,
+                sample_rate: 48_000,
+                capacity_frames: 16_384,
+                used: ChannelSet::ALL,
+            });
+            let mut reader = r.reader();
+            for n in 70_000..71_000 {
+                line(&mut r, n, 0.25);
+            }
+            let from = 71_000 - back;
+            for n in from..from + 100 {
+                line(&mut r, n, 0.5);
+            }
+            let mut out = [0f32; FRAMES * CHANNELS];
+            for n in from + missed..from + 100 {
+                reader.read(n * FRAMES as u32, &mut out);
+                assert!(out.iter().all(|s| *s == 0.5), "{back} back, packet {n}");
+            }
+        }
+    }
+
     /// Packets queued on the socket before the sleep are read first, after
     /// it is noticed: they continue the stream, and the gap after them is
     /// still the sleep's.

@@ -318,6 +318,15 @@ pub trait PacketSource {
     fn format(&self) -> Option<(u32, u16)> {
         None
     }
+
+    /// Whether the packet last filled is not to be sent, asked after each
+    /// [`PacketSource::fill`]: its sequence number and time pass, so a
+    /// receiver sees a packet lost ([`SendCounts::left_out`]). `false` (the
+    /// default): every packet is sent. A source that wraps another passes
+    /// this on, as it does [`PacketSource::format`].
+    fn left_out(&self) -> bool {
+        false
+    }
 }
 
 /// Whether `source` can fill a stream of `rate` and `channels`.
@@ -500,6 +509,26 @@ pub struct SendConfig {
     /// on the network may stop a show. On Linux such a message changes
     /// nothing; what macOS and Windows make of one is not known.
     pub fragments: bool,
+    /// The stream's SSRC, and with it packets numbered from the media
+    /// clock: the packet whose place in the stream begins at media frame `f`
+    /// has the sequence number `f / frames_per_packet`, taken from the full
+    /// count of frames since the PTP epoch (not from its 32-bit timestamp),
+    /// modulo 2^16. `None` unless changed: both start at random, and the
+    /// numbers count up from there.
+    ///
+    /// Several computers that follow one PTP leader and send the same audio
+    /// under one configuration then make the same packets, byte for byte,
+    /// and one that is opened again goes on with the stream it sent before:
+    /// a receiver counts the packets between as lost.
+    ///
+    /// Give each stream a number of its own, and the same one each time. A
+    /// clock that steps takes the numbers with it, forward and back, as it
+    /// does the timestamps: after a step back, numbers sent before come
+    /// again, with other audio. A receiver of this crate that takes the
+    /// stream on two paths ([`SendConfig::secondary`]) may then be silent for
+    /// as long as the step was (`docs/how-it-works.md`). Free-running, the packets are numbered from
+    /// the model given.
+    pub numbered: Option<u32>,
 }
 
 /// The second leg of a stream sent twice, as SMPTE ST 2022-7 (clause 6)
@@ -569,6 +598,7 @@ impl SendConfig {
             ttl: None,
             late_burst: true,
             fragments: true,
+            numbered: None,
         }
     }
 }
@@ -849,9 +879,12 @@ pub struct SendCounts {
     /// As `packets`, for a standard copy of the stream sent beside it: 0,
     /// as no copy is sent yet.
     pub copy_packets: u64,
+    /// Packets not sent because their source said so
+    /// ([`PacketSource::left_out`]). None of the others count them.
+    pub left_out: u64,
 }
 
-const SEND_COUNT_WORDS: usize = 4;
+const SEND_COUNT_WORDS: usize = 5;
 
 impl SendCounts {
     fn words(&self) -> [u64; SEND_COUNT_WORDS] {
@@ -860,6 +893,7 @@ impl SendCounts {
             self.non_finite,
             self.subnormal,
             self.copy_packets,
+            self.left_out,
         ]
     }
 
@@ -869,6 +903,7 @@ impl SendCounts {
             non_finite: w[1],
             subnormal: w[2],
             copy_packets: w[3],
+            left_out: w[4],
         }
     }
 }
@@ -924,6 +959,9 @@ pub struct Sent {
     /// The packet could not be handed to the network, and was not counted
     /// in [SendSession::sent].
     pub failed: bool,
+    /// The packet was not sent because its source said so
+    /// ([`PacketSource::left_out`]).
+    pub left_out: bool,
 }
 
 /// A writer into a buffer of fixed size: it fails, and writes none of what
@@ -1733,6 +1771,9 @@ pub struct SendSession {
     /// The time to live its sockets are opened with, again too.
     ttl: Ttl,
     packetizer: Packetizer,
+    /// Whether its packets are numbered from the media clock
+    /// ([`SendConfig::numbered`]).
+    numbered: bool,
     media: MediaClock,
     ptp: Option<Arc<PtpService>>,
     /// [`SendConfig::name_grandmaster`].
@@ -1751,6 +1792,8 @@ pub struct SendSession {
     /// F32 samples written as zero ([`SendCounts`]).
     non_finite: u64,
     subnormal: u64,
+    /// Packets their source left out.
+    left_out: u64,
     /// Where [`SendCounts`] are published, once a packet time.
     counts: Arc<Snapshot<SEND_COUNT_WORDS>>,
     samples: Vec<f32>,
@@ -2068,7 +2111,7 @@ impl SendSession {
             stream.payload_type,
             stream.encoding,
             config.channels as usize,
-            seed as u32,
+            config.numbered.unwrap_or(seed as u32),
             (seed >> 32) as u16,
         );
         if let Some(status) = ChannelStatus::professional_pcm(config.sample_rate) {
@@ -2102,6 +2145,7 @@ impl SendSession {
             legs: legs_out,
             ttl,
             packetizer,
+            numbered: config.numbered.is_some(),
             media: MediaClock {
                 sample_rate: config.sample_rate,
                 offset: 0,
@@ -2116,6 +2160,7 @@ impl SendSession {
             sent: 0,
             non_finite: 0,
             subnormal: 0,
+            left_out: 0,
             counts: Arc::new(Snapshot::new([0; SEND_COUNT_WORDS])),
             samples: vec![0f32; frames as usize * config.channels as usize],
             packet: Vec::with_capacity(packet_bytes),
@@ -2186,6 +2231,7 @@ impl SendSession {
             non_finite: self.non_finite,
             subnormal: self.subnormal,
             copy_packets: 0,
+            left_out: self.left_out,
         }
     }
 
@@ -2704,6 +2750,7 @@ impl SendSession {
             resynced: true,
             grandmaster_changed: false,
             failed: false,
+            left_out: false,
         };
         // The status before the time: a time read after a status is from
         // that pass or a later one.
@@ -2767,7 +2814,8 @@ impl SendSession {
             return resynced;
         }
 
-        let first_frame = match fits(source, self.media.sample_rate, self.width()) {
+        let fits = fits(source, self.media.sample_rate, self.width());
+        let first_frame = match fits {
             true => source.fill(frame, &self.model, &self.media, &mut self.samples),
             // One for another format: silence rather than audio in the
             // wrong channels or at the wrong speed.
@@ -2776,6 +2824,13 @@ impl SendSession {
                 frame
             }
         };
+        let left_out = fits && source.left_out();
+        if self.numbered {
+            // By the packet's place, not the time its audio is stamped with;
+            // whole, as `next_packet` cuts at multiples. Truncation is the
+            // modulo 2^16 wanted.
+            self.packetizer.number((frame / self.frames) as u16);
+        }
         // The media frame count, not the timestamp, sets AM824's AES3
         // block phase: it is continuous, and the same on both legs.
         let encoded = self.packetizer.packet_at(
@@ -2805,7 +2860,9 @@ impl SendSession {
             self.publish_counts();
             return resynced;
         }
-        let failed = !self.send_on_every_leg();
+        // Left out: built, so that its number is spent, and not sent.
+        let failed = !left_out && !self.send_on_every_leg();
+        self.left_out += u64::from(left_out);
         // Once a packet time, after the packet is sent: no allocation, lock
         // or wait.
         self.publish_counts();
@@ -2859,6 +2916,7 @@ impl SendSession {
             resynced: false,
             grandmaster_changed,
             failed,
+            left_out,
         }
     }
 
@@ -3595,6 +3653,398 @@ pub(crate) mod tests {
             "the sequence number keeps step with the timestamp"
         );
         assert_eq!(session.stalled_packets(), packets - 1);
+    }
+
+    /// Audio that says which media frame it is, and which frame was asked
+    /// for last. Stamped `behind` frames before its place.
+    struct Placed {
+        channels: usize,
+        behind: i64,
+        asked: i64,
+    }
+
+    impl PacketSource for Placed {
+        fn fill(&mut self, frame: i64, _: &ClockModel, _: &MediaClock, out: &mut [f32]) -> i64 {
+            self.asked = frame;
+            for (n, row) in out.chunks_exact_mut(self.channels).enumerate() {
+                for (channel, s) in row.iter_mut().enumerate() {
+                    let n = (frame + n as i64).rem_euclid(4_001) * 8 + channel as i64;
+                    *s = n as f32 / 32_768.0;
+                }
+            }
+            frame - self.behind
+        }
+    }
+
+    fn placed(channels: usize) -> Placed {
+        Placed {
+            channels,
+            behind: 0,
+            asked: 0,
+        }
+    }
+
+    const LINE: u32 = 0x5a17_0003;
+
+    /// The PTP time `packets` packets of `frames` before the 32-bit
+    /// timestamps of a stream at `rate` come round, some time in 2026.
+    fn before_the_wrap(rate: u32, frames: i64, packets: i64) -> i64 {
+        let media = MediaClock {
+            sample_rate: rate,
+            offset: 0,
+        };
+        let turns = media.frame(1_797_000_000_000_000_000) >> 32;
+        media.ptp_ns((turns << 32) - packets * frames)
+    }
+
+    /// Sends the next packet, calling again after a resync, and checks its
+    /// header against the media frame it is for.
+    fn next_numbered(session: &mut SendSession, source: &mut Placed) -> i64 {
+        while session.send_next(source).resynced {}
+        let frame = source.asked;
+        assert_eq!(frame % session.frames, 0, "every sender cuts alike");
+        let packet = crate::proto::rtp::RtpPacket::parse(&session.packet).unwrap();
+        assert_eq!(packet.header.ssrc, LINE);
+        assert_eq!(packet.header.timestamp, (frame - source.behind) as u32);
+        let number = (i128::from(frame) / i128::from(session.frames)) % 65_536;
+        assert_eq!(i128::from(packet.header.sequence), number, "frame {frame}");
+        frame
+    }
+
+    /// Two computers that send one stream make the same packets, whatever
+    /// the format, each by its own reading of the time, also as the 32-bit
+    /// timestamps come round (where a number taken from them would jump:
+    /// 2^32 is no whole number of packets of 48).
+    #[test]
+    fn numbered_from_the_clock_two_senders_make_the_same_packets_byte_for_byte() {
+        let group = Ipv4Addr::new(239, 69, 253, 61);
+        let _member = member_on(Ipv4Addr::LOCALHOST, group);
+        let other = match cfg!(target_os = "linux") {
+            true => Ipv4Addr::new(127, 0, 0, 2),
+            false => Ipv4Addr::LOCALHOST,
+        };
+        for (rate, encoding, frames) in [
+            (48_000, Encoding::L24, 48),
+            (48_000, Encoding::Am824, 48),
+            (48_000, Encoding::L16, 6),
+            (44_100, Encoding::L24, 48),
+            (96_000, Encoding::L24, 96),
+            (96_000, Encoding::F32, 12),
+        ] {
+            let start = before_the_wrap(rate, frames, 60);
+            let now = local_now_ns();
+            // The other computer's clock reads 40 us on, and drifts.
+            let models = [
+                ClockModel::fixed(now, start),
+                ClockModel {
+                    local_ref: now,
+                    ptp_ref: start + 40_000,
+                    drift: 30e-6,
+                },
+            ];
+            let mut sessions = [(Ipv4Addr::LOCALHOST, 0), (other, 1)].map(|(from, n)| {
+                let mut config = SendConfig::new(format!("computer {n}"), 2);
+                config.destination = Some(group);
+                config.sample_rate = rate;
+                config.encoding = encoding;
+                config.frames_per_packet = frames as u32;
+                config.numbered = Some(LINE);
+                SendSession::open(from, config, None, models[n]).unwrap()
+            });
+            let mut made: [HashMap<i64, Vec<u8>>; 2] = Default::default();
+            for _ in 0..200 {
+                for (session, made) in sessions.iter_mut().zip(&mut made) {
+                    let frame = next_numbered(session, &mut placed(2));
+                    made.insert(frame, session.packet.clone());
+                }
+            }
+            let [first, second] = &made;
+            let both = first.keys().filter(|f| second.contains_key(f));
+            let turn = |frame: i64| frame >> 32;
+            let turns: std::collections::HashSet<i64> = both.clone().map(|f| turn(*f)).collect();
+            assert_eq!(turns.len(), 2, "both sides of the wrap, at {rate}");
+            assert!(both.clone().count() > 100, "{}", both.count());
+            for (frame, packet) in first {
+                if let Some(same) = second.get(frame) {
+                    assert_eq!(packet, same, "frame {frame} at {rate}, {encoding:?}");
+                }
+            }
+        }
+    }
+
+    /// A numbered stream closed and opened again is the same stream going
+    /// on: the numbers have moved on by the packets between.
+    #[test]
+    fn a_numbered_stream_opened_again_goes_on_in_step() {
+        let group = Ipv4Addr::new(239, 69, 253, 62);
+        let _member = member_on(Ipv4Addr::LOCALHOST, group);
+        let model = ClockModel::fixed(local_now_ns(), before_the_wrap(48_000, 48, 30));
+        let mut tracker = Vec::new();
+        for _ in 0..2 {
+            let mut config = SendConfig::new("opened again", 2);
+            config.destination = Some(group);
+            config.numbered = Some(LINE);
+            let mut session = SendSession::open(Ipv4Addr::LOCALHOST, config, None, model).unwrap();
+            for _ in 0..20 {
+                next_numbered(&mut session, &mut placed(2));
+                tracker.push(last_header(&session));
+            }
+        }
+        let [(before, at), (after, then)] = [tracker[19], tracker[20]];
+        let packets = then.wrapping_sub(at) / FRAMES as u32;
+        assert!(packets > 1);
+        assert_eq!(u32::from(after.wrapping_sub(before)), packets);
+    }
+
+    /// Whatever the clock does, number and timestamp stay in step: a step
+    /// either way, small or large, a stall, and a source that stamps its
+    /// audio with an earlier time.
+    #[test]
+    fn a_numbered_stream_follows_its_clock_wherever_it_goes() {
+        let group = Ipv4Addr::new(239, 69, 253, 63);
+        let _member = member_on(Ipv4Addr::LOCALHOST, group);
+        let model = ClockModel::fixed(local_now_ns(), 1_797_000_000_000_000_000);
+        for late_burst in [true, false] {
+            let mut config = SendConfig::new("clock leaps", 2);
+            config.destination = Some(group);
+            config.numbered = Some(LINE);
+            config.late_burst = late_burst;
+            let mut session = SendSession::open(Ipv4Addr::LOCALHOST, config, None, model).unwrap();
+            let mut source = placed(2);
+            source.behind = 1_200;
+            for step_ms in [
+                0,
+                40,
+                -40,
+                700,
+                -700,
+                70_000,
+                -90_000,
+                90_000_000,
+                -100_000_000,
+            ] {
+                let before = next_numbered(&mut session, &mut source);
+                session.model.ptp_ref += step_ms * 1_000_000;
+                let after = next_numbered(&mut session, &mut source);
+                if step_ms.abs() > 100 {
+                    let moved = (after - before) / 48 - step_ms;
+                    // It may have been up to 100 ms from its time before.
+                    assert!((-100..200).contains(&moved), "{step_ms} ms: {moved}");
+                }
+                for _ in 0..5 {
+                    next_numbered(&mut session, &mut source);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(150));
+            next_numbered(&mut session, &mut source);
+        }
+    }
+
+    /// A packet its source leaves out is a hole in the stream, where the
+    /// packet would have been: its number passes, and nothing arrives. The
+    /// stream is announced all the same.
+    #[test]
+    fn a_packet_left_out_is_a_hole_with_its_number() {
+        struct Holed(Placed, u32);
+        impl PacketSource for Holed {
+            fn fill(
+                &mut self,
+                frame: i64,
+                model: &ClockModel,
+                media: &MediaClock,
+                out: &mut [f32],
+            ) -> i64 {
+                self.1 += 1;
+                self.0.fill(frame, model, media, out)
+            }
+            fn left_out(&self) -> bool {
+                self.1.is_multiple_of(3) || self.1 == 1
+            }
+        }
+        let group = Ipv4Addr::new(239, 69, 253, 65);
+        for numbered in [Some(LINE), None] {
+            let member = member_on(Ipv4Addr::LOCALHOST, group);
+            member
+                .set_read_timeout(Some(Duration::from_millis(500)))
+                .unwrap();
+            let model = ClockModel::fixed(local_now_ns(), 1_797_000_000_000_000_000);
+            let mut config = SendConfig::new("holes", 2);
+            config.destination = Some(group);
+            config.numbered = numbered;
+            let mut session = SendSession::open(Ipv4Addr::LOCALHOST, config, None, model).unwrap();
+            let mut source = Holed(placed(2), 0);
+            let (mut sent, mut holes) = (Vec::new(), 0);
+            for _ in 0..60 {
+                let made = session.send_next(&mut source);
+                assert!(!made.failed);
+                if made.resynced {
+                    continue;
+                }
+                holes += u64::from(made.left_out);
+                if !made.left_out {
+                    sent.push(last_header(&session));
+                }
+            }
+            assert!(holes >= 10, "{holes}");
+            assert_eq!(session.counts().left_out, holes);
+            assert_eq!(session.counts().packets, sent.len() as u64);
+            assert_eq!(session.announced(), 1);
+            let mut buffer = [0u8; 2_000];
+            for (sequence, timestamp) in &sent {
+                let bytes = member.recv(&mut buffer).expect("each one sent arrives");
+                let packet = crate::proto::rtp::RtpPacket::parse(&buffer[..bytes]).unwrap();
+                let header = (packet.header.sequence, packet.header.timestamp);
+                assert_eq!(header, (*sequence, *timestamp));
+            }
+            for pair in sent.windows(2) {
+                let packets = pair[1].1.wrapping_sub(pair[0].1) / FRAMES as u32;
+                assert_eq!(u32::from(pair[1].0.wrapping_sub(pair[0].0)), packets);
+            }
+        }
+    }
+
+    /// A line two computers send alike, each from its own receive of one
+    /// source, each missing other packets of it: what both send is the same
+    /// to the bit, and what one lacks the other has.
+    #[test]
+    fn two_relays_of_one_source_send_one_line_and_fill_each_others_holes() {
+        use crate::anchor::AnchorWriter;
+        use crate::relay::{relay, RelaySource, Tap};
+        use crate::ring::{ring, RingWriter};
+        const SHIFT: i64 = 144;
+        const OFFSET: u32 = 0x9abc_def0;
+        /// The audio of the source at each of its media frames.
+        fn source(frame: i64) -> f32 {
+            (frame.rem_euclid(1_000_003) * 8 + 1) as f32 / 8_388_608.0
+        }
+        struct Computer {
+            /// Which packets it doesn't receive: these, of every 16.
+            misses: [i64; 2],
+            received: RingWriter,
+            until: Option<i64>,
+            relay: RelaySource,
+            asked: i64,
+        }
+        impl PacketSource for Computer {
+            fn fill(
+                &mut self,
+                frame: i64,
+                model: &ClockModel,
+                media: &MediaClock,
+                out: &mut [f32],
+            ) -> i64 {
+                // Its packets start 5 frames off ours.
+                let last = (frame - SHIFT).div_euclid(48) + 1;
+                for n in self.until.unwrap_or(last - 4)..=last {
+                    if !self.misses.contains(&n.rem_euclid(16)) {
+                        let audio: Vec<f32> = (0..48).map(|i| source(n * 48 + 5 + i)).collect();
+                        let at = ((n * 48 + 5) as u32).wrapping_add(OFFSET);
+                        self.received.put(at, &audio);
+                    }
+                }
+                self.until = Some(last + 1);
+                self.asked = frame;
+                self.relay.fill(frame, model, media, out)
+            }
+            fn left_out(&self) -> bool {
+                self.relay.left_out()
+            }
+        }
+        let group = Ipv4Addr::new(239, 69, 253, 66);
+        let _member = member_on(Ipv4Addr::LOCALHOST, group);
+        let start = before_the_wrap(48_000, 48, 150);
+        let now = local_now_ns();
+        let mut computers = [([3, 4], 0), ([8, 11], 30_000)].map(|(misses, ahead)| {
+            let (received, reader) = ring(1, 4_096);
+            let anchor = AnchorWriter::new(OFFSET);
+            let (relay, control) = relay(1, SHIFT as u32).unwrap();
+            control.leave_out_holes(true);
+            control
+                .set(vec![Some(Tap::of_ring_for_test(
+                    reader,
+                    anchor.reader(),
+                    0,
+                ))])
+                .unwrap();
+            let mut config = SendConfig::new("line 3", 1);
+            config.destination = Some(group);
+            config.numbered = Some(LINE);
+            let model = ClockModel::fixed(now, start + ahead);
+            let session = SendSession::open(Ipv4Addr::LOCALHOST, config, None, model).unwrap();
+            let computer = Computer {
+                misses,
+                received,
+                until: None,
+                relay,
+                asked: 0,
+            };
+            (session, computer, (anchor, control))
+        });
+        let mut sent: [HashMap<i64, Option<Vec<u8>>>; 2] = Default::default();
+        for _ in 0..400 {
+            for ((session, computer, _), sent) in computers.iter_mut().zip(&mut sent) {
+                let made = session.send_next(computer);
+                if !made.resynced {
+                    let packet = (!made.left_out).then(|| session.packet.clone());
+                    sent.insert(computer.asked, packet);
+                }
+            }
+        }
+        let [first, second] = &sent;
+        let mut frames: Vec<i64> = first.keys().copied().collect();
+        frames.retain(|f| second.contains_key(f));
+        frames.sort_unstable();
+        // Past the fade in of each.
+        let (mut alike, mut filled) = (0, 0);
+        for frame in &frames[4..] {
+            let packet = match (&first[frame], &second[frame]) {
+                (Some(one), Some(other)) => {
+                    assert_eq!(one, other, "frame {frame}");
+                    alike += 1;
+                    one
+                }
+                (Some(one), None) | (None, Some(one)) => {
+                    filled += 1;
+                    one
+                }
+                (None, None) => panic!("a hole in both at frame {frame}"),
+            };
+            let audio: Vec<f32> = (0..48).map(|i| source(frame - SHIFT + i)).collect();
+            let mut payload = [0u8; 48 * 3];
+            let _ = crate::proto::pcm::encode_f32_counted(Encoding::L24, &audio, &mut payload);
+            assert_eq!(packet[RTP_HEADER_LEN..], payload, "frame {frame}");
+        }
+        assert!(alike > 100 && filled > 50, "{alike} alike, {filled} filled");
+    }
+
+    /// A stream that isn't numbered from the clock is as it always was: an
+    /// identity of its own each time, and after a step back the next number.
+    #[test]
+    fn a_stream_not_numbered_counts_up_from_a_number_of_its_own() {
+        let group = Ipv4Addr::new(239, 69, 253, 64);
+        let _member = member_on(Ipv4Addr::LOCALHOST, group);
+        let model = ClockModel::fixed(local_now_ns(), 1_797_000_000_000_000_000);
+        let mut identities = Vec::new();
+        for _ in 0..2 {
+            let mut config = SendConfig::new("as ever", 2);
+            config.destination = Some(group);
+            let mut session = SendSession::open(Ipv4Addr::LOCALHOST, config, None, model).unwrap();
+            session.send_next(&mut placed(2));
+            let packet = crate::proto::rtp::RtpPacket::parse(&session.packet).unwrap();
+            identities.push(packet.header.ssrc);
+            let (mut sequence, _) = last_header(&session);
+            for n in 0..20 {
+                if n == 10 {
+                    session.model.ptp_ref -= 700_000_000;
+                }
+                let stalled = session.stalled_packets();
+                while session.send_next(&mut placed(2)).resynced {}
+                let skipped = (session.stalled_packets() - stalled) as u16;
+                sequence = sequence.wrapping_add(1).wrapping_add(skipped);
+                assert_eq!(last_header(&session).0, sequence);
+            }
+        }
+        assert_ne!(identities[0], identities[1]);
     }
 
     /// One send that fails as from a gone interface (`ENETUNREACH` from a

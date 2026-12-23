@@ -13,6 +13,24 @@ under them and stay as written.
 
 ## Unreleased
 
+### Added: packets numbered from the clock
+
+`anyway-stream`: `SendConfig::numbered` gives a stream its SSRC and numbers its
+packets from the media clock. Several computers that follow one PTP leader and
+send the same audio then make the same packets, byte for byte, and a stream
+opened again goes on as the same one, with the packets between counted as lost.
+Without it nothing changes: both start at random, as before. See
+`docs/how-it-works.md`, "Packets numbered from the clock", also for what a
+clock that steps back does.
+
+### Added: a relay that leaves out what it doesn't have
+
+`anyway-stream`: `RelayControl::leave_out_holes`, off unless asked for, makes a
+relay leave a packet out where a source's audio is missing, instead of sending
+silence, for a stream that several computers send alike. A `PacketSource` says
+so with `left_out` (by default never; a source that wraps another passes it
+on), and `SendCounts::left_out` and `Sent::left_out` tell how often.
+
 ## Anyway Stream 0.1.0-beta.13 (2026-12-23)
 
 `anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge` and
