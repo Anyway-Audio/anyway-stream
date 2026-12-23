@@ -25,7 +25,7 @@
 //! [`SendSession`]: crate::send_session::SendSession
 
 use std::fmt;
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, TryLockError};
 
 use crate::anchor::{Anchor, MediaAnchor};
@@ -76,6 +76,10 @@ pub struct Tap {
     /// tap was set.
     head: Option<u32>,
     head_moved: Option<i64>,
+    /// The first relay frame it was asked for, and whether it has given
+    /// audio since it was set.
+    since: Option<i64>,
+    begun: bool,
     edge: Edge,
 }
 
@@ -149,6 +153,8 @@ impl Tap {
             channel,
             head: None,
             head_moved: None,
+            since: None,
+            begun: false,
             edge: Edge::NONE,
         }
     }
@@ -166,6 +172,23 @@ impl Tap {
         self.channel == other.channel && self.ring.same_ring(&other.ring)
     }
 
+    /// Whether audio missing now is a hole in what it brings, and not the
+    /// wait for its first: it has given some, or was given time enough.
+    fn is_due(&self, frame: i64, shift: i64) -> bool {
+        self.begun
+            || self
+                .since
+                .is_some_and(|since| frame - since >= shift + STOPPED_AFTER)
+    }
+
+    /// Goes on after a packet left out: nothing was sent, so nothing is to
+    /// be softened.
+    fn after_a_hole(&mut self) {
+        if self.begun {
+            self.edge = Edge::NONE;
+        }
+    }
+
     /// Fills `out`, samples `step` apart, with the source's frames whose
     /// timestamps are those of relay frame `frame` less `shift`; adds what
     /// each frame was to `counts`.
@@ -180,6 +203,7 @@ impl Tap {
         if let Some(now) = self.anchor.try_read() {
             self.last = now;
         }
+        self.since.get_or_insert(frame);
         let head = self.ring.head();
         if head != self.head {
             (self.head, self.head_moved) = (head, Some(frame));
@@ -207,6 +231,7 @@ impl Tap {
             }
             for ((to, sample), state) in part.iter_mut().step_by(step).zip(samples).zip(states) {
                 let audio = (*state == FrameState::Audio).then_some(*sample);
+                self.begun |= audio.is_some();
                 *to = self.edge.shape(audio);
                 *match state {
                     FrameState::Audio => &mut counts.audio,
@@ -312,7 +337,8 @@ impl std::error::Error for RelayError {}
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct RelayCounts {
-    /// Sent with their audio.
+    /// Sent with their audio (but in a packet left out for another
+    /// channel's hole: [`RelayControl::leave_out_holes`]).
     pub audio: u64,
     /// Silent: the packet hadn't arrived when it was needed (the shift is
     /// too short, or the stream has just stopped).
@@ -342,6 +368,8 @@ struct Shared {
     exchange: Mutex<Exchange>,
     /// audio, late, lost, not held; one set a channel.
     counts: Vec<[AtomicU64; 4]>,
+    /// [`RelayControl::leave_out_holes`].
+    leave_out: AtomicBool,
 }
 
 /// Sends received channels on, each sample stamped with its own time plus a
@@ -363,6 +391,8 @@ pub struct RelaySource {
     /// The set changed from, until the other end has room for it.
     before: Option<Taps>,
     shift: i64,
+    /// Whether the packet last filled has a hole, and isn't to be sent.
+    left_out: bool,
     shared: Arc<Shared>,
 }
 
@@ -406,12 +436,14 @@ pub fn relay(
     let shared = Arc::new(Shared {
         exchange: Mutex::default(),
         counts: (0..channels).map(|_| Default::default()).collect(),
+        leave_out: AtomicBool::new(false),
     });
     Ok((
         RelaySource {
             taps: (0..channels).map(|_| None).collect(),
             before: None,
             shift: i64::from(shift_frames),
+            left_out: false,
             shared: shared.clone(),
         },
         RelayControl { channels, shared },
@@ -446,6 +478,7 @@ impl RelayControl {
         // against: what its ring holds may be from the day before.
         for tap in taps.iter_mut().flatten() {
             (tap.head, tap.head_moved) = (tap.ring.head(), None);
+            (tap.since, tap.begun) = (None, false);
         }
         let freed = {
             let mut exchange = self
@@ -471,6 +504,33 @@ impl RelayControl {
             .old
             .take();
         drop(old);
+    }
+
+    /// Whether a packet in which a source's audio is missing is left out
+    /// (its number and time pass, and nothing is sent:
+    /// [`SendCounts::left_out`]) instead of sent with silence there. `false`
+    /// until changed; takes effect at the next packet.
+    ///
+    /// For a line that several computers send alike
+    /// ([`SendConfig::numbered`]): where one lacks the audio, another's
+    /// packet fills the place, which a packet of silence would take. What is
+    /// sent is then the sources' own to the bit: no ramp before a hole or
+    /// after it. A tap just set is waited for with silence, and fades in,
+    /// until its first audio, or for the shift and 100 ms.
+    ///
+    /// **One channel without audio keeps the whole packet back, the other
+    /// channels with it, for as long as it lasts:** also a source that was
+    /// switched off. So it is only for while another computer sends the
+    /// line too; and a channel whose source nobody has is to be given
+    /// `None` ([`RelayControl::set`]), which is silence and never a hole.
+    ///
+    /// The packets over which routes change are not the same on two
+    /// computers, unless they change at the same one.
+    ///
+    /// [`SendCounts::left_out`]: crate::send_session::SendCounts::left_out
+    /// [`SendConfig::numbered`]: crate::send_session::SendConfig::numbered
+    pub fn leave_out_holes(&self, leave_out: bool) {
+        self.shared.leave_out.store(leave_out, Ordering::Relaxed);
     }
 
     /// Counts since the start, for each channel. Never waits.
@@ -548,6 +608,8 @@ impl PacketSource for RelaySource {
     /// ([`PacketSource::format`]), as far as that shows here.
     fn fill(&mut self, frame: i64, _: &ClockModel, media: &MediaClock, samples: &mut [f32]) -> i64 {
         let changed = self.exchange();
+        self.left_out = false;
+        let mut hole = false;
         let step = self.taps.len();
         if media.sample_rate != RELAY_RATE || !samples.len().is_multiple_of(step) {
             samples.fill(0.0);
@@ -570,8 +632,13 @@ impl PacketSource for RelaySource {
                 Some(new) => {
                     if let (true, Some(old)) = (stays, &old) {
                         (new.head, new.head_moved, new.edge) = (old.head, old.head_moved, old.edge);
+                        (new.since, new.begun) = (old.since, old.begun);
                     }
+                    // Before it is read: its first audio may begin in here.
+                    let due = new.is_due(frame, self.shift);
                     new.read(frame, self.shift, out, step, &mut counts);
+                    let missing = counts.late + counts.lost + counts.not_held > 0;
+                    hole |= missing && due;
                 }
                 None => out.iter_mut().step_by(step).for_each(|s| *s = 0.0),
             }
@@ -583,7 +650,15 @@ impl PacketSource for RelaySource {
                 to.fetch_add(n, Ordering::Relaxed);
             }
         }
+        if hole && self.shared.leave_out.load(Ordering::Relaxed) {
+            self.left_out = true;
+            self.taps.iter_mut().flatten().for_each(Tap::after_a_hole);
+        }
         frame
+    }
+
+    fn left_out(&self) -> bool {
+        self.left_out
     }
 
     fn format(&self) -> Option<(u32, u16)> {
@@ -796,6 +871,76 @@ mod tests {
         let counts = control.counts()[0];
         assert_eq!((counts.lost, counts.late, counts.not_held), (48, 96, 0));
         assert_eq!(total(&counts), 99 * PACKET as u64);
+    }
+
+    /// Left out where a source has a hole, a line is the sources' own to the
+    /// bit in every packet sent: no silence, and no ramp on either side.
+    #[test]
+    fn with_holes_left_out_what_is_sent_is_the_source_bit_for_bit() {
+        let packet = PACKET as i64;
+        let mut whole = Source::new(1, 5);
+        let mut holed = Source::new(1, 77);
+        let (mut relay, control) = relay(3, 96).unwrap();
+        whole.arrives(0);
+        holed.arrives(7);
+        control
+            .set(vec![Some(whole.tap(0)), Some(holed.tap(0)), None])
+            .unwrap();
+        control.leave_out_holes(true);
+        let mut left_out = Vec::new();
+        for n in 1..100i64 {
+            // Its packets start 7 frames off the relay's.
+            whole.arrives(n * packet);
+            if n != 20 && !(40..=42).contains(&n) {
+                holed.arrives(n * packet + 7);
+            }
+            let out = fill(&mut relay, (n + 1) * packet, 3);
+            if relay.left_out() {
+                left_out.push(n);
+                continue;
+            }
+            if n <= 2 {
+                continue; // The fade in, and the first audio of each.
+            }
+            for (i, row) in out.as_chunks::<3>().0.iter().enumerate() {
+                let own = sample((n - 1) * packet + i as i64, 0);
+                assert_eq!(*row, [own, own, 0.0], "packet {n}");
+            }
+        }
+        // The packet before a hole ends 7 frames into what is missing.
+        assert_eq!(left_out, [21, 22, 41, 42, 43, 44]);
+
+        // Silence again when asked for, from the ramp down on.
+        control.leave_out_holes(false);
+        fill(&mut relay, 100 * packet, 3);
+        assert!(!relay.left_out());
+    }
+
+    /// Waiting for a channel's first audio holds nothing back, but one that
+    /// never brings any does after 100 ms; and none at all is no hole.
+    #[test]
+    fn a_new_channel_is_waited_for_with_silence_and_then_is_a_hole() {
+        let packet = PACKET as i64;
+        let mut whole = Source::new(1, 5);
+        let mute = Source::new(1, 9);
+        let (mut relay, control) = relay(2, 96).unwrap();
+        control.leave_out_holes(true);
+        control.set(vec![Some(whole.tap(0)), None]).unwrap();
+        let mut sent = |control: &RelayControl, from: i64, count: i64, tap: Option<Tap>| {
+            control.set(vec![Some(whole.tap(0)), tap]).unwrap();
+            (from..from + count)
+                .filter(|n| {
+                    whole.arrives(n * packet);
+                    fill(&mut relay, (n + 1) * packet, 2);
+                    !relay.left_out()
+                })
+                .count()
+        };
+        assert_eq!(sent(&control, 1, 50, None), 50);
+        assert_eq!(sent(&control, 51, 300, Some(mute.tap(0))), 102);
+        // The same tap given again has waited already.
+        assert_eq!(sent(&control, 351, 50, Some(mute.tap(0))), 0);
+        assert_eq!(sent(&control, 401, 50, None), 50);
     }
 
     #[test]

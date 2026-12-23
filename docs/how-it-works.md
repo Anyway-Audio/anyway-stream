@@ -216,6 +216,13 @@ beforehand). A stream that stops, loses PTP or is held
 for its timestamps is silence on its channels, and the stream sent goes
 on.
 
+Where another computer sends the same stream, a relay can leave a packet
+out in place of a hole (`RelayControl::leave_out_holes`; off unless asked
+for): silence would take the place of the other's packet, which may have
+the audio. The packets sent are then the sources' samples to the bit,
+with no ramps. One channel without audio keeps the whole packet back, so
+a channel whose source nobody has must be given nothing instead.
+
 A received stream may keep only the channels that are used. A channel that
 is sent on is kept for as long as it is, by the relay's own hold on it, so
 what a program says it plays need not name it.

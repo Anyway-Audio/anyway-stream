@@ -23,6 +23,14 @@ Without it nothing changes: both start at random, as before. See
 `docs/how-it-works.md`, "Packets numbered from the clock", also for what a
 clock that steps back does.
 
+### Added: a relay that leaves out what it doesn't have
+
+`anyway-stream`: `RelayControl::leave_out_holes`, off unless asked for, makes a
+relay leave a packet out where a source's audio is missing, instead of sending
+silence, for a stream that several computers send alike. A `PacketSource` says
+so with `left_out` (by default never; a source that wraps another passes it
+on), and `SendCounts::left_out` and `Sent::left_out` tell how often.
+
 ### Fixed: PipeWire card, a block read as the writer wrote over it is counted
 
 `anyway-stream`, `anyway-card-bridge`. On PipeWire the oldest frame the card

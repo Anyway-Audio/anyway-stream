@@ -318,6 +318,15 @@ pub trait PacketSource {
     fn format(&self) -> Option<(u32, u16)> {
         None
     }
+
+    /// Whether the packet last filled is not to be sent, asked after each
+    /// [`PacketSource::fill`]: its sequence number and time pass, so a
+    /// receiver sees a packet lost ([`SendCounts::left_out`]). `false` (the
+    /// default): every packet is sent. A source that wraps another passes
+    /// this on, as it does [`PacketSource::format`].
+    fn left_out(&self) -> bool {
+        false
+    }
 }
 
 /// Whether `source` can fill a stream of `rate` and `channels`.
@@ -868,9 +877,12 @@ pub struct SendCounts {
     /// As `packets`, for a standard copy of the stream sent beside it: 0,
     /// as no copy is sent yet.
     pub copy_packets: u64,
+    /// Packets not sent because their source said so
+    /// ([`PacketSource::left_out`]). None of the others count them.
+    pub left_out: u64,
 }
 
-const SEND_COUNT_WORDS: usize = 4;
+const SEND_COUNT_WORDS: usize = 5;
 
 impl SendCounts {
     fn words(&self) -> [u64; SEND_COUNT_WORDS] {
@@ -879,6 +891,7 @@ impl SendCounts {
             self.non_finite,
             self.subnormal,
             self.copy_packets,
+            self.left_out,
         ]
     }
 
@@ -888,6 +901,7 @@ impl SendCounts {
             non_finite: w[1],
             subnormal: w[2],
             copy_packets: w[3],
+            left_out: w[4],
         }
     }
 }
@@ -943,6 +957,9 @@ pub struct Sent {
     /// The packet could not be handed to the network, and was not counted
     /// in [SendSession::sent].
     pub failed: bool,
+    /// The packet was not sent because its source said so
+    /// ([`PacketSource::left_out`]).
+    pub left_out: bool,
 }
 
 /// A writer into a buffer of fixed size: it fails, and writes none of what
@@ -1773,6 +1790,8 @@ pub struct SendSession {
     /// F32 samples written as zero ([`SendCounts`]).
     non_finite: u64,
     subnormal: u64,
+    /// Packets their source left out.
+    left_out: u64,
     /// Where [`SendCounts`] are published, once a packet time.
     counts: Arc<Snapshot<SEND_COUNT_WORDS>>,
     samples: Vec<f32>,
@@ -2139,6 +2158,7 @@ impl SendSession {
             sent: 0,
             non_finite: 0,
             subnormal: 0,
+            left_out: 0,
             counts: Arc::new(Snapshot::new([0; SEND_COUNT_WORDS])),
             samples: vec![0f32; frames as usize * config.channels as usize],
             packet: Vec::with_capacity(packet_bytes),
@@ -2209,6 +2229,7 @@ impl SendSession {
             non_finite: self.non_finite,
             subnormal: self.subnormal,
             copy_packets: 0,
+            left_out: self.left_out,
         }
     }
 
@@ -2727,6 +2748,7 @@ impl SendSession {
             resynced: true,
             grandmaster_changed: false,
             failed: false,
+            left_out: false,
         };
         // The status before the time: a time read after a status is from
         // that pass or a later one.
@@ -2790,7 +2812,8 @@ impl SendSession {
             return resynced;
         }
 
-        let first_frame = match fits(source, self.media.sample_rate, self.width()) {
+        let fits = fits(source, self.media.sample_rate, self.width());
+        let first_frame = match fits {
             true => source.fill(frame, &self.model, &self.media, &mut self.samples),
             // One for another format: silence rather than audio in the
             // wrong channels or at the wrong speed.
@@ -2799,6 +2822,7 @@ impl SendSession {
                 frame
             }
         };
+        let left_out = fits && source.left_out();
         if self.numbered {
             // By the packet's place, not the time its audio is stamped with;
             // whole, as `next_packet` cuts at multiples. Truncation is the
@@ -2834,7 +2858,9 @@ impl SendSession {
             self.publish_counts();
             return resynced;
         }
-        let failed = !self.send_on_every_leg();
+        // Left out: built, so that its number is spent, and not sent.
+        let failed = !left_out && !self.send_on_every_leg();
+        self.left_out += u64::from(left_out);
         // Once a packet time, after the packet is sent: no allocation, lock
         // or wait.
         self.publish_counts();
@@ -2888,6 +2914,7 @@ impl SendSession {
             resynced: false,
             grandmaster_changed,
             failed,
+            left_out,
         }
     }
 
@@ -3809,6 +3836,183 @@ pub(crate) mod tests {
             std::thread::sleep(Duration::from_millis(150));
             next_numbered(&mut session, &mut source);
         }
+    }
+
+    /// A packet its source leaves out is a hole in the stream, where the
+    /// packet would have been: its number passes, and nothing arrives. The
+    /// stream is announced all the same.
+    #[test]
+    fn a_packet_left_out_is_a_hole_with_its_number() {
+        struct Holed(Placed, u32);
+        impl PacketSource for Holed {
+            fn fill(
+                &mut self,
+                frame: i64,
+                model: &ClockModel,
+                media: &MediaClock,
+                out: &mut [f32],
+            ) -> i64 {
+                self.1 += 1;
+                self.0.fill(frame, model, media, out)
+            }
+            fn left_out(&self) -> bool {
+                self.1.is_multiple_of(3) || self.1 == 1
+            }
+        }
+        let group = Ipv4Addr::new(239, 69, 253, 65);
+        for numbered in [Some(LINE), None] {
+            let member = member_on(Ipv4Addr::LOCALHOST, group);
+            member
+                .set_read_timeout(Some(Duration::from_millis(500)))
+                .unwrap();
+            let model = ClockModel::fixed(local_now_ns(), 1_797_000_000_000_000_000);
+            let mut config = SendConfig::new("holes", 2);
+            config.destination = Some(group);
+            config.numbered = numbered;
+            let mut session = SendSession::open(Ipv4Addr::LOCALHOST, config, None, model).unwrap();
+            let mut source = Holed(placed(2), 0);
+            let (mut sent, mut holes) = (Vec::new(), 0);
+            for _ in 0..60 {
+                let made = session.send_next(&mut source);
+                assert!(!made.failed);
+                if made.resynced {
+                    continue;
+                }
+                holes += u64::from(made.left_out);
+                if !made.left_out {
+                    sent.push(last_header(&session));
+                }
+            }
+            assert!(holes >= 10, "{holes}");
+            assert_eq!(session.counts().left_out, holes);
+            assert_eq!(session.counts().packets, sent.len() as u64);
+            assert_eq!(session.announced(), 1);
+            let mut buffer = [0u8; 2_000];
+            for (sequence, timestamp) in &sent {
+                let bytes = member.recv(&mut buffer).expect("each one sent arrives");
+                let packet = crate::proto::rtp::RtpPacket::parse(&buffer[..bytes]).unwrap();
+                let header = (packet.header.sequence, packet.header.timestamp);
+                assert_eq!(header, (*sequence, *timestamp));
+            }
+            for pair in sent.windows(2) {
+                let packets = pair[1].1.wrapping_sub(pair[0].1) / FRAMES as u32;
+                assert_eq!(u32::from(pair[1].0.wrapping_sub(pair[0].0)), packets);
+            }
+        }
+    }
+
+    /// A line two computers send alike, each from its own receive of one
+    /// source, each missing other packets of it: what both send is the same
+    /// to the bit, and what one lacks the other has.
+    #[test]
+    fn two_relays_of_one_source_send_one_line_and_fill_each_others_holes() {
+        use crate::anchor::AnchorWriter;
+        use crate::relay::{relay, RelaySource, Tap};
+        use crate::ring::{ring, RingWriter};
+        const SHIFT: i64 = 144;
+        const OFFSET: u32 = 0x9abc_def0;
+        /// The audio of the source at each of its media frames.
+        fn source(frame: i64) -> f32 {
+            (frame.rem_euclid(1_000_003) * 8 + 1) as f32 / 8_388_608.0
+        }
+        struct Computer {
+            /// Which packets it doesn't receive: these, of every 16.
+            misses: [i64; 2],
+            received: RingWriter,
+            until: Option<i64>,
+            relay: RelaySource,
+            asked: i64,
+        }
+        impl PacketSource for Computer {
+            fn fill(
+                &mut self,
+                frame: i64,
+                model: &ClockModel,
+                media: &MediaClock,
+                out: &mut [f32],
+            ) -> i64 {
+                // Its packets start 5 frames off ours.
+                let last = (frame - SHIFT).div_euclid(48) + 1;
+                for n in self.until.unwrap_or(last - 4)..=last {
+                    if !self.misses.contains(&n.rem_euclid(16)) {
+                        let audio: Vec<f32> = (0..48).map(|i| source(n * 48 + 5 + i)).collect();
+                        let at = ((n * 48 + 5) as u32).wrapping_add(OFFSET);
+                        self.received.put(at, &audio);
+                    }
+                }
+                self.until = Some(last + 1);
+                self.asked = frame;
+                self.relay.fill(frame, model, media, out)
+            }
+            fn left_out(&self) -> bool {
+                self.relay.left_out()
+            }
+        }
+        let group = Ipv4Addr::new(239, 69, 253, 66);
+        let _member = member_on(Ipv4Addr::LOCALHOST, group);
+        let start = before_the_wrap(48_000, 48, 150);
+        let now = local_now_ns();
+        let mut computers = [([3, 4], 0), ([8, 11], 30_000)].map(|(misses, ahead)| {
+            let (received, reader) = ring(1, 4_096);
+            let anchor = AnchorWriter::new(OFFSET);
+            let (relay, control) = relay(1, SHIFT as u32).unwrap();
+            control.leave_out_holes(true);
+            control
+                .set(vec![Some(Tap::of_ring_for_test(
+                    reader,
+                    anchor.reader(),
+                    0,
+                ))])
+                .unwrap();
+            let mut config = SendConfig::new("line 3", 1);
+            config.destination = Some(group);
+            config.numbered = Some(LINE);
+            let model = ClockModel::fixed(now, start + ahead);
+            let session = SendSession::open(Ipv4Addr::LOCALHOST, config, None, model).unwrap();
+            let computer = Computer {
+                misses,
+                received,
+                until: None,
+                relay,
+                asked: 0,
+            };
+            (session, computer, (anchor, control))
+        });
+        let mut sent: [HashMap<i64, Option<Vec<u8>>>; 2] = Default::default();
+        for _ in 0..400 {
+            for ((session, computer, _), sent) in computers.iter_mut().zip(&mut sent) {
+                let made = session.send_next(computer);
+                if !made.resynced {
+                    let packet = (!made.left_out).then(|| session.packet.clone());
+                    sent.insert(computer.asked, packet);
+                }
+            }
+        }
+        let [first, second] = &sent;
+        let mut frames: Vec<i64> = first.keys().copied().collect();
+        frames.retain(|f| second.contains_key(f));
+        frames.sort_unstable();
+        // Past the fade in of each.
+        let (mut alike, mut filled) = (0, 0);
+        for frame in &frames[4..] {
+            let packet = match (&first[frame], &second[frame]) {
+                (Some(one), Some(other)) => {
+                    assert_eq!(one, other, "frame {frame}");
+                    alike += 1;
+                    one
+                }
+                (Some(one), None) | (None, Some(one)) => {
+                    filled += 1;
+                    one
+                }
+                (None, None) => panic!("a hole in both at frame {frame}"),
+            };
+            let audio: Vec<f32> = (0..48).map(|i| source(frame - SHIFT + i)).collect();
+            let mut payload = [0u8; 48 * 3];
+            let _ = crate::proto::pcm::encode_f32_counted(Encoding::L24, &audio, &mut payload);
+            assert_eq!(packet[RTP_HEADER_LEN..], payload, "frame {frame}");
+        }
+        assert!(alike > 100 && filled > 50, "{alike} alike, {filled} filled");
     }
 
     /// A stream that isn't numbered from the clock is as it always was: an
