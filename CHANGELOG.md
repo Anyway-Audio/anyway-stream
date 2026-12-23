@@ -47,6 +47,11 @@ under them and stay as written.
   The others read as silence. A channel added is silence until the next
   packet, which is no loss; the ones already kept play on untouched. **The
   default is every channel, as before.**
+- The memory of a channel no longer used goes to one added in the same
+  call, or is given back while the stream plays, by the thread that asked:
+  the threads that receive and play neither allocate, free nor wait for
+  it. `ReceiveSession::buffer_bytes` (`RingChannels::bytes`) says what a
+  stream takes.
 - `ring::set_buffer_limit` bounds what all receive buffers of the program
   take together, `ring::buffer_bytes` says what they take. Past the limit a
   stream or a channel is refused, with the numbers, and nothing changes.

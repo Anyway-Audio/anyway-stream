@@ -25,10 +25,17 @@
 //! free or wait: a channel with no lane is not stored, and reads as
 //! silence.
 //!
-//! The lane of a channel that is let go of is kept for the next one asked
-//! for, and freed with the ring: no thread can still be reading what is
-//! freed. **What it held must never be heard as the next channel's.**
-//! Three things see to it:
+//! The lane of a channel that is let go of goes to the next one, if one is
+//! asked for in the same call; else its memory is freed there and then, by
+//! the thread that asks. Each lane's memory is behind a lock that no thread
+//! ever waits for. The writer and the readers *try* to share it, for the
+//! length of one copy, and the thread that asks tries to have it alone, and
+//! only for a lane that is nobody's: so a try of the writer's or a reader's
+//! fails only for a channel already let go of, which is silence. Where one
+//! of them is still at a lane, its memory is freed at the next call.
+//!
+//! **What a lane held must never be heard as the next channel's.**
+//! Three things see to it, and memory made anew is all zeros:
 //!
 //! * a lane names its owner: the channel, and a count of its owners. It
 //!   is taken from the old owner before anything else is done;
@@ -48,14 +55,17 @@
 //! did: at best 1.3 µs for 48 frames of 64 channels (0.7 before) on an AMD
 //! Ryzen AI 5 340, and 2.1 µs (0.9 before) on an Intel Xeon W-1290P, read
 //! 20 ms behind the writer as a playout does, on busy machines. One channel
-//! of 64 is one pass.
+//! of 64 is one pass. (Those figures are from before a lane's memory could
+//! be given back; sharing it adds about 7 ns for each lane and copy: 1.6 µs
+//! instead of 1.1 for the 64, on the AMD, by `tests/ring_cost.rs`.)
 //!
 //! What the lanes take is counted for the whole program, and may be
 //! bounded: see [`set_buffer_limit`].
 
 use std::io;
 use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, TryLockError};
+use std::time::Duration;
 
 use crate::delivery::FrameState;
 use crate::playout::FrameSource;
@@ -176,8 +186,8 @@ const NOT_YET: u64 = 1 << 63;
 
 /// One channel's buffer.
 struct Lane {
-    /// A word for each frame slot; made once, never freed before the ring.
-    samples: OnceLock<Box<[AtomicU32]>>,
+    /// Its memory while it has any. Never waited for: see the module's notes.
+    memory: RwLock<Option<Memory>>,
     /// Whose it is: the count of its owners in the high 32 bits, one more
     /// than the channel in the low; 0 for nobody's.
     owner: AtomicU64,
@@ -189,10 +199,79 @@ struct Lane {
 impl Lane {
     fn empty() -> Lane {
         Lane {
-            samples: OnceLock::new(),
+            memory: RwLock::new(None),
             owner: AtomicU64::new(0),
             from: AtomicU64::new(NOT_YET),
         }
+    }
+}
+
+/// A lane's memory: a word for each frame slot.
+struct Memory {
+    words: Box<[AtomicU32]>,
+    _counted: Counted,
+}
+
+impl Memory {
+    fn make(frames: usize) -> io::Result<Memory> {
+        let counted = Counted::take(frames * size_of::<AtomicU32>())?;
+        Ok(Memory {
+            words: words(frames)?,
+            _counted: counted,
+        })
+    }
+}
+
+/// A lane's words, which are not freed while this lives.
+struct Words<'a>(RwLockReadGuard<'a, Option<Memory>>);
+
+impl std::ops::Deref for Words<'_> {
+    type Target = [AtomicU32];
+
+    fn deref(&self) -> &[AtomicU32] {
+        self.0.as_ref().map_or(&[], |memory| &memory.words)
+    }
+}
+
+/// How often, and how far apart, the memory of a lane is tried for before it
+/// is left for the next call: 5 ms in all. A copy takes microseconds.
+const TRIES: u32 = 50;
+const TRY_AGAIN: Duration = Duration::from_micros(100);
+
+impl Lane {
+    /// Its words, if it has any now. Never waits, allocates or frees.
+    fn words(&self) -> Option<Words<'_>> {
+        let memory = match self.memory.try_read() {
+            Ok(memory) => memory,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => return None,
+        };
+        memory.is_some().then_some(Words(memory))
+    }
+
+    /// Puts `memory` in place of what it has, and gives that back; or gives
+    /// `memory` back, if a thread was at the lane each time. Only for a lane
+    /// that is nobody's. It never queues for the lock: a thread that lets go
+    /// of one waited for has to wake the one that waits, which is no work
+    /// for an audio thread.
+    fn swap(
+        &self,
+        mut memory: Option<Memory>,
+        tries: u32,
+    ) -> Result<Option<Memory>, Option<Memory>> {
+        for _ in 0..tries {
+            let place = match self.memory.try_write() {
+                Ok(place) => Some(place),
+                Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+                Err(TryLockError::WouldBlock) => None,
+            };
+            if let Some(mut place) = place {
+                std::mem::swap(&mut *place, &mut memory);
+                return Ok(memory);
+            }
+            std::thread::sleep(TRY_AGAIN);
+        }
+        Err(memory)
     }
 }
 
@@ -237,8 +316,8 @@ mod step_in {
 /// What the thread that asks for channels keeps, behind a lock no audio
 /// thread takes.
 struct Asked {
-    /// The bytes counted for the marks and for each lane made.
-    counted: Vec<Counted>,
+    /// The bytes counted for the marks.
+    _marks: Counted,
     /// The channels the program uses ([`RingChannels::set`]).
     used: ChannelSet,
     /// For each channel, the claims on it that live ([`RingChannels::claim`]):
@@ -325,7 +404,7 @@ pub fn ring_of(
         lanes: (0..channels).map(|_| Lane::empty()).collect(),
         lane_of: (0..channels).map(|_| AtomicU16::new(NO_LANE)).collect(),
         asked: Mutex::new(Asked {
-            counted: vec![marks],
+            _marks: marks,
             used: ChannelSet::NONE,
             claims: vec![0; channels].into(),
         }),
@@ -370,7 +449,9 @@ impl RingChannels {
     /// stream has, and those with a [`Tap`](crate::relay::Tap). A channel it did not hold is silence until the writer
     /// next stores: its audio begins there, and the silence before is no
     /// loss. The others are not touched. A channel let go of is silence at
-    /// once, so let go of it only when it is played no more.
+    /// once, so let go of it only when it is played no more. Its memory
+    /// goes to a channel added in the same call, or is freed before this
+    /// returns (at the next call, if a thread is at it for 5 ms).
     ///
     /// # Errors
     ///
@@ -409,15 +490,11 @@ impl RingChannels {
         asked.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Gives a lane to each channel used or claimed, and takes it from the
-    /// others.
+    /// Gives a lane to each channel used or claimed, takes it from the
+    /// others, and frees the memory left over.
     fn arrange(&self, asked: &mut Asked) -> io::Result<()> {
         let shared = &*self.shared;
-        let Asked {
-            counted: all_counted,
-            used,
-            claims,
-        } = asked;
+        let Asked { used, claims, .. } = asked;
         let wanted = |channel: usize| {
             claims[channel] > 0 || u16::try_from(channel).is_ok_and(|c| used.has(c))
         };
@@ -425,14 +502,13 @@ impl RingChannels {
         let new = (0..shared.channels).filter(|&c| wanted(c) && !held(c));
         let free = shared.lanes.iter().filter(|lane| {
             let owner = channel_of(lane.owner.load(ORDER));
-            lane.samples.get().is_some() && owner.is_none_or(|c| !wanted(c))
+            lane.words().is_some() && owner.is_none_or(|c| !wanted(c))
         });
         // The memory for all of them first, so that a refusal changes nothing.
         let lacking = new.clone().count().saturating_sub(free.count());
         let mut made = Vec::with_capacity(lacking);
         for _ in 0..lacking {
-            let counted = Counted::take(shared.capacity() * size_of::<AtomicU32>())?;
-            made.push((words(shared.capacity())?, counted));
+            made.push(Memory::make(shared.capacity())?);
         }
         for lane in &shared.lanes {
             let owner = lane.owner.load(ORDER);
@@ -449,23 +525,21 @@ impl RingChannels {
                 .lanes
                 .iter()
                 .filter(nobodys)
-                .find(|l| l.samples.get().is_some());
+                .find(|l| l.words().is_some());
             let place = || {
                 shared
                     .lanes
                     .iter()
                     .filter(nobodys)
-                    .find(|l| l.samples.get().is_none())
+                    .find(|l| l.words().is_none())
             };
             let Some(lane) = kept.or_else(place) else {
                 continue; // There are as many places as channels.
             };
-            if lane.samples.get().is_none() {
-                let Some((samples, counted)) = made.pop() else {
-                    continue; // As many were made as were lacking.
-                };
-                let _ = lane.samples.set(samples);
-                all_counted.push(counted);
+            if lane.words().is_none() {
+                // As many were made as were lacking. No thread stays at a
+                // lane with no memory: it is had at the first try or so.
+                let _ = lane.swap(made.pop(), u32::MAX);
             }
             // The next owner: its audio begins where the writer says, which
             // it cannot have said yet.
@@ -476,7 +550,23 @@ impl RingChannels {
             let at = at.and_then(|at| u16::try_from(at).ok()).unwrap_or(NO_LANE);
             shared.lane_of[channel].store(at, ORDER);
         }
+        for lane in &shared.lanes {
+            if channel_of(lane.owner.load(ORDER)).is_none() && lane.words().is_some() {
+                // Freed here, once the lock is let go of.
+                drop(lane.swap(None, TRIES));
+            }
+        }
         Ok(())
+    }
+
+    /// What the ring takes now, in bytes, of what [`buffer_bytes`] counts
+    /// for the whole program: the marks of its frames, and the memory of
+    /// each lane that has some, a channel's or one not yet freed.
+    pub fn bytes(&self) -> usize {
+        let lanes = self.shared.lanes.iter();
+        let words = lanes.filter_map(Lane::words).map(|words| words.len());
+        let marks = self.shared.written.len() * size_of::<AtomicU64>();
+        marks + words.sum::<usize>() * size_of::<AtomicU32>()
     }
 
     /// The channels it holds now.
@@ -491,7 +581,8 @@ impl RingChannels {
 }
 
 /// Keeps one channel in a ring while it lives ([`RingChannels::claim`]).
-/// Its drop takes a lock no audio thread takes, and frees nothing.
+/// Its drop takes a lock no audio thread takes, and frees the channel's
+/// memory if nothing else keeps it: not for an audio thread.
 pub(crate) struct Claim {
     channels: RingChannels,
     channel: usize,
@@ -715,12 +806,12 @@ impl RingWriter {
     /// owner. For one that has a new owner this also says from which frame
     /// on its audio is that owner's: past every frame stored so far, since
     /// at those the lane holds what its last owner's stream was.
-    fn lanes(&self) -> impl Iterator<Item = (usize, &[AtomicU32], u64)> + '_ {
+    fn lanes(&self) -> impl Iterator<Item = (usize, Words<'_>, u64)> + '_ {
         let past_all = self.stored_end;
         self.shared.lanes.iter().filter_map(move |lane| {
             let owner = lane.owner.load(ORDER);
             let channel = channel_of(owner)?;
-            let samples = lane.samples.get()?;
+            let samples = lane.words()?;
             #[cfg(test)]
             step_in::here(step_in::At::OwnerSeen);
             let not_yet = NOT_YET | owner >> 32;
@@ -732,7 +823,7 @@ impl RingWriter {
                 Err(from) if from & NOT_YET == 0 => from,
                 Err(_) => return None,
             };
-            Some((channel, &**samples, from))
+            Some((channel, samples, from))
         })
     }
 
@@ -933,7 +1024,7 @@ impl RingReader {
                 let owner = lane.owner.load(ORDER);
                 let from = lane.from.load(ORDER);
                 let its_own = channel_of(owner) == Some(channel) && from & NOT_YET == 0;
-                let samples = lane.samples.get().filter(|_| its_own)?;
+                let samples = lane.words().filter(|_| its_own)?;
                 Some((lane, owner, from, samples))
             });
         let head = self.head_number();
@@ -955,7 +1046,9 @@ impl RingReader {
                 // The mark first, as in `read_into`.
                 if shared.written[slot].load(ORDER) != number + 1 {
                     FrameState::Lost
-                } else if let Some((.., samples)) = lane.filter(|(_, _, from, _)| number >= *from) {
+                } else if let Some((.., samples)) =
+                    lane.as_ref().filter(|(_, _, from, _)| number >= *from)
+                {
                     *sample = f32::from_bits(samples[slot].load(ORDER));
                     FrameState::Audio
                 } else {
@@ -1052,7 +1145,7 @@ impl RingReader {
                 };
                 let owner = lane.owner.load(ORDER);
                 let from = lane.from.load(ORDER);
-                let Some(samples) = lane.samples.get() else {
+                let Some(samples) = lane.words() else {
                     continue;
                 };
                 if channel_of(owner) != Some(channel) || from & NOT_YET != 0 {
@@ -2036,8 +2129,78 @@ mod tests {
         assert_eq!(channels.held(), ChannelSet::of([3]));
     }
 
-    /// Given back and forth while the writer writes and a reader reads: no
-    /// channel is ever heard as another.
+    /// How many lanes have memory.
+    fn with_memory(channels: &RingChannels) -> usize {
+        let lanes = channels.shared.lanes.iter();
+        lanes.filter(|lane| lane.words().is_some()).count()
+    }
+
+    /// The memory of channels let go of is freed, or goes to those added in
+    /// the same call; the ones kept play on, and one that comes back begins
+    /// anew.
+    #[test]
+    fn the_memory_of_channels_let_go_of_is_given_back() {
+        let all: Vec<u16> = (0..64).collect();
+        let (mut writer, mut reader) = some(64, 256, &all);
+        let channels = writer.channels();
+        writer.put(0, &own(64, 48));
+        assert_eq!(with_memory(&channels), 64);
+        assert_eq!(channels.bytes(), 256 * (8 + 64 * 4));
+        channels.set(ChannelSet::of([3, 9])).unwrap();
+        assert_eq!(with_memory(&channels), 2);
+        assert_eq!(channels.bytes(), 256 * (8 + 2 * 4));
+        assert_eq!(heard(&mut reader, 0, 48, 3), [4.0; 48]);
+        // 9 goes and 12 comes: the same memory, never more.
+        channels.set(ChannelSet::of([3, 12])).unwrap();
+        assert_eq!(with_memory(&channels), 2);
+        assert_eq!(heard(&mut reader, 0, 48, 12), [0.0; 48]);
+        channels.set(ChannelSet::of([3, 9, 12])).unwrap();
+        writer.put(48, &own(64, 48));
+        assert_eq!(heard(&mut reader, 0, 48, 9), [0.0; 48]);
+        assert_eq!(heard(&mut reader, 48, 48, 9), [10.0; 48]);
+        assert_eq!(heard(&mut reader, 0, 96, 3), [4.0; 96]);
+        // The last claim on a channel lets go of its memory as well.
+        let claim = channels.claim(40).unwrap();
+        channels.set(ChannelSet::NONE).unwrap();
+        assert_eq!(with_memory(&channels), 1);
+        drop(claim);
+        assert_eq!(with_memory(&channels), 0);
+        channels.set(ChannelSet::of([3])).unwrap();
+        writer.put(96, &own(64, 48));
+        assert_eq!(heard(&mut reader, 0, 144, 3)[..96], [0.0; 96]);
+        assert_eq!(heard(&mut reader, 96, 48, 3), [4.0; 48]);
+    }
+
+    /// A thread is at the lane while its channel is let go of: nothing is
+    /// freed under it, nobody waits for it, and the next call frees it.
+    #[test]
+    fn memory_a_thread_is_at_is_freed_at_the_next_call() {
+        let (mut writer, mut reader) = some(2, 256, &[0, 1]);
+        let channels = writer.channels();
+        writer.put(0, &own(2, 48));
+        let asks = channels.clone();
+        step_in::next(step_in::At::Copied, move || {
+            asks.set(ChannelSet::NONE).unwrap();
+            assert_eq!(with_memory(&asks), 1, "the one being read");
+        });
+        assert_eq!(heard(&mut reader, 0, 48, 0), [0.0; 48]);
+        assert_eq!(with_memory(&channels), 1);
+        channels.set(ChannelSet::NONE).unwrap();
+        assert_eq!(with_memory(&channels), 0);
+        // The same for the writer.
+        channels.set(ChannelSet::of([0, 1])).unwrap();
+        let asks = channels.clone();
+        step_in::next(step_in::At::OwnerSeen, move || {
+            asks.set(ChannelSet::of([1])).unwrap();
+        });
+        writer.put(48, &own(2, 48));
+        assert_eq!(heard(&mut reader, 48, 48, 1), [2.0; 48]);
+        channels.set(ChannelSet::of([1])).unwrap();
+        assert_eq!(with_memory(&channels), 1);
+    }
+
+    /// Given back and forth, and freed and made again, while the writer
+    /// writes and a reader reads: no channel is ever heard as another.
     #[test]
     fn lanes_change_hands_under_a_writer_and_readers_with_no_scrap_heard() {
         use std::sync::atomic::AtomicBool;
@@ -2075,8 +2238,8 @@ mod tests {
             std::thread::spawn(move || {
                 let mut turns = 0u64;
                 while !done.load(ORDER) {
-                    for used in [[0, 1], [1, 2], [2, 0]] {
-                        channels.set(ChannelSet::of(used)).unwrap();
+                    for used in [&[0, 1][..], &[1, 2], &[2], &[2, 0], &[0], &[], &[0, 1, 2]] {
+                        channels.set(ChannelSet::of(used.iter().copied())).unwrap();
                         turns += 1;
                     }
                 }
