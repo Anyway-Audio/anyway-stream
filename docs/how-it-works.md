@@ -31,6 +31,28 @@ with the network threads through atomics, so it never waits on them.
 Sound cards with 16-, 24- or 32-bit integer samples work as well as float
 ones (tried on one 32-bit card on Linux; 16- and 24-bit by test only).
 
+A change of the delay is a restart: the read position jumps, and that is
+heard. A delay that is longer than it need be can come down without one
+(`LinkOffset::lower_network` and `Playout::glide`): the playout reads
+0.05 % fast until it is there, 1 ms in 2 s, which shifts the pitch by
+under a cent. The loop that follows the card's clock does not see it, so
+it keeps what it has learned. The other way is not used for a delay that
+has proved too short, as audio would be missing until it had grown. No
+command asks for either yet.
+
+Streams that arrive together, such as the channels of one desk sent as
+several streams, have to come down together. One command to the mixer
+names them all (`MixerCommand::LowerNetwork`): they come down by the same
+time, the most that every one of them can, in the same blocks, so they
+are in step at every moment of it. If one cannot come down, none does.
+Told one by one they would end apart, by milliseconds, as one stream's
+packets may need more time than another's. A delay raised later is raised
+for its own stream only, as before, and ends the step between them.
+A stream that is held meanwhile (its description awaited, its interface
+away, the machine asleep) goes straight to the new delay when it plays
+again, while the others are still on their way: until they are there, it
+is ahead of them by what is left.
+
 ## Receiving without PTP, and the media clock
 
 A stream can be received without PTP, which is what a laptop on Wi-Fi
