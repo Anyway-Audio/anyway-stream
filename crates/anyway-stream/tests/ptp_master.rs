@@ -1240,12 +1240,16 @@ fn exact_when_timed_by_st_2059_2_ptp(base: u16, net: u8, corners: &[Corner], twi
                 bytes.extend(ssrc.repeat(usize::from(words)));
                 bytes
             });
+            // Sent on the media's own port, but for those too short to be RTP,
+            // which are not counted.
+            let mut reported = 0;
             let until = local_now_ns() + SECOND;
             while local_now_ns() < until {
                 let sent = sender.send_next(&mut source);
                 assert!(!sent.failed, "{at}: {sent:?}");
                 if let Twist::Rtcp = twist {
                     let report = &reports[sender.sent() as usize % reports.len()];
+                    reported += u64::from(report.len() >= 12);
                     for port in [described.port, described.port + 1] {
                         let to = (described.destination, port);
                         rtcp.send_to(report, to).unwrap();
@@ -1260,7 +1264,7 @@ fn exact_when_timed_by_st_2059_2_ptp(base: u16, net: u8, corners: &[Corner], twi
             let counts = receiver.counts();
             // An unoptimised build reads 60 subframes of AES3 in about the
             // 125 µs there are, and loses 1 to 4 % on a busy machine; an
-            // optimised one lost none of 156,000 packets.
+            // optimised one lost none of some 110,000 packets.
             let slow = cfg!(debug_assertions) && matches!(encoding, Encoding::Am824);
             let lost_at_most = if slow { sent / 10 } else { sent / 100 };
             assert!(
@@ -1268,13 +1272,13 @@ fn exact_when_timed_by_st_2059_2_ptp(base: u16, net: u8, corners: &[Corner], twi
                 "{at}: {counts:?}, {sent} sent"
             );
             // RTCP on its port is refused, one by one, and nothing else is.
-            let refused = match twist {
-                Twist::Rtcp => 0,
-                _ => counts.rejected,
-            };
+            assert!(
+                (reported * 99 / 100..=reported).contains(&counts.rejected),
+                "{at}: {reported} reports, {counts:?}"
+            );
             assert_eq!(
-                (refused, counts.timestamp_jumps, counts.sequence_restarts),
-                (0, 0, 0),
+                (counts.timestamp_jumps, counts.sequence_restarts),
+                (0, 0),
                 "{at}: {counts:?}"
             );
             // The timestamps are PTP time, on the clock both follow.

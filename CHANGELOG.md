@@ -30,6 +30,14 @@ under them and stay as written.
   and we know of no setting there against it for a stream that may go in
   fragments.
 
+### Fixed: PTP messages from before a sleep could be missed on Windows
+
+- After a sleep the PTP clock throws away what was queued before it. On
+  Windows it asked how many bytes were waiting (`FIONREAD`), which said 0
+  while messages were there, for 5 of 150 runs of its test on a real Windows
+  11 machine; those were then read as new. It asks `WSAPoll` now: 590 runs,
+  none missed.
+
 ### Added: no fragments under strict, and the time looked at as a packet leaves
 
 `anyway-stream`, `anyway-card-bridge` and the `anyway` command.
