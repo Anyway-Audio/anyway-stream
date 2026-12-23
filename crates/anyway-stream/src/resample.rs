@@ -220,8 +220,8 @@ fn sums<const T: usize>(low: &[f32], high: &[f32], blend: f32, source: &[f32], o
 }
 
 /// [`sums`] of `C` channels. With the taps and the channels known when it
-/// is compiled, several sums are made at a time: a third to a quarter of
-/// the time. Each channel's own sum is made in the same order as ever, tap
+/// is compiled, several sums are made at a time: a quarter to a half of
+/// the time, by processor. Each channel's own sum is made in the same order as ever, tap
 /// by tap, so the bits are the same.
 #[inline(always)]
 fn sums_of<const T: usize, const C: usize>(
