@@ -1970,7 +1970,7 @@ pub(crate) fn configure_sending(
     socket.set_multicast_if_v4(&interface)?;
     socket.set_multicast_ttl_v4(ttl)?;
     socket.set_multicast_loop_v4(true)?;
-    Ok(dscp_marking_warning(dscp, |tos| socket.set_tos(tos)))
+    Ok(dscp_marking_warning(dscp, |tos| socket.set_tos_v4(tos)))
 }
 
 /// The system's index of the interface that has `address`; failing

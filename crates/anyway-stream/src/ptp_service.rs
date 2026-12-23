@@ -1686,7 +1686,7 @@ fn configure_socket(
 ) -> io::Result<Option<String>> {
     let socket = SockRef::from(socket);
     let warning = net::configure_sending(&socket, interface, network.ttl, net::DSCP_CLOCK)?;
-    socket.set_ttl(1)?;
+    socket.set_ttl_v4(1)?;
     Ok(warning)
 }
 
@@ -1944,7 +1944,7 @@ impl Sockets {
         marked_send(
             bytes.first().is_some_and(|b| clock_class(b & 0x0f)),
             &self.marking_lost,
-            |tos| socket.set_tos(tos),
+            |tos| socket.set_tos_v4(tos),
             || self.general.send_to(bytes, to),
         )
     }
@@ -4887,7 +4887,7 @@ mod tests {
         };
         configure_socket(&socket, Ipv4Addr::LOCALHOST, network).unwrap();
         let socket = SockRef::from(&socket);
-        assert_eq!(socket.ttl().unwrap(), 1);
+        assert_eq!(socket.ttl_v4().unwrap(), 1);
         assert_eq!(socket.multicast_ttl_v4().unwrap(), 0);
     }
 

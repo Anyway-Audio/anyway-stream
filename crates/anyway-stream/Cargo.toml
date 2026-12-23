@@ -33,7 +33,7 @@ anyway-conformance = "0.1.0-beta.12"
 # The logic of links between sites, with no I/O (link_session): new in
 # 0.1.0-beta.9.
 anyway-link-core = "0.1.0-beta.12"
-socket2 = { version = "0.5", features = ["all"] }
+socket2 = { version = "0.6", features = ["all"] }
 if-addrs = "0.16"
 # The system's random source: a clock identity made up, and the secret
 # that keys a lasting one; a link's cookies and tokens; for `srtp`, each
