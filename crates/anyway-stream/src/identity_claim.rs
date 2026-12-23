@@ -359,7 +359,7 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
-    /// The golden identity of the design (docs/design/conformance.md):
+    /// The golden identity of the design (Anyway Base's docs/design/conformance.md):
     /// a synthetic card, domain 0, slot 0.
     #[test]
     fn the_identity_is_the_local_plans() {

@@ -12,15 +12,19 @@ Three ways to get the `anyway` command, the first needing no Rust.
 **1. A prebuilt binary.** From 0.1.0-beta.4 on, each release's page has the
 command for Linux on x86-64 and arm64 (built on Ubuntu 22.04, so for
 glibc 2.35 or later: Debian 12 and Raspberry Pi OS 64-bit of the same
-date or later, current Fedora; run on those UNVERIFIED until the first
-release), macOS on Apple silicon, and Windows on x86-64, with a
+date or later, current Fedora; it also needs the ALSA library,
+`libasound2` on Debian and Ubuntu, `alsa-lib` on Fedora. 0.1.0-beta.7's
+x86-64 one was started in clean Debian 12 and Ubuntu 22.04 containers on
+2026-12-22, no more than that; not yet tried on Raspberry
+Pi OS; glibc 2.35 stays the floor only as long as GitHub has the 22.04
+build machine), macOS on Apple silicon, and Windows on x86-64, with a
 `SHA256SUMS` file. On Linux and
 macOS, `scripts/install.sh` picks the right archive, checks it against
 `SHA256SUMS`, and installs `anyway` into `~/.local/bin`:
 
     curl -fsSL https://raw.githubusercontent.com/Anyway-Audio/anyway-stream/main/scripts/install.sh -o install.sh
     less install.sh                   # read it first
-    sh install.sh                     # or: sh install.sh --version 0.1.0-beta.8 --prefix ~/apps/anyway
+    sh install.sh                     # or: sh install.sh --version 0.1.0-beta.9 --prefix ~/apps/anyway
 
 `--version` picks a release (default: the newest that has a binary for
 the machine, pre-releases included), `--prefix DIR` installs into
@@ -33,7 +37,10 @@ Run it again after each reinstall or update. What the binaries leave out
 and how they are labelled:
 
 - They are built without the PipeWire sound card (`send --card`,
-  `receive --card`), which needs the build below with `--features pipewire`.
+  `receive --card`), which needs the build below with `--features pipewire`:
+  Ubuntu 22.04, where they are built, has PipeWire 0.3.48, older than the card
+  needs. Their `--card` says so and ends. (Anyway Route's Linux packages do
+  have a PipeWire card.)
 - macOS: not signed with a Developer ID or notarized yet. Installed by the
   script it runs as it is (curl does not mark it as downloaded); a copy
   fetched with a browser is stopped by Gatekeeper until
@@ -51,7 +58,7 @@ and how they are labelled:
 development files (`alsa-lib-devel` on Fedora, `libasound2-dev` on Debian
 and Ubuntu). While the project is in pre-release the version must be named:
 
-    cargo install anyway-cli@0.1.0-beta.8
+    cargo install anyway-cli@0.1.0-beta.9
 
 The first `cargo install` takes minutes: it downloads the crates and the
 crates.io index. The compile itself takes under a minute on a recent

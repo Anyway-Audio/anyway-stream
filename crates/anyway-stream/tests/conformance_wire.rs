@@ -4,7 +4,7 @@
 //! `--conformance strict` on the wire: what a strict clock sends, read
 //! off loopback by a socket of the test's own, against the same clock in
 //! this program's own mode, and the standard election between two
-//! clocks (docs/design/conformance.md, phase 2).
+//! clocks (Anyway Base's docs/design/conformance.md, phase 2).
 //!
 //! Built only with the `test-hooks` feature, ignored by default, and does
 //! nothing unless `ANYWAY_STREAM_PTP_TESTS=1`. Loopback only, a group and
