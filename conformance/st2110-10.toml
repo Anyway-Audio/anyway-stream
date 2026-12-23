@@ -30,7 +30,7 @@ answer = "https://github.com/Anyway-Audio/anyway-stream/issues"
 
 [[identification]]
 item = "Implementation and version"
-answer = "Anyway Stream 0.1.0-beta.10: the `anyway` command and the `anyway-stream` library"
+answer = "Anyway Stream 0.1.0-beta.11: the `anyway` command and the `anyway-stream` library"
 
 [[identification]]
 item = "Systems"
@@ -89,8 +89,9 @@ evidence = [
 id = "6.2-c"
 level = "shall"
 feature = "One stream to a group and port, never two told apart by SSRC"
-answer = "unverified"
-note = "Each stream sent has a socket and a session of its own; no test asks for it"
+answer = "partial"
+evidence = ["test:two_streams_never_share_a_group_and_port"]
+note = "One SSRC a stream, and 32 streams made at once share no group. But the group given by default is a 16-bit number made of the stream's name and address, and nothing looks first whether another stream has it: two names can get the same"
 
 [[section.statement]]
 id = "6.2-d"
@@ -103,8 +104,12 @@ note = "Not built (`aes67.rtcp` in [aes67.md](aes67.md))"
 id = "6.2-e"
 level = "shall"
 feature = "A receiver lives with RTCP on the network"
-answer = "unverified"
-note = "Its port is not opened, and on the media port such a packet has another payload type; no test sends one"
+answer = "yes"
+evidence = [
+  "ci-test:rtcp_beside_the_media_is_ignored_when_timed_by_ptp in PTP between two processes, on loopback",
+  "test:rtcp_beside_and_among_the_media_is_ignored",
+]
+note = "On the stream's own port and the next"
 
 [[section.statement]]
 id = "6.2-f"
@@ -165,8 +170,14 @@ evidence = ["test:a_long_datagram_is_taken_whole_or_refused_never_cut"]
 id = "6.3-c"
 level = "shall"
 feature = "No IP fragment leaves the sender"
-answer = "unverified"
-note = "The largest packet is 1,480 bytes with its IP header, which fits the usual 1,500. The interface's own limit is not checked, and no capture has shown it"
+answer = "partial"
+strict = "yes"
+evidence = [
+  "ci:Packets larger than a link takes",
+  "ci:PTP, RTP, SAP and IGMP over the pair",
+]
+departures = ["st2110-10.fragments"]
+note = "The largest packet, 1,480 bytes with its IP header, leaves a usual interface of 1,500 whole. One too large for its interface is refused under strict; by default it goes in fragments, with a warning that names what would fit. Tested on Linux"
 
 [[section.statement]]
 id = "6.4-a"

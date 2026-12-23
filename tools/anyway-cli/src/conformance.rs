@@ -8,7 +8,7 @@
 use std::fmt;
 
 use anyway_stream::conformance::{
-    id, resolve, DepartureSet, Id, Level, Product, Resolved, Setting, Source, Spec, Standard,
+    id, resolve, DepartureSet, Level, Product, Resolved, Setting, Source, Spec, Standard,
 };
 use anyway_stream::ptp_service::{Election, PtpProfile};
 
@@ -46,13 +46,8 @@ const CARRIED_OUT: [&str; 16] = [
     "aes67.sync-fallback",
     "aes67.late-burst",
     "st2110-10.tsmode",
-    FRAGMENTS,
+    "st2110-10.fragments",
 ];
-
-/// Packets larger than the interface takes are sent in fragments. Newer
-/// than some registries this program can be built with: looked up, never
-/// taken to be there.
-const FRAGMENTS: &str = "st2110-10.fragments";
 
 /// The rows on by default that `resolved` turns off and that are not in
 /// `carried_out`: they stay on whatever it says.
@@ -159,13 +154,6 @@ impl Choice {
     /// cannot turn off among the residual ones.
     pub(crate) fn status_line(&self) -> String {
         let mut residual = self.resolved.residual();
-        // A registry from before this program carried a row out has no
-        // switch for it, and calls it residual.
-        for name in CARRIED_OUT {
-            if let Some(id) = Id::from_name(name) {
-                residual.remove(id);
-            }
-        }
         for id in self.stays.iter() {
             residual.insert(id);
         }
@@ -326,11 +314,7 @@ pub(crate) fn aes67_defaults_warning() -> String {
 pub(crate) fn choose(setting: &Setting, flags: Flags, given: bool) -> Result<Choice, Refused> {
     let resolved = resolve(setting, Product::Stream, flags.departures())
         .map_err(|refused| Refused(refused.to_string()))?;
-    // Residual: asked off, by a registry that knows no switch for the row.
-    let on = |name: &str| {
-        let id = id(name);
-        resolved.is_on(id) && !resolved.residual().contains(id)
-    };
+    let on = |name: &str| resolved.is_on(id(name));
     let annex: Vec<bool> = ANNEX_A.iter().map(|n| on(n)).collect();
     if annex.iter().any(|&a| a != annex[0]) {
         let said: Vec<String> = ANNEX_A
@@ -386,10 +370,7 @@ pub(crate) fn choose(setting: &Setting, flags: Flags, given: bool) -> Result<Cho
         timestamp_mode: !on("st2110-10.tsmode"),
         stays: not_carried_out(&resolved, &CARRIED_OUT),
         late_burst: on("aes67.late-burst"),
-        fragments: match Id::from_name(FRAGMENTS) {
-            Some(_) => on(FRAGMENTS),
-            None => resolved.level(Standard::St2110_10) != Level::Strict,
-        },
+        fragments: on("st2110-10.fragments"),
         sync_failure_report: !on("aes67.sync-fallback"),
         given,
         resolved,
@@ -474,14 +455,12 @@ mod tests {
             assert_eq!(c.fragments, fragments, "{spec}");
         }
         assert!(chosen(None, false, Flags::default()).unwrap().fragments);
-        if Id::from_name(FRAGMENTS).is_some() {
-            let spec = "strict,st2110-10.fragments=on";
-            assert!(
-                chosen(Some(spec), false, Flags::default())
-                    .unwrap()
-                    .fragments
-            );
-        }
+        let spec = "strict,st2110-10.fragments=on";
+        assert!(
+            chosen(Some(spec), false, Flags::default())
+                .unwrap()
+                .fragments
+        );
     }
 
     #[test]
@@ -495,7 +474,7 @@ mod tests {
 
     /// The four rows of IEEE 1588 that strict turns off since the release
     /// after 0.1.0-beta.10, each back on by itself; none is said to stay
-    /// under strict, also by a registry that knows no switch for it.
+    /// under strict.
     #[test]
     fn strict_deletes_records_and_counts_its_own_intervals() {
         let of = |e: Election| {
