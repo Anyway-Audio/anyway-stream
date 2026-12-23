@@ -927,6 +927,17 @@ fn apply_conformance(cli: &mut Cli) -> Result<conformance::Choice> {
     }
     if choice.given {
         eprintln!("{}", choice.status_line());
+        let runs_ptp = matches!(
+            cli.command,
+            Command::Ptp { .. }
+                | Command::Receive { .. }
+                | Command::Send { .. }
+                | Command::Card { .. }
+        );
+        let card = matches!(cli.command, Command::Card { .. });
+        for warning in choice.warnings(runs_ptp.then(|| cli_profile(cli)), card) {
+            eprintln!("{warning}");
+        }
     }
     Ok(choice)
 }
@@ -7563,69 +7574,194 @@ mod tests {
         assert!(why.0.contains("ptp.leader-allow-list=on"), "{why}");
     }
 
-    /// Every `--conformance` that the statements and the documents tell a
-    /// reader to give, and every command line of `anyway` that holds one, is
-    /// taken by this command: its own parser, then the setting as each run
-    /// resolves it. Statements are found by their directory, so a new one is
-    /// tried with no change here.
+    /// Every `--conformance` that the statements, their facts and the
+    /// documents tell a reader to give is taken by this command and does
+    /// what it says: its own parser, then the setting as each run resolves
+    /// it, for each command that sends, receives or runs PTP. Files are
+    /// found by their directory, so a new one is tried with no change here.
     #[test]
     fn every_conformance_setting_printed_is_taken() {
-        let docs = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs");
-        let mut tried = Vec::new();
-        for (dir, statements) in [("conformance", true), ("", false)] {
-            for entry in std::fs::read_dir(docs.join(dir)).unwrap() {
+        use anyway_stream::conformance::{Level, Standard};
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut files = vec![root.join("README.md")];
+        let mut dirs = vec![root.join("docs"), root.join("conformance")];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
                 let path = entry.unwrap().path();
-                if path.extension().is_none_or(|e| e != "md") {
-                    continue;
-                }
-                let name = path.file_name().unwrap().to_string_lossy().into_owned();
-                let text = std::fs::read_to_string(&path).unwrap();
-                let lines = printed_command_lines(&text);
-                // A statement for a standard with a strict mode says how it
-                // is given.
-                let strict = text.contains("- **Under `--conformance ");
-                assert_eq!(strict, statements && !lines.is_empty(), "{name}");
-                for line in lines {
-                    let taken = Cli::try_parse_from(&line)
-                        .map_err(|e| e.to_string())
-                        .and_then(|mut cli| apply_conformance(&mut cli).map_err(|e| e.to_string()));
-                    if let Err(why) = taken {
-                        panic!("{name} prints {line:?}, which is refused: {why}");
-                    }
-                    tried.push(line);
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|e| e == "md" || e == "toml") {
+                    files.push(path);
                 }
             }
         }
-        assert!(
-            tried
-                .iter()
-                .any(|l| l.contains(&"aes67=strict".to_string())),
-            "{tried:?}"
-        );
+        let (mut tried, mut statements) = (0, 0);
+        for path in &files {
+            let name = path.strip_prefix(&root).unwrap().display().to_string();
+            let text = std::fs::read_to_string(path).unwrap();
+            for line in printed_command_lines(&text) {
+                for whole in as_run(&line) {
+                    let choice = taken(&whole)
+                        .unwrap_or_else(|why| panic!("{name} prints {line:?}: {whole:?}: {why}"));
+                    // Each standard it sets to strict is.
+                    for s in Standard::ALL {
+                        let asked = line.iter().any(|word| {
+                            word.trim_start_matches("--conformance=")
+                                .split(',')
+                                .any(|item| item == format!("{}=strict", s.key()))
+                        });
+                        assert!(
+                            !asked || choice.resolved.level(s) == Level::Strict,
+                            "{name} prints {line:?}: {s} is not strict"
+                        );
+                    }
+                    tried += 1;
+                }
+            }
+            // A statement says how its own standard is made strict, and
+            // that is what the setting does, with all it builds on.
+            let stem = path.file_stem().unwrap().to_string_lossy();
+            let statement = name.starts_with("docs") && name.contains("conformance");
+            let Some(standard) = Standard::from_key(&stem).filter(|_| statement) else {
+                continue;
+            };
+            let claim = text
+                .lines()
+                .find(|l| l.starts_with("- **Under `--conformance "))
+                .unwrap_or_else(|| panic!("{name} says nothing of strict"));
+            let given = printed_command_lines(claim);
+            assert_eq!(given.len(), 1, "{name}: {claim}");
+            for whole in as_run(&given[0]) {
+                let choice = taken(&whole).unwrap();
+                assert_eq!(choice.resolved.level(standard), Level::Strict, "{name}");
+                assert_eq!(choice.undercut(), [], "{name}");
+            }
+            statements += 1;
+        }
+        assert!(tried > 4 && statements > 0, "{tried} and {statements}");
     }
 
-    /// The command lines with a `--conformance` in the code spans of a
-    /// Markdown text. A span with no command in it is tried with `ptp`; a
-    /// placeholder (`<SPEC>`) is none.
+    /// Whether this command takes a command line: parsed, the setting
+    /// resolved, and the flags it sets taken together. `card` has no strict
+    /// AES67 profile yet (`stream.card-profile`), and says so: that refusal
+    /// alone is let through.
+    fn taken(line: &[String]) -> std::result::Result<conformance::Choice, String> {
+        let mut cli = Cli::try_parse_from(line).map_err(|e| e.to_string())?;
+        let choice = apply_conformance(&mut cli).map_err(|e| e.to_string())?;
+        let profile = cli_profile(&cli);
+        let domain = cli.domain.unwrap_or(profile.default_domain());
+        match profile_flags_refused(&cli, profile, domain) {
+            Some(why) if !(choice.annex_a && why.contains("`card` does not take them")) => Err(why),
+            _ => Ok(choice),
+        }
+    }
+
+    /// The command lines to try for a printed one: itself, or, for a
+    /// setting with no command, one for each command that uses it.
+    fn as_run(line: &[String]) -> Vec<Vec<String>> {
+        if line[0] == "anyway" {
+            return vec![line.to_vec()];
+        }
+        [
+            &["ptp"][..],
+            &["send"],
+            &["send", "--card", "Studio"],
+            &["receive", "x"],
+            &["card"],
+        ]
+        .into_iter()
+        .map(|command| {
+            std::iter::once("anyway")
+                .chain(line.iter().map(String::as_str))
+                .chain(command.iter().copied())
+                .map(str::to_string)
+                .collect()
+        })
+        .collect()
+    }
+
+    /// What a Markdown or TOML text prints with a `--conformance`, in code
+    /// spans and in fenced blocks, as words: a command line from `anyway`
+    /// on, or a setting alone. A placeholder (`<SPEC>`) is none.
     fn printed_command_lines(text: &str) -> Vec<Vec<String>> {
-        text.lines()
-            .flat_map(|line| line.split('`').skip(1).step_by(2))
-            .filter(|span| {
-                span.split_once("--conformance ")
-                    .is_some_and(|(_, spec)| !spec.starts_with('<'))
-            })
-            .map(|span| {
-                let words = span.split_whitespace().map(str::to_string);
-                if span.starts_with("anyway ") {
-                    words.collect()
-                } else {
-                    std::iter::once("anyway".to_string())
-                        .chain(words)
-                        .chain(["ptp".to_string()])
-                        .collect()
+        let mut fenced = false;
+        let mut printed: Vec<String> = Vec::new();
+        let mut open: Option<String> = None;
+        for line in text.lines() {
+            if line.trim_start().starts_with("```") {
+                fenced = !fenced;
+            } else if fenced {
+                // A command may go on after a backslash; a comment is none.
+                let line = line.split(" #").next().unwrap_or_default().trim();
+                let whole = open.take().unwrap_or_default() + line;
+                match whole.strip_suffix('\\') {
+                    Some(start) => open = Some(start.to_string()),
+                    None => printed.push(whole),
                 }
+            } else {
+                printed.extend(line.split('`').skip(1).step_by(2).map(str::to_string));
+            }
+        }
+        printed
+            .iter()
+            .map(|p| p.split_whitespace().map(str::to_string).collect())
+            .filter_map(|words: Vec<String>| {
+                let at = words
+                    .iter()
+                    .position(|w| w == "--conformance" || w.starts_with("--conformance="))?;
+                let spec = match words[at].split_once('=') {
+                    Some((_, spec)) => spec,
+                    None => words.get(at + 1)?.as_str(),
+                };
+                if spec.starts_with('<') {
+                    return None;
+                }
+                // `target/release/anyway`, `sudo anyway` and the like.
+                let command = words[..at]
+                    .iter()
+                    .position(|w| w == "anyway" || w.ends_with("/anyway"));
+                Some(match command {
+                    Some(c) => std::iter::once("anyway".to_string())
+                        .chain(words[c + 1..].iter().cloned())
+                        .collect(),
+                    None => words[at..].to_vec(),
+                })
             })
             .collect()
+    }
+
+    #[test]
+    fn printed_command_lines_are_found_wherever_they_are() {
+        let text = "Give `--conformance strict`, `--conformance=aes67=strict` or \
+                    `--conformance <SPEC>`; --conformance alone is none, nor `--conformance`.\n\
+                    ```sh\n\
+                    sudo target/release/anyway --conformance ptp=strict ptp  # follow\n\
+                    anyway send \\\n  --conformance strict\n\
+                    anyway ptp\n\
+                    ```\n\
+                    note = \"only `anyway --conformance strict ptp`\"\n";
+        let lines: Vec<String> = printed_command_lines(text)
+            .iter()
+            .map(|l| l.join(" "))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "--conformance strict",
+                "--conformance=aes67=strict",
+                "anyway --conformance ptp=strict ptp",
+                "anyway send --conformance strict",
+                "anyway --conformance strict ptp",
+            ]
+        );
+        // And what is wrong is refused, or is not what it says.
+        for wrong in [
+            "--conformance aes76=strict",
+            "--conformance=ptp-2008=strict",
+        ] {
+            let line = printed_command_lines(&format!("`{wrong}`")).remove(0);
+            assert!(as_run(&line).iter().all(|l| taken(l).is_err()), "{wrong}");
+        }
     }
 
     #[test]

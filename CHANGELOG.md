@@ -34,15 +34,25 @@ under them and stay as written.
 `anyway` command, and `anyway-stream` (`Election`).
 
 - `--conformance aes67=strict` is taken: overrides alone are over the
-  default, as `anyway,aes67=strict`. It was refused, though the AES67
-  statement prints it. A test tries every setting that the statements and
-  the documents print with the command's own parser.
+  default, the same as `anyway,aes67=strict`. It was refused, though the AES67
+  statement prints it. A test tries every setting that the statements,
+  their facts and the documents print, with each command.
 - Every standard can be made strict by itself. `ptp`, `st2059-2`,
   `st2110-10` and `st2110-31` were refused, because
   `ptp.foreign-window-floor` switched only together with three AES67 rows.
   It switches by itself now (`Election::foreign_window_floor`, `None` for
   what the profile has). `Election::STANDARD` turns it off under
-  `PtpProfile::Aes67Media` too.
+  `PtpProfile::Aes67Media` too. The consequence, which is what IEEE
+  1588-2019 9.3.2.4.5 asks: a leader that states an interval of 1 s and
+  announces more slowly than every 4 s, or loses most of its Announces,
+  never qualifies, and a clock that may serve then serves beside it.
+- Strict for `st2059-2`, `st2110-10` or `st2110-31` needs
+  `--ptp-profile st2059-2` as well. Without it PTP stays under the AES67
+  profile with this program's `aes67.priority1`, `aes67.announce-interval`
+  and `aes67.announce-timeout`; a line at the start says so.
+- A strict standard over one set to depart (`aes67=strict,ptp=anyway`) is
+  no longer called strict and nothing more: a warning at the start and the
+  status line say "but its PTP departs".
 - `aes67.priority1`, `aes67.announce-interval` and
   `aes67.announce-timeout` still switch together. A mix of them is refused
   with the two settings that work.
