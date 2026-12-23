@@ -269,14 +269,22 @@ impl Browser {
             by_host.add(name, at);
         }
         let hosts = &self.hosts;
-        // There is not room for all. First those of which only the address is
-        // missing, or a thousand dead names would keep them waiting for
-        // minutes; then those who have waited longest.
+        // There is not room for all: those who have waited longest first,
+        // and one of which only the address is missing in turn with one of
+        // which all is, so that dead names of either kind keep nobody out.
         let mut due: Vec<&mut Entry> = (self.entries.iter_mut())
             .filter(|e| now_ns >= e.next_ask_ns)
             .collect();
         if self.server {
-            due.sort_by_key(|e| (e.target.is_none(), e.next_ask_ns));
+            due.sort_by_key(|e| e.next_ask_ns);
+            let (hosts, services): (Vec<_>, Vec<_>) =
+                due.into_iter().partition(|e| e.target.is_some());
+            let (mut hosts, mut services) = (hosts.into_iter(), services.into_iter());
+            due = Vec::with_capacity(hosts.len() + services.len());
+            while hosts.len() + services.len() > 0 {
+                due.extend(hosts.next());
+                due.extend(services.next());
+            }
         }
         for entry in due {
             let known = entry
@@ -2513,27 +2521,44 @@ mod tests {
     }
 
     #[test]
-    fn a_session_whose_service_is_known_does_not_wait_for_dead_names() {
-        // The review of 4d6ca675: many names that nobody answers about,
-        // and with 1,000 of them the right one came after 250 s.
+    fn dead_names_keep_no_session_out() {
+        // Names that nobody answers about at all; and names whose service is
+        // answered and whose hosts are silent. The right one is listed after
+        // them, 20 s later. (The reviews of 4d6ca675 and 50c465ab: with an
+        // order of either kind first, minutes, or never.)
         let good = zone("Mix", 60);
         let list = good[0].name.clone();
-        let mut all: Vec<Record> = (0..400)
-            .map(|n| zone(&format!("Dead {n}"), 60).swap_remove(0))
-            .collect();
-        all.insert(100, good[0].clone());
-        let events = run_server(200 * SECOND_NS, &|name, _| {
-            if *name == list {
-                return Some(all.clone());
-            }
-            let of: Vec<Record> = good.iter().filter(|r| r.name == *name).cloned().collect();
-            (!of.is_empty()).then_some(of)
-        });
-        assert_eq!(events.len(), 1, "{events:?}");
-        // Its turn among those listed (16 questions each 2 s), and then its
-        // host at once.
-        let at = events[0].0 / SECOND_NS;
-        assert!(at <= 16, "after {at} s");
+        for half_dead in [false, true] {
+            let dead: Vec<Record> = (0..400)
+                .map(|n| zone(&format!("Dead {n}"), 60).swap_remove(0))
+                .collect();
+            let lists = std::cell::Cell::new(0);
+            let events = run_server(300 * SECOND_NS, &|name, kind| {
+                if *name == list {
+                    lists.set(lists.get() + 1);
+                    let mut all = dead.clone();
+                    if lists.get() > 3 {
+                        all.push(good[0].clone());
+                    }
+                    return Some(all);
+                }
+                let of: Vec<Record> = good.iter().filter(|r| r.name == *name).cloned().collect();
+                if of.is_empty() && half_dead && kind == dns::TYPE_SRV {
+                    let data = RecordData::Srv {
+                        priority: 0,
+                        weight: 0,
+                        port: 8554,
+                        target: Name::new(&format!("silent.{name}")),
+                    };
+                    return Some(vec![record(name, 60, data)]);
+                }
+                (!of.is_empty()).then_some(of)
+            });
+            assert_eq!(events.len(), 1, "{half_dead}: {events:?}");
+            let at = events[0].0 / SECOND_NS;
+            println!("half dead {half_dead}: after {at} s");
+            assert!(at <= 130, "{half_dead}: after {at} s");
+        }
     }
 
     #[test]
