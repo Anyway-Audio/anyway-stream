@@ -8,22 +8,22 @@
 use std::fmt;
 
 use anyway_stream::conformance::{
-    id, resolve, DepartureSet, Product, Resolved, Setting, Source, Spec,
+    id, resolve, DepartureSet, Level, Origin, Product, Resolved, Setting, Source, Spec, Standard,
 };
-use anyway_stream::ptp_service::Election;
+use anyway_stream::ptp_service::{Election, PtpProfile};
 
-/// What `--aes67-defaults` stands for, now deprecated: the four rows of
-/// the AES67 media profile's Annex A defaults, off.
+/// What `--aes67-defaults` stands for, now deprecated: the three rows of
+/// AES67's Annex A defaults, and the foreign-master window, off.
 pub(crate) const AES67_DEFAULTS_SPEC: &str = "anyway,aes67.priority1=off,\
     aes67.announce-interval=off,aes67.announce-timeout=off,ptp.foreign-window-floor=off";
 
-/// The four rows Stream switches together: off, the AES67 profile runs
-/// with its Annex A defaults (`PtpProfile::Aes67Defaults`).
-const ANNEX_A: [&str; 4] = [
+/// The three rows Stream switches together: off, the AES67 profile runs
+/// with its Annex A defaults (`PtpProfile::Aes67Defaults`). All three are
+/// AES67's, so a setting by standard never mixes them.
+const ANNEX_A: [&str; 3] = [
     "aes67.priority1",
     "aes67.announce-interval",
     "aes67.announce-timeout",
-    "ptp.foreign-window-floor",
 ];
 
 /// Every row on by default that Stream turns off when the setting says so.
@@ -34,7 +34,7 @@ const CARRIED_OUT: [&str; 9] = [
     ANNEX_A[0],
     ANNEX_A[1],
     ANNEX_A[2],
-    ANNEX_A[3],
+    "ptp.foreign-window-floor",
     "ptp.follow-then-take-over",
     "ptp.serve-hold",
     "ptp.two-worse-announces",
@@ -119,10 +119,10 @@ impl Flags {
 pub(crate) struct Choice {
     /// The resolved setting, for the status line.
     pub resolved: Resolved,
-    /// The AES67 profile with its Annex A defaults (the four rows off).
+    /// The AES67 profile with its Annex A defaults (the three rows off).
     pub annex_a: bool,
     /// The election (`ptp.follow-then-take-over`, `ptp.serve-hold`,
-    /// `ptp.two-worse-announces`).
+    /// `ptp.two-worse-announces`), and `ptp.foreign-window-floor`.
     pub election: Election,
     /// `send` writes TSMODE and TSDELAY (`st2110-10.tsmode` off).
     pub timestamp_mode: bool,
@@ -144,12 +144,121 @@ impl Choice {
         for id in self.stays.iter() {
             residual.insert(id);
         }
+        // A standard is not said to be strict where one it builds on
+        // departs, without saying so.
+        let but: String = self
+            .undercut()
+            .iter()
+            .map(|u| format!(" ({})", u.words()))
+            .collect();
         format!(
-            "Conformance: {} · active: {} · residual: {residual}",
+            "Conformance: {}{but} · active: {} · residual: {residual}",
             self.resolved.spec(),
             self.resolved.active(),
         )
     }
+
+    /// The standards set to `anyway` under strict ones that build on them,
+    /// where that leaves a departure on.
+    pub(crate) fn undercut(&self) -> Vec<Undercut> {
+        let mut out: Vec<Undercut> = Vec::new();
+        for under in Standard::ALL {
+            let departs = self
+                .resolved
+                .active()
+                .iter()
+                .any(|id| id.departure().standards().any(|s| s == under));
+            if self.resolved.level(under) == Level::Strict || !departs {
+                continue;
+            }
+            let strict: Vec<Standard> = Standard::ALL
+                .into_iter()
+                .filter(|&s| self.resolved.level(s) == Level::Strict && builds_on(s, under))
+                .collect();
+            if !strict.is_empty() {
+                out.push(Undercut { strict, under });
+            }
+        }
+        out
+    }
+
+    /// What to say at the start, beside the status line, for a command that
+    /// runs PTP under `profile` (`None`: one that runs none): a strict
+    /// standard whose PTP departs, and strict for ST 2059-2, or a standard
+    /// that builds on it, without its PTP profile (which `card` cannot
+    /// take).
+    pub(crate) fn warnings(&self, profile: Option<PtpProfile>, card: bool) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .undercut()
+            .iter()
+            .map(|u| {
+                format!(
+                    "Conformance: warning: {}: {}=anyway is set, so what it asks is not kept. \
+                     Without that, it is strict too",
+                    u.words(),
+                    u.under.key()
+                )
+            })
+            .collect();
+        let st2059 = self.resolved.effective(Standard::St2059_2);
+        // Under a plain `strict` AES67's own values are the ones asked for,
+        // and they are in force.
+        let asked = st2059.level == Level::Strict && !matches!(st2059.origin, Origin::Global(_));
+        let Some(profile) = profile else {
+            return out;
+        };
+        if asked && profile != PtpProfile::St2059_2 && !self.annex_a {
+            let named: Vec<&str> = Standard::ALL
+                .into_iter()
+                .filter(|&s| {
+                    self.resolved.level(s) == Level::Strict
+                        && (s == Standard::St2059_2 || builds_on(s, Standard::St2059_2))
+                })
+                .map(Standard::key)
+                .collect();
+            out.push(format!(
+                "Conformance: warning: strict for {} needs the PTP profile of SMPTE ST 2059-2, \
+                 and PTP runs under the {} profile here ({} stay as they are): {}",
+                named.join(", "),
+                profile.name(),
+                ANNEX_A.join(", "),
+                if card {
+                    "`card` takes no other, so this is not strict for them"
+                } else {
+                    "give --ptp-profile st2059-2 too"
+                },
+            ));
+        }
+        out
+    }
+}
+
+/// Strict standards, and one they build on that departs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Undercut {
+    strict: Vec<Standard>,
+    under: Standard,
+}
+
+impl Undercut {
+    /// `aes67 strict, but its PTP departs`.
+    fn words(&self) -> String {
+        let keys: Vec<&str> = self.strict.iter().map(|s| s.key()).collect();
+        let its = if keys.len() == 1 { "its" } else { "their" };
+        let under = match self.under {
+            Standard::Ptp => "PTP",
+            other => other.key(),
+        };
+        format!("{} strict, but {its} {under} departs", keys.join(", "))
+    }
+}
+
+/// Whether `standard` references `under`, itself or through another.
+fn builds_on(standard: Standard, under: Standard) -> bool {
+    standard
+        .references()
+        .iter()
+        .any(|&s| s == under || builds_on(s, under))
 }
 
 /// The setting from `--conformance` (pins it) and the deprecated
@@ -161,7 +270,16 @@ pub(crate) fn setting(conformance: Option<&str>, aes67_defaults: bool) -> Result
         let _ = setting.apply(Source::OldFlags, &spec);
     }
     if let Some(text) = conformance {
-        let spec = Spec::parse(text).map_err(|e| Refused(format!("--conformance: {e}")))?;
+        // Overrides may stand alone (`aes67=strict`): with no global of
+        // their own, over the default. `Spec::parse` reads them so by
+        // itself after anyway-conformance 0.1.0-beta.10.
+        let alone = text.split(',').next().is_some_and(|i| i.contains('='));
+        let spec = if alone {
+            Spec::parse_overrides(text)
+        } else {
+            Spec::parse(text)
+        }
+        .map_err(|e| Refused(format!("--conformance: {e}")))?;
         let _ = setting.apply(Source::CommandLine, &spec);
     }
     Ok(setting)
@@ -177,7 +295,7 @@ pub(crate) fn aes67_defaults_warning() -> String {
 
 /// Resolves `setting` for Stream with the flags given, and says what it
 /// asks: refused (exit status 2) when a flag departs where the setting
-/// has it off, or the four Annex A rows are not alike.
+/// has it off, or the three Annex A rows are not alike.
 pub(crate) fn choose(setting: &Setting, flags: Flags, given: bool) -> Result<Choice, Refused> {
     let resolved = resolve(setting, Product::Stream, flags.departures())
         .map_err(|refused| Refused(refused.to_string()))?;
@@ -189,12 +307,22 @@ pub(crate) fn choose(setting: &Setting, flags: Flags, given: bool) -> Result<Cho
             .zip(&annex)
             .map(|(n, a)| format!("{n}={}", if *a { "on" } else { "off" }))
             .collect();
+        let all = |on: bool| {
+            let mut spec = *resolved.spec();
+            for name in ANNEX_A {
+                let _ = spec.set_departure(id(name), Some(on));
+            }
+            spec
+        };
         return Err(Refused(format!(
-            "error: {} switch together in this version (they are the AES67 media \
-             profile's Annex A defaults): set all four on or all four off \
-             (here: {})",
+            "error: {} switch together in this version (they are AES67 Annex A's \
+             default values)\n  (here: {}).\n  \
+             To have the standard's values: --conformance {}\n  \
+             To have this program's: --conformance {}",
             ANNEX_A.join(", "),
-            said.join(", ")
+            said.join(", "),
+            all(false),
+            all(true),
         )));
     }
     if flags.sync_failure_retime && !on("aes67.sync-fallback") {
@@ -213,7 +341,12 @@ pub(crate) fn choose(setting: &Setting, flags: Flags, given: bool) -> Result<Cho
             on("ptp.follow-then-take-over"),
             on("ptp.serve-hold"),
             on("ptp.two-worse-announces"),
-        ),
+        )
+        .with_foreign_window_floor(match on("ptp.foreign-window-floor") {
+            false => Some(false),
+            // On where the profile has it off, else as the profile has it.
+            true => (!annex[0]).then_some(true),
+        }),
         timestamp_mode: !on("st2110-10.tsmode"),
         stays: not_carried_out(&resolved, &CARRIED_OUT),
         sync_failure_report: !on("aes67.sync-fallback"),
@@ -270,7 +403,10 @@ mod tests {
     #[test]
     fn one_departure_back_on_under_strict() {
         let c = chosen(Some("strict,ptp.serve-hold=on"), false, Flags::default()).unwrap();
-        assert_eq!(c.election, Election::new(false, true, false));
+        assert_eq!(
+            c.election,
+            Election::new(false, true, false).with_foreign_window_floor(Some(false))
+        );
         assert!(c.status_line().contains("active: ptp.serve-hold"));
     }
 
@@ -278,7 +414,11 @@ mod tests {
     fn the_old_flag_is_the_four_annex_a_rows() {
         let c = chosen(None, true, Flags::default()).unwrap();
         assert!(c.annex_a && c.given);
-        assert_eq!(c.election, Election::ANYWAY, "nothing else changes");
+        assert_eq!(
+            c.election,
+            Election::ANYWAY.with_foreign_window_floor(Some(false)),
+            "nothing else changes"
+        );
         assert!(!c.timestamp_mode);
         assert!(aes67_defaults_warning().contains(
             "--conformance anyway,aes67.priority1=off,aes67.announce-interval=off,\
@@ -298,8 +438,126 @@ mod tests {
 
     #[test]
     fn the_annex_a_rows_switch_together() {
-        let e = chosen(Some("strict,aes67.priority1=on"), false, Flags::default()).unwrap_err();
-        assert!(e.0.contains("switch together"), "{e}");
+        for (mixed, off) in [
+            ("strict,aes67.priority1=on", "strict,"),
+            ("aes67.priority1=off", "anyway,"),
+        ] {
+            let e = chosen(Some(mixed), false, Flags::default()).unwrap_err();
+            assert!(e.0.contains("switch together"), "{e}");
+            // Both settings it gives work.
+            let fixes: Vec<&str> =
+                e.0.lines()
+                    .filter_map(|l| l.split_once("--conformance ").map(|(_, fix)| fix))
+                    .collect();
+            assert_eq!(fixes.len(), 2, "{e}");
+            assert!(fixes.iter().all(|f| f.starts_with(off)), "{e}");
+            for (fix, annex_a) in fixes.into_iter().zip([true, false]) {
+                let c = chosen(Some(fix), false, Flags::default()).unwrap();
+                assert_eq!(c.annex_a, annex_a, "{fix}");
+            }
+        }
+    }
+
+    /// The floor on the foreign-master window is IEEE 1588's, and goes with
+    /// `ptp`, not with AES67's Annex A.
+    #[test]
+    fn the_foreign_window_floor_switches_by_itself() {
+        let floor = |spec: &str| {
+            let c = chosen(Some(spec), false, Flags::default()).unwrap();
+            (c.annex_a, c.election.foreign_window_floor)
+        };
+        assert_eq!(floor("anyway"), (false, None));
+        assert_eq!(floor("ptp=strict"), (false, Some(false)));
+        assert_eq!(floor("aes67=strict"), (true, Some(false)));
+        assert_eq!(floor("aes67=strict,ptp=anyway"), (true, Some(true)));
+        assert_eq!(
+            floor("strict,ptp.foreign-window-floor=on"),
+            (true, Some(true))
+        );
+    }
+
+    /// Review of e918a36e, 4: a standard named strict whose PTP is set to
+    /// depart is not called strict without saying so.
+    #[test]
+    fn a_strict_standard_whose_ptp_departs_is_said() {
+        for (spec, said) in [
+            (
+                "aes67=strict,ptp=anyway",
+                "(aes67 strict, but its PTP departs)",
+            ),
+            (
+                "st2110-10=strict,st2059-2=anyway",
+                "(st2110-10 strict, but its PTP departs)",
+            ),
+            (
+                "st2110-30=strict,aes67=anyway",
+                "(st2110-30 strict, but its aes67 departs)",
+            ),
+        ] {
+            let c = chosen(Some(spec), false, Flags::default()).unwrap();
+            let line = c.status_line();
+            assert!(line.contains(&format!(" {said} · active: ")), "{line}");
+            let warned = c.warnings(None, false).join("\n");
+            assert!(warned.contains(&said[1..said.len() - 1]), "{warned}");
+            assert!(warned.contains("=anyway is set"), "{warned}");
+        }
+        for spec in [
+            "anyway",
+            "strict",
+            "aes67=strict",
+            "ptp=strict",
+            "sap=strict",
+        ] {
+            let c = chosen(Some(spec), false, Flags::default()).unwrap();
+            assert_eq!(c.undercut(), [], "{spec}");
+            assert_eq!(c.warnings(None, false), [""; 0], "{spec}");
+        }
+    }
+
+    /// Review of e918a36e, 2: strict for ST 2059-2, by itself or under ST
+    /// 2110-10, asks for its PTP profile, which a flag of its own gives.
+    #[test]
+    fn strict_for_st_2110_10_says_that_the_ptp_profile_is_needed() {
+        let warned = |spec: &str, profile| {
+            let c = chosen(Some(spec), false, Flags::default()).unwrap();
+            c.warnings(Some(profile), false).join("\n")
+        };
+        for spec in ["st2110-10=strict", "st2110-31=strict", "st2059-2=strict"] {
+            let said = warned(spec, PtpProfile::Aes67Media);
+            assert!(said.contains("give --ptp-profile st2059-2 too"), "{said}");
+            assert!(said.contains(spec.split('=').next().unwrap()), "{said}");
+            assert!(said.contains("aes67.announce-interval"), "{said}");
+            assert_eq!(warned(spec, PtpProfile::St2059_2), "", "{spec}");
+            let c = chosen(Some(spec), false, Flags::default()).unwrap();
+            let card = c.warnings(Some(PtpProfile::Aes67Media), true).join("\n");
+            assert!(card.contains("`card` takes no other"), "{card}");
+        }
+        for spec in [
+            "anyway",
+            "strict",
+            "aes67=strict",
+            "ptp=strict",
+            "st2110-30=strict",
+        ] {
+            assert_eq!(warned(spec, PtpProfile::Aes67Media), "", "{spec}");
+        }
+    }
+
+    /// `X=strict` alone is the default with X strict, for every standard
+    /// that has a strict mode.
+    #[test]
+    fn every_standard_can_be_strict_by_itself() {
+        use anyway_stream::conformance::{Level, Standard};
+        for s in Standard::ALL.into_iter().filter(|s| s.strict_offered()) {
+            let short = format!("{}=strict", s.key());
+            let long = format!("anyway,{short}");
+            let c = chosen(Some(&short), false, Flags::default()).unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(c.resolved.level(s), Level::Strict, "{short}");
+            let same = chosen(Some(&long), false, Flags::default()).unwrap();
+            assert_eq!(c.status_line(), same.status_line(), "{short}");
+        }
+        let e = chosen(Some("st2059=strict"), false, Flags::default()).unwrap_err();
+        assert!(e.0.contains("did you mean st2059-2?"), "{e}");
     }
 
     #[test]

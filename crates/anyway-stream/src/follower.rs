@@ -1786,6 +1786,8 @@ pub struct Follower {
     /// ([`PortIntervals::announce_receipt_timeout`]): the profile's
     /// otherwise.
     receipt_timeout: Option<u8>,
+    /// See [`Follower::set_foreign_window_floor`].
+    foreign_window_floor: Option<bool>,
     master: Option<Master>,
     /// minorVersionPTP (the high four bits of header octet 1) of the last
     /// Announce of the master followed, and that master. Shown only; no
@@ -1968,6 +1970,7 @@ impl Follower {
             // P2P only when its clock gives it link delays.
             mechanism: crate::peer_delay::DelayMechanism::E2E,
             receipt_timeout: None,
+            foreign_window_floor: None,
             master: None,
             master_minor: None,
             foreign: Vec::new(),
@@ -2040,6 +2043,26 @@ impl Follower {
     /// default profiles. Under the others it is ignored.
     pub(crate) fn set_receipt_timeout(&mut self, receipt: Option<u8>) {
         self.receipt_timeout = receipt;
+    }
+
+    /// Whether a foreign master has the longer window to qualify in that
+    /// this program gives under AES67: at least 4 s, and four of the
+    /// intervals it is measured to keep when they are longer than those it
+    /// states. Without it, four stated intervals (IEEE 1588-2019
+    /// 9.3.2.4.5). `None` is as the profile has it: with it under
+    /// [`PtpProfile::Aes67Media`], without it under every other. The
+    /// setting is for the two AES67 profiles, and ignored under the rest.
+    pub(crate) fn set_foreign_window_floor(&mut self, floor: Option<bool>) {
+        self.foreign_window_floor = floor;
+    }
+
+    /// The profile whose rule for the foreign-master window is in force.
+    fn window_profile(&self) -> PtpProfile {
+        match (self.profile, self.foreign_window_floor) {
+            (PtpProfile::Aes67Media, Some(false)) => PtpProfile::Aes67Defaults,
+            (PtpProfile::Aes67Defaults, Some(true)) => PtpProfile::Aes67Media,
+            (profile, _) => profile,
+        }
     }
 
     /// The last Sync measured since this was last asked, if any.
@@ -2214,13 +2237,14 @@ impl Follower {
                 self.foreign.len() - 1
             }
         };
+        let window = self.window_profile();
         let record = &mut self.foreign[index];
         // The gap being judged cannot size its own window, but the gap
         // before it can: so a master that announces less often than it
         // says qualifies on its third Announce.
         let window_ns = (FOREIGN_MASTER_WINDOW
-            * announce_interval_ns(self.profile, header.log_interval, record.gaps.largest()))
-        .max(self.profile.min_foreign_window_ns());
+            * announce_interval_ns(window, header.log_interval, record.gaps.largest()))
+        .max(window.min_foreign_window_ns());
         // The same Announce again (a copy by another path, a replay) is not
         // a second one: qualifying counts distinct sequenceIds (9.3.2.5).
         let again = record
@@ -6969,6 +6993,37 @@ pub(crate) mod tests {
             assert_eq!(aes67.status().master, None);
             aes67.handle_message(&announce_in(127, 1, -3, 2), S / 4);
             assert_eq!(aes67.status().master, Some(port(1)));
+        }
+
+        /// The longer window under AES67, by the profile and by itself
+        /// (`ptp.foreign-window-floor`): a master that says it announces
+        /// every second and does so every 6 s qualifies on its third
+        /// Announce with it, and never within four of its stated
+        /// intervals. No other profile has it to give.
+        #[test]
+        fn the_window_floor_can_be_switched_by_itself() {
+            use PtpProfile::*;
+            for (profile, floor, qualifies) in [
+                (Aes67Media, None, true),
+                (Aes67Media, Some(true), true),
+                (Aes67Media, Some(false), false),
+                (Aes67Defaults, None, false),
+                (Aes67Defaults, Some(false), false),
+                (Aes67Defaults, Some(true), true),
+                (St2059_2, Some(true), false),
+                (Ieee1588E2E, Some(true), false),
+            ] {
+                let mut follower = Follower::with_profile(0, port(99), profile);
+                follower.set_foreign_window_floor(floor);
+                for k in 0..4_u16 {
+                    follower.handle_message(&announce_in(0, 1, 0, k + 1), i64::from(k) * 6 * S);
+                }
+                assert_eq!(
+                    follower.status().master == Some(port(1)),
+                    qualifies,
+                    "{profile:?} {floor:?}"
+                );
+            }
         }
 
         #[test]
