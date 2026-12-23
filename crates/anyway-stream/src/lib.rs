@@ -67,7 +67,6 @@ mod merge;
 pub mod net;
 pub mod ordinary_clock;
 pub mod output_guard;
-mod path_mtu;
 pub mod peer_delay;
 pub mod phc_tools;
 pub mod playout;

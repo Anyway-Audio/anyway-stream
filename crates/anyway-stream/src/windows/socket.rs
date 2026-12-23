@@ -16,8 +16,8 @@ use std::net::UdpSocket;
 use std::os::windows::io::AsRawSocket;
 
 use windows_sys::Win32::Networking::WinSock::{
-    ioctlsocket, WSAGetLastError, WSAIoctl, FIONREAD, SIO_UDP_CONNRESET, SOCKET, SOCKET_ERROR,
-    WSAECONNRESET, WSAEMSGSIZE,
+    ioctlsocket, setsockopt, WSAGetLastError, WSAIoctl, FIONREAD, IPPROTO_IP, IP_MTU_DISCOVER,
+    IP_PMTUDISC_PROBE, SIO_UDP_CONNRESET, SOCKET, SOCKET_ERROR, WSAECONNRESET, WSAEMSGSIZE,
 };
 
 /// Why a read failed for one datagram, not for the socket: the read is
@@ -105,6 +105,26 @@ pub(crate) fn drain_queued(socket: &UdpSocket, limit: u64) -> u64 {
     discarded
 }
 
+/// Sets the DF bit on `socket`'s datagrams and has Windows size them by the
+/// interface alone (`IP_MTU_DISCOVER`, `IP_PMTUDISC_PROBE`).
+pub(crate) fn never_fragment(socket: &UdpSocket) -> io::Result<()> {
+    let value: i32 = IP_PMTUDISC_PROBE;
+    // SAFETY: a valid socket and an int of the length given.
+    let set = unsafe {
+        setsockopt(
+            socket.as_raw_socket() as usize,
+            IPPROTO_IP,
+            IP_MTU_DISCOVER,
+            (&raw const value).cast(),
+            std::mem::size_of::<i32>() as i32,
+        )
+    };
+    if set != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -165,6 +185,31 @@ mod tests {
         let error = quiet.recv_from(&mut buf).unwrap_err();
         assert_eq!(datagram_error(&error), None, "{error:?}");
         assert!(crate::net::is_timeout(&error), "{error:?}");
+    }
+
+    /// ST 2110-10 6.3: Windows takes the setting, and a datagram larger than
+    /// the largest there is is refused.
+    #[test]
+    fn a_socket_can_be_told_never_to_fragment() {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        never_fragment(&socket).unwrap();
+        let (mut value, mut length) = (0i32, std::mem::size_of::<i32>() as i32);
+        // SAFETY: a valid socket, an int and its length.
+        let got = unsafe {
+            windows_sys::Win32::Networking::WinSock::getsockopt(
+                socket.as_raw_socket() as usize,
+                IPPROTO_IP,
+                IP_MTU_DISCOVER,
+                (&raw mut value).cast(),
+                &mut length,
+            )
+        };
+        assert_eq!((got, value), (0, IP_PMTUDISC_PROBE));
+        socket
+            .send_to(b"whole", socket.local_addr().unwrap())
+            .unwrap();
+        let mut buf = [0u8; 16];
+        assert_eq!(socket.recv(&mut buf).unwrap(), 5);
     }
 
     #[test]

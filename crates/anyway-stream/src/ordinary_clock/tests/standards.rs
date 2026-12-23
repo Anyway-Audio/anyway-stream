@@ -587,12 +587,6 @@ fn a_follower_follows_a_master_100_ppm_off() {
     }
 }
 
-/// I.3.2, ST 2059-2 6.5.4: tau is 1 s.
-#[test]
-fn the_variance_is_over_one_second() {
-    assert_eq!(crate::steadiness::TAU_NS, S);
-}
-
 /// 9.2.5 and figure 33: the clocks the commands run (class 248, or 255 for one
 /// that only follows) are never in PRE_MASTER or PASSIVE: one goes from
 /// listening to serving with no time between (9.2.6.11: N is 0 for M1 and

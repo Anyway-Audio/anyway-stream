@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Chase Fiore
 
-//! A stream whose packets are larger than an interface, or a later link of
-//! its path, takes whole: SMPTE ST 2110-10 clause 6.3 (no fragment leaves a
-//! sender) and AES67-2023 clause 6.1.2 (a sender told by ICMP type 3, code
-//! 4 that a packet was too large stops the stream).
+//! A stream whose packets are larger than its interface takes whole (SMPTE
+//! ST 2110-10 clause 6.3: no fragment leaves a sender), and one that is told
+//! so of a later link: AES67-2023 clause 6.1.2 says that a sender should
+//! stop at such a message (ICMP type 3, code 4), and this one does not, for
+//! anyone can send it.
 //!
 //! Linux only, ignored by default, and does nothing unless
 //! `ANYWAY_STREAM_PATH_MTU_TESTS=1`: `scripts/path-mtu.sh` makes the
@@ -73,31 +74,16 @@ fn send(session: &mut SendSession, ms: u64) -> (u64, u64) {
     (went, failed)
 }
 
-#[test]
-#[ignore = "needs networks of its own: scripts/path-mtu.sh"]
-fn a_stream_stops_when_a_later_link_does_not_take_its_packets() {
-    if !enabled() {
-        return;
-    }
-    // Without fragments: the packets that left before the router's answer,
-    // and none after it.
-    let cut = counter("Ip:", "FragCreates");
-    let mut session = open(HERE, largest(BEYOND, false)).unwrap();
-    assert!(!session.warnings().join("").contains("MTU"));
-    let (went, failed) = send(&mut session, 500);
-    println!("measured: {went} packets went, {failed} refused");
-    assert!(counter("Icmp:", "InDestUnreachs") > 0, "the router said so");
-    assert!(failed > 1_000 && went < 200, "{went} went, {failed} failed");
-    assert_eq!(send(&mut session, 200).0, 0, "stopped");
-    assert_eq!(session.stopped_by_a_link_of(), Some((BEYOND, 1_400)));
-    assert_eq!(counter("Ip:", "FragCreates"), cut, "no fragment left");
-    drop(session);
-
-    // By default it goes on, in fragments.
-    let mut session = open(HERE, largest(BEYOND, true)).unwrap();
-    let (went, failed) = send(&mut session, 500);
-    assert!(went > 1_000 && failed == 0, "{went} went, {failed} failed");
-    assert!(counter("Ip:", "FragCreates") > cut + 1_000);
+/// The ports of this end's UDP sockets on [`HERE`] (`/proc/net/udp`).
+fn ports() -> Vec<u16> {
+    let here = format!("{:08X}", u32::from_ne_bytes(HERE.octets()));
+    std::fs::read_to_string("/proc/net/udp")
+        .unwrap()
+        .lines()
+        .filter_map(|line| line.split_whitespace().nth(1)?.split_once(':'))
+        .filter(|(address, _)| *address == here)
+        .map(|(_, port)| u16::from_str_radix(port, 16).unwrap())
+        .collect()
 }
 
 /// An ICMP message of type 3, code 4, as a host at this end forges it: a
@@ -142,83 +128,68 @@ fn forge(from: SocketAddrV4, to: SocketAddrV4, mtu: u16, payload: &[u8]) {
         .unwrap();
 }
 
-/// Only a message that quotes a packet of the stream stops it: not one that
-/// names its addresses and ports alone, nor one with another SSRC, time or
-/// number; and what else comes (a closed port) costs no packet.
+/// A real one first: a router whose next link takes 1,400 bytes says so,
+/// and the stream goes on as it was; no fragment leaves this end.
 #[test]
 #[ignore = "needs networks of its own: scripts/path-mtu.sh"]
-fn a_forged_message_does_not_stop_the_stream() {
+fn a_router_that_says_too_large_changes_nothing_here() {
     if !enabled() {
         return;
     }
-    // On loopback, to a socket of the test's own, which hears the packets.
-    let ear = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    ear.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-    let to = match ear.local_addr().unwrap() {
-        std::net::SocketAddr::V4(to) => to,
-        _ => unreachable!(),
-    };
-    let mut config = largest(*to.ip(), false);
-    config.port = to.port();
-    let mut session = open(Ipv4Addr::LOCALHOST, config).unwrap();
-    assert!(send(&mut session, 50).0 > 100);
-    let latest = || {
-        ear.set_nonblocking(true).unwrap();
-        let mut buf = [0u8; 2_048];
-        let mut last = None;
-        while let Ok((n, from)) = ear.recv_from(&mut buf) {
-            last = Some((buf[..n.min(64)].to_vec(), from));
-        }
-        let (packet, from) = last.expect("the packets are heard");
-        match from {
-            std::net::SocketAddr::V4(from) => (packet, from),
-            _ => unreachable!(),
-        }
-    };
-    let changed = |packet: &[u8], at: usize| {
-        let mut other = packet.to_vec();
-        other[at] ^= 1;
-        other
-    };
-    for round in 0..20 {
-        let (packet, from) = latest();
-        let forged = match round % 5 {
-            // Nothing past the UDP header; part of the RTP header.
-            0 => Vec::new(),
-            1 => packet[..11].to_vec(),
-            // Another SSRC, another timestamp, another sequence number.
-            2 => changed(&packet, 11),
-            3 => changed(&packet, 7),
-            _ => changed(&packet, 3),
-        };
-        for _ in 0..100 {
-            forge(from, to, 576, &forged);
-        }
-        // A size that is no reason to stop.
-        forge(from, to, 1_480, &packet);
-        let (went, failed) = send(&mut session, 20);
-        assert!(
-            went > 40 && failed == 0,
-            "{round}: {went} went, {failed} failed"
-        );
-        assert_eq!(session.stopped_by_a_link_of(), None, "{round}");
+    let cut = counter("Ip:", "FragCreates");
+    for fragments in [false, true] {
+        let told = counter("Icmp:", "InDestUnreachs");
+        let mut session = open(HERE, largest(BEYOND, fragments)).unwrap();
+        assert!(!session.warnings().join("").contains("MTU"));
+        let (went, failed) = send(&mut session, 500);
+        assert!(went > 1_000 && failed == 0, "{went} went, {failed} failed");
+        assert_eq!(counter("Ip:", "FragCreates"), cut, "none cut here");
+        // With DF the router says so; without, it makes the fragments.
+        let said = counter("Icmp:", "InDestUnreachs") > told;
+        assert_eq!(said, !fragments, "the router's word");
     }
-    // The same with the packet as it was: that one counts.
-    let (packet, from) = latest();
-    forge(from, to, 576, &packet);
-    assert_eq!(send(&mut session, 50).0, 0);
-    assert_eq!(session.stopped_by_a_link_of(), Some((*to.ip(), 576)));
+}
 
-    // Nobody at the port: the ICMP messages that say so fail no send.
-    let port = ear.local_addr().unwrap().port();
-    drop(ear);
-    let mut config = largest(Ipv4Addr::LOCALHOST, false);
-    config.port = port;
-    let mut session = open(Ipv4Addr::LOCALHOST, config).unwrap();
-    let refused = counter("Icmp:", "InDestUnreachs");
-    let (went, failed) = send(&mut session, 200);
-    assert!(counter("Icmp:", "InDestUnreachs") > refused, "they came");
-    assert!(went > 1_000 && failed == 0, "{went} went, {failed} failed");
+/// Forged ones, that name a stream's addresses and ports as anyone may know
+/// them, to a unicast address and to a group: every packet goes on, whole,
+/// of that stream and of one opened after it.
+#[test]
+#[ignore = "needs networks of its own: scripts/path-mtu.sh"]
+fn a_forged_message_neither_stops_nor_shrinks_a_stream() {
+    if !enabled() {
+        return;
+    }
+    let cut = counter("Ip:", "FragCreates");
+    // The router itself, and a group on the link to it.
+    let neighbour = Ipv4Addr::new(198, 51, 100, 254);
+    let group = Ipv4Addr::new(239, 69, 250, 91);
+    for fragments in [false, true] {
+        for to in [neighbour, group] {
+            let what = format!("fragments {fragments}, to {to}");
+            let config = largest(to, fragments);
+            let destination = SocketAddrV4::new(to, config.port);
+            let mut session = open(HERE, config.clone()).unwrap();
+            assert_eq!(send(&mut session, 50).1, 0, "{what}");
+            let told = counter("Icmp:", "InDestUnreachs");
+            for port in ports() {
+                for mtu in [576, 1_000] {
+                    forge(SocketAddrV4::new(HERE, port), destination, mtu, &[0x80; 64]);
+                }
+            }
+            assert!(
+                counter("Icmp:", "InDestUnreachs") > told,
+                "{what}: they came"
+            );
+            let after = |session: &mut SendSession| {
+                let (went, failed) = send(session, 100);
+                assert!(went > 200 && failed == 0, "{what}: {went}, {failed} failed");
+                assert_eq!(counter("Ip:", "FragCreates"), cut, "{what}: whole");
+            };
+            after(&mut session);
+            drop(session);
+            after(&mut open(HERE, config).unwrap());
+        }
+    }
 }
 
 #[test]

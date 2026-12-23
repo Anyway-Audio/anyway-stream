@@ -38,6 +38,23 @@ Moving from 0.1.0-beta.9:
   that only the code shows is answered "not verified", and one half kept
   "partial", with the reason.
 
+### Fixed: nobody on the network can make a stream go in fragments (Linux)
+
+`anyway-stream`, and so `send` and `card`.
+
+- Linux believed a message that says a link on the way takes less (ICMP
+  type 3, code 4) from anybody who named the stream's addresses and ports:
+  for ten minutes every larger packet went in fragments, which many
+  receivers ignore, of that stream and of new ones to the same place. The
+  sends now go by their own interface's MTU and by nothing else, on every
+  setting. **So a stream does not stop at such a message**, which AES67-2023
+  6.1.2 says a sender should: nobody on the network may stop a show.
+- With the DF bit no longer set by default, a router may cut a packet its
+  next link does not take, where it used to drop it.
+- macOS and Windows: what they make of such a message has not been tried,
+  and we know of no setting there against it for a stream that may go in
+  fragments.
+
 ### Added: no fragments under strict, and the time looked at as a packet leaves
 
 `anyway-stream`, `anyway-card-bridge` and the `anyway` command.
@@ -48,15 +65,13 @@ Moving from 0.1.0-beta.9:
   many receivers ignore those (AES67 lets them). As for a VPN with an MTU
   of 1,420 and a stream of 80 channels in 125 µs packets.
 - **With `--conformance strict` such a stream is refused** (SMPTE ST
-  2110-10 clause 6.3), and on Linux one stops when the network says that a
-  later link does not take its packets (AES67-2023 6.1.2). Only a message
-  that quotes a packet the stream sent in the last 2 s is believed, by its
-  RTP header: one that knows the addresses and ports alone, as anyone may,
-  stops nothing. `send` says so, and `SendSession::stopped_by_a_link_of`. `SendConfig::fragments`
-  and `SendSpec::fragments`, on by default; `SendError::TooLarge`.
+  2110-10 clause 6.3), and on Linux and Windows no router cuts its packets
+  either (DF). `SendConfig::fragments` and `SendSpec::fragments`, on by
+  default; `SendError::TooLarge`.
 - Strict looks at the time again as a packet leaves, not only when its
   thread wakes: one held up while it was made is skipped when it is past
-  AES67 7.5's limit.
+  AES67 7.5's limit. After one it goes on from three quarters of the limit
+  back, not from the limit itself, so that the next wake is not late too.
 
 ### Added: closer to IEEE 1588 and SMPTE ST 2059-2
 

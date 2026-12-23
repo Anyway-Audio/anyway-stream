@@ -787,6 +787,49 @@ pub(crate) fn interface_mtu(address: Ipv4Addr) -> Option<(String, u32)> {
     }
 }
 
+/// Has the system send `socket`'s datagrams by its interface's own MTU, and
+/// never by what the network says of a link further on (ICMP type 3, code
+/// 4). Anyone can send such a message, and Linux believes one that names an
+/// open socket's addresses and ports, for ten minutes and for every socket
+/// that sends there: a stream would go out in fragments, or not at all.
+///
+/// `whole`: nothing goes in fragments, the system's own or a router's (the
+/// DF bit), and a datagram larger than the interface takes is refused when
+/// it is sent (`EMSGSIZE`). Else one larger than the interface goes in
+/// fragments, and none smaller.
+///
+/// Linux does both. Windows is asked for `whole` only: it has no setting
+/// for the other. macOS documents none, so nothing is asked there.
+pub(crate) fn by_the_interfaces_mtu(socket: &UdpSocket, whole: bool) -> io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::fd::AsRawFd as _;
+        let value: libc::c_int = match whole {
+            true => libc::IP_PMTUDISC_PROBE,
+            false => libc::IP_PMTUDISC_OMIT,
+        };
+        // SAFETY: a valid socket and an int of the length given.
+        let set = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::IPPROTO_IP,
+                libc::IP_MTU_DISCOVER,
+                (&raw const value).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if set != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    #[cfg(windows)]
+    if whole {
+        crate::windows::socket::never_fragment(socket)?;
+    }
+    let _ = (socket, whole);
+    Ok(())
+}
+
 /// The hardware (MAC) address of the interface that has `address`, when
 /// the system will say. On macOS `getifaddrs` answers an ordinary
 /// program with a placeholder (for Wi-Fi, and on macOS 27.2 for a USB
