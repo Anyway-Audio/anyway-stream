@@ -157,6 +157,9 @@ pub struct Browser {
     server: bool,
     /// The questions a DNS server was asked and has not answered yet.
     open: Vec<OpenQuestion>,
+    /// Whether the next question to a DNS server is about an address, or
+    /// about a service: see [`poll`](Self::poll).
+    address_next: bool,
     sessions: Name,
     rtsp: Name,
     entries: Vec<Entry>,
@@ -208,6 +211,7 @@ impl Browser {
         Browser {
             server,
             open: Vec::new(),
+            address_next: true,
             sessions,
             rtsp,
             entries: Vec::new(),
@@ -269,31 +273,37 @@ impl Browser {
             by_host.add(name, at);
         }
         let hosts = &self.hosts;
-        // There is not room for all: those who have waited longest first,
-        // and one of which only the address is missing in turn with one of
-        // which all is, so that dead names of either kind keep nobody out.
+        // (A session that is whole has nothing to ask.)
+        let whole = |e: &Entry| {
+            e.target.as_ref().is_some_and(|(host, _)| {
+                let mut at = by_host.get(host).iter();
+                at.any(|&at| hosts[at].0 == *host)
+            })
+        };
         let mut due: Vec<&mut Entry> = (self.entries.iter_mut())
-            .filter(|e| now_ns >= e.next_ask_ns)
+            .filter(|e| now_ns >= e.next_ask_ns && !whole(e))
             .collect();
+        // Of a DNS server there is not room to ask about all. In each kind
+        // (only the address is missing, or all is) those who have waited
+        // longest come first, and the two kinds take turns, from one call to
+        // the next too, since places come free one at a time. So each of N
+        // names is asked about within N / 7 times 2 s, whatever the others
+        // are: 16 places, one of them the list's, half of the rest for its
+        // kind.
         if self.server {
             due.sort_by_key(|e| e.next_ask_ns);
-            let (hosts, services): (Vec<_>, Vec<_>) =
-                due.into_iter().partition(|e| e.target.is_some());
-            let (mut hosts, mut services) = (hosts.into_iter(), services.into_iter());
-            due = Vec::with_capacity(hosts.len() + services.len());
-            while hosts.len() + services.len() > 0 {
-                due.extend(hosts.next());
-                due.extend(services.next());
-            }
         }
-        for entry in due {
-            let known = entry
-                .target
-                .as_ref()
-                .map(|(host, _)| (by_host.get(host).iter()).any(|&at| hosts[at].0 == *host));
-            if known == Some(true) {
-                continue;
-            }
+        let (addresses, services): (Vec<_>, Vec<_>) = due
+            .into_iter()
+            .partition(|e| !self.server || e.target.is_some());
+        let (mut addresses, mut services) = (addresses.into_iter(), services.into_iter());
+        loop {
+            let next = if self.address_next {
+                addresses.next().or_else(|| services.next())
+            } else {
+                services.next().or_else(|| addresses.next())
+            };
+            let Some(entry) = next else { break };
             let (name, record_type) = match &entry.target {
                 None => (&entry.instance, dns::TYPE_SRV),
                 Some((host, _)) => (host, dns::TYPE_A),
@@ -303,6 +313,7 @@ impl Browser {
             if twice || !may_ask(name) {
                 continue;
             }
+            self.address_next = record_type != dns::TYPE_A;
             entry.next_ask_ns = now_ns + entry.ask_interval_ns;
             entry.ask_interval_ns = (entry.ask_interval_ns * 2).min(RESOLVE_MAX_NS);
             questions.push((name, record_type));
@@ -2518,6 +2529,142 @@ mod tests {
         });
         let events: Vec<_> = events.into_iter().map(|(_, e)| e).collect();
         assert_eq!(events, [found("Mix", 8554), lost("Mix")]);
+    }
+
+    /// The order in which a DNS server is asked, for any mix of sessions: each
+    /// name that is listed is asked about within a time that follows from how
+    /// many there are, and so is each host. (Three orders before this one kept
+    /// a session out for ever, each in a mix that nobody had thought of.)
+    #[test]
+    fn every_name_is_asked_about_in_time_whatever_the_others_are() {
+        const STEP: i64 = SECOND_NS / 5;
+        let sessions = Name::new("_ravenna_session._sub._rtsp._tcp.example.com");
+        let parent = Name::new("_rtsp._tcp.example.com");
+        let mut worst = (0, 0);
+        for seed in 1..=16u64 {
+            let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let mut below = |n: u64| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 20) % n
+            };
+            let most = match seed % 8 {
+                0 => MAX_ENTRIES,
+                1 | 2 => 40,
+                _ => 300,
+            };
+            // How many in a hundred answer about all, and about the service
+            // only; the others are silent. How many change at each list.
+            let whole = below(101);
+            let half = whole + below(101 - whole);
+            let change = [0, 1, 30][below(3) as usize];
+            let takes = below(10) as i64 * STEP;
+            // Places for this kind: 16, less the list's, by two.
+            let turns = (most as i64).div_euclid(7) + 1;
+            let bound = turns * (ANSWER_WITHIN_NS + STEP) + SECOND_NS;
+
+            let mut b = Browser::in_domain("example.com");
+            let mut names: Vec<u64> = (0..most as u64).collect();
+            let mut new = most as u64;
+            // Since when each name, and each host, waits for its question.
+            let mut waits: std::collections::BTreeMap<String, i64> = Default::default();
+            let mut asked: Vec<(i64, Message)> = Vec::new();
+            for step in 0..(2 * bound / STEP) {
+                let now = step * STEP;
+                let (ready, later) = asked.into_iter().partition(|(at, _)| now >= at + takes);
+                asked = later;
+                for (_, mut m) in ready {
+                    let (name, kind) = (m.questions[0].name.clone(), m.questions[0].record_type);
+                    let label = name.to_string();
+                    let number = |text: &str| {
+                        let digits = text.trim_start_matches(|c: char| !c.is_ascii_digit());
+                        let end = digits.find('.').unwrap_or(digits.len());
+                        digits[..end].parse::<u64>().unwrap()
+                    };
+                    m.records = match kind {
+                        dns::TYPE_PTR => {
+                            for _ in 0..change {
+                                let at = below(names.len() as u64) as usize;
+                                names[at] = new;
+                                new += 1;
+                            }
+                            let is = |n: &u64| format!("s{n}._rtsp._tcp.example.com");
+                            let listed: std::collections::BTreeSet<String> =
+                                names.iter().map(is).collect();
+                            waits.retain(|name, _| name.starts_with('h') || listed.contains(name));
+                            let held: std::collections::BTreeSet<String> =
+                                b.entries.iter().map(|e| e.instance.to_string()).collect();
+                            for n in &names {
+                                if !held.contains(&is(n)) {
+                                    waits.insert(is(n), now);
+                                }
+                            }
+                            let to = names
+                                .iter()
+                                .map(|n| Name::instance(&format!("s{n}"), &parent));
+                            to.map(|to| record(&sessions, 0, RecordData::Ptr(to)))
+                                .collect()
+                        }
+                        dns::TYPE_SRV if number(&label) * 37 % 100 < half => {
+                            let host = format!("h{}.example.com", number(&label));
+                            if b.entries.iter().any(|e| e.instance == name) {
+                                waits.insert(host.clone(), now);
+                            }
+                            let data = RecordData::Srv {
+                                priority: 0,
+                                weight: 0,
+                                port: 8554,
+                                target: Name::new(&host),
+                            };
+                            vec![record(&name, 0, data)]
+                        }
+                        dns::TYPE_A if number(&label) * 37 % 100 < whole => {
+                            vec![record(&name, 0, RecordData::A(DEVICE))]
+                        }
+                        _ => continue,
+                    };
+                    (m.response, m.udp_payload_size) = (true, None);
+                    b.handle(&m, true, DEVICE, now);
+                }
+                // (A session that is gone has no host to wait for.)
+                if step % 50 == 0 {
+                    let hosts: std::collections::BTreeSet<String> = (b.entries.iter())
+                        .filter_map(|e| Some(e.target.as_ref()?.0.to_string()))
+                        .collect();
+                    waits.retain(|name, _| name.starts_with('s') || hosts.contains(name));
+                }
+                for query in b.poll(now) {
+                    let m = Message::parse(&query).unwrap();
+                    if let Some(since) = waits.remove(&m.questions[0].name.to_string()) {
+                        worst = worst.max((now - since, seed));
+                    }
+                    asked.push((now, m));
+                }
+                for (name, since) in &waits {
+                    // (A host's question waits for its session's next turn: up
+                    // to twice the pause that it was asked at.)
+                    let bound = bound + i64::from(name.starts_with('h')) * RESOLVE_MAX_NS;
+                    assert!(
+                        now - since <= bound,
+                        "seed {seed}: {name} of {most} waits for {} s, {whole} whole, {half} \
+                         answer about the service, {change} change",
+                        (now - since) / SECOND_NS
+                    );
+                }
+            }
+            // Whoever answers is found, but for those who came last.
+            if change == 0 {
+                let good = names.iter().filter(|n| *n * 37 % 100 < whole).count();
+                let found = b.entries.iter().filter(|e| e.reported.is_some()).count();
+                assert_eq!(found, good, "seed {seed}");
+            }
+        }
+        println!(
+            "the longest wait: {} s (seed {})",
+            worst.0 / SECOND_NS,
+            worst.1
+        );
     }
 
     #[test]
