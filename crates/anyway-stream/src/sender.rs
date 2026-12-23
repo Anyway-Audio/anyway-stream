@@ -132,6 +132,11 @@ impl Packetizer {
     pub fn skip(&mut self, packets: u16) {
         self.sequence = self.sequence.wrapping_add(packets);
     }
+
+    /// Gives the next packet this sequence number.
+    pub(crate) fn number(&mut self, sequence: u16) {
+        self.sequence = sequence;
+    }
 }
 
 #[cfg(test)]

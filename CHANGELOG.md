@@ -13,6 +13,16 @@ under them and stay as written.
 
 ## Unreleased
 
+### Added: packets numbered from the clock
+
+`anyway-stream`: `SendConfig::numbered` gives a stream its SSRC and numbers its
+packets from the media clock. Several computers that follow one PTP leader and
+send the same audio then make the same packets, byte for byte, and a stream
+opened again goes on as the same one, with the packets between counted as lost.
+Without it nothing changes: both start at random, as before. See
+`docs/how-it-works.md`, "Packets numbered from the clock", also for what a
+clock that steps back does.
+
 ### Fixed: PipeWire card, a block read as the writer wrote over it is counted
 
 `anyway-stream`, `anyway-card-bridge`. On PipeWire the oldest frame the card

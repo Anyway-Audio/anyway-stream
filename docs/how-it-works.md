@@ -345,6 +345,34 @@ the receive's health then says so, with that cause. PTP is unchanged by
 an outage: a follower carries its fit through it until it loses the
 master (6 s), then starts again as after any loss.
 
+## Packets numbered from the clock
+
+A stream begins with an identity (SSRC) and a sequence number at random,
+as RFC 3550 asks, so each time it is opened it is another stream to a
+receiver. With `SendConfig::numbered` it has the identity given, and each
+packet the number of its place: the media frame it begins at, counted in
+full since the PTP epoch, divided by the frames of a packet, modulo 2^16.
+All senders cut their packets at the same frames, so:
+
+- Several computers that follow one PTP leader and send the same audio in
+  the same format make the same packets, byte for byte.
+- A stream opened again goes on where it would have been, and a receiver
+  counts the packets between as lost.
+
+The number comes from the full count and not from the timestamp, which
+comes round every 2^32 frames (about a day at 48 kHz): that is no whole
+number of packets of 48, so a number taken from it would jump there.
+
+The numbers follow the clock wherever it goes. If it steps back by more
+than 100 ms, numbers and timestamps sent before come again with other
+audio (a smaller step is waited out). This library's receiver stores
+what comes: at once if the step is within its buffer, after 50 packets
+if it is longer. Received on two paths, a step back within the merge's
+memory is taken for copies of what came before, and dropped until the
+stream is past where it was. What other makers' receivers do is not
+known. While PTP is lost the stream goes on by the last reading of the
+clock, and is numbered by it.
+
 ## When the sending thread is woken late
 
 A sender sleeps until each packet's time. When the system wakes it late,
