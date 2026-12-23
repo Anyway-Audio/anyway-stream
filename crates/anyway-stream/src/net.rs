@@ -45,20 +45,33 @@ const LEAP_SECONDS_LISTS: &[&str] = &[
 /// TAI − UTC from this machine's sources (see [`TaiOffset`]), read again
 /// at most once a minute.
 pub fn tai_offset() -> TaiOffset {
-    use std::sync::Mutex;
-    static CACHE: Mutex<Option<(i64, TaiOffset)>> = Mutex::new(None);
-    let now = local_now_ns();
+    tai_offset_cached(false)
+}
+
+/// [`tai_offset`], read now if `fresh`.
+fn tai_offset_cached(fresh: bool) -> TaiOffset {
+    static CACHE: std::sync::Mutex<TaiCache> = std::sync::Mutex::new(TaiCache(None));
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((at, offset)) = *cache {
-        if now.saturating_sub(at) < 60_000_000_000 {
-            return offset;
+    cache.get(local_now_ns(), fresh, read_tai_offset)
+}
+
+/// The offset last read, and when (local time).
+struct TaiCache(Option<(i64, TaiOffset)>);
+
+impl TaiCache {
+    /// The offset kept, if it was read in the last minute and `fresh` is
+    /// not asked; else `read` again. Not kept while its sources differ, as
+    /// they may for a moment at a leap second.
+    fn get(&mut self, now: i64, fresh: bool, read: impl FnOnce() -> TaiOffset) -> TaiOffset {
+        if let Some((at, offset)) = self.0.filter(|_| !fresh) {
+            if now.saturating_sub(at) < 60_000_000_000 {
+                return offset;
+            }
         }
+        let offset = read();
+        self.0 = offset.known.then_some((now, offset));
+        offset
     }
-    let offset = read_tai_offset();
-    // Not kept while its sources differ, as they may for a moment at a leap
-    // second.
-    *cache = offset.known.then_some((now, offset));
-    offset
 }
 
 fn read_tai_offset() -> TaiOffset {
@@ -134,19 +147,21 @@ impl HostUtc {
         self.look(
             kernel_leap_today(),
             listed_leap(utc_s),
-            tai_offset(),
+            tai_offset_cached,
             utc_ns,
         )
     }
 
     /// `kernel`: the leap second the kernel is to make today. `listed`: the
     /// next one of a list that has not expired; the outer `None` without
-    /// such a list.
+    /// such a list. `tai` gives the offset, read at that moment when it is
+    /// asked with `true`: in a conflict one from a minute ago would pass for
+    /// the kernel's having gone back to it.
     fn look(
         &mut self,
         kernel: Option<i16>,
         listed: Option<Option<LeapAhead>>,
-        tai: TaiOffset,
+        tai: impl FnOnce(bool) -> TaiOffset,
         utc_ns: i64,
     ) -> KnownUtc {
         const DAY_S: i64 = 86_400;
@@ -158,6 +173,7 @@ impl HostUtc {
             (Some(by), Some(listed)) => listed != Some(by),
             (Some(_), None) => false,
         };
+        let tai = tai(conflict || self.before.is_some());
         if conflict {
             self.before.get_or_insert(tai.seconds);
         } else if self
@@ -2982,6 +2998,35 @@ mod tai_tests {
     const LIST: &str = "# a comment\n#$ 3929093303\n#@ 4023129600\n\
         2272060800 10 # 1 Jan 1972\n3644697600 36 # 1 Jul 2015\n3692217600 37 # 1 Jan 2017\n";
 
+    /// The same through the offset's cache, as [`HostUtc::read`] looks: with
+    /// no list, on 4 October, whatever part of its minute the cache is in
+    /// when the kernel makes the leap second, 38 is never known.
+    #[test]
+    fn an_offset_kept_from_before_does_not_end_a_conflict() {
+        const S: i64 = 1_000_000_000;
+        let midnight = 20_000 * 86_400;
+        for by in [1, -1] {
+            for phase in 0..60 {
+                let (mut host, mut cache) = (HostUtc::default(), TaiCache(None));
+                for at in -200 - phase..300 {
+                    let kernel = (-150..0).contains(&at).then_some(by);
+                    let read = || TaiOffset {
+                        seconds: if at < 0 { 37 } else { 37 + by },
+                        known: true,
+                    };
+                    let known = host.look(
+                        kernel,
+                        None,
+                        |fresh| cache.get(at * S, fresh, read),
+                        (midnight + at) * S,
+                    );
+                    let truth = (at < -150).then_some(37);
+                    assert_eq!((known.offset, known.leap), (truth, None), "{phase} {at}");
+                }
+            }
+        }
+    }
+
     /// Review M2: the offset comes from the list in force, and none is
     /// taken from a list that has expired.
     #[test]
@@ -3007,7 +3052,8 @@ mod tai_tests {
     #[test]
     fn a_leap_second_the_kernel_is_wrongly_told_is_not_known() {
         const S: i64 = 1_000_000_000;
-        let tai = |seconds, known| TaiOffset { seconds, known };
+        let of = |seconds, known| TaiOffset { seconds, known };
+        let tai = |seconds, known| move |_: bool| of(seconds, known);
         let unknown = KnownUtc {
             offset: None,
             leap: None,
@@ -3071,10 +3117,10 @@ mod tai_tests {
             );
         }
         // The kernel's offset and the list's.
-        assert_eq!(settled_tai_offset(Some(38), Some(37)), tai(37, false));
-        assert_eq!(settled_tai_offset(Some(37), Some(37)), tai(37, true));
-        assert_eq!(settled_tai_offset(Some(38), None), tai(38, true));
-        assert_eq!(settled_tai_offset(None, Some(37)), tai(37, true));
+        assert_eq!(settled_tai_offset(Some(38), Some(37)), of(37, false));
+        assert_eq!(settled_tai_offset(Some(37), Some(37)), of(37, true));
+        assert_eq!(settled_tai_offset(Some(38), None), of(38, true));
+        assert_eq!(settled_tai_offset(None, Some(37)), of(37, true));
         assert!(!settled_tai_offset(None, None).known);
     }
 

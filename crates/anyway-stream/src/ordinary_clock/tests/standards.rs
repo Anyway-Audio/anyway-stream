@@ -424,6 +424,46 @@ fn a_leader_at_another_announce_interval_is_said_under_the_standard_election() {
     assert_eq!(said(Election::STANDARD, 3, true), 2);
     assert_eq!(said(Election::STANDARD, 1, false), 0);
     assert_eq!(said(Election::ANYWAY, 3, false), 0);
+    assert_eq!(said(Election::STANDARD, 0x7f, false), 0, "a unicast one");
+}
+
+/// 9.4: a master that announced a leap second on another day than 30 June
+/// or 31 December is not believed on UTC: its offset is kept, for want of a
+/// better, and not announced as valid when its time is carried on.
+#[test]
+fn a_lost_masters_leap_second_on_a_wrong_day_makes_its_offset_not_valid() {
+    let after = |day: i64, flags: u16| {
+        // Noon of the day before `day`.
+        let start_s = day * 86_400 - 43_200 + 37;
+        let mut network = Network::new(vec![
+            clock(1, true, 2, start_s),
+            clock(2, true, 200, start_s + 7),
+        ]);
+        network.run(20.0);
+        network.clocks[0].carried_utc = (flags != 0).then_some(CarriedUtc {
+            offset: 37,
+            leap: Some((i64::MAX, 1)),
+            host_late_until: None,
+            disputed: false,
+            doubtful: false,
+            said: false,
+        });
+        network.run(20.0);
+        assert!(network.clocks[1].status().locked());
+        network.running[0] = false;
+        while network.role(1) != Role::Master {
+            network.run(1.0);
+        }
+        let clock = &network.clocks[1];
+        (
+            clock.own_announce().utc_offset,
+            clock.announce_flags(network.now),
+        )
+    };
+    let leap = FLAG_LEAP61;
+    assert_eq!(after(20_000, 0), (37, VALID));
+    assert_eq!(after(20_000, leap), (37, FLAG_PTP_TIMESCALE));
+    assert_eq!(after(LEAP_DAY_END, leap), (37, VALID | leap));
 }
 
 /// 9.3.5: the time properties are the master's while it is followed, though

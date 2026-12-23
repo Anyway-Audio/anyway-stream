@@ -2832,10 +2832,14 @@ impl PtpNarration {
             } => format!(
                 "PTP: warning: {master} announces every {} s and this machine expects every {} s, \
                  which strict counts its time-outs in: give both the same interval \
-                 (--ptp-announce-interval {stated_log}), or they may take the lead from each \
-                 other again and again",
+                 (--ptp-announce-interval {stated_log}){}",
                 2f64.powi(stated_log.into()),
                 2f64.powi(own_log.into()),
+                if stated_log > own_log {
+                    ", or they may take the lead from each other again and again"
+                } else {
+                    ""
+                },
             ),
             PtpEvent::UtcOffsetDisputed { masters_s, host_s } => format!(
                 "PTP: serving the time of the grandmaster that went, with its UTC offset, {masters_s} \
