@@ -15,8 +15,9 @@ under them and stay as written.
 
 ### Changed: the Mac card's memory goes to the console user's engine only
 
-`anyway-card`, `anyway-card-layout` and the Core Audio plug-in. **Breaking**
-(layout 3).
+`anyway-card` 0.1.0-alpha.7, `anyway-card-layout` 0.1.0-alpha.6 and the Core Audio plug-in
+0.1.1 (its `pdVr` says `0.1.1 layout 3-3`). **Breaking** (layout 3; `UNKNOWN_FOR_A_CHANGE_NS` is
+gone and `ConsoleWatch` keeps no state). Route ships with these (see its pins).
 
 - The plug-in no longer shares the card's memory under the fixed name
   `/anyway-card`. It makes it under a new secret name (96 random bits,

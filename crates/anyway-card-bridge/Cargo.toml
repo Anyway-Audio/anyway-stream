@@ -57,4 +57,4 @@ libc = "0.2"
 pipewire = { version = "0.10", optional = true, features = ["v0_3_49"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-anyway-card = { path = "../../macos-driver/card", version = "=0.1.0-alpha.6" }
+anyway-card = { path = "../../macos-driver/card", version = "=0.1.0-alpha.7" }
