@@ -1231,15 +1231,20 @@ impl Election {
         needs_sync: false,
     };
 
-    /// With each of three departures as given; with all of them off it is
-    /// [`Election::STANDARD`], else [`Election::needs_sync`] is on.
+    /// With each of three departures as given, and
+    /// [`Election::needs_sync`] on ([`Election::with_sync_needed`]).
     pub const fn new(follow_first: bool, serve_hold: bool, second_worse: bool) -> Election {
         Election {
             follow_first,
             serve_hold,
             second_worse,
-            needs_sync: follow_first || serve_hold || second_worse,
+            needs_sync: true,
         }
+    }
+
+    /// With [`Election::needs_sync`] as given.
+    pub const fn with_sync_needed(self, needs_sync: bool) -> Election {
+        Election { needs_sync, ..self }
     }
 }
 
@@ -2417,8 +2422,11 @@ impl OrdinaryClock {
             return;
         };
         let own = self.own_announce();
-        let better = (master.priority1, master.clock_class, master.clock_accuracy)
-            < (own.priority1, own.clock_class, own.clock_accuracy);
+        // A clock that cannot serve ranks behind every master, whatever its
+        // priority1 says.
+        let better = !self.config.master_capable
+            || (master.priority1, master.clock_class, master.clock_accuracy)
+                < (own.priority1, own.clock_class, own.clock_accuracy);
         if !better {
             return;
         }
@@ -5875,6 +5883,25 @@ mod tests {
         assert_eq!(network.clocks[1].own_announce().variance, measured);
         assert_eq!(network.clocks[1].status().steadiness.kept_s2, Some(kept));
         assert_eq!(network.clocks[1].status().offset_ns, None);
+    }
+
+    /// A clock that only follows measures it against the master it follows,
+    /// here a computer at priority1 250, though it reports 128 itself.
+    #[test]
+    fn a_clock_that_only_follows_measures_its_steadiness_against_any_master() {
+        let mut follower = OrdinaryClock::new(
+            ClockConfig::follow_only(0, identity(9)),
+            ClockModel::fixed(0, 3_000_000_000_000),
+        );
+        assert_eq!(follower.own_announce().priority1, DEFAULT_PRIORITY);
+        follower.config.utc_offset_valid = true;
+        let mut network = Network::new(vec![by_quality(2, 5_000), follower]);
+        network.rx_noise.push((1, 30));
+        network.run(75.0);
+        assert_eq!(network.role(1), Role::Follower);
+        let measured = network.clocks[1].status().steadiness;
+        assert_eq!(measured.measured_against, Some(identity(2).clock));
+        assert!(measured.kept_s2.is_some());
     }
 
     #[test]

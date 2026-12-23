@@ -30,9 +30,11 @@ under them and stay as written.
   (`Election::needs_sync`, new).
 - `--ptp-announce-timeout` is taken under `st2059-2`, 2 to 10 (ST 2059-2
   6.5.2); it was refused.
-- A clock that only follows reports priority1 and priority2 as 128, the
-  default of the profiles, not 255. It never competes, so nothing else
-  changes.
+- **In every mode:** a clock that only follows reports priority1 and
+  priority2 as 128, the default of the profiles, not 255: in its management
+  answers and in `ClockConfig::follow_only`. It never competes, so it follows
+  whom it did; and it measures its steadiness against the master it follows
+  whatever that one's priority1.
 
 ## Anyway Stream 0.1.0-beta.9 (2026-12-22)
 
