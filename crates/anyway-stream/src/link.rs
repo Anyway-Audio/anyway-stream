@@ -109,6 +109,78 @@ pub fn interface_present(interface: Ipv4Addr) -> bool {
     }
 }
 
+/// Whether the interface holding `address` has a link: a cable with
+/// something at its other end, a Wi-Fi network joined. `None` when the
+/// system cannot say. `Some(false)` too when no interface of this machine
+/// holds the address (it is gone).
+///
+/// Asked of whatever interface holds the address **now**: an address that
+/// moved to another interface is answered for that one. A program with
+/// sockets on the interface it started on asks [`link_up_on`] instead.
+///
+/// - Loopback is up while its address is there.
+/// - **Linux**: down when the interface is turned off, or its `carrier` in
+///   sysfs is 0. An interface with no hardware in it or under it (a
+///   tunnel, a dummy, a veth, a bridge of only such) that has no carrier
+///   is `None`, not down; a bridge, bond or VLAN on a real card is
+///   answered as the kernel answers for it.
+/// - **macOS**: the status in the interface's media word
+///   (`SIOCGIFMEDIA`), the one `ifconfig` prints as `status: active`.
+///   `inactive` counts as down only on an `en` interface of the Ethernet
+///   or Wi-Fi type; any other is `None`.
+/// - **Windows**: the adapter's operational status. Down counts only on
+///   what Windows flags as a hardware interface; a virtual adapter
+///   (Hyper-V's `vEthernet`, a VPN) that is not up is `None`.
+/// - Elsewhere `None`, while an interface holds the address.
+///
+/// What it cannot see: anything past the first switch or access point.
+///
+/// Reads only, and sends nothing: the system's address list and one or two
+/// questions about one interface. It allocates and makes system calls:
+/// **not for a real-time thread**. Several times a second is fine.
+pub fn link_up(address: Ipv4Addr) -> Option<bool> {
+    link_up_where(address, None)
+}
+
+/// As [`link_up`], for a program that knows its interface by name
+/// ([`crate::net::interfaces`]): `Some(false)` also when another interface
+/// holds the address now, since what was joined and bound on the first is
+/// not on that one.
+pub fn link_up_on(name: &str, address: Ipv4Addr) -> Option<bool> {
+    link_up_where(address, Some(name))
+}
+
+fn link_up_where(address: Ipv4Addr, name: Option<&str>) -> Option<bool> {
+    if away_for_test(address) {
+        return Some(false);
+    }
+    let holders: Vec<String> = if_addrs::get_if_addrs()
+        .ok()?
+        .into_iter()
+        .filter(|i| match &i.addr {
+            if_addrs::IfAddr::V4(v4) => {
+                v4.ip == address
+                    || (cfg!(any(target_os = "linux", target_os = "android"))
+                        && address.is_loopback()
+                        && on_loopback(v4, address))
+            }
+            _ => false,
+        })
+        .map(|i| i.name)
+        .collect();
+    let holder = match name {
+        Some(name) => holders.iter().find(|h| *h == name),
+        None => holders.first(),
+    };
+    let Some(holder) = holder else {
+        return Some(false);
+    };
+    if address.is_loopback() {
+        return Some(true);
+    }
+    crate::net::interface_link_up(holder, address)
+}
+
 /// Whether `address` lies in the network of `listed`, a loopback
 /// interface's address.
 fn on_loopback(listed: &if_addrs::Ifv4Addr, address: Ipv4Addr) -> bool {
@@ -639,6 +711,67 @@ pub fn join_error_text(group: Ipv4Addr, kind: io::ErrorKind, code: Option<i32>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_link_is_up_only_on_the_interface_that_holds_the_address() {
+        let lo = Ipv4Addr::LOCALHOST;
+        assert_eq!(link_up(lo), Some(true));
+        let name = if_addrs::get_if_addrs()
+            .unwrap()
+            .into_iter()
+            .find(|i| i.ip() == std::net::IpAddr::V4(lo))
+            .unwrap()
+            .name;
+        assert_eq!(link_up_on(&name, lo), Some(true));
+        // Held, but by another interface than the one asked about.
+        assert_eq!(link_up_on("nothing0", lo), Some(false));
+        if cfg!(target_os = "linux") {
+            assert_eq!(link_up(Ipv4Addr::new(127, 0, 0, 2)), Some(true));
+        }
+        // A documentation address is no address of this machine.
+        let gone = Ipv4Addr::new(192, 0, 2, 1);
+        assert_eq!(link_up(gone), Some(false));
+        assert_eq!(link_up_on(&name, gone), Some(false));
+    }
+
+    /// Not a check: prints what [`link_up`] says of every interface and
+    /// what one call costs, to be read on a machine whose links are known:
+    /// `cargo test -p anyway-stream --lib link_up_of_every_interface -- --ignored --nocapture`
+    #[test]
+    #[ignore = "prints this machine's interfaces; run by hand"]
+    fn link_up_of_every_interface() {
+        for i in if_addrs::get_if_addrs().unwrap() {
+            let std::net::IpAddr::V4(address) = i.ip() else {
+                continue;
+            };
+            let mut took: Vec<_> = (0..200)
+                .map(|_| {
+                    let start = std::time::Instant::now();
+                    std::hint::black_box(link_up(address));
+                    start.elapsed()
+                })
+                .collect();
+            took.sort();
+            println!(
+                "{:<20} {:<10} link_up {:?}  median {:?}, longest {:?}",
+                i.name,
+                format!("{:?}", crate::net::link_kind(address)),
+                link_up(address),
+                took[took.len() / 2],
+                took[took.len() - 1],
+            );
+        }
+        #[cfg(target_os = "macos")]
+        for n in 0..16 {
+            let name = format!("en{n}");
+            if let Some((status, media)) = crate::net::mac_media(&name) {
+                println!(
+                    "{name:<20} by name: status {status:#x}, media {media:#x}, {:?}",
+                    crate::net::mac_media_up(&name, status, media)
+                );
+            }
+        }
+    }
 
     #[test]
     fn a_loopback_address_in_the_loopback_network_is_present() {

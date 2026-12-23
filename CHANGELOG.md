@@ -13,6 +13,13 @@ under them and stay as written.
 
 ## Unreleased
 
+- **Added** (`anyway-stream`): `link::link_up(address)` and
+  `link::link_up_on(name, address)`, whether the interface that holds an
+  address has a link (a cable with something at its other end, a Wi-Fi
+  network joined), on Linux, macOS and Windows. `None` when the system
+  cannot say: a virtual interface never reads as down for having no
+  carrier. An address that is gone, or with `link_up_on` held by another
+  interface now, is `Some(false)`. Not for a real-time thread.
 - `docs/COMMAND.md` and `anyway --help` pointed to
   `docs/design/conformance.md`, which is in Anyway Base, not here. They
   now point to `docs/conformance/README.md`, which lists each departure
