@@ -8,8 +8,8 @@ Self-assessed: no outside body has tested or certified it. Clause numbers and st
 
 ## The claim
 
-- **As delivered:** Anyway Stream implements AES67-2023 (PTP on the IEEE 1588-2019 basis), with these departures: the 16 in force below, and 4 open requirements.
-- **Under `--conformance aes67=strict`:** Anyway Stream implements AES67-2023 (PTP on the IEEE 1588-2019 basis), with these departures: the 8 in force below, and 3 open requirements.
+- **As delivered:** Anyway Stream implements AES67-2023 (PTP on the IEEE 1588-2019 basis), with these departures: the 17 in force below, and 4 open requirements.
+- **Under `--conformance aes67=strict`:** Anyway Stream implements AES67-2023 (PTP on the IEEE 1588-2019 basis), with these departures: the 8 in force below, and 2 open requirements.
 - **Not claimed:** the media profile of Annex A. Statement 4.1-1 is not answered yes.
 - **Answers, as delivered:** 163 in all: 18 No, 4 Not verified, 5 Partial, 93 Yes, 10 information only, 33 n/a.
 - **Evidence, as delivered:** 53 distinct pieces (tests, CI steps, records). The most requirements that rest on one alone: 6; over 8 would leave them open.
@@ -34,6 +34,7 @@ On as delivered.
 | `aes67.domain-mismatch` | AES67-2023 8.2 (row 8.2-4) (should) | a receiver joins the stream's PTP domain | does not connect | Works with no set-up | none | stays |
 | `aes67.rtcp` | AES67-2023 6.3 (row 6.3-11/12) (should) | no RTCP | RTCP per RFC 3550 clause 6 | Not built | none | stays |
 | `aes67.unicast-keepalive` | AES67-2023 6.3 (row 6.3-13) (should) | a unicast send goes on to a receiver that has gone | stops within 60 s | Not built | none | stays |
+| `aes67.late-burst` | AES67-2023 7.5 (row 7.5-5) (shall) | a sender woken late sends every packet that is due, up to 100 ms late | a packet later than 17 packet times, or 17 ms if less, is skipped | A receiver whose buffer is deep enough loses nothing; a skip is a gap for every one | --conformance | off |
 
 ### Departures from the standards it builds on
 
@@ -85,7 +86,7 @@ The form has no statement for:
 ## Open requirements
 
 - Requirements that bind as delivered and are not answered yes on evidence: 4.0-1 (partial), 6.2-11 (no test shows it), 7.2.0-1 (no test shows it), 7.5-5 (partial).
-- Requirements that bind under strict and are not answered yes on evidence: 6.2-11 (no test shows it), 7.2.0-1 (no test shows it), 7.5-5 (partial).
+- Requirements that bind under strict and are not answered yes on evidence: 6.2-11 (no test shows it), 7.2.0-1 (no test shows it).
 
 ## Identification
 
@@ -238,7 +239,7 @@ The descriptors are written as G.2.2 gives them, and list what tests send and re
 | 7.5-2 | A receiver holds 20 packet times, or 20 ms if less | should | Yes | Yes | test `packets_up_to_20_packet_times_out_of_place_at_125_us_are_all_placed` | As 7.5-1 |
 | 7.5-3 | The largest receive buffer | information | - | - |  | **500 ms behind PTP time; 1 s for a stream timed from its own packets** |
 | 7.5-4 | A sender keeps within 1 packet time | should | Partial | Partial |  | At 1 ms on Linux with real-time scheduling: 0.08 ms at worst in an hour. Not without it, and never measured at 125 µs on a quiet machine |
-| 7.5-5 | A sender is never late or early by more than 17 ms, or 17 packet times where that is less | shall | Partial | Partial |  | Kept while the sending thread is woken in time: tested at 125 µs, measured at 1 ms. Woken late, it sends every packet that is due, up to 100 ms late, because a receiver with a deep enough buffer then loses nothing. --conformance strict does not change this yet |
+| 7.5-5 | A sender is never late or early by more than 17 ms, or 17 packet times where that is less | shall | Partial | Yes | test `a_late_wake_is_a_burst_or_keeps_the_limit`; CI step "Sender timing at 125 µs" | `aes67.late-burst`. By default a sender woken late sends every packet that is due, up to 100 ms late. Skipping them instead is a gap at every receiver, and an ordinary computer would skip often: on Windows, with every processor busy and no real-time scheduling, 5,104 of 4,800,000 wakes for 125 µs packets came past the limit in ten minutes, about 8 a second, on a machine where other tests ran for part of the time (`docs/hardware-results.md#how-late-a-sending-thread-is-woken`). With real-time scheduling none did when loaded, and 43 of 4,800,000 did when idle. Under strict what is past the limit is skipped; the time is looked at just before a packet is made, not as it leaves |
 | 7.5-6 | How far a sender's timing varies | information | - | - |  | **0.08 ms at worst in one hour (Linux, real-time scheduling, 1 ms); up to 12 ms on macOS** |
 
 ### G.3.6.1 Session description, general
