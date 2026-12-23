@@ -11,12 +11,13 @@
 //!
 //! It prints, for each format, the time of one packet's put in order, of
 //! one put a ring's length ahead of the last (a one-frame packet), and of
-//! reading one packet's frames, each the median of several runs.
+//! reading one packet's frames, each the median of several runs; for 64
+//! channels also with one of them kept.
 
 use std::hint::black_box;
 use std::time::Instant;
 
-use anyway_stream::ring::ring;
+use anyway_stream::ring::{ring_of, ChannelSet};
 
 /// Frames a receive session's ring holds at 48 kHz (doubled at 96 kHz).
 const CAPACITY_48K: usize = 65_536;
@@ -28,8 +29,9 @@ fn median(mut samples: Vec<f64>) -> f64 {
     samples[samples.len() / 2]
 }
 
-/// Nanoseconds a packet: in order, far ahead, and read.
-fn measure(channels: usize, rate: u32) -> (f64, f64, f64) {
+/// Nanoseconds a packet with the first `used` channels kept: in order, far
+/// ahead, and read.
+fn measure(channels: usize, used: u16, rate: u32) -> (f64, f64, f64) {
     let frames = (rate / 1000) as usize;
     let capacity = CAPACITY_48K * (rate as usize / 48_000);
     let samples: Vec<f32> = (0..frames * channels).map(|i| i as f32 * 1e-4).collect();
@@ -37,7 +39,8 @@ fn measure(channels: usize, rate: u32) -> (f64, f64, f64) {
     let mut out = vec![0.0f32; frames * channels];
     let (mut in_order, mut ahead, mut read) = (Vec::new(), Vec::new(), Vec::new());
     for _ in 0..RUNS {
-        let (mut writer, mut reader) = ring(channels, capacity);
+        let (mut writer, mut reader) =
+            ring_of(channels, capacity, ChannelSet::of(0..used)).expect("room for it");
         let held = writer.capacity_frames() as u32;
         let mut position = 0u32;
         let began = Instant::now();
@@ -72,10 +75,15 @@ fn measure(channels: usize, rate: u32) -> (f64, f64, f64) {
 #[test]
 #[ignore = "measures; run alone in a release build"]
 fn the_cost_of_one_packet_to_the_ring() {
-    for (channels, rate) in [(8, 96_000), (2, 48_000)] {
-        let (in_order, ahead, read) = measure(channels, rate);
+    for (channels, used, rate) in [
+        (8, 8, 96_000),
+        (2, 2, 48_000),
+        (64, 64, 48_000),
+        (64, 1, 48_000),
+    ] {
+        let (in_order, ahead, read) = measure(channels, used, rate);
         println!(
-            "{channels} ch {} kHz, {} frames a packet: put in order {in_order:.0} ns, \
+            "{channels} ch, {used} kept, {} kHz, {} frames a packet: put in order {in_order:.0} ns, \
              one-frame put a ring ahead {ahead:.0} ns, read {read:.0} ns",
             rate / 1000,
             rate / 1000

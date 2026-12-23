@@ -20,6 +20,7 @@ use anyway_stream::browse::Lookup;
 use anyway_stream::net::local_now_ns;
 use anyway_stream::proto::sdp::StreamInfo;
 use anyway_stream::ptp_service::PtpOptions;
+use anyway_stream::send_session;
 
 use crate::card_report::{
     chosen_feed, clocking, noisy_sends_note, stopped_words, told_line, Named, Streams,
@@ -161,7 +162,7 @@ fn checked_mapping(text: Option<&str>, args: &CardArgs) -> crate::Result<Mapping
     mapping.check()?;
     // As the bridge will check them, before the card is owned.
     for map in &mapping.sends {
-        send_spec(map, crate::late_burst())
+        send_spec(map, crate::late_burst(), crate::fragments())
             .check()
             .map_err(bridge_words)?;
     }
@@ -306,12 +307,14 @@ enum Started {
 }
 
 /// The bridge's send for `map`, with the late burst or without it
-/// (`aes67.late-burst`).
-fn send_spec(map: &SendMap, late_burst: bool) -> SendSpec {
+/// (`aes67.late-burst`), and with fragments or without
+/// (`st2110-10.fragments`).
+fn send_spec(map: &SendMap, late_burst: bool, fragments: bool) -> SendSpec {
     let mut spec = SendSpec::new(map.name.clone(), map.outputs());
     spec.destination = map.destination;
     spec.port = map.port.unwrap_or(5004);
     spec.late_burst = late_burst;
+    spec.fragments = fragments;
     spec
 }
 
@@ -335,12 +338,18 @@ fn bridge_run(
 ) -> Started {
     let mut streams = Streams::default();
     for map in &mapping.sends {
-        let id = match bridge.add_send(send_spec(map, crate::late_burst())) {
+        let id = match bridge.add_send(send_spec(map, crate::late_burst(), crate::fragments())) {
             Ok(id) => id,
             Err(error) => return Started::Refused(bridge_words(error)),
         };
         if let Some(description) = bridge.send_description(id) {
             eprintln!("Sending {description} from outputs {}", map.channels);
+            if let Some(why) = send_session::too_large_for(interface, &description) {
+                eprintln!(
+                    "card: {why}. Until then each packet goes in fragments, which a receiver \
+                     may ignore"
+                );
+            }
         }
         streams
             .sends
@@ -418,6 +427,7 @@ fn main_loop(
     // Whether each receive's name was said to name more than one stream.
     let mut told_ambiguous = vec![false; streams.feeds.len()];
     let mut told_refused = false;
+    let mut told_unavailable = matches!(&browser, Some(b) if b.ravenna_unavailable().is_some());
     while !crate::stopped() && local_now_ns() < until {
         if let Some(stopped) = say_events(bridge, streams, &mut said) {
             return Err(stopped.into());
@@ -425,6 +435,7 @@ fn main_loop(
         match &mut browser {
             Some(browser) => {
                 browser.poll(&mut events)?;
+                crate::say_unavailable(browser, &mut told_unavailable);
                 events.clear();
                 let each = streams
                     .feeds
@@ -478,8 +489,10 @@ mod tests {
     fn a_send_of_the_card_has_the_late_burst_as_set() {
         let text = "[[send]]\nname = \"Desk\"\nchannels = \"1-2\"\n";
         let map = mapping::from_toml(text).unwrap().sends.remove(0);
-        assert!(send_spec(&map, true).late_burst);
-        assert!(!send_spec(&map, false).late_burst);
+        assert!(send_spec(&map, true, false).late_burst);
+        assert!(send_spec(&map, false, true).fragments);
+        assert!(!send_spec(&map, true, false).fragments);
+        assert!(!send_spec(&map, false, true).late_burst);
     }
 
     #[test]

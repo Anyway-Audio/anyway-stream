@@ -30,7 +30,7 @@ answer = "https://github.com/Anyway-Audio/anyway-stream/issues"
 
 [[identification]]
 item = "Implementation and version"
-answer = "Anyway Stream 0.1.0-beta.10: the `anyway` command and the `anyway-stream` library"
+answer = "Anyway Stream 0.1.0-beta.11: the `anyway` command and the `anyway-stream` library"
 
 [[identification]]
 item = "Systems"
@@ -87,9 +87,8 @@ note = "The AES3 frames are made here from PCM. There is no AES3 or SDI input, s
 id = "5.3-d"
 level = "shall"
 feature = "The marker bit is 0"
-answer = "unverified"
-evidence = ["code:crates/anyway-stream/src/sender.rs"]
-note = "The code writes 0; no test reads it back"
+answer = "yes"
+evidence = ["test:am824_packets_have_no_marker_and_timestamps_of_the_reference_clock"]
 
 [[section.statement]]
 id = "5.3-e"
@@ -213,12 +212,12 @@ note = "Timed by PTP at 1 ms only"
 id = "5.5-d"
 level = "shall"
 feature = "No offset between the RTP clock and the reference clock"
-answer = "partial"
+answer = "yes"
 evidence = [
+  "test:am824_packets_have_no_marker_and_timestamps_of_the_reference_clock",
   "ci:SDPoker over every shape",
-  "test:blocks_stay_192_frames_across_a_timestamp_wrap_and_at_extremes",
 ]
-note = "An offset of 0 is declared, which SDPoker reads in one AM824 shape (48 kHz, 1 ms, 2 sequences). That the timestamps of an AM824 stream keep to it is not tested, and no other device has received one"
+note = "Read off the packets on one machine: each timestamp is a frame of the reference clock, the one its block is counted from. No other device has received an AM824 stream"
 
 [[section.statement]]
 id = "5.5-e"
@@ -239,14 +238,21 @@ id = "5.6-a"
 level = "shall"
 feature = "A sender keeps to the timing of AES67-2018 7.5"
 answer = "partial"
-note = "Kept while the sending thread is woken in time. Woken late, it sends every packet that is due, up to 100 ms late (`aes67.late-burst` in [aes67.md](aes67.md)). `--conformance strict`, `aes67=strict` and `st2110-30=strict` skip what is past the limit; `st2110-31=strict` by itself does not. The tests send PCM, and none sends AM824"
+strict = "yes"
+evidence = ["test:a_late_wake_is_a_burst_or_keeps_the_limit"]
+departures = ["aes67.late-burst"]
+note = "As 6.2.1-g of [st2110-30.md](st2110-30.md). Tested with AM824 at 125 µs and 1 ms"
 
 [[section.statement]]
 id = "5.6-b"
 level = "shall"
 feature = "A receiver holds as much as AES67-2018 7.5 asks"
-answer = "unverified"
-note = "The buffer is the one PCM uses, tested there (6.2.1-e of [st2110-30.md](st2110-30.md)); no test disorders AM824 packets so"
+answer = "yes"
+evidence = [
+  "ci-test:am824_packets_out_of_place_are_all_placed_when_timed_by_ptp in PTP between two processes, on loopback",
+  "test:am824_packets_out_of_place_are_all_placed",
+]
+note = "Packets 19 packet times out of place, once the stream plays: it is silent until a block of channel status in order says it is PCM"
 
 [[section]]
 clause = "6.1"
@@ -312,20 +318,21 @@ title = "Channel order"
 id = "6.2-a"
 level = "may"
 feature = "A channel order by ST 2110-30, for PCM"
-answer = "unverified"
-note = "The same code as for L24 writes it; no test asks for one with AM824"
+answer = "yes"
+evidence = ["test:a_channel_order_is_said_with_am824"]
 
 [[section.statement]]
 id = "6.2-b"
 level = "may"
 feature = "The symbol AES3"
-answer = "no"
-note = "Not built. A description that uses it is read as having no channel order, so every channel is Undefined"
+answer = "yes"
+evidence = ["test:the_aes3_group_is_for_am824_alone"]
+note = "In a channel order, sent and read. Nothing here makes such a signal: what is sent is PCM"
 
 [[section]]
 clause = "7"
 title = "Levels of a receiver"
-note = "A level's rows give the most subframe sequences a receiver takes. Level A is asked of every receiver; the others bind only where they are claimed, and none is."
+note = "A level's rows give the most subframe sequences a receiver takes. Level A is asked of every receiver; the others bind only where they are claimed."
 
 [[section.statement]]
 id = "7-A"
@@ -342,41 +349,49 @@ note = "On loopback with 2 and with 6, also timed by PTP"
 id = "7-AX"
 level = "may"
 feature = "Level AX: also 44.1 kHz up to 6 and 96 kHz up to 2, at 1 ms"
-answer = "partial"
+answer = "yes"
 evidence = [
   "ci-test:am824_is_sent_and_received_exact_when_timed_by_st_2059_2_ptp in PTP between two processes, on loopback",
   "test:am824_streams_are_sent_and_received_exact",
 ]
-note = "Received with 2 and 6 at 44.1 kHz and with 2 at 96 kHz, also timed by PTP; 4 at 44.1 kHz is not tested"
+note = "With 2, 4 and the most"
 
 [[section.statement]]
 id = "7-B"
 level = "may"
 feature = "Levels B and BX: also 0.12 ms (0.14 ms at 44.1 kHz), up to 8 (4 at 96 kHz)"
-answer = "unverified"
-note = "Received with 60 at 48 and 44.1 kHz and with 30 at 96 kHz, never with these levels' own numbers"
+answer = "yes"
+evidence = [
+  "ci-test:am824_is_sent_and_received_exact_when_timed_by_st_2059_2_ptp in PTP between two processes, on loopback",
+  "test:am824_streams_are_sent_and_received_exact",
+]
+note = "With 2 and the most at each rate"
 
 [[section.statement]]
 id = "7-C"
 level = "may"
 feature = "Levels C and CX: the same packet times, up to 60 (30 at 96 kHz)"
-answer = "partial"
-evidence = ["test:am824_streams_are_sent_and_received_exact"]
-note = "Received with the most of each row; no smaller number is tested at these packet times"
+answer = "yes"
+evidence = [
+  "ci-test:am824_is_sent_and_received_exact_when_timed_by_st_2059_2_ptp in PTP between two processes, on loopback",
+  "test:am824_streams_are_sent_and_received_exact",
+]
+note = "At each rate with one number past level B's and with the most. A build without optimisation loses packets at 60, or 30 at 96 kHz, on a busy machine"
 
 [[section.statement]]
 id = "7-D"
 level = "may"
 feature = "Levels D and DX: also 0.08 ms (0.09 ms at 44.1 kHz), up to 80 (40 at 96 kHz)"
-answer = "unverified"
-note = "Such a description is read, but no such packet has ever been received, and `send` does not make them"
+answer = "partial"
+evidence = ["test:am824_at_80_us_with_the_most_channels_is_received"]
+note = "Received with the most at each rate through the receiver alone, never over a network, and `send` does not make them"
 
 [[section.statement]]
 id = "7-a"
 level = "should"
 feature = "The levels are stated with the claim"
 answer = "yes"
-value = "receiver: A"
+value = "receiver: A, AX, B, BX, C and CX, on one machine only"
 evidence = ["doc:conformance/st2110-31.toml"]
 
 [[section]]

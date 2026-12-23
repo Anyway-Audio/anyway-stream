@@ -197,13 +197,20 @@ fn peer_child() {
                 server = None;
                 "ok".to_string()
             }
-            "send" => {
+            what @ ("send" | "send largest" | "send largest whole") => {
                 let mut config = SendConfig::new("wire marking test", 2);
                 config.destination = Some(MEDIA_GROUP);
+                if what != "send" {
+                    // 1,440 bytes of audio, the most this library sends.
+                    config.channels = 80;
+                    config.frames_per_packet = 6;
+                    config.fragments = what == "send largest";
+                }
+                let channels = usize::from(config.channels);
                 let model = ClockModel::fixed(net::local_now_ns(), net::system_tai_ns());
                 let mut sender =
                     SendSession::open(a, config, None, model).expect("the sender opens");
-                let mut tone = Tone::new(1000.0, -20.0, 48_000, 2);
+                let mut tone = Tone::new(1000.0, -20.0, 48_000, channels);
                 let began = Instant::now();
                 while began.elapsed() < Duration::from_millis(2500) {
                     sender.send_next(&mut tone);
@@ -248,6 +255,12 @@ struct Packet {
     dscp: u8,
     /// The two ECN bits below it.
     ecn: u8,
+    /// The IP header's flags: don't fragment, and more fragments or an
+    /// offset (a fragment).
+    dont_fragment: bool,
+    fragment: bool,
+    /// The datagram's length with its IP header.
+    length: usize,
     ttl: u8,
     protocol: u8,
     source: Ipv4Addr,
@@ -269,6 +282,9 @@ impl Packet {
             outgoing,
             dscp: bytes[1] >> 2,
             ecn: bytes[1] & 3,
+            dont_fragment: bytes[6] & 0x40 != 0,
+            fragment: u16::from_be_bytes([bytes[6] & 0x3f, bytes[7]]) != 0,
+            length: total,
             ttl: bytes[8],
             protocol: bytes[9],
             source: Ipv4Addr::new(bytes[12], bytes[13], bytes[14], bytes[15]),
@@ -700,6 +716,32 @@ fn ptp_media_and_discovery_carry_the_dscp_of_aes67_table_1_on_the_wire() {
     all_marked("Sync", &from(a, ptp::SYNC), EF);
     drop(follower);
     peer.tell("stop");
+}
+
+/// AES67-2023 6.1 (6.1-3) and ST 2110-10 6.3, on the wire: the largest
+/// media packet this library sends leaves an interface of the usual 1,500
+/// bytes whole; with DF set when fragments are not allowed, so that no
+/// router cuts it either.
+#[test]
+#[ignore = "needs a veth pair across two namespaces: scripts/wire-marking.sh"]
+fn the_largest_media_packet_leaves_whole_and_with_df_under_strict() {
+    let Some((a, b, _pair)) = pair() else { return };
+    let member = net::open_receiver(MEDIA_GROUP, 5004, b, false).unwrap();
+    let capture = Capture::start(b);
+    let mut peer = Peer::start();
+    for (what, dont_fragment) in [("send largest", false), ("send largest whole", true)] {
+        capture.clear();
+        peer.tell(what);
+        std::thread::sleep(Duration::from_millis(200));
+        let media = capture.all(|p| p.source == a && p.destination == MEDIA_GROUP);
+        assert!(media.len() > 10_000, "{} packets", media.len());
+        for packet in &media {
+            assert_eq!(packet.length, 1_480);
+            assert!(!packet.fragment, "{packet:?}");
+            assert_eq!(packet.dont_fragment, dont_fragment, "{what}");
+        }
+    }
+    drop(member);
 }
 
 /// The Router Alert option (RFC 2113), which every IGMP message of

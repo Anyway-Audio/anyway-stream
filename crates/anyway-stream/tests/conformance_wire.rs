@@ -246,6 +246,65 @@ fn a_follow_up_is_sent_before_the_next_sync() {
     }
 }
 
+/// IEEE 1588-2019 9.5.8 and 9.5.9: Announces and Syncs go at the stated
+/// interval: their mean, and nine in ten of them, within 30 %.
+#[test]
+#[ignore = "a clock serving PTP on loopback; set ANYWAY_STREAM_PTP_TESTS=1 and pass --ignored"]
+fn announces_and_syncs_keep_the_stated_interval() {
+    if !enabled() {
+        return;
+    }
+    let (event, general) = (listener_on(EVENT_PORT), listener());
+    let mut config = PtpConfig::serve_by_quality(DOMAIN);
+    config.identity = Some(identity(0x02));
+    let service = start(config);
+    assert!(
+        until(Duration::from_secs(30), || service.status().role
+            == Role::Master),
+        "serves within 30 s"
+    );
+    // Each kind on a thread of its own, so that neither waits for the other.
+    let arrivals = |socket: UdpSocket, kind: u8, wanted: usize| {
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 1500];
+            let (mut at, mut stated) = (Vec::new(), None);
+            let started = Instant::now();
+            while at.len() < wanted && started.elapsed() < Duration::from_secs(60) {
+                let Ok(n) = socket.recv(&mut buf) else {
+                    continue;
+                };
+                let now = Instant::now();
+                if let Ok((header, _)) = ptp::parse(&buf[..n]) {
+                    if header.source.clock == identity(0x02) && header.message_type == kind {
+                        at.push(now);
+                        stated = Some(header.log_interval);
+                    }
+                }
+            }
+            (at, stated.expect("one was heard"))
+        })
+    };
+    let announces = arrivals(general, ptp::ANNOUNCE, 31);
+    let syncs = arrivals(event, ptp::SYNC, 241);
+    for (name, heard) in [("Announce", announces), ("Sync", syncs)] {
+        let (at, log) = heard.join().unwrap();
+        let interval = 2f64.powi(i32::from(log));
+        let gaps: Vec<f64> = at
+            .windows(2)
+            .map(|w| (w[1] - w[0]).as_secs_f64() / interval)
+            .collect();
+        assert!(gaps.len() >= 30, "{name}: {} heard", gaps.len());
+        let mean = gaps.iter().sum::<f64>() / gaps.len() as f64;
+        let near = gaps.iter().filter(|g| (0.7..=1.3).contains(*g)).count();
+        println!(
+            "measured: {name}: mean {mean:.4} of 2^{log} s, {near} of {}",
+            gaps.len()
+        );
+        assert!((0.7..=1.3).contains(&mean), "{name}: mean {mean}");
+        assert!(near * 10 >= gaps.len() * 9, "{name}: {near} within 30 %");
+    }
+}
+
 /// The standard election between two strict clocks: a better clock that
 /// starts while another serves is master as soon as it qualifies (no
 /// follow-first, no serve hold), and the other follows it.

@@ -110,6 +110,13 @@ pub(crate) fn link_kind(address: Ipv4Addr) -> LinkKind {
     }
 }
 
+/// The adapter holding `address`, by its name as Windows shows it, and its
+/// MTU, bytes. Reads only.
+pub(crate) fn mtu(address: Ipv4Addr) -> Option<(String, u32)> {
+    // SAFETY: `a` is an entry of a list `GetAdaptersAddresses` wrote.
+    with_adapter(address, |a| unsafe { (wide(a.FriendlyName), a.Mtu) }).ok()?
+}
+
 /// Whether the adapter holding `address` has a link
 /// ([`crate::link::link_up`]): its `OperStatus`, and the hardware flag of
 /// `GetIfEntry2`. `Some(false)` when no adapter holds it. Reads only.

@@ -772,7 +772,7 @@ research behind the route is not in the repository.
   another group on the same port is not known (Microsoft's `SO_REUSEADDR`
   page does not say). Without `IP_PKTINFO` a leg cannot leave such
   packets out, so they would be offered to the merger as its own. To be
-  checked on the real-wire list (DesktopBlack), not on loopback. Two
+  checked on a real Windows machine, not on loopback. Two
   unicast legs on one port are each bound to their own address, which
   Windows documents as not conflicting; also not run.
 

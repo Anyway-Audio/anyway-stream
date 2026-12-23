@@ -15,6 +15,10 @@
 //! timestamp, so every frame read back from the receiver's ring is
 //! checked exactly against what was sent.
 //!
+//! What is read 20 ms after it was sent is there only if the machine ran the
+//! threads in time: a run in which one waited longer for a processor and that
+//! fails is not judged ([`anyway_stream::judged`]).
+//!
 //! `cargo test -p anyway-stream --features test-hooks --test redundant_end_to_end`
 
 use std::net::Ipv4Addr;
@@ -22,6 +26,7 @@ use std::time::{Duration, Instant};
 
 use anyway_stream::anchor::ReceiveEvent;
 use anyway_stream::clock::{ClockModel, MediaClock};
+use anyway_stream::judged::judged;
 use anyway_stream::net;
 use anyway_stream::proto::sdp::Sdp;
 use anyway_stream::receive_session::{
@@ -160,7 +165,7 @@ fn run(groups: [Ipv4Addr; 2], n: u32, losses: Losses) -> Option<Run> {
     // The groups joined before the first packet.
     std::thread::sleep(Duration::from_millis(200));
 
-    let behind = 20usize;
+    let behind = Duration::from_millis(20);
     let frames = send.stream().frames_per_packet;
     let mut source = Pattern { sent: Vec::new() };
     let mut wrong = Vec::new();
@@ -176,6 +181,10 @@ fn run(groups: [Ipv4Addr; 2], n: u32, losses: Losses) -> Option<Run> {
             wrong.push(i as u32);
         }
     };
+    // When each packet was sent, and the next one to read. By time, not by
+    // packets: a sender that catches up sends 20 packets in a millisecond.
+    let mut sent_at: Vec<Instant> = Vec::new();
+    let mut next = 0;
     let mut index = 0u32;
     while index < n {
         // Set before the packet is made: this packet is lost on a leg.
@@ -187,12 +196,15 @@ fn run(groups: [Ipv4Addr; 2], n: u32, losses: Losses) -> Option<Run> {
         }
         assert!(!sent.failed, "{sent:?}");
         index += 1;
-        if let Some(i) = source.sent.len().checked_sub(behind + 1) {
-            check(&source.sent, i, &mut wrong);
+        sent_at.push(Instant::now());
+        assert_eq!(sent_at.len(), source.sent.len());
+        while sent_at.get(next).is_some_and(|at| at.elapsed() >= behind) {
+            check(&source.sent, next, &mut wrong);
+            next += 1;
         }
     }
-    std::thread::sleep(Duration::from_millis(behind as u64 + 5));
-    for i in source.sent.len().saturating_sub(behind)..source.sent.len() {
+    std::thread::sleep(behind + Duration::from_millis(5));
+    for i in next..source.sent.len() {
         check(&source.sent, i, &mut wrong);
     }
     // A machine that did not run the receive thread for a moment can
@@ -229,6 +241,10 @@ fn played_every_packet(run: &Run) {
 /// each leg's packets gone, and not one of the stream's.
 #[test]
 fn alternate_packets_lost_on_each_leg_play_every_packet() {
+    judged(alternate_packets_lost);
+}
+
+fn alternate_packets_lost() {
     if !loopback_multicast() {
         return;
     }
@@ -269,6 +285,10 @@ fn alternate_packets_lost_on_each_leg_play_every_packet() {
 /// and protection is said lost and restored each time.
 #[test]
 fn either_leg_failing_and_coming_back_plays_every_packet() {
+    judged(either_leg_failing);
+}
+
+fn either_leg_failing() {
     if !loopback_multicast() {
         return;
     }

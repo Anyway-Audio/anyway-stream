@@ -2389,6 +2389,7 @@ mod tests {
                 channels: CH,
                 sample_rate: RATE,
                 capacity_frames: 1 << 16,
+                used: crate::ring::ChannelSet::ALL,
             })
         };
         // What one leg alone plays: the new SSRC from its 50th packet.
@@ -2732,6 +2733,7 @@ mod tests {
                 channels: CH,
                 sample_rate: RATE,
                 capacity_frames: 1 << 18,
+                used: crate::ring::ChannelSet::ALL,
             })
         };
         // (sequence offset, timestamp offset in packets) from a base.
@@ -2857,6 +2859,7 @@ mod tests {
                 channels: CH,
                 sample_rate: RATE,
                 capacity_frames: RING,
+                used: crate::ring::ChannelSet::ALL,
             })
         };
         let mut alone = receiver();
@@ -3070,6 +3073,7 @@ mod tests {
                     channels: CH,
                     sample_rate: RATE,
                     capacity_frames: RING,
+                    used: crate::ring::ChannelSet::ALL,
                 });
                 let missed: Vec<usize> = arrivals
                     .iter()
@@ -4281,6 +4285,7 @@ mod tests {
             channels: 1,
             sample_rate: RATE,
             capacity_frames: X_RING as usize,
+            used: crate::ring::ChannelSet::ALL,
         })
     }
 

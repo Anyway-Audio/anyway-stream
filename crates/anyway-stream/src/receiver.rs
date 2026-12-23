@@ -28,7 +28,7 @@ use anyway_stream_proto::rtp::{RtpError, RtpPacket};
 use anyway_stream_proto::ts_df::TsDf;
 
 use crate::am824::{Am824Counts, Am824Reader, StatusBoard, StatusReader};
-use crate::ring::{self, RingReader, RingWriter, Snapshot};
+use crate::ring::{self, ChannelSet, RingChannels, RingReader, RingWriter, Snapshot};
 
 /// Consecutive packets too old to store before the stream is taken to have
 /// restarted with new timestamps.
@@ -50,6 +50,10 @@ pub struct ReceiverConfig {
     /// Ring size in frames; rounded up to a power of two. It bounds the link
     /// offset: audio older than this is overwritten.
     pub capacity_frames: usize,
+    /// The channels kept, all unless set: the ring takes memory for these
+    /// only, and the others read as silence. [`Receiver::channels`] changes
+    /// it while packets come.
+    pub used: ChannelSet,
 }
 
 impl ReceiverConfig {
@@ -71,6 +75,7 @@ impl ReceiverConfig {
             channels,
             sample_rate,
             capacity_frames,
+            used: ChannelSet::ALL,
         }
     }
 }
@@ -527,15 +532,28 @@ pub struct Receiver {
 impl Receiver {
     /// A receiver with an empty ring of `config.capacity_frames` frames (rounded
     /// up to a power of two, at least 64) and nothing counted.
+    ///
+    /// # Panics
+    ///
+    /// Where [`Receiver::try_new`] fails.
     pub fn new(config: ReceiverConfig) -> Self {
-        let (ring, _) = ring::ring(config.channels, config.capacity_frames);
+        match Receiver::try_new(config) {
+            Ok(receiver) => receiver,
+            Err(error) => panic!("a receiver of {} channels: {error}", config.channels),
+        }
+    }
+
+    /// [`Receiver::new`], or why there is no room for its ring: see
+    /// [`ring::ring_of`].
+    pub fn try_new(config: ReceiverConfig) -> std::io::Result<Self> {
+        let (ring, _) = ring::ring_of(config.channels, config.capacity_frames, config.used)?;
         let am824 = (config.encoding == Encoding::Am824).then(|| {
             let channels = config.channels.clamp(1, u16::MAX as usize) as u16;
             Am824Reader::new(channels, Arc::new(StatusBoard::new(channels)))
         });
         let mut counts = ReceiveCounts::default();
         counts.am824 = am824.as_ref().map(Am824Reader::counts);
-        Receiver {
+        Ok(Receiver {
             config,
             ring,
             sender: None,
@@ -555,7 +573,13 @@ impl Receiver {
             published: Arc::new(Snapshot::new(counts.words())),
             counts,
             am824,
-        }
+        })
+    }
+
+    /// Says which of the stream's channels are kept, from another thread
+    /// while packets come: see [`RingChannels::set`].
+    pub fn channels(&self) -> RingChannels {
+        self.ring.channels()
     }
 
     /// AM824 streams only: a reader of each AES3 signal's channel status
@@ -967,6 +991,7 @@ mod tests {
             channels: CHANNELS,
             sample_rate: 48_000,
             capacity_frames: 1024,
+            used: ChannelSet::ALL,
         })
     }
 
@@ -1005,6 +1030,7 @@ mod tests {
             channels: 1,
             sample_rate: 48_000,
             capacity_frames: 1024,
+            used: ChannelSet::ALL,
         });
         let mut reader = r.reader();
         let counts = r.counts_reader();
@@ -1051,6 +1077,93 @@ mod tests {
         assert_eq!(r.counts(), c);
     }
 
+    /// While channels are added and removed on a third thread, the thread
+    /// that receives and the one that plays allocate and free nothing, and
+    /// the channel kept all along is played bit for bit.
+    #[test]
+    fn channels_come_and_go_and_the_audio_threads_allocate_nothing() {
+        use crate::send_session::tests::counting::{COUNTING, EVENTS};
+        use std::cell::Cell;
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+        const CHANNELS: usize = 8;
+        let counted = |work: &mut dyn FnMut()| {
+            let before = EVENTS.with(Cell::get);
+            COUNTING.with(|c| c.set(true));
+            work();
+            COUNTING.with(|c| c.set(false));
+            EVENTS.with(Cell::get) - before
+        };
+        let mut config = ReceiverConfig::new(97, Encoding::L24, CHANNELS, 48_000, 4096);
+        config.used = ChannelSet::of([3]);
+        let mut r = Receiver::new(config);
+        let mut packetizer = Packetizer::new(97, Encoding::L24, CHANNELS, 0x77, 0);
+        // Channel 3 counts the frames; the others hold what it never does.
+        let sample = |frame: u32| (frame % 4_000 + 1) as f32 / 8_192.0;
+        let mut audio = vec![-0.5f32; FRAMES * CHANNELS];
+        let mut packet = Vec::with_capacity(12 + 4 * audio.len());
+        let mut push = move |r: &mut Receiver, n: u32| {
+            for (index, frame) in audio.as_chunks_mut::<CHANNELS>().0.iter_mut().enumerate() {
+                frame[3] = sample(n * FRAMES as u32 + index as u32);
+            }
+            packetizer.packet(n * FRAMES as u32, &audio, &mut packet);
+            r.push(&packet, i64::from(n) * 1_000_000, None).unwrap();
+        };
+        push(&mut r, 0);
+        let done = Arc::new(AtomicBool::new(false));
+        let taken = Arc::new(AtomicU32::new(1));
+        let channels = r.channels();
+        let asks = {
+            let done = done.clone();
+            std::thread::spawn(move || {
+                let mut turns = 0u32;
+                while !done.load(Ordering::Acquire) {
+                    for used in [&[3, 0, 7][..], &[3], &[1, 3], &[2, 3, 4, 5]] {
+                        channels.set(ChannelSet::of(used.iter().copied())).unwrap();
+                        turns += 1;
+                    }
+                }
+                turns
+            })
+        };
+        let plays = {
+            let (done, taken) = (done.clone(), taken.clone());
+            let mut reader = r.reader();
+            std::thread::spawn(move || {
+                let mut out = [0f32; FRAMES * CHANNELS];
+                let mut played = 0u32;
+                let events = counted(&mut || {
+                    while !done.load(Ordering::Acquire) {
+                        let n = taken.load(Ordering::Acquire) - 1;
+                        reader.read(n * FRAMES as u32, &mut out);
+                        for (index, frame) in out.as_chunks::<CHANNELS>().0.iter().enumerate() {
+                            let want = sample(n * FRAMES as u32 + index as u32);
+                            if frame[3].to_bits() != want.to_bits() {
+                                // The writer may be a ring's length ahead.
+                                assert!(taken.load(Ordering::Acquire) - n > 80);
+                                break;
+                            }
+                            let other = |(c, s): (usize, &f32)| c == 3 || *s == 0.0 || *s == -0.5;
+                            assert!(frame.iter().enumerate().all(other), "{frame:?}");
+                        }
+                        played += 1;
+                    }
+                });
+                (events, played)
+            })
+        };
+        let events = counted(&mut || {
+            for n in 1..60_000u32 {
+                push(&mut r, n);
+                taken.store(n + 1, Ordering::Release);
+            }
+        });
+        done.store(true, Ordering::Release);
+        let (played_events, played) = plays.join().unwrap();
+        assert_eq!((events, played_events), (0, 0));
+        assert!(asks.join().unwrap() > 100 && played > 100);
+        assert_eq!(r.counts().lost, 0);
+    }
+
     /// Receiving L16, L24, L20, F32 (with NaN and subnormal samples in
     /// every packet) and AM824 allocates nothing once the first packet has
     /// been taken, with a counts reader polling on another thread all
@@ -1078,6 +1191,7 @@ mod tests {
                 channels,
                 sample_rate: 48_000,
                 capacity_frames: 4096,
+                used: ChannelSet::ALL,
             });
             let mut packetizer = Packetizer::new(pt, encoding, channels, 0x77, 10);
             let mut audio = vec![0.25f32; FRAMES * channels];
@@ -1182,6 +1296,7 @@ mod tests {
             channels: 2,
             sample_rate: 48_000,
             capacity_frames: 4096,
+            used: ChannelSet::ALL,
         });
         let status = r.status_reader().expect("AM824");
         assert_eq!((status.sequences(), status.pairs()), (2, 1));
@@ -1341,6 +1456,7 @@ mod tests {
             channels: 2,
             sample_rate: 48_000,
             capacity_frames: 4096,
+            used: ChannelSet::ALL,
         });
         assert!(r.status_reader().is_none());
         assert!(r.counts().am824.is_none());
@@ -1356,6 +1472,7 @@ mod tests {
             channels: 1,
             sample_rate: 48_000,
             capacity_frames: 4096,
+            used: ChannelSet::ALL,
         });
         // A packet of 48 frames whose first sample is a NaN, written raw.
         let packet = |sequence: u16, timestamp: u32| {
@@ -1399,6 +1516,7 @@ mod tests {
             channels: 3,
             sample_rate: 48_000,
             capacity_frames: 1024,
+            used: ChannelSet::ALL,
         });
         let mut reader = r.reader();
         let audio: Vec<f32> = (0..3 * 5).map(|i| (i as f32 - 7.0) / 524_288.0).collect();

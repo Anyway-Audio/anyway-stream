@@ -30,7 +30,7 @@ answer = "https://github.com/Anyway-Audio/anyway-stream/issues"
 
 [[identification]]
 item = "Implementation and version"
-answer = "Anyway Stream 0.1.0-beta.10: the `anyway` command and the `anyway-stream` library"
+answer = "Anyway Stream 0.1.0-beta.11: the `anyway` command and the `anyway-stream` library"
 
 [[identification]]
 item = "Systems"
@@ -60,13 +60,16 @@ id = "6.2-a"
 level = "shall"
 feature = "The best master clock algorithm of IEEE 1588-2008 9.3.2 to 9.3.4"
 answer = "partial"
+strict = "yes"
 evidence = [
   "test:figure_34_two_grandmasters_each_step_decides_in_order",
   "test:figure_35_steps_removed_more_than_one_apart",
-  "test:the_qualification_window_is_four_stated_intervals_without_a_floor",
   "test:under_the_standard_election_a_better_master_needs_no_sync",
+  "test:under_the_standard_election_a_master_not_chosen_leaves_no_record",
+  "test:under_the_standard_election_the_window_is_four_of_the_clocks_own_intervals",
 ]
-note = "Clocks are compared and qualify as it says. A better master that has qualified waits for its first Sync before it is followed, and one that announces and sends no Sync is left out of the choice for 10 to 60 s while another is known. Under strict neither is so (`ptp.sync-required` in [ptp.md](ptp.md)). In every mode records of masters not chosen are kept, which 9.3.2.3 does not allow (`ptp.records-kept`)"
+departures = ["ptp.sync-required", "ptp.records-kept", "ptp.stated-interval"]
+note = "Clocks are compared as it says in every mode. A better master that has qualified waits for its first Sync before it is followed, and one that announces and sends no Sync is left out of the choice for 10 to 60 s while another is known. Under strict neither is so. As delivered records of masters not chosen are kept, and time-outs count the interval the master states. Under strict all this is off ([ptp.md](ptp.md))"
 
 [[section.statement]]
 id = "6.3-a"
@@ -95,8 +98,9 @@ evidence = [
 id = "6.4-b"
 level = "may"
 feature = "Peer delay too"
-answer = "unverified"
-note = "`--ptp-delay-mechanism p2p` is taken, and no test runs it with this profile"
+answer = "yes"
+evidence = ["test:an_st_2059_2_follower_locks_by_peer_delay_at_the_sync_interval"]
+note = "In simulation"
 
 [[section]]
 clause = "6.5"
@@ -106,16 +110,19 @@ title = "Attribute values"
 id = "6.5.1-a"
 level = "shall"
 feature = "What the profile does not name has IEEE 1588-2008's defaults"
-answer = "unverified"
-note = "No test names them as a set"
+answer = "yes"
+evidence = ["test:the_st_2059_2_defaults_are_the_profiles"]
 
 [[section.statement]]
 id = "6.5.2-a"
 level = "shall"
 feature = "priority1 and priority2 are 128 unless set, and can be 0 to 255"
-answer = "partial"
-evidence = ["test:a_slave_only_clock_reports_class_255_and_never_announces"]
-note = "128 for both. They cannot be set for this clock, which only follows; they weigh nothing while it does not serve"
+answer = "yes"
+evidence = [
+  "test:the_st_2059_2_values_can_be_set_over_their_ranges",
+  "test:the_st_2059_2_defaults_are_the_profiles",
+]
+note = "What its data sets say, as this clock only follows"
 
 [[section.statement]]
 id = "6.5.2-b"
@@ -141,13 +148,13 @@ evidence = [
 id = "6.5.2-d"
 level = "shall"
 feature = "logAnnounceInterval -3 to +1"
-answer = "partial"
+answer = "yes"
+value = "0 unless set"
 evidence = [
+  "test:the_st_2059_2_values_can_be_set_over_their_ranges",
   "test:a_master_is_lost_three_to_four_stated_intervals_after_its_last_announce",
-  "test:the_qualification_window_is_four_stated_intervals_without_a_floor",
 ]
-departures = ["st2059-2.fixed-values"]
-note = "Followed over the whole range, as the master states it. This clock's own value, 0, cannot be set"
+note = "What its data sets say, as this clock only follows, and under strict what its time-outs count in. A leader is followed over the whole range"
 
 [[section.statement]]
 id = "6.5.2-e"
@@ -171,21 +178,24 @@ note = "Tested at 2 and at 10"
 id = "6.5.2-g"
 level = "shall"
 feature = "logSyncInterval -7 to -1"
-answer = "partial"
+answer = "yes"
+value = "-3 unless set"
 evidence = [
+  "test:the_st_2059_2_values_can_be_set_over_their_ranges",
   "test:estimates_drift_at_every_sync_rate_of_the_st_2059_2_profile",
-  "test:the_fastest_profile_rate_with_every_sync_twice_is_never_dropped",
 ]
-departures = ["st2059-2.fixed-values"]
-note = "Followed at every rate, in simulation. This clock's own value cannot be set"
+note = "What its data sets say, as this clock only follows. A leader is followed at every rate, in simulation"
 
 [[section.statement]]
 id = "6.5.2-h"
 level = "shall"
 feature = "With peer delay, a Pdelay_Req at the Sync interval unless set, and up to 32 times slower"
-answer = "no"
-departures = ["st2059-2.pdelay-interval"]
-note = "One a second unless set, 8 times slower than the profile's default, and it cannot be set faster (`--ptp-pdelay-interval` is 0 to 5)"
+answer = "yes"
+evidence = [
+  "test:an_st_2059_2_follower_locks_by_peer_delay_at_the_sync_interval",
+  "test:the_st_2059_2_values_can_be_set_over_their_ranges",
+]
+note = "In simulation"
 
 [[section.statement]]
 id = "6.5.2-i"
@@ -199,11 +209,14 @@ id = "6.5.3-a"
 level = "shall"
 feature = "Delay_Req as often as the leader allows, and no more"
 answer = "partial"
+strict = "yes"
 evidence = [
   "test:delay_req_intervals_stated_and_not",
+  "test:under_the_standard_election_delay_reqs_keep_to_the_interval_without_a_path_delay",
   "test:a_master_allowing_one_delay_req_in_32_s_is_asked_no_more_often",
 ]
-note = "At most 8 a second. Until the first answer comes it asks every second, also of a leader that allows fewer"
+departures = ["ptp.first-delay-req"]
+note = "At most 8 a second. As delivered it asks every second until a path delay is held, also of a leader that allows fewer"
 
 [[section.statement]]
 id = "6.5.4-a"

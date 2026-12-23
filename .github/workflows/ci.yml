@@ -187,11 +187,15 @@ jobs:
           cargo test -p anyway-stream --features test-hooks --lib a_packet_dropped_for_a_test_is_counted_as_sent_and_never_arrives
           cargo test -p anyway-stream --features test-hooks --lib a_session_started_from_one_source_ignores_every_other_and_counts_them
           cargo test -p anyway-stream --features test-hooks --lib a_manager_on_any_port_gets_its_answer_on_that_port
-          cargo test -p anyway-stream --features test-hooks --test ptp_master -- --ignored --nocapture
+          # Optimised: without, reading 60 subframes of AES3 takes longer
+          # (188 µs measured) than the 125 µs between two packets.
+          cargo test -p anyway-stream --features test-hooks --release --test ptp_master -- --ignored --nocapture
           cargo test -p anyway-stream --features test-hooks --test peer_delay -- --ignored --nocapture two_clocks_on_p2p_ports_lock_on_loopback
           cargo test -p anyway-stream --features test-hooks --test conformance_wire -- --ignored --nocapture --test-threads=1
           cargo test -p anyway-stream --features test-hooks --test ptp_sys -- --ignored --nocapture
           cargo test -p anyway-stream --features test-hooks --test send_no_alloc_clock -- --ignored --nocapture
+          cargo test -p anyway-stream --features test-hooks --test relay -- --ignored --nocapture a_received_stream_is_sent_on
+          cargo test -p anyway-stream --features test-hooks --test relay_no_alloc -- --nocapture
           cargo test -p anyway-card-bridge --features test-hooks --test rt_no_alloc -- --ignored --nocapture
           cargo test -p anyway-stream --features test-hooks --test send_two_legs -- --ignored --nocapture
           cargo test -p anyway-stream --features test-hooks --test ravenna_loopback -- --ignored --nocapture
@@ -748,6 +752,16 @@ jobs:
         run: cargo test -p anyway-stream --features test-hooks --test wire_marking --no-run
       - name: PTP, RTP, SAP and IGMP over the pair
         run: scripts/wire-marking.sh --sudo
+      - name: Packets larger than a link takes
+        run: scripts/path-mtu.sh --sudo
+      # A computer that starts before its network: the DNS server's way
+      # comes up while the browser is asking. About 15 s.
+      - name: RAVENNA through a DNS server, the network up after the start
+        run: |
+          test=$(cargo test -p anyway-stream --test ravenna_dns_late --no-run --message-format=json \
+            | jq -r 'select(.target.name? == "ravenna_dns_late") | .executable // empty')
+          sudo unshare -n "$test" --ignored --nocapture --exact \
+            a_browser_started_before_its_network_finds_its_session
 
   # The SDP of every shape of stream the library sends (AES67 L16 and L24,
   # each channel count and packet time, 44.1 and 96 kHz, the ST 2110-30

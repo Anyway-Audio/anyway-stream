@@ -30,7 +30,7 @@ const ANNEX_A: [&str; 3] = [
 /// The registry is a crate of its own, taken by a caret requirement, so a
 /// newer one can hold a row this program knows nothing of: such a row is
 /// said to be residual, never passed over as carried out.
-const CARRIED_OUT: [&str; 11] = [
+const CARRIED_OUT: [&str; 16] = [
     ANNEX_A[0],
     ANNEX_A[1],
     ANNEX_A[2],
@@ -39,9 +39,14 @@ const CARRIED_OUT: [&str; 11] = [
     "ptp.serve-hold",
     "ptp.two-worse-announces",
     "ptp.sync-required",
+    "ptp.records-kept",
+    "ptp.stated-interval",
+    "ptp.listen-floor",
+    "ptp.first-delay-req",
     "aes67.sync-fallback",
     "aes67.late-burst",
     "st2110-10.tsmode",
+    "st2110-10.fragments",
 ];
 
 /// The rows on by default that `resolved` turns off and that are not in
@@ -134,6 +139,9 @@ pub(crate) struct Choice {
     /// A sender woken late sends all that fell due (`aes67.late-burst`):
     /// off, it skips what is later than AES67-2023 7.5's limit.
     pub late_burst: bool,
+    /// A send whose packets are larger than its interface takes goes, in
+    /// fragments (`st2110-10.fragments`): off, it is refused.
+    pub fragments: bool,
     /// `receive` only reports a sync failure (`aes67.sync-fallback` off).
     pub sync_failure_report: bool,
     /// Whether a setting was given at all (`--conformance` or the old
@@ -354,10 +362,15 @@ pub(crate) fn choose(setting: &Setting, flags: Flags, given: bool) -> Result<Cho
             // On where the profile has it off, else as the profile has it.
             true => (!annex[0]).then_some(true),
         })
-        .with_sync_needed(on("ptp.sync-required")),
+        .with_sync_needed(on("ptp.sync-required"))
+        .with_records_kept(on("ptp.records-kept"))
+        .with_stated_interval(on("ptp.stated-interval"))
+        .with_listen_floor(on("ptp.listen-floor"))
+        .with_early_delay_req(on("ptp.first-delay-req")),
         timestamp_mode: !on("st2110-10.tsmode"),
         stays: not_carried_out(&resolved, &CARRIED_OUT),
         late_burst: on("aes67.late-burst"),
+        fragments: on("st2110-10.fragments"),
         sync_failure_report: !on("aes67.sync-fallback"),
         given,
         resolved,
@@ -428,14 +441,67 @@ mod tests {
         }
     }
 
+    /// ST 2110-10 6.3 binds what builds on it, and not AES67.
+    #[test]
+    fn a_send_in_fragments_is_refused_with_st2110_10_strict() {
+        for (spec, fragments) in [
+            ("anyway", true),
+            ("aes67=strict", true),
+            ("strict", false),
+            ("st2110-10=strict", false),
+            ("st2110-31=strict", false),
+        ] {
+            let c = chosen(Some(spec), false, Flags::default()).unwrap();
+            assert_eq!(c.fragments, fragments, "{spec}");
+        }
+        assert!(chosen(None, false, Flags::default()).unwrap().fragments);
+        let spec = "strict,st2110-10.fragments=on";
+        assert!(
+            chosen(Some(spec), false, Flags::default())
+                .unwrap()
+                .fragments
+        );
+    }
+
     #[test]
     fn one_departure_back_on_under_strict() {
         let c = chosen(Some("strict,ptp.serve-hold=on"), false, Flags::default()).unwrap();
-        let expected = Election::new(false, true, false)
-            .with_foreign_window_floor(Some(false))
-            .with_sync_needed(false);
+        let mut expected = Election::STANDARD;
+        expected.serve_hold = true;
         assert_eq!(c.election, expected, "strict but for the one row");
         assert!(c.status_line().contains("active: ptp.serve-hold"));
+    }
+
+    /// The four rows of IEEE 1588 that strict turns off since the release
+    /// after 0.1.0-beta.10, each back on by itself; none is said to stay
+    /// under strict.
+    #[test]
+    fn strict_deletes_records_and_counts_its_own_intervals() {
+        let of = |e: Election| {
+            [
+                ("ptp.records-kept", e.keeps_records),
+                ("ptp.stated-interval", e.stated_interval),
+                ("ptp.listen-floor", e.listen_floor),
+                ("ptp.first-delay-req", e.early_delay_req),
+            ]
+        };
+        for spec in ["strict", "ptp=strict", "st2059-2=strict"] {
+            let c = chosen(Some(spec), false, Flags::default()).unwrap();
+            let line = c.status_line();
+            for (name, on) in of(c.election) {
+                assert!(!on, "{spec}: {name}");
+                assert!(!line.contains(name), "{line}");
+            }
+        }
+        for (row, _) in of(Election::ANYWAY) {
+            let spec = format!("strict,{row}=on");
+            let c = chosen(Some(&spec), false, Flags::default()).unwrap();
+            for (name, on) in of(c.election) {
+                assert_eq!(on, name == row, "{spec}: {name}");
+            }
+        }
+        let c = chosen(None, false, Flags::default()).unwrap();
+        assert!(of(c.election).iter().all(|(_, on)| *on));
     }
 
     /// PTP is strict too when a standard that builds on it is.

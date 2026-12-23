@@ -714,6 +714,26 @@ impl Accountant {
         self.last_audio = Some(media);
     }
 
+    /// The stream frame last played as audio.
+    #[cfg(test)]
+    pub(crate) fn last_audio(&self) -> Option<u32> {
+        self.last_audio
+    }
+
+    /// [`Accountant::audio`] for `frames` in a row, the last of them made
+    /// from stream frame `last`: the same counts, in one step. Only with no
+    /// silence under way: false, with nothing counted, if one is.
+    pub(crate) fn audio_run(&mut self, frames: u64, last: u32) -> bool {
+        if self.in_silence() {
+            return false;
+        }
+        self.delivered += frames;
+        self.audio += frames;
+        self.played_audio = true;
+        self.last_audio = Some(last);
+        true
+    }
+
     /// Whether a run of silence is under way.
     pub(crate) fn in_silence(&self) -> bool {
         self.open.is_some()

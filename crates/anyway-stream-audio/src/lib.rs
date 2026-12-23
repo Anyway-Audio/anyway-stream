@@ -30,7 +30,9 @@ pub mod pace;
 
 use pace::{Direction, Pacer};
 
-pub use mixer::{feed_state, FeedConfig, FeedId, FeedState, Mixer, MixerCommand, MAX_FEEDS};
+pub use mixer::{
+    feed_state, FeedConfig, FeedId, FeedSet, FeedState, Mixer, MixerCommand, MAX_FEEDS,
+};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 

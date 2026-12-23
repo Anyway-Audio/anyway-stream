@@ -11,6 +11,283 @@ and Anyway Card (the sound cards) on 2026-12-17. Entries below this note
 that name `paradiso`, `paradiso-proto` and the other old names were written
 under them and stay as written.
 
+## Unreleased
+
+## Anyway Stream 0.1.0-beta.11 (2026-12-23)
+
+`anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge` and
+`anyway-cli` 0.1.0-beta.11. The Mac card crates stay at
+`anyway-card-layout` 0.1.0-alpha.6 and `anyway-card` 0.1.0-alpha.7. This
+release requires Anyway Base's 0.1.0-beta.12 of its crates, or any later
+0.1.
+
+What is in it:
+
+- Sound passed on: a received stream's channels can be sent on as they
+  arrive (relay on lanes).
+- Only the channels that are used take memory, and a channel that is let go
+  of gives its memory back.
+- Playing a stream takes a quarter to a half of the processor time, with
+  the same bits.
+- Channels can be added or let go of while a stream plays, with nothing
+  allocated or waited for on the receive and play threads, and a playout
+  delay comes down without a gap.
+- Security: answers of a DNS server are checked by number and question, and
+  a forged ICMP message can no longer make a stream go in fragments.
+- More of IEEE 1588 and ST 2059-2.
+
+Moving from 0.1.0-beta.10:
+
+- **Breaking** (library, `anyway-stream`): `log_min_pdelay_req_interval` of
+  `PtpConfig` and `ClockConfig` is an `Option<i8>`, `None` for the profile's
+  default. Change `-3` to `Some(-3)` where you set it, and `None` where you
+  want the profile's own rate (see the entry on IEEE 1588 and ST 2059-2).
+  It is the only entry marked Breaking in this release, and `cargo
+  semver-checks` against 0.1.0-beta.10 reports no break at all (it did not
+  flag this one). `RavennaEvent` is `#[non_exhaustive]`, so its new
+  variants (`ServerUnreachable`, `ServerReachable`) are no break.
+- Under ST 2059-2 with peer delay, Pdelay_Reqs go 8 times a second by
+  default where they went once; set `log_min_pdelay_req_interval` to change
+  it.
+- Streams are sent with the DF bit not set by default now: a router may cut
+  a packet its next link does not take, where it used to drop it. Read the
+  Security entry on fragments below.
+
+### Changed: playing a stream takes a quarter to a half of the processor time
+
+`anyway-stream` (the resampler, so capturing from a sound card too) and
+`anyway-stream-audio` (the mixer).
+
+- The audio is the same to the bit (but for the payload of a NaN), and so
+  are the counts: tests compare it with the loops of before, which they keep.
+- 31 stereo streams played to 32 outputs take 0.78 ms of each 10 ms block,
+  2.96 ms before; one of 8 channels takes 28 us where it took 86. Measured
+  on x86-64 (AMD Ryzen AI 5 340, Fedora, an ordinary release build, the
+  fastest 2 % of the blocks, best of 5 rounds, the machine at a load of 5 to
+  8 on 12 threads), with the card 40 ppm off the network.
+- How much is saved depends on the processor: on an Intel Xeon W-1290P a
+  stream of 1 to 8 channels takes 40 to 48 % of what it did (2 channels: 33
+  us of each 10 ms block, 81 before). ARM is not measured yet.
+- A feed that plays more than 8 channels of one stream costs about what it
+  did.
+
+### Security: answers of a DNS server are checked
+
+`anyway-stream` and `anyway` (`--dns-domain`: RAVENNA sessions found through
+a DNS server; browsing by multicast DNS is not concerned).
+
+- The questions were numbered 1, 2, 3, and of an answer about a service or an
+  address the number was not looked at. Somebody who could send packets in
+  the DNS server's name and guess the port could so put sessions, and the
+  address their description is fetched from, into the list.
+- Each question has a random number now, and goes out from a port of its own.
+  An answer is taken once, within 2 s (3 s over TCP), by that number and the
+  question it repeats, and only from the server that was asked, as before.
+- An answer is believed about what was asked and nothing else. One about a
+  session could say where another is, or add one that the list does not have.
+  What a server adds of its own accord is asked for now.
+- One question about a name is open at a time, and at most 16 in all; one
+  that is not answered is asked again after 2 s, 1 s before.
+- No way to the server is said now (`RavennaEvent::ServerUnreachable`, then
+  `ServerReachable`; `Browser::ravenna_unavailable`; the command line prints
+  it once). As before, the browser starts without one and goes on asking, so
+  that a computer that starts before its network finds its streams later.
+- DNSSEC is not checked: somebody who sees the questions can still forge the
+  answers.
+
+### Fixed: old audio after a restart
+
+- `anyway-stream`: after a sender restarted and went on at the same
+  timestamps, a late packet from before its first could make up to one
+  packet of the old stream's audio readable, on the same channels (44
+  frames in the case found). It now reads as lost.
+
+### Added: only the channels that are used
+
+- `anyway-stream`: a received stream may keep only the channels a program
+  uses, and takes memory for these only: `ReceiveOptions::used` at the
+  start, `ReceiveSession::use_channels` while it plays (`ReceiverConfig::used`
+  and `Receiver::channels`, `ring::ring_of` and `RingChannels` below it).
+  The others read as silence. A channel added is silence until the next
+  packet, which is no loss; the ones already kept play on untouched. **The
+  default is every channel, as before.**
+- The memory of a channel no longer used goes to one added in the same
+  call, or is given back while the stream plays, by the thread that asked:
+  the threads that receive and play neither allocate, free nor wait for
+  it. `ReceiveSession::buffer_bytes` (`RingChannels::bytes`) says what a
+  stream takes.
+- `ring::set_buffer_limit` bounds what all receive buffers of the program
+  take together, `ring::buffer_bytes` says what they take. Past the limit a
+  stream or a channel is refused, with the numbers, and nothing changes.
+  Not bounded unless set. `Receiver::try_new` says why where
+  `Receiver::new` panics.
+- `anyway-stream-audio`: a feed reads and resamples only the stream channels
+  its map plays, and takes memory for these only; what is heard is the same,
+  bit for bit. `RingReader::of_channels` is a reader of some channels.
+- `discovery::DirectoryLimits`, with `Directory::set_limits` and
+  `Browser::limit_announcements`: a program with little memory holds fewer
+  SAP sessions than the 1,024 (and 4 MiB) that stay the default.
+- Every stream played at the same rates reads one resampling table: 256 KiB
+  less for each stream after the first.
+
+### Added: a received stream's channels sent on
+
+- `anyway-stream`, the new module `relay`: `ReceiveSession::tap` gives a
+  channel of a stream being received, and `relay` a source for a
+  `SendSession` that carries up to 8 of them. Each sample leaves with the
+  bits it came with and its own timestamp plus a fixed shift (1 to 500 ms).
+  Nothing is converted, so both streams have to be at 48 kHz and timed by
+  one PTP leader; a tap is refused for a stream not timed by PTP.
+- The routes can change while it sends (`RelayControl::set`): a channel
+  that changes fades over one packet, the others are untouched. On the
+  send thread nothing is allocated, freed or waited for.
+- Audio that is not there is silence with a ramp of 1 ms either side. A
+  stream that brings nothing new for longer than the shift and 100 ms is
+  not read again until something new comes, and a new tap is silent until
+  its source brings something (a packet time at most while it runs).
+- A tap keeps its channel in the receive buffer for as long as it lives,
+  whatever `ReceiveSession::use_channels` says: a program need not count
+  what it sends on among what it uses. One not kept yet takes memory, and
+  the tap is refused if there is none (`TapError::NoRoom`).
+- `PacketSource::format` names the only format a source can fill (`None`
+  by default), and `SendSession::accepts` refuses one that does not fit.
+  `send_next` sends silence for it, and a link refuses it when opened.
+- `RelayCounts` says, for each channel, what was sent with its audio, what
+  came too late for the shift, and what was lost.
+- No command uses it yet. Tested on loopback only.
+
+### Added: a probe for how soon a sound card hands over its input
+
+- `cargo run --release -p anyway-stream-audio --example capture_margin`:
+  for an input named by its id, at each block size asked for, how old a
+  block's first frame is when the card hands it over. That is what a
+  capture delay has to cover. It keeps no audio.
+
+### Fixed: two feeds that start at once on one output no longer swell
+
+`anyway-stream-audio`, the mixer.
+
+- Two feeds that began to sound in the same block on an output another feed
+  was playing (two map changes of one stream in quick succession, or after a
+  block the card missed) raised it by up to 1.9 dB for 10 ms. The first of
+  the two is now silent there at once, and the second alone takes over.
+
+### Security: nobody on the network can make a stream go in fragments (Linux)
+
+`anyway-stream`, and so `send` and `card`.
+
+- With the DF bit no longer set by default, a router may cut a packet its
+  next link does not take, where it used to drop it.
+- Linux believed a message that says a link on the way takes less (ICMP
+  type 3, code 4) from anybody who named the stream's addresses and ports:
+  for ten minutes every larger packet went in fragments, which many
+  receivers ignore, of that stream and of new ones to the same place. The
+  sends now go by their own interface's MTU and by nothing else, on every
+  setting. **So a stream does not stop at such a message**, which AES67-2023
+  6.1.2 says a sender should: nobody on the network may stop a show.
+- macOS and Windows: what they make of such a message has not been tried,
+  and we know of no setting there against it for a stream that may go in
+  fragments.
+
+### Fixed: PTP messages from before a sleep could be missed on Windows
+
+- After a sleep the PTP clock throws away what was queued before it. On
+  Windows it asked how many bytes were waiting (`FIONREAD`), which said 0
+  while messages were there, for 5 of 150 runs of its test on a real Windows
+  11 machine; those were then read as new. It asks `WSAPoll` now: 590 runs,
+  none missed.
+
+### Added: no fragments under strict, and the time looked at as a packet leaves
+
+`anyway-stream`, `anyway-card-bridge` and the `anyway` command.
+
+- **A stream too large for its interface is said** (`send` and `card`): a
+  warning names the interface, its MTU and what would fit, a shorter packet
+  time or fewer channels. It was sent in fragments with nothing said, and
+  many receivers ignore those (AES67 lets them). As for a VPN with an MTU
+  of 1,420 and a stream of 80 channels in 125 µs packets.
+- **With `--conformance strict` such a stream is refused** (SMPTE ST
+  2110-10 clause 6.3), and on Linux and Windows no router cuts its packets
+  either (DF). `SendConfig::fragments` and `SendSpec::fragments`, on by
+  default; `SendError::TooLarge`.
+- Strict looks at the time again as a packet leaves, not only when its
+  thread wakes: one held up while it was made is skipped when it is past
+  AES67 7.5's limit. After one it goes on from three quarters of the limit
+  back, not from the limit itself, so that the next wake is not late too.
+
+### Added: the AES3 channel group
+
+- A channel order can have `AES3`, the group SMPTE ST 2110-31 adds for one
+  AES3 signal, PCM or not, on an AM824 stream; on any other it is refused.
+  It was refused on every stream, and a description that had it was read
+  as having no channel order. Needs Anyway Base 0.1.0-beta.12.
+
+### Added: closer to IEEE 1588 and SMPTE ST 2059-2
+
+`anyway-stream` and the `anyway` command. Without
+`--conformance strict` three things change: the leap second, `--grandmaster`
+under IEEE 1588's own profiles, and the Pdelay_Req interval under ST 2059-2.
+
+- **priority2 can be set** (IEEE 1588-2019 7.6.2.4): `--priority2`, 0 to
+  255, 128 by default (`PtpConfig::priority2`).
+- **`--grandmaster` under `--ptp-profile 1588-e2e` or `1588-p2p` announces
+  priority1 128**, the profiles' default (I.3.2, I.4.2), unless
+  `--priority1` is given. It announced 250. Under `aes67` it stays 250.
+  **So it now leads a Dante unit**, which announces 249 in AES67 mode and
+  led it before.
+- **A leap second is announced ahead** (9.4): when this machine's time
+  service or leap second list knows of one, a clock serving its own time
+  says so from 12 h before, and changes its UTC offset at that midnight.
+  One is believed for 30 June and 31 December only, also when a lost
+  grandmaster announced it, and not against a leap second list that has
+  not expired: one NTP server that is wrong makes none. Where the sources
+  conflict, no leap second is announced and the UTC offset is not
+  announced as valid. While a lost grandmaster's time is carried on and only
+  this machine knows of the leap second, the offset changes up to 60 s
+  late. Tested in simulation; no clock has been taken through a real one.
+- **Strict keeps to four more clauses.** With `--conformance strict` or
+  `ptp=strict`: masters weighed and not chosen are forgotten and a full
+  list takes no new one (9.3.2.3, 9.5.3); time-outs count this clock's own
+  Announce interval, not the master's (17.8 is off, I.3.3), so every clock
+  of the domain must have the same one; a clock that starts listens for its
+  receipt time-out, not 6 s at least (9.2.6.12); and a master that allows
+  few Delay_Reqs gets no more before a path delay is known (9.5.11.2). Each
+  is switched by itself, as `strict,ptp.records-kept=on`.
+  **What it costs:** when a master goes, the next one has to qualify again,
+  and a flood of made-up masters can keep a real one out while it lasts.
+  **Beside a better grandmaster that announces less often than this clock
+  expects, a strict clock flaps**: it loses it, serves, and yields again
+  (62 changes in 500 s beside one that announces every 8 s, simulated). The
+  standard has it so; a warning says when a grandmaster's interval is
+  another (`PtpEvent::AnnounceIntervalDiffers`).
+- **ST 2059-2's values can be set over their ranges** (6.5.2):
+  `--ptp-announce-interval` -3 to 1, `--ptp-sync-interval` -7 to -1, and
+  `--priority1` and `--priority2` for a clock that only follows.
+- **Under ST 2059-2 with peer delay, Pdelay_Reqs go at the Sync interval**
+  (8 a second) by default, and can be set from there to 32 times slower.
+  They went once a second.
+- **Breaking** (library): `log_min_pdelay_req_interval` of `PtpConfig` and
+  `ClockConfig` is an `Option<i8>`, `None` for the profile's default.
+
+### Added: a playout delay that comes down without a gap
+
+`anyway-stream` and `anyway-stream-audio`. No default changes, and no
+command uses it yet.
+
+- `Playout::glide` changes a playout's delay by reading 0.05 % fast or
+  slow, 1 ms in 2 s: no gap, no jump, and under a cent of pitch. Until now
+  every change was a restart, which is heard. `PlayoutStats::glide_frames`
+  says how much is left.
+- `LinkOffset::lower_network` shortens an automatic link offset, but never
+  below what the card has needed and 2 ms, nor below how late packets are
+  known to run and 5 ms.
+- `MixerCommand::LowerNetwork` does both for a set of feeds that are
+  playing (`FeedSet`): all come down by the same time, the most that every
+  one can, and stay in step on the way.
+- A delay that proves too short is still raised at once, with a restart. A
+  raise during a glide that the delay of the moment covers only moves the
+  glide's end.
+
 ## Anyway Stream 0.1.0-beta.10 (2026-12-23)
 
 `anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge` and

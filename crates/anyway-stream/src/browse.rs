@@ -14,7 +14,7 @@ use anyway_stream_proto::sap;
 use anyway_stream_proto::sdp::{LeftOut, Sdp, StreamInfo};
 use anyway_stream_proto::text::shown;
 
-use crate::discovery::{named_exactly, named_like, Directory, Event, Session};
+use crate::discovery::{named_exactly, named_like, Directory, DirectoryLimits, Event, Session};
 use crate::link::Membership;
 use crate::media_clock::MediaClockKind;
 use crate::net::{self, local_now_ns};
@@ -279,7 +279,17 @@ impl Browser {
         })
     }
 
-    /// Why RAVENNA sessions are not being looked for, when SAP still is.
+    /// Holds at most `limits` of what is announced over SAP from now on
+    /// ([`Directory::set_limits`]): for a program with little memory, right
+    /// after [`Browser::start`].
+    pub fn limit_announcements(&mut self, limits: DirectoryLimits) {
+        self.directory.set_limits(limits);
+    }
+
+    /// Why RAVENNA sessions are not being looked for now: the multicast DNS
+    /// browser could not start (SAP still is looked for), or there is no way
+    /// to the DNS server. The latter may change with each
+    /// [`Browser::poll`]: it is asked again until it can be.
     pub fn ravenna_unavailable(&self) -> Option<&str> {
         self.ravenna_unavailable.as_deref()
     }
@@ -354,6 +364,12 @@ impl Browser {
                     events.push(StreamEvent::ravenna_lost(&name, address));
                 }
             }
+            RavennaEvent::ServerUnreachable { server, error } => {
+                self.ravenna_unavailable = Some(format!(
+                    "the DNS server {server} cannot be reached ({error}); it is asked again"
+                ));
+            }
+            RavennaEvent::ServerReachable { .. } => self.ravenna_unavailable = None,
         }
     }
 

@@ -177,6 +177,10 @@ const KI: f64 = OMEGA * OMEGA;
 const SMOOTHING_S: f64 = 0.25;
 /// Largest rate correction: far beyond any real clock difference.
 const MAX_CORRECTION: f64 = 1000e-6;
+/// How much faster or slower than the stream a playout reads while it
+/// changes its delay without a gap ([`Playout::glide`]): 0.05 %, 1 ms in
+/// 2 s and under a cent of pitch.
+pub const GLIDE_RATE: f64 = 500e-6;
 /// An error this large is a discontinuity, not drift: jump instead of slew.
 const RESYNC_S: f64 = 0.05;
 /// An error this large is more than callback timing noise (under 1 ms
@@ -205,6 +209,10 @@ pub struct PlayoutStats {
     pub correction_ppm: f64,
     /// Runs of lost audio played, each faded at its edges.
     pub gaps: u64,
+    /// Stream frames still to go of a change of delay without a gap
+    /// ([`Playout::glide`]): positive while the delay is still longer than
+    /// it will be. In neither of the figures above.
+    pub glide_frames: f64,
 }
 
 /// Which rule made a playout jump to its target (a counted resync).
@@ -334,6 +342,9 @@ pub struct Playout {
     position: Option<(u32, f64)>,
     integral: f64,
     smoothed_error_s: f64,
+    /// Stream frames the target is ahead of where the read position is to
+    /// be now (see [`Playout::glide`]).
+    glide: f64,
     /// Blocks in a row whose error was beyond [`STEP_S`].
     off_blocks: u32,
     block: Vec<f32>,
@@ -407,7 +418,7 @@ impl Playout {
         // The most frames the kernel reads for a block: its frames at the
         // fastest steered rate, a frame for the fraction, and the reach;
         // and the source frames and each stage's frames behind them.
-        let step = rate / device_rate as f64 * (1.0 + MAX_CORRECTION);
+        let step = rate / device_rate as f64 * (1.0 + MAX_CORRECTION + GLIDE_RATE);
         let kernel_frames = (max_block as f64 * step).ceil() as usize + 1 + TAPS;
         let needed = factor as usize * (kernel_frames - 1) + 2 * delay + 1;
         let source = needed.max(RESERVED_FRAMES);
@@ -449,6 +460,7 @@ impl Playout {
             position: None,
             integral: 0.0,
             smoothed_error_s: 0.0,
+            glide: 0.0,
             off_blocks: 0,
             // Room for any block a sound card is likely to ask for, so
             // that rendering does not have to ask for memory.
@@ -589,6 +601,22 @@ impl Playout {
         self.cache_usable = false;
     }
 
+    /// Says that the targets from the next block on are `frames` stream
+    /// frames later than they would have been (earlier, if negative): a
+    /// delay made that much shorter (longer). The read position goes there
+    /// by reading [`GLIDE_RATE`] fast (slow), 2 s for each millisecond, with
+    /// no gap and no jump; the correction for the card's clock goes on
+    /// beside it, undisturbed. Changes under way add up.
+    ///
+    /// Not for a delay that is too short already: audio is missing until it
+    /// has grown, which [`Playout::restart`] does at once. A restart, a
+    /// resync or a jump goes straight to the target and ends the glide.
+    /// [`PlayoutStats::glide_frames`] is what is left of it.
+    pub fn glide(&mut self, frames: i32) {
+        self.glide += f64::from(frames);
+        self.stats.glide_frames = self.glide;
+    }
+
     /// The stream position of the next frame to be produced.
     pub fn position(&self) -> Option<(u32, f64)> {
         self.position
@@ -651,9 +679,12 @@ impl Playout {
         self.accountant
             .set_arrived_late(source.arrived_late_frames());
 
-        // How far the read position is from where it should be.
+        // How far the read position is from where it should be: where the
+        // target is, but for what is left of a glide.
+        let glide = self.glide;
         let error_s = self.position.map(|(whole, fraction)| {
-            (target.0.wrapping_sub(whole) as i32 as f64 + (target.1 - fraction)) / self.stream_rate
+            (target.0.wrapping_sub(whole) as i32 as f64 + (target.1 - fraction) - glide)
+                / self.stream_rate
         });
         self.off_blocks = match error_s {
             Some(error_s) if error_s.abs() > STEP_S => self.off_blocks + 1,
@@ -688,6 +719,7 @@ impl Playout {
                     });
                 }
                 self.off_blocks = 0;
+                self.glide = 0.0;
                 self.count_jump = false;
                 self.cache_usable = false;
                 self.accountant.jumped();
@@ -701,11 +733,17 @@ impl Playout {
             .clamp(-MAX_CORRECTION, MAX_CORRECTION);
         let correction =
             (KP * self.smoothed_error_s + self.integral).clamp(-MAX_CORRECTION, MAX_CORRECTION);
-        let step = self.stream_rate / self.device_rate * (1.0 + correction);
+        let nominal = self.stream_rate / self.device_rate;
+        // This block's part of a glide.
+        let most = GLIDE_RATE * nominal * frames as f64;
+        let part = self.glide.clamp(-most, most);
+        self.glide -= part;
+        let step = nominal * (1.0 + correction) + part / frames as f64;
         self.read(source, (whole, fraction), step, out, play_local_ns);
         self.accountant.publish();
         self.stats.error_frames = self.smoothed_error_s * self.stream_rate;
         self.stats.correction_ppm = correction * 1e6;
+        self.stats.glide_frames = self.glide;
     }
 
     /// Renders `out` from `source`, reading from `(whole, fraction)` at
@@ -862,27 +900,41 @@ impl Playout {
         }
 
         // What was played, frame by frame: each output frame is what the
-        // stream frame at (or just before) its read position was.
-        for index in 0..frames {
-            let at = fraction + index as f64 * step;
-            let base = at.floor() as usize;
-            let media = whole.wrapping_add(base as u32);
-            match self.marks[base + ahead_of_first] {
-                FrameState::Audio => {
-                    let arrivals = match self.accountant.open_range() {
-                        Some((from, end)) => source.arrivals(from, end.wrapping_sub(from)),
-                        None => None,
-                    };
-                    self.accountant.audio(media, arrivals);
-                }
-                _ => {
-                    // The time is wanted only by a run's first frame.
-                    let local_ns = match self.accountant.in_silence() {
-                        true => None,
-                        false => play_local_ns
-                            .map(|ns| ns + (index as f64 * 1e9 / self.device_rate).round() as i64),
-                    };
-                    self.accountant.silent(1, Some(media), local_ns);
+        // stream frame at (or just before) its read position was. Nearly
+        // every block is all audio, with no silence to end, and is counted
+        // in one step.
+        let last = (fraction + (frames - 1) as f64 * step).floor() as usize;
+        let read = &self.marks[ahead_of_first..=ahead_of_first + last];
+        let all_audio = read.iter().all(|mark| *mark == FrameState::Audio);
+        #[cfg(test)]
+        let all_audio = all_audio && !self.kernel.as_before;
+        let counted = all_audio
+            && self
+                .accountant
+                .audio_run(frames as u64, whole.wrapping_add(last as u32));
+        if !counted {
+            for index in 0..frames {
+                let at = fraction + index as f64 * step;
+                let base = at.floor() as usize;
+                let media = whole.wrapping_add(base as u32);
+                match self.marks[base + ahead_of_first] {
+                    FrameState::Audio => {
+                        let arrivals = match self.accountant.open_range() {
+                            Some((from, end)) => source.arrivals(from, end.wrapping_sub(from)),
+                            None => None,
+                        };
+                        self.accountant.audio(media, arrivals);
+                    }
+                    _ => {
+                        // The time is wanted only by a run's first frame.
+                        let local_ns = match self.accountant.in_silence() {
+                            true => None,
+                            false => play_local_ns.map(|ns| {
+                                ns + (index as f64 * 1e9 / self.device_rate).round() as i64
+                            }),
+                        };
+                        self.accountant.silent(1, Some(media), local_ns);
+                    }
                 }
             }
         }
@@ -1032,9 +1084,10 @@ fn ms_frames(ms: u32, sample_rate: u32) -> u32 {
 /// it), the block, and the network. When it does not, the frames a block
 /// needs have not arrived and part of every block is played as silence:
 /// a tone comes out chopped at the block rate. So the offset is raised as
-/// soon as the card's delay or late audio shows it is short, never lowered,
-/// and each raise asks the caller to [`Playout::restart`] once rather than
-/// play partial blocks.
+/// soon as the card's delay or late audio shows it is short, and each raise
+/// asks the caller to [`Playout::restart`] once rather than play partial
+/// blocks. It comes down only when told to ([`LinkOffset::lower_network`]),
+/// which needs no restart.
 #[derive(Debug, Clone)]
 pub struct LinkOffset {
     frames: u32,
@@ -1043,6 +1096,13 @@ pub struct LinkOffset {
     network: Option<u32>,
     settle_left: u32,
     settle_need: u32,
+    /// The most the card has needed, settling included.
+    card_most: u32,
+    /// Stream frames the delay is still longer than `frames` (shorter, if
+    /// negative) while a glide is under way: see [`LinkOffset::glide_left`].
+    gliding: i32,
+    /// What a raise adds to that glide, for the caller to take.
+    glide_more: i32,
     headroom: u32,
     ceiling: u32,
     raises: u32,
@@ -1147,6 +1207,9 @@ impl LinkOffset {
             network,
             settle_left: ms(SETTLE_MS),
             settle_need: 0,
+            card_most: 0,
+            gliding: 0,
+            glide_more: 0,
             headroom: ms(HEADROOM_MS),
             ceiling: ms(MAX_OFFSET_MS),
             raises: 0,
@@ -1165,7 +1228,8 @@ impl LinkOffset {
     }
 
     /// The offset now, in frames at the sample rate the [`LinkOffset`] was built
-    /// with. It is raised when the card cannot meet it, and never lowered.
+    /// with. It is raised when the card cannot meet it, and lowered only by
+    /// [`LinkOffset::lower_network`] and [`LinkOffset::discontinuity`].
     pub fn frames(&self) -> u32 {
         self.frames
     }
@@ -1180,6 +1244,7 @@ impl LinkOffset {
     /// frame, the block, and the resampler's reach ahead. `block_frames` is
     /// the block's length in stream frames.
     pub fn before_block(&mut self, card_frames: u32, block_frames: u32) -> OffsetStep {
+        self.card_most = self.card_most.max(card_frames);
         if self.settle_left > 0 {
             self.settle_need = self.settle_need.max(card_frames);
             self.settle_left = self.settle_left.saturating_sub(block_frames.max(1));
@@ -1198,13 +1263,19 @@ impl LinkOffset {
             self.frames = self.frames.min(self.ceiling);
             return OffsetStep::Play { raised: false };
         }
-        if card_frames + self.headroom > self.frames {
+        let enough = card_frames + self.headroom;
+        if enough > self.frames {
             let more = self.network.unwrap_or(self.headroom);
             return OffsetStep::Play {
-                raised: self.raise_to(card_frames + more),
+                raised: self.raise_to(card_frames + more, enough),
             };
         }
-        OffsetStep::Play { raised: false }
+        // On the way up, and the card can't wait for it.
+        let raised = self.gliding < 0 && enough > self.now();
+        if raised {
+            self.gliding = 0;
+        }
+        OffsetStep::Play { raised }
     }
 
     /// After each block: by how many frames the newest audio was ahead of
@@ -1272,7 +1343,10 @@ impl LinkOffset {
         }
         self.beyond_streak = 0;
         let before = self.frames;
-        let raised = self.raise_to(self.frames + late.worst + self.headroom);
+        // Late at the delay there is now, a glide's included: only a restart
+        // helps.
+        let needed = self.now().max(self.frames) + late.worst + self.headroom;
+        let raised = self.raise_to(needed, needed);
         if raised {
             self.last_late_raise = Some((before, 0));
         }
@@ -1331,7 +1405,83 @@ impl LinkOffset {
         self.network = Some(needed);
         // While the card is still being learned, the offset is yet to be
         // set and will take this into account.
-        self.settle_left == 0 && self.raise_to(self.settle_need + needed)
+        let enough = self.card_most + late_frames;
+        self.settle_left == 0 && self.raise_to(self.settle_need + needed, enough)
+    }
+
+    /// Allows the network `network_frames` from now on, if that makes the
+    /// offset shorter, and returns by how many frames it did: the caller
+    /// hands them to [`Playout::glide`], and the delay comes down with no
+    /// gap. Raises made for late audio come down with it. As
+    /// [`LinkOffset::can_lower`] by all it says.
+    pub fn lower_network(&mut self, network_frames: u32, late_frames: u32) -> u32 {
+        let down = self.can_lower(network_frames, late_frames);
+        self.lower_by(down);
+        if let Some(network) = self.network.filter(|_| self.settle_left > 0) {
+            self.network = Some(network.min(self.needed(network_frames, late_frames)));
+        }
+        down
+    }
+
+    /// By how many frames the offset could come down if the network were
+    /// allowed `network_frames`.
+    ///
+    /// It stays long enough for what is known: the most the card has
+    /// needed and 2 ms, and packets running `late_frames` late (as told to
+    /// [`LinkOffset::cover_network`]) and 5 ms. 0 while the card is still
+    /// being learned, and for a fixed offset ([`LinkOffset::fixed`]) or a
+    /// redundant one ([`LinkOffset::redundant`]).
+    pub fn can_lower(&self, network_frames: u32, late_frames: u32) -> u32 {
+        if self.network.is_none() || self.fixed_network || self.settle_left > 0 {
+            return 0;
+        }
+        let needed = self.needed(network_frames, late_frames);
+        let frames = self.card_most.saturating_add(needed);
+        self.frames.saturating_sub(frames)
+    }
+
+    fn needed(&self, network_frames: u32, late_frames: u32) -> u32 {
+        let needed = match late_frames {
+            0 => network_frames,
+            late => network_frames.max(late.saturating_add(self.spare)),
+        };
+        needed.max(self.headroom)
+    }
+
+    /// Lowers the offset by `frames`, no more than
+    /// [`LinkOffset::can_lower`] said: for feeds that come down together,
+    /// each by what all of them can. The caller hands them to
+    /// [`Playout::glide`]. Should the card or the network then need more,
+    /// it is raised as ever.
+    pub fn lower_by(&mut self, frames: u32) {
+        if frames == 0 {
+            return;
+        }
+        self.frames = self.frames.saturating_sub(frames);
+        let left = self.frames.saturating_sub(self.card_most);
+        self.network = self.network.map(|network| network.min(left));
+        self.gliding = self.gliding.saturating_add(frames as i32);
+        self.late = Late::default();
+        self.last_late_raise = None;
+    }
+
+    /// Told before each block how much of a glide is left
+    /// ([`PlayoutStats::glide_frames`]), so that a raise knows the delay
+    /// there is now. A raise that this delay already covers asks for no
+    /// restart: only the glide's end moves ([`LinkOffset::take_glide`]).
+    pub fn glide_left(&mut self, frames: f64) {
+        self.gliding = frames.floor() as i32;
+    }
+
+    /// What to hand to [`Playout::glide`] for a raise made during a glide
+    /// that asked for no restart; 0 for none.
+    pub fn take_glide(&mut self) -> i32 {
+        std::mem::take(&mut self.glide_more)
+    }
+
+    /// The delay now, a glide's part included.
+    fn now(&self) -> u32 {
+        self.frames.saturating_add_signed(self.gliding)
     }
 
     /// Told how the stream is timed now (see
@@ -1368,18 +1518,31 @@ impl LinkOffset {
         self.network = Some(needed);
         // While the card is still being learned, the offset is yet to be
         // set and will take this into account.
-        self.settle_left == 0 && self.raise_to(self.settle_need + needed)
+        let frames = self.settle_need + needed;
+        self.settle_left == 0 && self.raise_to(frames, frames)
     }
 
-    fn raise_to(&mut self, frames: u32) -> bool {
+    /// Raises the offset to `frames`, if that is more. Returns whether the
+    /// caller restarts for it: always, but for a raise made while the delay
+    /// glides and is still `enough`. Then only the end of the glide moves.
+    fn raise_to(&mut self, frames: u32, enough: u32) -> bool {
         // Any raise but one from late audio is kept for good.
         self.last_late_raise = None;
         let frames = frames.min(self.ceiling);
         if frames <= self.frames {
             return false;
         }
+        let more = (frames - self.frames) as i32;
+        let covered = self.gliding != 0 && self.now() >= enough;
         self.frames = frames;
         self.raises += 1;
+        if covered {
+            self.gliding -= more;
+            self.glide_more -= more;
+            return false;
+        }
+        self.gliding = 0;
+        self.glide_more = 0;
         true
     }
 }
@@ -1387,6 +1550,84 @@ impl LinkOffset {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a whole playout gives, with its counts, against the loops of
+    /// before (one sum at a time, each frame noted by itself): random
+    /// audio with losses and stalls, at every rate a stream or a card runs
+    /// at, 1 to 9 channels, blocks of 48 to 480 frames, a card off by up
+    /// to 100 ppm.
+    #[test]
+    fn a_playout_gives_the_bits_and_the_counts_of_the_loops_before() {
+        let mut random = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            random >> 11
+        };
+        let rates = [
+            16_000, 32_000, 44_100, 48_000, 88_200, 96_000, 176_400, 192_000,
+        ];
+        let (mut audio, mut silent, mut gaps) = (0, 0, 0);
+        for (pair, (from, to)) in rates
+            .iter()
+            .flat_map(|from| rates.iter().map(move |to| (*from, *to)))
+            .enumerate()
+        {
+            for channels in [1 + pair % 9, 1 + (pair + 4) % 9, 2] {
+                let (mut writer, reader) = crate::ring::ring(channels, from as usize / 2);
+                let mut now = Playout::new(channels, from, to);
+                let mut then = Playout::new(channels, from, to);
+                then.kernel.as_before = true;
+                let (mut one, mut two) = (reader.clone(), reader);
+                let ppm = next() as f64 % 200.0 - 100.0;
+                let ratio = from as f64 / to as f64 * (1.0 + ppm * 1e-6);
+                let (mut wrote, mut at) = (0u32, from as f64 / 100.0);
+                for block in 0..24 {
+                    let frames = 48 + (next() % 433) as usize;
+                    // Some blocks come before what they play has.
+                    let ahead = match next() % 8 {
+                        0 => 0.0,
+                        _ => from as f64 / 50.0,
+                    };
+                    while f64::from(wrote) < at + frames as f64 * ratio + ahead {
+                        let packet: Vec<f32> = (0..48 * channels)
+                            .map(|_| (next() % (1 << 24)) as f32 / (1 << 23) as f32 - 1.0)
+                            .collect();
+                        if next() % 40 != 0 {
+                            writer.put(wrote, &packet);
+                        }
+                        wrote += 48;
+                    }
+                    let target = (at as u32, at.fract());
+                    let (mut a, mut b) =
+                        (vec![0f32; frames * channels], vec![9f32; frames * channels]);
+                    now.render_timed(&mut one, target, &mut a, block * 10_000_000);
+                    then.render_timed(&mut two, target, &mut b, block * 10_000_000);
+                    let same = a.iter().zip(&b).all(|(a, b)| a.to_bits() == b.to_bits());
+                    let what = format!("{from} to {to}, {channels} channels, block {block}");
+                    assert!(same, "other bits: {what}");
+                    assert_eq!(now.position, then.position, "{what}");
+                    let last = |playout: &Playout| playout.accountant.last_audio();
+                    assert_eq!(last(&now), last(&then), "{what}");
+                    let said = |playout: &Playout| format!("{:?}", playout.stats());
+                    assert_eq!(said(&now), said(&then), "{what}");
+                    assert_eq!(now.delivery().counts(), then.delivery().counts(), "{what}");
+                    at += frames as f64 * ratio;
+                }
+                let counts = now.delivery().counts();
+                for index in 0..counts.runs {
+                    let (a, b) = (now.delivery().run(index), then.delivery().run(index));
+                    assert_eq!(a, b, "run {index}");
+                }
+                audio += counts.audio_frames;
+                silent += counts.silent_frames;
+                gaps += now.stats().gaps;
+            }
+        }
+        // The comparison met what it is for.
+        assert!(audio > 10 * silent && silent > 1_000 && gaps > 100);
+    }
 
     /// A ring of one channel at 1.0 from frame 0 to `end`, with the
     /// frames in `holes` (from, to) never written.
@@ -1399,6 +1640,170 @@ mod tests {
         }
         writer.put(at, &vec![1.0; (end - at) as usize]);
         reader
+    }
+
+    /// Plays a stream of 1 kHz whose clock runs `ppm` fast against the
+    /// card for `blocks` blocks of 480, its delay changed by `change`
+    /// frames at block 1,000, and gives the output with the stats and
+    /// position error (against the target, in frames) after each block.
+    fn gliding(rate: u32, ppm: f64, change: i32, blocks: usize) -> (Playout, Vec<f32>, Vec<f64>) {
+        struct Sine(f64);
+        impl FrameSource for Sine {
+            fn read_frames(&mut self, position: u32, out: &mut [f32]) {
+                for (i, s) in out.iter_mut().enumerate() {
+                    let at = f64::from(position.wrapping_add(i as u32)) / self.0;
+                    *s = (at * 1000.0 * std::f64::consts::TAU).sin() as f32 * 0.5;
+                }
+            }
+        }
+        let mut source = Sine(f64::from(rate));
+        let mut playout = Playout::new(1, rate, 48_000);
+        let (mut heard, mut errors) = (Vec::new(), Vec::new());
+        let per_block = 480.0 * f64::from(rate) / 48_000.0 * (1.0 + ppm * 1e-6);
+        let mut out = vec![0.0; 480];
+        for n in 0..blocks {
+            let mut at = 100_000.0 + n as f64 * per_block;
+            if n == 1_000 {
+                playout.glide(change);
+            }
+            if n >= 1_000 {
+                at += f64::from(change);
+            }
+            playout.render(&mut source, (at as u32, at.fract()), &mut out);
+            heard.extend_from_slice(&out);
+            let (whole, fraction) = playout.position().unwrap();
+            let next = at + per_block;
+            errors.push(next - f64::from(whole) - fraction);
+        }
+        (playout, heard, errors)
+    }
+
+    #[test]
+    fn a_delay_glides_to_its_new_length_without_a_gap_or_a_jump() {
+        for (rate, ppm, ms) in [
+            (48_000, 0.0, 5),
+            (48_000, 40.0, -5),
+            (44_100, -40.0, 5),
+            (96_000, 40.0, 5),
+        ] {
+            let change = ms * rate as i32 / 1000;
+            // 10 s to settle, 10 s for 5 ms, and 2 s after it.
+            let (playout, heard, errors) = gliding(rate, ppm, change, 2_200);
+            let case = format!("{rate} Hz, {ppm} ppm, {ms} ms");
+            assert_eq!(playout.stats().resyncs, 0, "{case}");
+            assert_eq!(playout.stats().glide_frames, 0.0, "{case}");
+            // Halfway there halfway through, and there at the end; the loop
+            // never saw it, so its error is what it was before.
+            let ms_of = |frames: f64| frames * 1000.0 / f64::from(rate);
+            let half = ms_of(errors[1_499] - errors[999]);
+            assert!((half - f64::from(ms) / 2.0).abs() < 0.02, "{case}: {half}");
+            let left = ms_of(errors[2_199]);
+            assert!(left.abs() < 0.02, "{case}: {left} ms off at the end");
+            let found = playout.stats().correction_ppm;
+            assert!((found - ppm).abs() < 2.0, "{case}: {found} ppm");
+            // A 1 kHz tone of 0.5 moves no more in a sample than it does at
+            // 0.06 % more than its pitch, throughout.
+            let most = 0.5 * std::f64::consts::TAU / 48.0 * 1.001;
+            for (n, pair) in heard[4_800..].windows(2).enumerate() {
+                let step = f64::from((pair[1] - pair[0]).abs());
+                assert!(step <= most, "{case}: a step of {step} at {n}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_restart_or_a_jump_ends_a_glide_at_the_target() {
+        let mut source = steady_ring(8_000, &[]);
+        let mut out = vec![0.0; 480];
+        for restart in [true, false] {
+            let mut playout = Playout::new(1, 48_000, 48_000);
+            playout.render(&mut source, (1_000, 0.0), &mut out);
+            playout.glide(240);
+            playout.render(&mut source, (1_720, 0.0), &mut out);
+            assert!(playout.stats().glide_frames > 239.0);
+            let to = if restart {
+                playout.restart();
+                2_200
+            } else {
+                // More than 50 ms on: the clock jumped.
+                6_000
+            };
+            playout.render(&mut source, (to, 0.0), &mut out);
+            assert_eq!(playout.position(), Some((to + 480, 0.0)));
+            assert_eq!(playout.stats().glide_frames, 0.0);
+        }
+    }
+
+    #[test]
+    fn an_offset_comes_down_when_told_to_and_never_below_what_is_needed() {
+        let settled = |mut offset: LinkOffset| {
+            for _ in 0..25 {
+                offset.before_block(752, 480);
+            }
+            offset
+        };
+        let mut offset = settled(LinkOffset::automatic(48_000, 480));
+        assert_eq!(offset.frames(), 752 + 480);
+        assert_eq!(offset.lower_network(144, 0), 336);
+        assert_eq!(offset.frames(), 752 + 144);
+        // Not up, whatever is asked, and it then stays put.
+        assert_eq!(offset.lower_network(960, 0), 0);
+        assert_eq!(
+            offset.before_block(752, 480),
+            OffsetStep::Play { raised: false }
+        );
+        assert_eq!(offset.frames(), 752 + 144);
+        // 2 ms over what the card needs, or its next block would raise it.
+        assert_eq!(offset.lower_network(0, 0), 48);
+        assert_eq!(
+            offset.before_block(752, 480),
+            OffsetStep::Play { raised: false }
+        );
+        // Late audio raises it as ever, and that can come down again.
+        offset.glide_left(0.0);
+        assert!((0..10).any(|_| offset.after_block(-480, 480, 480)));
+        assert_eq!(offset.frames(), 752 + 96 + 480 + 96);
+        assert_eq!(offset.lower_network(144, 0), 432 + 96);
+        assert_eq!(offset.frames(), 752 + 144);
+
+        // While it glides, a raise the delay still covers only moves the
+        // glide's end; one it doesn't restarts, and is never made from
+        // the end when there is more.
+        offset.glide_left(200.4);
+        assert_eq!(
+            offset.before_block(900, 480),
+            OffsetStep::Play { raised: false }
+        );
+        assert_eq!(offset.frames(), 900 + 96);
+        assert_eq!((offset.take_glide(), offset.take_glide()), (-100, 0));
+        offset.glide_left(52.0);
+        assert!((0..10).any(|_| offset.after_block(-480, 480, 480)));
+        assert_eq!(offset.frames(), 900 + 96 + 52 + 480 + 96);
+        assert_eq!(offset.take_glide(), 0);
+
+        // A card that needed more since it was learned.
+        let mut offset = settled(LinkOffset::automatic(48_000, 480));
+        offset.before_block(900, 480);
+        assert_eq!(offset.lower_network(144, 0), 1_232 - 900 - 144);
+
+        // Packets that run 8 ms late keep 13; told so again raises nothing.
+        let mut offset = settled(LinkOffset::told(48_000, 2_880));
+        assert_eq!(offset.lower_network(144, 384), 2_880 - 624);
+        assert!(!offset.cover_network(384));
+
+        // Before the card is learned, the allowance alone changes.
+        let mut offset = LinkOffset::automatic(48_000, 480);
+        assert_eq!(offset.lower_network(144, 0), 0);
+        assert_eq!(settled(offset).frames(), 752 + 144);
+
+        // One that was chosen, and one for two legs, stay.
+        for offset in [
+            LinkOffset::fixed(48_000, 2_400),
+            LinkOffset::redundant(48_000, 960, 48_000),
+        ] {
+            let mut offset = settled(offset);
+            assert_eq!(offset.lower_network(144, 0), 0);
+        }
     }
 
     #[test]
@@ -1740,6 +2145,7 @@ mod tests {
                 channels: 1,
                 sample_rate: RATE,
                 capacity_frames: 8192,
+                used: crate::ring::ChannelSet::ALL,
             });
             Stream {
                 reader: receiver.reader(),

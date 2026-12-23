@@ -8,12 +8,12 @@ Self-assessed: no outside body has tested or certified it. Clause numbers and st
 
 ## The claim
 
-- **As delivered:** Anyway Stream implements AES67-2023 (PTP on the IEEE 1588-2019 basis), with these departures: the 25 in force below, and 4 open requirements.
-- **Under `--conformance aes67=strict`:** Anyway Stream implements AES67-2023 (PTP on the IEEE 1588-2019 basis), with these departures: the 15 in force below, and 3 open requirements.
+- **As delivered:** Anyway Stream implements AES67-2023 (PTP on the IEEE 1588-2019 basis), with these departures: the 23 in force below, and 4 open requirements.
+- **Under `--conformance aes67=strict`:** Anyway Stream implements AES67-2023 (PTP on the IEEE 1588-2019 basis), with these departures: the 9 in force below, and 2 open requirements.
 - **Not claimed:** the media profile of Annex A. Statement 4.1-1 is not answered yes.
-- **Answers, as delivered:** 163 in all: 18 No, 4 Not verified, 5 Partial, 93 Yes, 10 information only, 33 n/a.
-- **Evidence, as delivered:** 54 distinct pieces (tests, CI steps, records). The most requirements that rest on one alone: 6; over 8 would leave them open.
-- **Checked for:** 0.1.0-beta.10
+- **Answers, as delivered:** 163 in all: 19 No, 2 Not verified, 4 Partial, 95 Yes, 10 information only, 33 n/a.
+- **Evidence, as delivered:** 58 distinct pieces (tests, CI steps, records). The most requirements that rest on one alone: 6; over 8 would leave them open.
+- **Checked for:** 0.1.0-beta.11
 - **PTP basis:** IEEE 1588-2019, as AES67-2023 4.0 allows.
 - **Covers:** `anyway send`, `anyway receive` and `anyway ptp`, and the library `anyway-stream` under them. `anyway card`, the virtual sound card, takes no other profile than the default one.
 - **Leaves out:** runs with no PTP (`receive --stream-clock`, `send --free-run`) and `anyway ptp sys`.
@@ -34,7 +34,7 @@ On as delivered.
 | `aes67.domain-mismatch` | AES67-2023 8.2 (row 8.2-4) (should) | a receiver joins the stream's PTP domain | does not connect | Works with no set-up | none | stays |
 | `aes67.rtcp` | AES67-2023 6.3 (row 6.3-11/12) (should) | no RTCP | RTCP per RFC 3550 clause 6 | Not built | none | stays |
 | `aes67.unicast-keepalive` | AES67-2023 6.3 (row 6.3-13) (should) | a unicast send goes on to a receiver that has gone | stops within 60 s | Not built | none | stays |
-| `aes67.late-burst` | AES67-2023 7.5 (row 7.5-5) (shall) | a sender woken late sends every packet that is due, up to 100 ms late | a packet later than 17 packet times, or 17 ms if less, is skipped | A receiver whose buffer is deep enough loses nothing; a skip is a gap for every one | --conformance | off |
+| `aes67.late-burst` | AES67-2023 7.5 (row 7.5-5) (shall); ST 2110-31:2022 5.6 (shall) | a sender woken late sends every packet that is due, up to 100 ms late | a packet later than 17 packet times, or 17 ms if less, is skipped | A receiver whose buffer is deep enough loses nothing; a skip is a gap for every one | --conformance | off |
 
 ### Departures from the standards it builds on
 
@@ -48,10 +48,10 @@ On as delivered, against a standard this one references.
 | `ptp.two-worse-announces` | IEEE 1588-2019 9.3.3 (shall) | takes over at the second worse Announce | takes over at the first | One bad Announce cannot move the network (ER 1009 5.11) | --conformance (each election row on its own) | off |
 | `ptp.manufacturer-identity` | IEEE 1588-2019 8.2.5.2 (shall) | manufacturerIdentity 00-00-00 | an OUI or a CID the manufacturer owns | None is owned, and an Administrator CID is not owned (IEEE 802-2024 8.4.4.1) | none | stays |
 | `ptp.sync-required` | IEEE 1588-2019 9.3.2.3 (shall); IEEE 1588-2019 9.3.3 (shall) | a better master that has qualified is followed at its first Sync, not before; one that announces and sends no Sync is left out for 10 to 60 s while another is known | every qualified master is weighed, and the state decision applies at once | A master with no Syncs gives no time, and the lock on the one before is kept | --conformance | off |
-| `ptp.records-kept` | IEEE 1588-2019 9.3.2.3 (shall); IEEE 1588-2019 9.5.3 (shall) | masters weighed and not chosen are remembered, 16 at most and for 64 s; when the master is lost the best of them is followed, and a new one takes the place of the oldest not yet qualified | the records not chosen are deleted, and an Announce from a new master is discarded when the list is full | The next best master is followed with no wait, and a flood of names does not fill the list for good | none | stays |
-| `ptp.stated-interval` | IEEE 1588-2019 I.3.3 (shall); IEEE 1588-2019 I.4.3 (shall); IEEE 1588-2019 9.2.6.12 (shall) | the receipt timeout and the foreign-master window are counted in the interval the master states: the option of 17.8, always on | the clock's own logAnnounceInterval, and the option off until asked for | A master at another rate is neither dropped early nor kept late | none | stays |
-| `ptp.listen-floor` | IEEE 1588-2019 9.2.6.12 (shall) | a clock that starts listens for 6 s at least before it serves | it serves when its receipt timeout expires | One lost Announce is not enough to serve beside a real master | none | stays |
-| `ptp.first-delay-req` | IEEE 1588-2019 9.5.11.2 (shall) | a Delay_Req every second until a first path delay is held, also to a master that allows fewer | no more often, on average, than the master allows | A lost first answer does not hold the lock up, for 32 s at the slowest | none | stays |
+| `ptp.records-kept` | IEEE 1588-2019 9.3.2.3 (shall); IEEE 1588-2019 9.5.3 (shall) | masters weighed and not chosen are remembered, 16 at most and for 64 s; when the master is lost the best of them is followed, and a new one takes the place of the oldest not yet qualified | the records not chosen are deleted, and an Announce from a new master is discarded when the list is full | The next best master is followed with no wait, and a flood of names does not fill the list for good | --conformance | off |
+| `ptp.stated-interval` | IEEE 1588-2019 I.3.3 (shall); IEEE 1588-2019 I.4.3 (shall); IEEE 1588-2019 9.2.6.12 (shall) | the receipt timeout and the foreign-master window are counted in the interval the master states: the option of 17.8, always on | the clock's own logAnnounceInterval, and the option off until asked for | A master at another rate is neither dropped early nor kept late | --conformance | off |
+| `ptp.listen-floor` | IEEE 1588-2019 9.2.6.12 (shall) | a clock that starts listens for 6 s at least before it serves | it serves when its receipt timeout expires | One lost Announce is not enough to serve beside a real master | --conformance | off |
+| `ptp.first-delay-req` | IEEE 1588-2019 9.5.11.2 (shall) | a Delay_Req every second until a first path delay is held, also to a master that allows fewer | no more often, on average, than the master allows | A lost first answer does not hold the lock up, for 32 s at the slowest | --conformance | off |
 | `ptp.management-read-only` | IEEE 1588-2019 8.1.4.4 (shall) | management messages read the data sets and set none of them | what can be configured can be written | ER 1009 5.14 and 5.15: no host on the network changes a clock over PTP | none | stays |
 
 ### Shortfalls
@@ -60,12 +60,10 @@ Not deliberate: not built yet, and no setting changes them.
 
 | Departure | Clause | Here | The standard | Reason | Switch | Under strict |
 |---|---|---|---|---|---|---|
-| `ptp.port-states` | IEEE 1588-2019 9.2.5 (row A2) | no PRE_MASTER, UNCALIBRATED or PASSIVE state | the full state machine | Not built | none | stays |
+| `ptp.port-states` | IEEE 1588-2019 9.2.5 (row A2) | no FAULTY and no DISABLED state: a port whose network is gone sends nothing and tries again; no PASSIVE state, which only a clock of class 1 to 127 needs (figure 33): no command makes one, and a program that uses the library can | the full state machine | Not built | none | stays |
 | `ptp.time-source` | IEEE 1588-2019 7.6.2.8 (row A27); IEEE 1588-2019 8.2.4.3 (row A29) | timeSource 0xA0 unless the program using the library says otherwise, also when NTP keeps the clock; currentUtcOffsetValid asks that NTP keeps it and, since phase 2, that the offset is known | taken from the real source | Not built | none | stays |
 | `aes67.gmid-eui64` | AES67-2023 3.19 (definition); AES67-2023 3.20 (definition) | the grandmaster ID is an ELI-48 plus two octets, not an EUI-64, from the release that retires ptp.clock-identity for the product | the grandmaster ID defined as an EUI-64 | AES67-2023 4.0 lets the 1588-2019 basis stand | none | stays |
 | `stream.card-profile` | AES67-2023 A.2.2 (shall); ST 2059-2:2021 6.5 | `card` refuses --aes67-defaults and ST 2059-2 | the strict profile offered | Not built | none | stays |
-| `ptp.leap-flags` | IEEE 1588-2019 9.4 (shall) | on its own time a clock says leap59 and leap61 FALSE; a leap second the system's time service knows of is not read | a leap second that is known is announced ahead | Not built | none | stays |
-| `ptp.priority2-fixed` | IEEE 1588-2019 7.6.2.4 (shall) | priority2 is 128 when serving, and cannot be set | any value from 0 to 255 | Not built | none | stays |
 
 ### Options that depart
 
@@ -94,7 +92,7 @@ The form has no statement for:
 ## Open requirements
 
 - Requirements that bind as delivered and are not answered yes on evidence: 4.0-1 (partial), 6.2-11 (no test shows it), 7.2.0-1 (no test shows it), 7.5-5 (partial).
-- Requirements that bind under strict and are not answered yes on evidence: 6.2-11 (no test shows it), 7.2.0-1 (no test shows it), 7.5-5 (partial).
+- Requirements that bind under strict and are not answered yes on evidence: 6.2-11 (no test shows it), 7.2.0-1 (no test shows it).
 
 ## Identification
 
@@ -102,7 +100,7 @@ The form has no statement for:
 |---|---|
 | Supplier | Anyway Audio |
 | Contact | https://github.com/Anyway-Audio/anyway-stream/issues |
-| Implementation and version | Anyway Stream 0.1.0-beta.10: the `anyway` command and the `anyway-stream` library |
+| Implementation and version | Anyway Stream 0.1.0-beta.11: the `anyway` command and the `anyway-stream` library |
 | Systems | Linux (x86-64, aarch64), macOS (Apple silicon), Windows |
 | Protocol | AES67-2023 |
 | Amendments to the form | none |
@@ -148,8 +146,8 @@ The form has no statement for:
 | 6.1-X1 | A sender does unicast, multicast or both | shall | Yes | Yes | test `a_stream_sent_to_a_unicast_address_arrives_bit_for_bit`; hardware: a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (`docs/hardware-results.md#tried-against-hardware`) | **both** |
 | 6.1-X2 | A receiver takes both | shall | Yes | Yes | test `a_unicast_stream_from_a_description_file_is_received_exactly`; hardware: a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (`docs/hardware-results.md#tried-against-hardware`) | Unicast on loopback only |
 | 6.1-2 | A receiver that cannot reassemble drops fragments | shall | n/a | n/a |  | The operating system reassembles |
-| 6.1-3 | A sender sets the DF bit | may | Not verified | Not verified |  | It is left to the operating system, and no capture has shown what goes out |
-| 6.1-4 | A sender stops when told that a datagram had to be fragmented and could not be (ICMP 3/4) | should | No | No |  | Not built. A media datagram is at most 1,480 bytes, under the usual 1,500 |
+| 6.1-3 | A sender sets the DF bit | may | No | No | CI step "PTP, RTP, SAP and IGMP over the pair" | By default it is off, so that a router with a smaller link does not drop the stream. `strict`, `st2110-10=strict` and the ST 2110 standards built on it set it, on Linux and Windows; `aes67=strict` by itself does not. Read off the wire on Linux |
+| 6.1-4 | A sender stops when told that a datagram had to be fragmented and could not be (ICMP 3/4) | should | No | No | CI step "Packets larger than a link takes" | On purpose, in every mode: anyone on the network can send that message, and none may stop a show. Tested on Linux with a real one and with forged ones: the stream goes on, whole. macOS and Windows not tried |
 | 6.1-5 | Multicast by RFC 1112 | shall | Yes | Yes | test `a_tone_sent_is_received`; hardware: a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (`docs/hardware-results.md#tried-against-hardware`) |  |
 | 6.1-10 | Every group in 239.0.0.0/8, sent and received | shall | Yes | Yes | test `streams_anywhere_in_239_slash_8_are_sent_and_received_exact` | Four groups across the range, its ends included; the code has no limit inside it |
 | 6.1-11 | The sender's destination can be set | shall | Yes | Yes | test `streams_anywhere_in_239_slash_8_are_sent_and_received_exact` | `send --dest` |
@@ -212,8 +210,8 @@ The form has no statement for:
 | Statement | Feature | Level | As delivered | Under strict | Evidence | Departures and notes |
 |---|---|---|---|---|---|---|
 | 7.2.0-1 | A sender keeps one packet time for a session | shall | Yes | Yes | code `crates/anyway-stream/src/send_session.rs`; **no test shows it** | It is fixed when the session starts, and nothing changes it |
-| 7.2.0-2 | A receiver follows a change of packet time in a session | may | Not verified | Not verified |  | Audio is placed by its timestamp whatever a packet's length; no test changes the length |
-| 7.2.0-3 | A receiver does not lean on the described packet time | should | Partial | Partial |  | Audio is placed by its timestamp. A missing ptime is read as 1 ms and sets margins; no test gives a wrong one |
+| 7.2.0-2 | A receiver follows a change of packet time in a session | may | Yes | Yes | test `a_change_of_packet_time_loses_nothing_when_timed_by_ptp` (CI step "PTP between two processes, on loopback"); test `a_change_of_packet_time_in_a_stream_loses_nothing` | Changed from packet to packet, 125 µs to 4 ms |
+| 7.2.0-3 | A receiver does not lean on the described packet time | should | Yes | Yes | test `a_wrong_packet_time_in_the_description_loses_nothing_when_timed_by_ptp` (CI step "PTP between two processes, on loopback"); test `a_wrong_packet_time_in_the_description_loses_nothing` | 1 ms said of a stream sent at 125 µs, and the other way round |
 | 7.2.0-5 | The documentation lists the packet times sent and received | shall | Yes | Yes | `docs/formats.md` |  |
 | 7.2.1-7 | 1 ms is taken whatever the settings | may | Yes | Yes | test `streams_at_48_khz_are_sent_and_received_exact`; hardware: a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (`docs/hardware-results.md#tried-against-hardware`) |  |
 | 7.2.1-8 | Several packet times at once | may | Yes | Yes | test `every_combination_of_table_3_is_received_exact` | **any: each stream runs on its own** |
@@ -247,7 +245,7 @@ The descriptors are written as G.2.2 gives them, and list what tests send and re
 | 7.5-2 | A receiver holds 20 packet times, or 20 ms if less | should | Yes | Yes | test `packets_20_packet_times_out_of_place_are_all_placed_when_timed_by_ptp` (CI step "PTP between two processes, on loopback"); test `packets_up_to_20_packet_times_out_of_place_at_125_us_are_all_placed` | As 7.5-1 |
 | 7.5-3 | The largest receive buffer | information | - | - |  | **500 ms behind PTP time; 1 s for a stream timed from its own packets** |
 | 7.5-4 | A sender keeps within 1 packet time | should | Partial | Partial |  | At 1 ms on Linux with real-time scheduling: 0.08 ms at worst in an hour. Not without it, and never measured at 125 µs on a quiet machine |
-| 7.5-5 | A sender is never late or early by more than 17 ms, or 17 packet times where that is less | shall | Partial | Partial | test `a_late_wake_is_a_burst_or_keeps_the_limit`; CI step "Sender timing at 125 µs" | `aes67.late-burst`. By default a sender woken late sends every packet that is due, up to 100 ms late. Skipping them instead is a gap at every receiver, and an ordinary computer would skip often: on Windows, with every processor busy and no real-time scheduling, 5,104 of 4,800,000 wakes for 125 µs packets came past the limit in ten minutes, about 8 a second, on a machine where other tests ran for part of the time (`docs/hardware-results.md#how-late-a-sending-thread-is-woken`). With real-time scheduling none did when loaded, and 43 of 4,800,000 did when idle. Under strict what is past the limit is skipped; the time is looked at just before a packet is made, not as it leaves. Tested at 125 µs, 1 ms and 4 ms |
+| 7.5-5 | A sender is never late or early by more than 17 ms, or 17 packet times where that is less | shall | Partial | Yes | test `a_late_wake_is_a_burst_or_keeps_the_limit`; test `a_packet_held_up_while_it_is_made_keeps_the_limit`; CI step "Sender timing at 125 µs" | `aes67.late-burst`. By default a sender woken late sends every packet that is due, up to 100 ms late. Skipping them instead is a gap at every receiver, and an ordinary computer would skip often: on Windows, with every processor busy and no real-time scheduling, 5,104 of 4,800,000 wakes for 125 µs packets came past the limit in ten minutes, about 8 a second, on a machine where other tests ran for part of the time (`docs/hardware-results.md#how-late-a-sending-thread-is-woken`). With real-time scheduling none did when loaded, and 43 of 4,800,000 did when idle. Under strict what is past the limit is skipped; the time is looked at when the thread wakes and again just before the packet is sent. Tested at 125 µs, 1 ms and 4 ms |
 | 7.5-6 | How far a sender's timing varies | information | - | - |  | **0.08 ms at worst in one hour (Linux, real-time scheduling, 1 ms); up to 12 ms on macOS** |
 
 ### G.3.6.1 Session description, general
@@ -408,7 +406,7 @@ These bind only where 4.1-1 is answered yes: as delivered they do not bind, unde
 | A.2.3-2 | Unicast negotiation (16.1) | may | No | No |  | Not built |
 | A.2.3-3 | Those options are off until asked for | shall | Yes | Yes | code `crates/anyway-stream/src/ordinary_clock.rs`; **no test shows it** | None is built |
 | A.2.3-4 | Management messages | shall | Yes | Yes | test `pmc_reads_a_serving_clock` (CI step "PTP management, against linuxptp's pmc"); test `null_management_set_and_command_are_answered_not_refused`; test `a_manager_on_any_port_gets_its_answer_on_that_port`; CI step "PTP management, against linuxptp's pmc" | `ptp.management-off`, `ptp.sys-no-management`. Data sets are read; nothing can be set but by a NULL_MANAGEMENT, which changes nothing. manufacturerIdentity is 00-00-00 (`ptp.manufacturer-identity`) |
-| A.2.3-5 | The best master clock algorithm is that of IEEE 1588-2008 9.3.2 | shall | Partial | Partial | test `under_strict_a_better_clock_takes_over_at_once` (CI step "PTP between two processes, on loopback"); test `figure_34_two_grandmasters_each_step_decides_in_order`; test `figure_35_steps_removed_more_than_one_apart`; test `an_announce_naming_this_clock_as_grandmaster_never_unseats_it` | `ptp.foreign-window-floor`, `ptp.follow-then-take-over`, `ptp.serve-hold`, `ptp.two-worse-announces`, `ptp.port-states`. Clocks are compared as 9.3.2 and 9.3.4 say in every mode. The departures are in when this clock acts on the result (9.3.3); under strict only the missing port states are left |
+| A.2.3-5 | The best master clock algorithm is that of IEEE 1588-2008 9.3.2 | shall | Partial | Yes | test `under_strict_a_better_clock_takes_over_at_once` (CI step "PTP between two processes, on loopback"); test `figure_34_two_grandmasters_each_step_decides_in_order`; test `figure_35_steps_removed_more_than_one_apart`; test `an_announce_naming_this_clock_as_grandmaster_never_unseats_it`; test `under_the_standard_election_a_master_not_chosen_leaves_no_record`; test `under_the_standard_election_a_clock_serves_when_its_master_is_lost` | `ptp.foreign-window-floor`, `ptp.follow-then-take-over`, `ptp.serve-hold`, `ptp.two-worse-announces`, `ptp.sync-required`, `ptp.records-kept`, `ptp.stated-interval`. Clocks are compared as 9.3.2 and 9.3.4 say in every mode. As delivered the departures are in which masters are kept and for how long, and in when this clock acts on the result (9.3.3). Under strict none of them is left; what a clock of class 1 to 127 would need is in [ptp.md](ptp.md), 9.3.3-a |
 | A.2.3-6 | Delay request-response by default | shall | Yes | Yes | test `the_delay_mechanism_is_the_profiles_unless_asked`; test `pmc_reads_a_serving_clock` (CI step "PTP management, against linuxptp's pmc") |  |
 | A.2.3-7 | Peer delay too | should | Yes | Yes | test `two_clocks_on_p2p_ports_lock_on_loopback` (CI step "PTP between two processes, on loopback"); CI step "PTP peer delay, against linuxptp's ptp4l" | `aes67.delay-mechanism-p2p` |
 

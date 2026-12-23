@@ -30,7 +30,7 @@ answer = "https://github.com/Anyway-Audio/anyway-stream/issues"
 
 [[identification]]
 item = "Implementation and version"
-answer = "Anyway Stream 0.1.0-beta.10: the `anyway` command and the `anyway-stream` library"
+answer = "Anyway Stream 0.1.0-beta.11: the `anyway` command and the `anyway-stream` library"
 
 [[identification]]
 item = "Systems"
@@ -183,11 +183,14 @@ id = "6.2.1-g"
 level = "shall"
 feature = "A sender is never early or late by more than 17 packet times, or 17 ms where that is less (AES67 7.5)"
 answer = "partial"
+strict = "yes"
 evidence = [
   "test:a_late_wake_is_a_burst_or_keeps_the_limit",
+  "test:a_packet_held_up_while_it_is_made_keeps_the_limit",
   "ci:Sender timing at 125 µs",
 ]
-note = "Kept while the sending thread is woken in time. Woken late, by default it sends every packet that is due, up to 100 ms late (`aes67.late-burst` in [aes67.md](aes67.md)). Strict skips what is past the limit; the time is looked at just before a packet is made, not as it leaves. Tested at 125 µs, 1 ms and 4 ms"
+departures = ["aes67.late-burst"]
+note = "Kept while the sending thread is woken in time. Woken late, by default it sends every packet that is due, up to 100 ms late. Strict skips what is past the limit, and looks at the time again just before it sends. Tested at 125 µs, 1 ms and 4 ms"
 
 [[section.statement]]
 id = "6.2.1-h"
@@ -216,8 +219,14 @@ note = "Up to 8,960 octets"
 id = "6.2.1-k"
 level = "shall"
 feature = "No IP fragment leaves the sender (ST 2110-10 6.3)"
-answer = "unverified"
-note = "The largest packet is 1,480 bytes with its IP header, which fits the usual 1,500. The interface's own limit is not checked, and no capture has shown it"
+answer = "partial"
+strict = "yes"
+evidence = [
+  "ci:Packets larger than a link takes",
+  "ci:PTP, RTP, SAP and IGMP over the pair",
+]
+departures = ["st2110-10.fragments"]
+note = "The largest packet, 1,480 bytes with its IP header, leaves a usual interface of 1,500 whole. One too large for its interface is refused under strict; by default it goes in fragments, with a warning that names what would fit. Tested on Linux"
 
 [[section]]
 clause = "6.2.2"

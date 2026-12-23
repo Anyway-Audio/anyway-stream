@@ -31,6 +31,28 @@ with the network threads through atomics, so it never waits on them.
 Sound cards with 16-, 24- or 32-bit integer samples work as well as float
 ones (tried on one 32-bit card on Linux; 16- and 24-bit by test only).
 
+A change of the delay is a restart: the read position jumps, and that is
+heard. A delay that is longer than it need be can come down without one
+(`LinkOffset::lower_network` and `Playout::glide`): the playout reads
+0.05 % fast until it is there, 1 ms in 2 s, which shifts the pitch by
+under a cent. The loop that follows the card's clock does not see it, so
+it keeps what it has learned. The other way is not used for a delay that
+has proved too short, as audio would be missing until it had grown. No
+command asks for either yet.
+
+Streams that arrive together, such as the channels of one desk sent as
+several streams, have to come down together. One command to the mixer
+names them all (`MixerCommand::LowerNetwork`): they come down by the same
+time, the most that every one of them can, in the same blocks, so they
+are in step at every moment of it. If one cannot come down, none does.
+Told one by one they would end apart, by milliseconds, as one stream's
+packets may need more time than another's. A delay raised later is raised
+for its own stream only, as before, and ends the step between them.
+A stream that is held meanwhile (its description awaited, its interface
+away, the machine asleep) goes straight to the new delay when it plays
+again, while the others are still on their way: until they are there, it
+is ahead of them by what is left.
+
 ## Receiving without PTP, and the media clock
 
 A stream can be received without PTP, which is what a laptop on Wi-Fi
@@ -169,6 +191,42 @@ Mac's sound card (`card`), whose audio left the program 3 ms before.
 A Dante adapter has played a stream sent from Linux, clean, with a peak
 latency of 1.3 ms in Dante Controller. No captured input has been tried
 with one, stamped either way, nor a send of the Mac's card.
+
+## Sending a received stream on
+
+The library can send channels of streams it receives as a stream of its
+own (`anyway_stream::relay`): a receiver subscribed to that one stream
+hears whatever it is made to carry. A sample received with a timestamp is
+sent with that timestamp plus a fixed shift, each counted from its own
+stream's media clock offset. Both streams follow one PTP leader, so
+nothing is resampled and a sample keeps its bits.
+
+The shift is what the received packets are given to arrive. A packet is
+needed when the packet that carries its last sample on is due, so a
+source whose packets come 3 ms after their timestamps needs a shift of 3
+ms, wherever its packets start. What was not there in time is silence and
+is counted as late, apart from what never came. A silence begins with a
+ramp down from the last sample and ends with a ramp up over the first
+audio after it, 1 ms each.
+
+A change of what a channel carries is a straight fade over one packet
+(1 ms) from the old to the new. The stream sent has to have the relay's
+channels and 48 kHz, or it is silence (`SendSession::accepts` says so
+beforehand). A stream that stops, loses PTP or is held
+for its timestamps is silence on its channels, and the stream sent goes
+on.
+
+A received stream may keep only the channels that are used. A channel that
+is sent on is kept for as long as it is, by the relay's own hold on it, so
+what a program says it plays need not name it.
+One that was not kept has no audio from before, so a route to it begins
+with silence for the length of the shift, unless it is asked for that long
+ahead.
+
+`relay_no_alloc` checks that the sending thread neither allocates nor
+frees, also while the routes change. Eight channels from eight streams of
+eight cost it 3 to 4 µs a packet on a laptop under load. No command uses it
+yet, and it has been tried on loopback only.
 
 ## Finding streams: RAVENNA, DNS servers and unicast
 
@@ -313,6 +371,20 @@ With `--conformance strict` (or `aes67=strict`, or `SendConfig::late_burst`
 off) the sender keeps the clause's limit instead: packets later than that
 are given up and skipped in the sequence numbers, as after a stall, and
 those still within it are sent.
+
+A packet is 1,480 bytes at most, which an interface of the usual 1,500
+takes whole. Where the interface takes less (its MTU; a VPN's is often
+1,420) `send` and `card` warn, with what would fit, and the system sends
+each packet in fragments. With `--conformance strict` (or `st2110-10=strict`,
+or `SendConfig::fragments` off) the send is refused, as SMPTE ST 2110-10
+clause 6.3 asks, and no router cuts its packets either (DF; Linux and
+Windows).
+
+On Linux the size of a stream's packets goes by its own interface alone. What
+the network says of a later link (ICMP type 3, code 4) is not believed, since
+anyone can send that: forged ones neither stop a stream nor have it sent in
+fragments (`scripts/path-mtu.sh`). AES67-2023 6.1.2 says a sender should stop
+at one; this one does not, on purpose. macOS and Windows have not been tried.
 
 The default departs from AES67-2023 clause 7.5 (`aes67.late-burst`; a sender's packets within 17
 packet times of their time, 17 ms at most), which a computer without
@@ -613,7 +685,7 @@ Every range J.3.2 and J.4.2 give can be configured
 | logSyncInterval | `--ptp-sync-interval` | -1 to 1 | 0 |
 | logMinDelayReqInterval | `--ptp-delay-req-interval` | 0 to 5 (J.3.2; taken under J.4 too) | 0 |
 | announceReceiptTimeout | `--ptp-announce-timeout` | 2 to 10 | 3 |
-| logMinPdelayReqInterval | `--ptp-pdelay-interval` | 0 to 5 (J.4.2; under every profile) | 0 |
+| logMinPdelayReqInterval | `--ptp-pdelay-interval` | 0 to 5 (J.4.2; under ST 2059-2 the Sync interval to 5 more, 6.5.2) | 0 (ST 2059-2: the Sync interval) |
 
 A value outside its range is refused with the reason. So is any of the
 first four under another profile, since the AES67 and ST 2059-2 modes

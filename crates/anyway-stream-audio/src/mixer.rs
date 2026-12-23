@@ -93,15 +93,62 @@ impl FeedConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FeedId(pub u32);
 
+/// Up to [`MAX_FEEDS`] feeds a [`MixerCommand`] is for, held in place: the
+/// callback that reads the command frees nothing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct FeedSet {
+    ids: [FeedId; MAX_FEEDS],
+    len: usize,
+}
+
+impl FeedSet {
+    /// These feeds; `None` if they are more than [`MAX_FEEDS`].
+    pub fn new(feeds: &[FeedId]) -> Option<FeedSet> {
+        let mut ids = [FeedId(0); MAX_FEEDS];
+        ids.get_mut(..feeds.len())?.copy_from_slice(feeds);
+        let len = feeds.len();
+        Some(FeedSet { ids, len })
+    }
+
+    /// The feeds.
+    pub fn ids(&self) -> &[FeedId] {
+        &self.ids[..self.len]
+    }
+}
+
+impl fmt::Debug for FeedSet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_set().entries(self.ids()).finish()
+    }
+}
+
 /// What a mixer is told between blocks.
 #[derive(Debug)]
 #[non_exhaustive]
+// In place on purpose: a box would be freed by the callback.
+#[allow(clippy::large_enum_variant)]
 pub enum MixerCommand {
     /// Starts playing a feed. One whose id is already playing, one beyond
     /// [`MAX_FEEDS`], or one made for another device is retired at once.
     Add(FeedId, Box<FeedState>),
     /// Fades a feed out and then retires it.
     Remove(FeedId),
+    /// Allows the network of these feeds this many microseconds, if that
+    /// makes their delay shorter ([`LinkOffset::can_lower`]). The delay
+    /// comes down 1 ms in 2 s, with no gap.
+    ///
+    /// All of them come down by the same time, the most that every one of
+    /// them can, and in the same blocks: feeds that were in step stay so,
+    /// on the way too. If one cannot come down (its card still being
+    /// learned, an offset that was chosen, one for two legs), none does.
+    /// Feeds told in separate commands can end apart, by milliseconds, as
+    /// each comes down by what it can. Ids that are not playing here are
+    /// passed over.
+    ///
+    /// A feed held on the way (see [`FeedState::anchor_to`]) goes straight to
+    /// the end when it plays again, and is ahead of the others until they
+    /// are there.
+    LowerNetwork(FeedSet, u32),
 }
 
 /// A feed made ready to play: its configuration and all the memory it
@@ -309,6 +356,8 @@ impl FeedState {
         let block = (frames as f64 * self.rate_ratio).ceil() as u32;
         let delay = (ahead as f64 * media.sample_rate as f64 / 1e9).ceil() as u32;
         let card = delay + block + self.playout.reach_ahead();
+        self.link_offset
+            .glide_left(self.playout.stats().glide_frames);
         match self.link_offset.before_block(card, block) {
             OffsetStep::Settling => {
                 self.playout.deliver_silence(frames, Some(play_local));
@@ -334,6 +383,8 @@ impl FeedState {
         {
             self.playout.restart();
         }
+        // A raise that the delay, still on its way down, covers.
+        self.playout.glide(self.link_offset.take_glide());
         let offset = self.link_offset.frames();
         let (frame, fraction) = media.position(model.ptp_ns(play_local));
         let target = (media.timestamp(frame).wrapping_sub(offset), fraction);
@@ -367,7 +418,10 @@ impl FeedState {
                 shared.late_beyond_us.fetch_max(worst_us, Ordering::Relaxed);
             }
         }
-        let offset_us = self.link_offset.frames() as i64 * 1_000_000 / media.sample_rate as i64;
+        // What it is now, on the way to a shorter one too.
+        let left = self.playout.stats().glide_frames.round() as i64;
+        let offset = i64::from(self.link_offset.frames()) + left;
+        let offset_us = offset * 1_000_000 / media.sample_rate as i64;
         shared.offset_us.store(offset_us, Ordering::Relaxed);
         shared
             .offset_raises
@@ -424,7 +478,32 @@ impl FeedState {
 
     /// Adds the block just played into `data` by the map, at the feed's
     /// and each channel's gain, moving the fades on a frame at a time.
+    /// Nearly every block has none to move and every gain at 1: then each
+    /// output the feed plays on is gone over by itself, for the same bits.
     fn mix_into(&mut self, data: &mut [f32]) {
+        let full = |level: &u32| *level == self.fade_frames;
+        let steady = !self.removing
+            && full(&self.level)
+            && self.output_levels.iter().all(full)
+            && !self.output_taken.contains(&true);
+        if !steady {
+            return self.mix_fading(data);
+        }
+        for (output, source_channel) in self.map.iter().enumerate() {
+            let Some(source_channel) = source_channel else {
+                continue;
+            };
+            let slots = data.iter_mut().skip(output).step_by(self.device_channels);
+            let samples = self.scratch.iter().skip(usize::from(*source_channel));
+            for (slot, sample) in slots.zip(samples.step_by(self.stream_channels)) {
+                *slot += *sample;
+            }
+        }
+    }
+
+    /// [`FeedState::mix_into`] while something fades: every gain at every
+    /// frame.
+    fn mix_fading(&mut self, data: &mut [f32]) {
         let fade = self.fade_frames as f32;
         for (out, source) in data
             .chunks_exact_mut(self.device_channels)
@@ -500,6 +579,19 @@ pub fn feed_state(
             ));
         }
     }
+    // Only the channels that go somewhere are read and resampled: each is
+    // by itself, so what is heard is the same, and a stream of 64 of which
+    // one is played costs what a mono one does.
+    let mut played: Vec<u16> = map.iter().flatten().copied().collect();
+    played.sort_unstable();
+    played.dedup();
+    let place = |channel: u16| played.binary_search(&channel).ok().map(|at| at as u16);
+    let map: Vec<Option<u16>> = map.iter().map(|source| source.and_then(place)).collect();
+    if played.is_empty() {
+        played.push(0); // Nothing is heard; it is timed and counted as ever.
+    }
+    let reader = reader.of_channels(&played);
+    let stream_channels = played.len();
     let playout = Playout::new(stream_channels, media.sample_rate, device_rate);
     let stats = Arc::new(PlayerStats {
         delivery: playout.delivery(),
@@ -599,6 +691,32 @@ impl Mixer {
         }
     }
 
+    /// Brings the feeds of `set` down together: see
+    /// [`MixerCommand::LowerNetwork`].
+    fn lower_network(&mut self, set: &FeedSet, network_us: u32) {
+        let named = |f: &FeedState| !f.removing && f.id.is_some_and(|id| set.ids().contains(&id));
+        let down_s = self
+            .feeds
+            .iter()
+            .filter(|feed| named(feed))
+            .map(|feed| {
+                let rate = f64::from(feed.media.sample_rate);
+                let network = (f64::from(network_us) * rate / 1e6).ceil() as u32;
+                let late = feed.running_late.load(Ordering::Relaxed);
+                f64::from(feed.link_offset.can_lower(network, late)) / rate
+            })
+            .fold(f64::INFINITY, f64::min);
+        if !down_s.is_finite() {
+            return;
+        }
+        for feed in self.feeds.iter_mut().filter(|feed| named(feed)) {
+            // To the nearest frame, and no more than it can.
+            let down = (down_s * f64::from(feed.media.sample_rate) + 1e-6).floor() as u32;
+            feed.link_offset.lower_by(down);
+            feed.playout.glide(down as i32);
+        }
+    }
+
     /// Fills `data` (interleaved, the device's channel count) with every
     /// feed's audio. `play_local_ns` is the local time at which the
     /// block's first frame reaches the converter, `ahead_ns` how long from
@@ -617,6 +735,9 @@ impl Mixer {
                         feed.removing = true;
                     }
                 }
+                Ok(MixerCommand::LowerNetwork(set, network_us)) => {
+                    self.lower_network(&set, network_us);
+                }
                 Err(_) => break,
             }
         }
@@ -630,7 +751,10 @@ impl Mixer {
         // feeds before it, which fade out on them as it fades in. Until
         // then they keep them, and they keep them for good if it never
         // plays, or is removed before it sounds. An earlier feed that has
-        // not started yet has nothing to fade: it is silent there at once.
+        // not started yet has nothing to fade: it is silent there at once,
+        // as is one that starts in this very block. Fading in and out at
+        // once, it would add up to a quarter of its level to the two
+        // feeds that cross over.
         for index in 0..self.feeds.len() {
             let (earlier, rest) = self.feeds.split_at_mut(index);
             let feed = &mut rest[0];
@@ -641,7 +765,7 @@ impl Mixer {
                 for output in 0..other.output_taken.len() {
                     if other.map[output].is_some() && feed.map[output].is_some() {
                         other.output_taken[output] = true;
-                        if !other.started {
+                        if !other.started || other.level == 0 {
                             other.output_levels[output] = 0;
                         }
                     }
@@ -771,6 +895,8 @@ mod tests {
         block: i64,
         /// What each output channel played.
         out: Vec<Vec<f32>>,
+        /// How late each automatic feed is told its packets run.
+        late: Vec<Arc<AtomicU32>>,
     }
 
     impl Bench {
@@ -792,6 +918,7 @@ mod tests {
                 device_channels,
                 block: 0,
                 out: vec![Vec::new(); device_channels],
+                late: Vec::new(),
             }
         }
 
@@ -858,7 +985,28 @@ mod tests {
                 .unwrap();
         }
 
+        /// Adds a feed of its own tone with an automatic offset of 10 ms
+        /// for the network.
+        fn add_automatic(&mut self, id: u32, map: Vec<Option<u16>>) -> Arc<PlayerStats> {
+            let config = FeedConfig {
+                link_offset: LinkOffset::automatic(RATE, 480),
+                ..self.config(1000.0, 0.5, 1, map)
+            };
+            self.late.push(config.running_late.clone());
+            let feed = feed_state(config, RATE, self.device_channels).unwrap();
+            let stats = feed.stats();
+            let add = MixerCommand::Add(FeedId(id), feed);
+            self.commands.try_send(add).unwrap();
+            stats
+        }
+
         fn run(&mut self, blocks: usize) {
+            self.run_ahead(blocks, AHEAD_NS);
+        }
+
+        /// Blocks that reach the converter `ahead` after they are asked for,
+        /// played at the time they always are.
+        fn run_ahead(&mut self, blocks: usize, ahead: i64) {
             let mut data = vec![0.0f32; BLOCK * self.device_channels];
             for _ in 0..blocks {
                 let local = self.block * BLOCK_NS;
@@ -868,7 +1016,7 @@ mod tests {
                 }
                 // Whatever the buffer held before must not come out.
                 data.fill(1.0);
-                self.mixer.render(&mut data, local + AHEAD_NS, AHEAD_NS);
+                self.mixer.render(&mut data, local + AHEAD_NS, ahead);
                 for (channel, out) in self.out.iter_mut().enumerate() {
                     out.extend(data.iter().skip(channel).step_by(self.device_channels));
                 }
@@ -911,6 +1059,32 @@ mod tests {
             .windows(2)
             .map(|pair| (pair[1] - pair[0]).abs())
             .fold(0.0, f32::max)
+    }
+
+    /// Two channels of a stream of 8, one of them on two outputs, sound bit
+    /// for bit as from a stream that has just the two; and a feed that plays
+    /// one of 64 takes the room of a mono stream's.
+    #[test]
+    fn a_feed_reads_only_the_channels_it_plays_and_sounds_the_same() {
+        let run = |channels: usize, map: [Option<u16>; 4]| {
+            let mut bench = Bench::new(4);
+            bench.add(1, 997.0, 0.5, channels, map.to_vec());
+            bench.run(200);
+            bench.out
+        };
+        let few = run(2, [Some(1), Some(0), None, Some(1)]);
+        let many = run(8, [Some(5), Some(2), None, Some(5)]);
+        assert!(few[0].iter().any(|s| *s != 0.0) && few[2].iter().all(|s| *s == 0.0));
+        assert!(few == many, "the same samples on every output");
+        let mut bench = Bench::new(2);
+        let mut room = |channels: usize, map: [Option<u16>; 2]| {
+            let config = bench.config(997.0, 0.5, channels, map.to_vec());
+            let feed = feed_state(config, RATE, 2).unwrap();
+            feed.playout.reserved_bytes() + feed.scratch.capacity() * 4
+        };
+        let mono = room(1, [Some(0), Some(0)]);
+        assert_eq!(room(64, [Some(63), Some(63)]), mono);
+        assert_eq!(room(64, [None, None]), mono);
     }
 
     #[test]
@@ -1080,6 +1254,108 @@ mod tests {
             bench.out[0] == alone.out[0],
             "the earlier feed was heard on an output already taken from it"
         );
+    }
+
+    /// Mixing with no fade under way gives the bits of mixing with every
+    /// gain worked out, with fades that begin, end and cross in any block.
+    #[test]
+    fn mixing_is_to_the_bit_what_it_is_with_every_gain_worked_out() {
+        let mut random = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |below: u64| {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            (random >> 11) % below
+        };
+        let (mut steady, mut fading) = (0, 0);
+        for round in 0..300 {
+            let channels = 1 + round % 9;
+            let outputs = 1 + next(12) as usize;
+            let map: Vec<Option<u16>> = (0..outputs)
+                .map(|_| (next(3) > 0).then(|| next(channels as u64) as u16))
+                .collect();
+            let mut bench = Bench::new(outputs);
+            let config = bench.config(1000.0, 0.5, channels, map);
+            let Ok(mut now) = feed_state(config, RATE, outputs) else {
+                continue; // a map with no output at all
+            };
+            let config = bench.config(1000.0, 0.5, channels, now.map.clone());
+            let mut then = feed_state(config, RATE, outputs).unwrap();
+            for _ in 0..40 {
+                let frames = 48 + next(433) as usize;
+                let scratch: Vec<f32> = (0..frames * channels)
+                    .map(|_| next(1 << 24) as f32 / (1 << 23) as f32 - 1.0)
+                    .collect();
+                // Zeros of both signs and other feeds' audio are there.
+                let mut a: Vec<f32> = (0..frames * outputs)
+                    .map(|_| [0.0, -0.0, 0.3, -0.7][next(4) as usize])
+                    .collect();
+                let mut b = a.clone();
+                let taken = (next(20) == 0).then(|| next(outputs as u64) as usize);
+                let removed = next(60) == 0;
+                for feed in [&mut now, &mut then] {
+                    feed.scratch.clone_from(&scratch);
+                    feed.removing |= removed;
+                    if let Some(output) = taken {
+                        feed.output_taken[output] = true;
+                    }
+                }
+                match now.level == now.fade_frames
+                    && !now.removing
+                    && !now.output_taken.contains(&true)
+                {
+                    true => steady += 1,
+                    false => fading += 1,
+                }
+                now.mix_into(&mut a);
+                then.mix_fading(&mut b);
+                let same = a.iter().zip(&b).all(|(a, b)| a.to_bits() == b.to_bits());
+                assert!(same, "other bits in round {round}");
+                assert_eq!(now.level, then.level);
+                assert_eq!(now.output_levels, then.output_levels);
+            }
+        }
+        assert!(steady > 1_000 && fading > 1_000, "{steady} {fading}");
+    }
+
+    /// Two changes of one stream's map whose feeds start in the same block
+    /// (measured in Anyway Route on a busy machine: 1.25 of the level).
+    #[test]
+    fn two_feeds_that_start_in_one_block_do_not_swell() {
+        let mut bench = Bench::new(1);
+        bench.add(1, 1000.0, 0.5, 1, vec![Some(0)]);
+        bench.run(SETTLED);
+        let from = bench.out[0].len() - BLOCK;
+        bench.add(2, 1000.0, 0.5, 1, vec![Some(0)]);
+        bench.add(3, 1000.0, 0.5, 1, vec![Some(0)]);
+        bench.run(SETTLED + 20);
+        let out = &bench.out[0][from..];
+        let highest = out.iter().fold(0.0f32, |p, s| p.max(s.abs()));
+        assert!(highest < 0.505, "the 0.5 tone swells to {highest}");
+        assert_no_gap(&bench.out[0], from, 0.49);
+        let step = largest_step(out);
+        assert!(step < 1.05 * tone_step(1000.0, 0.5), "a step of {step}");
+    }
+
+    /// The first of them is not heard at all where the second takes it, and
+    /// is whole on the output only it has.
+    #[test]
+    fn a_feed_taken_in_the_block_it_starts_is_unheard_there_only() {
+        let mut bench = Bench::new(2);
+        bench.add(1, 1000.0, 0.5, 1, vec![Some(0), Some(0)]);
+        bench.add(2, 2000.0, 0.5, 1, vec![Some(0), None]);
+        // Feed 1 alone on output 2 is what it would be with no feed 2.
+        bench.run(SETTLED + 20);
+        let mut alone = Bench::new(2);
+        alone.add(1, 1000.0, 0.5, 1, vec![Some(0), Some(0)]);
+        alone.run(SETTLED + 20);
+        assert!(bench.out[1] == alone.out[1], "output 2 changed");
+        // And output 1 is what feed 2 alone would be.
+        let mut second = Bench::new(2);
+        second.add(2, 2000.0, 0.5, 1, vec![Some(0), None]);
+        second.run(SETTLED + 20);
+        assert!(bench.out[0] == second.out[0], "feed 1 is heard on output 1");
+        assert_no_gap(&bench.out[0], bench.out[0].len() - 10 * BLOCK, 0.49);
     }
 
     #[test]
@@ -1382,6 +1658,118 @@ mod tests {
         clock.stream_timed.store(false, Ordering::Relaxed);
         bench.run(20);
         assert_eq!(stats.offset(), Some((retimed, raised)));
+    }
+
+    fn only(id: u32) -> FeedSet {
+        FeedSet::new(&[FeedId(id)]).unwrap()
+    }
+
+    /// Found by review: a raise 1 s into a glide restarted the playout at
+    /// the glide's end and a little more, 5 ms less than the delay there
+    /// was, which had been enough.
+    #[test]
+    fn a_raise_during_a_glide_never_cuts_the_delay() {
+        let second = RATE as usize / BLOCK;
+        // What the card needs more, once: within the delay there is, and
+        // past it.
+        for (more_us, restarts) in [(100, false), (3_000, false), (12_000, true)] {
+            let mut bench = Bench::new(1);
+            let stats = bench.add_automatic(1, vec![Some(0)]);
+            bench.run(SETTLED + 20);
+            // What the card needs: all of it but the network's 10 ms.
+            let card = stats.offset().unwrap().0 - 10.0;
+            let lower = MixerCommand::LowerNetwork(only(1), 2_000);
+            bench.commands.try_send(lower).unwrap();
+            bench.run(second);
+            let (before, raises) = stats.offset().unwrap();
+            let from = bench.out[0].len() - BLOCK;
+            bench.run_ahead(1, AHEAD_NS + more_us * 1_000);
+            let (after, raised) = stats.offset().unwrap();
+            assert_eq!(raised, raises + 1, "{more_us}");
+            assert!(after > before - 0.01, "{more_us}: {before}, then {after}");
+            bench.run(second);
+            let step = largest_step(&bench.out[0][from..]);
+            let smooth = step <= tone_step(1000.0, 0.5) * 1.001;
+            assert_eq!(smooth, !restarts, "{more_us}: {step}");
+            // On its way to the raised end, not the old one.
+            bench.run(20 * second);
+            let (end, _) = stats.offset().unwrap();
+            let needed = card + more_us as f64 / 1e3 + 2.0;
+            if !restarts {
+                assert!(end >= needed - 0.1 && end < before, "{more_us}: {end}");
+            }
+        }
+    }
+
+    #[test]
+    fn feeds_told_together_stay_in_step_all_the_way() {
+        let second = RATE as usize / BLOCK;
+        let mut bench = Bench::new(2);
+        let one = bench.add_automatic(1, vec![Some(0), None]);
+        let other = bench.add_automatic(2, vec![None, Some(0)]);
+        // The second's packets run 1 ms late: it can come down by less.
+        bench.late.last().unwrap().store(48, Ordering::Relaxed);
+        bench.run(SETTLED + 20);
+        let before = one.offset().unwrap().0;
+        assert_eq!(one.offset(), other.offset());
+        let both = FeedSet::new(&[FeedId(1), FeedId(2), FeedId(99)]).unwrap();
+        let lower = MixerCommand::LowerNetwork(both, 3_000);
+        bench.commands.try_send(lower).unwrap();
+        let from = bench.out[0].len();
+        for _ in 0..16 {
+            bench.run(second);
+            assert_eq!(one.offset(), other.offset());
+        }
+        // By what both can: 10 ms to the 6 the second needs.
+        let after = one.offset().unwrap().0;
+        assert!((before - after - 4.0).abs() < 0.1, "{before}, {after}");
+        assert_eq!(bench.out[0][from..], bench.out[1][from..], "to the sample");
+
+        // One that cannot come down keeps the others where they are.
+        let config = bench.config(1000.0, 0.5, 1, vec![Some(0), None]);
+        let fixed = feed_state(config, RATE, 2).unwrap();
+        let add = MixerCommand::Add(FeedId(3), fixed);
+        bench.commands.try_send(add).unwrap();
+        bench.run(SETTLED);
+        bench.late.last().unwrap().store(0, Ordering::Relaxed);
+        let set = FeedSet::new(&[FeedId(1), FeedId(3)]).unwrap();
+        let lower = MixerCommand::LowerNetwork(set, 2_000);
+        bench.commands.try_send(lower).unwrap();
+        bench.run(2 * second);
+        assert_eq!(one.offset().unwrap().0, after);
+        assert!(FeedSet::new(&[FeedId(0); MAX_FEEDS + 1]).is_none());
+    }
+
+    #[test]
+    fn a_feed_told_to_comes_down_slowly_without_a_gap() {
+        let mut bench = Bench::new(1);
+        let config = bench.config(1000.0, 0.5, 1, vec![Some(0)]);
+        let config = FeedConfig {
+            link_offset: LinkOffset::automatic(RATE, 480),
+            ..config
+        };
+        let feed = feed_state(config, RATE, 1).unwrap();
+        let stats = feed.stats();
+        let add = MixerCommand::Add(FeedId(1), feed);
+        bench.commands.try_send(add).unwrap();
+        bench.run(SETTLED + 20);
+        let (before, raises) = stats.offset().expect("playing");
+        let playing = bench.out[0].len() - 10 * BLOCK;
+        // 10 ms for the network to 3.
+        let lower = MixerCommand::LowerNetwork(only(1), 3_000);
+        bench.commands.try_send(lower).unwrap();
+        let second = RATE as usize / BLOCK;
+        bench.run(7 * second);
+        let (halfway, _) = stats.offset().unwrap();
+        assert!((before - halfway - 3.5).abs() < 0.1, "{before}, {halfway}");
+        bench.run(8 * second);
+        let (after, raised) = stats.offset().unwrap();
+        assert!((before - after - 7.0).abs() < 0.1, "{before}, {after}");
+        assert_eq!(raised, raises);
+        assert_eq!(stats.resyncs.load(Ordering::Relaxed), 0);
+        let heard = &bench.out[0][playing..];
+        assert_no_gap(heard, 0, 0.49);
+        assert!(largest_step(heard) <= tone_step(1000.0, 0.5) * 1.001);
     }
 
     #[test]
