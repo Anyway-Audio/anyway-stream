@@ -1610,6 +1610,8 @@ pub struct SendSession {
     announced: u64,
     /// See [`SendSession::stalled_packets`].
     stalled_packets: u64,
+    /// See [`SendSession::stalls`].
+    stalls: u64,
     /// See [`SendSession::warnings`].
     warnings: Vec<String>,
     /// See [`SendSession::dscp_warning`].
@@ -1936,6 +1938,7 @@ impl SendSession {
             wait: net::sleep_until,
             latest_ns: latest_ns(config.late_burst, frames, config.sample_rate),
             stalled_packets: 0,
+            stalls: 0,
             warnings,
             gate: ResumeGate::default(),
             time_scale: 1,
@@ -2113,6 +2116,15 @@ impl SendSession {
     /// [`SendSession::sent`].
     pub fn stalled_packets(&self) -> u64 {
         self.stalled_packets
+    }
+
+    /// How many times packets were skipped so
+    /// ([`SendSession::stalled_packets`]). With [`SendConfig::late_burst`]
+    /// off, many say that this machine wakes the sending thread too late to
+    /// keep AES67-2023 clause 7.5's limit: give it real-time scheduling, or
+    /// longer packets.
+    pub fn stalls(&self) -> u64 {
+        self.stalls
     }
 
     /// How many announcements of the stream have been sent, grandmaster
@@ -2386,6 +2398,7 @@ impl SendSession {
             // Truncation is the modulo 2^16 wanted.
             self.packetizer.skip(skipped as u16);
             self.stalled_packets = self.stalled_packets.saturating_add(skipped as u64);
+            self.stalls += 1;
         }
         self.frame = Some(next);
     }
@@ -2536,8 +2549,9 @@ impl SendSession {
         (self.wait)(due);
         let woken = local_now_ns();
         let late_ns = woken - due;
-        if late_ns > self.latest_ns {
-            // Woken too late for this packet. A sleep of the machine first:
+        if self.latest_ns < RESYNC_NS && late_ns > self.latest_ns {
+            // Woken too late for this packet, with the limit to keep; with the
+            // late burst it goes, and the next call sees the stall. A sleep of the machine first:
             // it is not a stall, and is told from one below.
             if !self.slept_meanwhile() {
                 self.rejoin(frame, woken);
@@ -3113,68 +3127,101 @@ pub(crate) mod tests {
         net::sleep_until(due + WAKE_LATE_NS.swap(0, Ordering::SeqCst));
     }
 
-    /// `aes67.late-burst`: 125 us packets, the thread woken 10 ms (80
-    /// packets) late, which is past clause 7.5's limit of 2.125 ms and
-    /// short of the 100 ms stall. With the burst every packet goes; without
+    /// `aes67.late-burst`, at 125 us, 1 ms and 4 ms packets: the thread woken
+    /// late by more than clause 7.5's limit (2.125, 17 and 17 ms) and less
+    /// than the 100 ms stall. With the burst every packet goes; without
     /// it none goes later than the limit, those later are skipped with
     /// their sequence numbers, and those within it are still sent.
     #[test]
     fn a_late_wake_is_a_burst_or_keeps_the_limit() {
-        const LATE: i64 = 10_000_000;
-        const LIMIT: i64 = 2_125_000;
-        const PACKET: i64 = 125_000;
-        for (late_burst, stepped) in [(true, false), (false, false), (false, true)] {
-            let group = Ipv4Addr::new(239, 69, 253, 53);
-            let mut config = SendConfig::new("late wake", 2);
-            assert!(config.late_burst, "the default");
-            config.destination = Some(group);
-            config.frames_per_packet = 6;
-            config.late_burst = late_burst;
-            let _member = member_on(Ipv4Addr::LOCALHOST, group);
-            let model = ClockModel::fixed(local_now_ns(), 1_797_000_000_000_000_000);
-            let mut session = SendSession::open(Ipv4Addr::LOCALHOST, config, None, model).unwrap();
-            session.set_wait_for_test(woken_late);
-            let mut tone = Tone::new(1000.0, -20.0, SAMPLE_RATE, 2);
-            while session.send_next(&mut tone).resynced {}
-            let (sequence, timestamp) = last_header(&session);
-            let before = session.stalled_packets();
-            if stepped {
-                // Late when it comes to the packet, not after its wait.
-                session.model.ptp_ref += LATE;
-            } else {
-                WAKE_LATE_NS.store(LATE, Ordering::SeqCst);
+        for (frames, late, limit, packet) in [
+            (6, 10_000_000, 2_125_000, 125_000),
+            (48, 40_000_000, 17_000_000, 1_000_000),
+            (192, 40_000_000, 17_000_000, 4_000_000),
+        ] {
+            for (late_burst, stepped) in [(true, false), (false, false), (false, true)] {
+                late_wake(frames, late, limit, packet, late_burst, stepped);
             }
-            let first = session.send_next(&mut tone);
-            assert_eq!(first.resynced, !late_burst, "{first:?}");
-            let mut sent = first;
-            while sent.resynced {
-                sent = session.send_next(&mut tone);
-            }
-            let (after_sequence, after_timestamp) = last_header(&session);
-            let packets = after_timestamp.wrapping_sub(timestamp) / 6;
-            assert_eq!(
-                u32::from(after_sequence.wrapping_sub(sequence)),
-                packets,
-                "sequence and timestamp keep step"
-            );
-            let skipped = session.stalled_packets() - before;
-            assert_eq!(skipped, u64::from(packets) - 1);
-            if late_burst {
-                assert_eq!(skipped, 0);
-                assert!(sent.late_ns >= LATE, "{sent:?}");
-                continue;
-            }
-            // No more was given up than the limit asks: what goes next is
-            // still late, by nearly the limit.
-            assert!(skipped as i64 >= (LATE - LIMIT) / PACKET - 1, "{skipped}");
-            assert!(
-                (LIMIT - 2 * PACKET - 1_000..=LIMIT).contains(&sent.late_ns),
-                "{sent:?}"
-            );
-            for _ in 0..100 {
-                let sent = session.send_next(&mut tone);
-                assert!(sent.resynced || sent.late_ns <= LIMIT, "{sent:?}");
-            }
+        }
+    }
+
+    /// By default a packet whose thread is woken later than 100 ms after its
+    /// wait has gone too far to stop: it is sent, and the next call rejoins
+    /// the present, as before `late_burst` was there.
+    #[test]
+    fn with_the_burst_a_wake_past_the_stall_limit_sends_its_packet_then_rejoins() {
+        let group = Ipv4Addr::new(239, 69, 253, 54);
+        let mut config = SendConfig::new("very late wake", 2);
+        config.destination = Some(group);
+        let _member = member_on(Ipv4Addr::LOCALHOST, group);
+        let model = ClockModel::fixed(local_now_ns(), 1_797_000_000_000_000_000);
+        let mut session = SendSession::open(Ipv4Addr::LOCALHOST, config, None, model).unwrap();
+        session.set_wait_for_test(|due| {
+            net::sleep_until(due + VERY_LATE_NS.swap(0, Ordering::SeqCst))
+        });
+        let mut tone = Tone::new(1000.0, -20.0, SAMPLE_RATE, 2);
+        while session.send_next(&mut tone).resynced {}
+        VERY_LATE_NS.store(150_000_000, Ordering::SeqCst);
+        let sent = session.send_next(&mut tone);
+        assert!(!sent.resynced && sent.late_ns >= 150_000_000, "{sent:?}");
+        assert!(session.send_next(&mut tone).resynced);
+    }
+
+    /// For the test above, as [`WAKE_LATE_NS`] is for its own.
+    static VERY_LATE_NS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+    fn late_wake(frames: u32, late: i64, limit: i64, packet: i64, late_burst: bool, stepped: bool) {
+        let group = Ipv4Addr::new(239, 69, 253, 53);
+        let mut config = SendConfig::new("late wake", 2);
+        assert!(config.late_burst, "the default");
+        config.destination = Some(group);
+        config.frames_per_packet = frames;
+        config.late_burst = late_burst;
+        let _member = member_on(Ipv4Addr::LOCALHOST, group);
+        let model = ClockModel::fixed(local_now_ns(), 1_797_000_000_000_000_000);
+        let mut session = SendSession::open(Ipv4Addr::LOCALHOST, config, None, model).unwrap();
+        session.set_wait_for_test(woken_late);
+        let mut tone = Tone::new(1000.0, -20.0, SAMPLE_RATE, 2);
+        while session.send_next(&mut tone).resynced {}
+        let (sequence, timestamp) = last_header(&session);
+        let before = session.stalled_packets();
+        if stepped {
+            // Late when it comes to the packet, not after its wait.
+            session.model.ptp_ref += late;
+        } else {
+            WAKE_LATE_NS.store(late, Ordering::SeqCst);
+        }
+        let first = session.send_next(&mut tone);
+        assert_eq!(first.resynced, !late_burst, "{first:?}");
+        let mut sent = first;
+        while sent.resynced {
+            sent = session.send_next(&mut tone);
+        }
+        let (after_sequence, after_timestamp) = last_header(&session);
+        let packets = after_timestamp.wrapping_sub(timestamp) / frames;
+        assert_eq!(
+            u32::from(after_sequence.wrapping_sub(sequence)),
+            packets,
+            "sequence and timestamp keep step"
+        );
+        let skipped = session.stalled_packets() - before;
+        assert_eq!(skipped, u64::from(packets) - 1);
+        if late_burst {
+            assert_eq!(skipped, 0);
+            assert!(sent.late_ns >= late, "{sent:?}");
+            return;
+        }
+        assert!(session.stalls() >= 1);
+        // No more was given up than the limit asks: what goes next is
+        // still late, by nearly the limit.
+        assert!(skipped as i64 >= (late - limit) / packet - 1, "{skipped}");
+        assert!(
+            (limit - 2 * packet - 1_000..=limit).contains(&sent.late_ns),
+            "{sent:?}"
+        );
+        for _ in 0..100 {
+            let sent = session.send_next(&mut tone);
+            assert!(sent.resynced || sent.late_ns <= limit, "{sent:?}");
         }
     }
 

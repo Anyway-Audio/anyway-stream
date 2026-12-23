@@ -121,9 +121,13 @@ static PTP_ELECTION: std::sync::OnceLock<anyway_stream::ptp_service::Election> =
 /// packets when there is no usable lock (`aes67.sync-fallback`), set from
 /// `--conformance` once.
 static SYNC_FALLBACK: AtomicBool = AtomicBool::new(true);
-/// Whether `send` sends what fell due while its thread was woken late
+/// Whether `send` and `card` send what fell due while its thread was woken late
 /// (`aes67.late-burst`), set from `--conformance` once.
 static LATE_BURST: AtomicBool = AtomicBool::new(true);
+/// [`LATE_BURST`], for `send` and for the sends of `card`.
+fn late_burst() -> bool {
+    LATE_BURST.load(Ordering::Relaxed)
+}
 /// Set from `--ptp-management` once, before any PTP service starts.
 static PTP_MANAGEMENT: AtomicBool = AtomicBool::new(true);
 
@@ -4729,7 +4733,7 @@ fn send(
     config.payload_type = payload_type;
     config.format_parameters = format_parameters;
     config.name_grandmaster = describing.name_grandmaster;
-    config.late_burst = LATE_BURST.load(Ordering::Relaxed);
+    config.late_burst = late_burst();
     let packet_ns = i64::from(format.frames) * 1_000_000_000 / i64::from(format.rate);
     let mut session = SendSession::open(interface, config, ptp.clone(), model)?;
     if let Some(warning) = session.dscp_warning() {
@@ -5007,7 +5011,7 @@ fn send(
                 late_sum as f64 / late_count.max(1) as f64 / 1e6,
                 worst_late as f64 / 1e6,
                 (packet_ns as f64 / 4e3).round() / 1e3,
-                stalled_status(session.stalled_packets()),
+                stalled_status(session.stalled_packets(), session.stalls(), late_burst()),
                 held_status(session.held()),
                 away_status(away),
                 failed_status(failed),
@@ -5040,7 +5044,8 @@ fn send(
     if session.stalled_packets() > 0 {
         eprintln!(
             "{}.",
-            stalled_status(session.stalled_packets()).trim_start_matches(" | ")
+            stalled_status(session.stalled_packets(), session.stalls(), late_burst())
+                .trim_start_matches(" | ")
         );
     }
     let float = float_status(session.non_finite(), session.subnormal());
@@ -5078,10 +5083,19 @@ fn send(
 /// What the status line adds once the sending thread has stalled past the
 /// point where the stream rejoins the present: the packets never sent
 /// for it, which receivers report as lost.
-fn stalled_status(stalled: u64) -> String {
-    match stalled {
-        0 => String::new(),
-        n => format!(" | {n} packets skipped by stalls of this sender (receivers count them lost)"),
+/// Without the late burst (`aes67.late-burst` off) it is the limit that is
+/// kept, how often says whether this machine is up to it.
+fn stalled_status(stalled: u64, times: u64, late_burst: bool) -> String {
+    match (stalled, late_burst) {
+        (0, _) => String::new(),
+        (n, true) => {
+            format!(" | {n} packets skipped by stalls of this sender (receivers count them lost)")
+        }
+        (n, false) => format!(
+            " | {n} packets skipped, {times} time{} this sender was woken too late, to keep \
+             AES67 7.5's limit (receivers count them lost)",
+            if times == 1 { "" } else { "s" }
+        ),
     }
 }
 
@@ -7499,11 +7513,19 @@ mod tests {
 
     #[test]
     fn stalls_are_counted_in_the_status_line_once_there_are_any() {
-        assert_eq!(stalled_status(0), "");
+        assert_eq!(stalled_status(0, 0, true), "");
+        assert_eq!(stalled_status(0, 0, false), "");
         assert_eq!(
-            stalled_status(150),
+            stalled_status(150, 1, true),
             " | 150 packets skipped by stalls of this sender (receivers count them lost)"
         );
+        // Keeping the limit: why, and how often.
+        assert_eq!(
+            stalled_status(73, 12, false),
+            " | 73 packets skipped, 12 times this sender was woken too late, to keep AES67 \
+             7.5's limit (receivers count them lost)"
+        );
+        assert!(stalled_status(9, 1, false).contains("1 time this"));
     }
 
     #[test]
@@ -7738,6 +7760,75 @@ mod tests {
                 })
             })
             .collect()
+    }
+
+    /// What `--conformance` asks of a stream sent has to reach every place
+    /// that opens one, on every system: each function here, or of the card's
+    /// bridge, that makes a `SendConfig` or a `SendSpec` sets each of these
+    /// fields. Read from the source, as the Mac's are not built elsewhere.
+    /// A new setting of a send belongs in the list.
+    #[test]
+    fn every_send_made_here_has_what_the_setting_asks() {
+        const SET: [&str; 1] = ["late_burst"];
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut made = Vec::new();
+        for dir in [
+            root.join("src"),
+            root.join("../../crates/anyway-card-bridge/src"),
+        ] {
+            let mut dirs = vec![dir];
+            while let Some(dir) = dirs.pop() {
+                for entry in std::fs::read_dir(dir).unwrap() {
+                    let path = entry.unwrap().path();
+                    if path.is_dir() {
+                        dirs.push(path);
+                    } else if path.extension().is_some_and(|e| e == "rs") {
+                        let text = std::fs::read_to_string(&path).unwrap();
+                        made.extend(sends_made(&path.display().to_string(), &text));
+                    }
+                }
+            }
+        }
+        let places: Vec<&str> = made.iter().map(|(place, _)| place.as_str()).collect();
+        // `send`, the Mac's `card` and the bridge under it: at least these.
+        for known in ["main.rs", "mac_card.rs", "bridge.rs"] {
+            assert!(
+                places.iter().any(|p| p.contains(known)),
+                "{known}: {places:?}"
+            );
+        }
+        for (place, body) in &made {
+            for field in SET {
+                assert!(
+                    body.contains(&format!(".{field} = ")),
+                    "{place} makes a send and does not set {field}"
+                );
+            }
+        }
+    }
+
+    /// The functions of a source file, before its tests, that make a send:
+    /// where, and their text up to the brace that closes them.
+    fn sends_made(file: &str, text: &str) -> Vec<(String, String)> {
+        let text = text.replace("\r\n", "\n");
+        let code = text.split("\nmod tests {").next().unwrap_or_default();
+        let lines: Vec<&str> = code.lines().collect();
+        let mut out = Vec::new();
+        for (at, line) in lines.iter().enumerate() {
+            let makes = ["SendConfig::new(", "SendSpec::new("]
+                .iter()
+                .any(|make| line.contains(make));
+            if !makes || line.trim_start().starts_with("//") {
+                continue;
+            }
+            let is_fn = |l: &str| l.trim_start().split(' ').any(|word| word == "fn");
+            let start = (0..=at).rev().find(|&k| is_fn(lines[k])).unwrap_or(at);
+            let indent = lines[start].len() - lines[start].trim_start().len();
+            let close = format!("{}}}", " ".repeat(indent));
+            let end = (at..lines.len()).find(|&k| lines[k] == close).unwrap_or(at);
+            out.push((format!("{file}:{}", at + 1), lines[start..=end].join("\n")));
+        }
+        out
     }
 
     #[test]

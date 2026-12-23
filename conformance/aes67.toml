@@ -749,7 +749,7 @@ evidence = [
   "ci:Sender timing at 125 µs",
 ]
 departures = ["aes67.late-burst"]
-note = "By default a sender woken late sends every packet that is due, up to 100 ms late. Skipping them instead is a gap at every receiver, and an ordinary computer would skip often: on Windows, with every processor busy and no real-time scheduling, 5,104 of 4,800,000 wakes for 125 µs packets came past the limit in ten minutes, about 8 a second, on a machine where other tests ran for part of the time (`docs/hardware-results.md#how-late-a-sending-thread-is-woken`). With real-time scheduling none did when loaded. Under strict what is past the limit is skipped; the time is looked at just before a packet is made, not as it leaves"
+note = "By default a sender woken late sends every packet that is due, up to 100 ms late. Skipping them instead is a gap at every receiver, and an ordinary computer would skip often: on Windows, with every processor busy and no real-time scheduling, 5,104 of 4,800,000 wakes for 125 µs packets came past the limit in ten minutes, about 8 a second, on a machine where other tests ran for part of the time (`docs/hardware-results.md#how-late-a-sending-thread-is-woken`). With real-time scheduling none did when loaded, and 43 of 4,800,000 did when idle. Under strict what is past the limit is skipped; the time is looked at just before a packet is made, not as it leaves"
 
 [[section.statement]]
 id = "7.5-6"
