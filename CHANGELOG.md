@@ -13,6 +13,94 @@ under them and stay as written.
 
 ## Unreleased
 
+## Anyway Stream 0.1.0-beta.12 (2026-12-23)
+
+`anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge` and
+`anyway-cli` 0.1.0-beta.12. The Mac card crates stay at
+`anyway-card-layout` 0.1.0-alpha.6 and `anyway-card` 0.1.0-alpha.7. This
+release requires Anyway Base's 0.1.0-beta.12 of its crates, or any later
+0.1.
+
+**0.1.0-beta.11 was tagged and never published on crates.io** (its crates
+were withdrawn for the fault below), so this release carries all of it: read
+its notes, which are below, as well as these.
+
+What is in it, the fault first:
+
+- **Fixed, old and serious:** a stream that was silent for more than 12.4
+  hours at 48 kHz (6.2 at 96, 3.1 at 192) and came back could stop all sound
+  on that card for 2 to 5 seconds, once. In every version since
+  0.1.0-alpha.5. Anyway Route was not affected.
+- A stream that dnsmasq serves is found with `--dns-domain`.
+- A send at a high rate goes silent less easily on a busy machine, and the
+  silence for what the card lost is counted.
+- socket2 0.6.
+- And everything of 0.1.0-beta.11: sound passed on, only the channels used
+  take memory, playing in a quarter to a half of the processor time, a
+  playout delay that comes down without a gap, security (DNS answers
+  checked, no forged ICMP into fragments), more of IEEE 1588 and ST 2059-2.
+
+Moving from 0.1.0-beta.10: everything under 0.1.0-beta.11 below applies,
+and above all its **Breaking** line: `log_min_pdelay_req_interval` of
+`PtpConfig` and `ClockConfig` is an `Option<i8>` (`-3` becomes `Some(-3)`,
+`None` for the profile's own rate), with Pdelay_Reqs 8 a second under
+ST 2059-2 and the DF bit not set by default. Moving from 0.1.0-beta.11
+(for those who built it from the tag): nothing Breaking.
+
+### Fixed: a stream back after half a day stopped all sound for 2 to 5 s
+
+`anyway-stream`. A stream that had been silent for more than 12.4 hours at 48
+kHz (13.5 at 44.1, 6.2 at 96, 3.1 at 192), its receive session running on,
+and then came back held up the audio callback for 2 to 5 s, once, and with it
+everything else on that sound card. As a silence ends, the callback counts
+how much of it came late; it went through 2 billion frames there, and never
+goes through more than the receive buffer holds now. It did so for silences
+up to twice as long, then not, and so on in turn. Playback that ran late by
+all the buffer holds, and caught up, did it too: that takes a card that plays
+all it missed, and the cards here skip to the present. In every version from
+0.1.0-alpha.5 to 0.1.0-beta.11. Anyway Route joins a silent stream again
+every 30 s, so it does not come to this.
+
+### Fixed: sessions that dnsmasq serves are found with `--dns-domain`
+
+`anyway-stream` and `anyway`. A record from a DNS server with a time to live
+of 0 was taken for "gone", which it means in multicast DNS only. dnsmasq as
+it comes gives it to all names of its own settings, so that none of its
+sessions was found, in 0.1.0-beta.11 and before; the line `local-ttl=60` in
+its configuration is not needed any more. And a session of which only the
+address is missing is asked about in turn with those of which all is, so that
+it does not wait behind names that nobody answers for.
+
+### Fixed: a send at a high rate goes silent less easily on a busy machine
+
+`anyway-card-bridge`. The bridge kept the last 9,600 frames the card played,
+whatever the rate: 200 ms at 48 kHz, 50 ms at 192 kHz. When its thread was
+held off for longer, the sends carried silence for what was gone. It keeps
+100 ms and a little more at every rate now (a send further behind than that
+skips to the present), and at least 9,600 frames as before. How much of it
+helps depends on the card, which keeps what was played until the bridge reads
+it: 85 ms at 192 kHz on Linux (PipeWire), and 43 ms on the Mac, where the
+sound is as it was. At 192 kHz a card of 2 channels takes 0.17 MB for it
+(0.08 before), one of 64 takes 5.3 (2.5); to 48 kHz nothing changes.
+
+### Fixed: silence for what the card itself had lost is counted
+
+`anyway-card-bridge`. When the bridge came so late that the card's own memory
+had been written over, it read silence and took it for what was played, so
+part of the packets that went out silent were missing from "without audio".
+Each of them counts now. New in the trait `CardIo`, for hosts of cards of
+their own: `oldest_output`, the oldest frame the card still has (by default 0:
+it keeps everything, or does not say).
+
+### Changed: socket2 0.6
+
+`anyway-stream`, `anyway-bench` and `anyway-cli` use socket2 0.6.7 (0.5.10
+before), and so does the fuzz workspace. No type of socket2 stands in a
+public signature of any crate here, and what the sockets are told is the
+same: the calls only changed names (`set_tos` is `set_tos_v4`, `set_ttl` is
+`set_ttl_v4`, `ttl` is `ttl_v4`). The lock files lose the old socket2 and
+`windows-sys` 0.52.
+
 ## Anyway Stream 0.1.0-beta.11 (2026-12-23)
 
 `anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge` and
@@ -67,7 +155,12 @@ Moving from 0.1.0-beta.10:
   8 on 12 threads), with the card 40 ppm off the network.
 - How much is saved depends on the processor: on an Intel Xeon W-1290P a
   stream of 1 to 8 channels takes 40 to 48 % of what it did (2 channels: 33
-  us of each 10 ms block, 81 before). ARM is not measured yet.
+  us of each 10 ms block, 81 before).
+- On ARM, a Raspberry Pi 5 (Cortex-A76 at 2.4 GHz, Linux 6.18, nearly idle),
+  it takes 33 to 48 % (2 channels: 60 us, 164 before), and 31 stereo streams
+  played to 32 outputs take 2.43 ms of each 10 ms block, 6.21 ms before:
+  0.1.0-beta.10 against 0.1.0-beta.11, the fastest 2 % of the blocks, three
+  rounds, the same audio to the bit.
 - A feed that plays more than 8 channels of one stream costs about what it
   did.
 

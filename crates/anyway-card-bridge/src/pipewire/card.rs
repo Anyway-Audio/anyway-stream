@@ -930,6 +930,16 @@ impl CardIo for PwIo {
         Ok(real)
     }
 
+    /// The ring keeps the newest [`RING_FRAMES`] written.
+    fn oldest_output(&self, near: u64) -> u64 {
+        let outputs = self.outputs.try_borrow();
+        let Some(head) = outputs.ok().and_then(|outputs| outputs.head()) else {
+            return 0;
+        };
+        let ahead = i64::from(head.wrapping_sub(near as u32) as i32);
+        near.saturating_add_signed(ahead - RING_FRAMES as i64)
+    }
+
     fn health(&self) -> CardHealth {
         CardHealth::new(self.shared.input_missing.load(Ordering::Relaxed), false)
             .with_driven(self.shared.driving.load(Ordering::Relaxed))
@@ -1528,6 +1538,29 @@ mod tests {
     fn widths_pack_and_unpack() {
         assert_eq!(unpack(pack((64, 3))), (64, 3));
         assert_eq!(unpack(pack((0, 0))), (0, 0));
+    }
+
+    /// The oldest frame the card says it has is a ring behind its newest,
+    /// about its present, once it ran for longer than the ring holds. In
+    /// the PipeWire daemon the environment names.
+    #[test]
+    #[ignore = "makes nodes in the real PipeWire graph: run by hand on a bench"]
+    fn the_card_says_what_its_ring_has_lost() {
+        let mut card = PwCard::new(PwCardConfig::named("Anyway Card ring")).unwrap();
+        card.set_rate(192_000).unwrap();
+        let io = card.io().unwrap();
+        for _ in 0..1_000 {
+            io.tick(local_now_ns() as u64);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let present = io.frame_at(local_now_ns()) as i64;
+        let cycle = i64::from(io.shared.cycle.load(Ordering::Relaxed));
+        for near in [present - 40_000, present] {
+            let oldest = io.oldest_output(near as u64) as i64;
+            let ahead = oldest + RING_FRAMES as i64 - present;
+            println!("measured: the newest is {ahead} frames ahead of the present, cycle {cycle}");
+            assert!(ahead.abs() <= 4 * cycle, "{ahead}");
+        }
     }
 
     /// The card against the PipeWire daemon of the machine running the

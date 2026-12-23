@@ -656,7 +656,10 @@ impl<C: CardIo, S> Engine<C, S> {
             feeds: Vec::with_capacity(capacity.feeds),
             feed_slots: Vec::with_capacity(capacity.feeds),
             sends: (0..capacity.sends).map(|_| None).collect(),
-            history: OutputHistory::new(most_channels),
+            history: OutputHistory::new(
+                most_channels,
+                CardFormat::DEFAULT.history_frames(MAX_BLOCK),
+            ),
             next_in: None,
             next_out: None,
             input_lead,
@@ -673,10 +676,12 @@ impl<C: CardIo, S> Engine<C, S> {
     }
 
     /// The engine, run at `format` instead of 48 kHz in 1 ms packets: its
-    /// line counts at the rate, and the sends' packets are cut at it.
-    /// Before it runs (it sets the line afresh).
+    /// line counts at the rate, the sends' packets are cut at it, and the
+    /// card's history, empty, holds its time at it. Before it runs (it sets
+    /// the line afresh, and allocates).
     pub(crate) fn at(mut self, format: CardFormat) -> Self {
         self.format = format;
+        self.history = OutputHistory::new(self.most_channels, format.history_frames(MAX_BLOCK));
         self.line = Line::at(format);
         self
     }
@@ -695,7 +700,6 @@ impl<C: CardIo, S> Engine<C, S> {
         );
         self.feeds.clear();
         self.feed_slots.clear();
-        self.history = OutputHistory::new(self.most_channels);
         self.next_in = None;
         self.next_out = None;
         self.timing_epoch = self.card.timing_epoch();
@@ -1043,11 +1047,23 @@ impl<C: CardIo, S> Engine<C, S> {
             // As in write_inputs.
             return Err(Stale);
         }
+        // Late: the card may have lost some of it. Asked after each read,
+        // so that what it lost meanwhile is not taken as read.
+        let late = to - from > MAX_BLOCK as u64;
         while from < to && outputs > 0 {
             let n = ((to - from) as usize).min(MAX_BLOCK);
             let out = &mut self.out[..n * outputs];
             self.card.read_output(from, out)?;
-            self.history.push(from, outputs, out);
+            let lost = match late {
+                true => self.card.oldest_output(from).saturating_sub(from),
+                false => 0,
+            };
+            let lost = lost.min(n as u64);
+            if lost > 0 {
+                self.history.push_lost(from, outputs, lost as usize);
+            }
+            let read = &out[lost as usize * outputs..];
+            self.history.push(from + lost, outputs, read);
             from += n as u64;
         }
         self.next_out = Some(from);
@@ -1816,6 +1832,12 @@ mod tests {
                 engine.card.per_ns.set(rate as f64 * 1e-9);
                 engine = engine.rerated(CardFormat::new(rate, 1000).unwrap());
             }
+            assert_eq!(
+                engine.history.frames(),
+                CardFormat::new(rate, 1000)
+                    .unwrap()
+                    .history_frames(MAX_BLOCK)
+            );
             let (to_engine, commands) = sync_channel(4);
             let (back, returned) = sync_channel(16);
             let back = HandBack::new(back, capacity);
@@ -1990,6 +2012,8 @@ mod tests {
         health: CardHealth,
         /// Its timing epoch ([`CardIo::timing_epoch`]).
         epoch: u32,
+        /// The oldest frame of its outputs it still has.
+        oldest: u64,
     }
 
     /// The Mac card's input lead and output lag, the fake card's by default
@@ -2021,6 +2045,7 @@ mod tests {
                     read_samples: Vec::new(),
                     health: CardHealth::default(),
                     epoch: 0,
+                    oldest: 0,
                 }),
             }
         }
@@ -2122,12 +2147,17 @@ mod tests {
                 .reads
                 .push((frame, out.len() / outputs));
             self.state.borrow_mut().read_samples.push(out.len());
-            for (i, row) in out.chunks_exact_mut(outputs).enumerate() {
+            let oldest = self.state.borrow().oldest;
+            for (at, row) in (frame..).zip(out.chunks_exact_mut(outputs)) {
                 for (c, sample) in row.iter_mut().enumerate() {
-                    *sample = output(frame + i as u64, c);
+                    *sample = if at < oldest { 0.0 } else { output(at, c) };
                 }
             }
+            // As PipeWire's card: only what is not there yet is not real.
             Ok(out.len() / outputs)
+        }
+        fn oldest_output(&self, _: u64) -> u64 {
+            self.state.borrow().oldest
         }
     }
 
@@ -2418,6 +2448,57 @@ mod tests {
         }
         assert_eq!(bench.shared.sends[0].silent.load(Ordering::Relaxed), 1);
         assert!(take_peak(&bench.shared.sends[0].peak) > 0.0);
+    }
+
+    /// After a stall every packet that goes out with silence in it counts as
+    /// without audio, whichever ran out: the ring of the Mac's card (43 ms
+    /// at 192 kHz), that of PipeWire's (85 ms), or the engine's history (cut
+    /// to 50 ms here). At 48 kHz, for the same times.
+    #[test]
+    fn a_packet_silent_after_a_stall_is_counted_whichever_ran_out() {
+        const PACKET: usize = FRAMES_PER_PACKET as usize;
+        let keeps_all = 10_000;
+        for (ring_ms, history_ms, stall, silent) in [
+            (43, 200, 40, 0),
+            (43, 200, 60, 18),
+            (43, 200, 95, 53),
+            (85, 200, 80, 0),
+            (85, 200, 95, 11),
+            (keeps_all, 200, 95, 0),
+            (keeps_all, 50, 48, 0),
+            (keeps_all, 50, 80, 32),
+        ] {
+            let what = format!("ring {ring_ms} ms, history {history_ms}, stall {stall}");
+            let model = model(0.0);
+            let mut bench = Bench::new(Clock::Fixed(model), 0, 1);
+            bench.engine.history = OutputHistory::new(MAC_MOST, history_ms * PACKET);
+            bench.settle(None);
+            bench.run(300, None);
+            let count = |bench: &Bench| bench.shared.sends[0].silent.load(Ordering::Relaxed);
+            let before = count(&bench);
+            bench.now += stall * MS;
+            let present = bench.engine.card.frame_at(bench.now) as u64;
+            bench.engine.card.state.borrow_mut().oldest = present - ring_ms * PACKET as u64;
+            bench.engine.tick(bench.now).unwrap();
+            // The packets of the stall, as a send catches up on them.
+            let first = MEDIA.frame(model.ptp_ns(bench.now)) - PACKET as i64 * stall;
+            let mut with_silence = 0;
+            for k in 0..stall {
+                let frame = first + k * PACKET as i64;
+                let mut samples = vec![9.0f32; PACKET * 2];
+                let mut cut = bench.engine.cut(&[1, 2], &bench.shared.sends[0]);
+                cut.fill(frame, &model, &MEDIA, &mut samples);
+                let taken = frame - send_behind(MAC_LAG, CardFormat::DEFAULT);
+                let card_frame = bench.engine.line.card_frame(taken).unwrap() as u64;
+                for (at, row) in (card_frame..).zip(samples.as_chunks::<2>().0) {
+                    let real = [output(at, 1), output(at, 2)];
+                    assert!(*row == real || *row == [0.0; 2], "{what}: frame {at}");
+                }
+                with_silence += u64::from(samples.contains(&0.0));
+            }
+            assert_eq!(count(&bench) - before, with_silence, "{what}");
+            assert_eq!(with_silence, silent, "{what}");
+        }
     }
 
     /// M1: a re-rate makes the line again, and the count of resyncs since
@@ -4605,7 +4686,7 @@ mod tests {
         assert_eq!(read(&receiver), None, "one packet only");
         // The next, as the real-time thread sends it: cut from the card's
         // history (silence, the line not locked), stamped a packet on.
-        let (line, history) = (Line::new(), OutputHistory::new(MAC_MOST));
+        let (line, history) = (Line::new(), OutputHistory::new(MAC_MOST, 9_600));
         let counters = SendCounters::default();
         let cutter = Cutter {
             line: &line,

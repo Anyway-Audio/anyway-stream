@@ -16,7 +16,7 @@ name = "anyway"
 path = "src/main.rs"
 
 [dependencies]
-anyway-stream = { path = "../../crates/anyway-stream", version = "=0.1.0-beta.11" }
+anyway-stream = { path = "../../crates/anyway-stream", version = "=0.1.0-beta.12" }
 # Multicast DNS for `send --serve-sdp`'s RAVENNA listing: Anyway Base's
 # crate, as the library takes it, with its socket driver.
 anyway-dns = { version = "0.1.0-beta.12", features = ["std"] }
@@ -24,12 +24,12 @@ clap = { version = "4", features = ["derive"] }
 ctrlc = { version = "3", features = ["termination"] }
 toml = "1"
 serde = { version = "1", features = ["derive"] }
-anyway-card-bridge = { path = "../../crates/anyway-card-bridge", version = "=0.1.0-beta.11" }
-anyway-stream-audio = { path = "../../crates/anyway-stream-audio", version = "=0.1.0-beta.11" }
+anyway-card-bridge = { path = "../../crates/anyway-card-bridge", version = "=0.1.0-beta.12" }
+anyway-stream-audio = { path = "../../crates/anyway-stream-audio", version = "=0.1.0-beta.12" }
 
 [dev-dependencies]
 # Constructors of the bridge's values, for the tests of `anyway card`.
-anyway-card-bridge = { path = "../../crates/anyway-card-bridge", version = "=0.1.0-beta.11", features = ["test-support"] }
+anyway-card-bridge = { path = "../../crates/anyway-card-bridge", version = "=0.1.0-beta.12", features = ["test-support"] }
 
 [features]
 # Sound cards in PipeWire that run at the network's rate: one programs
@@ -43,7 +43,7 @@ pipewire = ["dep:pipewire", "anyway-card-bridge/pipewire"]
 # hear IGMP queries. The versions the library already brings in.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-socket2 = { version = "0.5", features = ["all"] }
+socket2 = { version = "0.6", features = ["all"] }
 
 # The Mac sound card (`anyway card`): the library of the program that owns it.
 [target.'cfg(target_os = "macos")'.dependencies]

@@ -16,11 +16,11 @@ name = "anyway-bench"
 path = "src/main.rs"
 
 [dependencies]
-anyway-stream = { path = "../../crates/anyway-stream", version = "=0.1.0-beta.11" }
+anyway-stream = { path = "../../crates/anyway-stream", version = "=0.1.0-beta.12" }
 clap = { version = "4", features = ["derive"] }
 ctrlc = "3"
 libc = "0.2"
-socket2 = { version = "0.5", features = ["all"] }
+socket2 = { version = "0.6", features = ["all"] }
 # The subnet mask where there is no getifaddrs (Windows), as anyway-stream
 # lists interfaces.
 if-addrs = "0.16"

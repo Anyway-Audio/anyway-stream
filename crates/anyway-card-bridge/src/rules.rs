@@ -102,6 +102,17 @@ impl CardFormat {
         (2 * self.packet_frames).max(self.rate.div_ceil(500))
     }
 
+    /// How many frames of the card's output the engine keeps for its sends.
+    /// A send further behind than 100 ms skips to the present (the
+    /// library's limit on how late a packet leaves), so what is older than
+    /// that is never cut: 100 ms, a packet and the margin it is cut behind
+    /// ([`CardFormat::margin_frames`]), and the largest `block` read at
+    /// once. Never less than 9,600, 200 ms at 48 kHz.
+    pub(crate) fn history_frames(self, block: usize) -> usize {
+        let behind = self.rate.div_ceil(10) + self.packet_frames + self.margin_frames();
+        (behind as usize + block).max(9_600)
+    }
+
     /// The media clock the card's line counts in: frames since the PTP
     /// epoch at the card's rate.
     pub(crate) fn media(self) -> MediaClock {
