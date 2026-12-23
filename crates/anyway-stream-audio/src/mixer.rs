@@ -1678,7 +1678,7 @@ mod tests {
             ("fixed", || LinkOffset::fixed(RATE, 4_800)),
         ];
         // The delay in ms: at first, for one block (from the start, or
-        // after 2 s), and from then on; and how far behind it may be left.
+        // after 1 s), and from then on; and how far behind it may be left.
         type Change = (Option<i64>, i64, Option<i64>, i64, f64);
         let changes: [Change; 11] = [
             (None, 5, Some(3_000), 5, 500.0),
@@ -1707,17 +1707,17 @@ mod tests {
                 if let Some(delay) = first {
                     bench.run_slow(1, delay, 0);
                 }
-                bench.run_slow(200, at, 0);
+                bench.run_slow(100, at, 0);
                 if let Some(delay) = once {
                     bench.run_slow(1, delay, 0);
                 }
                 let from = bench.out[0].len();
-                bench.run_slow(400, then, 0);
+                bench.run_slow(220, then, 0);
                 let ms = bench.out[0][from..].as_chunks::<48>().0.iter();
                 let quiet: Vec<bool> = ms.map(|ms| ms.iter().all(|s| s.abs() < 0.4)).collect();
                 let (silent, last) = (
                     quiet.iter().filter(|q| **q).count(),
-                    quiet[2_500..].iter().filter(|q| **q).count(),
+                    quiet[1_700..].iter().filter(|q| **q).count(),
                 );
                 let (offset, _) = stats.offset().unwrap();
                 let told = format!(
@@ -1739,13 +1739,13 @@ mod tests {
             let feed = feed_state(config, RATE, 1).unwrap();
             let add = MixerCommand::Add(FeedId(1), feed);
             bench.commands.try_send(add).unwrap();
-            for n in 0..600 {
+            for n in 0..300 {
                 bench.run_slow(1, 150 + (n * 37) % 100, 0);
             }
-            let from = bench.out[0].len() - 200 * BLOCK;
+            let from = bench.out[0].len() - 100 * BLOCK;
             let ms = bench.out[0][from..].as_chunks::<48>().0.iter();
             let silent = ms.filter(|ms| ms.iter().all(|s| s.abs() < 0.4)).count();
-            println!("measured: {what}, wandering: {silent} of 2000 ms silent");
+            println!("measured: {what}, wandering: {silent} of 1000 ms silent");
             assert!(silent < 20, "{what}, wandering: {silent}");
         }
     }

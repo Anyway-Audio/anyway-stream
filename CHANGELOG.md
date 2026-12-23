@@ -19,9 +19,11 @@ under them and stay as written.
 quarter of a second after it asks for audio never played a stream timed by PTP
 (half a second for one timed from its own packets): the delay was capped with
 the card's part in it, and what the output asked for had not been sent yet. The
-card's delay beyond 100 ms is on top of the cap now, up to 5 s. Outputs of 100
-ms or less play as before. Tested with a mixer that has such a delay, up to 2 s,
-not with a Bluetooth or AirPlay output.
+card's delay beyond 100 ms is on top of the cap now, up to 5 s: once it has
+lasted for 0.2 s, and until the card has needed less for a second, as when
+another output takes over. Outputs that need 100 ms or less play as before.
+Tested with a mixer that has such delays, up to 2 s, not with a Bluetooth or
+AirPlay output.
 
 ## Anyway Stream 0.1.0-beta.13 (2026-12-23)
 
