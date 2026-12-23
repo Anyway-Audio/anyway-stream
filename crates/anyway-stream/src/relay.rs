@@ -917,7 +917,7 @@ mod tests {
             (relay, packets)
         });
         // The sources go on all the while.
-        let mut go_on = |sources: &mut Vec<Source>, n: usize| {
+        let go_on = |sources: &mut Vec<Source>, n: usize| {
             let frame = 4_800 + n as i64 * PACKET as i64;
             sources.iter_mut().for_each(|s| s.arrives(frame));
             newest.store(frame as u64, Ordering::Relaxed);
