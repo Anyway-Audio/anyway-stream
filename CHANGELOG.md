@@ -13,6 +13,25 @@ under them and stay as written.
 
 ## Unreleased
 
+### Fixed: PipeWire card, a block read as the writer wrote over it is counted
+
+`anyway-stream`, `anyway-card-bridge`. On PipeWire the oldest frame the card
+still had came from the ring's head, which the writer moves after it has
+written over a block: a block read at that very moment could go out silent
+and not be counted in "without audio". It comes now from what the writer
+moves before it writes (new in the library: `RingReader::oldest`, the oldest
+frame the ring still holds). On macOS `anyway-card-bridge` now depends on
+`anyway-card-layout` directly, and the card takes the size of its ring from
+it in place of a copy; nothing else changes there.
+
+### Changed: a lane's memory is waited for by time
+
+`anyway-stream`. When channels change, the wait for a lane that is busy was
+counted in sleeps of 100 us; it is now a time. Fifty such sleeps are 5 ms on
+Linux but up to 0.8 s on Windows, whose sleeps may take 15 ms: on GitHub's
+Windows machine a change of channels took 107 ms on average with readers
+and a writer spinning.
+
 ## Anyway Stream 0.1.0-beta.12 (2026-12-23)
 
 `anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge` and
@@ -90,9 +109,7 @@ had been written over, it read silence and took it for what was played, so
 part of the packets that went out silent were missing from "without audio".
 Each of them counts now. New in the trait `CardIo`, for hosts of cards of
 their own: `oldest_output`, the oldest frame the card still has (by default 0:
-it keeps everything, or does not say). New in the library, for what a reader
-of a ring asks after a read: `RingReader::oldest`, the oldest frame the ring
-still holds.
+it keeps everything, or does not say).
 
 ### Changed: socket2 0.6
 
