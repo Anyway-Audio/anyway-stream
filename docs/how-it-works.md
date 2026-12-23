@@ -196,7 +196,7 @@ on.
 
 `relay_no_alloc` checks that the sending thread neither allocates nor
 frees, also while the routes change. Eight channels from eight streams of
-eight cost it 2.4 µs a packet on a laptop under load. No command uses it
+eight cost it 3 to 4 µs a packet on a laptop under load. No command uses it
 yet, and it has been tried on loopback only.
 
 ## Finding streams: RAVENNA, DNS servers and unicast

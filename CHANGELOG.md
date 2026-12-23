@@ -26,7 +26,8 @@ under them and stay as written.
   send thread nothing is allocated, freed or waited for.
 - Audio that is not there is silence with a ramp of 1 ms either side. A
   stream that brings nothing new for longer than the shift and 100 ms is
-  not read again until something new comes.
+  not read again until something new comes, and a new tap is silent until
+  its source brings something (a packet time at most while it runs).
 - `PacketSource::format` names the only format a source can fill (`None`
   by default), and `SendSession::accepts` refuses one that does not fit.
   `send_next` sends silence for it, and a link refuses it when opened.

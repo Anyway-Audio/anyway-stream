@@ -228,6 +228,10 @@ fn the_cost_of_a_relayed_packet() {
         })
         .collect();
     control.set(taps).unwrap();
+    // Something new from each: until then a new tap is silent.
+    for (writer, _) in &mut held {
+        writer.put(48_000, &[0.25; PACKET * 8]);
+    }
     let model = ClockModel::fixed(0, 0);
     let media = MediaClock {
         sample_rate: 48_000,
@@ -238,12 +242,16 @@ fn the_cost_of_a_relayed_packet() {
         .map(|_| {
             let began = Instant::now();
             for n in 0..100_000i64 {
-                let frame = 4_800 + (n % 800) * PACKET as i64;
+                // Within the time a stream that brings nothing counts as
+                // running, so that it is audio that is copied.
+                let frame = 4_800 + (n % 100) * PACKET as i64;
                 source.fill(frame, &model, &media, black_box(&mut out));
             }
             began.elapsed().as_nanos() as f64 / 100_000.0
         })
         .collect();
     runs.sort_by(f64::total_cmp);
+    let counts = control.counts();
+    assert!(counts.iter().all(|c| c.audio > 33_000_000), "{counts:?}");
     println!("8 channels from 8 streams of 8: {:.0} ns a packet", runs[3]);
 }

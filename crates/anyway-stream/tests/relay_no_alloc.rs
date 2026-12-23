@@ -45,16 +45,22 @@ fn relaying_allocates_and_frees_nothing_while_the_routes_change() {
     let changing = std::thread::spawn(move || {
         let mut changes = 0u64;
         while !stopping.load(Ordering::Relaxed) {
+            let mut writers = Vec::new();
             let taps = (0..4u16)
                 .map(|n| {
                     let (mut writer, reader) = ring(2, 4_096);
                     writer.put(4_800, &[0.5; PACKET * 2 * 8]);
+                    writers.push(writer);
                     let anchor = AnchorWriter::new(0);
                     let tap = Tap::of_ring_for_test(reader, anchor.reader(), n % 2);
                     (!(changes + u64::from(n)).is_multiple_of(5)).then_some(tap)
                 })
                 .collect();
             control.set(taps).unwrap();
+            // Something new: until then a new tap is silent.
+            for mut writer in writers {
+                writer.put(4_800 + 8 * PACKET as u32, &[0.5; PACKET * 2]);
+            }
             changes += 1;
             std::thread::yield_now();
         }

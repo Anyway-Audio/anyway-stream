@@ -70,9 +70,10 @@ pub struct Tap {
     timing: Arc<AtomicU8>,
     channel: u16,
     /// One past the newest frame of the stream when last looked at, and the
-    /// relay's frame when that last moved on.
+    /// relay's frame when that last moved on: `None` until it has, since the
+    /// tap was set.
     head: Option<u32>,
-    head_moved: i64,
+    head_moved: Option<i64>,
     edge: Edge,
 }
 
@@ -143,7 +144,7 @@ impl Tap {
             timing,
             channel,
             head: None,
-            head_moved: 0,
+            head_moved: None,
             edge: Edge::NONE,
         }
     }
@@ -176,12 +177,14 @@ impl Tap {
             self.last = now;
         }
         let head = self.ring.head();
-        if head != self.head || self.head.is_none() {
-            (self.head, self.head_moved) = (head, frame);
+        if head != self.head {
+            (self.head, self.head_moved) = (head, Some(frame));
         }
-        // Nothing new for longer than the shift could cover: the stream has
-        // stopped, until something new comes.
-        let stopped = frame - self.head_moved >= shift + STOPPED_AFTER;
+        // Nothing new for longer than the shift could cover, or not since the
+        // tap was set: the stream has stopped, until something new comes.
+        let stopped = self
+            .head_moved
+            .is_none_or(|moved| frame - moved >= shift + STOPPED_AFTER);
         let held = head.is_none()
             || stopped
             || !self.last.playing
@@ -407,12 +410,20 @@ impl RelayControl {
     ///
     /// The taps replaced are freed here (at the next call, those just
     /// replaced), never on the send thread.
-    pub fn set(&self, taps: Vec<Option<Tap>>) -> Result<(), RelayError> {
+    ///
+    /// A tap not in the set before is silent until its source brings
+    /// something new, a packet time at most while it runs.
+    pub fn set(&self, mut taps: Vec<Option<Tap>>) -> Result<(), RelayError> {
         if taps.len() != self.channels {
             return Err(RelayError::Taps {
                 given: taps.len(),
                 channels: self.channels,
             });
+        }
+        // What each source has now is what "something new" is measured
+        // against: what its ring holds may be from the day before.
+        for tap in taps.iter_mut().flatten() {
+            (tap.head, tap.head_moved) = (tap.ring.head(), None);
         }
         let freed = {
             let mut exchange = self
@@ -681,7 +692,12 @@ mod tests {
         };
         arrive_until(&mut source, 1_002_000.0);
         control.set(vec![Some(source.tap(0))]).unwrap();
-        fill(&mut relay, 1_002_000 - PACKET as i64, 1);
+        // Something new, the fade in, and on.
+        for before in [3, 2, 1] {
+            let frame = 1_002_000 - before * PACKET as i64;
+            arrive_until(&mut source, (frame + 2 * PACKET as i64) as f64);
+            fill(&mut relay, frame, 1);
+        }
         let before = control.counts()[0];
         let mut other = 0;
         for n in 0..500 {
@@ -768,12 +784,13 @@ mod tests {
         }
         let (mut relay, control) = relay(1, 48).unwrap();
         control.set(vec![Some(source.tap(0))]).unwrap();
+        source.arrives(4_800);
         for n in 0..1_000 {
             fill(&mut relay, 4_800 + n * PACKET as i64, 1);
         }
         let counts = control.counts()[0];
-        assert_eq!((counts.audio, counts.lost), (48, 0));
-        assert_eq!(counts.late, 4_800);
+        assert_eq!((counts.audio, counts.lost), (96, 0));
+        assert_eq!(counts.late, 4_752);
         assert_eq!(total(&counts), 48_000);
         // And before the first packet, it is not late either.
         let empty = Source::new(1, 0);
@@ -812,8 +829,9 @@ mod tests {
                 .iter()
                 .enumerate()
             {
-                // From the first change on: before it the line is silent.
-                if n > 5 {
+                // From the first change on: before it the line is silent, and
+                // up over the packet after it.
+                if n > 6 {
                     let at = sent + i as i64 - 96;
                     assert_eq!(row[0], sample(at, 1), "packet {n}");
                     assert_eq!(row[2], sample(at, 0), "packet {n}");
@@ -886,25 +904,31 @@ mod tests {
     #[test]
     fn setting_routes_never_blocks_the_send_thread() {
         let mut sources: Vec<Source> = (0..4).map(|n| Source::new(2, n * 1_000)).collect();
-        for source in &mut sources {
-            for frame in (0..9_600).step_by(PACKET) {
-                source.arrives(frame);
-            }
-        }
         let (mut relay, control) = relay(2, 96).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
-        let stopping = stop.clone();
+        let newest = Arc::new(AtomicU64::new(4_800));
+        let (stopping, reached) = (stop.clone(), newest.clone());
         let sending = std::thread::spawn(move || {
             let mut packets = 0u64;
             while !stopping.load(Ordering::Relaxed) {
-                fill(&mut relay, 4_800, 2);
+                fill(&mut relay, reached.load(Ordering::Relaxed) as i64, 2);
                 packets += 1;
             }
             (relay, packets)
         });
+        // The sources go on all the while.
+        let mut go_on = |sources: &mut Vec<Source>, n: usize| {
+            let frame = 4_800 + n as i64 * PACKET as i64;
+            sources.iter_mut().for_each(|s| s.arrives(frame));
+            newest.store(frame as u64, Ordering::Relaxed);
+            frame
+        };
         for n in 0..100_000usize {
             let tap = |k: usize| Some(sources[(n + k) % 4].tap((n % 2) as u16));
             control.set(vec![tap(0), tap(1)]).unwrap();
+            if n % 8 == 0 {
+                go_on(&mut sources, n / 8);
+            }
         }
         // The last set stands.
         control
@@ -914,12 +938,15 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         let (mut relay, packets) = sending.join().unwrap();
         assert!(packets > 100, "{packets}");
-        fill(&mut relay, 4_800, 2);
-        let out = fill(&mut relay, 4_800, 2);
-        assert_eq!((out[0], out[1]), (sample(4_704, 1), sample(4_704, 0)));
-        for counts in control.counts() {
-            assert_eq!(total(&counts), counts.audio, "{counts:?}");
+        for n in 12_500..12_504 {
+            let frame = go_on(&mut sources, n);
+            let out = fill(&mut relay, frame, 2);
+            if n == 12_503 {
+                let at = frame - 96;
+                assert_eq!((out[0], out[1]), (sample(at, 1), sample(at, 0)));
+            }
         }
+        assert!(control.counts().iter().all(|c| c.audio > 0));
     }
 
     /// The taps changed from are let go of, by the end that changes routes.
@@ -1077,5 +1104,36 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         writing.join().unwrap();
         assert_eq!(wrong, 0, "of {audio}");
+    }
+
+    /// Found by review: a tap set in the half second in which a day-old
+    /// source's timestamps come round played 88 ms of its last audio.
+    #[test]
+    fn a_new_tap_is_silent_until_its_source_brings_something_new() {
+        let mut source = Source::new(1, 77);
+        for frame in (0..48_000).step_by(PACKET) {
+            source.arrives(frame);
+        }
+        // Taken while it ran, or a day later: set where the ring's audio has
+        // the right timestamps again.
+        let early = source.tap(0);
+        source.arrives(48_000);
+        let round: i64 = 1 << 32;
+        for tap in [early, source.tap(0)] {
+            let (mut relay, control) = relay(1, 384).unwrap();
+            control.set(vec![Some(tap)]).unwrap();
+            for frame in (round + 40_000..round + 60_000).step_by(PACKET) {
+                assert_eq!(fill(&mut relay, frame, 1), [0.0; PACKET], "at {frame}");
+            }
+            let counts = control.counts()[0];
+            assert_eq!((counts.audio, counts.late), (0, 0), "{counts:?}");
+        }
+        // One that runs is heard from its next packet.
+        let (mut relay, control) = relay(1, 48).unwrap();
+        control.set(vec![Some(source.tap(0))]).unwrap();
+        source.arrives(48_048);
+        fill(&mut relay, 48_096, 1);
+        source.arrives(48_096);
+        assert_eq!(fill(&mut relay, 48_144, 1)[7], sample(48_103, 0));
     }
 }
