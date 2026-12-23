@@ -397,6 +397,56 @@ const FLAG_UTC_OFFSET_VALID: u16 = 0x0004;
 /// against it.
 #[cfg(test)]
 const FLAGS_ANNOUNCE: u16 = FLAG_PTP_TIMESCALE | FLAG_UTC_OFFSET_VALID;
+/// flagField leap61 and leap59: the last minute of the UTC day has a second
+/// more, or one less (IEEE 1588-2019 Table 37).
+const FLAG_LEAP61: u16 = 0x0001;
+const FLAG_LEAP59: u16 = 0x0002;
+
+/// A UTC day, ns.
+const DAY_NS: i64 = 86_400_000_000_000;
+/// A leap second still announced this long after midnight is the one just
+/// gone, not one for the next: a master may take a few Announces to drop the
+/// flag (IEEE 1588-2019 9.4).
+const LEAP_OVER_NS: i64 = 3_600_000_000_000;
+/// How long after a leap second the host may take to know the new offset: it
+/// reads its sources again every minute.
+const HOST_LEAP_NS: i64 = 180_000_000_000;
+
+/// The UTC offset of the master followed, kept while this clock carries that
+/// master's time on (IEEE 1588-2019 9.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CarriedUtc {
+    offset: i16,
+    /// The leap second the master announced: the PTP time from which the
+    /// offset is another, ns, and by how much.
+    leap: Option<(i64, i16)>,
+    /// Local time until which the host may still have the offset from before
+    /// a leap second.
+    host_late_until: Option<i64>,
+    /// The host knows another offset.
+    disputed: bool,
+    /// Which has been said.
+    said: bool,
+}
+
+/// The leap second in an Announce's flags, for the end of the UTC day that
+/// PTP time `ptp_ns` is in: when the offset changes, PTP time, and by what.
+fn leap_ahead(flags: u16, offset: i16, ptp_ns: i64) -> Option<(i64, i16)> {
+    let by = match (flags & FLAG_LEAP61 != 0, flags & FLAG_LEAP59 != 0) {
+        (true, false) => 1,
+        (false, true) => -1,
+        _ => return None,
+    };
+    let offset_ns = i64::from(offset) * 1_000_000_000;
+    let utc_ns = ptp_ns.checked_sub(offset_ns)?;
+    if utc_ns.rem_euclid(DAY_NS) < LEAP_OVER_NS {
+        return None;
+    }
+    let midnight = (utc_ns.div_euclid(DAY_NS) + 1).checked_mul(DAY_NS)?;
+    // 23:59:60 comes first, or 23:59:59 does not come.
+    let at = midnight.checked_add(offset_ns + i64::from(by) * 1_000_000_000)?;
+    Some((at, by))
+}
 /// Test hook (`test-hooks` builds only): what every clock of this process
 /// announces in place of its own, so that a test can be a grandmaster
 /// whose time is traceable (SMPTE ST 2110-10 clause 8.2). 0 for nothing;
@@ -656,6 +706,15 @@ pub enum PtpEvent {
         grandmaster: ClockIdentity,
         /// How far the second Sync was from the time the lock gave, in nanoseconds.
         off_by_ns: i64,
+    },
+    /// This clock serves the time of a master it followed, with the UTC offset
+    /// that master gave, and the host knows another. The master's is kept, not
+    /// announced as valid. Said once each time this clock takes over.
+    UtcOffsetDisputed {
+        /// The offset announced, TAI less UTC, s.
+        masters_s: i16,
+        /// The offset the host knows.
+        host_s: i16,
     },
     /// The path delay to the master followed moved from `from_ns` to
     /// `to_ns`, by more than the lock bound. The lock is withdrawn with it
@@ -1576,8 +1635,8 @@ impl ClockConfig {
                 .is_none_or(|list| list.contains(grandmaster))
     }
 
-    /// The flags this clock's Announce carries: never traceable, never a
-    /// leap second.
+    /// The flags this clock's Announce carries on its own time: never
+    /// traceable, never a leap second.
     fn announce_flags(&self) -> u16 {
         let flags = if self.utc_offset_valid {
             FLAG_PTP_TIMESCALE | FLAG_UTC_OFFSET_VALID
@@ -1954,7 +2013,11 @@ pub struct OrdinaryClock {
     followed_time: Option<ClockModel>,
     /// The UTC offset the leader followed states as valid, kept while its
     /// time is carried on; `None` while serving on this clock's own time.
-    leader_utc_offset: Option<i16>,
+    carried_utc: Option<CarriedUtc>,
+    /// The UTC offset the host last knew, and whether it knows it now
+    /// ([`OrdinaryClock::set_known_utc_offset`]).
+    host_utc: Option<i16>,
+    host_knows_utc: bool,
     /// The last time given by [`OrdinaryClock::clock`], and whether it is
     /// giving one now.
     given: Option<ClockModel>,
@@ -2146,7 +2209,9 @@ impl OrdinaryClock {
             role: Role::Listening,
             own_time,
             followed_time: None,
-            leader_utc_offset: None,
+            carried_utc: None,
+            host_utc: None,
+            host_knows_utc: false,
             given: None,
             giving: false,
             slew: None,
@@ -2354,7 +2419,9 @@ impl OrdinaryClock {
     fn own_announce(&self) -> Announce {
         Announce {
             origin_ns: 0,
-            utc_offset: self.leader_utc_offset.unwrap_or(self.config.utc_offset),
+            utc_offset: self
+                .carried_utc
+                .map_or(self.config.utc_offset, |carried| carried.offset),
             priority1: self.config.priority1,
             clock_class: self.config.quality.clock_class,
             clock_accuracy: announce_for_tests()
@@ -2529,7 +2596,7 @@ impl OrdinaryClock {
         let status = self.follower.status();
         let (parent, gm, flags) = match followed {
             Some((port, announce, flags)) => (port, announce, flags),
-            None => (self.config.identity, own, self.config.announce_flags()),
+            None => (self.config.identity, own, self.announce_flags()),
         };
         let current = match followed {
             Some((_, announce, _)) => CurrentDs {
@@ -2955,9 +3022,9 @@ impl OrdinaryClock {
         self.finish_rejoining(now_ns);
         let following = self.follower.status().state != LockState::NoMaster;
         if following {
-            if let Some(quality) = self.follower.grandmaster_quality() {
-                self.leader_utc_offset = quality.utc_offset_valid.then_some(quality.utc_offset);
-            }
+            self.note_leaders_utc(now_ns);
+        } else {
+            self.carry_utc_on(now_ns);
         }
         // A better clock heard lately may have just taken over from a
         // master that went, or be one that announces irregularly: wait for
@@ -3001,7 +3068,7 @@ impl OrdinaryClock {
                 carried_on = true;
             } else {
                 // Its own time: no leader's offset goes with it.
-                self.leader_utc_offset = None;
+                self.carried_utc = None;
             }
             self.next_announce = now_ns;
             self.next_sync = now_ns;
@@ -3517,9 +3584,105 @@ impl OrdinaryClock {
     }
 
     /// The UTC offset announced from now on ([`ClockConfig::utc_offset`]):
-    /// for a host that reads its sources again.
+    /// for a host that reads its sources again. Another one than before
+    /// replaces also the offset kept from a master whose time this clock
+    /// carries on; the same one again does not.
     pub fn set_utc_offset(&mut self, seconds: i16) {
+        self.host_utc.get_or_insert(self.config.utc_offset);
+        self.set_known_utc_offset(Some(seconds));
+    }
+
+    /// The UTC offset the host knows now, from a source that vouches for it
+    /// (the kernel's, or a leap second list that has not expired), or `None`
+    /// while it knows none: call it as often as the host looks.
+    ///
+    /// Announced on this clock's own time. While it carries on the time of a
+    /// master it followed, that master's offset stays, for it is known to go
+    /// with that time, until what the host knows changes: a leap second. A
+    /// host that knows another than the master's is said once
+    /// ([`PtpEvent::UtcOffsetDisputed`]), and the offset is then not
+    /// announced as valid.
+    pub fn set_known_utc_offset(&mut self, known: Option<i16>) {
+        self.host_knows_utc = known.is_some();
+        let Some(seconds) = known else {
+            return;
+        };
+        if self.host_utc.is_some_and(|was| was != seconds) {
+            self.carried_utc = None;
+        }
+        self.host_utc = Some(seconds);
         self.config.utc_offset = seconds;
+    }
+
+    /// Takes the followed master's UTC offset and the leap second it
+    /// announces.
+    fn note_leaders_utc(&mut self, now_ns: i64) {
+        let Some((_, announce, flags)) = self.follower.master_announce() else {
+            return;
+        };
+        let valid = flags & FLAG_UTC_OFFSET_VALID != 0;
+        self.carried_utc = valid.then(|| CarriedUtc {
+            offset: announce.utc_offset,
+            // No midnight is known on another timescale, nor before a lock.
+            leap: (flags & FLAG_PTP_TIMESCALE != 0)
+                .then(|| self.clock().or(self.followed_time))
+                .flatten()
+                .and_then(|time| leap_ahead(flags, announce.utc_offset, time.ptp_ns(now_ns))),
+            host_late_until: None,
+            disputed: false,
+            said: false,
+        });
+    }
+
+    /// Applies the leap second a master announced when its time comes, and
+    /// says when the host knows another offset than the master gave.
+    fn carry_utc_on(&mut self, now_ns: i64) {
+        let time = match self.role {
+            Role::Master => Some(self.own_time),
+            _ => self.followed_time,
+        };
+        let Some(carried) = self.carried_utc.as_mut() else {
+            return;
+        };
+        if let (Some((at_ns, by)), Some(time)) = (carried.leap, time) {
+            if time.ptp_ns(now_ns) >= at_ns {
+                carried.offset = carried.offset.saturating_add(by);
+                carried.leap = None;
+                carried.host_late_until = Some(now_ns.saturating_add(HOST_LEAP_NS));
+            }
+        }
+        if carried.host_late_until.is_some_and(|until| now_ns < until) {
+            return;
+        }
+        let host = self.host_utc.filter(|_| self.host_knows_utc);
+        carried.disputed = host.is_some_and(|host| host != carried.offset);
+        if carried.said || self.role != Role::Master {
+            return;
+        }
+        if let (true, Some(host_s)) = (carried.disputed, host) {
+            carried.said = true;
+            let masters_s = carried.offset;
+            self.push(now_ns, PtpEvent::UtcOffsetDisputed { masters_s, host_s });
+        }
+    }
+
+    /// The flags this clock's Announces carry now.
+    fn announce_flags(&self) -> u16 {
+        let own = self.config.announce_flags();
+        let Some(carried) = self.carried_utc else {
+            return own;
+        };
+        let leap = match carried.leap {
+            Some((_, by)) if by > 0 => FLAG_LEAP61,
+            Some(_) => FLAG_LEAP59,
+            None => 0,
+        };
+        let disputed = if carried.disputed {
+            FLAG_UTC_OFFSET_VALID
+        } else {
+            0
+        };
+        (own & !disputed) | leap
     }
 
     /// Whether the Announces from now on state the UTC offset as valid
@@ -3564,7 +3727,7 @@ impl OrdinaryClock {
             self.announce_sequence = self.announce_sequence.wrapping_add(1);
             let header = self.header(
                 ptp::ANNOUNCE,
-                self.config.announce_flags(),
+                self.announce_flags(),
                 self.announce_sequence,
                 log,
             );
@@ -6492,6 +6655,173 @@ mod tests {
         network.clocks[0].config.utc_offset_valid = false;
         network.run(5.0);
         assert_eq!(announced(&network.clocks[1]), UTC_OFFSET_S);
+    }
+
+    /// A follower that takes over in the last minutes of a UTC day, the
+    /// master having stated `flags` more: what it announces then, UTC offset
+    /// and flags, at each of so many `seconds`.
+    fn announced_over_midnight(
+        flags: u16,
+        host: Option<i16>,
+        seconds: usize,
+    ) -> (Vec<(i16, u16)>, OrdinaryClock) {
+        // UTC 23:56:00 at the start.
+        let start_s = 20_000 * 86_400 - 240 + 37;
+        let mut network = Network::new(vec![
+            clock(1, true, 2, start_s),
+            clock(2, true, 200, start_s + 7),
+        ]);
+        network.clocks[1].set_known_utc_offset(host);
+        network.clocks[1].set_utc_offset_valid(host.is_some());
+        network.run(20.0);
+        assert_eq!(network.role(0), Role::Master);
+        // The master announces the leap second as one that carries it does.
+        network.clocks[0].carried_utc =
+            leap_ahead(flags, 37, start_s * 1_000_000_000).map(|leap| CarriedUtc {
+                offset: 37,
+                leap: Some(leap),
+                host_late_until: None,
+                disputed: false,
+                said: false,
+            });
+        network.run(20.0);
+        assert_eq!(network.role(1), Role::Follower);
+        network.running[0] = false;
+        while network.role(1) != Role::Master {
+            network.run(1.0);
+        }
+        let announced = (0..seconds)
+            .map(|_| {
+                network.run(1.0);
+                let clock = &network.clocks[1];
+                (clock.own_announce().utc_offset, clock.announce_flags())
+            })
+            .collect();
+        (announced, network.clocks.remove(1))
+    }
+
+    /// The master had announced a leap second for the midnight: the clock
+    /// that carries its time on announces it too, and at that midnight the
+    /// offset is the next one and the flag goes, though the host knows
+    /// nothing. Without a flag nothing changes.
+    #[test]
+    fn a_leap_second_the_lost_master_announced_is_applied_at_its_midnight() {
+        for (flag, after) in [(FLAG_LEAP61, 38), (FLAG_LEAP59, 36)] {
+            let (announced, clock) = announced_over_midnight(flag, None, 240);
+            let base = FLAG_PTP_TIMESCALE;
+            assert_eq!(announced[0], (37, base | flag));
+            assert_eq!(*announced.last().unwrap(), (after, base));
+            // Once, both together.
+            let changes = announced.windows(2).filter(|w| w[0] != w[1]).count();
+            assert_eq!(changes, 1, "{announced:?}");
+            assert!(!disputed(&clock));
+        }
+        let (announced, _) = announced_over_midnight(0, None, 240);
+        assert!(announced.iter().all(|&a| a == announced[0]));
+    }
+
+    fn disputed(clock: &OrdinaryClock) -> bool {
+        all_events(clock)
+            .iter()
+            .any(|e| matches!(e, PtpEvent::UtcOffsetDisputed { .. }))
+    }
+
+    /// The host learns of the leap second a minute late, as it may: nothing
+    /// is said, and the offset does not go back and forth.
+    #[test]
+    fn a_host_late_to_know_a_leap_second_disputes_nothing() {
+        let (announced, mut clock) = announced_over_midnight(FLAG_LEAP61, Some(37), 240);
+        let valid = FLAG_PTP_TIMESCALE | FLAG_UTC_OFFSET_VALID;
+        assert_eq!(*announced.last().unwrap(), (38, valid));
+        assert!(!disputed(&clock));
+        clock.set_known_utc_offset(Some(38));
+        assert_eq!(clock.own_announce().utc_offset, 38);
+        assert_eq!(clock.announce_flags(), valid);
+    }
+
+    /// When the offset changes, by the flags: to the end of the UTC day, and
+    /// not for a flag left standing just after midnight.
+    #[test]
+    fn a_leap_second_is_at_the_end_of_the_utc_day() {
+        let s = 1_000_000_000;
+        let midnight = 20_000 * DAY_NS + 37 * s;
+        let noon = midnight - DAY_NS / 2;
+        assert_eq!(leap_ahead(FLAG_LEAP61, 37, noon), Some((midnight + s, 1)));
+        assert_eq!(leap_ahead(FLAG_LEAP59, 37, noon), Some((midnight - s, -1)));
+        assert_eq!(leap_ahead(0, 37, noon), None);
+        assert_eq!(leap_ahead(FLAG_LEAP59 | FLAG_LEAP61, 37, noon), None);
+        assert_eq!(leap_ahead(FLAG_LEAP61, 37, midnight + 5 * s), None);
+    }
+
+    /// The offset of the master followed goes with its time until what the
+    /// host knows changes. The service says what the host knows every
+    /// second, changed or not and known or not; and one that knows another
+    /// from the start replaces nothing: said once, not announced as valid.
+    #[test]
+    fn a_carried_utc_offset_stays_until_the_hosts_changes() {
+        let taken_over = |host: &[Option<i16>]| {
+            let mut network =
+                Network::new(vec![clock(1, true, 100, 1_000), clock(2, true, 200, 5_000)]);
+            network.run(20.0);
+            network.running[0] = false;
+            for &known in host {
+                network.clocks[1].set_known_utc_offset(known);
+                network.run(40.0);
+            }
+            assert_eq!(network.role(1), Role::Master);
+            let clock = network.clocks.remove(1);
+            let valid = clock.announce_flags() & FLAG_UTC_OFFSET_VALID != 0;
+            let said = all_events(&clock)
+                .iter()
+                .filter(|e| matches!(e, PtpEvent::UtcOffsetDisputed { .. }))
+                .count();
+            (clock.own_announce().utc_offset, valid, said)
+        };
+        let (a, b) = (Some(37), Some(38));
+        assert_eq!(taken_over(&[a, a, a]), (37, true, 0));
+        assert_eq!(taken_over(&[a, None, a]), (37, true, 0));
+        // A leap second.
+        assert_eq!(taken_over(&[a, a, b]), (38, true, 0));
+        assert_eq!(taken_over(&[a, None, b]), (38, true, 0));
+        // Another from the start, whether or not it is known all the time.
+        assert_eq!(taken_over(&[b, b, b]), (37, false, 1));
+        assert_eq!(taken_over(&[b, None, b, None, b]), (37, false, 1));
+        // First known late: no change of a known one.
+        assert_eq!(taken_over(&[None, None, b]), (37, false, 1));
+    }
+
+    /// The UTC offset announced follows the host's at a leap second, on this
+    /// clock's own time and on that of a master it followed (IEEE 1588-2019
+    /// 9.4).
+    #[test]
+    fn the_utc_offset_announced_changes_at_a_leap_second() {
+        let announced = |network: &mut Network| {
+            let before = network.sent.len();
+            network.run(1.5);
+            network.sent[before..]
+                .iter()
+                .rev()
+                .find_map(|b| match ptp::parse(b) {
+                    Ok((h, Message::Announce(a))) if h.source == identity(2) => Some(a.utc_offset),
+                    _ => None,
+                })
+        };
+        let clocks = || vec![clock(1, true, 100, 1_000), clock(2, true, 200, 5_000)];
+        // On its own time.
+        let mut network = Network::new(clocks());
+        network.running[0] = false;
+        network.run(20.0);
+        assert_eq!(announced(&mut network), Some(37));
+        network.clocks[1].set_utc_offset(38);
+        assert_eq!(announced(&mut network), Some(38));
+        // On the time of a master it followed.
+        let mut network = Network::new(clocks());
+        network.run(20.0);
+        network.running[0] = false;
+        network.run(80.0);
+        assert_eq!(announced(&mut network), Some(37));
+        network.clocks[1].set_utc_offset(38);
+        assert_eq!(announced(&mut network), Some(38), "carried on");
     }
 
     #[test]
