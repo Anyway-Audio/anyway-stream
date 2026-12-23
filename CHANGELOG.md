@@ -27,9 +27,10 @@ its notes, which are below, as well as these.
 
 What is in it, the fault first:
 
-- **Fixed, old and serious:** in rare cases playing fell silent for seconds
-  (`RingReader::arrivals`, in every version since 0.1.0-alpha.5). When
-  exactly is in the entry under Fixed.
+- **Fixed, old and serious:** a stream that was silent for more than 12.4
+  hours at 48 kHz (6.2 at 96, 3.1 at 192) and came back could stop all sound
+  on that card for 2 to 5 seconds, once. In every version since
+  0.1.0-alpha.5. Anyway Route was not affected.
 - A stream that dnsmasq serves is found with `--dns-domain`.
 - A send at a high rate goes silent less easily on a busy machine, and the
   silence for what the card lost is counted.
@@ -45,6 +46,20 @@ and above all its **Breaking** line: `log_min_pdelay_req_interval` of
 `None` for the profile's own rate), with Pdelay_Reqs 8 a second under
 ST 2059-2 and the DF bit not set by default. Moving from 0.1.0-beta.11
 (for those who built it from the tag): nothing Breaking.
+
+### Fixed: a stream back after half a day stopped all sound for 2 to 5 s
+
+`anyway-stream`. A stream that had been silent for more than 12.4 hours at 48
+kHz (13.5 at 44.1, 6.2 at 96, 3.1 at 192), its receive session running on,
+and then came back held up the audio callback for 2 to 5 s, once, and with it
+everything else on that sound card. As a silence ends, the callback counts
+how much of it came late; it went through 2 billion frames there, and never
+goes through more than the receive buffer holds now. It did so for silences
+up to twice as long, then not, and so on in turn. Playback that ran late by
+all the buffer holds, and caught up, did it too: that takes a card that plays
+all it missed, and the cards here skip to the present. In every version from
+0.1.0-alpha.5 to 0.1.0-beta.11. Anyway Route joins a silent stream again
+every 30 s, so it does not come to this.
 
 ### Fixed: sessions that dnsmasq serves are found with `--dns-domain`
 
