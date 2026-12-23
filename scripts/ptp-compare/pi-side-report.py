@@ -16,6 +16,7 @@ Ends with status 1 if a build was judged for less than 90 % of the seconds.
 import argparse
 import bisect
 import math
+import os
 import re
 import statistics
 import sys
@@ -54,6 +55,31 @@ def quantile(q, p):
     return q[min(len(q) - 1, int(p * len(q)))]
 
 
+def figures(errors):
+    v = list(errors)
+    q = sorted(map(abs, v))
+    return [quantile(q, .5), quantile(q, .99), q[-1],
+            math.sqrt(statistics.fmean(e * e for e in v)), statistics.fmean(v),
+            statistics.pstdev(v)]
+
+
+def compare(what, one, a, other, b):
+    both = a.keys() & b.keys()
+    if not both:
+        return
+    nearer = sum(abs(b[t]) < abs(a[t]) for t in both)
+    rms = [math.sqrt(statistics.fmean(x[t] ** 2 for t in both)) for x in (a, b)]
+    # Ten-minute parts, as neighbouring seconds are not independent.
+    parts = {}
+    for t in both:
+        parts.setdefault(t // 600, []).append(t)
+    better = [sum(b[t] ** 2 for t in p) < sum(a[t] ** 2 for t in p)
+              for p in parts.values() if len(p) > 300]
+    print(f"{what}: {other} is nearer the leader than {one} in "
+          f"{100 * nearer / len(both):.0f} % of the seconds and {sum(better)} of {len(better)} "
+          f"parts of ten minutes; its RMS error is {rms[1] / max(rms[0], 1e-9):.2f} of {one}'s")
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("dirs", nargs="+")
@@ -80,17 +106,21 @@ def main():
         print("| build | median | p99 | max | rms | mean | rms about its mean "
               "| within what it states | CPU ms/s | readings |")
         print("|---|---|---|---|---|---|---|---|---|---|")
-        errors = {}
-        for who in "ab":
+        arms = [w for w in "abc" if os.path.exists(f"{d}/{w}.log")]
+        errors, steered = {}, {}
+        for who in arms:
             got, held, stated = {}, 0, 0
+            steered[who] = {}
             said = lines(f"{d}/{who}.log",
-                         r"follower=locked .*?system_offset_ns=(-?\d+)(?:.*?time_error_ns=(\d+))?")
-            for t, off, bound in said:
+                         r"follower=locked offset_ns=(-?\d+) system_offset_ns=(-?\d+)(?:.*?time_error_ns=(\d+))?")
+            for t, copy, off, bound in said:
                 j, c = net.at(t), card.at(t)
                 if not start <= t < end or j is None or c is None:
                     continue
                 e = whole(j + c - off)
                 got[int(t)] = e
+                # The servo's own copy of this clock, steered; this one is not.
+                steered[who][int(t)] = whole(copy) + e
                 if bound is not None:
                     stated += 1
                     held += abs(e) <= bound
@@ -99,27 +129,22 @@ def main():
                 short.append(f"{d} {who}: {len(got)} readings")
             if not got:
                 continue
-            v = list(got.values())
-            q = sorted(map(abs, v))
-            mean = statistics.fmean(v)
-            us = [quantile(q, .5), quantile(q, .99), q[-1],
-                  math.sqrt(statistics.fmean(e * e for e in v)), mean, statistics.pstdev(v)]
-            print(f"| {who} | " + " | ".join(f"{x / 1e3:.2f} µs" for x in us) +
+            print(f"| {who} | " + " | ".join(f"{x / 1e3:.2f} µs" for x in figures(got.values())) +
                   f" | {f'{100 * held / stated:.1f} %' if stated else '-'} | "
-                  f"{f'{cpu[who]:.1f}' if who in cpu else '-'} | {len(v)} |")
-        both = errors["a"].keys() & errors["b"].keys()
-        if both:
-            nearer = sum(abs(errors["b"][t]) < abs(errors["a"][t]) for t in both)
-            rms = [math.sqrt(statistics.fmean(errors[w][t] ** 2 for t in both)) for w in "ab"]
-            # Ten-minute parts, as neighbouring seconds are not independent.
-            parts = {}
-            for t in both:
-                parts.setdefault(t // 600, []).append(t)
-            better = [sum(errors["b"][t] ** 2 for t in p) < sum(errors["a"][t] ** 2 for t in p)
-                      for p in parts.values() if len(p) > 300]
-            print(f"\nb is nearer the leader in {100 * nearer / len(both):.0f} % of the seconds, "
-                  f"and in {sum(better)} of {len(better)} parts of ten minutes; "
-                  f"its RMS error is {rms[1] / max(rms[0], 1e-9):.2f} of a's\n")
+                  f"{f'{cpu[who]:.1f}' if who in cpu else '-'} | {len(got)} |")
+        print("\nWhat each would have made of this clock, had it steered it:\n")
+        print("| build | median | p99 | max | rms | mean | rms about its mean |")
+        print("|---|---|---|---|---|---|---|")
+        for who in arms:
+            if steered[who]:
+                print(f"| {who} | " + " | ".join(
+                    f"{x / 1e3:.2f} µs" for x in figures(steered[who].values())) + " |")
+        print()
+        for what, all_of in (("followed", errors), ("steered", steered)):
+            for one, other in [("a", "b"), ("a", "c"), ("b", "c")]:
+                if one in arms and other in arms:
+                    compare(what, one, all_of[one], other, all_of[other])
+        print()
     if short:
         sys.exit("TOO FEW READINGS: " + "; ".join(short))
 

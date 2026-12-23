@@ -327,7 +327,7 @@ the two binaries, here `./anyway-a` (without the change) and `./anyway-b`
    ```
 
    `the leader is` and the same identity; after 30 s `both judges work` and
-   `both builds follow; 600 s from` the time; at the end the table, with
+   `all builds follow; 600 s from` the time; at the end the table, with
    about 550 readings a build, then `the card's stamping mode is as it was`.
    If something is wrong it ends within a minute and says what.
 
@@ -360,3 +360,7 @@ the true error was within what the build states; processor time; and in how
 many of the seconds, and of the parts of ten minutes, b was nearer the
 leader. The parts decide: neighbouring seconds are not independent.
 `python3 -I pi-side-report.py side-quiet side-load` prints it again.
+
+A third build goes in with `--c PATH`. A second table says what each build's
+servo would have made of this clock, from the copy that `--observe` steers:
+two builds that follow alike and steer differently differ only there.

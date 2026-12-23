@@ -2,14 +2,14 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 Chase Fiore
 #
-# Two builds of `anyway` following one leader at the same time, on the same
+# Two or three builds of `anyway` following one leader at the same time, on the same
 # packets, with software stamps, judged by the cards' stamps: which reads the
 # leader's time better. Run as root on two machines whose cards have a PTP
 # hardware clock (Raspberry Pi 5).
 #
 #   pi-side.sh leader --iface eth0                              on the first
 #   pi-side.sh quiet  --iface eth0 --a PATH --b PATH --out DIR  on the second
-#         [--seconds 3600]
+#         [--c PATH] [--seconds 3600]
 #   pi-side.sh load   ... --nothing-is-recorded yes             the same with
 #         traffic, for which it prints two commands to run elsewhere
 #
@@ -26,13 +26,14 @@ die() { echo "pi-side.sh: $*" >&2; exit 1; }
 usage() { sed -n '5,23p' "$0" >&2; exit 2; }
 role=${1:-}
 case "$role" in leader|quiet|load) shift ;; *) usage ;; esac
-iface=eth0 domain=110 a="" b="" seconds=3600 out="" unrecorded=no
+iface=eth0 domain=110 a="" b="" c="" arms="a b" seconds=3600 out="" unrecorded=no
 while [ $# -gt 0 ]; do
   case "$1" in
     --iface) iface=$2; shift 2 ;;
     --domain) domain=$2; shift 2 ;;
     --a) a=$2; shift 2 ;;
     --b) b=$2; shift 2 ;;
+    --c) c=$2 arms="a b c"; shift 2 ;;
     --seconds) seconds=$2; shift 2 ;;
     --out) out=$2; shift 2 ;;
     --nothing-is-recorded) unrecorded=$2; shift 2 ;;
@@ -41,8 +42,8 @@ while [ $# -gt 0 ]; do
 done
 [ "$(id -u)" -eq 0 ] || die "needs root"
 [ "$domain" -gt 0 ] && [ "$domain" -le 127 ] || die "domain 1 to 127"
-for c in ptp4l hwstamp_ctl python3 ethtool; do
-  command -v $c >/dev/null || die "install $c"
+for tool in ptp4l hwstamp_ctl python3 ethtool; do
+  command -v $tool >/dev/null || die "install $tool"
 done
 pgrep -x ptp4l >/dev/null && die "a ptp4l runs already: stop it first"
 address=$(ip -4 -o addr show dev "$iface" | awk '{sub("/.*", "", $4); print $4; exit}')
@@ -53,7 +54,8 @@ tool() { python3 -I "$here/pi-config.py" "$@"; }
 if [ "$role" = leader ]; then
   out=$(mktemp -d /run/pi-side.XXXXXX)
 else
-  [ -x "$a" ] && [ -x "$b" ] || die "--a PATH --b PATH: the two anyway binaries"
+  [ -x "$a" ] && [ -x "$b" ] || die "--a PATH --b PATH: the anyway binaries"
+  [ -z "$c" ] || [ -x "$c" ] || die "--c PATH: the third anyway binary"
   [ -n "$out" ] || die "--out DIR"
   [ -e "$out" ] && die "$out is there already"
   if [ "$role" = load ]; then
@@ -129,8 +131,8 @@ carried() { # bytes in and out of the interface so far
   awk -v i="$iface:" '{ sub(":", ": ") } $1 == i { print $2 ":" $10 }' /proc/net/dev
 }
 
-{ date -u; uname -r; "$a" --version; "$b" --version; ptp4l -v; ethtool "$iface" | grep -i speed
-  sha256sum "$a" "$b"; echo "$role, $seconds s"
+{ date -u; uname -r; for x in $arms; do eval "\"\$$x\" --version; sha256sum \"\$$x\""; done; ptp4l -v; ethtool "$iface" | grep -i speed
+  echo "$role, $seconds s"
   cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || true
 } > "$out/about.txt" 2>&1
 
@@ -159,25 +161,25 @@ grep -q "master offset" "$out/judge-net.log" ||
 grep -q "offset_ns=" "$out/judge-sys.log" ||
   die "the card's clock is not read: $(tail -1 "$out/judge-sys.log")"
 echo "both judges work"
-for x in a b; do
+for x in $arms; do
   eval "program=\$$x"
   bg "$x.log" "$program" --interface "$address" --domain "$domain" \
     --ptp-hardware-timestamps off ptp sys --observe --untraceable \
     --untraceable-limit-ms 0 --utc-offset 37
 done
-echo "both builds follow; $seconds s from $(date -u +%H:%M:%S) UTC"
+echo "all builds follow; $seconds s from $(date -u +%H:%M:%S) UTC"
 i=0
 while [ "$i" -lt "$seconds" ]; do
   tool mark "$(carried)" >> "$out/bytes.txt"
   [ -s "$out/others" ] && die "another clock came to domain $domain: $(cat "$out/others")"
-  [ "$i" -ne 30 ] || for x in a b; do
+  [ "$i" -ne 30 ] || for x in $arms; do
     grep -q "follower=locked" "$out/$x.log" || die "$x has no lock after 30 s: $(tail -1 "$out/$x.log")"
   done
   sleep 10
   i=$((i + 10))
 done
 # Processor time of the two, clock ticks: the programs are the stampers' children.
-for x in a b; do
+for x in $arms; do
   eval "program=\$$x"
   for p in $(pgrep -f "^$program .*--observe"); do
     [ "$(readlink "/proc/$p/exe")" = "$(readlink -f "$program")" ] &&
