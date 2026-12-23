@@ -23,13 +23,34 @@ under them and stay as written.
   buffer then loses nothing. This is now a declared departure,
   `aes67.late-burst`, in the AES67 statement, with what was measured.
 - With `--conformance strict` or `aes67=strict` (`late_burst` off), for
-  `send` and for the sends of `card`, no packet is sent that is later than 17 packet times, or 17 ms if that is less.
+  `send` and for the sends of `card`, no packet is sent that is later than
+  17 packet times, or 17 ms if that is less.
   Later ones are skipped with their sequence numbers, so receivers count
   them lost, and those still within the limit are sent. The status line of
   `send` says how many and how often (`SendSession::stalls`): often means
   that the machine wakes the sender too late for this packet time.
 - `anyway-stream` and `anyway-cli` require Anyway Base's crates from
   0.1.0-beta.10.
+
+### Added: levels
+
+- `anyway_stream::levels`: the peak and the mean square
+  of each channel of the audio a thread handles, measured on that thread
+  while somebody holds a `LevelWatch` and at no other time. On the audio
+  thread it allocates nothing, takes no lock and makes no system call; with
+  nobody watching it loads one flag a block. `anyway-stream-audio`:
+  `Output::levels` gives those of what the card is given, by output, after
+  the guard. Nothing else changes: an output nobody watches plays as before.
+
+### Added: whether an interface has a link
+
+- `anyway-stream`: `link::link_up(address)` and
+  `link::link_up_on(name, address)`, whether the interface that holds an
+  address has a link (a cable with something at its other end, a Wi-Fi
+  network joined), on Linux, macOS and Windows. `None` when the system
+  cannot say: a virtual interface never reads as down for having no
+  carrier. An address that is gone, or with `link_up_on` held by another
+  interface now, is `Some(false)`. Not for a real-time thread.
 
 ### Fixed: `--conformance` for one standard
 
@@ -59,6 +80,18 @@ under them and stay as written.
 - `aes67.priority1`, `aes67.announce-interval` and
   `aes67.announce-timeout` still switch together. A mix of them is refused
   with the two settings that work.
+
+### Fixed: the UTC offset of a clock that took over, at a leap second
+
+- A clock that carried on the time of a master it had followed kept
+  announcing that master's currentUtcOffset for good, so after a leap second
+  devices that show UTC by it were 1 s off (PTP time and audio were not).
+  The offset now changes when the host's known one does, and at the midnight
+  for which the master had announced a leap second, which the clock then
+  announces too (leap59, leap61). A host that knows another offset than the
+  master gave does not replace it: `PtpEvent::UtcOffsetDisputed` says so
+  once, and the offset is not announced as valid.
+- **Added:** `OrdinaryClock::set_known_utc_offset`.
 
 ### Fixed: links in the documents
 

@@ -2207,7 +2207,7 @@ impl PtpService {
                             let synchronised = net::system_clock_synchronised();
                             let tai = net::tai_offset();
                             clock.with(|clock| {
-                                clock.set_utc_offset(tai.seconds);
+                                clock.set_known_utc_offset(tai.known.then_some(tai.seconds));
                                 clock.set_utc_offset_valid(synchronised && tai.known)
                             });
                         }

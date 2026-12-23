@@ -2780,6 +2780,10 @@ impl PtpNarration {
             PtpEvent::TimeStepped { by_ns } => {
                 format!("PTP: time stepped by {}", signed_time(by_ns))
             }
+            PtpEvent::UtcOffsetDisputed { masters_s, host_s } => format!(
+                "PTP: serving the time of the grandmaster that went, with its UTC offset, {masters_s} \
+                 s, though this machine has {host_s} s; not announced as valid"
+            ),
             PtpEvent::NotServing(why) => {
                 self.serving = false;
                 format!("PTP: not serving: {}", why_not_serving(why, link))
