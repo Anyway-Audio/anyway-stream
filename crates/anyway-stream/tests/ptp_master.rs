@@ -1064,7 +1064,7 @@ fn am824_is_sent_and_received_exact_when_timed_by_st_2059_2_ptp() {
         ("AX of ST 2110-31", Am824, 44_100, 1000, [2, 6]),
         ("AX of ST 2110-31", Am824, 96_000, 1000, [2, 2]),
     ];
-    exact_when_timed_by_st_2059_2_ptp(42080, 232, &corners);
+    exact_when_timed_by_st_2059_2_ptp(42080, 226, &corners);
 }
 
 /// (level, encoding, rate, packet time in microseconds, channel counts)
@@ -1266,7 +1266,7 @@ fn packets_20_packet_times_out_of_place_are_all_placed_when_timed_by_ptp() {
             origin: Ipv4Addr::LOCALHOST,
             session_id: 1,
             session_version: 1,
-            destination: Ipv4Addr::new(239, 69, 233, n as u8),
+            destination: Ipv4Addr::new(239, 69, 227, n as u8),
             port: 5004,
             ttl: 0,
             payload_type: 97,
