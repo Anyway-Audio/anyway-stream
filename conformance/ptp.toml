@@ -29,7 +29,7 @@ answer = "https://github.com/Anyway-Audio/anyway-stream/issues"
 
 [[identification]]
 item = "Implementation and version"
-answer = "Anyway Stream 0.1.0-beta.10: the `anyway` command and the `anyway-stream` library"
+answer = "Anyway Stream 0.1.0-beta.11: the `anyway` command and the `anyway-stream` library"
 
 [[identification]]
 item = "Systems"
@@ -161,9 +161,12 @@ evidence = ["test:a_serving_clock_announces_a_new_priority1_at_the_next_poll"]
 id = "7.6.2.4-a"
 level = "shall"
 feature = "priority2 can be set from 0 to 255"
-answer = "no"
-departures = ["ptp.priority2-fixed"]
-note = "It is 128 when serving, and no flag or setting changes it"
+answer = "yes"
+evidence = [
+  "test:priority2_is_announced_and_decides_between_clocks_alike",
+  "test:priority2_is_carried_into_the_clock",
+]
+note = "`--priority2`; 128 unless given"
 
 [[section.statement]]
 id = "7.6.2.5-a"
@@ -200,19 +203,19 @@ feature = "timeSource names the real source"
 answer = "partial"
 evidence = ["ci-test:pmc_reads_a_serving_clock in PTP management, against linuxptp's pmc"]
 departures = ["ptp.time-source"]
-note = "Right for a clock running free, wrong for one that NTP keeps"
+note = "Our own reading. The clock takes the system's time once, at the start, and runs free from then on, so it says INTERNAL_OSCILLATOR, also where a time service had set the system's clock"
 
 [[section.statement]]
 id = "9.4-a"
 level = "shall"
 feature = "currentUtcOffsetValid only when the offset comes from a primary reference"
-answer = "partial"
+answer = "yes"
 evidence = [
   "test:an_offset_not_known_is_never_announced_as_valid",
   "test:the_utc_offset_validity_follows_the_host_as_it_changes",
+  "test:a_lost_masters_leap_second_on_a_wrong_day_makes_its_offset_not_valid",
 ]
-departures = ["ptp.time-source"]
-note = "Set when a time service keeps the system clock and the offset is known"
+note = "Set while a time service keeps the system clock and the offset is known, from the system or a leap second list in date. Not where the two conflict"
 
 [[section.statement]]
 id = "9.4-b"
@@ -230,11 +233,12 @@ level = "shall"
 feature = "A leap second is announced ahead, when it is known"
 answer = "partial"
 evidence = [
+  "test:a_leap_second_the_host_knows_of_is_announced_and_made",
+  "test:a_leap_second_on_a_wrong_day_or_taken_back_is_not_made",
+  "test:the_leap_second_list_gives_the_leap_second_of_the_day",
   "test:a_leap_second_the_lost_master_announced_is_applied_at_its_midnight",
-  "test:a_leap_second_is_at_the_end_of_the_utc_day",
 ]
-departures = ["ptp.leap-flags"]
-note = "Only by a clock that carries on the time of a master it has lost, when that master had announced it. On its own time it says leap59 and leap61 false, also when the system's time service knows of one"
+note = "From 12 h before, when the system's time service, its leap second list or the master it had followed says so. Only for the end of June and of December, where every one so far has been: one at the end of another month, which is allowed, would not be announced. Windows knows of none"
 
 [[section.statement]]
 id = "9.4-d"
@@ -242,11 +246,11 @@ level = "shall"
 feature = "The UTC offset changes within two Announce intervals of a leap second"
 answer = "partial"
 evidence = [
+  "test:a_leap_second_the_host_knows_of_is_announced_and_made",
   "test:the_utc_offset_announced_changes_at_a_leap_second",
   "test:a_leap_second_the_lost_master_announced_is_applied_at_its_midnight",
-  "test:a_carried_utc_offset_stays_until_the_hosts_changes",
 ]
-note = "In simulation, the first Announce after the system's figure changes has the new one, also on the time of a master it followed. That the running program reads that figure in time, once a second, no test shows, and no clock has been taken through a real leap second"
+note = "So for a leap second it has announced (9.4-c), in simulation. While it carries on the time of a master it has lost and only this machine knows of the leap second, the offset changes up to 60 s late. No clock has been taken through a real one"
 
 [[section.statement]]
 id = "8.2.5.2-a"
@@ -294,24 +298,24 @@ note = "Management only reads. Settings are made by flags, and priority1 from a 
 id = "8.2-a"
 level = "shall"
 feature = "The data sets hold what the clock is and does"
-answer = "partial"
+answer = "yes"
 evidence = [
   "test:management_reads_the_data_sets_of_a_follower_and_of_a_master",
+  "test:the_offset_from_the_master_is_read_back",
   "ci-test:pmc_reads_a_serving_clock in PTP management, against linuxptp's pmc",
   "ci-test:pmc_reads_an_st_2059_2_follower in PTP management, against linuxptp's pmc",
 ]
-note = "The default, parent and port data sets, stepsRemoved and the path delay are read back; the offset from the master is given and no test checks it"
 
 [[section.statement]]
 id = "9.3.5-a"
 level = "shall"
 feature = "They follow a change of role or of master"
-answer = "partial"
+answer = "yes"
 evidence = [
   "test:management_reads_the_data_sets_of_a_follower_and_of_a_master",
-  "test:the_utc_offset_announced_is_configured_or_the_leaders",
+  "test:the_time_properties_are_the_masters_while_it_is_followed",
+  "test:answers_go_in_the_order_asked_and_the_data_sets_change_whole",
 ]
-note = "Shown for the parent, stepsRemoved and the UTC offset. The rest of the time properties come from the master's Announce, and no test has them differ from this clock's own"
 
 [[section.statement]]
 id = "12.1-a"
@@ -334,9 +338,9 @@ id = "9.2.5-a"
 level = "shall"
 feature = "The state machine of figure 30, or of figure 31 for a clock that only follows"
 answer = "partial"
-evidence = ["test:alone_it_listens_then_becomes_grandmaster"]
+evidence = ["test:the_port_goes_through_the_states_an_ordinary_clock_of_class_248_has"]
 departures = ["ptp.port-states"]
-note = "It has listening, serving and following. There is no FAULTY and no DISABLED state either: a port whose network is gone sends nothing and tries again"
+note = "LISTENING, UNCALIBRATED, SLAVE and MASTER. There is no FAULTY and no DISABLED: a port whose network is gone sends nothing and tries again. PRE_MASTER and PASSIVE are not needed by the clocks the commands run (9.3.3-a)"
 
 [[section.statement]]
 id = "9.2.2-a"
@@ -352,33 +356,36 @@ evidence = [
 id = "9.2.6.9-a"
 level = "shall"
 feature = "A state decision at least once an Announce interval"
-answer = "unverified"
-note = "A decision is made at each Announce that arrives and at each pass of the clock, meant to be 10 ms apart at most; no test measures it"
+answer = "yes"
+evidence = ["test:a_state_decision_is_made_at_every_pass"]
+note = "At each pass, asked for 10 ms apart at most, and at each Announce that arrives"
 
 [[section.statement]]
 id = "9.2.6.12-a"
 level = "shall"
 feature = "The receipt timeout is announceReceiptTimeout of its own Announce intervals, and a random part of up to one more"
 answer = "partial"
+strict = "yes"
 evidence = [
+  "test:under_the_standard_election_a_time_out_counts_the_clocks_own_interval",
+  "test:under_the_standard_election_a_clock_that_starts_listens_for_its_receipt_time_out",
   "test:the_aes67_follower_keeps_four_intervals_and_its_6_s_floor_with_a_random_part",
-  "test:under_the_annex_a_defaults_a_master_is_lost_three_stated_intervals_after",
 ]
 departures = ["ptp.stated-interval", "ptp.listen-floor"]
-note = "The random part is there. The interval is the one the master states, as the option of 17.8 has it, and that option cannot be turned off (I.3.3-a). As delivered there is also a floor of 6 s, and long gaps lengthen it. In every mode a clock that starts listens for 6 s at least before it serves"
+note = "The random part is there in every mode. As delivered the interval is the one the master states (17.8), with a floor of 6 s, long gaps lengthen it, and a clock that starts listens for 6 s at least"
 
 [[section.statement]]
 id = "9.2.6.12-b"
 level = "shall"
 feature = "When it runs out, a clock that may serve does"
 answer = "partial"
-strict = "partial"
+strict = "yes"
 evidence = [
+  "test:under_the_standard_election_a_clock_serves_when_its_master_is_lost",
   "test:under_the_standard_election_a_lost_master_is_not_waited_for",
-  "ci-test:under_strict_a_better_clock_takes_over_at_once in PTP between two processes, on loopback",
 ]
-departures = ["ptp.serve-hold"]
-note = "Under strict it serves at once, but where another master has qualified it follows that one instead"
+departures = ["ptp.serve-hold", "ptp.records-kept"]
+note = "As delivered it follows the next best master it remembers, or waits for one to come back"
 
 [[section]]
 clause = "9.3"
@@ -389,17 +396,23 @@ id = "9.3.2.3-a"
 level = "shall"
 feature = "Records of masters weighed and not chosen are deleted"
 answer = "no"
+strict = "yes"
+evidence = ["test:under_the_standard_election_a_master_not_chosen_leaves_no_record"]
 departures = ["ptp.records-kept"]
-note = "They are kept, up to 16 for 64 s, so that the next best is followed at once when a master goes. No setting changes it"
+note = "As delivered they are kept, up to 16 for 64 s, so that the next best is followed at once when a master goes"
 
 [[section.statement]]
 id = "9.5.3-a"
 level = "shall"
 feature = "An Announce from a new master is discarded when the list is full"
 answer = "no"
-evidence = ["test:a_flood_of_new_identities_does_not_push_out_a_qualified_backup"]
+strict = "yes"
+evidence = [
+  "test:under_the_standard_election_a_full_list_discards_a_new_master",
+  "test:a_flood_of_new_identities_does_not_push_out_a_qualified_backup",
+]
 departures = ["ptp.records-kept"]
-note = "It takes the place of the one heard longest ago that has not qualified, so that a flood of names does not fill the list for good"
+note = "As delivered it takes the place of the one heard longest ago that has not qualified, so that a flood of names does not fill the list for good"
 
 [[section.statement]]
 id = "9.3.2.3-b"
@@ -421,12 +434,9 @@ level = "shall"
 feature = "A master qualifies within a window of four Announce intervals"
 answer = "no"
 strict = "yes"
-evidence = [
-  "test:under_the_annex_a_defaults_the_window_is_four_stated_intervals",
-  "test:the_qualification_window_is_four_stated_intervals_without_a_floor",
-]
-departures = ["ptp.foreign-window-floor"]
-note = "Under strict, four of the intervals the master states (17.8)"
+evidence = ["test:under_the_standard_election_the_window_is_four_of_the_clocks_own_intervals"]
+departures = ["ptp.foreign-window-floor", "ptp.stated-interval"]
+note = "As delivered four of the intervals the master states, and 4 s at least"
 
 [[section.statement]]
 id = "9.3.2.4-b"
@@ -472,11 +482,12 @@ id = "9.3.3-a"
 level = "shall"
 feature = "The state decision of figure 33 is acted on at once"
 answer = "partial"
-strict = "partial"
+strict = "yes"
 evidence = [
   "test:under_the_standard_election_a_better_clock_joining_serves_at_once_and_the_follower_steps",
   "test:under_the_standard_election_the_first_worse_announce_hands_over",
   "test:under_the_standard_election_a_better_master_needs_no_sync",
+  "test:the_port_goes_through_the_states_an_ordinary_clock_of_class_248_has",
   "ci-test:under_strict_a_better_clock_takes_over_at_once in PTP between two processes, on loopback",
 ]
 departures = [
@@ -484,9 +495,8 @@ departures = [
   "ptp.two-worse-announces",
   "ptp.sync-required",
   "ptp.leader-allow-list",
-  "ptp.port-states",
 ]
-note = "Under strict a clock that should serve does so at once, and one that should follow a better master does so once that one has qualified. There is no PASSIVE state"
+note = "Our own reading of figure 33: a clock of one port and class 128 or more, as the commands' are (248 or 255), never comes to PASSIVE. A program that sets a clockClass of 1 to 127 through the library would need that state, and gets a clock that follows the better one instead"
 
 [[section.statement]]
 id = "9.3.4-a"
@@ -519,9 +529,12 @@ note = "A Sync's Follow_Up is dropped when this clock is no longer the master by
 id = "9.5.2.2-a"
 level = "shall"
 feature = "Its own messages, heard again, are ignored"
-answer = "partial"
-evidence = ["test:our_own_announce_heard_three_times_is_no_clash"]
-note = "Shown for Announces, which are also watched for a clash of identities. The code drops the others by their sender; no test sends one back"
+answer = "yes"
+evidence = [
+  "test:a_clocks_own_messages_heard_again_are_ignored",
+  "test:our_own_announce_heard_three_times_is_no_clash",
+]
+note = "Announces are also watched for a clash of identities"
 
 [[section.statement]]
 id = "9.5.4-a"
@@ -544,15 +557,17 @@ evidence = [
 id = "9.5.8-a"
 level = "shall"
 feature = "Announces go at the stated interval: the mean, and 9 in 10, within 30 %"
-answer = "unverified"
-note = "The rate is seen on loopback (`strict_announces_the_annex_a_values`); the spread of the intervals has not been measured"
+answer = "yes"
+evidence = ["ci-test:announces_and_syncs_keep_the_stated_interval in PTP between two processes, on loopback"]
+note = "On loopback, at one a second"
 
 [[section.statement]]
 id = "9.5.9-a"
 level = "shall"
 feature = "The same for Syncs"
-answer = "unverified"
-note = "The number sent is counted in simulation; the intervals have not been measured"
+answer = "yes"
+evidence = ["ci-test:announces_and_syncs_keep_the_stated_interval in PTP between two processes, on loopback"]
+note = "On loopback, at eight a second"
 
 [[section.statement]]
 id = "9.5.9-b"
@@ -569,9 +584,9 @@ note = "But for one whose Follow_Up falls after this clock has stopped serving: 
 id = "9.5.9-c"
 level = "shall"
 feature = "A two-step Sync has an origin time of 0, or near the truth, and a correction of 0"
-answer = "partial"
-evidence = ["test:what_a_master_sends_is_well_formed"]
-note = "The origin is 0; no test reads the correction"
+answer = "yes"
+value = "0 and 0"
+evidence = ["test:a_two_step_sync_carries_no_time_and_no_correction"]
 
 [[section.statement]]
 id = "9.5.10-a"
@@ -610,12 +625,14 @@ id = "9.5.11-a"
 level = "shall"
 feature = "Delay_Req no more often, on average, than the master allows"
 answer = "partial"
+strict = "yes"
 evidence = [
+  "test:under_the_standard_election_delay_reqs_keep_to_the_interval_without_a_path_delay",
   "test:delay_reqs_are_spaced_irregularly_with_the_stated_interval_as_the_mean",
   "test:a_master_allowing_one_delay_req_in_32_s_is_asked_no_more_often",
 ]
 departures = ["ptp.first-delay-req"]
-note = "Kept once a path delay is held. Until the first answer comes it asks every second, also of a master that allows fewer"
+note = "As delivered it asks every second until a path delay is held, also of a master that allows fewer"
 
 [[section.statement]]
 id = "9.5.11-b"
@@ -862,9 +879,11 @@ evidence = [
 id = "I.3.2-c"
 level = "shall"
 feature = "priority1 and priority2 are 128 unless set (also I.4.2)"
-answer = "partial"
-evidence = ["test:under_the_ieee_1588_default_profiles_the_priorities_are_128_unless_set"]
-note = "So for a clock that serves when it is the best, and for one that only follows. With `--grandmaster` and no `--priority1`, priority1 is 250"
+answer = "yes"
+evidence = [
+  "test:under_the_ieee_1588_default_profiles_the_priorities_are_128_unless_set",
+  "test:a_grandmaster_announces_its_profiles_default_priority1",
+]
 
 [[section.statement]]
 id = "I.3.2-d"
@@ -880,17 +899,19 @@ evidence = [
 id = "I.3.2-e"
 level = "shall"
 feature = "The averaging time of the stated variance is 1 s (also I.4.2)"
-answer = "unverified"
-evidence = ["code:crates/anyway-stream/src/steadiness.rs"]
-note = "The code keeps one residual a second; no test names the figure"
+answer = "yes"
+evidence = ["test:the_variance_is_over_one_second"]
+note = "Shown on made-up errors, at 1, 8 and 128 Syncs a second"
 
 [[section.statement]]
 id = "I.3.3-a"
 level = "shall"
 feature = "The options of clauses 16 and 17 are off until asked for (also I.4.3)"
 answer = "no"
+strict = "yes"
+evidence = ["test:under_the_standard_election_a_time_out_counts_the_clocks_own_interval"]
 departures = ["ptp.stated-interval"]
-note = "17.8, which takes the timeouts from the interval the master states, is always on. No other is built, but the allow-list of grandmasters, which is not the standard's (`ptp.leader-allow-list`)"
+note = "As delivered 17.8 is on, which takes the timeouts from the interval the master states. Off under strict: then every clock of the domain has to have the same Announce interval, and a warning says when a master's is another. No other option is built, but the allow-list of grandmasters, which is not the standard's (`ptp.leader-allow-list`)"
 
 [[section.statement]]
 id = "I.3.3-b"
@@ -913,8 +934,9 @@ note = "No machine's free-running frequency has been measured"
 id = "I.3.4-b"
 level = "shall"
 feature = "A follower can follow any clock that is within 0.01 % (also I.4.4)"
-answer = "unverified"
-note = "Tested in simulation at 23 millionths, not at 100"
+answer = "yes"
+evidence = ["test:a_follower_follows_a_master_100_ppm_off"]
+note = "In simulation, within 2 µs"
 
 [[section]]
 clause = "Outside"
@@ -930,4 +952,4 @@ value = "neither: one port, an ordinary clock"
 id = "16-a"
 level = "information"
 feature = "Options of clauses 16 and 17"
-value = "none built but 17.8 (I.3.3-a): no unicast negotiation, path trace, security TLV or enhanced accuracy"
+value = "none built but 17.8, which strict turns off (I.3.3-a): no unicast negotiation, path trace, security TLV or enhanced accuracy"
