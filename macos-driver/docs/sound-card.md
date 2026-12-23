@@ -174,12 +174,15 @@ to nobody else. The design and its reasons are in
   `Reconfigured`, asks again (`reattach`) and carries on with the new
   memory, with no restart; and the old memory (about 17 MB) does not stay
   until the Mac restarts. `uninstall.sh` removes what the plug-in left
-  with `anyway-card forget-memory` when the tool is built in this folder:
-  only if the build and every folder above it pass install.sh's owner,
-  mode and access-list checks, and then as a copy in a new folder of
-  root's, checked against the build and run as `_coreaudiod` (the memory's
-  user), never the build itself as root. A package's uninstaller needs the
-  same step after its Core Audio restart.
+  after its Core Audio restart with the system's `python3` and code inline
+  in the script, run as `_coreaudiod` (the memory's user) from `/`: it
+  reads the record in `/anyway-card` (only if that is `_coreaudiod`'s,
+  mode 0600), removes the memory it names (only a name of the plug-in's
+  form) and `/anyway-card`. Nothing from the checkout is run or opened.
+  Without `python3` (no developer folder chosen) it says a restart of the
+  Mac frees the memory. `tests/forget_memory.sh` runs that code on fake
+  objects. `anyway-card forget-memory` (as `_coreaudiod` or root) does the
+  same from the library. A package's uninstaller needs the same step.
 - An engine of layout 2 cannot open the card's memory with this plug-in
   (the old name is held, mode 0600). This
   engine with a plug-in of layout 2 gets `AttachError::Version`.

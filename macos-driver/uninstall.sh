@@ -37,15 +37,14 @@
 # symbolic link.
 #
 # After Core Audio's restart it removes the shared memory the plug-in
-# left (about 17 MB, which would otherwise stay until the Mac restarts),
-# with this folder's `anyway-card forget-memory` if it was built
-# (target/release/anyway-card); without a build it says so. Root never runs
-# that build: it is used only if it and every folder above it are owned by
-# root or by the user who ran sudo, not writable by group or other, with no
-# access list and no symbolic link (as install.sh checks the checkout);
-# then it is copied into a new folder of root's, checked against the
-# original, and the copy is run as _coreaudiod, the user the memory belongs
-# to, which needs no more.
+# left (about 17 MB, which would otherwise stay until the Mac restarts):
+# the system's python3 (/usr/bin/python3, only when a developer folder is
+# chosen, so it never asks to install anything), run as _coreaudiod (the
+# user the memory belongs to, which needs no more) from /, with the code
+# below inline, reads the plug-in's record in /anyway-card (its own,
+# mode 0600), removes the memory it names (only a name of the plug-in's
+# form) and then /anyway-card. Nothing from this folder is run or opened.
+# Without python3 it says that a restart of the Mac frees the memory.
 CDPATH=
 set -e
 HERE="$(cd "$(/usr/bin/dirname "$0")" && pwd)"
@@ -74,87 +73,49 @@ fi
 if ! /usr/bin/killall coreaudiod; then
     echo "WARNING: Core Audio was not restarted (killall coreaudiod failed): the driver is removed but may still be loaded. Run: sudo /usr/bin/killall coreaudiod (if that does nothing: sudo /usr/bin/killall -9 coreaudiod)" >&2
 fi
-# Succeeds if $1 can be changed only by root or by the user who ran sudo
-# (uid $2), by install.sh's rules: not a symbolic link, owned by one of
-# them, and not writable by group or other; with $3 "checkout" also with no
-# access list (install.sh's checkout_ok), with $3 "parent" a folder above
-# the checkout, which may be sticky instead and whose access list is not
-# looked at (install.sh's parent_ok: macOS puts one on a home folder's
-# folders). Says why on stderr otherwise.
-forget_path_ok() {
-    if [ -L "$1" ]; then
-        echo "$1 is a symbolic link" >&2
-        return 1
+# forget-memory python begins (tests/forget_memory.sh runs this code)
+# argv: the held object's name, its owner's user name, the memory's prefix.
+FORGET_PY='
+import _posixshmem, mmap, os, pwd, re, stat, sys
+held, owner, prefix = sys.argv[1], sys.argv[2], sys.argv[3]
+try:
+    fd = _posixshmem.shm_open(held, os.O_RDONLY, 0)
+except FileNotFoundError:
+    print("the plug-in left no shared memory")
+    sys.exit(0)
+try:
+    st = os.fstat(fd)
+    if st.st_uid != pwd.getpwnam(owner).pw_uid or stat.S_IMODE(st.st_mode) != 0o600 or st.st_size < 64:
+        print("not removing " + held + ": it is not the plug-in\x27s (owner, mode or size)")
+        sys.exit(1)
+    m = mmap.mmap(fd, 64, prot=mmap.PROT_READ)
+    record = m[:64]
+    m.close()
+finally:
+    os.close(fd)
+name = None
+if record[:8] == b"AWCNAME1" and record[8] <= 31:
+    text = record[9:9 + record[8]]
+    if re.fullmatch(re.escape(prefix.encode()) + rb"[A-Za-z0-9_-]{16}", text):
+        name = text.decode("ascii")
+if name is not None:
+    try:
+        _posixshmem.shm_unlink(name)
+        print("removed the shared memory the plug-in left")
+    except FileNotFoundError:
+        print("the memory the plug-in recorded was already gone")
+else:
+    print("the plug-in recorded no memory of its own form")
+_posixshmem.shm_unlink(held)
+'
+# forget-memory python ends
+if /usr/bin/xcode-select -p >/dev/null 2>&1 && [ -x /usr/bin/python3 ]; then
+    if ! (cd / && /usr/bin/sudo -u _coreaudiod /usr/bin/python3 -I -c "$FORGET_PY" /anyway-card _coreaudiod /anyway-card.); then
+        echo "WARNING: the card's shared memory was not removed; a restart of the Mac frees it" >&2
     fi
-    if ! F_INFO="$(/usr/bin/stat -f '%u %p' "$1")"; then
-        echo "could not read the owner and mode of $1" >&2
-        return 1
-    fi
-    F_UID="${F_INFO%% *}"
-    F_MODE="${F_INFO##* }"
-    case "$F_UID$F_MODE" in
-        '' | *[!0-9]*)
-            echo "could not read the owner and mode of $1" >&2
-            return 1
-            ;;
-    esac
-    if [ "$F_UID" != 0 ] && [ "$F_UID" != "$2" ]; then
-        echo "$1 is owned by uid $F_UID, not by root or the user who ran sudo" >&2
-        return 1
-    fi
-    if [ $((0$F_MODE & 022)) -ne 0 ]; then
-        if [ "$3" != parent ] || [ $((0$F_MODE & 01000)) -eq 0 ]; then
-            echo "$1 can be written by its group or by everyone" >&2
-            return 1
-        fi
-    fi
-    if [ "$3" = checkout ]; then
-        if ! F_ACL="$(/usr/bin/find "$1" -maxdepth 0 -acl -print)"; then
-            echo "could not read the access list of $1" >&2
-            return 1
-        fi
-        if [ -n "$F_ACL" ]; then
-            echo "$1 has an access list" >&2
-            return 1
-        fi
-    fi
-}
-
-# Removes the shared memory the plug-in left (see the notes at the top).
-forget_memory() {
-    F_DIR="$(cd "$HERE/target/release" 2>/dev/null && pwd -P)" || F_DIR=
-    if [ -z "$F_DIR" ] || [ ! -f "$F_DIR/anyway-card" ] || [ -L "$F_DIR/anyway-card" ]; then
-        echo "the card's shared memory (about 17 MB) stays until the Mac restarts: no built anyway-card here to remove it"
-        return 0
-    fi
-    F_WHO="${SUDO_UID:-0}"
-    F_TOP="$(cd "$HERE" && pwd -P)"
-    F_OK=yes
-    for F_P in "$F_DIR/anyway-card" "$F_DIR" "$(/usr/bin/dirname "$F_DIR")" "$F_TOP"; do
-        forget_path_ok "$F_P" "$F_WHO" checkout || F_OK=no
-    done
-    F_P="$F_TOP"
-    while [ "$F_OK" = yes ] && [ "$F_P" != / ]; do
-        F_P="$(/usr/bin/dirname "$F_P")"
-        forget_path_ok "$F_P" "$F_WHO" parent || F_OK=no
-    done
-    if [ "$F_OK" != yes ]; then
-        echo "WARNING: not running $F_DIR/anyway-card (see above); the card's shared memory stays until the Mac restarts" >&2
-        return 0
-    fi
-    if ! F_TMP="$(/usr/bin/mktemp -d /private/var/tmp/anyway-card-forget.XXXXXX)"; then
-        echo "WARNING: could not make a folder for the copy; the card's shared memory stays until the Mac restarts" >&2
-        return 0
-    fi
-    F_RUN="$F_TMP/anyway-card"
-    if /bin/cp -X "$F_DIR/anyway-card" "$F_RUN" && /usr/sbin/chown root:wheel "$F_TMP" "$F_RUN" && /bin/chmod -N "$F_TMP" "$F_RUN" && /bin/chmod 0555 "$F_RUN" && /usr/bin/cmp -s "$F_DIR/anyway-card" "$F_RUN" && /bin/chmod 0711 "$F_TMP"; then
-        /usr/bin/sudo -u _coreaudiod "$F_RUN" forget-memory || echo "WARNING: the card's shared memory was not removed; it goes when the Mac restarts" >&2
-    else
-        echo "WARNING: could not copy and check anyway-card; the card's shared memory stays until the Mac restarts" >&2
-    fi
-    /bin/rm -rf "$F_TMP"
-}
-forget_memory
+else
+    echo "the card's shared memory (about 17 MB) stays until the Mac restarts: no python3 here to remove it"
+fi
 if [ -e "$SAVED" ] || [ -L "$SAVED" ]; then
     if [ -f "$PUTBACK_SH" ] && [ ! -L "$PUTBACK_SH" ]; then
         echo "left $SAVED (the driver install.sh replaced) in place; to install it again: sudo /bin/sh $PUTBACK_SH; to remove it and that file: sudo /bin/rm -rf $SAVED $PUTBACK_SH"

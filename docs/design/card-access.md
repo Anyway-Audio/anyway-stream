@@ -406,10 +406,14 @@ user's and a region's size) and removes its name, then makes the new
 memory. The engine sees `Reconfigured` and `reattach` asks for the new
 name. The uninstaller does the same with `anyway-card forget-memory`, which
 touches only `_coreaudiod`'s objects and only a name the plug-in makes.
-Root never runs the build: `uninstall.sh` uses it only if it and every
-folder above it pass install.sh's owner, mode and access-list checks,
-copies it into a new folder of root's, checks the copy against it and
-runs the copy as `_coreaudiod`, the user the memory belongs to.
+`uninstall.sh` runs nothing from the checkout for this: after its Core
+Audio restart, the system's `python3` with the code inline in the
+script, run as `_coreaudiod` from `/`, reads the record (only from a
+`/anyway-card` of `_coreaudiod`'s, mode 0600), removes the memory it
+names (only `/anyway-card.` and 16 characters of the name's alphabet) and
+`/anyway-card`. With no `python3` (no developer folder chosen, so the
+stub is never run and asks to install nothing) it says a restart of the
+Mac frees the memory.
 
 A failed lookup and an answer are kept apart: configd answering that
 nobody is at the screen (no console-user key) reads as the login window,
