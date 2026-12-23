@@ -140,7 +140,12 @@ Moving from 0.1.0-beta.10:
   8 on 12 threads), with the card 40 ppm off the network.
 - How much is saved depends on the processor: on an Intel Xeon W-1290P a
   stream of 1 to 8 channels takes 40 to 48 % of what it did (2 channels: 33
-  us of each 10 ms block, 81 before). ARM is not measured yet.
+  us of each 10 ms block, 81 before).
+- On ARM, a Raspberry Pi 5 (Cortex-A76 at 2.4 GHz, Linux 6.18, nearly idle),
+  it takes 33 to 48 % (2 channels: 60 us, 164 before), and 31 stereo streams
+  played to 32 outputs take 2.43 ms of each 10 ms block, 6.21 ms before:
+  0.1.0-beta.10 against 0.1.0-beta.11, the fastest 2 % of the blocks, three
+  rounds, the same audio to the bit.
 - A feed that plays more than 8 channels of one stream costs about what it
   did.
 
