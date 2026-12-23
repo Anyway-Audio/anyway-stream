@@ -13,7 +13,7 @@
 //! fragments, and the ICMP messages of that kind it was sent.
 #![cfg(target_os = "linux")]
 
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::{Duration, Instant};
 
 use anyway_stream::clock::ClockModel;
@@ -89,6 +89,7 @@ fn a_stream_stops_when_a_later_link_does_not_take_its_packets() {
     assert!(counter("Icmp:", "InDestUnreachs") > 0, "the router said so");
     assert!(failed > 1_000 && went < 200, "{went} went, {failed} failed");
     assert_eq!(send(&mut session, 200).0, 0, "stopped");
+    assert_eq!(session.stopped_by_a_link_of(), Some((BEYOND, 1_400)));
     assert_eq!(counter("Ip:", "FragCreates"), cut, "no fragment left");
     drop(session);
 
@@ -97,6 +98,127 @@ fn a_stream_stops_when_a_later_link_does_not_take_its_packets() {
     let (went, failed) = send(&mut session, 500);
     assert!(went > 1_000 && failed == 0, "{went} went, {failed} failed");
     assert!(counter("Ip:", "FragCreates") > cut + 1_000);
+}
+
+/// An ICMP message of type 3, code 4, as a host at this end forges it: a
+/// link takes `mtu` bytes, less than the datagram from `from` to `to` that
+/// began so (its UDP payload).
+fn forge(from: SocketAddrV4, to: SocketAddrV4, mtu: u16, payload: &[u8]) {
+    let sum = |bytes: &[u8]| {
+        let mut sum: u32 = bytes
+            .chunks(2)
+            .map(|c| u32::from(u16::from_be_bytes([c[0], *c.get(1).unwrap_or(&0)])))
+            .sum();
+        while sum > 0xffff {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        !(sum as u16)
+    };
+    let mut icmp = vec![3, 4, 0, 0, 0, 0];
+    icmp.extend(mtu.to_be_bytes());
+    // The IP header quoted, with DF, then UDP's.
+    let mut ip = vec![0x45, 0];
+    ip.extend(1_480u16.to_be_bytes());
+    ip.extend([0, 1, 0x40, 0, 64, 17, 0, 0]);
+    ip.extend(from.ip().octets());
+    ip.extend(to.ip().octets());
+    let header = sum(&ip);
+    ip[10..12].copy_from_slice(&header.to_be_bytes());
+    icmp.extend(ip);
+    icmp.extend(from.port().to_be_bytes());
+    icmp.extend(to.port().to_be_bytes());
+    icmp.extend(1_460u16.to_be_bytes());
+    icmp.extend([0, 0]);
+    icmp.extend(payload);
+    let check = sum(&icmp);
+    icmp[2..4].copy_from_slice(&check.to_be_bytes());
+    let raw = socket2::Socket::new(
+        socket2::Domain::IPV4,
+        socket2::Type::RAW,
+        Some(socket2::Protocol::ICMPV4),
+    )
+    .expect("a raw socket (root in the namespace)");
+    raw.send_to(&icmp, &SocketAddrV4::new(*from.ip(), 0).into())
+        .unwrap();
+}
+
+/// Only a message that quotes a packet of the stream stops it: not one that
+/// names its addresses and ports alone, nor one with another SSRC, time or
+/// number; and what else comes (a closed port) costs no packet.
+#[test]
+#[ignore = "needs networks of its own: scripts/path-mtu.sh"]
+fn a_forged_message_does_not_stop_the_stream() {
+    if !enabled() {
+        return;
+    }
+    // On loopback, to a socket of the test's own, which hears the packets.
+    let ear = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    ear.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let to = match ear.local_addr().unwrap() {
+        std::net::SocketAddr::V4(to) => to,
+        _ => unreachable!(),
+    };
+    let mut config = largest(*to.ip(), false);
+    config.port = to.port();
+    let mut session = open(Ipv4Addr::LOCALHOST, config).unwrap();
+    assert!(send(&mut session, 50).0 > 100);
+    let latest = || {
+        ear.set_nonblocking(true).unwrap();
+        let mut buf = [0u8; 2_048];
+        let mut last = None;
+        while let Ok((n, from)) = ear.recv_from(&mut buf) {
+            last = Some((buf[..n.min(64)].to_vec(), from));
+        }
+        let (packet, from) = last.expect("the packets are heard");
+        match from {
+            std::net::SocketAddr::V4(from) => (packet, from),
+            _ => unreachable!(),
+        }
+    };
+    let changed = |packet: &[u8], at: usize| {
+        let mut other = packet.to_vec();
+        other[at] ^= 1;
+        other
+    };
+    for round in 0..20 {
+        let (packet, from) = latest();
+        let forged = match round % 5 {
+            // Nothing past the UDP header; part of the RTP header.
+            0 => Vec::new(),
+            1 => packet[..11].to_vec(),
+            // Another SSRC, another timestamp, another sequence number.
+            2 => changed(&packet, 11),
+            3 => changed(&packet, 7),
+            _ => changed(&packet, 3),
+        };
+        for _ in 0..100 {
+            forge(from, to, 576, &forged);
+        }
+        // A size that is no reason to stop.
+        forge(from, to, 1_480, &packet);
+        let (went, failed) = send(&mut session, 20);
+        assert!(
+            went > 40 && failed == 0,
+            "{round}: {went} went, {failed} failed"
+        );
+        assert_eq!(session.stopped_by_a_link_of(), None, "{round}");
+    }
+    // The same with the packet as it was: that one counts.
+    let (packet, from) = latest();
+    forge(from, to, 576, &packet);
+    assert_eq!(send(&mut session, 50).0, 0);
+    assert_eq!(session.stopped_by_a_link_of(), Some((*to.ip(), 576)));
+
+    // Nobody at the port: the ICMP messages that say so fail no send.
+    let port = ear.local_addr().unwrap().port();
+    drop(ear);
+    let mut config = largest(Ipv4Addr::LOCALHOST, false);
+    config.port = port;
+    let mut session = open(Ipv4Addr::LOCALHOST, config).unwrap();
+    let refused = counter("Icmp:", "InDestUnreachs");
+    let (went, failed) = send(&mut session, 200);
+    assert!(counter("Icmp:", "InDestUnreachs") > refused, "they came");
+    assert!(went > 1_000 && failed == 0, "{went} went, {failed} failed");
 }
 
 #[test]

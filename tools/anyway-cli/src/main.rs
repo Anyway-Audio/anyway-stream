@@ -4908,6 +4908,7 @@ fn send(
     let mut failed = 0u64;
     let mut holds = Holds::default();
     let mut jitter_hint = JitterHint::default();
+    let mut told_too_large = false;
 
     while running(until) {
         let source: &mut dyn PacketSource = match &mut feeding {
@@ -4919,6 +4920,10 @@ fn send(
         let away_before = session.interface_away();
         let legs_away_before = [session.leg_away(0), session.leg_away(1)];
         let sent = session.send_next(source);
+        if let (false, Some((to, takes))) = (told_too_large, session.stopped_by_a_link_of()) {
+            told_too_large = true;
+            eprintln!("{}", too_large_for_the_way(to, takes));
+        }
         // Before anything that may `continue`: a new version is never
         // left unserved.
         if let Some(serving) = &mut serving {
@@ -5149,6 +5154,20 @@ fn send(
 /// What the status line adds once the sending thread has stalled past the
 /// point where the stream rejoins the present: the packets never sent
 /// for it, which receivers report as lost.
+/// Said when the network says that the stream's packets are larger than a
+/// link on the way takes, `takes` bytes (0: it did not say).
+fn too_large_for_the_way(to: Ipv4Addr, takes: u32) -> String {
+    let size = match takes {
+        0 => String::new(),
+        n => format!(", which takes {n} bytes"),
+    };
+    format!(
+        "send: stopped sending to {to}: a link on the way does not take the stream's packets whole{size}. \
+         Give it a shorter packet time or fewer channels, or allow fragments \
+         (st2110-10.fragments=on), and start it again"
+    )
+}
+
 /// Without the late burst (`aes67.late-burst` off) it is the limit that is
 /// kept, how often says whether this machine is up to it.
 fn stalled_status(stalled: u64, times: u64, late_burst: bool) -> String {

@@ -24,7 +24,10 @@ under them and stay as written.
   of 1,420 and a stream of 80 channels in 125 µs packets.
 - **With `--conformance strict` such a stream is refused** (SMPTE ST
   2110-10 clause 6.3), and on Linux one stops when the network says that a
-  later link does not take its packets (AES67-2023 6.1.2). `SendConfig::fragments`
+  later link does not take its packets (AES67-2023 6.1.2). Only a message
+  that quotes a packet the stream sent in the last 2 s is believed, by its
+  RTP header: one that knows the addresses and ports alone, as anyone may,
+  stops nothing. `send` says so, and `SendSession::stopped_by_a_link_of`. `SendConfig::fragments`
   and `SendSpec::fragments`, on by default; `SendError::TooLarge`.
 - Strict looks at the time again as a packet leaves, not only when its
   thread wakes: one held up while it was made is skipped when it is past

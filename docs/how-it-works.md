@@ -321,7 +321,9 @@ each packet in fragments. With `--conformance strict` (or `st2110-10=strict`,
 or `SendConfig::fragments` off) the send is refused, as SMPTE ST 2110-10
 clause 6.3 asks; and on Linux it stops when a router says that a later link
 does not take its packets (tested over a router of 1,400 bytes in network
-namespaces, `scripts/path-mtu.sh`).
+namespaces, `scripts/path-mtu.sh`). Such a message is believed only when it
+quotes a packet of the stream sent in the last 2 s, by its RTP header, for
+anyone can send one; a router that quotes less stops nothing.
 
 The default departs from AES67-2023 clause 7.5 (`aes67.late-burst`; a sender's packets within 17
 packet times of their time, 17 ms at most), which a computer without

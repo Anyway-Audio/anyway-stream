@@ -787,33 +787,6 @@ pub(crate) fn interface_mtu(address: Ipv4Addr) -> Option<(String, u32)> {
     }
 }
 
-/// Has the system send no datagram of `socket` in fragments, its own or a
-/// router's (the DF bit): one larger than the interface takes, or than the
-/// path is known to (an ICMP message of type 3, code 4, came back), is
-/// refused when it is sent (`EMSGSIZE`). Linux; elsewhere nothing is set.
-pub(crate) fn never_fragment(socket: &UdpSocket) -> io::Result<()> {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    {
-        use std::os::fd::AsRawFd as _;
-        let on: libc::c_int = libc::IP_PMTUDISC_DO;
-        // SAFETY: a valid socket and an int of the length given.
-        let set = unsafe {
-            libc::setsockopt(
-                socket.as_raw_fd(),
-                libc::IPPROTO_IP,
-                libc::IP_MTU_DISCOVER,
-                (&raw const on).cast(),
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            )
-        };
-        if set != 0 {
-            return Err(io::Error::last_os_error());
-        }
-    }
-    let _ = socket;
-    Ok(())
-}
-
 /// The hardware (MAC) address of the interface that has `address`, when
 /// the system will say. On macOS `getifaddrs` answers an ordinary
 /// program with a placeholder (for Wi-Fi, and on macOS 27.2 for a USB

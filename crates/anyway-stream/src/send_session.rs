@@ -478,7 +478,10 @@ pub struct SendConfig {
     /// AES67 lets a receiver ignore them. `false` refuses it
     /// ([`SendError::TooLarge`]), and on Linux the stream also stops when
     /// the network says that a packet was too large for a later link (ICMP
-    /// type 3, code 4; AES67-2023 6.1.2): its sends fail from then on.
+    /// type 3, code 4; AES67-2023 6.1.2): its sends fail from then on
+    /// ([`SendSession::stopped_by_a_link_of`]). Only a message that quotes a
+    /// packet the stream sent in the last 2 s, by its RTP header, is
+    /// believed.
     pub fragments: bool,
 }
 
@@ -1357,6 +1360,8 @@ struct Ttl {
     /// Whether the stream's packets are never sent in fragments
     /// ([`SendConfig::fragments`] off).
     whole: bool,
+    /// Whether the stream goes to a unicast address.
+    to_one: bool,
 }
 
 /// Opens a session's two sockets on `interface`: the announcements' and
@@ -1383,7 +1388,7 @@ fn open_sockets(
         socket.set_ttl(ttl)?;
     }
     if ttl.whole {
-        net::never_fragment(&socket)?;
+        crate::path_mtu::watch(&socket, ttl.to_one)?;
     }
     if nonblocking {
         sap_socket.set_nonblocking(true)?;
@@ -1474,6 +1479,11 @@ struct LegOut {
     /// Packets sent on it, and packets that failed on it (away or not).
     sent: u64,
     failed: u64,
+    /// Whether what the network says of its packets is read
+    /// ([`crate::path_mtu`]).
+    watched: bool,
+    /// Stopped: a link on the way takes only this many bytes.
+    stopped: Option<u32>,
     /// Whether the interface is away (its sends fail as from an interface
     /// that is gone: see [`crate::link::is_gone`]), the packets not sent
     /// meanwhile, and the times it went.
@@ -1535,6 +1545,10 @@ impl LegOut {
             nonblocking,
             sent: 0,
             failed: 0,
+            watched: ttl.whole
+                && ttl.to_one
+                && cfg!(any(target_os = "linux", target_os = "android")),
+            stopped: None,
             away: false,
             away_packets: 0,
             away_times: 0,
@@ -1557,7 +1571,14 @@ impl LegOut {
     /// Hands `packet` to the network: one `sendto`, or a failure a test
     /// asked for (`fail`, or this leg's own, or its address taken away;
     /// `stale`: sockets opened before an away stay broken).
-    fn send(&mut self, packet: &[u8], fail: bool, stale: bool) -> io::Result<usize> {
+    /// `lasts`: a packet's length, in frames and in ns.
+    fn send(
+        &mut self,
+        packet: &[u8],
+        lasts: (u32, i64),
+        fail: bool,
+        stale: bool,
+    ) -> io::Result<usize> {
         let fail_here = self.fail_sends_for_test > 0;
         self.fail_sends_for_test = self.fail_sends_for_test.saturating_sub(1);
         let drop_here = !fail_here && self.drop_sends_for_test > 0;
@@ -1576,7 +1597,38 @@ impl LegOut {
                 crate::link::ADDRESS_NOT_AVAILABLE,
             ))
         } else {
+            self.hand_over(packet, lasts)
+        }
+    }
+
+    /// The send itself. On a stream watched for ICMP messages, one that says
+    /// a packet of it was too large for a later link stops it for good; any
+    /// other would fail the next send in its place (`IP_RECVERR`), so they
+    /// are read first, and a send that one came before is tried again.
+    fn hand_over(&mut self, packet: &[u8], lasts: (u32, i64)) -> io::Result<usize> {
+        if !self.watched {
+            return self.socket.send_to(packet, self.to);
+        }
+        self.listen(packet, lasts)?;
+        self.socket.send_to(packet, self.to).or_else(|_| {
+            self.listen(packet, lasts)?;
             self.socket.send_to(packet, self.to)
+        })
+    }
+
+    /// Reads what the network said; an error (`EMSGSIZE`) if the stream is
+    /// stopped by it, now or before.
+    fn listen(&mut self, packet: &[u8], (frames, packet_ns): (u32, i64)) -> io::Result<()> {
+        if self.stopped.is_none() {
+            self.stopped =
+                crate::path_mtu::too_large(&self.socket, self.to, packet, frames, packet_ns);
+        }
+        match self.stopped {
+            None => Ok(()),
+            #[cfg(unix)]
+            Some(_) => Err(io::Error::from_raw_os_error(libc::EMSGSIZE)),
+            #[cfg(not(unix))]
+            Some(_) => Err(io::ErrorKind::InvalidInput.into()),
         }
     }
 
@@ -1988,6 +2040,7 @@ impl SendSession {
             multicast: stream.ttl as u32,
             unicast: config.ttl.map(|ttl| u32::from(ttl.max(1))),
             whole: !config.fragments,
+            to_one: !destination.is_multicast(),
         };
         let two = secondary.is_some();
         let mut warnings = Vec::new();
@@ -2108,6 +2161,17 @@ impl SendSession {
             drop_for_tests: 0,
             stale_for_test: false,
         })
+    }
+
+    /// Where to, and the size, bytes, that a link on the way takes, when the
+    /// stream (or one leg of it) has stopped since the network said that its packets
+    /// are larger (see [`SendConfig::fragments`]); 0 when it did not say
+    /// how much it takes. The stream has to be opened again, with a shorter
+    /// packet time or fewer channels.
+    pub fn stopped_by_a_link_of(&self) -> Option<(Ipv4Addr, u32)> {
+        self.legs
+            .iter()
+            .find_map(|leg| Some((*leg.to.ip(), leg.stopped?)))
     }
 
     /// The stream as it is announced now.
@@ -2595,7 +2659,9 @@ impl SendSession {
     ///   (one per call, on a UDP socket that is not set non-blocking, so
     ///   it can block as the kernel's send queue does; on two legs, one per
     ///   leg, the first leg's first, on non-blocking sockets, so a full
-    ///   queue fails that leg's send instead), `sendto` again on
+    ///   queue fails that leg's send instead; for a unicast stream never
+    ///   sent in fragments, [`SendConfig::fragments`], also `recvmsg`
+    ///   before it on Linux, for what the network says), `sendto` again on
     ///   the SAP socket when an announcement is due (5 in the first 31 s
     ///   of a stream, then one every 30 s; one per leg), and the sleep that waits for
     ///   the packet's time: `clock_nanosleep` or `nanosleep`, in naps that
@@ -2848,7 +2914,8 @@ impl SendSession {
             *result = Some(if dropped {
                 Ok(0)
             } else {
-                leg.send(&self.packet, fail_first && n == 0, stale)
+                let lasts = (self.frames as u32, self.packet_ns);
+                leg.send(&self.packet, lasts, fail_first && n == 0, stale)
             });
         }
         let now = local_now_ns();
