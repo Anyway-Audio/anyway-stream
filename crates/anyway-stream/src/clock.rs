@@ -93,7 +93,7 @@ pub trait ClockSource: Send + Sync {
     fn stream_timed(&self) -> Option<bool> {
         None
     }
-    /// How far the time it gives may be off now, ns, where it knows
+    /// The estimated error of the time it gives now, ns, where it knows
     /// ([`crate::ordinary_clock::ClockStatus::time_error_ns`]): it grows from
     /// the first sign that the master's rate is changing, while there is
     /// still a time to give. `None` when it does not say (the default).

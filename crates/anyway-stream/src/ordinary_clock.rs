@@ -603,12 +603,12 @@ pub enum NotServing {
     UnknownLink,
 }
 
-/// The least [`ClockStatus::time_error_ns`] worth an event, ns: half a
+/// The least the time followed must be off to be worth an event, ns: half a
 /// sample at 48 kHz.
 const UNCERTAIN_NS: i64 = 10_000;
 
-/// When the time followed is much less certain than it usually is, for
-/// [`PtpEvent::TimeUncertain`].
+/// When the master's Syncs say that the time followed is off, for
+/// [`PtpEvent::TimeUncertain`]: not when they are only noisy.
 #[derive(Debug, Clone, Copy, Default)]
 struct Certainty {
     /// What the error stated usually is, ns, slowly followed; `None` before
@@ -619,7 +619,9 @@ struct Certainty {
 }
 
 impl Certainty {
-    fn judge(&mut self, error_ns: Option<i64>) -> Option<PtpEvent> {
+    /// By the error estimated and how far off the time is if the latest Syncs
+    /// are right ([`Follower::astray_ns`]).
+    fn judge(&mut self, error_ns: Option<i64>, astray_ns: i64) -> Option<PtpEvent> {
         let Some(error_ns) = error_ns else {
             // No time given: what was said of it is over, unsaid.
             *self = Certainty::default();
@@ -629,13 +631,13 @@ impl Certainty {
         if let Some(worst_ns) = &mut self.worst_ns {
             *worst_ns = error_ns.max(*worst_ns);
             let worst_ns = *worst_ns;
-            if error_ns as f64 <= (2.0 * usual).max(UNCERTAIN_NS as f64 / 2.0) {
+            if astray_ns < UNCERTAIN_NS / 2 && error_ns as f64 <= 2.0 * usual {
                 self.worst_ns = None;
                 return Some(PtpEvent::TimeCertain { error_ns, worst_ns });
             }
             return None;
         }
-        if error_ns >= UNCERTAIN_NS && error_ns as f64 >= 4.0 * usual {
+        if astray_ns >= UNCERTAIN_NS {
             self.worst_ns = Some(error_ns);
             return Some(PtpEvent::TimeUncertain { error_ns });
         }
@@ -698,9 +700,9 @@ pub enum PtpEvent {
         /// How far the second Sync was from the time the lock gave, in nanoseconds.
         off_by_ns: i64,
     },
-    /// The time followed may now be off by up to `error_ns`, much more than
-    /// usual: the master's rate is changing (something is setting its
-    /// clock). The clock stays locked and follows; [`ClockStatus::time_error_ns`]
+    /// The time followed is off by about `error_ns`, the latest Syncs say,
+    /// or they have stopped coming: the master's rate is changing (something
+    /// is setting its clock), or its time has stepped. The clock stays locked and follows; [`ClockStatus::time_error_ns`]
     /// says how it goes. Said once, until [`PtpEvent::TimeCertain`].
     TimeUncertain {
         /// [`ClockStatus::time_error_ns`] then.
@@ -1895,10 +1897,9 @@ pub struct ClockStatus {
     /// offset from master ([`crate::follower::Follower::last_offset_ns`]);
     /// `None` when not following.
     pub offset_ns: Option<i64>,
-    /// How far the time followed may be from the master's, ns, by what its
-    /// Syncs say ([`crate::follower::Follower::time_error_ns`]): what noise
-    /// leaves in it and, while the master's rate changes, how far the
-    /// latest Syncs are from it. `None` when not following, or with no time
+    /// The estimated error of the time followed, ns, by what the master's
+    /// Syncs say: an estimate and no bound, see
+    /// [`crate::follower::Follower::time_error_ns`]. `None` when not following, or with no time
     /// to give. A path that takes longer one way than the other is not in
     /// it: no Sync can show that.
     pub time_error_ns: Option<i64>,
@@ -3009,7 +3010,8 @@ impl OrdinaryClock {
             Role::Follower => self.follower.time_error_ns(),
             _ => None,
         };
-        if let Some(event) = self.certainty.judge(error) {
+        let astray = self.follower.astray_ns().unwrap_or(0);
+        if let Some(event) = self.certainty.judge(error, astray) {
             self.push(now_ns, event);
         }
     }
@@ -3882,33 +3884,34 @@ impl OrdinaryClock {
 mod tests {
     use super::*;
 
-    /// Said once when the error stated is ten microseconds and four times
-    /// the usual, and once when it is over; nothing of an error that is
-    /// always large (a noisy link), and nothing left over from a time that
+    /// Said once when the Syncs say the time is off by ten microseconds, and
+    /// once when it is over; nothing of an estimate that is always large or
+    /// swings (a noisy link), and nothing left over from a time that
     /// is no longer given.
     #[test]
     fn a_time_much_less_certain_than_usual_is_said_once_and_when_it_is_over() {
         let mut c = Certainty::default();
         for _ in 0..100 {
-            assert_eq!(c.judge(Some(1_000)), None);
+            assert_eq!(c.judge(Some(6_000), 0), None);
         }
-        assert_eq!(c.judge(Some(9_000)), None);
-        let said = c.judge(Some(40_000));
+        assert_eq!(c.judge(Some(23_000), 9_000), None);
+        let said = c.judge(Some(40_000), 17_000);
         assert_eq!(said, Some(PtpEvent::TimeUncertain { error_ns: 40_000 }));
-        assert_eq!(c.judge(Some(60_000)), None);
-        assert_eq!(c.judge(Some(8_000)), None);
+        assert_eq!(c.judge(Some(60_000), 27_000), None);
+        // Not yet: the estimate is still high.
+        assert_eq!(c.judge(Some(30_000), 0), None);
         let over = PtpEvent::TimeCertain {
-            error_ns: 1_500,
+            error_ns: 8_000,
             worst_ns: 60_000,
         };
-        assert_eq!(c.judge(Some(1_500)), Some(over));
+        assert_eq!(c.judge(Some(8_000), 0), Some(over));
 
         let mut noisy = Certainty::default();
-        assert!((0..500).all(|n| noisy.judge(Some(130_000 + n * 100)).is_none()));
+        assert!((0..500).all(|n| noisy.judge(Some(130_000 + n * 1_000), 0).is_none()));
 
-        c.judge(Some(90_000));
-        assert_eq!(c.judge(None), None);
-        assert_eq!(c.judge(Some(90_000)), None);
+        c.judge(Some(90_000), 40_000);
+        assert_eq!(c.judge(None, 0), None);
+        assert_eq!(c.judge(Some(90_000), 0), None);
     }
 
     const TICK_NS: i64 = 5_000_000;

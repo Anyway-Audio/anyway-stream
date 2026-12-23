@@ -1439,7 +1439,10 @@ fn ptp_line(status: &ClockStatus) -> String {
             follower.drift_ppm,
             status
                 .time_error_ns
-                .map(|e| format!("  within {:.1} µs", e as f64 / 1e3))
+                .map(|e| format!(
+                    "  error about {:.1} µs (path asymmetry not included)",
+                    e as f64 / 1e3
+                ))
                 .unwrap_or_default(),
         ),
         (Role::Follower, _) => {
@@ -2777,12 +2780,14 @@ impl PtpNarration {
                 time_words(slowest_send_ns.unsigned_abs())
             ),
             PtpEvent::TimeUncertain { error_ns } => format!(
-                "PTP: the master's rate is changing (its clock is being set?): the time followed \
-                 may be off by {}",
+                "PTP: the master's time or rate is changing (its clock is being set?), or its \
+                 Syncs have stopped: the time followed is off by about {}, path asymmetry not \
+                 included",
                 time_words(error_ns.unsigned_abs())
             ),
             PtpEvent::TimeCertain { error_ns, worst_ns } => format!(
-                "PTP: the time followed is within {} again (it was within {} meanwhile)",
+                "PTP: the time followed is off by about {} again, path asymmetry not included \
+                 (at most about {} meanwhile)",
                 time_words(error_ns.unsigned_abs()),
                 time_words(worst_ns.unsigned_abs())
             ),

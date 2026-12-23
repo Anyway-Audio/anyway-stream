@@ -223,28 +223,44 @@ measures both ways together.
 its rate changes under a line drawn through 16 s. The latest 4, 8, 16... of
 the Syncs are therefore held against the line at each Sync: when they end
 further from it than their noise explains, the older ones are let go until
-they agree, and the window grows back. A master slewed by 179 ppm, as
-timesyncd did to a Raspberry Pi, is followed within 40 µs, and within 10
-again after 0.8 s (simulated, on a quiet link; it was 505 µs and 31 s with
-the whole window always used). Three Syncs at the new rate are needed to
-see it, or, under jitter, as many as it takes to stand out of it (up to
-129 µs and 2 to 3 s under 20 µs of jitter). A busy computer also delivers
-several packets in a row late, which looks the same; so a master is only
-taken to have slowed down when all of its latest packets are late, the
-fastest too. Without that, a steady master was up to 267 µs from the time
-followed; with it, 23 µs at worst in 62 simulated hours.
+they agree, and the window grows back. At 8 Syncs a second a master slewed
+by 179 ppm, as timesyncd did to a Raspberry Pi, is followed within 57 µs on
+a quiet link, and within 10 again after 0.4 s; within 65 µs under 20 µs of
+jitter, by 6 to 8 µs RMS while the slew dies away. At 1 Sync a second it is
+up to 480 µs. (Simulated. With the whole window always used it was 510 µs
+at 8 a second, with 31 s until it was within 10, and 578 µs at 1.)
 
-**The clock says how far off it may be**, from the first Sync that shows
-it, while it stays locked: `ClockStatus::time_error_ns`, the snapshot a
-real-time thread reads, `ClockSource::time_error_ns` for a stream's clock,
-`time_error_ns` in `anyway ptp --measure` and `anyway ptp sys` (whose
-figures to the kernel include it), `within` in the status line, and the
-events `TimeUncertain` and `TimeCertain`. It is what noise can leave in the
-line, what a change of rate too small to be seen can, and how far the
-latest Syncs are from it. In the simulations the true error was within it
-more than 99.9 % of the time with a steady master; in the minutes after a
-slew it was over it for up to a fifth of the time, and over twice it for
-0.1 %. An asymmetric path is not in it.
+Packets held up by a busy network or computer come late together too, which
+looks the same as a master slowing down. But a queue can make a packet late
+and never early: a Delay_Req that reaches a slower master does so earlier,
+by the line, than the fastest before it could. So a master is only taken to
+have slowed down once a path delay measured since says so, for which one is
+asked for early; and to have become faster when the Syncs themselves come
+early. A load of 0.2 ms on every packet for 5 s then moves the time by
+0.8 µs (240 before), and one that lasts longer than most of the 16 s is
+taken for a longer path, as before.
+
+**The clock says how far off it probably is**, while it stays locked:
+`ClockStatus::time_error_ns`, the snapshot a real-time thread reads,
+`ClockSource::time_error_ns` for a stream's clock, `time_error_ns` in
+`anyway ptp --measure` and `anyway ptp sys` (whose figures to the kernel
+include it) and `error about` in the status line; the events `TimeUncertain`
+and `TimeCertain` say when the Syncs show the time to be off by 10 µs or
+more, and when that is over. It is twice what noise can leave in the line
+and a change of rate too small to be seen, and 5 µs; more while the latest
+Syncs disagree with the time or are refused, while none come (200 ppm of the
+time since), and while the path is longer than it lately was.
+
+**It is an estimate and not a bound.** In 215 simulated cases the true error
+was within it 97 % of the time or more with a master that is steady, slewed
+or stepped, but for the one Sync it takes to see a step, and more than
+99 % with a steady one. It was not while a queue stood in the path for
+long: 77 % with 15 s of load in every 40, 42 % with a queue that fills over
+60 s. A path that always takes longer one way
+than the other is never in it, and no clock that measures both ways together
+can see one. On a quiet link the figure is 6 µs at 8 Syncs a second, where
+the true error is under 1. It is the same with a card's stamps, for which it
+is too much, until those are measured.
 
 ## When the machine sleeps
 

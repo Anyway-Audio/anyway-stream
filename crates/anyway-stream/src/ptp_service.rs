@@ -915,8 +915,8 @@ pub struct StatusSnapshot {
     /// follower keeps (or `None` for a clock that was serving, which
     /// listens again); then `locked` comes back with `generation` one up.
     pub resumes: u64,
-    /// As [`ClockStatus::time_error_ns`]: how far the time given may be off,
-    /// ns, by what the master's Syncs say. At most 4.29 s is said here.
+    /// As [`ClockStatus::time_error_ns`]: the estimated error of the time
+    /// given, ns, by what the master's Syncs say. At most 4.29 s is said here.
     pub time_error_ns: Option<i64>,
 }
 

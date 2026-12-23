@@ -29,19 +29,30 @@ moves the time every follower gives, so also the media clock.
 - **Fixed: "locked" while wrong.** When the master's clock was slewed (its
   NTP client setting it), the time followed was up to 505 µs wrong at
   179 ppm, over 10 µs for 31 s, with nothing said. The line is now drawn
-  through fewer Syncs as soon as the latest ones leave it: 40 µs and 0.8 s
-  on a quiet link, 130 µs and 2 s under 20 µs of jitter. Packets that are
-  only held up on a busy machine are told from it (simulated).
-- **Added:** how far off the time followed may be, from the first Sync that
-  shows it: `Status::time_error_ns`, `ClockStatus::time_error_ns`,
-  `StatusSnapshot::time_error_ns`, `ClockSource::time_error_ns`, the events
-  `PtpEvent::TimeUncertain` and `PtpEvent::TimeCertain`, `time_error_ns` in
-  `anyway ptp --measure` and `anyway ptp sys`, and in what `anyway ptp sys`
-  tells the kernel. `phc_tools::ptp_sys::Leader` has the field too
-  (**Breaking** for one who builds a `Leader`).
-- **Added:** for a servo that steers a clock by the follower, the likely
-  error (one standard deviation, where the above is the most it may be):
-  `follower::Status::time_std_ns` and `rate_std_ppb`.
+  through fewer Syncs as soon as the latest ones leave it: 57 µs and 0.4 s
+  on a quiet link at 8 Syncs a second, 480 µs at 1 (578 before). Simulated.
+- **Fixed:** seconds of load on the network or either computer moved the
+  time by about as much as the packets were late (240 µs for 0.2 ms over
+  5 s): 0.8 µs now. A path delay measured while the master's time stepped is
+  no longer kept, which left the time wrong by the path delay for 16 s.
+- A Delay_Req may be sent early, once between two that are due, to tell a
+  slower master from a queue. The mean interval stays the master's.
+- **Added:** the estimated error of the time followed:
+  `Status::time_error_ns`, `ClockStatus::time_error_ns`,
+  `StatusSnapshot::time_error_ns`, `ClockSource::time_error_ns`,
+  `time_error_ns` in `anyway ptp --measure` and `anyway ptp sys`, and
+  `error about` in the status line. It is no bound; what it covers and what
+  it does not is in `docs/how-it-works.md`. The events
+  `PtpEvent::TimeUncertain` and `PtpEvent::TimeCertain` say when the Syncs
+  show the time to be off by 10 µs, and when that is over.
+- **Changed:** `anyway ptp sys` tells the kernel more: `esterror` has the
+  follower's estimated error in it, `maxerror` that three times and 500 ppm
+  of the last Sync's age, and the clock is unsynchronised at once while the
+  leader's Syncs are refused. `phc_tools::ptp_sys::Leader` has the fields
+  for it (**Breaking** for one who builds a `Leader`).
+- **Added:** `follower::Status::time_std_ns` and `rate_std_ppb`, the likely
+  error (one standard deviation) for a servo that steers a clock by the
+  follower, `sync_age_ns` and `refusing_syncs`.
 - A step of the master's time under 1 ms takes up to 16 s to be followed in
   full, as before; on the way the error may be larger than it was (80 µs
   left of 300 after 4 s in one simulated case, where it was under 50).

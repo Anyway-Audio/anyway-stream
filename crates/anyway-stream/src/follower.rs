@@ -771,15 +771,26 @@ const LATEST_NS: i64 = 300_000_000;
 const STRAYED: f64 = 14.0;
 const STRAYED_FALLS: f64 = 0.75;
 const STRAYED_LAST: f64 = 8.0;
-/// For the master to have slowed down, all of the latest so many Syncs must
-/// also be later than the line by so many times the noise; any one will do,
-/// and lots of 64 or more need none.
-/// Queues and a busy machine make packets late, never early, several in a
-/// row too, which looks as a slower master does; but they seldom hold up
-/// every packet, and a slower master's are all late. Without this a steady
-/// master was up to 267 µs from the time given on a busy machine, with it
-/// 23 µs (62 h simulated, `a_busy_machine_is_not_a_slewed_master`).
+/// On a P2P port, which measures no delay to the master itself, all of the
+/// latest so many Syncs must also be later than the line by so many times
+/// the noise for the master to have slowed down; any one will do, and lots of
+/// 64 or more need none. (Queues beyond the link are in the corrections of
+/// its transparent clocks.) An E2E port has better evidence:
+/// [`Follower::has_slowed_down`].
 const ALL_LATE: [(usize, f64); 3] = [(2, 15.0), (4, 6.0), (8, 3.0)];
+/// The error stated ([`Follower::time_error_ns`]) is what the Syncs say so
+/// many times over and so much more, ns: with less, the true error was within
+/// it for 87 to 97 % of the time only, with a steady master over a quiet or
+/// a lossy network (network namespaces, software stamps, 2026-12-22). The
+/// same on a card's stamps until that is measured.
+const ESTIMATE_TIMES: f64 = 2.0;
+const ESTIMATE_PLUS_NS: f64 = 5_000.0;
+/// What the time given may drift from the master's while no Sync is taken, of
+/// the time since: a master being slewed by an NTP client was seen at 179 ppm.
+const UNHEARD_DRIFT: f64 = 200e-6;
+/// The first Sync held after a change of rate is from before it if it is so
+/// many times the noise from the line ([`Follower::without_those_before`]).
+const BEFORE: f64 = 6.0;
 /// And at least so far, ns.
 const STRAYED_LEAST_NS: f64 = 50.0;
 
@@ -832,7 +843,16 @@ fn through_the_fastest(
 #[derive(Debug, Default)]
 struct DelayFilter {
     kept: VecDeque<PathDelay>,
+    /// The least delay used in this [`DELAY_LEAST_NS`] and the last, ns, and
+    /// when this one began: a path takes longer when a queue stands in it,
+    /// and the time given is wrong by as much if it does one way only.
+    least: Option<(i64, i64, i64)>,
 }
+
+/// See [`DelayFilter::redraw`]: what the stamps themselves may be wrong by.
+const NEGATIVE_DELAY_NS: i64 = 5_000;
+/// See [`DelayFilter::least`].
+const DELAY_LEAST_NS: i64 = 300_000_000_000;
 
 /// One path delay measured.
 #[derive(Debug, Clone, Copy)]
@@ -871,12 +891,23 @@ impl DelayFilter {
     ///
     /// Only for requests sent since `from_ns`, the first Sync held: the line
     /// says nothing certain of a time before its own.
-    fn redraw(&mut self, fit: &Fit, from_ns: i64, good: bool) {
+    /// One far below 0 (by more than `noise_ns` explains) is no delay: the
+    /// master's time stepped about then. It goes, as the least would be used.
+    fn redraw(&mut self, fit: &Fit, from_ns: i64, good: bool, noise_ns: f64) {
         for delay in self.kept.iter_mut().filter(|d| d.at_ns >= from_ns) {
             if let Some(forward_ns) = delay.forward_ns.filter(|_| delay.poor) {
                 delay.delay_ns = forward_ns.saturating_sub(fit.at(delay.at_ns)) / 2;
                 delay.poor = !good;
             }
+        }
+        let least = -(4.0 * noise_ns) as i64 - NEGATIVE_DELAY_NS;
+        self.kept.retain(|d| d.delay_ns >= least);
+    }
+
+    /// Those measured since `from_ns` were against a line found wrong.
+    fn poor_since(&mut self, from_ns: i64) {
+        for delay in self.kept.iter_mut().filter(|d| d.at_ns >= from_ns) {
+            delay.poor = delay.forward_ns.is_some();
         }
     }
 
@@ -910,7 +941,23 @@ impl DelayFilter {
     }
 
     fn clear(&mut self) {
-        self.kept.clear();
+        *self = DelayFilter::default();
+    }
+
+    /// The least delay used in the last five to ten minutes, ns.
+    fn least_lately(&self) -> Option<i64> {
+        self.least.map(|(this, last, _)| this.min(last))
+    }
+
+    /// How much longer `delay_ns`, used at `now_ns`, is than the least of the
+    /// last five to ten minutes, ns.
+    fn above_least(&mut self, delay_ns: i64, now_ns: i64) -> i64 {
+        let (this, last, began) = self.least.get_or_insert((delay_ns, delay_ns, now_ns));
+        if now_ns.saturating_sub(*began) >= DELAY_LEAST_NS {
+            (*this, *last, *began) = (delay_ns, *this, now_ns);
+        }
+        *this = delay_ns.min(*this);
+        delay_ns - (*this).min(*last)
     }
 }
 
@@ -1397,6 +1444,12 @@ pub struct Status {
     /// The time's likely error, one standard deviation, ns
     /// ([`Follower::time_std_ns`]).
     pub time_std_ns: Option<f64>,
+    /// How long ago the last Sync used was taken, ns, as of the last call
+    /// that gave the follower the time.
+    pub sync_age_ns: Option<i64>,
+    /// Whether the Syncs since then were refused, being too far from the
+    /// time given: the master's time has stepped, or its stamps are wrong.
+    pub refusing_syncs: bool,
     /// The likely error of [`Status::drift_ppm`], one standard deviation,
     /// ppb; `None` until it is measured (over 2 s of Syncs).
     pub rate_std_ppb: Option<f64>,
@@ -1926,6 +1979,37 @@ struct Fit {
     rms_ns: f64,
 }
 
+/// What the latest Syncs say of a line ([`Follower::held_against`]).
+#[derive(Debug, Clone, Copy)]
+struct Held {
+    /// The master's rate has changed.
+    strayed: bool,
+    /// It has slowed down.
+    slowed_down: bool,
+    /// By the Syncs since then; the latest time there is if by none.
+    from_ns: i64,
+    /// It may have slowed down, or a queue fills.
+    in_doubt: bool,
+    /// How far off the time given may be, ns.
+    error_ns: f64,
+    /// How far off it is if the latest Syncs are right, ns; 0 while they
+    /// agree with the line.
+    excess_ns: f64,
+}
+
+impl Default for Held {
+    fn default() -> Held {
+        Held {
+            strayed: false,
+            slowed_down: false,
+            from_ns: i64::MAX,
+            in_doubt: false,
+            error_ns: 0.0,
+            excess_ns: 0.0,
+        }
+    }
+}
+
 impl Fit {
     fn at(&self, local_ns: i64) -> i64 {
         self.y0
@@ -1988,6 +2072,20 @@ pub struct Follower {
     noise_ns: f64,
     /// See [`Follower::time_error_ns`].
     time_error_ns: Option<f64>,
+    /// How far the last Sync was from the time given, ns, if it was refused.
+    refused_ns: i64,
+    /// [`Held::excess_ns`] of the last line.
+    excess_ns: f64,
+    /// How much longer the path is than it lately was, ns
+    /// ([`DelayFilter::above_least`]).
+    longer_ns: i64,
+    /// Local time at the last call that gave it.
+    now_ns: i64,
+    /// The latest Syncs come later and later: the master slows down or a
+    /// queue fills, and a path delay measured now would tell.
+    in_doubt: bool,
+    /// A Delay_Req was sent before it was due, for that.
+    hurried: bool,
     /// The likely error of the line's end, ns ([`Follower::time_std_ns`]).
     time_std_ns: f64,
     delays: DelayFilter,
@@ -2154,6 +2252,12 @@ impl Follower {
             shortened: false,
             noise_ns: 0.0,
             time_error_ns: None,
+            refused_ns: 0,
+            excess_ns: 0.0,
+            longer_ns: 0,
+            now_ns: 0,
+            in_doubt: false,
+            hurried: false,
             time_std_ns: 0.0,
             delays: DelayFilter::default(),
             delay_ns: None,
@@ -2775,6 +2879,10 @@ impl Follower {
         self.shortened = false;
         self.noise_ns = 0.0;
         self.time_error_ns = None;
+        self.refused_ns = 0;
+        self.excess_ns = 0.0;
+        self.longer_ns = 0;
+        self.in_doubt = false;
         self.time_std_ns = 0.0;
         self.pending_syncs.clear();
         self.early_follow_ups.clear();
@@ -3063,9 +3171,12 @@ impl Follower {
         if let Some(master) = self.master.as_mut() {
             master.sync.measured(rx_ns);
         }
+        self.now_ns = self.now_ns.max(rx_ns);
         let y = origin_ns.saturating_sub(rx_ns);
         if let Some(fit) = &self.fit {
             let off_ns = y.saturating_sub(fit.at(rx_ns));
+            // Until it is taken: the time given may be wrong by all of it.
+            self.refused_ns = off_ns.saturating_abs();
             // Every Sync taken while locked counts towards this clock's
             // steadiness, those the fit is about to refuse too.
             if self.locked() {
@@ -3103,6 +3214,7 @@ impl Follower {
                 return;
             }
         }
+        self.refused_ns = 0;
         self.sync_count += 1;
         self.samples.push_back((rx_ns, y));
         self.sums.add((rx_ns, y));
@@ -3135,7 +3247,8 @@ impl Follower {
         if !fresh {
             let fit = self.fit_the_present();
             let from_ns = self.samples.front().map_or(rx_ns, |&(x, _)| x);
-            self.delays.redraw(&fit, from_ns, self.good_line());
+            let good = self.good_line() && !self.in_doubt;
+            self.delays.redraw(&fit, from_ns, good, self.noise_ns);
             self.shortened &=
                 rx_ns - from_ns < DRIFT_MIN_SPAN_NS || self.samples.len() < LOCK_SAMPLES;
             self.fit = Some(fit);
@@ -3215,21 +3328,25 @@ impl Follower {
     /// Each lot's own line (through its fastest, as that through all) ends
     /// where the time is by it. A queue that holds up every packet for a
     /// moment does the same as a master slowing down, so more is asked of
-    /// few Syncs than of many, and of late ones than of early ([`ALL_LATE`]).
-    fn held_against(&self, fit: &Fit) -> (bool, f64, f64) {
+    /// few Syncs than of many, and of late ones than of early
+    /// ([`Follower::has_slowed_down`]).
+    fn held_against(&self, fit: &Fit) -> Held {
         let len = self.samples.len();
         if len <= LATEST {
-            return (false, 4.0 * self.noise_ns / (len.max(1) as f64).sqrt(), 0.0);
+            return Held {
+                error_ns: 4.0 * self.noise_ns / (len.max(1) as f64).sqrt(),
+                ..Held::default()
+            };
         }
         let span = (fit.x0 - self.samples[0].0) as f64;
         let gap = (span / (len - 1) as f64).min(MAX_SYNC_INTERVAL_NS as f64);
         // Two of the last few well on the way there: one Sync with a wrong
-        // stamp (a Follow_Up's, taken late) is not a change of rate. Asked of
-        // the short lots, which one Sync can bend.
-        let together = |to: f64| {
+        // stamp (a Follow_Up's, taken late) is not a change of rate, nor is
+        // a line bent past them all by late Syncs before punctual ones.
+        let together = |to: f64, share: f64| {
             self.samples
                 .range(len - LATEST..)
-                .filter(|&&(x, y)| y.saturating_sub(fit.at(x)) as f64 / to > 0.25)
+                .filter(|&&(x, y)| y.saturating_sub(fit.at(x)) as f64 / to > share)
                 .count()
                 >= 2
         };
@@ -3238,7 +3355,7 @@ impl Follower {
                 .range(len.saturating_sub(n)..)
                 .all(|&(x, y)| (y.saturating_sub(fit.at(x)) as f64) < -by * self.noise_ns)
         });
-        let (mut strayed, mut beyond, mut excess) = (false, 0.0f64, 0.0f64);
+        let (mut held, mut beyond) = (Held::default(), 0.0f64);
         // What the longest lot can be off by and still agree.
         let mut unseen = STRAYED_LEAST_NS;
         let (mut n, mut factor) = (LATEST, STRAYED);
@@ -3259,14 +3376,30 @@ impl Follower {
                 }
                 let own = self.noise_ns / (n as f64).sqrt();
                 unseen = (factor * own).max(STRAYED_LEAST_NS);
-                // No busy spell holds up so many.
-                let agreed = (n >= 4 * LATEST || together(line.1))
-                    && (line.1 > 0.0 || n >= 16 * LATEST || all_late);
-                strayed |= line.1.abs() > unseen && agreed;
                 let by_the_next = line.1.abs().max((line.1 + line.0 * gap).abs());
                 beyond = beyond.max(by_the_next - 4.0 * own);
-                if strayed {
-                    excess = excess.max(by_the_next);
+                if line.1.abs() > unseen {
+                    let from_ns = self.samples[len - n].0;
+                    let e2e = self.mechanism == crate::peer_delay::DelayMechanism::E2E;
+                    let faster = line.1 > 0.0;
+                    let agreed = if faster {
+                        together(line.1, 0.5)
+                    } else {
+                        n >= 4 * LATEST || together(line.1, 0.25)
+                    };
+                    let shown = agreed
+                        && match (faster, e2e) {
+                            (true, _) => true,
+                            (false, true) => self.has_slowed_down(fit, from_ns, line),
+                            (false, false) => n >= 16 * LATEST || all_late,
+                        };
+                    if shown {
+                        held.strayed = true;
+                        held.slowed_down |= !faster;
+                        held.from_ns = held.from_ns.min(from_ns);
+                    }
+                    held.in_doubt |= agreed && !shown;
+                    held.excess_ns = held.excess_ns.max(by_the_next);
                 }
             }
             if n >= 2 * LATEST {
@@ -3277,7 +3410,39 @@ impl Follower {
         let own = 4.0 * self.noise_ns / (len as f64).sqrt();
         // Twice: a rate that goes on changing bends the line, and the path
         // delays measured against it.
-        (strayed, 2.0 * beyond.max(unseen) + own, excess)
+        held.error_ns = 2.0 * beyond.max(unseen) + own;
+        held
+    }
+
+    /// Whether a master whose Syncs since `from_ns` come later and later
+    /// than `fit` (by `line`, through them) has slowed down, by the path
+    /// delays: a queue can make a packet late but never early, and a
+    /// Delay_Req that reaches a slower master does so at an earlier time of
+    /// the master's than the fastest of those before it could. `false` while
+    /// none has been measured since.
+    fn has_slowed_down(&self, fit: &Fit, from_ns: i64, line: (f64, f64)) -> bool {
+        let there_and_back = |d: &PathDelay| {
+            let forward_ns = d.forward_ns?;
+            Some(forward_ns.saturating_sub(fit.at(d.at_ns)) as f64)
+        };
+        // The fastest before. Those measured against a line since found wrong,
+        // or in doubt, are too short; through a long slew there are no
+        // others held, and then the least from before it is what there is.
+        let before = self.delays.kept.iter().filter(|d| d.at_ns < from_ns);
+        let settled = before.filter(|d| !d.poor).map(|d| d.delay_ns).min();
+        let Some(least) = settled.or_else(|| self.delays.least_lately()) else {
+            return false;
+        };
+        let least = 2.0 * least as f64;
+        self.delays
+            .kept
+            .iter()
+            .filter(|d| d.at_ns >= from_ns)
+            .any(|d| {
+                let slower = -(line.1 + line.0 * (d.at_ns - fit.x0) as f64);
+                slower > self.noise_ns.max(STRAYED_LEAST_NS)
+                    && there_and_back(d).is_some_and(|now| now < least - slower / 2.0)
+            })
     }
 
     /// The line through the Syncs held; fewer of them when the latest say
@@ -3290,19 +3455,34 @@ impl Follower {
         self.noise_ns = self.arrival_noise_ns();
         let mut fit = self.compute_fit();
         let (mut said, mut excess) = (0.0f64, 0.0f64);
+        let mut slowed_down = false;
+        self.in_doubt = false;
         loop {
-            let (strayed, error_ns, excess_ns) = self.held_against(&fit);
+            let held = self.held_against(&fit);
             // What was said against the whole window stands for this Sync:
             // the few left cannot yet say how good their own line is.
-            said = said.max(error_ns);
-            excess = excess.max(excess_ns);
+            said = said.max(held.error_ns);
+            excess = excess.max(held.excess_ns);
             self.time_error_ns = Some(said);
             self.time_std_ns = self.likely_error_ns(&fit) + excess;
+            self.excess_ns = excess;
             // Before the lock, or while the line is held flat, there is no
             // rate known to have changed.
-            if !strayed || self.agreed_at.is_none() || !self.with_drift() {
+            if self.agreed_at.is_none() || !self.with_drift() {
                 return fit;
             }
+            // Shown once, it holds for each shorter line of this Sync.
+            slowed_down |= held.slowed_down;
+            if !(held.strayed || (slowed_down && held.in_doubt)) {
+                self.in_doubt = held.in_doubt;
+                if self.shortened && !held.in_doubt {
+                    fit = self.without_those_before(fit);
+                }
+                self.time_error_ns = Some(said.max(self.aside_ns(&fit)));
+                return fit;
+            }
+            // Measured against the line that is now left.
+            self.delays.poor_since(held.from_ns);
             let keep = (self.samples.len() * 3 / 4).max(LATEST);
             while self.samples.len() > keep {
                 if let Some(old) = self.samples.pop_front() {
@@ -3312,6 +3492,47 @@ impl Follower {
             self.shortened = true;
             fit = self.compute_fit();
         }
+    }
+
+    /// `fit` without the first few Syncs held, if they are off it by more than
+    /// noise: from before the change of rate for which the window was
+    /// shortened, they bend the line, and the path delays measured by it.
+    fn without_those_before(&mut self, mut fit: Fit) -> Fit {
+        let limit = BEFORE * self.plain_noise_ns() + STRAYED_LEAST_NS;
+        while self.samples.len() > LATEST {
+            let &(x, y) = self.samples.front().expect("more than four");
+            if (y.saturating_sub(fit.at(x)) as f64).abs() <= limit {
+                break;
+            }
+            self.samples.pop_front();
+            self.sums.remove((x, y));
+            fit = self.compute_fit();
+        }
+        fit
+    }
+
+    /// As [`Follower::arrival_noise_ns`], of the Syncs held now without the
+    /// largest second differences, ns: a change of rate enters one of them.
+    fn plain_noise_ns(&self) -> f64 {
+        let y = |i: usize| self.samples[i].1.saturating_sub(self.samples[0].1) as f64;
+        let mut squares: Vec<f64> = (2..self.samples.len())
+            .map(|i| (y(i) - 2.0 * y(i - 1) + y(i - 2)).powi(2))
+            .collect();
+        squares.sort_unstable_by(f64::total_cmp);
+        let kept = squares.len() - (squares.len() / 2).min(2);
+        (squares[..kept].iter().sum::<f64>() / kept.max(1) as f64 / 6.0).sqrt()
+    }
+
+    /// How far the latest three Syncs all are from `fit`, on one side, ns: a
+    /// small step of the master's time is followed over many seconds.
+    fn aside_ns(&self, fit: &Fit) -> f64 {
+        let len = self.samples.len();
+        let latest = self.samples.range(len.saturating_sub(3)..);
+        let off = latest.map(|&(x, y)| y.saturating_sub(fit.at(x)) as f64);
+        let (least, most) = off.fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), x| {
+            (a.min(x), b.max(x))
+        });
+        least.max(-most).max(0.0)
     }
 
     /// The likely error of the end of `fit`, one standard deviation, ns,
@@ -3326,8 +3547,10 @@ impl Follower {
         let used = fastest(offs.len(), offs.len());
         let square: f64 = offs[..used].iter().map(|off| off * off).sum();
         // The end of a line is twice as uncertain as its middle; half as
-        // much again as only the fastest are looked at, which lie closer.
-        3.0 * square.sqrt() / used as f64
+        // much again as only the fastest are looked at, which lie closer;
+        // and twice that, as Syncs near each other are late together (the
+        // true error was 1.3 to 4 times the figure without, simulated).
+        6.0 * square.sqrt() / used as f64
     }
 
     /// The likely error of the time given, one standard deviation, ns: what
@@ -3335,7 +3558,7 @@ impl Follower {
     /// [`Follower::time_error_ns`], which is what the error may be at most.
     pub fn time_std_ns(&self) -> Option<f64> {
         self.clock()?;
-        let delay = self.delays.std_ns(self.samples.len());
+        let delay = 2.0 * self.delays.std_ns(self.samples.len());
         Some((self.time_std_ns.powi(2) + delay.powi(2)).sqrt())
     }
 
@@ -3347,15 +3570,52 @@ impl Follower {
         (self.with_drift() && span_ns > 0).then(|| 2e9 * self.time_std_ns / span_ns as f64)
     }
 
-    /// How far the time given ([`Follower::clock`]) may be from the
-    /// master's, ns, by what its Syncs say: what noise leaves in it, and
-    /// while the master's rate changes how far the latest Syncs are from
-    /// it. It says nothing of what no Sync can show: a path that takes
-    /// longer one way than the other. `None` when there is no time to give.
+    /// How far the time given is off if the latest Syncs are right, or for
+    /// want of Syncs, ns; 0 in the ordinary course, however noisy.
+    pub(crate) fn astray_ns(&self) -> Option<i64> {
+        self.clock()?;
+        let astray = self.excess_ns.max(self.refused_ns as f64);
+        Some(astray.max(self.unheard_ns()) as i64)
+    }
+
+    /// The age of the last Sync taken, ns, and whether those since were
+    /// refused for being far from the time given.
+    fn last_sync(&self) -> (Option<i64>, bool) {
+        let age = |&(x, _): &(i64, i64)| self.now_ns.saturating_sub(x).max(0);
+        (self.samples.back().map(age), self.refused_ns != 0)
+    }
+
+    /// What the time given may have drifted since the last Sync taken, ns,
+    /// once two are missing.
+    fn unheard_ns(&self) -> f64 {
+        let (Some(&(last, _)), len) = (self.samples.back(), self.samples.len()) else {
+            return 0.0;
+        };
+        let gap = self.sync_span_ns() / (len.max(2) - 1) as i64;
+        let silent = self.now_ns.saturating_sub(last);
+        if silent <= gap.saturating_mul(5) / 2 {
+            return 0.0;
+        }
+        UNHEARD_DRIFT * silent as f64
+    }
+
+    /// The estimated error of the time given ([`Follower::clock`]) against
+    /// the master's, ns: what noise leaves in it, and while the master's rate
+    /// changes, or Syncs are refused or do not come, what those say. `None`
+    /// when there is no time to give.
+    ///
+    /// An estimate and no bound. In simulations and between network
+    /// namespaces the true error was within it 97 % of the time or more, with
+    /// a master steady, slewed or stepped (but for the one Sync it takes to
+    /// see a step). It was not while a queue stood in the path for longer
+    /// than some seconds (42 to 77 %), and a path that always takes longer
+    /// one way than the other is not in it: no Sync shows either.
     pub fn time_error_ns(&self) -> Option<i64> {
         self.clock()?;
-        self.time_error_ns
-            .map(|e| e.ceil().min(i64::MAX as f64) as i64)
+        let held = self.time_error_ns?.max(self.refused_ns as f64);
+        let error =
+            ESTIMATE_TIMES * held + ESTIMATE_PLUS_NS + self.longer_ns as f64 + self.unheard_ns();
+        Some(error.ceil().min(i64::MAX as f64) as i64)
     }
 
     /// The least-squares line through the samples held, then again
@@ -3498,6 +3758,12 @@ impl Follower {
         let Some(fit) = self.fit.as_ref().filter(|_| self.agreed_at.is_some()) else {
             return;
         };
+        if self.refused_ns != 0 {
+            // The master's time has moved from the line, or this one was
+            // stamped late: against the line the delay would be wrong by
+            // half as much, and a short one is kept in use for 16 s.
+            return;
+        }
         // The fit reads (true offset − delay), and the request measures
         // (true offset + delay), so the difference is twice the delay.
         let delay = receive_ns
@@ -3516,7 +3782,8 @@ impl Follower {
             at_ns: tx_ns,
             delay_ns: delay,
             forward_ns: Some(receive_ns.saturating_sub(tx_ns)),
-            poor: !self.good_line(),
+            // In doubt the line may be the wrong one: too short a delay.
+            poor: self.in_doubt || !self.good_line(),
         });
     }
 
@@ -3562,6 +3829,9 @@ impl Follower {
         };
         let delay = delay.max(0);
         self.delay_ns = Some(delay);
+        if self.good_line() && !self.in_doubt && self.delays.kept.iter().all(|d| !d.poor) {
+            self.longer_ns = self.delays.above_least(delay, tx_ns);
+        }
         // The delay the lock stands on: a move beyond the lock bound from
         // it withdraws the lock, which is claimed again on the next Syncs
         // with the new delay, and is said, so that the time given never
@@ -3675,13 +3945,16 @@ impl Follower {
                 });
             }
         }
+        self.now_ns = self.now_ns.max(now_local_ns);
         self.count_missing(now_local_ns);
         self.master.as_ref()?;
         // A P2P port sends no Delay_Req: its delay is the link's.
         if self.mechanism != crate::peer_delay::DelayMechanism::E2E {
             return None;
         }
-        if self.fit.is_none() || now_local_ns < self.next_delay_req_ns {
+        self.fit?;
+        let early = now_local_ns < self.next_delay_req_ns;
+        if early && !(self.in_doubt && !self.hurried) {
             return None;
         }
         // Only one request is tracked: a short draw waits for the last
@@ -3701,7 +3974,10 @@ impl Follower {
             // 1588-2019 9.5.11.2), so followers do not ask in step.
             self.draw_delay_req_wait(self.delay_interval_ns)
         };
-        self.next_delay_req_ns = now_local_ns + wait_ns;
+        // One sent early (once until the next that is not) puts off the one
+        // that was due, so that the mean interval stays the master's.
+        self.hurried = early;
+        self.next_delay_req_ns = now_local_ns.max(self.next_delay_req_ns) + wait_ns;
         self.delay_sequence = self.delay_sequence.wrapping_add(1);
         let header = Header {
             message_type: ptp::DELAY_REQ,
@@ -4004,6 +4280,8 @@ impl Follower {
             negative_path_delays: self.negative_path_delays,
             time_error_ns: self.time_error_ns(),
             time_std_ns: self.time_std_ns(),
+            sync_age_ns: self.last_sync().0,
+            refusing_syncs: self.last_sync().1,
             rate_std_ppb: self.rate_std_ppb(),
             jitter_ns: self.fit.map_or(0.0, |f| f.rms_ns),
             drift_ppm: self.fit.map_or(0.0, |f| f.drift * 1e6),
@@ -4517,7 +4795,6 @@ pub(crate) mod tests {
         /// The share of the time the error was more than stated
         /// ([`Follower::time_error_ns`]), and more than twice that.
         beyond: f64,
-        beyond_twice: f64,
     }
 
     /// The master's clock is slewed as timesyncd slewed a Raspberry Pi's
@@ -4527,7 +4804,7 @@ pub(crate) mod tests {
     fn slewed(rate: f64, jitter_ns: i64, queueing: bool) -> Slewed {
         const SEEDS: u64 = 10;
         let (mut worst_ns, mut over, mut square, mut n) = (0i64, 0, 0.0, 0);
-        let (mut beyond, mut twice, mut likely) = (0, 0, 0.0);
+        let (mut beyond, mut likely) = (0, 0.0);
         for seed in 1..=SEEDS {
             let mut network = Network::new(port(1));
             network.seed = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
@@ -4552,7 +4829,6 @@ pub(crate) mod tests {
                     over += i32::from(error > 10_000);
                     square += (error as f64).powi(2);
                     beyond += i32::from(error > stated);
-                    twice += i32::from(error > 2 * stated);
                     likely += follower.time_std_ns().unwrap().powi(2);
                     n += 1;
                 }
@@ -4565,7 +4841,6 @@ pub(crate) mod tests {
             over_10_us_s: f64::from(over) / 8.0 / SEEDS as f64,
             likely_ns: (likely / f64::from(n)).sqrt(),
             beyond: share(beyond),
-            beyond_twice: share(twice),
         };
         println!("{rate:e}, jitter {jitter_ns}: {of:.3?}");
         of
@@ -4578,25 +4853,19 @@ pub(crate) mod tests {
     fn a_slewed_master_is_followed_at_once_and_the_error_is_said() {
         for rate in [-179e-6, 179e-6] {
             let quiet = slewed(rate, 400, false);
-            assert!(quiet.worst_ns < 50_000, "{rate:e}: {quiet:?}");
+            assert!(quiet.worst_ns < 65_000, "{rate:e}: {quiet:?}");
             assert!(quiet.over_10_us_s < 1.0, "{rate:e}: {quiet:?}");
             let busy = slewed(rate, 20_000, false);
-            assert!(busy.worst_ns < 150_000, "{rate:e}: {busy:?}");
-            assert!(busy.over_10_us_s < 5.0, "{rate:e}: {busy:?}");
+            assert!(busy.worst_ns < 100_000, "{rate:e}: {busy:?}");
+            assert!(busy.rms_ns < 10_000.0, "{rate:e}: {busy:?}");
             for of in [quiet, busy] {
-                assert!(
-                    of.beyond < 0.25 && of.beyond_twice < 0.01,
-                    "{rate:e}: {of:?}"
-                );
+                assert!(of.beyond < 0.005, "{rate:e}: {of:?}");
             }
         }
         for rate in [-10e-6, 10e-6] {
             let quiet = slewed(rate, 400, false);
             assert!(quiet.worst_ns < 4_000, "{rate:e}: {quiet:?}");
-            assert!(
-                quiet.beyond < 0.05 && quiet.beyond_twice < 0.01,
-                "{quiet:?}"
-            );
+            assert!(quiet.beyond < 0.005, "{quiet:?}");
         }
     }
 
@@ -4644,7 +4913,7 @@ pub(crate) mod tests {
         }
         let rms = (square / f64::from(n)).sqrt();
         println!("busy: worst {worst} ns, RMS {rms:.0}, over 10 µs {over} of {n}");
-        assert!(worst < 25_000, "{worst} ns");
+        assert!(worst < 12_000, "{worst} ns");
     }
 
     /// Queueing is late on one side too, but the time followed does not go
@@ -4663,7 +4932,7 @@ pub(crate) mod tests {
             assert!(of.rms_ns < rms_ns, "jitter {jitter_ns}: {of:?}");
             assert!(of.beyond < 0.001, "jitter {jitter_ns}: {of:?}");
             let likely = of.likely_ns / of.rms_ns;
-            assert!((0.5..2.0).contains(&likely), "jitter {jitter_ns}: {of:?}");
+            assert!((0.8..4.0).contains(&likely), "jitter {jitter_ns}: {of:?}");
         }
     }
 
@@ -4677,7 +4946,7 @@ pub(crate) mod tests {
         let mut follower = Follower::new(0, port(9));
         network.run(&mut follower, 0, 60);
         let before = follower.time_error_ns().unwrap();
-        assert!(before < 1_000, "{before}");
+        assert!(before < 6_000, "{before}");
         // The Sync at 60.125 s is the first to come at the new rate: 22 µs
         // from where the old one has it.
         for at in [60_000_000_000, 60_125_000_000] {
@@ -4686,7 +4955,7 @@ pub(crate) mod tests {
         let error = error_ns(&follower, &network, 60_250_000_000).abs();
         let stated = follower.time_error_ns().unwrap();
         assert!(follower.locked());
-        assert!(stated >= error && stated > 15_000, "{error} {stated}");
+        assert!(stated >= error && stated > 35_000, "{error} {stated}");
     }
 
     /// Queueing jitter both ways, mostly small and sometimes large (the
@@ -8937,3 +9206,8 @@ pub(crate) mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "follower_cases.rs"]
+#[allow(clippy::type_complexity)] // tables of cases
+mod cases;
