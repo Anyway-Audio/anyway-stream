@@ -23,7 +23,7 @@ The name: Dante wrote the *Inferno* first. This is the other end of the poem.
 ## Status
 
 On crates.io as a beta while it is tested against hardware: `anyway-stream`
-0.1.0-beta.12, with `anyway-stream-audio` 0.1.0-beta.12. `anyway-stream` and
+0.1.0-beta.13, with `anyway-stream-audio` 0.1.0-beta.13. `anyway-stream` and
 `anyway-stream-audio` may still change before the 1.0 release candidate
 ([docs/stability.md](docs/stability.md)). The wire formats
 (`anyway-stream-proto`), multicast DNS (`anyway-dns`) and the clock servos
@@ -74,12 +74,12 @@ installs `anyway` into `~/.local/bin`, never running `sudo`:
 
     curl -fsSL https://raw.githubusercontent.com/Anyway-Audio/anyway-stream/main/scripts/install.sh -o install.sh
     less install.sh                   # read it first
-    sh install.sh                     # or: sh install.sh --version 0.1.0-beta.12 --prefix ~/apps/anyway
+    sh install.sh                     # or: sh install.sh --version 0.1.0-beta.13 --prefix ~/apps/anyway
 
 Or from crates.io, with Rust 1.95 or later and, on Linux, the ALSA
 development files (`alsa-lib-devel`, `libasound2-dev`):
 
-    cargo install anyway-cli@0.1.0-beta.12
+    cargo install anyway-cli@0.1.0-beta.13
 
 The binaries leave out the PipeWire sound card, and the Mac card needs its
 plug-in built from a clone. Every way to install, and what each leaves out:

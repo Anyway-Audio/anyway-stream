@@ -12,7 +12,7 @@ Self-assessed: no outside body has tested or certified it. Clause numbers and st
 - **Under `--conformance ptp=strict`:** Anyway Stream implements IEEE 1588-2019 (with a-2023, b-2022, c-2024, d-2023, e-2024), with these departures: the 4 in force below, and 12 open requirements, and no list here of all the standard asks.
 - **Answers, as delivered:** 88 in all: 6 No, 1 Not verified, 15 Partial, 64 Yes, 2 information only.
 - **Evidence, as delivered:** 87 distinct pieces (tests, CI steps, records). The most requirements that rest on one alone: 2; over 8 would leave them open.
-- **Checked for:** 0.1.0-beta.12
+- **Checked for:** 0.1.0-beta.13
 - **Covers:** the PTP clock of `anyway ptp`, `anyway receive` and `anyway send`, and the library under them. It follows, and it serves on a wired link when it is the best clock.
 - **Leaves out:** `anyway ptp sys`, the programs for a card's clock (`anyway phc`), and `anyway card`, which takes no profile but the delivered one.
 - **As delivered** means with no PTP flag: AES67's media profile with our defaults. The default profiles of Annex I are chosen by flag.
@@ -67,7 +67,7 @@ Off as delivered: each departs only when its switch is used.
 |---|---|
 | Supplier | Anyway Audio |
 | Contact | https://github.com/Anyway-Audio/anyway-stream/issues |
-| Implementation and version | Anyway Stream 0.1.0-beta.12: the `anyway` command and the `anyway-stream` library |
+| Implementation and version | Anyway Stream 0.1.0-beta.13: the `anyway` command and the `anyway-stream` library |
 | Systems | Linux (x86-64, aarch64), macOS (Apple silicon), Windows |
 | Protocol | IEEE 1588-2019 with amendments a-2023, b-2022, c-2024, d-2023 and e-2024 |
 
