@@ -4474,9 +4474,13 @@ pub(crate) mod tests {
         let (mut first, mut then) = (Vec::new(), Vec::new());
         for _ in 0..10_000 {
             let t0 = local_now_ns();
-            session.legs[0].send(&session.packet, false, false).unwrap();
+            session.legs[0]
+                .send(&session.packet, (48, 1_000_000), false, false)
+                .unwrap();
             let t1 = local_now_ns();
-            session.legs[1].send(&session.packet, false, false).unwrap();
+            session.legs[1]
+                .send(&session.packet, (48, 1_000_000), false, false)
+                .unwrap();
             let t2 = local_now_ns();
             first.push(t1 - t0);
             then.push(t2 - t1);

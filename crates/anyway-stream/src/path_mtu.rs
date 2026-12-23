@@ -159,6 +159,7 @@ fn read(socket: &UdpSocket, quoted: &mut [u8; HEADER]) -> Option<Said> {
     let length = usize::try_from(length).ok()?;
     // SAFETY: the kernel wrote the control messages within `control`; the
     // error is read unaligned, and only from one long enough to hold it.
+    #[allow(clippy::unnecessary_cast)] // another width with musl
     unsafe {
         let mut header = libc::CMSG_FIRSTHDR(&message);
         while let Some(h) = header.as_ref() {
