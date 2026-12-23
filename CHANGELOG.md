@@ -13,6 +13,39 @@ under them and stay as written.
 
 ## Unreleased
 
+## Anyway Stream 0.1.0-beta.12 (2026-12-23)
+
+`anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge` and
+`anyway-cli` 0.1.0-beta.12. The Mac card crates stay at
+`anyway-card-layout` 0.1.0-alpha.6 and `anyway-card` 0.1.0-alpha.7. This
+release requires Anyway Base's 0.1.0-beta.12 of its crates, or any later
+0.1.
+
+**0.1.0-beta.11 was tagged and never published on crates.io** (its crates
+were withdrawn for the fault below), so this release carries all of it: read
+its notes, which are below, as well as these.
+
+What is in it, the fault first:
+
+- **Fixed, old and serious:** playing could fall silent for seconds after a
+  stall of about 1.4 s (`RingReader::arrivals`, since 0.1.0-beta.3). See the
+  entry under Fixed.
+- A stream that dnsmasq serves is found with `--dns-domain`.
+- A send at a high rate goes silent less easily on a busy machine, and the
+  silence for what the card lost is counted.
+- socket2 0.6.
+- And everything of 0.1.0-beta.11: sound passed on, only the channels used
+  take memory, playing in a quarter to a half of the processor time, a
+  playout delay that comes down without a gap, security (DNS answers
+  checked, no forged ICMP into fragments), more of IEEE 1588 and ST 2059-2.
+
+Moving from 0.1.0-beta.10: everything under 0.1.0-beta.11 below applies,
+and above all its **Breaking** line: `log_min_pdelay_req_interval` of
+`PtpConfig` and `ClockConfig` is an `Option<i8>` (`-3` becomes `Some(-3)`,
+`None` for the profile's own rate), with Pdelay_Reqs 8 a second under
+ST 2059-2 and the DF bit not set by default. Moving from 0.1.0-beta.11
+(for those who built it from the tag): nothing Breaking.
+
 ### Fixed: sessions that dnsmasq serves are found with `--dns-domain`
 
 `anyway-stream` and `anyway`. A record from a DNS server with a time to live

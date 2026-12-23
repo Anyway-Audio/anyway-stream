@@ -8,7 +8,7 @@
 # page. Fails, and writes nothing, if any file differs from the index.
 #
 # Usage: scripts/release-checksums.sh [-o DIR] crate@version ...
-#   e.g. scripts/release-checksums.sh anyway-stream@0.1.0-beta.11 anyway-stream-audio@0.1.0-beta.11
+#   e.g. scripts/release-checksums.sh anyway-stream@0.1.0-beta.12 anyway-stream-audio@0.1.0-beta.12
 #
 # Environment:
 #   CRATES_INDEX_URL  sparse index root (default https://index.crates.io)

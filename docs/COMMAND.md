@@ -6,7 +6,7 @@ Copyright (C) 2026 Chase Fiore
 # The `anyway` command
 
 A reference for every subcommand, flag, default and exit code of the
-`anyway` command (crate `anyway-cli`), version 0.1.0-beta.11.
+`anyway` command (crate `anyway-cli`), version 0.1.0-beta.12.
 
 **The flags are not frozen during beta.** By the owner's ruling of
 2026-12-16 they may change in any beta, each time with a note in the
