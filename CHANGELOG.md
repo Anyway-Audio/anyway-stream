@@ -23,6 +23,27 @@ its configuration is not needed any more. And a session of which only the
 address is missing is asked about in turn with those of which all is, so that
 it does not wait behind names that nobody answers for.
 
+### Fixed: a send at a high rate goes silent less easily on a busy machine
+
+`anyway-card-bridge`. The bridge kept the last 9,600 frames the card played,
+whatever the rate: 200 ms at 48 kHz, 50 ms at 192 kHz. When its thread was
+held off for longer, the sends carried silence for what was gone. It keeps
+100 ms and a little more at every rate now (a send further behind than that
+skips to the present), and at least 9,600 frames as before. How much of it
+helps depends on the card, which keeps what was played until the bridge reads
+it: 85 ms at 192 kHz on Linux (PipeWire), and 43 ms on the Mac, where the
+sound is as it was. At 192 kHz a card of 2 channels takes 0.17 MB for it
+(0.08 before), one of 64 takes 5.3 (2.5); to 48 kHz nothing changes.
+
+### Fixed: silence for what the card itself had lost is counted
+
+`anyway-card-bridge`. When the bridge came so late that the card's own memory
+had been written over, it read silence and took it for what was played, so
+part of the packets that went out silent were missing from "without audio".
+Each of them counts now. New in the trait `CardIo`, for hosts of cards of
+their own: `oldest_output`, the oldest frame the card still has (by default 0:
+it keeps everything, or does not say).
+
 ### Changed: socket2 0.6
 
 `anyway-stream`, `anyway-bench` and `anyway-cli` use socket2 0.6.7 (0.5.10
