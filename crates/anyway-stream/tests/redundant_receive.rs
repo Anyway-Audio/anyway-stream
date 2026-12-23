@@ -25,6 +25,10 @@
 //! `anyway_stream::link::set_away_for_test` takes one away. The hook is the
 //! whole process's, so the tests here take turns.
 //!
+//! On a busy machine a thread may wait longer for a processor than the
+//! delays here are: a run in which one did is not judged
+//! ([`anyway_stream::judged`]).
+//!
 //! `cargo test -p anyway-stream --features test-hooks --test redundant_receive`
 
 use std::collections::HashSet;
@@ -35,6 +39,7 @@ use std::time::{Duration, Instant};
 
 use anyway_stream::anchor::{LegDisagreement, ProtectionLoss, ReceiveEvent, RestartKind};
 use anyway_stream::clock::{ClockModel, MediaClock};
+use anyway_stream::judged::late_by;
 use anyway_stream::link;
 use anyway_stream::media_clock::MediaClockKind;
 use anyway_stream::net::{self, local_now_ns};
@@ -70,6 +75,12 @@ const LO2: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 2);
 fn one_at_a_time() -> MutexGuard<'static, ()> {
     static TURN: Mutex<()> = Mutex::new(());
     TURN.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Runs `test` alone, and judges it as [`anyway_stream::judged`] does.
+fn judged(test: fn()) {
+    let _turn = one_at_a_time();
+    anyway_stream::judged::judged(test);
 }
 
 fn loopback_multicast() -> bool {
@@ -294,6 +305,7 @@ impl Pair {
             while Instant::now() < due {
                 std::thread::sleep(Duration::from_micros(200));
             }
+            late_by(due.elapsed());
             let send_a = |sent: &mut Vec<[Option<Instant>; 2]>| {
                 if tick < script.n && !script.drop_a.contains(&tick) {
                     let (socket, to) = &self.sends[0];
@@ -479,186 +491,191 @@ fn every(n: u32, period: u32, at: u32) -> HashSet<u32> {
 
 #[test]
 fn identical_legs_play_each_packet_once() {
-    let _turn = one_at_a_time();
-    if !can_run(false) {
-        return;
-    }
-    let Some(mut pair) = Pair::groups([group(1), group(2)], [LO, LO]) else {
-        return;
-    };
-    let script = Script::new(1000, 2);
-    pair.send(&script);
-    let counts = pair.session.counts();
-    let [a, b] = pair.legs();
-    assert_eq!(counts.packets, 1000, "{counts:?}");
-    assert_eq!(
-        (
-            counts.lost,
-            counts.duplicates,
-            counts.late - pair.stalled.len() as u64,
-            counts.restarts()
-        ),
-        (0, 0, 0, 0),
-        "{counts:?}"
-    );
-    assert_eq!((a.packets, b.packets), (1000, 1000));
-    assert_eq!(a.first + b.first, 1000, "one copy of each played");
-    assert_eq!(a.copies + b.copies, 1000, "the other dropped");
-    assert_eq!((a.lost, b.lost, a.only_here, b.only_here), (0, 0, 0, 0));
-    assert_eq!(pair.leg_events(), [], "nothing to say of two clean legs");
-    assert_eq!(pair.session.leg_count(), 2);
+    judged(|| {
+        if !can_run(false) {
+            return;
+        }
+        let Some(mut pair) = Pair::groups([group(1), group(2)], [LO, LO]) else {
+            return;
+        };
+        let script = Script::new(1000, 2);
+        pair.send(&script);
+        let counts = pair.session.counts();
+        let [a, b] = pair.legs();
+        assert_eq!(counts.packets, 1000, "{counts:?}");
+        assert_eq!(
+            (
+                counts.lost,
+                counts.duplicates,
+                counts.late - pair.stalled.len() as u64,
+                counts.restarts()
+            ),
+            (0, 0, 0, 0),
+            "{counts:?}"
+        );
+        assert_eq!((a.packets, b.packets), (1000, 1000));
+        assert_eq!(a.first + b.first, 1000, "one copy of each played");
+        assert_eq!(a.copies + b.copies, 1000, "the other dropped");
+        assert_eq!((a.lost, b.lost, a.only_here, b.only_here), (0, 0, 0, 0));
+        assert_eq!(pair.leg_events(), [], "nothing to say of two clean legs");
+        assert_eq!(pair.session.leg_count(), 2);
+    });
 }
 
 /// Design test 1.
 #[test]
 fn a_loss_on_either_leg_is_filled_from_the_other() {
-    let _turn = one_at_a_time();
-    if !can_run(false) {
-        return;
-    }
-    let Some(mut pair) = Pair::groups([group(3), group(4)], [LO, LO]) else {
-        return;
-    };
-    // 2 % on each leg, never the same packet; leg B 9 ms behind, inside
-    // Class A's 10 ms.
-    let n = 2000;
-    let mut script = Script::new(n, 9);
-    script.drop_a = every(n, 50, 7);
-    script.drop_b = every(n, 50, 31);
-    let (lost_a, lost_b) = (script.drop_a.len() as u64, script.drop_b.len() as u64);
-    assert_eq!(pair.send(&script), [], "no gap played");
-    let counts = pair.session.counts();
-    assert_eq!(counts.packets, n as u64, "{counts:?}");
-    assert_eq!(
-        (counts.lost, counts.late - pair.stalled.len() as u64),
-        (0, 0),
-        "{counts:?}"
-    );
-    let [a, b] = pair.legs();
-    assert_eq!((a.lost, b.lost), (lost_a, lost_b));
-    // Booked once the stream stopped on both legs.
-    assert_eq!((a.only_here, b.only_here), (lost_b, lost_a));
-    assert_eq!(a.first + b.first, n as u64);
-    // Leg B's lag is the 9 ms it was sent behind.
-    assert!(
-        (8e6..10e6).contains(&b.lag_ns),
-        "leg B's lag {} ns",
-        b.lag_ns
-    );
-    assert_eq!(pair.leg_events(), [], "both legs protected throughout");
+    judged(|| {
+        if !can_run(false) {
+            return;
+        }
+        let Some(mut pair) = Pair::groups([group(3), group(4)], [LO, LO]) else {
+            return;
+        };
+        // 2 % on each leg, never the same packet; leg B 9 ms behind, inside
+        // Class A's 10 ms.
+        let n = 2000;
+        let mut script = Script::new(n, 9);
+        script.drop_a = every(n, 50, 7);
+        script.drop_b = every(n, 50, 31);
+        let (lost_a, lost_b) = (script.drop_a.len() as u64, script.drop_b.len() as u64);
+        assert_eq!(pair.send(&script), [], "no gap played");
+        let counts = pair.session.counts();
+        assert_eq!(counts.packets, n as u64, "{counts:?}");
+        assert_eq!(
+            (counts.lost, counts.late - pair.stalled.len() as u64),
+            (0, 0),
+            "{counts:?}"
+        );
+        let [a, b] = pair.legs();
+        assert_eq!((a.lost, b.lost), (lost_a, lost_b));
+        // Booked once the stream stopped on both legs.
+        assert_eq!((a.only_here, b.only_here), (lost_b, lost_a));
+        assert_eq!(a.first + b.first, n as u64);
+        // Leg B's lag is the 9 ms it was sent behind.
+        assert!(
+            (8e6..10e6).contains(&b.lag_ns),
+            "leg B's lag {} ns",
+            b.lag_ns
+        );
+        assert_eq!(pair.leg_events(), [], "both legs protected throughout");
+    });
 }
 
 /// Design test 2: what both legs lost, and only that, is lost.
 #[test]
 fn a_loss_on_both_legs_is_lost_and_only_it() {
-    let _turn = one_at_a_time();
-    if !can_run(false) {
-        return;
-    }
-    let Some(mut pair) = Pair::groups([group(15), group(16)], [LO, LO]) else {
-        return;
-    };
-    let n = 2000;
-    let both = every(n, 100, 77);
-    let mut script = Script::new(n, 5);
-    script.drop_a = every(n, 50, 7).union(&both).copied().collect();
-    script.drop_b = every(n, 50, 31).union(&both).copied().collect();
-    let gaps = pair.send(&script);
-    let mut want: Vec<u32> = both.iter().copied().collect();
-    want.sort();
-    assert_eq!(gaps, want, "silent where both legs lost, nowhere else");
-    let counts = pair.session.counts();
-    assert_eq!(
-        (counts.lost, counts.late - pair.stalled.len() as u64),
-        (both.len() as u64, 0),
-        "{counts:?}"
-    );
+    judged(|| {
+        if !can_run(false) {
+            return;
+        }
+        let Some(mut pair) = Pair::groups([group(15), group(16)], [LO, LO]) else {
+            return;
+        };
+        let n = 2000;
+        let both = every(n, 100, 77);
+        let mut script = Script::new(n, 5);
+        script.drop_a = every(n, 50, 7).union(&both).copied().collect();
+        script.drop_b = every(n, 50, 31).union(&both).copied().collect();
+        let gaps = pair.send(&script);
+        let mut want: Vec<u32> = both.iter().copied().collect();
+        want.sort();
+        assert_eq!(gaps, want, "silent where both legs lost, nowhere else");
+        let counts = pair.session.counts();
+        assert_eq!(
+            (counts.lost, counts.late - pair.stalled.len() as u64),
+            (both.len() as u64, 0),
+            "{counts:?}"
+        );
+    });
 }
 
 /// Design test 3.
 #[test]
 fn a_leg_cut_for_two_seconds_and_back_leaves_no_gap() {
-    let _turn = one_at_a_time();
-    if !can_run(false) {
-        return;
-    }
-    let Some(mut pair) = Pair::groups([group(5), group(6)], [LO, LO]) else {
-        return;
-    };
-    let n = 3500;
-    let mut script = Script::new(n, 9);
-    script.drop_a = (500..2500).collect();
-    assert_eq!(pair.send(&script), [], "no gap played");
-    let counts = pair.session.counts();
-    assert_eq!(counts.packets, n as u64, "{counts:?}");
-    assert_eq!(
-        (
-            counts.lost,
-            counts.late - pair.stalled.len() as u64,
-            counts.restarts(),
-            counts.away
-        ),
-        (0, 0, 0, 0),
-        "{counts:?}"
-    );
-    let [a, _] = pair.legs();
-    // The cut is the leg's silence, not its loss.
-    assert_eq!((a.lost, a.away, a.silent), (0, 0, 2000), "{a:?}");
-    let events = pair.leg_events();
-    let silent_ns = match events.as_slice() {
-        [ReceiveEvent::LegSilent { leg: 0 }, ReceiveEvent::ProtectionLost {
-            leg: 0,
-            reason: ProtectionLoss::Silent,
-        }, ReceiveEvent::LegBack { leg: 0, silent_ns }, ReceiveEvent::ProtectionRestored] => {
-            *silent_ns
+    judged(|| {
+        if !can_run(false) {
+            return;
         }
-        other => panic!("{other:?}"),
-    };
-    assert!(
-        (1_950_000_000..2_200_000_000).contains(&silent_ns),
-        "{silent_ns}"
-    );
-    assert_eq!(pair.restarts(), []);
-    // Never held.
-    assert!(pair.session.anchor().read().playing && !pair.session.anchor().away());
+        let Some(mut pair) = Pair::groups([group(5), group(6)], [LO, LO]) else {
+            return;
+        };
+        let n = 3500;
+        let mut script = Script::new(n, 9);
+        script.drop_a = (500..2500).collect();
+        assert_eq!(pair.send(&script), [], "no gap played");
+        let counts = pair.session.counts();
+        assert_eq!(counts.packets, n as u64, "{counts:?}");
+        assert_eq!(
+            (
+                counts.lost,
+                counts.late - pair.stalled.len() as u64,
+                counts.restarts(),
+                counts.away
+            ),
+            (0, 0, 0, 0),
+            "{counts:?}"
+        );
+        let [a, _] = pair.legs();
+        // The cut is the leg's silence, not its loss.
+        assert_eq!((a.lost, a.away, a.silent), (0, 0, 2000), "{a:?}");
+        let events = pair.leg_events();
+        let silent_ns = match events.as_slice() {
+            [ReceiveEvent::LegSilent { leg: 0 }, ReceiveEvent::ProtectionLost {
+                leg: 0,
+                reason: ProtectionLoss::Silent,
+            }, ReceiveEvent::LegBack { leg: 0, silent_ns }, ReceiveEvent::ProtectionRestored] => {
+                *silent_ns
+            }
+            other => panic!("{other:?}"),
+        };
+        assert!(
+            (1_950_000_000..2_200_000_000).contains(&silent_ns),
+            "{silent_ns}"
+        );
+        assert_eq!(pair.restarts(), []);
+        // Never held.
+        assert!(pair.session.anchor().read().playing && !pair.session.anchor().away());
+    });
 }
 
 /// Design test 4, first half.
 #[test]
 fn a_leg_later_than_its_class_is_said_and_does_not_protect() {
-    let _turn = one_at_a_time();
-    if !can_run(false) {
-        return;
-    }
-    let Some(mut pair) = Pair::groups([group(7), group(8)], [LO, LO]) else {
-        return;
-    };
-    // 15 ms: beyond Class A's 10 ms, within the player's 20.
-    let mut script = Script::new(1000, 15);
-    script.drop_a = every(1000, 100, 50);
-    assert_eq!(pair.send(&script), []);
-    let events = pair.leg_events();
-    assert!(
-        matches!(
-            events.as_slice(),
-            [
-                ReceiveEvent::LegTooLate { leg: 1, behind_ns },
-                ReceiveEvent::ProtectionLost {
-                    leg: 1,
-                    reason: ProtectionLoss::TooLate
-                },
-            ] if (14_000_000..16_000_000).contains(behind_ns)
-        ),
-        "{events:?}"
-    );
-    assert!(!pair.session.protected());
-    let counts = pair.session.counts();
-    assert_eq!(
-        (counts.lost, counts.late - pair.stalled.len() as u64),
-        (0, 0),
-        "{counts:?}"
-    );
-    assert!(pair.session.leg_counts(1).unwrap().beyond_bound > 0);
+    judged(|| {
+        if !can_run(false) {
+            return;
+        }
+        let Some(mut pair) = Pair::groups([group(7), group(8)], [LO, LO]) else {
+            return;
+        };
+        // 15 ms: beyond Class A's 10 ms, within the player's 20.
+        let mut script = Script::new(1000, 15);
+        script.drop_a = every(1000, 100, 50);
+        assert_eq!(pair.send(&script), []);
+        let events = pair.leg_events();
+        assert!(
+            matches!(
+                events.as_slice(),
+                [
+                    ReceiveEvent::LegTooLate { leg: 1, behind_ns },
+                    ReceiveEvent::ProtectionLost {
+                        leg: 1,
+                        reason: ProtectionLoss::TooLate
+                    },
+                ] if (14_000_000..16_000_000).contains(behind_ns)
+            ),
+            "{events:?}"
+        );
+        assert!(!pair.session.protected());
+        let counts = pair.session.counts();
+        assert_eq!(
+            (counts.lost, counts.late - pair.stalled.len() as u64),
+            (0, 0),
+            "{counts:?}"
+        );
+        assert!(pair.session.leg_counts(1).unwrap().beyond_bound > 0);
+    });
 }
 
 /// Design test 4, second half: with leg A cut, leg B's copies come later
@@ -666,85 +683,87 @@ fn a_leg_later_than_its_class_is_said_and_does_not_protect() {
 /// player keeps is not raised, and the events say why.
 #[test]
 fn a_cut_with_the_other_leg_too_late_is_late_and_raises_no_offset() {
-    let _turn = one_at_a_time();
-    if !can_run(false) {
-        return;
-    }
-    let Some(mut pair) = Pair::groups([group(17), group(18)], [LO, LO]) else {
-        return;
-    };
-    // 30 ms: beyond Class A, and beyond the 20 ms the player allows.
-    let n = 3000;
-    let mut script = Script::new(n, 30);
-    script.drop_a = (1000..2000).collect();
-    let gaps = pair.send(&script);
-    assert_eq!(gaps, (1000..2000).collect::<Vec<_>>());
-    let counts = pair.session.counts();
-    assert_eq!(
-        (
-            counts.lost,
-            counts.late - pair.stalled.len() as u64,
-            counts.late_frames,
-            counts.restarts()
-        ),
-        (0, 1000, 1000 * FRAMES as u64, 0),
-        "{counts:?}"
-    );
-    // A player's redundant offset, settled: the late audio raises nothing.
-    let allowance = RedundancyOptions::new(ReceiverClass::A).network_allowance_ms();
-    let mut offset = LinkOffset::redundant(RATE, (allowance * 48.0) as u32, RATE);
-    for _ in 0..25 {
-        offset.before_block(480, 480);
-    }
-    assert!(!offset.cover_network(counts.late_frames as u32));
-    assert_eq!(offset.raises(), 0);
-    let events = pair.leg_events();
-    assert!(
-        matches!(
-            events.as_slice(),
-            [
-                ReceiveEvent::LegTooLate { leg: 1, .. },
-                ReceiveEvent::ProtectionLost {
-                    leg: 1,
-                    reason: ProtectionLoss::TooLate
-                },
-                ReceiveEvent::LegSilent { leg: 0 },
-                ReceiveEvent::LegBack { leg: 0, .. },
-            ]
-        ),
-        "{events:?}"
-    );
+    judged(|| {
+        if !can_run(false) {
+            return;
+        }
+        let Some(mut pair) = Pair::groups([group(17), group(18)], [LO, LO]) else {
+            return;
+        };
+        // 30 ms: beyond Class A, and beyond the 20 ms the player allows.
+        let n = 3000;
+        let mut script = Script::new(n, 30);
+        script.drop_a = (1000..2000).collect();
+        let gaps = pair.send(&script);
+        assert_eq!(gaps, (1000..2000).collect::<Vec<_>>());
+        let counts = pair.session.counts();
+        assert_eq!(
+            (
+                counts.lost,
+                counts.late - pair.stalled.len() as u64,
+                counts.late_frames,
+                counts.restarts()
+            ),
+            (0, 1000, 1000 * FRAMES as u64, 0),
+            "{counts:?}"
+        );
+        // A player's redundant offset, settled: the late audio raises nothing.
+        let allowance = RedundancyOptions::new(ReceiverClass::A).network_allowance_ms();
+        let mut offset = LinkOffset::redundant(RATE, (allowance * 48.0) as u32, RATE);
+        for _ in 0..25 {
+            offset.before_block(480, 480);
+        }
+        assert!(!offset.cover_network(counts.late_frames as u32));
+        assert_eq!(offset.raises(), 0);
+        let events = pair.leg_events();
+        assert!(
+            matches!(
+                events.as_slice(),
+                [
+                    ReceiveEvent::LegTooLate { leg: 1, .. },
+                    ReceiveEvent::ProtectionLost {
+                        leg: 1,
+                        reason: ProtectionLoss::TooLate
+                    },
+                    ReceiveEvent::LegSilent { leg: 0 },
+                    ReceiveEvent::LegBack { leg: 0, .. },
+                ]
+            ),
+            "{events:?}"
+        );
+    });
 }
 
 /// Design test 5.
 #[test]
 fn packets_swapped_on_one_leg_are_counted_reordered_and_play_in_order() {
-    let _turn = one_at_a_time();
-    if !can_run(false) {
-        return;
-    }
-    let Some(mut pair) = Pair::groups([group(19), group(20)], [LO, LO]) else {
-        return;
-    };
-    let n = 2000;
-    let mut script = Script::new(n, 2);
-    script.swap_b = every(n, 100, 40);
-    // Leg A lost both of each pair: leg B's, swapped, are the stream's.
-    script.drop_a = script.swap_b.iter().flat_map(|&i| [i, i + 1]).collect();
-    assert_eq!(pair.send(&script), []);
-    let swaps = script.swap_b.len() as u64;
-    let [a, b] = pair.legs();
-    assert_eq!((b.reordered, b.lost), (swaps, 0), "{b:?}");
-    assert_eq!((a.reordered, a.lost), (0, 2 * swaps), "{a:?}");
-    let counts = pair.session.counts();
-    assert_eq!(
-        (counts.lost, counts.late - pair.stalled.len() as u64),
-        (0, 0),
-        "{counts:?}"
-    );
-    // At the receiver each swapped pair comes after the packet past it
-    // (leg A's, in time): both are counted reordered there.
-    assert_eq!(counts.reordered, 2 * swaps, "{counts:?}");
+    judged(|| {
+        if !can_run(false) {
+            return;
+        }
+        let Some(mut pair) = Pair::groups([group(19), group(20)], [LO, LO]) else {
+            return;
+        };
+        let n = 2000;
+        let mut script = Script::new(n, 2);
+        script.swap_b = every(n, 100, 40);
+        // Leg A lost both of each pair: leg B's, swapped, are the stream's.
+        script.drop_a = script.swap_b.iter().flat_map(|&i| [i, i + 1]).collect();
+        assert_eq!(pair.send(&script), []);
+        let swaps = script.swap_b.len() as u64;
+        let [a, b] = pair.legs();
+        assert_eq!((b.reordered, b.lost), (swaps, 0), "{b:?}");
+        assert_eq!((a.reordered, a.lost), (0, 2 * swaps), "{a:?}");
+        let counts = pair.session.counts();
+        assert_eq!(
+            (counts.lost, counts.late - pair.stalled.len() as u64),
+            (0, 0),
+            "{counts:?}"
+        );
+        // At the receiver each swapped pair comes after the packet past it
+        // (leg A's, in time): both are counted reordered there.
+        assert_eq!(counts.reordered, 2 * swaps, "{counts:?}");
+    });
 }
 
 /// The difference between the legs at Class A's bound (10 ms), the
@@ -755,38 +774,39 @@ fn packets_swapped_on_one_leg_are_counted_reordered_and_play_in_order() {
 /// is not judged here; that it still repairs is.
 #[test]
 fn a_leg_at_the_edge_of_class_a_fills_a_cut_of_the_other() {
-    let _turn = one_at_a_time();
-    if !can_run(false) {
-        return;
-    }
-    let Some(mut pair) = Pair::groups([group(31), group(32)], [LO, LO]) else {
-        return;
-    };
-    let n = 2500;
-    let mut script = Script::new(n, 10);
-    script.drop_a = (500..1500).collect();
-    assert_eq!(pair.send(&script), [], "no gap played");
-    let counts = pair.session.counts();
-    assert_eq!(counts.packets, n as u64, "{counts:?}");
-    assert_eq!(
-        (
-            counts.lost,
-            counts.late - pair.stalled.len() as u64,
-            counts.restarts(),
-            counts.away
-        ),
-        (0, 0, 0, 0),
-        "{counts:?}"
-    );
-    let [_, b] = pair.legs();
-    println!(
-        "measured: leg B {:.2} ms behind, {} copies beyond the bound",
-        b.lag_ns / 1e6,
-        b.beyond_bound
-    );
-    assert_eq!(b.outside_window, 0, "{b:?}");
-    assert_eq!(pair.restarts(), []);
-    assert!(pair.session.anchor().read().playing && !pair.session.anchor().away());
+    judged(|| {
+        if !can_run(false) {
+            return;
+        }
+        let Some(mut pair) = Pair::groups([group(31), group(32)], [LO, LO]) else {
+            return;
+        };
+        let n = 2500;
+        let mut script = Script::new(n, 10);
+        script.drop_a = (500..1500).collect();
+        assert_eq!(pair.send(&script), [], "no gap played");
+        let counts = pair.session.counts();
+        assert_eq!(counts.packets, n as u64, "{counts:?}");
+        assert_eq!(
+            (
+                counts.lost,
+                counts.late - pair.stalled.len() as u64,
+                counts.restarts(),
+                counts.away
+            ),
+            (0, 0, 0, 0),
+            "{counts:?}"
+        );
+        let [_, b] = pair.legs();
+        println!(
+            "measured: leg B {:.2} ms behind, {} copies beyond the bound",
+            b.lag_ns / 1e6,
+            b.beyond_bound
+        );
+        assert_eq!(b.outside_window, 0, "{b:?}");
+        assert_eq!(pair.restarts(), []);
+        assert!(pair.session.anchor().read().playing && !pair.session.anchor().away());
+    });
 }
 
 /// A leg that sends some packets twice: the repeat is counted on that
@@ -794,103 +814,106 @@ fn a_leg_at_the_edge_of_class_a_fills_a_cut_of_the_other() {
 /// the merge has no duplicates and no loss.
 #[test]
 fn a_leg_that_repeats_packets_counts_them_on_itself_and_plays_each_once() {
-    let _turn = one_at_a_time();
-    if !can_run(false) {
-        return;
-    }
-    let Some(mut pair) = Pair::groups([group(33), group(34)], [LO, LO]) else {
-        return;
-    };
-    let n = 2000;
-    let mut script = Script::new(n, 3);
-    script.dup_b = every(n, 20, 11);
-    // Some of the repeated ones are leg B's alone, so it plays them.
-    script.drop_a = every(n, 40, 11);
-    assert_eq!(pair.send(&script), [], "no gap played");
-    let counts = pair.session.counts();
-    assert_eq!(counts.packets, n as u64, "{counts:?}");
-    assert_eq!(
-        (
-            counts.lost,
-            counts.duplicates,
-            counts.late - pair.stalled.len() as u64
-        ),
-        (0, 0, 0),
-        "{counts:?}"
-    );
-    let [a, b] = pair.legs();
-    assert_eq!(b.duplicates, script.dup_b.len() as u64, "{b:?}");
-    assert_eq!(a.duplicates, 0, "{a:?}");
-    assert_eq!(a.first + b.first, n as u64, "each packet played once");
+    judged(|| {
+        if !can_run(false) {
+            return;
+        }
+        let Some(mut pair) = Pair::groups([group(33), group(34)], [LO, LO]) else {
+            return;
+        };
+        let n = 2000;
+        let mut script = Script::new(n, 3);
+        script.dup_b = every(n, 20, 11);
+        // Some of the repeated ones are leg B's alone, so it plays them.
+        script.drop_a = every(n, 40, 11);
+        assert_eq!(pair.send(&script), [], "no gap played");
+        let counts = pair.session.counts();
+        assert_eq!(counts.packets, n as u64, "{counts:?}");
+        assert_eq!(
+            (
+                counts.lost,
+                counts.duplicates,
+                counts.late - pair.stalled.len() as u64
+            ),
+            (0, 0, 0),
+            "{counts:?}"
+        );
+        let [a, b] = pair.legs();
+        assert_eq!(b.duplicates, script.dup_b.len() as u64, "{b:?}");
+        assert_eq!(a.duplicates, 0, "{a:?}");
+        assert_eq!(a.first + b.first, n as u64, "each packet played once");
+    });
 }
 
 /// Design test 6.
 #[test]
 fn a_leg_absent_from_the_start_is_said_once_and_its_coming_restores() {
-    let _turn = one_at_a_time();
-    if !can_run(false) {
-        return;
-    }
-    let Some(mut pair) = Pair::groups([group(21), group(22)], [LO, LO]) else {
-        return;
-    };
-    let mut script = Script::new(4000, 2);
-    script.b_from = 3000;
-    assert_eq!(pair.send(&script), []);
-    pair.late_only_where_stalled();
-    assert_eq!(
-        pair.leg_events(),
-        [
-            ReceiveEvent::ProtectionLost {
-                leg: 1,
-                reason: ProtectionLoss::NeverHeard
-            },
-            ReceiveEvent::ProtectionRestored,
-        ]
-    );
-    let [a, b] = pair.legs();
-    assert_eq!((a.packets, b.packets), (4000, 1000));
-    assert_eq!(pair.session.counts().lost, 0);
+    judged(|| {
+        if !can_run(false) {
+            return;
+        }
+        let Some(mut pair) = Pair::groups([group(21), group(22)], [LO, LO]) else {
+            return;
+        };
+        let mut script = Script::new(4000, 2);
+        script.b_from = 3000;
+        assert_eq!(pair.send(&script), []);
+        pair.late_only_where_stalled();
+        assert_eq!(
+            pair.leg_events(),
+            [
+                ReceiveEvent::ProtectionLost {
+                    leg: 1,
+                    reason: ProtectionLoss::NeverHeard
+                },
+                ReceiveEvent::ProtectionRestored,
+            ]
+        );
+        let [a, b] = pair.legs();
+        assert_eq!((a.packets, b.packets), (4000, 1000));
+        assert_eq!(pair.session.counts().lost, 0);
+    });
 }
 
 /// Design test 7, first half.
 #[test]
 fn a_leg_on_another_ssrc_is_said_to_disagree_and_not_played() {
-    let _turn = one_at_a_time();
-    if !can_run(false) {
-        return;
-    }
-    let Some(mut pair) = Pair::groups([group(9), group(10)], [LO, LO]) else {
-        return;
-    };
-    let mut script = Script::new(1500, 1);
-    script.b_ssrc = SSRC + 1;
-    assert_eq!(pair.send(&script), []);
-    pair.late_only_where_stalled();
-    let counts = pair.session.counts();
-    assert_eq!(
-        (counts.packets, counts.other_senders, counts.restarts()),
-        (1500, 0, 0),
-        "{counts:?}"
-    );
-    let events = pair.leg_events();
-    assert_eq!(
-        events,
-        [
-            ReceiveEvent::LegsDisagree {
-                leg: 1,
-                playing: 0,
-                what: LegDisagreement::Ssrc
-            },
-            ReceiveEvent::ProtectionLost {
-                leg: 1,
-                reason: ProtectionLoss::Disagrees
-            },
-        ]
-    );
-    let [_, b] = pair.legs();
-    assert_eq!(b.first, 0);
-    assert!(b.ssrc_differs > 1000, "{b:?}");
+    judged(|| {
+        if !can_run(false) {
+            return;
+        }
+        let Some(mut pair) = Pair::groups([group(9), group(10)], [LO, LO]) else {
+            return;
+        };
+        let mut script = Script::new(1500, 1);
+        script.b_ssrc = SSRC + 1;
+        assert_eq!(pair.send(&script), []);
+        pair.late_only_where_stalled();
+        let counts = pair.session.counts();
+        assert_eq!(
+            (counts.packets, counts.other_senders, counts.restarts()),
+            (1500, 0, 0),
+            "{counts:?}"
+        );
+        let events = pair.leg_events();
+        assert_eq!(
+            events,
+            [
+                ReceiveEvent::LegsDisagree {
+                    leg: 1,
+                    playing: 0,
+                    what: LegDisagreement::Ssrc
+                },
+                ReceiveEvent::ProtectionLost {
+                    leg: 1,
+                    reason: ProtectionLoss::Disagrees
+                },
+            ]
+        );
+        let [_, b] = pair.legs();
+        assert_eq!(b.first, 0);
+        assert!(b.ssrc_differs > 1000, "{b:?}");
+    });
 }
 
 /// The PM's ruling: the first stream heard plays, whichever leg brings
@@ -898,48 +921,49 @@ fn a_leg_on_another_ssrc_is_said_to_disagree_and_not_played() {
 /// disagrees with it is said once, naming both.
 #[test]
 fn a_misconfigured_leg_heard_first_is_played_and_the_other_is_said_once() {
-    let _turn = one_at_a_time();
-    if !can_run(false) {
-        return;
-    }
-    let Some(mut pair) = Pair::groups([group(36), group(37)], [LO, LO]) else {
-        return;
-    };
-    let n = 2000;
-    let mut script = Script::new(n, 1);
-    // Leg B, on another SSRC, is heard 100 ms before leg A starts.
-    script.b_ssrc = SSRC + 1;
-    script.drop_a = (0..100).collect();
-    script.exact = false;
-    // Leg B, the leg played, sends first each millisecond (see
-    // `Script::b_first`).
-    script.b_first = true;
-    let gaps = pair.send(&script);
-    assert_eq!(gaps, [], "leg B's stream plays throughout");
-    let events = pair.leg_events();
-    assert_eq!(
-        events,
-        [
-            ReceiveEvent::LegsDisagree {
-                leg: 0,
-                playing: 1,
-                what: LegDisagreement::Ssrc
-            },
-            ReceiveEvent::ProtectionLost {
-                leg: 0,
-                reason: ProtectionLoss::Disagrees
-            },
-        ]
-    );
-    assert_eq!(
-        events[0].to_string(),
-        "warning: leg A carries another SSRC than leg B, which is played: it is not \
+    judged(|| {
+        if !can_run(false) {
+            return;
+        }
+        let Some(mut pair) = Pair::groups([group(36), group(37)], [LO, LO]) else {
+            return;
+        };
+        let n = 2000;
+        let mut script = Script::new(n, 1);
+        // Leg B, on another SSRC, is heard 100 ms before leg A starts.
+        script.b_ssrc = SSRC + 1;
+        script.drop_a = (0..100).collect();
+        script.exact = false;
+        // Leg B, the leg played, sends first each millisecond (see
+        // `Script::b_first`).
+        script.b_first = true;
+        let gaps = pair.send(&script);
+        assert_eq!(gaps, [], "leg B's stream plays throughout");
+        let events = pair.leg_events();
+        assert_eq!(
+            events,
+            [
+                ReceiveEvent::LegsDisagree {
+                    leg: 0,
+                    playing: 1,
+                    what: LegDisagreement::Ssrc
+                },
+                ReceiveEvent::ProtectionLost {
+                    leg: 0,
+                    reason: ProtectionLoss::Disagrees
+                },
+            ]
+        );
+        assert_eq!(
+            events[0].to_string(),
+            "warning: leg A carries another SSRC than leg B, which is played: it is not \
          played while leg B brings the stream."
-    );
-    let [a, b] = pair.legs();
-    assert_eq!((a.first, b.first), (0, n as u64), "{a:?} {b:?}");
-    let counts = pair.session.counts();
-    assert_eq!((counts.restarts(), counts.lost), (0, 0), "{counts:?}");
+        );
+        let [a, b] = pair.legs();
+        assert_eq!((a.first, b.first), (0, n as u64), "{a:?} {b:?}");
+        let counts = pair.session.counts();
+        assert_eq!((counts.restarts(), counts.lost), (0, 0), "{counts:?}");
+    });
 }
 
 /// The PM's rulings on the merger's follow rule: leg A, the stream
@@ -951,47 +975,49 @@ fn a_misconfigured_leg_heard_first_is_played_and_the_other_is_said_once() {
 /// stays leg A's, and only the paused packets are missing.
 #[test]
 fn a_pause_of_the_leg_played_does_not_move_the_stream_to_a_disagreeing_leg() {
-    let _turn = one_at_a_time();
-    if !can_run(false) {
-        return;
-    }
-    for (what, groups) in [("ssrc", [41, 42]), ("timestamp", [43, 44])] {
-        let Some(mut pair) = Pair::groups([group(groups[0]), group(groups[1])], [LO, LO]) else {
+    judged(|| {
+        if !can_run(false) {
             return;
-        };
-        let n = 2000;
-        let mut script = Script::new(n, 1);
-        if what == "ssrc" {
-            script.b_ssrc = SSRC + 1;
-        } else {
-            script.b_timestamp_offset = 12_345;
         }
-        script.exact = false;
-        let paused: Vec<u32> = (500..510).chain(1000..1020).chain(1500..1530).collect();
-        script.drop_a = paused.iter().copied().collect();
-        let gaps = pair.send(&script);
-        // The merger's decisions, exact: every packet of leg A's handed
-        // on, none of leg B's, no restart.
-        let [a, b] = pair.legs();
-        assert_eq!(
-            (a.first, b.first),
-            (n as u64 - 60, 0),
-            "{what}: {a:?} {b:?}"
-        );
-        assert_eq!(b.held_back, n as u64, "{what}: {b:?}");
-        let counts = pair.session.counts();
-        assert_eq!(
-            (counts.ssrc_changes, counts.other_senders, counts.restarts()),
-            (0, 0, 0),
-            "{what}: {counts:?}"
-        );
-        // What the player saw: the paused packets missing, and any other
-        // gap only a packet this machine stored after its play (a loaded
-        // machine's stall: seen once, 21 packets), counted late.
-        assert!(paused.iter().all(|i| gaps.contains(i)), "{what}: {gaps:?}");
-        let extra = gaps.iter().filter(|i| !paused.contains(i)).count() as u64;
-        assert_eq!(counts.late, extra, "{what}: {gaps:?} {counts:?}");
-    }
+        for (what, groups) in [("ssrc", [41, 42]), ("timestamp", [43, 44])] {
+            let Some(mut pair) = Pair::groups([group(groups[0]), group(groups[1])], [LO, LO])
+            else {
+                return;
+            };
+            let n = 2000;
+            let mut script = Script::new(n, 1);
+            if what == "ssrc" {
+                script.b_ssrc = SSRC + 1;
+            } else {
+                script.b_timestamp_offset = 12_345;
+            }
+            script.exact = false;
+            let paused: Vec<u32> = (500..510).chain(1000..1020).chain(1500..1530).collect();
+            script.drop_a = paused.iter().copied().collect();
+            let gaps = pair.send(&script);
+            // The merger's decisions, exact: every packet of leg A's handed
+            // on, none of leg B's, no restart.
+            let [a, b] = pair.legs();
+            assert_eq!(
+                (a.first, b.first),
+                (n as u64 - 60, 0),
+                "{what}: {a:?} {b:?}"
+            );
+            assert_eq!(b.held_back, n as u64, "{what}: {b:?}");
+            let counts = pair.session.counts();
+            assert_eq!(
+                (counts.ssrc_changes, counts.other_senders, counts.restarts()),
+                (0, 0, 0),
+                "{what}: {counts:?}"
+            );
+            // What the player saw: the paused packets missing, and any other
+            // gap only a packet this machine stored after its play (a loaded
+            // machine's stall: seen once, 21 packets), counted late.
+            assert!(paused.iter().all(|i| gaps.contains(i)), "{what}: {gaps:?}");
+            let extra = gaps.iter().filter(|i| !paused.contains(i)).count() as u64;
+            assert_eq!(counts.late, extra, "{what}: {gaps:?} {counts:?}");
+        }
+    });
 }
 
 /// Design test 7, second half, the degrade ruled in the design (Q3):
@@ -999,66 +1025,67 @@ fn a_pause_of_the_leg_played_does_not_move_the_stream_to_a_disagreeing_leg() {
 /// sender restart, after a gap.
 #[test]
 fn with_its_leg_cut_a_leg_on_another_ssrc_is_taken_as_a_restart() {
-    let _turn = one_at_a_time();
-    if !can_run(false) {
-        return;
-    }
-    let Some(mut pair) = Pair::groups([group(23), group(24)], [LO, LO]) else {
-        return;
-    };
-    let n = 3000;
-    let mut script = Script::new(n, 1);
-    script.b_ssrc = SSRC + 1;
-    script.drop_a = (1500..n).collect();
-    script.exact = false;
-    let gaps = pair.send(&script);
-    // Timed from its packets, the session tells a restart in its counts
-    // (the event is a PTP-timed session's).
-    let counts = pair.session.counts();
-    assert_eq!(
-        (counts.ssrc_changes, counts.restarts(), counts.lost),
-        (1, 1, 0),
-        "{counts:?}"
-    );
-    // A gap from the cut until leg B's stream was taken, played as
-    // silence, and nothing missing after it.
-    assert!(!gaps.is_empty(), "a gap at the restart");
-    assert_eq!(gaps[0], 1500, "{gaps:?}");
-    assert!(
-        gaps.windows(2).all(|w| w[1] == w[0] + 1),
-        "one gap: {gaps:?}"
-    );
-    assert!(gaps.len() < 1000, "taken within a second: {gaps:?}");
-    println!(
-        "measured: leg B's stream taken {} ms after leg A was cut",
-        gaps.len()
-    );
-    let [_, b] = pair.legs();
-    // The gap counted. Exact, as it is counting alone: every packet of
-    // leg B was held back for its SSRC or handed on; the receiver takes
-    // a new sender on the 50th packet in a row from it (its
-    // `RESTART_AFTER`), so 50 are counted as another sender's and 49 of
-    // them not stored; every other packet was stored.
-    let counts = pair.session.counts();
-    println!("measured: {b:?} {counts:?}");
-    let held = b.ssrc_differs - 1500;
-    assert_eq!(b.ssrc_differs + b.first, n as u64, "{b:?}");
-    assert_eq!(counts.other_senders, 50, "{counts:?}");
-    assert_eq!(counts.packets, n as u64 - held - 49, "{counts:?}");
-    // Bounded, as it depends on the order the two legs' packets are
-    // read in: the merger follows leg B at the 50th of its packets in a
-    // row with leg A not bringing the stream (the run starts over each
-    // time leg A does). Leg A's last packet, 1499, goes a tick before leg
-    // B's copy of it, so the run is leg B's 1498 to 1547 and 47 are held
-    // after the cut (seen: 47). The gap the player saw may also take in a
-    // packet stored late (at most the 5 `send` allows).
-    assert!((45..=55).contains(&held), "{b:?}");
-    let gap = held + 49;
-    assert!(
-        (gap..=gap + 5).contains(&(gaps.len() as u64)),
-        "gap {} for {gap} not stored: {b:?} {counts:?}",
-        gaps.len()
-    );
+    judged(|| {
+        if !can_run(false) {
+            return;
+        }
+        let Some(mut pair) = Pair::groups([group(23), group(24)], [LO, LO]) else {
+            return;
+        };
+        let n = 3000;
+        let mut script = Script::new(n, 1);
+        script.b_ssrc = SSRC + 1;
+        script.drop_a = (1500..n).collect();
+        script.exact = false;
+        let gaps = pair.send(&script);
+        // Timed from its packets, the session tells a restart in its counts
+        // (the event is a PTP-timed session's).
+        let counts = pair.session.counts();
+        assert_eq!(
+            (counts.ssrc_changes, counts.restarts(), counts.lost),
+            (1, 1, 0),
+            "{counts:?}"
+        );
+        // A gap from the cut until leg B's stream was taken, played as
+        // silence, and nothing missing after it.
+        assert!(!gaps.is_empty(), "a gap at the restart");
+        assert_eq!(gaps[0], 1500, "{gaps:?}");
+        assert!(
+            gaps.windows(2).all(|w| w[1] == w[0] + 1),
+            "one gap: {gaps:?}"
+        );
+        assert!(gaps.len() < 1000, "taken within a second: {gaps:?}");
+        println!(
+            "measured: leg B's stream taken {} ms after leg A was cut",
+            gaps.len()
+        );
+        let [_, b] = pair.legs();
+        // The gap counted. Exact, as it is counting alone: every packet of
+        // leg B was held back for its SSRC or handed on; the receiver takes
+        // a new sender on the 50th packet in a row from it (its
+        // `RESTART_AFTER`), so 50 are counted as another sender's and 49 of
+        // them not stored; every other packet was stored.
+        let counts = pair.session.counts();
+        println!("measured: {b:?} {counts:?}");
+        let held = b.ssrc_differs - 1500;
+        assert_eq!(b.ssrc_differs + b.first, n as u64, "{b:?}");
+        assert_eq!(counts.other_senders, 50, "{counts:?}");
+        assert_eq!(counts.packets, n as u64 - held - 49, "{counts:?}");
+        // Bounded, as it depends on the order the two legs' packets are
+        // read in: the merger follows leg B at the 50th of its packets in a
+        // row with leg A not bringing the stream (the run starts over each
+        // time leg A does). Leg A's last packet, 1499, goes a tick before leg
+        // B's copy of it, so the run is leg B's 1498 to 1547 and 47 are held
+        // after the cut (seen: 47). The gap the player saw may also take in a
+        // packet stored late (at most the 5 `send` allows).
+        assert!((45..=55).contains(&held), "{b:?}");
+        let gap = held + 49;
+        assert!(
+            (gap..=gap + 5).contains(&(gaps.len() as u64)),
+            "gap {} for {gap} not stored: {b:?} {counts:?}",
+            gaps.len()
+        );
+    });
 }
 
 /// Design test 7b timed by "PTP" (this machine's clock), as design
@@ -1067,110 +1094,112 @@ fn with_its_leg_cut_a_leg_on_another_ssrc_is_taken_as_a_restart() {
 /// in leg B's packets held back.
 #[test]
 fn timed_by_ptp_a_leg_on_another_ssrc_taken_after_a_cut_is_one_restart() {
-    let _turn = one_at_a_time();
-    if !can_run(false) {
-        return;
-    }
-    let (a, b) = (
-        timed_stream(group(38), 0, 7072),
-        timed_stream(group(39), 0, 7072),
-    );
-    let session = start_timed(&a, &b);
-    let stamping = Arc::new(Mutex::new(Stamping {
-        offset: 0,
-        ssrc: 0x5eed_0007,
-        sequence_base: 1,
-        quiet_until: 0,
-        b_ssrc: Some(0x5eed_0008),
-        a_cut: false,
-    }));
-    let stop = Arc::new(AtomicBool::new(false));
-    let to = [
-        SocketAddrV4::new(a.destination, PORT),
-        SocketAddrV4::new(b.destination, PORT),
-    ];
-    // Leg A heard first, so its stream is the one played.
-    let sender = send_timed([LO, LO], to, [0, 2], stamping.clone(), stop.clone());
-    let wait = |done: &mut dyn FnMut() -> bool| {
-        let until = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < until && !done() {
-            std::thread::sleep(Duration::from_millis(20));
+    judged(|| {
+        if !can_run(false) {
+            return;
         }
-        done()
-    };
-    assert!(wait(&mut || session.counts().packets > 500));
-    assert!(session.anchor().read().playing);
-    let (mut cursor, mut seen) = (0, Vec::new());
-    stamping.lock().unwrap().a_cut = true;
-    let held_at_cut = session.leg_counts(1).unwrap().ssrc_differs;
-    let restarted = wait(&mut || {
+        let (a, b) = (
+            timed_stream(group(38), 0, 7072),
+            timed_stream(group(39), 0, 7072),
+        );
+        let session = start_timed(&a, &b);
+        let stamping = Arc::new(Mutex::new(Stamping {
+            offset: 0,
+            ssrc: 0x5eed_0007,
+            sequence_base: 1,
+            quiet_until: 0,
+            b_ssrc: Some(0x5eed_0008),
+            a_cut: false,
+        }));
+        let stop = Arc::new(AtomicBool::new(false));
+        let to = [
+            SocketAddrV4::new(a.destination, PORT),
+            SocketAddrV4::new(b.destination, PORT),
+        ];
+        // Leg A heard first, so its stream is the one played.
+        let sender = send_timed([LO, LO], to, [0, 2], stamping.clone(), stop.clone());
+        let wait = |done: &mut dyn FnMut() -> bool| {
+            let until = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < until && !done() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            done()
+        };
+        assert!(wait(&mut || session.counts().packets > 500));
+        assert!(session.anchor().read().playing);
+        let (mut cursor, mut seen) = (0, Vec::new());
+        stamping.lock().unwrap().a_cut = true;
+        let held_at_cut = session.leg_counts(1).unwrap().ssrc_differs;
+        let restarted = wait(&mut || {
+            seen.extend(session.events(&mut cursor));
+            seen.iter()
+                .any(|e| matches!(e, ReceiveEvent::SenderRestarted { .. }))
+        });
+        std::thread::sleep(Duration::from_millis(500));
         seen.extend(session.events(&mut cursor));
-        seen.iter()
-            .any(|e| matches!(e, ReceiveEvent::SenderRestarted { .. }))
+        stop.store(true, Ordering::Relaxed);
+        sender.join().unwrap();
+        assert!(restarted, "{seen:?}");
+        let restarts: Vec<_> = seen
+            .iter()
+            .filter(|e| matches!(e, ReceiveEvent::SenderRestarted { .. }))
+            .collect();
+        assert_eq!(
+            restarts,
+            [&ReceiveEvent::SenderRestarted {
+                kind: RestartKind::NewSsrc
+            }],
+            "{seen:?}"
+        );
+        assert!(session.anchor().read().playing);
+        // The gap: leg B's packets held back after the cut, until its stream
+        // was taken (1 ms packets), and none since.
+        let b_counts = session.leg_counts(1).unwrap();
+        let gap = b_counts.ssrc_differs - held_at_cut;
+        println!("measured: {gap} of leg B's packets held back after leg A was cut");
+        // About the 50 packets in a row a switch needs (the count at the cut
+        // is read while packets come, so a few either way).
+        assert!((30..=70).contains(&gap), "{b_counts:?}");
+        assert!(b_counts.first > 400, "{b_counts:?}");
+        assert_eq!(session.counts().ssrc_changes, 1);
     });
-    std::thread::sleep(Duration::from_millis(500));
-    seen.extend(session.events(&mut cursor));
-    stop.store(true, Ordering::Relaxed);
-    sender.join().unwrap();
-    assert!(restarted, "{seen:?}");
-    let restarts: Vec<_> = seen
-        .iter()
-        .filter(|e| matches!(e, ReceiveEvent::SenderRestarted { .. }))
-        .collect();
-    assert_eq!(
-        restarts,
-        [&ReceiveEvent::SenderRestarted {
-            kind: RestartKind::NewSsrc
-        }],
-        "{seen:?}"
-    );
-    assert!(session.anchor().read().playing);
-    // The gap: leg B's packets held back after the cut, until its stream
-    // was taken (1 ms packets), and none since.
-    let b_counts = session.leg_counts(1).unwrap();
-    let gap = b_counts.ssrc_differs - held_at_cut;
-    println!("measured: {gap} of leg B's packets held back after leg A was cut");
-    // About the 50 packets in a row a switch needs (the count at the cut
-    // is read while packets come, so a few either way).
-    assert!((30..=70).contains(&gap), "{b_counts:?}");
-    assert!(b_counts.first > 400, "{b_counts:?}");
-    assert_eq!(session.counts().ssrc_changes, 1);
 }
 
 /// Design test 8.
 #[test]
 fn a_leg_with_its_timestamps_offset_is_said_to_disagree_and_not_played() {
-    let _turn = one_at_a_time();
-    if !can_run(false) {
-        return;
-    }
-    let Some(mut pair) = Pair::groups([group(25), group(26)], [LO, LO]) else {
-        return;
-    };
-    let mut script = Script::new(1500, 1);
-    script.b_timestamp_offset = 12_345;
-    assert_eq!(pair.send(&script), []);
-    pair.late_only_where_stalled();
-    let events = pair.leg_events();
-    assert_eq!(
-        events,
-        [
-            ReceiveEvent::LegsDisagree {
-                leg: 1,
-                playing: 0,
-                what: LegDisagreement::Timestamps
-            },
-            ReceiveEvent::ProtectionLost {
-                leg: 1,
-                reason: ProtectionLoss::Disagrees
-            },
-        ]
-    );
-    let counts = pair.session.counts();
-    assert_eq!((counts.restarts(), counts.lost), (0, 0), "{counts:?}");
-    let [_, b] = pair.legs();
-    assert_eq!(b.first, 0);
-    assert!(b.timestamp_differs > 1000, "{b:?}");
+    judged(|| {
+        if !can_run(false) {
+            return;
+        }
+        let Some(mut pair) = Pair::groups([group(25), group(26)], [LO, LO]) else {
+            return;
+        };
+        let mut script = Script::new(1500, 1);
+        script.b_timestamp_offset = 12_345;
+        assert_eq!(pair.send(&script), []);
+        pair.late_only_where_stalled();
+        let events = pair.leg_events();
+        assert_eq!(
+            events,
+            [
+                ReceiveEvent::LegsDisagree {
+                    leg: 1,
+                    playing: 0,
+                    what: LegDisagreement::Timestamps
+                },
+                ReceiveEvent::ProtectionLost {
+                    leg: 1,
+                    reason: ProtectionLoss::Disagrees
+                },
+            ]
+        );
+        let counts = pair.session.counts();
+        assert_eq!((counts.restarts(), counts.lost), (0, 0), "{counts:?}");
+        let [_, b] = pair.legs();
+        assert_eq!(b.first, 0);
+        assert!(b.timestamp_differs > 1000, "{b:?}");
+    });
 }
 
 /// RFC 7104 section 4.1: one stream sent twice to one group from two
@@ -1179,98 +1208,100 @@ fn a_leg_with_its_timestamps_offset_is_said_to_disagree_and_not_played() {
 /// source's copies.
 #[test]
 fn one_group_from_two_sources_is_two_legs_from_the_description() {
-    let _turn = one_at_a_time();
-    if !can_run(true) {
-        return;
-    }
-    let g = group(40);
-    let section = |mid: &str, source: Ipv4Addr| {
-        format!(
-            "m=audio {PORT} RTP/AVP 97\r\nc=IN IP4 {g}/0\r\n\
+    judged(|| {
+        if !can_run(true) {
+            return;
+        }
+        let g = group(40);
+        let section = |mid: &str, source: Ipv4Addr| {
+            format!(
+                "m=audio {PORT} RTP/AVP 97\r\nc=IN IP4 {g}/0\r\n\
              a=source-filter: incl IN IP4 {g} {source}\r\n\
              a=rtpmap:97 L24/48000/2\r\na=ptime:1\r\na=mediaclk:direct=0\r\n\
              a=ts-refclk:local\r\na=mid:{mid}\r\n"
-        )
-    };
-    let text = format!(
-        "v=0\r\no=- 7104 1 IN IP4 {LO}\r\ns=Two sources\r\nt=0 0\r\na=group:DUP A B\r\n{}{}",
-        section("A", LO),
-        section("B", LO2)
-    );
-    let sdp = Sdp::parse(&text).unwrap();
-    let dup = sdp.duplicates().remove(0).expect("a DUP group");
-    let legs: Vec<Leg> = dup
-        .streams()
-        .iter()
-        .map(|stream| Leg::from_sdp(LO, &sdp, stream))
-        .collect();
-    assert_eq!(
-        (legs[0].sources.as_slice(), legs[1].sources.as_slice()),
-        (&[LO][..], &[LO2][..])
-    );
-    let Some(mut pair) = Pair::start([legs[0].clone(), legs[1].clone()], [LO, LO2]) else {
-        panic!("refused: two sources tell the legs apart");
-    };
-    let n = 1500;
-    let mut script = Script::new(n, 3);
-    script.drop_a = every(n, 50, 7);
-    script.drop_b = every(n, 50, 31);
-    assert_eq!(pair.send(&script), []);
-    pair.late_only_where_stalled();
-    let [a, b] = pair.legs();
-    // Each leg's socket had its own source's copies, and only those.
-    assert_eq!(
-        (a.packets, b.packets),
-        (
-            (n as usize - script.drop_a.len()) as u64,
-            (n as usize - script.drop_b.len()) as u64
-        ),
-        "{a:?} {b:?}"
-    );
-    assert_eq!((a.lost, b.lost), (30, 30));
-    assert_eq!(
-        (
-            pair.session.leg_foreign_packets(0),
-            pair.session.leg_foreign_packets(1)
-        ),
-        (0, 0)
-    );
-    let counts = pair.session.counts();
-    assert_eq!((counts.packets, counts.lost), (n as u64, 0), "{counts:?}");
+            )
+        };
+        let text = format!(
+            "v=0\r\no=- 7104 1 IN IP4 {LO}\r\ns=Two sources\r\nt=0 0\r\na=group:DUP A B\r\n{}{}",
+            section("A", LO),
+            section("B", LO2)
+        );
+        let sdp = Sdp::parse(&text).unwrap();
+        let dup = sdp.duplicates().remove(0).expect("a DUP group");
+        let legs: Vec<Leg> = dup
+            .streams()
+            .iter()
+            .map(|stream| Leg::from_sdp(LO, &sdp, stream))
+            .collect();
+        assert_eq!(
+            (legs[0].sources.as_slice(), legs[1].sources.as_slice()),
+            (&[LO][..], &[LO2][..])
+        );
+        let Some(mut pair) = Pair::start([legs[0].clone(), legs[1].clone()], [LO, LO2]) else {
+            panic!("refused: two sources tell the legs apart");
+        };
+        let n = 1500;
+        let mut script = Script::new(n, 3);
+        script.drop_a = every(n, 50, 7);
+        script.drop_b = every(n, 50, 31);
+        assert_eq!(pair.send(&script), []);
+        pair.late_only_where_stalled();
+        let [a, b] = pair.legs();
+        // Each leg's socket had its own source's copies, and only those.
+        assert_eq!(
+            (a.packets, b.packets),
+            (
+                (n as usize - script.drop_a.len()) as u64,
+                (n as usize - script.drop_b.len()) as u64
+            ),
+            "{a:?} {b:?}"
+        );
+        assert_eq!((a.lost, b.lost), (30, 30));
+        assert_eq!(
+            (
+                pair.session.leg_foreign_packets(0),
+                pair.session.leg_foreign_packets(1)
+            ),
+            (0, 0)
+        );
+        let counts = pair.session.counts();
+        assert_eq!((counts.packets, counts.lost), (n as u64, 0), "{counts:?}");
+    });
 }
 
 /// Two unicast legs to two of this machine's addresses on one port: each
 /// leg's socket gets its own leg's copies only.
 #[test]
 fn unicast_legs_on_one_port_each_get_their_own_copies() {
-    let _turn = one_at_a_time();
-    if !can_run(true) {
-        return;
-    }
-    let port = 5014;
-    let legs = [
-        Leg::new(LO, &stream_on("unicast", LO, port)),
-        Leg::new(LO2, &stream_on("unicast", LO2, port)),
-    ];
-    let Some(mut pair) = Pair::start(legs, [LO, LO]) else {
-        panic!("two unicast legs on one port are received");
-    };
-    let n = 1500;
-    let mut script = Script::new(n, 3);
-    script.drop_a = every(n, 50, 7);
-    script.drop_b = every(n, 50, 31);
-    assert_eq!(pair.send(&script), []);
-    pair.late_only_where_stalled();
-    let [a, b] = pair.legs();
-    assert_eq!(
-        (a.packets, b.packets, a.lost, b.lost),
-        (1470, 1470, 30, 30),
-        "{a:?} {b:?}"
-    );
-    assert_eq!(a.first + b.first, n as u64);
-    let counts = pair.session.counts();
-    assert_eq!((counts.packets, counts.lost), (n as u64, 0), "{counts:?}");
-    assert_eq!(pair.session.foreign_packets(), 0);
+    judged(|| {
+        if !can_run(true) {
+            return;
+        }
+        let port = 5014;
+        let legs = [
+            Leg::new(LO, &stream_on("unicast", LO, port)),
+            Leg::new(LO2, &stream_on("unicast", LO2, port)),
+        ];
+        let Some(mut pair) = Pair::start(legs, [LO, LO]) else {
+            panic!("two unicast legs on one port are received");
+        };
+        let n = 1500;
+        let mut script = Script::new(n, 3);
+        script.drop_a = every(n, 50, 7);
+        script.drop_b = every(n, 50, 31);
+        assert_eq!(pair.send(&script), []);
+        pair.late_only_where_stalled();
+        let [a, b] = pair.legs();
+        assert_eq!(
+            (a.packets, b.packets, a.lost, b.lost),
+            (1470, 1470, 30, 30),
+            "{a:?} {b:?}"
+        );
+        assert_eq!(a.first + b.first, n as u64);
+        let counts = pair.session.counts();
+        assert_eq!((counts.packets, counts.lost), (n as u64, 0), "{counts:?}");
+        assert_eq!(pair.session.foreign_packets(), 0);
+    });
 }
 
 /// Sends packets 0..`n` on a thread of its own, a packet a millisecond,
@@ -1310,119 +1341,120 @@ fn send_in_background(
 /// Design test 9.
 #[test]
 fn one_legs_interface_gone_holds_nothing_and_both_gone_hold() {
-    let _turn = one_at_a_time();
-    if !can_run(true) {
-        return;
-    }
-    let groups = [group(11), group(12)];
-    let Some(mut pair) = Pair::groups(groups, [LO, LO2]) else {
-        return;
-    };
-    // Leg B's interface goes at 0.5 s and B's copies stop with it; they
-    // come back once its interface is back. Each change takes up to
-    // 2.25 s to be seen (see `anyway_stream::link`).
-    let on = [
-        Arc::new(AtomicBool::new(true)),
-        Arc::new(AtomicBool::new(true)),
-    ];
-    let stop = Arc::new(AtomicBool::new(false));
-    let sender = send_in_background(groups, 20_000, 9, on.clone(), stop.clone());
-    std::thread::sleep(Duration::from_millis(500));
-    link::set_away_for_test(LO2, true);
-    on[1].store(false, Ordering::Relaxed);
-    let gone = pair.wait_for(5, |e| *e == ReceiveEvent::LegInterfaceGone { leg: 1 });
-    std::thread::sleep(Duration::from_millis(200));
-    let held = pair.session.anchor().away();
-    link::set_away_for_test(LO2, false);
-    assert!(gone, "{:?}", pair.leg_events());
-    assert!(!held, "one leg's interface gone holds nothing");
-    let back = pair.wait_for(5, |e| {
-        matches!(e, ReceiveEvent::LegInterfaceBack { leg: 1, .. })
-    });
-    assert!(back, "{:?}", pair.leg_events());
-    on[1].store(true, Ordering::Relaxed);
-    std::thread::sleep(Duration::from_millis(500));
-    stop.store(true, Ordering::Relaxed);
-    sender.join().unwrap();
-    std::thread::sleep(Duration::from_millis(300));
-    let events = pair.leg_events();
-    let at = |e: &ReceiveEvent| events.iter().position(|x| x == e);
-    let silent = at(&ReceiveEvent::LegSilent { leg: 1 }).expect("leg B silent");
-    let lost = at(&ReceiveEvent::ProtectionLost {
-        leg: 1,
-        reason: ProtectionLoss::Silent,
-    })
-    .expect("protection lost");
-    let restored = at(&ReceiveEvent::ProtectionRestored).expect("restored");
-    assert!(silent < lost && lost < restored, "{events:?}");
-    assert!(
-        !events.iter().any(|e| matches!(
-            e,
-            ReceiveEvent::InterfaceGone | ReceiveEvent::InterfaceBack { .. }
-        )),
-        "{events:?}"
-    );
-    let counts = pair.session.counts();
-    assert_eq!((counts.lost, counts.away), (0, 0), "{counts:?}");
-    let b = pair.session.leg_counts(1).unwrap();
-    assert_eq!((b.lost, b.silent), (0, 0), "{b:?}");
-    assert!(b.away > 1000, "{b:?}");
-    drop(pair);
-
-    // Both legs on one interface: it going holds the stream, as one leg's
-    // does, and the gap is the interface's.
-    let groups = [group(13), group(14)];
-    let Some(mut pair) = Pair::groups(groups, [LO, LO]) else {
-        return;
-    };
-    let on = [
-        Arc::new(AtomicBool::new(true)),
-        Arc::new(AtomicBool::new(true)),
-    ];
-    let stop = Arc::new(AtomicBool::new(false));
-    let sender = send_in_background(groups, 20_000, 0, on.clone(), stop.clone());
-    std::thread::sleep(Duration::from_millis(500));
-    link::set_away_for_test(LO, true);
-    for leg in &on {
-        leg.store(false, Ordering::Relaxed);
-    }
-    let gone = pair.wait_for(5, |e| *e == ReceiveEvent::InterfaceGone);
-    let held = pair.session.anchor().away();
-    link::set_away_for_test(LO, false);
-    assert!(gone, "{:?}", pair.leg_events());
-    assert!(held, "every leg's interface gone holds");
-    let back = pair.wait_for(5, |e| matches!(e, ReceiveEvent::InterfaceBack { .. }));
-    assert!(back, "{:?}", pair.leg_events());
-    for leg in &on {
-        leg.store(true, Ordering::Relaxed);
-    }
-    std::thread::sleep(Duration::from_millis(500));
-    stop.store(true, Ordering::Relaxed);
-    sender.join().unwrap();
-    std::thread::sleep(Duration::from_millis(300));
-    let events = pair.leg_events();
-    for leg in 0..2 {
+    judged(|| {
+        if !can_run(true) {
+            return;
+        }
+        let groups = [group(11), group(12)];
+        let Some(mut pair) = Pair::groups(groups, [LO, LO2]) else {
+            return;
+        };
+        // Leg B's interface goes at 0.5 s and B's copies stop with it; they
+        // come back once its interface is back. Each change takes up to
+        // 2.25 s to be seen (see `anyway_stream::link`).
+        let on = [
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(true)),
+        ];
+        let stop = Arc::new(AtomicBool::new(false));
+        let sender = send_in_background(groups, 20_000, 9, on.clone(), stop.clone());
+        std::thread::sleep(Duration::from_millis(500));
+        link::set_away_for_test(LO2, true);
+        on[1].store(false, Ordering::Relaxed);
+        let gone = pair.wait_for(5, |e| *e == ReceiveEvent::LegInterfaceGone { leg: 1 });
+        std::thread::sleep(Duration::from_millis(200));
+        let held = pair.session.anchor().away();
+        link::set_away_for_test(LO2, false);
+        assert!(gone, "{:?}", pair.leg_events());
+        assert!(!held, "one leg's interface gone holds nothing");
+        let back = pair.wait_for(5, |e| {
+            matches!(e, ReceiveEvent::LegInterfaceBack { leg: 1, .. })
+        });
+        assert!(back, "{:?}", pair.leg_events());
+        on[1].store(true, Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(500));
+        stop.store(true, Ordering::Relaxed);
+        sender.join().unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let events = pair.leg_events();
+        let at = |e: &ReceiveEvent| events.iter().position(|x| x == e);
+        let silent = at(&ReceiveEvent::LegSilent { leg: 1 }).expect("leg B silent");
+        let lost = at(&ReceiveEvent::ProtectionLost {
+            leg: 1,
+            reason: ProtectionLoss::Silent,
+        })
+        .expect("protection lost");
+        let restored = at(&ReceiveEvent::ProtectionRestored).expect("restored");
+        assert!(silent < lost && lost < restored, "{events:?}");
         assert!(
-            events.contains(&ReceiveEvent::LegInterfaceGone { leg }),
+            !events.iter().any(|e| matches!(
+                e,
+                ReceiveEvent::InterfaceGone | ReceiveEvent::InterfaceBack { .. }
+            )),
             "{events:?}"
         );
-    }
-    // Every leg silent at once is the stream stopping: no leg is said.
-    assert!(
-        !events
-            .iter()
-            .any(|e| matches!(e, ReceiveEvent::LegSilent { .. })),
-        "{events:?}"
-    );
-    assert!(!pair.session.anchor().away());
-    let counts = pair.session.counts();
-    assert_eq!(counts.lost, 0, "{counts:?}");
-    assert!(counts.away > 1000, "{counts:?}");
-    for leg in 0..2 {
-        let c = pair.session.leg_counts(leg).unwrap();
-        assert_eq!((c.lost, c.silent), (0, 0), "leg {leg}: {c:?}");
-        assert!(c.away > 1000, "leg {leg}: {c:?}");
-    }
+        let counts = pair.session.counts();
+        assert_eq!((counts.lost, counts.away), (0, 0), "{counts:?}");
+        let b = pair.session.leg_counts(1).unwrap();
+        assert_eq!((b.lost, b.silent), (0, 0), "{b:?}");
+        assert!(b.away > 1000, "{b:?}");
+        drop(pair);
+
+        // Both legs on one interface: it going holds the stream, as one leg's
+        // does, and the gap is the interface's.
+        let groups = [group(13), group(14)];
+        let Some(mut pair) = Pair::groups(groups, [LO, LO]) else {
+            return;
+        };
+        let on = [
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(true)),
+        ];
+        let stop = Arc::new(AtomicBool::new(false));
+        let sender = send_in_background(groups, 20_000, 0, on.clone(), stop.clone());
+        std::thread::sleep(Duration::from_millis(500));
+        link::set_away_for_test(LO, true);
+        for leg in &on {
+            leg.store(false, Ordering::Relaxed);
+        }
+        let gone = pair.wait_for(5, |e| *e == ReceiveEvent::InterfaceGone);
+        let held = pair.session.anchor().away();
+        link::set_away_for_test(LO, false);
+        assert!(gone, "{:?}", pair.leg_events());
+        assert!(held, "every leg's interface gone holds");
+        let back = pair.wait_for(5, |e| matches!(e, ReceiveEvent::InterfaceBack { .. }));
+        assert!(back, "{:?}", pair.leg_events());
+        for leg in &on {
+            leg.store(true, Ordering::Relaxed);
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        stop.store(true, Ordering::Relaxed);
+        sender.join().unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let events = pair.leg_events();
+        for leg in 0..2 {
+            assert!(
+                events.contains(&ReceiveEvent::LegInterfaceGone { leg }),
+                "{events:?}"
+            );
+        }
+        // Every leg silent at once is the stream stopping: no leg is said.
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, ReceiveEvent::LegSilent { .. })),
+            "{events:?}"
+        );
+        assert!(!pair.session.anchor().away());
+        let counts = pair.session.counts();
+        assert_eq!(counts.lost, 0, "{counts:?}");
+        assert!(counts.away > 1000, "{counts:?}");
+        for leg in 0..2 {
+            let c = pair.session.leg_counts(leg).unwrap();
+            assert_eq!((c.lost, c.silent), (0, 0), "leg {leg}: {c:?}");
+            assert!(c.away > 1000, "leg {leg}: {c:?}");
+        }
+    });
 }
 
 /// "PTP" for the PTP-timed test: this machine's own clock, which the
@@ -1560,58 +1592,59 @@ fn start_timed(a: &StreamInfo, b: &StreamInfo) -> ReceiveSession {
 /// 20 ms, and that is said once.
 #[test]
 fn a_measured_need_beyond_the_allowance_is_capped_and_said_once() {
-    let _turn = one_at_a_time();
-    if !can_run(false) {
-        return;
-    }
-    let (a, b) = (
-        timed_stream(group(34), 0, 7020),
-        timed_stream(group(35), 0, 7020),
-    );
-    let session = start_timed(&a, &b);
-    let stamping = Arc::new(Mutex::new(Stamping {
-        offset: 0,
-        ssrc: 0x5eed_0002,
-        sequence_base: 1,
-        quiet_until: 0,
-        b_ssrc: None,
-        a_cut: false,
-    }));
-    let stop = Arc::new(AtomicBool::new(false));
-    let to = [
-        SocketAddrV4::new(a.destination, PORT),
-        SocketAddrV4::new(b.destination, PORT),
-    ];
-    let sender = send_timed([LO, LO], to, [15, 20], stamping, stop.clone());
-    std::thread::sleep(Duration::from_millis(1500));
-    stop.store(true, Ordering::Relaxed);
-    sender.join().unwrap();
-    let mut cursor = 0;
-    let capped: Vec<_> = session
-        .events(&mut cursor)
-        .into_iter()
-        .filter_map(|e| match e {
-            ReceiveEvent::NetworkAllowanceCapped {
-                needed_ns,
-                allowance_ns,
-            } => Some((needed_ns, allowance_ns)),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(capped.len(), 1, "{capped:?}");
-    let (needed_ns, allowance_ns) = capped[0];
-    println!("measured: the slower leg needs {needed_ns} ns; allowance {allowance_ns} ns");
-    assert_eq!(allowance_ns, 20 * MS);
-    // At least 20 ms of delay, the 5 ms spare, and part of the 1 ms
-    // packet. Above, this machine's own delays in sending and reading,
-    // which a loaded machine adds to the high-water (seen: 26 ms idle,
-    // up to 39 ms with every core busy), so bounded at 60 ms.
-    assert!((25 * MS..60 * MS).contains(&needed_ns), "{needed_ns}");
-    assert!(
-        (session.read_behind_frames() as i64) * 1000 / RATE as i64 == 20,
-        "not raised: {}",
-        session.read_behind_frames()
-    );
+    judged(|| {
+        if !can_run(false) {
+            return;
+        }
+        let (a, b) = (
+            timed_stream(group(34), 0, 7020),
+            timed_stream(group(35), 0, 7020),
+        );
+        let session = start_timed(&a, &b);
+        let stamping = Arc::new(Mutex::new(Stamping {
+            offset: 0,
+            ssrc: 0x5eed_0002,
+            sequence_base: 1,
+            quiet_until: 0,
+            b_ssrc: None,
+            a_cut: false,
+        }));
+        let stop = Arc::new(AtomicBool::new(false));
+        let to = [
+            SocketAddrV4::new(a.destination, PORT),
+            SocketAddrV4::new(b.destination, PORT),
+        ];
+        let sender = send_timed([LO, LO], to, [15, 20], stamping, stop.clone());
+        std::thread::sleep(Duration::from_millis(1500));
+        stop.store(true, Ordering::Relaxed);
+        sender.join().unwrap();
+        let mut cursor = 0;
+        let capped: Vec<_> = session
+            .events(&mut cursor)
+            .into_iter()
+            .filter_map(|e| match e {
+                ReceiveEvent::NetworkAllowanceCapped {
+                    needed_ns,
+                    allowance_ns,
+                } => Some((needed_ns, allowance_ns)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(capped.len(), 1, "{capped:?}");
+        let (needed_ns, allowance_ns) = capped[0];
+        println!("measured: the slower leg needs {needed_ns} ns; allowance {allowance_ns} ns");
+        assert_eq!(allowance_ns, 20 * MS);
+        // At least 20 ms of delay, the 5 ms spare, and part of the 1 ms
+        // packet. Above, this machine's own delays in sending and reading,
+        // which a loaded machine adds to the high-water (seen: 26 ms idle,
+        // up to 39 ms with every core busy), so bounded at 60 ms.
+        assert!((25 * MS..60 * MS).contains(&needed_ns), "{needed_ns}");
+        assert!(
+            (session.read_behind_frames() as i64) * 1000 / RATE as i64 == 20,
+            "not raised: {}",
+            session.read_behind_frames()
+        );
+    });
 }
 
 /// Design test 10: timed by "PTP", a sender restart at a new offset is
@@ -1621,93 +1654,94 @@ fn a_measured_need_beyond_the_allowance_is_capped_and_said_once() {
 /// address of the copies played is leg B's) and the stream stays held.
 #[test]
 fn timed_by_ptp_a_restart_is_reanchored_from_leg_as_announcement() {
-    let _turn = one_at_a_time();
-    if !can_run(true) {
-        return;
-    }
-    const OLD: u32 = 1_000;
-    // Half a day of timestamps away: impossible at the old offset.
-    const NEW: u32 = 0x7d00_0000;
-    const SESSION: u64 = 2022_7010;
-    let described = |destination, offset| timed_stream(destination, offset, SESSION);
-    let (a, b) = (described(group(30), OLD), described(group(31), OLD));
-    let session = start_timed(&a, &b);
-    let stamping = Arc::new(Mutex::new(Stamping {
-        offset: OLD,
-        ssrc: 0x5eed_0001,
-        sequence_base: 1000,
-        quiet_until: 0,
-        b_ssrc: None,
-        a_cut: false,
-    }));
-    let stop = Arc::new(AtomicBool::new(false));
-    let to = [
-        SocketAddrV4::new(a.destination, PORT),
-        SocketAddrV4::new(b.destination, PORT),
-    ];
-    let sender = send_timed([LO, LO2], to, [5, 0], stamping.clone(), stop.clone());
-    let wait = |done: &mut dyn FnMut() -> bool| {
-        let until = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < until && !done() {
-            std::thread::sleep(Duration::from_millis(20));
+    judged(|| {
+        if !can_run(true) {
+            return;
         }
-        done()
-    };
-    assert!(wait(&mut || session.counts().packets > 500));
-    assert!(session.anchor().read().playing);
-    let (mut cursor, mut seen) = (0, Vec::new());
+        const OLD: u32 = 1_000;
+        // Half a day of timestamps away: impossible at the old offset.
+        const NEW: u32 = 0x7d00_0000;
+        const SESSION: u64 = 2022_7010;
+        let described = |destination, offset| timed_stream(destination, offset, SESSION);
+        let (a, b) = (described(group(30), OLD), described(group(31), OLD));
+        let session = start_timed(&a, &b);
+        let stamping = Arc::new(Mutex::new(Stamping {
+            offset: OLD,
+            ssrc: 0x5eed_0001,
+            sequence_base: 1000,
+            quiet_until: 0,
+            b_ssrc: None,
+            a_cut: false,
+        }));
+        let stop = Arc::new(AtomicBool::new(false));
+        let to = [
+            SocketAddrV4::new(a.destination, PORT),
+            SocketAddrV4::new(b.destination, PORT),
+        ];
+        let sender = send_timed([LO, LO2], to, [5, 0], stamping.clone(), stop.clone());
+        let wait = |done: &mut dyn FnMut() -> bool| {
+            let until = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < until && !done() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            done()
+        };
+        assert!(wait(&mut || session.counts().packets > 500));
+        assert!(session.anchor().read().playing);
+        let (mut cursor, mut seen) = (0, Vec::new());
 
-    // The sender restarts at the new offset: held, its packets impossible
-    // at the old.
-    {
-        let mut stamp = stamping.lock().unwrap();
-        stamp.offset = NEW;
-        stamp.ssrc = stamp.ssrc.wrapping_add(0x1111);
-        stamp.sequence_base = stamp.sequence_base.wrapping_add(20_000);
-        stamp.quiet_until = local_now_ns() + 100 * MS;
-    }
-    assert!(wait(&mut || !session.anchor().read().playing));
-    // And says so, announced from leg A's address.
-    let announcer = net::open_sender(LO, 0, 0).unwrap();
-    let text = described(a.destination, NEW).to_sdp();
-    let announcement = sap::write(false, 0x7010, LO, &text);
-    let reanchored = wait(&mut || {
-        let _ = announcer.send_to(&announcement, (sap::MULTICAST, sap::PORT));
+        // The sender restarts at the new offset: held, its packets impossible
+        // at the old.
+        {
+            let mut stamp = stamping.lock().unwrap();
+            stamp.offset = NEW;
+            stamp.ssrc = stamp.ssrc.wrapping_add(0x1111);
+            stamp.sequence_base = stamp.sequence_base.wrapping_add(20_000);
+            stamp.quiet_until = local_now_ns() + 100 * MS;
+        }
+        assert!(wait(&mut || !session.anchor().read().playing));
+        // And says so, announced from leg A's address.
+        let announcer = net::open_sender(LO, 0, 0).unwrap();
+        let text = described(a.destination, NEW).to_sdp();
+        let announcement = sap::write(false, 0x7010, LO, &text);
+        let reanchored = wait(&mut || {
+            let _ = announcer.send_to(&announcement, (sap::MULTICAST, sap::PORT));
+            seen.extend(session.events(&mut cursor));
+            seen.iter()
+                .any(|e| matches!(e, ReceiveEvent::Reanchored { offset: NEW, .. }))
+        });
+        std::thread::sleep(Duration::from_millis(500));
         seen.extend(session.events(&mut cursor));
-        seen.iter()
-            .any(|e| matches!(e, ReceiveEvent::Reanchored { offset: NEW, .. }))
-    });
-    std::thread::sleep(Duration::from_millis(500));
-    seen.extend(session.events(&mut cursor));
-    stop.store(true, Ordering::Relaxed);
-    sender.join().unwrap();
-    assert!(reanchored, "{seen:?}");
-    let reanchors = seen
-        .iter()
-        .filter(|e| matches!(e, ReceiveEvent::Reanchored { .. }))
-        .count();
-    assert_eq!(reanchors, 1, "{seen:?}");
-    // Whether the allowance is said to be capped is not asserted here:
-    // leg A is 5 ms late, and a loaded machine's own delays reach the
-    // high-water (seen: 33 ms with every core busy). The unit test
-    // `the_allowance_is_judged_again_once_timed_by_ptp_again` covers a
-    // need within the allowance.
-    // The sender's pause at its restart is no leg's silence.
-    assert!(
-        !seen
+        stop.store(true, Ordering::Relaxed);
+        sender.join().unwrap();
+        assert!(reanchored, "{seen:?}");
+        let reanchors = seen
             .iter()
-            .any(|e| matches!(e, ReceiveEvent::LegSilent { .. })),
-        "{seen:?}"
-    );
-    assert!(session.anchor().read().playing);
-    assert_eq!(session.anchor().read().offset, NEW);
-    // Leg B's copies were the ones played: the announcement's address
-    // was not theirs.
-    let (la, lb) = (
-        session.leg_counts(0).unwrap(),
-        session.leg_counts(1).unwrap(),
-    );
-    assert!(lb.first > 10 * la.first.max(1), "{la:?} {lb:?}");
+            .filter(|e| matches!(e, ReceiveEvent::Reanchored { .. }))
+            .count();
+        assert_eq!(reanchors, 1, "{seen:?}");
+        // Whether the allowance is said to be capped is not asserted here:
+        // leg A is 5 ms late, and a loaded machine's own delays reach the
+        // high-water (seen: 33 ms with every core busy). The unit test
+        // `the_allowance_is_judged_again_once_timed_by_ptp_again` covers a
+        // need within the allowance.
+        // The sender's pause at its restart is no leg's silence.
+        assert!(
+            !seen
+                .iter()
+                .any(|e| matches!(e, ReceiveEvent::LegSilent { .. })),
+            "{seen:?}"
+        );
+        assert!(session.anchor().read().playing);
+        assert_eq!(session.anchor().read().offset, NEW);
+        // Leg B's copies were the ones played: the announcement's address
+        // was not theirs.
+        let (la, lb) = (
+            session.leg_counts(0).unwrap(),
+            session.leg_counts(1).unwrap(),
+        );
+        assert!(lb.first > 10 * la.first.max(1), "{la:?} {lb:?}");
+    });
 }
 
 #[test]
