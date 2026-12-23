@@ -13,6 +13,11 @@ under them and stay as written.
 
 ## Unreleased
 
+### Added: how long a new playout is silent
+
+`anyway-stream`: `LinkOffset::SETTLES_MS`, 200, for a program that has to know
+whether a feed it has just added can be heard yet.
+
 ## Anyway Stream 0.1.0-beta.12 (2026-12-23)
 
 `anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge` and

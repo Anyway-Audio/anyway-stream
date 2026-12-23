@@ -1158,6 +1158,11 @@ pub enum OffsetStep {
 }
 
 impl LinkOffset {
+    /// For how many milliseconds of its frames a new playout says
+    /// [`OffsetStep::Settling`], learning the card: nothing of it is heard
+    /// before, and it may be in the very block that ends them.
+    pub const SETTLES_MS: u32 = SETTLE_MS;
+
     /// The card's delay, as learned while settling, plus `network_frames`
     /// for the audio's trip.
     pub fn automatic(sample_rate: u32, network_frames: u32) -> Self {
