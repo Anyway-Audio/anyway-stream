@@ -966,6 +966,14 @@ impl RingReader {
         self.head_number().map(|head| head as u32)
     }
 
+    /// The oldest frame the ring still holds; None before the first write.
+    /// The writer moves it on before it writes over a frame: asked after a
+    /// read, every frame of that read that was written over, also while it
+    /// was read, is before it. One atomic load beside the head's.
+    pub fn oldest(&self) -> Option<u32> {
+        self.head_number().map(|_| self.shared.floor.load(ORDER))
+    }
+
     /// [`RingReader::head`] counted without wrapping, as the slots' marks
     /// count frames.
     fn head_number(&self) -> Option<u64> {
@@ -1471,6 +1479,52 @@ mod tests {
         let mut out = vec![9.0; frames * 2];
         reader.read(position, &mut out);
         out.iter().step_by(2).copied().collect()
+    }
+
+    #[test]
+    fn the_oldest_frame_is_known_from_the_first_write_on() {
+        let (mut writer, reader) = ring(2, 64);
+        assert_eq!(reader.oldest(), None);
+        writer.put(1_000, &block(1_000, 64));
+        assert_eq!(reader.oldest(), Some(1_000));
+        writer.put(1_064, &block(1_064, 10));
+        assert_eq!(reader.oldest(), Some(1_010));
+    }
+
+    /// Read at the ring's very end while it is written: whatever comes out
+    /// silent is before the oldest frame asked for after the read.
+    #[test]
+    fn a_frame_written_over_while_it_is_read_is_before_the_oldest() {
+        const FRAMES: usize = 32;
+        let (mut writer, mut reader) = ring(2, 256);
+        writer.put(0, &block(0, 256));
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut at = 256u32;
+                while !stop.load(Ordering::Relaxed) {
+                    writer.put(at, &block(at, FRAMES));
+                    at = at.wrapping_add(FRAMES as u32);
+                }
+            });
+            let (mut written_over, mut missed) = (0, None);
+            for _ in 0..200_000 {
+                let from = reader.head().unwrap().wrapping_sub(256);
+                let got = read(&mut reader, from, FRAMES);
+                let oldest = reader.oldest().unwrap();
+                for (frame, sample) in (0..).map(|i| from.wrapping_add(i)).zip(got) {
+                    if sample == 0.0 {
+                        written_over += 1;
+                        if oldest.wrapping_sub(frame) as i32 <= 0 {
+                            missed = Some((frame, oldest));
+                        }
+                    }
+                }
+            }
+            stop.store(true, Ordering::Relaxed);
+            println!("measured: {written_over} frames written over while read");
+            assert_eq!(missed, None, "(silent frame, the oldest told)");
+        });
     }
 
     #[test]

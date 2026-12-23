@@ -930,14 +930,12 @@ impl CardIo for PwIo {
         Ok(real)
     }
 
-    /// The ring keeps the newest [`RING_FRAMES`] written.
     fn oldest_output(&self, near: u64) -> u64 {
         let outputs = self.outputs.try_borrow();
-        let Some(head) = outputs.ok().and_then(|outputs| outputs.head()) else {
+        let Some(oldest) = outputs.ok().and_then(|outputs| outputs.oldest()) else {
             return 0;
         };
-        let ahead = i64::from(head.wrapping_sub(near as u32) as i32);
-        near.saturating_add_signed(ahead - RING_FRAMES as i64)
+        near.saturating_add_signed(i64::from(oldest.wrapping_sub(near as u32) as i32))
     }
 
     fn health(&self) -> CardHealth {

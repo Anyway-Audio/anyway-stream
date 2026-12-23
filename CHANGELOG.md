@@ -42,7 +42,9 @@ had been written over, it read silence and took it for what was played, so
 part of the packets that went out silent were missing from "without audio".
 Each of them counts now. New in the trait `CardIo`, for hosts of cards of
 their own: `oldest_output`, the oldest frame the card still has (by default 0:
-it keeps everything, or does not say).
+it keeps everything, or does not say). New in the library, for what a reader
+of a ring asks after a read: `RingReader::oldest`, the oldest frame the ring
+still holds.
 
 ### Changed: socket2 0.6
 
