@@ -2815,6 +2815,18 @@ impl PtpNarration {
             PtpEvent::TimeStepped { by_ns } => {
                 format!("PTP: time stepped by {}", signed_time(by_ns))
             }
+            PtpEvent::AnnounceIntervalDiffers {
+                master,
+                stated_log,
+                own_log,
+            } => format!(
+                "PTP: warning: {master} announces every {} s and this machine expects every {} s, \
+                 which strict counts its time-outs in: give both the same interval \
+                 (--ptp-announce-interval {stated_log}), or they may take the lead from each \
+                 other again and again",
+                2f64.powi(stated_log.into()),
+                2f64.powi(own_log.into()),
+            ),
             PtpEvent::UtcOffsetDisputed { masters_s, host_s } => format!(
                 "PTP: serving the time of the grandmaster that went, with its UTC offset, {masters_s} \
                  s, though this machine has {host_s} s; not announced as valid"
@@ -5802,6 +5814,14 @@ mod tests {
             },
         );
         say(&mut said, PtpEvent::GrandmasterRefused { grandmaster: gm });
+        say(
+            &mut said,
+            PtpEvent::AnnounceIntervalDiffers {
+                master: gm,
+                stated_log: 3,
+                own_log: 1,
+            },
+        );
         assert_eq!(
             lines,
             [
@@ -5821,6 +5841,10 @@ mod tests {
                 "PTP: grandmaster 10-10-10-10-10-10-10-10's time jumped by +1.000 s, beyond \
                  --ptp-max-step; held, not followed (restart to follow it)",
                 "PTP: grandmaster 10-10-10-10-10-10-10-10 is not on the allow-list; not followed",
+                "PTP: warning: 10-10-10-10-10-10-10-10 announces every 8 s and this machine \
+                 expects every 2 s, which strict counts its time-outs in: give both the same \
+                 interval (--ptp-announce-interval 3), or they may take the lead from each \
+                 other again and again",
             ]
         );
     }

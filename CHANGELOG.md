@@ -24,10 +24,18 @@ under IEEE 1588's own profiles, and the Pdelay_Req interval under ST 2059-2.
 - **`--grandmaster` under `--ptp-profile 1588-e2e` or `1588-p2p` announces
   priority1 128**, the profiles' default (I.3.2, I.4.2), unless
   `--priority1` is given. It announced 250. Under `aes67` it stays 250.
+  **So it now leads a Dante unit**, which announces 249 in AES67 mode and
+  led it before.
 - **A leap second is announced ahead** (9.4): when this machine's time
   service or leap second list knows of one, a clock serving its own time
   says so from 12 h before, and changes its UTC offset at that midnight.
-  Tested in simulation; no clock has been taken through a real one.
+  One is believed for 30 June and 31 December only, also when a lost
+  grandmaster announced it, and not against a leap second list that has
+  not expired: one NTP server that is wrong makes none. Where the sources
+  conflict, no leap second is announced and the UTC offset is not
+  announced as valid. While a lost grandmaster's time is carried on and only
+  this machine knows of the leap second, the offset changes up to 60 s
+  late. Tested in simulation; no clock has been taken through a real one.
 - **Strict keeps to four more clauses.** With `--conformance strict` or
   `ptp=strict`: masters weighed and not chosen are forgotten and a full
   list takes no new one (9.3.2.3, 9.5.3); time-outs count this clock's own
@@ -38,6 +46,11 @@ under IEEE 1588's own profiles, and the Pdelay_Req interval under ST 2059-2.
   is switched by itself, as `strict,ptp.records-kept=on`.
   **What it costs:** when a master goes, the next one has to qualify again,
   and a flood of made-up masters can keep a real one out while it lasts.
+  **Beside a better grandmaster that announces less often than this clock
+  expects, a strict clock flaps**: it loses it, serves, and yields again
+  (62 changes in 500 s beside one that announces every 8 s, simulated). The
+  standard has it so; a warning says when a grandmaster's interval is
+  another (`PtpEvent::AnnounceIntervalDiffers`).
 - **ST 2059-2's values can be set over their ranges** (6.5.2):
   `--ptp-announce-interval` -3 to 1, `--ptp-sync-interval` -7 to -1, and
   `--priority1` and `--priority2` for a clock that only follows.
