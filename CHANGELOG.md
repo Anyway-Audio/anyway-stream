@@ -13,6 +13,13 @@ under them and stay as written.
 
 ## Unreleased
 
+### Added: a probe for how soon a sound card hands over its input
+
+- `cargo run --release -p anyway-stream-audio --example capture_margin`:
+  for an input named by its id, at each block size asked for, how old a
+  block's first frame is when the card hands it over. That is what a
+  capture delay has to cover. It keeps no audio.
+
 ### Changed: the sends of `anyway card` are stamped when they are sent
 
 `anyway-card-bridge` and the `anyway` command (the Mac's sound card, and
