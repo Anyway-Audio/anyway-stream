@@ -13,6 +13,26 @@ under them and stay as written.
 
 ## Unreleased
 
+### Added: captured audio stamped when it is sent, and a session's origin
+
+`anyway-stream`. Nothing changes unless it is asked for.
+
+- `CaptureSource::stamped(CaptureStamp::Sent)` stamps each packet of a
+  sound card's audio with the time it is sent, not the time it was
+  captured. By default (`CaptureStamp::Captured`, AES67's meaning) a
+  packet arrives 26 ms after its timestamp, and a receiver with a shorter
+  fixed delay, such as a Dante device in AES67 mode with its 2 ms, cannot
+  play it; stamped as sent it is 1 ms (both measured on loopback).
+  **Not yet tried with a Dante device.** The audio is the same, bit for
+  bit. `anyway send --input` stays as it was; `send --card` has always
+  stamped its packets as sent.
+- `SendConfig::origin`, the address in the session's `o=` line, for a
+  computer that takes over a stream another one sent. The source filter
+  and the SAP packet still name the sender. `Browser` knows an announced
+  session by who announces it, so for our own receivers a stream taken
+  over is still another one. `SendError::Origin` for an address no
+  computer can have.
+
 ### Added: a sender that keeps AES67-2023 7.5's limit
 
 `anyway-stream` (`SendConfig::late_burst`), `anyway-card-bridge`
