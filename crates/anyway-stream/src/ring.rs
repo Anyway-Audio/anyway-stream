@@ -65,7 +65,7 @@
 use std::io;
 use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, TryLockError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::delivery::FrameState;
 use crate::playout::FrameSource;
@@ -233,9 +233,10 @@ impl std::ops::Deref for Words<'_> {
     }
 }
 
-/// How often, and how far apart, the memory of a lane is tried for before it
-/// is left for the next call: 5 ms in all. A copy takes microseconds.
-const TRIES: u32 = 50;
+/// For how long, and how far apart, the memory of a lane is tried for before
+/// it is left for the next call. A copy takes microseconds. By the time and
+/// not by the number of tries: a sleep of 100 µs may take 15 ms on Windows.
+const TRY_FOR: Duration = Duration::from_millis(5);
 const TRY_AGAIN: Duration = Duration::from_micros(100);
 
 impl Lane {
@@ -257,9 +258,10 @@ impl Lane {
     fn swap(
         &self,
         mut memory: Option<Memory>,
-        tries: u32,
+        within: Duration,
     ) -> Result<Option<Memory>, Option<Memory>> {
-        for _ in 0..tries {
+        let began = Instant::now();
+        loop {
             let place = match self.memory.try_write() {
                 Ok(place) => Some(place),
                 Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
@@ -269,9 +271,11 @@ impl Lane {
                 std::mem::swap(&mut *place, &mut memory);
                 return Ok(memory);
             }
+            if began.elapsed() >= within {
+                return Err(memory);
+            }
             std::thread::sleep(TRY_AGAIN);
         }
-        Err(memory)
     }
 }
 
@@ -543,7 +547,7 @@ impl RingChannels {
             if lane.words().is_none() {
                 // As many were made as were lacking. No thread stays at a
                 // lane with no memory: it is had at the first try or so.
-                let _ = lane.swap(made.pop(), u32::MAX);
+                let _ = lane.swap(made.pop(), Duration::MAX);
             }
             // The next owner: its audio begins where the writer says, which
             // it cannot have said yet.
@@ -554,17 +558,17 @@ impl RingChannels {
             let at = at.and_then(|at| u16::try_from(at).ok()).unwrap_or(NO_LANE);
             shared.lane_of[channel].store(at, ORDER);
         }
-        self.free_left_over(TRIES);
+        self.free_left_over(TRY_FOR);
         Ok(())
     }
 
     /// Frees the memory of lanes that are nobody's, where no thread is at
     /// it. Only with [`Shared::asked`] held: a lane's owner is set under it.
-    fn free_left_over(&self, tries: u32) {
+    fn free_left_over(&self, within: Duration) {
         for lane in &self.shared.lanes {
             if channel_of(lane.owner.load(ORDER)).is_none() && lane.words().is_some() {
                 // Freed here, once the lock is let go of.
-                drop(lane.swap(None, tries));
+                drop(lane.swap(None, within));
             }
         }
     }
@@ -582,7 +586,7 @@ impl RingChannels {
             Err(TryLockError::WouldBlock) => None,
         };
         if asked.is_some() {
-            self.free_left_over(1);
+            self.free_left_over(Duration::ZERO);
         }
         drop(asked);
         let lanes = self.shared.lanes.iter();
@@ -2269,6 +2273,7 @@ mod tests {
         let (mut writer, reader) = some(3, 1024, &[0, 1]);
         let channels = writer.channels();
         let done = Arc::new(AtomicBool::new(false));
+        let asked = Arc::new(AtomicU64::new(0));
         let readers: Vec<_> = (0..2)
             .map(|_| {
                 let (mut reader, done) = (reader.clone(), done.clone());
@@ -2296,22 +2301,28 @@ mod tests {
             })
             .collect();
         let asks = {
-            let done = done.clone();
+            let (done, asked) = (done.clone(), asked.clone());
             std::thread::spawn(move || {
-                let mut turns = 0u64;
                 while !done.load(ORDER) {
                     for used in [&[0, 1][..], &[1, 2], &[2], &[2, 0], &[0], &[], &[0, 1, 2]] {
                         channels.set(ChannelSet::of(used.iter().copied())).unwrap();
-                        turns += 1;
+                        asked.fetch_add(1, ORDER);
                     }
                 }
-                turns
             })
         };
         let packet = own(3, 48);
-        let began = std::time::Instant::now();
+        let began = Instant::now();
         let mut at = 0u32;
-        while began.elapsed() < std::time::Duration::from_millis(1_500) {
+        // Until the channels have changed hands 100 times too: on a machine
+        // with few cores these threads leave the asking one little.
+        while began.elapsed() < Duration::from_millis(1_500) || asked.load(ORDER) <= 100 {
+            let ran = began.elapsed();
+            assert!(
+                ran < Duration::from_secs(60),
+                "{} turns in {ran:?}",
+                asked.load(ORDER)
+            );
             // Now and then out of order, and now and then a jump.
             if at & 7 == 3 {
                 writer.put(at.wrapping_add(48), &packet);
@@ -2320,12 +2331,11 @@ mod tests {
             at = at.wrapping_add(if at.is_multiple_of(1_001) { 500 } else { 48 });
         }
         done.store(true, ORDER);
-        let turns = asks.join().unwrap();
+        asks.join().unwrap();
         for reader in readers {
             let heard = reader.join().expect("no channel heard as another");
             assert!(heard.iter().all(|n| *n > 0), "each was heard: {heard:?}");
         }
-        assert!(turns > 100, "{turns}");
     }
 
     #[test]
