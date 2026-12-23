@@ -163,6 +163,58 @@ to nobody else. The design and its reasons are in
   (the old name is held, mode 0600). This
   engine with a plug-in of layout 2 gets `AttachError::Version`.
 
+### Tone run on the lease build (2026-12-22)
+
+The build: package 0.1.0-cardtest.4 (Anyway Route 8458580e and this
+repository's `mac/card-lease` at 12bc29ba; the driver binary's SHA-256
+`6f397617262ffbb5a39b9f53c63e612f835740e610e2cf0f865a1514191b1917`).
+It has the 30 s lease and the IO cycle waking the ticker. macOS 27.3, an
+Apple silicon laptop with 8 GB.
+
+The set-up: one user at the screen, with a second account still logged in
+behind it, which makes the run stricter. The postinstall restarted the
+second account's agent. The default output was the Anyway Card. A 1 kHz
+sine at about -40 dBFS was looped with `afplay`. The user's Route engine
+had the card open (2 inputs) and was sending and receiving.
+
+The install: the postinstall said "Core Audio restarted (killall). Anyway
+Card driver: 0.1.0 layout 3-3: the one this program is built for", within
+the script's run. The driver's host process started after the payload
+went in.
+
+What happened (local time):
+
+- 20:09: the tone started.
+- 20:29:06 to 20:50:37: CPU load. Workspace tests in debug and release,
+  clippy and a fresh release build ran at normal priority with
+  `CARGO_BUILD_JOBS=4`. Load averages were 13 to 35.
+- The screen was locked, then the Mac slept at 20:49:14 (lid closed).
+  DarkWake came at 20:49:18 and FullWake at 20:49:39.
+- The tone carried on after the wake.
+
+Result: PASS.
+
+- From the host's start to 20:50 the driver logged no held-call line and
+  no late-look line. Its only line was at 20:49:40, just after the wake:
+  "the strict timer did not wake the ticker; its own wait did, after
+  346 ms".
+- The driver host's priorities: when idle (no IO, on an earlier build),
+  every thread was at PRI 4T. While playing, the process was at PRI 97,
+  with threads at 31T and 37T and one at 97R; this was read at 1 minute
+  and at about 40 minutes.
+- The engine: no "at the Mac's screen" line during the run.
+  - Before the sleep: 2,417,700 packets over 2,420 s, with 0 lost, 0 late
+    and 0 reordered.
+  - Across the sleep: one 2.00 s receive dropout as the network went. It
+    was receiving again after 4 s and sending again after about 7 s.
+
+Not covered: the exact minute of the lock (it is not in our own logs),
+and a full hour (the lock and sleep came at about minute 40).
+
+For comparison, the same night on ab468d9d (6 s lease, no wake from the
+IO cycle): the ticker woke up to 12.3 s late (asked for 85 ms), and the
+strict timer often did not fire.
+
 ## Measured (2026-12-12)
 
 This Mac: MacBook Neo (Apple silicon, 6 cores, 8 GB), macOS 27.2.1. Other
