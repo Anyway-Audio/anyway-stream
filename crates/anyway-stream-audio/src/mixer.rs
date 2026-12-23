@@ -554,6 +554,19 @@ pub fn feed_state(
             ));
         }
     }
+    // Only the channels that go somewhere are read and resampled: each is
+    // by itself, so what is heard is the same, and a stream of 64 of which
+    // one is played costs what a mono one does.
+    let mut played: Vec<u16> = map.iter().flatten().copied().collect();
+    played.sort_unstable();
+    played.dedup();
+    let place = |channel: u16| played.binary_search(&channel).ok().map(|at| at as u16);
+    let map: Vec<Option<u16>> = map.iter().map(|source| source.and_then(place)).collect();
+    if played.is_empty() {
+        played.push(0); // Nothing is heard; it is timed and counted as ever.
+    }
+    let reader = reader.of_channels(&played);
+    let stream_channels = played.len();
     let playout = Playout::new(stream_channels, media.sample_rate, device_rate);
     let stats = Arc::new(PlayerStats {
         delivery: playout.delivery(),
@@ -1018,6 +1031,32 @@ mod tests {
             .windows(2)
             .map(|pair| (pair[1] - pair[0]).abs())
             .fold(0.0, f32::max)
+    }
+
+    /// Two channels of a stream of 8, one of them on two outputs, sound bit
+    /// for bit as from a stream that has just the two; and a feed that plays
+    /// one of 64 takes the room of a mono stream's.
+    #[test]
+    fn a_feed_reads_only_the_channels_it_plays_and_sounds_the_same() {
+        let run = |channels: usize, map: [Option<u16>; 4]| {
+            let mut bench = Bench::new(4);
+            bench.add(1, 997.0, 0.5, channels, map.to_vec());
+            bench.run(200);
+            bench.out
+        };
+        let few = run(2, [Some(1), Some(0), None, Some(1)]);
+        let many = run(8, [Some(5), Some(2), None, Some(5)]);
+        assert!(few[0].iter().any(|s| *s != 0.0) && few[2].iter().all(|s| *s == 0.0));
+        assert!(few == many, "the same samples on every output");
+        let mut bench = Bench::new(2);
+        let mut room = |channels: usize, map: [Option<u16>; 2]| {
+            let config = bench.config(997.0, 0.5, channels, map.to_vec());
+            let feed = feed_state(config, RATE, 2).unwrap();
+            feed.playout.reserved_bytes() + feed.scratch.capacity() * 4
+        };
+        let mono = room(1, [Some(0), Some(0)]);
+        assert_eq!(room(64, [Some(63), Some(63)]), mono);
+        assert_eq!(room(64, [None, None]), mono);
     }
 
     #[test]

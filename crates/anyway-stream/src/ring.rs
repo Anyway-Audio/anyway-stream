@@ -12,9 +12,50 @@
 //! that are always read together.
 //!
 //! Neither uses `unsafe`: every shared word is an atomic.
+//!
+//! # Only the channels that are used
+//!
+//! A ring may hold some of its stream's channels only ([`ring_of`]), and be
+//! told which while it is written and read ([`RingChannels`]): a stream of
+//! 64 channels of which one is played then takes the memory of one. Each
+//! channel held has a buffer (a *lane*) of its own. The table of lanes has
+//! a place for every channel from the start; the memory of a lane is made,
+//! and every page of it touched, by the thread that asks for the channel,
+//! and published in one store. The writer and the readers never allocate,
+//! free or wait: a channel with no lane is not stored, and reads as
+//! silence.
+//!
+//! The lane of a channel that is let go of is kept for the next one asked
+//! for, and freed with the ring: no thread can still be reading what is
+//! freed. **What it held must never be heard as the next channel's.**
+//! Three things see to it:
+//!
+//! * a lane names its owner: the channel, and a count of its owners. It
+//!   is taken from the old owner before anything else is done;
+//! * its audio is valid from a frame the *writer* names, once it has seen
+//!   the new owner: past every frame it ever stored. It names it by an
+//!   exchange that fails if the owner has changed again meanwhile;
+//! * a reader looks at the owner before it copies and after, and gives
+//!   silence if it is not the same.
+//!
+//! A channel is held while the program uses it, and while a
+//! [`Tap`](crate::relay::Tap) of it lives: the tap itself says so, with a
+//! claim of its own, so whoever says which channels are used need not know
+//! of taps.
+//!
+//! Each channel read is a pass of its own over the frames, so reading every
+//! channel of a wide stream costs about twice what one buffer for them all
+//! did: at best 1.3 µs for 48 frames of 64 channels (0.7 before) on an AMD
+//! Ryzen AI 5 340, and 2.1 µs (0.9 before) on an Intel Xeon W-1290P, read
+//! 20 ms behind the writer as a playout does, on busy machines. One channel
+//! of 64 is one pass.
+//!
+//! What the lanes take is counted for the whole program, and may be
+//! bounded: see [`set_buffer_limit`].
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::io;
+use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use crate::delivery::FrameState;
 use crate::playout::FrameSource;
@@ -31,8 +72,187 @@ const NO_HEAD: u64 = u64::MAX;
 /// frame up to `i32::MAX` behind the first is still a positive number.
 const FIRST_FRAME: u64 = 1 << 40;
 
+/// A set of channels, of the at most 256 a stream may have.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChannelSet([u64; 4]);
+
+impl ChannelSet {
+    /// Every channel a stream has.
+    pub const ALL: ChannelSet = ChannelSet([u64::MAX; 4]);
+    /// None.
+    pub const NONE: ChannelSet = ChannelSet([0; 4]);
+
+    /// The channels of `list`, from 0; one past 255 is left out.
+    pub fn of(list: impl IntoIterator<Item = u16>) -> ChannelSet {
+        let mut set = ChannelSet::NONE;
+        for channel in list {
+            if let Some(word) = set.0.get_mut(usize::from(channel) / 64) {
+                *word |= 1 << (channel % 64);
+            }
+        }
+        set
+    }
+
+    /// Whether `channel` (from 0) is in it.
+    pub fn has(&self, channel: u16) -> bool {
+        let word = self.0.get(usize::from(channel) / 64);
+        word.is_some_and(|word| word >> (channel % 64) & 1 == 1)
+    }
+}
+
+impl Default for ChannelSet {
+    /// [`ChannelSet::ALL`].
+    fn default() -> Self {
+        ChannelSet::ALL
+    }
+}
+
+/// The bytes all rings of the program hold, and the most they may.
+static HELD_BYTES: AtomicUsize = AtomicUsize::new(0);
+static MOST_BYTES: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+/// Bounds what the receive buffers of the whole program may take together,
+/// in bytes; not bounded unless this is called. What is held already stays.
+/// Past it, a stream ([`ring_of`]) or a channel ([`RingChannels::set`]) is
+/// refused, and nothing changes.
+pub fn set_buffer_limit(bytes: usize) {
+    MOST_BYTES.store(bytes, ORDER);
+}
+
+/// What the receive buffers of the whole program take now, in bytes.
+pub fn buffer_bytes() -> usize {
+    HELD_BYTES.load(ORDER)
+}
+
+/// Bytes counted in [`HELD_BYTES`], given back when dropped.
+struct Counted(usize);
+
+impl Counted {
+    /// Counts `bytes`, or says why there is no room for them.
+    fn take(bytes: usize) -> io::Result<Counted> {
+        let most = MOST_BYTES.load(ORDER);
+        let mut held = HELD_BYTES.load(ORDER);
+        loop {
+            let total = held.checked_add(bytes).filter(|total| *total <= most);
+            let Some(total) = total else {
+                return Err(io::Error::new(
+                    io::ErrorKind::OutOfMemory,
+                    format!(
+                        "no room for {bytes} bytes of receive buffer: {held} of at most {most} \
+                         bytes are taken"
+                    ),
+                ));
+            };
+            match HELD_BYTES.compare_exchange_weak(held, total, ORDER, ORDER) {
+                Ok(_) => return Ok(Counted(bytes)),
+                Err(now) => held = now,
+            }
+        }
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        HELD_BYTES.fetch_sub(self.0, ORDER);
+    }
+}
+
+/// `len` words of 0, every page of them touched; an error if there is no
+/// memory for them.
+fn words(len: usize) -> io::Result<Box<[AtomicU32]>> {
+    let mut words = Vec::new();
+    words
+        .try_reserve_exact(len)
+        .map_err(|error| io::Error::new(io::ErrorKind::OutOfMemory, error.to_string()))?;
+    words.extend((0..len).map(|_| AtomicU32::new(0)));
+    Ok(words.into_boxed_slice())
+}
+
+/// No lane, in [`Shared::lane_of`].
+const NO_LANE: u16 = u16::MAX;
+
+/// In [`Lane::from`]: no frame yet, for the owner in the low bits.
+const NOT_YET: u64 = 1 << 63;
+
+/// One channel's buffer.
+struct Lane {
+    /// A word for each frame slot; made once, never freed before the ring.
+    samples: OnceLock<Box<[AtomicU32]>>,
+    /// Whose it is: the count of its owners in the high 32 bits, one more
+    /// than the channel in the low; 0 for nobody's.
+    owner: AtomicU64,
+    /// The first frame number whose audio is its owner's, or `NOT_YET`
+    /// with the owner's count in the low bits.
+    from: AtomicU64,
+}
+
+impl Lane {
+    fn empty() -> Lane {
+        Lane {
+            samples: OnceLock::new(),
+            owner: AtomicU64::new(0),
+            from: AtomicU64::new(NOT_YET),
+        }
+    }
+}
+
+/// The channel an owner word names.
+fn channel_of(owner: u64) -> Option<usize> {
+    ((owner & 0xffff_ffff) as usize).checked_sub(1)
+}
+
+/// Where a test can step in between two steps of the writer's or a reader's:
+/// what another thread may do just there is done there for certain.
+#[cfg(test)]
+mod step_in {
+    use std::cell::RefCell;
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(super) enum At {
+        /// The writer has seen a lane's owner, and not yet begun it.
+        OwnerSeen,
+        /// A reader of one channel has found its lane, and not yet looked at
+        /// the owner.
+        LaneFound,
+        /// A reader has copied a lane, and not yet looked at its owner again.
+        Copied,
+    }
+
+    type Act = Box<dyn FnOnce()>;
+    thread_local!(static ACT: RefCell<Option<(At, Act)>> = const { RefCell::new(None) });
+
+    /// Does `act` the next time this thread comes by `at`.
+    pub(super) fn next(at: At, act: impl FnOnce() + 'static) {
+        ACT.with(|slot| *slot.borrow_mut() = Some((at, Box::new(act))));
+    }
+
+    pub(super) fn here(at: At) {
+        let act = ACT.with(|slot| slot.borrow_mut().take_if(|(wanted, _)| *wanted == at));
+        if let Some((_, act)) = act {
+            act();
+        }
+    }
+}
+
+/// What the thread that asks for channels keeps, behind a lock no audio
+/// thread takes.
+struct Asked {
+    /// The bytes counted for the marks and for each lane made.
+    counted: Vec<Counted>,
+    /// The channels the program uses ([`RingChannels::set`]).
+    used: ChannelSet,
+    /// For each channel, the claims on it that live ([`RingChannels::claim`]):
+    /// it is kept while there is one, used or not.
+    claims: Box<[u32]>,
+}
+
 struct Shared {
-    samples: Box<[AtomicU32]>,
+    /// A place for each channel; those in use have their owner.
+    lanes: Box<[Lane]>,
+    /// The lane of each channel, or `NO_LANE`: where a reader looks. The
+    /// lane's owner has the last word.
+    lane_of: Box<[AtomicU16]>,
+    asked: Mutex<Asked>,
     /// For each frame slot, the number of the frame whose audio is there
     /// (counted without wrapping, see [`RingWriter::put`]), plus one; 0
     /// for none. A slot holds audio for frame `n` only if it says `n + 1`:
@@ -74,12 +294,41 @@ impl Shared {
 
 /// Makes a ring holding `capacity_frames` frames (rounded up to a power of
 /// two, at least 64) of `channels` channels.
+///
+/// # Panics
+///
+/// Past the program's limit ([`set_buffer_limit`]), or with no memory for
+/// it: where either may be, use [`ring_of`].
 pub fn ring(channels: usize, capacity_frames: usize) -> (RingWriter, RingReader) {
+    match ring_of(channels, capacity_frames, ChannelSet::ALL) {
+        Ok(ring) => ring,
+        Err(error) => panic!("a ring of {channels} channels: {error}"),
+    }
+}
+
+/// [`ring`] that holds only the channels in `used`, of `channels` that each
+/// frame written has: see the module's notes. The others read as silence.
+///
+/// # Errors
+///
+/// OutOfMemory when it would pass the program's limit
+/// ([`set_buffer_limit`]) or the system has no memory for it; nothing is
+/// held then.
+pub fn ring_of(
+    channels: usize,
+    capacity_frames: usize,
+    used: ChannelSet,
+) -> io::Result<(RingWriter, RingReader)> {
     let capacity = capacity_frames.max(64).next_power_of_two();
+    let marks = Counted::take(capacity * size_of::<AtomicU64>())?;
     let shared = Arc::new(Shared {
-        samples: (0..capacity * channels)
-            .map(|_| AtomicU32::new(0))
-            .collect(),
+        lanes: (0..channels).map(|_| Lane::empty()).collect(),
+        lane_of: (0..channels).map(|_| AtomicU16::new(NO_LANE)).collect(),
+        asked: Mutex::new(Asked {
+            counted: vec![marks],
+            used: ChannelSet::NONE,
+            claims: vec![0; channels].into(),
+        }),
         written: (0..capacity).map(|_| AtomicU64::new(0)).collect(),
         mask: capacity - 1,
         channels,
@@ -90,18 +339,173 @@ pub fn ring(channels: usize, capacity_frames: usize) -> (RingWriter, RingReader)
         arrived_late: AtomicU64::new(0),
         generation: AtomicU64::new(0),
     });
-    (
+    let channels = RingChannels {
+        shared: shared.clone(),
+    };
+    channels.set(used)?;
+    Ok((
         RingWriter {
             shared: shared.clone(),
             head: None,
             head_number: FIRST_FRAME,
+            stored_end: FIRST_FRAME - capacity as u64,
             floor: 0,
             restarts: 0,
             #[cfg(test)]
             slot_stores: std::cell::Cell::new(0),
         },
         RingReader::new(shared),
-    )
+    ))
+}
+
+/// Says which of a ring's channels it holds, while it is written and read.
+/// Not for a real-time thread: it allocates, and takes a lock.
+#[derive(Clone)]
+pub struct RingChannels {
+    shared: Arc<Shared>,
+}
+
+impl RingChannels {
+    /// The ring holds the channels in `used` from now on, of those its
+    /// stream has, and those with a [`Tap`](crate::relay::Tap). A channel it did not hold is silence until the writer
+    /// next stores: its audio begins there, and the silence before is no
+    /// loss. The others are not touched. A channel let go of is silence at
+    /// once, so let go of it only when it is played no more.
+    ///
+    /// # Errors
+    ///
+    /// OutOfMemory as [`ring_of`]; then nothing is changed.
+    pub fn set(&self, used: ChannelSet) -> io::Result<()> {
+        let mut asked = self.asked();
+        let before = std::mem::replace(&mut asked.used, used);
+        let arranged = self.arrange(&mut asked);
+        if arranged.is_err() {
+            asked.used = before;
+        }
+        arranged
+    }
+
+    /// Keeps `channel` in the ring for as long as the claim lives, whatever
+    /// [`RingChannels::set`] says meanwhile. Errors as `set` does; one for a
+    /// channel the stream does not have claims nothing.
+    pub(crate) fn claim(&self, channel: u16) -> io::Result<Claim> {
+        let mut asked = self.asked();
+        let index = usize::from(channel);
+        if let Some(claims) = asked.claims.get_mut(index) {
+            *claims += 1;
+            if let Err(error) = self.arrange(&mut asked) {
+                asked.claims[index] -= 1;
+                return Err(error);
+            }
+        }
+        Ok(Claim {
+            channels: self.clone(),
+            channel: index,
+        })
+    }
+
+    fn asked(&self) -> MutexGuard<'_, Asked> {
+        let asked = &self.shared.asked;
+        asked.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Gives a lane to each channel used or claimed, and takes it from the
+    /// others.
+    fn arrange(&self, asked: &mut Asked) -> io::Result<()> {
+        let shared = &*self.shared;
+        let Asked {
+            counted: all_counted,
+            used,
+            claims,
+        } = asked;
+        let wanted = |channel: usize| {
+            claims[channel] > 0 || u16::try_from(channel).is_ok_and(|c| used.has(c))
+        };
+        let held = |channel: usize| shared.lane_of[channel].load(ORDER) != NO_LANE;
+        let new = (0..shared.channels).filter(|&c| wanted(c) && !held(c));
+        let free = shared.lanes.iter().filter(|lane| {
+            let owner = channel_of(lane.owner.load(ORDER));
+            lane.samples.get().is_some() && owner.is_none_or(|c| !wanted(c))
+        });
+        // The memory for all of them first, so that a refusal changes nothing.
+        let lacking = new.clone().count().saturating_sub(free.count());
+        let mut made = Vec::with_capacity(lacking);
+        for _ in 0..lacking {
+            let counted = Counted::take(shared.capacity() * size_of::<AtomicU32>())?;
+            made.push((words(shared.capacity())?, counted));
+        }
+        for lane in &shared.lanes {
+            let owner = lane.owner.load(ORDER);
+            if let Some(channel) = channel_of(owner).filter(|&c| !wanted(c)) {
+                // Nobody's first: a reader that has the lane finds out.
+                lane.owner.store(owner & !0xffff_ffff, ORDER);
+                shared.lane_of[channel].store(NO_LANE, ORDER);
+            }
+        }
+        for channel in new.collect::<Vec<_>>() {
+            let nobodys = |lane: &&Lane| channel_of(lane.owner.load(ORDER)).is_none();
+            // One with memory, or else an empty place and memory made now.
+            let kept = shared
+                .lanes
+                .iter()
+                .filter(nobodys)
+                .find(|l| l.samples.get().is_some());
+            let place = || {
+                shared
+                    .lanes
+                    .iter()
+                    .filter(nobodys)
+                    .find(|l| l.samples.get().is_none())
+            };
+            let Some(lane) = kept.or_else(place) else {
+                continue; // There are as many places as channels.
+            };
+            if lane.samples.get().is_none() {
+                let Some((samples, counted)) = made.pop() else {
+                    continue; // As many were made as were lacking.
+                };
+                let _ = lane.samples.set(samples);
+                all_counted.push(counted);
+            }
+            // The next owner: its audio begins where the writer says, which
+            // it cannot have said yet.
+            let count = (lane.owner.load(ORDER) >> 32).wrapping_add(1) & 0x7fff_ffff;
+            lane.from.store(NOT_YET | count, ORDER);
+            lane.owner.store(count << 32 | (channel as u64 + 1), ORDER);
+            let at = shared.lanes.iter().position(|l| std::ptr::eq(l, lane));
+            let at = at.and_then(|at| u16::try_from(at).ok()).unwrap_or(NO_LANE);
+            shared.lane_of[channel].store(at, ORDER);
+        }
+        Ok(())
+    }
+
+    /// The channels it holds now.
+    pub fn held(&self) -> ChannelSet {
+        let lanes = self.shared.lane_of.iter().zip(0u16..);
+        ChannelSet::of(
+            lanes
+                .filter(|(lane, _)| lane.load(ORDER) != NO_LANE)
+                .map(|(_, c)| c),
+        )
+    }
+}
+
+/// Keeps one channel in a ring while it lives ([`RingChannels::claim`]).
+/// Its drop takes a lock no audio thread takes, and frees nothing.
+pub(crate) struct Claim {
+    channels: RingChannels,
+    channel: usize,
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        let mut asked = self.channels.asked();
+        if let Some(claims) = asked.claims.get_mut(self.channel) {
+            *claims -= 1;
+            // Lets go at most: that needs no memory, and cannot fail.
+            let _ = self.channels.arrange(&mut asked);
+        }
+    }
 }
 
 /// The writing side of a ring. There is only ever one.
@@ -112,6 +516,9 @@ pub struct RingWriter {
     /// every frame number written so far, so that a stream started afresh
     /// never finds its frames' numbers in the slots.
     head_number: u64,
+    /// One past the furthest frame ever stored, over every stream. Every
+    /// frame of a stream started since has a number at or above it.
+    stored_end: u64,
     floor: u32,
     restarts: u64,
     /// Stores to the ring's slots (samples and their marks), for tests of
@@ -134,6 +541,13 @@ impl RingWriter {
     /// A new reader of this ring.
     pub fn reader(&self) -> RingReader {
         RingReader::new(self.shared.clone())
+    }
+
+    /// Says which of its channels the ring holds ([`RingChannels`]).
+    pub fn channels(&self) -> RingChannels {
+        RingChannels {
+            shared: self.shared.clone(),
+        }
     }
 
     /// Says that the stream restarted (its sender came back with a new
@@ -170,9 +584,13 @@ impl RingWriter {
         // Odd while it is under way, even again once done: a reader that
         // sees anything of it sees the generation odd or moved.
         self.shared.generation.fetch_add(1, ORDER);
-        // Every number written is below `head_number`, which stays as the
-        // least the next stream's frames are numbered from.
-        self.head = None;
+        // Every number written is below `head_number`. The next stream's
+        // frames are numbered from a ring's length above it: a packet from
+        // before its first may still come, and must not get the number of
+        // a frame the old stream left in the slots.
+        if self.head.take().is_some() {
+            self.head_number += self.shared.capacity() as u64;
+        }
         self.shared.head.store(NO_HEAD, ORDER);
         self.shared.played.store(NO_HEAD, ORDER);
         self.shared.generation.fetch_add(1, ORDER);
@@ -290,45 +708,82 @@ impl RingWriter {
         self.head_number = self.number(head);
         self.head = Some(head);
         self.shared.head.store(self.head_number, ORDER);
+        self.stored_end = self.head_number;
+    }
+
+    /// The lanes to store a put in now, each with its channel: those with an
+    /// owner. For one that has a new owner this also says from which frame
+    /// on its audio is that owner's: past every frame stored so far, since
+    /// at those the lane holds what its last owner's stream was.
+    fn lanes(&self) -> impl Iterator<Item = (usize, &[AtomicU32], u64)> + '_ {
+        let past_all = self.stored_end;
+        self.shared.lanes.iter().filter_map(move |lane| {
+            let owner = lane.owner.load(ORDER);
+            let channel = channel_of(owner)?;
+            let samples = lane.samples.get()?;
+            #[cfg(test)]
+            step_in::here(step_in::At::OwnerSeen);
+            let not_yet = NOT_YET | owner >> 32;
+            // Only for the owner just seen: if it has changed since, this
+            // fails, and the lane is the next put's to begin.
+            let said = lane.from.compare_exchange(not_yet, past_all, ORDER, ORDER);
+            let from = match said {
+                Ok(_) => past_all,
+                Err(from) if from & NOT_YET == 0 => from,
+                Err(_) => return None,
+            };
+            Some((channel, &**samples, from))
+        })
     }
 
     fn store(&self, position: u32, samples: &[f32]) {
         let shared = &*self.shared;
+        let channels = shared.channels;
         let first = self.number(position);
-        let mut changed = false;
-        for (index, frame) in samples.chunks_exact(shared.channels).enumerate() {
-            let frame_slot = position.wrapping_add(index as u32) as usize & shared.mask;
-            // A reader looks at the mark before the samples: marked last,
-            // a frame is never taken as written before its samples are.
-            // (A slot about to hold another frame is below the floor
-            // first: see `put`.)
-            let slot = frame_slot * shared.channels;
-            let number = first + index as u64 + 1;
-            // A frame already held, brought again with other audio (an old
-            // stream's packet over a new one's): the generation goes odd
-            // before any of it is stored, and even again after the put's
-            // last store. The same audio again (a duplicate, a second leg)
-            // changes nothing read, and moves nothing.
-            if !changed && shared.written[frame_slot].load(ORDER) == number {
-                changed = shared.samples[slot..slot + shared.channels]
-                    .iter()
-                    .zip(frame)
-                    .any(|(cell, sample)| cell.load(ORDER) != sample.to_bits());
-                if changed {
-                    shared.generation.fetch_add(1, ORDER);
-                }
-            }
-            for (cell, sample) in shared.samples[slot..slot + shared.channels]
-                .iter()
-                .zip(frame)
-            {
-                cell.store(sample.to_bits(), ORDER);
-            }
-            shared.written[frame_slot].store(number, ORDER);
-            #[cfg(test)]
-            self.slot_stores
-                .set(self.slot_stores.get() + 1 + shared.channels as u64);
+        let frames = samples.len() / channels;
+        let slot = |index: usize| position.wrapping_add(index as u32) as usize & shared.mask;
+        let marked =
+            |index: usize| shared.written[slot(index)].load(ORDER) == first + index as u64 + 1;
+        // A frame already held, brought again with other audio (an old
+        // stream's packet over a new one's): the generation goes odd before
+        // any of it is stored, and even again after the put's last store.
+        // The same audio again (a duplicate, a second leg) changes nothing
+        // read, and moves nothing; nor does what is behind a lane's first
+        // frame, which reads as silence.
+        let again = (0..frames).any(marked);
+        let changed = again
+            && self.lanes().any(|(channel, lane, from)| {
+                (0..frames).any(|index| {
+                    first + index as u64 >= from
+                        && marked(index)
+                        && lane[slot(index)].load(ORDER)
+                            != samples[index * channels + channel].to_bits()
+                })
+            });
+        if changed {
+            shared.generation.fetch_add(1, ORDER);
         }
+        // A reader looks at a frame's mark before its samples: marked last,
+        // a frame is never taken as written before its samples are. (A slot
+        // about to hold another frame is below the floor first: see `put`.)
+        #[cfg(test)]
+        let mut stored = 0;
+        for (channel, lane, _) in self.lanes() {
+            for index in 0..frames {
+                let sample = samples[index * channels + channel];
+                lane[slot(index)].store(sample.to_bits(), ORDER);
+            }
+            #[cfg(test)]
+            {
+                stored += frames as u64;
+            }
+        }
+        for index in 0..frames {
+            shared.written[slot(index)].store(first + index as u64 + 1, ORDER);
+        }
+        #[cfg(test)]
+        self.slot_stores
+            .set(self.slot_stores.get() + stored + frames as u64);
         if changed {
             shared.generation.fetch_add(1, ORDER);
         }
@@ -338,6 +793,9 @@ impl RingWriter {
 /// A reading side of a ring. Reading never waits for the writer.
 pub struct RingReader {
     shared: Arc<Shared>,
+    /// The channels it gives, in order ([`RingReader::of_channels`]); every
+    /// channel if `None`.
+    picked: Option<Arc<[u16]>>,
     underrun_frames: u64,
     /// The writer's restarts as last read.
     restarts: (u64, Option<u32>),
@@ -346,7 +804,11 @@ pub struct RingReader {
 impl Clone for RingReader {
     /// The new reader counts its own underruns, from zero.
     fn clone(&self) -> Self {
-        RingReader::new(self.shared.clone())
+        let picked = self.picked.clone();
+        RingReader {
+            picked,
+            ..RingReader::new(self.shared.clone())
+        }
     }
 }
 
@@ -354,14 +816,36 @@ impl RingReader {
     fn new(shared: Arc<Shared>) -> Self {
         RingReader {
             shared,
+            picked: None,
             underrun_frames: 0,
             restarts: (0, None),
         }
     }
 
-    /// The channels of each frame held.
+    /// The channels of each frame it gives.
     pub(crate) fn channels(&self) -> usize {
-        self.shared.channels
+        let picked = self.picked.as_ref();
+        picked.map_or(self.shared.channels, |picked| picked.len())
+    }
+
+    /// A reader that gives the channels `list` names only (from 0, of those
+    /// this one gives), in that order: a frame it reads has one sample for
+    /// each. One this reader does not have is silence. Reading a few of
+    /// many costs what those few do.
+    ///
+    /// # Panics
+    ///
+    /// On an empty list.
+    pub fn of_channels(&self, list: &[u16]) -> RingReader {
+        assert!(!list.is_empty(), "a reader gives at least one channel");
+        let ring_channel = |channel: &u16| match &self.picked {
+            Some(picked) => *picked.get(usize::from(*channel)).unwrap_or(&u16::MAX),
+            None => *channel,
+        };
+        RingReader {
+            picked: Some(list.iter().map(ring_channel).collect()),
+            ..RingReader::new(self.shared.clone())
+        }
     }
 
     /// One past the newest frame written.
@@ -385,7 +869,7 @@ impl RingReader {
     /// `out.len()` a multiple of the channel count). Frames that have not
     /// been written, or that the ring no longer holds, come out as silence.
     pub fn read(&mut self, position: u32, out: &mut [f32]) {
-        let frames = out.len() / self.shared.channels;
+        let frames = out.len() / self.channels();
         self.read_into(position, frames, out, None);
     }
 
@@ -397,7 +881,7 @@ impl RingReader {
     /// frame being written at the very moment it is read may be marked as
     /// it was just before or just after.
     pub fn read_marked(&mut self, position: u32, out: &mut [f32], marks: &mut [FrameState]) {
-        let frames = out.len() / self.shared.channels;
+        let frames = out.len() / self.channels();
         self.read_into(position, frames, out, Some(marks));
     }
 
@@ -408,6 +892,97 @@ impl RingReader {
         self.read_into(position, frames, &mut [], Some(marks));
     }
 
+    /// How many hold the ring, the writer's side and this one with them.
+    #[cfg(test)]
+    pub(crate) fn readers(&self) -> usize {
+        Arc::strong_count(&self.shared)
+    }
+
+    /// Whether `other` reads the same ring.
+    pub(crate) fn same_ring(&self, other: &RingReader) -> bool {
+        Arc::ptr_eq(&self.shared, &other.shared)
+    }
+
+    /// [`RingReader::read_marked`] of one channel only: a sample and a mark
+    /// for each frame. Counts no underruns.
+    ///
+    /// Unlike there, a mark is the channel's: a frame that came while the
+    /// ring did not hold the channel, or held it for another, is
+    /// [`FrameState::NotHeld`], not audio that is silent. So is every frame
+    /// if its lane goes to another owner while it is read.
+    pub(crate) fn read_channel(
+        &mut self,
+        position: u32,
+        channel: usize,
+        out: &mut [f32],
+        marks: &mut [FrameState],
+    ) {
+        let shared = &*self.shared;
+        let channel = match self.picked.as_deref() {
+            Some(picked) => picked.get(channel).map_or(usize::MAX, |c| usize::from(*c)),
+            None => channel,
+        };
+        // The lane, its owner and its first frame, as `read_into` looks.
+        let lane = shared
+            .lane_of
+            .get(channel)
+            .and_then(|lane| shared.lanes.get(usize::from(lane.load(ORDER))))
+            .and_then(|lane| {
+                #[cfg(test)]
+                step_in::here(step_in::At::LaneFound);
+                let owner = lane.owner.load(ORDER);
+                let from = lane.from.load(ORDER);
+                let its_own = channel_of(owner) == Some(channel) && from & NOT_YET == 0;
+                let samples = lane.samples.get().filter(|_| its_own)?;
+                Some((lane, owner, from, samples))
+            });
+        let head = self.head_number();
+        for (index, (sample, mark)) in out.iter_mut().zip(marks.iter_mut()).enumerate() {
+            *sample = 0.0;
+            let Some(head) = head else {
+                *mark = FrameState::NotYet;
+                continue;
+            };
+            let at = position.wrapping_add(index as u32);
+            let age = (head as u32).wrapping_sub(at) as i32;
+            *mark = if age <= 0 {
+                FrameState::NotYet
+            } else if age as usize > shared.capacity() {
+                FrameState::NotHeld
+            } else {
+                let slot = at as usize & shared.mask;
+                let number = head - age as u64;
+                // The mark first, as in `read_into`.
+                if shared.written[slot].load(ORDER) != number + 1 {
+                    FrameState::Lost
+                } else if let Some((.., samples)) = lane.filter(|(_, _, from, _)| number >= *from) {
+                    *sample = f32::from_bits(samples[slot].load(ORDER));
+                    FrameState::Audio
+                } else {
+                    FrameState::NotHeld
+                }
+            };
+        }
+        #[cfg(test)]
+        step_in::here(step_in::At::Copied);
+        // Given to another channel while it was read: any of it may be that
+        // one's.
+        if lane.is_some_and(|(lane, owner, ..)| lane.owner.load(ORDER) != owner) {
+            for (sample, mark) in out.iter_mut().zip(marks.iter_mut()) {
+                if *mark == FrameState::Audio {
+                    (*sample, *mark) = (0.0, FrameState::NotHeld);
+                }
+            }
+        }
+        // Reused by the writer while they were read, as in `read_into`.
+        let stale = shared.floor.load(ORDER).wrapping_sub(position) as i32;
+        if head.is_some() && stale > 0 {
+            let stale = (stale as usize).min(out.len()).min(marks.len());
+            out[..stale].fill(0.0);
+            marks[..stale].fill(FrameState::NotHeld);
+        }
+    }
+
     /// Reads `frames` frames into `out`, or none if `out` is empty.
     fn read_into(
         &mut self,
@@ -416,8 +991,8 @@ impl RingReader {
         out: &mut [f32],
         mut marks: Option<&mut [FrameState]>,
     ) {
+        let channels = self.channels();
         let shared = &*self.shared;
-        let channels = shared.channels;
         let mut mark = |index: usize, state: FrameState| {
             if let Some(slot) = marks.as_deref_mut().and_then(|m| m.get_mut(index)) {
                 *slot = state;
@@ -433,44 +1008,83 @@ impl RingReader {
         };
         let head = head_number as u32;
         let audio = !out.is_empty();
-        for index in 0..frames {
-            let frame = match audio {
-                true => &mut out[index * channels..(index + 1) * channels],
-                false => &mut [][..],
-            };
-            let at = position.wrapping_add(index as u32);
-            let age = head.wrapping_sub(at) as i32;
-            if age > 0 && age as usize <= shared.capacity() {
-                let frame_slot = at as usize & shared.mask;
-                let slot = frame_slot * channels;
-                // The mark first: a slot that names another frame (one a
-                // jump skipped, or older) is silence, whatever it holds.
-                let written =
-                    shared.written[frame_slot].load(ORDER) == head_number - age as u64 + 1;
-                if written && audio {
-                    for (sample, cell) in
-                        frame.iter_mut().zip(&shared.samples[slot..slot + channels])
-                    {
-                        *sample = f32::from_bits(cell.load(ORDER));
-                    }
-                } else {
-                    frame.fill(0.0);
-                }
-                mark(
-                    index,
-                    if written {
-                        FrameState::Audio
+        out.fill(0.0);
+        // Some frames at a time: which of them are written, a bit each, then
+        // each channel's audio of those.
+        for start in (0..frames).step_by(64) {
+            let some = (frames - start).min(64);
+            let mut written = 0u64;
+            for bit in 0..some {
+                let index = start + bit;
+                let at = position.wrapping_add(index as u32);
+                let age = head.wrapping_sub(at) as i32;
+                if age > 0 && age as usize <= shared.capacity() {
+                    // A slot that names another frame (one a jump skipped, or
+                    // older) is silence, whatever it holds.
+                    let named = shared.written[at as usize & shared.mask].load(ORDER);
+                    if named == head_number - age as u64 + 1 {
+                        written |= 1 << bit;
+                        mark(index, FrameState::Audio);
                     } else {
-                        FrameState::Lost
-                    },
-                );
-            } else {
-                frame.fill(0.0);
-                if age <= 0 {
+                        mark(index, FrameState::Lost);
+                    }
+                } else if age <= 0 {
                     self.underrun_frames += 1;
                     mark(index, FrameState::NotYet);
                 } else {
                     mark(index, FrameState::NotHeld);
+                }
+            }
+            if !audio || written == 0 {
+                continue;
+            }
+            // The number of the first of them, which may be ahead of the head.
+            let first_age = head.wrapping_sub(position.wrapping_add(start as u32)) as i32;
+            let first = head_number.wrapping_add_signed(-i64::from(first_age));
+            for column in 0..channels {
+                let picked = self.picked.as_deref();
+                let channel = picked.map_or(column, |picked| usize::from(picked[column]));
+                let Some(lane) = shared.lane_of.get(channel) else {
+                    continue;
+                };
+                let Some(lane) = shared.lanes.get(usize::from(lane.load(ORDER))) else {
+                    continue;
+                };
+                let owner = lane.owner.load(ORDER);
+                let from = lane.from.load(ORDER);
+                let Some(samples) = lane.samples.get() else {
+                    continue;
+                };
+                if channel_of(owner) != Some(channel) || from & NOT_YET != 0 {
+                    continue;
+                }
+                // Those before `from` are its last owner's.
+                let others = (from.wrapping_sub(first) as i64).clamp(0, 64) as u32;
+                let mut left = written & u64::MAX.checked_shl(others).unwrap_or(0);
+                let slot = position.wrapping_add(start as u32) as usize & shared.mask;
+                let block = &mut out[start * channels..(start + some) * channels];
+                let run = samples.get(slot..slot + some);
+                if let Some(run) = run.filter(|_| left.count_ones() as usize == some) {
+                    // All of them, in one run: nearly every read.
+                    for (frame, sample) in block.chunks_exact_mut(channels).zip(run) {
+                        frame[column] = f32::from_bits(sample.load(ORDER));
+                    }
+                    left = 0;
+                }
+                while left != 0 {
+                    let bit = left.trailing_zeros() as usize;
+                    left &= left - 1;
+                    let sample = samples[(slot + bit) & shared.mask].load(ORDER);
+                    block[bit * channels + column] = f32::from_bits(sample);
+                }
+                #[cfg(test)]
+                step_in::here(step_in::At::Copied);
+                // Given to another channel while it was read: any of it may
+                // be that one's.
+                if lane.owner.load(ORDER) != owner {
+                    for frame in block.chunks_exact_mut(channels) {
+                        frame[column] = 0.0;
+                    }
                 }
             }
         }
@@ -787,6 +1401,61 @@ mod tests {
         assert_eq!(writer.head(), Some(24));
     }
 
+    /// A stream's first two packets the wrong way round: both are heard,
+    /// on the first stream, after a restart, and on a channel that had
+    /// another's lane before the restart.
+    #[test]
+    fn a_streams_first_two_packets_swapped_are_both_heard() {
+        let (mut writer, reader) = ring_of(2, 256, ChannelSet::of([0])).unwrap();
+        let channels = writer.channels();
+        for (stream, first) in [(0, 100u32), (1, 100), (2, 124), (3, u32::MAX - 30)] {
+            let used = stream % 2;
+            channels.set(ChannelSet::of([used])).unwrap();
+            let mut reader = reader.of_channels(&[used]);
+            writer.reset();
+            writer.put(first.wrapping_add(48), &block(first.wrapping_add(48), 48));
+            writer.put(first, &block(first, 48));
+            let (mut out, mut marks) = ([0.0; 96], [FrameState::NotYet; 96]);
+            reader.read_marked(first, &mut out, &mut marks);
+            assert_eq!(marks, [FrameState::Audio; 96], "stream {stream}");
+            for (index, sample) in out.iter().enumerate() {
+                let at = value(first.wrapping_add(index as u32));
+                let sent = if used == 0 { at } else { -at };
+                assert_eq!(*sample, sent, "stream {stream}, frame {index}");
+            }
+            // And as a tap reads it.
+            let (mut one, mut its) = ([9.0; 96], [FrameState::NotYet; 96]);
+            reader.read_channel(first, 0, &mut one, &mut its);
+            assert_eq!((one, its), (out, marks), "stream {stream}");
+        }
+    }
+
+    /// A restart that goes on at the old stream's timestamps, then a short
+    /// late packet from before the new stream's first: what the old stream
+    /// left around it stays unheard.
+    #[test]
+    fn a_late_packet_after_a_restart_uncovers_nothing_of_the_old_stream() {
+        let (mut writer, mut reader) = ring(2, 256);
+        writer.put(1_000, &block(1_000, 48));
+        writer.reset();
+        writer.put(1_048, &block(1_048, 48));
+        writer.put(1_000, &block(1_000, 4));
+        let (mut out, mut marks) = ([9.0; 192], [FrameState::NotYet; 96]);
+        reader.read_marked(1_000, &mut out, &mut marks);
+        assert_eq!(marks[..4], [FrameState::Audio; 4]);
+        assert_eq!(marks[4..48], [FrameState::Lost; 44]);
+        assert_eq!(out[8..96], [0.0; 88]);
+        assert_eq!(marks[48..], [FrameState::Audio; 48]);
+        assert_eq!(reader.arrivals(1_000, 96), (52, 44));
+        // And as a tap reads it.
+        for channel in 0..2 {
+            let (mut one, mut its) = ([9.0; 96], [FrameState::NotYet; 96]);
+            reader.read_channel(1_000, channel, &mut one, &mut its);
+            assert_eq!(its, marks);
+            assert!((0..96).all(|index| one[index] == out[index * 2 + channel]));
+        }
+    }
+
     #[test]
     fn a_frame_older_than_the_first_can_still_arrive() {
         let (mut writer, mut reader) = ring(2, 64);
@@ -1091,6 +1760,347 @@ mod tests {
         for reader in readers {
             reader.join().unwrap();
         }
+    }
+
+    /// A ring of `channels` channels that holds those in `used`.
+    fn some(channels: usize, frames: usize, used: &[u16]) -> (RingWriter, RingReader) {
+        ring_of(channels, frames, ChannelSet::of(used.iter().copied())).expect("room for it")
+    }
+
+    /// `frames` frames of `channels` channels, each sample its channel's own
+    /// value: 1.0 for the first, 2.0 for the second and so on.
+    fn own(channels: usize, frames: usize) -> Vec<f32> {
+        let frame = (1..=channels).map(|c| c as f32);
+        frame.cycle().take(channels * frames).collect()
+    }
+
+    /// Channel `channel` of what `reader` gives.
+    fn heard(reader: &mut RingReader, position: u32, frames: usize, channel: usize) -> Vec<f32> {
+        let channels = reader.channels();
+        let mut out = vec![9.0; frames * channels];
+        reader.read(position, &mut out);
+        out.iter()
+            .skip(channel)
+            .step_by(channels)
+            .copied()
+            .collect()
+    }
+
+    #[test]
+    fn a_set_of_channels_holds_those_it_was_given() {
+        let set = ChannelSet::of([0, 63, 64, 255, 256, 9_999]);
+        let held: Vec<u16> = (0..=300).filter(|&c| set.has(c)).collect();
+        assert_eq!(held, [0, 63, 64, 255]);
+        assert!((0..=255).all(|c| ChannelSet::default().has(c) && !ChannelSet::NONE.has(c)));
+    }
+
+    #[test]
+    fn a_channel_that_is_not_held_is_silence_and_the_others_are_as_sent() {
+        let (mut writer, mut reader) = some(4, 64, &[1, 3]);
+        writer.put(100, &own(4, 32));
+        let mut out = [9.0; 4 * 32];
+        let mut marks = [FrameState::NotYet; 32];
+        reader.read_marked(100, &mut out, &mut marks);
+        for frame in out.chunks(4) {
+            assert_eq!(frame, [0.0, 2.0, 0.0, 4.0]);
+        }
+        assert!(marks.iter().all(|m| *m == FrameState::Audio), "{marks:?}");
+        assert_eq!(writer.channels().held(), ChannelSet::of([1, 3]));
+        assert_eq!(writer.channels().held(), ChannelSet::of([3, 1]));
+    }
+
+    /// Added while the stream plays: silence before, its audio from the next
+    /// put on, no loss counted, and the channel beside it untouched.
+    #[test]
+    fn a_channel_added_begins_at_the_next_put_and_no_other_hears_of_it() {
+        let (mut writer, mut reader) = some(3, 256, &[0]);
+        let channels = writer.channels();
+        writer.put(0, &own(3, 48));
+        channels.set(ChannelSet::of([0, 2])).unwrap();
+        assert_eq!(heard(&mut reader, 0, 48, 2), [0.0; 48]);
+        let generation = reader.generation();
+        writer.put(48, &own(3, 48));
+        assert_eq!(heard(&mut reader, 0, 96, 0), [1.0; 96]);
+        assert_eq!(heard(&mut reader, 0, 48, 2), [0.0; 48]);
+        assert_eq!(heard(&mut reader, 48, 48, 2), [3.0; 48]);
+        let mut lost = [true; 96];
+        reader.lost_frames(0, &mut lost);
+        assert_eq!(lost, [false; 96], "silence before it is no loss");
+        assert_eq!(
+            (reader.arrivals(0, 96), reader.underrun_frames()),
+            ((96, 0), 0)
+        );
+        assert_eq!(reader.generation(), generation, "nothing held was changed");
+    }
+
+    /// The former channel's audio is a value no other channel has: it is
+    /// looked for in all that is read of the next one, whatever order the
+    /// packets come in, and past a jump and a restart.
+    #[test]
+    fn a_lane_given_to_another_channel_never_sounds_of_the_one_before() {
+        const FORMER: f32 = 1.0;
+        let clean = |reader: &mut RingReader, position: u32, frames: usize| {
+            let got = heard(reader, position, frames, 1);
+            assert!(got.iter().all(|s| *s != FORMER), "{position}: {got:?}");
+            got
+        };
+        // The lane is full of the former channel's, ahead too: a packet that
+        // came early.
+        let filled = || {
+            let (mut writer, reader) = some(2, 256, &[0]);
+            for at in (0..192).step_by(48) {
+                writer.put(at, &own(2, 48));
+            }
+            writer.put(240, &own(2, 48));
+            writer.channels().set(ChannelSet::of([1])).unwrap();
+            (writer, reader)
+        };
+        // Before the writer says anything.
+        let (mut writer, mut reader) = filled();
+        assert_eq!(clean(&mut reader, 32, 256), [0.0; 256]);
+        // The late packet, behind what came early.
+        writer.put(192, &own(2, 48));
+        assert_eq!(clean(&mut reader, 32, 256), [0.0; 256]);
+        // In order from there on.
+        writer.put(288, &own(2, 48));
+        let got = clean(&mut reader, 100, 236);
+        assert_eq!(
+            (&got[..188], &got[188..]),
+            (&[0.0; 188][..], &[2.0; 48][..])
+        );
+        // A jump: the slots skipped still hold the former channel's.
+        let (mut writer, mut reader) = filled();
+        writer.put(400, &own(2, 48));
+        let got = clean(&mut reader, 192, 256);
+        assert_eq!(
+            (&got[..208], &got[208..]),
+            (&[0.0; 208][..], &[2.0; 48][..])
+        );
+        // The sender starts again elsewhere, and where it was.
+        for again in [1_000_000, 0, 240] {
+            let (mut writer, mut reader) = filled();
+            writer.note_restart();
+            writer.reset();
+            assert_eq!(clean(&mut reader, again, 256), [0.0; 256]);
+            writer.put(again, &own(2, 48));
+            let got = clean(&mut reader, again, 256);
+            assert_eq!((&got[..48], &got[48..]), (&[2.0; 48][..], &[0.0; 208][..]));
+        }
+    }
+
+    #[test]
+    fn a_reader_of_some_channels_gives_those_in_its_order() {
+        let (mut writer, reader) = some(8, 128, &[1, 4, 6]);
+        writer.put(0, &own(8, 100));
+        let mut picked = reader.of_channels(&[6, 1, 3, 9]);
+        // Across the blocks a read goes by, with frames not written yet.
+        let mut out = [9.0; 4 * 110];
+        let mut marks = [FrameState::Lost; 110];
+        picked.read_marked(0, &mut out, &mut marks);
+        for (at, frame) in out.chunks(4).enumerate() {
+            let want = if at < 100 {
+                [7.0, 2.0, 0.0, 0.0]
+            } else {
+                [0.0; 4]
+            };
+            assert_eq!(frame, want, "{at}");
+        }
+        assert_eq!(marks[99..101], [FrameState::Audio, FrameState::NotYet]);
+        assert_eq!(picked.underrun_frames(), 10);
+        // Its copies give the same, and a list is of what a reader gives.
+        for mut reader in [
+            picked.of_channels(&[1, 0]),
+            picked.of_channels(&[1, 0]).clone(),
+        ] {
+            assert_eq!(heard(&mut reader, 0, 100, 0), [2.0; 100]);
+            assert_eq!(heard(&mut reader, 0, 100, 1), [7.0; 100]);
+        }
+    }
+
+    /// The lane goes from the first channel to the second just when the writer
+    /// has seen that it is the first's, new and not begun: the writer must not
+    /// begin it for the second, for what it stores now is the first's.
+    #[test]
+    fn a_lane_that_changes_hands_as_the_writer_begins_it_is_begun_anew() {
+        let (mut writer, mut reader) = some(2, 256, &[0]);
+        let channels = writer.channels();
+        step_in::next(step_in::At::OwnerSeen, move || {
+            channels.set(ChannelSet::of([1])).unwrap();
+        });
+        writer.put(0, &own(2, 48));
+        assert_eq!(writer.channels().held(), ChannelSet::of([1]), "it was done");
+        writer.put(48, &own(2, 48));
+        let got = heard(&mut reader, 0, 96, 1);
+        assert!(got.iter().all(|s| *s != 1.0), "the first is heard: {got:?}");
+        assert_eq!(
+            got[48..],
+            [2.0; 48],
+            "and the second is, from its first put"
+        );
+    }
+
+    /// The lane goes to another channel, and is written for it, while a
+    /// reader copies it for the first: that gives silence, not a mix.
+    #[test]
+    fn a_lane_that_changes_hands_while_it_is_read_gives_silence() {
+        let (mut writer, mut reader) = some(2, 256, &[0]);
+        writer.put(0, &own(2, 48));
+        let channels = writer.channels();
+        step_in::next(step_in::At::Copied, move || {
+            channels.set(ChannelSet::of([1])).unwrap();
+        });
+        assert_eq!(heard(&mut reader, 0, 48, 0), [0.0; 48]);
+        assert_eq!(writer.channels().held(), ChannelSet::of([1]), "it was done");
+    }
+
+    /// One channel of the ring, with what each frame is: only what is the
+    /// channel's own is audio.
+    #[test]
+    fn one_channel_is_read_with_marks_of_its_own() {
+        let mut marks = [FrameState::Lost; 48];
+        let mut out = [9.0; 48];
+        let (mut writer, mut reader) = some(3, 256, &[0]);
+        writer.put(0, &own(3, 48));
+        reader.read_channel(0, 0, &mut out, &mut marks);
+        assert_eq!((out, marks), ([1.0; 48], [FrameState::Audio; 48]));
+        // Not held; and one the stream does not have.
+        for channel in [1, 7] {
+            reader.read_channel(0, channel, &mut out, &mut marks);
+            assert_eq!((out, marks), ([0.0; 48], [FrameState::NotHeld; 48]));
+        }
+        // Its lane goes to channel 1. What it holds is channel 0's, until the
+        // writer has begun it.
+        writer.channels().set(ChannelSet::of([1])).unwrap();
+        for channel in [0, 1] {
+            reader.read_channel(0, channel, &mut out, &mut marks);
+            assert_eq!((out, marks), ([0.0; 48], [FrameState::NotHeld; 48]));
+        }
+        writer.put(48, &own(3, 48));
+        reader.read_channel(24, 1, &mut out, &mut marks);
+        assert_eq!(out[..24], [0.0; 24]);
+        assert_eq!(out[24..], [2.0; 24]);
+        assert_eq!(marks[..24], [FrameState::NotHeld; 24]);
+        assert_eq!(marks[24..], [FrameState::Audio; 24]);
+        // It changes hands just as it was copied.
+        let channels = writer.channels();
+        step_in::next(step_in::At::Copied, move || {
+            channels.set(ChannelSet::of([2])).unwrap();
+        });
+        reader.read_channel(48, 1, &mut out, &mut marks);
+        assert_eq!((out, marks), ([0.0; 48], [FrameState::NotHeld; 48]));
+        // It changes hands, and is written for the next, just as it was
+        // found: the owner is the same before and after, but another's.
+        writer.channels().set(ChannelSet::of([1])).unwrap();
+        writer.put(96, &own(3, 48));
+        step_in::next(step_in::At::LaneFound, move || {
+            writer.channels().set(ChannelSet::of([2])).unwrap();
+            writer.put(144, &own(3, 48));
+        });
+        reader.read_channel(144, 1, &mut out, &mut marks);
+        assert_eq!((out, marks), ([0.0; 48], [FrameState::NotHeld; 48]));
+        // And back to the same channel: another owner all the same.
+        let (mut writer, mut reader) = some(3, 256, &[0]);
+        writer.channels().set(ChannelSet::of([1])).unwrap();
+        writer.put(96, &own(3, 48));
+        let channels = writer.channels();
+        step_in::next(step_in::At::Copied, move || {
+            channels.set(ChannelSet::NONE).unwrap();
+            channels.set(ChannelSet::of([1])).unwrap();
+        });
+        reader.read_channel(96, 1, &mut out, &mut marks);
+        assert_eq!((out, marks), ([0.0; 48], [FrameState::NotHeld; 48]));
+    }
+
+    #[test]
+    fn a_channel_with_a_claim_is_held_whatever_is_used() {
+        let (mut writer, mut reader) = some(4, 256, &[0, 1]);
+        let channels = writer.channels();
+        // One that is used, twice; one that was not.
+        let claims = [1, 1, 3].map(|c| channels.claim(c).unwrap());
+        assert_eq!(channels.held(), ChannelSet::of([0, 1, 3]));
+        writer.put(0, &own(4, 48));
+        channels.set(ChannelSet::of([2])).unwrap();
+        assert_eq!(channels.held(), ChannelSet::of([1, 2, 3]));
+        assert_eq!(heard(&mut reader, 0, 48, 1), [2.0; 48], "not touched");
+        let [one, again, three] = claims;
+        drop(one);
+        assert_eq!(channels.held(), ChannelSet::of([1, 2, 3]));
+        drop(again);
+        assert_eq!(channels.held(), ChannelSet::of([2, 3]));
+        // Used by then: the end of the claim leaves it.
+        channels.set(ChannelSet::of([3])).unwrap();
+        drop(three);
+        assert_eq!(channels.held(), ChannelSet::of([3]));
+        // One the stream does not have is nobody's.
+        drop(channels.claim(9).unwrap());
+        assert_eq!(channels.held(), ChannelSet::of([3]));
+    }
+
+    /// Given back and forth while the writer writes and a reader reads: no
+    /// channel is ever heard as another.
+    #[test]
+    fn lanes_change_hands_under_a_writer_and_readers_with_no_scrap_heard() {
+        use std::sync::atomic::AtomicBool;
+        let (mut writer, reader) = some(3, 1024, &[0, 1]);
+        let channels = writer.channels();
+        let done = Arc::new(AtomicBool::new(false));
+        let readers: Vec<_> = (0..2)
+            .map(|_| {
+                let (mut reader, done) = (reader.clone(), done.clone());
+                std::thread::spawn(move || {
+                    let mut heard = [0u64; 3];
+                    let mut out = [9.0; 3 * 100];
+                    while !done.load(ORDER) {
+                        let Some(head) = reader.head() else { continue };
+                        for behind in [100u32, 400, 900] {
+                            reader.read(head.wrapping_sub(behind), &mut out);
+                            for frame in out.chunks(3) {
+                                for (channel, sample) in frame.iter().enumerate() {
+                                    let own = channel as f32 + 1.0;
+                                    assert!(
+                                        *sample == 0.0 || *sample == own,
+                                        "channel {channel} sounds {sample}"
+                                    );
+                                    heard[channel] += u64::from(*sample == own);
+                                }
+                            }
+                        }
+                    }
+                    heard
+                })
+            })
+            .collect();
+        let asks = {
+            let done = done.clone();
+            std::thread::spawn(move || {
+                let mut turns = 0u64;
+                while !done.load(ORDER) {
+                    for used in [[0, 1], [1, 2], [2, 0]] {
+                        channels.set(ChannelSet::of(used)).unwrap();
+                        turns += 1;
+                    }
+                }
+                turns
+            })
+        };
+        let packet = own(3, 48);
+        let began = std::time::Instant::now();
+        let mut at = 0u32;
+        while began.elapsed() < std::time::Duration::from_millis(1_500) {
+            // Now and then out of order, and now and then a jump.
+            if at & 7 == 3 {
+                writer.put(at.wrapping_add(48), &packet);
+            }
+            writer.put(at, &packet);
+            at = at.wrapping_add(if at.is_multiple_of(1_001) { 500 } else { 48 });
+        }
+        done.store(true, ORDER);
+        let turns = asks.join().unwrap();
+        for reader in readers {
+            let heard = reader.join().expect("no channel heard as another");
+            assert!(heard.iter().all(|n| *n > 0), "each was heard: {heard:?}");
+        }
+        assert!(turns > 100, "{turns}");
     }
 
     #[test]

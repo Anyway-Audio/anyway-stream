@@ -192,6 +192,42 @@ A Dante adapter has played a stream sent from Linux, clean, with a peak
 latency of 1.3 ms in Dante Controller. No captured input has been tried
 with one, stamped either way, nor a send of the Mac's card.
 
+## Sending a received stream on
+
+The library can send channels of streams it receives as a stream of its
+own (`anyway_stream::relay`): a receiver subscribed to that one stream
+hears whatever it is made to carry. A sample received with a timestamp is
+sent with that timestamp plus a fixed shift, each counted from its own
+stream's media clock offset. Both streams follow one PTP leader, so
+nothing is resampled and a sample keeps its bits.
+
+The shift is what the received packets are given to arrive. A packet is
+needed when the packet that carries its last sample on is due, so a
+source whose packets come 3 ms after their timestamps needs a shift of 3
+ms, wherever its packets start. What was not there in time is silence and
+is counted as late, apart from what never came. A silence begins with a
+ramp down from the last sample and ends with a ramp up over the first
+audio after it, 1 ms each.
+
+A change of what a channel carries is a straight fade over one packet
+(1 ms) from the old to the new. The stream sent has to have the relay's
+channels and 48 kHz, or it is silence (`SendSession::accepts` says so
+beforehand). A stream that stops, loses PTP or is held
+for its timestamps is silence on its channels, and the stream sent goes
+on.
+
+A received stream may keep only the channels that are used. A channel that
+is sent on is kept for as long as it is, by the relay's own hold on it, so
+what a program says it plays need not name it.
+One that was not kept has no audio from before, so a route to it begins
+with silence for the length of the shift, unless it is asked for that long
+ahead.
+
+`relay_no_alloc` checks that the sending thread neither allocates nor
+frees, also while the routes change. Eight channels from eight streams of
+eight cost it 3 to 4 µs a packet on a laptop under load. No command uses it
+yet, and it has been tried on loopback only.
+
 ## Finding streams: RAVENNA, DNS servers and unicast
 
 RAVENNA sessions are found over multicast DNS and their descriptions

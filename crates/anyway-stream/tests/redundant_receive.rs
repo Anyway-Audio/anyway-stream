@@ -54,7 +54,7 @@ use anyway_stream::receive_session::{
     StreamDescription,
 };
 use anyway_stream::redescribe::DescriptionSource;
-use anyway_stream::ring::RingReader;
+use anyway_stream::ring::{ChannelSet, RingReader};
 use anyway_stream::sender::Packetizer;
 use anyway_stream::stream_clock::SharedStreamClock;
 
@@ -523,6 +523,76 @@ fn identical_legs_play_each_packet_once() {
 }
 
 /// Design test 1.
+/// The second channel alone is kept, then the first is added while the
+/// stream runs, in a gap of both legs, with only the second leg coming:
+/// what is kept is played as sent from the other leg's copies, and the
+/// channel added begins with the packet after the gap.
+#[test]
+fn a_channel_added_in_a_gap_with_the_second_leg_only_begins_after_it() {
+    judged(|| {
+        if !can_run(false) {
+            return;
+        }
+        let legs = [
+            Leg::new(LO, &stream("pair", group(41))),
+            Leg::new(LO, &stream("pair", group(42))),
+        ];
+        let mut options = ReceiveOptions::default();
+        options.used = ChannelSet::of([1]);
+        let session = ReceiveSession::start_redundant(
+            &legs,
+            ReceiveClock::Ptp(None),
+            options,
+            RedundancyOptions::new(ReceiverClass::A),
+            StreamDescription::of(&legs[0].stream),
+        );
+        let Ok(session) = session else {
+            eprintln!("cannot receive on loopback here: skipped");
+            return;
+        };
+        let socket = net::open_sender(LO, 0, 0).expect("a sender on loopback");
+        let to = SocketAddrV4::new(legs[1].stream.destination, legs[1].stream.port);
+        let packets = packets(140, SSRC, 0);
+        let mut reader = session.reader();
+        let send = |range: std::ops::Range<u32>, reader: &mut RingReader| {
+            let last = range.end;
+            for i in range {
+                let _ = socket.send_to(&packets[i as usize], to);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let until = Instant::now() + Duration::from_secs(5);
+            while reader.head() != Some(last * FRAMES) {
+                assert!(Instant::now() < until, "packet {last} never came");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        send(0..40, &mut reader);
+        // Packets 40 to 49 are never sent; the channel is added among them.
+        session.use_channels(ChannelSet::of([0, 1])).unwrap();
+        assert_eq!(session.used_channels(), ChannelSet::of([0, 1]));
+        send(50..140, &mut reader);
+        for i in 0..140 {
+            let mut got = vec![9.0f32; FRAMES as usize * CHANNELS];
+            reader.read(i * FRAMES, &mut got);
+            let mut want = samples(i);
+            for frame in want.chunks_mut(CHANNELS) {
+                if (40..50).contains(&i) {
+                    frame.fill(0.0);
+                } else if i < 40 {
+                    frame[0] = 0.0;
+                }
+            }
+            assert_eq!(got, want, "packet {i}");
+        }
+        // The packets that never came are lost, once, and nothing else is.
+        assert_eq!(session.counts().lost, 10);
+        let mut lost = vec![false; 140 * FRAMES as usize];
+        reader.lost_frames(0, &mut lost);
+        let lost = lost.iter().filter(|lost| **lost).count();
+        assert_eq!(lost, 10 * FRAMES as usize);
+    });
+}
+
 #[test]
 fn a_loss_on_either_leg_is_filled_from_the_other() {
     judged(|| {

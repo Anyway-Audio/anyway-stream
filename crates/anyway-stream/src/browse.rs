@@ -14,7 +14,7 @@ use anyway_stream_proto::sap;
 use anyway_stream_proto::sdp::{LeftOut, Sdp, StreamInfo};
 use anyway_stream_proto::text::shown;
 
-use crate::discovery::{named_exactly, named_like, Directory, Event, Session};
+use crate::discovery::{named_exactly, named_like, Directory, DirectoryLimits, Event, Session};
 use crate::link::Membership;
 use crate::media_clock::MediaClockKind;
 use crate::net::{self, local_now_ns};
@@ -277,6 +277,13 @@ impl Browser {
             sessions: Vec::new(),
             ravenna_left_out: 0,
         })
+    }
+
+    /// Holds at most `limits` of what is announced over SAP from now on
+    /// ([`Directory::set_limits`]): for a program with little memory, right
+    /// after [`Browser::start`].
+    pub fn limit_announcements(&mut self, limits: DirectoryLimits) {
+        self.directory.set_limits(limits);
     }
 
     /// Why RAVENNA sessions are not being looked for, when SAP still is.

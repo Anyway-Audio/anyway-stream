@@ -8,6 +8,8 @@
 //! samples. [`SincKernel`] reconstructs the signal at such a position with a
 //! Kaiser-windowed sinc, the textbook band-limited interpolator.
 
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+
 /// The resampler's reach: the source frames [`SincKernel::interpolate`]
 /// is given for each output frame, read from frame `TAPS / 2 - 1` of
 /// them. The kernel for a 44.1 kHz output uses all of them; the others use
@@ -57,8 +59,58 @@ pub struct SincKernel {
     taps: usize,
     /// Where in the [`TAPS`]-frame reach the non-zero taps begin.
     offset: usize,
-    /// `PHASES + 1` rows of `taps` weights.
-    table: Vec<f32>,
+    /// `PHASES + 1` rows of `taps` weights: one table for all kernels of
+    /// the same taps and cutoff ([`shared_table`]).
+    table: Arc<Vec<f32>>,
+}
+
+/// A table in use, with its taps and its cutoff's bits.
+type InUse = (usize, u64, Weak<Vec<f32>>);
+
+static TABLES: Mutex<Vec<InUse>> = Mutex::new(Vec::new());
+
+/// The table of `taps` and `cutoff`: the one in use, or else a new one. It
+/// is 256 KiB at the short kernel, and every stream played at the same
+/// rates reads the same one. Freed with the last kernel that holds it.
+fn shared_table(taps: usize, cutoff: f64) -> Arc<Vec<f32>> {
+    let mut tables = TABLES.lock().unwrap_or_else(PoisonError::into_inner);
+    tables.retain(|(.., table)| table.strong_count() > 0);
+    let key = (taps, cutoff.to_bits());
+    let held = tables.iter().find(|(taps, bits, _)| (*taps, *bits) == key);
+    if let Some(table) = held.and_then(|(.., table)| table.upgrade()) {
+        return table;
+    }
+    let table = Arc::new(weights(taps, cutoff));
+    tables.push((key.0, key.1, Arc::downgrade(&table)));
+    table
+}
+
+/// The weights of a kernel, `PHASES + 1` rows of `taps`.
+fn weights(taps: usize, cutoff: f64) -> Vec<f32> {
+    let half = (taps / 2) as f64;
+    let i0_beta = bessel_i0(BETA);
+    let mut table = Vec::with_capacity((PHASES + 1) * taps);
+    let mut row = vec![0f64; taps];
+    for phase in 0..=PHASES {
+        let fraction = phase as f64 / PHASES as f64;
+        for (tap, weight) in row.iter_mut().enumerate() {
+            // Distance from the wanted position to this source frame.
+            let x = tap as f64 - (half - 1.0) - fraction;
+            let sinc = if x.abs() < 1e-12 {
+                1.0
+            } else {
+                let a = std::f64::consts::PI * cutoff * x;
+                a.sin() / a
+            };
+            let u = (x / half).clamp(-1.0, 1.0);
+            let window = bessel_i0(BETA * (1.0 - u * u).sqrt()) / i0_beta;
+            *weight = cutoff * sinc * window;
+        }
+        // Unity gain at DC for every phase.
+        let sum: f64 = row.iter().sum();
+        table.extend(row.iter().map(|w| (w / sum) as f32));
+    }
+    table
 }
 
 impl SincKernel {
@@ -99,33 +151,10 @@ impl SincKernel {
 
     fn with_taps(taps: usize, cutoff: f64) -> Self {
         let cutoff = cutoff.clamp(0.05, 1.0);
-        let half = (taps / 2) as f64;
-        let i0_beta = bessel_i0(BETA);
-        let mut table = Vec::with_capacity((PHASES + 1) * taps);
-        let mut row = vec![0f64; taps];
-        for phase in 0..=PHASES {
-            let fraction = phase as f64 / PHASES as f64;
-            for (tap, weight) in row.iter_mut().enumerate() {
-                // Distance from the wanted position to this source frame.
-                let x = tap as f64 - (half - 1.0) - fraction;
-                let sinc = if x.abs() < 1e-12 {
-                    1.0
-                } else {
-                    let a = std::f64::consts::PI * cutoff * x;
-                    a.sin() / a
-                };
-                let u = (x / half).clamp(-1.0, 1.0);
-                let window = bessel_i0(BETA * (1.0 - u * u).sqrt()) / i0_beta;
-                *weight = cutoff * sinc * window;
-            }
-            // Unity gain at DC for every phase.
-            let sum: f64 = row.iter().sum();
-            table.extend(row.iter().map(|w| (w / sum) as f32));
-        }
         SincKernel {
             taps,
             offset: (TAPS - taps) / 2,
-            table,
+            table: shared_table(taps, cutoff),
         }
     }
 
@@ -365,6 +394,22 @@ mod tests {
         x = x.wrapping_mul(0x85eb_ca6b);
         x ^= x >> 13;
         (x as f64 / u32::MAX as f64 * 2.0 - 1.0) as f32
+    }
+
+    /// Kernels of one kind read one table; it goes with the last of them,
+    /// and a kernel of another kind has its own.
+    #[test]
+    fn kernels_of_one_kind_share_a_table_that_goes_with_the_last() {
+        // A cutoff no other test uses.
+        let cutoff = 0.123_456_789;
+        let (a, b) = (SincKernel::new(cutoff), SincKernel::new(cutoff));
+        assert!(Arc::ptr_eq(&a.table, &b.table));
+        assert!(!Arc::ptr_eq(&a.table, &SincKernel::new(0.2).table));
+        assert_eq!(*a.table, weights(SHORT_TAPS, cutoff));
+        let held = Arc::downgrade(&a.table);
+        drop((a, b));
+        assert!(held.upgrade().is_none());
+        assert_eq!(*SincKernel::new(cutoff).table, weights(SHORT_TAPS, cutoff));
     }
 
     #[test]

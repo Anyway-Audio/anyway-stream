@@ -13,6 +13,69 @@ under them and stay as written.
 
 ## Unreleased
 
+### Fixed: old audio after a restart
+
+- `anyway-stream`: after a sender restarted and went on at the same
+  timestamps, a late packet from before its first could make up to one
+  packet of the old stream's audio readable, on the same channels (44
+  frames in the case found). It now reads as lost.
+
+### Added: only the channels that are used
+
+- `anyway-stream`: a received stream may keep only the channels a program
+  uses, and takes memory for these only: `ReceiveOptions::used` at the
+  start, `ReceiveSession::use_channels` while it plays (`ReceiverConfig::used`
+  and `Receiver::channels`, `ring::ring_of` and `RingChannels` below it).
+  The others read as silence. A channel added is silence until the next
+  packet, which is no loss; the ones already kept play on untouched. **The
+  default is every channel, as before.**
+- `ring::set_buffer_limit` bounds what all receive buffers of the program
+  take together, `ring::buffer_bytes` says what they take. Past the limit a
+  stream or a channel is refused, with the numbers, and nothing changes.
+  Not bounded unless set. `Receiver::try_new` says why where
+  `Receiver::new` panics.
+- `anyway-stream-audio`: a feed reads and resamples only the stream channels
+  its map plays, and takes memory for these only; what is heard is the same,
+  bit for bit. `RingReader::of_channels` is a reader of some channels.
+- `discovery::DirectoryLimits`, with `Directory::set_limits` and
+  `Browser::limit_announcements`: a program with little memory holds fewer
+  SAP sessions than the 1,024 (and 4 MiB) that stay the default.
+- Every stream played at the same rates reads one resampling table: 256 KiB
+  less for each stream after the first.
+
+### Added: a received stream's channels sent on
+
+- `anyway-stream`, the new module `relay`: `ReceiveSession::tap` gives a
+  channel of a stream being received, and `relay` a source for a
+  `SendSession` that carries up to 8 of them. Each sample leaves with the
+  bits it came with and its own timestamp plus a fixed shift (1 to 500 ms).
+  Nothing is converted, so both streams have to be at 48 kHz and timed by
+  one PTP leader; a tap is refused for a stream not timed by PTP.
+- The routes can change while it sends (`RelayControl::set`): a channel
+  that changes fades over one packet, the others are untouched. On the
+  send thread nothing is allocated, freed or waited for.
+- Audio that is not there is silence with a ramp of 1 ms either side. A
+  stream that brings nothing new for longer than the shift and 100 ms is
+  not read again until something new comes, and a new tap is silent until
+  its source brings something (a packet time at most while it runs).
+- A tap keeps its channel in the receive buffer for as long as it lives,
+  whatever `ReceiveSession::use_channels` says: a program need not count
+  what it sends on among what it uses. One not kept yet takes memory, and
+  the tap is refused if there is none (`TapError::NoRoom`).
+- `PacketSource::format` names the only format a source can fill (`None`
+  by default), and `SendSession::accepts` refuses one that does not fit.
+  `send_next` sends silence for it, and a link refuses it when opened.
+- `RelayCounts` says, for each channel, what was sent with its audio, what
+  came too late for the shift, and what was lost.
+- No command uses it yet. Tested on loopback only.
+
+### Added: a probe for how soon a sound card hands over its input
+
+- `cargo run --release -p anyway-stream-audio --example capture_margin`:
+  for an input named by its id, at each block size asked for, how old a
+  block's first frame is when the card hands it over. That is what a
+  capture delay has to cover. It keeps no audio.
+
 ### Fixed: nobody on the network can make a stream go in fragments (Linux)
 
 `anyway-stream`, and so `send` and `card`.

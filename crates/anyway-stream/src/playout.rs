@@ -2053,6 +2053,7 @@ mod tests {
                 channels: 1,
                 sample_rate: RATE,
                 capacity_frames: 8192,
+                used: crate::ring::ChannelSet::ALL,
             });
             Stream {
                 reader: receiver.reader(),

@@ -310,6 +310,21 @@ pub trait PacketSource {
         media: &MediaClock,
         samples: &mut [f32],
     ) -> i64;
+
+    /// The sample rate and channels of the only streams it can fill, for a
+    /// source that has them fixed; `None` (the default) when it takes any,
+    /// or was made for its stream. A stream of another format is refused
+    /// ([`SendSession::accepts`]), and sent as silence.
+    fn format(&self) -> Option<(u32, u16)> {
+        None
+    }
+}
+
+/// Whether `source` can fill a stream of `rate` and `channels`.
+pub(crate) fn fits(source: &dyn PacketSource, rate: u32, channels: usize) -> bool {
+    source
+        .format()
+        .is_none_or(|(r, c)| r == rate && usize::from(c) == channels)
 }
 
 /// A sine wave, the same on every channel.
@@ -2167,6 +2182,25 @@ impl SendSession {
         }
     }
 
+    /// The stream's channels.
+    fn width(&self) -> usize {
+        self.samples.len() / (self.frames as usize).max(1)
+    }
+
+    /// Whether `source` can fill this stream: ask before sending from one
+    /// made elsewhere. A source of another rate or with other channels
+    /// ([`PacketSource::format`]) is refused, and [`SendSession::send_next`]
+    /// would send silence in its place.
+    pub fn accepts(&self, source: &dyn PacketSource) -> Result<(), SendError> {
+        let (rate, channels) = (self.media.sample_rate, self.width());
+        match source.format() {
+            Some((r, c)) if !fits(source, rate, channels) => Err(SendError::Format(format!(
+                "the source has {c} channels at {r} Hz, and the stream {channels} at {rate} Hz"
+            ))),
+            _ => Ok(()),
+        }
+    }
+
     /// A reader of this stream's [`SendCounts`] for other threads, published
     /// once a packet time by [`SendSession::send_next`]. Readers may be
     /// made and dropped at any time; the publication is the session's own.
@@ -2726,7 +2760,15 @@ impl SendSession {
             return resynced;
         }
 
-        let first_frame = source.fill(frame, &self.model, &self.media, &mut self.samples);
+        let first_frame = match fits(source, self.media.sample_rate, self.width()) {
+            true => source.fill(frame, &self.model, &self.media, &mut self.samples),
+            // One for another format: silence rather than audio in the
+            // wrong channels or at the wrong speed.
+            false => {
+                self.samples.fill(0.0);
+                frame
+            }
+        };
         // The media frame count, not the timestamp, sets AM824's AES3
         // block phase: it is continuous, and the same on both legs.
         let encoded = self.packetizer.packet_at(

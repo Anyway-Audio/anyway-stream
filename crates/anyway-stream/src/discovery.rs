@@ -231,11 +231,33 @@ pub const MAX_SESSIONS: usize = 1024;
 /// 1024 sessions hold 80 MiB.
 pub const MAX_DIRECTORY_BYTES: usize = 4 << 20;
 
+/// How much a [`Directory`] holds. By default [`MAX_SESSIONS`] and
+/// [`MAX_DIRECTORY_BYTES`]; less for a program with little memory. One set
+/// higher counts as the default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DirectoryLimits {
+    /// Sessions, over all origins.
+    pub max_sessions: usize,
+    /// The bytes of their descriptions, as read and as announced.
+    pub max_bytes: usize,
+}
+
+impl Default for DirectoryLimits {
+    fn default() -> Self {
+        DirectoryLimits {
+            max_sessions: MAX_SESSIONS,
+            max_bytes: MAX_DIRECTORY_BYTES,
+        }
+    }
+}
+
 #[derive(Default)]
 /// The sessions currently announced over SAP, with limits on how much it
-/// holds ([`MAX_SESSIONS`], [`MAX_DIRECTORY_BYTES`]). Time is passed in
+/// holds ([`DirectoryLimits`]). Time is passed in
 /// (`now_ns`, nanoseconds of the local clock), so it needs no clock of its own.
 pub struct Directory {
+    limits: DirectoryLimits,
     sessions: Vec<Session>,
     /// Sessions that went unheard: origin, session id, when last heard and
     /// their gaps, for at most [`MAX_EXPIRY_NS`] and [`GONE_REMEMBERED`] of
@@ -260,6 +282,18 @@ impl Directory {
     /// An empty directory.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Holds at most `limits` from now on. What is held already stays until
+    /// it stops being announced; new sessions are dropped, and counted,
+    /// while there is more. A new version of a session held replaces it
+    /// even then if it takes no more bytes than the old one; a longer one
+    /// is dropped, and the old one with it, as when the directory is full.
+    pub fn set_limits(&mut self, limits: DirectoryLimits) {
+        self.limits = DirectoryLimits {
+            max_sessions: limits.max_sessions.min(MAX_SESSIONS),
+            max_bytes: limits.max_bytes.min(MAX_DIRECTORY_BYTES),
+        };
     }
 
     /// The sessions held, oldest version first.
@@ -354,8 +388,12 @@ impl Directory {
             session.heard(now_ns);
         }
         let freed = replaced.map_or(0, |index| self.sessions[index].held_bytes());
-        let full = replaced.is_none() && self.sessions.len() >= MAX_SESSIONS;
-        if full || self.held_bytes - freed + session.held_bytes() > MAX_DIRECTORY_BYTES {
+        let full = replaced.is_none() && self.sessions.len() >= self.limits.max_sessions;
+        // A version no longer than the one it replaces takes no room, also
+        // where the limit was set below what is held.
+        let longer = session.held_bytes() > freed;
+        let past = self.held_bytes - freed + session.held_bytes() > self.limits.max_bytes;
+        if full || (longer && past) {
             self.dropped += 1;
             // A new version too big to hold: the old one goes too, as its
             // sender has replaced it. Nothing is safer than a stale
@@ -736,6 +774,84 @@ mod tests {
         assert!(directory
             .handle_packet(&packet(5_000), EXPIRY_NS + 1)
             .is_some());
+    }
+
+    /// A program with little memory holds less, never more than the
+    /// default; what it holds already stays, and refreshes.
+    #[test]
+    fn a_directory_with_lower_limits_holds_less() {
+        let packet = |n: u32| {
+            let text = format!(
+                "v=0\r\no=- {n} 1 IN IP4 192.0.2.{n}\r\ns=S{n}\r\nc=IN IP4 239.69.0.5/32\r\n\
+                 t=0 0\r\nm=audio 5004 RTP/AVP 97\r\na=rtpmap:97 L24/48000/2\r\n"
+            );
+            sap::write(
+                false,
+                sap::id_hash(&text),
+                Ipv4Addr::new(192, 0, 2, n as u8),
+                &text,
+            )
+        };
+        let taken = |directory: &mut Directory, of: std::ops::Range<u32>| {
+            of.filter(|n| directory.handle_packet(&packet(*n), 0).is_some())
+                .count()
+        };
+        let mut directory = Directory::new();
+        assert_eq!(taken(&mut directory, 0..5), 5);
+        let bytes = directory.held_bytes;
+        directory.set_limits(DirectoryLimits {
+            max_sessions: 8,
+            ..DirectoryLimits::default()
+        });
+        assert_eq!(taken(&mut directory, 5..20), 3);
+        assert_eq!((directory.sessions().len(), directory.dropped()), (8, 12));
+        let mut directory = Directory::new();
+        directory.set_limits(DirectoryLimits {
+            max_bytes: bytes,
+            ..DirectoryLimits::default()
+        });
+        assert_eq!(taken(&mut directory, 0..20), 5);
+        directory.set_limits(DirectoryLimits {
+            max_sessions: 2,
+            max_bytes: usize::MAX,
+        });
+        assert_eq!(directory.limits.max_bytes, MAX_DIRECTORY_BYTES);
+        assert_eq!(taken(&mut directory, 20..25), 0);
+        directory.handle_packet(&packet(3), EXPIRY_NS);
+        assert_eq!(directory.expire(EXPIRY_NS + 1).len(), 4, "the others");
+        assert_eq!(directory.sessions()[0].name(), "S3");
+    }
+
+    /// The limit in bytes set below what is held: a session held stays when
+    /// it announces a new version of itself, if that is no longer.
+    #[test]
+    fn a_new_version_of_a_session_held_stays_under_a_lowered_limit() {
+        let packet = |n: u32, version: &str| {
+            let text = format!(
+                "v=0\r\no=- {n} {version} IN IP4 192.0.2.5\r\ns=S{n}\r\nc=IN IP4 239.69.0.5/32\r\nt=0 0\r\nm=audio 5004 RTP/AVP 97\r\na=rtpmap:97 L24/48000/2\r\n"
+            );
+            sap::write(false, sap::id_hash(&text), ORIGIN, &text)
+        };
+        let mut directory = Directory::new();
+        for n in 0..5 {
+            assert!(directory.handle_packet(&packet(n, "1"), 0).is_some());
+        }
+        let held = directory.held_bytes;
+        directory.set_limits(DirectoryLimits {
+            max_bytes: held / 2,
+            ..DirectoryLimits::default()
+        });
+        let next = directory.handle_packet(&packet(3, "2"), 1);
+        assert!(matches!(next, Some(Event::Added(_))), "{next:?}");
+        assert_eq!(
+            (directory.sessions().len(), directory.held_bytes),
+            (5, held)
+        );
+        assert_eq!(directory.dropped(), 0);
+        assert!(directory.handle_packet(&packet(6, "1"), 1).is_none());
+        let longer = directory.handle_packet(&packet(3, "1000000"), 2);
+        assert!(matches!(longer, Some(Event::Removed(_))), "{longer:?}");
+        assert_eq!((directory.sessions().len(), directory.dropped()), (4, 2));
     }
 
     #[test]

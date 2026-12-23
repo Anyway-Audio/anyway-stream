@@ -55,7 +55,7 @@ use crate::clock::{ClockSource, MediaClock};
 use crate::net;
 use crate::ptp_service::PtpService;
 use crate::ring::RingReader;
-use crate::send_session::PacketSource;
+use crate::send_session::{fits, PacketSource};
 use inbound::{Around, Inbound, Worst};
 use outbound::{Outbound, OwnClock, SharedOutbound};
 
@@ -496,7 +496,8 @@ impl LinkSession {
                     inbound::encoding(audio.pcm).default_payload_type(),
                     (seed as u32).max(1),
                 );
-                if !format.is_valid() {
+                let channels = usize::from(audio.channels);
+                if !format.is_valid() || !fits(&*source, audio.sample_rate, channels) {
                     return Err(LinkError::Format);
                 }
                 (Some(format), Some(source))

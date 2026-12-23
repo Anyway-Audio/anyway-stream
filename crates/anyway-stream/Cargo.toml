@@ -127,6 +127,14 @@ name = "wire_marking"
 required-features = ["test-hooks"]
 
 [[test]]
+name = "relay"
+required-features = ["test-hooks"]
+
+[[test]]
+name = "relay_no_alloc"
+required-features = ["test-hooks"]
+
+[[test]]
 name = "send_no_alloc_clock"
 required-features = ["test-hooks"]
 
