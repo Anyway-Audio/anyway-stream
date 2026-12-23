@@ -931,8 +931,19 @@ impl Leg {
     /// `h` is before the leg's own newest packet: `had` when it brought it
     /// before, or that is too long ago to know. One it didn't have (lost the
     /// first time, or passed by a stray ahead of its time) takes some from the
-    /// count, so that only a leg that repeats nearly all counts up.
+    /// count, so that only a leg that repeats nearly all counts up. So does
+    /// one a little out of its order, which leaves the last as it is.
     fn brings_again(&mut self, h: Head, had: bool) {
+        if let Some((last, run)) = self.again {
+            match self.track.continues(last, h) {
+                Some(0) => return,
+                Some(-8..=-1) => {
+                    self.again = Some((last, run.saturating_sub(4)));
+                    return;
+                }
+                _ => {}
+            }
+        }
         let moves_on = |last: Head| matches!(self.track.continues(last, h), Some(1..));
         let run = match self.again {
             Some((last, run)) if moves_on(last) => run,
@@ -1270,6 +1281,9 @@ impl Merger {
         } else {
             self.legs[leg].again = None;
         }
+        // Behind a stray of its own, which was ahead of its time, a leg
+        // brings the stream all the same.
+        let again = again && self.legs[leg].again.is_some_and(|(_, run)| run > 0);
         if (held || matches!(rel, Rel::Behind(_))) && self.stepped_back(leg, h, now) {
             return self.follow_back(leg, slot, h, digest, now);
         }
@@ -1944,6 +1958,77 @@ mod step_back {
             });
             assert_eq!(first, Some(FOLLOW_AFTER as usize - 2), "{back} back");
             assert_eq!(m.counts().restarts, 1);
+        }
+    }
+
+    /// A stray far ahead on the slower path, held back, is that path's own
+    /// newest from then on: it brings the stream all the same, and protects
+    /// it as before.
+    #[test]
+    fn a_stray_ahead_takes_no_path_from_the_stream() {
+        let mut m = merger();
+        let stream = |i: i64| packet(50_000 + i, 50_000 + i, 0.25);
+        for i in 0..4_000 {
+            let now = i * 1_000_000;
+            assert_eq!(m.offer(0, &stream(i), now), Offer::First);
+            assert_eq!(m.offer(1, &stream(i), now + 300_000), Offer::Copy);
+            if i == 1_000 || i == 2_500 {
+                let stray = packet(90_000, 90_000, 0.9);
+                assert_eq!(m.offer(1, &stray, now + 400_000), Offer::HeldBack);
+            }
+            if i > 1_100 {
+                assert!(m.protected(now + 500_000), "{i}");
+            }
+        }
+        // One with other numbers on the faster path is held while the slower
+        // brings the stream.
+        let other = packet(777, 12_345, 0.9);
+        assert_eq!(m.offer(0, &other, 3_999_600_000), Offer::HeldBack);
+        assert_eq!(m.counts().restarts, 0);
+    }
+
+    /// Short packets, some of them swapped with the next, as switches do:
+    /// the step is followed all the same.
+    #[test]
+    fn a_step_back_is_followed_with_packets_out_of_order() {
+        for (frames, swapped) in [(6i64, 2u64), (6, 10), (48, 10)] {
+            let mut m = Merger::new(MergeConfig {
+                packet_frames: frames as u32,
+                ..merger().config
+            });
+            let mut x = 0x9e37_79b9_7f4a_7c15u64;
+            let mut dice = |n: u64| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 9) % n
+            };
+            let in_a_ms = 48 / frames;
+            let step = 2_000 * in_a_ms;
+            let mut arrivals = Vec::new();
+            for leg in 0..2 {
+                for i in 0..2 * step {
+                    let late = if dice(100) < swapped { 3 } else { 0 };
+                    arrivals.push((2 * i + late, leg, i));
+                }
+            }
+            arrivals.sort_unstable();
+            let mut got = vec![false; 2 * step as usize];
+            for (at, leg, i) in arrivals {
+                let back = if i >= step { 5_000 * in_a_ms } else { 0 };
+                let place = 10_000_000 + i - back;
+                let mut made = Vec::new();
+                Packetizer::new(97, Encoding::L24, 1, 7, place as u16).packet(
+                    (place * frames) as u32,
+                    &vec![if back > 0 { 0.5 } else { 0.25 }; frames as usize],
+                    &mut made,
+                );
+                let now = at * 500_000 / in_a_ms + leg as i64;
+                got[i as usize] |= m.offer(leg, &made, now) == Offer::First;
+            }
+            let missing = got[step as usize..].iter().filter(|g| !**g).count() as i64 / in_a_ms;
+            println!("measured: {frames} frames, {swapped} % swapped: {missing} ms");
+            assert!(missing < 130, "{frames} frames, {swapped} %: {missing} ms");
         }
     }
 
