@@ -451,7 +451,12 @@ impl RingChannels {
     /// loss. The others are not touched. A channel let go of is silence at
     /// once, so let go of it only when it is played no more. Its memory
     /// goes to a channel added in the same call, or is freed before this
-    /// returns (at the next call, if a thread is at it for 5 ms).
+    /// returns. Where a thread is at it for 5 ms it stays, counted in
+    /// [`RingChannels::bytes`], until the next call: for good if none
+    /// comes, so call again with the same channels to have it freed. The
+    /// 5 ms are for each such channel, one after another: a call takes
+    /// microseconds to a few milliseconds, and longer on a machine so busy
+    /// that threads wait in the middle of a copy.
     ///
     /// # Errors
     ///
