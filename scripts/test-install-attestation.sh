@@ -81,6 +81,10 @@ run() {
     sh "$here/install.sh" --version "$_v" --prefix "$work/prefix-$_n" "$@" \
     >"$work/out-$_n" 2>&1 || status=$?
 }
+# Before each run that sets a variable for itself: none of an earlier run's is left. A shell
+# may keep what is written before a function's name after the function returns, and hand it
+# to what runs next (macOS's /bin/sh does), so `X=1 run a` then `run b` would give b X too.
+clean() { unset GH_FAKE_STATUS GH_FAKE_API_STATUS GH_FAKE_OLD GH_FAKE_ON ANYWAY_ATTESTATION ref; }
 installed() { [ -x "$work/prefix-$1/bin/anyway" ]; }
 said() { grep -q -- "$2" "$work/out-$1" || { cat "$work/out-$1"; fail "$1: did not say '$2'"; }; }
 
@@ -89,7 +93,7 @@ make_release 0.1.0-beta.7
 
 # 1. An attestation that passes: installed, and gh was asked for this repository, its release
 #    workflow, this version's tag and GitHub's runners.
-GH_FAKE_STATUS=0 run ok 9.9.9
+clean; GH_FAKE_STATUS=0 run ok 9.9.9
 [ "$status" = 0 ] || { cat "$work/out-ok"; fail "ok: install.sh failed"; }
 installed ok || fail "ok: not installed"
 said ok "build attestation ok"
@@ -105,33 +109,33 @@ grep -q -x -- "repos/Anyway-Audio/anyway-stream/compare/main...$sha" "$log" || f
 said ok "commit $sha, which is on main"
 
 # 2. No attestation that passes: refused, nothing installed.
-GH_FAKE_STATUS=1 run refused 9.9.9
+clean; GH_FAKE_STATUS=1 run refused 9.9.9
 [ "$status" != 0 ] || fail "refused: install.sh went on without an attestation"
 installed refused && fail "refused: installed all the same"
 said refused "REFUSED"
 said refused "Nothing was installed"
 
 # 3. gh not signed in (its status 4): said, and installed on the checksum; required: not.
-GH_FAKE_API_STATUS=4 run signedout 9.9.9
+clean; GH_FAKE_API_STATUS=4 run signedout 9.9.9
 [ "$status" = 0 ] || { cat "$work/out-signedout"; fail "signedout: install.sh failed"; }
 installed signedout || fail "signedout: not installed"
 said signedout "NOT checked: gh is not signed in"
-GH_FAKE_API_STATUS=4 run signedout-required 9.9.9 --require-attestation
+clean; GH_FAKE_API_STATUS=4 run signedout-required 9.9.9 --require-attestation
 [ "$status" != 0 ] || fail "signedout-required: install.sh went on"
 installed signedout-required && fail "signedout-required: installed all the same"
 said signedout-required "could not be checked"
 
 # 4. A gh too old to check: said, installed; required: not.
-GH_FAKE_OLD=1 GH_FAKE_STATUS=1 run old 9.9.9
+clean; GH_FAKE_OLD=1 GH_FAKE_STATUS=1 run old 9.9.9
 [ "$status" = 0 ] || { cat "$work/out-old"; fail "old: install.sh failed"; }
 said old "NOT checked: this gh is too old"
 [ ! -e "$log" ] || fail "old: gh was asked to verify"
-GH_FAKE_OLD=1 ANYWAY_ATTESTATION=require run old-required 9.9.9
+clean; GH_FAKE_OLD=1 ANYWAY_ATTESTATION=require run old-required 9.9.9
 [ "$status" != 0 ] || fail "old-required: install.sh went on"
 installed old-required && fail "old-required: installed all the same"
 
 # 5. Turned off: gh is not asked, installed, and said.
-GH_FAKE_STATUS=1 run off 9.9.9 --no-attestation
+clean; GH_FAKE_STATUS=1 run off 9.9.9 --no-attestation
 [ "$status" = 0 ] || { cat "$work/out-off"; fail "off: install.sh failed"; }
 installed off || fail "off: not installed"
 [ ! -e "$log" ] || fail "off: gh was asked"
@@ -140,16 +144,16 @@ said off "not checked (turned off)"
 # 6. A release from before attestations has none, and its archives are kept by SHA-256 in
 #    install.sh: a file that is not one of them (as these, made here, are not) is refused,
 #    whatever the release's SHA256SUMS says, and gh is not asked. Turned off: installed.
-GH_FAKE_STATUS=0 run before 0.1.0-beta.7
+clean; GH_FAKE_STATUS=0 run before 0.1.0-beta.7
 [ "$status" != 0 ] || fail "before: a changed file of an old release was installed"
 installed before && fail "before: installed all the same"
 [ ! -e "$log" ] || fail "before: gh was asked"
 said before "REFUSED: 0.1.0-beta.7 was released before attestations"
 said before "is not the file that was in that release"
-GH_FAKE_STATUS=0 run before-required 0.1.0-beta.7 --require-attestation
+clean; GH_FAKE_STATUS=0 run before-required 0.1.0-beta.7 --require-attestation
 [ "$status" != 0 ] || fail "before-required: install.sh went on"
 installed before-required && fail "before-required: installed all the same"
-GH_FAKE_STATUS=0 run before-off 0.1.0-beta.7 --no-attestation
+clean; GH_FAKE_STATUS=0 run before-off 0.1.0-beta.7 --no-attestation
 [ "$status" = 0 ] || { cat "$work/out-before-off"; fail "before-off: install.sh failed"; }
 installed before-off || fail "before-off: not installed"
 # Every kept line is a SHA-256 and an archive's name, of those versions only.
@@ -159,30 +163,30 @@ bad=$(printf '%s\n' "$kept" | grep -Ev '^[0-9a-f]{64}  anyway-0\.1\.0-(alpha|bet
 [ -z "$bad" ] || fail "kept: not a SHA-256 and an old release's archive: $bad"
 
 # 7. An unknown setting is refused before anything is downloaded.
-ANYWAY_ATTESTATION=maybe run setting 9.9.9
+clean; ANYWAY_ATTESTATION=maybe run setting 9.9.9
 [ "$status" != 0 ] || fail "setting: ANYWAY_ATTESTATION=maybe was taken"
 said setting "auto, require or off"
 
 # 8. The tag's commit is not on main: refused before the attestation is asked for.
-GH_FAKE_ON=diverged run offmain 9.9.9
+clean; GH_FAKE_ON=diverged run offmain 9.9.9
 [ "$status" != 0 ] || fail "offmain: installed from a tag that is not on main"
 installed offmain && fail "offmain: installed all the same"
 said offmain "is not on main"
 if grep -q -x -- verify "$log"; then fail "offmain: the attestation was asked for"; fi
 
 # 9. The tag cannot be read (there is none): refused.
-GH_FAKE_API_STATUS=1 run notag 9.9.9
+clean; GH_FAKE_API_STATUS=1 run notag 9.9.9
 [ "$status" != 0 ] || fail "notag: installed without a tag"
 installed notag && fail "notag: installed all the same"
 said notag "REFUSED: could not read"
 
 # 10. A signed or annotated tag: the commit its object names is the one checked. A tag that
 #     names no commit is refused.
-ref="tag $tagobj" run annotated 9.9.9
+clean; ref="tag $tagobj" run annotated 9.9.9
 [ "$status" = 0 ] || { cat "$work/out-annotated"; fail "annotated: install.sh failed"; }
 grep -q -x -- "repos/Anyway-Audio/anyway-stream/git/tags/$tagobj" "$log" || fail "annotated: the tag object was not read"
 grep -q -x -- "$sha" "$log" || fail "annotated: the attestation was not asked for the commit"
-ref="tree $sha" run notcommit 9.9.9
+clean; ref="tree $sha" run notcommit 9.9.9
 [ "$status" != 0 ] || fail "notcommit: installed from a tag that names no commit"
 installed notcommit && fail "notcommit: installed all the same"
 

@@ -23,7 +23,7 @@ The name: Dante wrote the *Inferno* first. This is the other end of the poem.
 ## Status
 
 On crates.io as a beta while it is tested against hardware: `anyway-stream`
-0.1.0-beta.7, with `anyway-stream-audio` 0.1.0-beta.7. `anyway-stream` and
+0.1.0-beta.9, with `anyway-stream-audio` 0.1.0-beta.9. `anyway-stream` and
 `anyway-stream-audio` may still change before the 1.0 release candidate
 ([docs/stability.md](docs/stability.md)). The wire formats
 (`anyway-stream-proto`), multicast DNS (`anyway-dns`) and the clock servos
@@ -33,15 +33,30 @@ share; the first two are frozen.
 The sound cards stay alpha. The path is beta, then release candidates, then
 1.0, which needs ST 2110-30, ST 2022-7 and Windows support.
 
-New in 0.1.0-beta.7 ([CHANGELOG.md](CHANGELOG.md)): PTP hardware
-timestamps on Linux, on by default where the card allows, with the
-`anyway-ptp-servo` servos (PI and Kalman) and `anyway phc` (`sys`, `gnss`,
-`offset`) in the roles of phc2sys and ts2phc; `anyway ptp query`, a
-read-only PTP management query; `Input::probe` reads an input device's
-channels without opening it; TS-DF on receive, and the 125 µs sender
-timing asserted in CI; a network guide for operators
-([docs/network-guide.md](docs/network-guide.md)); and dependency updates,
-with Rust 1.95 now needed.
+**Upgrading to 0.1.0-beta.9 with a grandmaster allow-list:** every
+Anyway clock has a new PTP clock identity, so a list made before names
+the old ones. Read the first note of 0.1.0-beta.9 in
+[CHANGELOG.md](CHANGELOG.md) before you upgrade.
+
+New in 0.1.0-beta.9 ([CHANGELOG.md](CHANGELOG.md)): `--conformance`,
+which turns our departures from the standards off one by one or all at
+once (`strict`), and says which it cannot turn off yet; a statement for
+AES67-2023, requirement by requirement, which is our own assessment and
+no certificate ([docs/conformance/aes67.md](docs/conformance/aes67.md));
+`anyway link`, audio between two sites you have joined with a VPN, with
+lost packets asked for again and a held delay (it does not encrypt, and
+refuses addresses that are not private or a VPN's:
+[docs/linking-sites.md](docs/linking-sites.md)); `anyway ptp sys`
+sets the system clock from a PTP leader (ptp4l's role), with a step
+guard and a grandmaster allow-list; PTP's peer delay mechanism (P2P) and IEEE 1588's default
+profiles; `anyway phc --oscillator`; departures stamped by the kernel
+where the card does not stamp them; a stream on two legs (ST 2022-7)
+merges when its packets are another size than its description says;
+every stream shape's description passes AMWA SDPoker in CI; and a
+download can be checked against who built it
+([docs/verifying-downloads.md](docs/verifying-downloads.md)). The three
+shared crates, `anyway-conformance` and `anyway-link-core` are released from Anyway Base and
+required by range, no longer with `=`.
 
 ## Install
 
@@ -56,12 +71,12 @@ installs `anyway` into `~/.local/bin`, never running `sudo`:
 
     curl -fsSL https://raw.githubusercontent.com/Anyway-Audio/anyway-stream/main/scripts/install.sh -o install.sh
     less install.sh                   # read it first
-    sh install.sh                     # or: sh install.sh --version 0.1.0-beta.7 --prefix ~/apps/anyway
+    sh install.sh                     # or: sh install.sh --version 0.1.0-beta.9 --prefix ~/apps/anyway
 
 Or from crates.io, with Rust 1.95 or later and, on Linux, the ALSA
 development files (`alsa-lib-devel`, `libasound2-dev`):
 
-    cargo install anyway-cli@0.1.0-beta.7
+    cargo install anyway-cli@0.1.0-beta.9
 
 The binaries leave out the PipeWire sound card, and the Mac card needs its
 plug-in built from a clone. Every way to install, and what each leaves out:
@@ -98,6 +113,7 @@ switched on in Dante Controller.
     anyway receive "name" --play          # play a stream on the default output
     anyway receive "name" --wav out.wav   # record a stream, report its health
     anyway send                           # announce and send a 1 kHz tone
+    anyway link call ADDRESS --play       # audio from another site, over a VPN
 
 On a wired link, `ptp`, `receive`, `send` and `card` serve PTP whenever
 this machine's clock is the best on the network; `--no-serve` only

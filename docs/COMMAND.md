@@ -6,7 +6,7 @@ Copyright (C) 2026 Chase Fiore
 # The `anyway` command
 
 A reference for every subcommand, flag, default and exit code of the
-`anyway` command (crate `anyway-cli`), version 0.1.0-beta.7.
+`anyway` command (crate `anyway-cli`), version 0.1.0-beta.9.
 
 **The flags are not frozen during beta.** By the owner's ruling of
 2026-12-16 they may change in any beta, each time with a note in the
@@ -228,15 +228,16 @@ target/release/anyway receive --sdp stream.sdp                        # no netwo
 | `--no-serve` | off | **PTP.** Follow PTP only; never serve time, even when no master is heard. For every command that runs PTP, `card` included. Conflicts with `--grandmaster`. |
 | `--priority1 <N>` | 250; 128 with `--aes67-defaults` | **PTP.** Election priority (0 to 255) when `--grandmaster` is given. Lower wins. The default is a computer's: behind a Dante unit (249) and any device left at 128. 248 or less leads a Dante unit; 127 or less leads devices at 128 whatever their quality. |
 | `--ptp-minor-version <0\|1>` | 1 | **PTP.** Minor version written in every PTP message sent, by every command that runs PTP (`ptp`, `receive`, `send`, `card`). 1 is IEEE 1588-2019 (PTP 2.1): header octet 1 is 0x12 and controlField is 0. 0 is IEEE 1588-2008 (PTP 2.0): octet 1 is 0x02 and controlField has the 2008 values, for older gear that drops 2.1. Messages of either are accepted whatever this is, and the best clock leads whatever its version. Each command says which it sends as it starts (`PTP: sends version 2.1 (IEEE 1588-2019) ...`), and the grandmaster line says it too: `PTP grandmaster (this machine) <id> (v2.1)`. `card` wrote 2.0 and refused 1 up to 0.1.0-beta.4. |
-| `--clock-id <ID>` | from the network card's hardware address whenever this clock may serve (the next lasting one if another program here holds it); made up for the run only when the system gives no card address, or the clock only follows | **PTP.** This machine's PTP clock identity as eight hex bytes, for example `02-00-00-FF-FE-00-00-01`. Set it to run clocks that cannot see each other's lock files (other users, containers, a service with a private temp directory). |
+| `--clock-id <ID>` | made from the network card's hardware address and the domain whenever this clock may serve (the next lasting one if another program here holds it): an ELI on the Administrator CID 3A-A3-F8 that does not show the address, keyed with this machine's ID (`/etc/machine-id`, the Mac's hardware UUID, Windows' `MachineGuid`), so that every account and service gets the same one. With no such ID, keyed with a secret kept for the account (`clock-identity.key` in its state directory: `$XDG_STATE_HOME/anyway` or `~/.local/state/anyway`, `~/Library/Application Support/anyway`, `%LOCALAPPDATA%\anyway`), and with neither, with a key everybody knows. `anyway ptp` says which. Made up for the run, at random, only when the system gives no card address, or the clock only follows. **Changed in this release**: every identity differs from the one before | **PTP.** This machine's PTP clock identity as eight hex bytes, for example `02-00-00-FF-FE-00-00-01`. Set it to run clocks that cannot see each other's lock files (other users, containers, a service with a private temp directory). **In a container** give it, or mount the host's `/etc/machine-id` read-only: most images have no machine ID, and a secret kept inside the container goes with it, so the clock would be a new one at each start. A container with a network card of its own whose address changes at each start needs `--clock-id` in any case. |
 | `--ptp-profile <aes67\|st2059-2\|1588-e2e\|1588-p2p>` | `aes67` | **PTP.** The profile to follow by, for `ptp`, `receive` and `send` (`card` refuses the others). `st2059-2` is SMPTE ST 2059-2: follow only (`--grandmaster` is refused), domain 127 by default, and the master is dropped 3 of its stated Announce intervals after its last Announce. It has been tried on loopback only, not against an ST 2059-2 grandmaster. `1588-e2e` and `1588-p2p` are IEEE 1588-2008's default profiles (J.3, J.4) at their defaults: domain 0, a Sync a second, Announces every 2 s, receipt time-out 3, priority1 128, and the delay request-response or the peer delay mechanism; see [how-it-works.md](how-it-works.md#ptps-two-delay-mechanisms-delay-request-response-and-peer-delay). |
 | `--ptp-delay-mechanism <e2e\|p2p>` | `e2e` (`p2p` under `1588-p2p`) | **PTP.** For `ptp`, `receive` and `send` (`card` refuses it): how the path delay is measured. `e2e` sends Delay_Req to the master; `p2p` measures the link to the peer with Pdelay_Req to 224.0.0.107, answers the peer's Pdelay_Req whether following or serving, and answers no Delay_Req. Every device on a link must use the same one: a `p2p` follower of an `e2e` master never locks. |
 | `--ptp-pdelay-interval <LOG>` | 0 | **PTP.** With `p2p`: a Pdelay_Req every 2^LOG seconds, 0 (every second) to 5 (every 32 s), portDS.logMinPdelayReqInterval (IEEE 1588-2008 J.4.2, AES67-2023 Table A.1). |
-| `--ptp-announce-interval <LOG>` | 1 | **PTP.** Under `--ptp-profile 1588-e2e` or `1588-p2p` only (refused under the others): Announces every 2^LOG seconds when serving, 0 to 4 (J.3.2, J.4.2). |
-| `--ptp-sync-interval <LOG>` | 0 | **PTP.** Under `1588-e2e` or `1588-p2p` only: Syncs every 2^LOG seconds when serving, -1 to 1. |
-| `--ptp-delay-req-interval <LOG>` | 0 | **PTP.** Under `1588-e2e` or `1588-p2p` only: the Delay_Req interval stated to followers when serving (logMinDelayReqInterval), 0 to 5. |
-| `--ptp-announce-timeout <N>` | 3 | **PTP.** Under `1588-e2e` or `1588-p2p` only: a master is lost N of its Announce intervals after its last, and the command listens N of its own (at least 6 s) before it serves (announceReceiptTimeout), 2 to 10. |
-| `--aes67-defaults` | off | **PTP.** AES67 Annex A's exact default values, for `ptp`, `receive` and `send` (`card` and `--ptp-profile st2059-2` refuse it): priority1 128 (also when serving by quality), Announces every 2 s, a master dropped 3 of its stated Announce intervals after its last plus a random part of up to one (no 6 s floor), domain 0. Without it: priority1 250, Announces every second, a master dropped 4 intervals (at least 6 s) after its last plus the random part. See [how-it-works.md](how-it-works.md#ptp-where-the-defaults-depart-from-aes67-and-ieee-1588). |
+| `--ptp-announce-interval <LOG>` | the profile's | **PTP.** Announces every 2^LOG seconds when serving, 0 to 4, under `aes67` (AES67-2018 A.2.2) and `1588-e2e` or `1588-p2p` (J.3.2, J.4.2); refused under `st2059-2`, which only follows here. |
+| `--ptp-sync-interval <LOG>` | the profile's | **PTP.** Syncs every 2^LOG seconds when serving: -4 to 1 under `aes67`, -1 to 1 under `1588-e2e` or `1588-p2p`. |
+| `--ptp-delay-req-interval <LOG>` | the profile's | **PTP.** The Delay_Req interval stated to followers when serving (logMinDelayReqInterval): -3 to 5, and from the Sync interval to 5 more, under `aes67`; 0 to 5 under `1588-e2e` or `1588-p2p`. |
+| `--ptp-announce-timeout <N>` | the profile's | **PTP.** Not under `st2059-2`: a master is lost N of its Announce intervals after its last, and the command listens N of its own (at least 6 s) before it serves (announceReceiptTimeout), 2 to 10. |
+| `--conformance <SPEC>` | `anyway` | How closely to keep to the standards, for every command: a level for all (`anyway`, `strict`, `standard`), then overrides by standard (`aes67=strict`) or by departure (`ptp.serve-hold=on`), comma-separated. Under `strict`: the PTP election is IEEE 1588's (no follow-first, no serve hold, no wait for a second worse Announce), PTP runs with AES67 Annex A's default values (as `--aes67-defaults`), `send` says TSMODE and TSDELAY (not with `--card`), `receive --sync-failure` defaults to `report` and a stream that names PTP is not played without a lock (15 s, then an error), and a flag that departs (`--ptp-max-step`, `--ptp-management off`, `--name-grandmaster`, `--stream-clock`, `--free-run`, `--ptp-delay-mechanism p2p`, `--sync-failure retime`, `ptp sys` and its `--ptp-allowed-grandmaster`) is refused with exit status 2 and the override that allows it. When given, a status line says the setting, the departures in force and those strict cannot turn off yet. See [design/conformance.md](design/conformance.md). |
+| `--aes67-defaults` | off | **Deprecated**: `--conformance anyway,aes67.priority1=off,aes67.announce-interval=off,aes67.announce-timeout=off,ptp.foreign-window-floor=off`, said as a warning. **PTP.** AES67 Annex A's exact default values, for `ptp`, `receive` and `send` (`card` and `--ptp-profile st2059-2` refuse it): priority1 128 (also when serving by quality), Announces every 2 s, a master dropped 3 of its stated Announce intervals after its last plus a random part of up to one (no 6 s floor), domain 0. Without it: priority1 250, Announces every second, a master dropped 4 intervals (at least 6 s) after its last plus the random part. See [how-it-works.md](how-it-works.md#ptp-where-the-defaults-depart-from-aes67-and-ieee-1588). |
 | `--ptp-management <on\|off>` | `on` | **PTP.** Answer PTP management messages, for `ptp`, `receive` and `send` (`card` refuses `off`). Read-only: data sets and the clock description are given, everything else (every SET and COMMAND but NULL_MANAGEMENT's, which changes nothing) is refused; answers go by unicast to the asker's address and port and are rate-limited. `off` for a network that blocks PTP management. See [how-it-works.md](how-it-works.md#ptp-management). |
 | `--ptp-on-link-only` | off | **PTP, receive side.** For `ptp`, `receive` and `send`: hear PTP only from addresses on the subnets of the interface's own addresses, or link-local ones. By default a master routed from another subnet is heard. PTP that came in on another interface is never heard, with or without this. |
 | `--ptp-max-step <MS>` | off | **PTP, step guard.** For `ptp`, `receive` and `send`: while the grandmaster followed stays the same, a jump in its time of more than this many milliseconds (1 to 3 600 000) is not followed. The time held runs on at the master's rate, and the command says `PTP: grandmaster <id>'s time jumped by ...; held, not followed`. The step is followed again if the master's time comes back within the limit, or when the grandmaster changes; to follow it otherwise, restart the command. Off by default, because a real grandmaster's step must be followed. A guard against a delay or replay attack (SMPTE ER 1009 5.12); see [trust-and-the-network.md](trust-and-the-network.md). |
@@ -378,8 +379,9 @@ or a sound card input, or what programs play to a PipeWire card.
 | Flag | Default | Meaning |
 |---|---|---|
 | `--name <NAME>` | `Anyway tone` | Announced stream name. |
-| `--dest <ADDR>` | `239.69.x.y`, from this machine's address | Multicast group, or a unicast address (ST 2110-10 clause 6.5). A stream to a unicast address is not announced over SAP: use `--sdp-out` to give the receiver its description. |
+| `--dest <ADDR>` | `239.69.x.y`, from this machine's address | Multicast group, or a unicast address (ST 2110-10 clause 6.5). A stream to a unicast address is not announced over SAP: use `--sdp-out` to give the receiver its description. A public address is warned about: the stream is neither encrypted nor repaired on the way ([linking-sites.md](linking-sites.md)). |
 | `--port <N>` | 5004 | UDP port. |
+| `--ttl <HOPS>` | 32 to a multicast group; the system's own (usually 64) to a unicast address | How many routers the packets may pass, 1 to 255 (1: none). A multicast stream's is stated in its description. |
 | `--channels <N>` | 2 | Number of channels: 1 to 8 for the default 48 kHz L24 1 ms packets. More are allowed only in packets shorter than 1 ms (`--packet-time` 125, 250 or 333), up to the payload limit (`crates/anyway-stream/src/send_session.rs:84-93`). |
 | `--rate <HZ>` | 48000 | One of 44100, 48000, 88200, 96000, 176400, 192000, for a tone, `--input` and `--card` alike. Rates other than 48000 are tested on loopback only, not against hardware. |
 | `--encoding <L16\|L24\|L20\|AM824\|F32>` | L24 | Sample encoding, in either case. L20 is RFC 3190, not AES67: AES67 and ST 2110-30 receivers may refuse it. AM824 is SMPTE ST 2110-31 (AES3): whole AES3 signals (an even `--channels`), at 44.1, 48 or 96 kHz, in 1 ms or 125 µs packets ([formats.md](formats.md)). F32 is Anyway Stream's 32-bit float (`x.anyway-F32`), Anyway Stream to Anyway Stream only, not AES67: other makers' gear will refuse it. F32 fits 7 channels at 48 kHz in 1 ms packets. |
@@ -454,6 +456,44 @@ The library part is `anyway_stream::describe_server`: a catalogue of
 descriptions that a sending thread updates without waiting, the server,
 and the listing. NMOS IS-05's transport file will be served from the same
 catalogue.
+
+## `anyway link`
+
+Carries audio between two sites over a private network or a VPN: one end
+listens, the other calls, and audio goes either way or both over one UDP
+port. Lost packets are asked for again, and the delay is measured and then
+held. Not encrypted yet, so public addresses are refused. No PTP,
+announcements or control cross it. How to use it, and what to do when it
+does not work: [linking-sites.md](linking-sites.md).
+
+| Command | Meaning |
+|---|---|
+| `anyway link listen --from <ADDR>` | Waits for a call. `--from` names the other end's private or VPN address (repeatable, at most 16); nobody else is answered. |
+| `anyway link call <ADDR[:PORT]>` | Calls an end that listens (port 5010 unless given; `[ADDR]:PORT` for IPv6). Nothing has to be opened on this side. |
+| `anyway link status` | Shows this user's running links on this machine: what each is doing, its last hour, and lines that begin with `!` for what is wrong and what to do. Exit status 0 when all are well, 3 when one is not, 1 when none runs. |
+
+The first two take:
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--bind <ADDR[:PORT]>` | the address the system reaches the other end from; port 5010 to listen, any to call | This machine's address the link uses: private or a VPN's, never all addresses. |
+| `--name <NAME>` | `Anyway` | This end's name, shown at the other. |
+| `--tone [HZ]` | off; 1000 if given with no number | Send a test tone. |
+| `--level <DBFS>` | -20 | The tone's level. |
+| `--input`, `--input-device <ID\|NAME>`, `--capture-delay-ms <MS>` | off | Send a sound card input, as for `send`. With no tone and no input this end only receives. |
+| `--channels <N>` | 2 | Channels sent, 1 to 8 (8 needs 48 kHz or less in 1 ms packets). |
+| `--rate <HZ>` | 48000 | Sample rate sent. |
+| `--encoding <L24\|L16>` | L24 | Encoding sent. |
+| `--packet-time <US>` | 1000 | 1000 or 4000. 4000 needs less of the line, and fits two channels of L24 at 48 kHz. |
+| `--play`, `--device <ID\|NAME>` | off | Play what the other end sends, on the default or this output. |
+| `--wav <FILE>` | none | Record what the other end sends, as 24-bit PCM, silence where audio was missing. |
+| `--delay <short\|normal\|safe\|MS>` | normal | The delay its audio is played at: chosen from the line, measured for 10 s, and then held; or a fixed 20 to 2000 ms. |
+| `--max-channels <N>` | 8 | The most channels taken from the other end; a call that offers more is refused. |
+| `--max-rate <HZ>` | 48000 | The highest sample rate all those channels may have; fewer may have more (8 at 48000 allow 4 at 96000). With `--max-channels` this settles the memory taken for them: 8 MiB as it is. |
+| `--ptp` | off | Time the audio sent by the PTP clock on `--interface` (`--domain`, default 0). This machine follows and never serves. With traceable grandmasters at both ends, audio plays at its timestamp plus a fixed delay. |
+| `--seconds <N>` | until Ctrl-C | Stop after this many seconds of real time. |
+
+The other PTP flags have no effect on `link`.
 
 ## `anyway card`
 
@@ -597,7 +637,7 @@ The output holds addresses, clock identities and stream names: see
 ## Exit codes
 
 From `main` in `tools/anyway-cli/src/main.rs`, and from running the
-program with bad arguments (`doctor` adds 3 and 4, above):
+program with bad arguments (`doctor` adds 3 and 4, and `link status` 3, above):
 
 | Code | When |
 |---|---|

@@ -17,6 +17,10 @@ says who sent a packet. Anyone on the network can:
 - forge multicast DNS answers;
 - send audio to a stream's address.
 
+A link between sites (`anyway link`) runs only over private and VPN
+addresses, and is not encrypted: what a stranger there can and cannot do is
+in [design/wan-links.md](design/wan-links.md#without-keys-what-a-stranger-cant-do).
+
 What Anyway Stream bounds:
 
 - No packet makes it panic.
@@ -51,7 +55,8 @@ grandmaster being followed (the owner's decision, 2026-12-20; the best
 clock leads by default):
 
 - **An allow-list of grandmasters** (`PtpConfig::allowed_grandmasters`,
-  `PtpService::set_allowed_grandmasters`; against a rogue leader, SMPTE
+  `PtpService::set_allowed_grandmasters`, `anyway ptp sys
+  --ptp-allowed-grandmaster`; against a rogue leader, SMPTE
   ER 1009 5.2 and 5.11). An Announce naming any other grandmaster is
   refused: that clock never qualifies, is not followed, and does not keep
   this clock from serving. This clock's own identity always counts as

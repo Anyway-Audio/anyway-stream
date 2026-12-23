@@ -118,9 +118,10 @@ use socket2::SockRef;
 use crate::clock::{ClockModel, ClockSource};
 pub use crate::follower::PortIntervals;
 pub use crate::follower::{GrandmasterQuality, PtpProfile};
+pub use crate::identity_claim::IdentityKey;
 use crate::link::{LinkChange, Membership, Retry};
 use crate::net::{self, local_now_ns, LinkKind};
-pub use crate::ordinary_clock::{AllowedGrandmasters, ClockQuality, TooManyGrandmasters};
+pub use crate::ordinary_clock::{AllowedGrandmasters, ClockQuality, Election, TooManyGrandmasters};
 use crate::ordinary_clock::{
     ClockConfig, ClockStatus, Group, NotServing, OrdinaryClock, Port, Role, Sent, Steadiness,
     Timed, Transmit,
@@ -354,13 +355,18 @@ pub struct PtpConfig {
     /// A.1); another value is refused ([`PtpService::start_with`]).
     pub log_min_pdelay_req_interval: i8,
     /// portDS.logAnnounceInterval, logSyncInterval, logMinDelayReqInterval
-    /// and announceReceiptTimeout under IEEE 1588's default profiles
-    /// ([`PtpProfile::Ieee1588E2E`], [`PtpProfile::Ieee1588P2P`]), within
-    /// the ranges IEEE 1588-2008 J.3.2 and J.4.2 give: each `None` (the
+    /// and announceReceiptTimeout under the AES67 profiles, within the
+    /// ranges AES67-2023 A.2.2 gives, and under IEEE 1588's default
+    /// profiles ([`PtpProfile::Ieee1588E2E`], [`PtpProfile::Ieee1588P2P`]),
+    /// within those of IEEE 1588-2008 J.3.2 and J.4.2: each `None` (the
     /// default) for the profile's default. A value out of its range, or
-    /// any value under another profile, is refused
+    /// any value under ST 2059-2 (follow-only here), is refused
     /// ([`PortIntervals::refusal`], [`PtpService::start_with`]).
     pub intervals: PortIntervals,
+    /// How the clock takes and gives up the master's role
+    /// ([`Election::ANYWAY`] by default; [`Election::STANDARD`] under
+    /// `--conformance strict`). See [`ClockConfig::election`].
+    pub election: Election,
 }
 
 impl PtpConfig {
@@ -382,6 +388,7 @@ impl PtpConfig {
             delay_mechanism: None,
             log_min_pdelay_req_interval: DEFAULT_LOG_MIN_PDELAY_REQ_INTERVAL,
             intervals: PortIntervals::default(),
+            election: Election::ANYWAY,
         }
     }
 
@@ -480,9 +487,18 @@ impl Plan {
 
     /// The clock `config` asks for on a link of kind `link`;
     /// `synchronised` is whether the system clock is kept to UTC.
-    fn new(config: &PtpConfig, link: LinkKind, identity: PortIdentity, synchronised: bool) -> Plan {
+    /// `synchronised`: whether the system clock is kept to UTC; `tai`:
+    /// TAI − UTC as this machine knows it. The offset is announced as
+    /// valid only when both hold (IEEE 1588-2019 8.2.4.3).
+    fn new(
+        config: &PtpConfig,
+        link: LinkKind,
+        identity: PortIdentity,
+        synchronised: bool,
+        tai: net::TaiOffset,
+    ) -> Plan {
         let refused = refusal(config.serve, link);
-        let utc_offset_valid = config.own_time.is_none() && synchronised;
+        let utc_offset_valid = config.own_time.is_none() && synchronised && tai.known;
         let clock = match (config.serve, refused) {
             (Serve::IfAlone, None) => {
                 ClockConfig::last_resort(config.domain, identity, utc_offset_valid)
@@ -512,6 +528,10 @@ impl Plan {
             delay_mechanism: config.delay_mechanism,
             log_min_pdelay_req_interval: config.log_min_pdelay_req_interval,
             intervals: config.intervals,
+            election: config.election,
+            utc_offset: tai.seconds,
+            // A new identity after a clash only for one this program made.
+            renew_identity: config.identity.is_none(),
             ..clock
         };
         Plan {
@@ -1295,7 +1315,9 @@ fn takes_card_identity(serve: Serve, link: LinkKind) -> bool {
 /// on a Mac's link that is not wired one made from the machine's hardware
 /// UUID and the interface's name), shared out between the programs on
 /// this machine by [`identity_claim::claim_in`] with `dir` for its lock
-/// files, else one unique to this run. With it, whether a lasting one
+/// files, else one unique to this run: both ELIs on the Administrator CID
+/// 3A-A3-F8, the lasting one hashed from the card and `domain`, the other
+/// with 40 random bits ([`anyway_conformance::identity`]). With it, whether a lasting one
 /// was wanted and could not be had, so that the one unique to this run
 /// stands in for it, and the claim that keeps the lasting one this
 /// program's alone while the claim lives.
@@ -1303,25 +1325,52 @@ fn identity_for(
     given: Option<ClockIdentity>,
     from_card: bool,
     card: impl FnOnce() -> Option<[u8; 6]>,
+    domain: u8,
     dir: &std::path::Path,
 ) -> (PortIdentity, bool, Option<identity_claim::Claim>) {
     let (lasting, claim) = match given {
         None if from_card => card()
-            .and_then(|mac| identity_claim::claim_in(dir, mac))
+            .and_then(|mac| {
+                identity_claim::claim_in(dir, mac, domain, identity_claim::install_key().0)
+            })
             .unzip(),
         _ => (None, None),
     };
     let stands_in = given.is_none() && from_card && lasting.is_none();
-    let clock = given.or(lasting).unwrap_or_else(|| {
-        let mut id = RandomState::new().build_hasher().finish().to_be_bytes();
-        // Locally administered and not a group address, as an EUI-48
-        // made up here must be, so it cannot pass for a vendor's.
-        id[0] = (id[0] | 0x02) & !0x01;
-        id[3] = 0xff;
-        id[4] = 0xfe;
-        ClockIdentity(id)
-    });
+    let clock = given.or(lasting).unwrap_or_else(run_identity);
     (PortIdentity { clock, port: 1 }, stands_in, claim)
+}
+
+/// [`PtpService::allow_list_warning`]'s text for `list`.
+fn old_form_warning(list: &AllowedGrandmasters) -> Option<String> {
+    let old: Vec<String> = list.old_form().map(|id| id.to_string()).collect();
+    (!old.is_empty()).then(|| {
+        format!(
+            "the grandmaster allow-list names {} in the old form (FF-FE in the middle). \
+             Anyway clocks have new identities since 0.1.0-beta.9, so if one of these is an \
+             Anyway clock it is now refused, and a clock that refuses its leader may serve \
+             beside it: read that clock's identity again and list the new one. Another \
+             maker's clock keeps its identity",
+            old.join(", ")
+        )
+    })
+}
+
+/// An identity unique to this run: an ELI on the Administrator CID
+/// 3A-A3-F8 with 40 bits from the system's random source (or, should it
+/// give none, its hasher's seeds), locally
+/// administered and never a group address, so it cannot pass for a
+/// vendor's.
+pub(crate) fn run_identity() -> ClockIdentity {
+    let bits = identity_claim::system_random().unwrap_or_else(|| {
+        let seeds = RandomState::new().build_hasher().finish().to_be_bytes();
+        [seeds[0], seeds[1], seeds[2], seeds[3], seeds[4]]
+    });
+    let id = anyway_conformance::identity::from_random(
+        anyway_conformance::identity::AdministratorCid::Cid3aa3f8,
+        bits,
+    );
+    ClockIdentity(id.0)
 }
 
 /// What a PTP message must have come by to be heard. Always: the
@@ -1888,6 +1937,7 @@ impl PtpService {
             options.identity,
             options.grandmaster,
             || net::clock_card_address(interface),
+            options.domain,
             &std::env::temp_dir(),
         );
         let mut plan = Plan::legacy(&options, identity);
@@ -1976,9 +2026,16 @@ impl PtpService {
             config.identity,
             takes_card_identity(config.serve, link),
             || net::clock_card_address(interface),
+            config.domain,
             &std::env::temp_dir(),
         );
-        let plan = Plan::new(&config, link, identity, net::system_clock_synchronised());
+        let plan = Plan::new(
+            &config,
+            link,
+            identity,
+            net::system_clock_synchronised(),
+            net::tai_offset(),
+        );
         let mut service = Self::launch(interface, plan, network, monitor)?;
         service.identity_this_run_only = stands_in;
         service.identity_claim = claim;
@@ -2148,9 +2205,20 @@ impl PtpService {
                         {
                             sync_checked = local_now_ns();
                             let synchronised = net::system_clock_synchronised();
-                            clock.with(|clock| clock.set_utc_offset_valid(synchronised));
+                            let tai = net::tai_offset();
+                            clock.with(|clock| {
+                                clock.set_utc_offset(tai.seconds);
+                                clock.set_utc_offset_valid(synchronised && tai.known)
+                            });
                         }
-                        let due = clock.with(|clock| clock.poll(local_now_ns()));
+                        let (due, own) = clock
+                            .with(|clock| (clock.poll(local_now_ns()), clock.identity().clock));
+                        // A new identity taken after a clash
+                        // (`PtpEvent::IdentityRenewed`): its own messages,
+                        // heard back, are known by it from now on.
+                        clock
+                            .own_clock
+                            .store(u64::from_be_bytes(own.0), Ordering::Relaxed);
                         sockets.send(&clock, due, None);
                         let now = local_now_ns();
                         for (membership, socket) in &mut groups {
@@ -2602,6 +2670,27 @@ impl PtpService {
     /// some tunnel and VPN set-ups give). A host should show it once.
     pub fn on_link_warning(&self) -> Option<&str> {
         self.on_link_warning.as_deref()
+    }
+
+    /// What keys this clock's lasting identity, made from the network
+    /// card's address; `None` for an identity given, and for one made up
+    /// for this run. A host should show it: with any but
+    /// [`IdentityKey::Machine`] the identity may differ between accounts.
+    pub fn identity_key(&self) -> Option<IdentityKey> {
+        self.identity_claim
+            .as_ref()
+            .map(|_| identity_claim::install_key().1)
+    }
+
+    /// Why the allow-list ([`PtpConfig::allowed_grandmasters`]) may refuse
+    /// a clock it is meant to allow: it lists identities in the old form,
+    /// which Anyway clocks had up to 0.1.0-beta.7
+    /// ([`AllowedGrandmasters::old_form`]). A host should show it at the
+    /// start and when the list is changed. A clock whose leader is refused
+    /// may serve itself.
+    pub fn allow_list_warning(&self) -> Option<String> {
+        let list = self.clock.with(|clock| clock.allowed_grandmasters())?;
+        old_form_warning(&list)
     }
 
     /// The PTP domain this clock follows (or serves), as it was started.
@@ -3208,6 +3297,7 @@ mod tests {
             LinkKind::Wired,
             port_identity(3),
             true,
+            TAI,
         );
         let mut serving = PtpService::unstarted(0);
         serving.clock = Arc::new(Shared::new(
@@ -3236,7 +3326,7 @@ mod tests {
         ] {
             assert!(config.allowed_grandmasters.is_none());
             assert!(config.max_step_ns.is_none());
-            let plan = Plan::new(&config, LinkKind::Wired, port_identity(3), true);
+            let plan = Plan::new(&config, LinkKind::Wired, port_identity(3), true, TAI);
             assert!(plan.clock.allowed_grandmasters.is_none());
             assert!(plan.clock.max_step_ns.is_none());
         }
@@ -3244,7 +3334,7 @@ mod tests {
         let listed = ClockIdentity([7; 8]);
         config.allowed_grandmasters = Some(AllowedGrandmasters::new(&[listed]).unwrap());
         config.max_step_ns = Some(5_000_000);
-        let plan = Plan::new(&config, LinkKind::Wired, port_identity(3), true);
+        let plan = Plan::new(&config, LinkKind::Wired, port_identity(3), true, TAI);
         let list = plan
             .clock
             .allowed_grandmasters
@@ -3254,6 +3344,29 @@ mod tests {
         assert!(plan.clock.allows(listed));
         assert!(plan.clock.allows(port_identity(3).clock));
         assert!(!plan.clock.allows(ClockIdentity([8; 8])));
+    }
+
+    /// Review of #160, B4: a list from before the new identities refuses
+    /// the clocks it was made to allow, so it is said.
+    #[test]
+    fn an_allow_list_with_old_identities_is_said() {
+        let old = ClockIdentity([0x02, 0x11, 0x22, 0xff, 0xfe, 0x33, 0x44, 0x55]);
+        let new = ClockIdentity([0x3a, 0xa3, 0xf8, 1, 2, 3, 4, 5]);
+        let warn =
+            |ids: &[ClockIdentity]| old_form_warning(&AllowedGrandmasters::new(ids).unwrap());
+        assert_eq!(warn(&[new]), None);
+        let said = warn(&[new, old]).expect("said");
+        assert!(
+            said.contains(&old.to_string()) && !said.contains(&new.to_string()),
+            "{said}"
+        );
+        // From the running service, and after a change.
+        let service = PtpService::unstarted(0);
+        assert_eq!(service.allow_list_warning(), None);
+        service.set_allowed_grandmasters(Some(vec![old])).unwrap();
+        assert!(service.allow_list_warning().is_some());
+        service.set_allowed_grandmasters(Some(vec![new])).unwrap();
+        assert_eq!(service.allow_list_warning(), None);
     }
 
     #[test]
@@ -3295,11 +3408,11 @@ mod tests {
             // IEEE 1588-2019 (PTP 2.1) unless asked otherwise.
             assert_eq!(config.ptp_minor_version, 1);
             for link in [LinkKind::Wired, LinkKind::Wireless] {
-                let plan = Plan::new(&config, link, port_identity(3), true);
+                let plan = Plan::new(&config, link, port_identity(3), true, TAI);
                 assert_eq!(plan.clock.ptp_minor_version, 1);
                 let mut asked = config;
                 asked.ptp_minor_version = 0;
-                let plan = Plan::new(&asked, link, port_identity(3), true);
+                let plan = Plan::new(&asked, link, port_identity(3), true, TAI);
                 assert_eq!(plan.clock.ptp_minor_version, 0, "{config:?} {link:?}");
             }
         }
@@ -3323,6 +3436,38 @@ mod tests {
     /// on the edges of their ranges and carried into the clock; one past
     /// an edge, or any under another profile, is refused with the reason.
     #[test]
+    /// Review M2: the offset is taken from this machine's sources, and
+    /// announced as valid only when one of them gave it.
+    fn an_offset_not_known_is_never_announced_as_valid() {
+        let config = PtpConfig::serve_by_quality(0);
+        let known = net::TaiOffset {
+            seconds: 37,
+            known: true,
+        };
+        let unknown = net::TaiOffset {
+            seconds: 37,
+            known: false,
+        };
+        let plan = Plan::new(&config, LinkKind::Wired, port_identity(3), true, known);
+        assert!(plan.clock.utc_offset_valid);
+        let plan = Plan::new(&config, LinkKind::Wired, port_identity(3), true, unknown);
+        assert!(!plan.clock.utc_offset_valid, "not known: not valid");
+        let later = net::TaiOffset {
+            seconds: 38,
+            known: true,
+        };
+        let plan = Plan::new(&config, LinkKind::Wired, port_identity(3), true, later);
+        assert_eq!(plan.clock.utc_offset, 38);
+        // Review M1: a made identity is renewed after a clash, a given one
+        // never.
+        assert!(plan.clock.renew_identity);
+        let mut given = config;
+        given.identity = Some(ClockIdentity([0x3a, 0xa3, 0xf8, 1, 2, 3, 4, 5]));
+        let plan = Plan::new(&given, LinkKind::Wired, port_identity(3), true, later);
+        assert!(!plan.clock.renew_identity);
+    }
+
+    #[test]
     fn port_intervals_are_checked_and_carried_into_the_clock() {
         for profile in [PtpProfile::Ieee1588E2E, PtpProfile::Ieee1588P2P] {
             let mut config = PtpConfig::follow(0);
@@ -3332,7 +3477,7 @@ mod tests {
             config.intervals.log_min_delay_req_interval = Some(5);
             config.intervals.announce_receipt_timeout = Some(2);
             assert_eq!(profile_refusal(&config), None);
-            let plan = Plan::new(&config, LinkKind::Wired, port_identity(3), true);
+            let plan = Plan::new(&config, LinkKind::Wired, port_identity(3), true, TAI);
             assert_eq!(plan.clock.intervals, config.intervals);
             assert_eq!(plan.clock.log_announce_interval(), 4);
             assert_eq!(plan.clock.log_sync_interval(), -1);
@@ -3353,13 +3498,39 @@ mod tests {
                 "{why}"
             );
         }
-        let mut aes67 = PtpConfig::follow(0);
-        aes67.intervals.log_sync_interval = Some(0);
-        let why = profile_refusal(&aes67).expect("refused");
-        assert!(
-            why.contains("only under IEEE 1588's default profiles"),
-            "{why}"
-        );
+        // Under the AES67 profiles: AES67-2023 A.2.2's ranges.
+        for profile in [PtpProfile::Aes67Media, PtpProfile::Aes67Defaults] {
+            let mut aes67 = PtpConfig::follow(0);
+            aes67.profile = profile;
+            aes67.intervals.log_announce_interval = Some(4);
+            aes67.intervals.log_sync_interval = Some(-4);
+            aes67.intervals.log_min_delay_req_interval = Some(1);
+            aes67.intervals.announce_receipt_timeout = Some(10);
+            assert_eq!(profile_refusal(&aes67), None, "{profile:?}");
+            let plan = Plan::new(&aes67, LinkKind::Wired, port_identity(3), true, TAI);
+            assert_eq!(plan.clock.log_sync_interval(), -4);
+            assert_eq!(plan.clock.log_min_delay_req_interval(), 1);
+            let mut past = aes67;
+            past.intervals.log_sync_interval = Some(-5);
+            let why = profile_refusal(&past).expect("refused");
+            assert!(
+                why.contains("logSyncInterval -5 is outside -4 to 1, the range AES67-2023 A.2.2"),
+                "{why}"
+            );
+            let mut past = aes67;
+            past.intervals.log_min_delay_req_interval = Some(2);
+            let why = profile_refusal(&past).expect("refused");
+            assert!(
+                why.contains("logMinDelayReqInterval 2 is outside -3 to 1")
+                    && why.contains("with logSyncInterval -4"),
+                "{why}"
+            );
+        }
+        let mut st = PtpConfig::follow(127);
+        st.profile = PtpProfile::St2059_2;
+        st.intervals.log_sync_interval = Some(0);
+        let why = profile_refusal(&st).expect("refused");
+        assert!(why.contains("which only follows here"), "{why}");
     }
 
     #[test]
@@ -3368,7 +3539,7 @@ mod tests {
         config.profile = PtpProfile::St2059_2;
         assert_eq!(config.domain, 127);
         assert_eq!(profile_refusal(&config), None);
-        let plan = Plan::new(&config, LinkKind::Wired, port_identity(3), true);
+        let plan = Plan::new(&config, LinkKind::Wired, port_identity(3), true, TAI);
         assert_eq!(plan.clock.profile, PtpProfile::St2059_2);
         assert_eq!(plan.clock.domain, 127);
         assert!(!plan.clock.master_capable);
@@ -3416,13 +3587,13 @@ mod tests {
             let mut config = PtpConfig::serve_by_quality(profile.default_domain());
             config.profile = profile;
             assert_eq!(profile_refusal(&config), None);
-            let plan = Plan::new(&config, LinkKind::Wired, port_identity(3), true);
+            let plan = Plan::new(&config, LinkKind::Wired, port_identity(3), true, TAI);
             assert_eq!(plan.clock.priority1, priority1, "{profile:?}");
             assert_eq!(plan.clock.priority2, DEFAULT_PRIORITY, "{profile:?}");
             assert_eq!(plan.clock.domain, 0, "{profile:?}");
             assert!(plan.clock.master_capable, "{profile:?}");
             config.serve = Serve::Prefer { priority1: 100 };
-            let plan = Plan::new(&config, LinkKind::Wired, port_identity(3), true);
+            let plan = Plan::new(&config, LinkKind::Wired, port_identity(3), true, TAI);
             assert_eq!(plan.clock.priority1, 100, "{profile:?}");
         }
     }
@@ -3493,7 +3664,7 @@ mod tests {
         assert_eq!(config.serve, Serve::ByQuality);
         assert_eq!((config.domain, config.ptp_minor_version), (7, 1));
         assert_eq!(config.profile, PtpProfile::Aes67Media);
-        let plan = Plan::new(&config, LinkKind::Wired, port_identity(3), true);
+        let plan = Plan::new(&config, LinkKind::Wired, port_identity(3), true, TAI);
         assert!(plan.clock.master_capable);
         assert_eq!(plan.clock.domain, 7);
         assert_eq!(
@@ -3513,7 +3684,7 @@ mod tests {
         );
         // The UTC offset as for a clock of last resort.
         assert!(plan.clock.utc_offset_valid);
-        let plan = Plan::new(&config, LinkKind::Wired, port_identity(3), false);
+        let plan = Plan::new(&config, LinkKind::Wired, port_identity(3), false, TAI);
         assert!(!plan.clock.utc_offset_valid);
         // Off a wired link it only follows, says why, and advertises
         // nothing: no leading on Wi-Fi.
@@ -3522,7 +3693,7 @@ mod tests {
             (LinkKind::Unknown, NotServing::UnknownLink),
             (LinkKind::Absent, NotServing::UnknownLink),
         ] {
-            let plan = Plan::new(&config, link, port_identity(3), true);
+            let plan = Plan::new(&config, link, port_identity(3), true, TAI);
             assert!(!plan.clock.master_capable, "{link:?}");
             assert_eq!(plan.refused, Some(why));
             assert_eq!(Advertised::of(&plan.clock), None);
@@ -3537,6 +3708,7 @@ mod tests {
             LinkKind::Wired,
             port_identity(3),
             true,
+            TAI,
         );
         assert_eq!(Advertised::of(&never.clock), None);
         let mut st2059 = ClockConfig::by_quality(0, port_identity(3), false);
@@ -3548,7 +3720,7 @@ mod tests {
     fn serve_if_alone_options_are_last_resort() {
         let config = PtpConfig::serve_if_alone(7);
         assert_eq!(config.serve, Serve::IfAlone);
-        let plan = Plan::new(&config, LinkKind::Wired, port_identity(3), true);
+        let plan = Plan::new(&config, LinkKind::Wired, port_identity(3), true, TAI);
         let last_resort = ClockConfig::last_resort(7, port_identity(3), true);
         assert!(plan.clock.master_capable);
         assert_eq!(plan.clock.domain, 7);
@@ -3558,11 +3730,11 @@ mod tests {
         assert!(plan.clock.utc_offset_valid);
         assert_eq!(plan.refused, None);
         // Not kept to UTC, or serving a time the host gave: not valid.
-        let plan = Plan::new(&config, LinkKind::Wired, port_identity(3), false);
+        let plan = Plan::new(&config, LinkKind::Wired, port_identity(3), false, TAI);
         assert!(!plan.clock.utc_offset_valid);
         let mut given = config;
         given.own_time = Some(ClockModel::fixed(5, 1_000_000_000));
-        let plan = Plan::new(&given, LinkKind::Wired, port_identity(3), true);
+        let plan = Plan::new(&given, LinkKind::Wired, port_identity(3), true, TAI);
         assert!(!plan.clock.utc_offset_valid);
         assert_eq!(plan.own_time.ptp_ns(5), 1_000_000_000);
         // Refused: follows only, and says why.
@@ -3570,7 +3742,7 @@ mod tests {
             (LinkKind::Wireless, NotServing::Wireless),
             (LinkKind::Unknown, NotServing::UnknownLink),
         ] {
-            let plan = Plan::new(&config, link, port_identity(3), true);
+            let plan = Plan::new(&config, link, port_identity(3), true, TAI);
             assert!(!plan.clock.master_capable, "{link:?}");
             assert_eq!(plan.refused, Some(why));
         }
@@ -3579,6 +3751,7 @@ mod tests {
             LinkKind::Unknown,
             port_identity(3),
             false,
+            TAI,
         );
         assert!(!prefer.clock.master_capable);
         assert_eq!(prefer.refused, Some(NotServing::UnknownLink));
@@ -3587,6 +3760,7 @@ mod tests {
             LinkKind::Wired,
             port_identity(3),
             false,
+            TAI,
         );
         assert!(prefer.clock.master_capable);
         assert_eq!((prefer.clock.priority1, prefer.clock.priority2), (100, 128));
@@ -3595,6 +3769,7 @@ mod tests {
             LinkKind::Wired,
             port_identity(3),
             true,
+            TAI,
         );
         assert!(!never.clock.master_capable);
         // Configured so: the clock's own status says it.
@@ -3616,6 +3791,12 @@ mod tests {
         assert_eq!(plan.refused, None);
     }
 
+    /// TAI − UTC known, as on a machine with a current leap second list.
+    const TAI: net::TaiOffset = net::TaiOffset {
+        seconds: 37,
+        known: true,
+    };
+
     fn claim_dir(name: &str) -> std::path::PathBuf {
         let dir =
             std::env::temp_dir().join(format!("anyway-ptp-id-test-{}-{name}", std::process::id()));
@@ -3627,15 +3808,26 @@ mod tests {
     fn a_clock_that_may_serve_takes_the_cards_identity() {
         let dir = claim_dir("modes");
         let card = || Some([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
-        let from_card = ClockIdentity::from_mac([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
-        let (id, stands_in, _claim) = identity_for(None, true, card, &dir);
+        let from_card = identity_claim::identity_in_slot(
+            [0x02, 0x11, 0x22, 0x33, 0x44, 0x55],
+            7,
+            0,
+            identity_claim::install_key().0,
+        );
+        let (id, stands_in, _claim) = identity_for(None, true, card, 7, &dir);
         assert_eq!(id.clock, from_card);
         assert!(!stands_in);
         // One that only follows is never named, and takes one for the run.
-        assert_ne!(identity_for(None, false, card, &dir).0.clock, from_card);
+        assert_ne!(identity_for(None, false, card, 7, &dir).0.clock, from_card);
         let given = ClockIdentity([9; 8]);
-        assert_eq!(identity_for(Some(given), true, card, &dir).0.clock, given);
-        assert_eq!(identity_for(Some(given), false, card, &dir).0.clock, given);
+        assert_eq!(
+            identity_for(Some(given), true, card, 7, &dir).0.clock,
+            given
+        );
+        assert_eq!(
+            identity_for(Some(given), false, card, 7, &dir).0.clock,
+            given
+        );
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -3661,8 +3853,8 @@ mod tests {
     fn two_clocks_on_one_card_never_share_an_identity() {
         let dir = claim_dir("two");
         let card = || Some([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
-        let (one, _, held_one) = identity_for(None, true, card, &dir);
-        let (two, stands_in, held_two) = identity_for(None, true, card, &dir);
+        let (one, _, held_one) = identity_for(None, true, card, 0, &dir);
+        let (two, stands_in, held_two) = identity_for(None, true, card, 0, &dir);
         assert_ne!(one.clock, two.clock);
         // The second is lasting too, so it is not told as made up.
         assert!(!stands_in);
@@ -3676,14 +3868,14 @@ mod tests {
         let none = || None;
         let card = || Some([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
         // Wanted and not to be had: told.
-        assert!(identity_for(None, true, none, &dir).1);
+        assert!(identity_for(None, true, none, 0, &dir).1);
         // Had, given, or not wanted: nothing to tell.
-        assert!(!identity_for(None, true, card, &dir).1);
-        assert!(!identity_for(Some(ClockIdentity([9; 8])), true, none, &dir).1);
-        assert!(!identity_for(None, false, none, &dir).1);
+        assert!(!identity_for(None, true, card, 0, &dir).1);
+        assert!(!identity_for(Some(ClockIdentity([9; 8])), true, none, 0, &dir).1);
+        assert!(!identity_for(None, false, none, 0, &dir).1);
         // Wanted, a card address given, but no slot can be checked: told.
         let missing = dir.join("not-there");
-        assert!(identity_for(None, true, card, &missing).1);
+        assert!(identity_for(None, true, card, 0, &missing).1);
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -3728,6 +3920,7 @@ mod tests {
             LinkKind::Wired,
             port_identity(0x31),
             false,
+            TAI,
         );
         let service = by_hand(plan);
         let clock = &service.clock;
@@ -3804,6 +3997,7 @@ mod tests {
             LinkKind::Wired,
             port_identity(5),
             false,
+            TAI,
         );
         let advertised = Advertised::of(&plan.clock);
         let mut service = by_hand(plan);
@@ -3831,6 +4025,7 @@ mod tests {
             LinkKind::Wired,
             port_identity(5),
             false,
+            TAI,
         );
         let advertised = Advertised::of(&plan.clock);
         let mut service = by_hand(plan);
@@ -3939,6 +4134,7 @@ mod tests {
             LinkKind::Wired,
             port_identity(5),
             false,
+            TAI,
         );
         let service = by_hand(plan);
         let handed = std::cell::Cell::new(0);
@@ -3976,6 +4172,7 @@ mod tests {
             LinkKind::Wired,
             port_identity(5),
             false,
+            TAI,
         );
         let service = by_hand(plan);
         let delay_req = |domain: u8, first_octet: u8| {
@@ -4240,6 +4437,7 @@ mod tests {
             LinkKind::Wired,
             port_identity(5),
             false,
+            TAI,
         );
         let service = by_hand(plan);
         let mut now = 0;
@@ -4299,6 +4497,7 @@ mod tests {
             LinkKind::Wired,
             port_identity(5),
             false,
+            TAI,
         );
         let service = by_hand(plan);
         let (mut now, mut first, mut second) = (0, 0, 0);
@@ -4322,7 +4521,13 @@ mod tests {
             (LinkKind::Wireless, NotServing::Wireless),
             (LinkKind::Absent, NotServing::UnknownLink),
         ] {
-            let plan = Plan::new(&PtpConfig::serve_if_alone(0), link, port_identity(5), false);
+            let plan = Plan::new(
+                &PtpConfig::serve_if_alone(0),
+                link,
+                port_identity(5),
+                false,
+                TAI,
+            );
             let service = by_hand(plan);
             assert_eq!(service.link(), link);
             let mut now = 0;
@@ -4338,6 +4543,7 @@ mod tests {
             LinkKind::Wired,
             port_identity(5),
             false,
+            TAI,
         ));
         assert_eq!(never.status().not_serving, Some(NotServing::FollowOnly));
     }
@@ -4471,15 +4677,18 @@ mod tests {
     }
 
     #[test]
-    fn a_run_unique_identity_is_locally_administered_and_not_a_group() {
+    fn a_run_unique_identity_is_an_eli_on_the_administrator_cid() {
+        let mut seen = std::collections::HashSet::new();
         for _ in 0..64 {
-            let id = identity_for(None, false, || None, &std::env::temp_dir())
+            let id = identity_for(None, false, || None, 0, &std::env::temp_dir())
                 .0
                 .clock
                 .0;
-            assert_eq!(id[0] & 0x03, 0x02, "{id:02x?}");
-            assert_eq!((id[3], id[4]), (0xff, 0xfe));
+            // 3A-A3-F8: locally administered, not a group, the ELI quadrant.
+            assert_eq!(id[..3], [0x3a, 0xa3, 0xf8], "{id:02x?}");
+            seen.insert(id);
         }
+        assert!(seen.len() > 60, "40 random bits a run");
     }
 
     #[test]
@@ -4552,6 +4761,7 @@ mod tests {
             LinkKind::Wired,
             port_identity(0xf0),
             false,
+            TAI,
         ));
         let first = follower
             .try_status_snapshot()
@@ -4601,6 +4811,7 @@ mod tests {
             LinkKind::Wired,
             port_identity(5),
             false,
+            TAI,
         );
         let service = by_hand(plan);
         let before = service.try_status_snapshot().unwrap();

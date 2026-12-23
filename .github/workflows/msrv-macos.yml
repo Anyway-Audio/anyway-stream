@@ -3,16 +3,14 @@
 
 # The MSRV build on macOS, moved out of ci.yml so that a pull request does
 # not queue a second macOS job (GitHub's hosted macOS arm64 runners are
-# short on capacity). It runs on every push to main and every night, so a
-# raise of the MSRV that breaks macOS is found within a day of the merge.
+# short on capacity). It runs once a week and by hand, so a
+# raise of the MSRV that breaks macOS is found within a week of the merge.
 # The Linux MSRV job still runs on every pull request.
 name: MSRV, macOS
 
 on:
-  push:
-    branches: [main]
   schedule:
-    - cron: "41 4 * * *"
+    - cron: "41 4 * * 1"
   workflow_dispatch:
 
 permissions:

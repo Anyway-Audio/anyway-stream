@@ -20,17 +20,31 @@ The crates.io token is never pasted into a terminal log or chat.
    also held a long change list; it is now "The long form, release by
    release" at the end of CHANGELOG.md.) All in one pull request
    (the beta 1 release was one: "Prepare 0.1.0-beta.1", merged as #52).
-3. Merge it with every required check green (see "Branch and tags").
-4. On the merge commit: the checks of "Before publishing", and the
+3. The dry run of the release, before anything is tagged: a run of the
+   workflow "Release" (`release.yml`) on the head of that pull request,
+   started by hand (Actions, "Release", "Run workflow", the pull
+   request's branch), or by the pull request itself when it changes one
+   of the files named under "Binaries". Look at that run, not at the
+   pull request's other checks: every job of it must be green, "Version
+   and tag", each "Build ...", "SHA256SUMS" and each "install.sh on
+   ..."; only "GitHub release" is skipped, as a dry run makes none. A
+   tag cannot be moved, and the release page and the attestations are
+   made by the last job, so a run that fails after the tag leaves a
+   version that can never be released: 0.1.0-beta.8 is one (2026-12-22,
+   its installer test failed on macOS; this step was left out).
+4. Merge it with every required check green (see "Branch and tags").
+   If the merge commit's tree is not the tree the dry run built, run it
+   again on `main`.
+5. On the merge commit: the checks of "Before publishing", and the
    hardware checks.
-5. Publish in dependency order (see "Publish order").
-6. Tag, signed (see "Tags"), and push the tag. The push runs
+6. Publish in dependency order (see "Publish order").
+7. Tag, signed (see "Tags"), and push the tag. The push runs
    `.github/workflows/release.yml`, which builds the `anyway` binaries and
    creates the tag's GitHub release with them (see "Binaries"). Check that
    its run is green.
-7. Verify from crates.io (see "After publishing"), and make the crates'
+8. Verify from crates.io (see "After publishing"), and make the crates'
    checksum file (see "Checksums").
-8. Write the release note on the release page the workflow made: what
+9. Write the release note on the release page the workflow made: what
    changed, the hardware checks run, and the hardware checks not run.
    Paste the crates' checksum lines into the note (a release is immutable
    once published, so nothing can be attached to it afterwards).
@@ -88,6 +102,9 @@ it, with its trusted publisher set; on the workspace's line);
 `anyway-dns` at 0.1.0-beta.4 (beta 6: iOS interface flags; beta 7: its
 dependencies and MSRV only),
 `anyway-card-layout` 0.1.0-alpha.5 and `anyway-card` 0.1.0-alpha.6.
+0.1.0-beta.9 is the first release without the three shared crates:
+`anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge` and
+`anyway-cli` only.
 
 **Since 2026-12-22 `anyway-dns`, `anyway-stream-proto` and
 `anyway-ptp-servo` are released from Anyway Base**
@@ -95,7 +112,7 @@ dependencies and MSRV only),
 line of their own, starting at 0.1.0-beta.8. They are not published from
 this repository any more, and their trusted publishers on crates.io name
 that repository. The crates here require them by an ordinary requirement
-(`"0.1.0-beta.8"`: that version or any later 0.1), never `=`, so a
+(`"0.1.0-beta.9"`: that version or any later 0.1), never `=`, so a
 release of Anyway Base needs no release and no pin change here;
 `Cargo.lock` takes a newer one when `cargo update` or Dependabot moves
 it. A release here needs every Anyway Base version it requires to be on
@@ -104,31 +121,37 @@ crates.io first, and no `[patch]` in any manifest.
 The two Mac crates also differ from the old ones (rename, layout version 2,
 licence), so they take the next alpha numbers, as the project manager ruled.
 
-Not published (`publish = false`): `anyway-bench`, `anyway-card-plugin`,
-`anyway-card-tool`.
+Not published (`publish = false`): `anyway-bench`, `anyway-wincapture`,
+`anyway-card-plugin`, `anyway-card-tool`.
 
 ## Publish order
 
 Each crate is published after every crate it depends on, read from the
 Cargo.toml files:
 
-1. `anyway-stream`: on Anyway Base's `anyway-stream-proto`, `anyway-dns`
-   and `anyway-ptp-servo`, which are on crates.io already (see above).
+1. `anyway-stream`: on Anyway Base's `anyway-stream-proto`, `anyway-dns`,
+   `anyway-ptp-servo`, `anyway-conformance` and `anyway-link-core`, which
+   are on crates.io already (see above).
 2. `anyway-stream-audio`: on `anyway-stream`.
 3. `anyway-card-layout`: on none (from macos-driver/).
 4. `anyway-card`: on `anyway-card-layout` (from macos-driver/).
-8. `anyway-card-bridge`: on `anyway-stream`, and on `anyway-card` on macOS.
-9. `anyway-cli`: on `anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge`,
+5. `anyway-card-bridge`: on `anyway-stream`, and on `anyway-card` on macOS.
+6. `anyway-cli`: on `anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge`,
    and on `anyway-card` on macOS.
 
-Steps 6 and 7 depend on nothing in 1 to 5 and may go first, but must be
-on crates.io before 8. A crate whose version did not change is skipped:
+A crate of Anyway Base that a crate here requires (as `anyway-stream`
+does `anyway-conformance`, and `anyway-link-core` for `anyway link`) is
+no step here: it is published from Anyway Base, and its version must be
+on crates.io before step 1.
+
+Steps 3 and 4 depend on nothing in 1 and 2 and may go first, but must be
+on crates.io before 5. A crate whose version did not change is skipped:
 its pin already names a published version. Cargo resolves every
 dependency, the macOS-only ones included, when it packages a crate on
 Linux, so the bridge and the command cannot be packaged until the
 `anyway-card` they pin is on crates.io. The macos-driver
 crates (`anyway-card-layout`, `anyway-card`) are published from a Mac, and
-steps 7 and 8 are best run there too; 0.1.0-alpha.3 published the Mac crates
+steps 5 and 6 are best run there too; 0.1.0-alpha.3 published the Mac crates
 from Linux with `--no-verify`.
 
 ## The `=` pins
@@ -328,7 +351,8 @@ Existing tags stay as they are: unsigned, immutable.
   `Cargo.toml` on the tagged commit. By hand (Actions, "Release", "Run
   workflow", any branch) it is a **dry run**: the same builds, kept as the
   run's artifacts (`release-<version>` holds everything), and no release.
-  Do a dry run on the release-prep branch before tagging. A pull request
+  The dry run on the release-prep branch before tagging is step 3 of
+  "The order of a release". A pull request
   that changes `release.yml`, `scripts/install.sh` or
   `scripts/third-party-notices.py` runs the same dry run by itself.
 - **What:** `cargo build --release --locked -p anyway-cli` for
@@ -365,7 +389,11 @@ Existing tags stay as they are: unsigned, immutable.
   be active before a release is tagged.
 - **Pinned:** the Rust toolchain (`RUST_TOOLCHAIN` in `release.yml`; move
   it in a pull request, whose dry run builds with it), the macOS runner
-  (`macos-26`) and the Linux ones (`ubuntu-22.04`) by image version, the
+  (`MAC_BUILD_RUNNER` in `release.yml`: `macos-26-intel` since 2026-12-22, when GitHub
+  started hardly any Apple silicon Mac; `macos-26` in that one line goes back to building
+  on an Apple silicon one. An Intel Mac of GitHub's
+  builds for Apple silicon across, and the command is run by the job "install.sh on ..." on
+  an Apple silicon Mac that only tests, `MAC_TEST_RUNNER_FOR_INTEL_BUILD`) and the Linux ones (`ubuntu-22.04`) by image version, the
   actions by commit, the crates by `Cargo.lock`. Each archive's SHA-256 and
   `SHA256SUMS`'s own pass from job to job as job outputs and are compared
   with the files. Not pinned: the tools on GitHub's runner images, and the
@@ -377,7 +405,7 @@ Existing tags stay as they are: unsigned, immutable.
 - **Release:** if the tag has no release yet, the workflow creates it,
   titled with the version, marked a pre-release when the version has a
   pre-release part (`-alpha.N`, `-beta.N`, `-rc.N`), with a short note
-  pointing at the CHANGELOG; the maintainer then edits the note (step 8).
+  pointing at the CHANGELOG; the maintainer then edits the note (step 9).
   If a release was made by hand first, the files are added to it; a file
   of the same name already there makes the step fail rather than be
   replaced. Only this job has write access (`contents: write`), and no
@@ -443,6 +471,11 @@ trades it for a crates.io token that lasts 30 minutes and is revoked when
 the job ends, and `cargo publish` uses it as `CARGO_REGISTRY_TOKEN`. No
 long-lived token is stored in GitHub. Sources: https://crates.io/docs/trusted-publishing and
 https://blog.rust-lang.org/2025/07/11/crates-io-development-update-2025-07/.
+
+Its input `mac_runner` chooses the Mac, from two of GitHub's own: `macos-latest`, or
+`macos-26-intel` when GitHub starts no Apple silicon Mac for the run. On the Intel Mac the
+crates are built for Apple silicon (`--target aarch64-apple-darwin`); a dry run there builds
+them that way in the check job, before anything is approved.
 
 What fits and what does not:
 

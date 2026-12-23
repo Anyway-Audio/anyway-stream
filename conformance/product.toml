@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Chase Fiore
+
+# Which product the facts beside this file are for. The statements made
+# from them are in docs/conformance (docs/conformance/README.md); how to
+# make them again is in crates/anyway-stream/tests/conformance_statement.rs.
+product = "stream"
+name = "Anyway Stream"
+version = "0.1.0-beta.9"
+setting = "--conformance"

@@ -48,7 +48,7 @@ name = "rt_no_alloc"
 required-features = ["test-hooks"]
 
 [dependencies]
-anyway-stream = { path = "../anyway-stream", version = "=0.1.0-beta.7" }
+anyway-stream = { path = "../anyway-stream", version = "=0.1.0-beta.9" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
