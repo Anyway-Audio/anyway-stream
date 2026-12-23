@@ -112,7 +112,8 @@ struct Sending {
 /// its announcement every 100 ms, on the loopback interface.
 struct Sender {
     state: Arc<Mutex<Sending>>,
-    /// Packets sent.
+    /// Packets sent; only the tests with a faked sleep read it.
+    #[cfg_attr(not(feature = "test-hooks"), expect(dead_code))]
     sent: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
