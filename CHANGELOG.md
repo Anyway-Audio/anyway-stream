@@ -30,6 +30,9 @@ under them and stay as written.
 - `anyway-stream-audio`: a feed reads and resamples only the stream channels
   its map plays, and takes memory for these only; what is heard is the same,
   bit for bit. `RingReader::of_channels` is a reader of some channels.
+- `discovery::DirectoryLimits`, with `Directory::set_limits` and
+  `Browser::limit_announcements`: a program with little memory holds fewer
+  SAP sessions than the 1,024 (and 4 MiB) that stay the default.
 - Every stream played at the same rates reads one resampling table: 256 KiB
   less for each stream after the first.
 
