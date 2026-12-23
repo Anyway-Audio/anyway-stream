@@ -451,9 +451,8 @@ impl RingChannels {
     /// loss. The others are not touched. A channel let go of is silence at
     /// once, so let go of it only when it is played no more. Its memory
     /// goes to a channel added in the same call, or is freed before this
-    /// returns. Where a thread is at it for 5 ms it stays, counted in
-    /// [`RingChannels::bytes`], until the next call: for good if none
-    /// comes, so call again with the same channels to have it freed. The
+    /// returns. Where a thread is at it for 5 ms it stays until the next
+    /// call, or until [`RingChannels::bytes`] is read. The
     /// 5 ms are for each such channel, one after another: a call takes
     /// microseconds to a few milliseconds, and longer on a machine so busy
     /// that threads wait in the middle of a copy.
@@ -555,19 +554,37 @@ impl RingChannels {
             let at = at.and_then(|at| u16::try_from(at).ok()).unwrap_or(NO_LANE);
             shared.lane_of[channel].store(at, ORDER);
         }
-        for lane in &shared.lanes {
+        self.free_left_over(TRIES);
+        Ok(())
+    }
+
+    /// Frees the memory of lanes that are nobody's, where no thread is at
+    /// it. Only with [`Shared::asked`] held: a lane's owner is set under it.
+    fn free_left_over(&self, tries: u32) {
+        for lane in &self.shared.lanes {
             if channel_of(lane.owner.load(ORDER)).is_none() && lane.words().is_some() {
                 // Freed here, once the lock is let go of.
-                drop(lane.swap(None, TRIES));
+                drop(lane.swap(None, tries));
             }
         }
-        Ok(())
     }
 
     /// What the ring takes now, in bytes, of what [`buffer_bytes`] counts
     /// for the whole program: the marks of its frames, and the memory of
-    /// each lane that has some, a channel's or one not yet freed.
+    /// each lane that has some, a channel's or one not yet freed. What could
+    /// not be freed when its channel was let go of is tried again here,
+    /// once and without waiting: read now and then, nothing stays for good.
+    /// Not for an audio thread, since it may free.
     pub fn bytes(&self) -> usize {
+        let asked = match self.shared.asked.try_lock() {
+            Ok(asked) => Some(asked),
+            Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        };
+        if asked.is_some() {
+            self.free_left_over(1);
+        }
+        drop(asked);
         let lanes = self.shared.lanes.iter();
         let words = lanes.filter_map(Lane::words).map(|words| words.len());
         let marks = self.shared.written.len() * size_of::<AtomicU64>();
@@ -2190,7 +2207,8 @@ mod tests {
         });
         assert_eq!(heard(&mut reader, 0, 48, 0), [0.0; 48]);
         assert_eq!(with_memory(&channels), 1);
-        channels.set(ChannelSet::NONE).unwrap();
+        // Reading what it takes frees it too.
+        assert_eq!(channels.bytes(), 256 * 8);
         assert_eq!(with_memory(&channels), 0);
         // The same for the writer.
         channels.set(ChannelSet::of([0, 1])).unwrap();

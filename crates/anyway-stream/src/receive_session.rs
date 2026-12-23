@@ -2909,7 +2909,9 @@ impl ReceiveSession {
     }
 
     /// What the stream's receive buffer takes now, in bytes, of what
-    /// [`crate::ring::buffer_bytes`] counts for the whole program.
+    /// [`crate::ring::buffer_bytes`] counts for the whole program. Not for an
+    /// audio thread: memory of channels let go of that a thread was at then
+    /// is freed here.
     pub fn buffer_bytes(&self) -> usize {
         self.channels.bytes()
     }
