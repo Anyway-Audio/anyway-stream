@@ -102,14 +102,11 @@ well: `docs/how-it-works.md`. The figures are simulated.
 - **Fixed: "locked" with nothing said while wrong**, by the estimated error
   below.
 - Without fresh answers to Delay_Reqs, and on peer-to-peer ports, the time is
-  what it was. The lock is claimed and withdrawn as before in every case.
+  what it was. The lock is claimed and withdrawn exactly as before.
 - A correction of more than 20 µs goes out at 500 ppm at most, not at once, and
   is not in the rate of the clock given.
-- A clock that takes over from its master goes on within 5 ppm of the median of
-  the rates it measured in the two minutes before, not at that of a line
-  through a step or a slew.
-- A Delay_Req may be sent early, once between two that are due. The mean
-  interval stays the master's.
+- A clock that takes over from its master soon after a step of the master's no
+  longer serves at the rate of a line through that step.
 - **Added:** the estimated error of the time followed:
   `Status::time_error_ns`, `ClockStatus::time_error_ns`,
   `StatusSnapshot::time_error_ns`, `ClockSource::time_error_ns`,

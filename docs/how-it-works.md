@@ -239,9 +239,7 @@ bounded instead:
 
 Without an answer to a Delay_Req for three of their intervals the time is the
 first line's alone, and always so on a peer-to-peer port, which measures no
-delay to the master. A Delay_Req is sent early when the Syncs show that
-something changes, once between two that are due, at a random moment of a Sync
-interval so that the followers of one master do not ask together.
+delay to the master.
 
 A correction of more than 20 µs goes out bit by bit, so that the time never
 runs more than 500 ppm from the rate of the first line: 0.1 ms in 0.2 s. That
@@ -250,12 +248,14 @@ ns against the one before; a sender whose time jumped by 0.5 ms would send
 four such packets at once, or none for as long. The correction is in the time
 and never in the rate the clock states: what goes on by the last time it was
 given, as a sender without a lock does, does not run on at a correction's
-rate. Nor does a clock that takes over from its master: it goes on at the
-rate of the first line, and within 5 ppm of the median of those of the two
-minutes before.
+rate. A clock that takes over from its master goes on at the rate of the first
+line, but where the refined line and the median of the rates of the two minutes
+before agree against it, as after a step of the master's.
 
 What it gains, and where not. Simulated, at 8 Syncs and a Delay_Req a second
-unless said; the largest error and the RMS, in µs:
+unless said; the largest error and the RMS, in µs (measured while a Delay_Req was also
+sent early when something changed; that is gone, and these are not measured
+again):
 
 | | by the line through all | now | gain |
 |---|---|---|---|
@@ -276,6 +276,22 @@ unless said; the largest error and the RMS, in µs:
 A faster master is proved by its Syncs, a slower one only by Delay_Reqs, so
 how often the master lets its followers ask decides that.
 
+On a network of namespaces with real packets, `anyway ptp sys`, three rounds of
+300 s; the median and the 99th percentile, in µs. The machine was busy with
+other work (load average 3 to 36), so the 99th percentiles are rough. Measured
+before that change too.
+
+| | 0.1.0-beta.9 | now |
+|---|---|---|
+| quiet | 2.0, 10.8 | 3.0, 7.4 |
+| random delays | 21, 41 | 4.6, 14 |
+| loaded 100 Mbit/s links | 157, 234 | 19, 195 |
+| 10 % of the packets lost | 4.1, 11.0 | 6.7, 10.5 |
+| a master slewed by 179 ppm, at worst | 1950 | 1890 |
+
+Bad moments under load stay nearly as bad. And it takes longer to settle in some
+cases: with random delays to within 100 µs in 18 s, 12 before.
+
 It costs processor time: on a busy laptop at 8 Syncs a second the whole
 process took 4.1 ms a second, and 2.9 to 3.2 without this.
 
@@ -287,7 +303,11 @@ every shape; Syncs and answers lost; Follow_Ups stamped late) the largest
 error never broke it, and the RMS in three, by 1.1 to 1.3 µs. Of 6000 used
 while it was made, one broke it by 2 µs and one in the RMS, by 9.
 
-In all five the first line was nearer by chance: two of its errors were
+A run of Syncs stamped late, all of the latest four and more, gets through: in
+18 of 4500 worlds made to find such faults, each with seven or more in a row, up
+to 154 µs against 9. And a path that got 304 µs shorter, once: 246 against 165.
+
+In the five named before those, the first line was nearer by chance: two of its errors were
 against each other. In the first of the 6000 the queues had it 413 µs early
 when the master's time stepped back by 1330, which left it 916 off; the time
 given was under 100 off before the step, and so 1213 after it. In the four
