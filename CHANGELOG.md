@@ -40,9 +40,16 @@ a DNS server; browsing by multicast DNS is not concerned).
   address the number was not looked at. Somebody who could send packets in
   the DNS server's name and guess the port could so put sessions, and the
   address their description is fetched from, into the list.
-- Each question has a random number now, and an answer is taken once, within
-  6 s, by that number and the question it repeats, and only from the server
-  that was asked, as before. DNSSEC is not checked.
+- Each question has a random number now, and goes out from a port of its own.
+  An answer is taken once, within 2 s (3 s over TCP), by that number and the
+  question it repeats, and only from the server that was asked, as before.
+- An answer is believed about what was asked and nothing else. One about a
+  session could say where another is, or add one that the list does not have.
+  What a server adds of its own accord is asked for now.
+- One question about a name is open at a time, and at most 16 in all; one
+  that is not answered is asked again after 2 s, 1 s before.
+- DNSSEC is not checked: somebody who sees the questions can still forge the
+  answers.
 
 ### Fixed: old audio after a restart
 
