@@ -13,6 +13,19 @@ under them and stay as written.
 
 ## Unreleased
 
+### Changed: the sends of `anyway card` are stamped when they are sent
+
+`anyway-card-bridge` and the `anyway` command (the Mac's sound card, and
+PipeWire's through the bridge).
+
+- **Changed: each packet a card's send carries has the time it is sent.** It
+  had the time the card's output was taken, 3 ms before on the Mac's card
+  (7 ms on a PipeWire card with 5 ms cycles), and so arrived 4 ms after its
+  timestamp: past the 2 ms a Dante device in AES67 mode has. It is a packet
+  time (1 ms) now, measured on loopback. A receiver timed by PTP plays such
+  a send that much later than before. **Not yet run on a Mac, nor tried
+  with a Dante device.**
+
 ### Added: captured audio stamped when it is sent, and a session's origin
 
 `anyway-stream`. Nothing changes unless it is asked for.

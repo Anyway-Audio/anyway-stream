@@ -34,8 +34,8 @@ use crate::main_thread::{
     lock_wait, ptp_to_start, start_clock, wait_for_lock, Main, Network, Session, Told, Waited,
 };
 use crate::rt::{
-    queue_sizes, run_engine, send_behind, take_peak, Clock, Engine, HandBack, HostReceive,
-    Returned, SendSlot, Sending, Shared,
+    queue_sizes, run_engine, take_peak, Clock, Engine, HandBack, HostReceive, Returned, SendSlot,
+    Sending, Shared,
 };
 use crate::rules::{
     noisy_jitter, settle_why, CardClock, CardFormat, MatchRefusal, SettleTimer, Stopped,
@@ -1592,14 +1592,9 @@ where
     }
 
     /// What the main thread takes from the card as the real-time thread
-    /// last saw it: its channels, and what a send's primed packet is
-    /// stamped by.
+    /// last saw it: its channels.
     fn read_card(&mut self) {
         self.main.card_channels = self.shared.channels();
-        self.main.send_behind = send_behind(
-            self.shared.output_lag.load(Ordering::Relaxed),
-            self.main.format,
-        );
     }
 
     fn reply<T>(&mut self, answer: Sender<Result<T, BridgeError>>, result: Result<T, BridgeError>) {
@@ -2837,7 +2832,6 @@ mod tests {
                 .any(|e| matches!(e, Event::CardStale | Event::Reattached)),
             "{events:?}"
         );
-        // A send primed from now on is stamped by the new lag.
         assert_eq!(bridge.shared.output_lag.load(Ordering::Relaxed), 240);
         assert_eq!(bridge.stop(), Ok(()));
     }

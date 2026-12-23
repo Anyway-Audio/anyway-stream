@@ -163,9 +163,8 @@ stamped as sent is that delay apart.
 
 `send --input` stamps the capture time. `send --card` (Linux) stamps the
 time of sending: it runs its card on the network's clock and sends what
-the card has just been given. So does a tone. The Mac's sound card
-(`card`) stamps its sends 3 ms before they are sent, so they arrive 4 ms
-after their timestamps.
+the card has just been given. So does a tone, and so do the sends of the
+Mac's sound card (`card`), whose audio left the program 3 ms before.
 
 A Dante adapter has played a stream sent from Linux, clean, with a peak
 latency of 1.3 ms in Dante Controller. No captured input has been tried
