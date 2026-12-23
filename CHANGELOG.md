@@ -52,6 +52,18 @@ under them and stay as written.
   `aes67.announce-timeout` still switch together. A mix of them is refused
   with the two settings that work.
 
+### Fixed: the UTC offset of a clock that took over, at a leap second
+
+- A clock that carried on the time of a master it had followed kept
+  announcing that master's currentUtcOffset for good, so after a leap second
+  devices that show UTC by it were 1 s off (PTP time and audio were not).
+  The offset now changes when the host's known one does, and at the midnight
+  for which the master had announced a leap second, which the clock then
+  announces too (leap59, leap61). A host that knows another offset than the
+  master gave does not replace it: `PtpEvent::UtcOffsetDisputed` says so
+  once, and the offset is not announced as valid.
+- **Added:** `OrdinaryClock::set_known_utc_offset`.
+
 ### Fixed: links in the documents
 
 - `docs/COMMAND.md` and `anyway --help` pointed to
