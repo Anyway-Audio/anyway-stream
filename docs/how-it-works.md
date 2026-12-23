@@ -319,11 +319,14 @@ takes whole. Where the interface takes less (its MTU; a VPN's is often
 1,420) `send` and `card` warn, with what would fit, and the system sends
 each packet in fragments. With `--conformance strict` (or `st2110-10=strict`,
 or `SendConfig::fragments` off) the send is refused, as SMPTE ST 2110-10
-clause 6.3 asks; and on Linux it stops when a router says that a later link
-does not take its packets (tested over a router of 1,400 bytes in network
-namespaces, `scripts/path-mtu.sh`). Such a message is believed only when it
-quotes a packet of the stream sent in the last 2 s, by its RTP header, for
-anyone can send one; a router that quotes less stops nothing.
+clause 6.3 asks, and no router cuts its packets either (DF; Linux and
+Windows).
+
+On Linux the size of a stream's packets goes by its own interface alone. What
+the network says of a later link (ICMP type 3, code 4) is not believed, since
+anyone can send that: forged ones neither stop a stream nor have it sent in
+fragments (`scripts/path-mtu.sh`). AES67-2023 6.1.2 says a sender should stop
+at one; this one does not, on purpose. macOS and Windows have not been tried.
 
 The default departs from AES67-2023 clause 7.5 (`aes67.late-burst`; a sender's packets within 17
 packet times of their time, 17 ms at most), which a computer without

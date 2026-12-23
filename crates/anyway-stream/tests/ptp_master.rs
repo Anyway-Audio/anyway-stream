@@ -1033,14 +1033,105 @@ fn under_the_annex_a_defaults_a_follower_locks_and_loses_the_master_after_3_to_4
 #[test]
 #[ignore = "two processes serving PTP on loopback; set ANYWAY_STREAM_PTP_TESTS=1 and pass --ignored"]
 fn every_level_is_sent_and_received_exact_when_timed_by_st_2059_2_ptp() {
-    use anyway_stream::clock::MediaClock;
-    use anyway_stream::proto::sdp::{RefClock, Sdp};
-    use anyway_stream::receive_session::{ReceiveOptions, ReceiveSession, Timing};
-    use anyway_stream::send_session::{self, PacketSource, SendConfig, SendSession};
+    use anyway_stream::proto::pcm::Encoding::L24;
     if !enabled() {
         return;
     }
-    let base = 41990;
+    // (level, encoding, rate, packet time, channel counts)
+    let corners = [
+        ("A", L24, 48_000, 1000, [1, 8]),
+        ("AX", L24, 96_000, 1000, [1, 4]),
+        ("B", L24, 48_000, 125, [1, 8]),
+        ("BX", L24, 96_000, 125, [1, 8]),
+        ("C", L24, 48_000, 125, [9, 64]),
+        ("CX", L24, 96_000, 125, [9, 32]),
+    ];
+    exact_when_timed_by_st_2059_2_ptp(41990, 231, &corners, Twist::None);
+}
+
+/// SMPTE ST 2110-31, timed by PTP as the levels of ST 2110-30 above are:
+/// AM824 at level A's 48 kHz and 1 ms and at level AX's other rates, with
+/// two subframe sequences and with the most of the row.
+#[test]
+#[ignore = "two processes serving PTP on loopback; set ANYWAY_STREAM_PTP_TESTS=1 and pass --ignored"]
+fn am824_is_sent_and_received_exact_when_timed_by_st_2059_2_ptp() {
+    use anyway_stream::proto::pcm::Encoding::Am824;
+    if !enabled() {
+        return;
+    }
+    let corners = [
+        ("A of ST 2110-31", Am824, 48_000, 1000, [2, 6]),
+        ("AX of ST 2110-31", Am824, 44_100, 1000, [2, 6]),
+        ("AX of ST 2110-31", Am824, 96_000, 1000, [2, 2]),
+        ("A and AX of ST 2110-31", Am824, 48_000, 1000, [4, 4]),
+        ("AX of ST 2110-31", Am824, 44_100, 1000, [4, 4]),
+        ("B of ST 2110-31", Am824, 48_000, 125, [2, 8]),
+        ("BX of ST 2110-31", Am824, 44_100, 125, [2, 8]),
+        ("BX of ST 2110-31", Am824, 96_000, 125, [2, 4]),
+        ("C of ST 2110-31", Am824, 48_000, 125, [10, 60]),
+        ("CX of ST 2110-31", Am824, 44_100, 125, [10, 60]),
+        ("CX of ST 2110-31", Am824, 96_000, 125, [6, 30]),
+    ];
+    exact_when_timed_by_st_2059_2_ptp(42080, 226, &corners, Twist::None);
+}
+
+/// ST 2110-10 6.2, timed by PTP: RTCP on the stream's port and the next, as
+/// many packets as the media's, disturbs no receiver.
+#[test]
+#[ignore = "two processes serving PTP on loopback; set ANYWAY_STREAM_PTP_TESTS=1 and pass --ignored"]
+fn rtcp_beside_the_media_is_ignored_when_timed_by_ptp() {
+    use anyway_stream::proto::pcm::Encoding::L24;
+    if !enabled() {
+        return;
+    }
+    let corners = [("A", L24, 48_000, 1000, [2, 8])];
+    exact_when_timed_by_st_2059_2_ptp(42100, 225, &corners, Twist::Rtcp);
+}
+
+/// AES67-2023 7.2 (PICS 7.2.0-3), timed by PTP: a description that says
+/// 1 ms of a stream sent in 125 µs packets, and the other way round.
+#[test]
+#[ignore = "two processes serving PTP on loopback; set ANYWAY_STREAM_PTP_TESTS=1 and pass --ignored"]
+fn a_wrong_packet_time_in_the_description_loses_nothing_when_timed_by_ptp() {
+    use anyway_stream::proto::pcm::Encoding::L24;
+    if !enabled() {
+        return;
+    }
+    for (n, (sent_us, said_frames)) in [(125, 48), (1000, 6)].into_iter().enumerate() {
+        let corners = [("wrong ptime", L24, 48_000, sent_us, [2, 8])];
+        let (base, net) = (42110 + 10 * n as u16, 223 + n as u8);
+        exact_when_timed_by_st_2059_2_ptp(base, net, &corners, Twist::Says(said_frames));
+    }
+}
+
+/// What is not as it should be around a stream.
+#[derive(Clone, Copy)]
+enum Twist {
+    None,
+    /// RTCP on the stream's port and the next, beside every packet.
+    Rtcp,
+    /// The description says this many frames a packet.
+    Says(u32),
+}
+
+/// (level, encoding, rate, packet time in microseconds, channel counts)
+type Corner = (
+    &'static str,
+    anyway_stream::proto::pcm::Encoding,
+    u32,
+    u32,
+    [u16; 2],
+);
+
+/// Each of `corners` for a second, sent and received in this process with
+/// both ends timed by one clock that follows a served one under the ST 2059-2
+/// profile (ports from `base`; groups 239.69.`net`.x): see the tests above.
+fn exact_when_timed_by_st_2059_2_ptp(base: u16, net: u8, corners: &[Corner], twist: Twist) {
+    use anyway_stream::clock::MediaClock;
+    use anyway_stream::proto::pcm::Encoding;
+    use anyway_stream::proto::sdp::{RefClock, Sdp};
+    use anyway_stream::receive_session::{ReceiveOptions, ReceiveSession, Timing};
+    use anyway_stream::send_session::{self, PacketSource, SendConfig, SendSession};
     let server = Server::spawn_in(SERVER, base, 180, 127);
     server.wait_serving(15);
     let mut config = PtpConfig::follow(PtpProfile::St2059_2.default_domain());
@@ -1081,34 +1172,29 @@ fn every_level_is_sent_and_received_exact_when_timed_by_st_2059_2_ptp() {
         value as f32 / 8_388_608.0
     }
 
-    // (level, rate, packet time, channel counts)
-    let corners: [(&str, u32, u32, [u16; 2]); 6] = [
-        ("A", 48_000, 1000, [1, 8]),
-        ("AX", 96_000, 1000, [1, 4]),
-        ("B", 48_000, 125, [1, 8]),
-        ("BX", 96_000, 125, [1, 8]),
-        ("C", 48_000, 125, [9, 64]),
-        ("CX", 96_000, 125, [9, 32]),
-    ];
     let mut group = 0u8;
-    for (level, rate, packet_us, counts) in corners {
+    for &(level, encoding, rate, packet_us, counts) in corners {
         for channels in counts {
             let at = format!("level {level}, {rate} Hz, {packet_us} µs, {channels} ch");
             let frames = send_session::frames_for_packet_time(rate, packet_us).unwrap();
             let mut send = SendConfig::new(format!("level {level}"), channels);
-            send.destination = Some(Ipv4Addr::new(239, 69, 231, group));
+            send.destination = Some(Ipv4Addr::new(239, 69, net, group));
             group += 1;
             send.domain = 127;
+            send.encoding = encoding;
             send.sample_rate = rate;
             send.frames_per_packet = frames;
             let model = follower.clock().expect("locked");
             let mut sender =
                 SendSession::open(Ipv4Addr::LOCALHOST, send, Some(follower.clone()), model)
                     .unwrap_or_else(|e| panic!("{at}: {e}"));
-            let described = Sdp::parse(sender.description())
+            let mut described = Sdp::parse(sender.description())
                 .expect("the SDP parses")
                 .streams()
                 .remove(0);
+            if let Twist::Says(frames) = twist {
+                described.frames_per_packet = frames;
+            }
             assert_eq!(
                 described.ref_clock,
                 RefClock::Ptp {
@@ -1135,10 +1221,36 @@ fn every_level_is_sent_and_received_exact_when_timed_by_st_2059_2_ptp() {
                 next: 0,
                 behind: (i64::MAX, i64::MIN),
             };
+            let rtcp = anyway_stream::net::open_sender(Ipv4Addr::LOCALHOST, 0, 0).unwrap();
+            // The stream's SSRC, off its first packet: with it wherever one
+            // could be read, only the packet type tells RTCP from the media.
+            let (group, port) = (described.destination, described.port);
+            let ear = anyway_stream::net::open_receiver(group, port, Ipv4Addr::LOCALHOST, false);
+            let ear = ear.expect("a second listener");
+            ear.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            while sender.send_next(&mut source).resynced {}
+            let mut heard = [0u8; 2_048];
+            assert!(ear.recv(&mut heard).unwrap() > 12, "{at}");
+            let ssrc = &heard[8..12];
+            // A sender report and a receiver report, a BYE, and one as long
+            // as a packet of two channels.
+            let reports = [(200u8, 6u16), (201, 7), (203, 1), (200, 74)].map(|(kind, words)| {
+                let mut bytes = vec![0x80, kind];
+                bytes.extend(words.to_be_bytes());
+                bytes.extend(ssrc.repeat(usize::from(words)));
+                bytes
+            });
             let until = local_now_ns() + SECOND;
             while local_now_ns() < until {
                 let sent = sender.send_next(&mut source);
                 assert!(!sent.failed, "{at}: {sent:?}");
+                if let Twist::Rtcp = twist {
+                    let report = &reports[sender.sent() as usize % reports.len()];
+                    for port in [described.port, described.port + 1] {
+                        let to = (described.destination, port);
+                        rtcp.send_to(report, to).unwrap();
+                    }
+                }
             }
             let sent = sender.sent();
             let began = mono_ns();
@@ -1146,16 +1258,22 @@ fn every_level_is_sent_and_received_exact_when_timed_by_st_2059_2_ptp() {
                 std::thread::sleep(Duration::from_millis(5));
             }
             let counts = receiver.counts();
+            // An unoptimised build reads 60 subframes of AES3 in about the
+            // 125 µs there are, and loses 1 to 4 % on a busy machine; an
+            // optimised one lost none of 156,000 packets.
+            let slow = cfg!(debug_assertions) && matches!(encoding, Encoding::Am824);
+            let lost_at_most = if slow { sent / 10 } else { sent / 100 };
             assert!(
-                counts.packets * 100 >= sent * 99,
+                counts.packets + lost_at_most >= sent,
                 "{at}: {counts:?}, {sent} sent"
             );
+            // RTCP on its port is refused, one by one, and nothing else is.
+            let refused = match twist {
+                Twist::Rtcp => 0,
+                _ => counts.rejected,
+            };
             assert_eq!(
-                (
-                    counts.rejected,
-                    counts.timestamp_jumps,
-                    counts.sequence_restarts
-                ),
+                (refused, counts.timestamp_jumps, counts.sequence_restarts),
                 (0, 0, 0),
                 "{at}: {counts:?}"
             );
@@ -1204,6 +1322,195 @@ fn every_level_is_sent_and_received_exact_when_timed_by_st_2059_2_ptp() {
     }
 }
 
+/// AES67 7.5 (ST 2110-30 6.2.1), timed by PTP: a receiver holds 20 packet
+/// times, or 20 ms if that is less. The packets are made here, stamped with
+/// the time of the clock the receiver follows. Blocks of 20 packet times go
+/// out last packet first, so the first of a block comes 19 packet times
+/// after the last; then 17 held back and sent at once. All are placed at
+/// 125 µs and at 1 ms: none lost, none too late, the audio bit for bit.
+#[test]
+#[ignore = "two processes serving PTP on loopback; set ANYWAY_STREAM_PTP_TESTS=1 and pass --ignored"]
+fn packets_20_packet_times_out_of_place_are_all_placed_when_timed_by_ptp() {
+    use anyway_stream::proto::pcm::Encoding::L24;
+    if !enabled() {
+        return;
+    }
+    let (base, groups) = (42090, 227);
+    placed_when_timed_by_ptp(base, groups, &[(L24, &[6], true), (L24, &[48], true)]);
+}
+
+/// The same of AM824 (ST 2110-31 5.6), once the stream plays: three blocks
+/// of its channel status come in order first.
+#[test]
+#[ignore = "two processes serving PTP on loopback; set ANYWAY_STREAM_PTP_TESTS=1 and pass --ignored"]
+fn am824_packets_out_of_place_are_all_placed_when_timed_by_ptp() {
+    use anyway_stream::proto::pcm::Encoding::Am824;
+    if !enabled() {
+        return;
+    }
+    placed_when_timed_by_ptp(42130, 222, &[(Am824, &[6], true), (Am824, &[48], true)]);
+}
+
+/// AES67-2023 7.2 (PICS 7.2.0-2), timed by PTP: the packet time changes
+/// from packet to packet, 125 us to 4 ms, and nothing is lost.
+#[test]
+#[ignore = "two processes serving PTP on loopback; set ANYWAY_STREAM_PTP_TESTS=1 and pass --ignored"]
+fn a_change_of_packet_time_loses_nothing_when_timed_by_ptp() {
+    use anyway_stream::proto::pcm::Encoding::L24;
+    if !enabled() {
+        return;
+    }
+    let lengths = &[6, 12, 48, 16, 192];
+    placed_when_timed_by_ptp(42140, 221, &[(L24, lengths, false)]);
+}
+
+/// Each case for some 250 packets at 48 kHz, made here and stamped with the
+/// time of the clock the receiver follows: (encoding, the packets' lengths
+/// in frames, taken in turn, whether out of place as the tests above say).
+/// Ports from `base`; groups 239.69.`net`.x.
+fn placed_when_timed_by_ptp(
+    base: u16,
+    net: u8,
+    cases: &[(anyway_stream::proto::pcm::Encoding, &[u32], bool)],
+) {
+    use anyway_stream::net::open_sender;
+    use anyway_stream::proto::{pcm::Encoding, sdp::RefClock, sdp::StreamInfo};
+    use anyway_stream::receive_session::{ReceiveOptions, ReceiveSession, Timing};
+    use anyway_stream::sender::Packetizer;
+    let server = Server::spawn(SERVER, base, 60);
+    server.wait_serving(15);
+    let follower = Arc::new(start(base, PtpConfig::follow(0), FOLLOWER));
+    wait_locked(&follower, 10).expect("locked within 10 s");
+    for (n, &(encoding, lengths, disorder)) in cases.iter().enumerate() {
+        let at = format!("{encoding:?}, {lengths:?} frames a packet");
+        let info = StreamInfo {
+            name: "out of place".to_string(),
+            origin: Ipv4Addr::LOCALHOST,
+            session_id: 1,
+            session_version: 1,
+            destination: Ipv4Addr::new(239, 69, net, n as u8),
+            port: 5004,
+            ttl: 0,
+            payload_type: 97,
+            encoding,
+            sample_rate: 48_000,
+            channels: 2,
+            frames_per_packet: lengths[0],
+            ref_clock: RefClock::Ptp {
+                grandmaster: ClockIdentity([SERVER; 8]),
+                domain: 0,
+            },
+            media_clock_offset: Some(0),
+            source: None,
+        };
+        let receiver = ReceiveSession::start(
+            Ipv4Addr::LOCALHOST,
+            &info,
+            Some(follower.clone()),
+            ReceiveOptions::default(),
+        )
+        .unwrap_or_else(|e| panic!("{at}: {e}"));
+        assert_eq!(receiver.timing(), &Timing::Ptp, "{at}");
+        let socket = open_sender(Ipv4Addr::LOCALHOST, 0, 0).expect("a sender socket");
+        let frame_now = || {
+            let ptp_ns = follower
+                .clock()
+                .expect("still locked")
+                .ptp_ns(local_now_ns());
+            (i128::from(ptp_ns) * 48_000 / 1_000_000_000) as i64
+        };
+        // AM824 is silent until a block of channel status in order.
+        let (lead, muted) = match encoding {
+            Encoding::Am824 => (3 * 192 / i64::from(lengths[0]), 2 * 192 + lengths[0]),
+            _ => (0, 0),
+        };
+        const BLOCKS: i64 = 10;
+        let held = lead + BLOCKS * 20 + 1..lead + BLOCKS * 20 + 18;
+        // Packet 0's first frame: the present, on a boundary of every length.
+        let first = (frame_now() / 192 + 1) * 192;
+        let value = |frame: i64, c: i64| {
+            let value = (frame + c * 100_003).rem_euclid(1 << 22) as i32 - (1 << 21);
+            value as f32 / 8_388_608.0
+        };
+        let mut packetizer = Packetizer::new(97, encoding, 2, 0x4145_5367, 0);
+        let mut ends = vec![first];
+        let packets: Vec<Vec<u8>> = (0..held.end)
+            .map(|k| {
+                let frames = i64::from(lengths[k as usize % lengths.len()]);
+                let start = ends[k as usize];
+                let audio: Vec<f32> = (start..start + frames)
+                    .flat_map(|frame| [value(frame, 0), value(frame, 1)])
+                    .collect();
+                let mut packet = Vec::new();
+                let _ = packetizer.packet_at(start, start as u32, &audio, &mut packet);
+                ends.push(start + frames);
+                packet
+            })
+            .collect();
+        let send = |k: i64| {
+            socket
+                .send_to(&packets[k as usize], (info.destination, info.port))
+                .expect("sent");
+        };
+        // Until packet `k` is due.
+        let wait = |k: i64| {
+            while frame_now() < ends[k as usize] {
+                std::thread::sleep(Duration::from_micros(100));
+            }
+        };
+        if disorder {
+            for k in 0..=lead {
+                wait(k);
+                send(k);
+            }
+            for block in 0..BLOCKS {
+                let last = lead + (block + 1) * 20;
+                wait(last);
+                for k in (last - 19..=last).rev() {
+                    send(k);
+                }
+            }
+            wait(held.end);
+            held.clone().for_each(&send);
+        } else {
+            for k in 0..held.end {
+                wait(k);
+                send(k);
+            }
+        }
+        let total = held.end as u64;
+        let began = mono_ns();
+        while receiver.counts().packets < total && mono_ns() - began < 5 * SECOND {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let counts = receiver.counts();
+        assert_eq!(counts.packets, total, "{at}: {counts:?}");
+        assert_eq!(
+            (
+                counts.lost,
+                counts.rejected,
+                counts.too_late,
+                counts.duplicates
+            ),
+            (0, 0, 0, 0),
+            "{at}: {counts:?}"
+        );
+        if disorder {
+            assert!(counts.reordered >= BLOCKS as u64 * 19, "{at}: {counts:?}");
+        }
+        let mut audio = vec![0f32; (ends[held.end as usize] - first) as usize * 2];
+        receiver.reader().read(first as u32, &mut audio);
+        for (i, samples) in audio.as_chunks::<2>().0.iter().enumerate() {
+            for (c, sample) in samples.iter().enumerate() {
+                let want = value(first + i as i64, c as i64);
+                if i >= muted as usize {
+                    assert_eq!(*sample, want, "{at}: frame {i} channel {c}");
+                }
+            }
+        }
+    }
+}
+
 /// SMPTE ST 2110-10 clause 8.2, end to end: a sender following, under the
 /// ST 2059-2 profile, a grandmaster whose Announce says its time is
 /// traceable (PTP timescale, timeTraceable, accuracy 100 ns) describes the
@@ -1217,7 +1524,7 @@ fn a_live_sender_says_traceable_time_while_its_grandmaster_does_on_both_legs() {
     if !enabled() {
         return;
     }
-    let base = 42010;
+    let base = 42060;
     // Traceable for its first 30 s, longer than the waits before the
     // first check (15 s serving, 10 s lock, 5 s) on a slow runner.
     let server = Server::spawn_traceable(SERVER, base, 90, 127, 30);
@@ -1313,7 +1620,7 @@ fn a_clock_with_an_allow_list_does_not_follow_an_unlisted_master_until_the_list_
     if !enabled() {
         return;
     }
-    let base = 42050;
+    let base = 42070;
     // The child serves, with the better identity.
     let server = Server::spawn(SERVER, base, 40);
     server.wait_serving(15);

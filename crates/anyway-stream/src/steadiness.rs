@@ -323,6 +323,34 @@ mod tests {
         );
     }
 
+    /// IEEE 1588-2019 I.3.2 and ST 2059-2 6.5.4: the variance is over 1 s,
+    /// whatever the Sync rate. A time error that swings by A either way with
+    /// a period of T gives second differences of 4 A (so 16/6 A squared)
+    /// where half of T is the averaging time, and of 0 where T is.
+    #[test]
+    fn the_variance_is_over_one_second() {
+        let a = 1_000i64;
+        for syncs_a_second in [1, 8, 128] {
+            let step = 1_000_000_000 / syncs_a_second;
+            for (period_s, squares) in [(2, 16.0 / 6.0), (1, 0.0)] {
+                let mut residuals = Residuals::default();
+                for k in 0..100 * syncs_a_second {
+                    let at = k * step;
+                    let half = at * 2 / (period_s * 1_000_000_000);
+                    let y = if half % 2 == 0 { a } else { -a };
+                    // As far from the fit as nothing: the other term is out.
+                    residuals.add(at, y, 0);
+                }
+                let variance = residuals.variance_s2().unwrap() * 1e18;
+                let want = squares * (a * a) as f64;
+                assert!(
+                    (variance - want).abs() <= 0.01 * (a * a) as f64,
+                    "{syncs_a_second} a second, period {period_s} s: {variance}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn nothing_is_stated_until_measured_and_small_changes_are_held() {
         let mut reported = Reported::default();

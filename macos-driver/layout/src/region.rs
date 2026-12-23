@@ -14,15 +14,18 @@
 
 use std::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
 
-/// Version 2 came with the rename to Anyway Card (the region is now
-/// `/anyway-card`): a program of the first version meets no region at all,
-/// and one that finds a region of the other version says to reinstall.
-pub const LAYOUT_VERSION: u32 = 2;
+/// Version 2 came with the rename to Anyway Card (the region was
+/// `/anyway-card`). Version 3 came with private access: the memory has a
+/// new secret name each time it is made, given only to the console user's
+/// programs through the device property `pdAc` (see `access.rs`), and
+/// a region can be revoked. A program of an older version finds no
+/// region under the old name; a newer program asks an older plug-in for
+/// `pdAc`, is told there is no such property, and says to update.
+pub const LAYOUT_VERSION: u32 = 3;
 pub const SAMPLE_RATE: u32 = 48_000;
 pub const RING_FRAMES: usize = 8_192;
 pub const MAX_CHANNELS: u32 = 256;
 pub const MIN_CHANNELS: u32 = 2;
-pub const SHM_NAME: &str = "/anyway-card";
 
 pub(crate) const HEADER_BYTES: usize = 16_384;
 /// f32 sample slots in one ring.
@@ -35,6 +38,8 @@ pub const REGION_BYTES: usize = HEADER_BYTES + 2 * RING_BYTES;
 
 /// "PRDSOCRD" as a little-endian u64; written last by `init`.
 const MARK: u64 = u64::from_le_bytes(*b"PRDSOCRD");
+/// "PRDSRVKD": the mark of a region the plug-in withdrew (`revoke`).
+const REVOKED: u64 = u64::from_le_bytes(*b"PRDSRVKD");
 
 #[repr(C, align(64))]
 pub(crate) struct Header {
@@ -85,6 +90,9 @@ pub enum OpenError {
     NotACard,
     /// The region was written with a different layout version.
     Version { found: u32, expected: u32 },
+    /// The plug-in withdrew this memory (it made new memory under a new
+    /// name, as when another user came to the Mac's screen).
+    Revoked,
 }
 
 /// A view of the shared region. It does not own the memory.
@@ -143,8 +151,10 @@ impl Region {
     pub unsafe fn open(ptr: *mut u8) -> Result<Region, OpenError> {
         let r = Region { ptr };
         let h = r.header();
-        if h.mark.load(Ordering::Acquire) != MARK {
-            return Err(OpenError::NotACard);
+        match h.mark.load(Ordering::Acquire) {
+            MARK => {}
+            REVOKED => return Err(OpenError::Revoked),
+            _ => return Err(OpenError::NotACard),
         }
         let found = h.version.load(Ordering::Relaxed);
         if found != LAYOUT_VERSION {
@@ -166,6 +176,26 @@ impl Region {
     /// for as long as the returned value or any copy of it is used.
     pub unsafe fn from_init(ptr: *mut u8) -> Region {
         Region { ptr }
+    }
+
+    /// Withdraws the region: its mark says revoked, its instance changes,
+    /// its owner and clock target go and its channel counts read as being
+    /// changed, so every check an attached program makes says the card
+    /// changed. Only the plug-in calls this, on memory it stops using.
+    pub fn revoke(&self) {
+        let h = self.header();
+        h.mark.store(REVOKED, Ordering::Release);
+        let g = h.generation.load(Ordering::Relaxed);
+        h.generation.store(g | 1, Ordering::Release);
+        h.instance.fetch_xor(u64::MAX, Ordering::AcqRel);
+        h.owner.store(0, Ordering::Release);
+        self.clear_target();
+        fence(Ordering::SeqCst);
+    }
+
+    /// True once the plug-in withdrew the region.
+    pub fn revoked(&self) -> bool {
+        self.header().mark.load(Ordering::Acquire) == REVOKED
     }
 
     pub fn generation(&self) -> u32 {
@@ -292,9 +322,29 @@ mod tests {
             unsafe { Region::open(b.0) }.err(),
             Some(OpenError::Version {
                 found: 1,
-                expected: 2
+                expected: LAYOUT_VERSION
             })
         );
+    }
+
+    #[test]
+    fn this_layout_is_version_3() {
+        assert_eq!(LAYOUT_VERSION, 3);
+    }
+
+    #[test]
+    fn a_revoked_region_says_so_and_does_not_open() {
+        let b = Buf::new();
+        let r = unsafe { Region::init(b.0, 2, 2, 7) };
+        assert!(!r.revoked());
+        r.claim(100, 1, 24e6, |_| true).unwrap();
+        r.revoke();
+        assert!(r.revoked());
+        assert_eq!(unsafe { Region::open(b.0) }.err(), Some(OpenError::Revoked));
+        // Every check an attached program makes now says it changed.
+        assert_ne!(r.instance(), 7);
+        assert_eq!(r.owner(), None);
+        assert_eq!(r.channels(), None);
     }
 
     #[test]

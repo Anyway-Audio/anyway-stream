@@ -197,13 +197,14 @@ fn peer_child() {
                 server = None;
                 "ok".to_string()
             }
-            what @ ("send" | "send largest") => {
+            what @ ("send" | "send largest" | "send largest whole") => {
                 let mut config = SendConfig::new("wire marking test", 2);
                 config.destination = Some(MEDIA_GROUP);
-                if what == "send largest" {
+                if what != "send" {
                     // 1,440 bytes of audio, the most this library sends.
                     config.channels = 80;
                     config.frames_per_packet = 6;
+                    config.fragments = what == "send largest";
                 }
                 let channels = usize::from(config.channels);
                 let model = ClockModel::fixed(net::local_now_ns(), net::system_tai_ns());
@@ -648,6 +649,13 @@ fn ptp_media_and_discovery_carry_the_dscp_of_aes67_table_1_on_the_wire() {
     all_marked("Sync", &from(a, ptp::SYNC), EF);
     all_marked("Follow_Up", &from(a, ptp::FOLLOW_UP), EF);
     all_marked("Delay_Req", &from(b, ptp::DELAY_REQ), EF);
+    // To PTP's group, never to the leader's own address (SMPTE ST 2059-2
+    // 6.10.2, IEEE 1588-2019 9.5.11.1).
+    let asked = from(b, ptp::DELAY_REQ);
+    assert!(
+        asked.iter().all(|p| p.destination == ptp::MULTICAST),
+        "a Delay_Req that is not multicast"
+    );
     all_marked("Delay_Resp", &from(a, ptp::DELAY_RESP), EF);
     // "All other IEEE 1588 messages": best effort.
     all_marked("management answer", &from(a, ptp::MANAGEMENT), DF);
@@ -678,6 +686,11 @@ fn ptp_media_and_discovery_carry_the_dscp_of_aes67_table_1_on_the_wire() {
         all_ptp.iter().all(|p| p.ttl == 1),
         "a PTP time to live over 1"
     );
+    // IEEE 1588-2019 C.6: no IPv4 options.
+    assert!(
+        all_ptp.iter().all(|p| p.options.is_empty()),
+        "a PTP datagram with IPv4 options"
+    );
     drop(follower);
     peer.tell("stop");
 
@@ -707,21 +720,26 @@ fn ptp_media_and_discovery_carry_the_dscp_of_aes67_table_1_on_the_wire() {
 
 /// AES67-2023 6.1 (6.1-3) and ST 2110-10 6.3, on the wire: the largest
 /// media packet this library sends leaves an interface of the usual 1,500
-/// bytes whole, with DF set (Linux sets it; this library leaves it so).
+/// bytes whole; with DF set when fragments are not allowed, so that no
+/// router cuts it either.
 #[test]
 #[ignore = "needs a veth pair across two namespaces: scripts/wire-marking.sh"]
-fn the_largest_media_packet_leaves_whole_with_df_set() {
+fn the_largest_media_packet_leaves_whole_and_with_df_under_strict() {
     let Some((a, b, _pair)) = pair() else { return };
     let member = net::open_receiver(MEDIA_GROUP, 5004, b, false).unwrap();
     let capture = Capture::start(b);
     let mut peer = Peer::start();
-    peer.tell("send largest");
-    std::thread::sleep(Duration::from_millis(200));
-    let media = capture.all(|p| p.source == a && p.destination == MEDIA_GROUP);
-    assert!(media.len() > 10_000, "{} packets", media.len());
-    for packet in &media {
-        assert_eq!(packet.length, 1_480);
-        assert!(!packet.fragment && packet.dont_fragment, "{packet:?}");
+    for (what, dont_fragment) in [("send largest", false), ("send largest whole", true)] {
+        capture.clear();
+        peer.tell(what);
+        std::thread::sleep(Duration::from_millis(200));
+        let media = capture.all(|p| p.source == a && p.destination == MEDIA_GROUP);
+        assert!(media.len() > 10_000, "{} packets", media.len());
+        for packet in &media {
+            assert_eq!(packet.length, 1_480);
+            assert!(!packet.fragment, "{packet:?}");
+            assert_eq!(packet.dont_fragment, dont_fragment, "{what}");
+        }
     }
     drop(member);
 }

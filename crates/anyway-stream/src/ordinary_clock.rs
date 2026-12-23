@@ -7702,7 +7702,8 @@ mod tests {
     /// under the ST 2059-2 slave-only profile) reports clockClass 255 in
     /// its DEFAULT_DATA_SET, in its PARENT_DATA_SET while it follows no
     /// one, and in its status; and it never sends an Announce, alone or
-    /// following. A clock that may serve keeps its configured 248.
+    /// following. A clock that may serve keeps its configured 248. Its
+    /// priority1 and priority2 are the profiles' 128 (1588-2019 I.3.2).
     #[test]
     fn a_slave_only_clock_reports_class_255_and_never_announces() {
         use ptp::management::{id, DefaultDs, ParentDs};
@@ -7716,6 +7717,7 @@ mod tests {
             let mut alone = OrdinaryClock::new(config, ClockModel::fixed(0, 0));
             let default = DefaultDs::parse(&ask(&mut alone, id::DEFAULT_DATA_SET, 0)).unwrap();
             assert!(default.slave_only, "{case}");
+            assert_eq!((default.priority1, default.priority2), (128, 128), "{case}");
             assert_eq!(default.clock_class, 255, "{case}");
             let parent = ParentDs::parse(&ask(&mut alone, id::PARENT_DATA_SET, 0)).unwrap();
             assert_eq!(parent.grandmaster_class, 255, "{case}");

@@ -1,6 +1,6 @@
 [package]
 name = "anyway-card-layout"
-version = "0.1.0-alpha.5"
+version = "0.1.0-alpha.6"
 edition = "2021"
 license = "AGPL-3.0-or-later"
 description = "Shared-memory layout of the Anyway Card"
