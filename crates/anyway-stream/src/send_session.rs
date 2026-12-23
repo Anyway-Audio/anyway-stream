@@ -1965,6 +1965,13 @@ impl SendSession {
                     channels: config.channels,
                 });
             }
+            if order.needs_am824() && config.encoding != Encoding::Am824 {
+                return Err(SendError::Format(format!(
+                    "the channel order {order} has the group AES3, which only an AM824 stream \
+                     can have (SMPTE ST 2110-31 clause 6.2): this one is {}",
+                    config.encoding.name()
+                )));
+            }
         }
         // The same session every run, so that a receiver takes a restart as
         // a new version of the stream it knows and not as another stream.

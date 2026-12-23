@@ -1221,6 +1221,34 @@ fn a_channel_order_is_said_with_am824() {
     assert!(text.contains(" AM824/48000/2"), "{text}");
 }
 
+/// ST 2110-31 6.2: the group AES3 is said of an AM824 stream, and refused of
+/// any other, as ST 2110-30 has no such symbol.
+#[test]
+fn the_aes3_group_is_for_am824_alone() {
+    use anyway_stream::proto::fmtp::ChannelOrder;
+    let Some(interface) = interface() else { return };
+    for encoding in [Encoding::Am824, Encoding::L24, Encoding::L16] {
+        let mut config = SendConfig::new("aes3 order", 4);
+        config.destination = Some(Ipv4Addr::new(239, 69, 249, 41));
+        config.encoding = encoding;
+        config.format_parameters.channel_order = Some(ChannelOrder::parse("ST,AES3").unwrap());
+        match SendSession::open(interface, config, None, free_running()) {
+            Ok(sender) => {
+                assert_eq!(encoding, Encoding::Am824);
+                let text = sender.description();
+                assert!(text.contains("channel-order=SMPTE2110.(ST,AES3)"), "{text}");
+            }
+            Err(error) => {
+                assert_ne!(encoding, Encoding::Am824, "{error}");
+                assert!(
+                    error.to_string().contains("only an AM824 stream"),
+                    "{error}"
+                );
+            }
+        }
+    }
+}
+
 /// Packets of `lengths` frames taken in turn, made by the packetizer and
 /// given to the receiver in `order` (by packet): what it plays is the
 /// pattern, bit for bit, but the first `muted` frames.

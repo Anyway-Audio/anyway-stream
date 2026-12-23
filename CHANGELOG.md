@@ -13,6 +13,13 @@ under them and stay as written.
 
 ## Unreleased
 
+### Added: the AES3 channel group
+
+- A channel order can have `AES3`, the group SMPTE ST 2110-31 adds for one
+  AES3 signal, PCM or not, on an AM824 stream; on any other it is refused.
+  It was refused on every stream, and a description that had it was read
+  as having no channel order. Needs Anyway Base 0.1.0-beta.12.
+
 ### Added: no fragments under strict, and the time looked at as a packet leaves
 
 `anyway-stream`, `anyway-card-bridge` and the `anyway` command.
