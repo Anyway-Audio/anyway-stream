@@ -468,13 +468,24 @@ struct CarriedUtc {
     host_late_until: Option<i64>,
     /// The host knows another offset.
     disputed: bool,
+    /// The master announced a leap second on a day none is on: what it says
+    /// of UTC is not to be trusted.
+    doubtful: bool,
     /// Which has been said.
     said: bool,
 }
 
+/// Whether a leap second at the end of the UTC day that PTP time `ptp_ns` is
+/// in cannot be ([`day_may_leap`]). Not in the day's first hour, when a flag
+/// may be left standing from the day before.
+fn no_leap_day(offset: i16, ptp_ns: i64) -> bool {
+    let utc_ns = ptp_ns.saturating_sub(i64::from(offset) * 1_000_000_000);
+    utc_ns.rem_euclid(DAY_NS) >= LEAP_OVER_NS && !day_may_leap(utc_ns.div_euclid(1_000_000_000))
+}
+
 /// The leap second in an Announce's flags, for the end of the UTC day that
 /// PTP time `ptp_ns` is in: when the offset changes, PTP time, and by what.
-/// `None` on a day that no leap second is on ([`day_may_leap`]).
+/// `None` on a day that no leap second is on ([`no_leap_day`]).
 fn leap_ahead(flags: u16, offset: i16, ptp_ns: i64) -> Option<(i64, i16)> {
     let by = match (flags & FLAG_LEAP61 != 0, flags & FLAG_LEAP59 != 0) {
         (true, false) => 1,
@@ -483,7 +494,7 @@ fn leap_ahead(flags: u16, offset: i16, ptp_ns: i64) -> Option<(i64, i16)> {
     };
     let offset_ns = i64::from(offset) * 1_000_000_000;
     let utc_ns = ptp_ns.checked_sub(offset_ns)?;
-    if utc_ns.rem_euclid(DAY_NS) < LEAP_OVER_NS || !day_may_leap(utc_ns.div_euclid(1_000_000_000)) {
+    if utc_ns.rem_euclid(DAY_NS) < LEAP_OVER_NS || no_leap_day(offset, ptp_ns) {
         return None;
     }
     let midnight = (utc_ns.div_euclid(DAY_NS) + 1).checked_mul(DAY_NS)?;
@@ -3907,6 +3918,11 @@ impl OrdinaryClock {
                 .and_then(|time| leap_ahead(flags, announce.utc_offset, time.ptp_ns(now_ns))),
             host_late_until: None,
             disputed: false,
+            doubtful: flags & (FLAG_LEAP59 | FLAG_LEAP61) != 0
+                && self
+                    .clock()
+                    .or(self.followed_time)
+                    .is_some_and(|time| no_leap_day(announce.utc_offset, time.ptp_ns(now_ns))),
             said: false,
         });
     }
@@ -3968,7 +3984,7 @@ impl OrdinaryClock {
             Some(_) => FLAG_LEAP59,
             None => 0,
         };
-        let disputed = if carried.disputed {
+        let disputed = if carried.disputed || carried.doubtful {
             FLAG_UTC_OFFSET_VALID
         } else {
             0
@@ -3984,6 +4000,8 @@ impl OrdinaryClock {
         let stated = (header.source, header.log_interval);
         if self.config.election.stated_interval
             || header.log_interval == own_log
+            // What unicast ones carry (Table 42).
+            || header.log_interval == 0x7f
             || self.interval_said.is_some_and(|(said, at)| {
                 said == stated || now_ns.saturating_sub(at) < INTERVAL_SAID_NS
             })
@@ -7360,6 +7378,7 @@ mod tests {
                 leap: Some(leap),
                 host_late_until: None,
                 disputed: false,
+                doubtful: false,
                 said: false,
             });
         network.run(20.0);
