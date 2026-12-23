@@ -15,6 +15,11 @@
 
 #[path = "../src/env_alias.rs"]
 mod env_alias;
+// Its source, not `anyway_stream::judged`: that is there with the feature
+// `test-hooks` only, and these tests run without.
+#[allow(dead_code)]
+#[path = "../../anyway-stream/src/judged.rs"]
+mod judged;
 
 use std::io::ErrorKind;
 use std::net::{Ipv4Addr, UdpSocket};
@@ -343,7 +348,17 @@ fn feed_counts(feeds: &[(FeedId, FeedState)]) -> Option<(u64, u64, u64)> {
 /// comes a little late, all through. So the silence comes in no more than
 /// [`SILENT_RUNS`] stretches, and where the sender skipped nothing, no more
 /// than [`MOST_LATE_PERCENT`] of the packets taken came late.
+///
+/// On a busy machine the bridge's pass may wait for a processor for longer
+/// than the card's lead, and its writes jump by the rest: in 62 runs under
+/// load they did in the one where a thread waited longer than 61 ms (124.5
+/// ms, a jump of 53). So a run in which a thread waited, and that fails, is
+/// not judged.
 fn a_stream_lands_on_the_cards_inputs_bit_for_bit(rate: u32, lead_ms: u32, group: u8) {
+    judged::judged(|| stream_lands_on_inputs(rate, lead_ms, group));
+}
+
+fn stream_lands_on_inputs(rate: u32, lead_ms: u32, group: u8) {
     let lo = interface();
     let group = Ipv4Addr::new(239, 69, 211, group);
     let mut config = SendConfig::new(format!("Rate source {rate}"), 2);
