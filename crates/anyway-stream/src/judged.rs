@@ -18,6 +18,10 @@
 //! run not judged is counted and said on the terminal, also where the test
 //! passes in the end: tests that are disturbed everywhere judge nothing, and
 //! that must be noticed.
+//!
+//! A crate whose tests run without that feature holds a byte-identical copy
+//! (a file outside its folder is not in the published package);
+//! `scripts/check-env-alias-copies.sh` keeps the copies equal.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
