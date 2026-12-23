@@ -13,6 +13,16 @@ under them and stay as written.
 
 ## Unreleased
 
+### Fixed: sessions that dnsmasq serves are found with `--dns-domain`
+
+`anyway-stream` and `anyway`. A record from a DNS server with a time to live
+of 0 was taken for "gone", which it means in multicast DNS only. dnsmasq as
+it comes gives it to all names of its own settings, so that none of its
+sessions was found, in 0.1.0-beta.11 and before; the line `local-ttl=60` in
+its configuration is not needed any more. And a session of which only the
+address is missing is asked about in turn with those of which all is, so that
+it does not wait behind names that nobody answers for.
+
 ## Anyway Stream 0.1.0-beta.11 (2026-12-23)
 
 `anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge` and

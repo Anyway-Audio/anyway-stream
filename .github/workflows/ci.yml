@@ -762,6 +762,9 @@ jobs:
             | jq -r 'select(.target.name? == "ravenna_dns_late") | .executable // empty')
           sudo unshare -n "$test" --ignored --nocapture --exact \
             a_browser_started_before_its_network_finds_its_session
+          # And a real dnsmasq as it comes (its own names live for 0 s).
+          sudo apt-get install -y --no-install-recommends dnsmasq-base
+          sudo unshare -n "$test" --ignored --nocapture --exact a_session_in_a_real_dnsmasq_is_found
 
   # The SDP of every shape of stream the library sends (AES67 L16 and L24,
   # each channel count and packet time, 44.1 and 96 kHz, the ST 2110-30
