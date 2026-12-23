@@ -13,6 +13,23 @@ under them and stay as written.
 
 ## Unreleased
 
+### Fixed: on Linux, all sends from a sound device could fall silent for a second
+
+- **Who is affected:** a program on Linux that may use real-time priority (run as root, with
+  `CAP_SYS_NICE` or an `rtprio` limit, as Anyway Route's system service is), and sends what a
+  sound device captures. Every send stood still at once for about 950 ms, some 950 packets never
+  sent; on a Raspberry Pi 5 with six sends this came about every five minutes. The more sends for
+  each processor core, the likelier it is. Every release with
+  `CaptureSource` has it.
+- **Why:** each packet reads when the device's last block was captured, from a record the
+  device's own thread writes. That thread has ordinary priority. A send that came in the middle of
+  its write waited for it to finish, and with a send waiting on every core it could not, until
+  Linux took the real-time threads off after 950 ms. The device's buffer ran over meanwhile.
+- **Now** the record (`anyway_stream::ring::Snapshot`) has two places, written in turn: there is
+  always a finished one, and no reader waits for a writer, whatever the priority of either. Everything
+  else kept in one (clock models, counters, delivery logs) has it too. `try_read` gives `None` only
+  when a whole write was made while it looked.
+
 ## Anyway Stream 0.1.0-beta.12 (2026-12-23)
 
 `anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge` and
