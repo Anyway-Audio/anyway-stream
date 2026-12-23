@@ -21,15 +21,131 @@ under them and stay as written.
   no outside body has tested or certified anything here. A requirement
   that only the code shows is answered "not verified", and one half kept
   "partial", with the reason.
-- The AES67 statement says how strict is given:
-  `--conformance anyway,aes67=strict`. A setting has to start with a
-  level, so `--conformance aes67=strict`, as the statement's own line
-  has it, is refused.
 
-## Anyway Stream 0.1.0-beta.8 (2026-12-22)
+### Added: a sender that keeps AES67-2023 7.5's limit
+
+`anyway-stream` (`SendConfig::late_burst`), `anyway-card-bridge`
+(`SendSpec::late_burst`) and the `anyway` command.
+
+- By default nothing changes: a sender woken late sends every packet that
+  fell due, up to 100 ms late, because a receiver with a deep enough
+  buffer then loses nothing. This is now a declared departure,
+  `aes67.late-burst`, in the AES67 statement, with what was measured.
+- With `--conformance strict` or `aes67=strict` (`late_burst` off), for
+  `send` and for the sends of `card`, no packet is sent that is later than
+  17 packet times, or 17 ms if that is less.
+  Later ones are skipped with their sequence numbers, so receivers count
+  them lost, and those still within the limit are sent. The status line of
+  `send` says how many and how often (`SendSession::stalls`): often means
+  that the machine wakes the sender too late for this packet time.
+- `anyway-stream` and `anyway-cli` require Anyway Base's crates from
+  0.1.0-beta.10.
+
+### Added: levels
+
+- `anyway_stream::levels`: the peak and the mean square
+  of each channel of the audio a thread handles, measured on that thread
+  while somebody holds a `LevelWatch` and at no other time. On the audio
+  thread it allocates nothing, takes no lock and makes no system call; with
+  nobody watching it loads one flag a block. `anyway-stream-audio`:
+  `Output::levels` gives those of what the card is given, by output, after
+  the guard. Nothing else changes: an output nobody watches plays as before.
+
+### Added: whether an interface has a link
+
+- `anyway-stream`: `link::link_up(address)` and
+  `link::link_up_on(name, address)`, whether the interface that holds an
+  address has a link (a cable with something at its other end, a Wi-Fi
+  network joined), on Linux, macOS and Windows. `None` when the system
+  cannot say: a virtual interface never reads as down for having no
+  carrier. An address that is gone, or with `link_up_on` held by another
+  interface now, is `Some(false)`. Not for a real-time thread.
+
+### Fixed: `--conformance` for one standard
+
+`anyway` command, and `anyway-stream` (`Election`).
+
+- `--conformance aes67=strict` is taken: overrides alone are over the
+  default, the same as `anyway,aes67=strict`. It was refused, though the AES67
+  statement prints it. A test tries every setting that the statements,
+  their facts and the documents print, with each command.
+- Every standard can be made strict by itself. `ptp`, `st2059-2`,
+  `st2110-10` and `st2110-31` were refused, because
+  `ptp.foreign-window-floor` switched only together with three AES67 rows.
+  It switches by itself now (`Election::foreign_window_floor`, `None` for
+  what the profile has). `Election::STANDARD` turns it off under
+  `PtpProfile::Aes67Media` too. The consequence, which is what IEEE
+  1588-2019 9.3.2.4.5 asks: a leader that states an interval of 1 s and
+  announces more slowly than every 4 s, or loses most of its Announces,
+  never qualifies, and a clock that may serve then serves beside it.
+- Strict for `st2059-2` or a standard of ST 2110 needs
+  `--ptp-profile st2059-2` as well. Without it PTP stays under the AES67
+  profile, with this program's values or, where AES67 is strict too, Annex
+  A's; a warning at the start says so. A plain `strict` makes ST 2110
+  strict, so it has the warning too.
+- A strict standard over one set to depart (`aes67=strict,ptp=anyway`) is
+  no longer called strict and nothing more: a warning at the start and the
+  status line say "but its PTP departs".
+- `aes67.priority1`, `aes67.announce-interval` and
+  `aes67.announce-timeout` still switch together. A mix of them is refused
+  with the two settings that work.
+
+### Fixed: the UTC offset of a clock that took over, at a leap second
+
+- A clock that carried on the time of a master it had followed kept
+  announcing that master's currentUtcOffset for good, so after a leap second
+  devices that show UTC by it were 1 s off (PTP time and audio were not).
+  The offset now changes when the host's known one does, and at the midnight
+  for which the master had announced a leap second, which the clock then
+  announces too (leap59, leap61). A host that knows another offset than the
+  master gave does not replace it: `PtpEvent::UtcOffsetDisputed` says so
+  once, and the offset is not announced as valid.
+- **Added:** `OrdinaryClock::set_known_utc_offset`.
+
+### Fixed: links in the documents
+
+- `docs/COMMAND.md` and `anyway --help` pointed to
+  `docs/design/conformance.md`, which is in Anyway Base, not here. They
+  now point to `docs/conformance/README.md`, which lists each departure
+  with its switch; COMMAND.md links to the design in Anyway Base too.
+- CI: `scripts/check-doc-links.py` fails when a Markdown file links to
+  a file that is not in the repository. It does not check headings
+  (`#...`) or addresses outside the repository.
+
+### Changed: the PTP clock wakes for what it has to send, not every 2 ms
+
+- The thread that sends sleeps until the next message is due, 10 ms at most
+  (time-outs, a new role and a wake from sleep are seen that much later than
+  before, 2 ms). Processor time of `anyway ptp sys` following at 8 Syncs a
+  second on a desktop: 3.6 ms a second, 7.7 before.
+- **Added:** `OrdinaryClock::next_due_ns`, for a program that drives the
+  clock itself.
+### Changed: `--conformance strict` weighs masters by their Announces alone
+
+- Under the standard election (`Election::STANDARD`) a better master that has
+  qualified is followed at once, not at its first Sync, and one that sends no
+  Sync is not left alone for 10 to 60 s (IEEE 1588-2019 9.3.2.3). While it
+  sends none there is no time. The default stays as it was
+  (`Election::needs_sync`, new).
+- `--ptp-announce-timeout` is taken under `st2059-2`, 2 to 10 (ST 2059-2
+  6.5.2); it was refused.
+- **In every mode:** a clock that only follows reports priority1 and
+  priority2 as 128, the default of the profiles, not 255: in its management
+  answers and in `ClockConfig::follow_only`. It never competes, so it follows
+  whom it did; and it measures its steadiness against the master it follows
+  whatever that one's priority1.
+
+
+## Anyway Stream 0.1.0-beta.9 (2026-12-22)
+
+0.1.0-beta.8 was tagged and never released: its installer test failed on
+macOS in the release run, so no file was built for a release page and
+nothing was published to crates.io. This release is what it was to be,
+with the release run mended; "Moving from 0.1.0-beta.7" below is the
+whole of it.
 
 `anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge` and
-`anyway-cli` 0.1.0-beta.8. The Mac card crates stay as they are
+`anyway-cli` 0.1.0-beta.9. The Mac card crates stay as they are
 (`anyway-card-layout` 0.1.0-alpha.5, `anyway-card` 0.1.0-alpha.6).
 `anyway-stream-proto`, `anyway-dns` and `anyway-ptp-servo` are not
 released from here any more: this release requires Anyway Base's
@@ -351,6 +467,20 @@ refused grandmaster in its notes).
   SDPoker at a pinned commit, in a container; in CI. It finds nothing,
   but that L24 at 44.1 kHz is outside ST 2110-30, which is so.
 
+### Fixed: the release run
+
+- `scripts/test-install-attestation.sh` left a variable of one case set
+  for the next on macOS's `/bin/sh`, so its case for a tag that is not
+  on `main` failed there, and with it the release run of 0.1.0-beta.8.
+  Each case now starts clean. `scripts/install.sh` itself is unchanged.
+- The Mac command of a release is built on an Intel Mac of GitHub's, for
+  Apple silicon, and tried on an Apple silicon Mac before the release is
+  made: GitHub started hardly any Apple silicon Mac on 2026-12-22. One
+  line of `release.yml` switches back. The publish run has the same
+  choice as an input, `mac_runner`.
+- The release build uses the toolchain `release.yml` pins, not the
+  `stable` of `rust-toolchain.toml`.
+
 ### Added: a download can be checked against who built it
 
 - Every file of a release, and its `SHA256SUMS`, now has a build attestation (GitHub artifact
@@ -556,6 +686,12 @@ returns an `AtPhc`.
 - Documented: a figure given with `--utc-offset` stays, so after a leap
   second `sys` leaves the system clock 1 s off UTC until run again with
   the new figure.
+
+## Anyway Stream 0.1.0-beta.8 (2026-12-22, never released)
+
+Tagged, never released, because its installer test failed on macOS;
+nothing was published. The tag `v0.1.0-beta.8` stays, with no release
+page and no crate. Its changes are those of 0.1.0-beta.9 above.
 
 ## Anyway Stream 0.1.0-beta.7 and the crates released with it (2026-12-21)
 

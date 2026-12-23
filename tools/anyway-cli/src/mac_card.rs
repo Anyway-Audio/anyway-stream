@@ -161,7 +161,9 @@ fn checked_mapping(text: Option<&str>, args: &CardArgs) -> crate::Result<Mapping
     mapping.check()?;
     // As the bridge will check them, before the card is owned.
     for map in &mapping.sends {
-        send_spec(map).check().map_err(bridge_words)?;
+        send_spec(map, crate::late_burst())
+            .check()
+            .map_err(bridge_words)?;
     }
     for receive in &mapping.receives {
         feed_spec(receive).check().map_err(bridge_words)?;
@@ -303,11 +305,13 @@ enum Started {
     Ran(crate::Result<()>),
 }
 
-/// The bridge's send for `map`.
-fn send_spec(map: &SendMap) -> SendSpec {
+/// The bridge's send for `map`, with the late burst or without it
+/// (`aes67.late-burst`).
+fn send_spec(map: &SendMap, late_burst: bool) -> SendSpec {
     let mut spec = SendSpec::new(map.name.clone(), map.outputs());
     spec.destination = map.destination;
     spec.port = map.port.unwrap_or(5004);
+    spec.late_burst = late_burst;
     spec
 }
 
@@ -331,7 +335,7 @@ fn bridge_run(
 ) -> Started {
     let mut streams = Streams::default();
     for map in &mapping.sends {
-        let id = match bridge.add_send(send_spec(map)) {
+        let id = match bridge.add_send(send_spec(map, crate::late_burst())) {
             Ok(id) => id,
             Err(error) => return Started::Refused(bridge_words(error)),
         };
@@ -469,6 +473,14 @@ fn main_loop(
 mod tests {
     use super::*;
     use crate::card_report::packets_since;
+
+    #[test]
+    fn a_send_of_the_card_has_the_late_burst_as_set() {
+        let text = "[[send]]\nname = \"Desk\"\nchannels = \"1-2\"\n";
+        let map = mapping::from_toml(text).unwrap().sends.remove(0);
+        assert!(send_spec(&map, true).late_burst);
+        assert!(!send_spec(&map, false).late_burst);
+    }
 
     #[test]
     fn a_mapping_the_bridge_would_refuse_is_refused_as_it_is_read_before_the_card_is_owned() {

@@ -2318,6 +2318,7 @@ mod tests {
             port: 5004,
             outputs: outputs.to_vec(),
             session_id: None,
+            late_burst: true,
         }
     }
 

@@ -88,7 +88,7 @@
 //! receipt time-out, and one that may serve takes over meanwhile (see
 //! [`sleep::SLEEP_THRESHOLD_NS`] for why it is unlikely).
 //! [`PtpService::events`] says [`crate::ordinary_clock::PtpEvent::Resumed`]
-//! first. Between the wake and that first pass (at most the timer's 2 ms
+//! first. Between the wake and that first pass (at most the timer's 10 ms
 //! and the time the threads take to be scheduled) a reader can still read
 //! the old time: a send session reads the same record itself, and holds
 //! ([`crate::send_session::SendSession::send_next`]). Verified in
@@ -135,8 +135,25 @@ use crate::timestamping::service::{ArrivalTime, DepartureTime, Hardware};
 pub use crate::timestamping::DepartureStamps;
 pub use crate::timestamping::{HardwareStatus, HardwareTimestamps, Refusal as HardwareRefusal};
 
-/// How often the sending thread looks for work.
-const POLL_INTERVAL: Duration = Duration::from_millis(2);
+/// How often the sending thread looks for work at least: time-outs, a new
+/// role, a sleep, the interface. What it sends on time it wakes for
+/// ([`OrdinaryClock::next_due_ns`]). It looked every 2 ms before, for 6 ms
+/// of processor time a second on a desktop; ptp4l takes under 1.
+const POLL_INTERVAL: Duration = Duration::from_millis(10);
+/// And when something due is held up.
+const POLL_SOON: Duration = Duration::from_millis(2);
+
+/// How long the sending thread sleeps at `now`, with its next message due
+/// at `due`.
+fn until_next_pass(due: Option<i64>, now: i64) -> Duration {
+    match due {
+        Some(due) if due > now => {
+            Duration::from_nanos(due.saturating_sub(now) as u64).min(POLL_INTERVAL)
+        }
+        Some(_) => POLL_SOON,
+        None => POLL_INTERVAL,
+    }
+}
 
 /// How this machine takes part in PTP, for [`PtpService::start`]. Newer
 /// hosts use [`PtpConfig`] and [`PtpService::start_with`], which can serve
@@ -1347,7 +1364,7 @@ fn old_form_warning(list: &AllowedGrandmasters) -> Option<String> {
     (!old.is_empty()).then(|| {
         format!(
             "the grandmaster allow-list names {} in the old form (FF-FE in the middle). \
-             Anyway clocks have new identities since 0.1.0-beta.8, so if one of these is an \
+             Anyway clocks have new identities since 0.1.0-beta.9, so if one of these is an \
              Anyway clock it is now refused, and a clock that refuses its leader may serve \
              beside it: read that clock's identity again and list the new one. Another \
              maker's clock keeps its identity",
@@ -2207,7 +2224,7 @@ impl PtpService {
                             let synchronised = net::system_clock_synchronised();
                             let tai = net::tai_offset();
                             clock.with(|clock| {
-                                clock.set_utc_offset(tai.seconds);
+                                clock.set_known_utc_offset(tai.known.then_some(tai.seconds));
                                 clock.set_utc_offset_valid(synchronised && tai.known)
                             });
                         }
@@ -2252,7 +2269,8 @@ impl PtpService {
                         if present && !reset_due {
                             away.store(false, Ordering::SeqCst);
                         }
-                        std::thread::sleep(POLL_INTERVAL);
+                        let due = clock.with(|clock| clock.next_due_ns());
+                        std::thread::sleep(until_next_pass(due, local_now_ns()));
                     }
                 })?;
         }
@@ -2351,7 +2369,7 @@ impl PtpService {
     /// a few atomic loads, which a writer never makes wait. The service's
     /// threads write the snapshot, while they hold the clock's lock, each
     /// time a pass changes what it says (a message handled, or the timer's
-    /// look every 2 ms), so what it says is what [`PtpService::status`]
+    /// look every 10 ms), so what it says is what [`PtpService::status`]
     /// would say now, and a change is visible at the end of the pass that
     /// made it. The value is never torn: all its fields are from one pass.
     ///
@@ -2526,7 +2544,7 @@ impl PtpService {
     /// host that pins this clock to lead, or to stand behind the clock
     /// that does, while it runs (Anyway Route's clock roles), and unpins
     /// it. A serving clock sends an Announce with it at its next pass (a
-    /// pass runs every 2 ms); a follower this makes better than its
+    /// pass runs every 10 ms); a follower this makes better than its
     /// master takes the role over carrying the master's time on, so
     /// nothing steps. [`OrdinaryClock::set_priority1`] gives the details;
     /// [`PtpEvent::Priority1Changed`](crate::ordinary_clock::PtpEvent::Priority1Changed)
@@ -2860,6 +2878,18 @@ fn spawn_receiver(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_sending_thread_sleeps_until_what_is_due_but_not_long() {
+        let ms = |ms: i64| ms * 1_000_000;
+        for (due, waits_ms) in [(None, 10), (Some(ms(103)), 3), (Some(ms(125)), 10)] {
+            let expected = Duration::from_millis(waits_ms);
+            assert_eq!(until_next_pass(due, ms(100)), expected, "{due:?}");
+        }
+        // Held up (a Delay_Req waiting for the last one's answer).
+        assert_eq!(until_next_pass(Some(ms(90)), ms(100)), POLL_SOON);
+        assert_eq!(until_next_pass(Some(ms(100)), ms(100)), POLL_SOON);
+    }
 
     /// Review of #161, 5. A marking that cannot be put back after a
     /// best-effort send is recorded, not passed over, and put back at

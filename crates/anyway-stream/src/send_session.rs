@@ -48,7 +48,25 @@ const SAP_BURST_S: [i64; 5] = [1, 2, 4, 8, 16];
 /// The time to live of a stream sent to a multicast group, unless
 /// [`SendConfig::ttl`] says otherwise.
 const MULTICAST_TTL: u8 = 32;
+/// How far from its time a packet may be, either way, before the sender
+/// takes it that this machine stalled or the clock stepped, and rejoins
+/// the present.
 const RESYNC_NS: i64 = 100_000_000;
+/// AES67-2023 clause 7.5's limit on how far a sender may be from its
+/// timing: this many packet times, or [`LATE_LIMIT_NS`] if that is less.
+const LATE_LIMIT_PACKETS: i64 = 17;
+/// See [`LATE_LIMIT_PACKETS`].
+const LATE_LIMIT_NS: i64 = 17_000_000;
+
+/// How late a packet of `frames` frames at `sample_rate` may leave: 100 ms
+/// with the late burst ([`SendConfig::late_burst`]), else AES67-2023
+/// clause 7.5's limit.
+fn latest_ns(late_burst: bool, frames: i64, sample_rate: u32) -> i64 {
+    if late_burst {
+        return RESYNC_NS;
+    }
+    (LATE_LIMIT_PACKETS * frames * 1_000_000_000 / i64::from(sample_rate)).min(LATE_LIMIT_NS)
+}
 /// The most legs a stream is sent on: one, or two for SMPTE ST 2022-7.
 const MAX_LEGS: usize = 2;
 /// The `a=mid` of each leg of a stream sent on two, in order.
@@ -421,6 +439,22 @@ pub struct SendConfig {
     /// stream's is stated in its description (the `c=` line), and its
     /// announcements have the same.
     pub ttl: Option<u8>,
+    /// Whether a sender woken late sends every packet that fell due
+    /// meanwhile, back to back, unless it is more than 100 ms late. `true`
+    /// unless changed: a receiver whose buffer is deep enough then loses
+    /// nothing. This departs from AES67-2023 clause 7.5
+    /// (`aes67.late-burst` in `docs/conformance`).
+    ///
+    /// `false` keeps that clause's limit: no packet leaves later than 17
+    /// packet times after it was due, or 17 ms if that is less. The packets
+    /// later than that are skipped, as after a stall
+    /// ([`SendSession::stalled_packets`]), and are a gap at every receiver;
+    /// those within the limit still go. An ordinary computer without
+    /// real-time scheduling is woken later than that now and then
+    /// (`docs/how-it-works.md`). The time is looked at just before the
+    /// packet is made: a thread held up between that and the send is late
+    /// by that much more.
+    pub late_burst: bool,
 }
 
 /// The second leg of a stream sent twice, as SMPTE ST 2022-7 (clause 6)
@@ -487,6 +521,7 @@ impl SendConfig {
             format_parameters: FormatParameters::default(),
             name_grandmaster: false,
             ttl: None,
+            late_burst: true,
         }
     }
 }
@@ -1565,6 +1600,8 @@ pub struct SendSession {
     sleeps: SleepCursor,
     /// Waits until a local time: [`net::sleep_until`], but in tests.
     wait: fn(i64),
+    /// How late a packet may leave ([`latest_ns`]).
+    latest_ns: i64,
     /// What to do about it.
     gate: ResumeGate,
     /// The announcement intervals are divided by this:
@@ -1573,6 +1610,8 @@ pub struct SendSession {
     announced: u64,
     /// See [`SendSession::stalled_packets`].
     stalled_packets: u64,
+    /// See [`SendSession::stalls`].
+    stalls: u64,
     /// See [`SendSession::warnings`].
     warnings: Vec<String>,
     /// See [`SendSession::dscp_warning`].
@@ -1897,7 +1936,9 @@ impl SendSession {
             withdrawn: false,
             sleeps,
             wait: net::sleep_until,
+            latest_ns: latest_ns(config.late_burst, frames, config.sample_rate),
             stalled_packets: 0,
+            stalls: 0,
             warnings,
             gate: ResumeGate::default(),
             time_scale: 1,
@@ -2069,11 +2110,21 @@ impl SendSession {
 
     /// How many packets were never sent because the sending thread
     /// stalled (or the clock jumped forward) past the 100 ms at which the
-    /// stream rejoins the present: their sequence numbers and timestamps
+    /// stream rejoins the present, or past AES67-2023 clause 7.5's limit
+    /// with [`SendConfig::late_burst`] off: their sequence numbers and timestamps
     /// are skipped, so a receiver reports them as lost. Not counted in
     /// [`SendSession::sent`].
     pub fn stalled_packets(&self) -> u64 {
         self.stalled_packets
+    }
+
+    /// How many times packets were skipped so
+    /// ([`SendSession::stalled_packets`]). With [`SendConfig::late_burst`]
+    /// off, many say that this machine wakes the sending thread too late to
+    /// keep AES67-2023 clause 7.5's limit: give it real-time scheduling, or
+    /// longer packets.
+    pub fn stalls(&self) -> u64 {
+        self.stalls
     }
 
     /// How many announcements of the stream have been sent, grandmaster
@@ -2306,6 +2357,52 @@ impl SendSession {
         self.frame = None;
     }
 
+    /// Whether the machine slept since this call of
+    /// [`SendSession::send_next`] began: the packet timed before the sleep
+    /// is then not to be sent, and the stream is timed afresh. Also while
+    /// another thread is recording a sleep: the packet waits for it to be
+    /// told.
+    fn slept_meanwhile(&mut self) -> bool {
+        if let Some(sign) = self.sleep_sign() {
+            match self.gate.step(Some(sign), self.ptp.is_some(), None, false) {
+                Gate::Reseed(slept) => self.reseed(slept),
+                _ => self.frame = None,
+            }
+            return true;
+        }
+        self.sleeps.recording()
+    }
+
+    /// Goes on from the present instead of from `frame`, whose packet is
+    /// too late (or far too early) at local time `now`: from the next
+    /// packet, or, keeping AES67-2023 clause 7.5's limit
+    /// ([`SendConfig::late_burst`] off), from the first packet still within
+    /// it, so that no more is lost than the limit asks.
+    ///
+    /// Forward, the packets not sent are skipped in the sequence numbers
+    /// too, by however many there were modulo 2^16, so that sequence and
+    /// timestamp keep the same relation at any length of stall (ST 2110-10
+    /// clause 7.7.1) and a receiver counts them lost. Not back (a clock
+    /// stepped back), where no step is regular.
+    fn rejoin(&mut self, frame: i64, now: i64) {
+        let late = self.model.local_ns(self.media.ptp_ns(frame + self.frames)) < now;
+        let next = if late && self.latest_ns < RESYNC_NS {
+            // The packet this gives is due one to two packet times after the
+            // time given: within the limit by that much.
+            self.next_packet(now - self.latest_ns)
+        } else {
+            self.next_packet(now)
+        };
+        let skipped = (next - frame) / self.frames;
+        if skipped > 0 {
+            // Truncation is the modulo 2^16 wanted.
+            self.packetizer.skip(skipped as u16);
+            self.stalled_packets = self.stalled_packets.saturating_add(skipped as u64);
+            self.stalls += 1;
+        }
+        self.frame = Some(next);
+    }
+
     fn next_packet(&self, now: i64) -> i64 {
         let frame = self.media.frame(self.model.ptp_ns(now));
         frame - frame.rem_euclid(self.frames) + self.frames
@@ -2444,31 +2541,23 @@ impl SendSession {
         // A packet leaves once its last frame has been "captured".
         let due = self.model.local_ns(self.media.ptp_ns(frame + self.frames));
         let now = local_now_ns();
-        if (now - due).abs() > RESYNC_NS {
-            // This machine stalled, or the clock stepped: rejoin the present.
-            let next = self.next_packet(now);
-            // Forward, the packets not sent are skipped in the sequence
-            // numbers too, by however many there were modulo 2^16, so that
-            // sequence and timestamp keep the same relation at any length
-            // of stall (ST 2110-10 clause 7.7.1) and a receiver counts
-            // them lost. Not back (a clock stepped back), where no step is
-            // regular.
-            let skipped = (next - frame) / self.frames;
-            if skipped > 0 {
-                // Truncation is the modulo 2^16 wanted.
-                self.packetizer.skip(skipped as u16);
-                self.stalled_packets = self.stalled_packets.saturating_add(skipped as u64);
-            }
-            self.frame = Some(next);
-            return Sent {
-                late_ns: 0,
-                resynced: true,
-                grandmaster_changed: false,
-                failed: false,
-            };
+        if now - due > self.latest_ns || due - now > RESYNC_NS {
+            // This machine stalled, or the clock stepped.
+            self.rejoin(frame, now);
+            return resynced;
         }
         (self.wait)(due);
-        let late_ns = local_now_ns() - due;
+        let woken = local_now_ns();
+        let late_ns = woken - due;
+        if self.latest_ns < RESYNC_NS && late_ns > self.latest_ns {
+            // Woken too late for this packet, with the limit to keep; with the
+            // late burst it goes, and the next call sees the stall. A sleep of the machine first:
+            // it is not a stall, and is told from one below.
+            if !self.slept_meanwhile() {
+                self.rejoin(frame, woken);
+            }
+            return resynced;
+        }
 
         let first_frame = source.fill(frame, &self.model, &self.media, &mut self.samples);
         // The media frame count, not the timestamp, sets AM824's AES3
@@ -2485,16 +2574,7 @@ impl SendSession {
         // The last thing before the packet leaves: a sleep almost always
         // falls in the wait above (its clock stopped), or in the source's
         // fill, and then this packet is stamped from before it.
-        if let Some(sign) = self.sleep_sign() {
-            match self.gate.step(Some(sign), self.ptp.is_some(), None, false) {
-                Gate::Reseed(slept) => self.reseed(slept),
-                _ => self.frame = None,
-            }
-            self.publish_counts();
-            return resynced;
-        }
-        if self.sleeps.recording() {
-            // As above: this packet waits for the sleep to be told.
+        if self.slept_meanwhile() {
             self.publish_counts();
             return resynced;
         }
@@ -3023,6 +3103,126 @@ pub(crate) mod tests {
             "the sequence number keeps step with the timestamp"
         );
         assert_eq!(session.stalled_packets(), u64::from(packets) - 1);
+    }
+
+    #[test]
+    fn the_latest_a_packet_may_leave_is_clause_7_5s_without_the_burst() {
+        for (frames, rate, ns) in [
+            (6, 48_000, 2_125_000),
+            (12, 48_000, 4_250_000),
+            (48, 48_000, 17_000_000),
+            (48, 44_100, 17_000_000),
+            (192, 48_000, 17_000_000),
+            (12, 96_000, 2_125_000),
+        ] {
+            assert_eq!(latest_ns(false, frames, rate), ns, "{frames} at {rate}");
+            assert_eq!(latest_ns(true, frames, rate), RESYNC_NS);
+        }
+    }
+
+    /// How late [`woken_late`] wakes its caller next, once, ns.
+    static WAKE_LATE_NS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+    fn woken_late(due: i64) {
+        net::sleep_until(due + WAKE_LATE_NS.swap(0, Ordering::SeqCst));
+    }
+
+    /// `aes67.late-burst`, at 125 us, 1 ms and 4 ms packets: the thread woken
+    /// late by more than clause 7.5's limit (2.125, 17 and 17 ms) and less
+    /// than the 100 ms stall. With the burst every packet goes; without
+    /// it none goes later than the limit, those later are skipped with
+    /// their sequence numbers, and those within it are still sent.
+    #[test]
+    fn a_late_wake_is_a_burst_or_keeps_the_limit() {
+        for (frames, late, limit, packet) in [
+            (6, 10_000_000, 2_125_000, 125_000),
+            (48, 40_000_000, 17_000_000, 1_000_000),
+            (192, 40_000_000, 17_000_000, 4_000_000),
+        ] {
+            for (late_burst, stepped) in [(true, false), (false, false), (false, true)] {
+                late_wake(frames, late, limit, packet, late_burst, stepped);
+            }
+        }
+    }
+
+    /// By default a packet whose thread is woken later than 100 ms after its
+    /// wait has gone too far to stop: it is sent, and the next call rejoins
+    /// the present, as before `late_burst` was there.
+    #[test]
+    fn with_the_burst_a_wake_past_the_stall_limit_sends_its_packet_then_rejoins() {
+        let group = Ipv4Addr::new(239, 69, 253, 54);
+        let mut config = SendConfig::new("very late wake", 2);
+        config.destination = Some(group);
+        let _member = member_on(Ipv4Addr::LOCALHOST, group);
+        let model = ClockModel::fixed(local_now_ns(), 1_797_000_000_000_000_000);
+        let mut session = SendSession::open(Ipv4Addr::LOCALHOST, config, None, model).unwrap();
+        session.set_wait_for_test(|due| {
+            net::sleep_until(due + VERY_LATE_NS.swap(0, Ordering::SeqCst))
+        });
+        let mut tone = Tone::new(1000.0, -20.0, SAMPLE_RATE, 2);
+        while session.send_next(&mut tone).resynced {}
+        VERY_LATE_NS.store(150_000_000, Ordering::SeqCst);
+        let sent = session.send_next(&mut tone);
+        assert!(!sent.resynced && sent.late_ns >= 150_000_000, "{sent:?}");
+        assert!(session.send_next(&mut tone).resynced);
+    }
+
+    /// For the test above, as [`WAKE_LATE_NS`] is for its own.
+    static VERY_LATE_NS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+    fn late_wake(frames: u32, late: i64, limit: i64, packet: i64, late_burst: bool, stepped: bool) {
+        let group = Ipv4Addr::new(239, 69, 253, 53);
+        let mut config = SendConfig::new("late wake", 2);
+        assert!(config.late_burst, "the default");
+        config.destination = Some(group);
+        config.frames_per_packet = frames;
+        config.late_burst = late_burst;
+        let _member = member_on(Ipv4Addr::LOCALHOST, group);
+        let model = ClockModel::fixed(local_now_ns(), 1_797_000_000_000_000_000);
+        let mut session = SendSession::open(Ipv4Addr::LOCALHOST, config, None, model).unwrap();
+        session.set_wait_for_test(woken_late);
+        let mut tone = Tone::new(1000.0, -20.0, SAMPLE_RATE, 2);
+        while session.send_next(&mut tone).resynced {}
+        let (sequence, timestamp) = last_header(&session);
+        let before = session.stalled_packets();
+        if stepped {
+            // Late when it comes to the packet, not after its wait.
+            session.model.ptp_ref += late;
+        } else {
+            WAKE_LATE_NS.store(late, Ordering::SeqCst);
+        }
+        let first = session.send_next(&mut tone);
+        assert_eq!(first.resynced, !late_burst, "{first:?}");
+        let mut sent = first;
+        while sent.resynced {
+            sent = session.send_next(&mut tone);
+        }
+        let (after_sequence, after_timestamp) = last_header(&session);
+        let packets = after_timestamp.wrapping_sub(timestamp) / frames;
+        assert_eq!(
+            u32::from(after_sequence.wrapping_sub(sequence)),
+            packets,
+            "sequence and timestamp keep step"
+        );
+        let skipped = session.stalled_packets() - before;
+        assert_eq!(skipped, u64::from(packets) - 1);
+        if late_burst {
+            assert_eq!(skipped, 0);
+            assert!(sent.late_ns >= late, "{sent:?}");
+            return;
+        }
+        assert!(session.stalls() >= 1);
+        // No more was given up than the limit asks: what goes next is
+        // still late, by nearly the limit.
+        assert!(skipped as i64 >= (late - limit) / packet - 1, "{skipped}");
+        assert!(
+            (limit - 2 * packet - 1_000..=limit).contains(&sent.late_ns),
+            "{sent:?}"
+        );
+        for _ in 0..100 {
+            let sent = session.send_next(&mut tone);
+            assert!(sent.resynced || sent.late_ns <= limit, "{sent:?}");
+        }
     }
 
     /// A stall longer than the sequence space (65,536 packet times; 70 s

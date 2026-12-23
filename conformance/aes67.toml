@@ -32,7 +32,7 @@ answer = "https://github.com/Anyway-Audio/anyway-stream/issues"
 
 [[identification]]
 item = "Implementation and version"
-answer = "Anyway Stream 0.1.0-beta.8: the `anyway` command and the `anyway-stream` library"
+answer = "Anyway Stream 0.1.0-beta.9: the `anyway` command and the `anyway-stream` library"
 
 [[identification]]
 item = "Systems"
@@ -744,7 +744,13 @@ id = "7.5-5"
 level = "shall"
 feature = "A sender is never late or early by more than 17 ms, or 17 packet times where that is less"
 answer = "partial"
-note = "Kept while the sending thread is woken in time: tested at 125 µs, measured at 1 ms. Woken late, it sends every packet that is due, up to 100 ms late, because a receiver with a deep enough buffer then loses nothing. --conformance strict does not change this yet"
+strict = "yes"
+evidence = [
+  "test:a_late_wake_is_a_burst_or_keeps_the_limit",
+  "ci:Sender timing at 125 µs",
+]
+departures = ["aes67.late-burst"]
+note = "By default a sender woken late sends every packet that is due, up to 100 ms late. Skipping them instead is a gap at every receiver, and an ordinary computer would skip often: on Windows, with every processor busy and no real-time scheduling, 5,104 of 4,800,000 wakes for 125 µs packets came past the limit in ten minutes, about 8 a second, on a machine where other tests ran for part of the time (`docs/hardware-results.md#how-late-a-sending-thread-is-woken`). With real-time scheduling none did when loaded, and 43 of 4,800,000 did when idle. Under strict what is past the limit is skipped; the time is looked at just before a packet is made, not as it leaves"
 
 [[section.statement]]
 id = "7.5-6"

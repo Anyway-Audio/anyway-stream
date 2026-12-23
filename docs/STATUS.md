@@ -3,7 +3,8 @@
 Kept by the project manager session (the Linux laptop). Every session
 working on any of the three repositories reads this first and says here,
 through a pull request, what it has in flight. Last updated 2026-12-22
-(at main 7570a2c, after #174, for the 0.1.0-beta.8 release).
+(at main 7570a2c, after #174, for the 0.1.0-beta.9 release;
+0.1.0-beta.8 was tagged and never released).
 
 ## Who owns what
 
@@ -48,7 +49,7 @@ repository was recreated; its pull
 requests are numbered from #1 again, and the numbers #38 to #46 in older
 notes are those of the repository before.
 
-Merged between `v0.1.0-beta.7` and `v0.1.0-beta.8`: #151, `anyway phc
+Merged between `v0.1.0-beta.7` and `v0.1.0-beta.9`: #151, `anyway phc
 --oscillator` and the leap-second fixes of `anyway phc sys`; #152, PTP's
 peer delay mechanism and IEEE 1588's default profiles; #153, a batch of
 fixes; #154, `anyway ptp sys`; and, as #170, #161 (compliance gaps and
@@ -153,14 +154,18 @@ published from `main` by `publish.yml` and tagged `v0.1.0-beta.7` (and
 hardware timestamps on Linux, the servos and `anyway phc`, `anyway ptp
 query`, `Input::probe`, TS-DF and the 125 µs sender timing in CI, the
 network guide, dependencies and MSRV 1.95.
-`0.1.0-beta.8` (2026-12-22) moves `anyway-stream`, `anyway-stream-audio`,
-`anyway-card-bridge` and `anyway-cli` to 0.1.0-beta.8; the Mac card
+`0.1.0-beta.8` (2026-12-22) was tagged and never released: its installer
+test failed on macOS in the release run, before any file was made, and
+nothing was published to crates.io. `0.1.0-beta.9` is the same release
+with the release run mended.
+`0.1.0-beta.9` (2026-12-22) moves `anyway-stream`, `anyway-stream-audio`,
+`anyway-card-bridge` and `anyway-cli` to 0.1.0-beta.9; the Mac card
 crates stay as they are. It is the first release without
 `anyway-stream-proto`, `anyway-dns` and `anyway-ptp-servo`, which Anyway
 Base releases on a line of its own (0.1.0-beta.9 there) and which the
 crates here require by range, with `anyway-conformance` and
 `anyway-link-core`. It is to be published from `main` by
-`publish.yml` and tagged `v0.1.0-beta.8` on the commit published. Its
+`publish.yml` and tagged `v0.1.0-beta.9` on the commit published. Its
 changes: `anyway link`, `--conformance`, new PTP clock identities (grandmaster
 allow-lists must be made again), a self-assessed statement for
 AES67-2023, `anyway ptp sys`, PTP's peer delay mechanism and the default
@@ -324,6 +329,18 @@ Sharing. Known gap: an Android phone tethering over USB probably reads
 `Wired` (not verified). To run it again:
 
     cargo test -p anyway-stream --lib link_kind_of_every_interface -- --ignored --nocapture
+
+Whether an interface has a link (`link::link_up`), 2026-12-22: on a Linux
+laptop its Wi-Fi, its USB Ethernet adapter, a VPN and loopback up; in a
+network namespace a veth whose far end was turned off `None`, and a dummy
+turned off down; on a Windows 11 desktop its two Ethernet cards, its
+Hyper-V `vEthernet` and loopback up; on a Mac its Wi-Fi (`en0`, status
+0x3, media 0x80), its USB Ethernet adapter (`en3`, 0x3, 0x100036) and
+loopback up, as `ifconfig` had them. Not yet seen: a cable pulled out of a
+real port on any system (on the Mac: the adapter in and no cable in it),
+and a Mac's bridge or tunnel. To run it:
+
+    cargo test -p anyway-stream --lib link_up_of_every_interface -- --ignored --nocapture
 
 ## Added, not breaking: what was played (`receive-silence`)
 

@@ -15,6 +15,7 @@ use anyway_stream::anchor::MediaAnchor;
 use anyway_stream::capture::{self, CaptureReader};
 use anyway_stream::clock::{ClockSource, MediaClock};
 use anyway_stream::delivery::{DeliveryCounts, DeliveryLog, RunCursor};
+use anyway_stream::levels::{Levels, Tap};
 use anyway_stream::net::local_now_ns;
 use anyway_stream::output_guard::{GuardCounters, GuardCounts, OutputLimit};
 use anyway_stream::playout::{LinkOffset, ResyncRule};
@@ -462,6 +463,40 @@ fn to_card<T: FromSample<f32>>(
     to_device(&floats[..n], out);
 }
 
+/// The last thing done to a block on its way to a card: guarded to the
+/// card's full scale, then measured as the card gets it, if its output is
+/// measured at all and somebody watches. Asks for no memory and takes no
+/// lock.
+struct CardEnd {
+    guard: Arc<GuardCounters>,
+    tap: Option<Tap>,
+}
+
+impl CardEnd {
+    /// For a float card, whose own block `data` is.
+    fn floats(&mut self, data: &mut [f32], limit: OutputLimit) {
+        self.guard.guard(data, limit);
+        self.measure(data);
+    }
+
+    /// For an integer card: `floats` converted into its block `out`.
+    fn convert<T: FromSample<f32>>(
+        &mut self,
+        floats: &mut [f32],
+        out: &mut [T],
+        limit: OutputLimit,
+    ) {
+        to_card(floats, out, limit, &self.guard);
+        self.measure(floats);
+    }
+
+    fn measure(&mut self, block: &[f32]) {
+        if let Some(tap) = &mut self.tap {
+            tap.measure(block);
+        }
+    }
+}
+
 /// Reads a sound card's own sample type as floats.
 fn from_device<T: Copy>(samples: &[T], out: &mut [f32])
 where
@@ -587,7 +622,7 @@ where
 
 /// An output stream on a card of any supported sample type. `fill` always
 /// writes floats; every block is guarded to the card's full scale
-/// (`options`; counted in `guard`) and, for an integer card, converted on
+/// (`options`), counted and measured by `end` and, for an integer card, converted on
 /// the way out, through space set aside here so the callback asks for no
 /// memory. The device's errors go to `failure`.
 fn output_stream<F>(
@@ -595,7 +630,7 @@ fn output_stream<F>(
     config: cpal::StreamConfig,
     format: SampleFormat,
     options: OutputOptions,
-    guard: Arc<GuardCounters>,
+    mut end: CardEnd,
     failure: DeviceFailure,
     mut fill: F,
 ) -> Result<cpal::Stream>
@@ -606,7 +641,7 @@ where
         device: &cpal::Device,
         config: cpal::StreamConfig,
         limit: OutputLimit,
-        guard: Arc<GuardCounters>,
+        mut end: CardEnd,
         failure: DeviceFailure,
         mut fill: F,
     ) -> Result<cpal::Stream>
@@ -620,7 +655,7 @@ where
             move |data: &mut [T], info: &OutputCallbackInfo| {
                 floats.resize(data.len(), 0.0);
                 fill(&mut floats, info);
-                to_card(&mut floats, data, limit, &guard);
+                end.convert(&mut floats, data, limit);
             },
             move |error| failure.record(error),
             None,
@@ -632,14 +667,14 @@ where
             config,
             move |data: &mut [f32], info: &OutputCallbackInfo| {
                 fill(data, info);
-                guard.guard(data, limit);
+                end.floats(data, limit);
             },
             move |error| failure.record(error),
             None,
         )?),
-        SampleFormat::I32 => converting::<i32, F>(device, config, limit, guard, failure, fill),
-        SampleFormat::I24 => converting::<I24, F>(device, config, limit, guard, failure, fill),
-        SampleFormat::I16 => converting::<i16, F>(device, config, limit, guard, failure, fill),
+        SampleFormat::I32 => converting::<i32, F>(device, config, limit, end, failure, fill),
+        SampleFormat::I24 => converting::<I24, F>(device, config, limit, end, failure, fill),
+        SampleFormat::I16 => converting::<i16, F>(device, config, limit, end, failure, fill),
         // card_limit refused every other format.
         other => Err(format!("output device uses {other} samples").into()),
     }
@@ -846,6 +881,7 @@ pub struct Output {
     control: Control,
     failure: DeviceFailure,
     guard: Arc<GuardCounters>,
+    levels: Arc<Levels>,
     paced: Arc<AtomicBool>,
     /// The device and its format, as a line to show: name, sample rate,
     /// channels and sample format.
@@ -888,6 +924,7 @@ impl Output {
         let (control, mut mixer) = Control::with_mixer(channels, rate);
         let failure = DeviceFailure::default();
         let guard = Arc::new(GuardCounters::new());
+        let (levels, tap) = Levels::new(channels);
         let paced = Arc::new(AtomicBool::new(false));
         let mut pacer = Pacer::new(rate, Direction::Output);
         let marked = paced.clone();
@@ -896,7 +933,10 @@ impl Output {
             config,
             format,
             options,
-            guard.clone(),
+            CardEnd {
+                guard: guard.clone(),
+                tap: Some(tap),
+            },
             failure.clone(),
             move |data: &mut [f32], info: &OutputCallbackInfo| {
                 // A device with no clock is held to its rate first (see `pace`).
@@ -917,6 +957,7 @@ impl Output {
             control,
             failure,
             guard,
+            levels,
             paced,
             description,
             channels,
@@ -952,6 +993,18 @@ impl Output {
     /// [`anyway_stream::output_guard::guard_words`].
     pub fn guarded(&self) -> GuardCounts {
         self.guard.read()
+    }
+
+    /// The levels of what the card is given, by output channel, after the
+    /// guard. Measured only while somebody holds a
+    /// [`anyway_stream::levels::LevelWatch`] on them: otherwise the
+    /// callback loads one flag a block.
+    ///
+    /// They are this `Output`'s. One opened in its place (the device was
+    /// lost, or its rate changed) has levels of its own: ask it again. A
+    /// watch on the old ones reads `None` for ever.
+    pub fn levels(&self) -> Arc<Levels> {
+        self.levels.clone()
     }
 
     /// The device's output channels.
@@ -1987,6 +2040,64 @@ mod tests {
         let limit = card_limit(format, OutputOptions::default()).unwrap();
         to_card(&mut floats, &mut out, limit, &counters);
         (out, counters.read())
+    }
+
+    /// What an output's levels say of a block of `value` in a card's format:
+    /// what the card is given, so after the guard's clamp; and the guard's
+    /// counts, which the measuring leaves alone.
+    fn measured_at_card<T: FromSample<f32> + Copy + Default>(
+        format: SampleFormat,
+        value: f32,
+    ) -> (f32, GuardCounts) {
+        let (levels, tap) = Levels::new(2);
+        let mut end = CardEnd {
+            guard: Arc::new(GuardCounters::new()),
+            tap: Some(tap),
+        };
+        let limit = card_limit(format, OutputOptions::default()).unwrap();
+        let mut watch = levels.watch().unwrap();
+        let mut floats = [value, 0.0].repeat(480);
+        if format == SampleFormat::F32 {
+            end.floats(&mut floats, limit);
+        } else {
+            end.convert(&mut floats, &mut [T::default(); 960], limit);
+        }
+        let all = watch.read().expect("a block was measured");
+        let peak = |channel: usize| all[channel].expect("sound").peak;
+        assert_eq!(peak(1), 0.0, "the other channel is silent");
+        (peak(0), end.guard.read())
+    }
+
+    #[test]
+    fn an_outputs_levels_are_of_what_the_card_is_given() {
+        for value in [1.5f32, 1.0, -1.0, 0.25, 0.0] {
+            let most = |full: f32| value.abs().min(if value < 0.0 { 1.0 } else { full });
+            let of = [
+                (measured_at_card::<f32>(SampleFormat::F32, value), 1.0),
+                (
+                    measured_at_card::<i32>(SampleFormat::I32, value),
+                    f32::from_bits(0x3F7F_FFFF),
+                ),
+                (
+                    measured_at_card::<I24>(SampleFormat::I24, value),
+                    8_388_607.0 / 8_388_608.0,
+                ),
+                (
+                    measured_at_card::<i16>(SampleFormat::I16, value),
+                    32_767.0 / 32_768.0,
+                ),
+            ];
+            for ((peak, counts), full) in of {
+                assert_eq!(peak, most(full), "{value} at a card of {full}");
+                assert_eq!(
+                    counts.clamped,
+                    if value > full { 480 } else { 0 },
+                    "{value} at a card of {full}"
+                );
+            }
+        }
+        let (peak, counts) = measured_at_card::<f32>(SampleFormat::F32, f32::NAN);
+        assert_eq!((peak, counts.non_finite), (0.0, 480), "silenced first");
     }
 
     #[test]

@@ -4,21 +4,150 @@
 
 # Anyway Stream: standards
 
-Self-assessed, for 0.1.0-beta.8. A standard without a statement has not been gone through row by row: nothing is claimed for it, and a short list of departures there is not a sign that it is met.
+Self-assessed, for 0.1.0-beta.9. A standard without a statement has not been gone through row by row: nothing is claimed for it, and a short list of departures there is not a sign that it is met.
 
 | Standard | As delivered | Under strict | Statement |
 |---|---|---|---|
-| IEEE 1588-2019 (with a-2023, b-2022, c-2024, d-2023, e-2024) | implements, with 7 departures and 38 open requirements | implements, with 3 departures and 37 open requirements | [ptp.md](ptp.md) |
-| AES67-2023 (PTP on the IEEE 1588-2019 basis) | implements, with 16 departures and 4 open requirements | implements, with 8 departures and 3 open requirements | [aes67.md](aes67.md) |
-| SMPTE ST 2059-2:2021 | implements, with 8 departures and 8 open requirements | implements, with 4 departures and 8 open requirements | [st2059-2.md](st2059-2.md) |
-| SMPTE ST 2110-10:2022 | implements, with 10 departures and 4 open requirements | implements, with 5 departures and 4 open requirements | [st2110-10.md](st2110-10.md) |
-| SMPTE ST 2110-30:2025 | implements, with 18 departures and 4 open requirements | implements, with 9 departures and 4 open requirements | [st2110-30.md](st2110-30.md) |
-| SMPTE ST 2110-31:2022 | implements, with 10 departures and 6 open requirements | implements, with 5 departures and 6 open requirements | [st2110-31.md](st2110-31.md) |
-| SMPTE ST 2022-7:2019 | implements, with 0 departures and 2 open requirements | implements, with 0 departures and 2 open requirements | [st2022-7.md](st2022-7.md) |
+| IEEE 1588-2019 (with a-2023, b-2022, c-2024, d-2023, e-2024) | no claim | no claim | none yet |
+| AES67-2023 (PTP on the IEEE 1588-2019 basis) | implements, with 17 departures and 4 open requirements | implements, with 8 departures and 2 open requirements | [aes67.md](aes67.md) |
+| SMPTE ST 2059-2:2021 | no claim | no claim | none yet |
+| SMPTE ST 2110-10:2022 | no claim | no claim | none yet |
 | RFC 6762, RFC 6763 | no claim | no claim | none yet |
 | RFC 2974 | no claim | no claim | none yet |
 | AES67-2018 | no claim | no claim | none yet |
 | IEEE 1588-2008 | no claim | no claim | none yet |
+
+## IEEE 1588-2019 (with a-2023, b-2022, c-2024, d-2023, e-2024)
+
+No claim. Known so far:
+
+### Departures
+
+On as delivered.
+
+| Departure | Clause | Here | The standard | Reason | Switch | Under strict |
+|---|---|---|---|---|---|---|
+| `ptp.foreign-window-floor` | IEEE 1588-2019 9.3.2.4.5 (shall) | a 4 s floor on the foreign-master window | four announce intervals | Slow masters qualify the same way as fast ones | --conformance (with aes67.announce-interval and aes67.announce-timeout) | off |
+| `ptp.follow-then-take-over` | IEEE 1588-2019 9.3.3 (shall) | a better clock follows the current master, then takes over | the state decision applies at once | No time step when a clock joins | --conformance (each election row on its own) | off |
+| `ptp.serve-hold` | IEEE 1588-2019 9.2.6.12 (shall) | after a better master goes, waits four of its largest recent Announce gaps (each at most 16 s; 6 s at least; 48 s while fewer than two are known) before serving | serves when the receipt timeout expires | No two masters when a lost master comes back | --conformance (each election row on its own) | off |
+| `ptp.two-worse-announces` | IEEE 1588-2019 9.3.3 (shall) | takes over at the second worse Announce | takes over at the first | One bad Announce cannot move the network (ER 1009 5.11) | --conformance (each election row on its own) | off |
+| `ptp.manufacturer-identity` | IEEE 1588-2019 8.2.5.2 (shall) | manufacturerIdentity 00-00-00 | an OUI or a CID the manufacturer owns | None is owned, and an Administrator CID is not owned (IEEE 802-2024 8.4.4.1) | none | stays |
+
+### Shortfalls
+
+Not deliberate: not built yet, and no setting changes them.
+
+| Departure | Clause | Here | The standard | Reason | Switch | Under strict |
+|---|---|---|---|---|---|---|
+| `ptp.port-states` | IEEE 1588-2019 9.2.5 (row A2) | no PRE_MASTER, UNCALIBRATED or PASSIVE state | the full state machine | Not built | none | stays |
+| `ptp.time-source` | IEEE 1588-2019 7.6.2.8 (row A27); IEEE 1588-2019 8.2.4.3 (row A29) | timeSource 0xA0 unless the program using the library says otherwise, also when NTP keeps the clock; currentUtcOffsetValid asks that NTP keeps it and, since phase 2, that the offset is known | taken from the real source | Not built | none | stays |
+
+### Options that depart
+
+Off as delivered: each departs only when its switch is used.
+
+| Departure | Clause | Here | The standard | Reason | Switch | Under strict |
+|---|---|---|---|---|---|---|
+| `ptp.step-guard` | IEEE 1588-2019 11.2 | refuses a time step larger than the limit | follows the master's time | ER 1009 hardening against a false master | --ptp-max-step | refused |
+| `ptp.leader-allow-list` | IEEE 1588-2019 9.3 (shall); IEEE 1588-2019 17.5 (may) | follows only listed grandmasters | follows the master the BMCA picks | An operator's list. The standard's own option, the acceptable master table (17.5), filters by the sending port, not by grandmaster identity, so this is not it: refused under strict | PtpConfig::allowed_grandmasters | refused |
+
+## SMPTE ST 2059-2:2021
+
+No claim. Known so far:
+
+### Departures from the standards it builds on
+
+On as delivered, against a standard this one references.
+
+| Departure | Clause | Here | The standard | Reason | Switch | Under strict |
+|---|---|---|---|---|---|---|
+| `ptp.foreign-window-floor` | IEEE 1588-2019 9.3.2.4.5 (shall) | a 4 s floor on the foreign-master window | four announce intervals | Slow masters qualify the same way as fast ones | --conformance (with aes67.announce-interval and aes67.announce-timeout) | off |
+| `ptp.follow-then-take-over` | IEEE 1588-2019 9.3.3 (shall) | a better clock follows the current master, then takes over | the state decision applies at once | No time step when a clock joins | --conformance (each election row on its own) | off |
+| `ptp.serve-hold` | IEEE 1588-2019 9.2.6.12 (shall) | after a better master goes, waits four of its largest recent Announce gaps (each at most 16 s; 6 s at least; 48 s while fewer than two are known) before serving | serves when the receipt timeout expires | No two masters when a lost master comes back | --conformance (each election row on its own) | off |
+| `ptp.two-worse-announces` | IEEE 1588-2019 9.3.3 (shall) | takes over at the second worse Announce | takes over at the first | One bad Announce cannot move the network (ER 1009 5.11) | --conformance (each election row on its own) | off |
+| `ptp.manufacturer-identity` | IEEE 1588-2019 8.2.5.2 (shall) | manufacturerIdentity 00-00-00 | an OUI or a CID the manufacturer owns | None is owned, and an Administrator CID is not owned (IEEE 802-2024 8.4.4.1) | none | stays |
+
+### Shortfalls
+
+Not deliberate: not built yet, and no setting changes them.
+
+| Departure | Clause | Here | The standard | Reason | Switch | Under strict |
+|---|---|---|---|---|---|---|
+| `ptp.port-states` | IEEE 1588-2019 9.2.5 (row A2) | no PRE_MASTER, UNCALIBRATED or PASSIVE state | the full state machine | Not built | none | stays |
+| `ptp.time-source` | IEEE 1588-2019 7.6.2.8 (row A27); IEEE 1588-2019 8.2.4.3 (row A29) | timeSource 0xA0 unless the program using the library says otherwise, also when NTP keeps the clock; currentUtcOffsetValid asks that NTP keeps it and, since phase 2, that the offset is known | taken from the real source | Not built | none | stays |
+| `stream.card-profile` | AES67-2023 A.2.2 (shall); ST 2059-2:2021 6.5 | `card` refuses --aes67-defaults and ST 2059-2 | the strict profile offered | Not built | none | stays |
+
+### Options that depart
+
+Off as delivered: each departs only when its switch is used.
+
+| Departure | Clause | Here | The standard | Reason | Switch | Under strict |
+|---|---|---|---|---|---|---|
+| `ptp.management-off` | AES67-2023 A.2.3 (shall); ST 2059-2:2021 6.3 (shall) | no management answers | the management mechanism answers | For a network that wants no remote PTP management | --ptp-management off | refused |
+| `ptp.step-guard` | IEEE 1588-2019 11.2 | refuses a time step larger than the limit | follows the master's time | ER 1009 hardening against a false master | --ptp-max-step | refused |
+| `ptp.leader-allow-list` | IEEE 1588-2019 9.3 (shall); IEEE 1588-2019 17.5 (may) | follows only listed grandmasters | follows the master the BMCA picks | An operator's list. The standard's own option, the acceptable master table (17.5), filters by the sending port, not by grandmaster identity, so this is not it: refused under strict | PtpConfig::allowed_grandmasters | refused |
+
+### Modes outside this statement
+
+While one of these runs, nothing here is claimed.
+
+| Departure | Clause | Here | The standard | Reason | Switch | Under strict |
+|---|---|---|---|---|---|---|
+| `ptp.sys-no-management` | AES67-2023 A.2.3 (shall); ST 2059-2:2021 6.3 (shall) | `anyway ptp sys` follows only, with no management answers | management answers | A follower for the system clock only | anyway ptp sys | refused |
+
+## SMPTE ST 2110-10:2022
+
+No claim. Known so far:
+
+### Departures
+
+On as delivered.
+
+| Departure | Clause | Here | The standard | Reason | Switch | Under strict |
+|---|---|---|---|---|---|---|
+| `st2110-10.tsmode` | ST 2110-10:2022 8.7 (should) | TSMODE and TSDELAY not written | written | Older readers | --timestamp-mode | off |
+| `st2110-10.ipv4-only` | ST 2110-10:2022 6.1 (should) | IPv4 only | IPv6 too | Not built | none | stays |
+
+### Departures from the standards it builds on
+
+On as delivered, against a standard this one references.
+
+| Departure | Clause | Here | The standard | Reason | Switch | Under strict |
+|---|---|---|---|---|---|---|
+| `ptp.foreign-window-floor` | IEEE 1588-2019 9.3.2.4.5 (shall) | a 4 s floor on the foreign-master window | four announce intervals | Slow masters qualify the same way as fast ones | --conformance (with aes67.announce-interval and aes67.announce-timeout) | off |
+| `ptp.follow-then-take-over` | IEEE 1588-2019 9.3.3 (shall) | a better clock follows the current master, then takes over | the state decision applies at once | No time step when a clock joins | --conformance (each election row on its own) | off |
+| `ptp.serve-hold` | IEEE 1588-2019 9.2.6.12 (shall) | after a better master goes, waits four of its largest recent Announce gaps (each at most 16 s; 6 s at least; 48 s while fewer than two are known) before serving | serves when the receipt timeout expires | No two masters when a lost master comes back | --conformance (each election row on its own) | off |
+| `ptp.two-worse-announces` | IEEE 1588-2019 9.3.3 (shall) | takes over at the second worse Announce | takes over at the first | One bad Announce cannot move the network (ER 1009 5.11) | --conformance (each election row on its own) | off |
+| `ptp.manufacturer-identity` | IEEE 1588-2019 8.2.5.2 (shall) | manufacturerIdentity 00-00-00 | an OUI or a CID the manufacturer owns | None is owned, and an Administrator CID is not owned (IEEE 802-2024 8.4.4.1) | none | stays |
+
+### Shortfalls
+
+Not deliberate: not built yet, and no setting changes them.
+
+| Departure | Clause | Here | The standard | Reason | Switch | Under strict |
+|---|---|---|---|---|---|---|
+| `ptp.port-states` | IEEE 1588-2019 9.2.5 (row A2) | no PRE_MASTER, UNCALIBRATED or PASSIVE state | the full state machine | Not built | none | stays |
+| `ptp.time-source` | IEEE 1588-2019 7.6.2.8 (row A27); IEEE 1588-2019 8.2.4.3 (row A29) | timeSource 0xA0 unless the program using the library says otherwise, also when NTP keeps the clock; currentUtcOffsetValid asks that NTP keeps it and, since phase 2, that the offset is known | taken from the real source | Not built | none | stays |
+| `stream.card-profile` | AES67-2023 A.2.2 (shall); ST 2059-2:2021 6.5 | `card` refuses --aes67-defaults and ST 2059-2 | the strict profile offered | Not built | none | stays |
+
+### Options that depart
+
+Off as delivered: each departs only when its switch is used.
+
+| Departure | Clause | Here | The standard | Reason | Switch | Under strict |
+|---|---|---|---|---|---|---|
+| `ptp.management-off` | AES67-2023 A.2.3 (shall); ST 2059-2:2021 6.3 (shall) | no management answers | the management mechanism answers | For a network that wants no remote PTP management | --ptp-management off | refused |
+| `ptp.step-guard` | IEEE 1588-2019 11.2 | refuses a time step larger than the limit | follows the master's time | ER 1009 hardening against a false master | --ptp-max-step | refused |
+| `ptp.leader-allow-list` | IEEE 1588-2019 9.3 (shall); IEEE 1588-2019 17.5 (may) | follows only listed grandmasters | follows the master the BMCA picks | An operator's list. The standard's own option, the acceptable master table (17.5), filters by the sending port, not by grandmaster identity, so this is not it: refused under strict | PtpConfig::allowed_grandmasters | refused |
+| `st2110-10.no-traceable` | ST 2110-10:2022 8.2 | the grandmaster named, with no traceable line | the traceable form | For receivers that check the grandmaster | --name-grandmaster | refused |
+
+### Modes outside this statement
+
+While one of these runs, nothing here is claimed.
+
+| Departure | Clause | Here | The standard | Reason | Switch | Under strict |
+|---|---|---|---|---|---|---|
+| `ptp.sys-no-management` | AES67-2023 A.2.3 (shall); ST 2059-2:2021 6.3 (shall) | `anyway ptp sys` follows only, with no management answers | management answers | A follower for the system clock only | anyway ptp sys | refused |
 
 ## RFC 6762, RFC 6763
 

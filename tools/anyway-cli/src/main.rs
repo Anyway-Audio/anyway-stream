@@ -121,6 +121,13 @@ static PTP_ELECTION: std::sync::OnceLock<anyway_stream::ptp_service::Election> =
 /// packets when there is no usable lock (`aes67.sync-fallback`), set from
 /// `--conformance` once.
 static SYNC_FALLBACK: AtomicBool = AtomicBool::new(true);
+/// Whether `send` and `card` send what fell due while its thread was woken late
+/// (`aes67.late-burst`), set from `--conformance` once.
+static LATE_BURST: AtomicBool = AtomicBool::new(true);
+/// [`LATE_BURST`], for `send` and for the sends of `card`.
+fn late_burst() -> bool {
+    LATE_BURST.load(Ordering::Relaxed)
+}
 /// Set from `--ptp-management` once, before any PTP service starts.
 static PTP_MANAGEMENT: AtomicBool = AtomicBool::new(true);
 
@@ -291,13 +298,16 @@ struct Cli {
     /// ptp.foreign-window-floor=off`, said as a warning when given
     #[arg(long, global = true)]
     aes67_defaults: bool,
-    /// How closely to keep to the standards (docs/design/conformance.md): a level
-    /// for all (`anyway`, the default; `strict`; `standard`), then
-    /// overrides by standard (`aes67=strict`) or by departure
-    /// (`ptp.serve-hold=on`), comma-separated. Under `strict` the PTP
+    /// How closely to keep to the standards (docs/conformance/README.md
+    /// lists each departure and its switch): a level for all (`anyway`, the default, or `strict`), then overrides by
+    /// standard (`aes67=strict`) or by departure (`ptp.serve-hold=on`),
+    /// comma-separated. Overrides alone are over the default, so
+    /// `aes67=strict` makes that standard strict, with those it builds on,
+    /// and leaves the rest. Under `strict` the PTP
     /// election is the standard one, PTP runs with AES67 Annex A's
     /// default values, `send` says TSMODE and TSDELAY, `receive` only
-    /// reports a sync failure, and a flag that departs is refused (exit
+    /// reports a sync failure, a sender woken late skips packets past
+    /// AES67 7.5's limit, and a flag that departs is refused (exit
     /// status 2) with the override that allows it. Said as a status line
     /// when given
     #[arg(long, global = true, value_name = "SPEC")]
@@ -363,7 +373,7 @@ struct Cli {
     ptp_delay_req_interval: Option<i8>,
     /// A master is lost N of its Announce intervals after its last, and
     /// this machine listens N of its own before it serves
-    /// (announceReceiptTimeout), 2 to 10; not under st2059-2 [default:
+    /// (announceReceiptTimeout), 2 to 10 [default:
     /// the profile's]
     #[arg(long, global = true, value_name = "N")]
     ptp_announce_timeout: Option<u8>,
@@ -826,7 +836,7 @@ fn main() {
     let _ = ctrlc::set_handler(|| STOP.store(true, Ordering::Relaxed));
     if let Err(error) = run(cli) {
         // A command line `--conformance` refuses: said as the setting
-        // says it, exit status 2 (docs/design/conformance.md 3.3).
+        // says it, exit status 2 (Anyway Base's docs/design/conformance.md, 3.3).
         if let Some(refused) = error.downcast_ref::<conformance::Refused>() {
             eprintln!("{refused}");
             std::process::exit(2);
@@ -921,6 +931,17 @@ fn apply_conformance(cli: &mut Cli) -> Result<conformance::Choice> {
     }
     if choice.given {
         eprintln!("{}", choice.status_line());
+        let runs_ptp = matches!(
+            cli.command,
+            Command::Ptp { .. }
+                | Command::Receive { .. }
+                | Command::Send { .. }
+                | Command::Card { .. }
+        );
+        let card = matches!(cli.command, Command::Card { .. });
+        for warning in choice.warnings(runs_ptp.then(|| cli_profile(cli)), card) {
+            eprintln!("{warning}");
+        }
     }
     Ok(choice)
 }
@@ -1007,6 +1028,7 @@ fn run(mut cli: Cli) -> Result<()> {
     let choice = apply_conformance(&mut cli)?;
     let _ = PTP_ELECTION.set(choice.election);
     SYNC_FALLBACK.store(!choice.sync_failure_report, Ordering::Relaxed);
+    LATE_BURST.store(choice.late_burst, Ordering::Relaxed);
     if let Command::Interfaces = cli.command {
         for (name, address) in net::interfaces() {
             println!(
@@ -2758,6 +2780,10 @@ impl PtpNarration {
             PtpEvent::TimeStepped { by_ns } => {
                 format!("PTP: time stepped by {}", signed_time(by_ns))
             }
+            PtpEvent::UtcOffsetDisputed { masters_s, host_s } => format!(
+                "PTP: serving the time of the grandmaster that went, with its UTC offset, {masters_s} \
+                 s, though this machine has {host_s} s; not announced as valid"
+            ),
             PtpEvent::NotServing(why) => {
                 self.serving = false;
                 format!("PTP: not serving: {}", why_not_serving(why, link))
@@ -4711,6 +4737,7 @@ fn send(
     config.payload_type = payload_type;
     config.format_parameters = format_parameters;
     config.name_grandmaster = describing.name_grandmaster;
+    config.late_burst = late_burst();
     let packet_ns = i64::from(format.frames) * 1_000_000_000 / i64::from(format.rate);
     let mut session = SendSession::open(interface, config, ptp.clone(), model)?;
     if let Some(warning) = session.dscp_warning() {
@@ -4988,7 +5015,7 @@ fn send(
                 late_sum as f64 / late_count.max(1) as f64 / 1e6,
                 worst_late as f64 / 1e6,
                 (packet_ns as f64 / 4e3).round() / 1e3,
-                stalled_status(session.stalled_packets()),
+                stalled_status(session.stalled_packets(), session.stalls(), late_burst()),
                 held_status(session.held()),
                 away_status(away),
                 failed_status(failed),
@@ -5021,7 +5048,8 @@ fn send(
     if session.stalled_packets() > 0 {
         eprintln!(
             "{}.",
-            stalled_status(session.stalled_packets()).trim_start_matches(" | ")
+            stalled_status(session.stalled_packets(), session.stalls(), late_burst())
+                .trim_start_matches(" | ")
         );
     }
     let float = float_status(session.non_finite(), session.subnormal());
@@ -5059,10 +5087,19 @@ fn send(
 /// What the status line adds once the sending thread has stalled past the
 /// point where the stream rejoins the present: the packets never sent
 /// for it, which receivers report as lost.
-fn stalled_status(stalled: u64) -> String {
-    match stalled {
-        0 => String::new(),
-        n => format!(" | {n} packets skipped by stalls of this sender (receivers count them lost)"),
+/// Without the late burst (`aes67.late-burst` off) it is the limit that is
+/// kept, how often says whether this machine is up to it.
+fn stalled_status(stalled: u64, times: u64, late_burst: bool) -> String {
+    match (stalled, late_burst) {
+        (0, _) => String::new(),
+        (n, true) => {
+            format!(" | {n} packets skipped by stalls of this sender (receivers count them lost)")
+        }
+        (n, false) => format!(
+            " | {n} packets skipped, {times} time{} this sender was woken too late, to keep \
+             AES67 7.5's limit (receivers count them lost)",
+            if times == 1 { "" } else { "s" }
+        ),
     }
 }
 
@@ -7480,11 +7517,19 @@ mod tests {
 
     #[test]
     fn stalls_are_counted_in_the_status_line_once_there_are_any() {
-        assert_eq!(stalled_status(0), "");
+        assert_eq!(stalled_status(0, 0, true), "");
+        assert_eq!(stalled_status(0, 0, false), "");
         assert_eq!(
-            stalled_status(150),
+            stalled_status(150, 1, true),
             " | 150 packets skipped by stalls of this sender (receivers count them lost)"
         );
+        // Keeping the limit: why, and how often.
+        assert_eq!(
+            stalled_status(73, 12, false),
+            " | 73 packets skipped, 12 times this sender was woken too late, to keep AES67 \
+             7.5's limit (receivers count them lost)"
+        );
+        assert!(stalled_status(9, 1, false).contains("1 time this"));
     }
 
     #[test]
@@ -7555,6 +7600,275 @@ mod tests {
         assert!(why.0.contains("ptp.leader-allow-list=on"), "{why}");
     }
 
+    /// Every `--conformance` that the statements, their facts and the
+    /// documents tell a reader to give is taken by this command and does
+    /// what it says: its own parser, then the setting as each run resolves
+    /// it, for each command that sends, receives or runs PTP. Files are
+    /// found by their directory, so a new one is tried with no change here.
+    #[test]
+    fn every_conformance_setting_printed_is_taken() {
+        use anyway_stream::conformance::{Level, Standard};
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut files = vec![root.join("README.md")];
+        let mut dirs = vec![root.join("docs"), root.join("conformance")];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|e| e == "md" || e == "toml") {
+                    files.push(path);
+                }
+            }
+        }
+        let (mut tried, mut statements) = (0, 0);
+        for path in &files {
+            let name = path.strip_prefix(&root).unwrap().display().to_string();
+            let text = std::fs::read_to_string(path).unwrap();
+            for line in printed_command_lines(&text) {
+                for whole in as_run(&line) {
+                    let choice = taken(&whole)
+                        .unwrap_or_else(|why| panic!("{name} prints {line:?}: {whole:?}: {why}"));
+                    // Each standard it sets to strict is.
+                    for s in Standard::ALL {
+                        let asked = line.iter().any(|word| {
+                            word.trim_start_matches("--conformance=")
+                                .split(',')
+                                .any(|item| item == format!("{}=strict", s.key()))
+                        });
+                        assert!(
+                            !asked || choice.resolved.level(s) == Level::Strict,
+                            "{name} prints {line:?}: {s} is not strict"
+                        );
+                    }
+                    tried += 1;
+                }
+            }
+            // A statement says how its own standard is made strict, and
+            // that is what the setting does, with all it builds on.
+            let stem = path.file_stem().unwrap().to_string_lossy();
+            let statement = name.starts_with("docs") && name.contains("conformance");
+            let Some(standard) = Standard::from_key(&stem).filter(|_| statement) else {
+                continue;
+            };
+            let claim = text
+                .lines()
+                .find(|l| l.starts_with("- **Under `--conformance "))
+                .unwrap_or_else(|| panic!("{name} says nothing of strict"));
+            let given = printed_command_lines(claim);
+            assert_eq!(given.len(), 1, "{name}: {claim}");
+            for whole in as_run(&given[0]) {
+                let choice = taken(&whole).unwrap();
+                assert_eq!(choice.resolved.level(standard), Level::Strict, "{name}");
+                assert_eq!(choice.undercut(), [], "{name}");
+            }
+            // Given as the statement prints it, it draws no warning: a flag
+            // it needs besides is in the same line.
+            let ptp = &as_run(&given[0])[0];
+            let profile = cli_profile(&{
+                let mut cli = Cli::try_parse_from(ptp).unwrap();
+                apply_conformance(&mut cli).unwrap();
+                cli
+            });
+            let warned = taken(ptp).unwrap().warnings(Some(profile), false);
+            assert!(warned.is_empty(), "{name}: {claim}\nit warns: {warned:?}");
+            statements += 1;
+        }
+        assert!(tried > 4 && statements > 0, "{tried} and {statements}");
+    }
+
+    /// Whether this command takes a command line: parsed, the setting
+    /// resolved, and the flags it sets taken together. `card` has no strict
+    /// AES67 profile yet (`stream.card-profile`), and says so: that refusal
+    /// alone is let through.
+    fn taken(line: &[String]) -> std::result::Result<conformance::Choice, String> {
+        let mut cli = Cli::try_parse_from(line).map_err(|e| e.to_string())?;
+        let choice = apply_conformance(&mut cli).map_err(|e| e.to_string())?;
+        let profile = cli_profile(&cli);
+        let domain = cli.domain.unwrap_or(profile.default_domain());
+        match profile_flags_refused(&cli, profile, domain) {
+            Some(why) if !(choice.annex_a && why.contains("`card` does not take them")) => Err(why),
+            _ => Ok(choice),
+        }
+    }
+
+    /// The command lines to try for a printed one: itself, or, for a
+    /// setting with no command, one for each command that uses it.
+    fn as_run(line: &[String]) -> Vec<Vec<String>> {
+        if line[0] == "anyway" {
+            return vec![line.to_vec()];
+        }
+        [
+            &["ptp"][..],
+            &["send"],
+            &["send", "--card", "Studio"],
+            &["receive", "x"],
+            &["card"],
+        ]
+        .into_iter()
+        .map(|command| {
+            std::iter::once("anyway")
+                .chain(line.iter().map(String::as_str))
+                .chain(command.iter().copied())
+                .map(str::to_string)
+                .collect()
+        })
+        .collect()
+    }
+
+    /// What a Markdown or TOML text prints with a `--conformance`, in code
+    /// spans and in fenced blocks, as words: a command line from `anyway`
+    /// on, or a setting alone. A placeholder (`<SPEC>`) is none.
+    fn printed_command_lines(text: &str) -> Vec<Vec<String>> {
+        let mut fenced = false;
+        let mut printed: Vec<String> = Vec::new();
+        let mut open: Option<String> = None;
+        for line in text.lines() {
+            if line.trim_start().starts_with("```") {
+                fenced = !fenced;
+            } else if fenced {
+                // A command may go on after a backslash; a comment is none.
+                let line = line.split(" #").next().unwrap_or_default().trim();
+                let whole = open.take().unwrap_or_default() + line;
+                match whole.strip_suffix('\\') {
+                    Some(start) => open = Some(start.to_string()),
+                    None => printed.push(whole),
+                }
+            } else {
+                printed.extend(line.split('`').skip(1).step_by(2).map(str::to_string));
+            }
+        }
+        printed
+            .iter()
+            .map(|p| p.split_whitespace().map(str::to_string).collect())
+            .filter_map(|words: Vec<String>| {
+                let at = words
+                    .iter()
+                    .position(|w| w == "--conformance" || w.starts_with("--conformance="))?;
+                let spec = match words[at].split_once('=') {
+                    Some((_, spec)) => spec,
+                    None => words.get(at + 1)?.as_str(),
+                };
+                if spec.starts_with('<') {
+                    return None;
+                }
+                // `target/release/anyway`, `sudo anyway` and the like.
+                let command = words[..at]
+                    .iter()
+                    .position(|w| w == "anyway" || w.ends_with("/anyway"));
+                Some(match command {
+                    Some(c) => std::iter::once("anyway".to_string())
+                        .chain(words[c + 1..].iter().cloned())
+                        .collect(),
+                    None => words[at..].to_vec(),
+                })
+            })
+            .collect()
+    }
+
+    /// What `--conformance` asks of a stream sent has to reach every place
+    /// that opens one, on every system: each function here, or of the card's
+    /// bridge, that makes a `SendConfig` or a `SendSpec` sets each of these
+    /// fields. Read from the source, as the Mac's are not built elsewhere.
+    /// A new setting of a send belongs in the list.
+    #[test]
+    fn every_send_made_here_has_what_the_setting_asks() {
+        const SET: [&str; 1] = ["late_burst"];
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut made = Vec::new();
+        for dir in [
+            root.join("src"),
+            root.join("../../crates/anyway-card-bridge/src"),
+        ] {
+            let mut dirs = vec![dir];
+            while let Some(dir) = dirs.pop() {
+                for entry in std::fs::read_dir(dir).unwrap() {
+                    let path = entry.unwrap().path();
+                    if path.is_dir() {
+                        dirs.push(path);
+                    } else if path.extension().is_some_and(|e| e == "rs") {
+                        let text = std::fs::read_to_string(&path).unwrap();
+                        made.extend(sends_made(&path.display().to_string(), &text));
+                    }
+                }
+            }
+        }
+        let places: Vec<&str> = made.iter().map(|(place, _)| place.as_str()).collect();
+        // `send`, the Mac's `card` and the bridge under it: at least these.
+        for known in ["main.rs", "mac_card.rs", "bridge.rs"] {
+            assert!(
+                places.iter().any(|p| p.contains(known)),
+                "{known}: {places:?}"
+            );
+        }
+        for (place, body) in &made {
+            for field in SET {
+                assert!(
+                    body.contains(&format!(".{field} = ")),
+                    "{place} makes a send and does not set {field}"
+                );
+            }
+        }
+    }
+
+    /// The functions of a source file, before its tests, that make a send:
+    /// where, and their text up to the brace that closes them.
+    fn sends_made(file: &str, text: &str) -> Vec<(String, String)> {
+        let text = text.replace("\r\n", "\n");
+        let code = text.split("\nmod tests {").next().unwrap_or_default();
+        let lines: Vec<&str> = code.lines().collect();
+        let mut out = Vec::new();
+        for (at, line) in lines.iter().enumerate() {
+            let makes = ["SendConfig::new(", "SendSpec::new("]
+                .iter()
+                .any(|make| line.contains(make));
+            if !makes || line.trim_start().starts_with("//") {
+                continue;
+            }
+            let is_fn = |l: &str| l.trim_start().split(' ').any(|word| word == "fn");
+            let start = (0..=at).rev().find(|&k| is_fn(lines[k])).unwrap_or(at);
+            let indent = lines[start].len() - lines[start].trim_start().len();
+            let close = format!("{}}}", " ".repeat(indent));
+            let end = (at..lines.len()).find(|&k| lines[k] == close).unwrap_or(at);
+            out.push((format!("{file}:{}", at + 1), lines[start..=end].join("\n")));
+        }
+        out
+    }
+
+    #[test]
+    fn printed_command_lines_are_found_wherever_they_are() {
+        let text = "Give `--conformance strict`, `--conformance=aes67=strict` or \
+                    `--conformance <SPEC>`; --conformance alone is none, nor `--conformance`.\n\
+                    ```sh\n\
+                    sudo target/release/anyway --conformance ptp=strict ptp  # follow\n\
+                    anyway send \\\n  --conformance strict\n\
+                    anyway ptp\n\
+                    ```\n\
+                    note = \"only `anyway --conformance strict ptp`\"\n";
+        let lines: Vec<String> = printed_command_lines(text)
+            .iter()
+            .map(|l| l.join(" "))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "--conformance strict",
+                "--conformance=aes67=strict",
+                "anyway --conformance ptp=strict ptp",
+                "anyway send --conformance strict",
+                "anyway --conformance strict ptp",
+            ]
+        );
+        // And what is wrong is refused, or is not what it says.
+        for wrong in [
+            "--conformance aes76=strict",
+            "--conformance=ptp-2008=strict",
+        ] {
+            let line = printed_command_lines(&format!("`{wrong}`")).remove(0);
+            assert!(as_run(&line).iter().all(|l| taken(l).is_err()), "{wrong}");
+        }
+    }
+
     #[test]
     fn conformance_strict_sets_what_the_standards_ask() {
         use anyway_stream::ptp_service::Election;
@@ -7599,7 +7913,10 @@ mod tests {
         // The old flag: the Annex A defaults, this program's election.
         let (cli, choice) = applied(&["--aes67-defaults", "ptp"]).unwrap();
         assert_eq!(cli_profile(&cli), PtpProfile::Aes67Defaults);
-        assert_eq!(choice.election, Election::ANYWAY);
+        assert_eq!(
+            choice.election,
+            Election::ANYWAY.with_foreign_window_floor(Some(false))
+        );
         // A departing flag: refused, with the override that allows it.
         let refused = applied(&["--conformance", "strict", "--ptp-max-step", "5", "ptp"])
             .err()
