@@ -966,10 +966,12 @@ impl RingReader {
         self.head_number().map(|head| head as u32)
     }
 
-    /// The oldest frame the ring still holds; None before the first write.
-    /// The writer moves it on before it writes over a frame: asked after a
-    /// read, every frame of that read that was written over, also while it
-    /// was read, is before it. One atomic load beside the head's.
+    /// The oldest frame the ring still holds; None before the first write,
+    /// and before the first after the stream was forgotten. The writer moves
+    /// it on before it writes over a frame: asked after a read, every frame
+    /// of that read that was written over, also while it was read, is before
+    /// it, unless the stream was forgotten meanwhile. One atomic load beside
+    /// the head's.
     pub fn oldest(&self) -> Option<u32> {
         self.head_number().map(|_| self.shared.floor.load(ORDER))
     }
