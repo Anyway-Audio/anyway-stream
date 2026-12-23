@@ -28,7 +28,7 @@ its notes, which are below, as well as these.
 What is in it, the fault first:
 
 - **Fixed, old and serious:** playing could fall silent for seconds after a
-  stall of about 1.4 s (`RingReader::arrivals`, since 0.1.0-beta.3). See the
+  stall of about 1.4 s (`RingReader::arrivals`, in every version since 0.1.0-alpha.5). See the
   entry under Fixed.
 - A stream that dnsmasq serves is found with `--dns-domain`.
 - A send at a high rate goes silent less easily on a busy machine, and the
