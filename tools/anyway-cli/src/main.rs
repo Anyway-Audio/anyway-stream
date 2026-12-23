@@ -274,7 +274,8 @@ struct Cli {
     /// default, 250, is a computer's: behind any clock at 249 or less (a
     /// Dante unit measured at 249, devices left at 128); 248 or less
     /// leads such a Dante unit, 127 or less devices at 128 whatever their
-    /// quality [default: 250; 128 with --aes67-defaults]
+    /// quality [default: 250; 128 with --aes67-defaults,
+    /// --conformance strict and --ptp-profile 1588-e2e or 1588-p2p]
     #[arg(long, global = true)]
     priority1: Option<u8>,
     /// priority2, 0 to 255 (for `ptp`, `receive` and `send`): ranks clocks
@@ -1576,11 +1577,11 @@ fn cli_profile(cli: &Cli) -> PtpProfile {
 }
 
 /// The priority1 asked for with --grandmaster: --priority1, else 128
-/// under `--aes67-defaults` (AES67-2018 A.2.2) and a computer's 250
-/// otherwise.
+/// under `--aes67-defaults` (AES67-2018 A.2.2) and IEEE 1588's default
+/// profiles (I.3.2, I.4.2), and a computer's 250 otherwise.
 fn priority1(cli: &Cli, profile: PtpProfile) -> u8 {
     cli.priority1
-        .unwrap_or(if profile == PtpProfile::Aes67Defaults {
+        .unwrap_or(if profile.serves_by_quality_at_128() {
             DEFAULT_PRIORITY
         } else {
             COMPUTER_PRIORITY1
@@ -6350,6 +6351,49 @@ mod tests {
         let cli = parsed(&["--aes67-defaults", "card"]);
         let why = profile_flags_refused(&cli, cli_profile(&cli), 0).unwrap();
         assert!(why.contains("`card` does not take"), "{why}");
+    }
+
+    /// IEEE 1588-2019 I.3.2 and I.4.2: priority1 is 128 by default, also
+    /// with --grandmaster: read off the Announce of the clock the command
+    /// line asks for. AES67 keeps a computer's 250.
+    #[test]
+    fn a_grandmaster_announces_its_profiles_default_priority1() {
+        use anyway_stream::ordinary_clock::{ClockConfig, OrdinaryClock};
+        use anyway_stream::proto::ptp::{self, Message, PortIdentity};
+        let announced = |args: &[&str]| {
+            let cli = Cli::try_parse_from([&["anyway", "--grandmaster"], args, &["ptp"]].concat())
+                .unwrap();
+            let profile = cli_profile(&cli);
+            let mut options = PtpOptions::follow(0);
+            options.grandmaster = cli.grandmaster;
+            options.priority1 = priority1(&cli, profile);
+            let asked = ptp_config_with_profile(options, false, 1, profile);
+            let Serve::Prefer { priority1 } = asked.serve else {
+                panic!("{:?}", asked.serve)
+            };
+            let own = PortIdentity {
+                clock: ClockIdentity([2, 0, 0, 0xff, 0xfe, 0, 0, 1]),
+                port: 1,
+            };
+            let mut config = ClockConfig::preferred(asked.domain, own, priority1, 128);
+            config.profile = asked.profile;
+            let mut clock =
+                OrdinaryClock::new(config, anyway_stream::clock::ClockModel::fixed(0, 0));
+            (0..10_000i64)
+                .flat_map(|step| clock.poll(step * 10_000_000))
+                .find_map(|sent| match ptp::parse(&sent.bytes) {
+                    Ok((_, Message::Announce(announce))) => Some(announce.priority1),
+                    _ => None,
+                })
+                .expect("it serves")
+        };
+        for profile in ["1588-e2e", "1588-p2p"] {
+            assert_eq!(announced(&["--ptp-profile", profile]), 128, "{profile}");
+            let given = announced(&["--ptp-profile", profile, "--priority1", "250"]);
+            assert_eq!(given, 250, "{profile}");
+        }
+        assert_eq!(announced(&["--aes67-defaults"]), 128);
+        assert_eq!(announced(&[]), 250);
     }
 
     /// SMPTE ER 1009:2023 section 7 (backlog F62): management answering

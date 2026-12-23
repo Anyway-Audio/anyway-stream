@@ -1217,6 +1217,13 @@ pub struct ClockConfig {
     /// Change it only for a clock that really has a better reference;
     /// a better claim than the truth takes the network's clock from a
     /// better clock.
+    ///
+    /// A clockClass of 1 to 127 is not carried through to IEEE 1588-2019's
+    /// state decision: such a clock is to be PASSIVE while a better master
+    /// is there (9.3.3, figure 33), and this one follows that master
+    /// instead, also under [`Election::STANDARD`]. With 128 or more, as
+    /// every constructor and [`crate::ptp_service`] give, PASSIVE is never
+    /// asked of a clock with one port.
     pub quality: ClockQuality,
     /// The grandmasters this clock may follow, when set: an Announce
     /// naming any other is refused ([`PtpEvent::GrandmasterRefused`]), so

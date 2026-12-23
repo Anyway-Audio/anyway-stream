@@ -15,11 +15,15 @@ under them and stay as written.
 
 ### Added: closer to IEEE 1588 and SMPTE ST 2059-2
 
-`anyway-stream` and the `anyway` command. As delivered only the leap
-second and the Pdelay_Req interval under ST 2059-2 change.
+`anyway-stream` and the `anyway` command. Without
+`--conformance strict` three things change: the leap second, `--grandmaster`
+under IEEE 1588's own profiles, and the Pdelay_Req interval under ST 2059-2.
 
 - **priority2 can be set** (IEEE 1588-2019 7.6.2.4): `--priority2`, 0 to
   255, 128 by default (`PtpConfig::priority2`).
+- **`--grandmaster` under `--ptp-profile 1588-e2e` or `1588-p2p` announces
+  priority1 128**, the profiles' default (I.3.2, I.4.2), unless
+  `--priority1` is given. It announced 250. Under `aes67` it stays 250.
 - **A leap second is announced ahead** (9.4): when this machine's time
   service or leap second list knows of one, a clock serving its own time
   says so from 12 h before, and changes its UTC offset at that midnight.

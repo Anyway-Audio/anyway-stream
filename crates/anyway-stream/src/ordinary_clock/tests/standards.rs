@@ -470,7 +470,7 @@ fn the_variance_is_over_one_second() {
     assert_eq!(crate::steadiness::TAU_NS, S);
 }
 
-/// 9.2.5 and figure 33: this program's clocks (class 248, or 255 for one
+/// 9.2.5 and figure 33: the clocks the commands run (class 248, or 255 for one
 /// that only follows) are never in PRE_MASTER or PASSIVE: one goes from
 /// listening to serving with no time between (9.2.6.11: N is 0 for M1 and
 /// M2), and to following from serving. The other states are read back.
