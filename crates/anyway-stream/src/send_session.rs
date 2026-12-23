@@ -373,7 +373,8 @@ pub struct SendConfig {
     /// stream's name (see [session_id]), which changes when either does.
     ///
     /// A session is its id together with the origin address in the `o=`
-    /// line, which is always the sender's interface address. So a stream
+    /// line, the sender's interface address unless [`SendConfig::origin`]
+    /// gives another. So a stream
     /// opened again with the same id from the same address (after a
     /// restart, a new destination or a new name) is the same session to a
     /// receiver, announced with a newer version. From another address it
@@ -394,6 +395,21 @@ pub struct SendConfig {
     /// versions of a session are unique and strictly rising, and none is
     /// below one the process has taken (and forgotten) for any session.
     pub session_id: Option<u64>,
+    /// The address in the session's `o=` line. `None`: the interface's own,
+    /// as [`SendConfig::session_id`] describes. Given, with the session id,
+    /// by a computer that takes over a stream another one sent, so that a
+    /// receiver that knows a session by that line takes it as the same one,
+    /// or by one whose own address changed.
+    ///
+    /// Only that line changes. The source filter names the address the
+    /// packets come from, and the SAP packet says who announces it. This
+    /// crate's [`crate::browse::Browser`] knows an announced session by
+    /// who announces it, so to it a stream taken over is still another one.
+    ///
+    /// Refused ([`SendError::Origin`]) when it is no address of a host:
+    /// 0.0.0.0, a multicast group or 255.255.255.255, or a loopback address
+    /// on an interface that is not loopback.
+    pub origin: Option<Ipv4Addr>,
     /// The sample rate, in hertz: [`SAMPLE_RATE`] (48 kHz) unless changed;
     /// one of [`SEND_RATES`] (see [check_format]).
     pub sample_rate: u32,
@@ -513,6 +529,7 @@ impl SendConfig {
             channels,
             domain: 0,
             session_id: None,
+            origin: None,
             sample_rate: SAMPLE_RATE,
             encoding: Encoding::L24,
             frames_per_packet: FRAMES_PER_PACKET,
@@ -554,6 +571,9 @@ pub enum SendError {
         /// The domain the clock service follows.
         service: u8,
     },
+    /// An address for the session's `o=` line ([`SendConfig::origin`]) that
+    /// is no address of a host.
+    Origin(Ipv4Addr),
     /// A session id of 0, or one past 32 bits, which SDP readers do not
     /// all take.
     SessionId(u64),
@@ -624,6 +644,11 @@ impl fmt::Display for SendError {
             SendError::Legs(error) => {
                 write!(f, "the two legs cannot be one duplicated stream: {error}")
             }
+            SendError::Origin(origin) => write!(
+                f,
+                "{origin} cannot be a session's origin: it must be the address of a computer \
+                 (a loopback address only for a stream sent on loopback)"
+            ),
             SendError::SessionId(id) => write!(
                 f,
                 "session id {id} is out of range: it must be 1 to {}",
@@ -875,6 +900,23 @@ impl Versions {
     #[cfg(test)]
     fn len(&self) -> usize {
         self.newest.lock().unwrap().len()
+    }
+}
+
+/// The address in a session's `o=` line: the one given, if it can be a
+/// host's, or the interface's.
+fn session_origin(given: Option<Ipv4Addr>, interface: Ipv4Addr) -> Result<Ipv4Addr, SendError> {
+    match given {
+        None => Ok(interface),
+        Some(origin)
+            if origin.is_unspecified()
+                || origin.is_multicast()
+                || origin.is_broadcast()
+                || (origin.is_loopback() && !interface.is_loopback()) =>
+        {
+            Err(SendError::Origin(origin))
+        }
+        Some(origin) => Ok(origin),
     }
 }
 
@@ -1806,14 +1848,15 @@ impl SendSession {
             }
             None => None,
         };
+        let origin = session_origin(config.origin, interface)?;
         let (session_version, announced_version) = next_version(
-            interface,
+            origin,
             session_id,
             net::system_tai_ns() as u64 / 1_000_000_000,
         );
         let stream = StreamInfo {
             name,
-            origin: interface,
+            origin,
             session_id,
             session_version,
             destination,
