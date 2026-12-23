@@ -212,9 +212,11 @@ fn under_the_standard_election_the_window_is_four_of_the_clocks_own_intervals() 
 fn under_the_standard_election_a_clock_that_starts_listens_for_its_receipt_time_out() {
     let mut starts = Vec::new();
     for last in 1..9 {
-        let mut intervals = PortIntervals::default();
-        intervals.log_announce_interval = Some(0);
-        intervals.announce_receipt_timeout = Some(2);
+        let intervals = PortIntervals {
+            log_announce_interval: Some(0),
+            announce_receipt_timeout: Some(2),
+            ..PortIntervals::default()
+        };
         let config = ClockConfig {
             intervals,
             sequence_seed: u64::from(last),

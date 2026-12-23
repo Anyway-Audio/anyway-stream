@@ -1314,9 +1314,9 @@ fn a_wrong_packet_time_in_the_description_loses_nothing() {
         reader.read(head.wrapping_sub(4_800), &mut audio);
         let first = (audio[0] * scale(Encoding::L24)).round() as i64;
         let n0 = (first + i64::from(offset(Encoding::L24))) as u32;
-        for (at, frame) in audio.chunks_exact(2).enumerate() {
+        for (at, frame) in audio.as_chunks::<2>().0.iter().enumerate() {
             let want = |c| pattern(Encoding::L24, n0 + at as u32, c) as f32 / scale(Encoding::L24);
-            assert_eq!(frame, [want(0), want(1)], "frame {at}");
+            assert_eq!(*frame, [want(0), want(1)], "frame {at}");
         }
     }
 }
@@ -1413,7 +1413,7 @@ fn rtcp_beside_and_among_the_media_is_ignored() {
     reader.read(head.wrapping_sub(9_600), &mut audio);
     let first = (audio[0] * scale(Encoding::L24)).round() as i64;
     let n0 = (first + i64::from(offset(Encoding::L24))) as u32;
-    for (at, frame) in audio.chunks_exact(2).enumerate() {
+    for (at, frame) in audio.as_chunks::<2>().0.iter().enumerate() {
         let want = pattern(Encoding::L24, n0 + at as u32, 0) as f32 / scale(Encoding::L24);
         assert_eq!(frame[0], want, "frame {at}");
     }
