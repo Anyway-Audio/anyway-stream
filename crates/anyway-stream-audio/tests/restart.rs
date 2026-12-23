@@ -307,6 +307,11 @@ impl Card {
             if wait > 0 {
                 std::thread::sleep(Duration::from_nanos(wait as u64));
             }
+            #[cfg(feature = "test-hooks")]
+            {
+                let late = (local_now_ns() - self.next_ns).max(0);
+                anyway_stream::judged::late_by(Duration::from_nanos(late as u64));
+            }
             self.mixer
                 .render(&mut data, self.next_ns + AHEAD_NS, AHEAD_NS);
             self.played.extend_from_slice(&data);
@@ -645,51 +650,53 @@ fn a_sleep_during_which_the_sender_restarted_recovers_through_the_restart_path()
 #[cfg(feature = "test-hooks")]
 #[test]
 fn an_interface_that_goes_away_and_comes_back_plays_again_with_nothing_lost() {
-    let _alone = SLEEPS.write().unwrap_or_else(|e| e.into_inner());
-    if !loopback_multicast() {
-        return;
-    }
-    let info = stream(5, 25_012, 9_100_005, 5_151);
-    let sender = Sender::start(&info);
-    let session = receive(&info);
-    let mut card = Card::new(&session);
-    card.play_for(800);
-    assert!(card.level(100) > 0.3, "the tone plays before");
-    anyway_stream::link::set_away_for_test(Ipv4Addr::LOCALHOST, true);
-    sender.unheard_for(2_500);
-    card.play_for(2_500);
-    anyway_stream::link::set_away_for_test(Ipv4Addr::LOCALHOST, false);
-    card.play_for(2_000);
-    drop(sender);
+    anyway_stream::judged::judged(|| {
+        let _alone = SLEEPS.write().unwrap_or_else(|e| e.into_inner());
+        if !loopback_multicast() {
+            return;
+        }
+        let info = stream(5, 25_012, 9_100_005, 5_151);
+        let sender = Sender::start(&info);
+        let session = receive(&info);
+        let mut card = Card::new(&session);
+        card.play_for(800);
+        assert!(card.level(100) > 0.3, "the tone plays before");
+        anyway_stream::link::set_away_for_test(Ipv4Addr::LOCALHOST, true);
+        sender.unheard_for(2_500);
+        card.play_for(2_500);
+        anyway_stream::link::set_away_for_test(Ipv4Addr::LOCALHOST, false);
+        card.play_for(2_000);
+        drop(sender);
 
-    let mut cursor = 0;
-    let seen = events(&session, &mut cursor);
-    let sentences: Vec<String> = seen.iter().map(|e| e.to_string()).collect();
-    assert!(
-        seen.iter()
-            .any(|e| matches!(e, ReceiveEvent::InterfaceGone)),
-        "{sentences:#?}"
-    );
-    assert!(
-        seen.iter()
-            .any(|e| matches!(e, ReceiveEvent::InterfaceBack { .. })),
-        "{sentences:#?}"
-    );
-    let counts = session.counts();
-    assert_eq!((counts.lost, counts.restarts()), (0, 0), "{counts:?}");
-    assert!(counts.away > 1_000, "{counts:?}");
-    assert!(card.level(300) > 0.3, "the tone plays again");
-    let delivered = card.stats.delivery();
-    let away = delivered.silent_frames_for(SilenceCause::InterfaceAway);
-    assert!(away >= 48 * 1_000, "{away} frames away");
-    // Until it is seen gone (two looks, up to 1.25 s), the stream's
-    // silence is only missing: no more than that.
-    let missing = delivered.silent_frames_for(SilenceCause::Missing);
-    assert!(
-        missing <= 48 * 1_250,
-        "{missing} frames missing: {delivered:?}"
-    );
-    assert_eq!(session.ended(), None);
+        let mut cursor = 0;
+        let seen = events(&session, &mut cursor);
+        let sentences: Vec<String> = seen.iter().map(|e| e.to_string()).collect();
+        assert!(
+            seen.iter()
+                .any(|e| matches!(e, ReceiveEvent::InterfaceGone)),
+            "{sentences:#?}"
+        );
+        assert!(
+            seen.iter()
+                .any(|e| matches!(e, ReceiveEvent::InterfaceBack { .. })),
+            "{sentences:#?}"
+        );
+        let counts = session.counts();
+        assert_eq!((counts.lost, counts.restarts()), (0, 0), "{counts:?}");
+        assert!(counts.away > 1_000, "{counts:?}");
+        assert!(card.level(300) > 0.3, "the tone plays again");
+        let delivered = card.stats.delivery();
+        let away = delivered.silent_frames_for(SilenceCause::InterfaceAway);
+        assert!(away >= 48 * 1_000, "{away} frames away");
+        // Until it is seen gone (two looks, up to 1.25 s), the stream's
+        // silence is only missing: no more than that.
+        let missing = delivered.silent_frames_for(SilenceCause::Missing);
+        assert!(
+            missing <= 48 * 1_250,
+            "{missing} frames missing: {delivered:?}"
+        );
+        assert_eq!(session.ended(), None);
+    });
 }
 
 /// (g) Another thread stalls in the middle of recording a sleep (a

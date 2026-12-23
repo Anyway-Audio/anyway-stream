@@ -25,30 +25,21 @@
 //! `anyway_stream::link::set_away_for_test` takes one away. The hook is the
 //! whole process's, so the tests here take turns.
 //!
-//! # A busy machine
-//!
-//! The delays between the legs are a few milliseconds, and the player reads
-//! 20 ms on. Where the machine has other work, a thread here may wait far
-//! longer than that for a processor (measured on a build machine at a load
-//! of 20 on 14 cores: up to 55 ms), and what is then late is late through
-//! no fault of the receiver's. So how long threads waited is measured
-//! during each run ([`Watch`]), and [`judged`] runs a test again that
-//! failed while one waited longer than [`HELD_UP`]. A failure in a run in
-//! which none did counts at once. Each run not judged is counted and said on
-//! the terminal, also where the test passes in the end: tests that are
-//! disturbed everywhere judge nothing, and that must be noticed.
+//! On a busy machine a thread may wait longer for a processor than the
+//! delays here are: a run in which one did is not judged
+//! ([`anyway_stream::judged`]).
 //!
 //! `cargo test -p anyway-stream --features test-hooks --test redundant_receive`
 
-use std::collections::{HashMap, HashSet};
-use std::io::Write;
+use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddrV4, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use anyway_stream::anchor::{LegDisagreement, ProtectionLoss, ReceiveEvent, RestartKind};
 use anyway_stream::clock::{ClockModel, MediaClock};
+use anyway_stream::judged::late_by;
 use anyway_stream::link;
 use anyway_stream::media_clock::MediaClockKind;
 use anyway_stream::net::{self, local_now_ns};
@@ -86,109 +77,10 @@ fn one_at_a_time() -> MutexGuard<'static, ()> {
     TURN.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// The wait for a processor from which on a run that fails is not judged: a
-/// copy sent 9 ms behind is read 11 ms later.
-const HELD_UP: Duration = Duration::from_millis(10);
-/// How often a test is run that a busy machine disturbs each time.
-const RUNS: usize = 8;
-
-/// The longest any thread waited for a processor in this run, in µs.
-static WAITED_US: AtomicU64 = AtomicU64::new(0);
-
-/// The runs so far, and those of them that failed and were not judged.
-static RUN: AtomicU64 = AtomicU64::new(0);
-static NOT_JUDGED: AtomicU64 = AtomicU64::new(0);
-
-fn waited(wait: Duration) {
-    let us = u64::try_from(wait.as_micros()).unwrap_or(u64::MAX);
-    WAITED_US.fetch_max(us, Ordering::Relaxed);
-}
-
-/// Watches, while it lives, for threads that wait for a processor: by one
-/// of its own that sleeps a millisecond at a time and sees how much longer
-/// it was; and on Linux by what the system says of every thread here. The
-/// sender says itself how late it is ([`Pair::send`]).
-struct Watch {
-    stop: Arc<AtomicBool>,
-    thread: Option<std::thread::JoinHandle<()>>,
-}
-
-impl Watch {
-    fn start() -> Watch {
-        let stop = Arc::new(AtomicBool::new(false));
-        let stopped = stop.clone();
-        let thread = std::thread::spawn(move || {
-            let mut before = queued();
-            while !stopped.load(Ordering::Relaxed) {
-                let start = Instant::now();
-                std::thread::sleep(Duration::from_millis(1));
-                waited(start.elapsed().saturating_sub(Duration::from_millis(1)));
-                let now = queued();
-                for (thread, wait) in &now {
-                    if let Some(was) = before.get(thread) {
-                        waited(wait.saturating_sub(*was));
-                    }
-                }
-                before = now;
-            }
-        });
-        Watch {
-            stop,
-            thread: Some(thread),
-        }
-    }
-}
-
-impl Drop for Watch {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
-}
-
-/// How long each thread of this process has waited for a processor so far:
-/// the second number of its `schedstat` (Linux; nothing elsewhere).
-fn queued() -> HashMap<std::ffi::OsString, Duration> {
-    let tasks = std::fs::read_dir("/proc/self/task").into_iter().flatten();
-    let of = |task: std::fs::DirEntry| {
-        let text = std::fs::read_to_string(task.path().join("schedstat")).ok()?;
-        let wait = text.split_whitespace().nth(1)?.parse().ok()?;
-        Some((task.file_name(), Duration::from_nanos(wait)))
-    };
-    tasks.flatten().filter_map(of).collect()
-}
-
-/// Runs `test` alone, and again if it fails while the machine held a thread
-/// up (see the notes above).
+/// Runs `test` alone, and judges it as [`anyway_stream::judged`] does.
 fn judged(test: fn()) {
     let _turn = one_at_a_time();
-    for run in 1..=RUNS {
-        WAITED_US.store(0, Ordering::Relaxed);
-        let watch = Watch::start();
-        let outcome = std::panic::catch_unwind(test);
-        drop(watch);
-        let runs = RUN.fetch_add(1, Ordering::Relaxed) + 1;
-        let Err(failure) = outcome else {
-            return;
-        };
-        let wait = Duration::from_micros(WAITED_US.load(Ordering::Relaxed));
-        if wait < HELD_UP {
-            println!("no thread waited longer than {wait:?} for a processor: it counts");
-            std::panic::resume_unwind(failure);
-        }
-        let not_judged = NOT_JUDGED.fetch_add(1, Ordering::Relaxed) + 1;
-        let test = std::thread::current();
-        // Not by `println`, which cargo keeps back where the test passes.
-        let _ = writeln!(
-            std::io::stderr(),
-            "NOT JUDGED: {} run {run}: a thread waited {wait:?} for a processor; \
-             {not_judged} of {runs} runs of these tests so far",
-            test.name().unwrap_or("a test"),
-        );
-    }
-    panic!("the machine was too busy in each of {RUNS} runs to judge this");
+    anyway_stream::judged::judged(test);
 }
 
 fn loopback_multicast() -> bool {
@@ -413,7 +305,7 @@ impl Pair {
             while Instant::now() < due {
                 std::thread::sleep(Duration::from_micros(200));
             }
-            waited(due.elapsed());
+            late_by(due.elapsed());
             let send_a = |sent: &mut Vec<[Option<Instant>; 2]>| {
                 if tick < script.n && !script.drop_a.contains(&tick) {
                     let (socket, to) = &self.sends[0];
