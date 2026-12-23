@@ -186,9 +186,7 @@ development tools the project is built with.
 ## Licence
 
 Copyright (C) 2026 Chase Fiore. Licensed under the [GNU Affero General
-Public License, version 3 or later](LICENSE) (AGPL-3.0-or-later) from
-`0.1.0-beta.3` on. Releases already published keep their licence: MPL-2.0
-from `0.1.0-alpha.3` to `0.1.0-beta.2`, MIT or Apache-2.0 before that.
+Public License, version 3 or later](LICENSE) (AGPL-3.0-or-later).
 Commercial licences are offered too ([COMMERCIAL.md](COMMERCIAL.md)); the
 project's names are covered by [TRADEMARKS.md](TRADEMARKS.md). What the
 AGPL asks of you, in short: [docs/licensing.md](docs/licensing.md).
