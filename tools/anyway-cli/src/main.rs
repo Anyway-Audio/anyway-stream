@@ -7630,6 +7630,16 @@ mod tests {
                 assert_eq!(choice.resolved.level(standard), Level::Strict, "{name}");
                 assert_eq!(choice.undercut(), [], "{name}");
             }
+            // Given as the statement prints it, it draws no warning: a flag
+            // it needs besides is in the same line.
+            let ptp = &as_run(&given[0])[0];
+            let profile = cli_profile(&{
+                let mut cli = Cli::try_parse_from(ptp).unwrap();
+                apply_conformance(&mut cli).unwrap();
+                cli
+            });
+            let warned = taken(ptp).unwrap().warnings(Some(profile), false);
+            assert!(warned.is_empty(), "{name}: {claim}\nit warns: {warned:?}");
             statements += 1;
         }
         assert!(tried > 4 && statements > 0, "{tried} and {statements}");
