@@ -231,7 +231,7 @@ level = "may"
 feature = "A sender sets the DF bit"
 answer = "no"
 evidence = ["ci:PTP, RTP, SAP and IGMP over the pair"]
-note = "By default it is off, so that a router with a smaller link does not drop the stream. Under strict it is set, on Linux and Windows; read off the wire on Linux"
+note = "By default it is off, so that a router with a smaller link does not drop the stream. `strict`, `st2110-10=strict` and the ST 2110 standards built on it set it, on Linux and Windows; `aes67=strict` by itself does not. Read off the wire on Linux"
 
 [[section.statement]]
 id = "6.1-4"
