@@ -413,6 +413,12 @@ impl IntervalRanges {
 }
 
 impl PtpProfile {
+    /// portDS.announceReceiptTimeout's range: 2 to 10 under every profile
+    /// (IEEE 1588-2008 J.3.2, ST 2059-2 6.5.2).
+    pub fn receipt_timeout_range(self) -> std::ops::RangeInclusive<u8> {
+        J_ANNOUNCE_RECEIPT_TIMEOUT
+    }
+
     /// The ranges the port values are held to under this profile: AES67's
     /// (AES67-2023 A.2.2) under the AES67 profiles, IEEE 1588-2008 J.3.2's
     /// and J.4.2's under the default profiles; none under ST 2059-2, which
@@ -449,33 +455,13 @@ pub const AES67_LOG_SYNC_INTERVAL: std::ops::RangeInclusive<i8> = -4..=1;
 /// bound relative to logSyncInterval.
 pub const AES67_LOG_MIN_DELAY_REQ_INTERVAL: std::ops::RangeInclusive<i8> = -3..=5;
 
+const RECEIPT_TIMEOUT: &str = "announceReceiptTimeout";
+
 impl PortIntervals {
     /// Why these values are refused under `profile`: a value outside the
-    /// profile's range ([`PtpProfile::interval_ranges`]), or any value
-    /// under ST 2059-2. `None` when they are taken.
+    /// profile's range ([`PtpProfile::interval_ranges`]), or any but
+    /// announceReceiptTimeout under ST 2059-2. `None` when they are taken.
     pub fn refusal(&self, profile: PtpProfile) -> Option<String> {
-        let given = [
-            ("logAnnounceInterval", self.log_announce_interval.is_some()),
-            ("logSyncInterval", self.log_sync_interval.is_some()),
-            (
-                "logMinDelayReqInterval",
-                self.log_min_delay_req_interval.is_some(),
-            ),
-            (
-                "announceReceiptTimeout",
-                self.announce_receipt_timeout.is_some(),
-            ),
-        ];
-        let Some(ranges) = profile.interval_ranges() else {
-            let named: Vec<&str> = given.iter().filter(|g| g.1).map(|g| g.0).collect();
-            return (!named.is_empty()).then(|| {
-                format!(
-                    "{} cannot be set under the {} profile, which only follows here",
-                    named.join(", "),
-                    profile.name()
-                )
-            });
-        };
         fn outside<T: PartialOrd + std::fmt::Display + Copy>(
             name: &str,
             value: Option<T>,
@@ -491,6 +477,34 @@ impl PortIntervals {
                 )
             })
         }
+        let given = [
+            ("logAnnounceInterval", self.log_announce_interval.is_some()),
+            ("logSyncInterval", self.log_sync_interval.is_some()),
+            (
+                "logMinDelayReqInterval",
+                self.log_min_delay_req_interval.is_some(),
+            ),
+            (RECEIPT_TIMEOUT, self.announce_receipt_timeout.is_some()),
+        ];
+        let Some(ranges) = profile.interval_ranges() else {
+            // One that only follows still says how long it waits for its
+            // master's Announces.
+            let refused = given.iter().filter(|g| g.1 && g.0 != RECEIPT_TIMEOUT);
+            let named: Vec<&str> = refused.map(|g| g.0).collect();
+            if named.is_empty() {
+                return outside(
+                    RECEIPT_TIMEOUT,
+                    self.announce_receipt_timeout,
+                    &profile.receipt_timeout_range(),
+                    "ST 2059-2 6.5.2",
+                );
+            }
+            return Some(format!(
+                "{} cannot be set under the {} profile, which only follows here",
+                named.join(", "),
+                profile.name()
+            ));
+        };
         let sync = self
             .log_sync_interval
             .unwrap_or_else(|| profile.sync_log_interval());
@@ -523,7 +537,7 @@ impl PortIntervals {
         })
         .or_else(|| {
             outside(
-                "announceReceiptTimeout",
+                RECEIPT_TIMEOUT,
                 self.announce_receipt_timeout,
                 &ranges.announce_receipt_timeout,
                 ranges.clause,
@@ -1290,7 +1304,7 @@ impl Gaps {
             PtpProfile::Aes67Defaults | PtpProfile::Ieee1588E2E | PtpProfile::Ieee1588P2P => {
                 receipt.map_or(AES67_ANNEX_A_RECEIPT_TIMEOUT, i64::from) * interval
             }
-            PtpProfile::St2059_2 => ST2059_2_RECEIPT_TIMEOUT * interval,
+            PtpProfile::St2059_2 => receipt.map_or(ST2059_2_RECEIPT_TIMEOUT, i64::from) * interval,
         }
     }
 }
@@ -1786,6 +1800,8 @@ pub struct Follower {
     /// ([`PortIntervals::announce_receipt_timeout`]): the profile's
     /// otherwise.
     receipt_timeout: Option<u8>,
+    /// See [`Follower::set_needs_sync`].
+    needs_sync: bool,
     master: Option<Master>,
     /// minorVersionPTP (the high four bits of header octet 1) of the last
     /// Announce of the master followed, and that master. Shown only; no
@@ -1968,6 +1984,7 @@ impl Follower {
             // P2P only when its clock gives it link delays.
             mechanism: crate::peer_delay::DelayMechanism::E2E,
             receipt_timeout: None,
+            needs_sync: true,
             master: None,
             master_minor: None,
             foreign: Vec::new(),
@@ -2040,6 +2057,12 @@ impl Follower {
     /// default profiles. Under the others it is ignored.
     pub(crate) fn set_receipt_timeout(&mut self, receipt: Option<u8>) {
         self.receipt_timeout = receipt;
+    }
+
+    /// Whether a master must send Syncs to be followed
+    /// ([`crate::ordinary_clock::Election::needs_sync`]).
+    pub(crate) fn set_needs_sync(&mut self, needs_sync: bool) {
+        self.needs_sync = needs_sync;
     }
 
     /// The last Sync measured since this was last asked, if any.
@@ -2427,7 +2450,7 @@ impl Follower {
             // Make before break: while the master followed is healthy, the
             // better one waits for its first Sync, the lock kept meanwhile
             // (only one waits: the best).
-            if self.healthy(now_ns) {
+            if self.needs_sync && self.healthy(now_ns) {
                 let best_waiting = self.candidate.as_ref().is_none_or(|(c, _)| {
                     better((&announce, header.source), (&c.announce, c.port), receiver)
                 });
@@ -3205,7 +3228,8 @@ impl Follower {
             .as_ref()
             .is_some_and(|m| m.sync.unusable(now_local_ns))
         {
-            if self.candidate.is_some() || self.best_foreign(now_local_ns).is_some() {
+            let another = self.candidate.is_some() || self.best_foreign(now_local_ns).is_some();
+            if self.needs_sync && another {
                 let dropped = self.master.take().expect("checked above");
                 self.reset_measurements();
                 let barred_ns = self.bar(dropped.port, now_local_ns);
@@ -4990,6 +5014,40 @@ pub(crate) mod tests {
         assert!(locked_since.is_some_and(|at| at < 2_000_000_000));
     }
 
+    /// The election as IEEE 1588-2019 9.3.2.3 has it: Announces alone are
+    /// weighed. The better master is followed once it has qualified, with no
+    /// time from it while it sends no Sync, and is neither waited for nor
+    /// barred.
+    #[test]
+    fn under_the_standard_election_a_better_master_needs_no_sync() {
+        let mut follower = Follower::new(0, port(9));
+        follower.set_needs_sync(false);
+        let mut backup = Network::new(port(2));
+        backup.priority1 = 200;
+        backup.send_qualifying_announces(&mut follower, 0);
+        let mut moved_at = None;
+        let said = best_without_sync_and_a_backup(&mut follower, false, 40, |follower, now| {
+            let master = follower.status().master;
+            match moved_at {
+                None if master == Some(port(1)) => moved_at = Some(now),
+                None => assert_eq!(master, Some(port(2)), "at {now}"),
+                Some(_) => {
+                    assert_eq!(master, Some(port(1)), "at {now}");
+                    assert!(!follower.locked(), "at {now}");
+                    assert!(!follower.barred(port(1), now));
+                }
+            }
+        });
+        // At its second Announce.
+        assert!(
+            moved_at.is_some_and(|at| at <= 1_250_000_000),
+            "{moved_at:?}"
+        );
+        // That it sends none is still said.
+        assert!(said.iter().all(|(_, n)| n.barred_ns.is_none()), "{said:?}");
+        assert_eq!(said.len(), 1);
+    }
+
     #[test]
     fn a_master_barred_again_within_10_minutes_is_barred_twice_as_long_up_to_60_s() {
         let mut follower = Follower::new(0, port(9));
@@ -6683,7 +6741,12 @@ pub(crate) mod tests {
         /// one, 9.2.6.12); left unset, 3.
         #[test]
         fn a_configured_receipt_timeout_sets_when_the_master_is_lost() {
-            for profile in [PtpProfile::Ieee1588E2E, PtpProfile::Ieee1588P2P] {
+            for profile in [
+                PtpProfile::Ieee1588E2E,
+                PtpProfile::Ieee1588P2P,
+                // ST 2059-2 6.5.2.
+                PtpProfile::St2059_2,
+            ] {
                 for (receipt, n) in [(Some(2u8), 2i64), (Some(10), 10), (None, 3)] {
                     let log = 1;
                     let interval = interval_ns(log);

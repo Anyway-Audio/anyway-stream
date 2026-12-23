@@ -21,6 +21,19 @@ under them and stay as written.
   a file that is not in the repository. It does not check headings
   (`#...`) or addresses outside the repository.
 
+### Changed: `--conformance strict` weighs masters by their Announces alone
+
+- Under the standard election (`Election::STANDARD`) a better master that has
+  qualified is followed at once, not at its first Sync, and one that sends no
+  Sync is not left alone for 10 to 60 s (IEEE 1588-2019 9.3.2.3). While it
+  sends none there is no time. The default stays as it was
+  (`Election::needs_sync`, new).
+- `--ptp-announce-timeout` is taken under `st2059-2`, 2 to 10 (ST 2059-2
+  6.5.2); it was refused.
+- A clock that only follows reports priority1 and priority2 as 128, the
+  default of the profiles, not 255. It never competes, so nothing else
+  changes.
+
 ## Anyway Stream 0.1.0-beta.9 (2026-12-22)
 
 0.1.0-beta.8 was tagged and never released: its installer test failed on

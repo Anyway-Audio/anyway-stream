@@ -1182,9 +1182,10 @@ pub struct ClockConfig {
     pub election: Election,
 }
 
-/// This program's three departures from the election IEEE 1588-2019
-/// gives (Anyway Base's docs/design/conformance.md, rows `ptp.follow-then-take-over`,
-/// `ptp.serve-hold` and `ptp.two-worse-announces`), each on (`true`, the
+/// This program's departures from the election IEEE 1588-2019 gives
+/// (Anyway Base's docs/design/conformance.md, rows
+/// `ptp.follow-then-take-over`, `ptp.serve-hold`, `ptp.two-worse-announces`
+/// and `ptp.sync-required`), each on (`true`, the
 /// default) or off. Off, the clock does what 9.3.3 and 9.2.6.12 say: it
 /// applies the state decision at once and serves when the receipt
 /// time-out expires.
@@ -1205,28 +1206,39 @@ pub struct Election {
     /// row before this clock takes over (SMPTE ER 1009 5.11). Off: at the
     /// first such Announce.
     pub second_worse: bool,
+    /// A better master is followed at its first Sync, the one before kept
+    /// till then, and one that announces and sends no Sync is left alone for
+    /// 10 to 60 s while another is known. Off: the best by its Announces is
+    /// followed at once and for as long as it is the best, with no time
+    /// from it while it sends no Sync (IEEE 1588-2019 9.3.2.3 weighs
+    /// Announces alone).
+    pub needs_sync: bool,
 }
 
 impl Election {
-    /// This program's election: all three departures on.
+    /// This program's election: all departures on.
     pub const ANYWAY: Election = Election {
         follow_first: true,
         serve_hold: true,
         second_worse: true,
+        needs_sync: true,
     };
-    /// The election IEEE 1588-2019 gives: all three off.
+    /// The election IEEE 1588-2019 gives: all off.
     pub const STANDARD: Election = Election {
         follow_first: false,
         serve_hold: false,
         second_worse: false,
+        needs_sync: false,
     };
 
-    /// With each departure as given.
+    /// With each of three departures as given; with all of them off it is
+    /// [`Election::STANDARD`], else [`Election::needs_sync`] is on.
     pub const fn new(follow_first: bool, serve_hold: bool, second_worse: bool) -> Election {
         Election {
             follow_first,
             serve_hold,
             second_worse,
+            needs_sync: follow_first || serve_hold || second_worse,
         }
     }
 }
@@ -1461,8 +1473,10 @@ impl ClockConfig {
             domain,
             identity,
             master_capable: false,
-            priority1: LAST_RESORT_PRIORITY,
-            priority2: LAST_RESORT_PRIORITY,
+            // It never competes; what it says of itself is the default of
+            // every profile (IEEE 1588-2019 I.3.2, ST 2059-2 6.5.2).
+            priority1: DEFAULT_PRIORITY,
+            priority2: DEFAULT_PRIORITY,
             utc_offset_valid: false,
             sequence_seed: 0,
             ptp_minor_version: 1,
@@ -1535,13 +1549,10 @@ impl ClockConfig {
     }
 
     fn receipt_timeout_override(&self) -> Option<u8> {
-        let r = self.interval_ranges()?;
-        self.intervals.announce_receipt_timeout.map(|n| {
-            n.clamp(
-                *r.announce_receipt_timeout.start(),
-                *r.announce_receipt_timeout.end(),
-            )
-        })
+        let range = self.profile.receipt_timeout_range();
+        self.intervals
+            .announce_receipt_timeout
+            .map(|n| n.clamp(*range.start(), *range.end()))
     }
 
     /// How long a clock that may serve listens before it does: three
@@ -2134,6 +2145,7 @@ impl OrdinaryClock {
         let mut follower = Follower::with_profile(config.domain, config.identity, config.profile);
         follower.set_delay_mechanism(mechanism);
         follower.set_receipt_timeout(config.receipt_timeout_override());
+        follower.set_needs_sync(config.election.needs_sync);
         OrdinaryClock {
             config,
             follower,
