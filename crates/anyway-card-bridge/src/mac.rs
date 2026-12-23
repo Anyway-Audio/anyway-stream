@@ -24,6 +24,11 @@ use crate::rules::card_idle;
 /// limit, `anyway_card_layout::MAX_CHANNELS`).
 const MOST_CHANNELS: usize = 256;
 
+/// Frames the ring of the card's outputs holds
+/// (`anyway_card_layout::RING_FRAMES`, part of the shared layout: 171 ms at
+/// 48 kHz, 43 ms at 192 kHz).
+const RING_FRAMES: u64 = 8_192;
+
 /// How long the card may take to change its size before start.
 const RESIZE_NS: i64 = 5_000_000_000;
 
@@ -314,6 +319,10 @@ impl CardIo for RtCard {
 
     fn read_output(&self, frame: u64, out: &mut [f32]) -> Result<usize, Stale> {
         Card::read_output(&self.card, frame, out).map_err(|Reconfigured| Stale)
+    }
+
+    fn oldest_output(&self, _: u64) -> u64 {
+        self.card.status().output_head.saturating_sub(RING_FRAMES)
     }
 
     /// The input frames the plug-in missed since this owner took the card

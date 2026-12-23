@@ -140,6 +140,16 @@ pub trait CardIo {
     /// interleaved, as many channels wide as the card has outputs; gives
     /// how many frames were real (the rest silence).
     fn read_output(&self, frame: u64, out: &mut [f32]) -> Result<usize, Stale>;
+    /// The oldest frame of its outputs the card still has: what it kept of
+    /// those before is gone, and [`CardIo::read_output`] reads silence for
+    /// them. `near` is a frame just read, for a card that counts in fewer
+    /// bits. Asked on the real-time thread after a read that came late, so
+    /// that a send says it had no audio where the card had lost it. By
+    /// default 0: a card that keeps everything, or does not say.
+    fn oldest_output(&self, near: u64) -> u64 {
+        let _ = near;
+        0
+    }
     /// Read by the engine once a pass, on the real-time thread (so: no
     /// allocation, lock or blocking call): input frames the card missed so
     /// far, whether no program is using the card, whether it is driven and
@@ -653,21 +663,15 @@ pub(crate) fn feed_least_delay(least_delay: u32, card_packet: u32, feed_packet: 
     least_delay.saturating_add(feed_packet.saturating_sub(card_packet))
 }
 
-/// Frames of the card's output an [`OutputHistory`] holds at `rate`: 200 ms
-/// at every rate. A pass that falls behind by less still finds what it has
-/// not sent, as far as the card's own ring kept it until the pass read it:
-/// 16,384 frames on PipeWire's (85 ms at 192 kHz), 8,192 on the Mac's (43
-/// ms), which its layout fixes.
-pub(crate) const fn history_frames(rate: u32) -> usize {
-    rate.div_ceil(5) as usize
-}
-
 /// The card's recent output, kept so that packets can be cut from it by
 /// card frame. Its memory is allocated once, in [`OutputHistory::new`].
 pub(crate) struct OutputHistory {
     /// `frames` frames at up to `max_channels`; frame `f` at slot
     /// `f % frames`, `channels` wide.
     samples: Vec<f32>,
+    /// By the same slot: whether the frame is the card's, not one it had
+    /// lost before it was read ([`OutputHistory::push_lost`]).
+    real: Vec<bool>,
     frames: usize,
     max_channels: usize,
     /// The width of what is held; 0 when nothing is.
@@ -690,11 +694,11 @@ impl OutputHistory {
         self.frames
     }
 
-    /// Holds [`history_frames`] of `rate`, at most `max_channels` wide.
-    pub(crate) fn new(max_channels: usize, rate: u32) -> OutputHistory {
-        let frames = history_frames(rate);
+    /// Holds the last `frames` frames, at most `max_channels` wide.
+    pub(crate) fn new(max_channels: usize, frames: usize) -> OutputHistory {
         OutputHistory {
             samples: vec![0.0; frames * max_channels],
+            real: vec![false; frames],
             frames,
             max_channels,
             channels: 0,
@@ -708,6 +712,33 @@ impl OutputHistory {
     /// another width, restarts: what was held before is gone. A width the
     /// history cannot hold leaves it holding nothing.
     pub(crate) fn push(&mut self, first_frame: u64, channels: usize, samples: &[f32]) {
+        let frames = samples.len() / channels.max(1);
+        self.extend(first_frame, channels, frames, |history, frame, slot| {
+            let from = (frame - first_frame) as usize * channels;
+            history.samples[slot * channels..][..channels]
+                .copy_from_slice(&samples[from..from + channels]);
+            history.real[slot] = true;
+        });
+    }
+
+    /// Keeps the place of `frames` card frames from `first_frame` on that
+    /// the card no longer had when they were read: they are cut as frames
+    /// not held, and what is held before them stays.
+    pub(crate) fn push_lost(&mut self, first_frame: u64, channels: usize, frames: usize) {
+        self.extend(first_frame, channels, frames, |history, _, slot| {
+            history.real[slot] = false;
+        });
+    }
+
+    /// Goes on to `first_frame + frames` ([`OutputHistory::push`]), `keep`
+    /// called with each frame that is held then and its slot.
+    fn extend(
+        &mut self,
+        first_frame: u64,
+        channels: usize,
+        frames: usize,
+        mut keep: impl FnMut(&mut OutputHistory, u64, usize),
+    ) {
         if channels == 0 || channels > self.max_channels {
             self.channels = 0;
             return;
@@ -717,19 +748,14 @@ impl OutputHistory {
             self.start = first_frame;
             self.end = first_frame;
         }
-        let frames = samples.len() / channels;
+        let end = first_frame + frames as u64;
         // More than the history holds: only the end can be kept.
-        let skip = frames.saturating_sub(self.frames);
-        let from = first_frame + skip as u64;
-        for (index, frame) in samples[skip * channels..frames * channels]
-            .chunks_exact(channels)
-            .enumerate()
-        {
-            let slot = ((from + index as u64) % self.frames as u64) as usize * channels;
-            self.samples[slot..slot + channels].copy_from_slice(frame);
+        let oldest = end.saturating_sub(self.frames as u64);
+        for frame in first_frame.max(oldest)..end {
+            keep(self, frame, (frame % self.frames as u64) as usize);
         }
-        self.end = first_frame + frames as u64;
-        self.start = self.start.max(self.end.saturating_sub(self.frames as u64));
+        self.end = end;
+        self.start = self.start.max(oldest);
     }
 
     /// Copies channels [`first_channel`, `first_channel + n`) of card frames
@@ -769,7 +795,11 @@ impl OutputHistory {
             if at < 0 || (at as u64) < self.start || at as u64 >= self.end {
                 continue;
             }
-            let slot = (at as u64 % self.frames as u64) as usize * self.channels + first_channel;
+            let slot = (at as u64 % self.frames as u64) as usize;
+            if !self.real[slot] {
+                continue;
+            }
+            let slot = slot * self.channels + first_channel;
             dest.copy_from_slice(&self.samples[slot..slot + n]);
             real += 1;
         }
@@ -808,7 +838,11 @@ impl OutputHistory {
             if at < 0 || (at as u64) < self.start || at as u64 >= self.end {
                 continue;
             }
-            let slot = (at as u64 % self.frames as u64) as usize * self.channels;
+            let slot = (at as u64 % self.frames as u64) as usize;
+            if !self.real[slot] {
+                continue;
+            }
+            let slot = slot * self.channels;
             let held = &self.samples[slot..slot + self.channels];
             for (sample, &channel) in dest.iter_mut().zip(outputs) {
                 *sample = held[channel as usize];
@@ -1384,6 +1418,8 @@ mod tests {
         (frame % 1_000_000) as f32 + 1.0 + channel as f32 * 0.25
     }
 
+    const HISTORY_FRAMES: usize = 9_600;
+
     fn outputs(first: u64, frames: usize, channels: usize) -> Vec<f32> {
         (0..frames as u64)
             .flat_map(|i| (0..channels).map(move |c| output(first + i, c)))
@@ -1392,7 +1428,7 @@ mod tests {
 
     #[test]
     fn history_gives_back_what_was_pushed_by_frame_and_channel() {
-        let mut history = OutputHistory::new(256, 48_000);
+        let mut history = OutputHistory::new(256, HISTORY_FRAMES);
         let capacity = history.samples.capacity();
         let mut out = vec![9.0f32; 40 * 2];
         assert_eq!(history.take(0, 40, 0, 2, &mut out), 0);
@@ -1429,7 +1465,6 @@ mod tests {
 
         // Pushed on until the first frames are too old.
         let mut at = 1_200u64;
-        const HISTORY_FRAMES: usize = history_frames(48_000);
         while at < 1_000 + HISTORY_FRAMES as u64 + 500 {
             history.push(at, 4, &outputs(at, 480, 4));
             at += 480;
@@ -1468,27 +1503,36 @@ mod tests {
         assert_eq!(history.samples.capacity(), capacity);
     }
 
-    /// 200 ms at every rate, to the frame.
+    /// Frames the card had lost before they were read are silence and not
+    /// real; those before and after them stay what they were.
     #[test]
-    fn history_holds_the_same_time_at_every_rate() {
-        for rate in [44_100, 48_000, 88_200, 96_000, 176_400, 192_000] {
-            let mut history = OutputHistory::new(2, rate);
-            let held = rate as i64 / 5;
-            let second = rate as usize;
-            for from in (0..second).step_by(100) {
-                history.push(from as u64, 2, &outputs(from as u64, 100, 2));
-            }
-            let oldest = second as i64 - held;
-            let mut out = [9.0f32; 2 * 2];
-            assert_eq!(history.take(oldest - 1, 2, 0, 2, &mut out), 1, "{rate}");
-            let first = oldest as u64;
-            assert_eq!(out, [0.0, 0.0, output(first, 0), output(first, 1)]);
+    fn history_tells_what_the_card_had_lost() {
+        let mut history = OutputHistory::new(2, 1_000);
+        history.push(5_000, 2, &outputs(5_000, 100, 2));
+        history.push_lost(5_100, 2, 300);
+        history.push(5_400, 2, &outputs(5_400, 100, 2));
+        let mut out = vec![9.0f32; 500 * 2];
+        assert_eq!(history.take_each(5_000, 500, &[1, 0], &mut out), 200);
+        for (at, frame) in (5_000..).zip(out.as_chunks::<2>().0) {
+            let want = match (5_100..5_400).contains(&at) {
+                true => [0.0, 0.0],
+                false => [output(at, 1), output(at, 0)],
+            };
+            assert_eq!(*frame, want, "frame {at}");
         }
+        assert_eq!(history.take(5_000, 500, 0, 2, &mut out), 200);
+        // The slots are the card's again once written, a whole round on.
+        history.push(5_500, 2, &outputs(5_500, 700, 2));
+        assert_eq!(history.take(5_400, 500, 0, 2, &mut out), 500);
+        // More lost than it holds: nothing is.
+        history.push_lost(6_200, 2, 5_000);
+        assert_eq!(history.take(10_300, 500, 0, 2, &mut out), 0);
+        assert_eq!(history.samples.len() + history.real.len(), 3_000);
     }
 
     #[test]
     fn history_restarts_on_a_gap_or_a_new_width() {
-        let mut history = OutputHistory::new(256, 48_000);
+        let mut history = OutputHistory::new(256, HISTORY_FRAMES);
         let capacity = history.samples.capacity();
         let mut out = vec![9.0f32; 20 * 2];
         history.push(0, 256, &outputs(0, 100, 256));
@@ -1507,7 +1551,7 @@ mod tests {
         assert_eq!(out[38..40], [output(519, 0), output(519, 1)]);
         assert_eq!(history.samples.capacity(), capacity);
         // Too wide for the history: nothing is held.
-        let mut small = OutputHistory::new(2, 48_000);
+        let mut small = OutputHistory::new(2, HISTORY_FRAMES);
         small.push(0, 4, &outputs(0, 10, 4));
         assert_eq!(small.take(0, 10, 0, 2, &mut out[..20]), 0);
     }
