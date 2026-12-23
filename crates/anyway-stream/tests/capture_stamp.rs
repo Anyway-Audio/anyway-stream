@@ -18,8 +18,9 @@ use anyway_stream::send_session::{SendConfig, SendSession};
 const RATE: u32 = 48_000;
 
 /// How far behind the media clock a packet's timestamp is when the packet
-/// arrives, in ms: the median of 200, so that a machine that holds the
-/// test off now and then does not count.
+/// arrives, in ms: the tenth least of 200. A busy machine wakes a thread
+/// late, never early, so those that came least late say what the stamp is;
+/// the median moves with the machine's load.
 fn behind(stamp: CaptureStamp, group: Ipv4Addr) -> Option<f64> {
     let interface = Ipv4Addr::LOCALHOST;
     let port = 5261;
@@ -87,7 +88,7 @@ fn behind(stamp: CaptureStamp, group: Ipv4Addr) -> Option<f64> {
     stop.store(true, Ordering::Relaxed);
     card.join().unwrap();
     all.sort_by(f64::total_cmp);
-    Some(all[all.len() / 2])
+    Some(all[all.len() / 20])
 }
 
 #[test]

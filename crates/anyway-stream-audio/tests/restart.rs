@@ -8,7 +8,7 @@
 //! the test, so nothing is heard and no device is needed.
 
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
@@ -112,6 +112,9 @@ struct Sending {
 /// its announcement every 100 ms, on the loopback interface.
 struct Sender {
     state: Arc<Mutex<Sending>>,
+    /// Packets sent; only the tests with a faked sleep read it.
+    #[cfg_attr(not(feature = "test-hooks"), expect(dead_code))]
+    sent: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
 }
@@ -129,13 +132,14 @@ impl Sender {
             payload_type: 97,
         }));
         let stop = Arc::new(AtomicBool::new(false));
+        let sent = Arc::new(AtomicU64::new(0));
         let media = MediaClock {
             sample_rate: RATE,
             offset: 0,
         };
         let to = (info.destination, info.port);
         let audio = {
-            let (state, stop) = (state.clone(), stop.clone());
+            let (state, stop, sent) = (state.clone(), stop.clone(), sent.clone());
             let socket = net::open_sender(Ipv4Addr::LOCALHOST, 1, 0).unwrap();
             std::thread::spawn(move || {
                 let mut next = media.frame(local_now_ns());
@@ -164,8 +168,10 @@ impl Sender {
                         let encoding = sending.encoding;
                         let length = 12 + encoding.payload_bytes(samples.len());
                         pcm::encode_f32(encoding, &samples, &mut packet[12..length]);
-                        if now >= sending.unheard_until {
-                            let _ = socket.send_to(&packet[..length], to);
+                        if now >= sending.unheard_until
+                            && socket.send_to(&packet[..length], to).is_ok()
+                        {
+                            sent.fetch_add(1, Ordering::Relaxed);
                         }
                         sending.sequence = sending.sequence.wrapping_add(1);
                         next += 48;
@@ -192,6 +198,7 @@ impl Sender {
         };
         Sender {
             state,
+            sent,
             stop,
             threads: vec![audio, announcer],
         }
@@ -696,7 +703,9 @@ fn an_interface_that_goes_away_and_comes_back_plays_again_with_nothing_lost() {
 /// recorder descheduled between its two steps): the receiving thread
 /// does not wait for it without end. Packets keep being taken, none
 /// lost, and none is timed while the record is open; once it closes,
-/// they are timed again.
+/// they are timed again. (It gave way 64 times for each packet: on two
+/// processors shared with four busy loops one such wait took 360 ms, and 1
+/// packet of 500 was taken.)
 #[cfg(feature = "test-hooks")]
 #[test]
 fn a_sleep_record_left_open_neither_stalls_receiving_nor_times_packets() {
@@ -705,13 +714,14 @@ fn a_sleep_record_left_open_neither_stalls_receiving_nor_times_packets() {
         return;
     }
     let info = stream(7, 25_016, 9_100_007, 4_711);
-    let _sender = Sender::start(&info);
+    let sender = Sender::start(&info);
     let session = receive(&info);
     let mut card = Card::new(&session);
     card.play_for(800);
     assert!(card.level(100) > 0.3, "the tone plays before");
     assert!(session.take_transit().is_some(), "packets are timed before");
-    let before = session.counts().packets;
+    let sent = || sender.sent.load(Ordering::Relaxed);
+    let (before, sent_before) = (session.counts().packets, sent());
     anyway_stream::sleep::monitor().recording_for_test(true);
     // A packet already past the check when the record opened is let by.
     card.play_for(20);
@@ -720,7 +730,10 @@ fn a_sleep_record_left_open_neither_stalls_receiving_nor_times_packets() {
     let during = session.take_transit();
     let taken = session.counts().packets - before;
     anyway_stream::sleep::monitor().recording_for_test(false);
-    assert!(taken >= 400, "{taken} packets taken in 500 ms");
+    // Of those that were sent, less what is on its way (50 ms).
+    let sent = sent() - sent_before;
+    assert!(sent > 100, "{sent} packets sent in 500 ms");
+    assert!(taken + 50 >= sent, "{taken} packets taken of {sent} sent");
     assert_eq!(during, None, "no packet timed while the record is open");
     card.play_for(300);
     assert!(session.take_transit().is_some(), "timed again after");
