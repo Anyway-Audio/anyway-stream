@@ -27,6 +27,8 @@ under them and stay as written.
   stream or a channel is refused, with the numbers, and nothing changes.
   Not bounded unless set. `Receiver::try_new` says why where
   `Receiver::new` panics.
+- Every stream played at the same rates reads one resampling table: 256 KiB
+  less for each stream after the first.
 
 ### Added: levels
 
