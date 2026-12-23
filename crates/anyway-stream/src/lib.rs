@@ -58,6 +58,9 @@ pub mod describe_server;
 pub mod discovery;
 pub mod follower;
 mod identity_claim;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod judged;
 mod leg_watch;
 pub mod levels;
 pub mod link;
