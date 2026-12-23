@@ -286,7 +286,9 @@ impl Directory {
 
     /// Holds at most `limits` from now on. What is held already stays until
     /// it stops being announced; new sessions are dropped, and counted,
-    /// while there is more.
+    /// while there is more. A new version of a session held replaces it
+    /// even then if it takes no more bytes than the old one; a longer one
+    /// is dropped, and the old one with it, as when the directory is full.
     pub fn set_limits(&mut self, limits: DirectoryLimits) {
         self.limits = DirectoryLimits {
             max_sessions: limits.max_sessions.min(MAX_SESSIONS),
@@ -387,7 +389,11 @@ impl Directory {
         }
         let freed = replaced.map_or(0, |index| self.sessions[index].held_bytes());
         let full = replaced.is_none() && self.sessions.len() >= self.limits.max_sessions;
-        if full || self.held_bytes - freed + session.held_bytes() > self.limits.max_bytes {
+        // A version no longer than the one it replaces takes no room, also
+        // where the limit was set below what is held.
+        let longer = session.held_bytes() > freed;
+        let past = self.held_bytes - freed + session.held_bytes() > self.limits.max_bytes;
+        if full || (longer && past) {
             self.dropped += 1;
             // A new version too big to hold: the old one goes too, as its
             // sender has replaced it. Nothing is safer than a stale
@@ -814,6 +820,38 @@ mod tests {
         directory.handle_packet(&packet(3), EXPIRY_NS);
         assert_eq!(directory.expire(EXPIRY_NS + 1).len(), 4, "the others");
         assert_eq!(directory.sessions()[0].name(), "S3");
+    }
+
+    /// The limit in bytes set below what is held: a session held stays when
+    /// it announces a new version of itself, if that is no longer.
+    #[test]
+    fn a_new_version_of_a_session_held_stays_under_a_lowered_limit() {
+        let packet = |n: u32, version: &str| {
+            let text = format!(
+                "v=0\r\no=- {n} {version} IN IP4 192.0.2.5\r\ns=S{n}\r\nc=IN IP4 239.69.0.5/32\r\nt=0 0\r\nm=audio 5004 RTP/AVP 97\r\na=rtpmap:97 L24/48000/2\r\n"
+            );
+            sap::write(false, sap::id_hash(&text), ORIGIN, &text)
+        };
+        let mut directory = Directory::new();
+        for n in 0..5 {
+            assert!(directory.handle_packet(&packet(n, "1"), 0).is_some());
+        }
+        let held = directory.held_bytes;
+        directory.set_limits(DirectoryLimits {
+            max_bytes: held / 2,
+            ..DirectoryLimits::default()
+        });
+        let next = directory.handle_packet(&packet(3, "2"), 1);
+        assert!(matches!(next, Some(Event::Added(_))), "{next:?}");
+        assert_eq!(
+            (directory.sessions().len(), directory.held_bytes),
+            (5, held)
+        );
+        assert_eq!(directory.dropped(), 0);
+        assert!(directory.handle_packet(&packet(6, "1"), 1).is_none());
+        let longer = directory.handle_packet(&packet(3, "1000000"), 2);
+        assert!(matches!(longer, Some(Event::Removed(_))), "{longer:?}");
+        assert_eq!((directory.sessions().len(), directory.dropped()), (4, 2));
     }
 
     #[test]
