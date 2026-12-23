@@ -35,6 +35,11 @@
 # says what to do with it. It refuses, and
 # changes nothing, if /Library/Audio/Plug-Ins or its HAL folder is a
 # symbolic link.
+#
+# After Core Audio's restart it removes the shared memory the plug-in
+# left (about 17 MB, which would otherwise stay until the Mac restarts),
+# with this folder's `anyway-card forget-memory` if it was built
+# (target/release/anyway-card); without a build it says so.
 CDPATH=
 set -e
 HERE="$(cd "$(/usr/bin/dirname "$0")" && pwd)"
@@ -62,6 +67,12 @@ fi
 /bin/rm -rf "$LEGACY_HAL" /Library/Audio/Plug-Ins/HAL/.Paradiso.driver.new /Library/Audio/Plug-Ins/HAL/.Paradiso.driver.old /Library/Audio/Plug-Ins/.Paradiso.driver.new /Library/Audio/Plug-Ins/.Paradiso.driver.old
 if ! /usr/bin/killall coreaudiod; then
     echo "WARNING: Core Audio was not restarted (killall coreaudiod failed): the driver is removed but may still be loaded. Run: sudo /usr/bin/killall coreaudiod (if that does nothing: sudo /usr/bin/killall -9 coreaudiod)" >&2
+fi
+FORGET="$HERE/target/release/anyway-card"
+if [ -x "$FORGET" ] && [ ! -L "$FORGET" ]; then
+    "$FORGET" forget-memory || echo "WARNING: the card's shared memory was not removed; it goes when the Mac restarts" >&2
+else
+    echo "the card's shared memory (about 17 MB) stays until the Mac restarts: no built anyway-card here to remove it"
 fi
 if [ -e "$SAVED" ] || [ -L "$SAVED" ]; then
     if [ -f "$PUTBACK_SH" ] && [ ! -L "$PUTBACK_SH" ]; then

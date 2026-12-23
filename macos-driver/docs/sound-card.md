@@ -159,6 +159,24 @@ to nobody else. The design and its reasons are in
   `Reconfigured` from its next ring call and `NotConsoleUser` from
   `reattach`; once the memory is withdrawn no audio played reaches it,
   and nothing it writes is played. The new user's engine attaches as usual.
+- What stops the card for the user at the screen, and what does not:
+  choosing "Login Window..." in the menu bar's user menu stops it at once
+  (the login window, uid 0, is another user at the screen: the memory is
+  withdrawn and the engine gets `NotConsoleUser` until that user is
+  back); locking the screen (or the screen saver, or the display sleeping)
+  does not, as the user stays the console user, and the card plays on.
+  An unknown answer from configd is no news: it stops nothing, and only
+  the 30 s lease bounds it.
+- When Core Audio restarts (a crash, or `killall coreaudiod`) under a
+  running engine: the plug-in records the name of the memory it shares
+  in its one-page object before the name is given out, and its next
+  start withdraws that memory and removes its name. The engine sees
+  `Reconfigured`, asks again (`reattach`) and carries on with the new
+  memory, with no restart; and the old memory (about 17 MB) does not stay
+  until the Mac restarts. `uninstall.sh` removes what the plug-in left
+  with `anyway-card forget-memory` (run as root) when the tool is built
+  in this folder; a package's uninstaller needs the same step after its
+  Core Audio restart.
 - An engine of layout 2 cannot open the card's memory with this plug-in
   (the old name is held, mode 0600). This
   engine with a plug-in of layout 2 gets `AttachError::Version`.

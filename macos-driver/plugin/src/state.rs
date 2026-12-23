@@ -157,6 +157,13 @@ pub unsafe fn initialize(host: Host) {
     INPUTS.store(inputs, Relaxed);
     OUTPUTS.store(outputs, Relaxed);
     *NAMES.lock().unwrap_or_else(|e| e.into_inner()) = stored_names(host).unwrap_or_default();
+    // An earlier start (Core Audio restarted, or crashed) left its memory:
+    // withdraw it, so an engine still mapping it sees the card changed and
+    // asks again, and remove its name, so it does not stay until a restart.
+    if let Some(left) = shm::recorded(&legacy_name()).filter(|n| n.starts_with(&region_prefix())) {
+        shm::retire(&left);
+        access::log("withdrew and removed the memory an earlier start of the plug-in left");
+    }
     shm::retire_legacy(&legacy_name());
     access::watch_console();
     let (held, region, status) = make_backing(inputs, outputs);
@@ -232,6 +239,13 @@ fn make_shared(inputs: u32, outputs: u32) -> Result<(shm::Made, Region), String>
         shm::unlink(&made.name);
         unsafe { shm::unmap(made.ptr) };
         return Err(format!("the header did not read back: {e:?}"));
+    }
+    // Before the name is given to anyone: a later start finds it here.
+    if !shm::record(&legacy_name(), made.name.as_str()) {
+        access::log(
+            "could not record the memory's name in the object holding the old fixed name; \
+             a restart of Core Audio leaves this memory until the Mac restarts",
+        );
     }
     Ok((made, region))
 }
@@ -1131,6 +1145,31 @@ pub fn snapshot(addr: &Addr) -> Snapshot {
 
 /// Back to the state before the first Initialize: the ticker stopped (and
 /// joined, before the region goes), the clock forgotten, the region let go,
+/// Tests: as if the plug-in's process ended (a crash, or Core Audio
+/// killed): all its state goes, nothing is withdrawn, unlinked or written
+/// to the shared memory, which stays as the process left it. The mapping
+/// stays too (a process that ends unmaps; this test process cannot).
+#[cfg(feature = "test-hooks")]
+pub fn forget() {
+    ticker::stop();
+    access::set_test_lookup_delay(0);
+    access::set_test_lookup_block(0);
+    REGION.store(std::ptr::null_mut(), SeqCst);
+    let _ = wait_drained(RESET_DRAIN);
+    io::stop_clock();
+    let mut acc = access_lock();
+    std::mem::forget(acc.backing.take());
+    std::mem::forget(std::mem::take(&mut acc.retired));
+    acc.guard = ConsoleGuard::new();
+    acc.share_retry = None;
+    io::set_lease(None);
+    set_ticker_note("");
+    drop(acc);
+    CONSOLE_CHANGED.store(false, SeqCst);
+    IO_CLIENTS.store(0, Relaxed);
+    set_status("");
+}
+
 /// the default name prefix. Only while no IO runs (tests).
 pub fn reset() {
     ticker::stop();

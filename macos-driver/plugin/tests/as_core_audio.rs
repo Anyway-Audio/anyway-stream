@@ -9,13 +9,14 @@ use anyway_card_plugin::io::Claim;
 use anyway_card_plugin::state::parse_channels;
 use anyway_card_plugin::{
     allow_ticker_spawn_for_tests, check_console_for_tests, clock_waiters_for_tests,
-    console_notified_for_tests, fail_shares_for_tests, hold_clock_for_tests, hold_region_for_tests,
-    log_lines_for_tests, panic_ticker_for_tests, refuse_ticker_spawn_for_tests, reset_for_tests,
-    retired_for_tests, retry_share_now_for_tests, set_console_lookup_block_for_tests,
-    set_console_lookup_delay_for_tests, set_console_uid_for_tests, set_dead_timer_for_tests,
-    set_host_clock_for_tests, set_legacy_name_for_tests, set_region_prefix_for_tests,
-    set_ticker_wake_for_tests, share_retry_for_tests, stall_ticker_for_tests,
-    ticker_counts_for_tests, ticker_threads_for_tests, AnywayCard_Create,
+    console_notified_for_tests, fail_shares_for_tests, forget_state_for_tests,
+    hold_clock_for_tests, hold_region_for_tests, log_lines_for_tests, panic_ticker_for_tests,
+    refuse_ticker_spawn_for_tests, reset_for_tests, retired_for_tests, retry_share_now_for_tests,
+    set_console_lookup_block_for_tests, set_console_lookup_delay_for_tests,
+    set_console_uid_for_tests, set_dead_timer_for_tests, set_host_clock_for_tests,
+    set_legacy_name_for_tests, set_region_prefix_for_tests, set_ticker_wake_for_tests,
+    share_retry_for_tests, stall_ticker_for_tests, ticker_counts_for_tests,
+    ticker_threads_for_tests, AnywayCard_Create,
 };
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -344,6 +345,14 @@ impl Card {
     fn access_as(&self, pid: i32) -> String {
         let n = nonce();
         String::from_utf8(unpad(&self.access_padded(pid, &n), &n)).expect("a name")
+    }
+    /// Core Audio started again after the plug-in's process ended
+    /// (`forget_state_for_tests`): Initialize on the same host.
+    fn initialize_again(&self) {
+        assert_eq!(
+            unsafe { (self.iface().initialize)(self.drv, self.host.as_host()) },
+            0
+        );
     }
     /// The name the memory has now (asked as this process at the console).
     fn name(&self) -> String {
@@ -2691,7 +2700,7 @@ fn the_layout_is_the_one_with_private_access() {
 }
 
 #[test]
-fn unknown_console_answers_are_a_change_only_once_they_last_1_s() {
+fn unknown_console_answers_never_rotate() {
     let _turn = serial();
     // Only this test's looks count, at the times it sets.
     let t0 = now_ticks();
@@ -2701,28 +2710,21 @@ fn unknown_console_answers_are_a_change_only_once_they_last_1_s() {
     let card = Card::start();
     let old = card.shared();
     let r = unsafe { Region::from_init(old.ptr) };
-    // configd does not answer, twice within half a second: nothing happens.
+    // configd does not answer, for 20 s of looks: no news, nothing happens.
     set_console_uid_for_tests(Some(None));
-    clock.set(at(0.1));
+    for k in 1..=40 {
+        clock.set(at(0.5 * f64::from(k)));
+        check_console_for_tests();
+        assert!(
+            !r.revoked(),
+            "unknown answers rotated at {} s",
+            0.5 * f64::from(k)
+        );
+    }
+    // Another uid still rotates at once.
+    set_console_uid_for_tests(Some(Some(my_uid() + 1)));
     check_console_for_tests();
-    clock.set(at(0.6));
-    check_console_for_tests();
-    assert!(!r.revoked(), "a short blip rotated the memory");
-    // Known again, the same user: still nothing.
-    set_console_uid_for_tests(Some(Some(my_uid())));
-    clock.set(at(0.7));
-    check_console_for_tests();
-    assert!(!r.revoked());
-    // Unknown from 0.8 s: not yet at 1.7 s, rotated at 1.9 s.
-    set_console_uid_for_tests(Some(None));
-    clock.set(at(0.8));
-    check_console_for_tests();
-    clock.set(at(1.7));
-    check_console_for_tests();
-    assert!(!r.revoked(), "rotated before 1 s of unknown answers");
-    clock.set(at(1.9));
-    check_console_for_tests();
-    assert!(r.revoked(), "1.1 s of unknown answers did not rotate");
+    assert!(r.revoked(), "another uid did not rotate");
     drop(card);
     drop(clock);
 }
@@ -3502,25 +3504,6 @@ fn a_departure_still_closes_at_once() {
         std::thread::sleep(Duration::from_millis(1));
     }
     drop(card);
-    // Unknown answers: once they have lasted 1 s, not 30 s.
-    let card = Card::start();
-    let old = card.shared();
-    let r = unsafe { Region::from_init(old.ptr) };
-    ticker_wakes(2);
-    set_console_uid_for_tests(Some(None));
-    let began = Instant::now();
-    while !r.revoked() {
-        assert!(
-            began.elapsed() < Duration::from_secs(3),
-            "unknown answers did not close"
-        );
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    assert!(
-        began.elapsed() >= Duration::from_millis(900),
-        "closed before 1 s"
-    );
-    drop(card);
 }
 
 #[test]
@@ -3683,7 +3666,7 @@ fn a_request_that_sees_another_uid_closes_the_audio_path_at_once() {
 }
 
 #[test]
-fn a_single_unknown_answer_with_no_ticker_closes_within_1_s() {
+fn unknown_answers_with_no_ticker_leave_only_the_lease() {
     let _turn = serial();
     let _spawns = Spawns;
     let t0 = now_ticks();
@@ -3695,22 +3678,141 @@ fn a_single_unknown_answer_with_no_ticker_closes_within_1_s() {
     let m = card.shared();
     let r = m.region();
     card.start_io();
-    // One request at 0.5 s gets an unknown answer; nothing looks after it.
+    // Requests get unknown answers: no news.
     set_console_uid_for_tests(Some(None));
     clock.set(at(0.5));
     let _ = card.access_as(my_pid());
     assert!(!r.revoked());
-    clock.set(at(1.4));
-    assert!(
-        reaches(&card, &r),
-        "closed before the unknown answers lasted 1 s"
-    );
     clock.set(at(1.6));
-    assert!(
-        !reaches(&card, &r),
-        "audio passed 1.1 s after an unknown answer"
-    );
+    let _ = card.access_as(my_pid());
+    assert!(!r.revoked());
+    assert!(reaches(&card, &r), "closed 1.1 s after an unknown answer");
+    clock.set(at(29.9));
+    assert!(reaches(&card, &r), "closed before the lease");
+    clock.set(at(30.1));
+    assert!(!reaches(&card, &r), "audio passed the lease");
     card.stop_io();
     drop(card);
     drop(clock);
+}
+
+/// Whether shared memory called `name` can be opened.
+fn opens(name: &str) -> bool {
+    let c = CString::new(name).unwrap();
+    unsafe {
+        let fd = libc::shm_open(c.as_ptr(), libc::O_RDONLY, 0);
+        if fd >= 0 {
+            libc::close(fd);
+        }
+        fd >= 0
+    }
+}
+
+#[test]
+fn a_core_audio_restart_withdraws_and_removes_the_memory_left_behind() {
+    let _turn = serial();
+    let card = Card::start();
+    let old_name = card.name();
+    let old = card.shared();
+    let r = unsafe { Region::from_init(old.ptr) };
+    // The plug-in's process ends with nothing withdrawn or unlinked; Core
+    // Audio starts it again.
+    forget_state_for_tests();
+    assert!(!r.revoked());
+    card.initialize_again();
+    assert!(r.revoked(), "the memory left behind was not withdrawn");
+    assert!(!opens(&old_name), "the name left behind was not removed");
+    let new_name = card.access_as(my_pid());
+    assert!(AccessName::parse(&new_name).is_some() || new_name.starts_with('/'));
+    assert_ne!(new_name, old_name);
+    assert!(opens(&new_name));
+    drop(old);
+    drop(card);
+}
+
+#[test]
+fn after_a_core_audio_restart_the_engine_finds_the_card_again() {
+    let _turn = serial();
+    let card = Card::start();
+    let at = &card as *const Card as usize;
+    // The engine asks for the name as it asks Core Audio (pdAc).
+    let ask: anyway_card::Ask = std::sync::Arc::new(move || {
+        // SAFETY: the card outlives the engine (dropped first below).
+        let name = unsafe { &*(at as *const Card) }.access_as(my_pid());
+        (!name.is_empty()).then_some(name)
+    });
+    let mut engine =
+        anyway_card::Card::own_asking(ask, my_pid() as u32).expect("the engine attached");
+    card.start_io();
+    let mut buf = ramp(512);
+    card.io(OP_WRITE_MIX, 0.0, &mut buf);
+    let mut out = vec![0.0f32; 1024];
+    assert!(
+        matches!(engine.read_output(0, &mut out), Ok(n) if n > 0),
+        "no audio before"
+    );
+    // Core Audio restarts under the running engine.
+    forget_state_for_tests();
+    card.initialize_again();
+    card.start_io();
+    // The engine sees its memory is dead, asks again and hears the card.
+    assert!(
+        engine.read_output(0, &mut out).is_err(),
+        "the engine still reads the memory left behind"
+    );
+    engine
+        .reattach()
+        .expect("the engine did not find the card again");
+    let mut buf = ramp(512);
+    card.io(OP_WRITE_MIX, 0.0, &mut buf);
+    let got = engine.read_output(0, &mut out);
+    assert!(
+        matches!(got, Ok(n) if n > 0),
+        "no audio after the restart: {got:?}"
+    );
+    card.stop_io();
+    drop(engine);
+    drop(card);
+}
+
+#[test]
+fn the_uninstaller_removes_what_the_plug_in_left() {
+    let _turn = serial();
+    let card = Card::start();
+    let old_name = card.name();
+    let old = card.shared();
+    let r = unsafe { Region::from_init(old.ptr) };
+    // The plug-in is gone (removed, then Core Audio restarted).
+    forget_state_for_tests();
+    let held = legacy_name();
+    assert!(opens(&held));
+    let me = unsafe { libc::geteuid() };
+    let removed = anyway_card::remove_left_memory_at(&held, me, |_| true).unwrap();
+    assert!(removed, "nothing was found to remove");
+    assert!(r.revoked());
+    assert!(!opens(&old_name));
+    assert!(!opens(&held));
+    drop(old);
+    drop(card);
+}
+
+#[test]
+fn unknown_answers_close_nothing_before_the_lease() {
+    let _turn = serial();
+    let card = Card::start();
+    let old = card.shared();
+    let r = unsafe { Region::from_init(old.ptr) };
+    card.start_io();
+    ticker_wakes(2);
+    // configd answers nothing known for 2 s, every wake looking.
+    set_console_uid_for_tests(Some(None));
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_secs(2) {
+        assert!(!r.revoked(), "rotated on unknown answers");
+        assert!(reaches(&card, &r), "held on unknown answers");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    card.stop_io();
+    drop(old);
+    drop(card);
 }

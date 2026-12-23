@@ -271,6 +271,15 @@ pub fn panic_ticker_for_tests() {
     ticker::panic_at_next_wake();
 }
 
+/// As if the plug-in's process ended: its state goes, its shared memory
+/// and the object holding the old fixed name stay as they were. The next
+/// Initialize is a new start.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn forget_state_for_tests() {
+    state::forget();
+}
+
 /// Forget everything, so the next Initialize starts fresh.
 #[doc(hidden)]
 pub fn reset_for_tests() {

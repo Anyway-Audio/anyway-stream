@@ -21,3 +21,5 @@ test-hooks = []
 [dev-dependencies]
 # The in-process tests build this package with its test hooks.
 anyway-card-plugin = { path = ".", features = ["test-hooks"] }
+# The engine's library, for tests of an engine against the plug-in in process.
+anyway-card = { path = "../card" }

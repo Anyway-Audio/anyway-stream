@@ -196,7 +196,13 @@ enum Source {
     Hal,
     /// Under a name the caller gave (tests and benches).
     Named(String),
+    /// Under the name a function gives, asked again at each attach: stands
+    /// in for Core Audio's `pdAc` in tests that run the plug-in in process.
+    Asked(Ask),
 }
+
+/// What `Card::own_asking` asks for the name: None when refused.
+pub type Ask = std::sync::Arc<dyn Fn() -> Option<String> + Send + Sync>;
 
 impl Source {
     /// What OWNED knows this card by.
@@ -204,6 +210,7 @@ impl Source {
         match self {
             Source::Hal => "the installed card",
             Source::Named(n) => n,
+            Source::Asked(_) => "the card asked for",
         }
     }
 }
@@ -279,6 +286,14 @@ impl Card {
         Card::own_from(Source::Named(name.to_string()), pid)
     }
 
+    /// `own` on the memory `ask` names, asking again at each
+    /// `reattach` as `own` asks Core Audio: for tests that run the plug-in
+    /// in this process.
+    #[doc(hidden)]
+    pub fn own_asking(ask: Ask, pid: u32) -> Result<Card, AttachError> {
+        Card::own_from(Source::Asked(ask), pid)
+    }
+
     fn own_from(source: Source, pid: u32) -> Result<Card, AttachError> {
         let mut owned = owned();
         let key = source.key().to_string();
@@ -308,6 +323,12 @@ impl Card {
                 let mut owners = vec![unsafe { libc::geteuid() }];
                 owners.extend(coreaudiod_uid());
                 let name = name.clone();
+                Card::attach_at(&name, &owners, source)
+            }
+            Source::Asked(ask) => {
+                let mut owners = vec![unsafe { libc::geteuid() }];
+                owners.extend(coreaudiod_uid());
+                let name = ask().ok_or(AttachError::NotConsoleUser)?;
                 Card::attach_at(&name, &owners, source)
             }
             Source::Hal => {
@@ -403,6 +424,7 @@ impl Card {
         let source = match &self.source {
             Source::Hal => Source::Hal,
             Source::Named(n) => Source::Named(n.clone()),
+            Source::Asked(a) => Source::Asked(a.clone()),
         };
         let mut fresh = Card::attach(source)?;
         if let Some(pid) = self.pid {
@@ -589,6 +611,102 @@ fn settled(r: &Region) -> Result<(u32, u64, (usize, usize)), AttachError> {
         std::io::ErrorKind::TimedOut,
         "the card stayed in the middle of a channel change",
     )))
+}
+
+/// What a plug-in left when it went (Core Audio restarted with the plug-in
+/// gone, as after an uninstall): the memory its record names
+/// ([`anyway_card_layout::held`]) is withdrawn, so an engine still mapping
+/// it stops, and its name removed, and so is the object that held the old
+/// fixed name. Run as root (the objects are `_coreaudiod`'s); only objects
+/// of `_coreaudiod`'s are touched, and only a name the plug-in makes.
+/// True if memory was found and removed.
+pub fn remove_left_memory() -> std::io::Result<bool> {
+    let owner = coreaudiod_uid().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "the user _coreaudiod, the card's, is not known",
+        )
+    })?;
+    remove_left_memory_at(anyway_card_layout::LEGACY_SHM_NAME, owner, |n| {
+        anyway_card_layout::AccessName::parse(n).is_some()
+    })
+}
+
+/// `remove_left_memory` for the object `held`, objects of `owner`, and
+/// names `allowed` lets through: for tests.
+#[doc(hidden)]
+pub fn remove_left_memory_at(
+    held: &str,
+    owner: u32,
+    allowed: impl Fn(&str) -> bool,
+) -> std::io::Result<bool> {
+    use anyway_card_layout::held::read_record;
+    const HELD_MODE: u32 = 0o600;
+    let c = CString::new(held).map_err(|_| std::io::ErrorKind::InvalidInput)?;
+    // SAFETY: plain system calls; the page is mapped read-only and unmapped
+    // before return.
+    let name = unsafe {
+        let fd = libc::shm_open(c.as_ptr(), libc::O_RDONLY, 0 as libc::c_uint);
+        if fd < 0 {
+            let e = std::io::Error::last_os_error();
+            return match e.raw_os_error() {
+                Some(libc::ENOENT) => Ok(false),
+                _ => Err(e),
+            };
+        }
+        let mut st: libc::stat = std::mem::zeroed();
+        let ok = libc::fstat(fd, &mut st) == 0
+            && st.st_uid == owner
+            && (st.st_mode as u32) & 0o7777 == HELD_MODE
+            && st.st_size as usize >= anyway_card_layout::held::RECORD_BYTES;
+        let name = if ok {
+            let size = st.st_size as usize;
+            let p = libc::mmap(
+                std::ptr::null_mut(),
+                size,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                fd,
+                0,
+            );
+            if p == libc::MAP_FAILED {
+                None
+            } else {
+                let page = std::slice::from_raw_parts(p as *const u8, size);
+                let n = read_record(page).map(str::to_string);
+                libc::munmap(p, size);
+                n
+            }
+        } else {
+            None
+        };
+        libc::close(fd);
+        if !ok {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "the object holding the old fixed name is not the plug-in's",
+            ));
+        }
+        name
+    };
+    let mut removed = false;
+    if let Some(name) = name.filter(|n| allowed(n)) {
+        if let Ok(p) = map(&name, &[owner]) {
+            // SAFETY: map holds REGION_BYTES, page aligned.
+            unsafe {
+                if matches!(Region::open(p), Ok(_) | Err(OpenError::Version { .. })) {
+                    Region::from_init(p).revoke();
+                }
+                unmap(p);
+            }
+            if let Ok(n) = CString::new(name) {
+                unsafe { libc::shm_unlink(n.as_ptr()) };
+            }
+            removed = true;
+        }
+    }
+    unsafe { libc::shm_unlink(c.as_ptr()) };
+    Ok(removed)
 }
 
 /// Whether memory owned by `uid` may be mapped: only one of `owners`.

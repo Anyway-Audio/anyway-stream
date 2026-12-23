@@ -19,9 +19,9 @@
 //!   notification from configd. Nothing counts wakes: a timer the system
 //!   lets slip makes the looks later, never rarer than the wakes.
 //! - A look that answers another uid (the login window's 0 too) rotates
-//!   at once; unknown answers rotate only once they have lasted 1 s by the
-//!   clock ([`UNKNOWN_FOR_A_CHANGE_NS`]), so a short blip does not cut off
-//!   the rightful user.
+//!   at once. An unknown answer (configd busy, restarting or not
+//!   answering) is no news: it neither rotates nor closes anything; only
+//!   the lease bounds it.
 //! - The lease: the time of the last successful look that confirmed the
 //!   user the name went to: a ticker wake's, configd's notification's or
 //!   a request's (the grant counts as one). Nothing else renews it. While the name is out and
@@ -31,86 +31,35 @@
 //!   [`LEASE_NS`] (30 s) after the last time that user was seen at the
 //!   screen, if no look at all succeeds meanwhile. Any look (a request's
 //!   too) that sees another uid ends the lease at once, until a look
-//!   confirms that user or the memory is rotated; during a run of unknown
-//!   answers it ends no later than [`UNKNOWN_FOR_A_CHANGE_NS`] after the
-//!   run began. Each look publishes the lease, so the audio path closes
-//!   without waiting for the next wake.
-
-/// How long, by the clock, configd's answers must stay unknown before
-/// they count as a change: 1 s, well inside the lease. A short blip of
-/// unknown answers (several wakes in a row, now that every wake looks) is
-/// not a change; it is a sign that the user left, so it closes long before
-/// the lease would.
-pub const UNKNOWN_FOR_A_CHANGE_NS: u64 = 1_000_000_000;
+//!   confirms that user or the memory is rotated. Each look publishes the
+//!   lease, so the audio path closes without waiting for the next wake.
 
 /// How long the audio path serves the user the name went to after the
 /// last look that confirmed that user, when there is no news at all: 30 s.
-/// A fail-closed backstop for a ticker that never looks again, never no
+/// Unknown answers from configd are no news. A fail-closed backstop for a
+/// ticker that never looks again or a configd that never answers, never no
 /// limit (a dead ticker would leave a departed user connected for good).
 /// It is long because the user at the screen must not go silent: the
 /// ticker has been seen waking 12.3 s late on macOS 27.3 (cardtest.3),
-/// and 4274 ms before that (Stream #159). Signs that the user left do not
-/// wait for it: a look that answers another uid closes at once, and
-/// unknown answers once they have lasted [`UNKNOWN_FOR_A_CHANGE_NS`].
+/// and 4274 ms before that (Stream #159). A look that answers another uid
+/// does not wait for it: that closes at once.
 pub const LEASE_NS: u64 = 30_000_000_000;
 
-const _: () = assert!(UNKNOWN_FOR_A_CHANGE_NS < LEASE_NS);
-
-/// Tells a change of the console user from a lookup that failed for a moment.
+/// Tells a change of the console user from no news.
 #[derive(Debug, Default, Clone)]
-pub struct ConsoleWatch {
-    /// When the current run of unknown answers began.
-    unknown_since: Option<u64>,
-}
+pub struct ConsoleWatch;
 
 impl ConsoleWatch {
     pub const fn new() -> ConsoleWatch {
-        ConsoleWatch {
-            unknown_since: None,
-        }
+        ConsoleWatch
     }
 
-    /// One look at the console at `now` (`console`) while the name was
-    /// given to `granted`: true when the memory must be rotated. Another
-    /// uid (the login window's 0 too) is a change at once; unknown answers
-    /// only once they have lasted [`UNKNOWN_FOR_A_CHANGE_NS`] (from the
-    /// first of the run to this one), with no known answer between.
-    pub fn observe(&mut self, now: u64, granted: Option<u32>, console: Option<u32>) -> bool {
-        let Some(granted) = granted else {
-            self.unknown_since = None;
-            return false;
-        };
-        match console {
-            Some(uid) => {
-                self.unknown_since = None;
-                uid != granted
-            }
-            None => {
-                let since = *self.unknown_since.get_or_insert(now);
-                if now.saturating_sub(since) >= UNKNOWN_FOR_A_CHANGE_NS {
-                    self.unknown_since = None;
-                    true
-                } else {
-                    false
-                }
-            }
-        }
-    }
-
-    /// True during a run of unknown answers.
-    pub fn pending(&self) -> bool {
-        self.unknown_since.is_some()
-    }
-
-    /// When the current run of unknown answers began (None: no run).
-    pub fn unknown_since(&self) -> Option<u64> {
-        self.unknown_since
-    }
-
-    /// An unknown answer at `now` that must not rotate (a request's): it
-    /// starts a run, or carries one on, and never ends it.
-    fn note_unknown(&mut self, now: u64) {
-        self.unknown_since.get_or_insert(now);
+    /// One look at the console (`console`) while the name was given to
+    /// `granted`: true when the memory must be rotated. Another uid (the
+    /// login window's 0 too) is a change at once; an unknown answer is no
+    /// news, however long it lasts (only the lease bounds it).
+    pub fn observe(&mut self, _now: u64, granted: Option<u32>, console: Option<u32>) -> bool {
+        matches!((granted, console), (Some(g), Some(c)) if c != g)
     }
 }
 
@@ -213,12 +162,7 @@ impl ConsoleGuard {
         let changed = self.saw(console);
         self.mark_departure(console);
         if console.is_some() && console == self.granted {
-            // A known answer: it ends any run of unknown answers too.
-            let _ = self.watch.observe(now, self.granted, console);
             self.confirm(now);
-        } else if console.is_none() && self.granted.is_some() {
-            // It bounds the lease as any unknown answer does; never rotates.
-            self.watch.note_unknown(now);
         }
         Look {
             looked: true,
@@ -270,18 +214,13 @@ impl ConsoleGuard {
 
     /// The time from which the audio path is held (None: not held): 0 (at
     /// once) after a look saw another uid; else `LEASE_NS` after the last
-    /// confirmation, and no later than `UNKNOWN_FOR_A_CHANGE_NS` after the
-    /// first of a run of unknown answers.
+    /// confirmation (unknown answers change nothing).
     pub fn lease_until(&self) -> Option<u64> {
         self.granted?;
         if self.departed {
             return Some(0);
         }
-        let until = self.confirmed.saturating_add(LEASE_NS);
-        Some(match self.watch.unknown_since() {
-            Some(since) => until.min(since.saturating_add(UNKNOWN_FOR_A_CHANGE_NS)),
-            None => until,
-        })
+        Some(self.confirmed.saturating_add(LEASE_NS))
     }
 
     /// Once per lapse of the lease: how long ago, at `now`, the user the
@@ -301,26 +240,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unknown_answers_are_a_change_only_once_they_last_1_s() {
+    fn only_another_uid_is_a_change() {
+        let mut w = ConsoleWatch::new();
         const S: u64 = 1_000_000_000;
-        let mut w = ConsoleWatch::default();
-        // Nobody given the name: nothing to rotate.
-        assert!(!w.observe(0, None, Some(502)));
-        assert!(!w.observe(0, None, None));
-        // The same user: no change.
         assert!(!w.observe(S, Some(501), Some(501)));
-        // Another user: at once.
         assert!(w.observe(S, Some(501), Some(502)));
-        // The login window (uid 0) is another user too.
         assert!(w.observe(S, Some(501), Some(0)));
-        // Unknown, unknown again soon after, then known: no change.
-        assert!(!w.observe(2 * S, Some(501), None));
-        assert!(!w.observe(2 * S + S / 10, Some(501), None));
-        assert!(!w.observe(2 * S + S / 5, Some(501), Some(501)));
-        // A new run counts from its own start.
-        assert!(!w.observe(3 * S, Some(501), None));
-        assert!(!w.observe(4 * S - 1, Some(501), None));
-        assert!(w.observe(4 * S, Some(501), None));
+        // Unknown answers, however long: no news.
+        for k in 2..=60 {
+            assert!(!w.observe(k * S, Some(501), None), "{k} s");
+        }
+        // Nothing granted: nothing to change.
+        assert!(!w.observe(S, None, Some(502)));
     }
 
     const MS: u64 = 1_000_000;
@@ -545,21 +476,22 @@ mod tests {
     }
 
     #[test]
-    fn a_long_spell_of_unknown_answers_rotates_within_the_lease() {
+    fn a_long_spell_of_unknown_answers_rotates_nothing_and_the_lease_bounds_it() {
         let mut g = guard();
         let t0 = 7 * S;
         g.grant(501, t0);
         let from = t0 + 5 * S + 10 * MS;
         let console = |t: u64| (t < from).then_some(501);
-        let rotated = wakes(&mut g, (1..=200).map(|k| t0 + k * WAKE), console);
-        // The first unknown answer comes at the first wake after `from`;
-        // a rotation one second of unknown answers later, inside the lease.
-        assert!(
-            rotated.is_some_and(|r| r >= from + UNKNOWN_FOR_A_CHANGE_NS
-                && r <= from + UNKNOWN_FOR_A_CHANGE_NS + 2 * WAKE
-                && r < from + LEASE),
-            "rotated at {rotated:?}, unknown from {from}"
-        );
+        let ticks = (1..=500).map(|k| t0 + k * WAKE);
+        let rotated = wakes(&mut g, ticks, console);
+        assert_eq!(rotated, None, "unknown answers rotated");
+        // The last confirmation was the wake before `from`.
+        let last = (1..)
+            .map(|k| t0 + k * WAKE)
+            .take_while(|&t| t < from)
+            .last()
+            .unwrap();
+        assert_eq!(g.lease_until(), Some(last + LEASE));
     }
 
     #[test]
@@ -592,19 +524,25 @@ mod tests {
     }
 
     #[test]
-    fn unknown_answers_bound_the_lease_to_1_s() {
+    fn unknown_answers_are_no_news() {
         let mut g = guard();
         g.grant(501, S);
-        let l = g.look(2 * S, None);
-        assert!(!l.rotate);
-        assert_eq!(g.lease_until(), Some(2 * S + UNKNOWN_FOR_A_CHANGE_NS));
-        assert!(g.may_pass(3 * S - 1));
-        assert!(!g.may_pass(3 * S));
-        // A known answer ends the run, and the full lease is back.
-        let _ = g.look(2 * S + S / 2, Some(501));
-        assert_eq!(g.lease_until(), Some(2 * S + S / 2 + LEASE));
-        // A request's unknown answer starts a run as well.
-        let _ = g.request(10 * S, None);
-        assert_eq!(g.lease_until(), Some(10 * S + UNKNOWN_FOR_A_CHANGE_NS));
+        // Five seconds of unknown answers, from wakes and requests alike.
+        for k in 1..=50 {
+            let now = S + k * 100 * MS;
+            let l = if k % 2 == 0 {
+                g.look(now, None)
+            } else {
+                g.request(now, None)
+            };
+            assert!(!l.rotate, "rotated at {k}");
+        }
+        // Only the lease, from the last confirmation.
+        assert_eq!(g.lease_until(), Some(S + LEASE));
+        assert!(g.may_pass(S + LEASE - 1));
+        assert!(!g.may_pass(S + LEASE));
+        // Another uid still closes at once.
+        let l = g.look(7 * S, Some(502));
+        assert!(l.rotate);
     }
 }

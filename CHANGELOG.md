@@ -30,7 +30,8 @@ under them and stay as written.
   to or from memory whose user was not confirmed at the screen in the
   last 30 s (a lease that fails closed: with no ticker, silence until a look succeeds; 30 s is far
   above the latest wake seen, 12.3 s; the rightful user is held only if no look succeeds for 30 s;
-  a look that sees another user, or 1 s of unknown answers, closes at once),
+  a look that sees another user closes at once; an unknown answer from configd is no news and
+  closes nothing),
   so the old engine hears the card for at most 30 s after the switch if no look comes. While audio
   runs, the IO cycle wakes the ticker when its last look is over 100 ms old, and each late look logs
   the IO calls held, starts and stops since the one before. The plug-in's ticker is woken
@@ -40,7 +41,14 @@ under them and stay as written.
   channel counts and names take changes only from the console user's
   programs (new `ControlError::NotConsoleUser`). The old fixed name is held
   by a one-page object of the plug-in's, mode 0600 (an older plug-in put
-  back replaces it with its own). With nobody at the screen, nobody can
+  back replaces it with its own). That object also records the name of the memory shared now,
+  written before the name is given out: when Core Audio restarts (or crashes) under a running
+  engine, the plug-in's next start withdraws that memory, so the engine sees the card changed,
+  asks again and carries on without a restart, and removes its name, so the memory (about 17 MB)
+  does not stay until the Mac restarts. `uninstall.sh` removes it too, with the new
+  `anyway-card forget-memory` (as root) when the tool is built. Choosing "Login Window..." in
+  the user menu stops the card for the user at once (the login window is another user at the
+  screen); locking the screen does not. With nobody at the screen, nobody can
   attach or configure the card.
 - `Card::watch` and `Card::own` attach through `pdAc` and map only
   `_coreaudiod`'s memory. New `AttachError::NotConsoleUser` (another user

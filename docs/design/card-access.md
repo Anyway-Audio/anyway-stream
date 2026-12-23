@@ -27,8 +27,9 @@ layout 3:
   that never looks again, far longer than the longest gap seen between
   ticker wakes (12.3 s): the rightful user is held only if no look
   succeeds for 30 s. The ordinary cut-off is a look, within about 85 ms;
-  a look that sees another uid closes at once, and unknown answers close
-  once they have lasted 1 s. Until the next look the old engine can still touch the bounded
+  a look that sees another uid closes at once. An unknown answer from
+  configd is no news: it closes nothing, and only the lease bounds it.
+  Until the next look the old engine can still touch the bounded
   clock target and ownership in its old memory, and nothing else. See
   "The lease" below.
 - The plug-in creates its memory exclusively and checks what it made; the
@@ -268,11 +269,11 @@ dispatch timer) acts on changes of the console user:
   for about 0.2 s, so the new user's engine attaches once the new memory
   is made.
 - Another uid (the login window's 0 too) is a change at once. Unknown
-  answers (configd busy or restarting) count only once they have lasted
-  1 s by the clock, with no known answer between, so a blip of failed
-  lookups (several wakes in a row, now that every wake looks) does not cut
-  off the engine. Unknown answers confirm nobody; once they have lasted
-  1 s they rotate the memory, long before the 30 s lease. With no ticker running, the next
+  answers (configd busy, restarting or not answering) are no news,
+  however long they last: they neither rotate nor close anything, and
+  confirm nobody, so only the 30 s lease bounds them. (Until round 8 a
+  second of them rotated the memory; the owner chose not cutting off the
+  user at the screen.) With no ticker running, the next
   look waits for the next notification or `pdAc` request.
 
 On a change:
@@ -323,8 +324,7 @@ thread. The lapse is logged once per lapse, from the ticker, configd's
 queue or a `pdAc` request (before the request's look renews it, so a
 request cannot hide a lapse), never from the audio thread. The rightful
 user's looks renew it about 12 times a second, so it holds them only if
-no look succeeds for 30 s. (Unknown answers that last 1 s rotate the
-memory: the engine then attaches again.)
+no look succeeds for 30 s.
 
 Why 30 s: at first the lease was 2 s, then 6 s once the owner's retime
 saw the ticker's wakes come up to 4.3 s apart. The retest cardtest.3
@@ -332,14 +332,13 @@ then saw wakes up to 12.3 s late (asked for 85 ms) and the strict timer
 often not firing; with a 6 s lease the rightful user went silent from
 6 s until the next look. The card must never go silent for the person
 using it, and user switching is rare in pro audio, so the lease covers
-only the case with no news at all: 30 s. Signs that the user left close
-at once as before (another uid, or 1 s of unknown answers). There is
+only the case with no news at all: 30 s. Unknown answers count as no
+news. A sign that the user left, another uid, closes at once. There is
 still a limit, so a dead ticker cannot leave a departed user connected
 for good. And the lease itself closes on those signs, whoever looks: a
 look that sees another uid (a `pdAc` request's too, which never
 rotates) makes the published lease end at once, until a look confirms
-the user again or the memory is rotated; during a run of unknown answers
-it ends no later than 1 s after the first. Every look publishes the
+the user again or the memory is rotated. Every look publishes the
 lease, so the audio path closes without waiting for the ticker's next
 wake (or for a ticker at all).
 
@@ -394,6 +393,24 @@ A ticker that wakes 30 s or more apart, with no IO to wake it, would hold
 the rightful user's audio too until its next look: that is the price of
 the bound, and the log shows the late wake, the lapse and the held
 calls.
+
+Core Audio restarting under a running engine (round 8): each start
+makes new memory under a new name, so before round 8 nothing marked the
+old memory dead, the engine went on using it and the card was silent
+until the engine restarted; and each restart left about 17 MB of shared
+memory until the Mac restarted. Now the one-page object that holds the old
+fixed name also records the current memory's name, written before the
+name is given out (`anyway_card_layout::held`). At Initialize the plug-in
+reads that record, withdraws the memory it names (if it is the plug-in's
+user's and a region's size) and removes its name, then makes the new
+memory. The engine sees `Reconfigured` and `reattach` asks for the new
+name. The uninstaller does the same with `anyway-card forget-memory` (as
+root), which touches only `_coreaudiod`'s objects and only a name the
+plug-in makes.
+
+"Login Window..." in the user menu stops the card at once: the login
+window (uid 0) is another user at the screen. Locking the screen does not:
+the console user stays the same.
 
 Not done: no lease limit while only one user is logged in. The plug-in
 has no source for the number of sessions today (it reads only configd's

@@ -206,6 +206,70 @@ fn hold(name: &str) {
     }
 }
 
+/// Withdraws and removes the memory called `name` if it is this user's
+/// and a card region's size (as for the old fixed name).
+pub fn retire(name: &str) {
+    retire_old(name);
+}
+
+/// Maps the object holding the old fixed name `held` (one page, mode 0600,
+/// this user's: `check_held`) and gives the page to `f`. None if it cannot
+/// be opened, checked or mapped.
+fn with_held<T>(held: &str, write: bool, f: impl FnOnce(&mut [u8]) -> T) -> Option<T> {
+    let c = CString::new(held).ok()?;
+    unsafe {
+        let flags = if write { libc::O_RDWR } else { libc::O_RDONLY };
+        let fd = libc::shm_open(c.as_ptr(), flags, 0);
+        if fd < 0 {
+            return None;
+        }
+        let ok = matches!(seen(fd), Ok(s) if check_held(s, libc::geteuid()).is_ok());
+        let prot = if write {
+            libc::PROT_READ | libc::PROT_WRITE
+        } else {
+            libc::PROT_READ
+        };
+        let p = if ok {
+            libc::mmap(
+                std::ptr::null_mut(),
+                HELD_BYTES,
+                prot,
+                libc::MAP_SHARED,
+                fd,
+                0,
+            )
+        } else {
+            libc::MAP_FAILED
+        };
+        libc::close(fd);
+        if p == libc::MAP_FAILED {
+            return None;
+        }
+        let page = std::slice::from_raw_parts_mut(p as *mut u8, HELD_BYTES);
+        let out = f(page);
+        libc::munmap(p, HELD_BYTES);
+        Some(out)
+    }
+}
+
+/// The name of the memory an earlier start of the plug-in shared, as its
+/// record in `held` says (see `anyway_card_layout::held`).
+pub fn recorded(held: &str) -> Option<String> {
+    with_held(held, false, |page| {
+        anyway_card_layout::held::read_record(page).map(str::to_string)
+    })
+    .flatten()
+}
+
+/// Records `name` in `held` as the memory shared now: before the name is
+/// given to anyone. False if it could not be.
+pub fn record(held: &str, name: &str) -> bool {
+    with_held(held, true, |page| {
+        anyway_card_layout::held::write_record(page, name)
+    })
+    .unwrap_or(false)
+}
+
 fn retire_old(name: &str) {
     let Ok(c) = CString::new(name) else {
         return;

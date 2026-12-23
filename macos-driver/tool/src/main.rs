@@ -26,7 +26,8 @@ const USAGE: &str = "usage:
   anyway-card tone [--level <dBFS, default -20>] [--hz <default 1000>] [--channel <n from 1, default all>]
   anyway-card meter                (read-only: works beside another program that owns the card)
   anyway-card loop
-  anyway-card clock <ppm, -1000 to 1000>";
+  anyway-card clock <ppm, -1000 to 1000>
+  anyway-card forget-memory        (as root, after an uninstall: removes the memory the plug-in left)";
 
 /// Most frames one pass of the loop handles; a longer stall catches up over
 /// several passes.
@@ -104,6 +105,19 @@ fn run(args: &[String]) -> Result<i32, Fail> {
     let rest: Vec<&str> = args.iter().skip(1).map(String::as_str).collect();
     match args.first().map(String::as_str) {
         Some("status") if rest.is_empty() => Ok(status()),
+        Some("forget-memory") if rest.is_empty() => match anyway_card::remove_left_memory() {
+            Ok(true) => {
+                println!("removed the memory the plug-in left");
+                Ok(0)
+            }
+            Ok(false) => {
+                println!("the plug-in left no memory");
+                Ok(0)
+            }
+            Err(e) => Err(Fail::Other(format!(
+                "could not remove the memory the plug-in left: {e}"
+            ))),
+        },
         Some("channels") => {
             let [i, o] = rest[..] else {
                 return usage("channels needs <in> and <out>");
