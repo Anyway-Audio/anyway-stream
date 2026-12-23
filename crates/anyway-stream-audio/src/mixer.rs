@@ -1664,6 +1664,92 @@ mod tests {
         }
     }
 
+    /// A card whose delay changes: what it says in one block alone changes
+    /// nothing for long, and a long delay that comes, goes (another output
+    /// takes over) or wanders is followed. Never silent for good, nor left
+    /// far behind.
+    #[test]
+    fn a_cards_delay_that_changes_is_followed() {
+        type Made = fn() -> LinkOffset;
+        let made: [(&str, Made); 4] = [
+            ("automatic", || LinkOffset::automatic(RATE, 480)),
+            ("told", || LinkOffset::told(RATE, 2_880)),
+            ("two paths", || LinkOffset::redundant(RATE, 960, 12_000)),
+            ("fixed", || LinkOffset::fixed(RATE, 4_800)),
+        ];
+        // The delay in ms: at first, for one block (from the start, or
+        // after 2 s), and from then on; and how far behind it may be left.
+        type Change = (Option<i64>, i64, Option<i64>, i64, f64);
+        let changes: [Change; 11] = [
+            (None, 5, Some(3_000), 5, 500.0),
+            (Some(3_000), 5, None, 5, 500.0),
+            (None, 2_000, None, 5, 260.0),
+            (None, 1_000, None, 5, 260.0),
+            (None, 300, None, 5, 260.0),
+            (None, 5, Some(1_000), 5, 500.0),
+            (None, 5, None, 300, 560.0),
+            (None, 5, None, 2_000, 2_260.0),
+            (None, 300, None, 2_000, 2_260.0),
+            (None, 2_000, None, 300, 560.0),
+            (None, 2_000, Some(5), 2_000, 2_260.0),
+        ];
+        for (first, at, once, then, behind) in changes {
+            for (what, link_offset) in made {
+                let mut bench = Bench::new(1);
+                let config = FeedConfig {
+                    link_offset: link_offset(),
+                    ..bench.config(1000.0, 0.5, 1, vec![Some(0)])
+                };
+                let feed = feed_state(config, RATE, 1).unwrap();
+                let stats = feed.stats();
+                let add = MixerCommand::Add(FeedId(1), feed);
+                bench.commands.try_send(add).unwrap();
+                if let Some(delay) = first {
+                    bench.run_slow(1, delay, 0);
+                }
+                bench.run_slow(200, at, 0);
+                if let Some(delay) = once {
+                    bench.run_slow(1, delay, 0);
+                }
+                let from = bench.out[0].len();
+                bench.run_slow(400, then, 0);
+                let ms = bench.out[0][from..].as_chunks::<48>().0.iter();
+                let quiet: Vec<bool> = ms.map(|ms| ms.iter().all(|s| s.abs() < 0.4)).collect();
+                let (silent, last) = (
+                    quiet.iter().filter(|q| **q).count(),
+                    quiet[2_500..].iter().filter(|q| **q).count(),
+                );
+                let (offset, _) = stats.offset().unwrap();
+                let told = format!(
+                    "{what}: {first:?} {at} {once:?} {then}: {silent} ms silent, {offset} ms behind"
+                );
+                println!("measured: {told}");
+                assert_eq!(last, 0, "{told}");
+                assert!(silent < 700, "{told}");
+                assert!(offset <= behind, "{told}");
+            }
+        }
+        // Wandering between 150 and 250 ms.
+        for (what, link_offset) in made {
+            let mut bench = Bench::new(1);
+            let config = FeedConfig {
+                link_offset: link_offset(),
+                ..bench.config(1000.0, 0.5, 1, vec![Some(0)])
+            };
+            let feed = feed_state(config, RATE, 1).unwrap();
+            let add = MixerCommand::Add(FeedId(1), feed);
+            bench.commands.try_send(add).unwrap();
+            for n in 0..600 {
+                bench.run_slow(1, 150 + (n * 37) % 100, 0);
+            }
+            let from = bench.out[0].len() - 200 * BLOCK;
+            let ms = bench.out[0][from..].as_chunks::<48>().0.iter();
+            let silent = ms.filter(|ms| ms.iter().all(|s| s.abs() < 0.4)).count();
+            println!("measured: {what}, wandering: {silent} of 2000 ms silent");
+            assert!(silent < 20, "{what}, wandering: {silent}");
+        }
+    }
+
     /// The bench's clock, saying it is timed from the stream's packets
     /// when told to, as a receive's does once retimed.
     struct Retimable {

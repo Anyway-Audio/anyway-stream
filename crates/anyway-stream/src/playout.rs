@@ -1057,15 +1057,23 @@ const HEADROOM_MS: u32 = 2;
 /// Late audio raises the offset once it has lasted this long with the
 /// stream still arriving.
 const LATE_MS: u32 = 20;
-/// No offset is raised beyond this on a card whose own delay is at most
-/// 100 ms; the receiver's buffer holds twice it. A slower card (Bluetooth,
-/// AirPlay) has the rest of its delay on top, up to 5 s: it asks that much
-/// sooner for what it plays, so the buffer has to hold no more for it.
+/// No offset is raised beyond this on a card that needs at most 100 ms (its
+/// own delay, its block and the resampler's reach together); the receiver's
+/// buffer holds twice it. A slower card (Bluetooth, AirPlay) has the rest of
+/// what it needs on top, up to 5 s: it asks that much sooner for what it
+/// plays, so the buffer has to hold no more for it. That part is counted
+/// once it has lasted for 200 ms, and goes when the card has needed less for
+/// a second.
 pub const MAX_OFFSET_MS: u32 = 250;
-/// How much of an offset's ceiling is for the card, and the longest delay a
-/// card is taken to have.
+/// How much of an offset's ceiling is for the card, and the most a card is
+/// taken to need.
 const CARD_SHARE_MS: u32 = 100;
 const MAX_CARD_MS: u32 = 5_000;
+/// How much less a slow card has to need for its part to come down, and for
+/// how long: at once ([`SETTLE_MS`]) where the buffer can't hold what is
+/// asked for meanwhile.
+const LESS_MS: u32 = 50;
+const LESS_FOR_MS: u32 = 1_000;
 /// The same for an offset that is told how late packets run, which is
 /// what a receiver on Wi-Fi uses: stalls of 300 to 640 ms were measured
 /// there. The receiver's buffer must hold twice it. A slow card's delay is
@@ -1139,6 +1147,25 @@ pub struct LinkOffset {
     beyond_streak: u32,
     /// The sample rate it was built for, in frames per second.
     sample_rate: u32,
+    /// What it was made with, for one that was chosen.
+    chosen: u32,
+    slow: SlowCard,
+}
+
+/// What a card needs beyond its share of the ceiling, weighed block by
+/// block: a single block that says otherwise changes nothing.
+#[derive(Debug, Clone, Copy, Default)]
+struct SlowCard {
+    /// What is allowed for it now.
+    beyond: u32,
+    /// Stream frames of blocks that needed more, less those that did not,
+    /// and the two that needed the most.
+    more_for: u32,
+    most_two: (u32, u32),
+    /// Stream frames of blocks in a row that needed clearly less, and the
+    /// most any of them needed.
+    less_for: u32,
+    less_most: u32,
 }
 
 /// The run of late blocks being weighed by [`LinkOffset::after_block`].
@@ -1238,6 +1265,8 @@ impl LinkOffset {
             beyond_ceiling: 0,
             beyond_streak: 0,
             sample_rate,
+            chosen: frames,
+            slow: SlowCard::default(),
         }
     }
 
@@ -1259,6 +1288,7 @@ impl LinkOffset {
     /// the block's length in stream frames.
     pub fn before_block(&mut self, card_frames: u32, block_frames: u32) -> OffsetStep {
         self.card_most = self.card_most.max(card_frames);
+        let lowered = self.weigh_card(card_frames, block_frames.max(1));
         if self.settle_left > 0 {
             self.settle_need = self.settle_need.max(card_frames);
             self.settle_left = self.settle_left.saturating_sub(block_frames.max(1));
@@ -1276,6 +1306,10 @@ impl LinkOffset {
             }
             self.frames = self.frames.min(self.most());
             return OffsetStep::Play { raised: false };
+        }
+        if lowered {
+            // The playout goes on nearer to now, as after a raise.
+            return OffsetStep::Play { raised: true };
         }
         let enough = card_frames + self.headroom;
         if enough > self.frames {
@@ -1496,10 +1530,63 @@ impl LinkOffset {
     /// The most the offset may be: the ceiling, and what a slow card needs
     /// beyond its share of it.
     fn most(&self) -> u32 {
+        self.ceiling.saturating_add(self.slow.beyond)
+    }
+
+    /// Weighs what the card needs for this block ([`SlowCard`]). Returns
+    /// whether the offset came down, for a card that needs less than it did.
+    fn weigh_card(&mut self, card: u32, block: u32) -> bool {
         let ms = |ms| ms_frames(ms, self.sample_rate);
-        let card = self.card_most.min(ms(MAX_CARD_MS));
-        self.ceiling
-            .saturating_add(card.saturating_sub(ms(CARD_SHARE_MS)))
+        let share = ms(CARD_SHARE_MS);
+        let card = card.min(ms(MAX_CARD_MS));
+        let slow = &mut self.slow;
+        if card > share + slow.beyond {
+            slow.more_for = slow.more_for.saturating_add(block);
+            let (most, second) = slow.most_two;
+            slow.most_two = (most.max(card), second.max(card.min(most)));
+        } else {
+            slow.more_for = slow.more_for.saturating_sub(block);
+            if slow.more_for == 0 {
+                slow.most_two = (0, 0);
+            }
+        }
+        // Half of the time it is listened to, for the offset it begins with.
+        let begins = self.settle_left > 0 && self.settle_left <= block;
+        let long = if begins { SETTLE_MS / 2 } else { SETTLE_MS };
+        if slow.more_for >= ms(long) && slow.most_two.1 > 0 {
+            slow.beyond = slow.most_two.1 - share;
+            (slow.more_for, slow.most_two) = (0, (0, 0));
+        }
+        if self.settle_left > 0 || card + ms(LESS_MS) > share + slow.beyond {
+            (slow.less_for, slow.less_most) = (0, 0);
+            return false;
+        }
+        slow.less_for = slow.less_for.saturating_add(block);
+        slow.less_most = slow.less_most.max(card);
+        // What is asked for is older than the buffer is made for.
+        let too_old = self.frames.saturating_sub(slow.less_most) > self.ceiling;
+        let long = if too_old { SETTLE_MS } else { LESS_FOR_MS };
+        if slow.beyond == 0 || slow.less_for < ms(long) {
+            return false;
+        }
+        let card = slow.less_most;
+        let cut = slow.beyond - card.saturating_sub(share);
+        slow.beyond -= cut;
+        (slow.less_for, slow.less_most) = (0, 0);
+        (self.card_most, self.settle_need) = (card, self.settle_need.min(card));
+        let least = match self.network {
+            Some(network) => card + network,
+            None => self.chosen.max(card + self.headroom),
+        };
+        let frames = match self.network {
+            Some(_) => self.frames.saturating_sub(cut).max(least),
+            None => least,
+        };
+        self.frames = frames.min(self.frames).min(self.most());
+        (self.gliding, self.glide_more) = (0, 0);
+        self.late = Late::default();
+        self.last_late_raise = None;
+        true
     }
 
     /// The delay now, a glide's part included.
