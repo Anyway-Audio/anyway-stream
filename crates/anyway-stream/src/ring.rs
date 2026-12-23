@@ -1238,22 +1238,26 @@ impl RingReader {
             return (0, 0);
         };
         let head = head_number as u32;
-        let mut start = position;
-        let mut end = position.wrapping_add(frames);
-        if end.wrapping_sub(head) as i32 > 0 {
-            end = head;
-        }
-        let oldest = head.wrapping_sub(shared.capacity() as u32);
+        let capacity = shared.capacity() as u32;
+        // Counted back from the range's end, which is near what is held: a
+        // stream silent for half a day has a range too long to be compared
+        // by its start, as wrapping numbers.
+        let end = position.wrapping_add(frames);
+        let ahead = (end.wrapping_sub(head) as i32).max(0) as u32;
+        let end = end.wrapping_sub(ahead);
+        let oldest = head.wrapping_sub(capacity);
         let floor = shared.floor.load(ORDER);
-        for limit in [oldest, floor] {
-            if limit.wrapping_sub(start) as i32 > 0 {
-                start = limit;
-            }
-        }
-        let span = end.wrapping_sub(start).min(i32::MAX as u32) as i32;
-        let span = span.max(0) as u32;
+        let held = |limit: u32| (end.wrapping_sub(limit) as i32).max(0) as u32;
+        // Never more than the ring, whatever is asked: this runs in the
+        // audio callback.
+        let span = frames
+            .saturating_sub(ahead)
+            .min(held(oldest))
+            .min(held(floor))
+            .min(capacity);
+        let start = end.wrapping_sub(span);
         let mut written = 0;
-        let first = head_number - u64::from(head.wrapping_sub(start));
+        let first = head_number.wrapping_sub(u64::from(head.wrapping_sub(start)));
         for index in 0..span {
             let at = start.wrapping_add(index);
             if shared.written[at as usize & shared.mask].load(ORDER) == first + u64::from(index) + 1
@@ -1751,6 +1755,41 @@ mod tests {
         assert_eq!(reader.generation(), 4, "forgotten");
         writer.put(104, &block(104, 8));
         assert_eq!(reader.generation(), 4, "a new stream's first frames");
+    }
+
+    /// Asked of frames the ring let go of, or that have not come, it counts
+    /// nothing and at once: it is asked in the audio callback, as a run of
+    /// silence ends, and a playout catching up from far behind asks at the
+    /// very end of what is held.
+    #[test]
+    fn arrivals_of_a_run_the_ring_no_longer_holds_are_none() {
+        let (mut writer, reader) = ring(1, 64);
+        // The numbers wrap in the middle of what is held.
+        let first = 0u32.wrapping_sub(200);
+        for at in (0..232).step_by(8) {
+            writer.put(first.wrapping_add(at), &[0.5; 8]);
+        }
+        // Held: the last 64, from 168 to 231.
+        let asked = |from: i32, frames| reader.arrivals(first.wrapping_add_signed(from), frames);
+        for from in -300..400 {
+            for frames in [0, 1, 7, 8, 64, 200, 1_000] {
+                let held = (from..from + frames).filter(|at| (168..232).contains(at));
+                let want = (held.count() as u32, 0);
+                assert_eq!(asked(from, frames as u32), want, "{from}, {frames}");
+            }
+        }
+        // Runs longer than half the way round the numbers, 12.4 h at 48
+        // kHz, that end in what is held, before it and after it.
+        for frames in [(1u32 << 31) - 1, 1 << 31, (1 << 31) + 9, u32::MAX] {
+            for (end, want) in [(200u32, 32), (100, 0), (500, 64)] {
+                let from = first.wrapping_add(end).wrapping_sub(frames);
+                assert_eq!(
+                    reader.arrivals(from, frames),
+                    (want, 0),
+                    "{frames} to {end}"
+                );
+            }
+        }
     }
 
     #[test]

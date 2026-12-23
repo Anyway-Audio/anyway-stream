@@ -13,6 +13,17 @@ under them and stay as written.
 
 ## Unreleased
 
+### Fixed: one block of playback could take seconds
+
+`anyway-stream`. As a silence ends, the audio callback counts how much of it
+came late, over what the receive buffer still holds. Where the silence lay
+wholly before that, it counted over 2 billion frames instead of none: 2 to 3
+s of work in one block, with every output silent meanwhile. It happened where
+a card plays all it missed and catches up from about 1.4 s behind. The sound
+cards here skip to the present instead. It never counts more than the buffer
+holds now, whatever it is asked. In every version from 0.1.0-alpha.5 to
+0.1.0-beta.11.
+
 ### Fixed: sessions that dnsmasq serves are found with `--dns-domain`
 
 `anyway-stream` and `anyway`. A record from a DNS server with a time to live
