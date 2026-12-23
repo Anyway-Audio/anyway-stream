@@ -702,6 +702,9 @@ impl RingWriter {
 /// A reading side of a ring. Reading never waits for the writer.
 pub struct RingReader {
     shared: Arc<Shared>,
+    /// The channels it gives, in order ([`RingReader::of_channels`]); every
+    /// channel if `None`.
+    picked: Option<Arc<[u16]>>,
     underrun_frames: u64,
     /// The writer's restarts as last read.
     restarts: (u64, Option<u32>),
@@ -710,7 +713,11 @@ pub struct RingReader {
 impl Clone for RingReader {
     /// The new reader counts its own underruns, from zero.
     fn clone(&self) -> Self {
-        RingReader::new(self.shared.clone())
+        let picked = self.picked.clone();
+        RingReader {
+            picked,
+            ..RingReader::new(self.shared.clone())
+        }
     }
 }
 
@@ -718,14 +725,36 @@ impl RingReader {
     fn new(shared: Arc<Shared>) -> Self {
         RingReader {
             shared,
+            picked: None,
             underrun_frames: 0,
             restarts: (0, None),
         }
     }
 
-    /// The channels of each frame held.
+    /// The channels of each frame it gives.
     pub(crate) fn channels(&self) -> usize {
-        self.shared.channels
+        let picked = self.picked.as_ref();
+        picked.map_or(self.shared.channels, |picked| picked.len())
+    }
+
+    /// A reader that gives the channels `list` names only (from 0, of those
+    /// this one gives), in that order: a frame it reads has one sample for
+    /// each. One this reader does not have is silence. Reading a few of
+    /// many costs what those few do.
+    ///
+    /// # Panics
+    ///
+    /// On an empty list.
+    pub fn of_channels(&self, list: &[u16]) -> RingReader {
+        assert!(!list.is_empty(), "a reader gives at least one channel");
+        let ring_channel = |channel: &u16| match &self.picked {
+            Some(picked) => *picked.get(usize::from(*channel)).unwrap_or(&u16::MAX),
+            None => *channel,
+        };
+        RingReader {
+            picked: Some(list.iter().map(ring_channel).collect()),
+            ..RingReader::new(self.shared.clone())
+        }
     }
 
     /// One past the newest frame written.
@@ -749,7 +778,7 @@ impl RingReader {
     /// `out.len()` a multiple of the channel count). Frames that have not
     /// been written, or that the ring no longer holds, come out as silence.
     pub fn read(&mut self, position: u32, out: &mut [f32]) {
-        let frames = out.len() / self.shared.channels;
+        let frames = out.len() / self.channels();
         self.read_into(position, frames, out, None);
     }
 
@@ -761,7 +790,7 @@ impl RingReader {
     /// frame being written at the very moment it is read may be marked as
     /// it was just before or just after.
     pub fn read_marked(&mut self, position: u32, out: &mut [f32], marks: &mut [FrameState]) {
-        let frames = out.len() / self.shared.channels;
+        let frames = out.len() / self.channels();
         self.read_into(position, frames, out, Some(marks));
     }
 
@@ -780,8 +809,8 @@ impl RingReader {
         out: &mut [f32],
         mut marks: Option<&mut [FrameState]>,
     ) {
+        let channels = self.channels();
         let shared = &*self.shared;
-        let channels = shared.channels;
         let mut mark = |index: usize, state: FrameState| {
             if let Some(slot) = marks.as_deref_mut().and_then(|m| m.get_mut(index)) {
                 *slot = state;
@@ -830,7 +859,9 @@ impl RingReader {
             // The number of the first of them, which may be ahead of the head.
             let first_age = head.wrapping_sub(position.wrapping_add(start as u32)) as i32;
             let first = head_number.wrapping_add_signed(-i64::from(first_age));
-            for channel in 0..channels {
+            for column in 0..channels {
+                let picked = self.picked.as_deref();
+                let channel = picked.map_or(column, |picked| usize::from(picked[column]));
                 let Some(lane) = shared.lane_of.get(channel) else {
                     continue;
                 };
@@ -854,7 +885,7 @@ impl RingReader {
                 if let Some(run) = run.filter(|_| left.count_ones() as usize == some) {
                     // All of them, in one run: nearly every read.
                     for (frame, sample) in block.chunks_exact_mut(channels).zip(run) {
-                        frame[channel] = f32::from_bits(sample.load(ORDER));
+                        frame[column] = f32::from_bits(sample.load(ORDER));
                     }
                     left = 0;
                 }
@@ -862,7 +893,7 @@ impl RingReader {
                     let bit = left.trailing_zeros() as usize;
                     left &= left - 1;
                     let sample = samples[(slot + bit) & shared.mask].load(ORDER);
-                    block[bit * channels + channel] = f32::from_bits(sample);
+                    block[bit * channels + column] = f32::from_bits(sample);
                 }
                 #[cfg(test)]
                 step_in::here(step_in::At::Copied);
@@ -870,7 +901,7 @@ impl RingReader {
                 // be that one's.
                 if lane.owner.load(ORDER) != owner {
                     for frame in block.chunks_exact_mut(channels) {
-                        frame[channel] = 0.0;
+                        frame[column] = 0.0;
                     }
                 }
             }
@@ -1617,6 +1648,35 @@ mod tests {
             writer.put(again, &own(2, 48));
             let got = clean(&mut reader, again, 256);
             assert_eq!((&got[..48], &got[48..]), (&[2.0; 48][..], &[0.0; 208][..]));
+        }
+    }
+
+    #[test]
+    fn a_reader_of_some_channels_gives_those_in_its_order() {
+        let (mut writer, reader) = some(8, 128, &[1, 4, 6]);
+        writer.put(0, &own(8, 100));
+        let mut picked = reader.of_channels(&[6, 1, 3, 9]);
+        // Across the blocks a read goes by, with frames not written yet.
+        let mut out = [9.0; 4 * 110];
+        let mut marks = [FrameState::Lost; 110];
+        picked.read_marked(0, &mut out, &mut marks);
+        for (at, frame) in out.chunks(4).enumerate() {
+            let want = if at < 100 {
+                [7.0, 2.0, 0.0, 0.0]
+            } else {
+                [0.0; 4]
+            };
+            assert_eq!(frame, want, "{at}");
+        }
+        assert_eq!(marks[99..101], [FrameState::Audio, FrameState::NotYet]);
+        assert_eq!(picked.underrun_frames(), 10);
+        // Its copies give the same, and a list is of what a reader gives.
+        for mut reader in [
+            picked.of_channels(&[1, 0]),
+            picked.of_channels(&[1, 0]).clone(),
+        ] {
+            assert_eq!(heard(&mut reader, 0, 100, 0), [2.0; 100]);
+            assert_eq!(heard(&mut reader, 0, 100, 1), [7.0; 100]);
         }
     }
 

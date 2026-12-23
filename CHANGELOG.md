@@ -27,6 +27,9 @@ under them and stay as written.
   stream or a channel is refused, with the numbers, and nothing changes.
   Not bounded unless set. `Receiver::try_new` says why where
   `Receiver::new` panics.
+- `anyway-stream-audio`: a feed reads and resamples only the stream channels
+  its map plays, and takes memory for these only; what is heard is the same,
+  bit for bit. `RingReader::of_channels` is a reader of some channels.
 - Every stream played at the same rates reads one resampling table: 256 KiB
   less for each stream after the first.
 
