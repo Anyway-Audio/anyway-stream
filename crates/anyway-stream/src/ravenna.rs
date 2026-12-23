@@ -3715,13 +3715,32 @@ mod tests {
             };
             (browser, message)
         };
+        // The time this thread used, not the time that passed: a busy machine
+        // (other jobs on the same processors) stretches the second and not
+        // the first. Where there is no such clock (Windows), the time that
+        // passed, as before.
+        #[cfg(unix)]
+        fn now() -> Duration {
+            let mut t = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            // SAFETY: fills in one timespec.
+            unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) };
+            Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
+        }
+        #[cfg(not(unix))]
+        fn now() -> Duration {
+            static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+            START.get_or_init(std::time::Instant::now).elapsed()
+        }
         let cost = |held: usize| {
-            (0..3)
+            (0..10)
                 .map(|_| {
                     let (mut browser, message) = setup(held);
-                    let began = std::time::Instant::now();
+                    let began = now();
                     let events = browser.handle_message(&message, DEVICE, 1);
-                    let took = began.elapsed();
+                    let took = now() - began;
                     // Each held one moved: lost at the old address, found
                     // at the new.
                     assert_eq!(events.len(), 2 * held.min(340));
