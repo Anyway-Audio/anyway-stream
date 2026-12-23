@@ -281,19 +281,19 @@ process took 4.1 ms a second, and 2.9 to 3.2 without this.
 
 The rule it is held to by the tests: never much worse than the line through
 all, that is, its largest error at most 1.3 times that one's and 20 µs, and
-its RMS error at most 1.3 times and 5 µs. In 8000 random worlds of 200 s that nothing
-was tuned on (masters that step, waver or are slewed; loads of every shape;
-Syncs and answers lost; Follow_Ups stamped late) the largest error never broke
-it, and the RMS in three, by 1.1 to 1.3 µs. Of 6000 used while it was made,
-one broke it by 2 µs and one in the RMS, by 9.
+its RMS error at most 1.3 times and 5 µs. In 8000 random worlds of 200 s
+that nothing was tuned on (masters that step, waver or are slewed; loads of
+every shape; Syncs and answers lost; Follow_Ups stamped late) the largest
+error never broke it, and the RMS in three, by 1.1 to 1.3 µs. Of 6000 used
+while it was made, one broke it by 2 µs and one in the RMS, by 9.
 
-Those have one thing in common: the first line was right by chance. Two of its
-errors, each of them larger, were against each other. In the one world the
-queues had it 413 µs early when the master's time stepped back by 1330, which
-left it 916 off; the time given was 88 off before the step, and so 1246 after
-it. In others a load in one direction has both late, and the first line early
-by the queues as well. To take one of two such errors away makes the sum
-larger, and nothing in the packets says when that is so.
+In all five the first line was nearer by chance: two of its errors were
+against each other. In the first of the 6000 the queues had it 413 µs early
+when the master's time stepped back by 1330, which left it 916 off; the time
+given was under 100 off before the step, and so 1213 after it. In the four
+others something had both late, and the queues had the first line early as
+well. To take one of two such errors away makes the sum larger, and nothing in
+the packets says when that is so.
 
 **The clock says how far off it probably is**, while it stays locked:
 `ClockStatus::time_error_ns`, the snapshot a real-time thread reads,
