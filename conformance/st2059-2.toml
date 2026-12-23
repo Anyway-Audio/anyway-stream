@@ -11,12 +11,12 @@
 # are explained in aes67.toml. A requirement that only the code shows is
 # answered "unverified" here.
 standard = "st2059-2"
+strict_with = "--ptp-profile st2059-2"
 form = "ST 2059-2:2021 clause 6, as the standard has no form of its own: each number is a clause's, and the letter after it is ours"
 scope = [
   "**Only following.** Anyway Stream never serves under this profile, so what the standard asks of a leader or grandmaster is answered n/a. A clock it serves under another profile is not an ST 2059-2 grandmaster, and is not offered as one.",
   "**Only when chosen:** every answer is for `--ptp-profile st2059-2` (`anyway ptp`, `receive` and `send`). As delivered the clock runs AES67's media profile.",
   "**Leaves out:** `anyway ptp sys`, and `anyway card`, which does not take this profile.",
-  "**How to give strict:** only `--conformance strict`. This version refuses strict for this standard alone, because four AES67 defaults switch together with a PTP one. It does not choose the profile.",
   "**Tried against:** Anyway Stream's own clock, on loopback, and simulated leaders. No ST 2059-2 grandmaster has ever been followed.",
 ]
 
@@ -30,7 +30,7 @@ answer = "https://github.com/Anyway-Audio/anyway-stream/issues"
 
 [[identification]]
 item = "Implementation and version"
-answer = "Anyway Stream 0.1.0-beta.8: the `anyway` command and the `anyway-stream` library"
+answer = "Anyway Stream 0.1.0-beta.9: the `anyway` command and the `anyway-stream` library"
 
 [[identification]]
 item = "Systems"
@@ -64,8 +64,9 @@ evidence = [
   "test:figure_34_two_grandmasters_each_step_decides_in_order",
   "test:figure_35_steps_removed_more_than_one_apart",
   "test:the_qualification_window_is_four_stated_intervals_without_a_floor",
+  "test:under_the_standard_election_a_better_master_needs_no_sync",
 ]
-note = "Clocks are compared and qualify as it says. A better master that has qualified waits for its first Sync before it is followed, and one that announces and sends no Sync is left out of the choice for 10 to 60 s while another is known. Records of masters not chosen are kept, which 9.3.2.3 does not allow"
+note = "Clocks are compared and qualify as it says. A better master that has qualified waits for its first Sync before it is followed, and one that announces and sends no Sync is left out of the choice for 10 to 60 s while another is known. Under strict neither is so (`ptp.sync-required` in [ptp.md](ptp.md)). In every mode records of masters not chosen are kept, which 9.3.2.3 does not allow (`ptp.records-kept`)"
 
 [[section.statement]]
 id = "6.3-a"
@@ -111,8 +112,9 @@ note = "No test names them as a set"
 id = "6.5.2-a"
 level = "shall"
 feature = "priority1 and priority2 are 128 unless set, and can be 0 to 255"
-answer = "no"
-note = "This clock, which only follows, reports 255 for both, and they cannot be set. They weigh nothing while it does not serve"
+answer = "partial"
+evidence = ["test:a_slave_only_clock_reports_class_255_and_never_announces"]
+note = "128 for both. They cannot be set for this clock, which only follows; they weigh nothing while it does not serve"
 
 [[section.statement]]
 id = "6.5.2-b"
@@ -143,6 +145,7 @@ evidence = [
   "test:a_master_is_lost_three_to_four_stated_intervals_after_its_last_announce",
   "test:the_qualification_window_is_four_stated_intervals_without_a_floor",
 ]
+departures = ["st2059-2.fixed-values"]
 note = "Followed over the whole range, as the master states it. This clock's own value, 0, cannot be set"
 
 [[section.statement]]
@@ -159,8 +162,9 @@ evidence = [
 id = "6.5.2-f"
 level = "shall"
 feature = "announceReceiptTimeout can be set from 2 to 10"
-answer = "no"
-note = "`--ptp-announce-timeout` is refused under this profile"
+answer = "yes"
+evidence = ["test:a_configured_receipt_timeout_sets_when_the_master_is_lost"]
+note = "Tested at 2 and at 10"
 
 [[section.statement]]
 id = "6.5.2-g"
@@ -171,6 +175,7 @@ evidence = [
   "test:estimates_drift_at_every_sync_rate_of_the_st_2059_2_profile",
   "test:the_fastest_profile_rate_with_every_sync_twice_is_never_dropped",
 ]
+departures = ["st2059-2.fixed-values"]
 note = "Followed at every rate, in simulation. This clock's own value cannot be set"
 
 [[section.statement]]
@@ -178,6 +183,7 @@ id = "6.5.2-h"
 level = "shall"
 feature = "With peer delay, a Pdelay_Req at the Sync interval unless set, and up to 32 times slower"
 answer = "no"
+departures = ["st2059-2.pdelay-interval"]
 note = "One a second unless set, 8 times slower than the profile's default, and it cannot be set faster (`--ptp-pdelay-interval` is 0 to 5)"
 
 [[section.statement]]

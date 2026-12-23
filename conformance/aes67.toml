@@ -18,7 +18,6 @@ scope = [
   "**PTP basis:** IEEE 1588-2019, as AES67-2023 4.0 allows.",
   "**Covers:** `anyway send`, `anyway receive` and `anyway ptp`, and the library `anyway-stream` under them. `anyway card`, the virtual sound card, takes no other profile than the default one.",
   "**Leaves out:** runs with no PTP (`receive --stream-clock`, `send --free-run`) and `anyway ptp sys`.",
-  "**How to give strict:** `--conformance strict`, or `--conformance anyway,aes67=strict`: a setting starts with a level.",
   "**Hardware:** one device has been tried, a Dante AVIO at 48 kHz, L24, 1 ms and 2 channels. Everything else is shown on one machine, or not at all, as each line says.",
 ]
 

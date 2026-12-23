@@ -11,12 +11,12 @@
 # are explained in aes67.toml. A requirement that only the code shows is
 # answered "unverified" here.
 standard = "st2110-10"
+strict_with = "--ptp-profile st2059-2"
 form = "ST 2110-10:2022 clauses 6 to 8, as the standard has no form of its own: each number is a clause's, and the letter after it is ours"
 scope = [
   "**Covers:** audio only: `anyway send` and `anyway receive`, and the library `anyway-stream` under them.",
   "**Leaves out:** `anyway card` and the sound-card bridges, and runs with no PTP (`receive --stream-clock`, `send --free-run`) but for what 8.2-c says of their descriptions.",
   "**PTP:** as delivered the clock runs AES67's media profile. `--ptp-profile st2059-2` gives the profile of [st2059-2.md](st2059-2.md); no setting here turns it on by itself.",
-  "**How to give strict:** only `--conformance strict`. This version refuses strict for this standard alone, because four AES67 defaults switch together with a PTP one.",
   "**Hardware:** one device has been tried, a Dante AVIO, which is an AES67 device, at 48 kHz, L24, 1 ms and 2 channels. No ST 2110 device has been tried.",
 ]
 
@@ -30,7 +30,7 @@ answer = "https://github.com/Anyway-Audio/anyway-stream/issues"
 
 [[identification]]
 item = "Implementation and version"
-answer = "Anyway Stream 0.1.0-beta.8: the `anyway` command and the `anyway-stream` library"
+answer = "Anyway Stream 0.1.0-beta.9: the `anyway` command and the `anyway-stream` library"
 
 [[identification]]
 item = "Systems"

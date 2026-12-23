@@ -11,12 +11,12 @@
 # are explained in aes67.toml. A requirement that only the code shows is
 # answered "unverified" here.
 standard = "st2110-31"
+strict_with = "--ptp-profile st2059-2"
 form = "ST 2110-31:2022 clauses 5 to 7, as the standard has no form of its own: each number is a clause's, and the letter after it is ours"
 scope = [
   "**Covers:** `anyway send --encoding am824` and `anyway receive`, and the library `anyway-stream` under them.",
   "**What is sent:** PCM made here, in AES3 subframes. There is no AES3 input, so nothing here carries a real AES3 signal through; a receiver finds non-PCM audio and mutes it.",
   "**Leaves out:** runs with no PTP (`receive --stream-clock`, `send --free-run`).",
-  "**How to give strict:** only `--conformance strict`. This version refuses strict for ST 2110-31 alone, because four AES67 defaults switch together with a PTP one.",
   "**Tried against:** itself only, on loopback. No other maker's ST 2110-31 device has been tried.",
 ]
 
@@ -30,7 +30,7 @@ answer = "https://github.com/Anyway-Audio/anyway-stream/issues"
 
 [[identification]]
 item = "Implementation and version"
-answer = "Anyway Stream 0.1.0-beta.8: the `anyway` command and the `anyway-stream` library"
+answer = "Anyway Stream 0.1.0-beta.9: the `anyway` command and the `anyway-stream` library"
 
 [[identification]]
 item = "Systems"
@@ -232,7 +232,7 @@ id = "5.6-a"
 level = "shall"
 feature = "A sender keeps to the timing of AES67-2018 7.5"
 answer = "partial"
-note = "As 6.2.1-g of [st2110-30.md](st2110-30.md): kept while the sending thread is woken in time. The test at 125 µs sends PCM, and none sends AM824"
+note = "As 6.2.1-g of [st2110-30.md](st2110-30.md), under strict too. The test at 125 µs sends PCM, and none sends AM824"
 
 [[section.statement]]
 id = "5.6-b"
