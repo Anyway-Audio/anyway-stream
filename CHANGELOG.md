@@ -11,32 +11,7 @@ and Anyway Card (the sound cards) on 2026-12-17. Entries below this note
 that name `paradiso`, `paradiso-proto` and the other old names were written
 under them and stay as written.
 
-## Anyway Stream 0.1.0-beta.10 (2026-12-23)
-
-`anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge` and
-`anyway-cli` 0.1.0-beta.10; the Mac card crates `anyway-card-layout`
-0.1.0-alpha.6 and `anyway-card` 0.1.0-alpha.7. This release requires Anyway
-Base's 0.1.0-beta.11 of its crates, or any later 0.1.
-
-Moving from 0.1.0-beta.9:
-
-- Under `--conformance strict`, a sender no longer sends a packet later
-  than 17 packet times (`aes67.late-burst`; the default is unchanged), and
-  the election weighs masters by their Announces alone. A standard made
-  strict by itself (`aes67=strict`) is taken.
-- The Mac card's memory goes to the console user's engine only: the card,
-  its plug-in and the engine must all come from this release (layout 3,
-  **Breaking** for the alpha card crates).
-- The statements for the other standards are in `docs/conformance/`.
-
-### Added: statements for six more standards
-
-- Statements for ST 2110-10:2022, ST 2110-30:2025, ST 2110-31:2022,
-  ST 2022-7:2019, IEEE 1588-2019 and ST 2059-2:2021 (as a follower), in
-  docs/conformance beside the one for AES67-2023. They are self-assessed:
-  no outside body has tested or certified anything here. A requirement
-  that only the code shows is answered "not verified", and one half kept
-  "partial", with the reason.
+## Unreleased
 
 ### Fixed: nobody on the network can make a stream go in fragments (Linux)
 
@@ -55,12 +30,13 @@ Moving from 0.1.0-beta.9:
   and we know of no setting there against it for a stream that may go in
   fragments.
 
-### Added: the AES3 channel group
+### Fixed: PTP messages from before a sleep could be missed on Windows
 
-- A channel order can have `AES3`, the group SMPTE ST 2110-31 adds for one
-  AES3 signal, PCM or not, on an AM824 stream; on any other it is refused.
-  It was refused on every stream, and a description that had it was read
-  as having no channel order. Needs Anyway Base 0.1.0-beta.12.
+- After a sleep the PTP clock throws away what was queued before it. On
+  Windows it asked how many bytes were waiting (`FIONREAD`), which said 0
+  while messages were there, for 5 of 150 runs of its test on a real Windows
+  11 machine; those were then read as new. It asks `WSAPoll` now: 590 runs,
+  none missed.
 
 ### Added: no fragments under strict, and the time looked at as a packet leaves
 
@@ -79,6 +55,13 @@ Moving from 0.1.0-beta.9:
   thread wakes: one held up while it was made is skipped when it is past
   AES67 7.5's limit. After one it goes on from three quarters of the limit
   back, not from the limit itself, so that the next wake is not late too.
+
+### Added: the AES3 channel group
+
+- A channel order can have `AES3`, the group SMPTE ST 2110-31 adds for one
+  AES3 signal, PCM or not, on an AM824 stream; on any other it is refused.
+  It was refused on every stream, and a description that had it was read
+  as having no channel order. Needs Anyway Base 0.1.0-beta.12.
 
 ### Added: closer to IEEE 1588 and SMPTE ST 2059-2
 
@@ -126,6 +109,33 @@ under IEEE 1588's own profiles, and the Pdelay_Req interval under ST 2059-2.
   They went once a second.
 - **Breaking** (library): `log_min_pdelay_req_interval` of `PtpConfig` and
   `ClockConfig` is an `Option<i8>`, `None` for the profile's default.
+
+## Anyway Stream 0.1.0-beta.10 (2026-12-23)
+
+`anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge` and
+`anyway-cli` 0.1.0-beta.10; the Mac card crates `anyway-card-layout`
+0.1.0-alpha.6 and `anyway-card` 0.1.0-alpha.7. This release requires Anyway
+Base's 0.1.0-beta.11 of its crates, or any later 0.1.
+
+Moving from 0.1.0-beta.9:
+
+- Under `--conformance strict`, a sender no longer sends a packet later
+  than 17 packet times (`aes67.late-burst`; the default is unchanged), and
+  the election weighs masters by their Announces alone. A standard made
+  strict by itself (`aes67=strict`) is taken.
+- The Mac card's memory goes to the console user's engine only: the card,
+  its plug-in and the engine must all come from this release (layout 3,
+  **Breaking** for the alpha card crates).
+- The statements for the other standards are in `docs/conformance/`.
+
+### Added: statements for six more standards
+
+- Statements for ST 2110-10:2022, ST 2110-30:2025, ST 2110-31:2022,
+  ST 2022-7:2019, IEEE 1588-2019 and ST 2059-2:2021 (as a follower), in
+  docs/conformance beside the one for AES67-2023. They are self-assessed:
+  no outside body has tested or certified anything here. A requirement
+  that only the code shows is answered "not verified", and one half kept
+  "partial", with the reason.
 
 ### Changed: the sends of `anyway card` are stamped when they are sent
 
@@ -245,6 +255,14 @@ PipeWire's through the bridge).
   master gave does not replace it: `PtpEvent::UtcOffsetDisputed` says so
   once, and the offset is not announced as valid.
 - **Added:** `OrdinaryClock::set_known_utc_offset`.
+
+### Fixed: a PTP-timed stream could stall while a sleep was being recorded
+
+- Where another thread is held up in the middle of noting that the machine
+  slept, the receiving thread waited for it anew with each packet. With no
+  real-time priority on a busy machine that stalled the stream: 1 packet of
+  500 was taken in half a second, on two processors shared with four busy
+  loops. It waits once now, a millisecond at most, and takes every packet.
 
 ### Fixed: links in the documents
 

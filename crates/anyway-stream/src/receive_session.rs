@@ -11,7 +11,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::am824::StatusReader;
 use crate::anchor::{
@@ -230,10 +230,16 @@ const REALTIME_UNKNOWN: u32 = 2;
 const RECEIVE_BUFFER_BYTES: usize = 8_953;
 
 /// Yields the receiving thread gives a sleep being recorded by another
-/// thread before it reads on without timing the packet: 64, about 64 µs
-/// on an idle machine (not measured), where a record takes a few atomic
-/// operations.
+/// thread before it reads on without timing the packet: 64, some 20 µs on a
+/// machine with time to spare, where a record takes a few atomic
+/// operations. On a busy one a yield may cost a time slice of another
+/// thread's (64 took 360 ms on two processors shared with four busy
+/// loops), so it gives up after
+/// [`RECORDING_WAIT`] too, and does not wait again for a record it has
+/// waited for in vain.
 const RECORDING_WAITS: u32 = 64;
+/// See [`RECORDING_WAITS`].
+const RECORDING_WAIT: Duration = Duration::from_millis(1);
 
 /// Nothing received yet, in [`ReceiveSession::last_packet_ns`]'s store.
 const NO_PACKET: i64 = i64::MIN;
@@ -2304,6 +2310,7 @@ impl ReceiveSession {
                     // and the PTP clock's state as last read.
                     let mut sync_offset = None;
                     let mut ptp_state = None;
+                    let mut stalled_record = false;
                     'receiving: while !stop.load(Ordering::Relaxed) {
                         if let Some(reanchoring) = &mut reanchoring {
                             let now = net::local_now_ns();
@@ -2461,9 +2468,15 @@ impl ReceiveSession {
                             // stall the stream; this packet's transit is
                             // left out instead, as the PTP service leaves
                             // out its message.
-                            let mut waits = 0;
+                            // Waited for once: a recorder stalled for long
+                            // would else cost every packet a wait.
+                            stalled_record &= cursor.recording();
+                            let (mut waits, began) = (0, Instant::now());
                             while told.is_none() && cursor.recording() {
-                                if waits == RECORDING_WAITS {
+                                let waited =
+                                    waits == RECORDING_WAITS || began.elapsed() >= RECORDING_WAIT;
+                                if stalled_record || waited {
+                                    stalled_record = true;
                                     doubtful = true;
                                     break;
                                 }

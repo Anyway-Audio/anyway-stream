@@ -2,8 +2,8 @@
 // Copyright (C) 2026 Chase Fiore
 
 //! UDP sockets on Windows. Reading what is queued without waiting, as
-//! Windows has no `MSG_DONTWAIT`: `ioctlsocket(FIONREAD)` says how many
-//! bytes are pending, and a read made only while some are cannot wait.
+//! Windows has no `MSG_DONTWAIT`: `WSAPoll` says whether something is
+//! there, and a read made only then cannot wait.
 //! The socket's blocking mode, shared with every thread that uses it, is
 //! left alone. And the two read errors that are one datagram's, not the
 //! socket's (WSAEMSGSIZE, WSAECONNRESET), and turning the second off.
@@ -16,8 +16,9 @@ use std::net::UdpSocket;
 use std::os::windows::io::AsRawSocket;
 
 use windows_sys::Win32::Networking::WinSock::{
-    ioctlsocket, setsockopt, WSAGetLastError, WSAIoctl, FIONREAD, IPPROTO_IP, IP_MTU_DISCOVER,
-    IP_PMTUDISC_PROBE, SIO_UDP_CONNRESET, SOCKET, SOCKET_ERROR, WSAECONNRESET, WSAEMSGSIZE,
+    setsockopt, WSAGetLastError, WSAIoctl, WSAPoll, IPPROTO_IP, IP_MTU_DISCOVER, IP_PMTUDISC_PROBE,
+    POLLERR, POLLRDNORM, SIO_UDP_CONNRESET, SOCKET, SOCKET_ERROR, WSAECONNRESET, WSAEMSGSIZE,
+    WSAPOLLFD,
 };
 
 /// Why a read failed for one datagram, not for the socket: the read is
@@ -72,14 +73,24 @@ pub(crate) fn ignore_port_unreachable(socket: &impl AsRawSocket) -> io::Result<(
     Ok(())
 }
 
-/// Whether a datagram is queued on `socket` (FIONREAD above 0). An empty
-/// datagram is not seen, nor is anything if the call fails.
+/// Whether a read of `socket` would not wait: a datagram is queued, or an
+/// error for the next read (`WSAPoll`, with no wait). False if the call
+/// fails.
+///
+/// Not `ioctlsocket(FIONREAD)`, which this asked before: on a real Windows
+/// 11 machine it said 0 for as long as it was asked, 2 s and more, of 1 to 3
+/// sockets in a hundred that had five datagrams queued, which a read then
+/// gave.
 fn queued(socket: &UdpSocket) -> bool {
-    let mut pending = 0u32;
-    // SAFETY: the socket is open for as long as `socket` is borrowed;
-    // FIONREAD only writes the u32 given.
-    let result = unsafe { ioctlsocket(socket.as_raw_socket() as SOCKET, FIONREAD, &mut pending) };
-    result == 0 && pending > 0
+    let mut look = WSAPOLLFD {
+        fd: socket.as_raw_socket() as SOCKET,
+        events: POLLRDNORM,
+        revents: 0,
+    };
+    // SAFETY: the socket is open for as long as `socket` is borrowed; one
+    // entry is given, which outlives the call.
+    let ready = unsafe { WSAPoll(&mut look, 1, 0) };
+    ready > 0 && look.revents & (POLLRDNORM | POLLERR) != 0
 }
 
 /// Discards what is queued on `socket` without waiting, up to `limit`
