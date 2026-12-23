@@ -137,7 +137,9 @@ pub fn interface_present(interface: Ipv4Addr) -> bool {
 ///
 /// Reads only, and sends nothing: the system's address list and one or two
 /// questions about one interface. It allocates and makes system calls:
-/// **not for a real-time thread**. Several times a second is fine.
+/// **not for a real-time thread**, and once a second is enough. Measured
+/// on 2026-12-22 (a debug build, the median of 200 calls): 0.05 ms on a
+/// Linux laptop, 4 ms on a Windows 11 desktop, 7.5 ms at the longest.
 pub fn link_up(address: Ipv4Addr) -> Option<bool> {
     link_up_where(address, None)
 }

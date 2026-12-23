@@ -330,6 +330,15 @@ Sharing. Known gap: an Android phone tethering over USB probably reads
 
     cargo test -p anyway-stream --lib link_kind_of_every_interface -- --ignored --nocapture
 
+Whether an interface has a link (`link::link_up`), 2026-12-22: on a Linux
+laptop its Wi-Fi, its USB Ethernet adapter, a VPN and loopback up; in a
+network namespace a veth whose far end was turned off `None`, and a dummy
+turned off down; on a Windows 11 desktop its two Ethernet cards, its
+Hyper-V `vEthernet` and loopback up. Not yet seen: a real cable pulled on
+any system, and any Mac. To run it:
+
+    cargo test -p anyway-stream --lib link_up_of_every_interface -- --ignored --nocapture
+
 ## Added, not breaking: what was played (`receive-silence`)
 
 For Cielo's dropout history, which estimates today. On the branch, for
