@@ -21,6 +21,15 @@ under them and stay as written.
   a file that is not in the repository. It does not check headings
   (`#...`) or addresses outside the repository.
 
+### Changed: the PTP clock wakes for what it has to send, not every 2 ms
+
+- The thread that sends sleeps until the next message is due, 10 ms at most
+  (time-outs, a new role and a wake from sleep are seen that much later than
+  before, 2 ms). Processor time of `anyway ptp sys` following at 8 Syncs a
+  second on a desktop: 3.6 ms a second, 7.7 before.
+- **Added:** `OrdinaryClock::next_due_ns`, for a program that drives the
+  clock itself.
+
 ## Anyway Stream 0.1.0-beta.9 (2026-12-22)
 
 0.1.0-beta.8 was tagged and never released: its installer test failed on

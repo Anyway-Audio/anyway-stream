@@ -3265,6 +3265,15 @@ impl Follower {
         Some((bytes, self.delay_sequence))
     }
 
+    /// When the next Delay_Req is due, local time; `None` while none is to
+    /// be sent. One due already waits for the last one's answer.
+    pub(crate) fn delay_req_due_ns(&self) -> Option<i64> {
+        (self.master.is_some()
+            && self.mechanism == crate::peer_delay::DelayMechanism::E2E
+            && self.fit.is_some())
+        .then_some(self.next_delay_req_ns)
+    }
+
     /// The wait to the next Delay_Req: uniform from 0 to twice `interval_ns`,
     /// so its mean is `interval_ns`.
     fn draw_delay_req_wait(&mut self, interval_ns: i64) -> i64 {
