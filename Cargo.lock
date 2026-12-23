@@ -155,6 +155,7 @@ name = "anyway-card-bridge"
 version = "0.1.0-beta.12"
 dependencies = [
  "anyway-card",
+ "anyway-card-layout",
  "anyway-stream",
  "libc",
  "pipewire",
