@@ -13,6 +13,14 @@ under them and stay as written.
 
 ## Unreleased
 
+### Fixed: a stream on two paths fell silent for as long as its sender's clock stepped back
+
+`anyway-stream`. Only with a sender that numbers its packets from its clock,
+which this library's does not: after a step back it sends numbers it has sent
+before, and a stream received on two paths (SMPTE ST 2022-7) dropped them all as
+known, for as long as the step was, up to 12 hours. It is followed now within
+0.1 s, as on one path. Earlier releases have it since they receive on two paths.
+
 ## Anyway Stream 0.1.0-beta.13 (2026-12-23)
 
 `anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge` and

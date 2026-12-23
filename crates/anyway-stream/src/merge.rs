@@ -152,6 +152,17 @@
 //! per pause. A second with no such pause and the leg held is said to
 //! disagree, which ends it.
 //!
+//! A stream may go back in its own numbers: a sender that takes them from
+//! its clock, once that is stepped. Its packets are then ones a leg has
+//! brought before, by their numbers, with other audio. They are followed as
+//! a restart once a leg brings a run of them ([`FOLLOW_AFTER`] packets and
+//! [`FOLLOW_FLOOR_NS`], moving on) while no other leg delivers the stream;
+//! until then they are dropped as copies, or as too far behind. So a leg
+//! that repeats packets between new ones moves nothing. Two costs: a lone
+//! leg that repeats 50 ms of its past without a break is played so, and one
+//! that brought a stray far ahead is, alone, followed back to what is due
+//! (as on one leg).
+//!
 //! The wiring stage must filter each leg before the merger, by what the
 //! stream's description says (source address, a source-specific join, the
 //! SSRC where given): a leg joined to the wrong group, or hearing another
@@ -597,6 +608,9 @@ pub(crate) struct MergeCounts {
     pub(crate) old_stream: u64,
     /// Packets refused as [`Offer::Stopped`].
     pub(crate) stopped: u64,
+    /// Of `restarts`, those in which the stream went back in its own
+    /// numbers.
+    pub(crate) steps_back: u64,
 }
 
 /// A packet's identity and size.
@@ -890,6 +904,9 @@ struct Leg {
     /// Its interface went away since it was last heard: the gap its next
     /// packet ends is booked as `away`.
     away: bool,
+    /// The packets it brings a second time, one after the other: the last of
+    /// them, and how many (see [`Leg::brings_again`]).
+    again: Option<(Head, u32)>,
 }
 
 impl Leg {
@@ -907,7 +924,25 @@ impl Leg {
             held_mark: None,
             brought: None,
             away: false,
+            again: None,
         }
+    }
+
+    /// `h` is before the leg's own newest packet: `had` when it brought it
+    /// before, or that is too long ago to know. One it didn't have (lost the
+    /// first time, or passed by a stray ahead of its time) takes some from the
+    /// count, so that only a leg that repeats nearly all counts up.
+    fn brings_again(&mut self, h: Head, had: bool) {
+        let moves_on = |last: Head| matches!(self.track.continues(last, h), Some(1..));
+        let run = match self.again {
+            Some((last, run)) if moves_on(last) => run,
+            _ => 0,
+        };
+        let run = match had {
+            true => run.saturating_add(1),
+            false => run.saturating_sub(4),
+        };
+        self.again = Some((h, run));
     }
 
     /// Its run of packets of another stream starts over.
@@ -1041,6 +1076,7 @@ impl Merger {
             l.held_mark = None;
             l.brought = None;
             l.away = false;
+            l.again = None;
         }
         self.epoch = 0;
         self.epoch_start = None;
@@ -1215,14 +1251,31 @@ impl Merger {
         };
         let digest = digest(packet);
         let now = arrival_ns;
+        let own = self.legs[leg].track.relate(h);
+        let repeats = self.legs[leg].track.duplicates;
         self.heard(leg, h, now);
         self.legs[leg].held_mark = None;
 
         let slot = h.sequence as usize & (self.table.len() - 1);
-        if self.table[slot].holds(h) {
-            return self.copy(leg, slot, h, digest, now);
-        }
+        let held = self.table[slot].holds(h);
         let rel = self.merged.relate(h);
+        // Before its own newest: late, repeated, or the stream went back.
+        let again = matches!(own, Rel::Behind(_));
+        if again {
+            let far = |newest| behind(newest, h) > self.window_frames;
+            let had = self.legs[leg].track.duplicates > repeats
+                || held && self.table[slot].seen_by & (1 << leg) != 0
+                || matches!(rel, Rel::Behind(_)) && self.merged.newest.is_some_and(far);
+            self.legs[leg].brings_again(h, had);
+        } else {
+            self.legs[leg].again = None;
+        }
+        if (held || matches!(rel, Rel::Behind(_))) && self.stepped_back(leg, h, now) {
+            return self.follow_back(leg, slot, h, digest, now);
+        }
+        if held {
+            return self.copy(leg, slot, h, digest, again, now);
+        }
         self.measure(leg, h, rel, now);
         match rel {
             Rel::Start => {
@@ -1361,6 +1414,41 @@ impl Merger {
         }
     }
 
+    /// Whether the stream itself went back, as when the clock of a sender
+    /// that numbers its packets from it is stepped: leg `leg` has brought a
+    /// run ([`FOLLOW_AFTER`] packets, [`FOLLOW_FLOOR_NS`]) of what it brought
+    /// before, moving on, and no other leg delivers the stream. A path that is
+    /// merely late never does that, nor does one that repeats each packet; and
+    /// a packet of the stream on another leg starts the run over.
+    fn stepped_back(&self, leg: usize, h: Head, now: i64) -> bool {
+        let floor = self.follow_frames.div_ceil(u64::from(h.frames.max(1)));
+        let enough = floor.max(u64::from(FOLLOW_AFTER));
+        let again = self.legs[leg].again;
+        again.is_some_and(|(_, run)| u64::from(run) >= enough) && !self.another_delivers(leg, now)
+    }
+
+    /// Follows the stream back ([`Merger::stepped_back`]) as a restart: what
+    /// is remembered under its numbers is other audio.
+    fn follow_back(&mut self, leg: usize, slot: usize, h: Head, digest: u64, now: i64) -> Offer {
+        self.counts.steps_back += 1;
+        self.settle();
+        self.table.fill(Entry::EMPTY);
+        for (other, l) in self.legs.iter_mut().enumerate() {
+            l.again = None;
+            l.end_run();
+            if other == leg {
+                l.track.take(Rel::Disc, h);
+            } else {
+                l.track.restart();
+            }
+        }
+        let offer = self.emit(leg, slot, h, Rel::Disc, digest, now);
+        self.epoch_start = None;
+        self.restarted_at = Some(now);
+        self.restarted_by = Some(leg);
+        offer
+    }
+
     /// The stream's newest packet handed on, moved on in real time since it
     /// came: where a packet arriving at `now` is due, in frames ahead of
     /// that newest one. Scaled by 1e9 (frames times nanoseconds a second).
@@ -1490,7 +1578,17 @@ impl Merger {
     /// A copy of a packet already handed on. The copy handed on stands
     /// (G3); one with other bytes is counted, or under
     /// [`Disagreement::Stop`] stops the merge.
-    fn copy(&mut self, leg: usize, slot: usize, h: Head, digest: u64, now: i64) -> Offer {
+    ///
+    /// One the leg brings `again` says nothing of its delivering the stream.
+    fn copy(
+        &mut self,
+        leg: usize,
+        slot: usize,
+        h: Head,
+        digest: u64,
+        again: bool,
+        now: i64,
+    ) -> Offer {
         // A copy of the stream as it is: its lag behind where the stream
         // was due is the slower leg's path differential.
         if self.table[slot].epoch == self.epoch {
@@ -1504,16 +1602,16 @@ impl Merger {
             entry.epoch == self.epoch,
         );
         self.counts.copies += 1;
-        if current {
+        if current && !again {
             self.ends_other_runs(leg, now);
         }
         let l = &mut self.legs[leg];
         l.counts.copies += 1;
         l.end_run();
-        if current {
-            l.delivers(now);
-        } else {
+        if !current {
             l.delivered = None;
+        } else if !again {
+            l.delivers(now);
         }
         if let Some(newest) = self.merged.newest {
             if current && behind(newest, h) > self.bound_frames {
@@ -1542,6 +1640,7 @@ impl Merger {
             if other != leg {
                 l.end_run();
                 l.held_mark = None;
+                l.again = None;
             }
         }
     }
@@ -1707,6 +1806,177 @@ fn slots(bound_frames: i64, window_frames: i64, packet_frames: u32) -> usize {
         .max(2 * bound + 1)
         .next_power_of_two()
         .clamp(MIN_SLOTS, MAX_SLOTS)
+}
+
+/// A sender that numbers its packets from its clock sends numbers it sent
+/// before once that clock steps back.
+#[cfg(test)]
+mod step_back {
+    use super::*;
+    use crate::receiver::{Receiver, ReceiverConfig};
+    use crate::ring::ChannelSet;
+    use crate::sender::Packetizer;
+
+    const RING: usize = 32_768;
+    /// Packets of 1 ms before the step.
+    const BEFORE: usize = 2_000;
+
+    fn merger() -> Merger {
+        Merger::new(MergeConfig {
+            legs: 2,
+            class: ReceiverClass::A,
+            hbr: false,
+            sample_rate: 48_000,
+            payload_type: 97,
+            encoding: Encoding::L24,
+            channels: 1,
+            packet_frames: 48,
+            ring_frames: RING,
+            on_disagreement: Disagreement::FirstWins,
+        })
+    }
+
+    /// The packet at `place`, by its full count.
+    fn packet(place: i64, number: i64, level: f32) -> Vec<u8> {
+        let mut out = Vec::new();
+        Packetizer::new(97, Encoding::L24, 1, 0x1234, number as u16).packet(
+            (place * 48) as u32,
+            &[level; 48],
+            &mut out,
+        );
+        out
+    }
+
+    /// Two paths `apart` ms from each other bring a stream whose clock steps
+    /// back by `back` ms: for how many ms of the 3 s after it the new audio
+    /// isn't there, read 10 ms behind the sender.
+    fn silent_ms(back: i64, apart: usize, numbered: bool) -> usize {
+        let mut m = merger();
+        let mut receiver = Receiver::new(ReceiverConfig {
+            payload_type: 97,
+            encoding: Encoding::L24,
+            channels: 1,
+            sample_rate: 48_000,
+            capacity_frames: RING,
+            used: ChannelSet::ALL,
+        });
+        let mut reader = receiver.reader();
+        let place = |i: usize| 100_000_000 + i as i64 - if i >= BEFORE { back } else { 0 };
+        let made: Vec<Vec<u8>> = (0..BEFORE + 3_000)
+            .map(|i| {
+                let number = if numbered { place(i) } else { i as i64 };
+                packet(place(i), number, if i >= BEFORE { 0.5 } else { 0.25 })
+            })
+            .collect();
+        let mut silent = 0;
+        for i in 0..made.len() {
+            let now = i as i64 * 1_000_000;
+            for (leg, late) in [(0, 0), (1, apart)] {
+                let Some(at) = i.checked_sub(late) else {
+                    continue;
+                };
+                let now = now + leg as i64 * 100_000;
+                if m.offer(leg, &made[at], now) == Offer::First {
+                    receiver.push(&made[at], now, None).unwrap();
+                }
+            }
+            if i >= BEFORE + 10 {
+                let mut out = [0f32; 48];
+                reader.read((place(i - 10) * 48) as u32, &mut out);
+                silent += usize::from(out != [0.5; 48]);
+            }
+        }
+        silent
+    }
+
+    #[test]
+    fn a_step_back_is_followed_however_far_it_goes() {
+        for back in [
+            120, 300, 700, 1_000, 2_000, 15_000, 60_000, 3_600_000, 40_000_000, 50_000_000,
+        ] {
+            for apart in [0, 3] {
+                let ms = silent_ms(back, apart, true);
+                println!("measured: a step back of {back} ms, paths {apart} ms apart: {ms} ms");
+                // The run of 50, and in the receiver another where it goes
+                // back further than its buffer.
+                assert!(ms <= 120, "{back} ms back, {apart} apart: {ms}");
+                assert!(silent_ms(back, apart, false) <= 60, "{back}, not numbered");
+            }
+        }
+    }
+
+    /// A path that repeats what it brought is never followed while another
+    /// brings the stream, nor for less than a run without it, nor when it
+    /// repeats without moving on.
+    #[test]
+    fn packets_brought_again_are_followed_only_alone_and_after_a_run() {
+        for back in [100, 1_500] {
+            let mut m = merger();
+            let stream = |i: usize| packet(100_000 + i as i64, i as i64, 0.25);
+            let mut now = 0;
+            for i in 0..3_000 {
+                now = i as i64 * 1_000_000;
+                assert_eq!(m.offer(0, &stream(i), now), Offer::First);
+                assert_eq!(m.offer(1, &stream(i), now), Offer::Copy);
+            }
+            let dropped = |offer| matches!(offer, Offer::Stale | Offer::Copy);
+            let old = 3_000 - back;
+            // The first goes on; the second repeats a second of what it had.
+            for i in 0..90 {
+                now += 1_000_000;
+                assert!(dropped(m.offer(1, &stream(old + i), now)));
+                assert_eq!(m.offer(0, &stream(3_000 + i), now), Offer::First);
+            }
+            // The first is silent but for one packet after 40 ms.
+            for i in 0..40 {
+                now += 1_000_000;
+                assert!(dropped(m.offer(1, &stream(old + i), now)));
+            }
+            assert_eq!(m.offer(0, &stream(3_130), now), Offer::First);
+            // One old packet over and over says nothing.
+            for _ in 0..200 {
+                now += 1_000_000;
+                assert!(dropped(m.offer(1, &stream(old), now)));
+            }
+            let first = (0..80).find(|i| {
+                now += 1_000_000;
+                !dropped(m.offer(1, &stream(old + 1 + i), now))
+            });
+            assert_eq!(first, Some(FOLLOW_AFTER as usize - 2), "{back} back");
+            assert_eq!(m.counts().restarts, 1);
+        }
+    }
+
+    /// A path that lost packets, before the step and after it, is no reason
+    /// to stay behind.
+    #[test]
+    fn a_step_back_is_followed_with_losses_on_both_paths() {
+        let mut m = merger();
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        let mut lost = |percent: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 9) % 100 < percent
+        };
+        for back in [400i64, 5_000] {
+            let mut silent = 0;
+            for i in 0..4_000i64 {
+                let place = 200_000 + back * 10 + i - if i >= 2_000 { back } else { 0 };
+                let made = packet(place, place, if i >= 2_000 { 0.5 } else { 0.25 });
+                let mut got = false;
+                for leg in 0..2 {
+                    if !lost(5) {
+                        let now = back * 1_000_000_000 + i * 1_000_000;
+                        got |= m.offer(leg, &made, now) == Offer::First;
+                    }
+                }
+                silent += usize::from(i >= 2_000 && !got);
+            }
+            println!("measured: {back} ms back, 5 % lost on each path: {silent} of 2000 missing");
+            assert!(silent < 130, "{back}: {silent}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3461,7 +3731,7 @@ mod tests {
         let mut h_stream: Option<u8> = None;
         let mut a_last_in = [None::<i64>; 3];
         // Who handed each (stream, index) on, with true bytes or not.
-        let mut out: HashMap<(u8, i64), (usize, bool, u64)> = HashMap::new();
+        let mut out: HashMap<(u8, i64), (usize, bool, u64, u64)> = HashMap::new();
         let mut merged_stream: Option<u8> = None;
         // An exemption, inherent under the ruling (see its uses).
         let mut taken = false;
@@ -3479,6 +3749,7 @@ mod tests {
                 h_delivered.is_none_or(|(s, l)| Some(s) != merged_stream || at - l > down - 2 * p);
             let was_stopped = m.stopped();
             let merged_before = merged_stream;
+            let back_before = m.counts().steps_back;
             let offer = m.offer(leg, bytes, at);
             if was_stopped {
                 assert_eq!(offer, Offer::Stopped, "{what}");
@@ -3490,7 +3761,10 @@ mod tests {
             let advances = max_out.get(&t.stream).is_none_or(|&top| t.index > top);
             // A First of another stream than the last handed on moves the
             // stream there (G4).
-            let moves = offer == Offer::First && merged_stream.is_some_and(|s| s != t.stream);
+            let elsewhere = merged_stream.is_some_and(|s| s != t.stream);
+            // So does following it back in its own numbers.
+            let went_back = m.counts().steps_back > back_before;
+            let moves = offer == Offer::First && (elsewhere || went_back);
             if offer == Offer::First {
                 merged_stream = Some(t.stream);
                 if advances {
@@ -3511,11 +3785,14 @@ mod tests {
                 // that went elsewhere and came back to numbers it had
                 // played, two restarts later, after their slots were
                 // reused (no fixed memory can tell that from a sender).
-                let restarts = m.counts().restarts;
-                if let Some(&(_, _, before)) = out.get(&key) {
-                    assert!(restarts >= before + 2, "{what}: {t:?} twice");
+                // Nor once the stream was followed back, as after a leg
+                // that ran ahead and then, alone, brings what is due.
+                let (restarts, back) = (m.counts().restarts, m.counts().steps_back);
+                if let Some(&(_, _, before, back_before)) = out.get(&key) {
+                    let known = restarts < before + 2 && back == back_before;
+                    assert!(!known, "{what}: {t:?} twice");
                 }
-                out.insert(key, (leg, t.honest, restarts));
+                out.insert(key, (leg, t.honest, restarts, back));
                 if leg == a && !t.honest {
                     if stop_at.is_some() {
                         lies_out_after_stop += 1;
@@ -3571,7 +3848,7 @@ mod tests {
                 );
             }
             if leg == h && offer == Offer::Copy {
-                if let Some(&(first, true_bytes, _)) = out.get(&key) {
+                if let Some(&(first, true_bytes, ..)) = out.get(&key) {
                     if first == a && !true_bytes {
                         met += 1;
                         // The first differing copy stops the merge.
