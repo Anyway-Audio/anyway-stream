@@ -471,6 +471,15 @@ pub struct SendConfig {
     /// packet is made: a thread held up between that and the send is late
     /// by that much more.
     pub late_burst: bool,
+    /// Whether a stream whose packets are larger than its interface takes
+    /// whole (its MTU: a VPN's is often 1,420 bytes) is sent all the same,
+    /// each packet in fragments, with a warning ([`SendSession::warnings`]).
+    /// `true` by default. SMPTE ST 2110-10 clause 6.3 forbids fragments, and
+    /// AES67 lets a receiver ignore them. `false` refuses it
+    /// ([`SendError::TooLarge`]), and on Linux the stream also stops when
+    /// the network says that a packet was too large for a later link (ICMP
+    /// type 3, code 4; AES67-2023 6.1.2): its sends fail from then on.
+    pub fragments: bool,
 }
 
 /// The second leg of a stream sent twice, as SMPTE ST 2022-7 (clause 6)
@@ -539,8 +548,85 @@ impl SendConfig {
             name_grandmaster: false,
             ttl: None,
             late_burst: true,
+            fragments: true,
         }
     }
+}
+
+/// A stream whose packets are larger than its interface takes whole: what
+/// it says is what to do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TooLarge {
+    /// The interface, by name.
+    pub interface: String,
+    /// The largest IP datagram it takes whole, bytes.
+    pub mtu: u32,
+    /// The stream's, with its IP and UDP headers, bytes.
+    pub packet: u32,
+    /// The most channels that fit at the stream's packet time; 0 for none.
+    pub channels: u16,
+    /// Whether a stream can have a shorter packet time than this one.
+    shorter: bool,
+}
+
+impl TooLarge {
+    fn check(stream: &StreamInfo, interface: String, mtu: u32) -> Option<TooLarge> {
+        const HEADERS: usize = 20 + 8 + RTP_HEADER_LEN;
+        let bytes = |channels: usize| {
+            let samples = stream.frames_per_packet as usize * channels;
+            HEADERS + stream.encoding.payload_bytes(samples)
+        };
+        let packet = bytes(usize::from(stream.channels));
+        if packet <= mtu as usize {
+            return None;
+        }
+        // AM824's subframes go in pairs.
+        let step = if stream.encoding == Encoding::Am824 {
+            2
+        } else {
+            1
+        };
+        let fits = (0..stream.channels)
+            .rev()
+            .find(|&n| n % step == 0 && bytes(usize::from(n)) <= mtu as usize);
+        let shortest = frames_for_packet_time(stream.sample_rate, 125).unwrap_or(1);
+        Some(TooLarge {
+            interface,
+            mtu,
+            packet: packet as u32,
+            channels: fits.unwrap_or(0),
+            shorter: stream.frames_per_packet > shortest,
+        })
+    }
+}
+
+impl fmt::Display for TooLarge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "the stream's packets are {} bytes and interface {} takes {} (its MTU)",
+            self.packet, self.interface, self.mtu
+        )?;
+        match (self.shorter, self.channels) {
+            (true, 0) => f.write_str(": give it a shorter packet time"),
+            (true, n) => write!(
+                f,
+                ": give it a shorter packet time, or at most {n} channels"
+            ),
+            (false, 0) => f.write_str(": send it by another interface"),
+            (false, n) => write!(f, ": give it at most {n} channels"),
+        }
+    }
+}
+
+/// Whether the packets of `stream` are larger than the interface that has
+/// `interface` takes whole; `None` when they are not, or the system does
+/// not say. What [`SendSession::open`] warns of or refuses
+/// ([`SendConfig::fragments`]), for a host that opens its sends elsewhere.
+pub fn too_large_for(interface: Ipv4Addr, stream: &StreamInfo) -> Option<TooLarge> {
+    let (name, mtu) = net::interface_mtu(interface)?;
+    TooLarge::check(stream, name, mtu)
 }
 
 /// Why a stream could not be sent.
@@ -559,6 +645,9 @@ pub enum SendError {
     /// control blocks, which a media sender must not send to (ST 2110-10
     /// clause 6.5).
     ControlBlock(Ipv4Addr),
+    /// Its packets are larger than its interface takes whole, and are not to
+    /// be sent in fragments ([`SendConfig::fragments`]).
+    TooLarge(TooLarge),
     /// A socket or other operating system call failed.
     Io(io::Error),
     /// The clock service given has no lock: a stream sent now would carry
@@ -622,6 +711,10 @@ impl fmt::Display for SendError {
             SendError::ControlBlock(destination) => write!(
                 f,
                 "{destination} is in a multicast control block (224.0.0.0/24 or 224.0.1.0/24), which a media stream must not be sent to (ST 2110-10 clause 6.5)"
+            ),
+            SendError::TooLarge(why) => write!(
+                f,
+                "{why}. In fragments it would not keep to SMPTE ST 2110-10 clause 6.3"
             ),
             SendError::Io(error) => error.fmt(f),
             SendError::NoLock => f.write_str("the clock is not locked to a PTP master"),
@@ -1255,12 +1348,15 @@ impl Announcement {
 /// its announcements again.
 const GONE_SENDS_FOR_AWAY: u32 = 2;
 
-/// The time to live of a session's packets.
+/// The time to live of a session's packets, and whether they go whole.
 #[derive(Clone, Copy)]
 struct Ttl {
     multicast: u32,
     /// `None` for the system's own.
     unicast: Option<u32>,
+    /// Whether the stream's packets are never sent in fragments
+    /// ([`SendConfig::fragments`] off).
+    whole: bool,
 }
 
 /// Opens a session's two sockets on `interface`: the announcements' and
@@ -1285,6 +1381,9 @@ fn open_sockets(
     let (socket, warning) = net::open_sender_reporting(interface, ttl.multicast, net::DSCP_MEDIA)?;
     if let Some(ttl) = ttl.unicast {
         socket.set_ttl(ttl)?;
+    }
+    if ttl.whole {
+        net::never_fragment(&socket)?;
     }
     if nonblocking {
         sap_socket.set_nonblocking(true)?;
@@ -1888,12 +1987,27 @@ impl SendSession {
         let ttl = Ttl {
             multicast: stream.ttl as u32,
             unicast: config.ttl.map(|ttl| u32::from(ttl.max(1))),
+            whole: !config.fragments,
         };
         let two = secondary.is_some();
+        let mut warnings = Vec::new();
+        for from in [Some(interface), secondary.map(|(from, _, _)| from)]
+            .into_iter()
+            .flatten()
+        {
+            let Some(why) = too_large_for(from, &stream) else {
+                continue;
+            };
+            if !config.fragments {
+                return Err(SendError::TooLarge(why));
+            }
+            warnings.push(format!(
+                "{why}. Until then each packet goes in fragments, which a receiver may ignore"
+            ));
+        }
         // Both legs are multicast or both unicast (refused otherwise,
         // above), so this is the first leg's.
         let announce = destination.is_multicast();
-        let mut warnings = Vec::new();
         let second = secondary.map(|(_, to, _)| to);
         warnings.extend(
             [Some(destination), second]
@@ -2621,6 +2735,17 @@ impl SendSession {
             self.publish_counts();
             return resynced;
         }
+        let now = local_now_ns();
+        if self.latest_ns < RESYNC_NS && now - due > self.latest_ns {
+            // Late since it was woken: the source held it up, or the thread
+            // was. Its number is spent; the rest are skipped as above.
+            let stalls = self.stalls;
+            self.stalled_packets = self.stalled_packets.saturating_add(1);
+            self.rejoin(frame + self.frames, now);
+            self.stalls = stalls + 1;
+            self.publish_counts();
+            return resynced;
+        }
         let failed = !self.send_on_every_leg();
         // Once a packet time, after the packet is sent: no allocation, lock
         // or wait.
@@ -3182,8 +3307,14 @@ pub(crate) mod tests {
             (48, 40_000_000, 17_000_000, 1_000_000),
             (192, 40_000_000, 17_000_000, 4_000_000),
         ] {
-            for (late_burst, stepped) in [(true, false), (false, false), (false, true)] {
-                late_wake(frames, late, limit, packet, late_burst, stepped);
+            // SMPTE ST 2110-31 5.6 asks the same of AM824.
+            // It has no packets of 4 ms.
+            let encodings = [Encoding::L24, Encoding::Am824];
+            for encoding in encodings.into_iter().take(if frames > 48 { 1 } else { 2 }) {
+                for (late_burst, stepped) in [(true, false), (false, false), (false, true)] {
+                    let timing = (frames, late, limit, packet);
+                    late_wake(encoding, timing, late_burst, stepped);
+                }
             }
         }
     }
@@ -3213,11 +3344,17 @@ pub(crate) mod tests {
     /// For the test above, as [`WAKE_LATE_NS`] is for its own.
     static VERY_LATE_NS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 
-    fn late_wake(frames: u32, late: i64, limit: i64, packet: i64, late_burst: bool, stepped: bool) {
+    fn late_wake(
+        encoding: Encoding,
+        (frames, late, limit, packet): (u32, i64, i64, i64),
+        late_burst: bool,
+        stepped: bool,
+    ) {
         let group = Ipv4Addr::new(239, 69, 253, 53);
         let mut config = SendConfig::new("late wake", 2);
         assert!(config.late_burst, "the default");
         config.destination = Some(group);
+        config.encoding = encoding;
         config.frames_per_packet = frames;
         config.late_burst = late_burst;
         let _member = member_on(Ipv4Addr::LOCALHOST, group);
@@ -3266,6 +3403,95 @@ pub(crate) mod tests {
             let sent = session.send_next(&mut tone);
             assert!(sent.resynced || sent.late_ns <= limit, "{sent:?}");
         }
+    }
+
+    /// AES67-2023 7.5: the time is looked at again as the packet leaves, so
+    /// a source that takes 10 ms over a 125 us packet has it skipped, with
+    /// its number, not sent past the limit. With the burst it goes.
+    #[test]
+    fn a_packet_held_up_while_it_is_made_keeps_the_limit() {
+        struct Slow(Tone, i64);
+        impl PacketSource for Slow {
+            fn fill(&mut self, at: i64, m: &ClockModel, c: &MediaClock, out: &mut [f32]) -> i64 {
+                net::sleep_until(local_now_ns() + std::mem::take(&mut self.1));
+                self.0.fill(at, m, c, out)
+            }
+        }
+        for late_burst in [true, false] {
+            let group = Ipv4Addr::new(239, 69, 253, 55);
+            let mut config = SendConfig::new("slow source", 2);
+            config.destination = Some(group);
+            config.frames_per_packet = 6;
+            config.late_burst = late_burst;
+            let _member = member_on(Ipv4Addr::LOCALHOST, group);
+            let model = ClockModel::fixed(local_now_ns(), 1_797_000_000_000_000_000);
+            let mut session = SendSession::open(Ipv4Addr::LOCALHOST, config, None, model).unwrap();
+            let mut source = Slow(Tone::new(1000.0, -20.0, SAMPLE_RATE, 2), 0);
+            while session.send_next(&mut source).resynced {}
+            let (sequence, timestamp) = last_header(&session);
+            let (sent, stalled) = (session.sent(), session.stalled_packets());
+            source.1 = 10_000_000;
+            let held = session.send_next(&mut source);
+            assert_eq!(held.resynced, !late_burst, "{held:?}");
+            assert_eq!(session.sent() - sent, u64::from(late_burst));
+            while session.send_next(&mut source).resynced {}
+            let (after_sequence, after_timestamp) = last_header(&session);
+            let packets = after_timestamp.wrapping_sub(timestamp) / 6;
+            assert_eq!(u32::from(after_sequence.wrapping_sub(sequence)), packets);
+            if !late_burst {
+                let skipped = session.stalled_packets() - stalled;
+                assert_eq!(skipped, u64::from(packets) - 1);
+                assert!(skipped > 50, "{skipped}");
+            }
+        }
+    }
+
+    /// ST 2110-10 6.3: a packet as large as the interface takes goes, one
+    /// byte more does not, and what to do instead does fit.
+    #[test]
+    fn a_stream_too_large_for_its_interface_says_what_would_fit() {
+        let stream = |encoding, channels, frames_per_packet| StreamInfo {
+            name: "mtu".into(),
+            origin: Ipv4Addr::LOCALHOST,
+            session_id: 1,
+            session_version: 1,
+            destination: Ipv4Addr::new(239, 69, 1, 1),
+            port: 5004,
+            ttl: 1,
+            payload_type: 97,
+            encoding,
+            sample_rate: 48_000,
+            channels,
+            frames_per_packet,
+            ref_clock: RefClock::Local,
+            media_clock_offset: Some(0),
+            source: None,
+        };
+        let check = |s: &StreamInfo, mtu| TooLarge::check(s, "wg0".into(), mtu);
+        // 40 bytes of headers and 8 x 48 x 3 of audio.
+        let eight = stream(Encoding::L24, 8, 48);
+        assert_eq!(check(&eight, 1_192), None);
+        let why = check(&eight, 1_191).unwrap();
+        assert_eq!((why.packet, why.mtu, why.channels), (1_192, 1_191, 7));
+        assert_eq!(
+            why.to_string(),
+            "the stream's packets are 1192 bytes and interface wg0 takes 1191 (its MTU): \
+             give it a shorter packet time, or at most 7 channels"
+        );
+        assert_eq!(check(&stream(Encoding::L24, why.channels, 48), 1_191), None);
+        // 125 us is the shortest: fewer channels only; AM824 in pairs.
+        let why = check(&stream(Encoding::L24, 80, 6), 1_420).unwrap();
+        assert!(why.to_string().ends_with(": give it at most 76 channels"));
+        assert_eq!(
+            check(&stream(Encoding::Am824, 60, 6), 1_420)
+                .unwrap()
+                .channels,
+            56
+        );
+        assert!(check(&stream(Encoding::L24, 1, 192), 576)
+            .unwrap()
+            .to_string()
+            .ends_with(": give it a shorter packet time"));
     }
 
     /// A stall longer than the sequence space (65,536 packet times; 70 s

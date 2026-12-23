@@ -314,6 +314,15 @@ off) the sender keeps the clause's limit instead: packets later than that
 are given up and skipped in the sequence numbers, as after a stall, and
 those still within it are sent.
 
+A packet is 1,480 bytes at most, which an interface of the usual 1,500
+takes whole. Where the interface takes less (its MTU; a VPN's is often
+1,420) `send` and `card` warn, with what would fit, and the system sends
+each packet in fragments. With `--conformance strict` (or `st2110-10=strict`,
+or `SendConfig::fragments` off) the send is refused, as SMPTE ST 2110-10
+clause 6.3 asks; and on Linux it stops when a router says that a later link
+does not take its packets (tested over a router of 1,400 bytes in network
+namespaces, `scripts/path-mtu.sh`).
+
 The default departs from AES67-2023 clause 7.5 (`aes67.late-burst`; a sender's packets within 17
 packet times of their time, 17 ms at most), which a computer without
 real-time scheduling does not keep: on a loaded Windows desktop without

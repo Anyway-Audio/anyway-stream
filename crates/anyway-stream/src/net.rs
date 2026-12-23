@@ -636,6 +636,93 @@ fn mac_clock_address(
     }
 }
 
+/// The name of the interface that has `address`, and the largest IP
+/// datagram it takes whole (its MTU), bytes; `None` when the system does
+/// not say. Reads only.
+pub(crate) fn interface_mtu(address: Ipv4Addr) -> Option<(String, u32)> {
+    #[cfg(windows)]
+    return crate::windows::link::mtu(address);
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "android"))]
+    {
+        // `struct ifreq` of <net/if.h>, with the int member of its union.
+        #[repr(C)]
+        struct IfReqMtu {
+            name: [libc::c_char; libc::IFNAMSIZ],
+            mtu: libc::c_int,
+            rest: [u8; 20],
+        }
+        #[cfg(not(target_os = "macos"))]
+        const SIOCGIFMTU: u32 = 0x8921;
+        // _IOWR('i', 51, struct ifreq), of <sys/sockio.h>.
+        #[cfg(target_os = "macos")]
+        const SIOCGIFMTU: u32 = 0xc020_6933;
+        const _: () = assert!(std::mem::size_of::<IfReqMtu>() == 40);
+
+        let name = interfaces().into_iter().find(|(_, a)| *a == address)?.0;
+        if name.len() >= libc::IFNAMSIZ {
+            return None;
+        }
+        let mut request = IfReqMtu {
+            name: [0; libc::IFNAMSIZ],
+            mtu: 0,
+            rest: [0; 20],
+        };
+        for (to, from) in request.name.iter_mut().zip(name.bytes()) {
+            *to = from as libc::c_char;
+        }
+        let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+        // SAFETY: the request is no smaller than an `ifreq` (40 bytes on
+        // 64-bit Linux, 32 elsewhere), its name ends in a zero, and the
+        // call fills in the int.
+        let answered = unsafe {
+            use std::os::fd::AsRawFd as _;
+            libc::ioctl(
+                socket.as_raw_fd(),
+                SIOCGIFMTU as _,
+                &mut request as *mut IfReqMtu,
+            )
+        };
+        (answered == 0 && request.mtu > 0).then_some((name, request.mtu as u32))
+    }
+    #[cfg(not(any(
+        windows,
+        target_os = "macos",
+        target_os = "linux",
+        target_os = "android"
+    )))]
+    {
+        let _ = address;
+        None
+    }
+}
+
+/// Has the system send no datagram of `socket` in fragments, its own or a
+/// router's (the DF bit): one larger than the interface takes, or than the
+/// path is known to (an ICMP message of type 3, code 4, came back), is
+/// refused when it is sent (`EMSGSIZE`). Linux; elsewhere nothing is set.
+pub(crate) fn never_fragment(socket: &UdpSocket) -> io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::fd::AsRawFd as _;
+        let on: libc::c_int = libc::IP_PMTUDISC_DO;
+        // SAFETY: a valid socket and an int of the length given.
+        let set = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::IPPROTO_IP,
+                libc::IP_MTU_DISCOVER,
+                (&raw const on).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if set != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    let _ = socket;
+    Ok(())
+}
+
 /// The hardware (MAC) address of the interface that has `address`, when
 /// the system will say. On macOS `getifaddrs` answers an ordinary
 /// program with a placeholder (for Wi-Fi, and on macOS 27.2 for a USB

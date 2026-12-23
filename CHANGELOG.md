@@ -13,6 +13,23 @@ under them and stay as written.
 
 ## Unreleased
 
+### Added: no fragments under strict, and the time looked at as a packet leaves
+
+`anyway-stream`, `anyway-card-bridge` and the `anyway` command.
+
+- **A stream too large for its interface is said** (`send` and `card`): a
+  warning names the interface, its MTU and what would fit, a shorter packet
+  time or fewer channels. It was sent in fragments with nothing said, and
+  many receivers ignore those (AES67 lets them). As for a VPN with an MTU
+  of 1,420 and a stream of 80 channels in 125 µs packets.
+- **With `--conformance strict` such a stream is refused** (SMPTE ST
+  2110-10 clause 6.3), and on Linux one stops when the network says that a
+  later link does not take its packets (AES67-2023 6.1.2). `SendConfig::fragments`
+  and `SendSpec::fragments`, on by default; `SendError::TooLarge`.
+- Strict looks at the time again as a packet leaves, not only when its
+  thread wakes: one held up while it was made is skipped when it is past
+  AES67 7.5's limit.
+
 ### Added: closer to IEEE 1588 and SMPTE ST 2059-2
 
 `anyway-stream` and the `anyway` command. Without

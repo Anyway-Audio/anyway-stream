@@ -8,7 +8,7 @@
 use std::fmt;
 
 use anyway_stream::conformance::{
-    id, resolve, DepartureSet, Level, Product, Resolved, Setting, Source, Spec, Standard,
+    id, resolve, DepartureSet, Id, Level, Product, Resolved, Setting, Source, Spec, Standard,
 };
 use anyway_stream::ptp_service::{Election, PtpProfile};
 
@@ -30,7 +30,7 @@ const ANNEX_A: [&str; 3] = [
 /// The registry is a crate of its own, taken by a caret requirement, so a
 /// newer one can hold a row this program knows nothing of: such a row is
 /// said to be residual, never passed over as carried out.
-const CARRIED_OUT: [&str; 15] = [
+const CARRIED_OUT: [&str; 16] = [
     ANNEX_A[0],
     ANNEX_A[1],
     ANNEX_A[2],
@@ -46,7 +46,13 @@ const CARRIED_OUT: [&str; 15] = [
     "aes67.sync-fallback",
     "aes67.late-burst",
     "st2110-10.tsmode",
+    FRAGMENTS,
 ];
+
+/// Packets larger than the interface takes are sent in fragments. Newer
+/// than some registries this program can be built with: looked up, never
+/// taken to be there.
+const FRAGMENTS: &str = "st2110-10.fragments";
 
 /// The rows on by default that `resolved` turns off and that are not in
 /// `carried_out`: they stay on whatever it says.
@@ -138,6 +144,9 @@ pub(crate) struct Choice {
     /// A sender woken late sends all that fell due (`aes67.late-burst`):
     /// off, it skips what is later than AES67-2023 7.5's limit.
     pub late_burst: bool,
+    /// A send whose packets are larger than its interface takes goes, in
+    /// fragments (`st2110-10.fragments`): off, it is refused.
+    pub fragments: bool,
     /// `receive` only reports a sync failure (`aes67.sync-fallback` off).
     pub sync_failure_report: bool,
     /// Whether a setting was given at all (`--conformance` or the old
@@ -153,7 +162,9 @@ impl Choice {
         // A registry from before this program carried a row out has no
         // switch for it, and calls it residual.
         for name in CARRIED_OUT {
-            residual.remove(id(name));
+            if let Some(id) = Id::from_name(name) {
+                residual.remove(id);
+            }
         }
         for id in self.stays.iter() {
             residual.insert(id);
@@ -375,6 +386,10 @@ pub(crate) fn choose(setting: &Setting, flags: Flags, given: bool) -> Result<Cho
         timestamp_mode: !on("st2110-10.tsmode"),
         stays: not_carried_out(&resolved, &CARRIED_OUT),
         late_burst: on("aes67.late-burst"),
+        fragments: match Id::from_name(FRAGMENTS) {
+            Some(_) => on(FRAGMENTS),
+            None => resolved.level(Standard::St2110_10) != Level::Strict,
+        },
         sync_failure_report: !on("aes67.sync-fallback"),
         given,
         resolved,
@@ -442,6 +457,30 @@ mod tests {
             let (active, residual) = (c.resolved.active(), c.resolved.residual());
             assert_eq!(active.contains(id("aes67.late-burst")), burst, "{spec}");
             assert!(!residual.contains(id("aes67.late-burst")), "{spec}");
+        }
+    }
+
+    /// ST 2110-10 6.3 binds what builds on it, and not AES67.
+    #[test]
+    fn a_send_in_fragments_is_refused_with_st2110_10_strict() {
+        for (spec, fragments) in [
+            ("anyway", true),
+            ("aes67=strict", true),
+            ("strict", false),
+            ("st2110-10=strict", false),
+            ("st2110-31=strict", false),
+        ] {
+            let c = chosen(Some(spec), false, Flags::default()).unwrap();
+            assert_eq!(c.fragments, fragments, "{spec}");
+        }
+        assert!(chosen(None, false, Flags::default()).unwrap().fragments);
+        if Id::from_name(FRAGMENTS).is_some() {
+            let spec = "strict,st2110-10.fragments=on";
+            assert!(
+                chosen(Some(spec), false, Flags::default())
+                    .unwrap()
+                    .fragments
+            );
         }
     }
 

@@ -331,6 +331,10 @@ pub struct SendSpec {
     /// all sent (`true` unless changed), or those past AES67-2023 clause
     /// 7.5's limit skipped: the library's `SendConfig::late_burst`.
     pub late_burst: bool,
+    /// Whether packets larger than the interface takes are sent, in
+    /// fragments (`true` unless changed), or the send refused: the
+    /// library's `SendConfig::fragments`.
+    pub fragments: bool,
 }
 
 impl SendSpec {
@@ -345,6 +349,7 @@ impl SendSpec {
             outputs,
             session_id: None,
             late_burst: true,
+            fragments: true,
         }
     }
 

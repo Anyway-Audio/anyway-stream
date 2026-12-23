@@ -129,6 +129,14 @@ static LATE_BURST: AtomicBool = AtomicBool::new(true);
 fn late_burst() -> bool {
     LATE_BURST.load(Ordering::Relaxed)
 }
+/// Whether `send` and `card` send a stream whose packets are larger than
+/// the interface takes (`st2110-10.fragments`), set from `--conformance`
+/// once.
+static FRAGMENTS: AtomicBool = AtomicBool::new(true);
+/// [`FRAGMENTS`], for `send` and for the sends of `card`.
+fn fragments() -> bool {
+    FRAGMENTS.load(Ordering::Relaxed)
+}
 /// Set from `--ptp-management` once, before any PTP service starts.
 static PTP_MANAGEMENT: AtomicBool = AtomicBool::new(true);
 
@@ -316,7 +324,8 @@ struct Cli {
     /// election is the standard one, PTP runs with AES67 Annex A's
     /// default values, `send` says TSMODE and TSDELAY, `receive` only
     /// reports a sync failure, a sender woken late skips packets past
-    /// AES67 7.5's limit, and a flag that departs is refused (exit
+    /// AES67 7.5's limit, a send with packets larger than its interface
+    /// takes is refused, and a flag that departs is refused (exit
     /// status 2) with the override that allows it. Said as a status line
     /// when given
     #[arg(long, global = true, value_name = "SPEC")]
@@ -1042,6 +1051,7 @@ fn run(mut cli: Cli) -> Result<()> {
     let _ = PTP_ELECTION.set(choice.election);
     SYNC_FALLBACK.store(!choice.sync_failure_report, Ordering::Relaxed);
     LATE_BURST.store(choice.late_burst, Ordering::Relaxed);
+    FRAGMENTS.store(choice.fragments, Ordering::Relaxed);
     if let Command::Interfaces = cli.command {
         for (name, address) in net::interfaces() {
             println!(
@@ -4773,6 +4783,7 @@ fn send(
     config.format_parameters = format_parameters;
     config.name_grandmaster = describing.name_grandmaster;
     config.late_burst = late_burst();
+    config.fragments = fragments();
     let packet_ns = i64::from(format.frames) * 1_000_000_000 / i64::from(format.rate);
     let mut session = SendSession::open(interface, config, ptp.clone(), model)?;
     if let Some(warning) = session.dscp_warning() {
@@ -7871,7 +7882,7 @@ mod tests {
     /// A new setting of a send belongs in the list.
     #[test]
     fn every_send_made_here_has_what_the_setting_asks() {
-        const SET: [&str; 1] = ["late_burst"];
+        const SET: [&str; 2] = ["late_burst", "fragments"];
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut made = Vec::new();
         for dir in [

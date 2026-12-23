@@ -104,6 +104,7 @@ pub(crate) fn open_send(
     config.domain = domain;
     config.session_id = spec.session_id;
     config.late_burst = spec.late_burst;
+    config.fragments = spec.fragments;
     // The card's own frames, at its rate, in its packets.
     config.sample_rate = format.rate();
     config.frames_per_packet = format.packet_frames();
