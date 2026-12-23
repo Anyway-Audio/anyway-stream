@@ -64,10 +64,8 @@ const STEERED_EVERY_NS: i64 = 50_000_000;
 /// What the time followed may differ in rate from the line through all, so
 /// that a fifth of that is left for the correction.
 const RATE_APART: f64 = 400e-6;
-/// The rate a clock carries on with ([`Follower::own_rate`]) is within this
-/// of the median of those measured every [`WINDOW_NS`] before, so many of
-/// them: a crystal keeps its rate to a few ppm over two minutes, and a line
-/// through a step or a slew of the master's does not.
+/// A crystal keeps its rate to this over the so many [`WINDOW_NS`] before, of
+/// which the median is taken ([`Follower::own_rate`]).
 const RATE_KEEPS: f64 = 5e-6;
 const RATES: usize = 8;
 /// A measurement this far from the fit suggests the master's time stepped.
@@ -1924,10 +1922,6 @@ pub struct Follower {
     refused_ns: i64,
     /// Local time at the last call that gave it.
     now_ns: i64,
-    /// When to send a Delay_Req before it is due, to tell a slower master
-    /// from a queue; and whether one was sent so since the last that was due.
-    hurry_at_ns: Option<i64>,
-    hurried: bool,
     step_strikes: u32,
     delays: DelayFilter,
     delay_ns: Option<i64>,
@@ -2097,8 +2091,6 @@ impl Follower {
             rate_noted_ns: 0,
             refused_ns: 0,
             now_ns: 0,
-            hurry_at_ns: None,
-            hurried: false,
             step_strikes: 0,
             delays: DelayFilter::default(),
             delay_ns: None,
@@ -2728,7 +2720,6 @@ impl Follower {
         self.given = None;
         self.rates.clear();
         self.refused_ns = 0;
-        self.hurry_at_ns = None;
         self.step_strikes = 0;
         self.delays.clear();
         self.delay_ns = None;
@@ -3245,14 +3236,6 @@ impl Follower {
     fn refine(&mut self, rx_ns: i64, y: i64) {
         self.bounds.add_sync(rx_ns, y);
         self.refined.add_sync(rx_ns, y);
-        if !self.refined.in_doubt() {
-            self.hurry_at_ns = None;
-        } else if self.hurry_at_ns.is_none() {
-            // Spread over a Sync interval: every follower of a master that
-            // is slewed comes to doubt at the same Sync.
-            let half = self.refined.gap_ns() / 2;
-            self.hurry_at_ns = Some(rx_ns.saturating_add(self.draw_delay_req_wait(half)));
-        }
         self.steer(rx_ns);
     }
 
@@ -3414,8 +3397,12 @@ impl Follower {
     }
 
     /// The master's rate against this clock for one who carries its time on:
-    /// by the line through all the Syncs, as far as the rates before it bear
-    /// that out. `None` before a line.
+    /// that of the line through all the Syncs, but where two others agree
+    /// against it, the refined line, through the latest, and the median of the
+    /// rates noted before. So it is after a step of the master's, which bends
+    /// the line for 16 s. Neither of the two is enough: the median is wrong
+    /// for minutes after a long slew, and the refined line follows one that is
+    /// just beginning. `None` before a line.
     pub(crate) fn own_rate(&self) -> Option<f64> {
         let rate = self.fit?.drift;
         let mut before: Vec<f64> = self.rates.iter().copied().collect();
@@ -3424,7 +3411,12 @@ impl Follower {
         }
         before.sort_unstable_by(f64::total_cmp);
         let middle = before[before.len() / 2];
-        Some(rate.clamp(middle - RATE_KEEPS, middle + RATE_KEEPS))
+        let agree = |now: f64| (now - middle).abs() <= RATE_KEEPS;
+        Some(if self.refined.settled_rate().is_some_and(agree) {
+            rate.clamp(middle - RATE_KEEPS, middle + RATE_KEEPS)
+        } else {
+            rate
+        })
     }
 
     /// Notes the rate of the line, once it is through a whole window.
@@ -3599,9 +3591,7 @@ impl Follower {
             return None;
         }
         self.fit?;
-        let early = now_local_ns < self.next_delay_req_ns;
-        let hurry = self.hurry_at_ns.is_some_and(|at| now_local_ns >= at);
-        if early && !(hurry && !self.hurried) {
+        if now_local_ns < self.next_delay_req_ns {
             return None;
         }
         // Only one request is tracked: a short draw waits for the last
@@ -3621,10 +3611,7 @@ impl Follower {
             // 1588-2019 9.5.11.2), so followers do not ask in step.
             self.draw_delay_req_wait(self.delay_interval_ns)
         };
-        // One sent early (once until the next that is not) puts off the one
-        // that was due, so that the mean interval stays the master's.
-        self.hurried = early;
-        self.next_delay_req_ns = now_local_ns.max(self.next_delay_req_ns) + wait_ns;
+        self.next_delay_req_ns = now_local_ns + wait_ns;
         self.delay_sequence = self.delay_sequence.wrapping_add(1);
         let header = Header {
             message_type: ptp::DELAY_REQ,

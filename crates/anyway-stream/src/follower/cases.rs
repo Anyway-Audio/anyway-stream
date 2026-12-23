@@ -704,27 +704,6 @@ fn the_worlds_once_beyond_the_rule_are_well_within_it() {
     }
 }
 
-/// Many followers of one leader come to doubt at the same Sync; they ask
-/// spread over the Sync interval, not together.
-#[test]
-fn followers_in_doubt_do_not_ask_at_once() {
-    let mut at = [0; 25];
-    let mut asked = 0;
-    for seed in 1..=200u64 {
-        let s = sc("one of many".into(), slew(-179e-6, 256.0), uni(400.0));
-        for t in first_after(&s, seed) {
-            if (60.0..60.75).contains(&t) {
-                asked += 1;
-                // By 5 ms after the last Sync.
-                at[((t % 0.125) / 0.005) as usize % 25] += 1;
-            }
-        }
-    }
-    let most = at.iter().max().copied().unwrap_or(0);
-    println!("asked {asked}, at most {most} in one place of 25: {at:?}");
-    assert!(asked >= 150 && most <= asked / 6, "{asked} {at:?}");
-}
-
 /// What a servo weighs the rate of the time given by has in it that a slew
 /// corrects the time, or that it is the other line's: a steady leader, whose
 /// packets are all held up for 5 s of 40.

@@ -5953,35 +5953,95 @@ mod tests {
         );
     }
 
-    /// At whatever moment of a correction a clock takes over, it serves at the
-    /// leader's rate from before the step: not at the correction's, which it
-    /// would keep for good (it did: +1000 ppm), nor at that of a line through
-    /// the step.
+    /// Two clocks after `before_s`, the second following the first; `event`
+    /// happens to the first, and `after_s` later the second takes over. How
+    /// far the rate it serves at is from the first's before all that, and how
+    /// far that of the line through all the Syncs was, which it would have
+    /// served at without the refined one.
+    fn taken_over(event: impl Fn(&mut Network), after_s: f64) -> (f64, f64) {
+        let mut network =
+            Network::new(vec![clock(1, true, 100, 1_000), clock(2, true, 200, 5_000)]);
+        network.run(150.0);
+        assert_eq!(network.role(1), Role::Follower);
+        let was = network.clocks[1].clock().unwrap().drift;
+        event(&mut network);
+        network.run(after_s);
+        let now = network.now;
+        let mut line = network.clocks[1].follower.status().drift_ppm;
+        network.clocks[1].set_priority1(50, now);
+        while network.role(1) != Role::Master {
+            line = network.clocks[1].follower.status().drift_ppm;
+            network.run(TICK_NS as f64 / 1e9);
+            assert!(network.now < now + 60_000_000_000, "never leads");
+        }
+        let serves = network.clocks[1].clock().unwrap().drift;
+        (1e6 * (serves - was), line - 1e6 * was)
+    }
+
+    /// The rule the time given is held to, for the rate served after a
+    /// takeover, ppm.
+    fn no_worse_than_the_line((serves, line): (f64, f64)) -> bool {
+        serves.abs() <= 1.3 * line.abs() + 6.0
+    }
+
+    /// At whatever moment of a correction a clock takes over, it does not
+    /// serve at the correction's rate, which it would keep for good (it did:
+    /// +1000 ppm); nor, once that shows, at that of a line through the step.
     #[test]
     fn who_takes_over_in_a_correction_serves_at_its_own_rate() {
         for by_ns in [300_000i64, -300_000, 900_000] {
             for after in [
-                0.02, 0.1, 0.2, 0.3, 0.45, 0.6, 0.8, 1.0, 1.4, 2.0, 3.0, 6.0, 12.0,
+                0.0, 0.02, 0.1, 0.2, 0.3, 0.45, 0.6, 0.8, 1.0, 1.4, 2.0, 3.0, 6.0, 12.0,
             ] {
-                let mut network =
-                    Network::new(vec![clock(1, true, 100, 1_000), clock(2, true, 200, 5_000)]);
-                network.run(80.0);
-                assert_eq!(network.role(1), Role::Follower);
-                let was = network.clocks[1].clock().unwrap().drift;
-                network.clocks[0].own_time.ptp_ref += by_ns;
-                network.run(after);
-                let now = network.now;
-                network.clocks[1].set_priority1(50, now);
-                while network.role(1) != Role::Master {
-                    network.run(TICK_NS as f64 / 1e9);
-                    assert!(network.now < 200_000_000_000, "never leads");
-                }
-                let serves = network.clocks[1].clock().unwrap().drift;
+                let step = |network: &mut Network| network.clocks[0].own_time.ptp_ref += by_ns;
+                let off = taken_over(step, after);
                 assert!(
-                    (serves - was).abs() <= 6e-6,
-                    "{by_ns} ns, after {after} s: serves at {:.1} ppm, followed at {:.1}",
-                    serves * 1e6,
-                    was * 1e6
+                    no_worse_than_the_line(off),
+                    "{by_ns} ns, {after} s: {off:?}"
+                );
+                assert!(
+                    after < 6.0 || off.0.abs() < 6.0,
+                    "{by_ns}, {after}: {off:?}"
+                );
+            }
+        }
+    }
+
+    /// Nor after a slew that has ended, however long it was, at the slew's: the
+    /// rates of the minutes before are then the wrong ones (it did: +195 ppm).
+    #[test]
+    fn who_takes_over_after_a_slew_serves_at_its_own_rate() {
+        for (slew, lasts) in [
+            (200e-6, 60.0),
+            (200e-6, 150.0),
+            (-200e-6, 150.0),
+            (50e-6, 150.0),
+            (200e-6, 400.0),
+        ] {
+            let slewed = |network: &mut Network| {
+                for (by, runs) in [(slew, lasts), (-slew, 0.0)] {
+                    let (now, own) = (network.now, network.clocks[0].own_time);
+                    network.clocks[0].own_time = ClockModel {
+                        local_ref: now,
+                        ptp_ref: own.ptp_ns(now),
+                        drift: own.drift + by,
+                    };
+                    network.run(runs);
+                }
+            };
+            for after in [0.0, 5.0, 10.0, 20.0, 45.0, 60.0] {
+                let off = taken_over(slewed, after);
+                println!(
+                    "{:.0} ppm, {lasts} s, {after} s after: {off:.1?}",
+                    slew * 1e6
+                );
+                assert!(
+                    no_worse_than_the_line(off),
+                    "{slew}, {lasts}, {after}: {off:?}"
+                );
+                assert!(
+                    after < 20.0 || off.0.abs() < 6.0,
+                    "{slew}, {lasts}: {off:?}"
                 );
             }
         }

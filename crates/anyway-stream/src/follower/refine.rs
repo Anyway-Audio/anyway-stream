@@ -18,7 +18,7 @@
 //! before it could proves the slower master. Syncs that come earlier than any
 //! before them may be a faster master or a long queue gone; a Delay_Req that
 //! arrives as much later proves the faster master. Until then the line stays
-//! as it was, and is said to be in doubt, for which a Delay_Req is sent early.
+//! as it was, and is said to be in doubt.
 
 use std::collections::VecDeque;
 
@@ -379,10 +379,11 @@ impl Refined {
         })
     }
 
-    /// Whether a path delay measured now would tell a slower master from a
-    /// queue.
-    pub(super) fn in_doubt(&self) -> bool {
-        self.in_doubt
+    /// The master's rate by it, once it is through enough Syncs and the latest
+    /// agree with it.
+    pub(super) fn settled_rate(&self) -> Option<f64> {
+        let settled = self.good_line() && !self.in_doubt;
+        self.fit.filter(|_| settled).map(|fit| fit.drift)
     }
 
     /// How far the time by it may be off by what the Syncs say, ns.
