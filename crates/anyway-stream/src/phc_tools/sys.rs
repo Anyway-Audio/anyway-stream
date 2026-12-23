@@ -14,7 +14,7 @@
 //! middle), or has the card latch both at once (`PTP_SYS_OFFSET_PRECISE`,
 //! a window of 0).
 
-use anyway_ptp_servo::{Sample, Servo, ServoKind, ServoState, StampSource, StepPolicy};
+use anyway_ptp_servo::{Filtered, Sample, Servo, ServoKind, ServoState, StampSource, StepPolicy};
 
 use super::utc_offset::UtcOffset;
 use super::{make_servo, Action, Oscillator, Recent, Timescale};
@@ -329,6 +329,13 @@ impl SysSync {
             return Vec::new();
         }
         self.reading(r)
+    }
+
+    /// The next reading's offset comes from a filter that knows the
+    /// reference's rate too (see [`anyway_ptp_servo::Servo::set_filtered`]),
+    /// as a PTP follower does.
+    pub fn set_filtered(&mut self, filtered: Filtered) {
+        self.servo.set_filtered(filtered);
     }
 
     /// Starts the servo afresh, as for a new reference (a new leader):

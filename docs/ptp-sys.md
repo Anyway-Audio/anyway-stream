@@ -262,6 +262,32 @@ arbitrary timescale (`ptpTimescale` clear, `timescale=arb`) says nothing
 of UTC: the clock is not steered to it (the status says
 `no_reading=arbitrary-timescale`); `--observe` still measures it.
 
+## How soon it is in step
+
+The follower measures the leader's rate against the oscillator the system
+clock runs on, so it knows the frequency the system clock needs. The
+Kalman servo (the default) starts from that and from the follower's time,
+and takes them so again when they move further from its own model than the
+errors the follower states explain (a step, a leader being slewed); in
+between it filters its readings as before. Until it did, it learnt the
+frequency again after every lock. In a simulation of a busy machine on
+software stamps (`phc_tools::settling`), to within 20 µs of the leader and
+for good, the median and one run in ten:
+
+| after | now | before |
+|---|---|---|
+| a start | 3.9 s, 6.8 s | 16.9 s, 27.8 s |
+| a better leader, 200 µs off | 4.0 s, 7.5 s | 16.8 s, 26.9 s |
+| the leader stepping 3 s | 3.1 s, 6.8 s | 9.4 s, 10.0 s |
+| a leader being slewed by 179 ppm, to within 100 µs | 3.9 s, 6.8 s; at worst 0.4 ms off | 81 s, not in 90 s; 1.6 ms |
+| the link back after 30 s | at once, 2.9 s | at once, at once |
+| nothing: the error in the median, and 1 s in 100 | 0.65 µs, 3.0 µs | 0.59 µs, 2.5 µs |
+
+A new leader's rate is measured afresh: nothing of the last one's is
+used. The step guard (above) is asked before the servo is, and is as it
+was: a step it lets through is only taken sooner. Of the 3.1 s after a
+step, 2 are the follower measuring the leader's rate from new Syncs.
+
 ## Observing: `--observe`
 
 ```
@@ -303,7 +329,8 @@ it announces them), `timescale` (`ptp` or `arb`), `leader_utc_offset`,
 `failures`, `passed_over`, `leader_changes`, `time_error_ns` (the estimated
 error of the follower's own time, path asymmetry not included: it grows
 while the leader's clock is being slewed) and `no_reading`
-(`not-locked`, `untraceable`, `arbitrary-timescale`, `too-far`,
+(`not-locked`, `settling`: locked, but the leader's rate is not measured
+yet, which takes 2 s; `untraceable`, `arbitrary-timescale`, `too-far`,
 `after-step`, `step-refused`, `after-sleep`). Holdover starts after 3 s without
 a reading (the follower lost its lock or its leader).
 

@@ -123,6 +123,21 @@ well: `docs/how-it-works.md`. The figures are simulated.
   deviation, for a servo that steers a clock by the follower), `refined`,
   `sync_age_ns` and `refusing_syncs`.
 
+### Changed: `anyway ptp sys` is in step in 3 to 4 s after a lock, not 18
+
+- The Kalman servo starts from the follower's time and the leader's rate,
+  with the errors the follower states, instead of learning the rate again
+  after every lock. To within 20 µs, simulated: 4 s after a start or a
+  better leader (17 s), 3.1 s after a leader's 3 s step (9.4 s), and a
+  leader being slewed by 179 ppm is followed (it was not). The step guard
+  is as it was. `docs/ptp-sys.md`, "How soon it is in step".
+- `no_reading=settling`: the follower is locked, but has not measured the
+  leader's rate yet (2 s).
+- `phc_tools::ptp_sys::Leader` has `time_std_ns` and `rate_std_ppb`, and
+  `NoReading` has `Settling` (**Breaking** for one who builds a `Leader` or
+  matches `NoReading` in full).
+- Needs `anyway-ptp-servo` with `Servo::set_filtered`.
+
 ## Anyway Stream 0.1.0-beta.9 (2026-12-22)
 
 0.1.0-beta.8 was tagged and never released: its installer test failed on

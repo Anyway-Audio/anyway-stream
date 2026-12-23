@@ -590,6 +590,9 @@ fn followed(service: &PtpService) -> Followed {
             time_error_ns: st.time_error_ns,
             sync_age_ns: st.follower.sync_age_ns,
             refusing_syncs: st.follower.refusing_syncs,
+            time_std_ns: st.follower.time_std_ns,
+            rate_std_ppb: st.follower.rate_std_ppb,
+            card_stamps: service.hardware_status().is_some(),
         }),
         _ => None,
     };

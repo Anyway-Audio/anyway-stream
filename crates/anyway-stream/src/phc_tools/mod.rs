@@ -32,6 +32,8 @@
 pub mod gnss;
 pub mod nmea;
 pub mod ptp_sys;
+#[cfg(test)]
+mod settling;
 pub mod sys;
 pub mod utc_offset;
 

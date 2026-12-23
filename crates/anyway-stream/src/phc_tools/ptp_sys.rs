@@ -40,6 +40,8 @@ use crate::net::ClockReading;
 use crate::proto::ptp::{quality, ClockIdentity, PortIdentity};
 use crate::ptp_service::{PtpConfig, Serve};
 
+use anyway_ptp_servo::Filtered;
+
 use super::sys::{Method, Reading, SysConfig, SysState, SysStatus, SysSync};
 use super::utc_offset::UtcOffset;
 use super::Action;
@@ -135,6 +137,15 @@ pub struct Leader {
     /// Whether the Syncs since then were refused, being too far from the
     /// time it gives.
     pub refusing_syncs: bool,
+    /// The likely error of the follower's time, one standard deviation, ns
+    /// ([`crate::follower::Follower::time_std_ns`]).
+    pub time_std_ns: Option<f64>,
+    /// The likely error of the leader's rate it gives, one standard
+    /// deviation, ppb; `None` while it has not measured it.
+    pub rate_std_ppb: Option<f64>,
+    /// Whether the network card stamps the event messages; the kernel or
+    /// the program does otherwise.
+    pub card_stamps: bool,
 }
 
 /// What the follower gives at one moment.
@@ -176,6 +187,10 @@ pub enum NoReading {
     /// whatever the leader says of its time. The old time is kept
     /// (holding over).
     StepRefused,
+    /// The follower has locked, but not yet measured the leader's rate (it
+    /// needs 2 s of Syncs for that): the servo starts from that rate, so
+    /// its first reading waits for it.
+    Settling,
     /// The machine slept since the last reading ([`PtpSys::slept`]): the
     /// follower's time is from before the sleep until it has measured
     /// afresh, so this reading is passed over.
@@ -193,13 +208,17 @@ impl NoReading {
             NoReading::AfterStep => "after-step",
             NoReading::StepRefused => "step-refused",
             NoReading::AfterSleep => "after-sleep",
+            NoReading::Settling => "settling",
         }
     }
 
     /// What to tell the user once, when it starts, if anything.
     pub fn explain(self) -> Option<&'static str> {
         match self {
-            NoReading::NotLocked | NoReading::AfterStep | NoReading::AfterSleep => None,
+            NoReading::NotLocked
+            | NoReading::AfterStep
+            | NoReading::AfterSleep
+            | NoReading::Settling => None,
             NoReading::StepRefused => Some(
                 "ALARM: the leader's time is further from the system clock than \
                  --max-step-ms, or has moved further than that (and 100 ppm of the time \
@@ -301,6 +320,14 @@ pub const WALK_DRIFT: f64 = 100e-6;
 const MAX_OF_ESTIMATE: f64 = 3.0;
 /// The kernel's own allowance for a clock not updated: 500 ppm.
 const KERNEL_DRIFT: f64 = 500e-6;
+/// The leader's time and rate are never taken to be known better than this,
+/// ns and ppb, on the card's stamps. TO VERIFY on a card.
+const CARD_STD: (f64, f64) = (0.0, 5.0);
+/// And on software's: how late the machine takes a packet up wavers over 10
+/// to 15 s, and the follower, which sees each packet against the others,
+/// states a tenth of that. Measured between network namespaces on a desktop
+/// (2026-12-22).
+const SOFTWARE_STD: (f64, f64) = (5_000.0, 300.0);
 
 impl Default for Trust {
     /// Traceable leaders only; with `untraceable`, at most 1 s away;
@@ -401,6 +428,8 @@ pub struct PtpSys {
     sleep_allowance_ns: f64,
     /// The last update took a reading (it was not refused or missing).
     taken: bool,
+    /// The servo is to start (at the first reading, or after a restart).
+    fresh: bool,
 }
 
 impl PtpSys {
@@ -427,6 +456,7 @@ impl PtpSys {
             woke: false,
             sleep_allowance_ns: 0.0,
             taken: false,
+            fresh: true,
         }
     }
 
@@ -527,6 +557,7 @@ impl PtpSys {
         if let (Some(was), Some(now)) = (self.leader, followed.leader) {
             if (was.grandmaster, was.master) != (now.grandmaster, now.master) {
                 self.sync.restart();
+                self.fresh = true;
                 self.leader_changes += 1;
             }
         }
@@ -535,6 +566,7 @@ impl PtpSys {
         }
         let result = if std::mem::take(&mut self.woke) {
             self.sync.restart();
+            self.fresh = true;
             Err(NoReading::AfterSleep)
         } else {
             self.check(followed, clocks)
@@ -617,7 +649,34 @@ impl PtpSys {
                 }
             }
         }
+        self.prepare(&model)?;
         Ok(reading)
+    }
+
+    /// Tells the servo the leader's rate as the follower has measured it,
+    /// against the oscillator the system clock runs on (so it is the
+    /// adjustment the system clock needs), and how good both are. A new
+    /// leader's is measured afresh: nothing of the last one's is used.
+    fn prepare(&mut self, model: &ClockModel) -> Result<(), NoReading> {
+        let stated = self.leader.and_then(|l| {
+            let least = if l.card_stamps {
+                CARD_STD
+            } else {
+                SOFTWARE_STD
+            };
+            Some((l.time_std_ns?.max(least.0), l.rate_std_ppb?.max(least.1)))
+        });
+        match stated {
+            Some((offset_std_ns, freq_std_ppb)) => self.sync.set_filtered(Filtered {
+                freq_ppb: model.drift * 1e9,
+                freq_std_ppb,
+                offset_std_ns,
+            }),
+            None if self.fresh => return Err(NoReading::Settling),
+            None => {}
+        }
+        self.fresh = false;
+        Ok(())
     }
 
     /// Takes a reading made by [`PtpSys::reading`], with TAI − UTC at its
@@ -721,6 +780,9 @@ mod tests {
             time_error_ns: Some(1_000),
             sync_age_ns: Some(100_000_000),
             refusing_syncs: false,
+            time_std_ns: Some(300.0),
+            rate_std_ppb: Some(200.0),
+            card_stamps: false,
         }
     }
 
