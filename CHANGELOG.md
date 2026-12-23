@@ -13,6 +13,22 @@ under them and stay as written.
 
 ## Unreleased
 
+### Changed: playing a stream takes about a quarter of the processor time
+
+`anyway-stream` (the resampler, so capturing from a sound card too) and
+`anyway-stream-audio` (the mixer).
+
+- The audio is the same to the bit, and so are the counts: tests compare it
+  with the loops of before, which they keep.
+- 31 stereo streams played to 32 outputs take 0.78 ms of each 10 ms block,
+  2.96 ms before; one of 8 channels takes 28 us where it took 86. Measured
+  on x86-64 (AMD Ryzen AI 5 340, Fedora, an ordinary release build, the
+  fastest 2 % of the blocks, best of 5 rounds, the machine at a load of 5 to
+  8 on 12 threads), with the card 40 ppm off the network. ARM is not
+  measured yet.
+- A feed that plays more than 8 channels of one stream costs about what it
+  did.
+
 ### Fixed: old audio after a restart
 
 - `anyway-stream`: after a sender restarted and went on at the same

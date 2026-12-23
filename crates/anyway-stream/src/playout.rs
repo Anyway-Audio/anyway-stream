@@ -900,27 +900,41 @@ impl Playout {
         }
 
         // What was played, frame by frame: each output frame is what the
-        // stream frame at (or just before) its read position was.
-        for index in 0..frames {
-            let at = fraction + index as f64 * step;
-            let base = at.floor() as usize;
-            let media = whole.wrapping_add(base as u32);
-            match self.marks[base + ahead_of_first] {
-                FrameState::Audio => {
-                    let arrivals = match self.accountant.open_range() {
-                        Some((from, end)) => source.arrivals(from, end.wrapping_sub(from)),
-                        None => None,
-                    };
-                    self.accountant.audio(media, arrivals);
-                }
-                _ => {
-                    // The time is wanted only by a run's first frame.
-                    let local_ns = match self.accountant.in_silence() {
-                        true => None,
-                        false => play_local_ns
-                            .map(|ns| ns + (index as f64 * 1e9 / self.device_rate).round() as i64),
-                    };
-                    self.accountant.silent(1, Some(media), local_ns);
+        // stream frame at (or just before) its read position was. Nearly
+        // every block is all audio, with no silence to end, and is counted
+        // in one step.
+        let last = (fraction + (frames - 1) as f64 * step).floor() as usize;
+        let read = &self.marks[ahead_of_first..=ahead_of_first + last];
+        let all_audio = read.iter().all(|mark| *mark == FrameState::Audio);
+        #[cfg(test)]
+        let all_audio = all_audio && !self.kernel.as_before;
+        let counted = all_audio
+            && self
+                .accountant
+                .audio_run(frames as u64, whole.wrapping_add(last as u32));
+        if !counted {
+            for index in 0..frames {
+                let at = fraction + index as f64 * step;
+                let base = at.floor() as usize;
+                let media = whole.wrapping_add(base as u32);
+                match self.marks[base + ahead_of_first] {
+                    FrameState::Audio => {
+                        let arrivals = match self.accountant.open_range() {
+                            Some((from, end)) => source.arrivals(from, end.wrapping_sub(from)),
+                            None => None,
+                        };
+                        self.accountant.audio(media, arrivals);
+                    }
+                    _ => {
+                        // The time is wanted only by a run's first frame.
+                        let local_ns = match self.accountant.in_silence() {
+                            true => None,
+                            false => play_local_ns.map(|ns| {
+                                ns + (index as f64 * 1e9 / self.device_rate).round() as i64
+                            }),
+                        };
+                        self.accountant.silent(1, Some(media), local_ns);
+                    }
                 }
             }
         }
@@ -1536,6 +1550,84 @@ impl LinkOffset {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a whole playout gives, with its counts, against the loops of
+    /// before (one sum at a time, each frame noted by itself): random
+    /// audio with losses and stalls, at every rate a stream or a card runs
+    /// at, 1 to 9 channels, blocks of 48 to 480 frames, a card off by up
+    /// to 100 ppm.
+    #[test]
+    fn a_playout_gives_the_bits_and_the_counts_of_the_loops_before() {
+        let mut random = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            random >> 11
+        };
+        let rates = [
+            16_000, 32_000, 44_100, 48_000, 88_200, 96_000, 176_400, 192_000,
+        ];
+        let (mut audio, mut silent, mut gaps) = (0, 0, 0);
+        for (pair, (from, to)) in rates
+            .iter()
+            .flat_map(|from| rates.iter().map(move |to| (*from, *to)))
+            .enumerate()
+        {
+            for channels in [1 + pair % 9, 1 + (pair + 4) % 9, 2] {
+                let (mut writer, reader) = crate::ring::ring(channels, from as usize / 2);
+                let mut now = Playout::new(channels, from, to);
+                let mut then = Playout::new(channels, from, to);
+                then.kernel.as_before = true;
+                let (mut one, mut two) = (reader.clone(), reader);
+                let ppm = next() as f64 % 200.0 - 100.0;
+                let ratio = from as f64 / to as f64 * (1.0 + ppm * 1e-6);
+                let (mut wrote, mut at) = (0u32, from as f64 / 100.0);
+                for block in 0..24 {
+                    let frames = 48 + (next() % 433) as usize;
+                    // Some blocks come before what they play has.
+                    let ahead = match next() % 8 {
+                        0 => 0.0,
+                        _ => from as f64 / 50.0,
+                    };
+                    while f64::from(wrote) < at + frames as f64 * ratio + ahead {
+                        let packet: Vec<f32> = (0..48 * channels)
+                            .map(|_| (next() % (1 << 24)) as f32 / (1 << 23) as f32 - 1.0)
+                            .collect();
+                        if next() % 40 != 0 {
+                            writer.put(wrote, &packet);
+                        }
+                        wrote += 48;
+                    }
+                    let target = (at as u32, at.fract());
+                    let (mut a, mut b) =
+                        (vec![0f32; frames * channels], vec![9f32; frames * channels]);
+                    now.render_timed(&mut one, target, &mut a, block * 10_000_000);
+                    then.render_timed(&mut two, target, &mut b, block * 10_000_000);
+                    let same = a.iter().zip(&b).all(|(a, b)| a.to_bits() == b.to_bits());
+                    let what = format!("{from} to {to}, {channels} channels, block {block}");
+                    assert!(same, "other bits: {what}");
+                    assert_eq!(now.position, then.position, "{what}");
+                    let last = |playout: &Playout| playout.accountant.last_audio();
+                    assert_eq!(last(&now), last(&then), "{what}");
+                    let said = |playout: &Playout| format!("{:?}", playout.stats());
+                    assert_eq!(said(&now), said(&then), "{what}");
+                    assert_eq!(now.delivery().counts(), then.delivery().counts(), "{what}");
+                    at += frames as f64 * ratio;
+                }
+                let counts = now.delivery().counts();
+                for index in 0..counts.runs {
+                    let (a, b) = (now.delivery().run(index), then.delivery().run(index));
+                    assert_eq!(a, b, "run {index}");
+                }
+                audio += counts.audio_frames;
+                silent += counts.silent_frames;
+                gaps += now.stats().gaps;
+            }
+        }
+        // The comparison met what it is for.
+        assert!(audio > 10 * silent && silent > 1_000 && gaps > 100);
+    }
 
     /// A ring of one channel at 1.0 from frame 0 to `end`, with the
     /// frames in `holes` (from, to) never written.
