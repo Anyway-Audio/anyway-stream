@@ -197,6 +197,9 @@ on.
 A received stream may keep only the channels that are used. A channel that
 is sent on is kept for as long as it is, by the relay's own hold on it, so
 what a program says it plays need not name it.
+One that was not kept has no audio from before, so a route to it begins
+with silence for the length of the shift, unless it is asked for that long
+ahead.
 
 `relay_no_alloc` checks that the sending thread neither allocates nor
 frees, also while the routes change. Eight channels from eight streams of

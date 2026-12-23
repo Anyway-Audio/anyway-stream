@@ -2909,8 +2909,12 @@ impl ReceiveSession {
     /// The channel is kept for as long as the tap or a clone of it lives,
     /// whatever [`ReceiveSession::use_channels`] says: nobody else has to
     /// say that it is used. One not kept yet takes memory here, so this is
-    /// not for an audio thread, and is refused if there is none; it is
-    /// silence until the next packet.
+    /// not for an audio thread, and is refused if there is none.
+    ///
+    /// Such a channel has nothing from before this call, and a relay reads
+    /// its shift back: it is silent for the whole shift and a packet. For a
+    /// change of route with no gap, take the tap that long before giving it
+    /// to [`RelayControl::set`](crate::relay::RelayControl::set).
     pub fn tap(&self, channel: u16) -> Result<Tap, TapError> {
         let channels = self.reader.channels() as u16;
         if channel >= channels {

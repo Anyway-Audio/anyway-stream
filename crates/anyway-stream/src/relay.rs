@@ -349,6 +349,14 @@ struct Shared {
 ///
 /// [`PacketSource::fill`] allocates and frees nothing and never waits,
 /// whatever the other end does.
+///
+/// Drop it where nothing is timed: at the end of its send, on that send's
+/// thread, or on an ordinary one. Its taps go with it, and letting go of
+/// one takes a lock that is held while a session makes memory for a channel
+/// ([`ReceiveSession::use_channels`]): a thread that still sends something
+/// else could wait there.
+///
+/// [`ReceiveSession::use_channels`]: crate::receive_session::ReceiveSession::use_channels
 pub struct RelaySource {
     taps: Taps,
     /// The set changed from, until the other end has room for it.
@@ -420,7 +428,12 @@ impl RelayControl {
     /// replaced), never on the send thread.
     ///
     /// A tap not in the set before is silent until its source brings
-    /// something new, a packet time at most while it runs.
+    /// something new, a packet time at most while it runs; and one of a
+    /// channel its stream did not keep before the tap was taken, for the
+    /// whole shift after that (see [`ReceiveSession::tap`]): the old one
+    /// fades out, and the new one comes after the silence.
+    ///
+    /// [`ReceiveSession::tap`]: crate::receive_session::ReceiveSession::tap
     pub fn set(&self, mut taps: Vec<Option<Tap>>) -> Result<(), RelayError> {
         if taps.len() != self.channels {
             return Err(RelayError::Taps {
