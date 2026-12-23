@@ -653,17 +653,22 @@ pub(crate) fn feed_least_delay(least_delay: u32, card_packet: u32, feed_packet: 
     least_delay.saturating_add(feed_packet.saturating_sub(card_packet))
 }
 
-/// Frames of the card's output an [`OutputHistory`] holds: 200 ms at
-/// 48 kHz, 50 ms at 192 kHz (still far more than a send is cut behind,
-/// plus four packets of catching up).
-pub(crate) const HISTORY_FRAMES: usize = 9_600;
+/// Frames of the card's output an [`OutputHistory`] holds at `rate`: 200 ms
+/// at every rate. A pass that falls behind by less still finds what it has
+/// not sent, as far as the card's own ring kept it until the pass read it:
+/// 16,384 frames on PipeWire's (85 ms at 192 kHz), 8,192 on the Mac's (43
+/// ms), which its layout fixes.
+pub(crate) const fn history_frames(rate: u32) -> usize {
+    rate.div_ceil(5) as usize
+}
 
 /// The card's recent output, kept so that packets can be cut from it by
 /// card frame. Its memory is allocated once, in [`OutputHistory::new`].
 pub(crate) struct OutputHistory {
-    /// [`HISTORY_FRAMES`] frames at up to `max_channels`; frame `f` at slot
-    /// `f % HISTORY_FRAMES`, `channels` wide.
+    /// `frames` frames at up to `max_channels`; frame `f` at slot
+    /// `f % frames`, `channels` wide.
     samples: Vec<f32>,
+    frames: usize,
     max_channels: usize,
     /// The width of what is held; 0 when nothing is.
     channels: usize,
@@ -679,9 +684,18 @@ impl OutputHistory {
         self.max_channels
     }
 
-    pub(crate) fn new(max_channels: usize) -> OutputHistory {
+    /// The frames it holds.
+    #[cfg(test)]
+    pub(crate) fn frames(&self) -> usize {
+        self.frames
+    }
+
+    /// Holds [`history_frames`] of `rate`, at most `max_channels` wide.
+    pub(crate) fn new(max_channels: usize, rate: u32) -> OutputHistory {
+        let frames = history_frames(rate);
         OutputHistory {
-            samples: vec![0.0; HISTORY_FRAMES * max_channels],
+            samples: vec![0.0; frames * max_channels],
+            frames,
             max_channels,
             channels: 0,
             start: 0,
@@ -705,19 +719,17 @@ impl OutputHistory {
         }
         let frames = samples.len() / channels;
         // More than the history holds: only the end can be kept.
-        let skip = frames.saturating_sub(HISTORY_FRAMES);
+        let skip = frames.saturating_sub(self.frames);
         let from = first_frame + skip as u64;
         for (index, frame) in samples[skip * channels..frames * channels]
             .chunks_exact(channels)
             .enumerate()
         {
-            let slot = ((from + index as u64) % HISTORY_FRAMES as u64) as usize * channels;
+            let slot = ((from + index as u64) % self.frames as u64) as usize * channels;
             self.samples[slot..slot + channels].copy_from_slice(frame);
         }
         self.end = first_frame + frames as u64;
-        self.start = self
-            .start
-            .max(self.end.saturating_sub(HISTORY_FRAMES as u64));
+        self.start = self.start.max(self.end.saturating_sub(self.frames as u64));
     }
 
     /// Copies channels [`first_channel`, `first_channel + n`) of card frames
@@ -757,7 +769,7 @@ impl OutputHistory {
             if at < 0 || (at as u64) < self.start || at as u64 >= self.end {
                 continue;
             }
-            let slot = (at as u64 % HISTORY_FRAMES as u64) as usize * self.channels + first_channel;
+            let slot = (at as u64 % self.frames as u64) as usize * self.channels + first_channel;
             dest.copy_from_slice(&self.samples[slot..slot + n]);
             real += 1;
         }
@@ -796,7 +808,7 @@ impl OutputHistory {
             if at < 0 || (at as u64) < self.start || at as u64 >= self.end {
                 continue;
             }
-            let slot = (at as u64 % HISTORY_FRAMES as u64) as usize * self.channels;
+            let slot = (at as u64 % self.frames as u64) as usize * self.channels;
             let held = &self.samples[slot..slot + self.channels];
             for (sample, &channel) in dest.iter_mut().zip(outputs) {
                 *sample = held[channel as usize];
@@ -1380,7 +1392,7 @@ mod tests {
 
     #[test]
     fn history_gives_back_what_was_pushed_by_frame_and_channel() {
-        let mut history = OutputHistory::new(256);
+        let mut history = OutputHistory::new(256, 48_000);
         let capacity = history.samples.capacity();
         let mut out = vec![9.0f32; 40 * 2];
         assert_eq!(history.take(0, 40, 0, 2, &mut out), 0);
@@ -1417,6 +1429,7 @@ mod tests {
 
         // Pushed on until the first frames are too old.
         let mut at = 1_200u64;
+        const HISTORY_FRAMES: usize = history_frames(48_000);
         while at < 1_000 + HISTORY_FRAMES as u64 + 500 {
             history.push(at, 4, &outputs(at, 480, 4));
             at += 480;
@@ -1455,9 +1468,27 @@ mod tests {
         assert_eq!(history.samples.capacity(), capacity);
     }
 
+    /// 200 ms at every rate, to the frame.
+    #[test]
+    fn history_holds_the_same_time_at_every_rate() {
+        for rate in [44_100, 48_000, 88_200, 96_000, 176_400, 192_000] {
+            let mut history = OutputHistory::new(2, rate);
+            let held = rate as i64 / 5;
+            let second = rate as usize;
+            for from in (0..second).step_by(100) {
+                history.push(from as u64, 2, &outputs(from as u64, 100, 2));
+            }
+            let oldest = second as i64 - held;
+            let mut out = [9.0f32; 2 * 2];
+            assert_eq!(history.take(oldest - 1, 2, 0, 2, &mut out), 1, "{rate}");
+            let first = oldest as u64;
+            assert_eq!(out, [0.0, 0.0, output(first, 0), output(first, 1)]);
+        }
+    }
+
     #[test]
     fn history_restarts_on_a_gap_or_a_new_width() {
-        let mut history = OutputHistory::new(256);
+        let mut history = OutputHistory::new(256, 48_000);
         let capacity = history.samples.capacity();
         let mut out = vec![9.0f32; 20 * 2];
         history.push(0, 256, &outputs(0, 100, 256));
@@ -1476,7 +1507,7 @@ mod tests {
         assert_eq!(out[38..40], [output(519, 0), output(519, 1)]);
         assert_eq!(history.samples.capacity(), capacity);
         // Too wide for the history: nothing is held.
-        let mut small = OutputHistory::new(2);
+        let mut small = OutputHistory::new(2, 48_000);
         small.push(0, 4, &outputs(0, 10, 4));
         assert_eq!(small.take(0, 10, 0, 2, &mut out[..20]), 0);
     }

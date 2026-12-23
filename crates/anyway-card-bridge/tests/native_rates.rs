@@ -139,14 +139,15 @@ fn read_packet(socket: &UdpSocket) -> Option<(u16, u32, Vec<f32>)> {
 /// once the card has settled, every packet carries the card's frames, one
 /// for one, at the card's rate and in its packets, unchanged.
 ///
-/// The bridge keeps the last 9,600 frames the card played (50 ms at 192
-/// kHz): when its pass falls behind by more, those it has not sent are gone,
-/// and it sends silence for them. On one processor shared with 13 busy
-/// programs that happened in 48 % of 400 runs of 0.1.0-beta.10 and 49 % of
-/// 400 of 0.1.0-beta.11, each time while a thread waited 20 ms or more for
-/// the processor. So a run with silence in it, in which a thread waited, is
-/// not judged. A wrong sample was not among them, nor a wrong stamp: no
-/// machine makes one, and it counts at once, however busy this one is.
+/// The bridge keeps the last 200 ms the card played: when its pass falls
+/// behind by more, those it has not sent are gone, and it sends silence for
+/// them. Up to 0.1.0-beta.11 it kept 9,600 frames, 50 ms at 192 kHz: on one
+/// processor shared with 13 busy programs that was too little in 298 of 400
+/// runs, and 200 ms in none of 400. A busier machine may still hold a
+/// thread off for longer, so a run with silence in it, in which a thread
+/// waited, is not judged. A wrong sample was not among them, nor a wrong
+/// stamp: no machine makes one, and it counts at once, however busy this
+/// one is.
 fn a_send_carries_the_cards_outputs_bit_for_bit(rate: u32, packet_time_us: u32, group: u8) {
     let wrong = RefCell::new(None);
     judged::judged(|| {

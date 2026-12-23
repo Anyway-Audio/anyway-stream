@@ -656,7 +656,7 @@ impl<C: CardIo, S> Engine<C, S> {
             feeds: Vec::with_capacity(capacity.feeds),
             feed_slots: Vec::with_capacity(capacity.feeds),
             sends: (0..capacity.sends).map(|_| None).collect(),
-            history: OutputHistory::new(most_channels),
+            history: OutputHistory::new(most_channels, CardFormat::DEFAULT.rate()),
             next_in: None,
             next_out: None,
             input_lead,
@@ -673,10 +673,12 @@ impl<C: CardIo, S> Engine<C, S> {
     }
 
     /// The engine, run at `format` instead of 48 kHz in 1 ms packets: its
-    /// line counts at the rate, and the sends' packets are cut at it.
-    /// Before it runs (it sets the line afresh).
+    /// line counts at the rate, the sends' packets are cut at it, and the
+    /// card's history, empty, holds its time at it. Before it runs (it sets
+    /// the line afresh, and allocates).
     pub(crate) fn at(mut self, format: CardFormat) -> Self {
         self.format = format;
+        self.history = OutputHistory::new(self.most_channels, format.rate());
         self.line = Line::at(format);
         self
     }
@@ -695,7 +697,6 @@ impl<C: CardIo, S> Engine<C, S> {
         );
         self.feeds.clear();
         self.feed_slots.clear();
-        self.history = OutputHistory::new(self.most_channels);
         self.next_in = None;
         self.next_out = None;
         self.timing_epoch = self.card.timing_epoch();
@@ -1816,6 +1817,7 @@ mod tests {
                 engine.card.per_ns.set(rate as f64 * 1e-9);
                 engine = engine.rerated(CardFormat::new(rate, 1000).unwrap());
             }
+            assert_eq!(engine.history.frames(), rate as usize / 5, "200 ms of it");
             let (to_engine, commands) = sync_channel(4);
             let (back, returned) = sync_channel(16);
             let back = HandBack::new(back, capacity);
@@ -4605,7 +4607,7 @@ mod tests {
         assert_eq!(read(&receiver), None, "one packet only");
         // The next, as the real-time thread sends it: cut from the card's
         // history (silence, the line not locked), stamped a packet on.
-        let (line, history) = (Line::new(), OutputHistory::new(MAC_MOST));
+        let (line, history) = (Line::new(), OutputHistory::new(MAC_MOST, 48_000));
         let counters = SendCounters::default();
         let cutter = Cutter {
             line: &line,

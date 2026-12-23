@@ -23,6 +23,17 @@ its configuration is not needed any more. And a session of which only the
 address is missing is asked about in turn with those of which all is, so that
 it does not wait behind names that nobody answers for.
 
+### Fixed: a send at a high rate goes silent less easily on a busy machine
+
+`anyway-card-bridge`. The bridge kept the last 9,600 frames the card played,
+whatever the rate: 200 ms at 48 kHz, 50 ms at 192 kHz. When its thread was
+held off for longer, the sends carried silence for what was gone. It keeps
+200 ms at every rate now. How much of that helps depends on the card, which
+keeps what was played until the bridge reads it: 85 ms at 192 kHz on Linux
+(PipeWire), and 43 ms on the Mac, where this changes nothing. A card of 2
+channels at 192 kHz takes 0.3 MB for it (0.08 before), one of 64 takes 9.8
+(2.5); at 48 kHz nothing changes.
+
 ### Changed: socket2 0.6
 
 `anyway-stream`, `anyway-bench` and `anyway-cli` use socket2 0.6.7 (0.5.10
