@@ -2896,7 +2896,7 @@ impl ReceiveSession {
     /// silence until the next packet; that silence is not counted as loss,
     /// and the channels already kept play on untouched. Takes memory, so it
     /// is not for an audio thread. The memory of a channel no longer kept
-    /// goes to the next one added, and is freed with the session. Channels
+    /// goes to one added in the same call, or is freed. Channels
     /// the stream does not have are passed over.
     ///
     /// # Errors
@@ -2906,6 +2906,12 @@ impl ReceiveSession {
     /// the channels kept are then those kept before.
     pub fn use_channels(&self, used: ChannelSet) -> io::Result<()> {
         self.channels.set(used)
+    }
+
+    /// What the stream's receive buffer takes now, in bytes, of what
+    /// [`crate::ring::buffer_bytes`] counts for the whole program.
+    pub fn buffer_bytes(&self) -> usize {
+        self.channels.bytes()
     }
 
     /// The channels kept now, of those the stream has: those in use, and
