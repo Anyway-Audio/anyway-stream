@@ -1004,6 +1004,23 @@ mod tests {
             self.run_ahead(blocks, AHEAD_NS);
         }
 
+        /// Blocks on a card that plays each one `delay` ms after it asked for
+        /// it, of audio that comes `late` ms after it was sent.
+        fn run_slow(&mut self, blocks: usize, delay: i64, late: i64) {
+            let ahead = delay * 1_000_000;
+            let mut data = vec![0.0f32; BLOCK * self.device_channels];
+            for _ in 0..blocks {
+                let now = self.now_frame() - late * 48;
+                self.tones.iter_mut().for_each(|t| t.write_until(now));
+                let local = self.block * BLOCK_NS;
+                self.mixer.render(&mut data, local + ahead, ahead);
+                for (channel, out) in self.out.iter_mut().enumerate() {
+                    out.extend(data.iter().skip(channel).step_by(self.device_channels));
+                }
+                self.block += 1;
+            }
+        }
+
         /// Blocks that reach the converter `ahead` after they are asked for,
         /// played at the time they always are.
         fn run_ahead(&mut self, blocks: usize, ahead: i64) {
@@ -1602,6 +1619,49 @@ mod tests {
             late_frames + open > 150 * 480,
             "{late_frames} late, {open} under way: {counts:?}"
         );
+    }
+
+    /// A card that plays long after it asked, as a Bluetooth or AirPlay
+    /// output does: a stream is played on it whole, however its offset is
+    /// made, and late packets still raise what is left for the network.
+    #[test]
+    fn a_card_with_a_long_delay_plays_whole() {
+        type Made = fn() -> LinkOffset;
+        let made: [(&str, Made); 4] = [
+            ("automatic", || LinkOffset::automatic(RATE, 480)),
+            ("told", || LinkOffset::told(RATE, 2_880)),
+            ("two paths", || LinkOffset::redundant(RATE, 960, 12_000)),
+            ("fixed", || LinkOffset::fixed(RATE, OFFSET)),
+        ];
+        for delay in [5, 90, 150, 240, 300, 800, 2_000] {
+            for (what, link_offset) in made {
+                let mut bench = Bench::new(1);
+                let config = FeedConfig {
+                    link_offset: link_offset(),
+                    ..bench.config(1000.0, 0.5, 1, vec![Some(0)])
+                };
+                let feed = feed_state(config, RATE, 1).unwrap();
+                let stats = feed.stats();
+                let add = MixerCommand::Add(FeedId(1), feed);
+                bench.commands.try_send(add).unwrap();
+                // Learned in 0.2 s, and then the first audio it has.
+                bench.run_slow(SETTLED + 20, delay, 0);
+                let from = bench.out[0].len();
+                bench.run_slow(100, delay, 0);
+                let peaks = bench.out[0][from..].as_chunks::<48>().0.iter();
+                let silent = peaks.filter(|ms| ms.iter().all(|s| s.abs() < 0.4)).count();
+                let offset = stats.offset();
+                assert_eq!(silent, 0, "{what}, {delay} ms: of 1000 ms; {offset:?}");
+                if what != "automatic" {
+                    continue;
+                }
+                // The packets come 40 ms later from now on.
+                bench.run_slow(40, delay, 40);
+                let from = bench.out[0].len();
+                bench.run_slow(100, delay, 40);
+                assert_no_gap(&bench.out[0], from, 0.4);
+            }
+        }
     }
 
     /// The bench's clock, saying it is timed from the stream's packets

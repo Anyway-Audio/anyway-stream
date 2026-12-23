@@ -13,6 +13,16 @@ under them and stay as written.
 
 ## Unreleased
 
+### Fixed: silence on an output with a long delay, such as Bluetooth or AirPlay
+
+`anyway-stream`, `anyway-stream-audio`. An output that plays more than about a
+quarter of a second after it asks for audio never played a stream timed by PTP
+(half a second for one timed from its own packets): the delay was capped with
+the card's part in it, and what the output asked for had not been sent yet. The
+card's delay beyond 100 ms is on top of the cap now, up to 5 s. Outputs of 100
+ms or less play as before. Tested with a mixer that has such a delay, up to 2 s,
+not with a Bluetooth or AirPlay output.
+
 ## Anyway Stream 0.1.0-beta.13 (2026-12-23)
 
 `anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge` and

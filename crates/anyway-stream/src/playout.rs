@@ -1057,11 +1057,19 @@ const HEADROOM_MS: u32 = 2;
 /// Late audio raises the offset once it has lasted this long with the
 /// stream still arriving.
 const LATE_MS: u32 = 20;
-/// No offset is raised beyond this; the receiver's buffer holds twice it.
+/// No offset is raised beyond this on a card whose own delay is at most
+/// 100 ms; the receiver's buffer holds twice it. A slower card (Bluetooth,
+/// AirPlay) has the rest of its delay on top, up to 5 s: it asks that much
+/// sooner for what it plays, so the buffer has to hold no more for it.
 pub const MAX_OFFSET_MS: u32 = 250;
+/// How much of an offset's ceiling is for the card, and the longest delay a
+/// card is taken to have.
+const CARD_SHARE_MS: u32 = 100;
+const MAX_CARD_MS: u32 = 5_000;
 /// The same for an offset that is told how late packets run, which is
 /// what a receiver on Wi-Fi uses: stalls of 300 to 640 ms were measured
-/// there. The receiver's buffer must hold twice it.
+/// there. The receiver's buffer must hold twice it. A slow card's delay is
+/// on top, as for [`MAX_OFFSET_MS`].
 pub const MAX_TOLD_OFFSET_MS: u32 = 500;
 /// What is allowed beyond the latest packets seen.
 const SPARE_MS: u32 = 5;
@@ -1185,7 +1193,8 @@ impl LinkOffset {
     /// which should cover the faster leg's trip and the receiver class's
     /// bound on the difference between the legs
     /// ([`crate::receive_session::RedundancyOptions::network_allowance_ms`]),
-    /// and no more than `ceiling_frames` in all. The network's part is
+    /// and no more than `ceiling_frames` in all (on a slow card more: see
+    /// [`MAX_OFFSET_MS`]). The network's part is
     /// fixed once the card is learned: late audio raises nothing, nor does
     /// [`LinkOffset::cover_network`]. Late audio there shows only once
     /// every leg is late, by when a raise (and the restart it asks for)
@@ -1265,7 +1274,7 @@ impl LinkOffset {
                     }
                 }
             }
-            self.frames = self.frames.min(self.ceiling);
+            self.frames = self.frames.min(self.most());
             return OffsetStep::Play { raised: false };
         }
         let enough = card_frames + self.headroom;
@@ -1484,6 +1493,15 @@ impl LinkOffset {
         std::mem::take(&mut self.glide_more)
     }
 
+    /// The most the offset may be: the ceiling, and what a slow card needs
+    /// beyond its share of it.
+    fn most(&self) -> u32 {
+        let ms = |ms| ms_frames(ms, self.sample_rate);
+        let card = self.card_most.min(ms(MAX_CARD_MS));
+        self.ceiling
+            .saturating_add(card.saturating_sub(ms(CARD_SHARE_MS)))
+    }
+
     /// The delay now, a glide's part included.
     fn now(&self) -> u32 {
         self.frames.saturating_add_signed(self.gliding)
@@ -1533,7 +1551,7 @@ impl LinkOffset {
     fn raise_to(&mut self, frames: u32, enough: u32) -> bool {
         // Any raise but one from late audio is kept for good.
         self.last_late_raise = None;
-        let frames = frames.min(self.ceiling);
+        let frames = frames.min(self.most());
         if frames <= self.frames {
             return false;
         }
