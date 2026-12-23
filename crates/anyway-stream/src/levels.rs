@@ -22,8 +22,8 @@ use std::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
 /// Squares are kept in steps of 2^-36 of full scale squared: a 64-bit count
-/// of them wraps after more than an hour at full scale, and only the
-/// difference between two reads is used.
+/// of them wraps after 2^28 full-scale frames, and only the difference
+/// between two reads is used (see [`LevelWatch::read`]).
 const STEP: f64 = (1u64 << 36) as f64;
 
 /// A smaller sample is taken as zero: -200 dBFS, far below a step of 24-bit
@@ -233,6 +233,11 @@ impl LevelWatch {
     /// came, so nothing is known, which is not silence. A channel is `None`
     /// when one of its samples since was not a finite number: what its
     /// level was is not known either.
+    ///
+    /// Read more often than 2^28 frames: past that much full-scale audio
+    /// between two reads the sum of squares wraps, and the mean square is
+    /// wrong. That is 93 minutes at 48 kHz, 46 at 96 kHz, 23 at 192 kHz
+    /// and 5.8 at 768 kHz; quieter audio takes longer.
     pub fn read(&mut self) -> Option<Vec<Option<Level>>> {
         let now = self.levels.totals()?;
         let last = self.last.replace(now.clone());

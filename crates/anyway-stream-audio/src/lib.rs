@@ -999,6 +999,10 @@ impl Output {
     /// guard. Measured only while somebody holds a
     /// [`anyway_stream::levels::LevelWatch`] on them: otherwise the
     /// callback loads one flag a block.
+    ///
+    /// They are this `Output`'s. One opened in its place (the device was
+    /// lost, or its rate changed) has levels of its own: ask it again. A
+    /// watch on the old ones reads `None` for ever.
     pub fn levels(&self) -> Arc<Levels> {
         self.levels.clone()
     }
