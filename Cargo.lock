@@ -184,18 +184,18 @@ dependencies = [
 
 [[package]]
 name = "anyway-conformance"
-version = "0.1.0-beta.10"
+version = "0.1.0-beta.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c6128fd2f3d50818ffae877ebd9ac5d0ab03d18afa5fa2f79e37faf0127de934"
+checksum = "e1db07612f8d7584f3e085e47bd95b66a2ad592ef384018e2a42fbbf380c3cca"
 dependencies = [
  "toml",
 ]
 
 [[package]]
 name = "anyway-dns"
-version = "0.1.0-beta.10"
+version = "0.1.0-beta.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "63e17a4129d0a4579bfab05ac8127b7c32fdfe212b1c3b088e69c04141102078"
+checksum = "468f90727f60f2e54b335b6d5bf7d8fcbad60b23223c5d6cf9f010964a8ce66f"
 dependencies = [
  "if-addrs",
  "libc",
@@ -205,15 +205,15 @@ dependencies = [
 
 [[package]]
 name = "anyway-link-core"
-version = "0.1.0-beta.10"
+version = "0.1.0-beta.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ff530672764b131c79bea1466b377eceb44c0ebd243b032f0b6089489abd2bc4"
+checksum = "bc2642b46de11e1e2416bfe425a9126661c428ea12c2740cfc03fb5994dfedc5"
 
 [[package]]
 name = "anyway-ptp-servo"
-version = "0.1.0-beta.10"
+version = "0.1.0-beta.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7dc789a8144e594c204144ef944a9c49536fa9f26f241b4a09c2fe0a9cc6e268"
+checksum = "97219dbe8138039f27d8759199190c50e46499341052093126154c4f57091dff"
 
 [[package]]
 name = "anyway-stream"
@@ -248,9 +248,9 @@ dependencies = [
 
 [[package]]
 name = "anyway-stream-proto"
-version = "0.1.0-beta.10"
+version = "0.1.0-beta.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "89030850909b18199e83d6c22b382bccb35ac4487418a6bed954746040f17f1a"
+checksum = "9d319513fec8b59e080884aba904aba61e0742257b9905d81cf13e5e8b11733b"
 dependencies = [
  "anyway-dns",
 ]

@@ -39,7 +39,13 @@ under them and stay as written.
   `send` says how many and how often (`SendSession::stalls`): often means
   that the machine wakes the sender too late for this packet time.
 - `anyway-stream` and `anyway-cli` require Anyway Base's crates from
-  0.1.0-beta.10.
+  0.1.0-beta.11.
+- The AES67 statement names more departures than before (25 as delivered,
+  15 under strict): eight that were always there are now written down in
+  Anyway Base's registry, most of them of IEEE 1588. Nothing in the
+  program changed with them. `strict,ptp.sync-required=on` is now
+  obeyed: it was taken, and a better master was followed without its
+  Syncs all the same.
 
 ### Added: levels
 

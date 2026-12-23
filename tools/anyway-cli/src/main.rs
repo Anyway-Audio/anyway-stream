@@ -7706,6 +7706,10 @@ mod tests {
             &["card"],
         ]
         .into_iter()
+        // `card` takes no PTP profile, and says so.
+        .filter(|command| {
+            command != &["card"] || !line.iter().any(|word| word.starts_with("--ptp-profile"))
+        })
         .map(|command| {
             std::iter::once("anyway")
                 .chain(line.iter().map(String::as_str))
