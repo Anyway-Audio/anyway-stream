@@ -25,6 +25,7 @@
 
 use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, VecDeque};
+use std::hash::BuildHasher;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream, ToSocketAddrs, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -123,15 +124,37 @@ impl Entry {
     }
 }
 
+/// A question a DNS server was asked. An answer is taken from it only by
+/// the number and the question it has, and once: anybody can send a packet
+/// in the server's name.
+struct OpenQuestion {
+    id: u16,
+    name: Name,
+    record_type: u16,
+    asked_ns: i64,
+}
+
+/// How long a DNS server's answer is waited for, asked again over TCP too.
+const ANSWER_WITHIN_NS: i64 = 6 * SECOND_NS;
+/// The most questions waited for: one for each session, and the list.
+const MAX_OPEN: usize = MAX_ENTRIES + 8;
+
+/// A number for a question to a DNS server that nobody else can tell.
+fn random_id() -> u16 {
+    // (With no random numbers from the system, the standard library's own
+    // keys, which have the same source.)
+    let random = getrandom::u64().unwrap_or_else(|_| RandomState::new().hash_one(0));
+    random as u16
+}
+
 /// Browses for RAVENNA sessions, over multicast DNS or through a DNS
 /// server.
 pub struct Browser {
     /// Questions go to a DNS server rather than to the multicast group.
     server: bool,
-    next_id: u16,
-    /// The ids of the latest questions that asked a DNS server for the
-    /// list of sessions.
-    list_ids: Vec<u16>,
+    /// The questions a DNS server was asked and has not answered yet, the
+    /// oldest first.
+    open: VecDeque<OpenQuestion>,
     sessions: Name,
     rtsp: Name,
     entries: Vec<Entry>,
@@ -182,8 +205,7 @@ impl Browser {
     fn for_service(sessions: Name, rtsp: Name, server: bool) -> Self {
         Browser {
             server,
-            next_id: 0,
-            list_ids: Vec::new(),
+            open: VecDeque::new(),
             sessions,
             rtsp,
             entries: Vec::new(),
@@ -260,16 +282,24 @@ impl Browser {
         // answer up elsewhere if asked to, and keeps to 512 bytes unless
         // told more is welcome.
         let mut messages = Vec::new();
+        let late = |q: &OpenQuestion| now_ns.saturating_sub(q.asked_ns) > ANSWER_WITHIN_NS;
+        self.open.retain(|q| !late(q));
         for question in questions {
-            self.next_id = self.next_id.wrapping_add(1);
-            if *question.0 == self.sessions {
-                self.list_ids.push(self.next_id);
-                if self.list_ids.len() > 4 {
-                    self.list_ids.remove(0);
-                }
+            let mut id = random_id();
+            while self.open.iter().any(|q| q.id == id) {
+                id = id.wrapping_add(1);
             }
+            if self.open.len() >= MAX_OPEN {
+                self.open.pop_front();
+            }
+            self.open.push_back(OpenQuestion {
+                id,
+                name: question.0.clone(),
+                record_type: question.1,
+                asked_ns: now_ns,
+            });
             let message = Message {
-                id: self.next_id,
+                id,
                 recursion_desired: true,
                 udp_payload_size: Some(UDP_PAYLOAD),
                 ..Message::query(&[question])
@@ -279,8 +309,23 @@ impl Browser {
         messages
     }
 
+    /// The open question that this message of a DNS server answers.
+    fn answered(&self, message: &Message, now_ns: i64) -> Option<usize> {
+        let [question] = message.questions.as_slice() else {
+            return None;
+        };
+        self.open.iter().position(|q| {
+            q.id == message.id
+                && q.name == question.name
+                && q.record_type == question.record_type
+                && now_ns.saturating_sub(q.asked_ns) <= ANSWER_WITHIN_NS
+        })
+    }
+
     /// Feeds one message heard on the multicast DNS group, or received
-    /// from the DNS server, sent from `source`.
+    /// from the DNS server, sent from `source`. A DNS server's is taken
+    /// only if it answers a question of [`poll`](Self::poll) that is still
+    /// open: by its number and by the question it repeats.
     pub fn handle_packet(&mut self, buf: &[u8], source: Ipv4Addr, now_ns: i64) -> Vec<BrowseEvent> {
         match Message::parse_counting_skipped(buf) {
             Ok((message, skipped)) => self.handle(&message, skipped == 0, source, now_ns),
@@ -320,6 +365,19 @@ impl Browser {
         let mut events = Vec::new();
         if !message.response {
             return events;
+        }
+        // A DNS server's answer to the browse question is the whole list.
+        let mut is_list = false;
+        if self.server {
+            let Some(at) = self.answered(message, now_ns) else {
+                return events;
+            };
+            is_list = self.open[at].record_type == dns::TYPE_PTR;
+            // (One cut short is asked for again, over TCP, by the same
+            // number.)
+            if !message.truncated {
+                self.open.remove(at);
+            }
         }
 
         // A message may give a session's records in any order, so take
@@ -369,12 +427,10 @@ impl Browser {
                 }
             }
         }
-        // A DNS server's answer to the browse question is the whole list.
-        // It is known by the id of the question it answers. Not if it was
+        // The list of a DNS server says who has gone, too. Not if it was
         // cut short, or a record of it could not be read (which may be
         // one of the list's): then it only adds.
-        let is_list = self.list_ids.contains(&message.id);
-        if self.server && is_list && !message.truncated && whole {
+        if is_list && !message.truncated && whole {
             let listed: Vec<&Name> = (message.records.iter())
                 .filter(|r| r.name == self.sessions)
                 .filter_map(|r| match &r.data {
@@ -2143,10 +2199,88 @@ mod tests {
         assert_eq!((read.records.len(), skipped), (0, 1));
         assert_eq!(browser.handle_packet(&bytes, DEVICE, 31 * SECOND_NS), []);
         assert_eq!(browser.entries.len(), 1);
-        // A whole list without it still loses it.
-        let empty = list(&again, vec![]);
-        assert_eq!(browser.handle_packet(&empty, DEVICE, 31 * SECOND_NS), []);
+        // A whole list without it, the answer to the next question, still
+        // loses it.
+        let empty = list(&browser.poll(62 * SECOND_NS), vec![]);
+        assert_eq!(browser.handle_packet(&empty, DEVICE, 62 * SECOND_NS), []);
         assert!(browser.entries.is_empty());
+    }
+
+    #[test]
+    fn only_the_answer_to_an_open_question_is_taken_from_a_dns_server() {
+        // The questions were numbered 1, 2, 3, and of an answer about a
+        // service or an address the number was not looked at: whoever sent a
+        // packet in the server's name to the right port was believed.
+        let sessions = Name::new("_ravenna_session._sub._rtsp._tcp.example.com");
+        let instance = Name::instance("Mix", &Name::new("_rtsp._tcp.example.com"));
+        let host = Name::new("desk.example.com");
+        let answer = |query: &[u8], change: &dyn Fn(&mut Message)| {
+            let mut m = Message::parse(query).unwrap();
+            m.response = true;
+            m.recursion_desired = false;
+            m.udp_payload_size = None;
+            let srv = RecordData::Srv {
+                priority: 0,
+                weight: 0,
+                port: 8554,
+                target: host.clone(),
+            };
+            m.records = vec![
+                record(&sessions, 60, RecordData::Ptr(instance.clone())),
+                record(&instance, 60, srv),
+                record(&host, 60, RecordData::A(DEVICE)),
+            ];
+            change(&mut m);
+            m.write().unwrap()
+        };
+        let mut browser = Browser::in_domain("example.com");
+        let asked = browser.poll(0);
+        // Another number, another question, another type, no question at
+        // all: nothing is taken.
+        let other = Name::new("_other._tcp.example.com");
+        for change in [
+            &(|m: &mut Message| m.id = m.id.wrapping_add(1)) as &dyn Fn(&mut Message),
+            &|m| m.questions[0].name = other.clone(),
+            &|m| m.questions[0].record_type = dns::TYPE_SRV,
+            &|m| m.questions.clear(),
+            &|m| m.response = false,
+        ] {
+            let forged = answer(&asked[0], change);
+            assert_eq!(browser.handle_packet(&forged, DEVICE, 1), []);
+            assert!(browser.is_empty());
+        }
+        // The answer is. Once: the same again, saying otherwise, is not.
+        let good = answer(&asked[0], &|_| ());
+        assert_eq!(
+            browser.handle_packet(&good, DEVICE, 1),
+            [found("Mix", 8554)]
+        );
+        let empty = answer(&asked[0], &|m| m.records.clear());
+        assert_eq!(browser.handle_packet(&empty, DEVICE, 1), []);
+        assert_eq!(browser.len(), 1);
+        // Nor is one that comes long after its question.
+        let asked = browser.poll(2 * SECOND_NS);
+        let empty = answer(&asked[0], &|m| m.records.clear());
+        assert_eq!(browser.handle_packet(&empty, DEVICE, 20 * SECOND_NS), []);
+        assert_eq!(browser.len(), 1);
+
+        // No two numbers in a row, nor the same in two browsers.
+        let numbers = || {
+            let mut browser = Browser::in_domain("example.com");
+            let ids = (0..64).flat_map(|n| browser.poll(n * 60 * SECOND_NS));
+            let ids = ids.map(|m| Message::parse(&m).unwrap().id);
+            ids.collect::<Vec<u16>>()
+        };
+        let (one, two) = (numbers(), numbers());
+        assert_eq!(one.len(), 64);
+        assert_ne!(one, two);
+        let next = |ids: &[u16]| {
+            let pairs = ids.windows(2);
+            pairs.filter(|p| p[1] == p[0].wrapping_add(1)).count()
+        };
+        assert!(next(&one) < 8, "{one:?}");
+        let different: std::collections::HashSet<u16> = one.iter().copied().collect();
+        assert!(different.len() > 48, "{one:?}");
     }
 
     #[test]

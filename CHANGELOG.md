@@ -31,6 +31,19 @@ under them and stay as written.
 - A feed that plays more than 8 channels of one stream costs about what it
   did.
 
+### Security: answers of a DNS server are checked
+
+`anyway-stream` and `anyway` (`--dns-domain`: RAVENNA sessions found through
+a DNS server; browsing by multicast DNS is not concerned).
+
+- The questions were numbered 1, 2, 3, and of an answer about a service or an
+  address the number was not looked at. Somebody who could send packets in
+  the DNS server's name and guess the port could so put sessions, and the
+  address their description is fetched from, into the list.
+- Each question has a random number now, and an answer is taken once, within
+  6 s, by that number and the question it repeats, and only from the server
+  that was asked, as before. DNSSEC is not checked.
+
 ### Fixed: old audio after a restart
 
 - `anyway-stream`: after a sender restarted and went on at the same
