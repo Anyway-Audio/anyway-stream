@@ -79,7 +79,7 @@ evidence = [
   "test:null_management_set_and_command_are_answered_not_refused",
 ]
 departures = ["ptp.management-off", "ptp.sys-no-management"]
-note = "Management reads and sets nothing (`ptp.management-read-only` in [ptp.md](ptp.md))"
+note = "Management only reads, and nothing can be set by it (`ptp.management-read-only` in [ptp.md](ptp.md))"
 
 [[section.statement]]
 id = "6.4-a"
