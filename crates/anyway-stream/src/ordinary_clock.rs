@@ -3717,6 +3717,21 @@ impl OrdinaryClock {
         self.config.utc_offset_valid = valid;
     }
 
+    /// When [`OrdinaryClock::poll`] next has a message to send, local time,
+    /// for a caller that would sleep until then; `None` with none planned.
+    /// Time-outs are not in it, so poll a few times a second at least.
+    pub fn next_due_ns(&self) -> Option<i64> {
+        let own = (self.role == Role::Master).then(|| self.next_sync.min(self.next_announce));
+        [
+            own,
+            self.follower.delay_req_due_ns(),
+            self.peer_delay.request_due_ns(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
     /// Returns what is due to be sent. Call every few milliseconds.
     pub fn poll(&mut self, now_ns: i64) -> Vec<Transmit> {
         let mut out = Vec::new();
@@ -4026,6 +4041,27 @@ mod tests {
         let mut aes67 = OrdinaryClock::new(config(1, true, 1), ClockModel::fixed(0, 0));
         assert!(aes67.poll(0).is_empty());
         assert!(!aes67.poll(LISTEN_NS).is_empty());
+    }
+
+    /// A thread that sleeps until the time given misses nothing and wakes
+    /// for nothing.
+    #[test]
+    fn what_is_due_next_goes_at_that_time_and_not_before() {
+        let mut clock = OrdinaryClock::new(config(1, true, 1), ClockModel::fixed(0, 0));
+        assert_eq!(clock.next_due_ns(), None);
+        assert!(clock.poll(0).is_empty());
+        assert!(!clock.poll(LISTEN_NS).is_empty());
+        let mut syncs = 0;
+        while let Some(due) = clock
+            .next_due_ns()
+            .filter(|&at| at < LISTEN_NS + 2_000_000_000)
+        {
+            assert!(clock.poll(due - 1).is_empty(), "{due}");
+            let sent = clock.poll(due);
+            assert!(!sent.is_empty(), "{due}");
+            syncs += sent.iter().filter(|t| t.port == Port::Event).count();
+        }
+        assert_eq!(syncs, 15);
     }
 
     /// SMPTE ER 1009:2023 5.8, 5.9 and section 7 (backlog F62): the
